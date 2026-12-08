@@ -2426,6 +2426,41 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn live_admission_enforces_exact_resident_weight_cap() -> Result<()> {
+        let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        let globals = cuteafd_loader::families::kimi_k3::weight_layout::GlobalLayout::pair(&cfg)?;
+        let layers = (0..cfg.layers).map(|layer|
+            cuteafd_loader::families::kimi_k3::weight_layout::LayerLayout::pair(&cfg, layer, LayerMode::HeadSplit))
+            .collect::<Result<Vec<_>>>()?;
+        let arena = cuteafd_loader::families::kimi_k3::weight_layout::coordinator_arena(0,
+            &globals[0], &layers.iter().map(|pair| &pair[0]).collect::<Vec<_>>())?;
+        let expected = arena.bytes() as u64;
+        for (gib, accepted) in [(80u64, true), (1, false)] {
+            let mut i = inputs(&cfg);
+            i.resident_weight_limit = ResidentWeights(gib << 30);
+            i.attention = Some(AttentionPlacement::Heads);
+            i.requested_pool = Some(262144);
+            i.serving_context = cuteafd_loader::placement::planner::Context::pinned(262144);
+            i.prefix_marks = 0;
+            i.lanes = 1;
+            i.lane_layouts = vec![std::array::from_fn(|_| LaneLayout::new(&cfg, i.rows,
+                test_unit(i.rows, i.waves, i.unit_rows), 262144,
+                super::super::device::NativeScratch { kda: 1024, mla: [512, 0, 1024] }).unwrap())];
+            let admitted = admit(i);
+            if accepted {
+                assert_eq!(admitted?.placement.pool_tokens, 262144);
+            } else {
+                let error = admitted.err().context("live admission must refuse the cap")?;
+                let typed = error.downcast_ref::<cuteafd_loader::placement::planner::Refusal>()
+                    .context("typed live refusal")?;
+                assert_eq!(*typed, cuteafd_loader::placement::planner::Refusal::ResidentWeightLimit {
+                    gpu: 0, required: expected, limit: gib << 30 });
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn plan_command_and_live_admission_enforce_the_same_resident_weight_cap() -> Result<()> {
         use clap::Parser;
         use cuteafd_loader::plan::testing;
@@ -2808,6 +2843,26 @@ pub(super) mod tests {
             assert_eq!(lane_bytes[2] - lane_bytes[0], 3 * banks << 20);
             assert_eq!(cache_bytes[1] - cache_bytes[0], 24 * (524_288 - 262_144) * format.record_bytes());
             assert_eq!(cache_bytes[2] - cache_bytes[0], 24 * (1_048_576 - 262_144) * format.record_bytes());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_pool_runtime_clamps_to_model_and_admission() -> Result<()> {
+        use cuteafd_core::memory_policy::AGENTIC_FLOOR_TOKENS;
+        use cuteafd_loader::plan::testing;
+        let cfg = KimiK3Config::from_hf(&testing::kimi_k3_config())?;
+        for format in [cuteafd_core::MlaKvLayout::Bf16, cuteafd_core::MlaKvLayout::Fp8] {
+            let mut i = inputs(&cfg);
+            i.cache_format = format;
+            i.serving_context = cuteafd_loader::placement::planner::Context::automatic(cfg.max_position as u64);
+            i.lane_layouts = vec![std::array::from_fn(|_| LaneLayout::new(&cfg, i.rows, test_unit(i.rows, i.waves, i.unit_rows), cfg.max_position,
+                super::super::device::NativeScratch { kda: 1024, mla: [512, 0, 1024] }).unwrap()); i.lanes];
+            let request = request(i)?;
+            assert_eq!(request.pool.floor(), AGENTIC_FLOOR_TOKENS);
+            assert_eq!(request.pool.compiled_context(), cfg.max_position as u64);
+            assert!(request.pool.target() > request.pool.floor());
+            assert!(solve(&request)?.pool_tokens > request.pool.floor());
         }
         Ok(())
     }

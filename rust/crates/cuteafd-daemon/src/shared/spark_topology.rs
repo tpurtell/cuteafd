@@ -963,6 +963,7 @@ print(json.dumps(capture_real_eight_rank_launch(*map(Path, sys.argv[2:]))))
 
     #[test]
     fn world_binds_count_and_device_exchange_is_tp4_and_tp6() {
+        launch_check().expect("shell launcher accepts exactly the supported Spark world range");
         for count in 1..=cuteafd_core::MAX_SPARK_WORLD {
             let resolved = world(count).unwrap();
             assert_eq!(resolved.topology().world_size(), count);

@@ -717,6 +717,35 @@ mod tests {
         let spark = super::super::admission::spark_plan(&live, prefill, cutoff, 16, sparks, 128)?;
         assert_eq!(spark.model.executions.decode[0].capacity, 128);
         assert_eq!(spark.model.executions.decode[0].compiled_capacity, 128);
+        // Reuse this full planner/startup fixture for the default transport
+        // contracts instead of separately planning the entire override matrix.
+        assert!(spark.max_frame_bytes >= spark.model.endpoints[0].partial_reply_bytes.context("partial endpoint")? as usize);
+        assert_eq!(spark.model.rings.max_frame_bytes, spark.max_frame_bytes);
+        let layout = report.memory_layout.as_ref().context("128-row memory layout")?;
+        for device in layout.devices.iter().filter(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Spark) {
+            let rings = device.items.iter().find(|item| item.group == "rdma rings").context("rings")?.bytes;
+            assert_eq!(rings, spark.model.ring_bytes(cuteafd_core::ExpertGeometry::MUSE_SPARK)? as u64);
+        }
+        let tables = shared::step_tables(prefill.unit_rows as usize, 16, opts.context_tokens, prefill.waves as usize, cuteafd_loader::families::muse_spark::cache::DEFAULT_KV)?;
+        assert_eq!(live.items[0].iter().find(|item| item.group == "Muse step metadata").context("step metadata")?.bytes,
+            tables.bytes() as u64);
+        let host = shared::host_transport(&cfg, prefill, cutoff, 16, sparks)?;
+        let ledger = report.host_ledger.as_ref().context("host ledger")?;
+        let bytes = |group: &str| ledger.items.iter().filter(|item| item.group == group).map(|item| item.bytes).sum::<u64>();
+        assert_eq!((bytes("transport/rdma-rings"), bytes("transport/egress"), bytes("spark-intake")),
+            (host.rings, host.egress, host.intake));
+        assert!(host.rings > 0 && host.egress > 0 && host.intake > 0);
+
+        // A missing package may not silently turn an onboarded plan into an
+        // all-Spark plan. Exercise the startup package check with the actual
+        // fixture image, without another expensive placement solve.
+        std::fs::remove_dir_all(dir.path().join("image/share/exl3"))?;
+        let missing = shared::local_workspace(input.expert_catalog()?, Some(&path), gpus, prefill.unit_rows)?;
+        assert!(matches!(missing, shared::LocalPackage::Missing(_)));
+        let mut onboarded = live.clone();
+        onboarded.onboard_layers = onboarded.onboard_layers.max(1);
+        let error = missing.check(&onboarded).unwrap_err().to_string();
+        assert!(error.contains("rebuild with the Muse coordinator scope"), "{error}");
         Ok(())
     }
 }

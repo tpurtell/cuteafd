@@ -185,6 +185,13 @@ fn budgeted_inventory_plans_carry_their_host_across_crate_boundaries() {
         assert!(report.mapped_placement.scale_bytes > 0, "fixture must exercise mapped-scale host sampling");
         assert_eq!(report.mapped_placement.host_budget_bytes, expected,
             "inventory-only plan sampled live RAM instead of the owned fixture");
+        let output = host.plan_command(env!("CARGO_BIN_EXE_cuteafd"))
+            .arg("plan").arg(snapshot.path()).args(["--vision", "off", "--audio", "off", "--json"])
+            .env("HF_HOME", snapshot.path()).output().unwrap();
+        let binary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error|
+            panic!("invalid plan JSON: {error}; {}", String::from_utf8_lossy(&output.stderr)));
+        assert_eq!(binary["mapped_placement"]["host_budget_bytes"], expected,
+            "real binary ignored the injected inventory host");
         if available > 0 { assert!(report.mapped_placement.host_budget_bytes > 0); }
     }
     let report = BudgetedPlanInput::open(snapshot.path()).unwrap().plan(&options).unwrap();
@@ -345,6 +352,20 @@ fn global_gpu_storage_flag_reaches_inventory_and_full_layout_admission() {
             }
         }
     }
+    let output = test_command(env!("CARGO_BIN_EXE_cuteafd"))
+        .args(["--gpu-memory-cap", "95.5GiB", "--coordinator-weight-budget-gib", "0.125", "plan"])
+        .arg(snapshot.path()).args(["--layout", "--rtx", "2", "--spark-ranks", "4",
+            "--spark-memory-cap", "100GiB", "--speculator", "off", "--max-context-tokens", "262144",
+            "--concurrency", "8", "--prefill-rows", "2048", "--prefill-waves", "2",
+            "--vision", "off", "--audio", "off", "--json", "--require-ready"])
+        .env("HF_HOME", snapshot.path()).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(!output.status.success(), "resident cap must refuse despite roomy storage");
+    assert_eq!(report["fits"], false, "{report}");
+    assert!(report["hints"].as_array().unwrap().iter().any(|h| h["what"].as_str().is_some_and(|h|
+        h.contains("resident weights need") && h.contains("134217728 byte weight budget"))),
+        "{stderr}; {report}");
 }
 
 #[test]
@@ -1151,15 +1172,21 @@ fn installed_example_memory_args_share_launcher_profile_and_weight_budget() {
 
 #[test]
 fn installed_launcher_and_direct_config_resolver_parity() {
+    installed_resolver_parity(&["qwen35-9b-bf16-min.config"]);
+}
+
+#[test]
+fn installed_moe_launcher_and_direct_config_resolver_parity() {
+    installed_resolver_parity(&["step5-exl3-k4-mc-min.config"]);
+}
+
+fn installed_resolver_parity(names: &[&str]) {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let hf_home = require_installed_hf_home("installed_launcher_and_direct_config_resolver_parity",
         std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME"));
     let programs = installed_example_programs(std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").map(Into::into),
         &std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME")));
-    // One dense target and one MoE target with the launcher resolver,
-    // not the entire installed card matrix on every merge.
-    let examples = ["qwen35-9b-bf16-min.config", "step5-exl3-k4-mc-min.config"]
-        .map(|name| root.join("examples/configs").join(name));
+    let examples = names.iter().map(|name| root.join("examples/configs").join(name));
     let mut cases = Vec::new();
     for example in examples {
         let raw = std::fs::read_to_string(&example).unwrap();
@@ -1980,21 +2007,32 @@ fn installed_dense_qwen_one_and_two_rtx_publish_exact_native_owners() {
 
 #[test]
 fn installed_pe_min_max_plans_charge_one_native_tower_arena() {
+    installed_pe_tower_arenas(false);
+}
+
+#[test]
+fn installed_pe_complementary_tower_placements_charge_one_arena() {
+    installed_pe_tower_arenas(true);
+}
+
+fn installed_pe_tower_arenas(complementary: bool) {
     let hf_home = require_installed_hf_home("installed_pe_min_max_plans_charge_one_native_tower_arena",
         std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME"));
     let programs = installed_example_programs(
         std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").map(Into::into),
         &std::path::PathBuf::from(std::env::var_os("HOME").unwrap()));
     let mut cases = Vec::new();
-    for (model, revision, layouts, expected_weights) in [
+    for (model_index, (model, revision, layouts, expected_weights)) in [
         ("Inkling-2-Small-EXL3-K4-MC", "6caa0ba08eb564ddc88b98df06ac73e853cc559e", [("1", "4"), ("2", "6")], 655_386_688u64),
         ("Step-5-Preview-EXL3-K4-MC", "aedda90d25bd02bb6520bcaf88e06e6c9bc932c4", [("1", "3"), ("2", "6")], 3_962_029_664),
-    ] {
+    ].into_iter().enumerate() {
         let snapshot = require_installed_snapshot("PE min/max tower admission",
             &format!("wrldsuksgo2mars/{model}"), Some(revision), &hf_home);
-        for ((gpus, ranks), vision) in layouts.into_iter().zip(["auto", "off"]) {
-            cases.push((model, snapshot.clone(), gpus, ranks, vision, expected_weights));
-        }
+        // Both families, one enabled and one disabled, on the default gate;
+        // release checks the complementary rank/vision combinations.
+        let enabled = (model_index == 0) != complementary;
+        let (gpus, ranks) = layouts[usize::from(!enabled)];
+        cases.push((model, snapshot, gpus, ranks, if enabled { "auto" } else { "off" }, expected_weights));
     }
     run_bounded_parallel(budget_cli_workers().min(6), &cases, |(model, snapshot, gpus, ranks, vision, expected_weights)| {
         let output = test_command(env!("CARGO_BIN_EXE_cuteafd"))

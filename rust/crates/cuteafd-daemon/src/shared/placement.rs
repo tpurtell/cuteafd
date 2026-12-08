@@ -1117,6 +1117,15 @@ mod tests {
             let root = tempfile::tempdir()?;
             if nvfp4 { write_v41_nvfp4_snapshot(root.path()); } else { write_v41_snapshot(root.path()); }
             let catalog = cuteafd_loader::read_expert_catalog(root.path())?;
+            for world in 1..=cuteafd_core::MAX_SPARK_WORLD {
+                let accepted = if nvfp4 { matches!(world, 2 | 3 | 4 | 6) }
+                    else { (2..=8).contains(&world) };
+                assert_eq!(crate::shared::spark_topology::require_wire(
+                    cuteafd_transport::expert::SparkWorld::canonical(world)?, &catalog).is_ok(),
+                    accepted, "nvfp4={nvfp4} TP{world}");
+            }
+            // The representative TP4 admission below also checks the actual
+            // checkpoint recipe on the selected layers.
             let working = SparkWorkingSet { spark_layers: vec![17, 39], spark_ranks: 4,
                 prefill_lanes: 2, ..Default::default() };
             let mut model = fixture_model();

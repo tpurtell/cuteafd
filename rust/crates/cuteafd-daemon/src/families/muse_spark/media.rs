@@ -485,6 +485,11 @@ mod tests {
         assert_eq!(actual.vision_bytes, expected.vision_bytes);
         assert_eq!(actual.audio_bytes, expected.audio_bytes);
         assert_eq!(actual.replicas, 2);
+        assert_eq!(actual.vision_bytes.0 + actual.vision_bytes.1, 4_860_356_960);
+        assert_eq!(actual.audio_bytes.0 + actual.audio_bytes.1, 246_586_368);
+        let audio_only = inventory(&view, MediaMode::Off, MediaMode::Rtx(Some(0)), 1)?;
+        assert_eq!(audio_only.vision_bytes, (0, 0));
+        assert_eq!(audio_only.audio_bytes, actual.audio_bytes);
         let disabled = inventory(&view, MediaMode::Off, MediaMode::Off, 1)?;
         assert_eq!((disabled.vision_bytes, disabled.audio_bytes), ((0, 0), (0, 0)));
         Ok(())

@@ -377,6 +377,8 @@ mod tests {
             }
             let live = live?;
             if !nvfp4 && std::env::var_os("CUTEAFD_TEST_STEP5_RECONCILIATION").is_some() {
+                let view = plan::checkpoint::CheckpointView::select(dir.path(), plan::checkpoint::CoreView::Original)?;
+                check_joint_spark_owners("fp8", &report, &view, plan_input.expert_catalog()?, sparks)?;
                 // Isolated child: do not let the fixture helper's publication mask
                 // missing owner registration in the production serve path.
                 cuteafd_ffi::memory_ledger::fault::set_inputs(serde_json::json!({
@@ -447,8 +449,6 @@ mod tests {
     #[test]
     fn joint_spark_owners_match_startup_assignments_for_mc_and_nvfp4() -> Result<()> {
         use anyhow::Context;
-        use cuteafd_core::memory_layout::{Category, DeviceKind};
-        use crate::shared::placement::SparkAdmission;
         for kind in ["mc", "nvfp4"] {
             let dir = tempfile::tempdir()?;
             if kind == "mc" {
@@ -491,48 +491,56 @@ mod tests {
                 }), ..Default::default()
             })?;
             ensure!(report.wip_launchable(), "{kind}: {:?}", report.hints);
-            let catalog = input.expert_catalog()?;
-            let placement = report.solver_placement.as_ref().context("joint placement")?;
-            let routed = catalog.routed_experts();
-            let working = SparkWorkingSet {
-                rtx_layers: (routed.first_layer..routed.layers).filter(|&layer|
-                    !matches!(placement.layers[layer].experts, ExpertHome::Spark)).collect(),
-                spark_layers: (routed.first_layer..routed.layers).filter(|&layer|
-                    matches!(placement.layers[layer].experts, ExpertHome::Spark)).collect(),
-                spark_ranks: sparks, prefill_lanes: 1,
-            };
-            let rows = report.prefill_unit_rows.context("prefill unit")?;
-            let waves = report.prefill_waves.context("prefill waves")?;
-            let backend = plan::spark_executions::SparkBackend::for_catalog(catalog)?;
-            let endpoint = cuteafd_core::SparkEndpoint { ring_depth: None, capacity: rows.try_into()?,
-                ingress: super::super::experts::StepExperts::from_catalog(catalog)?.ingress(),
-                partial_reply_bytes: None };
-            let model = super::super::serve::spark_model(&backend.exports(), endpoint, waves, 1, 64 << 20)?;
-            let startup = SparkAdmission::plan_view(&view, cuteafd_core::ExpertGeometry::STEP5,
-                Some(catalog), &working, sparks, model, None)?;
-            let (_, assignments) = startup.admitted();
-            for device in report.memory_layout.as_ref().context("joint memory")?.devices.iter()
-                .filter(|device| device.kind == DeviceKind::Spark) {
-                let assignment = &assignments[device.index as usize];
-                let experts: u64 = device.items.iter().filter(|item| item.category == Category::Experts)
-                    .map(|item| item.bytes).sum();
-                assert!(experts > 0, "{kind}: {}", device.name());
-                assert_eq!(experts, assignment.resident_bytes, "{kind}: {} weights", device.name());
-                for (group, expected) in [
-                    ("expert intake", assignment.io.intake),
-                    ("host expert exchange", assignment.io.host_exchange),
-                    ("expert row indices", assignment.io.row_indices),
-                    ("endpoint response prefixes", assignment.io.endpoint_staging),
-                    ("rdma rings", assignment.io.mapped_rings),
-                ] {
-                    let bytes: u64 = device.items.iter().filter(|item|
-                        item.category == Category::Transport && item.group == group).map(|item| item.bytes).sum();
-                    assert_eq!(bytes, expected, "{kind}: {} {group}", device.name());
-                }
-                assert!(device.items.iter().any(|item| item.group == "execution owners" && item.bytes > 0));
-                eprintln!("Step-5 {kind} {}: experts={experts} rings={} total={}",
-                    device.name(), assignment.io.mapped_rings, device.used_bytes());
+            check_joint_spark_owners(kind, &report, &view, input.expert_catalog()?, sparks)?;
+        }
+        Ok(())
+    }
+
+    fn check_joint_spark_owners(kind: &str, report: &plan::PlanReport,
+        view: &plan::checkpoint::CheckpointView, catalog: &cuteafd_loader::OfficialV41Catalog,
+        sparks: usize) -> Result<()> {
+        use cuteafd_core::memory_layout::{Category, DeviceKind};
+        use crate::shared::placement::SparkAdmission;
+        let placement = report.solver_placement.as_ref().context("joint placement")?;
+        let routed = catalog.routed_experts();
+        let working = SparkWorkingSet {
+            rtx_layers: (routed.first_layer..routed.layers).filter(|&layer|
+                !matches!(placement.layers[layer].experts, ExpertHome::Spark)).collect(),
+            spark_layers: (routed.first_layer..routed.layers).filter(|&layer|
+                matches!(placement.layers[layer].experts, ExpertHome::Spark)).collect(),
+            spark_ranks: sparks, prefill_lanes: 1,
+        };
+        let rows = report.prefill_unit_rows.context("prefill unit")?;
+        let waves = report.prefill_waves.context("prefill waves")?;
+        let backend = plan::spark_executions::SparkBackend::for_catalog(catalog)?;
+        let endpoint = cuteafd_core::SparkEndpoint { ring_depth: None, capacity: rows.try_into()?,
+            ingress: super::super::experts::StepExperts::from_catalog(catalog)?.ingress(),
+            partial_reply_bytes: None };
+        let model = super::super::serve::spark_model(&backend.exports(), endpoint, waves, 1, 64 << 20)?;
+        let startup = SparkAdmission::plan_view(view, cuteafd_core::ExpertGeometry::STEP5,
+            Some(catalog), &working, sparks, model, None)?;
+        let (_, assignments) = startup.admitted();
+        for device in report.memory_layout.as_ref().context("joint memory")?.devices.iter()
+            .filter(|device| device.kind == DeviceKind::Spark) {
+            let assignment = &assignments[device.index as usize];
+            let experts: u64 = device.items.iter().filter(|item| item.category == Category::Experts)
+                .map(|item| item.bytes).sum();
+            assert!(experts > 0, "{kind}: {}", device.name());
+            assert_eq!(experts, assignment.resident_bytes, "{kind}: {} weights", device.name());
+            for (group, expected) in [
+                ("expert intake", assignment.io.intake),
+                ("host expert exchange", assignment.io.host_exchange),
+                ("expert row indices", assignment.io.row_indices),
+                ("endpoint response prefixes", assignment.io.endpoint_staging),
+                ("rdma rings", assignment.io.mapped_rings),
+            ] {
+                let bytes: u64 = device.items.iter().filter(|item|
+                    item.category == Category::Transport && item.group == group).map(|item| item.bytes).sum();
+                assert_eq!(bytes, expected, "{kind}: {} {group}", device.name());
             }
+            assert!(device.items.iter().any(|item| item.group == "execution owners" && item.bytes > 0));
+            eprintln!("Step-5 {kind} {}: experts={experts} rings={} total={}",
+                device.name(), assignment.io.mapped_rings, device.used_bytes());
         }
         Ok(())
     }

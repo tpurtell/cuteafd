@@ -2219,14 +2219,11 @@ mod tests {
     #[test]
     fn exl3_draft_prices_cover_every_min_rank_and_actual_onboarding_home() -> Result<()> {
         use cuteafd_loader::{placement::*, plan::{self, layout::LayoutOptions, testing, ExpertPlacement, PlanOptions}};
-        use cuteafd_transport::worker_selection::{ExpertGroupingSelector,
-            InstalledExpertGrouping, InstalledExpertVariant, WorkerIdentity, WorkerSelection};
         let fixture = tempfile::tempdir()?;
         testing::write_step5_exl3_snapshot(fixture.path());
         let manifest = testing::step5_native_manifest(fixture.path());
         let checkpoint = Checkpoint::inventory(fixture.path())?;
         let cfg = Config::parse(&checkpoint)?;
-        let catalog = cuteafd_loader::read_expert_catalog(fixture.path())?;
         for (gpus, sparks, pool, native_mtp) in [
             (1, 3, None, false), (2, 6, None, true),
         ] {
@@ -2257,38 +2254,64 @@ mod tests {
                 rows: 64, lanes: 1, entry_gpu: 0, head_gpu: 0, terminal: TerminalHome::AttentionOwner };
             let ownership = ExecutionOwnership::new(&cfg, gpus, LayerExecutionPlan::new(placement, spec)?)?
                 .with_onboarded(onboarded.clone())?;
-            let remote = (3..91).filter(|&layer| !ownership.onboarded(layer)).collect::<Vec<_>>();
-            let identity: WorkerIdentity = serde_json::from_value(serde_json::json!({
-                "checkpoint": "0".repeat(64), "geometry": [4096, 352, 8, 1536, 91],
-                "world": sparks,
-            }))?;
-            let loaded = WorkerSelection::new(identity.clone(), &remote)?;
-            let variants = cuteafd_core::Exl3RowPolicy::Nearest.capacities(64)?.into_iter()
-                .map(|capacity| InstalledExpertVariant::from_queries(capacity as usize, |_| Ok(16))?
-                    .with_arithmetic_routes(|_| Ok(Some((1, capacity as usize)))))
-                .collect::<Result<Vec<_>>>()?;
-            let reports = (0..sparks).map(|rank| InstalledExpertGrouping::new(loaded.clone(), rank, 64,
-                ExpertGroupingSelector::Exl3Nearest, variants.clone())).collect::<Result<Vec<_>>>()?;
-            for (rank, installed) in reports.iter().enumerate() {
-                for &layer in &remote { installed.validate_for(&identity, rank, 64, layer..layer + 1)?; }
-                assert!(installed.weight_read_bytes().is_err(), "EXL3 must not fabricate FP8 descriptors");
-            }
-            let inputs = spark_packing_inputs(&ownership, |layer| {
-                assert!(!ownership.onboarded(layer), "RTX layers must never query Spark packing reports");
-                Ok(false)
-            })?;
-            assert_eq!(inputs.iter().map(|&(layer, _)| layer).collect::<Vec<_>>(), remote);
-            let known_cap = cuteafd_core::Exl3RowPolicy::Nearest.capacities(64)?[0] as usize;
-            assert_eq!(packed_route_cap(64, &reports, &inputs), known_cap);
-            assert!(known_cap > 0, "known arithmetic routes must permit packing");
-            if let Some(&layer) = onboarded.first() {
-                let mut invalid = inputs.clone();
-                invalid.push((layer, false));
-                assert_eq!(packed_route_cap(64, &reports, &invalid), 0,
-                    "an onboarded layer has no Spark report; filter it before computing the cap");
-            }
-            eprintln!("Step draft {gpus} RTX + {sparks} Sparks: {} Local, {} Remote; all ranks covered", onboarded.len(), remote.len());
+            assert_exl3_draft_prices(gpus, sparks, &ownership)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn exl3_draft_prices_filter_onboarded_layers_and_require_all_rank_reports() -> Result<()> {
+        use cuteafd_loader::placement::*;
+        let cfg = config();
+        for (gpus, sparks, onboarded) in [(1, 3, vec![]), (1, 3, vec![3]), (2, 6, vec![3, 7])] {
+            let modes = (0..cfg.layers).map(|layer| {
+                if gpus == 2 && !cfg.full[layer] { LayerMode::HeadSplit }
+                else { LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner } }
+            }).collect::<Vec<_>>();
+            let spec = HopSpec { storage: HopStorage::ReceiveSlots, row_bytes: (H * 4) as u64,
+                rows: 64, lanes: 1, entry_gpu: 0, head_gpu: 0, terminal: TerminalHome::AttentionOwner };
+            let ownership = ExecutionOwnership::for_modes(&cfg, gpus, &modes, spec)?
+                .with_onboarded(onboarded)?;
+            assert_exl3_draft_prices(gpus, sparks, &ownership)?;
+        }
+        Ok(())
+    }
+
+    fn assert_exl3_draft_prices(gpus: usize, sparks: usize, ownership: &ExecutionOwnership) -> Result<()> {
+        use cuteafd_transport::worker_selection::{ExpertGroupingSelector,
+            InstalledExpertGrouping, InstalledExpertVariant, WorkerIdentity, WorkerSelection};
+        let onboarded = ownership.onboarded_layers();
+        let remote = (3..91).filter(|&layer| !ownership.onboarded(layer)).collect::<Vec<_>>();
+        let identity: WorkerIdentity = serde_json::from_value(serde_json::json!({
+            "checkpoint": "0".repeat(64), "geometry": [4096, 352, 8, 1536, 91],
+            "world": sparks,
+        }))?;
+        let loaded = WorkerSelection::new(identity.clone(), &remote)?;
+        let variants = cuteafd_core::Exl3RowPolicy::Nearest.capacities(64)?.into_iter()
+            .map(|capacity| InstalledExpertVariant::from_queries(capacity as usize, |_| Ok(16))?
+                .with_arithmetic_routes(|_| Ok(Some((1, capacity as usize)))))
+            .collect::<Result<Vec<_>>>()?;
+        let reports = (0..sparks).map(|rank| InstalledExpertGrouping::new(loaded.clone(), rank, 64,
+            ExpertGroupingSelector::Exl3Nearest, variants.clone())).collect::<Result<Vec<_>>>()?;
+        for (rank, installed) in reports.iter().enumerate() {
+            for &layer in &remote { installed.validate_for(&identity, rank, 64, layer..layer + 1)?; }
+            assert!(installed.weight_read_bytes().is_err(), "EXL3 must not fabricate FP8 descriptors");
+        }
+        let inputs = spark_packing_inputs(ownership, |layer| {
+            assert!(!ownership.onboarded(layer), "RTX layers must never query Spark packing reports");
+            Ok(false)
+        })?;
+        assert_eq!(inputs.iter().map(|&(layer, _)| layer).collect::<Vec<_>>(), remote);
+        let known_cap = cuteafd_core::Exl3RowPolicy::Nearest.capacities(64)?[0] as usize;
+        assert_eq!(packed_route_cap(64, &reports, &inputs), known_cap);
+        assert!(known_cap > 0, "known arithmetic routes must permit packing");
+        if let Some(&layer) = onboarded.first() {
+            let mut invalid = inputs.clone();
+            invalid.push((layer, false));
+            assert_eq!(packed_route_cap(64, &reports, &invalid), 0,
+                "an onboarded layer has no Spark report; filter it before computing the cap");
+        }
+        eprintln!("Step draft {gpus} RTX + {sparks} Sparks: {} Local, {} Remote; all ranks covered", onboarded.len(), remote.len());
         Ok(())
     }
 
