@@ -426,3 +426,276 @@ fn receive_host_arena_commits_handles_empty_selection_and_drains_on_abort() -> R
     }
     Ok(())
 }
+
+#[test]
+fn spark_remote_engram_host_arena_tolerates_fragmented_collapse_and_fails_closed_on_misconfig()
+-> Result<()> {
+    use cuteafd_core::remote_arena::{
+        registration_overhead_bytes, RemoteArenaOwner, REMOTE_ARENA_THP_BYTES,
+    };
+    use cuteafd_ffi::memory_ledger;
+    use cuteafd_ffi::thp_arena::{CollapseOutcome, ThpArenaError, ThpSystem};
+    use std::collections::BTreeSet;
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    struct PushSparkThpSystem {
+        enabled: String,
+        meminfo: String,
+        memlock: Option<u64>,
+        uncollapsible_pmds: BTreeSet<usize>,
+        arena_base: AtomicUsize,
+        collapsed_pmds: Mutex<BTreeSet<usize>>,
+    }
+
+    impl PushSparkThpSystem {
+        fn fragmented(uncollapsible_pmds: impl IntoIterator<Item = usize>) -> Self {
+            Self {
+                enabled: "always [madvise] never\n".into(),
+                meminfo: "\
+MemTotal:       196608000 kB\n\
+MemFree:        100000000 kB\n\
+MemAvailable:   120000000 kB\n\
+Inactive(file):  30000000 kB\n\
+CommitLimit:    200000000 kB\n\
+Committed_AS:     1000000 kB\n"
+                    .into(),
+                memlock: None,
+                uncollapsible_pmds: uncollapsible_pmds.into_iter().collect(),
+                arena_base: AtomicUsize::new(0),
+                collapsed_pmds: Mutex::new(BTreeSet::new()),
+            }
+        }
+    }
+
+    impl ThpSystem for PushSparkThpSystem {
+        fn base_page_size(&self) -> std::result::Result<usize, ThpArenaError> {
+            Ok(4096)
+        }
+        fn read_thp_enabled(&self) -> std::result::Result<String, ThpArenaError> {
+            Ok(self.enabled.clone())
+        }
+        fn read_hpage_pmd_size(&self) -> std::result::Result<u64, ThpArenaError> {
+            Ok(REMOTE_ARENA_THP_BYTES as u64)
+        }
+        fn read_meminfo(&self) -> std::result::Result<String, ThpArenaError> {
+            Ok(self.meminfo.clone())
+        }
+        fn read_zoneinfo(&self) -> std::result::Result<String, ThpArenaError> {
+            Ok("Node 0, zone Normal\n  pages free 20000000\n  low 2000\n  high 4000\n".into())
+        }
+        fn read_overcommit_memory(&self) -> std::result::Result<i32, ThpArenaError> {
+            Ok(0)
+        }
+        fn memlock_limit_bytes(&self) -> std::result::Result<Option<u64>, ThpArenaError> {
+            Ok(self.memlock)
+        }
+        fn read_self_status(&self) -> std::result::Result<Option<String>, ThpArenaError> {
+            Ok(Some("VmLck:\t       0 kB\nVmPin:\t       0 kB\n".into()))
+        }
+        fn read_self_smaps(&self) -> std::result::Result<String, ThpArenaError> {
+            Ok(String::new())
+        }
+        fn read_self_smaps_for(
+            &self,
+            start: usize,
+            bytes: usize,
+        ) -> std::result::Result<String, ThpArenaError> {
+            self.arena_base.store(start, Ordering::Release);
+            let total_pmds = bytes / REMOTE_ARENA_THP_BYTES;
+            let kib = (bytes / 1024) as u64;
+            let huge_pmds = self
+                .collapsed_pmds
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|&&idx| idx < total_pmds)
+                .count() as u64;
+            let anon_huge_kib = huge_pmds * (REMOTE_ARENA_THP_BYTES as u64 / 1024);
+            Ok(format!(
+                "{start:x}-{:x} rw-p 00000000 00:00 0\n\
+Size:               {kib} kB\n\
+KernelPageSize:        4 kB\n\
+MMUPageSize:           4 kB\n\
+Rss:                {kib} kB\n\
+AnonHugePages:      {anon_huge_kib} kB\n\
+VmFlags: rd wr mr mw me ac hg\n",
+                start + bytes
+            ))
+        }
+        unsafe fn collapse_huge_pages(
+            &self,
+            ptr: *mut c_void,
+            bytes: usize,
+        ) -> std::result::Result<(), ThpArenaError> {
+            match unsafe { self.collapse_huge_pages_chunk(ptr, bytes)? } {
+                CollapseOutcome::Collapsed | CollapseOutcome::Unsupported => Ok(()),
+                CollapseOutcome::NoContiguousMemory => Err(ThpArenaError::SyscallFailed {
+                    op: "madvise(MADV_COLLAPSE)",
+                    detail: "Cannot allocate memory (os error 12)".into(),
+                }),
+            }
+        }
+        unsafe fn collapse_huge_pages_chunk(
+            &self,
+            ptr: *mut c_void,
+            bytes: usize,
+        ) -> std::result::Result<CollapseOutcome, ThpArenaError> {
+            let base = self.arena_base.load(Ordering::Acquire);
+            let offset = (ptr as usize).saturating_sub(base);
+            let first_pmd = offset / REMOTE_ARENA_THP_BYTES;
+            let pmd_count = bytes / REMOTE_ARENA_THP_BYTES;
+            let mut collapsed = self.collapsed_pmds.lock().unwrap();
+            for pmd in first_pmd..first_pmd + pmd_count {
+                if self.uncollapsible_pmds.contains(&pmd) {
+                    return Ok(CollapseOutcome::NoContiguousMemory);
+                }
+                collapsed.insert(pmd);
+            }
+            Ok(CollapseOutcome::Collapsed)
+        }
+    }
+
+    let bytes = 3 * REMOTE_ARENA_THP_BYTES; // 6 MiB
+
+    // 1. THP [never] MUST still fail closed on Spark Remote Engram push allocation.
+    let mut disabled = PushSparkThpSystem::fragmented([]);
+    disabled.enabled = "always madvise [never]\n".into();
+    let err = allocate_remote_engram_host_arena_with_system(bytes, &disabled)
+        .err()
+        .expect("THP [never] must fail closed on Remote Engram push allocation");
+    assert!(
+        err.downcast_ref::<ThpArenaError>()
+            .is_some_and(|e| matches!(e, ThpArenaError::ThpUnavailable { .. })),
+        "expected ThpUnavailable, got {err:#}"
+    );
+
+    // 2. Insufficient RLIMIT_MEMLOCK MUST still fail closed.
+    let mut low_memlock = PushSparkThpSystem::fragmented([]);
+    low_memlock.memlock = Some(REMOTE_ARENA_THP_BYTES as u64);
+    let err = allocate_remote_engram_host_arena_with_system(bytes, &low_memlock)
+        .err()
+        .expect("insufficient RLIMIT_MEMLOCK must fail closed");
+    assert!(
+        err.downcast_ref::<ThpArenaError>()
+            .is_some_and(|e| matches!(e, ThpArenaError::MemlockInsufficient { .. })),
+        "expected MemlockInsufficient, got {err:#}"
+    );
+
+    // 3. Insufficient MemAvailable MUST still fail closed.
+    let mut low_mem = PushSparkThpSystem::fragmented([]);
+    low_mem.meminfo = "\
+MemTotal:       10000 kB\n\
+MemFree:         1000 kB\n\
+MemAvailable:    1000 kB\n\
+Inactive(file):  1000 kB\n\
+CommitLimit:    10000 kB\n\
+Committed_AS:    1000 kB\n"
+        .into();
+    let err = allocate_remote_engram_host_arena_with_system(bytes, &low_mem)
+        .err()
+        .expect("insufficient MemAvailable must fail closed");
+    assert!(
+        err.downcast_ref::<ThpArenaError>()
+            .is_some_and(|e| matches!(e, ThpArenaError::InsufficientHeadroom { .. })),
+        "expected InsufficientHeadroom, got {err:#}"
+    );
+
+    // 4. Fragmented Spark host (PMD 1 returns ENOMEM, PMDs 0 and 2 collapse):
+    //    allocation succeeds, records exact `remote-arena/engram` ledger charge + smaps,
+    //    accepts SparkNest host-arena push delivery cleanly, and retires ledger on drop.
+    let fragmented = PushSparkThpSystem::fragmented([1]);
+    let backing = allocate_remote_engram_host_arena_with_system(bytes, &fragmented)
+        .context("fragmented Spark host must allocate Remote Engram push backing")?;
+    assert!(backing.is_thp());
+    assert_eq!(backing.len(), bytes);
+    let ptr = backing.as_slice().as_ptr() as usize;
+    assert_eq!(ptr % REMOTE_ARENA_THP_BYTES, 0);
+    assert_eq!(memory_ledger::tag_of(ptr), Some(RemoteArenaOwner::Engram.tag()));
+
+    // Deliver a real host-push pass directly into this partially-THP backing.
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    let slot_bytes = 4096usize;
+    let slots = 4usize;
+    let payload_len = 792usize;
+    let payload: Vec<u8> = (0..payload_len).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+    let mut packer = slot::Packer::new(vec![0u8; slot_bytes]);
+    assert_eq!(packer.push(0, &payload), payload_len);
+    let packed = packer.finish().0;
+
+    let socket = format!("@cuteafd-host-push-frag-{}", std::process::id());
+    let listener = crate::shared::memory::push_testing::bind(&socket)?;
+    let (mut coordinator, mut worker) = control_pair()?;
+    let server_socket = socket.clone();
+    let server = std::thread::spawn(move || -> Result<()> {
+        let conn = crate::shared::memory::push_testing::accept_within(
+            &listener,
+            &server_socket,
+            Duration::from_secs(30),
+        )?;
+        conn.set_timeout(Some(Duration::from_secs(30)))?;
+        let (request, fd) = conn.next_request()?.context("rank did not join")?;
+        let Request::Join { slot_bytes: ring_slot_bytes, .. } = request else {
+            anyhow::bail!("expected rank Join");
+        };
+        let file = File::from(fd.context("rank ring fd absent")?);
+        conn.send_event(&Event::Joined)?;
+        let joined: serde_json::Value = read_control(&coordinator)?;
+        assert_eq!(joined["message"], "joined");
+        let _ = ring_slot_bytes;
+        file.write_all_at(&packed, 0)?;
+        conn.send_event(&Event::Filled {
+            slot: 0,
+            len: packed.len() as u32,
+        })?;
+        let (release, _) = conn.next_request()?.context("missing slot release")?;
+        assert!(matches!(release, Request::Release { slot: 0 }));
+        conn.send_event(&Event::Done)?;
+        let completed: serde_json::Value = read_control(&coordinator)?;
+        assert_eq!(completed["success"], true);
+        write_control(
+            &mut coordinator,
+            &serde_json::json!({"message": "commit", "success": true}),
+        )?;
+        Ok(())
+    });
+
+    let client = PushClient::at(socket, Duration::from_secs(5))?;
+    let delivered = receive_host_arena_with_ring(
+        &library,
+        backing,
+        ExpectedCoverage::spans(&[(0, payload_len as u64)]),
+        0,
+        &client,
+        &mut worker,
+        cuteafd_loader::push_load::Credentials {
+            group: 77,
+            token: 88,
+            rank: 0,
+        },
+        slots,
+        slot_bytes,
+    )?
+    .context("committed fragmented THP host push returned None")?;
+    server.join().map_err(|_| anyhow::anyhow!("fake host-push server panicked"))??;
+
+    assert_eq!(delivered.delivered_bytes(), payload_len as u64);
+    assert_eq!(&delivered.as_slice()[..payload_len], &payload[..]);
+    let thp = delivered.into_backing().into_thp()?;
+    assert!(!thp.is_thp_backed());
+    assert!(!thp.smaps_check().nohuge_flag);
+    assert_eq!(thp.smaps_check().rss_kib, (bytes / 1024) as u64);
+    assert_eq!(
+        thp.smaps_check().anon_huge_kib,
+        (2 * REMOTE_ARENA_THP_BYTES / 1024) as u64
+    );
+    assert_eq!(
+        thp.admission().registration_estimate_bytes,
+        registration_overhead_bytes(bytes as u64, 4096, REMOTE_ARENA_THP_BYTES as u64)?
+    );
+    drop(thp);
+    assert_eq!(memory_ledger::tag_of(ptr), None);
+    Ok(())
+}

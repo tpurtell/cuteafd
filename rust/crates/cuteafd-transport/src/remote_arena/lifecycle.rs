@@ -220,7 +220,8 @@ fn release_registration_ledger(ledger_key: &mut Option<usize>) {
     }
 }
 
-/// Uncommitted Phase 1 arena holding a strict 2 MiB THP backing + registered responder MR.
+/// Uncommitted Phase 1 arena holding a Spark RemoteArena 2 MiB THP backing
+/// ([`cuteafd_ffi::thp_arena::ThpAllocationPolicy::SparkBestEffort`]) + registered responder MR.
 ///
 /// Must transition to either [`Self::commit`] (all ranks succeeded) or [`Self::abort`]
 /// (deregisters MR + `munmap`s + releases `memory_ledger`, zero leaks). Dropping a staged
@@ -235,8 +236,10 @@ pub struct StagedRemoteArena<R: ArenaRegistrar> {
 }
 
 impl<R: ArenaRegistrar> StagedRemoteArena<R> {
-    /// Phase 1 on a real Linux Spark host: allocate strict 2 MiB THP, verify smaps, record in
-    /// `memory_ledger` (`Space::Pinned`), and register responder MR at IOVA 0.
+    /// Phase 1 on a real Linux Spark host: allocate Spark RemoteArena 2 MiB THP backing (failing
+    /// closed on THP `[never]`/misconfiguration, headroom, or `RLIMIT_MEMLOCK`, while using
+    /// chunked best-effort `MADV_COLLAPSE` on fragmented UMA Sparks), verify `smaps` residency,
+    /// record in `memory_ledger` (`Space::Pinned`), and register responder MR at IOVA 0.
     pub fn allocate(
         owner: RemoteArenaOwner,
         bytes: usize,
@@ -254,7 +257,7 @@ impl<R: ArenaRegistrar> StagedRemoteArena<R> {
     ) -> Result<Self, RemoteArenaRefusal> {
         let mut arena = {
             let _owner_guard = memory_ledger::owner(owner.owner_name());
-            ThpHostArena::allocate_with_system(owner.tag(), bytes, sys)
+            ThpHostArena::allocate_spark_remote_arena_with_system(owner.tag(), bytes, sys)
                 .map_err(|e| e.to_refusal())?
         };
         let access = phase1_responder_access(owner);
@@ -391,6 +394,12 @@ impl<R: ArenaRegistrar> StagedRemoteArena<R> {
         self.arena.as_ref().map(ThpHostArena::smaps_check)
     }
 
+    pub fn is_thp_backed(&self) -> bool {
+        self.arena
+            .as_ref()
+            .is_some_and(ThpHostArena::is_thp_backed)
+    }
+
     pub fn admission(&self) -> Option<ThpAdmissionReport> {
         self.arena.as_ref().map(ThpHostArena::admission)
     }
@@ -524,6 +533,12 @@ impl<R: ArenaRegistrar> CommittedRemoteArena<R> {
 
     pub fn smaps_check(&self) -> Option<SmapsVmaCheck> {
         self.arena.as_ref().map(ThpHostArena::smaps_check)
+    }
+
+    pub fn is_thp_backed(&self) -> bool {
+        self.arena
+            .as_ref()
+            .is_some_and(ThpHostArena::is_thp_backed)
     }
 
     pub fn admission(&self) -> Option<ThpAdmissionReport> {
@@ -699,5 +714,312 @@ pub fn resolve_cluster_two_phase<R: ArenaRegistrar>(
             }
             Err((abort_decision, abort_errors))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote_arena::mock::{thp_lifecycle_test_guard, MockArenaRegistrar};
+    use cuteafd_core::remote_arena::{
+        registration_overhead_bytes, OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_KV,
+    };
+    use cuteafd_ffi::thp_arena::{
+        in_flight_thp_reservation_bytes, unregistered_thp_bytes, CollapseOutcome, ThpArenaError,
+    };
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    struct LifecycleThpSystem {
+        enabled: String,
+        meminfo: String,
+        memlock: Option<u64>,
+        uncollapsible_pmds: BTreeSet<usize>,
+        arena_base: AtomicUsize,
+        collapsed_pmds: Mutex<BTreeSet<usize>>,
+    }
+
+    impl LifecycleThpSystem {
+        fn fragmented(uncollapsible_pmds: impl IntoIterator<Item = usize>) -> Self {
+            Self {
+                enabled: "always [madvise] never\n".into(),
+                meminfo: "\
+MemTotal:       196608000 kB\n\
+MemFree:        100000000 kB\n\
+MemAvailable:   120000000 kB\n\
+Inactive(file):  30000000 kB\n\
+CommitLimit:    200000000 kB\n\
+Committed_AS:     1000000 kB\n"
+                    .into(),
+                memlock: None,
+                uncollapsible_pmds: uncollapsible_pmds.into_iter().collect(),
+                arena_base: AtomicUsize::new(0),
+                collapsed_pmds: Mutex::new(BTreeSet::new()),
+            }
+        }
+    }
+
+    impl ThpSystem for LifecycleThpSystem {
+        fn base_page_size(&self) -> Result<usize, ThpArenaError> {
+            Ok(4096)
+        }
+        fn read_thp_enabled(&self) -> Result<String, ThpArenaError> {
+            Ok(self.enabled.clone())
+        }
+        fn read_hpage_pmd_size(&self) -> Result<u64, ThpArenaError> {
+            Ok(REMOTE_ARENA_THP_BYTES as u64)
+        }
+        fn read_meminfo(&self) -> Result<String, ThpArenaError> {
+            Ok(self.meminfo.clone())
+        }
+        fn read_zoneinfo(&self) -> Result<String, ThpArenaError> {
+            Ok("Node 0, zone Normal\n  pages free 20000000\n  low 2000\n  high 4000\n".into())
+        }
+        fn read_overcommit_memory(&self) -> Result<i32, ThpArenaError> {
+            Ok(0)
+        }
+        fn memlock_limit_bytes(&self) -> Result<Option<u64>, ThpArenaError> {
+            Ok(self.memlock)
+        }
+        fn read_self_status(&self) -> Result<Option<String>, ThpArenaError> {
+            Ok(Some("VmLck:\t       0 kB\nVmPin:\t       0 kB\n".into()))
+        }
+        fn read_self_smaps(&self) -> Result<String, ThpArenaError> {
+            Ok(String::new())
+        }
+        fn read_self_smaps_for(&self, start: usize, bytes: usize) -> Result<String, ThpArenaError> {
+            self.arena_base.store(start, Ordering::Release);
+            let total_pmds = bytes / REMOTE_ARENA_THP_BYTES;
+            let kib = (bytes / 1024) as u64;
+            let huge_pmds = self
+                .collapsed_pmds
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|&&idx| idx < total_pmds)
+                .count() as u64;
+            let anon_huge_kib = huge_pmds * (REMOTE_ARENA_THP_BYTES as u64 / 1024);
+            Ok(format!(
+                "{start:x}-{:x} rw-p 00000000 00:00 0\n\
+Size:               {kib} kB\n\
+KernelPageSize:        4 kB\n\
+MMUPageSize:           4 kB\n\
+Rss:                {kib} kB\n\
+AnonHugePages:      {anon_huge_kib} kB\n\
+VmFlags: rd wr mr mw me ac hg\n",
+                start + bytes
+            ))
+        }
+        unsafe fn collapse_huge_pages(
+            &self,
+            ptr: *mut c_void,
+            bytes: usize,
+        ) -> Result<(), ThpArenaError> {
+            match unsafe { self.collapse_huge_pages_chunk(ptr, bytes)? } {
+                CollapseOutcome::Collapsed | CollapseOutcome::Unsupported => Ok(()),
+                CollapseOutcome::NoContiguousMemory => Err(ThpArenaError::SyscallFailed {
+                    op: "madvise(MADV_COLLAPSE)",
+                    detail: "Cannot allocate memory (os error 12)".into(),
+                }),
+            }
+        }
+        unsafe fn collapse_huge_pages_chunk(
+            &self,
+            ptr: *mut c_void,
+            bytes: usize,
+        ) -> Result<CollapseOutcome, ThpArenaError> {
+            let base = self.arena_base.load(Ordering::Acquire);
+            let offset = (ptr as usize).saturating_sub(base);
+            let first_pmd = offset / REMOTE_ARENA_THP_BYTES;
+            let pmd_count = bytes / REMOTE_ARENA_THP_BYTES;
+            let mut collapsed = self.collapsed_pmds.lock().unwrap();
+            for pmd in first_pmd..first_pmd + pmd_count {
+                if self.uncollapsible_pmds.contains(&pmd) {
+                    return Ok(CollapseOutcome::NoContiguousMemory);
+                }
+                collapsed.insert(pmd);
+            }
+            Ok(CollapseOutcome::Collapsed)
+        }
+    }
+
+    #[test]
+    fn staged_spark_arena_survives_fragmented_collapse_with_consistent_registration_and_teardown() {
+        let _lifecycle = thp_lifecycle_test_guard();
+        assert_eq!(unregistered_thp_bytes(), 0);
+        assert_eq!(in_flight_thp_reservation_bytes(), 0);
+
+        let bytes = 3 * REMOTE_ARENA_THP_BYTES; // 6 MiB = 3 PMDs (PMD 1 uncollapsible)
+        let expected_reg =
+            registration_overhead_bytes(bytes as u64, 4096, REMOTE_ARENA_THP_BYTES as u64).unwrap();
+        let registrar = MockArenaRegistrar::new();
+
+        // 1. Engram CoordinatorRdmaWrite path (`StagedRemoteArena::allocate_with_system`)
+        let engram_sys = LifecycleThpSystem::fragmented([1]);
+        let staged = StagedRemoteArena::allocate_with_system(
+            RemoteArenaOwner::Engram,
+            bytes,
+            &engram_sys,
+            Arc::clone(&registrar),
+        )
+        .expect("Spark StagedRemoteArena must succeed on fragmented PMD ENOMEM");
+        assert!(staged.is_mr_registered());
+        assert!(!staged.is_thp_backed());
+        assert_eq!(unregistered_thp_bytes(), 0);
+        assert_eq!(in_flight_thp_reservation_bytes(), 0);
+        let smaps = staged.smaps_check().expect("smaps check present");
+        assert!(!smaps.nohuge_flag);
+        assert_eq!(smaps.rss_kib, (bytes / 1024) as u64);
+        assert_eq!(smaps.anon_huge_kib, (2 * REMOTE_ARENA_THP_BYTES / 1024) as u64);
+        assert_eq!(staged.registration_bytes(), expected_reg);
+        let ptr = staged.ptr();
+        assert_eq!(memory_ledger::tag_of(ptr), Some(RemoteArenaOwner::Engram.tag()));
+        assert_eq!(memory_ledger::tag_of(ptr + 1), Some(registration_owner_tag()));
+
+        let acc = staged.accounting();
+        assert_eq!(acc.other_bytes(), 0);
+        assert_eq!(acc.engram_bytes, bytes as u64);
+        assert_eq!(acc.registration_bytes, expected_reg);
+        let names: Vec<&str> = acc.named_entries().into_iter().map(|(n, _, _)| n).collect();
+        assert_eq!(
+            names,
+            vec![OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_REGISTRATION]
+        );
+
+        let mut committed = staged.commit();
+        assert!(!committed.is_thp_backed());
+        let serving_mr = committed.transition_engram_to_serving().unwrap();
+        assert_eq!(serving_mr.access, RemoteArenaAccess::ENGRAM_SERVING);
+        assert_eq!(committed.registration_bytes(), expected_reg);
+        committed.release().unwrap();
+        assert_eq!(registrar.live_count(), 0);
+        assert_eq!(memory_ledger::tag_of(ptr), None);
+        assert_eq!(memory_ledger::tag_of(ptr + 1), None);
+        assert_eq!(unregistered_thp_bytes(), 0);
+
+        // 2. KV HostCache path + clean abort
+        let kv_sys = LifecycleThpSystem::fragmented([0, 2]);
+        let staged_kv = StagedRemoteArena::allocate_with_system(
+            RemoteArenaOwner::Kv,
+            bytes,
+            &kv_sys,
+            Arc::clone(&registrar),
+        )
+        .expect("Spark KV StagedRemoteArena must succeed on fragmented PMD ENOMEM");
+        assert!(!staged_kv.is_thp_backed());
+        assert_eq!(
+            staged_kv.smaps_check().unwrap().anon_huge_kib,
+            (REMOTE_ARENA_THP_BYTES / 1024) as u64
+        );
+        assert_eq!(staged_kv.registration_bytes(), expected_reg);
+        let kv_names: Vec<&str> = staged_kv
+            .accounting()
+            .named_entries()
+            .into_iter()
+            .map(|(n, _, _)| n)
+            .collect();
+        assert_eq!(
+            kv_names,
+            vec![OWNER_REMOTE_ARENA_KV, OWNER_REMOTE_ARENA_REGISTRATION]
+        );
+        let kv_ptr = staged_kv.ptr();
+        staged_kv.abort().unwrap();
+        assert_eq!(registrar.live_count(), 0);
+        assert_eq!(memory_ledger::tag_of(kv_ptr), None);
+        assert_eq!(memory_ledger::tag_of(kv_ptr + 1), None);
+        assert_eq!(unregistered_thp_bytes(), 0);
+
+        // 3. Prepopulated partially-THP SparkNest-pushed arena registers cleanly via
+        //    `from_prepopulated_thp` and preserves backing on `abort_returning_arena`.
+        let push_sys = LifecycleThpSystem::fragmented([1]);
+        let pushed_thp = ThpHostArena::allocate_spark_remote_arena_with_system(
+            RemoteArenaOwner::Engram.tag(),
+            bytes,
+            &push_sys,
+        )
+        .unwrap();
+        assert!(!pushed_thp.is_thp_backed());
+        let staged_pushed = StagedRemoteArena::from_prepopulated_thp(
+            RemoteArenaOwner::Engram,
+            pushed_thp,
+            RemoteArenaAccess::ENGRAM_SERVING,
+            Arc::clone(&registrar),
+        )
+        .map_err(|(e, _)| e)
+        .expect("from_prepopulated_thp must register partially-THP Spark arena");
+        assert_eq!(staged_pushed.registration_bytes(), expected_reg);
+        assert_eq!(unregistered_thp_bytes(), 0);
+        let returned = staged_pushed
+            .abort_returning_arena()
+            .unwrap()
+            .expect("abort_returning_arena must preserve prepopulated backing");
+        assert!(!returned.is_mr_registered());
+        assert_eq!(unregistered_thp_bytes(), bytes as u64);
+        drop(returned);
+        assert_eq!(unregistered_thp_bytes(), 0);
+        assert_eq!(in_flight_thp_reservation_bytes(), 0);
+    }
+
+    #[test]
+    fn staged_spark_arena_still_fails_closed_on_thp_disabled_memlock_and_headroom() {
+        let _lifecycle = thp_lifecycle_test_guard();
+        assert_eq!(unregistered_thp_bytes(), 0);
+        assert_eq!(in_flight_thp_reservation_bytes(), 0);
+        let registrar = MockArenaRegistrar::new();
+        let bytes = 2 * REMOTE_ARENA_THP_BYTES; // 4 MiB
+
+        // 1. THP [never] -> ThpUnavailable, zero MRs, zero leaks.
+        let mut disabled = LifecycleThpSystem::fragmented([]);
+        disabled.enabled = "always madvise [never]\n".into();
+        let err = StagedRemoteArena::allocate_with_system(
+            RemoteArenaOwner::Engram,
+            bytes,
+            &disabled,
+            Arc::clone(&registrar),
+        )
+        .err()
+        .expect("THP [never] must still fail closed on Spark StagedRemoteArena");
+        assert!(matches!(err, RemoteArenaRefusal::ThpUnavailable { .. }));
+        assert_eq!(registrar.live_count(), 0);
+        assert_eq!(unregistered_thp_bytes(), 0);
+
+        // 2. Insufficient RLIMIT_MEMLOCK -> MemlockInsufficient, zero leaks.
+        let mut low_memlock = LifecycleThpSystem::fragmented([]);
+        low_memlock.memlock = Some(REMOTE_ARENA_THP_BYTES as u64);
+        let err = StagedRemoteArena::allocate_with_system(
+            RemoteArenaOwner::Kv,
+            bytes,
+            &low_memlock,
+            Arc::clone(&registrar),
+        )
+        .err()
+        .expect("insufficient RLIMIT_MEMLOCK must still fail closed");
+        assert!(matches!(err, RemoteArenaRefusal::MemlockInsufficient { .. }));
+        assert_eq!(registrar.live_count(), 0);
+        assert_eq!(unregistered_thp_bytes(), 0);
+
+        // 3. Insufficient MemAvailable -> InsufficientHeadroom, zero leaks.
+        let mut low_mem = LifecycleThpSystem::fragmented([]);
+        low_mem.meminfo = "\
+MemTotal:       10000 kB\n\
+MemFree:         1000 kB\n\
+MemAvailable:    1000 kB\n\
+Inactive(file):  1000 kB\n\
+CommitLimit:    10000 kB\n\
+Committed_AS:    1000 kB\n"
+            .into();
+        let err = StagedRemoteArena::allocate_with_system(
+            RemoteArenaOwner::Engram,
+            bytes,
+            &low_mem,
+            Arc::clone(&registrar),
+        )
+        .err()
+        .expect("insufficient MemAvailable must still fail closed");
+        assert!(matches!(err, RemoteArenaRefusal::InsufficientHeadroom { .. }));
+        assert_eq!(registrar.live_count(), 0);
+        assert_eq!(unregistered_thp_bytes(), 0);
+        assert_eq!(in_flight_thp_reservation_bytes(), 0);
     }
 }

@@ -39,8 +39,9 @@ pub use cuteafd_core::remote_arena::{
 };
 pub use cuteafd_ffi::thp_arena::{
     check_thp_admission, parse_proc_status_pinned_bytes, parse_zoneinfo_watermark_pages,
-    unregistered_thp_bytes, verify_smaps_thp, verify_thp_enabled_mode, LinuxThpSystem,
-    SmapsVmaCheck, ThpAdmissionReport, ThpArenaError, ThpHostArena, ThpSystem,
+    unregistered_thp_bytes, verify_smaps_spark_resident, verify_smaps_thp,
+    verify_thp_enabled_mode, CollapseOutcome, LinuxThpSystem, SmapsVmaCheck, ThpAdmissionReport,
+    ThpAllocationPolicy, ThpArenaError, ThpHostArena, ThpSystem, SPARK_COLLAPSE_CHUNK_BYTES,
 };
 pub use control::{
     configure_control_stream, peek_is_remote_arena_control, read_len_frame, write_len_frame,

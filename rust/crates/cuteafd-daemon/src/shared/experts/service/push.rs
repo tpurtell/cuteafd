@@ -153,6 +153,26 @@ impl PublishedRemoteEngramArena {
     }
 }
 
+/// Allocates the Spark Remote Engram host arena backing using the Spark RemoteArena THP policy
+/// (`ThpAllocationPolicy::SparkBestEffort`), which still fails closed on THP `[never]` or
+/// headroom/`RLIMIT_MEMLOCK` shortfalls while using chunked best-effort `MADV_COLLAPSE` on
+/// fragmented UMA Sparks.
+pub(super) fn allocate_remote_engram_host_arena_with_system(
+    bytes: usize,
+    sys: &dyn cuteafd_ffi::thp_arena::ThpSystem,
+) -> Result<crate::shared::memory::push_host_arena::HostArenaBacking> {
+    use crate::shared::memory::push_host_arena::HostArenaBacking;
+    use cuteafd_core::remote_arena::RemoteArenaOwner;
+
+    let thp = cuteafd_ffi::thp_arena::ThpHostArena::allocate_spark_remote_arena_with_system(
+        RemoteArenaOwner::Engram.tag(),
+        bytes,
+        sys,
+    )
+    .context("allocate 2 MiB THP Spark host arena for Remote Engram push")?;
+    HostArenaBacking::from_thp(thp)
+}
+
 /// Receives all SparkNest host-arena push passes (`Interleaved` or paired `Weights` + `Scales`)
 /// for Remote Engram into a 2 MiB THP Spark host arena, publishing ONLY after every pass
 /// commits and passes disjoint coverage verification (Decision #163).
@@ -162,8 +182,7 @@ pub(super) fn load_remote_engram_host_arena(
     remote_engram: cuteafd_transport::worker_selection::RemoteEngramSelection,
     stream: &mut TcpStream,
 ) -> Result<PublishedRemoteEngramArena> {
-    use crate::shared::memory::push_host_arena::HostArenaBacking;
-    use cuteafd_core::remote_arena::{EngramColumnMap, RemoteArenaOwner};
+    use cuteafd_core::remote_arena::EngramColumnMap;
     use cuteafd_loader::push_load::builder::EngramLayerSource;
 
     ensure!(
@@ -180,12 +199,10 @@ pub(super) fn load_remote_engram_host_arena(
         remote_engram.row_bytes
     );
     let column_map = EngramColumnMap::for_v41(remote_engram.row_bytes as usize, config.world)?;
-    let thp = cuteafd_ffi::thp_arena::ThpHostArena::allocate(
-        RemoteArenaOwner::Engram,
+    let backing = allocate_remote_engram_host_arena_with_system(
         column_map.per_rank_arena_bytes(),
-    )
-    .context("allocate 2 MiB THP Spark host arena for Remote Engram push")?;
-    let backing = HostArenaBacking::from_thp(thp)?;
+        &cuteafd_ffi::thp_arena::LinuxThpSystem,
+    )?;
     receive_remote_engram_host_arena_passes(
         library,
         &config.snapshot,

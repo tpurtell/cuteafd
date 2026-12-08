@@ -1,17 +1,26 @@
-//! Strict 2 MiB Transparent Huge Page (THP) anonymous host arena allocator (RFC #425 R2 §2, B4, I4).
+//! Transparent Huge Page (THP) anonymous host arena allocator (RFC #425 R2 §2, B4, I4).
 //!
-//! Contracts enforced:
+//! Contracts enforced across all policies:
 //! - Strictly 2 MiB-aligned size and virtual base address (`PROT_NONE` guard pages on both sides
 //!   isolate the arena VMA in `/proc/self/smaps`).
 //! - Uses `mmap(MAP_PRIVATE | MAP_ANONYMOUS)` + `mprotect(PROT_READ | PROT_WRITE)` +
-//!   `madvise(MADV_HUGEPAGE)` + base-page fault-in + `madvise(MADV_COLLAPSE)` + explicit
-//!   `/proc/self/smaps` verification (`Rss == size` and `AnonHugePages == size`, no `nh` flag).
-//! - **No 4 KiB fallback**: if 2 MiB THP is unavailable, disabled, or fails verification,
-//!   allocation refuses cleanly with a typed error and `munmap`s immediately (zero leaks).
+//!   `madvise(MADV_DONTFORK)` + `madvise(MADV_HUGEPAGE)` + base-page fault-in +
+//!   `madvise(MADV_COLLAPSE)` + explicit `/proc/self/smaps` verification.
+//! - **Policies**:
+//!   - [`ThpAllocationPolicy::Strict`]: mandatory 100% 2 MiB THP backing (`Rss == size`,
+//!     `AnonHugePages == size`, no `nh` flag; zero 4 KiB fallback).
+//!   - [`ThpAllocationPolicy::SparkBestEffort`]: for large Spark RemoteArenas (`remote-arena/kv`,
+//!     `remote-arena/engram`). Still fails closed when THP is disabled (`[never]`), unreadable, or
+//!     non-2 MiB PMD, and still certifies `Rss == size` and `nohuge_flag == false` via
+//!     `/proc/self/smaps`, while running chunked best-effort `MADV_COLLAPSE` (`64 MiB` chunks with
+//!     `2 MiB` sub-chunk fallback) so fragmented 2 MiB PMDs on UMA Sparks are skipped cleanly
+//!     instead of aborting a multi-GiB arena on the first `ENOMEM`.
+//!   - [`ThpAllocationPolicy::BestEffort`]: for small coordinator RDMA landings (`RowCache`),
+//!     tolerating THP `[never]` or `MADV_COLLAPSE` `ENOMEM` with clean 4 KiB base-page fallback.
 //! - **Zero `mlock` and zero `memory.low`**: pinning happens exclusively via RDMA `ibv_reg_mr`,
 //!   with `RLIMIT_MEMLOCK` verified upfront.
-//! - Named `memory_ledger` accounting under `Space::Pinned`, device `-1` (`remote-arena/kv` or
-//!   `remote-arena/engram`), retired automatically on drop/abort.
+//! - Named `memory_ledger` accounting under `Space::Pinned`, device `-1` (`remote-arena/kv`,
+//!   `remote-arena/engram`, or `v41/engram-row-cache`), retired automatically on drop/abort.
 
 use crate::memory_ledger::{self, Space, Tag};
 use cuteafd_core::remote_arena::{
@@ -27,6 +36,24 @@ use thiserror::Error;
 
 /// Linux UAPI `MADV_COLLAPSE` (Linux 6.1+): synchronously collapse anonymous pages into 2 MiB PMDs.
 const MADV_COLLAPSE: libc::c_int = 25;
+
+/// Bounded chunk size for Spark best-effort `MADV_COLLAPSE` sweeps (64 MiB = 32 x 2 MiB PMDs).
+///
+/// Sweeping at 64 MiB avoids issuing tens of thousands of syscalls on contiguous multi-GiB arenas
+/// while falling back to 2 MiB sub-chunks inside any chunk that returns `ENOMEM`, maximizing
+/// collapsed 2 MiB PMDs without aborting on the first fragmented PMD.
+pub const SPARK_COLLAPSE_CHUNK_BYTES: usize = 32 * REMOTE_ARENA_THP_BYTES;
+
+/// Result of one 2 MiB-aligned `madvise(MADV_COLLAPSE)` attempt on a VMA slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CollapseOutcome {
+    /// Kernel collapsed the slice (or every PMD in the slice was already 2 MiB THP).
+    Collapsed,
+    /// Kernel returned `ENOMEM` (insufficient contiguous order-9 frames for this slice).
+    NoContiguousMemory,
+    /// Kernel returned `EINVAL` (pre-6.1 kernel without `MADV_COLLAPSE` support).
+    Unsupported,
+}
 
 /// Process-wide lock serializing THP admission checks (`MemAvailable`/`CommitLimit`/
 /// `RLIMIT_MEMLOCK`) and reservation/MR-registration transitions so concurrent arena allocations
@@ -291,6 +318,35 @@ pub trait ThpSystem {
     /// `[ptr, ptr + bytes)` must be a live, 2 MiB-aligned RW anonymous mapping owned by caller.
     unsafe fn collapse_huge_pages(&self, ptr: *mut c_void, bytes: usize)
         -> Result<(), ThpArenaError>;
+
+    /// Synchronously collapses anonymous pages in one 2 MiB-aligned VMA slice `[ptr, ptr + bytes)`,
+    /// distinguishing `ENOMEM` ([`CollapseOutcome::NoContiguousMemory`]) and `EINVAL`
+    /// ([`CollapseOutcome::Unsupported`]) from fatal syscall errors (`EFAULT`, `EACCES`, etc.).
+    ///
+    /// Default implementation delegates to [`Self::collapse_huge_pages`] so minimal test doubles
+    /// continue working seamlessly without implementing both methods.
+    ///
+    /// # Safety
+    /// `[ptr, ptr + bytes)` must be a live, 2 MiB-aligned RW anonymous mapping owned by caller.
+    unsafe fn collapse_huge_pages_chunk(
+        &self,
+        ptr: *mut c_void,
+        bytes: usize,
+    ) -> Result<CollapseOutcome, ThpArenaError> {
+        // SAFETY: caller guarantees `[ptr, ptr + bytes)` is a live 2 MiB-aligned RW VMA slice.
+        match unsafe { self.collapse_huge_pages(ptr, bytes) } {
+            Ok(()) => Ok(CollapseOutcome::Collapsed),
+            Err(ThpArenaError::SyscallFailed { op, detail })
+                if op == "madvise(MADV_COLLAPSE)"
+                    && (detail.contains("os error 12")
+                        || detail.contains("Cannot allocate memory")
+                        || detail.contains("ENOMEM")) =>
+            {
+                Ok(CollapseOutcome::NoContiguousMemory)
+            }
+            Err(err) => Err(err),
+        }
+    }
 }
 
 /// Real Linux procfs/sysfs/rlimit system probe.
@@ -395,18 +451,37 @@ impl ThpSystem for LinuxThpSystem {
     ) -> Result<(), ThpArenaError> {
         // Retry briefly only on transient EAGAIN; ENOMEM or other errors fail closed immediately
         // (no 4 KiB fallback).
+        // SAFETY: caller guarantees `[ptr, ptr + bytes)` is a live 2 MiB-aligned RW VMA.
+        match unsafe { self.collapse_huge_pages_chunk(ptr, bytes)? } {
+            CollapseOutcome::Collapsed | CollapseOutcome::Unsupported => Ok(()),
+            CollapseOutcome::NoContiguousMemory => Err(ThpArenaError::SyscallFailed {
+                op: "madvise(MADV_COLLAPSE)",
+                detail: io::Error::from_raw_os_error(libc::ENOMEM).to_string(),
+            }),
+        }
+    }
+
+    unsafe fn collapse_huge_pages_chunk(
+        &self,
+        ptr: *mut c_void,
+        bytes: usize,
+    ) -> Result<CollapseOutcome, ThpArenaError> {
+        // Retry briefly only on transient EAGAIN; report ENOMEM distinctly so chunked Spark
+        // collapse can bisect/skip fragmented PMDs while still propagating fatal errors
+        // (`EFAULT`, `EACCES`, persistent `EAGAIN`, etc.).
         for attempt in 0..3 {
-            // SAFETY: caller guarantees `[ptr, ptr + bytes)` is a live 2 MiB-aligned RW VMA.
+            // SAFETY: caller guarantees `[ptr, ptr + bytes)` is a live 2 MiB-aligned RW VMA slice.
             if unsafe { libc::madvise(ptr, bytes, MADV_COLLAPSE) } == 0 {
-                return Ok(());
+                return Ok(CollapseOutcome::Collapsed);
             }
             let err = io::Error::last_os_error();
             match err.raw_os_error() {
-                Some(libc::EINVAL) => return Ok(()),
+                Some(libc::EINVAL) => return Ok(CollapseOutcome::Unsupported),
                 Some(libc::EAGAIN) if attempt < 2 => {
                     std::thread::yield_now();
                     continue;
                 }
+                Some(libc::ENOMEM) => return Ok(CollapseOutcome::NoContiguousMemory),
                 _ => {
                     return Err(ThpArenaError::SyscallFailed {
                         op: "madvise(MADV_COLLAPSE)",
@@ -566,8 +641,15 @@ pub fn parse_proc_status_pinned_bytes(status: &str) -> Result<u64, ThpArenaError
 /// Allocation policy for [`ThpHostArena`].
 ///
 /// - [`Self::Strict`]: mandatory 100% 2 MiB THP backing (`MADV_COLLAPSE` + `/proc/self/smaps`
-///   certification; zero 4 KiB fallback). Required for large Spark RemoteArenas
-///   (`remote-arena/kv`, `remote-arena/engram`) where NIC MTT compactness is mandatory.
+///   certification; zero 4 KiB fallback).
+/// - [`Self::SparkBestEffort`]: policy for large Spark RemoteArenas (`remote-arena/kv`,
+///   `remote-arena/engram`). Still fails closed when THP is disabled (`[never]`), unreadable, or
+///   `hpage_pmd_size != 2 MiB`, and still enforces 2 MiB guard-isolated alignment, `MADV_DONTFORK`,
+///   `MemAvailable`/`CommitLimit`/`RLIMIT_MEMLOCK` admission, `/proc/self/smaps` residency
+///   (`Rss == bytes`, `nohuge_flag == false`), and exact `memory_ledger` accounting. Runs chunked
+///   best-effort `MADV_COLLAPSE` (`64 MiB` chunks falling back to `2 MiB` sub-chunks on `ENOMEM`)
+///   so fragmented UMA Sparks maximize 2 MiB THP coverage without aborting startup on the first
+///   uncollapsible PMD.
 /// - [`Self::BestEffort`]: requests 2 MiB THP (`MADV_HUGEPAGE`, optional `MADV_COLLAPSE` when
 ///   THP is enabled), and falls back cleanly to resident 4 KiB base pages on fragmented hosts
 ///   (e.g. `MADV_COLLAPSE` `ENOMEM`, partial `AnonHugePages`, or THP `[never]`) while still
@@ -577,6 +659,7 @@ pub fn parse_proc_status_pinned_bytes(status: &str) -> Result<u64, ThpArenaError
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThpAllocationPolicy {
     Strict,
+    SparkBestEffort,
     BestEffort,
 }
 
@@ -607,7 +690,7 @@ fn check_thp_admission_locked(
     }
 
     let thp_usable = match policy {
-        ThpAllocationPolicy::Strict => {
+        ThpAllocationPolicy::Strict | ThpAllocationPolicy::SparkBestEffort => {
             let enabled = sys.read_thp_enabled()?;
             verify_thp_enabled_mode(&enabled)?;
             let pmd_size = sys.read_hpage_pmd_size()?;
@@ -839,6 +922,114 @@ pub fn verify_smaps_thp(
     Ok(check)
 }
 
+/// Parses `/proc/self/smaps` and certifies that the isolated VMA `[start, start + bytes)` is
+/// 100% resident (`Rss == bytes/1024`), does not carry the `nh` (`MADV_NOHUGEPAGE`) VmFlag, and
+/// reports a valid `AnonHugePages <= Rss`. Permits partial 2 MiB THP backing (`AnonHugePages < Rss`)
+/// for [`ThpAllocationPolicy::SparkBestEffort`] on fragmented UMA Sparks.
+pub fn verify_smaps_spark_resident(
+    smaps: &str,
+    start: usize,
+    bytes: usize,
+) -> Result<SmapsVmaCheck, ThpArenaError> {
+    if bytes == 0 || bytes % REMOTE_ARENA_THP_BYTES != 0 {
+        return Err(ThpArenaError::InvalidSize { bytes });
+    }
+    let expected_kib = (bytes / 1024) as u64;
+    let Some(check) = parse_smaps_vma_fields(smaps, start, bytes) else {
+        return Err(ThpArenaError::SmapsVerificationFailed {
+            detail: format!(
+                "isolated VMA [{start:#x}, {:#x}) ({bytes} B) not found in /proc/self/smaps",
+                start + bytes
+            ),
+        });
+    };
+    if check.nohuge_flag || check.rss_kib != expected_kib || check.anon_huge_kib > expected_kib {
+        return Err(ThpArenaError::SmapsVerificationFailed {
+            detail: format!(
+                "VMA [{start:#x}, +{bytes}) failed Spark resident/THP smaps verification: expected_kib={expected_kib}, rss_kib={}, anon_huge_kib={}, kernel_page_kib={}, mmu_page_kib={}, nohuge={}",
+                check.rss_kib,
+                check.anon_huge_kib,
+                check.kernel_page_kib,
+                check.mmu_page_kib,
+                check.nohuge_flag,
+            ),
+        });
+    }
+    Ok(check)
+}
+
+/// Summary of one chunked best-effort `MADV_COLLAPSE` sweep across a Spark RemoteArena VMA.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CollapseChunkStats {
+    collapsed_chunks: usize,
+    skipped_pmds: usize,
+    unsupported: bool,
+}
+
+/// Sweeps `[ptr, ptr + bytes)` in [`SPARK_COLLAPSE_CHUNK_BYTES`] (64 MiB) chunks, falling back to
+/// 2 MiB sub-chunks inside any chunk that returns `ENOMEM`, skipping only 2 MiB PMDs that genuinely
+/// return `ENOMEM`, breaking immediately on `EINVAL` (pre-6.1 kernel), and propagating fatal errors
+/// (`EFAULT`, `EACCES`, etc.) immediately.
+///
+/// # Safety
+/// `[ptr, ptr + bytes)` must be a live, 2 MiB-aligned RW anonymous VMA owned exclusively by caller.
+unsafe fn collapse_huge_pages_chunked(
+    sys: &dyn ThpSystem,
+    ptr: *mut c_void,
+    bytes: usize,
+) -> Result<CollapseChunkStats, ThpArenaError> {
+    debug_assert_eq!(bytes % REMOTE_ARENA_THP_BYTES, 0);
+    debug_assert_eq!((ptr as usize) % REMOTE_ARENA_THP_BYTES, 0);
+
+    let mut stats = CollapseChunkStats::default();
+    let base = ptr as usize;
+    let mut offset = 0usize;
+
+    while offset < bytes {
+        let chunk_len = (bytes - offset).min(SPARK_COLLAPSE_CHUNK_BYTES);
+        let chunk_ptr = (base + offset) as *mut c_void;
+        // SAFETY: `[chunk_ptr, chunk_ptr + chunk_len)` is a 2 MiB-aligned subrange of caller's live RW VMA.
+        match unsafe { sys.collapse_huge_pages_chunk(chunk_ptr, chunk_len)? } {
+            CollapseOutcome::Collapsed => {
+                stats.collapsed_chunks += 1;
+            }
+            CollapseOutcome::Unsupported => {
+                stats.unsupported = true;
+                break;
+            }
+            CollapseOutcome::NoContiguousMemory => {
+                if chunk_len == REMOTE_ARENA_THP_BYTES {
+                    stats.skipped_pmds += 1;
+                } else {
+                    let mut sub_offset = 0usize;
+                    while sub_offset < chunk_len {
+                        let pmd_ptr = (base + offset + sub_offset) as *mut c_void;
+                        // SAFETY: `[pmd_ptr, pmd_ptr + 2 MiB)` is a 2 MiB-aligned PMD inside caller's live RW VMA.
+                        match unsafe {
+                            sys.collapse_huge_pages_chunk(pmd_ptr, REMOTE_ARENA_THP_BYTES)?
+                        } {
+                            CollapseOutcome::Collapsed => {
+                                stats.collapsed_chunks += 1;
+                            }
+                            CollapseOutcome::NoContiguousMemory => {
+                                stats.skipped_pmds += 1;
+                            }
+                            CollapseOutcome::Unsupported => {
+                                stats.unsupported = true;
+                                return Ok(stats);
+                            }
+                        }
+                        sub_offset += REMOTE_ARENA_THP_BYTES;
+                    }
+                }
+            }
+        }
+        offset += chunk_len;
+    }
+
+    Ok(stats)
+}
+
 fn parse_smaps_header_range(line: &str) -> Option<(usize, usize)> {
     let range = line.split_whitespace().next()?;
     let (start_hex, end_hex) = range.split_once('-')?;
@@ -891,10 +1082,15 @@ impl Drop for RawMmapGuard {
 /// `Space::Pinned` with an explicit owner tag (`remote-arena/kv`, `remote-arena/engram`, or
 /// `v41/engram-row-cache`).
 ///
-/// Spark remote arenas use [`Self::allocate`] / [`Self::allocate_with_system`] (strict 100%
-/// 2 MiB THP, fail-closed on `MADV_COLLAPSE` failure). Small coordinator RDMA landings (such as
-/// `RowCache`) may use [`Self::allocate_best_effort`] / [`Self::allocate_best_effort_with_system`]
-/// so fragmented coordinator hosts fall back cleanly to 4 KiB base pages without aborting startup.
+/// - [`Self::allocate`] / [`Self::allocate_with_system`]: strict 100% 2 MiB THP (fail-closed on
+///   any `MADV_COLLAPSE` failure or partial `AnonHugePages`).
+/// - [`Self::allocate_spark_remote_arena`] / [`Self::allocate_spark_remote_arena_with_system`]:
+///   Spark RemoteArena allocation (`ThpAllocationPolicy::SparkBestEffort`) — still fails closed on
+///   THP `[never]`, wrong PMD size, headroom/memlock shortfall, fatal syscall errors, or invalid
+///   `smaps` residency/`nh`, while running chunked best-effort `MADV_COLLAPSE` so fragmented UMA
+///   Sparks maximize 2 MiB THP coverage cleanly.
+/// - [`Self::allocate_best_effort`] / [`Self::allocate_best_effort_with_system`]: small coordinator
+///   RDMA landings (such as `RowCache`), tolerating THP `[never]` and `MADV_COLLAPSE` `ENOMEM`.
 pub struct ThpHostArena {
     reservation: NonNull<c_void>,
     reservation_bytes: usize,
@@ -941,6 +1137,41 @@ impl ThpHostArena {
         sys: &dyn ThpSystem,
     ) -> Result<Self, ThpArenaError> {
         Self::allocate_with_system_inner(tag, bytes, sys, || {}, || {})
+    }
+
+    /// Allocates a Spark RemoteArena host arena (`ThpAllocationPolicy::SparkBestEffort`) for
+    /// `owner` (`remote-arena/kv` or `remote-arena/engram`) on the current Linux Spark host.
+    ///
+    /// Fails closed when THP is disabled (`[never]`), unreadable, or non-2 MiB PMD, and enforces
+    /// all 2 MiB guard-isolated alignment, `MADV_DONTFORK`, `MemAvailable`/`CommitLimit`/
+    /// `RLIMIT_MEMLOCK` admission, `/proc/self/smaps` residency (`Rss == bytes`, `nohuge_flag == false`),
+    /// and exact `memory_ledger` invariants, while running chunked best-effort `MADV_COLLAPSE`
+    /// (`64 MiB` chunks with `2 MiB` sub-chunk fallback) to maximize 2 MiB THP coverage on
+    /// fragmented UMA Sparks without aborting on the first `ENOMEM`.
+    #[track_caller]
+    pub fn allocate_spark_remote_arena(
+        owner: RemoteArenaOwner,
+        bytes: usize,
+    ) -> Result<Self, ThpArenaError> {
+        Self::allocate_spark_remote_arena_with_system(owner.tag(), bytes, &LinuxThpSystem)
+    }
+
+    /// Allocates a Spark RemoteArena host arena (`ThpAllocationPolicy::SparkBestEffort`) with an
+    /// explicit `memory_ledger::Tag` and injectable [`ThpSystem`] probe.
+    #[track_caller]
+    pub fn allocate_spark_remote_arena_with_system(
+        tag: Tag,
+        bytes: usize,
+        sys: &dyn ThpSystem,
+    ) -> Result<Self, ThpArenaError> {
+        Self::allocate_with_policy_inner(
+            tag,
+            bytes,
+            sys,
+            ThpAllocationPolicy::SparkBestEffort,
+            || {},
+            || {},
+        )
     }
 
     /// Allocates a best-effort 2 MiB THP host arena (`MADV_HUGEPAGE` + best-effort
@@ -1094,7 +1325,7 @@ impl ThpHostArena {
             if unsafe { libc::madvise(data_ptr, bytes, libc::MADV_HUGEPAGE) } != 0 {
                 let err = io::Error::last_os_error();
                 match policy {
-                    ThpAllocationPolicy::Strict => {
+                    ThpAllocationPolicy::Strict | ThpAllocationPolicy::SparkBestEffort => {
                         return Err(ThpArenaError::SyscallFailed {
                             op: "madvise(MADV_HUGEPAGE)",
                             detail: err.to_string(),
@@ -1172,6 +1403,61 @@ impl ThpHostArena {
                     }
                 };
                 (check, true)
+            }
+            ThpAllocationPolicy::SparkBestEffort => {
+                // Fast path: if MADV_HUGEPAGE fault-in already backed 100% of the VMA with 2 MiB
+                // PMDs, skip MADV_COLLAPSE completely. Still fail closed if `/proc/self/smaps`
+                // cannot be read, misses the VMA, reports `nh`, or lacks full residency.
+                let initial_smaps = sys.read_self_smaps_for(inner_addr, bytes)?;
+                let (check, thp_backed, stats) =
+                    match verify_smaps_thp(&initial_smaps, inner_addr, bytes) {
+                        Ok(check) => {
+                            drop(collapse_scratch_guard);
+                            (check, true, CollapseChunkStats::default())
+                        }
+                        Err(_) => {
+                            let pre_check =
+                                verify_smaps_spark_resident(&initial_smaps, inner_addr, bytes)?;
+                            debug_assert!(pre_check.anon_huge_kib < pre_check.rss_kib);
+                            // SAFETY: `[data_ptr, data_ptr + bytes)` is a live 2 MiB-aligned RW VMA.
+                            let stats =
+                                unsafe { collapse_huge_pages_chunked(sys, data_ptr, bytes)? };
+                            drop(collapse_scratch_guard);
+                            let smaps_text = sys.read_self_smaps_for(inner_addr, bytes)?;
+                            let check =
+                                verify_smaps_spark_resident(&smaps_text, inner_addr, bytes)?;
+                            let thp_backed = check.anon_huge_kib == check.rss_kib;
+                            (check, thp_backed, stats)
+                        }
+                    };
+                let anon_huge_mib = check.anon_huge_kib as f64 / 1024.0;
+                let total_mib = bytes as f64 / (1024.0 * 1024.0);
+                let thp_pct = (check.anon_huge_kib as f64 * 100.0) / (check.rss_kib as f64);
+                if thp_backed {
+                    tracing::info!(
+                        tag = tag.owner,
+                        bytes,
+                        anon_huge_mib,
+                        total_mib,
+                        thp_pct,
+                        collapsed_chunks = stats.collapsed_chunks,
+                        skipped_pmds = stats.skipped_pmds,
+                        "Spark RemoteArena allocated with 100% 2 MiB THP backing"
+                    );
+                } else {
+                    tracing::warn!(
+                        tag = tag.owner,
+                        bytes,
+                        anon_huge_mib,
+                        total_mib,
+                        thp_pct,
+                        collapsed_chunks = stats.collapsed_chunks,
+                        skipped_pmds = stats.skipped_pmds,
+                        collapse_unsupported = stats.unsupported,
+                        "Spark RemoteArena allocated with partial 2 MiB THP backing after chunked MADV_COLLAPSE"
+                    );
+                }
+                (check, thp_backed)
             }
             ThpAllocationPolicy::BestEffort => {
                 if !thp_usable {
@@ -1292,9 +1578,9 @@ impl ThpHostArena {
 
     /// Returns `true` iff `/proc/self/smaps` certified 100% 2 MiB THP backing.
     ///
-    /// Always `true` for strict Spark RemoteArenas (`allocate` / `allocate_with_system`), and
-    /// `false` when [`Self::allocate_best_effort`] fell back to 4 KiB/mixed base pages on a
-    /// fragmented coordinator host.
+    /// Always `true` for strict allocations (`allocate` / `allocate_with_system`); `true` when
+    /// [`Self::allocate_spark_remote_arena`] or [`Self::allocate_best_effort`] achieved 100% 2 MiB
+    /// THP and `false` when partial 2 MiB THP + 4 KiB base pages remain on a fragmented host.
     pub fn is_thp_backed(&self) -> bool {
         self.thp_backed
     }
@@ -2613,5 +2899,434 @@ VmFlags: rd wr mr mw me ac hg\n",
         ));
         assert_eq!(unregistered_thp_bytes(), 0);
         assert_eq!(in_flight_thp_reservation_bytes(), 0);
+    }
+
+    /// Stateful mock `ThpSystem` modeling chunked `MADV_COLLAPSE` on a fragmented UMA Spark:
+    /// tracks exact `(offset, len)` collapse calls, tracks which 2 MiB PMDs succeeded vs returned
+    /// `ENOMEM`, and reports matching `/proc/self/smaps` `AnonHugePages` and `Rss`.
+    struct FragmentedSparkThpSystem {
+        base_page: usize,
+        enabled: String,
+        pmd_size: u64,
+        meminfo: String,
+        zoneinfo: String,
+        overcommit: i32,
+        memlock: Option<u64>,
+        proc_status: Option<String>,
+        nohuge_flag: bool,
+        rss_override_kib: Option<u64>,
+        initial_huge_pmds: std::collections::BTreeSet<usize>,
+        uncollapsible_pmds: std::collections::BTreeSet<usize>,
+        fatal_collapse_error: Option<String>,
+        unsupported_collapse: bool,
+        arena_base: std::sync::atomic::AtomicUsize,
+        collapsed_pmds: Mutex<std::collections::BTreeSet<usize>>,
+        collapse_calls: Mutex<Vec<(usize, usize)>>,
+    }
+
+    impl FragmentedSparkThpSystem {
+        fn new(
+            initial_huge_pmds: impl IntoIterator<Item = usize>,
+            uncollapsible_pmds: impl IntoIterator<Item = usize>,
+        ) -> Self {
+            let initial: std::collections::BTreeSet<usize> = initial_huge_pmds.into_iter().collect();
+            let base = FakeThpSystem::healthy();
+            Self {
+                base_page: base.base_page,
+                enabled: base.enabled,
+                pmd_size: base.pmd_size,
+                meminfo: base.meminfo,
+                zoneinfo: base.zoneinfo,
+                overcommit: base.overcommit,
+                memlock: base.memlock,
+                proc_status: base.proc_status,
+                nohuge_flag: false,
+                rss_override_kib: None,
+                collapsed_pmds: Mutex::new(initial.clone()),
+                initial_huge_pmds: initial,
+                uncollapsible_pmds: uncollapsible_pmds.into_iter().collect(),
+                fatal_collapse_error: None,
+                unsupported_collapse: false,
+                arena_base: std::sync::atomic::AtomicUsize::new(0),
+                collapse_calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<(usize, usize)> {
+            self.collapse_calls.lock().unwrap().clone()
+        }
+    }
+
+    impl ThpSystem for FragmentedSparkThpSystem {
+        fn base_page_size(&self) -> Result<usize, ThpArenaError> {
+            Ok(self.base_page)
+        }
+        fn read_thp_enabled(&self) -> Result<String, ThpArenaError> {
+            Ok(self.enabled.clone())
+        }
+        fn read_hpage_pmd_size(&self) -> Result<u64, ThpArenaError> {
+            Ok(self.pmd_size)
+        }
+        fn read_meminfo(&self) -> Result<String, ThpArenaError> {
+            Ok(self.meminfo.clone())
+        }
+        fn read_zoneinfo(&self) -> Result<String, ThpArenaError> {
+            Ok(self.zoneinfo.clone())
+        }
+        fn read_overcommit_memory(&self) -> Result<i32, ThpArenaError> {
+            Ok(self.overcommit)
+        }
+        fn memlock_limit_bytes(&self) -> Result<Option<u64>, ThpArenaError> {
+            Ok(self.memlock)
+        }
+        fn read_self_status(&self) -> Result<Option<String>, ThpArenaError> {
+            Ok(self.proc_status.clone())
+        }
+        fn read_self_smaps(&self) -> Result<String, ThpArenaError> {
+            Ok(String::new())
+        }
+        fn read_self_smaps_for(&self, start: usize, bytes: usize) -> Result<String, ThpArenaError> {
+            self.arena_base.store(start, Ordering::Release);
+            let total_pmds = bytes / REMOTE_ARENA_THP_BYTES;
+            let kib = (bytes / 1024) as u64;
+            let rss_kib = self.rss_override_kib.unwrap_or(kib);
+            let huge_pmds = self
+                .collapsed_pmds
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|&&idx| idx < total_pmds)
+                .count() as u64;
+            let anon_huge_kib = huge_pmds * (REMOTE_ARENA_THP_BYTES as u64 / 1024);
+            let flags = if self.nohuge_flag {
+                "rd wr mr mw me ac nh"
+            } else {
+                "rd wr mr mw me ac hg"
+            };
+            Ok(format!(
+                "{start:x}-{:x} rw-p 00000000 00:00 0\n\
+Size:               {kib} kB\n\
+KernelPageSize:        4 kB\n\
+MMUPageSize:           4 kB\n\
+Rss:                {rss_kib} kB\n\
+AnonHugePages:      {anon_huge_kib} kB\n\
+VmFlags: {flags}\n",
+                start + bytes
+            ))
+        }
+        unsafe fn collapse_huge_pages(
+            &self,
+            ptr: *mut c_void,
+            bytes: usize,
+        ) -> Result<(), ThpArenaError> {
+            match unsafe { self.collapse_huge_pages_chunk(ptr, bytes)? } {
+                CollapseOutcome::Collapsed | CollapseOutcome::Unsupported => Ok(()),
+                CollapseOutcome::NoContiguousMemory => Err(ThpArenaError::SyscallFailed {
+                    op: "madvise(MADV_COLLAPSE)",
+                    detail: "Cannot allocate memory (os error 12)".into(),
+                }),
+            }
+        }
+        unsafe fn collapse_huge_pages_chunk(
+            &self,
+            ptr: *mut c_void,
+            bytes: usize,
+        ) -> Result<CollapseOutcome, ThpArenaError> {
+            let base = self.arena_base.load(Ordering::Acquire);
+            let offset = (ptr as usize).saturating_sub(base);
+            self.collapse_calls.lock().unwrap().push((offset, bytes));
+            if let Some(detail) = &self.fatal_collapse_error {
+                return Err(ThpArenaError::SyscallFailed {
+                    op: "madvise(MADV_COLLAPSE)",
+                    detail: detail.clone(),
+                });
+            }
+            if self.unsupported_collapse {
+                return Ok(CollapseOutcome::Unsupported);
+            }
+            let first_pmd = offset / REMOTE_ARENA_THP_BYTES;
+            let pmd_count = bytes / REMOTE_ARENA_THP_BYTES;
+            let mut collapsed = self.collapsed_pmds.lock().unwrap();
+            // Mirror Linux kernel `madvise_collapse()`: walk PMDs in order, collapsing each until
+            // hitting the first uncollapsible PMD and aborting the call with ENOMEM.
+            for pmd in first_pmd..first_pmd + pmd_count {
+                if self.uncollapsible_pmds.contains(&pmd) && !self.initial_huge_pmds.contains(&pmd)
+                {
+                    return Ok(CollapseOutcome::NoContiguousMemory);
+                }
+                collapsed.insert(pmd);
+            }
+            Ok(CollapseOutcome::Collapsed)
+        }
+    }
+
+    #[test]
+    fn spark_remote_arena_fails_closed_on_thp_disabled_memlock_headroom_smaps_and_fatal_collapse() {
+        let _ledger = memory_ledger::test_guard();
+        assert_eq!(unregistered_thp_bytes(), 0);
+        assert_eq!(in_flight_thp_reservation_bytes(), 0);
+        let bytes = 2 * REMOTE_ARENA_THP_BYTES; // 4 MiB
+        let tag = RemoteArenaOwner::Engram.tag();
+
+        // 1. THP disabled ([never]) MUST still fail closed on Spark RemoteArena.
+        let mut disabled = FragmentedSparkThpSystem::new([], []);
+        disabled.enabled = "always madvise [never]\n".into();
+        let err = ThpHostArena::allocate_spark_remote_arena_with_system(tag, bytes, &disabled)
+            .err()
+            .expect("Spark RemoteArena must fail closed when THP is [never]");
+        assert!(matches!(err, ThpArenaError::ThpUnavailable { .. }));
+        assert_eq!(unregistered_thp_bytes(), 0);
+        assert_eq!(in_flight_thp_reservation_bytes(), 0);
+
+        // 2. Wrong hpage_pmd_size MUST still fail closed.
+        let mut wrong_pmd = FragmentedSparkThpSystem::new([], []);
+        wrong_pmd.pmd_size = 64 * 1024;
+        assert!(matches!(
+            ThpHostArena::allocate_spark_remote_arena_with_system(tag, bytes, &wrong_pmd),
+            Err(ThpArenaError::ThpUnavailable { .. })
+        ));
+        assert_eq!(unregistered_thp_bytes(), 0);
+        assert_eq!(in_flight_thp_reservation_bytes(), 0);
+
+        // 3. Insufficient RLIMIT_MEMLOCK MUST still fail closed with zero leaks.
+        let mut low_memlock = FragmentedSparkThpSystem::new([], []);
+        low_memlock.memlock = Some(REMOTE_ARENA_THP_BYTES as u64);
+        assert!(matches!(
+            ThpHostArena::allocate_spark_remote_arena_with_system(tag, bytes, &low_memlock),
+            Err(ThpArenaError::MemlockInsufficient { .. })
+        ));
+        assert_eq!(unregistered_thp_bytes(), 0);
+        assert_eq!(in_flight_thp_reservation_bytes(), 0);
+
+        // 4. Insufficient MemAvailable MUST still fail closed with zero leaks.
+        let mut low_mem = FragmentedSparkThpSystem::new([], []);
+        low_mem.meminfo = "\
+MemTotal:       10000 kB\n\
+MemFree:         1000 kB\n\
+MemAvailable:    1000 kB\n\
+Inactive(file):  1000 kB\n\
+CommitLimit:    10000 kB\n\
+Committed_AS:    1000 kB\n"
+            .into();
+        assert!(matches!(
+            ThpHostArena::allocate_spark_remote_arena_with_system(tag, bytes, &low_mem),
+            Err(ThpArenaError::InsufficientHeadroom { .. })
+        ));
+        assert_eq!(unregistered_thp_bytes(), 0);
+        assert_eq!(in_flight_thp_reservation_bytes(), 0);
+
+        // 5. VMA marked `nh` (MADV_NOHUGEPAGE) MUST fail closed via smaps verification.
+        let mut nohuge = FragmentedSparkThpSystem::new([], []);
+        nohuge.nohuge_flag = true;
+        assert!(matches!(
+            ThpHostArena::allocate_spark_remote_arena_with_system(tag, bytes, &nohuge),
+            Err(ThpArenaError::SmapsVerificationFailed { .. })
+        ));
+        assert!(nohuge.calls().is_empty(), "nh VMA must fail closed before collapse");
+        assert_eq!(unregistered_thp_bytes(), 0);
+        assert_eq!(in_flight_thp_reservation_bytes(), 0);
+
+        // 6. Non-resident VMA (Rss < bytes) MUST fail closed via smaps verification.
+        let mut short_rss = FragmentedSparkThpSystem::new([], []);
+        short_rss.rss_override_kib = Some((bytes / 1024 - 4) as u64);
+        assert!(matches!(
+            ThpHostArena::allocate_spark_remote_arena_with_system(tag, bytes, &short_rss),
+            Err(ThpArenaError::SmapsVerificationFailed { .. })
+        ));
+        assert_eq!(unregistered_thp_bytes(), 0);
+        assert_eq!(in_flight_thp_reservation_bytes(), 0);
+
+        // 7. Fatal MADV_COLLAPSE syscall error (e.g. EFAULT / EACCES, NOT ENOMEM) MUST propagate
+        //    and roll back cleanly with zero ledger/counter leaks.
+        let mut fatal = FragmentedSparkThpSystem::new([], []);
+        fatal.fatal_collapse_error = Some("Bad address (os error 14)".into());
+        let fatal_err = ThpHostArena::allocate_spark_remote_arena_with_system(tag, bytes, &fatal)
+            .err()
+            .expect("fatal EFAULT during MADV_COLLAPSE must fail closed");
+        assert!(matches!(
+            fatal_err,
+            ThpArenaError::SyscallFailed {
+                op: "madvise(MADV_COLLAPSE)",
+                ..
+            }
+        ));
+        assert_eq!(unregistered_thp_bytes(), 0);
+        assert_eq!(in_flight_thp_reservation_bytes(), 0);
+        let leaked = memory_ledger::allocations()
+            .into_iter()
+            .filter(|rec| rec.key.tag == tag)
+            .count();
+        assert_eq!(leaked, 0);
+    }
+
+    #[test]
+    fn spark_remote_arena_chunked_collapse_maximizes_thp_on_fragmented_host() {
+        let _ledger = memory_ledger::test_guard();
+        assert_eq!(unregistered_thp_bytes(), 0);
+        assert_eq!(in_flight_thp_reservation_bytes(), 0);
+        let tag = RemoteArenaOwner::Engram.tag();
+
+        // 1. Multi-chunk fragmented arena: 70 MiB (35 x 2 MiB PMDs = one 64 MiB chunk + one 6 MiB
+        //    tail chunk). Only 5 PMDs are initially THP; PMDs {3, 27} in chunk 0 and PMD {33} in
+        //    chunk 1 return ENOMEM. Chunked collapse must fall back to 2 MiB sub-chunks inside
+        //    each failing chunk, collapsing all 32 remaining PMDs (64 MiB / 70 MiB = 91.4% THP)
+        //    while skipping ONLY the 3 genuinely fragmented PMDs.
+        let total_pmds = 35usize;
+        let bytes = total_pmds * REMOTE_ARENA_THP_BYTES; // 70 MiB
+        let fragmented = FragmentedSparkThpSystem::new([0, 1, 2, 10, 34], [3, 27, 33]);
+
+        // Strict allocation on the exact same fragmented host MUST still fail closed!
+        let strict_err = ThpHostArena::allocate_with_system(tag, bytes, &fragmented)
+            .err()
+            .expect("strict ThpHostArena::allocate must still fail closed on ENOMEM");
+        assert!(matches!(
+            strict_err,
+            ThpArenaError::SyscallFailed {
+                op: "madvise(MADV_COLLAPSE)",
+                ..
+            }
+        ));
+        assert_eq!(unregistered_thp_bytes(), 0);
+        assert_eq!(in_flight_thp_reservation_bytes(), 0);
+
+        // Fresh fragmented system for SparkBestEffort allocation.
+        let fragmented = FragmentedSparkThpSystem::new([0, 1, 2, 10, 34], [3, 27, 33]);
+        let mut arena =
+            ThpHostArena::allocate_spark_remote_arena_with_system(tag, bytes, &fragmented)
+                .expect("SparkBestEffort must succeed across chunked ENOMEM fragmentation");
+        let ptr = arena.as_ptr() as usize;
+        assert_eq!(ptr % REMOTE_ARENA_THP_BYTES, 0);
+        assert_eq!(arena.len(), bytes);
+        assert!(!arena.is_thp_backed(), "partial THP (32/35 PMDs) must report is_thp_backed=false");
+
+        let smaps = arena.smaps_check();
+        assert!(!smaps.nohuge_flag);
+        assert_eq!(smaps.rss_kib, (bytes / 1024) as u64);
+        assert_eq!(
+            smaps.anon_huge_kib,
+            ((total_pmds - 3) * REMOTE_ARENA_THP_BYTES / 1024) as u64,
+            "chunked collapse must maximize collapsed 2 MiB PMDs (32 of 35)"
+        );
+        assert!(smaps.anon_huge_kib < smaps.rss_kib);
+
+        let calls = fragmented.calls();
+        // Chunk 0: 1 x 64 MiB (ENOMEM) + 32 x 2 MiB sub-chunks;
+        // Chunk 1: 1 x 6 MiB (ENOMEM) + 3 x 2 MiB sub-chunks => 37 total calls.
+        assert_eq!(calls[0], (0, SPARK_COLLAPSE_CHUNK_BYTES));
+        assert_eq!(calls[1], (0, REMOTE_ARENA_THP_BYTES));
+        assert_eq!(calls[33], (SPARK_COLLAPSE_CHUNK_BYTES, 3 * REMOTE_ARENA_THP_BYTES));
+        assert_eq!(calls.len(), 1 + 32 + 1 + 3);
+
+        // Admission, ledger, and counter invariants remain exact.
+        assert_eq!(in_flight_thp_reservation_bytes(), 0);
+        assert_eq!(unregistered_thp_bytes(), bytes as u64);
+        assert_eq!(
+            arena.admission().registration_estimate_bytes,
+            registration_overhead_bytes(bytes as u64, 4096, REMOTE_ARENA_THP_BYTES as u64).unwrap()
+        );
+        assert_eq!(memory_ledger::tag_of(ptr), Some(tag));
+        let ledger_bytes: usize = memory_ledger::snapshot()
+            .rows
+            .iter()
+            .filter(|r| r.key.space == Space::Pinned && r.key.tag == tag)
+            .map(|r| r.bytes)
+            .sum();
+        assert_eq!(ledger_bytes, bytes);
+
+        // Verify RW access across chunk boundary, MR registration transitions, and clean drop.
+        arena.as_mut_slice()[0] = 0x11;
+        arena.as_mut_slice()[SPARK_COLLAPSE_CHUNK_BYTES] = 0x22;
+        arena.as_mut_slice()[bytes - 1] = 0x33;
+        assert_eq!(arena.as_slice()[0], 0x11);
+        assert_eq!(arena.as_slice()[SPARK_COLLAPSE_CHUNK_BYTES], 0x22);
+        assert_eq!(arena.as_slice()[bytes - 1], 0x33);
+        arena.set_mr_registered(true);
+        assert_eq!(unregistered_thp_bytes(), 0);
+        arena.set_mr_registered(false);
+        assert_eq!(unregistered_thp_bytes(), bytes as u64);
+        drop(arena);
+        assert_eq!(memory_ledger::tag_of(ptr), None);
+        assert_eq!(unregistered_thp_bytes(), 0);
+        assert_eq!(in_flight_thp_reservation_bytes(), 0);
+
+        // 2. Contiguous multi-chunk host (128 MiB = 2 x 64 MiB chunks, 0 bad PMDs, 0% initial THP):
+        //    Must issue ONLY 2 chunk syscalls (zero 2 MiB fallback) and reach 100% THP.
+        let bytes_128m = 2 * SPARK_COLLAPSE_CHUNK_BYTES;
+        let contiguous = FragmentedSparkThpSystem::new([], []);
+        let arena_100 =
+            ThpHostArena::allocate_spark_remote_arena_with_system(tag, bytes_128m, &contiguous)
+                .expect("contiguous multi-chunk Spark arena must collapse cleanly");
+        assert!(arena_100.is_thp_backed());
+        assert_eq!(arena_100.smaps_check().anon_huge_kib, (bytes_128m / 1024) as u64);
+        assert_eq!(
+            contiguous.calls(),
+            vec![
+                (0, SPARK_COLLAPSE_CHUNK_BYTES),
+                (SPARK_COLLAPSE_CHUNK_BYTES, SPARK_COLLAPSE_CHUNK_BYTES),
+            ]
+        );
+        drop(arena_100);
+        assert_eq!(unregistered_thp_bytes(), 0);
+
+        // 3. Fast path: already 100% 2 MiB THP after MADV_HUGEPAGE fault-in issues 0 collapse calls.
+        let bytes_4m = 2 * REMOTE_ARENA_THP_BYTES;
+        let already_huge = FragmentedSparkThpSystem::new([0, 1], []);
+        let arena_fast =
+            ThpHostArena::allocate_spark_remote_arena_with_system(tag, bytes_4m, &already_huge)
+                .expect("already-100% THP arena must succeed via fast path");
+        assert!(arena_fast.is_thp_backed());
+        assert!(already_huge.calls().is_empty());
+        drop(arena_fast);
+        assert_eq!(unregistered_thp_bytes(), 0);
+
+        // 4. Pre-6.1 kernel returning EINVAL (Unsupported) stops sweep after 1 call and keeps
+        //    the initial MADV_HUGEPAGE backing verified via smaps.
+        let mut pre_61 = FragmentedSparkThpSystem::new([0], []);
+        pre_61.unsupported_collapse = true;
+        let arena_einval =
+            ThpHostArena::allocate_spark_remote_arena_with_system(tag, bytes_4m, &pre_61)
+                .expect("EINVAL (Unsupported) must break sweep cleanly and verify smaps");
+        assert!(!arena_einval.is_thp_backed());
+        assert_eq!(arena_einval.smaps_check().anon_huge_kib, (REMOTE_ARENA_THP_BYTES / 1024) as u64);
+        assert_eq!(pre_61.calls().len(), 1);
+        drop(arena_einval);
+        assert_eq!(unregistered_thp_bytes(), 0);
+    }
+
+    #[test]
+    fn real_linux_spark_remote_arena_allocation_or_clean_refusal() {
+        let _ledger = memory_ledger::test_guard();
+        let bytes = REMOTE_ARENA_THP_BYTES; // 2 MiB
+        match ThpHostArena::allocate_spark_remote_arena(RemoteArenaOwner::Engram, bytes) {
+            Ok(arena) => {
+                let ptr = arena.as_ptr() as usize;
+                assert_eq!(ptr % REMOTE_ARENA_THP_BYTES, 0);
+                assert!(!arena.smaps_check().nohuge_flag);
+                assert_eq!(arena.smaps_check().rss_kib, (bytes / 1024) as u64);
+                assert!(arena.smaps_check().anon_huge_kib <= arena.smaps_check().rss_kib);
+                assert_eq!(
+                    arena.is_thp_backed(),
+                    arena.smaps_check().anon_huge_kib == arena.smaps_check().rss_kib
+                );
+                assert_eq!(memory_ledger::tag_of(ptr), Some(RemoteArenaOwner::Engram.tag()));
+                drop(arena);
+                assert_eq!(memory_ledger::tag_of(ptr), None);
+                assert_eq!(unregistered_thp_bytes(), 0);
+            }
+            Err(err) => {
+                assert!(
+                    matches!(
+                        err,
+                        ThpArenaError::ThpUnavailable { .. }
+                            | ThpArenaError::AdmissionDataMissing { .. }
+                            | ThpArenaError::MemlockInsufficient { .. }
+                            | ThpArenaError::InsufficientHeadroom { .. }
+                    ),
+                    "unexpected real-Linux Spark RemoteArena error: {err:?}"
+                );
+                assert_eq!(unregistered_thp_bytes(), 0);
+                assert_eq!(in_flight_thp_reservation_bytes(), 0);
+            }
+        }
     }
 }
