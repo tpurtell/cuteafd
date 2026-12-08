@@ -78,7 +78,10 @@ impl<'a> BmsRank<'a> {
         let bms = BmsPrograms::new(prefix, layout).context("BMS rank of a non-BMS record")?;
         let MlaPrograms { open_write, seals } = bind_mla(device, programs, &bms.shared, bms.owner, owners.rows)?;
         let operands = Allocation::new(device, owners.operands.bytes(), Tag::workspace("hy4/bms-operands"))?;
-        let seal_list = Allocation::new(device, usize::try_from(owners.seal_bytes()?)?, Tag::workspace("hy4/bms-seal-list"))?;
+        let seal_list = {
+            let _owner = cuteafd_ffi::memory_ledger::owner(cuteafd_core::KV_BMS_SEAL_LIST_OWNER);
+            Allocation::new(device, usize::try_from(owners.seal_bytes()?)?, Tag::workspace("hy4/bms-seal-list"))?
+        };
         let uploads = HostAllocation::new(device.library, owners.uploads.bytes(), Tag::staging("hy4/bms-uploads"))?;
         let latent = owners.operands.view("latent").context("BMS operand view latent missing")?;
         let launch_rows = slice_buf(operands.buffer, latent.offset(), latent.bytes())?.ptr;

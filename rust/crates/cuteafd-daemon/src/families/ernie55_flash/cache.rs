@@ -784,9 +784,13 @@ impl<'a> CacheRank<'a> {
             Some(Allocation::new(device, draft_size, Tag::prefix("ernie55_flash/dspark-marks"))?)
         } else { None };
         let bms = match (geometry.bms_staging()?, geometry.bms_seal_list(stage_rows)?) {
-            (Some(staging), Some(list)) => Some(BmsOwners { staging,
-                buffer: allocate(staging.bytes()?, cuteafd_core::KV_BMS_STAGING_OWNER)?,
-                seal_list: allocate(list.bytes()?, cuteafd_core::KV_BMS_SEAL_LIST_OWNER)? }),
+            (Some(staging), Some(list)) => {
+                // Each owned by its BMS name, for the reconciliation owner rows.
+                let owned = |bytes, owner| { let _owner = cuteafd_ffi::memory_ledger::owner(owner); allocate(bytes, owner) };
+                Some(BmsOwners { staging,
+                    buffer: owned(staging.bytes()?, cuteafd_core::KV_BMS_STAGING_OWNER)?,
+                    seal_list: owned(list.bytes()?, cuteafd_core::KV_BMS_SEAL_LIST_OWNER)? })
+            }
             _ => None,
         };
         let copies = PrefixCopies::new(device.library, vec![readers.iter()

@@ -653,6 +653,7 @@ fn publish<E: Encoder, M: Clone + Default>(stats: &Mutex<serde_json::Value>, req
         *stats = serde_json::json!({ "draft_policy": history::snapshot(),"requests": requests, "generated_tokens": generated, "active": active,
             "prefilling": prefilling, "prefix_cache": prefix_stats, "verify": verify.snapshot(), "kv_reserve": reserve.snapshot(stalled),
             "media": media.stats(prefix_stats.media_key_collisions, preparer.map_or(0, |p| p.memo_hits()))});
+        add_host_cache(&mut stats, &prefix_stats, cache.host_config());
     }
     // Sampled once, outside the stats lock, after the first request retires so a
     // settled device is measured rather than a partial decode step. Silent when
@@ -660,6 +661,35 @@ fn publish<E: Encoder, M: Clone + Default>(stats: &Mutex<serde_json::Value>, req
     if requests > 0 {
         static FIRST: std::sync::Once = std::sync::Once::new();
         crate::shared::probe::first_request(&FIRST, requests, || crate::shared::memory_report::reconcile::capture("first_request"));
+    }
+}
+
+/// The host prefix tier's counters and effective config at the top level of `/v1/stats`, in the
+/// V4.1 shape (`host_cache`, `host_cache_config`; both `null` without a host tier).
+fn add_host_cache(stats: &mut serde_json::Value, prefix: &cuteafd_engine::prefix::PrefixStats,
+    config: Option<&cuteafd_hostcache::config::Config>) {
+    stats["host_cache"] = serde_json::json!(prefix.host);
+    stats["host_cache_config"] = serde_json::json!(config);
+}
+
+#[cfg(test)]
+mod host_cache_stats_tests {
+    #[test]
+    fn host_tier_counters_publish_at_the_top_level_like_v41() {
+        let mut stats = serde_json::json!({"prefix_cache": {}});
+        super::add_host_cache(&mut stats, &Default::default(), None);
+        assert!(stats["host_cache"].is_null() && stats["host_cache_config"].is_null(), "{stats}");
+        let host = cuteafd_hostcache::metrics::Snapshot { stores_completed: 3, store_bytes: 4096, restores: 2,
+            restore_bytes: 2048, host_hits: 2, device_evictions: 5, ..Default::default() };
+        let prefix = cuteafd_engine::prefix::PrefixStats { host: Some(host), ..Default::default() };
+        let config = cuteafd_hostcache::config::Config::default();
+        super::add_host_cache(&mut stats, &prefix, Some(&config));
+        for (key, value) in [("stores_completed", 3), ("store_bytes", 4096), ("restores", 2), ("restore_bytes", 2048),
+            ("host_hits", 2), ("device_evictions", 5)] {
+            assert_eq!(stats["host_cache"][key], value, "{key}");
+        }
+        assert_eq!(stats["host_cache_config"], serde_json::to_value(&config).unwrap());
+        assert!(stats["prefix_cache"].is_object());
     }
 }
 

@@ -116,6 +116,8 @@ impl<'a> Hy4CacheRank<'a> {
             // One open page per request slot and DSA layer.
             let staging = BmsStaging::new(sequences, dsa_layers, KV_BMS_MLA_CHANNELS, decode_rows)?;
             let bytes = usize::try_from(staging.bytes()?)?;
+            // Named for the reconciliation owner rows, as every BMS family names its open pages.
+            let _owner = cuteafd_ffi::memory_ledger::owner(cuteafd_core::KV_BMS_STAGING_OWNER);
             Some((Allocation::new(device, bytes, Tag::kv("hy4_flash/bms-staging"))?, staging))
         } else {
             None

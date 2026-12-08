@@ -97,7 +97,10 @@ impl<'a> Hy4CacheRank<'a> {
         let bms = bms.map(|(staging, mark_slots)| -> Result<BmsState<'a>> {
             ensure!(staging.slots >= sequences && staging.layers == kv_layers, "Hy4 BMS staging {staging:?} does not \
                 stage {sequences} request slots of {kv_layers} layers");
-            let buffer = Allocation::new(device, usize::try_from(staging.bytes()?)?, Tag::kv("hy4/bms-staging"))?;
+            let buffer = {
+                let _owner = cuteafd_ffi::memory_ledger::owner(cuteafd_core::KV_BMS_STAGING_OWNER);
+                Allocation::new(device, usize::try_from(staging.bytes()?)?, Tag::kv("hy4/bms-staging"))?
+            };
             let marks = (mark_slots > 0).then(|| {
                 let bytes = mark_slots.checked_mul(staging.mark_segment().bytes()).context("Hy4 BMS marks overflow")?;
                 Allocation::new(device, bytes, Tag::prefix("hy4/prefix-marks"))

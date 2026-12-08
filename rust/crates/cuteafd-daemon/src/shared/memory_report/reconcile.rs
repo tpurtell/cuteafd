@@ -210,13 +210,15 @@ pub(crate) fn capture(stage: &str) {
     }
     let worker_samples = workers().lock().unwrap_or_else(|e| e.into_inner()).clone();
     let graph_samples = crate::shared::decode_graph::device::snapshots();
-    let Some(value) = capture_with(stage, &inputs, &worker_samples,
+    let Some(mut value) = capture_with(stage, &inputs, &worker_samples,
         &memory_ledger::fault::device_memory_observer,
         &|device, sample| sample.and_then(|(free, total, _)| {
             crate::shared::decode_graph::device::refreshed_arena(device, free as u64, total as u64)
         }).or_else(|| graph_samples.iter().find(|sample| sample.device == device)
             .map(|sample| (sample.level.unwrap_or(sample.charged), sample.charged))))
         else { return };
+    let allocations = memory_ledger::allocations();
+    attach_owner_ledgers(&mut value, |device| ledger_owner_rows(&allocations, device));
     tracing::info!(target: "cuteafd::memory", record = %value, "memory admission reconciliation");
     let qualification = {
         let mut guard = records().lock().unwrap_or_else(|e| e.into_inner());
@@ -231,6 +233,33 @@ pub(crate) fn capture(stage: &str) {
                 "memory admission reconciliation qualification failed"
             );
         }
+    }
+}
+
+/// Measured device bytes per accounting owner (a [`memory_ledger::owner`] guard, such as the
+/// BMS `kv bms open pages` and `kv bms seal list` owners) on one physical device, from the live
+/// ledger: `[{"owner", "bytes", "allocations"}]`, sorted by owner. Diagnostic only, like every
+/// reconciliation sample.
+fn ledger_owner_rows(records: &[memory_ledger::AllocationRecord], device: i32) -> Vec<Value> {
+    let mut owners = BTreeMap::<&str, (u64, u64)>::new();
+    for record in records.iter().filter(|record| record.key.space == Space::Device && record.key.device == device) {
+        if let Some(owner) = record.key.owner {
+            let entry = owners.entry(owner).or_default();
+            entry.0 += record.bytes as u64;
+            entry.1 += 1;
+        }
+    }
+    owners.into_iter().map(|(owner, (bytes, allocations))| json!({"owner": owner, "bytes": bytes,
+        "allocations": allocations})).collect()
+}
+
+/// Publish each RTX row's measured owner rows (`allocations`) for its physical device.
+fn attach_owner_ledgers(value: &mut Value, owners_on: impl Fn(i32) -> Vec<Value>) {
+    for row in value["devices"].as_array_mut().into_iter().flatten() {
+        if !row["device"].as_str().is_some_and(|id| id.starts_with("rtx")) { continue; }
+        let Some(device) = row["provenance"]["device_sample"]["device"].as_i64()
+            .and_then(|device| i32::try_from(device).ok()) else { continue };
+        row["allocations"] = Value::Array(owners_on(device));
     }
 }
 
@@ -1162,6 +1191,31 @@ pub(crate) fn qualify_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rtx_rows_publish_measured_owner_rows_for_their_physical_device() {
+        use memory_ledger::{AllocationRecord, Key, MemoryKind};
+        let record = |device: i32, space: Space, owner: Option<&'static str>, bytes: usize, address: usize| AllocationRecord {
+            address, bytes, endpoint: None,
+            key: Key { space, device, tag: memory_ledger::tag(MemoryKind::Kv, "hy4_flash/bms-staging"),
+                scope: "kv", owner, tensor: None, format: None },
+        };
+        let open = cuteafd_core::KV_BMS_STAGING_OWNER;
+        let seals = cuteafd_core::KV_BMS_SEAL_LIST_OWNER;
+        let records = [record(1, Space::Device, Some(open), 4096, 1), record(1, Space::Device, Some(open), 1024, 2),
+            record(1, Space::Device, Some(seals), 80, 3), record(1, Space::Device, None, 1 << 20, 4),
+            record(1, Space::Pinned, Some(seals), 80, 5), record(0, Space::Device, Some(open), 9, 6)];
+        assert_eq!(ledger_owner_rows(&records, 1), vec![
+            json!({"owner": open, "bytes": 5120, "allocations": 2}),
+            json!({"owner": seals, "bytes": 80, "allocations": 1})]);
+        assert!(ledger_owner_rows(&records, 7).is_empty());
+        let mut value = json!({"stage": "ready", "devices": [
+            {"device": "rtx0", "provenance": {"device_sample": {"device": 1}}},
+            {"device": "spark0", "provenance": {}}]});
+        attach_owner_ledgers(&mut value, |device| ledger_owner_rows(&records, device));
+        assert_eq!(value["devices"][0]["allocations"][0]["owner"], open);
+        assert_eq!(value["devices"][0]["allocations"][1]["bytes"], 80);
+        assert!(value["devices"][1].get("allocations").is_none());
+    }
     #[test]
     fn qwen4_moe_ready_reconciles_named_preweight_occupancy_once() {
         use cuteafd_core::memory_layout::{Basis, Category, Item};
