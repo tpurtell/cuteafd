@@ -44,17 +44,19 @@ family_kv_caches() {
       # Mistral Large 4's bundled mtp_dspark is an MLA drafter with windowed rings (no i4).
       if [[ "$checkpoint_family" == mistral_large4 ]]; then echo 'DRAFT_KV_CACHE fp8 bf16 i8'; else echo 'DRAFT_KV_CACHE fp8 bf16'; fi
       ;;
-    ernie55_flash) printf '%s\n' 'MLA_KV_CACHE i8 bf16 fp8 i8:i8 i4 i4:i8' 'DRAFT_KV_CACHE fp8' ;;
+    ernie55_flash) printf '%s\n' 'MLA_KV_CACHE i8 bf16 fp8 i8:i8 i4 i4:i8 i4m i4m:i8' 'DRAFT_KV_CACHE fp8' ;;
     # NoPE records: no RoPE storage to name.
     glm5_flash) printf '%s\n' 'MLA_KV_CACHE fp8 bf16 i8 i4' 'DRAFT_KV_CACHE fp8 bf16' ;;
     # Kimi's DRAFT_KV_CACHE names the block dSpark's GQA planes (fp8, bf16) or the MLA
     # DFlash2 drafters' windowed MLA records (also i8; no i4).
     kimi_k3) printf '%s\n' 'MLA_KV_CACHE fp8 bf16 i8 i8:i8 i4 i4:i8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
-    hy4) echo 'MLA_KV_CACHE fp8 bf16 i8 i8:i8 i4 i4:i8' ;;
+    # i4m and i4m:i8 are the opt-in BMS pages (one GPU).
+    hy4) echo 'MLA_KV_CACHE fp8 bf16 i8 i8:i8 i4 i4:i8 i4m i4m:i8' ;;
     # The SWA-512 ring is an MLA record of its own: integer launches default to i8/i8 (and
     # pair MLA_KV_CACHE=i8|i8:i8|i4|i4:i8 with SWA_KV_CACHE=i8; the ring's RoPE key follows
-    # MLA_KV_CACHE); non-integer launches match (fp8/fp8 or bf16/bf16).
-    hy4_flash) printf '%s\n' 'MLA_KV_CACHE i8 bf16 fp8 i8:i8 i4 i4:i8' 'SWA_KV_CACHE i8 bf16 fp8' ;;
+    # MLA_KV_CACHE); non-integer launches match (fp8/fp8 or bf16/bf16). The opt-in BMS pages
+    # (i4m, i4m:i8; one GPU) are DSA records only and pair with SWA_KV_CACHE=i8 likewise.
+    hy4_flash) printf '%s\n' 'MLA_KV_CACHE i8 bf16 fp8 i8:i8 i4 i4:i8 i4m i4m:i8' 'SWA_KV_CACHE i8 bf16 fp8' ;;
     qwen4) echo 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4' ;;
     qwen4_moe) echo 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4' ;;
     qwen3_5) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4' 'DRAFT_KV_CACHE i8 bf16 fp8' ;;

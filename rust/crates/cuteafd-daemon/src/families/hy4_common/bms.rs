@@ -71,8 +71,6 @@ impl<'a> BmsRank<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(family: &'static str, prefix: &str, gpu: usize, stream: Rc<Stream<'a>>, cache: Rc<dyn BmsCache + 'a>,
         layers: usize, programs: &Programs<'a>, layout: MlaKvLayout, owners: BmsOwners) -> Result<Self> {
-        // Refused before anything is bound or allocated (serve refused it before startup).
-        crate::shared::bms_kernels::require_mla_engine(family, layout)?;
         let device = stream.device;
         let (staging_buffer, staging) = cache.bms_staging().context("BMS rank without open-page staging")?;
         ensure!(staging == owners.staging && staging.layers == layers,
@@ -243,6 +241,57 @@ mod tests {
             }
         }
         assert_eq!(bound, fixture.iter().filter(|entry| entry["family"] == "hy4" || entry["family"] == "hy4_flash").count());
+    }
+
+    /// Every BMS program a one-GPU Hy4 or Hy4-flash launch loads, with and without the DFly2
+    /// drafter, is a SparkInfer Wave E export (#421) at the operands and scalars the engine binds:
+    /// the pre-pass, the paged DSA reader, the drafter's flat K1 pack and attention and the
+    /// recall gather that decodes sealed pages into K1 records. Each record program passes the
+    /// record check its load takes, and the TP2 partials and page gathers exist for both models.
+    #[test]
+    fn one_gpu_bms_launches_load_the_wave_e_exports() {
+        use crate::shared::bms_wave_e;
+        use cuteafd_core::{check_installed_programs, MlaBmsProgram};
+        use cuteafd_loader::families::hy4_bms::{LATENT_POINTERS, LATENT_STEM};
+        use cuteafd_loader::families::hy4_flash::records::{record_programs as flash_programs, KvFormats};
+        use cuteafd_loader::families::hy4_records::RecordScope;
+        const ATTENTION: &[&str] = &["query", "kv_cache", "page_table", "cache_seqlens", "cu_seqlens_q", "attn", "lse", "scratch"];
+        const PACK: &[&str] = &["q_a", "kv_a", "q_norm", "kv_norm", "slots", "positions", "inv_freq", "q_resid", "kv_cache"];
+        let manifest = bms_wave_e::manifest();
+        for layout in [MlaKvLayout::I4m, MlaKvLayout::I4mRopeI8] {
+            let ring = if layout == MlaKvLayout::I4m { MlaKvLayout::I8 } else { MlaKvLayout::I8RopeI8 };
+            for draft_tp in [None, Some(1)] {
+                let scope = RecordScope { gpus: 1, context_split: false, draft_tp };
+                for (prefix, programs) in [("hy4", cuteafd_loader::families::hy4::records::record_programs(layout, scope)),
+                    ("hy4f", flash_programs(KvFormats { dsa: layout, swa: ring }, scope))] {
+                    let bms: std::collections::BTreeMap<_, _> = programs.into_iter().filter(|(_, record)| *record == layout).collect();
+                    let stem = |name: &str| name.split_once('_').unwrap().1.trim_end_matches(&format!("_{}", layout.program_tag()))
+                        .to_string();
+                    for name in bms.keys() {
+                        let spec = bms_wave_e::spec(name);
+                        let pointers: &[&str] = match stem(name).as_str() {
+                            LATENT_STEM => LATENT_POINTERS,
+                            "mla_dsa_decode" | "draft_attention" => ATTENTION,
+                            "mla_rank_norm_pack" => PACK,
+                            "draft_gather" => &["pool", "table", "staging"],
+                            other => MlaBmsProgram::ALL.into_iter().find(|program| program.stem() == other)
+                                .unwrap_or_else(|| panic!("{name}: unexpected BMS program")).pointers(),
+                        };
+                        assert_eq!(spec.pointers, pointers, "{name}");
+                        assert!(name.starts_with(prefix) && spec.capacity_rows > 0, "{name}");
+                    }
+                    let records = bms.into_iter().filter(|(name, _)| !name.ends_with(LATENT_STEM)).collect();
+                    assert_eq!(check_installed_programs(&manifest, &records), Default::default(), "{prefix} {layout:?}");
+                }
+            }
+            for (prefix, half) in [("hy42", 32), ("hy4f2", 16)] {
+                let tag = layout.program_tag();
+                for name in [format!("{prefix}_mla_dsa_partial_{tag}_h0"), format!("{prefix}_mla_dsa_partial_{tag}_h{half}"),
+                    format!("{prefix}_paged_staging_gather_kv_{tag}"), format!("{prefix}_mla_dsa_decode_{tag}")] {
+                    layout.require_program_record(&name, &bms_wave_e::spec(&name).geometry).unwrap();
+                }
+            }
+        }
     }
 
     #[test]

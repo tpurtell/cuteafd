@@ -2359,7 +2359,9 @@ fi
 # Hy4 serves fp8 (default), bf16, and opt-in integer records (i8, i8:i8, i4, i4:i8;
 # cuteafd_core::HY4_K2_MLA_KV_SERVING). Hy4-flash defaults to i8/i8 and serves the 4
 # GPU-qualified integer pairs (MLA_KV_CACHE=i8|i8:i8|i4|i4:i8 with SWA_KV_CACHE=i8;
-# HY4_FLASH_K2_MLA_KV_SERVING) plus matched fp8/fp8 and bf16/bf16. Both families validate
+# HY4_FLASH_K2_MLA_KV_SERVING) plus matched fp8/fp8 and bf16/bf16. Both also take the opt-in
+# BMS pages (MLA_KV_CACHE=i4m, i4m:i8) on one GPU; Hy4-flash pairs them with SWA_KV_CACHE=i8.
+# Both families validate
 # launch regime (placement, decode width, bundled DFly2 / TP2_DFLASH, and installed
 # PROGRAMS.json coverage) below once coordinator split is resolved, before --restart stops
 # any running service.
@@ -2584,7 +2586,7 @@ fi
 if [[ "$family" == hy4_flash ]]; then
   hy4_check_rtx=$((1 + head_split))
   hy4_kv_int=0
-  case "$hy4_kv" in i8|i8:i8|i4|i4:i8) hy4_kv_int=1 ;; esac
+  case "$hy4_kv" in i8|i8:i8|i4|i4:i8|i4m|i4m:i8) hy4_kv_int=1 ;; esac
   hy4_swa_int=0
   [[ "$hy4_swa_kv" != i8 ]] || hy4_swa_int=1
   if [[ "$hy4_swa_kv" == fp8 && "$hy4_kv" != fp8 ]]; then
@@ -2593,7 +2595,7 @@ if [[ "$family" == hy4_flash ]]; then
     release_die "hy4_flash SWA_KV_CACHE=fp8 is only the MLA layers' own FP8 record (set SWA_KV_CACHE=$hy4_expected_swa with MLA_KV_CACHE=$hy4_kv); nothing was stopped"
   fi
   if ((hy4_kv_int != hy4_swa_int)); then
-    release_die "hy4_flash integer KV requires integer records on both MLA and SWA layers (qualified integer pairs: MLA_KV_CACHE=i8|i8:i8|i4|i4:i8 with SWA_KV_CACHE=i8; got MLA_KV_CACHE=$hy4_kv, SWA_KV_CACHE=$hy4_swa_kv); nothing was stopped"
+    release_die "hy4_flash integer KV requires integer records on both MLA and SWA layers (qualified integer pairs: MLA_KV_CACHE=i8|i8:i8|i4|i4:i8|i4m|i4m:i8 with SWA_KV_CACHE=i8; got MLA_KV_CACHE=$hy4_kv, SWA_KV_CACHE=$hy4_swa_kv); nothing was stopped"
   fi
   if ((!hy4_kv_int && !hy4_swa_int)) && [[ "$hy4_swa_kv" != "$hy4_kv" ]]; then
     release_die "hy4_flash non-integer sliding-window layers must match MLA_KV_CACHE: SWA_KV_CACHE=$hy4_swa_kv and MLA_KV_CACHE=$hy4_kv must match (allowed non-integer pairs: fp8/fp8, bf16/bf16); nothing was stopped"

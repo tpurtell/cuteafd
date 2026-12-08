@@ -512,6 +512,41 @@ mod tests {
         assert_eq!(bound, fixture.iter().filter(|entry| entry["family"] == "ernie55_flash").count());
     }
 
+    /// Every BMS program an ERNIE launch binds (both KV-A strides) is a SparkInfer Wave E export
+    /// (#418): the pre-pass, the shared Option (a) writer and seals and the sparse MLA-DSA reader
+    /// pass their loader contracts, operands, scalars and page geometry included; the reader
+    /// reads the same `selected` / `lengths` as the record readers, so the DSA index and top-k
+    /// path is unchanged. The context partials (unused: BMS refuses ContextSplit) match too, and
+    /// a manifest listing the Wave E exports clears the launch's kernel gate.
+    #[test]
+    fn bms_launches_bind_the_wave_e_exports() {
+        use crate::shared::bms_wave_e;
+        use cuteafd_core::MlaKvLayout;
+        use cuteafd_loader::families::ernie55_flash::programs::{context_contracts, mla_contracts};
+        let exported = bms_wave_e::names("ernie55_flash");
+        let mut bound = std::collections::BTreeSet::new();
+        for format in [MlaKvLayout::I4m, MlaKvLayout::I4mRopeI8] {
+            let [_, attention] = mla_program_names(format, 576);
+            for stride in [576, 640] {
+                let [latent, reader] = mla_program_names(format, stride);
+                assert_eq!(reader, attention);
+                for contract in mla_contracts(format, stride) {
+                    let bms = contract.name == latent || contract.name == reader || contract.name.contains("_mla_bms_");
+                    if !bms { assert!(!exported.contains(&contract.name), "{}", contract.name); continue; }
+                    contract.validate(&bms_wave_e::spec(&contract.name), 4096, 1048576)
+                        .unwrap_or_else(|error| panic!("{}: {error:#}", contract.name));
+                    bound.insert(contract.name);
+                }
+            }
+            let partial = format!("ernie55_context_partial_{}", format.program_tag());
+            let contract = context_contracts(format).into_iter().find(|c| c.name == partial).unwrap();
+            contract.validate(&bms_wave_e::spec(&partial), 4096, 1048576).unwrap();
+        }
+        // Each pre-pass (two strides), and per record the writer, both seals and the reader.
+        assert_eq!(bound.len(), 2 + 2 * 4, "{bound:?}");
+        assert!(bound.iter().all(|name| exported.contains(name)));
+    }
+
     use super::*;
 
     #[test]

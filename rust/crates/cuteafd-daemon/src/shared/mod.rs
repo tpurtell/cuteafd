@@ -4,6 +4,8 @@ pub(crate) mod activation_trace;
 pub(crate) mod api;
 pub(crate) mod bms_kernels;
 pub(crate) mod bms_seal;
+#[cfg(test)]
+pub(crate) mod bms_wave_e;
 pub(crate) mod console;
 pub(crate) mod checkpoint_read;
 pub(crate) mod malloc_tune;

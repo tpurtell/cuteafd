@@ -287,3 +287,34 @@ def test_packed_integer_rank_norm_pre_catalog_guard_is_scoped(exporter, monkeypa
     _, work = exporter.build_worklist(exporter.parse_args(argv + ["--geometry", "kimik3,kimik31"]), props)
     assert ("kimik3", "mla_packed_rank_norm_i8_m4096") in {(family, stem) for family, stem, *_ in work}
     assert ("kimik31", "mla_packed_rank_norm_i4_i8_m4096") in {(family, stem) for family, stem, *_ in work}
+
+
+# The SparkInfer Wave E BMS exports the daemon's Rust tests check its bindings against.
+WAVE_E = ROOT / "rust/crates/cuteafd-daemon/tests/fixtures/ernie_hy4_bms_programs_32c99937.json"
+
+
+def test_hy4_bms_pages_export_exactly_the_one_gpu_programs(exporter, hy4, monkeypatch):
+    """#421: on the pinned SparkInfer (Wave E), one-GPU Hy4 and Hy4-flash export, per BMS record,
+    the shared open-page writer and seals, the paged DSA reader and DFly2's pack, attention and
+    recall gather, plus the record-independent pre-pass: the Wave E names (no ``*_live`` twin, no
+    TP2 partial or page gather), each at the inventory's capacity and record. They follow every
+    existing program and precede the K2 records; two-GPU exports and a pin without the inventory
+    add none."""
+    import json
+    wave_e = {entry["name"]: entry for entry in json.loads(WAVE_E.read_text())["programs"]}
+    for family, make in (("hy4f", hy4.programs), ("hy4", hy4.hy4_programs)):
+        bms = hy4.bms_programs(family, 1, DECODE, 4096)
+        names = {f"{family}_{stem}" for stem, *_ in bms}
+        expected = {name for name in wave_e if name.startswith(f"{family}_") and not name.endswith("_live")}
+        assert names == expected and len(names) == 15, family
+        for stem, op, params, _ in bms:
+            entry = wave_e[f"{family}_{stem}"]
+            assert op == stem and params["max_rows"] == entry["capacity_rows"], stem
+            assert params.get("kv_cache") == entry["geometry"].get("kv_cache"), stem
+        assert hy4.bms_programs(family, 2, DECODE, 4096) == []
+        listed = [stem for stem, *_ in make(1, DECODE, 4096, CONTEXT, rope_records(ALL))]
+        existing = [stem for stem, *_ in make(1, DECODE, 4096, CONTEXT, ())]
+        assert listed[:len(existing)] == existing and set(listed[len(existing) - len(bms):len(existing)]) == {s for s, *_ in bms}
+    from b12x.integration.cuteafd import hy4_mla
+    monkeypatch.delattr(hy4_mla, "hy4_bms_program_inventory")
+    assert hy4.bms_programs("hy4", 1, DECODE, 4096) == [] and hy4.bms_programs("hy4f", 1, DECODE, 4096) == []

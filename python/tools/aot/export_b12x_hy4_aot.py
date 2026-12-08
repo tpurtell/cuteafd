@@ -351,6 +351,42 @@ def kv_builders(family: str, tp: int, records, *, decode_rows: int, max_rows: in
     return entries
 
 
+# The daemon's BMS program stems (``hy4/records.rs``, ``hy4_flash/records.rs``,
+# ``hy4_bms.rs``): the pre-pass, the shared open-page writer and seals, the paged DSA reader,
+# and DFly2's flat K1 pack, attention and recall gather.
+BMS_STEMS = ("mla_bms_latent", "mla_bms_open_write_", "mla_bms_seal_", "mla_bms_seal_from_", "mla_dsa_decode_",
+             "mla_rank_norm_pack_", "draft_attention_", "draft_gather_")
+
+
+def bms_builders(family: str, tp: int, *, decode_rows: int, max_rows: int):
+    """Opt-in BMS pages (``MLA_KV_CACHE=i4m`` / ``i4m:i8``, RFC #402, #421) on the DSA layers of a
+    one-GPU Hy4 (``hy4``) or Hy4-flash (``hy4f``) launch, after every existing program and before
+    the K2 records of ``kv_builders`` (exported whatever ``--mla-kv-caches`` names): name ->
+    (kv_cache or None, capacity, compiler), exactly the programs the daemon loads, from
+    SparkInfer's opt-in inventory. Two-GPU BMS launches are refused (no ContextSplit page
+    synchronization), so TP2 exports none, and Hy4 takes no ``*_live`` twins. A pin without the
+    Hy4 BMS kernels exports none of them, so a BMS launch keeps failing closed."""
+    from b12x.integration.cuteafd import hy4_mla
+    if tp != 1 or not hasattr(hy4_mla, "hy4_bms_program_inventory"):
+        return {}
+    inventory = hy4_mla.hy4_bms_program_inventory(family=family, tp=tp, include_bms=True, max_rows=max_rows,
+                                                  decode_rows=decode_rows, include_live=False)
+    entries = {}
+    for name, (capacity, build) in inventory.items():
+        stem = name.removeprefix(f"{family}_")
+        if stem.startswith(BMS_STEMS):
+            kv_cache = None if stem == "mla_bms_latent" else ("i4m:i8" if stem.endswith("_i4m_i8") else "i4m:bf16")
+            entries[stem] = (kv_cache, capacity, build)
+    return entries
+
+
+def bms_programs(family: str, tp: int, decode_rows: int, max_rows: int):
+    """``bms_builders`` as dispatcher entries."""
+    return [(name, name, {"max_rows": capacity, **({"kv_cache": kv_cache} if kv_cache else {})}, build)
+            for name, (kv_cache, capacity, build) in bms_builders(
+                family, tp, decode_rows=decode_rows, max_rows=max_rows).items()]
+
+
 def programs(tp: int, decode_rows: int, max_rows: int, max_context: int, records=()):
     """Entries for the shared Programs dispatcher in export_b12x_dsv4_aot.py (``records``: the
     K2 integer MLA records of ``kv_builders``, after every existing program)."""
@@ -365,9 +401,10 @@ def programs(tp: int, decode_rows: int, max_rows: int, max_context: int, records
         for name, build in builders(
             tp, group, decode_rows=decode_rows, max_rows=max_rows, max_context=max_context
         ).items()
-    ] + [(name, name, {"max_rows": capacity(name), "kv_cache": kv_cache}, build)
-         for name, (kv_cache, build) in kv_builders(
-             "hy4f", tp, records, decode_rows=decode_rows, max_rows=max_rows, max_context=max_context).items()]
+    ] + bms_programs("hy4f", tp, decode_rows, max_rows) + [
+        (name, name, {"max_rows": capacity(name), "kv_cache": kv_cache}, build)
+        for name, (kv_cache, build) in kv_builders(
+            "hy4f", tp, records, decode_rows=decode_rows, max_rows=max_rows, max_context=max_context).items()]
 
 
 def hy4_builders(tp: int, group: str, *, decode_rows: int = 64, max_rows: int = 4096, max_context: int = 1048576):
@@ -574,9 +611,10 @@ def hy4_programs(tp: int, decode_rows: int, max_rows: int, max_context: int, rec
         for name, build in hy4_builders(
             tp, group, decode_rows=decode_rows, max_rows=max_rows, max_context=max_context
         ).items()
-    ] + [(name, name, {"max_rows": capacity(name), "kv_cache": kv_cache}, build)
-         for name, (kv_cache, build) in kv_builders(
-             "hy4", tp, records, decode_rows=decode_rows, max_rows=max_rows, max_context=max_context).items()]
+    ] + bms_programs("hy4", tp, decode_rows, max_rows) + [
+        (name, name, {"max_rows": capacity(name), "kv_cache": kv_cache}, build)
+        for name, (kv_cache, build) in kv_builders(
+            "hy4", tp, records, decode_rows=decode_rows, max_rows=max_rows, max_context=max_context).items()]
 
 
 def main():

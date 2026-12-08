@@ -458,8 +458,9 @@ def test_optional_levers_are_default_off_and_documented():
             elif key in ("MLA_KV_CACHE", "SWA_KV_CACHE") and lever["families"] == ["Hy4-flash"]:
                 # Hy4-flash defaults to i8/i8; opt-in integer MLA records pair with SWA i8.
                 assert default == "family default"
-                assert "`MLA_KV_CACHE=i8:i8`, `i4` or `i4:i8` with `SWA_KV_CACHE=i8`" in lever["enable"]
-                assert kv_caches("hy4_flash")["MLA_KV_CACHE"] == ["i8", "bf16", "fp8", "i8:i8", "i4", "i4:i8"]
+                assert ("`MLA_KV_CACHE=i8:i8`, `i4`, `i4:i8`, `i4m` or `i4m:i8` (BMS pages, one GPU) with "
+                        "`SWA_KV_CACHE=i8`") in lever["enable"]
+                assert kv_caches("hy4_flash")["MLA_KV_CACHE"] == ["i8", "bf16", "fp8", "i8:i8", "i4", "i4:i8", "i4m", "i4m:i8"]
                 assert kv_caches("hy4_flash")["SWA_KV_CACHE"] == ["i8", "bf16", "fp8"]
             elif key == "MLA_KV_CACHE" and lever["families"] == ["GLM 5.3 / ML4"]:
                 assert default == "family default"
@@ -473,7 +474,7 @@ def test_optional_levers_are_default_off_and_documented():
                 assert "`MLA_KV_CACHE=bf16`, `i8`, `i8:i8`, `i4` or `i4:i8`" in lever["enable"]
                 assert kv_caches("glm5_flash")[key] == ["fp8", "bf16", "i8", "i4"]
                 assert kv_caches("kimi_k3")[key] == ["fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8"]
-                assert kv_caches("hy4")[key] == ["fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8"]
+                assert kv_caches("hy4")[key] == ["fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8", "i4m", "i4m:i8"]
             elif key == "DRAFT_KV_CACHE" and lever["families"] == ["GLM 5.3 / ML4"]:
                 assert default == "family default"
                 assert "Mistral Large 4 only: `DRAFT_KV_CACHE=bf16` or `i8`" in lever["enable"]
@@ -627,7 +628,7 @@ def kv_caches(family: str, checkpoint_family: str = "") -> dict[str, list[str]]:
 
 def test_ernie_qualification_selects_only_its_six_mla_layers():
     caches = kv_caches("ernie55_flash")
-    assert caches == {"MLA_KV_CACHE": ["i8", "bf16", "fp8", "i8:i8", "i4", "i4:i8"], "DRAFT_KV_CACHE": ["fp8"]}
+    assert caches == {"MLA_KV_CACHE": ["i8", "bf16", "fp8", "i8:i8", "i4", "i4:i8", "i4m", "i4m:i8"], "DRAFT_KV_CACHE": ["fp8"]}
     assert "six MLA-DSA layers accept" in DOC.read_text()
 
 
@@ -797,6 +798,24 @@ def test_mimo_and_minimax_bms_pages_are_opt_in_with_defaults_unchanged():
     assert "except MiMo and MiniMax (`GQA_KV_CACHE=i4m`, `i8:i4m`; below)" in prose
     assert "The MiMo and MiniMax launchers accept `GQA_KV_CACHE=i4m` and `i8:i4m`" in prose
     assert "so `DECODE_GRAPH_BUCKETS=auto` keeps a BMS launch exact-row" in prose
+
+
+def test_ernie_and_hy4_bms_pages_are_opt_in_with_defaults_unchanged():
+    """#418, #421: ERNIE, Hy4 and Hy4-flash accept the BMS pages as opt-in MLA values (one GPU for
+    Hy4 and Hy4-flash, whose ring pairs with SWA_KV_CACHE=i8); the defaults (ERNIE `i8`, Hy4
+    `fp8`, Hy4-flash `i8`/`i8`) and every other key stay as they were, and the engines no longer
+    refuse a BMS launch whose programs are exported."""
+    for family, default in (("ernie55_flash", "i8"), ("hy4", "fp8"), ("hy4_flash", "i8")):
+        values = kv_caches(family)["MLA_KV_CACHE"]
+        assert values[0] == default and values[-2:] == ["i4m", "i4m:i8"], family
+    assert kv_caches("hy4_flash")["SWA_KV_CACHE"] == ["i8", "bf16", "fp8"]
+    for column in ("ERNIE", "Hy4", "Hy4-flash"):
+        assert "`i4m`, `i4m:i8` (opt-in BMS pages" in KV_CACHES["MLA_KV_CACHE"][column]
+    prose = " ".join(DOC.read_text().split())
+    assert "ERNIE's sparse MLA-DSA reader `ernie55_mla_attention_<tag>`" in prose
+    assert "ERNIE's and Hy4's do not run the BMS latent pre-pass" not in prose
+    launcher = (ROOT / "scripts/launch/run-family.sh").read_text()
+    assert 'case "$hy4_kv" in i8|i8:i8|i4|i4:i8|i4m|i4m:i8) hy4_kv_int=1 ;; esac' in launcher
 
 
 def test_inkling_global_kv_precision_defaults_i8_and_accepts_bf16_and_fp8():

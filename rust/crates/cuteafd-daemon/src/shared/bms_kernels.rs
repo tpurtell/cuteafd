@@ -36,7 +36,7 @@ use super::bms_seal::{BmsPageSealer, BmsSeal, SealSite, FROM_STAGING};
 use crate::shared::memory::device::Device;
 use crate::shared::prefix::PrefixCopies;
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::{BmsEngineNotWired, BmsMarkSegment, BmsPageLayout, BmsSplitResumeNotSynced, BmsStaging, GqaBmsKvLayout,
+use cuteafd_core::{BmsMarkSegment, BmsPageLayout, BmsSplitResumeNotSynced, BmsStaging, GqaBmsKvLayout,
     MlaBmsProgram, MlaKvLayout, MlaSealOwner, KV_BMS_PAGE_VERSION, KV_BMS_SEAL_ROWS};
 use cuteafd_ffi::programs::{BoundProgram, Programs, Scalar};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
@@ -555,19 +555,6 @@ impl BmsPageSealer for ProgramSealer<'_> {
     }
 }
 
-/// What the ERNIE, Hy4 and Hy4-flash engines lack to serve BMS latent pages: they stage, write
-/// and seal, but SparkInfer exports no BMS attention reader or BF16 latent pre-pass for them yet.
-pub(crate) const MLA_ENGINE_GAP: &str =
-    "its engine does not run the BMS latent pre-pass and attention readers yet (it would serve pages no reader decodes)";
-
-/// Refuse a BMS launch of `family` ([`MLA_ENGINE_GAP`]) even with every BMS program exported;
-/// called after the launch's program gate, so absent or mismatched programs are named first. A
-/// non-BMS record passes.
-pub(crate) fn require_mla_engine(family: &'static str, record: MlaKvLayout) -> Result<(), BmsEngineNotWired> {
-    if !record.is_bms() { return Ok(()); }
-    Err(BmsEngineNotWired { family, key: "MLA_KV_CACHE", choice: record.label(), gap: MLA_ENGINE_GAP })
-}
-
 /// Both bound seals of one latent page geometry.
 pub(crate) struct MlaSeals<'a> {
     pub owner: MlaSealOwner,
@@ -723,19 +710,6 @@ pub(crate) fn mla_fixture_spec(name: &str) -> cuteafd_ffi::programs::ProgramSpec
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// ERNIE, Hy4 and Hy4-flash refuse BMS pages whatever the manifest exports, naming the gap;
-    /// every other record passes.
-    #[test]
-    fn mla_engines_refuse_bms_pages_until_they_serve_them() {
-        use cuteafd_core::PhysicalKvLayout;
-        for &record in MlaKvLayout::ALL { assert_eq!(require_mla_engine("Hy4", record), Ok(())); }
-        for (family, record) in [("ernie55_flash", MlaKvLayout::I4m), ("Hy4", MlaKvLayout::I4mRopeI8), ("Hy4-flash", MlaKvLayout::I4m)] {
-            let error = require_mla_engine(family, record).unwrap_err().to_string();
-            assert_eq!(error, format!("{family} MLA_KV_CACHE={}: this build exports the BMS programs, but {MLA_ENGINE_GAP}; \
-                pick another MLA_KV_CACHE value", record.label()));
-        }
-    }
 
     #[test]
     fn absent_kernels_refuse_with_every_missing_name() {
