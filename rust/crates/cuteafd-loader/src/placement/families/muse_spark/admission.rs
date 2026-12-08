@@ -1086,14 +1086,10 @@ mod contract_tests {
         crate::plan::testing::pool_facts(cards, context, requested, PAGE_ROWS, &units)
     }
 
-    #[test]
-    fn trellis_staging_follows_each_muse_target_rank() -> anyhow::Result<()> {
+    fn trellis_staging_follows_each_muse_target_rank(model: &crate::plan::testing::BudgetedPlanInput) -> anyhow::Result<()> {
         use crate::families::muse_spark::weight_layout::projections;
         use cuteafd_core::GqaRowKvLayout;
-        use crate::plan::{testing, MediaMode};
-        let dir = tempfile::tempdir()?;
-        testing::write_muse_spark_complete_headers(dir.path());
-        let model = testing::BudgetedPlanInput::open(dir.path())?;
+        use crate::plan::MediaMode;
         let checkpoint = model.checkpoint();
         let cfg = MuseSparkConfig::from_hf(&checkpoint.config)?;
         let compact = CoreInventory::from_checkpoint(&cfg, checkpoint)?;
@@ -1125,14 +1121,10 @@ mod contract_tests {
         Ok(())
     }
 
-    #[test]
-    fn mixed_full_and_sliding_admission_uses_rank_exact_geometry() -> anyhow::Result<()> {
+    fn mixed_full_and_sliding_admission_uses_rank_exact_geometry(model: &crate::plan::testing::BudgetedPlanInput) -> anyhow::Result<()> {
         use crate::families::muse_spark::{cache::{MuseCacheLayout, MuseStateLayout}, weight_layout::projections};
         use cuteafd_core::GqaRowServingLayout;
         use crate::plan::{testing, MediaMode};
-        let dir = tempfile::tempdir()?;
-        testing::write_muse_spark_complete_headers(dir.path());
-        let model = testing::BudgetedPlanInput::open(dir.path())?;
         let checkpoint = model.checkpoint();
         let cfg = MuseSparkConfig::from_hf(&checkpoint.config)?;
         let core = CoreInventory::from_checkpoint(&cfg, checkpoint)?;
@@ -1238,19 +1230,39 @@ mod contract_tests {
     /// layer, each rank charges its open pages, seal list and launch rows as named owners with
     /// exact bytes, marks grow by exactly the open-page segment, and nothing else changes; the
     /// K1 formats keep their items and bytes (the K1 slope, no BMS owner).
+    // The same complete headers and cached catalog serve every owner
+    // contract. No shortened model or alternate synthetic expert inventory.
     #[test]
-    fn bms_pages_charge_their_stride_and_named_open_page_owners() -> anyhow::Result<()> {
-        use crate::families::muse_spark::{cache::{MuseBmsPlan, MuseCacheLayout, MuseStateLayout}, weight_layout::projections};
-        use cuteafd_core::{BmsPageLayout, GqaBmsKvLayout, GqaRowIntKvLayout, GqaRowServingLayout as Layout};
-        use crate::plan::{testing, MediaMode};
+    fn rank_exact_trellis_kv_and_bms_owner_contracts() -> anyhow::Result<()> {
+        use crate::plan::testing;
         let dir = tempfile::tempdir()?;
         testing::write_muse_spark_complete_headers(dir.path());
         let model = testing::BudgetedPlanInput::open(dir.path())?;
+        trellis_staging_follows_each_muse_target_rank(&model)?;
+        mixed_full_and_sliding_admission_uses_rank_exact_geometry(&model)?;
+        check_bms_page_owners(&model, 2)
+    }
+
+    // The same complete admission matrix at TP1 supplements the per-rank TP2
+    // merge witness and the cheap host/state geometry checks for both counts.
+    #[test]
+    fn bms_pages_charge_their_stride_and_named_open_page_owners_tp1() -> anyhow::Result<()> {
+        use crate::plan::testing;
+        let dir = tempfile::tempdir()?;
+        testing::write_muse_spark_complete_headers(dir.path());
+        let model = testing::BudgetedPlanInput::open(dir.path())?;
+        check_bms_page_owners(&model, 1)
+    }
+
+    fn check_bms_page_owners(model: &crate::plan::testing::BudgetedPlanInput, ranks: usize) -> anyhow::Result<()> {
+        use crate::families::muse_spark::{cache::{MuseBmsPlan, MuseCacheLayout, MuseStateLayout}, weight_layout::projections};
+        use cuteafd_core::{BmsPageLayout, GqaBmsKvLayout, GqaRowIntKvLayout, GqaRowServingLayout as Layout};
+        use crate::plan::{testing, MediaMode};
         let checkpoint = model.checkpoint();
         let cfg = MuseSparkConfig::from_hf(&checkpoint.config)?;
         let core = CoreInventory::from_checkpoint(&cfg, checkpoint)?;
         let (slots, unit_rows, decode_rows) = (2u64, 128u64, 64usize);
-        let facts = |full: Layout, ranks: usize, pages: u64| -> anyhow::Result<Facts> {
+        let facts = |full: Layout| -> anyhow::Result<(Facts, Facts)> {
             let cache = MuseCacheLayout::with_formats(&cfg, ranks, full, Layout::I8)?;
             let cards = vec![96 << 30; ranks];
             let mut budgets = cards.iter().enumerate().map(|(rank, &bytes)|
@@ -1273,16 +1285,19 @@ mod contract_tests {
             let request = production_request(256, Some(256), crate::placement::Onboard::Auto,
                 PrefillShape { rows: unit_rows, waves: 1 }, Operation::Serving, None, Default::default());
             let contract = prepared.recipe.prepare(&request)?;
-            Ok(contract.facts(&vec![0; contract.variables.len()], pages)?)
+            // The page curve is already fixed in this prepared contract; evaluate
+            // both points without rebuilding its identical expert/owner catalog.
+            let choices = vec![0; contract.variables.len()];
+            Ok((contract.facts(&choices, 1)?, contract.facts(&choices, 3)?))
         };
         let read = |facts: &Facts, id: &str| facts.allocations.iter().find(|owner| owner.id == id).map(|owner| owner.bytes);
         let full_layers = cfg.attention.iter().enumerate().filter(|(_, kind)| **kind == MuseAttention::Full)
             .map(|(layer, _)| layer).collect::<Vec<_>>();
         assert_eq!(full_layers.len(), 16);
-        for ranks in [1usize, 2] {
+        {
             let heads = cfg.kv_heads / ranks;
             // K1 i4: the K1 slope (64 records), no BMS owner.
-            let k1 = facts(Layout::I4, ranks, 3)?;
+            let (k1_one, k1) = facts(Layout::I4)?;
             let k1_record = GqaRowIntKvLayout::I4.record_bytes(heads, 64, 64) as u64;
             for &layer in &full_layers { assert_eq!(read(&k1, &format!("muse.kv.0.{layer}")), Some(3 * PAGE_ROWS * k1_record)); }
             assert!(k1.allocations.iter().all(|owner| !owner.id.starts_with("muse.kv_bms")
@@ -1291,7 +1306,7 @@ mod contract_tests {
                 let page = BmsPageLayout::gqa_rows(bms, heads, 64, 64, 64);
                 let channels = bms.channels(heads, 64, 64);
                 assert_eq!(page.stride(), 64 * page.record + 4 * page.header);
-                let (one, three) = (facts(value, ranks, 1)?, facts(value, ranks, 3)?);
+                let (one, three) = facts(value)?;
                 let cache = MuseCacheLayout::with_formats(&cfg, ranks, value, Layout::I8)?;
                 let state = MuseStateLayout::new(&cfg, &cache, slots)?;
                 let k1_state = MuseStateLayout::new(&cfg, &MuseCacheLayout::with_formats(&cfg, ranks, Layout::I4, Layout::I8)?, slots)?;
@@ -1315,7 +1330,6 @@ mod contract_tests {
                     assert_eq!(state.mark_bytes() - k1_state.mark_bytes(), (64 * channels * 2 * 16) as u64);
                 }
                 // Everything else matches the K1 i4 ledger: same ids, same bytes.
-                let k1_one = facts(Layout::I4, ranks, 1)?;
                 let others = |facts: &Facts| facts.allocations.iter().filter(|owner| !owner.id.starts_with("muse.kv")
                     && !owner.id.starts_with("muse.marks") && !owner.id.starts_with("muse.step_tables"))
                     .map(|owner| (owner.id.clone(), owner.bytes)).collect::<Vec<_>>();
