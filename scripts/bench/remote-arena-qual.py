@@ -40,6 +40,7 @@ import statistics
 import subprocess
 import sys
 import time
+import traceback
 from typing import Any, Callable, Iterable, Mapping, Sequence
 import urllib.error
 import urllib.parse
@@ -91,6 +92,51 @@ PRIOR_ARTIFACTS: tuple[str, ...] = (
     "g4-hygiene.json",
     "REPORT.md",
     "SHA256SUMS",
+)
+
+# Exact launcher/planner/daemon refusal substrings (matching run-family.sh, release-common.sh,
+# cuteafd-loader/src/placement/families/deepseek_v41/admission.rs, v41_native_serve/admission.rs,
+# and shared/prefix/host_copy.rs). Never match generic words ("Spark", "peer", "fit", "refused")
+# or bare configuration key names alone.
+EXACT_REFUSAL_INVALID_ENGRAM_PLACEMENT: tuple[str, ...] = (
+    "ENGRAM_PLACEMENT must be auto, local or spark",
+)
+EXACT_REFUSAL_INVALID_HOST_CACHE_PLACEMENT: tuple[str, ...] = (
+    "HOST_CACHE_PLACEMENT must be auto, local or spark",
+)
+EXACT_REFUSAL_ENGRAM_WARM_CONFLICT: tuple[str, ...] = (
+    "ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on",
+)
+EXACT_REFUSAL_ENGRAM_MISSING_PEERS: tuple[str, ...] = (
+    "ENGRAM_PLACEMENT=spark requires at least one Spark rank",
+    "ENGRAM_PLACEMENT=spark refused:",
+    "V4.1 remote layers, Remote Engram, and HOST_CACHE_PLACEMENT=spark require Spark peers",
+    "planner requested more Spark ranks than configured:",
+    "mandatory V4.1 expert prefix does not fit",
+    "has no local expert arena for these experts and no Spark destination",
+)
+EXACT_REFUSAL_HOST_CACHE_MISSING_PEERS: tuple[str, ...] = (
+    "HOST_CACHE_PLACEMENT=spark requires at least one Spark peer",
+    "HOST_CACHE_PLACEMENT=spark requires Spark peers and a committed Spark remote-arena/kv grant",
+    "HOST_CACHE_PLACEMENT=spark requires a Spark RemoteArena plan across live Spark peers",
+    "HOST_CACHE_PLACEMENT=spark refused:",
+    "V4.1 remote layers, Remote Engram, and HOST_CACHE_PLACEMENT=spark require Spark peers",
+    "planner requested more Spark ranks than configured:",
+    "mandatory V4.1 expert prefix does not fit",
+)
+
+# Parser/CLI/unknown-key errors that MUST fail closed (never allow a vacuous PASS when a checkout
+# predates #473 or a flag/config parse error triggers before placement validation).
+FORBIDDEN_REFUSAL_ERROR_PATTERNS: tuple[str, ...] = (
+    "unknown configuration key",
+    "unknown key",
+    "unsupported key",
+    "unused configuration key",
+    "unused key",
+    "unrecognized option",
+    "unexpected argument",
+    "unknown argument",
+    "usage:",
 )
 
 # Deterministic greedy benchmark prompt templates (prompt nonces derived strictly from pair seed).
@@ -194,6 +240,7 @@ class FailClosedCheckSpec:
     env: dict[str, str]
     expected_error_patterns: list[str]
     live_launch: bool = False
+    requires_host_cache_placement: bool = False
 
 
 @dataclass(frozen=True)
@@ -510,9 +557,57 @@ def validate_host_cache_bytes(value: str, *, require_enabled: bool = False) -> s
     raw = value.strip()
     if raw != "auto" and not BYTE_SIZE_RE.fullmatch(raw):
         raise ValueError(f"HOST_CACHE_BYTES must be 'auto', '0', or a byte size (B/MB/GB/MiB/GiB), got {value!r}")
-    if require_enabled and raw in ("0", "0B", "0MB", "0GB", "0MiB", "0GiB"):
-        raise ValueError("g3-hostcache requires enabled HOST_CACHE_BYTES (cannot be 0)")
+    if require_enabled and raw != "auto":
+        num_match = re.match(r"[0-9.]+", raw)
+        if num_match is None or float(num_match.group(0)) == 0.0:
+            raise ValueError(f"g3-hostcache requires enabled HOST_CACHE_BYTES (cannot be zero, got {value!r})")
     return raw
+
+
+def check_host_cache_placement_support(repo_root: Path = REPO_ROOT) -> tuple[bool, str]:
+    """Verifies `scripts/lib/release-common.sh` recognizes `HOST_CACHE_PLACEMENT` (#473 dependency)."""
+    release_common = repo_root / "scripts" / "lib" / "release-common.sh"
+    if not release_common.is_file():
+        return (
+            False,
+            f"missing launcher library {release_common}; cannot verify HOST_CACHE_PLACEMENT support (#473 dependency)",
+        )
+    text = release_common.read_text(encoding="utf-8", errors="replace")
+    match = re.search(r"^release_known_key\s*\(\)\s*\{(.*?)^\}", text, re.MULTILINE | re.DOTALL)
+    if not match:
+        return (
+            False,
+            f"release_known_key() not found in {release_common}; cannot verify HOST_CACHE_PLACEMENT support (#473 dependency)",
+        )
+    uncommented = "\n".join(line.split("#", 1)[0] for line in match.group(1).splitlines())
+    if not re.search(r"\bHOST_CACHE_PLACEMENT\b", uncommented):
+        return (
+            False,
+            f"HOST_CACHE_PLACEMENT is not recognized by release_known_key() in {release_common}; "
+            "this checkout predates #473 (rebase onto or merge #473 before running G3 or G4 HOST_CACHE_PLACEMENT checks)",
+        )
+    return True, "ok"
+
+
+def evaluate_fail_closed_output(
+    returncode: int,
+    combined_output: str,
+    expected_patterns: Sequence[str],
+    *,
+    forbidden_patterns: Sequence[str] = FORBIDDEN_REFUSAL_ERROR_PATTERNS,
+) -> dict[str, Any]:
+    """Evaluates a G4 fail-closed command output against exact refusal patterns while rejecting unknown-key/CLI errors."""
+    refused = returncode != 0
+    lowered = combined_output.lower()
+    forbidden_matched = next((pat for pat in forbidden_patterns if pat.lower() in lowered), None)
+    matched_pattern = next((pat for pat in expected_patterns if pat.lower() in lowered), None)
+    passed = refused and forbidden_matched is None and bool(expected_patterns) and matched_pattern is not None
+    return {
+        "refused_fail_closed": refused,
+        "matched_pattern": matched_pattern,
+        "forbidden_error_matched": forbidden_matched,
+        "passed": passed,
+    }
 
 
 def build_container_probe_command(
@@ -671,6 +766,8 @@ def build_qual_plan(
         raise ValueError(f"--max-throttle-fraction must be in [0.0, 1.0], got {args.max_throttle_fraction}")
     if args.memory_leak_tolerance_bytes < 0:
         raise ValueError(f"--memory-leak-tolerance-bytes must be >= 0, got {args.memory_leak_tolerance_bytes}")
+    if getattr(args, "live_fail_closed", False) and getattr(args, "dry_run_fail_closed", False):
+        raise ValueError("--live-fail-closed and --dry-run-fail-closed are mutually exclusive")
 
     nonce_seed = resolve_nonce_seed(args.nonce_seed, env=env)
     config_path = Path(args.config)
@@ -865,7 +962,9 @@ def build_qual_plan(
     if "g4-hygiene" in stages:
         run_sh = str(repo_root / "run.sh")
         base_dry = [run_sh, "--config", str(config_path), "--wip", args.wip, "--dry-run"]
-        live_peer_checks = not args.dry_run_fail_closed
+        # Default to --dry-run for missing-peer refusal checks so G4 never launches a real coordinator
+        # just to assert refusal; opt into live daemon-side refusal checks via --live-fail-closed.
+        live_peer_checks = bool(getattr(args, "live_fail_closed", False))
         peer_mode = "--restart" if live_peer_checks else "--dry-run"
         base_peer = [run_sh, "--config", str(config_path), "--wip", args.wip, peer_mode]
         g4_env = {"CUTEAFD_BENCH_NONCE_SEED": f"{nonce_seed}-g4"}
@@ -879,24 +978,27 @@ def build_qual_plan(
                 description="Invalid ENGRAM_PLACEMENT value fails closed before launch",
                 command=[*base_dry, "--set", "ENGRAM_PLACEMENT=invalid_mode"],
                 env=g4_env,
-                expected_error_patterns=["ENGRAM_PLACEMENT", "auto, local or spark"],
+                expected_error_patterns=list(EXACT_REFUSAL_INVALID_ENGRAM_PLACEMENT),
                 live_launch=False,
+                requires_host_cache_placement=False,
             ),
             FailClosedCheckSpec(
                 case_id="invalid_host_cache_placement",
                 description="Invalid HOST_CACHE_PLACEMENT value fails closed before launch",
                 command=[*base_dry, "--set", "HOST_CACHE_PLACEMENT=invalid_mode"],
                 env=g4_env,
-                expected_error_patterns=["HOST_CACHE_PLACEMENT", "auto, local or spark"],
+                expected_error_patterns=list(EXACT_REFUSAL_INVALID_HOST_CACHE_PLACEMENT),
                 live_launch=False,
+                requires_host_cache_placement=True,
             ),
             FailClosedCheckSpec(
                 case_id="engram_spark_with_warm_on",
                 description="ENGRAM_PLACEMENT=spark combined with ENGRAM_WARM=on fails closed",
                 command=[*base_dry, "--set", "ENGRAM_PLACEMENT=spark", "--set", "ENGRAM_WARM=on"],
                 env=g4_env,
-                expected_error_patterns=["ENGRAM_PLACEMENT=spark", "ENGRAM_WARM=on"],
+                expected_error_patterns=list(EXACT_REFUSAL_ENGRAM_WARM_CONFLICT),
                 live_launch=False,
+                requires_host_cache_placement=False,
             ),
             FailClosedCheckSpec(
                 case_id="engram_spark_missing_peers",
@@ -911,8 +1013,9 @@ def build_qual_plan(
                     "ENGRAM_WARM=off",
                 ],
                 env=g4_peer_env,
-                expected_error_patterns=["Spark", "peer", "ENGRAM_PLACEMENT", "remote-arena", "refused", "fit"],
+                expected_error_patterns=list(EXACT_REFUSAL_ENGRAM_MISSING_PEERS),
                 live_launch=live_peer_checks,
+                requires_host_cache_placement=False,
             ),
             FailClosedCheckSpec(
                 case_id="host_cache_spark_missing_peers",
@@ -927,8 +1030,9 @@ def build_qual_plan(
                     f"HOST_CACHE_BYTES={host_cache_bytes}",
                 ],
                 env=g4_peer_env,
-                expected_error_patterns=["Spark", "peer", "HOST_CACHE_PLACEMENT", "remote-arena", "refused", "fit"],
+                expected_error_patterns=list(EXACT_REFUSAL_HOST_CACHE_MISSING_PEERS),
                 live_launch=live_peer_checks,
+                requires_host_cache_placement=True,
             ),
         ]
 
@@ -971,6 +1075,8 @@ def build_qual_plan(
         self_argv += ["--spark-image", args.spark_image]
     if args.locks:
         self_argv += ["--locks", args.locks]
+    if getattr(args, "live_fail_closed", False):
+        self_argv.append("--live-fail-closed")
 
     lease_command = (
         [
@@ -1515,20 +1621,27 @@ def evaluate_thermal_window(
     strict_zero_power_cap: bool = False,
     host_load: Mapping[str, Any] | None = None,
     max_host_load_ratio: float = 0.0,
+    fetch_error: str | None = None,
 ) -> dict[str, Any]:
     """Evaluates `/v1/thermal?from=...&to=...` for thermal slowdown, power cap, coverage, and confounding."""
     reasons: list[str] = []
     gpu_summaries: list[dict[str, Any]] = []
 
     if not isinstance(thermal_payload, Mapping):
-        return {
+        missing_reasons = ["thermal_payload_missing"]
+        if fetch_error:
+            missing_reasons.append(f"thermal_fetch_error({fetch_error})")
+        out: dict[str, Any] = {
             "available": False,
             "confounded": True,
-            "reasons": ["thermal_payload_missing"],
+            "reasons": missing_reasons,
             "seconds": None,
             "gpus": [],
             "host_load": dict(host_load) if host_load else None,
         }
+        if fetch_error:
+            out["fetch_error"] = fetch_error
+        return out
 
     available = thermal_payload.get("available")
     if available is False:
@@ -2048,6 +2161,54 @@ class ServeHttpClient:
         return rec
 
 
+def safe_get_thermal(
+    client: ServeHttpClient,
+    *,
+    from_s: float | None = None,
+    to_s: float | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Guarded `/v1/thermal` fetch returning `(None, error)` so transport/HTTP/JSON errors map cleanly to CONFOUNDED."""
+    try:
+        payload = client.get_thermal(from_s=from_s, to_s=to_s)
+    except (
+        urllib.error.HTTPError,
+        urllib.error.URLError,
+        http.client.HTTPException,
+        TimeoutError,
+        OSError,
+        json.JSONDecodeError,
+    ) as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+    if not isinstance(payload, Mapping):
+        return None, f"TypeError: expected JSON object from /v1/thermal, got {type(payload).__name__}"
+    return dict(payload), None
+
+
+def _decode_proc_stream(data: str | bytes | None) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data
+
+
+def _format_timeout_output(exc: subprocess.TimeoutExpired) -> str:
+    return (_decode_proc_stream(exc.stderr) + "\n" + _decode_proc_stream(exc.stdout)).strip()
+
+
+def _format_stage_exception(stage: str, exc: Exception) -> dict[str, Any]:
+    tb_tail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))[-2000:]
+    return {
+        "stage": stage,
+        "verdict": "FAIL",
+        "error": {
+            "type": type(exc).__name__,
+            "message": str(exc),
+            "traceback_tail": tb_tail,
+        },
+    }
+
+
 class TeardownTracker:
     """Tracks every started local/Spark deployment and guarantees clean teardown in `finally:`."""
 
@@ -2248,28 +2409,42 @@ def _launch_arm(
 ) -> float:
     """Stops prior state, launches one arm, registers unconditional teardown, and waits for /health."""
     # Pre-clean before arm start so arms never inherit stale containers.
-    run_subprocess(
-        arm.stop_command,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
-    )
+    try:
+        run_subprocess(
+            arm.stop_command,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        tail = _format_timeout_output(exc)[-1000:]
+        raise RuntimeError(
+            f"arm {arm.arm_id} pre-launch stop timed out after {exc.timeout}s"
+            + (f": {tail}" if tail else "")
+        ) from exc
     tracker.register_stop(f"stop:{arm.arm_id}", arm.stop_command)
     for idx, fb_cmd in enumerate(arm.fallback_cleanup_commands):
         tracker.register_stop(f"fallback-cleanup:{arm.arm_id}:{idx}", fb_cmd)
     merged_env = {**os.environ, **arm.launch_env}
     started = time.monotonic()
-    proc = run_subprocess(
-        arm.launch_command,
-        env=merged_env,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=max(120.0, ready_timeout_s),
-        check=False,
-    )
+    try:
+        proc = run_subprocess(
+            arm.launch_command,
+            env=merged_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=max(120.0, ready_timeout_s),
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        tail = _format_timeout_output(exc)[-1000:]
+        raise RuntimeError(
+            f"arm {arm.arm_id} launch timed out after {exc.timeout}s"
+            + (f": {tail}" if tail else "")
+        ) from exc
     if proc.returncode != 0:
         tail = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()[-1000:]
         raise RuntimeError(f"arm {arm.arm_id} launch failed (rc={proc.returncode}): {tail}")
@@ -2315,8 +2490,8 @@ def run_g2_engram_stage(
                 max_tokens=min(16, plan.max_tokens),
             )
 
-            thermal_start = client.get_thermal()
-            t0 = thermal_start.get("now_s")
+            thermal_start, thermal_start_err = safe_get_thermal(client)
+            t0 = thermal_start.get("now_s") if isinstance(thermal_start, Mapping) else None
             load_before = sample_host_load()
 
             prompt_records: list[dict[str, Any]] = []
@@ -2335,7 +2510,10 @@ def run_g2_engram_stage(
                     }
                 )
 
-            thermal_end = client.get_thermal(from_s=float(t0)) if isinstance(t0, (int, float)) else client.get_thermal()
+            thermal_end, thermal_end_err = safe_get_thermal(
+                client,
+                from_s=float(t0) if isinstance(t0, (int, float)) and not isinstance(t0, bool) else None,
+            )
             load_after = sample_host_load()
             thermal_audit = evaluate_thermal_window(
                 thermal_end,
@@ -2343,7 +2521,12 @@ def run_g2_engram_stage(
                 strict_zero_power_cap=plan.strict_zero_power_cap,
                 host_load=load_after,
                 max_host_load_ratio=plan.max_host_load_ratio,
+                fetch_error=thermal_end_err,
             )
+            if thermal_start_err:
+                thermal_audit["start_fetch_error"] = thermal_start_err
+                thermal_audit["confounded"] = True
+                thermal_audit["reasons"].append(f"thermal_start_error({thermal_start_err})")
 
             mem_after = client.get_memory_snapshot()
             mem_after_audit = audit_memory_ledger(
@@ -2439,9 +2622,14 @@ def run_g3_hostcache_stage(
     client: ServeHttpClient,
     tracker: TeardownTracker,
     *,
+    repo_root: Path = REPO_ROOT,
     run_subprocess: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> dict[str, Any]:
     """Executes G3: Spark HostCache GPUDirect dmabuf Spill & Exact Prefix Restore."""
+    hc_supported, hc_reason = check_host_cache_placement_support(repo_root)
+    if not hc_supported:
+        raise RuntimeError(hc_reason)
+
     arm_receipts: dict[str, dict[str, Any]] = {}
     workloads_by_pair: dict[int, dict[str, Any]] = {
         idx: build_g3_workload(seed, plan.g3_prefix_chars, plan.g3_eviction_fillers)
@@ -2465,8 +2653,8 @@ def run_g3_hostcache_stage(
                 require_owners=arm.expected_spark_owners,
             )
             stats_before = client.get_stats()
-            thermal_start = client.get_thermal()
-            t0 = thermal_start.get("now_s")
+            thermal_start, thermal_start_err = safe_get_thermal(client)
+            t0 = thermal_start.get("now_s") if isinstance(thermal_start, Mapping) else None
             load_before = sample_host_load()
 
             workload = workloads_by_pair[arm.pair_index]
@@ -2516,7 +2704,10 @@ def run_g3_hostcache_stage(
                 **restore_reply,
             }
 
-            thermal_end = client.get_thermal(from_s=float(t0)) if isinstance(t0, (int, float)) else client.get_thermal()
+            thermal_end, thermal_end_err = safe_get_thermal(
+                client,
+                from_s=float(t0) if isinstance(t0, (int, float)) and not isinstance(t0, bool) else None,
+            )
             load_after = sample_host_load()
             thermal_audit = evaluate_thermal_window(
                 thermal_end,
@@ -2524,7 +2715,12 @@ def run_g3_hostcache_stage(
                 strict_zero_power_cap=plan.strict_zero_power_cap,
                 host_load=load_after,
                 max_host_load_ratio=plan.max_host_load_ratio,
+                fetch_error=thermal_end_err,
             )
+            if thermal_start_err:
+                thermal_audit["start_fetch_error"] = thermal_start_err
+                thermal_audit["confounded"] = True
+                thermal_audit["reasons"].append(f"thermal_start_error({thermal_start_err})")
 
             stats_after = client.get_stats()
             hc_metrics = compute_hostcache_metrics(stats_before, stats_after)
@@ -2589,6 +2785,11 @@ def run_g3_hostcache_stage(
         )
         mem_ok = bool(local_rec["memory_leak"]["ok"] and spark_rec["memory_leak"]["ok"])
         thermal_confounded = bool(local_rec["thermal"]["confounded"] or spark_rec["thermal"]["confounded"])
+        confound_reasons: list[str] = []
+        if local_rec["thermal"]["confounded"]:
+            confound_reasons.extend(f"local:{r}" for r in local_rec["thermal"]["reasons"])
+        if spark_rec["thermal"]["confounded"]:
+            confound_reasons.extend(f"spark:{r}" for r in spark_rec["thermal"]["reasons"])
 
         ratios = {
             "direction": "candidate / baseline (spark / local)",
@@ -2616,6 +2817,7 @@ def run_g3_hostcache_stage(
                 "host_cache_ok": hc_ok,
                 "memory_ok": mem_ok,
                 "thermal_confounded": thermal_confounded,
+                "confound_reasons": confound_reasons,
                 "ratios": ratios,
                 "verdict": verdict,
             }
@@ -2643,68 +2845,160 @@ def run_g4_hygiene_stage(
     repo_root: Path = REPO_ROOT,
     run_subprocess: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> dict[str, Any]:
-    """Executes G4: fail-closed placement/missing-peer checks + unconditional teardown & idle verification."""
+    """Executes G4: fail-closed placement/missing-peer checks, optional Spark container probes, and hygiene."""
     check_results: list[dict[str, Any]] = []
+    container_probe_results: list[dict[str, Any]] = []
+    loop_teardown_events: list[dict[str, Any]] = []
     stop_cmd = [str(repo_root / "stop.sh"), "--config", plan.topology.config_path]
+    hc_supported, hc_reason = check_host_cache_placement_support(repo_root)
 
     try:
         for spec in plan.g4_checks:
+            if spec.requires_host_cache_placement and not hc_supported:
+                check_results.append(
+                    {
+                        "case_id": spec.case_id,
+                        "description": spec.description,
+                        "command": spec.command,
+                        "returncode": -1,
+                        "elapsed_s": 0.0,
+                        "refused_fail_closed": False,
+                        "matched_pattern": None,
+                        "forbidden_error_matched": None,
+                        "preflight_error": hc_reason,
+                        "output_excerpt": hc_reason[:400],
+                        "passed": False,
+                    }
+                )
+                continue
+
             if spec.live_launch:
                 tracker.register_stop(f"g4:{spec.case_id}", stop_cmd)
             merged_env = {**os.environ, **spec.env}
             started = time.monotonic()
-            proc = run_subprocess(
-                spec.command,
-                env=merged_env,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=120,
-                check=False,
-            )
-            combined = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
-            refused = proc.returncode != 0
-            matched_pattern = next(
-                (pat for pat in spec.expected_error_patterns if pat.lower() in combined.lower()),
-                None,
-            )
-            passed = refused and (matched_pattern is not None or not spec.expected_error_patterns)
-            check_results.append(
-                {
-                    "case_id": spec.case_id,
-                    "description": spec.description,
-                    "command": spec.command,
-                    "returncode": proc.returncode,
-                    "elapsed_s": round(time.monotonic() - started, 3),
-                    "refused_fail_closed": refused,
-                    "matched_pattern": matched_pattern,
-                    "output_excerpt": combined[:400],
-                    "passed": passed,
-                }
-            )
-            if spec.live_launch:
-                tracker.teardown_all()
+            try:
+                try:
+                    proc = run_subprocess(
+                        spec.command,
+                        env=merged_env,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=120,
+                        check=False,
+                    )
+                except (subprocess.TimeoutExpired, OSError) as exc:
+                    excerpt = _format_timeout_output(exc) if isinstance(exc, subprocess.TimeoutExpired) else ""
+                    check_results.append(
+                        {
+                            "case_id": spec.case_id,
+                            "description": spec.description,
+                            "command": spec.command,
+                            "returncode": -1,
+                            "elapsed_s": round(time.monotonic() - started, 3),
+                            "refused_fail_closed": False,
+                            "matched_pattern": None,
+                            "forbidden_error_matched": None,
+                            "timed_out": isinstance(exc, subprocess.TimeoutExpired),
+                            "error": f"{type(exc).__name__}: {exc}",
+                            "output_excerpt": excerpt[:400],
+                            "passed": False,
+                        }
+                    )
+                else:
+                    combined = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
+                    verdict_info = evaluate_fail_closed_output(
+                        proc.returncode,
+                        combined,
+                        spec.expected_error_patterns,
+                    )
+                    check_results.append(
+                        {
+                            "case_id": spec.case_id,
+                            "description": spec.description,
+                            "command": spec.command,
+                            "returncode": proc.returncode,
+                            "elapsed_s": round(time.monotonic() - started, 3),
+                            "refused_fail_closed": verdict_info["refused_fail_closed"],
+                            "matched_pattern": verdict_info["matched_pattern"],
+                            "forbidden_error_matched": verdict_info["forbidden_error_matched"],
+                            "output_excerpt": combined[:400],
+                            "passed": verdict_info["passed"],
+                        }
+                    )
+            finally:
+                if spec.live_launch:
+                    loop_teardown_events.extend(tracker.teardown_all())
 
-        # Optional containerized Spark probe cleanups registered when --spark-image is provided.
+        # Execute containerized Spark probes when --spark-image is set, with guaranteed container cleanup.
+        for host, probe_cmd in plan.container_probe_commands.items():
+            cleanup_cmd = plan.container_probe_cleanups.get(host)
+            if cleanup_cmd:
+                tracker.register_stop(f"spark-probe-cleanup:{host}", cleanup_cmd)
+            started = time.monotonic()
+            try:
+                proc = run_subprocess(
+                    probe_cmd,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=330,
+                    check=False,
+                )
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                stdout_txt = _decode_proc_stream(getattr(exc, "stdout", None))[-400:]
+                stderr_txt = _decode_proc_stream(getattr(exc, "stderr", None))[-400:]
+                container_probe_results.append(
+                    {
+                        "host": host,
+                        "command": probe_cmd,
+                        "returncode": -1,
+                        "elapsed_s": round(time.monotonic() - started, 3),
+                        "stdout": stdout_txt,
+                        "stderr": stderr_txt,
+                        "timed_out": isinstance(exc, subprocess.TimeoutExpired),
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "passed": False,
+                    }
+                )
+            else:
+                container_probe_results.append(
+                    {
+                        "host": host,
+                        "command": probe_cmd,
+                        "returncode": proc.returncode,
+                        "elapsed_s": round(time.monotonic() - started, 3),
+                        "stdout": (proc.stdout or "")[-400:],
+                        "stderr": (proc.stderr or "")[-400:],
+                        "passed": proc.returncode == 0,
+                    }
+                )
+
+        # Register any remaining container probe cleanups not paired with a probe command.
         for host, cleanup_cmd in plan.container_probe_cleanups.items():
             tracker.register_stop(f"spark-probe-cleanup:{host}", cleanup_cmd)
     finally:
         teardown_events = tracker.teardown_all()
 
+    all_teardown = [*loop_teardown_events, *teardown_events]
     idle_report = verify_post_run_idle(
         plan.topology,
         session_id=plan.session_id,
         run_subprocess=run_subprocess,
     )
     all_checks_ok = all(r["passed"] for r in check_results)
-    teardown_ok = all(ev.get("ok", False) for ev in teardown_events)
-    verdict = "PASS" if (all_checks_ok and teardown_ok and idle_report["clean"]) else "FAIL"
+    probes_ok = all(r["passed"] for r in container_probe_results)
+    teardown_ok = all(ev.get("ok", False) for ev in all_teardown)
+    verdict = "PASS" if (all_checks_ok and probes_ok and teardown_ok and idle_report["clean"]) else "FAIL"
 
     return {
         "stage": "g4-hygiene",
         "verdict": verdict,
+        "host_cache_placement_supported": hc_supported,
         "fail_closed_checks": check_results,
-        "teardown_events": teardown_events,
+        "container_probes": container_probe_results,
+        "teardown_ok": teardown_ok,
+        "teardown_events": all_teardown,
         "post_run_idle": idle_report,
     }
 
@@ -2753,6 +3047,22 @@ def _fmt(val: Any, suffix: str = "") -> str:
     return f"{val}{suffix}"
 
 
+def _append_stage_error_lines(lines: list[str], stage_data: Mapping[str, Any]) -> bool:
+    err = stage_data.get("error")
+    if not isinstance(err, Mapping):
+        return False
+    lines.extend(
+        [
+            "",
+            f"- **Stage Error (`{err.get('type', 'Exception')}`):** `{err.get('message', '')}`",
+        ]
+    )
+    tb = err.get("traceback_tail")
+    if tb:
+        lines.extend(["", "```text", str(tb).rstrip(), "```"])
+    return True
+
+
 def render_report_md(manifest: Mapping[str, Any], results: Mapping[str, Any]) -> str:
     """Renders self-contained qualification REPORT.md with full provenance, thermal, memory, ratios, and verdicts."""
     topo = manifest["topology"]
@@ -2793,54 +3103,59 @@ def render_report_md(manifest: Mapping[str, Any], results: Mapping[str, Any]) ->
             [
                 "",
                 f"## G2 — V4.1 Remote Engram Live Serving Parity & Matched A/B (`{g2['verdict']}`)",
-                "",
-                "Ratios are **`candidate / baseline` (`spark / local`)**: `> 1.0x` means spark higher tok/s, `< 1.0x` means spark lower latency.",
-                "",
-                "| Pair | Seed | Fill | Prompts | Exact Text | Memory OK | Thermal Confounded | Local Decode tok/s | Spark Decode tok/s | Decode Ratio (spark/local) | Local TTFT (s) | Spark TTFT (s) | TTFT Ratio (spark/local) | Verdict |",
-                "|---:|---|---|---:|---|---|---|---:|---:|---:|---:|---:|---:|---|",
             ]
         )
-        for comp in g2.get("comparisons") or []:
-            ex = comp["exactness"]
-            bt = comp["baseline_timing"]
-            ct = comp["candidate_timing"]
-            rt = comp["ratios"]
-            lines.append(
-                f"| {comp['pair_index']} | `{comp['nonce_seed']}` | `{comp['fill_mode']}` | {ex['prompts_checked']} | "
-                f"{'PASS' if ex['text_exact'] else 'FAIL'} | {'PASS' if comp['memory_ok'] else 'FAIL'} | "
-                f"{'YES' if comp['thermal_confounded'] else 'NO'} | {_fmt(bt.get('decode_tok_s'))} | "
-                f"{_fmt(ct.get('decode_tok_s'))} | {_fmt(rt.get('decode_tok_s_ratio'), 'x')} | "
-                f"{_fmt(bt.get('median_ttft_s'))} | {_fmt(ct.get('median_ttft_s'))} | "
-                f"{_fmt(rt.get('median_ttft_ratio'), 'x')} | `{comp['verdict']}` |"
+        if not _append_stage_error_lines(lines, g2):
+            lines.extend(
+                [
+                    "",
+                    "Ratios are **`candidate / baseline` (`spark / local`)**: `> 1.0x` means spark higher tok/s, `< 1.0x` means spark lower latency.",
+                    "",
+                    "| Pair | Seed | Fill | Prompts | Exact Text | Memory OK | Thermal Confounded | Local Decode tok/s | Spark Decode tok/s | Decode Ratio (spark/local) | Local TTFT (s) | Spark TTFT (s) | TTFT Ratio (spark/local) | Verdict |",
+                    "|---:|---|---|---:|---|---|---|---:|---:|---:|---:|---:|---:|---|",
+                ]
             )
-            if comp.get("confound_reasons"):
+            for comp in g2.get("comparisons") or []:
+                ex = comp["exactness"]
+                bt = comp["baseline_timing"]
+                ct = comp["candidate_timing"]
+                rt = comp["ratios"]
                 lines.append(
-                    f"  - Pair {comp['pair_index']} (`{comp['fill_mode']}`) notes: {', '.join(comp['confound_reasons'])}"
+                    f"| {comp['pair_index']} | `{comp['nonce_seed']}` | `{comp['fill_mode']}` | {ex['prompts_checked']} | "
+                    f"{'PASS' if ex['text_exact'] else 'FAIL'} | {'PASS' if comp['memory_ok'] else 'FAIL'} | "
+                    f"{'YES' if comp['thermal_confounded'] else 'NO'} | {_fmt(bt.get('decode_tok_s'))} | "
+                    f"{_fmt(ct.get('decode_tok_s'))} | {_fmt(rt.get('decode_tok_s_ratio'), 'x')} | "
+                    f"{_fmt(bt.get('median_ttft_s'))} | {_fmt(ct.get('median_ttft_s'))} | "
+                    f"{_fmt(rt.get('median_ttft_ratio'), 'x')} | `{comp['verdict']}` |"
                 )
+                if comp.get("confound_reasons"):
+                    lines.append(
+                        f"  - Pair {comp['pair_index']} (`{comp['fill_mode']}`) notes: {', '.join(comp['confound_reasons'])}"
+                    )
 
-        lines.extend(["", "### G2 Arm Memory & Thermal Telemetry", ""])
-        lines.append(
-            "| Arm | Placement | `other_bytes` | Spark Owners OK | Leak OK | Thermal Confounded | Max Temp (C) | Power Cap (s) | Load (1m) |"
-        )
-        lines.append("|---|---|---:|---|---|---|---:|---:|---:|")
-        for arm_id, rec in (g2.get("arms") or {}).items():
-            th = rec["thermal"]
-            max_temp = max(
-                (g["max_temperature_c"] for g in th.get("gpus") or [] if g.get("max_temperature_c") is not None),
-                default=None,
-            )
-            pcap = max(
-                (g["power_cap_s"] for g in th.get("gpus") or [] if g.get("power_cap_s") is not None),
-                default=None,
-            )
-            load1 = (rec.get("host_load_after") or {}).get("loadavg_1m")
+            lines.extend(["", "### G2 Arm Memory & Thermal Telemetry", ""])
             lines.append(
-                f"| `{arm_id}` | `{rec['arm']['engram_placement']}` | "
-                f"{rec['memory_after'].get('other_bytes_total')} | "
-                f"{'PASS' if rec['memory_after'].get('ok') else 'FAIL'} | "
-                f"{'PASS' if rec['memory_leak'].get('ok') else 'FAIL'} | "
-                f"{'YES' if th.get('confounded') else 'NO'} | {_fmt(max_temp)} | {_fmt(pcap)} | {_fmt(load1)} |"
+                "| Arm | Placement | `other_bytes` | Spark Owners OK | Leak OK | Thermal Confounded | Max Temp (C) | Power Cap (s) | Load (1m) |"
             )
+            lines.append("|---|---|---:|---|---|---|---:|---:|---:|")
+            for arm_id, rec in (g2.get("arms") or {}).items():
+                th = rec["thermal"]
+                max_temp = max(
+                    (g["max_temperature_c"] for g in th.get("gpus") or [] if g.get("max_temperature_c") is not None),
+                    default=None,
+                )
+                pcap = max(
+                    (g["power_cap_s"] for g in th.get("gpus") or [] if g.get("power_cap_s") is not None),
+                    default=None,
+                )
+                load1 = (rec.get("host_load_after") or {}).get("loadavg_1m")
+                lines.append(
+                    f"| `{arm_id}` | `{rec['arm']['engram_placement']}` | "
+                    f"{rec['memory_after'].get('other_bytes_total')} | "
+                    f"{'PASS' if rec['memory_after'].get('ok') else 'FAIL'} | "
+                    f"{'PASS' if rec['memory_leak'].get('ok') else 'FAIL'} | "
+                    f"{'YES' if th.get('confounded') else 'NO'} | {_fmt(max_temp)} | {_fmt(pcap)} | {_fmt(load1)} |"
+                )
 
     if "g3-hostcache" in stages_data:
         g3 = stages_data["g3-hostcache"]
@@ -2848,39 +3163,48 @@ def render_report_md(manifest: Mapping[str, Any], results: Mapping[str, Any]) ->
             [
                 "",
                 f"## G3 — Spark HostCache GPUDirect dma-buf Spill & Prefix Restore (`{g3['verdict']}`)",
-                "",
-                "Ratios are **`candidate / baseline` (`spark / local`)**.",
-                "",
-                "| Pair | Seed | Byte-Exact Restore | HostCache OK | Memory OK | Thermal Confounded | Spill GB/s Ratio | Restore GB/s Ratio | Restore TTFT Ratio | Verdict |",
-                "|---:|---|---|---|---|---|---:|---:|---:|---|",
             ]
         )
-        for comp in g3.get("comparisons") or []:
-            rt = comp["ratios"]
-            lines.append(
-                f"| {comp['pair_index']} | `{comp['nonce_seed']}` | "
-                f"{'PASS' if comp['exact_ok'] else 'FAIL'} | {'PASS' if comp['host_cache_ok'] else 'FAIL'} | "
-                f"{'PASS' if comp['memory_ok'] else 'FAIL'} | {'YES' if comp['thermal_confounded'] else 'NO'} | "
-                f"{_fmt(rt.get('spill_gbps_ratio'), 'x')} | {_fmt(rt.get('restore_gbps_ratio'), 'x')} | "
-                f"{_fmt(rt.get('restore_ttft_ratio'), 'x')} | `{comp['verdict']}` |"
+        if not _append_stage_error_lines(lines, g3):
+            lines.extend(
+                [
+                    "",
+                    "Ratios are **`candidate / baseline` (`spark / local`)**.",
+                    "",
+                    "| Pair | Seed | Byte-Exact Restore | HostCache OK | Memory OK | Thermal Confounded | Spill GB/s Ratio | Restore GB/s Ratio | Restore TTFT Ratio | Verdict |",
+                    "|---:|---|---|---|---|---|---:|---:|---:|---|",
+                ]
             )
+            for comp in g3.get("comparisons") or []:
+                rt = comp["ratios"]
+                lines.append(
+                    f"| {comp['pair_index']} | `{comp['nonce_seed']}` | "
+                    f"{'PASS' if comp['exact_ok'] else 'FAIL'} | {'PASS' if comp['host_cache_ok'] else 'FAIL'} | "
+                    f"{'PASS' if comp['memory_ok'] else 'FAIL'} | {'YES' if comp['thermal_confounded'] else 'NO'} | "
+                    f"{_fmt(rt.get('spill_gbps_ratio'), 'x')} | {_fmt(rt.get('restore_gbps_ratio'), 'x')} | "
+                    f"{_fmt(rt.get('restore_ttft_ratio'), 'x')} | `{comp['verdict']}` |"
+                )
+                if comp.get("confound_reasons"):
+                    lines.append(
+                        f"  - Pair {comp['pair_index']} notes: {', '.join(comp['confound_reasons'])}"
+                    )
 
-        lines.extend(["", "### G3 Arm Spill / Restore Counters", ""])
-        lines.append(
-            "| Arm | Placement | Stores | Store MiB | Spill ms | Spill GB/s | Restores | Restore MiB | Restore ms | Restore GB/s | Prefix Hit Ratio | `other_bytes` |"
-        )
-        lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
-        for arm_id, rec in (g3.get("arms") or {}).items():
-            hc = rec["host_cache"]
-            store_mib = (hc["store_bytes"] / (1 << 20)) if isinstance(hc.get("store_bytes"), int) else None
-            restore_mib = (hc["restore_bytes"] / (1 << 20)) if isinstance(hc.get("restore_bytes"), int) else None
+            lines.extend(["", "### G3 Arm Spill / Restore Counters", ""])
             lines.append(
-                f"| `{arm_id}` | `{rec['arm']['host_cache_placement']}` | {hc.get('stores_completed')} | "
-                f"{_fmt(store_mib)} | {_fmt(hc.get('spill_mean_ms'))} | {_fmt(hc.get('spill_gbps'))} | "
-                f"{hc.get('restores')} | {_fmt(restore_mib)} | {_fmt(hc.get('restore_mean_ms'))} | "
-                f"{_fmt(hc.get('restore_gbps'))} | {_fmt(rec.get('prefix_hit_ratio'))} | "
-                f"{rec['memory_after'].get('other_bytes_total')} |"
+                "| Arm | Placement | Stores | Store MiB | Spill ms | Spill GB/s | Restores | Restore MiB | Restore ms | Restore GB/s | Prefix Hit Ratio | `other_bytes` |"
             )
+            lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+            for arm_id, rec in (g3.get("arms") or {}).items():
+                hc = rec["host_cache"]
+                store_mib = (hc["store_bytes"] / (1 << 20)) if isinstance(hc.get("store_bytes"), int) else None
+                restore_mib = (hc["restore_bytes"] / (1 << 20)) if isinstance(hc.get("restore_bytes"), int) else None
+                lines.append(
+                    f"| `{arm_id}` | `{rec['arm']['host_cache_placement']}` | {hc.get('stores_completed')} | "
+                    f"{_fmt(store_mib)} | {_fmt(hc.get('spill_mean_ms'))} | {_fmt(hc.get('spill_gbps'))} | "
+                    f"{hc.get('restores')} | {_fmt(restore_mib)} | {_fmt(hc.get('restore_mean_ms'))} | "
+                    f"{_fmt(hc.get('restore_gbps'))} | {_fmt(rec.get('prefix_hit_ratio'))} | "
+                    f"{rec['memory_after'].get('other_bytes_total')} |"
+                )
 
     if "g4-hygiene" in stages_data:
         g4 = stages_data["g4-hygiene"]
@@ -2888,26 +3212,70 @@ def render_report_md(manifest: Mapping[str, Any], results: Mapping[str, Any]) ->
             [
                 "",
                 f"## G4 — Fail-Closed Placement & Container / Pinned-RAM Hygiene (`{g4['verdict']}`)",
-                "",
-                "| Check | Exit Code | Refused | Matched Pattern | Verdict |",
-                "|---|---:|---|---|---|",
             ]
         )
-        for chk in g4.get("fail_closed_checks") or []:
-            lines.append(
-                f"| `{chk['case_id']}` | {chk['returncode']} | {chk['refused_fail_closed']} | "
-                f"`{chk.get('matched_pattern') or 'none'}` | {'PASS' if chk['passed'] else 'FAIL'} |"
+        if not _append_stage_error_lines(lines, g4):
+            lines.extend(
+                [
+                    "",
+                    "| Check | Exit Code | Refused | Matched Pattern | Verdict |",
+                    "|---|---:|---|---|---|",
+                ]
             )
-        idle = g4.get("post_run_idle") or {}
-        lines.extend(
-            [
-                "",
+            for chk in g4.get("fail_closed_checks") or []:
+                lines.append(
+                    f"| `{chk['case_id']}` | {chk['returncode']} | {chk['refused_fail_closed']} | "
+                    f"`{chk.get('matched_pattern') or 'none'}` | {'PASS' if chk['passed'] else 'FAIL'} |"
+                )
+                if chk.get("preflight_error"):
+                    lines.append(f"  - `{chk['case_id']}` preflight error: `{chk['preflight_error']}`")
+                elif chk.get("forbidden_error_matched"):
+                    lines.append(
+                        f"  - `{chk['case_id']}` rejected forbidden error pattern: `{chk['forbidden_error_matched']}`"
+                    )
+                elif chk.get("error"):
+                    lines.append(f"  - `{chk['case_id']}` error: `{chk['error']}`")
+
+            probes = g4.get("container_probes") or []
+            if probes:
+                lines.extend(
+                    [
+                        "",
+                        "### G4 Containerized Spark Probes",
+                        "",
+                        "| Host | Exit Code | Elapsed (s) | Verdict |",
+                        "|---|---:|---:|---|",
+                    ]
+                )
+                for pr in probes:
+                    lines.append(
+                        f"| `{pr['host']}` | {pr['returncode']} | {_fmt(pr.get('elapsed_s'))} | "
+                        f"{'PASS' if pr['passed'] else 'FAIL'} |"
+                    )
+                    if pr.get("error"):
+                        lines.append(f"  - `{pr['host']}` probe error: `{pr['error']}`")
+
+            td_events = g4.get("teardown_events") or []
+            td_ok = g4.get("teardown_ok", all(ev.get("ok", False) for ev in td_events))
+            td_passed = sum(1 for ev in td_events if ev.get("ok", False))
+            idle = g4.get("post_run_idle") or {}
+            lines.extend(
+                [
+                    "",
+                    f"- **Teardown Hygiene:** `{'PASS' if td_ok else 'FAIL'}` "
+                    f"({td_passed}/{len(td_events)} teardown command(s) succeeded)",
+                ]
+            )
+            for ev in td_events:
+                if not ev.get("ok", False):
+                    detail = ev.get("error") or ev.get("stderr_tail") or f"rc={ev.get('returncode')}"
+                    lines.append(f"  - Failed teardown `{ev.get('label')}`: `{detail}`")
+            lines.append(
                 f"- **Post-Run Idle Clean:** `{idle.get('clean')}` "
                 f"(local leftovers=`{idle.get('local_leftover_containers')}`, "
                 f"spark leftovers=`{idle.get('spark_leftover_containers')}`, "
-                f"gpu compute apps=`{idle.get('gpu_leftover_cuteafd_apps')}`)",
-            ]
-        )
+                f"gpu compute apps=`{idle.get('gpu_leftover_cuteafd_apps')}`)"
+            )
 
     lines.append("")
     return "\n".join(lines)
@@ -2929,9 +3297,14 @@ def run_qualification(
     invalidate_prior_artifacts(output_dir)
 
     gpu_inv = query_gpu_inventory(run_subprocess=run_subprocess)
+    hc_supported, hc_reason = check_host_cache_placement_support(repo_root)
     manifest = {
         **asdict(plan),
         "gpu_inventory": gpu_inv,
+        "host_cache_placement_preflight": {
+            "supported": hc_supported,
+            "detail": hc_reason,
+        },
     }
     _atomic_write_text(output_dir / "manifest.json", json.dumps(manifest, indent=2, sort_keys=True) + "\n")
 
@@ -2948,27 +3321,39 @@ def run_qualification(
 
     try:
         for stage in plan.stages:
-            if stage == "g2-engram":
-                res = run_g2_engram_stage(plan, client, tracker, run_subprocess=run_subprocess)
-                stage_results[stage] = res
-                _atomic_write_text(output_dir / "g2-engram.json", json.dumps(res, indent=2, sort_keys=True) + "\n")
-                written_files.append("g2-engram.json")
-            elif stage == "g3-hostcache":
-                res = run_g3_hostcache_stage(plan, client, tracker, run_subprocess=run_subprocess)
-                stage_results[stage] = res
-                _atomic_write_text(output_dir / "g3-hostcache.json", json.dumps(res, indent=2, sort_keys=True) + "\n")
-                written_files.append("g3-hostcache.json")
-            elif stage == "g4-hygiene":
-                res = run_g4_hygiene_stage(plan, tracker, repo_root=repo_root, run_subprocess=run_subprocess)
-                stage_results[stage] = res
-                _atomic_write_text(output_dir / "g4-hygiene.json", json.dumps(res, indent=2, sort_keys=True) + "\n")
-                written_files.append("g4-hygiene.json")
+            stage_filename = f"{stage}.json"
+            try:
+                if stage == "g2-engram":
+                    res = run_g2_engram_stage(plan, client, tracker, run_subprocess=run_subprocess)
+                elif stage == "g3-hostcache":
+                    res = run_g3_hostcache_stage(
+                        plan,
+                        client,
+                        tracker,
+                        repo_root=repo_root,
+                        run_subprocess=run_subprocess,
+                    )
+                elif stage == "g4-hygiene":
+                    res = run_g4_hygiene_stage(
+                        plan,
+                        tracker,
+                        repo_root=repo_root,
+                        run_subprocess=run_subprocess,
+                    )
+                else:
+                    raise ValueError(f"unsupported stage {stage!r}")
+            except Exception as exc:
+                tracker.teardown_all()
+                res = _format_stage_exception(stage, exc)
+            stage_results[stage] = res
+            _atomic_write_text(output_dir / stage_filename, json.dumps(res, indent=2, sort_keys=True) + "\n")
+            written_files.append(stage_filename)
     finally:
-        # Unconditional safety net: tear down any remaining registered deployment even on mid-stage exception.
+        # Unconditional safety net: tear down any remaining registered deployment even on BaseException.
         tracker.teardown_all()
 
     verdicts = [res["verdict"] for res in stage_results.values()]
-    if any(v == "FAIL" for v in verdicts):
+    if not verdicts or any(v == "FAIL" for v in verdicts):
         overall_verdict = "FAIL"
     elif any(v == "CONFOUNDED" for v in verdicts):
         overall_verdict = "CONFOUNDED"
@@ -3135,7 +3520,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dry-run-fail-closed",
         action="store_true",
-        help="Run G4 missing-Spark-peer checks with --dry-run instead of live ./run.sh --restart",
+        help="Explicitly run G4 missing-Spark-peer checks with --dry-run (default; avoids launching a real coordinator)",
+    )
+    parser.add_argument(
+        "--live-fail-closed",
+        action="store_true",
+        help="Run G4 missing-Spark-peer checks with live ./run.sh --restart instead of --dry-run (tears down after each check)",
     )
     parser.add_argument("--output-dir", type=Path, required=True, help="Output directory for manifest, receipts, REPORT.md, SHA256SUMS")
     parser.add_argument(
@@ -3151,12 +3541,13 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None, *, repo_root: Path | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    resolved_root = REPO_ROOT if repo_root is None else repo_root
     session_id = f"qual-{os.getpid()}-{int(time.time())}-{secrets.token_hex(4)}"
     try:
-        plan = build_qual_plan(args, session_id=session_id)
+        plan = build_qual_plan(args, session_id=session_id, repo_root=resolved_root)
     except (ValueError, FileNotFoundError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -3175,14 +3566,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     def _on_signal(signum: int, _frame: Any) -> None:
         raise KeyboardInterrupt(f"received signal {signum}")
 
-    signal.signal(signal.SIGTERM, _on_signal)
-
-    api_key = read_api_key(args.api_key_file, plan.topology.api_key_file)
-    results = run_qualification(
-        plan,
-        api_key=api_key,
-        console_secret_file=args.console_secret_file,
-    )
+    prev_sigterm = signal.signal(signal.SIGTERM, _on_signal)
+    try:
+        api_key = read_api_key(args.api_key_file, plan.topology.api_key_file)
+        results = run_qualification(
+            plan,
+            api_key=api_key,
+            console_secret_file=args.console_secret_file,
+            repo_root=resolved_root,
+        )
+    finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
     return 0 if results["overall_verdict"] == "PASS" else 1
 
 

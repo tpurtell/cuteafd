@@ -47,6 +47,25 @@ def write_sample_config(tmp_path: Path, *, port: int = 8000, spark_count: int = 
     return cfg
 
 
+def write_fake_repo_root(tmp_path: Path, *, with_host_cache_placement: bool = True) -> Path:
+    repo = tmp_path / ("repo-with-473" if with_host_cache_placement else "repo-pre-473")
+    lib_dir = repo / "scripts" / "lib"
+    lib_dir.mkdir(parents=True, exist_ok=True)
+    hc_key = "|HOST_CACHE_PLACEMENT" if with_host_cache_placement else ""
+    comment_trap = "\n    # HOST_CACHE_PLACEMENT is commented out pre-#473" if not with_host_cache_placement else ""
+    (lib_dir / "release-common.sh").write_text(
+        "#!/usr/bin/env bash\n"
+        "release_known_key() {\n"
+        '  case "$1" in\n'
+        f"    ENGRAM_WARM|ENGRAM_PLACEMENT|HOST_CACHE_BYTES{hc_key}|SPARK_COUNT) return 0 ;;{comment_trap}\n"
+        "    *) return 1 ;;\n"
+        "  esac\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    return repo
+
+
 def make_reconciliation_payload(
     *,
     spark_count: int = 2,
@@ -172,6 +191,40 @@ def test_cli_validation_stages_engram_fill_and_explicit_nonce_seed(tmp_path: Pat
     )
     with pytest.raises(ValueError, match="--wip"):
         mod.build_qual_plan(bad_wip_args, session_id="s-bad", env={})
+
+
+def test_host_cache_bytes_numeric_zero_variants_rejected_for_g3(tmp_path: Path):
+    """N2: Numeric-prefix zero forms (0.0GB, 00, 0.000000MiB, etc.) must be rejected for G3."""
+    mod = load_module()
+    cfg = write_sample_config(tmp_path)
+
+    for zero_val in ("0", "00", "0.0", "0.0GB", "0.000000MiB", "00.000GiB", "0B", "0MB"):
+        # Valid syntax when G3 does not require an enabled host cache.
+        assert mod.validate_host_cache_bytes(zero_val, require_enabled=False) == zero_val
+        # Rejected when G3 requires an enabled host cache.
+        with pytest.raises(ValueError, match="HOST_CACHE_BYTES"):
+            mod.validate_host_cache_bytes(zero_val, require_enabled=True)
+        args = mod.build_parser().parse_args(
+            [
+                "--config",
+                str(cfg),
+                "--wip",
+                "agy-407",
+                "--stages",
+                "g3-hostcache",
+                "--host-cache-bytes",
+                zero_val,
+                "--nonce-seed",
+                "seed-zero",
+                "--output-dir",
+                str(tmp_path / "out"),
+            ]
+        )
+        with pytest.raises(ValueError, match="HOST_CACHE_BYTES"):
+            mod.build_qual_plan(args, session_id="s-zero", env={})
+
+    for enabled_val in ("auto", "1B", "0.5GiB", "4GiB", "512MiB"):
+        assert mod.validate_host_cache_bytes(enabled_val, require_enabled=True) == enabled_val
 
 
 # ---------------------------------------------------------------------------
@@ -595,6 +648,8 @@ class _MockDaemonState:
         self.expected_api_key = expected_api_key
         self.active_mode = "local"
         self.memory_404 = False
+        self.thermal_status = 200
+        self.thermal_bad_json = False
         self.seen_prompts: dict[str, int] = {}
         self.hc_stores = 0
         self.hc_store_bytes = 0
@@ -692,6 +747,17 @@ def _start_mock_server(state: _MockDaemonState):
                 }
                 self._send_json(200, payload)
             elif path == "/v1/thermal":
+                if state.thermal_status != 200:
+                    self._send_json(state.thermal_status, {"error": "thermal unavailable"})
+                    return
+                if state.thermal_bad_json:
+                    raw = b"{not-valid-json"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
                 self._send_json(
                     200,
                     {
@@ -804,6 +870,7 @@ def test_end_to_end_mocked_qualification_generates_report_and_sha256sums(tmp_pat
     srv, base_url = _start_mock_server(state)
     port = srv.server_address[1]
     cfg = write_sample_config(tmp_path, port=port, spark_count=2)
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
     out_dir = tmp_path / "e2e-out"
 
     recorded_cmds: list[list[str]] = []
@@ -821,8 +888,14 @@ def test_end_to_end_mocked_qualification_generates_report_and_sha256sums(tmp_pat
                 return subprocess.CompletedProcess(
                     cmd_list, 1, "", "ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on\n"
                 )
-            if "SPARK_COUNT=0" in joined:
-                return subprocess.CompletedProcess(cmd_list, 1, "", "refused: requires Spark peers\n")
+            if "SPARK_COUNT=0" in joined and "ENGRAM_PLACEMENT=spark" in joined:
+                return subprocess.CompletedProcess(
+                    cmd_list, 1, "", "ENGRAM_PLACEMENT=spark requires at least one Spark rank\n"
+                )
+            if "SPARK_COUNT=0" in joined and "HOST_CACHE_PLACEMENT=spark" in joined:
+                return subprocess.CompletedProcess(
+                    cmd_list, 1, "", "HOST_CACHE_PLACEMENT=spark requires at least one Spark peer\n"
+                )
             if "--dry-run" in cmd_list:
                 return subprocess.CompletedProcess(cmd_list, 0, "ok\n", "")
             # Live arm launch: switch mock daemon memory mode cleanly.
@@ -874,8 +947,10 @@ def test_end_to_end_mocked_qualification_generates_report_and_sha256sums(tmp_pat
                 str(out_dir),
             ]
         )
-        plan = mod.build_qual_plan(args, session_id="e2e-sess-1", env={})
-        results = mod.run_qualification(plan, api_key=secret_api_key, run_subprocess=fake_run)
+        plan = mod.build_qual_plan(args, session_id="e2e-sess-1", env={}, repo_root=fake_repo)
+        # Default G4 missing-peer checks use --dry-run (avoid starting a real coordinator just to assert refusal).
+        assert all(not chk.live_launch and "--dry-run" in chk.command for chk in plan.g4_checks)
+        results = mod.run_qualification(plan, api_key=secret_api_key, repo_root=fake_repo, run_subprocess=fake_run)
     finally:
         srv.shutdown()
         srv.server_close()
@@ -921,14 +996,18 @@ def test_end_to_end_mocked_qualification_generates_report_and_sha256sums(tmp_pat
     assert len(stop_calls) >= 6
 
 
-def test_guaranteed_teardown_on_mid_stage_exception(tmp_path: Path):
-    """Mid-stage HTTP failure must still run stop.sh and explicit instance/Spark cleanup in finally:."""
+def test_guaranteed_teardown_and_sealed_artifacts_on_mid_stage_exception(tmp_path: Path):
+    """I1: Mid-stage HTTP failure must run teardown, record FAIL error, and STILL write sealed artifacts."""
     mod = load_module()
     state = _MockDaemonState(expected_api_key="")
-    state.fail_on_chat_call = 2  # Warmup succeeds (call 1), first timed prompt crashes (call 2).
+    state.fail_on_chat_call = 2  # Warmup succeeds (call 1), first timed prompt crashes with HTTP 500 (call 2).
     srv, base_url = _start_mock_server(state)
     cfg = write_sample_config(tmp_path, port=srv.server_address[1], spark_count=2)
     out_dir = tmp_path / "fail-teardown-out"
+
+    # Seed stale prior report to prove invalidate_prior_artifacts + fresh sealed artifacts replace it.
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "REPORT.md").write_text("stale report\n", encoding="utf-8")
 
     stopped_cmds: list[list[str]] = []
 
@@ -961,11 +1040,32 @@ def test_guaranteed_teardown_on_mid_stage_exception(tmp_path: Path):
         )
         plan = mod.build_qual_plan(args, session_id="crash-sess", env={})
         tracker = mod.TeardownTracker(run_subprocess=fake_run)
-        with pytest.raises(Exception):
-            mod.run_qualification(plan, teardown_tracker=tracker, run_subprocess=fake_run)
+        results = mod.run_qualification(plan, teardown_tracker=tracker, run_subprocess=fake_run)
     finally:
         srv.shutdown()
         srv.server_close()
+
+    # Stage exception caught and recorded as FAIL with exact exception type/message/traceback.
+    assert results["overall_verdict"] == "FAIL"
+    g2 = results["stages"]["g2-engram"]
+    assert g2["verdict"] == "FAIL"
+    assert g2["error"]["type"] == "HTTPError"
+    assert "500" in g2["error"]["message"]
+    assert "HTTPError" in g2["error"]["traceback_tail"]
+
+    # Sealed artifacts MUST all exist and validate against SHA256SUMS (never a bare manifest.json).
+    expected = ["manifest.json", "g2-engram.json", "results.json", "REPORT.md", "SHA256SUMS"]
+    for name in expected:
+        assert (out_dir / name).is_file(), f"missing sealed artifact {name}"
+    sums = (out_dir / "SHA256SUMS").read_text(encoding="utf-8").strip().splitlines()
+    assert len(sums) == len(expected) - 1
+    for line in sums:
+        digest, fname = line.split("  ", 1)
+        assert hashlib.sha256((out_dir / fname).read_bytes()).hexdigest() == digest
+    report_text = (out_dir / "REPORT.md").read_text(encoding="utf-8")
+    assert "stale report" not in report_text
+    assert "`FAIL`" in report_text
+    assert "HTTPError" in report_text
 
     # Guaranteed teardown fired in finally: stop.sh + explicit coordinator & Spark docker rm -f.
     assert any(c[0].endswith("stop.sh") for c in stopped_cmds)
@@ -974,6 +1074,481 @@ def test_guaranteed_teardown_on_mid_stage_exception(tmp_path: Path):
     assert any(c[0] == "ssh" and "cuteafd-spark-expert-spark-1-19441" in c[-1] for c in stopped_cmds)
     assert len(tracker.events) >= 4
     assert all(ev["ok"] for ev in tracker.events)
+
+
+def test_launch_timeout_and_g4_timeout_record_fail_and_seal_artifacts(tmp_path: Path):
+    """I1: subprocess.TimeoutExpired in _launch_arm and G4 live checks must tear down, record FAIL, and seal."""
+    mod = load_module()
+    cfg = write_sample_config(tmp_path, spark_count=2)
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+    out_dir = tmp_path / "timeout-out"
+    stop_seen: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        joined = " ".join(cmd_list)
+        if cmd_list[0].endswith("run.sh"):
+            if "ENGRAM_PLACEMENT=local" in joined:
+                raise subprocess.TimeoutExpired(cmd_list, timeout=120, output="booting...", stderr="hung on rdma")
+            if "SPARK_COUNT=0" in joined and "ENGRAM_PLACEMENT=spark" in joined:
+                raise subprocess.TimeoutExpired(cmd_list, timeout=120, output="", stderr="coordinator hung")
+            if "ENGRAM_PLACEMENT=invalid_mode" in joined:
+                return subprocess.CompletedProcess(cmd_list, 1, "", "ENGRAM_PLACEMENT must be auto, local or spark\n")
+            if "HOST_CACHE_PLACEMENT=invalid_mode" in joined:
+                return subprocess.CompletedProcess(cmd_list, 1, "", "HOST_CACHE_PLACEMENT must be auto, local or spark\n")
+            if "ENGRAM_WARM=on" in joined:
+                return subprocess.CompletedProcess(
+                    cmd_list, 1, "", "ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on\n"
+                )
+            if "SPARK_COUNT=0" in joined and "HOST_CACHE_PLACEMENT=spark" in joined:
+                return subprocess.CompletedProcess(
+                    cmd_list, 1, "", "HOST_CACHE_PLACEMENT=spark requires at least one Spark peer\n"
+                )
+        if cmd_list[0].endswith("stop.sh"):
+            stop_seen.append(cmd_list)
+            return subprocess.CompletedProcess(cmd_list, 0, "stopped\n", "")
+        return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+    args = mod.build_parser().parse_args(
+        [
+            "--config",
+            str(cfg),
+            "--wip",
+            "agy-timeout",
+            "--stages",
+            "g2-engram,g4-hygiene",
+            "--live-fail-closed",
+            "--nonce-seed",
+            "timeout-seed-407",
+            "--output-dir",
+            str(out_dir),
+        ]
+    )
+    plan = mod.build_qual_plan(args, session_id="timeout-sess", env={}, repo_root=fake_repo)
+    results = mod.run_qualification(plan, repo_root=fake_repo, run_subprocess=fake_run)
+
+    assert results["overall_verdict"] == "FAIL"
+    assert results["stages"]["g2-engram"]["verdict"] == "FAIL"
+    assert "launch timed out" in results["stages"]["g2-engram"]["error"]["message"]
+    assert "hung on rdma" in results["stages"]["g2-engram"]["error"]["message"]
+
+    # G4 still ran despite G2 timing out, recorded TimeoutExpired on the hung check, and ran stop.sh teardown!
+    g4 = results["stages"]["g4-hygiene"]
+    assert g4["verdict"] == "FAIL"
+    timed_chk = next(c for c in g4["fail_closed_checks"] if c["case_id"] == "engram_spark_missing_peers")
+    assert timed_chk["passed"] is False
+    assert timed_chk["timed_out"] is True
+    assert "TimeoutExpired" in timed_chk["error"]
+    assert len(stop_seen) >= 3
+    for fname in ("manifest.json", "g2-engram.json", "g4-hygiene.json", "results.json", "REPORT.md", "SHA256SUMS"):
+        assert (out_dir / fname).is_file()
+
+
+def test_thermal_404_marks_g2_and_g3_arms_confounded_without_crashing(tmp_path: Path):
+    """I2: /v1/thermal 404/URLError/JSON errors must mark arms CONFOUNDED rather than aborting G2/G3."""
+    mod = load_module()
+    state = _MockDaemonState(expected_api_key="")
+    state.thermal_status = 404
+    srv, base_url = _start_mock_server(state)
+    cfg = write_sample_config(tmp_path, port=srv.server_address[1], spark_count=2)
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+    out_dir = tmp_path / "thermal-404-out"
+
+    def fake_run(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        joined = " ".join(cmd_list)
+        if cmd_list[0].endswith("run.sh"):
+            if "ENGRAM_PLACEMENT=spark" in joined:
+                state.reset_for_arm("engram-spark")
+            elif "HOST_CACHE_PLACEMENT=spark" in joined:
+                state.reset_for_arm("kv-spark")
+            else:
+                state.reset_for_arm("local")
+            return subprocess.CompletedProcess(cmd_list, 0, "started\n", "")
+        return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+    try:
+        args = mod.build_parser().parse_args(
+            [
+                "--config",
+                str(cfg),
+                "--wip",
+                "agy-thermal-404",
+                "--stages",
+                "g2-engram,g3-hostcache",
+                "--nonce-seed",
+                "thermal-seed-407",
+                "--g2-prompts",
+                "2",
+                "--g3-prefix-chars",
+                "600",
+                "--g3-eviction-fillers",
+                "2",
+                "--base-url",
+                base_url,
+                "--output-dir",
+                str(out_dir),
+            ]
+        )
+        plan = mod.build_qual_plan(args, session_id="thermal-404-sess", env={}, repo_root=fake_repo)
+        results = mod.run_qualification(plan, repo_root=fake_repo, run_subprocess=fake_run)
+
+        # Also verify safe_get_thermal directly against JSONDecodeError and URLError.
+        state.thermal_status = 200
+        state.thermal_bad_json = True
+        client = mod.ServeHttpClient(base_url)
+        payload, err = mod.safe_get_thermal(client)
+        assert payload is None and err is not None and "JSONDecodeError" in err
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    dead_client = mod.ServeHttpClient("http://127.0.0.1:1")
+    payload2, err2 = mod.safe_get_thermal(dead_client)
+    assert payload2 is None and err2 is not None
+
+    assert results["overall_verdict"] == "CONFOUNDED"
+    assert results["stages"]["g2-engram"]["verdict"] == "CONFOUNDED"
+    assert results["stages"]["g3-hostcache"]["verdict"] == "CONFOUNDED"
+    for stage_key in ("g2-engram", "g3-hostcache"):
+        for rec in results["stages"][stage_key]["arms"].values():
+            assert rec["thermal"]["confounded"] is True
+            assert "thermal_payload_missing" in rec["thermal"]["reasons"]
+            assert any("HTTPError" in r for r in rec["thermal"]["reasons"])
+    assert (out_dir / "SHA256SUMS").is_file()
+    report_text = (out_dir / "REPORT.md").read_text(encoding="utf-8")
+    assert "`CONFOUNDED`" in report_text
+    assert "HTTPError" in report_text
+
+
+def test_g4_exact_refusal_matching_rejects_unknown_keys_and_generic_errors():
+    """I3 & I4: G4 refusal evaluator must reject unknown/unused keys, usage text, and generic substrings."""
+    mod = load_module()
+
+    # Unknown/unused key errors MUST NEVER pass vacuously.
+    for bogus in (
+        "unknown configuration key: HOST_CACHE_PLACEMENT",
+        "unknown key: HOST_CACHE_PLACEMENT",
+        "unsupported key HOST_CACHE_PLACEMENT",
+        "unused configuration key: HOST_CACHE_PLACEMENT",
+        "usage: run.sh --set HOST_CACHE_PLACEMENT must be auto, local or spark",
+        "docker: Error response from daemon: connection refused",
+        "refused: requires Spark peers",
+        "HOST_CACHE_PLACEMENT failed to fit",
+    ):
+        res_invalid = mod.evaluate_fail_closed_output(1, bogus, mod.EXACT_REFUSAL_INVALID_HOST_CACHE_PLACEMENT)
+        assert res_invalid["passed"] is False, f"should reject {bogus!r}"
+        res_peers = mod.evaluate_fail_closed_output(1, bogus, mod.EXACT_REFUSAL_HOST_CACHE_MISSING_PEERS)
+        assert res_peers["passed"] is False, f"should reject {bogus!r}"
+
+    # Zero exit code MUST fail even when refusal text is printed.
+    assert (
+        mod.evaluate_fail_closed_output(
+            0,
+            "HOST_CACHE_PLACEMENT must be auto, local or spark",
+            mod.EXACT_REFUSAL_INVALID_HOST_CACHE_PLACEMENT,
+        )["passed"]
+        is False
+    )
+
+    # Exact launcher/planner/daemon refusal messages MUST pass.
+    valid_cases = [
+        ("ENGRAM_PLACEMENT must be auto, local or spark", mod.EXACT_REFUSAL_INVALID_ENGRAM_PLACEMENT),
+        ("HOST_CACHE_PLACEMENT must be auto, local or spark", mod.EXACT_REFUSAL_INVALID_HOST_CACHE_PLACEMENT),
+        ("ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on", mod.EXACT_REFUSAL_ENGRAM_WARM_CONFLICT),
+        ("ENGRAM_PLACEMENT=spark requires at least one Spark rank", mod.EXACT_REFUSAL_ENGRAM_MISSING_PEERS),
+        ("planner requested more Spark ranks than configured: 6 > 0", mod.EXACT_REFUSAL_ENGRAM_MISSING_PEERS),
+        ("mandatory V4.1 expert prefix does not fit", mod.EXACT_REFUSAL_ENGRAM_MISSING_PEERS),
+        ("HOST_CACHE_PLACEMENT=spark requires at least one Spark peer", mod.EXACT_REFUSAL_HOST_CACHE_MISSING_PEERS),
+        (
+            "HOST_CACHE_PLACEMENT=spark requires Spark peers and a committed Spark remote-arena/kv grant",
+            mod.EXACT_REFUSAL_HOST_CACHE_MISSING_PEERS,
+        ),
+        (
+            "V4.1 remote layers, Remote Engram, and HOST_CACHE_PLACEMENT=spark require Spark peers",
+            mod.EXACT_REFUSAL_HOST_CACHE_MISSING_PEERS,
+        ),
+    ]
+    for msg, patterns in valid_cases:
+        out = mod.evaluate_fail_closed_output(1, msg, patterns)
+        assert out["passed"] is True, f"expected exact refusal to pass: {msg!r}"
+        assert out["forbidden_error_matched"] is None
+
+
+def test_host_cache_placement_preflight_fails_closed_predating_473(tmp_path: Path):
+    """I3: Checkout predating #473 (missing HOST_CACHE_PLACEMENT in release_known_key) must fail closed."""
+    mod = load_module()
+    cfg = write_sample_config(tmp_path, spark_count=2)
+    pre_473_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=False)
+    out_dir = tmp_path / "pre-473-out"
+
+    supported, detail = mod.check_host_cache_placement_support(pre_473_repo)
+    assert supported is False
+    assert "#473" in detail
+
+    invoked_cmds: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        invoked_cmds.append(cmd_list)
+        joined = " ".join(cmd_list)
+        if cmd_list[0].endswith("run.sh"):
+            if "ENGRAM_PLACEMENT=invalid_mode" in joined:
+                return subprocess.CompletedProcess(cmd_list, 1, "", "ENGRAM_PLACEMENT must be auto, local or spark\n")
+            if "ENGRAM_WARM=on" in joined:
+                return subprocess.CompletedProcess(
+                    cmd_list, 1, "", "ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on\n"
+                )
+            if "SPARK_COUNT=0" in joined and "ENGRAM_PLACEMENT=spark" in joined:
+                return subprocess.CompletedProcess(
+                    cmd_list, 1, "", "ENGRAM_PLACEMENT=spark requires at least one Spark rank\n"
+                )
+        return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+    args = mod.build_parser().parse_args(
+        [
+            "--config",
+            str(cfg),
+            "--wip",
+            "agy-pre473",
+            "--stages",
+            "g3-hostcache,g4-hygiene",
+            "--nonce-seed",
+            "pre473-seed",
+            "--output-dir",
+            str(out_dir),
+        ]
+    )
+    plan = mod.build_qual_plan(args, session_id="pre473-sess", env={}, repo_root=pre_473_repo)
+    results = mod.run_qualification(plan, repo_root=pre_473_repo, run_subprocess=fake_run)
+
+    assert results["overall_verdict"] == "FAIL"
+    # G3 failed closed in preflight without launching any arm.
+    assert results["stages"]["g3-hostcache"]["verdict"] == "FAIL"
+    assert "#473" in results["stages"]["g3-hostcache"]["error"]["message"]
+    assert not any("HOST_CACHE_PLACEMENT=" in " ".join(c) for c in invoked_cmds)
+
+    # G4 failed closed on both HOST_CACHE_PLACEMENT checks with #473 diagnostic while ENGRAM checks still passed.
+    g4 = results["stages"]["g4-hygiene"]
+    assert g4["verdict"] == "FAIL"
+    by_id = {c["case_id"]: c for c in g4["fail_closed_checks"]}
+    assert by_id["invalid_engram_placement"]["passed"] is True
+    assert by_id["engram_spark_with_warm_on"]["passed"] is True
+    assert by_id["engram_spark_missing_peers"]["passed"] is True
+    for hc_case in ("invalid_host_cache_placement", "host_cache_spark_missing_peers"):
+        assert by_id[hc_case]["passed"] is False
+        assert "#473" in by_id[hc_case]["preflight_error"]
+    assert (out_dir / "SHA256SUMS").is_file()
+
+    # Verify CLI main() returns non-zero exit code (1) while writing sealed artifacts on stage failure.
+    out_dir_cli = tmp_path / "pre-473-cli"
+    orig_gpu_inv = mod.query_gpu_inventory
+    mod.query_gpu_inventory = lambda **kwargs: []
+    try:
+        rc = mod.main(
+            [
+                "--config",
+                str(cfg),
+                "--wip",
+                "agy-pre473-cli",
+                "--stages",
+                "g3-hostcache",
+                "--nonce-seed",
+                "pre473-cli-seed",
+                "--allow-unleased",
+                "--output-dir",
+                str(out_dir_cli),
+            ],
+            repo_root=pre_473_repo,
+        )
+    finally:
+        mod.query_gpu_inventory = orig_gpu_inv
+
+    assert rc == 1
+    for fname in ("manifest.json", "g3-hostcache.json", "results.json", "REPORT.md", "SHA256SUMS"):
+        assert (out_dir_cli / fname).is_file()
+    cli_res = json.loads((out_dir_cli / "results.json").read_text(encoding="utf-8"))
+    assert cli_res["overall_verdict"] == "FAIL"
+    assert "#473" in cli_res["stages"]["g3-hostcache"]["error"]["message"]
+
+
+def test_g4_in_loop_teardown_failure_fails_hygiene_verdict(tmp_path: Path):
+    """I5: A failing in-loop stop.sh during live G4 checks must flip teardown_ok=False and G4 verdict=FAIL."""
+    mod = load_module()
+    cfg = write_sample_config(tmp_path, spark_count=2)
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+    out_dir = tmp_path / "g4-td-fail"
+    stop_count = 0
+
+    def fake_run(cmd, **kwargs):
+        nonlocal stop_count
+        cmd_list = [str(x) for x in cmd]
+        joined = " ".join(cmd_list)
+        if cmd_list[0].endswith("run.sh"):
+            if "ENGRAM_PLACEMENT=invalid_mode" in joined:
+                return subprocess.CompletedProcess(cmd_list, 1, "", "ENGRAM_PLACEMENT must be auto, local or spark\n")
+            if "HOST_CACHE_PLACEMENT=invalid_mode" in joined:
+                return subprocess.CompletedProcess(cmd_list, 1, "", "HOST_CACHE_PLACEMENT must be auto, local or spark\n")
+            if "ENGRAM_WARM=on" in joined:
+                return subprocess.CompletedProcess(
+                    cmd_list, 1, "", "ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on\n"
+                )
+            if "SPARK_COUNT=0" in joined and "ENGRAM_PLACEMENT=spark" in joined:
+                return subprocess.CompletedProcess(
+                    cmd_list, 1, "", "ENGRAM_PLACEMENT=spark requires at least one Spark rank\n"
+                )
+            if "SPARK_COUNT=0" in joined and "HOST_CACHE_PLACEMENT=spark" in joined:
+                return subprocess.CompletedProcess(
+                    cmd_list, 1, "", "HOST_CACHE_PLACEMENT=spark requires at least one Spark peer\n"
+                )
+        if cmd_list[0].endswith("stop.sh"):
+            stop_count += 1
+            if stop_count == 1:
+                return subprocess.CompletedProcess(cmd_list, 1, "", "stop.sh failed: lingering coordinator\n")
+            return subprocess.CompletedProcess(cmd_list, 0, "stopped\n", "")
+        return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+    args = mod.build_parser().parse_args(
+        [
+            "--config",
+            str(cfg),
+            "--wip",
+            "agy-td-fail",
+            "--stages",
+            "g4-hygiene",
+            "--live-fail-closed",
+            "--nonce-seed",
+            "td-seed-407",
+            "--output-dir",
+            str(out_dir),
+        ]
+    )
+    plan = mod.build_qual_plan(args, session_id="td-fail-sess", env={}, repo_root=fake_repo)
+    results = mod.run_qualification(plan, repo_root=fake_repo, run_subprocess=fake_run)
+
+    g4 = results["stages"]["g4-hygiene"]
+    assert all(c["passed"] for c in g4["fail_closed_checks"])
+    assert g4["post_run_idle"]["clean"] is True
+    assert g4["teardown_ok"] is False
+    assert len(g4["teardown_events"]) == 2
+    assert any(not ev["ok"] and "lingering coordinator" in ev.get("stderr_tail", "") for ev in g4["teardown_events"])
+    assert g4["verdict"] == "FAIL"
+    assert results["overall_verdict"] == "FAIL"
+    report_text = (out_dir / "REPORT.md").read_text(encoding="utf-8")
+    assert "**Teardown Hygiene:** `FAIL`" in report_text
+    assert "lingering coordinator" in report_text
+
+
+def test_g4_executes_container_probes_when_spark_image_set(tmp_path: Path):
+    """N1: G4 must execute planned --spark-image container probes and run guaranteed docker rm -f cleanup."""
+    mod = load_module()
+    cfg = write_sample_config(tmp_path, spark_count=2)
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+    out_dir = tmp_path / "g4-probes-out"
+
+    probe_cmds_seen: list[list[str]] = []
+    cleanup_cmds_seen: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        joined = " ".join(cmd_list)
+        if cmd_list[0].endswith("run.sh"):
+            if "ENGRAM_PLACEMENT=invalid_mode" in joined:
+                return subprocess.CompletedProcess(cmd_list, 1, "", "ENGRAM_PLACEMENT must be auto, local or spark\n")
+            if "HOST_CACHE_PLACEMENT=invalid_mode" in joined:
+                return subprocess.CompletedProcess(cmd_list, 1, "", "HOST_CACHE_PLACEMENT must be auto, local or spark\n")
+            if "ENGRAM_WARM=on" in joined:
+                return subprocess.CompletedProcess(
+                    cmd_list, 1, "", "ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on\n"
+                )
+            if "SPARK_COUNT=0" in joined and "ENGRAM_PLACEMENT=spark" in joined:
+                return subprocess.CompletedProcess(
+                    cmd_list, 1, "", "ENGRAM_PLACEMENT=spark requires at least one Spark rank\n"
+                )
+            if "SPARK_COUNT=0" in joined and "HOST_CACHE_PLACEMENT=spark" in joined:
+                return subprocess.CompletedProcess(
+                    cmd_list, 1, "", "HOST_CACHE_PLACEMENT=spark requires at least one Spark peer\n"
+                )
+        if cmd_list[0] == "ssh" and "docker run" in cmd_list[-1]:
+            probe_cmds_seen.append(cmd_list)
+            return subprocess.CompletedProcess(cmd_list, 0, "cuteafd 0.1.0\n", "")
+        if cmd_list[0] == "ssh" and "docker rm -f" in cmd_list[-1]:
+            cleanup_cmds_seen.append(cmd_list)
+            return subprocess.CompletedProcess(cmd_list, 0, "", "")
+        return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+    args = mod.build_parser().parse_args(
+        [
+            "--config",
+            str(cfg),
+            "--wip",
+            "agy-probes",
+            "--stages",
+            "g4-hygiene",
+            "--spark-image",
+            "cuteafd-spark-expert-dev",
+            "--nonce-seed",
+            "probe-seed-407",
+            "--output-dir",
+            str(out_dir),
+        ]
+    )
+    plan = mod.build_qual_plan(args, session_id="probe-sess", env={}, repo_root=fake_repo)
+    results = mod.run_qualification(plan, repo_root=fake_repo, run_subprocess=fake_run)
+
+    g4 = results["stages"]["g4-hygiene"]
+    assert g4["verdict"] == "PASS"
+    assert len(probe_cmds_seen) == 2
+    assert len(cleanup_cmds_seen) == 2
+    assert all("--gpus all" in c[-1] and "--device=/dev/infiniband" in c[-1] for c in probe_cmds_seen)
+    assert len(g4["container_probes"]) == 2
+    assert all(p["passed"] and p["returncode"] == 0 and "cuteafd 0.1.0" in p["stdout"] for p in g4["container_probes"])
+    assert g4["teardown_ok"] is True
+    assert len(g4["teardown_events"]) == 2
+    report_text = (out_dir / "REPORT.md").read_text(encoding="utf-8")
+    assert "### G4 Containerized Spark Probes" in report_text
+    assert "`spark-0`" in report_text and "`spark-1`" in report_text
+
+    # Also verify a failing or timed-out container probe flips G4 verdict to FAIL while still running docker rm -f cleanup.
+    fail_cleanups: list[list[str]] = []
+
+    def fake_run_probe_fail(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        if cmd_list[0] == "ssh" and "docker run" in cmd_list[-1]:
+            if "spark-1" in cmd_list:
+                raise subprocess.TimeoutExpired(cmd_list, timeout=330, output="", stderr="probe timed out")
+            return subprocess.CompletedProcess(cmd_list, 125, "", "gpu driver error\n")
+        if cmd_list[0] == "ssh" and "docker rm -f" in cmd_list[-1]:
+            fail_cleanups.append(cmd_list)
+            return subprocess.CompletedProcess(cmd_list, 0, "", "")
+        return fake_run(cmd, **kwargs)
+
+    out_dir_fail = tmp_path / "g4-probes-fail"
+    args_fail = mod.build_parser().parse_args(
+        [
+            "--config",
+            str(cfg),
+            "--wip",
+            "agy-probes",
+            "--stages",
+            "g4-hygiene",
+            "--spark-image",
+            "cuteafd-spark-expert-dev",
+            "--nonce-seed",
+            "probe-seed-407",
+            "--output-dir",
+            str(out_dir_fail),
+        ]
+    )
+    plan_fail = mod.build_qual_plan(args_fail, session_id="probe-fail-sess", env={}, repo_root=fake_repo)
+    res_fail = mod.run_qualification(plan_fail, repo_root=fake_repo, run_subprocess=fake_run_probe_fail)
+    g4_fail = res_fail["stages"]["g4-hygiene"]
+    assert g4_fail["verdict"] == "FAIL"
+    assert res_fail["overall_verdict"] == "FAIL"
+    assert len(fail_cleanups) == 2
+    by_host = {p["host"]: p for p in g4_fail["container_probes"]}
+    assert by_host["spark-0"]["passed"] is False and by_host["spark-0"]["returncode"] == 125
+    assert by_host["spark-1"]["passed"] is False and by_host["spark-1"]["timed_out"] is True
 
 
 def test_harness_has_no_private_hostnames_or_legacy_cache_paths():
