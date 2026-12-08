@@ -47,7 +47,7 @@ def run(snapshot, device, bits=3, recover=False):
     weight = source.decoded(name, device).T.contiguous().float()
     hessian["H"] = hessian["H"].to(device)
     args = dict(K=bits, devices=[torch.device(device)], apply_out_scales=None,
-                sigma_reg=0.025, seed=787, mcg=True)
+                sigma_reg=0.025, seed=787, codebook="mcg")
     print(json.dumps(dict(event="search_start", bits=bits, projection=name, route_evidence=evidence)), flush=True)
     started = time.monotonic()
     quantized, error, tensors = quantize_exl3(weight, hessian, args, return_weight_q=True)

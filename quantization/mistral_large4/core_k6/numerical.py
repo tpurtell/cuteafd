@@ -55,7 +55,7 @@ def quantize_projection(weight, raw_hessian, *, bits=6, seed=787, sigma=.025, de
     stored = math.ceil(outputs / 128) * 128
     working = torch.zeros((inputs, stored), device=device, dtype=torch.float32)
     working[:, :outputs].copy_(weight.T)
-    args = dict(K=bits, seed=seed, sigma_reg=sigma, devices=[torch.device(device)], mcg=True, apply_out_scales=None)
+    args = dict(K=bits, seed=seed, sigma_reg=sigma, devices=[torch.device(device)], codebook="mcg", apply_out_scales=None)
     quant = fork_module('exllamav3.modules.quant.exl3_lib.quantize')
     _, _, packed = quant.quantize_exl3(working, dict(H=H.to(device, copy=True), count=count, finalized=False),
                                       args, return_weight_q=False)

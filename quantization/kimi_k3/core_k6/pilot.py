@@ -136,7 +136,7 @@ def quantize_candidate(weight, raw, arm, codec, quantizer):
     working = weight.new_zeros((inputs, math.ceil(outputs / 128) * 128), dtype=torch.float32)
     working[:, :outputs].copy_(weight.T)
     options = dict(K=int(bit_string), seed=787, sigma_reg=.025,
-                   devices=[weight.device], apply_out_scales=None, **{codebook: True})
+                   devices=[weight.device], apply_out_scales=None, codebook=codebook)
     _, _, packed = quantizer.quantize_exl3(working,
         dict(H=raw["H"].clone(), count=raw["count"], finalized=False), options, return_weight_q=False)
     metrics = options["error_metrics"]

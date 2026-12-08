@@ -43,7 +43,7 @@ class DistributedSearch:
                             execution=self.client.execution_contract(slot))
             if isinstance(slot, CoordinatorSlot):
                 args = dict(K=bits, devices=[torch.device(device)], apply_out_scales=None,
-                            sigma_reg=.025, seed=787, mcg=True)
+                            sigma_reg=.025, seed=787, codebook="mcg")
                 _, _, packed = quantize_exl3(weight,
                     {**hessian, "H": hessian["H"].to(device, copy=True)}, args, return_weight_q=False)
                 if args.get("q_fallback") is not False:

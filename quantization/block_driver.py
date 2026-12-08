@@ -49,7 +49,7 @@ class BlockDriver:
     def _search(self, source_name, hessian, bits):
         weight = self.source.decoded(source_name + ".weight", self.device).T.contiguous().float()
         hessian = {**hessian, "H": hessian["H"].to(self.device, copy=True)}
-        args = dict(K=bits, devices=[self.device], apply_out_scales=None, sigma_reg=.025, seed=787, mcg=True)
+        args = dict(K=bits, devices=[self.device], apply_out_scales=None, sigma_reg=.025, seed=787, codebook="mcg")
         _, _, packed = quantize_exl3(weight, hessian, args, return_weight_q=False)
         return packed, args["error_metrics"]
 

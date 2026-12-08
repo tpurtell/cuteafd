@@ -2376,7 +2376,7 @@ def qualify_multigpu_batch_equivalence(
                     "device_ratios": ratios,
                     "apply_out_scales": True,
                     "debug_dir": str(debug_dir),
-                    "mcg": True,
+                    "codebook": "mcg",
                 }
                 for tensor_index in range(len(source_weights))
             ]
@@ -2462,7 +2462,7 @@ def qualify_multigpu_batch_equivalence(
             "device_ratios": ratios,
             "apply_out_scales": True,
             "debug_dir": str(debug_dir),
-            "mcg": True,
+            "codebook": "mcg",
         }
         results = quantize_exl3_batch(
             [source_weight],
@@ -3021,7 +3021,7 @@ def run_layerwise_quantization(
                         "device_ratios": quantizer_device_ratios,
                         "apply_out_scales": True,
                         "debug_dir": str(debug_dir),
-                        "mcg": True,
+                        "codebook": "mcg",
                     }
                     for base in bases
                 ]

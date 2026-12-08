@@ -85,7 +85,7 @@ def quantize_projection(weight, raw_hessian, *, bits=6, seed=787, sigma=.025, de
     working=torch.zeros((inputs,(outputs+127)//128*128),device=weight.device,dtype=torch.float32)
     working[:,:outputs].copy_(weight.T)
     raw=dict(H=H.to(device=device,copy=True),count=raw_hessian['count'],finalized=False)
-    args=dict(K=bits,seed=seed,sigma_reg=sigma,devices=[torch.device(device)],mcg=True,apply_out_scales=None)
+    args=dict(K=bits,seed=seed,sigma_reg=sigma,devices=[torch.device(device)],codebook="mcg",apply_out_scales=None)
     _,_,packed=_quantizer().quantize_exl3(working,raw,args,return_weight_q=False)
     metrics=args.get('error_metrics',{})
     required=dict(quantizer_path='hessian_ldlq',hessian_metric_status='ok',

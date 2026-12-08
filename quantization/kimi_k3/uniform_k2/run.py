@@ -337,7 +337,7 @@ def quantize_projection(weight, hessian):
     if hessian["finalized"]:
         raise ValueError("projection must start from the immutable raw Hessian")
     args = dict(K=2, devices=[torch.device("cuda:0")], apply_out_scales=None,
-                sigma_reg=.025, seed=787, mcg=True)
+                sigma_reg=.025, seed=787, codebook="mcg")
     # Independent finalization is required for deterministic partial-expert
     # resume: a cached finalized H would consume a different RNG subsequence
     # for output signs than a freshly rebuilt H after restarting after w1.

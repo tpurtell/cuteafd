@@ -72,7 +72,7 @@ def run(args):
                     device = available.get()
                     try:
                         weight = source.decoded(name + '.weight', device).T.contiguous().float()
-                        options = dict(K=bits, devices=[torch.device(device)], apply_out_scales=None, sigma_reg=.025, seed=787, mcg=True)
+                        options = dict(K=bits, devices=[torch.device(device)], apply_out_scales=None, sigma_reg=.025, seed=787, codebook="mcg")
                         _, _, packed = quantize_exl3(weight, {**hessian, 'H': hessian['H'].to(device, copy=True)}, options, return_weight_q=False)
                         if options.get('q_fallback') is not False:
                             raise AssertionError('fallback')

@@ -106,7 +106,7 @@ def run(snapshot, reports, token_file, image_digest):
                     for key in old:
                         torch.testing.assert_close(new[key], old[key], rtol=0, atol=0)
         for (name, bits), (packed, _) in zip(jobs, first):
-            args = dict(K=bits, devices=[torch.device("cuda:0")], apply_out_scales=None, sigma_reg=.025, seed=787, mcg=True)
+            args = dict(K=bits, devices=[torch.device("cuda:0")], apply_out_scales=None, sigma_reg=.025, seed=787, codebook="mcg")
             weight = source.decoded(name + ".weight", "cuda:0").T.contiguous().float()
             captured = hessian(name)
             captured["H"] = captured["H"].to("cuda:0")

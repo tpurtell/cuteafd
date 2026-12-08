@@ -49,7 +49,7 @@ def run(snapshot, identity, url, token, device):
                                                            input_weight=weight, hessian=hessian)
                 validate_exl3_hessian_metrics(result["quantizer_metrics"], sample_count=1024, sigma_reg=.025)
                 args = dict(K=bits, devices=[torch.device(device)], apply_out_scales=None,
-                            sigma_reg=.025, seed=787, mcg=True)
+                            sigma_reg=.025, seed=787, codebook="mcg")
                 _, _, local = quantize_exl3(weight.to(device),
                     dict(H=hessian.to(device, copy=True), count=1024, finalized=False), args, return_weight_q=False)
                 if args.get("q_fallback") is not False:
