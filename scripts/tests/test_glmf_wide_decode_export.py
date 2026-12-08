@@ -1946,13 +1946,39 @@ def test_qwen4moe_bms_pages_export_on_a_bms_pin_with_no_live_twins(exporter, mon
     monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd.qwen4moe_w8a8", w8a8_mod)
     monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd.qwen4moe_core", core_mod)
 
-    # Pre-BMS pin: program_inventory() has no include_bms parameter -> 46 exact programs.
+    # Pre-BMS pin: neither BMS_KV_SUFFIXES nor gqa_bms_seal exposed -> 46 exact programs cleanly.
     core_mod.program_inventory = lambda: dict(base_inv)
     old_work = exporter.qwen4moe_work(("qwen4moe",), 120)
     assert len(old_work) == 46
     assert not any("i4m" in row[1] or "bms_seal" in row[1] for row in old_work)
 
-    # BMS pin: program_inventory(*, include_bms=False) -> 56 exact programs (46 + 10 BMS).
+    # I3 (#1337): BMS-capable pin missing include_bms parameter fails loudly (no silent fallback).
+    core_mod.BMS_KV_SUFFIXES = {"i8:i4m": "_kv_i8_i4m", "i4m": "_kv_i4m"}
+    with pytest.raises(TypeError, match="include_bms"):
+        exporter.qwen4moe_work(("qwen4moe",), 120)
+
+    # BMS-capable pin whose program_inventory(include_bms=True) raises propagates loudly.
+    def failing_inventory(*, include_bms: bool = False):
+        raise RuntimeError("broken qwen4moe BMS inventory")
+
+    core_mod.program_inventory = failing_inventory
+    with pytest.raises(RuntimeError, match="broken qwen4moe BMS inventory"):
+        exporter.qwen4moe_work(("qwen4moe",), 120)
+
+    # BMS-capable pin whose program_inventory(include_bms=True) omits a BMS entry fails closed.
+    core_mod.program_inventory = lambda *, include_bms=False: dict(base_inv)
+    with pytest.raises(ValueError, match="incomplete BMS core inventory"):
+        exporter.qwen4moe_work(("qwen4moe",), 120)
+
+    # BMS-capable pin exposing gqa_bms_seal without BMS_KV_SUFFIXES also fails closed.
+    delattr(core_mod, "BMS_KV_SUFFIXES")
+    core_mod.gqa_bms_seal = types.ModuleType("b12x.integration.cuteafd.gqa_bms_seal")
+    core_mod.program_inventory = lambda *, include_bms=False: {**base_inv, **bms_inv}
+    with pytest.raises(ValueError, match="empty BMS_KV_SUFFIXES"):
+        exporter.qwen4moe_work(("qwen4moe",), 120)
+
+    # BMS pin: BMS_KV_SUFFIXES + program_inventory(*, include_bms=False) -> 56 exact programs (46 + 10 BMS).
+    core_mod.BMS_KV_SUFFIXES = {"i8:i4m": "_kv_i8_i4m", "i4m": "_kv_i4m"}
     def pin_inventory(*, include_bms: bool = False):
         return {**base_inv, **(bms_inv if include_bms else {})}
 

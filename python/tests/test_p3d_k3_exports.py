@@ -347,3 +347,84 @@ def test_qwen4_and_dense_qwen_bms_pages_export_only_on_a_pin_with_their_kernels(
 
     # No cross-family leakage: requesting minimax alone exports zero qwen BMS programs.
     assert not any(row[0] in ("qwen4", "qwen35", "qwen38") for row in m.programs(("minimax",), 64, 4096))
+
+
+def test_qwen4_bms_dedupes_sparse_gqa_when_prefill_rows_matches_decode_cap(modules, monkeypatch):
+    """I1 (#1337): when min(decode_rows, 64) == prefill_rows, qwen4_bms_programs emits one
+    sparse_gqa_kv_{tag}_m{rows} (route='decode') with zero duplicate artifact names, matching
+    qwen_dense_bms_programs; distinct rows (e.g. decode=64, prefill=32) keep both routes."""
+    m, exporter, c, _ = modules
+    bms_supported = ("bf16", "fp8", "i8", "i8:i4", "i4", "i4m", "i8:i4m")
+    for g in (c.QWEN38_FLASH_NEXT, c.QWEN35_9B, c.QWEN38_27B):
+        monkeypatch.setattr(g, "kv_record_bytes",
+                            lambda fmt, _g=g: _g.kv_heads * _g.head_dim if fmt in bms_supported else (_ for _ in ()).throw(ValueError(fmt)))
+        monkeypatch.setattr(g, "kv_page_stride_bytes",
+                            lambda fmt, _g=g: 64 * _g.kv_heads * _g.head_dim if fmt in bms_supported else (_ for _ in ()).throw(ValueError(fmt)),
+                            raising=False)
+    seal_mod = ModuleType("b12x.integration.cuteafd.gqa_bms_seal")
+    seal_mod.compile_gqa_bms_seal_aot = lambda *, kv_heads, head_dim, kv_format, name: ("seal", kv_heads, head_dim, kv_format, name)
+    seal_mod.compile_gqa_bms_seal_from_launch_rows_aot = lambda *, kv_heads, head_dim, kv_format, name: ("seal_from", kv_heads, head_dim, kv_format, name)
+    monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd.gqa_bms_seal", seal_mod)
+    monkeypatch.setattr(c, "gqa_bms_seal", seal_mod, raising=False)
+
+    # Equal cases: (64, 64), (128, 64) [clamped decode=64 == prefill=64], and (32, 32).
+    for decode_rows, prefill_rows, expected_rows in ((64, 64, 64), (128, 64, 64), (32, 32, 32)):
+        q4_bms = m.qwen4_bms_programs(c.QWEN38_FLASH_NEXT, c.qwen4_attention, decode_rows, prefill_rows)
+        stems = [exporter.program_stem(*row[:3]) for row in q4_bms]
+        assert len(stems) == len(set(stems)) == 8, (decode_rows, prefill_rows, stems)
+        by_stem = {exporter.program_stem(*row[:3]): row for row in q4_bms}
+        for fmt in ("i4m", "i8:i4m"):
+            tag = fmt.replace(":", "_")
+            reader = by_stem[f"qwen4_sparse_gqa_kv_{tag}_m{expected_rows}"]
+            assert reader[3] == {"max_rows": expected_rows, "kv_format": fmt, "route": "decode"}
+            assert reader[-1]() == ("qwen4", expected_rows, fmt, "decode")
+        # Dense helper stays aligned (8 unique stems when equal).
+        dense_bms = m.qwen_dense_bms_programs("qwen35", c.QWEN35_9B, c.qwen_dense, decode_rows, prefill_rows)
+        dense_stems = [exporter.program_stem(*row[:3]) for row in dense_bms]
+        assert len(dense_stems) == len(set(dense_stems)) == 8
+
+    # Distinct prefill_rows=32 with decode_rows=64 keeps both unique stems: m64 (decode) and m32 (prefill).
+    q4_split = m.qwen4_bms_programs(c.QWEN38_FLASH_NEXT, c.qwen4_attention, 64, 32)
+    split_stems = [exporter.program_stem(*row[:3]) for row in q4_split]
+    assert len(split_stems) == len(set(split_stems)) == 10
+    split_by_stem = {exporter.program_stem(*row[:3]): row for row in q4_split}
+    for fmt in ("i4m", "i8:i4m"):
+        tag = fmt.replace(":", "_")
+        assert split_by_stem[f"qwen4_sparse_gqa_kv_{tag}_m64"][3] == {"max_rows": 64, "kv_format": fmt, "route": "decode"}
+        assert split_by_stem[f"qwen4_sparse_gqa_kv_{tag}_m32"][3] == {"max_rows": 32, "kv_format": fmt, "route": "prefill"}
+
+
+@pytest.mark.parametrize("family_attr", (("qwen4", "QWEN38_FLASH_NEXT"), ("qwen35", "QWEN35_9B"), ("qwen38", "QWEN38_27B")))
+def test_qwen_bms_broken_layout_raises_instead_of_silently_skipping(modules, monkeypatch, family_attr):
+    """I2 (#1337): only missing kv_page_stride_bytes (pre-BMS pin) returns False/empty; a broken
+    kv_record_bytes or kv_page_stride_bytes on a BMS-capable pin raises instead of returning False."""
+    m, _, c, _ = modules
+    family, attr = family_attr
+    g = getattr(c, attr)
+
+    # Pre-BMS geometry without kv_page_stride_bytes returns False cleanly.
+    assert not hasattr(g, "kv_page_stride_bytes")
+    assert m._supports_qwen_bms(g) is False
+
+    # Expose kv_page_stride_bytes (BMS-capable pin), but leave kv_record_bytes broken for BMS formats -> ValueError propagates!
+    monkeypatch.setattr(g, "kv_page_stride_bytes", lambda fmt: 64 * g.kv_heads * g.head_dim, raising=False)
+    with pytest.raises(ValueError, match="i4m"):
+        m._supports_qwen_bms(g)
+    with pytest.raises(ValueError, match="i4m"):
+        m.programs((family,), 64, 4096)
+
+    # Non-positive kv_record_bytes on a BMS-capable pin also fails loudly.
+    monkeypatch.setattr(g, "kv_record_bytes", lambda fmt: 0 if "i4m" in fmt else g.kv_heads * g.head_dim)
+    with pytest.raises(ValueError, match="broken Qwen BMS layout"):
+        m._supports_qwen_bms(g)
+
+    # TypeError in kv_record_bytes propagates loudly too.
+    monkeypatch.setattr(g, "kv_record_bytes", lambda fmt: (_ for _ in ()).throw(TypeError("bad layout signature")))
+    with pytest.raises(TypeError, match="bad layout signature"):
+        m._supports_qwen_bms(g)
+
+    # Broken kv_page_stride_bytes propagates loudly too.
+    monkeypatch.setattr(g, "kv_record_bytes", lambda fmt: g.kv_heads * g.head_dim)
+    monkeypatch.setattr(g, "kv_page_stride_bytes", lambda fmt: (_ for _ in ()).throw(ValueError("bad stride")), raising=False)
+    with pytest.raises(ValueError, match="bad stride"):
+        m._supports_qwen_bms(g)

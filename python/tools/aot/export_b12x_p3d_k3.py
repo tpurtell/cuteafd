@@ -187,13 +187,18 @@ def minimax_bms_programs(minimax, pack, attention, decode_rows, prefill_rows):
 
 
 def _supports_qwen_bms(g) -> bool:
-    """Return True when the SparkInfer pin's Qwen geometry exposes unrotated BMS layouts."""
+    """Return True when the SparkInfer pin's Qwen geometry exposes unrotated BMS layouts.
+
+    Pre-BMS pins lack ``kv_page_stride_bytes`` and return ``False``; on a BMS-capable pin,
+    any layout failure in ``kv_record_bytes`` or ``kv_page_stride_bytes`` propagates rather
+    than silently dropping BMS exports.
+    """
     if not hasattr(g, "kv_page_stride_bytes"):
         return False
-    try:
-        return all(g.kv_record_bytes(fmt) > 0 and g.kv_page_stride_bytes(fmt) > 0 for fmt in QWEN_BMS_FORMATS)
-    except (AttributeError, TypeError, ValueError):
-        return False
+    for fmt in QWEN_BMS_FORMATS:
+        if g.kv_record_bytes(fmt) <= 0 or g.kv_page_stride_bytes(fmt) <= 0:
+            raise ValueError(f"broken Qwen BMS layout for {getattr(g, 'name', g)!r} format {fmt!r}")
+    return True
 
 
 def _require_gqa_bms_seal():
@@ -217,13 +222,16 @@ def qwen4_bms_programs(g, attention, decode_rows, prefill_rows):
         return []
     seals = _require_gqa_bms_seal()
     bms_decode_rows = min(decode_rows, 64)
+    routes = [("decode", bms_decode_rows)]
+    if prefill_rows != bms_decode_rows:
+        routes.append(("prefill", prefill_rows))
     work = []
     for fmt in QWEN_BMS_FORMATS:
         tag = fmt.replace(":", "_")
         post_params = dict(max_rows=prefill_rows, kv_format=fmt)
         work.append(("qwen4", f"attn_post_kv_{tag}", "attn_post", post_params,
                      partial(attention.compile_qwen4_attn_post_aot, g, **post_params)))
-        for route, rows in (("decode", bms_decode_rows), ("prefill", prefill_rows)):
+        for route, rows in routes:
             reader_params = dict(max_rows=rows, kv_format=fmt, route=route)
             work.append(("qwen4", f"sparse_gqa_kv_{tag}_m{rows}", "sparse_gqa", reader_params,
                          partial(attention.compile_qwen4_sparse_gqa_aot, g, **reader_params)))

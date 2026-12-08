@@ -4940,17 +4940,21 @@ pub(crate) mod tests {
     #[test]
     fn qwen4_moe_bms_refuses_missing_exports_and_admits_56_and_84_program_kits() -> Result<()> {
         use crate::serving_capacity::decode_graph_buckets::BucketsMode;
+        assert_eq!(default_kv_format(), GqaRowServingLayout::Fp8, "qwen4_moe default KV format must stay fp8");
         let (_dir, expert, core, model) = fixture()?;
         let core_56 = core.with_bms_exports();
         let core_84 = core.with_live_and_bms_exports();
         for layout in [GqaRowServingLayout::I4m, GqaRowServingLayout::I8I4m] {
+            let want_programs = crate::families::qwen4::bms_programs("qwen4moe", layout);
             let s = text(1, 0, Some(40), false, 4096, 1, layout);
             // 46-program kit: absent exports are named fail-closed via BmsKernelsNotExported.
             let missing_err = recipe(&model, &s, sampled_budgets(&s), &expert, &core).err()
                 .expect("46-program kit must refuse BMS");
-            assert!(
-                missing_err.downcast_ref::<cuteafd_core::BmsKernelsNotExported>().is_some(),
-                "{layout}: expected BmsKernelsNotExported, got {missing_err:#}"
+            let missing_all = missing_err.downcast_ref::<cuteafd_core::BmsKernelsNotExported>()
+                .unwrap_or_else(|| panic!("{layout}: expected BmsKernelsNotExported, got {missing_err:#}"));
+            assert_eq!(
+                (missing_all.family, missing_all.key, missing_all.choice, missing_all.missing.as_str()),
+                ("qwen4_moe", "GQA_KV_CACHE", layout.label(), want_programs.join(", ").as_str())
             );
             // Native MTP with BMS stays refused fail-closed even when BMS exports exist.
             let mtp_s = text(1, 0, Some(40), true, 4096, 1, layout);
@@ -4958,8 +4962,21 @@ pub(crate) mod tests {
                 .expect("BMS + native MTP must refuse");
             assert!(mtp_err.to_string().contains("refuses native MTP"), "{mtp_err:#}");
             // 56-program (exact+BMS) and 84-program (live+BMS) kits both admit BMS cleanly and
-            // charge all four named BMS device owners plus pinned uploads.
+            // charge all four named BMS device owners plus pinned uploads; dropping ANY single BMS
+            // export from either kit still refuses fail-closed via BmsKernelsNotExported.
             for (label, kit_core) in [("56-exact", &core_56), ("84-live", &core_84)] {
+                for missing_name in &want_programs {
+                    let partial = kit_core.without_export(missing_name);
+                    let err = recipe(&model, &s, sampled_budgets(&s), &expert, &partial).err()
+                        .unwrap_or_else(|| panic!("{label} {layout}: missing {missing_name} must refuse"));
+                    let missing = err.downcast_ref::<cuteafd_core::BmsKernelsNotExported>()
+                        .unwrap_or_else(|| panic!("{label} {layout} missing {missing_name}: expected BmsKernelsNotExported, got {err:#}"));
+                    assert_eq!(
+                        (missing.family, missing.key, missing.choice, missing.missing.as_str()),
+                        ("qwen4_moe", "GQA_KV_CACHE", layout.label(), missing_name.as_str())
+                    );
+                }
+
                 let mut resolved_shape = s.clone();
                 // DECODE_GRAPH_BUCKETS=auto keeps BMS exact-row even on an 84-program live kit;
                 // explicit DECODE_GRAPH_BUCKETS=on refuses BMS fail-closed.
@@ -4982,8 +4999,25 @@ pub(crate) mod tests {
                 }
                 let selected = model.selected_programs(&resolved_shape, &expert, kit_core, 0)?;
                 assert!(!selected.names.iter().any(|n| n.ends_with("_live")), "{label} {layout}: no live twins");
-                for want in crate::families::qwen4::bms_programs("qwen4moe", layout) {
-                    assert!(selected.names.contains(&want), "{label} {layout}: missing selected {want}");
+                for want in &want_programs {
+                    assert!(selected.names.contains(want), "{label} {layout}: missing selected {want}");
+                }
+            }
+            // 2-RTX BMS admission charges all four named BMS device owners on BOTH coordinator ranks.
+            let s2 = text(2, 0, Some(40), false, 4096, 1, layout);
+            let solved2 = recipe(&model, &s2, sampled_budgets(&s2), &expert, &core_56)?.admit()?;
+            for rank in 0u8..2 {
+                let loc = Location::coordinator(rank);
+                for owner in [
+                    cuteafd_core::KV_BMS_STAGING_OWNER,
+                    cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER,
+                    cuteafd_core::KV_BMS_SEAL_LIST_OWNER,
+                    cuteafd_core::KV_BMS_STAGING_SLOTS_OWNER,
+                ] {
+                    assert!(
+                        solved2.facts.allocations.iter().any(|a| a.location == loc && a.group == owner && a.bytes > 0),
+                        "2-RTX {layout} rtx{rank}: missing admitted BMS owner {owner}"
+                    );
                 }
             }
         }

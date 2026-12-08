@@ -28,7 +28,6 @@ import dataclasses
 import functools
 import gc
 import hashlib
-import inspect
 import json
 import multiprocessing
 import os
@@ -2631,10 +2630,33 @@ def qwen4moe_work(geometries, capability):
     if "qwen4moe" in geometries:
         if capability != 120:
             raise ValueError("Qwen4 MoE core exports require SM120")
-        from b12x.integration.cuteafd.qwen4moe_core import compile_qwen4moe_core, program_inventory as core_inventory
-        inventory = (core_inventory(include_bms=True)
-                     if "include_bms" in inspect.signature(core_inventory).parameters
-                     else core_inventory())
+        from b12x.integration.cuteafd import qwen4moe_core
+        compile_qwen4moe_core = qwen4moe_core.compile_qwen4moe_core
+        # Pre-BMS pins expose neither `BMS_KV_SUFFIXES` nor `gqa_bms_seal` on `qwen4moe_core`
+        # and omit BMS entries cleanly; a BMS-capable pin must accept `include_bms=True` and
+        # return every BMS core program (any missing parameter, error, or dropped entry fails).
+        if hasattr(qwen4moe_core, "BMS_KV_SUFFIXES") or hasattr(qwen4moe_core, "gqa_bms_seal"):
+            inventory = qwen4moe_core.program_inventory(include_bms=True)
+            bms_suffixes = getattr(qwen4moe_core, "BMS_KV_SUFFIXES", {})
+            expected_bms = [
+                f"qwen4moe_{stem}"
+                for tag in bms_suffixes.values()
+                for stem in (
+                    f"attn_post{tag}",
+                    f"sparse_gqa{tag}_m64",
+                    f"sparse_gqa{tag}_m4096",
+                    f"bms_seal{tag}",
+                    f"bms_seal_from{tag}",
+                )
+            ]
+            missing_bms = [name for name in expected_bms if name not in inventory]
+            if not expected_bms or missing_bms:
+                raise ValueError(
+                    "qwen4moe BMS-capable pin returned incomplete BMS core inventory"
+                    + (f": missing {missing_bms}" if missing_bms else ": empty BMS_KV_SUFFIXES")
+                )
+        else:
+            inventory = qwen4moe_core.program_inventory()
         for name, (capacity, _) in inventory.items():
             suffix = name.removeprefix("qwen4moe_")
             items.append(("qwen4moe", suffix, suffix, {"max_rows": capacity},

@@ -2704,6 +2704,9 @@ impl<'a> Qwen4Engine<'a> {
         let mut buffers: Vec<_> = self.gdn_banks.iter().flat_map(|bank|
             [&bank.conv, &bank.state].into_iter().filter_map(|pool| pool.as_ref().map(|p| p.buffer))).collect();
         buffers.extend(self.ple_state.as_ref().map(|p| p.buffer));
+        if let Some(bms) = &self.bms {
+            buffers.extend(bms.ranks.iter().flatten().map(|rank| rank.staging.buffer));
+        }
         buffers
     }
 

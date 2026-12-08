@@ -195,6 +195,13 @@ impl CorePrograms {
     }
 
     #[cfg(test)]
+    pub(super) fn without_export(&self, name: &str) -> Self {
+        let mut programs = self.programs.clone();
+        programs.remove(name);
+        Self { programs, live: self.live, object_digests: self.object_digests.clone(), receipt_sha256: self.receipt_sha256.clone() }
+    }
+
+    #[cfg(test)]
     pub(super) fn with_live_and_bms_exports(&self) -> Self {
         let mut out = self.with_bms_exports();
         for layout in GqaRowServingLayout::ALL.iter().copied().filter(|layout| layout.bms_layout().is_none()) {

@@ -83,7 +83,13 @@ pub(super) fn validate_abi(op: &str, spec: &ProgramSpec) -> Result<()> {
         ("bms_seal_from", None) if is_bms => ("launch_rows kv_cache token_starts page_ids", b"li", 4096),
         _ => bail!("{}: no supported Qwen4 MoE nonexpert program", spec.name),
     };
-    let live_ptr = spec.name.ends_with("_live").then_some("live_rows_ptr");
+    let is_live = spec.name.ends_with("_live");
+    ensure!(
+        !is_live || (!is_bms && !matches!(stem, "ple_commit" | "gdn_commit" | "bms_seal" | "bms_seal_from")),
+        "{}: eager or BMS program does not support _live ABI",
+        spec.name
+    );
+    let live_ptr = is_live.then_some("live_rows_ptr");
     ensure!(pointers.split_ascii_whitespace().chain(live_ptr).eq(spec.pointers.iter().map(String::as_str)),
         "{}: native pointer order differs from the coordinator", spec.name);
     ensure!(spec.scalar_kinds == scalars,
@@ -331,9 +337,15 @@ mod tests {
                     }),
                 });
             }
-            // Absent exports report BmsKernelsNotExported fail-closed.
+            // Absent exports report BmsKernelsNotExported fail-closed naming all 5 missing programs.
             let err = bind(&cfg, layout, &base).unwrap_err();
-            assert!(err.downcast_ref::<cuteafd_core::BmsKernelsNotExported>().is_some(), "{layout}: {err:#}");
+            let missing_all = err.downcast_ref::<cuteafd_core::BmsKernelsNotExported>()
+                .unwrap_or_else(|| panic!("{layout}: expected BmsKernelsNotExported, got {err:#}"));
+            assert_eq!(
+                (missing_all.family, missing_all.key, missing_all.choice),
+                ("qwen4_moe", "GQA_KV_CACHE", layout.label())
+            );
+            assert_eq!(missing_all.missing, super::super::super::bms::programs(cfg.architecture, layout).join(", "));
             // Complete 56-program inventory validates every BMS writer, reader, and sealer cleanly.
             bind(&cfg, layout, &with_bms)?;
             let selected_names = with_bms.keys().filter(|name| selected(cfg.architecture, name, layout))
@@ -349,8 +361,24 @@ mod tests {
                 let err = bind(&cfg, layout, &incomplete).unwrap_err();
                 let missing = err.downcast_ref::<cuteafd_core::BmsKernelsNotExported>()
                     .unwrap_or_else(|| panic!("{layout} missing {bms_name}: expected BmsKernelsNotExported, got {err:#}"));
-                assert_eq!(missing.missing, bms_name);
+                assert_eq!(
+                    (missing.family, missing.key, missing.choice, missing.missing.as_str()),
+                    ("qwen4_moe", "GQA_KV_CACHE", layout.label(), bms_name.as_str())
+                );
             }
+            // Unsupported BMS m128 reader and BMS live twin refuse fail-closed.
+            let mut bad_m128 = with_bms[&format!("qwen4moe_sparse_gqa{suffix}_m64")].clone();
+            bad_m128.name = format!("qwen4moe_sparse_gqa{suffix}_m128");
+            bad_m128.capacity_rows = 128;
+            bad_m128.geometry["max_rows"] = serde_json::json!(128);
+            assert!(validate(&cfg, 1_048_576, &bad_m128).is_err(), "{layout}: BMS m128 must refuse");
+            let mut bad_live = with_bms[&format!("qwen4moe_bms_seal{suffix}")].clone();
+            bad_live.name.push_str("_live");
+            bad_live.pointers.push("live_rows_ptr".into());
+            bad_live.geometry["live_rows"] = serde_json::json!(true);
+            let mut with_bad_live = with_bms.clone();
+            with_bad_live.insert(bad_live.name.clone(), bad_live);
+            assert!(bind(&cfg, layout, &with_bad_live).is_err(), "{layout}: BMS seal _live must refuse");
         }
         // Non-BMS layouts remain unaffected on the 56-program inventory.
         for &layout in GqaRowServingLayout::ALL {
