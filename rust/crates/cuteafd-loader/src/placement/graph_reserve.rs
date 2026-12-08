@@ -293,9 +293,9 @@ const MIB: u64 = 1 << 20;
 /// - MiniMax `measured_graph_base`: 1x C16 heads; 2x C16 heads (larger than layers/F32).
 /// - GLM 5.3 / ML4 `glm_working_set` (ML4 1x is the scaled 88/78 entry).
 /// - GLM Flash `glmf_graphs::working_set`: 1x; 2x split DFlash (both ranks 94 MiB W1).
-/// - Qwen4 `qwen_working_set`; Hy4-flash `hy4_graphs` census (1x max of local and
-///   Spark onboarding; 2x max of local TP2 and TP2 + Sparks); Hy4 `hy4::graph_reserve`
-///   full-card census.
+/// - Qwen4 `qwen_working_set`; Hy4-flash `hy4_graphs` full-card census (1x max of
+///   local and Spark onboarding; 2x max of local TP2 and TP2 + Sparks); Hy4
+///   `hy4::graph_reserve` full-card DFly2 census.
 /// - Inkling 2 lag-8 working sets plus margin; Inkling 2 Mini at its measured
 ///   boot-C64 speculating key space (128 keys).
 /// - ERNIE 5.5 Flash: exact K8/FP8/bundled dSpark census (1x+2 Sparks and
@@ -330,10 +330,10 @@ pub const ENVELOPES: &[(GraphFamily, usize, &[u64])] = &[
     (GraphFamily::GlmFlash, 2, &[198 * MIB, 198 * MIB]),
     (GraphFamily::Qwen4, 1, &[134 * MIB]),
     (GraphFamily::Qwen4, 2, &[116 * MIB, 120 * MIB]),
-    (GraphFamily::Hy4Flash, 1, &[192 * MIB]),
+    (GraphFamily::Hy4Flash, 1, &[1352 * MIB]),
     (GraphFamily::Hy4Flash, 2, &[1760 * MIB, 1660 * MIB]),
-    (GraphFamily::Hy4, 1, &[324 * MIB]),
-    (GraphFamily::Hy4, 2, &[344 * MIB, 334 * MIB]),
+    (GraphFamily::Hy4, 1, &[836 * MIB]),
+    (GraphFamily::Hy4, 2, &[872 * MIB, 840 * MIB]),
     (GraphFamily::Inkling2, 1, &[398 * MIB]),
     (GraphFamily::Inkling2, 2, &[454 * MIB, 240 * MIB]),
     (GraphFamily::Inkling2Mini, 1, &[1_238 * MIB]),

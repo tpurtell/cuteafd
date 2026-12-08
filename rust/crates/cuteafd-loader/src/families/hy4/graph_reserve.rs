@@ -20,14 +20,18 @@ impl Layout {
     }
 }
 
-// K8 MC, FP8 KV, no drafter (hy4-gr-base and hy4-gr-ab-retry,
-// 2026-11-26). Short/32K C1 alone measured 32/40/40 MiB. Use the
-// full-card charged high-water as the working set instead; capture batches
-// reached 34/42/40 MiB before ARC calibration (observed margin / 2).
+// Full-card (C1..C16) working set with DFly2 on. Exact-row graphs key the exact
+// verify width (sum of 1 + draft length), so DFly2 makes rows 1..64 live. The
+// earlier census (K8 MC, FP8 KV, hy4-gr-base and hy4-gr-ab-retry, 2026-11-26)
+// had no drafter: decode rows 1..16 only, W1 160/164/158 MiB (short/32K C1 alone
+// 32/40/40), capture batches 34/42/40 MiB (observed margin / 2). With DFly2 it
+// thrashed (#318 cards: evictions == captures at C8, `eager_soft_room`).
+// PROVISIONAL until the DFly2 full-card census: that W1 (about 10 MiB per row)
+// times 4 for rows 1..64, with the same growth.
 const CENSUS: &[(Layout, usize, WorkingSet)] = &[
-    (Layout::SingleSpark, 0, WorkingSet { w1: 160 << 20, step_growth: 34 << 20, capture_growth: 34 << 20 }),
-    (Layout::DualContextSpark, 0, WorkingSet { w1: 164 << 20, step_growth: 42 << 20, capture_growth: 42 << 20 }),
-    (Layout::DualContextSpark, 1, WorkingSet { w1: 158 << 20, step_growth: 40 << 20, capture_growth: 40 << 20 }),
+    (Layout::SingleSpark, 0, WorkingSet { w1: 640 << 20, step_growth: 34 << 20, capture_growth: 34 << 20 }),
+    (Layout::DualContextSpark, 0, WorkingSet { w1: 656 << 20, step_growth: 42 << 20, capture_growth: 42 << 20 }),
+    (Layout::DualContextSpark, 1, WorkingSet { w1: 632 << 20, step_growth: 40 << 20, capture_growth: 40 << 20 }),
 ];
 
 /// The exact census entry, else the Hy4 × ranks envelope; never 0 with graphs on.
@@ -44,9 +48,9 @@ mod tests {
     #[test]
     fn full_card_census_resolves_soft_and_hard_caps() {
         for (layout, rank, w1, soft, hard) in [
-            (Layout::SingleSpark, 0, 160, 256, 324),
-            (Layout::DualContextSpark, 0, 164, 260, 344),
-            (Layout::DualContextSpark, 1, 158, 254, 334),
+            (Layout::SingleSpark, 0, 640, 768, 836),
+            (Layout::DualContextSpark, 0, 656, 788, 872),
+            (Layout::DualContextSpark, 1, 632, 760, 840),
         ] {
             let measured = graph_reserve::census_working_set(rank, Some(layout), CENSUS).unwrap();
             assert_eq!(measured.w1, w1 << 20);
