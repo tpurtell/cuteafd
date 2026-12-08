@@ -261,7 +261,7 @@ class Fitq(tiny.Codebook):
         return {"fitq_srow": ("F16", [outputs])}
 
 
-def test_a_new_codebook_is_planned_from_the_registry_and_refused_until_the_format_knows_it(snapshot, tmp_path):
+def test_fitq_is_planned_from_the_registry_and_declared_as_the_mc_format_defines_it(snapshot, tmp_path):
     adapter = glm5_flash.Adapter(sourcing.SnapshotSource(snapshot), tiny.prompts())
     module = Module("m", 128, 200, (4,), expert=True)
     assert writer.packed_specs(Fitq("fitq"), module, 4) == {
@@ -275,16 +275,39 @@ def test_a_new_codebook_is_planned_from_the_registry_and_refused_until_the_forma
     name = "model.language_model.layers.4.mlp.experts.0.gate_proj"
     assert plan.entries["shared", name + ".fitq_srow"].nbytes == 2 * 128
     assert plan.total_bytes > writer.Plan(adapter, tiny.Codebook("mul1")).total_bytes
+    # The fork's FITQ plugin names its extra tensor without stating its geometry: the format defines it.
+    Plugin = type("Plugin", (tiny.Codebook,), dict(extra_suffixes=("fitq_srow",), code=Fitq.code, marker=Fitq.marker))
+    assert writer.packed_specs(Plugin("fitq"), module, 4) == writer.packed_specs(Fitq("fitq"), module, 4)
     journal = journaling.Journal(tmp_path / "journal", tmp_path / "output", dict(test=1), plan.files)
-    # Before the first byte: the package format does not list this codebook yet.
-    with pytest.raises(ValueError, match="unknown GPTQModel MC codebook"):
-        writer.Writer(journal, plan, adapter, Fitq("fitq"), provenance={})
+    sink = writer.Writer(journal, plan, adapter, Fitq("fitq"), provenance={})
+    # Metadata is built before the first byte; no weight file is written yet.
     assert list((tmp_path / "output").iterdir()) == []
     journal.close()
-    undeclared = Fitq("fitq")
-    undeclared.extra_specs = lambda inputs, outputs, bits: {}
-    with pytest.raises(ValueError, match="extra tensor geometry"):
-        writer.Plan(adapter, undeclared)
+    manifest = json.loads(sink._metadata[mc_package.mc_manifest.MANIFEST])
+    assert manifest["required_features"] == ["exl3-codebook-fitq"] and "exl3_codebook" not in manifest
+    for view in plan.views:
+        index, config_name, quantize, bits = VIEW_FILES[view]
+        config = json.loads(sink._metadata[config_name])
+        metadata = json.loads(sink._metadata[quantize])
+        for declaration in (config["quantization_config"], metadata):
+            assert declaration["codebook"] == "fitq" and "codebook_multiplier" not in declaration
+        storage = metadata["tensor_storage"]
+        expert = storage["model.language_model.layers.4.mlp.experts.0.gate_proj"]
+        assert expert["codebook"] == "fitq_t4" and "mcg_multiplier" not in expert and "mul1_multiplier" not in expert
+        assert set(expert["stored_tensors"]) == {f"model.language_model.layers.4.mlp.experts.0.gate_proj.{suffix}"
+                                                 for suffix in ("trellis", "suh", "svh", "fitq", "fitq_srow")}
+        core = [entry for name, entry in storage.items() if ".mlp.experts." not in name]
+        assert (view == "original") == (not core)
+        assert all(entry["codebook"] == {8: "fitq_plain8", 6: "fitq_t6"}[bits] for entry in core)
+    # A codebook geometry that disagrees with the format, or an extra tensor the format lacks, is refused.
+    wrong = Fitq("fitq")
+    wrong.extra_specs = lambda inputs, outputs, bits: {"fitq_srow": ("F32", [outputs])}
+    with pytest.raises(ValueError, match="differs from the MC format"):
+        writer.Plan(adapter, wrong)
+    unknown = Fitq("fitq")
+    unknown.extra_suffixes = ("fitq_srow", "fitq_scale2")
+    with pytest.raises(ValueError, match="not in the MC format"):
+        writer.Plan(adapter, unknown)
     with pytest.raises(ValueError, match="core widths"):
         writer.Plan(glm5_flash.Adapter(sourcing.SnapshotSource(snapshot), [], core_widths=(8, 5)), tiny.Codebook("mul1"))
 

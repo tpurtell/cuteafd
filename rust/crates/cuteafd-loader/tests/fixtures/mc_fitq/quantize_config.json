@@ -1,0 +1,126 @@
+{
+ "quant_method": "exl3",
+ "method": "exl3",
+ "format": "exl3",
+ "checkpoint_format": "exl3",
+ "bits": 4,
+ "codebook": "fitq",
+ "out_scales": "auto",
+ "group_size": -1,
+ "desc_act": false,
+ "sym": true,
+ "per_module_metadata": "quantize_config.json:tensor_storage",
+ "tensor_storage": {
+  "model.layers.0.self_attn.q_a_proj": {
+   "stored_tensors": {
+    "model.layers.0.self_attn.q_a_proj.trellis": {
+     "shape": [
+      16,
+      8,
+      64
+     ],
+     "torch_dtype": "int16"
+    },
+    "model.layers.0.self_attn.q_a_proj.suh": {
+     "shape": [
+      256
+     ],
+     "torch_dtype": "float16"
+    },
+    "model.layers.0.self_attn.q_a_proj.svh": {
+     "shape": [
+      128
+     ],
+     "torch_dtype": "float16"
+    },
+    "model.layers.0.self_attn.q_a_proj.fitq": {
+     "shape": [],
+     "torch_dtype": "int32"
+    },
+    "model.layers.0.self_attn.q_a_proj.fitq_srow": {
+     "shape": [
+      128
+     ],
+     "torch_dtype": "float16"
+    }
+   },
+   "quant_format": "exl3",
+   "bits_per_weight": 4,
+   "codebook": "fitq_t4"
+  },
+  "model.layers.0.self_attn.o_proj": {
+   "stored_tensors": {
+    "model.layers.0.self_attn.o_proj.trellis": {
+     "shape": [
+      16,
+      8,
+      96
+     ],
+     "torch_dtype": "int16"
+    },
+    "model.layers.0.self_attn.o_proj.suh": {
+     "shape": [
+      256
+     ],
+     "torch_dtype": "float16"
+    },
+    "model.layers.0.self_attn.o_proj.svh": {
+     "shape": [
+      128
+     ],
+     "torch_dtype": "float16"
+    },
+    "model.layers.0.self_attn.o_proj.fitq": {
+     "shape": [],
+     "torch_dtype": "int32"
+    },
+    "model.layers.0.self_attn.o_proj.fitq_srow": {
+     "shape": [
+      128
+     ],
+     "torch_dtype": "float16"
+    }
+   },
+   "quant_format": "exl3",
+   "bits_per_weight": 6,
+   "codebook": "fitq_t6"
+  },
+  "model.layers.0.mlp.down_proj": {
+   "stored_tensors": {
+    "model.layers.0.mlp.down_proj.trellis": {
+     "shape": [
+      16,
+      8,
+      128
+     ],
+     "torch_dtype": "int16"
+    },
+    "model.layers.0.mlp.down_proj.suh": {
+     "shape": [
+      256
+     ],
+     "torch_dtype": "float16"
+    },
+    "model.layers.0.mlp.down_proj.svh": {
+     "shape": [
+      128
+     ],
+     "torch_dtype": "float16"
+    },
+    "model.layers.0.mlp.down_proj.fitq": {
+     "shape": [],
+     "torch_dtype": "int32"
+    },
+    "model.layers.0.mlp.down_proj.fitq_srow": {
+     "shape": [
+      128
+     ],
+     "torch_dtype": "float16"
+    }
+   },
+   "quant_format": "exl3",
+   "bits_per_weight": 8,
+   "codebook": "fitq_plain8"
+  }
+ }
+}

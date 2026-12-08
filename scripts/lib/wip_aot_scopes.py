@@ -429,7 +429,7 @@ def exl3_codebook_suffix(family, values):
                          'EXL3 codebook is derived from checkpoint tensor inventory')
     model = str(values.get('MODEL_ID') or values.get('MODEL') or '').strip()
     source_path, tensor_names = resolve_checkpoint_tensor_names(family, values)
-    trellis_stems, mcg_stems, mul1_stems, unknown_markers = set(), set(), set(), set()
+    trellis_stems, mcg_stems, mul1_stems, fitq_stems, unknown_markers = set(), set(), set(), set(), set()
     for name in tensor_names:
         if not isinstance(name, str) or not is_routed_tensor(name):
             continue
@@ -446,18 +446,23 @@ def exl3_codebook_suffix(family, values):
             mcg_stems.add(stem)
         elif suffix == 'mul1':
             mul1_stems.add(stem)
+        elif suffix == 'fitq':
+            fitq_stems.add(stem)
         elif suffix == '3inst':
             unknown_markers.add(name)
     if unknown_markers:
         raise ValueError(f'unsupported routed EXL3 codebook marker in {source_path}: {sorted(unknown_markers)[0]}')
-    if mcg_stems and mul1_stems:
-        raise ValueError(f'mixed routed EXL3 codebooks (.mcg and .mul1) in {source_path}')
-    if not mcg_stems and not mul1_stems:
+    present = [name for name, stems in (('.mcg', mcg_stems), ('.mul1', mul1_stems), ('.fitq', fitq_stems)) if stems]
+    if len(present) > 1:
+        raise ValueError(f'mixed routed EXL3 codebooks ({" and ".join(present)}) in {source_path}')
+    if not present:
         raise ValueError(f'cannot derive WIP AOT EXL3 codebook for {family} ({model}): '
-                         f'{source_path} has no routed .mcg or .mul1 markers')
-    if not trellis_stems or trellis_stems != (mcg_stems | mul1_stems):
+                         f'{source_path} has no routed .mcg, .mul1 or .fitq markers')
+    if not trellis_stems or trellis_stems != (mcg_stems | mul1_stems | fitq_stems):
         raise ValueError(f'incomplete routed EXL3 codebook markers in {source_path}')
-    return '-mul1' if mul1_stems else ''
+    if fitq_stems and family != 'glm5_flash':
+        raise ValueError(f'routed EXL3 FITQ experts run on GLM 5.3 Flash only, not {family} ({source_path})')
+    return {'.mcg': '', '.mul1': '-mul1', '.fitq': '-fitq'}[present[0]]
 
 
 def _safetensors_metadata(path: Path) -> dict:
@@ -833,7 +838,10 @@ def family_scopes(cards, config_reader):
                 if fam == 'glm5_flash' and nvfp4:
                     scopes.add('glmfdense:nvfp4')
                 if fmt == 'exl3':
-                    scopes.add(tag + (':exl3-k34' if tag == 'glmf' else ':exl3-k45') + exl3_codebook_suffix(family, values))
+                    suffix = exl3_codebook_suffix(family, values)
+                    # GLM Flash FITQ experts ship one t4/t6 package (exl3-glmf-k46-fitq).
+                    tiers = ':exl3-k46' if suffix == '-fitq' else ':exl3-k34' if tag == 'glmf' else ':exl3-k45'
+                    scopes.add(tag + tiers + suffix)
                 if fam == 'mimo_v2':
                     # MiMo places its audio tower unless the card turns audio off.
                     if values.get('AUDIO', 'auto') != 'off':

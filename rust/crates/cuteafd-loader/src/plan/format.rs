@@ -288,7 +288,8 @@ impl QuantOperand {
     }
 
     /// EXL3 trellis bits and codebook (`mcg` or `mul1`) for routed-expert contracts.
-    /// No routed-expert kernel decodes FITQ, so a FITQ operand is not one.
+    /// FITQ is excluded: only GLM Flash runs FITQ routed experts, and it reads
+    /// [`Self::exl3_codebook`] for them.
     pub fn exl3_routed(&self) -> Option<(usize, crate::formats::exl3_storage::Exl3Codebook)> {
         self.exl3_codebook().filter(|&(_, codebook)| codebook != crate::formats::exl3_storage::Exl3Codebook::Fitq)
     }
@@ -708,8 +709,8 @@ fn detect_exl3(members: &BTreeMap<String, &CheckpointTensor>) -> Result<QuantOpe
 mod fused_stem_tests {
     use super::split_stem;
 
-    /// FITQ is a dense-core codebook only: routed-expert contracts never see it,
-    /// while MCG and MUL1 operands answer both queries alike.
+    /// Generic routed-expert contracts never see FITQ (GLM Flash reads the
+    /// codebook itself), while MCG and MUL1 operands answer both queries alike.
     #[test]
     fn fitq_operands_are_never_routed_expert_operands() {
         use super::{Encoding, QuantOperand};

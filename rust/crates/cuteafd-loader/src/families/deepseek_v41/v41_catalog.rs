@@ -1812,9 +1812,10 @@ fn deepseek_v4_exl3_catalog_input_with_role(snapshot: &Path, weight_map: &BTreeM
         };
         tensors.push(V41Tensor { shard, metadata: tensor, placement });
     }
+    let declared: usize = manifest.projections.values().map(crate::V41Exl3Projection::stored_tensors).sum();
     ensure!(
-        routed == 4 * manifest.projections.len(),
-        "checkpoint has {routed} EXL3 expert tensors, the storage map declares {} projections x 4",
+        routed == declared,
+        "checkpoint has {routed} EXL3 expert tensors, the storage map declares {declared} ({} projections)",
         manifest.projections.len()
     );
     tensors.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));

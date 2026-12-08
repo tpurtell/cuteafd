@@ -895,3 +895,31 @@ def test_native_segment_geometry_is_in_coordinator_and_spark_manifests(tmp_path)
                                 capture_output=True, text=True, timeout=30)
         assert result.returncode == 0, result.stdout + result.stderr
         assert (build / "scope.txt").read_text().split(",").count("native_experts") == 1
+
+
+def test_routed_fitq_markers_select_the_glm_flash_k46_fitq_package(tmp_path, monkeypatch):
+    """Routed .fitq markers select exl3-glmf-k46-fitq on both scopes; mixed or non-Flash FITQ fails closed."""
+    import json
+    import pytest
+    monkeypatch.setenv('HF_HOME', str(tmp_path))
+    routed = 'model.layers.1.mlp.experts.0.gate_proj'
+
+    def scopes(family, model, weight_map):
+        snap = tmp_path / ('hub/models--' + model.replace('/', '--') + '/snapshots/rev')
+        snap.mkdir(parents=True, exist_ok=True)
+        (snap / 'config.json').write_text(json.dumps({'quantization_config': {'quant_method': 'exl3', 'codebook': 'fitq'}}))
+        (snap / 'model.safetensors.index.json').write_text(json.dumps({'weight_map': weight_map}))
+        values = dict(MODEL_ID=model, MODEL_REVISION='rev', SPARK_COUNT='4', RTX_GPUS='1')
+        return aot.family_scopes([dict(family=family, name='card', config=None)], lambda _: values)
+
+    fitq = {f'{routed}.{suffix}': 's1.safetensors' for suffix in ('trellis', 'fitq', 'fitq_srow')}
+    flash = scopes('glm5_flash', 'test/GLM-5.3-Flash-FITQ', fitq)
+    for key in ('CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES', 'CUTEAFD_WIP_EXPERT_FAMILIES'):
+        families = set(flash[key].split(';'))
+        assert 'glmf:exl3-k46-fitq' in families and not {'glmf:exl3-k34', 'glmf:exl3-k34-mul1'} & families
+    with pytest.raises(ValueError, match='GLM 5.3 Flash only'):
+        scopes('glm5', 'test/GLM-5.3-FITQ', fitq)
+    with pytest.raises(ValueError, match=r'mixed routed EXL3 codebooks \(\.mul1 and \.fitq\)'):
+        scopes('glm5_flash', 'test/GLM-5.3-Flash-mixed', {**fitq, 'model.layers.1.mlp.experts.1.up_proj.mul1': 's1.safetensors'})
+    with pytest.raises(ValueError, match=r'no routed \.mcg, \.mul1 or \.fitq markers'):
+        scopes('glm5_flash', 'test/GLM-5.3-Flash-dense', {'language_model.lm_head.fitq': 's0.safetensors'})

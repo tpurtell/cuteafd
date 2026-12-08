@@ -51,9 +51,9 @@ def packed_specs(codebook, module, bits):
     """``suffix -> (dtype, shape)`` of one packed projection, in file order.
 
     The EXL3 tensors follow from geometry and bits. The marker and any extra
-    tensors come from the codebook; a codebook with extra tensors must state
-    their geometry (``extra_specs``), because the files are planned before the
-    first encode.
+    tensors come from the codebook; the MC format (``mc_package``) defines each
+    extra tensor's geometry, because the files are planned before the first
+    encode. A codebook that also states it (``extra_specs``) must agree.
     """
     inputs, outputs = module.in_features, module.stored_out_features
     if not codebook.supports(bits) or inputs <= 0 or inputs % 128 or module.out_features <= 0:
@@ -63,13 +63,18 @@ def packed_specs(codebook, module, bits):
     marker = codebook.marker(bits)
     if marker is not None:
         specs[marker[0].removeprefix(".")] = ("I32", [])
-    extra = {suffix.removeprefix(".") for suffix in getattr(codebook, "extra_suffixes", ())}
-    if extra:
+    extra = [suffix.removeprefix(".") for suffix in getattr(codebook, "extra_suffixes", ())]
+    if unknown := [suffix for suffix in extra if suffix not in package.EXTRA_TENSOR_SPECS]:
+        raise ValueError(f"codebook {codebook.name} extra tensors {unknown} are not in the MC format")
+    defined = {suffix: package.EXTRA_TENSOR_SPECS[suffix](inputs, outputs, bits) for suffix in extra}
+    if hasattr(codebook, "extra_specs"):
         declared = {suffix.removeprefix("."): (dtype, list(shape))
                     for suffix, (dtype, shape) in codebook.extra_specs(inputs, outputs, bits).items()}
-        if declared.keys() != extra or declared.keys() & specs.keys():
-            raise ValueError(f"codebook {codebook.name} extra tensor geometry differs from its declared suffixes")
-        specs.update(declared)
+        if declared != defined:
+            raise ValueError(f"codebook {codebook.name} extra tensor geometry differs from the MC format")
+    if len(defined) != len(extra) or defined.keys() & specs.keys():
+        raise ValueError(f"codebook {codebook.name} extra tensors repeat a packed tensor")
+    specs.update(defined)
     return specs
 
 

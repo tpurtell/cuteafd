@@ -121,6 +121,26 @@ impl V41Exl3Residency {
         Ok((offsets, bytes))
     }
 
+    /// Loads per projection, in order: `trellis`, `suh`, `svh`, and for FITQ
+    /// its `fitq_srow` row scale.
+    pub fn loads_per_projection(&self) -> usize {
+        3 + usize::from(self.codebook == crate::Exl3Codebook::Fitq)
+    }
+
+    /// The codebook marker a trellis load's projection stores: its tensor and
+    /// the four bytes it must hold (FITQ's is the tier width, so the tier comes
+    /// from the load's `tier{t}_w13`/`tier{t}_w2` payload). `None` for other loads.
+    pub fn trellis_marker(&self, load: &V41Exl3Load) -> Result<Option<(String, u32)>> {
+        let Some(prefix) = load.tensor.strip_suffix(".trellis") else { return Ok(None) };
+        let &(buffer, _) = load.destinations.first().context("EXL3 trellis load lacks a destination")?;
+        let tier = buffer / 2;
+        let payload = self.buffers.get(buffer).map(|b| b.name.as_str());
+        ensure!(tier < self.tiers.len()
+            && (payload == Some(&format!("tier{tier}_w13")) || payload == Some(&format!("tier{tier}_w2"))),
+            "EXL3 trellis load {} lands outside its tier payload", load.tensor);
+        Ok(Some((format!("{prefix}.{}", self.codebook.marker()), self.codebook.marker_value(self.tiers[tier]))))
+    }
+
     /// Device payload budget, excluding allocator alignment and execution scratch.
     pub fn bytes(&self) -> usize {
         self.buffers.iter().map(|b| b.bytes.max(16)).sum()
@@ -156,18 +176,12 @@ impl V41Exl3Residency {
             .loads
             .get(index)
             .context("EXL3 load index out of range")?;
-        if let Some(prefix) = load.tensor.strip_suffix(".trellis") {
+        if let Some((name, expected)) = self.trellis_marker(load)? {
             let mut marker = [0u8; 4];
-            catalog.read_exl3_tensor_into(
-                &format!("{prefix}.{}", self.codebook.marker()),
-                self.world,
-                self.rank,
-                &mut marker,
-                &mut [],
-            )?;
+            catalog.read_exl3_tensor_into(&name, self.world, self.rank, &mut marker, &mut [])?;
             ensure!(
-                u32::from_le_bytes(marker) == self.codebook.multiplier(),
-                "unsupported EXL3 {} multiplier for {prefix}",
+                u32::from_le_bytes(marker) == expected,
+                "unsupported EXL3 {} marker for {name}",
                 self.codebook.marker().to_ascii_uppercase()
             );
         }
@@ -343,6 +357,9 @@ impl V41Exl3Manifest {
         if self.experts.intermediate / 128 % world == 0 {
             return Ok(plan);
         }
+        ensure!(self.codebook != crate::Exl3Codebook::Fitq,
+            "compact EXL3 residency does not carry FITQ row scales (TP{world} splits {} H128 units unevenly); \
+             FITQ routed experts need an even partition", self.experts.intermediate / 128);
         ensure!(
             matches!(self.decoder_tiers.len(), 1 | 2),
             "compact EXL3 requires a qualified 1- or 2-tier export"
@@ -547,6 +564,16 @@ impl V41Exl3Manifest {
         );
         add("dummy_scales".into(), 4, vec![0]);
         add("unit_scales".into(), experts * 4, vec![0x3f800000; experts]);
+        // FITQ binds each tier's raw F16 row scales where MCG/MUL1 bind unit
+        // scales: FC1 (gate plane, then up) at `slot * width`, FC2 at `slot * hidden`.
+        let fitq = self.codebook == crate::Exl3Codebook::Fitq;
+        let srow_buffers = if fitq {
+            (0..tiers.len()).map(|tier| [
+                add(format!("tier{tier}_w13_srow"), (counts[tier][0] + counts[tier][1]) * width * 2, vec![]),
+                add(format!("tier{tier}_w2_srow"), counts[tier][2] * hidden * 2, vec![]),
+            ]).collect()
+        } else { Vec::new() };
+        // Per expert and projection: trellis, suh, svh, then FITQ's fitq_srow.
         let mut loads = Vec::new();
         for (expert, row) in projections.iter().enumerate() {
             for (slot_idx, p) in row.iter().enumerate() {
@@ -597,6 +624,15 @@ impl V41Exl3Manifest {
                         expert: None,
                         bytes,
                         destinations,
+                    });
+                }
+                if fitq {
+                    let outputs = if projection == 2 { hidden } else { width };
+                    loads.push(V41Exl3Load {
+                        tensor: format!("{}.fitq_srow", p.name),
+                        expert: None,
+                        bytes: outputs * 2,
+                        destinations: vec![(srow_buffers[tier][usize::from(projection == 2)], slot * outputs * 2)],
                     });
                 }
             }
@@ -1082,6 +1118,93 @@ pub(super) mod tests {
         let mul1_plan = mul1_manifest.residency(V41Exl3Layer::Backbone(0), 1, 0).unwrap();
         let mul1_json: serde_json::Value = serde_json::to_value(&mul1_plan).unwrap();
         assert_eq!(mul1_json["codebook"], serde_json::json!("mul1"));
+    }
+
+    /// `fixture_geometry` as MC-FITQ: same projections and bits, FITQ codebook.
+    fn fitq_fixture(tiers: &[usize], hidden: usize, intermediate: usize, experts: usize) -> V41Exl3Manifest {
+        let mut manifest = fixture_geometry(tiers, hidden, intermediate, experts);
+        manifest.codebook = crate::Exl3Codebook::Fitq;
+        for projection in manifest.projections.values_mut() { projection.codebook = crate::Exl3Codebook::Fitq; }
+        manifest.decoder_tiers = crate::families::deepseek_v41::v41_exl3::decoder_family(&manifest.projections).unwrap();
+        manifest
+    }
+
+    /// FITQ adds one `fitq_srow` load per projection and one F16 row-scale
+    /// table per tier and plane; every other buffer and load matches MCG's.
+    #[test]
+    fn fitq_residency_places_row_scales_beside_each_tier_slot() -> Result<()> {
+        let (hidden, intermediate, experts) = (4096, 2048, 8);
+        // [4, 6] puts one expert's gate, up and down in different tiers; [4] is uniform K4 with an empty t6.
+        for tiers in [&[4, 6][..], &[4], &[6]] {
+            let manifest = fitq_fixture(tiers, hidden, intermediate, experts);
+            assert_eq!(manifest.decoder_tiers(), &[4, 6]);
+            let mut mcg = fitq_fixture(tiers, hidden, intermediate, experts);
+            mcg.codebook = crate::Exl3Codebook::Mcg;
+            for projection in mcg.projections.values_mut() { projection.codebook = crate::Exl3Codebook::Mcg; }
+            mcg.decoder_tiers = vec![4, 6];
+            for world in [1, 2] {
+                for rank in 0..world {
+                    let layer = V41Exl3Layer::Backbone(0);
+                    let plan = manifest.residency(layer, world, rank)?;
+                    let reference = mcg.residency(layer, world, rank)?;
+                    let width = intermediate / world;
+                    assert_eq!((plan.intermediate, plan.intermediate_start), (width, rank * width));
+                    assert_eq!(plan.loads_per_projection(), 4);
+                    assert_eq!(plan.loads.len(), experts * 3 * 4);
+                    // MCG's buffers are a prefix; FITQ appends tier{t}_w13_srow / tier{t}_w2_srow.
+                    let names = plan.buffers.iter().map(|b| (b.name.as_str(), b.bytes)).collect::<Vec<_>>();
+                    let prefix = reference.buffers.iter().map(|b| (b.name.as_str(), b.bytes)).collect::<Vec<_>>();
+                    assert_eq!(names[..prefix.len()], prefix[..]);
+                    let mut srow = Vec::new();
+                    for (tier, counts) in plan.projection_counts.iter().enumerate() {
+                        srow.push((format!("tier{tier}_w13_srow"), (counts[0] + counts[1]) * width * 2));
+                        srow.push((format!("tier{tier}_w2_srow"), counts[2] * hidden * 2));
+                    }
+                    assert_eq!(names[prefix.len()..].iter().map(|(n, b)| (n.to_string(), *b)).collect::<Vec<_>>(), srow);
+                    assert_eq!(plan.loads.iter().filter(|l| !l.tensor.ends_with(".fitq_srow"))
+                        .map(|l| (&l.tensor, l.bytes, &l.destinations)).collect::<Vec<_>>(),
+                        reference.loads.iter().map(|l| (&l.tensor, l.bytes, &l.destinations)).collect::<Vec<_>>());
+                    let stride = experts * 2;
+                    let descriptor = &plan.buffers.iter().find(|b| b.name == "descriptor_map").unwrap().initial_words;
+                    let mut spans = vec![Vec::new(); plan.buffers.len()];
+                    for (index, loads) in plan.loads.chunks_exact(4).enumerate() {
+                        let (expert, projection) = (index / 3, index % 3);
+                        let name = loads[0].tensor.strip_suffix(".trellis").unwrap();
+                        assert_eq!([&loads[1].tensor, &loads[2].tensor, &loads[3].tensor],
+                            [&format!("{name}.suh"), &format!("{name}.svh"), &format!("{name}.fitq_srow")]);
+                        let code = descriptor[projection * stride + expert] as usize;
+                        let (tier, local) = (code >> 9, code & 511);
+                        let bits = manifest.projections[name].bits;
+                        assert_eq!(plan.tiers[tier], bits);
+                        assert_eq!(plan.trellis_marker(&loads[0])?, Some((format!("{name}.fitq"), bits as u32)));
+                        let slot = local + if projection == 1 { plan.projection_counts[tier][0] } else { 0 };
+                        let outputs = if projection == 2 { hidden } else { width };
+                        let load = &loads[3];
+                        let buffer = &plan.buffers[load.destinations[0].0];
+                        assert_eq!(buffer.name, format!("tier{tier}_{}_srow", if projection == 2 { "w2" } else { "w13" }));
+                        assert_eq!((load.bytes, load.destinations.len(), load.destinations[0].1),
+                            (outputs * 2, 1, slot * outputs * 2));
+                        assert_eq!(plan.buffers[loads[0].destinations[0].0].name,
+                            format!("tier{tier}_{}", if projection == 2 { "w2" } else { "w13" }));
+                        spans[load.destinations[0].0].push(load.destinations[0].1..load.destinations[0].1 + load.bytes);
+                    }
+                    // The row-scale tables are tiled exactly, gate plane before up.
+                    for (buffer, spans) in plan.buffers.iter().zip(&mut spans).filter(|(b, _)| b.name.ends_with("_srow")) {
+                        spans.sort_by_key(|span| span.start);
+                        let mut cursor = 0;
+                        for span in spans.iter() { assert_eq!(span.start, cursor, "{}", buffer.name); cursor = span.end; }
+                        assert_eq!(cursor, buffer.bytes, "{}", buffer.name);
+                    }
+                    // Even partitions keep the legacy plan; uneven compact storage refuses FITQ.
+                    assert_eq!(serde_json::to_value(manifest.balanced_residency(layer, world, rank)?)?,
+                        serde_json::to_value(&plan)?);
+                    assert_eq!(serde_json::to_value(&plan)?["codebook"], serde_json::json!("fitq"));
+                }
+            }
+            let error = manifest.balanced_residency(V41Exl3Layer::Backbone(0), 3, 0).unwrap_err().to_string();
+            assert!(error.contains("FITQ"), "{error}");
+        }
+        Ok(())
     }
 
     #[test]

@@ -270,3 +270,23 @@ fn retained_modules_are_measured_once_and_consumed_without_reload() -> Result<()
     library.cuda_set_device(0)?;
     Ok(())
 }
+
+/// FITQ binds each tier's raw F16 row-scale tables to the `w13_global`/`w2_global`
+/// slots; MCG and MUL1 keep FP32 unit scales there. Every source a FITQ
+/// residency is bound with exists in the loader's plan.
+#[test]
+fn fitq_tier_globals_bind_row_scales_and_mcg_mul1_bind_unit_scales() {
+    use cuteafd_loader::Exl3Codebook;
+    for tier in 0..2 {
+        for codebook in [Exl3Codebook::Mcg, Exl3Codebook::Mul1, Exl3Codebook::Fitq] {
+            let sources = tier_weight_sources(codebook, tier);
+            let global = |field: &str| sources.iter().find(|(f, _)| *f == field).unwrap().1.clone();
+            let (w13, w2) = if codebook == Exl3Codebook::Fitq {
+                (format!("tier{tier}_w13_srow"), format!("tier{tier}_w2_srow"))
+            } else { ("unit_scales".to_owned(), "unit_scales".to_owned()) };
+            assert_eq!((global("w13_global"), global("w2_global")), (w13, w2));
+            assert_eq!((global("w13"), global("w2")), (format!("tier{tier}_w13"), format!("tier{tier}_w2")));
+            assert_eq!((global("w13_scales"), global("w2_scales")), ("dummy_scales".to_owned(), "dummy_scales".to_owned()));
+        }
+    }
+}

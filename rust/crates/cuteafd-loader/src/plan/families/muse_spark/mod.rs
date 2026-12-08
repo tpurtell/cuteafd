@@ -67,9 +67,9 @@ pub fn is_routed_expert_tensor(name: &str) -> bool {
 }
 
 pub fn classify_routed_codebook(checkpoint: &Checkpoint) -> Result<Option<crate::formats::exl3_storage::Exl3Codebook>> {
-    crate::formats::exl3_storage::classify_routed_exl3_codebook(
+    crate::formats::exl3_storage::refuse_routed_fitq("Muse Spark", crate::formats::exl3_storage::classify_routed_exl3_codebook(
         checkpoint, "Muse Spark", is_routed_expert_tensor,
-    )
+    )?)
 }
 
 impl Model {

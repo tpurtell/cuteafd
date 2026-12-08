@@ -123,6 +123,8 @@ pub enum SparkRecipeRefusal {
     IncompatiblePackages { package: String, world: usize },
     #[error("{0}")]
     Placement(cuteafd_core::tp_units::UnitMapError),
+    #[error("{package} TP{world} splits the intermediate unevenly, which needs compact EXL3 storage; FITQ routed experts have no compact form, so use a Spark count that divides the H128 units evenly")]
+    UnevenFitq { package: String, world: usize },
 }
 
 /// Typed Spark recipe of a unit-major package (`qwen4moe:fp8`): each rank stores the
@@ -378,8 +380,10 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
         return Err(SparkRecipeRefusal::MissingPackage { package: key.into(), world });
     }
     let native = matches!(family, "v41" | "dsv4f" | "dsv4p");
+    // MC-FITQ routed experts ship one GLM Flash package, exl3-glmf-k46-fitq (t4/t6 tiers).
+    let fitq = format == "exl3-k46-fitq" && family == "glmf";
     let exl3_tiers = format.strip_prefix("exl3-k").map(|rest| rest.strip_suffix("-mul1").unwrap_or(rest));
-    let exl3 = exl3_tiers.is_some_and(|bits| (1..=2).contains(&bits.len())
+    let exl3 = fitq || exl3_tiers.is_some_and(|bits| (1..=2).contains(&bits.len())
         && bits.bytes().all(|bit| (b'2'..=b'6').contains(&bit))
         && (bits.len() == 1 || bits.as_bytes()[0] != bits.as_bytes()[1]))
         && (matches!(family, "dsv4p" | "glm" | "glmf" | "qwen4" | "kimik3" | "step5" | "muse" | "ml4" | "inkling2")
@@ -432,6 +436,10 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
         return Err(SparkRecipeRefusal::MissingPackage { package: key.into(), world });
     }
     let compact = exl3 && intermediate / block % world != 0;
+    // The FITQ kernels run over resident per-expert weights with no compact form.
+    if fitq && compact {
+        return Err(SparkRecipeRefusal::UnevenFitq { package: key.into(), world });
+    }
     // EXL3 gathers whole trellis units per expert. Fixed-width kernels instead
     // rotate contiguous native-unit ranges by layer, retaining NVFP4 padding.
     let rule = if compact { cuteafd_core::tp_units::UnitRule::Rotated }
@@ -912,6 +920,7 @@ mod tests {
             ("glmf:fp8", 2048, &[2, 3, 4, 5, 6, 7, 8]),
             ("glmf:nvfp4", 2048, &[2, 3, 4, 5, 6]),
             ("glmf:exl3-k34", 2048, &[2, 3, 4, 5, 6, 7, 8]),
+            ("glmf:exl3-k46-fitq", 2048, &[2, 4, 8]),
             ("mimo:fp8", 2048, &[2, 3, 4, 5, 6, 7, 8]),
             ("mimof:fp8", 2048, &[2, 3, 4, 5, 6, 7, 8]),
             ("mimop:fp8", 2048, &[2, 6, 7, 8]),
@@ -952,6 +961,30 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// GLM Flash MC-FITQ routed experts run on Sparks at the worlds that split
+    /// the 16 H128 units evenly, with the same exact per-rank layouts as MCG/MUL1;
+    /// uneven worlds would need compact storage, which FITQ does not have.
+    #[test]
+    fn glm_flash_fitq_spark_recipe_takes_even_worlds_only() {
+        use crate::formats::fp8_experts::Slicing;
+        let package = "glmf:exl3-k46-fitq";
+        assert_eq!(spark_worlds(package, 2048), vec![2, 4, 8]);
+        for world in [2, 4, 8] {
+            let fitq = spark_recipe(package, 2048, world).unwrap();
+            let mcg = spark_recipe("glmf:exl3-k34", 2048, world).unwrap();
+            assert_eq!((fitq.slicing, &fitq.widths, &fitq.required_layouts), (Slicing::Blocks(128), &vec![2048 / world; world],
+                &(0..world).map(|rank| format!("tp{world}-rank{rank}")).collect::<Vec<_>>()));
+            assert_eq!((fitq.widths, fitq.rule, fitq.required_layouts), (mcg.widths, mcg.rule, mcg.required_layouts));
+        }
+        for world in [3, 5, 6, 7] {
+            assert!(matches!(spark_recipe(package, 2048, world), Err(SparkRecipeRefusal::UnevenFitq { .. })), "TP{world}");
+        }
+        // FITQ packages exist for GLM Flash K4/K6 only.
+        for wrong in ["glm:exl3-k46-fitq", "glmf:exl3-k34-fitq", "glmf:exl3-k4-fitq", "dsv4p:exl3-k46-fitq"] {
+            assert!(matches!(spark_recipe(wrong, 2048, 4), Err(SparkRecipeRefusal::UnknownPackage(_))), "{wrong}");
         }
     }
 
