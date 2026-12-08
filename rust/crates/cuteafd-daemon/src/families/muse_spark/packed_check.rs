@@ -52,12 +52,21 @@ fn qualify(mut args: GoldenArgs) -> Result<()> {
         let packed = allocate(prompts.iter().map(Vec::len).collect(), 0)?;
         let alone = allocate(prompts.iter().map(Vec::len).collect(), members)?;
         let limits = backend.checked_packed_limits()?.context("Muse packed limits")?;
+        // BMS pages prefill every request alone by design (RFC #402 C4: a member resuming
+        // mid-page would run past its page end), so the gate asserts that cap instead of
+        // demanding a packed group, and still checks every member and restore.
+        let bms = backend.bms();
+        if bms {
+            ensure!(limits.rows == 0, "Muse BMS pages must disable packed prefill, found a {}-row cap", limits.rows);
+            println!("BMS pages: packed prefill disabled by design ({}); members prefill alone",
+                backend.packed_fallback_reason);
+        }
         let neural = args.engine.draft.is_some();
         let continuation = selected[0].tokens.iter().copied().take(CONTINUATION_ROWS).collect::<Vec<_>>();
         ensure!(continuation.len() == CONTINUATION_ROWS, "Muse cache check needs 16 continuation tokens");
         ensure!(family.slots() >= 2, "Muse packing restore gate requires two admitted prefix mark slots");
         packed_check::check::<_, DraftState>(backend.library(), &prompts, packed, alone, limits, neural,
-            args.engine.prefill_packing == PackingMode::Exact,
+            args.engine.prefill_packing == PackingMode::Exact || bms,
             |s| singleton(backend, s, cache.pool()),
             |s, callback| packed_unit(backend, s, cache.pool(), callback),
             |p| snapshot_and_restore(backend, &family, p, 2 * members, cache.pool(), &continuation))?;
@@ -74,13 +83,17 @@ fn qualify(mut args: GoldenArgs) -> Result<()> {
             selected.iter().enumerate().map(|(i, w)| Ok(cache.admit_cold(&family, w.tokens.len(), w.tokens.len(),
                 |pages| Placement { pages, slot: first_slot + i, ..Default::default() })?.placement)).collect()
         };
-        let placements = allocate(0)?;
-        let controls = allocate(members)?;
-        let precision = cuteafd_bench::fidelity_precision::resolve("muse-packed-check", Some(&args.engine.snapshot),
-            &serde_json::json!([]), "meta-models/Muse-Spark-Open-816B-A42B", None)?;
-        packed_check::reference::<_, DraftState>(backend.library(), &selected, placements, controls, limits, neural, &precision,
-            |s| singleton(backend, s, cache.pool()),
-            |s, callback| packed_unit(backend, s, cache.pool(), callback))?;
+        if bms {
+            println!("BMS pages: packed reference windows skipped (no packed group by design)");
+        } else {
+            let placements = allocate(0)?;
+            let controls = allocate(members)?;
+            let precision = cuteafd_bench::fidelity_precision::resolve("muse-packed-check", Some(&args.engine.snapshot),
+                &serde_json::json!([]), "meta-models/Muse-Spark-Open-816B-A42B", None)?;
+            packed_check::reference::<_, DraftState>(backend.library(), &selected, placements, controls, limits, neural, &precision,
+                |s| singleton(backend, s, cache.pool()),
+                |s, callback| packed_unit(backend, s, cache.pool(), callback))?;
+        }
         let wide = backend.geometry().decode_rows;
         if wide > cuteafd_loader::families::muse_spark::lane::HEAD_ROWS {
             drop(cache);
