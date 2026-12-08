@@ -288,6 +288,8 @@ impl<'a> Staging<'a> {
         self.bytes
     }
 
+    pub(super) fn idle(&self) -> bool { !self.busy.get() }
+
     pub(super) fn validate_cache(&self, cache: &CacheRank<'_>) -> Result<()> {
         ensure!(self.cache_owner == cache.identity()
             && self.stream.device.id == cache.stream.device.id
@@ -468,22 +470,42 @@ pub(super) struct Step<'e, 'a, E: CopyEngine> {
     /// BMS CSA pages (RFC #402 C4): the seal launch, and whether this step is a prefill call
     /// (seals around each CSA layer's attention) or an append (decode, verify, teacher-forced
     /// rows: every row staged, sealed after the host commit by the shared scheduler).
-    bms: Option<StepBms<'e>>,
+    bms: Option<StepBms<'e, 'a>>,
 }
 
 /// A step's BMS seal context.
-#[derive(Clone, Copy)]
-pub(super) struct StepBms<'e> {
-    pub sealer: &'e dyn crate::shared::bms_seal::BmsPageSealer,
-    pub prefill: bool,
+pub(super) struct StepBms<'e, 'a> {
+    sealer: &'e super::bms::PreparedSealer<'e, 'a>,
+    prefill: bool,
+    scope: Option<crate::shared::bms_kernels::PreparedScope<'e, 'a>>,
 }
 
 impl<'e, 'a, E: CopyEngine> Step<'e, 'a, E> {
     /// Bind the BMS seal context of a step over BMS CSA pages, before any layer is staged.
-    pub(super) fn with_bms(&mut self, bms: StepBms<'e>) -> Result<()> {
-        ensure!(self.complete.iter().all(BTreeSet::is_empty) && self.bms.is_none(),
-            "Step-5 BMS context after staging began");
-        self.bms = Some(bms);
+    pub(super) fn with_bms(&mut self, sealer: &'e super::bms::PreparedSealer<'e, 'a>,
+        prefill: bool, plan: Option<crate::shared::bms_kernels::PreparedPlan<'e, 'a>>) -> Result<()> {
+        ensure!(self.active && self.complete.iter().all(BTreeSet::is_empty) && self.bms.is_none()
+            && prefill == plan.is_some(), "Step-5 BMS context after staging began or before guard");
+        // The all-rank CPU plan predates Step::begin_wave. Issue only once
+        // while this Step owns every stage's complete host submission.
+        let scope = match plan.map(|plan| sealer.issue(plan)).transpose() {
+            Ok(scope) => scope,
+            Err(error) => {
+                for owner in &self.ranks { owner.borrow().poisoned.set(true); }
+                return Err(error);
+            }
+        };
+        self.bms = Some(StepBms { sealer, prefill, scope });
+        Ok(())
+    }
+
+    fn finish_bms(&mut self) -> Result<()> {
+        if let Some(scope) = self.bms.as_mut().and_then(|bms| bms.scope.take()) {
+            if let Err(error) = scope.finish() {
+                for owner in &self.ranks { owner.borrow().poisoned.set(true); }
+                return Err(error);
+            }
+        }
         Ok(())
     }
 
@@ -502,11 +524,13 @@ impl<'e, 'a, E: CopyEngine> Step<'e, 'a, E> {
 
     /// The prefill seal context of a CSA layer on a BMS rank: `None` on every other layer and step.
     fn prefill_seals(&self, cache: &CacheRank<'_>, layer: usize)
-        -> Result<Option<(crate::shared::bms_seal::PrefillSealer, &'e dyn crate::shared::bms_seal::BmsPageSealer)>> {
-        let Some(bms) = self.bms.filter(|bms| bms.prefill) else { return Ok(None) };
+        -> Result<Option<(crate::shared::bms_seal::PrefillSealer, crate::shared::bms_kernels::PreparedMember<'_, 'e, 'a>)>> {
+        let Some(bms) = self.bms.as_ref().filter(|bms| bms.prefill) else { return Ok(None) };
         let csa = cache.layout().ranks[cache.rank()].regions.iter().any(|region| region.layer == layer);
         if !csa || cache.bms().is_none() { return Ok(None); }
-        Ok(Some((self.unit_seals()?, bms.sealer)))
+        let member = bms.scope.as_ref().context("Step-5 prefill without its prepared scope")?
+            .rank_member(bms.sealer.rank(cache.rank())?, self.unit)?;
+        Ok(Some((self.unit_seals()?, member)))
     }
 
     pub(super) fn rows(&self) -> usize { self.rows }
@@ -836,13 +860,13 @@ impl<'e, 'a, E: CopyEngine> Step<'e, 'a, E> {
         let cache = self.ranks[rank].borrow();
         let state = &cache.layout().ranks[rank];
         let stage = self.staging[rank];
-        let seals = self.prefill_seals(&cache, layer)?;
         self.failed = true;
+        let seals = self.prefill_seals(&cache, layer)?;
         let mut guard = stage.stream.cancellation_guard("Step-5 attention callback");
         guard.complete = self.submission.get();
         // BMS prefill: the pages this unit completes below its call's last page seal before
         // the layer's attention (RFC #402 C4).
-        if let Some((seals, sealer)) = &seals { seals.before_attention(*sealer, layer)?; }
+        if let Some((seals, sealer)) = &seals { seals.before_attention(sealer, layer)?; }
         for (index, sequence) in self.sequences.iter().enumerate() {
             let (key, value, summaries, table, pages) =
                 if let Some(ring) = state.sliding.iter().find(|r| r.layer == layer && !r.mtp) {
@@ -874,7 +898,7 @@ impl<'e, 'a, E: CopyEngine> Step<'e, 'a, E> {
                 table_width: stage.table_width, table_batch: 1, pages })?;
         }
         // The call's final page, when the call ends on a page boundary, seals after it.
-        if let Some((seals, sealer)) = &seals { seals.after_attention(*sealer, layer)?; }
+        if let Some((seals, sealer)) = &seals { seals.after_attention(sealer, layer)?; }
         self.attended[rank].insert((layer, self.unit));
         self.failed = false;
         guard.complete = true;
@@ -907,18 +931,18 @@ impl<'e, 'a, E: CopyEngine> Step<'e, 'a, E> {
             };
         ensure!(!self.failed && self.complete[rank].contains(&(layer, self.unit)),
             "Step-5 batched attention requires staged layer");
-        let seals = self.prefill_seals(&cache, layer)?;
         self.failed = true;
+        let seals = self.prefill_seals(&cache, layer)?;
         let mut guard = stage.stream.cancellation_guard("Step-5 batched attention callback");
         guard.complete = self.submission.get();
-        if let Some((seals, sealer)) = &seals { seals.before_attention(*sealer, layer)?; }
+        if let Some((seals, sealer)) = &seals { seals.before_attention(sealer, layer)?; }
         work(input_owner, AttentionRead { inputs: StepInputs {
             stream: &stage.stream, positions: stage.positions.buffer, requests: stage.graph_requests.buffer,
             rows: self.rows, base: self.base, extent: self.extent,
             heads: cache.layout().query_heads(rank, layer)?, kv_format: cache.layout().target_record_layout(rank, layer)?,
         }, start: 0, key, value, summaries, table, table_width: stage.table_width,
             table_batch: stage.sequences, pages })?;
-        if let Some((seals, sealer)) = &seals { seals.after_attention(*sealer, layer)?; }
+        if let Some((seals, sealer)) = &seals { seals.after_attention(sealer, layer)?; }
         self.attended[rank].insert((layer, self.unit));
         self.failed = false;
         guard.complete = true;
@@ -1067,7 +1091,7 @@ impl<'e, 'a, E: CopyEngine> Step<'e, 'a, E> {
                 if bms.is_some() {
                     // A prefill unit stages its call's last page and a resumed page; an append
                     // stages every row (RFC #402 C4).
-                    let prefill = self.bms.is_some_and(|bms| bms.prefill);
+                    let prefill = self.bms.as_ref().is_some_and(|bms| bms.prefill);
                     bms_writes.push(super::bms::StageWrite { sequence: sequence.sequence, at, start: sequence.start,
                         base: sequence.base, rows: sequence.rows, pages: sequence.pages.clone(),
                         prefill: prefill.then(|| (sequence.base..sequence.base + sequence.rows, whole.base + whole.rows)) });
@@ -1229,6 +1253,7 @@ impl<'e, 'a, E: CopyEngine> Step<'e, 'a, E> {
             "Step-5 diagnostic publication requires an owned page lease");
         if accepted == 0 { return Ok(()); }
         self.prepare_publication(&[accepted])?;
+        self.finish_bms()?;
         let family = Step5Prefix::new(self.ranks.clone())?;
         let (pool, placement) = self.lease.as_mut().context("Step-5 page lease absent")?;
         // No active bank changes until all writes drain and the old lease releases.
@@ -1253,6 +1278,7 @@ impl<'e, 'a, E: CopyEngine> Step<'e, 'a, E> {
         }
         let accepted: Vec<_> = placements.iter().map(|(_, rows)| *rows).collect();
         self.prepare_publication(&accepted)?;
+        self.finish_bms()?;
         for ((placement, accepted), sequence) in placements.iter_mut().zip(&self.sequences) {
             if *accepted > 0 {
                 for owner in &self.ranks { owner.borrow().publish_bank(sequence.sequence); }
@@ -1307,6 +1333,11 @@ impl<E: CopyEngine> Drop for Step<'_, '_, E> {
     fn drop(&mut self) {
         if self.live && self.active {
             for stage in &self.staging { stage.stream.drain_or_abort("Step-5 abandoned proposal"); }
+            if self.bms.as_ref().is_some_and(|bms| bms.scope.is_some()) {
+                // No complete producer boundary was established. The scope's
+                // Drop poisons its banks, and the family must refuse reuse.
+                for owner in &self.ranks { owner.borrow().poisoned.set(true); }
+            }
         }
         if self.active {
             for (owner, stage) in self.ranks.iter().zip(&self.staging) {

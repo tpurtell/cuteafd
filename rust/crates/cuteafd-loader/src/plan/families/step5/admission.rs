@@ -773,9 +773,18 @@ mod tests {
                     charged_ranks += 1;
                     assert_eq!(owners.iter().map(|owner| owner.name.as_str()).collect::<Vec<_>>(), names);
                     // [sequence][CSA layer][64][C] BF16; one entry per slot plus one per whole page
-                    // of a launch (one unit); the launch's rows.
+                    // of a complete prefill call plus one commit entry per slot; launch-local rows.
+                    for (kind, bytes) in [("prefill", 8 * (input.sequences + input.rows / 64)),
+                        ("commit", 8 * input.sequences)] {
+                        let id = format!("step5.host.upload.bms_seal_{kind}.{rank}");
+                        let mirrors = admitted.solved.facts.allocations.iter().filter(|owner| owner.id == id)
+                            .collect::<Vec<_>>();
+                        assert_eq!(mirrors.len(), 1, "{id}");
+                        assert_eq!(mirrors[0].bytes, bytes as u64, "{id}");
+                        assert_eq!(mirrors[0].location, crate::placement::planner::Location::PINNED);
+                    }
                     let expected = [(input.sequences * regions * 64 * channels * 2) as u64,
-                        ((input.sequences + input.unit_rows() / 64) * 16) as u64, (input.unit_rows() * channels * 2) as u64];
+                        ((2 * input.sequences + input.rows / 64) * 8) as u64, (input.unit_rows() * channels * 2) as u64];
                     for (owner, bytes) in owners.iter().zip(expected) {
                         assert_eq!(owner.bytes, bytes, "{}", owner.name);
                         let charged: u64 = admitted.placement.items[rank].iter().filter(|item| item.group == owner.name)

@@ -92,7 +92,7 @@ fn checked_sum(values: impl IntoIterator<Item = u64>) -> Result<u64> {
 /// Decode and verify run at most [`DECODE_ROWS`] rows; a launch is at most one unit.
 pub fn bms_owners(cache: &Step5CacheLayout, rank: usize, inputs: &RuntimeInputs)
     -> Result<Vec<cuteafd_core::memory_policy::ReserveComponent>> {
-    let rank = cache.bms_rank(rank, inputs.sequences, inputs.rows.min(DECODE_ROWS), inputs.unit_rows())?;
+    let rank = cache.bms_rank(rank, inputs.sequences, inputs.rows.min(DECODE_ROWS), inputs.unit_rows(), inputs.rows)?;
     Ok(rank.map(|rank| rank.owners()).transpose()?.map_or_else(Vec::new, Vec::from))
 }
 
@@ -829,6 +829,21 @@ impl Recipe for Step5Recipe<'_> {
                 Lifetime::RESIDENT, Category::Staging, "Step-5 MTP host uploads");
             contract.components.push(Component::allocation(owner,
                 ByteCurve::fixed(bytes, self.maximum_pages), false, self.maximum_pages));
+        }
+        // One compact mirror per independently reserved bank on every CSA-bearing rank.
+        for rank in 0..self.figures.cache.ranks.len() {
+            if let Some(bms) = self.figures.cache.bms_rank(rank, self.inputs.sequences,
+                self.inputs.rows.min(DECODE_ROWS), self.inputs.unit_rows(), self.inputs.rows)
+                .map_err(|err| Refusal::InvalidFact(err.to_string()))? {
+                for (kind, bytes) in [("prefill", bms.seal_list.prefill_bytes),
+                    ("commit", bms.seal_list.commit_bytes)] {
+                    let owner = Allocation::buffer(format!("step5.host.upload.bms_seal_{kind}.{rank}"),
+                        Location::PINNED, bytes, Lifetime::RESIDENT, Category::Staging,
+                        cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER);
+                    contract.components.push(Component::allocation(owner,
+                        ByteCurve::fixed(bytes, self.maximum_pages), false, self.maximum_pages));
+                }
+            }
         }
         if self.inputs.host.retained_sync_h2d_bytes > 0 {
             let bytes = self.inputs.host.retained_sync_h2d_bytes;

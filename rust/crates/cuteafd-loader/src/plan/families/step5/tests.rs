@@ -2565,7 +2565,7 @@ fn bms_csa_pages_add_headers_staging_and_mark_segments_and_keep_k1_layouts_byte_
             let [k, v] = full.plane_record_bytes(groups, cfg.dim).map(|bytes| bytes as u64);
             for (rank, state) in k1.ranks.iter().enumerate() {
                 assert!(state.open_page.is_none());
-                assert!(k1.bms_rank(rank, 16, 64, 64).unwrap().is_none());
+                assert!(k1.bms_rank(rank, 16, 64, 64, 64).unwrap().is_none());
                 for region in &state.regions {
                     assert_eq!([region.key_page_bytes, region.value_page_bytes], [PAGE_ROWS * k, PAGE_ROWS * v]);
                     assert_eq!([region.key_record_bytes, region.value_record_bytes], [k, v]);
@@ -2596,7 +2596,7 @@ fn bms_csa_pages_add_headers_staging_and_mark_segments_and_keep_k1_layouts_byte_
                     assert_eq!(region.kv_tail_bytes(10), before.kv_tail_bytes(10) + headers);
                 }
                 if state.regions.is_empty() {
-                    assert!(state.open_page.is_none() && paged.bms_rank(rank, 16, 64, 64).unwrap().is_none());
+                    assert!(state.open_page.is_none() && paged.bms_rank(rank, 16, 64, 64, 64).unwrap().is_none());
                     continue;
                 }
                 // The mark gains one fixed-width open-page segment after the K1 components.
@@ -2604,12 +2604,13 @@ fn bms_csa_pages_add_headers_staging_and_mark_segments_and_keep_k1_layouts_byte_
                 assert_eq!((segment.layers, segment.channels), (state.regions.len(), channels));
                 assert!(offset >= old.mark_bytes && offset % 16 == 0);
                 assert_eq!(state.mark_bytes, (offset + segment.bytes() as u64).next_multiple_of(256));
-                let storage = paged.bms_rank(rank, 16, 64, 2048).unwrap().unwrap();
+                let storage = paged.bms_rank(rank, 16, 64, 2048, 2048).unwrap().unwrap();
                 assert_eq!(storage.staging.mark_segment(), segment);
                 assert_eq!(storage.staging.bytes().unwrap(), 16 * segment.bytes() as u64);
-                assert_eq!(storage.seal_list.entries, 16 + 2048 / 64);
+                assert_eq!(storage.seal_list.prefill_bytes, 8 * (16 + 2048 / 64));
+                assert_eq!(storage.seal_list.commit_bytes, 8 * 16);
                 assert_eq!(storage.launch_rows.bytes().unwrap(), (2048 * channels * 2) as u64);
-                assert!(paged.bms_rank(rank, 16, 65, 2048).is_err(), "verify rows past a page");
+                assert!(paged.bms_rank(rank, 16, 65, 2048, 2048).is_err(), "verify rows past a page");
             }
             // BMS and K1 snapshots never cross-restore.
             assert_ne!(paged.prefix_identity(), k1.prefix_identity());

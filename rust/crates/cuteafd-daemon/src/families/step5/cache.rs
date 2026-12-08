@@ -149,7 +149,10 @@ impl<'a> CacheRank<'a> {
         let device = self.stream.device;
         let storage = BmsStorage { plan,
             staging: Allocation::new(device, usize::try_from(staging.bytes)?, Tag::kv(cuteafd_core::KV_BMS_STAGING_OWNER))?,
-            seal_list: Allocation::new(device, usize::try_from(list.bytes)?, Tag::kv(cuteafd_core::KV_BMS_SEAL_LIST_OWNER))?,
+            seal_list: {
+                let _owner = cuteafd_ffi::memory_ledger::owner(cuteafd_core::KV_BMS_SEAL_LIST_OWNER);
+                Allocation::new(device, usize::try_from(list.bytes)?, Tag::kv(cuteafd_core::KV_BMS_SEAL_LIST_OWNER))?
+            },
             launch_rows: Allocation::new(device, usize::try_from(rows.bytes)?, Tag::kv(cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER))? };
         let mut guard = self.stream.cancellation_guard("Step-5 BMS staging initialization");
         device.run(|| {

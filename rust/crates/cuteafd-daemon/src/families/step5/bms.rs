@@ -15,9 +15,9 @@
 //!   shared scheduler seals after the host commit through [`crate::shared::bms_seal`];
 //! - prefix: the write frontier is the last sealed page boundary, and a mark carries the
 //!   open-page segment ([`cuteafd_core::BmsMarkSegment`]).
-use crate::shared::bms_kernels::{bind_seals, require_exported, seal_names, staging_slot_stride, ProgramSealer,
-    RankSealer, SealLayer, SealOwner};
-use crate::shared::bms_seal::PrefillSealer;
+use crate::shared::bms_kernels::{bind_seals, require_exported, seal_names, staging_slot_stride, PreparedPlan, PreparedProgramSealer, PreparedScope,
+    PreparedRankSealer, SealLayer, SealOwner};
+use crate::shared::bms_seal::{BmsPageSealer, BmsSeal, PrefillSealer, SealSite};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{prefill_stages, BmsKernelsNotExported, GqaBmsKvLayout, KV_BMS_SEAL_ROWS};
 use cuteafd_loader::serving_capacity::step5::{Step5BmsRank, Step5CacheLayout, Step5KvFormats, HEAD_DIM};
@@ -190,53 +190,118 @@ pub(super) fn unit_seals(members: &[Member<'_>]) -> Result<PrefillSealer> {
     Ok(seals)
 }
 
-/// The sealer over every rank's BMS planes. Layers are indexed by model layer (a rank's
-/// non-CSA layers and the CSA layers another rank owns have no planes), so a prefill seal of a
-/// layer launches only on the rank that holds it.
-///
-/// # Safety
-/// `caches` and `stages` outlive the returned sealer: it launches on their streams over their
-/// seal lists, launch rows, staging and CSA pools ([`RankSealer::new`]).
-pub(super) unsafe fn program_sealer<'a>(programs: &cuteafd_ffi::programs::Programs<'a>,
-    caches: &[&std::cell::RefCell<super::cache::CacheRank<'a>>], stages: &[&super::transaction::Staging<'a>],
-    layers: usize) -> Result<Option<ProgramSealer<'a>>> {
+/// Family owner for the two immutable prepared banks, preserving the physical
+/// rank indices even when a rank has only SWA layers.
+pub(super) struct PreparedSealer<'e, 'a> {
+    prepared: PreparedProgramSealer<'a>,
+    rank_map: Vec<Option<usize>>,
+    caches: Vec<&'e std::cell::RefCell<super::cache::CacheRank<'a>>>,
+    stages: Vec<&'e super::transaction::Staging<'a>>,
+    issue_rows: usize,
+    slots: usize,
+}
+
+impl<'e, 'a> PreparedSealer<'e, 'a> {
+    pub fn plan_prefill(&self, rows: usize, plans: &[PrefillSealer]) -> Result<PreparedPlan<'_, 'a>> {
+        ensure!(rows > 0 && rows <= self.issue_rows && !plans.is_empty(), "Step-5 BMS prefill exceeds admitted issue span");
+        self.prepared.plan_prefill(&plans.iter().collect::<Vec<_>>())
+    }
+
+    pub fn issue<'s>(&'s self, plan: PreparedPlan<'s, 'a>) -> Result<PreparedScope<'s, 'a>> {
+        self.prepared.issue(plan)
+    }
+
+    pub fn rank(&self, rank: usize) -> Result<usize> {
+        self.rank_map.get(rank).and_then(|rank| *rank).context("Step-5 BMS CSA rank omitted")
+    }
+
+    fn poison(&self) {
+        for stage in &self.stages { stage.stream.drain_or_abort("Step-5 failed prepared commit"); }
+        for cache in &self.caches { cache.borrow().poisoned.set(true); }
+    }
+}
+
+/// The shared scheduler's hook runs after accepted target publication (and
+/// predictor issuance). It cannot perform a prefill upload or launch. The
+/// target Step has already retired its issuer; its staging lane is idle.
+impl BmsPageSealer for PreparedSealer<'_, '_> {
+    fn seal(&self, site: SealSite, seals: &[BmsSeal]) -> Result<()> {
+        ensure!(site == SealSite::Commit, "Step-5 prepared commit adapter cannot seal prefill");
+        let mut seen = std::collections::BTreeSet::new();
+        ensure!(seals.iter().all(|seal| usize::try_from(seal.slot).is_ok_and(|slot| slot < self.slots)
+            && seen.insert(seal.slot)), "Step-5 commit exceeds one seal per admitted slot");
+        // The scope is planned before any upload. A failed issue or finish
+        // poisons the sealer and the target cache, after draining its streams.
+        ensure!(self.stages.iter().all(|stage| stage.idle()), "Step-5 commit overlaps a target issuer");
+        let plan = self.prepared.plan_commit(seals)?;
+        let result = (|| {
+            let scope = self.prepared.issue(plan)?;
+            scope.seal_commit()?;
+            scope.finish()
+        })();
+        if result.is_err() { self.poison(); }
+        result
+    }
+}
+
+/// Bind the prepared sealer over all CSA ranks. Cache/stage owners outlive it.
+pub(super) fn program_sealer<'e, 'a>(programs: &cuteafd_ffi::programs::Programs<'a>,
+    caches: &[&'e std::cell::RefCell<super::cache::CacheRank<'a>>], stages: &[&'e super::transaction::Staging<'a>],
+    layers: usize, issue_rows: usize) -> Result<Option<PreparedSealer<'e, 'a>>> {
     ensure!(caches.len() == stages.len(), "Step-5 BMS sealer rank inventory");
     let first = caches.first().context("Step-5 BMS sealer without ranks")?.borrow();
     let Some(bms) = first.layout().full_format.bms_layout() else { return Ok(None) };
+    let slots = usize::try_from(first.sequences())?;
     let suffix = bms.program_suffix();
     drop(first);
     let mut ranks = Vec::with_capacity(caches.len());
-    for (owner, stage) in caches.iter().zip(stages) {
+    let mut rank_map = vec![None; caches.len()];
+    let mut pinned = 0u64;
+    for (rank, (owner, stage)) in caches.iter().zip(stages).enumerate() {
         let cache = owner.borrow();
         let device = cache.stream.device;
         let mut planes = vec![None; layers];
-        let (programs, list, slot_stride) = match cache.bms() {
-            Some(storage) => {
-                let state = &cache.layout().ranks[cache.rank()];
-                let groups = state.regions[0].query_heads / 16;
-                let program = bind_seals(device, programs, CSA_PREFIX, suffix, seal_owner(cache.layout(), groups, storage.plan)?)?;
-                for (at, region) in state.regions.iter().enumerate() {
-                    let (key, value) = cache.csa_planes(region.layer)?;
-                    let pools = plane_channels(bms, groups).into_iter().map(|(is_key, _)| if is_key { key } else { value })
-                        .collect();
-                    *planes.get_mut(region.layer).context("Step-5 BMS layer outside the model")? = Some(SealLayer {
-                        staging: storage.staging_layer(0, at)?.ptr, rows: storage.launch_rows.buffer.ptr, pools });
-                }
-                (program, storage.seal_list.buffer, staging_slot_stride(storage.plan.staging)?)
-            }
-            // A rank without CSA layers seals nothing; it still takes the ordered list upload.
-            None => continue,
-        };
-        // SAFETY: the stage stream, the seal list, the launch rows, the staging and the CSA pools
-        // are this rank's admitted allocations on `device`, owned by `cache` and `stage`, which
-        // outlive the sealer (this function's contract). Each plane's views start at its
-        // channel inside a `[K | V]` row of `storage.staging.channels` BF16 channels, so the
-        // geometry's launch rows (`channels` apart), every slot's staging (`slot_stride` apart)
-        // and the pool's `pages` pages stay inside their buffers; `program` was bound on
-        // `device` above.
-        ranks.push(unsafe { RankSealer::new(device, stage.stream.raw, programs, list, slot_stride, planes) }?);
+        let Some(storage) = cache.bms() else { continue };
+        ensure!(storage.plan.seal_list == cuteafd_core::BmsPreparedSealBanks::new(slots, issue_rows)?,
+            "Step-5 BMS owner differs from admitted issue span");
+        let state = &cache.layout().ranks[cache.rank()];
+        let groups = state.regions[0].query_heads / 16;
+        let program = bind_seals(device, programs, CSA_PREFIX, suffix, seal_owner(cache.layout(), groups, storage.plan)?)?;
+        for (at, region) in state.regions.iter().enumerate() {
+            let (key, value) = cache.csa_planes(region.layer)?;
+            let pools = plane_channels(bms, groups).into_iter().map(|(is_key, _)| if is_key { key } else { value })
+                .collect();
+            *planes.get_mut(region.layer).context("Step-5 BMS layer outside the model")? = Some(SealLayer {
+                staging: storage.staging_layer(0, at)?.ptr, rows: storage.launch_rows.buffer.ptr, pools });
+        }
+        let prefill_bytes = usize::try_from(storage.plan.seal_list.prefill_bytes)?;
+        let commit_bytes = usize::try_from(storage.plan.seal_list.commit_bytes)?;
+        let prefill = part(storage.seal_list.buffer, 0, prefill_bytes)?;
+        let commit = part(storage.seal_list.buffer, prefill_bytes, commit_bytes)?;
+        pinned = pinned.checked_add(storage.plan.seal_list.bytes()?).context("Step-5 BMS pinned extent")?;
+        rank_map[rank] = Some(ranks.len());
+        // SAFETY: stages and caches outlive this sealer. The two checked views
+        // are disjoint, and all launches use this rank's one retained stream.
+        ranks.push(unsafe { PreparedRankSealer::new(device, stage.stream.raw, program, prefill, commit,
+            staging_slot_stride(storage.plan.staging)?, planes, storage.plan.launch_rows.rows) }?);
     }
-    Ok(Some(ProgramSealer::new(ranks)))
+    let count = ranks.len();
+    let ledger = cuteafd_ffi::memory_ledger::snapshot();
+    let device_bytes: u64 = ledger.rows.iter().filter(|row|
+        row.key.space == cuteafd_ffi::memory_ledger::Space::Device
+            && row.key.owner == Some(cuteafd_core::KV_BMS_SEAL_LIST_OWNER)).map(|row| row.bytes as u64).sum();
+    let device_allocations: usize = ledger.rows.iter().filter(|row|
+        row.key.space == cuteafd_ffi::memory_ledger::Space::Device
+            && row.key.owner == Some(cuteafd_core::KV_BMS_SEAL_LIST_OWNER)).map(|row| row.allocations).sum();
+    ensure!(device_bytes == pinned && device_allocations == count, "Step-5 BMS device owners differ from admission");
+    let prepared = PreparedProgramSealer::new(ranks)?;
+    let ledger = cuteafd_ffi::memory_ledger::snapshot();
+    let allocated = ledger.by_owner(cuteafd_ffi::memory_ledger::Space::Pinned, -1)
+        .get(cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER).copied().unwrap_or(0) as u64;
+    let mirrors: usize = ledger.rows.iter().filter(|row| row.key.space == cuteafd_ffi::memory_ledger::Space::Pinned
+        && row.key.owner == Some(cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER)).map(|row| row.allocations).sum();
+    ensure!(allocated == pinned && mirrors == 2 * count, "Step-5 BMS pinned mirrors differ from admission");
+    Ok(Some(PreparedSealer { prepared, rank_map, caches: caches.to_vec(), stages: stages.to_vec(), issue_rows, slots }))
 }
 
 #[cfg(test)]
@@ -394,11 +459,38 @@ mod tests {
             assert_eq!(3.min(crate::shared::draft::length::DraftLength::page_clamp(false, position)), 3);
         }
         let backend = include_str!("backend.rs");
-        assert!(backend.contains("fn bms_sealer(&self) -> Option<&dyn crate::shared::bms_seal::BmsPageSealer> { self.bms }"));
+        assert!(backend.contains("self.bms.map(|sealer| sealer as &dyn crate::shared::bms_seal::BmsPageSealer)"));
         // Teacher-forced and verify rows are appends: staged whole, sealed by the scheduler's commit.
         for append in ["verify_kind(speculative), Call::Append", "ExpertV2SourceKind::Prefill, Call::Append, None"] {
             assert!(backend.contains(append), "{append}");
         }
+    }
+
+    #[test]
+    fn prepared_seal_bank_spans_every_unit_and_scope_finishes_before_publication() {
+        // Exercise the real unit planner for a resumed 4-wave call.
+        let rows = 8192;
+        let start = 65;
+        let end = start + rows;
+        let units = call_units(start, rows, 2048, 4).unwrap();
+        let pages = (0..end.div_ceil(64) as u32).collect::<Vec<_>>();
+        let plans = units.iter().map(|unit| unit_seals(&[Member {
+            slot: 0, pages: &pages, unit: start + unit.start..start + unit.end,
+            end, first_row: 0,
+        }]).unwrap()).collect::<Vec<_>>();
+        let actual = plans.iter().flat_map(|plan| plan.lists()).map(|list| list.len() * 8).sum::<usize>();
+        let banks = cuteafd_core::BmsPreparedSealBanks::new(16, rows).unwrap();
+        assert_eq!(actual, (end / 64 - start / 64) * 8);
+        assert!(actual <= banks.prefill_bytes as usize);
+        assert_eq!(banks.commit_bytes, 16 * 8);
+        let backend = include_str!("backend.rs");
+        let body = backend.split("fn execute_inner(").nth(1).unwrap().split("fn immediate(").next().unwrap();
+        assert!(body.find("sealer.plan_prefill").unwrap() < body.find("Step::begin_wave(self.ranks").unwrap());
+        assert!(body.find("step.with_bms").unwrap() < body.find("step.compose(entry").unwrap());
+        let source = include_str!("transaction.rs");
+        let publish = source.split("fn publish_wave(").nth(1).unwrap().split("\n    }").next().unwrap();
+        assert!(publish.find("self.prepare_publication").unwrap() < publish.find("self.finish_bms").unwrap());
+        assert!(publish.find("self.finish_bms").unwrap() < publish.find("publish_bank").unwrap());
     }
 
     #[test]
@@ -416,7 +508,7 @@ mod tests {
         for (full, channels, named) in [(GqaPlaneServingLayout::I4m, 4 * 384, "i4m"), (GqaPlaneServingLayout::I8I4m, 4 * 192, "i8:i4m")] {
             let cfg = super::super::cache::tests::config();
             let layout = Step5CacheLayout::with_formats(&cfg, 1, 4096, 0, 64, 64, full, GqaPlaneServingLayout::Fp8).unwrap();
-            let storage = layout.bms_rank(0, 4, 16, 64).unwrap().unwrap();
+            let storage = layout.bms_rank(0, 4, 16, 64, 64).unwrap().unwrap();
             assert_eq!(storage.staging.channels, channels);
             let geometry = seal_owner(&layout, 4, storage).unwrap().geometry();
             assert_eq!((geometry.page.rows, geometry.page.header, geometry.channels), (64, 400, channels));

@@ -145,7 +145,7 @@ pub(super) struct Step5Backend<'e, 'a> {
     admitted_host: Option<(u64, cuteafd_core::prefix::HostCacheGeometry)>,
     vision: Option<crate::shared::vision::perception::Binding>,
     /// BMS CSA pages (RFC #402): the seal launch over every rank's BMS planes.
-    bms: Option<&'e dyn crate::shared::bms_seal::BmsPageSealer>,
+    bms: Option<&'e super::bms::PreparedSealer<'e, 'a>>,
 }
 
 /// What a target step is to its BMS CSA pages (RFC #402 C4).
@@ -193,7 +193,7 @@ impl<'e, 'a> Step5Backend<'e, 'a> {
 
     /// The BMS seal of BMS CSA pages; every rank's cache must hold its BMS storage. BMS pages
     /// prefill every request alone: a packed member resuming mid-page would run past its page.
-    pub(super) fn with_bms_sealer(mut self, sealer: Option<&'e dyn crate::shared::bms_seal::BmsPageSealer>) -> Result<Self> {
+    pub(super) fn with_bms_sealer(mut self, sealer: Option<&'e super::bms::PreparedSealer<'e, 'a>>) -> Result<Self> {
         let bms = self.ranks.iter().any(|rank| rank.borrow().layout().full_format.bms_layout().is_some());
         ensure!(bms == sealer.is_some(), "Step-5 BMS seal differs from the CSA page format");
         self.bms = sealer;
@@ -366,15 +366,46 @@ impl<'e, 'a> Step5Backend<'e, 'a> {
         let descriptors = sequences.iter().map(|(placement, tokens)| {
             let descriptor = SequenceRows { sequence: placement.sequence, start: first_row,
                 rows: tokens.len(), base: placement.committed, pages: &placement.pages };
-            first_row += tokens.len();
-            descriptor
-        }).collect::<Vec<_>>();
+            first_row = first_row.checked_add(tokens.len()).context("Step-5 wave rows overflow")?;
+            Ok(descriptor)
+        }).collect::<Result<Vec<_>>>()?;
         ensure!(first_row <= input.rows, "Step-5 wave exceeds admitted input rows");
-        // begin_wave validates the scheduler's actual COW pages before any input writes.
+        // Validate every rank's COW inventory and BMS issue extent before
+        // begin_wave acquires its staging owners or uploads row metadata.
         let stages = self.execution.stages();
+        let (unit, _) = self.prefill;
+        let bms_units = if self.bms.is_some() && call == Call::Prefill {
+            let [only] = descriptors.as_slice() else { anyhow::bail!("Step-5 BMS prefill must be singleton") };
+            let depth = self.depth.as_ref().context("Step-5 BMS prefill depth")?;
+            ensure!(first_row <= depth.call_rows(), "Step-5 BMS prefill exceeds admitted call span");
+            Some(super::bms::call_units(only.base, first_row, depth.unit_rows, depth.waves)?)
+        } else { None };
+        let bms_plan = if let Some(sealer) = self.bms {
+            for (owner, stage) in self.ranks.iter().zip(&stages) {
+                let cache = owner.borrow();
+                stage.validate_cache(&cache)?;
+                super::transaction::validate_wave(&descriptors, pool, usize::try_from(cache.sequences())?,
+                    input.rows, usize::try_from(cache.layout().context)?, usize::try_from(cache.page_count())?)?;
+            }
+            if let Some(units) = &bms_units {
+                let only = &descriptors[0];
+                ensure!(units.iter().all(|range| !range.is_empty() && range.len() <= unit),
+                    "Step-5 BMS unit exceeds launch rows");
+                let end = only.base.checked_add(only.rows).context("Step-5 BMS prefill frontier")?;
+                let plans = units.iter().map(|range| super::bms::unit_seals(&[super::bms::Member {
+                    slot: only.sequence, pages: only.pages, unit: only.base + range.start..only.base + range.end,
+                    end, first_row: 0,
+                }])).collect::<Result<Vec<_>>>()?;
+                Some(sealer.plan_prefill(first_row, &plans)?)
+            } else {
+                ensure!(descriptors.iter().all(|d| d.rows <= 64 - d.base % 64),
+                    "Step-5 BMS append crosses a seal page");
+                None
+            }
+        } else { None };
         let mut step = Step::begin_wave(self.ranks.clone(), stages.clone(), &descriptors, pool)?;
         if let Some(sealer) = self.bms {
-            step.with_bms(super::transaction::StepBms { sealer, prefill: call == Call::Prefill })?;
+            step.with_bms(sealer, call == Call::Prefill, bms_plan)?;
         }
         let tokens = sequences.iter().flat_map(|(_, tokens)| tokens.iter().copied()).collect::<Vec<_>>();
         let entry = self.execution.ownership().execution().spec().entry_gpu as usize;
@@ -403,15 +434,7 @@ impl<'e, 'a> Step5Backend<'e, 'a> {
         }))?;
         // One sequence's prefill longer than a unit runs as row units with
         // waves in flight; every other step runs whole (at most one unit).
-        let (unit, _) = self.prefill;
-        // BMS prefill calls resuming mid-page run the rest of that page as their first unit.
-        let bms_units = match (self.bms, call, descriptors.as_slice(), self.depth.as_ref()) {
-            (Some(_), Call::Prefill, [only], Some(depth)) => {
-                let units = super::bms::call_units(only.base, first_row, depth.unit_rows, depth.waves)?;
-                (units.len() > 1).then_some(units)
-            }
-            _ => None,
-        };
+        let bms_units = bms_units.filter(|units| units.len() > 1);
         if bms_units.is_some() || (kind == cuteafd_transport::ExpertV2SourceKind::Prefill && descriptors.len() == 1
             && first_row > unit && self.depth.as_ref().is_some_and(|depth| depth.waves > 1)) {
             let next = *self.depth.as_ref().context("Step-5 prefill depth")?;
@@ -708,7 +731,9 @@ impl<'e, 'a> Backend<'a> for Step5Backend<'e, 'a> {
     }
     /// The shared scheduler seals the pages a host commit completes and clamps verify windows to
     /// the anchor's page through this (RFC #402 C4, C5); `None` leaves every other format as is.
-    fn bms_sealer(&self) -> Option<&dyn crate::shared::bms_seal::BmsPageSealer> { self.bms }
+    fn bms_sealer(&self) -> Option<&dyn crate::shared::bms_seal::BmsPageSealer> {
+        self.bms.map(|sealer| sealer as &dyn crate::shared::bms_seal::BmsPageSealer)
+    }
     fn accept(&self, verified: &mut [scheduler::Verified<'_, Placement, NoDraft, ()>],
         speculative: bool) -> Result<()> {
         let pending = self.state.take_pending();

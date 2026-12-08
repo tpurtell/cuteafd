@@ -155,7 +155,7 @@ impl RegionState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Step5BmsRank {
     pub staging: cuteafd_core::BmsStaging,
-    pub seal_list: cuteafd_core::BmsSealList,
+    pub seal_list: cuteafd_core::BmsPreparedSealBanks,
     pub launch_rows: cuteafd_core::BmsLaunchRows,
 }
 
@@ -620,14 +620,15 @@ impl Step5CacheLayout {
     }
 
     /// One rank's BMS open-page storage for `sequences` request slots, `decode_rows` verify
-    /// rows a step and launches of at most `launch_rows` rows; `None` when the CSA pages are
+    /// rows a step, launches of at most `launch_rows` rows and a complete host issue of
+    /// at most `issue_rows` rows; `None` when the CSA pages are
     /// not BMS or the rank owns no CSA layer.
-    pub fn bms_rank(&self, rank: usize, sequences: usize, decode_rows: usize, launch_rows: usize)
+    pub fn bms_rank(&self, rank: usize, sequences: usize, decode_rows: usize, launch_rows: usize, issue_rows: usize)
         -> Result<Option<Step5BmsRank>, cuteafd_core::BmsError> {
         let Some((_, segment)) = self.ranks.get(rank).and_then(|state| state.open_page) else { return Ok(None) };
         Ok(Some(Step5BmsRank {
             staging: cuteafd_core::BmsStaging::new(sequences, segment.layers, segment.channels, decode_rows)?,
-            seal_list: cuteafd_core::BmsSealList::new(sequences, launch_rows)?,
+            seal_list: cuteafd_core::BmsPreparedSealBanks::new(sequences, issue_rows)?,
             launch_rows: cuteafd_core::BmsLaunchRows { rows: launch_rows, channels: segment.channels },
         }))
     }

@@ -460,7 +460,7 @@ fn with_backend<T>(args: &ServeArgs,
         admission.placement.pool_tokens / 64, admission.reservations[rank].total)?
         // The admitted BMS owners (`placement::families::step5::bms_owners`).
         .with_bms(admission.cache.bms_rank(rank, inputs.sequences,
-            inputs.rows.min(cuteafd_loader::placement::families::step5::DECODE_ROWS), inputs.unit_rows())?)?)))
+            inputs.rows.min(cuteafd_loader::placement::families::step5::DECODE_ROWS), inputs.unit_rows(), inputs.rows)?)?)))
         .collect::<Result<Vec<_>>>()?;
     let stages = devices.iter().enumerate().map(|(rank, &device)| {
         let cache = caches[rank].borrow();
@@ -476,8 +476,7 @@ fn with_backend<T>(args: &ServeArgs,
     let ownership = admission.ownership;
     let caches_ref: Vec<_> = caches.iter().collect();
     let stages_ref: Vec<_> = stages.iter().collect();
-    // SAFETY: `caches` and `stages` are declared before `bms_sealer`, so they drop after it.
-    let bms_sealer = unsafe { super::bms::program_sealer(&programs, &caches_ref, &stages_ref, 92) }?;
+    let bms_sealer = super::bms::program_sealer(&programs, &caches_ref, &stages_ref, 92, inputs.rows)?;
     // Required namespace pushes plan all selected expert payloads before membership.
     use crate::shared::experts::rtx::{dense, push::{CoordinatorPush, PushPolicy}};
     let native_start = std::time::Instant::now();
@@ -614,7 +613,7 @@ fn with_backend<T>(args: &ServeArgs,
         .with_prefill_depth(crate::shared::prefill_depth::PrefillDepth::new(usize::from(args.prefill_waves),
             args.prefill_rows as usize)?)?
         .configure_packing(args.prefill_packing, coordinator_cap)?
-        .with_bms_sealer(bms_sealer.as_ref().map(|sealer| sealer as &dyn crate::shared::bms_seal::BmsPageSealer))?;
+        .with_bms_sealer(bms_sealer.as_ref())?;
     if mtp.is_some() {
         crate::shared::draft::report::publish(mtp_layout(&ids, u8::try_from(head_rank)?,
             &admission.cache, &admission.solved, inputs.sequences)?);
