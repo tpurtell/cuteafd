@@ -414,6 +414,18 @@ fn slot(index: usize, ffn: bool, decode: bool) -> usize {
     if decode { 2 * (index % 2) + usize::from(ffn) } else { unit_slot(index, ffn, 0) }
 }
 
+/// Whether `step_inner` queues rank 1's next layer before rank 0's FFN of this one.
+/// Teacher forcing rewrites rank 1's rows from the host mid-step, so never then. Nor
+/// with BMS seals: a launch whose page seals change between the sides of attention
+/// re-uploads the seal list, and that upload blocks the host on the rank's previous
+/// copy ([`crate::shared::bms_kernels::ProgramSealer`] over the ordered H2D staging),
+/// which on rank 1 sits behind a wait for rank 0's FFN push of the previous layer. Run
+/// ahead, the host has not queued that push yet: the host waits on rank 1's stream, rank
+/// 1 waits on the host, until the peer wait times out (#416).
+fn peer_runs_ahead(forced: bool, tables: &StepTables) -> bool {
+    !forced && tables.seals.is_empty()
+}
+
 /// Each unit slot retains its receive rows until that unit consumes them.
 fn unit_slot(index: usize, ffn: bool, lane: usize) -> usize {
     4 + 4 * lane + 2 * (index % 2) + usize::from(ffn)
@@ -2032,8 +2044,8 @@ impl<'a> MimoEngine<'a> {
         // rank 0), so without teacher forcing (which rewrites its rows from the host
         // mid-step) its next layer is queued before rank 0 blocks in the Spark exchange:
         // once rank 0 forwards the routed sum, rank 1 runs on without waiting for the
-        // host to queue its work.
-        let ahead = forced.is_none();
+        // host to queue its work. Not with BMS seals ([`peer_runs_ahead`]).
+        let ahead = peer_runs_ahead(forced.is_some(), tables);
         if let Some((_, w1)) = split {
             // The embedded rows to the second GPU's residual stream.
             self.exchange()?.push_to(0, DIRECT, w.h.buffer.ptr, w1.h.buffer.ptr, bytes)?;
@@ -4429,6 +4441,29 @@ mod bms_route_tests {
         assert!(on.contains("for part in 0..ATTENTION_PARTS {") && before < part && part < after);
         let writer = source.split_once("    fn attention_part(").unwrap().1;
         assert!(writer.find("if part == 0 {").unwrap() < writer.find("mimo_{k}_qkv_post{tag}").unwrap(), "part 0 is the writer");
+        Ok(())
+    }
+
+    /// #416: a BMS golden digest (hooked, not forced) of a call completing pages on both sides
+    /// of attention hung, rank 1 queued ahead of rank 0's FFN push while its seal-list upload
+    /// blocked the host. Hooked and forced BMS steps queue rank 1 behind rank 0's layer.
+    #[test]
+    fn bms_prefill_steps_queue_rank1_behind_rank0s_layer() -> anyhow::Result<()> {
+        let at = |len| MimoPlacement { pages: (0..64).collect(), ring: 1, len };
+        // 64..2816 (the hung step: seals before and after attention), 0..2752 (likewise), 0..64
+        // (after only).
+        for (len, rows) in [(64, 2752), (0, 2752), (0, 64)] {
+            let placement = at(len);
+            let mut tables = placement.prefill_tables(rows, 1 << 20)?;
+            assert!(super::peer_runs_ahead(false, &tables), "records without seals run ahead");
+            tables.seals = super::super::bms::launch_seals(&placement, len..len + rows, len + rows)?;
+            assert!(!tables.seals.is_empty());
+            assert!(!super::peer_runs_ahead(false, &tables) && !super::peer_runs_ahead(true, &tables), "{len}+{rows}");
+        }
+        assert!(!super::peer_runs_ahead(true, &at(0).prefill_tables(64, 1 << 20)?), "teacher forcing never runs ahead");
+        let source = include_str!("engine.rs");
+        let step = source.split_once("    fn step_inner(").unwrap().1.split_once("\n    }\n").unwrap().0;
+        assert!(step.contains("let ahead = peer_runs_ahead(forced.is_some(), tables);"));
         Ok(())
     }
 
