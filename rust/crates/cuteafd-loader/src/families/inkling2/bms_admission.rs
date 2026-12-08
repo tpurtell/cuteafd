@@ -1,12 +1,12 @@
 //! Candidate-only cache/admission payloads for Inkling BMS. This never
-//! resolves a public launch, allocates a CUDA buffer, or edits the placement
-//! solver. Existing K1 layout constructors supply the unchanged state and
+//! resolves a public launch or allocates a CUDA buffer. The private recipe
+//! substitutes exact named owner curves before the shared solver. Existing K1 layout constructors supply the unchanged state and
 //! unit geometry; each BMS owner is either a replacement of one named
 //! backing or a new backing, never a second charge for an existing arena.
 use super::{bms::BmsOwners, execution::{CacheLayout, UnitLayout}, Inkling2Config};
 use crate::{
     families::inkling2_mini::{execution::{MiniCacheLayout, MiniUnitLayout}, Inkling2MiniConfig},
-    placement::planner::{Allocation, Lifetime, Location, Receipt},
+    placement::planner::{Allocation, Lifetime, Location, Receipt, Activation, ByteCurve, Component, ComponentKind, SM120_ALLOCATION_GRANULARITY_BYTES, sm120_request_backing},
     shared::token_table::UploadShape,
 };
 use anyhow::{ensure, Context, Result};
@@ -15,7 +15,7 @@ use std::{collections::{BTreeMap, BTreeSet}, ops::Range};
 
 pub const GLOBAL_VISITS: [usize; 8] = [5,11,17,23,29,35,41,47];
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RequestShape {
     pub sequences: usize,
     pub pool_pages: usize,
@@ -33,7 +33,7 @@ impl RequestShape {
         ensure!(self.sequences > 0 && self.sequences <= i32::MAX as usize
             && self.pool_pages > 0 && self.pool_pages <= i32::MAX as usize
             && (1..=64).contains(&self.decode_rows) && (64..=4096).contains(&self.prefill_rows)
-            && self.prefill_waves == 1,
+            && self.prefill_rows % 64 == 0 && self.prefill_waves == 1,
             "Inkling BMS candidate requires admitted slots/pages, <=64 decode rows, and one page-aligned prefill wave");
         Ok(())
     }
@@ -106,7 +106,7 @@ pub struct CandidateAdmission {
     pub mark_budget_bytes: u64,
 }
 
-fn format_pair(layout: GqaBmsKvLayout) -> Result<(GqaRowServingLayout,GqaRowServingLayout)> {
+pub(crate) fn format_pair(layout: GqaBmsKvLayout) -> Result<(GqaRowServingLayout,GqaRowServingLayout)> {
     use GqaRowServingLayout as L;
     Ok(match layout {
         GqaBmsKvLayout::I4m => (L::I4,L::I4m),
@@ -165,6 +165,10 @@ fn unit_mini(cfg:&Inkling2MiniConfig,layout:&MiniUnitLayout,members:usize,prefix
 impl RankCandidate {
     pub fn family(&self) -> &'static str { if self.mini {"inkling2_mini"} else {"inkling2"} }
     pub fn location(&self) -> Location { Location::coordinator(self.rank) }
+
+    fn is_page_owner(&self,id:&str)->bool {
+        GLOBAL_VISITS.into_iter().any(|visit|id==format!("{}.kv.{visit}.{}.records",self.family(),self.rank))
+    }
 
     pub fn serving_format(&self)->Result<GqaRowServingLayout> { Ok(format_pair(self.layout)?.1) }
 
@@ -426,6 +430,69 @@ impl CandidateAdmission {
                 ensure!(entry["object_sha256"].as_str().is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
                     && entry["entry"].as_str().is_some_and(|s| !s.is_empty()),
                     "Inkling candidate native object receipt absent for {name}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Substitute the one-page candidate's exact named owner curves into
+    /// an ordinary, not-yet-solved rank recipe. Always run before driver
+    /// table and fixed-request tail derivation. No post-solve repricing.
+    pub(crate) fn apply_to_components(&self, components: &mut Vec<Component>, maximum: u64) -> Result<()> {
+        ensure!(maximum > 0 && self.ranks.iter().all(|r| r.shape.pool_pages == 1),
+            "BMS curve requires a one-page prototype");
+        let mut changes = BTreeSet::new();
+        for rank in &self.ranks {
+            for change in &rank.owners {
+                let a = &change.after;
+                ensure!(changes.insert(a.id.clone()), "duplicate BMS rank owner {}", a.id);
+                let paged = rank.is_page_owner(&a.id);
+                let curve = |bytes| if paged {
+                    ByteCurve::linear_rounded(bytes, bytes, maximum, SM120_ALLOCATION_GRANULARITY_BYTES)
+                } else { ByteCurve::fixed(bytes, maximum) };
+                let matches = components.iter().enumerate().filter_map(|(i,component)| {
+                    match &component.kind {
+                        ComponentKind::Allocation { template, .. } if template.id == a.id => Some(i),
+                        _ => None,
+                    }
+                }).collect::<Vec<_>>();
+                let mut replacement = Component::allocation(a.clone(),curve(a.bytes),false,maximum);
+                if paged { replacement.byte_extent(curve(a.bytes))?; }
+                match (change.before,matches.as_slice()) {
+                    (Some(before),[i]) => {
+                        let old = &components[*i];
+                        let ComponentKind::Allocation {template, offset, deferred,..} = &old.kind else {unreachable!()};
+                        ensure!(!*deferred && offset.is_none() && template.view.is_none()
+                            && template.dtype=="bytes" && template.location==a.location
+                            && template.lifetime==a.lifetime && template.category==a.category
+                            && template.bytes==before && old.bytes==curve(before)
+                            && old.activation==Activation::always(),
+                            "BMS existing component differs from exact base owner {}",a.id);
+                        components[*i] = replacement;
+                    }
+                    (None,[]) => components.push(replacement),
+                    _ => anyhow::bail!("BMS owner presence differs from exact recipe {}",a.id),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate the selected complete ledger against the same candidate
+    /// shapes now materialized at the solved pool size. Paged owners carry
+    /// rounded driver requests; exact fixed payloads have separate tails.
+    pub fn validate_solved(&self, solved: &crate::placement::planner::ResolvedPlan) -> Result<()> {
+        for rank in &self.ranks {
+            ensure!(solved.pool_tokens.div_ceil(64)==rank.shape.pool_pages as u64,
+                "BMS candidate pool differs from solved owner curve");
+            for change in &rank.owners {
+                let a=&change.after;
+                let bytes=if rank.is_page_owner(&a.id) {sm120_request_backing(a.bytes)?} else {a.bytes};
+                let mut allocations=solved.facts.allocations.iter().filter(|entry|entry.id==a.id);
+                let got=allocations.next().context("BMS candidate owner absent from solved ledger")?;
+                ensure!(allocations.next().is_none() && got.location==a.location
+                    && got.bytes==bytes && got.lifetime==a.lifetime && got.category==a.category,
+                    "BMS candidate solved owner differs {}",a.id);
             }
         }
         Ok(())

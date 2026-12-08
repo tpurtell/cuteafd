@@ -5,6 +5,7 @@ pub mod experts;
 pub mod execution;
 pub mod bms;
 pub mod bms_admission;
+pub mod bms_plan;
 pub mod weight_layout;
 pub mod verify;
 pub mod conv;

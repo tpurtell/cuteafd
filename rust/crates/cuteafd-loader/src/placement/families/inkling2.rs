@@ -589,6 +589,13 @@ impl InklingInputs {
 
 impl Recipe for InklingInputs {
     fn prepare(&self, request: &Request) -> Result<Contract, Refusal> {
+        self.prepare_target(request, None)
+    }
+}
+
+impl InklingInputs {
+    pub(crate) fn prepare_target(&self, request: &Request,
+        candidate: Option<&crate::families::inkling2::bms_admission::CandidateAdmission>) -> Result<Contract, Refusal> {
         cuteafd_core::require_p3d_row_serving("inkling2", self.kv_format, Some(self.swa_format)).map_err(invalid)?;
         let cfg = &self.cfg;
         let maximum = self.maximum_pages();
@@ -773,6 +780,9 @@ impl Recipe for InklingInputs {
             components.extend(allowance(Location::PINNED, 64 << 20, Lifetime::RESIDENT,
                 "Inkling 2 reusable H2D staging (estimated: library-wide sync-h2d backing, cold golden reconciles)".into(),
                 true, maximum));
+        }
+        if let Some(candidate) = candidate {
+            candidate.apply_to_components(&mut components, maximum).map_err(refusal)?;
         }
         fixed_request_tails(&mut components, maximum, &[])?;
         let mut contract = Contract { phase_order: PhaseOrder::TARGET_THEN_DRAFT,

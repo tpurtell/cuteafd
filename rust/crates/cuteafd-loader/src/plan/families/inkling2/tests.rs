@@ -24,14 +24,19 @@ fn fixture(kind: Fixture) -> (tempfile::TempDir, serde_json::Value, Vec<testing:
     fixture_with_experts(kind, 4, 2)
 }
 fn fixture_with_experts(kind: Fixture, experts: usize, topk: usize) -> (tempfile::TempDir, serde_json::Value, Vec<testing::Tensor>) {
+    fixture_with_geometry(kind,experts,topk,false)
+}
+fn fixture_with_geometry(kind: Fixture, experts: usize, topk: usize, full:bool) -> (tempfile::TempDir, serde_json::Value, Vec<testing::Tensor>) {
     let dir = tempfile::tempdir().unwrap();
     let mut small = crate::families::inkling2::config::tests::release_config();
-    small["text_config"]["num_hidden_layers"] = 4.into();
-    small["text_config"]["local_layer_ids"] = serde_json::json!([0, 1, 2]);
+    if !full {
+        small["text_config"]["num_hidden_layers"] = 4.into();
+        small["text_config"]["local_layer_ids"] = serde_json::json!([0, 1, 2]);
+        small["text_config"]["n_layers_per_attn_res_block"] = 2.into();
+        small["mtp_config"]["target_layer_ids"] = serde_json::json!([1,4]);
+    }
     small["text_config"]["n_routed_experts"] = experts.into();
     small["text_config"]["num_experts_per_tok"] = topk.into();
-    small["text_config"]["n_layers_per_attn_res_block"] = 2.into();
-    small["mtp_config"]["target_layer_ids"] = serde_json::json!([1, 4]);
     let c = Inkling2Config::from_hf(&small).unwrap();
     let (h, d, v, e, i, k) = (c.hidden, c.head_dim, c.vocab_size, c.experts, c.intermediate, c.sconv_kernel);
     let mut tensors = Vec::new();
@@ -41,7 +46,7 @@ fn fixture_with_experts(kind: Fixture, experts: usize, topk: usize) -> (tempfile
     plain(format!("{TEXT}embed_norm.weight"), "BF16", vec![h]);
     plain(format!("{TEXT}norm.weight"), "BF16", vec![h]);
     plain(format!("{TEXT}attn_res.output_query"), "F32", vec![h]);
-    for layer in 0..4 {
+    for layer in 0..c.layers {
         let local = c.local[layer];
         let p = format!("{TEXT}layers.{layer}.");
         for (name, n, kk) in [("wq_du", c.heads * d, h), ("wr_du", c.heads * c.d_rel, h), ("wk_dv", c.kv_heads * d, h),
@@ -1098,4 +1103,69 @@ fn eager_expert_headers_classify_inventory_and_roles_without_payload_ownership()
         "model.llm.layers.0.mlp.experts.1.gate_proj.trellis", "model.llm.layers.0.mlp.experts.w13_weight_scale"] {
         assert!(!INKLING2.eager_expert_header(name));
     }
+}
+
+#[test]
+fn inkling_bms_private_full_solver_small_tp1_tp2() -> anyhow::Result<()> {
+    use crate::families::inkling2::{admission::{self, Coordinator, FactsRequest, SelectedWeights},bms_plan};
+    use crate::placement::families::inkling2 as shared;
+    use crate::placement::{AttentionPlacement, Onboard, ResidentWeights};
+    use crate::placement::planner::{Operation, PrefillShape, Recipe, ComponentKind, Location};
+    use cuteafd_core::GqaRowServingLayout as L;
+    let (dir,config,_)=fixture_with_geometry(Fixture::Mxfp8,4,2,true);
+    let cfg=Inkling2Config::from_hf(&config)?;
+    let checkpoint=Checkpoint::open(dir.path())?;
+    let catalog=crate::read_expert_catalog(dir.path())?;
+    let manifest=bms_plan::test_manifest()?;
+    let revision=bms_plan::pinned_revision()?;
+    let shape=PrefillShape {rows:256,waves:1};
+    for gpus in [1,2] {
+        for global in [L::I4m,L::I8I4m] {
+            let request=FactsRequest {
+                vision:plan::MediaMode::Off,vision_replicas:1,media_cache_bytes:None,
+                checkpoint:&checkpoint,catalog:&catalog,cfg:&cfg,kv_format:global,swa_format:L::I8,drafter:None,
+                manifest_path:None,manifest:Some(manifest.clone()),
+                coordinator:Coordinator::Measured {samples:vec![(96<<30,96<<30,95<<30);gpus],loaded_code:vec![0;gpus]},
+                attention:AttentionPlacement::Heads,spark_ranks:2,spark_bytes:100<<30,
+                prefill:shape,decode_graphs:false,decode_rows:64,context_tokens:4096,pool_tokens:Some(8192),target_pool_tokens:None,
+                sequences:4,host:(512<<30,480<<30),host_cache_bytes:Some(512<<20),prefix_entries:8,prefix_mark_budget:2<<30,
+                replies:cuteafd_core::spark_reply::SparkReplyFormats::default(),
+                head:crate::plan::layout::LayoutOptions::default().bf16_target_head,expert_usage:false,
+                resident_weight_limit:ResidentWeights(u64::MAX),
+            };
+            let weights=||SelectedWeights::new(&checkpoint,&cfg,gpus,AttentionPlacement::Heads,false);
+            assert!(admission::gather_with_weights(&request,weights()?).is_err());
+            let prepared=admission::gather_bms_with_weights(&request,weights()?,&revision)?;
+            let c=prepared.prototype();
+            let geom=cuteafd_core::prefix::HostCacheGeometry {unit_rows:64,page_bytes:c.host_page_bytes,
+                mark_bytes:c.host_mark_bytes,draft_bytes:0,draft_page_bytes:0};
+            let expected=geom.resolve(request.host_cache_bytes,4096,4,512<<30,geom.chunk_bytes()).unwrap();
+            assert_eq!(prepared.inputs().host_prefix.quota_bytes,expected);
+            assert_eq!(prepared.inputs().host_prefix.chunk_bytes,geom.chunk_bytes().min(expected.max(1)));
+            assert_eq!(prepared.inputs().prefix_mark_slots,crate::families::inkling2::draft::prefix_mark_slots(
+                4,8,c.mark_budget_bytes,0,2<<30,true)?);
+            let req=shared::request(prepared.inputs().context,Some(8192),Onboard::Layers(0),shape,Operation::Serving,
+                prepared.inputs().resident_weight_limit,request.replies);
+            let contract=prepared.prepare(&req)?;
+            for rank in &c.ranks {
+                let page=rank.bms.geometry.page.stride() as u64;
+                let name=format!("inkling2.kv.5.{}.records",rank.rank);
+                let component=contract.components.iter().find(|component|matches!(&component.kind,
+                    ComponentKind::Allocation {template,..} if template.id==name)).unwrap();
+                assert_eq!(component.bytes.at(97)?,crate::placement::planner::sm120_request_backing(97*page)?);
+                let mirror=rank.bms_owner_ids()[2].clone()+".upload";
+                assert_eq!(contract.components.iter().filter(|c|matches!(&c.kind,ComponentKind::DriverPageTables {backing,..}
+                    if backing==&mirror)).count(),gpus);
+            }
+            let solved=prepared.admit(req)?;
+            solved.candidate().validate_solved(solved.solved())?;
+            assert_eq!(solved.solved().pool_tokens,8192);
+            for rank in 0..gpus {
+                let location=Location::coordinator(rank as u8);
+                assert_eq!(solved.solved().facts.allowances.iter().filter(|a|a.location==location
+                    && crate::placement::sampled_baseline::is_source(&a.source)).map(|a|a.bytes).sum::<u64>(),1<<30);
+            }
+        }
+    }
+    Ok(())
 }

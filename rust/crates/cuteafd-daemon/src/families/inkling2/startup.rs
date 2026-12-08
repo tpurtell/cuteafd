@@ -70,7 +70,44 @@ fn validate(options: &Options<'_>, cfg: &Inkling2Config) -> Result<()> {
 
 pub(crate) fn prepare<'a>(library: &'a NativeLibrary, programs: &'a Programs<'a>, checkpoint: &Checkpoint,
     cfg: &Inkling2Config, options: Options<'_>) -> Result<Prepared<'a>> {
-    validate(&options, cfg)?;
+    Ok(prepare_target(library,programs,checkpoint,cfg,options,None)?.0)
+}
+
+/// Separate opt-in *private* preparation, never reached by public launch.
+/// Retains native module handles and exact solve through request-owner bind.
+pub(crate) struct PreparedBms<'a> {
+    pub prepared:Prepared<'a>,
+    solved:cuteafd_loader::families::inkling2::bms_plan::SolvedSmall,
+}
+impl<'a> PreparedBms<'a> {
+    pub(crate) fn request_owners(&self,programs:&Programs<'a>,streams:&[std::rc::Rc<crate::shared::memory::device::Stream<'a>>])
+        ->Result<Vec<super::owners::RequestOwners<'a>>> {
+        ensure!(streams.len()==self.solved.candidate().ranks.len()
+            && streams.iter().zip(&self.prepared.runtime.gpus).all(|(s,g)|s.device.id==g.device
+                && std::ptr::eq(s.device.library,programs.library())),
+            "Inkling BMS rank streams differ from pre-weight witnesses");
+        // Preflight every linked rank and solved owner before allocating any.
+        self.solved.candidate().validate_solved(self.solved.solved())?;
+        for rank in &self.solved.candidate().ranks {rank.require_linked_programs(programs)?;}
+        streams.iter().enumerate().map(|(rank,stream)|
+            super::owners::RequestOwners::rank_bms(programs,stream.clone(),&self.solved,rank)).collect()
+    }
+}
+pub(crate) fn prepare_bms_candidate<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkpoint:&Checkpoint,
+    cfg:&Inkling2Config,options:Options<'_>)->Result<PreparedBms<'a>> {
+    let revision=cuteafd_loader::families::inkling2::bms_plan::pinned_revision()?;
+    let (prepared,solved)=prepare_target(library,programs,checkpoint,cfg,options,Some(&revision))?;
+    Ok(PreparedBms {prepared,solved:solved.context("private BMS solve absent")?})
+}
+fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkpoint:&Checkpoint,
+    cfg:&Inkling2Config,options:Options<'_>,bms_revision:Option<&str>)
+    ->Result<(Prepared<'a>,Option<cuteafd_loader::families::inkling2::bms_plan::SolvedSmall>)> {
+    use cuteafd_loader::families::inkling2::{bms_admission::CandidateAdmission,bms_plan};
+    let bms_layout=bms_revision.map(|_|bms_plan::guard(options.kv_format,options.decode_graphs,
+        options.drafter.is_some(),options.vision.vision)).transpose()?;
+    if let Some(layout)=bms_layout {
+        validate(&Options{kv_format:bms_plan::base_format(layout)?,..options},cfg)?;
+    } else {validate(&options,cfg)?;}
     cfg.release_geometry()?;
     // Checkpoint-native chat resolution happens before CUDA or target loading.
     let encoding = ModelEncoding::Inkling(Arc::new(InklingEncoding::from_snapshot(&checkpoint.snapshot)?));
@@ -90,6 +127,13 @@ pub(crate) fn prepare<'a>(library: &'a NativeLibrary, programs: &'a Programs<'a>
     }).transpose()?;
     let devices = std::iter::once(options.device).chain(peers).collect::<Vec<_>>();
     let gpus = devices.len();
+    let bms_prototype=bms_layout.map(|layout|CandidateAdmission::small(cfg,gpus,layout,options.swa_format,
+        bms_plan::shape(options.sequences,if options.context_tokens==0 {cfg.max_position as u64} else {options.context_tokens},
+            options.decode_rows,options.prefill,0,1)?)).transpose()?;
+    if let Some(prototype)=&bms_prototype {
+        bms_plan::validate_manifest(prototype,Some(&manifest),bms_revision.expect("BMS revision"))?;
+        for rank in &prototype.ranks {rank.require_linked_programs(programs)?;}
+    }
     let selected_weights = SelectedWeights::new(checkpoint, cfg, gpus, AttentionPlacement::Heads, options.drafter.is_some())?;
     let recurrent = selected_weights.drafter.as_ref().zip(options.drafter).map(|((cfg, _, _), format)|
         (format, cfg.transformer.kv_heads / gpus));
@@ -104,8 +148,16 @@ pub(crate) fn prepare<'a>(library: &'a NativeLibrary, programs: &'a Programs<'a>
         // Static load finish is explicitly checked before any push owner exists.
         // Missing pin/export is a named startup error, never a host fallback.
         programs.program("inkling2_padded_transpose_bf16_r16_c1024_p64", &["source", "output"])?;
-        kernels.push(Kernels::bind_rank_formats(programs, options.kv_format, options.swa_format, gpus, options.decode_rows as usize)?);
         let rank = devices.iter().position(|&device| device == id).context("Inkling rank not in the prepared device list")?;
+        if let Some(prototype)=&bms_prototype {
+            let plan=&prototype.ranks[rank];
+            kernels.push(Kernels::bind_bms_candidate(programs,plan)?);
+            let names=cuteafd_loader::families::inkling2::bms_target_names(false,gpus,options.decode_rows as usize,plan.layout)?;
+            let (loaded,_)=programs.load_matching(|name|names.iter().any(|n|n==name))?;
+            ensure!(loaded==names.len(),"Inkling private BMS selected code not fully loaded before sample");
+        } else {
+            kernels.push(Kernels::bind_rank_formats(programs, options.kv_format, options.swa_format, gpus, options.decode_rows as usize)?);
+        }
         let names = &compact_programs[rank];
         let (loaded, _) = programs.load_matching(|name| names.contains(name))?;
         ensure!(loaded == names.len(), "Inkling compact pre-weight program inventory differs from manifest");
@@ -153,28 +205,52 @@ pub(crate) fn prepare<'a>(library: &'a NativeLibrary, programs: &'a Programs<'a>
         replies: cuteafd_core::spark_reply::requested(),
         head: crate::shared::target_head::TargetHead::configured().blas_head(true),
         expert_usage: options.expert_usage, resident_weight_limit: options.resident_weights };
-    let mut inputs = gather_with_weights(&request, selected_weights)?;
-    cuteafd_loader::serving_capacity::spark_memory::apply_rank_budgets(&mut inputs.budgets,
-        &cuteafd_loader::serving_capacity::spark_memory::runtime_bytes(&options.peers.iter().map(ToString::to_string).collect::<Vec<_>>())?)?;
-    let admitted = inputs.admit(inkling2::request(inputs.context, options.pool_tokens, options.onboard,
-        options.prefill, cuteafd_loader::placement::planner::Operation::Serving,
-        inputs.resident_weight_limit, request.replies))?;
+    let spark_bytes=cuteafd_loader::serving_capacity::spark_memory::runtime_bytes(
+        &options.peers.iter().map(ToString::to_string).collect::<Vec<_>>())?;
+    let (inputs,admitted,private)=if let Some(revision)=bms_revision {
+        let mut candidate=cuteafd_loader::families::inkling2::admission::gather_bms_with_weights(&request,selected_weights,revision)?;
+        candidate.apply_spark_budgets(&spark_bytes)?;
+        let req=inkling2::request(candidate.inputs().context,options.pool_tokens,options.onboard,
+            options.prefill,cuteafd_loader::placement::planner::Operation::Serving,
+            candidate.inputs().resident_weight_limit,request.replies);
+        let solved=candidate.admit(req)?;
+        (solved.inputs().clone(),solved.admitted().clone(),Some(solved))
+    } else {
+        let mut inputs = gather_with_weights(&request, selected_weights)?;
+        cuteafd_loader::serving_capacity::spark_memory::apply_rank_budgets(&mut inputs.budgets,&spark_bytes)?;
+        let admitted = inputs.admit(inkling2::request(inputs.context, options.pool_tokens, options.onboard,
+            options.prefill, cuteafd_loader::placement::planner::Operation::Serving,
+            inputs.resident_weight_limit, request.replies))?;
+        (inputs,admitted,None)
+    };
     let sampled_free = runtime.gpus.iter().map(|gpu| gpu.free_bytes).collect::<Vec<_>>();
     for (rank, sample) in runtime.gpus.iter().enumerate() {
         let baseline = admitted.solved.budgets.iter().find(|budget| budget.locations.contains(
             &cuteafd_loader::placement::planner::Location::coordinator(rank as u8)))
             .context("Inkling admission missing measured coordinator budget")?;
-        ensure!(matches!(baseline.baseline, cuteafd_loader::placement::planner::Baseline::Sampled { free, .. }
-            if free == sample.free_bytes) && inputs.code[rank] == 0,
-            "Inkling admission must charge preloaded compact code in rank {rank}'s sampled baseline exactly once");
+        if private.is_some() {
+            let location=cuteafd_loader::placement::planner::Location::coordinator(rank as u8);
+            let occupied=sample.total_bytes.checked_sub(sample.free_bytes).context("invalid preweight sample")?;
+            let named=admitted.solved.facts.allowances.iter().filter(|a|a.location==location
+                && cuteafd_loader::placement::sampled_baseline::is_source(&a.source)).collect::<Vec<_>>();
+            ensure!(inputs.code[rank]==0 && matches!(baseline.baseline,cuteafd_loader::placement::planner::Baseline::Forecast {occupied:0,..})
+                && (occupied==0 && named.is_empty() || named.len()==1 && named[0].bytes==occupied),
+                "Inkling BMS preloaded code not charged exactly once");
+        } else {
+            ensure!(matches!(baseline.baseline, cuteafd_loader::placement::planner::Baseline::Sampled { free, .. }
+                if free == sample.free_bytes) && inputs.code[rank] == 0,
+                "Inkling admission must charge preloaded compact code in rank {rank}'s sampled baseline exactly once");
+        }
         tracing::info!(rank, selected = compact_programs[rank].len(), sampled_free = sample.free_bytes,
             module_bytes = sample.module_bytes, "Inkling compact programs included in admitted pre-weight sample");
     }
     runtime.record("inkling2", &sampled_free);
-    cuteafd_bench::context::ResolvedSettings::placement(&admitted.placement).publish();
-    cuteafd_bench::context::set_resolved("max-context-tokens", &admitted.solved.served_context().to_string());
-    cuteafd_bench::context::set_resolved("decode-rows", &options.decode_rows.to_string());
-    Ok(Prepared { kernels, encoding, eos, inputs, admitted, runtime, module_pins, exl3_modules })
+    if private.is_none() {
+        cuteafd_bench::context::ResolvedSettings::placement(&admitted.placement).publish();
+        cuteafd_bench::context::set_resolved("max-context-tokens", &admitted.solved.served_context().to_string());
+        cuteafd_bench::context::set_resolved("decode-rows", &options.decode_rows.to_string());
+    }
+    Ok((Prepared { kernels, encoding, eos, inputs, admitted, runtime, module_pins, exl3_modules },private))
 }
 
 /// Admitted grouped delivery entry, still not a public serving executor. The

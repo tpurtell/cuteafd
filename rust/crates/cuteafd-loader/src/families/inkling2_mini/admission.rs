@@ -181,6 +181,25 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<MiniInputs, Refused> {
 }
 
 pub fn gather_with_weights(request: &FactsRequest<'_>, weights: SelectedWeights) -> Result<MiniInputs, Refused> {
+    gather_target(request,weights,None)
+}
+
+pub fn gather_bms_with_weights(request:&FactsRequest<'_>,weights:SelectedWeights,
+    pinned_revision:&str)->Result<crate::families::inkling2::bms_plan::PreparedMini,Refused> {
+    use crate::families::inkling2::{bms_admission::CandidateAdmission,bms_plan};
+    let reject=|error:anyhow::Error|refused(format!("private Mini BMS: {error:#}"),"Use exact linked role and supported candidate geometry.");
+    let layout=bms_plan::guard(request.kv_format,request.decode_graphs,
+        request.drafter.is_some() || request.dflash.is_some(),request.vision).map_err(reject)?;
+    let context=if request.context_tokens==0 {request.cfg.text.max_position as u64} else {request.context_tokens};
+    let candidate=CandidateAdmission::mini(request.cfg,layout,request.swa_format,
+        bms_plan::shape(request.sequences,context,request.decode_rows,request.prefill,0,1).map_err(reject)?).map_err(reject)?;
+    bms_plan::validate_manifest(&candidate,request.manifest.as_deref(),pinned_revision).map_err(reject)?;
+    let inputs=gather_target(request,weights,Some(&candidate))?;
+    bms_plan::PreparedMini::new(inputs,layout).map_err(reject)
+}
+
+fn gather_target(request: &FactsRequest<'_>, weights: SelectedWeights,
+    candidate:Option<&crate::families::inkling2::bms_admission::CandidateAdmission>) -> Result<MiniInputs, Refused> {
     let cfg = request.cfg;
     let t = &cfg.text;
     let context = if request.context_tokens == 0 {
@@ -220,7 +239,7 @@ pub fn gather_with_weights(request: &FactsRequest<'_>, weights: SelectedWeights)
         && request.manifest.is_none()
         && (request.kv_format, request.swa_format)
             == (crate::families::inkling2::DEFAULT_KV, crate::families::inkling2::DEFAULT_SWA_KV);
-    if !bare_default_plan {
+    if candidate.is_none() && !bare_default_plan {
         crate::families::inkling2::validate_integer_target_records(request.manifest.as_deref(), true, 1,
             decode_rows as usize, request.kv_format, request.swa_format)
             .map_err(|e| refused(e.to_string(), "Install matching Inkling Mini integer KV exports."))?;
@@ -283,13 +302,15 @@ pub fn gather_with_weights(request: &FactsRequest<'_>, weights: SelectedWeights)
         crate::placement::families::kimi::host_budget(host_total, host_available),
     ];
 
-    let global_slots = cfg.global_cache_slots().len() as u64;
-    let record_bytes = request.kv_format.record_bytes(t.kv_heads, t.head_dim) as u64;
-    let page_bytes = shared::PAGE_ROWS * record_bytes * global_slots;
-    let mark_bytes = (0..cfg.cache_slots())
+    let page_bytes = if let Some(c)=candidate {c.host_page_bytes} else {
+        let global_slots=cfg.global_cache_slots().len() as u64;
+        let record_bytes=request.kv_format.record_bytes(t.kv_heads,t.head_dim) as u64;
+        shared::PAGE_ROWS * record_bytes * global_slots
+    };
+    let mark_bytes = if let Some(c)=candidate {c.host_mark_bytes} else {(0..cfg.cache_slots())
         .map(|slot| SequenceLayout::with_swa(t, cfg.cache_slot_is_local(slot), 1, request.swa_format).map(|l| l.bytes as u64))
         .sum::<anyhow::Result<u64>>()
-        .map_err(|error| refused(format!("Inkling 2 Mini 48-slot state refused: {error}"), "Check window geometry."))?;
+        .map_err(|error| refused(format!("Inkling 2 Mini 48-slot state refused: {error}"), "Check window geometry."))?};
     let dflash = request.dflash.map(|(snapshot, selection)| {
         super::dflash::Layout::new(snapshot, cfg, usize::try_from(request.sequences)?,
             usize::try_from(shape.rows)?, usize::try_from(shape.waves)?, decode_rows as usize, selection.sms,
@@ -385,7 +406,7 @@ pub fn gather_with_weights(request: &FactsRequest<'_>, weights: SelectedWeights)
     let prefix_mark_slots = prefix_mark_slots(
         request.sequences,
         request.prefix_entries,
-        mark_bytes,
+        candidate.map_or(mark_bytes,|c|c.mark_budget_bytes),
         draft_mark,
         request.prefix_mark_budget,
         host_prefix.quota_bytes > 0,
@@ -419,9 +440,14 @@ pub fn gather_with_weights(request: &FactsRequest<'_>, weights: SelectedWeights)
         .transpose()
         .map_err(|error| refused(format!("Mini bundled drafter inventory refused: {error:#}"), "Check MTP headers and exports."))?;
 
+    let target_format=match candidate {
+        Some(c)=>crate::families::inkling2::bms_admission::format_pair(c.ranks[0].layout)
+            .map_err(|error|refused(error.to_string(),"Check BMS format."))?.0,
+        None=>request.kv_format,
+    };
     Ok(MiniInputs {
         cfg: cfg.clone(),
-        kv_format: request.kv_format,
+        kv_format: target_format,
         swa_format: request.swa_format,
         context: ctx,
         pool,

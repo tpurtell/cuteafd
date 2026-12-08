@@ -274,3 +274,49 @@ fn mini_pre_weight_sample_is_one_owner_and_admits_the_forecast_plan() -> anyhow:
     crate::placement::sampled_baseline::testing::assert_ledger_gains_owner(&forecast.placement.items, &measured.placement.items, &samples);
     Ok(())
 }
+
+#[test]
+fn inkling_bms_private_full_solver_mini() -> anyhow::Result<()> {
+    use crate::families::inkling2::{bms_plan,draft::prefix_mark_slots};
+    use crate::families::inkling2_mini::admission::{self, Coordinator, FactsRequest, SelectedWeights};
+    use crate::placement::families::inkling2_mini as shared;
+    use crate::placement::planner::{Operation, PrefillShape, Recipe, ComponentKind};
+    use cuteafd_core::GqaRowServingLayout as L;
+    let (cfg,dir,checkpoint)=mini_test_checkpoint()?;
+    let input=PlanInput::open(dir.path())?;
+    let manifest=bms_plan::test_manifest()?;
+    let revision=bms_plan::pinned_revision()?;
+    let shape=PrefillShape {rows:256,waves:1};
+    for global in [L::I4m,L::I8I4m] {
+        let request=FactsRequest {
+            vision:crate::plan::MediaMode::Off,vision_replicas:1,media_cache_bytes:None,
+            checkpoint:&checkpoint,catalog:input.expert_catalog()?,cfg:&cfg,kv_format:global,swa_format:L::I8,
+            drafter:None,dflash:None,manifest_path:None,manifest:Some(manifest.clone()),
+            coordinator:Coordinator::Planned {card:crate::placement::CoordinatorCard::planned(96<<30,None)},
+            prefill:shape,decode_graphs:false,decode_rows:64,context_tokens:4096,pool_tokens:Some(8192),target_pool_tokens:None,
+            sequences:4,host:(512<<30,480<<30),host_cache_bytes:Some(512<<20),prefix_entries:8,prefix_mark_budget:2<<30,
+            head:crate::plan::layout::LayoutOptions::default().bf16_target_head,expert_usage:false,
+            resident_weight_limit:crate::placement::ResidentWeights(u64::MAX),
+        };
+        let weights=||SelectedWeights::new(&checkpoint,&cfg,false);
+        assert!(admission::gather_with_weights(&request,weights()?).is_err());
+        let prepared=admission::gather_bms_with_weights(&request,weights()?,&revision)?;
+        let candidate=prepared.prototype();
+        let geom=cuteafd_core::prefix::HostCacheGeometry {unit_rows:64,page_bytes:candidate.host_page_bytes,
+            mark_bytes:candidate.host_mark_bytes,draft_bytes:0,draft_page_bytes:0};
+        let quota=geom.resolve(request.host_cache_bytes,4096,4,512<<30,geom.chunk_bytes()).unwrap();
+        assert_eq!(prepared.inputs().host_prefix.quota_bytes,quota);
+        assert_eq!(prepared.inputs().prefix_mark_slots,prefix_mark_slots(4,8,candidate.mark_budget_bytes,0,2<<30,true)?);
+        let req=shared::request(prepared.inputs().context,Some(8192),prepared.inputs().routed.len(),shape,
+            Operation::Serving,prepared.inputs().resident_weight_limit);
+        let contract=prepared.prepare(&req)?;
+        let page=candidate.ranks[0].bms.geometry.page.stride() as u64;
+        let component=contract.components.iter().find(|c|matches!(&c.kind,ComponentKind::Allocation {template,..}
+            if template.id=="inkling2_mini.kv.5.0.records")).unwrap();
+        assert_eq!(component.bytes.at(97)?,crate::placement::planner::sm120_request_backing(97*page)?);
+        let solved=prepared.admit(req)?;
+        solved.candidate().validate_solved(solved.solved())?;
+        assert_eq!(solved.solved().pool_tokens,8192);
+    }
+    Ok(())
+}

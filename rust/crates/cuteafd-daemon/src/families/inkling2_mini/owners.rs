@@ -510,6 +510,43 @@ impl<'a> RequestOwners<'a> {
         Ok(())
     }
 
+    /// Private startup only: all solved BMS payloads and every unchanged
+    /// unit buffer/retained upload are checked before the first allocation.
+    pub(crate) fn new_bms(programs:&cuteafd_ffi::programs::Programs<'a>,
+        stream:Rc<Stream<'a>>, solved:&cuteafd_loader::families::inkling2::bms_plan::SolvedMini)->Result<Self> {
+        use cuteafd_loader::placement::planner::Location;
+        let cfg=&solved.inputs().cfg;
+        let candidate=solved.candidate();
+        candidate.validate_solved(solved.solved())?;
+        let rank_plan=candidate.ranks.get(0).context("BMS request rank outside solved plan")?;
+        rank_plan.require_linked_programs(programs)?;
+        let decode_layout=rank_plan.mini_unit_layout(cfg,true)?;
+        let prefill_layout=rank_plan.mini_unit_layout(cfg,false)?;
+        let check=|id:&str,bytes:usize,location|->Result<()> {
+            let mut found=solved.solved().facts.allocations.iter().filter(|a|a.id==id);
+            let owner=found.next().with_context(||format!("unadmitted BMS request owner {id}"))?;
+            ensure!(found.next().is_none() && owner.bytes==u64::try_from(bytes)?
+                && owner.location==location,"solved BMS request owner differs {id}");
+            Ok(())
+        };
+        let device=rank_plan.location();
+        let rank=usize::from(rank_plan.rank);
+        for (prefix,unit) in [(format!("inkling2_mini.decode.{rank}"),&decode_layout),
+            (format!("inkling2_mini.unit.{rank}.0"),&prefill_layout)] {
+            for (name,&bytes) in &unit.buffers {
+                check(&format!("{prefix}.{name}"),bytes,device)?;
+            }
+            check(&format!("{prefix}.uploads"),unit.upload_shape(cfg,
+                rank_plan.shape.sequences.min(unit.rows))?.capacity_bytes()?,Location::PINNED)?;
+        }
+        let cache=Rc::new(super::cache::CacheBank::new_bms_candidate(programs,stream.clone(),cfg,rank_plan)?);
+        let decode=UnitOwner::new_bms_candidate(stream.clone(),cfg,rank_plan,true)?;
+        let prefill=UnitOwner::new_bms_candidate(stream.clone(),cfg,rank_plan,false)?;
+        let decode_uploads=decode.uploads(cfg,rank_plan.shape.sequences.min(decode.layout.rows))?;
+        let prefill_uploads=vec![prefill.uploads(cfg,rank_plan.shape.sequences.min(prefill.layout.rows))?];
+        Ok(Self {cache,decode,prefill:vec![prefill],decode_uploads,prefill_uploads})
+    }
+
     pub fn new(
         stream: Rc<Stream<'a>>,
         inputs: &cuteafd_loader::placement::families::inkling2_mini::MiniInputs,

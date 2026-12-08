@@ -86,7 +86,39 @@ pub(crate) fn prepare<'a>(
     cfg: &Inkling2MiniConfig,
     options: Options<'_>,
 ) -> Result<Prepared<'a>> {
-    validate(&options, cfg)?;
+    Ok(prepare_target(library,programs,checkpoint,cfg,options,None)?.0)
+}
+
+/// Separate private preparation and request-owner constructor. No public
+/// launch entry may create this solved witness.
+pub(crate) struct PreparedBms<'a> {
+    pub prepared: Prepared<'a>,
+    solved: cuteafd_loader::families::inkling2::bms_plan::SolvedMini,
+}
+impl<'a> PreparedBms<'a> {
+    pub(crate) fn request_owners(&self,programs:&Programs<'a>,
+        stream:std::rc::Rc<crate::shared::memory::device::Stream<'a>>)->Result<super::owners::RequestOwners<'a>> {
+        ensure!(self.prepared.runtime.gpus.len()==1 && self.prepared.runtime.gpus[0].device==stream.device.id
+            && std::ptr::eq(stream.device.library,programs.library()),"Mini BMS stream differs from preweight witness");
+        super::owners::RequestOwners::new_bms(programs,stream,&self.solved)
+    }
+}
+pub(crate) fn prepare_bms_candidate<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,
+    checkpoint:&Checkpoint,cfg:&Inkling2MiniConfig,options:Options<'_>)->Result<PreparedBms<'a>> {
+    let revision=cuteafd_loader::families::inkling2::bms_plan::pinned_revision()?;
+    let (prepared,solved)=prepare_target(library,programs,checkpoint,cfg,options,Some(&revision))?;
+    Ok(PreparedBms {prepared,solved:solved.context("private Mini BMS solve absent")?})
+}
+fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkpoint:&Checkpoint,
+    cfg:&Inkling2MiniConfig,options:Options<'_>,bms_revision:Option<&str>)
+    ->Result<(Prepared<'a>,Option<cuteafd_loader::families::inkling2::bms_plan::SolvedMini>)> {
+    use cuteafd_loader::families::inkling2::{bms_admission::CandidateAdmission,bms_plan};
+    let bms_layout=bms_revision.map(|_|bms_plan::guard(options.kv_format,options.decode_graphs,
+        options.drafter.is_some()||options.dflash.is_some(),options.vision.vision)).transpose()?;
+    if let Some(layout)=bms_layout {
+        ensure!(!options.prewarm_graphs,"private Mini BMS excludes graph prewarm");
+        validate(&Options{kv_format:bms_plan::base_format(layout)?,..options},cfg)?;
+    } else {validate(&options,cfg)?;}
     cfg.release_geometry()?;
     let encoding = ModelEncoding::Inkling(Arc::new(InklingEncoding::from_snapshot(&checkpoint.snapshot)?));
     let eos = encoding.eos_token_ids();
@@ -96,6 +128,13 @@ pub(crate) fn prepare<'a>(
         None => cuteafd_loader::read_expert_catalog(&checkpoint.snapshot)?,
     };
     let manifest = Arc::new(serde_json::from_slice(&std::fs::read(options.manifest)?)?);
+    let bms_prototype=bms_layout.map(|layout|CandidateAdmission::mini(cfg,layout,options.swa_format,
+        bms_plan::shape(options.sequences,if options.context_tokens==0 {cfg.text.max_position as u64} else {options.context_tokens},
+            options.decode_rows,options.prefill,0,1)?)).transpose()?;
+    if let Some(prototype)=&bms_prototype {
+        bms_plan::validate_manifest(prototype,Some(&manifest),bms_revision.expect("BMS revision"))?;
+        prototype.ranks[0].require_linked_programs(programs)?;
+    }
     let selected_weights = SelectedWeights::new(checkpoint, cfg, options.drafter.is_some())?;
     let recurrent = selected_weights.drafter.as_ref().zip(options.drafter).map(|((cfg, _, _), format)|
         (format, cfg.transformer.kv_heads));
@@ -105,7 +144,15 @@ pub(crate) fn prepare<'a>(
     let devices = [options.device];
     let runtime = RuntimeInventory::measure(library, &devices, InventoryPhase::PreWeight, |_| {
         programs.program("inkling2_padded_transpose_bf16_r16_c1024_p64", &["source", "output"])?;
-        kernels = Some(MiniKernels::bind_formats(programs, options.kv_format, options.swa_format, options.decode_rows as usize)?);
+        if let Some(prototype)=&bms_prototype {
+            let rank=&prototype.ranks[0];
+            kernels=Some(MiniKernels::bind_bms_candidate(programs,rank)?);
+            let names=cuteafd_loader::families::inkling2::bms_target_names(true,1,options.decode_rows as usize,rank.layout)?;
+            let (loaded,_)=programs.load_matching(|name|names.iter().any(|n|n==name))?;
+            ensure!(loaded==names.len(),"Mini private BMS selected code not fully loaded before sample");
+        } else {
+            kernels = Some(MiniKernels::bind_formats(programs, options.kv_format, options.swa_format, options.decode_rows as usize)?);
+        }
         if options.drafter.is_some() || options.dflash.is_some() {
             programs.load_matching(|name| {
                 cuteafd_loader::families::inkling2::selected_draft_program(name, recurrent)
@@ -166,29 +213,36 @@ pub(crate) fn prepare<'a>(
         expert_usage: options.expert_usage,
         resident_weight_limit: options.resident_weights,
     };
-    let inputs = gather_with_weights(&request, selected_weights)?;
-    let admitted = inputs.admit(shared::request(
-        inputs.context,
-        options.pool_tokens,
-        inputs.routed.len(),
-        options.prefill,
-        cuteafd_loader::placement::planner::Operation::Serving,
-        inputs.resident_weight_limit,
-    ))?;
+    let (inputs,admitted,private)=if let Some(revision)=bms_revision {
+        let candidate=cuteafd_loader::families::inkling2_mini::admission::gather_bms_with_weights(&request,selected_weights,revision)?;
+        let req=shared::request(candidate.inputs().context,options.pool_tokens,candidate.inputs().routed.len(),
+            options.prefill,cuteafd_loader::placement::planner::Operation::Serving,candidate.inputs().resident_weight_limit);
+        let solved=candidate.admit(req)?;
+        let location=cuteafd_loader::placement::planner::Location::coordinator(0);
+        let occupied=sample.total_bytes.checked_sub(sample.free_bytes).context("invalid Mini preweight sample")?;
+        let named=solved.solved().facts.allowances.iter().filter(|a|a.location==location
+            && cuteafd_loader::placement::sampled_baseline::is_source(&a.source)).collect::<Vec<_>>();
+        let budget=solved.solved().budgets.iter().find(|b|b.locations.contains(&location)).context("Mini BMS coordinator budget absent")?;
+        ensure!(solved.inputs().code==0 && matches!(budget.baseline,cuteafd_loader::placement::planner::Baseline::Forecast {occupied:0,..})
+            && (occupied==0 && named.is_empty() || named.len()==1 && named[0].bytes==occupied),
+            "Mini BMS preloaded code not charged exactly once");
+        (solved.inputs().clone(),solved.admitted().clone(),Some(solved))
+    } else {
+        let inputs = gather_with_weights(&request, selected_weights)?;
+        let admitted = inputs.admit(shared::request(
+            inputs.context,options.pool_tokens,inputs.routed.len(),options.prefill,
+            cuteafd_loader::placement::planner::Operation::Serving,inputs.resident_weight_limit,
+        ))?;
+        (inputs,admitted,None)
+    };
     let sampled_free = [sample.free_bytes];
     runtime.record("inkling2_mini", &sampled_free);
-    cuteafd_bench::context::ResolvedSettings::placement(&admitted.placement).publish();
-    cuteafd_bench::context::set_resolved("max-context-tokens", &admitted.solved.served_context().to_string());
-    cuteafd_bench::context::set_resolved("decode-rows", &options.decode_rows.to_string());
-    Ok(Prepared {
-        kernels,
-        encoding,
-        eos,
-        inputs,
-        admitted,
-        runtime,
-        module_pins,
-    })
+    if private.is_none() {
+        cuteafd_bench::context::ResolvedSettings::placement(&admitted.placement).publish();
+        cuteafd_bench::context::set_resolved("max-context-tokens", &admitted.solved.served_context().to_string());
+        cuteafd_bench::context::set_resolved("decode-rows", &options.decode_rows.to_string());
+    }
+    Ok((Prepared {kernels,encoding,eos,inputs,admitted,runtime,module_pins},private))
 }
 
 pub(crate) fn whole<'a>(

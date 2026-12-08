@@ -471,6 +471,13 @@ impl MiniInputs {
 
 impl Recipe for MiniInputs {
     fn prepare(&self, request: &Request) -> Result<Contract, Refusal> {
+        self.prepare_target(request, None)
+    }
+}
+
+impl MiniInputs {
+    pub(crate) fn prepare_target(&self, request: &Request,
+        candidate: Option<&crate::families::inkling2::bms_admission::CandidateAdmission>) -> Result<Contract, Refusal> {
         cuteafd_core::require_p3d_row_serving("inkling2_mini", self.kv_format, Some(self.swa_format)).map_err(invalid)?;
         let t = &self.cfg.text;
         let maximum = self.maximum_pages();
@@ -684,6 +691,9 @@ impl Recipe for MiniInputs {
             ));
         }
 
+        if let Some(candidate) = candidate {
+            candidate.apply_to_components(&mut components, maximum).map_err(refusal)?;
+        }
         fixed_request_tails(&mut components, maximum, &[])?;
         let mut contract = Contract {
             phase_order: PhaseOrder::TARGET_THEN_DRAFT,

@@ -423,6 +423,30 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<InklingInputs, Refused> {
 }
 
 pub fn gather_with_weights(request: &FactsRequest<'_>, weights: SelectedWeights) -> Result<InklingInputs, Refused> {
+    gather_target(request,weights,None)
+}
+
+/// Explicit private candidate path: preprice BMS pages and marks before
+/// pool/slot resolution. Public gather remains typed fail-closed.
+pub fn gather_bms_with_weights(request:&FactsRequest<'_>,weights:SelectedWeights,
+    pinned_revision:&str)->Result<super::bms_plan::PreparedSmall,Refused> {
+    use super::{bms_admission::CandidateAdmission,bms_plan};
+    let reject=|error:anyhow::Error|refused(format!("private Inkling BMS: {error:#}"),"Use exact linked role and supported candidate geometry.");
+    let layout=bms_plan::guard(request.kv_format,request.decode_graphs,request.drafter.is_some(),request.vision).map_err(reject)?;
+    let gpus=request.coordinator.gpus();
+    if !(1..=2).contains(&gpus) || (gpus==2 && request.attention!=crate::placement::AttentionPlacement::Heads) {
+        return Err(refused("private Inkling BMS requires whole or pure head TP2","Select Heads."));
+    }
+    let context=if request.context_tokens==0 {request.cfg.max_position as u64} else {request.context_tokens};
+    let candidate=CandidateAdmission::small(request.cfg,gpus,layout,request.swa_format,
+        bms_plan::shape(request.sequences,context,request.decode_rows,request.prefill,0,1).map_err(reject)?).map_err(reject)?;
+    bms_plan::validate_manifest(&candidate,request.manifest.as_deref(),pinned_revision).map_err(reject)?;
+    let inputs=gather_target(request,weights,Some(&candidate))?;
+    bms_plan::PreparedSmall::new(inputs,layout).map_err(reject)
+}
+
+fn gather_target(request: &FactsRequest<'_>, weights: SelectedWeights,
+    candidate:Option<&super::bms_admission::CandidateAdmission>) -> Result<InklingInputs, Refused> {
     let cfg = request.cfg;
     let gpus = request.coordinator.gpus();
     let ranks = request.spark_ranks;
@@ -446,7 +470,7 @@ pub fn gather_with_weights(request: &FactsRequest<'_>, weights: SelectedWeights)
     let bare_default_plan = matches!(request.coordinator, Coordinator::Planned { .. })
         && request.manifest.is_none()
         && (request.kv_format, request.swa_format) == (super::DEFAULT_KV, super::DEFAULT_SWA_KV);
-    if !bare_default_plan {
+    if candidate.is_none() && !bare_default_plan {
         super::validate_integer_target_records(request.manifest.as_deref(), false, parts, decode_rows as usize,
             request.kv_format, request.swa_format).map_err(|e| refused(e.to_string(), "Install matching Inkling integer KV exports."))?;
     }
@@ -529,10 +553,15 @@ pub fn gather_with_weights(request: &FactsRequest<'_>, weights: SelectedWeights)
         else { shared::PAGE_ROWS };
     // Host prefix pages hold the global layers' K/V; marks hold the rings and
     // conv lags of every layer (byte-identical restores).
-    let page_bytes = pool_memory(cfg, request.kv_format, &modes, page_rows, &vec![0; gpus])
-        .iter().map(|rank| rank.bytes_per_unit).sum::<u64>();
-    let mark = target_marks(cfg, &modes, request.swa_format)
-        .map_err(|error| refused(format!("Inkling 2 sequence state refused: {error}"), "Check the window geometry."))?;
+    let page_bytes = candidate.map(|c|c.host_page_bytes).unwrap_or_else(||
+        pool_memory(cfg, request.kv_format, &modes, page_rows, &vec![0; gpus])
+            .iter().map(|rank|rank.bytes_per_unit).sum());
+    let mark = if let Some(c)=candidate {
+        MarkInventory {physical:c.host_mark_bytes,budget:c.mark_budget_bytes}
+    } else {
+        target_marks(cfg, &modes, request.swa_format)
+            .map_err(|error| refused(format!("Inkling 2 sequence state refused: {error}"), "Check the window geometry."))?
+    };
     let draft_mark = request.drafter.zip(drafter.as_ref()).map(|(selection, (config, _, _))|
         draft_marks(config, selection.kv_cache, gpus, head)).transpose()
         .map_err(|error| refused(format!("drafter mark inventory refused: {error:#}"), "Check bundled MTP config."))?
@@ -567,7 +596,11 @@ pub fn gather_with_weights(request: &FactsRequest<'_>, weights: SelectedWeights)
     }
     let capacities = (0..gpus).map(|gpu| request.coordinator.budget(gpu).logical_bytes).collect::<Vec<_>>();
     let mut pool_facts = crate::placement::PoolFacts::new(Context::resolve(context, (request.context_tokens > 0).then_some(request.context_tokens)), request.pool_tokens, page_rows);
-    pool_facts.memory = pool_memory(cfg, request.kv_format, &modes, page_rows, &capacities);
+    pool_facts.memory = if let Some(c)=candidate {
+        c.ranks.iter().zip(&capacities).map(|(rank,&available_bytes)|{
+            Ok(crate::placement::PoolMemory {available_bytes,bytes_per_unit:u64::try_from(rank.bms.page_bytes()?)?})
+        }).collect::<anyhow::Result<Vec<_>>>().map_err(|error|refused(error.to_string(),"Check BMS rank page geometry."))?
+    } else {pool_memory(cfg,request.kv_format,&modes,page_rows,&capacities)};
     pool_facts.target = request.target_pool_tokens;
     let pool = crate::placement::prepare_pool(pool_facts).map_err(|error|
         refused(format!("invalid KV pool policy: {error}"), "Set KV min <= target <= max."))?;
@@ -583,7 +616,11 @@ pub fn gather_with_weights(request: &FactsRequest<'_>, weights: SelectedWeights)
             usize::try_from(shape.rows)?,usize::try_from(shape.waves)?,decode_rows as usize,selection.sms,selection.kv_cache,request.manifest.as_deref())
             .map(|layout|shared::Drafter{layout})
     }).transpose().map_err(|error|refused(format!("bundled drafter inventory refused: {error:#}"),"Check MTP tensor headers and exports."))?;
-    Ok(InklingInputs { cfg: cfg.clone(), kv_format: request.kv_format, swa_format: request.swa_format, gpus, spark_ranks: ranks,
+    let target_format=match candidate {
+        Some(c)=>super::bms_admission::format_pair(c.ranks[0].layout).map_err(|error|refused(error.to_string(),"Check BMS format."))?.0,
+        None=>request.kv_format,
+    };
+    Ok(InklingInputs { cfg: cfg.clone(), kv_format: target_format, swa_format: request.swa_format, gpus, spark_ranks: ranks,
         context: Context::resolve(context, (request.context_tokens > 0).then_some(request.context_tokens)),
         pool, prefill: shape, decode_rows, sequences: request.sequences, prefix_entries: request.prefix_entries,
         prefix_mark_budget: request.prefix_mark_budget, prefix_mark_slots, targets, target_fp8_scratch, placement, modes,
