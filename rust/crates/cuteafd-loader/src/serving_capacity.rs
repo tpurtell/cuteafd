@@ -482,7 +482,16 @@ mod fixed_record_tests {
         let owners = crate::placement::families::glm5_flash::glmf_bms_owners(&cfg, mla, 8, 64, 3 * 4096).unwrap();
         assert_eq!(owners, [(cuteafd_core::KV_BMS_STAGING_OWNER, 8 * mla * 64 * 512 * 2),
             (cuteafd_core::KV_BMS_SEAL_LIST_OWNER, (8 + 3 * 4096 / 64) * 16),
-            (cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER, 3 * 4096 * 512 * 2)]);
+            (cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER, 3 * 4096 * 512 * 2),
+            // The writers' staging-slot tables: one decode step's 64 rows and the launch rows.
+            (cuteafd_core::KV_BMS_STAGING_SLOTS_OWNER, (64 + 3 * 4096) * 4)]);
+        // The engine allocates from the same charges.
+        let charges = crate::placement::families::glm5_flash::GlmfBmsCharges::new(mla, 8, 64, 3 * 4096).unwrap();
+        assert_eq!(charges.owners().unwrap(), owners);
+        assert_eq!((charges.slot_rows, charges.launch.rows, charges.staging.slots, charges.staging.layers),
+            ([64, 3 * 4096], 3 * 4096, 8, mla as usize));
+        assert_eq!(crate::placement::families::glm5_flash::GlmfBmsCharges::new(mla, 8, 64, 0).unwrap().slot_rows, [64, 64],
+            "no prefill: one decode step's launch rows");
         assert!(crate::placement::families::glm5_flash::glmf_bms_owners(&glmf, mla, 8, 64, 4096).unwrap().is_empty());
         assert!(crate::placement::families::glm5_flash::glmf_bms_owners(&cfg, mla, 8, 128, 4096).is_err(),
             "BMS pages need DECODE_ROWS of at most 64");
