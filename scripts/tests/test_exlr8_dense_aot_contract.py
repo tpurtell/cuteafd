@@ -360,39 +360,69 @@ def test_native_shared_owner_is_family_neutral_and_glm_keeps_its_buffers():
     assert "cuteafd_ffi::exlr8::KernelFamily::Glm,\n                devices.len(), rank" in family
 
 
+def _minimax_bms_constant_modules():
+    """Read BMS constants from the pinned SparkInfer AST without importing cutlass."""
+    shared = ROOT / "third_party/sparkinfer/b12x/attention/_shared"
+
+    def constant(filename, name):
+        tree = ast.parse((shared / filename).read_text())
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id == name:
+                        return ast.literal_eval(node.value)
+        raise AssertionError(f"{name} not found in {filename}")
+
+    gqa_int_cache = types.ModuleType("b12x.attention._shared.gqa_int_cache")
+    gqa_int_cache.GQA_BMS_FORMATS = constant("gqa_int_cache.py", "GQA_BMS_FORMATS")
+    kv_int_quant = types.ModuleType("b12x.attention._shared.kv_int_quant")
+    kv_int_quant.KV_BMS_PAGE_VERSION = constant("kv_int_quant.py", "KV_BMS_PAGE_VERSION")
+    patched = {}
+    for pkg in ("b12x", "b12x.attention", "b12x.attention._shared"):
+        if pkg not in sys.modules:
+            mod = types.ModuleType(pkg)
+            mod.__path__ = []
+            patched[pkg] = mod
+    patched[gqa_int_cache.__name__] = gqa_int_cache
+    patched[kv_int_quant.__name__] = kv_int_quant
+    return patched
+
+
 def test_minimax_msa_fixture_matches_pinned_fork_without_cuda():
     import json
+    import unittest.mock
 
     base = ROOT / "third_party/sparkinfer/b12x/integration/cuteafd"
     expected = []
-    for module, compiler, extent_name, modes, operation in (
-        ("minimax_indexer", "compile_minimax_index_aot", "max_pages",
-         ((64, 16384, "decode"), (4096, 16384, "prefill")), "minimax_index"),
-        ("minimax_attention", "compile_minimax_attention_aot", "max_batch",
-         ((64, 64, "decode"), (4096, 64, "extend")), "minimax_attention"),
-    ):
-        tree = ast.parse((base / (module + ".py")).read_text())
-        nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef)
-                 and node.name in ("_layout", "_validate_live_rows", compiler)]
-        namespace = {
-            "torch": types.SimpleNamespace(**{name: name for name in
-                     ("float8_e4m3fn", "float32", "uint8", "int32", "bfloat16")}),
-            "Operand": lambda name, dtype, shape, role="in", **kwargs:
-                dict(name=name, dtype=dtype, shape=shape, role=role),
-            "Scalar": lambda name, kind="int32", *args: dict(name=name, type=kind),
-            "compile_program": lambda launch, **kwargs: kwargs,
-        }
-        exec(compile(ast.Module(body=nodes, type_ignores=[]), module, "exec"), namespace)
-        def launch(rows, extent, mode, *args):
-            return types.SimpleNamespace(nbytes=namespace["_layout"](rows, extent, mode)[2])
-        namespace.update(_Decode=launch, _Prefill=launch, _Attention=launch)
-        for rows, extent, mode in modes:
-            params = dict(max_rows=rows, mode=mode, **{extent_name: extent})
-            program = namespace[compiler](**params)
-            expected.append(dict(name=program["name"], family="minimax", op=operation,
-                params=params, capacity_rows=rows, geometry=program["geometry"],
-                pointers=list(program["operands"]), scalars=list(program["scalars"]),
-                scratch_bytes_at_capacity={key: fn(rows) for key, fn in program["scratch"].items()}))
+    with unittest.mock.patch.dict(sys.modules, _minimax_bms_constant_modules()):
+        for module, compiler, extent_name, modes, operation in (
+            ("minimax_indexer", "compile_minimax_index_aot", "max_pages",
+             ((64, 16384, "decode"), (4096, 16384, "prefill")), "minimax_index"),
+            ("minimax_attention", "compile_minimax_attention_aot", "max_batch",
+             ((64, 64, "decode"), (4096, 64, "extend")), "minimax_attention"),
+        ):
+            tree = ast.parse((base / (module + ".py")).read_text())
+            nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                     and node.name in ("_layout", "_validate_live_rows", compiler)]
+            namespace = {
+                "torch": types.SimpleNamespace(**{name: name for name in
+                         ("float8_e4m3fn", "float32", "uint8", "int32", "bfloat16")}),
+                "Operand": lambda name, dtype, shape, role="in", **kwargs:
+                    dict(name=name, dtype=dtype, shape=shape, role=role),
+                "Scalar": lambda name, kind="int32", *args: dict(name=name, type=kind),
+                "compile_program": lambda launch, **kwargs: kwargs,
+            }
+            exec(compile(ast.Module(body=nodes, type_ignores=[]), module, "exec"), namespace)
+            def launch(rows, extent, mode, *args):
+                return types.SimpleNamespace(nbytes=namespace["_layout"](rows, extent, mode)[2])
+            namespace.update(_Decode=launch, _Prefill=launch, _Attention=launch)
+            for rows, extent, mode in modes:
+                params = dict(max_rows=rows, mode=mode, **{extent_name: extent})
+                program = namespace[compiler](**params)
+                expected.append(dict(name=program["name"], family="minimax", op=operation,
+                    params=params, capacity_rows=rows, geometry=program["geometry"],
+                    pointers=list(program["operands"]), scalars=list(program["scalars"]),
+                    scratch_bytes_at_capacity={key: fn(rows) for key, fn in program["scratch"].items()}))
     fixture = ROOT / "rust/crates/cuteafd-ffi/tests/fixtures/minimax_msa_programs.json"
     assert json.loads(fixture.read_text()) == {"programs": expected}
 
@@ -613,7 +643,7 @@ def minimax_forward_fixture():
     exec(compile(ast.Module(body=[helper], type_ignores=[]), "forward", "exec"), dispatch)
     import unittest.mock
     expected = []
-    with unittest.mock.patch.dict(sys.modules, modules):
+    with unittest.mock.patch.dict(sys.modules, {**_minimax_bms_constant_modules(), **modules}):
         for suffix, op, params, thunk in dispatch["minimax_forward_programs"](4096)[:4]:
             program = thunk()
             expected.append(dict(name="minimax_" + suffix, family="minimax", op=op,

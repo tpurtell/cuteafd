@@ -4,13 +4,25 @@ from pathlib import Path
 
 import pytest
 
-FORK = Path(__file__).resolve().parents[2] / "third_party/sparkinfer/b12x/integration/cuteafd"
+FORK_B12X = Path(__file__).resolve().parents[2] / "third_party/sparkinfer/b12x"
+FORK = FORK_B12X / "integration/cuteafd"
+
+
+def _fitq_bits():
+    path = FORK_B12X / "gemm/trellis_linear/_fitq.py"
+    tree = ast.parse(path.read_text())
+    assigns = [node for node in tree.body if isinstance(node, ast.Assign)]
+    namespace = {}
+    exec(compile(ast.Module(body=assigns, type_ignores=[]), str(path), "exec"), namespace)
+    return namespace["FITQ_BITS"]
 
 
 def geometry(module):
     tree = ast.parse((FORK / (module + ".py")).read_text())
     nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "geometry"]
     namespace = {"ABI_VERSION": 1, "CTAS_PER_SM": 4}
+    if module == "trellis_linear":
+        namespace["FITQ_BITS"] = _fitq_bits()
     exec(compile(ast.Module(body=nodes, type_ignores=[]), module, "exec"), namespace)
     return namespace["geometry"]
 

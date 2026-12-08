@@ -1066,7 +1066,13 @@ def test_real_glm_stage_runtime_fixture_matches_pinned_manifest_builders(exporte
         return dict(geometry=program.geometry, **namespace["abi"].fget(program))
 
     namespace.update(GLM53=namespace["GLMGeometry"](), compile_program=compile_program)
-    for name in ("GlmRankNormPackKV", "GlmQueryRope", "GlmIndexPost", "BatchedBf16Gemm", "BatchedFp8Gemm"):
+    namespace["GlmRankNormPackKV"] = lambda *, page_rows=64, kv_cache="fp8", **kwargs: types.SimpleNamespace(
+        is_bms=False,
+        kv_cache=kv_cache,
+        record_bytes=namespace["GLM53"].record_bytes,
+        page_stride_bytes=int(page_rows) * namespace["GLM53"].record_bytes,
+    )
+    for name in ("GlmQueryRope", "GlmIndexPost", "BatchedBf16Gemm", "BatchedFp8Gemm"):
         namespace[name] = lambda **kwargs: None
     namespace["_SwiGLUSplit"] = lambda inter: None
     definitions("glm_attention.py", {"_check_rows", "_rank_pack", "_query_rope", "_index_post",

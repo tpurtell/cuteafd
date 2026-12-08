@@ -21,9 +21,10 @@ describe_target(120)
 import torch
 from b12x.integration.cuteafd import _common
 
-def record(launch, *, name, operands, scalars, key, geometry=None, scratch=None, doc="", version=1):
+def record(launch, *, name, operands, scalars, key, geometry=None, scratch=None, doc="", version=1, validate_scalars=None):
     return _common.AotProgram(name=name, compiled=None, operands=tuple(operands), scalars=tuple(scalars),
-                              geometry=dict(geometry or {}), scratch=dict(scratch or {}), doc=doc)
+                              geometry=dict(geometry or {}), scratch=dict(scratch or {}), doc=doc,
+                              validate_scalars=validate_scalars)
 
 import b12x.integration.cuteafd.glm_sparse_mla, b12x.integration.cuteafd.glmf, b12x.integration.cuteafd.glmf_split, b12x.integration.cuteafd.context_split
 real = _common.compile_program
