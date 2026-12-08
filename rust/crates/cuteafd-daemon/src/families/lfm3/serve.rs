@@ -242,7 +242,7 @@ const RETAINED: &str = "lfm3.retained.";
 /// is. The alternating peer exchange receives into `peer.recv.{slot}`; its
 /// slots together are the admitted `peer.recv` owner. Selector, pinned upload
 /// and host owners are outside the engine census.
-fn reconcile_runtime_inventory(planned: &[p::Allocation], receipts: &[p::Receipt]) -> Result<()> {
+pub(super) fn reconcile_runtime_inventory(planned: &[p::Allocation], receipts: &[p::Receipt]) -> Result<()> {
     use std::collections::BTreeMap;
     let mut expected = BTreeMap::new();
     for owner in planned.iter().filter(|owner| {

@@ -15,3 +15,6 @@ pub(crate) mod serve;
 pub(crate) mod storage;
 pub(crate) mod weights;
 pub(crate) mod workspace;
+
+#[cfg(test)]
+mod bms_qualification;
