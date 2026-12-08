@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import argparse
+from dataclasses import asdict
 import hashlib
 import http.server
 import importlib.util
@@ -1920,6 +1922,516 @@ def test_stage_exception_failed_teardown_recorded_and_surfaced_in_report(tmp_pat
     assert "**Stage Exception Teardown:** `FAIL`" in outer_report
     assert "busy device" in outer_report
     assert (out_dir_outer / "SHA256SUMS").is_file()
+
+
+def _extract_set_pairs(cmd: list[str]) -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    i = 0
+    while i < len(cmd):
+        if cmd[i] == "--set":
+            assert i + 1 < len(cmd), f"dangling --set in {cmd}"
+            k, v = cmd[i + 1].split("=", 1)
+            pairs.append((k, v))
+            i += 2
+        else:
+            i += 1
+    return pairs
+
+
+def test_hosts_and_peer_ips_forwarding_and_fail_closed_validation(tmp_path: Path):
+    """R3 I1: --hosts and --peer-ips must forward exact SPARK_* --set flags into run.sh and fail closed on invalid overrides."""
+    mod = load_module()
+    cfg = write_sample_config(tmp_path, spark_count=6)
+    cfg_values = mod.parse_config_file(cfg)
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+
+    # 1. Explicit --hosts + --peer-ips shrinking 6 -> 2 new hosts emits SPARK_COUNT, SPARK_0..1_{HOST,LANE_A}, and clears stale slots 2..5.
+    topo_override = mod.extract_topology(
+        cfg,
+        cfg_values,
+        hosts_override="spark-a,spark-b",
+        peer_ips_override="192.0.2.20,192.0.2.21",
+    )
+    assert topo_override.spark_hosts == ["spark-a", "spark-b"]
+    assert topo_override.spark_lane_a == {"spark-a": "192.0.2.20", "spark-b": "192.0.2.21"}
+    assert topo_override.spark_count == 2
+
+    launch_cmd, _stop_cmd, _env, fb_cleanups = mod._make_launch_and_stop(
+        repo_root=fake_repo,
+        config_path=str(cfg),
+        wip_slot="agy-hosts",
+        topology=topo_override,
+        set_pairs=[("ENGRAM_PLACEMENT", "spark"), ("ENGRAM_WARM", "off")],
+        extra_env={},
+        ready_timeout_s=60.0,
+        explicit_instance_or_hosts=True,
+    )
+    emitted = dict(_extract_set_pairs(launch_cmd))
+    assert emitted["SPARK_COUNT"] == "2"
+    assert emitted["SPARK_0_HOST"] == "spark-a"
+    assert emitted["SPARK_0_LANE_A"] == "192.0.2.20"
+    assert emitted["SPARK_1_HOST"] == "spark-b"
+    assert emitted["SPARK_1_LANE_A"] == "192.0.2.21"
+    for stale_idx in range(2, 6):
+        assert emitted[f"SPARK_{stale_idx}_HOST"] == ""
+        assert emitted[f"SPARK_{stale_idx}_LANE_A"] == ""
+    assert any("cuteafd-spark-expert-spark-a-19441" in c[-1] for c in fb_cleanups)
+    assert any("cuteafd-spark-expert-spark-b-19441" in c[-1] for c in fb_cleanups)
+    assert not any("spark-0" in c[-1] for c in fb_cleanups)
+
+    # 2. Verify live scripts/lib/release-common.sh (`release_load_config`) accepts the exact emitted --set flags
+    #    and resolves the exact overridden hosts, Lane-A IPs, expert peers, and available rank count.
+    merged_cfg = tmp_path / "merged-hosts-override.config"
+    merged_lines = [cfg.read_text(encoding="utf-8").rstrip("\n"), "# run.sh --set"]
+    for key, val in topo_override.spark_override_set_pairs:
+        merged_lines.append(f"{key}={val}")
+    merged_cfg.write_text("\n".join(merged_lines) + "\n", encoding="utf-8")
+    proc = subprocess.run(
+        [
+            "bash",
+            "-c",
+            (
+                'set -euo pipefail; source "$1"; release_load_config "$2" launch; '
+                'printf "%s|%s|%s|%s|%s\\n" "$SPARK_COUNT" "$RELEASE_AVAILABLE_SPARKS" '
+                '"$(release_hosts_csv)" "$(release_lane_a_csv)" "$(release_expert_hosts_csv)"'
+            ),
+            "_",
+            str(ROOT / "scripts/lib/release-common.sh"),
+            str(merged_cfg),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, f"release_load_config rejected forwarded Spark overrides: {proc.stderr}"
+    assert proc.stdout.strip() == (
+        "2|2|spark-a,spark-b|192.0.2.20,192.0.2.21|spark-0=192.0.2.20:19441,spark-1=192.0.2.21:19441"
+    )
+
+    # 3. Reordering/subsetting hosts already in config (with SPARK_HOSTS and LANE_B present) remaps LANE_A/LANE_B and clears SPARK_HOSTS.
+    cfg_with_lane_b = tmp_path / "lane-b.config"
+    cfg_with_lane_b.write_text(
+        "\n".join(
+            [
+                "MODEL_ID=deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                "MODEL_REVISION=1bae0e1088993b9b82de08f59de5be5a34e42170",
+                "RTX_GPUS=2",
+                "COORDINATOR_GPUS=0,1",
+                "SPARK_HOSTS=spark-0,spark-1,spark-2",
+                "SPARK_0_HOST=spark-0",
+                "SPARK_0_LANE_A=192.0.2.1",
+                "SPARK_0_LANE_B=198.51.100.1",
+                "SPARK_1_HOST=spark-1",
+                "SPARK_1_LANE_A=192.0.2.2",
+                "SPARK_1_LANE_B=198.51.100.2",
+                "SPARK_2_HOST=spark-2",
+                "SPARK_2_LANE_A=192.0.2.3",
+                "SPARK_2_LANE_B=198.51.100.3",
+                "ADDR=127.0.0.1:8000",
+                "EXPERT_PORT=19441",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    topo_reorder = mod.extract_topology(
+        cfg_with_lane_b,
+        mod.parse_config_file(cfg_with_lane_b),
+        hosts_override="spark-2,spark-0",
+    )
+    reorder_cmd, _, _, _ = mod._make_launch_and_stop(
+        repo_root=fake_repo,
+        config_path=str(cfg_with_lane_b),
+        wip_slot="agy-reorder",
+        topology=topo_reorder,
+        set_pairs=[],
+        extra_env={},
+        ready_timeout_s=60.0,
+        explicit_instance_or_hosts=True,
+    )
+    reorder_map = dict(_extract_set_pairs(reorder_cmd))
+    assert reorder_map["SPARK_HOSTS"] == ""
+    assert reorder_map["SPARK_COUNT"] == "2"
+    assert reorder_map["SPARK_0_HOST"] == "spark-2"
+    assert reorder_map["SPARK_0_LANE_A"] == "192.0.2.3"
+    assert reorder_map["SPARK_0_LANE_B"] == "198.51.100.3"
+    assert reorder_map["SPARK_1_HOST"] == "spark-0"
+    assert reorder_map["SPARK_1_LANE_A"] == "192.0.2.1"
+    assert reorder_map["SPARK_1_LANE_B"] == "198.51.100.1"
+    assert reorder_map["SPARK_2_HOST"] == ""
+    assert reorder_map["SPARK_2_LANE_A"] == ""
+    assert reorder_map["SPARK_2_LANE_B"] == ""
+
+    # 4. --peer-ips alone (without --hosts) forwards updated SPARK_<n>_LANE_A and clears stale LANE_B.
+    topo_ips_only = mod.extract_topology(
+        cfg_with_lane_b,
+        mod.parse_config_file(cfg_with_lane_b),
+        peer_ips_override="192.0.2.81,192.0.2.82,192.0.2.83",
+    )
+    ips_cmd, _, _, _ = mod._make_launch_and_stop(
+        repo_root=fake_repo,
+        config_path=str(cfg_with_lane_b),
+        wip_slot="agy-ips",
+        topology=topo_ips_only,
+        set_pairs=[],
+        extra_env={},
+        ready_timeout_s=60.0,
+    )
+    ips_map = dict(_extract_set_pairs(ips_cmd))
+    assert ips_map["SPARK_HOSTS"] == ""
+    assert ips_map["SPARK_COUNT"] == "3"
+    assert ips_map["SPARK_0_LANE_A"] == "192.0.2.81"
+    assert ips_map["SPARK_1_LANE_A"] == "192.0.2.82"
+    assert ips_map["SPARK_2_LANE_A"] == "192.0.2.83"
+    assert ips_map["SPARK_0_LANE_B"] == ""
+    assert ips_map["SPARK_1_LANE_B"] == ""
+    assert ips_map["SPARK_2_LANE_B"] == ""
+
+    # 5. build_qual_plan propagates forwarded Spark overrides to G2, G3, G4, and container probes.
+    args = mod.build_parser().parse_args(
+        [
+            "--config",
+            str(cfg),
+            "--wip",
+            "agy-plan-hosts",
+            "--stages",
+            "all",
+            "--hosts",
+            "spark-a,spark-b",
+            "--peer-ips",
+            "192.0.2.20,192.0.2.21",
+            "--spark-image",
+            "cuteafd-spark-expert-dev",
+            "--nonce-seed",
+            "hosts-seed-407",
+            "--output-dir",
+            str(tmp_path / "hosts-out"),
+        ]
+    )
+    plan = mod.build_qual_plan(args, session_id="hosts-sess", env={}, repo_root=fake_repo)
+    assert list(plan.container_probe_commands.keys()) == ["spark-a", "spark-b"]
+    for arm in [*plan.g2_arms, *plan.g3_arms]:
+        arm_sets = dict(_extract_set_pairs(arm.launch_command))
+        assert arm_sets["SPARK_COUNT"] == "2"
+        assert arm_sets["SPARK_0_HOST"] == "spark-a"
+        assert arm_sets["SPARK_0_LANE_A"] == "192.0.2.20"
+        assert arm_sets["SPARK_1_HOST"] == "spark-b"
+        assert arm_sets["SPARK_1_LANE_A"] == "192.0.2.21"
+    # G4 missing-peer checks still enforce SPARK_COUNT=0 while carrying the overridden host slots.
+    g4_missing = [c for c in plan.g4_checks if c.case_id.endswith("_missing_peers")]
+    assert len(g4_missing) == 2
+    for chk in g4_missing:
+        chk_sets = dict(_extract_set_pairs(chk.command))
+        assert chk_sets["SPARK_COUNT"] == "0"
+        assert chk_sets["SPARK_0_HOST"] == "spark-a"
+
+    # 6. Fail-closed rejections for mismatched counts, unmapped hosts, >8 slots, invalid IPs/hosts, duplicates.
+    with pytest.raises(ValueError, match="--peer-ips count"):
+        mod.extract_topology(cfg, cfg_values, hosts_override="spark-a,spark-b", peer_ips_override="192.0.2.20")
+    with pytest.raises(ValueError, match="--peer-ips count"):
+        mod.extract_topology(cfg, cfg_values, peer_ips_override="192.0.2.20,192.0.2.21")
+    with pytest.raises(ValueError, match="without a configured SPARK_<n>_LANE_A"):
+        mod.extract_topology(cfg, cfg_values, hosts_override="spark-unmapped-0,spark-unmapped-1")
+    nine_hosts = ",".join(f"spark-x{i}" for i in range(9))
+    nine_ips = ",".join(f"192.0.2.{i + 1}" for i in range(9))
+    with pytest.raises(ValueError, match="maximum of 8 slots"):
+        mod.extract_topology(cfg, cfg_values, hosts_override=nine_hosts, peer_ips_override=nine_ips)
+    with pytest.raises(ValueError, match="invalid IPv4"):
+        mod.extract_topology(cfg, cfg_values, hosts_override="spark-a,spark-b", peer_ips_override="192.0.2.20,not-an-ip")
+    with pytest.raises(ValueError, match="invalid IPv4"):
+        mod.extract_topology(cfg, cfg_values, hosts_override="spark-a,spark-b", peer_ips_override="192.0.2.20,999.0.2.1")
+    with pytest.raises(ValueError, match="duplicate IPv4"):
+        mod.extract_topology(cfg, cfg_values, hosts_override="spark-a,spark-b", peer_ips_override="192.0.2.20,192.0.2.20")
+    with pytest.raises(ValueError, match="duplicate Spark host"):
+        mod.extract_topology(cfg, cfg_values, hosts_override="spark-a,spark-a", peer_ips_override="192.0.2.20,192.0.2.21")
+    with pytest.raises(ValueError, match="non-empty comma-separated"):
+        mod.extract_topology(cfg, cfg_values, hosts_override="spark-a,")
+    with pytest.raises(ValueError, match="invalid Spark host"):
+        mod.extract_topology(cfg, cfg_values, hosts_override="bad host", peer_ips_override="192.0.2.20")
+
+    # Direct _make_launch_and_stop guard against unmappable slot key or count mismatch.
+    bad_key_topo = mod.ClusterTopology(
+        **{
+            **asdict(topo_override),
+            "spark_override_set_pairs": [("SPARK_8_HOST", "spark-8")],
+        }
+    )
+    with pytest.raises(ValueError, match="unmappable Spark override key"):
+        mod._make_launch_and_stop(
+            repo_root=fake_repo,
+            config_path=str(cfg),
+            wip_slot="agy-bad",
+            topology=bad_key_topo,
+            set_pairs=[],
+            extra_env={},
+            ready_timeout_s=60.0,
+        )
+    bad_count_topo = mod.ClusterTopology(**{**asdict(topo_override), "spark_count": 3})
+    with pytest.raises(ValueError, match="inconsistent Spark override topology"):
+        mod._make_launch_and_stop(
+            repo_root=fake_repo,
+            config_path=str(cfg),
+            wip_slot="agy-bad",
+            topology=bad_count_topo,
+            set_pairs=[],
+            extra_env={},
+            ready_timeout_s=60.0,
+        )
+
+
+def test_rtx_gpus_auto_requires_explicit_coordinator_gpus(tmp_path: Path, capsys):
+    """R3 I2: RTX_GPUS=auto without explicit COORDINATOR_GPUS must fail closed rather than under-locking to [0]."""
+    mod = load_module()
+
+    # Direct parser checks.
+    with pytest.raises(ValueError, match="RTX_GPUS=auto without explicit COORDINATOR_GPUS"):
+        mod.parse_coordinator_gpus("", "auto")
+    with pytest.raises(ValueError, match="RTX_GPUS=auto without explicit COORDINATOR_GPUS"):
+        mod.parse_coordinator_gpus("   ", "")
+    assert mod.parse_coordinator_gpus("0", "auto") == [0]
+    assert mod.parse_coordinator_gpus("0,1", "auto") == [0, 1]
+    assert mod.parse_coordinator_gpus("1,0", "auto") == [1, 0]
+    assert mod.parse_coordinator_gpus("", "1") == [0]
+    assert mod.parse_coordinator_gpus("", "2") == [0, 1]
+    with pytest.raises(ValueError, match="invalid RTX_GPUS"):
+        mod.parse_coordinator_gpus("", "0")
+    with pytest.raises(ValueError, match="invalid RTX_GPUS"):
+        mod.parse_coordinator_gpus("", "bogus")
+    with pytest.raises(ValueError, match="duplicate GPU ordinal"):
+        mod.parse_coordinator_gpus("0,0", "auto")
+    with pytest.raises(ValueError, match="RTX_GPUS=2"):
+        mod.parse_coordinator_gpus("0", "2")
+
+    # Config with RTX_GPUS=auto and empty COORDINATOR_GPUS fails closed in extract_topology, build_qual_plan, and main().
+    auto_cfg = tmp_path / "auto-no-coord.config"
+    auto_cfg.write_text(
+        "\n".join(
+            [
+                "MODEL_ID=deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                "MODEL_REVISION=1bae0e1088993b9b82de08f59de5be5a34e42170",
+                "RTX_GPUS=auto",
+                "COORDINATOR_GPUS=",
+                "SPARK_COUNT=2",
+                "SPARK_0_HOST=spark-0",
+                "SPARK_0_LANE_A=192.0.2.1",
+                "SPARK_1_HOST=spark-1",
+                "SPARK_1_LANE_A=192.0.2.2",
+                "ADDR=127.0.0.1:8000",
+                "EXPERT_PORT=19441",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="COORDINATOR_GPUS"):
+        mod.extract_topology(auto_cfg, mod.parse_config_file(auto_cfg))
+
+    rc = mod.main(
+        [
+            "--config",
+            str(auto_cfg),
+            "--wip",
+            "agy-auto-fail",
+            "--nonce-seed",
+            "auto-seed",
+            "--output-dir",
+            str(tmp_path / "auto-out"),
+            "--dry-run",
+        ]
+    )
+    assert rc == 2
+    assert "RTX_GPUS=auto" in capsys.readouterr().err
+
+    # Config with RTX_GPUS=auto AND explicit COORDINATOR_GPUS=0,1 succeeds and derives locks covering both GPUs.
+    auto_explicit_cfg = tmp_path / "auto-explicit-coord.config"
+    auto_explicit_cfg.write_text(
+        auto_cfg.read_text(encoding="utf-8").replace("COORDINATOR_GPUS=", "COORDINATOR_GPUS=0,1"),
+        encoding="utf-8",
+    )
+    args_ok = mod.build_parser().parse_args(
+        [
+            "--config",
+            str(auto_explicit_cfg),
+            "--wip",
+            "agy-auto-ok",
+            "--stages",
+            "g2-engram",
+            "--nonce-seed",
+            "auto-seed-ok",
+            "--output-dir",
+            str(tmp_path / "auto-ok-out"),
+        ]
+    )
+    plan_ok = mod.build_qual_plan(args_ok, session_id="auto-ok-sess", env={})
+    assert plan_ok.topology.rtx_gpus == "auto"
+    assert plan_ok.topology.coordinator_gpus == [0, 1]
+    assert plan_ok.required_locks == ["sparks", "gpu0", "gpu1"]
+
+    # Also verify single-GPU explicit COORDINATOR_GPUS=0 under RTX_GPUS=auto locks only gpu0 + sparks.
+    auto_single_cfg = tmp_path / "auto-single-coord.config"
+    auto_single_cfg.write_text(
+        auto_cfg.read_text(encoding="utf-8").replace("COORDINATOR_GPUS=", "COORDINATOR_GPUS=0"),
+        encoding="utf-8",
+    )
+    topo_single = mod.extract_topology(auto_single_cfg, mod.parse_config_file(auto_single_cfg))
+    assert topo_single.coordinator_gpus == [0]
+    assert mod.compute_required_locks(topo_single) == ["sparks", "gpu0"]
+
+    # Confirm no shipped example config relies on implicit RTX_GPUS=auto without explicit numeric RTX_GPUS.
+    for ex_cfg in sorted((ROOT / "examples/configs").glob("*.config")):
+        vals = mod.parse_config_file(ex_cfg)
+        assert vals.get("RTX_GPUS") not in (None, "", "auto"), f"{ex_cfg.name} sets implicit RTX_GPUS=auto"
+
+
+def test_lease_command_preserves_every_non_dry_run_parser_option(tmp_path: Path):
+    """R3 I3: Automated parser-completeness round-trip test verifying lease_command preserves every non-dry-run option."""
+    mod = load_module()
+    parser = mod.build_parser()
+    cfg = write_sample_config(tmp_path, spark_count=6)
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+
+    # Map EVERY non-excluded parser option (except mutually exclusive --dry-run-fail-closed, tested in pass 2)
+    # to a non-default CLI representation. Any newly added parser option missing from this table fails the test.
+    non_default_flags: dict[str, list[str]] = {
+        "config": ["--config", str(cfg)],
+        "wip": ["--wip", "agy-roundtrip-407"],
+        "stages": ["--stages", "g2-engram,g3-hostcache,g4-hygiene"],
+        "engram_fill": ["--engram-fill", "both"],
+        "rdma_hf_home": ["--rdma-hf-home", str(tmp_path / "hf-mirror")],
+        "nonce_seed": ["--nonce-seed", "roundtrip-seed-407"],
+        "repeats": ["--repeats", "3"],
+        "no_interleave": ["--no-interleave"],
+        "max_tokens": ["--max-tokens", "96"],
+        "g2_prompts": ["--g2-prompts", "6"],
+        "host_cache_bytes": ["--host-cache-bytes", "8GiB"],
+        "g3_prefix_chars": ["--g3-prefix-chars", "16384"],
+        "g3_eviction_fillers": ["--g3-eviction-fillers", "6"],
+        "g3_pool_tokens": ["--g3-pool-tokens", "65536"],
+        "g3_prefix_entries": ["--g3-prefix-entries", "12"],
+        "base_url": ["--base-url", "http://127.0.0.1:9100"],
+        "memory_endpoint": ["--memory-endpoint", "/v1/custom-memory"],
+        "api_key_file": ["--api-key-file", str(tmp_path / "api.key")],
+        "console_secret_file": ["--console-secret-file", str(tmp_path / "console.secret")],
+        "model_id": ["--model-id", "org/custom-v41-model"],
+        "model_revision": ["--model-revision", "a" * 40],
+        "instance": ["--instance", "qual-rt-407"],
+        "hosts": ["--hosts", "spark-a,spark-b"],
+        "peer_ips": ["--peer-ips", "192.0.2.10,192.0.2.11"],
+        "locks": ["--locks", "sparks,gpu0,gpu1"],
+        "rdma_device": ["--rdma-device", "mlx5_1"],
+        "rdma_port": ["--rdma-port", "2"],
+        "gid_index": ["--gid-index", "3"],
+        "spark_rdma_device": ["--spark-rdma-device", "rocep1s0f1"],
+        "spark_rdma_port": ["--spark-rdma-port", "2"],
+        "spark_gid_index": ["--spark-gid-index", "4"],
+        "verbs_host_device_map": ["--verbs-host-device-map", "192.0.2.10=rocep1s0f1,192.0.2.11=rocep1s0f1"],
+        "spark_image": ["--spark-image", "cuteafd-spark-expert-dev"],
+        "ready_timeout_s": ["--ready-timeout-s", "450.5"],
+        "request_timeout_s": ["--request-timeout-s", "120.5"],
+        "max_throttle_fraction": ["--max-throttle-fraction", "0.05"],
+        "strict_zero_power_cap": ["--strict-zero-power-cap"],
+        "max_host_load_ratio": ["--max-host-load-ratio", "0.75"],
+        "memory_leak_tolerance_bytes": ["--memory-leak-tolerance-bytes", "4096"],
+        "live_fail_closed": ["--live-fail-closed"],
+        "output_dir": ["--output-dir", str(tmp_path / "rt-out")],
+    }
+    mutually_exclusive_alt = {"dry_run_fail_closed"}
+
+    all_parser_dests = {
+        action.dest
+        for action in parser._actions
+        if not isinstance(action, argparse._HelpAction)
+    }
+    expected_covered = all_parser_dests - set(mod.LEASE_COMMAND_EXCLUDED_DESTS) - mutually_exclusive_alt
+    assert set(non_default_flags) == expected_covered, (
+        "parser actions drifted from lease_command completeness test: "
+        f"missing={sorted(expected_covered - set(non_default_flags))}, "
+        f"extra={sorted(set(non_default_flags) - expected_covered)}"
+    )
+
+    # Pass 1: all non-default options + excluded flags (--dry-run, --allow-unleased) which MUST be stripped.
+    full_argv: list[str] = []
+    for tokens in non_default_flags.values():
+        full_argv.extend(tokens)
+    full_argv.extend(["--dry-run", "--allow-unleased"])
+    args = parser.parse_args(full_argv)
+
+    # Confirm every tested option is genuinely non-default before round-trip.
+    for action in parser._actions:
+        if isinstance(action, argparse._HelpAction) or action.dest not in non_default_flags:
+            continue
+        assert getattr(args, action.dest) != action.default, (
+            f"test value for --{action.dest} equals default {action.default!r}; use a non-default value"
+        )
+
+    plan = mod.build_qual_plan(args, session_id="rt-sess-1", env={}, repo_root=fake_repo)
+    assert plan.lease_command[:7] == [
+        "peerswarm",
+        "resource",
+        "exec",
+        "--locks",
+        "sparks,gpu0,gpu1",
+        "--max-run",
+        "3600",
+    ]
+    sep_idx = plan.lease_command.index("--")
+    self_cmd = plan.lease_command[sep_idx + 1 :]
+    assert self_cmd[:2] == ["python3", "scripts/bench/remote-arena-qual.py"]
+    assert "--dry-run" not in self_cmd
+    assert "--allow-unleased" not in self_cmd
+
+    reparsed = parser.parse_args(self_cmd[2:])
+    assert reparsed.dry_run is False
+    assert reparsed.allow_unleased is False
+    for dest in expected_covered:
+        orig_val = getattr(args, dest)
+        rt_val = getattr(reparsed, dest)
+        if dest == "config":
+            assert Path(rt_val) == Path(orig_val).resolve()
+        else:
+            assert rt_val == orig_val, f"option {dest!r} did not round-trip: {rt_val!r} != {orig_val!r}"
+
+    plan_rt = mod.build_qual_plan(reparsed, session_id="rt-sess-1", env={}, repo_root=fake_repo)
+    assert asdict(plan_rt) == asdict(plan)
+
+    # Pass 2: verify --dry-run-fail-closed, falsy non-default values (0 / 0.0 / ""), and env-sourced nonce_seed round-trip.
+    pass2_args = parser.parse_args(
+        [
+            "--config",
+            str(cfg),
+            "--wip",
+            "agy-rt-pass2",
+            "--dry-run-fail-closed",
+            "--gid-index",
+            "0",
+            "--spark-gid-index",
+            "0",
+            "--max-throttle-fraction",
+            "0.0",
+            "--instance",
+            "",
+            "--output-dir",
+            str(tmp_path / "rt-out-2"),
+            "--dry-run",
+        ]
+    )
+    plan2 = mod.build_qual_plan(
+        pass2_args,
+        session_id="rt-sess-2",
+        env={"CUTEAFD_BENCH_NONCE_SEED": "env-seed-407"},
+        repo_root=fake_repo,
+    )
+    self_cmd2 = plan2.lease_command[plan2.lease_command.index("--") + 1 :]
+    reparsed2 = parser.parse_args(self_cmd2[2:])
+    assert reparsed2.dry_run_fail_closed is True
+    assert reparsed2.live_fail_closed is False
+    assert reparsed2.gid_index == 0
+    assert reparsed2.spark_gid_index == 0
+    assert reparsed2.max_throttle_fraction == 0.0
+    assert reparsed2.instance == ""
+    assert reparsed2.nonce_seed == "env-seed-407"
+    assert reparsed2.dry_run is False
 
 
 def test_harness_has_no_private_hostnames_or_legacy_cache_paths():

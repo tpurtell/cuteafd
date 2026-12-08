@@ -28,6 +28,7 @@ from dataclasses import asdict, dataclass, field
 import datetime
 import hashlib
 import http.client
+import ipaddress
 import json
 import math
 import os
@@ -66,6 +67,13 @@ LOCKED_RDMA_DEFAULTS: dict[str, Any] = {
 BYTE_SIZE_RE = re.compile(r"^[0-9]+(?:\.[0-9]{1,6})?(?:B|MB|GB|MiB|GiB)?$")
 WIP_SLOT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 INSTANCE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+MAX_SPARK_SLOTS = 8  # run.sh / release_known_key accepts SPARK_[0-7]_{HOST,LANE_A,LANE_B}
+SPARK_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+SPARK_OVERRIDE_KEY_RE = re.compile(r"^(?:SPARK_COUNT|SPARK_HOSTS|SPARK_[0-7]_(?:HOST|LANE_A|LANE_B))$")
+LEASE_COMMAND_EXCLUDED_DESTS: frozenset[str] = frozenset({"dry_run", "allow_unleased"})
+LEASE_COMMAND_ALWAYS_EMIT_DESTS: frozenset[str] = frozenset(
+    {"config", "wip", "stages", "engram_fill", "nonce_seed", "repeats", "output_dir"}
+)
 
 SSH_COMMON_OPTS: tuple[str, ...] = (
     "ssh",
@@ -226,6 +234,7 @@ class ClusterTopology:
     spark_count: int
     api_key_file: str | None
     host_cache_bytes: str
+    spark_override_set_pairs: list[tuple[str, str]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -346,8 +355,29 @@ def normalize_base_url(addr: str) -> str:
     return f"http://{host}:{port}"
 
 
+def _validate_ipv4(value: str, *, context: str) -> str:
+    """Validates a strict dotted-quad IPv4 address matching run.sh's SPARK_<n>_LANE_A check."""
+    cleaned = value.strip()
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+", cleaned):
+        raise ValueError(f"invalid IPv4 address {value!r} for {context}")
+    try:
+        ipaddress.IPv4Address(cleaned)
+    except ValueError as exc:
+        raise ValueError(f"invalid IPv4 address {value!r} for {context}: {exc}") from exc
+    return cleaned
+
+
 def parse_coordinator_gpus(coord_gpus_raw: str, rtx_gpus_raw: str) -> list[int]:
-    """Resolves coordinator CUDA device ordinals from COORDINATOR_GPUS / RTX_GPUS."""
+    """Resolves coordinator CUDA device ordinals from COORDINATOR_GPUS / RTX_GPUS.
+
+    Fails closed when RTX_GPUS=auto (or unset) and COORDINATOR_GPUS is unset so hardware
+    locking can never silently under-lock a dual-GPU coordinator to [0].
+    """
+    rtx = rtx_gpus_raw.strip()
+    if rtx not in ("", "auto") and not (rtx.isdigit() and int(rtx) > 0):
+        raise ValueError(
+            f"invalid RTX_GPUS={rtx_gpus_raw!r}; expected 'auto' or a positive integer GPU count"
+        )
     cleaned = coord_gpus_raw.strip()
     if cleaned:
         out: list[int] = []
@@ -356,13 +386,22 @@ def parse_coordinator_gpus(coord_gpus_raw: str, rtx_gpus_raw: str) -> list[int]:
             if not tok.isdigit():
                 raise ValueError(f"invalid GPU ordinal {tok!r} in COORDINATOR_GPUS={coord_gpus_raw!r}")
             idx = int(tok)
-            if idx not in out:
-                out.append(idx)
+            if idx in out:
+                raise ValueError(f"duplicate GPU ordinal {idx} in COORDINATOR_GPUS={coord_gpus_raw!r}")
+            out.append(idx)
+        if rtx.isdigit() and len(out) != int(rtx):
+            raise ValueError(
+                f"COORDINATOR_GPUS={coord_gpus_raw!r} names {len(out)} GPU(s), "
+                f"but RTX_GPUS={rtx} requires {rtx}"
+            )
         return out
-    rtx = rtx_gpus_raw.strip()
-    if rtx.isdigit() and int(rtx) > 0:
-        return list(range(int(rtx)))
-    return [0]
+    if rtx in ("", "auto"):
+        raise ValueError(
+            "RTX_GPUS=auto without explicit COORDINATOR_GPUS is ambiguous for hardware locking "
+            "(run.sh may select 1 or 2 GPUs); set COORDINATOR_GPUS explicitly (e.g. 0 or 0,1) "
+            "or set numeric RTX_GPUS (1 or 2)"
+        )
+    return list(range(int(rtx)))
 
 
 def extract_topology(
@@ -397,21 +436,57 @@ def extract_topology(
 
     indexed_hosts: list[tuple[int, str]] = []
     lane_map: dict[str, str] = {}
+    lane_b_map: dict[str, str] = {}
+    configured_host_slots: set[int] = set()
+    configured_lane_a_slots: set[int] = set()
+    configured_lane_b_slots: set[int] = set()
     for key, value in config.items():
-        m = re.fullmatch(r"SPARK_(\d+)_HOST", key)
-        if m and value.strip():
-            idx = int(m.group(1))
-            host = value.strip()
-            indexed_hosts.append((idx, host))
+        val = value.strip()
+        if not val:
+            continue
+        m_host = re.fullmatch(r"SPARK_(\d+)_HOST", key)
+        if m_host:
+            idx = int(m_host.group(1))
+            configured_host_slots.add(idx)
+            indexed_hosts.append((idx, val))
             lane_ip = config.get(f"SPARK_{idx}_LANE_A", "").strip()
             if lane_ip:
-                lane_map[host] = lane_ip
+                lane_map[val] = lane_ip
+            lane_b_ip = config.get(f"SPARK_{idx}_LANE_B", "").strip()
+            if lane_b_ip:
+                lane_b_map[val] = lane_b_ip
+            continue
+        m_lane_a = re.fullmatch(r"SPARK_(\d+)_LANE_A", key)
+        if m_lane_a:
+            configured_lane_a_slots.add(int(m_lane_a.group(1)))
+            continue
+        m_lane_b = re.fullmatch(r"SPARK_(\d+)_LANE_B", key)
+        if m_lane_b:
+            configured_lane_b_slots.add(int(m_lane_b.group(1)))
     indexed_hosts.sort(key=lambda item: item[0])
 
+    config_spark_hosts_raw = config.get("SPARK_HOSTS", "").strip()
     if hosts_override is not None:
-        spark_hosts = [h.strip() for h in hosts_override.split(",") if h.strip()]
-        if len(set(spark_hosts)) != len(spark_hosts):
-            raise ValueError(f"duplicate Spark host in --hosts: {spark_hosts}")
+        raw_hosts = [h.strip() for h in hosts_override.split(",")]
+        if not hosts_override.strip() or any(not h for h in raw_hosts):
+            raise ValueError(
+                f"--hosts must be a non-empty comma-separated Spark host list, got {hosts_override!r}"
+            )
+        for host in raw_hosts:
+            if not SPARK_HOST_RE.fullmatch(host):
+                raise ValueError(
+                    f"invalid Spark host {host!r} in --hosts; expected [A-Za-z0-9][A-Za-z0-9_.-]*"
+                )
+        if len(set(raw_hosts)) != len(raw_hosts):
+            raise ValueError(f"duplicate Spark host in --hosts: {raw_hosts}")
+        if len(raw_hosts) > MAX_SPARK_SLOTS:
+            raise ValueError(
+                f"--hosts specifies {len(raw_hosts)} Spark hosts, exceeding run.sh's "
+                f"maximum of {MAX_SPARK_SLOTS} slots (SPARK_0..SPARK_{MAX_SPARK_SLOTS - 1})"
+            )
+        spark_hosts = raw_hosts
+    elif config_spark_hosts_raw:
+        spark_hosts = [h.strip() for h in config_spark_hosts_raw.split(",") if h.strip()]
     else:
         spark_hosts = [h for _, h in indexed_hosts]
         spark_count_raw = config.get("SPARK_COUNT", "").strip()
@@ -423,12 +498,68 @@ def extract_topology(
                 spark_hosts = spark_hosts[:requested]
 
     if peer_ips_override is not None:
-        ips = [ip.strip() for ip in peer_ips_override.split(",") if ip.strip()]
-        if len(ips) != len(spark_hosts):
+        raw_ips = [ip.strip() for ip in peer_ips_override.split(",")]
+        if not peer_ips_override.strip() or any(not ip for ip in raw_ips):
             raise ValueError(
-                f"--peer-ips count ({len(ips)}) must match Spark host count ({len(spark_hosts)})"
+                f"--peer-ips must be a non-empty comma-separated IPv4 list, got {peer_ips_override!r}"
             )
-        lane_map = dict(zip(spark_hosts, ips))
+        validated_ips = [_validate_ipv4(ip, context="--peer-ips") for ip in raw_ips]
+        if len(set(validated_ips)) != len(validated_ips):
+            raise ValueError(f"duplicate IPv4 address in --peer-ips: {validated_ips}")
+        if len(validated_ips) > MAX_SPARK_SLOTS:
+            raise ValueError(
+                f"--peer-ips specifies {len(validated_ips)} addresses, exceeding run.sh's "
+                f"maximum of {MAX_SPARK_SLOTS} slots (SPARK_0..SPARK_{MAX_SPARK_SLOTS - 1})"
+            )
+        if len(validated_ips) != len(spark_hosts):
+            raise ValueError(
+                f"--peer-ips count ({len(validated_ips)}) must match Spark host count ({len(spark_hosts)})"
+            )
+        lane_map = dict(zip(spark_hosts, validated_ips))
+
+    spark_override_set_pairs: list[tuple[str, str]] = []
+    if hosts_override is not None or peer_ips_override is not None:
+        if len(spark_hosts) > MAX_SPARK_SLOTS:
+            raise ValueError(
+                f"Spark override requires {len(spark_hosts)} slots, exceeding run.sh's "
+                f"maximum of {MAX_SPARK_SLOTS} slots (SPARK_0..SPARK_{MAX_SPARK_SLOTS - 1})"
+            )
+        missing_ips = [h for h in spark_hosts if not lane_map.get(h)]
+        if missing_ips:
+            raise ValueError(
+                f"--hosts includes Spark host(s) {missing_ips} without a configured SPARK_<n>_LANE_A "
+                "IPv4 address; pass --peer-ips with one IPv4 address per Spark host"
+            )
+        for host in spark_hosts:
+            lane_map[host] = _validate_ipv4(lane_map[host], context=f"SPARK Lane-A IP for host {host!r}")
+
+        if config_spark_hosts_raw:
+            spark_override_set_pairs.append(("SPARK_HOSTS", ""))
+        spark_override_set_pairs.append(("SPARK_COUNT", str(len(spark_hosts))))
+        for idx, host in enumerate(spark_hosts):
+            spark_override_set_pairs.append((f"SPARK_{idx}_HOST", host))
+            spark_override_set_pairs.append((f"SPARK_{idx}_LANE_A", lane_map[host]))
+        stale_slots = sorted(
+            idx
+            for idx in (configured_host_slots | configured_lane_a_slots)
+            if len(spark_hosts) <= idx < MAX_SPARK_SLOTS
+        )
+        for idx in stale_slots:
+            if idx in configured_host_slots:
+                spark_override_set_pairs.append((f"SPARK_{idx}_HOST", ""))
+            if idx in configured_lane_a_slots:
+                spark_override_set_pairs.append((f"SPARK_{idx}_LANE_A", ""))
+        if configured_lane_b_slots:
+            if peer_ips_override is None and all(h in lane_b_map for h in spark_hosts):
+                for idx, host in enumerate(spark_hosts):
+                    spark_override_set_pairs.append((f"SPARK_{idx}_LANE_B", lane_b_map[host]))
+                for idx in sorted(configured_lane_b_slots):
+                    if len(spark_hosts) <= idx < MAX_SPARK_SLOTS:
+                        spark_override_set_pairs.append((f"SPARK_{idx}_LANE_B", ""))
+            else:
+                for idx in sorted(configured_lane_b_slots):
+                    if 0 <= idx < MAX_SPARK_SLOTS:
+                        spark_override_set_pairs.append((f"SPARK_{idx}_LANE_B", ""))
 
     api_key_file = (config.get("API_KEY_FILE") or "").strip() or None
     host_cache_bytes = (config.get("HOST_CACHE_BYTES") or "auto").strip()
@@ -448,6 +579,7 @@ def extract_topology(
         spark_count=len(spark_hosts),
         api_key_file=api_key_file,
         host_cache_bytes=host_cache_bytes,
+        spark_override_set_pairs=spark_override_set_pairs,
     )
 
 
@@ -768,6 +900,16 @@ def _make_launch_and_stop(
         launch_cmd += ["--set", f"MODEL_REVISION={topology.model_revision}"]
     if topology.instance:
         launch_cmd += ["--set", f"INSTANCE={topology.instance}"]
+    if topology.spark_override_set_pairs:
+        if len(topology.spark_hosts) != topology.spark_count or topology.spark_count > MAX_SPARK_SLOTS:
+            raise ValueError(
+                f"inconsistent Spark override topology: spark_count={topology.spark_count}, "
+                f"len(spark_hosts)={len(topology.spark_hosts)}, max_slots={MAX_SPARK_SLOTS}"
+            )
+        for key, val in topology.spark_override_set_pairs:
+            if not SPARK_OVERRIDE_KEY_RE.fullmatch(key):
+                raise ValueError(f"unmappable Spark override key {key!r} for run.sh --set")
+            launch_cmd += ["--set", f"{key}={val}"]
     for key, val in set_pairs:
         launch_cmd += ["--set", f"{key}={val}"]
 
@@ -790,6 +932,64 @@ def _make_launch_and_stop(
         **extra_env,
     }
     return launch_cmd, stop_cmd, env, fallback_cleanups
+
+
+def _append_option_value(argv: list[str], flag: str, value: Any) -> None:
+    text = str(value)
+    if text.startswith("-"):
+        argv.append(f"{flag}={text}")
+    else:
+        argv.extend([flag, text])
+
+
+def build_lease_self_argv(
+    args: argparse.Namespace,
+    *,
+    config_path: Path,
+    stages: Sequence[str],
+    nonce_seed: str,
+) -> list[str]:
+    """Rebuilds the complete self-invocation argv for `lease_command` from every non-excluded parser option."""
+    parser = build_parser()
+    canonical_values: dict[str, Any] = {
+        "config": str(config_path),
+        "stages": ",".join(stages),
+        "nonce_seed": nonce_seed,
+    }
+    argv: list[str] = ["python3", "scripts/bench/remote-arena-qual.py"]
+    for action in parser._actions:
+        if isinstance(action, argparse._HelpAction) or action.dest in LEASE_COMMAND_EXCLUDED_DESTS:
+            continue
+        if not action.option_strings:
+            raise TypeError(f"unsupported positional parser action in lease_command builder: {action.dest!r}")
+        flag = action.option_strings[0]
+        val = (
+            canonical_values[action.dest]
+            if action.dest in canonical_values
+            else getattr(args, action.dest, action.default)
+        )
+        if isinstance(action, argparse._StoreTrueAction):
+            if val:
+                argv.append(flag)
+        elif isinstance(action, argparse._StoreFalseAction):
+            if not val:
+                argv.append(flag)
+        elif isinstance(action, argparse._AppendAction):
+            if val:
+                for item in val:
+                    _append_option_value(argv, flag, item)
+        elif isinstance(action, argparse._StoreAction):
+            if action.dest in LEASE_COMMAND_ALWAYS_EMIT_DESTS or action.required:
+                if val is not None:
+                    _append_option_value(argv, flag, val)
+            elif val is not None and val != action.default:
+                _append_option_value(argv, flag, val)
+        else:
+            raise TypeError(
+                f"unsupported argparse action type {type(action).__name__} for {action.dest!r} "
+                "in lease_command builder"
+            )
+    return argv
 
 
 def build_qual_plan(
@@ -1015,11 +1215,24 @@ def build_qual_plan(
     if "g4-hygiene" in stages:
         run_sh = str(repo_root / "run.sh")
         base_dry = [run_sh, "--config", str(config_path), "--wip", args.wip, "--dry-run"]
+        for key, val in topology.spark_override_set_pairs:
+            base_dry += ["--set", f"{key}={val}"]
         # Default to --dry-run for missing-peer refusal checks so G4 never launches a real coordinator
         # just to assert refusal; opt into live daemon-side refusal checks via --live-fail-closed.
         live_peer_checks = bool(getattr(args, "live_fail_closed", False))
         peer_mode = "--restart" if live_peer_checks else "--dry-run"
         base_peer = [run_sh, "--config", str(config_path), "--wip", args.wip, peer_mode]
+        if topology.instance:
+            base_peer += ["--set", f"INSTANCE={topology.instance}"]
+        spark_hosts_cleared = False
+        for key, val in topology.spark_override_set_pairs:
+            if key == "SPARK_COUNT":
+                continue
+            if key == "SPARK_HOSTS":
+                spark_hosts_cleared = True
+            base_peer += ["--set", f"{key}={val}"]
+        if not spark_hosts_cleared and config.get("SPARK_HOSTS", "").strip():
+            base_peer += ["--set", "SPARK_HOSTS="]
         g4_env = {"CUTEAFD_BENCH_NONCE_SEED": f"{nonce_seed}-g4"}
         g4_peer_env = {
             **g4_env,
@@ -1104,32 +1317,12 @@ def build_qual_plan(
             container_cleanups[host] = cleanup
 
     required_locks = compute_required_locks(topology, args.locks)
-    self_argv = [
-        "python3",
-        "scripts/bench/remote-arena-qual.py",
-        "--config",
-        str(config_path),
-        "--wip",
-        args.wip,
-        "--stages",
-        ",".join(stages),
-        "--engram-fill",
-        args.engram_fill,
-        "--nonce-seed",
-        nonce_seed,
-        "--repeats",
-        str(args.repeats),
-        "--output-dir",
-        str(args.output_dir),
-    ]
-    if args.rdma_hf_home:
-        self_argv += ["--rdma-hf-home", str(args.rdma_hf_home)]
-    if args.spark_image:
-        self_argv += ["--spark-image", args.spark_image]
-    if args.locks:
-        self_argv += ["--locks", args.locks]
-    if getattr(args, "live_fail_closed", False):
-        self_argv.append("--live-fail-closed")
+    self_argv = build_lease_self_argv(
+        args,
+        config_path=config_path,
+        stages=stages,
+        nonce_seed=nonce_seed,
+    )
 
     lease_command = (
         [
@@ -2938,6 +3131,11 @@ def run_g4_hygiene_stage(
 
             if spec.live_launch:
                 tracker.register_stop(f"g4:{spec.case_id}", stop_cmd)
+                if plan.topology.instance:
+                    tracker.register_stop(
+                        f"g4-fallback:{spec.case_id}",
+                        ["docker", "rm", "-f", f"cuteafd-coordinator-{plan.topology.instance}"],
+                    )
             merged_env = {**os.environ, **spec.env}
             started = time.monotonic()
             try:
