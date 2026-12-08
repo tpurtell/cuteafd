@@ -738,41 +738,143 @@ pub enum SparkEngramGrantOutcome {
 
 /// Pure all-or-nothing Spark RemoteArena planner grant for V4.1 Engram (`remote-arena/engram`,
 /// `MemoryKind::Tables` + `remote-arena/registration`, `MemoryKind::Transport`, `other_bytes == 0`,
-/// RFC #425 R2 §2).
+/// RFC #425 R2 §2) with zero prior HostCache deduction.
 ///
-/// `per_rank_leftover_bytes[r]` is `capacity_r - serve_peak_r - reserve_r` after expert homes are
-/// fixed and the Spark serve peak is known.
+/// For combined Spark RAM admission, callers MUST use [`plan_spark_remote_arenas`] so
+/// `remote-arena/kv` (Host Prefix Cache) is reserved FIRST and `remote-arena/engram` SECOND
+/// (Decision #163 A2).
 pub fn plan_spark_engram_arena(
     per_rank_leftover_bytes: &[u64],
     column_map: &cuteafd_core::remote_arena::EngramColumnMap,
     base_page_bytes: u64,
 ) -> anyhow::Result<SparkEngramGrantOutcome> {
+    let plan = plan_spark_remote_arenas(per_rank_leftover_bytes, 0, column_map, base_page_bytes)?;
+    Ok(match plan.engram {
+        cuteafd_core::remote_arena::SparkEngramPlan::Granted {
+            grant,
+            per_rank_accounting,
+            per_rank_remaining_bytes,
+        } => SparkEngramGrantOutcome::Granted {
+            grant,
+            per_rank_accounting,
+            per_rank_remaining_bytes,
+        },
+        cuteafd_core::remote_arena::SparkEngramPlan::Insufficient {
+            rank,
+            required_bytes,
+            remaining_after_kv_bytes,
+        } => SparkEngramGrantOutcome::Insufficient {
+            rank,
+            required_bytes,
+            leftover_bytes: remaining_after_kv_bytes,
+        },
+    })
+}
+
+/// Resolves the bounded V4.1 Host Prefix Cache (`HOST_CACHE_BYTES`) quota shared by coordinator
+/// host admission and HostCache-first Spark RAM admission (Decision #163 A2):
+/// - `prefix_enabled == false` -> `0`
+/// - explicit `HOST_CACHE_BYTES` -> exact requested bytes
+/// - `auto` -> `min(required_bytes(context, concurrency + 4, chunk), min(host_total / 4, 32 GiB))`
+///   rounded down to whole chunks.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_v41_host_cache_quota(
+    config: &serde_json::Value,
+    gpus: usize,
+    draft: bool,
+    explicit_prefix: Option<u64>,
+    prefix_enabled: bool,
+    context: u64,
+    concurrency: u64,
+    host_total: u64,
+    chunk: u64,
+) -> anyhow::Result<u64> {
+    use anyhow::{Context, ensure};
+    ensure!(chunk > 0, "V4.1 host cache chunk must be positive");
+    if !prefix_enabled {
+        return Ok(0);
+    }
+    let cache = crate::serving_capacity::deepseek_v41_cache_geometry(config, gpus)?;
+    let geometry = cuteafd_core::prefix::HostCacheGeometry {
+        unit_rows: cache.logical_unit_rows,
+        page_bytes: cache.ranks.iter().map(|r| r.persistent_unit_bytes).sum(),
+        mark_bytes: cache.ranks.iter().map(|r| r.retained_mark_bytes).sum::<u64>()
+            + if draft { 3 * 128 * 528 } else { 0 },
+        draft_bytes: 0,
+        draft_page_bytes: 0,
+    };
+    geometry
+        .resolve(explicit_prefix, context, concurrency, host_total, chunk)
+        .context("invalid V4.1 host prefix quota")
+}
+
+/// HostCache-first Spark RAM admission for DeepSeek V4.1 (Decision #163 A2):
+/// 1. Reserves `remote-arena/kv` (Host Prefix Cache) FIRST up to `kv_quota_bytes` (including exact
+///    2 MiB THP `remote-arena/registration` overhead).
+/// 2. Reserves `remote-arena/engram` SECOND all-or-nothing (`189 GiB` FP8 / `103 GiB` NVFP4 across
+///    ranks + exact registration overhead) strictly from the remaining Spark RAM.
+///
+/// If remaining Spark RAM after HostCache is insufficient for the full Engram grant, HostCache
+/// keeps its full grant and `plan.engram` returns `SparkEngramPlan::Insufficient`.
+pub fn plan_spark_remote_arenas(
+    per_rank_leftover_bytes: &[u64],
+    kv_quota_bytes: u64,
+    column_map: &cuteafd_core::remote_arena::EngramColumnMap,
+    base_page_bytes: u64,
+) -> anyhow::Result<cuteafd_core::remote_arena::SparkRemoteArenaPlan> {
     anyhow::ensure!(
         !per_rank_leftover_bytes.is_empty() && per_rank_leftover_bytes.len() == column_map.num_ranks(),
-        "Spark Engram grant rank count {} differs from column map ranks {}",
+        "Spark RemoteArena grant rank count {} differs from column map ranks {}",
         per_rank_leftover_bytes.len(),
         column_map.num_ranks()
     );
-    let grant = column_map.per_rank_grant();
-    let per_rank_accounting = column_map.per_rank_accounting(base_page_bytes)?;
-    debug_assert_eq!(per_rank_accounting.other_bytes(), 0);
-    let required_bytes = per_rank_accounting.total_bytes();
-    let mut per_rank_remaining_bytes = Vec::with_capacity(per_rank_leftover_bytes.len());
-    for (rank, &leftover_bytes) in per_rank_leftover_bytes.iter().enumerate() {
-        if leftover_bytes < required_bytes {
-            return Ok(SparkEngramGrantOutcome::Insufficient {
-                rank,
-                required_bytes,
-                leftover_bytes,
-            });
+    Ok(cuteafd_core::remote_arena::plan_spark_remote_arenas(
+        per_rank_leftover_bytes,
+        kv_quota_bytes,
+        column_map,
+        base_page_bytes,
+    )?)
+}
+
+/// Resolves `ENGRAM_PLACEMENT=auto|local|spark` against a HostCache-first [`SparkRemoteArenaPlan`]
+/// and optional two-phase cluster commit decision for `remote-arena/engram` (Decision #163 A2).
+///
+/// When HostCache reservation leaves insufficient Spark RAM for the full Engram grant:
+/// - HostCache retains its full grant in `spark_plan.kv`.
+/// - `ENGRAM_PLACEMENT=auto` falls back cleanly to `local` with the HostCache-shortfall reason.
+/// - `ENGRAM_PLACEMENT=spark` refuses startup fail-closed with a clear error naming the short rank
+///   and remaining bytes after HostCache.
+pub fn resolve_engram_placement_for_spark_plan(
+    requested: cuteafd_core::remote_arena::EngramPlacementMode,
+    engram_warm: bool,
+    mapped: &crate::formats::mapped_preload::MappedPlacement,
+    spark_plan: &cuteafd_core::remote_arena::SparkRemoteArenaPlan,
+    engram_commit: Option<&cuteafd_core::remote_arena::RemoteArenaDecision>,
+) -> anyhow::Result<cuteafd_core::remote_arena::EngramPlacementDecision> {
+    let spark_ranks = spark_plan.per_rank_remaining_bytes.len();
+    match &spark_plan.engram {
+        cuteafd_core::remote_arena::SparkEngramPlan::Granted { .. } => resolve_engram_placement(
+            requested,
+            engram_warm,
+            mapped,
+            spark_ranks,
+            engram_commit,
+            None,
+        ),
+        cuteafd_core::remote_arena::SparkEngramPlan::Insufficient { .. } => {
+            let reason = spark_plan.engram_unavailable_reason();
+            // Never admit Engram on Spark when remaining RAM after HostCache is insufficient,
+            // even if a caller passes a stale commit decision.
+            resolve_engram_placement(
+                requested,
+                engram_warm,
+                mapped,
+                spark_ranks,
+                None,
+                reason.as_deref(),
+            )
         }
-        per_rank_remaining_bytes.push(leftover_bytes - required_bytes);
     }
-    Ok(SparkEngramGrantOutcome::Granted {
-        grant,
-        per_rank_accounting,
-        per_rank_remaining_bytes,
-    })
 }
 
 /// Resolves `ENGRAM_PLACEMENT=auto|local|spark` according to RFC #425 R2 §§ 2 & 5:
@@ -960,7 +1062,7 @@ impl HostFacts {
         engram_warm: bool,
         spark_commit: Option<&cuteafd_core::remote_arena::RemoteArenaDecision>,
         unavailable_reason: Option<&str>) -> anyhow::Result<Self> {
-        use anyhow::{Context, ensure};
+        use anyhow::Context;
         use cuteafd_core::remote_arena::{EngramPlacementMode, ResolvedEngramPlacement};
         let shape = crate::EngramStagingShape::new(prefill.rows as usize, prefill.waves as usize, decode_lanes)?;
         let effective_preload_cap = if engram_placement == EngramPlacementMode::Spark { 0 } else { preload_cap };
@@ -988,14 +1090,17 @@ impl HostFacts {
                     == h.name.split_once(".engram.embed.").map(|v| v.0) && other.shape.len() == 2)
                     .map(|other| other.shape[1]).sum()
             }).context("V4.1 host contract requires Engram headers")?;
-        let cache = crate::serving_capacity::deepseek_v41_cache_geometry(config, gpus)?;
-        let geometry = cuteafd_core::prefix::HostCacheGeometry { unit_rows: cache.logical_unit_rows,
-            page_bytes: cache.ranks.iter().map(|r| r.persistent_unit_bytes).sum(),
-            mark_bytes: cache.ranks.iter().map(|r| r.retained_mark_bytes).sum::<u64>()
-                + if draft { 3 * 128 * 528 } else { 0 }, draft_bytes: 0, draft_page_bytes: 0 };
-        ensure!(chunk > 0, "V4.1 host cache chunk must be positive");
-        let prefix_bytes = if prefix_enabled { geometry.resolve(prefix, context, concurrency, host.0, chunk)
-            .context("invalid V4.1 host prefix quota")? } else { 0 };
+        let prefix_bytes = resolve_v41_host_cache_quota(
+            config,
+            gpus,
+            draft,
+            prefix,
+            prefix_enabled,
+            context,
+            concurrency,
+            host.0,
+            chunk,
+        )?;
         let mut owners = Vec::new();
         let mut add = |name: &str, bytes: u64, pinned: bool, category| {
             if bytes > 0 { owners.push(Owner::host(category, name, bytes)
@@ -2693,6 +2798,187 @@ mod measured_adoption_tests {
         );
         assert_eq!(auto_spark.mapped.preloaded_bytes, 0);
         assert!(auto_spark.owners.iter().any(|o| o.group == OWNER_V41_ENGRAM_UNCACHED_SCRATCH));
+    }
+
+    /// Decision #163 A2: Spark RAM admission reserves `remote-arena/kv` (Host Prefix Cache) FIRST
+    /// up to its bounded `HOST_CACHE_BYTES` quota, and reserves `remote-arena/engram` SECOND
+    /// all-or-nothing from remaining Spark RAM.
+    #[test]
+    fn v41_hostcache_first_spark_admission_orders_kv_before_engram_with_auto_fallback_and_spark_refusal() {
+        use crate::formats::mapped_preload::MappedPlacement;
+        use cuteafd_core::remote_arena::{
+            EngramColumnMap, EngramPlacementMode, RemoteArenaDecision, RemoteArenaOwner,
+            ResolvedEngramPlacement, SparkEngramPlan, ENGRAM_FP8_ROW_BYTES, ENGRAM_NVFP4_ROW_BYTES,
+            OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_KV, OWNER_REMOTE_ARENA_REGISTRATION,
+        };
+
+        let ratios: Vec<u64> = (0..40)
+            .map(|l| if l < 2 { 0 } else if l < 20 { 2 } else { 1 })
+            .collect();
+        let config = serde_json::json!({
+            "model_type": "deepseek_v41",
+            "vocab_size": 129280,
+            "num_hidden_layers": 40,
+            "hidden_size": 5120,
+            "num_attention_heads": 64,
+            "head_dim": 512,
+            "kv_lora_rank": 512,
+            "qk_rope_head_dim": 64,
+            "sliding_window": 128,
+            "kv_source_layer_ids": [2, 8, 14, 20],
+            "compress_ratios": ratios,
+            "index_head_dim": 128,
+            "index_n_heads": 32,
+            "v_head_dim": 128,
+            "qk_nope_head_dim": 128,
+        });
+        let chunk = 256u64 << 20;
+        let host_total = 512u64 << 30;
+        let auto_kv_quota = resolve_v41_host_cache_quota(
+            &config,
+            1,
+            false,
+            None,
+            true,
+            262_144,
+            16,
+            host_total,
+            chunk,
+        )
+        .unwrap();
+        // Auto quota is bounded by min(required(context, concurrency + 4, 256 MiB), min(host_total/4, 32 GiB)).
+        assert!(auto_kv_quota > 0 && auto_kv_quota <= (32u64 << 30));
+        assert_eq!(auto_kv_quota % chunk, 0);
+
+        let unpreloaded = MappedPlacement::resolve(4, 2, 6 << 30, 0, 100 << 30)
+            .admit_tables(189 << 30);
+        let commit = RemoteArenaDecision::Commit;
+
+        // Case 1: Both KV and Engram fit (FP8 & NVFP4) -> both granted, KV accounted first, other_bytes == 0.
+        for row_bytes in [ENGRAM_FP8_ROW_BYTES, ENGRAM_NVFP4_ROW_BYTES] {
+            let map = EngramColumnMap::for_v41(row_bytes, 6).unwrap();
+            let spacious = [40u64 << 30; 6];
+            let plan = plan_spark_remote_arenas(&spacious, auto_kv_quota, &map, 4096).unwrap();
+            assert!(plan.kv.per_rank_grant.is_some());
+            assert!(plan.engram_granted());
+            let grants = plan.two_phase_grants();
+            assert_eq!(grants.len(), 2);
+            assert_eq!(grants[0].owner, RemoteArenaOwner::Kv);
+            assert_eq!(grants[1].owner, RemoteArenaOwner::Engram);
+            assert_eq!(plan.total_per_rank_accounting.other_bytes(), 0);
+            let names: Vec<&str> = plan
+                .total_per_rank_accounting
+                .named_entries()
+                .into_iter()
+                .map(|(n, _, _)| n)
+                .collect();
+            assert_eq!(
+                names,
+                vec![
+                    OWNER_REMOTE_ARENA_KV,
+                    OWNER_REMOTE_ARENA_ENGRAM,
+                    OWNER_REMOTE_ARENA_REGISTRATION,
+                ]
+            );
+            let auto = resolve_engram_placement_for_spark_plan(
+                EngramPlacementMode::Auto,
+                false,
+                &unpreloaded,
+                &plan,
+                Some(&commit),
+            )
+            .unwrap();
+            assert_eq!(auto.resolved, ResolvedEngramPlacement::Spark);
+            let explicit = resolve_engram_placement_for_spark_plan(
+                EngramPlacementMode::Spark,
+                false,
+                &unpreloaded,
+                &plan,
+                Some(&commit),
+            )
+            .unwrap();
+            assert_eq!(explicit.resolved, ResolvedEngramPlacement::Spark);
+        }
+
+        // Case 2: Tight Spark RAM where KV fits and FP8 Engram would fit ONLY if KV were starved.
+        // HostCache keeps its full grant; `auto` falls back to `local`; `spark` refuses startup!
+        let fp8_map = EngramColumnMap::for_v41(ENGRAM_FP8_ROW_BYTES, 6).unwrap();
+        let fp8_req = fp8_map.per_rank_accounting(4096).unwrap().total_bytes();
+        // Pick a leftover per rank strictly between `fp8_req` and `fp8_req + kv_per_rank_cost`.
+        let tight_leftover = fp8_req + (1u64 << 30);
+        let tight = [tight_leftover; 6];
+        // Use explicit 32 GiB KV quota (~5.334 GiB/rank > 1 GiB slack) so HostCache squeezes Engram out.
+        let kv_32g = resolve_v41_host_cache_quota(
+            &config,
+            1,
+            false,
+            Some(32u64 << 30),
+            true,
+            262_144,
+            16,
+            host_total,
+            chunk,
+        )
+        .unwrap();
+        let tight_plan = plan_spark_remote_arenas(&tight, kv_32g, &fp8_map, 4096).unwrap();
+        assert!(tight_plan.kv.granted_cluster_bytes >= kv_32g, "HostCache must keep full grant");
+        assert!(matches!(tight_plan.engram, SparkEngramPlan::Insufficient { .. }));
+        assert_eq!(tight_plan.total_per_rank_accounting.other_bytes(), 0);
+        assert_eq!(tight_plan.total_per_rank_accounting.engram_bytes, 0);
+
+        let auto_fallback = resolve_engram_placement_for_spark_plan(
+            EngramPlacementMode::Auto,
+            false,
+            &unpreloaded,
+            &tight_plan,
+            // Even a stale Commit must be ignored because HostCache-first admission left Engram short.
+            Some(&commit),
+        )
+        .unwrap();
+        assert_eq!(auto_fallback.resolved, ResolvedEngramPlacement::Local);
+        assert!(auto_fallback.reason.contains("HostCache"), "{}", auto_fallback.reason);
+
+        let spark_refused = resolve_engram_placement_for_spark_plan(
+            EngramPlacementMode::Spark,
+            false,
+            &unpreloaded,
+            &tight_plan,
+            Some(&commit),
+        )
+        .unwrap_err();
+        let msg = format!("{spark_refused:#}");
+        assert!(
+            msg.contains("ENGRAM_PLACEMENT=spark refused") && msg.contains("HostCache"),
+            "{msg}"
+        );
+
+        // Case 3: Zero KV requested -> exact same tight Spark RAM grants Engram cleanly.
+        let zero_kv_quota = resolve_v41_host_cache_quota(
+            &config,
+            1,
+            false,
+            None,
+            false,
+            262_144,
+            16,
+            host_total,
+            chunk,
+        )
+        .unwrap();
+        assert_eq!(zero_kv_quota, 0);
+        let zero_kv_plan = plan_spark_remote_arenas(&tight, zero_kv_quota, &fp8_map, 4096).unwrap();
+        assert_eq!(zero_kv_plan.kv.per_rank_grant, None);
+        assert!(zero_kv_plan.engram_granted());
+        assert_eq!(zero_kv_plan.total_per_rank_accounting.other_bytes(), 0);
+        let zero_kv_decision = resolve_engram_placement_for_spark_plan(
+            EngramPlacementMode::Spark,
+            false,
+            &unpreloaded,
+            &zero_kv_plan,
+            Some(&commit),
+        )
+        .unwrap();
+        assert_eq!(zero_kv_decision.resolved, ResolvedEngramPlacement::Spark);
     }
 
     /// RFC #425 R2 §6 G3 & N4: deterministic CPU-only n-gram replay verifying `RowCache`

@@ -315,3 +315,118 @@ fn write_control(stream: &mut TcpStream, value: &serde_json::Value) -> Result<()
     stream.write_all(b"\n")?;
     Ok(())
 }
+
+#[test]
+fn receive_host_arena_commits_handles_empty_selection_and_drains_on_abort() -> Result<()> {
+    use crate::shared::memory::push_host_arena::HostArenaBacking;
+
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    let dir = tempfile::tempdir()?;
+    let slot_bytes = 4096usize;
+    let slots = 4usize;
+
+    // Three scenarios: normal commit, empty-selection rank commit, and group abort + drain barrier.
+    for (name, payload_len, commit) in [
+        ("commit", 528usize, true),
+        ("empty", 0usize, true),
+        ("abort", 528usize, false),
+    ] {
+        let socket = dir
+            .path()
+            .join(format!("host-{name}.sock"))
+            .to_string_lossy()
+            .into_owned();
+        let listener = Listener::bind(&socket)?;
+        let expected_bytes: Vec<u8> = (0..payload_len)
+            .map(|i| ((i * 29 + 13) % 251) as u8)
+            .collect();
+        let expected = if payload_len == 0 {
+            ExpectedCoverage::default()
+        } else {
+            ExpectedCoverage::spans(&[(0, payload_len as u64)])
+        };
+        let mut packed = Vec::new();
+        if payload_len > 0 {
+            let mut packer = slot::Packer::new(vec![0u8; slot_bytes]);
+            assert_eq!(packer.push(0, &expected_bytes), payload_len);
+            packed.push(packer.finish().0);
+        }
+
+        let (mut coordinator, mut worker) = control_pair()?;
+        let server_socket = socket.clone();
+        let server = std::thread::spawn(move || -> Result<()> {
+            let conn = crate::shared::memory::push_testing::accept_within(
+                &listener,
+                &server_socket,
+                Duration::from_secs(10),
+            )?;
+            conn.set_timeout(Some(Duration::from_secs(5)))?;
+            let (request, fd) = conn.next_request()?.context("rank did not join")?;
+            let Request::Join {
+                slots: ring_slots,
+                slot_bytes: ring_slot_bytes,
+                rank,
+                ..
+            } = request
+            else {
+                anyhow::bail!("expected rank Join");
+            };
+            assert_eq!(rank, 0);
+            let file = File::from(fd.context("rank ring fd absent")?);
+            conn.send_event(&Event::Joined)?;
+            let joined: serde_json::Value = read_control(&coordinator)?;
+            assert_eq!(joined["message"], "joined");
+            for (index, bytes) in packed.into_iter().enumerate() {
+                let index = index % ring_slots as usize;
+                file.write_all_at(&bytes, index as u64 * u64::from(ring_slot_bytes))?;
+                conn.send_event(&Event::Filled {
+                    slot: index as u32,
+                    len: bytes.len() as u32,
+                })?;
+                let (release, _) = conn.next_request()?.context("missing slot release")?;
+                assert!(matches!(release, Request::Release { slot } if slot == index as u32));
+            }
+            conn.send_event(&Event::Done)?;
+            let completed: serde_json::Value = read_control(&coordinator)?;
+            assert_eq!(completed["success"], true);
+            write_control(
+                &mut coordinator,
+                &serde_json::json!({"message": "commit", "success": commit}),
+            )?;
+            if !commit {
+                let drained: serde_json::Value = read_control(&coordinator)?;
+                assert_eq!(drained["message"], "drained");
+                write_control(&mut coordinator, &serde_json::json!({"message": "mount"}))?;
+            }
+            Ok(())
+        });
+
+        let client = PushClient::at(socket, Duration::from_secs(5))?;
+        let delivered = receive_host_arena_with_ring(
+            &library,
+            HostArenaBacking::from_owned(vec![0u8; 1024]),
+            expected,
+            0,
+            &client,
+            &mut worker,
+            cuteafd_loader::push_load::Credentials {
+                group: 42,
+                token: 99,
+                rank: 0,
+            },
+            slots,
+            slot_bytes,
+        )?;
+        server.join().map_err(|_| anyhow::anyhow!("fake host-push server panicked"))??;
+
+        if commit {
+            let arena = delivered.context("committed host push returned None")?;
+            assert_eq!(arena.delivered_bytes(), payload_len as u64);
+            assert_eq!(&arena.as_slice()[..payload_len], &expected_bytes[..]);
+        } else {
+            assert!(delivered.is_none(), "aborted host push must return None");
+        }
+    }
+    Ok(())
+}

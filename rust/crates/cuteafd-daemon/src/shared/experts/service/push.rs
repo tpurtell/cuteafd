@@ -119,6 +119,110 @@ pub(super) fn admit(library: &NativeLibrary, rank: usize, admitted: &SparkAdmiss
         admitted.serve_peak_for(resident, headroom)?)
 }
 
+/// Join a SparkNest host-arena push pass (e.g. Remote Engram into a Spark `ThpHostArena`),
+/// verify complete disjoint coverage, and honor the whole-group commit/drain barrier (Decision #163).
+///
+/// Works identically for empty-selection ranks (`expected.bytes() == 0`), returning
+/// `Ok(Some(DeliveredHostArena))` with `delivered_bytes == 0` once the group commits.
+#[allow(dead_code)]
+pub(crate) fn receive_host_arena(
+    library: &NativeLibrary,
+    backing: crate::shared::memory::push_host_arena::HostArenaBacking,
+    expected: ExpectedCoverage,
+    rank_id: usize,
+    client: &PushClient,
+    stream: &mut TcpStream,
+    credentials: cuteafd_loader::push_load::Credentials,
+) -> Result<Option<crate::shared::memory::push_host_arena::DeliveredHostArena>> {
+    receive_host_arena_with_ring(
+        library,
+        backing,
+        expected,
+        rank_id,
+        client,
+        stream,
+        credentials,
+        DEFAULT_SLOTS,
+        DEFAULT_SLOT_BYTES,
+    )
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn receive_host_arena_with_ring(
+    library: &NativeLibrary,
+    backing: crate::shared::memory::push_host_arena::HostArenaBacking,
+    expected: ExpectedCoverage,
+    rank_id: usize,
+    client: &PushClient,
+    stream: &mut TcpStream,
+    credentials: cuteafd_loader::push_load::Credentials,
+    slots: usize,
+    slot_bytes: usize,
+) -> Result<Option<crate::shared::memory::push_host_arena::DeliveredHostArena>> {
+    use crate::shared::memory::push_host_arena::HostArenaPushDestination;
+    let cuteafd_loader::push_load::Credentials {
+        group,
+        token,
+        rank: member,
+    } = credentials;
+    let device = Device {
+        library,
+        id: library.cuda_get_device()?,
+    };
+    let joined = (|| -> Result<_> {
+        let destination = HostArenaPushDestination::new(device, backing, expected)?;
+        let ring = RegisteredRing::new(
+            library,
+            slots,
+            slot_bytes,
+            Tag::staging("remote-arena/engram-push-ring"),
+        )?;
+        let rank = client.join(JoinArgs {
+            group,
+            token,
+            rank: member,
+            ring_fd: ring.fd().as_raw_fd(),
+            slots: u32::try_from(ring.slots())?,
+            slot_bytes: u32::try_from(ring.slot_bytes())?,
+        })?;
+        Ok((destination, ring, rank))
+    })();
+    push::joined_with(
+        stream,
+        joined
+            .as_ref()
+            .map(|_| ())
+            .map_err(|error| format!("{error:#}")),
+    )?;
+    let candidate = joined.and_then(|(destination, ring, rank)| {
+        push_consumer::consume(device, destination, ring, rank, slots)
+    });
+    if let Err(error) = &candidate {
+        tracing::warn!(
+            group,
+            rank = rank_id,
+            %error,
+            "Spark host-arena push candidate rejected"
+        );
+    }
+    if push::completed_with(
+        stream,
+        candidate
+            .as_ref()
+            .map(|_| ())
+            .map_err(|error| format!("{error:#}")),
+    )? {
+        return Ok(Some(candidate?));
+    }
+    drop(candidate);
+    ensure!(
+        !library.is_quarantined_after_failed_drain(),
+        "failed push drain prevents safe startup cleanup"
+    );
+    push::drained(stream)?;
+    Ok(None)
+}
+
 /// Join, verify delivery coverage, build unpublished owners and wait for group commit.
 pub(super) fn receive_arena<'a,T>(library: &'a NativeLibrary,
     layout: crate::shared::memory::weight_arena::ArenaLayout,

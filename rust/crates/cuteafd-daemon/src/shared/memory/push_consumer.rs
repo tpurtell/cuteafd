@@ -6,6 +6,10 @@ use super::{
     device::Device,
     weight_arena::{DeliveredArena, LoadingArena},
 };
+#[allow(unused_imports)]
+pub(crate) use super::push_host_arena::{
+    DeliveredHostArena, HostArenaBacking, HostArenaPushDestination,
+};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{event_waiters::EventWaiters, push_ring::RegisteredRing};
 use cuteafd_loader::push_load::{proto::Event, slot, Poll, PushRank};
@@ -182,7 +186,6 @@ pub(crate) fn consume<'a, A: PushDestination>(
         "push ring device mismatch"
     );
     ensure!(arena.belongs_to(device), "push arena device mismatch");
-    let mut copies = Copies::new(device)?;
     // What this rank received, for the cause of any failure below.
     let joined = std::time::Instant::now();
     let (mut slots, mut payload, mut last) = (0u64, 0u64, None::<std::time::Instant>);
@@ -191,6 +194,54 @@ pub(crate) fn consume<'a, A: PushDestination>(
             {:.1} s after join", at.elapsed().as_secs_f64(), (at - joined).as_secs_f64()),
         None => format!("with nothing delivered {:.1} s after join", joined.elapsed().as_secs_f64()),
     };
+    if arena.device_bytes() == 0 {
+        let mut done = false;
+        let mut started = false;
+        let looped = (|| -> Result<()> {
+            while !done {
+                let event = if !started {
+                    started = true;
+                    rank.first()?
+                } else {
+                    rank.next()?
+                };
+                last = Some(std::time::Instant::now());
+                if let Event::Filled { len, .. } = &event {
+                    slots += 1;
+                    payload += u64::from(*len);
+                }
+                match event {
+                    Event::Progress { .. } => {}
+                    Event::Done => done = true,
+                    Event::Filled { slot: index, len } => {
+                        {
+                            // SAFETY: Filled transfers the credit for `index`, and `data` is
+                            // copied synchronously and dropped before `rank.release(index)`.
+                            let data = unsafe { ring.slot(index, len)? };
+                            let parsed = slot::parse(data, arena.logical_bytes() as u64)?;
+                            let mut source = 0usize;
+                            for (offset, bytes) in slot::Fragments::new(data, parsed) {
+                                let bytes = bytes as usize;
+                                arena.check_fragment(offset, bytes as u64)?;
+                                arena.copy_validation(offset, &data[source..source + bytes])?;
+                                source += bytes;
+                            }
+                        }
+                        rank.release(index)?;
+                    }
+                    other => anyhow::bail!("unexpected push event {other:?}"),
+                }
+            }
+            Ok(())
+        })();
+        looped.map_err(|error| error.context(delivered(slots, payload, last)))?;
+        drop(rank);
+        drop(ring);
+        return arena
+            .done()
+            .map_err(|error| error.context(delivered(slots, payload, last)));
+    }
+    let mut copies = Copies::new(device)?;
     let mut done = false;
     let mut started = false;
     let looped = (|| -> Result<()> {

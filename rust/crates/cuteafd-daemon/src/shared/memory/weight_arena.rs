@@ -212,6 +212,34 @@ pub(crate) struct Coverage {
     peak: usize,
 }
 impl Coverage {
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    pub(crate) fn overlaps(&self, start: u64, bytes: u64) -> Result<bool> {
+        let end = start.checked_add(bytes).context("coverage end overflow")?;
+        ensure!(bytes > 0, "empty delivery fragment");
+        if let Some((_, &right)) = self.intervals.range(..=start).next_back() {
+            if right > start {
+                return Ok(true);
+            }
+        }
+        if let Some((&left, _)) = self.intervals.range(start..).next() {
+            if left < end {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn insert_disjoint(&mut self, start: u64, bytes: u64) -> Result<()> {
+        ensure!(
+            !self.overlaps(start, bytes)?,
+            "overlapping delivery fragment [{start}, +{bytes})"
+        );
+        self.insert(start, bytes)
+    }
+
     pub(crate) fn insert(&mut self, start: u64, bytes: u64) -> Result<()> {
         self.insert_bounded(start, bytes, MAX_COVERAGE_INTERVALS)
     }
@@ -383,6 +411,82 @@ impl ExpectedCoverage {
         }
         Ok(())
     }
+
+    /// Returns `true` if any byte of `[start, start + bytes)` was already recorded in `coverage`.
+    pub(crate) fn overlaps_coverage(&self, coverage: &Coverage, start: u64, bytes: u64) -> Result<bool> {
+        ensure!(bytes > 0, "empty delivery fragment");
+        let pieces = self.packed(start, bytes).context("fragment outside checked footprint")?;
+        for (packed, length) in pieces {
+            if coverage.overlaps(packed, length)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Record a delivered destination fragment, failing closed if outside the checked footprint
+    /// OR overlapping any previously recorded byte.
+    pub(crate) fn record_disjoint(&self, coverage: &mut Coverage, start: u64, bytes: u64) -> Result<()> {
+        ensure!(bytes > 0, "empty delivery fragment");
+        let pieces = self.packed(start, bytes).context("delivered fragment outside checked footprint")?;
+        // Validate every packed sub-interval before mutating `coverage` so a rejected fragment
+        // never leaves partial coverage behind.
+        for &(packed, length) in &pieces {
+            ensure!(
+                !coverage.overlaps(packed, length)?,
+                "overlapping delivery fragment at destination [{start}, +{bytes})"
+            );
+        }
+        for (packed, length) in pieces {
+            coverage.insert_disjoint(packed, length)?;
+        }
+        Ok(())
+    }
+
+    /// Returns `true` when every planned destination byte in `self` is provably disjoint from
+    /// every planned destination byte in `other` (used to validate multi-pass host-arena pushes
+    /// such as strided OG weights + scales targeting the same host arena).
+    #[allow(dead_code)]
+    pub(crate) fn disjoint_from(&self, other: &Self) -> bool {
+        fn shapes_disjoint(a: &Shape, b: &Shape, a_cov: &ExpectedCoverage, b_cov: &ExpectedCoverage) -> bool {
+            let a_end = a.dst_base.saturating_add(a.dst_len);
+            let b_end = b.dst_base.saturating_add(b.dst_len);
+            if a_end <= b.dst_base || b_end <= a.dst_base {
+                return true;
+            }
+            if a.dims.is_empty() {
+                return !b_cov.overlaps(a.dst_base, a_end);
+            }
+            if b.dims.is_empty() {
+                return !a_cov.overlaps(b.dst_base, b_end);
+            }
+            // Fast O(1) modular check for 1-D strided interleaved fields sharing one row stride `P`.
+            if a.dims.len() == 1 && b.dims.len() == 1 && a.dims[0].1 == b.dims[0].1 {
+                let stride = a.dims[0].1;
+                if stride > 0 && a.run < stride && b.run < stride {
+                    let ra = a.dst_base % stride;
+                    let rb = b.dst_base % stride;
+                    let delta = (rb + stride - ra) % stride;
+                    return delta >= a.run && delta.checked_add(b.run).is_some_and(|end| end <= stride);
+                }
+            }
+            false
+        }
+        for a in &self.shapes {
+            let a_end = a.dst_base.saturating_add(a.dst_len);
+            // Only shapes in `other` whose bounding box intersects `[a.dst_base, a_end)` need checking.
+            let first = other.shapes.partition_point(|b| b.dst_base.saturating_add(b.dst_len) <= a.dst_base);
+            for b in &other.shapes[first..] {
+                if b.dst_base >= a_end {
+                    break;
+                }
+                if !shapes_disjoint(a, b, self, other) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
     /// Separate a bounded staged tail from the resident/source prefix. Tail
     /// offsets become relative to `base`; no delivery may straddle the gap.
     pub fn split_at(self, base: u64) -> Result<(Self, Self)> {
@@ -424,7 +528,7 @@ impl ExpectedCoverage {
         Self { shapes, bytes }
     }
     /// End of the last planned byte (the footprint's destination extent).
-    fn end(&self) -> u64 {
+    pub(crate) fn end(&self) -> u64 {
         self.shapes.last().map_or(0, |shape| shape.dst_base + shape.dst_len)
     }
     /// Whether a generated range touches a delivered run, without expanding

@@ -1,7 +1,12 @@
 //! Deterministic source-byte plans. Offsets come from the existing loader's
 //! slicing descriptors; transforms and device-address relocation happen later.
 
+mod engram;
 mod pmul1x;
+pub use engram::{
+    EngramFillRoute, EngramHostPushPlan, EngramLayerSource, EngramPushPass, EngramPushPassKind,
+    build_engram_host_push_plan, select_engram_fill_route, select_engram_fill_route_with,
+};
 pub use pmul1x::{PmulSources, pmul_coverage_bytes, pmul_rank_push_peaks};
 
 #[cfg(test)]

@@ -617,6 +617,7 @@ thread_local! {
 /// A row space over one or more mapped parts, with its stats.
 pub struct MappedTable {
     parts: Vec<MappedRows>,
+    part_specs: Vec<TablePart>,
     /// Tests of the residency split route every row through it.
     #[cfg(test)]
     split_only: AtomicBool,
@@ -656,7 +657,7 @@ impl MappedTable {
         } else {
             0
         };
-        let table = Self { parts: mapped, #[cfg(test)] split_only: AtomicBool::new(false), cold_skips: Default::default(), resident: None, starts, uniform,
+        let table = Self { parts: mapped, part_specs: parts.to_vec(), #[cfg(test)] split_only: AtomicBool::new(false), cold_skips: Default::default(), resident: None, starts, uniform,
             format, stats: Arc::new(TableStats::default()) };
         {
             use std::os::unix::fs::MetadataExt;
@@ -725,6 +726,10 @@ impl MappedTable {
     }
     pub fn part_count(&self) -> usize {
         self.parts.len()
+    }
+    /// Immutable source part descriptors `(path, offset, rows)` in row order.
+    pub fn parts(&self) -> &[TablePart] {
+        &self.part_specs
     }
     /// Local when rows are read from this host: the table is held in memory, or
     /// every part's file has a local copy ([`placement::file_placement`]).

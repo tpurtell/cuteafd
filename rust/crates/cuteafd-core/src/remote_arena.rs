@@ -952,6 +952,282 @@ impl EngramColumnMap {
     }
 }
 
+/// Reservation priority order for Spark RAM RemoteArenas (Decision #163 A2):
+/// `remote-arena/kv` (Host Prefix Cache) is ALWAYS reserved first, and
+/// `remote-arena/engram` is reserved second all-or-nothing from the remaining Spark RAM.
+pub const SPARK_ADMISSION_ORDER: [RemoteArenaOwner; 2] = [
+    RemoteArenaOwner::Kv,
+    RemoteArenaOwner::Engram,
+];
+
+/// Planned Spark `remote-arena/kv` grant reserved first from per-rank leftover Spark RAM
+/// up to the bounded `HOST_CACHE_BYTES` quota (Decision #163 A2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SparkKvPlan {
+    /// Requested total cluster HostCache quota in bytes (`0` when disabled).
+    pub requested_cluster_bytes: u64,
+    /// Uniform 2 MiB THP-aligned per-rank grant (`None` if quota is 0 or `< 1` stripe fits).
+    pub per_rank_grant: Option<RemoteArenaGrant>,
+    /// Total granted cluster KV bytes (`per_rank_grant.bytes * num_ranks`).
+    pub granted_cluster_bytes: u64,
+    /// Per-rank named ledger accounting (`remote-arena/kv` + `remote-arena/registration`,
+    /// strictly zero `other_bytes`).
+    pub per_rank_accounting: RemoteArenaAccounting,
+    /// Remaining leftover bytes on each Spark rank AFTER reserving HostCache (input to Engram).
+    pub per_rank_remaining_bytes: Vec<u64>,
+}
+
+/// Pure planner outcome for Spark-resident `remote-arena/engram` grant, evaluated SECOND
+/// (all-or-nothing) strictly from remaining Spark RAM after HostCache reservation (Decision #163 A2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SparkEngramPlan {
+    Granted {
+        grant: RemoteArenaGrant,
+        per_rank_accounting: RemoteArenaAccounting,
+        per_rank_remaining_bytes: Vec<u64>,
+    },
+    Insufficient {
+        rank: usize,
+        required_bytes: u64,
+        remaining_after_kv_bytes: u64,
+    },
+}
+
+/// Combined HostCache-first Spark RemoteArena admission plan (Decision #163 A2).
+///
+/// Ordering invariant:
+/// 1. `remote-arena/kv` + its `remote-arena/registration` is reserved FIRST up to `kv_quota_bytes`.
+/// 2. `remote-arena/engram` + its `remote-arena/registration` is reserved SECOND, all-or-nothing,
+///    strictly from `kv.per_rank_remaining_bytes`.
+/// 3. `total_per_rank_accounting` carries strictly named owners (`other_bytes() == 0`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SparkRemoteArenaPlan {
+    pub kv: SparkKvPlan,
+    pub engram: SparkEngramPlan,
+    pub total_per_rank_accounting: RemoteArenaAccounting,
+    pub per_rank_remaining_bytes: Vec<u64>,
+}
+
+impl SparkRemoteArenaPlan {
+    /// Two-phase admission grants in mandatory HostCache-first order (`[Kv?, Engram?]`).
+    pub fn two_phase_grants(&self) -> Vec<RemoteArenaGrant> {
+        let mut grants = Vec::with_capacity(SPARK_ADMISSION_ORDER.len());
+        if let Some(kv_grant) = self.kv.per_rank_grant {
+            debug_assert_eq!(kv_grant.owner, SPARK_ADMISSION_ORDER[0]);
+            grants.push(kv_grant);
+        }
+        if let SparkEngramPlan::Granted { grant, .. } = self.engram {
+            debug_assert_eq!(grant.owner, SPARK_ADMISSION_ORDER[1]);
+            grants.push(grant);
+        }
+        grants
+    }
+
+    pub fn engram_granted(&self) -> bool {
+        matches!(self.engram, SparkEngramPlan::Granted { .. })
+    }
+
+    /// Diagnostic reason string when remaining Spark RAM after HostCache cannot fit Engram.
+    pub fn engram_unavailable_reason(&self) -> Option<String> {
+        match self.engram {
+            SparkEngramPlan::Granted { .. } => None,
+            SparkEngramPlan::Insufficient {
+                rank,
+                required_bytes,
+                remaining_after_kv_bytes,
+            } => Some(format!(
+                "Spark rank {rank} has {remaining_after_kv_bytes} B remaining after HostCache ({} B/rank), below required {required_bytes} B for {}",
+                self.kv.per_rank_accounting.total_bytes(),
+                OWNER_REMOTE_ARENA_ENGRAM,
+            )),
+        }
+    }
+}
+
+/// Reserves `remote-arena/kv` FIRST from per-rank leftover Spark RAM up to `kv_quota_bytes`
+/// (Decision #163 A2).
+///
+/// Every rank receives the same 2 MiB THP-aligned grant (`REMOTE_ARENA_STRIPE_BYTES`) so
+/// round-robin 2 MiB striping and two-phase commit/abort operate uniformly across all ranks.
+/// Both the arena backing (`remote-arena/kv`) and exact 2 MiB THP registration overhead
+/// (`remote-arena/registration`) are deducted from every rank's leftover bytes.
+pub fn plan_spark_kv_arena(
+    per_rank_leftover_bytes: &[u64],
+    kv_quota_bytes: u64,
+    base_page_bytes: u64,
+) -> Result<SparkKvPlan, RemoteArenaContractError> {
+    if per_rank_leftover_bytes.is_empty() {
+        return Err(RemoteArenaContractError::InvalidRankCount { ranks: 0 });
+    }
+    let stripe = REMOTE_ARENA_STRIPE_BYTES as u64;
+    if base_page_bytes == 0 || !base_page_bytes.is_power_of_two() || base_page_bytes > stripe {
+        return Err(RemoteArenaContractError::InvalidBasePageSize {
+            page_bytes: base_page_bytes,
+        });
+    }
+    if kv_quota_bytes == 0 {
+        return Ok(SparkKvPlan {
+            requested_cluster_bytes: 0,
+            per_rank_grant: None,
+            granted_cluster_bytes: 0,
+            per_rank_accounting: RemoteArenaAccounting::default(),
+            per_rank_remaining_bytes: per_rank_leftover_bytes.to_vec(),
+        });
+    }
+
+    let num_ranks = per_rank_leftover_bytes.len() as u64;
+    let total_stripes = kv_quota_bytes.div_ceil(stripe);
+    let target_per_rank_stripes = total_stripes.div_ceil(num_ranks);
+    let min_leftover = *per_rank_leftover_bytes.iter().min().expect("non-empty ranks");
+
+    // Largest `stripes` in `0..=target_per_rank_stripes` whose exact arena + registration cost
+    // fits within `min_leftover` (and `usize`).
+    let fits = |stripes: u64| -> Result<bool, RemoteArenaContractError> {
+        if stripes == 0 {
+            return Ok(true);
+        }
+        let Some(arena_bytes) = stripes.checked_mul(stripe) else {
+            return Ok(false);
+        };
+        if usize::try_from(arena_bytes).is_err() {
+            return Ok(false);
+        }
+        let reg = match registration_overhead_bytes(arena_bytes, base_page_bytes, stripe) {
+            Ok(v) => v,
+            Err(RemoteArenaContractError::Overflow) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        Ok(arena_bytes
+            .checked_add(reg)
+            .is_some_and(|total| total <= min_leftover))
+    };
+
+    let chosen_stripes = if fits(target_per_rank_stripes)? {
+        target_per_rank_stripes
+    } else {
+        let mut lo = 0u64;
+        let mut hi = target_per_rank_stripes.min(min_leftover / stripe);
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if fits(mid)? {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        lo
+    };
+
+    if chosen_stripes == 0 {
+        return Ok(SparkKvPlan {
+            requested_cluster_bytes: kv_quota_bytes,
+            per_rank_grant: None,
+            granted_cluster_bytes: 0,
+            per_rank_accounting: RemoteArenaAccounting::default(),
+            per_rank_remaining_bytes: per_rank_leftover_bytes.to_vec(),
+        });
+    }
+
+    let per_rank_bytes = chosen_stripes
+        .checked_mul(stripe)
+        .ok_or(RemoteArenaContractError::Overflow)?;
+    let per_rank_bytes_usize =
+        usize::try_from(per_rank_bytes).map_err(|_| RemoteArenaContractError::Overflow)?;
+    let reg = registration_overhead_bytes(per_rank_bytes, base_page_bytes, stripe)?;
+    let per_rank_accounting = RemoteArenaAccounting::for_arena(
+        RemoteArenaOwner::Kv,
+        per_rank_bytes,
+        reg,
+    );
+    let cost = per_rank_accounting.total_bytes();
+    let per_rank_remaining_bytes: Vec<u64> = per_rank_leftover_bytes
+        .iter()
+        .map(|&leftover| leftover - cost)
+        .collect();
+    let granted_cluster_bytes = per_rank_bytes
+        .checked_mul(num_ranks)
+        .ok_or(RemoteArenaContractError::Overflow)?;
+
+    Ok(SparkKvPlan {
+        requested_cluster_bytes: kv_quota_bytes,
+        per_rank_grant: Some(RemoteArenaGrant {
+            owner: RemoteArenaOwner::Kv,
+            bytes: per_rank_bytes_usize,
+        }),
+        granted_cluster_bytes,
+        per_rank_accounting,
+        per_rank_remaining_bytes,
+    })
+}
+
+/// Plans Spark RemoteArena grants in mandatory HostCache-first order (Decision #163 A2):
+/// 1. Reserves `remote-arena/kv` FIRST up to `kv_quota_bytes` (including exact registration overhead).
+/// 2. Reserves `remote-arena/engram` SECOND all-or-nothing from the remaining per-rank Spark RAM.
+///
+/// If remaining Spark RAM after HostCache is insufficient for the full Engram grant, HostCache
+/// keeps its full grant and `engram` returns [`SparkEngramPlan::Insufficient`].
+pub fn plan_spark_remote_arenas(
+    per_rank_leftover_bytes: &[u64],
+    kv_quota_bytes: u64,
+    column_map: &EngramColumnMap,
+    base_page_bytes: u64,
+) -> Result<SparkRemoteArenaPlan, RemoteArenaContractError> {
+    if per_rank_leftover_bytes.is_empty() {
+        return Err(RemoteArenaContractError::InvalidRankCount { ranks: 0 });
+    }
+    if per_rank_leftover_bytes.len() != column_map.num_ranks() {
+        return Err(RemoteArenaContractError::InvalidColumnLayout {
+            detail: format!(
+                "Spark leftover rank count {} differs from Engram column map ranks {}",
+                per_rank_leftover_bytes.len(),
+                column_map.num_ranks()
+            ),
+        });
+    }
+
+    // Phase 1 (FIRST): reserve `remote-arena/kv` up to the bounded HostCache quota.
+    let kv = plan_spark_kv_arena(per_rank_leftover_bytes, kv_quota_bytes, base_page_bytes)?;
+
+    // Phase 2 (SECOND): reserve `remote-arena/engram` all-or-nothing from remaining Spark RAM.
+    let engram_grant = column_map.per_rank_grant();
+    let engram_accounting = column_map.per_rank_accounting(base_page_bytes)?;
+    debug_assert_eq!(engram_accounting.other_bytes(), 0);
+    let required_bytes = engram_accounting.total_bytes();
+
+    let mut after_engram = Vec::with_capacity(kv.per_rank_remaining_bytes.len());
+    for (rank, &remaining_after_kv_bytes) in kv.per_rank_remaining_bytes.iter().enumerate() {
+        if remaining_after_kv_bytes < required_bytes {
+            let total_per_rank_accounting = kv.per_rank_accounting;
+            let per_rank_remaining_bytes = kv.per_rank_remaining_bytes.clone();
+            return Ok(SparkRemoteArenaPlan {
+                kv,
+                engram: SparkEngramPlan::Insufficient {
+                    rank,
+                    required_bytes,
+                    remaining_after_kv_bytes,
+                },
+                total_per_rank_accounting,
+                per_rank_remaining_bytes,
+            });
+        }
+        after_engram.push(remaining_after_kv_bytes - required_bytes);
+    }
+
+    let mut total_per_rank_accounting = kv.per_rank_accounting;
+    total_per_rank_accounting.add_assign(engram_accounting);
+    debug_assert_eq!(total_per_rank_accounting.other_bytes(), 0);
+    Ok(SparkRemoteArenaPlan {
+        kv,
+        engram: SparkEngramPlan::Granted {
+            grant: engram_grant,
+            per_rank_accounting: engram_accounting,
+            per_rank_remaining_bytes: after_engram.clone(),
+        },
+        total_per_rank_accounting,
+        per_rank_remaining_bytes: after_engram,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1274,6 +1550,143 @@ mod tests {
         assert!(matches!(
             stripe_location(0, 0),
             Err(RemoteArenaContractError::InvalidRankCount { ranks: 0 })
+        ));
+    }
+
+    #[test]
+    fn hostcache_first_spark_admission_grants_both_when_both_fit() {
+        let kv_quota = 32u64 << 30; // 32 GiB bounded HostCache auto cap
+        for row_bytes in [ENGRAM_FP8_ROW_BYTES, ENGRAM_NVFP4_ROW_BYTES] {
+            let map = EngramColumnMap::for_v41(row_bytes, 6).unwrap();
+            let engram_acc = map.per_rank_accounting(4096).unwrap();
+            // 40 GiB leftover per rank easily fits 5.334 GiB KV + 31.502 GiB FP8 (or 17.2 GiB NVFP4) Engram.
+            let leftovers = [40u64 << 30; 6];
+            let plan = plan_spark_remote_arenas(&leftovers, kv_quota, &map, 4096).unwrap();
+
+            // KV reserved FIRST up to the bounded quota.
+            let kv_grant = plan.kv.per_rank_grant.expect("KV must be granted");
+            assert_eq!(kv_grant.owner, RemoteArenaOwner::Kv);
+            assert_eq!(kv_grant.bytes % REMOTE_ARENA_THP_BYTES, 0);
+            assert!(plan.kv.granted_cluster_bytes >= kv_quota);
+            assert_eq!(plan.kv.per_rank_accounting.other_bytes(), 0);
+            assert_eq!(plan.kv.per_rank_accounting.kv_bytes, kv_grant.bytes as u64);
+            assert_eq!(plan.kv.per_rank_accounting.engram_bytes, 0);
+            assert!(plan.kv.per_rank_accounting.registration_bytes > 0);
+
+            // Engram reserved SECOND from remaining Spark RAM.
+            assert!(plan.engram_granted());
+            assert!(plan.engram_unavailable_reason().is_none());
+            let grants = plan.two_phase_grants();
+            assert_eq!(grants.len(), 2);
+            assert_eq!(grants[0].owner, RemoteArenaOwner::Kv);
+            assert_eq!(grants[1].owner, RemoteArenaOwner::Engram);
+            assert_eq!(grants[1].bytes, map.per_rank_arena_bytes());
+
+            // Named accounting has zero other_bytes and exact conservation on every rank.
+            let total = plan.total_per_rank_accounting;
+            assert_eq!(total.other_bytes(), 0);
+            assert_eq!(total.kv_bytes, kv_grant.bytes as u64);
+            assert_eq!(total.engram_bytes, engram_acc.engram_bytes);
+            assert_eq!(
+                total.registration_bytes,
+                plan.kv.per_rank_accounting.registration_bytes + engram_acc.registration_bytes
+            );
+            let names: Vec<&str> = total.named_entries().into_iter().map(|(n, _, _)| n).collect();
+            assert_eq!(
+                names,
+                vec![
+                    OWNER_REMOTE_ARENA_KV,
+                    OWNER_REMOTE_ARENA_ENGRAM,
+                    OWNER_REMOTE_ARENA_REGISTRATION,
+                ]
+            );
+            for (rank, &rem) in plan.per_rank_remaining_bytes.iter().enumerate() {
+                assert_eq!(rem + total.total_bytes(), leftovers[rank]);
+            }
+        }
+    }
+
+    #[test]
+    fn hostcache_first_protects_kv_grant_when_remaining_ram_cannot_fit_engram() {
+        let map = EngramColumnMap::for_v41(ENGRAM_FP8_ROW_BYTES, 6).unwrap();
+        let engram_req = map.per_rank_accounting(4096).unwrap().total_bytes();
+        let kv_quota = 32u64 << 30;
+        // 34 GiB/rank fits FP8 Engram (~31.502 GiB) alone, yet after reserving KV (~5.334 GiB/rank)
+        // only ~28.666 GiB/rank remains -> KV MUST keep its full grant and Engram MUST be Insufficient.
+        let mut leftovers = [40u64 << 30; 6];
+        leftovers[3] = 34u64 << 30;
+        assert!(leftovers[3] > engram_req, "sanity: Engram would fit if KV were starved");
+
+        let plan = plan_spark_remote_arenas(&leftovers, kv_quota, &map, 4096).unwrap();
+        let kv_grant = plan.kv.per_rank_grant.expect("KV must keep its full grant");
+        assert!(plan.kv.granted_cluster_bytes >= kv_quota);
+        assert_eq!(plan.two_phase_grants(), vec![kv_grant]);
+        assert!(!plan.engram_granted());
+        match plan.engram {
+            SparkEngramPlan::Insufficient {
+                rank,
+                required_bytes,
+                remaining_after_kv_bytes,
+            } => {
+                assert_eq!(rank, 3);
+                assert_eq!(required_bytes, engram_req);
+                assert_eq!(
+                    remaining_after_kv_bytes + plan.kv.per_rank_accounting.total_bytes(),
+                    leftovers[3]
+                );
+                assert!(remaining_after_kv_bytes < required_bytes);
+            }
+            SparkEngramPlan::Granted { .. } => panic!("Engram must not starve HostCache"),
+        }
+        let reason = plan.engram_unavailable_reason().unwrap();
+        assert!(reason.contains("rank 3") && reason.contains("HostCache"), "{reason}");
+        assert_eq!(plan.total_per_rank_accounting, plan.kv.per_rank_accounting);
+        assert_eq!(plan.total_per_rank_accounting.other_bytes(), 0);
+        assert_eq!(plan.total_per_rank_accounting.engram_bytes, 0);
+
+        // Zero KV requested -> exact same tight Spark RAM grants Engram cleanly!
+        let zero_kv = plan_spark_remote_arenas(&leftovers, 0, &map, 4096).unwrap();
+        assert_eq!(zero_kv.kv.per_rank_grant, None);
+        assert_eq!(zero_kv.kv.granted_cluster_bytes, 0);
+        assert!(zero_kv.engram_granted());
+        assert_eq!(zero_kv.two_phase_grants(), vec![map.per_rank_grant()]);
+        assert_eq!(zero_kv.total_per_rank_accounting.kv_bytes, 0);
+        assert_eq!(zero_kv.total_per_rank_accounting.engram_bytes, map.per_rank_arena_bytes() as u64);
+        assert_eq!(zero_kv.total_per_rank_accounting.other_bytes(), 0);
+    }
+
+    #[test]
+    fn hostcache_first_caps_kv_to_available_stripes_and_rejects_invalid_inputs() {
+        let map = EngramColumnMap::for_v41(ENGRAM_NVFP4_ROW_BYTES, 6).unwrap();
+        // Only 10 MiB leftover per rank with 32 GiB quota -> KV gets 4 stripes (8 MiB + 4 KiB reg;
+        // 5 stripes = 10 MiB + 4 KiB reg > 10 MiB), Engram is Insufficient.
+        let tight = [10u64 << 20; 6];
+        let plan = plan_spark_remote_arenas(&tight, 32u64 << 30, &map, 4096).unwrap();
+        let kv_grant = plan.kv.per_rank_grant.expect("4 stripes must fit in 10 MiB");
+        assert_eq!(kv_grant.bytes, 8 << 20);
+        assert_eq!(plan.kv.granted_cluster_bytes, 6 * (8u64 << 20));
+        assert!(plan.kv.per_rank_accounting.total_bytes() <= tight[0]);
+        assert!(!plan.engram_granted());
+        assert_eq!(plan.total_per_rank_accounting.other_bytes(), 0);
+
+        // Less than 1 stripe + registration -> KV grant is None (0 bytes).
+        let tiny = [REMOTE_ARENA_THP_BYTES as u64; 6];
+        let kv_only = plan_spark_kv_arena(&tiny, 32u64 << 30, 4096).unwrap();
+        assert_eq!(kv_only.per_rank_grant, None);
+        assert_eq!(kv_only.per_rank_remaining_bytes, tiny.to_vec());
+
+        // Invalid inputs fail closed.
+        assert!(matches!(
+            plan_spark_kv_arena(&[], 1 << 30, 4096),
+            Err(RemoteArenaContractError::InvalidRankCount { ranks: 0 })
+        ));
+        assert!(matches!(
+            plan_spark_kv_arena(&tight, 1 << 30, 0),
+            Err(RemoteArenaContractError::InvalidBasePageSize { page_bytes: 0 })
+        ));
+        assert!(matches!(
+            plan_spark_remote_arenas(&[40u64 << 30; 4], 32u64 << 30, &map, 4096),
+            Err(RemoteArenaContractError::InvalidColumnLayout { .. })
         ));
     }
 }
