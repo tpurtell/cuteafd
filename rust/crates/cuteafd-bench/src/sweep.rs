@@ -2711,6 +2711,7 @@ mod tests {
         cold_header: bool,
         auth_header: Option<String>,
         cached_tokens: u64,
+        received_at: std::time::Instant,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2747,6 +2748,21 @@ mod tests {
         Arc<std::sync::Mutex<Vec<RecordedChat>>>,
         std::thread::JoinHandle<()>,
     ) {
+        spawn_prefix_caching_sweep_server_with_gate(cold_mode, prefix_cache, stats_captures, chat_delay_ms, None)
+    }
+
+    fn spawn_prefix_caching_sweep_server_with_gate(
+        cold_mode: ColdHeaderMode,
+        prefix_cache: bool,
+        stats_captures: Vec<u64>,
+        chat_delay_ms: u64,
+        concurrent_chats: Option<usize>,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<AtomicBool>,
+        Arc<std::sync::Mutex<Vec<RecordedChat>>>,
+        std::thread::JoinHandle<()>,
+    ) {
         use std::collections::HashSet;
         use std::io::{BufRead, BufReader, Read, Write};
         use std::sync::atomic::Ordering;
@@ -2760,6 +2776,7 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::<RecordedChat>::new()));
         let cache = Arc::new(Mutex::new(HashSet::<String>::new()));
         let stats_idx = Arc::new(Mutex::new(0usize));
+        let chat_arrived = Arc::new(std::sync::Condvar::new());
         let (stop, seen) = (done.clone(), log.clone());
         let server = std::thread::spawn(move || {
             let mut workers = Vec::new();
@@ -2774,6 +2791,7 @@ mod tests {
                 let seen = seen.clone();
                 let cache = cache.clone();
                 let stats_idx = stats_idx.clone();
+                let chat_arrived = chat_arrived.clone();
                 let stats_captures = stats_captures.clone();
                 workers.push(std::thread::spawn(move || {
                     let mut socket = socket;
@@ -2854,7 +2872,14 @@ mod tests {
                                     0
                                 }
                             };
-                            seen.lock().unwrap().push(RecordedChat { prompt, cold_header, auth_header, cached_tokens });
+                            {
+                                let mut records = seen.lock().unwrap();
+                                records.push(RecordedChat {
+                                    prompt, cold_header, auth_header, cached_tokens,
+                                    received_at: std::time::Instant::now(),
+                                });
+                                chat_arrived.notify_all();
+                            }
                             let first = json!({"choices":[{"delta":{"content":"hello "}}]});
                             let second = json!({"choices":[{"delta":{"content":"world"}, "finish_reason":"stop"}],
                                 "usage":{"prompt_tokens":72, "completion_tokens":11,
@@ -2864,6 +2889,16 @@ mod tests {
                             let c1 = format!("data: {first}\n\n");
                             write!(socket, "{:x}\r\n{c1}\r\n", c1.len()).unwrap();
                             socket.flush().unwrap();
+                            // Neither request can finish until every member of this wave has
+                            // arrived. A generous watchdog diagnoses accidental serialization.
+                            if let Some(count) = concurrent_chats {
+                                let (records, _) = chat_arrived.wait_timeout_while(
+                                    seen.lock().unwrap(),
+                                    std::time::Duration::from_secs(30),
+                                    |records| records.len() < count,
+                                ).unwrap();
+                                assert!(records.len() >= count, "concurrent wave did not arrive");
+                            }
                             if chat_delay_ms > 0 {
                                 std::thread::sleep(std::time::Duration::from_millis(chat_delay_ms));
                             }
@@ -2905,21 +2940,29 @@ mod tests {
     #[test]
     fn wave_cold_records_send_offset_before_request_completion_for_concurrent_waves() {
         use std::sync::atomic::Ordering;
-        let (addr, done, log, server) = spawn_prefix_caching_sweep_server(ColdHeaderMode::Honour, vec![], 40);
+        let (addr, done, log, server) = spawn_prefix_caching_sweep_server_with_gate(
+            ColdHeaderMode::Honour, true, vec![], 0, Some(2),
+        );
         let client = Client::new(&format!("http://{addr}"), None, Default::default());
         let bodies = vec![plain(&client, "prompt-a", 8), plain(&client, "prompt-b", 8)];
         let results: Vec<Timed> = wave_cold(&client, bodies).into_iter().collect::<Result<Vec<_>>>().unwrap();
         done.store(true, Ordering::Relaxed);
         server.join().unwrap();
         assert_eq!(results.len(), 2);
-        for timed in &results {
-            // `sent` must be the launch offset (near 0), never the >=40ms total request duration.
-            assert!(timed.sent < 0.025, "sent offset was {}, expected < 0.025s", timed.sent);
-            assert!(timed.chat.timing.decode_s >= 0.035, "expected real streamed decode delay");
-            assert_eq!(timed.chat.timing.cached_tokens, 0);
-        }
+        let start = crate::panels::common::LAST_WAVE_START.get().expect("wave start");
         let seen = log.lock().unwrap();
         assert_eq!(seen.len(), 2);
+        for (timed, prompt) in results.iter().zip(["prompt-a", "prompt-b"]) {
+            let request = seen.iter().find(|r| r.prompt == prompt).expect("request received");
+            // The send offset must precede the server's receipt of the request,
+            // independent of how long either thread was descheduled. Both responses
+            // are gated on both arrivals, so request completion cannot satisfy this.
+            assert!(timed.sent >= 0.0 && timed.sent <= (request.received_at - start).as_secs_f64(),
+                "send offset {} was not captured before arrival of {prompt}", timed.sent);
+            assert_eq!(timed.chat.content, "hello world");
+            assert_eq!(timed.chat.timing.completion_tokens, 11);
+            assert_eq!(timed.chat.timing.cached_tokens, 0);
+        }
         assert!(seen.iter().all(|r| r.cold_header && r.cached_tokens == 0));
     }
 

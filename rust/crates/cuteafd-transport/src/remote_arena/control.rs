@@ -432,15 +432,22 @@ fn read_len_frame_until<T: for<'de> Deserialize<'de>>(
     stream: &mut TcpStream,
     deadline: Instant,
 ) -> Result<T, RemoteArenaControlError> {
-    let mut len_buf = [0u8; 4];
-    read_exact_until(stream, &mut len_buf, deadline)?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 || len > MAX_REMOTE_ARENA_CONTROL_FRAME_BYTES {
-        return Err(RemoteArenaControlError::InvalidFrameLength { bytes: len });
-    }
-    let mut payload = vec![0u8; len];
-    read_exact_until(stream, &mut payload, deadline)?;
-    Ok(serde_json::from_slice(&payload)?)
+    #[cfg(test)]
+    let read_started = Instant::now();
+    let result = (|| {
+        let mut len_buf = [0u8; 4];
+        read_exact_until(stream, &mut len_buf, deadline)?;
+        let len = u32::from_be_bytes(len_buf) as usize;
+        if len == 0 || len > MAX_REMOTE_ARENA_CONTROL_FRAME_BYTES {
+            return Err(RemoteArenaControlError::InvalidFrameLength { bytes: len });
+        }
+        let mut payload = vec![0u8; len];
+        read_exact_until(stream, &mut payload, deadline)?;
+        Ok(serde_json::from_slice(&payload)?)
+    })();
+    #[cfg(test)]
+    tests::record_deadline_read(stream, deadline, read_started, &result);
+    result
 }
 
 fn negotiate_read_depth(
@@ -5880,6 +5887,72 @@ mod tests {
         );
     }
 
+    // Observe the absolute deadline and outcome at the actual framed read, not
+    // at its caller. Filter by each fixture's addresses so concurrently running
+    // control tests cannot contribute records.
+    #[derive(Debug, Clone, Copy)]
+    struct DeadlineRead {
+        peer: SocketAddr,
+        deadline: Instant,
+        started: Instant,
+        timed_out: bool,
+        ok: bool,
+    }
+
+    static DEADLINE_READS: Mutex<Option<([SocketAddr; 3], Vec<DeadlineRead>)>> = Mutex::new(None);
+
+    pub(super) fn record_deadline_read<T>(
+        stream: &TcpStream,
+        deadline: Instant,
+        started: Instant,
+        result: &Result<T, RemoteArenaControlError>,
+    ) {
+        let Ok(peer) = stream.peer_addr() else { return };
+        let mut observation = DEADLINE_READS.lock().unwrap();
+        if let Some((peers, reads)) = observation.as_mut() {
+            if peers.contains(&peer) {
+                reads.push(DeadlineRead {
+                    peer,
+                    deadline,
+                    started,
+                    timed_out: matches!(result, Err(RemoteArenaControlError::Io(err))
+                        if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)),
+                    ok: result.is_ok(),
+                });
+            }
+        }
+    }
+
+    struct DeadlineReadGuard;
+    impl DeadlineReadGuard {
+        fn start(peers: [SocketAddr; 3]) -> Self {
+            assert!(DEADLINE_READS.lock().unwrap().replace((peers, vec![])).is_none());
+            Self
+        }
+
+        fn assert_shared_deadline(&self, started: Instant, budget: Duration) {
+            let (peers, reads) = DEADLINE_READS.lock().unwrap().as_ref().unwrap().clone();
+            assert_eq!(reads.len(), 3, "one cleanup read per rank: {reads:?}");
+            let deadline = reads[0].deadline;
+            assert!(deadline >= started + budget, "{reads:?}");
+            for (rank, peer) in peers.iter().enumerate() {
+                let read = reads.iter().find(|r| &r.peer == peer)
+                    .expect("every rank must execute its cleanup read");
+                assert_eq!(read.deadline, deadline, "all ranks share one absolute deadline: {reads:?}");
+                assert!(deadline.saturating_duration_since(read.started) <= budget,
+                    "cleanup must not inherit the Phase-1 timeout: {reads:?}");
+                assert_eq!(read.ok, rank == 0, "{reads:?}");
+                assert_eq!(read.timed_out, rank != 0, "{reads:?}");
+            }
+        }
+    }
+    impl Drop for DeadlineReadGuard {
+        fn drop(&mut self) {
+            // Also clear on assertion failure, without poisoning later tests.
+            DEADLINE_READS.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
+    }
+
     /// Review #1305 Finding 2: partial-commit rollback (`attach_kv` AND
     /// `finish_engram_fill_and_attach_serving`) MUST bound BOTH uncommitted `Abort` and committed
     /// `RemoteArenaRelease` to ONE single end-to-end cleanup deadline (never stalling for the
@@ -5891,16 +5964,15 @@ mod tests {
         let _guard = thp_lifecycle_test_guard();
         let fabric = MockControlFabric::new();
         let initiator = fabric.initiator_driver();
-        let budget = Duration::from_millis(250);
-        // Deliberately use a 60 s control timeout so any leaked Phase-1 timeout on `Abort` would
-        // immediately blow past the 700 ms assertion!
+        let budget = Duration::from_secs(3);
+        // Use a deliberately different Phase-1 timeout. Inspect the actual
+        // I/O deadlines, not caller elapsed time, to detect an accidental reset.
         let client = RemoteArenaClusterClient::new(Arc::clone(&initiator))
             .with_timeout(Duration::from_secs(60))
             .with_post_commit_release_deadline(budget);
 
         let wait_until_stopped = |flag: &Arc<AtomicBool>| {
-            let max_wait = Instant::now() + Duration::from_secs(5);
-            while !flag.load(Ordering::Acquire) && Instant::now() < max_wait {
+            while !flag.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(10));
             }
         };
@@ -6044,12 +6116,12 @@ mod tests {
                 },
             ];
 
+            let trace = DeadlineReadGuard::start([s0.addr, a1, a2]);
             let started = Instant::now();
             let err = client
                 .attach_kv(&peers, REMOTE_ARENA_THP_BYTES, EngineConfig::default())
                 .err()
                 .expect("partial Commit(Kv) failure must return Err");
-            let elapsed = started.elapsed();
             stop.store(true, Ordering::Release);
             t1.join().unwrap();
             t2.join().unwrap();
@@ -6065,10 +6137,7 @@ mod tests {
             );
             assert_eq!(fabric.live_remote_mr_count(), 0);
             assert_eq!(fabric.live_responder_qp_sets(), 0);
-            assert!(
-                elapsed >= Duration::from_millis(200) && elapsed < Duration::from_millis(700),
-                "partial-commit Abort + Release rollback must finish within one 250ms budget (elapsed={elapsed:?})"
-            );
+            trace.assert_shared_deadline(started, budget);
             drop(s0);
         }
 
@@ -6204,6 +6273,7 @@ mod tests {
                 },
             ];
 
+            let trace = DeadlineReadGuard::start([s0.addr, a1, a2]);
             let started = Instant::now();
             let err = client
                 .finish_engram_fill_and_attach_serving(
@@ -6214,7 +6284,6 @@ mod tests {
                 )
                 .err()
                 .expect("partial CommitServing failure must return Err");
-            let elapsed = started.elapsed();
             stop.store(true, Ordering::Release);
             t1.join().unwrap();
             t2.join().unwrap();
@@ -6230,10 +6299,7 @@ mod tests {
             );
             assert_eq!(fabric.live_remote_mr_count(), 0);
             assert_eq!(fabric.live_responder_qp_sets(), 0);
-            assert!(
-                elapsed >= Duration::from_millis(200) && elapsed < Duration::from_millis(700),
-                "partial CommitServing Abort + Release rollback must finish within one 250ms budget (elapsed={elapsed:?})"
-            );
+            trace.assert_shared_deadline(started, budget);
             drop(s0);
         }
     }

@@ -56,6 +56,13 @@ pub fn sized_prompt(ctx: &Ctx<'_>, seed: u64, tokens: u64, question: &str) -> St
     format!("[{}] Read the notes below.\n\n{}\n\n{question}", nonce(), corpus(seed, words))
 }
 
+// Tests comparing launch offsets to mock-server events need the exact wave origin,
+// not a second clock measured before the worker threads are spawned.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LAST_WAVE_START: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
 /// One request of a concurrent wave, on the wave's clock.
 #[derive(Debug, Clone)]
 pub struct Timed {
@@ -101,6 +108,8 @@ fn spawn_wave<T: Send>(
     call: impl Fn(&Client, T) -> Result<Chat> + Sync,
 ) -> Vec<Result<Timed>> {
     let start = Instant::now();
+    #[cfg(test)]
+    LAST_WAVE_START.set(Some(start));
     std::thread::scope(|scope| {
         let call = &call;
         let handles: Vec<_> = items.into_iter().map(|item| {

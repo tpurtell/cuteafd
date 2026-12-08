@@ -1307,6 +1307,7 @@ Committed_AS:     1000000 kB\n"
         max_msg_sz: u32,
         cq: VecDeque<CuteafdRemoteArenaWc>,
         auto_complete: bool,
+        complete_on_poll: bool,
         fail_after_wrs: Option<usize>,
         wrs_executed: usize,
         poll_calls: usize,
@@ -1336,6 +1337,7 @@ Committed_AS:     1000000 kB\n"
                 max_msg_sz,
                 cq: VecDeque::new(),
                 auto_complete: true,
+                complete_on_poll: false,
                 fail_after_wrs: None,
                 wrs_executed: 0,
                 poll_calls: 0,
@@ -1500,6 +1502,9 @@ Committed_AS:     1000000 kB\n"
         }
         fn poll(&mut self, out: &mut [CuteafdRemoteArenaWc]) -> Result<usize, RemoteArenaError> {
             self.poll_calls += 1;
+            if self.complete_on_poll {
+                self.complete_all_qps();
+            }
             let mut n = 0usize;
             while n < out.len() {
                 let Some(wc) = self.cq.pop_front() else {
@@ -3057,26 +3062,23 @@ Committed_AS:     1000000 kB\n"
                 .start_read(&cached_ids, &slots, Some(hold), &uncached_ids, ReadPriority::Prefill)
                 .unwrap();
 
-            let start_barrier = complete_async.then(|| Arc::new(std::sync::Barrier::new(2)));
-            let helper = start_barrier.as_ref().map(|barrier| {
-                let comp_engines = engines.clone();
-                let b = Arc::clone(barrier);
-                std::thread::spawn(move || {
-                    b.wait();
-                    std::thread::yield_now();
-                    for eng in &comp_engines {
-                        eng.lock().unwrap().backend_mut().complete_all_qps();
-                    }
-                })
-            });
+            // Keep reads deferred through submission. The healthy mock delivers CQEs
+            // on the drain's first poll, rather than racing a helper thread against
+            // the short wall-clock grace. The hung mock never completes normally.
+            let polls_before_drop: Vec<_> = engines.iter().map(|eng| {
+                let mut eng = eng.lock().unwrap();
+                let backend = eng.backend_mut();
+                assert!(backend.qps.iter().any(|qp| !qp.sq.is_empty()));
+                backend.complete_on_poll = complete_async;
+                backend.poll_calls
+            }).collect();
 
-            // Drop `active` early without calling `finish()`!
-            if let Some(ref b) = start_barrier {
-                b.wait();
-            }
+            // Drop early without calling finish: retirement must happen in Drop.
             drop(active);
-            if let Some(h) = helper {
-                h.join().unwrap();
+            for (eng, before) in engines.iter().zip(polls_before_drop) {
+                let eng = eng.lock().unwrap();
+                assert!(eng.backend().poll_calls > before, "Drop must poll pending work");
+                assert_eq!(eng.is_terminal(), !complete_async);
             }
 
             assert_eq!(
