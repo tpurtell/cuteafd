@@ -1205,3 +1205,64 @@ mod tests {
         }
     }
 }
+
+/// #445 pilot-only load check (not for landing): every safetensors file in
+/// `MCQ_PILOT_OUTPUT` goes through the loader's FITQ storage derivation; markers
+/// must hold their width, row scales must be finite and positive, and the routed
+/// experts must classify as uniform FITQ.
+#[cfg(test)]
+mod pilot_load_check {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn mcq_fitq_pilot_output_loads() {
+        let dir = std::path::PathBuf::from(std::env::var("MCQ_PILOT_OUTPUT").expect("MCQ_PILOT_OUTPUT"));
+        let mut files = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "safetensors")).collect::<Vec<_>>();
+        files.sort();
+        assert!(!files.is_empty());
+        for path in files {
+            let headers = crate::read_safetensors_metadata(&path).unwrap();
+            let derived = derive_storage_map(&headers).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let mut counts = BTreeMap::<(&'static str, usize), usize>::new();
+            for module in derived.values() {
+                assert_eq!(module.codebook, Exl3Codebook::Fitq, "{}", path.display());
+                *counts.entry((module.codebook.native_name(module.bits), module.bits)).or_default() += 1;
+            }
+            let file = std::fs::File::open(&path).unwrap();
+            let read = |h: &SafetensorsTensorMetadata| {
+                use std::os::unix::fs::FileExt;
+                let mut buffer = vec![0u8; h.byte_length as usize];
+                file.read_exact_at(&mut buffer, h.byte_offset).unwrap();
+                buffer
+            };
+            let (mut markers, mut srows) = (0usize, 0usize);
+            for header in &headers {
+                let Some((stem, suffix)) = header.name.rsplit_once('.') else { continue };
+                match suffix {
+                    "fitq" => {
+                        markers += 1;
+                        assert_eq!(u32::from_le_bytes(read(header).try_into().unwrap()),
+                            Exl3Codebook::Fitq.marker_value(derived[stem].bits), "{stem}");
+                    }
+                    "fitq_srow" => {
+                        srows += 1;
+                        assert!(read(header).chunks_exact(2).map(|h| u16::from_le_bytes([h[0], h[1]]))
+                            .all(|h| h & 0x8000 == 0 && h & 0x7fff != 0 && h & 0x7c00 != 0x7c00), "{stem}");
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(markers, derived.len());
+            assert_eq!(srows, derived.len());
+            let checkpoint = crate::plan::Checkpoint { view: None, snapshot: Default::default(), config: Value::Null,
+                quantize_config: None, weight_map: BTreeMap::new(),
+                tensors: headers.iter().map(|h| crate::plan::checkpoint::CheckpointTensor { shard: path.display().to_string(), meta: h.clone() }).collect(),
+                missing_shards: Vec::new(), shard_bytes: 0 };
+            let routed = classify_routed_exl3_codebook(&checkpoint, "GLM Flash", |n| n.contains(".mlp.experts.")).unwrap();
+            println!("{}: {} tensors, {} EXL3 modules {:?}, routed {:?}",
+                path.file_name().unwrap().to_string_lossy(), headers.len(), derived.len(), counts, routed);
+        }
+    }
+}
