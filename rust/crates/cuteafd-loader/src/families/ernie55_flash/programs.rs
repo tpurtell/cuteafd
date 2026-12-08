@@ -280,8 +280,10 @@ impl MlaContract {
         let attention = self.name.starts_with("ernie55_mla_attention_") || self.name.starts_with("ernie55_context_partial_");
         let phase = self.name == "ernie55_mla_phase";
         // A shared MLA Option (a) program takes the shared binding's scalars (`lli`, `lli`, `li`).
-        let bms = cuteafd_core::MlaBmsProgram::ALL.into_iter().rev()
-            .find(|program| self.name.starts_with(&format!("ernie55_{}_", program.stem())));
+        // The longest matching stem: `mla_bms_seal` is a prefix of `mla_bms_seal_from`.
+        let bms = cuteafd_core::MlaBmsProgram::ALL.into_iter()
+            .filter(|program| self.name.starts_with(&format!("ernie55_{}_", program.stem())))
+            .max_by_key(|program| program.stem().len());
         let bms_kinds = bms.map(cuteafd_core::MlaBmsProgram::scalar_kinds);
         let scalars: &[u8] = match (self.name.as_str(), &bms_kinds) {
             (_, Some(kinds)) => kinds,

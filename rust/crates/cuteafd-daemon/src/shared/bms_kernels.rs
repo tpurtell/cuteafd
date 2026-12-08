@@ -459,6 +459,7 @@ impl BmsPageSealer for ProgramSealer<'_> {
                     unsafe { rank.device.library.copy_h2d_reserved(rank.list, &lists.bytes, rank.stream)? };
                     uploaded[index] = Some(lists.bytes.clone());
                 }
+                drop(uploaded);
                 for plane in layers.iter().flatten() {
                     // SAFETY: `RankSealer::new`'s contract: the planes are views of this rank's
                     // pool, staging and launch rows at their programs' extents, live for the
