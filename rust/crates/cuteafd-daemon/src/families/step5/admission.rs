@@ -499,6 +499,7 @@ mod tests {
     fn check_joint_spark_owners(kind: &str, report: &plan::PlanReport,
         view: &plan::checkpoint::CheckpointView, catalog: &cuteafd_loader::OfficialV41Catalog,
         sparks: usize) -> Result<()> {
+        use anyhow::Context;
         use cuteafd_core::memory_layout::{Category, DeviceKind};
         use crate::shared::placement::SparkAdmission;
         let placement = report.solver_placement.as_ref().context("joint placement")?;
