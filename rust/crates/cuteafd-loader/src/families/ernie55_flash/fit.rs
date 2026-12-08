@@ -636,9 +636,6 @@ impl FitRequest {
         ensure!(sparks != 0 || !matches!(self.onboard, Onboard::Layers(n) if n != cfg.routed_layers().len()),
             "ERNIE TP2 requires all {} routed layers on RTX", cfg.routed_layers().len());
         ensure!(self.decode_rows > 0 && self.decode_rows <= 64, "ERNIE decode row capacity");
-        ensure!(!self.formats.mla.is_bms() || self.attention != crate::placement::AttentionPlacement::Context,
-            "ERNIE MLA_KV_CACHE={} has no ContextSplit page writer: use ATTENTION_PLACEMENT=layers on two RTX",
-            self.formats.mla.label());
         let limits = serving_prefill_limits(self.drafter, sparks);
         ensure!(self.stage_rows >= self.decode_rows as usize && self.stage_rows.is_multiple_of(64),
             "ERNIE eager serving requires page-aligned intake units covering the decode rows");
@@ -1160,8 +1157,9 @@ pub(crate) fn prepare_fit(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInp
             (request.attention == crate::placement::AttentionPlacement::Context).then_some(request.formats.mla),
             request.formats.mla.is_bms())?;
         target_pinned.push(super::execution::ordered_h2d_pinned_bytes(request.stage_rows, context,
-            w.mla_stride, gpus, work.ordinary_slots, request.state_slots, request.formats.mla.is_bms())? +
-            if request.attention == crate::placement::AttentionPlacement::Context { (context.div_ceil(256)*4) as u64 } else { 0 });
+            w.mla_stride, gpus, work.ordinary_slots, request.state_slots, request.formats.mla.is_bms(),
+            (request.attention == crate::placement::AttentionPlacement::Context)
+                .then_some((request.formats.mla, request.decode_rows as usize)))?);
         let ordinary = (work.ordinary as u64).checked_mul(work.ordinary_slots as u64)
             .context("ERNIE ordinary slot extent overflow")?;
         let target_cache = super::execution::TargetCacheGeometry::for_rank(cfg, gpu, gpus,

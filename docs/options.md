@@ -1688,8 +1688,11 @@ kernels the exporter adds exactly the programs a launch loads (ERNIE's pre-pass 
 `ernie55_mla_bms_latent[_s640]`; Hy4 and Hy4-flash one-GPU `hy4_`/`hy4f_` ones only), with no
 `*_live` twins, so `DECODE_GRAPH_BUCKETS=auto` keeps a BMS launch exact-row; an older pin exports
 none, so the launch refuses. Prefix marks carry each slot's staged open page (rows past the mark
-zeroed), so restores and host offload are exact. ERNIE BMS also refuses `ATTENTION_PLACEMENT=context` (no ContextSplit page writer; use
-`layers` on two RTX), and Hy4 and Hy4-flash BMS run on one GPU. BMS launches never pack prefill
+zeroed), so restores and host offload are exact. ERNIE BMS also runs with
+`ATTENTION_PLACEMENT=context` on two RTX: a layer's owner writes, stages and seals its pages in
+both parity banks (the peer's by P2P), its prefill gathers whole pages with their headers
+(`ernie55_context_gather_<tag>`) and each rank's decode partial reads its own pages
+(`ernie55_context_partial_<tag>`). Hy4 and Hy4-flash BMS run on one GPU. BMS launches never pack prefill
 calls, and a call resuming mid-page runs that page's rows as its own first unit. GLM's engines
 still refuse a BMS launch at engine startup when every program is exported, after naming any
 absent or mismatched one: they do not launch the BMS writer and seals yet, so they would serve
