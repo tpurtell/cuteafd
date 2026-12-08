@@ -6,13 +6,20 @@ use super::{
     engine::{BmsCandidateRoles, Capacity, Engine},
     prefix::Placement,
     programs,
+    storage::CacheLayout,
 };
 use crate::shared::{
     memory::device::Device,
-    prefix::budget::{host_memory, HostMemory},
+    prefix::{
+        budget::{host_memory, HostMemory},
+        HostCopyEngine,
+    },
 };
 use anyhow::{ensure, Context, Result};
-use cuteafd_engine::prefix::{MarkSlot, PrefixFamily, RefPagePool};
+use cuteafd_engine::prefix::{
+    After, FamilyLayout, MarkSlot, MarkStore, PrefixCache, PrefixConfig, PrefixFamily, RefPagePool,
+    ReuseRule, SnapshotKind,
+};
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader::{
     families::lfm3::{
@@ -29,6 +36,7 @@ use std::{
     ops::Range,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    rc::Rc,
 };
 
 const CONTEXT: usize = 8192;
@@ -132,9 +140,14 @@ impl Fixtures {
         // Read pinned JSON once; selected inventory validates its actual ABI.
         let manifest =
             read_pinned_json(&manifest_path, &digest_env("LFM3_BMS_MANIFEST_SHA256", 64)?)?;
+        let lock: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../third_party/sparkinfer.lock.json"
+        )))?;
+        let pinned = digest_env("LFM3_BMS_PIN", 40)?;
         ensure!(
-            manifest["sparkinfer_revision"] == digest_env("LFM3_BMS_PIN", 40)?,
-            "qualification pin mismatch"
+            manifest["sparkinfer_revision"] == pinned && lock["revision"] == pinned,
+            "qualification pin differs from the manifest or the compiled source lock"
         );
 
         let snapshot = fs::canonicalize(path("LFM3_TEST_SNAPSHOT")?)?;
@@ -257,6 +270,7 @@ fn solve(
     host: HostMemory,
     scratch: usize,
     logical: Option<u64>,
+    host_prefix: Option<(u64, u64)>,
 ) -> Result<(Capacity, RequestShape, CandidateAdmission, p::ResolvedPlan)> {
     let world = samples.len();
     let mut budgets = Vec::new();
@@ -303,7 +317,7 @@ fn solve(
             device_sampling: false,
             peer_diagnostics: cuteafd_loader::serving_capacity::peer_wait_diagnostics(),
             weight_limit: crate::shared::memory::budget::resident_weight_limit(),
-            host_prefix: None,
+            host_prefix,
             graphs: &graphs,
         },
         budgets,
@@ -346,6 +360,207 @@ fn solve(
     ))
 }
 
+/// Derive the diagnostic host retention class sizes from the actual candidate
+/// cache constructor, rather than multiplying an unrotated K1 record size.
+fn planned_host_layout(
+    f: &Fixtures,
+    formats: KvFormats,
+    world: usize,
+    shape: RequestShape,
+    admission: &CandidateAdmission,
+) -> Result<FamilyLayout> {
+    let cfg = Config::parse(&f.checkpoint)?;
+    let layouts = (0..world)
+        .map(|rank| CacheLayout::new_bms_candidate(&cfg, formats, world, rank, shape, admission))
+        .collect::<Result<Vec<_>>>()?;
+    for layout in &layouts {
+        ensure!(
+            layout.pages == shape.pages
+                && layout.slots == shape.slots
+                && layout.identity == admission.identity,
+            "candidate layout drift"
+        );
+    }
+    let layout = FamilyLayout {
+        page_rows: 64,
+        pages: shape.pages,
+        page_bytes: layouts.iter().map(|l| l.page_bytes).sum(),
+        mark_bytes: layouts.iter().map(|l| l.mark_bytes).sum(),
+        draft_bytes: 0,
+        draft_page_bytes: 0,
+        rule: ReuseRule::EXACT,
+        mark_store: MarkStore::Arena,
+        page_owners: Default::default(),
+    };
+    ensure!(
+        layout.host_geometry() == admission.host_geometry,
+        "runtime page/mark classes differ from host admission"
+    );
+    Ok(layout)
+}
+
+/// One bounded retained conversation at the admitted context plus the shared
+/// geometry's prescribed overage, with no live host-memory discovery.
+fn host_probe_config(layout: &FamilyLayout) -> Result<cuteafd_hostcache::config::Config> {
+    let geometry = layout.host_geometry();
+    let chunk_bytes = geometry.chunk_bytes();
+    let bytes = geometry
+        .required_bytes(CONTEXT as u64, SLOTS as u64, chunk_bytes)
+        .context("host prefix quota overflow")?;
+    let host = cuteafd_hostcache::config::Config {
+        bytes,
+        chunk_bytes,
+        min_tokens: 1,
+        max_tokens: CONTEXT as u32,
+        ..Default::default()
+    };
+    host.validate()?;
+    Ok(host)
+}
+
+fn verify_host_owners(
+    admission: &CandidateAdmission,
+    plan: &p::ResolvedPlan,
+    host: &cuteafd_hostcache::config::Config,
+) -> Result<()> {
+    let owners = admission.host_prefix_owners(host.bytes)?;
+    let actual = plan
+        .facts
+        .allocations
+        .iter()
+        .filter(|a| a.id.starts_with("lfm3.host-prefix."))
+        .collect::<Vec<_>>();
+    ensure!(
+        actual.len() == owners.len() && owners.len() as u64 == host.bytes / host.chunk_bytes,
+        "missing or duplicate host-prefix chunk"
+    );
+    for owner in owners {
+        ensure!(
+            actual
+                .iter()
+                .filter(|a| a.id == owner.id
+                    && a.location == p::Location::PINNED
+                    && a.bytes == owner.bytes
+                    && a.bytes == host.chunk_bytes
+                    && a.view.is_none()
+                    && a.lifetime == owner.lifetime
+                    && a.category == owner.category)
+                .count()
+                == 1,
+            "host prefix chunk drift: {}",
+            owner.id
+        );
+    }
+    Ok(())
+}
+
+fn host_config_for_candidate(
+    f: &Fixtures,
+    formats: KvFormats,
+    world: usize,
+    scratch: usize,
+) -> Result<(FamilyLayout, cuteafd_hostcache::config::Config)> {
+    let shape = RequestShape {
+        slots: SLOTS,
+        pages: SLOTS * CONTEXT / 64,
+        mark_slots: MARKS,
+        rows: ROWS,
+        head_rows: HEADS,
+        context: CONTEXT,
+        decode_rows: HEADS,
+        prefill_waves: 1,
+    };
+    let admission = CandidateAdmission::new(
+        &Config::parse(&f.checkpoint)?,
+        formats,
+        world,
+        shape,
+        scratch,
+    )?;
+    let layout = planned_host_layout(f, formats, world, shape, &admission)?;
+    let host = host_probe_config(&layout)?;
+    Ok((layout, host))
+}
+
+#[test]
+#[ignore = "real checkpoint and role; deterministic CPU host-prefix admission only"]
+fn bms_qualification_host_plan_dry_run() -> Result<()> {
+    let f = Fixtures::open()?;
+    let _role = PrivateRole::stage()?;
+    let memory = HostMemory {
+        total: 128 << 30,
+        available: 96 << 30,
+    };
+    for world in [1, 2] {
+        let samples = vec![(94 << 30, 96 << 30); world];
+        for full in ["i4m", "i8:i4m"] {
+            let (formats, inv) = f.inventory(world, full)?;
+            let (expected_layout, host) =
+                host_config_for_candidate(&f, formats, world, inv.scratch_bytes)?;
+            let (_, _, _, baseline) =
+                solve(&f, formats, &samples, memory, inv.scratch_bytes, None, None)?;
+            let (cap, shape, admission, plan) = solve(
+                &f,
+                formats,
+                &samples,
+                memory,
+                inv.scratch_bytes,
+                None,
+                Some((host.bytes, host.chunk_bytes)),
+            )?;
+            let runtime_layout = planned_host_layout(&f, formats, world, shape, &admission)?;
+            ensure!(
+                cap.pages == expected_layout.pages
+                    && runtime_layout.host_geometry() == expected_layout.host_geometry()
+                    && plan.pool_tokens == baseline.pool_tokens,
+                "host-prefix pricing unexpectedly changes pinned device geometry"
+            );
+            verify_host_owners(&admission, &plan, &host)?;
+            let base = baseline
+                .facts
+                .allocations
+                .iter()
+                .filter(|a| a.view.is_none())
+                .collect::<Vec<_>>();
+            let revised = plan
+                .facts
+                .allocations
+                .iter()
+                .filter(|a| a.view.is_none() && !a.id.starts_with("lfm3.host-prefix."))
+                .collect::<Vec<_>>();
+            ensure!(
+                base.len() == revised.len()
+                    && base.iter().all(|a| revised
+                        .iter()
+                        .filter(|b| a.id == b.id && a.location == b.location && a.bytes == b.bytes)
+                        .count()
+                        == 1),
+                "host prefix duplicated or changed a non-host-chunk owner"
+            );
+            let bad = solve(
+                &f,
+                formats,
+                &samples,
+                memory,
+                inv.scratch_bytes,
+                None,
+                Some((host.bytes, host.chunk_bytes + 1)),
+            );
+            ensure!(
+                bad.err()
+                    .context("wrong host chunk admitted")?
+                    .to_string()
+                    .contains("host-prefix chunk differs"),
+                "wrong host chunk refusal"
+            );
+            println!("CPU host plan {full} TP{world}: page={} mark={} chunk={} quota={} whole_chunks={} pages={}; no pinned copy or CUDA",
+                runtime_layout.page_bytes, runtime_layout.mark_bytes, host.chunk_bytes, host.bytes,
+                host.bytes / host.chunk_bytes, cap.pages);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires real checkpoint, linked manifest and vendor fidelity window; CPU only"]
 fn bms_qualification_dry_run() -> Result<()> {
@@ -385,14 +600,30 @@ fn bms_qualification_dry_run() -> Result<()> {
                 available: 96 << 30,
             };
             let samples = vec![(94 << 30, 96 << 30); world];
-            let (capacity, _, admission, plan) =
-                solve(&fixtures, formats, &samples, host, inv.scratch_bytes, None)?;
+            let (capacity, _, admission, plan) = solve(
+                &fixtures,
+                formats,
+                &samples,
+                host,
+                inv.scratch_bytes,
+                None,
+                None,
+            )?;
             assert_eq!(capacity.pages, SLOTS * CONTEXT / 64);
             assert_eq!(plan.served_context(), CONTEXT as u64);
             assert_eq!(admission.ranks.len(), world);
             let mut denied = samples;
             denied[world - 1].0 = 256 << 20;
-            assert!(solve(&fixtures, formats, &denied, host, inv.scratch_bytes, None).is_err());
+            assert!(solve(
+                &fixtures,
+                formats,
+                &denied,
+                host,
+                inv.scratch_bytes,
+                None,
+                None
+            )
+            .is_err());
             println!(
                 "dry-run {full} TP{world} exact owners, {} pages; G8–G11 unmeasured",
                 capacity.pages
@@ -492,6 +723,7 @@ fn bms_qualification_native_prefix_probe() -> Result<()> {
         host_memory()?,
         roles.scratch,
         cuteafd_ffi::coordinator_gpu_budget().map(|cap| cap.0),
+        None,
     )?;
     let (mut engine, seals) =
         Engine::open_bms_admitted(roles, &f.checkpoint, &cap, shape, &admission, &plan)?;
@@ -597,5 +829,280 @@ fn bms_qualification_native_prefix_probe() -> Result<()> {
         );
     }
     println!("private native probe: prefix/COW 65->128 singleton vs committed batch exact, retained owner receipts agree; host offload, strict spec, fidelity and G11 not measured");
+    Ok(())
+}
+
+/// Separate ignored host-tier probe. The same actual PrefixFamily, registered
+/// rank owners and shared lifecycle as serving, but no scheduler activation.
+/// This is a short context diagnostic, not generated-row fidelity.
+#[test]
+#[ignore = "physical RTX host retention probe; separately authorized hardware lease"]
+fn bms_qualification_host_prefix_probe() -> Result<()> {
+    ensure!(
+        env("LFM3_BMS_PHYSICAL")? == "authorized" && env("LFM3_BMS_HOST_PHYSICAL")? == "authorized",
+        "physical host prefix qualification not authorized"
+    );
+    let f = Fixtures::open()?;
+    let devices = env("LFM3_BMS_DEVICES")?
+        .split(',')
+        .map(str::parse::<i32>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let (formats, inv) = f.inventory(devices.len(), &env("LFM3_BMS_FULL")?)?;
+    let (planned_layout, host) =
+        host_config_for_candidate(&f, formats, devices.len(), inv.scratch_bytes)?;
+    let role = PrivateRole::stage()?;
+    // SAFETY: as in the existing physical probe, the operator selected the
+    // trusted ABI-compatible DSO by digest and the verified private copy is
+    // retained. No driver load until fixture and authorization checks pass.
+    let library = unsafe { NativeLibrary::load(&role.library) }?;
+    ensure!(
+        library.loaded_path() == role.library,
+        "native role path drift"
+    );
+    let programs = library
+        .programs()?
+        .with_manifest_value(f.manifest.clone())?;
+    let roles = BmsCandidateRoles::bind(&programs, &devices, formats, ROWS, CONTEXT)?;
+    ensure!(roles.scratch == inv.scratch_bytes, "bound scratch drift");
+    let samples = devices
+        .iter()
+        .map(|&id| {
+            Device {
+                library: &library,
+                id,
+            }
+            .run(|| {
+                let (free, total) = library.cuda_memory_info()?;
+                Ok((free as u64, total as u64))
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let (cap, shape, admission, plan) = solve(
+        &f,
+        formats,
+        &samples,
+        host_memory()?,
+        roles.scratch,
+        cuteafd_ffi::coordinator_gpu_budget().map(|cap| cap.0),
+        Some((host.bytes, host.chunk_bytes)),
+    )?;
+    verify_host_owners(&admission, &plan, &host)?;
+    let (mut engine, seals) =
+        Engine::open_bms_admitted(roles, &f.checkpoint, &cap, shape, &admission, &plan)?;
+    super::serve::reconcile_runtime_inventory(
+        &plan.facts.allocations,
+        &engine.inventory(&devices)?.receipts,
+    )?;
+    let prefix = engine.prefix()?;
+    let layout = prefix.layout();
+    ensure!(
+        layout.host_geometry() == planned_layout.host_geometry()
+            && layout.pages == cap.pages
+            && layout.rule == ReuseRule::EXACT
+            && prefix.record_format() == admission.identity,
+        "physical host geometry or identity differs from admission"
+    );
+
+    // Identical owner registration to Runtime::prefix_cache, without
+    // constructing the public scheduler Backend (which refuses BMS).
+    let copy_owners = engine
+        .ranks
+        .iter()
+        .flat_map(|r| {
+            std::iter::once(r.cache.paged.clone()).chain(r.cache.marks.iter().map(Rc::clone))
+        })
+        .collect();
+    let copy = HostCopyEngine::registered_owned(&library, copy_owners)?;
+    let mut cache: PrefixCache<HostCopyEngine<'_>> = PrefixCache::new(
+        layout,
+        PrefixConfig {
+            entries: 2,
+            mark_slots: cap.marks,
+            keep_logits: true,
+            min_tokens: 1,
+        },
+        Some((host.clone(), copy)),
+    )?;
+    ensure!(cache.host_config() == Some(&host), "live host config drift");
+    let retained = engine
+        .ranks
+        .iter()
+        .map(|r| (r.cache.clone(), r.stream.clone()))
+        .collect::<Vec<_>>();
+    let mut runtime = CandidateRuntime::new(&mut engine, seals, CONTEXT)?;
+    let frontier = 65;
+    let end = 128;
+    let mut cold = cache
+        .admit_cold(&prefix, frontier, end, |pages| Placement {
+            pages,
+            slot: 0,
+            len: 0,
+        })?
+        .placement;
+    append(
+        &mut runtime,
+        &library,
+        &mut cold,
+        cache.pool(),
+        &f.tokens[..frontier],
+        Some(frontier),
+        None,
+    )?;
+    let mut direct = Vec::new();
+    for token in &f.tokens[frontier..end] {
+        direct.extend(append(
+            &mut runtime,
+            &library,
+            &mut cold,
+            cache.pool(),
+            std::slice::from_ref(token),
+            None,
+            Some(0..1),
+        )?);
+    }
+
+    // While both marks are free, record actual canonical terminal marks and
+    // both fully sealed physical pages (header-inclusive), never stale tails.
+    // Capture into temporary slot zero only when no PrefixCache mark is live.
+    let read_state = |p: &Placement| -> Result<Vec<Vec<u8>>> {
+        prefix
+            .capture(MarkSlot(0), p, end)
+            .map_err(anyhow::Error::from_boxed)?;
+        prefix.drain().map_err(anyhow::Error::from_boxed)?;
+        let mut state = Vec::new();
+        for (rank, stream) in &retained {
+            let read = |buffer: cuteafd_ffi::CuteafdDeviceBuffer| -> Result<Vec<u8>> {
+                let mut bytes = vec![0u8; buffer.bytes];
+                // SAFETY: these buffers come from retained rank allocations;
+                // producing rank streams and mark copies have been drained.
+                stream
+                    .device
+                    .run(|| unsafe { library.copy_d2h(&mut bytes, buffer, stream.raw) })?;
+                Ok(bytes)
+            };
+            state.push(read(rank.mark(0)?)?);
+            for &page in &p.pages[..end.div_ceil(64)] {
+                for (layer, plane) in rank.layout.layers.iter().enumerate() {
+                    if matches!(plane, super::storage::Plane::Paged { .. }) {
+                        for range in rank.layout.page_ranges(layer, page as usize, 64)? {
+                            let buffer = crate::shared::prefix::view(
+                                rank.paged.buffer,
+                                range.start,
+                                range.len(),
+                            )?;
+                            state.push(read(buffer)?);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(state)
+    };
+    ensure!(
+        cache.stats().marks_in_use == 0,
+        "temporary mark is not free"
+    );
+    let expected = read_state(&cold)?;
+    cache.release(&prefix, &cold.pages)?;
+
+    // Capture a fresh identical causal prefix, never continue a placement
+    // whose writable page is retained by a snapshot.
+    let mut stored = cache
+        .admit_cold(&prefix, frontier, end, |pages| Placement {
+            pages,
+            slot: 0,
+            len: 0,
+        })?
+        .placement;
+    let logits = append(
+        &mut runtime,
+        &library,
+        &mut stored,
+        cache.pool(),
+        &f.tokens[..frontier],
+        Some(frontier),
+        Some(frontier - 1..frontier),
+    )?;
+    ensure!(logits.len() == f.vocab, "retained predictor row missing");
+    ensure!(
+        cache.capture(
+            &prefix,
+            SnapshotKind::Prompt,
+            &f.tokens[..frontier],
+            &stored,
+            After::from_logits(&logits, true)
+        )?,
+        "host snapshot not retained"
+    );
+    cache.release(&prefix, &stored.pages)?;
+    cache.clear(&prefix)?;
+    // clear evicts device snapshots through the shared lifecycle, respecting
+    // the configured store copy wait. A failed/uncached store fails this probe.
+    cache.tick();
+    let evicted = cache.stats();
+    ensure!(
+        cache.pool().free() == cap.pages
+            && evicted.host.as_ref().is_some_and(|h| h.stores_completed > 0
+                && h.stores_failed == 0
+                && h.evict_drops_uncached == 0),
+        "no completed host store with device pages evicted"
+    );
+
+    let mut admission = cache.admit(&prefix, &f.tokens[..end], end, false, |pages| Placement {
+        pages,
+        slot: 1,
+        len: 0,
+    })?;
+    ensure!(
+        admission.resume == frontier
+            && admission.source.as_ref().is_some_and(|s| s.host
+                && !s.partial
+                && s.frontier == frontier
+                && s.approximate_from.is_none())
+            && cache.stats().host.as_ref().is_some_and(|h| h.restores > 0
+                && h.restore_timeouts == 0
+                && h.restore_failures == 0),
+        "not an exact shared host promotion"
+    );
+    let mut resumed = Vec::new();
+    for token in &f.tokens[frontier..end] {
+        resumed.extend(append(
+            &mut runtime,
+            &library,
+            &mut admission.placement,
+            cache.pool(),
+            std::slice::from_ref(token),
+            None,
+            Some(0..1),
+        )?);
+    }
+    ensure!(
+        direct.len() == (end - frontier) * f.vocab
+            && direct.len() == resumed.len()
+            && direct
+                .iter()
+                .zip(&resumed)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+        "host restore scalar continuation differs"
+    );
+    // Evict any promoted retained entry, not the live request, before the
+    // temporary mark oracle writes its owned slot.
+    cache.clear(&prefix)?;
+    ensure!(
+        cache.stats().marks_in_use == 0,
+        "temporary mark is not free after restore"
+    );
+    ensure!(
+        expected == read_state(&admission.placement)?,
+        "host restore terminal sealed pages or canonical marks differ"
+    );
+    cache.release(&prefix, &admission.placement.pages)?;
+    ensure!(
+        cache.pool().free() == cap.pages,
+        "device page references leaked"
+    );
+    drop(runtime);
+    println!("private host prefix probe 65->128 exact continuation and terminal bytes; plan quota={} chunk={} stats={}",
+        host.bytes, host.chunk_bytes, serde_json::to_string(&cache.stats())?);
     Ok(())
 }
