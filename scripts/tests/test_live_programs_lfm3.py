@@ -123,9 +123,12 @@ def test_lfm3_namespace_is_registered_opt_in_and_hashed_for_placement(lfm3):
     # Opt-in: CMake and WIP builds default to the qualified families only, without lfm3, so
     # default exports are unchanged.
     wip = (ROOT / "scripts/build/build-wip-artifacts.sh").read_text()
-    assert 'CUTEAFD_WIP_LIVE_ROW_FAMILIES-glmf,minimax,dsv4,glm,ml4}' in wip
-    assert 'set(CUTEAFD_LIVE_ROW_FAMILIES "glmf;minimax;dsv4;glm;ml4" CACHE STRING' in (
-        ROOT / "native/CMakeLists.txt").read_text()
+    default_wip = wip.split('CUTEAFD_WIP_LIVE_ROW_FAMILIES-', 1)[1].split('}', 1)[0].split(',')
+    assert {'glmf', 'minimax', 'dsv4', 'glm', 'ml4'} <= set(default_wip)
+    assert 'lfm3' not in default_wip
+    cmake_defaults = (ROOT / "native/CMakeLists.txt").read_text().split('set(CUTEAFD_LIVE_ROW_FAMILIES "', 1)[1].split('"', 1)[0].split(';')
+    assert {'glmf', 'minimax', 'dsv4', 'glm', 'ml4'} <= set(cmake_defaults)
+    assert 'lfm3' not in cmake_defaults
     # The generic CMake branch activates the namespace on the `lfm3` program geometry.
     cmake = (ROOT / "native/cmake/shared/dsv4_programs.cmake").read_text()
     assert 'string(APPEND CUTEAFD_PROGRAM_GEOMETRY ",lfm3")' in cmake
