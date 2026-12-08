@@ -252,8 +252,16 @@ fn check_gptqmodel_manifest_with_role(
         && manifest.get("sym").is_none_or(|v| v == true)
         && manifest.get("calibration").is_none_or(Value::is_object),
         "unsupported EXL3 storage contract");
-    ensure!(manifest["bits"].as_f64().is_some_and(|v| v.fract() == 0.0 && (2.0..=5.0).contains(&v)),
-        "EXL3 base bits must be an integer in 2..5");
+    // Base bits is the routed-expert width. MCG/MUL1 routed decoders cover K2..K5;
+    // FITQ routed experts are its t4/t6 codes (the plain8 code is core-only).
+    let base = manifest["bits"].as_f64().filter(|v| v.fract() == 0.0);
+    if manifest["codebook"] == "fitq" {
+        ensure!(base.is_some_and(|v| v == 4.0 || v == 6.0),
+            "EXL3 FITQ base bits must be 4 or 6 (the routed t4/t6 codes), not {}", manifest["bits"]);
+    } else {
+        ensure!(base.is_some_and(|v| (2.0..=5.0).contains(&v)),
+            "EXL3 base bits must be an integer in 2..5");
+    }
     let object = manifest.as_object().context("EXL3 manifest must be an object")?;
     for key in object.keys() {
         ensure!(matches!(key.as_str(),
@@ -456,6 +464,46 @@ mod tests {
             let error = check_gptqmodel_manifest(&compact, &manifest, &wrong, 2).unwrap_err().to_string();
             assert!(error.contains(stem) && error.contains(key), "{error}");
             assert!(check_header_widths(&compact, &wrong, 2).is_err());
+        }
+    }
+
+    /// MCQ writes the routed-expert width as base bits (quantization/mcq/writer.py),
+    /// so a GLM Flash MC-FITQ K8 view of K6 (t6) routed experts declares bits=6.
+    #[test]
+    fn fitq_base_bits_are_the_routed_t4_t6_widths() {
+        let fitq = |bits| Exl3Module { codebook: Exl3Codebook::Fitq, bits,
+            input_features: 128, output_features: 128, tensors: BTreeMap::new() };
+        for routed in [4, 6] {
+            let storage = BTreeMap::from([
+                ("model.layers.0.self_attn.q_a_proj".into(), fitq(8)),
+                ("model.layers.1.mlp.shared_experts.down_proj".into(), fitq(8)),
+                ("model.layers.1.mlp.experts.0.gate_proj".into(), fitq(routed)),
+            ]);
+            let (mut compact, mut manifest) = publication();
+            for config in [&mut compact, &mut manifest] {
+                let object = config.as_object_mut().unwrap();
+                object.retain(|key, _| !matches!(key.as_str(), "head_bits" | "mtp_bits"));
+                object.insert("bits".into(), serde_json::json!(routed));
+                object.insert("core_bits".into(), serde_json::json!(8));
+            }
+            manifest["codebook"] = "fitq".into();
+            manifest["lm_head"] = false.into();
+            check_gptqmodel_manifest(&compact, &manifest, &storage, 1).unwrap();
+            // The cap is per codebook: MCG/MUL1 stay K2..K5; FITQ has no other routed code.
+            let mut mcg = manifest.clone();
+            mcg["codebook"] = "mcg".into();
+            if routed == 6 {
+                let error = check_gptqmodel_manifest(&compact, &mcg, &BTreeMap::new(), 1).unwrap_err();
+                assert!(error.to_string().contains("2..5"), "{error}");
+            }
+        }
+        let (mut compact, mut manifest) = publication();
+        manifest["codebook"] = "fitq".into();
+        for bits in [3, 5, 8] {
+            compact["bits"] = bits.into();
+            manifest["bits"] = bits.into();
+            let error = check_gptqmodel_manifest(&compact, &manifest, &BTreeMap::new(), 2).unwrap_err();
+            assert!(error.to_string().contains("FITQ base bits must be 4 or 6"), "K{bits}: {error}");
         }
     }
 

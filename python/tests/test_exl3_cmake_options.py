@@ -336,6 +336,23 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                 self.assertIn('exl3-glmf-k46-fitq/manifest.json', rules)
                 stamp = (build / 'exl3_glmf_k46_fitq_config.stamp').read_text()
                 self.assertTrue(stamp.endswith('|codebook=fitq\n'))
+        # Explicit Spark counts: even worlds build exactly those layouts; an uneven world fails.
+        for counts, layouts in (('glmf:exl3=4', [f'tp4-rank{rank}' for rank in range(4)]),
+                                ('glmf=2;glmf=8', [f'tp{world}-rank{rank}' for world in (2, 8) for rank in range(world)])):
+            with self.subTest(counts=counts), tempfile.TemporaryDirectory() as temporary:
+                root, build = Path(temporary), Path(temporary) / 'build'
+                (root / 'CMakeLists.txt').write_text(harness('121'))
+                result = self.cmake(root, build, ['-DCUTEAFD_EXPERT_FAMILIES=glmf:exl3-k46-fitq',
+                                                  f'-DCUTEAFD_GENERIC_SPARK_COUNTS={counts}'])
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn('--require-layout ' + ','.join(layouts), (build / 'build.ninja').read_text())
+        for counts in ('glmf:exl3=3', 'glmf=4;glmf=6', '5'):
+            with self.subTest(counts=counts), tempfile.TemporaryDirectory() as temporary:
+                (Path(temporary) / 'CMakeLists.txt').write_text(harness('121'))
+                result = self.cmake(Path(temporary), Path(temporary) / 'build', [
+                    '-DCUTEAFD_EXPERT_FAMILIES=glmf:exl3-k46-fitq', f'-DCUTEAFD_GENERIC_SPARK_COUNTS={counts}'])
+                self.assertNotEqual(result.returncode, 0, counts)
+                self.assertIn('unevenly; FITQ routed experts have no compact storage', ' '.join(result.stderr.split()))
 
 
 if __name__ == '__main__':
