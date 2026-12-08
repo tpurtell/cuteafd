@@ -400,12 +400,19 @@ impl HostTier {
                     Ok(engine) => engine,
                     Err(err) => {
                         // Every initiator QP set inside `ranks` has already been dropped on error;
-                        // send post-commit `RemoteArenaRelease` so zero Spark KV arenas leak.
-                        let _ = client.release_owner(
+                        // send deadline-bounded post-commit `RemoteArenaRelease` so zero Spark KV
+                        // arenas leak, and log any aggregate failure at error level.
+                        if let Err(release_err) = client.release_owner_with_deadline(
                             &control_peers,
                             RemoteArenaOwner::Kv,
                             "post-commit HostTier::build RemoteArenaCopyEngine assembly failed",
-                        );
+                            spec.timeout.min(Duration::from_secs(5)),
+                        ) {
+                            tracing::error!(
+                                %release_err,
+                                "Spark KV release after post-commit failure incomplete; arenas may stay committed"
+                            );
+                        }
                         return Err(err);
                     }
                 };
@@ -505,11 +512,17 @@ impl HostTier {
         match assembled {
             Ok(engine) => Ok(engine),
             Err(err) => {
-                let _ = client.release_owner(
+                if let Err(release_err) = client.release_owner_with_deadline(
                     control_peers,
                     RemoteArenaOwner::Kv,
                     "post-commit HostTier construction failed",
-                );
+                    Duration::from_secs(5),
+                ) {
+                    tracing::error!(
+                        %release_err,
+                        "Spark KV release after post-commit failure incomplete; arenas may stay committed"
+                    );
+                }
                 Err(err)
             }
         }

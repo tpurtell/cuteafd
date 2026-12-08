@@ -45,6 +45,9 @@ use std::time::Duration;
 const ENGRAM_FILL_STAGING_TARGET_BYTES: usize = 8 * 1024 * 1024;
 /// Default timeout for runtime Spark Engram RDMA READ completions.
 const ENGRAM_RUNTIME_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Dedicated short wall-clock deadline for error-path `ENGRAM_FILL` rollback releases so an
+/// unreachable Spark peer cannot stall coordinator teardown for minutes.
+const ENGRAM_FILL_ROLLBACK_TIMEOUT: Duration = Duration::from_secs(5);
 /// Small GPUDirect dma-buf loopback probe size (4 MiB, 4 iterations) for fail-closed GPU gating.
 const LANDING_PROBE_BYTES: usize = 4 << 20;
 const LANDING_PROBE_ITERS: u32 = 4;
@@ -315,111 +318,155 @@ impl<B: RemoteArenaBackend + 'static> SparkEngramServingSession<B> {
         D: RemoteArenaInitiatorDriver<Backend = B> + 'static,
         R: ArenaRegistrar + 'static,
     {
-        /// RAII rollback guard declared BEFORE `fill_ranks` and `staging` so LIFO drop order
-        /// destroys every local initiator fill QP set and staging MR FIRST, then sends
-        /// `RemoteArenaRelease(Engram)` to every Spark rank on any error before `ENGRAM_SERVING`
-        /// commits (zero Spark THP/MR leaks).
+        /// Safety-net rollback guard declared BEFORE `fill_ranks` and `staging` so LIFO drop order
+        /// destroys every local initiator fill QP set and staging MR FIRST. Normal error paths run
+        /// explicit deadline-bounded rollback via [`Self::rollback_now`] and disarm the guard;
+        /// `Drop` skips blocking network I/O during panic unwinding (`std::thread::panicking()`).
         struct EngramFillRollbackGuard<'a, D: RemoteArenaInitiatorDriver> {
             client: &'a RemoteArenaClusterClient<D>,
             peers: &'a [SparkControlPeer],
+            rollback_timeout: Duration,
             armed: bool,
+        }
+
+        impl<D: RemoteArenaInitiatorDriver> EngramFillRollbackGuard<'_, D> {
+            fn rollback_now(&mut self, reason: &str) {
+                if !self.armed {
+                    return;
+                }
+                self.armed = false;
+                if let Err(err) = self.client.release_owner_with_deadline(
+                    self.peers,
+                    RemoteArenaOwner::Engram,
+                    reason,
+                    self.rollback_timeout,
+                ) {
+                    tracing::error!(
+                        %err,
+                        timeout_ms = self.rollback_timeout.as_millis() as u64,
+                        "Spark ENGRAM_FILL rollback release incomplete; arenas may stay committed"
+                    );
+                }
+            }
         }
 
         impl<D: RemoteArenaInitiatorDriver> Drop for EngramFillRollbackGuard<'_, D> {
             fn drop(&mut self) {
-                if self.armed {
-                    if let Err(err) = self.client.release_owner(
-                        self.peers,
-                        RemoteArenaOwner::Engram,
-                        "coordinator ENGRAM_FILL aborted before ENGRAM_SERVING commit",
-                    ) {
-                        tracing::warn!(
-                            %err,
-                            "failed to release Spark ENGRAM_FILL arenas during rollback"
-                        );
-                    }
+                if !self.armed {
+                    return;
                 }
+                if std::thread::panicking() {
+                    tracing::warn!(
+                        "skipping network RemoteArenaRelease(Engram) during panic unwind to avoid stalling teardown"
+                    );
+                    return;
+                }
+                self.rollback_now(
+                    "coordinator ENGRAM_FILL guard dropped before ENGRAM_SERVING commit",
+                );
             }
         }
 
         let column_map = engram_plan.column_map.clone();
         let per_rank_bytes = usize::try_from(column_map.per_rank_arena_bytes())
             .context("Remote Engram per-rank arena size overflows usize")?;
+        let rollback_timeout = timeout.min(ENGRAM_FILL_ROLLBACK_TIMEOUT);
         let mut rollback_guard = EngramFillRollbackGuard {
             client,
             peers: control_peers,
+            rollback_timeout,
             armed: false,
         };
-        let mut fill_ranks = client
+        let fill_ranks = client
             .attach_engram_fill(control_peers, per_rank_bytes, EngineConfig::default())
             .context("attaching temporary Spark ENGRAM_FILL arenas for coordinator RDMA_WRITE")?;
-        // Arm immediately once `ENGRAM_FILL` is committed on Sparks; every subsequent `?` path
-        // drops local `fill_ranks`/`staging` first, then releases every Spark's Engram slot.
+        // Arm immediately once `ENGRAM_FILL` is committed on Sparks.
         rollback_guard.armed = true;
-        let fill_mr_generations: Vec<u64> = fill_ranks.iter().map(|r| r.mr_generation).collect();
 
-        let row_bytes = column_map.row_bytes();
-        let staging_rows = (ENGRAM_FILL_STAGING_TARGET_BYTES / row_bytes).max(1);
-        let mut staging = RegisteredHostBuffer::allocate_and_register(
-            staging_rows * row_bytes,
-            registrar,
-        )
-        .context("allocating registered staging buffer for coordinator Engram RDMA fill")?;
+        let transition = (|| -> Result<
+            Vec<cuteafd_transport::remote_arena::AttachedEngramServingRank<B>>,
+        > {
+            let mut fill_ranks = fill_ranks;
+            let fill_mr_generations: Vec<u64> =
+                fill_ranks.iter().map(|r| r.mr_generation).collect();
 
-        let tables = open_fill_tables()?;
-        let table_refs = [&tables[0], &tables[1]];
-        {
-            let mut rdma_targets: Vec<SparkRankFillTarget<'_, B>> = fill_ranks
-                .iter_mut()
-                .map(|r| SparkRankFillTarget {
-                    engine: &mut r.engine,
-                    fill_rkey: r.fill_rkey,
-                })
-                .collect();
-            let exec = execute_engram_fill::<B>(
-                engram_plan,
-                &cuteafd_loader::push_load::PushClient::default(),
-                |_kind, _prepare| {
-                    anyhow::bail!(
-                        "CoordinatorRdmaWrite Remote Engram fallback must not invoke SparkNest push"
-                    )
-                },
-                &table_refs,
-                &mut rdma_targets,
-                Some(&mut staging),
-                timeout,
-            )?;
-            if let EngramFillExecutionReport::CoordinatorRdmaWrite { reason, report } = exec {
+            let row_bytes = column_map.row_bytes();
+            let staging_rows = (ENGRAM_FILL_STAGING_TARGET_BYTES / row_bytes).max(1);
+            let mut staging = RegisteredHostBuffer::allocate_and_register(
+                staging_rows * row_bytes,
+                registrar,
+            )
+            .context("allocating registered staging buffer for coordinator Engram RDMA fill")?;
+
+            let tables = open_fill_tables()?;
+            let table_refs = [&tables[0], &tables[1]];
+            {
+                let mut rdma_targets: Vec<SparkRankFillTarget<'_, B>> = fill_ranks
+                    .iter_mut()
+                    .map(|r| SparkRankFillTarget {
+                        engine: &mut r.engine,
+                        fill_rkey: r.fill_rkey,
+                    })
+                    .collect();
+                let exec = execute_engram_fill::<B>(
+                    engram_plan,
+                    &cuteafd_loader::push_load::PushClient::default(),
+                    |_kind, _prepare| {
+                        anyhow::bail!(
+                            "CoordinatorRdmaWrite Remote Engram fallback must not invoke SparkNest push"
+                        )
+                    },
+                    &table_refs,
+                    &mut rdma_targets,
+                    Some(&mut staging),
+                    timeout,
+                )?;
+                if let EngramFillExecutionReport::CoordinatorRdmaWrite { reason, report } = exec {
+                    tracing::info!(
+                        %reason,
+                        total_bytes = report.total_bytes,
+                        total_rows = report.total_rows,
+                        per_rank_bytes = ?report.per_rank_bytes,
+                        "Remote Engram filled via coordinator RDMA_WRITE fallback"
+                    );
+                }
+            }
+            // Release staging MR and destroy all initiator fill QP sets BEFORE sending
+            // `EngramFillComplete` so Spark workers can safely deregister `ENGRAM_FILL`.
+            drop(staging);
+            drop(fill_ranks);
+            drop(tables);
+
+            client
+                .finish_engram_fill_and_attach_serving(
+                    control_peers,
+                    per_rank_bytes,
+                    &fill_mr_generations,
+                    EngineConfig::default(),
+                )
+                .context("transitioning Spark Engram arenas from ENGRAM_FILL to ENGRAM_SERVING")
+        })();
+
+        match transition {
+            Ok(serving) => {
+                rollback_guard.armed = false;
                 tracing::info!(
-                    %reason,
-                    total_bytes = report.total_bytes,
-                    total_rows = report.total_rows,
-                    per_rank_bytes = ?report.per_rank_bytes,
-                    "Remote Engram filled via coordinator RDMA_WRITE fallback"
+                    ranks = serving.len(),
+                    per_rank_bytes,
+                    "transitioned Spark Engram arenas from ENGRAM_FILL to REMOTE_READ-only ENGRAM_SERVING"
                 );
+                Ok((column_map, serving))
+            }
+            Err(err) => {
+                // Local `staging`, `fill_ranks`, and `tables` have already been dropped inside the
+                // inner closure; execute explicit deadline-bounded rollback on the error path
+                // rather than doing blocking network I/O inside `Drop`.
+                rollback_guard.rollback_now(
+                    "coordinator ENGRAM_FILL aborted before ENGRAM_SERVING commit",
+                );
+                Err(err)
             }
         }
-        // Release staging MR and destroy all initiator fill QP sets BEFORE sending
-        // `EngramFillComplete` so Spark workers can safely deregister `ENGRAM_FILL`.
-        drop(staging);
-        drop(fill_ranks);
-        drop(tables);
-
-        let serving = client
-            .finish_engram_fill_and_attach_serving(
-                control_peers,
-                per_rank_bytes,
-                &fill_mr_generations,
-                EngineConfig::default(),
-            )
-            .context("transitioning Spark Engram arenas from ENGRAM_FILL to ENGRAM_SERVING")?;
-        rollback_guard.armed = false;
-        tracing::info!(
-            ranks = serving.len(),
-            per_rank_bytes,
-            "transitioned Spark Engram arenas from ENGRAM_FILL to REMOTE_READ-only ENGRAM_SERVING"
-        );
-        Ok((column_map, serving))
     }
 
     /// Returns the shared coordinator [`NativeArenaContext`] (if native) so `HostTier::build`
@@ -968,6 +1015,76 @@ mod tests {
         drop(s1);
         assert_eq!(fabric.live_remote_mr_count(), 0);
         assert_eq!(fabric.live_local_mr_count(), 0);
+        assert_eq!(fabric.live_responder_qp_sets(), 0);
+    }
+
+    /// Review #1301 I9: `EngramFillRollbackGuard::drop` MUST skip blocking network I/O while
+    /// `std::thread::panicking()` so panic unwinding cannot stall teardown, while normal error
+    /// paths run explicit deadline-bounded rollback cleanly.
+    #[test]
+    fn coordinator_rdma_fill_panic_unwind_skips_blocking_network_rollback() {
+        let col_rows = 1200u64;
+        let layer_cols = [col_rows, col_rows];
+        let col_map = EngramColumnMap::from_layer_columns(
+            &[&layer_cols[..], &layer_cols[..]],
+            ENGRAM_FP8_ROW_BYTES,
+            1,
+        )
+        .unwrap();
+
+        let fabric = MockControlFabric::new();
+        let s0 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+            0,
+            6200,
+            fabric.responder_driver(0, false),
+            None,
+        )));
+        let initiator = fabric.initiator_driver();
+        let peers = vec![SparkControlPeer {
+            rank: 0,
+            addr: s0.addr,
+            worker_session_id: 6200,
+        }];
+        let plan = EngramFillCoordinatorPlan {
+            route: EngramFillRoute::CoordinatorRdmaWrite {
+                reason: "panic unwind rollback check".into(),
+            },
+            column_map: col_map,
+            push_plan: None,
+        };
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = SparkEngramServingSession::attach_with_driver(
+                Arc::clone(&initiator),
+                Arc::clone(&initiator),
+                None,
+                &peers,
+                CompletedEngramAdmission::CoordinatorRdmaWrite { plan },
+                || -> Result<[EngramTable; 2]> { panic!("simulated panic after ENGRAM_FILL commit") },
+                Duration::from_secs(5),
+            );
+        }));
+        assert!(panicked.is_err(), "expected simulated panic to propagate");
+        // Local staging/fill MRs were dropped during unwind, while network `RemoteArenaRelease`
+        // was intentionally skipped while `std::thread::panicking()`.
+        assert_eq!(fabric.live_local_mr_count(), 0);
+        assert!(
+            s0.host.has_committed_engram(),
+            "Drop must skip network RemoteArenaRelease during panic unwinding"
+        );
+        // Clean up the Spark slot explicitly via `release_owner_with_deadline`.
+        let client = RemoteArenaClusterClient::new(Arc::clone(&initiator));
+        client
+            .release_owner_with_deadline(
+                &peers,
+                RemoteArenaOwner::Engram,
+                "post-panic test cleanup",
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        assert!(!s0.host.has_committed_engram());
+        drop(s0);
+        assert_eq!(fabric.live_remote_mr_count(), 0);
         assert_eq!(fabric.live_responder_qp_sets(), 0);
     }
 }

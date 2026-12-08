@@ -50,7 +50,7 @@ pub use control::{
     RemoteArenaControlResponse, RemoteArenaInitiatorDriver, RemoteArenaResponderDriver,
     RequestedQpSets, ResponderEndpoint, SparkControlPeer, SparkRemoteArenaHost,
     DEFAULT_REMOTE_ARENA_CONTROL_TIMEOUT, MAX_REMOTE_ARENA_CONTROL_FRAME_BYTES,
-    REMOTE_ARENA_CONTROL_MAGIC, REMOTE_ARENA_CONTROL_VERSION,
+    RELEASE_IN_PROGRESS_DEADLINE, REMOTE_ARENA_CONTROL_MAGIC, REMOTE_ARENA_CONTROL_VERSION,
 };
 pub use engine::{
     production_failure_sink, EngineConfig, EngineState, FailureSink, NativeRemoteArenaBackend,

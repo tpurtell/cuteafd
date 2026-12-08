@@ -2680,3 +2680,74 @@ def _qwen4_moe_config() -> dict:
     return json.loads((ROOT / "rust/crates/cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json").read_text())
 
 
+@pytest.mark.parametrize("mode", ["auto", "local", "spark"])
+def test_v41_validates_and_forwards_host_cache_placement(tmp_path: Path, mode: str) -> None:
+    """Review #1301 I3: launch_deepseek_v41 validates and forwards HOST_CACHE_PLACEMENT."""
+    result = _family_launch_result(
+        tmp_path,
+        {"model_type": "deepseek_v41"},
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+        f"SPARK_COUNT=2\nVISION=off\nHOST_CACHE_PLACEMENT={mode}\n",
+        extra_args=("--wip", "v41-hc-test"),
+    )
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "serve-native " in line)
+    if mode == "auto":
+        assert "--host-cache-placement" not in serve, serve
+    else:
+        assert f"--host-cache-placement {mode}" in serve, serve
+
+
+def test_v41_host_cache_placement_rejects_invalid_and_changes_fingerprint(tmp_path: Path) -> None:
+    bad = _family_launch_result(
+        tmp_path / "bad",
+        {"model_type": "deepseek_v41"},
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+        "SPARK_COUNT=2\nVISION=off\nHOST_CACHE_PLACEMENT=remote\n",
+        extra_args=("--wip", "v41-hc-bad"),
+    )
+    assert bad.returncode == 2, bad.stderr
+    assert "HOST_CACHE_PLACEMENT must be auto, local or spark" in bad.stderr
+    assert "docker run -d" not in bad.stderr
+
+    def _fingerprint(subdir: str, mode: str) -> str:
+        res = _family_launch_result(
+            tmp_path / subdir,
+            {"model_type": "deepseek_v41"},
+            "deepseek-ai/DeepSeek-V4.1-Flash",
+            f"SPARK_COUNT=2\nVISION=off\nHOST_CACHE_PLACEMENT={mode}\n",
+            extra_args=("--wip", f"v41-hc-{mode}"),
+        )
+        assert res.returncode == 0, res.stderr
+        serve = next(line for line in res.stderr.splitlines() if "serve-native " in line)
+        tok = next(t for t in shlex.split(serve) if t.startswith("CUTEAFD_RELEASE_CONFIG_SHA256="))
+        return tok.split("=", 1)[1]
+
+    assert _fingerprint("fp-auto", "auto") != _fingerprint("fp-spark", "spark")
+
+
+def test_non_v41_rejects_spark_host_cache_placement_and_forwards_local(tmp_path: Path) -> None:
+    rejected = _family_launch_result(
+        tmp_path / "rej",
+        {"model_type": "deepseek_v4"},
+        "test/dsv4",
+        "HOST_CACHE_PLACEMENT=spark\n",
+        extra_args=("--wip", "dsv4-hc-rej"),
+    )
+    assert rejected.returncode == 2, rejected.stderr
+    assert "HOST_CACHE_PLACEMENT=spark is only supported for DeepSeek V4.1" in rejected.stderr
+    assert "docker run -d" not in rejected.stderr
+
+    local = _family_launch_result(
+        tmp_path / "loc",
+        {"model_type": "deepseek_v4"},
+        "test/dsv4",
+        "HOST_CACHE_PLACEMENT=local\n",
+        extra_args=("--wip", "dsv4-hc-loc"),
+    )
+    assert local.returncode == 0, local.stderr
+    serve = next(line for line in local.stderr.splitlines() if "serve-dsv4 " in line)
+    assert "--host-cache-placement local" in serve, serve
+
+
+

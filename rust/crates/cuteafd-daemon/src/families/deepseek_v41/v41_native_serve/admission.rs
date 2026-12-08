@@ -758,12 +758,12 @@ fn resolve_with_owners_for_host(
             "HOST_CACHE_PLACEMENT=spark requires an enabled prefix host cache quota and nonzero prefix_cache_entries"
         );
         // Any single GPU can own up to all 4 compressed sources depending on `CachePlacement`
-        // (e.g. `CachePlacement::encoder_decoder()` places `[0, 0, 0, 1]` on TP2 -> 3 sources =
-        // 12 dma-buf planes = up to 96 KiB on GPU0). Reserve worst-case 4 sources * 4 planes *
-        // 2 * 4 KiB = 128 KiB per GPU so every valid placement is covered in the device ledger.
-        let sources_per_gpu = 4usize;
-        let dmabuf_pad =
-            (sources_per_gpu * 4 * 2 * cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN) as u64;
+        // (TP1 owns all 4; TP2 `encoder_decoder()` places `[0, 0, 0, 1]` = 3 on GPU0). Derive the
+        // exact worst-case per-GPU pad across all page residues directly from `BackboneCache` /
+        // `SourceCache`'s real `dmabuf_overalloc_bytes` plane helpers.
+        let dmabuf_pad = u64::try_from(
+            crate::families::deepseek_v41::v41_backbone_cache::BackboneCache::max_dmabuf_pad_per_gpu()?,
+        )?;
         for gpu in 0..ranks {
             retained.push(Owner::charged(
                 gpu as u8,
@@ -2385,19 +2385,30 @@ mod admission_tests {
         Ok(())
     }
 
-    /// Review #1298 I8 & I9: TP2 asymmetric `CachePlacement::encoder_decoder()` (`[0,0,0,1]` =
-    /// 3 compressed sources = 12 dma-buf planes on GPU0) MUST be covered by the admitted per-GPU
-    /// `dmabuf KV plane alignment` ledger reserve (128 KiB/GPU), and `Admitted::kv_device_budgets()`
-    /// derives the constructor budget from the admitted ledger so under-reserved pads fail closed.
+    /// Review #1298 I8/I9 + Review #1301 I4/N7: `HOST_CACHE_PLACEMENT=spark` MUST charge the exact
+    /// worst-case `dmabuf KV plane alignment` ledger reserve derived from `dmabuf_overalloc_bytes`,
+    /// and `Admitted::kv_device_budgets()` MUST cover `BackboneCache::*_device_bytes_for(..., true)`
+    /// across ALL 16 valid `CachePlacement` source bitmasks (distributed & replicated) and TP1 over
+    /// ALL page residues (`0..4 mod 4`, small, odd, large, and max boundary page counts) with zero
+    /// hardcoded magic constants.
     #[test]
     fn tp2_dmabuf_kv_pad_covers_asymmetric_encoder_decoder_sources_and_budget_check_is_non_tautological(
     ) -> Result<()> {
         use crate::families::deepseek_v41::v41_backbone_cache::{BackboneCache, CachePlacement};
+        use crate::families::deepseek_v41::v41_compressor::{
+            source_dmabuf_pad_for_pages, source_max_dmabuf_pad_bytes,
+        };
         let dir = tempfile::tempdir()?;
         let memory_tp2 = [(90 << 30, 96 << 30), (90 << 30, 96 << 30)];
         let memory_tp1 = [(90 << 30, 96 << 30)];
-        let expected_pad =
-            4 * 4 * 2 * cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN; // 128 KiB
+        let align = crate::shared::prefix::remote_copy::dmabuf_export_align()?;
+        let expected_pad = BackboneCache::max_dmabuf_pad_per_gpu()?;
+        let per_source_max = source_max_dmabuf_pad_bytes(align)?;
+        assert_eq!(
+            expected_pad,
+            4 * per_source_max,
+            "per-GPU admitted pad ({expected_pad} B) must equal 4 * per-source worst-case ({per_source_max} B)"
+        );
 
         // 1. TP2 distributed + replicated with HOST_CACHE_PLACEMENT=spark.
         for tp2_attention in [false, true] {
@@ -2422,7 +2433,8 @@ mod admission_tests {
             assert_eq!(budgets[0], admitted.cache_bytes[0] + expected_pad);
             assert_eq!(budgets[1], admitted.cache_bytes[1] + expected_pad);
 
-            // Asymmetric `encoder_decoder()` places `[0, 0, 0, 1]` (3 sources = 12 planes on GPU0).
+            // Admitted `encoder_decoder()` layout (`[0, 0, 0, 1]`) fits strictly within budgets
+            // while strictly exceeding unpadded `cache_bytes` (so zero pad fails closed).
             let map = CachePlacement::encoder_decoder();
             assert_eq!(map.sources(), [0, 0, 0, 1]);
             let slots = tp2_args.concurrency as usize;
@@ -2438,34 +2450,125 @@ mod admission_tests {
                     needed[gpu],
                     budgets[gpu]
                 );
+                assert!(
+                    needed[gpu] > admitted.cache_bytes[gpu],
+                    "GPU {gpu} dmabuf KV allocation ({} B) must exceed unpadded cache_bytes ({} B) so zero pad fails closed",
+                    needed[gpu],
+                    admitted.cache_bytes[gpu]
+                );
             }
-            // Non-tautological check: zero pad MUST fail `needed[0] <= budget` on GPU0, and
-            // on `pages % 4 == 1`, 3 sources on GPU0 (`[0,0,0,1]`) require 3 * 19,456 = 58,368 B
-            // (exceeding a 2-source actual delta of 38,912 B and up to 96 KiB worst-case across
-            // 12 dma-buf planes), all strictly covered by the 128 KiB/GPU admitted reserve.
-            assert!(
-                needed[0] > admitted.cache_bytes[0],
-                "dmabuf KV allocation must exceed unpadded cache_bytes so zero pad fails closed"
-            );
-            let odd_pages = [9usize, 9, 9, 18]; // 9 % 4 == 1 -> +7168 B on scales + 3*4096 B = 19,456 B/source
-            let base_odd = BackboneCache::distributed_device_bytes_for(map, slots, odd_pages, false)?;
-            let dmabuf_odd = BackboneCache::distributed_device_bytes_for(map, slots, odd_pages, true)?;
-            let gpu0_delta = dmabuf_odd[0] - base_odd[0];
-            assert_eq!(gpu0_delta, 3 * (7_168 + 3 * 4_096));
-            assert!(
-                gpu0_delta <= 3 * 4 * 2 * cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN
-                    && gpu0_delta <= expected_pad,
-                "3 sources on GPU0 require {gpu0_delta} B (<= 96 KiB 3-source bound <= 128 KiB pad)"
-            );
-            let tp1_odd_delta = BackboneCache::device_bytes_for(slots, odd_pages, true)?
-                - BackboneCache::device_bytes_for(slots, odd_pages, false)?;
-            assert!(
-                tp1_odd_delta > 65_536 && tp1_odd_delta <= expected_pad,
-                "4 sources require {tp1_odd_delta} B (> 64 KiB, <= 128 KiB pad)"
-            );
         }
 
-        // 2. Single-GPU with HOST_CACHE_PLACEMENT=spark covers all 4 sources on GPU0; local keeps 0 pad.
+        // 2. Exhaustive proof across ALL 16 valid `CachePlacement` source bitmasks (`0b0000..=0b1111`),
+        //    both distributed and replicated, plus TP1, over all page residues `0..4 mod 4` as well
+        //    as small, odd, large, and maximum (`262_141..=262_144`) page counts.
+        let sample_pages: &[[usize; 4]] = &[
+            [1, 1, 1, 1],
+            [2, 2, 2, 2],
+            [3, 3, 3, 3],
+            [4, 4, 4, 4],
+            [1, 2, 3, 4],
+            [5, 6, 7, 8],
+            [9, 9, 9, 18],
+            [13, 14, 15, 16],
+            [17, 33, 65, 129],
+            [1023, 1024, 1025, 2049],
+            [262_141, 262_142, 262_143, 262_144],
+            [262_141, 262_141, 262_141, 262_141],
+        ];
+        let slots = 16usize;
+        let mut observed_max_tp1 = 0usize;
+        let mut observed_max_gpu = 0usize;
+
+        for mask in 0usize..16 {
+            let src_gpus = [
+                mask & 1,
+                (mask >> 1) & 1,
+                (mask >> 2) & 1,
+                (mask >> 3) & 1,
+            ];
+            let mut attention = [0usize; 40];
+            for layer in 2..8 {
+                attention[layer] = src_gpus[0];
+            }
+            for layer in 8..14 {
+                attention[layer] = src_gpus[1];
+            }
+            for layer in 14..20 {
+                attention[layer] = src_gpus[2];
+            }
+            for layer in 20..40 {
+                attention[layer] = src_gpus[3];
+            }
+            let placement = CachePlacement::new(attention)?;
+            assert_eq!(placement.sources(), src_gpus);
+
+            for &pages in sample_pages {
+                let mut expected_gpu_delta = [0usize; 2];
+                for (src_idx, &p) in pages.iter().enumerate() {
+                    expected_gpu_delta[src_gpus[src_idx]] +=
+                        source_dmabuf_pad_for_pages(p, align)?;
+                }
+
+                let base_dist =
+                    BackboneCache::distributed_device_bytes_for(placement, slots, pages, false)?;
+                let dmabuf_dist =
+                    BackboneCache::distributed_device_bytes_for(placement, slots, pages, true)?;
+                let base_rep =
+                    BackboneCache::replicated_device_bytes_for(placement, slots, pages, false)?;
+                let dmabuf_rep =
+                    BackboneCache::replicated_device_bytes_for(placement, slots, pages, true)?;
+
+                for gpu in 0..2 {
+                    let dist_delta = dmabuf_dist[gpu] - base_dist[gpu];
+                    let rep_delta = dmabuf_rep[gpu] - base_rep[gpu];
+                    assert_eq!(
+                        dist_delta, expected_gpu_delta[gpu],
+                        "distributed dmabuf delta mismatch for sources={src_gpus:?} pages={pages:?} gpu={gpu}"
+                    );
+                    assert_eq!(
+                        rep_delta, expected_gpu_delta[gpu],
+                        "replicated dmabuf delta mismatch for sources={src_gpus:?} pages={pages:?} gpu={gpu}"
+                    );
+                    assert!(
+                        dist_delta <= expected_pad,
+                        "GPU {gpu} dmabuf delta {dist_delta} B exceeds admitted pad {expected_pad} B for sources={src_gpus:?} pages={pages:?}"
+                    );
+                    observed_max_gpu = observed_max_gpu.max(dist_delta);
+                }
+            }
+        }
+
+        for &pages in sample_pages {
+            let expected_tp1_delta: usize = pages
+                .iter()
+                .map(|&p| source_dmabuf_pad_for_pages(p, align))
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .sum();
+            let tp1_delta = BackboneCache::device_bytes_for(slots, pages, true)?
+                - BackboneCache::device_bytes_for(slots, pages, false)?;
+            assert_eq!(
+                tp1_delta, expected_tp1_delta,
+                "TP1 dmabuf delta mismatch for pages={pages:?}"
+            );
+            assert!(
+                tp1_delta <= expected_pad,
+                "TP1 dmabuf delta {tp1_delta} B exceeds admitted pad {expected_pad} B for pages={pages:?}"
+            );
+            observed_max_tp1 = observed_max_tp1.max(tp1_delta);
+        }
+        // Tightness proof: the worst-case residue actually attains `expected_pad` (zero arbitrary slack).
+        assert_eq!(
+            observed_max_tp1, expected_pad,
+            "worst-case TP1 page residue must attain exact admitted pad {expected_pad} B"
+        );
+        assert_eq!(
+            observed_max_gpu, expected_pad,
+            "worst-case 4-source GPU placement must attain exact admitted pad {expected_pad} B"
+        );
+
+        // 3. Single-GPU with HOST_CACHE_PLACEMENT=spark covers all 4 sources on GPU0; local keeps 0 pad.
         let mut tp1_spark = args(dir.path());
         tp1_spark.prefix.host_cache_placement =
             crate::shared::prefix::HostCachePlacementArg::Spark;

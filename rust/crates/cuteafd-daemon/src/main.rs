@@ -192,6 +192,9 @@ fn resolve_command_attention_precision(command: &mut Commands) -> Result<()> {
 /// Fail closed at daemon startup if `--host-cache-placement spark` /
 /// `CUTEAFD_HOST_CACHE_PLACEMENT=spark` is passed to any non-V4.1 command (only DeepSeek V4.1
 /// wires a Spark RemoteArena KV tier; all other families support `auto` or `local` only).
+///
+/// Matches `Commands` exhaustively (no wildcard `_` arm) so the compiler forces an explicit
+/// decision whenever a new subcommand is added.
 fn validate_command_host_cache_placement(command: &Commands) -> Result<()> {
     let local_only: Option<(&str, &shared::prefix::PrefixArgs)> = match command {
         Commands::ServeNative(_) | Commands::V41Golden(_) => None,
@@ -215,7 +218,35 @@ fn validate_command_host_cache_placement(command: &Commands) -> Result<()> {
         Commands::ServeHy4f(args) => Some(("hy4_flash", &args.prefix)),
         Commands::ServeHy4(args) => Some(("hy4", &args.prefix)),
         Commands::ServeLfm3(args) => Some(("lfm3", &args.prefix)),
-        _ => None,
+        // Wrapper commands are resolved into family-specific variants before this check; the
+        // remaining commands do not carry `PrefixArgs`.
+        Commands::Gateway(_)
+        | Commands::Usage(_)
+        | Commands::Doctor(_)
+        | Commands::Plan(_)
+        | Commands::Fabric(_)
+        | Commands::ProgramsCheck(_)
+        | Commands::Serve(_)
+        | Commands::Golden(_)
+        | Commands::Dsv4Golden(_)
+        | Commands::GlmGolden(_)
+        | Commands::Lfm3Golden(_)
+        | Commands::MimoGolden(_)
+        | Commands::GlmfGolden(_)
+        | Commands::Qwen4Golden(_)
+        | Commands::Qwen35Golden(_)
+        | Commands::Step5Golden(_)
+        | Commands::KimiGolden(_)
+        | Commands::MinimaxGolden(_)
+        | Commands::Hy4fGolden(_)
+        | Commands::Hy4Golden(_)
+        | Commands::ErgoGolden(_)
+        | Commands::Expertd(_)
+        | Commands::Bench(_)
+        | Commands::BenchRdma(_)
+        | Commands::BenchRdmaRing(_)
+        | Commands::BenchRemoteArena(_)
+        | Commands::TransportCapabilities(_) => None,
     };
     if let Some((family, prefix)) = local_only {
         prefix.reject_spark_placement(&format!("family {family}"))?;
@@ -498,42 +529,69 @@ mod media_defaults_tests {
     #[test]
     fn non_v41_commands_fail_closed_on_spark_host_cache_placement() -> anyhow::Result<()> {
         use clap::Parser;
-        // V4.1 accepts `spark` at startup command validation.
-        let v41 = super::cli::Cli::try_parse_from([
-            "cuteafd",
-            "serve-native",
-            "--snapshot",
-            "/model",
-            "--native-lib",
-            "/native.so",
-            "--host-cache-placement",
-            "spark",
-        ])?
-        .command;
-        super::validate_command_host_cache_placement(&v41)?;
-
-        // Representative non-V4.1 serve commands MUST reject `spark` fail-closed while accepting
-        // `auto` and `local`.
-        for sub in [
-            "serve-dsv4",
-            "serve-glm",
-            "serve-glmf",
-            "serve-mimo",
-            "serve-qwen4",
-            "serve-qwen35",
-            "serve-kimi",
-            "serve-step5",
-            "serve-minimax",
-            "serve-muse",
-            "serve-ergo",
-            "serve-ernie55f",
-            "serve-inkling2",
-            "serve-inkling2-mini",
-            "serve-hy4f",
-            "serve-hy4",
-            "serve-lfm3",
+        // Both V4.1 commands (`serve-native` and `v41-golden`) accept `spark` at startup validation.
+        for v41_argv in [
+            vec![
+                "cuteafd",
+                "serve-native",
+                "--snapshot",
+                "/model",
+                "--native-lib",
+                "/native.so",
+                "--host-cache-placement",
+                "spark",
+            ],
+            vec![
+                "cuteafd",
+                "v41-golden",
+                "--snapshot",
+                "/model",
+                "--native-lib",
+                "/native.so",
+                "--golden",
+                "/golden",
+                "--host-cache-placement",
+                "spark",
+            ],
         ] {
-            let spark_cmd = super::cli::Cli::try_parse_from([
+            let v41 = super::cli::Cli::try_parse_from(v41_argv)?.command;
+            super::validate_command_host_cache_placement(&v41)?;
+        }
+
+        // Every non-V4.1 serve AND golden command that flattens `PrefixArgs` MUST reject `spark`
+        // fail-closed (naming its expected family) while accepting `auto` and `local`.
+        let local_only_cases: Vec<(&str, &str, Vec<&str>)> = vec![
+            ("serve-dsv4", "deepseek_v4", vec![]),
+            ("serve-glm", "glm5", vec![]),
+            ("serve-glmf", "glm5_flash", vec![]),
+            ("serve-mimo", "mimo_v2", vec![]),
+            ("serve-qwen4", "qwen4", vec![]),
+            ("serve-qwen35", "qwen3_5", vec![]),
+            ("serve-kimi", "kimi_k3", vec![]),
+            ("serve-step5", "step5", vec![]),
+            ("serve-minimax", "minimax_m3", vec![]),
+            ("serve-muse", "muse_spark", vec![]),
+            ("muse-golden", "muse_spark", vec!["--golden", "/golden"]),
+            ("serve-ergo", "ergo", vec![]),
+            ("serve-ernie55f", "ernie55_flash", vec![]),
+            ("serve-inkling2", "inkling2", vec![]),
+            (
+                "inkling2-golden",
+                "inkling2",
+                vec!["--tokens", "/tokens.json", "--save-logits", "/logits"],
+            ),
+            ("serve-inkling2-mini", "inkling2_mini", vec![]),
+            (
+                "inkling2-mini-golden",
+                "inkling2_mini",
+                vec!["--tokens", "/tokens.json", "--save-logits", "/logits"],
+            ),
+            ("serve-hy4f", "hy4_flash", vec![]),
+            ("serve-hy4", "hy4", vec![]),
+            ("serve-lfm3", "lfm3", vec![]),
+        ];
+        for (sub, expected_family, extra) in local_only_cases {
+            let mut spark_argv = vec![
                 "cuteafd",
                 sub,
                 "--snapshot",
@@ -542,17 +600,20 @@ mod media_defaults_tests {
                 "/native.so",
                 "--host-cache-placement",
                 "spark",
-            ])?
-            .command;
+            ];
+            spark_argv.extend_from_slice(&extra);
+            let spark_cmd = super::cli::Cli::try_parse_from(spark_argv)?.command;
             let err = super::validate_command_host_cache_placement(&spark_cmd)
                 .expect_err(&format!("{sub} must reject --host-cache-placement spark"));
+            let msg = format!("{err:#}");
             assert!(
-                err.to_string().contains("only supported for DeepSeek V4.1"),
-                "{sub}: {err:#}"
+                msg.contains("only supported for DeepSeek V4.1")
+                    && msg.contains(&format!("family {expected_family}")),
+                "{sub}: expected family {expected_family} rejection, got {msg}"
             );
 
             for ok_mode in ["auto", "local"] {
-                let ok_cmd = super::cli::Cli::try_parse_from([
+                let mut ok_argv = vec![
                     "cuteafd",
                     sub,
                     "--snapshot",
@@ -561,8 +622,9 @@ mod media_defaults_tests {
                     "/native.so",
                     "--host-cache-placement",
                     ok_mode,
-                ])?
-                .command;
+                ];
+                ok_argv.extend_from_slice(&extra);
+                let ok_cmd = super::cli::Cli::try_parse_from(ok_argv)?.command;
                 super::validate_command_host_cache_placement(&ok_cmd)?;
             }
         }
@@ -647,6 +709,9 @@ async fn run() -> Result<()> {
         command => (command, matches, initial_budget, initial_vision, initial_audio, initial_image_cap, initial_fetch,
             initial_wait, initial_reply, initial_weight_budget, initial_graph_floor.clone(), initial_graph_policy),
     };
+    // Fail closed BEFORE decode-graph configuration or fault-spool preopening so rejected
+    // `--host-cache-placement spark` invocations create zero process-level side effects.
+    validate_command_host_cache_placement(&command)?;
     // Spanning graph sites always prewarm, so `off` is safe on every layout (#2303).
     let no_prewarm = initial_graph_policy.0 || family_graph_policy.0;
     let donor_always = initial_graph_policy.1 || family_graph_policy.1;
@@ -664,7 +729,6 @@ async fn run() -> Result<()> {
     }
     select_command_attention(&mut command, selected_view)?;
     resolve_command_attention_precision(&mut command)?;
-    validate_command_host_cache_placement(&command)?;
     cuteafd_core::spark_reply::set_requested(cuteafd_core::spark_reply::SparkReplyFormats {
         prefill: family_reply.prefill.or(initial_reply.prefill),
         decode: family_reply.decode.or(initial_reply.decode),

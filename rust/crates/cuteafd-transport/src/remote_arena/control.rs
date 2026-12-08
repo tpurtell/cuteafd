@@ -55,11 +55,19 @@ use thiserror::Error;
 /// Spark worker control streams (which always begin with `b'{'`).
 pub const REMOTE_ARENA_CONTROL_MAGIC: [u8; 4] = *b"RACT";
 /// Wire protocol version for the RemoteArena startup control handshake.
-pub const REMOTE_ARENA_CONTROL_VERSION: u32 = 1;
+///
+/// v2 adds `RemoteArenaRelease`, monotonic `mr_generation` fields on `RemoteArenaReady` /
+/// `EngramServingReady`, and the typed `OwnerInProgress` response variant so mixed v1/v2
+/// deployments fail closed up front.
+pub const REMOTE_ARENA_CONTROL_VERSION: u32 = 2;
 /// Hard upper bound on any single length-prefixed JSON control frame (1 MiB).
 pub const MAX_REMOTE_ARENA_CONTROL_FRAME_BYTES: usize = 1024 * 1024;
 /// Default per-RPC I/O timeout for startup control handshakes (covers 2 MiB THP fault-in on large arenas).
 pub const DEFAULT_REMOTE_ARENA_CONTROL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Default time-based deadline for retrying `RemoteArenaRelease` when a Spark owner slot is still
+/// `InProgress` (matches the responder's Phase-2 Commit/Abort control timeout).
+pub const RELEASE_IN_PROGRESS_DEADLINE: Duration = DEFAULT_REMOTE_ARENA_CONTROL_TIMEOUT;
+const RELEASE_IN_PROGRESS_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Typed errors for the RemoteArena startup control-plane handshake.
 #[derive(Debug, Error)]
@@ -247,6 +255,13 @@ pub enum RemoteArenaControlResponse {
         rank: usize,
         owner: RemoteArenaOwner,
         was_committed: bool,
+    },
+    /// Typed retryable refusal returned when `RemoteArenaRelease` arrives while another handshake
+    /// on `owner` is still tearing down (`OwnerSlot::InProgress`).
+    OwnerInProgress {
+        worker_session_id: u64,
+        rank: usize,
+        owner: RemoteArenaOwner,
     },
     Error {
         message: String,
@@ -1588,71 +1603,77 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
             Engram(CommittedEngramSlot<D>),
         }
 
-        let taken = {
+        enum ReleaseSlotLookup<'a, D: RemoteArenaResponderDriver> {
+            Empty,
+            InProgress,
+            Committed(TakenSlot<D>, OwnerReservationGuard<'a, D>),
+        }
+
+        let lookup = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             match owner {
                 RemoteArenaOwner::Kv => match &guard.kv {
-                    OwnerSlot::Empty => Ok(None),
-                    OwnerSlot::InProgress => Err(format!(
-                        "owner {owner:?} handshake currently in progress on rank {}",
-                        self.rank
-                    )),
+                    OwnerSlot::Empty => ReleaseSlotLookup::Empty,
+                    OwnerSlot::InProgress => ReleaseSlotLookup::InProgress,
                     OwnerSlot::Committed(_) => {
                         let OwnerSlot::Committed(slot) =
                             std::mem::replace(&mut guard.kv, OwnerSlot::InProgress)
                         else {
                             unreachable!();
                         };
-                        Ok(Some((
+                        ReleaseSlotLookup::Committed(
                             TakenSlot::Kv(slot),
                             OwnerReservationGuard::new(self, owner),
-                        )))
+                        )
                     }
                 },
                 RemoteArenaOwner::Engram => match &guard.engram {
-                    OwnerSlot::Empty => Ok(None),
-                    OwnerSlot::InProgress => Err(format!(
-                        "owner {owner:?} handshake currently in progress on rank {}",
-                        self.rank
-                    )),
+                    OwnerSlot::Empty => ReleaseSlotLookup::Empty,
+                    OwnerSlot::InProgress => ReleaseSlotLookup::InProgress,
                     OwnerSlot::Committed(_) => {
                         let OwnerSlot::Committed(slot) =
                             std::mem::replace(&mut guard.engram, OwnerSlot::InProgress)
                         else {
                             unreachable!();
                         };
-                        Ok(Some((
+                        ReleaseSlotLookup::Committed(
                             TakenSlot::Engram(slot),
                             OwnerReservationGuard::new(self, owner),
-                        )))
+                        )
                     }
                 },
             }
         };
 
-        let Some((taken_slot, reservation_guard)) = (match taken {
-            Ok(v) => v,
-            Err(message) => {
+        let (taken_slot, reservation_guard) = match lookup {
+            ReleaseSlotLookup::Committed(slot, guard) => (slot, guard),
+            ReleaseSlotLookup::InProgress => {
                 let _ = write_len_frame(
                     stream,
-                    &RemoteArenaControlResponse::Error {
-                        message: message.clone(),
+                    &RemoteArenaControlResponse::OwnerInProgress {
+                        worker_session_id: self.worker_session_id,
+                        rank: self.rank,
+                        owner,
                     },
                 );
-                return Err(RemoteArenaControlError::InvalidArgument(message));
+                return Err(RemoteArenaControlError::InvalidArgument(format!(
+                    "owner {owner:?} handshake currently in progress on rank {}",
+                    self.rank
+                )));
             }
-        }) else {
-            // Idempotent when already Empty.
-            write_len_frame(
-                stream,
-                &RemoteArenaControlResponse::RemoteArenaReleaseAck {
-                    worker_session_id: self.worker_session_id,
-                    rank: self.rank,
-                    owner,
-                    was_committed: false,
-                },
-            )?;
-            return Ok(());
+            ReleaseSlotLookup::Empty => {
+                // Idempotent when already Empty.
+                write_len_frame(
+                    stream,
+                    &RemoteArenaControlResponse::RemoteArenaReleaseAck {
+                        worker_session_id: self.worker_session_id,
+                        rank: self.rank,
+                        owner,
+                        was_committed: false,
+                    },
+                )?;
+                return Ok(());
+            }
         };
 
         tracing::info!(
@@ -1848,6 +1869,7 @@ pub struct RemoteArenaClusterClient<D: RemoteArenaInitiatorDriver> {
     qps_per_set: u32,
     window_per_qp: u32,
     timeout: Duration,
+    release_in_progress_deadline: Option<Duration>,
 }
 
 impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
@@ -1857,11 +1879,20 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
             qps_per_set: REMOTE_ARENA_DEFAULT_QPS,
             window_per_qp: REMOTE_ARENA_DEFAULT_WINDOW,
             timeout: DEFAULT_REMOTE_ARENA_CONTROL_TIMEOUT,
+            release_in_progress_deadline: None,
         }
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Overrides the wall-clock retry deadline for `RemoteArenaRelease` when a Spark owner slot
+    /// returns typed [`RemoteArenaControlResponse::OwnerInProgress`]. Defaults to `self.timeout`
+    /// (`RELEASE_IN_PROGRESS_DEADLINE` = 60 s for default clients).
+    pub fn with_release_in_progress_deadline(mut self, deadline: Duration) -> Self {
+        self.release_in_progress_deadline = Some(deadline);
         self
     }
 
@@ -1932,12 +1963,30 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
     ///
     /// Connects to every peer in parallel, sends `RemoteArenaRelease`, and logs any per-rank
     /// failure without short-circuiting sibling ranks so every reachable Spark frees its arena,
-    /// MR, and responder QPs cleanly. Returns `Ok(())` iff every peer acknowledged release.
+    /// MR, and responder QPs cleanly. Retries typed [`RemoteArenaControlResponse::OwnerInProgress`]
+    /// up to `release_in_progress_deadline` (defaulting to `self.timeout`, matching
+    /// [`RELEASE_IN_PROGRESS_DEADLINE`] in production). Returns `Ok(())` iff every peer
+    /// acknowledged release.
     pub fn release_owner(
         &self,
         peers: &[SparkControlPeer],
         owner: RemoteArenaOwner,
         reason: &str,
+    ) -> Result<(), RemoteArenaControlError> {
+        let deadline = self.release_in_progress_deadline.unwrap_or(self.timeout);
+        self.release_owner_with_deadline(peers, owner, reason, deadline)
+    }
+
+    /// Like [`Self::release_owner`], but bounds BOTH per-attempt connect/I/O AND typed
+    /// [`RemoteArenaControlResponse::OwnerInProgress`] retries per peer to a single wall-clock
+    /// `deadline_budget` (used by error-path rollbacks so an unreachable Spark cannot stall
+    /// teardown for the full control timeout).
+    pub fn release_owner_with_deadline(
+        &self,
+        peers: &[SparkControlPeer],
+        owner: RemoteArenaOwner,
+        reason: &str,
+        deadline_budget: Duration,
     ) -> Result<(), RemoteArenaControlError> {
         if peers.is_empty() {
             return Ok(());
@@ -1945,7 +1994,9 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
         let errors: Vec<String> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(peers.len());
             for &peer in peers {
-                handles.push(scope.spawn(move || self.release_one_peer(peer, owner, reason)));
+                handles.push(scope.spawn(move || {
+                    self.release_one_peer_with_deadline(peer, owner, reason, deadline_budget)
+                }));
             }
             handles
                 .into_iter()
@@ -1975,18 +2026,22 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
         }
     }
 
-    fn release_one_peer(
+    fn release_one_peer_with_deadline(
         &self,
         peer: SparkControlPeer,
         owner: RemoteArenaOwner,
         reason: &str,
+        deadline_budget: Duration,
     ) -> Result<(), RemoteArenaControlError> {
-        // Brief bounded retry if the peer's previous stream teardown is still releasing
-        // `OwnerSlot::InProgress` right after a failed/closed Phase 2 Commit connection.
-        const MAX_IN_PROGRESS_RETRIES: usize = 10;
-        for attempt in 0..=MAX_IN_PROGRESS_RETRIES {
-            let mut stream = TcpStream::connect_timeout(&peer.addr, self.timeout)?;
-            configure_control_stream(&stream, self.timeout)?;
+        let deadline = Instant::now() + deadline_budget;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let io_timeout = remaining
+                .min(self.timeout)
+                .min(deadline_budget)
+                .max(Duration::from_millis(1));
+            let mut stream = TcpStream::connect_timeout(&peer.addr, io_timeout)?;
+            configure_control_stream(&stream, io_timeout)?;
             stream.write_all(&REMOTE_ARENA_CONTROL_MAGIC)?;
             write_len_frame(
                 &mut stream,
@@ -2010,10 +2065,23 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                 {
                     return Ok(());
                 }
-                RemoteArenaControlResponse::Error { message }
-                    if attempt < MAX_IN_PROGRESS_RETRIES && message.contains("in progress") =>
+                RemoteArenaControlResponse::OwnerInProgress {
+                    worker_session_id,
+                    rank,
+                    owner: resp_owner,
+                } if worker_session_id == peer.worker_session_id
+                    && rank == peer.rank
+                    && resp_owner == owner =>
                 {
-                    std::thread::sleep(Duration::from_millis(20));
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(RemoteArenaControlError::UnexpectedResponse(format!(
+                            "rank {} RemoteArenaRelease({owner:?}) timed out waiting for in-progress handshake",
+                            peer.rank
+                        )));
+                    }
+                    let sleep_for = (deadline - now).min(RELEASE_IN_PROGRESS_POLL_INTERVAL);
+                    std::thread::sleep(sleep_for);
                     continue;
                 }
                 RemoteArenaControlResponse::Error { message } => {
@@ -2027,10 +2095,6 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                 }
             }
         }
-        Err(RemoteArenaControlError::UnexpectedResponse(format!(
-            "rank {} RemoteArenaRelease({owner:?}) timed out waiting for in-progress handshake",
-            peer.rank
-        )))
     }
 
     /// Two-phase `EngramFillComplete` transition after `fill_spark_engram` completes (`release_barrier`
@@ -2059,6 +2123,13 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                 previous_mr_generations.len(),
                 peers.len()
             )));
+        }
+        for (idx, &prev_gen) in previous_mr_generations.iter().enumerate() {
+            if prev_gen == 0 {
+                return Err(RemoteArenaControlError::InvalidArgument(format!(
+                    "previous_mr_generations[{idx}] has invalid mr_generation 0"
+                )));
+            }
         }
 
         let initiator_caps: WireArenaCaps = self.driver.caps().into();
@@ -2214,7 +2285,14 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                 drop(prefill_engine);
                 drop(entry);
                 committed_peers.push(failed_peer);
-                let _ = self.release_owner(&committed_peers, RemoteArenaOwner::Engram, &reason);
+                if let Err(release_err) =
+                    self.release_owner(&committed_peers, RemoteArenaOwner::Engram, &reason)
+                {
+                    tracing::error!(
+                        %release_err,
+                        "Spark Engram release after CommitServing failure incomplete; arenas may stay committed"
+                    );
+                }
                 return Err(RemoteArenaControlError::ServingTransitionFailed(reason));
             }
 
@@ -2468,6 +2546,22 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                         },
                     };
                 }
+                if mr_generation == 0 {
+                    let _ = write_len_frame(
+                        &mut stream,
+                        &RemoteArenaControlRequest::Abort {
+                            worker_session_id: peer.worker_session_id,
+                            owner,
+                            reason: "RemoteArenaReady reported invalid mr_generation 0".into(),
+                        },
+                    );
+                    return Phase1RankResult::Failed {
+                        rank: peer.rank,
+                        refusal: RemoteArenaRefusal::RegistrationFailed {
+                            detail: "RemoteArenaReady reported invalid mr_generation 0".into(),
+                        },
+                    };
+                }
                 Phase1RankResult::Staged(StagedStartRank {
                     peer,
                     stream,
@@ -2572,9 +2666,23 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                         ),
                     ));
                 }
-                // Verify the responder minted a strictly newer MR generation after deregistering
-                // `ENGRAM_FILL` (without rejecting legal HCA `rkey` value reuse).
-                if previous_mr_generation > 0 && mr_generation <= previous_mr_generation {
+                // Reject omitted / zero `mr_generation` outright and enforce strict monotonicity
+                // against the fill `mr_generation` (without rejecting legal HCA `rkey` value reuse).
+                if mr_generation == 0 {
+                    let _ = write_len_frame(
+                        &mut stream,
+                        &RemoteArenaControlRequest::Abort {
+                            worker_session_id: peer.worker_session_id,
+                            owner: RemoteArenaOwner::Engram,
+                            reason: "EngramServingReady reported invalid mr_generation 0".into(),
+                        },
+                    );
+                    return Err((
+                        peer,
+                        "EngramServingReady reported invalid mr_generation 0".into(),
+                    ));
+                }
+                if previous_mr_generation == 0 || mr_generation <= previous_mr_generation {
                     let _ = write_len_frame(
                         &mut stream,
                         &RemoteArenaControlRequest::Abort {
@@ -2691,7 +2799,14 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                 drop(engine);
                 drop(entry);
                 committed_peers.push(failed_peer);
-                let _ = self.release_owner(&committed_peers, RemoteArenaOwner::Kv, &reason);
+                if let Err(release_err) =
+                    self.release_owner(&committed_peers, RemoteArenaOwner::Kv, &reason)
+                {
+                    tracing::error!(
+                        %release_err,
+                        "Spark KV release after Commit(Kv) failure incomplete; arenas may stay committed"
+                    );
+                }
                 return Err(RemoteArenaControlError::TwoPhaseAborted {
                     owner: RemoteArenaOwner::Kv,
                     detail: reason,
@@ -2793,7 +2908,14 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                 drop(engine);
                 drop(entry);
                 committed_peers.push(failed_peer);
-                let _ = self.release_owner(&committed_peers, RemoteArenaOwner::Engram, &reason);
+                if let Err(release_err) =
+                    self.release_owner(&committed_peers, RemoteArenaOwner::Engram, &reason)
+                {
+                    tracing::error!(
+                        %release_err,
+                        "Spark Engram release after Commit(Engram/Fill) failure incomplete; arenas may stay committed"
+                    );
+                }
                 return Err(RemoteArenaControlError::TwoPhaseAborted {
                     owner: RemoteArenaOwner::Engram,
                     detail: reason,
@@ -2933,7 +3055,14 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                 drop(prefill_engine);
                 drop(entry);
                 committed_peers.push(failed_peer);
-                let _ = self.release_owner(&committed_peers, RemoteArenaOwner::Engram, &reason);
+                if let Err(release_err) =
+                    self.release_owner(&committed_peers, RemoteArenaOwner::Engram, &reason)
+                {
+                    tracing::error!(
+                        %release_err,
+                        "Spark Engram release after Commit(Engram/Serving) failure incomplete; arenas may stay committed"
+                    );
+                }
                 return Err(RemoteArenaControlError::TwoPhaseAborted {
                     owner: RemoteArenaOwner::Engram,
                     detail: reason,
@@ -4903,7 +5032,7 @@ mod tests {
             .finish_engram_fill_and_attach_serving(
                 &[peer0],
                 rank_bytes,
-                &[0],
+                &[serving[0].mr_generation],
                 EngineConfig::default(),
             )
             .err()
@@ -5001,5 +5130,380 @@ mod tests {
         drop(s0);
         assert_eq!(fabric.live_remote_mr_count(), 0);
         assert_eq!(fabric.live_responder_qp_sets(), 0);
+    }
+
+    /// Review #1301 I5: bumping `REMOTE_ARENA_CONTROL_VERSION` to 2 MUST fail closed up front on
+    /// stale v1 requests across `Start`, `EngramFillComplete`, and `RemoteArenaRelease`.
+    #[test]
+    fn protocol_version_2_rejects_v1_requests_upfront() {
+        assert_eq!(REMOTE_ARENA_CONTROL_VERSION, 2);
+        let fabric = MockControlFabric::new();
+        let s0 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+            0,
+            8600,
+            fabric.responder_driver(0, false),
+            None,
+        )));
+
+        let v1_requests = [
+            RemoteArenaControlRequest::RemoteArenaStart {
+                protocol_version: 1,
+                worker_session_id: 8600,
+                expected_rank: 0,
+                owner: RemoteArenaOwner::Kv,
+                arena_bytes: REMOTE_ARENA_THP_BYTES as u64,
+                engram_mode: None,
+                initiator_caps: WireArenaCaps::from(fabric.initiator_driver().caps()),
+                qp_sets: RequestedQpSets::default(),
+            },
+            RemoteArenaControlRequest::EngramFillComplete {
+                protocol_version: 1,
+                worker_session_id: 8600,
+                expected_rank: 0,
+                initiator_caps: WireArenaCaps::from(fabric.initiator_driver().caps()),
+                engram_decode: Vec::new(),
+                engram_prefill: Vec::new(),
+            },
+            RemoteArenaControlRequest::RemoteArenaRelease {
+                protocol_version: 1,
+                worker_session_id: 8600,
+                expected_rank: 0,
+                owner: RemoteArenaOwner::Kv,
+                reason: "v1 release probe".into(),
+            },
+        ];
+
+        for req in v1_requests {
+            let mut stream = TcpStream::connect(s0.addr).unwrap();
+            configure_control_stream(&stream, Duration::from_secs(2)).unwrap();
+            stream.write_all(&REMOTE_ARENA_CONTROL_MAGIC).unwrap();
+            write_len_frame(&mut stream, &req).unwrap();
+            match read_len_frame::<RemoteArenaControlResponse>(&mut stream).unwrap() {
+                RemoteArenaControlResponse::Error { message } => {
+                    assert!(
+                        message.contains("protocol version mismatch: expected 2, got 1"),
+                        "unexpected version mismatch message: {message}"
+                    );
+                }
+                other => panic!("expected Error response for v1 request, got {other:?}"),
+            }
+        }
+        drop(s0);
+    }
+
+    /// Review #1301 I6: `mr_generation == 0` (explicit OR omitted in wire JSON) MUST be rejected
+    /// outright on both `RemoteArenaReady` and `EngramServingReady`, and `previous_mr_generations`
+    /// containing `0` MUST be rejected without bypassing the monotonicity guard.
+    #[test]
+    fn mr_generation_zero_or_omitted_fails_closed_for_serving_and_start() {
+        let fabric = MockControlFabric::new();
+        let initiator = fabric.initiator_driver();
+        let client = RemoteArenaClusterClient::new(Arc::clone(&initiator))
+            .with_timeout(Duration::from_secs(2));
+
+        // 1. `previous_mr_generations = &[0]` fails closed immediately before network I/O.
+        let dummy_peer = SparkControlPeer {
+            rank: 0,
+            addr: "127.0.0.1:1".parse().unwrap(),
+            worker_session_id: 8700,
+        };
+        let err = client
+            .finish_engram_fill_and_attach_serving(
+                &[dummy_peer],
+                REMOTE_ARENA_THP_BYTES,
+                &[0],
+                EngineConfig::default(),
+            )
+            .err()
+            .expect("previous_mr_generations containing 0 must fail closed");
+        assert!(
+            err.to_string().contains("invalid mr_generation 0"),
+            "unexpected error: {err}"
+        );
+
+        // Helper spawning a one-shot mock responder that writes a raw JSON frame (so we can omit
+        // `mr_generation` entirely on the wire) and records whether the client sent `Abort`.
+        let run_raw_response = |raw_json: String| -> (SocketAddr, std::thread::JoinHandle<bool>) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                configure_control_stream(&stream, Duration::from_secs(2)).unwrap();
+                let mut magic = [0u8; 4];
+                stream.read_exact(&mut magic).unwrap();
+                assert_eq!(magic, REMOTE_ARENA_CONTROL_MAGIC);
+                let _req: RemoteArenaControlRequest = read_len_frame(&mut stream).unwrap();
+                let payload = raw_json.into_bytes();
+                stream
+                    .write_all(&(payload.len() as u32).to_be_bytes())
+                    .unwrap();
+                stream.write_all(&payload).unwrap();
+                stream.flush().unwrap();
+                matches!(
+                    read_len_frame::<RemoteArenaControlRequest>(&mut stream),
+                    Ok(RemoteArenaControlRequest::Abort { .. })
+                )
+            });
+            (addr, handle)
+        };
+
+        // 2. Omitted `mr_generation` AND explicit `mr_generation: 0` on `EngramServingReady`.
+        for raw_serving_json in [
+            serde_json::json!({
+                "type": "engram_serving_ready",
+                "worker_session_id": 8701,
+                "rank": 0,
+                "serving_rkey": 42,
+                "registration_bytes": 4096,
+                "rdma_device": "mlx5_mock",
+                "rdma_port": 1,
+                "gid_index": 3,
+                "mtu": 4096,
+                "caps": WireArenaCaps::from(initiator.caps()),
+                "negotiated_depth": 1,
+                "engram_decode": [],
+                "engram_prefill": []
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "engram_serving_ready",
+                "worker_session_id": 8701,
+                "rank": 0,
+                "serving_rkey": 42,
+                "mr_generation": 0,
+                "registration_bytes": 4096,
+                "rdma_device": "mlx5_mock",
+                "rdma_port": 1,
+                "gid_index": 3,
+                "mtu": 4096,
+                "caps": WireArenaCaps::from(initiator.caps()),
+                "negotiated_depth": 1,
+                "engram_decode": [],
+                "engram_prefill": []
+            })
+            .to_string(),
+        ] {
+            let (addr, server) = run_raw_response(raw_serving_json);
+            let peer = SparkControlPeer {
+                rank: 0,
+                addr,
+                worker_session_id: 8701,
+            };
+            let err = client
+                .finish_engram_fill_and_attach_serving(
+                    &[peer],
+                    REMOTE_ARENA_THP_BYTES,
+                    &[1],
+                    EngineConfig::default(),
+                )
+                .err()
+                .expect("zero/omitted mr_generation on EngramServingReady must fail closed");
+            assert!(
+                err.to_string().contains("invalid mr_generation 0"),
+                "unexpected error: {err}"
+            );
+            assert!(server.join().unwrap(), "client must send Abort on invalid mr_generation");
+        }
+
+        // 3. Omitted `mr_generation` on `RemoteArenaReady` also fails closed and sends `Abort`.
+        let raw_start_json = serde_json::json!({
+            "type": "remote_arena_ready",
+            "worker_session_id": 8702,
+            "rank": 0,
+            "owner": "kv",
+            "arena_bytes": REMOTE_ARENA_THP_BYTES,
+            "registration_bytes": 4096,
+            "rkey": 99,
+            "rdma_device": "mlx5_mock",
+            "rdma_port": 1,
+            "gid_index": 3,
+            "mtu": 4096,
+            "caps": WireArenaCaps::from(initiator.caps()),
+            "negotiated_depth": 1,
+            "qp_sets": ReadyQpSets::default()
+        })
+        .to_string();
+        let (addr, server) = run_raw_response(raw_start_json);
+        let peer = SparkControlPeer {
+            rank: 0,
+            addr,
+            worker_session_id: 8702,
+        };
+        let err = client
+            .attach_kv(&[peer], REMOTE_ARENA_THP_BYTES, EngineConfig::default())
+            .err()
+            .expect("omitted mr_generation on RemoteArenaReady must fail closed");
+        assert!(
+            err.to_string().contains("invalid mr_generation 0"),
+            "unexpected error: {err}"
+        );
+        assert!(server.join().unwrap(), "client must send Abort on invalid mr_generation");
+    }
+
+    /// Review #1301 I8: `release_owner` MUST retry on the typed `OwnerInProgress` response variant
+    /// up to its time-based deadline (waiting past the old 200 ms fixed cap), fail cleanly when
+    /// the deadline expires, and NEVER retry on arbitrary `Error` text containing `"in progress"`.
+    #[test]
+    fn release_owner_retries_typed_owner_in_progress_until_deadline_and_never_matches_error_strings(
+    ) {
+        let _guard = thp_lifecycle_test_guard();
+        let fabric = MockControlFabric::new();
+        let s0 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+            0,
+            8800,
+            fabric.responder_driver(0, false),
+            None,
+        )));
+        let peer0 = SparkControlPeer {
+            rank: 0,
+            addr: s0.addr,
+            worker_session_id: 8800,
+        };
+        let initiator = fabric.initiator_driver();
+
+        // 1. Hold KV slot in `OwnerSlot::InProgress` for 320 ms (> old 200 ms budget), then commit.
+        //    Concurrent `release_owner` with 2 s deadline MUST wait on typed `OwnerInProgress` and
+        //    release the newly committed arena cleanly with zero leaks!
+        let (backend, wire_qps) = initiator
+            .create_initiator_set(REMOTE_ARENA_DEFAULT_QPS, REMOTE_ARENA_DEFAULT_WINDOW)
+            .unwrap();
+        let mut holder = TcpStream::connect(s0.addr).unwrap();
+        configure_control_stream(&holder, Duration::from_secs(2)).unwrap();
+        holder.write_all(&REMOTE_ARENA_CONTROL_MAGIC).unwrap();
+        write_len_frame(
+            &mut holder,
+            &RemoteArenaControlRequest::RemoteArenaStart {
+                protocol_version: REMOTE_ARENA_CONTROL_VERSION,
+                worker_session_id: 8800,
+                expected_rank: 0,
+                owner: RemoteArenaOwner::Kv,
+                arena_bytes: REMOTE_ARENA_THP_BYTES as u64,
+                engram_mode: None,
+                initiator_caps: WireArenaCaps::from(initiator.caps()),
+                qp_sets: RequestedQpSets {
+                    kv: Some(wire_qps),
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            read_len_frame::<RemoteArenaControlResponse>(&mut holder).unwrap(),
+            RemoteArenaControlResponse::RemoteArenaReady { .. }
+        ));
+
+        // Direct one-shot probe verifies responder emits typed `OwnerInProgress` (not `Error`).
+        {
+            let mut probe = TcpStream::connect(s0.addr).unwrap();
+            configure_control_stream(&probe, Duration::from_secs(2)).unwrap();
+            probe.write_all(&REMOTE_ARENA_CONTROL_MAGIC).unwrap();
+            write_len_frame(
+                &mut probe,
+                &RemoteArenaControlRequest::RemoteArenaRelease {
+                    protocol_version: REMOTE_ARENA_CONTROL_VERSION,
+                    worker_session_id: 8800,
+                    expected_rank: 0,
+                    owner: RemoteArenaOwner::Kv,
+                    reason: "typed variant check".into(),
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                read_len_frame::<RemoteArenaControlResponse>(&mut probe).unwrap(),
+                RemoteArenaControlResponse::OwnerInProgress {
+                    worker_session_id: 8800,
+                    rank: 0,
+                    owner: RemoteArenaOwner::Kv,
+                }
+            );
+        }
+
+        // First verify bounded deadline expires cleanly while holder remains `InProgress`.
+        let short_client = RemoteArenaClusterClient::new(Arc::clone(&initiator))
+            .with_timeout(Duration::from_secs(2))
+            .with_release_in_progress_deadline(Duration::from_millis(120));
+        let start_short = Instant::now();
+        let short_err = short_client
+            .release_owner(&[peer0], RemoteArenaOwner::Kv, "short deadline probe")
+            .err()
+            .expect("release_owner must time out once release_in_progress_deadline elapses");
+        assert!(
+            short_err.to_string().contains("timed out waiting for in-progress handshake"),
+            "unexpected timeout error: {short_err}"
+        );
+        assert!(
+            start_short.elapsed() >= Duration::from_millis(100)
+                && start_short.elapsed() < Duration::from_secs(1),
+            "elapsed {:?} should track bounded 120 ms deadline",
+            start_short.elapsed()
+        );
+
+        // Now release after 320 ms (> old 200 ms budget) via a background thread completing Commit.
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(320));
+            write_len_frame(
+                &mut holder,
+                &RemoteArenaControlRequest::Commit {
+                    worker_session_id: 8800,
+                    owner: RemoteArenaOwner::Kv,
+                },
+            )
+            .unwrap();
+            let _ = read_len_frame::<RemoteArenaControlResponse>(&mut holder).unwrap();
+            drop(backend);
+        });
+
+        let wait_client = RemoteArenaClusterClient::new(Arc::clone(&initiator))
+            .with_timeout(Duration::from_secs(3));
+        let start_wait = Instant::now();
+        wait_client
+            .release_owner(&[peer0], RemoteArenaOwner::Kv, "wait past 200ms")
+            .expect("release_owner must wait past 320 ms and release committed KV slot");
+        releaser.join().unwrap();
+        assert!(
+            start_wait.elapsed() >= Duration::from_millis(280),
+            "release_owner returned too early: {:?}",
+            start_wait.elapsed()
+        );
+        assert!(!s0.host.has_committed_kv());
+        assert_eq!(fabric.live_remote_mr_count(), 0);
+
+        // 2. Arbitrary `Error { message: "... in progress ..." }` MUST NOT be retried!
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let err_addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepts_bg = Arc::clone(&accepts);
+        let err_server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            accepts_bg.fetch_add(1, Ordering::AcqRel);
+            configure_control_stream(&stream, Duration::from_secs(2)).unwrap();
+            let mut magic = [0u8; 4];
+            stream.read_exact(&mut magic).unwrap();
+            let _req: RemoteArenaControlRequest = read_len_frame(&mut stream).unwrap();
+            write_len_frame(
+                &mut stream,
+                &RemoteArenaControlResponse::Error {
+                    message: "fatal hardware fault in progress".into(),
+                },
+            )
+            .unwrap();
+        });
+        let err_peer = SparkControlPeer {
+            rank: 0,
+            addr: err_addr,
+            worker_session_id: 8801,
+        };
+        let err = wait_client
+            .release_owner(&[err_peer], RemoteArenaOwner::Kv, "no string retry")
+            .err()
+            .expect("Error response must fail immediately without retrying");
+        assert!(err.to_string().contains("fatal hardware fault in progress"), "{err}");
+        err_server.join().unwrap();
+        assert_eq!(
+            accepts.load(Ordering::Acquire),
+            1,
+            "release_owner must never retry on untyped Error text matching"
+        );
+        drop(s0);
     }
 }

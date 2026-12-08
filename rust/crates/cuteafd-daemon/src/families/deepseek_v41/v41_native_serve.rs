@@ -894,15 +894,21 @@ fn worker(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let prefixes = scheduler::prepare_prefix_cache(
-        &lib,
-        &args,
-        &requests,
-        prefix_arenas,
-        draft.is_some(),
-        &pool,
-        shared_remote_ctx,
-    )?;
+    // SAFETY: `requests` (declared above) owns `requests.cache().source_buffers()`; `prefixes` is
+    // declared strictly after `requests` and moved by value into `scheduler::serve` below, so
+    // `prefixes` (and its `HostCopyEngine` / `#408` drop drain) is always dropped before `requests`
+    // on both normal exit and early `?` return.
+    let prefixes = unsafe {
+        scheduler::prepare_prefix_cache(
+            &lib,
+            &args,
+            &requests,
+            prefix_arenas,
+            draft.is_some(),
+            &pool,
+            shared_remote_ctx,
+        )
+    }?;
     scheduler::publish_capacity(&requests, &prefixes, pool.placement.max_pool_tokens_no_onboard);
     vision.connect()?;
     // Every other Ready owner is priced by now: weights, workspaces, KV,

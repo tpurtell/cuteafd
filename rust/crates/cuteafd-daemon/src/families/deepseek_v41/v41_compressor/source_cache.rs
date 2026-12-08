@@ -32,7 +32,20 @@ impl std::error::Error for SourcePoolExhausted {}
 pub(crate) const PAGE_ROWS: usize = 256;
 const KV_VALUES: usize = V41Kv::COMPRESSED_VALUE_BYTES;
 const KV_SCALES: usize = V41Kv::COMPRESSED_SCALE_BYTES;
+/// Byte widths per compressed row for the four device planes exported via GPUDirect dma-buf
+/// (`packed`, `scales`, `kv_values`, `kv_scales`). Single source of truth shared between
+/// `SourceCache::device_bytes_for`, `SourceCache::dmabuf_pad_for_pages`, and admission pad bounds.
+pub(crate) const DMABUF_PLANE_ROW_BYTES: [usize; 4] = [64, 4, KV_VALUES, KV_SCALES];
 pub(crate) const SOURCE_ROW_BYTES: usize = 68 + V41Kv::COMPRESSED_ROW_BYTES;
+
+const fn gcd_usize(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
 pub(crate) struct SourceCache<'a> {
     pub packed: DeviceAllocation<'a>,
     pub scales: DeviceAllocation<'a>,
@@ -95,6 +108,47 @@ impl<'a> SourceCache<'a> {
         Self::device_bytes_for(pages, slots, false)
     }
 
+    /// Exact per-source GPUDirect dma-buf alignment overhead (`dmabuf - base`) for `pages` at
+    /// alignment `page_bytes`, derived directly from [`DMABUF_PLANE_ROW_BYTES`] and
+    /// `dmabuf_raw_bytes_for_align` (`dmabuf_overalloc_bytes`).
+    pub(crate) fn dmabuf_pad_for_pages(pages: usize, page_bytes: usize) -> Result<usize> {
+        ensure!(
+            (1..=262144).contains(&pages),
+            "invalid index pool page count"
+        );
+        let rows = pages
+            .checked_mul(PAGE_ROWS)
+            .context("source cache row count overflow")?;
+        let mut pad = 0usize;
+        for stride in DMABUF_PLANE_ROW_BYTES {
+            let logical = rows
+                .checked_mul(stride)
+                .context("source cache plane size overflow")?;
+            let raw = crate::shared::memory::dmabuf_raw_bytes_for_align(logical, page_bytes)?;
+            pad = pad
+                .checked_add(raw - logical)
+                .context("source cache dmabuf pad overflow")?;
+        }
+        Ok(pad)
+    }
+
+    /// Exact worst-case per-source GPUDirect dma-buf alignment overhead across ALL valid page
+    /// counts (`1..=262_144`). Each plane's rounding delta `dmabuf_overalloc_bytes(L, A) - L`
+    /// depends only on `L mod A`, which is periodic in `pages` with period dividing
+    /// `page_bytes / gcd(page_bytes, PAGE_ROWS)` (16 for 4 KiB pages / 256 rows).
+    pub(crate) fn max_dmabuf_pad_bytes(page_bytes: usize) -> Result<usize> {
+        ensure!(
+            page_bytes > 0 && page_bytes.is_power_of_two(),
+            "dma-buf page alignment must be a power of two"
+        );
+        let period = (page_bytes / gcd_usize(page_bytes, PAGE_ROWS)).max(1);
+        let mut max_pad = 0usize;
+        for residue in 1..=period {
+            max_pad = max_pad.max(Self::dmabuf_pad_for_pages(residue, page_bytes)?);
+        }
+        Ok(max_pad)
+    }
+
     pub fn device_bytes_for(pages: usize, slots: usize, dmabuf: bool) -> Result<usize> {
         ensure!(
             (1..=262144).contains(&pages),
@@ -106,11 +160,13 @@ impl<'a> SourceCache<'a> {
             return Ok(pages * PAGE_ROWS * SOURCE_ROW_BYTES + meta);
         }
         let rows = pages * PAGE_ROWS;
-        let packed = crate::shared::memory::dmabuf_raw_bytes(rows * 64)?;
-        let scales = crate::shared::memory::dmabuf_raw_bytes(rows * 4)?;
-        let kv_values = crate::shared::memory::dmabuf_raw_bytes(rows * KV_VALUES)?;
-        let kv_scales = crate::shared::memory::dmabuf_raw_bytes(rows * KV_SCALES)?;
-        Ok(packed + scales + kv_values + kv_scales + meta)
+        let mut planes = 0usize;
+        for stride in DMABUF_PLANE_ROW_BYTES {
+            planes = planes
+                .checked_add(crate::shared::memory::dmabuf_raw_bytes(rows * stride)?)
+                .context("source cache dmabuf device bytes overflow")?;
+        }
+        Ok(planes + meta)
     }
 
     #[cfg(test)]

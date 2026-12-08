@@ -18,6 +18,16 @@ mod prefix;
 pub(crate) use prefix::COMPRESSOR_PREFIX_BYTES;
 use source_cache::SourceCache;
 pub(crate) use source_cache::{IndexCacheView, KvCacheView, SourcePoolExhausted, PAGE_ROWS, SOURCE_ROW_BYTES};
+
+/// Exact per-source GPUDirect dma-buf alignment overhead (`dmabuf - base`) for `pages`.
+pub(crate) fn source_dmabuf_pad_for_pages(pages: usize, page_bytes: usize) -> Result<usize> {
+    SourceCache::dmabuf_pad_for_pages(pages, page_bytes)
+}
+
+/// Exact worst-case per-source GPUDirect dma-buf alignment overhead across all valid page counts.
+pub(crate) fn source_max_dmabuf_pad_bytes(page_bytes: usize) -> Result<usize> {
+    SourceCache::max_dmabuf_pad_bytes(page_bytes)
+}
 pub(crate) use source_cache::replica::SourceReplica;
 static NEXT_PROPOSAL: AtomicU64 = AtomicU64::new(1);
 pub(crate) fn reserve_source_snapshot() -> Result<u64> {

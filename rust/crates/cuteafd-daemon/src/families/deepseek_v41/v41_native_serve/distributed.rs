@@ -664,15 +664,21 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     }) }?;
     crate::shared::memory_report::release_load_staging(&lib)?;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    let prefixes = scheduler::prepare_prefix_cache(
-        &lib,
-        &args,
-        &requests,
-        prefix_arenas,
-        draft.is_some(),
-        &pool,
-        shared_remote_ctx,
-    )?;
+    // SAFETY: `requests` (declared above) owns `requests.cache().source_buffers()`; `prefixes` is
+    // declared strictly after `requests` and moved by value into `scheduler::serve` below, so
+    // `prefixes` (and its `HostCopyEngine` / `#408` drop drain) is always dropped before `requests`
+    // on both normal exit and early `?` return.
+    let prefixes = unsafe {
+        scheduler::prepare_prefix_cache(
+            &lib,
+            &args,
+            &requests,
+            prefix_arenas,
+            draft.is_some(),
+            &pool,
+            shared_remote_ctx,
+        )
+    }?;
     scheduler::publish_capacity(&requests, &prefixes, pool.placement.max_pool_tokens_no_onboard);
     tracing::info!(elapsed_ms=started.elapsed().as_millis(), "dual RTX serving owners ready");
     vision.connect()?;

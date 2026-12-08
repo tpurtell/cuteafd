@@ -200,7 +200,17 @@ fn retire_request<'a, C: DraftChain<'a>>(mut request: Active<'a>, requests: &mut
 /// `HOST_CACHE_PLACEMENT=spark`) before signalling HTTP readiness. A bad
 /// cache configuration or allocation failure must fail startup, not leave a
 /// healthy-looking front door whose worker has already exited.
-pub(super) fn prepare_prefix_cache<'a>(
+///
+/// # Safety
+/// Every raw `CuteafdDeviceBuffer` returned by `requests.cache().source_buffers()` is registered
+/// with `HostTier::build` without a Rust lifetime tie to `requests`. The caller MUST guarantee:
+/// 1. `requests` stays live and its `BackboneCache` source allocations remain allocated until
+///    after the returned `PrefixCache<'a>` (`V41Cache<'a>`) has been dropped (including past any
+///    unproven `#408` DMA drain on `RemoteArenaCopyEngine::drop`), and
+/// 2. `V41Cache<'a>` drops its `cache` field (`HostCopyEngine<'a>`) before `arenas` (enforced by
+///    `V41Cache` field declaration order in `v41_native_serve/prefix.rs`), while `arenas.owners()`
+///    are additionally retained inside the copy engine via `Rc<Allocation<'a>>`.
+pub(super) unsafe fn prepare_prefix_cache<'a>(
     lib: &'a std::sync::Arc<NativeLibrary>,
     args: &crate::cli::NativeServeArgs,
     requests: &Requests<'a>,
@@ -232,7 +242,7 @@ pub(super) fn prepare_prefix_cache<'a>(
             layout,
             args.max_context_tokens as usize,
             bytes,
-            true,
+            spark_kv,
         )?;
         if prefix.host_cache_evict_tokens > 0 { config.eviction_headroom[3] = super::scores::VOCAB as u64 * 4; }
         config.validate()?;
@@ -275,8 +285,17 @@ pub(super) fn prepare_prefix_cache<'a>(
         } else {
             cuteafd_core::remote_arena::HostCachePlacementMode::Local
         };
-        // SAFETY: `source_buffers` are owned by `requests.cache()`, which lives in the serving
-        // worker strictly longer than the returned `PrefixCache` (declared earlier, dropped after).
+        // SAFETY:
+        // - Every raw buffer in `source_buffers` is owned by `requests.cache()` and every `owners`
+        //   handle is an `Rc<Allocation<'a>>` cloned into `HostCopyEngine` (and `V41Cache` declares
+        //   `cache` before `arenas`, so the engine drops before `arenas`).
+        // - By this function's `# Safety` contract (upheld by both serving workers in
+        //   `v41_native_serve.rs` and `v41_native_serve/distributed.rs`, which declare `requests`
+        //   earlier and move `prefixes` by value into `scheduler::serve`), the returned
+        //   `PrefixCache` is dropped strictly before `requests`.
+        // - On drop, `RemoteArenaCopyEngine::drop` runs the `#408` DMA quiescence drain and
+        //   destroys QPs before deregistering device MRs; if `#408` drain cannot prove quiescence,
+        //   `requests` remains live until `scheduler::serve` unwinds past the retained leak.
         let engine = unsafe {
             crate::shared::prefix::HostTier::build(
                 placement_mode,
@@ -285,8 +304,8 @@ pub(super) fn prepare_prefix_cache<'a>(
                 owners,
                 Vec::new(),
                 spark_spec,
-            )?
-        };
+            )
+        }?;
         tracing::info!(
             target: "cuteafd::host_cache",
             config = ?config,

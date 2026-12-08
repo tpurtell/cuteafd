@@ -337,6 +337,19 @@ impl<'a> BackboneCache<'a> {
         Ok(pages)
     }
 
+    /// Exact worst-case per-GPU GPUDirect dma-buf alignment overhead across all 4 compressed
+    /// sources and every valid page count (`1..=262_144`), derived directly from `SourceCache`'s
+    /// real per-plane `dmabuf_overalloc_bytes` helper and the host's pinned `dmabuf_export_align()`.
+    pub fn max_dmabuf_pad_per_gpu() -> Result<usize> {
+        let align = crate::shared::prefix::remote_copy::dmabuf_export_align()?;
+        let per_source =
+            crate::families::deepseek_v41::v41_compressor::source_max_dmabuf_pad_bytes(align)?;
+        SOURCES
+            .len()
+            .checked_mul(per_source)
+            .context("V4.1 per-GPU dmabuf KV pad overflow")
+    }
+
     #[cfg(test)]
     pub fn device_bytes(slots: usize, source_pages: [usize; 4]) -> Result<usize> {
         Self::device_bytes_for(slots, source_pages, false)

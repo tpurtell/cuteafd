@@ -335,9 +335,11 @@ mod selection_tests {
     }
 }
 
-/// Upper bound on concurrent per-connection handshake/classification threads spawned by a worker
-/// accept loop so silent TCP peers never stall `accept()` and a connection flood cannot exhaust
-/// OS threads.
+/// Upper bound on concurrent pre-classification peek threads spawned by a worker accept loop so
+/// silent TCP peers (up to 5 s peek timeout) never stall `accept()` and a connection flood cannot
+/// exhaust OS threads. Permits are released immediately after `peek_is_remote_arena_control`
+/// finishes (BEFORE dispatching long-lived RACT or legacy handlers) so active handlers never
+/// starve new accepts.
 const MAX_CONCURRENT_WORKER_ACCEPT_HANDLERS: usize = 64;
 
 struct AcceptHandlerPermit(Arc<std::sync::atomic::AtomicUsize>);
@@ -368,9 +370,11 @@ impl Drop for AcceptHandlerPermit {
     }
 }
 
-/// Spawns a bounded per-connection classifier thread so `peek_is_remote_arena_control` (which may
-/// wait up to 5 s on a silent TCP peer) NEVER blocks the worker's single accept thread.
-/// Logs and drops the stream if the concurrency cap is reached or thread spawn fails (never
+/// Spawns a per-connection classifier thread bounded during the pre-classification peek phase so
+/// `peek_is_remote_arena_control` (which may wait up to 5 s on a silent TCP peer) NEVER blocks
+/// the worker's single accept thread, while releasing the permit BEFORE dispatching into
+/// long-lived `serve_stream` or `on_legacy` handlers so active handlers cannot starve new accepts.
+/// Logs and drops the stream if the peek concurrency cap is reached or thread spawn fails (never
 /// crashes the worker accept loop).
 fn spawn_classified_connection<D, F>(
     stream: std::net::TcpStream,
@@ -382,6 +386,9 @@ fn spawn_classified_connection<D, F>(
     D: cuteafd_transport::remote_arena::RemoteArenaResponderDriver + 'static,
     F: FnOnce(std::net::TcpStream) + Send + 'static,
 {
+    // Permit bounds ONLY the pre-classification peek phase; it is dropped right after
+    // `peek_is_remote_arena_control` returns so long-lived legacy/RACT handlers cannot starve
+    // new incoming connections.
     let Some(permit) = AcceptHandlerPermit::try_acquire(active_handlers) else {
         tracing::warn!(
             rank,
@@ -393,9 +400,11 @@ fn spawn_classified_connection<D, F>(
     if let Err(error) = thread::Builder::new()
         .name(format!("worker-ctl-r{rank}"))
         .spawn(move || {
-            let _permit = permit;
             let _ = stream.set_nonblocking(false);
-            match cuteafd_transport::remote_arena::peek_is_remote_arena_control(&stream) {
+            let classification =
+                cuteafd_transport::remote_arena::peek_is_remote_arena_control(&stream);
+            drop(permit);
+            match classification {
                 Ok(true) => {
                     if let Err(error) = remote_arenas.serve_stream(stream) {
                         tracing::warn!(rank, %error, "RemoteArena control stream failed");
@@ -1111,6 +1120,10 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     );
     let _retained_remote_arenas = Arc::clone(&remote_arenas);
     listener.set_nonblocking(true)?;
+    // Depth 16 matches the worker's `connections` capacity below: per-connection classifier
+    // threads complete `accept_with_grouping` concurrently and submit via non-blocking `try_send`,
+    // so a coordinator startup burst of parallel RoCE lane connects (prefill + decode lanes) needs
+    // enough buffer headroom until the main poll loop drains `incoming.try_recv()` on its next tick.
     let (admit, incoming) = mpsc::sync_channel(16);
     let stop = Arc::new(AtomicBool::new(false));
     let _guard = Admission { stop: stop.clone() };
@@ -2109,6 +2122,62 @@ mod owner_tests {
             stop_started.elapsed()
         );
         drop(_silent);
+        Ok(())
+    }
+
+    /// Review #1301 I1: `AcceptHandlerPermit` MUST be released immediately after
+    /// `peek_is_remote_arena_control` finishes (BEFORE dispatching into `on_legacy` or
+    /// `serve_stream`) so long-lived handlers never consume classifier permits or starve accepts.
+    #[test]
+    fn classifier_permit_releases_before_long_lived_handler_runs() -> Result<()> {
+        use cuteafd_transport::remote_arena::control::test_fabric::MockControlFabric;
+        use cuteafd_transport::remote_arena::SparkRemoteArenaHost;
+        use std::io::Write;
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let fabric = MockControlFabric::new();
+        let arenas = Arc::new(SparkRemoteArenaHost::new(
+            0,
+            9002,
+            fabric.responder_driver(0, false),
+            None,
+        ));
+        let active_handlers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel::<usize>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+
+        let mut client = std::net::TcpStream::connect(addr)?;
+        let (server_stream, _) = listener.accept()?;
+        // Send first byte of legacy JSON so `peek_is_remote_arena_control` returns Ok(false)
+        // immediately without blocking.
+        client.write_all(b"{")?;
+
+        let active_in_handler = Arc::clone(&active_handlers);
+        spawn_classified_connection(
+            server_stream,
+            0,
+            &active_handlers,
+            arenas,
+            move |_stream| {
+                let permits_in_handler = active_in_handler.load(Ordering::Acquire);
+                let _ = entered_tx.send(permits_in_handler);
+                let _ = release_rx.recv_timeout(Duration::from_secs(2));
+            },
+        );
+
+        let observed = entered_rx.recv_timeout(Duration::from_secs(1))?;
+        assert_eq!(
+            observed, 0,
+            "AcceptHandlerPermit must be dropped before entering on_legacy handler"
+        );
+        assert_eq!(
+            active_handlers.load(Ordering::Acquire),
+            0,
+            "long-lived handler must hold zero classifier permits"
+        );
+        let _ = release_tx.send(());
+        drop(client);
         Ok(())
     }
 }
