@@ -71,10 +71,16 @@ impl<'a> RankBms<'a> {
                 owner.name, charged(&owner.name), owner.bytes);
         }
         let allocate = |bytes: u64, tag| -> Result<Allocation<'a>> { Allocation::new(device, usize::try_from(bytes)?, tag) };
-        Ok(Self { plan, staging: allocate(staging.bytes, Tag::kv("muse/kv-bms-open-pages"))?,
-            seal_list: allocate(seal_list.bytes, Tag::kv("muse/kv-bms-seal-list"))?,
-            launch_rows: allocate(launch_rows.bytes, Tag::kv("muse/kv-bms-launch-rows"))? })
+        let [staging_tag, seal_list_tag, launch_rows_tag] = Self::TAGS;
+        Ok(Self { plan, staging: allocate(staging.bytes, staging_tag)?, seal_list: allocate(seal_list.bytes, seal_list_tag)?,
+            launch_rows: allocate(launch_rows.bytes, launch_rows_tag)? })
     }
+
+    /// The runtime tags of the three owners, in [`MuseBmsPlan::owners`] order. Admission charges
+    /// each under [`cuteafd_loader::placement::families::muse_spark::BMS_OWNER_CATEGORY`], so each
+    /// tag's kind rolls up into that category.
+    pub(crate) const TAGS: [Tag; 3] = [Tag::kv("muse/kv-bms-open-pages"), Tag::kv("muse/kv-bms-seal-list"),
+        Tag::kv("muse/kv-bms-launch-rows")];
 
     /// The named device owners, as the startup census lists them.
     pub(crate) fn owners(&self) -> [(&'static str, &Allocation<'a>); 3] {
@@ -166,6 +172,27 @@ fn view(base: Buffer, offset: usize, bytes: usize) -> Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each BMS owner's runtime tag has the category admission charges that owner under, so the
+    /// runtime ledger and the admitted one agree (reverting a tag to workspace fails here).
+    #[test]
+    fn bms_owner_tags_match_their_admitted_categories() -> Result<()> {
+        use cuteafd_core::GqaRowServingLayout::{I4m, I8, I8I4m};
+        let cfg = MuseSparkConfig::from_hf(&cuteafd_loader::plan::testing::muse_spark_config())?;
+        let charged = cuteafd_loader::placement::families::muse_spark::BMS_OWNER_CATEGORY;
+        for full in [I4m, I8I4m] {
+            for ranks in [1, 2] {
+                let cache = MuseCacheLayout::with_formats(&cfg, ranks, full, I8)?;
+                let plan = MuseBmsPlan::new(&cfg, &cache, 4, 64, 2048)?.context("BMS plan")?;
+                let groups = plan.owners()?.map(|owner| owner.name);
+                assert_eq!(groups, ["kv bms open pages", "kv bms seal list", "kv bms launch rows"]);
+                for (group, tag) in groups.iter().zip(RankBms::TAGS) {
+                    assert_eq!(tag.kind.category(), charged, "{group}: runtime {tag} vs admitted {charged:?}");
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn mixed_integer_extent_keeps_full_pages_and_sliding_rings_independent() -> Result<()> {
