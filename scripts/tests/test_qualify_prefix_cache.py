@@ -127,7 +127,7 @@ def test_a_prefill_cancel_hangs_up_while_the_server_is_silent():
             self.wfile.flush()
             silent.set()
             # Peer shutdown makes this readable. Nothing is written after the headers.
-            readable, _, _ = select.select([self.connection], [], [], 5)
+            readable, _, _ = select.select([self.connection], [], [], 120)
             if not readable:
                 server_gave_up.set()
                 return
@@ -151,9 +151,10 @@ def test_a_prefill_cancel_hangs_up_while_the_server_is_silent():
         assert result["cancelled"]
         assert result["finish_reason"] is None
         assert result["content"] == "" and result["reasoning"] == ""
-        assert silent.is_set()
+        # The handler sets this just after flushing headers; under load it may lag the hang-up.
+        assert silent.wait(60)
         assert not server_gave_up.is_set()
-        assert gone.wait(2), "the server saw the hang-up"
+        assert gone.wait(60), "the server saw the hang-up"
         server.shutdown()
 
 

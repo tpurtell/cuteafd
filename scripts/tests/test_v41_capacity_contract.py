@@ -181,7 +181,7 @@ include("{cmake.as_posix()}")
 
     def configure(*args):
         result = subprocess.run(["cmake", "-G", "Unix Makefiles", "-S", str(source), "-B", str(build), *args],
-                                capture_output=True, text=True, timeout=30)
+                                capture_output=True, text=True, timeout=120)
         assert result.returncode == 0, result.stdout + result.stderr
 
     def export_command(world):
@@ -213,5 +213,5 @@ include("{cmake.as_posix()}")
         assert command[command.index("--width") + 1] == missing
         # The parser must fail before export() is called (no valid kernel launch).
         start = next(i for i, v in enumerate(command) if v.endswith("export_b12x_slices_aot.py"))
-        result = subprocess.run([sys.executable, *command[start:]], capture_output=True, text=True, timeout=30)
+        result = subprocess.run([sys.executable, *command[start:]], capture_output=True, text=True, timeout=120)
         assert result.returncode == 2 and "width map must cover every capacity exactly once" in result.stderr

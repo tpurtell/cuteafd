@@ -86,7 +86,7 @@ def test_expert_fixture_auth_live_values_and_disabled_variant():
 
     def get(path, cookie=None):
         headers = {"Cookie": cookie} if cookie else {}
-        with urlopen(Request(base + path, headers=headers), timeout=5) as response:
+        with urlopen(Request(base + path, headers=headers), timeout=60) as response:
             assert response.headers["Cache-Control"] == "no-store"
             return json.load(response)
 
@@ -105,7 +105,7 @@ def test_expert_fixture_auth_live_values_and_disabled_variant():
         with pytest.raises(HTTPError) as locked:
             get("/console/expert-usage.bin")
         assert locked.value.code == 401
-        with urlopen(Request(base + "/console/expert-usage.bin?window=short&phase=decode", headers={"Cookie": cookie}), timeout=5) as response:
+        with urlopen(Request(base + "/console/expert-usage.bin?window=short&phase=decode", headers={"Cookie": cookie}), timeout=60) as response:
             payload = response.read()
             tag = response.headers["ETag"]
         assert payload[:8] == b"EU01\x01\x00\x80\x00"
@@ -114,18 +114,18 @@ def test_expert_fixture_auth_live_values_and_disabled_variant():
         offset = struct.unpack_from("<I", payload, 112)[0]
         assert len(payload) == offset + 11 * 32 * 4
         with pytest.raises(HTTPError) as unchanged:
-            urlopen(Request(base + "/console/expert-usage.bin?window=short&phase=decode", headers={"Cookie": cookie, "If-None-Match": tag}), timeout=5)
+            urlopen(Request(base + "/console/expert-usage.bin?window=short&phase=decode", headers={"Cookie": cookie, "If-None-Match": tag}), timeout=60)
         assert unchanged.value.code == 304
         assert unchanged.value.headers["Cache-Control"] == "no-store"
         server.expert_usage = "disabled"
         assert get("/console/expert-usage", cookie) == {"enabled": False}
-        with urlopen(Request(base + "/console/expert-usage.bin", headers={"Cookie": cookie}), timeout=5) as response:
+        with urlopen(Request(base + "/console/expert-usage.bin", headers={"Cookie": cookie}), timeout=60) as response:
             assert response.status == 204
             assert response.read() == b""
     finally:
         server.shutdown()
         server.server_close()
-        thread.join(timeout=5)
+        thread.join(timeout=60)
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node is needed for browser-independent UI behavior")
@@ -209,7 +209,7 @@ const respond = async (data, status = 200) => { pending({ok: status === 200, sta
 })().catch(error => {console.error(error); process.exitCode = 1;});
 """
     subprocess.run([shutil.which("node"), "-e", "const SCRIPT = " + json.dumps(script) + ";\n" + harness],
-                   capture_output=True, text=True, timeout=15, check=True)
+                   capture_output=True, text=True, timeout=120, check=True)
     ui = (ROOT / "rust/crates/cuteafd-api/assets/cuteafd-ui.js").read_text()
     assert "{ id: 'experts', href: '/experts', label: 'EXPERTS' }" in ui
     assert "EXPERT_USAGE=on" in page

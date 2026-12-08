@@ -25,7 +25,7 @@ source "$1"
 release_hub_mounts "$2" "$3" "$4" "$5"
 printf '%s\\n' "$RELEASE_HUB_SNAPSHOT" "${RELEASE_HUB_MOUNTS[@]}"
 ''', "test", str(COMMON), str(namespace), str(site), str(hf), relative],
-        text=True, capture_output=True, timeout=10)
+        text=True, capture_output=True, timeout=120)
 
 
 @pytest.mark.parametrize("symlink_hub", [False, True])

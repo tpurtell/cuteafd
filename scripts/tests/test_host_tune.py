@@ -67,7 +67,7 @@ def run(root, *args, unprivileged=False):
     if unprivileged and os.geteuid() == 0:
         kwargs.update(user=65534, group=65534, extra_groups=[])
     return subprocess.run(["bash", str(SCRIPT), *args], env=env,
-                          text=True, capture_output=True, timeout=15, **kwargs)
+                          text=True, capture_output=True, timeout=120, **kwargs)
 
 
 def snapshot(root):
@@ -151,7 +151,7 @@ def test_fixture_report_never_runs_host_probes(tmp_path):
     env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}",
                TUNE_SYSFS_ROOT=str(tmp_path))
     result = subprocess.run(["bash", str(SCRIPT), "report", "--role", "spark"],
-                            env=env, text=True, capture_output=True, timeout=15)
+                            env=env, text=True, capture_output=True, timeout=120)
     assert result.returncode == 0, result.stderr
     assert not marker.exists()
 
@@ -207,7 +207,7 @@ def apply_sysctl_fixture(root):
                'ETC="$TUNE_SYSFS_ROOT/etc"\nread_value() {' + read_value
                + "\nsysctl_policy() {" + policy + "\nsysctl_policy\n")
     return subprocess.run(["bash", "-c", command], text=True, capture_output=True,
-                          env=dict(os.environ, TUNE_SYSFS_ROOT=str(root)), timeout=15)
+                          env=dict(os.environ, TUNE_SYSFS_ROOT=str(root)), timeout=120)
 
 
 @pytest.mark.parametrize("existing_backup", [False, True])

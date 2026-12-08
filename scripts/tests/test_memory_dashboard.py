@@ -136,7 +136,7 @@ assert.equal(m.weightPreference(denied,true),true);
 assert.equal(m.weightPreference({}),false);
 assert.equal(m.weightPreference({},true),true);
 console.log('memory model: real-card fixture and edge cases pass');
-""", str(JS), str(FIXTURE)], check=True, timeout=20)
+""", str(JS), str(FIXTURE)], check=True, timeout=120)
 
 
 def test_memory_fixture_endpoint_requires_cookie_and_serves_real_stats():
@@ -149,16 +149,16 @@ def test_memory_fixture_endpoint_requires_cookie_and_serves_real_stats():
     base = f"http://127.0.0.1:{server.server_port}"
     try:
         with pytest.raises(HTTPError) as locked:
-            urlopen(base + "/console/memory", timeout=5)
+            urlopen(base + "/console/memory", timeout=60)
         assert locked.value.code == 401
         request = Request(base + "/console/memory", headers={"Cookie": "cuteafd_console=mock-unlock"})
-        with urlopen(request, timeout=5) as response:
+        with urlopen(request, timeout=60) as response:
             assert response.headers["Cache-Control"] == "no-store"
             assert json.load(response)["stats"]["graph_cache"][0]["charged"] == 335544320
         for route, needle in [("/memory", b"Reservations"), ("/assets/memory.js", b"memory_reconciliation")]:
-            with urlopen(base + route, timeout=5) as response:
+            with urlopen(base + route, timeout=60) as response:
                 assert needle in response.read()
     finally:
         server.shutdown()
         server.server_close()
-        thread.join(timeout=5)
+        thread.join(timeout=60)

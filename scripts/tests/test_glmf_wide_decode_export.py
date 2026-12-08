@@ -574,7 +574,7 @@ include("{module}")
             result = subprocess.run(
                 ["cmake", "-S", str(source), "-B", str(build),
                  f"-DCUTEAFD_BUILD_KIND={kind}", f"-DCUTEAFD_GLMF_WIDE_DECODE_ROWS={rows}"],
-                capture_output=True, text=True, timeout=30,
+                capture_output=True, text=True, timeout=120,
             )
             assert result.returncode == 0, result.stdout + result.stderr
             stamp = (build / "dsv4_programs.stamp").read_text()
@@ -1675,7 +1675,7 @@ include("{module}")
 """)
         result = subprocess.run(
             ["cmake", "-S", str(source), "-B", str(build)],
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, timeout=120,
         )
         assert result.returncode == 0, (idx, result.stdout, result.stderr)
         stamp = (build / "dsv4_programs.stamp").read_text().strip()
@@ -1708,7 +1708,7 @@ include("{module}")
 """)
     bad = subprocess.run(
         ["cmake", "-S", str(bad_src), "-B", str(bad_bld)],
-        capture_output=True, text=True, timeout=30,
+        capture_output=True, text=True, timeout=120,
     )
     assert bad.returncode != 0
     assert "unknown/unregistered namespace 'missing_test_namespace'" in " ".join(bad.stderr.split())

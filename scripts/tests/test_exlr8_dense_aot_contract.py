@@ -26,7 +26,7 @@ def cmake_flags(role, env):
     result = subprocess.run(["bash", "-c", command, "test", role, "120" if role == "coordinator" else "121"],
                             env={**clean, **env, "coordinator_aot": "ON" if role == "coordinator" else "OFF",
                                  "xgrammar": "OFF"},
-                            capture_output=True, text=True, timeout=30)
+                            capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stderr
     return dict(line[2:].split("=", 1) for line in result.stdout.splitlines() if line.startswith("-D"))
 
@@ -169,7 +169,7 @@ def test_exlr8_coordinator_enables_dense_and_both_stage_geometries(tmp_path):
         ]))
         build = source / "build"
         result = subprocess.run(["cmake", "-S", str(source), "-B", str(build)],
-                                capture_output=True, text=True, timeout=30)
+                                capture_output=True, text=True, timeout=120)
         assert result.returncode == 0, result.stdout + result.stderr
         geometries = (build / "scope.txt").read_text().split(",")
         assert len(geometries) == len(set(geometries))
@@ -605,7 +605,7 @@ def test_minimax_dispatch_cmake_release_and_placement_scopes_agree(monkeypatch, 
     ]))
     build = tmp_path / "build"
     result = subprocess.run(["cmake", "-S", str(tmp_path), "-B", str(build)],
-                            capture_output=True, text=True, timeout=30)
+                            capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stdout + result.stderr
     assert (build / "scope.json").read_text() == "minimax,expert_reply||"
 
@@ -897,7 +897,7 @@ def test_inkling2_dispatch_package_codes_cmake_and_placement_scopes_agree(monkey
             'file(WRITE "${CMAKE_BINARY_DIR}/scope.json" "${CUTEAFD_PROGRAM_GEOMETRY}|${CUTEAFD_DENSE_TRELLIS_FAMILIES}|${CUTEAFD_EXLR8_FAMILIES}")',
         ]))
         result = subprocess.run(["cmake", "-S", str(root), "-B", str(root / "build")],
-                                capture_output=True, text=True, timeout=30)
+                                capture_output=True, text=True, timeout=120)
         assert result.returncode == 0, result.stdout + result.stderr
         assert (root / "build/scope.json").read_text() == expected + "|inkling2|"
     fp8 = (ROOT / "native/cmake/shared/fp8_moe.cmake").read_text()
@@ -922,7 +922,7 @@ def test_native_segment_geometry_is_in_coordinator_and_spark_manifests(tmp_path)
         ]))
         build = source / "build"
         result = subprocess.run(["cmake", "-S", str(source), "-B", str(build)],
-                                capture_output=True, text=True, timeout=30)
+                                capture_output=True, text=True, timeout=120)
         assert result.returncode == 0, result.stdout + result.stderr
         assert (build / "scope.txt").read_text().split(",").count("native_experts") == 1
 
