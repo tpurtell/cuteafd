@@ -3,6 +3,8 @@
 use crate::shared::speculation::dflash;
 mod graph_sites;
 pub(crate) mod bms;
+pub(crate) mod bms_slots;
+pub(crate) mod bms_state;
 pub(crate) mod engine;
 pub(crate) mod prefix;
 mod packed_check;
@@ -73,10 +75,31 @@ fn select_launch(args: &EngineArgs, cfg: &GlmDsaConfig, path: &std::path::Path)
     use cuteafd_core::coordinator_programs::launch::{launch_manifest, LaunchPrograms, RawManifest};
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     if cfg.kv_cache.is_bms() {
-        bms::require_launchable(cfg.family_id(), cfg.kv_cache, &serde_json::from_slice(&bytes)?, &bms_programs(cfg))?;
+        bms::require_launchable(cfg.family_id(), cfg.kv_cache, &serde_json::from_slice(&bytes)?, &bms_programs(cfg),
+            Some(bms_setup(args)))?;
     }
     Ok(launch_manifest(&RawManifest::from_manifest_bytes(&bytes)?, LaunchPrograms {
         family: cfg.family_id(), record: cfg.kv_cache, precision: args.attention.attention_precision })?)
+}
+
+/// The launch facts the BMS engine's stage-1 gate reads ([`bms::Setup`]).
+fn bms_setup(args: &EngineArgs) -> bms::Setup {
+    bms::Setup { gpus: 1 + usize::from(args.split_device.is_some()), decode_graphs: args.decode_graphs,
+        graph_buckets_on: args.decode_graph_buckets == crate::shared::decode_graph::DecodeGraphBuckets::On,
+        prefill_waves: usize::from(args.prefill_waves) }
+}
+
+/// A BMS launch (#419 stage 1) decodes graphless and prefills one unit at a time: an unset
+/// `--prefill-waves` resolves to 1 and decode graphs are switched off (no graph memory is
+/// admitted for them). An explicit wider wave count or `--decode-graph-buckets on` stays as
+/// given, and the launch gate refuses it naming the setting.
+fn resolve_bms(args: &mut EngineArgs) {
+    if !args.mla_kv_cache.is_bms() { return; }
+    if args.prefill_waves == 0 { args.prefill_waves = 1; }
+    if args.decode_graphs {
+        tracing::info!(record = %args.mla_kv_cache, "BMS latent pages decode without CUDA graphs");
+        args.decode_graphs = false;
+    }
 }
 
 impl EngineArgs {
@@ -226,6 +249,7 @@ pub(crate) struct EngineArgs {
 
 fn resolve_prefill(args: &mut EngineArgs) -> Result<()> {
     use cuteafd_loader::serving_capacity::prefill_waves::{prefill_shape, PrefillLimits, PrefillOverrides, MAX_WAVES};
+    resolve_bms(args);
     let ranks = args.peers.as_deref().map_or(0, |peers| peers.split(',').count());
     let layers = cuteafd_loader::placement::attention::parse(&args.attention_placement)
         .map_err(anyhow::Error::msg)? == Some(cuteafd_loader::placement::AttentionPlacement::Layers);
@@ -1155,6 +1179,24 @@ mod draft_cli_tests {
                 for program in bms_programs(&cfg) { assert!(error.contains(&program.name), "{error}"); }
             }
         }
+        // Stage 1: a BMS launch resolves graphless with one prefill wave (the gate's setup); an
+        // explicit wider wave count, `--decode-graph-buckets on` or a split stays and is refused.
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["test", "--snapshot", "/model", "--native-lib", "/native.so"];
+            argv.extend_from_slice(extra);
+            let mut args = Parse::try_parse_from(argv).unwrap().engine;
+            resolve_bms(&mut args);
+            args
+        };
+        let stage_one = bms::Setup { gpus: 1, decode_graphs: false, graph_buckets_on: false, prefill_waves: 1 };
+        assert_eq!(bms_setup(&parse(&["--mla-kv-cache", "i4m"])), stage_one);
+        assert_eq!(bms_setup(&parse(&["--mla-kv-cache", "i4m:i8", "--decode-graphs", "true"])), stage_one);
+        assert_eq!(bms_setup(&parse(&["--mla-kv-cache", "i4m", "--prefill-waves", "2"])).prefill_waves, 2);
+        assert!(bms_setup(&parse(&["--mla-kv-cache", "i4m", "--decode-graph-buckets", "on"])).graph_buckets_on);
+        assert_eq!(bms_setup(&parse(&["--mla-kv-cache", "i4m", "--split-device", "1"])).gpus, 2);
+        // Every other record resolves as before.
+        let fp8 = parse(&[]);
+        assert!(fp8.decode_graphs && fp8.prefill_waves == 0);
         let names = |cfg: &GlmDsaConfig| bms_programs(cfg).into_iter().map(|program| program.name).collect::<Vec<_>>();
         assert_eq!(names(&glm.clone().with_kv_cache(MlaKvLayout::I4mRopeI8)),
             ["glm_mla_bms_open_write_kvi4m_i8", "glm_mla_bms_seal_kvi4m_i8", "glm_mla_bms_seal_from_kvi4m_i8"]);
@@ -2714,6 +2756,8 @@ impl Opened {
             has_graph_reserve,
         )?;
         let buckets_active = engine.set_decode_graph_buckets(args.decode_graph_buckets)?;
+        // BMS latent pages (#419 stage 1): staging, launch rows, seal list and seal programs.
+        engine.bind_bms()?;
         cuteafd_bench::context::set_resolved(
             "decode-graph-buckets",
             if buckets_active { "on" } else { "off" },
@@ -3479,6 +3523,17 @@ fn golden(mut args: GoldenArgs) -> Result<()> {
 
 fn golden_run(args: &GoldenArgs, opened: &Opened, engine: &engine::GlmEngine<'_>, mut transport: Option<&mut SparkLink<'_>>,
     runtime: &tokio::runtime::Runtime) -> Result<()> {
+    if engine.bms_pages() {
+        // Stage 1 (#419) seals after every committed append; these tools rewind, fork, pack or
+        // draft over the target pages and stay refused until their BMS seals are wired.
+        let refused = [(args.packed_check.is_some(), "--packed-check"), (args.bench_verify.is_some(), "--bench-verify"),
+            (!args.width_invariance.is_empty(), "--width-invariance"), (args.resume_at.is_some(), "--resume-at"),
+            (engine.drafter.is_some(), "a drafter (--draft, --dspark)")];
+        if let Some((_, tool)) = refused.iter().find(|(set, _)| *set) {
+            anyhow::bail!("{} MLA_KV_CACHE={}: glm-golden {tool} is not wired for BMS latent pages yet",
+                opened.cfg.family_id(), engine.cfg.kv_cache);
+        }
+    }
     if let Some(sequences) = args.packed_check {
         let tokens = std::fs::read(args.golden.join("tokens.bin"))?.chunks_exact(4)
             .map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect::<Vec<_>>();
@@ -3579,7 +3634,8 @@ fn golden_run(args: &GoldenArgs, opened: &Opened, engine: &engine::GlmEngine<'_>
     let mut decode_logits: Vec<f32> = Vec::new();
     let mut position = prefill;
     while position < tokens.len() {
-        let n = args.step_rows.min(tokens.len() - position);
+        // Over BMS pages a step never crosses a page end (the verify clamp).
+        let n = bms_step_rows(engine, position, args.step_rows.min(tokens.len() - position));
         let first = position;
         let mut layer_compare = |layer: usize, stream: &[u8]| compare(layer, first, stream, &mut decode_worst);
         let on_layer: Option<&mut dyn FnMut(usize, &[u8]) -> Result<()>> =
@@ -3588,6 +3644,8 @@ fn golden_run(args: &GoldenArgs, opened: &Opened, engine: &engine::GlmEngine<'_>
             transport.as_deref_mut().map(|t| (t, runtime)), on_layer)? {
             decode_logits.extend(logits);
         }
+        // Teacher-forced rows are committed: seal the BMS pages they completed.
+        engine.seal_committed(&[(&placement, position)])?;
         position += n;
     }
     if prefill < tokens.len() {
@@ -3626,6 +3684,13 @@ fn golden_run(args: &GoldenArgs, opened: &Opened, engine: &engine::GlmEngine<'_>
         println!("last-row logits: argmax engine {} golden {} cosine {cosine:.6}", argmax(&logits)?, argmax(last)?);
     }
     Ok(())
+}
+
+/// Rows of a teacher-forced golden step at `position` of at most `rows`: over BMS pages it ends in
+/// the page its first row opens ([`cuteafd_core::max_verify_drafts`]), so it commits and seals
+/// that page before a later row stages; otherwise `rows`.
+fn bms_step_rows(engine: &engine::GlmEngine<'_>, position: usize, rows: usize) -> usize {
+    if engine.bms_pages() { rows.min(cuteafd_core::max_verify_drafts(position) + 1) } else { rows }
 }
 
 fn argmax(logits: &[f32]) -> u32 {
@@ -3791,7 +3856,8 @@ fn multi_run(args: &GoldenArgs, opened: &Opened, engine: &engine::GlmEngine<'_>,
     }
     let (mut agree, mut total) = (vec![0usize; copies], vec![0usize; copies]);
     loop {
-        let counts: Vec<usize> = placements.iter().map(|p| args.step_rows.min(tokens.len() - p.len)).collect();
+        let counts: Vec<usize> = placements.iter().map(|p| bms_step_rows(engine, p.len, args.step_rows.min(tokens.len() - p.len)))
+            .collect();
         if counts.contains(&0) {
             break;
         }
@@ -3803,6 +3869,8 @@ fn multi_run(args: &GoldenArgs, opened: &Opened, engine: &engine::GlmEngine<'_>,
         let mut step: Vec<(&mut engine::GlmPlacement, usize)> = placements.iter_mut().zip(&counts).map(|(p, &n)| (p, n)).collect();
         let logits = engine.verify(&mut step, &rows,
             transport.as_deref_mut().map(|t| (t, runtime)), None)?.context("decode needs every layer")?;
+        drop(step);
+        engine.seal_committed(&placements.iter().zip(&starts).map(|(p, &start)| (p, start)).collect::<Vec<_>>())?;
         let mut offset = 0;
         for (copy, (&start, &n)) in starts.iter().zip(&counts).enumerate() {
             for r in 0..n {
@@ -3838,8 +3906,11 @@ fn token_check(args: &GoldenArgs, opened: &Opened, engine: &engine::GlmEngine<'_
     let last = last.context("--token-check needs every layer")?.row_host(&opened.library, 0)?;
     let first = cuteafd_core::TargetSamplingParams::greedy().select_token(&last, None, 0)? as u32;
     let result = crate::shared::token_io::gate(&opened.library, &engine.embedding, first, steps, |token| {
-        engine.verify_device(&mut [(&mut placement, 1)], &[token], transport.as_deref_mut().map(|t| (t, runtime)))?
-            .context("decode needs every layer")
+        let start = placement.len;
+        let logits = engine.verify_device(&mut [(&mut placement, 1)], &[token], transport.as_deref_mut().map(|t| (t, runtime)))?
+            .context("decode needs every layer")?;
+        engine.seal_committed(&[(&placement, start)])?;
+        Ok(logits)
     });
     allocator.release(placement);
     result

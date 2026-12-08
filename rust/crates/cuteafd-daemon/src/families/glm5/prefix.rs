@@ -193,6 +193,9 @@ impl<'e, 'a> NativePrefix<'e, 'a> {
         Ok(inventory.receipts)
     }
 
+    /// Give a released placement's BMS staging slot back to the engine ([`GlmEngine::give_bms_slot`]).
+    pub(crate) fn release_bms_slot(&self, slot: Option<usize>) { self.engine.give_bms_slot(slot) }
+
     /// The bytes of one prefix mark: a window-ring drafter's windows, otherwise none.
     pub fn mark_bytes(&self) -> usize { self.draft_marks.as_ref().map_or(0, DraftMarks::bytes) }
 
@@ -992,7 +995,7 @@ mod ownership_tests {
                 let lease = reserve.lease(16_320, 3000, 4, Reserve::limit(&cache, &family, 1 << 20))?;
                 let rows = reserve.admit(&cache, &family, &active, &stalled, &[], &lease).unwrap();
                 let placement = cache.admit_cold(&family, 16_320, rows,
-                    |pages| GlmPlacement { pages, len: 16_320, draft_slot: Some(slot) })?.placement;
+                    |pages| GlmPlacement { pages, len: 16_320, draft_slot: Some(slot), bms_slot: None })?.placement;
                 family.frontiers.borrow_mut()[slot] = 16_320;
                 let initial_rows = placement.pages.len() * PAGE_ROWS;
                 active.push(Request { placement, lease, produced: 1, initial_rows, media: vec![slot as u8; 128] });

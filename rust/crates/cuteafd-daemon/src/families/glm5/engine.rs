@@ -293,6 +293,9 @@ pub(crate) struct GlmPlacement {
     pub len: usize,
     /// The sequence's drafter slot (whose draft state its prefix snapshots carry), if any.
     pub draft_slot: Option<usize>,
+    /// Its open-page staging slot over BMS latent pages (`None` on every other record), held
+    /// from admission until release ([`super::bms_slots`]).
+    pub bms_slot: Option<usize>,
 }
 
 impl GlmPlacement {
@@ -311,31 +314,70 @@ impl GlmPlacement {
 /// its pages from the prefix cache's pool).
 pub(crate) struct PageAllocator {
     pool: cuteafd_engine::prefix::RefPagePool,
+    /// The engine's BMS staging slots: each placement holds one until released.
+    slots: Option<super::bms_slots::SlotPool>,
+    /// The staging slots its placements hold: given back when it drops, as its pages are (tools
+    /// and startup checks that never release a placement leak no slot of the engine's pool).
+    held: Vec<usize>,
+}
+
+impl Drop for PageAllocator {
+    fn drop(&mut self) {
+        for slot in self.held.drain(..) { super::bms_slots::give(self.slots.as_ref(), Some(slot)); }
+    }
 }
 
 impl PageAllocator {
     /// `engine`'s pool: parity half pools under context (page `j` on GPU `j mod 2`).
     pub fn new(engine: &GlmEngine<'_>) -> Self {
         Self { pool: if engine.context_kv() { cuteafd_engine::prefix::RefPagePool::parity(engine.pages, PAGE_ROWS, 0) }
-            else { cuteafd_engine::prefix::RefPagePool::new(engine.pages, PAGE_ROWS) } }
+            else { cuteafd_engine::prefix::RefPagePool::new(engine.pages, PAGE_ROWS) },
+            slots: engine.bms_slots().cloned(), held: Vec::new() }
     }
 
-    /// Reserves every page a sequence of up to `capacity` tokens needs.
+    /// A staging slot for a new placement (None without BMS pages), held until released.
+    fn take_slot(&mut self) -> Result<Option<usize>> {
+        let slot = super::bms_slots::take(self.slots.as_ref())?;
+        self.held.extend(slot);
+        Ok(slot)
+    }
+
+    fn give_slot(&mut self, slot: Option<usize>) {
+        let Some(slot) = slot else { return };
+        if let Some(at) = self.held.iter().position(|&held| held == slot) {
+            self.held.swap_remove(at);
+            super::bms_slots::give(self.slots.as_ref(), Some(slot));
+        } else {
+            tracing::error!(slot, "a GLM placement released a BMS staging slot its allocator does not hold");
+        }
+    }
+
+    /// Reserves every page a sequence of up to `capacity` tokens needs (and, over BMS pages, its
+    /// staging slot).
     pub fn admit(&mut self, capacity: usize) -> Result<GlmPlacement> {
-        let pages = self.pool.alloc(self.pool.pages_for(capacity)).context("cache pages exhausted")?;
-        Ok(GlmPlacement { pages, len: 0, draft_slot: None })
+        let bms_slot = self.take_slot()?;
+        let pages = match self.pool.alloc(self.pool.pages_for(capacity)).context("cache pages exhausted") {
+            Ok(pages) => pages,
+            Err(error) => { self.give_slot(bms_slot); return Err(error); }
+        };
+        Ok(GlmPlacement { pages, len: 0, draft_slot: None, bms_slot })
     }
 
     /// A second sequence starting as `source`'s first `len` rows: full pages shared, the
     /// partial tail page copied by the caller (the returned copy).
     pub fn fork(&mut self, source: &GlmPlacement, len: usize, capacity: usize)
         -> Result<(GlmPlacement, Option<cuteafd_engine::prefix::TailCopy>)> {
-        let fork = self.pool.fork(&source.pages, len, self.pool.pages_for(capacity)).context("cache pages exhausted")?;
-        Ok((GlmPlacement { pages: fork.pages, len: 0, draft_slot: None }, fork.copy))
+        let bms_slot = self.take_slot()?;
+        let fork = match self.pool.fork(&source.pages, len, self.pool.pages_for(capacity)).context("cache pages exhausted") {
+            Ok(fork) => fork,
+            Err(error) => { self.give_slot(bms_slot); return Err(error); }
+        };
+        Ok((GlmPlacement { pages: fork.pages, len: 0, draft_slot: None, bms_slot }, fork.copy))
     }
 
     pub fn release(&mut self, placement: GlmPlacement) {
         self.pool.release(&placement.pages);
+        self.give_slot(placement.bms_slot);
     }
 }
 
@@ -683,6 +725,9 @@ pub(crate) struct GlmEngine<'a> {
     pub pages: usize,
     pub max_pool_tokens_no_onboard: Option<u64>,
     pub(crate) admitted_host_config: Option<cuteafd_hostcache::config::Config>,
+    /// BMS latent pages (`MLA_KV_CACHE=i4m`, `i4m:i8`; #419 stage 1): staging, launch rows,
+    /// seal list and seal programs, bound by [`Self::bind_bms`]. None on every other record.
+    bms: Option<super::bms_state::GlmBms<'a>>,
     kv: Vec<Dev<'a>>,
     index: Vec<Option<Dev<'a>>>,
     cos_sin: Dev<'a>,
@@ -921,7 +966,7 @@ impl<'a> GlmEngine<'a> {
         let local = if context_mode.is_some() { pages / 2 } else { pages };
         let (kv, index, cos_sin) = caches(library, &cfg, &weights.layers, local, max_context, weights.rope_alpha.as_ref(), cos_sin)?;
         let device = library.cuda_get_device()?;
-        Ok(Self { admitted_host_config: None, max_pool_tokens_no_onboard: None, packed_row_cap: Cell::new(None), packed_fallback_reason: RefCell::new(String::new()), quantize_grid, device, exlr8_prefill_activations: super::Exlr8PrefillActivations::A16, native_experts: Vec::new(), native_dense: Vec::new(), native_scratch: Vec::new(), core_programs: Vec::new(), core_admission: None, peer: None, exchange: None, tp2: None, whole: None, tp2_exchange: ExchangeDtype::Bf16, force_route_check: Cell::new(false), context_mode, context: None, layer_execution: None,
+        Ok(Self { admitted_host_config: None, bms: None, max_pool_tokens_no_onboard: None, packed_row_cap: Cell::new(None), packed_fallback_reason: RefCell::new(String::new()), quantize_grid, device, exlr8_prefill_activations: super::Exlr8PrefillActivations::A16, native_experts: Vec::new(), native_dense: Vec::new(), native_scratch: Vec::new(), core_programs: Vec::new(), core_admission: None, peer: None, exchange: None, tp2: None, whole: None, tp2_exchange: ExchangeDtype::Bf16, force_route_check: Cell::new(false), context_mode, context: None, layer_execution: None,
             context_units: RefCell::new(Vec::new()), library, programs, cfg, weights, stream, stream_owner, max_context, prefill_rows, pages, kv, index, cos_sin,
             decode_workspace: RefCell::new(None), prefill_slots: RefCell::new(Vec::new()),
             prefill_lanes, depth,
@@ -1052,6 +1097,54 @@ impl<'a> GlmEngine<'a> {
     pub fn ranks(&self) -> usize {
         1 + usize::from(self.peer.is_some())
     }
+
+    /// Allocate and bind a BMS launch's pages (#419 stage 1), after every attachment and the
+    /// decode-graph switch: one GPU holding every loaded attention layer, graphless, one prefill
+    /// unit at a time. The launch gate (`bms::require_launchable`) refused every other setup
+    /// before anything was allocated; these checks keep the engine to it. Nothing for another
+    /// record.
+    pub(crate) fn bind_bms(&mut self) -> Result<()> {
+        if !self.cfg.kv_cache.is_bms() { return Ok(()); }
+        ensure!(self.bms.is_none(), "GLM BMS pages bound twice");
+        ensure!(self.peer.is_none() && self.context_mode.is_none() && self.context.is_none() && self.layer_execution.is_none(),
+            "GLM BMS pages are served by one GPU holding every attention layer (no head split, layers or context placement)");
+        ensure!(!self.use_graphs && !self.graphs_ready.get() && !self.decode_buckets_active(),
+            "GLM BMS pages decode without CUDA graphs (DECODE_GRAPHS=off)");
+        ensure!(self.prefill_lanes == 1, "GLM BMS pages prefill one unit at a time (PREFILL_WAVES=1), not {}",
+            self.prefill_lanes);
+        ensure!(!self.weights.layers.iter().any(GlmLayer::is_native), "EXLR8 GLM 5.3 stores fp8 latent records, not {}",
+            self.cfg.kv_cache);
+        let holds: Vec<bool> = self.weights.layers.iter().map(GlmLayer::holds_attention).collect();
+        let pools: Vec<cuteafd_ffi::CuteafdDeviceBuffer> = self.kv.iter().map(|kv| kv.buffer).collect();
+        let device = crate::shared::memory::device::Device { library: self.library, id: self.device };
+        self.bms = Some(super::bms_state::GlmBms::new(device, self.stream, self.programs, &self.cfg, &holds, &pools,
+            self.prefill_rows, self.prefill_lanes)?);
+        Ok(())
+    }
+
+    /// The BMS staging-slot pool every placement takes its slot from (None: no BMS pages).
+    pub(crate) fn bms_slots(&self) -> Option<&super::bms_slots::SlotPool> { self.bms.as_ref().map(|bms| bms.slots()) }
+
+    /// A staging slot for a new placement over BMS pages (None on every other record).
+    pub(crate) fn take_bms_slot(&self) -> Result<Option<usize>> { super::bms_slots::take(self.bms_slots()) }
+
+    /// Give a released placement's staging slot back.
+    pub(crate) fn give_bms_slot(&self, slot: Option<usize>) { super::bms_slots::give(self.bms_slots(), slot) }
+
+    /// Seal, on the engine stream, every BMS page the host commits `(placement, length before)`
+    /// completed (each placement's committed length now): after a decode round's accept loop and
+    /// after each teacher-forced or replayed append piece, before the next step, any prefix
+    /// capture or fork and any release. Nothing without BMS pages.
+    pub(crate) fn seal_committed(&self, commits: &[(&GlmPlacement, usize)]) -> Result<()> {
+        let Some(bms) = &self.bms else { return Ok(()) };
+        let commits = commits.iter().map(|&(placement, before)| Ok((placement.bms_slot
+            .context("GLM BMS commit of a sequence without a staging slot")?, &placement.pages[..], before, placement.len)))
+            .collect::<Result<Vec<_>>>()?;
+        bms.seal_commits(commits)
+    }
+
+    /// Whether the latent pages are BMS pages.
+    pub(crate) fn bms_pages(&self) -> bool { self.cfg.kv_cache.is_bms() }
 
     /// Allocates the target's device-driven peer exchange so a TP2 drafter can
     /// bind to the exact same exchange before the KV pool is allocated.
@@ -1812,6 +1905,7 @@ impl<'a> GlmEngine<'a> {
         scoring: Option<crate::shared::probe::ScoringRows<'_>>) -> Result<Option<StepLogits>> {
         let (start, t) = (placement.len, tokens.len());
         if on_layer.is_none() && self.pipelined() && t >= 2 * MIN_LANE_ROWS && experts.is_some() {
+            ensure!(self.bms.is_none(), "GLM BMS pages prefill one unit at a time, never in waves");
             // Equal page-aligned units of at most `prefill_rows`, a multiple of the
             // waves in flight (PLAN "Prefill contract"); each unit's pages start where
             // the previous unit's end.
@@ -1837,6 +1931,9 @@ impl<'a> GlmEngine<'a> {
             return Ok(logits);
         }
         ensure!(t > 0 && t <= self.prefill_rows && start + t <= self.max_context, "prefill of {t} rows at {start}");
+        if let Some(bms) = &self.bms {
+            return self.prefill_bms(bms, placement, tokens, experts.is_some(), on_layer, logit_rows, scoring);
+        }
         let tables = self.prefill_tables(placement, start, t)?;
         self.last_prefill_units.set(1);
         // Short chunks, callbacks and partial-layer goldens use the same
@@ -1855,6 +1952,50 @@ impl<'a> GlmEngine<'a> {
             self.record_head(&work[0], t, 0, scoring)?;
         }
         placement.len += t;
+        Ok(logits.map(StepLogits::Device))
+    }
+
+    /// [`Self::prefill_step_with`]'s serial call over BMS pages (#419 stage 1): the call runs as
+    /// its BMS units ([`super::bms::prefill_units`]: a call resuming inside a page finishes that
+    /// page first), one unpacked launch each, every row staging into the request's slot unless
+    /// its unit seals its page from the launch rows, the unit's seals around each layer's
+    /// attention. The last unit carries the call's logits rows; a scoring call records each
+    /// unit's rows.
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_bms(&self, bms: &super::bms_state::GlmBms<'a>, placement: &mut GlmPlacement, tokens: &[u32], spark: bool,
+        mut on_layer: Option<&mut dyn FnMut(usize, &[u8]) -> Result<()>>, logit_rows: usize,
+        scoring: Option<crate::shared::probe::ScoringRows<'_>>) -> Result<Option<StepLogits>> {
+        let (start, t) = (placement.len, tokens.len());
+        let end = start + t;
+        let slot = placement.bms_slot.context("GLM BMS prefill of a sequence without a staging slot")?;
+        let units = super::bms::prefill_units(start, t, self.prefill_rows)?;
+        let head_rows = if scoring.is_some() { 0 } else { logit_rows };
+        ensure!(units.len() == 1 || on_layer.is_none(),
+            "a BMS prefill call resuming inside a page runs as several units; a layer hook needs one");
+        ensure!(units.last().is_some_and(|unit| head_rows <= unit.len() && unit.len() <= bms.region_rows()),
+            "GLM BMS prefill of {t} rows at {start}: {head_rows} logits rows past its last unit");
+        self.last_prefill_units.set(units.len());
+        let mut logits = None;
+        for unit in units {
+            let tables = self.prefill_tables(placement, unit.start, unit.len())?;
+            let (slots, seals) = super::bms_state::prefill_step(slot, &placement.pages, unit.clone(), end)?;
+            let chunk = &tokens[unit.start - start..unit.end - start];
+            let head = if unit.end == end { head_rows } else { 0 };
+            let hook = on_layer.take();
+            logits = bms.with_step(slots, Some(seals), || if spark {
+                let mut link = self.prefill_link.borrow_mut();
+                let link = link.as_mut().context("GLM Spark prefill needs the prefill link")?;
+                let runtime = self.prefill_runtime.as_ref().context("GLM prefill runtime")?;
+                self.step(&tables, chunk, head, Some((link, runtime)), hook)
+            } else {
+                self.step(&tables, chunk, head, None, hook)
+            })?;
+            if let Some(scoring) = scoring.filter(|_| self.weights.layers.len() == self.cfg.layers) {
+                let work = self.prefill_slots.borrow();
+                self.record_head(&work[0], unit.len(), unit.start - start, scoring)?;
+            }
+        }
+        placement.len = end;
         Ok(logits.map(StepLogits::Device))
     }
 
@@ -1904,6 +2045,10 @@ impl<'a> GlmEngine<'a> {
         let mut needed = 1;
         for (placement, count) in sequences.iter() {
             ensure!(placement.len + count <= self.max_context, "decode at {} past the context", placement.len + count - 1);
+            // Over BMS pages a step's rows stay in the page its first row opens (RFC #402 C5):
+            // a later page's row would restage a row of the open page before it seals.
+            ensure!(self.bms.is_none() || *count <= cuteafd_core::max_verify_drafts(placement.len) + 1,
+                "GLM BMS decode of {count} rows at {} crosses a page end", placement.len);
             needed = needed.max((placement.len + count).div_ceil(PAGE_ROWS));
         }
         let width = self.table_width_bucket(needed);
@@ -1924,7 +2069,13 @@ impl<'a> GlmEngine<'a> {
             }
         }
         let buckets = crate::shared::probe::verify_timing::checked_bucket(rows, forced, Ok)?;
-        let logits = self.step(&tables, tokens, rows, experts, on_layer)?;
+        // Over BMS pages every row stages into its request's open-page slot; the caller seals
+        // the pages its host commit completes ([`Self::seal_committed`]).
+        let logits = match &self.bms {
+            Some(bms) => bms.with_step(super::bms_state::decode_slots(sequences.iter().map(|(placement, count)|
+                (placement.bms_slot, *count)))?, None, || self.step(&tables, tokens, rows, experts, on_layer))?,
+            None => self.step(&tables, tokens, rows, experts, on_layer)?,
+        };
         for (placement, count) in sequences.iter_mut() {
             placement.len += *count;
         }
@@ -3146,6 +3297,8 @@ impl<'a> GlmEngine<'a> {
             }
             let ranked = build_rank_tables(tables, self.context.is_some(), self.pages, bucket)?;
             self.put_tables(w, &ranked[0])?;
+            // The BMS writers' staging slots, with the slots they stage beside.
+            if let Some(bms) = &self.bms { bms.put_slots(self.library, ranked[0].positions.len())?; }
             if let Some(w1) = w1 {
                 self.on(1, || self.put_tables(w1, &ranked[1]))?;
             }
@@ -3180,7 +3333,7 @@ impl<'a> GlmEngine<'a> {
         if self.cfg.variant.ml4().is_some() {
             return self.ml4_attention_over(rank, w, index, layer, rows, cap, tables, kv, index_cache);
         }
-        self.producer(rank, w, layer, rows, cap, kv, w.query.buffer.ptr)?;
+        self.producer(rank, w, index, layer, rows, cap, kv, w.query.buffer.ptr)?;
         if let Some(index_cache) = index_cache {
             self.index_producer(rank, w, index, layer, rows, cap, index_cache)?;
             self.run_on(rank, &format!("glm_index_topk_{mode}_{cap}"), &[
@@ -3193,6 +3346,8 @@ impl<'a> GlmEngine<'a> {
         if rank == 0 && index_cache.is_some() && tables.decode && self.context.is_none() {
             self.dump_selection(rank, w, index, tables)?;
         }
+        // BMS: the pages this prefill unit completes seal before any reader's attention.
+        self.seal_bms(index, true)?;
         // Shared-indexer layers read the previous full layer's `indices`.
         // FP8: neither quality tier has a faster native prefill route than BF16 here. The native
         // kernel reads only FP8 records; each other record's prefill reader is its export.
@@ -3214,6 +3369,8 @@ impl<'a> GlmEngine<'a> {
                 ("lengths", w.lengths.buffer.ptr), ("out", w.attn.buffer.ptr), ("scratch", w.scratch.buffer.ptr)],
                 scalars)?;
         }
+        // BMS: the call's final page seals once its last reader has attended over it open.
+        self.seal_bms(index, false)?;
         self.o_proj(rank, w, layer, cap, rows)
     }
 
@@ -3290,10 +3447,14 @@ impl<'a> GlmEngine<'a> {
         let scalars = if tables.decode { &decode_scalars[..] } else { &prefill_scalars[..] };
         let tag = if rope { "" } else { "_nope" };
         let family = self.ml4_attention_family(layer);
+        // BMS: a latent owner's completed pages seal before its attention (and so before every
+        // later reader's); the call's final page after its last reader's (review I1).
+        self.seal_bms(index, true)?;
         self.run_on(rank, &format!("{family}_sparse_mla{tag}_{mode}_{cap}"), &[
             ("q", w.query.buffer.ptr), ("kv_cache", kv.ptr), ("indices", w.indices.buffer.ptr),
             ("lengths", w.lengths.buffer.ptr), ("out", w.attn.buffer.ptr), ("scratch", w.scratch.buffer.ptr)],
             scalars)?;
+        self.seal_bms(index, false)?;
         self.ml4_core_o_proj(rank, w, layer, scalar_rows(rows)?, cap)
     }
 
@@ -3320,13 +3481,14 @@ impl<'a> GlmEngine<'a> {
     /// rows' absorbed query of this rank's heads into `query` (`[t, heads, 576]`, or rows
     /// `query_pitch` bytes apart through a strided view when this differs).
     #[allow(clippy::too_many_arguments)]
-    fn producer(&self, rank: usize, w: &Workspace<'_>, layer: &GlmLayer<'_>, rows: Scalar, cap: &str,
+    fn producer(&self, rank: usize, w: &Workspace<'_>, index: usize, layer: &GlmLayer<'_>, rows: Scalar, cap: &str,
         kv: cuteafd_ffi::CuteafdDeviceBuffer, query: *mut c_void) -> Result<()> {
         if layer.core.contains_key("q_a") || layer.attention_native.contains_key("q_a") {
             let context = self.context.is_some() && query != w.query.buffer.ptr;
-            return self.core_producer(rank, w, layer, scalar_rows(rows)?, cap, kv, query, context);
+            return self.core_producer(rank, w, index, layer, scalar_rows(rows)?, cap, kv, query, context);
         }
         if layer.is_native() {
+            ensure!(self.bms.is_none(), "EXLR8 GLM 5.3 stores fp8 latent records, not {}", self.cfg.kv_cache);
             let context = self.context.is_some() && query != w.query.buffer.ptr;
             return self.native_producer(rank, w, layer, scalar_rows(rows)?, cap, kv, query, context);
         }
@@ -3341,8 +3503,31 @@ impl<'a> GlmEngine<'a> {
         producer.extend(weight(layer, "w_uk", cap)?);
         producer.extend([("kv_cache", kv.ptr), ("query", query), ("q_resid", w.q_resid.buffer.ptr),
             ("scratch", w.scratch.buffer.ptr)]);
-        let scalars = if bf16 { vec![rows] } else { self.projection_scalars(rows, cap, "mla") };
+        let mut scalars = if bf16 { vec![rows] } else { self.projection_scalars(rows, cap, "mla") };
+        // Over BMS pages only the BF16-weight producer has a BMS writer: plain FP8 attention
+        // weights stay refused for integer records (`check_record_writer`).
+        ensure!(bf16 || self.bms.is_none(), "GLM 5.3 FP8 attention weights write FP8 latent records, not {}", self.cfg.kv_cache);
+        self.bms_writer(index, &mut producer, &mut scalars)?;
         self.run_on(rank, &Self::program(layer, &variant), &producer, &scalars)
+    }
+
+    /// Append a BMS launch's writer operands for model layer `index` ([`super::bms_state::GlmBms::writer`]):
+    /// its staging, staging slots and launch rows after the K1 pointers (`run_on` adds a live
+    /// twin's `live_rows_ptr` after them), its two strides after the K1 scalars. Nothing without
+    /// BMS pages.
+    pub(super) fn bms_writer(&self, index: usize, pointers: &mut Vec<(&str, *mut c_void)>, scalars: &mut Vec<Scalar>)
+        -> Result<()> {
+        let Some(bms) = &self.bms else { return Ok(()) };
+        let (operands, strides) = bms.writer(index)?;
+        pointers.extend(operands);
+        scalars.extend(strides);
+        Ok(())
+    }
+
+    /// Model layer `index`'s BMS prefill seals, `before` its attention or after it; nothing
+    /// without BMS pages or in a decode step.
+    fn seal_bms(&self, index: usize, before: bool) -> Result<()> {
+        match &self.bms { Some(bms) => bms.seal_prefill(index, before), None => Ok(()) }
     }
 
     /// The DSA index producer on `rank`: index keys at the rows' slots in `index_cache`,
@@ -4180,8 +4365,8 @@ impl Drop for GlmEngine<'_> {
         if self.graphs.borrow().len() > 0 || self.peer.as_ref().is_some_and(|peer| peer.graphs.borrow().len() > 0) {
             crate::shared::decode_graph::fatal_drain(self.synchronize(), "GLM graph retirement");
         }
-        if !self.native_experts.is_empty() || self.expert_usage.is_some() {
-            // SAFETY: native shared execution and workspace owners remain live until this drain.
+        if !self.native_experts.is_empty() || self.expert_usage.is_some() || self.bms.is_some() {
+            // SAFETY: native shared execution, workspace and BMS owners remain live until this drain.
             crate::shared::decode_graph::fatal_drain(unsafe {
                 self.library.cuda_stream_synchronize(self.stream)
             }, "GLM EXLR8 engine retirement");
@@ -4480,6 +4665,37 @@ mod prefill_unit_tests {
         assert!(first < push && push < wait, "entry push precedes rank 1's wait, inside the first layer only");
         let peer = source.split("fn peer_attention(").nth(1).unwrap().split("\n    }\n").next().unwrap();
         assert!(peer.find("exchange.wait(1, DIRECT)").is_some_and(|w| w < peer.find("attention_unit(1,").unwrap()));
+    }
+}
+
+#[cfg(test)]
+mod bms_slot_tests {
+    use super::*;
+
+    /// Each placement of a BMS engine holds one staging slot from admission until release; a
+    /// failed admission takes none, and an allocator gives back what its placements still hold
+    /// when it drops (startup checks and tools that never release leak no slot).
+    #[test]
+    fn placements_hold_one_staging_slot_until_release() {
+        let slots = super::super::bms_slots::BmsSlots::pool(2);
+        let allocator = || PageAllocator { pool: cuteafd_engine::prefix::RefPagePool::new(4, PAGE_ROWS),
+            slots: Some(slots.clone()), held: Vec::new() };
+        let mut pages = allocator();
+        let a = pages.admit(64).unwrap();
+        let (b, _) = pages.fork(&a, 0, 64).unwrap();
+        assert_eq!((a.bms_slot, b.bms_slot), (Some(0), Some(1)));
+        assert!(pages.admit(64).unwrap_err().to_string().contains("BMS open-page staging slots is held"));
+        pages.release(a);
+        assert_eq!(slots.borrow().free(), 1);
+        // Pages exhausted: the slot taken for it comes straight back.
+        assert!(pages.admit(64 * 8).is_err());
+        assert_eq!(slots.borrow().free(), 1);
+        drop(pages);
+        assert_eq!(slots.borrow().free(), 2);
+        // Without BMS pages no placement holds a slot.
+        let mut plain = PageAllocator { pool: cuteafd_engine::prefix::RefPagePool::new(4, PAGE_ROWS), slots: None,
+            held: Vec::new() };
+        assert_eq!(plain.admit(64).unwrap().bms_slot, None);
     }
 }
 

@@ -79,6 +79,7 @@ impl<'a> GlmEngine<'a> {
         needs_head: &mut dyn FnMut(usize) -> bool,
         on_logits: &mut dyn FnMut(usize, DeviceLogits) -> MemberOutcome)
         -> Result<(Vec<Segment>, Vec<Result<()>>)> {
+        ensure!(!self.bms_pages(), "GLM BMS pages never pack prefill (each request prefills alone)");
         let chunks = sequences.iter().map(|(p, tokens)| (p.len, tokens.len())).collect::<Vec<_>>();
         let segments = prefill_packing::plan(&chunks, &self.packed_limits())?;
         let tables = packed_tables(sequences, &segments, self.cfg.index_topk)?;
@@ -302,8 +303,8 @@ mod tests {
 
     #[test]
     fn packed_tables_equal_singletons_and_ignore_partner_pages() -> Result<()> {
-        let mut a = GlmPlacement { pages: vec![3, 4, 5], len: 60, draft_slot: None };
-        let mut b = GlmPlacement { pages: vec![11, 12], len: 1, draft_slot: None };
+        let mut a = GlmPlacement { pages: vec![3, 4, 5], len: 60, draft_slot: None, bms_slot: None };
+        let mut b = GlmPlacement { pages: vec![11, 12], len: 1, draft_slot: None, bms_slot: None };
         let tokens_a = [1; 12];
         let tokens_b = [2; 9];
         let limits = Limits { rows: 256, chunk_rows: 256, max_context: 4096, taps: Some(2048) };

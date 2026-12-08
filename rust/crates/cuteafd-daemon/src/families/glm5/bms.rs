@@ -14,6 +14,11 @@
 //! launch-row seal ([`page_programs`], [`require_programs`]). Their names, operands, scalars and
 //! geometry are the shared MLA binding's ([`cuteafd_core::MlaSealOwner`]); an export that differs
 //! is refused too. Nothing is allocated before that check.
+//!
+//! Stage 1 (#419) serves GLM 5.3 and ML4 BMS pages on one GPU holding every attention layer,
+//! graphless, one unpacked prefill unit at a time ([`Setup`]); every other setup, and every GLM
+//! Flash BMS launch, is refused at the same gate ([`require_launchable`]). The engine side (storage, writer operands, seals)
+//! is `bms_state`, the per-request staging slots `bms_slots`.
 use crate::shared::bms_kernels::require_exported;
 use crate::shared::bms_seal::{commit_seals, seal_commits, BmsPageSealer, BmsSeal, PrefillSealer};
 use anyhow::{Context, Result};
@@ -59,31 +64,140 @@ pub(crate) fn require_programs(family: &'static str, record: MlaKvLayout, raw: &
     Ok(())
 }
 
-/// Whether a launch of `record` may start: [`require_programs`], then, for a BMS record, a refusal
-/// even with every program exported, because the engines neither launch the open-page writer and
-/// seals nor allocate staging and the marks' open-page segment yet (INVENTORY gaps 1-10, 12, 13,
-/// 17, 18, 26, 27). Admission charges and the seal plan are in place, so serving BMS pages is the
-/// engine wiring alone.
-pub(crate) fn require_launchable(family: &'static str, record: MlaKvLayout, raw: &serde_json::Value,
-    programs: &[PageProgram]) -> Result<()> {
-    require_programs(family, record, raw, programs)?;
-    if !record.is_bms() { return Ok(()); }
-    Err(BmsEngineNotWired { family, key: "MLA_KV_CACHE", choice: record.label(),
-        gap: "its engine does not launch the BMS writer and seals yet (it would serve unsealed pages)" }.into())
+/// The launch facts the GLM 5.3 / ML4 BMS engine (#419 stage 1) depends on, read from the
+/// resolved engine arguments before anything is allocated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Setup {
+    /// Coordinator GPUs holding attention (2 with `--split-device`: head split, layers or
+    /// context placement).
+    pub gpus: usize,
+    /// Captured decode/verify graphs.
+    pub decode_graphs: bool,
+    /// Zero-waste live-row decode graph buckets requested explicitly (`on`).
+    pub graph_buckets_on: bool,
+    /// Prefill units in flight.
+    pub prefill_waves: usize,
 }
 
-/// The BMS layer of each model layer: latent owners in layer order (`None` for a layer reading
-/// another's latent, or holding no attention on this rank).
-#[allow(dead_code, reason = "the engines bind it with the BMS writer and seal exports (#404, #422)")]
-pub(crate) fn bms_layers(owners: impl IntoIterator<Item = bool>) -> Vec<Option<usize>> {
-    let mut next = 0;
-    owners.into_iter().map(|owner| owner.then(|| { next += 1; next - 1 })).collect()
+impl Setup {
+    /// What the stage-1 engine does not serve on BMS pages, if anything: it stages, writes and
+    /// seals on one GPU holding every attention layer, eagerly (seals are never captured and the
+    /// open page's staging slots are per-launch tables), one unpacked prefill unit at a time
+    /// (one launch-rows region). Every other setup is refused before allocation.
+    pub(crate) fn unsupported(self) -> Option<&'static str> {
+        if self.gpus != 1 {
+            Some("its BMS engine serves one GPU holding every attention layer, not a --split-device launch \
+                (ATTENTION_PLACEMENT heads, layers or context)")
+        } else if self.decode_graphs || self.graph_buckets_on {
+            Some("its BMS engine decodes without CUDA graphs (seals and per-request staging slots are eager): \
+                set DECODE_GRAPHS=off and leave DECODE_GRAPH_BUCKETS off or auto")
+        } else if self.prefill_waves != 1 {
+            Some("its BMS engine prefills one unit at a time: set PREFILL_WAVES=1")
+        } else {
+            None
+        }
+    }
+}
+
+/// Whether a launch of `record` may start: [`require_programs`] (absent or mismatched programs
+/// are named first), then, for a BMS record, the stage-1 engine's own refusal of any `setup` it
+/// does not serve ([`Setup::unsupported`]). The open-page writers are the fused K1 writers
+/// (`glm_producer_bf16`, `{glm,glm2}_stage_rank_pack`, `ml4_rank_pack{,_nope}`), so the bound
+/// open-page writer program is never launched; checkpoints whose plain FP8 attention weights
+/// take the unstaged `glm_producer` and EXLR8 stay refused as for every integer record.
+/// `setup` is `None` for an engine with no BMS wiring at all (GLM 5.3 Flash), which refuses
+/// every BMS launch.
+pub(crate) fn require_launchable(family: &'static str, record: MlaKvLayout, raw: &serde_json::Value,
+    programs: &[PageProgram], setup: Option<Setup>) -> Result<()> {
+    require_programs(family, record, raw, programs)?;
+    if !record.is_bms() { return Ok(()); }
+    let gap = match setup {
+        Some(setup) => setup.unsupported(),
+        None => Some("its engine does not stage, write or seal BMS latent pages yet"),
+    };
+    match gap {
+        Some(gap) => Err(BmsEngineNotWired { family, key: "MLA_KV_CACHE", choice: record.label(), gap }.into()),
+        None => Ok(()),
+    }
+}
+
+/// The one global index of a launch's latent owners (review N1): per model layer, the owner
+/// ordinal of the latent it owns (`None` on a layer reading another's), and per owner its model
+/// layer and page geometry (RoPE or NoPE). A seal names a BMS layer by its owner ordinal on
+/// every rank and geometry; each rank's and geometry's view derives from this index
+/// ([`Self::view`], [`Self::seals`]), never from a list compacted on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LatentOwners {
+    ordinal: Vec<Option<usize>>,
+    owners: Vec<(usize, bool)>,
+    sources: Vec<usize>,
+}
+
+impl LatentOwners {
+    /// Each model layer's latent source (itself for an owner) and RoPE flag. A reader must read
+    /// an earlier (or its own) owner's latent.
+    pub(crate) fn new(layers: impl IntoIterator<Item = (usize, bool)>) -> Result<Self> {
+        let layers: Vec<(usize, bool)> = layers.into_iter().collect();
+        let (mut ordinal, mut owners) = (Vec::with_capacity(layers.len()), Vec::new());
+        for (layer, &(source, rope)) in layers.iter().enumerate() {
+            anyhow::ensure!(source <= layer && layers[source].0 == source,
+                "layer {layer} reads the latent of layer {source}, which is not an earlier latent owner");
+            ordinal.push((source == layer).then(|| { owners.push((layer, rope)); owners.len() - 1 }));
+        }
+        Ok(Self { ordinal, owners, sources: layers.into_iter().map(|(source, _)| source).collect() })
+    }
+
+    /// The owners of `cfg`'s layers (`cfg.kv_source`, `cfg.rope`).
+    pub(crate) fn of(cfg: &cuteafd_loader::families::glm5::GlmDsaConfig) -> Result<Self> {
+        Self::new((0..cfg.layers).map(|layer| (cfg.kv_source(layer), cfg.rope(layer))))
+    }
+
+    /// Latent owners: the BMS layers a seal names.
+    pub(crate) fn len(&self) -> usize { self.owners.len() }
+
+    /// The owner ordinal of model layer `layer` (`None`: it reads another layer's latent).
+    pub(crate) fn ordinal(&self, layer: usize) -> Option<usize> { self.ordinal.get(layer).copied().flatten() }
+
+    /// Owner `ordinal`'s model layer and RoPE flag.
+    pub(crate) fn owner(&self, ordinal: usize) -> Option<(usize, bool)> { self.owners.get(ordinal).copied() }
+
+    /// The view of a rank holding the attention of layers `holds` (model order, possibly fewer
+    /// than every layer) on one page geometry (`rope`; `None`: both): per owner ordinal, its model
+    /// layer when the rank holds it on that geometry, else `None`.
+    pub(crate) fn view(&self, holds: &[bool], rope: Option<bool>) -> Vec<Option<usize>> {
+        self.owners.iter().map(|&(layer, owner_rope)| (holds.get(layer).copied().unwrap_or(false)
+            && rope.is_none_or(|rope| rope == owner_rope)).then_some(layer)).collect()
+    }
+
+    /// Where a rank's prefill seals run (review I1): before a held owner's attention its own
+    /// bank's completed pages, and after the attention of a bank's last reader the rank holds
+    /// (the owner itself, or a later layer reading its latent: ML4's NoPE layers 39..71 read
+    /// layer 35's) the call's final page, which every reader must see open as the owner did.
+    pub(crate) fn seals(&self, holds: &[bool]) -> LayerSeals {
+        let held = |layer: usize| holds.get(layer).copied().unwrap_or(false);
+        let mut seals = LayerSeals { before: vec![None; holds.len()], after: vec![Vec::new(); holds.len()] };
+        for (ordinal, &(owner, _)) in self.owners.iter().enumerate() {
+            if !held(owner) { continue; }
+            seals.before[owner] = Some(ordinal);
+            let last = (owner..self.sources.len().min(holds.len())).filter(|&layer| self.sources[layer] == owner && held(layer))
+                .max().unwrap_or(owner);
+            seals.after[last].push(ordinal);
+        }
+        seals
+    }
+}
+
+/// One rank's prefill seal sites ([`LatentOwners::seals`]): per model layer, the bank (owner
+/// ordinal) it seals before its attention and the banks it seals after.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LayerSeals {
+    before: Vec<Option<usize>>,
+    after: Vec<Vec<usize>>,
 }
 
 /// One prefill member of a launch: its staging slot, its pool pages, its unit of the call ending
 /// at `end`, and its first row among the launch's rows.
 #[derive(Debug, Clone)]
-#[allow(dead_code, reason = "the engines bind it with the BMS writer and seal exports (#404, #422)")]
 pub(crate) struct Member<'p> {
     pub slot: usize,
     pub pages: &'p [u32],
@@ -95,7 +209,6 @@ pub(crate) struct Member<'p> {
 /// The seals of one prefill launch (RFC C4): the pages completing in its members' units before
 /// each BMS layer's attention, the call's final page after it when the call ends on a page
 /// boundary. Pool pages are 64 rows, so each BMS page is a pool page.
-#[allow(dead_code, reason = "the engines bind it with the BMS writer and seal exports (#404, #422)")]
 pub(crate) fn launch_seals(members: &[Member<'_>], page_rows: usize) -> Result<PrefillSealer> {
     let mut seals = PrefillSealer::default();
     for member in members {
@@ -104,22 +217,43 @@ pub(crate) fn launch_seals(members: &[Member<'_>], page_rows: usize) -> Result<P
     Ok(seals)
 }
 
-/// A launch's BMS seal launches: one sealer per rank (a rank's seals run on its own stream, after
-/// that rank's writers), and the BMS layer of each model layer.
-#[allow(dead_code, reason = "the engines bind it with the BMS writer and seal exports (#404, #422)")]
-pub(crate) struct LatentSeals<'s> {
-    pub ranks: Vec<Box<dyn BmsPageSealer + 's>>,
-    pub layers: Vec<Option<usize>>,
+/// Each row's `staging_slots` entry of a launch of `members` (in row order): the request's slot
+/// for a row its writer stages (every decode and verify row, `None` end; the prefill rows
+/// [`cuteafd_core::prefill_stages`] keeps), `-1` for a prefill row its unit seals from the
+/// launch's own rows.
+pub(crate) fn staging_slots(members: impl IntoIterator<Item = (usize, Range<usize>, Option<usize>)>) -> Result<Vec<i32>> {
+    crate::shared::bms_kernels::mla_staging_slots(members)
 }
 
-#[allow(dead_code, reason = "the engines bind it with the BMS writer and seal exports (#404, #422)")]
+/// The units (absolute positions) a BMS prefill call of `span` rows resuming at `start` runs as,
+/// one at a time, at most `unit_rows` rows each ([`crate::shared::bms_seal::call_units`]): a call
+/// resuming inside a page finishes that page in its own first unit, so no later row overwrites
+/// the page's staged rows before it seals; a call from a page boundary is one unit when it fits.
+pub(crate) fn prefill_units(start: usize, span: usize, unit_rows: usize) -> Result<Vec<Range<usize>>> {
+    Ok(crate::shared::bms_seal::call_units(true, start, span, unit_rows, 1, 1)?.into_iter()
+        .map(|unit| start + unit.rows.start..start + unit.rows.end).collect())
+}
+
+/// A launch's BMS seal launches: per rank its sealer (a rank's seals run on its own stream,
+/// after that rank's writers) and its seal sites.
+pub(crate) struct LatentSeals<'s> {
+    pub ranks: Vec<(&'s dyn BmsPageSealer, &'s LayerSeals)>,
+}
+
 impl LatentSeals<'_> {
-    /// Rank `rank`'s seals of `layer` around its prefill attention (`before` it, or after);
-    /// nothing on a layer that owns no latent pages.
+    /// Rank `rank`'s seals of model layer `layer` around its prefill attention (`before` it, or
+    /// after): before, the completed pages of the bank it owns; after, the final page of every
+    /// bank whose last reader it is. Nothing on a layer with neither.
     pub(crate) fn prefill(&self, rank: usize, layer: usize, seals: &PrefillSealer, before: bool) -> Result<()> {
-        let Some(bms) = self.layers.get(layer).copied().flatten() else { return Ok(()) };
-        let sealer = self.ranks.get(rank).context("BMS seal of a rank without a sealer")?;
-        if before { seals.before_attention(sealer.as_ref(), bms) } else { seals.after_attention(sealer.as_ref(), bms) }
+        let &(sealer, sites) = self.ranks.get(rank).context("BMS seal of a rank without a sealer")?;
+        if before {
+            match sites.before.get(layer).copied().flatten() {
+                Some(bank) => seals.before_attention(sealer, bank),
+                None => Ok(()),
+            }
+        } else {
+            sites.after.get(layer).into_iter().flatten().try_for_each(|&bank| seals.after_attention(sealer, bank))
+        }
     }
 
     /// Seal, on every rank, each page the round's host commits completed: `commits` holds each
@@ -129,7 +263,7 @@ impl LatentSeals<'_> {
         for (slot, pages, before, after) in commits {
             seals.extend(commit_seals(i32::try_from(slot)?, pages, KV_BMS_SEAL_ROWS, before, after)?);
         }
-        for sealer in &self.ranks { seal_commits(sealer.as_ref(), &seals)?; }
+        for (sealer, _) in &self.ranks { seal_commits(*sealer, &seals)?; }
         Ok(())
     }
 }
@@ -140,29 +274,30 @@ mod tests {
     use crate::shared::bms_seal::{RecordingSealer, SealSite, FROM_STAGING};
     use std::rc::Rc;
 
-    /// A recording sealer shared between the family's per-rank slot and the test.
-    struct Shared(Rc<RecordingSealer>);
-    impl BmsPageSealer for Shared {
-        fn seal(&self, site: SealSite, seals: &[BmsSeal]) -> Result<()> { self.0.seal(site, seals) }
+    /// Every layer owns its latent (GLM 5.3), one RoPE geometry.
+    fn glm(layers: usize) -> LatentOwners { LatentOwners::new((0..layers).map(|layer| (layer, true))).unwrap() }
+
+    /// Seal sites of a rank holding every layer of `owners`, and `ranks` recording sealers.
+    fn sites(owners: &LatentOwners, layers: usize, ranks: usize) -> (LayerSeals, Vec<RecordingSealer>) {
+        (owners.seals(&vec![true; layers]), (0..ranks).map(|_| RecordingSealer::default()).collect())
     }
 
-    fn latent(owners: &[bool], ranks: usize) -> (LatentSeals<'static>, Vec<Rc<RecordingSealer>>) {
-        let recorders: Vec<Rc<RecordingSealer>> = (0..ranks).map(|_| Rc::default()).collect();
-        let seals = LatentSeals { ranks: recorders.iter().map(|r| Box::new(Shared(r.clone())) as Box<dyn BmsPageSealer>).collect(),
-            layers: bms_layers(owners.iter().copied()) };
-        (seals, recorders)
+    fn latent<'s>(sites: &'s LayerSeals, recorders: &'s [RecordingSealer]) -> LatentSeals<'s> {
+        LatentSeals { ranks: recorders.iter().map(|recorder| (recorder as &dyn BmsPageSealer, sites)).collect() }
     }
 
-    /// A prompt of `prompt` rows prefilled in `unit`-row units through every layer of `owners`:
-    /// each unit is a launch (its own rows first), the writer then the seals then attention.
-    fn prefill(prompt: usize, unit: usize, owners: &[bool]) -> Vec<(SealSite, Vec<BmsSeal>)> {
-        let (latent, recorders) = latent(owners, 1);
+    /// A prompt of `prompt` rows prefilled in `unit`-row units through every layer of `owners`
+    /// (`layers` of them): each unit is a launch (its own rows first), the writer then the seals
+    /// then attention.
+    fn prefill(prompt: usize, unit: usize, owners: &LatentOwners, layers: usize) -> Vec<(SealSite, Vec<BmsSeal>)> {
+        let (sites, recorders) = sites(owners, layers, 1);
+        let latent = latent(&sites, &recorders);
         let pages: Vec<u32> = (0..prompt.div_ceil(64) as u32).map(|page| 500 + page).collect();
         let mut start = 0;
         while start < prompt {
             let end = cuteafd_core::prefill_unit_end(start, prompt, unit).unwrap();
             let seals = launch_seals(&[Member { slot: 7, pages: &pages, unit: start..end, end: prompt, first_row: 0 }], 64).unwrap();
-            for layer in 0..owners.len() {
+            for layer in 0..layers {
                 latent.prefill(0, layer, &seals, true).unwrap();
                 latent.prefill(0, layer, &seals, false).unwrap();
             }
@@ -177,35 +312,153 @@ mod tests {
     fn staged(page: u32) -> Vec<BmsSeal> { vec![BmsSeal { slot: 7, unit: 500 + page, row: 0, start: FROM_STAGING }] }
 
     /// RFC C4 at prompt lengths 64, 65, 128 and 8192 through GLM's 4096-row units, over an ML4-like
-    /// layer mix whose shared-latent reader (layer 1) owns no pages and seals nothing.
+    /// layer mix whose shared-latent reader (layer 1, reading layer 0) owns no pages: bank 0's
+    /// final page seals after layer 1's attention, bank 1's (layer 2) after its own.
     #[test]
     fn prefill_seals_each_page_once_around_each_owners_attention() {
-        let owners = [true, false, true];
+        let owners = LatentOwners::new([(0, true), (0, true), (2, true)]).unwrap();
         let before = |layer| SealSite::PrefillBefore { layer };
         let after = |layer| SealSite::PrefillAfter { layer };
-        // 64: the final page after attention, from staging, in both owners.
-        assert_eq!(prefill(64, 4096, &owners), [(after(0), staged(0)), (after(1), staged(0))]);
+        // 64: the final page after attention, from staging, in both banks.
+        assert_eq!(prefill(64, 4096, &owners, 3), [(after(0), staged(0)), (after(1), staged(0))]);
         // 65: page 0 before attention from the launch's rows; page 1 stays open.
-        assert_eq!(prefill(65, 4096, &owners), [(before(0), launched(0..1, 0)), (before(1), launched(0..1, 0))]);
+        assert_eq!(prefill(65, 4096, &owners, 3), [(before(0), launched(0..1, 0)), (before(1), launched(0..1, 0))]);
         // 128: page 0 before, page 1 after.
-        assert_eq!(prefill(128, 4096, &owners), [(before(0), launched(0..1, 0)), (after(0), staged(1)),
+        assert_eq!(prefill(128, 4096, &owners, 3), [(before(0), launched(0..1, 0)), (after(0), staged(1)),
             (before(1), launched(0..1, 0)), (after(1), staged(1))]);
         // 8192 in two 4096-row units: pages 0..64 in the first, 64..127 then 127 after in the second.
-        assert_eq!(prefill(8192, 4096, &[true]), [(before(0), launched(0..64, 0)), (before(0), launched(64..127, 4096)),
+        assert_eq!(prefill(8192, 4096, &glm(1), 1), [(before(0), launched(0..64, 0)), (before(0), launched(64..127, 4096)),
             (after(0), staged(127))]);
-        // GLM Flash's 256-row units: every page once, the last from staging.
-        let flash = prefill(8192, 256, &[true]);
-        let pages: Vec<u32> = flash.iter().flat_map(|(_, seals)| seals.iter().map(|s| s.unit - 500)).collect();
+        // 256-row units: every page once, the last from staging.
+        let narrow = prefill(8192, 256, &glm(1), 1);
+        let pages: Vec<u32> = narrow.iter().flat_map(|(_, seals)| seals.iter().map(|s| s.unit - 500)).collect();
         assert_eq!(pages, (0..128).collect::<Vec<_>>());
-        assert_eq!(flash.last().unwrap(), &(after(0), staged(127)));
+        assert_eq!(narrow.last().unwrap(), &(after(0), staged(127)));
         // Short prompts seal nothing.
-        assert!(prefill(40, 4096, &owners).is_empty());
+        assert!(prefill(40, 4096, &owners, 3).is_empty());
+    }
+
+    /// A sealer logging `before {bank} {pages}` / `after {bank} {pages}` into the log the test's
+    /// writer and attention stand-ins share.
+    struct Logged(Rc<std::cell::RefCell<Vec<String>>>);
+    impl BmsPageSealer for Logged {
+        fn seal(&self, site: SealSite, seals: &[BmsSeal]) -> Result<()> {
+            let pages = seals.iter().map(|seal| (seal.unit - 500).to_string()).collect::<Vec<_>>().join(",");
+            self.0.borrow_mut().push(match site {
+                SealSite::PrefillBefore { layer } => format!("before {layer} {pages}"),
+                SealSite::PrefillAfter { layer } => format!("after {layer} {pages}"),
+                SealSite::Commit => format!("commit {pages}"),
+            });
+            Ok(())
+        }
+    }
+
+    /// The engine's per-layer order over `sources` (each layer's latent source): an owner's
+    /// writer, the seals before its attention, the attention (every layer), the seals after it;
+    /// one launch per `unit`-row unit of a `prompt`-row call.
+    fn ordered(sources: &[usize], prompt: usize, unit: usize) -> Vec<String> {
+        let owners = LatentOwners::new(sources.iter().map(|&source| (source, true))).unwrap();
+        let sites = owners.seals(&vec![true; sources.len()]);
+        let log = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sealer = Logged(log.clone());
+        let latent = LatentSeals { ranks: vec![(&sealer as &dyn BmsPageSealer, &sites)] };
+        let pages: Vec<u32> = (0..prompt.div_ceil(64) as u32).map(|page| 500 + page).collect();
+        let mut start = 0;
+        while start < prompt {
+            let end = cuteafd_core::prefill_unit_end(start, prompt, unit).unwrap();
+            let seals = launch_seals(&[Member { slot: 3, pages: &pages, unit: start..end, end: prompt, first_row: 0 }], 64).unwrap();
+            for (layer, &source) in sources.iter().enumerate() {
+                if source == layer { log.borrow_mut().push(format!("write {layer}")); }
+                latent.prefill(0, layer, &seals, true).unwrap();
+                log.borrow_mut().push(format!("attend {layer}"));
+                latent.prefill(0, layer, &seals, false).unwrap();
+            }
+            start = end;
+        }
+        log.take()
+    }
+
+    /// Review I1: ML4's NoPE readers (here layers 3 and 5) read owner 1's latent and must see the
+    /// call's final page open, as owner 1 did: its after-attention seal runs after its last
+    /// reader's attention, never after the owner's, while the pages a unit completes still seal
+    /// at the owner, between its writer and its attention.
+    #[test]
+    fn a_shared_latent_seals_its_final_page_after_its_last_reader() {
+        let sources = [0, 1, 2, 1, 4, 1, 6];
+        // 64: one page, the call's final one: every bank seals after its last reader.
+        assert_eq!(ordered(&sources, 64, 4096), ["write 0", "attend 0", "after 0 0", "write 1", "attend 1", "write 2",
+            "attend 2", "after 2 0", "attend 3", "write 4", "attend 4", "after 3 0", "attend 5", "after 1 0", "write 6",
+            "attend 6", "after 4 0"]);
+        // 128: page 0 seals at each owner from the launch rows; page 1 after the last reader.
+        let log = ordered(&sources, 128, 4096);
+        let at = |event: &str| log.iter().position(|entry| entry == event).unwrap_or_else(|| panic!("{event} in {log:?}"));
+        assert!(at("write 1") < at("before 1 0") && at("before 1 0") < at("attend 1"), "{log:?}");
+        assert!(at("attend 5") < at("after 1 1") && at("after 1 1") < at("write 6"), "{log:?}");
+        assert!(at("attend 1") < at("attend 3") && !log.iter().any(|entry| entry == "after 1 0"), "{log:?}");
+        // Two 64-row units of a 128-row call: page 0 before attention in the first unit (at each
+        // owner), page 1 after the last reader in the second, before the next unit's writers.
+        let log = ordered(&sources, 128, 64);
+        let units: Vec<&[String]> = log.split(|entry| entry == "write 0").filter(|unit| !unit.is_empty()).collect();
+        assert_eq!(units.len(), 2, "{log:?}");
+        assert!(units[0].iter().any(|entry| entry == "before 1 0") && !units[0].iter().any(|entry| entry.starts_with("after")));
+        let second = units[1];
+        let at = |event: &str| second.iter().position(|entry| entry == event).unwrap();
+        assert!(at("attend 5") < at("after 1 1") && at("after 1 1") < at("write 6"), "{second:?}");
+        assert!(!second.iter().any(|entry| entry.starts_with("before")), "{second:?}");
+        // Every page of every bank seals exactly once.
+        for bank in 0..5 {
+            let pages: Vec<&str> = log.iter().filter_map(|entry| entry.strip_prefix(&format!("before {bank} "))
+                .or_else(|| entry.strip_prefix(&format!("after {bank} ")))).collect();
+            assert_eq!(pages, ["0", "1"], "bank {bank}: {log:?}");
+        }
+    }
+
+    /// Review N1: one owner index; per rank and geometry views of it, never compacted apart.
+    #[test]
+    fn one_owner_index_with_rank_and_geometry_views() {
+        let ml4 = cuteafd_loader::families::glm5::GlmDsaConfig::from_hf(&cuteafd_loader::plan::testing::mistral_large4_config())
+            .unwrap();
+        let owners = LatentOwners::of(&ml4).unwrap();
+        assert_eq!(owners.len(), 63);
+        let all = vec![true; ml4.layers];
+        let (rope, nope) = (owners.view(&all, Some(true)), owners.view(&all, Some(false)));
+        assert_eq!((rope.len(), nope.len()), (63, 63));
+        assert_eq!((rope.iter().flatten().count(), nope.iter().flatten().count()), (54, 9));
+        for ordinal in 0..owners.len() {
+            let (layer, is_rope) = owners.owner(ordinal).unwrap();
+            assert_eq!(owners.ordinal(layer), Some(ordinal));
+            assert_eq!((rope[ordinal], nope[ordinal]), if is_rope { (Some(layer), None) } else { (None, Some(layer)) });
+        }
+        let shared = owners.ordinal(35).unwrap();
+        assert!((39..72).step_by(4).all(|layer| owners.ordinal(layer).is_none() && ml4.kv_source(layer) == 35));
+        let seals = owners.seals(&all);
+        assert_eq!(seals.before[35], Some(shared));
+        assert!(!seals.after[35].contains(&shared) && seals.after[71].contains(&shared));
+        // A rank holding layers 0..40 (a partial golden): bank 35 closes after layer 39, the last
+        // reader it holds; the view keeps every ordinal and names none past the held layers.
+        let partial: Vec<bool> = (0..40).map(|_| true).collect();
+        let seals = owners.seals(&partial);
+        assert!(seals.after[39].contains(&shared));
+        let view = owners.view(&partial, None);
+        assert_eq!(view.len(), 63);
+        assert!(view.iter().flatten().all(|&layer| layer < 40));
+        // GLM: every layer owns its own bank and seals it around its own attention.
+        let glm5 = cuteafd_loader::families::glm5::GlmDsaConfig::from_hf(&cuteafd_loader::plan::testing::glm5_config()).unwrap();
+        let owners = LatentOwners::of(&glm5).unwrap();
+        let seals = owners.seals(&vec![true; glm5.layers]);
+        assert_eq!(owners.len(), glm5.layers);
+        assert!((0..glm5.layers).all(|layer| seals.before[layer] == Some(layer) && seals.after[layer] == [layer]));
+        // A reader of a later layer's latent is no owner index.
+        assert!(LatentOwners::new([(1, true), (1, true)]).is_err());
+        assert!(LatentOwners::new([(0, true), (2, true), (1, true)]).is_err());
     }
 
     /// Decode and verify seal after the host commit that completed a page, once, on every rank.
     #[test]
     fn commits_seal_completed_pages_on_every_rank() {
-        let (latent, recorders) = latent(&[true, true], 2);
+        let owners = glm(2);
+        let (sites, recorders) = sites(&owners, 2, 2);
+        let latent = latent(&sites, &recorders);
         let (a, b) = ([10, 11, 12], [20, 21]);
         latent.commit([(0, &a[..], 60, 63), (1, &b[..], 100, 101)]).unwrap();
         latent.commit([(0, &a[..], 63, 64), (1, &b[..], 101, 128)]).unwrap();
@@ -216,13 +469,16 @@ mod tests {
         assert!(latent.commit([(0, &a[..], 190, 260)]).is_err(), "page past the request's pages");
         // A layer outside the owners, and a rank without a sealer.
         let seals = launch_seals(&[Member { slot: 0, pages: &a, unit: 0..128, end: 128, first_row: 0 }], 64).unwrap();
-        assert!(latent.prefill(0, 9, &seals, true).is_ok() && recorders[0].launches.take().is_empty());
+        assert!(latent.prefill(0, 9, &seals, true).is_ok() && latent.prefill(0, 9, &seals, false).is_ok());
+        assert!(recorders[0].launches.take().is_empty());
         assert!(latent.prefill(5, 0, &seals, true).is_err());
     }
 
     #[test]
     fn packed_members_share_a_launch_and_keep_their_rows() {
-        let (latent, recorders) = latent(&[true], 1);
+        let owners = glm(1);
+        let (sites, recorders) = sites(&owners, 1, 1);
+        let latent = latent(&sites, &recorders);
         let (a, b) = ([1, 2], [3, 4, 5]);
         let seals = launch_seals(&[Member { slot: 2, pages: &a, unit: 0..100, end: 100, first_row: 0 },
             Member { slot: 4, pages: &b, unit: 64..192, end: 192, first_row: 100 }], 64).unwrap();
@@ -234,6 +490,46 @@ mod tests {
             (SealSite::PrefillAfter { layer: 0 }, vec![BmsSeal { slot: 4, unit: 5, row: 0, start: FROM_STAGING }])]);
         // A unit ending mid-page before its call's end is refused (units end on page boundaries).
         assert!(launch_seals(&[Member { slot: 0, pages: &b, unit: 0..100, end: 192, first_row: 0 }], 64).is_err());
+    }
+
+    /// The writers' `staging_slots` plane: every decode and verify row stages in its request's
+    /// slot; a prefill row stages unless its unit seals its page from the launch rows, and every
+    /// page a unit seals from staging had all its rows staged (64, 65, 128 and 8192 rows, and a
+    /// mid-page resume).
+    #[test]
+    fn staging_slot_tables_follow_the_seal_plan() {
+        assert_eq!(staging_slots([(5, 100..103, None), (2, 7..8, None)]).unwrap(), [5, 5, 5, 2]);
+        let pages: Vec<u32> = (0..200).collect();
+        let check = |start: usize, span: usize, unit_rows: usize| -> Vec<Vec<i32>> {
+            let end = start + span;
+            prefill_units(start, span, unit_rows).unwrap().into_iter().map(|unit| {
+                let slots = staging_slots([(5, unit.clone(), Some(end))]).unwrap();
+                assert_eq!(slots.len(), unit.len());
+                let seals = launch_seals(&[Member { slot: 5, pages: &pages, unit: unit.clone(), end, first_row: 0 }], 64).unwrap();
+                let (sealer, sites) = (RecordingSealer::default(), glm(1).seals(&[true]));
+                let latent = LatentSeals { ranks: vec![(&sealer as &dyn BmsPageSealer, &sites)] };
+                latent.prefill(0, 0, &seals, true).unwrap();
+                latent.prefill(0, 0, &seals, false).unwrap();
+                for (_, launch) in sealer.launches.take() {
+                    for seal in launch {
+                        let rows = (seal.unit as usize * 64..seal.unit as usize * 64 + 64).filter(|row| unit.contains(row));
+                        let expected = if seal.start == FROM_STAGING { 5 } else { -1 };
+                        assert!(rows.into_iter().all(|row| slots[row - unit.start] == expected), "{start}+{span} {seal:?}");
+                    }
+                }
+                slots
+            }).collect()
+        };
+        assert_eq!(check(0, 64, 4096), [vec![5; 64]]);
+        assert_eq!(check(0, 65, 4096), [[vec![-1; 64], vec![5]].concat()]);
+        assert_eq!(check(0, 128, 4096), [[vec![-1; 64], vec![5; 64]].concat()]);
+        assert_eq!(check(0, 8192, 4096), [vec![-1; 4096], [vec![-1; 4032], vec![5; 64]].concat()]);
+        // A resume at 100 finishes page 1 from staging first; the rest stages only its last page.
+        assert_eq!(prefill_units(100, 300, 4096).unwrap(), [100..128, 128..400]);
+        assert_eq!(check(100, 300, 4096), [vec![5; 28], [vec![-1; 256], vec![5; 16]].concat()]);
+        assert_eq!(check(100, 20, 4096), [vec![5; 20]]);
+        assert_eq!(prefill_units(0, 8192, 4096).unwrap(), [0..4096, 4096..8192]);
+        assert_eq!(prefill_units(64, 300, 4096).unwrap(), [64..364]);
     }
 
     #[test]
@@ -319,12 +615,30 @@ mod tests {
         entries.extend(bases.iter().map(|base| entry(&export(base, record))));
         let exported = |other| { let mut all = entries.clone(); all.extend(programs.iter().map(|p| sparkinfer(p, other))); manifest(&all) };
         require_programs("glm5", record, &exported(false), &programs).unwrap();
-        // Every program exported, the launch is still refused until the engine launches them.
-        let error = require_launchable("glm5", record, &exported(false), &programs).unwrap_err().to_string();
-        assert!(error.contains("glm5 MLA_KV_CACHE=i4m:i8: this build exports the BMS programs, but its engine does not launch")
-            && error.contains("unsealed"), "{error}");
+        // Every program exported: the stage-1 setup launches, every other setup is refused naming
+        // what the engine does not serve (absent programs are still named first).
+        let stage_one = Setup { gpus: 1, decode_graphs: false, graph_buckets_on: false, prefill_waves: 1 };
+        require_launchable("glm5", record, &exported(false), &programs, Some(stage_one)).unwrap();
+        for (setup, gap) in [(Setup { gpus: 2, ..stage_one }, "not a --split-device launch"),
+            (Setup { decode_graphs: true, ..stage_one }, "set DECODE_GRAPHS=off"),
+            (Setup { graph_buckets_on: true, ..stage_one }, "leave DECODE_GRAPH_BUCKETS off or auto"),
+            (Setup { prefill_waves: 2, ..stage_one }, "set PREFILL_WAVES=1")] {
+            let error = require_launchable("glm5", record, &exported(false), &programs, Some(setup)).unwrap_err().to_string();
+            assert!(error.contains("glm5 MLA_KV_CACHE=i4m:i8: this build exports the BMS programs, but its BMS engine")
+                && error.contains(gap), "{error}");
+            let error = require_launchable("glm5", record, &today, &programs, Some(setup)).unwrap_err().to_string();
+            assert!(error.contains("needs BMS kernels this build does not export"), "{error}");
+        }
+        let error = require_launchable("glm5", record, &today, &programs, Some(stage_one)).unwrap_err().to_string();
+        assert!(error.contains("needs BMS kernels this build does not export"), "{error}");
+        // An engine with no BMS wiring (GLM 5.3 Flash) refuses even the exported programs.
+        let error = require_launchable("glm5_flash", record, &exported(false), &programs, None).unwrap_err().to_string();
+        assert!(error.contains("its engine does not stage, write or seal BMS latent pages yet"), "{error}");
+        // Every other record launches whatever the setup.
         for &record in <MlaKvLayout as cuteafd_core::PhysicalKvLayout>::ALL {
-            require_launchable("glm5", record, &today, &[]).unwrap();
+            for setup in [Some(stage_one), Some(Setup { gpus: 2, decode_graphs: true, graph_buckets_on: true, prefill_waves: 4 }), None] {
+                require_launchable("glm5", record, &today, &[], setup).unwrap();
+            }
         }
         // An export at another page stride (the i4m RoPE page) is refused, naming it.
         let error = require_programs("glm5", record, &exported(true), &programs).unwrap_err().to_string();

@@ -143,6 +143,10 @@ pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
     let max_sequences = crate::shared::memory::budget::serving_concurrency(
         args.max_sequences, &args.engine.native_lib, args.engine.device)?;
     cuteafd_core::concurrency::validate(cfg.family_id(), max_sequences as u64)?;
+    // BMS pages stage each request's open page in one of DECODE_ROWS admitted slots.
+    ensure!(!record.is_bms() || max_sequences <= DECODE_ROWS,
+        "{} MLA_KV_CACHE={record} serves at most {DECODE_ROWS} sequences at once (one open-page staging slot each), \
+         not {max_sequences}: lower MAX_SEQUENCES", cfg.family_id());
     args.prefix.resolve_entries(max_sequences);
     if cuteafd_loader::plan::exlr8::recognizes(&args.engine.snapshot)? {
         super::check_native_record(args.engine.mla_kv_cache, true)?;
@@ -506,20 +510,22 @@ fn prefix_cache<'e, 'a>(engine: &'e GlmEngine<'a>, args: &PrefixArgs, _concurren
     Ok((family, cache))
 }
 
-/// Gives a finished or failed sequence's pages and drafter slot back.
+/// Gives a finished or failed sequence's pages, drafter slot and BMS staging slot back.
 fn release(family: &GlmPrefix<'_, '_>, cache: &mut PrefixCache<HostCopyEngine<'_>>, slots: &mut Vec<usize>,
     placement: &GlmPlacement, slot: Option<usize>) {
     if let Err(error) = cache.release(family, &placement.pages) {
         tracing::error!(%error, "releasing a GLM sequence's pages");
     }
     slots.extend(slot);
+    family.release_bms_slot(placement.bms_slot);
 }
 
 /// A queued chunk eligible for immediate shared admission.
 fn packed_chunk(p: &Prefill<'_>) -> Option<(usize, usize)> {
-    // A prompt with images prefills alone, where its chunks inject the features.
+    // A prompt with images prefills alone, where its chunks inject the features; so does every
+    // prompt over BMS pages (its placement holds a staging slot): BMS launches never pack.
     if p.job.events.is_closed() || p.done == p.tokens.len() || p.logits.is_some()
-        || !p.media.spans().is_empty() { return None; }
+        || !p.media.spans().is_empty() || p.placement.bms_slot.is_some() { return None; }
     Some((p.placement.len, p.plan.chunks.get(p.chunks).copied().unwrap_or(p.tokens.len()) - p.done))
 }
 
@@ -794,6 +800,10 @@ fn schedule(engine: &GlmEngine<'_>, opened: &Opened, receive: &mut mpsc::Receive
                 }
             };
             drop(holding);
+            let bms_slot = match engine.take_bms_slot() {
+                Ok(bms_slot) => bms_slot,
+                Err(error) => { reject(&job, format!("{error:#}")); continue; }
+            };
             let slot = free_slots.pop();
             let admit_started = Instant::now();
             // Lookup and fork of the retained pages (byte-exact: the pages are the whole state);
@@ -801,10 +811,11 @@ fn schedule(engine: &GlmEngine<'_>, opened: &Opened, receive: &mut mpsc::Receive
             let (lookup, spans): (&[u32], &[cuteafd_loader::media::MediaSpan]) =
                 if cold { (&[], &[]) } else { (keys.tokens(), keys.spans()) };
             let admitted = match cache.admit_media(&family, lookup, spans, rows, true,
-                |pages| GlmPlacement { pages, len: 0, draft_slot: slot }) {
+                |pages| GlmPlacement { pages, len: 0, draft_slot: slot, bms_slot }) {
                 Ok(admitted) => admitted,
                 Err(error) => {
                     free_slots.extend(slot);
+                    engine.give_bms_slot(bms_slot);
                     // Running requests keep their pages pinned. Delay a request
                     // that fits alone instead of rejecting transient KV pressure.
                     let admit = Admit { prompt: ml4_media::Prompt { job, tokens, keys }, media: request_media, constraint };
@@ -830,7 +841,7 @@ fn schedule(engine: &GlmEngine<'_>, opened: &Opened, receive: &mut mpsc::Receive
                 // Diagnostic tails can be smaller than the pipeline's 512-row minimum.
                 let prefill_rows = engine.prefill_capacity();
                 let scored = probe::score(&opened.library, &job.probe, &tokens, from, prefill_rows,
-                    DECODE_ROWS, probe::verify_rows(&job.probe), true, false, &mut state,
+                    DECODE_ROWS, probe::verify_rows(&job.probe), true, engine.bms_pages(), &mut state,
                     |(placement, transport), chunk, rows, position| {
                         offer()?;
                         let experts = transport.as_deref_mut().map(|t| (t, runtime));
@@ -844,8 +855,12 @@ fn schedule(engine: &GlmEngine<'_>, opened: &Opened, receive: &mut mpsc::Receive
                     },
                     |(placement, transport), chunk| {
                         offer()?;
-                        engine.verify_scoring_media(placement, chunk, transport.as_deref_mut().map(|t| (t, runtime)),
-                            &request_media)?.context("scoring needs every layer")
+                        // Teacher-forced rows are committed: seal the BMS pages each piece completed.
+                        let start = placement.len;
+                        let logits = engine.verify_scoring_media(placement, chunk, transport.as_deref_mut().map(|t| (t, runtime)),
+                            &request_media)?.context("scoring needs every layer")?;
+                        engine.seal_committed(&[(&**placement, start)])?;
+                        Ok(logits)
                     });
                 if let Err(stall) = turn.check() {
                     let error = anyhow::Error::from(stall);
@@ -1221,8 +1236,14 @@ fn verify_timing<'a>(engine: &GlmEngine<'_>, opened: &Opened, family: &GlmPrefix
         for _ in 0..timing.sequences() {
             let need = cache.pool().need_for(0..cache.pool().pages_for(capacity));
             ensure!(cache.pool().fits(need), "verify timing scratch pages do not fit the free pool without eviction");
-            let admitted = cache.admit_cold(family, capacity, capacity, |pages| GlmPlacement { pages, len: 0, draft_slot: None })
-                .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+            // Over BMS pages each scratch sequence stages its rows in a slot of its own (given back
+            // with its pages below).
+            let bms_slot = engine.take_bms_slot()?;
+            let admitted = match cache.admit_cold(family, capacity, capacity,
+                |pages| GlmPlacement { pages, len: 0, draft_slot: None, bms_slot }) {
+                Ok(admitted) => admitted,
+                Err(error) => { engine.give_bms_slot(bms_slot); anyhow::bail!("{error:#}"); }
+            };
             placements.push(admitted.placement);
         }
         let mut target = TimingTarget { engine, transport, runtime, selector, logits: None };
@@ -1415,6 +1436,12 @@ async fn decode_round(lease: LaneLease<'_>, engine: &GlmEngine<'_>, opened: &Ope
         finished
     }).collect();
     phases[4] += timer.elapsed().as_secs_f64();
+    // Over BMS pages, seal every page this round's host commits completed (at most one per
+    // request: the verify clamp), on the engine stream before the drafter commit, the next
+    // step, a turn snapshot or any release.
+    if bms {
+        engine.seal_committed(&active.iter().zip(&starts).map(|(a, &start)| (&a.placement, start)).collect::<Vec<_>>())?;
+    }
     let timer = Instant::now();
     lanes::commit(&mut DraftContext { drafter, context }).await?;
     phases[5] += timer.elapsed().as_secs_f64();

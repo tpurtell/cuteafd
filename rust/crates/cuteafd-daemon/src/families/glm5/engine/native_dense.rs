@@ -391,7 +391,7 @@ impl<'a> GlmEngine<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn core_producer(&self, rank: usize, w: &Workspace<'_>, layer: &GlmLayer<'_>, rows: usize,
+    pub(super) fn core_producer(&self, rank: usize, w: &Workspace<'_>, index: usize, layer: &GlmLayer<'_>, rows: usize,
         cap: &str, kv: Buffer, query: *mut c_void, context: bool) -> Result<()> {
         let scratch = self.core_scratch(w)?;
         let programs = self.core_programs(rank)?;
@@ -413,10 +413,13 @@ impl<'a> GlmEngine<'a> {
         let (_, _, cos_sin) = self.rank_caches(rank, 0);
         let prefix = if layer.attention_split { "glm2" } else { "glm" };
         let row = Scalar::I32(rows as i32);
-        self.run_on(rank, &format!("{prefix}_stage_rank_pack_{cap}"), &[("qkv", qkv.ptr),
+        let mut pack = vec![("qkv", qkv.ptr),
             ("q_norm", layer.ptr("q_a_norm")?), ("kv_norm", layer.ptr("kv_a_norm")?),
             ("positions", w.positions.buffer.ptr), ("slots", w.slots.buffer.ptr), ("cos_sin", cos_sin.buffer.ptr),
-            ("q_resid", w.q_resid.buffer.ptr), ("cache", kv.ptr)], &[row])?;
+            ("q_resid", w.q_resid.buffer.ptr), ("cache", kv.ptr)];
+        let mut scalars = vec![row];
+        self.bms_writer(index, &mut pack, &mut scalars)?;
+        self.run_on(rank, &format!("{prefix}_stage_rank_pack_{cap}"), &pack, &scalars)?;
         self.core_linear(rank, w, layer, "q_b", w.q_resid.buffer, q, rows, None)?;
         let suffix = if context { "_context" } else { "" };
         self.run_on(rank, &format!("{prefix}_stage_absorb_bf16{suffix}_{cap}"), &[("a", q.ptr),
@@ -465,9 +468,13 @@ impl<'a> GlmEngine<'a> {
             // into the packed `[rows, width]` kv rows, rank-local and disjoint.
             self.on(rank, || unsafe { programs.copy.launch_rows(qkv, q, bytes, rows,
                 destination_pitch, source_pitch, stream) })?;
-            self.run_on(rank, &format!("ml4_rank_pack{tag}_{cap}"), &[("kv", qkv.ptr),
+            let mut pack = vec![("kv", qkv.ptr),
                 ("kv_a_norm", layer.ptr("kv_a_norm")?), ("positions", w.positions.buffer.ptr),
-                ("slots", w.slots.buffer.ptr), ("cos_sin", cos_sin.buffer.ptr), ("cache", kv.ptr)], &[row])?;
+                ("slots", w.slots.buffer.ptr), ("cos_sin", cos_sin.buffer.ptr), ("cache", kv.ptr)];
+            let mut scalars = vec![row];
+            // Over BMS pages the latent owner's pack stages the rows of its open page.
+            self.bms_writer(index, &mut pack, &mut scalars)?;
+            self.run_on(rank, &format!("ml4_rank_pack{tag}_{cap}"), &pack, &scalars)?;
         }
         Ok(())
     }
