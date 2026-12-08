@@ -270,19 +270,19 @@ impl DenseEngine<'_> {
             let max_step = chunk.min(64);
             while first < tokens.len() {
                 let mut n = max_step.min(tokens.len() - first);
-                if self.bms_sealer().is_some() {
+                if self.has_bms() {
                     n = n.min(cuteafd_core::max_verify_drafts(first) + 1);
                 }
                 let piece = &tokens[first..first + n];
                 let rows = piece.iter().enumerate().map(|(offset, &token)| VerifyRow {
                     slot: 0, position: first + offset, token: Some(token) }).collect::<Vec<_>>();
                 let logits = self.decode_device(&[0], VerifyRequest { rows: &rows, tap_sites: &[] })?;
-                if let Some(sealer) = self.bms_sealer() {
+                if self.has_bms() {
                     let end = first + n;
                     let identity_pages: Vec<u32> = (0..end.div_ceil(64) as u32).collect();
                     let pages = if self.slots[0].pages.is_empty() { &identity_pages[..] } else { &self.slots[0].pages[..] };
                     let seals = crate::shared::bms_seal::commit_seals(0, pages, 64, first, end)?;
-                    crate::shared::bms_seal::seal_commits(sealer, &seals)?;
+                    if !seals.is_empty() { self.commit_bms(&seals)?; }
                 }
                 crate::shared::probe::ScoringRows { consumer: &consumer, position: first }
                     .record(self.stream.device.library, 0, &logits)?;

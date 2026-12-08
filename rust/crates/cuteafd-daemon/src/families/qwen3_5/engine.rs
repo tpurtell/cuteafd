@@ -422,8 +422,20 @@ impl<'a> DenseEngine<'a> {
         DeviceLogits { ptr: self.logits.buffer.ptr, rows, vocab: self.cfg.vocab,
             stride: self.cfg.vocab, stream: self.stream.raw, greedy: None }
     }
-    pub(crate) fn bms_sealer(&self) -> Option<&dyn crate::shared::bms_seal::BmsPageSealer> {
-        self.bms.as_ref().map(super::bms::DenseBms::sealer)
+    pub(super) fn has_bms(&self) -> bool { self.bms.is_some() }
+
+    /// The scheduler calls this only after accepting the host commit. Every
+    /// rank's writer has returned; validate the whole list before issuing.
+    pub(super) fn commit_bms(&mut self, seals: &[crate::shared::bms_seal::BmsSeal]) -> Result<()> {
+        ensure!(self.healthy && self.verification.pending.is_none(), "dense BMS requires committed healthy state");
+        let bms = self.bms.as_ref().context("dense Qwen BMS sealer unavailable")?;
+        let plan = bms.plan_commit(seals)?;
+        self.healthy = false;
+        let scope = bms.issue(plan)?;
+        scope.seal_commit()?;
+        scope.finish()?;
+        self.healthy = true;
+        Ok(())
     }
     pub(super) fn bms_mark_regions(&self, slot: usize) -> Result<Vec<(CuteafdDeviceBuffer, cuteafd_core::BmsMarkSegment)>> {
         self.bms.as_ref().map_or_else(|| Ok(Vec::new()), |bms| bms.mark_regions(slot))
@@ -590,8 +602,6 @@ impl<'a> DenseEngine<'a> {
             "dense prefill outside admitted slot/row capacity");
         ensure!(logit_rows <= self.head_rows.min(tokens.len()), "dense prefill head rows outside admission");
         ensure!(self.healthy && self.verification.pending.is_none(), "dense prefill requires committed healthy state");
-        self.graphs.prefill();
-        if let Some(peer) = &self.peer { peer.graphs.prefill(); }
         self.embedding.check(tokens)?;
         let state = &self.slots[slot];
         let start = state.position;
@@ -611,33 +621,41 @@ impl<'a> DenseEngine<'a> {
         } else {
             None
         };
+        let prepared_plan = self.bms.as_ref().zip(bms_sealer.as_ref())
+            .map(|(bms, plan)| bms.plan_prefill(tokens.len(), i32::try_from(slot)?, plan)).transpose()?;
+        let unit = start..end;
+        let staging = self.bms.as_ref().map(|_| super::bms::staging_slots(&table.positions, &table.slots,
+            Some((&unit, call_end)))).transpose()?;
+        self.graphs.prefill();
+        if let Some(peer) = &self.peer { peer.graphs.prefill(); }
         // Target, MTP and drafter share this one stream: tables, planes and state
         // are reused in stream order, so prefill queues behind earlier work.
         self.verification.invalidate()?;
         self.healthy = false;
+        let prepared = self.bms.as_ref().zip(prepared_plan)
+            .map(|(bms, plan)| bms.issue(plan)).transpose()?;
         self.row_tables(&table)?;
-        if let Some(bms) = &self.bms {
-            let unit = start..end;
-            bms.upload_staging_slots(&table.positions, &table.slots, Some((&unit, call_end)))?;
+        if let (Some(bms), Some(slots)) = (&self.bms, staging.as_ref()) {
+            bms.upload_computed_slots(slots)?;
         }
         self.embedding.embed(tokens, self.ids.buffer, 1, self.planes.residual, self.stream.raw)?;
         let capacity = if tokens.len() <= HEAD_ROWS { HEAD_ROWS } else { ROWS };
         let step = Step { rows: tokens.len(), capacity,
             table_stride: 0, splits: self.admitted.splits_for_capacity(capacity), speculative: false };
         {
-            let _prefill_guard = self.bms.as_ref().zip(bms_sealer)
-                .map(|(bms, sealer)| bms.enter_prefill(super::bms::ActivePrefill { sealer }));
+            let prepared_member = bms_sealer.as_ref().zip(prepared.as_ref());
             for (index, layer) in self.weights.layers.iter().enumerate() {
                 self.enter_layer(index, step.rows)?;
                 let rank = self.homes.layers[index].owner;
-                self.owner_stream(rank).device.run(|| self.layer_blocks(index).run(index, layer,
-                    self.owner_planes(rank), self.kv[index].as_ref().map(|v| v.buffer), &step))?;
+                self.owner_stream(rank).device.run(|| self.layer_blocks(index).run_prefill(index, layer,
+                    self.owner_planes(rank), self.kv[index].as_ref().map(|v| v.buffer), &step, prepared_member))?;
                 if self.tap_layers.as_ref().is_none_or(|layers| layers.contains(&index)) {
                     hook(index, self.primary_tap(index, step.rows)?)?;
                 }
             }
         }
         self.finish_layers(step.rows)?;
+        if let Some(scope) = prepared { scope.finish()?; }
         let output = if logit_rows == 0 {
             // Scoring may warm a prefix without consuming logits; never launch a zero-row head.
             DeviceLogits { ptr: self.logits.buffer.ptr, rows: 0, vocab: self.cfg.vocab,
@@ -857,41 +875,49 @@ impl<'a> DenseEngine<'a> {
         ensure!(self.healthy, "dense target cannot resume after a failed evaluation");
         ensure!(self.verification.pending.is_none(), "dense evaluation requires committed verify state");
         self.embedding.check(tokens)?;
-        self.drain()?;
-        self.verification.invalidate()?;
-        self.healthy = false;
         let start = self.position;
         let end = start.checked_add(tokens.len()).context("dense evaluation position overflow")?;
-        self.tables(tokens.len())?;
-        let bms_sealer = if let Some(bms) = &self.bms {
-            let identity_pages: Vec<u32> = (0..end.div_ceil(64) as u32).collect();
+        ensure!(end <= self.cfg.max_context && end <= self.pool_tokens, "dense sequence exceeds admitted cache/context");
+        let (bms_sealer, staging) = if self.bms.is_some() {
+            let identity_pages: Vec<u32> = (0..u32::try_from(end.div_ceil(64))?).collect();
             let unit = start..end;
             let sealer = super::bms::unit_sealer(0, &identity_pages, unit.clone(), call_end)?;
             let positions: Vec<i64> = (start..end).map(i64::try_from).collect::<std::result::Result<Vec<_>, _>>()?;
             let slots = vec![0i32; tokens.len()];
-            bms.upload_staging_slots(&positions, &slots, Some((&unit, call_end)))?;
-            Some(sealer)
+            let staging = super::bms::staging_slots(&positions, &slots, Some((&unit, call_end)))?;
+            (Some(sealer), Some(staging))
         } else {
-            None
+            (None, None)
         };
+        let prepared_plan = self.bms.as_ref().zip(bms_sealer.as_ref())
+            .map(|(bms, plan)| bms.plan_prefill(tokens.len(), 0, plan)).transpose()?;
+        self.drain()?;
+        self.verification.invalidate()?;
+        self.healthy = false;
+        let prepared = self.bms.as_ref().zip(prepared_plan)
+            .map(|(bms, plan)| bms.issue(plan)).transpose()?;
+        self.tables(tokens.len())?;
+        if let (Some(bms), Some(slots)) = (&self.bms, staging.as_ref()) {
+            bms.upload_computed_slots(slots)?;
+        }
         self.embedding.embed(tokens, self.ids.buffer, 1, self.planes.residual, self.stream.raw)?;
         let capacity = if tokens.len() <= 64 { 64 } else { ROWS };
         let step = Step { rows: tokens.len(), capacity,
             table_stride: 0, splits: self.admitted.splits_for_capacity(capacity), speculative: false };
         {
-            let _prefill_guard = self.bms.as_ref().zip(bms_sealer)
-                .map(|(bms, sealer)| bms.enter_prefill(super::bms::ActivePrefill { sealer }));
+            let prepared_member = bms_sealer.as_ref().zip(prepared.as_ref());
             for (index, layer) in self.weights.layers.iter().enumerate() {
                 self.enter_layer(index, step.rows)?;
                 let rank = self.homes.layers[index].owner;
-                self.owner_stream(rank).device.run(|| self.layer_blocks(index).run(index, layer,
-                    self.owner_planes(rank), self.kv[index].as_ref().map(|v| v.buffer), &step))?;
+                self.owner_stream(rank).device.run(|| self.layer_blocks(index).run_prefill(index, layer,
+                    self.owner_planes(rank), self.kv[index].as_ref().map(|v| v.buffer), &step, prepared_member))?;
                 let hidden = self.primary_tap(index, step.rows)?;
                 self.drain()?;
                 hook(index, hidden)?;
             }
         }
         self.finish_layers(step.rows)?;
+        if let Some(scope) = prepared { scope.finish()?; }
         let norm = self.programs.program(&format!("{}_norm", self.admitted.prefix), &["x", "weight", "out"])?;
         // SAFETY: live norm, weight and output extents match the admitted native geometry.
         unsafe { norm.launch(&[self.planes.residual.ptr, self.weights.norm.buffer.ptr, self.planes.norm.ptr],

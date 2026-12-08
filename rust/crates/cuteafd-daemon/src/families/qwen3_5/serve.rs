@@ -26,9 +26,8 @@ struct DenseBmsSealer<'e, 'a> {
 
 impl crate::shared::bms_seal::BmsPageSealer for DenseBmsSealer<'_, '_> {
     fn seal(&self, site: crate::shared::bms_seal::SealSite, seals: &[crate::shared::bms_seal::BmsSeal]) -> Result<()> {
-        let engine = self.engine.borrow();
-        let sealer = engine.bms_sealer().context("dense Qwen BMS sealer unavailable")?;
-        sealer.seal(site, seals)
+        ensure!(matches!(site, crate::shared::bms_seal::SealSite::Commit), "dense Qwen prepared sealer only accepts commits");
+        self.engine.borrow_mut().commit_bms(seals)
     }
 }
 
@@ -168,7 +167,7 @@ impl<'e, 'a> DenseBackend<'e, 'a> {
     }
 
     pub fn new(engine: &'e RefCell<DenseEngine<'a>>, library: &'a NativeLibrary) -> Self {
-        let bms_sealer = engine.borrow().bms_sealer().is_some().then_some(DenseBmsSealer { engine });
+        let bms_sealer = engine.borrow().has_bms().then_some(DenseBmsSealer { engine });
         Self { engine, library, drafter: None, mtp: None,
             profile: RefCell::new([0.0; 2]), pending: RefCell::new(None),
             packing: Default::default(), bms_sealer }

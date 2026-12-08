@@ -249,7 +249,7 @@ pub struct DenseBmsRank {
     pub layout: cuteafd_core::GqaRowServingLayout,
     pub staging: cuteafd_core::BmsStaging,
     pub launch_rows: cuteafd_core::BmsLaunchRows,
-    pub seal_list: cuteafd_core::BmsSealList,
+    pub seal_list: cuteafd_core::BmsPreparedSealBanks,
     pub staging_slot_rows: usize,
 }
 
@@ -269,7 +269,7 @@ impl DenseBmsRank {
         let staging = cuteafd_core::BmsStaging::new(slots, full, channels, VERIFY_ROWS)?;
         let launch_rows = cuteafd_core::BmsLaunchRows { rows: PREFILL_ROWS, channels };
         launch_rows.bytes()?;
-        let seal_list = cuteafd_core::BmsSealList::new(slots, PREFILL_ROWS)?;
+        let seal_list = cuteafd_core::BmsPreparedSealBanks::new(slots, PREFILL_ROWS)?;
         seal_list.bytes()?;
         Ok(Some(Self { layout, staging, launch_rows, seal_list, staging_slot_rows: PREFILL_ROWS }))
     }

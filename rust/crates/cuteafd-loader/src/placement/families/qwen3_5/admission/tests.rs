@@ -562,8 +562,13 @@ fn bms_admission_charges_named_owners_uses_header_stride_and_refuses_native_mtp_
         let find = |group: &str| ready.iter().find(|i| i.group == group).map(|i| i.bytes);
         assert_eq!(find(cuteafd_core::KV_BMS_STAGING_OWNER), Some((4 * full_layers * 64 * channels * 2) as u64));
         assert_eq!(find(cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER), Some((4096 * channels * 2) as u64));
-        assert_eq!(find(cuteafd_core::KV_BMS_SEAL_LIST_OWNER), Some(((4 + 4096 / 64) * cuteafd_core::KV_BMS_SEAL_ENTRY_BYTES) as u64));
+        assert_eq!(find(cuteafd_core::KV_BMS_SEAL_LIST_OWNER), Some(((8 + 4096 / 64) * cuteafd_core::KV_BMS_PREPARED_SEAL_ENTRY_BYTES) as u64));
         assert_eq!(find(cuteafd_core::KV_BMS_STAGING_SLOTS_OWNER), Some((4096 * 4) as u64));
+        let mut mirrors = plan.facts.allocations.iter().filter(|item| item.location == Location::PINNED
+            && item.group == cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER && item.view.is_none())
+            .map(|item| item.bytes).collect::<Vec<_>>();
+        mirrors.sort_unstable();
+        assert_eq!(mirrors, [4 * 8, (4 + 4096 / 64) * 8]);
         assert!(ready.iter().all(|item| item.group != "other"));
 
         // Native MTP (gemm_head == false) with BMS fails closed per RFC #402 C2.

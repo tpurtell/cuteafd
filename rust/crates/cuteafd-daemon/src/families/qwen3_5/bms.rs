@@ -6,18 +6,18 @@
 //!   (`_m64`, `_m4096`), `bms_seal` (`mode="staging"`), and `bms_seal_from`
 //!   (`mode="launch_rows"`), checked early before weight load via [`require_programs`];
 //! - per-rank named device owners (`kv bms open pages`, `kv bms launch rows`, `kv bms seal list`,
-//!   `kv bms staging slots`), shared [`ProgramSealer`] (`SealOwner::Rows`), and prefix open-page marks.
+//!   `kv bms staging slots`), shared [`PreparedProgramSealer`] (`SealOwner::Rows`), and prefix open-page marks.
 use crate::shared::bms_kernels::{
-    bind_seals, launch_rows_stride, staging_slot_stride, ProgramSealer, RankSealer, SealLayer, SealOwner,
+    bind_seals, launch_rows_stride, staging_slot_stride, PreparedPlan, PreparedProgramSealer, PreparedRankSealer, PreparedScope, SealLayer, SealOwner,
 };
-use crate::shared::bms_seal::{BmsPageSealer, PrefillSealer};
+use crate::shared::bms_seal::{BmsSeal, PrefillSealer, FROM_STAGING};
 use crate::shared::memory::device::{Allocation, Device};
 use crate::shared::memory::Tag;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{
     prefill_stages, BmsKernelsNotExported, BmsMarkSegment, GqaRowServingLayout,
     KV_BMS_LAUNCH_ROWS_OWNER, KV_BMS_SEAL_LIST_OWNER, KV_BMS_SEAL_ROWS, KV_BMS_STAGING_OWNER,
-    KV_BMS_STAGING_SLOTS_OWNER,
+    KV_BMS_STAGING_SLOTS_OWNER, KV_BMS_SEAL_UPLOAD_OWNER,
 };
 use cuteafd_ffi::programs::Programs;
 use cuteafd_ffi::CuteafdDeviceBuffer;
@@ -25,7 +25,6 @@ use cuteafd_loader::families::qwen3_5::Qwen35Config;
 #[cfg(test)]
 use cuteafd_loader::placement::families::qwen3_5::bms_programs;
 use cuteafd_loader::placement::families::qwen3_5::{require_bms_programs, DenseBmsRank};
-use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ops::Range;
 use std::rc::Rc;
@@ -119,31 +118,6 @@ pub(super) fn unit_sealer(
     Ok(sealer)
 }
 
-/// Active prefill BMS context set around a prefill unit launch and cleared afterward.
-#[derive(Debug, Clone)]
-pub(super) struct ActivePrefill {
-    pub sealer: PrefillSealer,
-}
-
-/// RAII guard that installs an [`ActivePrefill`] on `slot` and unconditionally clears it on drop
-/// (normal return, `?` error exit, or unwind).
-pub(super) struct ActivePrefillGuard<'g> {
-    slot: &'g RefCell<Option<ActivePrefill>>,
-}
-
-impl<'g> ActivePrefillGuard<'g> {
-    pub(super) fn enter(slot: &'g RefCell<Option<ActivePrefill>>, active: ActivePrefill) -> Self {
-        *slot.borrow_mut() = Some(active);
-        Self { slot }
-    }
-}
-
-impl Drop for ActivePrefillGuard<'_> {
-    fn drop(&mut self) {
-        *self.slot.borrow_mut() = None;
-    }
-}
-
 /// One coordinator rank's admitted Option (a) BMS allocations.
 pub(super) struct DenseBmsRankStorage<'a> {
     pub plan: DenseBmsRank,
@@ -228,10 +202,10 @@ impl<'a> DenseBmsRankStorage<'a> {
 
 /// Complete Option (a) BMS runtime state owned by [`super::engine::DenseEngine`].
 pub(super) struct DenseBms<'a> {
-    // Drop sealer before the rank allocations whose pointers it references (`RankSealer::new`).
-    sealer: ProgramSealer<'a>,
+    // Drop sealer before the rank allocations whose pointers it references.
+    sealer: PreparedProgramSealer<'a>,
+    slots: usize,
     pub ranks: Vec<Option<DenseBmsRankStorage<'a>>>,
-    active_prefill: RefCell<Option<ActivePrefill>>,
 }
 
 impl<'a> DenseBms<'a> {
@@ -278,6 +252,17 @@ impl<'a> DenseBms<'a> {
             let staging = zeroed(KV_BMS_STAGING_OWNER, usize::try_from(plan.staging_bytes()?)?, Tag::kv("qwen35/bms-open-pages"))?;
             let launch_buf = zeroed(KV_BMS_LAUNCH_ROWS_OWNER, usize::try_from(plan.launch_rows_bytes()?)?, Tag::workspace("qwen35/bms-launch-rows"))?;
             let seal_list = zeroed(KV_BMS_SEAL_LIST_OWNER, usize::try_from(plan.seal_list_bytes()?)?, Tag::workspace("qwen35/bms-seal-list"))?;
+            let snapshot = cuteafd_ffi::memory_ledger::snapshot();
+            let list_bytes = snapshot.by_owner(cuteafd_ffi::memory_ledger::Space::Device, device.id)
+                .get(KV_BMS_SEAL_LIST_OWNER).copied().unwrap_or(0) as u64;
+            let list_allocations: usize = snapshot.rows.iter().filter(|row|
+                row.key.space == cuteafd_ffi::memory_ledger::Space::Device && row.key.device == device.id
+                    && row.key.owner == Some(KV_BMS_SEAL_LIST_OWNER)).map(|row| row.allocations).sum();
+            ensure!(list_bytes == plan.seal_list_bytes()? && list_allocations == 1,
+                "dense Qwen BMS list on rank {rank_idx} differs from its admitted single backing");
+            let prefill_bytes = usize::try_from(plan.seal_list.prefill_bytes)?;
+            let prefill = crate::shared::prefix::view(seal_list.buffer, 0, prefill_bytes)?;
+            let commit = crate::shared::prefix::view(seal_list.buffer, prefill_bytes, usize::try_from(plan.seal_list.commit_bytes)?)?;
             let staging_slots = zeroed(KV_BMS_STAGING_SLOTS_OWNER, usize::try_from(plan.staging_slots_bytes())?, Tag::workspace("qwen35/bms-staging-slots"))?;
             // SAFETY: `staging_slots` and `stream` belong to `device` and stay owned inside `DenseBms`.
             unsafe { device.library.reserve_h2d_ordered(staging_slots.buffer, stream)? };
@@ -305,17 +290,9 @@ impl<'a> DenseBms<'a> {
             // SAFETY: every buffer belongs to `device` and remains pinned inside `DenseBms` (and
             // `DenseEngine::kv`, declared after `bms`) for the lifetime of `ProgramSealer`.
             let rank_sealer = unsafe {
-                RankSealer::new(
-                    device,
-                    stream,
-                    seal_programs,
-                    seal_list.buffer,
-                    slot_stride,
-                    seal_layers,
-                )?
-            }
-            .with_pool_rows(KV_BMS_SEAL_ROWS)?
-            .with_launch_rows(plan.launch_rows.rows)?;
+                PreparedRankSealer::new(device, stream, seal_programs, prefill, commit,
+                    slot_stride, seal_layers, plan.launch_rows.rows)?
+            };
             rank_sealers.push(rank_sealer);
             rank_storages.push(Some(DenseBmsRankStorage {
                 plan,
@@ -330,27 +307,43 @@ impl<'a> DenseBms<'a> {
                 layer_ordinals,
             }));
         }
-        Ok(Self {
-            sealer: ProgramSealer::new(rank_sealers),
-            ranks: rank_storages,
-            active_prefill: RefCell::new(None),
-        })
+        let sealer = PreparedProgramSealer::new(rank_sealers)?;
+        let admitted_pinned = rank_storages.iter().flatten().try_fold(0u64, |sum, rank| {
+            sum.checked_add(rank.plan.seal_list_bytes()?).context("dense Qwen BMS mirror bytes overflow")
+        })?;
+        let snapshot = cuteafd_ffi::memory_ledger::snapshot();
+        let allocated_pinned = snapshot.by_owner(cuteafd_ffi::memory_ledger::Space::Pinned, -1)
+            .get(KV_BMS_SEAL_UPLOAD_OWNER).copied().unwrap_or(0) as u64;
+        let allocations: usize = snapshot.rows.iter().filter(|row|
+            row.key.space == cuteafd_ffi::memory_ledger::Space::Pinned
+                && row.key.owner == Some(KV_BMS_SEAL_UPLOAD_OWNER)).map(|row| row.allocations).sum();
+        ensure!(allocated_pinned == admitted_pinned && allocations == 2 * rank_storages.iter().flatten().count(),
+            "dense Qwen BMS pinned mirrors differ from admitted bytes/backings");
+        Ok(Self { sealer, slots, ranks: rank_storages })
     }
 
-    pub(super) fn sealer(&self) -> &dyn BmsPageSealer {
-        &self.sealer
+    pub(super) fn plan_prefill(&self, rows: usize, slot: i32, plan: &PrefillSealer) -> Result<PreparedPlan<'_, 'a>> {
+        check_prefill_extent(rows, slot, self.slots, plan)?;
+        self.sealer.plan_prefill(&[plan])
+    }
+
+    pub(super) fn plan_commit(&self, seals: &[BmsSeal]) -> Result<PreparedPlan<'_, 'a>> {
+        check_commit_slots(self.slots, seals)?;
+        self.sealer.plan_commit(seals)
+    }
+
+    pub(super) fn issue<'s>(&'s self, plan: PreparedPlan<'s, 'a>) -> Result<PreparedScope<'s, 'a>> {
+        self.sealer.issue(plan)
+    }
+
+    /// The prepared rank list omits ranks which own no full-attention layers.
+    pub(super) fn prepared_rank(&self, owner: usize) -> Result<usize> {
+        ensure!(self.rank(owner).is_some(), "dense Qwen BMS missing rank {owner}");
+        Ok(self.ranks[..owner].iter().flatten().count())
     }
 
     pub(super) fn rank(&self, owner: usize) -> Option<&DenseBmsRankStorage<'a>> {
         self.ranks.get(owner).and_then(Option::as_ref)
-    }
-
-    pub(super) fn is_prefill(&self) -> bool {
-        self.active_prefill.borrow().is_some()
-    }
-
-    pub(super) fn enter_prefill(&self, active: ActivePrefill) -> ActivePrefillGuard<'_> {
-        ActivePrefillGuard::enter(&self.active_prefill, active)
     }
 
     pub(super) fn upload_staging_slots(
@@ -359,9 +352,12 @@ impl<'a> DenseBms<'a> {
         slots: &[i32],
         prefill: Option<(&Range<usize>, usize)>,
     ) -> Result<()> {
-        let computed = staging_slots(positions, slots, prefill)?;
+        self.upload_computed_slots(&staging_slots(positions, slots, prefill)?)
+    }
+
+    pub(super) fn upload_computed_slots(&self, computed: &[i32]) -> Result<()> {
         for rank in self.ranks.iter().flatten() {
-            rank.upload_staging_slots(&computed)?;
+            rank.upload_staging_slots(computed)?;
         }
         Ok(())
     }
@@ -377,22 +373,6 @@ impl<'a> DenseBms<'a> {
     pub(super) fn zero_slot(&self, slot: usize) -> Result<()> {
         for rank in self.ranks.iter().flatten() {
             rank.zero_slot(slot)?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn before_attention(&self, global_layer: usize) -> Result<()> {
-        let guard = self.active_prefill.borrow();
-        if let Some(active) = guard.as_ref() {
-            active.sealer.before_attention(&self.sealer, global_layer)?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn after_attention(&self, global_layer: usize) -> Result<()> {
-        let guard = self.active_prefill.borrow();
-        if let Some(active) = guard.as_ref() {
-            active.sealer.after_attention(&self.sealer, global_layer)?;
         }
         Ok(())
     }
@@ -421,6 +401,24 @@ impl<'a> DenseBms<'a> {
             ),
         }
     }
+}
+
+// Each dense prefill call enqueues one bounded unit and finishes all local and
+// peer layer issuers before returning. Split logical prefills repeat that call.
+fn check_prefill_extent(rows: usize, slot: i32, slots: usize, plan: &PrefillSealer) -> Result<()> {
+    ensure!((1..=cuteafd_loader::placement::families::qwen3_5::PREFILL_ROWS).contains(&rows)
+        && usize::try_from(slot).is_ok_and(|slot| slot < slots), "dense Qwen BMS prefill exceeds admitted rows/slot");
+    let [before, after] = plan.lists();
+    ensure!(before.iter().chain(after).all(|seal| seal.slot == slot), "dense Qwen BMS member slot mismatch");
+    Ok(())
+}
+
+fn check_commit_slots(slots: usize, seals: &[BmsSeal]) -> Result<()> {
+    let mut seen = std::collections::BTreeSet::new();
+    ensure!(seals.iter().all(|seal| seal.start == FROM_STAGING
+        && usize::try_from(seal.slot).is_ok_and(|slot| slot < slots)
+        && seen.insert(seal.slot)), "dense Qwen BMS commit exceeds admitted per-slot page seals");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -590,7 +588,7 @@ mod tests {
             let rank = DenseBmsRank::for_layers(&cfg, full_layers, 8, layout)?.unwrap();
             assert_eq!(rank.staging_bytes()?, (8 * full_layers * 64 * channels * 2) as u64);
             assert_eq!(rank.launch_rows_bytes()?, (4096 * channels * 2) as u64);
-            assert_eq!(rank.seal_list_bytes()?, ((8 + 4096 / 64) * cuteafd_core::KV_BMS_SEAL_ENTRY_BYTES) as u64);
+            assert_eq!(rank.seal_list_bytes()?, ((16 + 4096 / 64) * cuteafd_core::KV_BMS_PREPARED_SEAL_ENTRY_BYTES) as u64);
             assert_eq!(rank.staging_slots_bytes(), (4096 * 4) as u64);
             assert_eq!(rank.mark_segment().bytes(), full_layers * 64 * channels * 2);
         }
@@ -598,21 +596,20 @@ mod tests {
     }
 
     #[test]
-    fn dense_qwen_bms_active_prefill_guard_clears_on_return_and_error() -> Result<()> {
-        let slot = RefCell::new(None);
-        let sealer = unit_sealer(0, &[0], 0..64, 64)?;
-        let err = (|| -> Result<()> {
-            let _guard = ActivePrefillGuard::enter(&slot, ActivePrefill { sealer: sealer.clone() });
-            assert!(slot.borrow().is_some());
-            anyhow::bail!("simulated embed/layer failure");
-        })();
-        assert!(err.is_err());
-        assert!(slot.borrow().is_none(), "ActivePrefillGuard must clear on error exit");
-        {
-            let _guard = ActivePrefillGuard::enter(&slot, ActivePrefill { sealer });
-            assert!(slot.borrow().is_some());
-        }
-        assert!(slot.borrow().is_none(), "ActivePrefillGuard must clear on normal drop");
+    fn dense_qwen_bms_prepared_extent_and_commit_slots() -> Result<()> {
+        use crate::shared::bms_seal::commit_seals;
+        let pages: Vec<u32> = (0..65).collect();
+        let plan = unit_sealer(7, &pages, 0..4096, 4096)?;
+        check_prefill_extent(4096, 7, 8, &plan)?;
+        assert!(check_prefill_extent(4097, 7, 8, &plan).is_err());
+        assert!(check_prefill_extent(4096, 8, 8, &plan).is_err());
+        assert!(check_prefill_extent(4096, 6, 8, &plan).is_err());
+        let seals = commit_seals(7, &pages, 64, 63, 64)?;
+        check_commit_slots(8, &seals)?;
+        check_commit_slots(8, &[])?;
+        assert!(check_commit_slots(7, &seals).is_err());
+        let duplicated = [seals[0], seals[0]];
+        assert!(check_commit_slots(8, &duplicated).is_err());
         Ok(())
     }
 

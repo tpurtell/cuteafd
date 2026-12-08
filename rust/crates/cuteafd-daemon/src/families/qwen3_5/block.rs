@@ -97,8 +97,24 @@ impl Blocks<'_, '_> {
         self.ffn(layer, p, step)
     }
 
+    pub(super) fn run_prefill(&self, index: usize, layer: &DenseLayer<'_>, p: Planes,
+        kv: Option<CuteafdDeviceBuffer>, step: &Step,
+        prepared: Option<(&crate::shared::bms_seal::PrefillSealer, &crate::shared::bms_kernels::PreparedScope<'_, '_>)>,
+    ) -> Result<()> {
+        ensure!(prepared.is_some() == self.bms.is_some(), "dense Qwen BMS prefill must use prepared scope");
+        self.attention_prepared(index, layer, p, kv, step, prepared)?;
+        self.ffn(layer, p, step)
+    }
+
     pub(crate) fn attention(&self, index: usize, layer: &DenseLayer<'_>, p: Planes,
         kv: Option<CuteafdDeviceBuffer>, step: &Step) -> Result<()> {
+        self.attention_prepared(index, layer, p, kv, step, None)
+    }
+
+    fn attention_prepared(&self, index: usize, layer: &DenseLayer<'_>, p: Planes,
+        kv: Option<CuteafdDeviceBuffer>, step: &Step,
+        prepared: Option<(&crate::shared::bms_seal::PrefillSealer, &crate::shared::bms_kernels::PreparedScope<'_, '_>)>,
+    ) -> Result<()> {
         step.validate()?;
         let expected_splits = self.admitted.splits_for_capacity(step.capacity);
         ensure!(step.splits == expected_splits,
@@ -182,7 +198,7 @@ impl Blocks<'_, '_> {
                 if let Some((bms, rank)) = self.bms {
                     let rank_storage = bms.rank(rank).context("dense BMS missing rank storage")?;
                     let layer_staging = rank_storage.layer_staging_ptr(index)?;
-                    let is_prefill = bms.is_prefill();
+                    let is_prefill = prepared.is_some();
                     let launch_stride = if is_prefill { rank_storage.launch_rows_stride } else { 0i64 };
                     post_pointers.extend([
                         ("staging", layer_staging),
@@ -195,8 +211,8 @@ impl Blocks<'_, '_> {
                         &post_pointers,
                         &[rows[0], Scalar::I64(rank_storage.slot_stride), Scalar::I64(launch_stride)],
                     )?;
-                    if is_prefill {
-                        bms.before_attention(index)?;
+                    if let Some((plan, scope)) = prepared {
+                        plan.before_attention(&scope.rank_member(bms.prepared_rank(rank)?, 0)?, index)?;
                     }
                 } else {
                     self.launch("attn_post", None, &post_pointers, &rows)?;
@@ -205,10 +221,8 @@ impl Blocks<'_, '_> {
                     ("positions", p.positions.ptr), ("page_table", p.page_table.ptr),
                     ("out", p.attention.ptr), ("scratch", p.scratch.ptr)],
                     &[rows[0], Scalar::I32(i32::try_from(step.table_stride)?), Scalar::I32(i32::try_from(step.splits)?)])?;
-                if let Some((bms, _)) = self.bms {
-                    if bms.is_prefill() {
-                        bms.after_attention(index)?;
-                    }
+                if let (Some((bms, rank)), Some((plan, scope))) = (self.bms, prepared) {
+                    plan.after_attention(&scope.rank_member(bms.prepared_rank(rank)?, 0)?, index)?;
                 }
                 let mut pointers = vec![("attn", p.attention.ptr), ("gate", p.gate.ptr)];
                 if self.admitted.format.fp8() {

@@ -358,7 +358,8 @@ impl DenseFacts<'_> {
             add("bms.launch-rows".into(), gpu, launch_rows, Lifetime::TARGET, Category::Workspace, cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER);
             add("bms.seal-list".into(), gpu, seal_list, Lifetime::TARGET, Category::Workspace, cuteafd_core::KV_BMS_SEAL_LIST_OWNER);
             add("bms.staging-slots".into(), gpu, staging_slots, Lifetime::TARGET, Category::Workspace, cuteafd_core::KV_BMS_STAGING_SLOTS_OWNER);
-            add("bms.seal-list.upload".into(), Location::PINNED, seal_list, Lifetime::TARGET, Category::Staging, "ordered BMS seal list staging");
+            add("bms.seal-list.prefill-upload".into(), Location::PINNED, bms.seal_list.prefill_bytes, Lifetime::TARGET, Category::Staging, cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER);
+            add("bms.seal-list.commit-upload".into(), Location::PINNED, bms.seal_list.commit_bytes, Lifetime::TARGET, Category::Staging, cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER);
             add("bms.staging-slots.upload".into(), Location::PINNED, staging_slots, Lifetime::TARGET, Category::Staging, "ordered BMS staging slots staging");
         }
         if let Some(draft) = self.drafter.as_ref() {
