@@ -217,17 +217,48 @@ mod tests {
             rows.extend(t.iter().flat_map(|&t| (0..4u64).map(move |h| u64::from(t) * 4 + h)));
             Ok(())
         };
+        // The API permits a queued remote request to read call 0 before it
+        // starts running. Establish the premise of this test before the
+        // planner sees the request: start() queries tokens on this thread,
+        // then the planner queries tokens on its own thread before planning.
+        // A sleep between start and running cannot enforce this ordering.
+        struct RunningSource {
+            inner: Box<dyn RowSource>,
+            caller: std::thread::ThreadId,
+            gate: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        }
+        impl RowSource for RunningSource {
+            fn tokens(&self) -> usize {
+                if std::thread::current().id() != self.caller {
+                    if let Some(gate) = self.gate.lock().unwrap().take() {
+                        gate.recv_timeout(std::time::Duration::from_secs(30))
+                            .expect("test did not mark the request running");
+                    }
+                }
+                self.inner.tokens()
+            }
+            fn rows(&mut self, tokens: std::ops::Range<usize>) -> Result<Vec<Vec<u64>>> {
+                self.inner.rows(tokens)
+            }
+        }
+        let (running, gate) = std::sync::mpsc::channel();
+        let source = RunningSource {
+            inner: Box::new(HashedSource { tokens: (0..256).collect(), hash }),
+            caller: std::thread::current().id(),
+            gate: std::sync::Mutex::new(Some(gate)),
+        };
         // Two calls of one unit: tokens 0..128 (running), 128..256 (next).
-        let handle = ahead.start(1, 0, Box::new(HashedSource { tokens: (0..256).collect(), hash }),
+        let handle = ahead.start(1, 0, Box::new(source),
             UnitPlan { ends: vec![128, 256], depth: 1, calls: vec![0, 1] });
-        // Its prefill is running: call 0 belongs to its demand gathers.
         handle.running();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        running.send(())?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while table.stats().snapshot().lookahead_rows < 512 {
             assert!(std::time::Instant::now() < deadline, "the next call was not read ahead");
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        // Look-ahead increments this counter after publication, so observing
+        // all 512 rows is sufficient; no post-read sleep is needed.
         assert_eq!(table.stats().snapshot().lookahead_rows, 512, "only the next call's rows");
         let (pins, running) = table.cache().acquire(&(0..512).collect::<Vec<_>>(), RowClass::Decode);
         // (The decode share is small: past it rows come back Uncached; none is Ready or in flight.)
@@ -240,6 +271,7 @@ mod tests {
         assert!(handle.last_table_gate().load(std::sync::atomic::Ordering::Acquire) >= 128, "the skipped call's gate is open");
         // Decode rows still land.
         ahead.decode(vec![4000, 4001]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while table.stats().snapshot().lookahead_rows < 514 {
             assert!(std::time::Instant::now() < deadline, "decode rows did not land");
             std::thread::sleep(std::time::Duration::from_millis(2));

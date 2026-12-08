@@ -55,7 +55,9 @@ async fn retained_http_rejection_is_exported_with_point_and_body() {
             .send_json(json!({"panels": ["shared_prefix"], "baseline": false, "fabric": false}))
             .unwrap().into_json().unwrap();
         let id = started["id"].as_str().unwrap().to_owned();
-        let deadline = Instant::now() + Duration::from_secs(30);
+        // Wait for the terminal report, not the unloaded fake server's
+        // nominal runtime. Still bound a genuinely stalled run.
+        let deadline = Instant::now() + Duration::from_secs(180);
         loop {
             let report: Value = agent.get(&format!("{base}/v1/bench/runs/{id}/report.json")).set("Authorization", "Bearer integration-test-key")
                 .call().unwrap().into_json().unwrap();

@@ -1699,7 +1699,8 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
                           probe_fails: bool = False, root_launcher: bool = False,
                           checkpoint_source: Path | None = None,
                           execute_workers: bool = False,
-                          native_fixture: Path | None = None) -> subprocess.CompletedProcess[str]:
+                          native_fixture: Path | None = None,
+                          launch_timeout: int = LAUNCH_HANG_SECONDS) -> subprocess.CompletedProcess[str]:
     """Run the real run-family.sh up to its docker calls (docker/ssh/nest/curl are stubs
     that print their argv) and return what it would launch. nvidia-smi reports
     PHYSICAL_GPUS (default 0 and 1, V4.1 0 alone; BUSY_GPUS with 2 GiB free); the deployment plan charges each
@@ -2272,7 +2273,7 @@ print(json.dumps(deployment))
     with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
         completed = _run_launcher(["bash", str(repo / "run.sh" if root_launcher else repo / "scripts" / "launch" / "run-family.sh"), "--config", str(config),
                                    *(["--restart"] if restart else []), *extra_args],
-                                  env=env, stdout=stdout, stderr=stderr)
+                                  env=env, stdout=stdout, stderr=stderr, seconds=launch_timeout)
 
     def read(path: Path) -> str:
         return path.read_text(encoding="utf-8", errors="replace")
@@ -2460,6 +2461,9 @@ def capture_resolver_config_parity(snapshot: Path, example: Path, binary: Path,
         identity, keys, physical_gpus=tuple(range(gpus)), root_launcher=True,
         cuda_total_bytes=101_973_491_712, gpu_free_mib=98304,
         native_fixture=native_fixture,
+        # Leave the launcher's original setup/teardown allowance and extend
+        # only by the additional child-planner wall allowance.
+        launch_timeout=LAUNCH_HANG_SECONDS + max(0, plan_timeout - 30),
         extra_args=("--wip", "real-planner-test"), extra_env={
             "STUB_REAL_PLANNER": str(binary), "STUB_REAL_SNAPSHOT": str(snapshot),
             "STUB_REAL_PROGRAMS": str(programs), "STUB_REAL_HF_HOME": str(hf_home),
@@ -2522,7 +2526,12 @@ def capture_resolver_config_parity_batch(manifest_path: Path, binary: Path,
         return (rank, name)
 
     ordered = sorted(enumerate(cases), key=priority)
-    plan_timeout = 60 if workers > 1 else 30
+    # Each real planner gets the serial 30 s wall allowance per explicitly
+    # configured lane. This is a hang guard for parity, not a performance
+    # test: the separate Rust planner CPU budgets remain unchanged. Bound it
+    # to the same eight lanes as budget_cli_workers(). The previous 60 s
+    # ceiling timed out Step-5 under six concurrent subprocesses.
+    plan_timeout = 30 * min(max(workers, 1), 8)
 
     def run_case(index: int, entry: dict) -> tuple[str, float]:
         case_dir = temporary / f"case-{index}"

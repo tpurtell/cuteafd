@@ -419,9 +419,12 @@ fn installed_local_physical_equals_serving(native: bool, manifest: PathBuf,
         layout: Some(plan::layout::LayoutOptions { host_memory: Some((128 << 30, 128 << 30)), rtx_bytes: vec![cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES; 2],
             workspace_manifest: Some(manifest.clone()), glm5_drafter_snapshot: Some(installed_snapshot("incoai/GLM-5.3-DFlash2")?),
             ..Default::default() }), ..Default::default() };
-    let started = std::time::Instant::now();
-    let report = if native { input.exlr8_native_plan("up1", &options, "dflash2")?.report } else { input.plan(&options)? };
-    ensure!(started.elapsed().as_secs() < 30, "installed planner exceeded 30s");
+    // Preserve the planner's 30 s computation budget, not time descheduled by
+    // concurrently running gates or waiting for checkpoint reads.
+    let report = plan::testing::within_cpu_limit(plan::testing::PLAN_CPU_LIMIT, "installed planner", || {
+        if native { input.exlr8_native_plan("up1", &options, "dflash2").map(|plan| plan.report) }
+        else { input.plan(&options) }
+    })?;
     let count = report.solver_placement.as_ref().with_context(|| format!("max card did not resolve placement: {:?}; {:?}", report.config_error, report.hints))?.onboard_layers;
     ensure!(count > 0, "max card selected no local experts");
     let rows = report.prefill_unit_rows.context("max card unit rows missing")? as usize;

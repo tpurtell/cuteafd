@@ -12,7 +12,7 @@ use cuteafd_bench::report::RunStatus;
 use cuteafd_bench::store::Store;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -50,14 +50,18 @@ async fn share_run_completes_and_locks_out_other_clients() {
         // Status says what runs.
         let status: Value = agent.get(&format!("{base2}/v1/bench/status")).set("Authorization", "Bearer integration-test-key").call().unwrap().into_json().unwrap();
         assert_eq!(status["active"]["id"], id.as_str());
-        for _ in 0..600 {
+        // Completion is the contract. The fake engine has many timed
+        // requests; under parallel gates a fixed 600 polls can expire while
+        // they are still making progress. Keep a finite hang guard.
+        let deadline = Instant::now() + Duration::from_secs(180);
+        loop {
             let report: Value = agent.get(&format!("{base2}/v1/bench/runs/{id}")).set("Authorization", "Bearer integration-test-key").call().unwrap().into_json().unwrap();
             if !matches!(report["status"].as_str(), Some("running")) {
                 return (id, report);
             }
+            assert!(Instant::now() < deadline, "the run did not finish");
             std::thread::sleep(Duration::from_millis(100));
         }
-        panic!("the run did not finish");
     }).await.unwrap();
     let (id, report) = outcome;
     assert_eq!(report["status"], "done", "{report:#}");
@@ -96,14 +100,13 @@ async fn share_run_completes_and_locks_out_other_clients() {
             assert_eq!(response.status(), 200, "{file}");
         }
         // The lock lifts once the progress ticker has joined, shortly after the stored status turns done.
-        let lifted = (0..50).any(|_| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
             let status: Value = agent.get(&format!("{base3}/v1/bench/status")).set("Authorization", "Bearer integration-test-key").call().unwrap().into_json().unwrap();
-            status["active"].is_null() || {
-                std::thread::sleep(Duration::from_millis(100));
-                false
-            }
-        });
-        assert!(lifted, "the run stayed active");
+            if status["active"].is_null() { break; }
+            assert!(Instant::now() < deadline, "the run stayed active");
+            std::thread::sleep(Duration::from_millis(100));
+        }
         let runs: Value = agent.get(&format!("{base3}/v1/bench/runs")).set("Authorization", "Bearer integration-test-key").call().unwrap().into_json().unwrap();
         assert_eq!(runs["runs"].as_array().unwrap().len(), 1);
     }).await.unwrap();
