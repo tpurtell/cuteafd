@@ -1,6 +1,6 @@
 //! Kimi's CPU-only Option (a) ContextSplit plan. This describes the ordering
-//! and named metadata that a future binding must execute; no GPU work is
-//! enqueued and the launch/allocator refusal remains in place.
+//! and named metadata that a future binding must execute. The private full-page
+//! publication seam remains unwired; the launch/allocator refusal stays in place.
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{MlaKvLayout, KV_BMS_SEAL_ROWS, require_bms_split_resume_sync};
 use cuteafd_loader::families::kimi_k3::bms::KimiBmsOwners;
@@ -38,6 +38,79 @@ impl RankUnit {
     }
 }
 
+/// Actual pinned native parity programs. Preparing this private binding
+/// does not enable BMS; allocation, fused writer/readers, staging marks and
+/// scheduler admission must still be wired and device-qualified end-to-end.
+pub(crate) struct ParityPrograms<'a> {
+    device: crate::shared::memory::device::Device<'a>,
+    format: MlaKvLayout,
+    pub gather: cuteafd_ffi::programs::BoundProgram<'a>,
+    commit: cuteafd_ffi::programs::BoundProgram<'a>,
+    pub seals: crate::shared::bms_kernels::MlaPrograms<'a>,
+}
+
+impl<'a> ParityPrograms<'a> {
+    pub(crate) fn bind(device: crate::shared::memory::device::Device<'a>,
+        programs: &cuteafd_ffi::programs::Programs<'a>,
+        role: &cuteafd_loader::families::kimi_k3::records::KimiBmsCandidateRole,
+        format: MlaKvLayout, sparse: bool) -> Result<Self> {
+        ensure!(std::ptr::eq(device.library, programs.library()), "Kimi BMS native library differs");
+        role.check_linked(programs)?;
+        let owner = cuteafd_core::MlaSealOwner::new(format, true).context("Kimi BMS owner format")?;
+        let family = if sparse { "kimik31" } else { "kimik3" };
+        let gather = format!("{family}_paged_staging_gather{}", format.program_suffix());
+        let commit = format!("{family}_bms_page_commit{}", format.program_suffix());
+        let names = owner.names(family, cuteafd_core::MlaBmsNames::Kv { mixed: false });
+        let seals = crate::shared::bms_kernels::bind_mla(device, programs, &names, owner, 4096)?;
+        device.run(|| Ok(Self {
+            device, format, seals,
+            gather: programs.bound(&gather, &["pool", "table", "staging"])?,
+            commit: programs.bound(&commit, &["staging", "pool", "logical_pages", "physical_pages"])?,
+        }))
+    }
+
+    /// Copy full pages through the native Wave D commit ABI (including
+    /// all header bytes). Caller uploads the exact checked rank-unit list.
+    ///
+    /// # Safety
+    /// The live rank-local stream and buffers must belong to this layer's
+    /// admitted owners. Both i32 metadata arrays contain the immutable
+    /// ordered values from `copies`, with no conflicting accesses until
+    /// completion. The caller must retain every buffer and arrange seals
+    /// and publication before reading either gathered plane; on failure
+    /// no attention may run and queued work is drained before retirement.
+    pub(crate) unsafe fn commit(&self, stream: &crate::shared::memory::device::Stream<'a>,
+        staging: cuteafd_ffi::CuteafdDeviceBuffer, pool: cuteafd_ffi::CuteafdDeviceBuffer,
+        logical_pages: cuteafd_ffi::CuteafdDeviceBuffer, physical_pages: cuteafd_ffi::CuteafdDeviceBuffer,
+        copies: &[PageCopy]) -> Result<()> {
+        if copies.is_empty() { return Ok(()); }
+        let stride = self.format.page_bytes(64, PAGE);
+        ensure!(stream.device.id == self.device.id
+            && std::ptr::eq(stream.device.library, self.device.library), "Kimi BMS commit stream device");
+        for buffer in [staging, pool, logical_pages, physical_pages] {
+            ensure!(buffer.device_id == self.device.id && !buffer.ptr.is_null(), "Kimi BMS commit buffer device");
+        }
+        ensure!(staging.bytes % stride == 0 && pool.bytes % stride == 0 && pool.bytes > 0
+            && copies.len() <= 4096 / PAGE && logical_pages.bytes >= copies.len() * 4
+            && physical_pages.bytes >= copies.len() * 4, "Kimi BMS commit backing extents");
+        let (mut logical, mut physical) = (BTreeSet::new(), BTreeSet::new());
+        for copy in copies {
+            let l = usize::try_from(copy.logical)?;
+            let p = usize::try_from(copy.physical)?;
+            ensure!(l < staging.bytes / stride && p < pool.bytes / stride && logical.insert(l)
+                && physical.insert(p), "Kimi BMS commit page coordinates");
+        }
+        let bank_pages = i64::try_from(pool.bytes / stride)?;
+        self.device.run(|| {
+            // SAFETY: actual pinned native geometry and ABI were checked at
+            // binding; caller retains and orders the listed device operands.
+            unsafe { self.commit.launch(&[staging.ptr, pool.ptr, logical_pages.ptr, physical_pages.ptr],
+                &[cuteafd_ffi::programs::Scalar::I64(bank_pages),
+                    cuteafd_ffi::programs::Scalar::I32(i32::try_from(copies.len())?)], stream.raw) }
+        })
+    }
+}
+
 /// Global ordering, not merely per-rank enqueue order: PublishBefore must
 /// fence both gathered planes against each owner seal before either reader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +128,8 @@ pub(crate) enum UnitAction {
 
 #[derive(Debug)]
 pub(crate) struct ContextUnit {
+    format: MlaKvLayout,
+    pool_pages_per_rank: usize,
     pub ranks: [RankUnit; 2],
 }
 
@@ -133,7 +208,113 @@ impl ContextUnit {
             Ok(RankUnit { staging_slots, commit_before, commit_after, before: before_seals,
                 after: after_seals, zero_open_tail })
         };
-        Ok(Self { ranks: [rank_plan(0)?, rank_plan(1)?] })
+        Ok(Self { format, pool_pages_per_rank: pool_pages / 2, ranks: [rank_plan(0)?, rank_plan(1)?] })
+    }
+
+    /// Derive full byte ranges (records PLUS headers) for every compact
+    /// owner page rewritten by a before seal. Both readers need the same
+    /// logical page; no row-only or half-page replacement is valid.
+    fn publication_spans(&self, banks: [usize; 2], gathered: [usize; 2]) -> Result<Vec<(usize, usize, usize, usize)>> {
+        let stride = self.format.page_bytes(64, PAGE);
+        let pool = self.pool_pages_per_rank.checked_mul(stride).context("Kimi BMS compact pool bytes")?;
+        ensure!(banks == [pool; 2] && gathered[0] == gathered[1]
+            && gathered[0] > 0 && gathered[0] % stride == 0,
+            "Kimi BMS publish backing differs from admitted full pages");
+        let mut seen = BTreeSet::new();
+        let mut spans = Vec::new();
+        for (rank, unit) in self.ranks.iter().enumerate() {
+            ensure!(unit.before.staged.is_empty() && unit.before.launched == unit.commit_before.len(),
+                "Kimi BMS publish requires direct owner seals");
+            for page in &unit.commit_before {
+                let logical = usize::try_from(page.logical)?;
+                let physical = usize::try_from(page.physical)?;
+                ensure!(logical % 2 == rank && seen.insert(logical) && physical < self.pool_pages_per_rank
+                    && logical < gathered[0] / stride, "invalid Kimi BMS publication page");
+                spans.push((rank, physical * stride, logical * stride, stride));
+            }
+        }
+        Ok(spans)
+    }
+
+    /// Private ContextSplit binding seam: after both owners have enqueued
+    /// their compact commits and direct before-seals, publish each entire
+    /// rewritten page to both logical gathered planes, then order both
+    /// reader streams against both publication completions.
+    ///
+    /// # Safety
+    /// The caller must have run the matching plan's commits and seals on
+    /// exactly these streams/banks, with the same layer/metadata generation.
+    /// All buffers/events/streams are real admitted, live, same-library
+    /// owners; no conflicting write/read or event reuse until these readers
+    /// complete. Events are distinct preallocated rank-local events; peer
+    /// access is enabled. On error, the caller must abort attention and
+    /// drain both streams before reusing/dropping any owners.
+    pub(crate) unsafe fn publish_before<'a>(&self,
+        streams: [&crate::shared::memory::device::Stream<'a>; 2],
+        banks: [cuteafd_ffi::CuteafdDeviceBuffer; 2],
+        gathered: [cuteafd_ffi::CuteafdDeviceBuffer; 2],
+        sealed: &mut [crate::shared::memory::device::Event<'a>; 2],
+        published: &mut [crate::shared::memory::device::Event<'a>; 2]) -> Result<()> {
+        let library = streams[0].device.library;
+        ensure!(streams[0].device.id != streams[1].device.id
+            && std::ptr::eq(library, streams[1].device.library), "Kimi BMS publication rank devices");
+        for r in 0..2 {
+            let device = streams[r].device;
+            for event in [&sealed[r], &published[r]] {
+                ensure!(event.device.id == device.id && std::ptr::eq(event.device.library, library),
+                    "Kimi BMS publication event device");
+            }
+            ensure!(banks[r].device_id == device.id && gathered[r].device_id == device.id
+                && !banks[r].ptr.is_null() && !gathered[r].ptr.is_null(),
+                "Kimi BMS publication buffer device");
+            let bank_start = banks[r].ptr as usize;
+            let gather_start = gathered[r].ptr as usize;
+            let bank_end = bank_start.checked_add(banks[r].bytes).context("Kimi BMS bank pointer range")?;
+            let gather_end = gather_start.checked_add(gathered[r].bytes).context("Kimi BMS gathered pointer range")?;
+            ensure!(bank_end <= gather_start || gather_end <= bank_start,
+                "Kimi BMS gathered plane aliases compact pool");
+        }
+        let distinct = sealed.iter().chain(published.iter()).map(|event| event.raw as usize)
+            .collect::<BTreeSet<_>>();
+        ensure!(distinct.len() == 4 && !distinct.contains(&0), "Kimi BMS publication event alias");
+        let spans = self.publication_spans(banks.map(|b| b.bytes), gathered.map(|b| b.bytes))?;
+        if spans.is_empty() { return Ok(()); }
+        for r in 0..2 { sealed[r].record(streams[r])?; }
+        for r in 0..2 {
+            let stream = streams[r];
+            stream.device.run(|| {
+                for event in sealed.iter() {
+                    // SAFETY: caller owns the events and streams; both producer events
+                    // were recorded above, before any consumer waits.
+                    unsafe { library.cuda_stream_wait_event(stream.raw, event.raw)?; }
+                }
+                for &(owner, src, dst, bytes) in &spans {
+                    // SAFETY: publication_spans checked full page extents; the
+                    // caller retains both allocations through reader completion.
+                    let source = cuteafd_ffi::CuteafdDeviceBuffer {
+                        ptr: banks[owner].ptr.wrapping_byte_add(src), bytes, ..banks[owner] };
+                    let target = cuteafd_ffi::CuteafdDeviceBuffer {
+                        ptr: gathered[r].ptr.wrapping_byte_add(dst), bytes, ..gathered[r] };
+                    if owner == r {
+                        unsafe { library.copy_d2d_async(target, source, bytes, stream.raw)?; }
+                    } else {
+                        unsafe { library.copy_peer_async(target, source, bytes, stream.raw)?; }
+                    }
+                }
+                Ok(())
+            })?;
+            published[r].record(stream)?;
+        }
+        // Record both publications above before waiting; no circular waits.
+        for stream in streams {
+            stream.device.run(|| {
+                for event in published.iter() {
+                    unsafe { library.cuda_stream_wait_event(stream.raw, event.raw)?; }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     pub(crate) fn actions(&self) -> Vec<UnitAction> {
@@ -211,6 +392,13 @@ mod tests {
             assert_eq!(p.ranks[0].zero_open_tail, Some((2, format.record_bytes()..64 * format.record_bytes())));
             assert_eq!(p.ranks[1].zero_open_tail, None);
             assert_eq!(p.actions(), [GatherHistory, WriteOpenRows, CommitBefore, SealBefore, PublishBefore, Attend, ZeroOpenTail, CommitAfter]);
+            let stride = format.page_bytes(64, PAGE);
+            let bank_bytes = p.pool_pages_per_rank * stride;
+            assert_eq!(p.publication_spans([bank_bytes; 2], [4 * stride; 2])?,
+                [(0, 10 * stride, 0, stride), (1, 50 * stride, stride, stride)]);
+            assert!(p.publication_spans([bank_bytes; 2], [4 * PAGE * format.record_bytes(); 2]).is_err(),
+                "K1-only gathered bytes cannot hold BMS headers");
+            assert!(p.publication_spans([bank_bytes - stride, bank_bytes], [4 * stride; 2]).is_err());
             assert_eq!(RankUnit::commit_metadata(&p.ranks[1].commit_before), [1i32.to_le_bytes().to_vec(),50i32.to_le_bytes().to_vec()]);
             // Last page of a boundary-aligned call attends open, commits/then
             // seals from owner's staging. No peer staged copy is needed.

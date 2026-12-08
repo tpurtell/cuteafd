@@ -105,6 +105,58 @@ pub fn bms_candidate_programs(record: MlaKvLayout) -> BTreeSet<String> {
     names
 }
 
+/// Strict preflight for a *private*, complete BMS candidate table. This
+/// is not a launch admission and cannot enable BMS in KvFormats. Pin
+/// identity is supplied by the caller's verified native source lock.
+#[derive(Debug)]
+pub struct KimiBmsCandidateRole {
+    specs: BTreeMap<String, cuteafd_ffi::programs::ProgramSpec>,
+    pub arch: u64,
+}
+
+impl KimiBmsCandidateRole {
+    pub fn check(manifest: &serde_json::Value, revision: &str, source_hash: &str) -> Result<Self> {
+        ensure!(manifest["schema"] == 1 && manifest["diagnostic_only"] == true
+            && manifest["sparkinfer_revision"] == revision && manifest["source_tree_sha256"] == source_hash,
+            "Kimi private BMS candidate source identity differs from verified native pin");
+        let arch = manifest["arch"].as_u64().filter(|arch| matches!(arch, 120 | 121))
+            .context("Kimi private BMS candidate architecture")?;
+        let entries = manifest["programs"].as_array().context("Kimi private BMS candidate entries")?;
+        let mut specs = BTreeMap::new();
+        let expected = MlaKvLayout::BMS.iter().map(|&layout| (layout, bms_candidate_programs(layout))).collect::<Vec<_>>();
+        let digest = |key: &str, value: &serde_json::Value| value[key].as_str().is_some_and(|s|
+            s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+        ensure!(entries.len() == expected.iter().map(|(_, names)| names.len()).sum::<usize>(),
+            "Kimi private BMS candidate inventory incomplete");
+        for entry in entries {
+            let spec = crate::placement::inventory::ProgramEntry::from_manifest(entry)?.spec;
+            let layout = expected.iter().find_map(|(layout, names)| names.contains(&spec.name).then_some(*layout))
+                .with_context(|| format!("{} is not an expected Kimi BMS candidate", spec.name))?;
+            ensure!(digest("object_sha256", entry) && entry["entry"].as_str().is_some_and(|s| !s.is_empty()),
+                "{} has no exported object/entry identity", spec.name);
+            cuteafd_ffi::KimiBmsDenseContract::validate_candidate(&spec, layout)
+                .with_context(|| format!("Kimi BMS ABI {}", spec.name))?;
+            ensure!(specs.insert(spec.name.clone(), spec).is_none(), "duplicate Kimi private BMS candidate");
+        }
+        Ok(Self { specs, arch })
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &str> { self.specs.keys().map(String::as_str) }
+
+    /// Check a real linked native program table before its modules are bound.
+    /// The diagnostic manifest alone is not proof that the DSO contains it.
+    pub fn check_linked(&self, programs: &cuteafd_ffi::programs::Programs<'_>) -> Result<()> {
+        for (name, expected) in &self.specs {
+            let actual = programs.spec(name).with_context(|| format!("Kimi BMS native role missing {name}"))?;
+            ensure!(actual.name == expected.name && actual.pointers == expected.pointers
+                && actual.scalar_kinds == expected.scalar_kinds && actual.scratch == expected.scratch
+                && actual.capacity_rows == expected.capacity_rows && actual.geometry == expected.geometry,
+                "Kimi BMS linked native program differs from candidate receipt: {name}");
+        }
+        Ok(())
+    }
+}
+
 fn excluded_bms_candidates() -> BTreeSet<String> {
     MlaKvLayout::BMS.iter().flat_map(|&record| bms_candidate_programs(record)).collect()
 }
@@ -508,6 +560,33 @@ mod tests {
             } else { serde_json::json!({"kv_cache": record.kernel_kv_cache(true)}) };
             serde_json::json!({"name": name, "geometry": geometry})
         }).collect()
+    }
+
+    #[test]
+    #[ignore = "requires freshly exported private Kimi BMS PROGRAMS.json"]
+    fn pinned_kimi_bms_candidate_role_preflight() -> Result<()> {
+        let source = std::env::var("CUTEAFD_KIMI_BMS_CANDIDATE_MANIFEST")?;
+        let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(source)?)?;
+        let revision = std::env::var("CUTEAFD_KIMI_BMS_NATIVE_REVISION")?;
+        let digest = std::env::var("CUTEAFD_KIMI_BMS_SOURCE_HASH")?;
+        let role = KimiBmsCandidateRole::check(&manifest, &revision, &digest)?;
+        assert_eq!(role.names().collect::<BTreeSet<_>>(),
+            excluded_bms_candidates().iter().map(String::as_str).collect());
+        let mut wrong = manifest.clone();
+        wrong["diagnostic_only"] = false.into();
+        assert!(KimiBmsCandidateRole::check(&wrong, &revision, &digest).is_err());
+        let mut wrong = manifest.clone();
+        wrong["programs"].as_array_mut().unwrap().pop();
+        assert!(KimiBmsCandidateRole::check(&wrong, &revision, &digest).is_err());
+        let mut wrong = manifest.clone();
+        let entries = wrong["programs"].as_array_mut().unwrap();
+        entries[1] = entries[0].clone();
+        assert!(KimiBmsCandidateRole::check(&wrong, &revision, &digest).is_err());
+        let mut wrong = manifest.clone();
+        wrong["programs"][0]["scalars"].as_array_mut().unwrap().pop();
+        assert!(KimiBmsCandidateRole::check(&wrong, &revision, &digest).is_err());
+        assert!(KimiBmsCandidateRole::check(&manifest, "wrong", &digest).is_err());
+        Ok(())
     }
 
     #[test]
