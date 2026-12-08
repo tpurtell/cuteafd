@@ -22,16 +22,18 @@ impl Layout {
 
 // Full-card (C1..C16) working set with DFly2 on. Exact-row graphs key the exact
 // verify width (sum of 1 + draft length), so DFly2 makes rows 1..64 live. The
-// earlier census (K8 MC, FP8 KV, hy4-gr-base and hy4-gr-ab-retry, 2026-11-26)
-// had no drafter: decode rows 1..16 only, W1 160/164/158 MiB (short/32K C1 alone
-// 32/40/40), capture batches 34/42/40 MiB (observed margin / 2). With DFly2 it
-// thrashed (#318 cards: evictions == captures at C8, `eager_soft_room`).
-// PROVISIONAL until the DFly2 full-card census: that W1 (about 10 MiB per row)
-// times 4 for rows 1..64, with the same growth.
+// earlier no-drafter census (rows 1..16, W1 160/164/158 MiB) thrashed with DFly2
+// (#318 cards: evictions == captures at C8, `eager_soft_room`).
+// Census at f0570b47c2 (2026-12-08, K8 compact, FP8 KV, DFly2, prewarm and donors
+// as shipped, measurement-only `GPU_GRAPH_RESERVE=4GiB`, `PREFIX_CACHE_ENTRIES=0`,
+// levels C1/2/4/5/8/12/16 x 2 passes, 192 tokens): no evictions, pass 2 capture-
+// and eager-free. W1 is the charged high-water over both passes (966 MiB on
+// 1 RTX + 4 Sparks; 1,436 / 1,446 MiB on 2 RTX + 6 Sparks); growth is half the
+// pass-2 margin (0 / 22 / 24 MiB), at least 2 MiB.
 const CENSUS: &[(Layout, usize, WorkingSet)] = &[
-    (Layout::SingleSpark, 0, WorkingSet { w1: 640 << 20, step_growth: 34 << 20, capture_growth: 34 << 20 }),
-    (Layout::DualContextSpark, 0, WorkingSet { w1: 656 << 20, step_growth: 42 << 20, capture_growth: 42 << 20 }),
-    (Layout::DualContextSpark, 1, WorkingSet { w1: 632 << 20, step_growth: 40 << 20, capture_growth: 40 << 20 }),
+    (Layout::SingleSpark, 0, WorkingSet { w1: 966 << 20, step_growth: 2 << 20, capture_growth: 2 << 20 }),
+    (Layout::DualContextSpark, 0, WorkingSet { w1: 1436 << 20, step_growth: 12 << 20, capture_growth: 12 << 20 }),
+    (Layout::DualContextSpark, 1, WorkingSet { w1: 1446 << 20, step_growth: 12 << 20, capture_growth: 12 << 20 }),
 ];
 
 /// The exact census entry, else the Hy4 × ranks envelope; never 0 with graphs on.
@@ -48,9 +50,9 @@ mod tests {
     #[test]
     fn full_card_census_resolves_soft_and_hard_caps() {
         for (layout, rank, w1, soft, hard) in [
-            (Layout::SingleSpark, 0, 640, 768, 836),
-            (Layout::DualContextSpark, 0, 656, 788, 872),
-            (Layout::DualContextSpark, 1, 632, 760, 840),
+            (Layout::SingleSpark, 0, 966, 1160, 1164),
+            (Layout::DualContextSpark, 0, 1436, 1724, 1748),
+            (Layout::DualContextSpark, 1, 1446, 1736, 1760),
         ] {
             let measured = graph_reserve::census_working_set(rank, Some(layout), CENSUS).unwrap();
             assert_eq!(measured.w1, w1 << 20);
