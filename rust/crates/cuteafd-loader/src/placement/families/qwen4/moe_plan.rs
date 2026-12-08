@@ -810,6 +810,38 @@ impl<'a> QwenMoe<'a> {
         pending_code: Vec<u64>,
         blas_head: BlasHead,
     ) -> Result<Self> {
+        Self::new_inner(model, shape, budgets, expert, core, pending_code, blas_head, false)
+    }
+
+    /// Private golden-only exact eager m128 admission. Public plan/serve still
+    /// call `new`, which refuses m128 until numerical and graph qualification.
+    pub fn new_golden_wide_eager(
+        model: &'a Model,
+        shape: &'a Shape,
+        budgets: Vec<Budget>,
+        expert: &'a ExpertPrograms,
+        core: &'a CorePrograms,
+        pending_code: Vec<u64>,
+        blas_head: BlasHead,
+    ) -> Result<Self> {
+        ensure!(shape.decode_rows == 128 && !shape.graphs && !shape.live_core
+            && shape.kv_format.bms_layout().is_none()
+            && shape.embedding_home == EmbeddingHome::Device(0)
+            && shape.separate_prefill_slot,
+            "Qwen4 MoE wide golden requires exact eager m128, separate phase slots, legacy KV and GPU embedding");
+        Self::new_inner(model, shape, budgets, expert, core, pending_code, blas_head, true)
+    }
+
+    fn new_inner(
+        model: &'a Model,
+        shape: &'a Shape,
+        budgets: Vec<Budget>,
+        expert: &'a ExpertPrograms,
+        core: &'a CorePrograms,
+        pending_code: Vec<u64>,
+        blas_head: BlasHead,
+        golden_wide: bool,
+    ) -> Result<Self> {
         let s = shape;
         let embedding_bytes = model.embedding_bytes(s.embedding_home)?;
         ensure!(!s.live_core || s.embedding_home == EmbeddingHome::Device(0),
@@ -828,7 +860,7 @@ impl<'a> QwenMoe<'a> {
                     .contains(&(u32::try_from(s.prefill_rows).unwrap_or(0)))
                 && (1..=4).contains(&s.prefill_waves)
                 && (s.prefill_waves == 1 || s.sparks > 0)
-                && s.decode_rows == DECODE_ROWS,
+                && (s.decode_rows == DECODE_ROWS || golden_wide && s.decode_rows == 128),
             "unsupported Qwen4 MoE study shape"
         );
         // The Spark service never holds the MTP layer (`service/qwen4_moe.rs::rank_plan`).
@@ -3404,8 +3436,25 @@ pub(crate) mod tests {
                     assert!(selected.names.contains(&format!("qwen4moe_sparse_gqa{}_m128", layout.program_suffix())));
                     Ok(selected.module_bytes())
                 }).collect::<Result<Vec<_>>>()?;
-                let refused = QwenMoe::new(&model, &s, sampled_budgets(&s), &expert, &core, code, BlasHead::TensorLt);
+                let budgets = sampled_budgets(&s);
+                let refused = QwenMoe::new(&model, &s, budgets.clone(), &expert, &core, code.clone(), BlasHead::TensorLt);
                 assert!(matches!(refused, Err(err) if err.to_string().contains("unsupported Qwen4 MoE study shape")));
+                let trial = QwenMoe::new_golden_wide_eager(&model, &s, budgets.clone(), &expert, &core, code.clone(), BlasHead::TensorLt)?;
+                let solved = trial.admit()?;
+                let exec = trial.execution(&solved)?;
+                assert_eq!(exec.graph_reserves.iter().map(|reserve| reserve.bytes).collect::<Vec<_>>(), vec![0; rtx]);
+                let forecast = QwenMoe::new_golden_wide_eager(&model, &s, forecast_budgets(&budgets),
+                    &expert, &core, code.clone(), BlasHead::TensorLt)?.forecast()?;
+                crate::placement::sampled_baseline::testing::assert_charged_once(&forecast, &solved, &samples(&budgets));
+                for denied in [
+                    Shape { graphs: true, ..s.clone() },
+                    Shape { live_core: true, ..s.clone() },
+                    Shape { separate_prefill_slot: false, ..s.clone() },
+                    Shape { decode_rows: 64, ..s.clone() },
+                ] {
+                    assert!(QwenMoe::new_golden_wide_eager(&model, &denied, budgets.clone(), &expert, &core,
+                        code.clone(), BlasHead::TensorLt).is_err());
+                }
                 let (general64, index64) = core.workspace(64, true, true, true, true, false, layout, false)?;
                 let (general128, index128) = core.workspace(128, true, true, true, true, false, layout, false)?;
                 let (prefill, prefill_index) = core.workspace(64, true, true, true, true, false, layout, true)?;
@@ -3427,6 +3476,45 @@ pub(crate) mod tests {
             }
         }
         eprintln!("verified {} exact core twin pairs, ten routed pairs, and all ten local rank/layout shapes (not admitted)", stems.len());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a sealed both-role kit and actual Qwen4 MoE checkpoint"]
+    fn sealed_wide_eager_spark_admission() -> Result<()> {
+        let manifest = PathBuf::from(std::env::var("CUTEAFD_QWEN4_MOE_TEST_MANIFEST")?);
+        let snapshot = PathBuf::from(std::env::var("CUTEAFD_QWEN4_MOE_TEST_SNAPSHOT")?);
+        let (expert, core) = ProgramKit::beside(&manifest).context("sealed both-role kit")?.open(true)?;
+        let model = Model::open(&snapshot)?;
+        for (rtx, sparks, onboard, rows, waves, mtp) in [
+            (1, 2, 0, 64, 1, false), (2, 2, 8, 128, 1, true),
+            (1, 4, 8, 2048, 2, true), (2, 4, 0, 2752, 3, false)
+        ] {
+            let mut s = text(rtx, sparks, Some(onboard), mtp, rows, waves, GqaRowServingLayout::Fp8);
+            s.decode_rows = 128;
+            s.pool_pin = Some(32_768);
+            s.sequences = 32;
+            assert_eq!(s.slots(), vec![("decode", 128), ("prefill", rows)]);
+            let codes = (0..rtx).map(|rank| model.selected_programs(&s, &expert, &core, rank).map(|p| p.module_bytes()))
+                  .collect::<Result<Vec<_>>>()?;
+            let budgets = sampled_budgets(&s);
+            let trial = QwenMoe::new_golden_wide_eager(&model, &s, budgets.clone(), &expert, &core, codes.clone(), BlasHead::TensorLt)?;
+            let solved = trial.admit().with_context(|| format!("{s:?}"))?;
+            let exec = trial.execution(&solved)?;
+            assert_eq!(exec.graph_reserves.iter().map(|reserve| reserve.bytes).collect::<Vec<_>>(), vec![0; rtx]);
+            let forecast = QwenMoe::new_golden_wide_eager(&model, &s, forecast_budgets(&budgets), &expert, &core,
+                codes, BlasHead::TensorLt)?.forecast()?;
+            crate::placement::sampled_baseline::testing::assert_charged_once(&forecast, &solved, &samples(&budgets));
+            for rank in 0..sparks {
+                let loc = spark(rank);
+                let allocations: Vec<_> = solved.facts.allocations.iter().filter(|a| a.location == loc).collect();
+                assert!(allocations.iter().any(|a| a.id.contains(".decode.") && a.id.ends_with("scratch")),
+                    "spark{rank} distinct decode owner missing");
+                assert!(allocations.iter().any(|a| a.id.contains(".prefill.") && a.id.ends_with("scratch")),
+                    "spark{rank} distinct prefill owner missing");
+                eprintln!("wide spark rank {rank}: {allocations:?}");
+            }
+        }
         Ok(())
     }
 
