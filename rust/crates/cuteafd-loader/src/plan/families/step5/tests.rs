@@ -1703,12 +1703,7 @@ fn exl3_two_rtx_onboards_tp2_halves_and_sparks_keep_the_rest() {
     let plan_with = |onboard: Option<OnboardSetting>| input.plan(&PlanOptions {
         placement: ExpertPlacement::from_spark_ranks(6), draft_ownership: Some(spec::DraftOwnership::None),
         layout: Some(layout::LayoutOptions { host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram), rtx_bytes: vec![crate::placement::inventory::PRO_TOTAL_BYTES; 2],
-            workspace_manifest: Some(manifest.clone()), onboard,
-            // The automatic arm tests the growing pool. Fixed-onboard arms
-            // only test expert homes; pin a valid extent rather than rerun the
-            // unbounded sizing search for each ownership assertion.
-            pool_tokens: onboard.map(|_| 262_144), context_tokens: if onboard.is_some() { 262_144 } else { 0 },
-            ..Default::default() }),
+            workspace_manifest: Some(manifest.clone()), onboard, ..Default::default() }),
         ..Default::default() }).unwrap();
     let auto = plan_with(None);
     assert!(auto.solver_placement.is_some(), "{:#?}", auto.hints);
