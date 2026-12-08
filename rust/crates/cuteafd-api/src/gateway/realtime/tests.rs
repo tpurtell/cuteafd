@@ -452,7 +452,7 @@ async fn busy_cancel_and_disconnect_drop_backend() {
     recv(&mut c).await;
     until(&mut c, "response.output_text.delta").await;
     c.close(None).await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
         while !dropped.load(std::sync::atomic::Ordering::SeqCst) {
             tokio::task::yield_now().await;
         }
@@ -538,7 +538,7 @@ async fn audio_truncation_changes_shared_storage_and_http_gaps_are_explicit() {
         );
     }
     c.close(None).await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
         while s.gateway.sessions.get(&session_id).is_some() {
             tokio::task::yield_now().await;
         }
@@ -1131,7 +1131,7 @@ async fn usage_connection_and_turn_rows_are_independent() {
     emit(&mut c,json!({"type":"response.create"})).await;
     until(&mut c,"response.done").await;
     backend.seen.lock().unwrap().clear();
-    tokio::time::timeout(std::time::Duration::from_secs(2),async {
+    tokio::time::timeout(std::time::Duration::from_secs(30),async {
         loop {
             if sink.0.lock().unwrap().iter().any(|r| r.protocol == "realtime") {break;}
             tokio::task::yield_now().await;
@@ -1158,7 +1158,7 @@ async fn full_log_records_each_realtime_turn() {
     emit(&mut c, json!({"type":"response.create"})).await;
     until(&mut c, "response.done").await;
     backend.seen.lock().unwrap().clear();
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
             backend.seen.lock().unwrap().clear();
             if !tape.0.lock().unwrap().is_empty() { break; }

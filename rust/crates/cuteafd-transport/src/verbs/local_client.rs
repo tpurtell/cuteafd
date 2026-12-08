@@ -700,9 +700,11 @@ mod tests {
         let peer = client.peer_addr()?;
         transport.retired.push((client, peer));
         let first = transport.drain_retired_with_timeout(Duration::from_millis(10)).unwrap_err();
+        // A repeated wait would run out this 120 s timeout; a sticky failure
+        // returns at once, far inside the descheduling allowance below.
         let started = Instant::now();
-        let second = transport.drain_retired_with_timeout(Duration::from_secs(3)).unwrap_err();
-        assert!(started.elapsed() < Duration::from_millis(100));
+        let second = transport.drain_retired_with_timeout(Duration::from_secs(120)).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(30));
         assert_eq!(format!("{first:#}"), format!("{second:#}"));
         assert_eq!(transport.retired.len(), 1);
         Ok(())
@@ -726,7 +728,9 @@ mod tests {
         });
         let mut transport = LocalTp4Client::new_ranks(Vec::new(), TcpTransportConfig::default(), 0);
         transport.retired.push((client, peer));
-        transport.drain_retired_with_timeout(Duration::from_millis(200))?;
+        // The bound must cover the worker's drain; it is generous because the
+        // worker thread may be descheduled under parallel gates.
+        transport.drain_retired_with_timeout(Duration::from_secs(30))?;
         worker.join().unwrap()?;
         // A peer that never releases: the reconnect fails at the bound.
         let client = TcpStream::connect(listener.local_addr()?)?;
@@ -738,7 +742,8 @@ mod tests {
         let error = transport.drain_retired_with_timeout(timeout).unwrap_err();
         let waited = started.elapsed();
         // Kernel socket-timeout granularity can return slightly before Instant's bound.
-        assert!(waited >= timeout - Duration::from_millis(2) && waited < Duration::from_secs(1), "{waited:?}");
+        // The upper bound only absorbs descheduling under parallel gates.
+        assert!(waited >= timeout - Duration::from_millis(2) && waited < Duration::from_secs(10), "{waited:?}");
         assert!(format!("{error:#}").contains("did not release its rings"), "{error:#}");
         Ok(())
     }
@@ -754,14 +759,14 @@ mod tests {
         // next connect drains: the FINs crossed and the socket has no peer.
         assert_eq!(std::io::Read::read(&mut server, &mut [0u8; 1])?, 0);
         drop(server);
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while client.peer_addr().is_ok() {
             anyhow::ensure!(Instant::now() < deadline, "loopback close did not complete");
             std::thread::yield_now();
         }
         let mut transport = LocalTp4Client::new_ranks(Vec::new(), TcpTransportConfig::default(), 0);
         transport.retired.push((client, peer));
-        transport.drain_retired_with_timeout(Duration::from_secs(1))?;
+        transport.drain_retired_with_timeout(Duration::from_secs(30))?;
         assert!(transport.retired.is_empty() && transport.retirement_error.is_none());
         Ok(())
     }

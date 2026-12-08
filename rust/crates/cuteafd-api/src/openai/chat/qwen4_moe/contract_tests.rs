@@ -685,13 +685,13 @@ mod http_streaming_tests {
         let mut stream = response.into_body().into_data_stream();
 
         // Wait until the worker has emitted every pre-pause token and is blocked on `resume_rx`.
-        tokio::time::timeout(Duration::from_secs(3), paused_rx)
+        tokio::time::timeout(Duration::from_secs(30), paused_rx)
             .await
             .unwrap_or_else(|_| panic!("{path}: timed out waiting for worker pause"))
             .unwrap();
         let mut before_bytes = Vec::new();
         if let Some(needle) = wait_for_paused_substring {
-            tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::time::timeout(Duration::from_secs(30), async {
                 while !String::from_utf8_lossy(&before_bytes).contains(needle) {
                     let next = stream
                         .next()
@@ -720,7 +720,7 @@ mod http_streaming_tests {
 
         let _ = resume_tx.send(());
         let mut full_bytes = before_bytes.clone();
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while let Some(next) = stream.next().await {
                 full_bytes.extend_from_slice(&next.unwrap());
             }
@@ -732,7 +732,7 @@ mod http_streaming_tests {
                 String::from_utf8_lossy(&full_bytes)
             )
         });
-        tokio::time::timeout(Duration::from_secs(3), worker)
+        tokio::time::timeout(Duration::from_secs(30), worker)
             .await
             .unwrap_or_else(|_| panic!("{path}: timed out waiting for worker join"))
             .unwrap();

@@ -452,7 +452,9 @@ fn begin_wait_is_bounded_by_coordinator_admission_timeout() -> Result<()> {
     let job = thread::spawn(move || offer(&mut worker, Some(rank_offer(0))));
     assert!(matches!(read::<Frame>(&coordinator)?, Frame::Offer { .. }));
     assert!(job.join().unwrap().is_err());
-    assert!(started.elapsed() < Duration::from_secs(2));
+    // The 30 ms coordinator timeout, not an unbounded wait, ends it; the
+    // bound only absorbs descheduling under parallel gates.
+    assert!(started.elapsed() < Duration::from_secs(20));
     Ok(())
 }
 

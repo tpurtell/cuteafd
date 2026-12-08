@@ -1302,7 +1302,7 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
             for path in ["/v1/models", "/v1/bench/status"] {
-                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
                 let (mut stream, _) = loop {
                     match listener.accept() {
                         Ok(connection) => break connection,

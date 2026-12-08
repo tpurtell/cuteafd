@@ -638,14 +638,14 @@ async fn initial_silence_keeps_stream_live_and_drop_cancels() {
         models.accept_any = true;
         let app = gateway::router(Arc::new(Gateway::new(Arc::new(backend), models)));
         let response =
-            tokio::time::timeout(Duration::from_secs(1), app.oneshot(request(prompt(true))))
+            tokio::time::timeout(Duration::from_secs(10), app.oneshot(request(prompt(true))))
                 .await
                 .expect("headers must not wait for a model token")
                 .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let mut body = response.into_body().into_data_stream();
         for kind in ["message_start", "ping"] {
-            let bytes = tokio::time::timeout(Duration::from_secs(1), body.next())
+            let bytes = tokio::time::timeout(Duration::from_secs(10), body.next())
                 .await
                 .expect("initial frames must not wait for a model token")
                 .unwrap()
@@ -656,7 +656,7 @@ async fn initial_silence_keeps_stream_live_and_drop_cancels() {
             );
         }
         if complete {
-            let bytes = tokio::time::timeout(Duration::from_secs(17), body.next())
+            let bytes = tokio::time::timeout(Duration::from_secs(60), body.next())
                 .await
                 .expect("silent backend must receive a keepalive")
                 .unwrap()

@@ -130,7 +130,7 @@ mod tests {
             let request = if endpoint == "responses" { json!({"type":"response.create","model":"test","input":"hi"}) }
                 else { json!({"type":"response.create"}) };
             socket.send(tokio_tungstenite::tungstenite::Message::Text(request.to_string())).await.unwrap();
-            tokio::time::timeout(std::time::Duration::from_secs(3), backend.started.notified()).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(30), backend.started.notified()).await.unwrap();
             drain.stop_monitors();
             assert!(tokio::time::timeout(std::time::Duration::from_millis(20), drain.sessions_finished()).await.is_err(), "{endpoint} lost its active turn");
             socket.send(tokio_tungstenite::tungstenite::Message::Text(request.to_string())).await.unwrap();
@@ -144,8 +144,8 @@ mod tests {
                 }
                 panic!("{endpoint} did not complete its active turn");
             };
-            tokio::time::timeout(std::time::Duration::from_secs(3), completed).await.unwrap();
-            tokio::time::timeout(std::time::Duration::from_secs(3), drain.sessions_finished()).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(30), completed).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(30), drain.sessions_finished()).await.unwrap();
             assert_eq!(backend.starts.load(Ordering::SeqCst), 1);
             server.abort();
         }

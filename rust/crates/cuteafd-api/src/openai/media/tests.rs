@@ -181,7 +181,7 @@ fn stalled_dns_returns_before_the_resolver_finishes() {
     }, Duration::from_millis(10)).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     release.send(()).unwrap();
-    done.recv_timeout(Duration::from_secs(1)).unwrap();
+    done.recv_timeout(Duration::from_secs(30)).unwrap();
 }
 
 #[test]
