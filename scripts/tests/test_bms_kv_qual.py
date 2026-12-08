@@ -6,10 +6,12 @@ import hashlib
 import http.server
 import importlib.util
 import json
+import os
 from pathlib import Path
 import socketserver
 import subprocess
 import sys
+import signal
 import threading
 from typing import Any
 
@@ -19,12 +21,21 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/qualify/bms_kv_qual.py"
 
 
-def load_module():
+def load_module(*, launch_report: tuple[int, int] | None = (64, 1)):
+    """Loads the harness. Stage tests mock `run.sh`, so `read_launch_report` answers with
+    `launch_report` (admitted concurrency, pool tokens); None keeps the real dry-run reader."""
     spec = importlib.util.spec_from_file_location("bms_kv_qual", SCRIPT)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
+    if launch_report is not None:
+        concurrency, pool_tokens = launch_report
+
+        def fake_launch_report(arm, *, run_subprocess=None):
+            return mod.LaunchReport(concurrency=concurrency, pool_tokens=pool_tokens)
+
+        mod.read_launch_report = fake_launch_report
     return mod
 
 
@@ -935,6 +946,9 @@ class MockServeState:
         self.thermal_paths: list[str] = []
         self.early_host_restore_only = False
         self.force_prompt_tokens: int | None = None
+        # G9 fillers before the device first spills to the host tier.
+        self.evict_after_fillers = 0
+        self.fillers_seen = 0
         self.sse_mode = "normal"  # "normal" | "truncate_no_done" | "missing_usage" | "no_finish_reason"
         self.host_stores = 0
         self.host_restores = 0
@@ -1069,6 +1083,8 @@ def start_mock_server(state: MockServeState) -> tuple[socketserver.ThreadingTCPS
                 forced_pt = state.force_prompt_tokens
                 sse_mode = state.sse_mode
                 if "g9-bms-filler" in prompt_blob:
+                    state.fillers_seen += 1
+                if "g9-bms-filler" in prompt_blob and state.fillers_seen > state.evict_after_fillers:
                     state.host_stores += 1
                     if early_only and state.host_restores == 0:
                         # Simulate an earlier restore during fillers before stats_post_evict.
@@ -1139,7 +1155,8 @@ def start_mock_server(state: MockServeState) -> tuple[socketserver.ThreadingTCPS
 
 def test_end_to_end_mocked_four_stage_run_with_sealed_artifacts_and_zero_api_key_leak(tmp_path: Path):
     """Full 4-stage mocked run (G8-G11) verifies verdicts, REPORT.md, SHA256SUMS, and zero API-key leak."""
-    mod = load_module()
+    # The server admits 12 concurrent requests and a 300-token pool (fillers are 128 tokens each).
+    mod = load_module(launch_report=(12, 300))
     secret_key = "SUPER_SECRET_BMS_API_KEY_DO_NOT_LEAK_9911"
     key_file = tmp_path / "api.key"
     key_file.write_text(secret_key + "\n", encoding="utf-8")
@@ -1189,7 +1206,7 @@ def test_end_to_end_mocked_four_stage_run_with_sealed_artifacts_and_zero_api_key
                 return subprocess.CompletedProcess(cmd_list, 0, "started\n", "")
             if cmd_list[0].endswith("stop.sh"):
                 return subprocess.CompletedProcess(cmd_list, 0, "stopped\n", "")
-            if cmd_list[0] == "cuteafd" and cmd_list[1:3] == ["fidelity", "run"]:
+            if cmd_list[0] == "cuteafd" and cmd_list[1:4] == ["bench", "fidelity", "run"]:
                 # Ensure raw API key secret NEVER appears in subprocess argv!
                 assert secret_key not in joined
                 assert "--api-key-file" in cmd_list
@@ -1225,6 +1242,8 @@ def test_end_to_end_mocked_four_stage_run_with_sealed_artifacts_and_zero_api_key
                 str(cfg),
                 "--wip",
                 "agy-bms-e2e",
+                "--cuteafd-bin",
+                "cuteafd",
                 "--host-role",
                 "formal-sm120",
                 "--stages",
@@ -1261,7 +1280,18 @@ def test_end_to_end_mocked_four_stage_run_with_sealed_artifacts_and_zero_api_key
         assert results["stages"]["g8-invariance"]["spec_decode_parity"] == "PASS"
         assert results["stages"]["g8-invariance"]["spec_vs_decode_tested"] is True
         assert results["stages"]["g8-invariance"]["spec_vs_decode_ok"] is True
+        # 1,4,16,64 requested: widths stop below the admitted 12, which is always the top width.
+        assert results["stages"]["g8-invariance"]["admitted_widths"] == {
+            "i4m": {"admitted_concurrency": 12, "batch_widths": [1, 4, 12]}
+        }
+        assert {c["width"] for c in results["stages"]["g8-invariance"]["width_checks"]} == {4, 12}
         assert results["stages"]["g9-prefix-host"]["verdict"] == "PASS"
+        g9_hc = results["stages"]["g9-prefix-host"]["arms"]["g9-i4m-hostcache"]
+        # The mock evicts from the first filler, so the two requested fillers suffice.
+        assert g9_hc["eviction"] == {
+            "admitted_pool_tokens": 300, "target_tokens": 375, "filler_tokens": 256, "fillers": 2, "evicted": True
+        }
+        assert g9_hc["host_tier"] == {"exercised": True, "reason": None}
         assert results["stages"]["g10-fidelity-memory"]["verdict"] == "PASS"
         g10_bounds = results["stages"]["g10-fidelity-memory"]["golden_boundaries"]
         assert len(g10_bounds) == 4
@@ -2173,7 +2203,7 @@ def test_i6_g10_golden_requires_distinct_n1_vs_batch_and_exact_prompt_tokens(tmp
                 with state.lock:
                     state.active_is_bms = "GQA_KV_CACHE=i4m" in joined
                 return subprocess.CompletedProcess(cmd_list, 0, "started\n", "")
-            if cmd_list[0] == "cuteafd" and cmd_list[1:3] == ["fidelity", "run"]:
+            if cmd_list[0] == "cuteafd" and cmd_list[1:4] == ["bench", "fidelity", "run"]:
                 out_path = Path(cmd_list[cmd_list.index("--out") + 1])
                 is_cand = "bms" in cmd_list[cmd_list.index("--arm") + 1]
                 fid = make_fidelity_verdict_payload(
@@ -2196,6 +2226,8 @@ def test_i6_g10_golden_requires_distinct_n1_vs_batch_and_exact_prompt_tokens(tmp
                 str(cfg),
                 "--wip",
                 "agy-g10-i6",
+                "--cuteafd-bin",
+                "cuteafd",
                 "--stages",
                 "g10-fidelity-memory",
                 "--golden-prompt-lens",
@@ -2663,6 +2695,7 @@ def test_r2_lease_command_preserves_every_non_dry_run_parser_option(tmp_path: Pa
         "golden_command": ["--golden-command", "echo {prompt_len} {bms_format}"],
         "fidelity_tier": ["--fidelity-tier", "full"],
         "cuteafd_bin": ["--cuteafd-bin", "/usr/local/bin/cuteafd-custom"],
+        "g9_filler_chars": ["--g9-filler-chars", "4096"],
         "fidelity_json": ["--fidelity-json", f"i4m={fid_i4m}", "--fidelity-json", f"i8:i4m={fid_i8i4m}"],
         "fidelity_baseline_json": ["--fidelity-baseline-json", str(fid_base)],
         "fidelity_candidate_json": [
@@ -2823,3 +2856,162 @@ def test_instance_defaults_to_wip_instance_and_refuses_shared_default(tmp_path: 
         mod.extract_topology(neither, mod.parse_config_file(neither))
     topo = mod.extract_topology(neither, mod.parse_config_file(neither), instance_override="cli-inst")
     assert topo.instance == "cli-inst"
+
+
+LAUNCH_REPORT_TEXT = """verified SparkInfer revision=0123
+Resolved prefill: PREFILL_ROWS=4096 PREFILL_WAVES=1
+{
+  "family": "hy4_flash",
+  "admission": {"pool_tokens": 0},
+  "estimated_placement": {"pool_tokens": 7, "attention_placement": "heads"},
+  "report": {
+    "memory_layout": {"pool_tokens": 1114112},
+    "cache_requirements": {"checkpoint_max_context_tokens": 1048576, "concurrency": 16, "state_slots": 16}
+  }
+}
+"""
+
+
+def test_launch_report_reads_admitted_concurrency_and_pool():
+    mod = load_module(launch_report=None)
+    assert mod.parse_launch_report(LAUNCH_REPORT_TEXT) == mod.LaunchReport(concurrency=16, pool_tokens=1114112)
+    with pytest.raises(ValueError, match="no admitted concurrency"):
+        mod.parse_launch_report(LAUNCH_REPORT_TEXT.replace('"concurrency": 16, ', ""))
+    with pytest.raises(ValueError, match="no admitted pool"):
+        mod.parse_launch_report(LAUNCH_REPORT_TEXT.replace('"pool_tokens": 1114112', '"pool_tokens": 0'))
+    with pytest.raises(ValueError, match="no plan JSON"):
+        mod.parse_launch_report("Resolved prefill only\n")
+
+
+def test_read_launch_report_dry_runs_the_arms_own_launch():
+    mod = load_module(launch_report=None)
+    arm = mod.ArmSpec(
+        stage="g8-invariance", pair_index=0, arm_id="g8-i4m-decode", role="decode_ref", label="x",
+        kv_key="MLA_KV_CACHE", kv_format="i4m", is_bms=True, speculator="off", decode_rows=64,
+        host_cache_bytes=None, nonce_seed="s", config_path="/c.config",
+        launch_command=["/r/run.sh", "--config", "/c.config", "--wip", "slot", "--restart", "--set", "MLA_KV_CACHE=i4m"],
+        stop_command=["/r/stop.sh"], launch_env={"CUTEAFD_BENCH_NONCE_SEED": "s"},
+    )
+    seen = []
+
+    def fake_run(cmd, **kwargs):
+        seen.append((list(cmd), kwargs["env"]))
+        return subprocess.CompletedProcess(cmd, 0, LAUNCH_REPORT_TEXT, "")
+
+    assert mod.read_launch_report(arm, run_subprocess=fake_run).concurrency == 16
+    cmd, env = seen[0]
+    assert cmd == ["/r/run.sh", "--config", "/c.config", "--wip", "slot", "--set", "MLA_KV_CACHE=i4m", "--dry-run"]
+    assert env["CUTEAFD_BENCH_NONCE_SEED"] == "s"
+    with pytest.raises(RuntimeError, match="launch report failed"):
+        mod.read_launch_report(arm, run_subprocess=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, "", "refused"))
+
+
+def test_g8_widths_stop_at_the_admitted_concurrency():
+    mod = load_module(launch_report=None)
+    assert mod.cap_batch_widths([1, 4, 16, 64], 16) == [1, 4, 16]
+    assert mod.cap_batch_widths([1, 4, 16, 64], 12) == [1, 4, 12]
+    assert mod.cap_batch_widths([1, 4, 16, 64], 64) == [1, 4, 16, 64]
+    assert mod.cap_batch_widths([1, 4], 1) == [1]
+    with pytest.raises(ValueError):
+        mod.cap_batch_widths([1], 0)
+
+
+def test_g9_fails_by_name_when_the_host_tier_was_not_exercised():
+    mod = load_module(launch_report=None)
+    exercised = {"device_evictions": 3, "stores_completed": 3, "restores": 1, "host_hits": 1}
+    assert mod.host_tier_exercise(exercised, eviction_target=100, filler_tokens=120) == {"exercised": True, "reason": None}
+    idle = mod.host_tier_exercise({**exercised, "device_evictions": 0, "restores": 0}, eviction_target=100, filler_tokens=120)
+    assert idle["exercised"] is False
+    assert idle["reason"].startswith("host tier not exercised: ")
+    assert "no device eviction (device_evictions=0)" in idle["reason"] and "no host restore (restores=0)" in idle["reason"]
+    assert "(fillers sent 120 prompt tokens; eviction bound 100)" in idle["reason"]
+
+
+def test_g10_fidelity_runs_bench_fidelity_from_path_or_the_sealed_slot(tmp_path: Path, monkeypatch):
+    mod = load_module(launch_report=None)
+    cfg = tmp_path / "c.config"
+    cfg.write_text("WIP_INSTANCE=cb1\n", encoding="utf-8")
+
+    class Plan:
+        cuteafd_bin = None
+        effective_config_path = str(cfg)
+        wip_slot = "slot-a"
+
+        class topology:
+            config_path = str(cfg)
+
+    monkeypatch.setenv("CUTEAFD_BUILD_ROOT", str(tmp_path / "builds"))
+    assert mod.resolve_cuteafd_bin(Plan, which=lambda name: "/usr/bin/cuteafd") == "/usr/bin/cuteafd"
+    with pytest.raises(FileNotFoundError, match="--cuteafd-bin"):
+        mod.resolve_cuteafd_bin(Plan, which=lambda name: None)
+    sealed = tmp_path / "builds/wip-cb1/slots/slot-a/coordinator/workspace/.cuteafd-wip/cuteafd"
+    sealed.parent.mkdir(parents=True)
+    sealed.write_text("", encoding="utf-8")
+    assert mod.resolve_cuteafd_bin(Plan, which=lambda name: None) == str(sealed)
+    Plan.cuteafd_bin = "/opt/cuteafd"
+    assert mod.resolve_cuteafd_bin(Plan, which=lambda name: None) == "/opt/cuteafd"
+
+
+def test_teardown_finishes_every_stop_before_a_signal_lands():
+    """A job stop signals the whole unit; a SIGTERM arriving mid-teardown must not drop the
+    stop command already taken off the list (2026-12-08: an orphaned server held gpu1)."""
+    mod = load_module(launch_report=None)
+    ran = []
+
+    def fake_run(cmd, **kwargs):
+        ran.append(cmd[0])
+        if len(ran) == 1:
+            os.kill(os.getpid(), signal.SIGTERM)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    def on_signal(signum, frame):
+        raise KeyboardInterrupt(f"received signal {signum}")
+
+    tracker = mod.TeardownTracker(run_subprocess=fake_run)
+    tracker.register_stop("stop:a", ["stop-a"])
+    tracker.register_stop("stop:b", ["stop-b"])
+    previous = signal.signal(signal.SIGTERM, on_signal)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            tracker.teardown_all()
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    assert ran == ["stop-b", "stop-a"]
+    assert [event["label"] for event in tracker.events] == ["stop:b", "stop:a"]
+
+
+@pytest.mark.parametrize("evict_after, fillers, verdict", [(2, 3, "PASS"), (99, 3, "FAIL")])
+def test_g9_fillers_run_until_eviction_bounded_by_the_admitted_pool(tmp_path: Path, evict_after, fillers, verdict):
+    """Fillers continue past --g9-eviction-fillers until the device spills to the host tier; a
+    server that never spills stops at 1.25x the admitted pool and fails G9 by name."""
+    mod = load_module(launch_report=(16, 300))
+    state = MockServeState(api_key="")
+    state.evict_after_fillers = evict_after
+    srv, port = start_mock_server(state)
+    try:
+        cfg = write_sample_config(tmp_path, model_id="org/Muse-Spark-Test", port=port, spark_count=1, rtx_gpus=1)
+
+        def fake_run(cmd, **kwargs):
+            cmd_list = [str(x) for x in cmd]
+            if cmd_list[0].endswith("run.sh"):
+                with state.lock:
+                    state.active_is_bms = True
+            return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+        args = mod.build_parser().parse_args([
+            "--family", "muse_spark", "--config", str(cfg), "--wip", "g9-fill", "--stages", "g9-prefix-host",
+            "--g9-prefix-chars", "512", "--g9-filler-chars", "512", "--g9-eviction-fillers", "1",
+            "--g9-skip-chunk1-ref", "--max-tokens", "8", "--nonce-seed", "g9-fill", "--output-dir", str(tmp_path / "out"),
+        ])
+        plan = mod.build_bms_qual_plan(args, session_id="g9-fill", env={}, repo_root=ROOT)
+        g9 = mod.run_qualification(plan, repo_root=ROOT, run_subprocess=fake_run)["stages"]["g9-prefix-host"]
+        arm = g9["arms"]["g9-i4m-hostcache"]
+        assert arm["eviction"]["fillers"] == fillers
+        assert g9["verdict"] == verdict
+        comparison = g9["comparisons"][0]
+        assert comparison["host_tier_exercised"] is (verdict == "PASS")
+        if verdict == "FAIL":
+            assert comparison["host_tier_reason"].startswith("host tier not exercised: no device eviction")
+    finally:
+        srv.shutdown()
+        srv.server_close()

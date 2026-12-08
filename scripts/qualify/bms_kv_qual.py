@@ -46,6 +46,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import shlex
 import signal
 import statistics
@@ -719,11 +720,12 @@ class BmsQualPlan:
     g8_prompt_count: int = 3
     g9_prefix_chars: int = 12000
     g9_eviction_fillers: int = 4
+    g9_filler_chars: int = 65536
     g9_pool_tokens: int | None = None
     g9_prefix_entries: int | None = None
     g9_use_chunk1_ref: bool = True
     g11_prompt_count: int = 4
-    cuteafd_bin: str = "cuteafd"
+    cuteafd_bin: str | None = None
     fidelity_baseline_json: str | None = None
     fidelity_candidate_json_map: dict[str, str] = field(default_factory=dict)
     strict_like_for_like: bool = False
@@ -1776,6 +1778,8 @@ def build_bms_qual_plan(
         raise ValueError(f"--g9-prefix-chars must be >= 256, got {args.g9_prefix_chars}")
     if args.g9_eviction_fillers < 1:
         raise ValueError(f"--g9-eviction-fillers must be >= 1, got {args.g9_eviction_fillers}")
+    if args.g9_filler_chars < 256:
+        raise ValueError(f"--g9-filler-chars must be >= 256, got {args.g9_filler_chars}")
     if args.g11_prompts < 1:
         raise ValueError(f"--g11-prompts must be >= 1, got {args.g11_prompts}")
     if golden_batch_n < 2 or golden_batch_n > KV_BMS_SEAL_ROWS:
@@ -2339,6 +2343,7 @@ def build_bms_qual_plan(
         g8_prompt_count=args.g8_prompts,
         g9_prefix_chars=args.g9_prefix_chars,
         g9_eviction_fillers=args.g9_eviction_fillers,
+        g9_filler_chars=args.g9_filler_chars,
         g9_pool_tokens=args.g9_pool_tokens,
         g9_prefix_entries=args.g9_prefix_entries,
         g9_use_chunk1_ref=use_chunk1_ref,
@@ -2380,6 +2385,30 @@ def build_greedy_prompts(pair_seed: str, stage: str, count: int) -> list[dict[st
     return prompts
 
 
+def build_g9_filler(pair_seed: str, idx: int, chars: int) -> dict[str, Any]:
+    """Builds G9 eviction filler `idx`: a deterministic, unshared `chars`-character prompt."""
+    fnonce = hashlib.sha256(f"{pair_seed}:g9:filler:{idx}".encode("utf-8")).hexdigest()[:16]
+    fblocks = [f"[g9-bms-filler-{idx}:{fnonce}] Cold eviction stream #{idx}.\n"]
+    fsec = 1000 * (idx + 1)
+    while sum(len(b) for b in fblocks) < chars:
+        fblocks.append(
+            f"Block {fsec} ({fnonce}): unshared token sequence {fsec} for BMS page pool "
+            f"eviction and host offload pressure round {idx}."
+        )
+        fsec += 1
+    fsystem = "\n\n".join(fblocks)[:chars]
+    fmessages = [
+        {"role": "system", "content": fsystem},
+        {"role": "user", "content": f"Acknowledge cold BMS filler #{idx} ({fnonce}) in one sentence."},
+    ]
+    return {
+        "id": f"filler_{idx}",
+        "nonce": fnonce,
+        "messages": fmessages,
+        "prompt_sha256": hashlib.sha256(json.dumps(fmessages, sort_keys=True).encode("utf-8")).hexdigest(),
+    }
+
+
 def build_g9_workload(pair_seed: str, prefix_chars: int, eviction_fillers: int) -> dict[str, Any]:
     """Builds a deterministic long target prefix + distinct eviction filler prompts for G9."""
     target_nonce = hashlib.sha256(f"{pair_seed}:g9:target".encode("utf-8")).hexdigest()[:16]
@@ -2401,32 +2430,7 @@ def build_g9_workload(pair_seed: str, prefix_chars: int, eviction_fillers: int) 
     ]
     target_hash = hashlib.sha256(json.dumps(target_messages, sort_keys=True).encode("utf-8")).hexdigest()
 
-    fillers: list[dict[str, Any]] = []
-    for idx in range(eviction_fillers):
-        fnonce = hashlib.sha256(f"{pair_seed}:g9:filler:{idx}".encode("utf-8")).hexdigest()[:16]
-        fblocks = [f"[g9-bms-filler-{idx}:{fnonce}] Cold eviction stream #{idx}.\n"]
-        fsec = 1000 * (idx + 1)
-        while sum(len(b) for b in fblocks) < prefix_chars:
-            fblocks.append(
-                f"Block {fsec} ({fnonce}): unshared token sequence {fsec} for BMS page pool "
-                f"eviction and host offload pressure round {idx}."
-            )
-            fsec += 1
-        fsystem = "\n\n".join(fblocks)[:prefix_chars]
-        fmessages = [
-            {"role": "system", "content": fsystem},
-            {"role": "user", "content": f"Acknowledge cold BMS filler #{idx} ({fnonce}) in one sentence."},
-        ]
-        fillers.append(
-            {
-                "id": f"filler_{idx}",
-                "nonce": fnonce,
-                "messages": fmessages,
-                "prompt_sha256": hashlib.sha256(
-                    json.dumps(fmessages, sort_keys=True).encode("utf-8")
-                ).hexdigest(),
-            }
-        )
+    fillers = [build_g9_filler(pair_seed, idx, prefix_chars) for idx in range(eviction_fillers)]
     return {
         "target": {
             "id": "target_prefix",
@@ -3447,6 +3451,24 @@ def evaluate_thermal_window(
     }
 
 
+def host_tier_exercise(hc_metrics: Mapping[str, Any], *, eviction_target: int, filler_tokens: int) -> dict[str, Any]:
+    """Whether G9 really drove the target prefix through the host tier: a device eviction, a host
+    spill and a host restore. Anything less fails G9 by name, with how far the fillers went."""
+    missing: list[str] = []
+    for key, label in (("device_evictions", "device eviction"), ("stores_completed", "host spill"), ("restores", "host restore"), ("host_hits", "host hit")):
+        value = hc_metrics.get(key)
+        if not isinstance(value, int) or value <= 0:
+            missing.append(f"no {label} ({key}={value!r})")
+    if missing:
+        reason = (
+            "host tier not exercised: " + "; ".join(missing)
+            + f" (fillers sent {filler_tokens} prompt tokens; eviction bound {eviction_target})"
+        )
+    else:
+        reason = None
+    return {"exercised": not missing, "reason": reason}
+
+
 def compute_hostcache_metrics(
     before_stats: Mapping[str, Any],
     after_stats: Mapping[str, Any],
@@ -4121,7 +4143,20 @@ class TeardownTracker:
             self._stop_commands.append((label, list(command)))
 
     def teardown_all(self, *, timeout_s: float = 120.0) -> list[dict[str, Any]]:
-        """Executes every registered stop/cleanup command in LIFO order, never aborting on a single failure."""
+        """Executes every registered stop/cleanup command in LIFO order, never aborting on a single failure.
+
+        SIGTERM and SIGINT stay blocked meanwhile: a second signal (a job stop sends one to the
+        whole unit) must not abandon a stop command already taken off the list, which would
+        leave its server running. They are delivered once teardown returns."""
+        blockable = hasattr(signal, "pthread_sigmask")
+        previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT}) if blockable else None
+        try:
+            return self._teardown_all(timeout_s=timeout_s)
+        finally:
+            if previous is not None:
+                signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+    def _teardown_all(self, *, timeout_s: float) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
         while self._stop_commands:
             label, cmd = self._stop_commands.pop()
@@ -4191,6 +4226,78 @@ def query_gpu_inventory(
             }
         )
     return gpus
+
+
+# The launcher's dry-run report for an arm's exact launch: what the server will admit.
+LAUNCH_REPORT_TIMEOUT_S = 600.0
+# G9 fillers stop at the first device eviction into the host tier, and never go past prompt
+# tokens of this factor times the admitted pool (by then the pool alone must have evicted).
+G9_EVICTION_POOL_FACTOR = 1.25
+# Upper bound on G9 fillers, so a server that never reports prompt tokens cannot loop forever.
+G9_MAX_EVICTION_FILLERS = 4096
+
+
+@dataclass(frozen=True)
+class LaunchReport:
+    """What an arm's launch admits, from `run.sh --dry-run` (the plan `run.sh --restart` executes)."""
+
+    concurrency: int
+    pool_tokens: int
+
+
+def parse_launch_report(text: str) -> LaunchReport:
+    """Reads the admitted concurrency (`report.cache_requirements.concurrency`) and KV pool
+    (`report.memory_layout.pool_tokens`) from the launcher's dry-run plan JSON."""
+    match = re.search(r"(?m)^\{$", text)
+    if match is None:
+        raise ValueError("launch report has no plan JSON object")
+    payload, _ = json.JSONDecoder().raw_decode(text[match.start():])
+    report = payload.get("report") if isinstance(payload, Mapping) else None
+    requirements = report.get("cache_requirements") if isinstance(report, Mapping) else None
+    concurrency = requirements.get("concurrency") if isinstance(requirements, Mapping) else None
+    layout = report.get("memory_layout") if isinstance(report, Mapping) else None
+    pool_tokens = layout.get("pool_tokens") if isinstance(layout, Mapping) else None
+    if not _is_nonneg_int(concurrency) or int(concurrency) < 1:
+        raise ValueError(f"launch report has no admitted concurrency (report.cache_requirements.concurrency={concurrency!r})")
+    if not _is_nonneg_int(pool_tokens) or int(pool_tokens) < 1:
+        raise ValueError(f"launch report has no admitted pool (report.memory_layout.pool_tokens={pool_tokens!r})")
+    return LaunchReport(concurrency=int(concurrency), pool_tokens=int(pool_tokens))
+
+
+def read_launch_report(
+    arm: ArmSpec,
+    *,
+    run_subprocess: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> LaunchReport:
+    """Runs the arm's own launch command as `--dry-run` and parses what it admits."""
+    cmd = [part for part in arm.launch_command if part != "--restart"] + ["--dry-run"]
+    try:
+        proc = run_subprocess(
+            cmd,
+            env={**os.environ, **arm.launch_env},
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=LAUNCH_REPORT_TIMEOUT_S,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"arm {arm.arm_id} launch report timed out after {exc.timeout}s") from exc
+    if proc.returncode != 0:
+        tail = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()[-600:]
+        raise RuntimeError(f"arm {arm.arm_id} launch report failed (rc={proc.returncode}): {tail}")
+    try:
+        return parse_launch_report(proc.stdout or "")
+    except ValueError as exc:
+        raise RuntimeError(f"arm {arm.arm_id}: {exc}") from exc
+
+
+def cap_batch_widths(widths: Sequence[int], admitted: int) -> list[int]:
+    """The G8 widths a server admitting `admitted` concurrent requests serves without 429: the
+    requested widths below it, plus `admitted` itself as the top width."""
+    if admitted < 1:
+        raise ValueError(f"admitted concurrency must be >= 1, got {admitted}")
+    return sorted({w for w in widths if w < admitted} | {1, admitted})
 
 
 def _launch_arm(
@@ -4354,6 +4461,11 @@ def run_g8_invariance_stage(
         # 1. Execute decode reference + batch widths and optional spec arm per BMS format.
         for arm in plan.g8_arms:
             try:
+                admitted: int | None = None
+                widths = list(plan.batch_widths)
+                if arm.role == "decode_ref":
+                    admitted = read_launch_report(arm, run_subprocess=run_subprocess).concurrency
+                    widths = cap_batch_widths(plan.batch_widths, admitted)
                 ready_s = _launch_arm(
                     arm,
                     tracker,
@@ -4368,7 +4480,7 @@ def run_g8_invariance_stage(
                 )
                 if arm.role == "decode_ref":
                     by_width: dict[str, list[dict[str, Any]]] = {}
-                    for width in plan.batch_widths:
+                    for width in widths:
                         by_width[str(width)] = _run_concurrent_width(
                             client,
                             served_model,
@@ -4377,7 +4489,7 @@ def run_g8_invariance_stage(
                             max_tokens=plan.max_tokens,
                         )
                     ref_records = by_width["1"]
-                    for width in plan.batch_widths:
+                    for width in widths:
                         if width == 1:
                             continue
                         w_records = by_width[str(width)]
@@ -4399,6 +4511,8 @@ def run_g8_invariance_stage(
                         "served_model": served_model,
                         "ready_s": ready_s,
                         "memory_before": mem_before,
+                        "admitted_concurrency": admitted,
+                        "batch_widths": widths,
                         "by_width": by_width,
                     }
                 else:
@@ -4540,6 +4654,11 @@ def run_g8_invariance_stage(
         "stage": "g8-invariance",
         "verdict": verdict,
         "batch_widths": list(plan.batch_widths),
+        "admitted_widths": {
+            rec["arm"]["kv_format"]: {"admitted_concurrency": rec["admitted_concurrency"], "batch_widths": rec["batch_widths"]}
+            for rec in arm_receipts.values()
+            if rec.get("admitted_concurrency") is not None
+        },
         "widths_ok": widths_ok,
         "spec_decode_parity": spec_parity["spec_decode_parity"],
         "spec_vs_decode_ok": spec_parity["spec_vs_decode_ok"],
@@ -4573,6 +4692,9 @@ def run_g9_prefix_host_stage(
     try:
         for arm in plan.g9_arms:
             try:
+                pool_tokens: int | None = None
+                if arm.role != "chunk1_ref":
+                    pool_tokens = read_launch_report(arm, run_subprocess=run_subprocess).pool_tokens
                 ready_s = _launch_arm(
                     arm,
                     tracker,
@@ -4640,22 +4762,44 @@ def run_g9_prefix_host_stage(
                     "prompt_sha256": target["prompt_sha256"],
                     **device_repeat_reply,
                 }
-                # Step C: Send distinct cold fillers to force device KV eviction into host tier.
+                # Step C: Send distinct cold fillers until the device evicts into the host tier
+                # (the target is the least recently used entry, so it spills first, and stopping
+                # there keeps it resident on the host), bounded by prompts past the admitted pool.
+                assert pool_tokens is not None
+                eviction_target = math.ceil(G9_EVICTION_POOL_FACTOR * pool_tokens)
+                base_hc = stats_before.get("host_cache") if isinstance(stats_before.get("host_cache"), Mapping) else {}
                 filler_records: list[dict[str, Any]] = []
-                for filler in workload["fillers"]:
+                filler_tokens = 0
+                evicted = False
+                while len(filler_records) < plan.g9_eviction_fillers or (not evicted and filler_tokens < eviction_target):
+                    if len(filler_records) >= G9_MAX_EVICTION_FILLERS:
+                        break
+                    filler = build_g9_filler(g9_seed, len(filler_records), plan.g9_filler_chars)
                     freply = client.chat_completion_greedy(
                         model=served_model,
                         messages=filler["messages"],
                         max_tokens=min(24, plan.max_tokens),
                     )
+                    prompt_tokens_f = int(freply.get("prompt_tokens") or 0)
+                    if prompt_tokens_f <= 0:
+                        raise RuntimeError(f"G9 filler {filler['id']} reported no prompt_tokens; cannot size eviction")
+                    filler_tokens += prompt_tokens_f
                     filler_records.append(
                         {
                             "id": filler["id"],
                             "nonce": filler["nonce"],
                             "prompt_sha256": filler["prompt_sha256"],
-                            **freply,
+                            "prompt_tokens": prompt_tokens_f,
+                            "prompt_cache_hit_tokens": freply.get("prompt_cache_hit_tokens"),
+                            "finish_reason": freply.get("finish_reason"),
                         }
                     )
+                    hc_now = client.get_stats().get("host_cache")
+                    if isinstance(hc_now, Mapping):
+                        evicted = all(
+                            int(hc_now.get(key) or 0) > int(base_hc.get(key) or 0)
+                            for key in ("device_evictions", "stores_completed")
+                        )
                 stats_post_evict = client.get_stats()
                 # Step D: Re-submit exact target prefix to trigger host-tier restore.
                 restore_reply = client.chat_completion_greedy(
@@ -4691,10 +4835,19 @@ def run_g9_prefix_host_stage(
                     mem_before, mem_after, tolerance_bytes=plan.memory_leak_tolerance_bytes
                 )
 
+                host_tier = host_tier_exercise(hc_metrics, eviction_target=eviction_target, filler_tokens=filler_tokens)
                 arm_receipts[arm.arm_id] = {
                     "arm": asdict(arm),
                     "served_model": served_model,
                     "ready_s": ready_s,
+                    "eviction": {
+                        "admitted_pool_tokens": pool_tokens,
+                        "target_tokens": eviction_target,
+                        "filler_tokens": filler_tokens,
+                        "fillers": len(filler_records),
+                        "evicted": evicted,
+                    },
+                    "host_tier": host_tier,
                     "seed": seed_record,
                     "device_repeat": device_repeat_record,
                     "fillers": filler_records,
@@ -4731,7 +4884,8 @@ def run_g9_prefix_host_stage(
             hc_rec["within_arm_device_exact"]["text_exact"]
             and hc_rec["within_arm_host_exact"]["text_exact"]
         )
-        hc_ok = bool(hc_rec["host_cache"]["ok"] and hc_rec["prefix_hit_ok"])
+        host_tier_ok = bool(hc_rec["host_tier"]["exercised"])
+        hc_ok = bool(hc_rec["host_cache"]["ok"] and hc_rec["prefix_hit_ok"] and host_tier_ok)
         mem_ok = bool(hc_rec["memory_leak"]["ok"])
         verdict = "PASS" if (within_ok and chunk1_ok and hc_ok and mem_ok) else "FAIL"
         comparisons.append(
@@ -4743,6 +4897,8 @@ def run_g9_prefix_host_stage(
                 "vs_chunk1_ref_exact": vs_chunk1_exact,
                 "chunk1_ref_ok": chunk1_ok,
                 "host_cache_ok": hc_ok,
+                "host_tier_exercised": host_tier_ok,
+                "host_tier_reason": hc_rec["host_tier"]["reason"],
                 "memory_ok": mem_ok,
                 "verdict": verdict,
             }
@@ -4762,6 +4918,33 @@ def run_g9_prefix_host_stage(
         "comparisons": comparisons,
         "arms": arm_receipts,
     }
+
+
+def resolve_cuteafd_bin(plan: BmsQualPlan, *, which: Callable[[str], str | None] = shutil.which) -> str:
+    """The cuteafd that runs G10 `bench fidelity run`: --cuteafd-bin as given, else cuteafd on
+    PATH, else the sealed WIP slot's own binary (the runner that slot's build shipped)."""
+    if plan.cuteafd_bin:
+        return plan.cuteafd_bin
+    found = which("cuteafd")
+    if found:
+        return found
+    config = parse_config_file(Path(plan.effective_config_path or plan.topology.config_path))
+    root = config.get("WIP_ROOT", "").strip()
+    if not root:
+        sys.path.insert(0, str(REPO_ROOT / "scripts" / "lib"))
+        try:
+            import cuteafd_paths  # noqa: PLC0415
+        finally:
+            sys.path.pop(0)
+        instance = config.get("WIP_INSTANCE", "").strip()
+        root = str(cuteafd_paths.builds_root(REPO_ROOT) / ("wip" + (f"-{instance}" if instance else "")))
+    binary = Path(root) / "slots" / plan.wip_slot / "coordinator" / "workspace" / ".cuteafd-wip" / "cuteafd"
+    if not binary.is_file():
+        raise FileNotFoundError(
+            f"cuteafd is not on PATH and WIP slot {plan.wip_slot!r} has no sealed binary at {binary}; "
+            "pass --cuteafd-bin"
+        )
+    return str(binary)
 
 
 def _invoke_fidelity_for_arm(
@@ -4794,7 +4977,8 @@ def _invoke_fidelity_for_arm(
 
     fid_out = output_dir / f"fidelity-{arm.arm_id}.json"
     cmd = [
-        plan.cuteafd_bin,
+        resolve_cuteafd_bin(plan),
+        "bench",
         "fidelity",
         "run",
         "--url",
@@ -5783,7 +5967,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="HOST_CACHE_BYTES for G9 host-offload qualification (byte size or 'auto'; non-zero required for G9)",
     )
     parser.add_argument("--g9-prefix-chars", type=int, default=12000, help="Target prefix char length for G9")
-    parser.add_argument("--g9-eviction-fillers", type=int, default=4, help="Cold eviction filler prompts for G9")
+    parser.add_argument(
+        "--g9-eviction-fillers",
+        type=int,
+        default=4,
+        help="Minimum cold eviction fillers for G9; more are sent until they exceed the arm's admitted pool",
+    )
+    parser.add_argument(
+        "--g9-filler-chars",
+        type=int,
+        default=65536,
+        help="Characters per G9 eviction filler prompt (default 65536)",
+    )
     parser.add_argument("--g9-pool-tokens", type=int, default=None, help="Optional POOL_TOKENS cap for G9")
     parser.add_argument("--g9-prefix-entries", type=int, default=None, help="Optional PREFIX_CACHE_ENTRIES for G9")
     parser.add_argument(
@@ -5811,9 +6006,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--fidelity-tier",
         default="standard",
         choices=VALID_FIDELITY_TIERS,
-        help="Fidelity tier passed to `cuteafd fidelity run` in G10 (default: standard, emits fidelity.rs verdict())",
+        help="Fidelity tier passed to `cuteafd bench fidelity run` in G10 (default: standard, emits fidelity.rs verdict())",
     )
-    parser.add_argument("--cuteafd-bin", default="cuteafd", help="Path to cuteafd binary for G10 fidelity scoring")
+    parser.add_argument(
+        "--cuteafd-bin",
+        default=None,
+        help="cuteafd binary for G10 `bench fidelity run` (default: cuteafd on PATH, else the sealed WIP slot's binary)",
+    )
     parser.add_argument(
         "--fidelity-json",
         action="append",
