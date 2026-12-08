@@ -1439,7 +1439,6 @@ pub fn run_c1_windowed_with_policy(url: &str, api_key: Option<&str>, pass: u32, 
         fabric, tokens, on_timed, Some(options), &Default::default(), policy)
 }
 
-#[allow(clippy::too_many_arguments)]
 /// A level wider than the server's admitted concurrency is not a C-wide decode
 /// wave: the requests past the limit wait in the HTTP admission queue, and fail
 /// with 429 once its wait budget expires before a slot frees. Refuse such a
@@ -1457,6 +1456,7 @@ fn check_admitted_levels(levels: &[usize], settings: &[crate::report::Setting]) 
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_configured(url: &str, api_key: Option<&str>, pass: u32, levels: &[usize], post_load_c1: bool,
     post_load_repeat: bool, prefill_lengths: &[u64], prefill_options: &PrefillOptions, fabric: bool, tokens: u64,
     mut on_timed: OnTimed, c1: Option<&C1Options>, concurrency: &crate::sustained::Options, policy: &WindowPolicy) -> Result<Sweep> {
