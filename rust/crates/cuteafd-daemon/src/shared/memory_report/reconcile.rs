@@ -311,8 +311,11 @@ fn sync_snapshot_remote_arenas(
 }
 
 fn sync_records_remote_arenas() {
-    let by_rank = snapshot_remote_arenas_by_rank();
+    // Lock order: `records()` then `remote_arenas()`. Snapshotting `remote_arenas()`
+    // while holding `records()` prevents a paused earlier update from overwriting a
+    // newer snapshot in `records()`.
     let mut guard = records().lock().unwrap_or_else(|e| e.into_inner());
+    let by_rank = snapshot_remote_arenas_by_rank();
     sync_snapshot_remote_arenas(&mut guard, &by_rank);
 }
 
@@ -529,9 +532,14 @@ pub(crate) fn capture(stage: &str) {
     tracing::info!(target: "cuteafd::memory", record = %value, "memory admission reconciliation");
     let qualification = {
         let mut guard = records().lock().unwrap_or_else(|e| e.into_inner());
-        record_stage(&mut guard, stage, value, &inputs)
+        let qualification = record_stage(&mut guard, stage, value, &inputs);
+        // Refresh under the same `records()` lock (`records()` -> `remote_arenas()`)
+        // so concurrent post-`RACT` commits/releases can never be overwritten by an
+        // older `remote_arena_samples` taken before `capture_with_remote_arenas`.
+        let by_rank = snapshot_remote_arenas_by_rank();
+        sync_snapshot_remote_arenas(&mut guard, &by_rank);
+        qualification
     };
-    sync_records_remote_arenas();
     if let Some(report) = qualification {
         if !report.passed {
             tracing::warn!(
@@ -3146,5 +3154,119 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    #[test]
+    fn remote_arena_sync_records_concurrent_updates_never_apply_stale_snapshot() {
+        use cuteafd_core::remote_arena::{
+            RemoteArenaOwner, OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_KV,
+            OWNER_REMOTE_ARENA_REGISTRATION,
+        };
+        let _test_guard = test_remote_arena_lock();
+        let prev_records = {
+            let mut rec = records().lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(
+                &mut *rec,
+                json!({
+                    "schema_version": 1,
+                    "ready": {
+                        "devices": [{
+                            "device": "spark70",
+                            "rank": 70,
+                            "owners": { "other_bytes": 0 },
+                            "provenance": {
+                                "owner_ledger": {
+                                    "rank": 70,
+                                    "runtime": { "detail": { "allocations": [] } }
+                                }
+                            }
+                        }]
+                    },
+                    "first_request": null,
+                    "qualification": null
+                }),
+            )
+        };
+        let extract_remote_scopes = |stage_val: &Value, device: &str| -> BTreeMap<String, Vec<u64>> {
+            let row = stage_val["devices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["device"] == device)
+                .unwrap();
+            assert_eq!(row["owners"]["other_bytes"], 0);
+            let allocs = row["provenance"]["owner_ledger"]["runtime"]["detail"]["allocations"]
+                .as_array()
+                .unwrap();
+            let mut by_scope: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+            for item in allocs {
+                let scope = item["scope"].as_str().unwrap();
+                if scope.starts_with("remote-arena/") {
+                    assert_eq!(item["space"], "pinned");
+                    by_scope
+                        .entry(scope.to_owned())
+                        .or_default()
+                        .push(item["bytes"].as_u64().unwrap());
+                }
+            }
+            by_scope
+        };
+        struct RestoreRecords(Option<Value>);
+        impl Drop for RestoreRecords {
+            fn drop(&mut self) {
+                if let Some(prev) = self.0.take() {
+                    *records().lock().unwrap_or_else(|e| e.into_inner()) = prev;
+                }
+            }
+        }
+        let _restore = RestoreRecords(Some(prev_records));
+
+        // Drive concurrent KV/Engram registrations, drops, and explicit syncs across
+        // threads, then leave a deterministic final pair and verify `records()` matches
+        // it exactly without any stale-snapshot overwrite or deadlock.
+        std::thread::scope(|scope| {
+            for t in 0..4u64 {
+                scope.spawn(move || {
+                    for i in 0..64u64 {
+                        let owner = if (t + i) % 2 == 0 {
+                            RemoteArenaOwner::Kv
+                        } else {
+                            RemoteArenaOwner::Engram
+                        };
+                        let bytes = ((i + 1) << 21) + (t << 21);
+                        let reg = (i + 1) * 4096;
+                        let g = record_spark_remote_arena(owner, &[(70, bytes, reg)]);
+                        sync_records_remote_arenas();
+                        drop(g);
+                    }
+                });
+            }
+        });
+
+        let after_churn = snapshot();
+        assert!(
+            extract_remote_scopes(&after_churn["ready"], "spark70").is_empty(),
+            "all dropped RemoteArena guards must be absent from records() after concurrent churn"
+        );
+
+        let final_kv = record_spark_remote_arena(RemoteArenaOwner::Kv, &[(70, 8u64 << 20, 4096)]);
+        let final_engram =
+            record_spark_remote_arena(RemoteArenaOwner::Engram, &[(70, 16u64 << 20, 8192)]);
+        let final_snap = snapshot();
+        let scopes = extract_remote_scopes(&final_snap["ready"], "spark70");
+        assert_eq!(scopes.get(OWNER_REMOTE_ARENA_KV), Some(&vec![8u64 << 20]));
+        assert_eq!(
+            scopes.get(OWNER_REMOTE_ARENA_ENGRAM),
+            Some(&vec![16u64 << 20])
+        );
+        assert_eq!(
+            scopes.get(OWNER_REMOTE_ARENA_REGISTRATION),
+            Some(&vec![4096 + 8192])
+        );
+
+        drop(final_kv);
+        drop(final_engram);
+        let cleared = snapshot();
+        assert!(extract_remote_scopes(&cleared["ready"], "spark70").is_empty());
     }
 }
