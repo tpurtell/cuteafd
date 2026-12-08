@@ -100,7 +100,14 @@ impl Fixtures {
     }
 
     fn inventory(&self, world: usize, full: &str) -> Result<(KvFormats, programs::Inventory)> {
-        let formats = KvFormats::resolve(Some(full.parse()?), None)?;
+        // Deliberately bypass only the private parser. Public resolve must
+        // continue rejecting these BMS formats.
+        ensure!(
+            KvFormats::resolve(Some(full.parse()?), None).is_err(),
+            "unexpected public BMS option activation"
+        );
+        let mut formats = KvFormats::default();
+        formats.full = cuteafd_core::GqaRowServingLayout::parse_unrotated_bms(full)?;
         let inv = programs::inventory_bms_candidate(&self.manifest, world, formats)?;
         ensure!(
             inv.rows >= ROWS && inv.head_rows >= HEADS,
@@ -375,15 +382,18 @@ fn bms_qualification_native_prefix_probe() -> Result<()> {
         .restore(Some(MarkSlot(0)), &mut restored, frontier)
         .map_err(anyhow::Error::from_boxed)?;
     let rows = &f.tokens[frontier..end];
-    let direct = append(
-        &mut runtime,
-        &library,
-        &mut source,
-        &pool,
-        rows,
-        None,
-        Some(0..rows.len()),
-    )?;
+    let mut direct = Vec::new();
+    for token in rows {
+        direct.extend(append(
+            &mut runtime,
+            &library,
+            &mut source,
+            &pool,
+            std::slice::from_ref(token),
+            None,
+            Some(0..1),
+        )?);
+    }
     let resumed = append(
         &mut runtime,
         &library,
@@ -427,6 +437,6 @@ fn bms_qualification_native_prefix_probe() -> Result<()> {
             rank.index
         );
     }
-    println!("private native probe: prefix/COW 65->128 exact, retained owner receipts agree; host offload, strict spec, fidelity and G11 not measured");
+    println!("private native probe: prefix/COW 65->128 singleton vs committed batch exact, retained owner receipts agree; host offload, strict spec, fidelity and G11 not measured");
     Ok(())
 }
