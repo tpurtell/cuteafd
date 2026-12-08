@@ -1,7 +1,7 @@
-"""Candidate-only Kimi BMS family AOT entries for the landed Wave D ABI.
+"""Kimi BMS family AOT entries for the landed Wave D ABI.
 
-Not part of the serving union: admission, Option (a) staging, parity commits,
-prefix marks and end-to-end cross-route fidelity must qualify before enabling.
+The coordinator union carries a fixed candidate inventory, excluded from
+serving until admission and end-to-end cross-route fidelity qualify.
 """
 from __future__ import annotations
 
@@ -72,6 +72,21 @@ def candidate_variants(decode_rows=64, prefill_rows=4096, max_context=1048576):
                 name = f"{prefix}_mla_bms_{stem}_kv{tag}"
                 yield name, cap, stride, functools.partial(compile_, rope_fmt=rope, name=name)
 
+
+
+def canonical_work():
+    """One complete private qualification inventory, independent of other row budgets.
+
+    Use the established family stems and separate op type, so generic
+    decode/card-specific planning does not alter the reviewed Wave D ABI.
+    """
+    for name, rows, stride, compiler in candidate_variants():
+        family, _, suffix = name.partition("_")
+        if family == "mla":
+            family, suffix = "kimi_split", name
+        yield family, suffix, "kimi_bms_candidate", {
+            "max_rows": rows, "page_stride_bytes": stride, "bms_version": 1,
+        }, compiler
 
 def main():
     """Emit a diagnostic manifest with actual objects/headers, never a serving table."""

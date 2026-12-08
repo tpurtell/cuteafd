@@ -3342,6 +3342,17 @@ def build_worklist(args, props):
                 props=props,
             )
             live_programs.append_live_programs(work, live_namespaces, live_ctx)
+    if not args.context_split_only and {"kimik3", "kimik31"} & set(geometries):
+        # The whole candidate role is audited together (including K3/K3.1 and
+        # shared split writers); keep existing objects/table indices unchanged.
+        # Runtime rollout still refuses both BMS formats.
+        from kimi_bms_programs import canonical_work
+        manifest["families"]["kimi_bms_candidate"] = {
+            "abi_version": 1, "decode_rows": 64, "prefill_rows": 4096,
+            "max_context": 1048576,
+            "source_tree_sha256": _pinned_sparkinfer.LOCK_DATA["source_tree_sha256"],
+        }
+        work.extend(canonical_work())
     return manifest, work
 
 

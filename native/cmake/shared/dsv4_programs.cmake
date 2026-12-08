@@ -430,6 +430,7 @@ add_custom_command(
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_step5_aot.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_hy4_aot.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_ernie55_aot.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/kimi_bms_programs.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/lfm3_programs.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_ergo_aot.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_exlr8_aot.py"
