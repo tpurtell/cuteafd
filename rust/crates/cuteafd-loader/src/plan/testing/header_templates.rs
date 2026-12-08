@@ -94,6 +94,12 @@ mod tests {
             fs::write(path.join("config.json"), "{}").unwrap();
         });
         snapshot(second.path(), &key, |_| panic!("cache hit rebuilt headers"));
+        let mut file = fs::File::open(second.path().join("model.safetensors")).unwrap();
+        let mut size = [0; 8];
+        file.read_exact(&mut size).unwrap();
+        let mut header = vec![0; u64::from_le_bytes(size) as usize];
+        file.read_exact(&mut header).unwrap();
+        assert_eq!(header, br#"{"matrix":{"dtype":"BF16","shape":[128,128],"data_offsets":[0,32768]}}"#);
         assert_eq!(crate::read_safetensors_metadata(&second.path().join("model.safetensors")).unwrap().len(), 1);
         fs::write(first.path().join("config.json"), "changed").unwrap();
         fs::write(first.path().join("model.safetensors"), "changed").unwrap();

@@ -992,9 +992,11 @@ mod tests {
             let ownership = inputs.ownership_for(&cfg, &owners)?;
             let mut legacy = Vec::new();
             let mut reused = Vec::new();
+            // Each boundary still independently rebuilds its old contract;
+            // an immutable contract shared by the two ranks is identical.
+            let old_contract = CoordinatorContract::from_checkpoint(&checkpoint)?;
             for rank in 0..2 {
-                // Reproduce the old independent header builds, not the optimized wrapper.
-                let old_contract = CoordinatorContract::from_checkpoint(&checkpoint)?;
+                // Preserve the old independent rank-layout wrapper.
                 let old_layout = RankWeightLayout::for_execution(&checkpoint, rank, &ownership)?;
                 legacy.push(native::rank_admission_for_layout(&old_contract, &cfg, &old_layout,
                     &ownership, rank, inputs.unit_rows(), inputs.rows, inputs.logit_rows())?);

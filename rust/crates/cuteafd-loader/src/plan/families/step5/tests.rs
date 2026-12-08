@@ -1656,6 +1656,7 @@ fn exl3_rank_layouts_own_native_core_with_head_split_sides() -> anyhow::Result<(
     let fixture = exl3_snapshot();
     let cp = Checkpoint::open(fixture.path())?;
     let contract = coordinator::CoordinatorContract::from_checkpoint(&cp)?;
+    let cfg = Config::parse(&cp)?;
     assert_eq!(contract.retained_sync_h2d_bytes()?, 128896 * 4096 * 6 / 8);
     let whole = coordinator::RankWeightLayout::from_checkpoint(&cp, 0, 1)?;
     // 92 target layers x 7 + lm_head; no BF16 operand duplicates a native one.
@@ -1672,7 +1673,7 @@ fn exl3_rank_layouts_own_native_core_with_head_split_sides() -> anyhow::Result<(
     assert_eq!(whole.resident_bytes, core_bytes + bf16);
     // K6 core is ~8.9 GiB in the recipe table (scales included).
     assert!((8 << 30..10 << 30).contains(&core_bytes), "{core_bytes}");
-    let split = coordinator::RankWeightLayout::from_checkpoint(&cp, 1, 2)?;
+    let split = coordinator::RankWeightLayout::from_contract(&contract, &cfg, 1, 2, None)?;
     let q = &split.core["model.layers.4.self_attn.q_proj.weight"];
     let o = &split.core["model.layers.4.self_attn.o_proj.weight"];
     assert_eq!((q.side, q.shape, q.rank, q.ranks), (TrellisSide::Output, [6144, 4096], 1, 2));
@@ -1681,7 +1682,7 @@ fn exl3_rank_layouts_own_native_core_with_head_split_sides() -> anyhow::Result<(
     assert_eq!(split.core["model.layers.0.mlp.down_proj.weight"].shape, [4096, 13824]);
     // Each MTP stage owns only its K4 operands and its own vocabulary head.
     for stage in 0..3 {
-        let layout = coordinator::RankWeightLayout::for_mtp_stage(&cp, stage)?;
+        let layout = coordinator::RankWeightLayout::mtp_stage_from_contract(&cp, &contract, stage)?;
         assert_eq!(layout.core.len(), 9);
         assert!(layout.core.values().all(|c| c.bits == 4 && c.ranks == 1));
         assert!(layout.core.contains_key(&format!("model.layers.{}.transformer.shared_head.output.weight", 92 + stage)));
@@ -1702,7 +1703,12 @@ fn exl3_two_rtx_onboards_tp2_halves_and_sparks_keep_the_rest() {
     let plan_with = |onboard: Option<OnboardSetting>| input.plan(&PlanOptions {
         placement: ExpertPlacement::from_spark_ranks(6), draft_ownership: Some(spec::DraftOwnership::None),
         layout: Some(layout::LayoutOptions { host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram), rtx_bytes: vec![crate::placement::inventory::PRO_TOTAL_BYTES; 2],
-            workspace_manifest: Some(manifest.clone()), onboard, ..Default::default() }),
+            workspace_manifest: Some(manifest.clone()), onboard,
+            // The automatic arm tests the growing pool. Fixed-onboard arms
+            // only test expert homes; pin a valid extent rather than rerun the
+            // unbounded sizing search for each ownership assertion.
+            pool_tokens: onboard.map(|_| 262_144), context_tokens: if onboard.is_some() { 262_144 } else { 0 },
+            ..Default::default() }),
         ..Default::default() }).unwrap();
     let auto = plan_with(None);
     assert!(auto.solver_placement.is_some(), "{:#?}", auto.hints);
@@ -1757,7 +1763,8 @@ fn exl3_zero_spark_refuses_partial_ownership_in_the_joint_planner() {
 fn nvfp4_whole_onboarding_is_refused_with_its_missing_executor() {
     let dir = snapshot("nvfp4");
     let manifest = native_manifest(dir.path());
-    let plan_with = |onboard: Option<crate::placement::OnboardSetting>| plan::plan(dir.path(), &PlanOptions {
+    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+    let plan_with = |onboard: Option<crate::placement::OnboardSetting>| input.plan(&PlanOptions {
         placement: ExpertPlacement::from_spark_ranks(4), draft_ownership: Some(spec::DraftOwnership::None),
         layout: Some(layout::LayoutOptions { host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram), rtx_bytes: vec![crate::placement::inventory::PRO_TOTAL_BYTES],
             workspace_manifest: Some(manifest.clone()), onboard, ..Default::default() }),

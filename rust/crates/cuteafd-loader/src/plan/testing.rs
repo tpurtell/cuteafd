@@ -353,12 +353,24 @@ fn width(dtype: &str) -> u64 {
 
 /// One safetensors file whose payload is a hole of the right length.
 pub fn write_safetensors(path: &Path, tensors: &[Tensor]) {
-    let mut header = serde_json::Map::new();
+    use serde::ser::{SerializeMap, Serializer as _};
+    // Serialize in the same insertion order as the previous JSON object, but
+    // borrow the descriptor fields rather than allocating a Value tree for
+    // every tensor in a complete large-model header.
+    #[derive(serde::Serialize)]
+    struct Header<'a> {
+        dtype: &'a str,
+        shape: &'a [usize],
+        data_offsets: [u64; 2],
+    }
+    let mut header = Vec::new();
+    let mut serializer = serde_json::Serializer::new(&mut header);
+    let mut map = serializer.serialize_map(None).unwrap();
     let mut offset = 0u64;
     // Fixtures composed from several generators may declare one tensor twice
     // (e.g. a router both the coordinator and expert fixtures carry): write it
     // once. A conflicting second declaration is a broken fixture, never merged.
-    let mut seen = std::collections::BTreeMap::<&str, (&str, &[usize])>::new();
+    let mut seen = std::collections::HashMap::<&str, (&str, &[usize])>::new();
     for (name, dtype, shape) in tensors {
         if let Some(&(first_dtype, first_shape)) = seen.get(name.as_str()) {
             assert!(first_dtype == *dtype && first_shape == shape.as_slice(),
@@ -367,10 +379,10 @@ pub fn write_safetensors(path: &Path, tensors: &[Tensor]) {
         }
         seen.insert(name.as_str(), (dtype, shape.as_slice()));
         let bytes = shape.iter().product::<usize>() as u64 * width(dtype);
-        header.insert(name.clone(), json!({"dtype": dtype, "shape": shape, "data_offsets": [offset, offset + bytes]}));
+        map.serialize_entry(name, &Header { dtype, shape, data_offsets: [offset, offset + bytes] }).unwrap();
         offset += bytes;
     }
-    let header = serde_json::to_vec(&header).unwrap();
+    map.end().unwrap();
     let mut file = fs::File::create(path).unwrap();
     file.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
     file.write_all(&header).unwrap();
@@ -2132,10 +2144,9 @@ pub fn write_mc_snapshot_with_mtp(dir: &Path, config: &Value, tensors: &[Tensor]
         .cloned().collect::<Vec<_>>();
     let shard = "shared-and-core.safetensors";
     let mut h = Sha256::new();
-    let shared_map: BTreeMap<_, _> = shared.iter().map(|(name, ..)| (name.clone(), shard)).collect();
-    for (name, shard) in &shared_map { h.update(format!("{name}\0{shard}\n")); }
+    let shared_names = shared.iter().map(|(name, ..)| name.as_str()).collect::<BTreeSet<_>>();
+    for name in shared_names { h.update(format!("{name}\0{shard}\n")); }
     let shared_digest = format!("{:x}", h.finalize());
-    let all: BTreeMap<String, Tensor> = shared.iter().cloned().map(|t| (t.0.clone(), t)).collect();
     let mut variants = Vec::new();
     let mul1 = config.get("quantization_config")
         .and_then(|q| q.get("codebook"))
@@ -2144,7 +2155,7 @@ pub fn write_mc_snapshot_with_mtp(dir: &Path, config: &Value, tensors: &[Tensor]
         let index_name = format!("model{suffix}.safetensors.index.json");
         let config_name = format!("config{suffix}.json");
         let quant_name = format!("quantize_config{suffix}.json");
-        let mut active = shared.clone();
+        let mut generated_core = Vec::new();
         let mut core = Vec::new();
         for (name, shape) in &shapes {
             let stem = name.strip_suffix(".weight").unwrap_or(name);
@@ -2157,22 +2168,25 @@ pub fn write_mc_snapshot_with_mtp(dir: &Path, config: &Value, tensors: &[Tensor]
                 // for alternate payloads that share tensor names.
                 tensor.0 = tensor.0.replace(&format!("{stem}{suffix}."), &format!("{stem}."));
                 core.push(tensor.0.clone());
-                active.push(tensor);
+                generated_core.push(tensor);
             }
         }
+        // The view needs the same ordered shared and private descriptors;
+        // it does not need three owned copies of the shared expert inventory.
+        let active = || shared.iter().chain(generated_core.iter());
         let core_shard = format!("core{suffix}.safetensors");
         let core_set = core.iter().collect::<std::collections::BTreeSet<_>>();
         let compact_mtp = |name: &str| bits != 16 && has_member_prefix(&mtp_stems, name);
-        write_safetensors(&dir.join(&core_shard), &active.iter().filter(|t|
+        write_safetensors(&dir.join(&core_shard), &active().filter(|t|
             core_set.contains(&t.0) && !compact_mtp(&t.0)).cloned().collect::<Vec<_>>());
         if bits != 16 && !mtp.is_empty() {
-            write_safetensors(&dir.join("compact-mtp.safetensors"), &active.iter()
+            write_safetensors(&dir.join("compact-mtp.safetensors"), &active()
                 .filter(|t| compact_mtp(&t.0)).cloned().collect::<Vec<_>>());
         }
-        let weights: BTreeMap<_, _> = active.iter().map(|(name, ..)| (name.clone(),
+        let weights: BTreeMap<_, _> = active().map(|(name, ..)| (name.clone(),
             if compact_mtp(name) { "compact-mtp.safetensors" }
             else if core_set.contains(name) { core_shard.as_str() } else { shard })).collect();
-        let projections = active.iter().filter_map(|(name, _, shape)| name.strip_suffix(".trellis")
+        let projections = active().filter_map(|(name, _, shape)| name.strip_suffix(".trellis")
             .map(|stem| (stem.to_owned(), shape[2]/16, shape[0]*16, shape[1]*16))).collect::<Vec<_>>();
         let mut cfg = config.clone();
         let mut compact = exl3_compact(4);
@@ -2197,6 +2211,7 @@ pub fn write_mc_snapshot_with_mtp(dir: &Path, config: &Value, tensors: &[Tensor]
         variants.push(json!({"name":view, "index":index_name, "config":config_name, "quantize":quant_name,
             "core_bits":bits, "core_tensors":core, "metadata_sha256":hashes, "fingerprint":format!("{:x}", h.finalize())}));
     }
+    let all: BTreeMap<String, Tensor> = shared.into_iter().map(|t| (t.0.clone(), t)).collect();
     write_safetensors(&dir.join(shard), &all.into_values().collect::<Vec<_>>());
     fs::write(dir.join("cuteafd-mc.json"), json!({"schema":"cuteafd-mc-v1",
         "source":{"repo":"test/source", "revision":"0123456789012345678901234567890123456789"},

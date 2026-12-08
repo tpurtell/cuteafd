@@ -1097,11 +1097,13 @@ mod tests {
         let dir = crate::plan::families::step5::tests::exl3_snapshot();
         let cp = Checkpoint::coordinator(dir.path(), false, true).unwrap();
         let one = RankWeightLayout::from_checkpoint(&cp, 0, 1).unwrap();
+        let cfg = crate::plan::families::step5::Config::parse(&cp).unwrap();
+        let contract = CoordinatorContract::from_checkpoint(&cp).unwrap();
         assert!(!one.core.is_empty());
         let arena = assert_arena(&one);
         eprintln!("Step-5 EXL3 TP1 rank 0: {}", census(&one, &arena));
         for rank in 0..2 {
-            let layout = RankWeightLayout::from_checkpoint(&cp, rank, 2).unwrap();
+            let layout = RankWeightLayout::from_contract(&contract, &cfg, rank, 2, None).unwrap();
             let arena = assert_arena(&layout);
             eprintln!("Step-5 EXL3 TP2 rank {rank}: {}", census(&layout, &arena));
             // A K-split o_proj owner keeps only this rank's input columns.
@@ -1109,9 +1111,8 @@ mod tests {
             assert_eq!((o.rank, o.ranks), (rank, 2));
         }
         // The predictor arena is its own scope: no target layer or global appears in it.
-        let mtp = RankWeightLayout::for_mtp(&cp, 3).unwrap();
+        let mtp = RankWeightLayout::mtp_from_contract(&cp, &contract, 3).unwrap();
         let predictor = assert_arena(&mtp);
-        let cfg = crate::plan::families::step5::Config::parse(&cp).unwrap();
         assert!(predictor.views().keys().all(|name| name.strip_prefix("model.layers.")
             .and_then(|rest| rest.split('.').next()).and_then(|l| l.parse::<usize>().ok())
             .is_some_and(|layer| layer >= cfg.layers)), "predictor arena holds a target owner");
