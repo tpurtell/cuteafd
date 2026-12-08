@@ -711,6 +711,14 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
                 unit,
                 decode_rows,
             );
+            // `kimi_prewarm.json` contains exact-row (`DECODE_GRAPH_BUCKETS=off`) records
+            // rather than bucketed live-row geometries, so this branch intentionally ignores
+            // the exact-row layout's `capture_bytes` table and fits whole `(rows, speculative)`
+            // width units against `bases` via `bootstraps[rank]` (`kimi_bootstrap(RANKS, rank)`).
+            // Because `bootstraps[rank]` is the measured census per-executable basis rather than
+            // a proven per-geometry upper bound, `engine.warm_graphs` backs this static fit with
+            // a runtime measured-vs-`base_bytes` guard between non-pinned widths during bucketed
+            // prewarm.
             super::graphs::fit_bucketed_prewarm(prewarm, &bases, &bootstraps)
         } else {
             let prewarm = super::graphs::prewarm_keys_with_limit(cfg, &set.keys,
@@ -752,7 +760,8 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
             tracing::info!(rank, executables = count, captured, measured_bytes = bytes,
                 graph_charged_bytes = charged, capture_delta_bytes = %capture_delta, capture_elapsed_ms,
                 bytes_per_executable = bytes.div_ceil(count.max(1)),
-                census_estimate_bytes = reserved, reserve = reserves[rank], reserve_basis = "checked-in layout row",
+                census_estimate_bytes = reserved, base_bytes = bases[rank], reserve = reserves[rank],
+                reserve_basis = "checked-in layout row",
                 "Kimi startup graph census");
             if bytes > reserves[rank] {
                 tracing::warn!(rank, executables = count, measured_bytes = bytes, reserve = reserves[rank],

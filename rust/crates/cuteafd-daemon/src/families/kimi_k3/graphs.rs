@@ -180,6 +180,14 @@ pub(crate) fn bucketed_prewarm_keys(
 /// prewarm `base_bytes` (never runtime `EXTRA`), using the family's per-executable
 /// bootstrap estimate (`kimi_bootstrap`).
 ///
+/// Unlike `fit_prewarm`, this intentionally does not consult `kimi_prewarm.json`'s
+/// per-entry `capture_bytes` table because `kimi_prewarm.json` contains exact-row
+/// (`DECODE_GRAPH_BUCKETS=off`) records rather than bucketed live-row geometries.
+/// `bootstraps[rank]` (`kimi_bootstrap(ranks, rank)`) is the measured startup census
+/// per-executable basis, not a proven per-geometry upper bound on live-row capture
+/// cost; `prewarm_bucketed` backs this static fit with a runtime measured-vs-`base_bytes`
+/// guard between non-pinned widths so any overrun stops further startup captures.
+///
 /// Bucket `1` plain (`(1, false)`) is pinned and indivisible; wider plain/speculative
 /// width units are admitted as a prefix in ascending `(rows, speculative)` order so
 /// every retained width is complete across all ranks and `(rows, true)` is never
@@ -189,7 +197,15 @@ pub(crate) fn fit_bucketed_prewarm(
     bases: &[u64],
     bootstraps: &[u64],
 ) -> Vec<Key> {
-    if keys.is_empty() || bases.is_empty() || bases.len() != bootstraps.len() {
+    if bases.len() != bootstraps.len() {
+        tracing::warn!(
+            bases = bases.len(),
+            bootstraps = bootstraps.len(),
+            "Kimi bucketed prewarm rank/budget length mismatch; disabling bucketed prewarm"
+        );
+        return Vec::new();
+    }
+    if keys.is_empty() || bases.is_empty() {
         return Vec::new();
     }
     let mut by_width: std::collections::BTreeMap<(usize, bool), Vec<Key>> = std::collections::BTreeMap::new();
@@ -551,9 +567,16 @@ impl<'a> Graphs<'a> {
     /// width before treating it as warmed. Any width whose admission or capture is
     /// refused mid-way is rolled back completely and marked incomplete so requests at
     /// that width run eagerly without triggering steady-state runtime captures.
+    ///
+    /// Backs `fit_bucketed_prewarm`'s bootstrap estimate with measured device graph-pool
+    /// bytes: before each non-pinned width (and after the final width), compares the
+    /// rank's measured graph-pool charge against `base_bytes`. If measured exceeds
+    /// `base_bytes` (while keeping pinned bucket `1` intact), logs `measured_bytes` and
+    /// `base_bytes` and stops capturing further widths so remaining widths stay runtime
+    /// misses rather than silently overrunning `base_bytes`.
     pub(crate) fn prewarm_bucketed(&mut self, stream: &Stream<'a>, keys: &[Key],
-        mut body: impl FnMut(Key) -> Result<()>) -> Result<usize> {
-        prewarm_bucketed_store(self, keys, |store, key, ticket| {
+        base_bytes: u64, mut body: impl FnMut(Key) -> Result<()>) -> Result<usize> {
+        prewarm_bucketed_store(self, keys, base_bytes, |store, key, ticket| {
             store.capture(stream, key, ticket, &mut || body(key))
         })
     }
@@ -695,6 +718,7 @@ trait BucketPrewarmStore {
     fn key_deferred(&self, key: &Key) -> bool;
     fn width_is_incomplete(&self, rows: usize, speculative: bool) -> bool;
     fn device_hard_stopped(&self) -> bool;
+    fn measured_pool_bytes(&self) -> u64;
     fn take_ticket(&mut self, key: &Key, pinned: bool) -> Option<CaptureTicket>;
     fn remove_keys_drained(&mut self, keys: &[Key]) -> usize;
     fn record_width_warmed(&mut self, rows: usize, speculative: bool);
@@ -715,6 +739,9 @@ impl BucketPrewarmStore for Graphs<'_> {
     }
     fn device_hard_stopped(&self) -> bool {
         self.bank.cache_hard_stopped() || self.context_bank.cache_hard_stopped()
+    }
+    fn measured_pool_bytes(&self) -> u64 {
+        self.bank.cache_charged().max(self.context_bank.cache_charged())
     }
     fn take_ticket(&mut self, key: &Key, pinned: bool) -> Option<CaptureTicket> {
         self.bank_mut(key.op).cache_ticket(key, pinned, None)
@@ -753,6 +780,7 @@ impl BucketPrewarmStore for Graphs<'_> {
 fn prewarm_bucketed_store<S: BucketPrewarmStore>(
     store: &mut S,
     keys: &[Key],
+    base_bytes: u64,
     mut capture_key: impl FnMut(&mut S, Key, CaptureTicket) -> Result<bool>,
 ) -> Result<usize> {
     let mut by_rows: std::collections::BTreeMap<usize, (Vec<Key>, Vec<Key>)> = std::collections::BTreeMap::new();
@@ -767,28 +795,87 @@ fn prewarm_bucketed_store<S: BucketPrewarmStore>(
         spec.sort_by_key(bucketed_key_order);
     }
 
+    let rank = keys.first().map(|key| key.rank);
+    let total_width_units: usize = by_rows.values()
+        .map(|(plain, spec)| usize::from(!plain.is_empty()) + usize::from(!spec.is_empty()))
+        .sum();
+    let mut processed_width_units = 0usize;
+    let mut base_budget_warned = false;
     let mut total_captured = 0usize;
 
     for (&rows, (plain_keys, spec_keys)) in &by_rows {
         let mut plain_ok = true;
         if !plain_keys.is_empty() {
+            // Pinned bucket 1 (`rows == 1`, plain) stays intact even if measured pool
+            // bytes exceed `base_bytes`; non-pinned widths stop before starting so
+            // remaining widths remain runtime misses instead of overrunning `base_bytes`.
+            if rows != 1 {
+                let measured_bytes = store.measured_pool_bytes();
+                if measured_bytes > base_bytes {
+                    let skipped_widths = total_width_units.saturating_sub(processed_width_units);
+                    tracing::warn!(
+                        ?rank,
+                        rows,
+                        speculative = false,
+                        measured_bytes,
+                        base_bytes,
+                        skipped_widths,
+                        "Kimi bucketed prewarm measured graph pool exceeds base_bytes; \
+                         stopping further widths so remaining widths stay runtime misses (pinned bucket 1 stays intact)"
+                    );
+                    base_budget_warned = true;
+                    break;
+                }
+            }
             let (ok, added) = prewarm_width_unit(
                 store, rows, false, plain_keys, &[], true, &mut capture_key,
             )?;
+            processed_width_units += 1;
             plain_ok = ok;
             total_captured += added;
         }
         if !spec_keys.is_empty() {
             if !plain_ok {
                 store.record_width_incomplete(rows, true);
+                processed_width_units += 1;
                 continue;
+            }
+            let measured_bytes = store.measured_pool_bytes();
+            if measured_bytes > base_bytes {
+                let skipped_widths = total_width_units.saturating_sub(processed_width_units);
+                tracing::warn!(
+                    ?rank,
+                    rows,
+                    speculative = true,
+                    measured_bytes,
+                    base_bytes,
+                    skipped_widths,
+                    "Kimi bucketed prewarm measured graph pool exceeds base_bytes; \
+                     stopping further widths so remaining widths stay runtime misses (pinned bucket 1 stays intact)"
+                );
+                base_budget_warned = true;
+                break;
             }
             let shared_ffn: Vec<Key> = plain_keys.iter().copied()
                 .filter(|key| matches!(key.op, Op::Ffn(_))).collect();
             let (_, added) = prewarm_width_unit(
                 store, rows, true, spec_keys, &shared_ffn, true, &mut capture_key,
             )?;
+            processed_width_units += 1;
             total_captured += added;
+        }
+    }
+    if !base_budget_warned && total_captured > 0 {
+        let measured_bytes = store.measured_pool_bytes();
+        if measured_bytes > base_bytes {
+            tracing::warn!(
+                ?rank,
+                measured_bytes,
+                base_bytes,
+                skipped_widths = 0usize,
+                "Kimi bucketed prewarm measured graph pool exceeds base_bytes after final width \
+                 (pinned bucket 1 stays intact)"
+            );
         }
     }
 
@@ -1514,6 +1601,9 @@ mod tests {
         fn device_hard_stopped(&self) -> bool {
             self.bank.cache_hard_stopped() || self.context_bank.cache_hard_stopped()
         }
+        fn measured_pool_bytes(&self) -> u64 {
+            self.bank.cache_charged().max(self.context_bank.cache_charged())
+        }
         fn take_ticket(&mut self, key: &Key, pinned: bool) -> Option<CaptureTicket> {
             self.bank_mut(key.op).cache_ticket(key, pinned, None)
         }
@@ -1568,7 +1658,7 @@ mod tests {
         // so width 4 MUST roll back completely (zero keys at rows=4 remain cached) and both (4, false)
         // and (4, true) plus (8, false)/(8, true) are marked incomplete.
         let mut store = TestBucketStore::new(-981, 60, 10, false);
-        let captured = prewarm_bucketed_store(&mut store, &keys, |s, key, ticket| {
+        let captured = prewarm_bucketed_store(&mut store, &keys, 60, |s, key, ticket| {
             s.commit(key, ticket);
             Ok(true)
         })?;
@@ -1589,7 +1679,7 @@ mod tests {
         // width 1 plain (4) + width 4 plain (4) = 8 keys fit; width 4 spec needs 2 keys -> refuses on 2nd
         // -> rolls back width 4 spec ONLY while preserving plain width 4 completely!
         let mut store2 = TestBucketStore::new(-982, 90, 10, false);
-        let captured2 = prewarm_bucketed_store(&mut store2, &keys, |s, key, ticket| {
+        let captured2 = prewarm_bucketed_store(&mut store2, &keys, 90, |s, key, ticket| {
             s.commit(key, ticket);
             Ok(true)
         })?;
@@ -1607,7 +1697,7 @@ mod tests {
         let _off = crate::shared::decode_graph::testing::prewarm_off_on_this_thread();
         let _startup = crate::shared::decode_graph::sites::startup(true);
         let mut store3 = TestBucketStore::new(-983, 1000, 10, false);
-        let captured3 = prewarm_bucketed_store(&mut store3, &keys, |s, key, ticket| {
+        let captured3 = prewarm_bucketed_store(&mut store3, &keys, 1000, |s, key, ticket| {
             s.commit(key, ticket);
             Ok(true)
         })?;
@@ -1641,7 +1731,7 @@ mod tests {
         store.bank_mut(backed_off.op).cache_ticket_failed(ticket, &oom_err);
         assert!(!store.device_hard_stopped(), "per-key OOM backoff is not a device-wide hard stop");
 
-        let captured = prewarm_bucketed_store(&mut store, &keys, |s, key, ticket| {
+        let captured = prewarm_bucketed_store(&mut store, &keys, 500, |s, key, ticket| {
             s.commit(key, ticket);
             Ok(true)
         })?;
@@ -1658,7 +1748,7 @@ mod tests {
         let mut stopped = TestBucketStore::new(-986, 0, 10, false);
         assert!(stopped.device_hard_stopped());
         let mut capture_calls = 0usize;
-        let captured_stopped = prewarm_bucketed_store(&mut stopped, &keys, |s, key, ticket| {
+        let captured_stopped = prewarm_bucketed_store(&mut stopped, &keys, 0, |s, key, ticket| {
             capture_calls += 1;
             s.commit(key, ticket);
             Ok(true)
@@ -1689,7 +1779,7 @@ mod tests {
         // Explicit verify warmup on incomplete width 4 MUST fail closed without recreating partial graphs!
         let startup_keys = bucketed_prewarm_keys(&templates, &[1, 4], true, 64, 64);
         let mut store = TestBucketStore::new(-987, 90, 10, false);
-        assert_eq!(prewarm_bucketed_store(&mut store, &startup_keys, |s, key, ticket| {
+        assert_eq!(prewarm_bucketed_store(&mut store, &startup_keys, 90, |s, key, ticket| {
             s.commit(key, ticket);
             Ok(true)
         })?, 8);
@@ -1707,7 +1797,7 @@ mod tests {
 
         // Plain-incomplete width (both plain and spec rolled back): explicit verify also rejects cleanly.
         let mut plain_incomplete = TestBucketStore::new(-988, 60, 10, false);
-        assert_eq!(prewarm_bucketed_store(&mut plain_incomplete, &startup_keys, |s, key, ticket| {
+        assert_eq!(prewarm_bucketed_store(&mut plain_incomplete, &startup_keys, 60, |s, key, ticket| {
             s.commit(key, ticket);
             Ok(true)
         })?, 4);
@@ -1723,7 +1813,7 @@ mod tests {
 
         // (b) Already-warmed bucket width skips cleanly with zero new captures and returns cached count.
         let mut warmed = TestBucketStore::new(-989, 200, 10, false);
-        assert_eq!(prewarm_bucketed_store(&mut warmed, &startup_keys, |s, key, ticket| {
+        assert_eq!(prewarm_bucketed_store(&mut warmed, &startup_keys, 200, |s, key, ticket| {
             s.commit(key, ticket);
             Ok(true)
         })?, 10);
@@ -1741,7 +1831,7 @@ mod tests {
         // - With tight reserve, explicit verify rolls back partial spec keys, preserves plain FFN, and errors.
         let plain_only = bucketed_prewarm_keys(&templates, &[1, 4], false, 64, 64);
         let mut admit_ok = TestBucketStore::new(-990, 200, 10, false);
-        assert_eq!(prewarm_bucketed_store(&mut admit_ok, &plain_only, |s, key, ticket| {
+        assert_eq!(prewarm_bucketed_store(&mut admit_ok, &plain_only, 200, |s, key, ticket| {
             s.commit(key, ticket);
             Ok(true)
         })?, 8);
@@ -1756,7 +1846,7 @@ mod tests {
         assert!(admit_ok.warmed.contains(&(4, true)) && !admit_ok.width_is_incomplete(4, true));
 
         let mut admit_fail = TestBucketStore::new(-991, 90, 10, false);
-        assert_eq!(prewarm_bucketed_store(&mut admit_fail, &plain_only, |s, key, ticket| {
+        assert_eq!(prewarm_bucketed_store(&mut admit_fail, &plain_only, 90, |s, key, ticket| {
             s.commit(key, ticket);
             Ok(true)
         })?, 8);
@@ -1865,7 +1955,7 @@ mod tests {
                 Key { lane: 0, rank: 0, rows: 8, op: Op::Context { layer: 1, speculative: false } },
                 Key { lane: 0, rank: 0, rows: 8, op: Op::Context { layer: 1, speculative: true } },
             ];
-            let captured = prewarm_bucketed_store(&mut off_graphs, &ctx_keys, |store, key, ticket| {
+            let captured = prewarm_bucketed_store(&mut off_graphs, &ctx_keys, 8 << 20, |store, key, ticket| {
                 if matches!(key.op, Op::Context { speculative: true, .. }) {
                     // Simulate refusal of speculative Context key during startup.
                     let _ = ticket;
@@ -1930,7 +2020,7 @@ mod tests {
         //    rolls back on Attention(1, spec) error, leaving pre-existing plain FFN(0) intact.
         let mut mixed_store = TestBucketStore::new(-994, 200, 10, false);
         let plain_keys = [ffn0];
-        assert_eq!(prewarm_bucketed_store(&mut mixed_store, &plain_keys, |s, key, ticket| {
+        assert_eq!(prewarm_bucketed_store(&mut mixed_store, &plain_keys, 200, |s, key, ticket| {
             s.commit(key, ticket);
             Ok(true)
         })?, 1);
@@ -1950,7 +2040,7 @@ mod tests {
 
         // 3. Startup prewarm: FFN(0) captures, then FFN(1) errors -> FFN(0) rolls back & width marked incomplete.
         let mut startup_store = TestBucketStore::new(-995, 200, 10, false);
-        let err = prewarm_bucketed_store(&mut startup_store, &[ffn0, ffn1], |s, key, ticket| {
+        let err = prewarm_bucketed_store(&mut startup_store, &[ffn0, ffn1], 200, |s, key, ticket| {
             if key == ffn0 {
                 s.commit(key, ticket);
                 return Ok(true);
@@ -1979,7 +2069,7 @@ mod tests {
         let _startup = crate::shared::decode_graph::sites::startup(true);
         let mut store = TestBucketStore::new(-996, 200, 10, false);
         let startup_keys = [ffn0, ctx1_plain, attn0_spec, ctx1_spec];
-        let startup_captured = prewarm_bucketed_store(&mut store, &startup_keys, |s, key, ticket| {
+        let startup_captured = prewarm_bucketed_store(&mut store, &startup_keys, 200, |s, key, ticket| {
             s.commit(key, ticket);
             Ok(true)
         })?;
@@ -2013,6 +2103,7 @@ mod tests {
                 self.inner.width_is_incomplete(rows, speculative)
             }
             fn device_hard_stopped(&self) -> bool { self.inner.device_hard_stopped() }
+            fn measured_pool_bytes(&self) -> u64 { self.inner.measured_pool_bytes() }
             fn take_ticket(&mut self, key: &Key, pinned: bool) -> Option<CaptureTicket> {
                 if *key == self.deferred_key { return None; }
                 self.inner.take_ticket(key, pinned)
@@ -2182,6 +2273,178 @@ mod tests {
         let all = fit_bucketed_prewarm(full.clone(), &[180, 180], &boot);
         assert_eq!(all, full);
         check_invariants(&all, &[180, 180]);
+
+        Ok(())
+    }
+
+    fn capture_tracing_warnings<T>(f: impl FnOnce() -> T) -> (T, String) {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let writer = Capture(buf.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .without_time()
+            .with_writer(move || writer.clone())
+            .finish();
+        let out = tracing::subscriber::with_default(subscriber, f);
+        let log = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        (out, log)
+    }
+
+    #[test]
+    fn fit_bucketed_prewarm_warns_and_disables_on_rank_budget_length_mismatch() {
+        let keys = vec![Key { lane: 0, rank: 0, rows: 1, op: Op::Ffn(0) }];
+        let (fitted, log) = capture_tracing_warnings(|| {
+            fit_bucketed_prewarm(keys.clone(), &[100], &[10, 10])
+        });
+        assert!(fitted.is_empty());
+        assert!(
+            log.contains("Kimi bucketed prewarm rank/budget length mismatch; disabling bucketed prewarm")
+                && log.contains("bases=1")
+                && log.contains("bootstraps=2"),
+            "expected length-mismatch warning, got: {log:?}"
+        );
+
+        let (fitted2, log2) = capture_tracing_warnings(|| {
+            fit_bucketed_prewarm(keys, &[100, 100], &[10])
+        });
+        assert!(fitted2.is_empty());
+        assert!(log2.contains("bases=2") && log2.contains("bootstraps=1"), "got: {log2:?}");
+    }
+
+    #[test]
+    fn bucketed_prewarm_measured_pool_guard_stops_further_widths_above_base_bytes() -> Result<()> {
+        let templates = [
+            Key { lane: 0, rank: 0, rows: 1, op: Op::Ffn(0) },
+            Key { lane: 0, rank: 0, rows: 1, op: Op::Ffn(1) },
+            Key { lane: 0, rank: 0, rows: 1, op: Op::Attention { layer: 0, speculative: false } },
+            Key { lane: 0, rank: 0, rows: 1, op: Op::Attention { layer: 1, speculative: false } },
+        ];
+        // Width units in order: (1, false) [4], (4, false) [4], (4, true) [2], (8, false) [4], (8, true) [2].
+        let keys = bucketed_prewarm_keys(&templates, &[1, 4, 8], true, 64, 64);
+
+        // Case 1: Bucket 1 fits (4 * 15 = 60 <= 100); width (4, false) pushes measured pool to 120 > 100.
+        // Remaining widths (4, true), (8, false), (8, true) MUST NOT be captured and MUST remain runtime
+        // misses (not marked incomplete), with a warning logging measured_bytes and base_bytes.
+        let mut store1 = TestBucketStore::new(-9981, 10_000, 10, false);
+        let mut seen1 = Vec::new();
+        let (res1, log1) = capture_tracing_warnings(|| {
+            prewarm_bucketed_store(&mut store1, &keys, 100, |s, key, ticket| {
+                seen1.push(key);
+                s.commit(key, ticket);
+                s.bank.cache_measured(15);
+                Ok(true)
+            })
+        });
+        assert_eq!(res1?, 8, "only (1, false) and (4, false) should capture before stopping");
+        assert_eq!(store1.measured_pool_bytes(), 120);
+        assert!(store1.warmed.contains(&(1, false)) && store1.warmed.contains(&(4, false)));
+        assert!(!store1.warmed.contains(&(4, true)) && !store1.warmed.contains(&(8, false)));
+        assert!(store1.incomplete.is_empty(), "base_bytes-skipped widths must stay runtime misses, not incomplete");
+        assert!(seen1.iter().all(|k| k.rows <= 4 && !k.op.speculative()));
+        assert_eq!(store1.bank.count(|k| k.rows == 4 && k.op.speculative()), 0);
+        assert_eq!(store1.bank.count(|k| k.rows == 8), 0);
+        assert!(
+            log1.contains("measured_bytes=120")
+                && log1.contains("base_bytes=100")
+                && log1.contains("skipped_widths=3"),
+            "expected measured_bytes/base_bytes warning, got: {log1:?}"
+        );
+
+        // Case 2: Pinned bucket 1 itself pushes measured pool to 60 > 50 (base_bytes).
+        // Pinned bucket 1 MUST remain completely intact & warmed, while every non-pinned width stops
+        // and stays a runtime miss.
+        let mut store2 = TestBucketStore::new(-9982, 10_000, 10, false);
+        let mut seen2 = Vec::new();
+        let (res2, log2) = capture_tracing_warnings(|| {
+            prewarm_bucketed_store(&mut store2, &keys, 50, |s, key, ticket| {
+                seen2.push(key);
+                s.commit(key, ticket);
+                s.bank.cache_measured(15);
+                Ok(true)
+            })
+        });
+        assert_eq!(res2?, 4, "pinned bucket 1 must stay intact even when exceeding base_bytes");
+        assert_eq!(store2.measured_pool_bytes(), 60);
+        assert_eq!(store2.bank.count(|k| k.rows == 1), 4);
+        assert_eq!(store2.bank.count(|k| k.rows > 1), 0);
+        assert!(store2.warmed.contains(&(1, false)) && store2.warmed.len() == 1);
+        assert!(store2.incomplete.is_empty(), "skipped widths must stay runtime misses");
+        assert!(seen2.iter().all(|k| k.rows == 1));
+        assert!(
+            log2.contains("measured_bytes=60")
+                && log2.contains("base_bytes=50")
+                && log2.contains("skipped_widths=4"),
+            "expected measured_bytes/base_bytes warning, got: {log2:?}"
+        );
+
+        // Case 3: Exact equality `measured_bytes == base_bytes` (100 == 100 after (4, true)) does NOT
+        // stop early; (8, false) then pushes to 140 > 100 and stops before (8, true).
+        let mut store3 = TestBucketStore::new(-9983, 10_000, 10, false);
+        let (res3, log3) = capture_tracing_warnings(|| {
+            prewarm_bucketed_store(&mut store3, &keys, 100, |s, key, ticket| {
+                s.commit(key, ticket);
+                s.bank.cache_measured(10);
+                Ok(true)
+            })
+        });
+        assert_eq!(res3?, 14, "(1, false) + (4, false) + (4, true) + (8, false) = 14 keys");
+        assert_eq!(store3.measured_pool_bytes(), 140);
+        assert!(store3.warmed.contains(&(4, true)) && store3.warmed.contains(&(8, false)));
+        assert!(!store3.warmed.contains(&(8, true)));
+        assert!(store3.incomplete.is_empty());
+        assert_eq!(store3.bank.count(|k| k.rows == 8 && k.op.speculative()), 0);
+        assert!(
+            log3.contains("measured_bytes=140")
+                && log3.contains("base_bytes=100")
+                && log3.contains("skipped_widths=1"),
+            "expected warning before (8, true), got: {log3:?}"
+        );
+
+        // Case 4: Pinned-only keys exceeding base_bytes still stay intact and emit a warning (never silent).
+        let pinned_only = bucketed_prewarm_keys(&templates, &[1], false, 64, 64);
+        let mut store4 = TestBucketStore::new(-9984, 10_000, 10, false);
+        let (res4, log4) = capture_tracing_warnings(|| {
+            prewarm_bucketed_store(&mut store4, &pinned_only, 50, |s, key, ticket| {
+                s.commit(key, ticket);
+                s.bank.cache_measured(15);
+                Ok(true)
+            })
+        });
+        assert_eq!(res4?, 4);
+        assert!(store4.warmed.contains(&(1, false)) && store4.incomplete.is_empty());
+        assert!(
+            log4.contains("measured_bytes=60")
+                && log4.contains("base_bytes=50")
+                && log4.contains("skipped_widths=0"),
+            "expected final-width warning, got: {log4:?}"
+        );
+
+        // Case 5: Measured pool stays within base_bytes across all widths -> full prewarm, zero warning.
+        let mut store5 = TestBucketStore::new(-9985, 10_000, 10, false);
+        let (res5, log5) = capture_tracing_warnings(|| {
+            prewarm_bucketed_store(&mut store5, &keys, 200, |s, key, ticket| {
+                s.commit(key, ticket);
+                s.bank.cache_measured(10);
+                Ok(true)
+            })
+        });
+        assert_eq!(res5?, 16);
+        assert_eq!(store5.measured_pool_bytes(), 160);
+        assert_eq!(store5.warmed.len(), 5);
+        assert!(store5.incomplete.is_empty());
+        assert!(log5.is_empty(), "expected no warning within base_bytes, got: {log5:?}");
 
         Ok(())
     }

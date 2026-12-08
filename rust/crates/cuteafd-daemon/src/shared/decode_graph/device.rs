@@ -3307,6 +3307,11 @@ impl DeviceCache {
         self.charged >= self.reserve || self.measurement_failed || self.soft.limit == 0
     }
 
+    /// Cumulative measured physical graph-pool bytes settled on this device.
+    pub(super) fn charged_bytes(&self) -> u64 {
+        self.charged
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_diagnostic_settlement(
         &mut self,

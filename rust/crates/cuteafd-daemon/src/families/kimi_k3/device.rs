@@ -1364,7 +1364,7 @@ impl<'a> LocalLane<'a> {
     /// geometry. Returns how many executables were captured; a refusal only
     /// leaves that geometry lazy.
     pub(crate) fn warm_graphs(&mut self, keys: &[super::graphs::Key], rank: usize,
-        reserve: u64) -> Result<usize> {
+        reserve: u64, base_bytes: u64) -> Result<usize> {
         ensure!(!self.diagnostics_active() || self.eager_context_dsa_diagnostic(),
             "CUTEAFD_KIMI_DSA_DUMP/CUTEAFD_KIMI_DSA_SCORES refuse startup CUDA graph capture");
         self.check_startup_keys(keys, rank)?;
@@ -1375,7 +1375,7 @@ impl<'a> LocalLane<'a> {
             .and_then(|()| {
                 if self.eager_context_dsa_diagnostic() { return Ok(0); }
                 if self.decode_buckets_active {
-                    graphs.prewarm_bucketed(&stream, keys, |key| self.submit_startup_graph(key))
+                    graphs.prewarm_bucketed(&stream, keys, base_bytes, |key| self.submit_startup_graph(key))
                 } else {
                     graphs.prewarm(&stream, self.programs.graph_core(), self.programs.ranks, keys,
                         |key| self.submit_startup_graph(key))

@@ -405,6 +405,13 @@ impl<K: Hash + Eq + Clone + std::fmt::Debug, E> GraphBank<K, E> {
         })
     }
 
+    /// Cumulative measured physical graph-pool bytes settled on the attached device cache.
+    pub fn cache_charged(&self) -> u64 {
+        self.device.as_ref().map_or(0, |binding| {
+            binding.cache.lock().unwrap_or_else(|p| p.into_inner()).charged_bytes()
+        })
+    }
+
     /// A capture reservation independent of the bank borrow. Dropping it on any
     /// failed path cancels the ticket, without synchronizing a peer segment.
     pub fn cache_ticket(&mut self, key: &K, pinned: bool, estimate: Option<super::device::Estimate>) -> Option<CaptureTicket> {

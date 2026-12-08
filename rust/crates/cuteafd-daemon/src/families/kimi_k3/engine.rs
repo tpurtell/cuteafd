@@ -651,7 +651,7 @@ impl<'a> Engine<'a> {
             for (rank, local) in pair.iter_mut().enumerate() {
                 let binding = keys.iter().copied().filter(|key| key.lane == lane && key.rank == rank).collect::<Vec<_>>();
                 // Even an empty prewarm list must attach its lazy cache.
-                captured += local.warm_graphs(&binding, rank, reserves[rank])?;
+                captured += local.warm_graphs(&binding, rank, policies[rank].bytes, policies[rank].base_bytes)?;
             }
             // Keep TP2 ranks symmetric: if any rank could not completely admit a
             // bucketed width, roll back that unlaunched width on every rank in the lane.
