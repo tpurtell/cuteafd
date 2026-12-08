@@ -136,6 +136,34 @@ def k3_kv_programs(heads, max_rows, *, live=False):
             kwargs.update({"live_rows": True} if live else {})
             out.append((name, name, {"max_rows": max_rows, "kv_format": kv, **({"live_rows": True} if live else {})},
                         partial(a.compile_selected_gqa_aot, query_heads=heads, kv_heads=groups, kv_format=kv, **kwargs)))
+    return out + bms_kv_programs(a, heads, max_rows, live=live)
+
+
+# Opt-in BMS page values of the CSA layers (`GQA_KV_CACHE=i4m`, `i8:i4m`; RFC #402, #417).
+BMS_FORMATS = ("i4m", "i8:i4m")
+
+
+def bms_kv_programs(a, heads, max_rows, *, live=False):
+    """The CSA BMS programs the daemon binds (`step5/bms.rs` `programs`): per value the selected
+    reader (and its ``*_live`` twin) and both seals, from staging and from the launch rows. Their
+    plane writers are the K1 ``pack_int_kv_plane_{i8,i4}`` above. CSA runs on a whole owner, never
+    head-split, so only the 64-head ``step5`` family has them. A pin without the Step-5 BMS
+    kernels exports none, so a launch keeps failing closed."""
+    from functools import partial
+    if heads != 64 or not hasattr(a, "step5_bms_seal_programs"):
+        return []
+    groups = heads // 16
+    seals = {} if live else a.step5_bms_seal_programs(kv_heads=groups, head_dim=192)
+    out = []
+    for kv in BMS_FORMATS:
+        tag = kv.replace(":", "_")
+        name = f"csa_attention_kv_{tag}" + ("_live" if live else "")
+        extra = {"live_rows": True} if live else {}
+        out.append((name, name, {"max_rows": max_rows, "kv_format": kv, **extra},
+                    partial(a.compile_selected_gqa_aot, query_heads=heads, kv_heads=groups, kv_format=kv, **extra)))
+        for stem in () if live else ("bms_seal", "bms_seal_from"):
+            seal = f"{stem}_kv_{tag}"
+            out.append((seal, stem, {"kv_format": kv}, seals[f"step5_{seal}"]))
     return out
 
 

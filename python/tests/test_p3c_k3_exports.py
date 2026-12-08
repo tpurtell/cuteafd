@@ -276,3 +276,52 @@ def test_mimo_bms_pages_export_only_on_a_pin_with_their_kernels(exporter, monkey
     assert not any("i4m" in name for name in twins)
     if family in ("mimop", "mimop2"):
         assert "full_qkv_post_kv_i4_live" in twins
+
+
+@pytest.mark.parametrize("family", ("step5", "step52"))
+def test_step5_bms_pages_export_only_on_a_pin_with_their_kernels(exporter, monkeypatch, family):
+    """#417: a pin with the Step-5 BMS kernels adds, per BMS value, the CSA selected reader and
+    both seals, exactly the names the daemon binds (`step5/bms.rs` `programs`), on the 64-head
+    whole-owner family only (CSA never head-splits); a pin without them, the legacy worklist and
+    `step52` add none. Their plane writers are the K1 ones already exported."""
+    m, _ = exporter
+    _, without = worklist(m, family, True)
+    assert not any("i4m" in name for _, name, *_ in without)
+
+    calls = []
+
+    def seals(*, kv_heads, head_dim):
+        calls.append((kv_heads, head_dim))
+        return {f"step5_{stem}_kv_{kv.replace(':', '_')}": (lambda stem=stem, kv=kv: (stem, kv))
+                for kv in ("i4m", "i8:i4m") for stem in ("bms_seal", "bms_seal_from")}
+
+    monkeypatch.setattr(sys.modules["b12x.integration.cuteafd.region_attention"], "step5_bms_seal_programs", seals,
+                        raising=False)
+    _, entries = worklist(m, family, True)
+    added = {name: (fam, op, meta, build) for fam, name, op, meta, build in entries if "i4m" in name}
+    if family == "step52":
+        assert added == {} and calls == []
+        return
+    assert calls == [(4, 192)]
+    expected = {}
+    for kv in ("i4m", "i8:i4m"):
+        tag = "_kv_" + kv.replace(":", "_")
+        expected[f"csa_attention{tag}"] = (64, 4, 64, 4104, None, 192, kv)
+        for stem in ("bms_seal", "bms_seal_from"):
+            expected[stem + tag] = (stem, kv)
+    assert {name: build() for name, (*_, build) in added.items()} == expected
+    assert all(meta["kv_format"] in ("i4m", "i8:i4m") for _, _, meta, _ in added.values())
+    assert {m.program_stem(fam, name, op) for name, (fam, op, _, _) in added.items()} == {
+        "step5_csa_attention_kv_i4m", "step5_csa_attention_kv_i8_i4m",
+        "step5_bms_seal_kv_i4m", "step5_bms_seal_from_kv_i4m",
+        "step5_bms_seal_kv_i8_i4m", "step5_bms_seal_from_kv_i8_i4m"}
+    # The plane writers the BMS values use are the K1 ones.
+    assert {"pack_int_kv_plane_i8", "pack_int_kv_plane_i4"} <= {name for _, name, *_ in entries}
+    # The legacy shipping worklist never carries them.
+    _, legacy = worklist(m, family, False)
+    assert not any("i4m" in name for _, name, *_ in legacy)
+    # The live namespace twins the readers (the exact compile plus live_rows), never the seals.
+    step5 = sys.modules["export_b12x_step5_aot"]
+    twins = {name: build for name, _, _, build in step5.k3_kv_programs(64, 64, live=True) if "i4m" in name}
+    assert set(twins) == {"csa_attention_kv_i4m_live", "csa_attention_kv_i8_i4m_live"}
+    assert all(build.keywords["live_rows"] is True for build in twins.values())
