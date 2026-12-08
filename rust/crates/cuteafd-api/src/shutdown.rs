@@ -125,8 +125,8 @@ mod tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let router = drain.layer(crate::gateway::router(gateway));
-            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-            let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}/v1/{endpoint}?model=test")).await.unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, router).tcp_nodelay(true).await.unwrap() });
+            let (mut socket, _) = tokio_tungstenite::connect_async_with_config(format!("ws://{address}/v1/{endpoint}?model=test"), None, true).await.unwrap();
             let request = if endpoint == "responses" { json!({"type":"response.create","model":"test","input":"hi"}) }
                 else { json!({"type":"response.create"}) };
             socket.send(tokio_tungstenite::tungstenite::Message::Text(request.to_string())).await.unwrap();

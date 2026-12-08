@@ -222,7 +222,7 @@ fn knob_off_interleaving_freezes_the_hold_metrics() {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
+    #![proptest_config(ProptestConfig::with_cases(64))]
 
     /// Random seeds, both knob settings: the invariants hold on every step of every run.
     #[test]

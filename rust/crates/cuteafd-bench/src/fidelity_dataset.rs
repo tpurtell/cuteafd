@@ -1594,18 +1594,33 @@ mod tests {
     #[test]
     fn standard_split_is_sealed_stratified_and_order_independent() {
         use std::collections::{BTreeMap, BTreeSet};
+        #[derive(serde::Deserialize)]
+        struct RawPanel { windows: Vec<RawWindow> }
+        #[derive(serde::Deserialize)]
+        struct RawWindow { id: String, block: String, bucket: String, roles: Vec<String>, score_from: usize }
         let mut reference: Reference = serde_json::from_value(json!({"name":"synthetic", "models":[], "vocab":1,
             "schema":"cuteafd.fidelity.reference/2", "checkpoint":"test", "set_sha256":"sealed",
             "expect":{"top1_min":0.9,"kl_max":0.06}})).unwrap();
         // Real sealed V4.1 metadata tests buckets and role counts without external files/network.
-        let panel: Value = serde_json::from_str(include_str!("../../../../set/deepseek_v41/v2_20261005/windows.json")).unwrap();
-        for raw in panel["windows"].as_array().unwrap() {
-            let mut raw = raw.clone(); raw["tokens"] = json!(vec![0u32; raw["roles"].as_array().unwrap().len()]);
-            raw["positions"] = json!([]); raw["top_k"] = json!(1);
-            let mut w: Window = serde_json::from_value(raw).unwrap();
-            w.positions = (w.score_from..w.tokens.len()).map(|pos| CompactPosition {
+        let panel: RawPanel = serde_json::from_str(include_str!("../../../../set/deepseek_v41/v2_20261005/windows.json")).unwrap();
+        for raw in panel.windows {
+            let scored = &raw.roles[raw.score_from..];
+            let mut roles = Vec::with_capacity(scored.len() + 1);
+            roles.push("ctx".to_owned());
+            roles.extend(scored.iter().cloned());
+            let positions = (1..=scored.len()).map(|pos| CompactPosition {
                 pos, next:0, next_lp:0.0, top:vec![Top{id:0,lp:0.0}], tail_lp:f64::NEG_INFINITY }).collect();
-            reference.windows.push(w);
+            reference.windows.push(Window {
+                id: raw.id,
+                block: raw.block,
+                bucket: raw.bucket,
+                tokens: vec![0u32; roles.len()],
+                roles,
+                score_from: 1,
+                top_k: 1,
+                media: Vec::new(),
+                positions,
+            });
         }
         let seal = split().decode.iter().chain(&split().prefill).cloned().collect::<Vec<_>>().join("\n");
         assert_eq!(digest(seal.as_bytes()),STANDARD_SPLIT_SHA256);
@@ -1635,15 +1650,15 @@ mod tests {
         assert_eq!(standard_windows(&reference,"decode",true).unwrap().iter().map(|w| w.id.as_str()).collect::<Vec<_>>(), split().decode);
         assert_eq!(standard_windows(&reference,"decode",false).unwrap().len(),64);
         assert!(standard_windows(&reference,"prefill",false).is_err());
-        let saved = reference.clone();
-        reference.windows[0].block = "A".into();
+        let saved_block = std::mem::replace(&mut reference.windows[0].block, "A".into());
         assert!(standard_windows(&reference,"decode",true).is_err());
-        reference = saved.clone();
+        reference.windows[0].block = saved_block;
+        let saved_roles: Vec<Vec<String>> = reference.windows.iter().map(|w| w.roles.clone()).collect();
         for w in &mut reference.windows {
             if split().decode.contains(&w.id) { w.roles.fill("ctx".into()); }
         }
         assert!(standard_windows(&reference,"decode",true).is_err());
-        reference = saved.clone();
+        for (w, orig) in reference.windows.iter_mut().zip(&saved_roles) { w.roles = orig.clone(); }
         for w in &mut reference.windows {
             if split().decode.contains(&w.id) && w.block != "C" { w.roles.fill("gen".into()); }
         }
@@ -1651,16 +1666,16 @@ mod tests {
         assert!(standard_windows(&reference,"prefill",true).is_ok());
         // The decode half has 8,998 scored generated rows; keep exactly the floor, then one fewer.
         for keep in [STANDARD_GENERATED_MIN, STANDARD_GENERATED_MIN - 1] {
-            reference = saved.clone();
+            for (w, orig) in reference.windows.iter_mut().zip(&saved_roles) { w.roles = orig.clone(); }
             let mut excess = 8998 - keep;
             for w in reference.windows.iter_mut().filter(|w| split().decode.contains(&w.id)) {
-                for pos in w.positions.iter().map(|p| p.pos).collect::<Vec<_>>() {
-                    if excess > 0 && w.roles[pos] == "gen" { w.roles[pos] = "ctx".into(); excess -= 1; }
+                for p in &w.positions {
+                    if excess > 0 && w.roles[p.pos] == "gen" { w.roles[p.pos] = "ctx".into(); excess -= 1; }
                 }
             }
             assert_eq!(standard_windows(&reference,"decode",true).is_ok(), keep == STANDARD_GENERATED_MIN, "{keep}");
         }
-        reference = saved;
+        for (w, orig) in reference.windows.iter_mut().zip(saved_roles) { w.roles = orig; }
         for w in &mut reference.windows {
             if split().decode.contains(&w.id) { w.bucket = "2-8K".into(); }
         }

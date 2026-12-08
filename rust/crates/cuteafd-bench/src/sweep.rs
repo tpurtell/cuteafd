@@ -1891,80 +1891,105 @@ mod tests {
         // count, then checks an explicitly requested tail still fails strictly.
         for mismatch_at in [Some(3), Some(4), None] {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.set_nonblocking(true).unwrap();
             let address = listener.local_addr().unwrap();
             let done = Arc::new(AtomicBool::new(false));
             let stop = done.clone();
+            let chats = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let chats_srv = chats.clone();
             let server = std::thread::spawn(move || {
-                let mut chats = 0;
-                while !stop.load(Ordering::Relaxed) {
-                    let (mut socket, _) = match listener.accept() {
-                        Ok(connection) => connection,
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(std::time::Duration::from_millis(1)); continue;
+                let mut handlers = Vec::new();
+                while let Ok((socket, _)) = listener.accept() {
+                    if stop.load(Ordering::Relaxed) { break; }
+                    let stop_conn = stop.clone();
+                    let chats_conn = chats_srv.clone();
+                    handlers.push(std::thread::spawn(move || {
+                        let _ = socket.set_nodelay(true);
+                        socket.set_read_timeout(Some(std::time::Duration::from_millis(200))).unwrap();
+                        let mut writer = socket.try_clone().unwrap();
+                        let mut reader = BufReader::new(socket);
+                        let mut line = String::new();
+                        let mut bytes = Vec::new();
+                        loop {
+                            line.clear();
+                            match reader.read_line(&mut line) {
+                                Ok(0) => break,
+                                Ok(_) => {}
+                                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                                    if stop_conn.load(Ordering::Relaxed) { break; }
+                                    continue;
+                                }
+                                Err(_) if stop_conn.load(Ordering::Relaxed) => break,
+                                Err(e) => panic!("{e}"),
+                            }
+                            let path = line.split_whitespace().nth(1).unwrap().to_string();
+                            let mut length = 0;
+                            loop {
+                                line.clear(); reader.read_line(&mut line).unwrap();
+                                if line == "\r\n" { break; }
+                                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                                    length = value.trim().parse::<usize>().unwrap();
+                                }
+                            }
+                            bytes.resize(length, 0);
+                            reader.read_exact(&mut bytes).unwrap();
+                            let body: Value = if bytes.is_empty() { Value::Null } else { serde_json::from_slice(&bytes).unwrap() };
+                            let chat_body = if path == "/v1/bench/probe" { &body["body"] } else { &body };
+                            let count = || {
+                                let len = chat_body["messages"][0]["content"].as_str().unwrap().chars().count() as u64;
+                                let n = if len <= 200 { len * 40 } else { 8000 + (len - 200) };
+                                if mismatch_at.is_none() && n >= 8296 { n + 1 } else { n }
+                            };
+                            let (kind, reply) = match path.as_str() {
+                                "/v1/bench/count_tokens" => ("application/json", json!({"input_tokens": count(), "exact_token_count": true}).to_string()),
+                                "/v1/bench/status" => ("application/json", json!({"settings":[{
+                                    "name":"prefill-units", "value":"2752", "source":"resolved"
+                                }]}).to_string()),
+                                "/v1/chat/completions" => {
+                                    let n_chats = chats_conn.fetch_add(1, Ordering::SeqCst) + 1;
+                                    assert_eq!(body["stream"], true);
+                                    let actual = count();
+                                    if (3..=4).contains(&n_chats) { assert_eq!(actual, crate::prefill::CARD_TOKENS); }
+                                    let reported = if Some(n_chats) == mismatch_at { 8310 } else { actual };
+                                    let event = json!({"choices":[{"delta":{"content":"OK"}, "finish_reason":"stop"}],
+                                        "usage":{"prompt_tokens":reported, "completion_tokens":1}});
+                                    ("text/event-stream", format!("data: {event}\n\ndata: [DONE]\n\n"))
+                                }
+                                "/v1/bench/probe" => {
+                                    let n_chats = chats_conn.fetch_add(1, Ordering::SeqCst) + 1;
+                                    assert_eq!(body["spec"]["cold"], true);
+                                    let actual = count();
+                                    if (3..=4).contains(&n_chats) { assert_eq!(actual, crate::prefill::CARD_TOKENS); }
+                                    let reported = if Some(n_chats) == mismatch_at { 8310 } else { actual };
+                                    let chat = crate::client::Chat { timing: crate::report::StreamTiming {
+                                        prompt_tokens: reported, completion_tokens: 1, ..Default::default()
+                                    }, ..Default::default() };
+                                    ("application/json", serde_json::to_string(&chat).unwrap())
+                                }
+                                "/v1/stats" | "/v1/thermal" => ("application/json", "{}".into()),
+                                _ => panic!("unexpected request {path}"),
+                            };
+                            if write!(writer, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{reply}", reply.len()).is_err() {
+                                break;
+                            }
+                            if writer.flush().is_err() { break; }
                         }
-                        Err(e) => panic!("{e}"),
-                    };
-                    socket.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
-                    let mut reader = BufReader::new(&mut socket);
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    let path = line.split_whitespace().nth(1).unwrap().to_string();
-                    let mut length = 0;
-                    loop {
-                        line.clear(); reader.read_line(&mut line).unwrap();
-                        if line == "\r\n" { break; }
-                        if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
-                            length = value.trim().parse::<usize>().unwrap();
-                        }
-                    }
-                    let mut bytes = vec![0; length]; reader.read_exact(&mut bytes).unwrap();
-                    let body: Value = if bytes.is_empty() { Value::Null } else { serde_json::from_slice(&bytes).unwrap() };
-                    let chat_body = if path == "/v1/bench/probe" { &body["body"] } else { &body };
-                    let count = || {
-                        let n = 17 + chat_body["messages"][0]["content"].as_str().unwrap().chars().count() as u64 / 3;
-                        if mismatch_at.is_none() && n >= 8296 { n + 1 } else { n }
-                    };
-                    let (kind, reply) = match path.as_str() {
-                        "/v1/bench/count_tokens" => ("application/json", json!({"input_tokens": count(), "exact_token_count": true}).to_string()),
-                        "/v1/bench/status" => ("application/json", json!({"settings":[{
-                            "name":"prefill-units", "value":"2752", "source":"resolved"
-                        }]}).to_string()),
-                        "/v1/chat/completions" => {
-                            chats += 1;
-                            assert_eq!(body["stream"], true);
-                            let actual = count();
-                            if (3..=4).contains(&chats) { assert_eq!(actual, crate::prefill::CARD_TOKENS); }
-                            let reported = if Some(chats) == mismatch_at { 8310 } else { actual };
-                            let event = json!({"choices":[{"delta":{"content":"OK"}, "finish_reason":"stop"}],
-                                "usage":{"prompt_tokens":reported, "completion_tokens":1}});
-                            ("text/event-stream", format!("data: {event}\n\ndata: [DONE]\n\n"))
-                        }
-                        "/v1/bench/probe" => {
-                            chats += 1;
-                            assert_eq!(body["spec"]["cold"], true);
-                            let actual = count();
-                            if (3..=4).contains(&chats) { assert_eq!(actual, crate::prefill::CARD_TOKENS); }
-                            let reported = if Some(chats) == mismatch_at { 8310 } else { actual };
-                            let chat = crate::client::Chat { timing: crate::report::StreamTiming {
-                                prompt_tokens: reported, completion_tokens: 1, ..Default::default()
-                            }, ..Default::default() };
-                            ("application/json", serde_json::to_string(&chat).unwrap())
-                        }
-                        "/v1/stats" | "/v1/thermal" => ("application/json", "{}".into()),
-                        _ => panic!("unexpected request {path}"),
-                    };
-                    write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+                    }));
                 }
-                chats
+                for h in handlers { h.join().unwrap(); }
+                chats_srv.load(Ordering::SeqCst)
             });
             let client = Client::new(&format!("http://{address}"), None, Default::default());
             let mut hook: OnTimed = None;
             let mut skipped = Vec::new();
             let result = prefill(&client, &[crate::prefill::CARD_TOKENS], 32768,
                 &PrefillOptions::default(), &mut hook, &mut skipped);
-            if let Some(mismatch_at) = mismatch_at {
+            let shutdown = || {
                 done.store(true, Ordering::Relaxed);
+                let _ = std::net::TcpStream::connect(address);
+            };
+            if let Some(mismatch_at) = mismatch_at {
+                drop(client);
+                shutdown();
                 assert_eq!(server.join().unwrap(), mismatch_at);
                 let error = result.unwrap_err().to_string();
                 assert!(error.contains("requested 8192 prompt tokens but server reported 8310"), "{error}");
@@ -1985,7 +2010,8 @@ mod tests {
                 let error = prefill(&client, &[8296], 32768, &PrefillOptions::default(), &mut hook,
                     &mut Vec::new()).unwrap_err().to_string();
                 assert!(error.contains("16 deterministic corpus variants"), "{error}");
-                done.store(true, Ordering::Relaxed);
+                drop(client);
+                shutdown();
                 assert_eq!(server.join().unwrap(), 8);
             }
         }

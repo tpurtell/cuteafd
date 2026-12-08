@@ -31,18 +31,39 @@ pub fn with_fake_token_count(router: axum::Router) -> axum::Router {
 }
 
 /// A worker that streams 2 ms tokens and honours probes with fake rows.
+#[allow(dead_code)]
 pub fn fake_engine(receive: mpsc::Receiver<NativeRequest>) {
-    fake_engine_with_timing(receive, Duration::from_millis(2), 48, None);
+    fake_engine_with_timing(receive, Duration::from_millis(2), 48, None, None);
+}
+
+/// Fast worker with zero per-token sleep for tests that exercise request ordering,
+/// console-text toggling, or sweep hooks rather than synthetic token pacing.
+#[allow(dead_code)]
+pub fn fast_engine(receive: mpsc::Receiver<NativeRequest>) {
+    fake_engine_with_timing(receive, Duration::ZERO, 8, None, None);
 }
 
 /// The runner contract needs completion and report data, not a fake token
 /// speed curve. A first-request gate establishes the active-run premise
 /// deterministically; subsequent tokens need no per-token sleep. Other tests
 /// continue using fake_engine() and its timed stream.
+#[allow(dead_code)]
 pub fn fast_gated_engine(receive: mpsc::Receiver<NativeRequest>) -> std::sync::mpsc::Sender<()> {
     let (release, first_request) = std::sync::mpsc::channel();
-    fake_engine_with_timing(receive, Duration::ZERO, 8, Some(first_request));
+    fake_engine_with_timing(receive, Duration::ZERO, 8, Some(first_request), None);
     release
+}
+
+/// Like [`fast_gated_engine`], plus a signal sent as soon as the first request
+/// reaches the worker so shutdown/cancel tests can fire deterministically with no sleep.
+#[allow(dead_code)]
+pub fn fast_signalled_gated_engine(
+    receive: mpsc::Receiver<NativeRequest>,
+) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+    let (release_tx, first_request) = std::sync::mpsc::channel();
+    fake_engine_with_timing(receive, Duration::ZERO, 8, Some(first_request), Some(arrived_tx));
+    (arrived_rx, release_tx)
 }
 
 fn fake_engine_with_timing(
@@ -50,10 +71,14 @@ fn fake_engine_with_timing(
     token_delay: Duration,
     max_fake_tokens: usize,
     mut first_request: Option<std::sync::mpsc::Receiver<()>>,
+    mut first_arrived: Option<std::sync::mpsc::Sender<()>>,
 ) {
     cuteafd_bench::context::set_resolved("prefill-units", "2752");
     std::thread::spawn(move || {
         while let Some(job) = receive.blocking_recv() {
+            if let Some(arrived) = first_arrived.take() {
+                let _ = arrived.send(());
+            }
             if let Some(gate) = first_request.take() {
                 // Dropping the test sender on panic also releases the worker.
                 if gate.recv().is_err() { return; }

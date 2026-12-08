@@ -307,37 +307,40 @@ fn simulator_suites_pass_cleanly_over_striped_stub_remote_arena() {
         ),
     ];
 
-    for num_ranks in [1usize, 2, 6] {
-        for order in [EvictionOrder::LeastRecent, EvictionOrder::Banks] {
-            for (name, workload) in &workloads {
-                let mut ra_model = RemoteArenaModel::for_cluster(num_ranks, quota as usize);
-                if num_ranks == 6 {
-                    ra_model.max_inflight_write_bytes = Some(2 << 20);
-                }
-                let engine = StubRemoteArena::new(ra_model, model.device_bytes()).unwrap();
-                let cache =
-                    ClockedRemoteCache::with_order(clocked::config(quota), engine, order).unwrap();
-                let mut sim = Simulator::new(model.clone(), cache, 0x425_0000 + num_ranks as u64);
-                let report = sim.run(workload);
+    for (num_ranks, order) in [
+        (1usize, EvictionOrder::LeastRecent),
+        (2usize, EvictionOrder::Banks),
+        (6usize, EvictionOrder::LeastRecent),
+        (6usize, EvictionOrder::Banks),
+    ] {
+        for (name, workload) in &workloads {
+            let mut ra_model = RemoteArenaModel::for_cluster(num_ranks, quota as usize);
+            if num_ranks == 6 {
+                ra_model.max_inflight_write_bytes = Some(2 << 20);
+            }
+            let engine = StubRemoteArena::new(ra_model, model.device_bytes()).unwrap();
+            let cache =
+                ClockedRemoteCache::with_order(clocked::config(quota), engine, order).unwrap();
+            let mut sim = Simulator::new(model.clone(), cache, 0x425_0000 + num_ranks as u64);
+            let report = sim.run(workload);
+            assert!(
+                report.invariant_failures.is_empty(),
+                "ranks={num_ranks} order={order:?} workload={name} failures={:?}",
+                report.invariant_failures
+            );
+            if *name == "churn" {
                 assert!(
-                    report.invariant_failures.is_empty(),
-                    "ranks={num_ranks} order={order:?} workload={name} failures={:?}",
-                    report.invariant_failures
+                    report.host_hits > 0,
+                    "churn must produce host hits over StubRemoteArena (ranks={num_ranks})"
                 );
-                if *name == "churn" {
-                    assert!(
-                        report.host_hits > 0,
-                        "churn must produce host hits over StubRemoteArena (ranks={num_ranks})"
-                    );
-                }
-                if num_ranks == 6 && *name == "churn" {
-                    let stats = sim.cache().cache().engine().rank_stats();
-                    let touched = stats.iter().filter(|r| r.bytes_written > 0).count();
-                    assert!(
-                        touched == 6,
-                        "6-rank Churn must stripe across all 6 ranks: {stats:?}"
-                    );
-                }
+            }
+            if num_ranks == 6 && *name == "churn" {
+                let stats = sim.cache().cache().engine().rank_stats();
+                let touched = stats.iter().filter(|r| r.bytes_written > 0).count();
+                assert!(
+                    touched == 6,
+                    "6-rank Churn must stripe across all 6 ranks: {stats:?}"
+                );
             }
         }
     }

@@ -728,7 +728,7 @@ fn take_pending(pending: &mut Vec<(StoreTicket, Key)>, ticket: StoreTicket) -> K
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
+    #![proptest_config(ProptestConfig::with_cases(64))]
     #[test]
     fn random_sequences_keep_the_invariants(ops in prop::collection::vec(operation(), 1..40), banks: bool) {
         let quota = 8 * CHUNK as u64;

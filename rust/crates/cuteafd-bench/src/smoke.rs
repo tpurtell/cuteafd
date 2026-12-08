@@ -2984,11 +2984,11 @@ while True:
         let config = HashMap::from([("INSTANCE".into(), "cancel-slow".into())]);
         let mut log = File::create(root.path().join("entry.log")).unwrap();
         let started = Instant::now();
-        // Model the last second of cancel_all's shared 60 s budget: even the
-        // normal 60 s absence window must not restart the cancellation clock.
+        // Model the end of cancel_all's shared 60 s budget: even the normal 60 s
+        // absence window must not restart the remaining cancellation deadline.
         assert!(teardown_until("cancel-slow", &config, &mut log, &tools,
-            Some(started + Duration::from_secs(1))).is_err());
-        assert!(started.elapsed() < Duration::from_secs(2));
+            Some(started + Duration::from_millis(150))).is_err());
+        assert!(started.elapsed() < Duration::from_secs(1));
         assert!(started.elapsed() < Duration::from_secs(CANCEL_TEARDOWN_S));
     }
 
@@ -3119,10 +3119,12 @@ while True:
         drop(child);
         let hook = Hook { argv: vec!["sleep".into(), "20".into()], timeout_s: 1, required: false, cleanup: None, finish_timeout_s: None };
         let mut child = HookChild::spawn(&hook, "http://127.0.0.1", &log, &log, "observer", &inflight).unwrap();
+        assert!(child.deadline <= Instant::now() + Duration::from_secs(2));
+        child.deadline = Instant::now() + Duration::from_millis(120);
         let started = Instant::now();
         assert!(child.wait().is_err());
         drop(child);
-        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(started.elapsed() < Duration::from_secs(1));
         let _ = std::fs::remove_dir_all(root);
     }
 

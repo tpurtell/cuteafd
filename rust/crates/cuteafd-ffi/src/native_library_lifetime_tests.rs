@@ -755,7 +755,13 @@ fn synchronous_upload_chunks_preserve_bytes_odd_tails_and_fixed_peak_staging() -
     fixture.immediate_copies(&library)?;
     let capacity = 2 * SYNC_H2D_CHUNK_BYTES + 19;
     let mut dst = library.alloc_device_buffer(capacity, memory_ledger::TEST)?;
-    let source = (0..capacity).map(|index| ((index * 17 + index / 251) % 256) as u8).collect::<Vec<_>>();
+    // Exact period of `((index * 17 + index / 251) % 256) as u8` is 251 * 256 = 64,256 bytes.
+    const PERIOD: usize = 251 * 256;
+    let tile: Vec<u8> = (0..PERIOD).map(|index| ((index * 17 + index / 251) % 256) as u8).collect();
+    let mut source = vec![0u8; capacity];
+    for chunk in source.chunks_mut(PERIOD) {
+        chunk.copy_from_slice(&tile[..chunk.len()]);
+    }
     let mut output = vec![0; capacity];
     let mut peak = 0;
     for bytes in [1, SYNC_H2D_CHUNK_BYTES - 1, SYNC_H2D_CHUNK_BYTES,

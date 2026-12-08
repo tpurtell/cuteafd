@@ -797,9 +797,16 @@ mod device_free_tests {
     /// non-zero bytes, and those bytes still round-trip exactly.
     #[test]
     fn untouched_fake_device_memory_costs_no_host_ram() -> Result<()> {
-        const BYTES: usize = 1 << 30;
+        const BYTES: usize = 128 << 20;
         const WRITTEN: usize = 1 << 20;
-        const SLACK: usize = 64 << 20;
+        const SLACK: usize = 16 << 20;
+        let all_zero = |slice: &[u8]| -> bool {
+            // SAFETY: u128 has no invalid bit patterns; prefix/middle/suffix cover the entire slice.
+            let (prefix, words, suffix) = unsafe { slice.align_to::<u128>() };
+            prefix.iter().all(|&b| b == 0)
+                && words.iter().all(|&w| w == 0)
+                && suffix.iter().all(|&b| b == 0)
+        };
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.configure_memory(&library, 0, 4 * BYTES)?;
@@ -812,7 +819,7 @@ mod device_free_tests {
              *library.lib.get::<unsafe extern "C" fn(CuteafdDeviceBuffer, *const c_void, usize) -> i32>(b"cuteafd_copy_h2d")?)
         };
         /// Frees its live fixture allocation on drop, so a failed step never
-        /// leaves a GiB mapping in the process running the remaining tests.
+        /// leaves a large mapping in the process running the remaining tests.
         struct Allocation(CuteafdDeviceBuffer, unsafe extern "C" fn(*mut CuteafdDeviceBuffer) -> i32);
         impl Drop for Allocation {
             fn drop(&mut self) {
@@ -842,9 +849,9 @@ mod device_free_tests {
         library.cuda_zero_bytes(a, BYTES)?;
         let mut read = vec![0u8; BYTES];
         library.copy_d2h_quiescent(&mut read, b)?;
-        assert!(read.iter().all(|&byte| byte == 0));
+        assert!(all_zero(&read));
         let untouched = backed_bytes(&ranges)?;
-        assert!(untouched < SLACK, "2 GiB of zeroed fake device memory holds {untouched} bytes of host RAM");
+        assert!(untouched < SLACK, "256 MiB of zeroed fake device memory holds {untouched} bytes of host RAM");
 
         let offset = BYTES / 2 + 123;
         let pattern = (0..WRITTEN).map(|index| (index * 7 + 1) as u8).collect::<Vec<_>>();
@@ -858,13 +865,13 @@ mod device_free_tests {
         library.copy_d2h_quiescent(&mut back, view(b))?;
         assert_eq!(back, pattern);
         library.copy_d2h_quiescent(&mut back, CuteafdDeviceBuffer { bytes: WRITTEN, ..b })?;
-        assert!(back.iter().all(|&byte| byte == 0), "bytes outside the written range stay zero");
+        assert!(all_zero(&back), "bytes outside the written range stay zero");
         let written = backed_bytes(&ranges)?;
         assert!(written >= untouched + 2 * WRITTEN && written < SLACK + 4 * WRITTEN,
             "written fake device memory holds {written} bytes of host RAM (untouched {untouched})");
         library.cuda_zero_bytes(view(b), WRITTEN)?;
         library.copy_d2h_quiescent(&mut back, view(b))?;
-        assert!(back.iter().all(|&byte| byte == 0), "zeroing a written range clears it");
+        assert!(all_zero(&back), "zeroing a written range clears it");
         drop((a_owner, b_owner));
         Ok(())
     }

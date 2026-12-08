@@ -1,7 +1,7 @@
 //! The sweep's measurement window opens exactly once, after the first warm-up
 //! wave and before the first timed request (smoke's `window.open` hook).
 use super::common;
-use common::fake_engine;
+use common::fast_engine;
 use cuteafd_api::openai::{router_with_console, ConsoleHub, NativeLimits, NativeRequest};
 use serde_json::Value;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -25,7 +25,7 @@ async fn window_opens_after_warm_up_before_timed_requests() {
             }
         }
     });
-    fake_engine(forward);
+    fast_engine(forward);
     let router = router_with_console(queue, NativeLimits::default(), Arc::new(Mutex::new(Value::Null)),
         Duration::from_secs(5), ConsoleHub::disabled());
     let store = tempfile::tempdir().unwrap();
@@ -36,7 +36,7 @@ async fn window_opens_after_warm_up_before_timed_requests() {
     cuteafd_bench::ready(&listener);
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
-        axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
+        axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).tcp_nodelay(true).await.unwrap();
     });
     let (opened_at, sweep, refused) = tokio::task::spawn_blocking(move || {
         let opened_at = Arc::new(Mutex::new(Vec::new()));
@@ -70,7 +70,7 @@ async fn phase_logging_is_bounded_and_separate_from_inference() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
-        axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
+        axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).tcp_nodelay(true).await.unwrap();
     });
     tokio::task::spawn_blocking(move || {
         let agent = ureq::agent();

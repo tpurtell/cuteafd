@@ -1556,10 +1556,18 @@ Committed_AS:     1000000 kB\n"
         col_rows: u64,
     ) -> (Vec<tempfile::NamedTempFile>, [EngramTable; 2], EngramColumnMap) {
         let cols_per_layer = vec![col_rows; 24];
-        let total_rows = col_rows * 24;
+        make_compact_engram_tables_with_cols(encoding, strided, &cols_per_layer)
+    }
+
+    fn make_compact_engram_tables_with_cols(
+        encoding: EngramEncoding,
+        strided: bool,
+        cols_per_layer: &[u64],
+    ) -> (Vec<tempfile::NamedTempFile>, [EngramTable; 2], EngramColumnMap) {
+        let total_rows: u64 = cols_per_layer.iter().sum();
         let row_bytes = encoding.row_bytes();
         let column_map = EngramColumnMap::from_layer_columns(
-            &[&cols_per_layer[..], &cols_per_layer[..]],
+            &[cols_per_layer, cols_per_layer],
             row_bytes,
             3,
         )
@@ -1571,13 +1579,20 @@ Committed_AS:     1000000 kB\n"
             if strided {
                 assert_eq!(encoding, EngramEncoding::Fp8);
                 let f = tempfile::NamedTempFile::new().unwrap();
-                let mut buf = vec![0u8; total_rows as usize * row_bytes];
-                for row in 0..total_rows {
-                    let base = row as usize * row_bytes;
+                let mut rows_lut = vec![0u8; 251 * row_bytes];
+                for base in 0..251usize {
+                    let row_slice = &mut rows_lut[base * row_bytes..(base + 1) * row_bytes];
                     for c in 0..row_bytes {
-                        buf[base + c] =
-                            ((layer as u64 * 73 + row.wrapping_mul(31) + c as u64 * 7) % 251) as u8;
+                        row_slice[c] = ((base + c * 7) % 251) as u8;
                     }
+                }
+                let mut buf = vec![0u8; total_rows as usize * row_bytes];
+                let layer_base = (layer as u64 * 73) % 251;
+                for row in 0..total_rows {
+                    let key = ((layer_base + row.wrapping_mul(31)) % 251) as usize;
+                    let dst = row as usize * row_bytes;
+                    buf[dst..dst + row_bytes]
+                        .copy_from_slice(&rows_lut[key * row_bytes..(key + 1) * row_bytes]);
                 }
                 f.as_file().write_all_at(&buf, 0).unwrap();
                 // SAFETY: `files` keeps the temp file alive past the tables' lifetime.
@@ -1597,17 +1612,31 @@ Committed_AS:     1000000 kB\n"
                 let sb = encoding.scale_bytes();
                 let wf = tempfile::NamedTempFile::new().unwrap();
                 let sf = tempfile::NamedTempFile::new().unwrap();
+                let mut w_lut = vec![0u8; 241 * wb];
+                for base in 0..241usize {
+                    let row_slice = &mut w_lut[base * wb..(base + 1) * wb];
+                    for c in 0..wb {
+                        row_slice[c] = ((base + c * 3) % 241) as u8;
+                    }
+                }
+                let mut s_lut = vec![0u8; 199 * sb];
+                for base in 0..199usize {
+                    let row_slice = &mut s_lut[base * sb..(base + 1) * sb];
+                    for c in 0..sb {
+                        row_slice[c] = ((base + c * 11) % 199) as u8;
+                    }
+                }
                 let mut wbuf = vec![0u8; total_rows as usize * wb];
                 let mut sbuf = vec![0u8; total_rows as usize * sb];
+                let w_layer_base = (layer as u64 * 59) % 241;
+                let s_layer_base = (layer as u64 * 17) % 199;
                 for row in 0..total_rows {
-                    for c in 0..wb {
-                        wbuf[row as usize * wb + c] =
-                            ((layer as u64 * 59 + row.wrapping_mul(29) + c as u64 * 3) % 241) as u8;
-                    }
-                    for c in 0..sb {
-                        sbuf[row as usize * sb + c] =
-                            ((layer as u64 * 17 + row.wrapping_mul(13) + c as u64 * 11) % 199) as u8;
-                    }
+                    let wk = ((w_layer_base + row.wrapping_mul(29)) % 241) as usize;
+                    let wdst = row as usize * wb;
+                    wbuf[wdst..wdst + wb].copy_from_slice(&w_lut[wk * wb..(wk + 1) * wb]);
+                    let sk = ((s_layer_base + row.wrapping_mul(13)) % 199) as usize;
+                    let sdst = row as usize * sb;
+                    sbuf[sdst..sdst + sb].copy_from_slice(&s_lut[sk * sb..(sk + 1) * sb]);
                 }
                 wf.as_file().write_all_at(&wbuf, 0).unwrap();
                 sf.as_file().write_all_at(&sbuf, 0).unwrap();
@@ -1685,8 +1714,13 @@ Committed_AS:     1000000 kB\n"
             (EngramEncoding::Fp8, true),
             (EngramEncoding::Nvfp4, false),
         ] {
-            // 1,100 rows per column (> 1,024) exercises the exact 1,024-row sampling formula!
-            let (_files, tables, column_map) = make_compact_engram_tables(encoding, strided, 1100);
+            // Column 0 has 1,100 rows (> 1,024) to exercise the exact 1,024-row sampling formula and
+            // multi-op WR splitting; the other 23 columns have 32 rows each across all 48 columns / 3 ranks.
+            let mut cols_per_layer = vec![32u64; 24];
+            cols_per_layer[0] = 1100;
+            let rows_per_layer: u64 = cols_per_layer.iter().sum();
+            let (_files, tables, column_map) =
+                make_compact_engram_tables_with_cols(encoding, strided, &cols_per_layer);
             let local_reg = LiveHostRegistrar::new();
             let remote_reg = LiveHostRegistrar::new();
             let mut spark_arenas = setup_spark_arenas(&column_map, &remote_reg);
@@ -1736,10 +1770,10 @@ Committed_AS:     1000000 kB\n"
             assert_eq!(fill_report.encoding, encoding);
             assert_eq!(fill_report.row_bytes, encoding.row_bytes());
             assert_eq!(fill_report.total_columns, 48);
-            assert_eq!(fill_report.total_rows, 48 * 1100);
+            assert_eq!(fill_report.total_rows, 2 * rows_per_layer);
             assert_eq!(
                 fill_report.total_bytes,
-                48 * 1100 * encoding.row_bytes() as u64
+                2 * rows_per_layer * encoding.row_bytes() as u64
             );
             assert_eq!(failures.load(Ordering::Acquire), 0);
 
@@ -1810,7 +1844,7 @@ Committed_AS:     1000000 kB\n"
             assert_eq!(spot.columns_checked, 48);
             assert_eq!(
                 spot.rows_checked,
-                48 * ENGRAM_SPOT_CHECK_ROWS_PER_COLUMN as u64
+                2 * (ENGRAM_SPOT_CHECK_ROWS_PER_COLUMN as u64 + 23 * 32)
             );
             assert_eq!(
                 spot.bytes_checked,
@@ -1884,8 +1918,8 @@ Committed_AS:     1000000 kB\n"
             .unwrap();
 
             // Read 64 cached rows into RowCache slots + 32 uncached rows into registered scratch!
-            let cached_ids: Vec<u64> = (0..64).map(|i| i * 389).collect();
-            let uncached_ids: Vec<u64> = (0..32).map(|i| 100 + i * 719).collect();
+            let cached_ids: Vec<u64> = (0..64).map(|i| i * 29).collect();
+            let uncached_ids: Vec<u64> = (0..32).map(|i| 1 + i * 58).collect();
             let (mut pins, lookups) = tables[0].cache().acquire(&cached_ids, RowClass::Prefill);
             let slots: Vec<u32> = lookups
                 .iter()
@@ -2714,8 +2748,12 @@ Committed_AS:     1000000 kB\n"
     #[test]
     fn rank_zero_failure_drains_remaining_ranks_and_leaks_zero_dma_holds_or_scratch() {
         let _lifecycle = crate::remote_arena::mock::thp_lifecycle_test_guard();
+        let fixture = build_filled_spark_fixture(32);
+        let fast_cfg = EngineConfig {
+            drain_timeout: Duration::from_millis(20),
+            ..EngineConfig::default()
+        };
         for hang_rank2 in [false, true] {
-            let fixture = build_filled_spark_fixture(32);
             let (sink, failures) = test_failure_sink();
             let engines: Vec<_> = (0..3)
                 .map(|rank| {
@@ -2736,7 +2774,7 @@ Committed_AS:     1000000 kB\n"
                     Arc::new(Mutex::new(
                         RemoteArenaEngine::with_failure_sink(
                             backend,
-                            EngineConfig::default(),
+                            fast_cfg.clone(),
                             Arc::clone(&sink),
                         )
                         .unwrap(),
@@ -2828,12 +2866,16 @@ Committed_AS:     1000000 kB\n"
     #[test]
     fn start_read_submit_failure_timeout_and_early_drop_never_leak_dma_holds_or_scratch() {
         let _lifecycle = crate::remote_arena::mock::thp_lifecycle_test_guard();
+        let fixture = build_filled_spark_fixture(32);
+        let fast_cfg = EngineConfig {
+            drain_timeout: Duration::from_millis(20),
+            ..EngineConfig::default()
+        };
         let cached_ids = [0u64, 32, 64]; // ranks 0, 1, 2
         let uncached_ids = [1u64, 33, 65];
 
         // 1. `start_read` submit failure on rank 1 after rank 0 already submitted!
         {
-            let fixture = build_filled_spark_fixture(32);
             let (sink, _) = test_failure_sink();
             let engines: Vec<_> = (0..3)
                 .map(|rank| {
@@ -2853,7 +2895,7 @@ Committed_AS:     1000000 kB\n"
                     Arc::new(Mutex::new(
                         RemoteArenaEngine::with_failure_sink(
                             backend,
-                            EngineConfig::default(),
+                            fast_cfg.clone(),
                             Arc::clone(&sink),
                         )
                         .unwrap(),
@@ -2901,7 +2943,6 @@ Committed_AS:     1000000 kB\n"
 
         // 2. `finish` timeout on hung deferred ranks -> `#408` drains pending engines with zero leaks.
         {
-            let fixture = build_filled_spark_fixture(32);
             let (sink, failures) = test_failure_sink();
             let engines: Vec<_> = (0..3)
                 .map(|_| {
@@ -2916,7 +2957,7 @@ Committed_AS:     1000000 kB\n"
                     Arc::new(Mutex::new(
                         RemoteArenaEngine::with_failure_sink(
                             backend,
-                            EngineConfig::default(),
+                            fast_cfg.clone(),
                             Arc::clone(&sink),
                         )
                         .unwrap(),
@@ -2966,7 +3007,6 @@ Committed_AS:     1000000 kB\n"
 
         // 3 & 4. Early `Drop` of `ActiveRemoteEngramRead` (both healthy completion AND hung drain).
         for complete_async in [true, false] {
-            let fixture = build_filled_spark_fixture(32);
             let (sink, _) = test_failure_sink();
             let engines: Vec<_> = (0..3)
                 .map(|_| {
@@ -2981,7 +3021,7 @@ Committed_AS:     1000000 kB\n"
                     Arc::new(Mutex::new(
                         RemoteArenaEngine::with_failure_sink(
                             backend,
-                            EngineConfig::default(),
+                            fast_cfg.clone(),
                             Arc::clone(&sink),
                         )
                         .unwrap(),
@@ -3377,13 +3417,17 @@ Committed_AS:     1000000 kB\n"
             Duration::from_millis(2)
         );
 
+        let fixture = build_filled_spark_fixture(32);
+        let fast_cfg = EngineConfig {
+            drain_timeout: Duration::from_millis(20),
+            ..EngineConfig::default()
+        };
         let cached_ids = [0u64, 32, 64]; // ranks 0, 1, 2
         let uncached_ids = [1u64, 33, 65];
 
         // 1. Normal early-drop on hung engines with large `wait_timeout = 5s` must NOT stall
         //    for `REMOTE_ARENA_DRAIN_BOUND_MS` (500 ms); bounded by `DROP_DRAIN_POLL_GRACE` (5 ms).
         {
-            let fixture = build_filled_spark_fixture(32);
             let (sink, _) = test_failure_sink();
             let engines: Vec<_> = (0..3)
                 .map(|_| {
@@ -3398,7 +3442,7 @@ Committed_AS:     1000000 kB\n"
                     Arc::new(Mutex::new(
                         RemoteArenaEngine::with_failure_sink(
                             backend,
-                            EngineConfig::default(),
+                            fast_cfg.clone(),
                             Arc::clone(&sink),
                         )
                         .unwrap(),
@@ -3459,7 +3503,6 @@ Committed_AS:     1000000 kB\n"
         // 2. Panic unwinding skips `DROP_DRAIN_POLL_GRACE` (`Duration::ZERO`) and escalates
         //    directly to `#408` `fail_and_drain` after a single non-blocking poll check.
         {
-            let fixture = build_filled_spark_fixture(32);
             let (sink, _) = test_failure_sink();
             let engines: Vec<_> = (0..3)
                 .map(|_| {
@@ -3474,7 +3517,7 @@ Committed_AS:     1000000 kB\n"
                     Arc::new(Mutex::new(
                         RemoteArenaEngine::with_failure_sink(
                             backend,
-                            EngineConfig::default(),
+                            fast_cfg.clone(),
                             Arc::clone(&sink),
                         )
                         .unwrap(),
@@ -3557,7 +3600,6 @@ Committed_AS:     1000000 kB\n"
         // 3. `start_read` submit-failure on rank 1 with hung rank 0 and `wait_timeout = 5s`
         //    stays tightly bounded by `DROP_DRAIN_POLL_GRACE` and leaks zero holds.
         {
-            let fixture = build_filled_spark_fixture(32);
             let (sink, _) = test_failure_sink();
             let engines: Vec<_> = (0..3)
                 .map(|rank| {
@@ -3578,7 +3620,7 @@ Committed_AS:     1000000 kB\n"
                     Arc::new(Mutex::new(
                         RemoteArenaEngine::with_failure_sink(
                             backend,
-                            EngineConfig::default(),
+                            fast_cfg.clone(),
                             Arc::clone(&sink),
                         )
                         .unwrap(),

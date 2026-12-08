@@ -36,7 +36,7 @@ async fn share_run_completes_and_locks_out_other_clients() {
     cuteafd_bench::ready(&listener);
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
-        axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
+        axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).tcp_nodelay(true).await.unwrap();
     });
     let base2 = base.clone();
     let outcome = tokio::task::spawn_blocking(move || {
@@ -70,7 +70,7 @@ async fn share_run_completes_and_locks_out_other_clients() {
                 return (id, report);
             }
             assert!(Instant::now() < deadline, "the run did not finish");
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(10));
         }
     }).await.unwrap();
     let (id, report) = outcome;
@@ -115,7 +115,7 @@ async fn share_run_completes_and_locks_out_other_clients() {
             let status: Value = agent.get(&format!("{base3}/v1/bench/status")).set("Authorization", "Bearer integration-test-key").call().unwrap().into_json().unwrap();
             if status["active"].is_null() { break; }
             assert!(Instant::now() < deadline, "the run stayed active");
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(10));
         }
         let runs: Value = agent.get(&format!("{base3}/v1/bench/runs")).set("Authorization", "Bearer integration-test-key").call().unwrap().into_json().unwrap();
         assert_eq!(runs["runs"].as_array().unwrap().len(), 1);

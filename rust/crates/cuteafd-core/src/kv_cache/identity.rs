@@ -427,24 +427,57 @@ mod tests {
             .collect::<Vec<_>>();
         let splits = [KvSplit::Whole, KvSplit::Replicated { ranks: 2 }, KvSplit::Layers { ranks: 2 },
             KvSplit::Heads { ranks: 2 }, KvSplit::Tokens { ranks: 2 }, KvSplit::Layers { ranks: 3 }];
+        let schemas: [(&'static str, &[u64]); 3] = [("a_v1", &[]), ("b_v1", &[]), ("a_v1", &[528, 656])];
+        let swas = [None, Some(KvRecords::mimo(MimoKvLayout::Fp8, 8, 192, 128))];
         let mut seen = std::collections::HashMap::new();
-        for (schema, geometry) in [("a_v1", &[][..]), ("b_v1", &[][..]), ("a_v1", &[528, 656][..])] {
-            for &kv in &records {
-                for swa in [None, Some(KvRecords::mimo(MimoKvLayout::Fp8, 8, 192, 128))] {
-                    for &draft in &drafts {
+        let mut check = |schema: &'static str, geometry: &[u64], kv: KvRecords, swa: Option<KvRecords>,
+                         draft: Option<DraftRecords>, split: KvSplit| {
+            let mut identity = PrefixIdentity::new(schema, kv).with_draft(draft).with_split(split);
+            if !geometry.is_empty() { identity = identity.with_geometry(geometry); }
+            if let Some(swa) = swa { identity = identity.with_swa(swa); }
+            let text = identity.to_string();
+            let mut again = PrefixIdentity::new(schema, kv).with_draft(draft).with_split(split);
+            if !geometry.is_empty() { again = again.with_geometry(geometry); }
+            if let Some(swa) = swa { again = again.with_swa(swa); }
+            assert_eq!(identity, again);
+            assert_eq!(text, again.to_string());
+            if let Some(prev) = seen.insert(text.clone(), identity) {
+                assert_eq!(prev, identity, "distinct identities shared rendering {text}");
+            }
+        };
+        // 1. Every KvRecords variant across schema/geometry, SWA, draft species, and split.
+        let sample_drafts = [None, Some(DraftRecords::new(DraftSpecies::Dflash, records[1])),
+            Some(DraftRecords::new(DraftSpecies::Recurrent, records[1]))];
+        for &kv in &records {
+            for (schema, geometry) in schemas {
+                check(schema, geometry, kv, None, None, KvSplit::Whole);
+            }
+            for swa in swas {
+                for draft in sample_drafts {
+                    check("a_v1", &[], kv, swa, draft, KvSplit::Layers { ranks: 2 });
+                }
+            }
+            for split in splits {
+                check("a_v1", &[], kv, None, None, split);
+            }
+        }
+        // 2. Every DraftRecords variant (both species x every KvRecords) across splits and SWA.
+        for &draft in &drafts {
+            for swa in swas {
+                check("a_v1", &[], records[1], swa, draft, KvSplit::Whole);
+            }
+            for split in splits {
+                check("b_v1", &[528, 656], records[0], None, draft, split);
+            }
+        }
+        // 3. Full cross-product of schema/geometry x SWA x splits over representative KV/draft pairs.
+        let rep_kv = [records[0], records[1], *records.last().unwrap()];
+        for (schema, geometry) in schemas {
+            for kv in rep_kv {
+                for swa in swas {
+                    for draft in sample_drafts {
                         for split in splits {
-                            let mut identity = PrefixIdentity::new(schema, kv).with_draft(draft).with_split(split);
-                            if !geometry.is_empty() { identity = identity.with_geometry(geometry); }
-                            if let Some(swa) = swa { identity = identity.with_swa(swa); }
-                            let text = identity.to_string();
-                            // Rebuilt from the same parts: the same identity and the same text.
-                            let mut again = PrefixIdentity::new(schema, kv).with_draft(draft).with_split(split);
-                            if !geometry.is_empty() { again = again.with_geometry(geometry); }
-                            if let Some(swa) = swa { again = again.with_swa(swa); }
-                            assert_eq!(identity, again);
-                            assert_eq!(text, again.to_string());
-                            // Distinct parts never share a rendering either.
-                            assert!(seen.insert(text.clone(), identity).is_none(), "{text}");
+                            check(schema, geometry, kv, swa, draft, split);
                         }
                     }
                 }

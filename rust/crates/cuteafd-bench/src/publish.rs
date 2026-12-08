@@ -1694,7 +1694,47 @@ mod tests {
     fn current_exports_dry_render_matches_the_published_results() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let matrix = Matrix::load(&root.join(MATRIX_FILE)).unwrap();
-        let placed = scan(&root).unwrap();
+        let old: crate::smoke::Matrix = serde_json::from_str(&std::fs::read_to_string(
+            root.join("scripts/bench/release-smoke-v4.json")).unwrap()).unwrap();
+        // When every published current cell is explicitly pinned (the release
+        // matrix invariant), load only the pinned reports rather than parsing
+        // hundreds of superseded historical archives. If an unpinned current
+        // cell is introduced, fall back to a full scan.
+        let all_pinned = matrix.rows.iter().all(|row| row.cells.iter().all(|cell|
+            cell.status != Status::Current || cell.report.is_some()));
+        let placed = if all_pinned {
+            let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
+            for row in &matrix.rows {
+                for cell in &row.cells {
+                    if let Some(dir) = &cell.report { dirs.insert(dir.clone()); }
+                }
+            }
+            for entry in &matrix.mc_views {
+                for (_, path) in entry.views.ordered() {
+                    if let Some(dir) = path { dirs.insert(dir.to_path_buf()); }
+                }
+            }
+            for entry in &matrix.supplemental {
+                if let Some(dir) = &entry.cell.report { dirs.insert(dir.clone()); }
+            }
+            for entry in &matrix.retired { dirs.insert(entry.report.clone()); }
+            for entry in &old.retired {
+                if matches!(entry.name.as_str(), "ml4-exl3-min" | "ml4-exl3-max") {
+                    dirs.insert(entry.report.clone());
+                }
+            }
+            let mut placed: Vec<Placed> = dirs.into_iter().map(|dir| {
+                let path = root.join(&dir).join("report.json");
+                let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                let mut report: Report = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                crate::quality::reconcile(&mut report);
+                Placed { dir, report }
+            }).collect();
+            placed.sort_by(|a, b| b.report.created.cmp(&a.report.created).then(a.dir.cmp(&b.dir)));
+            placed
+        } else {
+            scan(&root).unwrap()
+        };
         let rendered = results(&placed, &matrix).unwrap();
         let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
         let existing = readme.split_once(RESULTS_BEGIN).unwrap().1.split_once(RESULTS_END).unwrap().0.trim();
@@ -1749,6 +1789,19 @@ mod tests {
             (parts.len() == 3 && parts.iter().all(|part| digits(part)))
                 .then(|| parts.into_iter().map(str::to_owned).collect())
         };
+        let tags_out = std::process::Command::new("git").arg("-C").arg(&root)
+            .args(["for-each-ref", "--format=%(refname:short)\t%(*objectname)\t%(objectname)", "refs/tags"])
+            .output().unwrap();
+        assert!(tags_out.status.success(), "git for-each-ref failed");
+        let tag_commits: BTreeMap<String, String> = String::from_utf8(tags_out.stdout).unwrap().lines()
+            .filter_map(|line| {
+                let mut parts = line.split('\t');
+                let name = parts.next()?.to_owned();
+                let peeled = parts.next()?;
+                let direct = parts.next()?;
+                let commit = if !peeled.is_empty() { peeled } else { direct };
+                Some((name, commit.to_owned()))
+            }).collect();
         for entry in &matrix.retired {
             let report = &placed.iter().find(|p| p.dir == entry.report).unwrap().report;
             let row = retired.lines().find(|line| line.contains(&format!("href=\"{}\"", link(&entry.report, "card.svg")))).unwrap();
@@ -1760,12 +1813,9 @@ mod tests {
                 let build = report.server.build.release.as_deref().unwrap();
                 let build_version = version(build.split_once("-rc").map_or(build, |(base, _)| base)).unwrap();
                 assert_eq!(&final_version[..2], &build_version[..2]);
-                let tag = std::process::Command::new("git").arg("-C").arg(&root)
-                    .args(["rev-parse", "--verify", &format!("refs/tags/{}^{{commit}}", entry.release)])
-                    .output().unwrap();
-                assert!(tag.status.success(), "{} must be a shipped tag", entry.release);
-                let commit = String::from_utf8(tag.stdout).unwrap();
-                assert!(Some(commit.trim()) == report.server.build.commit.as_deref()
+                let commit = tag_commits.get(&entry.release)
+                    .unwrap_or_else(|| panic!("{} must be a shipped tag", entry.release));
+                assert!(Some(commit.as_str()) == report.server.build.commit.as_deref()
                     || build.strip_prefix(&format!("{}-rc", entry.release))
                         .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|c| c.is_ascii_digit())),
                     "{} must belong to {}", entry.name, entry.release);
@@ -1779,8 +1829,6 @@ mod tests {
                 assert_eq!(date, &report.created[..10]);
             }
         }
-        let old: crate::smoke::Matrix = serde_json::from_str(&std::fs::read_to_string(
-            root.join("scripts/bench/release-smoke-v4.json")).unwrap()).unwrap();
         let current: crate::smoke::Matrix = serde_json::from_str(&std::fs::read_to_string(
             root.join("scripts/bench/release-smoke-v7.json")).unwrap()).unwrap();
         let pins = |entries: &[Retired]| entries.iter()
@@ -1924,7 +1972,7 @@ mod tests {
     /// the rule in force at publication rendered: the failure the renderer used
     /// to bake in, and `failing` (a check id, or `""`) left failing beside it.
     /// Returns the run's directory and the file names the run placed.
-    fn published_qwen_repo(root: &Path, algo: &str, failing: &str) -> (PathBuf, Vec<String>) {
+    fn published_qwen_repo(root: &Path, algo: &str, failing: &str, with_pngs: bool) -> (PathBuf, Vec<String>) {
         let report = crate::sample::qwen_nvfp4_max(&root.join("hub"), algo, failing);
         let dir = root.join("benchmarks/qwen4/2026-10-14-smoke-qwen38-nvfp4-max");
         std::fs::create_dir_all(&dir).unwrap();
@@ -1939,9 +1987,21 @@ mod tests {
         }
         // The rasterized exports carry the same verdict as the SVG, and are the
         // files a re-render must not leave stale.
-        for (name, svg) in [("card.png", &card), ("report.png", &full)] {
-            std::fs::write(dir.join(name), crate::render::png::png(svg, 1.0).unwrap()).unwrap();
-            placed.push(name.to_string());
+        if with_pngs {
+            static STALE_PNGS: std::sync::OnceLock<(Vec<u8>, Vec<u8>)> = std::sync::OnceLock::new();
+            let (card_png, report_png) = if failing.is_empty() {
+                let (c, r) = STALE_PNGS.get_or_init(|| (
+                    crate::render::png::png(&card, 1.0).unwrap(),
+                    crate::render::png::png(&full, 1.0).unwrap(),
+                ));
+                (c.clone(), r.clone())
+            } else {
+                (crate::render::png::png(&card, 1.0).unwrap(), crate::render::png::png(&full, 1.0).unwrap())
+            };
+            for (name, bytes) in [("card.png", card_png), ("report.png", report_png)] {
+                std::fs::write(dir.join(name), bytes).unwrap();
+                placed.push(name.to_string());
+            }
         }
         std::fs::write(dir.join("panel-baseline.svg"),
             crate::render::report::panel_svg(&report, "baseline")).unwrap();
@@ -1960,7 +2020,7 @@ mod tests {
     #[test]
     fn a_calibrated_nvfp4_card_publishes_as_informational_not_as_the_stored_failure() {
         let root = tempfile::tempdir().unwrap();
-        let (dir, placed) = published_qwen_repo(root.path(), "NVFP4", "");
+        let (dir, placed) = published_qwen_repo(root.path(), "NVFP4", "", true);
         let fixture = tree(&dir);
         let (readme, _, count) = publish(root.path(), &[], &qwen_matrix(root.path())).unwrap();
         assert_eq!(count, 1);
@@ -2013,7 +2073,7 @@ mod tests {
     /// showing the other.
     fn a_failing_gate_beside_a_reclassified_fidelity_check(failing: &str, title: &str, mark: &str) {
         let root = tempfile::tempdir().unwrap();
-        let (dir, _) = published_qwen_repo(root.path(), "NVFP4", failing);
+        let (dir, _) = published_qwen_repo(root.path(), "NVFP4", failing, false);
         let (readme, _, count) = publish(root.path(), &[], &qwen_matrix(root.path())).unwrap();
         assert_eq!(count, 1);
         // The aggregate: the fidelity check is informational, the gate is not.
@@ -2080,7 +2140,7 @@ mod tests {
             return;
         }
         let root = tempfile::tempdir().unwrap();
-        let (dir, _) = published_qwen_repo(root.path(), "NVFP4", "");
+        let (dir, _) = published_qwen_repo(root.path(), "NVFP4", "", false);
         let card = dir.join("card.svg");
         let stale = std::fs::read(&card).unwrap();
         std::fs::set_permissions(&card, std::fs::Permissions::from_mode(0o444)).unwrap();
@@ -2095,7 +2155,7 @@ mod tests {
         // The same numbers from a checkpoint whose experts are weight-only: the
         // bar stands, so every surface keeps showing the failure it was
         // published with, byte for byte.
-        let (dir, placed) = published_qwen_repo(root.path(), "W4A16_NVFP4", "");
+        let (dir, placed) = published_qwen_repo(root.path(), "W4A16_NVFP4", "", true);
         let before = tree(&dir);
         let card = std::fs::read_to_string(dir.join("card.svg")).unwrap();
         let (readme, _, _) = publish(root.path(), &[], &qwen_matrix(root.path())).unwrap();

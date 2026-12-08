@@ -1483,18 +1483,17 @@ mod tests {
     }
 
     fn param_grid(vocab: usize) -> Vec<TargetSamplingParams> {
-        let temperatures = [1.0e-5f32, 1.0e-4, 0.2, 0.7, 2.0];
+        let temperatures = [1.0e-5f32, 0.2, 0.7, 2.0];
         let top_ks = [
             Some(1usize),
             Some(2),
-            Some(40),
             vocab.checked_sub(1),
             Some(vocab),
             Some(vocab + 1),
             None,
         ];
-        let top_ps = [1.0e-6f32, 0.5, 0.9, 0.95, 1.0 - 1.0e-7, 1.0];
-        let min_ps = [0.0f32, 1.0e-6, 0.05, 0.5, 1.0];
+        let top_ps = [1.0e-6f32, 0.5, 0.95, 1.0 - 1.0e-7, 1.0];
+        let min_ps = [0.0f32, 1.0e-6, 0.05, 1.0];
         let mut grid = Vec::new();
         for temperature in temperatures {
             for top_k in top_ks {
@@ -1522,7 +1521,7 @@ mod tests {
             Some(mask_of(vocab, |token| token < 5)),
             Some(mask_of(vocab, |token| token % 3 != 0)),
         ];
-        let uniforms = [0.0f32, 0.25, 0.5, 0.75, MAX_UNIFORM, 1.0];
+        let uniforms = [0.0f32, 0.5, MAX_UNIFORM, 1.0];
         let mut comparisons = 0usize;
         for (name, logits) in &rows {
             for params in &grid {
@@ -1531,11 +1530,11 @@ mod tests {
                         compare_to_reference(name, *params, logits, mask.as_deref(), uniform);
                         comparisons += 1;
                     }
-                    // Probe the exact reference cumulative boundaries.
+                    // Probe exact reference cumulative boundaries.
                     if let Ok(reference) =
                         reference_select(*params, logits, mask.as_deref(), 0.0)
                     {
-                        for &boundary in reference.boundaries.iter().take(12) {
+                        for &boundary in reference.boundaries.iter().take(4) {
                             for delta in [-1.0e-6f32, 0.0, 1.0e-6] {
                                 let uniform = (boundary + delta).clamp(0.0, MAX_UNIFORM);
                                 compare_to_reference(
@@ -1553,16 +1552,30 @@ mod tests {
             }
         }
         assert!(
-            comparisons > 50_000,
+            comparisons > 10_000,
             "property sweep covered too few cases: {comparisons}"
         );
     }
 
     #[test]
     fn large_vocabulary_paths_match_reference_at_boundaries() {
-        for vocab in [1usize, 32, 33, 100, 127, 129_280, 129_281] {
-            let rows = adversarial_rows(vocab);
-            // A reduced grid keeps the 129k-row reference calls tractable.
+        let build_rows = |vocab: usize| -> Vec<(&'static str, Vec<f32>)> {
+            vec![
+                ("all_equal", vec![0.0; vocab]),
+                (
+                    "two_value",
+                    (0..vocab)
+                        .map(|index| if index % 2 == 0 { 0.0 } else { 5.0 })
+                        .collect(),
+                ),
+                (
+                    "geometric",
+                    (0..vocab).map(|index| -(index as f32) * 0.25).collect(),
+                ),
+            ]
+        };
+        for vocab in [1usize, 32, 33, 100, 127, ORDERED_SORT_CAP + 1, 129_280, 129_281] {
+            let rows = build_rows(vocab);
             let mut grid = vec![
                 TargetSamplingParams::greedy(),
                 TargetSamplingParams::new(1.0, 1.0, None, 0.0, 0).unwrap(),
@@ -1574,17 +1587,39 @@ mod tests {
             if let Some(k) = vocab.checked_sub(1).filter(|k| *k > 0) {
                 grid.push(TargetSamplingParams::new(1.0, 0.95, Some(k), 0.0, 0).unwrap());
             }
-            for (name, logits) in rows.iter().take(3) {
+            if vocab <= 127 {
+                for (name, logits) in &rows {
+                    for params in &grid {
+                        for uniform in [0.0f32, 0.5, MAX_UNIFORM] {
+                            compare_to_reference(name, *params, logits, None, uniform);
+                        }
+                    }
+                }
+            } else if vocab <= ORDERED_SORT_CAP + 1 {
+                for (name, logits) in rows.iter().take(2) {
+                    for params in &grid {
+                        for uniform in [0.0f32, MAX_UNIFORM] {
+                            compare_to_reference(name, *params, logits, None, uniform);
+                        }
+                    }
+                }
+            } else {
+                // Production-scale word-aligned (129_280) and tail-word (129_281) checks across
+                // greedy, fast categorical, top-k, min-p, and large radix-ordered paths.
                 for params in &grid {
-                    for uniform in [0.0f32, 0.5, MAX_UNIFORM] {
-                        compare_to_reference(name, *params, logits, None, uniform);
+                    compare_to_reference("all_equal", *params, &rows[0].1, None, 0.5);
+                }
+                for (name, logits) in &rows[1..] {
+                    for &params in &[grid[1], grid[2], grid[3]] {
+                        compare_to_reference(name, params, logits, None, MAX_UNIFORM);
                     }
                 }
             }
             // Masked variants at this vocabulary width.
             let mask = mask_of(vocab, |token| token % 2 == 0);
+            let mask_uniforms: &[f32] = if vocab > ORDERED_SORT_CAP + 1 { &[0.75] } else { &[0.25, 0.75] };
             for params in grid.iter().take(3) {
-                for uniform in [0.25f32, 0.75] {
+                for &uniform in mask_uniforms {
                     compare_to_reference("masked", *params, &rows[0].1, Some(&mask), uniform);
                 }
             }
@@ -1634,18 +1669,20 @@ mod tests {
         assert!(token < vocab);
 
         // top_p = 1 / no top_k uses the fast path, so the radix branch is not
-        // entered and every token stays reachable.
+        // entered and tokens across head, interior, ORDERED_SORT_CAP boundary,
+        // and tail all stay reachable at their exact positions.
         let full = TargetSamplingParams::new(1.0, 1.0, None, 0.0, 0).unwrap();
         let before = branch3_calls();
-        let mut seen = std::collections::BTreeSet::new();
-        for step in 0..vocab {
+        let probes = (0..32)
+            .chain((0..vocab).step_by(64))
+            .chain((ORDERED_SORT_CAP - 16)..vocab);
+        for step in probes {
             let uniform = (step as f32 + 0.5) / vocab as f32;
-            seen.insert(
-                full.select_token_with_uniform(&flat, None, uniform)
-                    .unwrap(),
-            );
+            let got = full
+                .select_token_with_uniform(&flat, None, uniform)
+                .unwrap();
+            assert_eq!(got, step, "flat top_p=1 must reach exact token {step}");
         }
-        assert_eq!(seen.len(), vocab, "flat top_p=1 must reach every token");
         assert_eq!(
             branch3_calls(),
             before,

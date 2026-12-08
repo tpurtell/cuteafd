@@ -2842,7 +2842,7 @@ mod tests {
 
     /// Test hook: shrink the per-attempt `Ready` bound so a lost reply shows in ms.
     fn shrunk(pending: PendingModelAdmission) -> PendingModelAdmission {
-        pending.with_ready_attempt(Duration::from_millis(300))
+        pending.with_ready_attempt(Duration::from_millis(80))
     }
 
     // The worker logs its acknowledgment but the `Ready` never reaches the coordinator (the reply
@@ -2891,7 +2891,7 @@ mod tests {
                 // The original reader observes EOF only after retry Start.
                 first.shutdown(std::net::Shutdown::Both)?;
                 drop(first);
-                std::thread::sleep(Duration::from_millis(80));
+                std::thread::sleep(Duration::from_millis(25));
                 acknowledge_model_admission(&mut retry, 0, &received, Some(&report))
             });
             let result = shrunk(start_model_admission(&[peer], &selection, Duration::from_secs(4))?).wait();
@@ -2918,12 +2918,12 @@ mod tests {
             let worker = scope.spawn(|| -> Result<()> {
                 let mut first = accept_test_connection(listener, Duration::from_secs(3))?;
                 let received = receive_worker_selection(&first, 0, Duration::from_secs(3))?;
-                std::thread::sleep(Duration::from_millis(900));
+                std::thread::sleep(Duration::from_millis(180));
                 acknowledge_model_admission(&mut first, 0, &received, Some(&report))
             });
             let (first, sent) = connect_and_start(peer, 0, &selection, timeout, 4000, &cancel, None)?;
             let result = await_ready(0, retry_peer, first, sent, &selection, timeout,
-                Duration::from_millis(250), &cancel);
+                Duration::from_millis(50), &cancel);
             worker.join().unwrap()?;
             assert_eq!(result?.admission, Some(report.clone()));
             Ok(())
@@ -2996,11 +2996,13 @@ mod tests {
         let selection = admission_selection();
         let owner = TestPeerOwner::bind(1)?;
         let (listener, peer) = (&owner.listeners[0], owner.peers[0]);
-        let timeout = Duration::from_secs(2);
+        let timeout = Duration::from_millis(400);
+        let done = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|scope| -> Result<()> {
             let worker = scope.spawn(|| {
                 let mut held = Vec::new();
                 while let Ok(stream) = accept_test_connection(listener, Duration::from_secs(3)) {
+                    if done.load(std::sync::atomic::Ordering::Acquire) { break; }
                     if receive_worker_selection(&stream, 0, Duration::from_secs(3)).is_ok() { held.push(stream); }
                 }
                 held.len()
@@ -3009,6 +3011,8 @@ mod tests {
             let error = shrunk(start_model_admission(&[peer], &selection, timeout)?).wait()
                 .expect_err("a Ready that never arrives must fail admission");
             let elapsed = started.elapsed();
+            done.store(true, std::sync::atomic::Ordering::Release);
+            let _ = TcpStream::connect(peer);
             let text = format!("{error:#}");
             let handshakes = worker.join().map_err(|_| anyhow::anyhow!("fake worker panicked"))?;
             assert!(elapsed < timeout + Duration::from_secs(1), "failed only after {elapsed:?}: {text}");
