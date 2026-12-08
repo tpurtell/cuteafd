@@ -1531,8 +1531,8 @@ impl ThpHostArena {
             admission.registration_estimate_bytes = actual_registration_bytes;
             admission.required_bytes = admission.required_bytes.saturating_add(extra_reg_bytes);
 
-            // Fail closed if partial/4 KiB MR registration metadata exceeds either the
-            // pre-allocation admission budget or live post-fault `/proc/meminfo` headroom.
+            // Fail closed if partial/4 KiB MR registration metadata exceeds the
+            // pre-allocation admission budget.
             if admission.admissible_bytes < admission.required_bytes {
                 return Err(ThpArenaError::InsufficientHeadroom {
                     required_bytes: admission.required_bytes,
@@ -1541,6 +1541,13 @@ impl ThpHostArena {
                     commit_available_bytes: admission.commit_available_bytes,
                 });
             }
+        } else {
+            admission.registration_estimate_bytes = actual_registration_bytes;
+        }
+
+        // Always verify live post-fault `/proc/meminfo` headroom against zone watermarks
+        // plus certified registration metadata, even when backing matches the initial estimate.
+        {
             let _admission_guard = thp_admission_lock();
             let mem = parse_meminfo(&sys.read_meminfo()?)?;
             let in_flight_bytes = IN_FLIGHT_THP_RESERVATION_BYTES.load(Ordering::Acquire);
@@ -1570,8 +1577,6 @@ impl ThpHostArena {
                     commit_available_bytes: live_commit_available,
                 });
             }
-        } else {
-            admission.registration_estimate_bytes = actual_registration_bytes;
         }
 
         if let Some(stats) = spark_collapse_stats {
@@ -3566,6 +3571,50 @@ Committed_AS:     1000000 kB\n"
                 } if required_bytes == 152 * 1024 && admissible_bytes == 100 * 1024
             ),
             "unexpected live-headroom error: {err_live:?}"
+        );
+        assert_eq!(unregistered_thp_bytes(), 0);
+        assert_eq!(in_flight_thp_reservation_bytes(), 0);
+        assert_eq!(
+            memory_ledger::allocations()
+                .into_iter()
+                .filter(|rec| rec.key.tag == tag)
+                .count(),
+            0
+        );
+
+        // 7. Unconditional live post-fault `/proc/meminfo` re-check when backing matches the
+        //    initial estimate (100% THP: actual_reg == initial_reg == 4 KiB):
+        //    Ample pre-allocation headroom (100 MiB), but post-fault live MemAvailable drops to
+        //    50 KiB — below `zone_high_low (80 KiB) + actual_reg (4 KiB) = 84 KiB`.
+        //    Must fail closed with InsufficientHeadroom and zero leaks!
+        let mut tight_live_full_thp = FragmentedSparkThpSystem::new([0, 1, 2], []);
+        tight_live_full_thp.post_collapse_meminfo = Some(
+            "\
+MemTotal:       196608000 kB\n\
+MemFree:               50 kB\n\
+MemAvailable:          50 kB\n\
+Inactive(file):         0 kB\n\
+CommitLimit:    196608000 kB\n\
+Committed_AS:     1000000 kB\n"
+                .into(),
+        );
+        let err_live_full = ThpHostArena::allocate_spark_remote_arena_with_system(
+            tag,
+            bytes_6m,
+            &tight_live_full_thp,
+        )
+        .err()
+        .expect("100% THP live post-fault headroom drop below zone + reg must fail closed");
+        assert!(
+            matches!(
+                err_live_full,
+                ThpArenaError::InsufficientHeadroom {
+                    required_bytes,
+                    admissible_bytes,
+                    ..
+                } if required_bytes == 84 * 1024 && admissible_bytes == 50 * 1024
+            ),
+            "unexpected 100%-THP live-headroom error: {err_live_full:?}"
         );
         assert_eq!(unregistered_thp_bytes(), 0);
         assert_eq!(in_flight_thp_reservation_bytes(), 0);
