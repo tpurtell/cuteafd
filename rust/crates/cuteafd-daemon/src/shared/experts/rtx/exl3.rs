@@ -246,12 +246,10 @@ fn validate_whole_package(package: &Path, rows: usize, policy: Exl3RowPolicy,
 
 fn validate_shard_package(package: &Path, rows: usize, policy: Exl3RowPolicy,
     selection: RtxSelectionPolicy, geometry: ExpertGeometry, intermediate: u64) -> Result<()> {
-    let expected_codebook = if package.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str())
-        .is_some_and(|s| s.ends_with("-mul1")) {
-        cuteafd_loader::Exl3Codebook::Mul1
-    } else {
-        cuteafd_loader::Exl3Codebook::Mcg
-    };
+    let package_name = package.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()).unwrap_or("");
+    let expected_codebook = [cuteafd_loader::Exl3Codebook::Mul1, cuteafd_loader::Exl3Codebook::Fitq].into_iter()
+        .find(|codebook| package_name.ends_with(codebook.package_suffix()))
+        .unwrap_or(cuteafd_loader::Exl3Codebook::Mcg);
     for path in selected_directories(package, rows, policy, selection)? {
         let meta: serde_json::Value = serde_json::from_slice(
             &crate::shared::experts::exl3::read_export_manifest_bytes(&path, Some(expected_codebook))?

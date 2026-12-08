@@ -491,9 +491,9 @@ fn is_routed_expert_tensor(name: &str) -> bool {
 }
 
 pub fn classify_routed_codebook(checkpoint: &Checkpoint) -> Result<Option<crate::formats::exl3_storage::Exl3Codebook>> {
-    crate::formats::exl3_storage::classify_routed_exl3_codebook(
+    crate::formats::exl3_storage::refuse_routed_fitq("Step-5", crate::formats::exl3_storage::classify_routed_exl3_codebook(
         checkpoint, "Step-5", is_routed_expert_tensor,
-    )
+    )?)
 }
 
 fn exl3_expert_module(

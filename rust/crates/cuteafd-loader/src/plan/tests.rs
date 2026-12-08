@@ -2974,6 +2974,38 @@ fn glm5_flash_mixed_exl3_tiers_share_one_package() {
     assert_eq!(report.expert_storage, Some(Exl3StorageSource::Headers));
 }
 
+/// The MC-FITQ form of `tensors`' routed EXL3 experts: `.mcg` becomes `.fitq`
+/// and each projection gains `fitq_srow` F16 `[N]` beside its `svh`.
+fn fitq_routed(tensors: &[Tensor]) -> Vec<Tensor> {
+    tensors.iter().flat_map(|(name, dtype, shape)| {
+        if !name.contains(".mlp.experts.") { return vec![(name.clone(), *dtype, shape.clone())]; }
+        if let Some(stem) = name.strip_suffix(".mcg") { return vec![(format!("{stem}.fitq"), *dtype, vec![])]; }
+        let mut members = vec![(name.clone(), *dtype, shape.clone())];
+        if let Some(stem) = name.strip_suffix(".svh") { members.push((format!("{stem}.fitq_srow"), *dtype, shape.clone())); }
+        members
+    }).collect()
+}
+
+/// FITQ routed experts are GLM 5.3 Flash only: GLM 5.3 refuses them by name
+/// and never synthesizes an expert package.
+#[test]
+fn glm5_refuses_fitq_routed_experts() {
+    let mut config = glm5_config();
+    config["quantization_config"] = exl3_compact(4);
+    config["quantization_config"]["codebook"] = json!("fitq");
+    let mut tensors = glm5_tensors(|_, _, _| Vec::new());
+    for expert in 0..256 {
+        for (projection, n, k) in [("gate_proj", 2048, 6144), ("up_proj", 2048, 6144), ("down_proj", 6144, 2048)] {
+            tensors.extend(exl3(&format!("model.layers.1.mlp.experts.{expert}.{projection}"), n, k, 4));
+        }
+    }
+    let report = plan(snapshot(config, &fitq_routed(&tensors)).path(), &sparks(6)).unwrap();
+    assert!(!report.executable(), "{}", render(&report));
+    assert!(report.experts.is_none(), "{:?}", report.experts.as_ref().map(|e| &e.package));
+    let reason = &rejected(&report, Component::RoutedExpert)[0];
+    assert!(reason.contains("FITQ routed experts run on GLM 5.3 Flash only"), "{reason}");
+}
+
 /// A standard exllamav3 GLM 5.3 Flash checkpoint: the exllamav3 config
 /// block, no storage map, uniform K4 with
 /// `[1]` MCG markers. Its experts run on the K3/K4 package with an empty K3
@@ -3094,22 +3126,39 @@ fn glm5_flash_standard_exllamav3_checkpoint_is_ready() {
     assert!(missing_msg.contains("refusing fallback to MCG"), "{missing_msg}");
     assert!(missing_msg.contains("--codebook mul1"), "{missing_msg}");
 
-    // FITQ routed experts fail closed in every query: no routed-expert kernel decodes FITQ,
-    // so the plan is not executable and no expert package is ever synthesized for them.
-    let fitq_tensors: Vec<_> = tensors.iter().flat_map(|(name, dtype, shape)| {
-        if !name.contains(".mlp.experts.") { return vec![(name.clone(), dtype.clone(), shape.clone())]; }
-        if let Some(stem) = name.strip_suffix(".mcg") { return vec![(format!("{stem}.fitq"), dtype.clone(), vec![])]; }
-        let mut members = vec![(name.clone(), dtype.clone(), shape.clone())];
-        if let Some(stem) = name.strip_suffix(".svh") { members.push((format!("{stem}.fitq_srow"), dtype.clone(), shape.clone())); }
-        members
-    }).collect();
+    // FITQ routed experts run on their own K4/K6 package (exl3-glmf-k46-fitq): a uniform
+    // K4 checkpoint resolves the (4,6) decoder tiers, never MCG/MUL1's K3/K4 programs.
+    // The package is RTX-local only: no Spark recipe, so a Spark-only plan cannot serve it.
     let mut fitq = config.clone();
     fitq["quantization_config"]["codebook"] = json!("fitq");
-    let fitq_report = plan(snapshot(fitq, &fitq_tensors).path(), &quant_options(4)).unwrap();
-    assert!(!fitq_report.executable(), "{}", render(&fitq_report));
-    assert!(fitq_report.experts.is_none(), "{:?}", fitq_report.experts.as_ref().map(|e| &e.package));
-    let reason = &rejected(&fitq_report, Component::RoutedExpert)[0];
-    assert!(reason.contains("FITQ"), "{reason}");
+    let fitq_dir = snapshot(fitq.clone(), &fitq_routed(&tensors));
+    let fitq_report = plan(fitq_dir.path(), &quant_options(4)).unwrap();
+    assert_eq!(component(&fitq_report, Component::RoutedExpert).status, Status::Ready, "{}", render(&fitq_report));
+    let contract = fitq_report.experts.as_ref().unwrap();
+    assert_eq!((contract.package.as_str(), contract.spark_worlds.as_slice()), ("glmf:exl3-k46-fitq", &[][..]));
+    assert!(!fitq_report.executable());
+    let fitq_catalog = crate::read_expert_catalog(fitq_dir.path()).unwrap();
+    let fitq_manifest = fitq_catalog.exl3().unwrap();
+    assert_eq!((fitq_manifest.codebook(), fitq_manifest.decoder_tiers()), (crate::Exl3Codebook::Fitq, &[4, 6][..]));
+    let detail = format!("{:#}", crate::placement::families::glm5_flash::expert_workspace(
+        &fitq_catalog, Some(&share.join("PROGRAMS.json")), 1, 1).unwrap_err());
+    assert!(detail.contains("export and install exl3-glmf-k46-fitq with --codebook fitq"), "{detail}");
+    // K6 tiers are admitted too; widths without a FITQ expert tier are not.
+    let k6: Vec<_> = tensors.iter().map(|(name, dtype, shape)| match name.strip_suffix(".trellis") {
+        Some(_) if name.contains(".mlp.experts.") => (name.clone(), *dtype, vec![shape[0], shape[1], 96]),
+        _ => (name.clone(), *dtype, shape.clone()),
+    }).collect();
+    let k6_report = plan(snapshot(fitq.clone(), &fitq_routed(&k6)).path(), &quant_options(4)).unwrap();
+    assert_eq!(component(&k6_report, Component::RoutedExpert).status, Status::Ready, "{}", render(&k6_report));
+    assert_eq!(k6_report.experts.as_ref().unwrap().package, "glmf:exl3-k46-fitq");
+    let k8: Vec<_> = tensors.iter().map(|(name, dtype, shape)| match name.strip_suffix(".trellis") {
+        Some(_) if name.contains(".mlp.experts.") => (name.clone(), *dtype, vec![shape[0], shape[1], 128]),
+        _ => (name.clone(), *dtype, shape.clone()),
+    }).collect();
+    let k8_report = plan(snapshot(fitq, &fitq_routed(&k8)).path(), &quant_options(4)).unwrap();
+    assert!(k8_report.experts.is_none());
+    let reason = &rejected(&k8_report, Component::RoutedExpert)[0];
+    assert!(reason.contains("K8"), "{reason}");
     let mul1_root = share.join("exl3/exl3-glmf-k34-mul1/rtx-tp1/m1");
     std::fs::create_dir_all(&mul1_root).unwrap();
     // Missing "codebook": "mul1" in v41_exl3.json fails closed.

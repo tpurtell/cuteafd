@@ -63,6 +63,11 @@ impl V41Exl3Projection {
         ]
     }
 
+    /// Stored members: trellis, suh, svh and the marker, plus FITQ's fitq_srow.
+    pub fn stored_tensors(&self) -> usize {
+        4 + usize::from(self.codebook == crate::formats::exl3_storage::Exl3Codebook::Fitq)
+    }
+
     pub fn trellis_bytes(&self) -> usize {
         self.input_features * self.output_features * self.bits / 8
     }
@@ -94,9 +99,12 @@ impl V41Exl3Projection {
                 vec![self.output_features],
                 self.output_features * 2,
             ),
-            "fitq" | "fitq_srow" => anyhow::bail!(
-                "{}: EXL3 FITQ routed experts are not supported (the w4a16 routed-expert kernels have no FITQ decode)",
-                tensor.name),
+            // FITQ's per-output row scale, copied raw beside the tier payload.
+            "fitq_srow" if self.codebook == crate::formats::exl3_storage::Exl3Codebook::Fitq => (
+                DType::F16,
+                vec![self.output_features],
+                self.output_features * 2,
+            ),
             marker if marker == self.codebook.marker() => (DType::I32, vec![], 4),
             _ => anyhow::bail!("unexpected EXL3 tensor {}", tensor.name),
         };
@@ -261,6 +269,13 @@ pub(crate) fn decoder_family(
     projections: &BTreeMap<String, V41Exl3Projection>,
 ) -> Result<Vec<usize>> {
     let mut bits: BTreeSet<_> = projections.values().map(|p| p.bits).collect();
+    // FITQ routed programs decode exactly t4 and t6: always the (4,6) pair,
+    // a uniform K4 or K6 checkpoint keeping the other tier empty.
+    if fitq_projections(projections) {
+        ensure!(!bits.is_empty() && bits.iter().all(|b| matches!(b, 4 | 6)),
+            "unsupported: EXL3 FITQ routed experts at K{:?} (FITQ expert tiers are t4 and t6)", bits);
+        return Ok(FITQ_DECODER_TIERS.to_vec());
+    }
     ensure!(
         !bits.is_empty() && bits.iter().all(|b| (2..=6).contains(b)),
         "EXL3 decoder family must contain K2..K6 projections"
@@ -277,13 +292,24 @@ pub(crate) fn decoder_family(
     Ok(bits.into_iter().collect())
 }
 
+/// The only routed-expert decoder tiers FITQ packages ship (`exl3-glmf-k46-fitq`).
+const FITQ_DECODER_TIERS: [usize; 2] = [4, 6];
+
+fn fitq_projections(projections: &BTreeMap<String, V41Exl3Projection>) -> bool {
+    projections.values().any(|p| p.codebook == crate::formats::exl3_storage::Exl3Codebook::Fitq)
+}
+
 /// The checkpoint's decoder tiers, or `preferred` (the tier pair the
-/// family's packages ship) when it covers every projection's bits.
+/// family's packages ship) when it covers every projection's bits. FITQ
+/// always resolves its own (4,6) pair.
 pub(crate) fn decoder_family_preferring(
     projections: &BTreeMap<String, V41Exl3Projection>,
     preferred: &[usize],
 ) -> Result<Vec<usize>> {
     let family = decoder_family(projections)?;
+    if fitq_projections(projections) {
+        return Ok(family);
+    }
     let covered = preferred.len() == 2
         && preferred[0] + 1 == preferred[1]
         && preferred.iter().all(|bits| (2..=6).contains(bits))
@@ -1169,6 +1195,61 @@ mod tests {
         assert_eq!(read_publication(&config, &[], shape, &k3, &[2, 3]).unwrap().decoder_tiers(), &[2, 3]);
         let (_, _, _, mixed) = deepseek_v4_publication_with(|name| if name.contains("down") { 4 } else { 3 }, &[1]);
         assert_eq!(read_publication(&config, &[], shape, &mixed, &[2, 3]).unwrap().decoder_tiers(), &[3, 4]);
+    }
+
+    /// The FITQ headers of `headers`: each `.mcg` becomes `.fitq` (holding the
+    /// width) and every projection gains `fitq_srow` F16 `[output_features]`.
+    pub(crate) fn fitq_headers(headers: &[SafetensorsTensorMetadata]) -> Vec<SafetensorsTensorMetadata> {
+        headers.iter().flat_map(|h| {
+            let mut out = vec![h.clone()];
+            if let Some(stem) = h.name.strip_suffix(".mcg") { out[0].name = format!("{stem}.fitq"); }
+            if let Some(stem) = h.name.strip_suffix(".svh") {
+                out.push(SafetensorsTensorMetadata { name: format!("{stem}.fitq_srow"), ..h.clone() });
+            }
+            out
+        }).collect()
+    }
+
+    /// FITQ routed experts load their row scales and always resolve the (4,6)
+    /// decoder pair, whatever the family's preferred MCG/MUL1 pair is.
+    #[test]
+    fn fitq_routed_experts_resolve_k46_and_validate_row_scales() {
+        let config = serde_json::json!({"quantization_config": {"quant_method": "exl3", "version": "0.0.43",
+            "bits": 4, "head_bits": 16, "codebook": "fitq", "scope": "routed_experts_only"}});
+        for (bits, preferred) in [(4, &[3, 4][..]), (6, &[3, 4]), (4, &[4, 5]), (6, &[5, 6]), (4, &[])] {
+            let (_, _, shape, mcg) = deepseek_v4_publication_with(|_| bits, &[]);
+            let parsed = read_publication(&config, &[], shape, &fitq_headers(&mcg), preferred).unwrap();
+            assert_eq!(parsed.codebook(), crate::Exl3Codebook::Fitq);
+            assert_eq!(parsed.decoder_tiers(), &[4, 6], "K{bits} preferring {preferred:?}");
+            assert_eq!(parsed.package_name("glmf"), "exl3-glmf-k46-fitq");
+        }
+        let (_, _, shape, mcg) = deepseek_v4_publication_with(|name| if name.contains("down") { 6 } else { 4 }, &[]);
+        let headers = fitq_headers(&mcg);
+        let parsed = read_publication(&config, &[], shape, &headers, &[3, 4]).unwrap();
+        assert_eq!(parsed.decoder_tiers(), &[4, 6]);
+        for tensor in headers.iter().filter(|h| h.name.contains(".experts.")) {
+            parsed.projections[tensor.name.rsplit_once('.').unwrap().0].validate_tensor(tensor).unwrap();
+        }
+        let srow = headers.iter().find(|h| h.name.ends_with("down_proj.fitq_srow")).unwrap();
+        let down = &parsed.projections[srow.name.rsplit_once('.').unwrap().0];
+        assert_eq!((srow.shape.as_slice(), srow.byte_length), (&[down.output_features][..], 2 * down.output_features as u64));
+        // A wrong-length row scale and a row scale on an MCG projection both fail.
+        let mut short = srow.clone();
+        short.shape = vec![down.output_features / 2];
+        short.byte_length /= 2;
+        assert!(down.validate_tensor(&short).is_err());
+        let mcg_down = V41Exl3Projection { codebook: crate::Exl3Codebook::Mcg, ..down.clone() };
+        assert!(mcg_down.validate_tensor(srow).is_err());
+        // FITQ widths outside t4/t6 never form a routed decoder family.
+        let mut k5 = parsed.projections.clone();
+        k5.values_mut().next().unwrap().bits = 5;
+        assert!(decoder_family(&k5).unwrap_err().to_string().contains("FITQ"));
+        let (_, _, shape, k3) = deepseek_v4_publication_with(|_| 4, &[]);
+        let mut k3 = fitq_headers(&k3);
+        let wide = k3.iter().position(|h| h.name.ends_with("down_proj.trellis")).unwrap();
+        k3[wide].shape[2] = 16 * 3;
+        k3[wide].byte_length = k3[wide].byte_length / 4 * 3;
+        assert!(read_publication(&config, &[], shape, &k3, &[3, 4]).is_err());
     }
 
     /// A storage map that disagrees with the headers is an error naming the

@@ -143,6 +143,7 @@ impl Exl3ReductionPlan {
             let codebook = match meta.get("codebook") {
                 None => "mcg",
                 Some(value) if value.as_str() == Some("mul1") => "mul1",
+                Some(value) if value.as_str() == Some("fitq") => "fitq",
                 Some(other) => anyhow::bail!("EXL3 export has invalid codebook {other}"),
             };
             let mut result = vec![meta["tile"].clone(), serde_json::Value::Array(threads),
@@ -214,7 +215,7 @@ struct Manifest {
     capacity: usize,
     top_k: usize,
     bits: Vec<usize>,
-    /// Absent for default MCG; `"mul1"` for MUL1 exports.
+    /// Absent for default MCG; `"mul1"` or `"fitq"` for MUL1 or FITQ exports.
     #[serde(default)]
     codebook: Option<String>,
     /// `null` for an unclamped SwiGLU (GLM).
@@ -308,6 +309,7 @@ impl Manifest {
         match self.codebook.as_deref() {
             None => Ok(cuteafd_loader::Exl3Codebook::Mcg),
             Some("mul1") => Ok(cuteafd_loader::Exl3Codebook::Mul1),
+            Some("fitq") => Ok(cuteafd_loader::Exl3Codebook::Fitq),
             Some("mcg") => anyhow::bail!("EXL3 export must omit default mcg codebook"),
             Some(other) => anyhow::bail!("unknown EXL3 codebook {other}"),
         }
@@ -336,6 +338,14 @@ impl Manifest {
         ensure!(codebook == layout.codebook,
             "EXL3 export codebook ({}) differs from checkpoint ({})",
             codebook.marker(), layout.codebook.marker());
+        if codebook == cuteafd_loader::Exl3Codebook::Fitq {
+            for tier in 0..layout.tiers.len() {
+                for (_, source) in &tier_weight_sources(codebook, tier)[4..] {
+                    ensure!(layout.buffers.iter().any(|buffer| &buffer.name == source),
+                        "FITQ EXL3 residency lacks its {source} row-scale table");
+                }
+            }
+        }
         let rows = self.descriptor_rows.unwrap_or(3);
         ensure!(layout.unit_map.is_some() == (rows == 7),
             "EXL3 compact storage/native contract mismatch");
@@ -474,6 +484,24 @@ impl<'a> Exl3Workspace<'a> {
         }
         Ok(())
     }
+}
+
+/// The resident buffers behind one tier's weight pointer fields. The
+/// `w13_global`/`w2_global` slots take FP32 unit scales for MCG/MUL1 and the
+/// tier's raw F16 `fitq_srow` tables for FITQ (the kernel applies srow * unit/2).
+fn tier_weight_sources(codebook: cuteafd_loader::Exl3Codebook, tier: usize) -> [(&'static str, String); 6] {
+    let (w13_global, w2_global) = match codebook {
+        cuteafd_loader::Exl3Codebook::Fitq => (format!("tier{tier}_w13_srow"), format!("tier{tier}_w2_srow")),
+        cuteafd_loader::Exl3Codebook::Mcg | cuteafd_loader::Exl3Codebook::Mul1 => ("unit_scales".into(), "unit_scales".into()),
+    };
+    [
+        ("w13", format!("tier{tier}_w13")),
+        ("w2", format!("tier{tier}_w2")),
+        ("w13_scales", "dummy_scales".into()),
+        ("w2_scales", "dummy_scales".into()),
+        ("w13_global", w13_global),
+        ("w2_global", w2_global),
+    ]
 }
 
 /// Bind per-layer rotation pointers according to the manifest's gatedness:
@@ -1036,14 +1064,8 @@ impl<'a> Exl3Execution<'a> {
                 ),
             ]);
             for (tier, counts) in weight.layout.projection_counts.iter().enumerate() {
-                for (field, source) in [
-                    ("w13", format!("tier{tier}_w13")),
-                    ("w2", format!("tier{tier}_w2")),
-                    ("w13_scales", "dummy_scales".into()),
-                    ("w2_scales", "dummy_scales".into()),
-                    ("w13_global", "unit_scales".into()),
-                    ("w2_global", "unit_scales".into()),
-                ] {
+                // validate_residency matched the export's codebook to this residency's.
+                for (field, source) in tier_weight_sources(weight.layout.codebook, tier) {
                     pointers.insert(format!("t{tier}_{field}_ptr"), weight.buffer(&source)?);
                 }
                 for (name, value) in [
@@ -1416,6 +1438,21 @@ mod tests {
             Exl3Execution::validate_planned_residency(root.path(), &layout, geometry)?;
             layout.codebook = cuteafd_loader::Exl3Codebook::Mcg;
             assert!(Exl3Execution::validate_planned_residency(root.path(), &layout, geometry).is_err());
+            // A FITQ export binds only a FITQ residency that carries every tier's row scales.
+            let mut fitq_meta = metadata.clone();
+            fitq_meta["codebook"] = serde_json::json!("fitq");
+            std::fs::write(&path, serde_json::to_vec(&fitq_meta)?)?;
+            assert!(Exl3Execution::validate_planned_residency(root.path(), &layout, geometry).is_err());
+            layout.codebook = cuteafd_loader::Exl3Codebook::Fitq;
+            assert!(Exl3Execution::validate_planned_residency(root.path(), &layout, geometry).is_err());
+            for tier in 0..2 {
+                for plane in ["w13", "w2"] {
+                    layout.buffers.push(V41Exl3ResidentBuffer { name: format!("tier{tier}_{plane}_srow"), bytes: 16, initial_words: vec![] });
+                }
+            }
+            Exl3Execution::validate_planned_residency(root.path(), &layout, geometry)?;
+            layout.buffers.truncate(1);
+            layout.codebook = cuteafd_loader::Exl3Codebook::Mcg;
             std::fs::write(&path, serde_json::to_vec(&metadata)?)?;
             // Exercise the worker's full capacity preflight with only metadata:
             // no native library, weight files, or device arenas exist here.
