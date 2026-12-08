@@ -293,6 +293,24 @@ fn publish_provenance(
     Ok(())
 }
 
+/// Whether admission's allocation `id` is a retained runtime owner that
+/// [`reconcile_runtime_inventory`] matches one-to-one against the runtime inventory: the
+/// cache, scratch, wave, head and target backings, the BMS writer operands, seal list and
+/// their pinned uploads, and the drafter's non-arena owners.
+fn retained_owner(id: &str) -> bool {
+    id.starts_with("hy4.cache.")
+        || id.starts_with("hy4.scratch.")
+        || id.starts_with("hy4.wave.")
+        || id.starts_with("hy4.head.")
+        || id.starts_with("hy4.target.")
+        || id.starts_with("hy4.peer.")
+        || id.starts_with("hy4.context_exchange.")
+        || id.starts_with("hy4.context_staging.")
+        || id.starts_with("hy4.bms.")
+        || id.starts_with("expert-usage.gpu")
+        || (id.starts_with("hy4/dfly2/") && !id.starts_with("hy4/dfly2/gpu"))
+}
+
 /// Reconcile every retained target weight arena and request/scratch/cache backing
 /// recorded by `Hy4Engine::inventory` against the solved `Hy4Inputs` admission plan.
 fn reconcile_runtime_inventory(
@@ -339,25 +357,13 @@ fn reconcile_runtime_inventory(
     );
 
     let contract = inputs.prepare(&plan.request)?;
-    let selected = |id: &str| {
-        id.starts_with("hy4.cache.")
-            || id.starts_with("hy4.scratch.")
-            || id.starts_with("hy4.wave.")
-            || id.starts_with("hy4.head.")
-            || id.starts_with("hy4.target.")
-            || id.starts_with("hy4.peer.")
-            || id.starts_with("hy4.context_exchange.")
-            || id.starts_with("hy4.context_staging.")
-            || id.starts_with("expert-usage.gpu")
-            || (id.starts_with("hy4/dfly2/") && !id.starts_with("hy4/dfly2/gpu"))
-    };
     let planned: BTreeMap<&str, &cuteafd_loader::placement::planner::Allocation> = plan
         .facts
         .allocations
         .iter()
         .filter(|a| {
             a.view.is_none()
-                && selected(&a.id)
+                && retained_owner(&a.id)
                 && a.lifetime.contains(Phase::Ready, contract.phase_order)
         })
         .map(|a| (a.id.as_str(), a))
@@ -1575,7 +1581,7 @@ mod tests {
             None,
             replies,
         );
-        let admitted = inputs.admit(req)?;
+        let admitted = inputs.admit(req.clone())?;
         let contract = inputs.prepare(&admitted.solved.request)?;
         let pages = admitted.solved.pool_tokens.div_ceil(admitted.solved.pool_page_rows);
 
@@ -1634,6 +1640,49 @@ mod tests {
             address: addr,
         });
         assert!(super::reconcile_runtime_inventory(&admitted.solved, &inputs, &weights_receipts, &extra).is_err());
+
+        // A BMS launch's writer operands, seal list and their pinned uploads are admitted owners
+        // the runtime inventory reports: they reconcile exactly, and none may go missing.
+        let bms_inputs = Hy4Inputs {
+            kv_format: MlaKvLayout::I4mRopeI8,
+            ..inputs.clone()
+        };
+        let bms = bms_inputs.admit(req.clone())?;
+        let bms_contract = bms_inputs.prepare(&bms.solved.request)?;
+        let bms_pages = bms.solved.pool_tokens.div_ceil(bms.solved.pool_page_rows);
+        let (mut bms_weights, mut bms_retained) = (Vec::new(), Vec::new());
+        for alloc in bms.solved.facts.allocations.iter().filter(|a| a.view.is_none()) {
+            if alloc.id.starts_with("hy4/target/gpu") {
+                bms_weights.push(Receipt { allocation: alloc.clone(), address: addr });
+            } else if super::retained_owner(&alloc.id)
+                && alloc.lifetime.contains(cuteafd_loader::placement::planner::Phase::Ready, bms_contract.phase_order)
+            {
+                let curve = bms_contract
+                    .components
+                    .iter()
+                    .find_map(|c| match &c.kind {
+                        ComponentKind::Allocation { template, .. } if template.id == alloc.id => Some(&c.bytes),
+                        _ => None,
+                    })
+                    .expect("contract curve");
+                let piece = curve.0.iter().find(|p| (p.first..=p.last).contains(&bms_pages)).unwrap();
+                let mut rec = alloc.clone();
+                rec.bytes = piece.bytes_at_first + piece.bytes_per_page * (bms_pages - piece.first);
+                bms_retained.push(Receipt { allocation: rec, address: addr });
+            } else {
+                continue;
+            }
+            addr += 0x1000;
+        }
+        let bms_owners = ["operands", "seal_list", "seal_list.upload", "uploads"].map(|owner| format!("hy4.bms.0.{owner}"));
+        for id in &bms_owners {
+            assert!(bms_retained.iter().any(|r| &r.allocation.id == id), "BMS owner {id} not admitted");
+        }
+        super::reconcile_runtime_inventory(&bms.solved, &bms_inputs, &bms_weights, &bms_retained)?;
+        for id in &bms_owners {
+            let without: Vec<_> = bms_retained.iter().filter(|r| &r.allocation.id != id).cloned().collect();
+            assert!(super::reconcile_runtime_inventory(&bms.solved, &bms_inputs, &bms_weights, &without).is_err());
+        }
         Ok(())
     }
 
