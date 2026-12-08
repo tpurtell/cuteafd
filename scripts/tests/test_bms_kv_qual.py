@@ -49,6 +49,10 @@ def write_sample_config(
     api_key_file: Path | None = None,
     instance: str | None = "qual-test",
 ) -> Path:
+    """A launch config; G10 plans need a server API key, so one is written unless given."""
+    if api_key_file is None:
+        api_key_file = tmp_path / "bench-api.key"
+        api_key_file.write_text("test-bench-key\n", encoding="utf-8")
     lines = [
         f"MODEL_ID={model_id}",
         "MODEL_REVISION=0123456789abcdef0123456789abcdef01234567",
@@ -2982,6 +2986,11 @@ def test_teardown_finishes_every_stop_before_a_signal_lands():
     def on_signal(signum, frame):
         raise KeyboardInterrupt(f"received signal {signum}")
 
+    # A live non-main thread (an HTTP or worker thread) leaves SIGTERM unblocked: the kernel
+    # delivers the process-directed signal there, and Python runs the handler on the main thread.
+    release = threading.Event()
+    helper = threading.Thread(target=release.wait, daemon=True)
+    helper.start()
     tracker = mod.TeardownTracker(run_subprocess=fake_run)
     tracker.register_stop("stop:a", ["stop-a"])
     tracker.register_stop("stop:b", ["stop-b"])
@@ -2991,8 +3000,11 @@ def test_teardown_finishes_every_stop_before_a_signal_lands():
             tracker.teardown_all()
     finally:
         signal.signal(signal.SIGTERM, previous)
+        release.set()
+        helper.join()
     assert ran == ["stop-b", "stop-a"]
     assert [event["label"] for event in tracker.events] == ["stop:b", "stop:a"]
+    assert signal.getsignal(signal.SIGTERM) is previous
 
 
 @pytest.mark.parametrize("evict_after, by_length, filler_chars, fillers, tokens, verdict", [
@@ -3098,3 +3110,89 @@ def test_remove_tree_command_removes_only_session_scratch_and_fails_loudly(tmp_p
     for _ in range(2):
         assert run(scratch).returncode == 0
     assert not scratch.exists() and root.is_dir()
+
+
+def _fidelity_run_artifact(*, kv: str, snapshot_rev: str, model_id: str, prefill_kv: str | None = None,
+                           prefill_snapshot_rev: str | None = None) -> dict[str, Any]:
+    """The `cuteafd bench fidelity run` artifact shape: the top-level `revision` is the reference
+    dataset's; each scored run records the served model, snapshot and KV format in its settings."""
+    dataset_rev = "0b1a914773c77072e768ee20ea2899806f554476"
+    payload = make_fidelity_verdict_payload(passed=True, include_prefill=True, tier="standard")
+    payload["dataset"] = {"revision": dataset_rev, "root_checkpoint": {"id": "org/Root", "revision": "d" * 40}}
+    payload["revision"] = dataset_rev
+    payload["text_checkpoint"] = "org/Root"
+
+    def run(kv_value: str, rev: str) -> dict[str, Any]:
+        snapshot = f"/hf/hub/models--org--x/snapshots/{rev}"
+        return {"checkpoint": model_id, "revision": dataset_rev, "settings": {
+            "model": model_id, "family": "hy4_flash", "snapshot": snapshot,
+            "settings": [{"name": "snapshot", "value": snapshot, "source": "cli"},
+                         {"name": "mla-kv-cache", "value": kv_value, "source": "cli"}]}}
+
+    payload["decode"] = run(kv, snapshot_rev)
+    payload["prefill"] = run(prefill_kv or kv, prefill_snapshot_rev or snapshot_rev)
+    return payload
+
+
+def test_fidelity_run_artifact_identity_comes_from_each_run_not_the_dataset_revision():
+    """Step 1f: the validator read the artifact's top-level (dataset) `revision` as the model's.
+    The served snapshot was the pinned one; each run's settings are the identity to check."""
+    mod = load_module()
+    model_id, rev = "org/Hy4-flash-Test", "cc72179113573d751ed3245e3e58d3640694378d"
+    expected = dict(expected_kv_format="i8", expected_kv_key="MLA_KV_CACHE", expected_model_id=model_id,
+                    expected_model_revision=rev, expected_tier="standard", strict_required=False)
+    meta = mod.validate_fidelity_artifact_metadata(
+        _fidelity_run_artifact(kv="i8", snapshot_rev=rev, model_id=model_id), **expected)
+    assert (meta["kv_format"], meta["model"], meta["revision"], meta["runs"]) == ("i8", model_id, rev, ["decode", "prefill"])
+    for kwargs, needle in (
+        (dict(prefill_snapshot_rev="f" * 40), "prefill: revision mismatch"),
+        (dict(prefill_kv="i4m:i8"), "prefill: kv_format mismatch"),
+        (dict(snapshot_rev="e" * 40), "decode: revision mismatch"),
+    ):
+        args = {"kv": "i8", "snapshot_rev": rev, "model_id": model_id, **kwargs}
+        with pytest.raises(ValueError, match=needle):
+            mod.validate_fidelity_artifact_metadata(_fidelity_run_artifact(**args), **expected)
+    # A run section that drops its identity fails even for a live (non-strict) artifact.
+    bare = _fidelity_run_artifact(kv="i8", snapshot_rev=rev, model_id=model_id)
+    del bare["prefill"]["settings"]["snapshot"]
+    bare["prefill"]["settings"]["settings"] = [{"name": "mla-kv-cache", "value": "i8"}]
+    with pytest.raises(ValueError, match="prefill: missing revision"):
+        mod.validate_fidelity_artifact_metadata(bare, **expected)
+
+
+def test_g10_plan_refuses_live_fidelity_without_an_api_key(tmp_path: Path):
+    """Step 1e: G10 live fidelity without the server key got 403 on /v1/bench/probe (a client
+    'Broken pipe') only after a full arm launch; the plan now refuses up front."""
+    mod = load_module()
+    cfg = tmp_path / "nokey.config"
+    write_sample_config(tmp_path, model_id="org/Hy4-flash-Test", spark_count=0)
+    cfg.write_text("".join(line for line in (tmp_path / "test-bms.config").read_text().splitlines(True)
+                           if not line.startswith("API_KEY_FILE=")), encoding="utf-8")
+
+    def plan(config: Path, *extra: str, env: dict[str, str] | None = None):
+        args = mod.build_parser().parse_args([
+            "--family", "hy4_flash", "--config", str(config), "--wip", "slot", "--bms-format", "i4m:i8",
+            "--stages", "g10-fidelity-memory", "--nonce-seed", "s", "--output-dir", str(tmp_path / "out"), *extra])
+        return mod.build_bms_qual_plan(args, session_id="g10-key", env=env or {}, repo_root=ROOT)
+
+    with pytest.raises(ValueError, match="G10 live fidelity for i8, i4m:i8 needs the server API key"):
+        plan(cfg)
+    assert plan(cfg, env={"CUTEAFD_API_KEY": "k"}).g10_arms
+    empty = tmp_path / "empty.key"
+    empty.write_text("\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="missing, unreadable or empty"):
+        plan(cfg, "--api-key-file", str(empty))
+    with pytest.raises(ValueError, match="missing, unreadable or empty"):
+        plan(cfg, "--api-key-file", str(tmp_path / "absent.key"))
+    assert plan(tmp_path / "test-bms.config").g10_arms
+    # Precomputed artifacts for every arm need no key; one live arm still does.
+    assert mod.require_g10_api_key(baseline_format="i8", bms_formats=["i4m:i8"], fidelity_baseline_json="b.json",
+                                   fidelity_candidate_json_map={"i4m:i8": "c.json"}, api_key_file=None, env={}) is None
+    with pytest.raises(ValueError, match="G10 live fidelity for i4m "):
+        mod.require_g10_api_key(baseline_format="i8", bms_formats=["i4m:i8", "i4m"], fidelity_baseline_json="b.json",
+                                fidelity_candidate_json_map={"i4m:i8": "c.json"}, api_key_file=None, env={})
+    # Other stages never need it.
+    args = mod.build_parser().parse_args([
+        "--family", "hy4_flash", "--config", str(cfg), "--wip", "slot", "--bms-format", "i4m:i8",
+        "--stages", "g8-invariance", "--nonce-seed", "s", "--output-dir", str(tmp_path / "out8")])
+    assert mod.build_bms_qual_plan(args, session_id="g8", env={}, repo_root=ROOT).g8_arms

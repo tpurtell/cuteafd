@@ -49,6 +49,7 @@ import secrets
 import shutil
 import shlex
 import signal
+import threading
 import statistics
 import subprocess
 import sys
@@ -1424,6 +1425,47 @@ def parse_stages(stages_csv: str) -> list[str]:
     return parts
 
 
+def require_g10_api_key(
+    *,
+    baseline_format: str,
+    bms_formats: Sequence[str],
+    fidelity_baseline_json: str | None,
+    fidelity_candidate_json_map: Mapping[str, str],
+    api_key_file: str | None,
+    env: Mapping[str, str] | None = None,
+) -> None:
+    """Refuses a G10 plan whose live fidelity arms could not authenticate.
+
+    `cuteafd bench fidelity run` calls the control-key-guarded `/v1/bench/probe`; without the
+    server API key it gets 403 (seen by the client as a broken pipe) after a full arm launch.
+    The harness passes the topology's `API_KEY_FILE` (`--api-key-file`); the CLI also reads
+    `CUTEAFD_API_KEY`. Arms with a precomputed `--fidelity-*-json` artifact need neither.
+    """
+    live = [baseline_format] if not fidelity_baseline_json else []
+    live += [fmt for fmt in bms_formats if not fidelity_candidate_json_map.get(fmt)]
+    if not live:
+        return
+    environ = os.environ if env is None else env
+    if api_key_file:
+        path = Path(api_key_file).expanduser()
+        try:
+            readable = bool(path.read_text(encoding="utf-8").strip())
+        except OSError:
+            readable = False
+        if not readable:
+            raise ValueError(
+                f"G10 live fidelity for {', '.join(live)}: API_KEY_FILE {str(path)!r} is missing, unreadable or empty"
+            )
+        return
+    if environ.get("CUTEAFD_API_KEY", "").strip():
+        return
+    raise ValueError(
+        f"G10 live fidelity for {', '.join(live)} needs the server API key (/v1/bench/probe answers 403 "
+        "without it): set API_KEY_FILE in the config or pass --api-key-file, export CUTEAFD_API_KEY, "
+        "or bind precomputed --fidelity-*-json artifacts"
+    )
+
+
 def resolve_nonce_seed(cli_seed: str | None, env: Mapping[str, str] | None = None) -> str:
     """Enforces an explicit non-empty CUTEAFD_BENCH_NONCE_SEED (CLI --nonce-seed or env)."""
     environ = os.environ if env is None else env
@@ -1829,6 +1871,15 @@ def build_bms_qual_plan(
         peer_ips_override=args.peer_ips,
         api_key_file_override=args.api_key_file,
     )
+    if "g10-fidelity-memory" in stages:
+        require_g10_api_key(
+            baseline_format=baseline_format,
+            bms_formats=bms_formats,
+            fidelity_baseline_json=fidelity_baseline_json,
+            fidelity_candidate_json_map=fidelity_candidate_json_map,
+            api_key_file=topology.api_key_file,
+            env=env,
+        )
     effective_config_path, effective_config_text = synthesize_effective_config(
         config_path,
         config,
@@ -2899,51 +2950,41 @@ def validate_fidelity_artifact_metadata(
     strict_required: bool = True,
     source_label: str = "fidelity artifact",
 ) -> dict[str, Any]:
-    """Validates recorded `kv_format`/`format`, `model`/`revision`, and `tier` against the qualified arm."""
+    """Validates recorded `kv_format`/`format`, `model`/`revision`, and `tier` against the qualified arm.
+
+    A `cuteafd bench fidelity run` artifact records each scored run's server identity under
+    `<decode|prefill>.settings` (the CuteAFD Run.settings shape), and its top-level `revision` is
+    the reference dataset's (`dataset.revision`), not the served checkpoint's. Such artifacts are
+    checked per run section; every section must match the arm.
+    """
     kv_lower = expected_kv_key.lower()
     kv_dash = kv_lower.replace("_", "-")
-    recorded_format = _extract_fidelity_setting(
-        payload,
-        ("kv_format", "kv-format", "format", expected_kv_key, kv_lower, kv_dash),
-    )
-    recorded_model = _extract_fidelity_setting(payload, ("model", "model_id", "checkpoint"))
-    recorded_revision = _extract_fidelity_setting(payload, ("revision", "model_revision"))
-    if recorded_revision is None:
-        snapshot = _extract_fidelity_setting(payload, ("snapshot",))
-        if snapshot and "/snapshots/" in snapshot:
-            tail = snapshot.rsplit("/snapshots/", 1)[1].strip("/").split("/", 1)[0]
-            if tail:
-                recorded_revision = tail
+    format_names = ("kv_format", "kv-format", "format", expected_kv_key, kv_lower, kv_dash)
     recorded_tier = _extract_fidelity_setting(payload, ("tier",))
+    runs = _fidelity_run_sections(payload)
+    identities = (
+        [(f"{name}: ", _recorded_fidelity_identity(run, format_names, revision_keys=("model_revision",)))
+         for name, run in runs]
+        if runs
+        else [("", _recorded_fidelity_identity(payload, format_names, revision_keys=("revision", "model_revision")))]
+    )
 
+    # A fidelity-run artifact always records its runs' identity: a missing field there fails.
+    strict_identity = strict_required or bool(runs)
     errors: list[str] = []
-    if recorded_format is None:
-        if strict_required:
-            errors.append(
-                f"missing kv_format/format metadata (expected {expected_kv_format!r} / {expected_kv_key})"
-            )
-    elif recorded_format.lower() != expected_kv_format.strip().lower():
-        errors.append(
-            f"kv_format mismatch: artifact records {recorded_format!r}, expected {expected_kv_format!r}"
+    for prefix, (recorded_format, recorded_model, recorded_revision) in identities:
+        _check_fidelity_identity(
+            errors,
+            prefix,
+            recorded_format=recorded_format,
+            recorded_model=recorded_model,
+            recorded_revision=recorded_revision,
+            expected_kv_format=expected_kv_format,
+            expected_kv_key=expected_kv_key,
+            expected_model_id=expected_model_id,
+            expected_model_revision=expected_model_revision,
+            strict_required=strict_identity,
         )
-
-    if recorded_model is None:
-        if strict_required:
-            errors.append(f"missing model/checkpoint metadata (expected {expected_model_id!r})")
-    elif recorded_model != expected_model_id.strip():
-        errors.append(f"model mismatch: artifact records {recorded_model!r}, expected {expected_model_id!r}")
-
-    if expected_model_revision.strip():
-        if recorded_revision is None:
-            if strict_required:
-                errors.append(
-                    f"missing revision/model_revision metadata (topology pins {expected_model_revision!r})"
-                )
-        elif recorded_revision != expected_model_revision.strip():
-            errors.append(
-                f"revision mismatch: artifact records {recorded_revision!r}, expected {expected_model_revision!r}"
-            )
-
     allowed_tiers = {
         "standard": {"standard", "standard-v2"},
         "quick": {"quick"},
@@ -2960,12 +3001,89 @@ def validate_fidelity_artifact_metadata(
     if errors:
         raise ValueError(f"{source_label} metadata validation failed: {'; '.join(errors)}")
 
+    recorded_format, recorded_model, recorded_revision = identities[0][1]
     return {
         "kv_format": recorded_format,
         "model": recorded_model,
         "revision": recorded_revision,
         "tier": recorded_tier,
+        "runs": [name for name, _run in runs],
     }
+
+
+FIDELITY_RUN_SECTIONS = ("decode", "prefill")
+
+
+def _fidelity_run_sections(payload: Mapping[str, Any]) -> list[tuple[str, Mapping[str, Any]]]:
+    """The `cuteafd bench fidelity run` scored-run settings (`<section>.settings`), in section order."""
+    out = []
+    for name in FIDELITY_RUN_SECTIONS:
+        section = payload.get(name)
+        settings = section.get("settings") if isinstance(section, Mapping) else None
+        if isinstance(settings, Mapping):
+            out.append((name, settings))
+    return out
+
+
+def _recorded_fidelity_identity(
+    container: Mapping[str, Any],
+    format_names: Sequence[str],
+    *,
+    revision_keys: Sequence[str],
+) -> tuple[str | None, str | None, str | None]:
+    """(kv format, model, model revision) one container records; the revision falls back to the
+    HF snapshot directory name."""
+    recorded_format = _extract_fidelity_setting(container, format_names)
+    recorded_model = _extract_fidelity_setting(container, ("model", "model_id", "checkpoint"))
+    recorded_revision = _extract_fidelity_setting(container, revision_keys)
+    if recorded_revision is None:
+        snapshot = _extract_fidelity_setting(container, ("snapshot",))
+        if snapshot and "/snapshots/" in snapshot:
+            tail = snapshot.rsplit("/snapshots/", 1)[1].strip("/").split("/", 1)[0]
+            if tail:
+                recorded_revision = tail
+    return recorded_format, recorded_model, recorded_revision
+
+
+def _check_fidelity_identity(
+    errors: list[str],
+    prefix: str,
+    *,
+    recorded_format: str | None,
+    recorded_model: str | None,
+    recorded_revision: str | None,
+    expected_kv_format: str,
+    expected_kv_key: str,
+    expected_model_id: str,
+    expected_model_revision: str,
+    strict_required: bool,
+) -> None:
+    if recorded_format is None:
+        if strict_required:
+            errors.append(
+                f"{prefix}missing kv_format/format metadata (expected {expected_kv_format!r} / {expected_kv_key})"
+            )
+    elif recorded_format.lower() != expected_kv_format.strip().lower():
+        errors.append(
+            f"{prefix}kv_format mismatch: artifact records {recorded_format!r}, expected {expected_kv_format!r}"
+        )
+
+    if recorded_model is None:
+        if strict_required:
+            errors.append(f"{prefix}missing model/checkpoint metadata (expected {expected_model_id!r})")
+    elif recorded_model != expected_model_id.strip():
+        errors.append(f"{prefix}model mismatch: artifact records {recorded_model!r}, expected {expected_model_id!r}")
+
+    if expected_model_revision.strip():
+        if recorded_revision is None:
+            if strict_required:
+                errors.append(
+                    f"{prefix}missing revision/model_revision metadata (topology pins {expected_model_revision!r})"
+                )
+        elif recorded_revision != expected_model_revision.strip():
+            errors.append(
+                f"{prefix}revision mismatch: artifact records {recorded_revision!r}, expected {expected_model_revision!r}"
+            )
 
 
 def compare_generated_fidelity(
@@ -4175,9 +4293,17 @@ class TeardownTracker:
     def teardown_all(self, *, timeout_s: float = 120.0) -> list[dict[str, Any]]:
         """Executes every registered stop/cleanup command in LIFO order, never aborting on a single failure.
 
-        SIGTERM and SIGINT stay blocked meanwhile: a second signal (a job stop sends one to the
+        SIGTERM and SIGINT are deferred meanwhile: a second signal (a job stop sends one to the
         whole unit) must not abandon a stop command already taken off the list, which would
-        leave its server running. They are delivered once teardown returns."""
+        leave its server running. They are delivered once teardown returns. Blocking them in
+        this thread alone is not enough: the kernel hands a process-directed signal to any
+        thread that leaves it unblocked (an HTTP or worker thread), and Python then runs the
+        handler on the main thread anyway, so the handlers themselves defer too."""
+        deferred: list[int] = []
+        swapped: dict[int, Any] = {}
+        if threading.current_thread() is threading.main_thread():
+            for signum in (signal.SIGTERM, signal.SIGINT):
+                swapped[signum] = signal.signal(signum, lambda received, _frame: deferred.append(received))
         blockable = hasattr(signal, "pthread_sigmask")
         previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT}) if blockable else None
         try:
@@ -4185,6 +4311,10 @@ class TeardownTracker:
         finally:
             if previous is not None:
                 signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+            for signum, handler in swapped.items():
+                signal.signal(signum, handler)
+            for signum in dict.fromkeys(deferred):
+                signal.raise_signal(signum)
 
     def _teardown_all(self, *, timeout_s: float) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
@@ -5041,11 +5171,16 @@ def _invoke_fidelity_for_arm(
         "--dump-dir",
         str(Path(plan.g10_dump_root) / arm.arm_id),
     ]
+    extra: dict[str, Any] = {}
     if plan.topology.api_key_file:
         cmd += ["--api-key-file", plan.topology.api_key_file]
+        # The CLI refuses --api-key-file together with CUTEAFD_API_KEY.
+        if "CUTEAFD_API_KEY" in os.environ:
+            extra["env"] = {k: v for k, v in os.environ.items() if k != "CUTEAFD_API_KEY"}
 
     proc = run_subprocess(
         cmd,
+        **extra,
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
