@@ -1178,9 +1178,48 @@ pub(crate) struct PairExecutor<'w, 'a> {
     terminal: bool,
     pending: Option<PendingOrdinaryDecode>,
     speculative: Option<super::request::SpecVerify>,
+    /// #492 WIP NaN tripwire words, one per rank, created at the first prefill.
+    trip: std::cell::OnceCell<[super::nan_trip::Word<'a>; 2]>,
 }
 
 impl<'w, 'a> PairExecutor<'w, 'a> {
+    /// Create the tripwire words when enabled. Called only where both rank
+    /// streams hold no half-submitted cross-rank work (a submission's start).
+    pub(super) fn trip_init(&self) -> Result<()> {
+        if !super::nan_trip::enabled() || self.trip.get().is_some() { return Ok(()); }
+        let [a, b] = &self.ranks;
+        let words = [super::nan_trip::Word::new(a.stream.device, &a.stream)?,
+            super::nan_trip::Word::new(b.stream.device, &b.stream)?];
+        tracing::warn!(target: "cuteafd::nan_trip", "ERNIE NaN tripwire armed (CUTEAFD_DIAG_ERNIE_NAN_TRIP)");
+        let _ = self.trip.set(words);
+        Ok(())
+    }
+
+    /// Queue the tripwire scan of both residual banks of `slot` on each rank.
+    ///
+    /// # Safety
+    /// The slot's banks hold `rows` rows written by work queued on each rank stream.
+    pub(super) unsafe fn trip_check(&self, slot: usize, rows: usize, layer: usize, stage: super::nan_trip::Stage) -> Result<()> {
+        let Some(words) = self.trip.get() else { return Ok(()) };
+        for (rank, word) in self.ranks.iter().zip(words) {
+            let unit = rank.slot(slot)?;
+            for (bank, name) in super::nan_trip::BANKS.iter().enumerate() {
+                let code = super::nan_trip::code(layer, stage, bank, slot);
+                unsafe { word.check(&rank.stream, unit.buffer(name)?, rows * super::nan_trip::ROW_VALUES, code)?; }
+            }
+        }
+        Ok(())
+    }
+
+    /// Read and clear both words. Callers have drained both rank streams.
+    pub(super) fn trip_take(&self) -> Result<Vec<super::nan_trip::Trip>> {
+        let Some(words) = self.trip.get() else { return Ok(Vec::new()) };
+        let mut trips = Vec::new();
+        for (r, (rank, word)) in self.ranks.iter().zip(words).enumerate() {
+            if let Some(trip) = word.take(r, &rank.stream)? { trips.push(trip); }
+        }
+        Ok(trips)
+    }
     pub fn new(
         ranks: [RankExecutor<'w, 'a>; 2],
         experts: Option<[crate::shared::experts::rtx::exl3::Exl3Tp2<'a>; 2]>,
@@ -1279,6 +1318,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
             prefix,
             terminal: false,
             pending: None, speculative: None,
+            trip: std::cell::OnceCell::new(),
         };
         pair.check_resident_experts()?;
         Ok(pair)
@@ -1858,7 +1898,9 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
             // both expert halves. The same pair stages serve packed prefill.
             unsafe {
                 self.attention_resident_mode(0, input, layer, false, input.batch.prefill)?;
+                self.trip_check(0, input.tokens.len(), layer, super::nan_trip::Stage::StepAttention)?;
                 self.ffn_unit(0, input, layer, cuteafd_transport::ExpertV2SourceKind::Decode)?;
+                self.trip_check(0, input.tokens.len(), layer, super::nan_trip::Stage::StepFfn)?;
                 if self.ranks[0].draft.is_some() && (40..=42).contains(&layer) {
                     for rank in &self.ranks { rank.tap_draft(layer, rank.slot(0)?.buffer("residual")?, 0, input.tokens.len())?; }
                 }
