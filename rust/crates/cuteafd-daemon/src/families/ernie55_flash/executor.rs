@@ -192,6 +192,14 @@ pub(crate) struct RankExecutor<'w, 'a> {
 }
 
 impl<'w, 'a> RankExecutor<'w, 'a> {
+    /// Bind a ContextSplit rank's BMS launches over its own and `peer`'s parity banks
+    /// (`CacheRank::bind_bms`); nothing without BMS pages.
+    pub(super) fn bind_split_bms(&self, programs: &Programs<'a>, peer: &Self) -> Result<()> {
+        ensure!(self.cache.context_rank().is_some() && peer.rank == 1 - self.rank, "ERNIE BMS split binding ranks");
+        let rows = self.section.bms().then(|| self.section.buffer("bms_latent")).transpose()?;
+        self.cache.bind_bms(programs, &self.stream, rows, Some(&peer.cache))
+    }
+
     /// This rank's BMS page seal (`None` without BMS pages).
     pub(super) fn sealer(&self) -> Option<&crate::shared::bms_kernels::ProgramSealer<'a>> { self.cache.bms_sealer() }
 
@@ -276,7 +284,10 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
         let phases = TargetPhases::new(device, native, forward.mla_native(), &stream)?;
         let head = device.own(|| TargetHead::new(device, ranks, head_rows, diagnostics))?;
         let cache = Rc::new(CacheRank::new(vec![stream.clone()], geometry, rows)?);
-        cache.bind_bms(programs, &stream, section.bms().then(|| section.buffer("bms_latent")).transpose()?)?;
+        // A ContextSplit rank binds its BMS launches with its peer's banks (`bind_split_bms`).
+        if geometry.kv.context_rank.is_none() {
+            cache.bind_bms(programs, &stream, section.bms().then(|| section.buffer("bms_latent")).transpose()?, None)?;
+        }
         let linear_thresholds = projections.decode_route_thresholds(head_rows)?;
         let buckets = super::graphs::validate_target_buckets(
             head_rows,
@@ -403,7 +414,7 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
             self.upload_live_step_header(step)?;
         }
         self.section.upload_hca(&step.batch)?;
-        self.section.upload_planes(&step.slot_planes(self.section.bms())?)
+        self.section.upload_planes(&step.slot_planes(self.section.bms(), self.section.split())?)
     }
 
     /// A section ended by the work dev captures with it (resident expert
@@ -1332,6 +1343,31 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
         Ok(())
     }
 
+    /// A commit's BMS seals on both ranks, each over the layers and pages it seals.
+    ///
+    /// Under ContextSplit a layer's owner also seals the pages its peer's parity bank holds, by
+    /// P2P. The peer's prefix copies (COW tail copies, captures, host offload) are ordered only
+    /// against the peer's own stream, so once both ranks enqueued their seals both streams join
+    /// (`fence_section`: both events recorded before either wait): every later copy or step on
+    /// either rank follows every seal of its pages. If a rank fails part way, both streams drain
+    /// before the error returns, so no partially enqueued seal outlives the failed commit.
+    pub(super) fn seal(&mut self, site: crate::shared::bms_seal::SealSite, seals: &[crate::shared::bms_seal::BmsSeal])
+        -> Result<()> {
+        use crate::shared::bms_seal::BmsPageSealer;
+        let result = self.ranks.iter().try_for_each(|rank|
+            rank.sealer().context("ERNIE BMS commit seal without a bound sealer")?.seal(site, seals));
+        if self.ranks[0].cache.context_rank().is_none() { return result; }
+        if let Err(error) = result {
+            for rank in &self.ranks {
+                if let Err(drain) = rank.stream.drain() { tracing::error!(%drain, "draining ERNIE ranks after a failed BMS seal"); }
+            }
+            return Err(error);
+        }
+        self.fence_section()?;
+        self.ledger.fenced();
+        Ok(())
+    }
+
     fn require_live(&self) -> Result<()> {
         ensure!(!self.terminal, "ERNIE TP2 target is terminal");
         self.exchange.require_live()?;
@@ -1568,7 +1604,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                         self.ranks[1].rank_view(unit_slot, false, StepPhase::Decode)?,
                     ];
                     unsafe { super::context::attend(layer, owned_layer, owner, &ranks, &self.exchange,
-                        bucket_rows, step.mla_width, step.table_stride, None, true)? }
+                        bucket_rows, step.mla_width, step.table_stride, None, &Default::default(), true)? }
                 } else {
                     let attn = self.ranks[owner].rank_view(unit_slot, false, StepPhase::Decode)?;
                     let delta = attn.b("delta")?;
@@ -1929,10 +1965,13 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                     }
                 }
             }
+            // BMS pages: a prefill unit seals the pages it completes around this layer's attention.
+            let seals = if prefill && ranks[owner].cache.mla_format().is_bms() { input.batch.prefill_seals()? }
+                else { Default::default() };
             let delta = unsafe {
                 ranks[owner].mla_pre(layer, ordinal, rows)?;
                 super::context::attend(layer, ordinal, owner, &ranks, &self.exchange, rows, mla.width,
-                    mla.table_stride, prefill.then_some(&mla), false)?
+                    mla.table_stride, prefill.then_some(&mla), &seals, false)?
             };
             let other = 1-owner;
             let output = receive::ATTENTION_SLOTS[1];
@@ -2160,9 +2199,9 @@ impl PreparedStep {
     /// The row slot planes the step uploads before its captured sections: each row's write slot
     /// and, on a BMS section (`bms`), the open-page writer's physical and staging slots, which
     /// the captured `mla_pre` reads and no eager upload refreshes.
-    pub fn slot_planes(&self, bms: bool) -> Result<Vec<(&'static str, Vec<u8>)>> {
+    pub fn slot_planes(&self, bms: bool, split: bool) -> Result<Vec<(&'static str, Vec<u8>)>> {
         ensure!((1..=self.bucket_rows).contains(&self.mla_slots.len()), "ERNIE MLA slot metadata extent");
-        super::mla::slot_planes(&self.mla_slots, &self.mla_staging, bms)
+        super::mla::slot_planes(&self.mla_slots, &self.mla_staging, bms, split)
     }
 }
 
@@ -2363,6 +2402,31 @@ impl PrefillHooks for LocalPrefill<'_, '_, '_, '_, '_> {
 mod tests {
     use super::*;
 
+    /// #482: a ContextSplit BMS section uploads one physical slot plane per parity bank: each
+    /// row at its page's parity bank's local slot (pool unit `u` holds local unit `u / 2`) and
+    /// `-1` in the other plane, so each of the owner's two writer launches writes and stages a
+    /// row exactly once. Padded rows write neither bank; the write slots stay global.
+    #[test]
+    fn context_split_bms_slot_planes_route_rows_to_their_parity_bank() -> Result<()> {
+        let slots = [4 * 256 + 10, 7 * 256 + 3, 7 * 256 + 255, 0, -1];
+        let staging = [2, 2, 5, 1, -1];
+        let planes = super::super::mla::slot_planes(&slots, &staging, true, true)?;
+        assert_eq!(planes.iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["slots", "bms_slots", "staging_slots"]);
+        let physical = planes[1].1.chunks(8).map(|w| i64::from_ne_bytes(w.try_into().unwrap())).collect::<Vec<_>>();
+        assert_eq!(physical, [2 * 256 + 10, -1, -1, 0, -1, /* rank 1 */ -1, 3 * 256 + 3, 3 * 256 + 255, -1, -1]);
+        for row in 0..4 {
+            assert_eq!((physical[row] >= 0) as u8 + (physical[5 + row] >= 0) as u8, 1, "row {row} in one bank");
+        }
+        let words = |bytes: &[u8]| bytes.chunks(4).map(|w| i32::from_ne_bytes(w.try_into().unwrap())).collect::<Vec<_>>();
+        assert_eq!((words(&planes[0].1), words(&planes[2].1)), (slots.to_vec(), staging.to_vec()));
+        // Without ContextSplit one plane of global slots, as before; without BMS no writer planes.
+        let whole = super::super::mla::slot_planes(&slots, &staging, true, false)?;
+        assert_eq!(whole[1].1.chunks(8).map(|w| i64::from_ne_bytes(w.try_into().unwrap())).collect::<Vec<_>>(),
+            slots.map(i64::from));
+        assert_eq!(super::super::mla::slot_planes(&slots, &staging, false, true)?.len(), 1);
+        Ok(())
+    }
+
     /// A graphed decode step uploads the BMS open-page writer's slots with its own (#418): its
     /// captured `mla_pre` writes each row's record at `bms_slots` and stages it at
     /// `staging_slots`, and only the eager `AttentionUnit::upload` refreshed them before, so a
@@ -2381,7 +2445,7 @@ mod tests {
         let base = units[0] as i32 * HCA_SOURCE_PAGE as i32 + 60;
         let slots = [base, base + 1, base + 2, -1, -1, -1, -1, -1];
         let words = |bytes: &[u8]| bytes.chunks(4).map(|w| i32::from_ne_bytes(w.try_into().unwrap())).collect::<Vec<_>>();
-        let planes = step.slot_planes(true)?;
+        let planes = step.slot_planes(true, false)?;
         let names = planes.iter().map(|(name, _)| *name).collect::<Vec<_>>();
         assert_eq!(names, ["slots", "bms_slots", "staging_slots"]);
         assert_eq!(names[1..], *BMS_H2D_PLANES, "every BMS plane the section reserves");
@@ -2390,7 +2454,7 @@ mod tests {
         assert_eq!(physical, slots.map(i64::from));
         assert_eq!(words(&planes[2].1), [2, 2, 2, -1, -1, -1, -1, -1]);
         // Without BMS pages the step uploads its write slots alone, as before.
-        let plain = step.slot_planes(false)?;
+        let plain = step.slot_planes(false, false)?;
         assert_eq!((plain.len(), plain[0].0, words(&plain[0].1)), (1, "slots", slots.to_vec()));
         Ok(())
     }

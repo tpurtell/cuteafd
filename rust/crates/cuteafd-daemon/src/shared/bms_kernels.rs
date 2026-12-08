@@ -427,16 +427,40 @@ impl<'a> RankSealer<'a> {
     /// its `bank` whole 64-row pages. `seals` are bound on `device` ([`bind_mla`]).
     pub(crate) unsafe fn mla(device: Device<'a>, stream: *mut c_void, seals: MlaSeals<'a>, list: Buffer,
         staging_slot_stride: i64, layers: Vec<Option<MlaSealLayer>>, pages: SealPages<'a>) -> Result<Self> {
+        for layer in layers.iter().flatten() { require_local_bank(device.id, &layer.bank, "seal")?; }
+        let layers = layers.into_iter().map(|layer| layer.map(|layer| (layer.staging, layer.rows, layer.bank))).collect();
+        // SAFETY: forwarded from this function's contract.
+        unsafe { Self::mla_planes(device, stream, seals, list, staging_slot_stride, layers, pages) }
+    }
+
+    /// As [`Self::mla`], for a rank that seals pages of a bank on its peer device by P2P (a
+    /// ContextSplit layer owner sealing both parity banks: ERNIE). Every layer's `bank` is a
+    /// [`PeerBank`] mapped for `device`.
+    ///
+    /// # Safety
+    /// As [`Self::mla`], except each bank: [`PeerBank::map`]'s contract, for as long as this sealer
+    /// launches and until `stream` drains after its last launch.
+    pub(crate) unsafe fn mla_peer(device: Device<'a>, stream: *mut c_void, seals: MlaSeals<'a>, list: Buffer,
+        staging_slot_stride: i64, layers: Vec<Option<MlaPeerSealLayer>>, pages: SealPages<'a>) -> Result<Self> {
+        ensure!(layers.iter().flatten().all(|layer| layer.bank.device == device.id),
+            "MLA BMS peer bank not mapped for device {}", device.id);
+        let layers = layers.into_iter().map(|layer| layer.map(|layer| (layer.staging, layer.rows, layer.bank.bank))).collect();
+        // SAFETY: forwarded from this function's contract.
+        unsafe { Self::mla_planes(device, stream, seals, list, staging_slot_stride, layers, pages) }
+    }
+
+    /// # Safety
+    /// [`Self::mla`]'s or [`Self::mla_peer`]'s contract over `(staging, rows, bank)` per layer.
+    unsafe fn mla_planes(device: Device<'a>, stream: *mut c_void, seals: MlaSeals<'a>, list: Buffer,
+        staging_slot_stride: i64, layers: Vec<Option<(*mut c_void, *mut c_void, Buffer)>>, pages: SealPages<'a>) -> Result<Self> {
         // `mla_bms.py`: a seal of any page takes a multiple of 8 BF16 of at least one 64 x 512 slot.
         ensure!(MlaBmsProgram::Seal.scalars_valid(&[staging_slot_stride, 0, 1]),
             "MLA BMS staging slot stride {staging_slot_stride} is not a multiple of 8 BF16 spanning one slot's {} rows",
             KV_BMS_SEAL_ROWS);
-        for layer in layers.iter().flatten() { require_local_bank(device.id, &layer.bank, "seal")?; }
         let stride = seals.owner.page().stride();
-        let layers = layers.into_iter().map(|layer| layer.map_or(Ok(Vec::new()), |layer| {
-            ensure!(layer.bank.bytes % stride == 0, "MLA BMS bank of {} B is not whole {stride} B pages", layer.bank.bytes);
-            Ok(vec![SealPlane { staging: layer.staging, cache: layer.bank.ptr, pages: i64::try_from(layer.bank.bytes / stride)?,
-                rows: layer.rows }])
+        let layers = layers.into_iter().map(|layer| layer.map_or(Ok(Vec::new()), |(staging, rows, bank)| {
+            ensure!(bank.bytes % stride == 0, "MLA BMS bank of {} B is not whole {stride} B pages", bank.bytes);
+            Ok(vec![SealPlane { staging, cache: bank.ptr, pages: i64::try_from(bank.bytes / stride)?, rows }])
         })).collect::<Result<Vec<_>>>()?;
         // SAFETY: forwarded from this function's contract.
         unsafe { Self::over(device, stream, seals.staging, seals.from_rows, list, staging_slot_stride, layers, pages) }
@@ -575,7 +599,8 @@ pub(crate) struct MlaSeals<'a> {
 /// after its BF16 latent pre-pass.
 pub(crate) struct MlaOpenWrite<'a> {
     owner: MlaSealOwner,
-    /// The device the program is bound on, which holds every bank it writes.
+    /// The device the program is bound on: the writer's banks are its own ([`Self::launch`])
+    /// or mapped for it ([`Self::launch_peer`]).
     device: i32,
     program: BoundProgram<'a>,
 }
@@ -596,6 +621,31 @@ impl MlaOpenWrite<'_> {
         physical_slots: *mut c_void, staging_slots: *mut c_void, staging_slot_stride: i64, rows: usize, stream: *mut c_void)
         -> Result<()> {
         require_local_bank(self.device, &bank, "open-page write")?;
+        // SAFETY: forwarded from this function's contract.
+        unsafe { self.write(latent, rope, bank, staging, physical_slots, staging_slots, staging_slot_stride, rows, stream) }
+    }
+
+    /// As [`Self::launch`], writing the records into a bank on the peer device by P2P (a
+    /// ContextSplit layer owner writing its peer's parity bank: ERNIE); the staging and every
+    /// other operand stay on this writer's device.
+    ///
+    /// # Safety
+    /// As [`Self::launch`], except `bank`: [`PeerBank::map`]'s contract.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn launch_peer(&self, latent: *mut c_void, rope: *mut c_void, bank: &PeerBank, staging: *mut c_void,
+        physical_slots: *mut c_void, staging_slots: *mut c_void, staging_slot_stride: i64, rows: usize, stream: *mut c_void)
+        -> Result<()> {
+        ensure!(bank.device == self.device, "MLA BMS peer bank mapped for device {}, not {}", bank.device, self.device);
+        // SAFETY: forwarded from this function's contract.
+        unsafe { self.write(latent, rope, bank.bank, staging, physical_slots, staging_slots, staging_slot_stride, rows, stream) }
+    }
+
+    /// # Safety
+    /// [`Self::launch`]'s or [`Self::launch_peer`]'s contract.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn write(&self, latent: *mut c_void, rope: *mut c_void, bank: Buffer, staging: *mut c_void,
+        physical_slots: *mut c_void, staging_slots: *mut c_void, staging_slot_stride: i64, rows: usize, stream: *mut c_void)
+        -> Result<()> {
         let stride = self.owner.page().stride();
         ensure!(bank.bytes > 0 && bank.bytes % stride == 0, "MLA BMS bank of {} B is not whole {stride} B pages", bank.bytes);
         let (pages, rows) = (i64::try_from(bank.bytes / stride)?, i32::try_from(rows)?);
@@ -609,7 +659,7 @@ impl MlaOpenWrite<'_> {
 
 /// A local MLA BMS launch (`launch`, a seal) on `device` takes a bank of that device: the
 /// shared contract of [`MlaOpenWrite::launch`] and [`RankSealer::mla`], checked. A bank on
-/// another device is refused, never written by P2P.
+/// another device is refused, never written by an unmapped P2P access.
 fn require_local_bank(device: i32, bank: &Buffer, launch: &str) -> Result<()> {
     ensure!(bank.device_id == device, "MLA BMS {launch} on device {device} into a bank on device {}", bank.device_id);
     Ok(())
@@ -678,6 +728,43 @@ pub(crate) struct MlaSealLayer {
     pub bank: Buffer,
 }
 
+/// A BMS bank on another device than the one whose stream writes or seals it by P2P: under
+/// ContextSplit a layer's owner rank writes and seals that layer's pages in both parity banks
+/// (ERNIE). The only way a launch names a remote bank ([`RankSealer::mla_peer`],
+/// [`MlaOpenWrite::launch_peer`]); every local launch checks its bank is its own device's.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PeerBank {
+    bank: Buffer,
+    /// The device whose launches write the bank.
+    device: i32,
+}
+
+impl PeerBank {
+    /// Map `bank`, a live allocation of another device, for launches on `device`: enable that
+    /// device's peer access to the bank's device (idempotent), so the mapping exists rather than
+    /// being assumed from a family's exchange.
+    ///
+    /// # Safety
+    /// `bank` is a whole view of a live allocation of device `bank.device_id`, which outlives
+    /// every launch naming it until the launching stream drains after the last one, and no other
+    /// stream reads or writes the pages those launches touch without an ordering edge (the
+    /// family's exchange or fence) between them.
+    pub(crate) unsafe fn map(device: Device<'_>, bank: Buffer) -> Result<Self> {
+        ensure!(!bank.ptr.is_null() && bank.bytes > 0 && bank.device_id >= 0 && bank.device_id != device.id,
+            "BMS peer bank of {} B on device {} for device {}", bank.bytes, bank.device_id, device.id);
+        device.run(|| device.library.cuda_enable_peer(bank.device_id))?;
+        Ok(Self { bank, device: device.id })
+    }
+}
+
+/// [`MlaSealLayer`] whose bank is on the peer device ([`RankSealer::mla_peer`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MlaPeerSealLayer {
+    pub staging: *mut c_void,
+    pub rows: *mut c_void,
+    pub bank: PeerBank,
+}
+
 /// Queue the open-page segment of one rank's positional mark (RFC C6, N1) on its prefix copy
 /// stream: a capture copies the request slot's staging slice (`slot`) into the mark's segment
 /// and zero-fills the rows past `len % 64` in every layer, so one prefix always yields the same
@@ -731,7 +818,7 @@ mod tests {
     use super::*;
 
     /// The local MLA BMS launches (`MlaOpenWrite::launch`, `RankSealer::mla`) refuse a bank on
-    /// another device.
+    /// another device: a remote bank is written only through the explicit `PeerBank` opt-in.
     #[test]
     fn local_bms_launches_refuse_a_foreign_device_bank() {
         let bank = |device_id| Buffer { ptr: 0x1000 as *mut c_void, bytes: 27712, device_id, flags: 0 };

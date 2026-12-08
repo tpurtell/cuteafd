@@ -281,7 +281,6 @@ impl<'w, 'a> Forward<'w, 'a> {
         let i = format!("{a}.core_attention.indexer");
         let b = |name| unit.buffer(name);
         let bms = self.mla.format().is_bms();
-        ensure!(!bms || cache.context_rank().is_none(), "ERNIE BMS records have no ContextSplit writer yet");
         let (slots, kv, index) = if cache.context_rank().is_some() {
             (b("pack_slots")?, b("packed_mla")?, b("packed_index")?)
         } else {
@@ -304,8 +303,12 @@ impl<'w, 'a> Forward<'w, 'a> {
                 // latent rows stay for this layer's launch-row seals.
                 self.mla.bms_latent([b("q_a")?, b("kv_a")?, q_w, kv_w, b("positions")?, phase, b("q_c")?,
                     b("bms_latent")?, b("bms_rope")?], rows, stream)?;
-                cache.bms_open_write(owned_layer, [b("bms_latent")?, b("bms_rope")?, b("bms_slots")?, b("staging_slots")?],
-                    rows, stream)?;
+                // Under ContextSplit the owner writes both parity banks after the release
+                // handshake (`context::attend`), not inside this captured section.
+                if cache.context_rank().is_none() {
+                    cache.bms_open_write(owned_layer, [b("bms_latent")?, b("bms_rope")?, b("bms_slots")?, b("staging_slots")?],
+                        rows, stream)?;
+                }
             } else {
                 self.mla.rank_pack([b("q_a")?, b("kv_a")?, q_w, kv_w, b("positions")?, slots, phase, b("q_c")?, kv],
                     rows, stream)?;

@@ -32,6 +32,9 @@ pub(crate) struct MlaNative<'a> {
     context_split: bool,
     pub(super) partial_name: String,
     partial_decode_name: String,
+    /// The ContextSplit prefill gather: whole BMS units (`ernie55_context_gather_<tag>`, one
+    /// `page_count` scalar) or records (`ernie55_context_gather`).
+    pub(super) gather_name: String,
     rank_pack: String,
     attention: String,
     attention_decode: Option<String>,
@@ -104,6 +107,8 @@ impl<'a> MlaNative<'a> {
             context_split,
             partial_name,
             partial_decode_name,
+            gather_name: if format.is_bms() { format!("ernie55_context_gather_{}", format.program_tag()) }
+                else { "ernie55_context_gather".into() },
             attention,
             attention_decode,
             rows,
@@ -390,6 +395,8 @@ pub(crate) struct AttentionUnit<'a> {
     compute: Buffer,
     rows: usize,
     context: usize,
+    /// A ContextSplit section: its BMS writer takes one physical slot plane per parity bank.
+    split: bool,
     stream: std::rc::Rc<Stream<'a>>,
 }
 
@@ -420,6 +427,7 @@ impl<'a> AttentionUnit<'a> {
             arena, layout, compute,
             rows,
             context,
+            split: native.context_split,
             stream,
         };
         out.stream.device.run(|| {
@@ -560,8 +568,11 @@ impl<'a> AttentionUnit<'a> {
             }
             Ok(())
         })?;
-        self.upload_planes(&slot_planes(&batch.slots, &batch.staging, self.bms())?)
+        self.upload_planes(&slot_planes(&batch.slots, &batch.staging, self.bms(), self.split)?)
     }
+
+    /// Whether this is a ContextSplit section ([`slot_planes`]).
+    pub fn split(&self) -> bool { self.split }
 
     /// Whether this section carries BMS operands.
     pub fn bms(&self) -> bool { self.layout.backing.view("staging_slots").is_some() }
@@ -572,14 +583,29 @@ impl<'a> AttentionUnit<'a> {
 /// ([`cuteafd_loader::families::ernie55_flash::execution::BMS_H2D_PLANES`]). The eager sections
 /// ([`AttentionUnit::upload`]) and the graphed steps (`upload_step_metadata`) both upload
 /// exactly these, so a writer never reads another launch's slots.
-pub(super) fn slot_planes(slots: &[i32], staging: &[i32], bms: bool) -> Result<Vec<(&'static str, Vec<u8>)>> {
+///
+/// On a ContextSplit section (`split`) the physical slots are two planes `[2][rows]`, one per
+/// parity bank: a row of global slot `s` (pool unit `s / 256`) is at its parity bank's local slot
+/// `s / 512 * 256 + s % 256` in plane `s / 256 % 2` and `-1` in the other.
+pub(super) fn slot_planes(slots: &[i32], staging: &[i32], bms: bool, split: bool) -> Result<Vec<(&'static str, Vec<u8>)>> {
     let mut planes = vec![("slots", word_bytes(slots).to_vec())];
     if bms {
         ensure!(staging.len() == slots.len(), "ERNIE BMS staging slots cover {} of {} rows", staging.len(), slots.len());
         let [physical, staged] = cuteafd_loader::families::ernie55_flash::execution::BMS_H2D_PLANES else {
             anyhow::bail!("ERNIE BMS slot planes")
         };
-        planes.push((physical, slots.iter().flat_map(|&slot| i64::from(slot).to_ne_bytes()).collect()));
+        let unit = cuteafd_loader::families::ernie55_flash::kv::HCA_SOURCE_PAGE as i64;
+        let bank = |parity: i64| slots.iter().map(move |&slot| {
+            let slot = i64::from(slot);
+            match (split, slot) {
+                (_, ..0) => -1,
+                (false, _) => slot,
+                (true, _) if slot / unit % 2 == parity => slot / (2 * unit) * unit + slot % unit,
+                (true, _) => -1,
+            }
+        });
+        let parities: &[i64] = if split { &[0, 1] } else { &[0] };
+        planes.push((physical, parities.iter().flat_map(|&parity| bank(parity)).flat_map(i64::to_ne_bytes).collect()));
         planes.push((staged, word_bytes(staging).to_vec()));
     }
     Ok(planes)
@@ -626,8 +652,9 @@ mod tests {
     /// pass their loader contracts, operands, scalars, capacity and page geometry included, and
     /// only the reader takes scratch, within the split-K bytes a row is admitted; the reader
     /// reads the same `selected` / `lengths` as the record readers, so the DSA index and top-k
-    /// path is unchanged. The context partials (unused: BMS refuses ContextSplit) match too, and
-    /// a manifest listing the Wave E exports clears the launch's kernel gate.
+    /// path is unchanged. Under ContextSplit (#482) the decode partial and the whole-unit page
+    /// gather match too; every other context program is the record launch's (the index-only
+    /// scatter, scoring, fold, partition and combine), not a Wave E export.
     #[test]
     fn bms_launches_bind_the_wave_e_exports() {
         use crate::shared::bms_wave_e;
@@ -656,9 +683,15 @@ mod tests {
                     bound.insert(contract.name);
                 }
             }
-            let partial = format!("ernie55_context_partial_{}", format.program_tag());
-            let contract = context_contracts(format).into_iter().find(|c| c.name == partial).unwrap();
-            contract.validate(&bms_wave_e::spec(&partial), 4096, 1048576).unwrap();
+            let tag = format.program_tag();
+            let context = context_contracts(format);
+            for name in [format!("ernie55_context_partial_{tag}"), format!("ernie55_context_gather_{tag}")] {
+                let contract = context.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("{name} not bound"));
+                contract.validate(&bms_wave_e::spec(&name), 4096, 1048576).unwrap_or_else(|error| panic!("{name}: {error:#}"));
+                assert!(exported.contains(&name), "{name}");
+            }
+            assert!(context.iter().all(|c| c.name != "ernie55_context_gather"), "a BMS launch binds the page gather");
+            assert!(context.iter().filter(|c| !c.name.ends_with(tag)).all(|c| !exported.contains(&c.name)));
         }
         // Each pre-pass (two strides), and per record the writer, both seals and the reader.
         assert_eq!(bound.len(), 2 + 2 * 4, "{bound:?}");

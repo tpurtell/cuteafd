@@ -6,7 +6,8 @@ use super::{
     graphs::{Key, Section},
 };
 use crate::shared::peer_split::PeerExchange;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
+use crate::shared::bms_seal::PrefillSealer;
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, peer_exchange::PeerPlane};
 use cuteafd_loader::families::ernie55_flash::execution::PairTransportAdmission;
 use std::collections::{HashMap, HashSet};
@@ -35,9 +36,17 @@ fn plane(source: Buffer, destination: Buffer, bytes: usize) -> Result<PeerPlane>
     })
 }
 
+/// On BMS pages the owner also writes each row's record into its page's parity bank and stages
+/// its open-page rows (`CacheRank::bms_open_write_split`, after the release handshake, like the
+/// scatter), and a prefill unit seals the pages it completes on the owner (`seals`): before the
+/// gather, and the call's final page after attention. The owner is the only rank whose prefill
+/// attention reads the layer, on this same stream; the peer reads its bank only in decode
+/// partials, after this layer's exchange.
+///
 /// # Safety
 /// Owner projections and each rank's preceding graph are queued. All banks,
 /// dedicated peer destinations and streams must survive through delta handoff.
+#[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn attend(
     layer: usize,
     ordinal: usize,
@@ -48,6 +57,7 @@ pub(super) unsafe fn attend(
     width: usize,
     stride: usize,
     prefill: Option<&MlaBatch>,
+    seals: &PrefillSealer,
     capture: bool,
 ) -> Result<Buffer> {
     let other = 1 - owner;
@@ -58,7 +68,11 @@ pub(super) unsafe fn attend(
         ranks[1].cache.mla_banks(ordinal)?,
     ];
     let native = o.forward.mla_native();
-    let record_bytes = i32::try_from(o.cache.mla_format().record_bytes())?;
+    let bms = o.cache.mla_format().is_bms();
+    ensure!(!bms || prefill.is_some() || seals.is_empty(), "ERNIE context decode never seals in the forward");
+    // A BMS record is written by the open-page writer below: the scatter moves the index keys
+    // alone (it copies `mla_record_bytes` bytes per row, none at 0).
+    let record_bytes = if bms { 0 } else { i32::try_from(o.cache.mla_format().record_bytes())? };
     let n = i32::try_from(rows)?;
     // Release remote addresses after previous readers, before the owner
     // scatters new rows or publishes a query into the peer's context window.
@@ -79,9 +93,17 @@ pub(super) unsafe fn attend(
             &[n, record_bytes],
             o.section.stream(),
         )?;
+        if bms {
+            o.cache.bms_open_write_split(ordinal, [s("bms_latent")?, s("bms_rope")?, s("bms_slots")?, s("staging_slots")?],
+                rows, o.section.stream())?;
+        }
     }
     let latent = if let Some(batch) = prefill {
-        unsafe { staged_prefill(layer, o, banks, batch)? }
+        let sealer = || o.cache.bms_sealer().context("ERNIE BMS context seal without a bound sealer");
+        if !seals.is_empty() { seals.before_attention(sealer()?, ordinal)?; }
+        let latent = unsafe { staged_prefill(layer, o, banks, batch)? };
+        if !seals.is_empty() { seals.after_attention(sealer()?, ordinal)?; }
+        latent
     } else {
         ensure!(rows <= native.decode_rows(), "ERNIE context decode exceeds native wave");
         unsafe {
@@ -379,20 +401,15 @@ unsafe fn staged_prefill(
             .upload_context_table("gather_pages", &gather.pages)?;
         o.section.upload_context_table("pages", &gather.table)?;
         unsafe {
-            native.launch_context(
-                "ernie55_context_gather",
-                [
-                    banks[0].0,
-                    banks[1].0,
-                    banks[0].1,
-                    banks[1].1,
-                    b("gather_pages")?,
-                    b("staged_mla")?,
-                    b("staged_index")?,
-                ],
-                &[i32::try_from(gather.pages.len())?, i32::try_from(stride)?],
-                stream,
-            )?;
+            let operands = [banks[0].0, banks[1].0, banks[0].1, banks[1].1, b("gather_pages")?, b("staged_mla")?,
+                b("staged_index")?];
+            let pages = i32::try_from(gather.pages.len())?;
+            if o.cache.mla_format().is_bms() {
+                // Whole 256-row units: four BMS pages with their headers, and 256 index keys.
+                native.launch_context(&native.gather_name, operands, &[pages], stream)?;
+            } else {
+                native.launch_context(&native.gather_name, operands, &[pages, i32::try_from(stride)?], stream)?;
+            }
             o.forward.mla_select_from(
                 b("staged_index")?,
                 rows,

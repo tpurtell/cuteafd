@@ -629,4 +629,25 @@ mod tests {
         in_order(body(executor, "fn enter_external("), &["if self.ledger.dirty()", "self.fence_section()?",
             "self.ledger.forget()"]);
     }
+
+    /// #482: a ContextSplit commit seals on both ranks, then joins both streams (both fence
+    /// events recorded before either wait) and records the fence in the ledger; a rank failing
+    /// part way drains both streams and returns the error without a fence. Without ContextSplit
+    /// the seals are unchanged: no join.
+    #[test]
+    fn context_split_commit_seals_join_both_streams_or_drain_on_failure() {
+        let executor = include_str!("../executor.rs").split("#[cfg(test)]").next().unwrap();
+        let seal = body(executor, "pub(super) fn seal(");
+        in_order(seal, &["self.ranks.iter().try_for_each(", ".seal(site, seals)",
+            "if self.ranks[0].cache.context_rank().is_none() { return result; }",
+            "if let Err(error) = result {", "for rank in &self.ranks {", "rank.stream.drain()", "return Err(error);",
+            "self.fence_section()?;", "self.ledger.fenced();"]);
+        let fence = body(executor, "fn fence_section(");
+        in_order(fence, &["for rank in 0..2 {", "self.fence[rank].record(", "for rank in 0..2 {", "cuda_stream_wait_event("]);
+        let backend = include_str!("backend.rs").split("#[cfg(test)]").next().unwrap();
+        in_order(body(backend, "fn seal("), &["Target::Pair(pair) => pair.seal(site, seals)"]);
+        // Each rank's prefix copies are ordered against its own stream alone, which the join
+        // orders after the peer's seals into this rank's bank.
+        in_order(executor, &["let cache = Rc::new(CacheRank::new(vec![stream.clone()], geometry, rows)?);"]);
+    }
 }
