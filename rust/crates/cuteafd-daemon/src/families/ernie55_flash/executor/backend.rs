@@ -642,14 +642,14 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
     }
 }
 
-/// A commit's seals run on every rank, each over the layers and pages it holds.
+/// A commit's seals run on every rank, each over the layers and pages it holds
+/// ([`PairExecutor::seal`](super::PairExecutor::seal) on two RTX).
 impl crate::shared::bms_seal::BmsPageSealer for TargetBackend<'_, '_, '_> {
     fn seal(&self, site: crate::shared::bms_seal::SealSite, seals: &[crate::shared::bms_seal::BmsSeal]) -> Result<()> {
-        let target = self.target.borrow();
-        for rank in target.ranks() {
-            rank.sealer().context("ERNIE BMS commit seal without a bound sealer")?.seal(site, seals)?;
+        match &mut *self.target.borrow_mut() {
+            Target::Pair(pair) => pair.seal(site, seals),
+            Target::Spark(spark) => spark.rank.sealer().context("ERNIE BMS commit seal without a bound sealer")?.seal(site, seals),
         }
-        Ok(())
     }
 }
 

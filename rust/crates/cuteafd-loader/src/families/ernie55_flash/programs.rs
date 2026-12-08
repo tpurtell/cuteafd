@@ -273,6 +273,9 @@ pub fn mla_contracts(format: MlaKvLayout, stride: usize) -> Vec<MlaContract> {
     contracts
 }
 
+/// The ContextSplit prefill gather's operands (record and BMS gathers alike).
+const GATHER_POINTERS: &[&str] = &["mla0", "mla1", "idx0", "idx1", "pages", "staged_mla", "staged_index"];
+
 pub fn context_contracts(format: MlaKvLayout) -> Vec<MlaContract> {
     let op = |name: &str, pointers: &'static [&'static str], geometry| MlaContract {
         name: format!("ernie55_context_{name}"), pointers, geometry,
@@ -285,7 +288,13 @@ pub fn context_contracts(format: MlaKvLayout) -> Vec<MlaContract> {
         op("fold", &["query", "weights", "cache0", "cache1", "positions", "sequence_ids", "pages",
             "logits", "tile_bounds", "prefix", "values", "indices", "values_alt", "indices_alt", "selected", "lengths"], json!({"page_rows":256,"heads":64,"super_chunk":8192,"index_record_bytes":132})),
         op("partition", &["selected", "lengths", "selected0", "lengths0", "selected1", "lengths1"], json!({"page_rows":256,"union":2176})),
-        op("gather", &["mla0", "mla1", "idx0", "idx1", "pages", "staged_mla", "staged_index"], json!({"page_rows":256, "index_record_bytes":132})),
+        // A BMS record gathers whole 256-row units (4 pages and their headers): `gather_<tag>`.
+        if format.is_bms() {
+            op(&format!("gather_{}", format.program_tag()), GATHER_POINTERS, with_page(format,
+                json!({"unit_rows":256, "pages_per_unit":4, "index_record_bytes":132, "mode":"context_gather"})))
+        } else {
+            op("gather", GATHER_POINTERS, json!({"page_rows":256, "index_record_bytes":132}))
+        },
         op("combine", &["o0", "l0", "o1", "l1", "sink", "out"], json!({"heads":64,"has_sink":true})),
         op(&format!("partial_{}", format.program_tag()),
             &["query","cache","selected","lengths","latent","lse","scratch"],
@@ -359,6 +368,8 @@ impl MlaContract {
             ("ernie55_context_score", _) => b"iiiii",
             ("ernie55_context_fold", _) => b"iiii",
             ("ernie55_context_scatter" | "ernie55_context_gather", _) => b"ii",
+            // The BMS gather copies whole pages: its only scalar is the page count.
+            (name, _) if name.starts_with("ernie55_context_gather_") => b"i",
             ("ernie55_index_select", _) => b"iii",
             _ => b"i",
         };
@@ -367,7 +378,8 @@ impl MlaContract {
         let capacity = if phase { context } else if bms_seal { 0 } else if self.name.ends_with("_m128") {
             rows.min(128)
         } else if self.name.starts_with("ernie55_context_")
-            && !matches!(self.name.as_str(), "ernie55_context_scatter" | "ernie55_context_gather") { rows.min(64) } else { rows };
+            && !matches!(self.name.as_str(), "ernie55_context_scatter" | "ernie55_context_gather")
+            && !self.name.starts_with("ernie55_context_gather_") { rows.min(64) } else { rows };
         ensure!(
             spec.name == self.name
                 && spec
@@ -628,10 +640,13 @@ mod tests {
             let text = error.to_string();
             assert!(text.contains(&format!("ernie55_flash MLA_KV_CACHE={} needs BMS kernels this build does not export",
                 format.label())) && text.contains("PROGRAMS.json"), "{text}");
-            // ContextSplit also names its partial; exporting them all clears the refusal.
+            // ContextSplit also names its partial and its page gather; exporting them all clears the
+            // refusal.
             let error = missing_bms_kernels(&today, format, &[576], true).unwrap_err();
-            assert_eq!(error.missing.split(", ").count(), 6);
-            assert!(error.missing.contains(&format!("ernie55_context_partial_{tag}")), "{}", error.missing);
+            assert_eq!(error.missing.split(", ").count(), 7);
+            for name in [format!("ernie55_context_partial_{tag}"), format!("ernie55_context_gather_{tag}")] {
+                assert!(error.missing.contains(&name), "{}", error.missing);
+            }
             let exported: Vec<MlaContract> = installed.iter().cloned().chain(mla_contracts(format, 576))
                 .chain(mla_contracts(format, 640)).chain(context_contracts(format)).collect();
             assert_eq!(missing_bms_kernels(&manifest(&exported), format, &[576, 640], true), Ok(()));

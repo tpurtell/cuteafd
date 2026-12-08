@@ -257,6 +257,10 @@ pub(crate) unsafe fn with_resident_pair<T>(
     for (i, rank) in ranks.iter().enumerate() {
         rank.apply_decode_buckets(&programs[i], live.clone())?;
     }
+    // Under ContextSplit each rank seals and writes both parity banks of the layers it owns.
+    if context_split {
+        for rank in 0..2 { ranks[rank].bind_split_bms(&programs[rank], &ranks[1 - rank])?; }
+    }
     if request.drafter {
         ensure!(solved.draft_ranks.len() == request.draft_world() && solved.deferred_ranks.len() == 2,
             "ERNIE pair draft and deferred target ownership");

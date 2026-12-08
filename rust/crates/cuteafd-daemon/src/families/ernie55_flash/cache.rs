@@ -704,6 +704,42 @@ mod tests {
         Ok(())
     }
 
+    /// #482: under ContextSplit the layer owner seals every page of the layer, each through the
+    /// sealer of its page's parity bank at that bank's own page id (pool unit `u` is local unit
+    /// `u / 2`, four 64-row pages each): a prefill resuming mid-page seals that page from staging
+    /// before attention, the unit holding whole pages seals them from its launch rows, and every
+    /// page lands in exactly one parity list.
+    #[test]
+    fn context_split_seals_reach_each_page_through_its_parity_bank() -> Result<()> {
+        use crate::shared::bms_kernels::{encode, SealPages};
+        use crate::shared::bms_seal::{PrefillSealer, RecordingSealer, SealSite, FROM_STAGING};
+        let units = [10u32, 11, 12];
+        let sealer = RecordingSealer::default();
+        for (unit, first_row) in [(230..256, 0), (256..600, 0)] {
+            let mut seals = PrefillSealer::default();
+            seals.member(3, &units, HCA_SOURCE_PAGE, unit, 600, first_row)?;
+            seals.before_attention(&sealer, 1)?;
+            seals.after_attention(&sealer, 1)?;
+        }
+        let launches = sealer.launches.into_inner();
+        assert!(launches.iter().all(|(site, _)| *site == SealSite::PrefillBefore { layer: 1 }), "{launches:?}");
+        let parity = |rank| SealPages::Parity { pool_rows: HCA_SOURCE_PAGE, rank, ranks: 2, family: "ernie55_flash",
+            layout: cuteafd_core::MlaKvLayout::I4m, sync: None };
+        let lists = |seals: &[_]| (0..2).map(|rank| encode(seals, 16, &parity(rank))).collect::<Result<Vec<_>>>();
+        // The resumed page 3 (rows 192..256 of unit 10, parity 0): from staging, local page 5 * 4 + 3.
+        let resumed = lists(&launches[0].1)?;
+        assert_eq!(launches[0].1[0].start, FROM_STAGING);
+        assert_eq!((resumed[0].staged.clone(), resumed[0].launched, resumed[1].staged.len(), resumed[1].launched), (vec![23], 0, 0, 0));
+        // Pages 4..=8 from the launch rows: 4..=7 on unit 11 (parity 1, local pages 20..24), 8 on unit 12
+        // (parity 0, local page 24); page 9 (576..600) stays open.
+        let whole = lists(&launches[1].1)?;
+        assert_eq!((whole[0].launched, whole[1].launched, launches[1].1.len()), (1, 4, 5));
+        let ids = |lists: &crate::shared::bms_kernels::SealLists, count| lists.bytes[3 * 16 * 4..].chunks(4).take(count)
+            .map(|w| i32::from_le_bytes(w.try_into().unwrap())).collect::<Vec<_>>();
+        assert_eq!((ids(&whole[0], 1), ids(&whole[1], 4)), (vec![24], vec![20, 21, 22, 23]));
+        Ok(())
+    }
+
     #[test]
     fn multirow_prefill_reads_its_own_staged_window() -> Result<()> {
         let batch = HcaBatch::new(&[
@@ -738,7 +774,7 @@ const RING_BYTES: usize = WINDOW * HCA_RECORD_BYTES;
 pub(crate) struct CacheRank<'a> {
     /// The rank's BMS open-page writer and seal launches ([`Self::bind_bms`]), declared before
     /// the storage they write so they drop first (`RankSealer::mla`'s contract).
-    bound: std::cell::OnceCell<(crate::shared::bms_kernels::MlaOpenWrite<'a>, crate::shared::bms_kernels::ProgramSealer<'a>)>,
+    bound: std::cell::OnceCell<BmsBound<'a>>,
     copies: PrefixCopies<'a>,
     _readers: Vec<Rc<Stream<'a>>>,
     geometry: TargetCacheGeometry,
@@ -755,12 +791,33 @@ pub(crate) struct CacheRank<'a> {
     bms: Option<BmsOwners<'a>>,
 }
 
-/// One rank's BMS owners: the open-page staging (one open page per request slot and owned MLA
-/// layer) and the seal list.
+/// One rank's bound BMS launches ([`CacheRank::bind_bms`]): the open-page writer, the seals
+/// and, under ContextSplit, the peer's parity bank of every layer this rank owns, mapped once.
+struct BmsBound<'a> {
+    open_write: crate::shared::bms_kernels::MlaOpenWrite<'a>,
+    sealer: crate::shared::bms_kernels::ProgramSealer<'a>,
+    peer_banks: Vec<Option<crate::shared::bms_kernels::PeerBank>>,
+}
+
+/// One rank's BMS owners: the open-page staging (one open page per request slot and staged MLA
+/// layer) and the seal lists (one per bank the rank seals, `list_bytes` each).
 struct BmsOwners<'a> {
     staging: cuteafd_core::BmsStaging,
     buffer: Allocation<'a>,
     seal_list: Allocation<'a>,
+    list_bytes: usize,
+}
+
+/// The [`SplitPageSync`](crate::shared::bms_kernels::SplitPageSync) of ERNIE's ContextSplit
+/// seals. A layer's owner rank seals its pages in both parity banks on its own stream, and in
+/// prefill that owner is the only rank whose attention reads the layer: it gathers the pages by
+/// P2P on the same stream, after the seal. A resumed page therefore owes no transfer. The peer
+/// reads its bank only in decode partials, ordered after the owner's seals by the layer's
+/// exchange (prefill) or the post-commit fence (`PairExecutor::seal`).
+struct OwnerGathers;
+
+impl crate::shared::bms_kernels::SplitPageSync for OwnerGathers {
+    fn sync(&self, _layer: usize, _pages: &[i32]) -> Result<()> { Ok(()) }
 }
 
 impl<'a> CacheRank<'a> {
@@ -794,7 +851,8 @@ impl<'a> CacheRank<'a> {
                 let owned = |bytes, owner| { let _owner = cuteafd_ffi::memory_ledger::owner(owner); allocate(bytes, owner) };
                 Some(BmsOwners { staging,
                     buffer: owned(staging.bytes()?, cuteafd_core::KV_BMS_STAGING_OWNER)?,
-                    seal_list: owned(list.bytes()?, cuteafd_core::KV_BMS_SEAL_LIST_OWNER)? })
+                    seal_list: owned(geometry.bms_seal_list_bytes(stage_rows)?, cuteafd_core::KV_BMS_SEAL_LIST_OWNER)?,
+                    list_bytes: usize::try_from(list.bytes()?)? })
             }
             _ => None,
         };
@@ -825,10 +883,13 @@ impl<'a> CacheRank<'a> {
     pub fn owned_mla_layers(&self) -> usize { self.geometry.kv.owned_mla_layers }
 
     /// `owned_layer`'s open-page staging `[slot][64][512]` BF16 (its slots `staging_stride`
-    /// elements apart), on a BMS launch.
+    /// elements apart), on a BMS launch. Under ContextSplit only the layer's owner stages it
+    /// (`KvAdmission::staged_layer`).
     pub fn bms_staging(&self, owned_layer: usize) -> Result<Buffer> {
         let bms = self.bms.as_ref().context("ERNIE BMS staging on a non-BMS cache")?;
-        let offset = bms.staging.offset(0, owned_layer).context("ERNIE BMS staging layer")?;
+        let staged = self.geometry.kv.staged_layer(owned_layer)
+            .with_context(|| format!("ERNIE BMS staging of MLA layer {owned_layer}, which this rank does not own"))?;
+        let offset = bms.staging.offset(0, staged).context("ERNIE BMS staging layer")?;
         slice_buf(bms.buffer.buffer, offset, bms.buffer.buffer.bytes - offset)
     }
 
@@ -840,36 +901,86 @@ impl<'a> CacheRank<'a> {
 
     /// Bind this rank's BMS programs through the shared MLA binding
     /// ([`crate::shared::bms_kernels::bind_mla`]): the open-page writer, and the staging and
-    /// launch-row seals over its owned MLA layers, on `stream`; nothing without BMS pages.
+    /// launch-row seals over the MLA layers it stages, on `stream`; nothing without BMS pages.
     /// `launch_rows` is the section's BF16 latent `[rows, 512]` the pre-pass leaves, which the
-    /// launch-row seal reads. ERNIE BMS launches never split context (`Forward` refuses it), so
-    /// a bank's pages are whole 256-row pool pages.
-    pub fn bind_bms(&self, programs: &cuteafd_ffi::programs::Programs<'a>, stream: &Stream<'a>, launch_rows: Option<Buffer>)
-        -> Result<()> {
-        use crate::shared::bms_kernels::{bind_mla, MlaPrograms, MlaSealLayer, ProgramSealer, RankSealer, SealPages};
+    /// launch-row seal reads.
+    ///
+    /// Without ContextSplit a bank's pages are whole 256-row pool pages (`peer` is `None`).
+    /// Under ContextSplit (`peer`: the other rank's cache) this rank is the owner of every layer
+    /// it stages and seals that layer's pages in both parity banks, the peer's by P2P: one
+    /// [`RankSealer`](crate::shared::bms_kernels::RankSealer) per parity, each with its own seal
+    /// list and `SealPages::Parity` map, both on `stream`.
+    pub fn bind_bms(&self, programs: &cuteafd_ffi::programs::Programs<'a>, stream: &Stream<'a>, launch_rows: Option<Buffer>,
+        peer: Option<&CacheRank<'a>>) -> Result<()> {
+        use crate::shared::bms_kernels::{bind_mla, MlaPeerSealLayer, MlaPrograms, MlaSealLayer, PeerBank, ProgramSealer,
+            RankSealer, SealPages};
         let Some(bms) = &self.bms else { return Ok(()) };
         let format = self.mla_format();
-        ensure!(self.context_rank().is_none(), "ERNIE BMS records have no ContextSplit seal");
         let (names, owner) = cuteafd_loader::families::ernie55_flash::kv::mla_bms_programs(format)
             .zip(cuteafd_loader::families::ernie55_flash::kv::mla_bms_owner(format)).context("ERNIE BMS owners on a non-BMS record")?;
         let rows = launch_rows.context("ERNIE BMS seals without the section's latent rows")?;
         ensure!(rows.device_id == stream.device.id && rows.bytes >= self.stage_rows * cuteafd_core::KV_BMS_MLA_CHANNELS * 2,
             "ERNIE BMS launch rows are not this rank's {}-row latent", self.stage_rows);
-        let MlaPrograms { open_write, seals } = bind_mla(stream.device, programs, &names, owner, self.stage_rows)?;
-        let layers = (0..self.owned_mla_layers()).map(|layer| Ok(Some(MlaSealLayer {
-            staging: self.bms_staging(layer)?.ptr, rows: rows.ptr, bank: self.mla_banks(layer)?.0,
-        }))).collect::<Result<Vec<_>>>()?;
-        // SAFETY: the seal list, staging and banks are this cache's admitted allocations on
-        // `stream`'s device, sized by the owners the sealer is given, and the sealer lives in this
-        // cache, so it never outlives them; the latent rows are the rank's section workspace,
-        // which the rank executor holds beside this cache for as long as it launches.
-        let rank = unsafe { RankSealer::mla(stream.device, stream.raw, seals, bms.seal_list.buffer, self.bms_staging_stride()?,
-            layers, SealPages::Whole { pool_rows: HCA_SOURCE_PAGE })? };
-        self.bound.set((open_write, ProgramSealer::new(vec![rank]))).map_err(|_| anyhow::anyhow!("ERNIE BMS programs bound twice"))
+        // The banks this rank's seals write, by parity: its own, or both under ContextSplit.
+        let banks: Vec<(Option<usize>, &CacheRank<'a>)> = match (self.context_rank(), peer) {
+            (None, None) => vec![(None, self)],
+            (Some(rank), Some(peer)) => {
+                ensure!(peer.context_rank() == Some(1 - rank) && peer.mla_format() == format
+                    && peer.owned_mla_layers() == self.owned_mla_layers(), "ERNIE BMS ContextSplit peer cache");
+                (0..2).map(|parity| (Some(parity), if parity == rank { self } else { peer })).collect()
+            }
+            _ => anyhow::bail!("ERNIE BMS ContextSplit seals need exactly the peer cache"),
+        };
+        ensure!(bms.seal_list.buffer.bytes == bms.list_bytes * banks.len(), "ERNIE BMS seal lists of {} B", bms.seal_list.buffer.bytes);
+        // Under ContextSplit, the peer's bank of every layer this rank owns, mapped for its device.
+        let peer_banks = (0..self.owned_mla_layers()).map(|layer| match (self.geometry.kv.staged_layer(layer), peer) {
+            // SAFETY: the peer's admitted bank of this pair: both caches live in the pair and its
+            // prefix family, every launch naming it is on `stream`, which the pair drains (before
+            // either cache drops) in `PairExecutor::terminate`, and the peer's own readers of the
+            // pages this rank writes are ordered by the layer's exchange or the post-commit fence.
+            (Some(_), Some(peer)) => Ok(Some(unsafe { PeerBank::map(stream.device, peer.mla_banks(layer)?.0)? })),
+            _ => Ok(None),
+        }).collect::<Result<Vec<_>>>()?;
+        let mut open_write = None;
+        let mut sealers = Vec::new();
+        for (index, (parity, bank)) in banks.into_iter().enumerate() {
+            let MlaPrograms { open_write: writer, seals } = bind_mla(stream.device, programs, &names, owner, self.stage_rows)?;
+            open_write.get_or_insert(writer);
+            let pages = match parity {
+                None => SealPages::Whole { pool_rows: HCA_SOURCE_PAGE },
+                Some(rank) => SealPages::Parity { pool_rows: HCA_SOURCE_PAGE, rank, ranks: 2, family: "ernie55_flash",
+                    layout: format, sync: Some(Box::new(OwnerGathers)) },
+            };
+            let list = slice_buf(bms.seal_list.buffer, index * bms.list_bytes, bms.list_bytes)?;
+            let stride = self.bms_staging_stride()?;
+            // SAFETY: the seal list, staging and own banks are this cache's admitted allocations on
+            // `stream`'s device, sized by the owners the sealer is given, and the sealer lives in
+            // this cache, so it never outlives them; a peer bank is mapped above under its contract.
+            // The latent rows are the rank's section workspace, which the rank executor holds
+            // beside this cache for as long as it launches.
+            let sealer = if std::ptr::eq(bank, self) {
+                let layers = (0..self.owned_mla_layers()).map(|layer| match self.geometry.kv.staged_layer(layer) {
+                    Some(_) => Ok(Some(MlaSealLayer { staging: self.bms_staging(layer)?.ptr, rows: rows.ptr,
+                        bank: self.mla_banks(layer)?.0 })),
+                    None => Ok(None),
+                }).collect::<Result<Vec<_>>>()?;
+                unsafe { RankSealer::mla(stream.device, stream.raw, seals, list, stride, layers, pages)? }
+            } else {
+                let layers = peer_banks.iter().enumerate().map(|(layer, bank)| match bank {
+                    Some(bank) => Ok(Some(MlaPeerSealLayer { staging: self.bms_staging(layer)?.ptr, rows: rows.ptr, bank: *bank })),
+                    None => Ok(None),
+                }).collect::<Result<Vec<_>>>()?;
+                unsafe { RankSealer::mla_peer(stream.device, stream.raw, seals, list, stride, layers, pages)? }
+            };
+            sealers.push(sealer);
+        }
+        let open_write = open_write.context("ERNIE BMS writer without a bank")?;
+        self.bound.set(BmsBound { open_write, sealer: ProgramSealer::new(sealers), peer_banks })
+            .map_err(|_| anyhow::anyhow!("ERNIE BMS programs bound twice"))
     }
 
     /// This rank's BMS seal (`None` without BMS pages).
-    pub fn bms_sealer(&self) -> Option<&crate::shared::bms_kernels::ProgramSealer<'a>> { self.bound.get().map(|(_, sealer)| sealer) }
+    pub fn bms_sealer(&self) -> Option<&crate::shared::bms_kernels::ProgramSealer<'a>> { self.bound.get().map(|bound| &bound.sealer) }
 
     /// The open-page writer of `owned_layer` (the shared MLA `mla_bms_open_write`): the
     /// pre-pass's `latent` and `rope` rows into the layer's bank and staging, at each row's
@@ -880,12 +991,48 @@ impl<'a> CacheRank<'a> {
     /// the slot uploads ordered before this launch.
     pub unsafe fn bms_open_write(&self, owned_layer: usize, [latent, rope, physical_slots, staging_slots]: [Buffer; 4],
         rows: usize, stream: &Stream<'_>) -> Result<()> {
-        let (open_write, _) = self.bound.get().context("ERNIE BMS writer without its bound programs")?;
+        let open_write = &self.bound.get().context("ERNIE BMS writer without its bound programs")?.open_write;
         ensure!((1..=self.stage_rows).contains(&rows) && [latent, rope, physical_slots, staging_slots].iter()
             .all(|buffer| buffer.device_id == stream.device.id), "ERNIE BMS writer rows or operand device");
         // SAFETY: forwarded from this function's contract; bank and staging are this cache's.
         unsafe { open_write.launch(latent.ptr, rope.ptr, self.mla_banks(owned_layer)?.0, self.bms_staging(owned_layer)?.ptr,
             physical_slots.ptr, staging_slots.ptr, self.bms_staging_stride()?, rows, stream.raw) }
+    }
+
+    /// The ContextSplit open-page writer of `owned_layer`, which this rank owns: each row's record
+    /// into its page's parity bank (rank 0's, then rank 1's; the peer's through its mapped
+    /// [`PeerBank`](crate::shared::bms_kernels::PeerBank)) at that bank's `i64` slot in
+    /// `physical_slots` (`[2][rows]`, `-1` for the other parity), and each open-page row into this
+    /// rank's staging once, in the launch of its parity.
+    ///
+    /// # Safety
+    /// As [`Self::bms_open_write`], ordered after the context handshake that releases the peer's
+    /// readers of its bank.
+    pub unsafe fn bms_open_write_split(&self, owned_layer: usize, [latent, rope, physical_slots, staging_slots]: [Buffer; 4],
+        rows: usize, stream: &Stream<'_>) -> Result<()> {
+        let bound = self.bound.get().context("ERNIE BMS writer without its bound programs")?;
+        let rank = self.context_rank().context("ERNIE BMS split writer without ContextSplit")?;
+        let peer = bound.peer_banks.get(owned_layer).copied().flatten()
+            .with_context(|| format!("ERNIE BMS split writer of MLA layer {owned_layer}, which this rank does not own"))?;
+        ensure!((1..=self.stage_rows).contains(&rows) && physical_slots.bytes >= 2 * rows * 8
+            && [latent, rope, physical_slots, staging_slots].iter().all(|buffer| buffer.device_id == stream.device.id),
+            "ERNIE BMS split writer rows or operand device");
+        let (staging, stride) = (self.bms_staging(owned_layer)?.ptr, self.bms_staging_stride()?);
+        for parity in 0..2 {
+            let slots = slice_buf(physical_slots, parity * rows * 8, rows * 8)?.ptr;
+            // SAFETY: forwarded from this function's contract; staging and the own bank are this
+            // cache's, the peer bank is mapped under its contract (`bind_bms`).
+            unsafe {
+                if parity == rank {
+                    bound.open_write.launch(latent.ptr, rope.ptr, self.mla_banks(owned_layer)?.0, staging, slots,
+                        staging_slots.ptr, stride, rows, stream.raw)?;
+                } else {
+                    bound.open_write.launch_peer(latent.ptr, rope.ptr, &peer, staging, slots, staging_slots.ptr, stride,
+                        rows, stream.raw)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Native contiguous per-token records; identical physical page numbering

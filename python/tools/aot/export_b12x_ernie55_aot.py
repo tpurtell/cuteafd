@@ -432,17 +432,17 @@ def mla_programs(max_rows, max_context):
 
 def bms_programs(mla, max_rows):
     """Opt-in BMS pages (``MLA_KV_CACHE=i4m`` / ``i4m:i8``, RFC #402, #418): the latent pre-pass
-    per KV-A stride, then per record the shared open-page writer, both seals and the sparse
-    MLA-DSA reader, exactly the names the daemon binds (``ernie55_flash/kv.rs``
-    ``mla_program_names`` and ``mla_bms_programs``). BMS launches refuse ContextSplit, so its
-    partials and gathers are not exported, and ERNIE takes no ``*_live`` twins. A pin without
-    the ERNIE BMS kernels exports none of them, so a BMS launch keeps failing closed."""
+    per KV-A stride, then per record the shared open-page writer, both seals, the sparse MLA-DSA
+    reader and the ContextSplit decode partial and page gather (#482), exactly the names the
+    daemon binds (``ernie55_flash/kv.rs`` ``mla_program_names`` and ``mla_bms_programs``,
+    ``programs.rs`` ``context_contracts``). ERNIE takes no ``*_live`` twins. A pin without the
+    ERNIE BMS kernels exports none of them, so a BMS launch keeps failing closed."""
     if not hasattr(mla, "ernie55_bms_program_inventory"):
         return []
     inventory = mla.ernie55_bms_program_inventory(include_bms=True, max_rows=max_rows,
                                                   decode_rows=min(64, max_rows), include_live=False)
     return [("ernie55", name.removeprefix("ernie55_"), name.removeprefix("ernie55_"), dict(max_rows=capacity), build)
-            for name, (capacity, build) in inventory.items() if not name.startswith("ernie55_context_")]
+            for name, (capacity, build) in inventory.items()]
 
 
 def wide_decode_programs(wide_rows, max_context):

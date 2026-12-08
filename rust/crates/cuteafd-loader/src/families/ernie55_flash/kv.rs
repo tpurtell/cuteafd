@@ -163,10 +163,32 @@ impl KvAdmission {
         pairs * UNIT_TOKENS + tail.saturating_sub(rank as u64 * UNIT_TOKENS).min(UNIT_TOKENS)
     }
 
-    /// The open-page segment of this GPU's exact prefix marks (RFC #402 C6): every owned BMS layer.
+    /// The MLA layers whose open pages this GPU stages: the layers whose attention it runs. Under
+    /// ContextSplit both GPUs hold every layer's bank, but only a layer's owner (`ordinal % 2`)
+    /// writes, stages and seals its pages, so a GPU stages its own half; otherwise every owned
+    /// layer.
+    pub fn staged_mla_layers(&self) -> usize {
+        match self.context_rank {
+            Some(rank) => (self.owned_mla_layers + 1).saturating_sub(rank) / 2,
+            None => self.owned_mla_layers,
+        }
+    }
+
+    /// The staging index of the owned MLA layer `owned_layer` on this GPU; `None` for a
+    /// ContextSplit layer the peer owns.
+    pub fn staged_layer(&self, owned_layer: usize) -> Option<usize> {
+        if owned_layer >= self.owned_mla_layers { return None; }
+        match self.context_rank {
+            Some(rank) => (owned_layer % 2 == rank).then_some(owned_layer / 2),
+            None => Some(owned_layer),
+        }
+    }
+
+    /// The open-page segment of this GPU's exact prefix marks (RFC #402 C6): every staged BMS
+    /// layer ([`Self::staged_mla_layers`]).
     pub fn bms_mark_segment(&self) -> Option<cuteafd_core::BmsMarkSegment> {
-        (self.formats.mla.is_bms() && self.owned_mla_layers > 0)
-            .then_some(cuteafd_core::BmsMarkSegment { layers: self.owned_mla_layers, channels: KV_BMS_MLA_CHANNELS })
+        (self.formats.mla.is_bms() && self.staged_mla_layers() > 0)
+            .then_some(cuteafd_core::BmsMarkSegment { layers: self.staged_mla_layers(), channels: KV_BMS_MLA_CHANNELS })
     }
 
     /// MLA-DSA records over `tokens` (whole 64-token BMS pages: the pool is whole 256-token pages).
@@ -174,11 +196,12 @@ impl KvAdmission {
         self.owned_mla_layers as u64 * mla_token_bytes(self.formats.mla) as u64 * self.mla_tokens(tokens)
     }
 
-    /// The open-page staging of a BMS launch on this GPU (RFC #402 C4): every owned MLA layer
-    /// of `slots` state slots verifying at most `decode_rows` rows; `None` for every other record.
+    /// The open-page staging of a BMS launch on this GPU (RFC #402 C4): every staged MLA layer
+    /// ([`Self::staged_mla_layers`]) of `slots` state slots verifying at most `decode_rows` rows;
+    /// `None` for every other record.
     pub fn bms_staging(&self, slots: usize, decode_rows: usize) -> Result<Option<BmsStaging>, cuteafd_core::BmsError> {
-        if !self.formats.mla.is_bms() || self.owned_mla_layers == 0 { return Ok(None); }
-        BmsStaging::new(slots, self.owned_mla_layers, KV_BMS_MLA_CHANNELS, decode_rows).map(Some)
+        if !self.formats.mla.is_bms() || self.staged_mla_layers() == 0 { return Ok(None); }
+        BmsStaging::new(slots, self.staged_mla_layers(), KV_BMS_MLA_CHANNELS, decode_rows).map(Some)
     }
 
     /// DSA indexer keys over `tokens`.

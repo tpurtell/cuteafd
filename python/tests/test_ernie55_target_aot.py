@@ -379,10 +379,10 @@ def test_ernie55_target_manifest_ok_requires_mhc_post_and_mhc_post_pre():
 
 
 def test_ernie55_bms_pages_export_exactly_the_bound_programs(monkeypatch):
-    """#418: on the pinned SparkInfer (Wave E), the MLA exports add the BMS pre-pass per KV-A
-    stride and, per record, the shared open-page writer and seals and the sparse MLA-DSA reader:
-    the Wave E names and capacities without ``*_live`` twins or ContextSplit partials and gathers
-    (BMS refuses ContextSplit). A pin without the inventory adds none."""
+    """#418, #482: on the pinned SparkInfer (Wave E), the MLA exports add the BMS pre-pass per
+    KV-A stride and, per record, the shared open-page writer and seals, the sparse MLA-DSA reader
+    and the ContextSplit decode partial and page gather: the Wave E names and capacities without
+    ``*_live`` twins. A pin without the inventory adds none."""
     monkeypatch.setattr(sys, "path", list(sys.path))
     exporter = runpy.run_path(str(AOT / "export_b12x_ernie55_aot.py"))
     from b12x.integration.cuteafd import ernie55_mla_dsa as mla
@@ -390,9 +390,11 @@ def test_ernie55_bms_pages_export_exactly_the_bound_programs(monkeypatch):
         (ROOT / "rust/crates/cuteafd-daemon/tests/fixtures/ernie_hy4_bms_programs_32c99937.json").read_text())["programs"]}
     bms = exporter["bms_programs"](mla, 4096)
     names = {f"{family}_{suffix}" for family, suffix, *_ in bms}
-    assert names == {name for name in wave_e if name.startswith("ernie55_") and not name.endswith("_live")
-                     and not name.startswith("ernie55_context_")}
-    assert len(names) == 10
+    assert names == {name for name in wave_e if name.startswith("ernie55_") and not name.endswith("_live")}
+    assert len(names) == 14
+    assert {name for name in names if name.startswith("ernie55_context_")} == {
+        "ernie55_context_partial_i4m", "ernie55_context_partial_i4m_i8",
+        "ernie55_context_gather_i4m", "ernie55_context_gather_i4m_i8"}
     for family, suffix, op, params, _ in bms:
         assert family == "ernie55" and op == suffix and params == {"max_rows": wave_e[f"ernie55_{suffix}"]["capacity_rows"]}
     monkeypatch.delattr(mla, "ernie55_bms_program_inventory")

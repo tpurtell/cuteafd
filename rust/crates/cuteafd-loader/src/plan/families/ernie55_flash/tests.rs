@@ -1151,7 +1151,7 @@ fn installed_ernie55_min_three_waves_planner_equals_startup_owners() -> Result<(
             assert_eq!(group(device, "target ordinary units"), (work.ordinary * waves) as u64);
             assert_eq!(group(device, "target section workspace"), work.attention as u64);
             assert_eq!(solved.target_pinned[rank], execution::ordered_h2d_pinned_bytes(rows, target.context,
-                fit::coordinator_weights(&cfg, startup.checkpoint(), rtx, rows, request.attention)?[rank].mla_stride, rtx, waves, target.cache.slots, false)?);
+                fit::coordinator_weights(&cfg, startup.checkpoint(), rtx, rows, request.attention)?[rank].mla_stride, rtx, waves, target.cache.slots, false, None)?);
             if let Some(draft) = solved.draft_ranks.get(rank) {
                 assert_eq!((draft.tap_rows, draft.tap_slots), (rows.max(fit::DRAFT_TAP_ROWS), waves));
                 assert_eq!(draft.context, fit::draft_context_arena(rank, draft.tap_rows, waves, draft.state_slots)?);
@@ -1425,7 +1425,7 @@ fn installed_ernie55_sized_state_slot_owner_matrix() -> Result<()> {
                     let page_delta = old_section.backing.bytes() - section.backing.bytes();
                     assert_eq!(page_delta, (64-c as usize)*target.context.div_ceil(256)*4);
                     assert_eq!(solved.target_pinned[rank], execution::ordered_h2d_pinned_bytes(
-                        128, target.context, stride, rtx, 1, c as usize, false)?);
+                        128, target.context, stride, rtx, 1, c as usize, false, None)?);
                     assert_eq!(target.workspace.ordinary_slots, 1);
                     if let Some(draft) = solved.draft_ranks.get(rank) {
                         assert_eq!(draft.state_slots, c as usize);
