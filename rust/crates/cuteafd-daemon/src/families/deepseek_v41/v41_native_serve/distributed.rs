@@ -28,7 +28,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     let decode_rows = args.resolved_decode_rows();
     super::super::graph_policy::set_prefill_rows(args.prefill_batch_tokens)?;
     super::super::graph_policy::set_decode_rows(decode_rows)?;
-    let lib = unsafe { NativeLibrary::load(&args.native_lib)? };
+    let lib = std::sync::Arc::new(unsafe { NativeLibrary::load(&args.native_lib)? });
     lib.cuda_set_device(0)?;
     let devices = [Device { library: &lib, id: 0 }, Device { library: &lib, id: 1 }];
     for device in devices { device.run(|| lib.cuda_enable_peer(1 - device.id))?; }
@@ -417,6 +417,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
         expert_layers,
         capacity,
         pool.host.spark_engram_active,
+        pool.spark_host_cache_active(),
     )?;
     // Coordinator ranks join only a pushing group, planned before membership:
     // a planning error leaves them out (the Sparks still push).
@@ -491,9 +492,19 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     let prefix_arenas = match &draft { Some(draft) => prefix_arenas.with_draft(draft.mark_device())?, None => prefix_arenas };
     memory_checkpoint("draft runtime and marks")?;
     let shared: [Rc<Vec<SharedWeights<'_>>>; 2] = shared_owned.map(Rc::new);
-    if let Some(pending) = spark_admission {
-        super::complete_spark_engram_admission(pending, &catalog)?;
-    }
+    let spark_engram_session = if let Some(pending) = spark_admission {
+        super::complete_spark_engram_admission(
+            std::sync::Arc::clone(&lib),
+            &args.peers,
+            pending,
+            &catalog,
+        )?
+    } else {
+        None
+    };
+    let shared_remote_ctx = spark_engram_session
+        .as_ref()
+        .and_then(|session| session.shared_context());
     let lane_set = crate::shared::serve::lanes::LaneSet::default();
     let timing = crate::families::deepseek_v41::v41_native_serve::protocol_v2_timing();
     // The prefill slots' TP2 FFN: one execution arena per GPU at the unit cap,
@@ -552,11 +563,51 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     tracing::info!(tp2_attention=args.tp2_attention,source_pages=?pool.pages,global_bytes=pool.global_bytes,
         cache_bytes=?pool.cache_bytes,reservation_bytes=?pool.reservation_bytes,snapshot_slots,snapshot_bytes,
         rtx_expert_layers=expert_layers,"dual RTX cache reservation after fixed allocations");
-    let cache_bytes: [usize;2]=pool.cache_bytes.clone().try_into().map_err(|_|anyhow::anyhow!("dual cache budgets"))?;
-    let pipeline = super::engram_pipeline(&lib, &catalog, &args, &pool)?;
+    let dmabuf_kv = pool.spark_host_cache_active();
+    let cache_bytes: [usize; 2] = if dmabuf_kv {
+        if args.tp2_attention {
+            crate::families::deepseek_v41::v41_backbone_cache::BackboneCache::replicated_device_bytes_for(
+                map,
+                args.concurrency as usize,
+                pool.pages,
+                true,
+            )?
+        } else {
+            crate::families::deepseek_v41::v41_backbone_cache::BackboneCache::distributed_device_bytes_for(
+                map,
+                args.concurrency as usize,
+                pool.pages,
+                true,
+            )?
+        }
+    } else {
+        pool.cache_bytes
+            .clone()
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("dual cache budgets"))?
+    };
+    let pipeline = super::engram_pipeline(&lib, &catalog, &args, &pool, spark_engram_session)?;
     let mut requests = if args.tp2_attention {
-        Requests::new_replicated(&lib,pipeline,args.concurrency as usize,pool.pages,map,cache_bytes)?
-    } else { Requests::new_distributed(&lib,pipeline,args.concurrency as usize,pool.pages,map,cache_bytes)? };
+        Requests::new_replicated_with_dmabuf(
+            &lib,
+            pipeline,
+            args.concurrency as usize,
+            pool.pages,
+            map,
+            cache_bytes,
+            dmabuf_kv,
+        )?
+    } else {
+        Requests::new_distributed_with_dmabuf(
+            &lib,
+            pipeline,
+            args.concurrency as usize,
+            pool.pages,
+            map,
+            cache_bytes,
+            dmabuf_kv,
+        )?
+    };
     pass.configure_cache_replicas(requests.cache())?;
     if let Some(second) = &mut second { second.configure_cache_replicas(requests.cache())?; }
     for (slot, _) in &mut prefill_slots.slots { slot.configure_cache_replicas(requests.cache())?; }
@@ -630,7 +681,15 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     }) }?;
     crate::shared::memory_report::release_load_staging(&lib)?;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    let prefixes = scheduler::prepare_prefix_cache(&lib, &args, &requests, prefix_arenas, draft.is_some(), &pool)?;
+    let prefixes = scheduler::prepare_prefix_cache(
+        &lib,
+        &args,
+        &requests,
+        prefix_arenas,
+        draft.is_some(),
+        &pool,
+        shared_remote_ctx,
+    )?;
     scheduler::publish_capacity(&requests, &prefixes, pool.placement.max_pool_tokens_no_onboard);
     tracing::info!(elapsed_ms=started.elapsed().as_millis(), "dual RTX serving owners ready");
     vision.connect()?;

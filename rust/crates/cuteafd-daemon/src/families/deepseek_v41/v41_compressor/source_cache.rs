@@ -92,27 +92,68 @@ pub(crate) struct KvCacheView<'a> {
 }
 impl<'a> SourceCache<'a> {
     pub fn device_bytes(pages: usize, slots: usize) -> Result<usize> {
+        Self::device_bytes_for(pages, slots, false)
+    }
+
+    pub fn device_bytes_for(pages: usize, slots: usize, dmabuf: bool) -> Result<usize> {
         ensure!(
             (1..=262144).contains(&pages),
             "invalid index pool page count"
         );
         ensure!((1..=cuteafd_core::V41_MAX_REQUESTS).contains(&slots), "invalid index slot count");
-        Ok(pages * PAGE_ROWS * SOURCE_ROW_BYTES + slots * (pages.min(4096) * 4 + 8))
+        let meta = slots * (pages.min(4096) * 4 + 8);
+        if !dmabuf {
+            return Ok(pages * PAGE_ROWS * SOURCE_ROW_BYTES + meta);
+        }
+        let rows = pages * PAGE_ROWS;
+        let packed = crate::shared::memory::dmabuf_raw_bytes(rows * 64)?;
+        let scales = crate::shared::memory::dmabuf_raw_bytes(rows * 4)?;
+        let kv_values = crate::shared::memory::dmabuf_raw_bytes(rows * KV_VALUES)?;
+        let kv_scales = crate::shared::memory::dmabuf_raw_bytes(rows * KV_SCALES)?;
+        Ok(packed + scales + kv_values + kv_scales + meta)
     }
+
+    #[cfg(test)]
     pub fn new(library: &'a NativeLibrary, pages: usize, slots: usize) -> Result<Self> {
-        Self::device_bytes(pages, slots)?;
+        Self::new_with_dmabuf(library, pages, slots, false)
+    }
+
+    pub fn new_with_dmabuf(
+        library: &'a NativeLibrary,
+        pages: usize,
+        slots: usize,
+        dmabuf: bool,
+    ) -> Result<Self> {
+        Self::device_bytes_for(pages, slots, dmabuf)?;
         let lengths = DeviceAllocation::new(library, slots * 8, Tag::kv("v41/compressed-cache"))?;
         library.copy_h2d(lengths.buffer, &vec![0; slots * 8])?;
+        let rows = pages * PAGE_ROWS;
+        let (packed, scales, kv_values, kv_scales) = if dmabuf {
+            let tag = Tag::kv("v41/compressed-cache");
+            (
+                DeviceAllocation::dmabuf_exportable(library, rows * 64, tag)?,
+                DeviceAllocation::dmabuf_exportable(library, rows * 4, tag)?,
+                DeviceAllocation::dmabuf_exportable(library, rows * KV_VALUES, tag)?,
+                DeviceAllocation::dmabuf_exportable(library, rows * KV_SCALES, tag)?,
+            )
+        } else {
+            (
+                DeviceAllocation::new(library, rows * 64, Tag::kv("v41/compressed-cache"))?,
+                DeviceAllocation::new(library, rows * 4, Tag::kv("v41/compressed-cache"))?,
+                DeviceAllocation::attention_plane(library, rows, KV_VALUES, "compressed cache values", Tag::kv("v41/compressed-cache"))?,
+                DeviceAllocation::attention_plane(library, rows, KV_SCALES, "compressed cache scales", Tag::kv("v41/compressed-cache"))?,
+            )
+        };
         Ok(Self {
             page_table: DeviceAllocation::new(library, slots * pages.min(4096) * 4, Tag::kv("v41/compressed-cache"))?,
             lengths,
             staging: HostAllocation::new(library, slots * 8, Tag::staging("v41/compressed-cache"))?,
             stride: pages.min(4096),
-            packed: DeviceAllocation::new(library, pages * PAGE_ROWS * 64, Tag::kv("v41/compressed-cache"))?,
-            scales: DeviceAllocation::new(library, pages * PAGE_ROWS * 4, Tag::kv("v41/compressed-cache"))?,
-            kv_values: DeviceAllocation::attention_plane(library, pages * PAGE_ROWS, KV_VALUES, "compressed cache values", Tag::kv("v41/compressed-cache"))?,
-            kv_scales: DeviceAllocation::attention_plane(library, pages * PAGE_ROWS, KV_SCALES, "compressed cache scales", Tag::kv("v41/compressed-cache"))?,
-            capacity: pages * PAGE_ROWS,
+            packed,
+            scales,
+            kv_values,
+            kv_scales,
+            capacity: rows,
             pages: std::array::from_fn(|_| vec![]),
             rows: [0; cuteafd_core::V41_MAX_REQUESTS],
             writing: Default::default(),

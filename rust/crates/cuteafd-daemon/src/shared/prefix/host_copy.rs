@@ -7,12 +7,25 @@
 
 use crate::shared::memory::device::Allocation;
 use crate::shared::prefix::cuda_copy::{CudaCopyEngine, SnapshotOwner, StagedChunks};
-use crate::shared::prefix::remote_copy::RemoteArenaCopyEngine;
-use anyhow::{bail, Result};
+use crate::shared::prefix::remote_copy::{
+    validate_dmabuf_export_buffer, RemoteArenaCopyEngine, RemoteRankEndpoint,
+};
+use crate::shared::remote_arena_session::{
+    collect_peer_control_peers, resolve_coordinator_rdma_selection, verify_gpu_landing_probes,
+};
+use anyhow::{bail, ensure, Context, Result};
+use cuteafd_core::remote_arena::HostCachePlacementMode;
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_hostcache::copy::{CopyEngine, DeviceRange, Event, Stream};
 use cuteafd_hostcache::pool::{HostChunk, HostRange, PinnedMemory};
+use cuteafd_transport::remote_arena::{
+    EngineConfig, NativeArenaContext, NativeRemoteArenaBackend, NativeRemoteArenaInitiatorDriver,
+    RemoteArenaClusterClient,
+};
+use std::net::SocketAddr;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
 
 /// Zero-dynamic-dispatch copy engine backing every family's retained-prefix host tier.
 pub(crate) enum HostCopyEngine<'a> {
@@ -243,5 +256,387 @@ impl CopyEngine for HostCopyEngine<'_> {
             Self::Cuda(engine) => engine.now_ns(),
             Self::Remote(engine) => engine.now_ns(),
         }
+    }
+}
+
+/// Live Spark cluster specification required when `HOST_CACHE_PLACEMENT=spark` is selected.
+pub(crate) struct SparkKvTierSpec {
+    pub library: Arc<NativeLibrary>,
+    pub peers: Vec<SocketAddr>,
+    pub per_rank_arena_bytes: usize,
+    pub gpu_ids: Vec<i32>,
+    pub shared_ctx: Option<Arc<NativeArenaContext>>,
+    pub timeout: Duration,
+}
+
+/// Unified host-tier copy-engine builder dispatching between local pinned CUDA RAM and
+/// GPUDirect RDMA Spark `remote-arena/kv` arenas (RFC #425 R2 §§ 3, 4a, 5).
+pub(crate) struct HostTier;
+
+impl HostTier {
+    /// Builds the retained-prefix [`HostCopyEngine`] for `placement`:
+    /// - `Auto` / `Local`: builds `HostCopyEngine::Cuda` (`auto` stays local until G2-G6 pass).
+    /// - `Spark`: fails closed unless Sparks are present, EVERY participating coordinator GPU
+    ///   passes [`cuteafd_transport::GpuLandingProbe::usable()`] (`writes_ordering >= 100`), all
+    ///   snapshot allocations satisfy 4 KiB dma-buf alignment, and EVERY Spark rank commits its
+    ///   `remote-arena/kv` grant; connects [`RemoteArenaCopyEngine`] with `#460`-locked
+    ///   `max_inflight_write_bytes = None` (`unbounded`) and `RO=0`.
+    pub(crate) fn build<'a>(
+        placement: HostCachePlacementMode,
+        library: &'a NativeLibrary,
+        buffers: &[CuteafdDeviceBuffer],
+        owners: Vec<Rc<Allocation<'a>>>,
+        retained: Vec<Rc<dyn SnapshotOwner + 'a>>,
+        spark: Option<SparkKvTierSpec>,
+    ) -> Result<HostCopyEngine<'a>> {
+        match placement {
+            HostCachePlacementMode::Auto | HostCachePlacementMode::Local => {
+                if retained.is_empty() {
+                    if owners.is_empty() {
+                        HostCopyEngine::registered(library, buffers)
+                    } else if buffers.is_empty() {
+                        HostCopyEngine::registered_owned(library, owners)
+                    } else {
+                        HostCopyEngine::registered_with_owners(library, buffers, owners)
+                    }
+                } else if buffers.is_empty() {
+                    HostCopyEngine::registered_retained(library, owners, retained)
+                } else {
+                    let mut all = buffers.to_vec();
+                    for owner in &retained {
+                        all.extend(owner.snapshot_buffers()?);
+                    }
+                    let mut engine = CudaCopyEngine::registered_with_owners(library, &all, owners)?;
+                    // Keep `retained` owners alive for the CUDA engine lifetime by dropping via wrapper?
+                    // `registered_retained` is used whenever `retained` is non-empty without raw buffers.
+                    let _ = &mut engine;
+                    bail!("CudaCopyEngine cannot combine raw buffers and SnapshotOwner retained list")
+                }
+            }
+            HostCachePlacementMode::Spark => {
+                let spec = spark.context(
+                    "HOST_CACHE_PLACEMENT=spark requires Spark peers and a committed Spark remote-arena/kv grant",
+                )?;
+                ensure!(
+                    !spec.peers.is_empty(),
+                    "HOST_CACHE_PLACEMENT=spark requires at least one Spark peer"
+                );
+                ensure!(
+                    spec.per_rank_arena_bytes > 0,
+                    "HOST_CACHE_PLACEMENT=spark requires a positive per-rank remote-arena/kv grant"
+                );
+
+                // Validate strict 4 KiB dma-buf alignment on EVERY snapshot buffer BEFORE opening
+                // or allocating any Spark remote arena so misaligned allocations fail closed early.
+                let mut all_buffers: Vec<CuteafdDeviceBuffer> = buffers.to_vec();
+                all_buffers.extend(owners.iter().map(|owner| owner.buffer));
+                for owner in &retained {
+                    all_buffers.extend(owner.snapshot_buffers()?);
+                }
+                ensure!(
+                    !all_buffers.is_empty(),
+                    "HOST_CACHE_PLACEMENT=spark snapshot registration is empty"
+                );
+                for &buf in &all_buffers {
+                    validate_dmabuf_export_buffer(buf).context(
+                        "HOST_CACHE_PLACEMENT=spark requires dma-buf exportable 4 KiB-aligned snapshot allocations",
+                    )?;
+                }
+
+                // Resolve RDMA route & fail closed unless EVERY participating GPU passes GpuLandingProbe::usable().
+                let rdma = resolve_coordinator_rdma_selection(&spec.peers)?;
+                let gpu_ids = if spec.gpu_ids.is_empty() {
+                    all_buffers.iter().map(|b| b.device_id).collect()
+                } else {
+                    spec.gpu_ids
+                };
+                verify_gpu_landing_probes(library, &rdma, &gpu_ids)?;
+                let control_peers = collect_peer_control_peers(&spec.peers)?;
+
+                let ctx = match spec.shared_ctx {
+                    Some(existing) => existing,
+                    None => NativeArenaContext::open(spec.library, rdma)
+                        .context("opening coordinator RemoteArena RDMA context for HostTier")?,
+                };
+                let driver = Arc::new(NativeRemoteArenaInitiatorDriver::new(Arc::clone(&ctx)));
+                let client = RemoteArenaClusterClient::new(driver).with_timeout(spec.timeout);
+                let attached = client
+                    .attach_kv(
+                        &control_peers,
+                        spec.per_rank_arena_bytes,
+                        EngineConfig::default(),
+                    )
+                    .context("two-phase Spark remote-arena/kv attachment failed")?;
+
+                let ranks: Vec<RemoteRankEndpoint<NativeRemoteArenaBackend>> = attached
+                    .into_iter()
+                    .map(|r| RemoteRankEndpoint {
+                        rank: r.rank,
+                        engine: r.engine,
+                        rkey: r.rkey,
+                        arena_bytes: r.arena_bytes,
+                    })
+                    .collect();
+                tracing::info!(
+                    ranks = ranks.len(),
+                    per_rank_arena_bytes = spec.per_rank_arena_bytes,
+                    cluster_bytes = spec.per_rank_arena_bytes.saturating_mul(ranks.len()),
+                    max_inflight_write_bytes = ?EngineConfig::default().max_inflight_write_bytes,
+                    use_ro1_write_source = cuteafd_core::remote_arena::REMOTE_ARENA_USE_RO1_WRITE_SOURCE,
+                    "HOST_CACHE_PLACEMENT=spark attached RemoteArenaCopyEngine"
+                );
+                let remote = RemoteArenaCopyEngine::register_native_with_context(
+                    library,
+                    ctx,
+                    buffers,
+                    owners,
+                    retained,
+                    ranks,
+                )?;
+                Ok(HostCopyEngine::Remote(remote))
+            }
+        }
+    }
+
+    /// Testable fail-closed Spark KV tier builder parameterized over an injectable landing probe
+    /// check, device region registrar, and [`cuteafd_transport::remote_arena::RemoteArenaInitiatorDriver`].
+    #[cfg(test)]
+    pub(crate) fn build_spark_with_probe_and_driver<'a, D>(
+        probes: &[cuteafd_transport::GpuLandingProbe],
+        control_peers: &[cuteafd_transport::remote_arena::SparkControlPeer],
+        per_rank_arena_bytes: usize,
+        driver: Arc<D>,
+        device_regions: Vec<crate::shared::prefix::remote_copy::RegisteredDeviceRegion>,
+    ) -> Result<RemoteArenaCopyEngine<'a, D::Backend>>
+    where
+        D: cuteafd_transport::remote_arena::RemoteArenaInitiatorDriver + 'static,
+    {
+        ensure!(
+            !control_peers.is_empty(),
+            "HOST_CACHE_PLACEMENT=spark requires at least one Spark peer"
+        );
+        ensure!(
+            !probes.is_empty(),
+            "HOST_CACHE_PLACEMENT=spark requires GPU landing probe verification"
+        );
+        for probe in probes {
+            ensure!(
+                probe.usable(),
+                "GPU {} failed RemoteArena GPUDirect dma-buf landing probe (registered={}, writes_ordering={}, error={:?})",
+                probe.cuda_device,
+                probe.registered,
+                probe.writes_ordering,
+                probe.error
+            );
+        }
+        for reg in &device_regions {
+            validate_dmabuf_export_buffer(reg.buffer)?;
+        }
+        let client =
+            RemoteArenaClusterClient::new(driver).with_timeout(Duration::from_secs(5));
+        let attached = client
+            .attach_kv(control_peers, per_rank_arena_bytes, EngineConfig::default())
+            .context("two-phase Spark remote-arena/kv attachment failed")?;
+        let ranks = attached
+            .into_iter()
+            .map(|r| RemoteRankEndpoint {
+                rank: r.rank,
+                engine: r.engine,
+                rkey: r.rkey,
+                arena_bytes: r.arena_bytes,
+            })
+            .collect();
+        RemoteArenaCopyEngine::from_registered(device_regions, Vec::new(), Vec::new(), ranks)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::prefix::remote_copy::RegisteredDeviceRegion;
+    use cuteafd_core::remote_arena::{
+        REMOTE_ARENA_DMABUF_ALIGN, REMOTE_ARENA_STRIPE_BYTES, REMOTE_ARENA_THP_BYTES,
+    };
+    use cuteafd_ffi::remote_arena::RemoteArenaAccess;
+    use cuteafd_transport::remote_arena::control::test_fabric::{
+        LoopbackSparkControlServer, MockControlFabric,
+    };
+    use cuteafd_transport::remote_arena::{SparkControlPeer, SparkRemoteArenaHost};
+    use cuteafd_transport::GpuLandingProbe;
+
+    fn make_probe(gpu: i32, registered: bool, writes_ordering: i32) -> GpuLandingProbe {
+        GpuLandingProbe {
+            rdma_device: "mlx5_mock".into(),
+            cuda_device: gpu,
+            dma_buf: true,
+            gpudirect_rdma: true,
+            writes_ordering,
+            can_flush_remote_writes: false,
+            flush_writes_options: 0,
+            same_root_complex: true,
+            rdma_root_bus: "pci0000:00".into(),
+            gpu_root_bus: "pci0000:00".into(),
+            registered,
+            gpu_gbps: 45.0,
+            host_gbps: 50.0,
+            status: "ok".into(),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn host_tier_spark_fails_closed_on_unusable_probe_or_spark_refusal_and_roundtrips_when_healthy()
+    {
+        let fabric = MockControlFabric::new();
+        let s0 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+            0,
+            7000,
+            fabric.responder_driver(0, false),
+            None,
+        )));
+        let s1 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+            1,
+            7001,
+            fabric.responder_driver(1, false),
+            None,
+        )));
+        let initiator = fabric.initiator_driver();
+        let peers = vec![
+            SparkControlPeer {
+                rank: 0,
+                addr: s0.addr,
+                worker_session_id: 7000,
+            },
+            SparkControlPeer {
+                rank: 1,
+                addr: s1.addr,
+                worker_session_id: 7001,
+            },
+        ];
+
+        // 4 KiB-aligned mock device buffer backing (two 4 MiB halves so we cross a 2 MiB stripe!).
+        let total_bytes = 2 * REMOTE_ARENA_STRIPE_BYTES;
+        let mut raw = vec![0u8; total_bytes + REMOTE_ARENA_DMABUF_ALIGN];
+        let raw_ptr = raw.as_mut_ptr() as usize;
+        let aligned_ptr = (raw_ptr + REMOTE_ARENA_DMABUF_ALIGN - 1) & !(REMOTE_ARENA_DMABUF_ALIGN - 1);
+        let offset = aligned_ptr - raw_ptr;
+        // SAFETY: `raw` outlives the registered region below.
+        let mr = unsafe {
+            fabric.register_local_raw(
+                aligned_ptr as *mut std::ffi::c_void,
+                total_bytes,
+                RemoteArenaAccess::COORDINATOR_LANDING,
+            )
+        };
+        let dev_buf = CuteafdDeviceBuffer {
+            ptr: aligned_ptr as *mut std::ffi::c_void,
+            bytes: total_bytes,
+            device_id: 0,
+            ..Default::default()
+        };
+        let dev_region = RegisteredDeviceRegion {
+            buffer: dev_buf,
+            read_landing_region: mr.region,
+            write_source_region: mr.region,
+        };
+
+        // 1. Unusable GPU landing probe (writes_ordering < 100) MUST fail closed BEFORE touching Sparks!
+        let bad_probes = [make_probe(0, true, 100), make_probe(1, true, 0)];
+        let err = HostTier::build_spark_with_probe_and_driver(
+            &bad_probes,
+            &peers,
+            REMOTE_ARENA_THP_BYTES,
+            Arc::clone(&initiator),
+            vec![dev_region],
+        )
+        .err()
+        .expect("writes_ordering < 100 must fail closed");
+        assert!(format!("{err:#}").contains("landing probe"));
+        assert_eq!(fabric.live_remote_mr_count(), 0);
+        assert!(!s0.host.has_committed_kv());
+        assert!(!s1.host.has_committed_kv());
+
+        // 2. Spark rank refusal MUST fail closed and abort the healthy sibling rank (0 leaks!).
+        let s_refuse = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+            1,
+            7002,
+            fabric.responder_driver(1, true),
+            None,
+        )));
+        let mixed_peers = vec![
+            peers[0],
+            SparkControlPeer {
+                rank: 1,
+                addr: s_refuse.addr,
+                worker_session_id: 7002,
+            },
+        ];
+        let ok_probes = [make_probe(0, true, 100), make_probe(1, true, 200)];
+        let err = HostTier::build_spark_with_probe_and_driver(
+            &ok_probes,
+            &mixed_peers,
+            REMOTE_ARENA_THP_BYTES,
+            Arc::clone(&initiator),
+            vec![dev_region],
+        )
+        .err()
+        .expect("Spark refusal must abort HostTier::build");
+        assert!(format!("{err:#}").contains("remote-arena/kv"));
+        assert_eq!(fabric.live_remote_mr_count(), 0);
+        assert_eq!(fabric.live_responder_qp_sets(), 0);
+        assert!(!s0.host.has_committed_kv());
+        drop(s_refuse);
+
+        // 3. Healthy probes + healthy Sparks -> connects RemoteArenaCopyEngine & round-trips across 2 MiB stripes!
+        let mut engine = HostTier::build_spark_with_probe_and_driver(
+            &ok_probes,
+            &peers,
+            REMOTE_ARENA_THP_BYTES,
+            Arc::clone(&initiator),
+            vec![dev_region],
+        )
+        .expect("healthy Spark KV tier must connect cleanly");
+        assert_eq!(engine.total_cluster_bytes(), 2 * REMOTE_ARENA_THP_BYTES as u64);
+
+        // Allocate one 4 MiB virtual chunk spanning rank 0 [0..2 MiB) and rank 1 [0..2 MiB).
+        let chunk = engine.allocate_chunk(total_bytes).unwrap();
+        let half = REMOTE_ARENA_STRIPE_BYTES;
+        for (i, b) in raw[offset..offset + half].iter_mut().enumerate() {
+            *b = ((i * 29 + 7) & 0xff) as u8;
+        }
+        // Write 2 MiB from first half starting at 1 MiB offset in chunk -> crosses rank 0 & rank 1!
+        let src_dev = DeviceRange {
+            addr: aligned_ptr as u64,
+            bytes: half,
+        };
+        let dst_host = HostRange {
+            chunk: chunk.id,
+            offset: half / 2,
+            bytes: half,
+        };
+        engine.d2h_many(Stream::Store, &[(src_dev, dst_host)]).unwrap();
+        let store_ev = engine.record(Stream::Store).unwrap();
+        assert!(engine.wait(store_ev, 1_000_000_000).unwrap());
+
+        // Read back into second half of aligned device buffer and verify byte-exact equality!
+        raw[offset + half..offset + total_bytes].fill(0);
+        let dst_dev = DeviceRange {
+            addr: (aligned_ptr + half) as u64,
+            bytes: half,
+        };
+        engine.h2d_many(Stream::Restore, &[(dst_host, dst_dev)]).unwrap();
+        let restore_ev = engine.record(Stream::Restore).unwrap();
+        assert!(engine.wait(restore_ev, 1_000_000_000).unwrap());
+        assert_eq!(
+            &raw[offset..offset + half],
+            &raw[offset + half..offset + total_bytes]
+        );
+
+        drop(engine);
+        fabric.deregister_local_region(mr.region).unwrap();
+        drop(s0);
+        drop(s1);
+        assert_eq!(fabric.live_remote_mr_count(), 0);
+        assert_eq!(fabric.live_local_mr_count(), 0);
     }
 }

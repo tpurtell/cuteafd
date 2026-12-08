@@ -27,15 +27,17 @@ fn spark_model(catalog: &cuteafd_loader::OfficialV41Catalog, capacity: u32, wave
 /// The Spark admission (headers only), before any worker is contacted.
 pub(super) fn plan_sparks(args: &crate::cli::NativeServeArgs,
     catalog: &cuteafd_loader::OfficialV41Catalog, local_layers: usize,
-    capacity: u32, spark_engram_active: bool)
+    capacity: u32, spark_engram_active: bool, spark_host_cache_active: bool)
     -> Result<Option<crate::shared::placement::SparkAdmission>> {
     let geometry = catalog.routed_experts().geometry()?;
     ensure!(local_layers <= geometry.layers as usize, "V4.1 local boundary exceeds checkpoint");
-    if local_layers == geometry.layers as usize && !spark_engram_active { return Ok(None); }
+    let needs_sparks =
+        local_layers < geometry.layers as usize || spark_engram_active || spark_host_cache_active;
+    if !needs_sparks { return Ok(None); }
     if args.peers.is_empty() {
         ensure!(
-            local_layers == geometry.layers as usize && !spark_engram_active,
-            "V4.1 remote layers and Remote Engram require Spark peers"
+            !needs_sparks,
+            "V4.1 remote layers, Remote Engram, and HOST_CACHE_PLACEMENT=spark require Spark peers"
         );
         return Ok(None);
     }
@@ -49,15 +51,6 @@ pub(super) fn plan_sparks(args: &crate::cli::NativeServeArgs,
             catalog,
             args.peers.len(),
         )?;
-        if let cuteafd_loader::push_load::builder::EngramFillRoute::CoordinatorRdmaWrite { reason } =
-            &engram_fill.route
-        {
-            anyhow::bail!(
-                "V4.1 Remote Engram startup selected coordinator RDMA_WRITE fallback ({reason}), \
-                 which requires live ENGRAM_FILL RDMA rank targets and registered staging not yet \
-                 attached to V4.1 serve startup; use a SparkNest-pushable snapshot or ENGRAM_PLACEMENT=local"
-            );
-        }
         admission = admission.with_remote_engram(engram_fill)?;
     }
     Ok(Some(admission))
@@ -516,6 +509,8 @@ pub(super) struct Admitted {
     pub placement: Placement,
     pub host: families::deepseek_v41::admission::HostFacts,
     pub host_ledger: cuteafd_core::memory_layout::HostLayout,
+    pub host_cache_decision: cuteafd_core::remote_arena::HostCachePlacementDecision,
+    pub spark_kv_grant: Option<cuteafd_core::remote_arena::RemoteArenaGrant>,
     /// The admitted plan, kept so the Ready boundary can verify its predicted
     /// runtime-base owners against the device without re-solving.
     pub solved: cuteafd_loader::placement::planner::ResolvedPlan,
@@ -525,6 +520,13 @@ pub(super) struct Admitted {
     /// The pool policy's ceiling, exactly the value `prepare` bounded the
     /// solve with.
     pub maximum_pool_tokens: u64,
+}
+
+impl Admitted {
+    pub(super) fn spark_host_cache_active(&self) -> bool {
+        self.host_cache_decision.resolved
+            == cuteafd_core::remote_arena::ResolvedHostCachePlacement::Spark
+    }
 }
 
 pub(super) fn local_workspace(
@@ -718,6 +720,31 @@ fn resolve_with_owners_for_host(
             "deferred serving lanes and setup",
             bytes as u64,
         ));
+    }
+    let host_cache_mode = args.prefix.host_cache_placement.into_mode();
+    let spark_host_cache_requested =
+        host_cache_mode == cuteafd_core::remote_arena::HostCachePlacementMode::Spark;
+    if spark_host_cache_requested {
+        ensure!(
+            !args.peers.is_empty(),
+            "HOST_CACHE_PLACEMENT=spark requires at least one Spark peer"
+        );
+        ensure!(
+            args.prefix.host_cache_bytes.enabled() && args.resolved_prefix_entries() > 0,
+            "HOST_CACHE_PLACEMENT=spark requires an enabled prefix host cache quota and nonzero prefix_cache_entries"
+        );
+        // Reserve worst-case 4 KiB dma-buf over-allocation overhead for the 4 SourceCache planes
+        // per source (<= 4 sources * 4 planes * 8 KiB = 128 KiB on 1 GPU; 64 KiB/GPU on TP2).
+        let sources_per_gpu = if ranks == 1 { 4usize } else { 2usize };
+        let dmabuf_pad = (sources_per_gpu * 4 * 2 * cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN) as u64;
+        for gpu in 0..ranks {
+            retained.push(Owner::charged(
+                gpu as u8,
+                Category::Transport,
+                "dmabuf KV plane alignment",
+                dmabuf_pad,
+            ));
+        }
     }
     let config = serde_json::from_slice(&std::fs::read(args.snapshot.join("config.json"))?)?;
     let limit = crate::shared::memory::budget::resident_weight_limit().0;
@@ -933,10 +960,57 @@ fn resolve_with_owners_for_host(
         let admitted = solve_for(&host)?;
         (host, admitted)
     };
+    let (host_cache_decision, spark_kv_grant) = match host_cache_mode {
+        cuteafd_core::remote_arena::HostCachePlacementMode::Local => (
+            cuteafd_core::remote_arena::HostCachePlacementDecision {
+                requested: host_cache_mode,
+                resolved: cuteafd_core::remote_arena::ResolvedHostCachePlacement::Local,
+                reason: "explicit HOST_CACHE_PLACEMENT=local".into(),
+            },
+            None,
+        ),
+        cuteafd_core::remote_arena::HostCachePlacementMode::Auto => (
+            cuteafd_core::remote_arena::HostCachePlacementDecision {
+                requested: host_cache_mode,
+                resolved: cuteafd_core::remote_arena::ResolvedHostCachePlacement::Local,
+                reason: "HOST_CACHE_PLACEMENT=auto preserves local pinned host tier until hardware G2-G6 qualification".into(),
+            },
+            None,
+        ),
+        cuteafd_core::remote_arena::HostCachePlacementMode::Spark => {
+            let spark_plan = host.spark_remote_arena_plan.as_ref().context(
+                "HOST_CACHE_PLACEMENT=spark requires a Spark RemoteArena plan across live Spark peers",
+            )?;
+            let grant = spark_plan.kv.per_rank_grant.with_context(|| {
+                format!(
+                    "HOST_CACHE_PLACEMENT=spark refused: Spark cluster has insufficient leftover RAM for remote-arena/kv (requested={} B, granted={} B)",
+                    spark_plan.kv.requested_cluster_bytes,
+                    spark_plan.kv.granted_cluster_bytes,
+                )
+            })?;
+            ensure!(
+                grant.bytes > 0,
+                "HOST_CACHE_PLACEMENT=spark refused: zero per-rank remote-arena/kv grant"
+            );
+            (
+                cuteafd_core::remote_arena::HostCachePlacementDecision {
+                    requested: host_cache_mode,
+                    resolved: cuteafd_core::remote_arena::ResolvedHostCachePlacement::Spark,
+                    reason: format!(
+                        "explicit HOST_CACHE_PLACEMENT=spark granted {} B/rank ({} B cluster)",
+                        grant.bytes, spark_plan.kv.granted_cluster_bytes
+                    ),
+                },
+                Some(grant),
+            )
+        }
+    };
     if let Some(spark_plan) = &host.spark_remote_arena_plan {
         tracing::info!(
             kv_requested_bytes = spark_plan.kv.requested_cluster_bytes,
             kv_granted_bytes = spark_plan.kv.granted_cluster_bytes,
+            host_cache_resolved = %host_cache_decision.resolved,
+            host_cache_reason = %host_cache_decision.reason,
             engram_granted = spark_plan.engram_granted(),
             engram_resolved = %host.engram_decision.resolved,
             engram_reason = %host.engram_decision.reason,
@@ -971,6 +1045,8 @@ fn resolve_with_owners_for_host(
         served_context: u32::try_from(admitted.solved.served_context())?,
         expert_usage: admitted.expert_usage,
         host, host_ledger,
+        host_cache_decision,
+        spark_kv_grant,
         pages: [groups, groups, groups, 2 * groups],
         cache_bytes: exact
             .into_iter()
@@ -2247,20 +2323,34 @@ mod admission_tests {
         assert_eq!(unpreloaded_ok.host.engram_decision.resolved, ResolvedEngramPlacement::Spark);
         assert!(unpreloaded_ok.host.spark_engram_active);
 
-        // Non-SparkNest tempdir snapshot must fail closed upfront in plan_sparks rather than
-        // starting Spark admission and later failing without attached ENGRAM_FILL RDMA targets.
+        // Non-SparkNest tempdir snapshot now plans the live CoordinatorRdmaWrite fallback
+        // cleanly (since ENGRAM_FILL RDMA rank targets and registered staging are wired end-to-end).
         let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
         unpreloaded_auto.prefill_batch_tokens = 256;
         unpreloaded_auto.prefill_waves = 2;
-        let non_push_err = plan_sparks(&unpreloaded_auto, &catalog, 0, 256, true)
+        let planned = plan_sparks(&unpreloaded_auto, &catalog, 0, 256, true, false)?
+            .expect("non-SparkNest Remote Engram snapshot must plan live CoordinatorRdmaWrite fallback");
+        let (planned_layers, _) = planned.admitted();
+        assert_eq!(planned_layers.len(), 40);
+
+        // HOST_CACHE_PLACEMENT=spark with local_layers == 40 still initiates Spark admission,
+        // admits a positive remote-arena/kv grant with peers, and refuses cleanly when peers are absent.
+        let kv_only_plan = plan_sparks(&unpreloaded_auto, &catalog, 40, 256, false, true)?;
+        assert!(kv_only_plan.is_some());
+        let mut with_peer_kv = args(dir.path());
+        with_peer_kv.prefix.host_cache_placement =
+            crate::shared::prefix::HostCachePlacementArg::Spark;
+        let admitted_spark_kv = resolve(&with_peer_kv, &memory, no_experts(), 0, &[0], 0, None)?;
+        assert!(admitted_spark_kv.spark_host_cache_active());
+        assert!(admitted_spark_kv.spark_kv_grant.is_some_and(|g| g.bytes > 0));
+
+        let mut no_peer_kv = args(dir.path());
+        no_peer_kv.peers.clear();
+        no_peer_kv.prefix.host_cache_placement = crate::shared::prefix::HostCachePlacementArg::Spark;
+        let kv_err = resolve(&no_peer_kv, &memory, no_experts(), 0, &[0], 0, None)
             .err()
-            .expect("non-SparkNest Remote Engram snapshot must fail closed upfront in plan_sparks");
-        let non_push_msg = format!("{non_push_err:#}");
-        assert!(
-            non_push_msg.contains("coordinator RDMA_WRITE fallback")
-                && non_push_msg.contains("ENGRAM_FILL"),
-            "unexpected non-pushable plan_sparks refusal: {non_push_msg}"
-        );
+            .expect("HOST_CACHE_PLACEMENT=spark without peers must fail closed");
+        assert!(format!("{kv_err:#}").contains("HOST_CACHE_PLACEMENT=spark"));
         Ok(())
     }
 }

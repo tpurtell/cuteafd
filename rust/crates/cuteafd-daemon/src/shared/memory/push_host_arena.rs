@@ -73,10 +73,10 @@ impl HostArenaBacking {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn into_thp(self) -> Result<ThpHostArena> {
         match self {
             Self::Thp(arena) => Ok(arena),
+            #[cfg(test)]
             Self::Owned(_) => bail!("host arena backing is an owned Vec, not a ThpHostArena"),
         }
     }

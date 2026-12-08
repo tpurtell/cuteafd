@@ -30,6 +30,8 @@ pub const REMOTE_ARENA_DMABUF_ALIGN: usize = 4096;
 pub const REMOTE_ARENA_DRAIN_BOUND_MS: u64 = 500;
 /// Maximum census discrepancy allowed between `grant + registration` and measured delta (16 MiB, RFC §2).
 pub const REMOTE_ARENA_CENSUS_TOLERANCE_BYTES: u64 = 16 * 1024 * 1024;
+/// Locked GPUDirect dma-buf WRITE read-source relaxed-ordering flag (`RO=0`, locked by `#460` G0 Suite 4).
+pub const REMOTE_ARENA_USE_RO1_WRITE_SOURCE: bool = false;
 
 /// Named owner label for Spark prefix KV arena storage (`MemoryKind::Prefix`).
 pub const OWNER_REMOTE_ARENA_KV: &str = "remote-arena/kv";
@@ -160,6 +162,78 @@ impl std::fmt::Display for ResolvedEngramPlacement {
 pub struct EngramPlacementDecision {
     pub requested: EngramPlacementMode,
     pub resolved: ResolvedEngramPlacement,
+    pub reason: String,
+}
+
+/// Requested retained-prefix host tier placement (`HOST_CACHE_PLACEMENT`, RFC #425 R2 §5).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HostCachePlacementMode {
+    #[default]
+    Auto,
+    Local,
+    Spark,
+}
+
+impl HostCachePlacementMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Local => "local",
+            Self::Spark => "spark",
+        }
+    }
+}
+
+impl std::fmt::Display for HostCachePlacementMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for HostCachePlacementMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "auto" => Ok(Self::Auto),
+            "local" => Ok(Self::Local),
+            "spark" => Ok(Self::Spark),
+            other => Err(format!(
+                "invalid HOST_CACHE_PLACEMENT `{other}`: must be auto, local, or spark"
+            )),
+        }
+    }
+}
+
+/// Effective runtime retained-prefix host tier placement after admission resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResolvedHostCachePlacement {
+    Local,
+    Spark,
+}
+
+impl ResolvedHostCachePlacement {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Spark => "spark",
+        }
+    }
+}
+
+impl std::fmt::Display for ResolvedHostCachePlacement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Typed resolution outcome for `HOST_CACHE_PLACEMENT` with one human-readable reason (RFC §5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostCachePlacementDecision {
+    pub requested: HostCachePlacementMode,
+    pub resolved: ResolvedHostCachePlacement,
     pub reason: String,
 }
 
@@ -1504,6 +1578,18 @@ mod tests {
         assert_eq!(EngramPlacementMode::from_str("spark").unwrap(), EngramPlacementMode::Spark);
         assert!(EngramPlacementMode::from_str("AUTO").is_err());
         assert!(EngramPlacementMode::from_str("remote").is_err());
+    }
+
+    #[test]
+    fn host_cache_placement_mode_parses_strict_values() {
+        use std::str::FromStr;
+        assert_eq!(HostCachePlacementMode::default(), HostCachePlacementMode::Auto);
+        assert_eq!(HostCachePlacementMode::from_str("auto").unwrap(), HostCachePlacementMode::Auto);
+        assert_eq!(HostCachePlacementMode::from_str("local").unwrap(), HostCachePlacementMode::Local);
+        assert_eq!(HostCachePlacementMode::from_str("spark").unwrap(), HostCachePlacementMode::Spark);
+        assert!(HostCachePlacementMode::from_str("AUTO").is_err());
+        assert!(HostCachePlacementMode::from_str("remote").is_err());
+        assert!(!REMOTE_ARENA_USE_RO1_WRITE_SOURCE);
     }
 
     #[test]

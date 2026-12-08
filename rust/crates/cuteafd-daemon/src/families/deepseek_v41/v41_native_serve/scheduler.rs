@@ -196,18 +196,37 @@ fn retire_request<'a, C: DraftChain<'a>>(mut request: Active<'a>, requests: &mut
     retired
 }
 
-/// Allocate the optional pinned pool before signalling HTTP readiness. A bad
+/// Allocate the optional pinned pool (or Spark RemoteArena KV tier when
+/// `HOST_CACHE_PLACEMENT=spark`) before signalling HTTP readiness. A bad
 /// cache configuration or allocation failure must fail startup, not leave a
 /// healthy-looking front door whose worker has already exited.
-pub(super) fn prepare_prefix_cache<'a>(lib: &'a NativeLibrary, args: &crate::cli::NativeServeArgs,
-    requests: &Requests<'a>, arenas: super::prefix::Arenas<'a>, draft: bool, admitted: &super::admission::Admitted) -> Result<PrefixCache<'a>> {
+pub(super) fn prepare_prefix_cache<'a>(
+    lib: &'a std::sync::Arc<NativeLibrary>,
+    args: &crate::cli::NativeServeArgs,
+    requests: &Requests<'a>,
+    arenas: super::prefix::Arenas<'a>,
+    draft: bool,
+    admitted: &super::admission::Admitted,
+    shared_remote_ctx: Option<std::sync::Arc<cuteafd_transport::remote_arena::NativeArenaContext>>,
+) -> Result<PrefixCache<'a>> {
     let prefix = &args.prefix;
     let units = requests.cache().unit_capacity();
     let layout = super::prefix::layout(units, draft);
     let entries = prefix.prefix_cache_entries;
-    // Admission sized the host quota jointly with every other host owner; adopt that exact
-    // quota with the shared tier's geometry and limits.
-    let bytes = admitted.host.prefix_bytes;
+    let spark_kv = admitted.spark_host_cache_active();
+    // Under `HOST_CACHE_PLACEMENT=spark`, size `HostCache` to the exact committed Spark cluster
+    // `remote-arena/kv` capacity (floored to whole uniform 2 MiB stripe sets); otherwise adopt
+    // the coordinator pinned host quota admitted jointly with all other host owners.
+    let bytes = if spark_kv {
+        let grant = admitted
+            .spark_kv_grant
+            .context("HOST_CACHE_PLACEMENT=spark missing admitted remote-arena/kv grant")?;
+        (grant.bytes as u64)
+            .checked_mul(args.peers.len() as u64)
+            .context("Spark KV cluster byte capacity overflow")?
+    } else {
+        admitted.host.prefix_bytes
+    };
     let host = if prefix.host_cache_bytes.enabled() && entries > 0 && bytes > 0 {
         let mut config = prefix.host_config_for(layout, args.max_context_tokens as usize, bytes)?;
         if prefix.host_cache_evict_tokens > 0 { config.eviction_headroom[3] = super::scores::VOCAB as u64 * 4; }
@@ -218,14 +237,54 @@ pub(super) fn prepare_prefix_cache<'a>(lib: &'a NativeLibrary, args: &crate::cli
         let conversations_50k = geometry.conversations(bytes, 50_000, config.chunk_bytes);
         tracing::info!(mark_bytes = layout.mark_bytes, host_bytes = bytes, conversations_50k,
             conversations_max_context = geometry.conversations(bytes, args.max_context_tokens as u64, config.chunk_bytes),
+            placement = %admitted.host_cache_decision.resolved,
             "host prefix capacity");
         if conversations_50k < args.concurrency as u64 + 4 {
             tracing::warn!(conversations_50k, desired = args.concurrency + 4,
                 "host prefix quota holds fewer 50K conversations than concurrency plus four");
         }
-        let engine = crate::shared::prefix::HostCopyEngine::registered_with_owners(lib,
-            &requests.cache().source_buffers(), arenas.owners())?;
-        tracing::info!(target: "cuteafd::host_cache", config = ?config, "host snapshot cache enabled");
+        let source_buffers = requests.cache().source_buffers();
+        let owners = arenas.owners();
+        let spark_spec = if spark_kv {
+            let grant = admitted
+                .spark_kv_grant
+                .context("HOST_CACHE_PLACEMENT=spark missing remote-arena/kv grant")?;
+            let gpu_ids: Vec<i32> = source_buffers
+                .iter()
+                .map(|b| b.device_id)
+                .chain(owners.iter().map(|o| o.buffer.device_id))
+                .collect();
+            Some(crate::shared::prefix::SparkKvTierSpec {
+                library: std::sync::Arc::clone(lib),
+                peers: args.peers.clone(),
+                per_rank_arena_bytes: grant.bytes,
+                gpu_ids,
+                shared_ctx: shared_remote_ctx,
+                timeout: cuteafd_transport::remote_arena::DEFAULT_REMOTE_ARENA_CONTROL_TIMEOUT,
+            })
+        } else {
+            None
+        };
+        let placement_mode = if spark_kv {
+            cuteafd_core::remote_arena::HostCachePlacementMode::Spark
+        } else {
+            cuteafd_core::remote_arena::HostCachePlacementMode::Local
+        };
+        let engine = crate::shared::prefix::HostTier::build(
+            placement_mode,
+            lib.as_ref(),
+            &source_buffers,
+            owners,
+            Vec::new(),
+            spark_spec,
+        )?;
+        tracing::info!(
+            target: "cuteafd::host_cache",
+            config = ?config,
+            remote_arena = engine.is_remote(),
+            placement = %admitted.host_cache_decision.resolved,
+            "host snapshot cache enabled"
+        );
         Some((config, engine))
     } else { None };
     let mark_slots = prefix.mark_rule(args.concurrency as usize).slots(layout.mark_bytes);

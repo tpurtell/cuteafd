@@ -40,6 +40,7 @@ pub(crate) mod prefill_packing;
 pub(crate) mod prefill_share;
 pub(crate) mod prefix;
 pub(crate) mod probe;
+pub(crate) mod remote_arena_session;
 pub(crate) mod loop_abort;
 pub(crate) mod qwen;
 pub(crate) mod repeat_guard;

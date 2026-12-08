@@ -143,6 +143,10 @@ impl PublishedRemoteEngramArena {
         self.passes_committed
     }
 
+    pub(crate) fn into_thp_arena(self) -> Result<cuteafd_ffi::thp_arena::ThpHostArena> {
+        self.backing.into_thp()
+    }
+
     #[cfg(test)]
     pub(crate) fn as_slice(&self) -> &[u8] {
         self.backing.as_slice()

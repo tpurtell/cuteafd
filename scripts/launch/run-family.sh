@@ -626,6 +626,8 @@ release_validate_tp2_options
 [[ -z "$HTTP_QUEUE_DEPTH" || ( "$HTTP_QUEUE_DEPTH" =~ ^[1-9][0-9]*$ && "$HTTP_QUEUE_DEPTH" -le 4096 ) ]] || release_die "HTTP_QUEUE_DEPTH must be in 1..4096"
 [[ "$HTTP_QUEUE_WAIT_MS" =~ ^[0-9]+$ ]] || release_die "HTTP_QUEUE_WAIT_MS must be non-negative"
 [[ "$HOST_CACHE_BYTES" == auto || "$HOST_CACHE_BYTES" =~ ^[0-9]+([.][0-9]{1,6})?(B|MB|GB|MiB|GiB)?$ ]] || release_die "HOST_CACHE_BYTES must be auto, 0, or a byte size"
+v41_host_cache_placement="$(get HOST_CACHE_PLACEMENT auto)"
+case "$v41_host_cache_placement" in auto|local|spark) ;; *) release_die "HOST_CACHE_PLACEMENT must be auto, local or spark" ;; esac
 case "$SPECULATOR" in dspark|off) ;; *) release_die "SPECULATOR must be dspark or off for DeepSeek V4.1" ;; esac
 # Unset follows DRAFT_POLICY over the drafter's native seven-token block.
 draft_length="$DRAFT_LENGTH"
@@ -1221,6 +1223,7 @@ args+=("${api_args[@]}")
 args+=(--http-queue-depth "${HTTP_QUEUE_DEPTH:-$CONCURRENCY}" --http-queue-wait-ms "$HTTP_QUEUE_WAIT_MS")
 [[ "$RTX_EXPERT_LAYERS" == auto ]] || args+=(--rtx-expert-layers "$RTX_EXPERT_LAYERS")
 args+=(--host-cache-bytes "$HOST_CACHE_BYTES")
+[[ "${v41_host_cache_placement:-auto}" == auto ]] || args+=(--host-cache-placement "$v41_host_cache_placement")
 [[ -z "$KV_POOL_SIZE" ]] || args+=(--kv-pool-size "$KV_POOL_SIZE")
 if [[ -n "${POOL_TOKENS:-}" ]]; then
   planner_tokens="$POOL_TOKENS"; [[ "$planner_tokens" != auto ]] || planner_tokens=0
@@ -2140,7 +2143,10 @@ kv_reserve_args=()
   kv_reserve_args+=(--kv-early-termination-min-output-tokens "$(get KV_EARLY_TERMINATION_MIN_OUTPUT_TOKENS)")
 case $family in
   mimo_v2|glm5|glm5_flash|qwen4|qwen4_moe|qwen3_5|deepseek_v4|kimi_k3|step5|muse_spark|minimax_m3|inkling2|inkling2_mini|hy4_flash|hy4|lfm3|ernie55_flash|ergo)
-    family_args+=(--prefix-cache-entries "$effective_prefix_entries" --host-cache-bytes "$(get HOST_CACHE_BYTES auto)") ;;
+    family_host_cache_placement="$(get HOST_CACHE_PLACEMENT auto)"
+    case "$family_host_cache_placement" in auto|local|spark) ;; *) release_die "HOST_CACHE_PLACEMENT must be auto, local or spark" ;; esac
+    family_args+=(--prefix-cache-entries "$effective_prefix_entries" --host-cache-bytes "$(get HOST_CACHE_BYTES auto)")
+    [[ "$family_host_cache_placement" == auto ]] || family_args+=(--host-cache-placement "$family_host_cache_placement") ;;
 esac
 # The shared-scheduler families plan PREFIX_CACHE_MARK_MIB below; serve the same budget.
 case $family in

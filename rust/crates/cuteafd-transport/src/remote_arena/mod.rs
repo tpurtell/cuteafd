@@ -10,6 +10,7 @@
 //!   MR registration, Engram read-only serving re-registration, and named ledger accounting.
 //! - `mock` (`#[cfg(test)]`): deterministic in-memory mock backend & registrar for CPU fault-injection tests.
 
+pub mod control;
 pub mod counters;
 pub mod engine;
 pub mod engram;
@@ -25,20 +26,31 @@ pub use cuteafd_core::remote_arena::{
     engram_row_cache_owner_tag, engram_uncached_scratch_owner_tag, registration_overhead_bytes,
     registration_owner_tag, split_striped_extent, stripe_location, DmabufAlignmentError,
     DmabufInterior, EngramColumnAssignment, EngramColumnMap, EngramPlacementDecision,
-    EngramPlacementMode, RemoteArenaAccounting, RemoteArenaContractError, RemoteArenaDecision,
-    RemoteArenaGrant, RemoteArenaOwner, RemoteArenaPhase1Outcome, RemoteArenaPhase1Report,
-    RemoteArenaRefusal, RemoteRowLocation, ResolvedEngramPlacement, StripeSlice,
+    EngramPlacementMode, HostCachePlacementDecision, HostCachePlacementMode,
+    RemoteArenaAccounting, RemoteArenaContractError, RemoteArenaDecision, RemoteArenaGrant,
+    RemoteArenaOwner, RemoteArenaPhase1Outcome, RemoteArenaPhase1Report, RemoteArenaRefusal,
+    RemoteRowLocation, ResolvedEngramPlacement, ResolvedHostCachePlacement, StripeSlice,
     ENGRAM_FP8_ROW_BYTES, ENGRAM_NVFP4_ROW_BYTES, ENGRAM_SPOT_CHECK_ROWS_PER_COLUMN,
     OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_KV, OWNER_REMOTE_ARENA_REGISTRATION,
     OWNER_V41_ENGRAM_ROW_CACHE, OWNER_V41_ENGRAM_UNCACHED_SCRATCH, REMOTE_ARENA_DEFAULT_QPS,
     REMOTE_ARENA_DEFAULT_WINDOW, REMOTE_ARENA_DMABUF_ALIGN, REMOTE_ARENA_DRAIN_BOUND_MS,
     REMOTE_ARENA_MAX_CHAIN, REMOTE_ARENA_MAX_POLL, REMOTE_ARENA_STRIPE_BYTES,
-    REMOTE_ARENA_THP_BYTES,
+    REMOTE_ARENA_THP_BYTES, REMOTE_ARENA_USE_RO1_WRITE_SOURCE,
 };
 pub use cuteafd_ffi::thp_arena::{
     check_thp_admission, parse_proc_status_pinned_bytes, parse_zoneinfo_watermark_pages,
     unregistered_thp_bytes, verify_smaps_thp, verify_thp_enabled_mode, LinuxThpSystem,
     SmapsVmaCheck, ThpAdmissionReport, ThpArenaError, ThpHostArena, ThpSystem,
+};
+pub use control::{
+    configure_control_stream, peek_is_remote_arena_control, read_len_frame, write_len_frame,
+    AttachedEngramFillRank, AttachedEngramServingRank, AttachedKvRank, EngramArenaMode,
+    NativeRemoteArenaInitiatorDriver, NativeRemoteArenaResponderDriver, NativeResponderQpSet,
+    ReadyQpSets, RemoteArenaClusterClient, RemoteArenaControlError, RemoteArenaControlRequest,
+    RemoteArenaControlResponse, RemoteArenaInitiatorDriver, RemoteArenaResponderDriver,
+    RequestedQpSets, ResponderEndpoint, SparkControlPeer, SparkRemoteArenaHost,
+    DEFAULT_REMOTE_ARENA_CONTROL_TIMEOUT, MAX_REMOTE_ARENA_CONTROL_FRAME_BYTES,
+    REMOTE_ARENA_CONTROL_MAGIC, REMOTE_ARENA_CONTROL_VERSION,
 };
 pub use engine::{
     production_failure_sink, EngineConfig, EngineState, FailureSink, NativeRemoteArenaBackend,
@@ -52,7 +64,7 @@ pub use engram::{
 pub use error::{BackendPostError, RemoteArenaError};
 pub use lifecycle::{
     phase1_responder_access, resolve_cluster_two_phase, ArenaRegistrar, CommittedRemoteArena,
-    NativeArenaRegistrar, RegisteredMr, StagedRemoteArena,
+    NativeArenaContext, NativeArenaRegistrar, RegisteredMr, StagedRemoteArena,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use mock::{MockArenaRegistrar, MockFault, MockLocalMemory, MockRemoteArenaBackend};

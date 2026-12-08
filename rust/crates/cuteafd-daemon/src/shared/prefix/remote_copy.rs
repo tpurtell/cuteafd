@@ -18,18 +18,20 @@ use crate::shared::prefix::cuda_copy::{Regions, SnapshotOwner};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use cuteafd_core::remote_arena::{
     split_striped_extent, StripeSlice, REMOTE_ARENA_DMABUF_ALIGN, REMOTE_ARENA_DRAIN_BOUND_MS,
-    REMOTE_ARENA_STRIPE_BYTES,
+    REMOTE_ARENA_STRIPE_BYTES, REMOTE_ARENA_USE_RO1_WRITE_SOURCE,
 };
 use cuteafd_ffi::remote_arena::RemoteArenaOpcode;
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_hostcache::copy::{CopyEngine, DeviceRange, Event, Stream};
 use cuteafd_hostcache::pool::{HostChunk, HostRange, PinnedMemory};
 use cuteafd_transport::remote_arena::{
-    NativeRemoteArenaBackend, RemoteArenaBackend, RemoteArenaEngine, TransferId, TransferOp,
+    NativeArenaContext, NativeRemoteArenaBackend, RemoteArenaBackend, RemoteArenaEngine,
+    TransferId, TransferOp,
 };
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Default upper bound for [`CopyEngine::release_barrier`] waiting on live Spark CQEs before
@@ -169,9 +171,39 @@ pub(crate) struct RemoteArenaCopyEngine<'a, B: RemoteArenaBackend = NativeRemote
     owners: Vec<Rc<Allocation<'a>>>,
     retained: Vec<Rc<dyn SnapshotOwner + 'a>>,
     mr_cleanup: Option<NativeDeviceMrCleanup<'a>>,
+    /// Keeps the parent `NativeArenaContext` (or test fabric) alive strictly past QP destroy and
+    /// MR deregistration in `Drop` (forgotten if DMA quiescence is unproven).
+    context_guard: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl<'a> RemoteArenaCopyEngine<'a, NativeRemoteArenaBackend> {
+    /// Safe production constructor pinning `ctx: Arc<NativeArenaContext>` for the engine's lifetime
+    /// and enforcing `#460`-locked `RO=0` (`REMOTE_ARENA_USE_RO1_WRITE_SOURCE == false`) device MRs.
+    pub(crate) fn register_native_with_context(
+        library: &'a NativeLibrary,
+        ctx: Arc<NativeArenaContext>,
+        buffers: &[CuteafdDeviceBuffer],
+        owners: Vec<Rc<Allocation<'a>>>,
+        retained: Vec<Rc<dyn SnapshotOwner + 'a>>,
+        ranks: Vec<RemoteRankEndpoint<NativeRemoteArenaBackend>>,
+    ) -> Result<Self> {
+        let raw_ctx = ctx.raw();
+        // SAFETY: `ctx` is stored inside `engine.context_guard` and dropped strictly after QP set
+        // destruction and device MR deregistration; callers guarantee raw `buffers` outlive engine.
+        let mut engine = unsafe {
+            Self::register_native(
+                library,
+                raw_ctx,
+                buffers,
+                owners,
+                retained,
+                ranks,
+                REMOTE_ARENA_USE_RO1_WRITE_SOURCE,
+            )?
+        };
+        engine.context_guard = Some(ctx);
+        Ok(engine)
+    }
     /// Registers every snapshot buffer (plus `owners` and `retained`) on `ctx` via GPUDirect
     /// dma-buf (`cuteafd_remote_arena_register_device`), failing closed if ANY buffer violates
     /// host-page alignment (RFC #425 R2 B2). Optionally registers a second RO=1 read-source MR
@@ -331,6 +363,7 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
             owners,
             retained,
             mr_cleanup: None,
+            context_guard: None,
         })
     }
 
@@ -819,6 +852,9 @@ impl<B: RemoteArenaBackend> Drop for RemoteArenaCopyEngine<'_, B> {
             if let Some(cleanup) = self.mr_cleanup.take() {
                 std::mem::forget(cleanup);
             }
+            if let Some(guard) = self.context_guard.take() {
+                std::mem::forget(guard);
+            }
             tracing::error!(
                 "RemoteArenaCopyEngine DMA quiescence unproven on drop; retaining device owners and MRs"
             );
@@ -838,6 +874,9 @@ impl<B: RemoteArenaBackend> Drop for RemoteArenaCopyEngine<'_, B> {
             if let Some(cleanup) = self.mr_cleanup.take() {
                 std::mem::forget(cleanup);
             }
+            if let Some(guard) = self.context_guard.take() {
+                std::mem::forget(guard);
+            }
             return;
         }
         if let Some(cleanup) = self.mr_cleanup.take() {
@@ -848,6 +887,9 @@ impl<B: RemoteArenaBackend> Drop for RemoteArenaCopyEngine<'_, B> {
                 }
             }
         }
+        // Drop `ranks` (dropping their `Arc<NativeArenaContext>`) BEFORE dropping `context_guard`.
+        self.ranks.clear();
+        drop(self.context_guard.take());
     }
 }
 

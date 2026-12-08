@@ -1157,6 +1157,7 @@ Each key is also a global `cuteafd` flag (`--gpu-memory-cap`, `--kv-max-tokens`,
 | `KV_POOL_SIZE` | unset | `B/MB/GB/MiB/GiB` | V4.1 only: fixed KV pool size. |
 | `POOL_TOKENS` | `auto` where offered | `auto` or count | Automatic pool uses memory left after target-sized placement and onboarding; a number pins it. |
 | `HOST_CACHE_BYTES` | `auto` | `auto`, `0`, byte size | Prefix-cache host tier; `0` disables it. The daemon's `--host-cache-min-tokens` (512) is the shortest snapshot it keeps, except in families with positional marks (recurrent or sliding-window state): with the host tier on they keep only two device staging marks, so a retained mark lives on the host or nowhere, and their host minimum is clamped to `--prefix-cache-min-tokens` (64). Pages-only families keep 512; their short snapshots stay on the device. Host eviction is byte-accounted least-recent (leaves before reusable ancestors), so short snapshots cost only their own pages and mark ([#2582](https://github.com/tpurtell/cuteafd/issues/2582)). |
+| `HOST_CACHE_PLACEMENT` | `auto` | `auto`, `local`, `spark` | Prefix-cache host tier backing (`--host-cache-placement`). `auto` preserves coordinator-local pinned RAM until real-model G2–G6 qualification completes; `local` pins coordinator host RAM; `spark` attaches 2 MiB-striped Spark `remote-arena/kv` arenas via GPUDirect dma-buf RDMA (fails closed unless Sparks are present, every participating coordinator GPU passes `GpuLandingProbe::usable()`, snapshot allocations are 4 KiB dma-buf exportable, and every Spark rank commits its `remote-arena/kv` grant). |
 
 ## Attention and KV
 
@@ -1822,6 +1823,7 @@ original core is already FP8, not an MC publication.
 | `KV_POOL_SIZE` | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `POOL_TOKENS` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `HOST_CACHE_BYTES` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `HOST_CACHE_PLACEMENT` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | **Attention and KV** |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |
 | `CORE_VIEW` | ✗ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `ATTENTION_PLACEMENT` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |

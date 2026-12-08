@@ -1219,11 +1219,14 @@ pub fn probe_preweight_memory(peers: &[SocketAddr], timeout: Duration) -> Result
 struct PeerSeal {
     digest: String,
     admission: Option<cuteafd_core::ModelAdmissionResponse>,
+    worker_session_id: Option<u64>,
     endpoints: std::sync::Arc<EndpointSet>,
 }
 impl PartialEq for PeerSeal {
     fn eq(&self, other: &Self) -> bool {
-        self.digest == other.digest && self.admission == other.admission
+        self.digest == other.digest
+            && self.admission == other.admission
+            && self.worker_session_id == other.worker_session_id
     }
 }
 impl Eq for PeerSeal {}
@@ -1234,6 +1237,13 @@ fn seals() -> &'static Mutex<BTreeMap<SocketAddr, PeerSeal>> {
 pub(crate) fn peer_selection_digest(peer: SocketAddr) -> Result<Option<String>> {
     Ok(seals().lock().map_err(|_| anyhow::anyhow!("worker selection seals poisoned"))?
         .get(&peer).map(|seal| seal.digest.clone()))
+}
+
+/// Returns the sealed `worker_session_id` acknowledged by `peer` during model admission
+/// (`None` if the peer has not been sealed or did not publish a session ID).
+pub fn peer_worker_session_id(peer: SocketAddr) -> Result<Option<u64>> {
+    Ok(seals().lock().map_err(|_| anyhow::anyhow!("worker selection seals poisoned"))?
+        .get(&peer).and_then(|seal| seal.worker_session_id))
 }
 
 /// Refuse an undersized worker contract before constructing persistent clients.
@@ -1611,7 +1621,7 @@ impl PendingModelAdmission {
         let cancel = &self.cancel;
         let (streams, sent) = (std::mem::take(&mut self.streams), std::mem::take(&mut self.sent));
         let digest = selection.digest()?;
-        let reports = std::thread::scope(|scope| -> Result<Vec<cuteafd_core::ModelAdmissionResponse>> {
+        let (reports, session_ids) = std::thread::scope(|scope| -> Result<(Vec<cuteafd_core::ModelAdmissionResponse>, Vec<Option<u64>>)> {
             let jobs = streams.into_iter().zip(sent).enumerate().map(|(rank, (stream, sent))| scope.spawn(move || cancel.run(|| {
                 let ready = await_ready(rank, peers[rank], stream, sent, selection, timeout, attempt, cancel)?;
                 ensure!(ready.message == "worker_selection_ready" && ready.rank == rank && &ready.selection == selection
@@ -1627,26 +1637,34 @@ impl PendingModelAdmission {
                     );
                 }
                 validate_admission_response(selection, rank, ready.admission.as_ref())?;
-                Ok(ready.admission)
+                Ok((ready.admission, ready.worker_session_id))
             }))).collect::<Vec<_>>();
             let mut failure = None;
             let mut reports = Vec::new();
+            let mut session_ids = Vec::with_capacity(peers.len());
             for job in jobs {
                 let (result, primary) = job.join().unwrap_or_else(|_| (
                     Err(anyhow::anyhow!("worker selection thread panicked")), true));
                 match result {
-                    Ok(Some(report)) => reports.push(report),
-                    Ok(None) => {},
+                    Ok((Some(report), session_id)) => {
+                        reports.push(report);
+                        session_ids.push(session_id);
+                    }
+                    Ok((None, session_id)) => {
+                        session_ids.push(session_id);
+                    }
                     Err(error) => if primary || failure.is_none() { failure = Some(error); },
                 }
             }
             if let Some(error) = failure { return Err(error); }
-            Ok(reports)
+            Ok((reports, session_ids))
         })?;
         cancel.check()?;
         let mut seals = seals().lock().map_err(|_| anyhow::anyhow!("worker selection seals poisoned"))?;
         let candidates = peers.iter().enumerate().map(|(rank, &peer)| (peer, PeerSeal {
-            digest: digest.clone(), admission: reports.get(rank).cloned(),
+            digest: digest.clone(),
+            admission: reports.get(rank).cloned(),
+            worker_session_id: session_ids.get(rank).copied().flatten(),
             endpoints: std::sync::Arc::new(EndpointSet { selection: (*selection).clone(), used: std::sync::atomic::AtomicUsize::new(0) }),
         })).collect::<Vec<_>>();
         for (peer, seal) in &candidates {
@@ -1929,6 +1947,7 @@ mod tests {
         let publish = |peer, selection: &WorkerSelection| -> Result<()> {
             let installed = InstalledModelAdmission::new(0, selection.clone(), Some(admission_report(selection)))?;
             let seal = PeerSeal { digest: selection.digest()?, admission: None,
+                worker_session_id: None,
                 endpoints: installed.endpoints.clone() };
             let mut current = seals().lock().map_err(|_| anyhow::anyhow!("worker selection seals poisoned"))?;
             ensure!(!current.contains_key(&peer), "test seal already present");
@@ -2329,7 +2348,7 @@ mod tests {
         let listener = &owner.listeners[0];
         let peer = owner.peers[0];
         seals().lock().unwrap().insert(peer, PeerSeal { digest: selection.digest()?,
-            admission: None, endpoints: installed.endpoints.clone() });
+            admission: None, worker_session_id: None, endpoints: installed.endpoints.clone() });
         let header = crate::ExpertProtocolV2RequestHeader {
             request_id: 1, placement_version: 1, layer_id: 13, row_count: 80,
             hidden_dim: 6144, hidden_dtype: crate::ExpertV2Dtype::Bf16,

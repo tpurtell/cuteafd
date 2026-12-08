@@ -201,6 +201,7 @@ impl<'a> Requests<'a> {
          ("v41/engram-decode-worker", shape.decode_host_workspace_bytes() as u64),
          ("v41/engram-row-cache", self.pipeline.cache_bytes() as u64)]
     }
+    #[cfg(test)]
     pub fn new(
         library: &'a NativeLibrary,
         pipeline: EngramPipeline,
@@ -208,8 +209,18 @@ impl<'a> Requests<'a> {
         pages: [usize; 4],
         cache_budget: usize,
     ) -> Result<Self> {
+        Self::new_with_dmabuf(library, pipeline, slots, pages, cache_budget, false)
+    }
+    pub fn new_with_dmabuf(
+        library: &'a NativeLibrary,
+        pipeline: EngramPipeline,
+        slots: usize,
+        pages: [usize; 4],
+        cache_budget: usize,
+        dmabuf: bool,
+    ) -> Result<Self> {
         Ok(Self {
-            cache: BackboneCache::new(library, slots, pages, cache_budget)?,
+            cache: BackboneCache::new_with_dmabuf(library, slots, pages, cache_budget, dmabuf)?,
             prefix_leases: [None, None],
             pipeline,
             slots: (0..slots).map(|_| None).collect(),
@@ -220,6 +231,7 @@ impl<'a> Requests<'a> {
             reconciliation: Default::default(),
         })
     }
+    #[cfg(test)]
     pub fn new_distributed(
         library: &'a NativeLibrary,
         pipeline: EngramPipeline,
@@ -228,8 +240,19 @@ impl<'a> Requests<'a> {
         map: crate::families::deepseek_v41::v41_backbone_cache::CachePlacement,
         budgets: [usize; 2],
     ) -> Result<Self> {
+        Self::new_distributed_with_dmabuf(library, pipeline, slots, pages, map, budgets, false)
+    }
+    pub fn new_distributed_with_dmabuf(
+        library: &'a NativeLibrary,
+        pipeline: EngramPipeline,
+        slots: usize,
+        pages: [usize; 4],
+        map: crate::families::deepseek_v41::v41_backbone_cache::CachePlacement,
+        budgets: [usize; 2],
+        dmabuf: bool,
+    ) -> Result<Self> {
         Ok(Self {
-            cache: BackboneCache::new_distributed(library, map, slots, pages, budgets)?,
+            cache: BackboneCache::new_distributed_with_dmabuf(library, map, slots, pages, budgets, dmabuf)?,
             prefix_leases: [None, None],
             pipeline,
             slots: (0..slots).map(|_| None).collect(),
@@ -243,9 +266,14 @@ impl<'a> Requests<'a> {
     pub fn cache(&self) -> &BackboneCache<'a> {
         &self.cache
     }
+    #[cfg(test)]
     pub fn new_replicated(library:&'a NativeLibrary,pipeline:EngramPipeline,slots:usize,
         pages:[usize;4],map:crate::families::deepseek_v41::v41_backbone_cache::CachePlacement,budgets:[usize;2])->Result<Self> {
-        Ok(Self { cache:BackboneCache::new_replicated(library,map,slots,pages,budgets)?,
+        Self::new_replicated_with_dmabuf(library, pipeline, slots, pages, map, budgets, false)
+    }
+    pub fn new_replicated_with_dmabuf(library:&'a NativeLibrary,pipeline:EngramPipeline,slots:usize,
+        pages:[usize;4],map:crate::families::deepseek_v41::v41_backbone_cache::CachePlacement,budgets:[usize;2], dmabuf: bool)->Result<Self> {
+        Ok(Self { cache:BackboneCache::new_replicated_with_dmabuf(library,map,slots,pages,budgets,dmabuf)?,
             prefix_leases:[None,None],pipeline,slots:(0..slots).map(|_|None).collect(),units:RequestUnits::new(slots),
             image_requests:0, prefetched: Default::default(),releases:0, reconciliation: Default::default() })
     }

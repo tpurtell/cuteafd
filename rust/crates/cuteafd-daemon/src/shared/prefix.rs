@@ -13,7 +13,7 @@ pub(crate) mod host_copy;
 pub(crate) mod remote_copy;
 pub(crate) use copy_stream::{PrefixCopies, Reader};
 pub(crate) use cuda_copy::CudaCopyEngine;
-pub(crate) use host_copy::HostCopyEngine;
+pub(crate) use host_copy::{HostCopyEngine, HostTier, SparkKvTierSpec};
 
 /// The prefix cache's knobs.
 #[derive(Debug, Clone, clap::Args)]
@@ -38,6 +38,11 @@ pub(crate) struct PrefixArgs {
     /// a byte count fixes the quota (e.g. 64GiB), and 0 disables the host tier.
     #[arg(long, default_value_t = HostBudget::DEFAULT)]
     pub host_cache_bytes: HostBudget,
+    /// Retained-prefix host tier placement (`auto`, `local`, or `spark`).
+    /// `auto` resolves to `local` until hardware G2-G6 qualification completes;
+    /// `spark` attaches 2 MiB-striped Spark `remote-arena/kv` arenas via GPUDirect RDMA.
+    #[arg(long, env = "CUTEAFD_HOST_CACHE_PLACEMENT", value_enum, default_value_t = HostCachePlacementArg::Auto)]
+    pub host_cache_placement: HostCachePlacementArg,
     /// KV tokens to keep free after host pressure eviction (0 disables batching).
     #[arg(long, default_value_t = cuteafd_core::prefix::DEFAULT_HOST_CACHE_EVICT_TOKENS)]
     pub host_cache_evict_tokens: u64,
@@ -67,6 +72,24 @@ pub(crate) struct PrefixArgs {
     /// Output limit and KV decode reservation (`--max-output-tokens`, `--kv-*`).
     #[command(flatten)]
     pub reserve: crate::shared::kv_reserve::ReserveArgs,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum HostCachePlacementArg {
+    #[default]
+    Auto,
+    Local,
+    Spark,
+}
+
+impl HostCachePlacementArg {
+    pub(crate) const fn into_mode(self) -> cuteafd_core::remote_arena::HostCachePlacementMode {
+        match self {
+            Self::Auto => cuteafd_core::remote_arena::HostCachePlacementMode::Auto,
+            Self::Local => cuteafd_core::remote_arena::HostCachePlacementMode::Local,
+            Self::Spark => cuteafd_core::remote_arena::HostCachePlacementMode::Spark,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -221,7 +244,8 @@ impl PrefixArgs {
         layout: FamilyLayout, max_context: usize, concurrency: usize)
         -> Result<Option<(cuteafd_hostcache::config::Config, HostCopyEngine<'a>)>> {
         self.host_config(layout, max_context, concurrency)?.map(|config|
-            HostCopyEngine::registered(library, buffers).map(|engine| (config, engine))).transpose()
+            HostTier::build(self.host_cache_placement.into_mode(), library, buffers, Vec::new(), Vec::new(), None)
+                .map(|engine| (config, engine))).transpose()
     }
 }
 

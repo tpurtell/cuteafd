@@ -335,12 +335,30 @@ mod selection_tests {
     }
 }
 
-fn run_empty_selection(listener: TcpListener, rank: usize,
+fn run_empty_selection(
+    listener: TcpListener,
+    rank: usize,
     installed: &cuteafd_transport::worker_selection::InstalledModelAdmission,
-    _remote_engram: Option<super::push::PublishedRemoteEngramArena>) -> Result<()> {
+    remote_arenas: Arc<
+        cuteafd_transport::remote_arena::SparkRemoteArenaHost<
+            cuteafd_transport::remote_arena::NativeRemoteArenaResponderDriver,
+        >,
+    >,
+) -> Result<()> {
     listener.set_nonblocking(false)?;
     for accepted in listener.incoming() {
         let mut stream = accepted?;
+        if cuteafd_transport::remote_arena::peek_is_remote_arena_control(&stream).unwrap_or(false) {
+            let arenas = Arc::clone(&remote_arenas);
+            thread::Builder::new()
+                .name(format!("remote-arena-ctl-r{rank}"))
+                .spawn(move || {
+                    if let Err(error) = arenas.serve_stream(stream) {
+                        tracing::warn!(rank, %error, "empty worker RemoteArena control stream failed");
+                    }
+                })?;
+            continue;
+        }
         let result = (|| -> Result<()> {
             let repeated = cuteafd_transport::worker_selection::receive_worker_selection_with_preweight(
                 &stream,
@@ -538,8 +556,8 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     drop(inventory);
     let mut census = super::census::Census::new();
     census.sample("before_native_library", None)?;
-    // SAFETY: this owner outlives media, weights, retained modules and executions.
-    let library = unsafe { NativeLibrary::load(&config.library) }?;
+    // SAFETY: this owner outlives media, weights, retained modules, RemoteArena hosts and executions.
+    let library = Arc::new(unsafe { NativeLibrary::load(&config.library) }?);
     let pmul_programs = if view.hybrid_codec() == Some(Exlr8Codec::Pmul1xF16K1p5) {
         let path = config.library.parent().context("native library directory")?.join("../share/PROGRAMS.json");
         let programs = library.programs()?.with_manifest(&path)?;
@@ -743,7 +761,20 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                 remote_engram_delivered_bytes = remote_engram.as_ref().map_or(0, |a| a.delivered_bytes()),
                 remote_engram_passes = remote_engram.as_ref().map_or(0, |a| a.passes_committed()),
                 "native empty expert worker ready");
-            return run_empty_selection(listener, config.rank, &installed, remote_engram);
+            let prepop_engram = remote_engram.map(|arena| arena.into_thp_arena()).transpose()?;
+            let remote_arenas = Arc::new(
+                cuteafd_transport::remote_arena::SparkRemoteArenaHost::new(
+                    config.rank,
+                    worker_session_id,
+                    Arc::new(
+                        cuteafd_transport::remote_arena::NativeRemoteArenaResponderDriver::new(
+                            Arc::clone(&library),
+                        ),
+                    ),
+                    prepop_engram,
+                ),
+            );
+            return run_empty_selection(listener, config.rank, &installed, remote_arenas);
         }
         (listener, stream, selection)
     };
@@ -967,7 +998,21 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
             selection_digest = %installed.selection().digest()?, "coordinator-selected worker weights ready");
         (installed, remote_engram)
     };
-    let (worker_selection, _remote_engram) = worker_selection;
+    let (worker_selection, remote_engram) = worker_selection;
+    let prepop_engram = remote_engram.map(|arena| arena.into_thp_arena()).transpose()?;
+    let remote_arenas = Arc::new(
+        cuteafd_transport::remote_arena::SparkRemoteArenaHost::new(
+            config.rank,
+            worker_session_id,
+            Arc::new(
+                cuteafd_transport::remote_arena::NativeRemoteArenaResponderDriver::new(
+                    Arc::clone(&library),
+                ),
+            ),
+            prepop_engram,
+        ),
+    );
+    let _retained_remote_arenas = Arc::clone(&remote_arenas);
     listener.set_nonblocking(true)?;
     let (admit, incoming) = mpsc::sync_channel(2);
     let stop = Arc::new(AtomicBool::new(false));
@@ -990,6 +1035,31 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
             while !stop.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        if cuteafd_transport::remote_arena::peek_is_remote_arena_control(&stream)
+                            .unwrap_or(false)
+                        {
+                            let arenas = Arc::clone(&remote_arenas);
+                            if let Err(error) = thread::Builder::new()
+                                .name(format!("remote-arena-ctl-r{worker_rank}"))
+                                .spawn(move || {
+                                    if let Err(error) = arenas.serve_stream(stream) {
+                                        tracing::warn!(
+                                            rank = worker_rank,
+                                            %error,
+                                            "RemoteArena control stream failed"
+                                        );
+                                    }
+                                })
+                            {
+                                tracing::warn!(
+                                    rank = worker_rank,
+                                    %error,
+                                    "failed to spawn RemoteArena control handler"
+                                );
+                            }
+                            continue;
+                        }
                         let admitted = LocalVerbsExpertConnection::accept_with_grouping(
                             stream,
                             max_frame_bytes,

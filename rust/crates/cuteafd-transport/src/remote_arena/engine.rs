@@ -2,6 +2,7 @@
 //! and `#408` 5-step terminal error-drain (`ib_drain_sq`) (RFC #425 R2 §§ 1, 3, B3, I1, I2, I7).
 
 use crate::remote_arena::error::{BackendPostError, RemoteArenaError};
+use crate::remote_arena::lifecycle::NativeArenaContext;
 use crate::remote_arena::window::{
     drain_marker_wr_id, pack_wr_id, CreditWindow, ErrorCqeOutcome, PostedWr, RetiredWr,
     TransferId, OP24_MAX,
@@ -114,6 +115,8 @@ pub struct NativeRemoteArenaBackend {
     window_per_qp: usize,
     max_msg_sz: u32,
     destroyed: bool,
+    // Dropped strictly after `Drop::drop` destroys `self.set`.
+    _ctx_guard: Option<Arc<NativeArenaContext>>,
 }
 
 // SAFETY: `NativeRemoteArenaBackend` owns `set` exclusively and serializes mutating verbs calls
@@ -148,9 +151,27 @@ impl NativeRemoteArenaBackend {
                 window_per_qp: window as usize,
                 max_msg_sz,
                 destroyed: false,
+                _ctx_guard: None,
             },
             descriptors,
         ))
+    }
+
+    /// Safe initiator QP-set constructor retaining an `Arc<NativeArenaContext>` so the parent
+    /// verbs context stays alive until after this QP set is destroyed.
+    pub fn create_initiator_set_on_context(
+        ctx: Arc<NativeArenaContext>,
+        qps: u32,
+        window: u32,
+    ) -> Result<(Self, Vec<CuteafdRemoteArenaQp>), RemoteArenaError> {
+        let library = Arc::clone(ctx.library());
+        let raw = ctx.raw();
+        let max_msg_sz = ctx.caps().max_msg_sz.max(1);
+        // SAFETY: `ctx` is pinned inside `Self::_ctx_guard` until after `Drop::drop` destroys `set`.
+        let (mut backend, descriptors) =
+            unsafe { Self::create_initiator_set(library, raw, qps, window, max_msg_sz)? };
+        backend._ctx_guard = Some(ctx);
+        Ok((backend, descriptors))
     }
 
     /// Connects one QP in this set to `peer` with negotiated `depth` (verified via `ibv_query_qp`).

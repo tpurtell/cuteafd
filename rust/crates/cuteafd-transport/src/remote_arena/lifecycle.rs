@@ -1,12 +1,17 @@
 //! Two-phase Spark host arena lifecycle: `allocate` -> `commit` / `abort`, MR registration,
 //! Engram read-only re-registration, and named owner accounting (RFC #425 R2 §2, §4b, B4, I4).
 
+use crate::fabric::RdmaSelection;
 use crate::remote_arena::error::RemoteArenaError;
 use cuteafd_core::remote_arena::{
-    decide_two_phase, RemoteArenaAccounting, RemoteArenaDecision, RemoteArenaGrant,
-    RemoteArenaOwner, RemoteArenaPhase1Outcome, RemoteArenaPhase1Report, RemoteArenaRefusal,
+    decide_two_phase, registration_owner_tag, RemoteArenaAccounting, RemoteArenaDecision,
+    RemoteArenaGrant, RemoteArenaOwner, RemoteArenaPhase1Outcome, RemoteArenaPhase1Report,
+    RemoteArenaRefusal, OWNER_REMOTE_ARENA_REGISTRATION, REMOTE_ARENA_THP_BYTES,
 };
-use cuteafd_ffi::remote_arena::{CuteafdRemoteArenaRegion, RemoteArenaAccess};
+use cuteafd_ffi::memory_ledger;
+use cuteafd_ffi::remote_arena::{
+    CuteafdRemoteArenaCaps, CuteafdRemoteArenaRegion, RemoteArenaAccess,
+};
 use cuteafd_ffi::thp_arena::{
     LinuxThpSystem, SmapsVmaCheck, ThpAdmissionReport, ThpHostArena, ThpSystem,
 };
@@ -41,10 +46,73 @@ pub trait ArenaRegistrar: Send + Sync {
     fn deregister(&self, region: u32) -> Result<(), RemoteArenaError>;
 }
 
+/// RAII owner of a native `cuteafd_remote_arena_open` context handle.
+///
+/// Retained behind `Arc` by QP sets, registrars, and copy/engram sessions so
+/// `cuteafd_remote_arena_close` runs strictly after every dependent QP set and MR drops.
+pub struct NativeArenaContext {
+    library: Arc<NativeLibrary>,
+    ctx: *mut c_void,
+    caps: CuteafdRemoteArenaCaps,
+    selection: RdmaSelection,
+}
+
+// SAFETY: `CuteafdRemoteArenaCtx` synchronizes its region table and active set counter internally
+// in C++ (`regions_mu` + atomic `active_sets`), and `remote_arena_close` runs only on final drop.
+unsafe impl Send for NativeArenaContext {}
+unsafe impl Sync for NativeArenaContext {}
+
+impl NativeArenaContext {
+    /// Opens a live RemoteArena verbs context on `selection` (`device`, `port`, `gid_index`).
+    pub fn open(
+        library: Arc<NativeLibrary>,
+        selection: RdmaSelection,
+    ) -> Result<Arc<Self>, RemoteArenaError> {
+        let (caps, ctx) = library
+            .remote_arena_open(&selection.device, selection.port, selection.gid_index)
+            .map_err(|e| RemoteArenaError::Backend(format!("remote_arena_open failed: {e:#}")))?;
+        Ok(Arc::new(Self {
+            library,
+            ctx,
+            caps,
+            selection,
+        }))
+    }
+
+    pub fn library(&self) -> &Arc<NativeLibrary> {
+        &self.library
+    }
+
+    pub fn raw(&self) -> *mut c_void {
+        self.ctx
+    }
+
+    pub fn caps(&self) -> CuteafdRemoteArenaCaps {
+        self.caps
+    }
+
+    pub fn selection(&self) -> &RdmaSelection {
+        &self.selection
+    }
+}
+
+impl Drop for NativeArenaContext {
+    fn drop(&mut self) {
+        if !self.ctx.is_null() {
+            // SAFETY: all QP sets and MRs holding `Arc<NativeArenaContext>` have dropped first.
+            if let Err(err) = unsafe { self.library.remote_arena_close(self.ctx) } {
+                tracing::error!(%err, "failed to close NativeArenaContext on drop");
+            }
+            self.ctx = std::ptr::null_mut();
+        }
+    }
+}
+
 /// Production [`ArenaRegistrar`] bound to a live native RemoteArena context.
 pub struct NativeArenaRegistrar {
     library: Arc<NativeLibrary>,
     ctx: *mut c_void,
+    _ctx_guard: Option<Arc<NativeArenaContext>>,
 }
 
 // SAFETY: `NativeLibrary::remote_arena_{register_host,deregister}` synchronize region table
@@ -59,7 +127,26 @@ impl NativeArenaRegistrar {
     /// `ctx` must remain live for the entire lifetime of this registrar and all arenas registered
     /// through it.
     pub unsafe fn new(library: Arc<NativeLibrary>, ctx: *mut c_void) -> Self {
-        Self { library, ctx }
+        Self {
+            library,
+            ctx,
+            _ctx_guard: None,
+        }
+    }
+
+    /// Safe constructor pinning an `Arc<NativeArenaContext>` for the lifetime of this registrar.
+    pub fn from_context(ctx: Arc<NativeArenaContext>) -> Self {
+        let library = Arc::clone(ctx.library());
+        let raw = ctx.raw();
+        Self {
+            library,
+            ctx: raw,
+            _ctx_guard: Some(ctx),
+        }
+    }
+
+    pub fn context(&self) -> Option<&Arc<NativeArenaContext>> {
+        self._ctx_guard.as_ref()
     }
 }
 
@@ -108,6 +195,31 @@ pub const fn phase1_responder_access(owner: RemoteArenaOwner) -> RemoteArenaAcce
     }
 }
 
+fn record_registration_ledger(arena_ptr: usize, registration_bytes: u64) -> Option<usize> {
+    if arena_ptr == 0 || registration_bytes == 0 {
+        return None;
+    }
+    let bytes = usize::try_from(registration_bytes).unwrap_or(usize::MAX);
+    // `ThpHostArena` reserves the 2 MiB-aligned `arena_ptr` key in `memory_ledger`; using
+    // `arena_ptr + 1` keeps the registration overhead entry distinct with zero address collision.
+    let ledger_key = arena_ptr.saturating_add(1);
+    let _owner_guard = memory_ledger::owner(OWNER_REMOTE_ARENA_REGISTRATION);
+    memory_ledger::record_tagged(
+        memory_ledger::Space::Pinned,
+        -1,
+        ledger_key,
+        bytes,
+        registration_owner_tag(),
+    );
+    Some(ledger_key)
+}
+
+fn release_registration_ledger(ledger_key: &mut Option<usize>) {
+    if let Some(key) = ledger_key.take() {
+        memory_ledger::record_released(key);
+    }
+}
+
 /// Uncommitted Phase 1 arena holding a strict 2 MiB THP backing + registered responder MR.
 ///
 /// Must transition to either [`Self::commit`] (all ranks succeeded) or [`Self::abort`]
@@ -119,6 +231,7 @@ pub struct StagedRemoteArena<R: ArenaRegistrar> {
     mr: Option<RegisteredMr>,
     registrar: Arc<R>,
     registration_bytes: u64,
+    registration_ledger_ptr: Option<usize>,
 }
 
 impl<R: ArenaRegistrar> StagedRemoteArena<R> {
@@ -139,8 +252,11 @@ impl<R: ArenaRegistrar> StagedRemoteArena<R> {
         sys: &dyn ThpSystem,
         registrar: Arc<R>,
     ) -> Result<Self, RemoteArenaRefusal> {
-        let mut arena = ThpHostArena::allocate_with_system(owner.tag(), bytes, sys)
-            .map_err(|e| e.to_refusal())?;
+        let mut arena = {
+            let _owner_guard = memory_ledger::owner(owner.owner_name());
+            ThpHostArena::allocate_with_system(owner.tag(), bytes, sys)
+                .map_err(|e| e.to_refusal())?
+        };
         let access = phase1_responder_access(owner);
         let registration_bytes = arena.admission().registration_estimate_bytes;
 
@@ -160,6 +276,8 @@ impl<R: ArenaRegistrar> StagedRemoteArena<R> {
                 });
             }
         };
+        let registration_ledger_ptr =
+            record_registration_ledger(arena.as_ptr() as usize, registration_bytes);
 
         Ok(Self {
             owner,
@@ -167,6 +285,53 @@ impl<R: ArenaRegistrar> StagedRemoteArena<R> {
             mr: Some(mr),
             registrar,
             registration_bytes,
+            registration_ledger_ptr,
+        })
+    }
+
+    /// Phase 1 over an already-populated strict 2 MiB THP arena (e.g. SparkNest host-pushed
+    /// `PublishedRemoteEngramArena`), registering directly with `access` (`ENGRAM_SERVING`,
+    /// `REMOTE_READ`-only, `iova_zero = true`) without allocating or registering a fill MR.
+    pub fn from_prepopulated_thp(
+        owner: RemoteArenaOwner,
+        mut arena: ThpHostArena,
+        access: RemoteArenaAccess,
+        registrar: Arc<R>,
+    ) -> Result<Self, RemoteArenaRefusal> {
+        let bytes = arena.len();
+        if bytes == 0 || bytes % REMOTE_ARENA_THP_BYTES != 0 {
+            drop(arena);
+            return Err(RemoteArenaRefusal::InvalidSize { bytes });
+        }
+        if arena.is_mr_registered() {
+            drop(arena);
+            return Err(RemoteArenaRefusal::RegistrationFailed {
+                detail: "prepopulated THP arena is already MR-registered".into(),
+            });
+        }
+        let registration_bytes = arena.admission().registration_estimate_bytes;
+        // SAFETY: `arena` owns `[ptr, ptr+bytes)` and stays alive until `deregister` succeeds.
+        let mr = match arena.transition_mr_registration(true, |ptr, len| unsafe {
+            registrar.register_host(ptr, len, access, true)
+        }) {
+            Ok(mr) => mr,
+            Err(err) => {
+                drop(arena);
+                return Err(RemoteArenaRefusal::RegistrationFailed {
+                    detail: err.to_string(),
+                });
+            }
+        };
+        let registration_ledger_ptr =
+            record_registration_ledger(arena.as_ptr() as usize, registration_bytes);
+
+        Ok(Self {
+            owner,
+            arena: Some(arena),
+            mr: Some(mr),
+            registrar,
+            registration_bytes,
+            registration_ledger_ptr,
         })
     }
 
@@ -208,6 +373,10 @@ impl<R: ArenaRegistrar> StagedRemoteArena<R> {
             .is_some_and(ThpHostArena::is_mr_registered)
     }
 
+    pub fn registration_bytes(&self) -> u64 {
+        self.registration_bytes
+    }
+
     pub fn accounting(&self) -> RemoteArenaAccounting {
         RemoteArenaAccounting::for_arena(self.owner, self.bytes() as u64, self.registration_bytes)
     }
@@ -228,6 +397,7 @@ impl<R: ArenaRegistrar> StagedRemoteArena<R> {
             mr: self.mr.take(),
             registrar: Arc::clone(&self.registrar),
             registration_bytes: self.registration_bytes,
+            registration_ledger_ptr: self.registration_ledger_ptr.take(),
         }
     }
 
@@ -241,6 +411,7 @@ impl<R: ArenaRegistrar> StagedRemoteArena<R> {
         if let Some(mr) = self.mr {
             self.registrar.deregister(mr.region)?;
             self.mr = None;
+            release_registration_ledger(&mut self.registration_ledger_ptr);
         }
         // Only drop (`munmap` + `memory_ledger::record_released`) after MR deregistration succeeded.
         // `arena.mr_registered` remains true (bytes are already absent from `UNREGISTERED_THP_BYTES`),
@@ -277,11 +448,16 @@ pub struct CommittedRemoteArena<R: ArenaRegistrar> {
     mr: Option<RegisteredMr>,
     registrar: Arc<R>,
     registration_bytes: u64,
+    registration_ledger_ptr: Option<usize>,
 }
 
 impl<R: ArenaRegistrar> CommittedRemoteArena<R> {
     pub fn owner(&self) -> RemoteArenaOwner {
         self.owner
+    }
+
+    pub fn registration_bytes(&self) -> u64 {
+        self.registration_bytes
     }
 
     pub fn bytes(&self) -> usize {
@@ -351,6 +527,7 @@ impl<R: ArenaRegistrar> CommittedRemoteArena<R> {
             self.registrar.deregister(current.region)
         })?;
         self.mr = None;
+        release_registration_ledger(&mut self.registration_ledger_ptr);
 
         // Step 2: re-register the exact same 2 MiB THP backing as REMOTE_READ only at IOVA 0,
         // clearing `UNREGISTERED_THP_BYTES` atomically upon registration success.
@@ -363,6 +540,8 @@ impl<R: ArenaRegistrar> CommittedRemoteArena<R> {
                 true,
             )
         })?;
+        self.registration_ledger_ptr =
+            record_registration_ledger(arena.as_ptr() as usize, self.registration_bytes);
         self.mr = Some(new_mr);
         Ok(new_mr)
     }
@@ -376,6 +555,7 @@ impl<R: ArenaRegistrar> CommittedRemoteArena<R> {
         if let Some(mr) = self.mr {
             self.registrar.deregister(mr.region)?;
             self.mr = None;
+            release_registration_ledger(&mut self.registration_ledger_ptr);
         }
         // When `self.mr` was live, `arena.mr_registered` is already true so dropping `arena`
         // skips touching `UNREGISTERED_THP_BYTES` (no redundant add+sub). When `self.mr` is

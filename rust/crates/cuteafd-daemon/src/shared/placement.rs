@@ -32,6 +32,7 @@ pub(crate) struct SparkAdmission {
     qwen4moe: Option<std::ops::Range<usize>>,
     /// Optional Remote Engram fill plan (SparkNest host-push or M2c RDMA_WRITE fallback).
     engram_fill: Option<super::memory::push_engram::EngramFillCoordinatorPlan>,
+    engram_pushed_map: Option<cuteafd_core::remote_arena::EngramColumnMap>,
     view: cuteafd_loader::plan::checkpoint::CheckpointView,
 }
 
@@ -152,7 +153,7 @@ impl SparkAdmission {
         } else { None };
         let selection = if push_snapshot.is_some() { selection.with_push_weights() } else { selection };
         Ok(Self { selection, assignments, execution_owners: None, push_snapshot, push_manifest: manifest.map(str::to_owned),
-            qwen4moe: None, engram_fill: None, view: view.clone() })
+            qwen4moe: None, engram_fill: None, engram_pushed_map: None, view: view.clone() })
     }
 
     /// Qwen4 MoE ranks, from the model geometry alone (it has no expert catalog): each
@@ -189,7 +190,7 @@ impl SparkAdmission {
             == crate::shared::experts::rtx::push::PushPolicy::Required).then(|| view.snapshot().to_path_buf());
         let selection = if push_snapshot.is_some() { selection.with_push_weights() } else { selection };
         Ok(Self { selection, assignments, execution_owners: None, push_snapshot, push_manifest: None,
-            qwen4moe: layers, engram_fill: None, view: view.clone() })
+            qwen4moe: layers, engram_fill: None, engram_pushed_map: None, view: view.clone() })
     }
 
     fn selection(view: &cuteafd_loader::plan::checkpoint::CheckpointView, geometry: ExpertGeometry,
@@ -296,7 +297,9 @@ impl SparkAdmission {
             .as_ref()
             .is_some_and(|plan| plan.uses_sparknest_push())
         {
-            self.engram_fill.take()
+            let plan = self.engram_fill.take().expect("checked is_some");
+            self.engram_pushed_map = Some(plan.column_map.clone());
+            Some(plan)
         } else {
             None
         };
@@ -404,18 +407,30 @@ pub(crate) struct PendingSparkAdmission {
     timeout: Duration,
 }
 
+/// Outcome of Remote Engram admission after Spark workers acknowledge startup.
+pub(crate) enum CompletedEngramAdmission {
+    /// Remote Engram was not active for this Spark admission.
+    Inactive,
+    /// SparkNest host-arena push already delivered and verified every Engram column on all Sparks;
+    /// coordinator attaches directly as `REMOTE_READ`-only `ENGRAM_SERVING` (zero fill MR).
+    SparkNestPushed {
+        column_map: cuteafd_core::remote_arena::EngramColumnMap,
+    },
+    /// Non-pushable snapshot: coordinator must attach `ENGRAM_FILL`, stream `fill_spark_engram`,
+    /// then execute `EngramFillComplete` -> `ENGRAM_SERVING`.
+    CoordinatorRdmaWrite {
+        plan: super::memory::push_engram::EngramFillCoordinatorPlan,
+    },
+}
+
 impl PendingSparkAdmission {
     pub(crate) fn wait(self) -> Result<()> {
-        self.wait_with_engram_plan().map(|_| ())
+        self.wait_with_engram_admission().map(|_| ())
     }
 
-    /// Waits for Spark admission reconciliation and returns any pending non-pushable
-    /// Remote Engram fill plan (`EngramFillRoute::CoordinatorRdmaWrite`) that still needs
-    /// M2c coordinator `RDMA_WRITE` execution. Returns `None` when Remote Engram is inactive
-    /// or was already filled via SparkNest host-arena push during admission.
-    pub(crate) fn wait_with_engram_plan(
-        mut self,
-    ) -> Result<Option<super::memory::push_engram::EngramFillCoordinatorPlan>> {
+    /// Waits for Spark admission reconciliation and reports whether Remote Engram was inactive,
+    /// already host-pushed via SparkNest, or deferred to coordinator `RDMA_WRITE` fill.
+    pub(crate) fn wait_with_engram_admission(mut self) -> Result<CompletedEngramAdmission> {
         let reports = match self.pending {
             AdmissionWait::Mount(pending) => pending.wait(),
             AdmissionWait::Push(driver) => driver.wait(),
@@ -428,7 +443,13 @@ impl PendingSparkAdmission {
                 workspace_bytes = report.runtime.workspace_bytes, ring_bytes = report.mapped_ring_bytes,
                 slices = ?report.slices, "Spark checkpoint assignment reconciled before transport connection");
         }
-        Ok(self.plan.engram_fill.take())
+        if let Some(plan) = self.plan.engram_fill.take() {
+            Ok(CompletedEngramAdmission::CoordinatorRdmaWrite { plan })
+        } else if let Some(column_map) = self.plan.engram_pushed_map.take() {
+            Ok(CompletedEngramAdmission::SparkNestPushed { column_map })
+        } else {
+            Ok(CompletedEngramAdmission::Inactive)
+        }
     }
 }
 

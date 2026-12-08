@@ -91,10 +91,21 @@ impl<'a> CompressorState<'a> {
     }
 
     pub fn device_bytes(layer: usize, slots: usize, index_pages: usize) -> Result<usize> {
+        Self::device_bytes_for(layer, slots, index_pages, false)
+    }
+
+    pub fn device_bytes_for(
+        layer: usize,
+        slots: usize,
+        index_pages: usize,
+        dmabuf: bool,
+    ) -> Result<usize> {
         ensure!((1..=cuteafd_core::V41_MAX_REQUESTS).contains(&slots), "invalid compressor slot count");
-        Ok(SourceCache::device_bytes(index_pages, slots)?
+        Ok(SourceCache::device_bytes_for(index_pages, slots, dmabuf)?
             + if ratio(layer)? == 2 { slots * 4096 } else { 0 })
     }
+
+    #[cfg(test)]
     pub fn new(
         library: &'a NativeLibrary,
         layer: usize,
@@ -102,15 +113,26 @@ impl<'a> CompressorState<'a> {
         index_pages: usize,
         budget: usize,
     ) -> Result<Self> {
+        Self::new_with_dmabuf(library, layer, slots, index_pages, budget, false)
+    }
+
+    pub fn new_with_dmabuf(
+        library: &'a NativeLibrary,
+        layer: usize,
+        slots: usize,
+        index_pages: usize,
+        budget: usize,
+        dmabuf: bool,
+    ) -> Result<Self> {
         ensure!(
-            Self::device_bytes(layer, slots, index_pages)? <= budget,
+            Self::device_bytes_for(layer, slots, index_pages, dmabuf)? <= budget,
             "compressor state exceeds budget"
         );
         let owner = NEXT_OWNER
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| anyhow::anyhow!("compressor owner IDs exhausted"))?;
         Ok(Self {
-            index: SourceCache::new(library, index_pages, slots)?,
+            index: SourceCache::new_with_dmabuf(library, index_pages, slots, dmabuf)?,
             pending: if ratio(layer)? == 2 {
                 Some([
                     DeviceAllocation::new(library, slots * 2048, Tag::kv("v41/compressor-carry"))?,

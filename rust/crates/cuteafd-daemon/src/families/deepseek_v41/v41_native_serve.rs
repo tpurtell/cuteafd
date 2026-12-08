@@ -327,84 +327,45 @@ fn spark_transport(
 /// Background page-cache warm readers for `--engram-warm`.
 const ENGRAM_WARM_READERS: usize = 8;
 
-/// Finishes Spark worker admission and, when a live `ENGRAM_FILL` RDMA context is attached,
-/// executes M2c's coordinator `RDMA_WRITE` Remote Engram fallback.
-/// Pushable SparkNest checkpoints already ran and committed all host-arena push passes inside
-/// `PushAdmissionDriver` before Spark workers acknowledged admission (`wait_with_engram_plan`
-/// returns `None`).
+/// Finishes Spark worker admission and, when Remote Engram is active, attaches the live
+/// coordinator RDMA `ENGRAM_SERVING` session (directly for SparkNest host-pushed arenas, or via
+/// `ENGRAM_FILL` -> `fill_spark_engram` -> `EngramFillComplete` -> `ENGRAM_SERVING` for
+/// non-SparkNest snapshots).
 fn complete_spark_engram_admission(
+    library: std::sync::Arc<NativeLibrary>,
+    peers: &[std::net::SocketAddr],
     pending: crate::shared::placement::PendingSparkAdmission,
     catalog: &cuteafd_loader::OfficialV41Catalog,
-) -> Result<()> {
-    complete_spark_engram_admission_with_rdma::<
-        cuteafd_transport::remote_arena::NativeRemoteArenaBackend,
-    >(pending, catalog, None)
-}
-
-fn complete_spark_engram_admission_with_rdma<
-    B: cuteafd_transport::remote_arena::RemoteArenaBackend,
->(
-    pending: crate::shared::placement::PendingSparkAdmission,
-    catalog: &cuteafd_loader::OfficialV41Catalog,
-    rdma_fill: Option<(
-        &mut [cuteafd_transport::remote_arena::SparkRankFillTarget<'_, B>],
-        &mut cuteafd_transport::remote_arena::RegisteredHostBuffer,
-    )>,
-) -> Result<()> {
-    let Some(engram_plan) = pending.wait_with_engram_plan()? else {
-        return Ok(());
-    };
-    let Some((rdma_targets, rdma_staging)) = rdma_fill else {
-        anyhow::bail!(
-            "Remote Engram admission deferred {:?} after Spark admission without attached ENGRAM_FILL RDMA rank targets and registered staging",
-            engram_plan.route
-        );
-    };
-    let tables = [
-        // SAFETY: checkpoint files remain immutable for the lifetime of the fill.
-        unsafe { catalog.map_engram(cuteafd_core::ENGRAM_LAYERS[0] as usize)? },
-        // SAFETY: checkpoint files remain immutable for the lifetime of the fill.
-        unsafe { catalog.map_engram(cuteafd_core::ENGRAM_LAYERS[1] as usize)? },
-    ];
-    let table_refs = [&tables[0], &tables[1]];
-    let exec = crate::shared::memory::push_engram::execute_engram_fill::<B>(
-        &engram_plan,
-        &cuteafd_loader::push_load::PushClient::default(),
-        |_kind, _prepare| {
-            anyhow::bail!("CoordinatorRdmaWrite Remote Engram fallback must not invoke SparkNest push")
-        },
-        &table_refs,
-        rdma_targets,
-        Some(rdma_staging),
-        Duration::from_secs(120),
-    )?;
-    if let crate::shared::memory::push_engram::EngramFillExecutionReport::CoordinatorRdmaWrite {
-        reason,
-        report,
-    } = exec
-    {
-        tracing::info!(
-            %reason,
-            total_bytes = report.total_bytes,
-            total_rows = report.total_rows,
-            per_rank_bytes = ?report.per_rank_bytes,
-            "Remote Engram filled via coordinator RDMA_WRITE fallback"
-        );
-    }
-    Ok(())
+) -> Result<Option<crate::shared::remote_arena_session::SparkEngramServingSession>> {
+    let completed = pending.wait_with_engram_admission()?;
+    crate::shared::remote_arena_session::SparkEngramServingSession::attach_native(
+        library,
+        peers,
+        catalog,
+        completed,
+        cuteafd_transport::remote_arena::DEFAULT_REMOTE_ARENA_CONTROL_TIMEOUT,
+    )
 }
 
 /// The Engram pipeline both V4.1 layouts serve: host staging for
 /// the prefill units and the decode lanes (admitted against host
-/// memory), the admitted scale or whole-table preload and, with
-/// `--engram-warm`, a background page-cache warm that starts once the API
-/// reports ready (and skips preloaded tables).
-fn engram_pipeline(lib: &NativeLibrary, catalog: &cuteafd_loader::OfficialV41Catalog,
-    args: &crate::cli::NativeServeArgs, admitted: &admission::Admitted) -> Result<cuteafd_loader::EngramPipeline> {
+/// memory), the admitted scale or whole-table preload (or wired Spark
+/// RemoteArena `ENGRAM_SERVING` readers) and, with `--engram-warm`, a
+/// background page-cache warm that starts once the API reports ready
+/// (and skips preloaded tables).
+fn engram_pipeline(
+    lib: &NativeLibrary,
+    catalog: &cuteafd_loader::OfficialV41Catalog,
+    args: &crate::cli::NativeServeArgs,
+    admitted: &admission::Admitted,
+    spark_engram: Option<crate::shared::remote_arena_session::SparkEngramServingSession>,
+) -> Result<cuteafd_loader::EngramPipeline> {
     // Consume the single resolved ENGRAM_PLACEMENT decision from admission (`HostFacts`) so
     // admission accounting and pipeline placement can never disagree.
     let decision = admitted.host.engram_decision.clone();
     let map = cuteafd_loader::EngramTokenMap::from_file(&args.snapshot.join("tokenizer.json"))?;
+    let reader_factory =
+        spark_engram.map(|session| session.into_reader_factory(admitted.host.engram_shape));
     // SAFETY: the checkpoint remains immutable for all mapping lifetimes.
     let mut pipeline = unsafe { cuteafd_loader::EngramPipeline::new_admitted_with_placement(
         lib,
@@ -413,7 +374,7 @@ fn engram_pipeline(lib: &NativeLibrary, catalog: &cuteafd_loader::OfficialV41Cat
         admitted.host.engram_shape,
         admitted.host.mapped.clone(),
         decision,
-        None,
+        reader_factory,
     )? };
     cuteafd_bench::context::set_mapped_placement(pipeline.placement().clone());
     if args.engram_warm {
@@ -479,7 +440,7 @@ fn worker(
         return distributed::worker(args, receive, ready, stats);
     }
     // SAFETY: the configured library remains owned by this worker until all CUDA work drains.
-    let lib = unsafe { NativeLibrary::load(&args.native_lib)? };
+    let lib = std::sync::Arc::new(unsafe { NativeLibrary::load(&args.native_lib)? });
     let (_, device_total) = lib.cuda_memory_info()?;
     admission::startup_phase(&lib, "v41/context", device_total)?;
     // Local expert waves need an exported AOT capacity; every other row
@@ -561,7 +522,7 @@ fn worker(
     admission::startup_phase(&lib, "v41/weights:backbone,cache-producers,index,embedding", device_total)?;
     let attention_plan = attention_plan(&args)?;
     let pipeline = if !pool.host.spark_engram_active {
-        Some(engram_pipeline(&lib, &catalog, &args, &pool)?)
+        Some(engram_pipeline(&lib, &catalog, &args, &pool, None)?)
     } else {
         None
     };
@@ -773,6 +734,7 @@ fn worker(
         local_layers,
         capacity,
         pool.host.spark_engram_active,
+        pool.spark_host_cache_active(),
     )?;
     let coordinator = push_policy.plan(|| {
         ensure!(
@@ -806,16 +768,45 @@ fn worker(
     cuteafd_bench::context::set_resolved("max-context-tokens", &args.max_context_tokens.to_string());
     cuteafd_bench::context::set_resolved("kv-pool-size", &pool.global_bytes.to_string());
     cuteafd_bench::context::ResolvedSettings::placement(&pool.placement).publish();
-    if pool.host.spark_engram_active {
+    let mut spark_engram_session = if pool.host.spark_engram_active {
         if let Some(pending) = spark_admission.take() {
-            complete_spark_engram_admission(pending, &catalog)?;
+            complete_spark_engram_admission(
+                std::sync::Arc::clone(&lib),
+                &args.peers,
+                pending,
+                &catalog,
+            )?
+        } else {
+            None
         }
-    }
+    } else {
+        None
+    };
+    let shared_remote_ctx = spark_engram_session
+        .as_ref()
+        .and_then(|session| session.shared_context());
     let pipeline = match pipeline {
         Some(pipeline) => pipeline,
-        None => engram_pipeline(&lib, &catalog, &args, &pool)?,
+        None => engram_pipeline(&lib, &catalog, &args, &pool, spark_engram_session.take())?,
     };
-    let mut requests = Requests::new(&lib, pipeline, args.concurrency as usize, pool.pages, pool.cache_bytes[0])?;
+    let dmabuf_kv = pool.spark_host_cache_active();
+    let kv_budget = if dmabuf_kv {
+        crate::families::deepseek_v41::v41_backbone_cache::BackboneCache::device_bytes_for(
+            args.concurrency as usize,
+            pool.pages,
+            true,
+        )?
+    } else {
+        pool.cache_bytes[0]
+    };
+    let mut requests = Requests::new_with_dmabuf(
+        &lib,
+        pipeline,
+        args.concurrency as usize,
+        pool.pages,
+        kv_budget,
+        dmabuf_kv,
+    )?;
     admission::startup_phase(&lib, "v41/kv", device_total)?;
     requests.use_engine_pages()?;
     admission::startup_phase(&lib, "v41/kv-prefix-install", device_total)?;
@@ -850,7 +841,12 @@ fn worker(
             "local RTX experts ready");
     }
     if let Some(pending) = spark_admission {
-        complete_spark_engram_admission(pending, &catalog)?;
+        let _ = complete_spark_engram_admission(
+            std::sync::Arc::clone(&lib),
+            &args.peers,
+            pending,
+            &catalog,
+        )?;
     }
     if local_layers < 40 {
         // The workers serve their layers now: open the sessions and start each
@@ -906,7 +902,15 @@ fn worker(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let prefixes = scheduler::prepare_prefix_cache(&lib, &args, &requests, prefix_arenas, draft.is_some(), &pool)?;
+    let prefixes = scheduler::prepare_prefix_cache(
+        &lib,
+        &args,
+        &requests,
+        prefix_arenas,
+        draft.is_some(),
+        &pool,
+        shared_remote_ctx,
+    )?;
     scheduler::publish_capacity(&requests, &prefixes, pool.placement.max_pool_tokens_no_onboard);
     vision.connect()?;
     // Every other Ready owner is priced by now: weights, workspaces, KV,

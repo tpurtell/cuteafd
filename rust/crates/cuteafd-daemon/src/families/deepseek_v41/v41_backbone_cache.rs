@@ -194,9 +194,14 @@ impl<'a> BackboneCache<'a> {
     /// DCP1 storage: replicate FP8 windows and FP4 source payloads, retaining
     /// index keys and compressor carry on their original devices. Token capacity
     /// remains source_pages; replica bytes must not be counted as extra tokens.
+    #[cfg(test)]
     pub fn replicated_device_bytes(placement:CachePlacement,slots:usize,
         source_pages:[usize;4])->Result<[usize;2]> {
-        let mut bytes=Self::distributed_device_bytes(placement,slots,source_pages)?;
+        Self::replicated_device_bytes_for(placement, slots, source_pages, false)
+    }
+    pub fn replicated_device_bytes_for(placement:CachePlacement,slots:usize,
+        source_pages:[usize;4], dmabuf: bool)->Result<[usize;2]> {
+        let mut bytes=Self::distributed_device_bytes_for(placement,slots,source_pages,dmabuf)?;
         for layer in 0..40 {
             let peer=1-placement.attention(layer)?;
             bytes[peer]=bytes[peer].checked_add(WindowState::device_bytes(layer,slots)?)
@@ -211,11 +216,16 @@ impl<'a> BackboneCache<'a> {
     }
     /// All replica storage is allocated before returning a usable bank. Failure
     /// drops the partially built bank; admission cannot observe partial enablement.
+    #[cfg(test)]
     pub fn new_replicated(library:&'a NativeLibrary,placement:CachePlacement,slots:usize,
         source_pages:[usize;4],budgets:[usize;2])->Result<Self> {
-        let needed=Self::replicated_device_bytes(placement,slots,source_pages)?;
+        Self::new_replicated_with_dmabuf(library, placement, slots, source_pages, budgets, false)
+    }
+    pub fn new_replicated_with_dmabuf(library:&'a NativeLibrary,placement:CachePlacement,slots:usize,
+        source_pages:[usize;4],budgets:[usize;2], dmabuf: bool)->Result<Self> {
+        let needed=Self::replicated_device_bytes_for(placement,slots,source_pages,dmabuf)?;
         ensure!(needed.into_iter().zip(budgets).all(|(n,b)|n<=b),"replicated cache exceeds a device budget");
-        let mut bank=Self::new_distributed(library,placement,slots,source_pages,budgets)?;
+        let mut bank=Self::new_distributed_with_dmabuf(library,placement,slots,source_pages,budgets,dmabuf)?;
         for state in &mut bank.windows {
             let device=state.device;
             device.run(||state.enable_replica(Device { library,id:1-device.id }).map(|_|()))?;
@@ -279,8 +289,13 @@ impl<'a> BackboneCache<'a> {
         Ok(())
     }
     /// Explicit cache storage only; snapshots and CUDA state are budgeted separately.
+    #[cfg(test)]
     pub fn distributed_device_bytes(placement: CachePlacement, slots: usize,
         source_pages: [usize; 4]) -> Result<[usize; 2]> {
+        Self::distributed_device_bytes_for(placement, slots, source_pages, false)
+    }
+    pub fn distributed_device_bytes_for(placement: CachePlacement, slots: usize,
+        source_pages: [usize; 4], dmabuf: bool) -> Result<[usize; 2]> {
         let mut bytes = [0usize;2];
         for layer in 0..40 {
             let gpu = placement.attention(layer)?;
@@ -288,14 +303,19 @@ impl<'a> BackboneCache<'a> {
                 .context("distributed window budget overflow")?;
         }
         for ((layer,pages),gpu) in SOURCES.into_iter().zip(source_pages).zip(placement.sources()) {
-            bytes[gpu] = bytes[gpu].checked_add(CompressorState::device_bytes(layer,slots,pages)?)
+            bytes[gpu] = bytes[gpu].checked_add(CompressorState::device_bytes_for(layer,slots,pages,dmabuf)?)
                 .context("distributed source budget overflow")?;
         }
         Ok(bytes)
     }
+    #[cfg(test)]
     pub fn new_distributed(library: &'a NativeLibrary, placement: CachePlacement,
         slots: usize, source_pages: [usize;4], budgets: [usize;2]) -> Result<Self> {
-        let bytes = Self::distributed_device_bytes(placement,slots,source_pages)?;
+        Self::new_distributed_with_dmabuf(library, placement, slots, source_pages, budgets, false)
+    }
+    pub fn new_distributed_with_dmabuf(library: &'a NativeLibrary, placement: CachePlacement,
+        slots: usize, source_pages: [usize;4], budgets: [usize;2], dmabuf: bool) -> Result<Self> {
+        let bytes = Self::distributed_device_bytes_for(placement,slots,source_pages,dmabuf)?;
         ensure!(bytes.into_iter().zip(budgets).all(|(need,budget)| need <= budget),
             "distributed backbone cache exceeds a device budget");
         for id in 0..2 {
@@ -304,7 +324,7 @@ impl<'a> BackboneCache<'a> {
         }
         // Prefix-copy coordination remains on GPU0; per-source retained pages
         // stay owned by their source GPU. Snapshot pool placement is separate.
-        Device { library, id: 0 }.run(|| Self::new_inner(library,slots,source_pages,Some(placement)))
+        Device { library, id: 0 }.run(|| Self::new_inner(library,slots,source_pages,Some(placement),dmabuf))
     }
     pub fn attention_device(&self, layer: usize) -> Result<Device<'a>> {
         self.windows.get(layer).map(|window| window.device).context("invalid cache attention layer")
@@ -317,29 +337,43 @@ impl<'a> BackboneCache<'a> {
         Ok(pages)
     }
 
+    #[cfg(test)]
     pub fn device_bytes(slots: usize, source_pages: [usize; 4]) -> Result<usize> {
+        Self::device_bytes_for(slots, source_pages, false)
+    }
+    pub fn device_bytes_for(slots: usize, source_pages: [usize; 4], dmabuf: bool) -> Result<usize> {
         let mut total = 40 * WindowState::device_bytes(0, slots)?;
         for (layer, pages) in SOURCES.into_iter().zip(source_pages) {
             total = total
-                .checked_add(CompressorState::device_bytes(layer, slots, pages)?)
+                .checked_add(CompressorState::device_bytes_for(layer, slots, pages, dmabuf)?)
                 .context("backbone cache budget overflow")?;
         }
         Ok(total)
     }
+    #[cfg(test)]
     pub fn new(
         library: &'a NativeLibrary,
         slots: usize,
         source_pages: [usize; 4],
         budget: usize,
     ) -> Result<Self> {
+        Self::new_with_dmabuf(library, slots, source_pages, budget, false)
+    }
+    pub fn new_with_dmabuf(
+        library: &'a NativeLibrary,
+        slots: usize,
+        source_pages: [usize; 4],
+        budget: usize,
+        dmabuf: bool,
+    ) -> Result<Self> {
         ensure!(
-            Self::device_bytes(slots, source_pages)? <= budget,
+            Self::device_bytes_for(slots, source_pages, dmabuf)? <= budget,
             "backbone cache exceeds budget"
         );
-        Self::new_inner(library, slots, source_pages, None)
+        Self::new_inner(library, slots, source_pages, None, dmabuf)
     }
     fn new_inner(library: &'a NativeLibrary, slots: usize, source_pages: [usize;4],
-        placement: Option<CachePlacement>) -> Result<Self> {
+        placement: Option<CachePlacement>, dmabuf: bool) -> Result<Self> {
         let original_device = library.cuda_get_device()?;
         let windows = (0..40)
             .map(|layer| {
@@ -357,12 +391,13 @@ impl<'a> BackboneCache<'a> {
             .zip(source_pages)
             .map(|(layer, pages)| {
                 let id = match placement { Some(p) => p.attention(layer)? as i32, None => original_device };
-                Device { library, id }.own(|| CompressorState::new(
+                Device { library, id }.own(|| CompressorState::new_with_dmabuf(
                     library,
                     layer,
                     slots,
                     pages,
-                    CompressorState::device_bytes(layer, slots, pages)?,
+                    CompressorState::device_bytes_for(layer, slots, pages, dmabuf)?,
+                    dmabuf,
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
