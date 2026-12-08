@@ -130,7 +130,7 @@ pub(crate) struct ServeArgs {
     #[arg(long)]
     model_id: Option<String>,
     #[command(flatten)]
-    prefix: PrefixArgs,
+    pub(crate) prefix: PrefixArgs,
     #[command(flatten)]
     decode_share: crate::shared::prefill_share::DecodeShareArgs,
     #[command(flatten)]

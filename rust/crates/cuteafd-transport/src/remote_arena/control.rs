@@ -46,6 +46,7 @@ use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -171,6 +172,17 @@ pub enum RemoteArenaControlRequest {
     /// Phase 2 commit for `EngramFillComplete` once every rank's `engram_decode` + `engram_prefill`
     /// initiator QPs are connected.
     CommitServing { worker_session_id: u64 },
+    /// Post-commit release: tears down a previously committed `kv` or `engram` owner slot on a
+    /// Spark rank (destroying responder QPs, deregistering the MR, retiring registration ledger
+    /// accounting, and unmapping the THP arena — or restoring it to `prepopulated_engram` when it
+    /// was adopted from a SparkNest push). Idempotent when the owner slot is already `Empty`.
+    RemoteArenaRelease {
+        protocol_version: u32,
+        worker_session_id: u64,
+        expected_rank: usize,
+        owner: RemoteArenaOwner,
+        reason: String,
+    },
 }
 
 /// Wire responses returned by a Spark worker on a `b"RACT"` framed control stream.
@@ -184,6 +196,8 @@ pub enum RemoteArenaControlResponse {
         arena_bytes: u64,
         registration_bytes: u64,
         rkey: u32,
+        #[serde(default)]
+        mr_generation: u64,
         rdma_device: String,
         rdma_port: u32,
         gid_index: u32,
@@ -212,6 +226,8 @@ pub enum RemoteArenaControlResponse {
         worker_session_id: u64,
         rank: usize,
         serving_rkey: u32,
+        #[serde(default)]
+        mr_generation: u64,
         registration_bytes: u64,
         rdma_device: String,
         rdma_port: u32,
@@ -225,6 +241,12 @@ pub enum RemoteArenaControlResponse {
     ServingCommitted {
         worker_session_id: u64,
         rank: usize,
+    },
+    RemoteArenaReleaseAck {
+        worker_session_id: u64,
+        rank: usize,
+        owner: RemoteArenaOwner,
+        was_committed: bool,
     },
     Error {
         message: String,
@@ -435,21 +457,11 @@ impl NativeRemoteArenaResponderDriver {
     fn resolve_selection(stream: &TcpStream) -> Result<RdmaSelection, RemoteArenaError> {
         let report = fabric::discover()
             .map_err(|e| RemoteArenaError::Backend(format!("RDMA fabric discovery failed: {e:#}")))?;
-        if let Ok(sel) = fabric::select_rdma_for_stream(&report.ports, stream) {
-            return Ok(sel);
-        }
-        for port in &report.ports {
-            if port.active && port.link_layer == "Ethernet" && !port.roce_v2.is_empty() {
-                return Ok(RdmaSelection {
-                    device: port.device.clone(),
-                    port: port.port,
-                    gid_index: port.roce_v2[0].0,
-                });
-            }
-        }
-        Err(RemoteArenaError::Backend(
-            "no active RoCEv2 Ethernet RDMA port available for RemoteArena responder".into(),
-        ))
+        fabric::select_rdma_for_stream(&report.ports, stream).map_err(|e| {
+            RemoteArenaError::Backend(format!(
+                "RDMA route selection for RemoteArena responder stream failed: {e:#}"
+            ))
+        })
     }
 
     fn get_or_open_context(&self, stream: &TcpStream) -> Result<Arc<NativeArenaContext>, RemoteArenaError> {
@@ -525,12 +537,64 @@ struct CommittedEngramSlot<D: RemoteArenaResponderDriver> {
     // Field drop order: QP sets MUST drop BEFORE `arena` deregisters its MR!
     qps: Option<CommittedEngramQps<D::QpSet>>,
     arena: CommittedRemoteArena<D::Registrar>,
+    /// True when the backing `ThpHostArena` came from SparkNest `prepopulated_engram` and should
+    /// be returned untouched on post-commit `RemoteArenaRelease` instead of unmapped.
+    from_prepopulated: bool,
+}
+
+enum OwnerSlot<T> {
+    Empty,
+    InProgress,
+    Committed(T),
 }
 
 struct HostState<D: RemoteArenaResponderDriver> {
     prepopulated_engram: Option<ThpHostArena>,
-    kv: Option<CommittedKvSlot<D>>,
-    engram: Option<CommittedEngramSlot<D>>,
+    kv: OwnerSlot<CommittedKvSlot<D>>,
+    engram: OwnerSlot<CommittedEngramSlot<D>>,
+}
+
+/// RAII reservation clearing `OwnerSlot::InProgress` back to `OwnerSlot::Empty` on any early
+/// return, error, abort, or unwind unless explicitly disarmed upon commit.
+struct OwnerReservationGuard<'a, D: RemoteArenaResponderDriver> {
+    host: &'a SparkRemoteArenaHost<D>,
+    owner: RemoteArenaOwner,
+    armed: bool,
+}
+
+impl<'a, D: RemoteArenaResponderDriver> OwnerReservationGuard<'a, D> {
+    fn new(host: &'a SparkRemoteArenaHost<D>, owner: RemoteArenaOwner) -> Self {
+        Self {
+            host,
+            owner,
+            armed: true,
+        }
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl<D: RemoteArenaResponderDriver> Drop for OwnerReservationGuard<'_, D> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut guard = self.host.state.lock().unwrap_or_else(|e| e.into_inner());
+        match self.owner {
+            RemoteArenaOwner::Kv => {
+                if matches!(guard.kv, OwnerSlot::InProgress) {
+                    guard.kv = OwnerSlot::Empty;
+                }
+            }
+            RemoteArenaOwner::Engram => {
+                if matches!(guard.engram, OwnerSlot::InProgress) {
+                    guard.engram = OwnerSlot::Empty;
+                }
+            }
+        }
+    }
 }
 
 /// Live Spark worker RemoteArena host retaining committed KV & Engram arenas and responder QP sets
@@ -540,6 +604,7 @@ pub struct SparkRemoteArenaHost<D: RemoteArenaResponderDriver> {
     worker_session_id: u64,
     driver: Arc<D>,
     state: Mutex<HostState<D>>,
+    next_mr_generation: AtomicU64,
     timeout: Duration,
 }
 
@@ -556,9 +621,10 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
             driver,
             state: Mutex::new(HostState {
                 prepopulated_engram,
-                kv: None,
-                engram: None,
+                kv: OwnerSlot::Empty,
+                engram: OwnerSlot::Empty,
             }),
+            next_mr_generation: AtomicU64::new(0),
             timeout: DEFAULT_REMOTE_ARENA_CONTROL_TIMEOUT,
         }
     }
@@ -577,28 +643,53 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
     }
 
     pub fn has_committed_kv(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .kv
-            .is_some()
+        matches!(
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).kv,
+            OwnerSlot::Committed(_)
+        )
     }
 
     pub fn has_committed_engram(&self) -> bool {
+        matches!(
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).engram,
+            OwnerSlot::Committed(_)
+        )
+    }
+
+    pub fn has_prepopulated_engram(&self) -> bool {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .engram
+            .prepopulated_engram
             .is_some()
     }
 
     pub fn committed_engram_rkey(&self) -> Option<u32> {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .engram
-            .as_ref()
-            .and_then(|slot| slot.arena.mr().map(|mr| mr.rkey))
+        match &self.state.lock().unwrap_or_else(|e| e.into_inner()).engram {
+            OwnerSlot::Committed(slot) => slot.arena.mr().map(|mr| mr.rkey),
+            OwnerSlot::Empty | OwnerSlot::InProgress => None,
+        }
+    }
+
+    fn next_mr_generation(&self) -> u64 {
+        self.next_mr_generation.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn abort_staged_arena(
+        &self,
+        staged_arena: StagedRemoteArena<D::Registrar>,
+        restore_prepopulated_engram: bool,
+    ) -> Result<(), RemoteArenaError> {
+        if restore_prepopulated_engram {
+            let maybe_thp = staged_arena.abort_returning_arena()?;
+            if let Some(thp) = maybe_thp {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.prepopulated_engram = Some(thp);
+            }
+            Ok(())
+        } else {
+            staged_arena.abort()
+        }
     }
 
     /// Serves one authenticated `b"RACT"` control connection from the coordinator.
@@ -647,6 +738,20 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                 initiator_caps,
                 engram_decode,
                 engram_prefill,
+            ),
+            RemoteArenaControlRequest::RemoteArenaRelease {
+                protocol_version,
+                worker_session_id,
+                expected_rank,
+                owner,
+                reason,
+            } => self.handle_release(
+                &mut stream,
+                protocol_version,
+                worker_session_id,
+                expected_rank,
+                owner,
+                reason,
             ),
             other => {
                 let _ = write_len_frame(
@@ -730,32 +835,62 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
             return Ok(());
         };
 
-        // Check duplicate owner BEFORE allocating or taking prepopulated Engram arena.
-        {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let already_committed = match owner {
-                RemoteArenaOwner::Kv => guard.kv.is_some(),
-                RemoteArenaOwner::Engram => guard.engram.is_some(),
+        // Atomically reserve the owner slot (`Empty -> InProgress`) BEFORE allocating or taking
+        // `prepopulated_engram`, so two concurrent `RemoteArenaStart` requests for the same owner
+        // can never race past the duplicate-owner check. `reservation_guard` resets `InProgress`
+        // back to `Empty` on any early return, error, abort, or unwind unless disarmed at commit.
+        let reservation_guard = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let slot_state = match owner {
+                RemoteArenaOwner::Kv => match &guard.kv {
+                    OwnerSlot::Empty => {
+                        guard.kv = OwnerSlot::InProgress;
+                        Ok(())
+                    }
+                    OwnerSlot::InProgress => Err(format!(
+                        "owner {owner:?} handshake already in progress on rank {}",
+                        self.rank
+                    )),
+                    OwnerSlot::Committed(_) => Err(format!(
+                        "owner {owner:?} already committed on rank {}",
+                        self.rank
+                    )),
+                },
+                RemoteArenaOwner::Engram => match &guard.engram {
+                    OwnerSlot::Empty => {
+                        guard.engram = OwnerSlot::InProgress;
+                        Ok(())
+                    }
+                    OwnerSlot::InProgress => Err(format!(
+                        "owner {owner:?} handshake already in progress on rank {}",
+                        self.rank
+                    )),
+                    OwnerSlot::Committed(_) => Err(format!(
+                        "owner {owner:?} already committed on rank {}",
+                        self.rank
+                    )),
+                },
             };
-            if already_committed {
+            if let Err(detail) = slot_state {
+                drop(guard);
                 let _ = write_len_frame(
                     stream,
                     &RemoteArenaControlResponse::Refused {
                         worker_session_id: self.worker_session_id,
                         rank: self.rank,
                         owner,
-                        reason: RemoteArenaRefusal::RegistrationFailed {
-                            detail: format!("owner {owner:?} already committed on rank {}", self.rank),
-                        },
+                        reason: RemoteArenaRefusal::RegistrationFailed { detail },
                     },
                 );
                 return Ok(());
             }
-        }
+            OwnerReservationGuard::new(self, owner)
+        };
 
         let endpoint = match self.driver.open_for_stream(stream) {
             Ok(ep) => ep,
             Err(err) => {
+                drop(reservation_guard);
                 let _ = write_len_frame(
                     stream,
                     &RemoteArenaControlResponse::Refused {
@@ -773,6 +908,8 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
 
         let depth = negotiate_read_depth(endpoint.caps, initiator_caps);
         let mtu = negotiated_mtu(endpoint.caps, initiator_caps);
+        let is_sparknest_push =
+            matches!((owner, engram_mode), (RemoteArenaOwner::Engram, Some(EngramArenaMode::SparkNestPush)));
 
         // Stage the THP arena + MR according to owner & Engram population mode.
         let staged_arena = match (owner, engram_mode) {
@@ -797,7 +934,6 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                         ),
                     }),
                     Some(thp) if thp.len() != arena_len => {
-                        // Return mismatched arena untouched? Drop it? Keep it untouched so error is diagnostic.
                         let actual = thp.len();
                         self.state
                             .lock()
@@ -810,12 +946,22 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                             ),
                         })
                     }
-                    Some(thp) => StagedRemoteArena::from_prepopulated_thp(
+                    Some(thp) => match StagedRemoteArena::from_prepopulated_thp(
                         RemoteArenaOwner::Engram,
                         thp,
                         RemoteArenaAccess::ENGRAM_SERVING,
                         Arc::clone(&endpoint.registrar),
-                    ),
+                    ) {
+                        Ok(staged) => Ok(staged),
+                        Err((refusal, thp)) => {
+                            // Preserve the SparkNest-pushed arena so a subsequent retry succeeds.
+                            self.state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .prepopulated_engram = Some(thp);
+                            Err(refusal)
+                        }
+                    },
                 }
             }
             (RemoteArenaOwner::Engram, Some(EngramArenaMode::CoordinatorRdmaWrite)) => {
@@ -838,6 +984,7 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
         let staged_arena = match staged_arena {
             Ok(s) => s,
             Err(reason) => {
+                drop(reservation_guard);
                 let _ = write_len_frame(
                     stream,
                     &RemoteArenaControlResponse::Refused {
@@ -852,7 +999,7 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
         };
 
         // Create & connect the requested responder QP set(s). On any error, drop QPs first then
-        // abort `staged_arena` cleanly so zero MRs or THP bytes leak.
+        // abort `staged_arena` cleanly (restoring `prepopulated_engram` in `SparkNestPush` mode).
         enum StagedQps<Q> {
             Kv(Q),
             EngramFill(Q),
@@ -955,7 +1102,8 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
         let (staged_qps, ready_qps) = match qp_build {
             Ok(v) => v,
             Err(err) => {
-                let _ = staged_arena.abort();
+                let _ = self.abort_staged_arena(staged_arena, is_sparknest_push);
+                drop(reservation_guard);
                 let _ = write_len_frame(
                     stream,
                     &RemoteArenaControlResponse::Refused {
@@ -972,6 +1120,7 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
         };
 
         let mr = staged_arena.mr();
+        let mr_generation = self.next_mr_generation();
         let ready = RemoteArenaControlResponse::RemoteArenaReady {
             worker_session_id: self.worker_session_id,
             rank: self.rank,
@@ -979,6 +1128,7 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
             arena_bytes: staged_arena.bytes() as u64,
             registration_bytes: staged_arena.registration_bytes(),
             rkey: mr.rkey,
+            mr_generation,
             rdma_device: endpoint.rdma_device,
             rdma_port: endpoint.rdma_port,
             gid_index: endpoint.gid_index,
@@ -988,19 +1138,21 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
             qp_sets: ready_qps,
         };
         if let Err(err) = write_len_frame(stream, &ready) {
-            // Destroy staged QPs FIRST, then abort arena cleanly.
+            // Destroy staged QPs FIRST, then abort arena cleanly (restoring pushed THP if applicable).
             drop(staged_qps);
-            let _ = staged_arena.abort();
+            let _ = self.abort_staged_arena(staged_arena, is_sparknest_push);
+            drop(reservation_guard);
             return Err(err);
         }
 
         // Wait for Phase 2 decision (`Commit` or `Abort`). Any I/O error or unexpected message
-        // aborts cleanly with zero leaks!
+        // aborts cleanly with zero leaks (and preserves `prepopulated_engram` in SparkNestPush).
         let decision: RemoteArenaControlRequest = match read_len_frame(stream) {
             Ok(msg) => msg,
             Err(err) => {
                 drop(staged_qps);
-                let _ = staged_arena.abort();
+                let _ = self.abort_staged_arena(staged_arena, is_sparknest_push);
+                drop(reservation_guard);
                 return Err(err);
             }
         };
@@ -1015,27 +1167,33 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                     let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     match staged_qps {
                         StagedQps::Kv(kv_qps) => {
-                            guard.kv = Some(CommittedKvSlot {
+                            debug_assert!(matches!(guard.kv, OwnerSlot::InProgress));
+                            guard.kv = OwnerSlot::Committed(CommittedKvSlot {
                                 _kv_qps: kv_qps,
                                 _arena: committed,
                             });
                         }
                         StagedQps::EngramFill(fill_qps) => {
-                            guard.engram = Some(CommittedEngramSlot {
+                            debug_assert!(matches!(guard.engram, OwnerSlot::InProgress));
+                            guard.engram = OwnerSlot::Committed(CommittedEngramSlot {
                                 qps: Some(CommittedEngramQps::Fill { _fill: fill_qps }),
                                 arena: committed,
+                                from_prepopulated: false,
                             });
                         }
                         StagedQps::EngramServing { decode, prefill } => {
-                            guard.engram = Some(CommittedEngramSlot {
+                            debug_assert!(matches!(guard.engram, OwnerSlot::InProgress));
+                            guard.engram = OwnerSlot::Committed(CommittedEngramSlot {
                                 qps: Some(CommittedEngramQps::Serving {
                                     _decode: decode,
                                     _prefill: prefill,
                                 }),
                                 arena: committed,
+                                from_prepopulated: is_sparknest_push,
                             });
                         }
                     }
+                    reservation_guard.disarm();
                 }
                 write_len_frame(
                     stream,
@@ -1055,11 +1213,13 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                 tracing::info!(
                     rank = self.rank,
                     ?owner,
+                    is_sparknest_push,
                     %reason,
                     "aborting staged RemoteArena per coordinator Phase 2 Abort"
                 );
                 drop(staged_qps);
-                let abort_res = staged_arena.abort();
+                let abort_res = self.abort_staged_arena(staged_arena, is_sparknest_push);
+                drop(reservation_guard);
                 let _ = write_len_frame(
                     stream,
                     &RemoteArenaControlResponse::Aborted {
@@ -1073,7 +1233,8 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
             }
             other => {
                 drop(staged_qps);
-                let _ = staged_arena.abort();
+                let _ = self.abort_staged_arena(staged_arena, is_sparknest_push);
+                drop(reservation_guard);
                 let _ = write_len_frame(
                     stream,
                     &RemoteArenaControlResponse::Error {
@@ -1165,21 +1326,33 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
         let depth = negotiate_read_depth(endpoint.caps, initiator_caps);
         let mtu = negotiated_mtu(endpoint.caps, initiator_caps);
 
-        // Take the committed Engram slot out of `state`, destroy the fill QP set FIRST, then
-        // deregister `ENGRAM_FILL` and re-register `REMOTE_READ`-only `ENGRAM_SERVING`.
-        let mut slot = match self
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .engram
-            .take()
-        {
-            Some(slot) => slot,
-            None => {
-                let msg = format!(
-                    "rank {} received EngramFillComplete with no committed Engram arena",
-                    self.rank
-                );
+        // Inspect `guard.engram` BEFORE taking or mutating it: ONLY a slot currently committed in
+        // `CommittedEngramQps::Fill` may transition to Serving. A stray/duplicate request against
+        // a `SparkNestPush` or already-serving slot returns `Error` immediately without touching
+        // or dropping the live serving slot!
+        let (mut slot, reservation_guard) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let is_fill = matches!(
+                &guard.engram,
+                OwnerSlot::Committed(slot)
+                    if matches!(slot.qps, Some(CommittedEngramQps::Fill { .. }))
+            );
+            if !is_fill {
+                let msg = match &guard.engram {
+                    OwnerSlot::Empty => format!(
+                        "rank {} received EngramFillComplete with no committed Engram arena",
+                        self.rank
+                    ),
+                    OwnerSlot::InProgress => format!(
+                        "rank {} received EngramFillComplete while an Engram handshake is already in progress",
+                        self.rank
+                    ),
+                    OwnerSlot::Committed(_) => format!(
+                        "rank {} received EngramFillComplete for an Engram arena already in Serving state",
+                        self.rank
+                    ),
+                };
+                drop(guard);
                 let _ = write_len_frame(
                     stream,
                     &RemoteArenaControlResponse::Error {
@@ -1188,6 +1361,12 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                 );
                 return Err(RemoteArenaControlError::ServingTransitionFailed(msg));
             }
+            let OwnerSlot::Committed(slot) =
+                std::mem::replace(&mut guard.engram, OwnerSlot::InProgress)
+            else {
+                unreachable!("validated Committed(Fill) above");
+            };
+            (slot, OwnerReservationGuard::new(self, RemoteArenaOwner::Engram))
         };
 
         // Step 1: destroy responder fill QP set before touching the MR.
@@ -1198,6 +1377,7 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
             Ok(mr) => mr,
             Err(err) => {
                 drop(slot);
+                drop(reservation_guard);
                 let _ = write_len_frame(
                     stream,
                     &RemoteArenaControlResponse::Error {
@@ -1207,6 +1387,7 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                 return Err(err.into());
             }
         };
+        let mr_generation = self.next_mr_generation();
 
         // Step 3: create & connect `engram_decode` and `engram_prefill` responder QP sets.
         let dec_res = self.driver.create_and_connect_responder_set(
@@ -1219,6 +1400,7 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
             Ok(v) => v,
             Err(err) => {
                 drop(slot);
+                drop(reservation_guard);
                 let _ = write_len_frame(
                     stream,
                     &RemoteArenaControlResponse::Error {
@@ -1239,6 +1421,7 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
             Err(err) => {
                 drop(dec_set);
                 drop(slot);
+                drop(reservation_guard);
                 let _ = write_len_frame(
                     stream,
                     &RemoteArenaControlResponse::Error {
@@ -1253,6 +1436,7 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
             worker_session_id: self.worker_session_id,
             rank: self.rank,
             serving_rkey: serving_mr.rkey,
+            mr_generation,
             registration_bytes: slot.arena.registration_bytes(),
             rdma_device: endpoint.rdma_device,
             rdma_port: endpoint.rdma_port,
@@ -1267,6 +1451,7 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
             drop(pre_set);
             drop(dec_set);
             drop(slot);
+            drop(reservation_guard);
             return Err(err);
         }
 
@@ -1276,6 +1461,7 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                 drop(pre_set);
                 drop(dec_set);
                 drop(slot);
+                drop(reservation_guard);
                 return Err(err);
             }
         };
@@ -1288,10 +1474,12 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                     _decode: dec_set,
                     _prefill: pre_set,
                 });
-                self.state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .engram = Some(slot);
+                {
+                    let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    debug_assert!(matches!(guard.engram, OwnerSlot::InProgress));
+                    guard.engram = OwnerSlot::Committed(slot);
+                    reservation_guard.disarm();
+                }
                 write_len_frame(
                     stream,
                     &RemoteArenaControlResponse::ServingCommitted {
@@ -1314,6 +1502,7 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                 drop(pre_set);
                 drop(dec_set);
                 let rel_res = slot.arena.release();
+                drop(reservation_guard);
                 let _ = write_len_frame(
                     stream,
                     &RemoteArenaControlResponse::Aborted {
@@ -1329,6 +1518,7 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                 drop(pre_set);
                 drop(dec_set);
                 drop(slot);
+                drop(reservation_guard);
                 let _ = write_len_frame(
                     stream,
                     &RemoteArenaControlResponse::Error {
@@ -1338,6 +1528,194 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                 Err(RemoteArenaControlError::UnexpectedResponse(format!(
                     "{other:?}"
                 )))
+            }
+        }
+    }
+
+    fn handle_release(
+        &self,
+        stream: &mut TcpStream,
+        protocol_version: u32,
+        worker_session_id: u64,
+        expected_rank: usize,
+        owner: RemoteArenaOwner,
+        reason: String,
+    ) -> Result<(), RemoteArenaControlError> {
+        if protocol_version != REMOTE_ARENA_CONTROL_VERSION {
+            let _ = write_len_frame(
+                stream,
+                &RemoteArenaControlResponse::Error {
+                    message: format!(
+                        "protocol version mismatch: expected {REMOTE_ARENA_CONTROL_VERSION}, got {protocol_version}"
+                    ),
+                },
+            );
+            return Err(RemoteArenaControlError::VersionMismatch {
+                expected: REMOTE_ARENA_CONTROL_VERSION,
+                actual: protocol_version,
+            });
+        }
+        if worker_session_id != self.worker_session_id {
+            let _ = write_len_frame(
+                stream,
+                &RemoteArenaControlResponse::Error {
+                    message: format!(
+                        "worker_session_id mismatch: expected {}, got {worker_session_id}",
+                        self.worker_session_id
+                    ),
+                },
+            );
+            return Err(RemoteArenaControlError::SessionMismatch {
+                expected: self.worker_session_id,
+                actual: worker_session_id,
+            });
+        }
+        if expected_rank != self.rank {
+            let _ = write_len_frame(
+                stream,
+                &RemoteArenaControlResponse::Error {
+                    message: format!("rank mismatch: expected {}, got {expected_rank}", self.rank),
+                },
+            );
+            return Err(RemoteArenaControlError::RankMismatch {
+                expected: self.rank,
+                actual: expected_rank,
+            });
+        }
+
+        enum TakenSlot<D: RemoteArenaResponderDriver> {
+            Kv(CommittedKvSlot<D>),
+            Engram(CommittedEngramSlot<D>),
+        }
+
+        let taken = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            match owner {
+                RemoteArenaOwner::Kv => match &guard.kv {
+                    OwnerSlot::Empty => Ok(None),
+                    OwnerSlot::InProgress => Err(format!(
+                        "owner {owner:?} handshake currently in progress on rank {}",
+                        self.rank
+                    )),
+                    OwnerSlot::Committed(_) => {
+                        let OwnerSlot::Committed(slot) =
+                            std::mem::replace(&mut guard.kv, OwnerSlot::InProgress)
+                        else {
+                            unreachable!();
+                        };
+                        Ok(Some((
+                            TakenSlot::Kv(slot),
+                            OwnerReservationGuard::new(self, owner),
+                        )))
+                    }
+                },
+                RemoteArenaOwner::Engram => match &guard.engram {
+                    OwnerSlot::Empty => Ok(None),
+                    OwnerSlot::InProgress => Err(format!(
+                        "owner {owner:?} handshake currently in progress on rank {}",
+                        self.rank
+                    )),
+                    OwnerSlot::Committed(_) => {
+                        let OwnerSlot::Committed(slot) =
+                            std::mem::replace(&mut guard.engram, OwnerSlot::InProgress)
+                        else {
+                            unreachable!();
+                        };
+                        Ok(Some((
+                            TakenSlot::Engram(slot),
+                            OwnerReservationGuard::new(self, owner),
+                        )))
+                    }
+                },
+            }
+        };
+
+        let Some((taken_slot, reservation_guard)) = (match taken {
+            Ok(v) => v,
+            Err(message) => {
+                let _ = write_len_frame(
+                    stream,
+                    &RemoteArenaControlResponse::Error {
+                        message: message.clone(),
+                    },
+                );
+                return Err(RemoteArenaControlError::InvalidArgument(message));
+            }
+        }) else {
+            // Idempotent when already Empty.
+            write_len_frame(
+                stream,
+                &RemoteArenaControlResponse::RemoteArenaReleaseAck {
+                    worker_session_id: self.worker_session_id,
+                    rank: self.rank,
+                    owner,
+                    was_committed: false,
+                },
+            )?;
+            return Ok(());
+        };
+
+        tracing::info!(
+            rank = self.rank,
+            ?owner,
+            %reason,
+            "releasing committed RemoteArena per coordinator RemoteArenaRelease"
+        );
+
+        let release_res: Result<(), RemoteArenaError> = match taken_slot {
+            TakenSlot::Kv(CommittedKvSlot { _kv_qps, _arena }) => {
+                // Destroy responder QP set BEFORE deregistering MR and unmapping THP.
+                drop(_kv_qps);
+                _arena.release()
+            }
+            TakenSlot::Engram(CommittedEngramSlot {
+                mut qps,
+                arena,
+                from_prepopulated,
+            }) => {
+                // Destroy responder QP sets BEFORE touching the MR.
+                qps.take();
+                if from_prepopulated {
+                    match arena.release_returning_arena() {
+                        Ok(Some(thp)) => {
+                            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.prepopulated_engram = Some(thp);
+                            Ok(())
+                        }
+                        Ok(None) => Ok(()),
+                        Err(err) => Err(err),
+                    }
+                } else {
+                    arena.release()
+                }
+            }
+        };
+
+        // Transition `InProgress -> Empty` BEFORE sending the ack so an immediate coordinator retry
+        // never observes a stale `InProgress` slot.
+        drop(reservation_guard);
+
+        match release_res {
+            Ok(()) => {
+                write_len_frame(
+                    stream,
+                    &RemoteArenaControlResponse::RemoteArenaReleaseAck {
+                        worker_session_id: self.worker_session_id,
+                        rank: self.rank,
+                        owner,
+                        was_committed: true,
+                    },
+                )?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = write_len_frame(
+                    stream,
+                    &RemoteArenaControlResponse::Error {
+                        message: format!("failed to release committed {owner:?} arena: {err}"),
+                    },
+                );
+                Err(err.into())
             }
         }
     }
@@ -1448,6 +1826,7 @@ pub struct AttachedEngramFillRank<B: RemoteArenaBackend> {
     pub arena_bytes: u64,
     pub registration_bytes: u64,
     pub fill_rkey: u32,
+    pub mr_generation: u64,
     pub engine: RemoteArenaEngine<B>,
 }
 
@@ -1458,6 +1837,7 @@ pub struct AttachedEngramServingRank<B: RemoteArenaBackend> {
     pub arena_bytes: u64,
     pub registration_bytes: u64,
     pub serving_rkey: u32,
+    pub mr_generation: u64,
     pub decode_engine: RemoteArenaEngine<B>,
     pub prefill_engine: RemoteArenaEngine<B>,
 }
@@ -1548,17 +1928,124 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
         self.commit_engram_fill_phase2(staged, engine_config)
     }
 
+    /// Best-effort post-commit release of `owner` across every target Spark peer in `peers`.
+    ///
+    /// Connects to every peer in parallel, sends `RemoteArenaRelease`, and logs any per-rank
+    /// failure without short-circuiting sibling ranks so every reachable Spark frees its arena,
+    /// MR, and responder QPs cleanly. Returns `Ok(())` iff every peer acknowledged release.
+    pub fn release_owner(
+        &self,
+        peers: &[SparkControlPeer],
+        owner: RemoteArenaOwner,
+        reason: &str,
+    ) -> Result<(), RemoteArenaControlError> {
+        if peers.is_empty() {
+            return Ok(());
+        }
+        let errors: Vec<String> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(peers.len());
+            for &peer in peers {
+                handles.push(scope.spawn(move || self.release_one_peer(peer, owner, reason)));
+            }
+            handles
+                .into_iter()
+                .enumerate()
+                .filter_map(|(idx, h)| match h.join() {
+                    Ok(Ok(())) => None,
+                    Ok(Err(err)) => {
+                        let msg = format!("rank {}: {err}", peers[idx].rank);
+                        tracing::warn!(rank = peers[idx].rank, ?owner, %err, "RemoteArenaRelease failed");
+                        Some(msg)
+                    }
+                    Err(_) => {
+                        let msg = format!("rank {}: release thread panicked", peers[idx].rank);
+                        tracing::warn!(rank = peers[idx].rank, ?owner, "RemoteArenaRelease thread panicked");
+                        Some(msg)
+                    }
+                })
+                .collect()
+        });
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(RemoteArenaControlError::TwoPhaseAborted {
+                owner,
+                detail: format!("RemoteArenaRelease failed on {}", errors.join("; ")),
+            })
+        }
+    }
+
+    fn release_one_peer(
+        &self,
+        peer: SparkControlPeer,
+        owner: RemoteArenaOwner,
+        reason: &str,
+    ) -> Result<(), RemoteArenaControlError> {
+        // Brief bounded retry if the peer's previous stream teardown is still releasing
+        // `OwnerSlot::InProgress` right after a failed/closed Phase 2 Commit connection.
+        const MAX_IN_PROGRESS_RETRIES: usize = 10;
+        for attempt in 0..=MAX_IN_PROGRESS_RETRIES {
+            let mut stream = TcpStream::connect_timeout(&peer.addr, self.timeout)?;
+            configure_control_stream(&stream, self.timeout)?;
+            stream.write_all(&REMOTE_ARENA_CONTROL_MAGIC)?;
+            write_len_frame(
+                &mut stream,
+                &RemoteArenaControlRequest::RemoteArenaRelease {
+                    protocol_version: REMOTE_ARENA_CONTROL_VERSION,
+                    worker_session_id: peer.worker_session_id,
+                    expected_rank: peer.rank,
+                    owner,
+                    reason: reason.to_owned(),
+                },
+            )?;
+            match read_len_frame::<RemoteArenaControlResponse>(&mut stream)? {
+                RemoteArenaControlResponse::RemoteArenaReleaseAck {
+                    worker_session_id,
+                    rank,
+                    owner: resp_owner,
+                    ..
+                } if worker_session_id == peer.worker_session_id
+                    && rank == peer.rank
+                    && resp_owner == owner =>
+                {
+                    return Ok(());
+                }
+                RemoteArenaControlResponse::Error { message }
+                    if attempt < MAX_IN_PROGRESS_RETRIES && message.contains("in progress") =>
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                RemoteArenaControlResponse::Error { message } => {
+                    return Err(RemoteArenaControlError::UnexpectedResponse(message));
+                }
+                other => {
+                    return Err(RemoteArenaControlError::UnexpectedResponse(format!(
+                        "rank {} RemoteArenaRelease({owner:?}) reply: {other:?}",
+                        peer.rank
+                    )));
+                }
+            }
+        }
+        Err(RemoteArenaControlError::UnexpectedResponse(format!(
+            "rank {} RemoteArenaRelease({owner:?}) timed out waiting for in-progress handshake",
+            peer.rank
+        )))
+    }
+
     /// Two-phase `EngramFillComplete` transition after `fill_spark_engram` completes (`release_barrier`
     /// finished and caller dropped all fill engines).
     ///
     /// Every Spark rank destroys its responder fill QP set, deregisters `ENGRAM_FILL`, registers
-    /// a fresh `REMOTE_READ`-only `ENGRAM_SERVING` MR (`serving_rkey != fill_rkey`), and connects
-    /// `engram_decode` + `engram_prefill`. Aborts cleanly across all ranks on any rank failure.
+    /// a fresh `REMOTE_READ`-only `ENGRAM_SERVING` MR (verified by monotonic `mr_generation`; HCA
+    /// `rkey` integer reuse after deregistration is explicitly allowed), and connects
+    /// `engram_decode` + `engram_prefill`. Aborts and releases cleanly across all ranks on any
+    /// rank failure (zero leaks).
     pub fn finish_engram_fill_and_attach_serving(
         &self,
         peers: &[SparkControlPeer],
         per_rank_bytes: usize,
-        previous_fill_rkeys: &[u32],
+        previous_mr_generations: &[u64],
         engine_config: EngineConfig,
     ) -> Result<Vec<AttachedEngramServingRank<D::Backend>>, RemoteArenaControlError> {
         if peers.is_empty() {
@@ -1566,26 +2053,26 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                 "at least one Spark peer is required".into(),
             ));
         }
-        if previous_fill_rkeys.len() != peers.len() {
+        if previous_mr_generations.len() != peers.len() {
             return Err(RemoteArenaControlError::InvalidArgument(format!(
-                "previous_fill_rkeys len {} differs from peers len {}",
-                previous_fill_rkeys.len(),
+                "previous_mr_generations len {} differs from peers len {}",
+                previous_mr_generations.len(),
                 peers.len()
             )));
         }
 
         let initiator_caps: WireArenaCaps = self.driver.caps().into();
-        let mut results: Vec<Result<StagedServingTransition<D::Backend>, (usize, String)>> =
+        let mut results: Vec<Result<StagedServingTransition<D::Backend>, (SparkControlPeer, String)>> =
             std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(peers.len());
                 for (idx, &peer) in peers.iter().enumerate() {
-                    let prev_rkey = previous_fill_rkeys[idx];
+                    let prev_gen = previous_mr_generations[idx];
                     handles.push(scope.spawn(move || {
                         self.phase1_engram_fill_complete_rank(
                             peer,
                             initiator_caps,
                             per_rank_bytes as u64,
-                            prev_rkey,
+                            prev_gen,
                         )
                     }));
                 }
@@ -1594,7 +2081,10 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                     .enumerate()
                     .map(|(idx, h)| match h.join() {
                         Ok(res) => res,
-                        Err(_) => Err((idx, "worker thread panicked during EngramFillComplete".into())),
+                        Err(_) => Err((
+                            peers[idx],
+                            "worker thread panicked during EngramFillComplete".into(),
+                        )),
                     })
                     .collect()
             });
@@ -1604,7 +2094,9 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
         for res in results.drain(..) {
             match res {
                 Ok(rank_staged) => staged.push(rank_staged),
-                Err((rank, detail)) => errors.push(format!("rank {rank}: {detail}")),
+                Err((peer, detail)) => {
+                    errors.push(format!("rank {}: {detail}", peer.rank));
+                }
             }
         }
 
@@ -1616,11 +2108,12 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
 
         staged.sort_by_key(|s| s.peer.rank);
 
-        // Connect local initiator decode + prefill QP sets BEFORE sending CommitServing.
+        // Connect local initiator decode + prefill QP sets AND construct every RemoteArenaEngine
+        // BEFORE sending CommitServing to any rank.
         let mut connect_err: Option<String> = None;
         for entry in &mut staged {
             if let Err(err) = self.driver.connect_initiator_set(
-                &mut entry.decode_backend,
+                entry.decode_backend.as_mut().expect("staged decode backend"),
                 &entry.remote_decode_qps,
                 entry.negotiated_depth,
             ) {
@@ -1631,7 +2124,7 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                 break;
             }
             if let Err(err) = self.driver.connect_initiator_set(
-                &mut entry.prefill_backend,
+                entry.prefill_backend.as_mut().expect("staged prefill backend"),
                 &entry.remote_prefill_qps,
                 entry.negotiated_depth,
             ) {
@@ -1647,10 +2140,47 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
             return Err(RemoteArenaControlError::ServingTransitionFailed(reason));
         }
 
-        // Send CommitServing to every rank.
+        let mut built_engines = Vec::with_capacity(staged.len());
+        let mut engine_err: Option<String> = None;
+        for entry in &mut staged {
+            let dec_backend = entry.decode_backend.take().expect("validated decode backend");
+            let pre_backend = entry.prefill_backend.take().expect("validated prefill backend");
+            let dec_engine = match RemoteArenaEngine::new(dec_backend, engine_config) {
+                Ok(e) => e,
+                Err(err) => {
+                    engine_err = Some(format!(
+                        "rank {} engram_decode RemoteArenaEngine::new failed: {err}",
+                        entry.peer.rank
+                    ));
+                    break;
+                }
+            };
+            let pre_engine = match RemoteArenaEngine::new(pre_backend, engine_config) {
+                Ok(e) => e,
+                Err(err) => {
+                    drop(dec_engine);
+                    engine_err = Some(format!(
+                        "rank {} engram_prefill RemoteArenaEngine::new failed: {err}",
+                        entry.peer.rank
+                    ));
+                    break;
+                }
+            };
+            built_engines.push((dec_engine, pre_engine));
+        }
+        if let Some(reason) = engine_err {
+            drop(built_engines);
+            Self::abort_serving_transitions(staged, &reason);
+            return Err(RemoteArenaControlError::ServingTransitionFailed(reason));
+        }
+
+        // Send CommitServing to every rank. On any rank failure, Abort remaining uncommitted ranks
+        // AND send RemoteArenaRelease to every already-committed rank (+ the failed rank) so zero
+        // Spark Engram arenas leak.
         let mut attached = Vec::with_capacity(staged.len());
-        let mut iter = staged.into_iter();
-        while let Some(mut entry) = iter.next() {
+        let mut committed_peers = Vec::with_capacity(staged.len());
+        let mut iter = staged.into_iter().zip(built_engines);
+        while let Some((mut entry, (decode_engine, prefill_engine))) = iter.next() {
             let commit_res = (|| -> Result<(), RemoteArenaControlError> {
                 write_len_frame(
                     &mut entry.stream,
@@ -1675,19 +2205,26 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
             })();
 
             if let Err(err) = commit_res {
-                let reason = format!("rank {} CommitServing failed: {err}", entry.peer.rank);
-                let remaining: Vec<_> = iter.collect();
+                let failed_peer = entry.peer;
+                let reason = format!("rank {} CommitServing failed: {err}", failed_peer.rank);
+                let remaining: Vec<_> = iter.map(|(s, _e)| s).collect();
                 Self::abort_serving_transitions(remaining, &reason);
+                drop(attached);
+                drop(decode_engine);
+                drop(prefill_engine);
+                drop(entry);
+                committed_peers.push(failed_peer);
+                let _ = self.release_owner(&committed_peers, RemoteArenaOwner::Engram, &reason);
                 return Err(RemoteArenaControlError::ServingTransitionFailed(reason));
             }
 
-            let decode_engine = RemoteArenaEngine::new(entry.decode_backend, engine_config)?;
-            let prefill_engine = RemoteArenaEngine::new(entry.prefill_backend, engine_config)?;
+            committed_peers.push(entry.peer);
             attached.push(AttachedEngramServingRank {
                 rank: entry.peer.rank,
                 arena_bytes: entry.arena_bytes,
                 registration_bytes: entry.registration_bytes,
                 serving_rkey: entry.serving_rkey,
+                mr_generation: entry.mr_generation,
                 decode_engine,
                 prefill_engine,
             });
@@ -1903,6 +2440,7 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                 arena_bytes,
                 registration_bytes,
                 rkey,
+                mr_generation,
                 rdma_device,
                 rdma_port,
                 gid_index,
@@ -1938,6 +2476,7 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                     arena_bytes,
                     registration_bytes,
                     rkey,
+                    mr_generation,
                     rdma_device,
                     rdma_port,
                     gid_index,
@@ -1972,23 +2511,23 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
         peer: SparkControlPeer,
         initiator_caps: WireArenaCaps,
         arena_bytes: u64,
-        previous_fill_rkey: u32,
-    ) -> Result<StagedServingTransition<D::Backend>, (usize, String)> {
+        previous_mr_generation: u64,
+    ) -> Result<StagedServingTransition<D::Backend>, (SparkControlPeer, String)> {
         let (decode_backend, dec_wire) = self
             .driver
             .create_initiator_set(self.qps_per_set, self.window_per_qp)
-            .map_err(|e| (peer.rank, e.to_string()))?;
+            .map_err(|e| (peer, e.to_string()))?;
         let (prefill_backend, pre_wire) = self
             .driver
             .create_initiator_set(self.qps_per_set, self.window_per_qp)
-            .map_err(|e| (peer.rank, e.to_string()))?;
+            .map_err(|e| (peer, e.to_string()))?;
 
         let mut stream = TcpStream::connect_timeout(&peer.addr, self.timeout)
-            .map_err(|e| (peer.rank, format!("connect {} failed: {e}", peer.addr)))?;
-        configure_control_stream(&stream, self.timeout).map_err(|e| (peer.rank, e.to_string()))?;
+            .map_err(|e| (peer, format!("connect {} failed: {e}", peer.addr)))?;
+        configure_control_stream(&stream, self.timeout).map_err(|e| (peer, e.to_string()))?;
         stream
             .write_all(&REMOTE_ARENA_CONTROL_MAGIC)
-            .map_err(|e| (peer.rank, format!("write magic failed: {e}")))?;
+            .map_err(|e| (peer, format!("write magic failed: {e}")))?;
 
         write_len_frame(
             &mut stream,
@@ -2001,15 +2540,16 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                 engram_prefill: pre_wire,
             },
         )
-        .map_err(|e| (peer.rank, e.to_string()))?;
+        .map_err(|e| (peer, e.to_string()))?;
 
         let resp: RemoteArenaControlResponse =
-            read_len_frame(&mut stream).map_err(|e| (peer.rank, e.to_string()))?;
+            read_len_frame(&mut stream).map_err(|e| (peer, e.to_string()))?;
         match resp {
             RemoteArenaControlResponse::EngramServingReady {
                 worker_session_id,
                 rank,
                 serving_rkey,
+                mr_generation,
                 registration_bytes,
                 negotiated_depth,
                 engram_decode,
@@ -2026,25 +2566,29 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                         },
                     );
                     return Err((
-                        peer.rank,
+                        peer,
                         format!(
                             "EngramServingReady identity mismatch (rank={rank}, sid={worker_session_id})"
                         ),
                     ));
                 }
-                if serving_rkey == previous_fill_rkey {
+                // Verify the responder minted a strictly newer MR generation after deregistering
+                // `ENGRAM_FILL` (without rejecting legal HCA `rkey` value reuse).
+                if previous_mr_generation > 0 && mr_generation <= previous_mr_generation {
                     let _ = write_len_frame(
                         &mut stream,
                         &RemoteArenaControlRequest::Abort {
                             worker_session_id: peer.worker_session_id,
                             owner: RemoteArenaOwner::Engram,
-                            reason: "serving_rkey must differ from deregistered fill_rkey".into(),
+                            reason: format!(
+                                "serving mr_generation ({mr_generation}) did not advance past fill mr_generation ({previous_mr_generation})"
+                            ),
                         },
                     );
                     return Err((
-                        peer.rank,
+                        peer,
                         format!(
-                            "serving_rkey ({serving_rkey:#x}) matched deregistered fill_rkey"
+                            "serving mr_generation ({mr_generation}) did not advance past fill mr_generation ({previous_mr_generation})"
                         ),
                     ));
                 }
@@ -2054,15 +2598,16 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                     arena_bytes,
                     registration_bytes,
                     serving_rkey,
+                    mr_generation,
                     negotiated_depth,
                     remote_decode_qps: engram_decode,
                     remote_prefill_qps: engram_prefill,
-                    decode_backend,
-                    prefill_backend,
+                    decode_backend: Some(decode_backend),
+                    prefill_backend: Some(prefill_backend),
                 })
             }
-            RemoteArenaControlResponse::Error { message } => Err((peer.rank, message)),
-            other => Err((peer.rank, format!("unexpected response: {other:?}"))),
+            RemoteArenaControlResponse::Error { message } => Err((peer, message)),
+            other => Err((peer, format!("unexpected response: {other:?}"))),
         }
     }
 
@@ -2106,21 +2651,53 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
             });
         }
 
+        // Construct every `RemoteArenaEngine` BEFORE sending `Commit` to any rank so any local
+        // engine configuration error triggers Phase 2 `Abort` on every rank with zero commits.
+        let mut built_engines = Vec::with_capacity(staged.len());
+        let mut engine_err = None;
+        for entry in &mut staged {
+            let backend = entry.kv_backend.take().expect("validated kv backend");
+            match RemoteArenaEngine::new(backend, engine_config) {
+                Ok(engine) => built_engines.push(engine),
+                Err(err) => {
+                    engine_err = Some(format!(
+                        "rank {} kv RemoteArenaEngine::new failed: {err}",
+                        entry.peer.rank
+                    ));
+                    break;
+                }
+            }
+        }
+        if let Some(reason) = engine_err {
+            drop(built_engines);
+            Self::abort_start_ranks(staged, RemoteArenaOwner::Kv, &reason);
+            return Err(RemoteArenaControlError::TwoPhaseAborted {
+                owner: RemoteArenaOwner::Kv,
+                detail: reason,
+            });
+        }
+
         let mut attached = Vec::with_capacity(staged.len());
-        let mut iter = staged.into_iter();
-        while let Some(mut entry) = iter.next() {
+        let mut committed_peers = Vec::with_capacity(staged.len());
+        let mut iter = staged.into_iter().zip(built_engines);
+        while let Some((mut entry, engine)) = iter.next() {
             if let Err(err) = Self::send_commit(&mut entry.stream, entry.peer, RemoteArenaOwner::Kv)
             {
-                let reason = format!("rank {} Commit(Kv) failed: {err}", entry.peer.rank);
-                let remaining: Vec<_> = iter.collect();
+                let failed_peer = entry.peer;
+                let reason = format!("rank {} Commit(Kv) failed: {err}", failed_peer.rank);
+                let remaining: Vec<_> = iter.map(|(s, _e)| s).collect();
                 Self::abort_start_ranks(remaining, RemoteArenaOwner::Kv, &reason);
+                drop(attached);
+                drop(engine);
+                drop(entry);
+                committed_peers.push(failed_peer);
+                let _ = self.release_owner(&committed_peers, RemoteArenaOwner::Kv, &reason);
                 return Err(RemoteArenaControlError::TwoPhaseAborted {
                     owner: RemoteArenaOwner::Kv,
                     detail: reason,
                 });
             }
-            let backend = entry.kv_backend.take().expect("validated kv backend");
-            let engine = RemoteArenaEngine::new(backend, engine_config)?;
+            committed_peers.push(entry.peer);
             attached.push(AttachedKvRank {
                 rank: entry.peer.rank,
                 arena_bytes: entry.arena_bytes,
@@ -2177,27 +2754,58 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
             });
         }
 
+        let mut built_engines = Vec::with_capacity(staged.len());
+        let mut engine_err = None;
+        for entry in &mut staged {
+            let backend = entry.fill_backend.take().expect("validated fill backend");
+            match RemoteArenaEngine::new(backend, engine_config) {
+                Ok(engine) => built_engines.push(engine),
+                Err(err) => {
+                    engine_err = Some(format!(
+                        "rank {} engram_fill RemoteArenaEngine::new failed: {err}",
+                        entry.peer.rank
+                    ));
+                    break;
+                }
+            }
+        }
+        if let Some(reason) = engine_err {
+            drop(built_engines);
+            Self::abort_start_ranks(staged, RemoteArenaOwner::Engram, &reason);
+            return Err(RemoteArenaControlError::TwoPhaseAborted {
+                owner: RemoteArenaOwner::Engram,
+                detail: reason,
+            });
+        }
+
         let mut attached = Vec::with_capacity(staged.len());
-        let mut iter = staged.into_iter();
-        while let Some(mut entry) = iter.next() {
+        let mut committed_peers = Vec::with_capacity(staged.len());
+        let mut iter = staged.into_iter().zip(built_engines);
+        while let Some((mut entry, engine)) = iter.next() {
             if let Err(err) =
                 Self::send_commit(&mut entry.stream, entry.peer, RemoteArenaOwner::Engram)
             {
-                let reason = format!("rank {} Commit(Engram/Fill) failed: {err}", entry.peer.rank);
-                let remaining: Vec<_> = iter.collect();
+                let failed_peer = entry.peer;
+                let reason = format!("rank {} Commit(Engram/Fill) failed: {err}", failed_peer.rank);
+                let remaining: Vec<_> = iter.map(|(s, _e)| s).collect();
                 Self::abort_start_ranks(remaining, RemoteArenaOwner::Engram, &reason);
+                drop(attached);
+                drop(engine);
+                drop(entry);
+                committed_peers.push(failed_peer);
+                let _ = self.release_owner(&committed_peers, RemoteArenaOwner::Engram, &reason);
                 return Err(RemoteArenaControlError::TwoPhaseAborted {
                     owner: RemoteArenaOwner::Engram,
                     detail: reason,
                 });
             }
-            let backend = entry.fill_backend.take().expect("validated fill backend");
-            let engine = RemoteArenaEngine::new(backend, engine_config)?;
+            committed_peers.push(entry.peer);
             attached.push(AttachedEngramFillRank {
                 rank: entry.peer.rank,
                 arena_bytes: entry.arena_bytes,
                 registration_bytes: entry.registration_bytes,
                 fill_rkey: entry.rkey,
+                mr_generation: entry.mr_generation,
                 engine,
             });
         }
@@ -2268,33 +2876,76 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
             });
         }
 
-        let mut attached = Vec::with_capacity(staged.len());
-        let mut iter = staged.into_iter();
-        while let Some(mut entry) = iter.next() {
-            if let Err(err) =
-                Self::send_commit(&mut entry.stream, entry.peer, RemoteArenaOwner::Engram)
-            {
-                let reason =
-                    format!("rank {} Commit(Engram/Serving) failed: {err}", entry.peer.rank);
-                let remaining: Vec<_> = iter.collect();
-                Self::abort_start_ranks(remaining, RemoteArenaOwner::Engram, &reason);
-                return Err(RemoteArenaControlError::TwoPhaseAborted {
-                    owner: RemoteArenaOwner::Engram,
-                    detail: reason,
-                });
-            }
+        let mut built_engines = Vec::with_capacity(staged.len());
+        let mut engine_err = None;
+        for entry in &mut staged {
             let dec_backend = entry.decode_backend.take().expect("validated decode backend");
             let pre_backend = entry
                 .prefill_backend
                 .take()
                 .expect("validated prefill backend");
-            let decode_engine = RemoteArenaEngine::new(dec_backend, engine_config)?;
-            let prefill_engine = RemoteArenaEngine::new(pre_backend, engine_config)?;
+            let dec_engine = match RemoteArenaEngine::new(dec_backend, engine_config) {
+                Ok(e) => e,
+                Err(err) => {
+                    engine_err = Some(format!(
+                        "rank {} engram_decode RemoteArenaEngine::new failed: {err}",
+                        entry.peer.rank
+                    ));
+                    break;
+                }
+            };
+            let pre_engine = match RemoteArenaEngine::new(pre_backend, engine_config) {
+                Ok(e) => e,
+                Err(err) => {
+                    drop(dec_engine);
+                    engine_err = Some(format!(
+                        "rank {} engram_prefill RemoteArenaEngine::new failed: {err}",
+                        entry.peer.rank
+                    ));
+                    break;
+                }
+            };
+            built_engines.push((dec_engine, pre_engine));
+        }
+        if let Some(reason) = engine_err {
+            drop(built_engines);
+            Self::abort_start_ranks(staged, RemoteArenaOwner::Engram, &reason);
+            return Err(RemoteArenaControlError::TwoPhaseAborted {
+                owner: RemoteArenaOwner::Engram,
+                detail: reason,
+            });
+        }
+
+        let mut attached = Vec::with_capacity(staged.len());
+        let mut committed_peers = Vec::with_capacity(staged.len());
+        let mut iter = staged.into_iter().zip(built_engines);
+        while let Some((mut entry, (decode_engine, prefill_engine))) = iter.next() {
+            if let Err(err) =
+                Self::send_commit(&mut entry.stream, entry.peer, RemoteArenaOwner::Engram)
+            {
+                let failed_peer = entry.peer;
+                let reason =
+                    format!("rank {} Commit(Engram/Serving) failed: {err}", failed_peer.rank);
+                let remaining: Vec<_> = iter.map(|(s, _e)| s).collect();
+                Self::abort_start_ranks(remaining, RemoteArenaOwner::Engram, &reason);
+                drop(attached);
+                drop(decode_engine);
+                drop(prefill_engine);
+                drop(entry);
+                committed_peers.push(failed_peer);
+                let _ = self.release_owner(&committed_peers, RemoteArenaOwner::Engram, &reason);
+                return Err(RemoteArenaControlError::TwoPhaseAborted {
+                    owner: RemoteArenaOwner::Engram,
+                    detail: reason,
+                });
+            }
+            committed_peers.push(entry.peer);
             attached.push(AttachedEngramServingRank {
                 rank: entry.peer.rank,
                 arena_bytes: entry.arena_bytes,
                 registration_bytes: entry.registration_bytes,
                 serving_rkey: entry.rkey,
+                mr_generation: entry.mr_generation,
                 decode_engine,
                 prefill_engine,
             });
@@ -2394,6 +3045,7 @@ struct StagedStartRank<B> {
     arena_bytes: u64,
     registration_bytes: u64,
     rkey: u32,
+    mr_generation: u64,
     rdma_device: String,
     rdma_port: u32,
     gid_index: u32,
@@ -2412,11 +3064,12 @@ struct StagedServingTransition<B> {
     arena_bytes: u64,
     registration_bytes: u64,
     serving_rkey: u32,
+    mr_generation: u64,
     negotiated_depth: u32,
     remote_decode_qps: Vec<WireQpDesc>,
     remote_prefill_qps: Vec<WireQpDesc>,
-    decode_backend: B,
-    prefill_backend: B,
+    decode_backend: Option<B>,
+    prefill_backend: Option<B>,
 }
 
 /// Deterministic in-memory RDMA control+data fabric for fast (<0.5 s) loopback integration tests
@@ -2549,6 +3202,8 @@ pub mod test_fabric {
         remote_region_to_rkey: HashMap<u32, u32>,
         /// History of responder registrations `(rank, access, rkey)`.
         responder_register_history: Vec<(usize, RemoteArenaAccess, u32)>,
+        /// Deregistered responder rkeys recycled when `reuse_responder_rkeys` is enabled (N1 test).
+        recycled_responder_rkeys: Vec<u32>,
         responder_deregister_count: usize,
         live_responder_qp_sets: usize,
     }
@@ -2561,6 +3216,7 @@ pub mod test_fabric {
         next_region: AtomicU32,
         next_rkey: AtomicU32,
         next_qpn: AtomicU32,
+        reuse_responder_rkeys: AtomicBool,
     }
 
     impl MockControlFabric {
@@ -2570,7 +3226,14 @@ pub mod test_fabric {
                 next_region: AtomicU32::new(1),
                 next_rkey: AtomicU32::new(0x10_000),
                 next_qpn: AtomicU32::new(100),
+                reuse_responder_rkeys: AtomicBool::new(false),
             })
+        }
+
+        /// Simulates an HCA that legally recycles a deregistered responder `rkey` value on the
+        /// very next MR registration.
+        pub fn set_reuse_responder_rkeys(&self, reuse: bool) {
+            self.reuse_responder_rkeys.store(reuse, Ordering::Relaxed);
         }
 
         pub fn responder_driver(
@@ -2690,9 +3353,16 @@ pub mod test_fabric {
             _iova_zero: bool,
         ) -> Result<RegisteredMr, RemoteArenaError> {
             let region = self.fabric.next_region.fetch_add(1, Ordering::Relaxed);
-            let rkey = self.fabric.next_rkey.fetch_add(1, Ordering::Relaxed);
-            let lkey = rkey ^ 0x8000_0000;
             let mut tables = self.fabric.tables.lock().unwrap();
+            let rkey = if self.fabric.reuse_responder_rkeys.load(Ordering::Relaxed) {
+                tables
+                    .recycled_responder_rkeys
+                    .pop()
+                    .unwrap_or_else(|| self.fabric.next_rkey.fetch_add(1, Ordering::Relaxed))
+            } else {
+                self.fabric.next_rkey.fetch_add(1, Ordering::Relaxed)
+            };
+            let lkey = rkey ^ 0x8000_0000;
             tables.remote_by_rkey.insert(
                 rkey,
                 LiveRegion {
@@ -2723,6 +3393,7 @@ pub mod test_fabric {
                 });
             };
             tables.remote_by_rkey.remove(&rkey);
+            tables.recycled_responder_rkeys.push(rkey);
             tables.responder_deregister_count += 1;
             Ok(())
         }
@@ -3566,7 +4237,7 @@ mod tests {
             let mut fill_ranks = client
                 .attach_engram_fill(&peers, rank_bytes, EngineConfig::default())
                 .expect("CoordinatorRdmaWrite Phase A must commit ENGRAM_FILL");
-            let fill_rkeys: Vec<u32> = fill_ranks.iter().map(|r| r.fill_rkey).collect();
+            let fill_generations: Vec<u64> = fill_ranks.iter().map(|r| r.mr_generation).collect();
 
             // Run real `fill_spark_engram` into Spark THP arenas.
             let mut staging = RegisteredHostBuffer::allocate_and_register(
@@ -3601,15 +4272,15 @@ mod tests {
                 .finish_engram_fill_and_attach_serving(
                     &peers,
                     rank_bytes,
-                    &fill_rkeys,
+                    &fill_generations,
                     EngineConfig::default(),
                 )
                 .expect("EngramFillComplete must swap to fresh REMOTE_READ-only ENGRAM_SERVING");
             assert_eq!(serving.len(), 2);
             for (idx, r) in serving.iter().enumerate() {
-                assert_ne!(
-                    r.serving_rkey, fill_rkeys[idx],
-                    "serving_rkey must be freshly minted after deregistering fill_rkey"
+                assert!(
+                    r.mr_generation > fill_generations[idx],
+                    "serving mr_generation must strictly advance past fill mr_generation"
                 );
             }
             assert_eq!(fabric.responder_deregister_count(), 2);
@@ -3670,5 +4341,665 @@ mod tests {
             assert_eq!(fabric.live_local_mr_count(), 0);
             assert_eq!(fabric.live_responder_qp_sets(), 0);
         }
+    }
+
+    fn dummy_wire_qps(count: usize) -> Vec<WireQpDesc> {
+        (0..count)
+            .map(|i| WireQpDesc {
+                qpn: 500 + i as u32,
+                psn: i as u32,
+                mtu: cuteafd_ffi::remote_arena::CUTEAFD_REMOTE_ARENA_MTU_4096,
+                cap: 16,
+                gid: [0; 16],
+                lid: 0,
+            })
+            .collect()
+    }
+
+    /// Review #1298 I1: overlapping `RemoteArenaStart` requests for the same owner MUST be
+    /// serialized by an `InProgress` slot reservation so a second concurrent start is refused
+    /// while the first is in progress AND after the first commits, and cleared cleanly on abort.
+    #[test]
+    fn concurrent_start_for_same_owner_is_rejected_while_in_progress_and_after_commit() {
+        let _guard = thp_lifecycle_test_guard();
+        let pinned_before = memory_ledger::current_bytes(memory_ledger::Space::Pinned, -1);
+
+        let fabric = MockControlFabric::new();
+        let s0 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+            0,
+            8100,
+            fabric.responder_driver(0, false),
+            None,
+        )));
+        let peer0 = SparkControlPeer {
+            rank: 0,
+            addr: s0.addr,
+            worker_session_id: 8100,
+        };
+        let initiator = fabric.initiator_driver();
+        let client = RemoteArenaClusterClient::new(Arc::clone(&initiator))
+            .with_timeout(Duration::from_secs(5));
+
+        // Open Client 1 manually and hold the KV slot in `OwnerSlot::InProgress` after Phase 1.
+        let mut c1 = TcpStream::connect(s0.addr).unwrap();
+        configure_control_stream(&c1, Duration::from_secs(5)).unwrap();
+        c1.write_all(&REMOTE_ARENA_CONTROL_MAGIC).unwrap();
+        write_len_frame(
+            &mut c1,
+            &RemoteArenaControlRequest::RemoteArenaStart {
+                protocol_version: REMOTE_ARENA_CONTROL_VERSION,
+                worker_session_id: 8100,
+                expected_rank: 0,
+                owner: RemoteArenaOwner::Kv,
+                arena_bytes: REMOTE_ARENA_THP_BYTES as u64,
+                engram_mode: None,
+                initiator_caps: initiator.caps().into(),
+                qp_sets: RequestedQpSets {
+                    kv: Some(dummy_wire_qps(REMOTE_ARENA_DEFAULT_QPS as usize)),
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+        let ready: RemoteArenaControlResponse = read_len_frame(&mut c1).unwrap();
+        assert!(matches!(
+            ready,
+            RemoteArenaControlResponse::RemoteArenaReady {
+                owner: RemoteArenaOwner::Kv,
+                ..
+            }
+        ));
+        assert!(!s0.host.has_committed_kv());
+
+        // Client 2 arrives concurrently while Client 1 is still in Phase 2 -> MUST be refused!
+        let err = client
+            .attach_kv(&[peer0], REMOTE_ARENA_THP_BYTES, EngineConfig::default())
+            .err()
+            .expect("concurrent RemoteArenaStart while InProgress must be refused");
+        assert!(
+            err.to_string().contains("already in progress"),
+            "unexpected error: {err}"
+        );
+
+        // Abort Client 1 -> reservation guard clears `InProgress -> Empty`, zero leaks!
+        write_len_frame(
+            &mut c1,
+            &RemoteArenaControlRequest::Abort {
+                worker_session_id: 8100,
+                owner: RemoteArenaOwner::Kv,
+                reason: "test abort clears InProgress".into(),
+            },
+        )
+        .unwrap();
+        let aborted: RemoteArenaControlResponse = read_len_frame(&mut c1).unwrap();
+        assert!(matches!(
+            aborted,
+            RemoteArenaControlResponse::Aborted {
+                owner: RemoteArenaOwner::Kv,
+                ..
+            }
+        ));
+        drop(c1);
+        assert_eq!(fabric.live_remote_mr_count(), 0);
+        assert_eq!(fabric.live_responder_qp_sets(), 0);
+
+        // Now Client 2 succeeds cleanly and commits KV.
+        let attached = client
+            .attach_kv(&[peer0], REMOTE_ARENA_THP_BYTES, EngineConfig::default())
+            .expect("start after abort must succeed once InProgress is cleared");
+        assert!(s0.host.has_committed_kv());
+        assert_eq!(fabric.live_remote_mr_count(), 1);
+        assert_eq!(fabric.live_responder_qp_sets(), 1);
+
+        // Client 3 arrives after Commit -> MUST be refused without clobbering Client 2!
+        let dup_err = client
+            .attach_kv(&[peer0], REMOTE_ARENA_THP_BYTES, EngineConfig::default())
+            .err()
+            .expect("duplicate RemoteArenaStart after Commit must be refused");
+        assert!(
+            dup_err.to_string().contains("already committed"),
+            "unexpected error: {dup_err}"
+        );
+        assert!(s0.host.has_committed_kv());
+        assert_eq!(fabric.live_remote_mr_count(), 1);
+        assert_eq!(fabric.live_responder_qp_sets(), 1);
+
+        drop(attached);
+        drop(s0);
+        assert_eq!(fabric.live_remote_mr_count(), 0);
+        assert_eq!(fabric.live_responder_qp_sets(), 0);
+        assert_eq!(unregistered_thp_bytes(), 0);
+        assert_eq!(
+            memory_ledger::current_bytes(memory_ledger::Space::Pinned, -1),
+            pinned_before
+        );
+    }
+
+    /// Review #1298 I2: aborting a `SparkNestPush` handshake (or releasing a committed pushed
+    /// slot) deregisters the MR and restores `prepopulated_engram` untouched so retry succeeds!
+    #[test]
+    fn sparknest_push_abort_and_release_preserve_prepopulated_engram_for_retry() {
+        let _guard = thp_lifecycle_test_guard();
+        assert_eq!(unregistered_thp_bytes(), 0);
+        let pinned_before = memory_ledger::current_bytes(memory_ledger::Space::Pinned, -1);
+
+        let fabric = MockControlFabric::new();
+        let rank_bytes = REMOTE_ARENA_THP_BYTES;
+        let mut p0 = ThpHostArena::allocate_with_system(
+            RemoteArenaOwner::Engram.tag(),
+            rank_bytes,
+            &SyntheticThpSystem,
+        )
+        .unwrap();
+        let mut p1 = ThpHostArena::allocate_with_system(
+            RemoteArenaOwner::Engram.tag(),
+            rank_bytes,
+            &SyntheticThpSystem,
+        )
+        .unwrap();
+        // Fill distinctive byte patterns so we prove the preserved arena is byte-identical.
+        let pattern0: Vec<u8> = (0..4096).map(|i| ((i * 37 + 5) & 0xff) as u8).collect();
+        let pattern1: Vec<u8> = (0..4096).map(|i| ((i * 53 + 9) & 0xff) as u8).collect();
+        p0.as_mut_slice()[..4096].copy_from_slice(&pattern0);
+        p1.as_mut_slice()[..4096].copy_from_slice(&pattern1);
+
+        let s0 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+            0,
+            8200,
+            fabric.responder_driver(0, false),
+            Some(p0),
+        )));
+        // Rank 1 initially lacks prepopulated_engram -> forces Phase 2 Abort on Rank 0!
+        let s1_missing = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+            1,
+            8201,
+            fabric.responder_driver(1, false),
+            None,
+        )));
+
+        let initiator = fabric.initiator_driver();
+        let client = RemoteArenaClusterClient::new(Arc::clone(&initiator))
+            .with_timeout(Duration::from_secs(5));
+        let failing_peers = vec![
+            SparkControlPeer {
+                rank: 0,
+                addr: s0.addr,
+                worker_session_id: 8200,
+            },
+            SparkControlPeer {
+                rank: 1,
+                addr: s1_missing.addr,
+                worker_session_id: 8201,
+            },
+        ];
+
+        let err = client
+            .attach_engram_serving_pushed(&failing_peers, rank_bytes, EngineConfig::default())
+            .err()
+            .expect("missing pushed arena on rank 1 must abort rank 0");
+        assert!(matches!(
+            err,
+            RemoteArenaControlError::TwoPhaseAborted {
+                owner: RemoteArenaOwner::Engram,
+                ..
+            }
+        ));
+        // Rank 0 MUST still retain its prepopulated_engram with MR deregistered & reg ledger retired!
+        assert!(!s0.host.has_committed_engram());
+        assert!(
+            s0.host.has_prepopulated_engram(),
+            "SparkNestPush abort must restore prepopulated_engram"
+        );
+        assert_eq!(fabric.live_remote_mr_count(), 0);
+        assert_eq!(fabric.live_responder_qp_sets(), 0);
+        assert_eq!(fabric.responder_deregister_count(), 1);
+        assert_eq!(
+            memory_ledger::snapshot()
+                .by_owner(memory_ledger::Space::Pinned, -1)
+                .get(OWNER_REMOTE_ARENA_REGISTRATION)
+                .copied()
+                .unwrap_or(0),
+            0,
+            "aborted SparkNestPush MR must retire registration ledger bytes"
+        );
+        drop(s1_missing);
+
+        // Retry with healthy Rank 1 -> MUST succeed and serve byte-exact Rank 0 data!
+        let s1_ok = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+            1,
+            8202,
+            fabric.responder_driver(1, false),
+            Some(p1),
+        )));
+        let ok_peers = vec![
+            SparkControlPeer {
+                rank: 0,
+                addr: s0.addr,
+                worker_session_id: 8200,
+            },
+            SparkControlPeer {
+                rank: 1,
+                addr: s1_ok.addr,
+                worker_session_id: 8202,
+            },
+        ];
+        let mut serving = client
+            .attach_engram_serving_pushed(&ok_peers, rank_bytes, EngineConfig::default())
+            .expect("retry after SparkNestPush abort must succeed");
+        assert!(s0.host.has_committed_engram());
+        assert!(s1_ok.host.has_committed_engram());
+
+        // Read back 4096 bytes from Rank 0 and verify pushed content survived the abort intact!
+        let mut read_buf =
+            RegisteredHostBuffer::allocate_and_register(4096, Arc::clone(&initiator)).unwrap();
+        let r0_rkey = serving[0].serving_rkey;
+        let tid = serving[0]
+            .decode_engine
+            .submit(
+                RemoteArenaOpcode::Read,
+                vec![TransferOp {
+                    local_region: read_buf.region(),
+                    local_offset: 0,
+                    remote_offset: 0,
+                    rkey: r0_rkey,
+                    bytes: 4096,
+                }],
+                None,
+            )
+            .unwrap();
+        assert!(serving[0]
+            .decode_engine
+            .wait(tid, Duration::from_secs(1))
+            .unwrap());
+        assert_eq!(read_buf.as_slice(), &pattern0[..]);
+
+        // Also test post-commit `RemoteArenaRelease` on SparkNestPush restores prepopulated_engram!
+        drop(serving);
+        client
+            .release_owner(&ok_peers, RemoteArenaOwner::Engram, "test release pushed")
+            .expect("release_owner must succeed");
+        assert!(!s0.host.has_committed_engram());
+        assert!(!s1_ok.host.has_committed_engram());
+        assert!(s0.host.has_prepopulated_engram());
+        assert!(s1_ok.host.has_prepopulated_engram());
+        assert_eq!(fabric.live_remote_mr_count(), 0);
+        assert_eq!(fabric.live_responder_qp_sets(), 0);
+
+        // Second retry after post-commit release ALSO succeeds with intact data!
+        let mut serving2 = client
+            .attach_engram_serving_pushed(&ok_peers, rank_bytes, EngineConfig::default())
+            .expect("retry after post-commit release of SparkNestPush must succeed");
+        read_buf.as_mut_slice().fill(0);
+        let r1_rkey = serving2[1].serving_rkey;
+        let tid2 = serving2[1]
+            .prefill_engine
+            .submit(
+                RemoteArenaOpcode::Read,
+                vec![TransferOp {
+                    local_region: read_buf.region(),
+                    local_offset: 0,
+                    remote_offset: 0,
+                    rkey: r1_rkey,
+                    bytes: 4096,
+                }],
+                None,
+            )
+            .unwrap();
+        assert!(serving2[1]
+            .prefill_engine
+            .wait(tid2, Duration::from_secs(1))
+            .unwrap());
+        assert_eq!(read_buf.as_slice(), &pattern1[..]);
+
+        drop(read_buf);
+        drop(serving2);
+        drop(s0);
+        drop(s1_ok);
+        assert_eq!(fabric.live_remote_mr_count(), 0);
+        assert_eq!(fabric.live_responder_qp_sets(), 0);
+        assert_eq!(unregistered_thp_bytes(), 0);
+        assert_eq!(
+            memory_ledger::current_bytes(memory_ledger::Space::Pinned, -1),
+            pinned_before
+        );
+    }
+
+    /// Review #1298 I10: if rank `i` fails during Phase 2 `Commit` after ranks `0..i` already
+    /// committed, coordinator sends `RemoteArenaRelease` to ranks `0..i` and `Abort` to `i+1..`
+    /// so zero Spark arenas leak and a subsequent retry succeeds cleanly.
+    #[test]
+    fn partial_commit_failure_releases_already_committed_ranks_with_zero_leaks() {
+        let _guard = thp_lifecycle_test_guard();
+        assert_eq!(unregistered_thp_bytes(), 0);
+        let pinned_before = memory_ledger::current_bytes(memory_ledger::Space::Pinned, -1);
+
+        let fabric = MockControlFabric::new();
+        let s0 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+            0,
+            8300,
+            fabric.responder_driver(0, false),
+            None,
+        )));
+        let s2 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+            2,
+            8302,
+            fabric.responder_driver(2, false),
+            None,
+        )));
+
+        // Faulty rank 1: accepts Phase 1 (`RemoteArenaStart` -> `RemoteArenaReady`) cleanly, then
+        // fails Phase 2 (`Commit` -> `Error`) AFTER rank 0 has already committed!
+        let fault_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let fault_addr = fault_listener.local_addr().unwrap();
+        let fault_thread = std::thread::spawn(move || {
+            // Connection 1: RemoteArenaStart -> Ready -> Commit -> Error.
+            if let Ok((mut stream, _)) = fault_listener.accept() {
+                let mut magic = [0u8; 4];
+                if stream.read_exact(&mut magic).is_ok() {
+                    if let Ok(RemoteArenaControlRequest::RemoteArenaStart {
+                        worker_session_id,
+                        expected_rank,
+                        owner,
+                        arena_bytes,
+                        qp_sets,
+                        ..
+                    }) = read_len_frame::<RemoteArenaControlRequest>(&mut stream)
+                    {
+                        let n_qps = qp_sets.kv.as_ref().map_or(1, Vec::len);
+                        let _ = write_len_frame(
+                            &mut stream,
+                            &RemoteArenaControlResponse::RemoteArenaReady {
+                                worker_session_id,
+                                rank: expected_rank,
+                                owner,
+                                arena_bytes,
+                                registration_bytes: 4096,
+                                rkey: 0xdead_0001,
+                                mr_generation: 1,
+                                rdma_device: "mlx5_fault".into(),
+                                rdma_port: 1,
+                                gid_index: 3,
+                                mtu: cuteafd_ffi::remote_arena::CUTEAFD_REMOTE_ARENA_MTU_4096,
+                                caps: WireArenaCaps {
+                                    max_qp_rd_atom: 16,
+                                    max_qp_init_rd_atom: 16,
+                                    max_qp_wr: 1024,
+                                    max_cqe: 4096,
+                                    active_mtu:
+                                        cuteafd_ffi::remote_arena::CUTEAFD_REMOTE_ARENA_MTU_4096,
+                                    max_msg_sz: 64 * 1024 * 1024,
+                                    max_mr_size: u64::MAX / 2,
+                                },
+                                negotiated_depth: 16,
+                                qp_sets: ReadyQpSets {
+                                    kv: Some(dummy_wire_qps(n_qps)),
+                                    ..Default::default()
+                                },
+                            },
+                        );
+                        // Read Commit and reply Error!
+                        let _: Result<RemoteArenaControlRequest, _> = read_len_frame(&mut stream);
+                        let _ = write_len_frame(
+                            &mut stream,
+                            &RemoteArenaControlResponse::Error {
+                                message: "simulated Phase 2 Commit failure on rank 1".into(),
+                            },
+                        );
+                    }
+                }
+            }
+            // Connection 2: best-effort RemoteArenaRelease from rollback -> ack cleanly.
+            if let Ok((mut stream, _)) = fault_listener.accept() {
+                let mut magic = [0u8; 4];
+                if stream.read_exact(&mut magic).is_ok() {
+                    if let Ok(RemoteArenaControlRequest::RemoteArenaRelease {
+                        worker_session_id,
+                        expected_rank,
+                        owner,
+                        ..
+                    }) = read_len_frame::<RemoteArenaControlRequest>(&mut stream)
+                    {
+                        let _ = write_len_frame(
+                            &mut stream,
+                            &RemoteArenaControlResponse::RemoteArenaReleaseAck {
+                                worker_session_id,
+                                rank: expected_rank,
+                                owner,
+                                was_committed: false,
+                            },
+                        );
+                    }
+                }
+            }
+        });
+
+        let initiator = fabric.initiator_driver();
+        let client = RemoteArenaClusterClient::new(Arc::clone(&initiator))
+            .with_timeout(Duration::from_secs(5));
+        let peers_with_fault = vec![
+            SparkControlPeer {
+                rank: 0,
+                addr: s0.addr,
+                worker_session_id: 8300,
+            },
+            SparkControlPeer {
+                rank: 1,
+                addr: fault_addr,
+                worker_session_id: 8301,
+            },
+            SparkControlPeer {
+                rank: 2,
+                addr: s2.addr,
+                worker_session_id: 8302,
+            },
+        ];
+
+        let err = client
+            .attach_kv(&peers_with_fault, REMOTE_ARENA_THP_BYTES, EngineConfig::default())
+            .err()
+            .expect("Phase 2 Commit failure on rank 1 must abort entire cluster");
+        assert!(err.to_string().contains("Commit(Kv) failed"), "{err}");
+        fault_thread.join().unwrap();
+
+        // Rank 0 (which HAD committed!) MUST have been released via RemoteArenaRelease, and Rank 2
+        // MUST have been aborted via Phase 2 Abort -> ZERO leaks on every real Spark rank!
+        assert!(!s0.host.has_committed_kv(), "rank 0 must be released after partial commit failure");
+        assert!(!s2.host.has_committed_kv(), "rank 2 must be aborted after partial commit failure");
+        assert_eq!(fabric.live_remote_mr_count(), 0);
+        assert_eq!(fabric.live_responder_qp_sets(), 0);
+        assert_eq!(unregistered_thp_bytes(), 0);
+        assert_eq!(
+            memory_ledger::current_bytes(memory_ledger::Space::Pinned, -1),
+            pinned_before
+        );
+
+        // Retry with healthy rank 1 -> succeeds cleanly without "already committed"!
+        let s1 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+            1,
+            8301,
+            fabric.responder_driver(1, false),
+            None,
+        )));
+        let healthy_peers = vec![
+            SparkControlPeer {
+                rank: 0,
+                addr: s0.addr,
+                worker_session_id: 8300,
+            },
+            SparkControlPeer {
+                rank: 1,
+                addr: s1.addr,
+                worker_session_id: 8301,
+            },
+            SparkControlPeer {
+                rank: 2,
+                addr: s2.addr,
+                worker_session_id: 8302,
+            },
+        ];
+        let attached = client
+            .attach_kv(&healthy_peers, REMOTE_ARENA_THP_BYTES, EngineConfig::default())
+            .expect("retry after partial-commit rollback must succeed cleanly");
+        assert_eq!(attached.len(), 3);
+        assert!(s0.host.has_committed_kv());
+        assert!(s1.host.has_committed_kv());
+        assert!(s2.host.has_committed_kv());
+
+        drop(attached);
+        drop(s0);
+        drop(s1);
+        drop(s2);
+        assert_eq!(fabric.live_remote_mr_count(), 0);
+        assert_eq!(fabric.live_responder_qp_sets(), 0);
+        assert_eq!(unregistered_thp_bytes(), 0);
+        assert_eq!(
+            memory_ledger::current_bytes(memory_ledger::Space::Pinned, -1),
+            pinned_before
+        );
+    }
+
+    /// Review #1298 I11: a stray or duplicate `EngramFillComplete` against a `SparkNestPush` or
+    /// already-serving Engram slot MUST return `Error` while leaving the committed serving slot,
+    /// its rkey, its MR, and its live QPs completely intact.
+    #[test]
+    fn engram_fill_complete_rejects_already_serving_slot_without_destroying_it() {
+        let _guard = thp_lifecycle_test_guard();
+        let fabric = MockControlFabric::new();
+        let rank_bytes = REMOTE_ARENA_THP_BYTES;
+        let mut p0 = ThpHostArena::allocate_with_system(
+            RemoteArenaOwner::Engram.tag(),
+            rank_bytes,
+            &SyntheticThpSystem,
+        )
+        .unwrap();
+        let expected: Vec<u8> = (0..4096).map(|i| ((i * 17 + 3) & 0xff) as u8).collect();
+        p0.as_mut_slice()[..4096].copy_from_slice(&expected);
+
+        let s0 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+            0,
+            8400,
+            fabric.responder_driver(0, false),
+            Some(p0),
+        )));
+        let peer0 = SparkControlPeer {
+            rank: 0,
+            addr: s0.addr,
+            worker_session_id: 8400,
+        };
+        let initiator = fabric.initiator_driver();
+        let client = RemoteArenaClusterClient::new(Arc::clone(&initiator))
+            .with_timeout(Duration::from_secs(5));
+
+        let mut serving = client
+            .attach_engram_serving_pushed(&[peer0], rank_bytes, EngineConfig::default())
+            .expect("SparkNestPush attach must succeed");
+        let rkey_before = serving[0].serving_rkey;
+        let mr_count_before = fabric.live_remote_mr_count();
+        let qp_count_before = fabric.live_responder_qp_sets();
+        let dereg_before = fabric.responder_deregister_count();
+
+        // Send a stray `EngramFillComplete` against the live SparkNestPush serving slot.
+        let err = client
+            .finish_engram_fill_and_attach_serving(
+                &[peer0],
+                rank_bytes,
+                &[0],
+                EngineConfig::default(),
+            )
+            .err()
+            .expect("stray EngramFillComplete against Serving slot must fail");
+        assert!(
+            err.to_string().contains("already in Serving state"),
+            "unexpected error: {err}"
+        );
+
+        // Live serving slot, rkey, MR, and QPs MUST remain completely intact!
+        assert!(s0.host.has_committed_engram());
+        assert_eq!(s0.host.committed_engram_rkey(), Some(rkey_before));
+        assert_eq!(fabric.live_remote_mr_count(), mr_count_before);
+        assert_eq!(fabric.live_responder_qp_sets(), qp_count_before);
+        assert_eq!(fabric.responder_deregister_count(), dereg_before);
+
+        // Verify live serving reads still return byte-exact Engram data using the original rkey!
+        let buf =
+            RegisteredHostBuffer::allocate_and_register(4096, Arc::clone(&initiator)).unwrap();
+        let tid = serving[0]
+            .decode_engine
+            .submit(
+                RemoteArenaOpcode::Read,
+                vec![TransferOp {
+                    local_region: buf.region(),
+                    local_offset: 0,
+                    remote_offset: 0,
+                    rkey: rkey_before,
+                    bytes: 4096,
+                }],
+                None,
+            )
+            .unwrap();
+        assert!(serving[0]
+            .decode_engine
+            .wait(tid, Duration::from_secs(1))
+            .unwrap());
+        assert_eq!(buf.as_slice(), &expected[..]);
+
+        drop(buf);
+        drop(serving);
+        drop(s0);
+        assert_eq!(fabric.live_remote_mr_count(), 0);
+        assert_eq!(fabric.live_responder_qp_sets(), 0);
+    }
+
+    /// Review #1298 N1: if an HCA legally reuses the exact same `rkey` integer after deregistering
+    /// `ENGRAM_FILL` and registering `ENGRAM_SERVING`, `finish_engram_fill_and_attach_serving`
+    /// MUST succeed rather than falsely aborting and destroying the filled Engram arena.
+    #[test]
+    fn engram_fill_complete_allows_hca_rkey_reuse_after_deregister() {
+        let _guard = thp_lifecycle_test_guard();
+        let fabric = MockControlFabric::new();
+        fabric.set_reuse_responder_rkeys(true);
+
+        let s0 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+            0,
+            8500,
+            fabric.responder_driver(0, false),
+            None,
+        )));
+        let peer0 = SparkControlPeer {
+            rank: 0,
+            addr: s0.addr,
+            worker_session_id: 8500,
+        };
+        let initiator = fabric.initiator_driver();
+        let client = RemoteArenaClusterClient::new(Arc::clone(&initiator))
+            .with_timeout(Duration::from_secs(5));
+
+        let fill = client
+            .attach_engram_fill(&[peer0], REMOTE_ARENA_THP_BYTES, EngineConfig::default())
+            .expect("attach_engram_fill must succeed");
+        let fill_rkey = fill[0].fill_rkey;
+        let fill_gen = fill[0].mr_generation;
+        drop(fill);
+
+        let serving = client
+            .finish_engram_fill_and_attach_serving(
+                &[peer0],
+                REMOTE_ARENA_THP_BYTES,
+                &[fill_gen],
+                EngineConfig::default(),
+            )
+            .expect("HCA rkey reuse after MR deregistration must succeed");
+        assert_eq!(
+            serving[0].serving_rkey, fill_rkey,
+            "mock HCA recycled the exact rkey value"
+        );
+        assert!(serving[0].mr_generation > fill_gen);
+        assert_eq!(fabric.responder_deregister_count(), 1);
+        assert_eq!(fabric.live_remote_mr_count(), 1);
+
+        drop(serving);
+        drop(s0);
+        assert_eq!(fabric.live_remote_mr_count(), 0);
+        assert_eq!(fabric.live_responder_qp_sets(), 0);
     }
 }

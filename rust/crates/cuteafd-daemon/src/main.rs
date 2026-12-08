@@ -189,6 +189,40 @@ fn resolve_command_attention_precision(command: &mut Commands) -> Result<()> {
     Ok(())
 }
 
+/// Fail closed at daemon startup if `--host-cache-placement spark` /
+/// `CUTEAFD_HOST_CACHE_PLACEMENT=spark` is passed to any non-V4.1 command (only DeepSeek V4.1
+/// wires a Spark RemoteArena KV tier; all other families support `auto` or `local` only).
+fn validate_command_host_cache_placement(command: &Commands) -> Result<()> {
+    let local_only: Option<(&str, &shared::prefix::PrefixArgs)> = match command {
+        Commands::ServeNative(_) | Commands::V41Golden(_) => None,
+        Commands::ServeDsv4(args) => Some(("deepseek_v4", &args.prefix)),
+        Commands::ServeGlm(args) => Some(("glm5", &args.prefix)),
+        Commands::ServeGlmf(args) => Some(("glm5_flash", &args.prefix)),
+        Commands::ServeMimo(args) => Some(("mimo_v2", &args.prefix)),
+        Commands::ServeQwen4(args) => Some(("qwen4", &args.prefix)),
+        Commands::ServeQwen35(args) => Some(("qwen3_5", &args.prefix)),
+        Commands::ServeKimi(args) => Some(("kimi_k3", &args.prefix)),
+        Commands::ServeStep5(args) => Some(("step5", &args.prefix)),
+        Commands::ServeMinimax(args) => Some(("minimax_m3", &args.prefix)),
+        Commands::ServeMuse(args) => Some(("muse_spark", &args.prefix)),
+        Commands::MuseGolden(args) => Some(("muse_spark", &args.engine.prefix)),
+        Commands::ServeErgo(args) => Some(("ergo", &args.prefix)),
+        Commands::ServeErnie55f(args) => Some(("ernie55_flash", &args.prefix)),
+        Commands::ServeInkling2(args) => Some(("inkling2", &args.prefix)),
+        Commands::Inkling2Golden(args) => Some(("inkling2", &args.prefix)),
+        Commands::ServeInkling2Mini(args) => Some(("inkling2_mini", &args.prefix)),
+        Commands::Inkling2MiniGolden(args) => Some(("inkling2_mini", &args.prefix)),
+        Commands::ServeHy4f(args) => Some(("hy4_flash", &args.prefix)),
+        Commands::ServeHy4(args) => Some(("hy4", &args.prefix)),
+        Commands::ServeLfm3(args) => Some(("lfm3", &args.prefix)),
+        _ => None,
+    };
+    if let Some((family, prefix)) = local_only {
+        prefix.reject_spark_placement(&format!("family {family}"))?;
+    }
+    Ok(())
+}
+
 fn resolve_serve_media(command: &mut Commands, vision: cuteafd_loader::plan::MediaMode,
     audio: cuteafd_loader::plan::MediaMode) -> Result<(cuteafd_loader::plan::MediaMode, cuteafd_loader::plan::MediaMode)> {
     use cuteafd_loader::plan::MediaMode;
@@ -460,6 +494,80 @@ mod media_defaults_tests {
         assert!(err.to_string().contains("--exlr8-manifest k1p5"), "{err:#}");
         Ok(())
     }
+
+    #[test]
+    fn non_v41_commands_fail_closed_on_spark_host_cache_placement() -> anyhow::Result<()> {
+        use clap::Parser;
+        // V4.1 accepts `spark` at startup command validation.
+        let v41 = super::cli::Cli::try_parse_from([
+            "cuteafd",
+            "serve-native",
+            "--snapshot",
+            "/model",
+            "--native-lib",
+            "/native.so",
+            "--host-cache-placement",
+            "spark",
+        ])?
+        .command;
+        super::validate_command_host_cache_placement(&v41)?;
+
+        // Representative non-V4.1 serve commands MUST reject `spark` fail-closed while accepting
+        // `auto` and `local`.
+        for sub in [
+            "serve-dsv4",
+            "serve-glm",
+            "serve-glmf",
+            "serve-mimo",
+            "serve-qwen4",
+            "serve-qwen35",
+            "serve-kimi",
+            "serve-step5",
+            "serve-minimax",
+            "serve-muse",
+            "serve-ergo",
+            "serve-ernie55f",
+            "serve-inkling2",
+            "serve-inkling2-mini",
+            "serve-hy4f",
+            "serve-hy4",
+            "serve-lfm3",
+        ] {
+            let spark_cmd = super::cli::Cli::try_parse_from([
+                "cuteafd",
+                sub,
+                "--snapshot",
+                "/model",
+                "--native-lib",
+                "/native.so",
+                "--host-cache-placement",
+                "spark",
+            ])?
+            .command;
+            let err = super::validate_command_host_cache_placement(&spark_cmd)
+                .expect_err(&format!("{sub} must reject --host-cache-placement spark"));
+            assert!(
+                err.to_string().contains("only supported for DeepSeek V4.1"),
+                "{sub}: {err:#}"
+            );
+
+            for ok_mode in ["auto", "local"] {
+                let ok_cmd = super::cli::Cli::try_parse_from([
+                    "cuteafd",
+                    sub,
+                    "--snapshot",
+                    "/model",
+                    "--native-lib",
+                    "/native.so",
+                    "--host-cache-placement",
+                    ok_mode,
+                ])?
+                .command;
+                super::validate_command_host_cache_placement(&ok_cmd)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn main() -> Result<()> {
@@ -556,6 +664,7 @@ async fn run() -> Result<()> {
     }
     select_command_attention(&mut command, selected_view)?;
     resolve_command_attention_precision(&mut command)?;
+    validate_command_host_cache_placement(&command)?;
     cuteafd_core::spark_reply::set_requested(cuteafd_core::spark_reply::SparkReplyFormats {
         prefill: family_reply.prefill.or(initial_reply.prefill),
         decode: family_reply.decode.or(initial_reply.decode),

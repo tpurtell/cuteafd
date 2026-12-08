@@ -2,7 +2,7 @@
 //! (`cuteafd_engine::prefix` does the work; each family implements `PrefixFamily`).
 use anyhow::Result;
 use cuteafd_engine::prefix::{FamilyLayout, PointPolicy};
-use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
+use cuteafd_ffi::CuteafdDeviceBuffer;
 
 #[path = "prefix/budget.rs"]
 pub(crate) mod budget;
@@ -39,8 +39,9 @@ pub(crate) struct PrefixArgs {
     #[arg(long, default_value_t = HostBudget::DEFAULT)]
     pub host_cache_bytes: HostBudget,
     /// Retained-prefix host tier placement (`auto`, `local`, or `spark`).
-    /// `auto` resolves to `local` until hardware G2-G6 qualification completes;
-    /// `spark` attaches 2 MiB-striped Spark `remote-arena/kv` arenas via GPUDirect RDMA.
+    /// `auto` and `local` are accepted on every family (`auto` stays local until hardware G2-G6
+    /// qualification completes); `spark` attaches 2 MiB-striped Spark `remote-arena/kv` arenas via
+    /// GPUDirect RDMA and is supported for DeepSeek V4.1 only (rejected fail-closed elsewhere).
     #[arg(long, env = "CUTEAFD_HOST_CACHE_PLACEMENT", value_enum, default_value_t = HostCachePlacementArg::Auto)]
     pub host_cache_placement: HostCachePlacementArg,
     /// KV tokens to keep free after host pressure eviction (0 disables batching).
@@ -182,10 +183,22 @@ impl PrefixArgs {
         self.resolve_host_config_with(layout, max_context, concurrency, budget::host_memory)
     }
 
+    /// Fail closed when `--host-cache-placement spark` / `CUTEAFD_HOST_CACHE_PLACEMENT=spark` is
+    /// passed to a family or helper that only wires coordinator-local pinned RAM.
+    pub fn reject_spark_placement(&self, context: &str) -> Result<()> {
+        anyhow::ensure!(
+            self.host_cache_placement != HostCachePlacementArg::Spark,
+            "HOST_CACHE_PLACEMENT=spark (--host-cache-placement spark) is only supported for \
+             DeepSeek V4.1 ({context} supports auto or local only)"
+        );
+        Ok(())
+    }
+
     /// [`Self::resolve_host_config`] over the host inventory `memory` reports (sampled only
     /// for an automatic quota); tests pass a fixed one.
     pub(crate) fn resolve_host_config_with(&self, layout: FamilyLayout, max_context: usize, concurrency: usize,
         memory: impl FnOnce() -> Result<budget::HostMemory>) -> Result<Option<cuteafd_hostcache::config::Config>> {
+        self.reject_spark_placement("local-only retained-prefix host tier")?;
         if self.prefix_cache_entries == 0 || !self.host_cache_bytes.enabled() {
             return Ok(None);
         }
@@ -216,10 +229,25 @@ impl PrefixArgs {
     }
 
     /// The host tier's configuration for a quota of `bytes` another admission already resolved
-    /// (V4.1 sizes it jointly with its other host owners): these flags' limits and the
-    /// layout's chunk and eviction geometry. Validated, not admitted.
+    /// for a local-only family (rejects `--host-cache-placement spark` fail-closed).
     pub fn host_config_for(&self, layout: FamilyLayout, max_context: usize, bytes: u64)
         -> Result<cuteafd_hostcache::config::Config> {
+        self.host_config_for_placement(layout, max_context, bytes, false)
+    }
+
+    /// The host tier's configuration for a quota of `bytes` another admission already resolved
+    /// (V4.1 passes `allow_spark = true` when sizing `HOST_CACHE_PLACEMENT=spark` jointly with its
+    /// other owners): these flags' limits and the layout's chunk and eviction geometry.
+    pub fn host_config_for_placement(
+        &self,
+        layout: FamilyLayout,
+        max_context: usize,
+        bytes: u64,
+        allow_spark: bool,
+    ) -> Result<cuteafd_hostcache::config::Config> {
+        if !allow_spark {
+            self.reject_spark_placement("local-only retained-prefix host tier")?;
+        }
         anyhow::ensure!(bytes > 0,
             "host prefix quota resolves to zero; provide a positive quota or disable it explicitly for device retention");
         let config = cuteafd_hostcache::config::Config {
@@ -237,15 +265,6 @@ impl PrefixArgs {
     /// The host tier's pinned allocation granularity for `layout`.
     pub fn host_chunk_bytes(layout: FamilyLayout) -> u64 {
         layout.host_geometry().chunk_bytes()
-    }
-
-    /// Registered host-tier copy engine for the resolved retained-prefix budget.
-    pub fn host_tier<'a>(&self, library: &'a NativeLibrary, buffers: &[CuteafdDeviceBuffer],
-        layout: FamilyLayout, max_context: usize, concurrency: usize)
-        -> Result<Option<(cuteafd_hostcache::config::Config, HostCopyEngine<'a>)>> {
-        self.host_config(layout, max_context, concurrency)?.map(|config|
-            HostTier::build(self.host_cache_placement.into_mode(), library, buffers, Vec::new(), Vec::new(), None)
-                .map(|engine| (config, engine))).transpose()
     }
 }
 
@@ -540,5 +559,54 @@ mod tests {
             draft_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT, mark_store: Default::default(), page_owners: Default::default(), draft_page_bytes: 0 };
         let config = cli.prefix.host_config(layout, 32768, 1).unwrap().unwrap();
         assert_eq!((config.bytes, config.max_tokens), (1 << 20, 32768));
+    }
+
+    /// Review #1298 I4: `--host-cache-placement spark` MUST fail closed in local-only `PrefixArgs`
+    /// helpers (`resolve_host_config`, `host_config`, `host_config_for`) — even when
+    /// `host_cache_bytes=0` or `prefix_cache_entries=0` — while `host_config_for_placement(..., true)`
+    /// (V4.1) accepts it cleanly.
+    #[test]
+    fn spark_host_cache_placement_fails_closed_for_local_only_helpers() {
+        let layout = FamilyLayout {
+            page_rows: 64,
+            pages: 1024,
+            page_bytes: 65536,
+            mark_bytes: 4096,
+            draft_bytes: 0,
+            rule: cuteafd_core::prefix::ReuseRule::EXACT,
+            mark_store: Default::default(),
+            page_owners: Default::default(),
+            draft_page_bytes: 0,
+        };
+        for argv in [
+            vec!["serve", "--host-cache-placement", "spark", "--host-cache-bytes", "1MiB"],
+            vec!["serve", "--host-cache-placement", "spark", "--host-cache-bytes", "0"],
+            vec!["serve", "--host-cache-placement", "spark", "--prefix-cache-entries", "0"],
+        ] {
+            let cli = Cli::parse_from(argv);
+            let err = cli.prefix.resolve_host_config(layout, 32768, 1).unwrap_err();
+            assert!(err.to_string().contains("only supported for DeepSeek V4.1"), "{err:#}");
+            let err = cli.prefix.host_config(layout, 32768, 1).unwrap_err();
+            assert!(err.to_string().contains("only supported for DeepSeek V4.1"), "{err:#}");
+            let err = cli.prefix.host_config_for(layout, 32768, 1 << 20).unwrap_err();
+            assert!(err.to_string().contains("only supported for DeepSeek V4.1"), "{err:#}");
+            // V4.1 Spark-capable path succeeds!
+            let ok = cli
+                .prefix
+                .host_config_for_placement(layout, 32768, 1 << 20, true)
+                .unwrap();
+            assert_eq!(ok.bytes, 1 << 20);
+        }
+        for mode in ["auto", "local"] {
+            let cli = Cli::parse_from([
+                "serve",
+                "--host-cache-placement",
+                mode,
+                "--host-cache-bytes",
+                "1MiB",
+            ]);
+            assert!(cli.prefix.resolve_host_config(layout, 32768, 1).unwrap().is_some());
+            assert!(cli.prefix.host_config_for(layout, 32768, 1 << 20).is_ok());
+        }
     }
 }

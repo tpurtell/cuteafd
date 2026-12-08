@@ -228,7 +228,12 @@ pub(super) fn prepare_prefix_cache<'a>(
         admitted.host.prefix_bytes
     };
     let host = if prefix.host_cache_bytes.enabled() && entries > 0 && bytes > 0 {
-        let mut config = prefix.host_config_for(layout, args.max_context_tokens as usize, bytes)?;
+        let mut config = prefix.host_config_for_placement(
+            layout,
+            args.max_context_tokens as usize,
+            bytes,
+            true,
+        )?;
         if prefix.host_cache_evict_tokens > 0 { config.eviction_headroom[3] = super::scores::VOCAB as u64 * 4; }
         config.validate()?;
         let geometry = cuteafd_core::prefix::HostCacheGeometry { unit_rows: layout.page_rows as u64,
@@ -270,14 +275,18 @@ pub(super) fn prepare_prefix_cache<'a>(
         } else {
             cuteafd_core::remote_arena::HostCachePlacementMode::Local
         };
-        let engine = crate::shared::prefix::HostTier::build(
-            placement_mode,
-            lib.as_ref(),
-            &source_buffers,
-            owners,
-            Vec::new(),
-            spark_spec,
-        )?;
+        // SAFETY: `source_buffers` are owned by `requests.cache()`, which lives in the serving
+        // worker strictly longer than the returned `PrefixCache` (declared earlier, dropped after).
+        let engine = unsafe {
+            crate::shared::prefix::HostTier::build(
+                placement_mode,
+                lib.as_ref(),
+                &source_buffers,
+                owners,
+                Vec::new(),
+                spark_spec,
+            )?
+        };
         tracing::info!(
             target: "cuteafd::host_cache",
             config = ?config,

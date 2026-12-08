@@ -335,10 +335,91 @@ mod selection_tests {
     }
 }
 
+/// Upper bound on concurrent per-connection handshake/classification threads spawned by a worker
+/// accept loop so silent TCP peers never stall `accept()` and a connection flood cannot exhaust
+/// OS threads.
+const MAX_CONCURRENT_WORKER_ACCEPT_HANDLERS: usize = 64;
+
+struct AcceptHandlerPermit(Arc<std::sync::atomic::AtomicUsize>);
+
+impl AcceptHandlerPermit {
+    fn try_acquire(counter: &Arc<std::sync::atomic::AtomicUsize>) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_CONCURRENT_WORKER_ACCEPT_HANDLERS {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(Arc::clone(counter))),
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+impl Drop for AcceptHandlerPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Spawns a bounded per-connection classifier thread so `peek_is_remote_arena_control` (which may
+/// wait up to 5 s on a silent TCP peer) NEVER blocks the worker's single accept thread.
+/// Logs and drops the stream if the concurrency cap is reached or thread spawn fails (never
+/// crashes the worker accept loop).
+fn spawn_classified_connection<D, F>(
+    stream: std::net::TcpStream,
+    rank: usize,
+    active_handlers: &Arc<std::sync::atomic::AtomicUsize>,
+    remote_arenas: Arc<cuteafd_transport::remote_arena::SparkRemoteArenaHost<D>>,
+    on_legacy: F,
+) where
+    D: cuteafd_transport::remote_arena::RemoteArenaResponderDriver + 'static,
+    F: FnOnce(std::net::TcpStream) + Send + 'static,
+{
+    let Some(permit) = AcceptHandlerPermit::try_acquire(active_handlers) else {
+        tracing::warn!(
+            rank,
+            limit = MAX_CONCURRENT_WORKER_ACCEPT_HANDLERS,
+            "worker connection classifier cap reached; dropping incoming connection"
+        );
+        return;
+    };
+    if let Err(error) = thread::Builder::new()
+        .name(format!("worker-ctl-r{rank}"))
+        .spawn(move || {
+            let _permit = permit;
+            let _ = stream.set_nonblocking(false);
+            match cuteafd_transport::remote_arena::peek_is_remote_arena_control(&stream) {
+                Ok(true) => {
+                    if let Err(error) = remote_arenas.serve_stream(stream) {
+                        tracing::warn!(rank, %error, "RemoteArena control stream failed");
+                    }
+                }
+                Ok(false) => on_legacy(stream),
+                Err(error) => {
+                    tracing::debug!(
+                        rank,
+                        %error,
+                        "dropping connection after RemoteArena control peek failed"
+                    );
+                }
+            }
+        })
+    {
+        tracing::warn!(rank, %error, "failed to spawn worker connection handler");
+    }
+}
+
 fn run_empty_selection(
     listener: TcpListener,
     rank: usize,
-    installed: &cuteafd_transport::worker_selection::InstalledModelAdmission,
+    installed: Arc<cuteafd_transport::worker_selection::InstalledModelAdmission>,
     remote_arenas: Arc<
         cuteafd_transport::remote_arena::SparkRemoteArenaHost<
             cuteafd_transport::remote_arena::NativeRemoteArenaResponderDriver,
@@ -346,36 +427,52 @@ fn run_empty_selection(
     >,
 ) -> Result<()> {
     listener.set_nonblocking(false)?;
+    let active_handlers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for accepted in listener.incoming() {
-        let mut stream = accepted?;
-        if cuteafd_transport::remote_arena::peek_is_remote_arena_control(&stream).unwrap_or(false) {
-            let arenas = Arc::clone(&remote_arenas);
-            thread::Builder::new()
-                .name(format!("remote-arena-ctl-r{rank}"))
-                .spawn(move || {
-                    if let Err(error) = arenas.serve_stream(stream) {
-                        tracing::warn!(rank, %error, "empty worker RemoteArena control stream failed");
+        let stream = match accepted {
+            Ok(stream) => stream,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let installed = Arc::clone(&installed);
+        spawn_classified_connection(
+            stream,
+            rank,
+            &active_handlers,
+            Arc::clone(&remote_arenas),
+            move |mut stream| {
+                let result = (|| -> Result<()> {
+                    let repeated =
+                        cuteafd_transport::worker_selection::receive_worker_selection_with_preweight(
+                            &stream,
+                            rank,
+                            0,
+                            installed.session_id(),
+                            Duration::from_secs(30),
+                            None::<
+                                fn() -> Result<
+                                    cuteafd_transport::worker_selection::PreweightMemorySample,
+                                >,
+                            >,
+                        )?;
+                    ensure!(
+                        &repeated == installed.selection(),
+                        "empty worker selection is immutable until restart"
+                    );
+                    installed.acknowledge(&mut stream)
+                })();
+                if let Err(error) = result {
+                    if error.is::<cuteafd_transport::traffic::TrafficProbeOnly>() {
+                        return;
                     }
-                })?;
-            continue;
-        }
-        let result = (|| -> Result<()> {
-            let repeated = cuteafd_transport::worker_selection::receive_worker_selection_with_preweight(
-                &stream,
-                rank,
-                0,
-                installed.session_id(),
-                Duration::from_secs(30),
-                None::<fn() -> Result<cuteafd_transport::worker_selection::PreweightMemorySample>>,
-            )?;
-            ensure!(&repeated == installed.selection(), "empty worker selection is immutable until restart");
-            installed.acknowledge(&mut stream)
-        })();
-        if let Err(error) = result {
-            if error.is::<cuteafd_transport::traffic::TrafficProbeOnly>() { continue; }
-            let _ = cuteafd_transport::worker_selection::reject_worker_selection(&mut stream, &error);
-            tracing::warn!(%error, "empty worker rejects expert traffic or changed selection");
-        }
+                    let _ = cuteafd_transport::worker_selection::reject_worker_selection(
+                        &mut stream,
+                        &error,
+                    );
+                    tracing::warn!(%error, "empty worker rejects expert traffic or changed selection");
+                }
+            },
+        );
     }
     Ok(())
 }
@@ -774,7 +871,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                     prepop_engram,
                 ),
             );
-            return run_empty_selection(listener, config.rank, &installed, remote_arenas);
+            return run_empty_selection(listener, config.rank, Arc::new(installed), remote_arenas);
         }
         (listener, stream, selection)
     };
@@ -1014,7 +1111,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     );
     let _retained_remote_arenas = Arc::clone(&remote_arenas);
     listener.set_nonblocking(true)?;
-    let (admit, incoming) = mpsc::sync_channel(2);
+    let (admit, incoming) = mpsc::sync_channel(16);
     let stop = Arc::new(AtomicBool::new(false));
     let _guard = Admission { stop: stop.clone() };
     let max_frame_bytes = config.max_frame_bytes;
@@ -1029,62 +1126,61 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     let expert_grouping = executions[owners.decode.len()].installed_grouping(loaded, worker_rank)?;
     ensure!(expert_grouping.is_some() == cuteafd_core::expert_geometry().publishes_installed_grouping(),
         "worker execution's installed grouping report differs from its family's handshake contract");
+    let worker_selection = Arc::new(worker_selection);
+    let expert_grouping = Arc::new(expert_grouping);
+    let active_handlers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     thread::Builder::new()
         .name("v41-roce-bootstrap".into())
         .spawn(move || {
             while !stop.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        if cuteafd_transport::remote_arena::peek_is_remote_arena_control(&stream)
-                            .unwrap_or(false)
-                        {
-                            let arenas = Arc::clone(&remote_arenas);
-                            if let Err(error) = thread::Builder::new()
-                                .name(format!("remote-arena-ctl-r{worker_rank}"))
-                                .spawn(move || {
-                                    if let Err(error) = arenas.serve_stream(stream) {
-                                        tracing::warn!(
-                                            rank = worker_rank,
-                                            %error,
-                                            "RemoteArena control stream failed"
-                                        );
-                                    }
-                                })
-                            {
-                                tracing::warn!(
-                                    rank = worker_rank,
-                                    %error,
-                                    "failed to spawn RemoteArena control handler"
-                                );
-                            }
-                            continue;
-                        }
-                        let admitted = LocalVerbsExpertConnection::accept_with_grouping(
+                        let ring_budget = Arc::clone(&ring_budget);
+                        let worker_selection = Arc::clone(&worker_selection);
+                        let expert_grouping = Arc::clone(&expert_grouping);
+                        let admit = admit.clone();
+                        spawn_classified_connection(
                             stream,
-                            max_frame_bytes,
-                            protocol_v2_timing,
-                            Arc::clone(&ring_budget),
-                            Some(&worker_selection),
-                            expert_grouping.as_ref(),
-                        );
-                        match admitted {
-                            Ok(connection) => {
-                                if admit.try_send(connection).is_err() {
-                                    tracing::warn!("native RoCE admission queue full or stopped");
+                            worker_rank,
+                            &active_handlers,
+                            Arc::clone(&remote_arenas),
+                            move |stream| {
+                                let admitted = LocalVerbsExpertConnection::accept_with_grouping(
+                                    stream,
+                                    max_frame_bytes,
+                                    protocol_v2_timing,
+                                    ring_budget,
+                                    Some(worker_selection.as_ref()),
+                                    expert_grouping.as_ref().as_ref(),
+                                );
+                                match admitted {
+                                    Ok(connection) => {
+                                        if admit.try_send(connection).is_err() {
+                                            tracing::warn!(
+                                                "native RoCE admission queue full or stopped"
+                                            );
+                                        }
+                                    }
+                                    // A coordinator placing its flows on a bonded port
+                                    // probes, then connects its sessions separately.
+                                    Err(error)
+                                        if error.is::<cuteafd_transport::worker_selection::WorkerSelectionOnly>() =>
+                                    {
+                                        tracing::debug!("acknowledged unchanged worker selection")
+                                    }
+                                    Err(error)
+                                        if error.is::<cuteafd_transport::traffic::TrafficProbeOnly>() => {}
+                                    Err(error)
+                                        if error.is::<cuteafd_transport::FlowProbesOnly>() =>
+                                    {
+                                        tracing::debug!("served RDMA flow probes")
+                                    }
+                                    Err(error) => {
+                                        tracing::warn!(%error, "native RoCE bootstrap failed")
+                                    }
                                 }
-                            }
-                            // A coordinator placing its flows on a bonded port
-                            // probes, then connects its sessions separately.
-                            Err(error) if error.is::<cuteafd_transport::worker_selection::WorkerSelectionOnly>() => {
-                                tracing::debug!("acknowledged unchanged worker selection")
-                            }
-                            Err(error) if error.is::<cuteafd_transport::traffic::TrafficProbeOnly>() => {}
-                            Err(error) if error.is::<cuteafd_transport::FlowProbesOnly>() => {
-                                tracing::debug!("served RDMA flow probes")
-                            }
-                            Err(error) => tracing::warn!(%error, "native RoCE bootstrap failed"),
-                        }
+                            },
+                        );
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(2))
@@ -1912,6 +2008,108 @@ mod owner_tests {
     fn the_owner_loop_parks_after_the_shared_idle_time() {
         let source = include_str!("local.rs");
         assert!(source.contains("let idle_spin = cuteafd_transport::wait_policy::wait_policy().idle_park;"));
+    }
+
+    /// Review #1298 I6: a silent TCP peer connected to the worker listener MUST NEVER block
+    /// subsequent `accept()` calls, `b"RACT"` control streams, legacy JSON handshakes, or stop
+    /// responsiveness for the 5 s peek timeout.
+    #[test]
+    fn silent_tcp_peer_never_stalls_subsequent_accept_or_ract_classification() -> Result<()> {
+        use cuteafd_core::remote_arena::RemoteArenaOwner;
+        use cuteafd_transport::remote_arena::control::test_fabric::MockControlFabric;
+        use cuteafd_transport::remote_arena::{
+            RemoteArenaClusterClient, SparkControlPeer, SparkRemoteArenaHost,
+        };
+        use std::io::{Read, Write};
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let addr = listener.local_addr()?;
+
+        let fabric = MockControlFabric::new();
+        let arenas = Arc::new(SparkRemoteArenaHost::new(
+            0,
+            9001,
+            fabric.responder_driver(0, false),
+            None,
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let active_handlers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (legacy_tx, legacy_rx) = mpsc::channel::<String>();
+
+        let stop_bg = Arc::clone(&stop);
+        let arenas_bg = Arc::clone(&arenas);
+        let active_bg = Arc::clone(&active_handlers);
+        let accept_join = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let tx = legacy_tx.clone();
+                        spawn_classified_connection(
+                            stream,
+                            0,
+                            &active_bg,
+                            Arc::clone(&arenas_bg),
+                            move |mut stream| {
+                                let mut buf = String::new();
+                                let _ = stream.read_to_string(&mut buf);
+                                let _ = tx.send(buf);
+                            },
+                        );
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // Client 1 connects and stays completely silent!
+        let _silent = std::net::TcpStream::connect(addr)?;
+        thread::sleep(Duration::from_millis(20));
+
+        // Client 2 immediately sends a `b"RACT"` control RPC while Client 1 is still silent.
+        let started = Instant::now();
+        let client = RemoteArenaClusterClient::new(fabric.initiator_driver())
+            .with_timeout(Duration::from_secs(2));
+        let peer0 = SparkControlPeer {
+            rank: 0,
+            addr,
+            worker_session_id: 9001,
+        };
+        client.release_owner(&[peer0], RemoteArenaOwner::Kv, "non-blocking peek test")?;
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "silent TCP client stalled RACT accept by {:?}",
+            started.elapsed()
+        );
+
+        // Client 3 immediately sends a legacy JSON message while Client 1 is still silent.
+        let legacy_started = Instant::now();
+        {
+            let mut legacy = std::net::TcpStream::connect(addr)?;
+            legacy.write_all(b"{\"kind\":\"probe\"}\n")?;
+        }
+        let received = legacy_rx.recv_timeout(Duration::from_secs(1))?;
+        assert_eq!(received, "{\"kind\":\"probe\"}\n");
+        assert!(
+            legacy_started.elapsed() < Duration::from_secs(1),
+            "silent TCP client stalled legacy accept by {:?}",
+            legacy_started.elapsed()
+        );
+
+        // Stop must exit immediately even while `_silent` is still open!
+        let stop_started = Instant::now();
+        stop.store(true, Ordering::Release);
+        accept_join.join().unwrap();
+        assert!(
+            stop_started.elapsed() < Duration::from_secs(1),
+            "silent TCP client stalled accept-loop shutdown by {:?}",
+            stop_started.elapsed()
+        );
+        drop(_silent);
+        Ok(())
     }
 }
 

@@ -292,22 +292,26 @@ impl<R: ArenaRegistrar> StagedRemoteArena<R> {
     /// Phase 1 over an already-populated strict 2 MiB THP arena (e.g. SparkNest host-pushed
     /// `PublishedRemoteEngramArena`), registering directly with `access` (`ENGRAM_SERVING`,
     /// `REMOTE_READ`-only, `iova_zero = true`) without allocating or registering a fill MR.
+    ///
+    /// On any validation or registration error, returns the untouched `ThpHostArena` alongside the
+    /// refusal so the caller can restore `prepopulated_engram` for a clean retry.
     pub fn from_prepopulated_thp(
         owner: RemoteArenaOwner,
         mut arena: ThpHostArena,
         access: RemoteArenaAccess,
         registrar: Arc<R>,
-    ) -> Result<Self, RemoteArenaRefusal> {
+    ) -> Result<Self, (RemoteArenaRefusal, ThpHostArena)> {
         let bytes = arena.len();
         if bytes == 0 || bytes % REMOTE_ARENA_THP_BYTES != 0 {
-            drop(arena);
-            return Err(RemoteArenaRefusal::InvalidSize { bytes });
+            return Err((RemoteArenaRefusal::InvalidSize { bytes }, arena));
         }
         if arena.is_mr_registered() {
-            drop(arena);
-            return Err(RemoteArenaRefusal::RegistrationFailed {
-                detail: "prepopulated THP arena is already MR-registered".into(),
-            });
+            return Err((
+                RemoteArenaRefusal::RegistrationFailed {
+                    detail: "prepopulated THP arena is already MR-registered".into(),
+                },
+                arena,
+            ));
         }
         let registration_bytes = arena.admission().registration_estimate_bytes;
         // SAFETY: `arena` owns `[ptr, ptr+bytes)` and stays alive until `deregister` succeeds.
@@ -316,10 +320,12 @@ impl<R: ArenaRegistrar> StagedRemoteArena<R> {
         }) {
             Ok(mr) => mr,
             Err(err) => {
-                drop(arena);
-                return Err(RemoteArenaRefusal::RegistrationFailed {
-                    detail: err.to_string(),
-                });
+                return Err((
+                    RemoteArenaRefusal::RegistrationFailed {
+                        detail: err.to_string(),
+                    },
+                    arena,
+                ));
             }
         };
         let registration_ledger_ptr =
@@ -405,6 +411,38 @@ impl<R: ArenaRegistrar> StagedRemoteArena<R> {
     /// and retires its `memory_ledger` entry. Refuses to `munmap` if deregistration fails.
     pub fn abort(mut self) -> Result<(), RemoteArenaError> {
         self.teardown_inner()
+    }
+
+    /// Phase 2 abort preserving a pre-populated [`ThpHostArena`] (e.g. SparkNest host-pushed
+    /// `PublishedRemoteEngramArena`): deregisters the MR atomically under `THP_ADMISSION_LOCK`
+    /// (restoring `mr_registered = false` and `UNREGISTERED_THP_BYTES`), retires the
+    /// `remote-arena/registration` ledger entry, and returns the live `ThpHostArena` untouched
+    /// without unmapping it. Refuses to return or unmap if deregistration fails.
+    pub fn abort_returning_arena(mut self) -> Result<Option<ThpHostArena>, RemoteArenaError> {
+        if let Some(mr) = self.mr {
+            let dereg = if let Some(arena) = self.arena.as_mut() {
+                arena.transition_mr_registration(false, |_ptr, _len| {
+                    self.registrar.deregister(mr.region)
+                })
+            } else {
+                self.registrar.deregister(mr.region)
+            };
+            if let Err(err) = dereg {
+                tracing::error!(
+                    %err,
+                    owner = self.owner.owner_name(),
+                    "failed to deregister MR in StagedRemoteArena::abort_returning_arena; retaining backing for DMA safety"
+                );
+                if let Some(arena) = self.arena.take() {
+                    std::mem::forget(arena);
+                }
+                self.mr = None;
+                return Err(err);
+            }
+            self.mr = None;
+            release_registration_ledger(&mut self.registration_ledger_ptr);
+        }
+        Ok(self.arena.take())
     }
 
     fn teardown_inner(&mut self) -> Result<(), RemoteArenaError> {
@@ -549,6 +587,36 @@ impl<R: ArenaRegistrar> CommittedRemoteArena<R> {
     /// Cleanly deregisters the MR and `munmap`s the 2 MiB THP backing (retiring `memory_ledger`).
     pub fn release(mut self) -> Result<(), RemoteArenaError> {
         self.teardown_inner()
+    }
+
+    /// Cleanly deregisters the MR and retires `remote-arena/registration` accounting WITHOUT
+    /// unmapping the underlying [`ThpHostArena`], returning it with `mr_registered = false` so a
+    /// pre-populated SparkNest-pushed arena can be restored and retried.
+    pub fn release_returning_arena(mut self) -> Result<Option<ThpHostArena>, RemoteArenaError> {
+        if let Some(mr) = self.mr {
+            let dereg = if let Some(arena) = self.arena.as_mut() {
+                arena.transition_mr_registration(false, |_ptr, _len| {
+                    self.registrar.deregister(mr.region)
+                })
+            } else {
+                self.registrar.deregister(mr.region)
+            };
+            if let Err(err) = dereg {
+                tracing::error!(
+                    %err,
+                    owner = self.owner.owner_name(),
+                    "failed to deregister MR in CommittedRemoteArena::release_returning_arena; retaining backing for DMA safety"
+                );
+                if let Some(arena) = self.arena.take() {
+                    std::mem::forget(arena);
+                }
+                self.mr = None;
+                return Err(err);
+            }
+            self.mr = None;
+            release_registration_ledger(&mut self.registration_ledger_ptr);
+        }
+        Ok(self.arena.take())
     }
 
     fn teardown_inner(&mut self) -> Result<(), RemoteArenaError> {

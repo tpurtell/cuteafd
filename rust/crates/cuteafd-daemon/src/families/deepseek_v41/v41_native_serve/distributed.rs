@@ -555,37 +555,20 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     cuteafd_bench::context::set_resolved("max-context-tokens", &args.max_context_tokens.to_string());
     cuteafd_bench::context::set_resolved("kv-pool-size", &pool.global_bytes.to_string());
     cuteafd_bench::context::ResolvedSettings::placement(&pool.placement).publish();
-    // Allocation consumes exactly the final measured plan's pages.
+    let dmabuf_kv = pool.spark_host_cache_active();
+    let cache_bytes: [usize; 2] = pool
+        .kv_device_budgets()?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("dual cache budgets"))?;
+    // Allocation consumes exactly the final measured plan's pages (plus admitted dma-buf pad).
     for gpu in 0..2 {
-        let (free,_) = devices[gpu].run(|| lib.cuda_memory_info())?;
-        ensure!(pool.cache_bytes[gpu] <= free,"TP2 setup exceeded shared cache admission on GPU {gpu}");
+        let (free, _) = devices[gpu].run(|| lib.cuda_memory_info())?;
+        ensure!(cache_bytes[gpu] <= free, "TP2 setup exceeded shared cache admission on GPU {gpu}");
     }
     tracing::info!(tp2_attention=args.tp2_attention,source_pages=?pool.pages,global_bytes=pool.global_bytes,
-        cache_bytes=?pool.cache_bytes,reservation_bytes=?pool.reservation_bytes,snapshot_slots,snapshot_bytes,
+        cache_bytes=?pool.cache_bytes,dmabuf_kv_pad_bytes=?pool.dmabuf_kv_pad_bytes,
+        reservation_bytes=?pool.reservation_bytes,snapshot_slots,snapshot_bytes,
         rtx_expert_layers=expert_layers,"dual RTX cache reservation after fixed allocations");
-    let dmabuf_kv = pool.spark_host_cache_active();
-    let cache_bytes: [usize; 2] = if dmabuf_kv {
-        if args.tp2_attention {
-            crate::families::deepseek_v41::v41_backbone_cache::BackboneCache::replicated_device_bytes_for(
-                map,
-                args.concurrency as usize,
-                pool.pages,
-                true,
-            )?
-        } else {
-            crate::families::deepseek_v41::v41_backbone_cache::BackboneCache::distributed_device_bytes_for(
-                map,
-                args.concurrency as usize,
-                pool.pages,
-                true,
-            )?
-        }
-    } else {
-        pool.cache_bytes
-            .clone()
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("dual cache budgets"))?
-    };
     let pipeline = super::engram_pipeline(&lib, &catalog, &args, &pool, spark_engram_session)?;
     let mut requests = if args.tp2_attention {
         Requests::new_replicated_with_dmabuf(

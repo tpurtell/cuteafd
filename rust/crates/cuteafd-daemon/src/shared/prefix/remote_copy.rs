@@ -176,10 +176,169 @@ pub(crate) struct RemoteArenaCopyEngine<'a, B: RemoteArenaBackend = NativeRemote
     context_guard: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
+/// Pre-validated and GPUDirect dma-buf MR-registered coordinator device buffers ready to attach to
+/// committed Spark `remote-arena/kv` ranks.
+///
+/// Automatically deregisters every registered device MR on drop if not consumed by
+/// [`RemoteArenaCopyEngine::from_preregistered_native`], so validating `Regions` and registering
+/// device MRs BEFORE `attach_kv` never leaks MRs or Spark arenas on error.
+pub(crate) struct PreRegisteredNativeDeviceRegions<'a> {
+    device_regions: Vec<RegisteredDeviceRegion>,
+    owners: Vec<Rc<Allocation<'a>>>,
+    retained: Vec<Rc<dyn SnapshotOwner + 'a>>,
+    mr_cleanup: Option<NativeDeviceMrCleanup<'a>>,
+    // Dropped strictly AFTER `mr_cleanup` deregisters MRs in `Drop::drop`.
+    ctx: Arc<NativeArenaContext>,
+}
+
+impl Drop for PreRegisteredNativeDeviceRegions<'_> {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.mr_cleanup.take() {
+            for region in cleanup.region_ids {
+                // SAFETY: `self.ctx` outlives `mr_cleanup`, and no QP has been attached yet.
+                if let Err(err) =
+                    unsafe { cleanup.library.remote_arena_deregister(cleanup.ctx, region) }
+                {
+                    tracing::error!(
+                        region,
+                        %err,
+                        "deregistering pre-registered RemoteArena device MR on drop"
+                    );
+                }
+            }
+        }
+    }
+}
+
 impl<'a> RemoteArenaCopyEngine<'a, NativeRemoteArenaBackend> {
-    /// Safe production constructor pinning `ctx: Arc<NativeArenaContext>` for the engine's lifetime
+    /// Pre-validates `Regions` + 4 KiB dma-buf alignment and registers every snapshot buffer
+    /// (plus `owners` and `retained`) on `ctx` via GPUDirect dma-buf BEFORE committing any Spark
+    /// `remote-arena/kv` arena.
+    ///
+    /// # Safety
+    /// Every raw buffer in `buffers` must remain valid and allocated on its GPU for the entire
+    /// lifetime of the returned [`PreRegisteredNativeDeviceRegions`] and any
+    /// [`RemoteArenaCopyEngine`] constructed from it (including past any unproven `#408` drain).
+    /// `ctx`, `owners`, and `retained` are kept alive internally.
+    pub(crate) unsafe fn register_native_device_regions(
+        library: &'a NativeLibrary,
+        ctx: Arc<NativeArenaContext>,
+        buffers: &[CuteafdDeviceBuffer],
+        owners: Vec<Rc<Allocation<'a>>>,
+        retained: Vec<Rc<dyn SnapshotOwner + 'a>>,
+        use_ro1_write_source: bool,
+    ) -> Result<PreRegisteredNativeDeviceRegions<'a>> {
+        let raw_ctx = ctx.raw();
+        ensure!(!raw_ctx.is_null(), "RemoteArena native context is null");
+        ensure!(
+            owners
+                .iter()
+                .all(|owner| std::ptr::eq(owner.device.library, library)),
+            "snapshot allocations belong to a different native library"
+        );
+        let retained_buffers = retained
+            .iter()
+            .map(|owner| owner.snapshot_buffers())
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten();
+        let all: Vec<CuteafdDeviceBuffer> = buffers
+            .iter()
+            .copied()
+            .chain(owners.iter().map(|owner| owner.buffer))
+            .chain(retained_buffers)
+            .collect();
+        ensure!(!all.is_empty(), "RemoteArena snapshot registration is empty");
+        // Validate Regions & strict 4 KiB dma-buf alignment BEFORE registering any MR.
+        let _ = Regions::new(&all)?;
+        for &buf in &all {
+            validate_dmabuf_export_buffer(buf)?;
+        }
+
+        let mut registered_ids =
+            Vec::with_capacity(all.len() * (1 + usize::from(use_ro1_write_source)));
+        let mut device_regions = Vec::with_capacity(all.len());
+
+        let reg_result = (|| -> Result<()> {
+            for &buf in &all {
+                let device = Device {
+                    library,
+                    id: buf.device_id,
+                };
+                let (read_region, _lkey) = device.run(|| {
+                    // SAFETY: `raw_ctx` is live, `buf` is dma-buf aligned and retained by caller/owners.
+                    unsafe {
+                        library.remote_arena_register_device(raw_ctx, buf.ptr, buf.bytes, false)
+                    }
+                })?;
+                registered_ids.push(read_region);
+                let write_region = if use_ro1_write_source {
+                    let (ro1_region, _lkey) = device.run(|| {
+                        // SAFETY: `raw_ctx` is live; RO=1 MR is strictly used as RDMA_WRITE source.
+                        unsafe {
+                            library.remote_arena_register_device(raw_ctx, buf.ptr, buf.bytes, true)
+                        }
+                    })?;
+                    registered_ids.push(ro1_region);
+                    ro1_region
+                } else {
+                    read_region
+                };
+                device_regions.push(RegisteredDeviceRegion {
+                    buffer: buf,
+                    read_landing_region: read_region,
+                    write_source_region: write_region,
+                });
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = reg_result {
+            for region in registered_ids {
+                // SAFETY: rolling back MRs registered above; no QP has referenced them yet.
+                let _ = unsafe { library.remote_arena_deregister(raw_ctx, region) };
+            }
+            return Err(err);
+        }
+
+        Ok(PreRegisteredNativeDeviceRegions {
+            device_regions,
+            owners,
+            retained,
+            mr_cleanup: Some(NativeDeviceMrCleanup {
+                library,
+                ctx: raw_ctx,
+                region_ids: registered_ids,
+            }),
+            ctx,
+        })
+    }
+
+    /// Consumes pre-registered coordinator device regions and attaches them to committed per-rank
+    /// Spark `remote-arena/kv` endpoints. On error, `prereg` drops and deregisters every device MR.
+    pub(crate) fn from_preregistered_native(
+        mut prereg: PreRegisteredNativeDeviceRegions<'a>,
+        ranks: Vec<RemoteRankEndpoint<NativeRemoteArenaBackend>>,
+    ) -> Result<Self> {
+        let device_regions = std::mem::take(&mut prereg.device_regions);
+        let owners = std::mem::take(&mut prereg.owners);
+        let retained = std::mem::take(&mut prereg.retained);
+        let mut engine = Self::from_registered(device_regions, owners, retained, ranks)?;
+        engine.mr_cleanup = prereg.mr_cleanup.take();
+        let ctx_guard = Arc::clone(&prereg.ctx);
+        engine.context_guard = Some(ctx_guard);
+        Ok(engine)
+    }
+
+    /// Production constructor pinning `ctx: Arc<NativeArenaContext>` for the engine's lifetime
     /// and enforcing `#460`-locked `RO=0` (`REMOTE_ARENA_USE_RO1_WRITE_SOURCE == false`) device MRs.
-    pub(crate) fn register_native_with_context(
+    ///
+    /// # Safety
+    /// Every raw buffer in `buffers` must remain valid and allocated on its GPU for the entire
+    /// lifetime of the returned engine (including past any unproven `#408` drain); `ctx`, `owners`,
+    /// and `retained` are kept alive internally by the engine.
+    #[allow(dead_code)]
+    pub(crate) unsafe fn register_native_with_context(
         library: &'a NativeLibrary,
         ctx: Arc<NativeArenaContext>,
         buffers: &[CuteafdDeviceBuffer],
@@ -187,23 +346,20 @@ impl<'a> RemoteArenaCopyEngine<'a, NativeRemoteArenaBackend> {
         retained: Vec<Rc<dyn SnapshotOwner + 'a>>,
         ranks: Vec<RemoteRankEndpoint<NativeRemoteArenaBackend>>,
     ) -> Result<Self> {
-        let raw_ctx = ctx.raw();
-        // SAFETY: `ctx` is stored inside `engine.context_guard` and dropped strictly after QP set
-        // destruction and device MR deregistration; callers guarantee raw `buffers` outlive engine.
-        let mut engine = unsafe {
-            Self::register_native(
+        // SAFETY: caller upholds raw `buffers` lifetime precondition; `ctx` is retained in engine.
+        let prereg = unsafe {
+            Self::register_native_device_regions(
                 library,
-                raw_ctx,
+                ctx,
                 buffers,
                 owners,
                 retained,
-                ranks,
                 REMOTE_ARENA_USE_RO1_WRITE_SOURCE,
             )?
         };
-        engine.context_guard = Some(ctx);
-        Ok(engine)
+        Self::from_preregistered_native(prereg, ranks)
     }
+
     /// Registers every snapshot buffer (plus `owners` and `retained`) on `ctx` via GPUDirect
     /// dma-buf (`cuteafd_remote_arena_register_device`), failing closed if ANY buffer violates
     /// host-page alignment (RFC #425 R2 B2). Optionally registers a second RO=1 read-source MR
@@ -213,6 +369,7 @@ impl<'a> RemoteArenaCopyEngine<'a, NativeRemoteArenaBackend> {
     /// `ctx` must be a live RemoteArena context returned by `NativeLibrary::remote_arena_open`
     /// that outlives the returned engine, and every raw buffer in `buffers` must outlive the
     /// returned engine (while `owners` and `retained` are kept alive internally).
+    #[allow(dead_code)]
     pub(crate) unsafe fn register_native(
         library: &'a NativeLibrary,
         ctx: *mut c_void,

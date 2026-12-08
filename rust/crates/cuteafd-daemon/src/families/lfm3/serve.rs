@@ -81,7 +81,7 @@ pub(crate) struct Args {
     #[arg(long)]
     model_id: Option<String>,
     #[command(flatten)]
-    prefix: PrefixArgs,
+    pub(crate) prefix: PrefixArgs,
     #[command(flatten)]
     draft_length: DraftLength,
     #[command(flatten)]

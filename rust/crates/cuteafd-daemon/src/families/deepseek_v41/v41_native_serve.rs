@@ -790,15 +790,7 @@ fn worker(
         None => engram_pipeline(&lib, &catalog, &args, &pool, spark_engram_session.take())?,
     };
     let dmabuf_kv = pool.spark_host_cache_active();
-    let kv_budget = if dmabuf_kv {
-        crate::families::deepseek_v41::v41_backbone_cache::BackboneCache::device_bytes_for(
-            args.concurrency as usize,
-            pool.pages,
-            true,
-        )?
-    } else {
-        pool.cache_bytes[0]
-    };
+    let kv_budget = pool.kv_device_budgets()?[0];
     let mut requests = Requests::new_with_dmabuf(
         &lib,
         pipeline,

@@ -17,7 +17,9 @@ use crate::shared::memory::push_engram::{
 };
 use crate::shared::placement::CompletedEngramAdmission;
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::remote_arena::{EngramColumnMap, ENGRAM_SPOT_CHECK_ROWS_PER_COLUMN};
+use cuteafd_core::remote_arena::{
+    EngramColumnMap, RemoteArenaOwner, ENGRAM_SPOT_CHECK_ROWS_PER_COLUMN,
+};
 use cuteafd_core::ENGRAM_LAYERS;
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader::{
@@ -47,27 +49,54 @@ const ENGRAM_RUNTIME_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const LANDING_PROBE_BYTES: usize = 4 << 20;
 const LANDING_PROBE_ITERS: u32 = 4;
 
-/// Resolves the coordinator's active RoCEv2 RDMA selection reaching `peers`, failing closed if no
-/// active RoCEv2 Ethernet port exists on this host.
-pub(crate) fn resolve_coordinator_rdma_selection(peers: &[SocketAddr]) -> Result<RdmaSelection> {
+/// Resolves the coordinator's active RoCEv2 RDMA selection reaching EVERY peer in `peers`,
+/// failing closed if any peer's kernel route lacks a matching active RoCEv2 port/GID or if peers
+/// route through different `(device, port, gid_index)` endpoints.
+fn resolve_coordinator_rdma_selection_with<F>(
+    peers: &[SocketAddr],
+    mut resolve_peer: F,
+) -> Result<RdmaSelection>
+where
+    F: FnMut(SocketAddr) -> Result<RdmaSelection>,
+{
     ensure!(!peers.is_empty(), "RemoteArena requires at least one Spark peer");
+    let first_peer = peers[0];
+    let expected = resolve_peer(first_peer).with_context(|| {
+        format!(
+            "resolving coordinator RoCEv2 RDMA route for Spark rank 0 ({first_peer}); \
+             refusing fallback to an unrelated RDMA port"
+        )
+    })?;
+    for (rank, &peer) in peers.iter().enumerate().skip(1) {
+        let sel = resolve_peer(peer).with_context(|| {
+            format!(
+                "resolving coordinator RoCEv2 RDMA route for Spark rank {rank} ({peer}); \
+                 refusing fallback to an unrelated RDMA port"
+            )
+        })?;
+        ensure!(
+            sel == expected,
+            "Spark rank {rank} ({peer}) routes via RDMA ({}, port {}, gid {}) which differs from \
+             rank 0 ({first_peer}) route ({}, port {}, gid {}); RemoteArena requires every Spark \
+             peer to share one coordinator RDMA endpoint",
+            sel.device,
+            sel.port,
+            sel.gid_index,
+            expected.device,
+            expected.port,
+            expected.gid_index,
+        );
+    }
+    Ok(expected)
+}
+
+/// Resolves the coordinator's active RoCEv2 RDMA selection reaching EVERY peer in `peers`,
+/// failing closed on any route resolution failure or multi-peer RDMA endpoint divergence.
+pub(crate) fn resolve_coordinator_rdma_selection(peers: &[SocketAddr]) -> Result<RdmaSelection> {
     let report = fabric::discover().context("discovering coordinator RDMA fabric for RemoteArena")?;
-    if let Ok(sel) = fabric::select_rdma_route(&report.ports, peers[0]) {
-        return Ok(sel);
-    }
-    for port in &report.ports {
-        if port.active && port.link_layer == "Ethernet" && !port.roce_v2.is_empty() {
-            return Ok(RdmaSelection {
-                device: port.device.clone(),
-                port: port.port,
-                gid_index: port.roce_v2[0].0,
-            });
-        }
-    }
-    anyhow::bail!(
-        "no active RoCEv2 Ethernet RDMA port found on coordinator to reach Spark peer {}",
-        peers[0]
-    )
+    resolve_coordinator_rdma_selection_with(peers, |peer| {
+        fabric::select_rdma_route(&report.ports, peer)
+    })
 }
 
 /// Collects authenticated [`SparkControlPeer`] records for every Spark peer in rank order from the
@@ -286,13 +315,48 @@ impl<B: RemoteArenaBackend + 'static> SparkEngramServingSession<B> {
         D: RemoteArenaInitiatorDriver<Backend = B> + 'static,
         R: ArenaRegistrar + 'static,
     {
+        /// RAII rollback guard declared BEFORE `fill_ranks` and `staging` so LIFO drop order
+        /// destroys every local initiator fill QP set and staging MR FIRST, then sends
+        /// `RemoteArenaRelease(Engram)` to every Spark rank on any error before `ENGRAM_SERVING`
+        /// commits (zero Spark THP/MR leaks).
+        struct EngramFillRollbackGuard<'a, D: RemoteArenaInitiatorDriver> {
+            client: &'a RemoteArenaClusterClient<D>,
+            peers: &'a [SparkControlPeer],
+            armed: bool,
+        }
+
+        impl<D: RemoteArenaInitiatorDriver> Drop for EngramFillRollbackGuard<'_, D> {
+            fn drop(&mut self) {
+                if self.armed {
+                    if let Err(err) = self.client.release_owner(
+                        self.peers,
+                        RemoteArenaOwner::Engram,
+                        "coordinator ENGRAM_FILL aborted before ENGRAM_SERVING commit",
+                    ) {
+                        tracing::warn!(
+                            %err,
+                            "failed to release Spark ENGRAM_FILL arenas during rollback"
+                        );
+                    }
+                }
+            }
+        }
+
         let column_map = engram_plan.column_map.clone();
         let per_rank_bytes = usize::try_from(column_map.per_rank_arena_bytes())
             .context("Remote Engram per-rank arena size overflows usize")?;
+        let mut rollback_guard = EngramFillRollbackGuard {
+            client,
+            peers: control_peers,
+            armed: false,
+        };
         let mut fill_ranks = client
             .attach_engram_fill(control_peers, per_rank_bytes, EngineConfig::default())
             .context("attaching temporary Spark ENGRAM_FILL arenas for coordinator RDMA_WRITE")?;
-        let fill_rkeys: Vec<u32> = fill_ranks.iter().map(|r| r.fill_rkey).collect();
+        // Arm immediately once `ENGRAM_FILL` is committed on Sparks; every subsequent `?` path
+        // drops local `fill_ranks`/`staging` first, then releases every Spark's Engram slot.
+        rollback_guard.armed = true;
+        let fill_mr_generations: Vec<u64> = fill_ranks.iter().map(|r| r.mr_generation).collect();
 
         let row_bytes = column_map.row_bytes();
         let staging_rows = (ENGRAM_FILL_STAGING_TARGET_BYTES / row_bytes).max(1);
@@ -345,10 +409,11 @@ impl<B: RemoteArenaBackend + 'static> SparkEngramServingSession<B> {
             .finish_engram_fill_and_attach_serving(
                 control_peers,
                 per_rank_bytes,
-                &fill_rkeys,
+                &fill_mr_generations,
                 EngineConfig::default(),
             )
             .context("transitioning Spark Engram arenas from ENGRAM_FILL to ENGRAM_SERVING")?;
+        rollback_guard.armed = false;
         tracing::info!(
             ranks = serving.len(),
             per_rank_bytes,
@@ -724,5 +789,185 @@ mod tests {
             drop(t0_ref);
             drop(t1_ref);
         }
+    }
+
+    /// Review #1298 I5: `resolve_coordinator_rdma_selection` MUST propagate `select_rdma_route`
+    /// errors (never silently fall back to an unrelated active RoCEv2 port) AND refuse when
+    /// multiple Spark peers resolve to different `(device, port, gid_index)` endpoints.
+    #[test]
+    fn coordinator_rdma_selection_propagates_route_errors_and_rejects_mismatched_peers() {
+        let p0: SocketAddr = "10.55.0.10:19000".parse().unwrap();
+        let p1: SocketAddr = "10.55.0.11:19000".parse().unwrap();
+        let p2: SocketAddr = "10.55.1.12:19000".parse().unwrap();
+
+        // 1. Empty peers fails closed.
+        assert!(resolve_coordinator_rdma_selection_with(&[], |_| unreachable!()).is_err());
+
+        // 2. Route resolution error on rank 0 or a later rank propagates directly (never falls back
+        //    to an active RoCEv2 port on an unrelated subnet).
+        let unrelated_port = fabric::RdmaPort {
+            device: "mlx5_unrelated".into(),
+            port: 1,
+            active: true,
+            link_layer: "Ethernet".into(),
+            link_gbps: 200.0,
+            netdev: Some("eth9".into()),
+            mtu: Some(9000),
+            roce_v2: vec![(3, std::net::Ipv4Addr::new(192, 168, 99, 1))],
+            subnets: vec![(std::net::Ipv4Addr::new(192, 168, 99, 0), 24)],
+            pci: None,
+        };
+        let loopback: SocketAddr = "127.0.0.1:19000".parse().unwrap();
+        let route_err = resolve_coordinator_rdma_selection_with(&[loopback], |peer| {
+            fabric::select_rdma_route(&[unrelated_port.clone()], peer)
+        })
+        .err()
+        .expect("missing RoCEv2 GID for routed peer must fail closed, never fall back");
+        let msg = format!("{route_err:#}");
+        assert!(msg.contains("refusing fallback"), "{msg}");
+        assert!(msg.contains("no active RoCE v2 IPv4 GID"), "{msg}");
+
+        // 3. Matching selection across all peers succeeds.
+        let sel_a = RdmaSelection {
+            device: "mlx5_0".into(),
+            port: 1,
+            gid_index: 3,
+        };
+        let sel_b = RdmaSelection {
+            device: "mlx5_1".into(),
+            port: 1,
+            gid_index: 5,
+        };
+        let ok = resolve_coordinator_rdma_selection_with(&[p0, p1], |_| Ok(sel_a.clone()))
+            .expect("matching peers must succeed");
+        assert_eq!(ok, sel_a);
+
+        // 4. Diverging route on rank 2 MUST fail closed naming the mismatched rank and peer!
+        let mismatch_err = resolve_coordinator_rdma_selection_with(&[p0, p1, p2], |peer| {
+            if peer == p2 {
+                Ok(sel_b.clone())
+            } else {
+                Ok(sel_a.clone())
+            }
+        })
+        .err()
+        .expect("diverging RDMA selection across peers must fail closed");
+        let mismatch_msg = format!("{mismatch_err:#}");
+        assert!(mismatch_msg.contains("rank 2"), "{mismatch_msg}");
+        assert!(mismatch_msg.contains("10.55.1.12:19000"), "{mismatch_msg}");
+        assert!(mismatch_msg.contains("mlx5_1"), "{mismatch_msg}");
+        assert!(mismatch_msg.contains("mlx5_0"), "{mismatch_msg}");
+    }
+
+    /// Review #1298 I13: any failure AFTER `attach_engram_fill` commits `ENGRAM_FILL` (such as
+    /// `open_fill_tables` failing) MUST trigger the RAII rollback guard to send
+    /// `RemoteArenaRelease(Engram)` to every Spark rank so zero pinned arenas leak and a retry
+    /// succeeds cleanly.
+    #[test]
+    fn coordinator_rdma_fill_failure_after_attach_releases_committed_fill_arenas_with_zero_leaks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let col_rows = 1200u64;
+        let layer_cols = [col_rows, col_rows];
+        let total_rows = col_rows * 2;
+        let col_map = EngramColumnMap::from_layer_columns(
+            &[&layer_cols[..], &layer_cols[..]],
+            ENGRAM_FP8_ROW_BYTES,
+            2,
+        )
+        .unwrap();
+
+        let fabric = MockControlFabric::new();
+        let s0 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+            0,
+            6100,
+            fabric.responder_driver(0, false),
+            None,
+        )));
+        let s1 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+            1,
+            6101,
+            fabric.responder_driver(1, false),
+            None,
+        )));
+        let initiator = fabric.initiator_driver();
+        let peers = vec![
+            SparkControlPeer {
+                rank: 0,
+                addr: s0.addr,
+                worker_session_id: 6100,
+            },
+            SparkControlPeer {
+                rank: 1,
+                addr: s1.addr,
+                worker_session_id: 6101,
+            },
+        ];
+        let make_plan = || EngramFillCoordinatorPlan {
+            route: EngramFillRoute::CoordinatorRdmaWrite {
+                reason: "rollback test".into(),
+            },
+            column_map: col_map.clone(),
+            push_plan: None,
+        };
+
+        // Failure inside `open_fill_tables` occurs strictly AFTER `attach_engram_fill` committed!
+        let err = SparkEngramServingSession::attach_with_driver(
+            Arc::clone(&initiator),
+            Arc::clone(&initiator),
+            None,
+            &peers,
+            CompletedEngramAdmission::CoordinatorRdmaWrite { plan: make_plan() },
+            || {
+                assert!(s0.host.has_committed_engram());
+                assert!(s1.host.has_committed_engram());
+                anyhow::bail!("simulated open_fill_tables I/O failure")
+            },
+            Duration::from_secs(5),
+        )
+        .err()
+        .expect("open_fill_tables failure must fail attach_with_driver");
+        assert!(
+            format!("{err:#}").contains("simulated open_fill_tables"),
+            "{err:#}"
+        );
+
+        // Both Spark ranks MUST have released their committed ENGRAM_FILL arenas cleanly!
+        assert!(
+            !s0.host.has_committed_engram(),
+            "rank 0 ENGRAM_FILL arena must be released on post-attach error"
+        );
+        assert!(
+            !s1.host.has_committed_engram(),
+            "rank 1 ENGRAM_FILL arena must be released on post-attach error"
+        );
+        assert_eq!(fabric.live_remote_mr_count(), 0);
+        assert_eq!(fabric.live_local_mr_count(), 0);
+        assert_eq!(fabric.live_responder_qp_sets(), 0);
+
+        // Retry after rollback MUST succeed cleanly!
+        let path_clone = tmp.path().to_path_buf();
+        let session = SparkEngramServingSession::attach_with_driver(
+            Arc::clone(&initiator),
+            Arc::clone(&initiator),
+            None,
+            &peers,
+            CompletedEngramAdmission::CoordinatorRdmaWrite { plan: make_plan() },
+            move || {
+                Ok([
+                    make_fp8_table(&path_clone, "retry_l0", total_rows, 0x33),
+                    make_fp8_table(&path_clone, "retry_l1", total_rows, 0x77),
+                ])
+            },
+            Duration::from_secs(5),
+        )
+        .expect("retry after ENGRAM_FILL rollback must succeed");
+        assert!(s0.host.has_committed_engram());
+        assert!(s1.host.has_committed_engram());
+        drop(session);
+        drop(s0);
+        drop(s1);
+        assert_eq!(fabric.live_remote_mr_count(), 0);
+        assert_eq!(fabric.live_local_mr_count(), 0);
+        assert_eq!(fabric.live_responder_qp_sets(), 0);
     }
 }

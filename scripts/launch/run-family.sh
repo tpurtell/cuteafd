@@ -2144,7 +2144,11 @@ kv_reserve_args=()
 case $family in
   mimo_v2|glm5|glm5_flash|qwen4|qwen4_moe|qwen3_5|deepseek_v4|kimi_k3|step5|muse_spark|minimax_m3|inkling2|inkling2_mini|hy4_flash|hy4|lfm3|ernie55_flash|ergo)
     family_host_cache_placement="$(get HOST_CACHE_PLACEMENT auto)"
-    case "$family_host_cache_placement" in auto|local|spark) ;; *) release_die "HOST_CACHE_PLACEMENT must be auto, local or spark" ;; esac
+    case "$family_host_cache_placement" in
+      auto|local) ;;
+      spark) release_die "HOST_CACHE_PLACEMENT=spark is only supported for DeepSeek V4.1" ;;
+      *) release_die "HOST_CACHE_PLACEMENT must be auto, local or spark" ;;
+    esac
     family_args+=(--prefix-cache-entries "$effective_prefix_entries" --host-cache-bytes "$(get HOST_CACHE_BYTES auto)")
     [[ "$family_host_cache_placement" == auto ]] || family_args+=(--host-cache-placement "$family_host_cache_placement") ;;
 esac

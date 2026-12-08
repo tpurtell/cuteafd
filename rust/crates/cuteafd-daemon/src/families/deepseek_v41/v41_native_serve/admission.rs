@@ -504,6 +504,9 @@ pub(super) struct Admitted {
     pub expert_usage: Option<cuteafd_core::expert_usage::Geometry>,
     pub pages: [usize; 4],
     pub cache_bytes: Vec<usize>,
+    /// Per-GPU `dmabuf KV plane alignment` pad charged into the device ledger when
+    /// `HOST_CACHE_PLACEMENT=spark` is active (`0` when local).
+    pub dmabuf_kv_pad_bytes: Vec<usize>,
     pub global_bytes: usize,
     pub reservation_bytes: Vec<usize>,
     pub placement: Placement,
@@ -526,6 +529,27 @@ impl Admitted {
     pub(super) fn spark_host_cache_active(&self) -> bool {
         self.host_cache_decision.resolved
             == cuteafd_core::remote_arena::ResolvedHostCachePlacement::Spark
+    }
+
+    /// Admitted per-GPU KV device budget (`cache_bytes[gpu] + dmabuf_kv_pad_bytes[gpu]`), derived
+    /// strictly from the admitted device ledger so `BackboneCache::new_*_with_dmabuf`'s
+    /// `needed <= budget` check genuinely enforces the reserved dma-buf alignment pad.
+    pub(super) fn kv_device_budgets(&self) -> Result<Vec<usize>> {
+        ensure!(
+            self.cache_bytes.len() == self.dmabuf_kv_pad_bytes.len(),
+            "V4.1 admitted cache_bytes ({}) and dmabuf_kv_pad_bytes ({}) length mismatch",
+            self.cache_bytes.len(),
+            self.dmabuf_kv_pad_bytes.len()
+        );
+        self.cache_bytes
+            .iter()
+            .zip(&self.dmabuf_kv_pad_bytes)
+            .map(|(&cache, &pad)| {
+                cache
+                    .checked_add(pad)
+                    .context("V4.1 admitted KV device budget overflow")
+            })
+            .collect()
     }
 }
 
@@ -724,7 +748,7 @@ fn resolve_with_owners_for_host(
     let host_cache_mode = args.prefix.host_cache_placement.into_mode();
     let spark_host_cache_requested =
         host_cache_mode == cuteafd_core::remote_arena::HostCachePlacementMode::Spark;
-    if spark_host_cache_requested {
+    let dmabuf_kv_pad_bytes = if spark_host_cache_requested {
         ensure!(
             !args.peers.is_empty(),
             "HOST_CACHE_PLACEMENT=spark requires at least one Spark peer"
@@ -733,10 +757,13 @@ fn resolve_with_owners_for_host(
             args.prefix.host_cache_bytes.enabled() && args.resolved_prefix_entries() > 0,
             "HOST_CACHE_PLACEMENT=spark requires an enabled prefix host cache quota and nonzero prefix_cache_entries"
         );
-        // Reserve worst-case 4 KiB dma-buf over-allocation overhead for the 4 SourceCache planes
-        // per source (<= 4 sources * 4 planes * 8 KiB = 128 KiB on 1 GPU; 64 KiB/GPU on TP2).
-        let sources_per_gpu = if ranks == 1 { 4usize } else { 2usize };
-        let dmabuf_pad = (sources_per_gpu * 4 * 2 * cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN) as u64;
+        // Any single GPU can own up to all 4 compressed sources depending on `CachePlacement`
+        // (e.g. `CachePlacement::encoder_decoder()` places `[0, 0, 0, 1]` on TP2 -> 3 sources =
+        // 12 dma-buf planes = up to 96 KiB on GPU0). Reserve worst-case 4 sources * 4 planes *
+        // 2 * 4 KiB = 128 KiB per GPU so every valid placement is covered in the device ledger.
+        let sources_per_gpu = 4usize;
+        let dmabuf_pad =
+            (sources_per_gpu * 4 * 2 * cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN) as u64;
         for gpu in 0..ranks {
             retained.push(Owner::charged(
                 gpu as u8,
@@ -745,7 +772,10 @@ fn resolve_with_owners_for_host(
                 dmabuf_pad,
             ));
         }
-    }
+        vec![usize::try_from(dmabuf_pad)?; ranks]
+    } else {
+        vec![0usize; ranks]
+    };
     let config = serde_json::from_slice(&std::fs::read(args.snapshot.join("config.json"))?)?;
     let limit = crate::shared::memory::budget::resident_weight_limit().0;
     let formats = cuteafd_core::spark_reply::requested();
@@ -1052,6 +1082,7 @@ fn resolve_with_owners_for_host(
             .into_iter()
             .map(usize::try_from)
             .collect::<std::result::Result<_, _>>()?,
+        dmabuf_kv_pad_bytes,
         global_bytes: groups * (5 * 256 * 356),
         reservation_bytes: ceilings,
         placement,
@@ -2351,6 +2382,106 @@ mod admission_tests {
             .err()
             .expect("HOST_CACHE_PLACEMENT=spark without peers must fail closed");
         assert!(format!("{kv_err:#}").contains("HOST_CACHE_PLACEMENT=spark"));
+        Ok(())
+    }
+
+    /// Review #1298 I8 & I9: TP2 asymmetric `CachePlacement::encoder_decoder()` (`[0,0,0,1]` =
+    /// 3 compressed sources = 12 dma-buf planes on GPU0) MUST be covered by the admitted per-GPU
+    /// `dmabuf KV plane alignment` ledger reserve (128 KiB/GPU), and `Admitted::kv_device_budgets()`
+    /// derives the constructor budget from the admitted ledger so under-reserved pads fail closed.
+    #[test]
+    fn tp2_dmabuf_kv_pad_covers_asymmetric_encoder_decoder_sources_and_budget_check_is_non_tautological(
+    ) -> Result<()> {
+        use crate::families::deepseek_v41::v41_backbone_cache::{BackboneCache, CachePlacement};
+        let dir = tempfile::tempdir()?;
+        let memory_tp2 = [(90 << 30, 96 << 30), (90 << 30, 96 << 30)];
+        let memory_tp1 = [(90 << 30, 96 << 30)];
+        let expected_pad =
+            4 * 4 * 2 * cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN; // 128 KiB
+
+        // 1. TP2 distributed + replicated with HOST_CACHE_PLACEMENT=spark.
+        for tp2_attention in [false, true] {
+            let mut tp2_args = args(dir.path());
+            tp2_args.rtx_gpus = 2;
+            tp2_args.tp2_attention = tp2_attention;
+            tp2_args.prefix.host_cache_placement =
+                crate::shared::prefix::HostCachePlacementArg::Spark;
+            let admitted = resolve(&tp2_args, &memory_tp2, no_experts(), 0, &[0, 0], 0, None)?;
+            assert!(admitted.spark_host_cache_active());
+            assert_eq!(admitted.dmabuf_kv_pad_bytes, vec![expected_pad, expected_pad]);
+            for gpu in 0..2 {
+                let charged: u64 = admitted.placement.items[gpu]
+                    .iter()
+                    .filter(|i| i.group == "dmabuf KV plane alignment")
+                    .map(|i| i.bytes)
+                    .sum();
+                assert_eq!(charged, expected_pad as u64, "GPU {gpu} dmabuf pad ledger charge");
+            }
+
+            let budgets = admitted.kv_device_budgets()?;
+            assert_eq!(budgets[0], admitted.cache_bytes[0] + expected_pad);
+            assert_eq!(budgets[1], admitted.cache_bytes[1] + expected_pad);
+
+            // Asymmetric `encoder_decoder()` places `[0, 0, 0, 1]` (3 sources = 12 planes on GPU0).
+            let map = CachePlacement::encoder_decoder();
+            assert_eq!(map.sources(), [0, 0, 0, 1]);
+            let slots = tp2_args.concurrency as usize;
+            let needed = if tp2_attention {
+                BackboneCache::replicated_device_bytes_for(map, slots, admitted.pages, true)?
+            } else {
+                BackboneCache::distributed_device_bytes_for(map, slots, admitted.pages, true)?
+            };
+            for gpu in 0..2 {
+                assert!(
+                    needed[gpu] <= budgets[gpu],
+                    "GPU {gpu} needed {} B exceeds admitted dmabuf budget {} B (tp2_attention={tp2_attention})",
+                    needed[gpu],
+                    budgets[gpu]
+                );
+            }
+            // Non-tautological check: zero pad MUST fail `needed[0] <= budget` on GPU0, and
+            // on `pages % 4 == 1`, 3 sources on GPU0 (`[0,0,0,1]`) require 3 * 19,456 = 58,368 B
+            // (exceeding a 2-source actual delta of 38,912 B and up to 96 KiB worst-case across
+            // 12 dma-buf planes), all strictly covered by the 128 KiB/GPU admitted reserve.
+            assert!(
+                needed[0] > admitted.cache_bytes[0],
+                "dmabuf KV allocation must exceed unpadded cache_bytes so zero pad fails closed"
+            );
+            let odd_pages = [9usize, 9, 9, 18]; // 9 % 4 == 1 -> +7168 B on scales + 3*4096 B = 19,456 B/source
+            let base_odd = BackboneCache::distributed_device_bytes_for(map, slots, odd_pages, false)?;
+            let dmabuf_odd = BackboneCache::distributed_device_bytes_for(map, slots, odd_pages, true)?;
+            let gpu0_delta = dmabuf_odd[0] - base_odd[0];
+            assert_eq!(gpu0_delta, 3 * (7_168 + 3 * 4_096));
+            assert!(
+                gpu0_delta <= 3 * 4 * 2 * cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN
+                    && gpu0_delta <= expected_pad,
+                "3 sources on GPU0 require {gpu0_delta} B (<= 96 KiB 3-source bound <= 128 KiB pad)"
+            );
+            let tp1_odd_delta = BackboneCache::device_bytes_for(slots, odd_pages, true)?
+                - BackboneCache::device_bytes_for(slots, odd_pages, false)?;
+            assert!(
+                tp1_odd_delta > 65_536 && tp1_odd_delta <= expected_pad,
+                "4 sources require {tp1_odd_delta} B (> 64 KiB, <= 128 KiB pad)"
+            );
+        }
+
+        // 2. Single-GPU with HOST_CACHE_PLACEMENT=spark covers all 4 sources on GPU0; local keeps 0 pad.
+        let mut tp1_spark = args(dir.path());
+        tp1_spark.prefix.host_cache_placement =
+            crate::shared::prefix::HostCachePlacementArg::Spark;
+        let admitted_tp1 = resolve(&tp1_spark, &memory_tp1, no_experts(), 0, &[0], 0, None)?;
+        assert_eq!(admitted_tp1.dmabuf_kv_pad_bytes, vec![expected_pad]);
+        let needed_tp1 = BackboneCache::device_bytes_for(
+            tp1_spark.concurrency as usize,
+            admitted_tp1.pages,
+            true,
+        )?;
+        let budget_tp1 = admitted_tp1.kv_device_budgets()?[0];
+        assert!(needed_tp1 <= budget_tp1 && needed_tp1 > admitted_tp1.cache_bytes[0]);
+
+        let tp1_local = resolve(&args(dir.path()), &memory_tp1, no_experts(), 0, &[0], 0, None)?;
+        assert_eq!(tp1_local.dmabuf_kv_pad_bytes, vec![0]);
+        assert_eq!(tp1_local.kv_device_budgets()?, tp1_local.cache_bytes);
         Ok(())
     }
 }
