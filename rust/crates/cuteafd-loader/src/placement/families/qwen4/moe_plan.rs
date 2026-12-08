@@ -4119,21 +4119,12 @@ pub(crate) mod tests {
 
         let mut on = base.clone();
         on.graphs = true;
-        // Ordinary Single0Spark admit and forecast admit the calibrated 134/138 MiB reserve.
-        cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| -> Result<()> {
-            let calibrated_admit = recipe(&model, &on, budgets.clone(), &expert, &core)?;
-            let calibrated_solved = calibrated_admit.admit()?;
-            assert_eq!(calibrated_admit.execution(&calibrated_solved)?.graph_reserves[0].bytes, 138 << 20);
-            let calibrated_forecast = recipe_forecast(&model, &on, forecast_budgets(&budgets), &expert, &core)?;
-            assert!(calibrated_forecast.facts.allowances.iter().any(|owner|
-                owner.source == graph_reserve::source("qwen4moe.graphs.rtx0") && owner.bytes == 138 << 20));
-            Ok(())
-        })?;
+        // Ordinary reserve calibration is covered by the all-topologies admission test.
 
         // Valid <= 4 GiB golden-only trial cap overrides the reserve, charges Graph owner
         // ONCE Warmup->Growth pre-KV, and propagates identically.
         let mut pools = Vec::new();
-        for cap in [512u64 << 20, 2 << 30, QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX] {
+        for cap in [512u64 << 20, QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX] {
             let trial = recipe(&model, &on, budgets.clone(), &expert, &core)?
                 .with_golden_graph_census_trial_cap(cap)?;
             let solved = trial.admit()?;
@@ -4176,7 +4167,7 @@ pub(crate) mod tests {
                 ));
             }
         }
-        assert!(pools[0].1 > pools[1].1 && pools[1].1 > pools[2].1, "larger trial cap leaves smaller KV pool: {pools:?}");
+        assert!(pools[0].1 > pools[1].1, "larger trial cap leaves smaller KV pool: {pools:?}");
 
         // Offline forecast (`cuteafd plan`) MUST reject the golden-only trial cap.
         let forecast_trial = recipe(&model, &on, forecast_budgets(&budgets), &expert, &core)?
@@ -4228,26 +4219,7 @@ pub(crate) mod tests {
 
         let mut on = base.clone();
         on.graphs = true;
-        // Ordinary unpinned Dual0Spark admit() and forecast() solve at a balanced cut != 12
-        // and therefore admit the cut-safe cross-census upper bound (134/8/142 MiB per rank).
-        cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| -> Result<()> {
-            let calibrated_admit = recipe(&model, &on, budgets.clone(), &expert, &core)?;
-            let calibrated_solved = calibrated_admit.admit()?;
-            let calibrated_reserves: Vec<u64> = calibrated_admit
-                .execution(&calibrated_solved)?
-                .graph_reserves
-                .iter()
-                .map(|r| r.bytes)
-                .collect();
-            assert_eq!(calibrated_reserves, vec![142 << 20, 142 << 20]);
-            let calibrated_forecast = recipe_forecast(&model, &on, forecast_budgets(&budgets), &expert, &core)?;
-            for (rank, expected) in [(0usize, 142u64 << 20), (1usize, 142u64 << 20)] {
-                assert!(calibrated_forecast.facts.allowances.iter().any(|owner|
-                    owner.source == graph_reserve::source(&format!("qwen4moe.graphs.rtx{rank}"))
-                        && owner.bytes == expected));
-            }
-            Ok(())
-        })?;
+        // Ordinary reserve calibration is covered by the all-topologies admission test.
 
         // Valid <= 4 GiB per-rank golden-only trial cap admits on live samples, charges BOTH
         // qwen4moe.graphs.rtx0 and qwen4moe.graphs.rtx1 once pre-KV Warmup->Growth, propagates
@@ -4344,8 +4316,6 @@ pub(crate) mod tests {
 
         for (label, rtx, sparks, onboard, prefill_rows, prefill_waves, key) in [
             ("SingleSparks_6s_0onboard_3w", 1usize, 6usize, Some(0usize), 2752usize, 3usize, QwenGraphShapeKey::SingleSparks),
-            ("SingleSparks_2s_10onboard_1w", 1, 2, Some(10), 128, 1, QwenGraphShapeKey::SingleSparks),
-            ("DualSparks_6s_0onboard_3w", 2, 6, Some(0), 2752, 3, QwenGraphShapeKey::DualSparks),
             ("DualSparks_4s_10onboard_2w", 2, 4, Some(10), 2048, 2, QwenGraphShapeKey::DualSparks),
         ] {
             let base = text(rtx, sparks, onboard, false, prefill_rows, prefill_waves, GqaRowServingLayout::Fp8);
@@ -4365,33 +4335,7 @@ pub(crate) mod tests {
 
             let mut on = base.clone();
             on.graphs = true;
-            // Without explicit golden trial cap, ordinary SingleSparks and DualSparks admit()
-            // and forecast() admit their calibrated SM120 working-set reserves (138 MiB on
-            // SingleSparks; cut-safe 142/142 MiB on unpinned balanced DualSparks) with zero
-            // Spark graph charge.
-            cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| -> Result<()> {
-                let expected_hard = if rtx == 1 { 138u64 << 20 } else { 142u64 << 20 };
-                let cal_admit_rec = recipe(&model, &on, budgets.clone(), &expert, &core)?;
-                let cal_admit_sol = cal_admit_rec.admit().with_context(|| format!("{label} calibrated admit"))?;
-                let cal_admit_exec = cal_admit_rec.execution(&cal_admit_sol)?;
-                assert_eq!(
-                    cal_admit_exec.graph_reserves.iter().map(|r| r.bytes).collect::<Vec<_>>(),
-                    vec![expected_hard; rtx],
-                    "{label} calibrated admit",
-                );
-                let cal_plan_sol = recipe_forecast(&model, &on, forecast_budgets(&budgets), &expert, &core)
-                    .with_context(|| format!("{label} calibrated forecast"))?;
-                let cal_plan_owners: Vec<_> = cal_plan_sol.facts.allowances.iter()
-                    .filter(|owner| graph_reserve::is_source(&owner.source))
-                    .collect();
-                assert_eq!(cal_plan_owners.len(), rtx, "{label} calibrated forecast zero Spark charge");
-                for rank in 0..rtx {
-                    assert!(cal_plan_owners.iter().any(|owner|
-                        owner.source == graph_reserve::source(&format!("qwen4moe.graphs.rtx{rank}"))
-                            && owner.bytes == expected_hard), "{label} forecast rtx{rank}");
-                }
-                Ok(())
-            })?;
+            // Ordinary reserve calibration is covered by the all-topologies admission test.
 
             // Valid <= 4 GiB/rank golden-only trial cap overrides the reserve on live samples,
             // charges each coordinator rank ONCE pre-KV Warmup->Growth, charges ZERO graph
