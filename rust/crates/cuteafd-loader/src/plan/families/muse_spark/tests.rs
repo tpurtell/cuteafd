@@ -682,7 +682,7 @@ fn muse_auto_pool_and_count_admission_preserve_one_recipe(input: &testing::Budge
         assert_eq!(automatic.prefill_unit_rows, unset.prefill_unit_rows);
     } else {
         use crate::placement::{Onboard, planner::{Operation, PrefillShape}};
-        use crate::placement::families::muse_spark::admission::production_request;
+        use crate::placement::families::muse_spark::production_request;
         let request = |pool| production_request(262_144, pool, Onboard::Auto,
             PrefillShape { rows: 2752, waves: 3 }, Operation::Serving, None, Default::default());
         assert_eq!(request(None), request(Some(0)));
@@ -938,7 +938,6 @@ fn check_drafter_admission(full: bool) {
     let expected = crate::placement::families::muse_spark::drafter_inventory(&cfg, &config, 16, 16, 202_112,
         u64::from(sms), cuteafd_core::GqaPlaneKvLayout::Fp8).unwrap();
     let nonweights = expected.owned - expected.weights.0 + expected.scratch + expected.head_scratch + expected.runtime;
-    assert_eq!(group(1), nonweights);
     let arena = expected.arena(0, 1).unwrap();
     let arena_bytes = arena.bytes() as u64;
     let tail = arena_bytes.div_ceil(2 << 20) * (2 << 20) - arena_bytes;
@@ -953,6 +952,7 @@ fn check_drafter_admission(full: bool) {
         let placed = drafted.solver_placement.as_ref().unwrap_or_else(|| panic!("{:?}", drafted.hints));
         let group = |gpu: usize| placed.items[gpu].iter().filter(|item| item.group == "Drafter").map(|item| item.bytes).sum::<u64>();
         assert_eq!(group(0), 0, "the drafter lives beside the head (GPU1)");
+        assert_eq!(group(1), nonweights);
         let root_bytes = |placement: &crate::placement::Placement, gpu: usize|
             placement.items[gpu].iter().filter(|item| item.group == "weight arena").map(|item| item.bytes).sum::<u64>();
         let plain_placed = plain.solver_placement.as_ref().unwrap();
