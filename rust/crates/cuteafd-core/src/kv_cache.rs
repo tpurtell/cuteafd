@@ -25,14 +25,15 @@ pub use program_record::{check_installed_programs, InstalledProgramErrors, MlaPr
 pub use identity::{geometry_fingerprint, DraftRecords, DraftSpecies, KvRecords, KvSplit, PrefixIdentity};
 pub use bms::{
     mla_program_geometry as bms_mla_program_geometry,
-    mla_program_name as bms_mla_program_name, mla_rope_fmt as bms_mla_rope_fmt, mla_scratch_slots as bms_mla_scratch_slots,
-    mla_seal_source as bms_mla_seal_source, mla_staging_slot as bms_mla_staging_slot, committed_seals, max_verify_drafts, prefill_seal_rows, prefill_seals, prefill_stages,
+    mla_rope_fmt as bms_mla_rope_fmt, mla_staging_slot as bms_mla_staging_slot,
+    require_split_resume_sync as require_bms_split_resume_sync, BmsSplitResumeNotSynced, MlaBmsAbiError, MlaBmsNames,
+    MlaBmsProgram, MlaSealOwner, committed_seals, max_verify_drafts, prefill_seal_rows, prefill_seals, prefill_stages,
     prefill_unit_end, require_exported as require_bms_exported, seal_abi as bms_seal_abi, seal_entry_matches as bms_seal_entry_matches, seal_from_name as bms_seal_from_name, seal_name as bms_seal_name, seal_names as bms_seal_names, seal_scalar_kinds as bms_seal_scalar_kinds, seal_page,
     write_frontier as bms_write_frontier, BmsError, BmsEngineNotWired, BmsKernelsNotExported, BmsLaunchRows, BmsMarkSegment, BmsSealList,
     BmsStaging, PrefillSeals, KV_BMS_LAUNCH_ROWS_OWNER, KV_BMS_MLA_CHANNELS, KV_BMS_SEAL_ENTRY_BYTES,
     KV_BMS_SEAL_FROM_MODE, KV_BMS_SEAL_FROM_POINTERS, KV_BMS_SEAL_FROM_SCALARS, KV_BMS_SEAL_FROM_STEM, KV_BMS_SEAL_LIST_OWNER, KV_BMS_SEAL_MODE, KV_BMS_SEAL_POINTERS, KV_BMS_SEAL_SCALARS, KV_BMS_SEAL_STEM, KV_BMS_STAGING_OWNER, KV_BMS_WRITER_POINTERS,
-    KV_BMS_MLA_OPEN_WRITE_POINTERS, KV_BMS_MLA_OPEN_WRITE_STEM, KV_BMS_MLA_SCALARS, KV_BMS_MLA_SEAL_ENTRY_BYTES,
-    KV_BMS_MLA_SEAL_POINTERS, KV_BMS_MLA_SEAL_STEM,
+    KV_BMS_MLA_OPEN_WRITE_POINTERS, KV_BMS_MLA_OPEN_WRITE_SCALARS, KV_BMS_MLA_OPEN_WRITE_STEM, KV_BMS_MLA_SEAL_FROM_POINTERS,
+    KV_BMS_MLA_SEAL_FROM_STEM, KV_BMS_MLA_SEAL_POINTERS, KV_BMS_MLA_SEAL_STEM, KV_BMS_MLA_SLOT_ELEMENTS,
 };
 pub use bms_header::{bms_block_mean, BmsHeaderPlane, GqaBmsHeader, SealKvI4};
 pub use int_format::{

@@ -10,95 +10,36 @@
 //!
 //! A BMS launch is refused, naming every absent program, until the manifest exports the BMS
 //! record's readers and gathers (`_kvi4m`, `_kvi4m_i8`) and, per latent page geometry,
-//! SparkInfer's open-page writer and seal ([`page_programs`], [`require_programs`]); an export
-//! whose operands or page geometry differ from SparkInfer's ABI is refused too. Nothing is
-//! allocated before that check.
+//! SparkInfer's three Option (a) programs: the open-page writer, the staging seal and the
+//! launch-row seal ([`page_programs`], [`require_programs`]). Their names, operands, scalars and
+//! geometry are the shared MLA binding's ([`cuteafd_core::MlaSealOwner`]); an export that differs
+//! is refused too. Nothing is allocated before that check.
 use crate::shared::bms_kernels::require_exported;
 use crate::shared::bms_seal::{commit_seals, seal_commits, BmsPageSealer, BmsSeal, PrefillSealer};
-use anyhow::{ensure, Context, Result};
-use cuteafd_core::{BmsEngineNotWired, MlaKvLayout, KV_BMS_SEAL_ROWS, MLA_ROPE_DIMS};
+use anyhow::{Context, Result};
+use cuteafd_core::{BmsEngineNotWired, MlaBmsNames, MlaBmsProgram, MlaKvLayout, MlaSealOwner, KV_BMS_SEAL_ROWS};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
-
-/// The ABI of one SparkInfer BMS MLA program (`b12x/integration/cuteafd/mla_bms.py` at SparkInfer
-/// 9fc58495d1): its program stem, its operands and its scalars with their types, in launch order.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct BmsAbi {
-    pub stem: &'static str,
-    pub pointers: &'static [&'static str],
-    pub scalars: &'static [(&'static str, &'static str)],
-}
-
-/// `mla_bms_open_write`: writes each row's K1 record from its BF16 `latent` and `rope` at its
-/// pool slot (`physical_slots`, `i64`), keeps the latent in its open page's `staging` slot
-/// (`staging_slots`, `-1`: not staged) and zeroes a recycled page's headers at row 0. One open
-/// page per staging slot per launch.
-pub(crate) const OPEN_WRITE: BmsAbi = BmsAbi {
-    stem: cuteafd_core::KV_BMS_MLA_OPEN_WRITE_STEM,
-    pointers: cuteafd_core::KV_BMS_MLA_OPEN_WRITE_POINTERS,
-    scalars: &[("staging_slot_stride", "int64"), ("rows", "int32")],
-};
-
-/// `mla_bms_seal`: rewrites the latent and four headers of each completed page `page_ids[i]` from
-/// staging slot `source_slots[i]` (`staging_slot_stride` BF16 elements apart), stream-ordered
-/// after its rows' writes.
-pub(crate) const SEAL: BmsAbi = BmsAbi {
-    stem: cuteafd_core::KV_BMS_MLA_SEAL_STEM,
-    pointers: cuteafd_core::KV_BMS_MLA_SEAL_POINTERS,
-    scalars: &[("staging_slot_stride", "int64"), ("count", "int32")],
-};
 
 /// One BMS program a launch binds for one latent page geometry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PageProgram {
     pub name: String,
-    pub abi: &'static BmsAbi,
-    /// The geometry's latent owners carry RoPE.
-    pub rope: bool,
+    pub program: MlaBmsProgram,
+    /// The latent pages it writes or seals: the launch's record on RoPE or NoPE owners.
+    pub owner: MlaSealOwner,
 }
 
-impl PageProgram {
-    /// The geometry SparkInfer's export records: 64-row pages, the BMS page stride and the RoPE
-    /// payload format (`bf16`, `i8`; none for NoPE).
-    fn geometry(&self, record: MlaKvLayout) -> (u64, u64, serde_json::Value) {
-        let stride = record.page_bytes(if self.rope { MLA_ROPE_DIMS } else { 0 }, KV_BMS_SEAL_ROWS);
-        let rope_fmt = cuteafd_core::bms_mla_rope_fmt(record).filter(|_| self.rope).map_or(serde_json::Value::Null, Into::into);
-        (KV_BMS_SEAL_ROWS as u64, stride as u64, rope_fmt)
-    }
-
-    /// Whether manifest `entry` is this program at `record`'s page geometry.
-    fn check(&self, record: MlaKvLayout, entry: &serde_json::Value) -> Result<()> {
-        let names = |key: &str| entry[key].as_array().map(|values| values.iter().map(|v| v["name"].clone()).collect::<Vec<_>>());
-        ensure!(names("pointers") == Some(self.abi.pointers.iter().map(|&p| p.into()).collect()),
-            "{}: BMS operands differ from SparkInfer's {} ({:?})", self.name, self.abi.stem, self.abi.pointers);
-        ensure!(entry["scalars"].as_array().is_some_and(|values| values.len() == self.abi.scalars.len()
-            && values.iter().zip(self.abi.scalars).all(|(s, &(name, kind))| s["name"] == name && s["type"] == kind)),
-            "{}: BMS scalars differ from SparkInfer's {} ({:?})", self.name, self.abi.stem, self.abi.scalars);
-        let (rows, stride, rope_fmt) = self.geometry(record);
-        let geometry = &entry["geometry"];
-        ensure!(geometry["page_rows"] == rows && geometry["page_stride_bytes"] == stride && geometry["rope_fmt"] == rope_fmt,
-            "{}: BMS page geometry {geometry} differs from {record}'s ({rows} rows, {stride} B pages, rope {rope_fmt})", self.name);
-        Ok(())
-    }
-}
-
-/// The BMS programs of one latent page geometry: `{prefix}_{stem}{tag}`
-/// (`glm_mla_bms_seal_kvi4m_i8`, GLM Flash's NoPE `glmf_mla_bms_open_write_kvi4m`); a family with
-/// both geometries (ML4) names its NoPE ones `{prefix}_{stem}_nope{tag}`, as its other NoPE
-/// programs carry `_nope`.
-fn geometry_programs(prefix: &str, record: MlaKvLayout, rope: bool, mixed: bool) -> [PageProgram; 2] {
-    let tag = record.fp8_base_program_suffix(rope);
-    let nope = if mixed && !rope { "_nope" } else { "" };
-    [&OPEN_WRITE, &SEAL].map(|abi| PageProgram { name: format!("{prefix}_{}{nope}{tag}", abi.stem), abi, rope })
-}
-
-/// The BMS programs a launch of `record` binds: SparkInfer's open-page writer and seal for each
-/// page geometry of its latent owners (`owners`: each owner's RoPE flag). None for a non-BMS record.
+/// The BMS programs a launch of `record` binds: SparkInfer's open-page writer, staging seal and
+/// launch-row seal for each page geometry of its latent owners (`owners`: each owner's RoPE
+/// flag), named `{prefix}_{stem}{tag}` (`glm_mla_bms_seal_from_kvi4m_i8`, GLM Flash's NoPE
+/// `glmf_mla_bms_open_write_kvi4m`); a family with both geometries (ML4) names its NoPE ones
+/// `{prefix}_{stem}_nope{tag}`, as its other NoPE programs carry `_nope`. None for a non-BMS record.
 pub(crate) fn page_programs(prefix: &str, record: MlaKvLayout, owners: impl IntoIterator<Item = bool>) -> Vec<PageProgram> {
-    if !record.is_bms() { return Vec::new(); }
     let kinds: BTreeSet<bool> = owners.into_iter().collect();
-    let mixed = kinds.len() > 1;
-    kinds.into_iter().rev().flat_map(|rope| geometry_programs(prefix, record, rope, mixed)).collect()
+    let names = MlaBmsNames::Kv { mixed: kinds.len() > 1 };
+    kinds.into_iter().rev().filter_map(|rope| MlaSealOwner::new(record, rope)).flat_map(|owner| MlaBmsProgram::ALL
+        .map(|program| PageProgram { name: owner.name(prefix, program, names), program, owner })).collect()
 }
 
 /// The program gate of a BMS launch of `family` (`glm5`, `mistral_large4`, `glm5_flash`): the
@@ -114,7 +55,7 @@ pub(crate) fn require_programs(family: &'static str, record: MlaKvLayout, raw: &
         listed.keys().copied())?.into_iter().collect();
     names.extend(programs.iter().map(|program| program.name.clone()));
     require_exported(family, "MLA_KV_CACHE", record.label(), &names, |name| listed.contains_key(name))?;
-    for program in programs { program.check(record, listed[program.name.as_str()])?; }
+    for program in programs { program.owner.check_entry(program.program, listed[program.name.as_str()])?; }
     Ok(())
 }
 
@@ -300,12 +241,42 @@ mod tests {
         use MlaKvLayout::*;
         let names = |prefix, record, owners: &[bool]| page_programs(prefix, record, owners.iter().copied())
             .into_iter().map(|program| program.name).collect::<Vec<_>>();
-        assert_eq!(names("glm", I4mRopeI8, &[true; 78]), ["glm_mla_bms_open_write_kvi4m_i8", "glm_mla_bms_seal_kvi4m_i8"]);
-        assert_eq!(names("glm", I4m, &[true; 78]), ["glm_mla_bms_open_write_kvi4m", "glm_mla_bms_seal_kvi4m"]);
+        assert_eq!(names("glm", I4mRopeI8, &[true; 78]),
+            ["glm_mla_bms_open_write_kvi4m_i8", "glm_mla_bms_seal_kvi4m_i8", "glm_mla_bms_seal_from_kvi4m_i8"]);
+        assert_eq!(names("glm", I4m, &[true; 78]), ["glm_mla_bms_open_write_kvi4m", "glm_mla_bms_seal_kvi4m", "glm_mla_bms_seal_from_kvi4m"]);
         assert_eq!(names("ml4", I4mRopeI8, &[true, false, true]), ["ml4_mla_bms_open_write_kvi4m_i8", "ml4_mla_bms_seal_kvi4m_i8",
-            "ml4_mla_bms_open_write_nope_kvi4m", "ml4_mla_bms_seal_nope_kvi4m"]);
-        assert_eq!(names("glmf", I4m, &[false; 6]), ["glmf_mla_bms_open_write_kvi4m", "glmf_mla_bms_seal_kvi4m"]);
+            "ml4_mla_bms_seal_from_kvi4m_i8", "ml4_mla_bms_open_write_nope_kvi4m", "ml4_mla_bms_seal_nope_kvi4m",
+            "ml4_mla_bms_seal_from_nope_kvi4m"]);
+        assert_eq!(names("glmf", I4m, &[false; 6]),
+            ["glmf_mla_bms_open_write_kvi4m", "glmf_mla_bms_seal_kvi4m", "glmf_mla_bms_seal_from_kvi4m"]);
         for record in [Fp8, I4] { assert!(page_programs("glm", record, [true]).is_empty()); }
+    }
+
+    /// Every program GLM 5.3, Mistral Large 4 and GLM 5.3 Flash bind is a landed SparkInfer
+    /// export (1a2dfed64f) at the shared ABI: the launch gate passes the real manifests.
+    #[test]
+    fn page_programs_are_the_landed_option_a_exports() {
+        use MlaKvLayout::*;
+        let fixture = crate::shared::bms_kernels::mla_fixture();
+        let mut bound = 0;
+        for (family, prefix, record, owners) in [("glm5", "glm", I4m, &[true][..]), ("glm5", "glm", I4mRopeI8, &[true]),
+            ("mistral_large4", "ml4", I4m, &[true, false]), ("mistral_large4", "ml4", I4mRopeI8, &[true, false]),
+            ("glm5_flash", "glmf", I4m, &[false])] {
+            let programs = page_programs(prefix, record, owners.iter().copied());
+            assert_eq!(programs.len(), 3 * owners.len());
+            // The fixture's own entries are the whole manifest: nothing else is record-dependent.
+            let manifest = serde_json::json!({"programs": fixture.iter().filter(|entry| entry["family"] == family).collect::<Vec<_>>()});
+            require_programs(family, record, &manifest, &programs).unwrap();
+            for program in &programs {
+                let spec = crate::shared::bms_kernels::mla_fixture_spec(&program.name);
+                assert_eq!(spec.pointers, program.program.pointers(), "{}", program.name);
+                assert_eq!(spec.scalar_kinds, program.program.scalar_kinds(), "{}", program.name);
+                assert!(program.owner.geometry_matches(program.program, &spec.geometry), "{}", program.name);
+                bound += 1;
+            }
+        }
+        // 6 GLM + 9 ML4 (its NoPE programs once per launch record) + 3 GLM Flash exports.
+        assert_eq!(bound, 6 + 12 + 3);
     }
 
     /// Today's manifests (every record's programs, no BMS export) refuse a BMS launch naming the
@@ -335,35 +306,46 @@ mod tests {
         assert!(error.contains("glm5 MLA_KV_CACHE=i4m:i8 needs BMS kernels this build does not export")
             && error.contains("PROGRAMS.json") && error.contains("glm_sparse_mla_decode_kvi4m_i8_m64")
             && error.contains("glm_paged_staging_gather_kv_kvi4m_i8") && error.contains("glm_mla_bms_open_write_kvi4m_i8")
-            && error.contains("glm_mla_bms_seal_kvi4m_i8"), "{error}");
-        // SparkInfer's exports (mla_bms.py at 9fc58495d1) at i4m:i8's 23,616 B RoPE page.
-        let sparkinfer = |program: &PageProgram, stride: u64| serde_json::json!({"name": program.name,
-            "pointers": program.abi.pointers.iter().map(|p| serde_json::json!({"name": p})).collect::<Vec<_>>(),
-            "scalars": program.abi.scalars.iter().map(|(n, t)| serde_json::json!({"name": n, "type": t})).collect::<Vec<_>>(),
-            "geometry": {"page_rows": 64, "page_stride_bytes": stride, "rope_fmt": "i8"}});
+            && error.contains("glm_mla_bms_seal_kvi4m_i8") && error.contains("glm_mla_bms_seal_from_kvi4m_i8"), "{error}");
+        // SparkInfer's exports (mla_bms.py at 1a2dfed64f) at i4m:i8's 23,616 B RoPE page; `other`
+        // takes the i4m RoPE page's exports under these names.
+        let fixture = crate::shared::bms_kernels::mla_fixture();
+        let sparkinfer = |program: &PageProgram, other: bool| {
+            let from = if other { program.name.replace("_kvi4m_i8", "_kvi4m") } else { program.name.clone() };
+            let mut entry = fixture.iter().find(|entry| entry["name"] == from.as_str()).unwrap().clone();
+            entry["name"] = program.name.clone().into();
+            entry
+        };
         entries.extend(bases.iter().map(|base| entry(&export(base, record))));
-        let exported = |stride| { let mut all = entries.clone(); all.extend(programs.iter().map(|p| sparkinfer(p, stride))); manifest(&all) };
-        require_programs("glm5", record, &exported(23_616), &programs).unwrap();
+        let exported = |other| { let mut all = entries.clone(); all.extend(programs.iter().map(|p| sparkinfer(p, other))); manifest(&all) };
+        require_programs("glm5", record, &exported(false), &programs).unwrap();
         // Every program exported, the launch is still refused until the engine launches them.
-        let error = require_launchable("glm5", record, &exported(23_616), &programs).unwrap_err().to_string();
+        let error = require_launchable("glm5", record, &exported(false), &programs).unwrap_err().to_string();
         assert!(error.contains("glm5 MLA_KV_CACHE=i4m:i8: this build exports the BMS programs, but its engine does not launch")
             && error.contains("unsealed"), "{error}");
         for &record in <MlaKvLayout as cuteafd_core::PhysicalKvLayout>::ALL {
             require_launchable("glm5", record, &today, &[]).unwrap();
         }
         // An export at another page stride (the i4m RoPE page) is refused, naming it.
-        let error = require_programs("glm5", record, &exported(27_712), &programs).unwrap_err().to_string();
-        assert!(error.contains("glm_mla_bms_open_write_kvi4m_i8: BMS page geometry") && error.contains("23616 B pages"), "{error}");
+        let error = require_programs("glm5", record, &exported(true), &programs).unwrap_err().to_string();
+        assert!(error.contains("glm_mla_bms_open_write_kvi4m_i8: BMS page geometry") && error.contains("\"page_stride_bytes\":27712")
+            && error.contains("differs from mla_bms_open_write's") && error.contains("\"page_stride_bytes\":23616"), "{error}");
         // So is one with other operands (the shared GQA seal list).
-        let mut wrong = exported(23_616);
+        let mut wrong = exported(false);
         let seal = wrong["programs"].as_array_mut().unwrap().iter_mut().find(|e| e["name"] == "glm_mla_bms_seal_kvi4m_i8").unwrap();
         seal["pointers"] = serde_json::json!([{"name": "rows"}, {"name": "staging"}, {"name": "kv_cache"}, {"name": "seals"}]);
         let error = require_programs("glm5", record, &wrong, &programs).unwrap_err().to_string();
         assert!(error.contains("glm_mla_bms_seal_kvi4m_i8: BMS operands differ from SparkInfer's mla_bms_seal"), "{error}");
-        // The seal alone missing still refuses.
+        // So is the pre-Option (a) staging seal without `num_pages`.
+        let mut wrong = exported(false);
+        let seal = wrong["programs"].as_array_mut().unwrap().iter_mut().find(|e| e["name"] == "glm_mla_bms_seal_kvi4m_i8").unwrap();
+        seal["scalars"] = serde_json::json!([{"name": "staging_slot_stride", "type": "int64"}, {"name": "count", "type": "int32"}]);
+        let error = require_programs("glm5", record, &wrong, &programs).unwrap_err().to_string();
+        assert!(error.contains("glm_mla_bms_seal_kvi4m_i8: BMS scalars differ from SparkInfer's mla_bms_seal"), "{error}");
+        // The launch-row seal alone missing still refuses.
         let mut all = entries.clone();
-        all.push(sparkinfer(&programs[0], 23_616));
+        all.extend(programs[..2].iter().map(|program| sparkinfer(program, false)));
         let error = require_programs("glm5", record, &manifest(&all), &programs).unwrap_err().to_string();
-        assert!(error.contains("absent from PROGRAMS.json: glm_mla_bms_seal_kvi4m_i8)"), "{error}");
+        assert!(error.contains("absent from PROGRAMS.json: glm_mla_bms_seal_from_kvi4m_i8)"), "{error}");
     }
 }

@@ -263,11 +263,12 @@ impl<'w, 'a> Forward<'w, 'a> {
             let (q_w, kv_w) = (t("q_a_layernorm.weight")?, t("kv_a_layernorm.weight")?);
             if bms {
                 // BMS pages (RFC #402 C4): the pre-pass leaves BF16 latent and RoPE rows, and the
-                // open-page writer stores the records and stages every row.
+                // open-page writer stores the records and stages the rows of each open page; the
+                // latent rows stay for this layer's launch-row seals.
                 self.mla.bms_latent([b("q_a")?, b("kv_a")?, q_w, kv_w, b("positions")?, phase, b("q_c")?,
                     b("bms_latent")?, b("bms_rope")?], rows, stream)?;
-                self.mla.bms_open_write([b("bms_latent")?, b("bms_rope")?, kv, cache.bms_staging(owned_layer)?,
-                    b("bms_slots")?, b("staging_slots")?], rows, cache.bms_staging_stride()?, stream)?;
+                cache.bms_open_write(owned_layer, [b("bms_latent")?, b("bms_rope")?, b("bms_slots")?, b("staging_slots")?],
+                    rows, stream)?;
             } else {
                 self.mla.rank_pack([b("q_a")?, b("kv_a")?, q_w, kv_w, b("positions")?, slots, phase, b("q_c")?, kv],
                     rows, stream)?;

@@ -113,9 +113,8 @@ impl<'a> Hy4CacheRank<'a> {
         let pending_keys = Allocation::new(device, pending_bytes, Tag::kv("hy4_flash/dsa-pending-keys"))?;
         // BMS pages on the DSA layers only: the SWA-512 rings keep their own record.
         let bms_staging = if formats.dsa.is_bms() {
-            // Request slots, then a launch's scratch slots (`cuteafd_core::bms_mla_scratch_slots`).
-            let slots = sequences + cuteafd_core::bms_mla_scratch_slots(max_chunk_rows);
-            let staging = BmsStaging::new(slots, dsa_layers, KV_BMS_MLA_CHANNELS, decode_rows)?;
+            // One open page per request slot and DSA layer.
+            let staging = BmsStaging::new(sequences, dsa_layers, KV_BMS_MLA_CHANNELS, decode_rows)?;
             let bytes = usize::try_from(staging.bytes()?)?;
             Some((Allocation::new(device, bytes, Tag::kv("hy4_flash/bms-staging"))?, staging))
         } else {
@@ -940,10 +939,10 @@ mod tests {
         let rank = Rc::new(Hy4CacheRank::new(vec![reader], &cfg, bms, 32, 2, 64, 3, 64)?);
         assert!(base.bms_staging.is_none() && BmsCache::bms_staging(&*base).is_none());
         let (staging, layout) = BmsCache::bms_staging(&*rank).context("BMS staging")?;
-        // Two request slots and one scratch slot for a 64-row launch.
-        assert_eq!((layout.slots, layout.layers, layout.channels), (3, 1, 512));
+        // One open page per request slot: two slots, whatever the launch width.
+        assert_eq!((layout.slots, layout.layers, layout.channels), (2, 1, 512));
         let slot_bytes = 64 * 512 * 2;
-        assert_eq!(staging.bytes, 3 * slot_bytes);
+        assert_eq!(staging.bytes, 2 * slot_bytes);
         // The SWA ring and pending keys keep their bytes; DSA pages gain four 272 B headers.
         assert_eq!((rank.swa_rings.buffer.bytes, rank.pending_keys.buffer.bytes),
             (base.swa_rings.buffer.bytes, base.pending_keys.buffer.bytes));

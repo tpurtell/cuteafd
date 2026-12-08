@@ -444,7 +444,7 @@ mod tests {
             3,
             4,
         )?;
-        let mla = MlaBatch::from_hca(&batch, 32, 1024, 3)?;
+        let mla = MlaBatch::from_hca(&batch, 32, 1024)?;
         let plan = gathers(&mla, 4)?;
         assert_eq!(plan.len(), 2);
         assert_eq!(plan[0].pages, [16, 9, 12, 7]);

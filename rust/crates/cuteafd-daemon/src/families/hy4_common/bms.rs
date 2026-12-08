@@ -1,5 +1,6 @@
 //! Design B BMS KV pages (RFC #402) in the Hy4 and Hy4-flash runtimes: the open-page writer,
-//! the seal launch and the operands one rank owns. Hy4 seals all 78 DSA layers; Hy4-flash its
+//! the seal launches and the operands one rank owns, bound through the shared MLA binding
+//! ([`crate::shared::bms_kernels::bind_mla`], Option (a)). Hy4 seals all 78 DSA layers; Hy4-flash its
 //! full-history DSA layers only (the SWA-512 rings keep their own record, RFC C2). A family
 //! binds a [`BmsRank`] only when its launch stores BMS pages, which needs the BMS programs: a
 //! launch without them was refused before any allocation (`hy4_records::require_installed`).
@@ -11,13 +12,13 @@ use std::rc::Rc;
 
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{BmsStaging, MlaKvLayout};
-use cuteafd_ffi::programs::{BoundProgram, Programs, Scalar};
+use cuteafd_ffi::programs::Programs;
 use cuteafd_ffi::{CuteafdDeviceBuffer, CuteafdHostBuffer};
 use cuteafd_loader::families::hy4_bms::{BmsOwners, BmsPrograms};
 use cuteafd_loader::families::hy4_common::PAGE_ROWS;
 
 use super::weights::slice_buf;
-use crate::shared::bms_kernels::{bind_mla, MlaSealLayer, MlaSealer, MLA_OPEN_WRITE_POINTERS, MLA_SEAL_POINTERS};
+use crate::shared::bms_kernels::{bind_mla, MlaOpenWrite, MlaPrograms, MlaSealLayer, ProgramSealer, RankSealer, SealPages};
 use crate::shared::bms_seal::{BmsPageSealer, BmsSeal, PrefillSealer, SealSite};
 use crate::shared::memory::device::{Allocation, Device, Event, Stream};
 use crate::shared::memory::receipts::Inventory;
@@ -41,20 +42,22 @@ pub(crate) fn call_ends(units: &[Unit], starts: &[usize]) -> Vec<usize> {
     ends
 }
 
-/// One rank's BMS launch state (sparkinfer `MlaBmsOpenWrite`, `MlaBmsSeal`): the open-page
-/// writer, the seal, the writer operands ([`BmsOwners`]) and their pinned upload source.
+/// One rank's BMS launch state (the shared MLA Option (a) programs): the open-page writer, the
+/// staging and launch-row seals, the writer operands ([`BmsOwners`]) and their pinned upload
+/// source.
 pub(crate) struct BmsRank<'a> {
+    /// Before the storage they write, so they drop first (`RankSealer::mla`'s contract).
+    open_write: MlaOpenWrite<'a>,
+    sealer: ProgramSealer<'a>,
     device: Device<'a>,
     stream: Rc<Stream<'a>>,
     cache: Rc<dyn BmsCache + 'a>,
     layers: usize,
     family: &'static str,
     gpu: usize,
-    open_write: BoundProgram<'a>,
     owners: BmsOwners,
     operands: Allocation<'a>,
     seal_list: Allocation<'a>,
-    sealer: MlaSealer<'a>,
     uploads: RefCell<HostAllocation<'a>>,
     /// The last upload into each wave's staging slots: a pinned region is rewritten only after
     /// its previous copy completed.
@@ -62,8 +65,9 @@ pub(crate) struct BmsRank<'a> {
 }
 
 impl<'a> BmsRank<'a> {
-    /// Bind the BMS writer and seal of target `prefix` (their records checked like every KV
-    /// program) over this rank's admitted `owners`; `family` names the owners.
+    /// Bind the BMS writer and seals of target `prefix` (their operands, scalars and page
+    /// geometry checked by the shared MLA binding) over this rank's admitted `owners`; `family`
+    /// names the owners. A launch-row seal reads the pre-pass's latent rows of the launch.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(family: &'static str, prefix: &str, gpu: usize, stream: Rc<Stream<'a>>, cache: Rc<dyn BmsCache + 'a>,
         layers: usize, programs: &Programs<'a>, layout: MlaKvLayout, owners: BmsOwners) -> Result<Self> {
@@ -74,19 +78,21 @@ impl<'a> BmsRank<'a> {
         ensure!(staging == owners.staging && staging.layers == layers,
             "{family} BMS staging {staging:?} is not the admitted {:?}", owners.staging);
         let bms = BmsPrograms::new(prefix, layout).context("BMS rank of a non-BMS record")?;
-        let open_write = bind_mla(programs, &bms.open_write, MLA_OPEN_WRITE_POINTERS, layout)?;
-        let seal = bind_mla(programs, &bms.seal, MLA_SEAL_POINTERS, layout)?;
+        let MlaPrograms { open_write, seals } = bind_mla(device, programs, &bms.shared, bms.owner, owners.rows)?;
         let operands = Allocation::new(device, owners.operands.bytes(), Tag::workspace("hy4/bms-operands"))?;
         let seal_list = Allocation::new(device, usize::try_from(owners.seal_bytes()?)?, Tag::workspace("hy4/bms-seal-list"))?;
         let uploads = HostAllocation::new(device.library, owners.uploads.bytes(), Tag::staging("hy4/bms-uploads"))?;
-        let seal_layers = (0..layers).map(|layer| Ok(MlaSealLayer {
-            staging: staging_layer(staging_buffer, staging, layer)?.ptr, bank: cache.bms_bank(layer)?.ptr,
-        })).collect::<Result<Vec<_>>>()?;
-        // SAFETY: the seal list is this rank's allocation and the staging and banks the cache's
-        // admitted owners, all on `device`; this rank holds both (and the cache's `Rc`) for the
-        // sealer's lifetime.
-        let sealer = unsafe { MlaSealer::new(device, stream.raw, seal, seal_list.buffer, seal_layers, staging,
-            owners.sequences, PAGE_ROWS)? };
+        let latent = owners.operands.view("latent").context("BMS operand view latent missing")?;
+        let launch_rows = slice_buf(operands.buffer, latent.offset(), latent.bytes())?.ptr;
+        let seal_layers = (0..layers).map(|layer| Ok(Some(MlaSealLayer {
+            staging: staging_layer(staging_buffer, staging, layer)?.ptr, rows: launch_rows, bank: cache.bms_bank(layer)?,
+        }))).collect::<Result<Vec<_>>>()?;
+        // SAFETY: the seal list and the latent rows are this rank's allocations and the staging
+        // and banks the cache's admitted owners, all on `device`; this rank holds both (and the
+        // cache's `Rc`) for the sealer's lifetime. BMS launches keep every page on one GPU.
+        let rank = unsafe { RankSealer::mla(device, stream.raw, seals, seal_list.buffer, i64::try_from(staging.slot_bytes()? / 2)?,
+            seal_layers, SealPages::Whole { pool_rows: PAGE_ROWS })? };
+        let sealer = ProgramSealer::new(vec![rank]);
         let uploaded = (0..owners.waves).map(|_| Event::new(device)).collect::<Result<_>>()?;
         Ok(Self { device, stream, cache, layers, family, gpu, open_write, owners, operands, seal_list, sealer,
             uploads: RefCell::new(uploads), uploaded: RefCell::new(uploaded) })
@@ -111,18 +117,19 @@ impl<'a> BmsRank<'a> {
         Ok([self.operand("latent")?.ptr, self.operand("rope")?.ptr])
     }
 
-    /// Write `rows` rows of BMS layer `layer` for wave slot `wave` into `bank` from the pre-pass's
-    /// rows: K1 records at `physical_slots` (`i64`), every row staged at its uploaded slot.
+    /// Write `rows` rows of BMS layer `layer` for wave slot `wave` into its bank from the
+    /// pre-pass's rows: K1 records at `physical_slots` (`i64`), each row of an open page staged
+    /// at its uploaded slot.
     pub(crate) fn open_write(&self, layer: usize, wave: usize, physical_slots: *mut c_void, rows: usize) -> Result<()> {
         ensure!(layer < self.layers && wave < self.owners.waves && (1..=self.owners.rows).contains(&rows),
             "BMS open-page write outside layer {layer}, wave {wave}, {rows} rows");
         let (buffer, staging) = self.cache.bms_staging().context("BMS rank without open-page staging")?;
-        let pointers = [self.operand("latent")?.ptr, self.operand("rope")?.ptr, self.cache.bms_bank(layer)?.ptr,
-            staging_layer(buffer, staging, layer)?.ptr, physical_slots, self.operand(&format!("slots.{wave}"))?.ptr];
-        let scalars = [Scalar::I64(i64::try_from(staging.slot_bytes()? / 2)?), Scalar::I32(i32::try_from(rows)?)];
+        let [latent, rope] = self.latent_rope()?;
+        let (stride, slots) = (i64::try_from(staging.slot_bytes()? / 2)?, self.operand(&format!("slots.{wave}"))?.ptr);
         // SAFETY: every operand is admitted device memory of this rank, alive with the engine; the
         // writer reads the pre-pass's rows and the uploaded slots in stream order.
-        self.device.run(|| unsafe { self.open_write.launch(&pointers, &scalars, self.stream.raw) })
+        self.device.run(|| unsafe { self.open_write.launch(latent, rope, self.cache.bms_bank(layer)?,
+            staging_layer(buffer, staging, layer)?.ptr, physical_slots, slots, stride, rows, self.stream.raw) })
     }
 
     /// Upload the staging slot of each row of wave slot `wave`, before the wave's writers run.
@@ -152,11 +159,12 @@ impl<'a> BmsRank<'a> {
         event.record(&self.stream)
     }
 
-    /// Each row's staging slot of a launch: `(request slot, rows, prefill call end and first
-    /// launch row)` per member ([`crate::shared::bms_kernels::mla_staging_slots`]).
-    pub(crate) fn staging_slots(&self, members: impl IntoIterator<Item = (usize, Range<usize>, Option<(usize, usize)>)>)
+    /// Each row's staging slot of a launch: `(request slot, rows, prefill call end)` per member
+    /// ([`crate::shared::bms_kernels::mla_staging_slots`]; `-1`: a row its unit seals from the
+    /// launch's own rows).
+    pub(crate) fn staging_slots(&self, members: impl IntoIterator<Item = (usize, Range<usize>, Option<usize>)>)
         -> Result<Vec<i32>> {
-        crate::shared::bms_kernels::mla_staging_slots(self.owners.sequences, members)
+        crate::shared::bms_kernels::mla_staging_slots(members)
     }
 }
 
@@ -205,6 +213,36 @@ mod tests {
             UnitSegment { sequence: *sequence, rows, tokens: tokens.clone(), prompt_end: false, snapshot: false, head: false }
         }).collect::<Vec<_>>();
         Unit { index, sequence: segments[0].sequence, rows: 0..row, segments, layers: 0..78, slot: index % 2, barrier: false }
+    }
+
+    /// The programs a Hy4 or Hy4-flash rank binds (TP1 and TP2 targets, both records) are the
+    /// landed SparkInfer Option (a) exports (1a2dfed64f), at the shared binding's operands,
+    /// `lli` / `li` scalars and page geometry.
+    #[test]
+    fn bms_ranks_bind_the_landed_option_a_exports() {
+        use crate::shared::bms_kernels::{check_mla, mla_fixture, mla_fixture_spec};
+        use cuteafd_core::MlaBmsProgram;
+        let fixture = mla_fixture();
+        let mut bound = 0;
+        for (family, prefix) in [("hy4", "hy4"), ("hy4", "hy42"), ("hy4_flash", "hy4f"), ("hy4_flash", "hy4f2")] {
+            for layout in [MlaKvLayout::I4m, MlaKvLayout::I4mRopeI8] {
+                let bms = BmsPrograms::new(prefix, layout).unwrap();
+                for (name, program) in bms.shared.iter().zip(MlaBmsProgram::ALL) {
+                    let entry = fixture.iter().find(|entry| entry["name"] == name.as_str()).unwrap_or_else(|| panic!("{name} not exported"));
+                    assert_eq!(entry["family"], family, "{name}");
+                    bms.owner.check_entry(program, entry).unwrap();
+                    let spec = mla_fixture_spec(name);
+                    // Hy4's widest launch: 4096 rows (the exports' capacity).
+                    check_mla(&spec, name, program, bms.owner, 4096).unwrap();
+                    assert_eq!(spec.pointers, program.pointers(), "{name}");
+                    assert_eq!(spec.scalar_kinds, program.scalar_kinds(), "{name}");
+                    // Each export also passes the record check every Hy4 KV program takes.
+                    layout.require_program_record(name, &spec.geometry).unwrap();
+                    bound += 1;
+                }
+            }
+        }
+        assert_eq!(bound, fixture.iter().filter(|entry| entry["family"] == "hy4" || entry["family"] == "hy4_flash").count());
     }
 
     #[test]

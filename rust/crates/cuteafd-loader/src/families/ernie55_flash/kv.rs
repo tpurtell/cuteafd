@@ -74,7 +74,8 @@ impl KvFormats {
 /// Exported writer and reader for one resident MLA owner. The KV-A projection
 /// stride follows physical checkpoint storage independently of the cache record. A BMS record
 /// is written in two steps: the BF16 latent and RoPE pre-pass named here, then its open-page
-/// writer ([`mla_bms_programs`]).
+/// writer ([`mla_bms_programs`]); the pre-pass's latent rows are also the launch rows its
+/// launch-row seal reads.
 pub fn mla_program_names(format: MlaKvLayout, stride: usize) -> [String; 2] {
     let tag = format.program_tag();
     let suffix = if stride == 640 { "_s640" } else { "" };
@@ -83,12 +84,14 @@ pub fn mla_program_names(format: MlaKvLayout, stride: usize) -> [String; 2] {
     [writer, format!("ernie55_mla_attention_{tag}")]
 }
 
-/// A BMS record's open-page writer and page seal (sparkinfer `MlaBmsOpenWrite`, `MlaBmsSeal`);
-/// `None` for every other record.
-pub fn mla_bms_programs(format: MlaKvLayout) -> Option<[String; 2]> {
-    use cuteafd_core::{bms_mla_program_name, KV_BMS_MLA_OPEN_WRITE_STEM, KV_BMS_MLA_SEAL_STEM};
-    format.is_bms().then(|| [bms_mla_program_name("ernie55", KV_BMS_MLA_OPEN_WRITE_STEM, format),
-        bms_mla_program_name("ernie55", KV_BMS_MLA_SEAL_STEM, format)])
+/// The latent pages of a BMS record (every ERNIE MLA owner carries a RoPE key); `None` for every
+/// other record.
+pub fn mla_bms_owner(format: MlaKvLayout) -> Option<cuteafd_core::MlaSealOwner> { cuteafd_core::MlaSealOwner::new(format, true) }
+
+/// A BMS record's open-page writer, staging seal and launch-row seal (the shared MLA Option (a)
+/// programs, [`cuteafd_core::MlaBmsProgram::ALL`]); `None` for every other record.
+pub fn mla_bms_programs(format: MlaKvLayout) -> Option<[String; 3]> {
+    Some(mla_bms_owner(format)?.names("ernie55", cuteafd_core::MlaBmsNames::Tag))
 }
 
 /// Bytes one token takes in an MLA-DSA bank: its record, plus its share of the block

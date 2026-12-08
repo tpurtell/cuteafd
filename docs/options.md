@@ -1654,9 +1654,10 @@ GLM 5.3 / ML4 (`MLA_KV_CACHE=i4m`, `i4m:i8`) and GLM Flash (`i4m`; its NoPE reco
 RoPE key), whose launches resolve them and which the key table above lists once the BMS kernels
 are exported: until the image's
 `PROGRAMS.json` has the record's `_kvi4m`/`_kvi4m_i8` writers, readers and gathers and, per
-latent page geometry, SparkInfer's open-page writer and seal (`glm_mla_bms_open_write_kvi4m_i8`
-and `glm_mla_bms_seal_kvi4m_i8`; ML4 adds `_nope_kvi4m` ones; GLM Flash
-`glmf_mla_bms_{open_write,seal}_kvi4m`) at SparkInfer's operands and page geometry, the launch
+latent page geometry, SparkInfer's open-page writer, staging seal and launch-row seal
+(`glm_mla_bms_open_write_kvi4m_i8`, `glm_mla_bms_seal_kvi4m_i8` and
+`glm_mla_bms_seal_from_kvi4m_i8`; ML4 adds `_nope_kvi4m` ones; GLM Flash
+`glmf_mla_bms_{open_write,seal,seal_from}_kvi4m`) at SparkInfer's operands, scalars and page geometry, the launch
 is refused before any allocation, naming every absent or mismatched program. GLM pages are BMS pages whole (64 records, then 4 headers), Flash's 256-row units hold
 four of them, and `ATTENTION_PLACEMENT=context` is refused with BMS pages. GLM 5.3 / ML4 with BMS
 pages resume prefix snapshots at sealed page boundaries only; GLM Flash marks carry the open
@@ -1666,10 +1667,12 @@ so `i4m` pairs with `SWA_KV_CACHE=i8` and stores `i8` rings, `i4m:i8` stores `i8
 their BMS admission and seal plan wired: `cuteafd plan`, the launcher and serve refuse these
 values with "`<family>` MLA_KV_CACHE=`<value>` needs BMS kernels this build does not export",
 listing the programs absent from `PROGRAMS.json`. Their writers are the family's BF16 latent
-pre-pass then the shared MLA open-page writer (`<prefix>_mla_bms_open_write_<tag>`, sealed by
-`<prefix>_mla_bms_seal_<tag>`), which stages every row: a launch adds one scratch staging slot per
-64 rows it can run to the request slots, and the seal list (`kv bms seal list`) is charged beside
-the staging. ERNIE BMS also refuses `ATTENTION_PLACEMENT=context` (no ContextSplit page writer; use
+pre-pass then the shared MLA open-page writer (`<prefix>_mla_bms_open_write_<tag>`), which stages
+one open page per request slot and layer; a page seals from that staging
+(`<prefix>_mla_bms_seal_<tag>`) or, when a prefill unit holds it whole, from the launch's own latent
+rows (`<prefix>_mla_bms_seal_from_<tag>`), and the seal list (`kv bms seal list`, 16 B an entry as
+for the GQA families) is charged beside the staging. Every MLA family binds these three programs
+through one shared check of their operands, scalars and page geometry. ERNIE BMS also refuses `ATTENTION_PLACEMENT=context` (no ContextSplit page writer; use
 `layers` on two RTX), and Hy4 and Hy4-flash BMS run on one GPU. BMS launches never pack prefill
 calls, and a call resuming mid-page runs that page's rows as its own first unit. All of these
 families, GLM included, still refuse a BMS launch at engine startup when every program is

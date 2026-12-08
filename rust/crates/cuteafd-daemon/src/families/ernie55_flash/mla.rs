@@ -57,8 +57,12 @@ impl<'a> MlaNative<'a> {
         let mut loaded = BTreeMap::new();
         let [rank_pack, attention] = mla_program_names(format, stride);
         let extra = context_split.then(|| cuteafd_loader::families::ernie55_flash::programs::context_contracts(format));
+        // The shared MLA Option (a) programs are validated here like every contract and bound
+        // once, through the shared binding (`CacheRank::bind_bms`).
+        let shared = cuteafd_loader::families::ernie55_flash::kv::mla_bms_programs(format);
         for c in contracts(format, stride).into_iter().chain(extra.into_iter().flatten()) {
             c.validate(programs.spec(&c.name)?, rows, context)?;
+            if shared.as_ref().is_some_and(|names| names.contains(&c.name)) { continue; }
             let program = programs.bound(&c.name, c.pointers)?;
             loaded.insert(c.name, program);
         }
@@ -119,21 +123,6 @@ impl<'a> MlaNative<'a> {
     pub unsafe fn bms_latent(&self, b: [Buffer; 9], rows: usize, stream: &Stream<'_>) -> Result<()> {
         ensure!(self.format.is_bms(), "ERNIE BMS pre-pass on a non-BMS record");
         unsafe { self.row_launch(&self.rank_pack, b, rows, stream) }
-    }
-
-    /// The open-page writer (sparkinfer `MlaBmsOpenWrite`,
-    /// [`cuteafd_core::KV_BMS_MLA_OPEN_WRITE_POINTERS`]): the pre-pass's latent and RoPE rows,
-    /// one layer's bank and staging, each row's `i64` physical slot and staging slot;
-    /// `staging_stride` BF16 elements per staging slot.
-    ///
-    /// # Safety
-    /// The operands are this rank's admitted views on `stream`, the pre-pass and slot uploads
-    /// ordered before this launch.
-    pub unsafe fn bms_open_write(&self, b: [Buffer; 6], rows: usize, staging_stride: i64, stream: &Stream<'_>) -> Result<()> {
-        let [open_write, _] = cuteafd_loader::families::ernie55_flash::kv::mla_bms_programs(self.format)
-            .context("ERNIE BMS writer on a non-BMS record")?;
-        ensure!((1..=self.rows).contains(&rows), "ERNIE BMS writer rows");
-        unsafe { self.launch(&open_write, b, &[Scalar::I64(staging_stride), Scalar::I32(i32::try_from(rows)?)], stream) }
     }
 
     /// # Safety
@@ -495,6 +484,34 @@ impl Drop for AttentionUnit<'_> {
 
 #[cfg(test)]
 mod tests {
+    /// The BMS programs an ERNIE rank binds are the landed SparkInfer Option (a) exports
+    /// (1a2dfed64f): each passes its loader contract and the shared MLA binding's check of its
+    /// operands, `lli` / `li` scalars and page geometry.
+    #[test]
+    fn bms_ranks_bind_the_landed_option_a_exports() {
+        use crate::shared::bms_kernels::{check_mla, mla_fixture, mla_fixture_spec};
+        use cuteafd_core::{MlaBmsProgram, MlaKvLayout};
+        use cuteafd_loader::families::ernie55_flash::kv::{mla_bms_owner, mla_bms_programs};
+        let fixture = mla_fixture();
+        let mut bound = 0;
+        for format in [MlaKvLayout::I4m, MlaKvLayout::I4mRopeI8] {
+            let (names, owner) = (mla_bms_programs(format).unwrap(), mla_bms_owner(format).unwrap());
+            let contracts = cuteafd_loader::families::ernie55_flash::programs::mla_contracts(format, 640);
+            for (name, program) in names.iter().zip(MlaBmsProgram::ALL) {
+                let entry = fixture.iter().find(|entry| entry["name"] == name.as_str()).unwrap_or_else(|| panic!("{name} not exported"));
+                assert_eq!(entry["family"], "ernie55_flash", "{name}");
+                owner.check_entry(program, entry).unwrap();
+                let spec = mla_fixture_spec(name);
+                check_mla(&spec, name, program, owner, 4096).unwrap();
+                let contract = contracts.iter().find(|contract| contract.name == *name).unwrap();
+                assert_eq!(contract.pointers, program.pointers(), "{name}");
+                contract.validate(&spec, 4096, 65536).unwrap();
+                bound += 1;
+            }
+        }
+        assert_eq!(bound, fixture.iter().filter(|entry| entry["family"] == "ernie55_flash").count());
+    }
+
     use super::*;
 
     #[test]
