@@ -70,6 +70,10 @@ impl<'a> Workspace<'a> {
         Self::new_with_layout(stream, ranks, rows, context, head_rows, layout)
     }
 
+    pub(super) fn matches_candidate(&self, candidate: &RankCandidate) -> bool {
+        self._arena.layout() == &candidate.workspace && self.bms_staging_slots.is_some()
+    }
+
     /// Private startup constructor from the explicit candidate plan. The
     /// public engine remains refused before selecting this path.
     pub(super) fn new_bms_candidate(

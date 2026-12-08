@@ -2,21 +2,19 @@
 use super::{
     backend::{bucket_rows, VERIFY_ROWS_PER_SEQUENCE},
     batch::{decode_stride_ladder, Tables},
+    bms::PreparedStep,
     graphs::{decode_step_keys, Graphs, Key},
     prefix::Prefix,
     programs::RankPrograms,
-    rank::Rank,
+    rank::{Rank, RankBms},
     storage::{Cache, CacheLayout},
     weights::Weights,
     workspace::Workspace,
 };
 use crate::shared::prefill_pipeline::{self, FfnRoute, PrefillHooks, Unit, UnitSegment};
 use crate::shared::{
-    decode_graph::{
-        self,
-        census::LaunchCoverage,
-        device::Cycle,
-    },
+    bms_kernels::SealPrograms,
+    decode_graph::{self, census::LaunchCoverage, device::Cycle},
     memory::{
         device::{Allocation, Device, Stream},
         receipts::{Census, Inventory},
@@ -30,7 +28,11 @@ use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::memory_layout::{Category, Tag};
 use cuteafd_ffi::{peer_exchange::PeerPlane, programs::Programs, CuteafdDeviceBuffer as B};
 use cuteafd_loader::{
-    families::lfm3::{cache::KvFormats, Config},
+    families::lfm3::{
+        bms_admission::{CandidateAdmission, RequestShape},
+        cache::KvFormats,
+        Config,
+    },
     placement::planner::{CoordinatorDevices, Lifetime, PhaseOrder},
     plan::Checkpoint,
 };
@@ -126,7 +128,7 @@ impl<'a> Engine<'a> {
                 && cap.sequences <= i32::MAX as usize,
             "invalid LFM3 admitted capacities"
         );
-        let decode_lane_bytes = decode_lane_bytes(cap.head_rows, cap.rows)?;
+        decode_lane_bytes(cap.head_rows, cap.rows)?;
         // reduce_receive_sizes is also the shared admission extent; validate
         // the multiplication before constructing its two receive slots.
         cap.rows.checked_mul(4096).context("LFM3 receive extent overflow")?;
@@ -178,10 +180,142 @@ impl<'a> Engine<'a> {
             rank.initialize_rope(&cfg)?;
             ranks.push(rank);
         }
+        Self::finish_open(ranks, cap)
+    }
+
+    /// Assemble an explicitly prepared BMS candidate from already-bound,
+    /// admitted and retained rank owners. This is not a serving admission
+    /// path: the caller supplies the private rank allocations and owner plan.
+    /// No public Engine::open or graph route calls this constructor.
+    pub(super) fn from_bms_candidate_ranks(
+        ranks: Vec<Rank<'a>>,
+        cap: &Capacity,
+        shape: RequestShape,
+        admission: &CandidateAdmission,
+    ) -> Result<Self> {
+        let world = ranks.len();
+        ensure!(
+            matches!(world, 1 | 2)
+                && admission.ranks.len() == world
+                && shape.prefill_waves == 1
+                && shape.pages == cap.pages
+                && shape.slots == cap.sequences
+                && shape.mark_slots == cap.marks
+                && shape.rows == cap.rows
+                && shape.head_rows == cap.head_rows
+                && shape.context == cap.context,
+            "LFM3 BMS candidate ranks differ from admitted shape"
+        );
+        let library = ranks[0].stream.device.library;
+        for (index, (rank, expected)) in ranks.iter().zip(&admission.ranks).enumerate() {
+            let layout = &rank.cache.layout;
+            let plan = layout
+                .bms
+                .as_ref()
+                .context("LFM3 candidate rank lacks BMS layout")?;
+            let buffers = rank
+                .cache
+                .bms
+                .as_ref()
+                .context("LFM3 candidate rank lacks BMS allocations")?;
+            let device = &rank.stream.device;
+            ensure!(
+                rank.index == index
+                    && std::ptr::eq(library, device.library)
+                    && rank.programs.bms_full == Some(expected.full.layout)
+                    && plan.full_layout() == expected.full.layout
+                    && plan.staging() == expected.full.staging
+                    && plan.launch_rows == expected.launch
+                    && plan.seal_list == expected.seals
+                    && rank.weights.blocks.len() == layout.layers.len()
+                    && rank
+                        .weights
+                        .blocks
+                        .iter()
+                        .zip(&layout.layers)
+                        .all(|(b, p)| matches!(
+                            (&b.operator, p),
+                            (
+                                super::weights::Operator::Conv { .. },
+                                super::storage::Plane::Conv { .. }
+                            ) | (
+                                super::weights::Operator::Gqa { sliding: true, .. },
+                                super::storage::Plane::Sliding { .. }
+                            ) | (
+                                super::weights::Operator::Gqa { sliding: false, .. },
+                                super::storage::Plane::Paged { .. }
+                            )
+                        ))
+                    && layout.identity == admission.identity
+                    && layout.pages == cap.pages
+                    && layout.slots == cap.sequences
+                    && layout.page_bytes == expected.full.page_bytes
+                    && layout.active == expected.active
+                    && layout.mark_bytes == expected.mark_bytes
+                    && rank.cache.mark_slots == cap.marks
+                    && rank.work.capacity == cap.rows
+                    && rank.work.context == cap.context
+                    && rank.work.head_rows == cap.head_rows
+                    && rank.work.kv_heads == 4 / world
+                    && rank.work.heads == 16 / world
+                    && rank.work.matches_candidate(expected),
+                "LFM3 BMS rank differs from admitted owners"
+            );
+            let requested = |name: &str| -> Result<usize> {
+                Ok(usize::try_from(
+                    expected
+                        .owners
+                        .iter()
+                        .find(|c| c.after.id == format!("lfm3.r{index}.{name}"))
+                        .with_context(|| format!("missing LFM3 BMS admitted owner {name}"))?
+                        .after
+                        .bytes,
+                )?)
+            };
+            ensure!(
+                rank.cache.paged.buffer.bytes == requested("full")?
+                    && rank.cache.live.buffer.bytes == requested("active")?
+                    && rank.cache.marks.as_ref().map_or(0, |a| a.buffer.bytes)
+                        == if cap.marks == 0 {
+                            0
+                        } else {
+                            requested("marks")?
+                        }
+                    && buffers.staging.buffer.bytes == requested("bms_staging")?
+                    && buffers.launch_rows.buffer.bytes == requested("bms_launch_rows")?
+                    && buffers.seal_list.buffer.bytes == requested("bms_seal_list")?,
+                "LFM3 BMS retained physical buffer request mismatch"
+            );
+            let gpu = library.cuda_device_info(device.id)?;
+            ensure!(
+                gpu.cuda_available != 0
+                    && gpu.integrated == 0
+                    && (gpu.compute_capability_major, gpu.compute_capability_minor) == (12, 0),
+                "LFM3 private BMS candidate requires discrete SM120"
+            );
+            rank.validate_full_attention_scratch()?;
+        }
+        if world == 2 {
+            let [a, b] = [ranks[0].stream.device.id, ranks[1].stream.device.id];
+            ensure!(
+                a != b && crate::shared::peer_split::probed_device(library, a, Some(b))? == Some(b),
+                "LFM3 private BMS TP2 requires native P2P"
+            );
+        }
+        Self::finish_open(ranks, cap)
+    }
+
+    fn finish_open(ranks: Vec<Rank<'a>>, cap: &Capacity) -> Result<Self> {
+        cap.rows
+            .checked_mul(4096)
+            .context("LFM3 receive extent overflow")?;
+        let world = ranks.len();
         let device = ranks[0].stream.device;
+        let library = device.library;
+        let decode_lane_bytes = decode_lane_bytes(cap.head_rows, cap.rows)?;
         let exchange = if world == 2 {
             let rank = |i: usize| RankDevice {
-                device: devices[i],
+                device: ranks[i].stream.device.id,
                 stream: ranks[i].stream.raw,
             };
             Some(device.run(|| {
@@ -339,6 +473,10 @@ impl<'a> Engine<'a> {
         &mut self,
         policy: &[cuteafd_loader::placement::graph_reserve::Resolved],
     ) -> Result<()> {
+        ensure!(
+            self.ranks.iter().all(|r| r.programs.bms_full.is_none()),
+            "LFM3 BMS candidate is ungraphed only"
+        );
         self.graphs = Graphs::new(&self.ranks, policy)?;
         Ok(())
     }
@@ -560,6 +698,10 @@ impl<'a> Engine<'a> {
         prewarm: bool,
         mode: &'static str,
     ) -> Result<()> {
+        ensure!(
+            self.ranks.iter().all(|r| r.programs.bms_full.is_none()),
+            "LFM3 BMS requires explicit candidate eager runner"
+        );
         let layers = self.ranks[0].weights.blocks.len();
         let unit_rows = self.ranks[0].work.capacity;
         ensure!(
@@ -591,7 +733,15 @@ impl<'a> Engine<'a> {
         let unit = step_unit(segments, tokens.len(), layers);
         if let Some((bank, cycle)) = self.graphs.as_ref().zip(cycle) {
             bank.cycle(&self.ranks, cycle, || {
-                self.run_single_unit(tables, tokens, &unit, Some(bank), defer_last_finish, prewarm, mode)
+                self.run_single_unit(
+                    tables,
+                    tokens,
+                    &unit,
+                    Some(bank),
+                    defer_last_finish,
+                    prewarm,
+                    mode,
+                )
             })
         } else {
             self.run_single_unit(tables, tokens, &unit, None, defer_last_finish, false, mode)
@@ -812,6 +962,140 @@ impl<'a> Engine<'a> {
         // A failed ordinary synchronize also enters the submission retirement
         // path instead of letting the caller release request state first.
         self.execute(|| self.drain_ranks())
+    }
+}
+
+/// Candidate-only eager runner borrowing its actual admitted engine. The
+/// exclusive per-rank BMS owner forbids another writer before this unit's
+/// prefill seals or committed decode seals have completed. No graph bank.
+pub(super) struct BmsRunner<'e, 'a> {
+    engine: &'e Engine<'a>,
+    ranks: Vec<RankBms<'e, 'a>>,
+}
+
+impl<'e, 'a> BmsRunner<'e, 'a> {
+    pub fn new(engine: &'e mut Engine<'a>, seals: Vec<SealPrograms<'a>>) -> Result<Self> {
+        let engine: &'e Engine<'a> = &*engine;
+        ensure!(
+            engine.graphs.is_none()
+                && !engine.ranks.is_empty()
+                && engine.ranks.len() == seals.len()
+                && engine.ranks.iter().all(|r| r.programs.bms_full.is_some()),
+            "LFM3 private eager runner needs exactly one BMS sealer per rank and no graph bank"
+        );
+        let ranks = engine.execute(|| {
+            engine
+                .ranks
+                .iter()
+                .zip(seals)
+                .map(|(rank, programs)| {
+                    // SAFETY: engine owns rank allocations/streams and its terminal path drains
+                    // before their retirement. The runner has no graph entry and drains every unit.
+                    unsafe { rank.prepare_bms_rank(programs) }
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
+        Ok(Self { engine, ranks })
+    }
+
+    pub fn engine(&self) -> &Engine<'a> {
+        self.engine
+    }
+
+    pub fn abort_publication(&self) {
+        decode_graph::fatal_drain(self.engine.shutdown(), "LFM3 BMS publication failure");
+    }
+
+    /// One prepared page-bounded packed unit, one wave. Existing rank operators,
+    /// TP reductions, FFN and terminal block/head math are reused verbatim.
+    /// The caller publishes placement frontiers only after this method returns.
+    pub fn run_unit(
+        &mut self,
+        prepared: &PreparedStep<'_>,
+        tokens: &[u32],
+        head: Option<Range<usize>>,
+        committed: &[(i32, usize)],
+    ) -> Result<Option<B>> {
+        let e = self.engine;
+        let rows = prepared.tables().positions.len();
+        let live = prepared
+            .tables()
+            .positions
+            .iter()
+            .take_while(|&&p| p >= 0)
+            .count();
+        let layers = e.ranks[0].weights.blocks.len();
+        ensure!(
+            e.graphs.is_none()
+                && rows > 0
+                && live > 0
+                && rows == tokens.len()
+                && e.ranks
+                    .iter()
+                    .all(|r| rows <= r.work.capacity && r.weights.blocks.len() == layers)
+                && layers > 0
+                && prepared.tables().positions[live..].iter().all(|&p| p == -1)
+                && head.as_ref().is_none_or(|h| !h.is_empty()
+                    && h.end <= live
+                    && e.ranks.iter().all(|r| h.len() <= r.work.head_rows)),
+            "LFM3 private BMS runner requires one admitted packed unit and head range"
+        );
+        // Validate decode frontiers before any upload/launch as well as at commit.
+        prepared.validate_commit(committed)?;
+        e.execute(|| {
+            let mut steps = self
+                .ranks
+                .iter_mut()
+                .map(|rank| rank.begin(prepared, tokens))
+                .collect::<Result<Vec<_>>>()?;
+            for rank in &e.ranks {
+                rank.embed(
+                    rows,
+                    if e.exchange.is_some() {
+                        rank.work.delta
+                    } else {
+                        rank.work.hidden
+                    },
+                )?;
+            }
+            e.reduce(rows, true)?;
+            let sum = |rank: &Rank<'_>| {
+                if e.exchange.is_some() {
+                    rank.work.norm
+                } else {
+                    rank.work.delta
+                }
+            };
+            for layer in 0..layers {
+                for (rank, step) in e.ranks.iter().zip(&mut steps) {
+                    step.operator_partial(layer, (layer > 0).then_some(sum(rank)))?;
+                }
+                e.reduce(rows, false)?;
+                for rank in &e.ranks {
+                    rank.ffn_partial(layer, rows, sum(rank))?;
+                }
+                e.reduce(rows, false)?;
+            }
+            for rank in &e.ranks {
+                rank.finish_block(layers - 1, rows, sum(rank))?;
+            }
+            let logits = head
+                .map(|range| e.head_inner(range, live, None, None, false, e.mode_label()))
+                .transpose()?;
+            // All eager target rows have been chosen for commit, and no
+            // placement length or prefix publication has occurred yet.
+            for step in steps {
+                if prepared.is_prefill() {
+                    step.finish_prefill()?;
+                } else {
+                    step.commit_decode(committed)?;
+                }
+            }
+            // Every rank's native seal and model work must finish before the
+            // backend publishes the new frontier (or copies a prefix mark).
+            e.drain_ranks()?;
+            Ok(logits)
+        })
     }
 }
 

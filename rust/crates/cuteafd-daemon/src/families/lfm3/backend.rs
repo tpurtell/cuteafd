@@ -1,10 +1,13 @@
 //! Target-only backend for the common request, sampling, scoring and prefix scheduler.
 use super::{
     batch::{Placement as Address, Tables},
-    engine::Engine,
+    bms::PreparedStep,
+    engine::{BmsRunner, Engine},
     prefix::{Placement, Prefix},
+    storage::CacheLayout,
 };
 use crate::shared::{
+    bms_kernels::SealPrograms,
     decode_graph::device::Cycle,
     prefill_packing::{Limits, MemberOutcome, PackingMode},
     prefill_pipeline::UnitSegment,
@@ -24,7 +27,87 @@ use cuteafd_engine::{
     prefix::{PrefixCache, PrefixConfig, PrefixFamily, RefPagePool},
 };
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
-use std::{cell::RefCell, collections::HashSet, path::Path, rc::Rc};
+use std::{cell::RefCell, collections::HashSet, ops::Range, path::Path, rc::Rc};
+
+/// The actual LFM3 table builder used by legacy and candidate paths. The
+/// candidate calls it with a live pool witness, one eager unit, no graph cycle.
+fn pack_rows(
+    cap: &CacheLayout,
+    context: usize,
+    served_context: usize,
+    members: &[(&Placement, &[u32])],
+    pool: Option<&RefPagePool>,
+    for_decode: bool,
+    padded_rows: usize,
+    cycle: Option<Cycle>,
+) -> Result<(usize, Vec<UnitSegment>, Tables, Vec<u32>)> {
+    let mut segments = Vec::with_capacity(members.len());
+    let mut tokens = Vec::new();
+    let mut written = HashSet::new();
+    for (id, (p, input)) in members.iter().enumerate() {
+        let start = tokens.len();
+        let end = p
+            .len
+            .checked_add(input.len())
+            .context("LFM3 sequence overflow")?;
+        ensure!(
+            !input.is_empty() && end <= served_context,
+            "invalid LFM3 append"
+        );
+        let writes = p
+            .pages
+            .get(p.len / 64..end.div_ceil(64))
+            .context("LFM3 append lacks pages")?;
+        for &page in writes {
+            ensure!(
+                (page as usize) < cap.pages && written.insert(page),
+                "LFM3 writes overlap across packed members"
+            );
+            if let Some(pool) = pool {
+                ensure!(
+                    (page as usize) < pool.capacity() && pool.refs(page) == 1,
+                    "LFM3 append needs private writable pages"
+                )
+            }
+        }
+        tokens.extend_from_slice(input);
+        segments.push(UnitSegment {
+            sequence: id,
+            rows: start..tokens.len(),
+            tokens: p.len..end,
+            prompt_end: false,
+            snapshot: false,
+            head: false,
+        });
+    }
+    let count = tokens.len();
+    ensure!(
+        padded_rows >= count,
+        "LFM3 padded rows below live token count"
+    );
+    if padded_rows > count {
+        tokens.resize(padded_rows, 0);
+    }
+    let mut tables = Tables::new(
+        &segments,
+        padded_rows,
+        context,
+        cap.ring,
+        cap.pages,
+        cap.slots,
+        |id| {
+            Ok(Address {
+                slot: members[id].0.slot,
+                pages: &members[id].0.pages,
+            })
+        },
+    )?;
+    tables.decode = for_decode;
+    if for_decode || cycle.is_some() {
+        tables.decode_stride(cap.pages, context)?;
+    }
+    Ok((count, segments, tables, tokens))
+}
 
 #[derive(Default)]
 pub struct TargetOnly;
@@ -51,6 +134,10 @@ impl<'a> Runtime<'a> {
         host: Option<cuteafd_hostcache::config::Config>,
         packing: PackingMode,
     ) -> Result<Self> {
+        ensure!(
+            engine.ranks.iter().all(|r| r.programs.bms_full.is_none()),
+            "LFM3 BMS candidate does not implement public scheduler Backend"
+        );
         ensure!(
             decode_rows > 0
                 && engine
@@ -82,70 +169,16 @@ impl<'a> Runtime<'a> {
         cycle: Option<Cycle>,
     ) -> Result<(usize, Vec<UnitSegment>, Tables, Vec<u32>)> {
         let base = &self.engine.ranks[0];
-        let cap = &base.cache.layout;
-        let mut segments = Vec::with_capacity(members.len());
-        let mut tokens = Vec::new();
-        let mut written = HashSet::new();
-        for (id, (p, input)) in members.iter().enumerate() {
-            let start = tokens.len();
-            let end = p
-                .len
-                .checked_add(input.len())
-                .context("LFM3 sequence overflow")?;
-            ensure!(
-                !input.is_empty() && end <= self.served_context,
-                "invalid LFM3 append"
-            );
-            let writes = p
-                .pages
-                .get(p.len / 64..end.div_ceil(64))
-                .context("LFM3 append lacks pages")?;
-            for &page in writes {
-                ensure!(
-                    (page as usize) < cap.pages && written.insert(page),
-                    "LFM3 writes overlap across packed members"
-                );
-                if let Some(pool) = pool {
-                    ensure!(
-                        (page as usize) < pool.capacity() && pool.refs(page) == 1,
-                        "LFM3 append needs private writable pages"
-                    )
-                }
-            }
-            tokens.extend_from_slice(input);
-            segments.push(UnitSegment {
-                sequence: id,
-                rows: start..tokens.len(),
-                tokens: p.len..end,
-                prompt_end: false,
-                snapshot: false,
-                head: false,
-            });
-        }
-        let count = tokens.len();
-        ensure!(padded_rows >= count, "LFM3 padded rows below live token count");
-        if padded_rows > count {
-            tokens.resize(padded_rows, 0);
-        }
-        let mut tables = Tables::new(
-            &segments,
-            padded_rows,
+        pack_rows(
+            &base.cache.layout,
             base.work.context,
-            cap.ring,
-            cap.pages,
-            cap.slots,
-            |id| {
-                Ok(Address {
-                    slot: members[id].0.slot,
-                    pages: &members[id].0.pages,
-                })
-            },
-        )?;
-        tables.decode = for_decode;
-        if for_decode || cycle.is_some() {
-            tables.decode_stride(cap.pages, base.work.context)?;
-        }
-        Ok((count, segments, tables, tokens))
+            self.served_context,
+            members,
+            pool,
+            for_decode,
+            padded_rows,
+            cycle,
+        )
     }
     fn head(&self, range: std::ops::Range<usize>, live: usize) -> Result<DeviceLogits> {
         let rows = range.len();
@@ -204,6 +237,208 @@ impl<'a> Runtime<'a> {
             p.len += tokens.len()
         }
         Ok(Some(logits))
+    }
+}
+
+/// A caller's live placement witness captured when preparing this private
+/// eager unit. Both committed frontier and physical page generations must
+/// still match; the pool is borrowed during execution and no prefix/state
+/// publication occurs until every seal completes.
+pub(super) struct CandidateMember<'p> {
+    pub placement: &'p mut Placement,
+    pub tokens: &'p [u32],
+    pub start: usize,
+    pub slot: usize,
+    /// All prefix+append pages read or written by this unit, in logical order.
+    pub pages: &'p [(u32, u32)],
+    /// Whole-call final token frontier for prefill; None for decode.
+    pub call_end: Option<usize>,
+}
+
+fn validate_candidate_members(
+    members: &[CandidateMember<'_>],
+    pool: &RefPagePool,
+    context: usize,
+    decode: bool,
+) -> Result<usize> {
+    ensure!(
+        !members.is_empty() && !pool.is_parity() && pool.reserved() == 0,
+        "LFM3 candidate requires a nonempty uniform page pool/unit"
+    );
+    let mut total = 0usize;
+    let mut slots = HashSet::new();
+    for m in members {
+        let p = &*m.placement;
+        let end = p
+            .len
+            .checked_add(m.tokens.len())
+            .context("LFM3 candidate frontier overflow")?;
+        ensure!(
+            p.len == m.start
+                && p.slot == m.slot
+                && slots.insert(p.slot)
+                && !m.tokens.is_empty()
+                && end <= context,
+            "stale or invalid LFM3 candidate member frontier"
+        );
+        if decode {
+            ensure!(
+                m.call_end.is_none() && p.len / 64 == (end - 1) / 64,
+                "LFM3 candidate decode may not straddle an open page"
+            );
+        } else {
+            let call_end = m
+                .call_end
+                .context("LFM3 BMS needs the whole prefill call end")?;
+            ensure!(
+                call_end >= end && call_end <= context,
+                "invalid LFM3 candidate whole prefill frontier"
+            );
+            cuteafd_core::prefill_seals(p.len..end, call_end)?;
+        }
+        let pages = p
+            .pages
+            .get(..end.div_ceil(64))
+            .context("LFM3 candidate lacks pages")?;
+        ensure!(
+            pages.len() == m.pages.len(),
+            "stale LFM3 candidate page list"
+        );
+        for (&id, &(witness_id, generation)) in pages.iter().zip(m.pages) {
+            ensure!(
+                id == witness_id
+                    && (id as usize) < pool.capacity()
+                    && pool.refs(id) > 0
+                    && pool.generation(id) == generation,
+                "stale LFM3 candidate page generation"
+            );
+        }
+        total = total
+            .checked_add(m.tokens.len())
+            .context("LFM3 candidate row count overflow")?;
+    }
+    Ok(total)
+}
+
+fn publish_candidate_frontiers<T>(
+    submitted: Result<T>,
+    members: &mut [CandidateMember<'_>],
+    segments: &[UnitSegment],
+) -> Result<T> {
+    let output = submitted?;
+    ensure!(
+        members.len() == segments.len()
+            && members
+                .iter()
+                .zip(segments)
+                .all(|(m, s)| m.placement.len == s.tokens.start && m.start == s.tokens.start),
+        "LFM3 candidate frontier changed before publication"
+    );
+    for (member, span) in members.iter_mut().zip(segments) {
+        member.placement.len = span.tokens.end;
+    }
+    Ok(output)
+}
+
+/// Private eager backend, deliberately not a public scheduler Backend. It
+/// consumes caller-supplied actual admitted rank owners; a native role/pin
+/// and placement qualification are required before a serving route exists.
+pub(super) struct CandidateRuntime<'e, 'a> {
+    runner: BmsRunner<'e, 'a>,
+    served_context: usize,
+}
+
+impl<'e, 'a> CandidateRuntime<'e, 'a> {
+    pub fn new(
+        engine: &'e mut Engine<'a>,
+        seals: Vec<SealPrograms<'a>>,
+        served_context: usize,
+    ) -> Result<Self> {
+        ensure!(
+            !engine.ranks.is_empty()
+                && served_context > 0
+                && served_context <= engine.ranks[0].work.context,
+            "invalid LFM3 BMS candidate context"
+        );
+        Ok(Self {
+            runner: BmsRunner::new(engine, seals)?,
+            served_context,
+        })
+    }
+
+    /// One page-bounded packed unit. No automatic chunk split, padded graph
+    /// bucket, speculative acceptance or multi-wave route. The caller chooses
+    /// a single contiguous head range in packed row space (or no head).
+    pub fn append(
+        &mut self,
+        members: &mut [CandidateMember<'_>],
+        pool: &RefPagePool,
+        decode: bool,
+        head: Option<Range<usize>>,
+    ) -> Result<Option<DeviceLogits>> {
+        let total = validate_candidate_members(members, pool, self.served_context, decode)?;
+        let engine = self.runner.engine();
+        let rank = &engine.ranks[0];
+        ensure!(
+            total <= rank.work.capacity && pool.capacity() == rank.cache.layout.pages,
+            "LFM3 candidate unit exceeds one admitted wave/pool"
+        );
+        let reads = members
+            .iter()
+            .map(|m| (&*m.placement, m.tokens))
+            .collect::<Vec<_>>();
+        let (count, segments, tables, tokens) = pack_rows(
+            &rank.cache.layout,
+            rank.work.context,
+            self.served_context,
+            &reads,
+            Some(pool),
+            decode,
+            total,
+            None,
+        )?;
+        ensure!(count == total, "LFM3 candidate packed row count drift");
+        let placement = |id: usize| {
+            Ok(Address {
+                slot: members[id].placement.slot,
+                pages: &members[id].placement.pages,
+            })
+        };
+        let prepared = if decode {
+            PreparedStep::decode(&tables, &segments, placement)?
+        } else {
+            PreparedStep::prefill(&tables, &segments, placement, |id| {
+                members[id].call_end.context("missing LFM3 whole call end")
+            })?
+        };
+        let committed = if decode {
+            members
+                .iter()
+                .zip(&segments)
+                .map(|(m, s)| Ok((i32::try_from(m.placement.slot)?, s.tokens.end)))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+        let head_rows = head.as_ref().map_or(0, |r| r.len());
+        let submitted = self.runner.run_unit(&prepared, &tokens, head, &committed);
+        // The eager runner drained every rank including all seals. Only now
+        // publish placement lengths; an error above leaves these untouched.
+        let output = match publish_candidate_frontiers(submitted, members, &segments) {
+            Ok(output) => output,
+            Err(error) => {
+                self.runner.abort_publication();
+                return Err(error);
+            }
+        };
+        Ok(output.map(|buffer| DeviceLogits {
+            ptr: buffer.ptr,
+            rows: head_rows,
+            vocab: 128000,
+            stride: 128000,
+            stream: self.runner.engine().ranks[0].stream.raw,
+            greedy: None,
+        }))
     }
 }
 
@@ -489,7 +724,135 @@ pub(crate) fn bucket_rows(rows: usize, decode_rows: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::bucket_rows;
+    use super::*;
+
+    #[test]
+    fn private_eager_candidate_rejects_stale_generation_frontier_and_straddled_units() -> Result<()>
+    {
+        let mut pool = RefPagePool::new(8, 64);
+        let pages = pool.alloc(3)?;
+        let witness = pages
+            .iter()
+            .map(|&id| (id, pool.generation(id)))
+            .collect::<Vec<_>>();
+        let mut placement = Placement {
+            pages,
+            slot: 2,
+            len: 63,
+        };
+        let mut member = CandidateMember {
+            placement: &mut placement,
+            tokens: &[42],
+            start: 63,
+            slot: 2,
+            pages: &witness[..1],
+            call_end: None,
+        };
+        assert_eq!(
+            validate_candidate_members(std::slice::from_ref(&member), &pool, 192, true)?,
+            1
+        );
+        member.start = 62;
+        assert!(
+            validate_candidate_members(std::slice::from_ref(&member), &pool, 192, true).is_err()
+        );
+        member.start = 63;
+        member.slot = 1;
+        assert!(
+            validate_candidate_members(std::slice::from_ref(&member), &pool, 192, true).is_err()
+        );
+        member.slot = 2;
+        let bad = [(witness[0].0, witness[0].1.wrapping_add(1))];
+        member.pages = &bad;
+        assert!(
+            validate_candidate_members(std::slice::from_ref(&member), &pool, 192, true).is_err()
+        );
+        member.pages = &witness[..2];
+        member.tokens = &[42, 43];
+        assert!(
+            validate_candidate_members(std::slice::from_ref(&member), &pool, 192, true).is_err()
+        );
+        member.call_end = Some(128);
+        assert!(
+            validate_candidate_members(std::slice::from_ref(&member), &pool, 192, false).is_err(),
+            "resumed partial-page unit cannot straddle a boundary"
+        );
+        member.tokens = &[42];
+        member.pages = &witness[..1];
+        assert_eq!(
+            validate_candidate_members(std::slice::from_ref(&member), &pool, 192, false)?,
+            1
+        );
+        member.call_end = None;
+        assert!(
+            validate_candidate_members(std::slice::from_ref(&member), &pool, 192, false).is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn private_eager_publication_is_atomic_across_members_after_success() -> Result<()> {
+        let mut a = Placement {
+            pages: vec![0],
+            slot: 0,
+            len: 63,
+        };
+        let mut b = Placement {
+            pages: vec![1],
+            slot: 1,
+            len: 9,
+        };
+        let mut members = [
+            CandidateMember {
+                placement: &mut a,
+                tokens: &[1],
+                start: 63,
+                slot: 0,
+                pages: &[],
+                call_end: None,
+            },
+            CandidateMember {
+                placement: &mut b,
+                tokens: &[2],
+                start: 9,
+                slot: 1,
+                pages: &[],
+                call_end: None,
+            },
+        ];
+        let segment = |id, rows, tokens| UnitSegment {
+            sequence: id,
+            rows,
+            tokens,
+            prompt_end: false,
+            snapshot: false,
+            head: false,
+        };
+        let mut segments = [segment(0, 0..1, 63..64), segment(1, 1..2, 9..10)];
+        assert!(publish_candidate_frontiers::<()>(
+            Err(anyhow::anyhow!("seal failed")),
+            &mut members,
+            &segments
+        )
+        .is_err());
+        assert_eq!(
+            [members[0].placement.len, members[1].placement.len],
+            [63, 9]
+        );
+        segments[1].tokens = 8..9;
+        assert!(publish_candidate_frontiers(Ok(()), &mut members, &segments).is_err());
+        assert_eq!(
+            [members[0].placement.len, members[1].placement.len],
+            [63, 9]
+        );
+        segments[1].tokens = 9..10;
+        publish_candidate_frontiers(Ok(()), &mut members, &segments)?;
+        assert_eq!(
+            [members[0].placement.len, members[1].placement.len],
+            [64, 10]
+        );
+        Ok(())
+    }
 
     #[test]
     fn verify_bucket_rows_quantizes_and_clamps_to_decode_budget() {

@@ -423,6 +423,17 @@ impl<'a> PreparedStep<'a> {
         }
         Ok(())
     }
+    pub fn validate_commit(&self, committed: &[(i32, usize)]) -> Result<()> {
+        match &self.phase {
+            Phase::Prefill(_) => ensure!(committed.is_empty(), "prefill has no decode commit list"),
+            Phase::Decode(plan) => ensure!(
+                committed == plan.frontiers,
+                "LFM3 BMS commit differs from prepared append"
+            ),
+        }
+        Ok(())
+    }
+
     pub fn commit_decode(
         &self,
         committed: &[(i32, usize)],
