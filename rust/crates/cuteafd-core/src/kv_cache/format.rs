@@ -884,8 +884,10 @@ pub fn require_p3d_row_serving(family: &str, target: GqaRowServingLayout, slidin
 pub fn require_p3d_kv_serving(family: &str, set: &KvFormatSet, draft: Option<&str>) -> Result<(), KvFormatError> {
     use KvPrecision::*;
     let inkling = matches!(family, "inkling2" | "inkling2_mini");
-    let bms_unrotated = matches!(family, "qwen4" | "qwen4_moe" | "qwen3_5");
-    if !(inkling || bms_unrotated || family == "minimax_m3") {
+    // Qwen4, dense Qwen (#412) and MiniMax (#416) resolve the unrotated BMS pages (i4m, i8:i4m);
+    // their installed-program checks refuse a launch until the BMS kernels are exported.
+    let bms_unrotated = matches!(family, "qwen4" | "qwen4_moe" | "qwen3_5" | "minimax_m3");
+    if !(inkling || bms_unrotated) {
         return Ok(());
     }
     if let Some(global) = set.gqa {
@@ -2123,10 +2125,10 @@ mod tests {
             let set = gqa(value);
             assert!(refused(value.parse::<GqaRowServingLayout>().map(|_| ())), "{value}");
             assert!(refused(value.parse::<GqaPlaneServingLayout>().map(|_| ())), "{value}");
-            for family in ["inkling2", "inkling2_mini", "minimax_m3"] {
+            for family in ["inkling2", "inkling2_mini"] {
                 assert!(refused(require_p3d_kv_serving(family, &set, None)), "{family} {value}");
             }
-            // Qwen4 and dense Qwen (#412) resolve unrotated BMS (i4m, i8:i4m); their installed-program
+            // Qwen4, dense Qwen (#412) and MiniMax (#416) resolve unrotated BMS (i4m, i8:i4m); their installed-program
             // checks refuse a launch until the BMS kernels are exported, while rotated values remain refused.
             let rotated = value
                 .parse::<GqaKvFormat>()
@@ -2134,7 +2136,7 @@ mod tests {
                 .and_then(|f| GqaRowServingLayout::resolve_with_bms(f).ok())
                 .and_then(|l| l.bms_layout())
                 .is_some_and(GqaBmsKvLayout::rotated);
-            for family in ["qwen4", "qwen4_moe", "qwen3_5"] {
+            for family in ["qwen4", "qwen4_moe", "qwen3_5", "minimax_m3"] {
                 if rotated {
                     assert!(refused(require_p3d_kv_serving(family, &set, None)), "{family} {value}");
                     assert!(refused(GqaRowServingLayout::parse_unrotated_bms(value).map(|_| ())), "{value}");

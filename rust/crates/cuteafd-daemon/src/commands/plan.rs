@@ -3081,6 +3081,11 @@ mod tests {
             for value in ["fp8", "fp8:bf16"] { assert_eq!(resolved_kv(family, &[("MLA_KV_CACHE", value)]).unwrap().mla, Mla::Fp8); }
         }
         resolved_kv("minimax_m3", &[("GQA_KV_CACHE", "fp8")]).unwrap();
+        // MiniMax resolves its unrotated BMS pages (#416); the launcher's P3-D check runs this resolver.
+        for (value, bms) in [("i4m", cuteafd_core::GqaBmsKvLayout::I4m), ("i8:i4m", cuteafd_core::GqaBmsKvLayout::I8I4m)] {
+            assert_eq!(resolved_kv("minimax_m3", &[("GQA_KV_CACHE", value)]).unwrap().minimax.bms(), Some(bms), "{value}");
+        }
+        assert!(resolved_kv("minimax_m3", &[("GQA_KV_CACHE", "i4mr")]).is_err());
         assert_eq!(resolved_kv("mistral_large4", &[("DRAFT_KV_CACHE", "fp8")]).unwrap().ml4_draft, Mla::Fp8);
         // An explicit planner flag wins over the configuration.
         let mut explicit = args(std::path::Path::new("/model"), 6, false);
