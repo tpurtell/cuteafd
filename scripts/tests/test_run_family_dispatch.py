@@ -8492,7 +8492,8 @@ def test_ernie_public_k8_dispatch(tmp_path, topology, rtx, sparks, extra, rows, 
     assert "cuteafd --graph-no-prewarm serve-ernie55f --snapshot" in serve
     flags = ("true", "on") if graphs else ("false", "off")
     assert f"--decode-graphs {flags[0]}" in serve and f"--decode-graphs {flags[1]}" in plan
-    # ERNIE is wired but not qualified: explicit values reach serve, unset stays the serve default (auto).
+    # ERNIE is qualified (#314): explicit values reach serve, unset stays the serve default (auto:
+    # buckets on when every twin is present).
     if "DECODE_GRAPH_BUCKETS=" in extra:
         assert _kv_flag(serve, "--decode-graph-buckets") == extra.split("DECODE_GRAPH_BUCKETS=")[1].splitlines()[0]
     else:

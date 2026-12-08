@@ -144,7 +144,7 @@ def test_ernie_projection_twins_follow_the_exact_routes_and_union_aliases(ernie)
                        for f, s, *_ in added)
 
 
-def test_ernie_twins_are_sm120_only_idempotent_and_opt_in(ernie):
+def test_ernie_twins_are_sm120_only_idempotent_and_default(ernie):
     exporter, dense, live = ernie
     work = _worklist(exporter, dense)
     before = list(work)
@@ -162,13 +162,13 @@ def test_ernie_twins_are_sm120_only_idempotent_and_opt_in(ernie):
     text = json.dumps(json.loads((ROOT / "scripts/build/placement-sources.json").read_text()))
     assert text.count("python/tools/aot/live_programs/ernie55f.py") == text.count(
         "python/tools/aot/live_programs/glmf.py") >= 2
-    # Opt-in: the CMake, WIP and placement-input defaults never name ernie55f.
+    # Qualified (#314): the CMake and WIP defaults export ernie55f; placement inputs export no twins.
     wip = re.search(r'CUTEAFD_WIP_LIVE_ROW_FAMILIES-([a-z0-9_,]+)\}',
                     (ROOT / "scripts/build/build-wip-artifacts.sh").read_text())
     cmake = re.search(r'set\(CUTEAFD_LIVE_ROW_FAMILIES "([a-z0-9_;]+)" CACHE STRING',
                       (ROOT / "native/CMakeLists.txt").read_text())
-    assert wip and "glmf" in wip[1].split(",") and "ernie55f" not in wip[1].split(","), wip
-    assert cmake and "glmf" in cmake[1].split(";") and "ernie55f" not in cmake[1].split(";"), cmake
+    assert wip and "glmf" in wip[1].split(",") and "ernie55f" in wip[1].split(","), wip
+    assert cmake and "glmf" in cmake[1].split(";") and "ernie55f" in cmake[1].split(";"), cmake
     assert "--live-rows" not in (ROOT / "scripts/build/placement-jobs.json").read_text()
     # The namespace module never imports SparkInfer itself (live_programs._shared bootstraps the pin).
     tree = ast.parse((AOT / "live_programs/ernie55f.py").read_text())

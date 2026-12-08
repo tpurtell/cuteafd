@@ -306,16 +306,26 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
         })
     }
 
-    /// Explicit qualification mode only: unset, `auto` and `off` keep the
-    /// padded family ladder (`validate_target_buckets`) until physical
-    /// no-regression/fidelity evidence promotes this family. The shared
-    /// resolver fails `on` closed on unsupported topology, ABI or reserve.
+    /// Resolve and apply this rank's bucket mode ([`Self::resolve_decode_buckets`]).
     fn configure_decode_buckets(&self, programs: &Programs<'a>,
         mode: crate::shared::decode_graph::DecodeGraphBuckets,
         graphs: crate::shared::decode_graph::DecodeGraphState, context_split: bool,
     ) -> Result<()> {
+        let live = self.resolve_decode_buckets(programs, mode, graphs, context_split)?;
+        self.apply_decode_buckets(programs, live)
+    }
+
+    /// The live ladder this rank resolves, or `None` for the padded family ladder
+    /// (`validate_target_buckets`). Qualified `auto` goes live when every live twin,
+    /// ABI symbol and route threshold is present and keeps the padded ladder
+    /// otherwise; the shared resolver fails `on` closed on unsupported topology,
+    /// ABI or reserve; `off` never probes.
+    fn resolve_decode_buckets(&self, programs: &Programs<'a>,
+        mode: crate::shared::decode_graph::DecodeGraphBuckets,
+        graphs: crate::shared::decode_graph::DecodeGraphState, context_split: bool,
+    ) -> Result<Option<Vec<usize>>> {
         let thresholds = self.forward.weights.decode_route_thresholds(self.head_rows)?;
-        let live = super::graphs::resolve_live_buckets(mode, graphs, context_split, self.head_rows, &thresholds,
+        super::graphs::resolve_live_buckets(mode, graphs, context_split, self.head_rows, &thresholds,
             self.cfg.layers > self.cfg.first_dense,
             |buckets| {
                 let mut missing = self.forward.weights.missing_live_projections(buckets);
@@ -325,7 +335,10 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
                     load_narrow_f32_bf16: true, ..Default::default()
                 }.symbols()).into_iter().map(str::to_owned));
                 missing
-            })?;
+            })
+    }
+
+    fn apply_decode_buckets(&self, programs: &Programs<'a>, live: Option<Vec<usize>>) -> Result<()> {
         if let Some(buckets) = live {
             // Selected live twins were included in the preweight inventory.
             self.forward.bind_native_live(programs)?;

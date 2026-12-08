@@ -215,15 +215,17 @@ fn live_target_buckets_use_shared_ladder_and_reject_straddled_routes() {
     }
 }
 
-/// Whether ERNIE has cleared bitwise spec==decode + ABBA qualification for zero-waste
-/// live buckets. Until then unset/`auto` keep the padded family ladder.
-pub(crate) const LIVE_QUALIFIED: bool = false;
+/// ERNIE cleared bitwise spec==decode + ABBA qualification for zero-waste live buckets
+/// (#314: both MC K8 compact cards), so unset/`auto` go live when every twin, ABI
+/// symbol and route threshold is present and keep the padded ladder otherwise.
+pub(crate) const LIVE_QUALIFIED: bool = true;
 
 /// The live ladder a rank captures, or `None` for the padded family ladder
 /// ([`validate_target_buckets`]). Shared resolver order: `off` and graphs that will
 /// not capture (`--decode-graphs false`, or a zero reserve on every rank) keep the
-/// padded ladder; unqualified `auto` keeps it without probing; `on` fails closed on a
-/// context-split launch, a straddled route threshold or any `missing` live program.
+/// padded ladder; unqualified `auto` keeps it without probing; qualified `auto` probes
+/// and keeps it on a context-split launch, a straddled route threshold or any `missing`
+/// live program, where `on` fails closed.
 pub(crate) fn resolve_live_buckets(
     mode: decode_graph::DecodeGraphBuckets, graphs: decode_graph::DecodeGraphState,
     context_split: bool, head_rows: usize, linear_thresholds: &[usize], has_exl3: bool,
@@ -249,17 +251,18 @@ pub(crate) fn resolve_live_buckets(
 }
 
 #[test]
-fn live_buckets_resolve_auto_padded_and_fail_on_closed() {
+fn live_buckets_resolve_qualified_auto_live_and_fail_on_closed() {
     use decode_graph::{DecodeGraphBuckets::{Auto, Off, On}, DecodeGraphState::{Captured, NoReserve, Off as Eager}};
     let edges = [8, 16, 32, 48];
     let none = |_: &[usize]| Vec::new();
     let ladder = vec![1, 4, 8, 16, 32, 48, 64];
-    assert!(!LIVE_QUALIFIED);
-    // Unqualified auto keeps the padded ladder without probing the live ABI.
-    let probe = |_: &[usize]| -> Vec<String> { panic!("auto must not probe before qualification") };
-    assert_eq!(resolve_live_buckets(Auto, Captured, false, 64, &edges, true, probe).unwrap(), None);
+    assert!(LIVE_QUALIFIED);
+    // Qualified auto goes live with every twin and keeps the padded ladder without one.
+    assert_eq!(resolve_live_buckets(Auto, Captured, false, 64, &edges, true, none).unwrap(), Some(ladder.clone()));
     assert_eq!(resolve_live_buckets(Auto, Captured, false, 64, &edges, true, |_| vec!["x_live".into()]).unwrap(), None);
-    assert_eq!(resolve_live_buckets(Off, Captured, false, 64, &edges, true, none).unwrap(), None);
+    // Off never probes.
+    let probe = |_: &[usize]| -> Vec<String> { panic!("off must not probe") };
+    assert_eq!(resolve_live_buckets(Off, Captured, false, 64, &edges, true, probe).unwrap(), None);
     assert_eq!(resolve_live_buckets(On, Captured, false, 64, &edges, true, none).unwrap(), Some(ladder.clone()));
     // Every bucket is probed for its exact route's live programs.
     let seen = std::cell::RefCell::new(Vec::new());
@@ -278,15 +281,17 @@ fn live_buckets_resolve_auto_padded_and_fail_on_closed() {
         let err = resolve_live_buckets(On, graphs, split, rows, edges, true,
             |_| missing.map(|m: &str| vec![m.to_owned()]).unwrap_or_default()).unwrap_err();
         assert!(format!("{err:#}").contains(needle), "{needle}: {err:#}");
-        assert_eq!(resolve_live_buckets(Auto, graphs, split, rows, edges, true, none).unwrap(), None);
+        // Qualified auto keeps the padded ladder where on fails closed.
+        assert_eq!(resolve_live_buckets(Auto, graphs, split, rows, edges, true,
+            |_| missing.map(|m: &str| vec![m.to_owned()]).unwrap_or_default()).unwrap(), None, "{needle}");
     }
 }
 
 /// Planner/engine agreement on the graph reserve. Admission charges ERNIE's
 /// one measured census (`ernie55_graphs::reserve_policy`) whatever
 /// `DECODE_GRAPH_BUCKETS` asks, and the engine resolves every mode against
-/// that admitted reserve: `on` goes live on it, `auto` and `off` keep the
-/// padded ladder, and none runs decode eagerly. The census bounds live
+/// that admitted reserve: `on` and qualified `auto` go live on it, `off` keeps
+/// the padded ladder, and none runs decode eagerly. The census bounds live
 /// buckets because they capture the padded walk's own section keys, one
 /// graph each (`live_buckets_replay_every_non_live_section_and_count_eager_tails`),
 /// on a ladder that adds at most the 48 rung.
@@ -304,7 +309,7 @@ fn every_bucket_mode_resolves_on_the_admitted_census_reserve() -> Result<()> {
             ensure!(reserve.iter().all(|policy| policy.source == "working-set reserve" && policy.bytes > 0));
             let state = DecodeGraphState::effective(true, reserve.iter().copied());
             assert_eq!(state, DecodeGraphState::Captured);
-            for (mode, live) in [(Off, false), (Auto, false), (On, true)] {
+            for (mode, live) in [(Off, false), (Auto, true), (On, true)] {
                 let resolved = resolve_live_buckets(mode, state, false, 64, &[], true, |_| Vec::new())?;
                 assert_eq!(resolved.is_some(), live, "{mode:?} {gpus} RTX");
             }

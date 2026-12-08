@@ -250,9 +250,13 @@ pub(crate) unsafe fn with_resident_pair<T>(
         diagnostics.observe(&physical, Site::TargetExecution { rank: 1 }, ||
             RankExecutor::new(&weights[1], &programs[1], &cfg, right.cache, head_rows, right.workspace, &diagnostics))?,
     ];
+    let context_split = request.attention == cuteafd_loader::placement::AttentionPlacement::Context;
+    let resolved = [0, 1].map(|i| ranks[i].resolve_decode_buckets(&programs[i], bucket_mode,
+        decode_graph_state(&request), context_split));
+    let [left_live, right_live] = resolved;
+    let live = pair_live_buckets(bucket_mode, [left_live?, right_live?])?;
     for (i, rank) in ranks.iter().enumerate() {
-        rank.configure_decode_buckets(&programs[i], bucket_mode, decode_graph_state(&request),
-            request.attention == cuteafd_loader::placement::AttentionPlacement::Context)?;
+        rank.apply_decode_buckets(&programs[i], live.clone())?;
     }
     if request.drafter {
         ensure!(solved.draft_ranks.len() == request.draft_world() && solved.deferred_ranks.len() == 2,
@@ -450,6 +454,40 @@ pub(crate) unsafe fn with_resident_backend<T>(
         let _current = device.enter()?;
         session(&super::backend::TargetBackend::new(pair, fit, preweight))
     }) }
+}
+
+/// One bucket mode for a TP2 pair: both ranks step on the same ladder in the same
+/// live mode. `auto` goes live only when both ranks resolve live (otherwise both keep
+/// the padded ladder, as `off` starts); `on` already failed closed on either rank, so a
+/// disagreement there is an invariant error.
+fn pair_live_buckets(mode: crate::shared::decode_graph::DecodeGraphBuckets,
+    [left, right]: [Option<Vec<usize>>; 2]) -> Result<Option<Vec<usize>>> {
+    match (left, right) {
+        (Some(left), Some(right)) => {
+            ensure!(left == right, "ERNIE pair live ladders differ: {left:?} vs {right:?}");
+            Ok(Some(left))
+        }
+        (None, None) => Ok(None),
+        (left, _) => {
+            ensure!(mode == crate::shared::decode_graph::DecodeGraphBuckets::Auto,
+                "ERNIE pair ranks resolved different live-row modes under {mode:?}");
+            tracing::warn!(left_live = left.is_some(), "ERNIE auto buckets: one pair rank cannot go live; both keep the padded ladder");
+            Ok(None)
+        }
+    }
+}
+
+#[test]
+fn pair_live_buckets_go_live_only_together() {
+    use crate::shared::decode_graph::DecodeGraphBuckets::{Auto, On};
+    let ladder = vec![1, 4, 8, 16, 32, 48, 64];
+    assert_eq!(pair_live_buckets(Auto, [Some(ladder.clone()), Some(ladder.clone())]).unwrap(), Some(ladder.clone()));
+    assert_eq!(pair_live_buckets(Auto, [None, None]).unwrap(), None);
+    // Auto never fails where off starts: one rank short of a twin keeps both padded.
+    assert_eq!(pair_live_buckets(Auto, [Some(ladder.clone()), None]).unwrap(), None);
+    assert_eq!(pair_live_buckets(Auto, [None, Some(ladder.clone())]).unwrap(), None);
+    assert!(pair_live_buckets(On, [Some(ladder.clone()), None]).is_err());
+    assert!(pair_live_buckets(Auto, [Some(ladder), Some(vec![1, 4, 8])]).is_err());
 }
 
 #[test]
