@@ -141,6 +141,40 @@ impl KimiBmsCandidateRole {
         Ok(Self { specs, arch })
     }
 
+    /// Extract the same checked capability from a canonical coordinator union.
+    /// Unknown/unrelated family entries are not trusted as candidate programs;
+    /// every candidate is identified by both its exact name and its exporter op.
+    /// This still does not authorize KvFormats/public serving admission.
+    pub fn check_canonical(manifest: &serde_json::Value, revision: &str, source_hash: &str) -> Result<Self> {
+        let marker = &manifest["families"]["kimi_bms_candidate"];
+        ensure!(manifest["schema"] == 1 && manifest["sparkinfer_revision"] == revision
+            && marker["abi_version"] == 1 && marker["decode_rows"] == 64
+            && marker["prefill_rows"] == 4096 && marker["max_context"] == 1048576
+            && marker["source_tree_sha256"] == source_hash,
+            "Kimi canonical BMS private candidate role identity differs");
+        let arch = match manifest["capability"].as_array().map(Vec::as_slice) {
+            Some([major, minor]) if major == 12 && minor == 0 => 120,
+            Some([major, minor]) if major == 12 && minor == 1 => 121,
+            _ => anyhow::bail!("Kimi canonical BMS architecture"),
+        };
+        let entries = manifest["programs"].as_array().context("Kimi canonical BMS role inventory")?;
+        let expected = excluded_bms_candidates();
+        let mut selected = Vec::new();
+        for entry in entries {
+            let name = entry["name"].as_str().context("candidate role program name")?;
+            if expected.contains(name) || entry["op"] == "kimi_bms_candidate" {
+                ensure!(expected.contains(name) && entry["op"] == "kimi_bms_candidate",
+                    "Kimi canonical BMS role name/op differs: {name}");
+                selected.push(entry.clone());
+            }
+        }
+        Self::check(&serde_json::json!({
+            "schema": 1, "diagnostic_only": true, "arch": arch,
+            "sparkinfer_revision": revision, "source_tree_sha256": source_hash,
+            "programs": selected,
+        }), revision, source_hash)
+    }
+
     pub fn names(&self) -> impl Iterator<Item = &str> { self.specs.keys().map(String::as_str) }
 
     /// Check a real linked native program table before its modules are bound.
@@ -586,6 +620,27 @@ mod tests {
         wrong["programs"][0]["scalars"].as_array_mut().unwrap().pop();
         assert!(KimiBmsCandidateRole::check(&wrong, &revision, &digest).is_err());
         assert!(KimiBmsCandidateRole::check(&manifest, "wrong", &digest).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires actual canonical Kimi BMS exporter manifest"]
+    fn pinned_kimi_bms_canonical_role_preflight() -> Result<()> {
+        let source = std::env::var("CUTEAFD_KIMI_BMS_CANONICAL_MANIFEST")?;
+        let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(source)?)?;
+        let revision = std::env::var("CUTEAFD_KIMI_BMS_NATIVE_REVISION")?;
+        let digest = std::env::var("CUTEAFD_KIMI_BMS_SOURCE_HASH")?;
+        let checked = KimiBmsCandidateRole::check_canonical(&manifest, &revision, &digest)?;
+        assert_eq!(checked.names().count(), 68);
+        let mut wrong = manifest.clone();
+        wrong["programs"][0]["op"] = "wrong".into();
+        assert!(KimiBmsCandidateRole::check_canonical(&wrong, &revision, &digest).is_err());
+        let mut wrong = manifest.clone();
+        wrong["families"]["kimi_bms_candidate"]["source_tree_sha256"] = "wrong".into();
+        assert!(KimiBmsCandidateRole::check_canonical(&wrong, &revision, &digest).is_err());
+        let mut wrong = manifest.clone();
+        wrong["programs"].as_array_mut().unwrap().pop();
+        assert!(KimiBmsCandidateRole::check_canonical(&wrong, &revision, &digest).is_err());
         Ok(())
     }
 
