@@ -91,10 +91,59 @@ fn planner_resolves_every_spark_count_before_recipe_refusal() {
     }
 }
 
+// All cases below describe the same complete immutable BF16 checkpoint.
+// Reuse one real validated PlanInput (model, expert catalog, census, parsed
+// manifests) rather than repeatedly building identical million-header inputs.
+// Each case still resolves fresh options and independently checks its report.
 #[test]
-fn complete_checkpoint_preserves_recipe_refusals_at_boundary_spark_counts() {
-    let dir = snapshot(true);
-    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+fn complete_kimi_bf16_planner_contracts_share_immutable_inventory() -> Result<()> {
+    let fixture = snapshot(true);
+    let input = testing::BudgetedPlanInput::open(fixture.path())?;
+    eprintln!("complete_checkpoint_preserves_recipe_refusals_at_boundary_spark_counts");
+    complete_checkpoint_preserves_recipe_refusals_at_boundary_spark_counts(&input);
+    eprintln!("zero_spark_reports_the_missing_local_executor_without_slicing_world_zero");
+    zero_spark_reports_the_missing_local_executor_without_slicing_world_zero(&input);
+    eprintln!("single_owner_header_plan_never_synthesizes_a_peer_or_half_experts");
+    single_owner_header_plan_never_synthesizes_a_peer_or_half_experts(&input);
+    eprintln!("header_and_installed_min_plans_share_one_arena_backing_and_tail");
+    header_and_installed_min_plans_share_one_arena_backing_and_tail(&input)?;
+    eprintln!("single_owner_header_plan_refuses_mandatory_weights_above_default_cap");
+    single_owner_header_plan_refuses_mandatory_weights_above_default_cap(&input);
+    eprintln!("max_card_jointly_selects_tp2_layers_marks_and_complete_spark_budget");
+    max_card_jointly_selects_tp2_layers_marks_and_complete_spark_budget(&input);
+    eprintln!("decode graphs default and disabled");
+    check_decode_graphs_default_and_off(&input)?;
+    Ok(())
+}
+
+fn check_decode_graphs_default_and_off(input: &testing::BudgetedPlanInput) -> Result<()> {
+    let package = tempfile::tempdir()?;
+    let path = installed_inventory(package.path(), false);
+    let mut options = with_layout(6, None);
+    options.layout.as_mut().unwrap().workspace_manifest = Some(path);
+    let mut layouts = Vec::new();
+    for enabled in [true, false] {
+        options.layout.as_mut().unwrap().decode_graphs = enabled;
+        let report = input.plan(&options)?;
+        assert!(report.placement_supported, "{:?}", report.hints);
+        let memory = report.memory_layout.context("graph reserve layout")?;
+        let actual = memory.devices.iter()
+            .filter(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Rtx)
+            .map(|d| d.items.iter().filter(|i| i.group.starts_with("graph reserve")).map(|i| i.bytes).sum::<u64>())
+            .collect::<Vec<_>>();
+        let expected = crate::families::kimi_k3::allocation::graph_reserve_policies(
+            crate::serving_capacity::kimi_prewarm::KimiCoreFormat::Bf16, 2, enabled)?
+            .into_iter().map(|p| p.bytes).collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+        if enabled { assert!(actual.iter().all(|&bytes| bytes > 0)); }
+        else { assert_eq!(actual, [0, 0]); }
+        layouts.push(memory);
+    }
+    assert_ne!(layouts[0], layouts[1]);
+    Ok(())
+}
+
+fn complete_checkpoint_preserves_recipe_refusals_at_boundary_spark_counts(input: &testing::BudgetedPlanInput) {
     for ranks in [4, 6] {
         let report = input.plan(&with_layout(ranks, Some(108 << 30))).unwrap();
         let expected = crate::plan::experts::spark_recipe("kimik3:exl3-k23", 3072, ranks);
@@ -116,10 +165,7 @@ fn complete_checkpoint_preserves_recipe_refusals_at_boundary_spark_counts() {
         "{:?}", report.hints);
 }
 
-#[test]
-fn zero_spark_reports_the_missing_local_executor_without_slicing_world_zero() {
-    let dir = snapshot(true);
-    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+fn zero_spark_reports_the_missing_local_executor_without_slicing_world_zero(input: &testing::BudgetedPlanInput) {
     let report = input.plan(&with_layout(0, None)).unwrap();
     assert!(!report.executable() && !report.wip_launchable());
     assert!(report.solver_placement.is_none());
@@ -128,11 +174,8 @@ fn zero_spark_reports_the_missing_local_executor_without_slicing_world_zero() {
     assert!(!report.hints.iter().any(|hint| hint.what.contains("geometry-invalid")), "{:?}", report.hints);
 }
 
-#[test]
-fn single_owner_header_plan_never_synthesizes_a_peer_or_half_experts() {
+fn single_owner_header_plan_never_synthesizes_a_peer_or_half_experts(input: &testing::BudgetedPlanInput) {
     use crate::placement::{ExpertHome, FfnMode, LayerMode};
-    let dir = snapshot(true);
-    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
     let mut options = with_layout(6, Some(110 << 30));
     // One owner runs whole MLA layers; an explicit `layers` pin needs the pair.
     options.attention_placement = None;
@@ -154,14 +197,11 @@ fn single_owner_header_plan_never_synthesizes_a_peer_or_half_experts() {
         .filter(|device| device.kind == cuteafd_core::memory_layout::DeviceKind::Rtx).count(), 1);
 }
 
-#[test]
-fn header_and_installed_min_plans_share_one_arena_backing_and_tail() -> Result<()> {
+fn header_and_installed_min_plans_share_one_arena_backing_and_tail(input: &testing::BudgetedPlanInput) -> Result<()> {
     use crate::{families::kimi_k3::weight_layout::{coordinator_arena, GlobalLayout, LayerLayout},
         placement::{planner::{allocation_granularity_forecast, ALLOCATION_GRANULARITY_GROUP},
             FfnMode, LayerMode, OnboardSetting}};
     use cuteafd_core::memory_layout::Basis;
-    let dir = snapshot(true);
-    let input = testing::BudgetedPlanInput::open(dir.path())?;
     let model = Model::open(input.checkpoint())?;
     let globals = GlobalLayout::ranks_with_core(model.cfg(), &model.core, 1)?;
     let layers = (0..model.cfg().layers).map(|layer| LayerLayout::ranks_with_core(model.cfg(), layer,
@@ -206,11 +246,8 @@ fn header_and_installed_min_plans_share_one_arena_backing_and_tail() -> Result<(
     Ok(())
 }
 
-#[test]
-fn single_owner_header_plan_refuses_mandatory_weights_above_default_cap() {
+fn single_owner_header_plan_refuses_mandatory_weights_above_default_cap(input: &testing::BudgetedPlanInput) {
     use crate::placement::{PlacementError, ResidentWeights};
-    let dir = snapshot(true);
-    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
     let mut options = with_layout(6, Some(110 << 30));
     // One owner runs whole MLA layers; an explicit `layers` pin needs the pair.
     options.attention_placement = None;
@@ -541,13 +578,34 @@ fn direct_layout_uses_shared_host_mark_rule_and_preserves_overrides() {
 
 /// The planner refuses an integer launch if any program is repeated, used or not, as a start does.
 /// An FP8 launch is still not refused for one.
+// Both K3 core representations are complete checkpoints. Keep the two
+// immutable inventories open for the entire option/manifest/refusal matrix,
+// with unique package paths for each different registry.
 #[test]
-fn an_integer_plan_refuses_a_repeated_program_it_does_not_use() {
+fn complete_kimi_k6_planner_contracts_share_immutable_inventory() -> Result<()> {
+    let plain = snapshot(true);
+    let split = tempfile::tempdir()?;
+    testing::write_kimi_core_snapshot(split.path(), true);
+    let plain_input = testing::BudgetedPlanInput::open(plain.path())?;
+    let split_input = testing::BudgetedPlanInput::open(split.path())?;
+    eprintln!("integer duplicate manifest refusal");
+    an_integer_plan_refuses_a_repeated_program_it_does_not_use(&split_input);
+    eprintln!("integer planner refusal matrix");
+    kimi_integer_kv_plan_enforces_all_four_refusals_and_preserves_float_kv(&plain_input, &split_input);
+    let split_model = Model::open(split_input.checkpoint())?;
+    eprintln!("K6 context and physical owner parity");
+    k6_max_context_plan_charges_parity_pool_and_each_shared_allocation(&split_input, &split_model)?;
+    eprintln!("plain/K6 view and installed code contracts");
+    plain_k3_views_and_installed_planner_charge_match_option_b_split_contract(
+        plain.path(), split.path(), &plain_input, &split_input, &split_model)?;
+    Ok(())
+}
+
+fn an_integer_plan_refuses_a_repeated_program_it_does_not_use(input: &testing::BudgetedPlanInput) {
     use crate::families::kimi_k3::records::{DraftKv, KvFormats};
     use cuteafd_core::MlaKvLayout;
-    let dir = tempfile::tempdir().unwrap();
-    testing::write_kimi_core_snapshot(dir.path(), true);
-    let installed = installed_inventory(dir.path(), false);
+    let package = tempfile::tempdir().unwrap();
+    let installed = installed_inventory(package.path(), false);
     let mut complete: Value = serde_json::from_slice(&std::fs::read(&installed).unwrap()).unwrap();
     let own = KvFormats::new(MlaKvLayout::I8, DraftKv::Absent).unwrap().programs();
     let programs = complete["programs"].as_array_mut().unwrap();
@@ -564,7 +622,6 @@ fn an_integer_plan_refuses_a_repeated_program_it_does_not_use() {
     let repeated_path = complete_path.with_file_name("REPEATED-PROGRAMS.json");
     std::fs::write(&complete_path, complete.to_string()).unwrap();
     std::fs::write(&repeated_path, repeated.to_string()).unwrap();
-    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
     let refusal = |record, manifest: &std::path::Path| {
         let mut options = with_layout(6, None);
         options.attention_placement = Some(crate::placement::AttentionPlacement::Context);
@@ -579,17 +636,13 @@ fn an_integer_plan_refuses_a_repeated_program_it_does_not_use() {
     assert_eq!(refusal(MlaKvLayout::Fp8, &repeated_path), None);
 }
 
-#[test]
-fn kimi_integer_kv_plan_enforces_all_four_refusals_and_preserves_float_kv() {
+fn kimi_integer_kv_plan_enforces_all_four_refusals_and_preserves_float_kv(
+    bf16_input: &testing::BudgetedPlanInput, k6_input: &testing::BudgetedPlanInput) {
     use crate::placement::AttentionPlacement::{Context, Heads, Layers};
     use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I4, I4RopeI8, I8, I8RopeI8};
 
-    let k3_bf16 = snapshot(true);
-    let k3_k6 = tempfile::tempdir().unwrap();
-    testing::write_kimi_core_snapshot(k3_k6.path(), true);
-    let installed = installed_inventory(k3_k6.path(), false);
-    let bf16_input = testing::BudgetedPlanInput::open(k3_bf16.path()).unwrap();
-    let k6_input = testing::BudgetedPlanInput::open(k3_k6.path()).unwrap();
+    let package = tempfile::tempdir().unwrap();
+    let installed = installed_inventory(package.path(), false);
     let dflash_dir = tempfile::tempdir().unwrap();
     std::fs::write(dflash_dir.path().join("config.json"), serde_json::json!({
         "architectures": ["DFlash2DraftModel"],
@@ -616,7 +669,7 @@ fn kimi_integer_kv_plan_enforces_all_four_refusals_and_preserves_float_kv() {
     std::fs::write(dspark_dir.path().join("config.json"), serde_json::json!({
         "speculators_model_type": "dspark"
     }).to_string()).unwrap();
-    let missing_manifest = k3_k6.path().join("absent-PROGRAMS.json");
+    let missing_manifest = package.path().join("absent-PROGRAMS.json");
 
     let plan_with = |input: &testing::BudgetedPlanInput, gpus: usize, attention: Option<crate::placement::AttentionPlacement>,
                      decode_rows: u32, mla_kv: cuteafd_core::MlaKvLayout, draft_kv: cuteafd_core::MlaKvLayout,
@@ -648,7 +701,7 @@ fn kimi_integer_kv_plan_enforces_all_four_refusals_and_preserves_float_kv() {
     for (case, (mla_kv, draft_kv, drafter, kv_marker)) in integer_cases.into_iter().enumerate() {
         if matches!(case, 0 | 1 | 4) {
             // 1. DECODE_ROWS > 64 (even with auto attention on qualified K3 compact core and missing manifest).
-            let report = plan_with(&k6_input, 2, None, 128, mla_kv, draft_kv, drafter, &missing_manifest);
+            let report = plan_with(k6_input, 2, None, 128, mla_kv, draft_kv, drafter, &missing_manifest);
             assert!(!report.placement_supported, "{kv_marker} decode_rows=128");
             let text = report.hints.iter().map(|h| h.what.as_str()).collect::<Vec<_>>().join(" | ");
             assert!(text.contains("has not been tested") && text.contains("DECODE_ROWS=128")
@@ -658,7 +711,7 @@ fn kimi_integer_kv_plan_enforces_all_four_refusals_and_preserves_float_kv() {
         if matches!(case, 0 | 2 | 4) {
             // 2. 2-RTX heads and layers.
             for (att, marker) in [(Heads, "ATTENTION_PLACEMENT=heads"), (Layers, "ATTENTION_PLACEMENT=layers")] {
-                let report = plan_with(&k6_input, 2, Some(att), 64, mla_kv, draft_kv, drafter, &installed);
+                let report = plan_with(k6_input, 2, Some(att), 64, mla_kv, draft_kv, drafter, &installed);
                 assert!(!report.placement_supported, "{kv_marker} {marker}");
                 let text = report.hints.iter().map(|h| h.what.as_str()).collect::<Vec<_>>().join(" | ");
                 assert!(text.contains("has not been tested") && text.contains(marker)
@@ -668,7 +721,7 @@ fn kimi_integer_kv_plan_enforces_all_four_refusals_and_preserves_float_kv() {
 
         if matches!(case, 0 | 3 | 4) {
             // 3. 1-RTX K3 dense.
-            let report = plan_with(&k6_input, 1, None, 64, mla_kv, draft_kv, drafter, &installed);
+            let report = plan_with(k6_input, 1, None, 64, mla_kv, draft_kv, drafter, &installed);
             assert!(!report.placement_supported, "{kv_marker} 1-rtx k3");
             let text = report.hints.iter().map(|h| h.what.as_str()).collect::<Vec<_>>().join(" | ");
             assert!(text.contains("has not been tested") && text.contains("RTX_GPUS=1")
@@ -678,7 +731,7 @@ fn kimi_integer_kv_plan_enforces_all_four_refusals_and_preserves_float_kv() {
         // 4. K3 original BF16 core (2-RTX Context / auto).
         if matches!(case, 0 | 4) {
             let att = if case == 0 { None } else { Some(Context) };
-            let report = plan_with(&bf16_input, 2, att, 64, mla_kv, draft_kv, drafter, &installed);
+            let report = plan_with(bf16_input, 2, att, 64, mla_kv, draft_kv, drafter, &installed);
             assert!(!report.placement_supported, "{kv_marker} k3 original bf16 core");
             let text = report.hints.iter().map(|h| h.what.as_str()).collect::<Vec<_>>().join(" | ");
             assert!(text.contains("has not been tested") && text.contains("original BF16 core")
@@ -687,23 +740,23 @@ fn kimi_integer_kv_plan_enforces_all_four_refusals_and_preserves_float_kv() {
     }
 
     // Actual block dSpark snapshot + DRAFT_KV_CACHE=i8 refuses mismatched ring format before manifest.
-    let report = plan_with(&k6_input, 2, None, 64, Fp8, I8, Some(dspark_dir.path()), &missing_manifest);
+    let report = plan_with(k6_input, 2, None, 64, Fp8, I8, Some(dspark_dir.path()), &missing_manifest);
     assert!(!report.placement_supported);
     let text = report.hints.iter().map(|h| h.what.as_str()).collect::<Vec<_>>().join(" | ");
     assert!(text.contains("block dSpark") && text.contains("DRAFT_KV_CACHE=i8"), "{text}");
 
     // Drafter OFF (no drafter snapshot) ignores supported DRAFT_KV_CACHE=i8 (no setup refusal).
-    let report = plan_with(&bf16_input, 2, Some(Layers), 128, Fp8, I8, None, &installed);
+    let report = plan_with(bf16_input, 2, Some(Layers), 128, Fp8, I8, None, &installed);
     assert!(!report.hints.iter().any(|h| h.what.contains("has not been tested")),
         "inactive DRAFT_KV_CACHE=i8 must be ignored when drafter is off: {:?}", report.hints);
 
     // Float formats (FP8 and BF16) are never refused by the integer-KV setup contract on any of the 4 setups.
     for (float_kv, input, gpus, att, rows) in [
-        (Fp8, &k6_input, 2, Some(Layers), 64),
-        (Bf16, &k6_input, 2, Some(Heads), 64),
-        (Bf16, &k6_input, 2, Some(Layers), 128),
-        (Fp8, &k6_input, 1, None, 64),
-        (Bf16, &bf16_input, 2, Some(Layers), 64),
+        (Fp8, k6_input, 2, Some(Layers), 64),
+        (Bf16, k6_input, 2, Some(Heads), 64),
+        (Bf16, k6_input, 2, Some(Layers), 128),
+        (Fp8, k6_input, 1, None, 64),
+        (Bf16, bf16_input, 2, Some(Layers), 64),
     ] {
         let report = plan_with(input, gpus, att, rows, float_kv, Fp8, None, &installed);
         assert!(!report.hints.iter().any(|h| h.what.contains("has not been tested")),
@@ -711,11 +764,8 @@ fn kimi_integer_kv_plan_enforces_all_four_refusals_and_preserves_float_kv() {
     }
 }
 
-#[test]
-fn max_card_jointly_selects_tp2_layers_marks_and_complete_spark_budget() {
+fn max_card_jointly_selects_tp2_layers_marks_and_complete_spark_budget(input: &testing::BudgetedPlanInput) {
     use cuteafd_core::memory_layout::{Category, DeviceKind};
-    let dir = snapshot(true);
-    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
     let mut options = with_layout(6, Some(108 << 30));
     let layout = options.layout.as_mut().unwrap();
     layout.host_cache_bytes = None;
@@ -1057,21 +1107,17 @@ fn add_k6_program_inventory(model: &Model, manifest: &mut Value) {
     }}
 }
 
-#[test]
-fn k6_max_context_plan_charges_parity_pool_and_each_shared_allocation() -> Result<()> {
+fn k6_max_context_plan_charges_parity_pool_and_each_shared_allocation(
+    input: &testing::BudgetedPlanInput, model: &Model) -> Result<()> {
     use crate::{families::kimi_k3::{context::{self, ContextLayout}, core::CoreSplit},
         placement::{AttentionPlacement, LayerMode}};
     use cuteafd_core::{memory_layout::{Category, DeviceKind}};
     use cuteafd_core::MlaKvLayout;
-    let dir = tempfile::tempdir()?;
-    testing::write_kimi_core_snapshot(dir.path(), true);
-    let input = testing::BudgetedPlanInput::open(dir.path())?;
-    let model = Model::open(input.checkpoint())?;
     let package = tempfile::tempdir()?;
     let path = installed_inventory(package.path(), false);
     let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
     context::add_manifest_programs(&mut manifest);
-    add_k6_program_inventory(&model, &mut manifest);
+    add_k6_program_inventory(model, &mut manifest);
     std::fs::write(&path, manifest.to_string())?;
     let mut options = with_layout(6, Some(110 << 30));
     let layout = options.layout.as_mut().unwrap();
@@ -1249,12 +1295,13 @@ fn installed_k31_fp8_compact_exports_cover_tp1_and_tp2() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn k31_qualified_cores_charge_index_records_once_and_unlock_serve() -> Result<()> {
+fn k31_complete_snapshot(k6: bool) -> Result<tempfile::TempDir> {
     use crate::families::kimi_k3::config::KimiK3Config;
-    use cuteafd_core::memory_layout::{Category, DeviceKind};
-
-    let dir = snapshot(true);
+    let dir = if k6 {
+        let root = tempfile::tempdir()?;
+        testing::write_kimi_core_snapshot(root.path(), true);
+        root
+    } else { snapshot(true) };
     let mut cfg = testing::kimi_k3_config();
     cfg["model_type"] = serde_json::json!("kimi_k31");
     cfg["architectures"] = serde_json::json!(["KimiK31ForConditionalGeneration"]);
@@ -1282,11 +1329,23 @@ fn k31_qualified_cores_charge_index_records_once_and_unlock_serve() -> Result<()
     testing::write_safetensors(&dir.path().join("indexers.safetensors"), &headers);
     std::fs::write(&path, index.to_string())?;
 
+    Ok(dir)
+}
+
+#[test]
+fn k31_bf16_header_plan_charges_index_records_once() -> Result<()> {
+    let dir = k31_complete_snapshot(false)?;
     let input = testing::BudgetedPlanInput::open(dir.path())?;
-    let mut options = with_layout(6, Some(115 << 30));
+    let options = with_layout(6, Some(115 << 30));
     let report = input.plan(&options)?;
     assert!(report.native_serving_admitted);
     assert_eq!(report.runtime, Some(crate::plan::RuntimeStatus::Serving));
+    check_k31_index_records(&report)?;
+    Ok(())
+}
+
+fn check_k31_index_records(report: &plan::PlanReport) -> Result<()> {
+    use cuteafd_core::memory_layout::{Category, DeviceKind};
     let placed = report.solver_placement.as_ref().unwrap_or_else(|| panic!("{:?}", report.hints));
     let memory = report.memory_layout.as_ref().unwrap();
     for dev in memory.devices.iter().filter(|d| d.kind == DeviceKind::Rtx) {
@@ -1298,17 +1357,12 @@ fn k31_qualified_cores_charge_index_records_once_and_unlock_serve() -> Result<()
     }
     assert!(placed.pool_tokens > 0);
 
-    // Accepted native K6 uses the same sparse attention and scoring contract.
-    let k6_dir = tempfile::tempdir()?;
-    testing::write_kimi_core_snapshot(k6_dir.path(), true);
-    std::fs::write(k6_dir.path().join("config.json"), cfg.to_string())?;
-    let k6_index_path = k6_dir.path().join("model.safetensors.index.json");
-    let mut k6_index: Value = serde_json::from_slice(&std::fs::read(&k6_index_path)?)?;
-    for (name, ..) in &headers {
-        k6_index["weight_map"][name] = serde_json::json!("indexers.safetensors");
-    }
-    testing::write_safetensors(&k6_dir.path().join("indexers.safetensors"), &headers);
-    std::fs::write(&k6_index_path, k6_index.to_string())?;
+    Ok(())
+}
+
+#[test]
+fn k31_qualified_cores_charge_index_records_once_and_unlock_serve() -> Result<()> {
+    let k6_dir = k31_complete_snapshot(true)?;
     let package = tempfile::tempdir()?;
     let programs_path = installed_inventory(package.path(), false);
     let mut manifest: Value = serde_json::from_slice(&std::fs::read(&programs_path)?)?;
@@ -1371,6 +1425,7 @@ fn k31_qualified_cores_charge_index_records_once_and_unlock_serve() -> Result<()
         }
     }
     std::fs::write(&programs_path, manifest.to_string())?;
+    let mut options = with_layout(6, Some(115 << 30));
     options.layout.as_mut().unwrap().workspace_manifest = Some(programs_path);
     options.attention_placement = Some(crate::placement::AttentionPlacement::Layers);
     options.vision = MediaMode::Off;
@@ -1380,6 +1435,7 @@ fn k31_qualified_cores_charge_index_records_once_and_unlock_serve() -> Result<()
     assert!(k6_report.fits);
     assert_eq!(k6_report.runtime, Some(crate::plan::RuntimeStatus::Serving));
     assert!(k6_report.wip_launchable());
+    check_k31_index_records(&k6_report)?;
     Ok(())
 }
 
@@ -1442,8 +1498,9 @@ fn kimi_decode_graphs_on_matches_default_and_off_matches_zero_reserve_plan() {
 }
 
 
-#[test]
-fn plain_k3_views_and_installed_planner_charge_match_option_b_split_contract() -> Result<()> {
+fn plain_k3_views_and_installed_planner_charge_match_option_b_split_contract(
+    plain: &std::path::Path, split: &std::path::Path, plain_input: &testing::BudgetedPlanInput,
+    split_input: &testing::BudgetedPlanInput, split_model: &Model) -> Result<()> {
     use crate::families::kimi_k3::allocation::CODE_OWNER;
     use crate::placement::{AttentionPlacement, OnboardSetting};
     use crate::plan::checkpoint::{CheckpointView, CoreView};
@@ -1451,28 +1508,25 @@ fn plain_k3_views_and_installed_planner_charge_match_option_b_split_contract() -
     const MIB: u64 = 1 << 20;
 
     let path = cuteafd_core::paths::placement_inputs_manifest().context("CuteAFD builds root unavailable")?;
-    let plain = snapshot(true);
-    let split = tempfile::tempdir()?;
-    testing::write_kimi_core_snapshot(split.path(), true);
 
     // Both plain K3 original and plain K3 Core-K6 open with CoreView::Original and refuse explicit
     // compact views; only Core-K6 carries split core projections.
-    let plain_view = CheckpointView::select(plain.path(), CoreView::Original)?;
-    let split_view = CheckpointView::select(split.path(), CoreView::Original)?;
-    let plain_input = testing::BudgetedPlanInput::open_view(&plain_view)?;
-    let split_input = testing::BudgetedPlanInput::open_view(&split_view)?;
-    for (label, dir, view, input, expected_split) in [
-        ("K3 original", plain.path(), &plain_view, &plain_input, false),
-        ("K3 Core-K6", split.path(), &split_view, &split_input, true),
+    let plain_view = CheckpointView::select(plain, CoreView::Original)?;
+    let split_view = CheckpointView::select(split, CoreView::Original)?;
+    let plain_model = Model::open(plain_input.checkpoint())?;
+    for (label, dir, view, model, expected_split) in [
+        ("K3 original", plain, &plain_view, &plain_model, false),
+        ("K3 Core-K6", split, &split_view, split_model, true),
     ] {
         assert_eq!(crate::families::kimi_k3::core::CoreInventory::view_has_split_core(view)?, expected_split, "{label}");
-        let model = Model::open(input.checkpoint())?;
         assert_eq!(model.core.has_split_core(), expected_split, "{label}");
         for compact in [CoreView::K6Compact, CoreView::K8Compact, CoreView::Fp8Compact] {
             assert!(CheckpointView::select(dir, compact).is_err(),
                 "{label} must refuse explicit {compact} on a plain checkpoint");
         }
     }
+
+    drop(plain_model);
 
     let dflash_dir = tempfile::tempdir()?;
     std::fs::write(dflash_dir.path().join("config.json"), serde_json::json!({
@@ -1520,12 +1574,12 @@ fn plain_k3_views_and_installed_planner_charge_match_option_b_split_contract() -
 
     // 2-RTX K3 plain original: 138 names -> 50 MiB; 2-RTX K3 Core-K6 split: 150 names -> 52 MiB.
     for kv in [MlaKvLayout::Fp8] {
-        assert_eq!(code_bytes(&plain_input, kv, None, MlaKvLayout::Fp8)?, vec![50 * MIB, 50 * MIB], "plain {kv}");
-        assert_eq!(code_bytes(&split_input, kv, None, MlaKvLayout::Fp8)?, vec![52 * MIB, 52 * MIB], "split {kv}");
+        assert_eq!(code_bytes(plain_input, kv, None, MlaKvLayout::Fp8)?, vec![50 * MIB, 50 * MIB], "plain {kv}");
+        assert_eq!(code_bytes(split_input, kv, None, MlaKvLayout::Fp8)?, vec![52 * MIB, 52 * MIB], "split {kv}");
         // Absent with requested i8 draft behaves identically to absent with fp8 draft.
-        assert_eq!(code_bytes(&split_input, kv, None, MlaKvLayout::I8)?, vec![52 * MIB, 52 * MIB], "split {kv} absent i8");
+        assert_eq!(code_bytes(split_input, kv, None, MlaKvLayout::I8)?, vec![52 * MIB, 52 * MIB], "split {kv} absent i8");
         // Mixed float target + active MLA i8 draft on split K3: 124 names -> 48 MiB.
-        assert_eq!(code_bytes(&split_input, kv, Some(dflash_dir.path()), MlaKvLayout::I8)?,
+        assert_eq!(code_bytes(split_input, kv, Some(dflash_dir.path()), MlaKvLayout::I8)?,
             vec![48 * MIB, 48 * MIB], "split {kv} + MLA i8");
     }
 
