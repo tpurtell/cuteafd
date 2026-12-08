@@ -331,8 +331,9 @@ GEOMETRIES = {
 MUL1_ONLY_GEOMETRIES = frozenset({'hy4f', 'hy4', 'ernie55f'})
 CODEBOOKS = ('mcg', 'mul1', 'fitq')
 # MC-FITQ routed experts (K4 t4 / K6 t6 tiers): the GLM 5.3 Flash coordinator
-# layouts. The kernels run A16 over resident per-expert weights, so FITQ has no
-# compact, wire-input or row-address export, and no Spark layout yet.
+# and Spark layouts. The kernels run A16 over resident per-expert weights, so
+# FITQ has no compact, wire-input or row-address export: Spark packages carry
+# the worlds that split the intermediate into whole H128 blocks evenly.
 FITQ_GEOMETRIES = frozenset({'glmf'})
 FITQ_BITS = [4, 6]
 
@@ -345,8 +346,13 @@ def check_codebook(geometry: str, codebook: str, bits=None, role: str | None = N
         raise ValueError(f"EXL3 geometry {geometry} requires --codebook mul1 (checkpoint ships no MCG)")
     if codebook == 'fitq' and (geometry not in FITQ_GEOMETRIES
                                or (bits is not None and sorted(bits) != FITQ_BITS)
-                               or (role is not None and role != 'coordinator')):
-        raise ValueError('EXL3 FITQ routed experts ship GLM Flash (glmf) K4/K6 coordinator packages only')
+                               or (role is not None and role not in ('coordinator', 'spark'))):
+        raise ValueError('EXL3 FITQ routed experts ship GLM Flash (glmf) K4/K6 packages only')
+
+
+def even_world(geometry: str, world: int) -> bool:
+    """Whether a Spark world splits the geometry's H128 blocks evenly (no compact storage)."""
+    return GEOMETRIES[geometry][1] // 128 % world == 0
 # Geometries whose routed experts reply per-expert partials (per-expert output
 # norm): partial replies never merge waves (`Exl3Worker::segments_directory`).
 PARTIAL_REPLY_GEOMETRIES = frozenset({'muse'})
@@ -1233,10 +1239,17 @@ def build(args: argparse.Namespace) -> None:
         if unknown:
             raise ValueError(f'unknown EXL3 profiles for {geometry} {args.role}: {sorted(unknown)}')
         profiles = [entry for entry in profiles if entry[0] in only]
+    if codebook == 'fitq' and args.role == 'spark':
+        uneven = sorted({entry[0] for entry in profiles if not even_world(geometry, int(entry[0].split('-')[0][2:]))})
+        if only & set(uneven):
+            raise ValueError(f'FITQ has no compact storage for uneven Spark profiles: {sorted(only & set(uneven))}')
+        profiles = [entry for entry in profiles if entry[0] not in uneven]
     companions = []
     if getattr(args, 'compact_companions', False):
         if args.role != 'spark' or len(args.bits) != 2:
             raise ValueError('--compact-companions requires two-tier Spark exports')
+        if codebook == 'fitq':
+            raise ValueError('FITQ routed experts have no compact companions')
         companions = compact_profiles(geometry, profiles)
     requested_layouts = parse_requested_layouts(
         getattr(args, 'require_layout', []), args.role, geometry, companions)
@@ -1312,7 +1325,8 @@ def build(args: argparse.Namespace) -> None:
                         geometry, args.role, profile, capacity, args.bits)) is not None:
                     default_options = {**default_options, 'decode_schedule': schedule_hint}
                 exports = [(None, default_options)]
-                for schedule, schedule_options in ([] if compact else decode_schedule_variants(
+                # Decode-schedule variants were measured on MCG/MUL1 decode specializations.
+                for schedule, schedule_options in ([] if compact or codebook == 'fitq' else decode_schedule_variants(
                         geometry, args.role, profile, capacity)):
                     exports.append((schedule, {**options, **schedule_options}))
                 for schedule, run_options in exports:

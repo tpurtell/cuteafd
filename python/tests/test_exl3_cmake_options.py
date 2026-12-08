@@ -292,7 +292,8 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
             self.assertIn('--codebook mul1', mul1_cmd)
             self.assertTrue((build / 'exl3_glmf_k34_config.stamp').read_text().endswith('tiles=\n'))
             self.assertTrue((build / 'exl3_glmf_k34_mul1_config.stamp').read_text().endswith('|codebook=mul1\n'))
-        for invalid in ('glmf:exl3-k34-mcg', 'glmf:exl3-k34-3inst', 'glmf:exl3-k34-mul2', 'hy4f:exl3-k45'):
+        for invalid in ('glmf:exl3-k34-mcg', 'glmf:exl3-k34-3inst', 'glmf:exl3-k34-mul2', 'hy4f:exl3-k45',
+                        'glmf:exl3-k34-fitq', 'glm:exl3-k46-fitq'):
             with self.subTest(invalid=invalid):
                 result, _ = self.configure(f'-DCUTEAFD_EXPERT_FAMILIES={invalid}')
                 self.assertNotEqual(result.returncode, 0, invalid)
@@ -315,6 +316,27 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                 self.assertIn('exl3-hy4f-k45-mul1/manifest.json', rules)
                 stamp = (build / 'exl3_hy4f_k45_mul1_config.stamp').read_text()
                 self.assertTrue(stamp.endswith('|codebook=mul1\n'))
+
+    def test_glmf_fitq_configures_coordinator_and_even_spark_layouts_without_compact_companions(self):
+        for architecture, layouts in (
+            ('120', ['rtx-tp1', 'rtx-tp2']),
+            ('121', [f'tp{world}-rank{rank}' for world in (2, 4, 8) for rank in range(world)]),
+        ):
+            with self.subTest(architecture=architecture), tempfile.TemporaryDirectory() as temporary:
+                root, build = Path(temporary), Path(temporary) / 'build'
+                (root / 'CMakeLists.txt').write_text(harness(architecture))
+                result = self.cmake(root, build, ['-DCUTEAFD_EXPERT_FAMILIES=glmf:exl3-k46-fitq'])
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                rules = (build / 'build.ninja').read_text()
+                command = next(line for line in rules.splitlines() if 'package_exl3_aot.py build' in line)
+                self.assertIn('--geometry glmf', command)
+                self.assertIn('--bits 4 6 --codebook fitq', command)
+                self.assertIn('--require-layout ' + ','.join(layouts), command)
+                self.assertNotIn('--compact-companions', command)
+                self.assertIn('exl3-glmf-k46-fitq/manifest.json', rules)
+                stamp = (build / 'exl3_glmf_k46_fitq_config.stamp').read_text()
+                self.assertTrue(stamp.endswith('|codebook=fitq\n'))
+
 
 if __name__ == '__main__':
     unittest.main()

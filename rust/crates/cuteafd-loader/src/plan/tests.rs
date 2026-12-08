@@ -3128,15 +3128,19 @@ fn glm5_flash_standard_exllamav3_checkpoint_is_ready() {
 
     // FITQ routed experts run on their own K4/K6 package (exl3-glmf-k46-fitq): a uniform
     // K4 checkpoint resolves the (4,6) decoder tiers, never MCG/MUL1's K3/K4 programs.
-    // The package is RTX-local only: no Spark recipe, so a Spark-only plan cannot serve it.
+    // Sparks host them at the even worlds (no compact FITQ storage), as the card layouts do.
     let mut fitq = config.clone();
     fitq["quantization_config"]["codebook"] = json!("fitq");
     let fitq_dir = snapshot(fitq.clone(), &fitq_routed(&tensors));
     let fitq_report = plan(fitq_dir.path(), &quant_options(4)).unwrap();
     assert_eq!(component(&fitq_report, Component::RoutedExpert).status, Status::Ready, "{}", render(&fitq_report));
     let contract = fitq_report.experts.as_ref().unwrap();
-    assert_eq!((contract.package.as_str(), contract.spark_worlds.as_slice()), ("glmf:exl3-k46-fitq", &[][..]));
-    assert!(!fitq_report.executable());
+    assert_eq!((contract.package.as_str(), contract.spark_worlds.as_slice()), ("glmf:exl3-k46-fitq", &[2, 4, 8][..]));
+    assert!(fitq_report.executable(), "{}", render(&fitq_report));
+    for sparks in [2, 4] {
+        let report = plan(fitq_dir.path(), &quant_options(sparks)).unwrap();
+        assert!(report.executable(), "TP{sparks}: {}", render(&report));
+    }
     let fitq_catalog = crate::read_expert_catalog(fitq_dir.path()).unwrap();
     let fitq_manifest = fitq_catalog.exl3().unwrap();
     assert_eq!((fitq_manifest.codebook(), fitq_manifest.decoder_tiers()), (crate::Exl3Codebook::Fitq, &[4, 6][..]));

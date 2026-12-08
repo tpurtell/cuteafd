@@ -1648,13 +1648,38 @@ class PackageProfileTests(unittest.TestCase):
             self.assertEqual(ws, {256, 1024, 4096})
             self.assertEqual(package.verify(out)['codebook'], 'fitq')
         for role, geometry, bits, profiles in (
-                ('spark', 'glmf', (4, 6), ('tp4-width512',)),
                 ('coordinator', 'glm', (4, 6), ('rtx-tp2',)),
                 ('coordinator', 'glmf', (3, 4), ('rtx-tp1',))):
             with self.subTest(role=role, geometry=geometry, bits=bits), tempfile.TemporaryDirectory() as root:
                 with self.assertRaisesRegex(ValueError, 'FITQ routed experts ship GLM Flash'):
                     self.build_fixture(Path(root), role, bits, geometry=geometry,
                                        capacities=(1,), profiles=profiles, codebook='fitq')
+
+    def test_glmf_fitq_spark_package_carries_the_even_worlds_without_compact_wire_or_schedule_forms(self):
+        even = ('tp1-width2048', 'tp2-width1024', 'tp4-width512', 'tp8-width256')
+        with tempfile.TemporaryDirectory() as root:
+            out, manifest, calls, _ = self.build_fixture(
+                Path(root), 'spark', (4, 6), geometry='glmf', capacities=(1, 80, 256, 2048), codebook='fitq',
+                profiles=even, require=('tp2-rank0,tp2-rank1,tp4-rank3,tp8-rank7',))
+            self.assertEqual(manifest['codebook'], 'fitq')
+            self.assertEqual(manifest['compute'], [12, 1])
+            layouts = {v['directory'].split('/')[0] for v in manifest['variants']}
+            self.assertEqual(layouts, {'tp1-rank0', *(f'tp2-rank{r}' for r in range(2)),
+                                       *(f'tp4-rank{r}' for r in range(4)), *(f'tp8-rank{r}' for r in range(8))})
+            # Ordinary capacities only: no gb10 decode-schedule variants, no row-address segments.
+            self.assertEqual({v['directory'].split('/')[1] for v in manifest['variants']}, {'m1', 'm80', 'm256', 'm2048'})
+            self.assertTrue(all(c.kwargs.get('codebook') == 'fitq' for c in calls))
+            self.assertFalse(any(c.kwargs.get(key) for c in calls
+                                 for key in ('wire_input', 'compact_weights', 'row_addresses', 'decode_schedule')))
+            self.assertEqual({c.args[1] for c in calls if c.kwargs.get('warp_specialized')}, {2048, 1024, 512, 256})
+            self.assertEqual(package.verify(out)['codebook'], 'fitq')
+        # Uneven worlds need compact storage, which FITQ does not have.
+        for options in (dict(profiles=('tp3-width768',)), dict(profiles=even, compact=True)):
+            with self.subTest(**options), tempfile.TemporaryDirectory() as root:
+                with self.assertRaisesRegex(ValueError, 'FITQ has no compact|no compact companions'):
+                    self.build_fixture(Path(root), 'spark', (4, 6), geometry='glmf', capacities=(1,),
+                                       codebook='fitq', **options)
+        self.assertTrue(package.even_world('glmf', 8) and not package.even_world('glmf', 6))
 
     def test_hy4f_geometry_profiles_and_mul1_only_contract(self):
         self.assertEqual(package.GEOMETRIES['hy4f'], (1536, 1536, 512, 16))
