@@ -6,6 +6,10 @@ from functools import partial
 from pathlib import Path
 import sys
 
+# The placement worker also loads exporters by file path, not just as scripts.
+_aot_dir = str(Path(__file__).resolve().parent)
+if _aot_dir not in sys.path:
+    sys.path.insert(0, _aot_dir)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import _pinned_sparkinfer
 

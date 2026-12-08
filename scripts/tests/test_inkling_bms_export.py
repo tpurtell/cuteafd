@@ -105,3 +105,32 @@ def test_inkling_bms_old_pin_omits_roles_and_partial_pin_refuses(exporter):
     del attention.compile_inkling2_bms_seal_from_launch_rows_aot
     with pytest.raises(AttributeError):
         module.programs("inkling2", 64, 4096)
+
+
+def test_p3d_file_import_without_aot_on_sys_path(exporter, monkeypatch):
+    """The real sibling import must resolve in spec/package-loader mode too."""
+    module, _, _ = exporter
+    aot = Path(module.__file__).resolve().parent
+    monkeypatch.setattr(sys, "path", [path for path in sys.path
+                                      if Path(path).resolve() != aot])
+    monkeypatch.delitem(sys.modules, "export_b12x_inkling_bms", raising=False)
+    monkeypatch.setitem(sys.modules, "_pinned_sparkinfer",
+                        types.SimpleNamespace(REVISION="test"))
+    assert importlib.util.find_spec("export_b12x_inkling_bms") is None
+    spec = importlib.util.spec_from_file_location("p3d_under_test",
+                                                   aot / "export_b12x_p3d_k3.py")
+    p3d = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(p3d)
+    try:
+        jobs = p3d.programs(("inkling2", "inkling2_mini"), 64, 4096)
+        expected = {(family, stem) for family in ("inkling2", "inkling2_mini")
+                    for _, stem, *_ in module.programs(family, 64, 4096)}
+        bms = [(family, stem) for family, stem, *_ in jobs
+               if "_i4m" in stem or stem.startswith("bms_")]
+        assert len(bms) == len(expected) == 42
+        assert set(bms) == expected
+        # Ordinary global/SWA integer programs still use their own branches.
+        assert ("inkling2", "local_attention_decode_i8_v2_m64") in {
+            (family, stem) for family, stem, *_ in jobs}
+    finally:
+        sys.modules.pop("export_b12x_inkling_bms", None)
