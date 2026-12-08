@@ -287,8 +287,14 @@ impl QuantOperand {
         }
     }
 
-    /// EXL3 trellis bits and codebook (`mcg`, `mul1` or `fitq`) for routed-expert contracts.
+    /// EXL3 trellis bits and codebook (`mcg` or `mul1`) for routed-expert contracts.
+    /// No routed-expert kernel decodes FITQ, so a FITQ operand is not one.
     pub fn exl3_routed(&self) -> Option<(usize, crate::formats::exl3_storage::Exl3Codebook)> {
+        self.exl3_codebook().filter(|&(_, codebook)| codebook != crate::formats::exl3_storage::Exl3Codebook::Fitq)
+    }
+
+    /// EXL3 trellis bits and the marker-selected codebook (`mcg`, `mul1` or `fitq`).
+    pub fn exl3_codebook(&self) -> Option<(usize, crate::formats::exl3_storage::Exl3Codebook)> {
         use crate::formats::exl3_storage::Exl3Codebook;
         match self.encoding {
             Encoding::Exl3 { bits } => {
@@ -701,6 +707,26 @@ fn detect_exl3(members: &BTreeMap<String, &CheckpointTensor>) -> Result<QuantOpe
 #[cfg(test)]
 mod fused_stem_tests {
     use super::split_stem;
+
+    /// FITQ is a dense-core codebook only: routed-expert contracts never see it,
+    /// while MCG and MUL1 operands answer both queries alike.
+    #[test]
+    fn fitq_operands_are_never_routed_expert_operands() {
+        use super::{Encoding, QuantOperand};
+        use crate::formats::exl3_storage::Exl3Codebook;
+        let operand = |companions: &[&str]| QuantOperand { encoding: Encoding::Exl3 { bits: 4 }, container: "i16".into(),
+            logical: vec![2048, 4096], stored: vec![256, 128, 64], scale: None, global_scale: None, input_scale: None,
+            companions: companions.iter().map(|s| (*s).into()).collect(), expert_scale: None };
+        let fitq = operand(&["fitq", "suh", "svh", "fitq_srow"]);
+        assert_eq!(fitq.exl3_routed(), None);
+        assert_eq!(fitq.exl3_codebook(), Some((4, Exl3Codebook::Fitq)));
+        assert_eq!(fitq.exl3_bits(), None);
+        for (marker, codebook) in [("mcg", Exl3Codebook::Mcg), ("mul1", Exl3Codebook::Mul1)] {
+            let known = operand(&[marker, "suh", "svh"]);
+            assert_eq!(known.exl3_routed(), Some((4, codebook)));
+            assert_eq!(known.exl3_codebook(), known.exl3_routed());
+        }
+    }
 
     #[test]
     fn fused_expert_members_group_under_the_projection_stem() {

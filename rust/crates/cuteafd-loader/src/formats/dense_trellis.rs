@@ -131,6 +131,8 @@ pub fn load_native_shard(stem: &str, module: &super::exl3_storage::Exl3Module,
     let mut shard = checkpoint.native_shard(side,rank,ranks)?;
     if module.codebook == super::exl3_storage::Exl3Codebook::Fitq {
         let row_scale = load("fitq_srow")?;
+        ensure!(row_scale.len() == 2 * module.output_features,
+            "{stem}.fitq_srow: {} bytes for {} outputs", row_scale.len(), module.output_features);
         validate_fitq_row_scale(stem, &row_scale)?;
         let local_n = shard.shape[0];
         let n0 = match side { TrellisSide::Output => rank * local_n, TrellisSide::Input => 0 };
@@ -287,6 +289,25 @@ mod tests {
                     |name| read(name, marker, None)).unwrap_err();
                 assert!(error.to_string().contains("marker payload"), "{error}");
             }
+            // A row scale whose bytes disagree with the module's outputs is an error, never a panic.
+            let wide = Exl3Module { output_features: 2 * n, tensors: {
+                let mut tensors = module.tensors.clone();
+                tensors.insert("trellis".into(), Exl3StoredTensor { dtype: DType::I16, shape: vec![k / 16, 2 * n / 16, 16 * bits] });
+                tensors.insert("svh".into(), Exl3StoredTensor { dtype: DType::F16, shape: vec![2 * n] });
+                tensors
+            }, ..module.clone() };
+            let wide_tiles = [tiles.clone(), tiles.clone()].concat();
+            let error = load_native_shard("fixture", &wide, TrellisSide::Output, 1, 2, |name| {
+                let mut tensor = read(name, bits as u32, None)?;
+                if name.ends_with(".trellis") { tensor.bytes = wide_tiles.clone(); }
+                if name.ends_with(".svh") { tensor.bytes = vec![0; 4 * n]; }
+                if !name.ends_with(".fitq_srow") {
+                    tensor.info.shape = wide.tensors[name.strip_prefix("fixture.").unwrap()].shape.clone();
+                    tensor.info.byte_length = tensor.bytes.len() as u64;
+                }
+                Ok(tensor)
+            }).unwrap_err();
+            assert!(error.to_string().contains("fixture.fitq_srow") && error.to_string().contains("outputs"), "{error}");
             for bad in [0x0000u16, 0x8000, 0xbc00, 0x7c00, 0x7e00, 0xfc00] {
                 let error = load_native_shard("fixture", &module, TrellisSide::Input, 1, 2,
                     |name| read(name, bits as u32, Some((n - 1, bad)))).unwrap_err();
