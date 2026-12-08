@@ -133,6 +133,10 @@ class RecordStore:
 
     Durable stores (the activation edge) fsync each segment and keep an XXH3 per
     record; scratch stores (a layer's own intermediate activations) do neither.
+    Neither drops its pages from the page cache: a layer reads its input edge and
+    scratch stores several times, and a cached re-read on GB10 is 4-5x faster than
+    one from disk (the cache is reclaimable, and a store's files are deleted when
+    its layer commits).
     """
 
     def __init__(self, directory, *, durable, segment_bytes=SEGMENT_BYTES):
@@ -159,7 +163,6 @@ class RecordStore:
         if self._fd is not None:
             if self.durable:
                 os.fsync(self._fd)
-            os.posix_fadvise(self._fd, 0, 0, os.POSIX_FADV_DONTNEED)
             os.close(self._fd)
         self._segment = 0 if self._segment is None else self._segment + 1
         self._fd = os.open(self.directory / f"segment-{self._segment:05d}.bin",
@@ -196,7 +199,6 @@ class RecordStore:
         if self._fd is not None:
             if self.durable:
                 os.fsync(self._fd)
-            os.posix_fadvise(self._fd, 0, 0, os.POSIX_FADV_DONTNEED)
             os.close(self._fd)
             self._fd = None
         if self.durable:
@@ -218,7 +220,6 @@ class RecordStore:
                 entry = self.index[ordinal]
                 if entry["segment"] != segment:
                     if fd is not None:
-                        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
                         os.close(fd)
                     segment = entry["segment"]
                     fd = os.open(self.directory / f"segment-{segment:05d}.bin", os.O_RDONLY)
@@ -251,7 +252,6 @@ class RecordStore:
                 yield ordinal, values
         finally:
             if fd is not None:
-                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
                 os.close(fd)
 
 
