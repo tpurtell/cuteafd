@@ -5,9 +5,9 @@ use super::{GoldenArgs, EngineArgs, MoeStartupMode, MoeStartupPlan, Qwen4Archite
 use anyhow::{ensure, Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser};
 use cuteafd_loader::placement::{
-    families::qwen4::moe_plan::{self, Model, MoeExecution, MountMode, ProgramKit, QwenMoe},
+    families::qwen4::moe_plan::{CorePrograms, ExpertPrograms, Model, MoeExecution, MountMode, ProgramKit, QwenMoe},
     inventory::{ArchContext, PRO_TOTAL_BYTES, loaded_code_allowance},
-    planner::{Baseline, BlasHead, Budget, DriverPageTableModel, EmbeddingHome, Location, ResolvedPlan},
+    planner::{Baseline, Budget, DriverPageTableModel, EmbeddingHome, Location, ResolvedPlan, serving::BlasHead},
 };
 use std::path::{Path, PathBuf};
 
@@ -24,6 +24,11 @@ struct Ticket {
     mount: String,
     manifest_sha256: String,
     native_sha256: String,
+    coordinator_receipt_sha256: String,
+    spark_receipt_sha256: Option<String>,
+    core_receipt_sha256: String,
+    sparkinfer_revision: String,
+    sparkinfer_source_tree_sha256: String,
     // The dry run can use an earlier sealed kit to demonstrate the recipe.
     // Physical qualification must bind the exact approved clean test binary.
     source_commit: String,
@@ -110,6 +115,34 @@ fn verify_identity(args: &GoldenArgs, ticket: &Ticket) -> Result<cuteafd_bench::
     Ok(reference)
 }
 
+fn verify_kit(args: &EngineArgs, ticket: &Ticket, plan: &MoeStartupPlan, physical: bool)
+    -> Result<(ExpertPrograms, CorePrograms)> {
+    let kit = ProgramKit::beside(&args.manifest).context("qualification ProgramKit")?;
+    let (expert, core) = kit.open_with_native_lib(plan.shape.sparks > 0, Some(&args.native_lib))?;
+    let coord = expert.coordinator_identity();
+    let spark = expert.spark_identity();
+    for role in std::iter::once(coord).chain(spark) {
+        ensure!(role.sparkinfer_revision.as_deref() == Some(ticket.sparkinfer_revision.as_str())
+            && role.sparkinfer_source_tree_sha256.as_deref() == Some(ticket.sparkinfer_source_tree_sha256.as_str()),
+            "qualification role pin differs from ticket");
+    }
+    ensure!(coord.receipt_sha256 == ticket.coordinator_receipt_sha256
+        && spark.map(|r| r.receipt_sha256.as_str()) == ticket.spark_receipt_sha256.as_deref()
+        && core.receipt_sha256() == ticket.core_receipt_sha256,
+        "qualification role/core receipt differs from ticket");
+    if physical {
+        let lock: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"), "/../../../third_party/sparkinfer.lock.json")))?;
+        ensure!(lock["revision"].as_str() == Some(ticket.sparkinfer_revision.as_str())
+            && lock["source_tree_sha256"].as_str() == Some(ticket.sparkinfer_source_tree_sha256.as_str()),
+            "physical qualification requires the test binary's exact pinned SparkInfer source");
+    }
+    println!("qualification roles {}", serde_json::json!({
+        "coordinator": coord, "spark": spark, "core_receipt_sha256": core.receipt_sha256(),
+    }));
+    Ok((expert, core))
+}
+
 pub(super) fn verify_admitted(plan: &MoeStartupPlan, solved: &ResolvedPlan, exec: &MoeExecution) -> Result<()> {
     ensure!(!plan.shape.graphs && !plan.shape.live_core
         && exec.graph_reserves.len() == plan.devices.len() && exec.graph_reserves.iter().all(|r| r.bytes == 0),
@@ -169,8 +202,7 @@ fn host_embedding_qualification_dry_run() -> Result<()> {
     let ticket = ticket()?;
     let args = parse(&ticket)?;
     let (model, mut plan, _) = prepare(&args, &ticket)?;
-    let kit = ProgramKit::beside(&args.engine.manifest).context("qualification ProgramKit")?;
-    let (expert, core) = kit.open_with_native_lib(plan.shape.sparks > 0, Some(&args.engine.native_lib))?;
+    let (expert, core) = verify_kit(&args.engine, &ticket, &plan, false)?;
     model.resolve_live_core(&mut plan.shape, args.engine.decode_graph_buckets.into(), true, true, &expert, &core)?;
     ensure!(ticket.dry_budgets.iter().all(|b| matches!(b.baseline, Baseline::Forecast { assumed: true, .. })),
         "dry-run budgets must be explicitly labelled assumed forecasts, never physical samples");
@@ -202,7 +234,8 @@ fn host_embedding_qualification_physical() -> Result<()> {
         && ticket.source_commit.len() == 40 && env!("CUTEAFD_BUILD_DIRTY") == "0",
         "qualification requires the ticket's exact clean built source");
     let args = parse(&ticket)?;
-    let (_, _, reference) = prepare(&args, &ticket)?;
+    let (_, plan, reference) = prepare(&args, &ticket)?;
+    verify_kit(&args.engine, &ticket, &plan, true)?;
     let _ = tracing_subscriber::fmt().with_env_filter(
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())).try_init();
     let opened = super::open(&args.engine)?;
