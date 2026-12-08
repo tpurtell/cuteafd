@@ -192,7 +192,7 @@ impl PrefillHooks for PairPrefill<'_, '_, '_, '_> {
         let rows = active_input(&self.slots, unit)?.tokens.len();
         // SAFETY: both resident halves and the pair are exclusively borrowed.
         unsafe {
-            self.pair.ffn_resident(unit.slot, rows, layer)?;
+            self.pair.ffn_resident(unit.slot, rows, layer, super::super::StepPhase::Prefill)?;
             if self.pair.ranks[0].draft.is_some() && (40..=42).contains(&layer) {
                 for rank in &self.pair.ranks { rank.tap_residual(unit.slot, layer, rank.slot(unit.slot)?.buffer("residual")?, 0, rows)?; }
             }
@@ -210,7 +210,7 @@ impl PrefillHooks for PairPrefill<'_, '_, '_, '_> {
     fn land_experts(&mut self, layer: usize, unit: &Unit, ticket: Self::Ticket) -> Result<()> {
         let rows = active_input(&self.slots, unit)?.tokens.len();
         unsafe {
-            self.pair.land_remote(unit.slot, layer, rows, ticket)?;
+            self.pair.land_remote(unit.slot, layer, rows, ticket, super::super::StepPhase::Prefill)?;
             if self.pair.ranks[0].draft.is_some() && (40..=42).contains(&layer) {
                 for rank in &self.pair.ranks { rank.tap_residual(unit.slot, layer, rank.slot(unit.slot)?.buffer("residual")?, 0, rows)?; }
             }

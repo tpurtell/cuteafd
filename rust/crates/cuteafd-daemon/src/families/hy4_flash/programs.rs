@@ -2,8 +2,8 @@
 use crate::shared::launch_grid::mla_wave_balanced_splits;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::programs::{Program, Programs};
-use crate::families::hy4_common::record_program;
-use cuteafd_loader::families::{hy4_flash::records::{record_programs, KvFormats}, hy4_records::RecordScope};
+use crate::families::hy4_common::{record_program, StepPhase, ROUTER_WIDE_SKINNY_MAX_ROWS};
+use cuteafd_loader::families::{hy4_flash::records::{record_programs_for_rows, KvFormats}, hy4_records::RecordScope};
 
 #[derive(Clone, Copy)]
 pub(super) struct MlaSplitPlan {
@@ -108,7 +108,9 @@ pub(crate) struct Hy4Programs<'a> {
     pub(crate) mla_q_absorb_dsa: Program<'a>,
     pub(crate) mla_q_absorb_swa: Program<'a>,
     pub(crate) mla_sink_gate_uv_dsa: Program<'a>,
+    pub(crate) mla_sink_gate_uv_dsa_decode: Option<Program<'a>>,
     pub(crate) mla_sink_gate_uv_swa: Program<'a>,
+    pub(crate) mla_sink_gate_uv_swa_decode: Option<Program<'a>>,
     pub(crate) mla_dsa_decode: Program<'a>,
     pub(crate) mla_swa_decode: Program<'a>,
     pub(crate) mla_swa_extend: Program<'a>,
@@ -139,6 +141,7 @@ pub(crate) struct Hy4Programs<'a> {
     pub(crate) proj_engram_value: Program<'a>,
     pub(crate) proj_engram_key: Program<'a>,
     pub(crate) proj_router: Program<'a>,
+    pub(crate) proj_router_decode: Option<Program<'a>>,
     pub(crate) proj_latent_down: Program<'a>,
     pub(crate) proj_latent_up: Program<'a>,
     pub(crate) proj_dense_gate_up: Program<'a>,
@@ -150,17 +153,44 @@ pub(crate) struct Hy4Programs<'a> {
 }
 
 impl<'a> Hy4Programs<'a> {
+    pub(crate) fn mla_sink_gate_uv_dsa(&self, phase: StepPhase) -> &Program<'a> {
+        match phase {
+            StepPhase::Decode => self.mla_sink_gate_uv_dsa_decode.as_ref().unwrap_or(&self.mla_sink_gate_uv_dsa),
+            StepPhase::Prefill => &self.mla_sink_gate_uv_dsa,
+        }
+    }
+
+    pub(crate) fn mla_sink_gate_uv_swa(&self, phase: StepPhase) -> &Program<'a> {
+        match phase {
+            StepPhase::Decode => self.mla_sink_gate_uv_swa_decode.as_ref().unwrap_or(&self.mla_sink_gate_uv_swa),
+            StepPhase::Prefill => &self.mla_sink_gate_uv_swa,
+        }
+    }
+
+    pub(crate) fn proj_router(&self, phase: StepPhase) -> &Program<'a> {
+        match phase {
+            StepPhase::Decode => self.proj_router_decode.as_ref().unwrap_or(&self.proj_router),
+            StepPhase::Prefill => &self.proj_router,
+        }
+    }
+
     pub(crate) fn load(
         programs: &'a Programs<'a>,
         tp: usize,
         formats: KvFormats,
         context_split: bool,
+        decode_rows: usize,
     ) -> Result<Self> {
         ensure!(matches!(tp, 1 | 2), "Hy4-flash programs support TP1 or TP2, got {tp}");
         ensure!(!context_split || tp == 2, "Hy4-flash ContextSplit programs require TP2");
+        let wide = decode_rows > 64;
         let prefix = if tp == 1 { "hy4f" } else { "hy4f2" };
         let (kv, ring) = (formats.dsa.program_tag(), formats.swa.program_tag());
-        let records = record_programs(formats, RecordScope { gpus: tp, context_split, draft_tp: None });
+        let records = record_programs_for_rows(
+            formats,
+            RecordScope { gpus: tp, context_split, draft_tp: None },
+            decode_rows,
+        );
         let load = |suffix: &str, ptrs: &[&str]| -> Result<Program<'a>> {
             let name = format!("{prefix}_{suffix}");
             programs.program(&name, ptrs)
@@ -168,7 +198,11 @@ impl<'a> Hy4Programs<'a> {
         let load_kv = |suffix: &str, ptrs: &[&str]| record_program(programs, &records, &format!("{prefix}_{suffix}"), ptrs);
         let pack_ptrs = &["q_a", "kv_a", "q_norm", "kv_norm", "slots", "positions", "inv_freq", "q_resid", "kv_cache"];
         let dsa_attn_name = format!("mla_dsa_decode_{kv}");
-        let swa_dec_name = format!("mla_swa_decode_{ring}");
+        let swa_dec_name = if wide {
+            format!("mla_swa_decode_{ring}_m128")
+        } else {
+            format!("mla_swa_decode_{ring}")
+        };
         let swa_ext_name = format!("mla_swa_extend_{ring}");
         let attn_ptrs = &[
             "query",
@@ -182,8 +216,32 @@ impl<'a> Hy4Programs<'a> {
         ];
         let norm_ptrs = &["x", "weight", "bias", "cos", "sin", "positions", "out"];
         let proj_ptrs = &["x", "w", "out"];
+        let sink_uv_ptrs = &["attn", "w_uv", "gate", "lse", "sink", "out"];
         let proj_router = load("router", &["x", "w", "logits"])?;
         crate::families::hy4_common::validate_router_spec(proj_router.spec(), 3072, 512)?;
+        let proj_router_decode = if wide {
+            let p = load("router_m128", &["x", "w", "logits"])?;
+            crate::families::hy4_common::validate_router_spec_with_cap(
+                p.spec(), 3072, 512, ROUTER_WIDE_SKINNY_MAX_ROWS,
+            )?;
+            Some(p)
+        } else {
+            None
+        };
+        let (mla_sink_gate_uv_dsa_decode, mla_sink_gate_uv_swa_decode) = if wide {
+            let dsa = load("mla_sink_gate_uv_dsa_m128", sink_uv_ptrs)?;
+            let swa = load("mla_sink_gate_uv_swa_m128", sink_uv_ptrs)?;
+            for p in [&dsa, &swa] {
+                ensure!(
+                    p.spec().capacity_rows as usize >= decode_rows,
+                    "{} capacity {} < decode_rows {decode_rows}",
+                    p.spec().name, p.spec().capacity_rows
+                );
+            }
+            (Some(dsa), Some(swa))
+        } else {
+            (None, None)
+        };
 
         Ok(Self {
             tp,
@@ -221,8 +279,10 @@ impl<'a> Hy4Programs<'a> {
             mla_rank_norm_pack_swa: load_kv(&format!("mla_rank_norm_pack_{ring}"), pack_ptrs)?,
             mla_q_absorb_dsa: load("mla_q_absorb_dsa", &["q_raw", "w_uk", "positions", "inv_freq", "query"])?,
             mla_q_absorb_swa: load("mla_q_absorb_swa", &["q_raw", "w_uk", "positions", "inv_freq", "query"])?,
-            mla_sink_gate_uv_dsa: load("mla_sink_gate_uv_dsa", &["attn", "w_uv", "gate", "lse", "sink", "out"])?,
-            mla_sink_gate_uv_swa: load("mla_sink_gate_uv_swa", &["attn", "w_uv", "gate", "lse", "sink", "out"])?,
+            mla_sink_gate_uv_dsa: load("mla_sink_gate_uv_dsa", sink_uv_ptrs)?,
+            mla_sink_gate_uv_dsa_decode,
+            mla_sink_gate_uv_swa: load("mla_sink_gate_uv_swa", sink_uv_ptrs)?,
+            mla_sink_gate_uv_swa_decode,
             mla_dsa_decode: load_kv(&dsa_attn_name, attn_ptrs)?,
             mla_swa_decode: load_kv(&swa_dec_name, attn_ptrs)?,
             mla_swa_extend: load_kv(&swa_ext_name, attn_ptrs)?,
@@ -265,6 +325,7 @@ impl<'a> Hy4Programs<'a> {
             proj_engram_value: load("engram_value", proj_ptrs)?,
             proj_engram_key: load("engram_key", proj_ptrs)?,
             proj_router,
+            proj_router_decode,
             proj_latent_down: load("latent_down", proj_ptrs)?,
             proj_latent_up: load("latent_up", proj_ptrs)?,
             proj_dense_gate_up: load("dense_gate_up", proj_ptrs)?,

@@ -55,14 +55,21 @@ fn capacity(rows: usize) -> Result<usize> {
 }
 
 fn validate(spec: &ProgramSpec, k: usize, n: usize, output: ProjectionOutput, schedule: ProjectionSchedule) -> Result<()> {
-    let g = &spec.geometry;
     let capacity = capacity(spec.capacity_rows as usize)?;
+    validate_at_capacity(spec, k, n, capacity, output, schedule)
+}
+
+fn validate_at_capacity(spec: &ProgramSpec, k: usize, n: usize, capacity: usize,
+    output: ProjectionOutput, schedule: ProjectionSchedule) -> Result<()> {
+    let g = &spec.geometry;
     let static_route = schedule == ProjectionSchedule::Static;
     let route = if static_route {
         g["reduction"] == "canonical_fp8_static_w8a16"
         && g["exact_row_cap"].as_u64().is_some_and(|cap| cap >= capacity as u64)
         && g["decode_route_thresholds"].as_array().is_some_and(|edges| edges.is_empty())
         && spec.scratch.get("scratch") == Some(&256)
+    } else if capacity == 128 {
+        g["reduction"] == "canonical_fp8_gemv128_w8a16" && g["decode_rows"] == 128
     } else {
         g["reduction"] == "canonical_fp8_gemv64_w8a16" && g["decode_rows"] == 64
     };
@@ -79,6 +86,20 @@ fn validate(spec: &ProgramSpec, k: usize, n: usize, output: ProjectionOutput, sc
         && g["storage"] == "row_major_e4m3",
         format!("{}: expected native block-128 FP8 ABI with {schedule:?} W8A16 route", spec.name))?;
     Ok(())
+}
+
+/// Row-capacity stage for wide decode callers opting into canonical 128-row GEMV (`m64` or `m128`).
+pub fn decode_capacity(rows: usize) -> Result<usize> {
+    require((1..=128).contains(&rows), "native FP8 decode projection capacity must be 1..128")?;
+    Ok(if rows <= 64 { 64 } else { 128 })
+}
+
+/// Validate a decode native FP8 projection using the canonical GEMV stage (`m64` for <= 64,
+/// `m128` for 65..=128) so decode/verify never crosses the row-65 GEMV->TMA boundary.
+pub fn validate_decode_spec(spec: &ProgramSpec, k: usize, n: usize, rows: usize,
+    output: ProjectionOutput) -> Result<()> {
+    let stage = decode_capacity(rows)?;
+    validate_at_capacity(spec, k, n, stage, output, ProjectionSchedule::RowTiled)
 }
 
 /// Validate the cached typed entry using the same capacity selection as runtime loading.
@@ -107,6 +128,25 @@ impl<'a> Fp8Projections<'a> {
     pub fn load_base_only(programs: &'a Programs<'a>, shapes: &[(usize, usize)], max_rows: usize,
         output: ProjectionOutput) -> Result<Self> {
         Self::load_scheduled_base_only(programs, shapes, max_rows, output, ProjectionSchedule::RowTiled)
+    }
+
+    /// Resolve base decode programs using the canonical GEMV stage (`m64` for <= 64 rows,
+    /// `m128` for 65..=128 rows) without probing optional `*_live` twins.
+    pub fn load_decode_base_only(programs: &'a Programs<'a>, shapes: &[(usize, usize)], max_rows: usize,
+        output: ProjectionOutput) -> Result<Self> {
+        let stage = decode_capacity(max_rows)?;
+        let schedule = ProjectionSchedule::RowTiled;
+        for &(k, n) in shapes {
+            validate_decode_spec(programs.spec(&name_scheduled(k, n, stage, output, schedule))?, k, n, max_rows, output)?;
+        }
+        let mut loaded = BTreeMap::new();
+        for &(k, n) in shapes {
+            if loaded.contains_key(&(k, n)) { continue; }
+            let name = name_scheduled(k, n, stage, output, schedule);
+            let program = programs.program(&name, &POINTERS)?;
+            loaded.insert((k, n), program);
+        }
+        Ok(Self { programs: loaded, live: BTreeMap::new(), output, schedule })
     }
 
     pub fn load_scheduled_base_only(programs: &'a Programs<'a>, shapes: &[(usize, usize)], max_rows: usize,
@@ -256,11 +296,9 @@ impl<'a> Fp8Projections<'a> {
     }
 }
 
-/// CPU-only admission uses the same manifest geometry as the runtime registry.
-pub fn validate_package_geometry(manifest: &serde_json::Value, k: usize, n: usize, rows: usize,
-    output: ProjectionOutput) -> Result<(String, usize)> {
-    let capacity = capacity(rows)?;
-    let name = name(k,n,capacity,output);
+fn validate_package_geometry_at(manifest: &serde_json::Value, k: usize, n: usize, stage: usize,
+    output: ProjectionOutput, check: impl FnOnce(&ProgramSpec) -> Result<()>) -> Result<(String, usize)> {
+    let name = name(k, n, stage, output);
     let entries = manifest["programs"].as_array().context("native FP8 program inventory")?;
     let mut matches = entries.iter().filter(|entry| entry["name"].as_str() == Some(&name));
     let entry = matches.next().context("native FP8 projection export missing")?;
@@ -276,8 +314,22 @@ pub fn validate_package_geometry(manifest: &serde_json::Value, k: usize, n: usiz
     let spec = ProgramSpec { name:name.clone(), pointers, scalar_kinds:b"i".to_vec(), scratch,
         capacity_rows:u32::try_from(entry["capacity_rows"].as_u64().context("native FP8 capacity")?)?,
         geometry:entry["geometry"].clone() };
-    validate_spec(&spec,k,n,rows,output)?;
+    check(&spec)?;
     Ok((name,usize::try_from(spec.scratch["scratch"])?))
+}
+
+/// CPU-only admission uses the same manifest geometry as the runtime registry.
+pub fn validate_package_geometry(manifest: &serde_json::Value, k: usize, n: usize, rows: usize,
+    output: ProjectionOutput) -> Result<(String, usize)> {
+    let stage = capacity(rows)?;
+    validate_package_geometry_at(manifest, k, n, stage, output, |spec| validate_spec(spec, k, n, rows, output))
+}
+
+/// CPU-only admission for the canonical decode GEMV stage (`m64` for `<= 64`, `m128` for `65..=128`).
+pub fn validate_decode_package_geometry(manifest: &serde_json::Value, k: usize, n: usize, rows: usize,
+    output: ProjectionOutput) -> Result<(String, usize)> {
+    let stage = decode_capacity(rows)?;
+    validate_package_geometry_at(manifest, k, n, stage, output, |spec| validate_decode_spec(spec, k, n, rows, output))
 }
 
 #[cfg(test)]
@@ -337,6 +389,25 @@ mod tests {
             }
             let mut bad=m.clone();bad["programs"][0]["scratch_bytes_at_capacity"]=serde_json::json!({});
             assert!(validate_package_geometry(&bad,4096,8192,1,output).is_err());
+        }
+    }
+
+    #[test]
+    fn decode_spec_validates_m128_canonical_gemv_stage() {
+        for output in [ProjectionOutput::Bf16, ProjectionOutput::F32] {
+            let mut m = manifest(output);
+            m["programs"][0]["name"] = name(4096, 8192, 128, output).into();
+            m["programs"][0]["capacity_rows"] = 128.into();
+            m["programs"][0]["geometry"]["max_rows"] = 128.into();
+            m["programs"][0]["geometry"]["decode_rows"] = 128.into();
+            m["programs"][0]["geometry"]["reduction"] = "canonical_fp8_gemv128_w8a16".into();
+            assert_eq!(validate_decode_package_geometry(&m, 4096, 8192, 128, output).unwrap().1, 256);
+            assert_eq!(validate_decode_package_geometry(&m, 4096, 8192, 65, output).unwrap().1, 256);
+            assert!(validate_decode_package_geometry(&m, 4096, 8192, 64, output).is_err());
+            assert!(validate_decode_package_geometry(&m, 4096, 8192, 129, output).is_err());
+            let mut bad = m.clone();
+            bad["programs"][0]["geometry"]["reduction"] = "canonical_fp8_gemv64_w8a16".into();
+            assert!(validate_decode_package_geometry(&bad, 4096, 8192, 128, output).is_err());
         }
     }
 }

@@ -50,7 +50,7 @@ impl<'a> DraftWeights<'a> {
         let stages = super::stage::Stages::new(device, programs, &cfg, rank, ranks, admitted)?;
         let proposal = super::proposal::Proposal::load(device, programs, rank, ranks, &admitted.proposal, diagnostics)?;
         let attention = device.run(|| device.library.ernie_draft_attention(64 / ranks, admitted.ring_layout))?;
-        let projections = RankProjections::load(device, programs, checkpoint, &plan, admitted.tap_rows, admitted.arena.bytes())?;
+        let projections = RankProjections::load(device, programs, checkpoint, &plan, admitted.tap_rows, 64, admitted.arena.bytes())?;
         let regions: Vec<_> = (0..cfg.dspark_stages()).map(|stage| format!("expert.{stage}")).collect();
         let weights = Exl3Tp2Weights::draft_regions(device, catalog, package, rank, ranks, &regions, DRAFT_EXPERT_ROWS, &projections.arena)?;
         let experts = weights.execution_with_modules(Some(modules))?;

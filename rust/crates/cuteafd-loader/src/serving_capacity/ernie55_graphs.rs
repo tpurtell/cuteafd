@@ -62,6 +62,14 @@ pub fn working_set(layout: Option<ErnieGraphLayout>, rank: usize) -> Option<Work
     graph_reserve::census_working_set(rank, layout, CENSUS)
 }
 
+pub fn working_set_for_rows(
+    layout: Option<ErnieGraphLayout>,
+    rank: usize,
+    decode_rows: u32,
+) -> Option<WorkingSet> {
+    working_set(layout, rank).map(|ws| graph_reserve::scale_working_set_for_rows(ws, decode_rows))
+}
+
 /// Shared graph reserve admission policy. Unmeasured checkpoint views, KV
 /// formats, row budgets, or non-speculative modes fall back to `Ernie55Flash`
 /// × ranks envelope while preserving explicit `GPU_GRAPH_RESERVE` overrides.
@@ -71,10 +79,27 @@ pub fn reserve_policy(
     rank: usize,
     decode_graphs: bool,
 ) -> Result<Resolved, Error> {
+    reserve_policy_for_rows(layout, gpus, rank, 64, decode_graphs)
+}
+
+pub fn reserve_policy_for_rows(
+    layout: Option<ErnieGraphLayout>,
+    gpus: usize,
+    rank: usize,
+    decode_rows: u32,
+    decode_graphs: bool,
+) -> Result<Resolved, Error> {
     if !decode_graphs {
         return Ok(graph_reserve::disabled(rank));
     }
-    graph_reserve::current_census(rank, layout, CENSUS, GraphFamily::Ernie55Flash, gpus)
+    graph_reserve::current_census_for_rows(
+        rank,
+        layout,
+        CENSUS,
+        GraphFamily::Ernie55Flash,
+        gpus,
+        decode_rows,
+    )
 }
 
 #[cfg(test)]
@@ -122,6 +147,24 @@ mod tests {
                         graph_reserve::disabled(rank),
                     );
                 }
+            }
+        });
+    }
+
+    #[test]
+    fn wide_decode_rows_scales_ernie_graph_reserves() {
+        cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| {
+            for (layout, gpus, rank) in [
+                (Some(ErnieGraphLayout::OneRtxTwoSparks), 1, 0),
+                (Some(ErnieGraphLayout::TwoRtxResident), 2, 0),
+                (Some(ErnieGraphLayout::TwoRtxResident), 2, 1),
+                (None, 1, 0),
+                (None, 2, 0),
+            ] {
+                let p64 = reserve_policy_for_rows(layout, gpus, rank, 64, true).unwrap();
+                let p128 = reserve_policy_for_rows(layout, gpus, rank, 128, true).unwrap();
+                assert_eq!(p64, reserve_policy(layout, gpus, rank, true).unwrap());
+                assert!(p128.bytes > p64.bytes, "layout={layout:?} gpus={gpus} rank={rank}: p128={} <= p64={}", p128.bytes, p64.bytes);
             }
         });
     }

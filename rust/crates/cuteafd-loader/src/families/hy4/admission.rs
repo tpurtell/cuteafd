@@ -256,6 +256,7 @@ pub fn build_spark_charges(
     routed: &[usize],
     ranks: usize,
     prefill: PrefillShape,
+    decode_rows: u32,
     capacity_rows: u64,
 ) -> anyhow::Result<Vec<Vec<SparkCharge>>> {
     if ranks == 0 {
@@ -265,7 +266,7 @@ pub fn build_spark_charges(
     let executions = crate::plan::spark_executions::admit_family(
         "hy4",
         &backend.exports(),
-        None,
+        Some(decode_rows),
         prefill.rows,
         prefill.waves,
     )?;
@@ -480,7 +481,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
         waves: shape.waves,
     };
     let local = build_local_backings(request.catalog, request.manifest_path, gpus, capacity_rows);
-    let spark = build_spark_charges(request.catalog, &routed, ranks, shape, capacity_rows).map_err(|error| {
+    let spark = build_spark_charges(request.catalog, &routed, ranks, shape, request.decode_rows, capacity_rows).map_err(|error| {
         refused(
             format!("Hy4 Spark charge census refused: {error:#}"),
             "Use a supported Spark world (TP3..=TP8) with an EXL3 MUL1 checkpoint.",
@@ -552,12 +553,13 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
     };
     let host_headroom = crate::placement::reserve::host(host_total, crate::placement::reserve::DEFAULT_HOST_FLOOR);
 
-    let index_topk = IndexTopkScratch::resolve(
+    let index_topk = IndexTopkScratch::resolve_for_rows(
         request.manifest_path,
         gpus,
         context_split,
         usize::try_from(context.maximum)
             .map_err(|_| refused("Hy4 context overflow", "Use a supported context length."))?,
+        request.decode_rows as usize,
     )
     .map_err(|error| {
         refused(
@@ -586,7 +588,9 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
                     )
                     .bytes,
                 );
-                let gr = super::graph_reserve::reserve_policy(graph_layout, gpus, gpu, request.decode_graphs)
+                let gr = super::graph_reserve::reserve_policy_for_rows(
+                    graph_layout, gpus, gpu, request.decode_rows, request.decode_graphs,
+                )
                     .map_err(|error| {
                         refused(
                             format!("Hy4 graph reserve refused: {error}"),
@@ -607,7 +611,9 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
             for (gpu, &(total, logical, free)) in samples.iter().enumerate() {
                 budgets.push(hy4::measured_budget(gpu as u8, total, logical, free));
                 code.push(loaded_code[gpu]);
-                let gr = super::graph_reserve::reserve_policy(graph_layout, gpus, gpu, request.decode_graphs)
+                let gr = super::graph_reserve::reserve_policy_for_rows(
+                    graph_layout, gpus, gpu, request.decode_rows, request.decode_graphs,
+                )
                     .map_err(|error| {
                         refused(
                             format!("Hy4 graph reserve refused: {error}"),

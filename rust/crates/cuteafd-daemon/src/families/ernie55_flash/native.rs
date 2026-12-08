@@ -1,6 +1,9 @@
 //! Composable native target operations. The projections and collectives belong
 //! to the eventual rank executor; these calls preserve the E2 operand order.
-use super::programs::{draft_contracts, load_contract, rank_contracts};
+use super::{
+    StepPhase,
+    programs::{draft_contracts, load_contract, rank_contracts, wide_rank_contracts},
+};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{programs::{BoundProgram, Programs, Scalar, VocabularyHead,
     VOCABULARY_HEAD_WORKSPACE}, CuteafdDeviceBuffer as Buffer};
@@ -10,22 +13,45 @@ use std::collections::BTreeMap;
 pub(crate) struct NativeTarget<'a> {
     programs: BTreeMap<&'static str, BoundProgram<'a>>,
     capacity: usize,
+    decode_rows: usize,
     heads: usize,
     context: usize,
 }
 
 impl<'a> NativeTarget<'a> {
-    pub fn load(programs: &Programs<'a>, tp: usize, rows: usize, context: usize) -> Result<Self> {
-        Self::load_contracts(programs, tp, rows, context, rank_contracts(tp)?)
+    pub fn load(
+        programs: &Programs<'a>,
+        tp: usize,
+        rows: usize,
+        decode_rows: usize,
+        context: usize,
+    ) -> Result<Self> {
+        let mut target = Self::load_contracts(programs, tp, rows, decode_rows, context, rank_contracts(tp)?)?;
+        if decode_rows > 64 {
+            let wide = wide_rank_contracts(tp)?;
+            for c in &wide {
+                c.validate(programs.spec(c.name)?, decode_rows)?;
+            }
+            for c in wide {
+                target.programs.insert(c.name, load_contract(c, programs, decode_rows)?);
+            }
+        }
+        Ok(target)
     }
 
     pub(super) fn draft(programs: &Programs<'a>, tp: usize, rows: usize) -> Result<Self> {
         let contracts = draft_contracts(tp)?;
-        Self::load_contracts(programs, tp, rows, 0, contracts)
+        Self::load_contracts(programs, tp, rows, 64, 0, contracts)
     }
 
-    fn load_contracts(programs: &Programs<'a>, tp: usize, rows: usize, context: usize,
-        contracts: Vec<super::programs::Contract>) -> Result<Self> {
+    fn load_contracts(
+        programs: &Programs<'a>,
+        tp: usize,
+        rows: usize,
+        decode_rows: usize,
+        context: usize,
+        contracts: Vec<super::programs::Contract>,
+    ) -> Result<Self> {
         // Preflight all names before loading any device module.
         for c in &contracts {
             c.validate(programs.spec(c.name)?, if c.name == "ernie55f_phase_target" { context } else { rows })?;
@@ -34,7 +60,7 @@ impl<'a> NativeTarget<'a> {
         for c in contracts {
             loaded.insert(c.name, load_contract(c, programs, if c.name == "ernie55f_phase_target" { context } else { rows })?);
         }
-        Ok(Self { programs: loaded, capacity: rows, heads: 64 / tp, context })
+        Ok(Self { programs: loaded, capacity: rows, decode_rows, heads: 64 / tp, context })
     }
 
     pub fn context(&self) -> usize { self.context }
@@ -157,7 +183,14 @@ impl<'a> NativeTarget<'a> {
     /// All buffers are admitted device owners or valid views on the stream's
     /// device, and remain live through drain. Uploaded row metadata corresponds
     /// to the same contiguous spans and committed frontier as these projections.
-    pub unsafe fn hca(&self, b: HcaOperands, rows: usize, table_stride: usize, stream: &Stream<'_>) -> Result<()> {
+    pub unsafe fn hca(
+        &self,
+        b: HcaOperands,
+        rows: usize,
+        phase: StepPhase,
+        table_stride: usize,
+        stream: &Stream<'_>,
+    ) -> Result<()> {
         let per_row = cuteafd_loader::families::ernie55_flash::execution::hca_attention_scratch_per_row(64 / self.heads)?;
         ensure!(rows > 0 && rows <= self.capacity && table_stride > 0, "ERNIE HCA launch extent");
         ensure!(
@@ -169,7 +202,13 @@ impl<'a> NativeTarget<'a> {
         );
         let count = Scalar::I32(i32::try_from(rows)?);
         let stride = Scalar::I32(i32::try_from(table_stride)?);
-        let attn = self.get(&format!("ernie55f_hca{}", self.heads))?;
+        let attn_name = if phase == StepPhase::Decode && self.decode_rows > 64 {
+            ensure!(rows <= self.decode_rows, "ERNIE decode HCA rows {rows} > {}", self.decode_rows);
+            format!("ernie55f_hca{}_m128", self.heads)
+        } else {
+            format!("ernie55f_hca{}", self.heads)
+        };
+        let attn = self.get(&attn_name)?;
         // SAFETY: buffers, extents and reader lifetimes are the caller's contract.
         // dsv4_programs.cc injects device_sm_count for the trailing 's' scalar slot.
         unsafe {

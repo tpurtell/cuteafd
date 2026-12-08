@@ -108,7 +108,20 @@ impl IndexTopkScratch {
         context_split: bool,
         context_tokens: usize,
     ) -> Result<Self> {
-        ensure!(matches!(tp, 1 | 2) && context_tokens > 0, "invalid Hy4 IndexTopkScratch request");
+        Self::resolve_for_rows(manifest, tp, context_split, context_tokens, 64)
+    }
+
+    pub fn resolve_for_rows(
+        manifest: Option<&Path>,
+        tp: usize,
+        context_split: bool,
+        context_tokens: usize,
+        decode_rows: usize,
+    ) -> Result<Self> {
+        ensure!(
+            matches!(tp, 1 | 2) && context_tokens > 0 && (1..=128).contains(&decode_rows),
+            "invalid Hy4 IndexTopkScratch request"
+        );
         let parsed: Option<serde_json::Value> = manifest
             .filter(|p| p.is_file())
             .map(|p| -> Result<serde_json::Value> {
@@ -118,7 +131,7 @@ impl IndexTopkScratch {
                     .with_context(|| format!("parsing PROGRAMS.json at {}", p.display()))
             })
             .transpose()?;
-        Self::from_manifest_value(parsed.as_ref(), tp, context_split, context_tokens)
+        Self::from_manifest_value_for_rows(parsed.as_ref(), tp, context_split, context_tokens, decode_rows)
     }
 
     pub fn from_manifest_value(
@@ -127,7 +140,18 @@ impl IndexTopkScratch {
         context_split: bool,
         context_tokens: usize,
     ) -> Result<Self> {
+        Self::from_manifest_value_for_rows(manifest, tp, context_split, context_tokens, 64)
+    }
+
+    pub fn from_manifest_value_for_rows(
+        manifest: Option<&serde_json::Value>,
+        tp: usize,
+        context_split: bool,
+        context_tokens: usize,
+        decode_rows: usize,
+    ) -> Result<Self> {
         let prefix = if tp == 1 { "hy4" } else { "hy42" };
+        let wide = decode_rows > 64;
         let programs = manifest.and_then(|v| v["programs"].as_array());
         let find = |names: &[&str]| -> Option<&serde_json::Value> {
             let list = programs?;
@@ -157,7 +181,11 @@ impl IndexTopkScratch {
                 &[&scored_pre_name, "glm_scored_index_topk_prefill_m4096"],
                 DEFAULT_INDEX_TOPK_PREFILL_SCRATCH,
             );
-            let scored_prog = find(&["hy42_scored_index_topk_decode", "glm_scored_index_topk_decode_m64"]);
+            let scored_prog = if wide {
+                find(&["hy42_scored_index_topk_decode_m128", "glm_scored_index_topk_decode_m128"])
+            } else {
+                find(&["hy42_scored_index_topk_decode", "glm_scored_index_topk_decode_m64"])
+            };
             let scored_bytes = if let Some(prog) = scored_prog {
                 if let Some(tile) =
                     cuteafd_core::coordinator_programs::scored_decode::ScoredDecodeTile::from_geometry(
@@ -177,9 +205,11 @@ impl IndexTopkScratch {
                     )?
                 }
             } else {
-                // Exact formula matching ScoredDecodeTile(prefix=1_051_648, rows=64, pages=16384).
+                // Exact formula matching ScoredDecodeTile(prefix=rows/64*1_051_648, rows=64|128, pages=16384).
+                let rows = if wide { 128u64 } else { 64u64 };
+                let prefix_bytes = if wide { DEFAULT_SCORED_TILE_PREFIX_BYTES * 2 } else { DEFAULT_SCORED_TILE_PREFIX_BYTES };
                 let tokens = admitted_pages * PAGE_ROWS as u64;
-                let bytes = DEFAULT_SCORED_TILE_PREFIX_BYTES + 64 * tokens.div_ceil(512) * 512 * 4;
+                let bytes = prefix_bytes + rows * tokens.div_ceil(512) * 512 * 4;
                 usize::try_from(bytes)?
             };
             Ok(Self {
@@ -188,9 +218,18 @@ impl IndexTopkScratch {
                 admitted_pages: usize::try_from(admitted_pages)?,
             })
         } else {
-            let dec_name = format!("{prefix}_index_topk_decode");
+            let dec_name = if wide {
+                format!("{prefix}_index_topk_decode_m128")
+            } else {
+                format!("{prefix}_index_topk_decode")
+            };
             let pre_name = format!("{prefix}_index_topk_prefill");
-            let dec = scratch_of(&[&dec_name, "glm_index_topk_decode_m64"], DEFAULT_INDEX_TOPK_DECODE_SCRATCH);
+            let dec_fallback = if wide { DEFAULT_INDEX_TOPK_DECODE_SCRATCH * 2 } else { DEFAULT_INDEX_TOPK_DECODE_SCRATCH };
+            let dec = if wide {
+                scratch_of(&[&dec_name, "glm_index_topk_decode_m128"], dec_fallback)
+            } else {
+                scratch_of(&[&dec_name, "glm_index_topk_decode_m64"], dec_fallback)
+            };
             let pre = scratch_of(&[&pre_name, "glm_index_topk_prefill_m4096"], DEFAULT_INDEX_TOPK_PREFILL_SCRATCH);
             Ok(Self {
                 topk_bytes: dec.max(pre).max(256),

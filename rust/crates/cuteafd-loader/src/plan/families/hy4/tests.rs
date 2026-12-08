@@ -901,21 +901,30 @@ fn hy4_integer_kv_refusal_matrix_and_early_require_installed() -> anyhow::Result
         }
     }
 
-    // 2. DECODE_ROWS > 64 remains structurally refused with integer KV.
+    // 2. DECODE_ROWS=128 is admitted with integer KV; DECODE_ROWS > 128 remains structurally refused.
     for fmt in int_formats {
         let mut host = crate::plan::testing::SimulatedHost::raptor();
         host.gpu_count = 2;
         let mut layout = host.layout();
         layout.workspace_manifest = Some(manifest.clone());
         layout.mla_kv = fmt;
-        let opts = PlanOptions {
+        let admitted_opts = PlanOptions {
             placement: crate::plan::ExpertPlacement::from_spark_ranks(4),
             decode_rows: Some(128),
+            vision: crate::plan::MediaMode::Off,
+            layout: Some(layout.clone()),
+            ..Default::default()
+        };
+        let report = input.plan(&admitted_opts)?;
+        assert!(report.placement_supported && report.fits, "DECODE_ROWS=128 must be admitted for {fmt}: {:?}", report.hints);
+        let refused_opts = PlanOptions {
+            placement: crate::plan::ExpertPlacement::from_spark_ranks(4),
+            decode_rows: Some(256),
             vision: crate::plan::MediaMode::Off,
             layout: Some(layout),
             ..Default::default()
         };
-        assert!(input.plan(&opts).is_err(), "DECODE_ROWS=128 must be refused for {fmt}");
+        assert!(input.plan(&refused_opts).is_err(), "DECODE_ROWS=256 must be refused for {fmt}");
     }
 
     // 3. Early require_installed in admission::gather: missing programs refuse BEFORE downstream

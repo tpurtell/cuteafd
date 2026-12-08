@@ -34,11 +34,27 @@ pub(crate) fn record_program<'a>(
 
 /// Expected low-row skinny GEMV threshold shared with GLM (`dsv4_ffn.ROUTER_SKINNY_MAX_ROWS`).
 pub(crate) const ROUTER_SKINNY_MAX_ROWS: u64 = 64;
+/// Wide decode skinny GEMV ceiling for `*_router_m128` exports.
+pub(crate) const ROUTER_WIDE_SKINNY_MAX_ROWS: u64 = 128;
+
+/// Explicit execution phase for decode/verify vs prefill kernel dispatch.
+/// Never infer phase from `rows <= 64` or `capacity == 64`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StepPhase {
+    Decode,
+    Prefill,
+}
+
+impl StepPhase {
+    pub(crate) const fn from_decode(decode: bool) -> Self {
+        if decode { Self::Decode } else { Self::Prefill }
+    }
+}
 
 /// Validate that a loaded Hy4 / Hy4-flash router program is the shared
-/// skinny-GEMV (<= 64 rows, row-invariant) / TMA-MMA (> 64 rows) FP32 scores
+/// skinny-GEMV (<= `cap` rows, row-invariant) / TMA-MMA (> `cap` rows) FP32 scores
 /// program and not a stale `Bf16PrefillKernel` (`skinny_rows=0`) export.
-pub(crate) fn validate_router_spec(spec: &ProgramSpec, hidden: u64, experts: u64) -> Result<()> {
+pub(crate) fn validate_router_spec_with_cap(spec: &ProgramSpec, hidden: u64, experts: u64, cap: u64) -> Result<()> {
     let g = &spec.geometry;
     ensure!(
         g["hidden"].as_u64() == Some(hidden) && g["experts"].as_u64() == Some(experts),
@@ -47,13 +63,20 @@ pub(crate) fn validate_router_spec(spec: &ProgramSpec, hidden: u64, experts: u64
         g
     );
     ensure!(
-        g["skinny_max_rows"].as_u64() == Some(ROUTER_SKINNY_MAX_ROWS)
-            && g["exact_row_cap"].as_u64() == Some(ROUTER_SKINNY_MAX_ROWS),
-        "{} must publish skinny_max_rows={ROUTER_SKINNY_MAX_ROWS} and exact_row_cap={ROUTER_SKINNY_MAX_ROWS}, got {:?}",
+        g["skinny_max_rows"].as_u64() == Some(cap)
+            && g["exact_row_cap"].as_u64() == Some(cap),
+        "{} must publish skinny_max_rows={cap} and exact_row_cap={cap}, got {:?}",
         spec.name,
         g
     );
     Ok(())
+}
+
+/// Validate that a loaded Hy4 / Hy4-flash router program is the shared
+/// skinny-GEMV (<= 64 rows, row-invariant) / TMA-MMA (> 64 rows) FP32 scores
+/// program and not a stale `Bf16PrefillKernel` (`skinny_rows=0`) export.
+pub(crate) fn validate_router_spec(spec: &ProgramSpec, hidden: u64, experts: u64) -> Result<()> {
+    validate_router_spec_with_cap(spec, hidden, experts, ROUTER_SKINNY_MAX_ROWS)
 }
 
 #[cfg(test)]

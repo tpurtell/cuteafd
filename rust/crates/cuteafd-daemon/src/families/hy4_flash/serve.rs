@@ -221,6 +221,7 @@ fn publish_provenance(
     runtime: &RuntimeInventory,
     admitted: &AdmittedHy4,
     attention: &str,
+    decode_rows: usize,
 ) -> Result<()> {
     use sha2::{Digest, Sha256};
     let hash = |path: &Path| -> Result<String> {
@@ -235,11 +236,12 @@ fn publish_provenance(
     );
     let graph_policies: Vec<_> = (0..runtime.gpus.len())
         .map(|gpu| {
-            cuteafd_loader::serving_capacity::hy4_graphs::reserve_policy_for(
+            cuteafd_loader::serving_capacity::hy4_graphs::reserve_policy_for_rows(
                 graph_layout,
                 runtime.gpus.len(),
                 gpu,
                 args.dfly2 == Some(true) && args.tp2_dflash,
+                decode_rows as u32,
                 args.decode_graphs,
             )
         })
@@ -541,7 +543,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
             let formats = worker_args.kv_formats()?;
             let mut preloaded_programs: Vec<Hy4Programs<'_>> = Vec::with_capacity(gpus);
             let pre = RuntimeInventory::measure(&library, &device_ids, InventoryPhase::PreWeight, |_| {
-                preloaded_programs.push(Hy4Programs::load(&programs, gpus, formats, context_split)?);
+                preloaded_programs.push(Hy4Programs::load(&programs, gpus, formats, context_split, decode_rows)?);
                 Ok(())
             })?;
 
@@ -627,7 +629,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
             })?;
 
             cuteafd_loader::placement::reserve::log_plan(&admitted.solved, "hy4_flash");
-            publish_provenance(&worker_args, &pre, &admitted, resolved_attention)?;
+            publish_provenance(&worker_args, &pre, &admitted, resolved_attention, decode_rows)?;
             let sampled_free: Vec<u64> = pre.gpus.iter().map(|g| g.free_bytes).collect();
             pre.record("hy4_flash", &sampled_free);
             cuteafd_bench::context::ResolvedSettings::placement(&admitted.placement).publish();
@@ -1026,8 +1028,15 @@ mod tests {
 
     #[tokio::test]
     async fn serve_hy4f_refuses_wide_decode_before_opening_checkpoint() -> anyhow::Result<()> {
+        let ok = ["cuteafd", "serve-hy4f", "--snapshot", "/not-opened", "--native-lib", "/not-opened.so",
+            "--decode-rows", "128", "--dfly2=true"];
+        for (extra, gpus) in [(&["--attention-placement", "heads"][..], 1), (&["--split-device", "1", "--attention-placement", "context"][..], 2)] {
+            let crate::cli::Commands::ServeHy4f(args) = crate::cli::Cli::try_parse_from(ok.iter().chain(extra))?.command
+                else { anyhow::bail!("not serve-hy4f") };
+            assert_eq!(args.resolved_decode_rows(gpus)?, 128);
+        }
         let base = ["cuteafd", "serve-hy4f", "--snapshot", "/not-opened", "--native-lib", "/not-opened.so",
-            "--decode-rows", "128"];
+            "--decode-rows", "256", "--dfly2=true", "--max-sequences", "64"];
         for extra in [&["--attention-placement", "heads"][..], &["--split-device", "1", "--attention-placement", "context"][..]] {
             let crate::cli::Commands::ServeHy4f(args) = crate::cli::Cli::try_parse_from(base.iter().chain(extra))?.command
                 else { anyhow::bail!("not serve-hy4f") };

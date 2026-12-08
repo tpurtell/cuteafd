@@ -88,6 +88,20 @@ pub fn reserve_policy_for(
 ) -> Result<Resolved, Error> {
     reserve_policy(layout, gpus, rank, decode_graphs)
 }
+
+/// [`reserve_policy_for`] scaled for explicit `decode_rows` (`<= 64` exact measured `m64`,
+/// `> 64` proportional 2 MiB-aligned wide upper bound).
+pub fn reserve_policy_for_rows(
+    layout: Option<Hy4GraphLayout>,
+    gpus: usize,
+    rank: usize,
+    _tp2_dfly2: bool,
+    decode_rows: u32,
+    decode_graphs: bool,
+) -> Result<Resolved, Error> {
+    if !decode_graphs { return Ok(graph_reserve::disabled(rank)); }
+    graph_reserve::current_census_for_rows(rank, layout, CENSUS, graph_reserve::GraphFamily::Hy4Flash, gpus, decode_rows)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,6 +169,16 @@ mod tests {
             }
             assert_eq!(reserve_policy(Hy4GraphLayout::resolve(2, 4), 2, 0, true).unwrap().bytes, 1760 << 20);
             assert_eq!(reserve_policy(Hy4GraphLayout::resolve(2, 4), 2, 1, true).unwrap().bytes, 1660 << 20);
+            for (gpus, sparks) in [(1, 0), (1, 4), (2, 0), (2, 4)] {
+                let layout = Hy4GraphLayout::resolve(gpus, sparks);
+                for rank in 0..gpus {
+                    let base = reserve_policy_for_rows(layout, gpus, rank, false, 64, true).unwrap();
+                    let wide = reserve_policy_for_rows(layout, gpus, rank, false, 128, true).unwrap();
+                    assert_eq!(base, reserve_policy(layout, gpus, rank, true).unwrap());
+                    assert!(wide.bytes > base.bytes);
+                    assert_eq!(reserve_policy_for_rows(layout, gpus, rank, false, 128, false).unwrap(), graph_reserve::disabled(rank));
+                }
+            }
         });
     }
 

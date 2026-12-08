@@ -1,6 +1,7 @@
 //! Ordinary target projection chains. No DSA substitute and no scheduler
 //! registration. Per-unit owners must retain scratch across asynchronous calls.
 use super::{
+    StepPhase,
     cache::{CacheRank, HcaBatch},
     mla::{MlaNative, AttentionUnit},
     native::{HcaOperands, NativeTarget, TargetHead},
@@ -91,6 +92,7 @@ pub(crate) struct FfnBuffers {
 }
 
 impl<'w, 'a> Forward<'w, 'a> {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         weights: &'w RankProjections<'a>,
         native: &'w NativeTarget<'a>,
@@ -98,6 +100,7 @@ impl<'w, 'a> Forward<'w, 'a> {
         rank: usize,
         ranks: usize,
         rows: usize,
+        decode_rows: usize,
         programs: &cuteafd_ffi::programs::Programs<'a>,
         cfg: &cuteafd_loader::families::ernie55_flash::Ernie55FlashConfig,
         format: cuteafd_core::MlaKvLayout,
@@ -116,7 +119,7 @@ impl<'w, 'a> Forward<'w, 'a> {
         for other in strides {
             ensure!(other? == stride, "ERNIE MLA checkpoint stride must be uniform on the rank");
         }
-        let mla = device.run(|| MlaNative::load(programs, rows, native.context(), format, stride, context_split))?;
+        let mla = device.run(|| MlaNative::load(programs, rows, decode_rows, native.context(), format, stride, context_split))?;
         Ok(Self {
             weights,
             native,
@@ -130,9 +133,9 @@ impl<'w, 'a> Forward<'w, 'a> {
         })
     }
 
-    fn target_block(&self) -> super::block::BlockOps<'_, 'a> {
+    fn target_block(&self, phase: StepPhase) -> super::block::BlockOps<'_, 'a> {
         super::block::BlockOps { weights: self.weights, native: self.native, device: self.device, rowwise: &self.rowwise,
-            query: &self.query, rank: self.rank, ranks: self.ranks, rows: self.query_rows, namespace: "model.layers" }
+            query: &self.query, rank: self.rank, ranks: self.ranks, rows: self.query_rows, phase, namespace: "model.layers" }
     }
 
     /// # Safety
@@ -169,10 +172,12 @@ impl<'w, 'a> Forward<'w, 'a> {
     /// candidate rank-pack ABI, which reads only columns [0,576).
     /// # Safety
     /// Retain the input and projected row-strided destination through pack.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn mla_kv_a(
         &self,
         layer: usize,
         rows: usize,
+        phase: StepPhase,
         x: Buffer,
         out: Buffer,
         scratch: Option<&ProjectionScratch<'_>>,
@@ -185,7 +190,7 @@ impl<'w, 'a> Forward<'w, 'a> {
             "ERNIE MLA KV-A ABI stride"
         );
         unsafe {
-            self.weights.project(&stem, rows, x, out, scratch, stream)?;
+            self.weights.project(&stem, rows, phase, x, out, scratch, stream)?;
         }
         Ok(l.shape[0])
     }
@@ -201,11 +206,13 @@ impl<'w, 'a> Forward<'w, 'a> {
     /// Stage metadata was uploaded from this ordinary batch; all earlier
     /// visible records are initialized. The caller orders the layer against
     /// the shared unit chain and retains the cache, weights and row views.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn mla_attention(
         &self,
         layer: usize,
         owned_layer: usize,
         rows: usize,
+        step_phase: StepPhase,
         width: usize,
         table_stride: usize,
         x: Buffer,
@@ -216,9 +223,9 @@ impl<'w, 'a> Forward<'w, 'a> {
         scratch: Option<&ProjectionScratch<'_>>,
     ) -> Result<()> {
         unsafe {
-            self.mla_pre_select(layer, owned_layer, rows, x, cache, phase, unit, scratch)?;
-            self.mla_select(owned_layer, rows, width, table_stride, cache, unit)?;
-            self.mla_post_select(layer, owned_layer, rows, output, cache, unit, scratch)
+            self.mla_pre_select(layer, owned_layer, rows, step_phase, x, cache, phase, unit, scratch)?;
+            self.mla_select(owned_layer, rows, step_phase, width, table_stride, cache, unit)?;
+            self.mla_post_select(layer, owned_layer, rows, step_phase, output, cache, unit, scratch)
         }
     }
 
@@ -228,11 +235,13 @@ impl<'w, 'a> Forward<'w, 'a> {
     /// # Safety
     /// All metadata planes (`positions`, `slots`, `sequence_ids`, `pages`)
     /// are pre-uploaded on `unit.stream()`.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn mla_pre_select(
         &self,
         layer: usize,
         owned_layer: usize,
         rows: usize,
+        step_phase: StepPhase,
         x: Buffer,
         cache: &CacheRank<'_>,
         phase: Buffer,
@@ -258,8 +267,8 @@ impl<'w, 'a> Forward<'w, 'a> {
             "ERNIE MLA KV-A stride differs from bound producer");
         let t = |suffix: &str| self.weights.tensor(&format!("{a}.{suffix}"));
         self.device.run(|| unsafe {
-            self.weights.project(&format!("{a}.q_a_proj"), rows, x, b("q_a")?, scratch, stream)?;
-            self.mla_kv_a(layer, rows, x, b("kv_a")?, scratch, stream)?;
+            self.weights.project(&format!("{a}.q_a_proj"), rows, step_phase, x, b("q_a")?, scratch, stream)?;
+            self.mla_kv_a(layer, rows, step_phase, x, b("kv_a")?, scratch, stream)?;
             let (q_w, kv_w) = (t("q_a_layernorm.weight")?, t("kv_a_layernorm.weight")?);
             if bms {
                 // BMS pages (RFC #402 C4): the pre-pass leaves BF16 latent and RoPE rows, and the
@@ -272,7 +281,7 @@ impl<'w, 'a> Forward<'w, 'a> {
                 self.mla.rank_pack([b("q_a")?, b("kv_a")?, q_w, kv_w, b("positions")?, slots, phase, b("q_c")?, kv],
                     rows, stream)?;
             }
-            self.weights.project(&format!("{a}.q_b_proj"), rows, b("q_c")?, b("q_b")?, scratch, stream)?;
+            self.weights.project(&format!("{a}.q_b_proj"), rows, step_phase, b("q_c")?, b("q_b")?, scratch, stream)?;
             self.mla.row_launch("ernie55_mla_q_absorb", [
                 b("q_b")?, t("kv_b_proj.uk")?, b("positions")?, phase, b("query")?,
             ], rows, stream)?;
@@ -294,20 +303,22 @@ impl<'w, 'a> Forward<'w, 'a> {
     ///
     /// # Safety
     /// Follows `mla_pre_select` on `unit.stream()` for matching `owned_layer`/`rows`.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn mla_select(
         &self,
         owned_layer: usize,
         rows: usize,
+        phase: StepPhase,
         width: usize,
         table_stride: usize,
         cache: &CacheRank<'_>,
         unit: &AttentionUnit<'_>,
     ) -> Result<()> {
         let (_, index) = cache.mla_banks(owned_layer)?;
-        unsafe { self.mla_select_from(index, rows, width, table_stride, unit) }
+        unsafe { self.mla_select_from(index, rows, phase, width, table_stride, unit) }
     }
 
-    pub(super) unsafe fn mla_select_from(&self, index: Buffer, rows: usize, width: usize,
+    pub(super) unsafe fn mla_select_from(&self, index: Buffer, rows: usize, phase: StepPhase, width: usize,
         table_stride: usize, unit: &AttentionUnit<'_>) -> Result<()> {
         let stream = unit.stream();
         let b = |name| unit.buffer(name);
@@ -316,7 +327,7 @@ impl<'w, 'a> Forward<'w, 'a> {
                 b("index_query")?, b("index_weights")?, index, b("positions")?, b("sequence_ids")?,
                 b("pages")?, b("logits")?, b("prefix")?, b("values")?, b("indices")?,
                 b("values_alt")?, b("indices_alt")?, b("selected")?, b("lengths")?,
-            ], rows, width, table_stride, stream)
+            ], rows, phase, width, table_stride, stream)
         })
     }
 
@@ -324,11 +335,13 @@ impl<'w, 'a> Forward<'w, 'a> {
     ///
     /// # Safety
     /// Follows `mla_select` on `unit.stream()` for matching `layer`/`rows`.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn mla_post_select(
         &self,
         layer: usize,
         owned_layer: usize,
         rows: usize,
+        phase: StepPhase,
         output: Buffer,
         cache: &CacheRank<'_>,
         unit: &AttentionUnit<'_>,
@@ -336,23 +349,24 @@ impl<'w, 'a> Forward<'w, 'a> {
     ) -> Result<()> {
         let (kv, _) = cache.mla_banks(owned_layer)?;
         unsafe {
-            self.mla_attend_from(layer, kv, rows, unit)?;
-            self.mla_finish(layer, rows, unit.buffer("latent")?, output, unit, scratch)
+            self.mla_attend_from(layer, kv, rows, phase, unit)?;
+            self.mla_finish(layer, rows, phase, unit.buffer("latent")?, output, unit, scratch)
         }
     }
 
-    pub(super) unsafe fn mla_attend_from(&self, layer: usize, kv: Buffer, rows: usize,
+    pub(super) unsafe fn mla_attend_from(&self, layer: usize, kv: Buffer, rows: usize, phase: StepPhase,
         unit: &AttentionUnit<'_>) -> Result<()> {
         let stream = unit.stream();
         let b = |name| unit.buffer(name);
         let sink = self.weights.tensor(&format!("model.layers.{layer}.self_attn.core_attention.softmax_offset"))?;
         self.device.run(|| unsafe {
             self.mla.attention([b("query")?, kv, b("selected")?, b("lengths")?, sink,
-                b("latent")?, b("lse")?, b("attn_scratch")?], rows, stream)
+                b("latent")?, b("lse")?, b("attn_scratch")?], rows, phase, stream)
         })
     }
 
-    pub(super) unsafe fn mla_finish(&self, layer: usize, rows: usize, latent: Buffer, output: Buffer,
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn mla_finish(&self, layer: usize, rows: usize, phase: StepPhase, latent: Buffer, output: Buffer,
         unit: &AttentionUnit<'_>, scratch: Option<&ProjectionScratch<'_>>) -> Result<()> {
         let stream = unit.stream();
         let a = format!("model.layers.{layer}.self_attn");
@@ -362,19 +376,21 @@ impl<'w, 'a> Forward<'w, 'a> {
             self.mla.row_launch("ernie55_mla_uv", [latent, t("kv_b_proj.uv")?, b("uv")?], rows, stream)?;
             self.native.vha_partial(true, b("uv")?, t("vha_postmix_U")?, b("vha")?, rows, stream)?;
             self.native.mla_vha_apply([b("uv")?, t("vha_postmix_V")?, b("vha")?, b("mixed")?], rows, stream)?;
-            self.weights.project(&format!("{a}.gate_proj"), rows, b("q_c")?, b("gate_logits")?, scratch, stream)?;
+            self.weights.project(&format!("{a}.gate_proj"), rows, phase, b("q_c")?, b("gate_logits")?, scratch, stream)?;
             self.native.output_gate(true, [b("mixed")?, b("gate_logits")?, b("gated")?], rows, stream)?;
-            self.weights.project(&format!("{a}.o_proj"), rows, b("gated")?, output, scratch, stream)
+            self.weights.project(&format!("{a}.o_proj"), rows, phase, b("gated")?, output, scratch, stream)
         })
     }
 
     /// # Safety
     /// Scratch/inputs belong to this unit and survive the queued producer and
     /// E2 HCA operation. `positions` address the same absolute phase table.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn hca_input(
         &self,
         layer: usize,
         rows: usize,
+        phase: StepPhase,
         context: usize,
         x: Buffer,
         b: &HcaInput,
@@ -383,13 +399,14 @@ impl<'w, 'a> Forward<'w, 'a> {
     ) -> Result<()> {
         let a = format!("model.layers.{layer}.self_attn");
         self.device.run(|| unsafe {
-            self.target_block().query(layer, rows, context, x, b.q_down, b.q_latent, b.q_raw, b.query,
+            self.target_block(phase).query(layer, rows, context, x, b.q_down, b.q_latent, b.q_raw, b.query,
                 b.positions, b.phase, scratch, stream)?;
             // SWA E2 owns KV norm + rotation + native record packing. Compressor
             // E2 owns its independent norm and phase after pooling.
             self.weights.project(
                 &format!("{a}.linear_kv_proj"),
                 rows,
+                phase,
                 x,
                 b.kv,
                 scratch,
@@ -398,6 +415,7 @@ impl<'w, 'a> Forward<'w, 'a> {
             self.weights.project(
                 &format!("{a}.core_attention.compressor.linear_wkv"),
                 rows,
+                phase,
                 x,
                 b.compress_kv,
                 scratch,
@@ -406,6 +424,7 @@ impl<'w, 'a> Forward<'w, 'a> {
             self.weights.project(
                 &format!("{a}.core_attention.compressor.linear_wgate"),
                 rows,
+                phase,
                 x,
                 b.compress_gate,
                 scratch,
@@ -417,6 +436,7 @@ impl<'w, 'a> Forward<'w, 'a> {
     /// # Safety
     /// `meta` is the uploaded device representation of the batch at `(rows, table_stride)`
     /// with the same absolute positions as `input`. Cache readers own the views.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn hca_read_extent(
         &self,
         layer: usize,
@@ -424,6 +444,7 @@ impl<'w, 'a> Forward<'w, 'a> {
         input: &HcaInput,
         meta: &HcaMetadata,
         rows: usize,
+        phase: StepPhase,
         table_stride: usize,
         cache: &CacheRank<'_>,
         out: Buffer,
@@ -464,6 +485,7 @@ impl<'w, 'a> Forward<'w, 'a> {
                     scratch: attn_scratch,
                 },
                 rows,
+                phase,
                 table_stride,
                 stream,
             )
@@ -474,6 +496,7 @@ impl<'w, 'a> Forward<'w, 'a> {
     /// `meta` is the uploaded device representation of `batch`, with the same
     /// absolute positions as `input`; this layer's unit is ordered after its
     /// previous unit by the shared prefill chain. Cache readers own the views.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn hca_read(
         &self,
         layer: usize,
@@ -494,6 +517,7 @@ impl<'w, 'a> Forward<'w, 'a> {
                 input,
                 meta,
                 batch.positions.len(),
+                StepPhase::from_prefill(batch.prefill),
                 batch.table_stride,
                 cache,
                 out,
@@ -616,6 +640,7 @@ pub(crate) struct OrdinaryRank<'r, 'w, 'a> {
     pub graphs: &'r super::graphs::TargetGraphs<'a>,
     pub slot: usize,
     pub flipped: bool,
+    pub phase: StepPhase,
 }
 
 /// Native routed operands; TP1 emits the complete F32 sum directly, while
@@ -634,7 +659,7 @@ impl OrdinaryRank<'_, '_, '_> {
 
     pub(super) unsafe fn pre(&self, layer: usize, rows: usize) -> Result<()> {
         self.validate_rows(rows)?;
-        unsafe { self.forward.target_block().mhc_pre(layer, false, rows, self.residual, self.b("post")?,
+        unsafe { self.forward.target_block(self.phase).mhc_pre(layer, false, rows, self.residual, self.b("post")?,
             self.b("comb")?, self.b("normalized")?, self.b("mhc_scratch")?, self.section.stream()) }
     }
 
@@ -660,7 +685,7 @@ impl OrdinaryRank<'_, '_, '_> {
     }
 
     pub(super) unsafe fn post(&self, rows: usize, delta: Buffer) -> Result<()> {
-        unsafe { self.forward.target_block().mhc_post(rows, delta, self.residual, self.b("post")?,
+        unsafe { self.forward.target_block(self.phase).mhc_post(rows, delta, self.residual, self.b("post")?,
             self.b("comb")?, self.output, self.section.stream()) }
     }
 
@@ -675,7 +700,7 @@ impl OrdinaryRank<'_, '_, '_> {
     pub(super) unsafe fn post_pre(&self, layer: usize, ffn: bool, rows: usize, delta: Buffer) -> Result<()> {
         self.validate_rows(rows)?;
         unsafe {
-            self.forward.target_block().mhc_post_pre(
+            self.forward.target_block(self.phase).mhc_post_pre(
                 layer,
                 ffn,
                 rows,
@@ -703,9 +728,9 @@ impl OrdinaryRank<'_, '_, '_> {
             sum: b(if tp2 { "latent_partial" } else { "latent_sum" })?,
         };
         unsafe {
-            self.forward.target_block().latent_route(layer, rows, b("normalized")?, views.latent, views.ids,
+            self.forward.target_block(self.phase).latent_route(layer, rows, b("normalized")?, views.latent, views.ids,
                 views.weights, b("router_scratch")?, self.scratch, stream)?;
-            self.forward.target_block().ffn(layer, true, rows, b("normalized")?, &FfnBuffers {
+            self.forward.target_block(self.phase).ffn(layer, true, rows, b("normalized")?, &FfnBuffers {
                 gate: b("ffn_gate")?, up: b("ffn_up")?, activated: b("ffn_activated")?,
                 output: b(if tp2 { "partial" } else { "shared_output" })?,
             }, self.scratch, stream)?;
@@ -722,7 +747,7 @@ impl OrdinaryRank<'_, '_, '_> {
         let tp2 = self.forward.ranks == 2;
         let stream = self.section.stream();
         unsafe {
-            self.forward.target_block().ffn(layer, false, rows, b("normalized")?, &FfnBuffers {
+            self.forward.target_block(self.phase).ffn(layer, false, rows, b("normalized")?, &FfnBuffers {
                 gate: b("ffn_gate")?, up: b("ffn_up")?, activated: b("ffn_activated")?,
                 output: b(if tp2 { "partial" } else { "delta" })?,
             }, self.scratch, stream)
@@ -734,9 +759,9 @@ impl OrdinaryRank<'_, '_, '_> {
         let b = |name| self.b(name);
         let stream = self.section.stream();
         unsafe {
-            self.forward.target_block().latent_finish(layer, rows, b("latent_sum")?, b("latent_norm")?,
+            self.forward.target_block(self.phase).latent_finish(layer, rows, b("latent_sum")?, b("latent_norm")?,
                 b("latent_output")?, self.scratch, stream)?;
-            self.forward.target_block().moe_post(rows, b("latent_output")?, b("shared_output")?,
+            self.forward.target_block(self.phase).moe_post(rows, b("latent_output")?, b("shared_output")?,
                 self.residual, b("post")?, b("comb")?, self.output, stream)
         }
     }
@@ -827,8 +852,8 @@ impl OrdinaryRank<'_, '_, '_> {
         };
         let meta = self.hca_meta()?;
         unsafe {
-            self.forward.hca_input(layer, rows, self.section.context(), b("normalized")?, &input, self.scratch, stream)?;
-            self.forward.hca_read_extent(layer, hca_index, &input, &meta, rows, table_stride, self.cache,
+            self.forward.hca_input(layer, rows, self.phase, self.section.context(), b("normalized")?, &input, self.scratch, stream)?;
+            self.forward.hca_read_extent(layer, hca_index, &input, &meta, rows, self.phase, table_stride, self.cache,
                 b("attention")?, b("lse")?, b("attn_scratch")?, stream)
         }
     }
@@ -849,7 +874,7 @@ impl OrdinaryRank<'_, '_, '_> {
 
     pub(super) unsafe fn hca_vha_partial_local(&self, layer: usize, rows: usize) -> Result<()> {
         unsafe {
-            self.forward.target_block().hca_vha_partial(layer, rows, self.b("attention")?, self.b("vha_partial")?, self.section.stream())
+            self.forward.target_block(self.phase).hca_vha_partial(layer, rows, self.b("attention")?, self.b("vha_partial")?, self.section.stream())
         }
     }
 
@@ -866,20 +891,20 @@ impl OrdinaryRank<'_, '_, '_> {
 
     pub(super) unsafe fn mla_pre(&self, layer: usize, owned_layer: usize, rows: usize) -> Result<()> {
         unsafe {
-            self.forward.mla_pre_select(layer, owned_layer, rows, self.b("normalized")?, self.cache,
+            self.forward.mla_pre_select(layer, owned_layer, rows, self.phase, self.b("normalized")?, self.cache,
                 self.phases.mla.buffer, self.section, self.scratch)
         }
     }
 
     pub(super) unsafe fn mla_select(&self, owned_layer: usize, rows: usize, width: usize, table_stride: usize) -> Result<()> {
         unsafe {
-            self.forward.mla_select(owned_layer, rows, width, table_stride, self.cache, self.section)
+            self.forward.mla_select(owned_layer, rows, self.phase, width, table_stride, self.cache, self.section)
         }
     }
 
     pub(super) unsafe fn mla_post(&self, layer: usize, owned_layer: usize, rows: usize, output: Buffer) -> Result<()> {
         unsafe {
-            self.forward.mla_post_select(layer, owned_layer, rows, output, self.cache, self.section, self.scratch)
+            self.forward.mla_post_select(layer, owned_layer, rows, self.phase, output, self.cache, self.section, self.scratch)
         }
     }
 
@@ -924,14 +949,15 @@ impl OrdinaryRank<'_, '_, '_> {
             swa_read_slots: self.section.buffer("swa_read_slots")?,
         };
         let rows = batch.positions.len();
+        let phase = StepPhase::from_prefill(batch.prefill);
         unsafe {
-            self.forward.hca_input(layer, rows, self.section.context(), b("normalized")?, &input, self.scratch, stream)?;
+            self.forward.hca_input(layer, rows, phase, self.section.context(), b("normalized")?, &input, self.scratch, stream)?;
             self.forward.hca_read(layer, hca_index, &input, &meta, batch, self.cache, b("attention")?, b("lse")?, b("attn_scratch")?, stream)?;
             if immediate {
                 self.forward.commit_hca(layer, hca_index, [compress_kv, compress_gate], meta.compressor, rows,
                     &batch.swa_commit, self.cache, stream)?;
             }
-            self.forward.target_block().hca_vha_partial(layer, rows, b("attention")?, b("vha_partial")?, stream)
+            self.forward.target_block(phase).hca_vha_partial(layer, rows, b("attention")?, b("vha_partial")?, stream)
         }
     }
 
@@ -939,9 +965,9 @@ impl OrdinaryRank<'_, '_, '_> {
         let b = |n| self.b(n);
         let stream = self.section.stream();
         unsafe {
-            self.forward.target_block().hca_vha_apply(layer, rows, b("attention")?, vha, self.section.buffer("positions")?,
+            self.forward.target_block(self.phase).hca_vha_apply(layer, rows, b("attention")?, vha, self.section.buffer("positions")?,
                 self.phases.hca.buffer, b("mixed")?, stream)?;
-            self.forward.target_block().hca_output(layer, rows, &HcaOutput {
+            self.forward.target_block(self.phase).hca_output(layer, rows, &HcaOutput {
                 mixed: b("mixed")?, q_latent: b("q_latent")?, group_in: b("group_in")?,
                 group_out: b("group_out")?, grouped: b("grouped")?, gate_logits: b("gate_logits")?,
                 gated: b("gated")?, output,
@@ -1009,16 +1035,17 @@ pub(super) unsafe fn attention_with_commits(
         let delta = r.b("delta")?;
         // BMS pages: a prefill unit seals the pages it completes around this layer's attention.
         let seals = if r.cache.mla_format().is_bms() { batch.prefill_seals()? } else { Default::default() };
+        let phase = StepPhase::from_prefill(batch.prefill);
         unsafe {
             if seals.is_empty() {
-                r.forward.mla_attention(layer, ordinal, rows, mla.width, mla.table_stride,
+                r.forward.mla_attention(layer, ordinal, rows, phase, mla.width, mla.table_stride,
                     r.b("normalized")?, delta, r.cache, r.phases.mla.buffer, r.section, r.scratch)?;
             } else {
                 let sealer = r.cache.bms_sealer().context("ERNIE BMS prefill seal without a bound sealer")?;
-                r.forward.mla_pre_select(layer, ordinal, rows, r.b("normalized")?, r.cache, r.phases.mla.buffer, r.section, r.scratch)?;
+                r.forward.mla_pre_select(layer, ordinal, rows, phase, r.b("normalized")?, r.cache, r.phases.mla.buffer, r.section, r.scratch)?;
                 seals.before_attention(sealer, ordinal)?;
-                r.forward.mla_select(ordinal, rows, mla.width, mla.table_stride, r.cache, r.section)?;
-                r.forward.mla_post_select(layer, ordinal, rows, delta, r.cache, r.section, r.scratch)?;
+                r.forward.mla_select(ordinal, rows, phase, mla.width, mla.table_stride, r.cache, r.section)?;
+                r.forward.mla_post_select(layer, ordinal, rows, phase, delta, r.cache, r.section, r.scratch)?;
                 seals.after_attention(sealer, ordinal)?;
             }
         }

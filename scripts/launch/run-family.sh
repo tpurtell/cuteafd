@@ -2588,8 +2588,8 @@ if [[ "$family" == hy4_flash ]]; then
     if ((hy4_check_rtx == 1)) && [[ "$attention_placement" == context ]]; then
       release_die "Hy4-flash single-GPU serving does not support ATTENTION_PLACEMENT=context; use auto or heads; nothing was stopped"
     fi
-    if [[ "$decode_rows" =~ ^[0-9]+$ ]] && ((decode_rows > 64)); then
-      release_die "Hy4-flash split-K decode exports cover at most 64 rows; got DECODE_ROWS=$decode_rows; nothing was stopped"
+    if [[ "$decode_rows" =~ ^[0-9]+$ ]] && ((decode_rows > 128)); then
+      release_die "Hy4-flash split-K decode exports cover at most 128 rows; got DECODE_ROWS=$decode_rows; nothing was stopped"
     fi
     if [[ "$speculator" == dfly2 ]] && ! python3 -c 'import json,sys; n=json.load(open(sys.argv[1])).get("dfly_num_hidden_layers"); sys.exit(type(n) is not int or n != 5)' "$snapshot/$selected_config"; then
       release_die "Hy4-flash SPECULATOR=dfly2 requires a bundled DFly2 drafter in config.json; nothing was stopped"
@@ -2620,8 +2620,8 @@ if [[ "$family" == hy4 ]]; then
     if ((hy4_check_rtx == 1)) && [[ "$attention_placement" == context ]]; then
       release_die "Hy4 single-GPU serving does not support ATTENTION_PLACEMENT=context; use auto or heads; nothing was stopped"
     fi
-    if [[ "$decode_rows" =~ ^[0-9]+$ ]] && ((decode_rows > 64)); then
-      release_die "Hy4 split-K decode exports cover at most 64 rows; got DECODE_ROWS=$decode_rows; nothing was stopped"
+    if [[ "$decode_rows" =~ ^[0-9]+$ ]] && ((decode_rows > 128)); then
+      release_die "Hy4 split-K decode exports cover at most 128 rows; got DECODE_ROWS=$decode_rows; nothing was stopped"
     fi
     if [[ "$speculator" == dfly2 ]] && ! python3 -c 'import json,sys; n=json.load(open(sys.argv[1])).get("dfly_num_hidden_layers"); sys.exit(type(n) is not int or n != 5)' "$snapshot/$selected_config"; then
       release_die "Hy4 SPECULATOR=dfly2 requires a bundled DFly2 drafter in config.json; nothing was stopped"

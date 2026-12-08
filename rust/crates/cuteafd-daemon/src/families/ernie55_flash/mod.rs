@@ -44,6 +44,26 @@ pub(crate) mod draft_qualification;
 #[cfg(test)]
 mod catalog_tests;
 
+/// Explicit execution phase for selecting bitwise-invariant decode/verify kernels
+/// (`*_m128` when `decode_rows > 64`) versus prefill kernels. Never infer phase
+/// from row count or buffer capacity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StepPhase {
+    Decode,
+    Prefill,
+}
+
+impl StepPhase {
+    #[inline]
+    pub(crate) const fn from_prefill(prefill: bool) -> Self {
+        if prefill {
+            Self::Prefill
+        } else {
+            Self::Decode
+        }
+    }
+}
+
 /// Tracks one asynchronous H2D upload from a pinned host staging buffer via a
 /// device ordering event, so the host only waits if an earlier upload is still
 /// in flight when the host staging buffer is next reused.

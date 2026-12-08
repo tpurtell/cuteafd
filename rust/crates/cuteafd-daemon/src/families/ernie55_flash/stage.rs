@@ -46,7 +46,8 @@ impl<'a> Stages<'a> {
     }
     fn block<'r>(&'r self, w: &'r RankProjections<'a>) -> BlockOps<'r, 'a> {
         BlockOps { weights: w, native: &self.native, device: self.device, rowwise: &self.rowwise,
-            query: &self.query, rank: self.rank, ranks: self.ranks, rows: CAPACITY_ROWS, namespace: "model.mtp" }
+            query: &self.query, rank: self.rank, ranks: self.ranks, rows: CAPACITY_ROWS,
+            phase: super::StepPhase::Prefill, namespace: "model.mtp" }
     }
 
     unsafe fn attend(&self, stage: usize, members: usize, w: &RankProjections<'a>, attention: &DraftAttention<'a>,
@@ -60,7 +61,7 @@ impl<'a> Stages<'a> {
             ops.mhc_pre(stage, false, rows, input, b("post")?, b("comb")?, b("normalized")?, b("mhc_scratch")?, stream)?;
             ops.query(stage, rows, wave.phase_rows, b("normalized")?, b("q_down")?, b("q_latent")?, b("q_raw")?,
                 b("query")?, wave.positions, wave.plain_phase, scratch, stream)?;
-            w.project(&format!("{stem}.linear_kv_proj"), rows, b("normalized")?, b("kv_projection")?, scratch, stream)?;
+            w.project(&format!("{stem}.linear_kv_proj"), rows, super::StepPhase::Prefill, b("normalized")?, b("kv_projection")?, scratch, stream)?;
             attention.kv(b("kv_projection")?, w.tensor(&format!("{stem}.kv_layernorm.weight"))?,
                 wave.positions, wave.plain_phase, b("kv")?, rows, wave.phase_rows, stream.raw)?;
             attention.attend(b("query")?, ring, b("kv")?, w.tensor(&format!("{stem}.core_attention.attn_sink"))?,

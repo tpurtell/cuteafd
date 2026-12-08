@@ -473,7 +473,10 @@ impl DecodeAppend {
 /// One scheduler verify transaction. The ordinary append owner validates COW
 /// page references and marks every placement pending before any device launch.
 /// Each physical wave retains global source row offsets until a single accept.
-pub(super) struct SpecVerify { append: DecodeAppend }
+pub(super) struct SpecVerify {
+    append: DecodeAppend,
+    max_rows: usize,
+}
 
 pub(super) struct VerifyWave {
     pub first: usize,
@@ -485,20 +488,29 @@ impl SpecVerify {
     /// wave admits. The scheduler caps proposals to it through
     /// `Backend::max_verify_rows_per_sequence`.
     pub(crate) const MAX_ROWS_PER_SEQ: usize = Self::MAX_ROWS;
-    /// Verify rows one round admits across all sequences: ERNIE's fixed
-    /// 64-row decode budget (`DecodeRowSupport::fixed(64)`, the scheduler's `decode_rows`).
+    /// Default verify rows one round admits across all sequences (64-row default
+    /// decode budget, also the maximum physical sequence slot count).
     pub(crate) const MAX_ROWS: usize = 64;
+    /// Maximum explicit verify rows across all sequences (`DECODE_ROWS=128`).
+    pub(crate) const WIDE_MAX_ROWS: usize = cuteafd_loader::plan::families::ernie55_flash::WIDE_DECODE_ROWS as usize;
 
     pub fn new(sequences: &mut [(&mut Placement, &[u32])], limits: BatchLimits, pool: &RefPagePool) -> Result<Self> {
+        let max_rows = limits.head_rows;
+        ensure!(
+            (1..=Self::WIDE_MAX_ROWS).contains(&max_rows),
+            "ERNIE draft verify head rows {max_rows} outside 1..={}",
+            Self::WIDE_MAX_ROWS
+        );
         let rows: Vec<usize> = sequences.iter().map(|(_, s)| s.len()).collect();
         let total = rows.iter().sum::<usize>();
-        ensure!(rows.iter().all(|r| (1..=Self::MAX_ROWS_PER_SEQ).contains(r)),
+        let per_seq_cap = Self::MAX_ROWS_PER_SEQ.min(max_rows);
+        ensure!(rows.iter().all(|r| (1..=per_seq_cap).contains(r)),
             "ERNIE draft verify exceeds admitted wave rows: per-sequence rows {rows:?} outside 1..={} (total {total}, at most {}, head rows {})",
-            Self::MAX_ROWS_PER_SEQ, Self::MAX_ROWS, limits.head_rows);
-        ensure!(total <= Self::MAX_ROWS,
+            per_seq_cap, max_rows, limits.head_rows);
+        ensure!(total <= max_rows,
             "ERNIE draft verify exceeds admitted wave rows: total {total} above {} (per-sequence rows {rows:?}, head rows {})",
-            Self::MAX_ROWS, limits.head_rows);
-        Ok(Self { append: DecodeAppend::new(sequences, limits, pool, true)? })
+            max_rows, limits.head_rows);
+        Ok(Self { append: DecodeAppend::new(sequences, limits, pool, true)?, max_rows })
     }
 
     pub fn rows(&self) -> usize { self.append.input.tokens.len() }
@@ -513,7 +525,7 @@ impl SpecVerify {
             let members = group[0].sequence..last.sequence+1;
             let heads = group.iter().enumerate().map(|(sequence, h)| HeadRows { sequence, rows: h.rows.start-first..h.rows.end-first }).collect();
             out.push(VerifyWave { first, input: UnitInput { tokens: input.tokens[rows.clone()].to_vec(),
-                batch: input.batch.verify_wave(members, rows)?, heads } });
+                batch: input.batch.verify_wave(members, rows, self.max_rows)?, heads } });
         }
         Ok(out)
     }
@@ -689,6 +701,38 @@ mod tests {
             })?;
             assert!(placements.iter().all(|p| !p.pending && p.len == p.state_len));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn ernie_wide_verify_admits_128_rows_in_one_wave_and_keeps_per_seq_64_cap() -> Result<()> {
+        let wide_limits = BatchLimits {
+            pages: 128,
+            slots: 64,
+            rows: SpecVerify::WIDE_MAX_ROWS,
+            head_rows: SpecVerify::WIDE_MAX_ROWS,
+            ..limits()
+        };
+        for (count, per_seq) in [(16usize, 8usize), (32, 4), (64, 2)] {
+            let mut pool = RefPagePool::new(128, HCA_SOURCE_PAGE);
+            let mut placements = (0..count).map(|slot| Ok::<_, anyhow::Error>(Placement {
+                units: pool.alloc(2)?, slot: 63 - slot, len: 254, state_len: 254, pending: false,
+            })).collect::<Result<Vec<_>>>()?;
+            let tokens = (0..count).map(|i| vec![11 + i as u32; per_seq]).collect::<Vec<_>>();
+            let mut seq = placements.iter_mut().zip(&tokens).map(|(p, t)| (p, t.as_slice())).collect::<Vec<_>>();
+            let pass = SpecVerify::new(&mut seq, wide_limits, &pool)?;
+            assert_eq!(pass.rows(), 128);
+            let waves = pass.waves()?;
+            assert_eq!(waves.len(), 1);
+            assert_eq!(waves[0].input.tokens.len(), 128);
+            assert_eq!(waves[0].input.heads.len(), count);
+        }
+        // Per-sequence cap stays 64 even when total decode_rows = 128.
+        let mut pool = RefPagePool::new(128, HCA_SOURCE_PAGE);
+        let mut placement = Placement { units: pool.alloc(2)?, slot: 0, len: 254, state_len: 254, pending: false };
+        let over_per_seq = vec![11u32; 65];
+        let mut seq = [(&mut placement, over_per_seq.as_slice())];
+        assert!(SpecVerify::new(&mut seq, wide_limits, &pool).is_err());
         Ok(())
     }
 

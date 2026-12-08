@@ -367,9 +367,9 @@ impl Family for Hy4Flash {
     }
     fn decode_rows(&self) -> crate::plan::decode_rows::DecodeRowSupport {
         crate::plan::decode_rows::DecodeRowSupport::fixed(
-            crate::placement::families::hy4_flash::DECODE_ROWS,
+            crate::placement::families::hy4_flash::WIDE_DECODE_ROWS,
             7,
-            "Hy4-flash split-K decode exports cover at most 64 rows (hy4f / hy4f2 MLA)",
+            "Hy4-flash split-K decode exports cover at most 128 rows (missing hy4f*_m256)",
         )
     }
     fn spark_decode(&self) -> Option<crate::plan::spark_executions::SparkDecode> {

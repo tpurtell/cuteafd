@@ -312,7 +312,8 @@ fn ernie55_flash_family_descriptor() {
         .expect("ernie55_flash is registered");
     assert_eq!(family.runtime(), RuntimeStatus::Serving);
     assert!(matches!(family.decode_lanes(), crate::plan::decode_lanes::LaneSupport::One { .. }));
-    assert_eq!(family.decode_rows().max_for_gpus(2), DECODE_ROWS);
+    assert_eq!(family.decode_rows().max_for_gpus(1), WIDE_DECODE_ROWS);
+    assert_eq!(family.decode_rows().max_for_gpus(2), WIDE_DECODE_ROWS);
     assert_eq!(family.decode_rows().native_draft_block, 7);
     assert!(family.optional(Component::Speculator) && family.optional(Component::SpeculatorExpert));
     assert!(!family.optional(Component::RoutedExpert) && !family.optional(Component::Attention));

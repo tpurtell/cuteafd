@@ -5,8 +5,9 @@ registry). A family namespace module calls :func:`append_live_twins` from its
 ``append_live_work`` to export the live twin of every shared program its
 bucketed decode graphs launch:
 
-- ``native_attention_n{N}_k{K}_m{64|4096}{_f32}_live``: block-128 FP8 projection
-  (``Fp8Projections``); the 4096-row twin serves the 96/128-row wide buckets.
+- ``native_attention_n{N}_k{K}_m{64|128|4096}{_f32}_live``: block-128 FP8 projection
+  (``Fp8Projections``); ``m128`` keeps the canonical GEMV route across all 1..=128 rows
+  (zero row-65 GEMV->TMA crossover), while ``m4096`` serves wide buckets for legacy callers.
 - ``draft_bf16_k{K}_n{N}{_f32}_live``: ordered-K16 BF16 projection (``DraftProjections``).
 - ``trellis_{shape}_{book}{_k8}_live`` plus ``trellis_input_k{K}_bf16_live``: the
   non-fused K4/K6/K8 trellis core (``DenseTrellis``), compiled at 64 rows, the live
@@ -30,7 +31,8 @@ from pathlib import Path
 import re
 import sys
 
-NATIVE_FP8_SUFFIX = re.compile(r"^n(\d+)_k(\d+)_m(64|4096)(_f32)?$")
+NATIVE_FP8_SUFFIX = re.compile(r"^n(\d+)_k(\d+)_m(64|128|4096)(_f32)?$")
+WIDE_DECODE_ROWS = 128
 DRAFT_BF16_SUFFIX = re.compile(r"^k(\d+)_n(\d+)(_f32)?$")
 # ``b12x.gemm.trellis_linear._native.LIVE_DECODE_MAX_ROWS``.
 TRELLIS_LIVE_MAX_ROWS = 64
@@ -85,7 +87,76 @@ def mla_kv_live_variants(entries, kv_caches, *, rope: bool):
     return out
 
 
+def _ensure_cute_globals():
+    """Bind CuTe JIT annotation globals needed under ``from __future__ import annotations``."""
+    global cute, cuda, Int32, Int64
+    import cuda.bindings.driver as cuda
+    import cutlass.cute as cute
+    from cutlass import Int32, Int64
+
+
+def _is_stub(mod) -> bool:
+    """True only when offline unit tests replace ``b12x.integration.cuteafd.*`` with stub modules."""
+    return getattr(mod, "__file__", None) is None
+
+
+def compile_native_fp8_projection_128(n: int, k: int, output: str = "bf16", *, live_rows: bool = False):
+    """Canonical block-128 FP8 decode projection invariant across rows 1..=128 (exact and ``_live``)."""
+    _bootstrap_pinned_sparkinfer()
+    from b12x.integration.cuteafd import native_projection
+    if _is_stub(native_projection):
+        kw = {"input_features": k, "output_features": n, "max_rows": WIDE_DECODE_ROWS, "output": output}
+        if live_rows:
+            kw["live_rows"] = True
+        return native_projection.compile_native_fp8_projection_aot(**kw)
+    _ensure_cute_globals()
+    import cutlass
+    import torch
+    from b12x.integration.cuteafd._common import Scalar, compile_program
+    from b12x.integration.cuteafd._fp8_weights import Fp8Projection
+    from b12x.integration.cuteafd.native_projection import native_fp8_projection_operands
+
+    if output not in ("bf16", "f32"):
+        raise ValueError("projection output is bf16 or f32")
+    n, k = int(n), int(k)
+    dtype = torch.bfloat16 if output == "bf16" else torch.float32
+    cute_dtype = cutlass.BFloat16 if output == "bf16" else cutlass.Float32
+    cap = WIDE_DECODE_ROWS
+
+    class _Fp8Launch128:
+        def __init__(self):
+            self.projection = Fp8Projection(n, k, decode_rows=cap, out_dtype=cute_dtype)
+
+        @cute.jit
+        def __call__(self, x: cute.Pointer, weight: cute.Pointer, scales: cute.Pointer,
+                     out: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+            self.projection(x, weight, scales, out, rows, Int32(cap), Int64(scratch.toint()), stream)
+
+    class _Fp8Launch128Live(_Fp8Launch128):
+        @cute.jit
+        def __call__(self, x: cute.Pointer, weight: cute.Pointer, scales: cute.Pointer,
+                     out: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
+                     rows: Int32, stream: cuda.CUstream):
+            self.projection(x, weight, scales, out, rows, Int32(cap), Int64(scratch.toint()),
+                            stream, live_rows_ptr=live_rows_ptr)
+
+    launch = _Fp8Launch128Live() if live_rows else _Fp8Launch128()
+    return compile_program(
+        launch, name="native_attention_projection",
+        operands=native_fp8_projection_operands(n, k, dtype, live_rows),
+        scalars=(Scalar("rows"),),
+        key=(n, k, cap, output, launch.projection.key()) + (("live_rows",) if live_rows else ()),
+        scratch={"scratch": lambda rows: max(256, launch.projection.prefill_scratch_bytes(rows))},
+        geometry=dict(input_features=k, output_features=n, output_dtype=str(dtype),
+                      max_rows=cap, scale_block=128, storage="row_major_e4m3",
+                      decode_rows=cap, reduction="canonical_fp8_gemv128_w8a16",
+                      **({"live_rows": True} if live_rows else {})),
+    )
+
+
 def compile_native_fp8_projection_live(n: int, k: int, rows: int, output: str):
+    if int(rows) == WIDE_DECODE_ROWS:
+        return compile_native_fp8_projection_128(n, k, output, live_rows=True)
     _bootstrap_pinned_sparkinfer()
     from b12x.integration.cuteafd.native_projection import compile_native_fp8_projection_aot
     return compile_native_fp8_projection_aot(

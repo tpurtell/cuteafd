@@ -599,6 +599,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                     gpus,
                     worker_args.kv_format,
                     context_split,
+                    decode_rows,
                 )?);
                 Ok(())
             })?;
@@ -688,7 +689,15 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                 gpus, worker_args.peers.len(), attention_placement,
             );
             let graph_policies: Vec<_> = (0..gpus)
-                .map(|rank| graph_reserve::reserve_policy(graph_layout, gpus, rank, worker_args.decode_graphs))
+                .map(|rank| {
+                    graph_reserve::reserve_policy_for_rows(
+                        graph_layout,
+                        gpus,
+                        rank,
+                        decode_rows as u32,
+                        worker_args.decode_graphs,
+                    )
+                })
                 .collect::<std::result::Result<_, _>>()?;
             ensure!(
                 graph_policies.iter().map(|policy| policy.bytes).eq(inputs.graph_reserve.iter().copied()),
@@ -853,6 +862,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                                 &checkpoint,
                                 &cfg,
                                 capacity_rows,
+                                decode_rows,
                                 head_rows,
                             )
                         })?;
@@ -930,6 +940,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                             &checkpoint,
                             &cfg,
                             capacity_rows,
+                            decode_rows,
                             head_rows,
                             media_push,
                         )?;
@@ -1048,6 +1059,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                     &checkpoint,
                     &cfg,
                     capacity_rows,
+                    decode_rows,
                     head_rows,
                     media_push,
                 )?;

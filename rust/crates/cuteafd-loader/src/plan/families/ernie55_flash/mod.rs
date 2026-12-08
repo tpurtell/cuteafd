@@ -30,8 +30,10 @@ pub(crate) mod tests;
 pub struct Ernie55Flash;
 pub static ERNIE55_FLASH: Ernie55Flash = Ernie55Flash;
 
-/// Verify rows per lane the decode programs will cover (64 slots).
+/// Verify rows per lane the decode programs cover by default (64 slots).
 pub const DECODE_ROWS: u32 = 64;
+/// Maximum explicit `DECODE_ROWS` supported by ERNIE 5.5 Flash wide-decode exports (`*_m128`).
+pub const WIDE_DECODE_ROWS: u32 = 128;
 
 pub struct Model {
     pub cfg: Ernie55FlashConfig,
@@ -156,8 +158,8 @@ impl Family for Ernie55Flash {
         }
     }
     fn decode_rows(&self) -> crate::plan::decode_rows::DecodeRowSupport {
-        crate::plan::decode_rows::DecodeRowSupport::fixed(DECODE_ROWS, 7,
-            "ERNIE 5.5 Flash decode programs are planned for 64 verify rows (E2)")
+        crate::plan::decode_rows::DecodeRowSupport::fixed(WIDE_DECODE_ROWS, 7,
+            "ERNIE 5.5 Flash decode programs cover up to 128 verify rows (ernie55f*_m128; missing ernie55f*_m256)")
     }
     fn spark_decode(&self) -> Option<crate::plan::spark_executions::SparkDecode> {
         Some(crate::plan::spark_executions::SparkDecode { rows: DECODE_ROWS })

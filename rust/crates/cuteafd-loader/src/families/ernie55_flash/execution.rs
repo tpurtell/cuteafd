@@ -542,7 +542,7 @@ impl SectionLayout {
     /// slot and staging slot ([`BMS_H2D_PLANES`]).
     pub fn for_placement(rows: usize, context: usize, kv_a_stride: usize, ranks: usize,
         state_slots: usize, context_mla: Option<(cuteafd_core::MlaKvLayout, usize)>, bms: bool) -> Result<Self> {
-        ensure!(context_mla.is_none_or(|(_, decode)| ranks == 2 && (1..=64).contains(&decode) && decode <= rows), "ERNIE context scratch requires TP2");
+        ensure!(context_mla.is_none_or(|(_, decode)| ranks == 2 && (1..=128).contains(&decode) && decode <= rows), "ERNIE context scratch requires TP2");
         ensure!((1..=4096).contains(&rows) && (1..=1048576).contains(&context)
             && matches!(kv_a_stride,576|640) && matches!(ranks, 1|2), "ERNIE section geometry");
         super::fit::validate_state_slots(state_slots)?;

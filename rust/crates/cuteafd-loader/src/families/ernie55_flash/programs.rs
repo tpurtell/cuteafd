@@ -118,6 +118,26 @@ pub const TARGET_CONTRACTS: &[Contract] = &[
         scalars: b"i", geometry: r#"{"width":16384}"#, scratch_per_row: 0 },
 ];
 
+/// Wide-decode (`DECODE_ROWS=128`) HCA contracts locked to the split-K decode path across `1..=128`.
+pub const WIDE_TARGET_CONTRACTS: &[Contract] = &[
+    Contract { name: "ernie55f_hca64_m128",
+        pointers: &["q", "positions", "sequence_ids", "compressed_pages", "compressed_cache", "swa_slots", "swa_cache", "sink", "out", "lse", "scratch"],
+        scalars: b"ii",
+        geometry: r#"{"heads":64,"compress_ratio":128,"window":128,"max_splits":4,"split_chunk":64,"partial_fmt":"fp32","runtime_sm_count":true,"max_rows":128}"#,
+        scratch_per_row: super::execution::HCA_ATTENTION_SCRATCH_PER_ROW_TP1 as u64 },
+    Contract { name: "ernie55f_hca32_m128",
+        pointers: &["q", "positions", "sequence_ids", "compressed_pages", "compressed_cache", "swa_slots", "swa_cache", "sink", "out", "lse", "scratch"],
+        scalars: b"ii",
+        geometry: r#"{"heads":32,"compress_ratio":128,"window":128,"max_splits":4,"split_chunk":64,"partial_fmt":"fp32","runtime_sm_count":true,"max_rows":128}"#,
+        scratch_per_row: super::execution::HCA_ATTENTION_SCRATCH_PER_ROW_TP2 as u64 },
+];
+
+pub fn wide_rank_contracts(tp: usize) -> Result<Vec<Contract>> {
+    ensure!(matches!(tp, 1 | 2), "ERNIE target requires TP1 or TP2");
+    let heads = 64 / tp;
+    Ok(WIDE_TARGET_CONTRACTS.iter().copied().filter(|c| c.name == format!("ernie55f_hca{heads}_m128")).collect())
+}
+
 /// Select only the actual head geometries of this rank. MLA layers are whole
 /// owned on TP2, so their VHA uses 64 heads and never the 32-head variant.
 pub fn rank_contracts(tp: usize) -> Result<Vec<Contract>> {
@@ -275,14 +295,63 @@ pub fn context_contracts(format: MlaKvLayout) -> Vec<MlaContract> {
     ]
 }
 
+/// Wide-decode (`DECODE_ROWS=128`) MLA-DSA contracts locked to decode/verify kernels across `1..=128`.
+pub fn wide_mla_contracts(format: MlaKvLayout) -> Vec<MlaContract> {
+    let record = format.kernel_kv_cache(true);
+    let bytes = format.record_bytes();
+    vec![
+        MlaContract {
+            name: format!("ernie55_mla_attention_{}_m128", format.program_tag()),
+            pointers: &["query","cache","selected","lengths","sink","latent","lse","scratch"],
+            geometry: with_page(format, serde_json::json!({"heads":64,"latent":512,"rope":64,"union":2176,"scale":0.0625,
+                "record_bytes":bytes,"kv_cache":record,"max_splits":8,"split_chunk":288,
+                "partial_fmt":"bf16","runtime_sm_count":true,"max_rows":128})),
+        },
+        MlaContract {
+            name: "ernie55_index_select_m128".into(),
+            pointers: &[
+                "query", "weights", "cache", "positions", "sequence_ids", "pages",
+                "logits", "prefix", "values", "indices", "values_alt", "indices_alt",
+                "selected", "lengths",
+            ],
+            geometry: serde_json::json!({"heads":64,"page_rows":256,"topk":2048,"window":128,"union":2176,
+                "smem_candidates":8192,"score_chunk":2048,"deterministic":true,"carry_banks":2,"max_rows":128}),
+        },
+    ]
+}
+
+pub fn wide_context_contracts(format: MlaKvLayout) -> Vec<MlaContract> {
+    let op = |name: &str, pointers: &'static [&'static str], geometry| MlaContract {
+        name: format!("ernie55_context_{name}_m128"), pointers, geometry,
+    };
+    use serde_json::json;
+    vec![
+        op("score", &["query", "weights", "local_cache", "positions", "sequence_ids", "pages",
+            "logits", "tile_bounds", "values_alt", "indices_alt", "selected", "prefix"],
+            json!({"page_rows":256,"heads":64,"super_chunk":8192,"index_record_bytes":132,"max_rows":128})),
+        op("fold", &["query", "weights", "cache0", "cache1", "positions", "sequence_ids", "pages",
+            "logits", "tile_bounds", "prefix", "values", "indices", "values_alt", "indices_alt", "selected", "lengths"],
+            json!({"page_rows":256,"heads":64,"super_chunk":8192,"index_record_bytes":132,"max_rows":128})),
+        op("partition", &["selected", "lengths", "selected0", "lengths0", "selected1", "lengths1"],
+            json!({"page_rows":256,"union":2176})),
+        op("combine", &["o0", "l0", "o1", "l1", "sink", "out"], json!({"heads":64,"has_sink":true})),
+        op(&format!("partial_{}", format.program_tag()),
+            &["query","cache","selected","lengths","latent","lse","scratch"],
+            with_page(format, json!({"record_bytes": format.record_bytes(), "heads":64, "lse_base":2, "has_sink":false,
+                "runtime_sm_count":true, "max_rows":128, "partial_fmt":"bf16",
+                "kv_cache":format.kernel_kv_cache(true), "max_splits":8, "split_chunk":288}))),
+    ]
+}
+
 impl MlaContract {
     pub fn validate(&self, spec: &ProgramSpec, rows: usize, context: usize) -> Result<()> {
-        let selector = self.name == "ernie55_index_select";
-        let attention = self.name.starts_with("ernie55_mla_attention_") || self.name.starts_with("ernie55_context_partial_");
-        let phase = self.name == "ernie55_mla_phase";
-        let bms_open_write = self.name.starts_with("ernie55_mla_bms_open_write_");
-        let bms_seal = self.name.starts_with("ernie55_mla_bms_seal_");
-        let scalars: &[u8] = match self.name.as_str() {
+        let base_name = self.name.strip_suffix("_m128").unwrap_or(self.name.as_str());
+        let selector = base_name == "ernie55_index_select";
+        let attention = base_name.starts_with("ernie55_mla_attention_") || base_name.starts_with("ernie55_context_partial_");
+        let phase = base_name == "ernie55_mla_phase";
+        let bms_open_write = base_name.starts_with("ernie55_mla_bms_open_write_");
+        let bms_seal = base_name.starts_with("ernie55_mla_bms_seal_");
+        let scalars: &[u8] = match base_name {
             _ if bms_open_write || bms_seal => cuteafd_core::KV_BMS_MLA_SCALARS,
             "ernie55_context_score" => b"iiiii",
             "ernie55_context_fold" => b"iiii",
@@ -291,7 +360,9 @@ impl MlaContract {
             _ => b"i",
         };
         // A seal launch is page-indexed: no row capacity.
-        let capacity = if phase { context } else if bms_seal { 0 } else if self.name.starts_with("ernie55_context_")
+        let capacity = if phase { context } else if bms_seal { 0 } else if self.name.ends_with("_m128") {
+            rows.min(128)
+        } else if self.name.starts_with("ernie55_context_")
             && !matches!(self.name.as_str(), "ernie55_context_scatter" | "ernie55_context_gather") { rows.min(64) } else { rows };
         ensure!(
             spec.name == self.name
@@ -365,7 +436,7 @@ fn selected_spec(manifest: &serde_json::Value, name: &str) -> Result<ProgramSpec
 }
 
 fn add_target(manifest: &serde_json::Value, names: &mut BTreeSet<String>, rank: usize,
-    ranks: usize, rows: usize, context: usize, format: MlaKvLayout,
+    ranks: usize, rows: usize, decode_rows: usize, context: usize, format: MlaKvLayout,
     plan: &super::projections::WeightPlan) -> Result<()> {
     for contract in rank_contracts(ranks)? {
         contract.validate(&selected_spec(manifest, contract.name)?, if contract.name == "ernie55f_phase_target" { context } else { rows })?;
@@ -376,7 +447,17 @@ fn add_target(manifest: &serde_json::Value, names: &mut BTreeSet<String>, rank: 
         contract.validate(&selected_spec(manifest, &contract.name)?, rows, context)?;
         names.insert(contract.name);
     }
-    names.extend(plan.selected_projection_programs(manifest, rows)?);
+    if decode_rows > 64 {
+        for contract in wide_rank_contracts(ranks)? {
+            contract.validate(&selected_spec(manifest, contract.name)?, decode_rows)?;
+            names.insert(contract.name.into());
+        }
+        for contract in wide_mla_contracts(format) {
+            contract.validate(&selected_spec(manifest, &contract.name)?, decode_rows, context)?;
+            names.insert(contract.name);
+        }
+    }
+    names.extend(plan.selected_projection_programs_for_rows(manifest, rows, decode_rows)?);
     Ok(())
 }
 
@@ -449,11 +530,18 @@ pub fn active_programs(cfg: &super::Ernie55FlashConfig, input: &crate::plan::Pla
     for rank in 0..ranks {
         let target = super::projections::WeightPlan::target(cfg, checkpoint, rank, ranks, request.attention)?;
         let mut names = BTreeSet::new();
-        add_target(&manifest, &mut names, rank, ranks, request.stage_rows, context, request.formats.mla, &target)?;
+        let decode_rows = request.decode_rows as usize;
+        add_target(&manifest, &mut names, rank, ranks, request.stage_rows, decode_rows, context, request.formats.mla, &target)?;
         if request.attention == crate::placement::AttentionPlacement::Context {
             for contract in context_contracts(request.formats.mla) {
                 contract.validate(&selected_spec(&manifest, &contract.name)?, request.stage_rows, context)?;
                 names.insert(contract.name);
+            }
+            if decode_rows > 64 {
+                for contract in wide_context_contracts(request.formats.mla) {
+                    contract.validate(&selected_spec(&manifest, &contract.name)?, decode_rows, context)?;
+                    names.insert(contract.name);
+                }
             }
         }
         if let Some(draft) = draft.filter(|_| rank < request.draft_world()) {

@@ -132,6 +132,34 @@ def test_hy4_flash_router_exports_routed_bf16_projection_with_generic_skinny(hy4
     }
 
 
+@pytest.mark.parametrize("tp", [1, 2])
+def test_hy4_and_hy4_flash_wide_decode_router_exports_128_cap(hy4_exporter, tp):
+    for family, hidden, experts, tiles in (
+        ("hy4", 6144, 256, HY4_ROUTER_TILES),
+        ("hy4f", 3072, 512, ()),
+    ):
+        entries = {
+            name: (op, params, factory)
+            for name, op, params, factory in hy4_exporter.wide_decode_programs(family, tp, 64, 128, 262144)
+        }
+        assert "router_m128" in entries
+        op, params, factory = entries["router_m128"]
+        assert op == "router" and params == {"max_rows": 128, "skinny_max_rows": 128}
+        prog = factory()
+        proj = prog.launch.proj
+        assert isinstance(proj, _FakeRoutedBf16Projection)
+        assert (proj.n, proj.k, proj.out_dtype, proj.max_skinny_rows) == (experts, hidden, "cutlass.Float32", 128)
+        assert proj.skinny_tiles_by_rows == tiles
+        assert prog.geometry["skinny_max_rows"] == 128 and prog.geometry["exact_row_cap"] == 128
+        assert "mla_sink_gate_uv_dsa_m128" in entries
+        if family == "hy4f":
+            assert {"mla_sink_gate_uv_swa_m128", "mla_swa_decode_bf16_m128", "mla_swa_decode_fp8_m128"} <= set(entries)
+        else:
+            assert "index_topk_decode_m128" in entries
+            if tp == 2:
+                assert "scored_index_topk_decode_m128" in entries
+
+
 @pytest.mark.parametrize(
     "family,hidden,experts",
     [("hy4", 6144, 256), ("hy4_flash", 3072, 512)],
@@ -140,3 +168,5 @@ def test_hy4_program_loaders_require_router_logits_abi(family, hidden, experts):
     src = (ROOT / f"rust/crates/cuteafd-daemon/src/families/{family}/programs.rs").read_text()
     assert 'load("router", &["x", "w", "logits"])?' in src
     assert f"validate_router_spec(proj_router.spec(), {hidden}, {experts})?" in src
+    assert 'load("router_m128", &["x", "w", "logits"])?' in src
+    assert f"p.spec(), {hidden}, {experts}, ROUTER_WIDE_SKINNY_MAX_ROWS" in src

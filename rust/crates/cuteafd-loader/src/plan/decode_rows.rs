@@ -245,14 +245,22 @@ mod tests {
     }
 
     #[test]
-    fn hy4_refuses_decode_rows_not_covered_by_split_k_exports() {
-        let hy4 = &crate::plan::families::hy4_flash::HY4_FLASH;
-        for gpus in [1, 2] {
-            assert_eq!(resolve(hy4, req(Some(32), 16, 1, gpus, None)).unwrap(), 32);
-            assert_eq!(resolve(hy4, req(Some(64), 16, 1, gpus, None)).unwrap(), 64);
-            let err = resolve(hy4, req(Some(128), 32, 1, gpus, None)).unwrap_err();
-            assert!(matches!(err, PlanError::UnsupportedDecodeRows { value: 128, capacity: 64, .. }), "{err}");
-            assert!(err.to_string().contains("Hy4-flash split-K decode exports"), "{err}");
+    fn track_b_split_k_mla_families_support_128_and_refuse_above_128() {
+        let cases: [(&dyn super::super::Family, &str); 3] = [
+            (&crate::plan::families::hy4_flash::HY4_FLASH, "Hy4-flash split-K decode exports"),
+            (&crate::plan::families::hy4::HY4, "Hy4 split-K decode exports"),
+            (&crate::plan::families::ernie55_flash::ERNIE55_FLASH, "ERNIE 5.5 Flash decode programs"),
+        ];
+        for (family, reason) in cases {
+            for gpus in [1, 2] {
+                assert_eq!(resolve(family, req(None, 16, 1, gpus, None)).unwrap(), 64);
+                assert_eq!(resolve(family, req(Some(32), 16, 1, gpus, None)).unwrap(), 32);
+                assert_eq!(resolve(family, req(Some(64), 16, 1, gpus, None)).unwrap(), 64);
+                assert_eq!(resolve(family, req(Some(128), 32, 1, gpus, None)).unwrap(), 128);
+                let err = resolve(family, req(Some(256), 64, 1, gpus, None)).unwrap_err();
+                assert!(matches!(err, PlanError::UnsupportedDecodeRows { value: 256, capacity: 128, .. }), "{err}");
+                assert!(err.to_string().contains(reason), "{err}");
+            }
         }
     }
 

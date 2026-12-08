@@ -161,17 +161,31 @@ pub const MAX_UNIT_ROWS: usize = 4096;
 /// tokens, still well above the 2M target). Wider units cost more pool.
 pub const TP2_DRAFT_UNIT_ROWS: usize = 2048;
 pub const DRAFT_VERIFY_ROWS: usize = 64;
+pub const WIDE_VERIFY_ROWS: usize = 128;
 pub const VERIFY_META_BYTES: usize = DRAFT_VERIFY_ROWS * 5 * 4;
 
+pub fn verify_meta_bytes(rows: usize) -> usize {
+    rows * 5 * 4
+}
+
 pub fn deferred_hca_arena(rank: usize, layers: usize) -> Result<crate::serving_capacity::WeightArenaLayout> {
+    deferred_hca_arena_for_rows(rank, layers, DRAFT_VERIFY_ROWS)
+}
+
+pub fn deferred_hca_arena_for_rows(
+    rank: usize,
+    layers: usize,
+    rows: usize,
+) -> Result<crate::serving_capacity::WeightArenaLayout> {
     ensure!(layers == 37, "ERNIE deferred compressor layer count");
-    let bytes = DRAFT_VERIFY_ROWS * 512 * 2;
+    ensure!((1..=WIDE_VERIFY_ROWS).contains(&rows), "ERNIE deferred verify rows {rows} outside 1..={WIDE_VERIFY_ROWS}");
+    let bytes = rows * 512 * 2;
     let mut planes = Vec::with_capacity(layers * 2 + 1);
     for ordinal in 0..layers {
         planes.push((format!("kv.{ordinal}"), bytes));
         planes.push((format!("gate.{ordinal}"), bytes));
     }
-    planes.push(("accepted".into(), VERIFY_META_BYTES));
+    planes.push(("accepted".into(), verify_meta_bytes(rows)));
     crate::serving_capacity::WeightArenaLayout::new(format!("ernie55_flash.verify.hca.rank{rank}"), planes)
 }
 
@@ -635,7 +649,7 @@ impl FitRequest {
             "ERNIE all routed layers resident with requested Sparks; use SPARK_COUNT=0 or explicit RTX_EXPERT_LAYERS below {}", cfg.routed_layers().len());
         ensure!(sparks != 0 || !matches!(self.onboard, Onboard::Layers(n) if n != cfg.routed_layers().len()),
             "ERNIE TP2 requires all {} routed layers on RTX", cfg.routed_layers().len());
-        ensure!(self.decode_rows > 0 && self.decode_rows <= 64, "ERNIE decode row capacity");
+        ensure!(self.decode_rows > 0 && self.decode_rows <= WIDE_VERIFY_ROWS as u32, "ERNIE decode row capacity");
         ensure!(!self.formats.mla.is_bms() || self.attention != crate::placement::AttentionPlacement::Context,
             "ERNIE MLA_KV_CACHE={} has no ContextSplit page writer: use ATTENTION_PLACEMENT=layers on two RTX",
             self.formats.mla.label());
@@ -691,7 +705,10 @@ impl FitRequest {
     }
 
     fn validate_graph_reserve(&self, cfg: &Ernie55FlashConfig, view: CoreView) -> Result<()> {
-        use crate::placement::graph_reserve::{GRAPH_CHUNK, GraphFamily, envelope_bytes, resolve_envelope, resolve_working_set};
+        use crate::placement::graph_reserve::{
+            GRAPH_CHUNK, GraphFamily, envelope_bytes, resolve_envelope, resolve_working_set,
+            scale_envelope_for_rows,
+        };
         use crate::serving_capacity::ernie55_graphs;
         if self.graph_reserve.is_empty() { return Ok(()); }
         ensure!(self.gpu_bytes.len() != 2 || self.spark_bytes.is_empty(),
@@ -706,7 +723,7 @@ impl FitRequest {
                 if policy.source == "user total" {
                     return true;
                 }
-                match layout.and_then(|l| ernie55_graphs::working_set(Some(l), rank)) {
+                match layout.and_then(|l| ernie55_graphs::working_set_for_rows(Some(l), rank, self.decode_rows)) {
                     Some(census) => resolve_working_set(None, None, None, rank, census)
                         .is_ok_and(|expected| *policy == expected),
                     None => {
@@ -720,7 +737,10 @@ impl FitRequest {
                             extra.as_deref(),
                             cap.as_deref(),
                             rank,
-                            envelope_bytes(GraphFamily::Ernie55Flash, gpus, rank),
+                            scale_envelope_for_rows(
+                                envelope_bytes(GraphFamily::Ernie55Flash, gpus, rank),
+                                self.decode_rows,
+                            ),
                         )
                         .is_ok_and(|expected| *policy == expected)
                     }
@@ -736,7 +756,7 @@ impl FitRequest {
         let layout = self.graph_layout(cfg, view);
         let gpus = self.gpu_bytes.len();
         (0..gpus).map(|rank| {
-            let policy = ernie55_graphs::reserve_policy(layout, gpus, rank, true)?;
+            let policy = ernie55_graphs::reserve_policy_for_rows(layout, gpus, rank, self.decode_rows, true)?;
             ensure!(policy.bytes > 0,
                 "ERNIE GPU_GRAPH_RESERVE must be a positive per-rank total; use DECODE_GRAPHS=off for eager mode");
             Ok(policy)
@@ -952,8 +972,9 @@ impl Fit {
             owners.insert(format!("ernie55_flash.host.rank.{rank}.draft.write_descriptors"), draft.write_descriptor_pinned as u64);
             owners.insert(format!("ernie55_flash.host.rank.{rank}.draft.proposal_wave"), draft.wave_pinned as u64);
         }
-        for rank in 0..self.deferred_ranks.len() {
-            owners.insert(format!("ernie55_flash.host.rank.{rank}.draft.hca_accept"), VERIFY_META_BYTES as u64);
+        for (rank, arena) in self.deferred_ranks.iter().enumerate() {
+            let meta = arena.view("accepted").map_or(VERIFY_META_BYTES, |view| view.bytes());
+            owners.insert(format!("ernie55_flash.host.rank.{rank}.draft.hca_accept"), meta as u64);
         }
         for owner in self.selector.iter().filter(|owner|
             owner.location == crate::placement::planner::Location::PINNED) {
@@ -1111,7 +1132,8 @@ pub(crate) fn prepare_fit(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInp
         cfg, gpus, draft_world, request.formats)?;
     let kv: Vec<KvAdmission> = (0..gpus).map(|gpu| KvAdmission::for_rank(cfg, gpu, gpus, gpu < draft_world, request.formats, context_split)).collect();
     let deferred_ranks = if request.drafter {
-        (0..gpus).map(|rank| deferred_hca_arena(rank, cfg.hca_layers().len())).collect::<Result<Vec<_>>>()?
+        let verify_rows = (request.decode_rows as usize).max(DRAFT_VERIFY_ROWS);
+        (0..gpus).map(|rank| deferred_hca_arena_for_rows(rank, cfg.hca_layers().len(), verify_rows)).collect::<Result<Vec<_>>>()?
     } else { Vec::new() };
     let mut devices = Vec::new();
     let mut target_ranks = Vec::with_capacity(gpus);

@@ -2,6 +2,7 @@
 //! Expert execution and multi-rank completion are supplied by the engine;
 //! this module does not create either a backend or an alternative model path.
 use super::{
+    StepPhase,
     cache::{CacheRank, TargetPrefix},
     forward::{self, F32Meet, Forward, HeadPairBuffers, OrdinaryRank, OrdinaryUnit, RouteViews},
     mla::{AttentionUnit, TargetPhases},
@@ -51,6 +52,7 @@ impl<'a> RankWeights<'a> {
         rank: usize,
         ranks: usize,
         rows: usize,
+        decode_rows: usize,
         context: usize,
         admitted: usize,
         attention: cuteafd_loader::placement::AttentionPlacement,
@@ -59,14 +61,16 @@ impl<'a> RankWeights<'a> {
             matches!(ranks, 1 | 2)
                 && rank < ranks
                 && (1..=4096).contains(&rows)
+                && (1..=cuteafd_loader::plan::families::ernie55_flash::WIDE_DECODE_ROWS as usize).contains(&decode_rows)
+                && decode_rows <= rows
                 && context > 0
                 && context as u64 <= cfg.max_position,
             "ERNIE target rank capacity"
         );
         let plan = WeightPlan::target(cfg, checkpoint, rank, ranks, attention)?;
-        let native = device.run(|| NativeTarget::load(programs, ranks, rows, context))?;
+        let native = device.run(|| NativeTarget::load(programs, ranks, rows, decode_rows, context))?;
         let projections =
-            RankProjections::load(device, programs, checkpoint, &plan, rows, admitted)?;
+            RankProjections::load(device, programs, checkpoint, &plan, rows, decode_rows, admitted)?;
         Ok(Self {
             projections,
             native,
@@ -235,6 +239,7 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
             rank,
             ranks,
             rows,
+            head_rows,
             programs,
             cfg,
             geometry.kv.formats.mla,
@@ -328,7 +333,7 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
         bucket_rows: usize,
     ) -> Result<()> {
         let key = super::graphs::Key::new(0, bucket_rows, super::graphs::Section::Tail, prev_ffn.is_some());
-        let ffn = self.rank_view(0, true)?;
+        let ffn = self.rank_view(0, true, StepPhase::Decode)?;
         unsafe {
             self.graphs.run(key, || {
                 if let Some((prev, dense)) = prev_ffn {
@@ -355,7 +360,7 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
     /// attention and dense-FFN adapters. A multi-rank owner must finish the
     /// existing shared section before alternating residual views. This
     /// exposes local ownership only, not a peer or expert execution path.
-    fn rank_view(&self, slot: usize, flipped: bool) -> Result<OrdinaryRank<'_, 'w, 'a>> {
+    fn rank_view(&self, slot: usize, flipped: bool, phase: StepPhase) -> Result<OrdinaryRank<'_, 'w, 'a>> {
         let ordinary = self.slot(slot)?;
         let current = if flipped { "residual_next" } else { "residual" };
         let next = if flipped { "residual" } else { "residual_next" };
@@ -368,7 +373,7 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
             scratch: self.scratch.as_ref(),
             residual: ordinary.buffer(current)?,
             output: ordinary.buffer(next)?,
-            graphs: &self.graphs, slot, flipped,
+            graphs: &self.graphs, slot, flipped, phase,
         })
     }
 
@@ -658,7 +663,7 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
     ) -> Result<()> {
         // Refuse missing layer owners before publishing any work.
         self.check_local_experts(experts)?;
-        if self.graphs.active() && contiguous_head_rows(&input.heads, input.tokens.len())
+        if !input.batch.prefill && self.graphs.active() && contiguous_head_rows(&input.heads, input.tokens.len())
             && !(self.cache.mla_format().is_bms() && input.batch.seals_pages()) {
             return unsafe { self.execute_local_unit_graphed(input, experts, consume) };
         }
@@ -714,8 +719,8 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
         let mut mla_ordinal = 0usize;
         for layer in 0..self.cfg.layers {
             let dense = layer < self.cfg.first_dense;
-            let attn = self.rank_view(0, false)?;
-            let ffn = self.rank_view(0, true)?;
+            let attn = self.rank_view(0, false, StepPhase::Decode)?;
+            let ffn = self.rank_view(0, true, StepPhase::Decode)?;
             let prev = prev_ffn.take();
             if self.cfg.mla_owner(layer, 1).is_some() {
                 let owned_layer = mla_ordinal;
@@ -766,7 +771,7 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
                 prev_ffn = Some((layer, true));
             }
         }
-        let final_residual = self.rank_view(0, false)?.residual;
+        let final_residual = self.rank_view(0, false, StepPhase::Decode)?.residual;
         unsafe { self.finish_tail_tp1(prev_ffn.take(), final_residual, bucket_rows)?; }
         self.stream.drain()?;
         let logits = transformed_view(
@@ -864,8 +869,11 @@ impl<'r, 'w, 'a, 'i> ActiveUnit<'r, 'w, 'a, 'i> {
             "residual_next"
         })
     }
+    fn phase(&self) -> StepPhase {
+        StepPhase::from_prefill(self.input.get().batch.prefill)
+    }
     fn rank(&self) -> Result<OrdinaryRank<'_, 'w, 'a>> {
-        self.owner.rank_view(self.slot, self.flipped)
+        self.owner.rank_view(self.slot, self.flipped, self.phase())
     }
     pub fn stream(&self) -> &Stream<'_> {
         &self.owner.stream
@@ -906,7 +914,7 @@ impl<'r, 'w, 'a, 'i> ActiveUnit<'r, 'w, 'a, 'i> {
         // belong to the exclusive lane and remain live until its drain.
         unsafe {
             forward::ordinary_local_ffn(self.owner.cfg, layer, self.rows(),
-                &[self.owner.rank_view(self.slot, true)?], None)?;
+                &[self.owner.rank_view(self.slot, true, self.phase())?], None)?;
         }
         self.advance_residual();
         Ok(())
@@ -916,7 +924,7 @@ impl<'r, 'w, 'a, 'i> ActiveUnit<'r, 'w, 'a, 'i> {
         self.expect(Stage::Route(layer))?;
         ensure!(!self.flipped, "ERNIE route expects unflipped view after attention");
         // SAFETY: this rank retains the routed operands until its land stage.
-        let views = unsafe { self.owner.rank_view(self.slot, true)?.route(layer, self.rows())? };
+        let views = unsafe { self.owner.rank_view(self.slot, true, self.phase())?.route(layer, self.rows())? };
         self.advance_residual();
         Ok(views)
     }
@@ -1275,7 +1283,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
         };
         submission.owner.require_live()?;
         // SAFETY: method's initialized cache and expert ownership contract.
-        let logits = if submission.owner.remote.is_none() && submission.owner.ranks[0].graphs.active()
+        let logits = if !input.batch.prefill && submission.owner.remote.is_none() && submission.owner.ranks[0].graphs.active()
             && contiguous_head_rows(&input.heads, input.tokens.len())
             && !(submission.owner.ranks[0].cache.mla_format().is_bms() && input.batch.seals_pages())
         {
@@ -1423,8 +1431,8 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                 let other = 1 - owner;
                 let prev = prev_ffn.take();
                 {
-                    let attn = self.ranks[owner].rank_view(unit_slot, false)?;
-                    let ffn = self.ranks[owner].rank_view(unit_slot, true)?;
+                    let attn = self.ranks[owner].rank_view(unit_slot, false, StepPhase::Decode)?;
+                    let ffn = self.ranks[owner].rank_view(unit_slot, true, StepPhase::Decode)?;
                     unsafe {
                         self.ranks[owner].graphs.run(
                             Key::new(layer, bucket_rows, Section::MlaPre, prev.is_some()),
@@ -1436,8 +1444,8 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                     }
                 }
                 {
-                    let attn = self.ranks[other].rank_view(unit_slot, false)?;
-                    let ffn = self.ranks[other].rank_view(unit_slot, true)?;
+                    let attn = self.ranks[other].rank_view(unit_slot, false, StepPhase::Decode)?;
+                    let ffn = self.ranks[other].rank_view(unit_slot, true, StepPhase::Decode)?;
                     if prev.is_some() {
                         unsafe {
                             self.ranks[other].graphs.run(
@@ -1450,11 +1458,14 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                     }
                 }
                 let local_delta = if context {
-                    let ranks = [self.ranks[0].rank_view(unit_slot, false)?, self.ranks[1].rank_view(unit_slot, false)?];
+                    let ranks = [
+                        self.ranks[0].rank_view(unit_slot, false, StepPhase::Decode)?,
+                        self.ranks[1].rank_view(unit_slot, false, StepPhase::Decode)?,
+                    ];
                     unsafe { super::context::attend(layer, owned_layer, owner, &ranks, &self.exchange,
                         bucket_rows, step.mla_width, step.table_stride, None, true)? }
                 } else {
-                    let attn = self.ranks[owner].rank_view(unit_slot, false)?;
+                    let attn = self.ranks[owner].rank_view(unit_slot, false, StepPhase::Decode)?;
                     let delta = attn.b("delta")?;
                     unsafe {
                         attn.mla_select(owned_layer, bucket_rows, step.mla_width, step.table_stride)?;
@@ -1480,8 +1491,8 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                         let _ = exchange.publish_abort();
                     };
                     for r in 0..2 {
-                        let attn = ranks[r].rank_view(unit_slot, false)?;
-                        let ffn = ranks[r].rank_view(unit_slot, true)?;
+                        let attn = ranks[r].rank_view(unit_slot, false, StepPhase::Decode)?;
+                        let ffn = ranks[r].rank_view(unit_slot, true, StepPhase::Decode)?;
                         let delta = if r == owner { local_delta } else { remote_delta };
                         unsafe {
                             ranks[r].graphs.run(
@@ -1507,20 +1518,20 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                 // reads the non-owner's OUTPUT plane is queued (an MLA-section read).
                 self.enter(receive::Shape::ROUTED)?;
                 let partial = [
-                    self.ranks[0].rank_view(unit_slot, true)?.b("partial")?,
-                    self.ranks[1].rank_view(unit_slot, true)?.b("partial")?,
+                    self.ranks[0].rank_view(unit_slot, true, StepPhase::Decode)?.b("partial")?,
+                    self.ranks[1].rank_view(unit_slot, true, StepPhase::Decode)?.b("partial")?,
                 ];
                 let sum = [
-                    self.ranks[0].rank_view(unit_slot, true)?.b("sum")?,
-                    self.ranks[1].rank_view(unit_slot, true)?.b("sum")?,
+                    self.ranks[0].rank_view(unit_slot, true, StepPhase::Decode)?.b("sum")?,
+                    self.ranks[1].rank_view(unit_slot, true, StepPhase::Decode)?.b("sum")?,
                 ];
                 let lat_partial = [
-                    self.ranks[0].rank_view(unit_slot, true)?.b("latent_partial")?,
-                    self.ranks[1].rank_view(unit_slot, true)?.b("latent_partial")?,
+                    self.ranks[0].rank_view(unit_slot, true, StepPhase::Decode)?.b("latent_partial")?,
+                    self.ranks[1].rank_view(unit_slot, true, StepPhase::Decode)?.b("latent_partial")?,
                 ];
                 let lat_sum = [
-                    self.ranks[0].rank_view(unit_slot, true)?.b("latent_sum")?,
-                    self.ranks[1].rank_view(unit_slot, true)?.b("latent_sum")?,
+                    self.ranks[0].rank_view(unit_slot, true, StepPhase::Decode)?.b("latent_sum")?,
+                    self.ranks[1].rank_view(unit_slot, true, StepPhase::Decode)?.b("latent_sum")?,
                 ];
                 unsafe {
                     self.meet.sum(&self.exchange, receive::ROUTED_SLOTS[0], bucket_rows * 4096, partial, sum)?;
@@ -1544,8 +1555,8 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                     } else {
                         None
                     };
-                    let attn = self.ranks[r].rank_view(unit_slot, false)?;
-                    let ffn = self.ranks[r].rank_view(unit_slot, true)?;
+                    let attn = self.ranks[r].rank_view(unit_slot, false, StepPhase::Decode)?;
+                    let ffn = self.ranks[r].rank_view(unit_slot, true, StepPhase::Decode)?;
                     let compress_bufs = compress.unwrap_or([attn.b("compress_kv")?, attn.b("compress_gate")?]);
                     if deferred {
                         unsafe {
@@ -1573,18 +1584,18 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                     }
                 }
                 let vha_partial = [
-                    self.ranks[0].rank_view(unit_slot, false)?.b("vha_partial")?,
-                    self.ranks[1].rank_view(unit_slot, false)?.b("vha_partial")?,
+                    self.ranks[0].rank_view(unit_slot, false, StepPhase::Decode)?.b("vha_partial")?,
+                    self.ranks[1].rank_view(unit_slot, false, StepPhase::Decode)?.b("vha_partial")?,
                 ];
                 let vha_sum = [
-                    self.ranks[0].rank_view(unit_slot, false)?.b("vha_sum")?,
-                    self.ranks[1].rank_view(unit_slot, false)?.b("vha_sum")?,
+                    self.ranks[0].rank_view(unit_slot, false, StepPhase::Decode)?.b("vha_sum")?,
+                    self.ranks[1].rank_view(unit_slot, false, StepPhase::Decode)?.b("vha_sum")?,
                 ];
                 unsafe {
                     self.meet.sum(&self.exchange, receive::ATTENTION_SLOTS[0], bucket_rows * 16 * 512, vha_partial, vha_sum)?;
                 }
                 for r in 0..2 {
-                    let attn = self.ranks[r].rank_view(unit_slot, false)?;
+                    let attn = self.ranks[r].rank_view(unit_slot, false, StepPhase::Decode)?;
                     unsafe {
                         self.ranks[r].graphs.run(
                             Key::new(layer, bucket_rows, Section::HcaFinish, false),
@@ -1593,12 +1604,12 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                     }
                 }
                 let partial = [
-                    self.ranks[0].rank_view(unit_slot, false)?.b("partial")?,
-                    self.ranks[1].rank_view(unit_slot, false)?.b("partial")?,
+                    self.ranks[0].rank_view(unit_slot, false, StepPhase::Decode)?.b("partial")?,
+                    self.ranks[1].rank_view(unit_slot, false, StepPhase::Decode)?.b("partial")?,
                 ];
                 let sum = [
-                    self.ranks[0].rank_view(unit_slot, false)?.b("sum")?,
-                    self.ranks[1].rank_view(unit_slot, false)?.b("sum")?,
+                    self.ranks[0].rank_view(unit_slot, false, StepPhase::Decode)?.b("sum")?,
+                    self.ranks[1].rank_view(unit_slot, false, StepPhase::Decode)?.b("sum")?,
                 ];
                 unsafe {
                     self.meet.sum(&self.exchange, receive::ATTENTION_SLOTS[1], bucket_rows * 4096, partial, sum)?;
@@ -1613,8 +1624,8 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                         let _ = exchange.publish_abort();
                     };
                     for r in 0..2 {
-                        let attn = ranks[r].rank_view(unit_slot, false)?;
-                        let ffn = ranks[r].rank_view(unit_slot, true)?;
+                        let attn = ranks[r].rank_view(unit_slot, false, StepPhase::Decode)?;
+                        let ffn = ranks[r].rank_view(unit_slot, true, StepPhase::Decode)?;
                         unsafe {
                             ranks[r].graphs.run(
                                 Key::new(layer, bucket_rows, Section::HcaPostAndRoute, false),
@@ -1641,24 +1652,24 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                     }
                 }
                 let partial = [
-                    self.ranks[0].rank_view(unit_slot, true)?.b("partial")?,
-                    self.ranks[1].rank_view(unit_slot, true)?.b("partial")?,
+                    self.ranks[0].rank_view(unit_slot, true, StepPhase::Decode)?.b("partial")?,
+                    self.ranks[1].rank_view(unit_slot, true, StepPhase::Decode)?.b("partial")?,
                 ];
                 let sum = [
-                    self.ranks[0].rank_view(unit_slot, true)?.b("sum")?,
-                    self.ranks[1].rank_view(unit_slot, true)?.b("sum")?,
+                    self.ranks[0].rank_view(unit_slot, true, StepPhase::Decode)?.b("sum")?,
+                    self.ranks[1].rank_view(unit_slot, true, StepPhase::Decode)?.b("sum")?,
                 ];
                 unsafe {
                     let shared = if dense { receive::DENSE_SLOT } else { receive::ROUTED_SLOTS[0] };
                     self.meet.sum(&self.exchange, shared, bucket_rows * 4096, partial, sum)?;
                     if !dense {
                         let lat_partial = [
-                            self.ranks[0].rank_view(unit_slot, true)?.b("latent_partial")?,
-                            self.ranks[1].rank_view(unit_slot, true)?.b("latent_partial")?,
+                            self.ranks[0].rank_view(unit_slot, true, StepPhase::Decode)?.b("latent_partial")?,
+                            self.ranks[1].rank_view(unit_slot, true, StepPhase::Decode)?.b("latent_partial")?,
                         ];
                         let lat_sum = [
-                            self.ranks[0].rank_view(unit_slot, true)?.b("latent_sum")?,
-                            self.ranks[1].rank_view(unit_slot, true)?.b("latent_sum")?,
+                            self.ranks[0].rank_view(unit_slot, true, StepPhase::Decode)?.b("latent_sum")?,
+                            self.ranks[1].rank_view(unit_slot, true, StepPhase::Decode)?.b("latent_sum")?,
                         ];
                         self.meet.sum(&self.exchange, receive::ROUTED_SLOTS[1], bucket_rows * 2048, lat_partial, lat_sum)?;
                     }
@@ -1668,7 +1679,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
             if has_draft && (40..=42).contains(&layer) {
                 if let Some((p_layer, p_dense)) = prev_ffn.take() {
                     for r in 0..2 {
-                        let ffn = self.ranks[r].rank_view(unit_slot, true)?;
+                        let ffn = self.ranks[r].rank_view(unit_slot, true, StepPhase::Decode)?;
                         unsafe {
                             self.ranks[r].graphs.run(
                                 Key::new(p_layer, bucket_rows, Section::FfnLand, false),
@@ -1690,8 +1701,8 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
         let tail_ffn = prev_ffn.take();
         {
             let a = &self.ranks[0];
-            let final_residual = a.rank_view(unit_slot, false)?.residual;
-            let ffn = a.rank_view(unit_slot, true)?;
+            let final_residual = a.rank_view(unit_slot, false, StepPhase::Decode)?.residual;
+            let ffn = a.rank_view(unit_slot, true, StepPhase::Decode)?;
             unsafe {
                 a.graphs.run(Key::new(0, bucket_rows, Section::Tail, tail_ffn.is_some()), || {
                     if let Some((p_layer, p_dense)) = tail_ffn {
@@ -1703,7 +1714,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
         }
         if let Some((p_layer, p_dense)) = tail_ffn {
             let b = &self.ranks[1];
-            let ffn = b.rank_view(unit_slot, true)?;
+            let ffn = b.rank_view(unit_slot, true, StepPhase::Decode)?;
             unsafe {
                 b.graphs.run(Key::new(0, bucket_rows, Section::Tail, true), || {
                     ffn.finish_deferred_ffn(p_layer, p_dense, bucket_rows)
@@ -1748,7 +1759,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
             // SAFETY: the caller initialized the visible cache and retained
             // both expert halves. The same pair stages serve packed prefill.
             unsafe {
-                self.attention_resident_mode(0, input, layer, false, false)?;
+                self.attention_resident_mode(0, input, layer, false, input.batch.prefill)?;
                 self.ffn_unit(0, input, layer, cuteafd_transport::ExpertV2SourceKind::Decode)?;
                 if self.ranks[0].draft.is_some() && (40..=42).contains(&layer) {
                     for rank in &self.ranks { rank.tap_draft(layer, rank.slot(0)?.buffer("residual")?, 0, input.tokens.len())?; }
@@ -1801,9 +1812,10 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
             None => receive::Shape::HCA,
         })?;
         let prev_dense = layer > 0 && layer - 1 < cfg.first_dense;
+        let phase = StepPhase::from_prefill(prefill || input.batch.prefill);
         let ranks = [
-            self.ranks[0].rank_view(slot, prev_dense)?,
-            self.ranks[1].rank_view(slot, prev_dense)?,
+            self.ranks[0].rank_view(slot, prev_dense, phase)?,
+            self.ranks[1].rank_view(slot, prev_dense, phase)?,
         ];
         if let Some(owner) = cfg.mla_owner(layer, 2).filter(|_| ranks[0].cache.context_rank().is_some()) {
             let ordinal = cfg.mla_layers().iter().position(|&l| l == layer).context("ERNIE context layer ordinal")?;
@@ -1850,12 +1862,13 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
         slot: usize,
         rows: usize,
         layer: usize,
+        phase: StepPhase,
     ) -> Result<()> {
         let cfg = self.ranks[0].cfg;
         self.enter(if layer < cfg.first_dense { receive::Shape::DENSE } else { receive::Shape::ROUTED })?;
         let ranks = [
-            self.ranks[0].rank_view(slot, true)?,
-            self.ranks[1].rank_view(slot, true)?,
+            self.ranks[0].rank_view(slot, true, phase)?,
+            self.ranks[1].rank_view(slot, true, phase)?,
         ];
         if layer < cfg.first_dense {
             unsafe {
@@ -1895,7 +1908,11 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
         kind: cuteafd_transport::ExpertV2SourceKind) -> Result<crate::shared::spark_waves::WaveTicket> {
         self.enter(receive::Shape::REMOTE_ROUTE)?;
         let rows = input.tokens.len();
-        let ranks = [self.ranks[0].rank_view(slot, true)?, self.ranks[1].rank_view(slot, true)?];
+        let phase = StepPhase::from_prefill(input.batch.prefill);
+        let ranks = [
+            self.ranks[0].rank_view(slot, true, phase)?,
+            self.ranks[1].rank_view(slot, true, phase)?,
+        ];
         let [a, b] = &ranks;
         let route = unsafe { a.route(layer, rows)? };
         // Rank 1 uses the same frontend for its mHC state and shared FFN
@@ -1910,9 +1927,12 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
     }
 
     unsafe fn land_remote(&mut self, slot: usize, layer: usize, rows: usize,
-        ticket: crate::shared::spark_waves::WaveTicket) -> Result<()> {
+        ticket: crate::shared::spark_waves::WaveTicket, phase: StepPhase) -> Result<()> {
         self.enter(receive::Shape::REMOTE_LAND)?;
-        let ranks = [self.ranks[0].rank_view(slot, true)?, self.ranks[1].rank_view(slot, true)?];
+        let ranks = [
+            self.ranks[0].rank_view(slot, true, phase)?,
+            self.ranks[1].rank_view(slot, true, phase)?,
+        ];
         let [a, b] = &ranks;
         let (lead, peer) = (a.b("latent_sum")?, b.b("latent_sum")?);
         let bytes = rows.checked_mul(2048 * 4).context("ERNIE pair Spark sum extent")?;
@@ -1934,11 +1954,12 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
 
     unsafe fn ffn_unit(&mut self, slot: usize, input: &UnitInput, layer: usize,
         kind: cuteafd_transport::ExpertV2SourceKind) -> Result<()> {
+        let phase = StepPhase::from_prefill(input.batch.prefill);
         if self.remote_layer(layer) {
             let ticket = unsafe { self.send_remote(slot, input, layer, kind)? };
-            unsafe { self.land_remote(slot, layer, input.tokens.len(), ticket) }
+            unsafe { self.land_remote(slot, layer, input.tokens.len(), ticket, phase) }
         } else {
-            unsafe { self.ffn_resident(slot, input.tokens.len(), layer) }
+            unsafe { self.ffn_resident(slot, input.tokens.len(), layer, phase) }
         }
     }
 
@@ -1960,11 +1981,12 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
         let logits = if selected.is_empty() {
             None
         } else {
+            let phase = StepPhase::from_prefill(input.batch.prefill);
             if cfg.layers > 0 && cfg.layers - 1 < cfg.first_dense {
-                let ffn = a.rank_view(slot, true)?;
+                let ffn = a.rank_view(slot, true, phase)?;
                 unsafe { ffn.post(input.tokens.len(), ffn.b("delta")?)?; }
             }
-            let rank = a.rank_view(slot, false)?;
+            let rank = a.rank_view(slot, false, phase)?;
             a.prepare_head(rank.residual, &selected)?;
             let buffers = HeadPairBuffers {
                 features: a.head_unit.buffer("features")?,

@@ -2016,8 +2016,8 @@ if "--resolve-settings-only" in args:
             if rtx == 1 and att in ("context", "layers"):
                 print(f"Error: Hy4-flash attention placement refused: {att} requires two coordinator GPUs with peer access", file=sys.stderr)
                 sys.exit(2)
-            if drows > 64:
-                print(f"Error: --decode-rows {drows} exceeds hy4_flash program capacity 64", file=sys.stderr)
+            if drows > 128:
+                print(f"Error: --decode-rows {drows} exceeds hy4_flash program capacity 128", file=sys.stderr)
                 sys.exit(2)
             if drows < conc:
                 print(f"Error: --decode-rows {drows} is smaller than lane member count {conc}", file=sys.stderr)
@@ -2055,8 +2055,8 @@ if "--resolve-settings-only" in args:
             if rtx == 1 and att in ("context", "layers"):
                 print(f"Error: Hy4 attention placement refused: {att} requires two coordinator GPUs with peer access", file=sys.stderr)
                 sys.exit(2)
-            if drows > 64:
-                print(f"Error: --decode-rows {drows} exceeds hy4 program capacity 64", file=sys.stderr)
+            if drows > 128:
+                print(f"Error: --decode-rows {drows} exceeds hy4 program capacity 128", file=sys.stderr)
                 sys.exit(2)
             if drows < conc:
                 print(f"Error: --decode-rows {drows} is smaller than lane member count {conc}", file=sys.stderr)
@@ -2200,7 +2200,13 @@ if family == "qwen4" and decode_rows > 128:
     sys.exit("qwen4 supports DECODE_ROWS up to 128 (missing qwen4_*_m256)")
 if family == "muse_spark" and decode_rows > 128:
     sys.exit("muse_spark supports DECODE_ROWS up to 128 (missing wider decode admission)")
-if family not in ("deepseek_v41", "glm5_flash", "minimax_m3", "inkling2", "inkling2_mini", "kimi_k3", "qwen4", "muse_spark") and decode_rows > 64:
+if family == "hy4_flash" and decode_rows > 128:
+    sys.exit("hy4_flash supports DECODE_ROWS up to 128 (missing hy4f_*_m256)")
+if family == "hy4" and decode_rows > 128:
+    sys.exit("hy4 supports DECODE_ROWS up to 128 (missing hy4_*_m256)")
+if family == "ernie55_flash" and decode_rows > 128:
+    sys.exit("ernie55_flash supports DECODE_ROWS up to 128 (missing ernie55f_*_m256)")
+if family not in ("deepseek_v41", "glm5_flash", "minimax_m3", "inkling2", "inkling2_mini", "kimi_k3", "qwen4", "muse_spark", "hy4_flash", "hy4", "ernie55_flash") and decode_rows > 64:
     sys.exit(f"{family} supports DECODE_ROWS up to 64 (missing {family}_*_m128)")
 if family == "kimi_k3" and decode_rows > 128:
     sys.exit("kimi_k3 supports DECODE_ROWS up to 128 (missing kimi_k3_*_m256)")
@@ -5544,12 +5550,12 @@ def test_hy4_flash_fp8_and_bf16_keep_allowing_tp2_dflash_off(tmp_path, kv, swa):
     ("hy4", 1, "MLA_KV_CACHE=i8\nATTENTION_PLACEMENT=context\nSPECULATOR=off\n", False, None, "requires two coordinator GPUs"),
     ("hy4", 1, "MLA_KV_CACHE=fp8\nATTENTION_PLACEMENT=context\nSPECULATOR=off\n", False, None, "ATTENTION_PLACEMENT=context"),
     # Excessive DECODE_ROWS refused pre-stop (integer KV via --resolve-settings-only + fp8).
-    ("hy4_flash", 2, "MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\nDECODE_ROWS=128\nSPECULATOR=off\n", False, None, "128"),
+    ("hy4_flash", 2, "MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\nDECODE_ROWS=256\nSPECULATOR=off\n", False, None, "256"),
     ("hy4_flash", 2, "MLA_KV_CACHE=i4:i8\nSWA_KV_CACHE=i8\nDECODE_ROWS=8\nCONCURRENCY=16\nSPECULATOR=off\n", False, None, "lane member count"),
-    ("hy4_flash", 2, "MLA_KV_CACHE=fp8\nSWA_KV_CACHE=fp8\nDECODE_ROWS=128\nSPECULATOR=off\n", False, None, "DECODE_ROWS=128"),
-    ("hy4", 2, "MLA_KV_CACHE=i8\nDECODE_ROWS=128\nSPECULATOR=off\n", False, None, "128"),
+    ("hy4_flash", 2, "MLA_KV_CACHE=fp8\nSWA_KV_CACHE=fp8\nDECODE_ROWS=256\nSPECULATOR=off\n", False, None, "DECODE_ROWS=256"),
+    ("hy4", 2, "MLA_KV_CACHE=i8\nDECODE_ROWS=256\nSPECULATOR=off\n", False, None, "256"),
     ("hy4", 2, "MLA_KV_CACHE=i4:i8\nDECODE_ROWS=8\nCONCURRENCY=16\nSPECULATOR=off\n", False, None, "lane member count"),
-    ("hy4", 2, "MLA_KV_CACHE=fp8\nDECODE_ROWS=128\nSPECULATOR=off\n", False, None, "DECODE_ROWS=128"),
+    ("hy4", 2, "MLA_KV_CACHE=fp8\nDECODE_ROWS=256\nSPECULATOR=off\n", False, None, "DECODE_ROWS=256"),
     # Active SPECULATOR=dfly2 refuses missing bundled DFly2 or missing drafter programs pre-stop.
     ("hy4_flash", 2, "MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\nSPECULATOR=dfly2\n", False, None, "bundled DFly2"),
     ("hy4_flash", 2, "MLA_KV_CACHE=fp8\nSWA_KV_CACHE=fp8\nSPECULATOR=dfly2\n", False, None, "bundled DFly2"),
@@ -5584,6 +5590,68 @@ def test_hy4_and_hy4_flash_pre_stop_settings_refusals_stop_nothing_under_restart
         assert not (line.startswith("ssh ") and ("docker rm" in line or "docker stop" in line)), line
         assert not ("cuteafd plan" in line and "--deployment" in line), line
         assert "serve-hy4 --snapshot" not in line and "serve-hy4f --snapshot" not in line, line
+
+
+@pytest.mark.parametrize("family, rtx, keys, expected_flag", [
+    ("hy4_flash", 1, "", None),
+    ("hy4_flash", 1, "DECODE_ROWS=auto\n", None),
+    ("hy4_flash", 1, "DECODE_ROWS=64\n", "--decode-rows 64"),
+    ("hy4_flash", 1, "DECODE_ROWS=128\n", "--decode-rows 128"),
+    ("hy4_flash", 2, "DECODE_ROWS=128\n", "--decode-rows 128"),
+    ("hy4", 1, "", None),
+    ("hy4", 1, "DECODE_ROWS=64\n", "--decode-rows 64"),
+    ("hy4", 1, "DECODE_ROWS=128\n", "--decode-rows 128"),
+    ("hy4", 2, "DECODE_ROWS=128\n", "--decode-rows 128"),
+])
+def test_track_b_hy4_decode_rows_are_forwarded_from_global_key(tmp_path, family, rtx, keys, expected_flag):
+    """Track B Hy4/Hy4-flash forward explicit DECODE_ROWS up to 128 on 1 or 2 RTX; auto omits it."""
+    config, model, _ = _KV_LANES[family]
+    subcmd = "serve-hy4f" if family == "hy4_flash" else "serve-hy4"
+    full = (f"SPARK_COUNT=0\nRTX_GPUS={rtx}\nEXPERT_BACKEND=local\nSPECULATOR=off\nVISION=off\nAUDIO=off\n"
+            f"CORE_VIEW=original\nCONCURRENCY=16\n{keys}")
+    planned = {"placement_supported": True, "fits": True, "spark_budget_bytes": 108 << 30, "encoder": None,
+               "encoder_plan_hash": "ab" * 32, "spark_ranks": 0}
+    result = _family_launch_result(
+        tmp_path, config, model, full, physical_gpus=(0,) if rtx == 1 else (0, 1),
+        extra_args=("--wip", "kv"), encoder_plan=planned,
+        deployment_overrides={"prefill_unit_rows": 2048, "prefill_waves": 1},
+    )
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    launch = next(line for line in lines if f"{subcmd} --snapshot" in line)
+    if expected_flag is None:
+        assert "--decode-rows" not in launch, launch
+    else:
+        assert expected_flag in launch and launch.count("--decode-rows") == 1, launch
+    assert not any("--decode-rows" in line for line in lines if "cuteafd expertd-native" in line)
+
+
+@pytest.mark.parametrize("topology", ["min", "max"])
+@pytest.mark.parametrize("keys,expected_flag", [
+    ("", None),
+    ("DECODE_ROWS=auto\n", None),
+    ("DECODE_ROWS=64\n", "--decode-rows 64"),
+    ("DECODE_ROWS=128\n", "--decode-rows 128"),
+])
+def test_track_b_ernie_decode_rows_are_forwarded_from_global_key(tmp_path, topology, keys, expected_flag):
+    """Track B ERNIE 5.5 Flash forwards explicit DECODE_ROWS up to 128 on 1 or 2 RTX."""
+    config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
+    example = ROOT / f"examples/configs/ernie55-flash-exl3-k4-mc-{topology}.config"
+    full = _real_planner_keys(example.read_text(), drop=("DECODE_ROWS",)) + keys + "ADDR=127.0.0.1:8000\n"
+    result = _family_launch_result(tmp_path, config, "test/ernie", full, root_launcher=True)
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    serve = next(line for line in lines if "serve-ernie55f --snapshot" in line)
+    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
+    if expected_flag is None:
+        assert "--decode-rows" not in serve, serve
+        if "DECODE_ROWS=auto" in keys:
+            assert "--decode-rows auto" in plan, plan
+        else:
+            assert "--decode-rows" not in plan, plan
+    else:
+        assert expected_flag in serve and expected_flag in plan, (serve, plan)
+    assert not any("--decode-rows" in line for line in lines if "cuteafd expertd-native" in line)
 
 
 @pytest.mark.parametrize("family, kv_keys, missing_env", [

@@ -134,9 +134,20 @@ fn prefix(tp: usize) -> &'static str { if tp == 1 { "hy4f" } else { "hy4f2" } }
 
 /// Every KV program that a launch of `formats` and `scope` loads, with its record.
 pub fn record_programs(formats: KvFormats, scope: RecordScope) -> RecordPrograms {
+    record_programs_for_rows(formats, scope, 64)
+}
+
+/// [`record_programs`] for an explicit decode-row ceiling: `> 64` selects the `_m128`
+/// SWA decode export so 65..=128 verify batches stay within the compiled row capacity.
+pub fn record_programs_for_rows(formats: KvFormats, scope: RecordScope, decode_rows: usize) -> RecordPrograms {
     let KvFormats { dsa, swa } = formats;
     let (tag, ring) = (dsa.program_tag(), swa.program_tag());
     let target = prefix(scope.gpus);
+    let swa_decode = if decode_rows > 64 {
+        format!("{target}_mla_swa_decode_{ring}_m128")
+    } else {
+        format!("{target}_mla_swa_decode_{ring}")
+    };
     // BMS pages on the DSA layers only (the SWA-512 rings never store them, RFC #402 C2): the
     // pre-pass and open-page writer replace the DSA rank pack, and the DSA layers seal.
     let mut names = match crate::families::hy4_bms::BmsPrograms::new(target, dsa) {
@@ -146,7 +157,7 @@ pub fn record_programs(formats: KvFormats, scope: RecordScope) -> RecordPrograms
     names.extend([
         (format!("{target}_mla_rank_norm_pack_{ring}"), swa),
         (format!("{target}_mla_dsa_decode_{tag}"), dsa),
-        (format!("{target}_mla_swa_decode_{ring}"), swa),
+        (swa_decode, swa),
         (format!("{target}_mla_swa_extend_{ring}"), swa),
     ]);
     if scope.context_split {

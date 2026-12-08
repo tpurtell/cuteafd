@@ -1,5 +1,6 @@
 //! TP2 context attention over parity-owned 256-row physical pages.
 use super::{
+    StepPhase,
     cache::MlaBatch,
     forward::OrdinaryRank,
     graphs::{Key, Section},
@@ -82,13 +83,14 @@ pub(super) unsafe fn attend(
     let latent = if let Some(batch) = prefill {
         unsafe { staged_prefill(layer, o, banks, batch)? }
     } else {
-        ensure!(rows <= 64, "ERNIE context decode exceeds native wave");
+        ensure!(rows <= native.decode_rows(), "ERNIE context decode exceeds native wave");
         unsafe {
             decode(owner, ranks, peer, banks, rows, width, stride)?;
         }
         s("merged")?
     };
     let delta = o.b("delta")?;
+    let phase = StepPhase::from_prefill(prefill.is_some());
     let finish = || unsafe {
         if prefill.is_none() {
             let local = (s("latent")?, s("lse")?);
@@ -101,15 +103,16 @@ pub(super) unsafe fn attend(
             let sink = o.forward.weights.tensor(&format!(
                 "model.layers.{layer}.self_attn.core_attention.softmax_offset.f32"
             ))?;
+            let combine = native.context_decode_name("ernie55_context_combine");
             native.launch_context(
-                "ernie55_context_combine",
+                &combine,
                 [a.0, a.1, b.0, b.1, sink, s("merged")?],
                 &[n],
                 o.section.stream(),
             )?;
         }
         o.forward
-            .mla_finish(layer, rows, latent, delta, o.section, o.scratch)
+            .mla_finish(layer, rows, phase, latent, delta, o.section, o.scratch)
     };
     if capture {
         unsafe {
@@ -156,6 +159,9 @@ unsafe fn decode(
         ],
     )?;
     peer.wait(other, FLAG)?;
+    let score_name = o.forward.mla_native().context_decode_name("ernie55_context_score");
+    let fold_name = o.forward.mla_native().context_decode_name("ernie55_context_fold");
+    let partition_name = o.forward.mla_native().context_decode_name("ernie55_context_partition");
     for offset in (0..width).step_by(8192) {
         if offset != 0 {
             // Release the four score planes after the previous carry/refinement.
@@ -171,7 +177,7 @@ unsafe fn decode(
             };
             unsafe {
                 r.forward.mla_native().launch_context(
-                    "ernie55_context_score",
+                    &score_name,
                     [
                         query,
                         weights,
@@ -195,7 +201,7 @@ unsafe fn decode(
         peer.wait(owner, FLAG)?;
         unsafe {
             o.forward.mla_native().launch_context(
-                "ernie55_context_fold",
+                &fold_name,
                 [
                     source("index_query")?,
                     source("index_weights")?,
@@ -229,7 +235,7 @@ unsafe fn decode(
     ];
     unsafe {
         o.forward.mla_native().launch_context(
-            "ernie55_context_partition",
+            &partition_name,
             [
                 source("selected")?,
                 source("lengths")?,
@@ -255,7 +261,7 @@ unsafe fn decode(
         // owner projections together after the real rank join.
         unsafe {
             r.forward.mla_native().launch_context(
-                &r.forward.mla_native().partial_name,
+                r.forward.mla_native().partial_decode_name(),
                 [
                     query,
                     banks[rank].0,
@@ -390,12 +396,13 @@ unsafe fn staged_prefill(
             o.forward.mla_select_from(
                 b("staged_index")?,
                 rows,
+                StepPhase::Prefill,
                 batch.width,
                 batch.table_stride,
                 o.section,
             )?;
             o.forward
-                .mla_attend_from(layer, b("staged_mla")?, rows, o.section)?;
+                .mla_attend_from(layer, b("staged_mla")?, rows, StepPhase::Prefill, o.section)?;
             if single {
                 return b("latent");
             }

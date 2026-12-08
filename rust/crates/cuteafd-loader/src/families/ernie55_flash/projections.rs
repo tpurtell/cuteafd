@@ -156,9 +156,23 @@ impl WeightPlan {
     /// (including dense-trellis aliases), never namespace guesses.
     pub fn selected_projection_programs(&self, manifest: &serde_json::Value, rows: usize)
         -> Result<std::collections::BTreeSet<String>> {
-        use cuteafd_ffi::{draft_projection::{ProjectionOutput, validate_package_geometry_with_output},
+        self.selected_projection_programs_for_rows(manifest, rows, 64)
+    }
+
+    pub fn selected_projection_programs_for_rows(
+        &self,
+        manifest: &serde_json::Value,
+        rows: usize,
+        decode_rows: usize,
+    ) -> Result<std::collections::BTreeSet<String>> {
+        use cuteafd_ffi::{
+            draft_projection::{ProjectionOutput, validate_package_geometry_with_output},
             dense_trellis::{TrellisDType, validate_package_geometry_bits},
-            native_attention::validate_package_geometry as validate_fp8};
+            native_attention::{
+                validate_decode_package_geometry as validate_fp8_decode,
+                validate_package_geometry as validate_fp8,
+            },
+        };
         use std::collections::BTreeSet;
         let mut names = BTreeSet::new();
         let mut seen = BTreeSet::new();
@@ -179,6 +193,13 @@ impl WeightPlan {
                             .with_context(|| format!("ERNIE FP8 projection {stem}"))?;
                         ensure!(bytes == 256, "ERNIE FP8 scratch differs for {stem}");
                         names.insert(name);
+                        if decode_rows > 64 {
+                            let (decode_name, decode_bytes) =
+                                validate_fp8_decode(manifest, k, n, decode_rows, output)
+                                    .with_context(|| format!("ERNIE FP8 m{decode_rows} decode projection {stem}"))?;
+                            ensure!(decode_bytes == 256, "ERNIE FP8 decode scratch differs for {stem}");
+                            names.insert(decode_name);
+                        }
                     }
                 }
                 LinearStorage::Trellis(weight) => {

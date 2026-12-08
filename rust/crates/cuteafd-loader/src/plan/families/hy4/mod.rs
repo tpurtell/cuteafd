@@ -488,9 +488,9 @@ impl Family for Hy4 {
     }
     fn decode_rows(&self) -> crate::plan::decode_rows::DecodeRowSupport {
         crate::plan::decode_rows::DecodeRowSupport::fixed(
-            crate::placement::families::hy4::DECODE_ROWS,
+            crate::placement::families::hy4::WIDE_DECODE_ROWS,
             7,
-            "Hy4 split-K decode exports cover at most 64 rows per step",
+            "Hy4 split-K decode exports cover at most 128 rows per step (missing hy4*_m256)",
         )
     }
     fn spark_decode(&self) -> Option<crate::plan::spark_executions::SparkDecode> {

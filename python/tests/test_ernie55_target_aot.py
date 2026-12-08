@@ -256,12 +256,13 @@ def test_ordinary_native_projection_export_requirements(monkeypatch):
     assert by_name[("draft_bf16", "k12288_n4096")]["max_rows"] == 4096
     feature = [entry for entry in work if entry[:2] == ("draft_bf16", "k12288_n4096")]
     assert len(feature) == 1 and feature[0][4].args == (12288, 4096, "bf16")
-    assert len(by_name) == 3 * len(shapes) + 1
+    assert len(by_name) == 4 * len(shapes) + 1
     for k, n, side in shapes:
         suffix = "_f32" if side == 2 else ""
         assert by_name[("draft_bf16", f"k{k}_n{576 if n == 640 else n}{suffix}")]["max_rows"] == 4096
-        for capacity in (64, 4096):
+        for capacity in (64, 128, 4096):
             assert by_name[("native_attention", f"n{n}_k{k}_m{capacity}{suffix}")]["max_rows"] == capacity
+        assert by_name[("native_attention", f"n{n}_k{k}_m128{suffix}")]["decode_rows"] == 128
     assert work[0][4] is factory  # capacity upgrade preserves its shared implementation
     assert ("draft_bf16", "k4096_n640") not in by_name
     assert ("native_attention", "n576_k4096_m64") not in by_name
@@ -305,8 +306,16 @@ def test_ernie55_target_programs_export_mhc_post_pre_alongside_mhc_post(monkeypa
         def __getattr__(self, name):
             return Fn(f"{self._prefix}.{name}")
 
-    for mod in ("dsv4_mhc", "ernie55_compressor", "ernie55_hca", "ernie55_mhc", "ernie55_output", "ernie55_router"):
-        monkeypatch.setitem(sys.modules, f"b12x.integration.cuteafd.{mod}", Stub(mod))
+    for mod in (
+        "dsv4_mhc", "ernie55_compressor", "ernie55_context", "ernie55_hca",
+        "ernie55_mhc", "ernie55_mla_dsa", "ernie55_output", "ernie55_router",
+    ):
+        stub = Stub(mod)
+        if mod == "ernie55_mla_dsa":
+            stub.MLA_KV_CACHES = ("fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8")
+            stub.mla_kv_cache_tag = lambda kind: kind.replace(":", "_")
+        monkeypatch.setitem(sys.modules, f"b12x.integration.cuteafd.{mod}", stub)
+        setattr(cuteafd, mod, stub)
 
     exporter = runpy.run_path(str(AOT / "export_b12x_ernie55_aot.py"))
     items = exporter["programs"](4096, 1048576)
@@ -317,6 +326,24 @@ def test_ernie55_target_programs_export_mhc_post_pre_alongside_mhc_post(monkeypa
     assert by_name["mhc_post_pre"][0] == "mhc_post_pre"
     assert by_name["mhc_post_pre"][1] == {"max_rows": 4096}
     assert by_name["mhc_post_pre"][2].func.target == "ernie55_mhc.compile_ernie55_mhc_post_pre_aot"
+
+    wide = exporter["wide_decode_programs"](128, 1048576)
+    wide_by_name = {name: (op, params, factory) for name, op, params, factory in wide}
+    assert set(wide_by_name) == {"hca64_m128", "hca32_m128"}
+    for stem, heads in (("hca64_m128", 64), ("hca32_m128", 32)):
+        assert wide_by_name[stem][1] == {"max_rows": 128, "heads": heads}
+
+    mla_wide = exporter["mla_wide_decode_programs"](128, 1048576)
+    mla_wide_names = {(family, stem) for family, stem, *_ in mla_wide}
+    assert len(mla_wide) == len(mla_wide_names) == 17
+    assert ("ernie55", "index_select_m128") in mla_wide_names
+    assert ("ernie55", "context_score_m128") in mla_wide_names
+    assert ("ernie55", "context_fold_m128") in mla_wide_names
+    assert ("ernie55", "context_partition_m128") in mla_wide_names
+    assert ("ernie55", "context_combine_m128") in mla_wide_names
+    for tag in ("fp8", "bf16", "i8", "i8_i8", "i4", "i4_i8"):
+        assert ("ernie55", f"mla_attention_{tag}_m128") in mla_wide_names
+        assert ("ernie55", f"context_partial_{tag}_m128") in mla_wide_names
 
 
 def test_ernie55_target_manifest_ok_requires_mhc_post_and_mhc_post_pre():

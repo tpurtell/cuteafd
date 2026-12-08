@@ -1,6 +1,6 @@
 //! Validated AOT program table for Hy4 TP1 (`hy4_*`) and TP2 (`hy42_*`).
 use crate::shared::launch_grid::mla_wave_balanced_splits;
-use crate::families::hy4_common::record_program;
+use crate::families::hy4_common::{record_program, StepPhase, ROUTER_WIDE_SKINNY_MAX_ROWS};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::programs::{Program, Programs};
 use cuteafd_core::MlaKvLayout;
@@ -99,6 +99,7 @@ pub(crate) struct Hy4Programs<'a> {
     pub(crate) mla_rank_norm_pack: Program<'a>,
     pub(crate) mla_q_absorb_dsa: Program<'a>,
     pub(crate) mla_sink_gate_uv_dsa: Program<'a>,
+    pub(crate) mla_sink_gate_uv_dsa_decode: Option<Program<'a>>,
     pub(crate) mla_dsa_decode: Program<'a>,
     // 32-head per-token DSA indexer (21 full layers only)
     pub(crate) index_post: Program<'a>,
@@ -120,6 +121,7 @@ pub(crate) struct Hy4Programs<'a> {
     pub(crate) proj_indexer_wk: Program<'a>,
     pub(crate) proj_indexer_weights: Program<'a>,
     pub(crate) proj_router: Program<'a>,
+    pub(crate) proj_router_decode: Option<Program<'a>>,
     pub(crate) proj_dense_gate_up: Program<'a>,
     pub(crate) proj_dense_down: Program<'a>,
     pub(crate) proj_shared_gate_up: Program<'a>,
@@ -129,14 +131,30 @@ pub(crate) struct Hy4Programs<'a> {
 }
 
 impl<'a> Hy4Programs<'a> {
+    pub(crate) fn mla_sink_gate_uv_dsa(&self, phase: StepPhase) -> &Program<'a> {
+        match phase {
+            StepPhase::Decode => self.mla_sink_gate_uv_dsa_decode.as_ref().unwrap_or(&self.mla_sink_gate_uv_dsa),
+            StepPhase::Prefill => &self.mla_sink_gate_uv_dsa,
+        }
+    }
+
+    pub(crate) fn proj_router(&self, phase: StepPhase) -> &Program<'a> {
+        match phase {
+            StepPhase::Decode => self.proj_router_decode.as_ref().unwrap_or(&self.proj_router),
+            StepPhase::Prefill => &self.proj_router,
+        }
+    }
+
     pub(crate) fn load(
         programs: &'a Programs<'a>,
         tp: usize,
         kv_format: MlaKvLayout,
         context_split: bool,
+        decode_rows: usize,
     ) -> Result<Self> {
         ensure!(matches!(tp, 1 | 2), "Hy4 programs support TP1 or TP2, got {tp}");
         ensure!(!context_split || tp == 2, "Hy4 ContextSplit programs require TP2");
+        let wide = decode_rows > 64;
         let prefix = if tp == 1 { "hy4" } else { "hy42" };
         let kv = kv_format.hy4()?.program_tag();
         let records = record_programs(kv_format, RecordScope { gpus: tp, context_split, draft_tp: None });
@@ -169,6 +187,36 @@ impl<'a> Hy4Programs<'a> {
         let proj_ptrs = &["x", "w", "out"];
         let proj_router = load("router", &["x", "w", "logits"])?;
         crate::families::hy4_common::validate_router_spec(proj_router.spec(), 6144, 256)?;
+        let proj_router_decode = if wide {
+            let p = load("router_m128", &["x", "w", "logits"])?;
+            crate::families::hy4_common::validate_router_spec_with_cap(
+                p.spec(), 6144, 256, ROUTER_WIDE_SKINNY_MAX_ROWS,
+            )?;
+            Some(p)
+        } else {
+            None
+        };
+        let sink_uv_ptrs = &["attn", "w_uv", "gate", "lse", "sink", "out"];
+        let mla_sink_gate_uv_dsa_decode = if wide {
+            let p = load("mla_sink_gate_uv_dsa_m128", sink_uv_ptrs)?;
+            ensure!(
+                p.spec().capacity_rows as usize >= decode_rows,
+                "{} capacity {} < decode_rows {decode_rows}",
+                p.spec().name, p.spec().capacity_rows
+            );
+            Some(p)
+        } else {
+            None
+        };
+        let index_topk_decode = load(
+            if wide { "index_topk_decode_m128" } else { "index_topk_decode" },
+            topk_ptrs,
+        )?;
+        ensure!(
+            index_topk_decode.spec().capacity_rows as usize >= decode_rows,
+            "{} capacity {} < decode_rows {decode_rows}",
+            index_topk_decode.spec().name, index_topk_decode.spec().capacity_rows
+        );
 
         Ok(Self {
             tp,
@@ -202,10 +250,8 @@ impl<'a> Hy4Programs<'a> {
                 )?
             },
             mla_q_absorb_dsa: load("mla_q_absorb_dsa", &["q_raw", "w_uk", "positions", "inv_freq", "query"])?,
-            mla_sink_gate_uv_dsa: load(
-                "mla_sink_gate_uv_dsa",
-                &["attn", "w_uv", "gate", "lse", "sink", "out"],
-            )?,
+            mla_sink_gate_uv_dsa: load("mla_sink_gate_uv_dsa", sink_uv_ptrs)?,
+            mla_sink_gate_uv_dsa_decode,
             mla_dsa_decode: load_kv(&format!("mla_dsa_decode_{kv}"), attn_ptrs)?,
             index_post: load(
                 "index_post",
@@ -223,7 +269,7 @@ impl<'a> Hy4Programs<'a> {
                     "cache",
                 ],
             )?,
-            index_topk_decode: load("index_topk_decode", topk_ptrs)?,
+            index_topk_decode,
             index_topk_prefill: load("index_topk_prefill", topk_ptrs)?,
             rms_norm_6144: load("rms_norm_6144", norm_ptrs)?,
             route_weights: load("route_weights", &["logits", "bias", "ids", "out"])?,
@@ -242,6 +288,7 @@ impl<'a> Hy4Programs<'a> {
             proj_indexer_wk: load("indexer_wk", proj_ptrs)?,
             proj_indexer_weights: load("indexer_weights", proj_ptrs)?,
             proj_router,
+            proj_router_decode,
             proj_dense_gate_up: load("dense_gate_up", proj_ptrs)?,
             proj_dense_down: load("dense_down", proj_ptrs)?,
             proj_shared_gate_up: load("shared_gate_up", proj_ptrs)?,
@@ -254,7 +301,18 @@ impl<'a> Hy4Programs<'a> {
                     dsa_partial_h32: load_kv(&format!("mla_dsa_partial_{kv}_h32"), attn_ptrs)?,
                     lse_combine2: load("lse_combine2", &["o0", "l0", "o1", "l1", "sink", "out"])?,
                     mla_gate_uv_dsa: load("mla_gate_uv_dsa", &["attn", "w_uv", "gate", "out"])?,
-                    scored_index_topk_decode: load("scored_index_topk_decode", scored_ptrs)?,
+                    scored_index_topk_decode: {
+                        let p = load(
+                            if wide { "scored_index_topk_decode_m128" } else { "scored_index_topk_decode" },
+                            scored_ptrs,
+                        )?;
+                        ensure!(
+                            p.spec().capacity_rows as usize >= decode_rows,
+                            "{} capacity {} < decode_rows {decode_rows}",
+                            p.spec().name, p.spec().capacity_rows
+                        );
+                        p
+                    },
                     scored_index_topk_prefill: load("scored_index_topk_prefill", scored_ptrs)?,
                     dsa_candidate_merge: load(
                         "dsa_candidate_merge",

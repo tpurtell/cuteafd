@@ -2,7 +2,7 @@
 use anyhow::Result;
 use cuteafd_ffi::programs::{BoundProgram, Programs};
 pub(crate) use cuteafd_loader::families::ernie55_flash::programs::{
-    Contract, TARGET_CONTRACTS, rank_contracts, draft_contracts,
+    Contract, TARGET_CONTRACTS, draft_contracts, rank_contracts, wide_rank_contracts,
 };
 
 #[cfg(test)]

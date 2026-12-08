@@ -62,6 +62,7 @@ impl<'a> Hy4RankWeights<'a> {
         checkpoint: &Checkpoint,
         cfg: &Hy4Config,
         max_rows: usize,
+        decode_rows: usize,
         max_head_rows: usize,
     ) -> Result<Vec<Self>> {
         let gpus = devices.len();
@@ -100,6 +101,7 @@ impl<'a> Hy4RankWeights<'a> {
                 fp8_role,
                 HY4_NATIVE_TAGS,
                 max_rows,
+                decode_rows,
                 &arena,
             )?;
             let claimed_by_native = |name: &str| -> bool {
@@ -316,6 +318,7 @@ impl<'a> Hy4RankWeights<'a> {
         checkpoint: &Checkpoint,
         cfg: &Hy4Config,
         max_rows: usize,
+        decode_rows: usize,
         max_head_rows: usize,
         media: crate::shared::vision::push::Contribution,
     ) -> Result<Vec<Self>> {
@@ -323,7 +326,7 @@ impl<'a> Hy4RankWeights<'a> {
             &checkpoint.snapshot,
             devices,
             media,
-            || Self::record_all(devices, programs, checkpoint, cfg, max_rows, max_head_rows),
+            || Self::record_all(devices, programs, checkpoint, cfg, max_rows, decode_rows, max_head_rows),
         )?;
         Self::finish_kv_b(&ranks, programs, checkpoint, cfg)?;
         Ok(ranks)

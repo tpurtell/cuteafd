@@ -200,15 +200,15 @@ def test_default_families_mode_exports_hy4_and_hy4f_integer_records(exporter, mo
     assert set(names(fp8)) <= set(names(default))
     added = set(names(default)) - set(names(fp8))
     expected_by_family = {
-        "hy4f": hy4_stems("hy4f", 1, ALL),
-        "hy4f2": hy4_stems("hy4f", 2, ALL),
+        "hy4f": hy4_stems("hy4f", 1, ALL) | {"mla_swa_decode_i8_m128", "mla_swa_decode_i8_i8_m128"},
+        "hy4f2": hy4_stems("hy4f", 2, ALL) | {"mla_swa_decode_i8_m128", "mla_swa_decode_i8_i8_m128"},
         "hy4": hy4_stems("hy4", 1, ALL),
         "hy42": hy4_stems("hy4", 2, ALL),
     }
     assert {family: len(stems) for family, stems in expected_by_family.items()} == {
-        "hy4f": 20, "hy4f2": 28, "hy4": 16, "hy42": 24}
+        "hy4f": 22, "hy4f2": 30, "hy4": 16, "hy42": 24}
     assert added == {(family, stem) for family, stems in expected_by_family.items() for stem in stems}
-    assert len(added) == 88
+    assert len(added) == 92
     for tp1, tp2 in (("hy4f", "hy4f2"), ("hy4", "hy42")):
         _, solo = exporter.build_worklist(exporter.parse_args(["--output-dir", str(tmp_path), "--geometry", tp2]), props)
         assert {(tp1, f"{prefix}_{tag}") for tag, _ in INT.values()

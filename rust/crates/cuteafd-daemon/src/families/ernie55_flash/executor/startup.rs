@@ -231,9 +231,9 @@ pub(crate) unsafe fn with_resident_pair<T>(
         }).transpose())?;
     let weights = [
         diagnostics.observe(&physical, Site::TargetWeights { rank: 0 }, ||
-            RankWeights::load(devices[0], &programs[0], checkpoint, &cfg, 0, 2, rows, left.context, left.static_weights, request.attention))?,
+            RankWeights::load(devices[0], &programs[0], checkpoint, &cfg, 0, 2, rows, head_rows, left.context, left.static_weights, request.attention))?,
         diagnostics.observe(&physical, Site::TargetWeights { rank: 1 }, ||
-            RankWeights::load(devices[1], &programs[1], checkpoint, &cfg, 1, 2, rows, right.context, right.static_weights, request.attention))?,
+            RankWeights::load(devices[1], &programs[1], checkpoint, &cfg, 1, 2, rows, head_rows, right.context, right.static_weights, request.attention))?,
     ];
     let mut ranks = [
         diagnostics.observe(&physical, Site::TargetExecution { rank: 0 }, ||
@@ -247,7 +247,7 @@ pub(crate) unsafe fn with_resident_pair<T>(
         for (i, rank) in ranks.iter_mut().enumerate() {
             diagnostics.observe(&physical, Site::DraftExecution { rank: i }, || {
                 rank.deferred = Some(std::cell::RefCell::new(super::super::deferred::DeferredHca::new(
-                    rank.stream.clone(), i, rank.cfg, &solved.deferred_ranks[i])?));
+                    rank.stream.clone(), i, rank.cfg, head_rows, &solved.deferred_ranks[i])?));
                 if let Some(admitted) = solved.draft_ranks.get(i) {
                     rank.draft = Some(super::dspark::DraftLane::load(rank, &programs[i], input,
                         draft_package.as_ref().context("missing ERNIE draft package")?, admitted,
@@ -614,7 +614,7 @@ pub(crate) unsafe fn with_spark_target<T>(input: &PlanInput, request: &fit::FitR
         experts::open(&library, gpu, peers, input, &solved))?;
     let weights = diagnostics.observe(&[gpu], Site::TargetWeights { rank: 0 }, ||
         RankWeights::load(device, &programs, checkpoint, &cfg, 0, 1, request.stage_rows,
-            target.context, target.static_weights, request.attention))?;
+            request.decode_rows as usize, target.context, target.static_weights, request.attention))?;
     let mut rank = diagnostics.observe(&[gpu], Site::TargetExecution { rank: 0 }, ||
         RankExecutor::new(&weights, &programs, &cfg, target.cache, request.decode_rows as usize, target.workspace, &diagnostics))?;
     if request.drafter {
@@ -622,7 +622,7 @@ pub(crate) unsafe fn with_spark_target<T>(input: &PlanInput, request: &fit::FitR
         let [deferred] = solved.deferred_ranks.as_slice() else { anyhow::bail!("ERNIE Spark deferred rank count") };
         diagnostics.observe(&[gpu], Site::DraftExecution { rank: 0 }, || {
             rank.deferred = Some(std::cell::RefCell::new(super::super::deferred::DeferredHca::new(
-                rank.stream.clone(), 0, rank.cfg, deferred)?));
+                rank.stream.clone(), 0, rank.cfg, request.decode_rows as usize, deferred)?));
             rank.draft = Some(super::dspark::DraftLane::load(&rank, &programs, input, &package, admitted, draft_modules.context("missing measured ERNIE Spark draft modules")?, &diagnostics)?);
             rank.configure_draft_graphs()
         })?;

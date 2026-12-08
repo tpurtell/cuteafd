@@ -182,6 +182,7 @@ pub fn build_spark_charges(
     routed: &[usize],
     ranks: usize,
     prefill: PrefillShape,
+    decode_rows: u32,
     capacity_rows: u64,
 ) -> anyhow::Result<Vec<Vec<SparkCharge>>> {
     if ranks == 0 {
@@ -191,7 +192,7 @@ pub fn build_spark_charges(
     let executions = crate::plan::spark_executions::admit_family(
         "hy4_flash",
         &backend.exports(),
-        None,
+        Some(decode_rows),
         prefill.rows,
         prefill.waves,
     )?;
@@ -387,7 +388,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
     let capacity_rows = shape.rows.max(u64::from(request.decode_rows));
     let link_shape = PrefillShape { rows: capacity_rows, waves: shape.waves };
     let local = build_local_backings(request.catalog, request.manifest_path, gpus, capacity_rows);
-    let spark = build_spark_charges(request.catalog, &routed, ranks, shape, capacity_rows).map_err(|error| {
+    let spark = build_spark_charges(request.catalog, &routed, ranks, shape, request.decode_rows, capacity_rows).map_err(|error| {
         refused(
             format!("Hy4-flash Spark charge census refused: {error:#}"),
             "Use a supported Spark world (TP1..=TP6) with an EXL3 MUL1 checkpoint.",
@@ -540,11 +541,12 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
                     )
                     .bytes,
                 );
-                let gr = crate::serving_capacity::hy4_graphs::reserve_policy_for(
+                let gr = crate::serving_capacity::hy4_graphs::reserve_policy_for_rows(
                     graph_layout,
                     gpus,
                     gpu,
                     request.dfly2 && request.tp2_dflash,
+                    request.decode_rows,
                     request.decode_graphs,
                 )
                     .map_err(|error| {
@@ -567,11 +569,12 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
             for (gpu, &(total, logical, free)) in samples.iter().enumerate() {
                 budgets.push(hy4_flash::measured_budget(gpu as u8, total, logical, free));
                 code.push(loaded_code[gpu]);
-                let gr = crate::serving_capacity::hy4_graphs::reserve_policy_for(
+                let gr = crate::serving_capacity::hy4_graphs::reserve_policy_for_rows(
                     graph_layout,
                     gpus,
                     gpu,
                     request.dfly2 && request.tp2_dflash,
+                    request.decode_rows,
                     request.decode_graphs,
                 )
                     .map_err(|error| {
@@ -620,13 +623,14 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
         ))?;
 
     let context_split = modes.iter().any(|m| *m == LayerMode::ContextSplit);
-    let records = super::records::record_programs(
+    let records = super::records::record_programs_for_rows(
         super::records::KvFormats { dsa: request.kv_format, swa: request.swa_format },
         crate::families::hy4_records::RecordScope {
             gpus,
             context_split,
             draft_tp: request.dfly2.then_some(if request.tp2_dflash { 2 } else { 1 }),
         },
+        request.decode_rows as usize,
     );
     let bare_default_plan = matches!(request.coordinator, Coordinator::Planned { .. })
         && request.manifest_path.is_none()

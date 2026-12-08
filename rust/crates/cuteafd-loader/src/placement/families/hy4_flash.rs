@@ -30,6 +30,7 @@ use crate::serving_capacity::WeightArenaLayout;
 
 pub const LANES: u64 = 1;
 pub const DECODE_ROWS: u32 = 64;
+pub const WIDE_DECODE_ROWS: u32 = 128;
 const WHOLE: LayerMode = LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner };
 
 /// Supported coordinator attention placements for Hy4-flash:
@@ -852,7 +853,8 @@ impl Recipe for Hy4Inputs {
             || self.spark.len() != self.routed.len() + 1
             || self.prefill.rows == 0
             || self.prefill.waves == 0
-            || !(1..=DECODE_ROWS).contains(&self.decode_rows)
+            || !(1..=WIDE_DECODE_ROWS).contains(&self.decode_rows)
+            || self.sequences > u64::from(DECODE_ROWS)
             || self.sequences > u64::from(self.decode_rows)
             || self.sequences == 0
         {

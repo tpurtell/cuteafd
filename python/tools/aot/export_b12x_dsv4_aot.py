@@ -132,6 +132,14 @@ def append_ernie55_native_projections(work):
                 existing[key] = len(work)
                 work.append((*key, "attention_projection", {"max_rows": capacity},
                              functools.partial(compile_native_attention_projection, n, k, capacity, output)))
+    for _, k, n, side in ERNIE55F_TARGET_SHAPES:
+        output = "f32" if side == 2 else "bf16"
+        suffix = f"n{n}_k{k}_m128" + ("_f32" if side == 2 else "")
+        key = ("native_attention", suffix)
+        if key not in existing:
+            existing[key] = len(work)
+            work.append((*key, "attention_projection", {"max_rows": 128, "decode_rows": 128},
+                         functools.partial(compile_native_attention_projection, n, k, 128, output)))
     # Original and fp8-compact keep the dSpark three-tap concatenation in
     # BF16. The selected draft arena owns [4096,12288] on each RTX, not a
     # target FP8 conversion or an input-split partial. Tap staging covers the
@@ -170,6 +178,9 @@ def native_attention_bf16_f32_shapes():
 
 
 def compile_native_attention_projection(n, k, max_rows, output="bf16", static=False):
+    if max_rows == 128 and not static:
+        from live_programs import _shared
+        return _shared.compile_native_fp8_projection_128(n, k, output, live_rows=False)
     # CuTe resolves deferred JIT annotations in module globals, not this factory's locals.
     global cute, cuda, Int32, Int64
     import torch
@@ -3165,7 +3176,11 @@ def build_worklist(args, props):
                  if item[0].startswith("draft_") or item[0] in draft_shared]
     for hy4_name in ("hy4f", "hy4f2"):
         if hy4_name in geometries:
-            from export_b12x_hy4_aot import programs as hy4_programs
+            from export_b12x_hy4_aot import (
+                WIDE_DECODE_ROWS as HY4_WIDE_DECODE_ROWS,
+                programs as hy4_programs,
+                wide_decode_programs as hy4_wide_decode_programs,
+            )
             tp = 1 if hy4_name == "hy4f" else 2
             extent = min(int(args.max_context), 262144)
             manifest["families"][hy4_name] = {
@@ -3174,8 +3189,10 @@ def build_worklist(args, props):
                 "qk_nope_dim": 192, "qk_rope_dim": 64, "v_head_dim": 256,
             }
             manifest["family_capacities"][hy4_name] = {"max_context": extent}
-            work += [(hy4_name, *item) for item in hy4_programs(tp, args.decode_rows, args.prefill_rows, extent,
-                                                                mla_int_records(kv_caches[hy4_name]))]
+            records = mla_int_records(kv_caches[hy4_name])
+            work += [(hy4_name, *item) for item in hy4_programs(tp, args.decode_rows, args.prefill_rows, extent, records)]
+            work += [(hy4_name, *item) for item in hy4_wide_decode_programs(
+                "hy4f", tp, args.decode_rows, HY4_WIDE_DECODE_ROWS, extent, records)]
     if "hy4f" in geometries or "hy4f2" in geometries:
         from export_b12x_dense_trellis_k6_aot import HY4F_SHAPES
         existing_fp8 = {suffix for family, suffix, *_ in work if family == "native_attention"}
@@ -3190,6 +3207,15 @@ def build_worklist(args, props):
                     existing_fp8.add(suffix)
                     work.append(("native_attention", suffix, "attention_projection", dict(max_rows=rows),
                                  functools.partial(compile_native_attention_projection, n, k, rows, precision)))
+        for name, k, n, side in HY4F_SHAPES:
+            if name.startswith(("hy4f_kv_b", "hy4f_draft_")) or n in (120832, 60416):
+                continue
+            precision = "f32" if side == 2 else "bf16"
+            suffix = f"n{n}_k{k}_m128" + ("_f32" if precision == "f32" else "")
+            if suffix not in existing_fp8:
+                existing_fp8.add(suffix)
+                work.append(("native_attention", suffix, "attention_projection", dict(max_rows=128, decode_rows=128),
+                             functools.partial(compile_native_attention_projection, n, k, 128, precision)))
     if "hy42" in geometries and "hy4" not in geometries:
         from export_b12x_hy4_aot import hy4_programs as hy4_full_programs
         draft_shared = {"rms_norm_6144", "q_a", "kv_a", "q_b_dsa", "linear_gate_dsa", "o_proj_dsa",
@@ -3200,7 +3226,11 @@ def build_worklist(args, props):
                  if item[0].startswith("draft_") or item[0] in draft_shared]
     for hy4_name in ("hy4", "hy42"):
         if hy4_name in geometries:
-            from export_b12x_hy4_aot import hy4_programs as hy4_full_programs
+            from export_b12x_hy4_aot import (
+                WIDE_DECODE_ROWS as HY4_WIDE_DECODE_ROWS,
+                hy4_programs as hy4_full_programs,
+                wide_decode_programs as hy4_wide_decode_programs,
+            )
             tp = 1 if hy4_name == "hy4" else 2
             extent = min(int(args.max_context), 1048576)
             manifest["families"][hy4_name] = {
@@ -3209,8 +3239,10 @@ def build_worklist(args, props):
                 "qk_nope_dim": 192, "qk_rope_dim": 64, "v_head_dim": 256,
             }
             manifest["family_capacities"][hy4_name] = {"max_context": extent}
-            work += [(hy4_name, *item) for item in hy4_full_programs(tp, args.decode_rows, args.prefill_rows, extent,
-                                                                     mla_int_records(kv_caches[hy4_name]))]
+            records = mla_int_records(kv_caches[hy4_name])
+            work += [(hy4_name, *item) for item in hy4_full_programs(tp, args.decode_rows, args.prefill_rows, extent, records)]
+            work += [(hy4_name, *item) for item in hy4_wide_decode_programs(
+                "hy4", tp, args.decode_rows, HY4_WIDE_DECODE_ROWS, extent, records)]
     if "hy4" in geometries or "hy42" in geometries:
         from export_b12x_dense_trellis_k6_aot import HY4_SHAPES
         existing_fp8 = {suffix for family, suffix, *_ in work if family == "native_attention"}
@@ -3225,6 +3257,15 @@ def build_worklist(args, props):
                     existing_fp8.add(suffix)
                     work.append(("native_attention", suffix, "attention_projection", dict(max_rows=rows),
                                  functools.partial(compile_native_attention_projection, n, k, rows, precision)))
+        for name, k, n, side in HY4_SHAPES:
+            if name.startswith("hy4_kv_b") or n in (120832, 60416):
+                continue
+            precision = "f32" if side == 2 else "bf16"
+            suffix = f"n{n}_k{k}_m128" + ("_f32" if precision == "f32" else "")
+            if suffix not in existing_fp8:
+                existing_fp8.add(suffix)
+                work.append(("native_attention", suffix, "attention_projection", dict(max_rows=128, decode_rows=128),
+                             functools.partial(compile_native_attention_projection, n, k, 128, precision)))
     # Append precision alternates without changing the shipped FP8 recipes or indices.
     for family, suffix, op, params, original in tuple(work):
         if selected is not None and f"{suffix}_bf16" not in selected:
@@ -3258,7 +3299,13 @@ def build_worklist(args, props):
         from export_b12x_p3d_k3 import programs as p3d_programs
         work += p3d_programs(p3d_geometries, args.decode_rows, args.prefill_rows)
     if "ernie55f" in geometries:
-        from export_b12x_ernie55_aot import mla_programs, programs as ernie55_programs
+        from export_b12x_ernie55_aot import (
+            WIDE_DECODE_ROWS as ERNIE55_WIDE_DECODE_ROWS,
+            mla_programs,
+            mla_wide_decode_programs,
+            programs as ernie55_programs,
+            wide_decode_programs as ernie55_wide_decode_programs,
+        )
         extent = min(int(args.max_context), 1048576)
         rows = max(args.decode_rows, args.prefill_rows)
         if not 0 < rows <= 4096 or not 0 < extent <= 1048576:
@@ -3271,6 +3318,9 @@ def build_worklist(args, props):
         work += [("ernie55f", *item) for item in ernie55_programs(
             rows, extent)]
         work.extend(mla_programs(rows, extent))
+        work += [("ernie55f", *item) for item in ernie55_wide_decode_programs(
+            ERNIE55_WIDE_DECODE_ROWS, extent)]
+        work.extend(mla_wide_decode_programs(ERNIE55_WIDE_DECODE_ROWS, extent))
         if props.minor == 0:  # coordinator projections are SM120
             append_ernie55_native_projections(work)
     if "ergo_attention" in geometries and props.minor == 0:

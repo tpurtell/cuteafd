@@ -17,6 +17,7 @@ pub(crate) fn load_native_core<'a>(
     checkpoint: &Checkpoint,
     layout: &CoordinatorWeights,
     rows: usize,
+    decode_rows: usize,
     arena: &DeviceWeightArena<'a>,
 ) -> Result<Hy4NativeCore<'a>> {
     Hy4NativeCore::load_with(
@@ -28,6 +29,7 @@ pub(crate) fn load_native_core<'a>(
         fp8_role,
         shared::HY4_FLASH_NATIVE_TAGS,
         rows,
+        decode_rows,
         arena,
     )
 }

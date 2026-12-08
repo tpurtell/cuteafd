@@ -4,6 +4,7 @@
 //! Each replaces one BF16 `(x, w, out)` projection launch with the shared
 //! `dense_trellis` MUL1 (K6/K8) or block-128 `Fp8Projections` program, backed
 //! directly by views inside the rank's packed `DeviceWeightArena`.
+use super::StepPhase;
 use crate::shared::dense_trellis::{
     codebook, CoreWeightLayout, CoreWeights, Projection, ProjectionLayout, ProjectionScratch,
 };
@@ -74,6 +75,7 @@ pub(crate) enum Hy4NativeLinear<'a> {
         scales: Allocation<'a>,
         layout: NativeLayout,
         projection: Fp8Projections<'a>,
+        decode_projection: Option<Fp8Projections<'a>>,
         library: &'a NativeLibrary,
     },
 }
@@ -114,6 +116,7 @@ impl<'a> Hy4NativeLinear<'a> {
     fn fp8_launch(
         &self,
         rows: usize,
+        phase: StepPhase,
         input: Buffer,
         output: Buffer,
         scratch: &ProjectionScratch<'_>,
@@ -124,6 +127,7 @@ impl<'a> Hy4NativeLinear<'a> {
             scales,
             layout,
             projection,
+            decode_projection,
             ..
         } = self
         else {
@@ -134,9 +138,13 @@ impl<'a> Hy4NativeLinear<'a> {
             .buffers
             .get("fp8")
             .context("Hy4 FP8 native scratch missing 'fp8' plane")?;
+        let active = match phase {
+            StepPhase::Decode => decode_projection.as_ref().unwrap_or(projection),
+            StepPhase::Prefill => projection,
+        };
         // SAFETY: caller retains admitted input/output buffers, arena weights, and lane scratch through drain.
         unsafe {
-            projection.launch(input.ptr, payload.buffer.ptr, scales.buffer.ptr, output, fp8_ws, rows, k, n, stream)?;
+            active.launch(input.ptr, payload.buffer.ptr, scales.buffer.ptr, output, fp8_ws, rows, k, n, stream)?;
         }
         Ok(())
     }
@@ -145,6 +153,7 @@ impl<'a> Hy4NativeLinear<'a> {
     pub(crate) fn launch(
         &self,
         rows: usize,
+        phase: StepPhase,
         input: Buffer,
         output: Buffer,
         scratch: &ProjectionScratch<'_>,
@@ -156,7 +165,7 @@ impl<'a> Hy4NativeLinear<'a> {
         );
         match self {
             Self::Trellis { weights, projection } => projection.local(rows, input, weights, scratch, output, stream),
-            Self::Fp8 { .. } => self.fp8_launch(rows, input, output, scratch, stream),
+            Self::Fp8 { .. } => self.fp8_launch(rows, phase, input, output, scratch, stream),
         }
     }
 
@@ -164,6 +173,7 @@ impl<'a> Hy4NativeLinear<'a> {
     pub(crate) fn partial(
         &self,
         rows: usize,
+        phase: StepPhase,
         input: Buffer,
         output_f32: Buffer,
         scratch: &ProjectionScratch<'_>,
@@ -177,7 +187,7 @@ impl<'a> Hy4NativeLinear<'a> {
             Self::Trellis { weights, projection } => {
                 projection.core_into(rows, input, weights, scratch, output_f32, stream)
             }
-            Self::Fp8 { .. } => self.fp8_launch(rows, input, output_f32, scratch, stream),
+            Self::Fp8 { .. } => self.fp8_launch(rows, phase, input, output_f32, scratch, stream),
         }
     }
 
@@ -243,6 +253,7 @@ impl<'a> Hy4NativeCore<'a> {
         fp8_role: fn(&str) -> Fp8Role,
         tags: Hy4NativeTags,
         rows: usize,
+        decode_rows: usize,
         arena: &DeviceWeightArena<'a>,
     ) -> Result<Self> {
         let mut linears = BTreeMap::new();
@@ -293,6 +304,19 @@ impl<'a> Hy4NativeCore<'a> {
                 "{} FP8 scratch for {stem} exceeds 256 B admission",
                 tags.family
             );
+            let decode_projection = if stem != HEAD_STEM && decode_rows > 64 {
+                let dec = device.run(|| {
+                    Ok(Fp8Projections::load_decode_base_only(programs, &[(stored_k, stored_n)], decode_rows, output)?)
+                })?;
+                ensure!(
+                    dec.scratch_bytes(stored_k, stored_n)? <= 256,
+                    "{} FP8 m128 decode scratch for {stem} exceeds 256 B admission",
+                    tags.family
+                );
+                Some(dec)
+            } else {
+                None
+            };
             let payload_bytes = stored_n * stored_k;
             let scales_bytes = ((stored_n / 128) * (stored_k / 128) * 4).max(256);
             let payload = arena.view(&format!("{stem}.payload"), payload_bytes)?;
@@ -326,6 +350,7 @@ impl<'a> Hy4NativeCore<'a> {
                     scales,
                     layout: native.clone(),
                     projection,
+                    decode_projection,
                     library: device.library,
                 },
             );

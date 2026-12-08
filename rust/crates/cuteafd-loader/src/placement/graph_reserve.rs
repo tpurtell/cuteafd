@@ -594,6 +594,55 @@ pub fn current_census<K: PartialEq>(rank: usize, layout: Option<K>, table: &[(K,
     }
 }
 
+/// Scale a measured 64-row working set proportionally for wider decode modes (`> 64`),
+/// 2 MiB chunk-aligned, leaving `<= 64` exact and unchanged.
+pub fn scale_working_set_for_rows(base: WorkingSet, decode_rows: u32) -> WorkingSet {
+    if decode_rows <= 64 {
+        return base;
+    }
+    let rows = u64::from(decode_rows);
+    WorkingSet {
+        w1: (base.w1 * rows).div_ceil(64).next_multiple_of(GRAPH_CHUNK),
+        step_growth: (base.step_growth * rows).div_ceil(64),
+        capture_growth: base.capture_growth,
+    }
+}
+
+/// Scale a 64-row family envelope proportionally for wider decode modes (`> 64`),
+/// 2 MiB chunk-aligned, leaving `<= 64` exact and unchanged.
+pub fn scale_envelope_for_rows(bytes: u64, decode_rows: u32) -> u64 {
+    if decode_rows <= 64 {
+        return bytes;
+    }
+    (bytes * u64::from(decode_rows)).div_ceil(64).next_multiple_of(GRAPH_CHUNK)
+}
+
+/// [`current_census`] scaled for explicit `decode_rows`: `<= 64` returns the exact measured
+/// census or envelope; wider modes (`> 64`, e.g., `DECODE_ROWS=128`) scale proportionally by
+/// `decode_rows / 64` (2 MiB aligned) while preserving user `GPU_GRAPH_RESERVE*` overrides.
+pub fn current_census_for_rows<K: PartialEq>(
+    rank: usize,
+    layout: Option<K>,
+    table: &[(K, usize, WorkingSet)],
+    family: GraphFamily,
+    ranks: usize,
+    decode_rows: u32,
+) -> Result<Resolved, Error> {
+    if decode_rows <= 64 {
+        return current_census(rank, layout, table, family, ranks);
+    }
+    match census_working_set(rank, layout, table) {
+        Some(measured) => current_working_set(rank, scale_working_set_for_rows(measured, decode_rows)),
+        None => {
+            let text = read("GPU_GRAPH_RESERVE")?;
+            let extra = read("GPU_GRAPH_RESERVE_EXTRA")?;
+            let cap = read("GPU_GRAPH_RESERVE_EXTRA_CAP")?;
+            let bytes = scale_envelope_for_rows(envelope_bytes(family, ranks, rank), decode_rows);
+            resolve_envelope(text.as_deref(), extra.as_deref(), cap.as_deref(), rank, bytes)
+        }
+    }
+}
+
 pub fn census_working_set<K: PartialEq>(rank: usize, layout: Option<K>, table: &[(K, usize, WorkingSet)]) -> Option<WorkingSet> {
     let layout = layout?;
     table.iter().find_map(|(key, gpu, measured)|

@@ -7,7 +7,10 @@ use crate::shared::memory::{HostAllocation, Tag, device::Stream, weight_arena::{
 use anyhow::{Context, Result, ensure};
 use cuteafd_core::memory_layout::{ArenaTag, arena_class};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use cuteafd_loader::families::ernie55_flash::{Ernie55FlashConfig, fit::{self, DRAFT_VERIFY_ROWS as MAX_ROWS}};
+use cuteafd_loader::families::ernie55_flash::{
+    Ernie55FlashConfig,
+    fit::{self, DRAFT_VERIFY_ROWS, WIDE_VERIFY_ROWS},
+};
 use std::rc::Rc;
 
 pub(super) struct Accepted {
@@ -18,7 +21,7 @@ pub(super) struct Accepted {
 impl Accepted {
     pub fn new(batch: &HcaBatch, counts: &[usize]) -> Result<Self> {
         let rows = batch.positions.len();
-        ensure!((1..=MAX_ROWS).contains(&rows) && (1..=MAX_ROWS).contains(&counts.len()) &&
+        ensure!((1..=WIDE_VERIFY_ROWS).contains(&rows) && (1..=DRAFT_VERIFY_ROWS).contains(&counts.len()) &&
             batch.compressor.len() == rows && batch.swa_commit.len() == rows &&
             batch.sequence_ids.len() == rows, "ERNIE deferred HCA batch geometry");
         let mut compressor = Vec::with_capacity(rows);
@@ -27,7 +30,7 @@ impl Accepted {
         for (seq, &keep) in counts.iter().enumerate() {
             let span = batch.compressor.get(first).context("ERNIE missing verify span")?;
             let end = usize::try_from(span[3])?;
-            ensure!(first < end && end <= rows && end - first <= MAX_ROWS && keep <= end - first,
+            ensure!(first < end && end <= rows && end - first <= DRAFT_VERIFY_ROWS && keep <= end - first,
                 "ERNIE deferred HCA accepted extent");
             let limit = i32::try_from(first + keep)?;
             for row in first..end {
@@ -50,6 +53,7 @@ impl Accepted {
 /// verify and accept (including cancellation).
 #[derive(Default)]
 struct Progress {
+    capacity: usize,
     rows: usize,
     next_row: usize,
     wave_rows: usize,
@@ -68,7 +72,7 @@ impl Progress {
             "ERNIE deferred wave layer order");
         let first = self.next_row;
         ensure!(
-            first.checked_add(buf_rows).is_some_and(|end| end <= MAX_ROWS),
+            first.checked_add(buf_rows).is_some_and(|end| end <= self.capacity),
             "ERNIE deferred HCA bucket exceeds wave capacity"
         );
         self.next_layer += 1;
@@ -87,27 +91,42 @@ pub(super) struct DeferredHca<'a> {
     upload: HostAllocation<'a>,
     upload_fence: super::UploadFence<'a>,
     layers: Vec<usize>,
+    capacity: usize,
     active: Option<Progress>,
     poisoned: bool,
 }
 
 impl<'a> DeferredHca<'a> {
-    pub fn new(stream: Rc<Stream<'a>>, rank: usize, cfg: &Ernie55FlashConfig, admitted: &cuteafd_loader::serving_capacity::WeightArenaLayout) -> Result<Self> {
+    pub fn new(
+        stream: Rc<Stream<'a>>,
+        rank: usize,
+        cfg: &Ernie55FlashConfig,
+        capacity: usize,
+        admitted: &cuteafd_loader::serving_capacity::WeightArenaLayout,
+    ) -> Result<Self> {
         let layers = cfg.hca_layers();
-        ensure!(*admitted == fit::deferred_hca_arena(rank, layers.len())?, "ERNIE deferred HCA admission");
+        let capacity = capacity.max(DRAFT_VERIFY_ROWS);
+        ensure!(
+            *admitted == fit::deferred_hca_arena_for_rows(rank, layers.len(), capacity)?,
+            "ERNIE deferred HCA admission"
+        );
         let device = stream.device;
         device.run(|| {
             let arena = workspace_arena(device.library, admitted.clone(),
                 ArenaTag::drafter_workspace("ernie55_flash/verify-hca"))?;
-            let upload = HostAllocation::new(device.library, fit::VERIFY_META_BYTES, Tag::staging("ernie55_flash/verify-hca"))?;
+            let upload = HostAllocation::new(
+                device.library,
+                fit::verify_meta_bytes(capacity),
+                Tag::staging("ernie55_flash/verify-hca"),
+            )?;
             let upload_fence = super::UploadFence::new(device)?;
-            Ok(Self { stream, arena, upload, upload_fence, layers, active: None, poisoned: false })
+            Ok(Self { stream, arena, upload, upload_fence, layers, capacity, active: None, poisoned: false })
         })
     }
 
     pub fn begin(&mut self, rows: usize) -> Result<()> {
-        ensure!(!self.poisoned && self.active.is_none() && (1..=MAX_ROWS).contains(&rows), "ERNIE deferred HCA busy or unavailable");
-        self.active = Some(Progress { rows, ..Progress::default() });
+        ensure!(!self.poisoned && self.active.is_none() && (1..=self.capacity).contains(&rows), "ERNIE deferred HCA busy or unavailable");
+        self.active = Some(Progress { capacity: self.capacity, rows, ..Progress::default() });
         Ok(())
     }
 
@@ -117,7 +136,8 @@ impl<'a> DeferredHca<'a> {
     }
 
     fn planes(&self, ordinal: usize) -> Result<[Buffer; 2]> {
-        let get = |name| Ok::<_,anyhow::Error>(self.arena.view(&format!("{name}.{ordinal}"), MAX_ROWS * 512 * 2)?.buffer);
+        let bytes = self.capacity * 512 * 2;
+        let get = |name| Ok::<_,anyhow::Error>(self.arena.view(&format!("{name}.{ordinal}"), bytes)?.buffer);
         Ok([get("kv")?, get("gate")?])
     }
 
@@ -166,7 +186,7 @@ impl<'a> DeferredHca<'a> {
         let device = self.stream.device;
         self.upload_fence.wait_before_reuse()?;
         device.run(|| unsafe {
-            let meta = self.arena.view("accepted", fit::VERIFY_META_BYTES)?.buffer;
+            let meta = self.arena.view("accepted", fit::verify_meta_bytes(self.capacity))?.buffer;
             let bytes = accepted.compressor.len() * 5 * 4;
             for (dest, word) in self.upload.bytes_mut()[..bytes].chunks_exact_mut(4).zip(accepted.compressor.iter().flatten()) {
                 dest.copy_from_slice(&word.to_ne_bytes());
@@ -265,7 +285,7 @@ mod tests {
 
     #[test]
     fn ernie_deferred_progress_rejects_overflowing_bucket_without_mutating_cursor() -> Result<()> {
-        let mut p = Progress { rows: 64, ..Progress::default() };
+        let mut p = Progress { capacity: DRAFT_VERIFY_ROWS, rows: 64, ..Progress::default() };
         // First wave at offset 0 allows padded buckets up to MAX_ROWS (graphed paths require first == 0).
         p.start(0, 40)?;
         assert_eq!(p.project(0, 40, 64, 2)?, 0);

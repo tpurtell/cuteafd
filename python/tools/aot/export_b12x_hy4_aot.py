@@ -17,15 +17,16 @@ import _pinned_sparkinfer
 GROUPS = ("ihc", "engram", "attention", "indexer", "pointwise", "projections", "draft")
 HY4_GROUPS = ("ihc", "attention", "indexer", "pointwise", "projections", "draft")
 ROUTER_SKINNY_MAX_ROWS = 64
+WIDE_DECODE_ROWS = 128
 
 
-def compile_hy4_router_scores_aot(experts: int, hidden: int):
-    """Export FP32 router scores: skinny GEMV (<=64 rows) + TMA projection (>64 rows).
+def compile_hy4_router_scores_aot(experts: int, hidden: int, *, max_skinny_rows: int = ROUTER_SKINNY_MAX_ROWS):
+    """Export FP32 router scores: skinny GEMV (<=max_skinny_rows) + TMA projection (>max_skinny_rows).
 
     Uses ``RoutedBf16Projection`` with ``ROUTER_TILES_BY_ROWS[(experts, hidden)]`` when present
     (Hy4 ``(256, 6144)`` keeps tuned row-tiled skinny tiles) and generic skinny GEMV otherwise
-    (Hy4-flash ``(512, 3072)``), while rows > 64 stay on ``TmaBf16Projection`` instead of
-    ``_V41RouterScores`` so prefill-width router latency stays at TMA parity.
+    (Hy4-flash ``(512, 3072)``), while rows > ``max_skinny_rows`` stay on ``TmaBf16Projection``
+    instead of ``_V41RouterScores`` so prefill-width router latency stays at TMA parity.
     """
     import cuda.bindings.driver as cuda
     import cutlass
@@ -35,12 +36,13 @@ def compile_hy4_router_scores_aot(experts: int, hidden: int):
     from b12x.gemm.bf16_gemv._skinny import ROUTER_TILES_BY_ROWS, RoutedBf16Projection
     from b12x.integration.cuteafd._common import Operand, Scalar, compile_program
 
+    cap = int(max_skinny_rows)
     skinny_tiles = ROUTER_TILES_BY_ROWS.get((experts, hidden), ())
     proj = RoutedBf16Projection(
         experts,
         hidden,
         out_dtype=cutlass.Float32,
-        max_skinny_rows=ROUTER_SKINNY_MAX_ROWS,
+        max_skinny_rows=cap,
         skinny_tiles_by_rows=skinny_tiles,
     )
 
@@ -65,19 +67,106 @@ def compile_hy4_router_scores_aot(experts: int, hidden: int):
     launch = _Hy4RouterScores(proj)
     return compile_program(
         launch,
-        name="hy4_router_scores",
+        name="hy4_router_scores" if cap == ROUTER_SKINNY_MAX_ROWS else f"hy4_router_scores_m{cap}",
         operands=(
             Operand("x", torch.bfloat16, f"[rows,{hidden}]"),
             Operand("w", torch.bfloat16, f"[{experts},{hidden}]", note="mlp.gate.weight"),
             Operand("logits", torch.float32, f"[rows,{experts}]", "out"),
         ),
         scalars=(Scalar("rows"),),
-        key=(experts, hidden, ROUTER_SKINNY_MAX_ROWS, proj.key()),
+        key=(experts, hidden, cap, proj.key()),
         geometry={
             "hidden": hidden,
             "experts": experts,
-            "skinny_max_rows": ROUTER_SKINNY_MAX_ROWS,
+            "skinny_max_rows": cap,
             "exact_row_cap": proj.exact_row_cap,
+        },
+        doc=__doc__,
+    )
+
+
+def compile_hy4_mla_sink_gate_uv_m128_aot(g):
+    """Export Hy4/Hy4-flash sink+gate+UV decode program bitwise invariant across rows 1..=128.
+
+    Reuses ``_Hy4SinkGateUvCoalescedMma`` (2-way K-split m16n8k16 MMA) in 64-row chunks so
+    rows 1..=64 execute the exact same single launch as ``mla_sink_gate_uv_*`` and rows 65..=128
+    stay on the identical 2-way K-split reduction instead of crossing into ``_Hy4SinkGateUvMmaFused``.
+    """
+    global cute, cuda, BFloat16, Float32, Int32, Int64
+    import cuda.bindings.driver as cuda
+    import cutlass
+    import cutlass.cute as cute
+    import torch
+    from cutlass import BFloat16, Float32, Int32, Int64
+    from b12x.integration.cuteafd._common import Operand, Scalar, compile_program
+    from b12x.integration.cuteafd.hy4_mla import _Hy4SinkGateUvCoalescedMma, _use_fast_mla
+
+    if not _use_fast_mla(g):
+        raise ValueError(f"compile_hy4_mla_sink_gate_uv_m128_aot expects fast Hy4 MLA geometry, got {g}")
+    heads = int(g.heads)
+
+    class _Hy4SinkGateUvM128:
+        def __init__(self):
+            self.heads = heads
+            self.mma16 = _Hy4SinkGateUvCoalescedMma(heads=heads, num_m_tiles=1)
+            self.mma32 = _Hy4SinkGateUvCoalescedMma(heads=heads, num_m_tiles=2)
+            self.mma64 = _Hy4SinkGateUvCoalescedMma(heads=heads, num_m_tiles=4)
+
+        @cute.jit
+        def __call__(
+            self,
+            attn: cute.Pointer,
+            w_uv: cute.Pointer,
+            gate: cute.Pointer,
+            lse: cute.Pointer,
+            sink: cute.Pointer,
+            out: cute.Pointer,
+            rows: Int32,
+            stream: cuda.CUstream,
+        ):
+            offset = Int32(0)
+            attn_base = Int64(attn.toint())
+            gate_base = Int64(gate.toint())
+            lse_base = Int64(lse.toint())
+            out_base = Int64(out.toint())
+            attn_stride = Int64(self.heads * 512 * 2)
+            gate_stride = Int64(self.heads * 256 * 2)
+            lse_stride = Int64(self.heads * 4)
+            while offset < rows:
+                chunk = cutlass.min(rows - offset, Int32(64))
+                row_off = Int64(offset)
+                attn_p = cute.make_ptr(BFloat16, attn_base + row_off * attn_stride, cute.AddressSpace.gmem, assumed_align=16)
+                gate_p = cute.make_ptr(BFloat16, gate_base + row_off * gate_stride, cute.AddressSpace.gmem, assumed_align=16)
+                lse_p = cute.make_ptr(Float32, lse_base + row_off * lse_stride, cute.AddressSpace.gmem, assumed_align=4)
+                out_p = cute.make_ptr(BFloat16, out_base + row_off * gate_stride, cute.AddressSpace.gmem, assumed_align=16)
+                if chunk <= Int32(16):
+                    self.mma16._launch(attn_p, w_uv, gate_p, lse_p, sink, out_p, chunk, stream)
+                elif chunk <= Int32(32):
+                    self.mma32._launch(attn_p, w_uv, gate_p, lse_p, sink, out_p, chunk, stream)
+                else:
+                    self.mma64._launch(attn_p, w_uv, gate_p, lse_p, sink, out_p, chunk, stream)
+                offset = offset + chunk
+
+    launch = _Hy4SinkGateUvM128()
+    return compile_program(
+        launch,
+        name=f"hy4_mla_sink_gate_uv_h{heads}_m{WIDE_DECODE_ROWS}",
+        operands=(
+            Operand("attn", torch.bfloat16, f"[rows,{heads},512]"),
+            Operand("w_uv", torch.bfloat16, f"[{heads},256,512]"),
+            Operand("gate", torch.bfloat16, f"[rows,{heads},256]"),
+            Operand("lse", torch.float32, f"[rows,{heads}]", align=4),
+            Operand("sink", torch.float32, f"[{heads}]", align=4),
+            Operand("out", torch.bfloat16, f"[rows,{heads},256]", "out"),
+        ),
+        scalars=(Scalar("rows"),),
+        key=(heads, "sink_gate_uv_m128", WIDE_DECODE_ROWS),
+        geometry={
+            "heads": heads,
+            "v_head_dim": 256,
+            "kv_lora_rank": 512,
+            "max_rows": WIDE_DECODE_ROWS,
+            "exact_row_cap": WIDE_DECODE_ROWS,
         },
         doc=__doc__,
     )
@@ -577,6 +666,72 @@ def hy4_programs(tp: int, decode_rows: int, max_rows: int, max_context: int, rec
     ] + [(name, name, {"max_rows": capacity(name), "kv_cache": kv_cache}, build)
          for name, (kv_cache, build) in kv_builders(
              "hy4", tp, records, decode_rows=decode_rows, max_rows=max_rows, max_context=max_context).items()]
+
+
+def wide_decode_programs(family: str, tp: int, decode_rows: int, wide_rows: int, max_context: int, records=()):
+    """Additive ``*_m128`` decode/verify programs for Hy4 (``hy4``) and Hy4-flash (``hy4f``).
+
+    Appended after all existing m64 / KV entries so shipped program indices stay untouched.
+    Every m128 export preserves the exact m64 decode reduction order across rows 1..=128.
+    """
+    if wide_rows <= decode_rows:
+        return []
+    r = int(wide_rows)
+    if r != WIDE_DECODE_ROWS:
+        raise ValueError(f"Hy4 wide decode expects {WIDE_DECODE_ROWS} rows, got {r}")
+    if family not in ("hy4f", "hy4") or tp not in (1, 2):
+        raise ValueError(f"unsupported Hy4 wide decode target family={family!r} tp={tp}")
+
+    flash = family == "hy4f"
+    dsa_heads = (32 if flash else 64) // tp
+    dims = {} if flash else {"q_lora_rank": 2048, "norm_eps": 1e-6}
+    pages = (max_context + 63) // 64
+
+    def geometry(kv_cache, heads=dsa_heads, window=None):
+        from b12x.integration.cuteafd.hy4_mla import Hy4MlaGeometry
+        return Hy4MlaGeometry(heads=heads, window_size=window, kv_cache=kv_cache, **dims)
+
+    def swa_decode(kv_cache):
+        from b12x.integration.cuteafd.hy4_mla import compile_hy4_mla_attention_aot
+        return compile_hy4_mla_attention_aot(
+            geometry(kv_cache, heads=64 // tp, window=512),
+            max_rows=r, max_context=512, mode="decode", page_size=64,
+        )
+
+    def sink_gate_uv(heads, window):
+        return compile_hy4_mla_sink_gate_uv_m128_aot(geometry("bf16", heads=heads, window=window))
+
+    experts, hidden = (512, 3072) if flash else (256, 6144)
+    out = [
+        (f"router_m{r}", "router", {"max_rows": r, "skinny_max_rows": r},
+         partial(compile_hy4_router_scores_aot, experts=experts, hidden=hidden, max_skinny_rows=r)),
+        (f"mla_sink_gate_uv_dsa_m{r}", "mla_sink_gate_uv_dsa", {"max_rows": r},
+         partial(sink_gate_uv, dsa_heads, None)),
+    ]
+    if flash:
+        out.append((f"mla_sink_gate_uv_swa_m{r}", "mla_sink_gate_uv_swa", {"max_rows": r},
+                    partial(sink_gate_uv, 64 // tp, 512)))
+        for kv_cache, tag in (("bf16", "bf16"), ("fp8", "fp8")):
+            out.append((f"mla_swa_decode_{tag}_m{r}", f"mla_swa_decode_{tag}", {"max_rows": r},
+                        partial(swa_decode, kv_cache)))
+        for kv_cache in dict.fromkeys("i8:i8" if kv.endswith(":i8") else "i8:bf16" for kv, _ in records):
+            tag = "i8_i8" if kv_cache == "i8:i8" else "i8"
+            out.append((f"mla_swa_decode_{tag}_m{r}", f"mla_swa_decode_{tag}",
+                        {"max_rows": r, "kv_cache": kv_cache},
+                        partial(swa_decode, kv_cache)))
+    else:
+        def index_topk():
+            from b12x.integration.cuteafd import GLM53, glm_indexer as glm_idx
+            return glm_idx.compile_glm_index_topk_aot(GLM53, max_rows=r, max_pages=pages, mode="decode")
+
+        out.append((f"index_topk_decode_m{r}", "index_topk_decode", {"max_rows": r}, index_topk))
+        if tp == 2:
+            def scored_topk():
+                from b12x.integration.cuteafd import GLM53, context_split as cs
+                return cs.compile_scored_index_topk_aot(GLM53, max_rows=r, max_pages=pages, mode="decode")
+
+            out.append((f"scored_index_topk_decode_m{r}", "scored_index_topk_decode", {"max_rows": r}, scored_topk))
+    return out
 
 
 def main():

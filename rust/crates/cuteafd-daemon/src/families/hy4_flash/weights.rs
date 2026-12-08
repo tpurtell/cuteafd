@@ -487,6 +487,7 @@ impl<'a> Hy4RankWeights<'a> {
         checkpoint: &Checkpoint,
         cfg: &Hy4FlashConfig,
         max_rows: usize,
+        decode_rows: usize,
         max_head_rows: usize,
         media: crate::shared::vision::push::Contribution,
     ) -> Result<Vec<Self>> {
@@ -518,7 +519,7 @@ impl<'a> Hy4RankWeights<'a> {
                 )?;
 
                 // Load compact-core EXL3/FP8 projections directly into their preplanned arena views.
-                let native = load_native_core(device, programs, checkpoint, &layout, max_rows, &arena)?;
+                let native = load_native_core(device, programs, checkpoint, &layout, max_rows, decode_rows, &arena)?;
                 let claimed_by_native = |name: &str| -> bool {
                     for suffix in [".trellis", ".suh", ".svh"] {
                         if let Some(stem) = name.strip_suffix(suffix) {

@@ -372,13 +372,13 @@ impl<'a> DraftContext<'a> {
         ctx.device.run(|| unsafe {
             let raw = ctx.plane("projection")?;
             let main = ctx.plane("main_x")?;
-            w.project("model.mtp.feature_projection", rows, taps, raw, scratch, &ctx.stream)?;
+            w.project("model.mtp.feature_projection", rows, super::StepPhase::Prefill, taps, raw, scratch, &ctx.stream)?;
             ctx.device.library.cuda_ds4_rmsnorm_bf16_rne_async(raw, w.tensor("model.mtp.feature_norm.weight")?,
                 main, rows as i32, 4096, 1e-6, ctx.stream.raw)?;
             let projection = ctx.plane("kv_projection")?;
             for stage in 0..STAGES {
                 let attn = format!("model.mtp.{stage}.self_attn");
-                w.project(&format!("{attn}.linear_kv_proj"), rows, main, projection, scratch, &ctx.stream)?;
+                w.project(&format!("{attn}.linear_kv_proj"), rows, super::StepPhase::Prefill, main, projection, scratch, &ctx.stream)?;
                 weights.attention.kv(projection, w.tensor(&format!("{attn}.kv_layernorm.weight"))?, positions,
                     plain_phase, ctx.plane(&format!("kv.{stage}"))?, rows, phase_rows, ctx.stream.raw)?;
             }
