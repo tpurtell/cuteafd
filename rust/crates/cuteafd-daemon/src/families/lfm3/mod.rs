@@ -2,6 +2,7 @@
 pub(crate) mod admission;
 pub(crate) mod backend;
 pub(crate) mod batch;
+mod bms;
 pub(crate) mod engine;
 mod ffn_control;
 pub(crate) mod golden;
