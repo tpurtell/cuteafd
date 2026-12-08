@@ -284,6 +284,10 @@ pub(crate) struct EngineArgs {
     /// Prefill activation precision over resident FP8 weights: auto, off or projection groups.
     #[arg(long, env = "CUTEAFD_FP8_PREFILL", default_value = "auto")]
     pub fp8_prefill: cuteafd_loader::plan::fp8_prefill::Policy,
+    /// FITQ dense core prefill: `int8` (A8 IMMA activations, the default) or `exact` (A16).
+    /// Decode/verify stay exact; other codebooks ignore it.
+    #[arg(long, env = "CUTEAFD_FITQ_PREFILL", default_value = "int8")]
+    pub fitq_prefill: cuteafd_loader::plan::fitq_prefill::Policy,
     /// Profiling only: MoE layers run the router, the expert wire rows and the
     /// shared expert; the routed experts contribute nothing.
     #[arg(long, hide = true)]
@@ -2178,7 +2182,8 @@ impl Opened {
                 args.draft_context_slots, args.draft_sequences)?.block_rows)
         }).transpose()?;
         Ok(Some(CoreCharges::from_package(&self.cfg, &core, layers, ranks, owners.as_deref(),
-            args.prefill_rows, args.prefill_waves, args.program_decode_rows(), draft_rows, args.kda_output_shard, manifest)?))
+            args.prefill_rows, args.prefill_waves, args.program_decode_rows(), draft_rows, args.kda_output_shard,
+            args.fitq_prefill, manifest)?))
     }
 
     fn admission_inventory(&self, args: &EngineArgs, programs: &cuteafd_ffi::programs::Programs<'_>,
@@ -3156,7 +3161,7 @@ impl Opened {
         let mib = |bytes: usize| bytes as f64 / (1u64 << 20) as f64;
         tracing::info!(layers, gib = resident as f64 / (1u64 << 30) as f64,
             split_gib = peer_resident as f64 / (1u64 << 30) as f64,
-            kda_fp8 = ?args.kda_fp8, fp8_prefill = %args.fp8_prefill,
+            kda_fp8 = ?args.kda_fp8, fp8_prefill = %args.fp8_prefill, fitq_prefill = %args.fitq_prefill,
             kda_bf16_mib = mib(single.kda_bf16), kda_fp8_mib = mib(single.kda_fp8),
             head = model.head.name(), head_mib = mib(single.head_bf16 + single.head_fp8 + single.head_packed),
             elapsed_ms = started.elapsed().as_millis() as u64,
@@ -3208,6 +3213,7 @@ impl Opened {
             let shared = native_shared.take().context("native shared owners missing after load")?;
             engine.bind_native(launch.raw(), &native.charges, shared)?;
         } else {
+            engine.fitq_prefill = args.fitq_prefill;
             engine.bind_core(self.core_admission(args, layers, 1 + usize::from(split_device.is_some()), attention,
                 launch.manifest())?)?;
         }

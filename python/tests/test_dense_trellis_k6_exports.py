@@ -461,16 +461,18 @@ def test_glmf_fitq_plain8_takes_the_fused_k8_and_live_programs_on_a_tree_that_fu
     assert all(p["native_program"].endswith("_k8") for p in policies if p.get("bits") == 8)
 
 
-def _fitq_exporter(monkeypatch, supported, fused=False):
+def _fitq_exporter(monkeypatch, supported, fused=False, a8=False):
     pinned = ModuleType("_pinned_sparkinfer")
     pinned.supports_dense_fitq = lambda: supported
     pinned.supports_fused_fitq = lambda: fused
+    pinned.supports_fitq_a8 = lambda: a8
     monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", pinned)
     monkeypatch.setattr(sys, "path", list(sys.path))
     module = runpy.run_path(str(EXPORTER))
     fake = ModuleType("b12x.integration.cuteafd.trellis_linear")
     fake.compile_trellis_linear_aot = lambda **params: params
     fake.compile_trellis_linear_fused_aot = lambda **params: params
+    fake.compile_trellis_linear_h128_a8_aot = lambda **params: params
     monkeypatch.setitem(sys.modules, fake.__name__, fake)
     transforms = ModuleType("b12x.integration.cuteafd.trellis_transform")
     transforms.compile_trellis_input_aot = lambda **params: params
@@ -512,3 +514,34 @@ def test_glmf_fitq_core_programs_follow_the_pinned_tree(monkeypatch):
     keys = [(p["input_features"], p["output_features"], p["sharded_side"], p["codebook"], p.get("bits", 6))
             for p in policies]
     assert len(keys) == len(set(keys))
+
+
+def test_glmf_fitq_a8_prefill_programs_follow_the_pinned_tree(monkeypatch):
+    families = tuple(f for f in load_exporter(monkeypatch)["FAMILY_SHAPES"] if f != "ergo")
+    exact = _fitq_exporter(monkeypatch, True, fused=True)
+    base_programs = exact["programs"](families=families, input_dtype="bf16")
+    base_policies = exact["row_policies"](families)
+    module = _fitq_exporter(monkeypatch, True, fused=True, a8=True)
+    programs = module["programs"](families=families, input_dtype="bf16")
+    policies = module["row_policies"](families)
+    # A8 only adds programs and one FITQ policy key: every existing export and every non-FITQ
+    # policy is unchanged, and the fused K8 live twins do not move.
+    assert [p[:3] for p in programs if not p[0].endswith("_a8")] == [p[:3] for p in base_programs]
+    assert [{k: v for k, v in p.items() if k != "a8_program"} for p in policies] == base_policies
+    assert not [p for p in policies if not p["codebook"].startswith("fitq") and "a8_program" in p]
+    assert [p[:3] for p in module["glmf_fused_k8_live_programs"](families=families)] == \
+        [p[:3] for p in exact["glmf_fused_k8_live_programs"](families=families)]
+    by_name = {p[0]: p for p in programs}
+    fitq = [p for p in policies if p["codebook"].startswith("fitq")]
+    assert fitq and {p["shape"] for p in fitq if "a8_program" not in p} == {"glmf_lm_head"}
+    for policy in fitq:
+        if policy["shape"] == "glmf_lm_head":
+            continue
+        stem = policy["native_program"]
+        assert policy["a8_program"] == stem + "_a8"
+        params = dict(input_features=policy["input_features"], output_features=policy["output_features"],
+                      bits=policy.get("bits", 6), codebook=policy["codebook"],
+                      sharded_side=policy["sharded_side"], max_rows=4096, input_dtype="bf16")
+        assert by_name[stem + "_a8"][1:3] == ("trellis_linear_fitq_h128_a8", params)
+    names = [p[0] for p in programs if p[0].endswith("_a8")]
+    assert len(names) == len(set(names)) == 2 * 18

@@ -473,6 +473,9 @@ pub(crate) struct PlanArgs {
     /// Activation precision over already-resident FP8 projections: auto, off or group list.
     #[arg(long, env = "CUTEAFD_FP8_PREFILL", default_value = "auto")]
     pub fp8_prefill: cuteafd_loader::plan::fp8_prefill::Policy,
+    /// GLM Flash FITQ dense core prefill precision: int8 (A8 IMMA, default) or exact (A16).
+    #[arg(long, env = "CUTEAFD_FITQ_PREFILL", default_value = "int8")]
+    pub fitq_prefill: cuteafd_loader::plan::fitq_prefill::Policy,
     #[command(flatten)]
     pub attention: CoreViewArgs,
     /// Published EXLR8 manifest name (defaults to bit325).

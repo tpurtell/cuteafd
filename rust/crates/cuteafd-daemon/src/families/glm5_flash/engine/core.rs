@@ -67,9 +67,14 @@ impl<'a> Rank<'a> {
         for weights in layers.iter().flat_map(|l| l.core.values()) {
             let k = key(weights);
             if projections.contains_key(&k) { continue; }
-            let p = Projection::load_geometry_bits(engine.programs, k.0, k.1, k.2, k.4, k.3,
+            let mut p = Projection::load_geometry_bits(engine.programs, k.0, k.1, k.2, k.4, k.3,
                 engine.prefill_rows.max(engine.decode_rows), TrellisDType::Bf16)?;
             ProjectionLayout::new(&p.program, engine.prefill_rows.max(engine.decode_rows))?;
+            // FITQ_PREFILL=int8: every FITQ body projection binds its fused A8 prefill program.
+            if engine.fitq_prefill.dense() && weights.codebook == cuteafd_loader::formats::exl3_storage::Exl3Codebook::Fitq {
+                p.program.bind_a8(engine.programs)
+                    .with_context(|| format!("FITQ_PREFILL=int8 for {k:?}; FITQ_PREFILL=exact keeps A16 prefill"))?;
+            }
             projections.insert(k, p);
         }
         let allocate = |index: usize| -> Result<Option<Rc<Scratch<'a>>>> {
@@ -80,9 +85,13 @@ impl<'a> Rank<'a> {
             let expected = if index == 0 { admission.decode.as_ref() } else { admission.prefill.as_ref() };
             let mut actual: Option<cuteafd_loader::formats::trellis_core::ProjectionScratchLayout> = None;
             for weights in layers.iter().flat_map(|l| l.core.values()) {
-                let fused = projections[&key(weights)].program.has_fused();
-                let next = cuteafd_loader::formats::trellis_core::ProjectionScratchLayout::new_with_fused(
-                    weights.shape[1], weights.shape[0], rows, fused)?;
+                let program = &projections[&key(weights)].program;
+                let mut next = cuteafd_loader::formats::trellis_core::ProjectionScratchLayout::new_with_fused(
+                    weights.shape[1], weights.shape[0], rows, program.has_fused())?;
+                // The prefill slot carries the bound A8 programs' capacity scratch; decode never does.
+                if let Some(bytes) = program.a8_scratch_bytes().filter(|_| index == 1) {
+                    next = next.with_a8(bytes)?;
+                }
                 if let Some(actual) = &mut actual { actual.merge(&next)?; } else { actual = Some(next); }
             }
             ensure!(actual.as_ref() == expected, "Flash loaded/admitted projection scratch mismatch");
@@ -330,13 +339,18 @@ impl<'a> GlmfEngine<'a> {
             ensure!(projection.program.has_fused_live(),
                 "bucketed decode capture requires a fused *_live trellis program for {name}");
         }
+        // FITQ A8 prefill: chosen by phase (the prefill program capacity), never by row count;
+        // decode, verify and live graphs keep the exact route.
+        let a8 = !is_decode(cap) && live_ptr.is_null() && projection.has_a8();
         self.on(rank, || {
             if weights.side == cuteafd_loader::formats::dense_trellis::TrellisSide::Input {
                 ensure!(plane < 2 && weights.shape[0] == self.cfg.hidden, "Flash K6 retained projection extent");
                 let bytes = retained_bytes(rows, self.cfg.hidden)?;
                 ensure!(bytes <= slot.retained[plane].buffer.bytes, "Flash K6 retained rows exceed slot");
                 if live_ptr.is_null() {
-                    let result = projection.core(rows, input, weights, slot.scratch.projection.as_ref().context("Flash trellis scratch absent")?, self.stream_of(rank))?;
+                    let scratch = slot.scratch.projection.as_ref().context("Flash trellis scratch absent")?;
+                    let result = if a8 { projection.core_a8(rows, input, weights, scratch, self.stream_of(rank))? }
+                        else { projection.core(rows, input, weights, scratch, self.stream_of(rank))? };
                     retain_partial(&self.core_rank(rank)?.narrow, result, slot.retained[plane].buffer,
                         rows * self.cfg.hidden, self.stream_of(rank))
                 } else {
@@ -346,7 +360,9 @@ impl<'a> GlmfEngine<'a> {
                         rows, self.cfg.hidden, live_ptr, self.stream_of(rank)) }
                 }
             } else if live_ptr.is_null() {
-                projection.local(rows, input, weights, slot.scratch.projection.as_ref().context("Flash trellis scratch absent")?, output, self.stream_of(rank))
+                let scratch = slot.scratch.projection.as_ref().context("Flash trellis scratch absent")?;
+                if a8 { projection.local_a8(rows, input, weights, scratch, output, self.stream_of(rank)) }
+                else { projection.local(rows, input, weights, scratch, output, self.stream_of(rank)) }
             } else {
                 projection.local_live(rows, input, weights, slot.scratch.projection.as_ref().context("Flash trellis scratch absent")?, output, live_ptr, self.stream_of(rank))
             }
@@ -603,6 +619,27 @@ mod tests {
         let ffn = source.split("fn core_ffn(").nth(1).unwrap().split("fn core_kda(").next().unwrap();
         assert!(ffn.contains("if rank == 0 { self.core_reduce") && ffn.contains("cuda_zero_bytes_async"));
         assert!(ffn.find("self.core_publish(").unwrap() < ffn.find("self.exchange_wait(").unwrap());
+    }
+
+    #[test]
+    fn fitq_a8_is_prefill_phase_only_and_bound_by_policy() {
+        let source = include_str!("core.rs");
+        let linear = source.split("fn core_linear(").nth(1).unwrap().split("fn core_stage(").next().unwrap();
+        // Phase (the prefill program capacity) picks A8, never the row count; decode, verify
+        // and bucketed live graphs always take the exact route.
+        assert!(linear.contains("let a8 = !is_decode(cap) && live_ptr.is_null() && projection.has_a8();"));
+        assert!(!linear.split("let a8 =").nth(1).unwrap().lines().next().unwrap().contains("rows"));
+        for call in ["projection.core_a8(", "projection.local_a8("] {
+            assert_eq!(linear.matches(call).count(), 1, "{call}");
+            let before = linear.split(call).next().unwrap();
+            assert!(before.trim_end().ends_with("if a8 {"), "{call} must be guarded by the phase decision");
+        }
+        assert!(!linear.contains("core_live_a8") && !linear.contains("local_live_a8"));
+        // Only FITQ_PREFILL=int8 binds the A8 programs, and only for FITQ weights; the prefill
+        // slot (index 1) alone charges their scratch.
+        let new = source.split("fn new(engine: &GlmfEngine<'a>").nth(1).unwrap().split("fn slot(").next().unwrap();
+        assert!(new.contains("if engine.fitq_prefill.dense() && weights.codebook == cuteafd_loader::formats::exl3_storage::Exl3Codebook::Fitq {"));
+        assert!(new.contains("program.a8_scratch_bytes().filter(|_| index == 1)"));
     }
 
     #[test]

@@ -1388,6 +1388,7 @@ Keys here that are optional and off by default are also listed under
 | --- | --- | --- | --- |
 | `EXLR8_MANIFEST` | published `bit325` | manifest name (`up1`, `bit325`, `k1p5`, …) | Native EXLR8 experts (GLM v2 and Kimi K3.1 native EXLR8 v4); needs 1–2 RTX and 0–8 Sparks (1–8 on GLM 5.3 / ML4 and Kimi K3.1). |
 | `EXLR8_PREFILL_ACTIVATIONS` | `a16` | `a16`, `a8` | Native EXLR8 trellis prefill activations; decode stays A16. |
+| `FITQ_PREFILL` | `int8` | `int8`, `exact` | GLM Flash MC-FITQ checkpoints: dense core prefill (attention, dense and shared FFN; never the LM head) quantizes activations per (row, K128) to INT8 on INT8 IMMA tensor cores, with FITQ weights decoded with no weight error (#491). `exact` keeps A16 prefill. Decode and verify always run exact A16; routed experts stay exact. MCG/MUL1 and other cores ignore it. Charges one prefill-only A8 scratch per rank (76 MiB at 1 RTX, 43 MiB per rank at TP2). A package without the A8 programs refuses `int8` and names `FITQ_PREFILL=exact`. Fidelity and speed vs exact: unmeasured end to end (per projection on #447 kernels: rel_l2 0.0067, KL 3e-5; 0.63-0.70x the exact time). |
 | `V41_FP8_HEAD` | `auto` (engine `packed`) | `auto`, `off`, `draft`, `all`, `packed` | V4.1: unset/`auto` selects the exact packed BF16 target head and coarse dSpark plane on single/dual RTX, including push loading. `all` uses E4M3 for both; `off` keeps BF16; `draft` keeps BF16 plus E4M3 and requires mounted loading. Packed adds 300.214 MiB total over `all` (150.107 MiB/GPU on dual RTX); ordinary admission decides fit. |
 | `FP8_SCALES` | `amax` | `amax`, `pow2`, `best` | Scale rule for FP8 copies made at load. |
 | `L2_PREFETCH` | `off` | `off`, `auto`, MiB | Pull the next layer's weights into L2 during one-lane decode. |
@@ -1948,6 +1949,7 @@ original core is already FP8, not an MC publication.
 | **Precision** |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |
 | `EXLR8_MANIFEST` | ✗ | ✗ | ✓ | ✓ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `EXLR8_PREFILL_ACTIVATIONS` | ✗ | ✗ | ✓ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| `FITQ_PREFILL` | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `V41_FP8_HEAD` | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `FP8_SCALES` | ✗ | ✗ | ✓ | ✓ | ✓ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `L2_PREFETCH` | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ | ✓ | ✗ | ✗ | ✗ | ✗ |

@@ -147,6 +147,13 @@ def supports_fused_fitq(source: Path = SOURCE) -> bool:
     return fused.is_file() and "FITQ_PLAIN8" in fused.read_text(encoding="utf-8")
 
 
+def supports_fitq_a8(source: Path = SOURCE) -> bool:
+    """True when the verified SparkInfer tree compiles the fused H128 + FITQ A8 (INT8 IMMA)
+    prefill program."""
+    abi = source / "b12x" / "integration" / "cuteafd" / "trellis_linear.py"
+    return abi.is_file() and "def compile_trellis_linear_h128_a8_aot(" in abi.read_text(encoding="utf-8")
+
+
 def supports_routed_fitq(source: Path = SOURCE) -> bool:
     """True when the verified SparkInfer tree exports routed-expert MC-FITQ kernels."""
     mixed = source / "b12x" / "moe" / "_shared" / "kernels" / "w4a16" / "mixed_trellis.py"

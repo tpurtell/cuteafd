@@ -12,6 +12,7 @@ pub mod families;
 pub mod family;
 pub mod files;
 pub mod format;
+pub mod fitq_prefill;
 pub mod fp8_prefill;
 pub mod inputs;
 pub mod launch;

@@ -82,7 +82,8 @@ impl CoreCharges {
     #[allow(clippy::too_many_arguments)]
     pub fn from_package(cfg: &GlmNextConfig, core: &CoreInventory, layers: usize, ranks: usize,
         owners: Option<&[u8]>, unit: usize, slots: usize, decode_rows: usize,
-        draft_rows: Option<usize>, output_shard: bool, manifest: &serde_json::Value) -> Result<Self> {
+        draft_rows: Option<usize>, output_shard: bool, fitq_prefill: crate::plan::fitq_prefill::Policy,
+        manifest: &serde_json::Value) -> Result<Self> {
         ensure!(layers > 0 && layers <= cfg.layers && matches!(ranks, 1 | 2)
             && (1..=4096).contains(&unit) && (1..=4).contains(&slots)
             && (1..=128).contains(&decode_rows)
@@ -123,6 +124,7 @@ impl CoreCharges {
                 manifest, k, n, unit.max(decode_rows))?);
         }
         let mut fused_keys = BTreeSet::new();
+        let mut a8_bytes = BTreeMap::new();
         for weight in bodies.iter().flatten().chain(head.iter()) {
             let book = weight.codebook.native_name(weight.bits);
             let side = if weight.side == TrellisSide::Input { 2 } else { 1 };
@@ -136,6 +138,16 @@ impl CoreCharges {
                 fused_keys.insert((weight.shape[1], weight.shape[0], side, weight.bits, book, is_head));
             }
             programs.extend(resolved);
+            // FITQ A8 prefill: a separate typed bundle, never part of the exact chain's names.
+            if fitq_prefill.dense() && !is_head && weight.codebook == crate::formats::exl3_storage::Exl3Codebook::Fitq {
+                let bundle = cuteafd_ffi::dense_trellis::validate_package_a8(manifest, weight.shape[1], weight.shape[0],
+                    side, weight.bits, book, unit.max(decode_rows))?
+                    .with_context(|| format!("FITQ_PREFILL=int8: the package has no FITQ A8 prefill program for {} \
+                        ({book} K{} N{} side {side}); use placement inputs exported with the A8 ABI or set FITQ_PREFILL=exact",
+                        weight.stem, weight.shape[1], weight.shape[0]))?;
+                a8_bytes.insert((weight.shape[1], weight.shape[0], side, weight.bits, book), bundle.scratch);
+                programs.insert(bundle.program);
+            }
         }
         let entries = manifest["programs"].as_array().context("Flash K6 manifest programs")?;
         let lookup = |name: &str| -> Result<usize> {
@@ -167,10 +179,15 @@ impl CoreCharges {
             w.shape[1], w.shape[0], if w.side == TrellisSide::Input { 2 } else { 1 },
             w.bits, w.codebook.native_name(w.bits), w.stem == "lm_head",
         ));
-        let projection = |body: &[CoreWeightLayout], rows| -> Result<Option<ProjectionScratchLayout>> {
+        let projection = |body: &[CoreWeightLayout], rows, prefill: bool| -> Result<Option<ProjectionScratchLayout>> {
             let mut result: Option<ProjectionScratchLayout> = None;
             for w in body {
-                let layout = ProjectionScratchLayout::new_with_fused(w.shape[1], w.shape[0], rows, has_fused(w))?;
+                let mut layout = ProjectionScratchLayout::new_with_fused(w.shape[1], w.shape[0], rows, has_fused(w))?;
+                // The A8 scratch serves prefill only; decode slots never charge it.
+                if let Some(&bytes) = a8_bytes.get(&(w.shape[1], w.shape[0],
+                    if w.side == TrellisSide::Input { 2 } else { 1 }, w.bits, w.codebook.native_name(w.bits))).filter(|_| prefill) {
+                    layout = layout.with_a8(bytes)?;
+                }
                 if let Some(result) = &mut result { result.merge(&layout)?; } else { result = Some(layout); }
             }
             Ok(result)
@@ -194,7 +211,7 @@ impl CoreCharges {
             let stages = if !active { None } else { Some([
                 CoreStageLayout::new(cfg, decode_rows, ranks, owned, scratch(rank, true)?)?,
                 CoreStageLayout::new(cfg, unit, ranks, owned, scratch(rank, false)?)?]) };
-            let (decode, prefill) = (projection(&body, decode_rows)?, projection(&body, unit)?);
+            let (decode, prefill) = (projection(&body, decode_rows, false)?, projection(&body, unit, true)?);
             let target_head = if rank == 0 { head_scratch(decode_rows)? } else { None };
             let draft_head = if rank == 0 { draft_rows.map(head_scratch).transpose()?.flatten() } else { None };
             let mut allocations = Vec::new();
@@ -281,6 +298,37 @@ mod tests {
         assert!(wide.iter().any(|n| n.ends_with("_m128")));
         let full = CoreStageLayout::new(&cfg, 64, 2, true, 256)?;
         assert!(full.extents["values"] >= 64 * cfg.heads * cfg.v_head_dim * 2);
+        Ok(())
+    }
+
+    /// The published package (or `CUTEAFD_DEPLOYMENT_TEST_PROGRAMS`) carries one fused A8
+    /// prefill program for every GLM Flash FITQ dense core geometry except the LM head, at
+    /// both TP sides, whose record matches the SparkInfer ABI and scratch formula (#491).
+    #[test]
+    fn published_fitq_core_geometries_carry_their_a8_prefill_program() -> Result<()> {
+        let path = cuteafd_core::paths::placement_inputs_manifest().context("published placement inputs path")?;
+        let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        let policies = manifest["families"]["dense_trellis_k6"]["row_policies"].as_array()
+            .context("dense_trellis_k6 row policies")?;
+        let mut checked = std::collections::BTreeSet::new();
+        for policy in policies.iter().filter(|p| p["codebook"].as_str().is_some_and(|b| b.starts_with("fitq"))) {
+            let get = |key: &str| policy[key].as_u64().map(|v| v as usize).context("row policy integer");
+            let (k, n, side, bits) = (get("input_features")?, get("output_features")?, get("sharded_side")?,
+                policy.get("bits").map_or(Ok(6), |_| get("bits"))?);
+            let book = policy["codebook"].as_str().unwrap();
+            let shape = policy["shape"].as_str().context("row policy shape")?;
+            let bundle = cuteafd_ffi::dense_trellis::validate_package_a8(&manifest, k, n, side, bits, book, 4096)?;
+            if shape.ends_with("_lm_head") {
+                anyhow::ensure!(bundle.is_none(), "{shape}: the LM head never runs A8 prefill");
+                continue;
+            }
+            let bundle = bundle.with_context(|| format!("{shape} {book}: no A8 prefill program"))?;
+            anyhow::ensure!(bundle.capacity_rows == 4096
+                && bundle.scratch == cuteafd_ffi::dense_trellis::fitq_a8_scratch_bytes(4096, k)?, "{shape} {book}");
+            checked.insert((side, bits));
+        }
+        anyhow::ensure!([(1, 6), (2, 6), (1, 8), (2, 8)].iter().all(|key| checked.contains(key)),
+            "FITQ A8 coverage by (side, bits): {checked:?}");
         Ok(())
     }
 

@@ -1744,6 +1744,9 @@ pub(crate) struct GlmfEngine<'a> {
     ops: Option<RefCell<OpTimes>>,
     /// Prefill projections that run block-FP8 GEMMs (the layers need FP8 copies).
     pub fp8_prefill: Fp8Prefill,
+    /// FITQ dense core prefill precision (`FITQ_PREFILL`, #491); set from the launch
+    /// arguments before [`Self::bind_core`]. Decode and verify always run exact.
+    pub fitq_prefill: cuteafd_loader::plan::fitq_prefill::Policy,
     pub kda_fp32_partials: bool,
     pub kda_output_shard: bool,
     pub kda_prefill_expanded: bool,
@@ -2009,7 +2012,8 @@ impl<'a> GlmfEngine<'a> {
             selection_dump: None,
             spark_bf16: false,
             ops: std::env::var("CUTEAFD_GLMF_PROFILE_OPS").is_ok_and(|v| v == "1").then(RefCell::default),
-            fp8_prefill: Fp8Prefill::default(), kda_fp32_partials: false,
+            fp8_prefill: Fp8Prefill::default(), fitq_prefill: cuteafd_loader::plan::fitq_prefill::Policy::Exact,
+            kda_fp32_partials: false,
             kda_output_shard: false, mark_slots: 0,
             kda_prefill_expanded: false, kda_state, l2: None, target_head: TargetHeadRoute::Tensor, embedding,
             selector: RefCell::new(None), admitted_host: None, bms: None })

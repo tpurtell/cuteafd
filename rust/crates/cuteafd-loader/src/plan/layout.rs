@@ -84,6 +84,8 @@ pub struct LayoutOptions {
     pub glmf_representation: crate::families::glm5_flash::resident::GlmfRepresentation,
     /// Recurrent state precision, including active slots, prefix marks and program scratch.
     pub glmf_kda_state: crate::serving_capacity::GlmfKdaState,
+    /// FITQ dense prefill precision (`FITQ_PREFILL`): `int8` charges the A8 prefill scratch.
+    pub fitq_prefill: crate::plan::fitq_prefill::Policy,
     /// Expanded KDA head-split prefill; the launcher enables it.
     pub glmf_prefill_expanded: bool,
     /// GLM Flash index storage; a head split keeps the token keys, as serving does.
@@ -367,6 +369,7 @@ impl Default for LayoutOptions {
             decode_rows: super::decode_rows::DEFAULT_DECODE_ROWS,
             glmf_representation: Default::default(),
             glmf_kda_state: Default::default(),
+            fitq_prefill: Default::default(),
             glmf_prefill_expanded: true,
             glmf_index: crate::serving_capacity::GlmfIndexCache::Keys,
             glmf_pool_marks: false,
