@@ -23,6 +23,8 @@ SWA_RING_STEP = 64
 DECODE_MAX_SPLITS = 32
 DECODE_SPLIT_CHUNK = 1024
 DECODE_SPLIT_KV_FORMATS = ("bf16", "i8")
+# Opt-in BMS page values of the full layers (`GQA_KV_CACHE=i4m`, `i8:i4m`).
+BMS_KV_FORMATS = ("i4m", "i8:i4m")
 
 
 def _decode_split_params(route: str, kv_cache: str = "bf16") -> dict[str, int]:
@@ -119,6 +121,35 @@ def k3_kv_programs(heads, max_rows):
                             max_rows=max_rows, ring_rows=ring_rows, kv_cache=kv, **split_params)))
     out.append(("swa_commit_kv_i8", "swa_commit_kv_i8", {"max_rows": max_rows, "kv_cache": "i8"},
                 partial(a.compile_swa_commit_aot, heads=heads, max_rows=max_rows, ring_rows=ring_rows, kv_cache="i8")))
+    return out + bms_kv_programs(heads, max_rows)
+
+
+def bms_kv_programs(heads, max_rows):
+    """Opt-in BMS full-layer pages (RFC #402): per value, the writer and both readers under the
+    value's suffix, then the staging seal and the launch-row seal. Sliding rings never take BMS,
+    and the RHT-128 values do not apply to 64-dim heads. Single-split decode, like every
+    unqualified integer format. A pin without the Muse BMS kernels exports none of them; on a pin
+    that has them a partial set is an export error, not a silent fallback."""
+    from b12x.integration.cuteafd import muse as m, _muse_attention as a
+    if not hasattr(m, "muse_bms_seal_programs"):
+        return []
+    prefix = "muse" if heads == 128 else "muse2"
+    ring_rows = ((WINDOW + SWA_RING_STEP + 64 - 1) // 64) * 64
+    seals = m.muse_bms_seal_programs(heads=heads)
+    out = []
+    for kv in BMS_KV_FORMATS:
+        suffix = "_kv_" + kv.replace(":", "_")
+        name = "qk_norm_nope_full" + suffix
+        out.append((name, name, {"max_rows": max_rows, "kv_cache": kv},
+                    partial(m.compile_qk_norm_rope_aot, heads=heads, kind="full", kv_cache=kv)))
+        for route in ("prefill", "decode"):
+            name = f"attention_full_{route}{suffix}"
+            out.append((name, name, {"max_rows": max_rows, "kv_cache": kv},
+                        partial(a.compile_attention_aot, heads=heads, kind="full", route=route,
+                                max_rows=max_rows, ring_rows=ring_rows, kv_cache=kv)))
+        for stem in ("bms_seal", "bms_seal_from"):
+            name = stem + suffix
+            out.append((name, name, {"kv_cache": kv}, seals[f"{prefix}_{name}"]))
     return out
 
 

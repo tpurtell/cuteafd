@@ -399,6 +399,60 @@ mod tests {
         Ok(())
     }
 
+    /// N = 1 vs N (RFC #402 G10): a packed launch of N whole-call members at 64, 65, 128 and
+    /// 8192 rows seals and stages every member exactly as that member alone: the same pages at
+    /// the same sites from the same source, its launch-row seals offset only by the rows packed
+    /// before it, and its rows' staging slots unchanged.
+    #[test]
+    fn packed_members_seal_and_stage_each_as_alone_at_64_65_128_and_8192() -> anyhow::Result<()> {
+        use crate::shared::bms_seal::{packable, BmsSeal, RecordingSealer, SealSite, FROM_STAGING};
+        use super::super::{device::sealed_attention, step::{StepMetadata, StepSequence}};
+        type Launches = Vec<(SealSite, Vec<BmsSeal>)>;
+        let record = |members: &[StepSequence<'_>], ends: &[usize]| -> anyhow::Result<(Launches, Vec<i32>)> {
+            let sealer = RecordingSealer::default();
+            let seals = super::unit_seals(members, ends)?;
+            sealed_attention(Some((&seals, &sealer, 2)), || Ok(()))?;
+            let staged = StepMetadata::build(members, 2112, 8, 4 * 8192, true)?
+                .with_bms_staging(members, Some(ends))?.staging_slots.unwrap();
+            Ok((sealer.launches.into_inner(), staged))
+        };
+        let pages: Vec<Vec<u32>> = (0..3u32).map(|member| (0..130).map(|page| 1000 * (member + 1) + page).collect()).collect();
+        for rows in [64usize, 65, 128, 8192] {
+            for n in [1usize, 2, 3] {
+                let members = (0..n).map(|m| StepSequence { slot: m + 1, start: 0, rows, pages: &pages[m] }).collect::<Vec<_>>();
+                assert!(packable(&members.iter().map(|member| (member.start, member.rows)).collect::<Vec<_>>()));
+                let (packed, packed_staging) = record(&members, &vec![rows; n])?;
+                let (mut before, mut after, mut staging) = (Vec::new(), Vec::new(), Vec::new());
+                for (index, member) in members.iter().enumerate() {
+                    let (alone, alone_staging) = record(std::slice::from_ref(member), &[rows])?;
+                    let first = i32::try_from(index * rows)?;
+                    for (site, list) in alone {
+                        let list = list.into_iter().map(|seal| BmsSeal {
+                            start: if seal.start == FROM_STAGING { FROM_STAGING } else { seal.start + first }, ..seal });
+                        match site {
+                            SealSite::PrefillBefore { layer: 2 } => before.extend(list),
+                            SealSite::PrefillAfter { layer: 2 } => after.extend(list),
+                            other => anyhow::bail!("unexpected seal site {other:?}"),
+                        }
+                    }
+                    staging.extend(alone_staging);
+                }
+                let expected = [(SealSite::PrefillBefore { layer: 2 }, before), (SealSite::PrefillAfter { layer: 2 }, after)]
+                    .into_iter().filter(|(_, list)| !list.is_empty()).collect::<Vec<_>>();
+                assert_eq!(packed, expected, "{n} members of {rows} rows");
+                assert_eq!(packed_staging, staging, "{n} members of {rows} rows");
+                // Every member seals each of its completed pages exactly once.
+                for (index, member) in members.iter().enumerate() {
+                    let mut sealed = packed.iter().flat_map(|(_, list)| list).filter(|seal| seal.slot == index as i32 + 1)
+                        .map(|seal| (seal.unit - 1000 * (index as u32 + 1)) as usize).collect::<Vec<_>>();
+                    sealed.sort_unstable();
+                    assert_eq!(sealed, (0..member.rows / 64).collect::<Vec<_>>(), "member {index} of {n}, {rows} rows");
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn scored_suffix_tiles_units_and_head_microbatches() -> anyhow::Result<()> {
         use cuteafd_loader::families::muse_spark::lane::HEAD_ROWS;
