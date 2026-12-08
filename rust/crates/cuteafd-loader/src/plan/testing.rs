@@ -2118,12 +2118,18 @@ pub fn write_mc_snapshot_with_mtp(dir: &Path, config: &Value, tensors: &[Tensor]
     target: &std::collections::BTreeMap<String, Vec<usize>>,
     mtp: &std::collections::BTreeMap<String, Vec<usize>>) {
     use sha2::{Digest, Sha256};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     let shapes = target.iter().chain(mtp).map(|(name, shape)| (name.clone(), shape.clone())).collect::<BTreeMap<_, _>>();
     fs::create_dir_all(dir).unwrap();
-    let core_stems = shapes.keys().map(|n| n.strip_suffix(".weight").unwrap_or(n)).collect::<Vec<_>>();
-    let shared = tensors.iter().filter(|(name, ..)| !core_stems.iter().any(|stem|
-        name.strip_prefix(stem).is_some_and(|tail| tail.is_empty() || tail.starts_with('.')))).cloned().collect::<Vec<_>>();
+    let core_stems = shapes.keys().map(|n| n.strip_suffix(".weight").unwrap_or(n)).collect::<BTreeSet<_>>();
+    let mtp_stems = mtp.keys().map(|n| n.strip_suffix(".weight").unwrap_or(n)).collect::<BTreeSet<_>>();
+    // A member is an exact dotted prefix, not an arbitrary string prefix.
+    // This preserves the shared/private inventory without a tensor x core cross-product.
+    let has_member_prefix = |stems: &BTreeSet<&str>, name: &str|
+        name.match_indices('.').any(|(i, _)| stems.contains(&name[..i]));
+    let shared = tensors.iter().filter(|(name, ..)|
+        !core_stems.contains(name.as_str()) && !has_member_prefix(&core_stems, name))
+        .cloned().collect::<Vec<_>>();
     let shard = "shared-and-core.safetensors";
     let mut h = Sha256::new();
     let shared_map: BTreeMap<_, _> = shared.iter().map(|(name, ..)| (name.clone(), shard)).collect();
@@ -2156,8 +2162,7 @@ pub fn write_mc_snapshot_with_mtp(dir: &Path, config: &Value, tensors: &[Tensor]
         }
         let core_shard = format!("core{suffix}.safetensors");
         let core_set = core.iter().collect::<std::collections::BTreeSet<_>>();
-        let compact_mtp = |name: &str| bits != 16 && mtp.keys().any(|weight|
-            name.starts_with(&format!("{}.", weight.strip_suffix(".weight").unwrap_or(weight))));
+        let compact_mtp = |name: &str| bits != 16 && has_member_prefix(&mtp_stems, name);
         write_safetensors(&dir.join(&core_shard), &active.iter().filter(|t|
             core_set.contains(&t.0) && !compact_mtp(&t.0)).cloned().collect::<Vec<_>>());
         if bits != 16 && !mtp.is_empty() {

@@ -704,31 +704,35 @@ fn hy4_decode_graphs_on_matches_default_and_off_matches_zero_reserve_plan() {
         let (dir, manifest) = concurrency_matrix_snapshot();
         let selected = crate::plan::checkpoint::CheckpointView::select(dir.path(), crate::plan::checkpoint::CoreView::Original).unwrap();
         let input = PlanInput::open_view(&selected).unwrap();
-        let mut host = crate::plan::testing::SimulatedHost::raptor();
-        host.gpu_count = 1;
-        let mut layout = host.layout();
-        layout.workspace_manifest = Some(manifest);
-        layout.decode_graphs = mode != "off";
-        let mut opts = PlanOptions::default();
-        opts.placement = crate::plan::ExpertPlacement::from_spark_ranks(4);
-        opts.vision = crate::plan::MediaMode::Off;
-        opts.layout = Some(layout);
-        let report = input.plan(&opts).unwrap();
-        assert!(report.placement_supported, "{:?}", report.hints);
-        let memory = report.memory_layout.unwrap();
-        let reserve: u64 = memory.devices.iter()
-            .filter(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Rtx)
-            .flat_map(|d| d.items.iter().filter(|i| i.group.starts_with("graph reserve")).map(|i| i.bytes))
-            .sum();
-        if mode == "on" {
-            let glayout = crate::families::hy4::graph_reserve::Layout::resolve(1, 4, AttentionPlacement::Heads);
-            let expected = crate::families::hy4::graph_reserve::reserve_policy(glayout, 1, 0, true).unwrap().bytes;
-            assert_eq!(reserve, expected);
-            assert!(reserve > 0);
-        } else {
-            assert_eq!(reserve, 0);
+        // The unoverridden on/off arms share one checkpoint inventory;
+        // a separate process still isolates the explicit environment override.
+        for mode in if mode == "on_off" { vec!["on", "off"] } else { vec![mode.as_str()] } {
+            let mut host = crate::plan::testing::SimulatedHost::raptor();
+            host.gpu_count = 1;
+            let mut layout = host.layout();
+            layout.workspace_manifest = Some(manifest.clone());
+            layout.decode_graphs = mode != "off";
+            let mut opts = PlanOptions::default();
+            opts.placement = crate::plan::ExpertPlacement::from_spark_ranks(4);
+            opts.vision = crate::plan::MediaMode::Off;
+            opts.layout = Some(layout);
+            let report = input.plan(&opts).unwrap();
+            assert!(report.placement_supported, "{:?}", report.hints);
+            let memory = report.memory_layout.unwrap();
+            let reserve: u64 = memory.devices.iter()
+                .filter(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Rtx)
+                .flat_map(|d| d.items.iter().filter(|i| i.group.starts_with("graph reserve")).map(|i| i.bytes))
+                .sum();
+            if mode == "on" {
+                let glayout = crate::families::hy4::graph_reserve::Layout::resolve(1, 4, AttentionPlacement::Heads);
+                let expected = crate::families::hy4::graph_reserve::reserve_policy(glayout, 1, 0, true).unwrap().bytes;
+                assert_eq!(reserve, expected);
+                assert!(reserve > 0);
+            } else {
+                assert_eq!(reserve, 0);
+            }
+            println!("LAYOUT_{mode}={}", serde_json::to_string(&memory).unwrap());
         }
-        println!("LAYOUT={}", serde_json::to_string(&memory).unwrap());
         return;
     }
     let run = |mode: &str, reserve_env: Option<&str>| {
@@ -742,13 +746,16 @@ fn hy4_decode_graphs_on_matches_default_and_off_matches_zero_reserve_plan() {
         if let Some(value) = reserve_env { cmd.env("CUTEAFD_GPU_GRAPH_RESERVE", value); }
         let out = cmd.output().unwrap();
         assert!(out.status.success(), "{mode} failed: {}", String::from_utf8_lossy(&out.stderr));
-        String::from_utf8(out.stdout).unwrap().lines()
-            .find_map(|line| line.strip_prefix("LAYOUT=").map(str::to_owned))
-            .expect("child layout output")
+        let output = String::from_utf8(out.stdout).unwrap();
+        let layouts = output.lines().filter_map(|line| line.strip_prefix("LAYOUT_")
+            .and_then(|line| line.split_once('='))).map(|(mode, layout)| (mode.to_owned(), layout.to_owned()))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        layouts
     };
-    let on_layout = run("on", None);
-    let off_layout = run("off", None);
-    let zero_reserve_layout = run("zero_reserve", Some("0"));
+    let mut unoverridden = run("on_off", None);
+    let on_layout = unoverridden.remove("on").expect("child on layout");
+    let off_layout = unoverridden.remove("off").expect("child off layout");
+    let zero_reserve_layout = run("zero_reserve", Some("0")).remove("zero_reserve").expect("child zero-reserve layout");
     assert_ne!(on_layout, off_layout);
     assert_eq!(off_layout, zero_reserve_layout, "Hy4 decode_graphs=off must match GPU_GRAPH_RESERVE=0 plan");
 }
@@ -988,37 +995,37 @@ fn hy4_target_and_dfly2_draft_resolve_matching_integer_kv_format() -> anyhow::Re
     let catalog = crate::read_expert_catalog_view(&selected)?;
     let model = Model::open(&checkpoint)?;
 
-    for &fmt in MlaKvLayout::ALL {
-        for (gpus, attention, tp2_dflash) in [
-            (1usize, AttentionPlacement::Heads, false),
-            (2, AttentionPlacement::Context, true),
-        ] {
-            let inputs = admission::gather(&FactsRequest {
-                checkpoint: &checkpoint, catalog: &catalog, cfg: &model.cfg, model_core: &model.core,
-                kv_format: fmt, dfly2: true, tp2_dflash, manifest_path: Some(&manifest),
-                coordinator: Coordinator::Planned { rtx_bytes: vec![96 << 30; gpus] },
-                attention, spark_ranks: 4, spark_bytes: vec![120 << 30; 4],
-                prefill: PrefillShape { rows: 2048, waves: 3 }, decode_rows: hy4_place::DECODE_ROWS,
-                context_tokens: 0, pool_tokens: None, target_pool_tokens: None, sequences: 16,
-                host: (512 << 30, 400 << 30), host_cache_bytes: None, prefix_entries: 64, prefix_mark_budget: 2 << 30, prefix_slots: None,
-                replies: cuteafd_core::spark_reply::SparkReplyFormats::default(), decode_graphs: true,
-                expert_usage: false, resident_weight_limit: None, vision: crate::plan::MediaMode::Off,
-                vision_replicas: 1, media_cache_bytes: None,
-            })?;
-            let draft = inputs.draft.as_ref().expect("DFly2 admission present");
-            assert_eq!(inputs.kv_format, fmt);
-            assert_eq!(draft.kv_format, fmt, "DFly2 draft KV format must match target ({gpus} GPU)");
-            assert_eq!(draft.tp, gpus);
-            // Verify DFly2 workspace KV staging actually scales with fmt.record_bytes().
-            let rank0 = draft.rank(0).unwrap();
-            let kv_view = rank0.workspace.views().get("kv").expect("kv view");
-            let expected_kv_rows = 16 * (2048 + 7);
-            assert_eq!(
-                kv_view.bytes(),
-                expected_kv_rows * fmt.record_bytes(),
-                "DFly2 kv bytes must equal slots*(topk+block)*record_bytes for {fmt} ({gpus} GPU)"
-            );
-        }
+    // All record widths and both draft layouts remain represented without
+    // multiplying the same allocation formula across the two axes.
+    for (case, &fmt) in MlaKvLayout::ALL.iter().enumerate() {
+        let (gpus, attention, tp2_dflash) = if case % 2 == 0 {
+            (1, AttentionPlacement::Heads, false)
+        } else { (2, AttentionPlacement::Context, true) };
+        let inputs = admission::gather(&FactsRequest {
+            checkpoint: &checkpoint, catalog: &catalog, cfg: &model.cfg, model_core: &model.core,
+            kv_format: fmt, dfly2: true, tp2_dflash, manifest_path: Some(&manifest),
+            coordinator: Coordinator::Planned { rtx_bytes: vec![96 << 30; gpus] },
+            attention, spark_ranks: 4, spark_bytes: vec![120 << 30; 4],
+            prefill: PrefillShape { rows: 2048, waves: 3 }, decode_rows: hy4_place::DECODE_ROWS,
+            context_tokens: 0, pool_tokens: None, target_pool_tokens: None, sequences: 16,
+            host: (512 << 30, 400 << 30), host_cache_bytes: None, prefix_entries: 64, prefix_mark_budget: 2 << 30, prefix_slots: None,
+            replies: cuteafd_core::spark_reply::SparkReplyFormats::default(), decode_graphs: true,
+            expert_usage: false, resident_weight_limit: None, vision: crate::plan::MediaMode::Off,
+            vision_replicas: 1, media_cache_bytes: None,
+        })?;
+        let draft = inputs.draft.as_ref().expect("DFly2 admission present");
+        assert_eq!(inputs.kv_format, fmt);
+        assert_eq!(draft.kv_format, fmt, "DFly2 draft KV format must match target ({gpus} GPU)");
+        assert_eq!(draft.tp, gpus);
+        // Verify DFly2 workspace KV staging actually scales with fmt.record_bytes().
+        let rank0 = draft.rank(0).unwrap();
+        let kv_view = rank0.workspace.views().get("kv").expect("kv view");
+        let expected_kv_rows = 16 * (2048 + 7);
+        assert_eq!(
+            kv_view.bytes(),
+            expected_kv_rows * fmt.record_bytes(),
+            "DFly2 kv bytes must equal slots*(topk+block)*record_bytes for {fmt} ({gpus} GPU)"
+        );
     }
     Ok(())
 }

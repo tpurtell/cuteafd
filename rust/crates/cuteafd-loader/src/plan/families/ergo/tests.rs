@@ -998,7 +998,6 @@ fn missing_exl3_capacity_manifest_allows_spark_only_and_refuses_onboarding() {
 
 #[test]
 fn ergo_native_spark_layouts_are_wip_launchable_via_deployment_and_spark_count_but_never_release_ready() {
-    use crate::families::ergo::NativeSparkFormat;
     use crate::plan::checkpoint::{CheckpointView, CoreView};
     use crate::plan::deployment::{DeploymentOptions, DeploymentSpec};
 
@@ -1009,7 +1008,6 @@ fn ergo_native_spark_layouts_are_wip_launchable_via_deployment_and_spark_count_b
     };
     let (mxfp4_dir, mxfp4_manifest) = mxfp4_snapshot();
     let mxfp4_input = testing::BudgetedPlanInput::open(mxfp4_dir.path()).unwrap();
-    let raw_input = PlanInput::open(mxfp4_dir.path()).unwrap();
     // The witnessed TP2 + 4 Sparks layout and the cards' 1 or 2 RTX + 6 Sparks.
     for (rtx, ranks) in [(2, 4)] {
         let mut opts = with_cluster(rtx, ranks, &mxfp4_manifest);
@@ -1027,21 +1025,21 @@ fn ergo_native_spark_layouts_are_wip_launchable_via_deployment_and_spark_count_b
         // Workers load Ergo programs from PROGRAMS.json, never package directories.
         assert!(spec.artifact_requirements.spark_packages.is_empty(), "{:?}", spec.artifact_requirements.spark_packages);
         let counted =
-            plan::plan_spark_count_with(&raw_input, &opts, ranks, None, |o| mxfp4_input.plan(o)).unwrap();
+            mxfp4_input.plan_spark_count(&opts, ranks, None).unwrap();
         assert!(counted.wip_launchable() && counted.spark_ranks == ranks, "{:?}", counted.hints);
     }
     // TP5 has no native MXFP4 recipe: an explicit count is refused naming the
     // counts that launch; all five available Sparks fall back to TP4.
     let mut five = with_cluster(2, 5, &mxfp4_manifest);
     five.layout.as_mut().unwrap().context_tokens = 262_144;
-    let explicit = plan::plan_spark_count_with(&raw_input, &five, 5, Some(5), |o| mxfp4_input.plan(o)).unwrap();
+    let explicit = mxfp4_input.plan_spark_count(&five, 5, Some(5)).unwrap();
     assert!(!explicit.wip_launchable());
     assert!(
         explicit.hints.iter().any(|h| h.what.contains("Spark count 5 refused") && h.what.contains("counts that work: [4]")),
         "{:?}",
         explicit.hints
     );
-    let fallback = plan::plan_spark_count_with(&raw_input, &five, 5, None, |o| mxfp4_input.plan(o)).unwrap();
+    let fallback = mxfp4_input.plan_spark_count(&five, 5, None).unwrap();
     assert!(fallback.wip_launchable() && fallback.spark_ranks == 4, "{:?}", fallback.hints);
 
     let (mc_dir, mc_manifest) = mc_snapshot();
@@ -1062,6 +1060,13 @@ fn ergo_native_spark_layouts_are_wip_launchable_via_deployment_and_spark_count_b
         assert!(spec.artifact_requirements.spark_packages.is_empty(), "{:?}", spec.artifact_requirements.spark_packages);
     }
 
+}
+
+#[test]
+fn ergo_mc_spark_ranges_keep_native_launchable_worlds() {
+    use crate::families::ergo::NativeSparkFormat;
+    use crate::plan::checkpoint::{CheckpointView, CoreView};
+    let (mc_dir, mc_manifest) = mc_snapshot();
     // Spark ranges: only native worlds launch, and each column has a launchable minimum.
     let k8 = CheckpointView::select(mc_dir.path(), CoreView::K8Compact).unwrap();
     let k8_raw = PlanInput::open_view(&k8).unwrap();

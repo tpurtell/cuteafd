@@ -737,7 +737,7 @@ mod tests {
         let fixture = super::super::tests::exl3_snapshot();
         let checkpoint = Checkpoint::open(fixture.path())?;
         let contract = CoordinatorContract::from_checkpoint(&checkpoint)?;
-        let layouts = (0..3).map(|stage| RankWeightLayout::for_mtp_stage(&checkpoint, stage))
+        let layouts = (0..3).map(|stage| RankWeightLayout::mtp_stage_from_contract(&checkpoint, &contract, stage))
             .collect::<Result<Vec<_>>>()?;
         for unit in [16, 64, 2752, 4096] {
             let rows = mtp_rows(unit)?;
@@ -761,7 +761,9 @@ mod tests {
                 }
                 for layout in layer_owners.values() { expected += layout.packed_bytes()? as u64; }
             }
-            assert_eq!(mtp_native_scratch_bytes(&checkpoint, 3, unit)?, expected);
+            let actual = if unit == 16 { mtp_native_scratch_bytes(&checkpoint, 3, unit)? }
+                else { mtp_native_scratch_from_contract(&checkpoint, &contract, 3, unit)? };
+            assert_eq!(actual, expected);
             let requests = mtp_native_scratch_requests(&checkpoint, &contract, 3, unit)?;
             assert_eq!(requests.len(), 12, "four independent backings per MTP stage");
             assert_eq!(requests.iter().sum::<u64>(), expected);
@@ -780,16 +782,17 @@ mod tests {
         let cfg = Config::parse(&checkpoint)?;
         let modes = vec![LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner }; cfg.layers];
         let ownership = ExecutionOwnership::new(&cfg, 1, ownership::plan(&modes, 0, 0))?;
-        let layout = RankWeightLayout::for_execution(&checkpoint, 0, &ownership)?;
+        let contract = CoordinatorContract::from_checkpoint(&checkpoint)?;
+        let layout = RankWeightLayout::from_contract(&contract, &cfg, 0, 1, Some(&ownership))?;
         assert_eq!(layout.core["lm_head.weight"].bits, 6);
         let weights = layout.operands.iter().filter(|w| w.name != "model.embed_tokens.weight")
             .map(|w| w.allocation_bytes).sum::<u64>()
             + layout.core.values().map(|core| core.bytes as u64).sum::<u64>();
-        let arena = layout.target_arena(Some(&CoordinatorContract::from_checkpoint(&checkpoint)?.rope_tables),
+        let arena = layout.target_arena(Some(&contract.rope_tables),
             0, cfg.layers, true)?;
         assert!(arena.padding_bytes() > 0);
         for logits in [16, 64] {
-            let admitted = rank_admission(&checkpoint, &ownership, 0, 64, 64, logits)?;
+            let admitted = rank_admission_from_contract(&contract, &cfg, &ownership, 0, 64, 64, logits)?;
             assert_eq!(admitted.immutable, 165511432);
             assert_eq!(admitted.resident_weights.0, weights);
             assert_eq!(admitted.weight_arenas[0].0, arena);

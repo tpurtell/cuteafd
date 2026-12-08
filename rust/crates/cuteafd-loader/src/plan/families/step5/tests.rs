@@ -19,11 +19,15 @@ fn report(dir: &std::path::Path, gpus: usize, gib: u64, ranks: usize, pool: Opti
 
 fn report_context(dir: &std::path::Path, gpus: usize, gib: u64, ranks: usize, pool: Option<u64>, context: u64) -> PlanReport {
     let manifest = native_manifest(dir);
-    plan::plan(dir, &PlanOptions { placement: ExpertPlacement::from_spark_ranks(ranks),
+    plan::plan(dir, &report_options(&manifest, gpus, gib, ranks, pool, context)).unwrap()
+}
+
+fn report_options(manifest: &std::path::Path, gpus: usize, gib: u64, ranks: usize, pool: Option<u64>, context: u64) -> PlanOptions {
+    PlanOptions { placement: ExpertPlacement::from_spark_ranks(ranks),
         draft_ownership: Some(spec::DraftOwnership::None), vision: MediaMode::Off,
         layout: Some(layout::LayoutOptions { host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram), rtx_bytes: vec![gib<<30;gpus], pool_tokens: pool, context_tokens: context,
-            workspace_manifest: Some(manifest), ..Default::default() }),
-        ..Default::default() }).unwrap()
+            workspace_manifest: Some(manifest.to_path_buf()), ..Default::default() }),
+        ..Default::default() }
 }
 
 #[test]
@@ -135,7 +139,10 @@ fn full_context_mtp_forecast_charges_private_predictors_before_allocation() -> a
     let fixture = snapshot("fp8");
     let checkpoint_path = std::env::var_os("CUTEAFD_STEP5_FORECAST_SNAPSHOT")
         .map(std::path::PathBuf::from).unwrap_or_else(|| fixture.path().to_path_buf());
-    let cp = Checkpoint::open(&checkpoint_path)?;
+    let input = testing::BudgetedPlanInput::open(&checkpoint_path)?;
+    let cp = input.checkpoint();
+    let cfg = Config::parse(cp)?;
+    let contract = coordinator::CoordinatorContract::from_checkpoint(cp)?;
     let manifest_path = std::env::var_os("CUTEAFD_STEP5_FORECAST_MANIFEST")
         .map(std::path::PathBuf::from).unwrap_or_else(|| native_manifest(fixture.path()));
     let manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
@@ -159,7 +166,7 @@ fn full_context_mtp_forecast_charges_private_predictors_before_allocation() -> a
         };
         for depth in [0, 1, 3].into_iter().filter(|&depth|
             (depth != 1) == (kv_format == cuteafd_core::GqaPlaneKvLayout::Bf16)) {
-            let admitted = admission::forecast_mtp(&cp, &inputs, depth)?;
+            let admitted = admission::forecast_mtp(cp, &inputs, depth)?;
             assert_eq!(admitted.cache.context, 1_048_576);
             assert_eq!(admitted.placement.pool_tokens, 1_048_576);
             assert_eq!(admitted.marks, 2);
@@ -169,10 +176,9 @@ fn full_context_mtp_forecast_charges_private_predictors_before_allocation() -> a
                 .filter(|owner| owner.id == "step5.host.mtp.uploads")
                 .map(|owner| owner.bytes).sum::<u64>();
             assert_eq!(uploads, native::mtp_host_staging_bytes(inputs.unit_rows(), depth, inputs.sequences)?);
-            let contract = coordinator::CoordinatorContract::from_checkpoint(&cp)?;
-            let scratch = native::mtp_native_scratch_from_contract(&cp, &contract, depth, inputs.unit_rows())?;
+            let scratch = native::mtp_native_scratch_from_contract(cp, &contract, depth, inputs.unit_rows())?;
             for rank in 0..2 {
-                let target = native::rank_admission(&cp, &admitted.ownership, rank, inputs.unit_rows(), inputs.rows, inputs.logit_rows())?;
+                let target = native::rank_admission_from_contract(&contract, &cfg, &admitted.ownership, rank, inputs.unit_rows(), inputs.rows, inputs.logit_rows())?;
                 let item = |group| admitted.fixed.iter().find(|item| item.gpu == rank as u8 && item.group == group)
                     .expect("native charge").bytes;
                 assert_eq!(item("Step-5 private native scratch"), target.immutable);
@@ -186,7 +192,7 @@ fn full_context_mtp_forecast_charges_private_predictors_before_allocation() -> a
                 assert_eq!(item("Step-5 native workspace"), workspace);
                 let mut arenas = target.weight_arenas.clone();
                 if rank == usize::from(admitted.ownership.execution().spec().head_gpu) && depth > 0 {
-                    let predictor = coordinator::RankWeightLayout::mtp_from_contract(&cp, &contract, depth)?;
+                    let predictor = coordinator::RankWeightLayout::mtp_from_contract(cp, &contract, depth)?;
                     arenas.push((predictor.mtp_arena(rank as i32)?, ResidentWeights(predictor.resident_bytes), cuteafd_core::memory_layout::MemoryKind::DrafterWeights));
                 }
                 for (arena, logical, kind) in arenas {
@@ -211,7 +217,7 @@ fn full_context_mtp_forecast_charges_private_predictors_before_allocation() -> a
                 assert_eq!(item("Step-5 exact retained marks"), admitted.reservations[rank].marks as u64);
                 assert_eq!(item("Step-5 active sequence state"), admitted.reservations[rank].active as u64);
             }
-            let planned = plan::plan(&checkpoint_path, &PlanOptions {
+            let planned = input.plan(&PlanOptions {
                 placement: ExpertPlacement::from_spark_ranks(6),
                 draft_ownership: if depth == 0 { Some(spec::DraftOwnership::None) } else { None },
                 layout: Some(layout::LayoutOptions { host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram),
@@ -226,7 +232,7 @@ fn full_context_mtp_forecast_charges_private_predictors_before_allocation() -> a
             })?;
             assert!(planned.wip_launchable(), "depth {depth}: {:?}", planned.hints);
             let host = planned.host_ledger.as_ref().expect("admitted Step-5 host owners");
-            assert_eq!(host.deferred_bytes, 64 * Config::parse(&cp)?.vocab as u64 * 4);
+            assert_eq!(host.deferred_bytes, 64 * cfg.vocab as u64 * 4);
             assert_eq!(host.items.iter().filter(|item| item.group == "Step-5 MTP host uploads")
                 .map(|item| item.bytes).sum::<u64>(), uploads);
             let memory = planned.memory_layout.as_ref().expect("depth-aware Step-5 layout");
@@ -259,11 +265,11 @@ fn full_context_mtp_forecast_charges_private_predictors_before_allocation() -> a
             eprintln!("Step-5 full-context forecast {}", serde_json::json!({
                 "depth": depth, "context": admitted.cache.context, "pool": admitted.placement.pool_tokens,
                 "sequences": inputs.sequences, "rows": inputs.rows,
-                "marks": admitted.marks, "predictor_weights": coordinator::RankWeightLayout::mtp_weight_charge(&cp, &contract, depth)?,
+                "marks": admitted.marks, "predictor_weights": coordinator::RankWeightLayout::mtp_weight_charge(cp, &contract, depth)?,
                 "owners": admitted.ownership.execution().modes().iter().map(|mode| format!("{mode:?}")).collect::<Vec<_>>(),
                 "ranks": by_category }));
         }
-        assert!(admission::forecast_mtp(&cp, &inputs, 4).is_err());
+        assert!(admission::forecast_mtp(cp, &inputs, 4).is_err());
     }
     Ok(())
 }
@@ -783,9 +789,11 @@ fn official_nested_inventory_separates_target_tail_mtp_vision() {
 fn native_formats_use_executor_counts_and_memory_not_card_or_fidelity_allowlists() {
     for (kind, gpus, ranks) in [("nvfp4", 1, 6)] {
         let dir = snapshot(kind);
-        let admitted = report(dir.path(), gpus, 96, ranks, None);
+        let manifest = native_manifest(dir.path());
+        let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+        let admitted = input.plan(&report_options(&manifest, gpus, 96, ranks, None, 0)).unwrap();
         assert!(admitted.native_serving_admitted && admitted.executable(), "{kind}: {:?}", admitted.hints);
-        let capped = report(dir.path(), gpus, 32, ranks, None);
+        let capped = input.plan(&report_options(&manifest, gpus, 32, ranks, None, 0)).unwrap();
         assert!(!capped.hints.iter().any(|hint| hint.what.contains("5090")
             || hint.what.contains("unqualified") || hint.what.contains("coordinator/Spark count")), "{:?}", capped.hints);
         assert!(capped.native_serving_admitted || capped.hints.iter().any(|hint|
@@ -796,7 +804,10 @@ fn native_formats_use_executor_counts_and_memory_not_card_or_fidelity_allowlists
 #[test]
 fn card_memory_conclusions_and_request_vs_pool_extent() {
     let dir = snapshot("fp8");
-    let r = report_context(dir.path(), 2, 96, 6, Some(262_144), 262_144);
+    let manifest = native_manifest(dir.path());
+    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+    let plan = |gpus, gib, ranks, pool, context| input.plan(&report_options(&manifest, gpus, gib, ranks, pool, context)).unwrap();
+    let r = plan(2, 96, 6, Some(262_144), 262_144);
     assert!(r.wip_launchable(), "{:?}", r.hints);
     assert_eq!((r.prefill_unit_rows, r.prefill_waves, r.prefill_span_rows),
         (Some(2752), Some(3), Some(8256)));
@@ -804,22 +815,22 @@ fn card_memory_conclusions_and_request_vs_pool_extent() {
     assert!(r.native_serving_admitted);
     assert_eq!(r.memory_layout.as_ref().unwrap().pool_tokens, 262_144);
     assert!(r.memory_layout.as_ref().unwrap().devices.iter().all(|d| d.used_bytes() <= d.capacity_bytes));
-    let r = report(dir.path(), 2, 96, 6, Some(262_144));
+    let r = plan(2, 96, 6, Some(262_144), 0);
     assert!(r.wip_launchable(), "{:?}", r.hints);
     assert_eq!(r.phase_ledger.as_ref().unwrap().served_context_tokens, 262_144);
     assert_eq!(r.memory_layout.as_ref().unwrap().pool_tokens, 262_144);
-    let pinned = report_context(dir.path(), 2, 96, 6, Some(262_144), 1_048_576);
+    let pinned = plan(2, 96, 6, Some(262_144), 1_048_576);
     assert!(!pinned.wip_launchable());
     assert!(pinned.hints.iter().any(|h| h.what.contains("explicit KV pool of 262144 tokens is below the compiled/max-context floor of 1048576 tokens")), "{:?}", pinned.hints);
     // The joint solver can fit TP4 by moving 19 routed layers to the RTX pair.
     // The KV target is not a floor: 369344 tokens still covers a 256K request
     // after the Step-5 x 2 RTX graph reserve envelope (this FP8 TP4 layout has no trace).
-    let tp4 = plan::plan(dir.path(), &PlanOptions { placement: ExpertPlacement::from_spark_ranks(4),
+    let tp4 = input.plan(&PlanOptions { placement: ExpertPlacement::from_spark_ranks(4),
         vision: MediaMode::Off, draft_ownership: Some(spec::DraftOwnership::None),
         layout: Some(layout::LayoutOptions {
             spark_rank_bytes: crate::serving_capacity::spark_memory::serving_bytes_for(0),
             host_memory: Some(testing::SimulatedHost::raptor().host_ram), rtx_bytes: vec![96 << 30; 2],
-            workspace_manifest: Some(native_manifest(dir.path())), ..Default::default()
+            workspace_manifest: Some(manifest.clone()), ..Default::default()
         }), ..Default::default() }).unwrap();
     assert!(tp4.wip_launchable() && tp4.native_serving_admitted, "{:?}", tp4.hints);
     assert_eq!(tp4.onboard_layers, Some(19));
@@ -833,7 +844,7 @@ fn card_memory_conclusions_and_request_vs_pool_extent() {
         assert!(device.used_bytes() <= device.capacity_bytes);
     }
     for (gpus, gib, ranks) in [(1,32,6), (2,96,0)] {
-        let r = report(dir.path(), gpus, gib, ranks, None);
+        let r = plan(gpus, gib, ranks, None, 0);
         assert!(!r.wip_launchable() && !r.native_serving_admitted, "{gpus} RTX x{gib}GiB +{ranks}: {:?}", r.hints);
         if ranks == 0 {
             assert!(r.hints.iter().any(|h| h.what.contains("no local expert package for step5")), "{:?}", r.hints);
@@ -842,10 +853,10 @@ fn card_memory_conclusions_and_request_vs_pool_extent() {
             assert!(r.hints.iter().any(|h| h.what.contains("memory budget") || h.what.contains("Spark") || h.what.contains("rtx") || h.what.contains("routed experts")), "{:?}", r.hints);
         }
     }
-    let r = report(dir.path(), 2, 96, 6, Some(32_768));
+    let r = plan(2, 96, 6, Some(32_768), 0);
     assert!(!r.wip_launchable());
     assert!(r.hints.iter().any(|h| h.what.contains("at least 256K")));
-    let r = report(dir.path(), 2, 96, 6, None);
+    let r = plan(2, 96, 6, None, 0);
     let memory = r.memory_layout.unwrap();
     assert!(memory.pool_tokens >= 262_144);
     assert!(memory.notes.iter().any(|n| n.contains("decode graphs true")));
@@ -1275,41 +1286,43 @@ fn spark_admission_is_scoped_to_validated_native_layers() {
     use crate::plan::experts::{checkpoint_spark_recipe, spark_recipe};
     for kind in ["fp8", "nvfp4", "bf16"] {
         let dir = snapshot(kind);
-        let cp = Checkpoint::open(dir.path()).unwrap();
+        let manifest = native_manifest(dir.path());
+        let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+        let cp = input.checkpoint();
         if kind != "bf16" {
             for world in [4, 6] {
-                assert_eq!(checkpoint_spark_recipe(&cp, world, &[3]).unwrap(), spark_recipe(&format!("step5:{kind}"), 1536, world).unwrap());
-                assert!(checkpoint_spark_recipe(&cp, world, &(3..88).collect::<Vec<_>>()).is_ok());
+                assert_eq!(checkpoint_spark_recipe(cp, world, &[3]).unwrap(), spark_recipe(&format!("step5:{kind}"), 1536, world).unwrap());
+                assert!(checkpoint_spark_recipe(cp, world, &(3..88).collect::<Vec<_>>()).is_ok());
             }
             for world in [1, 2, 3, 7, 8] {
-                assert!(checkpoint_spark_recipe(&cp, world, &[3]).is_err(), "TP{world}");
+                assert!(checkpoint_spark_recipe(cp, world, &[3]).is_err(), "TP{world}");
             }
             if kind == "nvfp4" {
-                let error = checkpoint_spark_recipe(&cp, 5, &[3]).unwrap_err();
+                let error = checkpoint_spark_recipe(cp, 5, &[3]).unwrap_err();
                 assert!(format!("{error:#}").contains("missing Spark package recipe"));
             } else {
-                assert!(checkpoint_spark_recipe(&cp, 5, &[3]).is_ok());
+                assert!(checkpoint_spark_recipe(cp, 5, &[3]).is_ok());
             }
         } else {
             for world in [4, 6] {
-                assert!(checkpoint_spark_recipe(&cp, world, &[3]).is_err(), "{kind}");
+                assert!(checkpoint_spark_recipe(cp, world, &[3]).is_err(), "{kind}");
             }
         }
         for world in [4, 6] {
             for layers in [vec![88], vec![89], vec![90], (88..91).collect()] {
-                assert_eq!(checkpoint_spark_recipe(&cp, world, &layers).unwrap(),
+                assert_eq!(checkpoint_spark_recipe(cp, world, &layers).unwrap(),
                     spark_recipe("step5:bf16", 1536, world).unwrap());
             }
             if kind != "bf16" {
-                assert!(checkpoint_spark_recipe(&cp, world, &(3..91).collect::<Vec<_>>()).is_ok());
+                assert!(checkpoint_spark_recipe(cp, world, &(3..91).collect::<Vec<_>>()).is_ok());
             } else {
-                assert!(checkpoint_spark_recipe(&cp, world, &(3..91).collect::<Vec<_>>()).is_err());
+                assert!(checkpoint_spark_recipe(cp, world, &(3..91).collect::<Vec<_>>()).is_err());
             }
             for layers in [vec![], vec![3, 3], vec![4, 3], vec![0], vec![91], vec![95]] {
                 assert!(checkpoint_spark_recipe(&cp, world, &layers).is_err());
             }
         }
-        let r = report(dir.path(), 2, 96, 6, None);
+        let r = input.plan(&report_options(&manifest, 2, 96, 6, None, 0)).unwrap();
         assert_eq!(r.executable(), r.wip_launchable());
         assert_eq!(r.wip_launchable(), kind != "bf16", "{:?}", r.hints);
         assert_eq!(r.native_serving_admitted, kind != "bf16");
@@ -2043,8 +2056,10 @@ fn fp8_compact_step_outputs_and_mtp_have_exact_final_storage() -> anyhow::Result
     let fixture = native_outputs_snapshot();
     let original = Checkpoint::open(fixture.path())?;
     let expected = exl3::expected(&Config::parse(&original)?);
-    let mut tensors = original.tensors.iter().filter(|tensor| !expected.keys().any(|name|
-        tensor.meta.name.starts_with(&format!("{}.", name.strip_suffix(".weight").unwrap()))))
+    let stems = expected.keys().map(|name| name.strip_suffix(".weight").unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut tensors = original.tensors.iter().filter(|tensor|
+        !tensor.meta.name.match_indices('.').any(|(i, _)| stems.contains(&tensor.meta.name[..i])))
         .map(|tensor| (tensor.meta.name.clone(),
             match tensor.meta.dtype { DType::Bf16 => "BF16", DType::F16 => "F16", DType::F32 => "F32",
                 DType::I16 => "I16", DType::I32 => "I32", DType::U8 => "U8", DType::F8E4M3 => "F8_E4M3",
@@ -2061,6 +2076,8 @@ fn fp8_compact_step_outputs_and_mtp_have_exact_final_storage() -> anyhow::Result
     let bf16 = Checkpoint::open_view(&CheckpointView::select(fixture.path(), CoreView::Original)?)?;
     let cfg = Config::parse(&fp8)?;
     let contract = coordinator::CoordinatorContract::from_checkpoint(&fp8)?;
+    let original_contract = coordinator::CoordinatorContract::from_checkpoint(&bf16)?;
+    let original_cfg = Config::parse(&bf16)?;
     let selection = native::NativeSelection::resolve(&contract, &cfg, 2, 3, 2048, None)?;
     assert_eq!(selection.requirements.len(), cfg.layers);
     assert!(selection.requirements.iter().all(|requirement| requirement.layout.stem
@@ -2070,8 +2087,8 @@ fn fp8_compact_step_outputs_and_mtp_have_exact_final_storage() -> anyhow::Result
     assert_eq!(selection.resolved.fp8_scratch_bytes, 256);
     for ranks in [1,2] {
         for rank in 0..ranks {
-            let a = coordinator::RankWeightLayout::from_checkpoint(&fp8, rank, ranks)?;
-            let b = coordinator::RankWeightLayout::from_checkpoint(&bf16, rank, ranks)?;
+            let a = coordinator::RankWeightLayout::from_contract(&contract, &cfg, rank, ranks, None)?;
+            let b = coordinator::RankWeightLayout::from_contract(&original_contract, &original_cfg, rank, ranks, None)?;
             assert_eq!(a.core, b.core);
             assert_eq!(a.operands.len(), b.operands.len());
             for (a,b) in a.operands.iter().zip(&b.operands) {
@@ -2091,7 +2108,6 @@ fn fp8_compact_step_outputs_and_mtp_have_exact_final_storage() -> anyhow::Result
     let mtp = coordinator::RankWeightLayout::mtp_from_contract(&fp8, &contract, 3)?;
     selection.validate_layout(&mtp, 2048)?;
     assert_eq!(mtp.operands.iter().filter(|w| w.dtype == DType::F8E4M3).count(), 0);
-    let original_contract = coordinator::CoordinatorContract::from_checkpoint(&bf16)?;
     let original_mtp = coordinator::RankWeightLayout::mtp_from_contract(&bf16, &original_contract, 3)?;
     assert_eq!(mtp.operands.len(), original_mtp.operands.len());
     for (actual, original) in mtp.operands.iter().zip(&original_mtp.operands) {
@@ -2107,7 +2123,7 @@ fn fp8_compact_step_outputs_and_mtp_have_exact_final_storage() -> anyhow::Result
             ffn: crate::placement::FfnMode::Owner }
     } else { crate::placement::LayerMode::HeadSplit }).collect::<Vec<_>>();
     let owners = ownership::ExecutionOwnership::new(&cfg, 2, ownership::plan(&modes, 0, 1))?;
-    let targets = (0..2).map(|rank| coordinator::RankWeightLayout::for_execution(&fp8, rank, &owners))
+    let targets = (0..2).map(|rank| coordinator::RankWeightLayout::from_contract(&contract, &cfg, rank, 2, Some(&owners)))
         .collect::<anyhow::Result<Vec<_>>>()?;
     // Final storage admission validates the dedicated output scratch ABI.
     for rows in [64, 65] {
@@ -2218,7 +2234,7 @@ fn repaired_mc_original_mtp_has_one_native_bf16_arena_charge() -> anyhow::Result
         assert_eq!(arena.padding_bytes() as u64 + layout.resident_bytes, arena.bytes() as u64);
         let charged = coordinator::RankWeightLayout::mtp_weight_charge(&checkpoint, &contract, 3)?;
         assert_eq!(charged, arena.bytes() as u64 + crate::placement::planner::allocation_granularity_forecast(&[arena.bytes() as u64])?);
-        let target = coordinator::RankWeightLayout::from_checkpoint(&checkpoint, 0, 1)?;
+        let target = coordinator::RankWeightLayout::from_contract(&contract, &Config::parse(&checkpoint)?, 0, 1, None)?;
         assert!(!target.operands.iter().any(|operand| operand.name.starts_with("model.layers.92.")));
         for stage in 0..3 {
             let stage = coordinator::RankWeightLayout::mtp_stage_from_contract(&checkpoint, &contract, stage)?;

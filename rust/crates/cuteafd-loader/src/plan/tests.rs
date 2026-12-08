@@ -3967,6 +3967,9 @@ fn spark_rank_options_follow_transport_and_packages() {
     let flash = snapshot_tp(mimo_flash_config(), &mimo_flash_tensors(), Some(1));
     let qwen = qwen_snapshot(4);
     let dsv41 = strict_v41_snapshot(false);
+    let mimo_input = BudgetedPlanInput::open(flash.path()).unwrap();
+    let qwen_input = BudgetedPlanInput::open(qwen.path()).unwrap();
+    let v41_input = BudgetedPlanInput::open(dsv41.path()).unwrap();
     for ranks in 0..=9 {
         let options = PlanOptions { layout: None, ..sparks(ranks) };
         if ranks > cuteafd_core::MAX_SPARK_WORLD {
@@ -3976,17 +3979,17 @@ fn spark_rank_options_follow_transport_and_packages() {
         }
         // The small FP8 fixture retains its shipped six-rank ceiling; width
         // coverage alone does not override the checkpoint size policy.
-        let mimo = plan(flash.path(), &options).unwrap();
+        let mimo = mimo_input.plan(&options).unwrap();
         assert_eq!(mimo.placement_supported, matches!(ranks, 2..=6), "mimo {ranks}");
         if ranks > 6 {
             assert!(mimo.hints.iter().any(|hint| hint.what.contains("supported range")), "{}", render(&mimo));
         }
         if ranks == 0 { assert!(mimo.hints.iter().any(|h| h.what.contains("BF16 package manifest"))); }
-        assert_eq!(plan(qwen.path(), &options).unwrap().placement_supported, matches!(ranks, 0..=4), "qwen {ranks}");
+        assert_eq!(qwen_input.plan(&options).unwrap().placement_supported, matches!(ranks, 0..=4), "qwen {ranks}");
         let v41_options = PlanOptions { layout: Some(layout::LayoutOptions { host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram),
             workspace_manifest: v41_workspace(dsv41.path()), ..Default::default()
         }), ..options.clone() };
-        let v41 = plan(dsv41.path(), &v41_options).unwrap();
+        let v41 = v41_input.plan(&v41_options).unwrap();
         assert_eq!(v41.placement_supported, matches!(ranks, 2..=8), "v41 {ranks}: {}", render(&v41));
     }
 }

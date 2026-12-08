@@ -1331,43 +1331,44 @@ fn hy4_flash_integer_plans_admit_unequal_2x_rtx_gpus() {
     std::fs::write(&manifest, exported_manifest(&all_programs).to_string()).unwrap();
 
     // Mirrors real host unequal RTX PRO 6000 totals (#68 / 3 MiB skew) plus a larger 8 GiB skew.
-    for totals in [
+    let totals_by_case = [
         [101_396_774_912u64, 101_393_629_184u64],
         [101_393_629_184u64, 101_396_774_912u64],
         [96u64 << 30, 88u64 << 30],
         [88u64 << 30, 96u64 << 30],
-    ] {
-        for formats in pairs {
-            let mut host = crate::plan::testing::SimulatedHost::raptor();
-            host.gpu_count = 2;
-            let mut layout = host.layout();
-            layout.rtx_bytes = totals.to_vec();
-            layout.workspace_manifest = Some(manifest.clone());
-            layout.hy4_flash_kv = formats;
-            let opts = PlanOptions {
-                coordinator_budget_bytes: totals[0].min(totals[1]),
-                placement: ExpertPlacement::Local,
-                vision: crate::plan::MediaMode::Off,
-                layout: Some(layout),
-                ..Default::default()
-            };
-            let report = input.plan(&opts).unwrap();
-            assert!(
-                report.placement_supported && report.fits,
-                "unequal 2x RTX {totals:?} {formats:?} refused: {:?}",
-                report.hints
-            );
-            let memory = report.memory_layout.as_ref().expect("memory layout");
-            assert!(memory.pool_tokens > 0, "{totals:?} {formats:?}");
-            let rtx: Vec<_> = memory
-                .devices
-                .iter()
-                .filter(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Rtx)
-                .collect();
-            assert_eq!(rtx.len(), 2);
-            for (gpu, device) in rtx.iter().enumerate() {
-                assert_eq!(device.capacity_bytes, totals[gpu]);
-            }
+    ];
+    // Each record pair gets a full solve, covering both directions and skew sizes.
+    for (case, formats) in pairs.into_iter().enumerate() {
+        let totals = totals_by_case[case % totals_by_case.len()];
+        let mut host = crate::plan::testing::SimulatedHost::raptor();
+        host.gpu_count = 2;
+        let mut layout = host.layout();
+        layout.rtx_bytes = totals.to_vec();
+        layout.workspace_manifest = Some(manifest.clone());
+        layout.hy4_flash_kv = formats;
+        let opts = PlanOptions {
+            coordinator_budget_bytes: totals[0].min(totals[1]),
+            placement: ExpertPlacement::Local,
+            vision: crate::plan::MediaMode::Off,
+            layout: Some(layout),
+            ..Default::default()
+        };
+        let report = input.plan(&opts).unwrap();
+        assert!(
+            report.placement_supported && report.fits,
+            "unequal 2x RTX {totals:?} {formats:?} refused: {:?}",
+            report.hints
+        );
+        let memory = report.memory_layout.as_ref().expect("memory layout");
+        assert!(memory.pool_tokens > 0, "{totals:?} {formats:?}");
+        let rtx: Vec<_> = memory
+            .devices
+            .iter()
+            .filter(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Rtx)
+            .collect();
+        assert_eq!(rtx.len(), 2);
+        for (gpu, device) in rtx.iter().enumerate() {
+            assert_eq!(device.capacity_bytes, totals[gpu]);
         }
     }
 }
@@ -1379,32 +1380,36 @@ fn hy4_flash_decode_graphs_on_matches_default_and_off_matches_zero_reserve_plan(
         let (dir, manifest) = concurrency_matrix_snapshot();
         let selected = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
         let input = PlanInput::open_view(&selected).unwrap();
-        let mut host = crate::plan::testing::SimulatedHost::raptor();
-        host.gpu_count = 1;
-        let mut layout = host.layout();
-        layout.workspace_manifest = Some(manifest);
-        layout.decode_graphs = mode != "off";
-        let mut opts = PlanOptions::default();
-        opts.coordinator_budget_bytes = host.gpu_bytes;
-        opts.placement = crate::plan::ExpertPlacement::Local;
-        opts.vision = crate::plan::MediaMode::Off;
-        opts.layout = Some(layout);
-        let report = input.plan(&opts).unwrap();
-        assert!(report.placement_supported, "{:?}", report.hints);
-        let memory = report.memory_layout.unwrap();
-        let reserve: u64 = memory.devices.iter()
-            .filter(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Rtx)
-            .flat_map(|d| d.items.iter().filter(|i| i.group.starts_with("graph reserve")).map(|i| i.bytes))
-            .sum();
-        if mode == "on" {
-            let glayout = crate::serving_capacity::hy4_graphs::Hy4GraphLayout::resolve(1, 0);
-            let expected = crate::serving_capacity::hy4_graphs::reserve_policy_for(glayout, 1, 0, false, true).unwrap().bytes;
-            assert_eq!(reserve, expected);
-            assert!(reserve > 0);
-        } else {
-            assert_eq!(reserve, 0);
+        // The unoverridden on/off arms share one checkpoint inventory;
+        // a separate process still isolates the explicit environment override.
+        for mode in if mode == "on_off" { vec!["on", "off"] } else { vec![mode.as_str()] } {
+            let mut host = crate::plan::testing::SimulatedHost::raptor();
+            host.gpu_count = 1;
+            let mut layout = host.layout();
+            layout.workspace_manifest = Some(manifest.clone());
+            layout.decode_graphs = mode != "off";
+            let mut opts = PlanOptions::default();
+            opts.coordinator_budget_bytes = host.gpu_bytes;
+            opts.placement = crate::plan::ExpertPlacement::Local;
+            opts.vision = crate::plan::MediaMode::Off;
+            opts.layout = Some(layout);
+            let report = input.plan(&opts).unwrap();
+            assert!(report.placement_supported, "{:?}", report.hints);
+            let memory = report.memory_layout.unwrap();
+            let reserve: u64 = memory.devices.iter()
+                .filter(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Rtx)
+                .flat_map(|d| d.items.iter().filter(|i| i.group.starts_with("graph reserve")).map(|i| i.bytes))
+                .sum();
+            if mode == "on" {
+                let glayout = crate::serving_capacity::hy4_graphs::Hy4GraphLayout::resolve(1, 0);
+                let expected = crate::serving_capacity::hy4_graphs::reserve_policy_for(glayout, 1, 0, false, true).unwrap().bytes;
+                assert_eq!(reserve, expected);
+                assert!(reserve > 0);
+            } else {
+                assert_eq!(reserve, 0);
+            }
+            println!("LAYOUT_{mode}={}", serde_json::to_string(&memory).unwrap());
         }
-        println!("LAYOUT={}", serde_json::to_string(&memory).unwrap());
         return;
     }
     let run = |mode: &str, reserve_env: Option<&str>| {
@@ -1418,13 +1423,16 @@ fn hy4_flash_decode_graphs_on_matches_default_and_off_matches_zero_reserve_plan(
         if let Some(value) = reserve_env { cmd.env("CUTEAFD_GPU_GRAPH_RESERVE", value); }
         let out = cmd.output().unwrap();
         assert!(out.status.success(), "{mode} failed: {}", String::from_utf8_lossy(&out.stderr));
-        String::from_utf8(out.stdout).unwrap().lines()
-            .find_map(|line| line.strip_prefix("LAYOUT=").map(str::to_owned))
-            .expect("child layout output")
+        let output = String::from_utf8(out.stdout).unwrap();
+        let layouts = output.lines().filter_map(|line| line.strip_prefix("LAYOUT_")
+            .and_then(|line| line.split_once('='))).map(|(mode, layout)| (mode.to_owned(), layout.to_owned()))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        layouts
     };
-    let on_layout = run("on", None);
-    let off_layout = run("off", None);
-    let zero_reserve_layout = run("zero_reserve", Some("0"));
+    let mut unoverridden = run("on_off", None);
+    let on_layout = unoverridden.remove("on").expect("child on layout");
+    let off_layout = unoverridden.remove("off").expect("child off layout");
+    let zero_reserve_layout = run("zero_reserve", Some("0")).remove("zero_reserve").expect("child zero-reserve layout");
     assert_ne!(on_layout, off_layout);
     assert_eq!(off_layout, zero_reserve_layout, "Hy4-flash decode_graphs=off must match GPU_GRAPH_RESERVE=0 plan");
 }

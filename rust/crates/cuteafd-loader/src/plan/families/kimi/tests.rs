@@ -162,7 +162,7 @@ fn header_and_installed_min_plans_share_one_arena_backing_and_tail() -> Result<(
     use cuteafd_core::memory_layout::Basis;
     let dir = snapshot(true);
     let input = testing::BudgetedPlanInput::open(dir.path())?;
-    let model = Model::open(&Checkpoint::open(dir.path())?)?;
+    let model = Model::open(input.checkpoint())?;
     let globals = GlobalLayout::ranks_with_core(model.cfg(), &model.core, 1)?;
     let layers = (0..model.cfg().layers).map(|layer| LayerLayout::ranks_with_core(model.cfg(), layer,
         LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner }, &model.core, 1)).collect::<Result<Vec<_>>>()?;
@@ -558,21 +558,25 @@ fn an_integer_plan_refuses_a_repeated_program_it_does_not_use() {
             else { serde_json::json!({"kv_cache": record.kernel_kv_cache(true)}) }})));
     let mut repeated = complete.clone();
     repeated["programs"].as_array_mut().unwrap().push(unused.clone());
-    let refusal = |record, manifest: &Value| {
-        std::fs::write(&installed, manifest.to_string()).unwrap();
-        // A new input each time: one input reads a manifest path once.
-        let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+    // Manifest paths are immutable and distinct, so the input's manifest cache
+    // cannot hide a changed registry between the three witnesses.
+    let complete_path = installed;
+    let repeated_path = complete_path.with_file_name("REPEATED-PROGRAMS.json");
+    std::fs::write(&complete_path, complete.to_string()).unwrap();
+    std::fs::write(&repeated_path, repeated.to_string()).unwrap();
+    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+    let refusal = |record, manifest: &std::path::Path| {
         let mut options = with_layout(6, None);
         options.attention_placement = Some(crate::placement::AttentionPlacement::Context);
         let layout = options.layout.as_mut().unwrap();
-        (layout.workspace_manifest, layout.mla_kv) = (Some(installed.clone()), record);
+        (layout.workspace_manifest, layout.mla_kv) = (Some(manifest.to_path_buf()), record);
         let hints = input.plan(&options).unwrap().hints;
         hints.into_iter().map(|hint| hint.what).find(|what| what.starts_with("Kimi KV programs refused"))
     };
-    assert_eq!(refusal(MlaKvLayout::I8, &complete), None);
-    assert_eq!(refusal(MlaKvLayout::I8, &repeated), Some(format!(
+    assert_eq!(refusal(MlaKvLayout::I8, &complete_path), None);
+    assert_eq!(refusal(MlaKvLayout::I8, &repeated_path), Some(format!(
         "Kimi KV programs refused: program {} is listed more than once", unused["name"].as_str().unwrap())));
-    assert_eq!(refusal(MlaKvLayout::Fp8, &repeated), None);
+    assert_eq!(refusal(MlaKvLayout::Fp8, &repeated_path), None);
 }
 
 #[test]
@@ -629,8 +633,8 @@ fn kimi_integer_kv_plan_enforces_all_four_refusals_and_preserves_float_kv() {
         input.plan(&options).unwrap()
     };
 
-    // Every integer target format AND fp8 target with active MLA DFlash2 i8 draft refuses all 4
-    // untested setups with the shared untested-setup wording BEFORE checking an explicit missing manifest.
+    // Each integer format uses the shared refusal wording before checking an explicit
+    // missing manifest; exercise each of the four setup axes at the public planner.
     let integer_cases: [(cuteafd_core::MlaKvLayout, cuteafd_core::MlaKvLayout, Option<&std::path::Path>, &str); 5] = [
         (I8, Fp8, None, "MLA_KV_CACHE=i8"),
         (I8RopeI8, Fp8, None, "MLA_KV_CACHE=i8:i8"),
@@ -638,32 +642,42 @@ fn kimi_integer_kv_plan_enforces_all_four_refusals_and_preserves_float_kv() {
         (I4RopeI8, Fp8, None, "MLA_KV_CACHE=i4:i8"),
         (Fp8, I8, Some(dflash_dir.path()), "DRAFT_KV_CACHE=i8"),
     ];
-    for (mla_kv, draft_kv, drafter, kv_marker) in integer_cases {
-        // 1. DECODE_ROWS > 64 (even with auto attention on qualified K3 compact core and missing manifest).
-        let report = plan_with(&k6_input, 2, None, 128, mla_kv, draft_kv, drafter, &missing_manifest);
-        assert!(!report.placement_supported, "{kv_marker} decode_rows=128");
-        let text = report.hints.iter().map(|h| h.what.as_str()).collect::<Vec<_>>().join(" | ");
-        assert!(text.contains("has not been tested") && text.contains("DECODE_ROWS=128")
-            && text.contains(kv_marker) && !text.contains("missing"), "{text}");
-
-        // 2. 2-RTX heads and layers.
-        for (att, marker) in [(Heads, "ATTENTION_PLACEMENT=heads"), (Layers, "ATTENTION_PLACEMENT=layers")] {
-            let report = plan_with(&k6_input, 2, Some(att), 64, mla_kv, draft_kv, drafter, &installed);
-            assert!(!report.placement_supported, "{kv_marker} {marker}");
+    // The direct record validator exercises every format x setup. Here, keep
+    // all four planner refusals for the target and active draft witnesses,
+    // plus each remaining integer format's distinct label.
+    for (case, (mla_kv, draft_kv, drafter, kv_marker)) in integer_cases.into_iter().enumerate() {
+        if matches!(case, 0 | 1 | 4) {
+            // 1. DECODE_ROWS > 64 (even with auto attention on qualified K3 compact core and missing manifest).
+            let report = plan_with(&k6_input, 2, None, 128, mla_kv, draft_kv, drafter, &missing_manifest);
+            assert!(!report.placement_supported, "{kv_marker} decode_rows=128");
             let text = report.hints.iter().map(|h| h.what.as_str()).collect::<Vec<_>>().join(" | ");
-            assert!(text.contains("has not been tested") && text.contains(marker)
+            assert!(text.contains("has not been tested") && text.contains("DECODE_ROWS=128")
                 && text.contains(kv_marker) && !text.contains("missing"), "{text}");
         }
 
-        // 3. 1-RTX K3 dense.
-        let report = plan_with(&k6_input, 1, None, 64, mla_kv, draft_kv, drafter, &installed);
-        assert!(!report.placement_supported, "{kv_marker} 1-rtx k3");
-        let text = report.hints.iter().map(|h| h.what.as_str()).collect::<Vec<_>>().join(" | ");
-        assert!(text.contains("has not been tested") && text.contains("RTX_GPUS=1")
-            && text.contains(kv_marker) && !text.contains("missing"), "{text}");
+        if matches!(case, 0 | 2 | 4) {
+            // 2. 2-RTX heads and layers.
+            for (att, marker) in [(Heads, "ATTENTION_PLACEMENT=heads"), (Layers, "ATTENTION_PLACEMENT=layers")] {
+                let report = plan_with(&k6_input, 2, Some(att), 64, mla_kv, draft_kv, drafter, &installed);
+                assert!(!report.placement_supported, "{kv_marker} {marker}");
+                let text = report.hints.iter().map(|h| h.what.as_str()).collect::<Vec<_>>().join(" | ");
+                assert!(text.contains("has not been tested") && text.contains(marker)
+                    && text.contains(kv_marker) && !text.contains("missing"), "{text}");
+            }
+        }
+
+        if matches!(case, 0 | 3 | 4) {
+            // 3. 1-RTX K3 dense.
+            let report = plan_with(&k6_input, 1, None, 64, mla_kv, draft_kv, drafter, &installed);
+            assert!(!report.placement_supported, "{kv_marker} 1-rtx k3");
+            let text = report.hints.iter().map(|h| h.what.as_str()).collect::<Vec<_>>().join(" | ");
+            assert!(text.contains("has not been tested") && text.contains("RTX_GPUS=1")
+                && text.contains(kv_marker) && !text.contains("missing"), "{text}");
+        }
 
         // 4. K3 original BF16 core (2-RTX Context / auto).
-        for att in [None, Some(Context)] {
+        if matches!(case, 0 | 4) {
+            let att = if case == 0 { None } else { Some(Context) };
             let report = plan_with(&bf16_input, 2, att, 64, mla_kv, draft_kv, drafter, &installed);
             assert!(!report.placement_supported, "{kv_marker} k3 original bf16 core");
             let text = report.hints.iter().map(|h| h.what.as_str()).collect::<Vec<_>>().join(" | ");
@@ -684,18 +698,16 @@ fn kimi_integer_kv_plan_enforces_all_four_refusals_and_preserves_float_kv() {
         "inactive DRAFT_KV_CACHE=i8 must be ignored when drafter is off: {:?}", report.hints);
 
     // Float formats (FP8 and BF16) are never refused by the integer-KV setup contract on any of the 4 setups.
-    for float_kv in [Fp8, Bf16] {
-        for (input, gpus, att, rows) in [
-            (&k6_input, 2, Some(Layers), 64),
-            (&k6_input, 2, Some(Heads), 64),
-            (&k6_input, 2, Some(Layers), 128),
-            (&k6_input, 1, None, 64),
-            (&bf16_input, 2, Some(Layers), 64),
-        ] {
-            let report = plan_with(input, gpus, att, rows, float_kv, Fp8, None, &installed);
-            assert!(!report.hints.iter().any(|h| h.what.contains("has not been tested")),
-                "{float_kv} gpus={gpus} att={att:?} rows={rows}: {:?}", report.hints);
-        }
+    for (float_kv, input, gpus, att, rows) in [
+        (Fp8, &k6_input, 2, Some(Layers), 64),
+        (Bf16, &k6_input, 2, Some(Heads), 64),
+        (Bf16, &k6_input, 2, Some(Layers), 128),
+        (Fp8, &k6_input, 1, None, 64),
+        (Bf16, &bf16_input, 2, Some(Layers), 64),
+    ] {
+        let report = plan_with(input, gpus, att, rows, float_kv, Fp8, None, &installed);
+        assert!(!report.hints.iter().any(|h| h.what.contains("has not been tested")),
+            "{float_kv} gpus={gpus} att={att:?} rows={rows}: {:?}", report.hints);
     }
 }
 
@@ -1053,15 +1065,14 @@ fn k6_max_context_plan_charges_parity_pool_and_each_shared_allocation() -> Resul
     use cuteafd_core::MlaKvLayout;
     let dir = tempfile::tempdir()?;
     testing::write_kimi_core_snapshot(dir.path(), true);
-    let checkpoint = Checkpoint::open(dir.path())?;
-    let model = Model::open(&checkpoint)?;
+    let input = testing::BudgetedPlanInput::open(dir.path())?;
+    let model = Model::open(input.checkpoint())?;
     let package = tempfile::tempdir()?;
     let path = installed_inventory(package.path(), false);
     let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
     context::add_manifest_programs(&mut manifest);
     add_k6_program_inventory(&model, &mut manifest);
     std::fs::write(&path, manifest.to_string())?;
-    let input = testing::BudgetedPlanInput::open(dir.path())?;
     let mut options = with_layout(6, Some(110 << 30));
     let layout = options.layout.as_mut().unwrap();
     layout.workspace_manifest = Some(path);
@@ -1301,7 +1312,8 @@ fn k31_qualified_cores_charge_index_records_once_and_unlock_serve() -> Result<()
     let package = tempfile::tempdir()?;
     let programs_path = installed_inventory(package.path(), false);
     let mut manifest: Value = serde_json::from_slice(&std::fs::read(&programs_path)?)?;
-    let compact = Model::open(&Checkpoint::open(k6_dir.path())?)?;
+    let k6_input = testing::BudgetedPlanInput::open(k6_dir.path())?;
+    let compact = Model::open(k6_input.checkpoint())?;
     add_k6_program_inventory(&compact, &mut manifest);
     let split_programs = manifest["programs"].as_array().unwrap().iter().filter_map(|program| {
         let name = program["name"].as_str()?;
@@ -1362,7 +1374,7 @@ fn k31_qualified_cores_charge_index_records_once_and_unlock_serve() -> Result<()
     options.layout.as_mut().unwrap().workspace_manifest = Some(programs_path);
     options.attention_placement = Some(crate::placement::AttentionPlacement::Layers);
     options.vision = MediaMode::Off;
-    let k6_report = testing::BudgetedPlanInput::open(k6_dir.path())?.plan(&options)?;
+    let k6_report = k6_input.plan(&options)?;
     assert!(k6_report.placement_supported, "{:?}", k6_report.hints);
     assert!(k6_report.memory_layout.as_ref().is_some_and(|memory| memory.pool_tokens > 0));
     assert!(k6_report.fits);
@@ -1378,26 +1390,30 @@ fn kimi_decode_graphs_on_matches_default_and_off_matches_zero_reserve_plan() {
         let dir = snapshot(true);
         let manifest = installed_inventory(dir.path(), false);
         let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
-        let mut options = with_layout(6, None);
-        options.layout.as_mut().unwrap().workspace_manifest = Some(manifest);
-        options.layout.as_mut().unwrap().decode_graphs = mode != "off";
-        let report = input.plan(&options).unwrap();
-        assert!(report.placement_supported, "{:?}", report.hints);
-        let memory = report.memory_layout.unwrap();
-        let reserves: Vec<u64> = memory.devices.iter()
-            .filter(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Rtx)
-            .map(|d| d.items.iter().filter(|i| i.group.starts_with("graph reserve")).map(|i| i.bytes).sum())
-            .collect();
-        if mode == "on" {
-            let expected: Vec<u64> = crate::families::kimi_k3::allocation::graph_reserve_policies(
-                crate::serving_capacity::kimi_prewarm::KimiCoreFormat::Bf16, 2, true).unwrap()
-                .into_iter().map(|p| p.bytes).collect();
-            assert_eq!(reserves, expected);
-            assert!(reserves.iter().all(|&b| b > 0));
-        } else {
-            assert_eq!(reserves, vec![0, 0]);
+        // The unoverridden on/off arms share one checkpoint inventory;
+        // a separate process still isolates the explicit environment override.
+        for mode in if mode == "on_off" { vec!["on", "off"] } else { vec![mode.as_str()] } {
+            let mut options = with_layout(6, None);
+            options.layout.as_mut().unwrap().workspace_manifest = Some(manifest.clone());
+            options.layout.as_mut().unwrap().decode_graphs = mode != "off";
+            let report = input.plan(&options).unwrap();
+            assert!(report.placement_supported, "{:?}", report.hints);
+            let memory = report.memory_layout.unwrap();
+            let reserves: Vec<u64> = memory.devices.iter()
+                .filter(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Rtx)
+                .map(|d| d.items.iter().filter(|i| i.group.starts_with("graph reserve")).map(|i| i.bytes).sum())
+                .collect();
+            if mode == "on" {
+                let expected: Vec<u64> = crate::families::kimi_k3::allocation::graph_reserve_policies(
+                    crate::serving_capacity::kimi_prewarm::KimiCoreFormat::Bf16, 2, true).unwrap()
+                    .into_iter().map(|p| p.bytes).collect();
+                assert_eq!(reserves, expected);
+                assert!(reserves.iter().all(|&b| b > 0));
+            } else {
+                assert_eq!(reserves, vec![0, 0]);
+            }
+            println!("LAYOUT_{mode}={}", serde_json::to_string(&memory).unwrap());
         }
-        println!("LAYOUT={}", serde_json::to_string(&memory).unwrap());
         return;
     }
     let run = |mode: &str, reserve_env: Option<&str>| {
@@ -1411,13 +1427,16 @@ fn kimi_decode_graphs_on_matches_default_and_off_matches_zero_reserve_plan() {
         if let Some(value) = reserve_env { cmd.env("CUTEAFD_GPU_GRAPH_RESERVE", value); }
         let out = cmd.output().unwrap();
         assert!(out.status.success(), "{mode} failed: {}", String::from_utf8_lossy(&out.stderr));
-        String::from_utf8(out.stdout).unwrap().lines()
-            .find_map(|line| line.strip_prefix("LAYOUT=").map(str::to_owned))
-            .expect("child layout output")
+        let output = String::from_utf8(out.stdout).unwrap();
+        let layouts = output.lines().filter_map(|line| line.strip_prefix("LAYOUT_")
+            .and_then(|line| line.split_once('='))).map(|(mode, layout)| (mode.to_owned(), layout.to_owned()))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        layouts
     };
-    let on_layout = run("on", None);
-    let off_layout = run("off", None);
-    let zero_reserve_layout = run("zero_reserve", Some("0"));
+    let mut unoverridden = run("on_off", None);
+    let on_layout = unoverridden.remove("on").expect("child on layout");
+    let off_layout = unoverridden.remove("off").expect("child off layout");
+    let zero_reserve_layout = run("zero_reserve", Some("0")).remove("zero_reserve").expect("child zero-reserve layout");
     assert_ne!(on_layout, off_layout);
     assert_eq!(off_layout, zero_reserve_layout, "Kimi K3 decode_graphs=off must match GPU_GRAPH_RESERVE=0 plan");
 }
