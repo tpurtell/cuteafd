@@ -301,6 +301,11 @@ pub(crate) struct Adapter<'r, 'a, E: Execution<'a>> {
     caches: &'r [RankCache<'a>],
     readers: Vec<Vec<Reader>>,
     execution: RefCell<E>,
+    /// Copied out of the execution at construction. Shared-scheduler callbacks
+    /// run inside `submit` while it holds `execution` mutably (a packed
+    /// prefill's per-member `on_logits` reads head rows through `library()`),
+    /// so `library()` must never borrow `execution`.
+    library: &'a NativeLibrary,
     shape: Shape,
     packing: PackingMode,
     profile: RefCell<[f64; 2]>,
@@ -327,6 +332,7 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
             cfg,
             caches,
             readers,
+            library: execution.library(),
             execution: RefCell::new(execution),
             shape,
             packing,
@@ -386,7 +392,6 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
             return Ok(None);
         }
         let units = self.shape.units(tokens.len(), self.cfg.layers)?;
-        let library = self.execution.borrow().library();
         let logits = self.submit(|execution| {
             let mut hooks = Hooks {
                 execution,
@@ -396,7 +401,7 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
                 head_rows: self.shape.decode_rows,
                 sink,
                 logits: None,
-                library,
+                library: self.library,
             };
             prefill_pipeline::run_prefill_units(&mut hooks, &units, self.shape.waves)?;
             let logits = hooks.logits.take();
@@ -499,7 +504,7 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
         &[TURN]
     }
     fn library(&self) -> &'a NativeLibrary {
-        self.execution.borrow().library()
+        self.library
     }
     fn profile(&self) -> &RefCell<[f64; 2]> {
         &self.profile
@@ -1022,6 +1027,187 @@ mod tests {
         };
         assert!(validate_packed_sequences(&seqs, &pool, 4, &exact).is_err());
         assert!(validate_packed_sequences(&seqs[..1], &pool, 4, &exact).is_err());
+        Ok(())
+    }
+
+    /// Stands in for the native ranks: its packed prefill hands each member's
+    /// head to the shared scheduler's `on_logits` while `submit` holds it
+    /// mutably, as `Mounted::prefill_packed` does.
+    struct PackedHeads<'a> {
+        library: &'a NativeLibrary,
+        heads: usize,
+    }
+    impl<'a> Execution<'a> for PackedHeads<'a> {
+        type Ticket = ();
+        fn library(&self) -> &'a NativeLibrary {
+            self.library
+        }
+        fn require_live(&self) -> Result<()> {
+            Ok(())
+        }
+        fn shutdown(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn cancel(&mut self, _: &Placement) -> Result<()> {
+            unreachable!()
+        }
+        fn selector_ready(&mut self, _: &mut TokenSelector<'a>) -> Result<()> {
+            unreachable!()
+        }
+        fn route(&self, _: usize) -> FfnRoute {
+            unreachable!()
+        }
+        fn verify_bucket_rows(&self, rows: usize) -> usize {
+            rows
+        }
+        fn verify_explore_bucket(&self, _: usize) -> Option<usize> {
+            None
+        }
+        fn coverage(
+            &self,
+        ) -> Option<std::rc::Rc<crate::shared::decode_graph::census::LaunchCoverage>> {
+            None
+        }
+        fn begin_prefill_unit(&mut self, _: &Unit, _: &Placement, _: &[u32]) -> Result<()> {
+            unreachable!()
+        }
+        fn attention(&mut self, _: usize, _: &Unit) -> Result<()> {
+            unreachable!()
+        }
+        fn local_ffn(&mut self, _: usize, _: &Unit) -> Result<()> {
+            unreachable!()
+        }
+        fn send_experts(&mut self, _: usize, _: &Unit) -> Result<()> {
+            unreachable!()
+        }
+        fn land_experts(&mut self, _: usize, _: &Unit, _: ()) -> Result<()> {
+            unreachable!()
+        }
+        fn end_unit(&mut self, _: &Unit) -> Result<()> {
+            unreachable!()
+        }
+        fn head(&mut self, _: &Unit, _: Range<usize>) -> Result<DeviceLogits> {
+            unreachable!()
+        }
+        fn commit_unit(&mut self, _: &Unit) -> Result<()> {
+            unreachable!()
+        }
+        fn packed_limits(&self) -> Limits {
+            Limits {
+                rows: 128,
+                chunk_rows: 128,
+                max_context: 1024,
+                taps: None,
+            }
+        }
+        fn prefill_packed(
+            &mut self,
+            sequences: &mut [common::PrefillSeq<'_, Placement, NoDraft>],
+            on_logits: &mut dyn FnMut(usize, DeviceLogits) -> MemberOutcome,
+        ) -> Result<Vec<Result<()>>> {
+            (0..sequences.len())
+                .map(|member| {
+                    self.heads += 1;
+                    on_logits(
+                        member,
+                        DeviceLogits {
+                            ptr: std::ptr::null(),
+                            rows: 1,
+                            vocab: 8,
+                            stride: 8,
+                            stream: std::ptr::null_mut(),
+                            greedy: None,
+                        },
+                    )
+                })
+                .collect()
+        }
+        fn verify(
+            &mut self,
+            _: &[(&mut Placement, &[u32])],
+            _: VerifyMode,
+        ) -> Result<DeviceLogits> {
+            unreachable!()
+        }
+        fn accept(&mut self, _: &[common::Verified<'_, Placement, NoDraft, ()>]) -> Result<()> {
+            unreachable!()
+        }
+        fn complete(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// At C>1 the shared scheduler packs concurrent prompts; each member's
+    /// `on_logits` reads its head through `Backend::library()` (retained prompt
+    /// row, first-token probe) while `submit` still holds the execution
+    /// mutably. That read must not borrow the execution.
+    #[test]
+    fn packed_member_head_reads_library_while_submission_holds_execution() -> Result<()> {
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let cfg = ErgoConfig::from_hf(&cuteafd_loader::plan::testing::ergo_config())?;
+        let shape = Shape {
+            unit_rows: 128,
+            waves: 3,
+            context: 1024,
+            slots: 4,
+            decode_rows: 64,
+            host_prefix_bytes: 0,
+        };
+        shape.validate()?;
+        let adapter = Adapter {
+            cfg: &cfg,
+            caches: &[],
+            readers: vec![],
+            execution: RefCell::new(PackedHeads {
+                library: &library,
+                heads: 0,
+            }),
+            library: &library,
+            shape,
+            packing: PackingMode::Unrestricted,
+            profile: RefCell::new([0.; 2]),
+        };
+        let mut pool = RefPagePool::new(32, 64);
+        let mut p_a = Placement {
+            slot: 0,
+            pages: pool.alloc(1)?,
+            len: 0,
+        };
+        let mut p_b = Placement {
+            slot: 1,
+            pages: pool.alloc(1)?,
+            len: 0,
+        };
+        let (mut d0, mut d1) = (NoDraft, NoDraft);
+        let (t_a, t_b) = (vec![1u32; 40], vec![2u32; 50]);
+        let mut seqs = [
+            common::PrefillSeq {
+                placement: &mut p_a,
+                tokens: &t_a,
+                start: 0,
+                next: None,
+                draft: &mut d0,
+                neural: false,
+            },
+            common::PrefillSeq {
+                placement: &mut p_b,
+                tokens: &t_b,
+                start: 0,
+                next: None,
+                draft: &mut d1,
+                neural: false,
+            },
+        ];
+        let mut read = 0;
+        let outcomes = common::Backend::prefill_packed(&adapter, &mut seqs, &pool, &mut |_, _| {
+            assert!(std::ptr::eq(common::Backend::library(&adapter), &library));
+            read += 1;
+            Ok(Ok(()))
+        })?;
+        assert_eq!(outcomes.len(), 2);
+        assert!(outcomes.iter().all(Result::is_ok));
+        assert_eq!((read, adapter.execution.borrow().heads), (2, 2));
         Ok(())
     }
 }
