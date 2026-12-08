@@ -140,9 +140,9 @@ impl<'a> BmsRank<'a> {
                     "{family} BMS gathered staging of rank {} is not on GPU {}", context.rank, device.id);
                 let MlaPrograms { seals, .. } = bind_mla(device, programs, &bms.shared, bms.owner, owners.rows)?;
                 let list = {
-                let _owner = cuteafd_ffi::memory_ledger::owner(cuteafd_core::KV_BMS_SEAL_LIST_OWNER);
-                Allocation::new(device, seal_bytes, Tag::workspace("hy4/bms-gathered-seal-list"))?
-            };
+                    let _owner = cuteafd_ffi::memory_ledger::owner(cuteafd_core::KV_BMS_SEAL_LIST_OWNER);
+                    Allocation::new(device, seal_bytes, Tag::workspace("hy4/bms-gathered-seal-list"))?
+                };
                 // SAFETY: as above; the gathered staging is the rank's admitted context staging,
                 // which the engine's rank outlives this sealer with (`RankRuntime` field order).
                 let rank = unsafe { RankSealer::mla(device, stream.raw, seals, list.buffer, stride,
