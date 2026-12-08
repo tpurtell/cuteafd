@@ -3324,8 +3324,8 @@ mod tests {
                 window_per_qp: 64,
                 warmup_trials: 1,
                 timed_trials: 2,
-                engram_batches: vec![4, 32, 256],
-                kv_sizes: vec![4096, 8192],
+                engram_batches: vec![4, 256, 11_008],
+                kv_sizes: vec![41_984, 91_136],
                 kv_batch: 4,
                 rank_counts: vec![1, 2, 6],
                 write_inflight_limits: vec![Some(1_048_576), Some(2_097_152), None],
@@ -3342,7 +3342,7 @@ mod tests {
             auth_token: None,
             mock: true,
             mock_ranks: 6,
-            mock_arena_bytes: 2 * 1024 * 1024, // 2 MiB THP-aligned >= 4 * 8192 B
+            mock_arena_bytes: 4 * 1024 * 1024, // 4 MiB THP-aligned >= 11,008 * 264 B and 4 * 91,136 B
             mock_options: MockSimulationOptions::default(),
         }
     }
@@ -3369,8 +3369,8 @@ mod tests {
         assert_eq!(s1.kv_cells.len(), 4);
         assert!(s1.engram_cells.iter().all(|c| c.summary.all_bytes_verified));
         assert!(s1.kv_cells.iter().all(|c| c.summary.all_bytes_verified));
-        assert_eq!(s1.engram_cells[2].batch_per_rank, 256);
-        assert_eq!(s1.engram_cells[2].samples[0].total_ops, 6 * 256);
+        assert_eq!(s1.engram_cells[2].batch_per_rank, 11_008);
+        assert_eq!(s1.engram_cells[2].samples[0].total_ops, 6 * 11_008);
 
         // Suite 2: 1, 2, and 6 ranks * 2 KV sizes = 6 congestion cells, with captured sysfs deltas.
         let s2 = results.suite2_write_congestion.as_ref().unwrap();

@@ -470,10 +470,9 @@ mod tests {
                 check("b_v1", &[528, 656], records[0], None, draft, split);
             }
         }
-        // 3. Full cross-product of schema/geometry x SWA x splits over representative KV/draft pairs.
-        let rep_kv = [records[0], records[1], *records.last().unwrap()];
+        // 3. Full cross-product of schema/geometry x every KV record x SWA x sample drafts x splits.
         for (schema, geometry) in schemas {
-            for kv in rep_kv {
+            for &kv in &records {
                 for swa in swas {
                     for draft in sample_drafts {
                         for split in splits {

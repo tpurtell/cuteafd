@@ -72,7 +72,7 @@ fn is_word_byte(b: u8) -> bool {
 fn lex(source: &str) -> Result<Vec<(Token<'_>, usize)>, String> {
     let bytes = source.as_bytes();
     let len = bytes.len();
-    let (mut out, mut at, mut line) = (Vec::with_capacity(len / 6), 0usize, 1usize);
+    let (mut out, mut at, mut line) = (Vec::with_capacity((len / 16).min(1024)), 0usize, 1usize);
     while at < len {
         let b = bytes[at];
         let start = line;

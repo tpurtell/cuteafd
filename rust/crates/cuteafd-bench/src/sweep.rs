@@ -1923,15 +1923,40 @@ mod tests {
                             }
                             let path = line.split_whitespace().nth(1).unwrap().to_string();
                             let mut length = 0;
+                            let mut aborted = false;
                             loop {
-                                line.clear(); reader.read_line(&mut line).unwrap();
+                                line.clear();
+                                let n = loop {
+                                    match reader.read_line(&mut line) {
+                                        Ok(n) => break n,
+                                        Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                                            if stop_conn.load(Ordering::Relaxed) { aborted = true; break 0; }
+                                        }
+                                        Err(_) if stop_conn.load(Ordering::Relaxed) => { aborted = true; break 0; }
+                                        Err(e) => panic!("{e}"),
+                                    }
+                                };
+                                if aborted || n == 0 { aborted = true; break; }
                                 if line == "\r\n" { break; }
                                 if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
                                     length = value.trim().parse::<usize>().unwrap();
                                 }
                             }
+                            if aborted { break; }
                             bytes.resize(length, 0);
-                            reader.read_exact(&mut bytes).unwrap();
+                            let mut filled = 0;
+                            while filled < length {
+                                match reader.read(&mut bytes[filled..]) {
+                                    Ok(0) => { aborted = true; break; }
+                                    Ok(n) => filled += n,
+                                    Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                                        if stop_conn.load(Ordering::Relaxed) { aborted = true; break; }
+                                    }
+                                    Err(_) if stop_conn.load(Ordering::Relaxed) => { aborted = true; break; }
+                                    Err(e) => panic!("{e}"),
+                                }
+                            }
+                            if aborted { break; }
                             let body: Value = if bytes.is_empty() { Value::Null } else { serde_json::from_slice(&bytes).unwrap() };
                             let chat_body = if path == "/v1/bench/probe" { &body["body"] } else { &body };
                             let count = || {

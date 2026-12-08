@@ -1604,11 +1604,8 @@ mod tests {
         // Real sealed V4.1 metadata tests buckets and role counts without external files/network.
         let panel: RawPanel = serde_json::from_str(include_str!("../../../../set/deepseek_v41/v2_20261005/windows.json")).unwrap();
         for raw in panel.windows {
-            let scored = &raw.roles[raw.score_from..];
-            let mut roles = Vec::with_capacity(scored.len() + 1);
-            roles.push("ctx".to_owned());
-            roles.extend(scored.iter().cloned());
-            let positions = (1..=scored.len()).map(|pos| CompactPosition {
+            let roles = raw.roles;
+            let positions = (raw.score_from..roles.len()).map(|pos| CompactPosition {
                 pos, next:0, next_lp:0.0, top:vec![Top{id:0,lp:0.0}], tail_lp:f64::NEG_INFINITY }).collect();
             reference.windows.push(Window {
                 id: raw.id,
@@ -1616,7 +1613,7 @@ mod tests {
                 bucket: raw.bucket,
                 tokens: vec![0u32; roles.len()],
                 roles,
-                score_from: 1,
+                score_from: raw.score_from,
                 top_k: 1,
                 media: Vec::new(),
                 positions,
