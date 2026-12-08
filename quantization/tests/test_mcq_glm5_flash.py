@@ -305,7 +305,7 @@ def test_audit_checks_the_vision_tower_against_the_vendor_module(snapshot, tmp_p
 def test_the_identity_pins_the_transformers_source_the_adapter_executes(adapter, monkeypatch, tmp_path):
     from transformers.models.glm5_next import modeling_glm5_next
     names = [Path(path).name for path in adapter.numeric_files]
-    assert names == ["glm5_flash.py", "configuration_glm5_next.py", "modeling_glm5_next.py"]
+    assert names == ["glm5_flash.py", "kda.py", "configuration_glm5_next.py", "modeling_glm5_next.py"]
     lock = __import__("json").loads((fork.REPOSITORY / "third_party/transformers.lock.json").read_text())
     assert adapter.pins() == dict(transformers=dict(revision=lock["revision"],
                                                     source_tree_sha256=lock["source_tree_sha256"]))
