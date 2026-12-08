@@ -408,7 +408,8 @@ fn inkling_bms_private_actual_mini_host_prefix_owners() -> anyhow::Result<()> {
         assert_eq!(cache.global_slots.len(), 8);
         let page = rank.bms.geometry.page;
         assert!(page.header > 0);
-        assert_eq!(cache.page_bytes, 64 * page.record + page.header);
+        assert_eq!(page.headers(), 4);
+        assert_eq!(cache.page_bytes, 64 * page.record + 4 * page.header);
         let page_bytes = (cache.global_slots.len() * cache.page_bytes) as u64;
         let staging = rank.bms.staging.slot_bytes()?;
         assert_eq!(cache.sequence_bytes, rank.base_mark_bytes + staging);
