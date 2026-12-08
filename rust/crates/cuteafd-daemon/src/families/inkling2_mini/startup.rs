@@ -92,14 +92,20 @@ pub(crate) fn prepare<'a>(
 /// Separate private preparation and request-owner constructor. No public
 /// launch entry may create this solved witness.
 pub(crate) struct PreparedBms<'a> {
-    pub prepared: Prepared<'a>,
+    prepared: Prepared<'a>,
+    programs:&'a Programs<'a>,
+    owners_started:bool,
     solved: cuteafd_loader::families::inkling2::bms_plan::SolvedMini,
 }
 impl<'a> PreparedBms<'a> {
-    pub(crate) fn request_owners(&self,programs:&Programs<'a>,
+    pub(crate) fn request_owners(&mut self,
         stream:std::rc::Rc<crate::shared::memory::device::Stream<'a>>)->Result<super::owners::RequestOwners<'a>> {
+        ensure!(!self.owners_started,"Mini BMS request owners already started");
+        let programs=self.programs;
         ensure!(self.prepared.runtime.gpus.len()==1 && self.prepared.runtime.gpus[0].device==stream.device.id
             && std::ptr::eq(stream.device.library,programs.library()),"Mini BMS stream differs from preweight witness");
+        super::owners::RequestOwners::validate_bms(programs,&self.solved)?;
+        self.owners_started=true;
         super::owners::RequestOwners::new_bms(programs,stream,&self.solved)
     }
 }
@@ -107,7 +113,7 @@ pub(crate) fn prepare_bms_candidate<'a>(library:&'a NativeLibrary,programs:&'a P
     checkpoint:&Checkpoint,cfg:&Inkling2MiniConfig,options:Options<'_>)->Result<PreparedBms<'a>> {
     let revision=cuteafd_loader::families::inkling2::bms_plan::pinned_revision()?;
     let (prepared,solved)=prepare_target(library,programs,checkpoint,cfg,options,Some(&revision))?;
-    Ok(PreparedBms {prepared,solved:solved.context("private Mini BMS solve absent")?})
+    Ok(PreparedBms {prepared,programs,owners_started:false,solved:solved.context("private Mini BMS solve absent")?})
 }
 fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkpoint:&Checkpoint,
     cfg:&Inkling2MiniConfig,options:Options<'_>,bms_revision:Option<&str>)
@@ -116,6 +122,7 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
     let bms_layout=bms_revision.map(|_|bms_plan::guard(options.kv_format,options.decode_graphs,
         options.drafter.is_some()||options.dflash.is_some(),options.vision.vision)).transpose()?;
     if let Some(layout)=bms_layout {
+        ensure!(std::ptr::eq(library,programs.library()),"Mini BMS library/program role mismatch");
         ensure!(!options.prewarm_graphs,"private Mini BMS excludes graph prewarm");
         validate(&Options{kv_format:bms_plan::base_format(layout)?,..options},cfg)?;
     } else {validate(&options,cfg)?;}

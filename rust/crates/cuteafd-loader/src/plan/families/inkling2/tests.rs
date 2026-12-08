@@ -1112,7 +1112,7 @@ fn inkling_bms_private_full_solver_small_tp1_tp2() -> anyhow::Result<()> {
     use crate::placement::{AttentionPlacement, Onboard, ResidentWeights};
     use crate::placement::planner::{Operation, PrefillShape, Recipe, ComponentKind, Location};
     use cuteafd_core::GqaRowServingLayout as L;
-    let (dir,config,_)=fixture_with_geometry(Fixture::Mxfp8,4,2,true);
+    let (dir,config,_)=fixture_with_geometry(Fixture::Mxfp8,384,8,true);
     let cfg=Inkling2Config::from_hf(&config)?;
     let checkpoint=Checkpoint::open(dir.path())?;
     let catalog=crate::read_expert_catalog(dir.path())?;
@@ -1126,7 +1126,7 @@ fn inkling_bms_private_full_solver_small_tp1_tp2() -> anyhow::Result<()> {
                 checkpoint:&checkpoint,catalog:&catalog,cfg:&cfg,kv_format:global,swa_format:L::I8,drafter:None,
                 manifest_path:None,manifest:Some(manifest.clone()),
                 coordinator:Coordinator::Measured {samples:vec![(96<<30,96<<30,95<<30);gpus],loaded_code:vec![0;gpus]},
-                attention:AttentionPlacement::Heads,spark_ranks:2,spark_bytes:100<<30,
+                attention:AttentionPlacement::Heads,spark_ranks:2,spark_bytes:1<<40,
                 prefill:shape,decode_graphs:false,decode_rows:64,context_tokens:4096,pool_tokens:Some(8192),target_pool_tokens:None,
                 sequences:4,host:(512<<30,480<<30),host_cache_bytes:Some(512<<20),prefix_entries:8,prefix_mark_budget:2<<30,
                 replies:cuteafd_core::spark_reply::SparkReplyFormats::default(),
@@ -1159,6 +1159,9 @@ fn inkling_bms_private_full_solver_small_tp1_tp2() -> anyhow::Result<()> {
             }
             let solved=prepared.admit(req)?;
             solved.candidate().validate_solved(solved.solved())?;
+            let mut bad=solved.solved().clone();
+            bad.facts.allocations.iter_mut().find(|a|a.id=="inkling2.kv.5.0.records").unwrap().bytes -= 1;
+            assert!(solved.candidate().validate_solved(&bad).is_err());
             assert_eq!(solved.solved().pool_tokens,8192);
             for rank in 0..gpus {
                 let location=Location::coordinator(rank as u8);

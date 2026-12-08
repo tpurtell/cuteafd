@@ -316,6 +316,9 @@ fn inkling_bms_private_full_solver_mini() -> anyhow::Result<()> {
         assert_eq!(component.bytes.at(97)?,crate::placement::planner::sm120_request_backing(97*page)?);
         let solved=prepared.admit(req)?;
         solved.candidate().validate_solved(solved.solved())?;
+        let mut bad=solved.solved().clone();
+        bad.facts.allocations.retain(|a|a.id!="inkling2_mini.cache.0.bms_seal_list.upload");
+        assert!(solved.candidate().validate_solved(&bad).is_err());
         assert_eq!(solved.solved().pool_tokens,8192);
     }
     Ok(())

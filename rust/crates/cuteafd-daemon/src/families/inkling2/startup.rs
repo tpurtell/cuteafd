@@ -76,19 +76,25 @@ pub(crate) fn prepare<'a>(library: &'a NativeLibrary, programs: &'a Programs<'a>
 /// Separate opt-in *private* preparation, never reached by public launch.
 /// Retains native module handles and exact solve through request-owner bind.
 pub(crate) struct PreparedBms<'a> {
-    pub prepared:Prepared<'a>,
+    prepared:Prepared<'a>,
+    programs:&'a Programs<'a>,
+    owners_started:bool,
     solved:cuteafd_loader::families::inkling2::bms_plan::SolvedSmall,
 }
 impl<'a> PreparedBms<'a> {
-    pub(crate) fn request_owners(&self,programs:&Programs<'a>,streams:&[std::rc::Rc<crate::shared::memory::device::Stream<'a>>])
+    pub(crate) fn request_owners(&mut self,streams:&[std::rc::Rc<crate::shared::memory::device::Stream<'a>>])
         ->Result<Vec<super::owners::RequestOwners<'a>>> {
+        ensure!(!self.owners_started,"Inkling BMS request owners already started");
+        let programs=self.programs;
         ensure!(streams.len()==self.solved.candidate().ranks.len()
+            && streams.len()==self.prepared.runtime.gpus.len()
             && streams.iter().zip(&self.prepared.runtime.gpus).all(|(s,g)|s.device.id==g.device
                 && std::ptr::eq(s.device.library,programs.library())),
             "Inkling BMS rank streams differ from pre-weight witnesses");
         // Preflight every linked rank and solved owner before allocating any.
         self.solved.candidate().validate_solved(self.solved.solved())?;
-        for rank in &self.solved.candidate().ranks {rank.require_linked_programs(programs)?;}
+        for rank in 0..streams.len() {super::owners::RequestOwners::validate_bms(programs,&self.solved,rank)?;}
+        self.owners_started=true;
         streams.iter().enumerate().map(|(rank,stream)|
             super::owners::RequestOwners::rank_bms(programs,stream.clone(),&self.solved,rank)).collect()
     }
@@ -97,7 +103,7 @@ pub(crate) fn prepare_bms_candidate<'a>(library:&'a NativeLibrary,programs:&'a P
     cfg:&Inkling2Config,options:Options<'_>)->Result<PreparedBms<'a>> {
     let revision=cuteafd_loader::families::inkling2::bms_plan::pinned_revision()?;
     let (prepared,solved)=prepare_target(library,programs,checkpoint,cfg,options,Some(&revision))?;
-    Ok(PreparedBms {prepared,solved:solved.context("private BMS solve absent")?})
+    Ok(PreparedBms {prepared,programs,owners_started:false,solved:solved.context("private BMS solve absent")?})
 }
 fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkpoint:&Checkpoint,
     cfg:&Inkling2Config,options:Options<'_>,bms_revision:Option<&str>)
@@ -106,6 +112,7 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
     let bms_layout=bms_revision.map(|_|bms_plan::guard(options.kv_format,options.decode_graphs,
         options.drafter.is_some(),options.vision.vision)).transpose()?;
     if let Some(layout)=bms_layout {
+        ensure!(std::ptr::eq(library,programs.library()),"Inkling BMS library/program role mismatch");
         validate(&Options{kv_format:bms_plan::base_format(layout)?,..options},cfg)?;
     } else {validate(&options,cfg)?;}
     cfg.release_geometry()?;

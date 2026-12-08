@@ -155,11 +155,14 @@ impl SolvedMini {
 
 #[cfg(test)]
 pub(crate) fn test_manifest()->Result<std::sync::Arc<Value>> {
-    // Both sets are actual exported header/ABI receipts. This CPU-test
-    // combination supplies selected roles only; not a publication or DSO.
+    // Both sets are actual exported header/ABI receipts from the same
+    // compact pin. This CPU-test combination supplies selected roles only;
+    // it is not a publication or DSO.
     let mut bms:Value=serde_json::from_str(include_str!("../../../tests/fixtures/inkling2_bms_records.json"))?;
-    let old:Value=serde_json::from_str(include_str!("../../../tests/fixtures/inkling2_integer_records.json"))?;
+    let base:Value=serde_json::from_str(include_str!("../../../tests/fixtures/inkling2_bms_base_records.json"))?;
+    ensure!(bms["sparkinfer_revision"]==base["sparkinfer_revision"] && bms["capability"]==base["capability"],
+        "test native receipts differ in provenance");
     bms["programs"].as_array_mut().context("missing BMS records")?
-        .extend(old["programs"].as_array().context("missing ordinary records")?.iter().cloned());
+        .extend(base["programs"].as_array().context("missing ordinary records")?.iter().cloned());
     Ok(std::sync::Arc::new(bms))
 }

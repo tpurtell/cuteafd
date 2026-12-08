@@ -512,8 +512,8 @@ impl<'a> RequestOwners<'a> {
 
     /// Private startup only: all solved BMS payloads and every unchanged
     /// unit buffer/retained upload are checked before the first allocation.
-    pub(crate) fn new_bms(programs:&cuteafd_ffi::programs::Programs<'a>,
-        stream:Rc<Stream<'a>>, solved:&cuteafd_loader::families::inkling2::bms_plan::SolvedMini)->Result<Self> {
+    pub(crate) fn validate_bms(programs:&cuteafd_ffi::programs::Programs<'a>,
+        solved:&cuteafd_loader::families::inkling2::bms_plan::SolvedMini)->Result<()> {
         use cuteafd_loader::placement::planner::Location;
         let cfg=&solved.inputs().cfg;
         let candidate=solved.candidate();
@@ -539,6 +539,14 @@ impl<'a> RequestOwners<'a> {
             check(&format!("{prefix}.uploads"),unit.upload_shape(cfg,
                 rank_plan.shape.sequences.min(unit.rows))?.capacity_bytes()?,Location::PINNED)?;
         }
+        Ok(())
+    }
+
+    pub(crate) fn new_bms(programs:&cuteafd_ffi::programs::Programs<'a>,
+        stream:Rc<Stream<'a>>,solved:&cuteafd_loader::families::inkling2::bms_plan::SolvedMini)->Result<Self> {
+        Self::validate_bms(programs,solved)?;
+        let rank_plan=&solved.candidate().ranks[0];
+        let cfg=&solved.inputs().cfg;
         let cache=Rc::new(super::cache::CacheBank::new_bms_candidate(programs,stream.clone(),cfg,rank_plan)?);
         let decode=UnitOwner::new_bms_candidate(stream.clone(),cfg,rank_plan,true)?;
         let prefill=UnitOwner::new_bms_candidate(stream.clone(),cfg,rank_plan,false)?;
