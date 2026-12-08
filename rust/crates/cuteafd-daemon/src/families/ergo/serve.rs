@@ -134,6 +134,47 @@ pub(crate) struct ServeArgs {
     #[command(flatten)]
     pub console: crate::shared::console::ConsoleArgs,
 }
+/// The private observer needs an uncaptured baseline and fresh output paths.
+/// Check the actual shared prewarm policy and every planned rank's path before
+/// opening any checkpoint or allocating owners. The observer still opens with
+/// `create_new` at attach, protecting against races after this read-only check.
+fn validate_reserve_census_config(
+    prewarm: bool,
+    census: bool,
+    trace: Option<&Path>,
+    control_set: bool,
+    ranks: usize,
+) -> Result<()> {
+    ensure!(!prewarm, "Ergo reserve census requires GRAPH_PREWARM=off");
+    let trace = trace.filter(|_| census && !control_set).context(
+        "Ergo reserve census requires PROFILE=census + GRAPH_TRACE without an arm switch",
+    )?;
+    ensure!(
+        trace.is_absolute() && trace.file_name().is_some(),
+        "Ergo reserve census GRAPH_TRACE must be an absolute file path: {}",
+        trace.display()
+    );
+    ensure!(
+        trace.parent().is_some_and(Path::is_dir),
+        "Ergo reserve census GRAPH_TRACE parent directory missing: {}",
+        trace.display()
+    );
+    for rank in 0..ranks {
+        let output = super::graphs::reserve_census_path(trace, rank);
+        match std::fs::symlink_metadata(&output) {
+            Ok(_) => anyhow::bail!(
+                "Ergo reserve census output already exists; use a fresh GRAPH_TRACE: {}",
+                output.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).with_context(|| {
+                format!("check Ergo reserve census output {}", output.display())
+            }),
+        }
+    }
+    Ok(())
+}
+
 impl ServeArgs {
     fn devices(&self) -> Vec<i32> {
         std::iter::once(self.device)
@@ -147,10 +188,13 @@ impl ServeArgs {
     fn validate(&self) -> Result<ErgoKvFormats> {
         if self.graph_reserve_census {
             ensure!(self.decode_graphs(), "Ergo reserve census requires decode graphs");
-            ensure!(crate::shared::decode_graph::census::enabled()
-                && std::env::var_os("CUTEAFD_GRAPH_TRACE").is_some()
-                && std::env::var_os("CUTEAFD_GRAPH_CENSUS_CONTROL").is_none(),
-                "Ergo reserve census requires PROFILE=census + GRAPH_TRACE without an arm switch");
+            validate_reserve_census_config(
+                crate::shared::decode_graph::prewarm_enabled(),
+                crate::shared::decode_graph::census::enabled(),
+                std::env::var_os("CUTEAFD_GRAPH_TRACE").as_deref().map(Path::new),
+                std::env::var_os("CUTEAFD_GRAPH_CENSUS_CONTROL").is_some(),
+                self.devices().len(),
+            )?;
         }
         let devices = self.devices();
         ensure!(
@@ -1200,6 +1244,61 @@ mod tests {
         exact.validate()?;
         // Exact packing keeps the default multi-wave prefill units.
         assert_eq!(exact.prefill()?, automatic.prefill()?);
+        Ok(())
+    }
+
+    #[test]
+    fn private_reserve_census_preflight_rejects_invalid_config_without_creating_files() -> Result<()> {
+        // Explicit configuration values keep this CPU test independent of
+        // the process-global graph policy and cached census environment.
+        let dir = tempfile::tempdir()?;
+        let trace = dir.path().join("census.jsonl");
+        let validate = |prewarm, census, path, control_set, ranks| {
+            validate_reserve_census_config(prewarm, census, path, control_set, ranks)
+        };
+        assert!(validate(true, true, Some(&trace), false, 1)
+            .unwrap_err().to_string().contains("GRAPH_PREWARM=off"));
+        for (census, path, control) in [
+            (false, Some(trace.as_path()), false),
+            (true, None, false),
+            (true, Some(trace.as_path()), true),
+        ] {
+            assert!(validate(false, census, path, control, 1)
+                .unwrap_err().to_string().contains("PROFILE=census + GRAPH_TRACE"));
+        }
+        for path in [Path::new("relative.jsonl"), Path::new("/")] {
+            assert!(validate(false, true, Some(path), false, 1)
+                .unwrap_err().to_string().contains("absolute file path"));
+        }
+        let missing = dir.path().join("missing/census.jsonl");
+        assert!(validate(false, true, Some(&missing), false, 1)
+            .unwrap_err().to_string().contains("parent directory missing"));
+
+        validate(false, true, Some(&trace), false, 2)?;
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 0);
+        let rank0 = super::super::graphs::reserve_census_path(&trace, 0);
+        let rank1 = super::super::graphs::reserve_census_path(&trace, 1);
+        assert_eq!(rank0, dir.path().join("census.ergo-reserve-rank-0.jsonl"));
+        assert_eq!(rank1, dir.path().join("census.ergo-reserve-rank-1.jsonl"));
+        std::fs::write(&rank1, "prior evidence")?;
+        validate(false, true, Some(&trace), false, 1)?;
+        assert!(validate(false, true, Some(&trace), false, 2)
+            .unwrap_err().to_string().contains("already exists"));
+        assert_eq!(std::fs::read_to_string(&rank1)?, "prior evidence");
+        std::fs::create_dir(&rank0)?;
+        assert!(validate(false, true, Some(&trace), false, 1)
+            .unwrap_err().to_string().contains("already exists"));
+        assert!(rank0.is_dir());
+
+        // `exists()` would miss a dangling symlink, but create_new refuses it.
+        #[cfg(unix)]
+        {
+            std::fs::remove_dir(&rank0)?;
+            std::os::unix::fs::symlink(dir.path().join("missing"), &rank0)?;
+            assert!(validate(false, true, Some(&trace), false, 1)
+                .unwrap_err().to_string().contains("already exists"));
+            assert!(std::fs::symlink_metadata(&rank0)?.file_type().is_symlink());
+        }
         Ok(())
     }
 

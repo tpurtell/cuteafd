@@ -33,6 +33,11 @@ pub(super) const SITES: &decode_graph::sites::Table = &[(
      outside capture",
 )];
 
+/// Keep early CLI preflight and the observer's create_new path identical.
+pub(super) fn reserve_census_path(trace: &std::path::Path, rank: usize) -> std::path::PathBuf {
+    trace.with_extension(format!("ergo-reserve-rank-{rank}.jsonl"))
+}
+
 pub(super) fn spans() -> bool {
     decode_graph::sites::spans(SITES, "ergo.segment", false)
 }
@@ -483,8 +488,7 @@ impl<'a> JoinedGraphs<'a> {
             let info = device.library.cuda_device_info(device.id)?;
             ensure!(info.compute_capability_major == 12 && info.compute_capability_minor == 0,
                 "Ergo reserve census requires SM120");
-            let output = std::path::PathBuf::from(&path)
-                .with_extension(format!("ergo-reserve-rank-{}.jsonl", rank.rank));
+            let output = reserve_census_path(std::path::Path::new(&path), rank.rank);
             let observer = DiagnosticObserver::to_file(ObserverConfig {
                 session_id: session_id.clone(),
                 family: "ergo".into(),
