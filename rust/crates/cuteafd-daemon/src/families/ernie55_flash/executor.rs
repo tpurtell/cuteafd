@@ -1349,22 +1349,24 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
     /// P2P. The peer's prefix copies (COW tail copies, captures, host offload) are ordered only
     /// against the peer's own stream, so once both ranks enqueued their seals both streams join
     /// (`fence_section`: both events recorded before either wait): every later copy or step on
-    /// either rank follows every seal of its pages. If a rank fails part way, both streams drain
-    /// before the error returns, so no partially enqueued seal outlives the failed commit.
+    /// either rank follows every seal of its pages. The whole commit (seals and join) runs under
+    /// the pair's terminal guard, as a submission does: a rank failing part way, a failed join or
+    /// an unwind leaves the pair terminal through its terminal sequence (abort published, both
+    /// ranks drained, the module quarantined if a drain fails), so no partially enqueued P2P seal
+    /// outlives the failed commit and the scheduler retires the pair rather than continuing.
+    /// Without ContextSplit each rank seals only its own bank, as before.
     pub(super) fn seal(&mut self, site: crate::shared::bms_seal::SealSite, seals: &[crate::shared::bms_seal::BmsSeal])
         -> Result<()> {
         use crate::shared::bms_seal::BmsPageSealer;
-        let result = self.ranks.iter().try_for_each(|rank|
+        let seal_ranks = |pair: &Self| pair.ranks.iter().try_for_each(|rank|
             rank.sealer().context("ERNIE BMS commit seal without a bound sealer")?.seal(site, seals));
-        if self.ranks[0].cache.context_rank().is_none() { return result; }
-        if let Err(error) = result {
-            for rank in &self.ranks {
-                if let Err(drain) = rank.stream.drain() { tracing::error!(%drain, "draining ERNIE ranks after a failed BMS seal"); }
-            }
-            return Err(error);
-        }
-        self.fence_section()?;
-        self.ledger.fenced();
+        if self.ranks[0].cache.context_rank().is_none() { return seal_ranks(self); }
+        self.require_live()?;
+        let mut guard = PairSubmission { owner: self, complete: false };
+        seal_ranks(guard.owner)?;
+        guard.owner.fence_section()?;
+        guard.owner.ledger.fenced();
+        guard.complete = true;
         Ok(())
     }
 

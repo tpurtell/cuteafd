@@ -597,7 +597,8 @@ impl SectionLayout {
             let stage_tokens = stage_pages * kv::HCA_SOURCE_PAGE;
             backing_planes.extend([
                 ("pack_slots", fp(1)), ("gather_pages", stage_pages * 4),
-                ("staged_mla", stage_tokens * format.record_bytes()),
+                // The gather copies whole units: a BMS unit's four pages with their headers.
+                ("staged_mla", stage_tokens * kv::mla_token_bytes(format)),
                 ("staged_index", stage_tokens * kv::INDEXER_KEY_BYTES),
                 ("merged", bf(64*512)),
                 ("peer_query", decode*64*576*2), ("peer_index_query", decode*64*128*2),
@@ -820,6 +821,33 @@ fn context_staging_and_exchange_match_their_live_geometry() -> Result<()> {
     let latent = layout.mla_operand("latent").unwrap();
     let uv = layout.mla_operand("uv").unwrap();
     assert!(latent.end <= uv.start || uv.end <= latent.start, "single-group prefill UV reads latent while writing its output");
+    Ok(())
+}
+
+/// #482 (review #1404 I1): the ContextSplit gather stages whole 256-row units, so `staged_mla`
+/// holds each staged unit's complete pages: BMS pages with their four 272 B block headers
+/// (`page_stride_bytes`), plain records as before.
+#[test]
+fn context_staged_mla_holds_whole_units_with_their_bms_headers() -> Result<()> {
+    use cuteafd_core::{KV_BMS_SEAL_ROWS, MLA_ROPE_DIMS, MlaKvLayout, PhysicalKvLayout};
+    let (rows, decode) = (128, 64);
+    for context in [4096, 65537usize] {
+        let units = context.div_ceil(kv::HCA_SOURCE_PAGE);
+        for &mla in MlaKvLayout::ALL {
+            let layout = SectionLayout::for_placement(rows, context, 640, 2, 16, Some((mla, decode)), mla.is_bms())?;
+            let staged = layout.backing.view("staged_mla").unwrap().bytes();
+            let pages = units * kv::HCA_SOURCE_PAGE / KV_BMS_SEAL_ROWS;
+            assert_eq!(staged, pages * mla.page_bytes(MLA_ROPE_DIMS, KV_BMS_SEAL_ROWS), "{mla:?}");
+            match mla.bms_page(MLA_ROPE_DIMS, KV_BMS_SEAL_ROWS) {
+                Some(page) => assert_eq!(staged, units * 4 * page.stride(), "{mla:?}"),
+                None => assert_eq!(staged, units * kv::HCA_SOURCE_PAGE * mla.record_bytes(), "{mla:?}"),
+            }
+        }
+        for (mla, unit_stride) in [(MlaKvLayout::I4m, 110_848), (MlaKvLayout::I4mRopeI8, 94_464)] {
+            let layout = SectionLayout::for_placement(rows, context, 640, 2, 16, Some((mla, decode)), true)?;
+            assert_eq!(layout.backing.view("staged_mla").unwrap().bytes(), units * unit_stride);
+        }
+    }
     Ok(())
 }
 

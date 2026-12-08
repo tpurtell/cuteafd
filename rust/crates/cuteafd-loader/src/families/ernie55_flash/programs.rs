@@ -291,7 +291,8 @@ pub fn context_contracts(format: MlaKvLayout) -> Vec<MlaContract> {
         // A BMS record gathers whole 256-row units (4 pages and their headers): `gather_<tag>`.
         if format.is_bms() {
             op(&format!("gather_{}", format.program_tag()), GATHER_POINTERS, with_page(format,
-                json!({"unit_rows":256, "pages_per_unit":4, "index_record_bytes":132, "mode":"context_gather"})))
+                json!({"unit_rows":256, "pages_per_unit":4, "index_record_bytes":132, "mode":"context_gather",
+                    "unit_stride_bytes": 4 * format.page_bytes(cuteafd_core::MLA_ROPE_DIMS, cuteafd_core::KV_BMS_SEAL_ROWS)})))
         } else {
             op("gather", GATHER_POINTERS, json!({"page_rows":256, "index_record_bytes":132}))
         },

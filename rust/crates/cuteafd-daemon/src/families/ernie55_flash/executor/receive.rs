@@ -631,17 +631,23 @@ mod tests {
     }
 
     /// #482: a ContextSplit commit seals on both ranks, then joins both streams (both fence
-    /// events recorded before either wait) and records the fence in the ledger; a rank failing
-    /// part way drains both streams and returns the error without a fence. Without ContextSplit
-    /// the seals are unchanged: no join.
+    /// events recorded before either wait) and records the fence in the ledger, all under the
+    /// pair's submission guard: a rank failing part way, a failed join or an unwind makes the
+    /// pair terminal (review #1404 I2). Without ContextSplit the seals are unchanged: no join.
     #[test]
-    fn context_split_commit_seals_join_both_streams_or_drain_on_failure() {
+    fn context_split_commit_seals_join_both_streams_or_retire_the_pair() {
         let executor = include_str!("../executor.rs").split("#[cfg(test)]").next().unwrap();
         let seal = body(executor, "pub(super) fn seal(");
-        in_order(seal, &["self.ranks.iter().try_for_each(", ".seal(site, seals)",
-            "if self.ranks[0].cache.context_rank().is_none() { return result; }",
-            "if let Err(error) = result {", "for rank in &self.ranks {", "rank.stream.drain()", "return Err(error);",
-            "self.fence_section()?;", "self.ledger.fenced();"]);
+        in_order(seal, &["pair.ranks.iter().try_for_each(", ".seal(site, seals)",
+            "if self.ranks[0].cache.context_rank().is_none() { return seal_ranks(self); }",
+            "self.require_live()?;", "let mut guard = PairSubmission { owner: self, complete: false };",
+            "seal_ranks(guard.owner)?;", "guard.owner.fence_section()?;", "guard.owner.ledger.fenced();",
+            "guard.complete = true;"]);
+        assert!(!seal.contains("drain()"), "a failed commit retires through the terminal sequence");
+        // An incomplete submission is terminal: abort, drain both ranks, quarantine on a failed drain.
+        in_order(body(executor, "impl Drop for PairSubmission"), &["if !self.complete {", "self.owner.terminate();"]);
+        in_order(body(executor, "fn terminate(&mut self)"), &["self.terminal = true;", "peer_split::terminal_sequence(",
+            "self.prefix.drain_ranks()?;", "quarantine_module_after_failed_drain()"]);
         let fence = body(executor, "fn fence_section(");
         in_order(fence, &["for rank in 0..2 {", "self.fence[rank].record(", "for rank in 0..2 {", "cuda_stream_wait_event("]);
         let backend = include_str!("backend.rs").split("#[cfg(test)]").next().unwrap();
