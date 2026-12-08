@@ -442,29 +442,33 @@ def kv_builders(family: str, tp: int, records, *, decode_rows: int, max_rows: in
 
 # The daemon's BMS program stems (``hy4/records.rs``, ``hy4_flash/records.rs``,
 # ``hy4_bms.rs``): the pre-pass, the shared open-page writer and seals, the paged DSA reader,
-# and DFly2's flat K1 pack, attention and recall gather.
+# DFly2's flat K1 pack, attention and recall gather, and on two GPUs ContextSplit's partial
+# readers and page gather.
 BMS_STEMS = ("mla_bms_latent", "mla_bms_open_write_", "mla_bms_seal_", "mla_bms_seal_from_", "mla_dsa_decode_",
-             "mla_rank_norm_pack_", "draft_attention_", "draft_gather_")
+             "mla_rank_norm_pack_", "draft_attention_", "draft_gather_", "mla_dsa_partial_", "paged_staging_gather_kv_")
 
 
 def bms_builders(family: str, tp: int, *, decode_rows: int, max_rows: int):
-    """Opt-in BMS pages (``MLA_KV_CACHE=i4m`` / ``i4m:i8``, RFC #402, #421) on the DSA layers of a
-    one-GPU Hy4 (``hy4``) or Hy4-flash (``hy4f``) launch, after every existing program and before
-    the K2 records of ``kv_builders`` (exported whatever ``--mla-kv-caches`` names): name ->
-    (kv_cache or None, capacity, compiler), exactly the programs the daemon loads, from
-    SparkInfer's opt-in inventory. Two-GPU BMS launches are refused (no ContextSplit page
-    synchronization), so TP2 exports none, and Hy4 takes no ``*_live`` twins. A pin without the
-    Hy4 BMS kernels exports none of them, so a BMS launch keeps failing closed."""
+    """Opt-in BMS pages (``MLA_KV_CACHE=i4m`` / ``i4m:i8``, RFC #402, #421, #483) on the DSA layers
+    of a Hy4 (``hy4`` / ``hy42``) or Hy4-flash (``hy4f`` / ``hy4f2``) launch, after every existing
+    program and before the K2 records of ``kv_builders`` (exported whatever ``--mla-kv-caches``
+    names): stem -> (kv_cache or None, capacity, compiler), exactly the programs the daemon loads,
+    from SparkInfer's opt-in inventory. Two-GPU launches run ContextSplit, so TP2 adds its partial
+    readers and page gather (its recall gather is the TP1 one). Hy4 takes no ``*_live`` twins. A
+    pin without the Hy4 BMS kernels exports none of them, so a BMS launch keeps failing closed."""
     from b12x.integration.cuteafd import hy4_mla
-    if tp != 1 or not hasattr(hy4_mla, "hy4_bms_program_inventory"):
+    if tp not in (1, 2) or not hasattr(hy4_mla, "hy4_bms_program_inventory"):
         return {}
     inventory = hy4_mla.hy4_bms_program_inventory(family=family, tp=tp, include_bms=True, max_rows=max_rows,
                                                   decode_rows=decode_rows, include_live=False)
+    prefix = family if tp == 1 else {"hy4": "hy42", "hy4f": "hy4f2"}[family]
     entries = {}
     for name, (capacity, build) in inventory.items():
-        stem = name.removeprefix(f"{family}_")
+        if not name.startswith(f"{prefix}_"):
+            continue
+        stem = name.removeprefix(f"{prefix}_")
         if stem.startswith(BMS_STEMS):
-            kv_cache = None if stem == "mla_bms_latent" else ("i4m:i8" if stem.endswith("_i4m_i8") else "i4m:bf16")
+            kv_cache = None if stem == "mla_bms_latent" else ("i4m:i8" if "_i4m_i8" in stem else "i4m:bf16")
             entries[stem] = (kv_cache, capacity, build)
     return entries
 
