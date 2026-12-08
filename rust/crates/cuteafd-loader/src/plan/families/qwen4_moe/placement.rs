@@ -107,6 +107,7 @@ pub(super) fn build_shape(
     prefill_waves: usize,
 ) -> Shape {
     Shape {
+        embedding_home: crate::placement::families::qwen4::moe_plan::embedding_home(opts.host_embedding),
         rtx: opts.rtx_bytes.len(),
         sparks: ranks,
         onboard: match opts.resolve_onboard(cfg.layers) {
@@ -137,9 +138,9 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
     let ranks = requested.spark_ranks();
     let gpus = opts.rtx_bytes.len();
     report.bytes_by_owner.clear();
-    if opts.host_embedding {
-        return refused(report, "Qwen4 MoE keeps embed_tokens on the coordinator GPU; --embedding-placement host \
-            is unsupported".into(), "Use --embedding-placement gpu.");
+    if let Err(error) = crate::placement::families::qwen4::moe_plan::require_qualified_embedding(
+        crate::placement::families::qwen4::moe_plan::embedding_home(opts.host_embedding)) {
+        return refused(report, error.to_string(), "Use --embedding-placement gpu.");
     }
     match report.requested_attention {
         None | Some(AttentionPlacement::Layers) => report.attention_placement = AttentionPlacement::Layers,
@@ -256,7 +257,7 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
         if let Ok(avail) = budgets[0].available() {
             let mem = crate::placement::families::qwen4::host::HostMemory { total, available: avail };
             host_for_refusal = crate::placement::families::qwen4::moe_plan::host_owners(
-                cfg, &shape, table, mem, context_for_refusal, ranks > 0,
+                cfg, &shape, table, model.embedding_bytes(shape.embedding_home)?, mem, context_for_refusal, ranks > 0,
             ).ok();
         }
         let code = arches.iter().enumerate().map(|(rank, arch)| {

@@ -416,10 +416,9 @@ pub(super) fn validate_moe_startup_args(
         "Qwen4 MoE whole-engine startup requires all {} layers",
         cfg.layers
     );
-    ensure!(
-        args.token_io.embed_placement == crate::shared::token_io::EmbedPlacement::Gpu,
-        "Qwen4 MoE keeps embed_tokens on coordinator GPU 0; --embedding-placement host is unsupported"
-    );
+    let embedding_home = moe_plan::embedding_home(
+        args.token_io.embed_placement == crate::shared::token_io::EmbedPlacement::Host);
+    moe_plan::require_qualified_embedding(embedding_home)?;
     ensure!(
         !args.fp8_decode && !args.fp8_prefill_w8a8 && !args.mtp_fp8_head,
         "Qwen4 MoE core projections and shared lm_head are BF16-only; disable --fp8-decode / --mtp-fp8-head"
@@ -524,6 +523,7 @@ pub(super) fn validate_moe_startup_args(
     };
     let limit = crate::shared::memory::budget::resident_weight_limit();
     let shape = moe_plan::Shape {
+        embedding_home,
         rtx,
         sparks,
         onboard,
@@ -697,6 +697,7 @@ mod weight_representation_tests {
                 (2, 4, false, 2048, 4),
             ] {
                 let shape = Shape {
+                    embedding_home: cuteafd_loader::placement::planner::EmbeddingHome::Device(0),
                     rtx,
                     sparks,
                     onboard: Some(if sparks == 0 { cfg.layers } else { 0 }),
@@ -717,7 +718,7 @@ mod weight_representation_tests {
                     mount_mode: MountMode::PushGroup,
                     kv_format: cuteafd_core::GqaRowServingLayout::Fp8,
                 };
-                let host: QwenHost = host_owners(&cfg, &shape, 1 << 30, memory, 32_768, sparks > 0)?;
+                let host: QwenHost = host_owners(&cfg, &shape, 1 << 30, 0, memory, 32_768, sparks > 0)?;
                 let pool_pages = 32_768usize / engine::UNIT_ROWS;
                 let pages = pool_pages * engine::UNIT_PAGES;
                 let mut tables = Vec::new();
@@ -959,6 +960,7 @@ mod weight_representation_tests {
         assert_eq!((plan1.shape.rtx, plan1.shape.sparks, plan1.shape.prefill_rows, plan1.shape.prefill_waves, plan1.decode_rows), (1, 0, 4096, 1, 64));
         assert!(plan1.encoder.is_none() && !plan1.shape.mtp && plan1.shape.mount_mode == MountMode::DirectMount);
         assert!(plan1.shape.separate_prefill_slot);
+        assert_eq!(plan1.shape.embedding_home, cuteafd_loader::placement::planner::EmbeddingHome::Device(0));
         let narrow = args(&["--local-experts", "--prefill-rows", "64"])?;
         let narrow_plan = validate_moe_startup_args(&narrow, &cfg, MountMode::DirectMount)?;
         assert_eq!(narrow_plan.shape.prefill_rows, narrow_plan.decode_rows);
@@ -1744,7 +1746,7 @@ impl Opened {
         let media = media()?;
         let MoeLoadedOwners { streams, embedding, model_weights, ple, hybrid, _loader } =
             self.load_moe_owners(args, &plan, push_policy, media, &devices, &programs,
-                &exec.owners, &exec.placement, &exec.onboard_layers, &exec.experts, spark_sessions.as_deref())?;
+                &exec, spark_sessions.as_deref())?;
         let pool = usize::try_from(exec.placement.pool_tokens)?;
         let max_context = crate::shared::context::pool_context(self.cfg.family_id(), context, pool)?;
         // The engine keeps its own stream clones; scope the constructor's rank list so
@@ -1829,15 +1831,29 @@ impl Opened {
         media: crate::shared::experts::rtx::dense::Records,
         devices: &[crate::shared::memory::device::Device<'a>],
         programs: &'a [cuteafd_ffi::programs::Programs<'a>],
-        owners: &[usize], placement: &cuteafd_loader::placement::Placement,
-        onboard_layers: &[usize],
-        admitted_experts: &cuteafd_loader::placement::families::qwen4::moe_plan::AdmittedMoeExperts,
+        exec: &cuteafd_loader::placement::families::qwen4::moe_plan::MoeExecution,
         spark_sessions: Option<&[u64]>)
         -> Result<MoeLoadedOwners<'a>> {
         use crate::shared::{
             experts::rtx::push::{CoordinatorPush, PushPolicy},
             memory::device::{Device, Stream},
+            token_io::EmbedPlacement,
         };
+        use cuteafd_loader::placement::planner::EmbeddingHome;
+        let owners = &exec.owners;
+        let placement = &exec.placement;
+        let onboard_layers = &exec.onboard_layers;
+        let admitted_experts = &exec.experts;
+        ensure!(exec.embedding_home == plan.shape.embedding_home,
+            "Qwen4 MoE embedding startup and admission homes disagree");
+        let gpu_embedding = match exec.embedding_home {
+            EmbeddingHome::Device(0) => true,
+            EmbeddingHome::HostPinned => false,
+            _ => anyhow::bail!("Qwen4 MoE embedding cannot live on a nonzero RTX rank"),
+        };
+        let embed_placement = if gpu_embedding { EmbedPlacement::Gpu } else { EmbedPlacement::Host };
+        ensure!(args.token_io.embed_placement == embed_placement,
+            "Qwen4 MoE embedding requested and admitted homes disagree");
         let streams = devices
             .iter()
             .map(|&device| Ok(std::rc::Rc::new(Stream::new(device)?)))
@@ -1853,7 +1869,7 @@ impl Opened {
             dense: std::rc::Rc::new(crate::shared::experts::rtx::dense::DenseLoad::mount(&self.library)),
             arenas: None,
         };
-        let loader = loader.with_arenas(&self.cfg, owners, &rank_pairs, plan.mtp, false, true)?;
+        let loader = loader.with_arenas(&self.cfg, owners, &rank_pairs, plan.mtp, false, gpu_embedding)?;
         let started = Instant::now();
         let (embedding, model_weights) = match push_policy {
             PushPolicy::Required => {
@@ -1867,7 +1883,7 @@ impl Opened {
                     crate::shared::token_io::TokenEmbedding::load_with(
                         &self.library,
                         self.embed_source()?,
-                        args.token_io.embed_placement,
+                        embed_placement,
                         || Ok(()),
                         |name, bytes| loader.embedding_allocation(name, bytes),
                     )
@@ -1893,7 +1909,7 @@ impl Opened {
                 crate::shared::token_io::TokenEmbedding::load_with(
                     &self.library,
                     self.embed_source()?,
-                    args.token_io.embed_placement,
+                    embed_placement,
                     || {
                         let _scope = cuteafd_ffi::memory_ledger::scope("weights");
                         let _operation = cuteafd_ffi::memory_ledger::load_diagnostic::operation("core-direct-mount");
@@ -1903,6 +1919,16 @@ impl Opened {
                 )?
             }
         };
+        ensure!(embedding.placement() == embed_placement,
+            "Qwen4 MoE loaded embedding differs from admitted home");
+        if gpu_embedding {
+            embedding.validate_residency(devices[0].id, exec.embedding_bytes)?;
+        } else {
+            // Required-push commits pinned landings before this point; verify
+            // every admitted RTX context's alias of that same one backing.
+            embedding.verify_pinned_table(devices, exec.embedding_bytes)?;
+            weights::arena::verify_moe_pinned_core_arenas(&plan.devices, &model_weights, &exec.core_arenas)?;
+        }
         let (projections, head) = model_weights.check_single_residency(false, false)?;
         let expected = cuteafd_loader::families::qwen4::resident::resident_bytes(
             &self.cfg,

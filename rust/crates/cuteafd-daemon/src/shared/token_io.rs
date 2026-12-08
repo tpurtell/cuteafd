@@ -333,6 +333,51 @@ impl<'a> TokenEmbedding<'a> {
         validate_embedding_residency(self.owner().id, self.device_bytes(), device, bytes)
     }
 
+    /// Verify one resident BF16 pinned backing, an acquired landing, and the
+    /// same usable alias in every admitted CUDA context before graph capture.
+    /// This must run after a recorded push has committed, not when recording.
+    pub(crate) fn verify_pinned_table(&self, ranks: &[crate::shared::memory::device::Device<'a>],
+        admitted_bytes: u64) -> Result<()> {
+        use cuteafd_loader::placement::planner::{CoordinatorDevices, Location, PhaseOrder};
+        let ResidentWeight::Host { storage, alias } = &self.table else {
+            anyhow::bail!("admitted host token embedding has no pinned allocation");
+        };
+        ensure!(self.row_fp8.is_none() && self.device_bytes() == 0
+            && self.host_landing.as_ref().is_some_and(|landing|
+                landing.bytes() as u64 == admitted_bytes
+                    && landing.ready.load(std::sync::atomic::Ordering::Acquire)),
+            "host embedding is not the committed admitted BF16 landing");
+        ensure!(storage.buffer.bytes as u64 == admitted_bytes
+            && !storage.buffer.ptr.is_null()
+            && storage.buffer.flags & cuteafd_ffi::CUTEAFD_HOST_BUFFER_FLAG_PINNED != 0
+            && storage.buffer.flags & cuteafd_ffi::CUTEAFD_HOST_BUFFER_FLAG_MAPPED != 0,
+            "host embedding backing differs from admitted pinned bytes");
+        let physical: Vec<_> = ranks.iter().map(|d| d.id).collect();
+        let devices = CoordinatorDevices::new(&physical)?;
+        ensure!(!ranks.is_empty() && ranks.iter().all(|d| std::ptr::eq(d.library, self.library)),
+            "host embedding alias verification requires admitted coordinator devices");
+        let mut census = crate::shared::memory::receipts::Census::default();
+        census.owners(vec![self.table_receipt(devices, "qwen.host", "embedding")?]);
+        ensure!(census.receipts.len() == 1
+            && census.receipts[0].allocation.view.is_none()
+            && census.receipts[0].allocation.location == Location::PINNED
+            && census.receipts[0].allocation.bytes == admitted_bytes
+            && census.receipts[0].address == storage.buffer.ptr as u64,
+            "host embedding receipts must describe exactly one pinned physical owner");
+        for rank in ranks {
+            let mapped = rank.run(|| self.library.cuda_host_buffer_device_alias(storage.buffer))?;
+            // Device gather uses the stored rank0 UVA; do not assume different
+            // virtual addresses can alias it in a peer context.
+            ensure!(mapped.ptr == alias.ptr && !mapped.ptr.is_null()
+                && mapped.bytes as u64 == admitted_bytes && mapped.device_id == rank.id,
+                "host embedding requires one portable device address on all admitted RTX contexts");
+            census.mapped(format!("qwen.host.embedding.mapped.{}", rank.id),
+                census.receipts[0].allocation.id.clone(), mapped, devices)?;
+        }
+        census.normalize(PhaseOrder::TARGET_THEN_DRAFT)?;
+        Ok(())
+    }
+
     pub fn device_gather(&self) -> bool { true }
 
     pub fn vocab(&self) -> usize {

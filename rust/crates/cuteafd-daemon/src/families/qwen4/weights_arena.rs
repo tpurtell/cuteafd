@@ -127,6 +127,27 @@ pub(crate) fn retained_backing_bytes(physical: &[i32], model: &Qwen4Weights<'_>,
     roots.values().try_fold(0u64, |sum, (_, bytes)| sum.checked_add(*bytes).context("Qwen backing bytes overflow"))
 }
 
+/// Match the actual packed backing roots, not their overlapping tensor views,
+/// to the admitted MoE extents. Host placement must never carry an extra device
+/// embedding or an arena that retains the removed embedding suballocation.
+pub(crate) fn verify_moe_pinned_core_arenas(physical: &[i32], model: &Qwen4Weights<'_>,
+    admitted: &[cuteafd_loader::placement::planner::Allocation]) -> Result<()> {
+    use cuteafd_loader::placement::planner::{CoordinatorDevices, PhaseOrder};
+    let devices = CoordinatorDevices::new(physical)?;
+    let mut census = crate::shared::memory::receipts::Census::default();
+    census.owners(model.allocation_receipts(devices)?);
+    census.normalize(PhaseOrder::TARGET_THEN_DRAFT)?;
+    let roots: Vec<_> = census.receipts.iter().filter(|r| r.allocation.view.is_none()).collect();
+    ensure!(roots.len() == admitted.len(), "Qwen4 MoE core arena count differs from admission");
+    for expected in admitted {
+        ensure!(roots.iter().filter(|r| r.allocation.id == expected.id
+            && r.allocation.group == "weight arena"
+            && r.allocation.location == expected.location && r.allocation.bytes == expected.bytes).count() == 1,
+            "Qwen4 MoE core arena {} differs from admitted backing", expected.id);
+    }
+    Ok(())
+}
+
 pub(crate) fn probe(library: &NativeLibrary, physical: &[i32], model: &Qwen4Weights<'_>,
     embedding: &crate::shared::token_io::TokenEmbedding<'_>) -> Result<()> {
     use cuteafd_loader::placement::planner::{CoordinatorDevices, PhaseOrder};
