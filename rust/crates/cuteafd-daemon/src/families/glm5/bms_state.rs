@@ -59,8 +59,9 @@ pub(crate) struct GlmBms<'a> {
     step: RefCell<Option<Step>>,
 }
 
-/// Allocate `bytes` on `device` under the admission owner `owner`, zeroed.
-fn allocate<'a>(device: Device<'a>, owner: &str, bytes: u64, tag: Tag) -> Result<Allocation<'a>> {
+/// Allocate `bytes` on `device` under the admission owner `owner`, zeroed (shared with GLM 5.3
+/// Flash's BMS pages).
+pub(crate) fn allocate<'a>(device: Device<'a>, owner: &str, bytes: u64, tag: Tag) -> Result<Allocation<'a>> {
     let _owner = cuteafd_ffi::memory_ledger::owner(owner);
     let allocation = Allocation::new(device, usize::try_from(bytes)?, tag)?;
     device.run(|| device.library.cuda_zero_bytes(allocation.buffer, allocation.buffer.bytes))?;

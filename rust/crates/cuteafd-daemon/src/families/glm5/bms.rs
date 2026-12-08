@@ -16,8 +16,9 @@
 //! is refused too. Nothing is allocated before that check.
 //!
 //! Stage 1 (#419) serves GLM 5.3 and ML4 BMS pages on one GPU holding every attention layer,
-//! graphless, one unpacked prefill unit at a time ([`Setup`]); every other setup, and every GLM
-//! Flash BMS launch, is refused at the same gate ([`require_launchable`]). The engine side (storage, writer operands, seals)
+//! graphless, one unpacked prefill unit at a time ([`Setup`]); every other setup is refused at the
+//! same gate ([`require_launchable`]), which GLM 5.3 Flash's stage-1 BMS engine shares
+//! (`glm5_flash::bms`). The engine side (storage, writer operands, seals)
 //! is `bms_state`, the per-request staging slots `bms_slots`.
 use crate::shared::bms_kernels::require_exported;
 use crate::shared::bms_seal::{commit_seals, seal_commits, BmsPageSealer, BmsSeal, PrefillSealer};
@@ -105,8 +106,7 @@ impl Setup {
 /// (`glm_producer_bf16`, `{glm,glm2}_stage_rank_pack`, `ml4_rank_pack{,_nope}`), so the bound
 /// open-page writer program is never launched; checkpoints whose plain FP8 attention weights
 /// take the unstaged `glm_producer` and EXLR8 stay refused as for every integer record.
-/// `setup` is `None` for an engine with no BMS wiring at all (GLM 5.3 Flash), which refuses
-/// every BMS launch.
+/// `setup` is `None` for an engine with no BMS wiring at all, which refuses every BMS launch.
 pub(crate) fn require_launchable(family: &'static str, record: MlaKvLayout, raw: &serde_json::Value,
     programs: &[PageProgram], setup: Option<Setup>) -> Result<()> {
     require_programs(family, record, raw, programs)?;
@@ -631,7 +631,7 @@ mod tests {
         }
         let error = require_launchable("glm5", record, &today, &programs, Some(stage_one)).unwrap_err().to_string();
         assert!(error.contains("needs BMS kernels this build does not export"), "{error}");
-        // An engine with no BMS wiring (GLM 5.3 Flash) refuses even the exported programs.
+        // An engine with no BMS wiring refuses even the exported programs.
         let error = require_launchable("glm5_flash", record, &exported(false), &programs, None).unwrap_err().to_string();
         assert!(error.contains("its engine does not stage, write or seal BMS latent pages yet"), "{error}");
         // Every other record launches whatever the setup.
