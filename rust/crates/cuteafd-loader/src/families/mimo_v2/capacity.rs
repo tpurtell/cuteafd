@@ -38,6 +38,8 @@ pub struct MimoCapacityOptions {
     /// The exact context that startup will consume (no silent downgrading).
     pub max_context_tokens: u64,
     pub rings: u64,
+    /// Admitted maximum external prefill call span, not a unit width.
+    pub prefill_span_rows: usize,
     pub mark_slots: u64,
     pub kv_cache: MimoKvFormats,
     /// Logical rank order, independent of physical device id order.
@@ -115,7 +117,12 @@ fn bms_owners(cfg: &MimoV2Config, layers: usize, ranks: usize, options: &MimoCap
     let launch_rows = usize::try_from(launch_rows).map_err(|_| CacheGeometryError::Overflow("MiMo BMS launch rows"))?
         .max(decode_rows);
     let slots = usize::try_from(options.rings).map_err(|_| CacheGeometryError::Overflow("MiMo BMS slots"))?;
-    bms.owners(slots, decode_rows, launch_rows)
+    let prefill_rows = runtime.workspaces.iter().filter(|(_, workspace)| !workspace.decode)
+        .map(|(_, workspace)| workspace.rows).max().unwrap_or(0);
+    let prefill_rows = usize::try_from(prefill_rows).map_err(|_| CacheGeometryError::Overflow("MiMo BMS unit rows"))?;
+    super::bms::prefill_span_rows(options.prefill_span_rows, prefill_rows).map_err(|_| CacheGeometryError::Unsupported {
+        family: "mimo_v2", what: "BMS seal banks require the admitted aligned prefill span" })?;
+    bms.owners(slots, decode_rows, launch_rows, options.prefill_span_rows)
 }
 
 /// This builder intentionally does not invent missing runtime reservations.
@@ -413,6 +420,7 @@ mod tests {
             checkpoint_max_context_tokens: 1 << 20,
             max_context_tokens: 32768,
             rings: 20,
+            prefill_span_rows: 16384,
             mark_slots: 42,
             kv_cache: MimoKvFormats::default(),
             host_prefix_bytes: 64 << 30,
@@ -592,9 +600,10 @@ mod tests {
                     assert_eq!(bms.pool_unit_bytes, page.stride() as u64 + 65 * 4);
                     assert_eq!(k1.pool_unit_bytes, 64 * page.record as u64 + 65 * 4);
                     // Named owners, exact: 20 slots x 1 BMS layer x 64 rows, the seal list of
-                    // 20 slots + 4096 / 64 launch pages, the widest launch's rows.
+                    // bounded prefill span plus commit: 20 + 16384 / 64 + 20 pages,
+                    // and the widest launch's rows (not the span).
                     assert_eq!(charged(bms, "kv bms open pages"), Some(20 * 64 * channels * 2));
-                    assert_eq!(charged(bms, "kv bms seal list"), Some((20 + 64) * 16));
+                    assert_eq!(charged(bms, "kv bms seal list"), Some((20 + 256 + 20) * 8));
                     assert_eq!(charged(bms, "kv bms launch rows"), Some(4096 * channels * 2));
                     assert_eq!(charged(bms, "prefill.bms_slots"), Some(4096 * 4));
                     assert_eq!(charged(bms, "decode.bms_slots"), Some(256));
@@ -612,6 +621,37 @@ mod tests {
                 for (k1, bms) in k1.post_target_kv.iter().zip(&bms.post_target_kv) {
                     assert_eq!(names(bms).len(), names(k1).len() + 3, "BMS owners live with the KV pages");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn bms_span_changes_only_seal_list_owner_not_launch_or_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        write_snapshot(dir.path(), &mimo_flash_config(), &mimo_flash_tensors(), Some(1));
+        let checkpoint = Checkpoint::open(dir.path()).unwrap();
+        let cfg = MimoV2Config::from_hf(&checkpoint.config).unwrap();
+        for ranks in [1, 2] {
+            let mut opts = with_full(options(ranks),
+                cuteafd_core::MimoServingKvLayout::Bms(cuteafd_core::GqaBmsKvLayout::I4m));
+            let wide = mimo_capacity_profiles(&checkpoint, &cfg, weights(ranks), &opts).unwrap();
+            opts.prefill_span_rows = 6144;
+            let narrow = mimo_capacity_profiles(&checkpoint, &cfg, weights(ranks), &opts).unwrap();
+            for (wide, narrow) in wide.steady.devices.iter().zip(&narrow.steady.devices) {
+                assert_eq!(wide.pool_unit_bytes, narrow.pool_unit_bytes);
+                assert_eq!(wide.reservations.len(), narrow.reservations.len());
+                for (wide, narrow) in wide.reservations.iter().zip(&narrow.reservations) {
+                    assert_eq!(wide.name, narrow.name);
+                    if wide.name == cuteafd_core::KV_BMS_SEAL_LIST_OWNER {
+                        assert_eq!(wide.bytes, narrow.bytes + (16384 - 6144) / 64 * 8);
+                    } else {
+                        assert_eq!(wide.bytes, narrow.bytes, "{}", wide.name);
+                    }
+                }
+            }
+            for invalid in [1024, 6145, 16448] {
+                opts.prefill_span_rows = invalid;
+                assert!(mimo_capacity_profiles(&checkpoint, &cfg, weights(ranks), &opts).is_err());
             }
         }
     }

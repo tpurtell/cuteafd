@@ -148,6 +148,14 @@ impl BmsLaunchRows {
 /// The one admission owner of every device seal list.
 pub const KV_BMS_SEAL_LIST_OWNER: &str = "kv bms seal list";
 
+/// The admission owner of a prepared seal bank's retained pinned upload mirror.
+pub const KV_BMS_SEAL_UPLOAD_OWNER: &str = "kv bms seal list upload";
+
+/// Compact prepared seal lists store exactly two i32s per page (its source
+/// and page id), in the staging or launch-row pair of arrays, never both.
+pub const KV_BMS_PREPARED_SEAL_ENTRY_BYTES: usize = 2 * std::mem::size_of::<i32>();
+
+
 /// Bytes one seal-list entry reserves, GQA and MLA alike: four `i32` arrays of `entries` each,
 /// the staging seals' `source_slots` and `page_ids` and the launch-row seals' `token_starts` and
 /// `page_ids`.

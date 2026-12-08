@@ -345,7 +345,7 @@ impl MimoEngine<'_> {
             };
             self.local_graph(rank, ws, key, || {
                 if tap.is_none() { self.norm_full(rank, ws, weight, deltas, rows, first, second)?; }
-                self.attention_on(rank, ws, kv, layer, rows, "m64", tables)?;
+                self.attention_on(rank, ws, kv, layer, rows, "m64", tables, None)?;
                 if w1.is_none() { self.live_ffn(rank, index, ws, layer, bucket, false, bf16_input)?; }
                 Ok(())
             })?;

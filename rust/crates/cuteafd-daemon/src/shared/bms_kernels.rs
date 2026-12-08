@@ -32,7 +32,7 @@
 //!
 //! The names, operands and refusal live in `cuteafd_core` beside the page rules, so a family's
 //! planner refuses the same launch its runtime would.
-use super::bms_seal::{BmsPageSealer, BmsSeal, SealSite, FROM_STAGING};
+use super::bms_seal::{BmsPageSealer, BmsSeal, PrefillSealer, SealSite, FROM_STAGING};
 use crate::shared::memory::device::Device;
 use crate::shared::prefix::PrefixCopies;
 use anyhow::{ensure, Context, Result};
@@ -40,7 +40,7 @@ use cuteafd_core::{BmsMarkSegment, BmsPageLayout, BmsSplitResumeNotSynced, BmsSt
     MlaBmsProgram, MlaKvLayout, MlaSealOwner, KV_BMS_PAGE_VERSION, KV_BMS_SEAL_ROWS};
 use cuteafd_ffi::programs::{BoundProgram, Programs, Scalar};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 
 pub(crate) use cuteafd_core::{bms_seal_name as seal_name, bms_seal_names as seal_names, require_bms_exported as require_exported, KV_BMS_SEAL_FROM_POINTERS as SEAL_FROM_POINTERS,
@@ -537,21 +537,13 @@ impl BmsPageSealer for ProgramSealer<'_> {
                     uploaded[list] = Some(lists.bytes.clone());
                 }
                 drop(uploaded);
-                for plane in layers.iter().flatten() {
-                    // SAFETY: `RankSealer::new`'s contract: the planes are views of this rank's
-                    // pool, staging and launch rows at their programs' extents, live for the
-                    // sealer's lifetime; the list was uploaded above on `stream`.
-                    unsafe {
-                        if staged > 0 {
-                            rank.staging.launch(&[plane.staging, plane.cache, rank.array(0), rank.array(1)],
-                                &[Scalar::I64(rank.staging_slot_stride), Scalar::I64(plane.pages), Scalar::I32(i32::try_from(staged)?)],
-                                rank.stream)?;
-                        }
-                        if launched > 0 {
-                            rank.from_rows.launch(&[plane.rows, plane.cache, rank.array(2), rank.array(3)],
-                                &[Scalar::I64(plane.pages), Scalar::I32(i32::try_from(launched)?)], rank.stream)?;
-                        }
-                    }
+                // SAFETY: `RankSealer::new`'s contract; the list was uploaded above on
+                // this stream, and all of its used entries are within the admitted extent.
+                unsafe {
+                    launch_seal_planes(&rank.staging, &rank.from_rows, layers,
+                        [rank.array(0), rank.array(1), rank.array(2), rank.array(3)],
+                        i32::try_from(staged)?, i32::try_from(launched)?,
+                        rank.staging_slot_stride, rank.stream)?;
                 }
                 // The owner's seal, then the page's transfer, then (the family's) attention.
                 if let Some((sync, layer)) = resumed { sync.sync(layer, &lists.staged)?; }
@@ -559,6 +551,461 @@ impl BmsPageSealer for ProgramSealer<'_> {
             })?;
         }
         Ok(())
+    }
+}
+
+
+/// The one seal kernel launch path, shared by the legacy and prepared list owners.
+/// # Safety
+/// The rank's planes and all used arrays are live in the programs' admitted extents;
+/// the list's upload and all readers are ordered on the rank's stream.
+#[allow(clippy::too_many_arguments)]
+unsafe fn launch_seal_planes(
+    staging: &BoundProgram<'_>, from_rows: &BoundProgram<'_>, layers: &[Vec<SealPlane>],
+    arrays: [*mut c_void; 4], staged: i32, launched: i32, staging_slot_stride: i64, stream: *mut c_void,
+) -> Result<()> {
+    for plane in layers.iter().flatten() {
+        // SAFETY: the caller provides retained planes and ordered, bounded list arrays.
+        unsafe {
+            if staged > 0 {
+                staging.launch(&[plane.staging, plane.cache, arrays[0], arrays[1]],
+                    &[Scalar::I64(staging_slot_stride), Scalar::I64(plane.pages), Scalar::I32(staged)], stream)?;
+            }
+            if launched > 0 {
+                from_rows.launch(&[plane.rows, plane.cache, arrays[2], arrays[3]],
+                    &[Scalar::I64(plane.pages), Scalar::I32(launched)], stream)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Two independent ordered buffers for a rank's prepared GQA seals. They are subviews
+/// of already admitted device storage, not the mutable legacy seal list. This pilot
+/// only constructs Whole page maps (MiMo); changing the map or introducing parity
+/// needs its own family qualification.
+pub(crate) struct PreparedRankSealer<'a> {
+    device: Device<'a>,
+    stream: *mut c_void,
+    programs: SealPrograms<'a>,
+    prefill: Buffer,
+    commit: Buffer,
+    staging_slot_stride: i64,
+    launch_rows: usize,
+    layers: Vec<Vec<SealPlane>>,
+    pages: SealPages<'a>,
+}
+
+impl<'a> PreparedRankSealer<'a> {
+    /// # Safety
+    /// As RankSealer::new: the two banks, plane storage and stream belong to the
+    /// device, remain live through queued work, and are reused only on this stream.
+    /// The caller retains the bank owner until the engine proves a completed drain.
+    /// Programs and their geometry have already passed the normal bind checks.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn new(
+        device: Device<'a>, stream: *mut c_void, programs: SealPrograms<'a>,
+        prefill: Buffer, commit: Buffer, staging_slot_stride: i64,
+        layers: Vec<Option<SealLayer>>, launch_rows: usize,
+    ) -> Result<Self> {
+        let channels = programs.owner.channels().checked_mul(KV_BMS_SEAL_ROWS)
+            .and_then(|n| i64::try_from(n).ok()).context("prepared BMS staging extent overflow")?;
+        ensure!(staging_slot_stride >= channels && staging_slot_stride % 8 == 0,
+            "prepared BMS staging slot stride differs from its geometry");
+        ensure!(launch_rows >= KV_BMS_SEAL_ROWS, "prepared BMS launch_rows capacity too small");
+        ensure!(!stream.is_null(), "prepared BMS needs a stream");
+        for bank in [prefill, commit] {
+            ensure!(bank.device_id == device.id, "prepared BMS bank is on the wrong device");
+            ensure!(!bank.ptr.is_null() && (bank.ptr as usize) % std::mem::align_of::<i32>() == 0,
+                "prepared BMS bank has null or misaligned base");
+            ensure!(bank.bytes > 0 && bank.bytes % cuteafd_core::KV_BMS_PREPARED_SEAL_ENTRY_BYTES == 0,
+                "prepared BMS bank of {} bytes is not a whole number of entries", bank.bytes);
+            (bank.ptr as usize).checked_add(bank.bytes).context("prepared BMS bank address overflow")?;
+        }
+        let layers = layers.into_iter().map(|layer| layer.map_or(Ok(Vec::new()), |layer| {
+            ensure!(layer.pools.iter().all(|pool| pool.device_id == device.id),
+                "prepared BMS pool is on the wrong device");
+            programs.owner.layer_planes(layer.staging, layer.rows, &layer.pools)
+        })).collect::<Result<Vec<_>>>()?;
+        ensure!(layers.iter().flatten().all(|plane| plane.pages > 0 && !plane.staging.is_null()
+            && !plane.cache.is_null() && !plane.rows.is_null()), "prepared BMS seal plane without its buffers");
+        Ok(Self { device, stream, programs, prefill, commit, staging_slot_stride, launch_rows,
+            layers, pages: SealPages::Whole { pool_rows: KV_BMS_SEAL_ROWS } })
+    }
+
+    fn bank(&self, kind: PreparedKind) -> Buffer {
+        match kind { PreparedKind::Prefill => self.prefill, PreparedKind::Commit => self.commit }
+    }
+    fn max_pages(&self) -> Option<i64> { self.layers.iter().flatten().map(|plane| plane.pages).min() }
+    fn slots(&self) -> usize { self.commit.bytes / cuteafd_core::KV_BMS_PREPARED_SEAL_ENTRY_BYTES }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreparedKind { Prefill, Commit }
+
+/// Identity includes the physical device and stream: pointer equality alone cannot
+/// establish ordered ownership. Matching Whole maps can share a bank, but any other
+/// overlapping range (including the other bank kind) is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BankIdentity {
+    device: i32,
+    stream: usize,
+    ptr: usize,
+    bytes: usize,
+    pool_rows: usize,
+    kind: PreparedKind,
+}
+
+fn dedup_bank(banks: &mut Vec<BankIdentity>, bank: BankIdentity) -> Result<usize> {
+    let end = bank.ptr.checked_add(bank.bytes).context("prepared BMS bank range overflow")?;
+    for (i, old) in banks.iter().enumerate() {
+        if *old == bank { return Ok(i); }
+        let old_end = old.ptr.checked_add(old.bytes).context("prepared BMS bank range overflow")?;
+        ensure!(end <= old.ptr || old_end <= bank.ptr, "overlapping or conflicting prepared BMS banks");
+    }
+    let index = banks.len();
+    banks.push(bank);
+    Ok(index)
+}
+
+/// One compact group uses two i32 arrays per *actual* page, not four arrays
+/// padded to the bank capacity. The exports declare align=4 on each list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PreparedList {
+    offsets: [usize; 4],
+    staged: i32,
+    launched: i32,
+}
+
+impl PreparedList {
+    fn is_empty(self) -> bool { self.staged == 0 && self.launched == 0 }
+    fn arrays(self, bank: Buffer) -> [*mut c_void; 4] {
+        self.offsets.map(|offset| bank.ptr.wrapping_byte_add(offset))
+    }
+}
+
+fn compact_list(
+    output: &mut Vec<u8>, seals: &[BmsSeal], capacity: usize, pages: &SealPages<'_>,
+    slots: usize, max_pages: Option<i64>, max_launch_rows: usize, seen: &mut std::collections::BTreeSet<i32>,
+) -> Result<PreparedList> {
+    ensure!(seals.len() <= capacity / cuteafd_core::KV_BMS_PREPARED_SEAL_ENTRY_BYTES,
+        "prepared BMS group exceeds bank extent");
+    for seal in seals {
+        ensure!(usize::try_from(seal.slot).is_ok_and(|slot| slot < slots), "prepared BMS seal slot outside admission");
+        if let Some(page) = pages.page(seal)? {
+            ensure!(seen.insert(page), "prepared BMS call seals page {page} more than once");
+        }
+    }
+    // Preserve all existing source/page bounds checks; strip only the unused
+    // trailing padding in each array when encoding into the compact bank.
+    let array_bytes = seals.len().checked_mul(std::mem::size_of::<i32>())
+        .context("prepared BMS array extent overflow")?;
+    array_bytes.checked_mul(4).context("prepared BMS temporary list extent overflow")?;
+    let fixed = encode_checked(seals, seals.len(), pages, max_pages, Some(max_launch_rows))?;
+    let staged = fixed.staged.len();
+    let launched = fixed.launched;
+    let used = staged.checked_add(launched)
+        .and_then(|n| n.checked_mul(cuteafd_core::KV_BMS_PREPARED_SEAL_ENTRY_BYTES))
+        .context("prepared BMS list bytes overflow")?;
+    ensure!(output.len().checked_add(used).is_some_and(|end| end <= capacity),
+        "prepared BMS call exceeds admitted bank extent");
+    let mut offsets = [0; 4];
+    for (index, count) in [staged, staged, launched, launched].into_iter().enumerate() {
+        offsets[index] = output.len();
+        // Each previous array contributed a whole number of i32s; no padding.
+        ensure!(offsets[index] % std::mem::align_of::<i32>() == 0, "prepared BMS array alignment");
+        let start = index * array_bytes;
+        let end = start + count * std::mem::size_of::<i32>();
+        output.extend_from_slice(fixed.bytes.get(start..end).context("prepared BMS packed array differs from plan")?);
+    }
+    Ok(PreparedList { offsets, staged: i32::try_from(staged)?, launched: i32::try_from(launched)? })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreparedState { Idle, Issuing, Poisoned }
+
+/// Scope state is a proof of complete host issuance, not a proof of GPU
+/// completion. Existing copy_h2d_reserved retains the pinned source until
+/// its recorded copy completes, while rank stream ordering protects device
+/// readers. A failed or abandoned issue must never return to Idle.
+struct PreparedIssue<'s> {
+    state: &'s Cell<PreparedState>,
+    finished: bool,
+}
+
+impl<'s> PreparedIssue<'s> {
+    fn begin(state: &'s Cell<PreparedState>) -> Result<Self> {
+        ensure!(state.get() == PreparedState::Idle, "prepared BMS sealer not idle");
+        state.set(PreparedState::Issuing);
+        Ok(Self { state, finished: false })
+    }
+    fn finish(mut self) -> Result<()> {
+        ensure!(self.state.get() == PreparedState::Issuing, "prepared BMS issue poisoned");
+        self.state.set(PreparedState::Idle);
+        self.finished = true;
+        Ok(())
+    }
+}
+
+impl Drop for PreparedIssue<'_> {
+    fn drop(&mut self) {
+        if !self.finished { self.state.set(PreparedState::Poisoned); }
+    }
+}
+
+struct PreparedBank<'a> {
+    device: Device<'a>,
+    stream: *mut c_void,
+    buffer: Buffer,
+}
+
+/// One family-wide prepared owner: no legacy ProgramSealer is present, and
+/// only the scoped views implement BmsPageSealer.
+pub(crate) struct PreparedProgramSealer<'a> {
+    ranks: Vec<PreparedRankSealer<'a>>,
+    banks: Vec<PreparedBank<'a>>,
+    rank_banks: Vec<[usize; 2]>,
+    state: Cell<PreparedState>,
+}
+
+struct PreparedRankPlan {
+    bank: usize,
+    groups: Vec<PreparedList>,
+    // Track each required site's issuance; false after the successful launch.
+    pending: Vec<Vec<bool>>,
+}
+
+/// The admitted geometry's CPU facts, deliberately without any upload
+/// surface. Shared rank mappings have already been reconciled at startup.
+struct PreparedRankShape<'p, 'a> {
+    bank: usize,
+    capacity: usize,
+    pages: &'p SealPages<'a>,
+    slots: usize,
+    max_pages: Option<i64>,
+    launch_rows: usize,
+    layers: Vec<bool>,
+}
+
+fn plan_rank_shapes<'p, 'a>(
+    kind: PreparedKind, groups: &[Vec<BmsSeal>], bank_count: usize,
+    shapes: impl IntoIterator<Item = PreparedRankShape<'p, 'a>>,
+) -> Result<(Vec<PreparedRankPlan>, Vec<Option<Vec<u8>>>, usize)> where 'a: 'p {
+    let mut uploads = vec![None; bank_count];
+    let mut planned_ranks = Vec::new();
+    let mut pending = 0usize;
+    for rank in shapes {
+        let mut bytes = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut planned_groups = Vec::with_capacity(groups.len());
+        let mut planned_pending = Vec::with_capacity(groups.len());
+        for seals in groups {
+            let list = compact_list(&mut bytes, seals, rank.capacity, rank.pages,
+                rank.slots, rank.max_pages, rank.launch_rows, &mut seen)?;
+            let group_pending = match kind {
+                PreparedKind::Prefill => rank.layers.iter().map(|has_plane| !list.is_empty() && *has_plane).collect::<Vec<_>>(),
+                PreparedKind::Commit => vec![!list.is_empty() && rank.layers.iter().any(|has_plane| *has_plane)],
+            };
+            pending = pending.checked_add(group_pending.iter().filter(|&&owed| owed).count())
+                .context("prepared BMS visit count overflow")?;
+            planned_groups.push(list);
+            planned_pending.push(group_pending);
+        }
+        // No consumers need no upload. Shared mappings with consumers
+        // must agree byte for byte, in addition to the startup identity.
+        if planned_pending.iter().flatten().any(|&owed| owed) {
+            let upload = uploads.get_mut(rank.bank).context("prepared BMS plan bank identity")?;
+            if let Some(old) = upload.as_ref() {
+                ensure!(old == &bytes, "shared prepared BMS bank has distinct plans");
+            } else { *upload = Some(bytes); }
+        }
+        planned_ranks.push(PreparedRankPlan { bank: rank.bank, groups: planned_groups, pending: planned_pending });
+    }
+    Ok((planned_ranks, uploads, pending))
+}
+
+/// Pure CPU all-rank preflight. This token can only issue on its originating
+/// prepared owner. A malformed rank cannot publish any earlier rank's bytes.
+pub(crate) struct PreparedPlan<'s, 'a> {
+    owner: &'s PreparedProgramSealer<'a>,
+    kind: PreparedKind,
+    groups: Vec<Vec<BmsSeal>>,
+    ranks: Vec<PreparedRankPlan>,
+    uploads: Vec<Option<Vec<u8>>>,
+    pending: usize,
+}
+
+impl<'a> PreparedProgramSealer<'a> {
+    pub(crate) fn new(ranks: Vec<PreparedRankSealer<'a>>) -> Result<Self> {
+        let first = ranks.first().context("prepared BMS sealer has no ranks")?;
+        ensure!(ranks.iter().all(|rank| std::ptr::eq(rank.device.library, first.device.library)
+            && rank.layers.len() == first.layers.len()), "prepared BMS ranks disagree on library or layer count");
+        let mut identities = Vec::new();
+        let mut banks = Vec::new();
+        let mut rank_banks = Vec::new();
+        // Validate every identity/range before reserving any pinned source.
+        for rank in &ranks {
+            let SealPages::Whole { pool_rows } = rank.pages else {
+                anyhow::bail!("prepared BMS pilot supports Whole maps only");
+            };
+            let mut indexes = [0; 2];
+            for (index, kind) in [PreparedKind::Prefill, PreparedKind::Commit].into_iter().enumerate() {
+                let buffer = rank.bank(kind);
+                let bank = dedup_bank(&mut identities, BankIdentity {
+                    device: rank.device.id, stream: rank.stream as usize, ptr: buffer.ptr as usize,
+                    bytes: buffer.bytes, pool_rows, kind,
+                })?;
+                if bank == banks.len() { banks.push(PreparedBank { device: rank.device, stream: rank.stream, buffer }); }
+                indexes[index] = bank;
+            }
+            rank_banks.push(indexes);
+        }
+        let _owner = cuteafd_ffi::memory_ledger::owner(cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER);
+        for bank in &banks {
+            // SAFETY: the rank constructor's retained-bank contract. This startup
+            // reservation owns exactly this subview's pinned source on this stream.
+            bank.device.run(|| unsafe { bank.device.library.reserve_h2d_ordered(bank.buffer, bank.stream) })?;
+        }
+        Ok(Self { ranks, banks, rank_banks, state: Cell::new(PreparedState::Idle) })
+    }
+
+    pub(crate) fn plan_prefill(&self, members: &[&PrefillSealer]) -> Result<PreparedPlan<'_, 'a>> {
+        let groups = members.iter().flat_map(|member| member.lists().map(|list| list.to_vec())).collect();
+        self.plan_all_ranks(PreparedKind::Prefill, groups)
+    }
+
+    pub(crate) fn plan_commit(&self, seals: &[BmsSeal]) -> Result<PreparedPlan<'_, 'a>> {
+        ensure!(seals.iter().all(|seal| seal.start == FROM_STAGING), "prepared BMS commit must seal from staging");
+        self.plan_all_ranks(PreparedKind::Commit, vec![seals.to_vec()])
+    }
+
+    fn plan_all_ranks(&self, kind: PreparedKind, groups: Vec<Vec<BmsSeal>>) -> Result<PreparedPlan<'_, 'a>> {
+        ensure!(self.state.get() == PreparedState::Idle, "prepared BMS sealer not idle");
+        let bank_index = usize::from(kind == PreparedKind::Commit);
+        let shapes = self.ranks.iter().enumerate().map(|(ri, rank)| {
+            let bank = self.rank_banks[ri][bank_index];
+            PreparedRankShape { bank, capacity: self.banks[bank].buffer.bytes, pages: &rank.pages,
+                slots: rank.slots(), max_pages: rank.max_pages(), launch_rows: rank.launch_rows,
+                layers: rank.layers.iter().map(|layer| !layer.is_empty()).collect() }
+        });
+        let (planned_ranks, uploads, pending) = plan_rank_shapes(kind, &groups, self.banks.len(), shapes)?;
+        Ok(PreparedPlan { owner: self, kind, groups, ranks: planned_ranks, uploads, pending })
+    }
+
+    /// Must run only at the complete host producer-issuance boundary, inside
+    /// the family's terminal submission guard, BEFORE new rank work is enqueued.
+    /// The existing reserved-copy fence can wait there, never in a layer hook.
+    pub(crate) fn issue<'s>(&'s self, plan: PreparedPlan<'s, 'a>) -> Result<PreparedScope<'s, 'a>> {
+        ensure!(std::ptr::eq(self, plan.owner), "prepared BMS plan belongs to another owner");
+        let issue = PreparedIssue::begin(&self.state)?;
+        let scope = PreparedScope { owner: self, issue, kind: plan.kind, groups: plan.groups,
+            ranks: RefCell::new(plan.ranks), pending: Cell::new(plan.pending) };
+        self.upload_all_ranks(plan.uploads)?;
+        Ok(scope)
+    }
+
+    fn upload_all_ranks(&self, uploads: Vec<Option<Vec<u8>>>) -> Result<()> {
+        for (bank, bytes) in self.banks.iter().zip(uploads) {
+            if let Some(bytes) = bytes.filter(|bytes| !bytes.is_empty()) {
+                // SAFETY: startup reservation, complete prior host issuance,
+                // bank remains live; source staging and every device reader
+                // retain the existing stream-ordered lifetime fence.
+                bank.device.run(|| unsafe {
+                    bank.device.library.copy_h2d_reserved(bank.buffer, &bytes, bank.stream)
+                })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A guarded complete call/commit. No upload API is reachable through its
+/// rank/member views. Returning or unwinding without finish poisons the owner.
+pub(crate) struct PreparedScope<'s, 'a> {
+    owner: &'s PreparedProgramSealer<'a>,
+    issue: PreparedIssue<'s>,
+    kind: PreparedKind,
+    groups: Vec<Vec<BmsSeal>>,
+    ranks: RefCell<Vec<PreparedRankPlan>>,
+    pending: Cell<usize>,
+}
+
+impl<'s, 'a> PreparedScope<'s, 'a> {
+    pub(crate) fn rank_member(&self, rank: usize, member: usize) -> Result<PreparedMember<'_, 's, 'a>> {
+        if self.kind != PreparedKind::Prefill || rank >= self.owner.ranks.len() || member >= self.groups.len() / 2 {
+            self.owner.state.set(PreparedState::Poisoned);
+            anyhow::bail!("invalid prepared BMS rank/member");
+        }
+        Ok(PreparedMember { scope: self, rank, member })
+    }
+
+    pub(crate) fn seal_commit(&self) -> Result<()> {
+        if self.kind != PreparedKind::Commit {
+            self.owner.state.set(PreparedState::Poisoned);
+            anyhow::bail!("prefill scope cannot seal commits");
+        }
+        for rank in 0..self.owner.ranks.len() { self.launch(rank, 0, SealSite::Commit, &self.groups[0])?; }
+        Ok(())
+    }
+
+    fn launch(&self, rank: usize, group: usize, site: SealSite, seals: &[BmsSeal]) -> Result<()> {
+        let result = (|| {
+            ensure!(self.owner.state.get() == PreparedState::Issuing, "prepared BMS issue poisoned");
+            ensure!(self.groups.get(group).is_some_and(|expected| expected.as_slice() == seals),
+                "prepared BMS launch differs from preflight plan");
+            let mut plans = self.ranks.borrow_mut();
+            let plan = &mut plans[rank];
+            let rank = &self.owner.ranks[rank];
+            let list = plan.groups[group];
+            let (layers, visit) = match site {
+                SealSite::Commit => (&rank.layers[..], 0),
+                SealSite::PrefillBefore { layer } | SealSite::PrefillAfter { layer } => (
+                    std::slice::from_ref(rank.layers.get(layer).context("prepared BMS layer outside preflight")?), layer),
+            };
+            if list.is_empty() || layers.iter().all(Vec::is_empty) { return Ok(()); }
+            ensure!(plan.pending[group][visit], "prepared BMS site was already issued");
+            let bank = self.owner.banks[plan.bank].buffer;
+            rank.device.run(|| {
+                // SAFETY: immutable bank arrays were uploaded at issue and are
+                // bounded by compact_list; all plane readers share this stream.
+                unsafe { launch_seal_planes(&rank.programs.staging, &rank.programs.from_rows, layers,
+                    list.arrays(bank), list.staged, list.launched, rank.staging_slot_stride, rank.stream) }
+            })?;
+            plan.pending[group][visit] = false;
+            self.pending.set(self.pending.get() - 1);
+            Ok(())
+        })();
+        if result.is_err() { self.owner.state.set(PreparedState::Poisoned); }
+        result
+    }
+
+    /// Caller must have issued every matching producer for the entire host
+    /// submission; verify no planned seal site was omitted as well.
+    pub(crate) fn finish(self) -> Result<()> {
+        ensure!(self.pending.get() == 0, "prepared BMS issue omits planned seal sites");
+        self.issue.finish()
+    }
+}
+
+/// A member's immutable before/after lists on a single rank, borrowed from its
+/// live prepared scope. It cannot call the old uploading sealer.
+pub(crate) struct PreparedMember<'p, 's, 'a> {
+    scope: &'p PreparedScope<'s, 'a>,
+    rank: usize,
+    member: usize,
+}
+
+impl BmsPageSealer for PreparedMember<'_, '_, '_> {
+    fn seal(&self, site: SealSite, seals: &[BmsSeal]) -> Result<()> {
+        let offset = match site {
+            SealSite::PrefillBefore { .. } => 0,
+            SealSite::PrefillAfter { .. } => 1,
+            SealSite::Commit => {
+                self.scope.owner.state.set(PreparedState::Poisoned);
+                anyhow::bail!("prepared member cannot seal commits");
+            }
+        };
+        self.scope.launch(self.rank, self.member * 2 + offset, site, seals)
     }
 }
 
@@ -717,6 +1164,144 @@ pub(crate) fn mla_fixture_spec(name: &str) -> cuteafd_ffi::programs::ProgramSpec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepared_bms_compact_lists_keep_four_byte_alignment_and_eight_bytes_per_page() {
+        let pages = SealPages::Whole { pool_rows: 64 };
+        let seals = [
+            BmsSeal { slot: 2, unit: 3, row: 0, start: FROM_STAGING },
+            BmsSeal { slot: 0, unit: 4, row: 0, start: 0 },
+            BmsSeal { slot: 2, unit: 5, row: 0, start: FROM_STAGING },
+        ];
+        let mut output = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let compact = compact_list(&mut output, &seals, 32, &pages, 3, Some(7), 64, &mut seen).unwrap();
+        assert_eq!(compact, PreparedList { offsets: [0, 8, 16, 20], staged: 2, launched: 1 });
+        assert_eq!(words(&output), [2, 2, 3, 5, 0, 4]);
+        assert_eq!(output.len(), 3 * cuteafd_core::KV_BMS_PREPARED_SEAL_ENTRY_BYTES);
+        // A second one-entry group doesn't align either array up to 8/16 bytes.
+        let next = [BmsSeal { slot: 1, unit: 6, row: 0, start: 0 }];
+        let compact = compact_list(&mut output, &next, 32, &pages, 3, Some(7), 64, &mut seen).unwrap();
+        assert_eq!(compact.offsets, [24, 24, 24, 28]);
+        assert_eq!(output.len(), 32);
+        assert!(compact_list(&mut output, &[], 32, &pages, 3, Some(7), 64, &mut seen).unwrap().is_empty());
+        assert_eq!(output.len(), 32);
+    }
+
+    #[test]
+    fn prepared_bms_compact_narrow_units_fit_whole_call_without_padding() {
+        let pages = SealPages::Whole { pool_rows: 64 };
+        let capacity = (1 + 16384 / 64) * cuteafd_core::KV_BMS_PREPARED_SEAL_ENTRY_BYTES;
+        let mut output = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        // A page-aligned 16K prompt, one admitted ring, 256 64-row units.
+        // Every completed page is sealed once, even though there are 512
+        // nonempty i32 subarrays across the actual units.
+        let units = (0..256u32).collect::<Vec<_>>();
+        for unit in 0..256 {
+            let mut member = PrefillSealer::default();
+            member.member(0, &units, 64, unit * 64..(unit + 1) * 64, 16384, 0).unwrap();
+            for group in member.lists() {
+                let list = compact_list(&mut output, group, capacity, &pages, 1, Some(256), 64, &mut seen).unwrap();
+                assert!(list.offsets.into_iter().all(|n| n % 4 == 0));
+            }
+        }
+        assert_eq!(seen.len(), 256);
+        assert_eq!(output.len(), 256 * 8);
+        assert!(output.len() <= capacity);
+    }
+
+    #[test]
+    fn prepared_bms_preflight_refuses_bad_extent_slot_and_duplicate() {
+        let pages = SealPages::Whole { pool_rows: 64 };
+        let mut output = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let valid = BmsSeal { slot: 0, unit: 0, row: 0, start: FROM_STAGING };
+        for bad in [
+            BmsSeal { slot: 1, ..valid },
+            BmsSeal { unit: 2, ..valid },
+            BmsSeal { start: 1, ..valid },
+        ] {
+            assert!(compact_list(&mut output, &[bad], 8, &pages, 1, Some(2), 64, &mut seen).is_err());
+            assert!(output.is_empty());
+            seen.clear(); // a failing plan is discarded, not published
+        }
+        compact_list(&mut output, &[valid], 8, &pages, 1, Some(2), 64, &mut seen).unwrap();
+        assert!(compact_list(&mut output, &[valid], 16, &pages, 1, Some(2), 64, &mut seen).is_err());
+        assert!(compact_list(&mut output, &[BmsSeal { unit: 1, ..valid }], 8, &pages, 1, Some(2), 64, &mut seen).is_err());
+        assert_eq!(output.len(), 8);
+    }
+
+    #[test]
+    fn prepared_bms_all_rank_plan_is_atomic_and_empty_or_shared_uploads_are_exact() {
+        let pages = SealPages::Whole { pool_rows: 64 };
+        let shape = |bank, max_pages| PreparedRankShape {
+            bank, capacity: 24, pages: &pages, slots: 2, max_pages: Some(max_pages),
+            launch_rows: 192, layers: vec![true, false, true],
+        };
+        // Two legal packed members, each with launch-local start rows; the
+        // second member closes a resumed page from its own staging slot.
+        let mut first = PrefillSealer::default();
+        first.member(0, &[0, 1], 64, 0..128, 128, 0).unwrap();
+        let mut second = PrefillSealer::default();
+        second.member(1, &[2], 64, 63..64, 64, 0).unwrap();
+        let groups = [&first, &second].into_iter().flat_map(|member| member.lists().map(|list| list.to_vec())).collect::<Vec<_>>();
+
+        // All-rank preflight returns no upload plan when any later rank's
+        // actual pool extent rejects a page. No FFI object is needed here.
+        assert!(plan_rank_shapes(PreparedKind::Prefill, &groups, 2, [shape(0, 3), shape(1, 2)]).is_err());
+        let (_, uploads, pending) =
+            plan_rank_shapes(PreparedKind::Prefill, &groups, 2, [shape(0, 3), shape(1, 3)]).unwrap();
+        assert_eq!(uploads.iter().map(|entry| entry.as_ref().unwrap().len()).collect::<Vec<_>>(), [24, 24]);
+        assert_eq!(pending, 12); // 3 nonempty sites * 2 layers * 2 ranks
+        let (_, shared, pending) =
+            plan_rank_shapes(PreparedKind::Prefill, &groups, 1, [shape(0, 3), shape(0, 3)]).unwrap();
+        assert_eq!(shared[0], uploads[0]); // one upload, both sets of launches
+        assert_eq!(pending, 12);
+        let (_, empty, pending) =
+            plan_rank_shapes(PreparedKind::Commit, &[Vec::new()], 2, [shape(0, 3), shape(1, 3)]).unwrap();
+        assert!(empty.iter().all(Option::is_none));
+        assert_eq!(pending, 0);
+    }
+
+    #[test]
+    fn prepared_bms_bank_identity_dedups_only_identical_mappings() {
+        let bank = BankIdentity { device: 0, stream: 10, ptr: 0x100, bytes: 32, pool_rows: 64, kind: PreparedKind::Prefill };
+        let mut banks = Vec::new();
+        assert_eq!(dedup_bank(&mut banks, bank).unwrap(), 0);
+        assert_eq!(dedup_bank(&mut banks, bank).unwrap(), 0);
+        for conflicting in [
+            BankIdentity { device: 1, ..bank },
+            BankIdentity { stream: 11, ..bank },
+            BankIdentity { bytes: 24, ..bank },
+            BankIdentity { ptr: 0x104, ..bank },
+            BankIdentity { pool_rows: 256, ..bank },
+            BankIdentity { kind: PreparedKind::Commit, ..bank },
+        ] {
+            assert!(dedup_bank(&mut banks, conflicting).is_err());
+        }
+        assert_eq!(dedup_bank(&mut banks, BankIdentity { ptr: 0x120, kind: PreparedKind::Commit, ..bank }).unwrap(), 1);
+        assert_eq!(banks.len(), 2);
+    }
+
+    #[test]
+    fn prepared_bms_issue_requires_explicit_finish_or_latches_poison() {
+        let state = Cell::new(PreparedState::Idle);
+        let first = PreparedIssue::begin(&state).unwrap();
+        assert_eq!(state.get(), PreparedState::Issuing);
+        assert!(PreparedIssue::begin(&state).is_err());
+        first.finish().unwrap();
+        assert_eq!(state.get(), PreparedState::Idle);
+        drop(PreparedIssue::begin(&state).unwrap());
+        assert_eq!(state.get(), PreparedState::Poisoned);
+        assert!(PreparedIssue::begin(&state).is_err());
+
+        let state = Cell::new(PreparedState::Idle);
+        let guard = PreparedIssue::begin(&state).unwrap();
+        state.set(PreparedState::Poisoned);
+        assert!(guard.finish().is_err());
+        assert_eq!(state.get(), PreparedState::Poisoned);
+    }
 
     #[test]
     fn absent_kernels_refuse_with_every_missing_name() {

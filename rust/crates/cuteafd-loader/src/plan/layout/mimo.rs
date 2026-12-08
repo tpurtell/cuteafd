@@ -4,6 +4,11 @@ use crate::families::mimo_v2::{admission::*, capacity::*, resident::MimoResident
     projection::MimoProjectionRepresentation as R, weight_policy::*, *};
 use anyhow::{Context, Result};
 
+fn resolved_prefill_span(options: &LayoutOptions, unit_rows: u64) -> Result<usize> {
+    bms::prefill_span_rows(usize::try_from(options.prefill_span_rows.unwrap_or(16384))?,
+        usize::try_from(unit_rows)?)
+}
+
 fn runtime_charge(manifest: Option<&serde_json::Value>, base: &str, ranks: usize, rank: usize, total: u64,
     formats: MimoKvFormats) -> Item {
     let families = program_families(base, ranks == 2);
@@ -36,6 +41,9 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn super::super::FamilyMo
         crate::serving_capacity::prefill_waves::PrefillLimits::default());
     options.prefill_span_rows = Some(external_span);
     if let Err(error) = selected { return unsupported_prefill(report, error); }
+    if let Err(error) = resolved_prefill_span(options, options.prefill_rows) {
+        return unsupported_prefill(report, error);
+    }
     report.prefill_span_rows = Some(external_span);
     let shape = Shape::resolve(input, report, model, options,
         ShapePolicy { context: ContextPolicy::Checkpoint, ..ShapePolicy::manifest_bounded() });
@@ -389,7 +397,7 @@ pub(super) fn profile(checkpoint: &super::super::Checkpoint, options: &LayoutOpt
     }, &MimoCapacityOptions { checkpoint_max_context_tokens:
         crate::serving_capacity::checkpoint_context_limit(&checkpoint.config)?
             .context("MiMo checkpoint lacks max_position_embeddings")?,
-        max_context_tokens: context, rings, mark_slots: marks, kv_cache: MimoKvFormats { full: options.mimo_full_kv, sliding: options.mimo_swa_kv },
+        max_context_tokens: context, rings, prefill_span_rows: resolved_prefill_span(options, rows)?, mark_slots: marks, kv_cache: MimoKvFormats { full: options.mimo_full_kv, sliding: options.mimo_swa_kv },
         ranks: runtime, host_prefix_bytes: 0 })?)
 }
 
@@ -598,7 +606,8 @@ fn apply_selected(input: &super::super::PlanInput, options: &LayoutOptions,
             else { crate::placement::planner::serving::BlasHead::Native },
         draft_head: mimo_dflash_dir(checkpoint, options).is_some(),
         cfg: &cfg, layers: cfg.layers, kv, mtp_stages: selected_mtp(checkpoint, options), context, pool,
-        prefill, lanes: lanes as u64, embedding, gpus: ranks, spark_ranks,
+        prefill, prefill_span_rows: resolved_prefill_span(options, rows)?, rings: options.mimo_rings(),
+        lanes: lanes as u64, embedding, gpus: ranks, spark_ranks,
         experts, expert_workspace, tp2_workspace,
         spark: profiles.clone(), no_spark: no_spark.clone(),
         post_kv_additional: vec![vec![]; ranks], draft_packing: offline_draft_packing(checkpoint, options)?,
@@ -771,7 +780,7 @@ mod tests {
                             output_formats: (0..cfg.layers).map(|l| (format!("model.layers.{l}.self_attn.o_proj.weight"),
                                 R::Bf16)).collect(),
                         }, &MimoCapacityOptions { checkpoint_max_context_tokens: 1 << 20, max_context_tokens: 32768,
-                            rings: opts.mimo_rings(), mark_slots: slots, kv_cache: kv, ranks: runtime, host_prefix_bytes: 0 }).unwrap();
+                            rings: opts.mimo_rings(), prefill_span_rows: resolved_prefill_span(&opts, 4096).unwrap(), mark_slots: slots, kv_cache: kv, ranks: runtime, host_prefix_bytes: 0 }).unwrap();
                         let mut devices: Vec<_> = (0..ranks).map(|rank| DeviceLayout {
                             kind: DeviceKind::Rtx, index: rank as u32, capacity_bytes: 95 * GIB, worker_budget_bytes: 0,
                             items: vec![], kv_tokens: 0,
@@ -809,6 +818,7 @@ mod tests {
                             expert_usage: opts.expert_usage, cfg: &cfg, layers: cfg.layers, kv,
                             mtp_stages: 0, context: 32768, pool: crate::placement::prepare_pool(crate::placement::PoolFacts::new(crate::placement::planner::Context::automatic(32768), opts.pool_tokens,
                                 admitted.steady.pool_unit_rows)).unwrap(), prefill,
+                            prefill_span_rows: resolved_prefill_span(&opts, 4096).unwrap(), rings: opts.mimo_rings(),
                             lanes: lanes as u64, embedding: EmbeddingHome::Device(0), gpus: ranks, spark_ranks: 4,
                             experts, expert_workspace, tp2_workspace, spark: admitted.clone(),
                             no_spark: profile(checkpoint, &opts, ranks, 0, 4096, 4, 32768, None).unwrap(),

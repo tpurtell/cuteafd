@@ -147,6 +147,10 @@ impl PrefillSealer {
         Ok(())
     }
 
+    /// The immutable before/after plans for prepared-list preflight (#487).
+    /// Preserve launch-local row origins; callers prepare each unit/member separately.
+    pub(crate) fn lists(&self) -> [&[BmsSeal]; 2] { [&self.before, &self.after] }
+
     /// No seal in either list: the launch seals nothing.
     pub fn is_empty(&self) -> bool { self.before.is_empty() && self.after.is_empty() }
 

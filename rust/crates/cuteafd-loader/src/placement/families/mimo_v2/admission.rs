@@ -137,7 +137,9 @@ impl HostOwners {
             pages.checked_mul(recipe.page_rows).ok_or(Refusal::Overflow("MiMo host pool"))?,
             recipe.context as usize, if count < recipe.routed.len() { recipe.spark_ranks } else { 0 },
             self.expert_input, recipe.kv, self.output, self.serving, self.diagnostic_rows,
-            if recipe.gpus == 2 { count } else { 0 }).map_err(invalid)?;
+            if recipe.gpus == 2 { count } else { 0 },
+            usize::try_from(recipe.rings).map_err(|_| Refusal::Overflow("MiMo BMS slots"))?,
+            recipe.prefill_span_rows).map_err(invalid)?;
         if recipe.embedding == EmbeddingHome::HostPinned {
             owners.push(("mimo/embedding".into(), (recipe.cfg.vocab_size as u64)
                 .checked_mul(recipe.cfg.hidden as u64).and_then(|n| n.checked_mul(2))
@@ -176,8 +178,13 @@ impl HostOwners {
             let category = if name == "mimo/embedding" { Category::Embedding }
                 else if name.starts_with("mimo/transport/") { Category::Transport }
                 else if name == "mimo/prefix" { Category::Prefix } else { Category::Staging };
+            // Separate allocation IDs for each physical bank, but the same named
+            // owner as the actual guarded ordered-upload reservations.
+            let group = if name.contains("/bms-seal-upload.") {
+                cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER.to_owned()
+            } else { name.clone() };
             let owner = Allocation::buffer(format!("host.{name}"), Location::PINNED, bytes,
-                Lifetime::RESIDENT, category, name);
+                Lifetime::RESIDENT, category, group);
             Component::allocation(owner, ByteCurve(pieces), false, maximum)
         }).collect())
     }
@@ -196,6 +203,10 @@ pub struct ProductionInput<'a> {
     pub context: u64,
     pub pool: crate::placement::PoolPolicy,
     pub prefill: PrefillShape,
+    /// Validated external call span (independent of unit/wave shape).
+    pub prefill_span_rows: usize,
+    /// Actual admitted request slots.
+    pub rings: u64,
     pub lanes: u64,
     pub embedding: EmbeddingHome,
     pub gpus: usize,
@@ -265,6 +276,10 @@ pub struct MimoRecipe<'a> {
     pub page_rows: u64,
     pub maximum_pages: u64,
     pub prefill: PrefillShape,
+    /// Validated external call span (independent of unit/wave shape).
+    pub prefill_span_rows: usize,
+    /// Actual admitted request slots.
+    pub rings: u64,
     pub lanes: u64,
     pub embedding: EmbeddingHome,
     pub attention: Vec<LayerMode>,
@@ -299,6 +314,25 @@ impl<'a> ProductionInput<'a> {
             || self.spark_ranks > 8
         {
             return Err(invalid("incomplete production geometry"));
+        }
+        crate::families::mimo_v2::bms::prefill_span_rows(self.prefill_span_rows,
+            usize::try_from(self.prefill.rows).map_err(|_| Refusal::Overflow("MiMo prefill rows"))?)
+            .map_err(invalid)?;
+        if self.kv.full.bms_layout().is_some() {
+            let slots = usize::try_from(self.rings).map_err(|_| Refusal::Overflow("MiMo BMS slots"))?;
+            let bytes = crate::families::mimo_v2::bms::MimoSealBanks::new(slots, self.prefill_span_rows)
+                .and_then(|banks| banks.bytes()).map_err(invalid)?;
+            // Refuse a host mirror plan that differs from the physical device
+            // profiles (both local-only and Spark alternatives).
+            for profile in [&self.spark, &self.no_spark] {
+                for device in &profile.steady.devices {
+                    let mut owners = device.reservations.iter()
+                        .filter(|reservation| reservation.name == cuteafd_core::KV_BMS_SEAL_LIST_OWNER);
+                    if owners.next().map(|owner| owner.bytes) != Some(bytes) || owners.next().is_some() {
+                        return Err(invalid("MiMo prepared seal bank differs from admitted span/rings"));
+                    }
+                }
+            }
         }
         let expert_usage = self.expert_usage.then(|| cuteafd_core::expert_usage::Geometry {
             layers: self.layers, experts: self.cfg.experts, topk: self.cfg.topk,
@@ -375,7 +409,7 @@ impl<'a> ProductionInput<'a> {
                 experts: self.experts, expert_workspace: self.expert_workspace,
                 tp2_workspace: self.tp2_workspace, route, spark_ranks: self.spark_ranks,
                 context: self.context, page_rows, maximum_pages, prefill: self.prefill,
-                lanes: self.lanes, embedding: self.embedding, attention, rows: self.prefill.rows,
+                prefill_span_rows: self.prefill_span_rows, rings: self.rings, lanes: self.lanes, embedding: self.embedding, attention, rows: self.prefill.rows,
                 spark_profile: self.spark, no_spark_profile: self.no_spark,
                 resident_weights: self.resident_weights, post_kv_additional: self.post_kv_additional,
                 draft_packing: self.draft_packing, host: self.host, kv: self.kv, mtp_stages: self.mtp_stages,

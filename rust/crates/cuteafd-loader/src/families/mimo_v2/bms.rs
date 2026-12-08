@@ -5,8 +5,49 @@
 use super::{MimoAttention, MimoKvFormats, MimoV2Config};
 use crate::serving_capacity::CacheGeometryError;
 use cuteafd_core::serving_capacity::MemoryReservation;
-use cuteafd_core::{BmsLaunchRows, BmsMarkSegment, BmsPageLayout, BmsSealList, BmsStaging, GqaBmsKvLayout,
+use cuteafd_core::{BmsLaunchRows, BmsMarkSegment, BmsPageLayout, BmsStaging, GqaBmsKvLayout,
     KV_BMS_SEAL_ROWS};
+
+/// Resolve the external MiMo prefill call span independently of unit/wave sizing.
+/// The planner and engine bind the same checked value: no implicit unit override.
+pub fn prefill_span_rows(rows: usize, unit_rows: usize) -> anyhow::Result<usize> {
+    anyhow::ensure!(rows >= unit_rows && rows <= 16384 && rows % KV_BMS_SEAL_ROWS == 0,
+        "MiMo prefill span must be page-aligned, at least one unit, and at most 16384 rows");
+    Ok(rows)
+}
+
+/// Prepared MiMo call and commit banks, each packed as two i32s per sealed page.
+/// Both banks are slices of one device allocation; each has its own pinned upload
+/// mirror. A call seals at most one resumed partial page per request plus the
+/// complete pages of its bounded span; commit seals at most one page per slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MimoSealBanks {
+    pub prefill_bytes: u64,
+    pub commit_bytes: u64,
+}
+
+impl MimoSealBanks {
+    pub fn new(slots: usize, span: usize) -> Result<Self, CacheGeometryError> {
+        if slots == 0 || span == 0 || prefill_span_rows(span, 1).is_err() {
+            return Err(CacheGeometryError::Unsupported { family: "mimo_v2",
+                what: "prepared BMS seal banks require positive request slots and an admitted prefill span" });
+        }
+        let bytes = |count: usize| count.checked_mul(cuteafd_core::KV_BMS_PREPARED_SEAL_ENTRY_BYTES)
+            .and_then(|n| u64::try_from(n).ok())
+            .ok_or(CacheGeometryError::Overflow("MiMo prepared BMS seal bank"));
+        let entries = slots.checked_add(span / KV_BMS_SEAL_ROWS)
+            .ok_or(CacheGeometryError::Overflow("MiMo prepared BMS seal bank"))?;
+        let banks = Self { prefill_bytes: bytes(entries)?, commit_bytes: bytes(slots)? };
+        banks.bytes()?;
+        Ok(banks)
+    }
+
+    /// The device allocation size (and aggregate pinned mirror bytes per rank).
+    pub fn bytes(self) -> Result<u64, CacheGeometryError> {
+        self.prefill_bytes.checked_add(self.commit_bytes)
+            .ok_or(CacheGeometryError::Overflow("MiMo prepared BMS seal banks"))
+    }
+}
 
 /// The BMS geometry of one rank's full-attention pages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,13 +101,17 @@ impl MimoBmsRank {
 
     /// The rank's named BMS owners: open-page staging, the seal list and the launch rows of the
     /// widest launch (`launch_rows`, at least the decode rows).
-    pub fn owners(self, slots: usize, decode_rows: usize, launch_rows: usize)
+    pub fn owners(self, slots: usize, decode_rows: usize, launch_rows: usize, prefill_span_rows: usize)
         -> Result<Vec<MemoryReservation>, CacheGeometryError> {
         let launch = BmsLaunchRows { rows: launch_rows, channels: self.channels };
-        [self.staging(slots, decode_rows)?.owner(), BmsSealList::new(slots, launch_rows).and_then(|list| list.owner()),
-            launch.owner()].into_iter()
-            .map(|owner| owner.map(|owner| MemoryReservation { name: owner.name, bytes: owner.bytes }).map_err(overflow))
-            .collect()
+        let staging = self.staging(slots, decode_rows)?.owner().map_err(overflow)?;
+        let launch = launch.owner().map_err(overflow)?;
+        let banks = MimoSealBanks::new(slots, prefill_span_rows)?;
+        Ok(vec![
+            MemoryReservation { name: staging.name, bytes: staging.bytes },
+            MemoryReservation { name: cuteafd_core::KV_BMS_SEAL_LIST_OWNER.into(), bytes: banks.bytes()? },
+            MemoryReservation { name: launch.name, bytes: launch.bytes },
+        ])
     }
 }
 
@@ -79,6 +124,25 @@ mod tests {
     use cuteafd_core::{MimoKvLayout, MimoServingKvLayout};
 
     fn formats(full: MimoServingKvLayout) -> MimoKvFormats { MimoKvFormats { full, sliding: MimoKvLayout::I8.into() } }
+
+    #[test]
+    fn prepared_banks_are_exact_two_i32s_per_page() {
+        let banks = MimoSealBanks::new(20, 16384).unwrap();
+        assert_eq!(banks.prefill_bytes, 2208);
+        assert_eq!(banks.commit_bytes, 160);
+        assert_eq!(banks.bytes().unwrap(), 2368);
+        let narrow = MimoSealBanks::new(1, 16384).unwrap();
+        assert_eq!(narrow.prefill_bytes, (1 + 256) * 8);
+        assert_eq!(narrow.commit_bytes, 8);
+        assert_eq!(narrow.prefill_bytes % std::mem::align_of::<i32>() as u64, 0);
+        for invalid in [0, 63, 65, 16448] {
+            assert!(MimoSealBanks::new(20, invalid).is_err());
+        }
+        assert!(MimoSealBanks::new(0, 64).is_err());
+        assert!(MimoSealBanks::new(usize::MAX, 64).is_err());
+        assert_eq!(prefill_span_rows(6144, 1024).unwrap(), 6144);
+        assert!(prefill_span_rows(64, 128).is_err());
+    }
 
     #[test]
     fn ranks_page_stage_and_charge_their_own_kv_heads() {
@@ -94,12 +158,12 @@ mod tests {
                     assert_eq!(rank.page, BmsPageLayout::gqa_rows(layout, heads, 192, 128, 64));
                     assert_eq!(rank.channels, if layout.key_means() { heads * 320 } else { heads * 128 });
                     assert_eq!(rank.layers, full_layers);
-                    let owners = rank.owners(20, 64, 4096).unwrap();
+                    let owners = rank.owners(20, 64, 4096, 16384).unwrap();
                     assert_eq!(owners.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(),
                         ["kv bms open pages", "kv bms seal list", "kv bms launch rows"]);
                     let channels = rank.channels as u64;
                     assert_eq!(owners.iter().map(|o| o.bytes).collect::<Vec<_>>(),
-                        [20 * full_layers as u64 * 64 * channels * 2, (20 + 4096 / 64) * 16, 4096 * channels * 2]);
+                        [20 * full_layers as u64 * 64 * channels * 2, (20 + 16384 / 64 + 20) * 8, 4096 * channels * 2]);
                     // A mark grows by the whole fixed-width segment (aligned bases add no padding).
                     assert_eq!(rank.mark_bytes(4096).unwrap(), 4096 + 64 * channels * 2 * full_layers as u64);
                     assert_eq!(rank.mark_bytes(4100).unwrap(), 4112 + 64 * channels * 2 * full_layers as u64);
@@ -144,6 +208,6 @@ mod tests {
         let cfg = MimoV2Config::from_hf(&mimo_flash_config()).unwrap();
         let rank = MimoBmsRank::new(&cfg, formats(MimoServingKvLayout::Bms(GqaBmsKvLayout::I4m)), cfg.layers).unwrap();
         assert!(rank.staging(4, 65).is_err());
-        assert!(rank.owners(4, 65, 4096).is_err());
+        assert!(rank.owners(4, 65, 4096, 16384).is_err());
     }
 }

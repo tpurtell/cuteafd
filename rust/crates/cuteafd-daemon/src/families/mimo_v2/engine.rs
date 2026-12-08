@@ -51,6 +51,7 @@ use cuteafd_ffi::programs::{Programs, Scalar, VocabularyHead, VOCABULARY_HEAD_WO
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader::families::mimo_v2::{MimoAttention, MimoKvFormats, MimoV2Config, MimoAttentionWorkspace, MimoPrefillOutput, MimoWorkspaceLayout, MimoWorkspaceOptions};
 use crate::shared::peer_split::{PeerExchange, RankDevice, DIRECT};
+use crate::shared::bms_kernels::PreparedScope;
 use crate::shared::bms_seal::PrefillSealer;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -75,11 +76,7 @@ impl<'a> Dev<'a> {
 pub(crate) const PAGE_ROWS: usize = 64;
 pub(crate) const RING_ROWS: usize = 256;
 
-pub(super) fn prefill_span_rows(rows: usize, unit_rows: usize) -> Result<usize> {
-    ensure!(rows >= unit_rows && rows <= 16384 && rows % PAGE_ROWS == 0,
-        "MiMo prefill span must be page-aligned, at least one unit, and at most 16384 rows");
-    Ok(rows)
-}
+pub(super) use cuteafd_loader::families::mimo_v2::bms::prefill_span_rows;
 /// Rows of the decode-route programs (`_m64`).
 pub(crate) const DECODE_ROWS: usize = cuteafd_loader::families::mimo_v2::decode_graph::MIMO_DECODE_ROWS;
 /// Expert scratch and transport must fit every decode/verify row shape even
@@ -587,7 +584,7 @@ impl<'a> Workspace<'a> {
     }
 }
 
-struct UnitHooks<'h, 'a> {
+struct UnitHooks<'h, 's, 'a> {
     engine: &'h MimoEngine<'a>,
     tokens: &'h [u32],
     tables: &'h [StepTables],
@@ -599,9 +596,10 @@ struct UnitHooks<'h, 'a> {
     output: &'h Workspace<'a>,
     last: usize,
     packed: Option<&'h [PackedMember<'a>]>,
+    prepared: Option<&'h PreparedScope<'s, 'a>>,
 }
 
-impl UnitHooks<'_, '_> {
+impl UnitHooks<'_, '_, '_> {
     fn packed_attention(&self, layer: usize, unit: &crate::shared::prefill_pipeline::Unit,
         members: &[PackedMember<'_>]) -> Result<()> {
         let e = self.engine;
@@ -618,13 +616,14 @@ impl UnitHooks<'_, '_> {
         }
         // Both ranks finish all members' partials before one packed exchange.
         for rank in 0..e.ranks() {
-            for member in members {
+            for (member_index, member) in members.iter().enumerate() {
                 let s = member.segment;
                 let view = &member.views[rank];
                 e.stage_member(rank, view, &member.tables, &member.rope)?;
                 let (weight, kv) = if rank == 0 { (&e.weights.layers[layer], e.kv[layer].buffer.ptr) }
                     else { let p = e.peer.as_ref().context("MiMo peer")?; (&p.layers[layer], p.kv[layer].buffer.ptr) };
-                e.attention_on(rank, view, kv, weight, Scalar::I32(s.rows as i32), "m4096", &member.tables)?;
+                e.attention_on(rank, view, kv, weight, Scalar::I32(s.rows as i32), "m4096", &member.tables,
+                    self.prepared.map(|scope| (scope, member_index)))?;
             }
         }
         if let Some(w1) = peer {
@@ -695,7 +694,7 @@ impl UnitHooks<'_, '_> {
     }
 }
 
-impl crate::shared::prefill_pipeline::PrefillHooks for UnitHooks<'_, '_> {
+impl crate::shared::prefill_pipeline::PrefillHooks for UnitHooks<'_, '_, '_> {
     type Ticket = crate::shared::spark_waves::WaveTicket;
     fn route(&self, layer: usize) -> crate::shared::prefill_pipeline::FfnRoute {
         use crate::shared::prefill_pipeline::FfnRoute;
@@ -744,9 +743,11 @@ impl crate::shared::prefill_pipeline::PrefillHooks for UnitHooks<'_, '_> {
         let tables = &self.tables[unit.index];
         let bytes = unit.rows.len() * e.cfg.hidden * 2;
         if let Some(peer) = self.peer_work {
-            e.peer_unit_attention(layer, unit.slot, &peer[unit.index], rows, tables, bytes)?;
+            e.peer_unit_attention(layer, unit.slot, &peer[unit.index], rows, tables, bytes,
+                self.prepared.map(|scope| (scope, unit.index)))?;
         }
-        e.attention_on(0, w, e.kv[layer].buffer.ptr, &e.weights.layers[layer], rows, "m4096", tables)?;
+        e.attention_on(0, w, e.kv[layer].buffer.ptr, &e.weights.layers[layer], rows, "m4096", tables,
+            self.prepared.map(|scope| (scope, unit.index)))?;
         if self.peer_work.is_some() {
             let slot = unit_slot(layer, false, unit.slot);
             e.push(0, slot, w.delta.buffer.ptr, bytes)?;
@@ -1048,7 +1049,7 @@ impl<'a> MimoEngine<'a> {
         let bms = cuteafd_loader::families::mimo_v2::bms::MimoBmsRank::new(&share, kv_cache, weights.layers.len())
             .map(|rank| -> Result<_> {
                 let attention: Vec<_> = weights.layers.iter().map(|layer| layer.attention).collect();
-                let mut bms = super::bms::MimoBms::plan(rank, &attention, rings, prefill_rows, DECODE_ROWS)?;
+                let mut bms = super::bms::MimoBms::plan(rank, &attention, rings, prefill_rows, prefill_span_rows, DECODE_ROWS)?;
                 bms.allocate(Device { library, id: device }, full_pools(&weights.layers, &kv))?;
                 Ok(bms)
             }).transpose()?;
@@ -1144,7 +1145,12 @@ impl<'a> MimoEngine<'a> {
     pub(crate) fn seal_committed(&self, commits: &[(&MimoPlacement, usize)]) -> Result<()> {
         let Some(bms) = &self.bms else { return Ok(()) };
         let seals = super::bms::commit_list(commits.iter().copied())?;
-        self.submit(|| bms.seal_commits(&seals))
+        let plan = bms.plan_commit(&seals)?;
+        self.submit(|| {
+            let prepared = bms.issue(plan)?;
+            prepared.seal_commit()?;
+            prepared.finish()
+        })
     }
 
     /// BMS pages: fill a prefill launch's staging slots and seals of `unit` (positions) of
@@ -1662,7 +1668,7 @@ impl<'a> MimoEngine<'a> {
             ensure!(t <= self.prefill_rows, "teacher-forced prefill is one unit");
             let mut tables = placement.prefill_tables(t, self.max_context)?;
             self.bms_prefill_tables(&mut tables, placement, start..start + t, start + t)?;
-            self.step(&tables, tokens, if all_logits { t } else { 1 }, on_layer, forced, media)?
+            self.step(&tables, tokens, if all_logits { t } else { 1 }, on_layer, forced, media, Some(placement.ring))?
         } else {
             self.submit(|| self.step_units(placement, tokens, all_logits, media))?
         };
@@ -1702,7 +1708,7 @@ impl<'a> MimoEngine<'a> {
         let mut tables = placement.prefill_tables(t, self.max_context)?;
         self.bms_prefill_tables(&mut tables, placement, start..start + t, start + t)?;
         self.submit(|| {
-            let output = self.step(&tables, tokens, 1, on_layer, forced, None)?;
+            let output = self.step(&tables, tokens, 1, on_layer, forced, None, Some(placement.ring))?;
             if output.is_some() {
                 let workspace = self.workspace.borrow();
                 self.record_head(workspace.as_ref().context("MiMo scoring workspace")?, t, 0, scoring)?;
@@ -1739,19 +1745,12 @@ impl<'a> MimoEngine<'a> {
         media: Option<&cuteafd_engine::media::RequestMedia>, scoring: Option<crate::shared::probe::ScoringRows<'_>>)
         -> Result<Option<DeviceLogits>> {
         use crate::shared::prefill_pipeline::{sequence_units, run_prefill_units};
-        self.graph_cycle_prefill();
-        self.prepare_scoring_prefill()?;
         let waves = self.prefill_waves();
         // BMS pages: units end on page boundaries and a mid-page resume first finishes its page.
         let units = match &self.bms {
             Some(_) => super::bms::call_units(placement.len, tokens.len(), self.prefill_rows, waves, self.weights.layers.len())?,
             None => sequence_units(tokens.len(), self.prefill_rows, waves, self.weights.layers.len())?,
         };
-        self.prepare_tp2_route_step(&units.iter().map(|u| u.rows.len()).collect::<Vec<_>>())?;
-        let owned = self.workspace.borrow();
-        let base = owned.as_ref().context("prefill workspace")?;
-        let peer_owned = self.peer.as_ref().map(|p| p.workspace.borrow());
-        let peer_base = peer_owned.as_ref().and_then(|p| p.as_ref());
         let tables = units.iter().map(|unit| {
             let mut at = placement.clone();
             at.len += unit.rows.start;
@@ -1759,18 +1758,34 @@ impl<'a> MimoEngine<'a> {
             self.bms_prefill_tables(&mut tables, placement, at.len..at.len + unit.rows.len(), placement.len + tokens.len())?;
             Ok(tables)
         }).collect::<Result<Vec<_>>>()?;
+        // All units' plans are known at the call boundary. Validate both ranks
+        // before any rank issues work, not at a later wave's Begin or layer hook.
+        let planned = self.bms.as_ref().map(|bms| {
+            let lists = tables.iter().map(|table| &table.seals).collect::<Vec<_>>();
+            Ok::<_, anyhow::Error>((bms, bms.plan_prefill(tokens.len(), &[placement.ring], &lists)?))
+        }).transpose()?;
+        self.graph_cycle_prefill();
+        self.prepare_scoring_prefill()?;
+        let owned = self.workspace.borrow();
+        let base = owned.as_ref().context("prefill workspace")?;
+        let peer_owned = self.peer.as_ref().map(|p| p.workspace.borrow());
+        let peer_base = peer_owned.as_ref().and_then(|p| p.as_ref());
         let work = units.iter().map(|unit| base.unit_view(unit.slot, self.prefill_rows, self.cfg.hidden,
             self.cfg.rope_dim, self.cfg.topk)).collect::<Result<Vec<_>>>()?;
         let peer_work = peer_base.map(|base| units.iter().map(|unit| base.unit_view(unit.slot,
             self.prefill_rows, self.cfg.hidden, self.cfg.rope_dim, self.cfg.topk)).collect::<Result<Vec<_>>>()).transpose()?;
+        let prepared = planned.map(|(bms, plan)| bms.issue(plan)).transpose()?;
+        self.prepare_tp2_route_step(&units.iter().map(|u| u.rows.len()).collect::<Vec<_>>())?;
         let mut hooks = UnitHooks { engine: self, tokens, tables: &tables, work: &work,
-            peer_work: peer_work.as_deref(), media, all_logits, scoring, output: base, last: units.len() - 1, packed: None,
+            peer_work: peer_work.as_deref(), media, all_logits, scoring, output: base, last: units.len() - 1, packed: None, prepared: prepared.as_ref(),
         };
         let result = run_prefill_units(&mut hooks, &units, waves);
         self.unit_index.set(None);
         result?;
         self.finish_tp2_route_step()?;
         self.graph_prefill_end()?;
+        drop(hooks);
+        if let Some(prepared) = prepared { prepared.finish()?; }
         Ok((self.weights.layers.len() == self.cfg.layers).then(|| self.device_logits(base,
             if all_logits { tokens.len() } else { 1 }, false)))
     }
@@ -1894,10 +1909,16 @@ impl<'a> MimoEngine<'a> {
                 slot: 0, barrier: false, segments: segments.iter().enumerate().map(|(sequence, s)| UnitSegment {
                     sequence, rows: s.first..s.end_row(), tokens: s.start..s.start + s.rows,
                     prompt_end: false, snapshot: false, head: true }).collect() }];
+            let planned = self.bms.as_ref().map(|bms| {
+                let lists = members.iter().map(|member| &member.tables.seals).collect::<Vec<_>>();
+                let slots = sequences.iter().map(|(placement, _)| placement.ring).collect::<Vec<_>>();
+                Ok::<_, anyhow::Error>((bms, bms.plan_prefill(tokens.len(), &slots, &lists)?))
+            }).transpose()?;
+            let prepared = planned.map(|(bms, plan)| bms.issue(plan)).transpose()?;
             self.prepare_tp2_route_step(&[tokens.len()])?;
             let mut hooks = UnitHooks { engine: self, tokens: &tokens, tables: &tables, work: &work,
                 peer_work: peer_work.as_ref().map(|w| &w[..]), media: None, all_logits: false,
-                scoring: None, output: base, last: 0, packed: Some(&members) };
+                scoring: None, output: base, last: 0, packed: Some(&members), prepared: prepared.as_ref() };
             let result = run_prefill_units(&mut hooks, &units, self.prefill_waves());
             self.unit_index.set(None);
             result?;
@@ -1908,6 +1929,8 @@ impl<'a> MimoEngine<'a> {
                 self.launch_head(&work[0], segments[i].end_row(), 1, false)?;
                 Ok(self.device_logits(&work[0], 1, false))
             }, on_logits)?;
+            drop(hooks);
+            if let Some(prepared) = prepared { prepared.finish()?; }
             Ok((segments, outcomes))
         })
     }
@@ -1943,7 +1966,7 @@ impl<'a> MimoEngine<'a> {
         let stride = sequences.iter().map(|(p, _)| p.pages.len()).max().unwrap_or(1).max(floor);
         let members: Vec<_> = sequences.iter().map(|(placement, count)| (&**placement, *count)).collect();
         let tables = verify_tables(&members, stride, self.max_context, self.bms.is_some())?;
-        let logits = self.step(&tables, tokens, rows, on_layer, None, media)?;
+        let logits = self.step(&tables, tokens, rows, on_layer, None, media, None)?;
         for (placement, count) in sequences.iter_mut() {
             placement.len += *count;
         }
@@ -1952,18 +1975,28 @@ impl<'a> MimoEngine<'a> {
 
     fn step(&self, tables: &StepTables, tokens: &[u32], logit_rows: usize,
         on_layer: Option<&mut dyn FnMut(usize, &[u8]) -> Result<()>>,
-        forced: Option<&dyn Fn(usize) -> Option<Vec<u8>>>, media: Option<&cuteafd_engine::media::RequestMedia>) -> Result<Option<DeviceLogits>> {
+        forced: Option<&dyn Fn(usize) -> Option<Vec<u8>>>, media: Option<&cuteafd_engine::media::RequestMedia>,
+        prefill_slot: Option<i32>) -> Result<Option<DeviceLogits>> {
+        let planned = if let (Some(bms), false) = (&self.bms, tables.decode) {
+            let slot = prefill_slot.context("MiMo BMS prefill has no admitted member slot")?;
+            Some((bms, bms.plan_prefill(tokens.len(), &[slot], &[&tables.seals])?))
+        } else { None };
         self.graph_cycle(tables);
         self.submit(|| {
+            let prepared = planned.map(|(bms, plan)| bms.issue(plan)).transpose()?;
             self.graph_begin()?;
             let result = (|| {
                 self.prepare_tp2_route_step(&[tokens.len()])?;
-                let result = self.step_inner(tables, tokens, logit_rows, on_layer, forced, media)?;
+                let result = self.step_inner(tables, tokens, logit_rows, on_layer, forced, media, prepared.as_ref())?;
                 self.finish_tp2_route_step()?;
                 Ok(result)
             })();
             match result {
-                Ok(result) => { self.graph_end_of_step()?; Ok(result) }
+                Ok(result) => {
+                    self.graph_end_of_step()?;
+                    if let Some(prepared) = prepared { prepared.finish()?; }
+                    Ok(result)
+                }
                 Err(error) => { self.graph_abandon(); Err(error) }
             }
         })
@@ -1971,7 +2004,8 @@ impl<'a> MimoEngine<'a> {
 
     fn step_inner(&self, tables: &StepTables, tokens: &[u32], logit_rows: usize,
         mut on_layer: Option<&mut dyn FnMut(usize, &[u8]) -> Result<()>>,
-        forced: Option<&dyn Fn(usize) -> Option<Vec<u8>>>, media: Option<&cuteafd_engine::media::RequestMedia>) -> Result<Option<DeviceLogits>> {
+        forced: Option<&dyn Fn(usize) -> Option<Vec<u8>>>, media: Option<&cuteafd_engine::media::RequestMedia>,
+        prepared: Option<&PreparedScope<'_, '_>>) -> Result<Option<DeviceLogits>> {
         let (h, t) = (self.cfg.hidden, tables.positions.len());
         let (cell, capacity) = if tables.decode { (&self.decode_workspace, DECODE_ROWS) } else { (&self.workspace, self.prefill_rows) };
         if cell.borrow().is_none() {
@@ -2049,24 +2083,24 @@ impl<'a> MimoEngine<'a> {
         if let Some((_, w1)) = split {
             // The embedded rows to the second GPU's residual stream.
             self.exchange()?.push_to(0, DIRECT, w.h.buffer.ptr, w1.h.buffer.ptr, bytes)?;
-            self.peer_layer(0, w1, rows, cap, tables, bytes)?;
+            self.peer_layer(0, w1, rows, cap, tables, bytes, prepared.map(|scope| (scope, 0)))?;
         }
         self.norm(w, layers[0].ptr("input_norm")?, 0, rows)?;
         for (index, layer) in layers.iter().enumerate() {
             let last = index + 1 == layers.len();
             if let (Some((_, w1)), false, true) = (split, ahead, index > 0) {
-                self.peer_layer(index, w1, rows, cap, tables, bytes)?;
+                self.peer_layer(index, w1, rows, cap, tables, bytes, prepared.map(|scope| (scope, 0)))?;
             }
             // h += attention; x = post_attention_layernorm(h); under a head split both
             // GPUs add both partials in the same order (identical residual streams).
-            self.attention_on(0, w, self.kv[index].buffer.ptr, layer, rows, cap, tables)?;
+            self.attention_on(0, w, self.kv[index].buffer.ptr, layer, rows, cap, tables, prepared.map(|scope| (scope, 0)))?;
             let (attended, ffn) = (slot(index, false, tables.decode), slot(index, true, tables.decode));
             if split.is_some() {
                 self.push(0, attended, w.delta.buffer.ptr, bytes)?;
                 self.wait(0, attended)?;
                 self.norm_on(0, w, layer.ptr("post_norm")?, 2, rows, self.recv(0, attended))?;
                 if let (Some((_, w1)), true, false) = (split, ahead, last) {
-                    self.peer_layer(index + 1, w1, rows, cap, tables, bytes)?;
+                    self.peer_layer(index + 1, w1, rows, cap, tables, bytes, prepared.map(|scope| (scope, 0)))?;
                 }
             } else {
                 self.norm(w, layer.ptr("post_norm")?, 1, rows)?;
@@ -2378,7 +2412,7 @@ impl<'a> MimoEngine<'a> {
             }
             return Ok(());
         };
-        self.attention_on(0, w, self.kv[index].buffer.ptr, layer, rows, "m64", tables)?;
+        self.attention_on(0, w, self.kv[index].buffer.ptr, layer, rows, "m64", tables, None)?;
         if w1.is_some() {
             let attended = slot(index, false, tables.decode);
             self.push(0, attended, w.delta.buffer.ptr, bytes)?;
@@ -2434,7 +2468,7 @@ impl<'a> MimoEngine<'a> {
                     self.norm_full(1, w1, share.ptr("input_norm")?, deltas, rows, first, self.recv(1, ffn))?;
                 }
             }
-            self.attention_on(1, w1, peer.kv[index].buffer.ptr, share, rows, "m64", tables)?;
+            self.attention_on(1, w1, peer.kv[index].buffer.ptr, share, rows, "m64", tables, None)?;
             let attended = slot(index, false, tables.decode);
             self.push(1, attended, w1.delta.buffer.ptr, bytes)?;
             self.wait(1, attended)?;
@@ -2821,7 +2855,8 @@ impl<'a> MimoEngine<'a> {
     /// 0's in, and the dense MLP's partials or the routed experts' sum in. Ends
     /// with the next layer's input norm (nothing after the last layer).
     #[allow(clippy::too_many_arguments)]
-    fn peer_layer(&self, index: usize, w1: &Workspace<'_>, rows: Scalar, cap: &str, tables: &StepTables, bytes: usize)
+    fn peer_layer(&self, index: usize, w1: &Workspace<'_>, rows: Scalar, cap: &str, tables: &StepTables, bytes: usize,
+        prepared: Option<(&PreparedScope<'_, '_>, usize)>)
         -> Result<()> {
         let peer = self.peer.as_ref().context("no head-split peer")?;
         let share = &peer.layers[index];
@@ -2829,7 +2864,7 @@ impl<'a> MimoEngine<'a> {
             self.wait(1, DIRECT)?;
             self.norm_on(1, w1, share.ptr("input_norm")?, 0, rows, w1.delta.buffer.ptr)?;
         }
-        self.attention_on(1, w1, peer.kv[index].buffer.ptr, share, rows, cap, tables)?;
+        self.attention_on(1, w1, peer.kv[index].buffer.ptr, share, rows, cap, tables, prepared)?;
         let (attended, ffn) = (slot(index, false, tables.decode), slot(index, true, tables.decode));
         self.push(1, attended, w1.delta.buffer.ptr, bytes)?;
         self.wait(1, attended)?;
@@ -2856,14 +2891,14 @@ impl<'a> MimoEngine<'a> {
     /// FFN wait is queued separately, only once rank 0 has queued its dense
     /// partial or landed the routed sum (see [`Self::peer_unit_post`]).
     fn peer_unit_attention(&self, index: usize, lane: usize, w: &Workspace<'_>, rows: Scalar,
-        tables: &StepTables, bytes: usize) -> Result<()> {
+        tables: &StepTables, bytes: usize, prepared: Option<(&PreparedScope<'_, '_>, usize)>) -> Result<()> {
         let peer = self.peer.as_ref().context("no head-split peer")?;
         let layer = &peer.layers[index];
         if index == 0 {
             self.wait(1, unit_slot(0, false, lane))?;
             self.norm_on(1, w, layer.ptr("input_norm")?, 0, rows, w.delta.buffer.ptr)?;
         }
-        self.attention_on(1, w, peer.kv[index].buffer.ptr, layer, rows, "m4096", tables)?;
+        self.attention_on(1, w, peer.kv[index].buffer.ptr, layer, rows, "m4096", tables, prepared)?;
         let attended = unit_slot(index, false, lane);
         self.push(1, attended, w.delta.buffer.ptr, bytes)?;
         self.wait(1, attended)?;
@@ -3197,25 +3232,28 @@ impl<'a> MimoEngine<'a> {
     /// `kv`: the layer's paged record pool (full) or its rings (SWA).
     fn attention(&self, w: &Workspace<'_>, kv: *mut c_void, layer: &MimoLayer<'_>, rows: Scalar, cap: &str,
         tables: &StepTables) -> Result<()> {
-        self.attention_on(0, w, kv, layer, rows, cap, tables)
+        self.attention_on(0, w, kv, layer, rows, cap, tables, None)
     }
 
     /// Attention of `layer` (rank `rank`'s share under a head split: its heads,
     /// a partial o_proj sum) into `delta`, on that rank's GPU.
     #[allow(clippy::too_many_arguments)]
     fn attention_on(&self, rank: usize, w: &Workspace<'_>, kv: *mut c_void, layer: &MimoLayer<'_>, rows: Scalar,
-        cap: &str, tables: &StepTables) -> Result<()> {
-        // BMS pages: a prefill launch seals around this rank's attention of each BMS layer, on
-        // its stream, after its writer staged the launch's rows (RFC #402 C4).
-        let sealed = match (&self.bms, tables.seals.is_empty()) {
-            (Some(bms), false) => self.bms_layer(rank, kv, layer)?.map(|index| Ok::<_, anyhow::Error>((bms.sealer(rank)?, index)))
-                .transpose()?,
-            _ => None,
+        cap: &str, tables: &StepTables, prepared: Option<(&PreparedScope<'_, '_>, usize)>) -> Result<()> {
+        // BMS pages: each full-attention writer precedes the prepared before
+        // seal; the after seal follows attention. No upload in the layer loop.
+        let sealed = if tables.seals.is_empty() {
+            None
+        } else {
+            ensure!(self.bms.is_some() && !tables.decode, "MiMo BMS seals require prepared prefill");
+            let (scope, member) = prepared.context("MiMo BMS attention lacks prepared call")?;
+            self.bms_layer(rank, kv, layer)?.map(|index| Ok::<_, anyhow::Error>(
+                (scope.rank_member(rank, member)?, index))).transpose()?
         };
         for part in 0..ATTENTION_PARTS {
-            if let (1, Some((sealer, index))) = (part, sealed) { tables.seals.before_attention(sealer, index)?; }
+            if let (1, Some((sealer, index))) = (part, sealed.as_ref()) { tables.seals.before_attention(sealer, *index)?; }
             self.attention_part(rank, part, w, kv, layer, rows, cap, tables)?;
-            if let (1, Some((sealer, index))) = (part, sealed) { tables.seals.after_attention(sealer, index)?; }
+            if let (1, Some((sealer, index))) = (part, sealed.as_ref()) { tables.seals.after_attention(sealer, *index)?; }
         }
         Ok(())
     }
@@ -4435,9 +4473,9 @@ mod bms_route_tests {
         assert_layer_seal_order(&log.borrow(), 3);
         let source = include_str!("engine.rs");
         let on = source.split_once("    fn attention_on(").unwrap().1.split_once("\n    }\n").unwrap().0;
-        let before = on.find("if let (1, Some((sealer, index))) = (part, sealed) { tables.seals.before_attention(sealer, index)?; }").unwrap();
+        let before = on.find("tables.seals.before_attention(sealer, *index)?;").unwrap();
         let part = on.find("self.attention_part(rank, part, w, kv, layer, rows, cap, tables)?;").unwrap();
-        let after = on.find("tables.seals.after_attention(sealer, index)?;").unwrap();
+        let after = on.find("tables.seals.after_attention(sealer, *index)?;").unwrap();
         assert!(on.contains("for part in 0..ATTENTION_PARTS {") && before < part && part < after);
         let writer = source.split_once("    fn attention_part(").unwrap().1;
         assert!(writer.find("if part == 0 {").unwrap() < writer.find("mimo_{k}_qkv_post{tag}").unwrap(), "part 0 is the writer");
