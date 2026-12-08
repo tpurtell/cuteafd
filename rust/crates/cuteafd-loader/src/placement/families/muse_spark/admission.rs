@@ -1227,12 +1227,9 @@ mod contract_tests {
         Ok(())
     }
 
-    /// BMS full pages (RFC #402 C8): the pool slope is the BMS page stride per 64 rows per full
-    /// layer, each rank charges its open pages, seal list and launch rows as named owners with
-    /// exact bytes, marks grow by exactly the open-page segment, and nothing else changes; the
-    /// K1 formats keep their items and bytes (the K1 slope, no BMS owner).
-    // The same complete headers and cached catalog serve every owner
-    // contract. No shortened model or alternate synthetic expert inventory.
+    /// One complete TP2 checkpoint and cached catalog exercise every trellis
+    /// staging class, split/unsplit mixed KV, and K1/BMS page-owner contracts.
+    /// The release tier repeats the additional format matrix and TP1 layouts.
     #[test]
     fn rank_exact_trellis_kv_and_bms_owner_contracts() -> anyhow::Result<()> {
         use crate::plan::testing;
@@ -1265,6 +1262,10 @@ mod contract_tests {
         check_bms_page_owners(&model, 1, true)
     }
 
+    /// BMS full pages (RFC #402 C8): the pool slope is the BMS page stride per 64 rows per full
+    /// layer, each rank charges its open pages, seal list and launch rows as named owners with
+    /// exact bytes, marks grow by exactly the open-page segment, and nothing else changes; the
+    /// K1 formats keep their items and bytes (the K1 slope, no BMS owner).
     fn check_bms_page_owners(model: &crate::plan::testing::BudgetedPlanInput, ranks: usize, full_matrix: bool) -> anyhow::Result<()> {
         use crate::families::muse_spark::{cache::{MuseBmsPlan, MuseCacheLayout, MuseStateLayout}, weight_layout::projections};
         use cuteafd_core::{BmsPageLayout, GqaBmsKvLayout, GqaRowIntKvLayout, GqaRowServingLayout as Layout};
