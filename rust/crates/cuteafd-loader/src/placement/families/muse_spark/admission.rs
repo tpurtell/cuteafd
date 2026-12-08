@@ -387,6 +387,9 @@ fn scale_alias(id: String, backing: String, location: Location, lifetime: Lifeti
 /// [`crate::families::muse_spark::cache::MuseBmsPlan::owners`] order.
 pub const BMS_OWNERS: [&str; 3] = ["staging", "seal_list", "launch_rows"];
 
+/// The category every BMS owner is charged under; the runtime tags them to match.
+pub const BMS_OWNER_CATEGORY: Category = Category::Kv;
+
 impl<'a> ProductionInput<'a> {
     pub fn prepare(self) -> Result<PreparedMuse<'a>, Refusal> {
         let ProductionInput { full_format, sliding_format, cfg, core, projections, catalog, mut budgets, host, prefill, bf16_target_head, slots, decode_rows, mark_slots,
@@ -561,7 +564,7 @@ impl<'a> ProductionInput<'a> {
                 Category::Workspace, "Muse RoPE tables", maximum_pages));
             for (kind, owner) in BMS_OWNERS.iter().zip(bms.iter().flatten()) {
                 components.extend(buffer(format!("muse.kv_bms.{gpu}.{kind}"), location, owner.bytes,
-                    Lifetime::RESIDENT, Category::Kv, &owner.name, maximum_pages));
+                    Lifetime::RESIDENT, BMS_OWNER_CATEGORY, &owner.name, maximum_pages));
             }
             // Full layers page complete payload+scale records (and a BMS page's block-mean
             // headers): the only pool slope, split across a head-split pair like every other
