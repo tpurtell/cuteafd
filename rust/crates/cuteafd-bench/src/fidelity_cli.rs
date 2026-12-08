@@ -895,6 +895,14 @@ fn ensure_verdict_equivalent(path_name: &str, derived: &crate::fidelity::Verdict
     Ok(())
 }
 
+// Reject circular proof artifacts independently of the expensive reference load.
+fn require_independent_direct_artifact(direct_val: &Value, direct_path: &std::path::Path) -> Result<()> {
+    ensure!(direct_val.get("derived_from_full").is_none() && direct_val.get("derivation").is_none(),
+        "--verify-direct {} is a derived artifact (derived_from_full/derivation present); independent direct Standard-v2 artifact required",
+        direct_path.display());
+    Ok(())
+}
+
 fn verify_direct_path(path_name: &str, derived: &Run, direct: &Run) -> Result<usize> {
     ensure!(direct.schema == "cuteafd.fidelity.run/2"
         && direct.tier == crate::fidelity_dataset::STANDARD_TIER
@@ -1046,9 +1054,7 @@ pub fn derive_standard(args: &DeriveStandardArgs) -> Result<bool> {
         let direct_sha256 = format!("{:x}", Sha256::digest(&direct_bytes));
         let direct_val: Value = serde_json::from_slice(&direct_bytes)
             .with_context(|| format!("invalid JSON in --verify-direct {}", direct_path.display()))?;
-        ensure!(direct_val.get("derived_from_full").is_none() && direct_val.get("derivation").is_none(),
-            "--verify-direct {} is a derived artifact (derived_from_full/derivation present); independent direct Standard-v2 artifact required",
-            direct_path.display());
+        require_independent_direct_artifact(&direct_val, direct_path)?;
         ensure!(direct_val["tier"] == crate::fidelity_dataset::STANDARD_TIER,
             "--verify-direct {} is not a {} artifact", direct_path.display(), crate::fidelity_dataset::STANDARD_TIER);
         let direct_decode: Run = serde_json::from_value(direct_val["decode"].clone())
@@ -2219,6 +2225,18 @@ mod tests {
             mutate(&mut bad);
             let err = ensure_full_pair_identity(&base_decode, &bad).unwrap_err().to_string();
             assert!(err.contains(expected), "case {name}: {err}");
+        }
+    }
+
+    #[test]
+    fn verify_direct_rejects_circular_proof_markers_without_a_full_reference() {
+        let path = std::path::Path::new("direct.json");
+        require_independent_direct_artifact(&json!({"tier": crate::fidelity_dataset::STANDARD_TIER}), path).unwrap();
+        for value in [json!({"derived_from_full": true}), json!({"derived_from_full": false}),
+            json!({"derivation": {}}), json!({"derivation": null})] {
+            let error = require_independent_direct_artifact(&value, path).unwrap_err().to_string();
+            assert!(error.contains("--verify-direct direct.json is a derived artifact"), "{error}");
+            assert!(error.contains("independent direct Standard-v2 artifact required"), "{error}");
         }
     }
 

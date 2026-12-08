@@ -420,6 +420,10 @@ fn a_selected_record_takes_exactly_its_constructed_programs() {
         assert_eq!(launch_manifest(&raw(&without), launch).unwrap_err().to_string(),
             format!("{record} records need the missing coordinator export {missing}"));
         let expected = selected_by_hand(&manifest, record);
+        let bf16 = launch_manifest(&raw_manifest, LaunchPrograms {
+            family: "glm5_flash", record, precision: AttentionPrecision::Bf16,
+        }).unwrap();
+        assert_same(&without_marker(bf16.manifest(), record), &expected, &format!("{record} bf16"));
         for precision in [AttentionPrecision::Fp8] {
             let selected = launch_manifest(&raw_manifest, LaunchPrograms { family: "glm5_flash", record, precision }).unwrap();
             assert_same(&without_marker(selected.manifest(), record), &expected, &format!("{record} {precision}"));
@@ -478,21 +482,22 @@ fn named_bad_card_plans_give_the_results_written_here() {
     let (mut checked, mut failures) = (0, Vec::new());
     for (case, (group, entry, precision, expected)) in CASES.into_iter().enumerate() {
         let value = if case % 2 == 0 { Value::Null } else { json!("not a list") };
-        {
-            let broken = with_card_plans(&manifest, entry, &value);
-            let raw = raw(&broken);
-            for family in ["glm5_flash"] {
-                for sms in [if case % 2 == 0 { 170 } else { 188 }] {
-                    checked += 1;
-                    if let Err(error) = check_fp8(&raw, &broken, family, precision, sms, plan, expected) {
-                        failures.push(format!("{group}: {entry} = {value}, {family} FP8, {precision}, {sms} SMs: {error}"));
-                    }
-                }
-            }
+        let family = if entry.starts_with("ml4") { "mistral_large4" } else { "glm5_flash" };
+        let sms = if case % 2 == 0 { 170 } else { 188 };
+        let broken = with_card_plans(&manifest, entry, &value);
+        let raw = raw(&broken);
+        checked += 1;
+        if let Err(error) = check_fp8(&raw, &broken, family, precision, sms, plan, expected) {
+            failures.push(format!("{group}: {entry} = {value}, {family} FP8, {precision}, {sms} SMs: {error}"));
         }
     }
-    assert_eq!(checked, 22);
+    assert_eq!(checked, CASES.len());
     assert!(failures.is_empty(), "{} of {checked} cases failed:\n{}", failures.len(), failures.join("\n"));
+    let entry = "ml4_sparse_mla_decode_m64";
+    for (value, sms) in [(Value::Null, 188), (json!("not a list"), 170)] {
+        let broken = with_card_plans(&manifest, entry, &value);
+        check_fp8(&raw(&broken), &broken, "mistral_large4", FP8, sms, plan, Some(entry)).unwrap();
+    }
 }
 
 /// A bad attention recipe stops only the family that uses it, written by hand. The cards are valid, so

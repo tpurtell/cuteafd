@@ -1480,7 +1480,7 @@ mod tests {
                 else { super::super::tests::snapshot("bf16") };
             let checkpoint = Checkpoint::open(fixture.path())?;
             let contract = super::super::coordinator::CoordinatorContract::from_checkpoint(&checkpoint)?;
-            for (ranks, mode, depth) in [(1, BlasHead::TensorLt, 0), (2, BlasHead::Gemm, 0), (2, BlasHead::TensorLt, 3)] {
+            for (ranks, mode, depth) in [(1, BlasHead::TensorLt, 0), (2, BlasHead::Gemm, 0), (2, BlasHead::Gemm, 3), (2, BlasHead::TensorLt, 3)] {
                 let mut input = inputs(ranks);
                 // This isolates head/handle ownership, not the unsupported BF16 card fit.
                 input.spark_bytes = vec![512 << 30; input.inventory.spark_ranks];
