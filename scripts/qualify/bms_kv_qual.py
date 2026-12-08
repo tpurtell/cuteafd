@@ -1778,6 +1778,8 @@ def build_bms_qual_plan(
         raise ValueError(f"--g9-prefix-chars must be >= 256, got {args.g9_prefix_chars}")
     if args.g9_eviction_fillers < 1:
         raise ValueError(f"--g9-eviction-fillers must be >= 1, got {args.g9_eviction_fillers}")
+    if args.g9_eviction_fillers > G9_MAX_EVICTION_FILLERS:
+        raise ValueError(f"--g9-eviction-fillers must be <= {G9_MAX_EVICTION_FILLERS}, got {args.g9_eviction_fillers}")
     if args.g9_filler_chars < 256:
         raise ValueError(f"--g9-filler-chars must be >= 256, got {args.g9_filler_chars}")
     if args.g11_prompts < 1:
@@ -4771,10 +4773,17 @@ def run_g9_prefix_host_stage(
                 filler_records: list[dict[str, Any]] = []
                 filler_tokens = 0
                 evicted = False
-                while len(filler_records) < plan.g9_eviction_fillers or (not evicted and filler_tokens < eviction_target):
+                filler_chars = plan.g9_filler_chars
+                while not evicted and (len(filler_records) < plan.g9_eviction_fillers or filler_tokens < eviction_target):
                     if len(filler_records) >= G9_MAX_EVICTION_FILLERS:
                         break
-                    filler = build_g9_filler(g9_seed, len(filler_records), plan.g9_filler_chars)
+                    if filler_records and len(filler_records) >= plan.g9_eviction_fillers:
+                        # Size the next filler to the tokens left under the bound, at the last
+                        # filler's measured characters per token.
+                        chars_per_token = filler_chars / filler_records[-1]["prompt_tokens"]
+                        remaining = eviction_target - filler_tokens
+                        filler_chars = max(256, min(plan.g9_filler_chars, math.ceil(remaining * chars_per_token)))
+                    filler = build_g9_filler(g9_seed, len(filler_records), filler_chars)
                     freply = client.chat_completion_greedy(
                         model=served_model,
                         messages=filler["messages"],
@@ -5971,7 +5980,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--g9-eviction-fillers",
         type=int,
         default=4,
-        help="Minimum cold eviction fillers for G9; more are sent until they exceed the arm's admitted pool",
+        help="Minimum cold eviction fillers for G9 unless the device spills first; without a spill, more are sent up to 1.25x the arm's admitted pool",
     )
     parser.add_argument(
         "--g9-filler-chars",
