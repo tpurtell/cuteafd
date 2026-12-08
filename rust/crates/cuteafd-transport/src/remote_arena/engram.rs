@@ -2867,10 +2867,9 @@ Committed_AS:     1000000 kB\n"
     fn start_read_submit_failure_timeout_and_early_drop_never_leak_dma_holds_or_scratch() {
         let _lifecycle = crate::remote_arena::mock::thp_lifecycle_test_guard();
         let fixture = build_filled_spark_fixture(32);
-        let fast_cfg = EngineConfig {
-            drain_timeout: Duration::from_millis(20),
-            ..EngineConfig::default()
-        };
+        // The <200ms cleanup assertions distinguish the 5ms grace from
+        // the default 500ms drain bound; do not shorten that bound here.
+        let fast_cfg = EngineConfig::default();
         let cached_ids = [0u64, 32, 64]; // ranks 0, 1, 2
         let uncached_ids = [1u64, 33, 65];
 

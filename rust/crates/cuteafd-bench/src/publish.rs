@@ -1790,7 +1790,7 @@ mod tests {
                 .then(|| parts.into_iter().map(str::to_owned).collect())
         };
         let tags_out = std::process::Command::new("git").arg("-C").arg(&root)
-            .args(["for-each-ref", "--format=%(refname:short)\t%(*objectname)\t%(objectname)", "refs/tags"])
+            .args(["for-each-ref", "--format=%(refname:lstrip=2)\t%(*objectname)\t%(objectname)", "refs/tags"])
             .output().unwrap();
         assert!(tags_out.status.success(), "git for-each-ref failed");
         let tag_commits: BTreeMap<String, String> = String::from_utf8(tags_out.stdout).unwrap().lines()
@@ -1988,13 +1988,16 @@ mod tests {
         // The rasterized exports carry the same verdict as the SVG, and are the
         // files a re-render must not leave stale.
         if with_pngs {
-            static STALE_PNGS: std::sync::OnceLock<(Vec<u8>, Vec<u8>)> = std::sync::OnceLock::new();
+            type RasterCache = BTreeMap<(String, String), (Vec<u8>, Vec<u8>)>;
+            static PNGS_BY_SVG: std::sync::OnceLock<std::sync::Mutex<RasterCache>> = std::sync::OnceLock::new();
             let (card_png, report_png) = if failing.is_empty() {
-                let (c, r) = STALE_PNGS.get_or_init(|| (
+                // Cache the exact renderer inputs, not a presumed shared
+                // quantization label or verdict. Different SVGs rasterize anew.
+                let mut cache = PNGS_BY_SVG.get_or_init(Default::default).lock().unwrap();
+                cache.entry((card.clone(), full.clone())).or_insert_with(|| (
                     crate::render::png::png(&card, 1.0).unwrap(),
                     crate::render::png::png(&full, 1.0).unwrap(),
-                ));
-                (c.clone(), r.clone())
+                )).clone()
             } else {
                 (crate::render::png::png(&card, 1.0).unwrap(), crate::render::png::png(&full, 1.0).unwrap())
             };

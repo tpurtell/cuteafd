@@ -59,6 +59,7 @@ const PRECISION_CALLS: [(&str, &str, &str, usize); 4] = [
 ];
 
 const TARGETS: [&str; 6] = [RECORD[0], RECORD[1], PRECISION[0], PRECISION[1], RAW[0], RAW[1]];
+const _: () = assert!(TARGETS.len() == RECORD.len() + PRECISION.len() + RAW.len());
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Token<'a> { Ident(&'a str), Text(&'a str), Punct(char) }
@@ -358,11 +359,6 @@ fn scan(source: &str, mut test_file: bool) -> Result<Scan, String> {
                 }
             }
             Token::Punct(c @ ('(' | '[' | '{')) => {
-                let body = |pending: &mut Option<(usize, &'static str)>| -> Option<&'static str> {
-                    let _ = pending;
-                    None
-                };
-                let _ = body;
                 let func = match function {
                     Some((depth, name)) if c == '{' && depth == open.len() => { function = None; Some(name) }
                     _ => None,
