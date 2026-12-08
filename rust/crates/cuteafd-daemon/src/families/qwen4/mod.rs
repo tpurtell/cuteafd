@@ -1926,7 +1926,7 @@ impl Opened {
         } else {
             // Required-push commits pinned landings before this point; verify
             // every admitted RTX context's alias of that same one backing.
-            embedding.verify_pinned_table(devices, exec.embedding_bytes)?;
+            embedding.verify_pinned_table(devices, exec.embedding_bytes, "qwen.host", "embedding")?;
             weights::arena::verify_moe_pinned_core_arenas(&plan.devices, &model_weights, &exec.core_arenas)?;
         }
         let (projections, head) = model_weights.check_single_residency(false, false)?;
