@@ -514,7 +514,8 @@ mod tests {
 
     /// Every BMS program an ERNIE launch binds (both KV-A strides) is a SparkInfer Wave E export
     /// (#418): the pre-pass, the shared Option (a) writer and seals and the sparse MLA-DSA reader
-    /// pass their loader contracts, operands, scalars and page geometry included; the reader
+    /// pass their loader contracts, operands, scalars, capacity and page geometry included, and
+    /// only the reader takes scratch, within the split-K bytes a row is admitted; the reader
     /// reads the same `selected` / `lengths` as the record readers, so the DSA index and top-k
     /// path is unchanged. The context partials (unused: BMS refuses ContextSplit) match too, and
     /// a manifest listing the Wave E exports clears the launch's kernel gate.
@@ -533,8 +534,16 @@ mod tests {
                 for contract in mla_contracts(format, stride) {
                     let bms = contract.name == latent || contract.name == reader || contract.name.contains("_mla_bms_");
                     if !bms { assert!(!exported.contains(&contract.name), "{}", contract.name); continue; }
-                    contract.validate(&bms_wave_e::spec(&contract.name), 4096, 1048576)
-                        .unwrap_or_else(|error| panic!("{}: {error:#}", contract.name));
+                    let spec = bms_wave_e::spec(&contract.name);
+                    contract.validate(&spec, 4096, 1048576).unwrap_or_else(|error| panic!("{}: {error:#}", contract.name));
+                    // Only the reader takes scratch, within the split-K bytes a row is admitted.
+                    if contract.name == reader {
+                        let per_row = cuteafd_loader::families::ernie55_flash::execution::MLA_ATTENTION_SCRATCH_PER_ROW;
+                        assert!(spec.scratch.get("scratch").is_some_and(|&bytes| bytes > 0
+                            && bytes as usize <= per_row * spec.capacity_rows as usize), "{}: {:?}", contract.name, spec.scratch);
+                    } else {
+                        assert!(spec.scratch.is_empty(), "{}: {:?}", contract.name, spec.scratch);
+                    }
                     bound.insert(contract.name);
                 }
             }

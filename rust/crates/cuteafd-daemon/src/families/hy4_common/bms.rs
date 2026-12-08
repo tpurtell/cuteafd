@@ -244,10 +244,14 @@ mod tests {
     }
 
     /// Every BMS program a one-GPU Hy4 or Hy4-flash launch loads, with and without the DFly2
-    /// drafter, is a SparkInfer Wave E export (#421) at the operands and scalars the engine binds:
-    /// the pre-pass, the paged DSA reader, the drafter's flat K1 pack and attention and the
-    /// recall gather that decodes sealed pages into K1 records. Each record program passes the
-    /// record check its load takes, and the TP2 partials and page gathers exist for both models.
+    /// drafter, is a SparkInfer Wave E export (#421) at the contract the engine binds and admits:
+    /// the pre-pass, the shared writer and seals, the paged DSA reader, the drafter's flat K1 pack
+    /// and attention and the recall gather that decodes sealed pages into K1 records. Each takes
+    /// the engine's operands and scalar kinds, its capacity covers the engine's widest launch
+    /// (4096 target rows, the drafter's 7 x 64 or 6 x 64 rows), and the two readers' split-K
+    /// scratch fits what admission reserves (the target's per-row split planes, the drafter's
+    /// batch scratch); every other program needs none. Each record program passes the record
+    /// check its load takes, and the TP2 partials and page gathers exist for both models.
     #[test]
     fn one_gpu_bms_launches_load_the_wave_e_exports() {
         use crate::shared::bms_wave_e;
@@ -262,23 +266,48 @@ mod tests {
             let ring = if layout == MlaKvLayout::I4m { MlaKvLayout::I8 } else { MlaKvLayout::I8RopeI8 };
             for draft_tp in [None, Some(1)] {
                 let scope = RecordScope { gpus: 1, context_split: false, draft_tp };
-                for (prefix, programs) in [("hy4", cuteafd_loader::families::hy4::records::record_programs(layout, scope)),
-                    ("hy4f", flash_programs(KvFormats { dsa: layout, swa: ring }, scope))] {
+                for (prefix, programs, draft_rows, draft_scratch) in [
+                    ("hy4", cuteafd_loader::families::hy4::records::record_programs(layout, scope), 7 * 64,
+                        cuteafd_loader::families::hy4::draft::attention_scratch_bytes(64, 1)),
+                    ("hy4f", flash_programs(KvFormats { dsa: layout, swa: ring }, scope), 6 * 64,
+                        cuteafd_loader::families::hy4_flash::draft::attention_scratch_bytes(64, 1))] {
                     let bms: std::collections::BTreeMap<_, _> = programs.into_iter().filter(|(_, record)| *record == layout).collect();
                     let stem = |name: &str| name.split_once('_').unwrap().1.trim_end_matches(&format!("_{}", layout.program_tag()))
                         .to_string();
                     for name in bms.keys() {
                         let spec = bms_wave_e::spec(name);
-                        let pointers: &[&str] = match stem(name).as_str() {
-                            LATENT_STEM => LATENT_POINTERS,
-                            "mla_dsa_decode" | "draft_attention" => ATTENTION,
-                            "mla_rank_norm_pack" => PACK,
-                            "draft_gather" => &["pool", "table", "staging"],
-                            other => MlaBmsProgram::ALL.into_iter().find(|program| program.stem() == other)
-                                .unwrap_or_else(|| panic!("{name}: unexpected BMS program")).pointers(),
+                        // (operands, scalar kinds, least capacity, split-K scratch the engine admits
+                        // per capacity row (`None`: the program takes no scratch)).
+                        let (pointers, kinds, rows, scratch): (&[&str], Vec<u8>, usize, Option<usize>) = match stem(name).as_str() {
+                            LATENT_STEM => (LATENT_POINTERS, b"i".to_vec(), 4096, None),
+                            // The target's per-row split planes (both models admit 64 heads' worth).
+                            "mla_dsa_decode" => (ATTENTION, b"iili".to_vec(), 4096,
+                                Some(cuteafd_loader::families::hy4::execution::mla_split_scratch_bytes(1, 1))),
+                            // The drafter's batch scratch, over its widest launch.
+                            "draft_attention" => (ATTENTION, b"iili".to_vec(), draft_rows, Some(draft_scratch / draft_rows)),
+                            "mla_rank_norm_pack" => (PACK, b"i".to_vec(), draft_rows, None),
+                            "draft_gather" => (&["pool", "table", "staging"], b"iii".to_vec(), draft_rows, None),
+                            other => {
+                                let program = MlaBmsProgram::ALL.into_iter().find(|program| program.stem() == other)
+                                    .unwrap_or_else(|| panic!("{name}: unexpected BMS program"));
+                                // A seal is page-indexed; the writer takes the target's launches.
+                                let rows = if program == MlaBmsProgram::OpenWrite { 4096 } else { 1 };
+                                (program.pointers(), program.scalar_kinds(), rows, None)
+                            }
                         };
+                        assert!(name.starts_with(prefix), "{name}");
                         assert_eq!(spec.pointers, pointers, "{name}");
-                        assert!(name.starts_with(prefix) && spec.capacity_rows > 0, "{name}");
+                        assert_eq!(spec.scalar_kinds, kinds, "{name}");
+                        assert!(spec.capacity_rows as usize >= rows, "{name}: capacity {} < {rows}", spec.capacity_rows);
+                        let capacity = spec.capacity_rows as usize;
+                        match scratch {
+                            None => assert!(spec.scratch.is_empty(), "{name}: {:?}", spec.scratch),
+                            Some(per_row) => {
+                                assert_eq!(spec.scratch.keys().collect::<Vec<_>>(), ["scratch"], "{name}");
+                                let bytes = spec.scratch["scratch"] as usize;
+                                assert!(bytes > 0 && bytes <= per_row * capacity, "{name}: scratch {bytes} > {per_row} x {capacity}");
+                            }
+                        }
                     }
                     let records = bms.into_iter().filter(|(name, _)| !name.ends_with(LATENT_STEM)).collect();
                     assert_eq!(check_installed_programs(&manifest, &records), Default::default(), "{prefix} {layout:?}");
