@@ -44,6 +44,7 @@ pub(crate) mod remote_arena_session;
 pub(crate) mod loop_abort;
 pub(crate) mod qwen;
 pub(crate) mod repeat_guard;
+pub(crate) mod rht128;
 pub(crate) mod rope;
 pub(crate) mod sampler;
 pub(crate) mod selection_dump;

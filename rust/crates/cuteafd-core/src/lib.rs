@@ -146,6 +146,12 @@ pub use kv_cache::{
     GqaRowIntKvLayout, KvIntCode, MlaIntKvLayout, MlaIntRecord, MlaIntRope, SwaIntKvLayout, KV_INT_GROUP,
     KV_INT_LAYOUT_VERSION, KV_INT_RECORD_ALIGN, KV_INT_ROPE_PAIR_ALIGN,
 };
+pub use kv_cache::{
+    bms_rotates_k, bms_rotates_v, rht128_seed, rht128_sign_table_bytes, rht128_sign_words,
+    rht128_sign_words_for_seed, Rht128Error, Rht128LayerOffsets, Rht128LayerSpec, Rht128Role,
+    Rht128TablePlan, RHT128_SIGN_TABLES_OWNER, RHT128_SLICE_ALIGN, RHT128_UPSTREAM_OPERAND_ALIGN,
+    RHT_BLOCK, RHT_LAYOUT_VERSION, RHT_SCALE_BITS, RHT_SEED_BASE, RHT_SEED_LAYER_STRIDE,
+};
 pub use layerwave::{
     admit_layerwaves_for_iteration, plan_prefill_chunks, plan_prefill_chunks_with_model,
     DecodeStep, GraphBucket, HiddenShape, KvBlockDescriptor, LayerWave, LayerWaveAdmission,
