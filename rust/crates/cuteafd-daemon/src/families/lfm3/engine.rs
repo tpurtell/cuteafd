@@ -1,6 +1,7 @@
 //! Private RTX target execution over packed units with one alternating two-slot exchange.
 use super::{
-    backend::{bucket_rows, VERIFY_ROWS_PER_SEQUENCE},
+    backend::VERIFY_ROWS_PER_SEQUENCE,
+    live_rows,
     batch::{decode_stride_ladder, Tables},
     bms::PreparedStep,
     graphs::{decode_step_keys, Graphs, Key},
@@ -101,6 +102,10 @@ pub struct Engine<'a> {
     gathered: Option<Allocation<'a>>,
     logits: Allocation<'a>,
     pub(crate) graph_coverage: LaunchCoverage,
+    /// Zero-waste `*d_live_rows` bucketed decode (`live_rows::resolve`): every
+    /// rank bound its `_live` twins and graphed decode steps pad to the
+    /// shared ladder.
+    live: bool,
     pub ranks: Vec<Rank<'a>>,
 }
 
@@ -111,6 +116,7 @@ impl<'a> Engine<'a> {
         devices: &[i32],
         formats: KvFormats,
         cap: &Capacity,
+        live: bool,
     ) -> Result<Self> {
         let world = devices.len();
         ensure!(
@@ -127,6 +133,10 @@ impl<'a> Engine<'a> {
                 && cap.sequences > 0
                 && cap.sequences <= i32::MAX as usize,
             "invalid LFM3 admitted capacities"
+        );
+        ensure!(
+            !live || live_rows::ineligible(cap.rows, cap.head_rows).is_empty(),
+            "LFM3 bucketed decode needs one full-attention group per step"
         );
         decode_lane_bytes(cap.head_rows, cap.rows)?;
         // reduce_receive_sizes is also the shared admission extent; validate
@@ -151,8 +161,13 @@ impl<'a> Engine<'a> {
         let mut ranks = Vec::with_capacity(world);
         for (index, &id) in devices.iter().enumerate() {
             let device = Device { library, id };
-            let (kernels, scratch) = device
-                .run(|| RankPrograms::load(programs, world, formats, cap.rows, cap.context))?;
+            let (kernels, scratch) = device.run(|| {
+                let (kernels, scratch) = RankPrograms::load(programs, world, formats, cap.rows, cap.context)?;
+                if live {
+                    kernels.bind_live(programs, world, formats)?;
+                }
+                Ok((kernels, scratch))
+            })?;
             let layout =
                 CacheLayout::new(&cfg, formats, world, cap.rows, cap.pages, cap.sequences)?;
             let stream = Rc::new(Stream::new(device)?);
@@ -180,7 +195,7 @@ impl<'a> Engine<'a> {
             rank.initialize_rope(&cfg)?;
             ranks.push(rank);
         }
-        Self::finish_open(ranks, cap)
+        Self::finish_open(ranks, cap, live)
     }
 
     /// Assemble an explicitly prepared BMS candidate from already-bound,
@@ -302,10 +317,10 @@ impl<'a> Engine<'a> {
                 "LFM3 private BMS TP2 requires native P2P"
             );
         }
-        Self::finish_open(ranks, cap)
+        Self::finish_open(ranks, cap, false)
     }
 
-    fn finish_open(ranks: Vec<Rank<'a>>, cap: &Capacity) -> Result<Self> {
+    fn finish_open(ranks: Vec<Rank<'a>>, cap: &Capacity, live: bool) -> Result<Self> {
         cap.rows
             .checked_mul(4096)
             .context("LFM3 receive extent overflow")?;
@@ -346,6 +361,7 @@ impl<'a> Engine<'a> {
             gathered,
             logits,
             graph_coverage: LaunchCoverage::new(),
+            live,
             ranks,
         })
     }
@@ -469,6 +485,11 @@ impl<'a> Engine<'a> {
         )
     }
 
+    /// The rows a graphed decode step of `rows` live rows runs (`live_rows::step_rows`).
+    pub(crate) fn step_rows(&self, rows: usize, decode_rows: usize) -> usize {
+        live_rows::step_rows(rows, decode_rows, self.live)
+    }
+
     pub fn enable_graphs(
         &mut self,
         policy: &[cuteafd_loader::placement::graph_reserve::Resolved],
@@ -528,6 +549,7 @@ impl<'a> Engine<'a> {
             VERIFY_ROWS_PER_SEQUENCE,
             lead.cache.layout.pages,
             lead.work.context,
+            self.live,
         );
         let full = self.full_attention_layers();
         let keys = plan
@@ -538,6 +560,7 @@ impl<'a> Engine<'a> {
         tracing::info!(
             geometries = plan.len(),
             keys_per_rank = keys,
+            live = self.live,
             "LFM3 decode graph prewarm"
         );
         graphs.warm(|| {
@@ -658,16 +681,26 @@ impl<'a> Engine<'a> {
         head_live: usize,
         _phase: &'static str,
         _requests: usize,
-        _live_tokens: usize,
+        live_tokens: usize,
     ) -> Result<B> {
         let mode = self.mode_label();
         let layers = self.ranks[0].weights.blocks.len();
         ensure!(layers > 0, "LFM3 model has no blocks");
         self.execute(|| {
             if let Some((bank, cycle)) = self.graphs.as_ref().zip(cycle) {
+                // A bucketed step reads its live count on device from each rank's
+                // header, ordered after the tables on the rank stream.
+                let header = self
+                    .live
+                    .then(|| cuteafd_ffi::DecodeStepHeader::new(live_tokens, tokens.len(), false))
+                    .transpose()?;
                 for r in &self.ranks {
                     r.work.upload(&r.stream, tables, tokens)?;
+                    if let Some(header) = &header {
+                        r.work.upload_header(&r.stream, header)?;
+                    }
                 }
+                let _live = live_rows::scope(header.map(|_| live_tokens));
                 let unit = step_unit(segments, tokens.len(), layers);
                 bank.cycle(&self.ranks, cycle, || {
                     self.run_single_unit(tables, tokens, &unit, Some(bank), true, prewarm, mode)?;
@@ -930,7 +963,10 @@ impl<'a> Engine<'a> {
             x.wait(1, DIRECT)?;
             Ok(out)
         } else {
-            let work = || rank_head(lead, Some(out));
+            // A bucketed head graph holds only `_live` twins; the widen follows
+            // it at the step's live count.
+            let live_widen = live_rows::live_count();
+            let work = || rank_head(lead, live_widen.is_none().then_some(out));
             if let Some(bank) = graphs.filter(|_| can_graph) {
                 let key = Key::head(count, finish_layer.is_some());
                 bank.run(
@@ -943,6 +979,19 @@ impl<'a> Engine<'a> {
                 )?;
             } else {
                 work()?;
+            }
+            if let Some(rows) = live_widen {
+                ensure!(rows <= count, "LFM3 live head rows exceed the bucket");
+                let logits = view(lead.work.logits, 0, rows * 128000 * 2)?;
+                // SAFETY: the head wrote these BF16 rows on the lead stream before this widen.
+                lead.stream.device.run(|| unsafe {
+                    lead.stream.device.library.load_widen_bf16_f32(
+                        logits.ptr,
+                        out.ptr,
+                        rows * 128000,
+                        lead.stream.raw,
+                    )
+                })?;
             }
             Ok(out)
         }
@@ -1113,7 +1162,7 @@ fn is_full_attention(operator: &super::weights::Operator<'_>) -> bool {
 }
 
 /// Every `(padded rows, table stride)` a graphed decode step can run, ascending.
-/// A step of `n` live rows pads to `bucket_rows(n, decode_rows)`. One sequence
+/// A step of `n` live rows pads to `live_rows::step_rows(n, decode_rows, live)`. One sequence
 /// (`n <= rows_per_sequence`) keeps a broadcast stride-zero table; two or more
 /// key a stride from [`decode_stride_ladder`] (`Tables::new`/`decode_stride`).
 pub(super) fn prewarm_geometries(
@@ -1121,11 +1170,13 @@ pub(super) fn prewarm_geometries(
     rows_per_sequence: usize,
     pool_pages: usize,
     context: usize,
+    live: bool,
 ) -> Vec<(usize, usize)> {
-    let single = (1..=rows_per_sequence.min(decode_rows)).map(|n| (bucket_rows(n, decode_rows), 0));
+    let bucket = |n| live_rows::step_rows(n, decode_rows, live);
+    let single = (1..=rows_per_sequence.min(decode_rows)).map(|n| (bucket(n), 0));
     let ladder = decode_stride_ladder(pool_pages, context);
     let packed = (2..=decode_rows).flat_map(|n| {
-        let rows = bucket_rows(n, decode_rows);
+        let rows = bucket(n);
         ladder.iter().map(move |&stride| (rows, stride))
     });
     single
@@ -1477,9 +1528,10 @@ mod tests {
     mod prewarm {
         use super::super::prewarm_geometries;
         use crate::families::lfm3::{
-            backend::{bucket_rows, VERIFY_ROWS_PER_SEQUENCE},
+            backend::VERIFY_ROWS_PER_SEQUENCE,
             batch::{Placement, Tables},
             graphs::{decode_step_keys, Key},
+            live_rows::step_rows,
         };
         use crate::shared::prefill_pipeline::UnitSegment;
         use anyhow::Result;
@@ -1515,13 +1567,15 @@ mod tests {
         }
 
         /// Every geometry the serving decode path can produce: `members` sequences of
-        /// up to `per_sequence` rows each, padded by `bucket_rows`, whose widest member
-        /// needs any page count the context and pool admit.
+        /// up to `per_sequence` rows each, padded by `step_rows` (the padded or the
+        /// zero-waste ladder), whose widest member needs any page count the context
+        /// and pool admit.
         fn serving_geometries(
             decode_rows: usize,
             per_sequence: usize,
             pool: usize,
             context: usize,
+            live: bool,
         ) -> Result<BTreeSet<(usize, usize)>> {
             let widest = context.div_ceil(64).min(pool);
             let single: BTreeSet<usize> = (1..=widest)
@@ -1534,7 +1588,7 @@ mod tests {
             let mut out = BTreeSet::new();
             for members in 1..=decode_rows {
                 for rows in members..=(members * per_sequence).min(decode_rows) {
-                    let padded = bucket_rows(rows, decode_rows);
+                    let padded = step_rows(rows, decode_rows, live);
                     if members == 1 {
                         out.insert((padded, 0));
                     } else {
@@ -1566,12 +1620,15 @@ mod tests {
                 (32_768, 1 << 20, 64, 4),
             ];
             for (context, pool, decode_rows, per_sequence) in cases {
-                let planned: BTreeSet<_> =
-                    prewarm_geometries(decode_rows, per_sequence, pool, context).into_iter().collect();
-                let served = serving_geometries(decode_rows, per_sequence, pool, context)?;
-                assert_eq!(planned, served, "context={context} pool={pool} rows={decode_rows}");
-                for world in [1, 2] {
-                    assert_eq!(keys(&planned, world), keys(&served, world), "world={world}");
+                for live in [false, true] {
+                    let planned: BTreeSet<_> = prewarm_geometries(decode_rows, per_sequence, pool, context, live)
+                        .into_iter()
+                        .collect();
+                    let served = serving_geometries(decode_rows, per_sequence, pool, context, live)?;
+                    assert_eq!(planned, served, "context={context} pool={pool} rows={decode_rows} live={live}");
+                    for world in [1, 2] {
+                        assert_eq!(keys(&planned, world), keys(&served, world), "world={world} live={live}");
+                    }
                 }
             }
             Ok(())
@@ -1580,7 +1637,7 @@ mod tests {
         #[test]
         fn no_draft_prewarm_keys_stride_zero_only_at_one_row() {
             assert_eq!(VERIFY_ROWS_PER_SEQUENCE, 1);
-            let plan = prewarm_geometries(64, VERIFY_ROWS_PER_SEQUENCE, 1 << 20, 262_144);
+            let plan = prewarm_geometries(64, VERIFY_ROWS_PER_SEQUENCE, 1 << 20, 262_144, false);
             let zero: Vec<_> = plan.iter().filter(|g| g.1 == 0).collect();
             assert_eq!(zero, [&(1, 0)]);
             assert!(plan.iter().all(|&(rows, stride)| (rows == 1) == (stride == 0)));
@@ -1593,9 +1650,33 @@ mod tests {
             assert_eq!(keys(&geometries, 1).len(), 26);
             assert_eq!(keys(&geometries, 2).len(), 49 + 3 * (18 + 6 * 7 + 24 + 1));
             let short: BTreeSet<_> =
-                prewarm_geometries(64, VERIFY_ROWS_PER_SEQUENCE, 1 << 20, 32_768).into_iter().collect();
+                prewarm_geometries(64, VERIFY_ROWS_PER_SEQUENCE, 1 << 20, 32_768, false).into_iter().collect();
             assert_eq!(keys(&short, 1).len(), 17);
             assert_eq!(keys(&short, 2).len(), 49 + 3 * (18 + 6 * 4 + 24 + 1));
+        }
+
+        #[test]
+        fn zero_waste_prewarm_keys_the_shared_ladder() {
+            // `on`: rungs [1, 4, 8, 16, 32, 48, 64]; stride zero still only at one row.
+            let plan = prewarm_geometries(64, VERIFY_ROWS_PER_SEQUENCE, 1 << 20, 262_144, true);
+            let rows: BTreeSet<_> = plan.iter().map(|g| g.0).collect();
+            assert_eq!(rows, BTreeSet::from([1, 4, 8, 16, 32, 48, 64]));
+            assert!(plan.iter().all(|&(rows, stride)| (rows == 1) == (stride == 0)));
+            // Native 256K: TP1 1 + 6 x 7 targets + 7 heads; TP2 per rank 49 at one
+            // row, then 18 + 6 x 7 + 24 + 1 per wider rung.
+            let geometries = plan.into_iter().collect();
+            assert_eq!(keys(&geometries, 1).len(), 50);
+            assert_eq!(keys(&geometries, 2).len(), 49 + 6 * (18 + 6 * 7 + 24 + 1));
+            let short: BTreeSet<_> =
+                prewarm_geometries(64, VERIFY_ROWS_PER_SEQUENCE, 1 << 20, 32_768, true).into_iter().collect();
+            assert_eq!(keys(&short, 1).len(), 32);
+            assert_eq!(keys(&short, 2).len(), 49 + 6 * (18 + 6 * 4 + 24 + 1));
+            // A 24-row decode budget clamps the top rung.
+            let narrow: BTreeSet<_> = prewarm_geometries(24, VERIFY_ROWS_PER_SEQUENCE, 1 << 20, 32_768, true)
+                .into_iter()
+                .map(|g| g.0)
+                .collect();
+            assert_eq!(narrow, BTreeSet::from([1, 4, 8, 16, 24]));
         }
     }
 

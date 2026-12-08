@@ -7,6 +7,7 @@ pub(crate) mod engine;
 mod ffn_control;
 pub(crate) mod golden;
 pub(crate) mod graphs;
+pub(crate) mod live_rows;
 pub(crate) mod prefix;
 mod prefix_probe;
 pub(crate) use cuteafd_loader::families::lfm3::programs;

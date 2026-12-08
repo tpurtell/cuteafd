@@ -542,8 +542,8 @@ def test_decode_graph_buckets_defaults_to_auto_and_gates_qualification():
             assert ok.returncode == 0, (qualified_family, value, ok.stderr)
         assert run_bash(f"release_check_decode_graph_buckets {qualified_family} off on").returncode == 2
     assert run_bash("family_wires_decode_graph_buckets muse_spark").returncode != 0
-    # Ergo is wired but not yet qualified: `on` passes the launcher, auto keeps its padded ladder.
-    wired_families = ("ergo",)
+    # Ergo and LFM3 are wired but not yet qualified: `on` passes the launcher, auto keeps its padded ladder.
+    wired_families = ("ergo", "lfm3")
     for wired_family in wired_families:
         assert run_bash(f"family_supports_decode_graph_buckets {wired_family}").returncode != 0
         assert run_bash(f"family_wires_decode_graph_buckets {wired_family}").returncode == 0

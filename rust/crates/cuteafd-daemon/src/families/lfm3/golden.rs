@@ -51,6 +51,10 @@ pub(crate) struct Args {
     /// Replay the restored continuation through decode graphs and require real cache hits on every rank.
     #[arg(long, requires = "prefix_check_at")]
     check_decode_graphs: bool,
+    /// Zero-waste `*d_live_rows` decode graph buckets (`auto`, `on`, `off`), as `serve-lfm3`:
+    /// `on` replays the continuation through the `*_live` twins.
+    #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
+    decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     #[arg(long, default_value = "fp8")]
     gqa_kv_cache: GqaKvFormat,
     #[arg(long, default_value = "fp8")]
@@ -198,15 +202,16 @@ pub(crate) fn run(args: Args) -> Result<()> {
         context,
         head_rows: args.head_rows,
     };
-    let mut engine = Engine::open(&programs, &checkpoint, &devices, formats, &cap)?;
-    if args.check_decode_graphs {
-        let policy = super::graphs::reserve(devices.len(), true)?;
-        ensure!(
-            policy.iter().all(|p| p.bytes > 0),
-            "graph qualification requires CUTEAFD_GPU_GRAPH_RESERVE on each admitted RTX"
-        );
-        engine.enable_graphs(&policy)?;
-    }
+    let policy = super::graphs::reserve(devices.len(), args.check_decode_graphs)?;
+    ensure!(
+        !args.check_decode_graphs || policy.iter().all(|p| p.bytes > 0),
+        "graph qualification requires CUTEAFD_GPU_GRAPH_RESERVE on each admitted RTX"
+    );
+    let live = super::live_rows::resolve_launch(args.decode_graph_buckets,
+        crate::shared::decode_graph::DecodeGraphState::effective(args.check_decode_graphs, policy.iter().copied()),
+        &programs, devices.len(), formats, cap.rows, cap.head_rows)?;
+    let mut engine = Engine::open(&programs, &checkpoint, &devices, formats, &cap, live)?;
+    if args.check_decode_graphs { engine.enable_graphs(&policy)?; }
     let ffn = control.as_ref().map(|c| c.compare(&engine)).transpose()?;
     if let Some(result) = &ffn {
         eprintln!("LFM3 FFN control {result}");

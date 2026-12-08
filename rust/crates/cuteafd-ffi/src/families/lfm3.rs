@@ -452,6 +452,9 @@ fn validate_bms_seal(
 
 /// Validate a manifest entry belonging to the fused SM120 LFM3 program set.
 /// Non-LFM3 names are ignored; obsolete/unfused or malformed `lfm3_*` entries fail closed.
+/// A zero-waste twin `lfm3_{name}_live` (#322) is its exact program's record plus a trailing
+/// `live_rows_ptr` (`int32 [1] in`) and `live_rows: true` geometry; `rope_tables` runs only at
+/// startup and has none.
 pub fn validate_record_entry(name: &str, entry: &Value) -> Result<()> {
     let Some(stem) = name.strip_prefix("lfm3_") else {
         return Ok(());
@@ -464,6 +467,35 @@ pub fn validate_record_entry(name: &str, entry: &Value) -> Result<()> {
                 return validate_bms_seal(name, entry, world, format, mode == 1);
             }
         }
+    }
+    if let Some(exact) = name.strip_suffix("_live") {
+        ensure!(stem != "rope_tables_live", "{name}: LFM3 RoPE tables have no live twin");
+        let mut base = entry.clone();
+        // `get_mut`, not `IndexMut`: a non-object entry must be an error, not a panic.
+        let pointers = base
+            .get_mut("pointers")
+            .and_then(Value::as_array_mut)
+            .with_context(|| format!("{name}: missing pointer table"))?;
+        let live = pointers
+            .pop()
+            .with_context(|| format!("{name}: missing {}", crate::LIVE_ROWS_POINTER))?;
+        ensure!(
+            live["name"] == crate::LIVE_ROWS_POINTER
+                && live["dtype"] == "int32"
+                && live["shape"] == "[1]"
+                && live["role"] == "in",
+            "{name}: the trailing pointer must be {} (int32 [1] in)",
+            crate::LIVE_ROWS_POINTER
+        );
+        let geometry = base
+            .get_mut("geometry")
+            .and_then(Value::as_object_mut)
+            .with_context(|| format!("{name}: geometry must be an object"))?;
+        ensure!(
+            geometry.remove("live_rows") == Some(Value::Bool(true)),
+            "{name}: geometry lacks live_rows: true"
+        );
+        return validate_record_entry(exact, &base).with_context(|| format!("{name}: live twin of {exact}"));
     }
     match stem {
         "rope_tables" => {
@@ -1153,5 +1185,75 @@ mod tests {
         // Non-LFM3 names pass through untouched.
         validate_record_entry("qwen35_attn_post_kv_i8", &json!({}))?;
         Ok(())
+    }
+
+    /// The exact record plus `live_rows_ptr` and `live_rows: true`, as SparkInfer #367 exports it.
+    fn live_twin(entry: &Value) -> (String, Value) {
+        let mut live = entry.clone();
+        let name = format!("{}_live", entry["name"].as_str().unwrap());
+        live["name"] = json!(name);
+        live["pointers"].as_array_mut().unwrap().push(ptr("live_rows_ptr", "int32", "[1]", "in"));
+        live["geometry"]["live_rows"] = json!(true);
+        (name, live)
+    }
+
+    #[test]
+    fn live_twins_validate_as_their_exact_record_plus_the_live_word() -> Result<()> {
+        for entry in fused_entries(4096) {
+            let (name, live) = live_twin(&entry);
+            if name == "lfm3_rope_tables_live" {
+                assert!(validate_record_entry(&name, &live).is_err(), "RoPE tables run only at startup");
+                continue;
+            }
+            validate_record_entry(&name, &live)?;
+            // The exact record's own drift still fails closed through the twin.
+            let mut mutant = live.clone();
+            mutant["pointers"][0]["dtype"] = json!("wrong");
+            assert!(validate_record_entry(&name, &mutant).is_err(), "{name} exact ABI");
+            // Missing, misplaced or retyped live word fails closed.
+            let mut mutant = live.clone();
+            mutant["pointers"].as_array_mut().unwrap().pop();
+            assert!(validate_record_entry(&name, &mutant).is_err(), "{name} no live word");
+            for (field, value) in [("name", "rows_ptr"), ("dtype", "int64"), ("shape", "[rows]"), ("role", "out")] {
+                let mut mutant = live.clone();
+                let last = mutant["pointers"].as_array().unwrap().len() - 1;
+                mutant["pointers"][last][field] = json!(value);
+                assert!(validate_record_entry(&name, &mutant).is_err(), "{name} live {field}");
+            }
+            let mut mutant = live.clone();
+            mutant["pointers"].as_array_mut().unwrap().insert(0, ptr("live_rows_ptr", "int32", "[1]", "in"));
+            mutant["pointers"].as_array_mut().unwrap().pop();
+            assert!(validate_record_entry(&name, &mutant).is_err(), "{name} leading live word");
+            // An exact record under a live name, or a live flag on an exact name, fails closed.
+            let mut mutant = live.clone();
+            mutant["geometry"].as_object_mut().unwrap().remove("live_rows");
+            assert!(validate_record_entry(&name, &mutant).is_err(), "{name} no live_rows");
+            assert!(validate_record_entry(&name, &entry).is_err(), "{name} exact record");
+            assert!(validate_record_entry(entry["name"].as_str().unwrap(), &live).is_err(), "{name} as exact");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_live_twins_fail_closed_without_panicking() {
+        let (name, live) = fused_entries(4096)
+            .iter()
+            .map(live_twin)
+            .find(|(name, _)| name != "lfm3_rope_tables_live")
+            .expect("a live-capable LFM3 record");
+        let mut malformed = vec![json!(null), json!([]), json!("record"), json!(7)];
+        for (field, value) in [("pointers", json!(null)), ("pointers", json!({})), ("geometry", json!(null)), ("geometry", json!([]))] {
+            let mut mutant = live.clone();
+            mutant[field] = value;
+            malformed.push(mutant);
+        }
+        for field in ["pointers", "geometry"] {
+            let mut mutant = live.clone();
+            mutant.as_object_mut().unwrap().remove(field);
+            malformed.push(mutant);
+        }
+        for entry in malformed {
+            assert!(validate_record_entry(&name, &entry).is_err(), "{name}: {entry}");
+        }
     }
 }

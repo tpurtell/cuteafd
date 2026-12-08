@@ -676,7 +676,7 @@ impl<'a> Backend<'a> for Runtime<'a> {
         self.verify(s, pool, None)
     }
     fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize {
-        bucket_rows(rows, self.decode_rows)
+        self.engine.step_rows(rows, self.decode_rows)
     }
     fn max_verify_rows_per_sequence(&self) -> Option<usize> {
         Some(VERIFY_ROWS_PER_SEQUENCE)
@@ -720,6 +720,8 @@ impl<'a> Backend<'a> for Runtime<'a> {
 /// sequence; graph prewarm keys single-segment (stride-zero) tables on it.
 pub(crate) const VERIFY_ROWS_PER_SEQUENCE: usize = 1;
 
+/// The padded ladder `[1, 4, 16, 64]` an unbucketed (`auto`/`off`) graphed decode
+/// step pads to; `on` pads to the zero-waste ladder instead (`live_rows::step_rows`).
 pub(crate) fn bucket_rows(rows: usize, decode_rows: usize) -> usize {
     crate::shared::decode_graph::row_bucket(rows).min(decode_rows)
 }

@@ -3,7 +3,7 @@
 use super::{
     batch::{attention_runs, Tables},
     bms::PreparedStep,
-    programs::RankPrograms,
+    programs::{RankPrograms, Twin},
     storage::Cache,
     weights::{Block, Operator, Target},
     workspace::Workspace,
@@ -14,10 +14,7 @@ use crate::shared::{
     prefix::view,
 };
 use anyhow::{ensure, Context, Result};
-use cuteafd_ffi::{
-    programs::{BoundProgram, Scalar},
-    CuteafdDeviceBuffer as B,
-};
+use cuteafd_ffi::{programs::Scalar, CuteafdDeviceBuffer as B};
 use cuteafd_loader::families::lfm3::Config;
 use std::{ops::Range, rc::Rc};
 
@@ -94,7 +91,7 @@ pub struct Rank<'a> {
     pub cache: Rc<Cache<'a>>,
     pub work: Workspace<'a>,
     pub weights: Target<'a>,
-    pub programs: RankPrograms<BoundProgram<'a>>,
+    pub programs: RankPrograms<Twin<'a>>,
     pub index: usize,
 }
 /// Rank-local ungraphed candidate sealer. This contains exactly one
@@ -238,20 +235,28 @@ impl<'a> Rank<'a> {
         })
     }
 
-    fn launch(&self, op: &BoundProgram<'_>, operands: &[B], scalars: &[Scalar]) -> Result<()> {
+    fn launch(&self, op: &Twin<'_>, operands: &[B], scalars: &[Scalar]) -> Result<()> {
         let stream = &self.stream;
+        let live = super::live_rows::active();
+        let (program, header) = if live {
+            let twin = op.live().context("bucketed LFM3 decode launched a program without its bound _live twin")?;
+            (twin, Some(self.work.step_header))
+        } else {
+            (&op.exact, None)
+        };
         ensure!(
             operands
                 .iter()
+                .chain(&header)
                 .all(|p| p.device_id == stream.device.id && p.bytes > 0 && !p.ptr.is_null()),
             "LFM3 operand belongs to another device"
         );
-        let pointers = operands.iter().map(|p| p.ptr).collect::<Vec<_>>();
+        let pointers = operands.iter().chain(&header).map(|p| p.ptr).collect::<Vec<_>>();
         // SAFETY: only the checked rank binding and the named, bounded views of this rank's
         // retained target, lane and cache can reach this helper. Their owners outlive queued work.
         stream
             .device
-            .run(|| unsafe { op.launch(&pointers, scalars, stream.raw) })
+            .run(|| unsafe { program.launch(&pointers, scalars, stream.raw) })
     }
     fn rows(&self, rows: usize) -> Result<Scalar> {
         ensure!(
@@ -262,7 +267,7 @@ impl<'a> Rank<'a> {
     }
     fn projection(
         &self,
-        op: &BoundProgram<'_>,
+        op: &Twin<'_>,
         x: B,
         weight: B,
         out: B,
@@ -532,6 +537,12 @@ impl<'a> Rank<'a> {
                         w.scratch.bytes,
                         DECODE_SPLITS,
                     )?;
+                    // A live twin bounds its rows by the step's live count from row 0
+                    // (`live_rows::ineligible` admits only one-group buckets).
+                    ensure!(
+                        !super::live_rows::active() || runs.len() == 1,
+                        "bucketed LFM3 full attention must run its rows as one group"
+                    );
                     for (group, splits) in runs {
                         let slice = |buffer, element| {
                             view(buffer, group.start * element, group.len() * element)

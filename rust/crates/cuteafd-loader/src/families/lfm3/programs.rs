@@ -154,7 +154,75 @@ pub struct Attention<K> {
     pub attend: K,
 }
 
+/// The one program a bucketed decode step never launches: RoPE tables fill once at startup.
+pub const ROPE_TABLES: &str = "lfm3_rope_tables";
+
+/// A bound exact-row program and, once a zero-waste bucketed decode mode binds
+/// it ([`RankPrograms::bind_live`], #322), its `{name}_live` twin: the exact ABI
+/// plus a trailing `live_rows_ptr` whose word bounds row work on device.
+pub struct Twin<'a> {
+    pub exact: BoundProgram<'a>,
+    live: std::cell::OnceCell<BoundProgram<'a>>,
+}
+
+impl<'a> Twin<'a> {
+    pub fn new(exact: BoundProgram<'a>) -> Self {
+        Self { exact, live: std::cell::OnceCell::new() }
+    }
+    /// The bound zero-waste twin, when the bucketed decode mode bound it.
+    pub fn live(&self) -> Option<&BoundProgram<'a>> {
+        self.live.get()
+    }
+}
+
+/// The scratch rule `exact`'s zero-waste twin declares. The NVFP4 W4A4 FFN twin
+/// (`lfm3_tp{1,2}_ffn_live`) cuts 16-row chunks (SparkInfer `A4_LIVE_TILE_ROWS`) where the
+/// exact program cuts 128-row chunks, so it needs at most the exact program's scratch, which
+/// the rank's shared scratch plane already holds ([`RankPrograms::load`]). Every other
+/// twin keeps the exact program's bytes.
+pub(crate) fn live_scratch_rule(exact: &str) -> cuteafd_ffi::LiveTwinScratch {
+    let ffn = exact.strip_prefix("lfm3_tp").and_then(|rest| rest.strip_suffix("_ffn"))
+        .is_some_and(|world| matches!(world, "1" | "2"));
+    if ffn { cuteafd_ffi::LiveTwinScratch::WithinExact } else { cuteafd_ffi::LiveTwinScratch::Exact }
+}
+
+/// The validated `{exact}_live` twin `programs` exports, if any
+/// (`validate_live_twin_with_scratch` under [`live_scratch_rule`]).
+fn live_spec<'p>(programs: &'p Programs<'_>, exact: &str) -> Result<Option<&'p ProgramSpec>> {
+    let Some(live) = programs.spec_optional(&cuteafd_ffi::live_program_name(exact))? else {
+        return Ok(None);
+    };
+    cuteafd_ffi::validate_live_twin_with_scratch(programs.spec(exact)?, live, &[], live_scratch_rule(exact))?;
+    Ok(Some(live))
+}
+
 impl<K> RankPrograms<K> {
+    /// Every program in one fixed order; `tables` comes first.
+    pub fn fields(&self) -> [&K; 15] {
+        [
+            &self.tables,
+            &self.embed,
+            &self.rms_norm,
+            &self.post_norm_residual,
+            &self.post_norm_residual_pre_norm,
+            &self.conv_in,
+            &self.conv,
+            &self.output,
+            &self.qkvg,
+            &self.global.qkvg_post,
+            &self.global.attend,
+            &self.sliding.qkvg_post,
+            &self.sliding.attend,
+            &self.ffn,
+            &self.head,
+        ]
+    }
+
+    /// The exported names a rank of `world` binds for `formats`, in [`Self::fields`] order.
+    pub fn names(world: usize, formats: KvFormats, capacity: usize) -> Result<RankPrograms<String>> {
+        RankPrograms::resolve(world, formats, capacity, |contract| Ok(contract.name))
+    }
+
     fn resolve(
         world: usize,
         formats: KvFormats,
@@ -393,7 +461,7 @@ impl<K> RankPrograms<K> {
     }
 }
 
-impl<'a> RankPrograms<BoundProgram<'a>> {
+impl<'a> RankPrograms<Twin<'a>> {
     pub fn load(
         programs: &Programs<'a>,
         world: usize,
@@ -430,9 +498,7 @@ impl<'a> RankPrograms<BoundProgram<'a>> {
         bms: bool,
     ) -> Result<(Self, usize)> {
         programs.capacities().require_context("lfm3", max_context)?;
-        let metadata = programs.family_metadata("lfm3")?;
-        let (prefill, decode) = capacities(metadata)?;
-        let capacity = prefill.max(decode);
+        let capacity = package_capacity(programs)?;
         ensure!(
             rows > 0 && rows <= capacity,
             "requested LFM3 row capacity exceeds the export"
@@ -442,7 +508,7 @@ impl<'a> RankPrograms<BoundProgram<'a>> {
             let spec = programs.spec(&contract.name)?;
             contract.validate(spec, rows)?;
             scratch_bytes = scratch_bytes.max(contract.scratch(spec)?);
-            programs.bound(&contract.name, contract.pointers)
+            Ok(Twin::new(programs.bound(&contract.name, contract.pointers)?))
         };
         let rank = if bms {
             Self::resolve_bms_candidate(world, formats, capacity, bind)?
@@ -460,6 +526,45 @@ impl<'a> RankPrograms<BoundProgram<'a>> {
         );
         Ok((rank, scratch_bytes))
     }
+
+    /// Binds every `*_live` twin a bucketed decode step launches on the current
+    /// device (all but [`ROPE_TABLES`]), failing closed on a missing or
+    /// malformed twin. Binding loads the twins' modules, so callers bind only
+    /// once `--decode-graph-buckets` resolves active.
+    pub fn bind_live(&self, programs: &Programs<'a>, world: usize, formats: KvFormats) -> Result<()> {
+        let names = Self::names(world, formats, package_capacity(programs)?)?;
+        for (name, twin) in names.fields().into_iter().zip(self.fields()) {
+            if name == ROPE_TABLES {
+                continue;
+            }
+            let live = live_spec(programs, name)?
+                .with_context(|| format!("bucketed LFM3 decode requires {}", cuteafd_ffi::live_program_name(name)))?;
+            let pointers: Vec<&str> = live.pointers.iter().map(String::as_str).collect();
+            let bound = programs.bound(&live.name, &pointers)?;
+            ensure!(twin.live.set(bound).is_ok(), "{name}: live twin already bound");
+        }
+        Ok(())
+    }
+}
+
+/// The `*_live` twins a bucketed LFM3 decode step on a rank of `world` needs and
+/// `programs` lacks, in bind order. Present twins are validated against their
+/// exact programs (`validate_live_twin`); a malformed one is an error.
+pub fn missing_live(programs: &Programs<'_>, world: usize, formats: KvFormats) -> Result<Vec<String>> {
+    let names = RankPrograms::<Twin<'_>>::names(world, formats, package_capacity(programs)?)?;
+    let mut missing = Vec::new();
+    for name in names.fields() {
+        if name != ROPE_TABLES && live_spec(programs, name)?.is_none() {
+            missing.push(cuteafd_ffi::live_program_name(name));
+        }
+    }
+    Ok(missing)
+}
+
+/// The row capacity every LFM3 program of the package was compiled for.
+fn package_capacity(programs: &Programs<'_>) -> Result<usize> {
+    let (prefill, decode) = capacities(programs.family_metadata("lfm3")?)?;
+    Ok(prefill.max(decode))
 }
 
 pub fn capacities(metadata: &Value) -> Result<(usize, usize)> {
@@ -822,6 +927,10 @@ pub(crate) mod tests {
     use cuteafd_core::{GqaKvFormat, KvPrecision};
     use std::collections::HashSet;
 
+    fn ptr(name: &str, dtype: &str, shape: &str, role: &str) -> Value {
+        json!({"name": name, "dtype": dtype, "shape": shape, "role": role})
+    }
+
     #[test]
     fn full_split_row_capacity_and_scratch_contract_bind_and_fail_closed() -> Result<()> {
         for (decode_rows, prefill_rows, expected_split_cap) in [
@@ -1091,14 +1200,156 @@ pub(crate) mod tests {
                 }
             }
         }
+        // Zero-waste `*_live` twins (`--live-rows lfm3`) bind beside their exact programs.
         ensure!(
             covered.len()
                 == entries
                     .iter()
-                    .filter(|e| e["name"].as_str().unwrap().starts_with("lfm3_"))
+                    .filter_map(|e| e["name"].as_str())
+                    .filter(|name| name.starts_with("lfm3_") && !name.ends_with("_live"))
                     .count(),
             "unbound LFM3 exports"
         );
         Ok(())
+    }
+
+    /// `entries` plus the `*_live` twin of every program but the RoPE tables.
+    pub(crate) fn with_live_twins(mut manifest: Value) -> Value {
+        let twins: Vec<Value> = manifest["programs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["name"] != ROPE_TABLES)
+            .map(|e| {
+                let mut live = e.clone();
+                live["name"] = json!(format!("{}_live", e["name"].as_str().unwrap()));
+                live["pointers"].as_array_mut().unwrap().push(ptr("live_rows_ptr", "int32", "[1]", "in"));
+                live["geometry"]["live_rows"] = json!(true);
+                live
+            })
+            .collect();
+        manifest["programs"].as_array_mut().unwrap().extend(twins);
+        manifest
+    }
+
+    #[test]
+    fn live_twins_bind_only_on_request_and_fail_closed_when_missing() -> Result<()> {
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        // One private fixture library per package: a library's table is the manifest's.
+        let fixture = |manifest: &Value| -> Result<(Fixture, cuteafd_ffi::NativeLibrary)> {
+            let fixture = Fixture::build_for_tests()?;
+            let library = fixture.load()?;
+            fixture.register_programs(&library, manifest["programs"].as_array().unwrap())?;
+            Ok((fixture, library))
+        };
+        let exact = synthetic_fused_manifest(64, 4096);
+        let live = with_live_twins(exact.clone());
+        assert_eq!(live["programs"].as_array().unwrap().len(), 99);
+        // Placement inventory accepts the twins and still selects only the exact programs.
+        for world in [1, 2] {
+            let inv = inventory(&live, world, KvFormats::default())?;
+            assert_eq!(inv.programs.names, inventory(&exact, world, KvFormats::default())?.programs.names);
+            assert!(inv.programs.names.iter().all(|name| !name.ends_with("_live")));
+        }
+        let entries = live["programs"].as_array().unwrap().clone();
+        let (_bare_fixture, bare_library) = fixture(&exact)?;
+        let (live_fixture, live_library) = fixture(&live)?;
+        for world in [1, 2] {
+            let formats = KvFormats::default();
+            // A package without twins reports all 14 a decode step launches, RoPE excepted.
+            let bare = bare_library.programs()?.with_manifest_value(exact.clone())?;
+            let missing = missing_live(&bare, world, formats)?;
+            assert_eq!(missing.len(), 14);
+            assert!(missing.iter().all(|n| n.ends_with("_live")) && !missing.contains(&format!("{ROPE_TABLES}_live")));
+            let (rank, _) = RankPrograms::load(&bare, world, formats, 4096, 32768)?;
+            let error = rank.bind_live(&bare, world, formats).unwrap_err().to_string();
+            assert!(error.contains("_live"), "{error}");
+
+            // Exact-row loading never loads a twin; binding loads all 14.
+            let programs = live_library.programs()?.with_manifest_value(live.clone())?;
+            assert!(missing_live(&programs, world, formats)?.is_empty());
+            live_fixture.record_program_loads(&live_library)?;
+            let (rank, _) = RankPrograms::load(&programs, world, formats, 4096, 32768)?;
+            let loaded = live_fixture.loaded_programs(&live_library, &entries)?;
+            assert_eq!(loaded.len(), 15);
+            assert!(loaded.iter().all(|name| !name.ends_with("_live")));
+            assert!(rank.fields().iter().all(|twin| twin.live().is_none()));
+            rank.bind_live(&programs, world, formats)?;
+            let loaded = live_fixture.loaded_programs(&live_library, &entries)?;
+            assert_eq!(loaded.iter().filter(|name| name.ends_with("_live")).count(), 14);
+            let [tables, rest @ ..] = rank.fields();
+            assert!(tables.live().is_none() && rest.iter().all(|twin| twin.live().is_some()));
+            assert!(rank.bind_live(&programs, world, formats).is_err(), "twins bind once");
+
+            // One absent twin: named by the probe, and binding fails closed.
+            let names = RankPrograms::<Twin<'_>>::names(world, formats, 4096)?;
+            let dropped = format!("{}_live", names.ffn);
+            let mut partial = live.clone();
+            partial["programs"].as_array_mut().unwrap().retain(|e| e["name"] != dropped.as_str());
+            let (_partial_fixture, partial_library) = fixture(&partial)?;
+            let partial = partial_library.programs()?.with_manifest_value(partial)?;
+            assert_eq!(missing_live(&partial, world, formats)?, [dropped.clone()]);
+            let (rank, _) = RankPrograms::load(&partial, world, formats, 4096, 32768)?;
+            assert!(rank.bind_live(&partial, world, formats).unwrap_err().to_string().contains(&dropped));
+
+            // A twin whose ABI drifts from its exact program is an error, not "missing".
+            let mut drifted = live.clone();
+            for e in drifted["programs"].as_array_mut().unwrap() {
+                if e["name"] == dropped.as_str() {
+                    e["capacity_rows"] = json!(64);
+                }
+            }
+            let (_drifted_fixture, drifted_library) = fixture(&drifted)?;
+            let drifted = drifted_library.programs()?.with_manifest_value(drifted)?;
+            assert!(missing_live(&drifted, world, formats).is_err());
+
+            // Declared scratch: the FFN twin's 16-row chunk layout may need fewer bytes than
+            // its exact program and binds; more bytes fail closed, and a twin that declares no
+            // scratch rule (full attention) fails closed on any difference.
+            assert_eq!(live_scratch_rule(&names.ffn), cuteafd_ffi::LiveTwinScratch::WithinExact);
+            assert_eq!(live_scratch_rule(&names.global.attend), cuteafd_ffi::LiveTwinScratch::Exact);
+            let rescratched = |exact: &str, delta: i64| -> Value {
+                let mut manifest = live.clone();
+                let twin = format!("{exact}_live");
+                for e in manifest["programs"].as_array_mut().unwrap() {
+                    if e["name"] == twin.as_str() {
+                        let bytes = e["scratch_bytes_at_capacity"]["scratch"].as_i64().unwrap();
+                        e["scratch_bytes_at_capacity"]["scratch"] = json!(bytes + delta);
+                    }
+                }
+                manifest
+            };
+            let smaller = rescratched(&names.ffn, -612_864);
+            let (_smaller_fixture, smaller_library) = fixture(&smaller)?;
+            let smaller = smaller_library.programs()?.with_manifest_value(smaller)?;
+            assert!(missing_live(&smaller, world, formats)?.is_empty());
+            let (rank, scratch) = RankPrograms::load(&smaller, world, formats, 4096, 32768)?;
+            rank.bind_live(&smaller, world, formats)?;
+            assert!(rank.ffn.live().is_some());
+            let (_, exact_scratch) = RankPrograms::load(&programs, world, formats, 4096, 32768)?;
+            assert_eq!(scratch, exact_scratch, "the twin runs in the exact programs' scratch plane");
+            let bad = rescratched(&names.ffn, 1);
+            let (_bad_fixture, bad_library) = fixture(&bad)?;
+            let bad = bad_library.programs()?.with_manifest_value(bad)?;
+            let error = format!("{:#}", missing_live(&bad, world, formats).unwrap_err());
+            assert!(error.contains("outside the exact program"), "{error}");
+            // Full attention declares no rule (and its record pins the split-capacity extent).
+            let bad = rescratched(&names.global.attend, -1024);
+            let (_bad_fixture, bad_library) = fixture(&bad)?;
+            let bad = bad_library.programs()?.with_manifest_value(bad)?;
+            assert!(missing_live(&bad, world, formats).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_ffn_twins_declare_a_smaller_scratch_layout() {
+        use cuteafd_ffi::LiveTwinScratch::{Exact, WithinExact};
+        assert_eq!(live_scratch_rule("lfm3_tp1_ffn"), WithinExact);
+        assert_eq!(live_scratch_rule("lfm3_tp2_ffn"), WithinExact);
+        for name in ["lfm3_tp3_ffn", "lfm3_tp1_ffn_live", "lfm3_tp1_conv", "lfm3_tp1_full_gated_fp8", "ffn",
+                     "lfm3_tp1_embed", "lfm3_rope_tables"] {
+            assert_eq!(live_scratch_rule(name), Exact, "{name}");
+        }
     }
 }

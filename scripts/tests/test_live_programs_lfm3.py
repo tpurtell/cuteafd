@@ -1,0 +1,157 @@
+"""LFM3 zero-waste ``*_live`` twins (python/tools/aot/live_programs/lfm3.py, #322),
+listed from the real LFM3 coordinator worklist without SparkInfer or a GPU."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+from types import ModuleType, SimpleNamespace
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+AOT = ROOT / "python" / "tools" / "aot"
+
+
+class _Geometry:
+    def __init__(self, world=1):
+        self.world = world
+
+    def with_tp(self, world):
+        return _Geometry(world)
+
+    def __eq__(self, other):
+        return isinstance(other, _Geometry) and other.world == self.world
+
+    def __repr__(self):
+        return f"lfm3_dense_nvfp4/tp{self.world}"
+
+
+@pytest.fixture()
+def lfm3(monkeypatch):
+    monkeypatch.syspath_prepend(str(AOT))
+    monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", SimpleNamespace(REVISION="test"))
+
+    def stub(name, *symbols, **attrs):
+        mod = ModuleType(name)
+        for symbol in symbols:
+            setattr(mod, symbol, lambda _symbol=symbol, **kw: (_symbol, kw))
+        for key, value in attrs.items():
+            setattr(mod, key, value)
+        monkeypatch.setitem(sys.modules, name, mod)
+        return mod
+
+    lfm3_mod = stub("b12x.integration.cuteafd.lfm3", "compile_rms_norm", "compile_post_norm_residual",
+                    "compile_post_norm_residual_pre_norm", "compile_embedding", "compile_short_conv",
+                    "compile_qkv_post", "compile_gqa_gated")
+    pointwise = stub("b12x.integration.cuteafd.pointwise", "compile_bf16_projection_aot")
+    rope = stub("b12x.integration.cuteafd.rope", "compile_rope_tables_aot")
+    stub("b12x.integration.cuteafd.fp8_moe", "compile_fp8_moe_aot",
+         GEOMETRIES={"lfm3_dense_nvfp4": _Geometry()})
+    stub("b12x")
+    stub("b12x.integration")
+    stub("b12x.integration.cuteafd", lfm3=lfm3_mod, pointwise=pointwise, rope=rope)
+    monkeypatch.delitem(sys.modules, "lfm3_programs", raising=False)
+    import lfm3_programs
+    import live_programs.lfm3 as live
+    return lfm3_programs, live
+
+
+def _worklist(lfm3_programs):
+    return [("lfm3", *item) for item in lfm3_programs.programs(64, 4096)]
+
+
+def _context(geometries, minor):
+    import live_programs
+    return live_programs.LiveExportContext(
+        geometries=tuple(geometries), decode_rows=64, prefill_rows=4096, max_context=1 << 18,
+        context_split="off", kv_caches={}, dense_families=(), glmf_wide_decode_rows=128,
+        geometry_context=lambda _name, context: context, page_rows=64, args=None,
+        props=SimpleNamespace(major=12, minor=minor))
+
+
+def test_lfm3_twins_cover_every_program_a_bucketed_step_launches(lfm3):
+    lfm3_programs, live = lfm3
+    work = _worklist(lfm3_programs)
+    assert len(work) == 50
+    twins = live.lfm3_live_twins(work)
+    by_name = {f"{family}_{suffix}": (op, params, factory) for family, suffix, op, params, factory in twins}
+    assert len(by_name) == len(twins) == 49, "deduplicated; everything but the RoPE tables"
+    exact = {f"{family}_{suffix}": (op, params, factory) for family, suffix, op, params, factory in work}
+    assert set(by_name) == {f"{name}_live" for name in exact} - {"lfm3_rope_tables_live"}
+    for world, vocab in ((1, 128000), (2, 64000)):
+        for name in (f"tp{world}_embed", f"tp{world}_conv", f"tp{world}_ffn", f"tp{world}_qkvg_post_full_i8_i4",
+                     f"tp{world}_full_gated_i4", f"tp{world}_qkvg_post_swa_fp8", f"tp{world}_swa_gated_bf16"):
+            assert f"lfm3_{name}_live" in by_name, name
+        assert f"lfm3_linear_2048_{vocab}_live" in by_name, "the vocabulary head"
+    for name, (op, params, factory) in by_name.items():
+        base_op, base_params, base_factory = exact[name.removesuffix("_live")]
+        assert op == base_op and params == {**base_params, "live_rows": True}, name
+        # The exact SparkInfer compile with live_rows=True and nothing else changed:
+        # same capacity, KV format, TP geometry and FFN route.
+        symbol, kwargs = factory()
+        base_symbol, base_kwargs = base_factory()
+        assert symbol == base_symbol and kwargs == {**base_kwargs, "live_rows": True}, name
+        assert "live_rows" not in base_kwargs, name
+    assert by_name["lfm3_tp2_ffn_live"][2]()[1] == {
+        "g": _Geometry(2), "route": "stream", "max_rows": 4096, "wire": False, "live_rows": True}
+
+
+def test_lfm3_twins_are_sm120_only_idempotent_and_scoped_to_the_geometry(lfm3):
+    lfm3_programs, live = lfm3
+    work = _worklist(lfm3_programs)
+    before = list(work)
+    live.append_live_work(work, _context(("glmf",), 0))
+    assert work == before, "no LFM3 geometry, no twins"
+    live.append_live_work(work, _context(("lfm3",), 1))
+    assert work == before, "LFM3 is an SM120 RTX coordinator only"
+    live.append_live_work(work, _context(("flash", "lfm3"), 0))
+    assert work[:len(before)] == before and len(work) == len(before) + 49
+    live.append_live_work(work, _context(("lfm3",), 0))
+    assert len(work) == len(before) + 49, "re-appending adds nothing"
+    other = [("glmf", "rms_norm", "rms_norm", {"max_rows": 64}, lambda: None)]
+    assert not live.lfm3_live_twins(other), "only the LFM3 family"
+
+
+def test_lfm3_namespace_is_registered_opt_in_and_hashed_for_placement(lfm3):
+    import live_programs
+    assert "lfm3" in live_programs.available_namespaces()
+    assert live_programs.parse_live_rows_namespaces("glmf,lfm3") == ("glmf", "lfm3")
+    text = json.dumps(json.loads((ROOT / "scripts/build/placement-sources.json").read_text()))
+    assert text.count("python/tools/aot/live_programs/lfm3.py") == text.count(
+        "python/tools/aot/live_programs/glmf.py") >= 2
+    # Opt-in: CMake and WIP builds default to the qualified families only, without lfm3, so
+    # default exports are unchanged.
+    wip = (ROOT / "scripts/build/build-wip-artifacts.sh").read_text()
+    assert 'CUTEAFD_WIP_LIVE_ROW_FAMILIES-glmf,minimax,dsv4,glm,ml4}' in wip
+    assert 'set(CUTEAFD_LIVE_ROW_FAMILIES "glmf;minimax;dsv4;glm;ml4" CACHE STRING' in (
+        ROOT / "native/CMakeLists.txt").read_text()
+    # The generic CMake branch activates the namespace on the `lfm3` program geometry.
+    cmake = (ROOT / "native/cmake/shared/dsv4_programs.cmake").read_text()
+    assert 'string(APPEND CUTEAFD_PROGRAM_GEOMETRY ",lfm3")' in cmake
+    assert 'MATCHES "(^|,)(${_ns}|${_ns}2|${_ns}_stage|${_ns}2_stage)(,|$)"' in cmake
+
+
+def test_lfm3_seal_accepts_exactly_the_exported_twins(lfm3):
+    """wip_aot_scopes.lfm3_manifest_ok seals the 50 exact programs plus exactly the twins this
+    exporter appends: a live-row build seals, a build missing or adding any twin does not."""
+    lfm3_programs, live = lfm3
+    sys.path.insert(0, str(ROOT / "scripts" / "lib"))
+    try:
+        import wip_aot_scopes
+    finally:
+        sys.path.remove(str(ROOT / "scripts" / "lib"))
+    work = _worklist(lfm3_programs)
+    exact = [{"family": f, "name": f"{f}_{s}", "op": op, "params": params} for f, s, op, params, _ in work]
+    twins = [{"family": f, "name": f"{f}_{s}", "op": op, "params": params}
+             for f, s, op, params, _ in live.lfm3_live_twins(work)]
+    manifest = lambda programs: {"families": {"lfm3": {"decode_rows": 64, "prefill_rows": 4096}},
+                                 "programs": programs}
+    assert wip_aot_scopes.lfm3_manifest_ok(manifest(exact))
+    assert wip_aot_scopes.lfm3_manifest_ok(manifest(exact + twins))
+    for i in range(len(twins)):
+        assert not wip_aot_scopes.lfm3_manifest_ok(manifest(exact + twins[:i] + twins[i + 1:])), twins[i]["name"]
+    rope = next(p for p in exact if p["name"] == "lfm3_rope_tables")
+    extra = dict(rope, name="lfm3_rope_tables_live", params={**rope["params"], "live_rows": True})
+    assert not wip_aot_scopes.lfm3_manifest_ok(manifest(exact + twins + [extra]))
+    assert not wip_aot_scopes.lfm3_manifest_ok(manifest(exact[1:] + twins))

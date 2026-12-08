@@ -998,8 +998,12 @@ def mimo_live_manifest_ok(manifest, decode_rows=64):
 
 
 def lfm3_manifest_ok(manifest):
-    """Seal only the fused SM120 LFM3 coordinator program inventory (50 programs)."""
-    target = [p for p in manifest.get('programs', []) if p.get('family') == 'lfm3']
+    """Seal only the fused SM120 LFM3 coordinator program inventory: the 50 exact-row programs,
+    plus, when the build lists lfm3 in CUTEAFD_LIVE_ROW_FAMILIES (#322), exactly one zero-waste
+    `*_live` twin (params.live_rows) of each of them except the rope tables (49)."""
+    every = [p for p in manifest.get('programs', []) if p.get('family') == 'lfm3']
+    target = [p for p in every if not (p.get('params') or {}).get('live_rows')]
+    live = {p.get('name') for p in every if (p.get('params') or {}).get('live_rows')}
     expected = {'rope_tables', 'rms_norm', 'post_norm_residual', 'post_norm_residual_pre_norm'}
     for world in (1, 2):
         expected.update(f'tp{world}_{op}' for op in ('embed', 'conv', 'ffn'))
@@ -1011,8 +1015,10 @@ def lfm3_manifest_ok(manifest):
                  (2048, 3088), (2048, 6144), (2048, 64000), (2048, 128000)):
         expected.add(f'linear_{k}_{n}')
     meta = manifest.get('families', {}).get('lfm3', {})
+    twins = {f'lfm3_{name}_live' for name in expected - {'rope_tables'}}
     return (len(target) == len(expected) == 50
             and {p.get('name') for p in target} == {f'lfm3_{name}' for name in expected}
+            and len(every) - len(target) == len(live) and live in (set(), twins)
             and isinstance(meta, dict)
             and isinstance(meta.get('decode_rows'), int) and meta['decode_rows'] > 0
             and isinstance(meta.get('prefill_rows'), int) and meta['prefill_rows'] > 0)

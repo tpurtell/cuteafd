@@ -242,6 +242,18 @@ pub fn live_program_name(base: &str) -> String {
     format!("{base}_live")
 }
 
+/// How a zero-waste twin's scratch bytes relate to its exact program's at the same capacity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveTwinScratch {
+    /// Every scratch operand has the exact program's bytes (the default contract).
+    Exact,
+    /// The twin lays out its scratch differently, and every operand needs at most the exact
+    /// program's bytes (and more than zero), so the twin runs in the scratch the exact program
+    /// is charged for. The LFM3 NVFP4 W4A4 FFN twin cuts 16-row chunks (SparkInfer
+    /// `A4_LIVE_TILE_ROWS`) where the exact program cuts 128-row chunks.
+    WithinExact,
+}
+
 /// Checks that `live` is the zero-waste twin of exact-row `base` (#309 shared programs).
 ///
 /// The twin keeps the exact program's pointers in order plus a trailing `live_rows_ptr`,
@@ -253,6 +265,17 @@ pub fn validate_live_twin(
     base: &crate::programs::ProgramSpec,
     live: &crate::programs::ProgramSpec,
     exempt: &[&str],
+) -> anyhow::Result<()> {
+    validate_live_twin_with_scratch(base, live, exempt, LiveTwinScratch::Exact)
+}
+
+/// [`validate_live_twin`] with a declared [`LiveTwinScratch`] rule. Without exemptions the
+/// capacity must match and every scratch operand must follow `scratch`.
+pub fn validate_live_twin_with_scratch(
+    base: &crate::programs::ProgramSpec,
+    live: &crate::programs::ProgramSpec,
+    exempt: &[&str],
+    scratch: LiveTwinScratch,
 ) -> anyhow::Result<()> {
     let name = &live.name;
     anyhow::ensure!(*name == live_program_name(&base.name), "{name}: not the live twin of {}", base.name);
@@ -270,11 +293,24 @@ pub fn validate_live_twin(
         base.name
     );
     if exempt.is_empty() {
-        anyhow::ensure!(
-            live.capacity_rows == base.capacity_rows && live.scratch == base.scratch,
-            "{name}: capacity or scratch bytes differ from {}",
-            base.name
-        );
+        anyhow::ensure!(live.capacity_rows == base.capacity_rows, "{name}: capacity differs from {}", base.name);
+        match scratch {
+            LiveTwinScratch::Exact => anyhow::ensure!(
+                live.scratch == base.scratch,
+                "{name}: scratch bytes differ from {}",
+                base.name
+            ),
+            LiveTwinScratch::WithinExact => {
+                for (operand, &bytes) in &live.scratch {
+                    let exact = base.scratch[operand];
+                    anyhow::ensure!(
+                        bytes > 0 && bytes <= exact,
+                        "{name}: scratch {operand} needs {bytes} bytes, outside the exact program {}'s 1..={exact}",
+                        base.name
+                    );
+                }
+            }
+        }
     } else {
         anyhow::ensure!(
             live.capacity_rows > 0 && live.capacity_rows <= base.capacity_rows,
@@ -491,6 +527,7 @@ mod tests {
         reject(spec("p_live", &["x", "out", "scratch", "live_rows"], 64, 256, live.geometry.clone()), &[], "trailing");
         reject(crate::programs::ProgramSpec { scalar_kinds: b"ii".to_vec(), ..live.clone() }, &[], "scalar ABI");
         reject(spec("p_live", &["x", "out", "scratch", "live_rows_ptr"], 64, 512, live.geometry.clone()), &[], "scratch bytes");
+        reject(spec("p_live", &["x", "out", "scratch", "live_rows_ptr"], 64, 128, live.geometry.clone()), &[], "scratch bytes");
         reject(spec("p_live", &["x", "out", "scratch", "live_rows_ptr"], 4096, 256, live.geometry.clone()), &[], "capacity");
         reject(spec("p_live", &["x", "out", "scratch", "live_rows_ptr"], 64, 256, json!({"n": 8, "max_rows": 64})), &[], "live_rows: true");
         reject(spec("p_live", &["x", "out", "scratch", "live_rows_ptr"], 64, 256,
@@ -507,6 +544,35 @@ mod tests {
         let over = spec("p_live", &["x", "out", "scratch", "live_rows_ptr"], 8192, 256,
             json!({"n": 8, "max_rows": 8192, "live_rows": true}));
         assert!(validate_live_twin(&wide, &over, &["max_rows"]).unwrap_err().to_string().contains("exceeds"));
+    }
+
+    #[test]
+    fn live_twin_scratch_within_exact_is_declared_and_bounded() {
+        use serde_json::json;
+        let base = spec("p", &["x", "out", "scratch"], 64, 256, json!({"n": 8, "max_rows": 64}));
+        let twin = |capacity, scratch| spec("p_live", &["x", "out", "scratch", "live_rows_ptr"], capacity, scratch,
+            json!({"n": 8, "max_rows": 64, "live_rows": true}));
+        let within = |live: &crate::programs::ProgramSpec| {
+            validate_live_twin_with_scratch(&base, live, &[], LiveTwinScratch::WithinExact)
+        };
+        // A smaller layout is legal only when declared; equal bytes satisfy both rules.
+        within(&twin(64, 128)).unwrap();
+        within(&twin(64, 256)).unwrap();
+        assert!(validate_live_twin(&base, &twin(64, 128), &[]).unwrap_err().to_string().contains("scratch bytes"));
+        // More than the exact program's charge, none at all, or another capacity fails closed.
+        let error = within(&twin(64, 257)).unwrap_err().to_string();
+        assert!(error.contains("needs 257 bytes") && error.contains("1..=256"), "{error}");
+        assert!(within(&twin(64, 0)).unwrap_err().to_string().contains("needs 0 bytes"));
+        assert!(within(&twin(4096, 128)).unwrap_err().to_string().contains("capacity"));
+        // The rule relaxes only bytes: operands, pointers and geometry still match.
+        let renamed = crate::programs::ProgramSpec {
+            scratch: [("workspace".to_string(), 128)].into_iter().collect(),
+            ..twin(64, 128)
+        };
+        assert!(within(&renamed).unwrap_err().to_string().contains("scratch operands"));
+        let regeometried = spec("p_live", &["x", "out", "scratch", "live_rows_ptr"], 64, 128,
+            json!({"n": 16, "max_rows": 64, "live_rows": true}));
+        assert!(within(&regeometried).unwrap_err().to_string().contains("geometry n"));
     }
 
     #[cfg(feature = "test-support")]

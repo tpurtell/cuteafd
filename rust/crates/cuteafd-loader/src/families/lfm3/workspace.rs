@@ -2,7 +2,7 @@ use super::cache::KvFormats;
 use crate::serving_capacity::WeightArenaLayout;
 use anyhow::{ensure, Context, Result};
 /// One pinned source per stable destination and stream, retained by NativeLibrary.
-pub const ORDERED_UPLOADS: [&str; 9] = [
+pub const ORDERED_UPLOADS: [&str; 10] = [
     "tokens",
     "positions",
     "full_slots",
@@ -12,7 +12,15 @@ pub const ORDERED_UPLOADS: [&str; 9] = [
     "first",
     "pages",
     "probabilities",
+    STEP_HEADER_PLANE,
 ];
+
+/// The 16-byte `DecodeStepHeader` (`cuteafd_decode_step.h`) whose first word is
+/// the `*d_live_rows` every zero-waste kernel of a bucketed decode graph reads
+/// (#322). Uploaded on the rank stream with the step tables, at a stable
+/// address the graphs capture.
+pub const STEP_HEADER_PLANE: &str = "step_header";
+pub const STEP_HEADER_BYTES: usize = 16;
 
 /// The one owner ID of a rank's workspace arena, admitted and retained alike.
 pub fn workspace_id(rank: usize) -> String {
@@ -112,6 +120,7 @@ fn workspace_layout_inner(
         ("pages", bytes(rows, context.div_ceil(64), 4)?),
         ("step_slots", i64s),
         ("logits", bytes(head_rows, 128000 / ranks, 2)?),
+        (STEP_HEADER_PLANE, STEP_HEADER_BYTES),
     ];
     if bms {
         views.push((BMS_STAGING_SLOTS, i32s));
