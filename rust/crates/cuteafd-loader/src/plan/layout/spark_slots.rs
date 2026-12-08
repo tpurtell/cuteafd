@@ -55,44 +55,93 @@ fn native_groups(input: &super::super::PlanInput, family: &str, working: &SparkW
     native_catalog_groups(input.expert_catalog()?, family, working, rank)
 }
 
+type NativeGroup = (ExpertFormat, Option<cuteafd_core::FfnActivation>, u32);
+
+/// Derive the installed package's immutable identity once per layer and rank.
+fn native_catalog_group(tensors: &crate::formats::fp8_experts::Fp8ExpertTensors,
+    family: &str, layer: usize, ranks: usize, rank: usize) -> anyhow::Result<Option<NativeGroup>> {
+    if !tensors.has_layer(layer) { return Ok(None); }
+    let shape = tensors.shape();
+    let view = tensors.for_layer_metadata(layer)?;
+    let format = view.format();
+    let package_family = match family {
+        "glm5" => "glm", "glm5_flash" => "glmf", "minimax_m3" => "minimax",
+        "mimo_v2" => if format == ExpertFormat::Mxfp4 {
+            if shape.hidden == 6144 { "mimop" } else { "mimof" }
+        } else { "mimo" },
+        other => other,
+    };
+    let format_name = match format {
+        ExpertFormat::Nvfp4 => "nvfp4",
+        ExpertFormat::Bf16 => "bf16",
+        ExpertFormat::Mxfp8 => "mxfp8",
+        ExpertFormat::Mxfp4 if package_family == "ergo" => "mxfp4",
+        _ => "fp8",
+    };
+    let recipe = super::super::experts::spark_recipe(&format!("{package_family}:{format_name}"),
+        shape.intermediate, ranks)?;
+    let width = view.rank_width(ranks, rank, recipe.slicing)?.try_into()?;
+    Ok(Some((format, view.activation(layer), width)))
+}
+
 fn native_catalog_groups(catalog: &crate::OfficialV41Catalog, family: &str,
-    working: &SparkWorkingSet, rank: usize)
-    -> anyhow::Result<Option<(cuteafd_core::ExpertGeometry, Vec<(ExpertFormat, u32)>)>> {
+    working: &SparkWorkingSet, rank: usize) -> anyhow::Result<Option<(cuteafd_core::ExpertGeometry, Vec<(ExpertFormat, u32)>)>> {
     if !working.selected_ranks().contains(&rank) { return Ok(None); }
     let Some(tensors) = catalog.fp8() else { return Ok(None); };
-    let shape = tensors.shape();
-    let geometry = shape.geometry()?;
+    let geometry = tensors.shape().geometry()?;
     let mut groups = Vec::new();
-    let mut formats = Vec::new();
     for &layer in &working.spark_layers {
-        if !tensors.has_layer(layer) { continue; }
-        let view = tensors.for_layer_metadata(layer)?;
-        let format = view.format();
-        let package_family = match family {
-            "glm5" => "glm", "glm5_flash" => "glmf", "minimax_m3" => "minimax",
-            "mimo_v2" => if format == ExpertFormat::Mxfp4 {
-                if shape.hidden == 6144 { "mimop" } else { "mimof" }
-            } else { "mimo" },
-            other => other,
-        };
-        let format_name = match format {
-            ExpertFormat::Nvfp4 => "nvfp4",
-            ExpertFormat::Bf16 => "bf16",
-            ExpertFormat::Mxfp8 => "mxfp8",
-            ExpertFormat::Mxfp4 if package_family == "ergo" => "mxfp4",
-            _ => "fp8",
-        };
-        let recipe = super::super::experts::spark_recipe(&format!("{package_family}:{format_name}"),
-            shape.intermediate, working.spark_ranks)?;
-        let width = view.rank_width(working.spark_ranks, rank, recipe.slicing)?;
-        let key = (format, view.activation(layer), width);
-        if !groups.contains(&key) {
-            groups.push(key);
-            formats.push((format, width.try_into()?));
+        if let Some(key) = native_catalog_group(tensors, family, layer, working.spark_ranks, rank)? {
+            if !groups.contains(&key) { groups.push(key); }
         }
     }
-    anyhow::ensure!(!formats.is_empty(), "native Spark owner has no selected expert groups");
-    Ok(Some((geometry, formats)))
+    anyhow::ensure!(!groups.is_empty(), "native Spark owner has no selected expert groups");
+    Ok(Some((geometry, groups.into_iter().map(|(format, _, width)| (format, width)).collect())))
+}
+
+/// The same first-occurrence group inventory for every contiguous remote
+/// suffix. This avoids repeating metadata walks for each candidate and
+/// each prefill/decode extent, while retaining mixed-format activation keys.
+pub(crate) struct NativeSuffixGroups {
+    geometry: cuteafd_core::ExpertGeometry,
+    suffixes: Vec<Vec<(ExpertFormat, u32)>>,
+}
+
+impl NativeSuffixGroups {
+    pub(crate) fn owner_bytes(&self, family: &str, count: usize, extent: cuteafd_core::OwnerExtent)
+        -> anyhow::Result<cuteafd_core::OwnerBytes> {
+        let formats = self.suffixes.get(count).context("native Spark suffix outside inventory")?;
+        anyhow::ensure!(!formats.is_empty(), "native Spark owner has no selected expert groups");
+        fp8_owner_bytes(family, self.geometry, formats, extent)
+    }
+}
+
+fn suffix_groups(keys: &[Option<NativeGroup>]) -> Vec<Vec<(ExpertFormat, u32)>> {
+    let mut suffixes = vec![Vec::new(); keys.len() + 1];
+    let mut groups = Vec::new();
+    for (count, key) in keys.iter().enumerate().rev() {
+        if let Some(key) = key {
+            // Retain the same ordering as a forward scan of this suffix:
+            // its first layer becomes the group's first occurrence.
+            groups.retain(|other| other != key);
+            groups.insert(0, *key);
+        }
+        suffixes[count] = groups.iter().map(|&(format, _, width)| (format, width)).collect();
+    }
+    suffixes
+}
+
+pub(crate) fn native_catalog_suffix_groups(catalog: &crate::OfficialV41Catalog, family: &str,
+    working: &SparkWorkingSet, rank: usize) -> anyhow::Result<NativeSuffixGroups> {
+    anyhow::ensure!(working.selected_ranks().contains(&rank), "native Spark suffix needs a selected rank");
+    let tensors = catalog.fp8().context("native Spark suffix needs expert headers")?;
+    let geometry = tensors.shape().geometry()?;
+    // Resolve/validate the full retained inventory in the existing forward
+    // order before building suffix group selections in reverse.
+    let keys = working.spark_layers.iter().map(|&layer|
+        native_catalog_group(tensors, family, layer, working.spark_ranks, rank))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(NativeSuffixGroups { geometry, suffixes: suffix_groups(&keys) })
 }
 
 /// One FP8-family owner: groups share one stream and one scratch arena sized
@@ -606,6 +655,56 @@ mod tests {
     fn extent(capacity: u32, compiled: u32) -> cuteafd_core::OwnerExtent {
         cuteafd_core::OwnerExtent { owner: cuteafd_core::ExecutionOwner::Prefill, capacity, compiled,
             staging_rows: capacity, buffered_units: 1 }
+    }
+
+    #[test]
+    fn suffix_group_order_preserves_distinct_activations_and_first_occurrence() {
+        use cuteafd_core::FfnActivation;
+        let a = (ExpertFormat::Fp8Block128, Some(FfnActivation::SiluBf16Product { limit: None }), 384);
+        let b = (ExpertFormat::Bf16, None, 256);
+        let c = (ExpertFormat::Fp8Block128, Some(FfnActivation::SiluBf16Product { limit: Some(10.0) }), 384);
+        let keys = [Some(a), Some(b), None, Some(a), Some(c), Some(b), Some(a)];
+        let suffixes = suffix_groups(&keys);
+        for count in 0..=keys.len() {
+            let mut keys_first_seen = Vec::new();
+            for key in keys[count..].iter().flatten() {
+                if !keys_first_seen.contains(key) { keys_first_seen.push(*key); }
+            }
+            let expected = keys_first_seen.into_iter().map(|(format, _, width)| (format, width)).collect::<Vec<_>>();
+            assert_eq!(suffixes[count], expected);
+        }
+    }
+
+    #[test]
+    fn step5_native_suffix_owner_bytes_match_individual_catalog_scans() -> anyhow::Result<()> {
+        use crate::plan::testing;
+        // Official generator: native FP8 checkpoint header layout, including
+        // every routed layer, without dependence on any installed model/host.
+        let root = tempfile::tempdir()?;
+        let (config, tensors) = testing::step5_fixture("fp8");
+        testing::write_snapshot(root.path(), &config, &tensors, None);
+        let catalog = crate::read_expert_catalog(root.path())?;
+        let shape = catalog.routed_experts();
+        let mut working = SparkWorkingSet { rtx_layers: vec![],
+            spark_layers: (shape.first_layer..shape.layers).collect(), spark_ranks: 4,
+            prefill_lanes: 2 };
+        let routed = working.spark_layers.clone();
+        let mut prefill = extent(4096, 4096);
+        prefill.buffered_units = 2;
+        let extents = [extent(64, 80), prefill];
+        for rank in 0..working.spark_ranks {
+            working.spark_layers.clone_from(&routed);
+            let cached = native_catalog_suffix_groups(&catalog, "step5", &working, rank)?;
+            for count in [0, 1, routed.len() / 2, routed.len() - 1] {
+                working.spark_layers = routed[count..].to_vec();
+                for extent in extents {
+                    assert_eq!(cached.owner_bytes("step5", count, extent)?,
+                        native_catalog_owner_bytes(&catalog, "step5", &working, rank, extent)?,
+                        "rank {rank}, prefix {count}");
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

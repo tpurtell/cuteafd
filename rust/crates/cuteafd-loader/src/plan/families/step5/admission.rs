@@ -376,6 +376,10 @@ pub fn spark_owners(catalog: &crate::OfficialV41Catalog, inputs: &RuntimeInputs)
             layouts[rank])?.resident_bytes)?)
     }).collect::<Result<Vec<_>>>()).collect::<Result<Vec<_>>>()?;
     let count_max = if inputs.onboard.is_some() { routed.len() } else { 0 };
+    // The owner census for native groups is independent of row extent. Resolve
+    // immutable group identities once per rank at count zero, then reuse the
+    // exact suffix inventory. EXL3/other backends retain their existing path.
+    let mut suffix_groups = (0..ranks).map(|_| None).collect::<Vec<_>>();
     (0..=count_max).map(|count| {
         let working = SparkWorkingSet { rtx_layers: routed[..count].to_vec(), spark_layers: routed[count..].to_vec(),
             spark_ranks: ranks, prefill_lanes: 1 };
@@ -383,9 +387,18 @@ pub fn spark_owners(catalog: &crate::OfficialV41Catalog, inputs: &RuntimeInputs)
             if working.spark_layers.is_empty() { return Ok(Vec::new()); }
             let resident_bytes = crate::serving_capacity::PackedWeightRegions::new(
                 resident[rank][count..].iter().copied())?.bytes as u64;
-            let workspace = executions.workspace_bytes(|extent|
-                crate::plan::layout::spark_slots::catalog_owner_bytes(catalog, "step5", &working, rank, extent))?
-                .context("Step-5 Spark execution owner overflow")?;
+            if count == 0 && catalog.fp8().is_some()
+                && catalog.exlr8_codec() != Some(crate::plan::checkpoint::Exlr8Codec::Pmul1xF16K1p5) {
+                suffix_groups[rank] = Some(crate::plan::layout::spark_slots::native_catalog_suffix_groups(
+                    catalog, "step5", &working, rank)?);
+            }
+            let workspace = executions.workspace_bytes(|extent| {
+                if let Some(groups) = &suffix_groups[rank] {
+                    groups.owner_bytes("step5", count, extent)
+                } else {
+                    crate::plan::layout::spark_slots::catalog_owner_bytes(catalog, "step5", &working, rank, extent)
+                }
+            })?.context("Step-5 Spark execution owner overflow")?;
             let io = working.rank_endpoints_io(rank, cuteafd_core::ExpertGeometry::STEP5, &[endpoint], rings)?;
             let mut items = vec![Item::new(Category::Experts, "routed expert arena", "",
                 resident_bytes, Basis::Exact)];
