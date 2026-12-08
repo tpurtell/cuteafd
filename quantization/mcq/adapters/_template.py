@@ -55,6 +55,7 @@ class Adapter:
         order (empty for header-only commands); ``units`` restricts the pass to a causal subset
         that starts at the first unit (a pilot's leading layers, the preflight's units)."""
         self.source, self.inventory = source, source.inventory()
+        self.layers = 0     # decoder layers of the checkpoint: ``--layers N`` pilots need N < layers
         raise NotImplementedError("read config.json, validate the reviewed contract, assign roles")
 
     def pins(self) -> dict:

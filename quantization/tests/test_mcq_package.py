@@ -10,6 +10,7 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -530,3 +531,29 @@ def test_a_preflight_receipt_binds_recipe_contract_pins_corpus_and_code(referenc
 def cli_fork():
     from mcq import fork
     return fork
+
+
+@pytest.mark.parametrize("layers", [0, -1, tiny.LAYERS, tiny.LAYERS + 1, tiny.LAYERS + 2, tiny.LAYERS + 3, True])
+def test_a_pilot_is_strictly_shorter_than_the_decoder_and_never_a_package(reference, snapshot, tmp_path, stubs,
+                                                                         layers):
+    """The unit list also holds embed, head and the drafter: ``--layers`` up to its length must
+    not select the whole pass and finalize a package under a pilot's name."""
+    _, reference_root, _, _ = reference
+    recipe = cli.Recipe.load(tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output"))
+    units = glm5_flash.Adapter(sourcing.SnapshotSource(snapshot), []).units()
+    assert len(units) == tiny.LAYERS + 3
+    for command in (lambda: cli.run(recipe, reference_root, device="cpu", layers=layers, budgets=tiny.BUDGETS),
+                    lambda: cli.verify(recipe, reference_root, device="cpu", layers=layers),
+                    lambda: cli.audit(recipe, reference_root, layers=layers)):
+        with pytest.raises(ValueError, match=f"--layers must be between 1 and {tiny.LAYERS - 1}"):
+            command()
+    assert not (tmp_path / "output").exists()
+
+
+def test_the_longest_pilot_stops_before_the_last_decoder_layer(snapshot):
+    recipe = SimpleNamespace(core_widths=(8, 6), expert_bits=4)
+    source = sourcing.SnapshotSource(snapshot)
+    units = cli._pilot(glm5_flash.Adapter, source, recipe, tiny.LAYERS - 1)
+    assert units == ["embed", *[f"layer-{i:02d}" for i in range(tiny.LAYERS - 1)]]
+    assert not glm5_flash.Adapter(source, [], units=units).complete
+    assert cli._pilot(glm5_flash.Adapter, source, recipe, None) is None

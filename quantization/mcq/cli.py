@@ -90,10 +90,13 @@ def _options(recipe):
 def _pilot(adapter_class, source, recipe, layers):
     if layers is None:
         return None
-    units = adapter_class(source, [], **_options(recipe)).units()
-    if not 0 < layers < len(units):
-        raise ValueError(f"--layers must leave a pilot shorter than the {len(units)}-unit pass")
-    return units[:1 + layers]
+    adapter = adapter_class(source, [], **_options(recipe))
+    # Bounded by the decoder layers, not the unit list (which also holds the embedding, the head
+    # and drafter units): a pilot is always strictly shorter than the decoder and never a package.
+    if type(layers) is not int or not 0 < layers < adapter.layers:
+        raise ValueError(f"--layers must be between 1 and {adapter.layers - 1}: a pilot is shorter than "
+                         f"the {adapter.layers}-layer decoder")
+    return adapter.units()[:1 + layers]
 
 
 def _identity(recipe, root, source, adapter, **scope):
