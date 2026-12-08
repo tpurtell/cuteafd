@@ -160,7 +160,7 @@ class _Buffer:
         if self.event is not None:
             self.event.synchronize()
             self.event = None
-        if nbytes > self.capacity:
+        if self.tensor is None or nbytes > self.capacity:
             self.tensor = None
             # The pinned allocator rounds blocks up to a power of two and returns them page aligned.
             capacity = max(1 << (_aligned(nbytes) - 1).bit_length(), STAGE_BYTES)
