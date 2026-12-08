@@ -1121,7 +1121,7 @@ mod contract_tests {
         Ok(())
     }
 
-    fn mixed_full_and_sliding_admission_uses_rank_exact_geometry(model: &crate::plan::testing::BudgetedPlanInput) -> anyhow::Result<()> {
+    fn mixed_full_and_sliding_admission_uses_rank_exact_geometry(model: &crate::plan::testing::BudgetedPlanInput, full_matrix: bool) -> anyhow::Result<()> {
         use crate::families::muse_spark::{cache::{MuseCacheLayout, MuseStateLayout}, weight_layout::projections};
         use cuteafd_core::GqaRowServingLayout;
         use crate::plan::{testing, MediaMode};
@@ -1187,6 +1187,7 @@ mod contract_tests {
             (GqaRowServingLayout::I8I4, GqaRowServingLayout::I8, 2usize),
             (GqaRowServingLayout::Fp8, GqaRowServingLayout::Fp8, 1usize),
         ] {
+            if !full_matrix && expected_splits != 2 { continue; }
             for ranks in [1 + usize::from(expected_splits != 1)] {
                 let cache = MuseCacheLayout::with_formats(&cfg, ranks, full, sliding)?;
                 let cards = vec![96 << 30; ranks];
@@ -1239,8 +1240,18 @@ mod contract_tests {
         testing::write_muse_spark_complete_headers(dir.path());
         let model = testing::BudgetedPlanInput::open(dir.path())?;
         trellis_staging_follows_each_muse_target_rank(&model)?;
-        mixed_full_and_sliding_admission_uses_rank_exact_geometry(&model)?;
-        check_bms_page_owners(&model, 2)
+        mixed_full_and_sliding_admission_uses_rank_exact_geometry(&model, false)?;
+        check_bms_page_owners(&model, 2, false)
+    }
+
+    #[test]
+    fn rank_exact_kv_and_bms_owner_full_matrix() -> anyhow::Result<()> {
+        use crate::plan::testing;
+        let dir = tempfile::tempdir()?;
+        testing::write_muse_spark_complete_headers(dir.path());
+        let model = testing::BudgetedPlanInput::open(dir.path())?;
+        mixed_full_and_sliding_admission_uses_rank_exact_geometry(&model, true)?;
+        check_bms_page_owners(&model, 2, true)
     }
 
     // The same complete admission matrix at TP1 supplements the per-rank TP2
@@ -1251,10 +1262,10 @@ mod contract_tests {
         let dir = tempfile::tempdir()?;
         testing::write_muse_spark_complete_headers(dir.path());
         let model = testing::BudgetedPlanInput::open(dir.path())?;
-        check_bms_page_owners(&model, 1)
+        check_bms_page_owners(&model, 1, true)
     }
 
-    fn check_bms_page_owners(model: &crate::plan::testing::BudgetedPlanInput, ranks: usize) -> anyhow::Result<()> {
+    fn check_bms_page_owners(model: &crate::plan::testing::BudgetedPlanInput, ranks: usize, full_matrix: bool) -> anyhow::Result<()> {
         use crate::families::muse_spark::{cache::{MuseBmsPlan, MuseCacheLayout, MuseStateLayout}, weight_layout::projections};
         use cuteafd_core::{BmsPageLayout, GqaBmsKvLayout, GqaRowIntKvLayout, GqaRowServingLayout as Layout};
         use crate::plan::{testing, MediaMode};
@@ -1303,6 +1314,7 @@ mod contract_tests {
             assert!(k1.allocations.iter().all(|owner| !owner.id.starts_with("muse.kv_bms")
                 && !owner.group.starts_with("kv bms")));
             for (value, bms) in [(Layout::I4m, GqaBmsKvLayout::I4m), (Layout::I8I4m, GqaBmsKvLayout::I8I4m)] {
+                if !full_matrix && value != Layout::I4m { continue; }
                 let page = BmsPageLayout::gqa_rows(bms, heads, 64, 64, 64);
                 let channels = bms.channels(heads, 64, 64);
                 assert_eq!(page.stride(), 64 * page.record + 4 * page.header);
@@ -1360,6 +1372,23 @@ mod contract_tests {
                 assert_eq!(geometry.mark_bytes, state.window_bytes() * ranks as u64 + segment);
                 assert_eq!(geometry.page_bytes, cache.page_bytes * 16 * ranks as u64);
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn impossible_explicit_bundled_tower_refuses_by_name() -> anyhow::Result<()> {
+        use crate::plan::testing;
+        let dir = tempfile::tempdir()?;
+        testing::write_muse_media_snapshot(dir.path(), &(0..62).collect::<Vec<_>>());
+        let model = testing::BudgetedPlanInput::open(dir.path())?;
+        for (vision, audio, what) in [
+            (MediaMode::Rtx(Some(8)), MediaMode::Off, "requested vision tower (Rtx(Some(8))) has no executable device"),
+            (MediaMode::Off, MediaMode::Spark(Some(8)), "requested audio tower (Spark(Some(8))) has no executable device"),
+        ] {
+            let media = MediaOptions::from_checkpoint(model.checkpoint(), vision, audio, 1)?;
+            let error = tower_options(&media, 1, 6).err().expect("explicit tower rejected");
+            assert!(error.to_string().contains(what), "{error}");
         }
         Ok(())
     }

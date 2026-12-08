@@ -7,14 +7,13 @@ fn muse_media_explicit_refusal_and_auto_fallback() {
     let dir = tempfile::tempdir().unwrap();
     testing::write_muse_media_snapshot(dir.path(), &all_layers());
     let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
-    explicit_unplaceable_tower_is_refused_by_name(&input);
     media_auto_off_disables_component_bytes(&input);
 }
 
 // One immutable complete checkpoint and cached expert catalog for related
 // integration witnesses; each helper independently builds its own request.
 #[test]
-fn muse_host_transport_kv_and_reply_ownership_contracts() {
+fn muse_host_transport_kv_and_reply_ownership_full_matrix() {
     let dir = snapshot(&all_layers());
     let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
     host_contract_admits_all_phases_and_preserves_host_refusal(&input);
@@ -27,11 +26,11 @@ fn muse_host_transport_kv_and_reply_ownership_contracts() {
 // One immutable complete checkpoint and cached expert catalog for related
 // integration witnesses; each helper independently builds its own request.
 #[test]
-fn muse_automatic_pool_context_and_package_admission_contracts() {
+fn muse_automatic_pool_context_and_package_admission_full_matrix() {
     let dir = snapshot(&all_layers());
     let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
     automatic_context_fits_one_rtx_and_full_context_pin_reports_shortfall(&input);
-    muse_auto_pool_and_count_admission_preserve_one_recipe(&input);
+    muse_auto_pool_and_count_admission_preserve_one_recipe(&input, true);
     onboarding_follows_the_installed_package(&input);
     missing_package_is_harmless_only_when_memory_onboards_nothing(&input);
 }
@@ -39,12 +38,50 @@ fn muse_automatic_pool_context_and_package_admission_contracts() {
 // One immutable complete checkpoint and cached expert catalog for related
 // integration witnesses; each helper independently builds its own request.
 #[test]
-fn muse_placement_refusals_and_weight_arena_contracts() {
+fn muse_placement_refusals_and_weight_arena_full_matrix() {
     let dir = snapshot(&all_layers());
     let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
     zero_spark_is_a_typed_planner_result_not_a_launcher_restriction(&input);
     check_target_arena_admission(&input);
     rotated_tp_ranks_balance_the_routed_bytes(&input);
+}
+
+#[test]
+fn muse_merge_admission_and_owner_witnesses() {
+    let dir = snapshot(&all_layers());
+    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+    automatic_context_fits_one_rtx_and_full_context_pin_reports_shortfall(&input);
+    muse_auto_pool_and_count_admission_preserve_one_recipe(&input, false);
+    zero_spark_is_a_typed_planner_result_not_a_launcher_restriction(&input);
+    let report = host_contract_admits_all_phases_and_preserves_host_refusal(&input);
+    check_target_arena_report(&input, &report, 2);
+    check_rotated_routed_bytes(&report, 6);
+    check_spark_rings(&report);
+    let placement = report.solver_placement.as_ref().unwrap();
+    assert_eq!(placement.onboard_layers, 0);
+    // Missing packages may support an actual selected zero-onboard placement.
+    use crate::placement::families::muse_spark::LocalPackage;
+    LocalPackage::Missing("exl3-muse-k45/rtx-tp2".into()).check(placement).unwrap();
+    // Real host contract above charges all three transport owners; verify
+    // small/large card state slots without another full catalog solve.
+    let cfg = crate::families::muse_spark::MuseSparkConfig::from_hf(&testing::muse_spark_config()).unwrap();
+    let shape = crate::serving_capacity::prefill_waves::PrefillPlan { unit_rows: 2752, waves: 3, span_rows: 8256 };
+    let cutoff = crate::families::muse_spark::replies::Cutoff::new(64, 1).unwrap();
+    for (bytes, slots) in [(32 << 30, 8), (crate::placement::inventory::PRO_TOTAL_BYTES, 16)] {
+        let mut options = with_layout(1, 6);
+        options.layout.as_mut().unwrap().rtx_bytes = vec![bytes];
+        let resolved = options.layout.as_ref().unwrap().resolved_state_slots("muse_spark");
+        assert_eq!(resolved, slots);
+        let expected = crate::placement::families::muse_spark::host_transport(&cfg, shape, cutoff, slots as usize, 6).unwrap();
+        if slots == 16 {
+            let ledger = report.host_ledger.as_ref().unwrap();
+            for (name, bytes) in [("transport/rdma-rings", expected.rings), ("transport/egress", expected.egress), ("spark-intake", expected.intake)] {
+                assert_eq!(ledger.items.iter().find(|item| item.group == name).unwrap().bytes, bytes, "{name}");
+            }
+            assert!(ledger.items.iter().all(|item| !matches!(item.group.as_str(), "workspace/router" | "staging/tables-and-sync")));
+        }
+    }
+    decode_rows_over_128_refuses(&input);
 }
 
 /// Header-only EXL3 K4 + Core-K6 fixture. Every layer's experts are written so
@@ -137,7 +174,12 @@ fn with_package(rtx: usize, ranks: usize, dir: &std::path::Path) -> PlanOptions 
 
 #[test]
 fn selected_head_views_charge_one_native_workspace_with_or_without_drafter() {
-    check_selected_head_views(&[None, Some(6)]);
+    check_selected_head_views(&[None]);
+}
+
+#[test]
+fn selected_k6_head_view_charges_one_native_workspace() {
+    check_selected_head_views(&[Some(6)]);
 }
 
 // The core contract independently checks K8 headers/geometry. Repeat the
@@ -204,10 +246,19 @@ fn check_selected_head_views(widths: &[Option<usize>]) {
 
 #[test]
 fn graph_reserve_matches_the_chosen_onboarding_candidate() {
+    check_graph_reserve_override("graph_reserve_matches_the_chosen_onboarding_candidate", &[(2,6)]);
+}
+
+#[test]
+fn graph_reserve_matches_single_rtx_onboarding_candidate() {
+    check_graph_reserve_override("graph_reserve_matches_single_rtx_onboarding_candidate", &[(1,4)]);
+}
+
+fn check_graph_reserve_override(name: &str, cases: &[(usize, usize)]) {
     const CHILD: &str = "CUTEAFD_MUSE_GRAPH_RESERVE_TEST";
     if std::env::var_os(CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["graph_reserve_matches_the_chosen_onboarding_candidate", "--nocapture"])
+            .args(["--exact", &format!("plan::families::muse_spark::tests::{name}"), "--nocapture"])
             .env(CHILD, "1").env("CUTEAFD_GPU_GRAPH_RESERVE", "gpu0=128MiB,gpu1=192MiB")
             .env_remove("CUTEAFD_GPU_GRAPH_RESERVE_EXTRA").env_remove("CUTEAFD_GPU_GRAPH_RESERVE_EXTRA_CAP")
             .output().unwrap();
@@ -218,7 +269,7 @@ fn graph_reserve_matches_the_chosen_onboarding_candidate() {
     let dir = snapshot(&all_layers());
     let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
     let package = tempfile::tempdir().unwrap();
-    for (gpus, sparks) in [(1,4),(2,6)] {
+    for &(gpus, sparks) in cases {
         let report = input.plan(&with_package(gpus, sparks, package.path())).unwrap();
         let placement = report.solver_placement.as_ref().unwrap_or_else(|| panic!("{:?}", report.hints));
         assert!(report.fits);
@@ -245,6 +296,13 @@ fn zero_spark_is_a_typed_planner_result_not_a_launcher_restriction(input: &testi
 }
 
 fn check_target_arena_admission(input: &testing::BudgetedPlanInput) {
+    for gpus in [1, 2] {
+        let report = input.plan(&with_layout(gpus, 6)).unwrap();
+        check_target_arena_report(input, &report, gpus);
+    }
+}
+
+fn check_target_arena_report(input: &testing::BudgetedPlanInput, report: &PlanReport, gpus: usize) {
     use crate::families::muse_spark::{core::CoreInventory,
         weight_layout::{coordinator_arena, GlobalLayout, LayerLayout}, MuseSparkConfig};
     use cuteafd_core::memory_layout::DeviceKind;
@@ -252,8 +310,7 @@ fn check_target_arena_admission(input: &testing::BudgetedPlanInput) {
     let cfg = MuseSparkConfig::from_hf(&checkpoint.config).unwrap();
     let core = CoreInventory::from_checkpoint(&cfg, checkpoint).unwrap();
     let global = GlobalLayout::new(&cfg, &core).unwrap();
-    for gpus in [1, 2] {
-        let report = input.plan(&with_layout(gpus, 6)).unwrap();
+    {
         let placement = report.solver_placement.as_ref().unwrap_or_else(|| panic!("{:?}", report.hints));
         let layouts = (0..cfg.layers).map(|layer| LayerLayout::ranks(&cfg, layer, gpus, &core).unwrap())
             .collect::<Vec<_>>();
@@ -468,6 +525,12 @@ fn rotated_tp_ranks_balance_the_routed_bytes(input: &testing::BudgetedPlanInput)
         options.layout.as_mut().unwrap().pool_tokens = Some(262_144);
         options.layout.as_mut().unwrap().context_tokens = 262_144;
         let report = input.plan(&options).unwrap();
+        check_rotated_routed_bytes(&report, ranks);
+    }
+}
+
+fn check_rotated_routed_bytes(report: &PlanReport, ranks: usize) {
+    {
         let memory = report.memory_layout.as_ref().unwrap();
         let spark: Vec<u64> = memory.devices.iter().filter(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Spark)
             .map(|d| d.items.iter().filter(|i| i.category == cuteafd_core::memory_layout::Category::Experts)
@@ -497,6 +560,8 @@ fn automatic_context_fits_one_rtx_and_full_context_pin_reports_shortfall(input: 
     let pool = report.memory_layout.as_ref().unwrap().pool_tokens;
     assert!(pool >= 1 << 20, "default i8 pool on 1 RTX + 4 Sparks: {pool}");
     assert_eq!(report.phase_ledger.as_ref().unwrap().served_context_tokens, 1 << 20);
+    check_target_arena_report(input, &report, 1);
+    check_rotated_routed_bytes(&report, 4);
     // BF16 on one RTX is fit-capped below 1M: automatic context clamps to the pool
     // and an explicit 1M pin reports the typed shortfall.
     options.layout.as_mut().unwrap().muse_kv = cuteafd_core::GqaRowKvLayout::Bf16.into();
@@ -571,6 +636,18 @@ fn plan_matrix(column: usize) {
         }
         if (rtx, ranks) == (2, 6) {
             assert!(report.fits && report.placement_supported, "{:?}", report.hints);
+            let placed = report.solver_placement.as_ref().unwrap();
+            assert!(placed.onboard_layers > 0, "automatic onboarding with installed package");
+            let manifest = options.layout.as_ref().unwrap().workspace_manifest.as_ref().unwrap();
+            let (_, workspace) = crate::placement::families::muse_spark::local_package(input.expert_catalog().unwrap(), manifest, 2, 2752).unwrap();
+            let cfg = crate::families::muse_spark::MuseSparkConfig::from_hf(&testing::muse_spark_config()).unwrap();
+            let partials = crate::placement::families::muse_spark::tp2_partial_bytes(&cfg, 2752) as u64;
+            assert!(placed.tp2.as_ref().unwrap().peak_bytes.iter().all(|&bytes| bytes >= partials + workspace));
+            let mut all = options.clone();
+            all.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::All);
+            let routed = input.expert_catalog().unwrap().routed_experts().routed_layers();
+            assert_eq!(routed, all_layers().len());
+            assert_eq!(all.layout.as_ref().unwrap().resolve_onboard(routed), Some(crate::placement::Onboard::Layers(routed)));
             let memory = report.memory_layout.as_ref().unwrap();
             assert!(memory.pool_tokens >= 1 << 20, "pool {}", memory.pool_tokens);
             // Onboarding stays automatic; pool first decides the count.
@@ -591,17 +668,25 @@ fn plan_matrix(column: usize) {
 /// Zero and unset pool select one recipe (the same request, the same prefill
 /// shape), and a pool the checkpoint cannot hold is a typed refusal on both
 /// the direct and the count-admission edges, never a silently clamped plan.
-fn muse_auto_pool_and_count_admission_preserve_one_recipe(input: &testing::BudgetedPlanInput) {
+fn muse_auto_pool_and_count_admission_preserve_one_recipe(input: &testing::BudgetedPlanInput, full: bool) {
     let package = tempfile::tempdir().unwrap();
     let options = with_package(2, 6, package.path());
-    let unset = input.plan(&options).unwrap();
     let mut zero = options.clone();
-    zero.layout.as_mut().unwrap().pool_tokens = Some(0);
-    let automatic = input.plan(&zero).unwrap();
-    assert!(automatic.wip_launchable(), "{}", render(&automatic));
-    assert_eq!(automatic.memory_layout.as_ref().unwrap().pool_tokens,
-        unset.memory_layout.as_ref().unwrap().pool_tokens);
-    assert_eq!(automatic.prefill_unit_rows, unset.prefill_unit_rows);
+    if full {
+        let unset = input.plan(&options).unwrap();
+        zero.layout.as_mut().unwrap().pool_tokens = Some(0);
+        let automatic = input.plan(&zero).unwrap();
+        assert!(automatic.wip_launchable(), "{}", render(&automatic));
+        assert_eq!(automatic.memory_layout.as_ref().unwrap().pool_tokens,
+            unset.memory_layout.as_ref().unwrap().pool_tokens);
+        assert_eq!(automatic.prefill_unit_rows, unset.prefill_unit_rows);
+    } else {
+        use crate::placement::{Onboard, planner::{Operation, PrefillShape}};
+        use crate::placement::families::muse_spark::admission::production_request;
+        let request = |pool| production_request(262_144, pool, Onboard::Auto,
+            PrefillShape { rows: 2752, waves: 3 }, Operation::Serving, None, Default::default());
+        assert_eq!(request(None), request(Some(0)));
+    }
     zero.layout.as_mut().unwrap().pool_tokens = Some(64);
     let direct = input.plan(&zero).unwrap();
     let counted = input.plan_spark_count(&zero, 6, Some(6)).unwrap();
@@ -615,7 +700,7 @@ fn muse_auto_pool_and_count_admission_preserve_one_recipe(input: &testing::Budge
 
 /// HOST and PINNED share one sampled contract, including lazy retention and
 /// Load-only push owners. A failed host contract is never retried generically.
-fn host_contract_admits_all_phases_and_preserves_host_refusal(input: &testing::BudgetedPlanInput) {
+fn host_contract_admits_all_phases_and_preserves_host_refusal(input: &testing::BudgetedPlanInput) -> PlanReport {
     use crate::placement::planner::{Location, Phase};
     let package = tempfile::tempdir().unwrap();
     let mut options = with_package(2, 6, package.path());
@@ -698,19 +783,24 @@ fn host_contract_admits_all_phases_and_preserves_host_refusal(input: &testing::B
     assert!(!direct.fits);
     assert!(direct.hints.iter().any(|hint| hint.what.contains("host")));
     assert!(!direct.hints.iter().any(|hint| hint.what.contains("reserve does not fit")));
+    report
 }
 
 /// Each Spark's rings carry the shared Muse endpoint: the worst partial reply
 /// per frame (one SEND), depth = prefill waves + the decode step, exactly the
 /// bytes the endpoint seals; the frame stays under the NIC message limit.
 fn spark_rings_carry_the_worst_partial_reply_frame(input: &testing::BudgetedPlanInput) {
-    use crate::families::muse_spark::replies::{max_rank_bytes, Cutoff, WideFormat};
-    use crate::placement::families::muse_spark::{spark_endpoint, NIC_MAX_MESSAGE_BYTES};
     let mut options = with_layout(2, 6);
     options.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::Layers(0));
     options.layout.as_mut().unwrap().pool_tokens = Some(262_144);
     options.layout.as_mut().unwrap().context_tokens = 262_144;
     let report = input.plan(&options).unwrap();
+    check_spark_rings(&report);
+}
+
+fn check_spark_rings(report: &PlanReport) {
+    use crate::families::muse_spark::replies::{max_rank_bytes, Cutoff, WideFormat};
+    use crate::placement::families::muse_spark::{spark_endpoint, NIC_MAX_MESSAGE_BYTES};
     let memory = report.memory_layout.as_ref().unwrap();
     let spark = memory.devices.iter().find(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Spark).unwrap();
     let rings = spark.items.iter().find(|item| item.group == "rdma rings").unwrap().bytes;
@@ -828,19 +918,20 @@ fn missing_package_is_harmless_only_when_memory_onboards_nothing(input: &testing
 /// target's is refused by name (its logits would not be the target head's).
 #[test]
 fn drafter_is_charged_on_the_head_gpu_and_must_match_the_target_head() {
+    check_drafter_admission(false);
+}
+
+#[test]
+fn drafter_admission_full_rank_and_refusal_matrix() {
+    check_drafter_admission(true);
+}
+
+fn check_drafter_admission(full: bool) {
     let dir = snapshot(&all_layers());
     let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
     let radixark = include_str!("../../../../../cuteafd-daemon/src/families/muse_spark/fixtures/drafters/radixark.json");
     let drafter = tempfile::tempdir().unwrap();
     std::fs::write(drafter.path().join("config.json"), radixark).unwrap();
-    let base = with_layout(2, 6);
-    let mut with_draft = base.clone();
-    with_draft.layout.as_mut().unwrap().muse_drafter_snapshot = Some(drafter.path().to_path_buf());
-    let plain = input.plan(&base).unwrap();
-    let drafted = input.plan(&with_draft).unwrap();
-    let placed = drafted.solver_placement.as_ref().unwrap_or_else(|| panic!("{:?}", drafted.hints));
-    let group = |gpu: usize| placed.items[gpu].iter().filter(|item| item.group == "Drafter").map(|item| item.bytes).sum::<u64>();
-    assert_eq!(group(0), 0, "the drafter lives beside the head (GPU1)");
     let cfg = crate::families::muse_spark::MuseSparkConfig::from_hf(&testing::muse_spark_config()).unwrap();
     let config: serde_json::Value = serde_json::from_str(radixark).unwrap();
     let sms = crate::placement::ArchContext::for_device("sm_120", crate::placement::inventory::PRO_TOTAL_BYTES).sms;
@@ -851,22 +942,32 @@ fn drafter_is_charged_on_the_head_gpu_and_must_match_the_target_head() {
     let arena = expected.arena(0, 1).unwrap();
     let arena_bytes = arena.bytes() as u64;
     let tail = arena_bytes.div_ceil(2 << 20) * (2 << 20) - arena_bytes;
-    let root_bytes = |placement: &crate::placement::Placement, gpu: usize|
-        placement.items[gpu].iter().filter(|item| item.group == "weight arena").map(|item| item.bytes).sum::<u64>();
-    let plain_placed = plain.solver_placement.as_ref().unwrap();
-    assert_eq!(root_bytes(placed, 0), root_bytes(plain_placed, 0));
-    assert_eq!(root_bytes(placed, 1) - root_bytes(plain_placed, 1), arena_bytes);
-    let tails = |placement: &crate::placement::Placement, gpu: usize|
-        placement.items[gpu].iter().filter(|item| item.group == "allocation granularity").map(|item| item.bytes).sum::<u64>();
-    assert_eq!(tails(placed, 1) - tails(plain_placed, 1), tail);
     assert_eq!(expected.runtime, (16 * 8 * 4) as u64, "draft ids");
     assert_eq!(expected.head_scratch, (16 * 8 * (202_112 + 202_048) * 4) as u64);
-    // The drafter's charge displaces KV pages or routed-layer onboarding, never neither:
-    // with every onboarding count charging the same graph reserve, the solver may trade
-    // onboarded layers for pool once the drafter takes its bytes.
-    assert!(placed.onboard_layers <= plain_placed.onboard_layers);
-    if placed.onboard_layers == plain_placed.onboard_layers {
-        assert!(placed.pool_tokens <= plain_placed.pool_tokens);
+    if full {
+        let base = with_layout(2, 6);
+        let mut with_draft = base.clone();
+        with_draft.layout.as_mut().unwrap().muse_drafter_snapshot = Some(drafter.path().to_path_buf());
+        let plain = input.plan(&base).unwrap();
+        let drafted = input.plan(&with_draft).unwrap();
+        let placed = drafted.solver_placement.as_ref().unwrap_or_else(|| panic!("{:?}", drafted.hints));
+        let group = |gpu: usize| placed.items[gpu].iter().filter(|item| item.group == "Drafter").map(|item| item.bytes).sum::<u64>();
+        assert_eq!(group(0), 0, "the drafter lives beside the head (GPU1)");
+        let root_bytes = |placement: &crate::placement::Placement, gpu: usize|
+            placement.items[gpu].iter().filter(|item| item.group == "weight arena").map(|item| item.bytes).sum::<u64>();
+        let plain_placed = plain.solver_placement.as_ref().unwrap();
+        assert_eq!(root_bytes(placed, 0), root_bytes(plain_placed, 0));
+        assert_eq!(root_bytes(placed, 1) - root_bytes(plain_placed, 1), arena_bytes);
+        let tails = |placement: &crate::placement::Placement, gpu: usize|
+            placement.items[gpu].iter().filter(|item| item.group == "allocation granularity").map(|item| item.bytes).sum::<u64>();
+        assert_eq!(tails(placed, 1) - tails(plain_placed, 1), tail);
+        // The drafter's charge displaces KV pages or routed-layer onboarding, never neither:
+        // with every onboarding count charging the same graph reserve, the solver may trade
+        // onboarded layers for pool once the drafter takes its bytes.
+        assert!(placed.onboard_layers <= plain_placed.onboard_layers);
+        if placed.onboard_layers == plain_placed.onboard_layers {
+            assert!(placed.pool_tokens <= plain_placed.pool_tokens);
+        }
     }
     // One RTX cannot reach the pool cap: the exact drafter charge must displace KV pages.
     let mut single = with_layout(1, 6);
@@ -896,24 +997,46 @@ fn drafter_is_charged_on_the_head_gpu_and_must_match_the_target_head() {
     assert!(displaced_pages > 0);
     assert_eq!(memory.pool_tokens - single_drafted.memory_layout.as_ref().unwrap().pool_tokens,
         displaced_pages * page_rows, "drafter bytes displace exactly the whole-page KV difference");
-    // A drafter trained against another head refuses before placement.
+    // Direct production validation of the exact head/window contract; the
+    // full tier also checks both CLI planner diagnostics.
+    let mut with_draft = with_layout(2, 6);
+    with_draft.layout.as_mut().unwrap().muse_drafter_snapshot = Some(drafter.path().to_path_buf());
+    let assert_refuses = |other: serde_json::Value, message: &str| {
+        let error = crate::placement::families::muse_spark::drafter_inventory(&cfg, &other, 16, 16, 202_112,
+            u64::from(sms), cuteafd_core::GqaPlaneKvLayout::Fp8).err().unwrap().to_string();
+        assert!(error.contains(message), "{error}");
+        if full {
+            std::fs::write(drafter.path().join("config.json"), other.to_string()).unwrap();
+            let refused = input.plan(&with_draft).unwrap();
+            assert!(refused.hints.iter().any(|h| h.what.contains(message)), "{:?}", refused.hints);
+        }
+    };
     let mut other: serde_json::Value = config.clone();
     other["dflash_config"]["output_multiplier"] = serde_json::json!(0.125);
-    std::fs::write(drafter.path().join("config.json"), other.to_string()).unwrap();
-    let refused = input.plan(&with_draft).unwrap();
-    assert!(refused.hints.iter().any(|h| h.what.contains("softcap/output_multiplier differ")), "{:?}", refused.hints);
+    assert_refuses(other, "softcap/output_multiplier differ");
     for window in [serde_json::json!(1024), serde_json::Value::Null] {
         let mut other = config.clone();
         other["sliding_window"] = window;
-        std::fs::write(drafter.path().join("config.json"), other.to_string()).unwrap();
-        let refused = input.plan(&with_draft).unwrap();
-        assert!(refused.hints.iter().any(|h| h.what.contains("ring holds 2048")), "{:?}", refused.hints);
+        assert_refuses(other, "ring holds 2048");
+    }
+    for report in [&single_plain, &single_drafted] {
+        let placed = report.solver_placement.as_ref().unwrap();
+        assert!(placed.items[0].iter().all(|item| item.group != "Muse native target/drafter head workspace"));
+        assert!(placed.items[0].iter().all(|item| !item.group.starts_with("BLAS device initialization")));
     }
 }
 
 /// An explicitly requested tower with no executable device is a first typed
 /// refusal that names the tower and the requested placement. Auto never lands
 /// here: its domain always closes with the Off option.
+#[test]
+fn muse_media_explicit_refusal_full_matrix() {
+    let dir = tempfile::tempdir().unwrap();
+    testing::write_muse_media_snapshot(dir.path(), &all_layers());
+    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+    explicit_unplaceable_tower_is_refused_by_name(&input);
+}
+
 fn explicit_unplaceable_tower_is_refused_by_name(input: &testing::BudgetedPlanInput) {
     let case = |vision: MediaMode, audio: MediaMode| {
         let mut options = with_layout(1, 6);
