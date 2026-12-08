@@ -64,7 +64,8 @@ impl UnitPlan {
         let logical = rows.div_ceil(PAGE);
         let physical = logical.next_multiple_of(2);
         let mut pool = RefPagePool::parity(physical, PAGE, 0);
-        let pages = pool.alloc_for(0..rows)?;
+        // RefPagePool consumes logical page positions, not token positions.
+        let pages = pool.alloc_for(0..logical)?;
         let owner = |rank| KimiBmsOwners::new(format, rank, vec![0], 1, 0, 64,
             rows.max(64), 1, true)?.context("Kimi BMS private owner");
         let owners = [owner(0)?, owner(1)?];
@@ -297,6 +298,30 @@ fn run(programs: &Programs<'_>, role: &KimiBmsCandidateRole, format: MlaKvLayout
     let banks=[ranks[0].read("pool")?,ranks[1].read("pool")?];
     for (r,from,to,n) in plan.context.publication_spans(banks.each_ref().map(Vec::len),[gathered.len();2])? {
         ensure!(banks[r][from..from+n]==gathered[to..to+n],"Kimi BMS private sealed page differs from publication");
+    }
+    // The final page was read open on BOTH ranks. A partial final page
+    // must be committed whole, including untouched zero tail and headers.
+    // A full final page was sealed later on its owner; sealing modifies
+    // latent content but may never change its RoPE payload or scale pair.
+    let page=format.bms_page(64,PAGE).context("Kimi BMS private page layout")?;
+    let stride=page.stride();
+    let end_page=(plan.rows-1)/PAGE;
+    let id=plan.pages[end_page] as usize;
+    let open=&gathered[end_page*stride..(end_page+1)*stride];
+    let bank=&banks[id%2][(id>>1)*stride..((id>>1)+1)*stride];
+    ensure!(open[PAGE*page.record..].iter().all(|&b|b==0),"Kimi BMS private final page was read with a nonzero header");
+    if plan.rows%PAGE!=0 {
+        ensure!(bank==open && open[(plan.rows%PAGE)*page.record..].iter().all(|&b|b==0),
+            "Kimi BMS private partial final page or zero tail differs");
+    } else {
+        let record=format.int().context("Kimi BMS private int record")?.record_for(512);
+        for row in 0..PAGE {
+            for field in [record.rope_payload,record.rope_pair] {
+                let first=row*page.record+field.offset;
+                ensure!(open[first..first+field.bytes]==bank[first..first+field.bytes],
+                    "Kimi BMS private final staged seal modified RoPE");
+            }
+        }
     }
     Ok(())
 }
