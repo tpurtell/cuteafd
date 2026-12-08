@@ -2126,10 +2126,14 @@ mod owner_tests {
         let _silent = std::net::TcpStream::connect(addr)?;
         thread::sleep(Duration::from_millis(20));
 
+        // Each step below must finish well inside the 5 s peek timeout a
+        // serialized accept would wait out; the bound leaves room for a
+        // loaded host without reaching it.
+        const PROMPT: Duration = Duration::from_secs(4);
         // Client 2 immediately sends a `b"RACT"` control RPC while Client 1 is still silent.
         let started = Instant::now();
         let client = RemoteArenaClusterClient::new(fabric.initiator_driver())
-            .with_timeout(Duration::from_secs(2));
+            .with_timeout(PROMPT);
         let peer0 = SparkControlPeer {
             rank: 0,
             addr,
@@ -2137,7 +2141,7 @@ mod owner_tests {
         };
         client.release_owner(&[peer0], RemoteArenaOwner::Kv, "non-blocking peek test")?;
         assert!(
-            started.elapsed() < Duration::from_secs(1),
+            started.elapsed() < PROMPT,
             "silent TCP client stalled RACT accept by {:?}",
             started.elapsed()
         );
@@ -2148,10 +2152,10 @@ mod owner_tests {
             let mut legacy = std::net::TcpStream::connect(addr)?;
             legacy.write_all(b"{\"kind\":\"probe\"}\n")?;
         }
-        let received = legacy_rx.recv_timeout(Duration::from_secs(1))?;
+        let received = legacy_rx.recv_timeout(PROMPT)?;
         assert_eq!(received, "{\"kind\":\"probe\"}\n");
         assert!(
-            legacy_started.elapsed() < Duration::from_secs(1),
+            legacy_started.elapsed() < PROMPT,
             "silent TCP client stalled legacy accept by {:?}",
             legacy_started.elapsed()
         );
@@ -2161,7 +2165,7 @@ mod owner_tests {
         stop.store(true, Ordering::Release);
         accept_join.join().unwrap();
         assert!(
-            stop_started.elapsed() < Duration::from_secs(1),
+            stop_started.elapsed() < PROMPT,
             "silent TCP client stalled accept-loop shutdown by {:?}",
             stop_started.elapsed()
         );
@@ -2209,12 +2213,13 @@ mod owner_tests {
                 let peek_in_handler = counters_in_handler.peek.load(Ordering::Acquire);
                 let active_in_handler = counters_in_handler.active.load(Ordering::Acquire);
                 let _ = entered_tx.send((peek_in_handler, active_in_handler));
-                let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                // Held until the test released it (or its unwinding dropped the sender).
+                let _ = release_rx.recv();
                 let _ = done_tx.send(());
             },
         );
 
-        let (observed_peek, observed_active) = entered_rx.recv_timeout(Duration::from_secs(1))?;
+        let (observed_peek, observed_active) = entered_rx.recv_timeout(Duration::from_secs(30))?;
         assert_eq!(
             observed_peek, 0,
             "peek permit must be dropped before entering on_legacy handler"
@@ -2226,8 +2231,8 @@ mod owner_tests {
         assert_eq!(counters.peek.load(Ordering::Acquire), 0);
         assert_eq!(counters.active.load(Ordering::Acquire), 1);
         let _ = release_tx.send(());
-        done_rx.recv_timeout(Duration::from_secs(1))?;
-        let deadline = Instant::now() + Duration::from_secs(1);
+        done_rx.recv_timeout(Duration::from_secs(30))?;
+        let deadline = Instant::now() + Duration::from_secs(30);
         while counters.active.load(Ordering::Acquire) != 0 && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(2));
         }
@@ -2313,9 +2318,10 @@ mod owner_tests {
             let tx = entered_tx.clone();
             spawn_classified_connection(s, 0, &counters, Arc::clone(&arenas), move |_| {
                 let _ = tx.send(idx);
-                let _ = rel_rx.recv_timeout(Duration::from_secs(2));
+                // Held until released below (or the test's unwinding drops the sender).
+                let _ = rel_rx.recv();
             });
-            assert_eq!(entered_rx.recv_timeout(Duration::from_secs(1))?, idx);
+            assert_eq!(entered_rx.recv_timeout(Duration::from_secs(30))?, idx);
         }
         assert_eq!(counters.peek.load(Ordering::Acquire), 0);
         assert_eq!(counters.active.load(Ordering::Acquire), 2);
@@ -2338,7 +2344,7 @@ mod owner_tests {
         // 4. Release the 2 active handlers -> `active` returns to 0 and a fresh connection runs.
         let _ = rel1_tx.send(());
         let _ = rel2_tx.send(());
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while counters.active.load(Ordering::Acquire) != 0 && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(2));
         }
@@ -2351,7 +2357,7 @@ mod owner_tests {
         spawn_classified_connection(s4, 0, &counters, arenas, move |_| {
             let _ = ok_tx.send(());
         });
-        ok_rx.recv_timeout(Duration::from_secs(1))?;
+        ok_rx.recv_timeout(Duration::from_secs(30))?;
         drop(c4);
         drop(clients);
         Ok(())

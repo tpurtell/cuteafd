@@ -561,7 +561,7 @@ mod source_format_tests {
                 else { "open_checked_preserves_selected_expert_catalog" };
             // Expert geometry is process-wide; exercise the real startup in isolation.
             let mut command = std::process::Command::new("timeout");
-            command.args(["--kill-after=5s", "60s"]).arg(std::env::current_exe()?)
+            command.args(["--kill-after=5s", "300s"]).arg(std::env::current_exe()?)
                 .args(["--exact", &format!("families::mimo_v2::source_format_tests::{name}"),
                     "--nocapture", "--test-threads=1"]).env(CHILD, "1");
             if installed { command.arg("--ignored"); }

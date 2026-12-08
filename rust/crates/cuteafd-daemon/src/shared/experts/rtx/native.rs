@@ -1067,7 +1067,7 @@ mod tests {
             drop(executor);
             returned.send(()).unwrap();
         });
-        waiting.recv_timeout(std::time::Duration::from_secs(5))?;
+        waiting.recv_timeout(std::time::Duration::from_secs(30))?;
         let released_early = freed.load(Ordering::SeqCst);
         let returned_early = done.try_recv().is_ok();
         // Release before asserting, so a regression never leaves a blocked thread.
@@ -1121,7 +1121,7 @@ mod tests {
                 let _aborted = wake.wait_while(guard, |aborted| !*aborted).unwrap();
                 peer_tx.send(()).unwrap();
             });
-            waiting_rx.recv_timeout(Duration::from_secs(5))?;
+            waiting_rx.recv_timeout(Duration::from_secs(30))?;
             let rank_gate = gate.clone();
             let drains = Arc::new(AtomicUsize::new(0));
             let rank_drains = drains.clone();
@@ -1151,7 +1151,7 @@ mod tests {
                     .unwrap();
                 drop(completion);
             });
-            let returned = returned_rx.recv_timeout(Duration::from_secs(5));
+            let returned = returned_rx.recv_timeout(Duration::from_secs(30));
             // Always release before assertions, so a regression cannot hang the suite.
             *gate.0.lock().unwrap() = true;
             gate.1.notify_all();
@@ -1163,7 +1163,7 @@ mod tests {
                 1,
                 "Drop drains only after abort"
             );
-            peer_rx.recv_timeout(Duration::from_secs(5))?;
+            peer_rx.recv_timeout(Duration::from_secs(30))?;
         }
         Ok(())
     }

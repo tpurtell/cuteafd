@@ -2358,12 +2358,13 @@ mod tests {
         let slow_thread = std::thread::spawn(move || {
             slow_cache.get_or_init_route(slow_key_t1, || {
                 entered_tx.send(()).expect("signal probe entry");
-                release_rx.recv_timeout(Duration::from_secs(5)).expect("release slow probe");
+                // Held until the test releases it (its guard also does when unwinding).
+                release_rx.recv().expect("release slow probe");
                 make_choice("auto", IntakeMode::Gpu, "slow route probed once")
             })
         });
 
-        entered_rx.recv_timeout(Duration::from_secs(5))
+        entered_rx.recv_timeout(Duration::from_secs(30))
             .expect("slow probe thread must enter its probe closure");
 
         // While slow_key is actively inside its probe closure, a cached-key lookup must complete
@@ -2377,7 +2378,7 @@ mod tests {
             });
             let _ = hit_tx.send(choice);
         });
-        let hit = hit_rx.recv_timeout(Duration::from_secs(2))
+        let hit = hit_rx.recv_timeout(Duration::from_secs(30))
             .expect("cached key lookup blocked while another key was probing");
         assert_eq!(hit.mode, IntakeMode::Gpu);
         assert_eq!(hit.reason, "pre-cached route");
@@ -2393,7 +2394,7 @@ mod tests {
             });
             let _ = other_tx.send(choice);
         });
-        let other = other_rx.recv_timeout(Duration::from_secs(2))
+        let other = other_rx.recv_timeout(Duration::from_secs(30))
             .expect("distinct uncached key blocked while another key was probing");
         assert_eq!(other.setting, "gpu");
         assert_eq!(other.reason, "concurrent other key");
@@ -2417,7 +2418,7 @@ mod tests {
 
         release_guard.release();
         let slow = slow_thread.join().expect("slow thread join");
-        let dup = dup_rx.recv_timeout(Duration::from_secs(2))
+        let dup = dup_rx.recv_timeout(Duration::from_secs(30))
             .expect("same-key waiter must complete once in-flight probe finishes");
         dup_thread.join().expect("dup thread join");
         assert_eq!(slow.reason, "slow route probed once");
@@ -2459,12 +2460,13 @@ mod tests {
         let slow_thread = std::thread::spawn(move || {
             slow_cache.resolve_pre_key_or(slow_key, "auto", || -> Result<i32> {
                 entered_tx.send(()).expect("signal route entry");
-                release_rx.recv_timeout(Duration::from_secs(5)).expect("release route");
+                // Held until the test releases it (its guard also does when unwinding).
+                release_rx.recv().expect("release route");
                 anyhow::bail!("transient concurrent route failure")
             })
         });
 
-        entered_rx.recv_timeout(Duration::from_secs(5))
+        entered_rx.recv_timeout(Duration::from_secs(30))
             .expect("slow pre-key thread must enter resolve closure");
 
         // While GPU 0 / peer_a is resolving `route()`, a different peer on the SAME GPU 0
@@ -2476,7 +2478,7 @@ mod tests {
             let _ = other_peer_tx.send(res);
         });
         assert_eq!(
-            other_peer_rx.recv_timeout(Duration::from_secs(2))
+            other_peer_rx.recv_timeout(Duration::from_secs(30))
                 .expect("distinct peer pre-key lookup on same GPU blocked while peer_a resolved route")
                 .expect("GPU 0 peer_b route resolution must succeed"),
             2
@@ -2490,7 +2492,7 @@ mod tests {
             let _ = other_tx.send(res);
         });
         assert_eq!(
-            other_rx.recv_timeout(Duration::from_secs(2))
+            other_rx.recv_timeout(Duration::from_secs(30))
                 .expect("distinct device pre-key lookup blocked while another device resolved route")
                 .expect("GPU 1 route resolution must succeed"),
             1
@@ -2517,7 +2519,7 @@ mod tests {
         release_guard.release();
         let (first_choice, first_inserted) = slow_thread.join().expect("slow thread join")
             .expect_err("first call must fail");
-        let (second_choice, second_inserted) = waiter_rx.recv_timeout(Duration::from_secs(2))
+        let (second_choice, second_inserted) = waiter_rx.recv_timeout(Duration::from_secs(30))
             .expect("waiter must complete once first call finishes")
             .expect_err("waiter must receive frozen failure choice");
         waiter_thread.join().expect("waiter thread join");

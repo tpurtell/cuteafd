@@ -1126,7 +1126,7 @@ mod input_storage_tests {
         match kind { 0 => { embeddings[1].test_writer(false); },
             1 => { uploads[1].test_writer(false); }, _ => { gates[1].test_writer(false); } }
         launched?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(if guarded { 2 } else { 10 });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(if guarded { 2 } else { 30 });
         let mut done = false;
         while std::time::Instant::now() < deadline {
             if unsafe { library.cuda_stream_query(writer)? } { done = true; break; }

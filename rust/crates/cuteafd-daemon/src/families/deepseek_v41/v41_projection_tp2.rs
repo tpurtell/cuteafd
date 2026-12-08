@@ -684,7 +684,7 @@ mod shared_storage_tests {
             unsafe {slots[1].execute(2,rows,inputs[1].buffer).await?;} anyhow::Ok(())
         }));
         SKIP_STORAGE_ACQUIRE.with(|flag|flag.set(false));queued?;
-        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(if guarded {2} else {10});let mut done=false;
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(if guarded {2} else {30});let mut done=false;
         while std::time::Instant::now()<deadline {
             if devices[0].run(||unsafe {lib.cuda_stream_query(storage.ranks[0].stream.raw)})? {done=true;break;}
             std::thread::sleep(std::time::Duration::from_millis(10));

@@ -294,8 +294,10 @@ mod tests {
         let dir = std::path::Path::new("/tmp").join(format!("cuteafd-thermal-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let socket = dir.join("stream.sock");
+        // The publisher leaves by closing (EOF), so the stall bound is only a
+        // hang guard: a short one would end a stream descheduled under load.
         let config = Config { socket: socket.clone(), visible: Some("GPU-bbbb".into()),
-            period: Duration::from_millis(20), stall: Duration::from_millis(300) };
+            period: Duration::from_millis(20), stall: Duration::from_secs(30) };
         let stop = Arc::new(AtomicBool::new(false));
         let sources: Arc<Mutex<Vec<&'static str>>> = Arc::default();
         let driver = {
@@ -314,42 +316,49 @@ mod tests {
                 run(&config, &stop, "test", &mut fallback);
             })
         };
+        let wait = |what: &str, ok: &dyn Fn() -> bool| {
+            let until = Instant::now() + Duration::from_secs(30);
+            while !ok() { assert!(Instant::now() < until, "timed out: {what}"); std::thread::sleep(Duration::from_millis(20)); }
+        };
         // No socket yet: the fallback runs (no GPUs registered, so nothing to push into).
-        std::thread::sleep(Duration::from_millis(100));
+        wait("first fallback", &|| !sources.lock().unwrap().is_empty());
         assert_eq!(sources.lock().unwrap().as_slice(), ["fallback"]);
 
-        // The daemon appears: the loop reconnects and reads the stream.
+        // The daemon appears: the loop reconnects and reads the stream. The
+        // publisher stays connected after its lines until the test lets it go,
+        // so the stream's state is checked while it is still the source.
         let serve = |lines: &'static [(f64, u64)]| {
             let listener = UnixListener::bind(&socket).unwrap();
             let socket = socket.clone();
-            std::thread::spawn(move || {
+            let (leave, held) = std::sync::mpsc::channel::<()>();
+            let publisher = std::thread::spawn(move || {
                 let (mut client, _) = listener.accept().unwrap();
                 for &(power, mask) in lines {
                     client.write_all(line(power, mask, true).as_bytes()).unwrap();
                     std::thread::sleep(Duration::from_millis(50));
                 }
+                // Released by the test (or by its unwinding dropping `leave`).
+                let _ = held.recv();
                 drop(client);
                 drop(listener);
                 let _ = std::fs::remove_file(&socket);
-            })
+            });
+            (publisher, leave)
         };
-        let first = serve(&[(300.0, 0), (310.0, 0x4), (320.0, 0x4), (330.0, 0)]);
-        let wait = |what: &str, ok: &dyn Fn() -> bool| {
-            let until = Instant::now() + Duration::from_secs(10);
-            while !ok() { assert!(Instant::now() < until, "timed out: {what}"); std::thread::sleep(Duration::from_millis(20)); }
-        };
+        let (first, leave) = serve(&[(300.0, 0), (310.0, 0x4), (320.0, 0x4), (330.0, 0)]);
         let window = || thermal::window(0.0, thermal::now_s() + 1.0);
         wait("stream samples", &|| window()["gpus"][0]["source"] == "gpu-powerd");
         assert_eq!(thermal::uuids(), ["GPU-bbbb-2"], "only the visible GPU is registered");
         assert_eq!(window()["source"], "gpu-powerd");
         assert_eq!(window()["governor_budget_w"], 900.0);
+        drop(leave);
         first.join().unwrap();
 
         // The publisher is gone: back to the fallback, which records NVML samples.
         wait("fallback", &|| window()["gpus"][0]["source"] == "nvml");
 
         // And it returns to the stream when the socket comes back.
-        let second = serve(&[(340.0, 0x4), (350.0, 0x4), (360.0, 0x4)]);
+        let (second, leave) = serve(&[(340.0, 0x4), (350.0, 0x4), (360.0, 0x4)]);
         wait("stream again", &|| window()["gpus"][0]["source"] == "gpu-powerd");
         let w = window();
         // Throttle seconds come from the reason bits: four stream samples then three more,
@@ -357,6 +366,7 @@ mod tests {
         // here the spacing is ~50 ms, so the estimate is the summed holds (small, positive).
         assert!(w["gpus"][0]["throttle_s"]["sw_power_cap"].as_f64().unwrap() > 0.0);
         assert_eq!(w["gpus"][0]["tlimit_margin_c"]["min"], 12.0);
+        drop(leave);
         second.join().unwrap();
         stop.store(true, Ordering::Relaxed);
         driver.join().unwrap();

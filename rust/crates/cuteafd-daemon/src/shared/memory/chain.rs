@@ -680,7 +680,7 @@ mod tests {
                 threads.spawn(move || {
                     // The timeout also releases the gate if setup/assertions
                     // fail before announcing cancellation.
-                    let _ = wait_for_drop.recv_timeout(Duration::from_secs(2));
+                    let _ = wait_for_drop.recv_timeout(Duration::from_secs(30));
                     std::thread::sleep(Duration::from_millis(30));
                     release.store(true, Ordering::Release);
                 });
@@ -756,7 +756,9 @@ mod tests {
             let (begin_release, wait_for_check) = std::sync::mpsc::channel();
             let worker_release = release.clone();
             threads.spawn(move || {
-                let _ = wait_for_check.recv_timeout(Duration::from_secs(2));
+                // A safety valve for a failed setup, far beyond the checks
+                // below, so a descheduled test thread cannot release early.
+                let _ = wait_for_check.recv_timeout(Duration::from_secs(30));
                 worker_release.store(true, Ordering::Release);
             });
             let mut work = Box::pin(chain.handle().scope(async {
@@ -829,7 +831,8 @@ mod tests {
         } }));
         SKIP_FORK_FOLD.with(|skip| skip.set(false));
         queued?;
-        let deadline = std::time::Instant::now() + Duration::from_secs(if fold { 2 } else { 10 });
+        // Folded: a negative window (load only lengthens it). Unfolded: a hang guard.
+        let deadline = std::time::Instant::now() + Duration::from_secs(if fold { 2 } else { 30 });
         let mut done = false;
         while std::time::Instant::now() < deadline {
             if unsafe { library.cuda_event_query(joined)? } { done = true; break; }

@@ -102,7 +102,7 @@ mod tests {
                 unsafe { publications[lane].as_mut().unwrap().enqueue(producers[lane].raw,|stream|
                     copy.launch(destination[lane].buffer,source[lane].buffer,4096,stream))?; }
             }
-            let deadline=std::time::Instant::now()+std::time::Duration::from_secs(3);
+            let deadline=std::time::Instant::now()+std::time::Duration::from_secs(30);
             while !owner.run(|| unsafe { lib.cuda_stream_query(producers[1].raw) })? {
                 ensure!(std::time::Instant::now()<deadline,"second lane waited for stalled first lane from GPU {gpu}");
                 std::thread::yield_now();

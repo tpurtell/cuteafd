@@ -1034,6 +1034,9 @@ where
 mod tests {
     use super::*;
     use cuteafd_engine::media::FakeEncoder;
+    /// Wire, connect and poll bounds for exchanges that succeed or fail by
+    /// content: generous so a loaded host never turns them into timeouts.
+    const IO: Duration = Duration::from_secs(30);
     #[test]
     fn exact_declared_kimi_padding_capacity_roundtrips_without_wire_change() {
         use cuteafd_loader::families::kimi_k3::vision::{MAX_IMAGE_PATCHES,MAX_IMAGE_TOKENS,MAX_IMAGE_CANVAS_PIXELS};
@@ -1075,7 +1078,7 @@ mod tests {
         let server = EncoderServer::start_image_backend(
             "127.0.0.1:0".parse().unwrap(),
             h.clone(),
-            Duration::from_secs(2),
+            IO,
             || true,
             move |job| {
                 assert_eq!(job.pixels(16).unwrap(), expected);
@@ -1097,10 +1100,10 @@ mod tests {
             4096,
         );
         let mut client =
-            RemoteEncoder::connect(vec![server.address], h.clone(), Duration::from_secs(2))
+            RemoteEncoder::connect(vec![server.address], h.clone(), IO)
                 .unwrap();
         let ticket = client.submit(job).unwrap();
-        let end = Instant::now() + Duration::from_secs(2);
+        let end = Instant::now() + IO;
         loop {
             if let Some(result) = client.poll(ticket) {
                 result.unwrap();
@@ -1128,7 +1131,7 @@ mod tests {
             let mut socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
             let (peer, _) = listener.accept().unwrap();
             socket.write_all(magic).unwrap();
-            let mut wire = Wire::new(peer, Duration::from_secs(1)).unwrap();
+            let mut wire = Wire::new(peer, IO).unwrap();
             assert!(Handshake::read(&mut wire)
                 .unwrap_err()
                 .to_string()
@@ -1144,7 +1147,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
             let (mut peer, _) = listener.accept().unwrap();
-            let mut wire = Wire::new(socket, Duration::from_secs(2)).unwrap();
+            let mut wire = Wire::new(socket, IO).unwrap();
             h.write(&mut wire).unwrap();
             let mut actual = vec![0; 104];
             peer.read_exact(&mut actual).unwrap();
@@ -1228,8 +1231,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (peer, _) = listener.accept().unwrap();
-        let mut writer = Wire::new(socket, Duration::from_secs(2)).unwrap();
-        let mut reader = Wire::new(peer, Duration::from_secs(2)).unwrap();
+        let mut writer = Wire::new(socket, IO).unwrap();
+        let mut reader = Wire::new(peer, IO).unwrap();
         h.write(&mut writer).unwrap();
         assert!(
             matches!(Handshake::read(&mut reader).unwrap(), Handshake::Image(back) if back == h)
@@ -1281,7 +1284,7 @@ mod tests {
         let server = EncoderServer::start_image_backend(
             "127.0.0.1:0".parse().unwrap(),
             h.clone(),
-            Duration::from_secs(2),
+            IO,
             || true,
             |job| {
                 Ok(EncodeOutput {
@@ -1293,10 +1296,10 @@ mod tests {
         )
         .unwrap();
         let mut client =
-            RemoteEncoder::connect(vec![server.address], h, Duration::from_secs(2)).unwrap();
+            RemoteEncoder::connect(vec![server.address], h, IO).unwrap();
         let expected = FakeEncoder::features(&job).unwrap();
         let ticket = client.submit(job).unwrap();
-        let end = Instant::now() + Duration::from_secs(2);
+        let end = Instant::now() + IO;
         loop {
             if let Some(result) = client.poll(ticket) {
                 assert_eq!(result.unwrap().features, expected);
@@ -1332,7 +1335,7 @@ mod tests {
         EncoderServer::start_backend(
             "127.0.0.1:0".parse().unwrap(),
             handshake().into(),
-            Duration::from_secs(2),
+            IO,
             || true,
             |job| {
                 Ok(EncodeOutput {
@@ -1350,7 +1353,7 @@ mod tests {
             if let Some(result) = client.poll(ticket) {
                 return result;
             }
-            assert!(started.elapsed() < Duration::from_secs(3));
+            assert!(started.elapsed() < IO);
             thread::sleep(Duration::from_millis(1));
         }
     }
@@ -1361,7 +1364,7 @@ mod tests {
         let mut client = RemoteEncoder::connect(
             vec![a.address, b.address],
             handshake(),
-            Duration::from_secs(2),
+            IO,
         )
         .unwrap();
         assert!(client.ready());
@@ -1410,7 +1413,7 @@ mod tests {
         let server = EncoderServer::start_backend(
             "127.0.0.1:0".parse().unwrap(),
             handshake.clone().into(),
-            Duration::from_secs(2),
+            IO,
             || true,
             |job| {
                 Ok(EncodeOutput {
@@ -1422,7 +1425,7 @@ mod tests {
         )
         .unwrap();
         let mut client =
-            RemoteEncoder::connect_audio(vec![server.address], handshake, Duration::from_secs(2))
+            RemoteEncoder::connect_audio(vec![server.address], handshake, IO)
                 .unwrap();
         assert!(client.submit(audio_job()).is_err());
         for samples in [1usize, 1919, 1920, 1921, 30721] {
@@ -1443,7 +1446,7 @@ mod tests {
         let server = EncoderServer::start_backend(
             "127.0.0.1:0".parse().unwrap(),
             audio_handshake().into(),
-            Duration::from_secs(2),
+            IO,
             || true,
             |job| {
                 Ok(EncodeOutput {
@@ -1457,7 +1460,7 @@ mod tests {
         let mut client = RemoteEncoder::connect_audio(
             vec![server.address],
             audio_handshake(),
-            Duration::from_secs(2),
+            IO,
         )
         .unwrap();
         assert!(client.submit(job(1)).is_err());
@@ -1484,14 +1487,14 @@ mod tests {
         );
         drop(client);
         assert!(
-            RemoteEncoder::connect(vec![server.address], handshake(), Duration::from_secs(1))
+            RemoteEncoder::connect(vec![server.address], handshake(), IO)
                 .is_err()
         );
         let image_server = self::server();
         assert!(RemoteEncoder::connect_audio(
             vec![image_server.address],
             audio_handshake(),
-            Duration::from_secs(1)
+            IO
         )
         .is_err());
     }
@@ -1501,7 +1504,7 @@ mod tests {
             let server = EncoderServer::start_backend(
                 "127.0.0.1:0".parse().unwrap(),
                 audio_handshake().into(),
-                Duration::from_secs(1),
+                IO,
                 || true,
                 |_| panic!("must not encode"),
             )
@@ -1516,7 +1519,7 @@ mod tests {
             assert!(RemoteEncoder::connect_audio(
                 vec![server.address],
                 expected,
-                Duration::from_secs(1)
+                IO
             )
             .is_err());
         }
@@ -1532,14 +1535,14 @@ mod tests {
             let server = EncoderServer::start_backend(
                 "127.0.0.1:0".parse().unwrap(),
                 hs.clone(),
-                Duration::from_secs(1),
+                IO,
                 || true,
                 |_| panic!("must not encode invalid frame"),
             )
             .unwrap();
             let mut wire = Wire::new(
                 TcpStream::connect(server.address).unwrap(),
-                Duration::from_secs(1),
+                IO,
             )
             .unwrap();
             Handshake::read(&mut wire).unwrap().compatible(&hs).unwrap();
@@ -1592,7 +1595,7 @@ mod tests {
             socket.write_all(&vec![0; 32768]).unwrap();
         });
         let mut wire =
-            Wire::new(TcpStream::connect(address).unwrap(), Duration::from_secs(2)).unwrap();
+            Wire::new(TcpStream::connect(address).unwrap(), IO).unwrap();
         Handshake::Image(handshake()).write(&mut wire).unwrap();
         assert_eq!(
             exchange(&mut wire, &job(5), &Handshake::Image(handshake()))
@@ -1619,8 +1622,11 @@ mod tests {
         let socket = TcpStream::connect(address).unwrap();
         let mut wire = Wire::new(socket, Duration::from_millis(100)).unwrap();
         let started = Instant::now();
+        // Each byte arrives well inside 100 ms of the last: a per-read
+        // deadline would complete all 20 (in ~400 ms). The error alone proves
+        // the frame deadline holds; the upper bound is only a hang guard.
         assert!(read_array::<20>(&mut wire).is_err());
-        assert!(started.elapsed() < Duration::from_millis(350));
+        assert!(started.elapsed() < IO);
         drop(wire);
         peer.join().unwrap();
     }
@@ -1635,7 +1641,7 @@ mod tests {
                 _ => expected.output_width += 1,
             }
             assert!(
-                RemoteEncoder::connect(vec![server.address], expected, Duration::from_secs(1))
+                RemoteEncoder::connect(vec![server.address], expected, IO)
                     .is_err()
             );
         }
@@ -1647,7 +1653,7 @@ mod tests {
         let mut client = RemoteEncoder::connect(
             vec![a.address, b.address],
             handshake(),
-            Duration::from_millis(500),
+            IO,
         )
         .unwrap();
         let health = client.health_handle();
@@ -1655,7 +1661,7 @@ mod tests {
         drop(b);
         let start = Instant::now();
         while health.load(Ordering::Acquire) {
-            assert!(start.elapsed() < Duration::from_secs(4));
+            assert!(start.elapsed() < IO);
             thread::sleep(Duration::from_millis(10));
         }
         assert!(!client.ready());
@@ -1671,7 +1677,7 @@ mod tests {
         let server = EncoderServer::start_backend(
             "127.0.0.1:0".parse().unwrap(),
             handshake().into(),
-            Duration::from_secs(2),
+            IO,
             move || server_alive.load(Ordering::Acquire),
             |job| {
                 Ok(EncodeOutput {
@@ -1685,14 +1691,14 @@ mod tests {
         let client = RemoteEncoder::connect(
             vec![server.address],
             handshake(),
-            Duration::from_millis(500),
+            IO,
         )
         .unwrap();
         let health = client.health_handle();
         alive.store(false, Ordering::Release);
         let start = Instant::now();
         while health.load(Ordering::Acquire) {
-            assert!(start.elapsed() < Duration::from_secs(4));
+            assert!(start.elapsed() < IO);
             thread::sleep(Duration::from_millis(10));
         }
         assert!(!client.ready());
@@ -1717,7 +1723,7 @@ mod tests {
     fn saturated_owner_queue_is_transient_without_poisoning_health() {
         let server = server();
         let mut client =
-            RemoteEncoder::connect(vec![server.address], handshake(), Duration::from_secs(1))
+            RemoteEncoder::connect(vec![server.address], handshake(), IO)
                 .unwrap();
         // Detach a bounded queue from its worker so saturation is deterministic.
         let (queue, receiver) = mpsc::sync_channel(1);
@@ -1734,7 +1740,7 @@ mod tests {
     fn invalid_geometry_rejected_before_queue_and_rank_failure_visible() {
         let server = server();
         let mut client =
-            RemoteEncoder::connect(vec![server.address], handshake(), Duration::from_secs(1))
+            RemoteEncoder::connect(vec![server.address], handshake(), IO)
                 .unwrap();
         let mut invalid = job(0);
         if let cuteafd_engine::media::EncodeInput::Image { grid, .. } = &mut invalid.input {

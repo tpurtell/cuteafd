@@ -10,6 +10,44 @@ fn launcher_command(binary: impl AsRef<std::ffi::OsStr>, private: &tempfile::Tem
     cuteafd_loader::plan::testing::SimulatedHost::raptor().launcher_command(binary, private.path())
 }
 
+/// Seconds `timeout` lets a planner subprocess run: a hang guard only. Concurrent CPU gates
+/// share the host, so wall time is no measure of a plan's cost; budgets use CPU time
+/// ([`output_with_cpu`]).
+const HANG_GUARD_SECONDS: &str = "300";
+
+/// [`Command::output`], plus the CPU time (user + system) the child used, its own and that of
+/// every descendant it waited for (a `timeout`-wrapped plan included). Unlike wall time, this
+/// does not grow while concurrently running gates keep the process off a CPU.
+fn output_with_cpu(command: &mut Command) -> (std::process::Output, std::time::Duration) {
+    use std::io::Read;
+    use std::os::unix::process::ExitStatusExt;
+    let mut child = command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped()).spawn().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let stderr = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stderr.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let mut stdout = Vec::new();
+    child.stdout.take().unwrap().read_to_end(&mut stdout).unwrap();
+    let stderr = stderr.join().unwrap().unwrap();
+    // Reaped here, not by `Child::wait` (which reports no resource usage); never waited again.
+    let pid = child.id() as libc::pid_t;
+    let mut status = 0;
+    // SAFETY: an all-zero rusage is a valid value; wait4 overwrites it on success.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    loop {
+        // SAFETY: `pid` is this process's own unreaped child; both out-pointers are live locals.
+        if unsafe { libc::wait4(pid, &mut status, 0, &mut usage) } == pid { break; }
+        let error = std::io::Error::last_os_error();
+        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted, "wait4: {error}");
+    }
+    let time = |value: libc::timeval| std::time::Duration::from_secs(value.tv_sec as u64)
+        + std::time::Duration::from_micros(value.tv_usec as u64);
+    let cpu = time(usage.ru_utime) + time(usage.ru_stime);
+    (std::process::Output { status: std::process::ExitStatus::from_raw(status), stdout, stderr }, cpu)
+}
+
 /// Bounded worker count for independent subprocess sweeps within a single test.
 /// Honors explicit `RUST_TEST_THREADS` (e.g. `1` stays serial) and caps at 8 so
 /// nested subprocesses never oversubscribe smaller hosts.
@@ -702,7 +740,7 @@ fn run_installed_glm_exlr8_worker_budget(hf_home: Option<std::ffi::OsString>,
             name, config["MODEL_ID"], Some(config["MODEL_REVISION"]), &hf_home);
         for explicit in [None, Some("104")] {
             let mut command = test_command("timeout");
-            command.args(["30", env!("CARGO_BIN_EXE_cuteafd"), "plan"])
+            command.args([HANG_GUARD_SECONDS, env!("CARGO_BIN_EXE_cuteafd"), "plan"])
                 .arg(&snapshot).args(["--deployment", "--config"]).arg(&example)
                 .args(["--rtx", gpus, "--spark-ranks", &ranks.to_string(),
                     "--vision", config["VISION"], "--audio", "off", "--speculator", config["SPECULATOR"],
@@ -711,12 +749,14 @@ fn run_installed_glm_exlr8_worker_budget(hf_home: Option<std::ffi::OsString>,
             command.arg("--workspace-manifest").arg(&programs);
             if let Some(budget) = explicit { command.args(["--spark-memory-cap", &format!("{budget}GiB")]); }
             let start = std::time::Instant::now();
-            let output = command.output().unwrap();
+            let (output, cpu) = output_with_cpu(&mut command);
             let elapsed = start.elapsed();
-            eprintln!("installed plan: glm53-exlr8-{name} budget={explicit:?} wall_seconds={:.3}", elapsed.as_secs_f64());
+            eprintln!("installed plan: glm53-exlr8-{name} budget={explicit:?} wall_seconds={:.3} cpu_seconds={:.3}",
+                elapsed.as_secs_f64(), cpu.as_secs_f64());
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(output.status.success(), "{name}, budget={explicit:?}: {stderr}");
-            assert!(elapsed < std::time::Duration::from_secs(30), "{name}: plan took {elapsed:?}");
+            let limit = cuteafd_loader::plan::testing::PLAN_CPU_LIMIT;
+            assert!(cpu < limit, "{name}: plan used {cpu:?} of CPU time (limit {limit:?}) in {elapsed:?}");
             let deployment: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
             assert_eq!(deployment["spark_ranks"], ranks);
             let devices = deployment["memory_layout"]["devices"].as_array().unwrap().iter()
@@ -762,7 +802,7 @@ fn installed_flash_exlr8_bounded_spark_plans_preserve_worker_budget_and_capabili
     for (name, gpus, ranks) in [("bounded-1rtx-4spark", "1", 4), ("bounded-2rtx-6spark", "2", 6)] {
         for explicit in [None, Some("104")] {
             let mut command = test_command("timeout");
-            command.args(["30", env!("CARGO_BIN_EXE_cuteafd"), "plan"]).arg(&snapshot)
+            command.args([HANG_GUARD_SECONDS, env!("CARGO_BIN_EXE_cuteafd"), "plan"]).arg(&snapshot)
                 // Keep a Spark suffix for this wire-budget proof; automatic TP2 can onboard every layer.
                 .args(["--deployment", "--rtx", gpus, "--spark-ranks", &ranks.to_string(),
                     "--rtx-expert-layers", "1", "--vision", "off", "--audio", "off", "--speculator", "off", "--exlr8-manifest", "k4",
@@ -811,7 +851,7 @@ fn installed_flash_exlr8_automatic_tp2_plan(ranks: &str) -> serde_json::Value {
     let programs = std::path::PathBuf::from(std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")
         .expect("explicit current exporter manifest required"));
     assert!(snapshot.join("config.json").is_file() && programs.is_file());
-    let output = test_command("timeout").args(["30", env!("CARGO_BIN_EXE_cuteafd"), "plan"])
+    let output = test_command("timeout").args([HANG_GUARD_SECONDS, env!("CARGO_BIN_EXE_cuteafd"), "plan"])
         .arg(&snapshot).args(["--deployment", "--rtx", "2", "--spark-ranks", ranks,
             "--vision", "off", "--audio", "off", "--speculator", "off", "--exlr8-manifest", "k4",
             "--workspace-manifest"]).arg(&programs)
@@ -948,7 +988,7 @@ fn installed_mimo_min_onboarding_matches_smoke(root: &std::path::Path,
     snapshot: &std::path::Path, example: &std::path::Path, programs: &std::path::Path) {
     let manifest = root.join("rust/crates/cuteafd-loader/tests/fixtures/mimo-flash-min-native-manifest.json");
     assert!(manifest.is_file(), "required MiMo native manifest fixture missing: {}", manifest.display());
-    let output = test_command("timeout").args(["30", env!("CARGO_BIN_EXE_cuteafd"), "plan"])
+    let output = test_command("timeout").args([HANG_GUARD_SECONDS, env!("CARGO_BIN_EXE_cuteafd"), "plan"])
         .arg(snapshot).args(["--deployment", "--config"]).arg(example)
         .args(["--rtx", "1", "--spark-ranks", "2", "--pool-tokens", "0", "--native-mtp-layers", "0",
             "--speculator", "dflash2", "--vision", "auto", "--audio", "auto", "--workspace-manifest"])
@@ -1078,7 +1118,7 @@ fn assert_v41_sim5090_head_pools(root: &std::path::Path, snapshot: &std::path::P
     let concurrency = cuteafd_core::serving_capacity::default_concurrency(
         cap.parse::<cuteafd_core::memory_policy::Size>().unwrap().0).to_string();
     for head in ["all", "packed"] {
-        let output = test_command("timeout").args(["30", env!("CARGO_BIN_EXE_cuteafd"), "plan"])
+        let output = test_command("timeout").args([HANG_GUARD_SECONDS, env!("CARGO_BIN_EXE_cuteafd"), "plan"])
             .arg(snapshot).arg("--config").arg(&path).arg("--workspace-manifest").arg(programs)
             .arg("--hf-home").arg(hf_home)
             .args(["--layout", "--json", "--require-ready", "--gpu-memory-cap", cap,
@@ -1120,7 +1160,7 @@ fn installed_mimo_min_onboarding_is_eligible() {
         .collect::<std::collections::BTreeMap<_, _>>();
     let snapshot = require_installed_snapshot("MiMo min", config["MODEL_ID"],
         config.get("MODEL_REVISION").copied(), &hf_home);
-    let output = test_command("timeout").args(["30", env!("CARGO_BIN_EXE_cuteafd"), "plan"])
+    let output = test_command("timeout").args([HANG_GUARD_SECONDS, env!("CARGO_BIN_EXE_cuteafd"), "plan"])
         .arg(snapshot).args(["--deployment", "--config"]).arg(example)
         .args(["--rtx", "1", "--spark-ranks", "2", "--pool-tokens", "0", "--native-mtp-layers", "0",
             "--speculator", "dflash2", "--vision", "auto", "--audio", "auto", "--workspace-manifest"])
@@ -1135,7 +1175,7 @@ fn installed_mimo_min_onboarding_is_eligible() {
 fn installed_launcher_memory_args(root: &std::path::Path, configured_cap: &str,
     family: &str) -> Vec<String> {
     // Use the launcher's resolver and GiB conversion, not the direct CLI's 80 GiB default.
-    let output = test_command("timeout").args(["10", "bash", "-c", r#"
+    let output = test_command("timeout").args([HANG_GUARD_SECONDS, "bash", "-c", r#"
 repo_root="$1"
 source "$repo_root/scripts/lib/release-common.sh"
 profile="$(release_coordinator_profile "$2" "$3")" || exit
@@ -1334,7 +1374,7 @@ if args[1].name == "qwen38-exl3-min.config":
             assert!(output.status.success(), "{name} real launcher: {}", String::from_utf8_lossy(&output.stderr));
         }
         let mut command = test_command("timeout");
-        command.args(["30", env!("CARGO_BIN_EXE_cuteafd"), "plan", config["MODEL_ID"],
+        command.args([HANG_GUARD_SECONDS, env!("CARGO_BIN_EXE_cuteafd"), "plan", config["MODEL_ID"],
             "--deployment", "--config"]).arg(&example)
             .args(["--rtx", config["RTX_GPUS"], "--vision", "off", "--audio", "off",
                 "--speculator", "off", "--hf-home"]).arg(&hf_home)
@@ -1351,12 +1391,13 @@ if args[1].name == "qwen38-exl3-min.config":
             .args(installed_launcher_memory_args(root, config.get("GPU_MEMORY_CAP").copied().unwrap_or(""),
                 installed_checkpoint_family(&snapshot)));
         let start = std::time::Instant::now();
-        let output = command.output().unwrap();
+        let (output, cpu) = output_with_cpu(&mut command);
         let elapsed = start.elapsed();
-        eprintln!("installed plan: {name} wall_seconds={:.3}", elapsed.as_secs_f64());
+        eprintln!("installed plan: {name} wall_seconds={:.3} cpu_seconds={:.3}", elapsed.as_secs_f64(), cpu.as_secs_f64());
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{name}: {stderr}");
-        assert!(elapsed < std::time::Duration::from_secs(30), "{name}: plan took {elapsed:?}");
+        let limit = cuteafd_loader::plan::testing::PLAN_CPU_LIMIT;
+        assert!(cpu < limit, "{name}: plan used {cpu:?} of CPU time (limit {limit:?}) in {elapsed:?}");
         let deployment = release_accepts_prefill(&output.stdout);
         assert_unique_deployment_devices(&deployment, name);
         if let Some(items) = deployment["report"]["host_ledger"]["items"].as_array() {
@@ -1944,18 +1985,17 @@ fn installed_kimi_pmul_deployment_preserves_post_role_refusal() {
 fn installed_kimi_tp1_automatic_plan_finishes_within_ten_seconds() {
     let required = |key| std::env::var_os(key).unwrap_or_else(|| panic!("{key} required"));
     let start = std::time::Instant::now();
-    let output = test_command("timeout")
-        .args(["30", env!("CARGO_BIN_EXE_cuteafd"), "plan"])
+    let (output, cpu) = output_with_cpu(test_command("timeout")
+        .args([HANG_GUARD_SECONDS, env!("CARGO_BIN_EXE_cuteafd"), "plan"])
         .arg(required("CUTEAFD_KIMI_SNAPSHOT"))
         .args(["--deployment", "--rtx", "1", "--spark-ranks", "6", "--spark-memory-cap", "110GiB",
             "--speculator", "dflash2", "--drafter-snapshot"])
         .arg(required("CUTEAFD_KIMI_DRAFTER"))
         .args(["--vision", "off", "--audio", "off", "--workspace-manifest"])
-        .arg(required("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS"))
-        .output().unwrap();
+        .arg(required("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")));
     let elapsed = start.elapsed();
     assert!(output.status.success(), "{elapsed:?}: {}", String::from_utf8_lossy(&output.stderr));
-    assert!(elapsed <= std::time::Duration::from_secs(10), "TP1 plan took {elapsed:?}");
+    assert!(cpu <= std::time::Duration::from_secs(10), "TP1 plan used {cpu:?} of CPU time in {elapsed:?}");
     let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(plan["rtx_gpus"], 1);
     assert_eq!(plan["spark_ranks"], 6);

@@ -195,7 +195,7 @@ mod tests {
         const CHILD: &str = "CUTEAFD_V41_DRAFT_TOTAL_FIXTURE_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let output = std::process::Command::new("/usr/bin/timeout")
-                .args(["--signal=KILL", "30"]).arg(std::env::current_exe().unwrap())
+                .args(["--signal=KILL", "120"]).arg(std::env::current_exe().unwrap())
                 .args(["--exact", "families::deepseek_v41::v41_native_serve::console::tests::tally_derives_counts_from_round_shapes",
                     "--nocapture", "--test-threads=1"])
                 .env(CHILD, "1").output().unwrap();

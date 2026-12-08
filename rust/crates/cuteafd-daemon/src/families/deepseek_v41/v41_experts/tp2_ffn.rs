@@ -886,9 +886,14 @@ mod tests {
         let mut context = Context::from_waker(Waker::noop());
         assert!(matches!(blocked.as_mut().poll(&mut context), Poll::Pending));
         std::thread::scope(|scope| -> Result<()> {
-            scope.spawn(|| {
-                std::thread::sleep(std::time::Duration::from_millis(500));
-                release.store(true, Ordering::Release);
+            // The stalled lane is released only after the other lane finished
+            // (or at a 60 s hang guard, or when this scope unwinds): a lane
+            // that waited on it cannot finish first, whatever the host load.
+            let (lanes_done, release_after) = std::sync::mpsc::channel::<()>();
+            let releaser = &release;
+            scope.spawn(move || {
+                let _ = release_after.recv_timeout(std::time::Duration::from_secs(60));
+                releaser.store(true, Ordering::Release);
             });
             for rank in 0..2 {
                 devices[rank].run(|| unsafe {
@@ -900,13 +905,12 @@ mod tests {
                     )
                 })?;
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
             for rank in 0..2 {
-                assert!(
-                    devices[rank]
-                        .run(|| unsafe { lib.cuda_stream_query(right.storage.streams[rank].raw) })?,
-                    "unrelated peer copy stalled on GPU {rank}"
-                );
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while !devices[rank].run(|| unsafe { lib.cuda_stream_query(right.storage.streams[rank].raw) })? {
+                    assert!(std::time::Instant::now() < deadline, "unrelated peer copy stalled on GPU {rank}");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
             }
             let started = std::time::Instant::now();
             let mut other = Box::pin(unsafe { right.execute(0, 16, b[0], b[1], b[2], b[3]) });
@@ -922,6 +926,7 @@ mod tests {
             };
             eprintln!("independent lane completed {:?}", started.elapsed());
             let independent = !release.load(Ordering::Acquire);
+            let _ = lanes_done.send(());
             drop(blocked); // Cancellation must drain before releasing input owners.
             assert!(release.load(Ordering::Acquire));
             result?;
@@ -954,12 +959,16 @@ mod tests {
             Poll::Pending
         ));
         std::thread::scope(|scope| -> Result<()> {
-            scope.spawn(|| {
-                std::thread::sleep(std::time::Duration::from_millis(500));
-                release.store(true, Ordering::Release);
+            // As above: released only after the other lane's shared work finished.
+            let (lanes_done, release_after) = std::sync::mpsc::channel::<()>();
+            let releaser = &release;
+            scope.spawn(move || {
+                let _ = release_after.recv_timeout(std::time::Duration::from_secs(60));
+                releaser.store(true, Ordering::Release);
             });
             let result = runtime.block_on(unsafe { right.execute_shared(39, 1, b[0]) });
             let independent = !release.load(Ordering::Acquire);
+            let _ = lanes_done.send(());
             drop(blocked_shared);
             result?;
             assert!(independent, "decoder shared work joined the other lane");
@@ -1030,7 +1039,7 @@ mod shared_storage_tests {
         let queued=runtime.block_on(chains[1].handle().scope(async {
             let b=inputs[1].buffers();unsafe {slots[1].execute(0,16,b[0],b[1],b[2],b[3]).await?;}anyhow::Ok(())
         }));SKIP_FFN_ACQUIRE.with(|s|s.set(false));queued?;
-        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(if guarded {2}else {10});let mut done=false;
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(if guarded {2}else {30});let mut done=false;
         while std::time::Instant::now()<deadline {
             let execution = storage.execution.try_lock().unwrap();
             let stream = execution.routed.rank_stream(0);

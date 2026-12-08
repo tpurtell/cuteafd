@@ -483,7 +483,7 @@ mod tests {
             waves[layer].ready = Some(prepared);
             unsafe { waves[layer].enqueue_commit(&actual[layer], &[rows as u32])?; }
         }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         // SAFETY: the live producer must complete independently of gated stores.
         while !unsafe { lib.cuda_stream_query(storage.stream.raw)? } {
             ensure!(std::time::Instant::now() < deadline, "window producer waited for an unrelated layer's store");
@@ -594,7 +594,7 @@ mod tests {
         produce(&mut slots[1], 1, false, &state)?;
         // B is queued: unordered (negative control) it completes while A is
         // held; ordered it stays pending behind A on the shared stream.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(if ordered { 2 } else { 10 });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(if ordered { 2 } else { 30 });
         let mut b_done = false;
         while std::time::Instant::now() < deadline {
             if unsafe { lib.cuda_stream_query(slots[1].stream().raw)? } { b_done = true; break; }

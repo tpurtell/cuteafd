@@ -38,10 +38,12 @@ fn stalled_sparknest_join_times_out_with_rank_and_ring_bytes() -> Result<()> {
     let (release, released) = std::sync::mpsc::channel::<()>();
     let server_socket = socket.clone();
     let server = std::thread::spawn(move || -> Result<()> {
-        let conn = crate::shared::memory::push_testing::accept_within(&listener, &server_socket, Duration::from_secs(2))?;
-        conn.set_timeout(Some(Duration::from_secs(2)))?;
+        let conn = crate::shared::memory::push_testing::accept_within(&listener, &server_socket, Duration::from_secs(30))?;
+        conn.set_timeout(Some(Duration::from_secs(30)))?;
         assert!(matches!(conn.next_request()?.context("Join request")?.0, Request::Join { rank: 6, .. }));
-        let _ = released.recv_timeout(Duration::from_secs(2));
+        // Never answers: held until the client returned (or a 60 s hang guard),
+        // so only the client's own 50 ms bound can end the join.
+        let _ = released.recv_timeout(Duration::from_secs(60));
         Ok(())
     });
     let client = PushClient::at(socket, Duration::from_millis(50))?;
@@ -57,7 +59,8 @@ fn stalled_sparknest_join_times_out_with_rank_and_ring_bytes() -> Result<()> {
     let typed = error.downcast_ref::<RankJoinError>().context("typed join boundary")?;
     assert_eq!((typed.rank, typed.bytes), (6, 128 << 20));
     assert_eq!(typed.source.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::TimedOut);
-    assert!(started.elapsed() < Duration::from_secs(2));
+    // TimedOut: the injected 50 ms bound fired. The upper bound is a hang guard below the server's hold.
+    assert!(started.elapsed() < Duration::from_secs(30));
     Ok(())
 }
 
@@ -226,8 +229,8 @@ fn control_pair() -> Result<(TcpStream, TcpStream)> {
     let client = TcpStream::connect(listener.local_addr()?)?;
     let (worker, _) = listener.accept()?;
     for stream in [&client, &worker] {
-        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     }
     Ok((client, worker))
 }
@@ -997,7 +1000,8 @@ fn fake_source_accept_is_bounded() -> Result<()> {
     let started = std::time::Instant::now();
     let error = crate::shared::memory::push_testing::accept_within(&listener, &socket, Duration::from_secs(1)).err().context("an idle source must fail")?;
     assert!(error.to_string().contains("no rank connected"), "{error}");
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(started.elapsed() >= Duration::from_secs(1), "failed before its bound");
+    assert!(started.elapsed() < Duration::from_secs(30), "hang guard");
     Ok(())
 }
 

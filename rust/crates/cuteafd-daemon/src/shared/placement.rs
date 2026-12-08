@@ -484,7 +484,8 @@ mod tests {
             .collect::<std::io::Result<Vec<_>>>()?;
         let peers = listeners.iter().map(|listener| listener.local_addr())
             .collect::<std::io::Result<Vec<_>>>()?;
-        let timeout = Duration::from_secs(5);
+        // A hang guard: the fixtures release their workers by event.
+        let timeout = Duration::from_secs(60);
         let pending = cuteafd_transport::worker_selection::start_model_admission(
             &peers, &plan.selection, timeout)?;
         Ok((PendingSparkAdmission { plan, pending: AdmissionWait::Mount(pending), timeout }, listeners))
@@ -498,7 +499,10 @@ mod tests {
             .collect::<std::io::Result<Vec<_>>>()?;
         let peers = listeners.iter().map(|listener| listener.local_addr())
             .collect::<std::io::Result<Vec<_>>>()?;
-        let timeout = Duration::from_secs(8);
+        // The admission bound the drop must not wait out: far beyond the
+        // generous bounds below, so finishing at all proves the cancel.
+        let timeout = Duration::from_secs(120);
+        let prompt = Duration::from_secs(30);
         let pending = cuteafd_transport::worker_selection::start_model_admission(&peers, &plan.selection, timeout)?
             .with_ready_attempt(Duration::from_millis(300));
         let driver = PushAdmissionDriver { cancel: pending.cancellation_handle(),
@@ -510,7 +514,7 @@ mod tests {
                 scope.spawn(move || -> Result<()> {
                     listener.set_nonblocking(true)?;
                     let mut held = Vec::new();
-                    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                    let deadline = std::time::Instant::now() + prompt;
                     while held.len() < 2 {
                         match listener.accept() {
                             Ok((stream, _)) => {
@@ -527,16 +531,16 @@ mod tests {
                     }
                     ready_tx.send(())?;
                     for mut stream in held {
-                        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+                        stream.set_read_timeout(Some(prompt))?;
                         assert_eq!(stream.read(&mut [0u8; 1])?, 0);
                     }
                     Ok(())
                 })
             }).collect();
-            for _ in 0..2 { ready_rx.recv_timeout(Duration::from_secs(3))?; }
+            for _ in 0..2 { ready_rx.recv_timeout(prompt)?; }
             let start = std::time::Instant::now();
             drop(driver);
-            assert!(start.elapsed() < Duration::from_secs(1), "driver drop took {:?}", start.elapsed());
+            assert!(start.elapsed() < prompt, "driver drop took {:?}", start.elapsed());
             for worker in workers { worker.join().unwrap()?; }
             Ok(())
         })
@@ -550,7 +554,10 @@ mod tests {
             .collect::<std::io::Result<Vec<_>>>()?;
         let peers = listeners.iter().map(|listener| listener.local_addr())
             .collect::<std::io::Result<Vec<_>>>()?;
-        let timeout = Duration::from_secs(8);
+        // The silent sibling would hold the admission for this whole bound:
+        // far beyond `prompt`, so meeting `prompt` proves the cancel.
+        let timeout = Duration::from_secs(120);
+        let prompt = Duration::from_secs(30);
         let pending = cuteafd_transport::worker_selection::start_model_admission(&peers, &plan.selection, timeout)?;
         let (mut first, _) = listeners[0].accept()?;
         cuteafd_transport::worker_selection::receive_worker_selection(&first, 0, timeout)?;
@@ -562,12 +569,12 @@ mod tests {
             let start = std::time::Instant::now();
             cuteafd_transport::worker_selection::reject_worker_selection(
                 &mut first, &anyhow::anyhow!("test rank 0 refusal"))?;
-            let error = rx.recv_timeout(Duration::from_secs(1))?.expect_err("a rejected admission succeeded");
+            let error = rx.recv_timeout(prompt)?.expect_err("a rejected admission succeeded");
             assert!(error.is::<cuteafd_transport::worker_selection::WorkerSelectionRejected>(), "{error:#}");
             assert!(format!("{error:#}").contains("test rank 0 refusal"));
-            silent.set_read_timeout(Some(Duration::from_millis(200)))?;
+            silent.set_read_timeout(Some(prompt))?;
             assert_eq!(silent.read(&mut [0u8; 1])?, 0);
-            assert!(start.elapsed() < Duration::from_secs(1));
+            assert!(start.elapsed() < prompt);
             waiter.join().unwrap();
             Ok(())
         })
@@ -587,8 +594,8 @@ mod tests {
             workers.push(std::thread::spawn(move || -> Result<()> {
                 let (mut stream, _) = listener.accept()?;
                 let selection = cuteafd_transport::worker_selection::receive_worker_selection(
-                    &stream, rank, Duration::from_secs(5))?;
-                hold.recv_timeout(Duration::from_secs(5))?;
+                    &stream, rank, Duration::from_secs(30))?;
+                hold.recv_timeout(Duration::from_secs(30))?;
                 cuteafd_transport::worker_selection::acknowledge_model_admission(
                     &mut stream, rank, &selection, Some(&idle_report(rank as u32)))
             }));
@@ -601,11 +608,11 @@ mod tests {
             });
             done_tx.send(result).unwrap();
         });
-        loaded_rx.recv_timeout(Duration::from_secs(5))?;
+        loaded_rx.recv_timeout(Duration::from_secs(30))?;
         assert!(matches!(done_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
         assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 0);
         for release in releases { release.send(())?; }
-        let owners = done_rx.recv_timeout(Duration::from_secs(5))??;
+        let owners = done_rx.recv_timeout(Duration::from_secs(30))??;
         for worker in workers { worker.join().unwrap()?; }
         coordinator.join().unwrap();
         assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -626,8 +633,8 @@ mod tests {
                 std::thread::spawn(move || -> Result<()> {
                     let (mut stream, _) = listener.accept()?;
                     let selection = cuteafd_transport::worker_selection::receive_worker_selection(
-                        &stream, rank, Duration::from_secs(5))?;
-                    hold.recv_timeout(Duration::from_secs(5))?;
+                        &stream, rank, Duration::from_secs(30))?;
+                    hold.recv_timeout(Duration::from_secs(30))?;
                     if reject {
                         if rank == 0 {
                             cuteafd_transport::worker_selection::reject_worker_selection(
@@ -636,7 +643,7 @@ mod tests {
                             // One rank's rejection cancels the sibling's pending
                             // reply now. Expect EOF, not a successful competing
                             // rejection write on a socket already shut down.
-                            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+                            stream.set_read_timeout(Some(Duration::from_secs(30)))?;
                             assert_eq!(std::io::Read::read(&mut stream, &mut [0u8; 1])?, 0);
                             Ok(())
                         }
@@ -674,7 +681,7 @@ mod tests {
         for (rank, listener) in listeners.into_iter().enumerate() {
             let (mut stream, _) = listener.accept()?;
             cuteafd_transport::worker_selection::receive_worker_selection(
-                &stream, rank, Duration::from_secs(5))?;
+                &stream, rank, Duration::from_secs(30))?;
             let mut byte = [0];
             assert_eq!(std::io::Read::read(&mut stream, &mut byte)?, 0);
         }
@@ -710,7 +717,9 @@ mod tests {
         let worker = std::thread::spawn(move || {
             let _streams = listeners.into_iter().map(|listener| listener.accept().unwrap())
                 .collect::<Vec<_>>();
-            let _ = hold.recv_timeout(Duration::from_secs(5));
+            // Held open until the 1 s admission bound has fired (released by
+            // event); a worker that let go first would turn it into an EOF.
+            let _ = hold.recv_timeout(Duration::from_secs(60));
         });
         let timeout = Duration::from_secs(1);
         let pending = cuteafd_transport::worker_selection::start_model_admission(

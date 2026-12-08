@@ -1390,6 +1390,8 @@ mod tests {
 
     #[test]
     fn release_barrier_and_drop_time_out_on_hung_rank_and_cascade_408_drain() -> Result<()> {
+        // Generous: under concurrently running gates a thread can be descheduled for seconds.
+        const HANG: Duration = Duration::from_secs(30);
         let (_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
         let library = fixture.load()?;
         let device = Device {
@@ -1434,8 +1436,10 @@ mod tests {
             let started = Instant::now();
             copy.release_barrier(Stream::Store)?;
             let elapsed = started.elapsed();
+            // A hang guard: the stuck rank never completes. That the injected
+            // 15 ms bound (not the 5 s default) fired is checked by message.
             assert!(
-                elapsed < Duration::from_secs(2),
+                elapsed < HANG,
                 "release_barrier must not hang on stuck rank (elapsed={elapsed:?})"
             );
             assert!(copy.is_terminal());
@@ -1449,7 +1453,7 @@ mod tests {
                     .lock()
                     .unwrap()
                     .iter()
-                    .any(|msg| msg.contains("release_barrier timed out")),
+                    .any(|msg| msg.contains("release_barrier timed out after 15 ms")),
                 "failure sink must record release_barrier timeout: {:?}",
                 failures.lock().unwrap()
             );
@@ -1498,9 +1502,9 @@ mod tests {
             )?;
             let started = Instant::now();
             let err = copy.release_barrier(Stream::Store).unwrap_err();
-            assert!(started.elapsed() < Duration::from_secs(2));
+            assert!(started.elapsed() < HANG);
             assert!(
-                err.to_string().contains("release_barrier timed out"),
+                err.to_string().contains("release_barrier timed out after 15 ms"),
                 "unexpected error: {err:#}"
             );
             assert!(copy.is_terminal());
@@ -1547,9 +1551,11 @@ mod tests {
             )?;
             let started = Instant::now();
             drop(copy);
-            assert!(started.elapsed() < Duration::from_secs(2));
+            assert!(started.elapsed() < HANG);
             assert!(weak.upgrade().is_none());
             assert!(!failures.lock().unwrap().is_empty());
+            assert!(failures.lock().unwrap().iter().any(|msg| msg.contains("release_barrier timed out after 15 ms")),
+                "the drop's barrier used the injected bound: {:?}", failures.lock().unwrap());
         }
         Ok(())
     }

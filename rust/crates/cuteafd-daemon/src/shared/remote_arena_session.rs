@@ -777,7 +777,7 @@ mod tests {
                     column_map: col_map.clone(),
                 },
                 || unreachable!("SparkNestPush must never open local fill tables"),
-                Duration::from_secs(5),
+                Duration::from_secs(30),
             )
             .unwrap();
             assert!(fabric
@@ -865,7 +865,7 @@ mod tests {
                         make_fp8_table(&path_clone, "rdma_l1", total_rows, 0x85),
                     ])
                 },
-                Duration::from_secs(5),
+                Duration::from_secs(30),
             )
             .unwrap();
             // Fill MRs were registered, then deregistered, then replaced with ENGRAM_SERVING MRs!
@@ -1032,7 +1032,7 @@ mod tests {
                 assert!(s1.host.has_committed_engram());
                 anyhow::bail!("simulated open_fill_tables I/O failure")
             },
-            Duration::from_secs(5),
+            Duration::from_secs(30),
         )
         .err()
         .expect("open_fill_tables failure must fail attach_with_driver");
@@ -1068,7 +1068,7 @@ mod tests {
                     make_fp8_table(&path_clone, "retry_l1", total_rows, 0x77),
                 ])
             },
-            Duration::from_secs(5),
+            Duration::from_secs(30),
         )
         .expect("retry after ENGRAM_FILL rollback must succeed");
         assert!(s0.host.has_committed_engram());
@@ -1127,14 +1127,16 @@ mod tests {
                 &peers,
                 CompletedEngramAdmission::CoordinatorRdmaWrite { plan },
                 || -> Result<[EngramTable; 2]> { panic!("simulated panic after ENGRAM_FILL commit") },
-                Duration::from_secs(5),
+                // The control RPC bound, and the rollback's: generous so that only a release
+                // that waits it out (not a loaded host) reaches it.
+                Duration::from_secs(30),
             );
         }));
         let elapsed = started.elapsed();
         assert!(panicked.is_err(), "expected simulated panic to propagate");
         assert!(
-            elapsed < Duration::from_secs(5),
-            "panic-unwind ENGRAM_FILL rollback must stay strictly bounded (< 5 s), took {elapsed:?}"
+            elapsed < Duration::from_secs(30),
+            "panic-unwind ENGRAM_FILL rollback must stay strictly bounded (< 30 s), took {elapsed:?}"
         );
         // Local staging/fill MRs were dropped first during unwind, then `Drop` ran bounded
         // `RemoteArenaRelease(Engram)` so zero Spark `ENGRAM_FILL` arenas/MRs/QPs leak.

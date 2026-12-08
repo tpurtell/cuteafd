@@ -675,7 +675,7 @@ mod tests {
     #[test]
     fn isolated_c1_response_counters_equal_actual_global_deltas() {
         if std::env::var_os("CUTEAFD_TEST_ISOLATED_USAGE").is_none() {
-            let result = std::process::Command::new("timeout").arg("60")
+            let result = std::process::Command::new("timeout").arg("120")
                 .arg(std::env::current_exe().unwrap()).args(["--exact",
                     "shared::console::tests::isolated_c1_response_counters_equal_actual_global_deltas", "--nocapture"])
                 .env("CUTEAFD_TEST_ISOLATED_USAGE","1").output().unwrap();

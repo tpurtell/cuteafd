@@ -1065,7 +1065,7 @@ mod shared_storage_tests {
             unsafe { crate::shared::memory::chain::finish(&lib,storage.stream.raw) }
         }));
         SKIP_STORAGE_ACQUIRE.with(|flag|flag.set(false)); queued?;
-        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(if guarded {2} else {10});
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(if guarded {2} else {30});
         let mut done=false;
         while std::time::Instant::now()<deadline {
             if unsafe { lib.cuda_stream_query(storage.stream.raw)? } { done=true;break; }

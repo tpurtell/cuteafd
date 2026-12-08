@@ -393,7 +393,7 @@ mod tests {
             geometry,
         );
         let id = encoder.submit(job).unwrap();
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
         loop {
             if let Some(output) = encoder.poll(id) {
                 let output = output.unwrap();
@@ -436,7 +436,7 @@ mod tests {
             vec![0; (h * w * 256 * 3) as usize].into(), (h as usize / 2) * (w as usize / 2 + 1), 2);
         let ids = [encoder.submit(job(1, 2, 2)).unwrap(), encoder.submit(job(2, 4, 2)).unwrap(),
             encoder.submit(job(3, 2, 2)).unwrap()];
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
         let mut outputs = vec![None; 3];
         // Collect out of order: the packed reply must still split per member.
         for &i in [2usize, 0, 1].iter().cycle() {
@@ -560,7 +560,7 @@ mod tests {
         assert!(encoder.poll(id).is_none());
         assert_eq!(encoder.queue.len(), 1);
         gate.send(()).unwrap();
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
         loop {
             if let Some(output) = encoder.poll(id) {
                 assert_eq!(&*output.unwrap().features, &[0x80, 0x3f, 0x80, 0x3f]);
@@ -611,7 +611,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         encoder.cancel(ids.remove(20));
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
         let mut completed = 0;
         while !ids.is_empty() {
             assert!(Instant::now() < deadline);

@@ -1168,7 +1168,7 @@ mod tests {
         for seed in 0..32 {
             let order = PipelineOrder::new(5, 4);
             let log = RefCell::new(Vec::new());
-            tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::time::timeout(Duration::from_secs(30), async {
                 tokio::join!(
                     lane(&order, 0, 2, seed, &log),
                     lane(&order, 1, 2, seed + 1, &log)
@@ -1184,7 +1184,7 @@ mod tests {
     async fn three_lanes_preserve_dependency_order() {
         let order = PipelineOrder::new(8, 3);
         let log = RefCell::new(Vec::new());
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             tokio::join!(
                 lane(&order, 0, 3, 7, &log),
                 lane(&order, 1, 3, 11, &log),
@@ -1213,7 +1213,7 @@ mod tests {
             _ = tokio::task::yield_now() => {}
         }
         first.publish(1);
-        tokio::time::timeout(Duration::from_secs(1), waiting)
+        tokio::time::timeout(Duration::from_secs(30), waiting)
             .await
             .expect("stage publication was lost");
         second.wait_predecessor(1).await;
@@ -1252,7 +1252,7 @@ mod tests {
     async fn error_mid_chunk_drops_two_peer_lanes() {
         let order = PipelineOrder::new(3, 1);
         let entered = Cell::new(0);
-        let result = tokio::time::timeout(Duration::from_secs(1), async {
+        let result = tokio::time::timeout(Duration::from_secs(30), async {
             tokio::try_join!(
                 biased;
                 async {
@@ -1290,7 +1290,7 @@ mod tests {
         for dependency in 0..3 {
             let order = PipelineOrder::new(2, 1);
             let entered = Cell::new(false);
-            let result = tokio::time::timeout(Duration::from_secs(1), async {
+            let result = tokio::time::timeout(Duration::from_secs(30), async {
                 tokio::try_join!(
                     biased;
                     async {
