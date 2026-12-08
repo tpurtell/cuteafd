@@ -89,7 +89,7 @@ impl StepTables {
     }
 }
 
-pub const MAX_DECODE_ROWS: usize = 64;
+pub const MAX_DECODE_ROWS: usize = 128;
 
 /// Ergo `D=128` attention kernels (full and SWA) run with zero auxiliary scratch.
 pub const ATTENTION_SCRATCH_BYTES: usize = 0;
@@ -215,5 +215,18 @@ mod tests {
                 "TP{ranks} shared_up must accommodate layer-0 dense FFN width"
             );
         }
+    }
+
+    #[test]
+    fn decode_rows_admit_up_to_128_and_refuse_above() {
+        assert_eq!(MAX_DECODE_ROWS, 128);
+        for decode_rows in [1usize, 64, 65, 128] {
+            let tables = StepTables::new(2752, decode_rows, 1 << 20, 3).unwrap();
+            assert_eq!(tables.decode_rows, decode_rows);
+            let (stored, trimmed) = head_planes_for_rows(decode_rows, 262_144, 262_144).unwrap();
+            assert_eq!((stored, trimmed), (decode_rows * 262_144 * 4, 0));
+        }
+        assert!(StepTables::new(2752, 129, 1 << 20, 3).is_err());
+        assert!(head_planes_for_rows(129, 262_144, 262_144).is_err());
     }
 }

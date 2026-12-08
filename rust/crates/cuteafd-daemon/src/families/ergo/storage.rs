@@ -363,26 +363,38 @@ mod tests {
         use cuteafd_loader::families::ergo::lane::MAX_DECODE_ROWS;
         let slots=16;
         let context=1<<20;
-        let layout=StepTables::new(2752,MAX_DECODE_ROWS,context,3)?;
-        assert_eq!(layout.stride,16384);
-        let decode=layout.planes(layout.decode_bank());
-        let size=|name|decode.iter().find(|(n,_,_)|*n==name).unwrap().2;
-        assert_eq!(size("page_table"),4<<20);
-        assert_eq!(layout.planes(0).iter().find(|(n,_,_)|*n=="page_table").unwrap().2,64<<10);
-        assert_eq!(size("positions"),MAX_DECODE_ROWS*8);
-        assert_eq!(size("seq_first"),MAX_DECODE_ROWS*4);
-        let pages=(0..layout.stride as u32).collect::<Vec<_>>();
-        let sequences=(0..slots).map(|slot|Sequence{slot,start:context as usize-4,rows:4,pages:&pages}).collect::<Vec<_>>();
-        let meta=Metadata::build(&layout,&sequences,576,slots,layout.stride,context as usize,false)?;
-        assert_eq!(meta.rows(),MAX_DECODE_ROWS);
-        assert_eq!(meta.page_table.len()*4,size("page_table"));
-        assert_eq!(meta.positions.len()*8,size("positions"));
-        assert_eq!(meta.seq_first.len()*4,size("seq_first"));
+        let pages=(0..16384u32).collect::<Vec<_>>();
+        // Verify both default 64-row (4 MiB) and wide 128-row (8 MiB) decode metadata banks.
+        for (decode_rows, per_seq_rows, expected_table_bytes) in [
+            (64usize, 4usize, 4usize << 20),
+            (MAX_DECODE_ROWS, 8usize, 8usize << 20),
+        ] {
+            let layout=StepTables::new(2752,decode_rows,context,3)?;
+            assert_eq!(layout.stride,16384);
+            let decode=layout.planes(layout.decode_bank());
+            let size=|name|decode.iter().find(|(n,_,_)|*n==name).unwrap().2;
+            assert_eq!(size("page_table"),expected_table_bytes);
+            assert_eq!(layout.planes(0).iter().find(|(n,_,_)|*n=="page_table").unwrap().2,64<<10);
+            assert_eq!(size("positions"),decode_rows*8);
+            assert_eq!(size("seq_first"),decode_rows*4);
+            let sequences=(0..slots)
+                .map(|slot|Sequence{slot,start:context as usize-per_seq_rows,rows:per_seq_rows,pages:&pages})
+                .collect::<Vec<_>>();
+            let meta=Metadata::build(&layout,&sequences,576,slots,layout.stride,context as usize,false)?;
+            assert_eq!(meta.rows(),decode_rows);
+            assert_eq!(meta.page_table.len()*4,size("page_table"));
+            assert_eq!(meta.positions.len()*8,size("positions"));
+            assert_eq!(meta.seq_first.len()*4,size("seq_first"));
+        }
+        // Single sequence past per-sequence SWA rollback tail (64) still fails closed even at decode_rows=128.
+        let wide=StepTables::new(2752,MAX_DECODE_ROWS,context,3)?;
+        assert!(Metadata::build(&wide,&[Sequence{slot:0,start:0,rows:65,pages:&pages}],576,slots,wide.stride,context as usize,false).is_err());
         assert!(StepTables::new(2752,MAX_DECODE_ROWS+1,context,3).is_err());
         // Reduced resolved scheduler capacity reduces every decode plane.
         let smaller=StepTables::new(2752,32,context,3)?;
         assert_eq!(smaller.planes(smaller.decode_bank()).iter().find(|(n,_,_)|*n=="page_table").unwrap().2,2<<20);
-        assert!(Metadata::build(&smaller,&sequences,576,slots,layout.stride,context as usize,false).is_err());
+        let sixty_four=(0..slots).map(|slot|Sequence{slot,start:context as usize-4,rows:4,pages:&pages}).collect::<Vec<_>>();
+        assert!(Metadata::build(&smaller,&sixty_four,576,slots,smaller.stride,context as usize,false).is_err());
         Ok(())
     }
 

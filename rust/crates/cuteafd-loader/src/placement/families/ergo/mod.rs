@@ -115,9 +115,9 @@ pub fn default_decode_graphs(_gpus: usize, _sparks: usize) -> bool {
     true
 }
 
-/// Ergo decode-graph reserve policy resolved via `GraphFamily::Ergo` and the
-/// shared `CUTEAFD_GPU_GRAPH_RESERVE*` overrides (provisional pre-census
-/// envelope until GPU `W1` traces exist).
+/// Ergo decode-graph reserve policy at `DECODE_ROWS <= 64`, resolved via
+/// `GraphFamily::Ergo` and the shared `CUTEAFD_GPU_GRAPH_RESERVE*` overrides
+/// (provisional pre-census envelope until GPU `W1` traces exist).
 pub fn graph_policy(
     gpus: usize,
     rank: usize,
@@ -125,6 +125,22 @@ pub fn graph_policy(
 ) -> Result<crate::placement::graph_reserve::Resolved> {
     Ok(crate::serving_capacity::ergo_graphs::reserve_policy(
         gpus, rank, enabled,
+    )?)
+}
+
+/// [`graph_policy`] scaled proportionally for `decode_rows > 64` while keeping
+/// `<= 64` exact and honoring explicit `GPU_GRAPH_RESERVE*` overrides.
+pub fn graph_policy_for_rows(
+    gpus: usize,
+    rank: usize,
+    enabled: bool,
+    decode_rows: usize,
+) -> Result<crate::placement::graph_reserve::Resolved> {
+    Ok(crate::serving_capacity::ergo_graphs::reserve_policy_for_rows(
+        gpus,
+        rank,
+        enabled,
+        decode_rows,
     )?)
 }
 

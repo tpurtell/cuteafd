@@ -300,8 +300,29 @@ def test_official_core_exports(monkeypatch):
             ("out", dtype, f"[rows,{n}]")]
         assert entry["scalars"] == [{"name": "rows", "type": "int32"}]
         assert entry["scratch_bytes_at_capacity"] == {}
-        assert entry["capacity_rows"] == (64 if n == config["vocab_size"] else 4096)
+        assert entry["capacity_rows"] == (128 if n == config["vocab_size"] else 4096)
         assert (Path(package).parent / f"{name}.o").is_file()
+
+
+def test_core_and_fp8_head_m128_worklist(monkeypatch):
+    monkeypatch.syspath_prepend(str(AOT))
+    from export_b12x_ergo_aot import append_core_projections, append_fp8_core_projections
+
+    bf16_work = []
+    append_core_projections(bf16_work, lambda k, n, output, static=False: (k, n, output, static), 4096)
+    bf16_by_suffix = {suffix: (params, fn()) for _, suffix, _, params, fn in bf16_work}
+    assert bf16_by_suffix["k8192_n262144_f32_static"] == ({"max_rows": 128}, (8192, 262144, "f32", True))
+    for suffix, (params, _) in bf16_by_suffix.items():
+        if suffix != "k8192_n262144_f32_static":
+            assert params == {"max_rows": 4096}
+
+    fp8_work = []
+    append_fp8_core_projections(fp8_work, lambda n, k, rows, output, static=False: (n, k, rows, output, static))
+    fp8_by_suffix = {suffix: (params, fn()) for _, suffix, _, params, fn in fp8_work}
+    assert len(fp8_by_suffix) == 20
+    # Existing m64 static head stays untouched; m128 static head is added alongside it.
+    assert fp8_by_suffix["n262144_k8192_m64_f32_static"] == ({"max_rows": 64}, (262144, 8192, 64, "f32", True))
+    assert fp8_by_suffix["n262144_k8192_m128_f32_static"] == ({"max_rows": 128}, (262144, 8192, 128, "f32", True))
 
 
 def test_ergo_compact_core_registry_is_exact_and_deduplicated(monkeypatch):
@@ -374,7 +395,7 @@ def test_ergo_static_fp8_actual_aot_declarations(monkeypatch):
     entries = {p["name"]: p for p in json.loads(Path(path).read_bytes())["programs"]}
     fixture = AOT.parents[2] / "rust/crates/cuteafd-loader/src/plan/fixtures/ergo-sm120-static-fp8.json"
     declarations = json.loads(fixture.read_bytes())
-    assert len(declarations) == len(entries) == 19
+    assert len(declarations) == len(entries) == 20
     assert {p["name"]: p for p in declarations} == {
         name: {key: entry[key] for key in ("name", "capacity_rows", "pointers", "scalars",
                                         "scratch_bytes_at_capacity", "geometry")}

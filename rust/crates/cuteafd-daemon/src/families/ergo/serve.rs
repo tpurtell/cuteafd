@@ -149,8 +149,12 @@ impl ServeArgs {
             "private Ergo lane needs distinct Spark peers"
         );
         if self.decode_graphs() {
+            let decode_rows = self
+                .decode_rows
+                .as_option()
+                .unwrap_or(cuteafd_loader::plan::decode_rows::DEFAULT_DECODE_ROWS) as usize;
             for rank in 0..devices.len() {
-                let policy = fit::graph_policy(devices.len(), rank, true)?;
+                let policy = fit::graph_policy_for_rows(devices.len(), rank, true, decode_rows)?;
                 ensure!(
                     policy.bytes > 0,
                     "Ergo decode graphs require a positive graph reserve per rank"
@@ -517,8 +521,14 @@ pub(super) fn with_runtime<T>(
         "Ergo private native head requires exact stored vocabulary width"
     );
     let manifest = input.programs_manifest(req.manifest)?;
-    let projections =
-        weight_layout::projections_with_manifest(&cfg, &core, gpus, unit, Some(&manifest))?;
+    let projections = weight_layout::projections_with_manifest_for_decode_rows(
+        &cfg,
+        &core,
+        gpus,
+        unit,
+        decode as usize,
+        Some(&manifest),
+    )?;
     let local_package = if req.rtx_expert_layers == OnboardSetting::Layers(0) {
         fit::LocalPackage::Missing("explicitly disabled routed RTX experts".into())
     } else {
@@ -735,7 +745,7 @@ pub(super) fn with_runtime<T>(
     };
     let step = fit::step_tables(unit, shape.decode_rows, context as u64, waves)?;
     let policies = (0..gpus)
-        .map(|rank| fit::graph_policy(gpus, rank, graphs))
+        .map(|rank| fit::graph_policy_for_rows(gpus, rank, graphs, shape.decode_rows))
         .collect::<Result<Vec<_>>>()?;
     on_admitted(
         &library,

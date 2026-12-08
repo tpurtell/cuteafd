@@ -380,10 +380,15 @@ pub fn resolve_envelope(text: Option<&str>, extra_text: Option<&str>, cap_text: 
 
 /// The envelope fallback under the process's reserve keys.
 pub fn current_envelope(family: GraphFamily, ranks: usize, rank: usize) -> Result<Resolved, Error> {
+    current_envelope_bytes(rank, envelope_bytes(family, ranks, rank))
+}
+
+/// An explicit envelope fallback under the process's `GPU_GRAPH_RESERVE*` keys.
+pub fn current_envelope_bytes(rank: usize, bytes: u64) -> Result<Resolved, Error> {
     let text = read("GPU_GRAPH_RESERVE")?;
     let extra = read("GPU_GRAPH_RESERVE_EXTRA")?;
     let cap = read("GPU_GRAPH_RESERVE_EXTRA_CAP")?;
-    resolve_envelope(text.as_deref(), extra.as_deref(), cap.as_deref(), rank, envelope_bytes(family, ranks, rank))
+    resolve_envelope(text.as_deref(), extra.as_deref(), cap.as_deref(), rank, bytes)
 }
 
 /// The graphs-off policy: nothing charged, no device cache.

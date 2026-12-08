@@ -54,9 +54,16 @@ fn capacity(rows: usize) -> Result<usize> {
     Ok(if rows <= 64 { 64 } else { 4096 })
 }
 
-fn validate(spec: &ProgramSpec, k: usize, n: usize, output: ProjectionOutput, schedule: ProjectionSchedule) -> Result<()> {
+/// Static-schedule decode capacity stage: `<= 64` stays on `m64_static`,
+/// `65..=128` selects `m128_static` (Ergo wide decode vocabulary head).
+pub fn static_decode_capacity(rows: usize) -> Result<usize> {
+    require((1..=128).contains(&rows), "static decode native FP8 projection capacity must be 1..128")?;
+    Ok(if rows <= 64 { 64 } else { 128 })
+}
+
+fn validate_with_capacity(spec: &ProgramSpec, k: usize, n: usize, capacity: usize,
+    output: ProjectionOutput, schedule: ProjectionSchedule) -> Result<()> {
     let g = &spec.geometry;
-    let capacity = capacity(spec.capacity_rows as usize)?;
     let static_route = schedule == ProjectionSchedule::Static;
     let route = if static_route {
         g["reduction"] == "canonical_fp8_static_w8a16"
@@ -89,9 +96,19 @@ pub fn validate_spec(spec: &ProgramSpec, k: usize, n: usize, rows: usize,
 
 pub fn validate_spec_scheduled(spec: &ProgramSpec, k: usize, n: usize, rows: usize,
     output: ProjectionOutput, schedule: ProjectionSchedule) -> Result<()> {
-    validate(spec, k, n, output, schedule)?;
-    require(spec.capacity_rows as usize == capacity(rows)?,
-        "native FP8 projection does not match the requested row-capacity stage")
+    let expected = capacity(rows)?;
+    require(spec.capacity_rows as usize == expected,
+        "native FP8 projection does not match the requested row-capacity stage")?;
+    validate_with_capacity(spec, k, n, expected, output, schedule)
+}
+
+/// Validate a static-schedule decode projection (`m64_static` for `<= 64`, `m128_static` for `65..=128`).
+pub fn validate_static_decode_spec(spec: &ProgramSpec, k: usize, n: usize, rows: usize,
+    output: ProjectionOutput) -> Result<()> {
+    let expected = static_decode_capacity(rows)?;
+    require(spec.capacity_rows as usize == expected,
+        "static decode native FP8 projection does not match the requested row-capacity stage")?;
+    validate_with_capacity(spec, k, n, expected, output, ProjectionSchedule::Static)
 }
 
 impl<'a> Fp8Projections<'a> {
@@ -139,6 +156,25 @@ impl<'a> Fp8Projections<'a> {
             }
         }
         Ok(registry)
+    }
+
+    /// Resolve static-schedule decode FP8 projections (`m64_static` for `<= 64`,
+    /// `m128_static` for `65..=128`), keeping `m64` untouched for narrow decode.
+    pub fn load_static_decode(programs: &'a Programs<'a>, shapes: &[(usize, usize)], max_rows: usize,
+        output: ProjectionOutput) -> Result<Self> {
+        let capacity = static_decode_capacity(max_rows)?;
+        for &(k, n) in shapes {
+            let name = name_scheduled(k, n, capacity, output, ProjectionSchedule::Static);
+            validate_static_decode_spec(programs.spec(&name)?, k, n, max_rows, output)?;
+        }
+        let mut loaded = BTreeMap::new();
+        for &(k, n) in shapes {
+            if loaded.contains_key(&(k, n)) { continue; }
+            let name = name_scheduled(k, n, capacity, output, ProjectionSchedule::Static);
+            let program = programs.program(&name, &POINTERS)?;
+            loaded.insert((k, n), program);
+        }
+        Ok(Self { programs: loaded, live: BTreeMap::new(), output, schedule: ProjectionSchedule::Static })
     }
 
     /// Validate and load every admitted shape's zero-waste `*_live` twin on the caller's
@@ -337,6 +373,36 @@ mod tests {
             }
             let mut bad=m.clone();bad["programs"][0]["scratch_bytes_at_capacity"]=serde_json::json!({});
             assert!(validate_package_geometry(&bad,4096,8192,1,output).is_err());
+        }
+    }
+
+    #[test]
+    fn static_decode_spec_selects_m64_and_m128_and_rejects_above_128() {
+        for stage in [64usize, 128] {
+            let spec = ProgramSpec {
+                name: name_scheduled(8192, 262144, stage, ProjectionOutput::F32, ProjectionSchedule::Static),
+                pointers: POINTERS.map(str::to_owned).to_vec(),
+                scalar_kinds: b"i".to_vec(),
+                scratch: [("scratch".into(), 256)].into_iter().collect(),
+                capacity_rows: stage as u32,
+                geometry: serde_json::json!({
+                    "input_features": 8192,
+                    "output_features": 262144,
+                    "output_dtype": "torch.float32",
+                    "max_rows": stage,
+                    "scale_block": 128,
+                    "storage": "row_major_e4m3",
+                    "exact_row_cap": stage,
+                    "decode_route_thresholds": [],
+                    "reduction": "canonical_fp8_static_w8a16",
+                }),
+            };
+            let (low, high, wrong) = if stage == 64 { (1, 64, 65) } else { (65, 128, 64) };
+            assert!(validate_static_decode_spec(&spec, 8192, 262144, low, ProjectionOutput::F32).is_ok());
+            assert!(validate_static_decode_spec(&spec, 8192, 262144, high, ProjectionOutput::F32).is_ok());
+            assert!(validate_static_decode_spec(&spec, 8192, 262144, wrong, ProjectionOutput::F32).is_err());
+            assert!(validate_static_decode_spec(&spec, 8192, 262144, 0, ProjectionOutput::F32).is_err());
+            assert!(validate_static_decode_spec(&spec, 8192, 262144, 129, ProjectionOutput::F32).is_err());
         }
     }
 }

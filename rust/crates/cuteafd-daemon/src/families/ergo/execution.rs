@@ -1792,9 +1792,10 @@ impl<'a> Execution<'a> for Mounted<'_, 'a> {
     }
     fn accept(&mut self, verified: &[Verified<'_, Placement, NoDraft, ()>]) -> Result<()> {
         // No data copy at acceptance: appended speculative rows occupy the
-        // reserved 64-row ring tail and remain invisible past logical len.
+        // reserved per-sequence 64-row SWA ring tail and remain invisible past logical len.
+        let step = cuteafd_loader::families::ergo::cache::SWA_RING_STEP as usize;
         ensure!(
-            verified.iter().all(|v| v.rows.len() <= 64),
+            verified.iter().all(|v| v.rows.len() <= step),
             "Ergo accept exceeds reserved rollback tail"
         );
         Ok(())
@@ -1981,6 +1982,13 @@ mod tests {
         // One 20-row slot pads to 32 at most: the 64-row bucket is skipped, not failed.
         assert!(prewarm_scratch(64, &buckets, 20, 1, 64).is_none());
         assert_eq!(prewarm_scratch(64, &buckets, 64, 1, 64).unwrap(), vec![(64, 0..1)]);
+        // Wide decode buckets (96, 128) span two 64-row SWA rollback slots when slots >= 2,
+        // and skip cleanly when only 1 slot is admitted (max 64 rows per sequence).
+        let wide_buckets = [1, 4, 8, 16, 32, 64, 96, 128];
+        assert!(prewarm_scratch(96, &wide_buckets, 64, 1, 64).is_none());
+        assert!(prewarm_scratch(128, &wide_buckets, 64, 1, 64).is_none());
+        assert_eq!(prewarm_scratch(96, &wide_buckets, 64, 2, 64).unwrap(), vec![(64, 0..1), (32, 1..2)]);
+        assert_eq!(prewarm_scratch(128, &wide_buckets, 64, 2, 64).unwrap(), vec![(64, 0..1), (64, 1..2)]);
         // Rank-local prewarm honours GRAPH_PREWARM through the shared startup scope.
         let source = include_str!("execution.rs").split("\n#[cfg(test)]\nmod tests").next().unwrap();
         let prewarm = source.split("    pub(crate) fn prewarm_graphs(").nth(1).unwrap()

@@ -61,6 +61,47 @@ impl NativePrograms {
         Ok(Self { programs: programs.into_iter().collect(), fp8_scratch_bytes,
             resolution: if manifest.is_some() { NativeResolution::Exact } else { NativeResolution::Assumed } })
     }
+
+    /// Resolve static-schedule decode projections (`<= 64` keeps `m64_static`,
+    /// `65..=128` selects `m128_static` for FP8 and requires `capacity_rows >= rows` for BF16).
+    pub fn resolve_static_decode(requests: &[NativeProgram<'_>], rows: usize,
+        manifest: Option<&ProgramsManifest>) -> Result<Self, Refusal> {
+        let schedule = ProjectionSchedule::Static;
+        let mut programs = BTreeSet::new();
+        let mut fp8_scratch_bytes = 0;
+        for request in requests {
+            let [n, k] = request.layout.shape;
+            let fp8 = request.layout.fp8;
+            if rows == 0 || rows > 128 || k == 0 || n == 0
+                || k % if fp8 { 128 } else { 8 } != 0
+                || n % if fp8 { 128 } else { 8 } != 0 {
+                return Err(Refusal::InvalidFact(format!(
+                    "native static decode projection {}: invalid shape [{n}, {k}] or row ceiling {rows}",
+                    request.layout.stem)));
+            }
+            let name = if fp8 {
+                let stage = cuteafd_ffi::native_attention::static_decode_capacity(rows)
+                    .map_err(|error| Refusal::InvalidFact(error.to_string()))?;
+                cuteafd_ffi::native_attention::name_scheduled(k, n, stage, request.output, schedule)
+            } else { schedule.name(request.output, k, n) };
+            if let Some(manifest) = manifest {
+                let refusal = |detail| Refusal::MissingExport { export: name.clone(),
+                    geometry: format!("native [{n}, {k}], {:?}", request.output), context: rows as u64, detail };
+                let entry = manifest.get(&name).ok_or_else(|| refusal("absent from PROGRAMS.json".into()))?;
+                if fp8 {
+                    cuteafd_ffi::native_attention::validate_static_decode_spec(&entry.spec, k, n, rows, request.output)
+                        .map_err(|error| refusal(error.to_string()))?;
+                    fp8_scratch_bytes = fp8_scratch_bytes.max(entry.spec.scratch["scratch"]);
+                } else {
+                    cuteafd_ffi::draft_projection::validate_scheduled_spec(&entry.spec, k, n, rows, request.output, schedule)
+                        .map_err(|error| refusal(error.to_string()))?;
+                }
+            } else if fp8 { fp8_scratch_bytes = fp8_scratch_bytes.max(256); }
+            programs.insert(name);
+        }
+        Ok(Self { programs: programs.into_iter().collect(), fp8_scratch_bytes,
+            resolution: if manifest.is_some() { NativeResolution::Exact } else { NativeResolution::Assumed } })
+    }
 }
 
 #[cfg(test)]
@@ -224,5 +265,40 @@ mod tests {
             let mut bad = valid.clone(); bad.as_object_mut().unwrap().remove(field);
             assert!(ProgramsManifest::from_manifest(&json!({"programs":[bad]})).is_err(),"{field}");
         }
+    }
+
+    #[test]
+    fn resolve_static_decode_selects_m64_and_m128_and_refuses_missing_or_oversized() {
+        let head = NativeLayout { stem: "output".into(), shape: [262_144, 8192], fp8: true,
+            rank: 0, ranks: 1, split: CoreSplit::Whole };
+        let req = [NativeProgram { layout: &head, output: ProjectionOutput::F32 }];
+        let fp8_entry = |stage: usize| json!({
+            "name": format!("native_attention_n262144_k8192_m{stage}_f32_static"),
+            "capacity_rows": stage,
+            "pointers": [{"name":"x"},{"name":"weight"},{"name":"scales"},{"name":"out"},{"name":"scratch"}],
+            "scalars": [{"type":"int32"}],
+            "scratch_bytes_at_capacity": {"scratch": 256},
+            "geometry": {
+                "input_features": 8192, "output_features": 262_144,
+                "output_dtype": "torch.float32", "max_rows": stage,
+                "scale_block": 128, "storage": "row_major_e4m3",
+                "exact_row_cap": stage, "decode_route_thresholds": [],
+                "reduction": "canonical_fp8_static_w8a16",
+            }
+        });
+        let m64_only = ProgramsManifest::from_manifest(&json!({"programs":[fp8_entry(64)]})).unwrap();
+        let both = ProgramsManifest::from_manifest(&json!({"programs":[fp8_entry(64), fp8_entry(128)]})).unwrap();
+        assert_eq!(NativePrograms::resolve_static_decode(&req, 64, Some(&m64_only)).unwrap().programs,
+            ["native_attention_n262144_k8192_m64_f32_static"]);
+        assert!(NativePrograms::resolve_static_decode(&req, 65, Some(&m64_only)).is_err());
+        assert!(NativePrograms::resolve_static_decode(&req, 128, Some(&m64_only)).is_err());
+        assert_eq!(NativePrograms::resolve_static_decode(&req, 64, Some(&both)).unwrap().programs,
+            ["native_attention_n262144_k8192_m64_f32_static"]);
+        assert_eq!(NativePrograms::resolve_static_decode(&req, 65, Some(&both)).unwrap().programs,
+            ["native_attention_n262144_k8192_m128_f32_static"]);
+        assert_eq!(NativePrograms::resolve_static_decode(&req, 128, Some(&both)).unwrap().programs,
+            ["native_attention_n262144_k8192_m128_f32_static"]);
+        assert!(NativePrograms::resolve_static_decode(&req, 0, Some(&both)).is_err());
+        assert!(NativePrograms::resolve_static_decode(&req, 129, Some(&both)).is_err());
     }
 }

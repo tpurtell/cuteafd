@@ -290,4 +290,19 @@ mod tests {
         assert!(matches!(err, PlanError::UnsupportedDecodeRows { value: 256, capacity: 128, .. }), "{err}");
         assert!(err.to_string().contains("inkling2_mini_*_m256"), "{err}");
     }
+
+    #[test]
+    fn ergo_supports_128_on_one_or_two_gpus_and_refuses_above_128() {
+        let ergo = &crate::plan::families::ergo::ERGO;
+        for gpus in [1, 2] {
+            assert_eq!(resolve(ergo, req(None, 16, 1, gpus, None)).unwrap(), 64);
+            assert_eq!(resolve(ergo, req(Some(64), 16, 1, gpus, None)).unwrap(), 64);
+            assert_eq!(resolve(ergo, req(Some(128), 16, 1, gpus, None)).unwrap(), 128);
+            for over in [129u32, 256] {
+                let err = resolve(ergo, req(Some(over), 32, 1, gpus, None)).unwrap_err();
+                assert!(matches!(err, PlanError::UnsupportedDecodeRows { value, capacity: 128, .. } if value == over), "{err}");
+                assert!(err.to_string().contains("ergo_*_m256"), "{err}");
+            }
+        }
+    }
 }

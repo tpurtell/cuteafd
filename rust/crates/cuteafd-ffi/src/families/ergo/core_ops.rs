@@ -8,6 +8,7 @@ use crate::{
 
 pub const VOCAB: usize = 262144;
 pub const DENSE_INTERMEDIATE: usize = 32768;
+pub const HEAD_MAX_ROWS: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ffn {
@@ -45,6 +46,7 @@ pub struct CoreOps<'a> {
     shared_add: Bf16Add<'a>,
     ranks: usize,
     max_rows: usize,
+    head_rows: usize,
 }
 
 impl<'a> CoreOps<'a> {
@@ -70,17 +72,20 @@ impl<'a> CoreOps<'a> {
             }
         }
         // wo and shared_down share [8192,8192/ranks] and the same output contract.
-        Self::load_selected(programs, ranks, rank, max_rows, &bf16, &f32, rank + 1 == ranks)
+        Self::load_selected(programs, ranks, rank, max_rows, max_rows.min(64), &bf16, &f32, rank + 1 == ranks)
     }
 
     /// Bind only the BF16 shapes selected by the admitted rank's inventory.
     /// Compact projections are supplied by the caller's native FP8 or trellis registry.
+    #[allow(clippy::too_many_arguments)]
     pub fn load_selected(
-        programs: &'a Programs<'a>, ranks: usize, rank: usize, max_rows: usize,
+        programs: &'a Programs<'a>, ranks: usize, rank: usize, max_rows: usize, head_rows: usize,
         bf16: &[(usize, usize)], f32: &[(usize, usize)], head_bf16: bool,
     ) -> Result<Self> {
         ensure!(matches!(ranks, 1 | 2) && rank < ranks
-            && (1..=MAX_ROWS).contains(&max_rows) && (!head_bf16 || rank + 1 == ranks)
+            && (1..=MAX_ROWS).contains(&max_rows)
+            && (1..=HEAD_MAX_ROWS).contains(&head_rows) && head_rows <= max_rows
+            && (!head_bf16 || rank + 1 == ranks)
             && f32.contains(&(HIDDEN, EXPERTS)), "invalid admitted Ergo core inventory");
         let library = programs.library();
         let head = head_bf16
@@ -88,7 +93,7 @@ impl<'a> CoreOps<'a> {
                 DraftProjections::load_scheduled(
                     programs,
                     &[(HIDDEN, VOCAB)],
-                    max_rows.min(64),
+                    head_rows,
                     ProjectionOutput::F32,
                     ProjectionSchedule::Static,
                 )
@@ -133,6 +138,7 @@ impl<'a> CoreOps<'a> {
             shared_add: library.bf16_add()?,
             ranks,
             max_rows,
+            head_rows,
         })
     }
 
@@ -431,7 +437,11 @@ impl<'a> CoreOps<'a> {
         stream: *mut c_void,
     ) -> Result<()> {
         self.check_rows(rows)?;
-        ensure!(rows <= 64, "head unit exceeds 64 selected logits rows");
+        ensure!(
+            rows <= self.head_rows,
+            "head unit exceeds {} selected logits rows",
+            self.head_rows
+        );
         let head = self
             .head
             .as_ref()

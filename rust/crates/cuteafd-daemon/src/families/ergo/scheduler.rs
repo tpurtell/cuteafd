@@ -238,7 +238,7 @@ impl<'a, E: Execution<'a>> PrefillHooks for Hooks<'a, '_, '_, '_, E> {
     fn end_unit(&mut self, unit: &Unit) -> Result<()> {
         self.execution.end_unit(unit)?;
         // Score the requested suffix (not all context rows) while this unit's
-        // hidden span is still live. The native head has at most 64 rows.
+        // hidden span is still live. The native head handles at most `decode_rows` rows.
         let first = (self.tokens.len() - self.logit_rows).max(unit.rows.start);
         let end = unit.rows.end;
         if first >= end {

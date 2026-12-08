@@ -8,6 +8,7 @@ import _pinned_sparkinfer
 
 FORMATS = ("bf16", "nvfp4", "fp8")
 FAMILIES = ("ergo_attention", "ergo_exl3", "ergo_mxfp4", "ergo_tp")
+HEAD_MAX_ROWS = 128
 
 
 def core_projections(ranks):
@@ -23,18 +24,19 @@ def core_projections(ranks):
 
 def append_core_projections(work, factory, max_rows):
     for k, n, output in sorted(core_projections(1) | core_projections(2)):
-        rows = 64 if n == 262144 else max_rows
+        rows = HEAD_MAX_ROWS if n == 262144 else max_rows
         suffix = f"k{k}_n{n}" + ("_f32" if output == "f32" else "") + "_static"
         work.append(("draft_bf16", suffix, "bf16_projection", {"max_rows": rows},
                      partial(factory, k, n, output, static=True)))
 
 
 def fp8_core_projections():
-    # Router remains BF16 in every view. The whole vocabulary head has a
-    # stricter selected-row ceiling (64), independent of prefill geometry.
+    # Router remains BF16 in every view. The whole vocabulary head keeps its
+    # m64 static export for DECODE_ROWS<=64 and adds m128 for DECODE_ROWS<=128,
+    # independent of prefill geometry.
     for k, n, output in sorted(core_projections(1) | core_projections(2)):
         if n != 256:
-            for rows in ((64,) if n == 262144 else (64, 4096)):
+            for rows in ((64, HEAD_MAX_ROWS) if n == 262144 else (64, 4096)):
                 yield k, n, output, rows
 
 

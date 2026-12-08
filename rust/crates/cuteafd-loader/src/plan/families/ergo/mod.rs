@@ -366,13 +366,13 @@ impl Family for Ergo {
         crate::plan::decode_rows::DecodeRowSupport::fixed(
             crate::families::ergo::lane::MAX_DECODE_ROWS as u32,
             7,
-            "Ergo decode runtime caps verify rows at 64",
+            "Ergo decode programs cover up to 128 rows (missing ergo_*_m256 export)",
         )
     }
 
     fn spark_decode(&self) -> Option<crate::plan::spark_executions::SparkDecode> {
         Some(crate::plan::spark_executions::SparkDecode {
-            rows: crate::families::ergo::lane::MAX_DECODE_ROWS as u32,
+            rows: crate::plan::decode_rows::DEFAULT_DECODE_ROWS,
         })
     }
 

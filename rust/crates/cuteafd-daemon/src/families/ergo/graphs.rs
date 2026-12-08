@@ -37,7 +37,7 @@ pub(super) fn spans() -> bool {
     decode_graph::sites::spans(SITES, "ergo.segment", false)
 }
 
-pub(crate) const TARGET_BASE_BUCKETS: [usize; 6] = [1, 4, 8, 16, 32, 64];
+pub(crate) const TARGET_BASE_BUCKETS: [usize; 8] = [1, 4, 8, 16, 32, 64, 96, 128];
 
 /// Compute Ergo target decode/verify row buckets up to `head_rows`, merging any
 /// native projection crossovers below `head_rows` so padding never straddles a kernel boundary.
@@ -543,6 +543,17 @@ mod tests {
             validate_target_buckets(32, &[8, 16, 32, 48], false)?,
             vec![1, 4, 8, 16, 32]
         );
+        let wide_mxfp4 = validate_target_buckets(128, &[], false)?;
+        assert_eq!(wide_mxfp4, vec![1, 4, 8, 16, 32, 64, 96, 128]);
+        assert_eq!(bucket_rows(65, &wide_mxfp4), 96);
+        assert_eq!(bucket_rows(96, &wide_mxfp4), 96);
+        assert_eq!(bucket_rows(97, &wide_mxfp4), 128);
+        assert_eq!(bucket_rows(128, &wide_mxfp4), 128);
+        let wide_exl3 = validate_target_buckets(128, &[], true)?;
+        assert_eq!(wide_exl3, vec![1, 4, 8, 16, 32, 64, 80, 96, 128]);
+        assert_eq!(bucket_rows(65, &wide_exl3), 80);
+        assert_eq!(bucket_rows(81, &wide_exl3), 96);
+        assert_eq!(bucket_rows(97, &wide_exl3), 128);
         assert!(capture_cycle(Cycle::Decode) && capture_cycle(Cycle::Verify));
         assert!(
             !capture_cycle(Cycle::Other)

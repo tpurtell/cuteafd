@@ -67,7 +67,9 @@ impl Default for ErgoKvFormats {
 }
 
 pub const PAGE_ROWS: u64 = 64;
-pub const SWA_RING_STEP: u64 = super::lane::MAX_DECODE_ROWS as u64;
+/// Per-sequence SWA rollback tail (`512 + 64 = 576` ring rows in `ergo_attention.py`).
+/// Intentionally decoupled from multi-sequence batch `lane::MAX_DECODE_ROWS` (`128`).
+pub const SWA_RING_STEP: u64 = 64;
 pub const DEFAULT_KV: GqaRowServingLayout = GqaRowServingLayout::Fp8;
 
 pub fn swa_ring(cfg: &ErgoConfig) -> Result<cuteafd_core::prefix::AppendRing, CacheGeometryError> {
@@ -415,5 +417,13 @@ mod tests {
             ErgoKvFormats::resolve(ErgoKvFormats::DEFAULT, None, Some(cuteafd_core::KvPrecision::I4))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn swa_ring_step_remains_64_when_max_decode_rows_is_128() {
+        let cfg = ErgoConfig::from_hf(&crate::plan::testing::ergo_config()).unwrap();
+        let ring = swa_ring(&cfg).unwrap();
+        assert_eq!(super::super::lane::MAX_DECODE_ROWS, 128);
+        assert_eq!((SWA_RING_STEP, ring.window, ring.step, ring.rows), (64, 512, 64, 576));
     }
 }

@@ -1320,7 +1320,8 @@ impl<'a> ProductionInput<'a> {
             }
             let mut expert_components = Vec::new();
             for gpu in 0..gpus {
-                let graph=super::graph_policy(gpus,gpu,decode_graphs).map_err(anyhow_refusal)?;
+                let graph = super::graph_policy_for_rows(gpus, gpu, decode_graphs, decode_rows as usize)
+                    .map_err(anyhow_refusal)?;
                 expert_components.push(Component {
                     activation: Activation::always(),
                     bytes: ByteCurve::fixed(graph.bytes, maximum_pages),

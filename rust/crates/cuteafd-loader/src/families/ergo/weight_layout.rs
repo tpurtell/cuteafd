@@ -503,6 +503,7 @@ pub struct RankProjections {
     pub trellis_programs: Vec<String>,
     pub native: Vec<NativeRequest>,
     pub native_rows: usize,
+    pub head_rows: usize,
     pub native_head: Option<NativeLayout>,
     pub native_programs: crate::placement::planner::native_attention::NativePrograms,
 }
@@ -557,11 +558,35 @@ pub fn projections_with_manifest(
     rows: usize,
     manifest: Option<&crate::placement::inventory::ProgramsManifest>,
 ) -> Result<Vec<RankProjections>> {
+    projections_with_manifest_for_decode_rows(
+        cfg,
+        core,
+        ranks,
+        rows,
+        crate::plan::decode_rows::DEFAULT_DECODE_ROWS as usize,
+        manifest,
+    )
+}
+
+pub fn projections_with_manifest_for_decode_rows(
+    cfg: &ErgoConfig,
+    core: &CoreInventory,
+    ranks: usize,
+    rows: usize,
+    decode_rows: usize,
+    manifest: Option<&crate::placement::inventory::ProgramsManifest>,
+) -> Result<Vec<RankProjections>> {
     use crate::placement::planner::native_attention::{NativeProgram, NativePrograms};
     ensure!(
         rows > 0 && rows <= i32::MAX as usize,
         "Ergo projection row ceiling outside signed launch domain"
     );
+    ensure!(
+        (1..=super::lane::MAX_DECODE_ROWS).contains(&decode_rows),
+        "Ergo decode projection rows {decode_rows} outside 1..={}",
+        super::lane::MAX_DECODE_ROWS
+    );
+    let head_rows = rows.min(decode_rows);
     let mut out = vec![
         RankProjections {
             programs: BTreeMap::new(),
@@ -569,6 +594,7 @@ pub fn projections_with_manifest(
             trellis_programs: Vec::new(),
             native: Vec::new(),
             native_rows: rows,
+            head_rows,
             native_head: None,
             native_programs: NativePrograms::resolve(&[], rows, manifest)?,
         };
@@ -605,7 +631,7 @@ pub fn projections_with_manifest(
     if let Some(head) = global.head {
         out[ranks - 1]
             .programs
-            .insert((projection_key(&head), ProjectionOutput::F32), rows.min(64));
+            .insert((projection_key(&head), ProjectionOutput::F32), head_rows);
     }
     out[ranks - 1].native_head = global.head_native;
     for (index, rank) in out.iter_mut().enumerate() {
@@ -632,14 +658,13 @@ pub fn projections_with_manifest(
             if index + 1 == ranks { plain_head.as_ref() } else { None }
         });
         if let Some(head) = head {
-            let selected = NativePrograms::resolve_scheduled(
+            let selected = NativePrograms::resolve_static_decode(
                 &[NativeProgram {
                     layout: head,
                     output: cuteafd_ffi::draft_projection::ProjectionOutput::F32,
                 }],
-                64,
+                head_rows,
                 manifest,
-                schedule,
             )?;
             rank.native_programs.programs.extend(selected.programs);
             rank.native_programs.programs.sort();

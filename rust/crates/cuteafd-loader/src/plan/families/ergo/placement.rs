@@ -218,11 +218,12 @@ pub(super) fn layout(
         let manifest = manifest_path
             .map(|path| input.programs_manifest(path))
             .transpose()?;
-        crate::families::ergo::weight_layout::projections_with_manifest(
+        crate::families::ergo::weight_layout::projections_with_manifest_for_decode_rows(
             cfg,
             &model.core,
             gpus,
             prefill.unit_rows as usize,
+            opts.decode_rows as usize,
             manifest.as_deref(),
         )
     })() {

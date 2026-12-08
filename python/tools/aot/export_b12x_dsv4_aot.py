@@ -179,8 +179,9 @@ def compile_native_attention_projection(n, k, max_rows, output="bf16", static=Fa
     from cutlass import Int32, Int64
     from b12x.integration.cuteafd._fp8_weights import Fp8Projection, fp8_scale_shape
     from b12x.integration.cuteafd._common import Operand, Scalar, compile_program
-    if output not in ("bf16", "f32") or max_rows not in (64, 4096):
-        raise ValueError("native attention requires BF16/F32 output and capacity 64/4096")
+    allowed_rows = (64, 128, 4096) if static else (64, 4096)
+    if output not in ("bf16", "f32") or max_rows not in allowed_rows:
+        raise ValueError("native attention requires BF16/F32 output and capacity 64/4096 (or 128 static)")
     dtype = torch.bfloat16 if output == "bf16" else torch.float32
     cute_dtype = cutlass.BFloat16 if output == "bf16" else cutlass.Float32
 

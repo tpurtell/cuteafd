@@ -168,6 +168,7 @@ pub(crate) struct RankCore<'a> {
     rank: usize,
     ranks: usize,
     rows: usize,
+    head_rows: usize,
     cfg: ErgoConfig,
     pub attention: AttentionOps<'a>,
     math: CoreOps<'a>,
@@ -203,6 +204,7 @@ impl<'a> RankCore<'a> {
             "Ergo rank needs exact resolved projection admission"
         );
         let rows = admitted.native_rows;
+        let head_rows = admitted.head_rows;
         let shapes = |fp8, output| {
             admitted
                 .native
@@ -232,6 +234,7 @@ impl<'a> RankCore<'a> {
             ranks,
             rank,
             rows,
+            head_rows,
             &shapes(false, ProjectionOutput::Bf16),
             &bf16_f32,
             head_bf16,
@@ -266,7 +269,16 @@ impl<'a> RankCore<'a> {
             .native_head
             .as_ref()
             .filter(|h| h.fp8)
-            .map(|h| bind_fp8(&[(h.shape[1], h.shape[0])], NativeOutput::F32, 64))
+            .map(|h| -> Result<Fp8Projections<'a>> {
+                let p = Fp8Projections::load_static_decode(
+                    programs,
+                    &[(h.shape[1], h.shape[0])],
+                    head_rows,
+                    NativeOutput::F32,
+                )?;
+                required = required.max(p.scratch_bytes(h.shape[1], h.shape[0])?);
+                Ok(p)
+            })
             .transpose()?;
         ensure!(
             u64::try_from(required)? == admitted.native_programs.fp8_scratch_bytes,
@@ -348,6 +360,7 @@ impl<'a> RankCore<'a> {
                 rank,
                 ranks,
                 rows,
+                head_rows,
                 cfg: cfg.clone(),
                 attention,
                 math,
@@ -497,7 +510,7 @@ impl<'a> RankCore<'a> {
         ensure!(
             x.bytes >= rows * k * 2
                 && out.bytes >= rows * n * native_dtype(dtype).bytes()
-                && (id != ProjectionId::Head || (self.rank + 1 == self.ranks && rows <= 64)),
+                && (id != ProjectionId::Head || (self.rank + 1 == self.ranks && rows <= self.head_rows)),
             "Ergo projection activation or destination extent"
         );
         let weight = id.weight(weights, layer)?;

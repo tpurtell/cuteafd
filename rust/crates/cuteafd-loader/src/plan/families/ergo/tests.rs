@@ -1925,3 +1925,147 @@ fn witness_tp2_four_spark_plans_balance_rtx_slack_and_onboard_more_layers() {
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+#[test]
+fn decode_rows_128_admits_all_ergo_views_scales_graph_reserve_and_refuses_stale_head_manifest() {
+    use crate::plan::checkpoint::{CheckpointView, CoreView};
+
+    let (mxfp4_dir, mxfp4_manifest) = mxfp4_snapshot();
+    let mxfp4_input = testing::BudgetedPlanInput::open(mxfp4_dir.path()).unwrap();
+    let graph_bytes = |report: &PlanReport, gpu: usize| -> u64 {
+        report
+            .memory_layout
+            .as_ref()
+            .unwrap()
+            .devices
+            .iter()
+            .filter(|d| d.kind == DeviceKind::Rtx)
+            .nth(gpu)
+            .unwrap()
+            .items
+            .iter()
+            .filter(|i| crate::placement::graph_reserve::is_source(&i.group))
+            .map(|i| i.bytes)
+            .sum()
+    };
+
+    // 1. Official MXFP4 on 1x and 2x RTX: auto stays 64, explicit 128 admits and scales graph reserve 2x.
+    for (rtx, sparks) in [(1usize, 6usize), (2, 6)] {
+        let mut opts64 = with_cluster(rtx, sparks, &mxfp4_manifest);
+        opts64.layout.as_mut().unwrap().context_tokens = 262_144;
+        let report64 = mxfp4_input.plan(&opts64).unwrap();
+        assert!(report64.fits && report64.placement_supported, "{rtx}x64: {:?}", report64.hints);
+        assert_eq!(report64.decode_rows, 64);
+
+        let mut opts128 = opts64.clone();
+        opts128.layout.as_mut().unwrap().decode_rows = 128;
+        let report128 = mxfp4_input.plan(&opts128).unwrap();
+        assert!(report128.fits && report128.placement_supported, "{rtx}x128: {:?}", report128.hints);
+        assert_eq!(report128.decode_rows, 128);
+        for gpu in 0..rtx {
+            assert!(graph_bytes(&report64, gpu) > 0);
+            assert_eq!(graph_bytes(&report128, gpu), graph_bytes(&report64, gpu) * 2);
+            let dev = report128
+                .memory_layout
+                .as_ref()
+                .unwrap()
+                .devices
+                .iter()
+                .filter(|d| d.kind == DeviceKind::Rtx)
+                .nth(gpu)
+                .unwrap();
+            assert!(
+                dev.items.iter().all(|i| !i.group.eq_ignore_ascii_case("other")),
+                "Ergo m128 must have zero unnamed 'other' items: {:?}",
+                dev.items
+            );
+        }
+
+        // Graphs off charges zero at 128 as well.
+        let mut opts128_off = opts128.clone();
+        opts128_off.layout.as_mut().unwrap().decode_graphs = false;
+        let report128_off = mxfp4_input.plan(&opts128_off).unwrap();
+        assert!(report128_off.fits && report128_off.placement_supported);
+        for gpu in 0..rtx {
+            assert_eq!(graph_bytes(&report128_off, gpu), 0);
+        }
+    }
+
+    // 2. EXL3-MC across all four core views (original BF16, k8-compact, k6-compact, fp8-compact) at 128.
+    let (mc_dir, mc_manifest) = mc_snapshot();
+    for view in [
+        CoreView::Original,
+        CoreView::K8Compact,
+        CoreView::K6Compact,
+        CoreView::Fp8Compact,
+    ] {
+        let selected = CheckpointView::select(mc_dir.path(), view).unwrap();
+        let input = testing::BudgetedPlanInput::open_view(&selected).unwrap();
+        let mut opts = with_cluster(2, 6, &mc_manifest);
+        opts.layout.as_mut().unwrap().context_tokens = 262_144;
+        opts.layout.as_mut().unwrap().decode_rows = 128;
+        let report = input.plan(&opts).unwrap();
+        assert!(
+            report.fits && report.placement_supported && report.decode_rows == 128,
+            "EXL3 {view:?} m128 failed: {:?}",
+            report.hints
+        );
+    }
+
+    // 3. Stale m64-only manifests still admit DECODE_ROWS=64 cleanly, and fail closed at DECODE_ROWS=128.
+    let stale_bf16_dir = tempfile::tempdir().unwrap();
+    let stale_bf16 = testing::write_ergo_installed_inventory(stale_bf16_dir.path());
+    let mut bf16_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&stale_bf16).unwrap()).unwrap();
+    bf16_json["programs"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|p| p["name"] == "draft_bf16_k8192_n262144_f32_static")
+        .unwrap()["capacity_rows"] = serde_json::json!(64);
+    std::fs::write(&stale_bf16, serde_json::to_vec(&bf16_json).unwrap()).unwrap();
+
+    let mut bf16_64 = with_cluster(2, 6, &stale_bf16);
+    bf16_64.layout.as_mut().unwrap().context_tokens = 262_144;
+    assert!(mxfp4_input.plan(&bf16_64).unwrap().fits);
+    let mut bf16_128 = bf16_64.clone();
+    bf16_128.layout.as_mut().unwrap().decode_rows = 128;
+    let refused_bf16 = mxfp4_input.plan(&bf16_128).unwrap();
+    assert!(!refused_bf16.fits && !refused_bf16.placement_supported);
+    assert!(
+        refused_bf16
+            .hints
+            .iter()
+            .any(|h| h.what.contains("draft_bf16_k8192_n262144_f32_static")),
+        "{:?}",
+        refused_bf16.hints
+    );
+
+    let stale_fp8_dir = tempfile::tempdir().unwrap();
+    let stale_fp8 = testing::write_ergo_installed_inventory(stale_fp8_dir.path());
+    let mut fp8_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&stale_fp8).unwrap()).unwrap();
+    fp8_json["programs"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|p| p["name"] != "native_attention_n262144_k8192_m128_f32_static");
+    std::fs::write(&stale_fp8, serde_json::to_vec(&fp8_json).unwrap()).unwrap();
+
+    let fp8_view = CheckpointView::select(mc_dir.path(), CoreView::Fp8Compact).unwrap();
+    let fp8_input = testing::BudgetedPlanInput::open_view(&fp8_view).unwrap();
+    let mut fp8_64 = with_cluster(2, 6, &stale_fp8);
+    fp8_64.layout.as_mut().unwrap().context_tokens = 262_144;
+    assert!(fp8_input.plan(&fp8_64).unwrap().fits);
+    let mut fp8_128 = fp8_64.clone();
+    fp8_128.layout.as_mut().unwrap().decode_rows = 128;
+    let refused_fp8 = fp8_input.plan(&fp8_128).unwrap();
+    assert!(!refused_fp8.fits && !refused_fp8.placement_supported);
+    assert!(
+        refused_fp8
+            .hints
+            .iter()
+            .any(|h| h.what.contains("native_attention_n262144_k8192_m128_f32_static")),
+        "{:?}",
+        refused_fp8.hints
+    );
+}
