@@ -1394,6 +1394,162 @@ fn request<const RANKS: usize>(mut i: Inputs<'_, RANKS>) -> Result<PlacementRequ
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+
+    /// G9 candidate geometry only. The real checkpoint and immutable prompt
+    /// boundaries drive the all-layer ContextSplit plan. The existing host
+    /// slab allocator receives no payloads or physical pinned memory.
+    /// This does not call BMS serving admission or emulate a restored state.
+    #[test]
+    #[ignore = "requires authentic Kimi capture packet; CPU-only geometry/slab preflight"]
+    fn real_bms_g9_host_layout_preflight() -> Result<()> {
+        use crate::shared::prefix::{PrefixArgs, budget::HostMemory};
+        use clap::Parser;
+        use cuteafd_core::MlaKvLayout;
+        use cuteafd_engine::prefix::PageOwners;
+        use cuteafd_hostcache::pool::{Class, SlabPool, testing::FakePinned};
+        use cuteafd_loader::families::kimi_k3::{kda::cache_geometry_for_ranks, records::{DraftKv, KvFormats}};
+        use std::{fs, path::PathBuf};
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            prefix: PrefixArgs,
+        }
+        let args = Cli::try_parse_from(["test", "--prefix-cache-entries", "8", "--host-cache-bytes", "auto",
+            "--host-cache-placement", "local", "--host-cache-evict-tokens", "65",
+            "--host-cache-min-tokens", "1"])?.prefix;
+        let path = PathBuf::from(std::env::var("CUTEAFD_KIMI_BMS_CAPTURE_PACKET")?);
+        let (packet, _, _) = super::super::bms::capture::packet(&path, 129)?;
+        let view = super::super::bms::capture::check_view(&packet)?;
+        let cfg_path = PathBuf::from(packet["snapshot"].as_str().context("checkpoint")?).join(view.config_name());
+        let cfg = KimiK3Config::from_hf(&serde_json::from_slice(&fs::read(cfg_path)?)?)?;
+        cfg.release_geometry()?;
+        assert_eq!(cfg.dsa.is_some(), packet["family"] == "kimik31");
+
+        let modes = cfg.attention.iter().map(|kind| if *kind == KimiAttention::Mla {
+            LayerMode::ContextSplit
+        } else { LayerMode::HeadSplit }).collect::<Vec<_>>();
+        let first_mla = cfg.attention.iter().position(|kind| *kind == KimiAttention::Mla).unwrap();
+        let layers = cfg.mla_layers();
+        // CacheLayout reads only these explicit page and layer owners.
+        // This is not a solver receipt or a proposed weight/expert admission.
+        let mut layout_placement = Placement {
+            pool_tokens: 8192, pool_limits: PoolLimits(vec![]),
+            attention_placement: AttentionPlacement::Context, attention_by_kind: vec![],
+            peer_row_bytes: 0, onboard_layers: 0, max_pool_tokens_no_onboard: None,
+            layers: modes.iter().zip(&cfg.dense).map(|(&mode, &dense)| LayerAssignment {
+                mode, experts: if dense { ExpertHome::Dense } else { ExpertHome::Spark },
+            }).collect(), movables: vec![], expert_ranges: vec![], residual: vec![],
+            hops: vec![], tp2: None, draft_experts: None, items: vec![],
+        };
+        let fp8 = host_geometry(&cfg, &modes, 2, MlaKvLayout::Fp8, true, None)?;
+        let index_page = if cfg.dsa.is_some() { 8192 + 256 } else { 0 };
+        for (format, stride, record) in [(MlaKvLayout::I4m, 27_712, 416), (MlaKvLayout::I4mRopeI8, 23_616, 352)] {
+            assert!(KvFormats::new(format, DraftKv::Absent).is_err(), "public BMS must remain refused");
+            let geometry = cache_geometry_for_ranks(&cfg, &[layers, layers], format, true)?;
+            let host = host_geometry(&cfg, &modes, 2, format, true, None)?;
+            let mut layout = host_prefix_layout(host, true)?;
+            layout.pages = (layout_placement.pool_tokens / 64) as usize;
+            let page = format.bms_page(64, 64).context("BMS page")?;
+            assert_eq!((page.record, page.header, page.stride()), (record, 272, stride));
+            assert_eq!(stride, 64 * record + 4 * 272);
+            assert_eq!(layout.page_owners, PageOwners::Parity);
+            assert_eq!(layout.host_geometry(), host);
+            assert_eq!(host.page_bytes, (layers * (stride + index_page)) as u64);
+            assert_eq!(host.mark_bytes, fp8.mark_bytes + (2 * layers * 65_536) as u64);
+            assert_eq!(layout.host_layout().page, host.page_bytes as usize);
+            assert_eq!(layout.host_layout().tail, host.mark_bytes as usize);
+
+            let marks = args.mark_rule(1).slots(layout.mark_bytes);
+            assert_eq!(marks, cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS as usize);
+            let kda = KdaLayout::new(&cfg, 1, marks, 1)?;
+            for rank in 0..2 {
+                let bank = CacheLayout::new(&cfg, &layout_placement, rank, format)?;
+                let owners = bank.bms_owners(1, marks, 64, 4096, 2)?.context("BMS rank owners")?;
+                let segment = owners.mark_segment();
+                let segment_bytes = segment.checked_bytes().context("mark segment")?;
+                assert_eq!(segment_bytes, layers * 65_536);
+                let (offset, combined) = segment.extend(kda.mark_bytes()).context("rank mark layout")?;
+                assert_eq!(offset, kda.mark_bytes());
+                assert_eq!(combined as u64, geometry.ranks[rank].retained_mark_bytes);
+                assert_eq!(geometry.ranks[rank].active_state_per_sequence_bytes, combined as u64);
+                assert_eq!(owners.mark_bytes()?, (segment_bytes * marks) as u64);
+                let extents = owners.allocations()?;
+                let mark_owner = extents.iter().filter(|a| a.id == format!("kimi_k3.cache.{rank}.bms_marks")).collect::<Vec<_>>();
+                assert_eq!(mark_owner.len(), 1);
+                assert_eq!(mark_owner[0].bytes, owners.mark_bytes()?);
+                assert_eq!(bank.bytes() as u64, geometry.ranks[rank].persistent_unit_bytes * layout.pages as u64);
+
+                // Host stores every complete logical target page on exactly its
+                // parity owner, with header bytes and K3.1 index bytes accounted.
+                for id in [rank, rank + 2, layout.pages - 2 + rank] {
+                    assert_eq!(bank.page_range(first_mla, id, 64)?, (id / 2 * stride, stride));
+                    assert!(bank.page_range(first_mla, id ^ 1, 64).is_err());
+                    assert!(bank.page_range(first_mla, id, 63).is_err(), "partial BMS COW remains unwired");
+                }
+                for len in [1, 63, 64, 65, 128, 129, 4096] {
+                    // Re-check the authentic sealed token prefix used for this
+                    // frontier (only its length determines stale mark extents).
+                    let (_, tokens, _) = super::super::bms::capture::packet(&path, len)?;
+                    assert_eq!(tokens.len(), len);
+                    let live_len = super::super::bms::rank_mark_live_len(len, rank, true);
+                    let live = if len / 64 % 2 == rank { len % 64 } else { 0 };
+                    assert_eq!(live_len % 64, live);
+                    let stale = segment.stale(live_len).collect::<Vec<_>>();
+                    assert_eq!(stale.len(), layers);
+                    for (layer, range) in stale.iter().enumerate() {
+                        assert_eq!(*range, layer * 65_536 + live * 1024 .. (layer + 1) * 65_536);
+                    }
+                }
+            }
+            assert_eq!(2 * geometry.ranks[0].retained_mark_bytes, host.mark_bytes);
+            assert_eq!(2 * geometry.ranks[0].persistent_unit_bytes, host.page_bytes);
+
+            // The real host budget/config and slab allocator share the exact
+            // page+mark size classes; count handles only, not pinned contents.
+            let memory = HostMemory { total: 128 << 30, available: 128 << 30 };
+            let config = args.resolve_host_config_with(layout, 4096, 1, || Ok(memory))?.context("host config")?;
+            let chunk = config.chunk_bytes;
+            assert_eq!(chunk, (256u64 << 20).max(host.mark_bytes).max(host.page_bytes));
+            let pages = 5 * 4096u64.div_ceil(64);
+            let tails = 10u64;
+            let expected_chunks = pages.div_ceil(chunk / host.page_bytes) + tails.div_ceil(chunk / host.mark_bytes);
+            assert_eq!(config.bytes, expected_chunks * chunk);
+            assert_eq!(config.eviction_headroom, Class::ALL.map(|class| match class {
+                Class::Page => 2 * host.page_bytes, Class::Tail => host.mark_bytes, _ => 0,
+            }));
+            let mut memory = FakePinned::new(expected_chunks as usize);
+            let mut slabs = SlabPool::new(config.bytes, chunk as usize, layout.host_layout(), &mut memory)?;
+            let mut held = Vec::new();
+            for (class, count, bytes) in [(Class::Page, pages, host.page_bytes), (Class::Tail, tails, host.mark_bytes)] {
+                for _ in 0..count {
+                    let slab = slabs.take(class)?;
+                    assert_eq!(slabs.location(slab).bytes as u64, bytes);
+                    held.push(slab);
+                }
+            }
+            assert!(slabs.take(Class::Tail).is_err());
+            assert_eq!(memory.live_bytes() as u64, config.bytes);
+            for slab in held { slabs.give_back(slab); }
+            slabs.release_all(&mut memory)?;
+            assert_eq!(memory.live_chunks(), 0);
+            // A stale FP8-sized one-mark budget can no longer hold the BMS
+            // mark; no pinned chunk should be attempted before the refusal.
+            let stale = args.host_config_for(layout, 4096, fp8.mark_bytes)?;
+            let mut no_memory = FakePinned::new(0);
+            let error = SlabPool::new(stale.bytes, stale.chunk_bytes as usize, layout.host_layout(), &mut no_memory)
+                .err().context("undersized mark slab must refuse")?;
+            assert!(error.to_string().contains("Tail slab size"), "{error:#}");
+            assert_eq!(no_memory.allocations(), 0);
+            println!("G9 geometry only {} {format}: MLA layers={layers}, page={} mark={} chunk={} bytes={} staging/mark/rank={}",
+                packet["family"], host.page_bytes, host.mark_bytes, chunk, config.bytes, layers * 65_536);
+        }
+        // The plan requires equal parity banks, never an odd total page count.
+        layout_placement.pool_tokens -= 64;
+        assert!(CacheLayout::new(&cfg, &layout_placement, 0, MlaKvLayout::I4m).is_err());
+        Ok(())
+    }
     fn arena_facts(layout: &cuteafd_loader::serving_capacity::WeightArenaLayout, rank: u8) -> Result<planner::Facts> {
         use planner::{Contract, Facts, Lifetime, Location, PhaseOrder};
         let facts = Facts { phase_order: PhaseOrder::DRAFT_THEN_TARGET, resident_weights: vec![],
