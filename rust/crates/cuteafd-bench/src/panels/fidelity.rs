@@ -150,9 +150,20 @@ mod tests {
     use super::*;
     #[test]
     fn every_family_requires_the_same_resolved_capability() {
+        // Point snapshot at a hermetic empty directory so fidelity_match::resolve
+        // exercises official-publication lookup without repeatedly reading ~/.cache/huggingface.
+        let snapshot = tempfile::tempdir().unwrap();
+        let snapshot_path = snapshot.path().display().to_string();
         for family in ["deepseek_v41", "deepseek_v4", "glm5", "glm5_flash", "qwen4", "mimo_v2", "kimi_k3"] {
-            let mut info = ServerInfo { model: "Qwen/Qwen3.8-Flash-Next-FP8".into(),
-                family: Some(family.into()), ..Default::default() };
+            let mut info = ServerInfo {
+                model: "Qwen/Qwen3.8-Flash-Next-FP8".into(),
+                family: Some(family.into()),
+                configuration: crate::report::Configuration {
+                    snapshot: Some(snapshot_path.clone()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
             assert!(prefill_unavailable(&info).is_some(), "{family}");
             assert!(STANDARD.unavailable(&info).is_none(), "decode remains available");
             assert!(FULL.unavailable(&info).is_some(), "{family}");

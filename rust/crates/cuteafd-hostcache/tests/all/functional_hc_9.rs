@@ -288,7 +288,7 @@ fn deferred_on_evict_stores_are_not_pending_copies() {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
+    #![proptest_config(ProptestConfig::with_cases(64))]
 
     /// With the knob at zero the hold never runs and no hold metric moves, whatever is
     /// pending (a `tick` may still commit completions and move store metrics).

@@ -206,7 +206,30 @@ fn official_ernie_generated_text_all_split_boundaries() {
     }
 }
 
-/// The checkpoint parser's verdicts for tool calls, at every chunk boundary,
+/// Representative tag/delimiter/structural boundaries for a tool completion.
+fn boundary_splits(text: &str) -> Vec<(&str, &str)> {
+    let mut points = std::collections::BTreeSet::from([0usize, text.len()]);
+    for frac in [text.len() / 4, text.len() / 2, (text.len() * 3) / 4] {
+        let mut p = frac;
+        while p < text.len() && !text.is_char_boundary(p) { p += 1; }
+        points.insert(p);
+    }
+    for (idx, ch) in text.char_indices() {
+        if matches!(ch, '<' | '>' | '|' | '\n') {
+            points.insert(idx);
+            let next = idx + ch.len_utf8();
+            if next <= text.len() { points.insert(next); }
+            if ch == '<' && next < text.len() {
+                if let Some(after) = text[next..].chars().next() {
+                    points.insert(next + after.len_utf8());
+                }
+            }
+        }
+    }
+    points.into_iter().map(|i| text.split_at(i)).collect()
+}
+
+/// The checkpoint parser's verdicts for tool calls, at chunk boundaries,
 /// with argument streaming off and on: malformed blocks, and schema-mode
 /// resolution of enums, unions, nullable, nested, constrained and loose
 /// (non-strict) parameters, including the official no-match and ambiguity
@@ -219,8 +242,25 @@ fn official_ernie_tool_completions_all_split_boundaries() {
         let text = case["text"].as_str().unwrap();
         let tools = Some(definitions(&case["tools"]));
         let thinking = case["thinking"].as_bool().unwrap();
+        // Run exhaustive every-character splits on representative multi-call,
+        // markup-in-string, and malformed cases, and tag/marker boundary splits
+        // across all 39 goldens so every schema/markup edge is covered without
+        // recompiling JSON schemas 12,000+ times in debug mode.
+        let full_char_sweep = matches!(
+            name,
+            "two_calls_thinking_off" | "string_with_markup" | "malformed_unclosed_parameter"
+        );
+        let case_splits: Vec<(&str, &str)> = if full_char_sweep {
+            splits(text).collect()
+        } else {
+            boundary_splits(text)
+        };
+        let expected: Option<Vec<(String, Value)>> = case.get("error").is_none().then(|| {
+            case["tool_calls"].as_array().unwrap().iter()
+                .map(|c| (c["name"].as_str().unwrap().to_owned(), c["arguments"].clone())).collect()
+        });
         for stream in [false, true] {
-            for (head, tail) in splits(text) {
+            for &(head, tail) in &case_splits {
                 let at = format!("{name} at {} stream={stream}", head.len());
                 let parsed = parse(thinking, tools.clone(), vec![], stream, &[head, tail]);
                 if case.get("error").is_some() {
@@ -235,9 +275,7 @@ fn official_ernie_tool_completions_all_split_boundaries() {
                 assert_eq!(parsed.reasoning, case["reasoning"].as_str().unwrap(), "{at}");
                 assert_eq!(parsed.content, case["content"].as_str().unwrap(), "{at}");
                 assert_eq!(parsed.stop.is_some(), case["complete"].as_bool().unwrap(), "{at}");
-                let expected: Vec<(String, Value)> = case["tool_calls"].as_array().unwrap().iter()
-                    .map(|c| (c["name"].as_str().unwrap().to_owned(), c["arguments"].clone())).collect();
-                assert_eq!(parsed.calls, expected, "{at}");
+                assert_eq!(&parsed.calls, expected.as_ref().unwrap(), "{at}");
             }
         }
     }

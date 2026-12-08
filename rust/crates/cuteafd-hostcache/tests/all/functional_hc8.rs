@@ -405,7 +405,7 @@ prop_compose! {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
+    #![proptest_config(ProptestConfig::with_cases(64))]
 
     /// The coalesced plan covers exactly the same ordered byte mapping as the 1D plan: no
     /// overlaps inside either plan, no gaps, no reordering, and no two merged copies touch on

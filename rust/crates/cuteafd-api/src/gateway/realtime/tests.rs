@@ -7,7 +7,7 @@ use super::super::{
 use super::*;
 use futures::{future::BoxFuture, SinkExt, StreamExt};
 use tokio_tungstenite::{
-    connect_async,
+    connect_async_with_config,
     tungstenite::{client::IntoClientRequest, Message as ClientMessage},
     MaybeTlsStream, WebSocketStream,
 };
@@ -35,7 +35,7 @@ async fn server_with_usage(backend: Arc<dyn Backend>, sink: Option<Arc<crate::us
     let mut router = super::super::router(gateway.clone());
     if let Some(sink) = sink { router = router.layer(axum::middleware::from_fn_with_state(crate::usage::Middleware::new(sink), crate::usage::track)); }
     let task = tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
+        axum::serve(listener, router).tcp_nodelay(true).await.unwrap();
     });
     Server { url, task, gateway }
 }
@@ -50,7 +50,7 @@ async fn connect(s: &Server, beta: bool) -> Client {
             .headers_mut()
             .insert("openai-beta", "realtime=v1".parse().unwrap());
     }
-    let (mut client, response) = connect_async(request).await.unwrap();
+    let (mut client, response) = connect_async_with_config(request, None, true).await.unwrap();
     assert_eq!(response.headers()["sec-websocket-protocol"], "realtime");
     assert_eq!(recv(&mut client).await["type"], "session.created");
     if beta {
@@ -414,7 +414,7 @@ async fn busy_cancel_and_disconnect_drop_backend() {
         dropped: dropped.clone(),
     }))
     .await;
-    let (mut c, _) = connect_async(&s.url).await.unwrap();
+    let (mut c, _) = connect_async_with_config(&s.url, None, true).await.unwrap();
     let created = recv(&mut c).await;
     let session_id =
         super::super::session::SessionId(created["session"]["id"].as_str().unwrap().into());
@@ -473,7 +473,7 @@ async fn busy_cancel_and_disconnect_drop_backend() {
 #[tokio::test]
 async fn audio_truncation_changes_shared_storage_and_http_gaps_are_explicit() {
     let s = server(Arc::new(Scripted::default())).await;
-    let (mut c, _) = connect_async(&s.url).await.unwrap();
+    let (mut c, _) = connect_async_with_config(&s.url, None, true).await.unwrap();
     let created = recv(&mut c).await;
     let session_id =
         super::super::session::SessionId(created["session"]["id"].as_str().unwrap().into());
@@ -574,7 +574,7 @@ async fn beta_mechanical_event_names_and_transcription_intent() {
     request
         .headers_mut()
         .insert("openai-beta", "realtime=v1".parse().unwrap());
-    let (mut t, _) = connect_async(request).await.unwrap();
+    let (mut t, _) = connect_async_with_config(request, None, true).await.unwrap();
     assert_eq!(recv(&mut t).await["type"], "transcription_session.created");
     assert_eq!(recv(&mut t).await["type"], "conversation.created");
     emit(&mut t,json!({"type":"transcription_session.update","session":{"turn_detection":null,"input_audio_transcription":{"model":"whisper-1"}}})).await;
@@ -643,23 +643,20 @@ async fn official_sdk_captured_first_frames_replay() {
                 },
             ],
         ]);
-        let mut s = server(Arc::new(backend.clone())).await;
-        s.url = s.url.replace("served-model", "default");
         // The deployment aliases default through ModelMap; preserve echo of the alias.
-        // Replace the router with an accept-any one for this fixture replay.
-        s.task.abort();
         let mut map = ModelMap::single("served-model");
         map.accept_any = true;
         let gateway = Arc::new(Gateway::new(Arc::new(backend.clone()), map));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        s.url = format!(
+        let url = format!(
             "ws://{}/v1/realtime?model=default",
             listener.local_addr().unwrap()
         );
-        let router = super::super::router(gateway);
-        s.task = tokio::spawn(async move {
-            axum::serve(listener, router).await.unwrap();
+        let router = super::super::router(gateway.clone());
+        let task = tokio::spawn(async move {
+            axum::serve(listener, router).tcp_nodelay(true).await.unwrap();
         });
+        let s = Server { url, task, gateway };
         let mut c = connect(&s, beta).await;
         let frames: Vec<Value> = serde_json::from_str(frames).unwrap();
         let mut had_tools = false;
@@ -828,7 +825,7 @@ async fn text_tool_text_order_and_agents_pipecat_wire_fields() {
         },
     ]]);
     let s = server(Arc::new(backend.clone())).await;
-    let (mut c, _) = connect_async(&s.url).await.unwrap();
+    let (mut c, _) = connect_async_with_config(&s.url, None, true).await.unwrap();
     let initial = recv(&mut c).await;
     let sid = super::super::session::SessionId(initial["session"]["id"].as_str().unwrap().into());
     emit(&mut c,json!({"type":"session.update","session":{"tools":[{"type":"function","name":"get_time","parameters":{"type":"object","required":[]}}]}})).await;
@@ -893,7 +890,7 @@ async fn streaming_history_revision_is_constant_not_per_delta() {
     ]
     .concat()]);
     let s = server(Arc::new(backend)).await;
-    let (mut c, _) = connect_async(&s.url).await.unwrap();
+    let (mut c, _) = connect_async_with_config(&s.url, None, true).await.unwrap();
     let initial = recv(&mut c).await;
     let sid = super::super::session::SessionId(initial["session"]["id"].as_str().unwrap().into());
     emit(&mut c, json!({"type":"response.create"})).await;
@@ -974,7 +971,7 @@ async fn idle_preserves_deadline_for_silence_and_drains_buffer() {
 async fn idle_timeout_survives_silent_websocket_frames_and_commits_audio() {
     tokio::time::resume();
     let s = server(Arc::new(Scripted::default())).await;
-    let (mut c, _) = connect_async(&s.url).await.unwrap();
+    let (mut c, _) = connect_async_with_config(&s.url, None, true).await.unwrap();
     let initial = recv(&mut c).await;
     let sid = super::super::session::SessionId(initial["session"]["id"].as_str().unwrap().into());
     emit(&mut c,json!({"type":"session.update","session":{"audio":{"input":{"turn_detection":{"idle_timeout_ms":6000,"create_response":false}}}}})).await;

@@ -2098,10 +2098,10 @@ mod tests {
         wav.extend(2u16.to_le_bytes()); wav.extend(16u16.to_le_bytes()); wav.extend(b"data");
         wav.extend(48000u32.to_le_bytes()); wav.resize(48044, 0);
         let data = base64::engine::general_purpose::STANDARD.encode(wav);
+        let encoding = Arc::new(qwen4::QwenEncoding::from_snapshot(snapshot).unwrap());
         for streaming in [false, true] {
             let health = Arc::new(std::sync::atomic::AtomicBool::new(true));
-            let profile = ModelProfile::new("mimo-audio-test", ModelEncoding::Qwen(Arc::new(
-                qwen4::QwenEncoding::from_snapshot(snapshot).unwrap())))
+            let profile = ModelProfile::new("mimo-audio-test", ModelEncoding::Qwen(encoding.clone()))
                 .with_loaded_audio(Arc::new(media::audio::AudioPreparer::new(
                     cuteafd_loader::media::EncoderId([1;32]), Arc::new(tokio::sync::Semaphore::new(1)))), health.clone());
             let (tx, mut rx) = mpsc::channel::<NativeRequest>(1);

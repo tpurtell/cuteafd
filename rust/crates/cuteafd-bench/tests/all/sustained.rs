@@ -55,7 +55,7 @@ async fn refill_holds_c_until_pool_exhausted_and_records_only_steady_window() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
-        axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
+        axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).tcp_nodelay(true).await.unwrap();
     });
     let window = tokio::task::spawn_blocking(move || {
         let mut client = Client::new(&base, None, Arc::new(AtomicBool::new(false)));

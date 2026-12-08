@@ -3,7 +3,7 @@
 //! another suite's `set_resolved` (the fake engine here) is a debug assertion
 //! failure (`publish_resolved`).
 #[path = "all/common/mod.rs"] mod common;
-use common::fake_engine;
+use common::fast_engine;
 use cuteafd_api::openai::{router_with_console, ConsoleHub, NativeLimits, NativeRequest};
 use serde_json::Value;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -28,7 +28,7 @@ async fn prefill_purge_precedes_each_warm_up_and_timed_request() {
             }
         }
     });
-    fake_engine(forward);
+    fast_engine(forward);
     let router = router_with_console(queue, NativeLimits::default(), Arc::new(Mutex::new(Value::Null)),
         Duration::from_secs(5), ConsoleHub::disabled());
     let directory = tempfile::tempdir().unwrap();
@@ -39,7 +39,7 @@ async fn prefill_purge_precedes_each_warm_up_and_timed_request() {
     cuteafd_bench::context::mark_ready(listener.local_addr().unwrap());
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
-        axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
+        axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).tcp_nodelay(true).await.unwrap();
     });
     let (purged_at, opened_at, sweep) = tokio::task::spawn_blocking(move || {
         let purged_at = Mutex::new(Vec::new());

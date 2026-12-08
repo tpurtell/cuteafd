@@ -48,7 +48,7 @@ async fn retained_http_rejection_is_exported_with_point_and_body() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     cuteafd_bench::ready(&listener);
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+    let server = tokio::spawn(async move { axum::serve(listener, app).tcp_nodelay(true).await.unwrap(); });
     let (id, report) = tokio::task::spawn_blocking(move || {
         let agent = ureq::agent();
         let started: Value = agent.post(&format!("{base}/v1/bench/runs")).set("Authorization", "Bearer integration-test-key")

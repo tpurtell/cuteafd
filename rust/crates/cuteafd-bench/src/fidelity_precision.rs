@@ -583,73 +583,85 @@ mod tests {
         assert!(matches!(score(&both), Err(Error::Invalid(reason)) if reason.contains("metadata digest mismatch")));
     }
 
-    fn seed_native_exlr8_v4_snapshot(snapshot: &Path, routed_width: f64) {
+    fn build_native_exlr8_v4_manifest_bytes(routed_width: f64) -> Vec<u8> {
         use cuteafd_loader::plan::exlr8::{pmul1x, v4};
-        let mut cfg = cuteafd_loader::plan::testing::kimi_k3_config();
-        cfg["architectures"] = json!(["KimiK31ForConditionalGeneration"]);
-        let full_attn = cfg["text_config"]["linear_attn_config"]["full_attn_layers"].clone();
-        cfg["text_config"]["dsa_config"] = json!({
-            "dsa_layers": full_attn,
-            "index_num_heads": 32,
-            "index_head_dim": 128,
-            "index_topk": 2048,
-            "index_rope_dim": 0,
-            "index_k_norm_type": "layernorm",
-            "index_topk_freq": 1,
-            "index_skip_topk_offset": 1,
+        use std::fmt::Write as _;
+        let routed_row = serde_json::to_string(&vec![routed_width; pmul1x::UNITS]).unwrap();
+        let mut gate_up = String::with_capacity((routed_row.len() + 1) * pmul1x::EXPERTS + 2);
+        gate_up.push('[');
+        for i in 0..pmul1x::EXPERTS {
+            if i > 0 { gate_up.push(','); }
+            gate_up.push_str(&routed_row);
+        }
+        gate_up.push(']');
+        let down = serde_json::to_string(&vec![routed_width; pmul1x::EXPERTS]).unwrap();
+        let shared_gu = serde_json::to_string(&vec![2.0f64; v4::SHARED_UNITS]).unwrap();
+        let layer_body = format!(
+            r#"{{"gate":{gate_up},"up":{gate_up},"down":{down},"shared":{{"gate":{shared_gu},"up":{shared_gu},"down":2.0}}}}"#
+        );
+        let layer_count = v4::LAYERS - v4::FIRST_MOE_LAYER;
+        let mut out = String::with_capacity(layer_count * (layer_body.len() + 12) + 512);
+        write!(
+            out,
+            r#"{{"format":"{}","name":"k1p5","version":"1","source":"moonshotai/Kimi-K3.1-Pro@80aff651e9b2d2f5b9f70f92a0a7a77054418e16","requires":{{"trellis":["k1p5 pmul1x-f16","k2 pmul1x-f16"],"stores":[],"mixing":"none"}},"layers":{{"#,
+            v4::MANIFEST_FORMAT
+        )
+        .unwrap();
+        for (idx, layer) in (v4::FIRST_MOE_LAYER..v4::LAYERS).enumerate() {
+            if idx > 0 { out.push(','); }
+            write!(out, r#""{layer}":{layer_body}"#).unwrap();
+        }
+        out.push_str("}}");
+        out.into_bytes()
+    }
+
+    fn seed_native_exlr8_v4_snapshot(snapshot: &Path, routed_width: f64) {
+        use cuteafd_loader::plan::exlr8::v4;
+        use std::sync::OnceLock;
+        static BASE_FILES: OnceLock<(Vec<u8>, Vec<u8>, Vec<u8>)> = OnceLock::new();
+        let (cfg_bytes, index_bytes, default_manifest) = BASE_FILES.get_or_init(|| {
+            let mut cfg = cuteafd_loader::plan::testing::kimi_k3_config();
+            cfg["architectures"] = json!(["KimiK31ForConditionalGeneration"]);
+            let full_attn = cfg["text_config"]["linear_attn_config"]["full_attn_layers"].clone();
+            cfg["text_config"]["dsa_config"] = json!({
+                "dsa_layers": full_attn,
+                "index_num_heads": 32,
+                "index_head_dim": 128,
+                "index_topk": 2048,
+                "index_rope_dim": 0,
+                "index_k_norm_type": "layernorm",
+                "index_topk_freq": 1,
+                "index_skip_topk_offset": 1,
+            });
+            let cfg_bytes = serde_json::to_vec(&cfg).unwrap();
+            let header = serde_json::to_vec(&json!({
+                "__metadata__": {
+                    "format": v4::FORMAT,
+                    "scheme": v4::SCHEME,
+                    "model": v4::MODEL,
+                }
+            }))
+            .unwrap();
+            let mut index_bytes = Vec::with_capacity(8 + header.len());
+            index_bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
+            index_bytes.extend_from_slice(&header);
+            let manifest_bytes = build_native_exlr8_v4_manifest_bytes(1.5);
+            (cfg_bytes, index_bytes, manifest_bytes)
         });
-        std::fs::write(snapshot.join("config.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
+        std::fs::write(snapshot.join("config.json"), cfg_bytes).unwrap();
 
         let experts = snapshot.join("experts");
         std::fs::create_dir_all(&experts).unwrap();
-        let header = serde_json::to_vec(&json!({
-            "__metadata__": {
-                "format": v4::FORMAT,
-                "scheme": v4::SCHEME,
-                "model": v4::MODEL,
-            }
-        }))
-        .unwrap();
-        let mut index_bytes = Vec::with_capacity(8 + header.len());
-        index_bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
-        index_bytes.extend_from_slice(&header);
         std::fs::write(experts.join("exlr8-layer-001.index.safetensors"), index_bytes).unwrap();
 
         let manifests = snapshot.join("manifests");
         std::fs::create_dir_all(&manifests).unwrap();
-        let routed_row = vec![routed_width; pmul1x::UNITS];
-        let gate_up = vec![routed_row; pmul1x::EXPERTS];
-        let down = vec![routed_width; pmul1x::EXPERTS];
-        let shared_gu = vec![2.0f64; v4::SHARED_UNITS];
-        let mut layers = serde_json::Map::new();
-        for layer in v4::FIRST_MOE_LAYER..v4::LAYERS {
-            layers.insert(
-                layer.to_string(),
-                json!({
-                    "gate": &gate_up,
-                    "up": &gate_up,
-                    "down": &down,
-                    "shared": { "gate": &shared_gu, "up": &shared_gu, "down": 2.0 },
-                }),
-            );
+        let manifest_path = manifests.join("exlr8-manifest-k1p5.json");
+        if (routed_width - 1.5).abs() == 0.0 {
+            std::fs::write(&manifest_path, default_manifest).unwrap();
+        } else {
+            std::fs::write(&manifest_path, build_native_exlr8_v4_manifest_bytes(routed_width)).unwrap();
         }
-        let manifest = json!({
-            "format": v4::MANIFEST_FORMAT,
-            "name": "k1p5",
-            "version": "1",
-            "source": "moonshotai/Kimi-K3.1-Pro@80aff651e9b2d2f5b9f70f92a0a7a77054418e16",
-            "requires": {
-                "trellis": ["k1p5 pmul1x-f16", "k2 pmul1x-f16"],
-                "stores": [],
-                "mixing": "none",
-            },
-            "layers": layers,
-        });
-        std::fs::write(
-            manifests.join("exlr8-manifest-k1p5.json"),
-            serde_json::to_vec(&manifest).unwrap(),
-        )
-        .unwrap();
     }
 
     #[test]

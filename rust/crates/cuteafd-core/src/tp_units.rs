@@ -469,20 +469,22 @@ mod tests {
                                 .unwrap()
                             })
                             .collect::<Vec<_>>();
+                        let total_units = intermediate / unit;
+                        let mut owned = Vec::with_capacity(total_units);
                         for expert in 0..experts {
-                            let mut owned = maps
-                                .iter()
-                                .flat_map(|map| map.experts[expert].iter().copied())
-                                .collect::<Vec<_>>();
+                            owned.clear();
+                            let mut min_count = usize::MAX;
+                            let mut max_count = 0usize;
+                            for map in &maps {
+                                let slice = &map.experts[expert];
+                                owned.extend_from_slice(slice);
+                                min_count = min_count.min(slice.len());
+                                max_count = max_count.max(slice.len());
+                            }
                             owned.sort_unstable();
-                            assert_eq!(owned, (0..intermediate / unit).collect::<Vec<_>>());
-                            let counts = maps
-                                .iter()
-                                .map(|map| map.experts[expert].len())
-                                .collect::<Vec<_>>();
-                            assert!(
-                                counts.iter().max().unwrap() - counts.iter().min().unwrap() <= 1
-                            );
+                            assert_eq!(owned.len(), total_units);
+                            assert!(owned.iter().enumerate().all(|(idx, &u)| u == idx));
+                            assert!(max_count - min_count <= 1);
                         }
                     }
                 }

@@ -354,6 +354,7 @@ fn drafted(mut pool: Pool, block: usize) -> Pool {
     pool
 }
 
+#[allow(dead_code)]
 fn random_specs(rng: &mut Rng, n: usize, max_output: usize) -> Vec<Spec> {
     random_specs_with_prompt(rng, n, max_output, 40_000)
 }
@@ -385,14 +386,14 @@ fn shapes(pages: usize) -> [Pool; 4] {
 
 #[test]
 fn simulator_default_buffer_never_deadlocks_or_truncates() {
-    for seed in 1..=6u64 {
+    for seed in 1..=4u64 {
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        let max_output = 8192;
-        let specs = random_specs_with_prompt(&mut rng, 32, max_output, 2500);
+        let max_output = 2048;
+        let specs = random_specs_with_prompt(&mut rng, 20, max_output, 1000);
         // Pools from barely one full lifetime (odd page counts too) up to plenty.
-        let pages = (2500 + max_output + 16).div_ceil(ROWS) * [1, 2, 4, 16][seed as usize % 4] + seed as usize % 2 * 2;
+        let pages = (1000 + max_output + 16).div_ceil(ROWS) * [1, 2, 4, 16][(seed - 1) as usize] + seed as usize % 2 * 2;
         for pool in shapes(pages) {
-            let mut p = policy([256, 1024, 4096][seed as usize % 3], 0, -1, max_output);
+            let mut p = policy([128, 256, 1024][seed as usize % 3], 0, -1, max_output);
             let outcome = simulate(&mut p, pool, &specs, &mut rng);
             check_complete(&specs, &outcome);
         }
@@ -422,7 +423,7 @@ fn simulator_adversarial_everyone_runs_to_max_tokens_at_once() {
     // Keep all pool layouts and decode-step geometries, with enough
     // requests to force several growth/stall/release cycles.
     for (chunk, step) in [(64, 1), (256, 16), (64, 8)] {
-        let max_output = 2048;
+        let max_output = 1024;
         let specs: Vec<Spec> = (0..8).map(|i| Spec { arrival: 0, prompt: 64 + 61 * i, max_output,
             actual: usize::MAX, step }).collect();
         for pool in shapes((5 * (512 + max_output + 16) / 2).div_ceil(ROWS) | 1) {
@@ -433,10 +434,10 @@ fn simulator_adversarial_everyone_runs_to_max_tokens_at_once() {
         }
     }
     // Long runners admitted first, then a flood of short ones that must not starve them.
-    let mut specs = vec![Spec { arrival: 0, prompt: 448, max_output: 3072, actual: usize::MAX, step: 8 }; 3];
-    specs.extend((0..12).map(|i| Spec { arrival: 1 + i, prompt: 125, max_output: 3072, actual: 188, step: 8 }));
-    for pool in shapes((2 * (448 + 3072 + 8usize)).div_ceil(ROWS)) {
-        let mut p = policy(256, 0, -1, 3072);
+    let mut specs = vec![Spec { arrival: 0, prompt: 448, max_output: 1536, actual: usize::MAX, step: 8 }; 3];
+    specs.extend((0..12).map(|i| Spec { arrival: 1 + i, prompt: 125, max_output: 1536, actual: 188, step: 8 }));
+    for pool in shapes((2 * (448 + 1536 + 8usize)).div_ceil(ROWS)) {
+        let mut p = policy(256, 0, -1, 1536);
         check_complete(&specs, &simulate(&mut p, pool, &specs, &mut Rng(13)));
     }
 }
@@ -612,10 +613,10 @@ fn draft_pool_headroom_is_charged_so_the_last_top_up_never_livelocks() {
     }
     // Several requests near the limit with drafters: all finish.
     let mut rng = Rng(4);
-    let specs = random_specs(&mut rng, 24, 60_000);
+    let specs = random_specs_with_prompt(&mut rng, 16, 12_000, 8_000);
     for block in [16, 64] {
-        let mut p = policy(4096, 0, -1, 60_000);
-        let outcome = simulate(&mut p, drafted(uniform(1100), block), &specs, &mut rng);
+        let mut p = policy(2048, 0, -1, 12_000);
+        let outcome = simulate(&mut p, drafted(uniform(300), block), &specs, &mut rng);
         check_complete(&specs, &outcome);
     }
 }

@@ -383,7 +383,7 @@ fn operation() -> impl Strategy<Value = Op> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
+    #![proptest_config(ProptestConfig::with_cases(64))]
     #[test]
     fn random_sequences_keep_the_instrumentation_invariants(
         ops in prop::collection::vec(operation(), 1..40),

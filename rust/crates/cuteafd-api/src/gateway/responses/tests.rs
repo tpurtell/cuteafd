@@ -584,9 +584,9 @@ async fn websocket_warmup_and_ephemeral_previous_response() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+        axum::serve(listener, app).tcp_nodelay(true).await.unwrap();
     });
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/v1/responses"))
+    let (mut ws, _) = tokio_tungstenite::connect_async_with_config(format!("ws://{addr}/v1/responses"), None, true)
         .await
         .unwrap();
     for (i, input) in ["warm", "one", "two"].iter().enumerate() {
@@ -853,10 +853,11 @@ async fn pending_websocket_disconnect(pending_count: bool) {
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         axum::serve(listener, crate::gateway::router(gateway))
+            .tcp_nodelay(true)
             .await
             .unwrap();
     });
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/v1/responses"))
+    let (mut ws, _) = tokio_tungstenite::connect_async_with_config(format!("ws://{addr}/v1/responses"), None, true)
         .await
         .unwrap();
     ws.send(tokio_tungstenite::tungstenite::Message::Text(
@@ -1220,8 +1221,8 @@ async fn turn_gate_refuses_turns_on_an_open_socket() {
     let app = crate::gateway::router(Arc::new(gateway));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/v1/responses")).await.unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).tcp_nodelay(true).await.unwrap(); });
+    let (mut ws, _) = tokio_tungstenite::connect_async_with_config(format!("ws://{addr}/v1/responses"), None, true).await.unwrap();
     for (lock, expect) in [(true, "error"), (false, "response.completed")] {
         locked.store(lock, std::sync::atomic::Ordering::SeqCst);
         ws.send(tokio_tungstenite::tungstenite::Message::Text(
@@ -1262,8 +1263,8 @@ async fn websocket_continuation_keeps_additional_tools() {
     let (app, backend, _) = app(vec![vec![text("first"), done()], vec![text("second"), done()]]);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/v1/responses")).await.unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).tcp_nodelay(true).await.unwrap(); });
+    let (mut ws, _) = tokio_tungstenite::connect_async_with_config(format!("ws://{addr}/v1/responses"), None, true).await.unwrap();
     let tools = json!({"type":"additional_tools","role":"developer","tools":[{"type":"namespace","name":"functions","description":"",
         "tools":[{"type":"custom","name":"exec","description":"Run a command."}]}]});
     let mut last = String::new();
@@ -1312,8 +1313,8 @@ async fn full_log_captures_messages_responses_and_websocket_turns() {
     assert!(tape.response_text(1).contains("response.completed"));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/v1/responses")).await.unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).tcp_nodelay(true).await.unwrap(); });
+    let (mut ws, _) = tokio_tungstenite::connect_async_with_config(format!("ws://{addr}/v1/responses"), None, true).await.unwrap();
     for input in ["one", "two"] {
         ws.send(tokio_tungstenite::tungstenite::Message::Text(
             json!({"type":"response.create","model":"alias","input":input,"store":false}).to_string())).await.unwrap();

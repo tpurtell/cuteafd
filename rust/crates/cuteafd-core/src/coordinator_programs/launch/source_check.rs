@@ -58,90 +58,156 @@ const PRECISION_CALLS: [(&str, &str, &str, usize); 4] = [
     ("cuteafd-loader/src/plan/layout/glm5.rs", "native_layout_with_metadata", "select_sparse_mla_manifest", 1),
 ];
 
+const TARGETS: [&str; 6] = [RECORD[0], RECORD[1], PRECISION[0], PRECISION[1], RAW[0], RAW[1]];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Token { Ident(String), Text(String), Punct(char) }
+enum Token<'a> { Ident(&'a str), Text(&'a str), Punct(char) }
+
+#[inline]
+fn is_word_byte(b: u8) -> bool {
+    b == b'_' || b.is_ascii_alphanumeric()
+}
 
 /// Identifiers, string contents and punctuation, without comments, numbers or character literals.
-fn lex(source: &str) -> Result<Vec<(Token, usize)>, String> {
-    let chars: Vec<char> = source.chars().collect();
-    let (mut out, mut at, mut line) = (Vec::new(), 0, 1);
-    let get = |i: usize| chars.get(i).copied();
-    let word = |c: char| c == '_' || c.is_alphanumeric();
-    while let Some(c) = get(at) {
+fn lex(source: &str) -> Result<Vec<(Token<'_>, usize)>, String> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let (mut out, mut at, mut line) = (Vec::with_capacity(len / 6), 0usize, 1usize);
+    while at < len {
+        let b = bytes[at];
         let start = line;
-        if c == '\n' { line += 1; at += 1; }
-        else if c.is_whitespace() { at += 1; }
-        else if c == '/' && get(at + 1) == Some('/') { while get(at).is_some_and(|c| c != '\n') { at += 1; } }
-        else if c == '/' && get(at + 1) == Some('*') {
-            let mut depth = 0;
+        if b == b'\n' { line += 1; at += 1; }
+        else if b == b' ' || b == b'\t' || b == b'\r' { at += 1; }
+        else if b == b'/' && bytes.get(at + 1) == Some(&b'/') {
+            at += 2;
+            while at < len && bytes[at] != b'\n' { at += 1; }
+        } else if b == b'/' && bytes.get(at + 1) == Some(&b'*') {
+            let mut depth = 0usize;
             loop {
-                match (get(at), get(at + 1)) {
-                    (Some('/'), Some('*')) => { depth += 1; at += 2; }
-                    (Some('*'), Some('/')) => { depth -= 1; at += 2; if depth == 0 { break; } }
-                    (Some(c), _) => { line += usize::from(c == '\n'); at += 1; }
-                    (None, _) => return Err(format!("line {start}: unfinished comment")),
+                if at + 1 < len && bytes[at] == b'/' && bytes[at + 1] == b'*' {
+                    depth += 1; at += 2;
+                } else if at + 1 < len && bytes[at] == b'*' && bytes[at + 1] == b'/' {
+                    depth -= 1; at += 2;
+                    if depth == 0 { break; }
+                } else if at < len {
+                    line += usize::from(bytes[at] == b'\n');
+                    at += 1;
+                } else {
+                    return Err(format!("line {start}: unfinished comment"));
                 }
             }
-        } else if word(c) {
+        } else if is_word_byte(b) || b >= 0x80 {
             let first = at;
-            while get(at).is_some_and(word) { at += 1; }
-            let text: String = chars[first..at].iter().collect();
-            let mut hashes = 0;
-            while get(at + hashes) == Some('#') { hashes += 1; }
-            if matches!(text.as_str(), "r" | "br" | "cr") && get(at + hashes) == Some('"') {
+            let first_char = if b < 0x80 { b as char } else { source[at..].chars().next().unwrap() };
+            if b >= 0x80 && !first_char.is_alphanumeric() {
+                if first_char.is_whitespace() {
+                    at += first_char.len_utf8();
+                } else {
+                    out.push((Token::Punct(first_char), start));
+                    at += first_char.len_utf8();
+                }
+                continue;
+            }
+            while at < len {
+                let cur = bytes[at];
+                if cur < 0x80 {
+                    if is_word_byte(cur) { at += 1; } else { break; }
+                } else {
+                    let ch = source[at..].chars().next().unwrap();
+                    if ch == '_' || ch.is_alphanumeric() { at += ch.len_utf8(); } else { break; }
+                }
+            }
+            let text = &source[first..at];
+            let mut hashes = 0usize;
+            while bytes.get(at + hashes) == Some(&b'#') { hashes += 1; }
+            if matches!(text, "r" | "br" | "cr") && bytes.get(at + hashes) == Some(&b'"') {
                 at += hashes + 1;
                 let body = at;
                 loop {
-                    match get(at) {
-                        None => return Err(format!("line {start}: unfinished raw string")),
-                        Some('"') if (1..=hashes).all(|i| get(at + i) == Some('#')) => break,
-                        Some(c) => { line += usize::from(c == '\n'); at += 1; }
+                    if at >= len { return Err(format!("line {start}: unfinished raw string")); }
+                    if bytes[at] == b'"' && (1..=hashes).all(|i| bytes.get(at + i) == Some(&b'#')) {
+                        break;
                     }
+                    line += usize::from(bytes[at] == b'\n');
+                    at += 1;
                 }
-                out.push((Token::Text(chars[body..at].iter().collect()), start));
+                out.push((Token::Text(&source[body..at]), start));
                 at += hashes + 1;
-            } else if text == "r" && hashes == 1 && get(at + 1).is_some_and(word) {
+            } else if text == "r" && hashes == 1 && bytes.get(at + 1).is_some_and(|&nb| is_word_byte(nb) || nb >= 0x80) {
                 at += 1; // a raw identifier (`r#name`): the name follows
-            } else if matches!(text.as_str(), "b" | "c") && get(at) == Some('"')
-                || text == "b" && get(at) == Some('\'') {
+            } else if matches!(text, "b" | "c") && bytes.get(at) == Some(&b'"')
+                || text == "b" && bytes.get(at) == Some(&b'\'') {
                 // The prefix of a byte or C string or a byte character; the literal follows.
-            } else if !c.is_numeric() { out.push((Token::Ident(text), start)); }
-        } else if c == '"' {
+            } else if !first_char.is_numeric() {
+                out.push((Token::Ident(text), start));
+            }
+        } else if b == b'"' {
             at += 1;
-            let mut text = String::new();
+            let body = at;
             loop {
-                match get(at) {
-                    None => return Err(format!("line {start}: unfinished string")),
-                    Some('"') => { at += 1; break; }
-                    Some('\\') => {
-                        let Some(next) = get(at + 1) else { return Err(format!("line {start}: unfinished string")) };
-                        text.extend(['\\', next]); line += usize::from(next == '\n'); at += 2;
+                if at >= len { return Err(format!("line {start}: unfinished string")); }
+                match bytes[at] {
+                    b'"' => { out.push((Token::Text(&source[body..at]), start)); at += 1; break; }
+                    b'\\' => {
+                        if at + 1 >= len { return Err(format!("line {start}: unfinished string")); }
+                        let next = bytes[at + 1];
+                        if next < 0x80 {
+                            line += usize::from(next == b'\n');
+                            at += 2;
+                        } else {
+                            let ch = source[at + 1..].chars().next().unwrap();
+                            at += 1 + ch.len_utf8();
+                        }
                     }
-                    Some(c) => { text.push(c); line += usize::from(c == '\n'); at += 1; }
+                    b'\n' => { line += 1; at += 1; }
+                    _ => { at += 1; }
                 }
             }
-            out.push((Token::Text(text), start));
-        } else if c == '\'' {
-            if get(at + 1) == Some('\\') {
-                at += 3;
-                while get(at).is_some_and(|c| c != '\'' && c != '\n') { at += 1; }
-                if get(at) != Some('\'') { return Err(format!("line {start}: unfinished character")); }
+        } else if b == b'\'' {
+            if bytes.get(at + 1) == Some(&b'\\') {
+                at += 2;
+                if at < len {
+                    let ch = source[at..].chars().next().unwrap();
+                    at += ch.len_utf8();
+                }
+                while at < len && bytes[at] != b'\'' && bytes[at] != b'\n' { at += 1; }
+                if bytes.get(at) != Some(&b'\'') { return Err(format!("line {start}: unfinished character")); }
                 at += 1;
-            } else if get(at + 2) == Some('\'') { at += 3; }
-            else if get(at + 1).is_some_and(word) {
-                at += 1;
-                while get(at).is_some_and(word) { at += 1; } // a lifetime or label
-            } else { return Err(format!("line {start}: unfinished character")); }
-        } else { out.push((Token::Punct(c), start)); at += 1; }
+            } else if at + 1 < len {
+                let ch = source[at + 1..].chars().next().unwrap();
+                let after = at + 1 + ch.len_utf8();
+                if bytes.get(after) == Some(&b'\'') {
+                    at = after + 1;
+                } else if ch == '_' || ch.is_alphanumeric() {
+                    at = after;
+                    while at < len {
+                        let cur = bytes[at];
+                        if cur < 0x80 {
+                            if is_word_byte(cur) { at += 1; } else { break; }
+                        } else {
+                            let c2 = source[at..].chars().next().unwrap();
+                            if c2 == '_' || c2.is_alphanumeric() { at += c2.len_utf8(); } else { break; }
+                        }
+                    }
+                } else {
+                    return Err(format!("line {start}: unfinished character"));
+                }
+            } else {
+                return Err(format!("line {start}: unfinished character"));
+            }
+        } else {
+            out.push((Token::Punct(b as char), start));
+            at += 1;
+        }
     }
     Ok(out)
 }
 
 /// Whether a `cfg` predicate is true only in test builds: `test`, or `all(...)` with one that is.
-fn test_only(tokens: &[(Token, usize)]) -> bool {
+fn test_only(tokens: &[(Token<'_>, usize)]) -> bool {
     match tokens {
-        [(Token::Ident(name), _)] => name == "test",
-        [(Token::Ident(all), _), (Token::Punct('('), _), inner @ .., (Token::Punct(')'), _)] if all == "all" => {
+        [(Token::Ident(name), _)] => *name == "test",
+        [(Token::Ident(all), _), (Token::Punct('('), _), inner @ .., (Token::Punct(')'), _)] if *all == "all" => {
             let (mut depth, mut first) = (0usize, 0);
             for (i, (token, _)) in inner.iter().enumerate() {
                 match token {
@@ -166,13 +232,13 @@ struct Scan {
     modules: Vec<(Vec<String>, Option<String>, bool)>,
 }
 
-fn is(token: Option<&(Token, usize)>, c: char) -> bool { matches!(token, Some((Token::Punct(p), _)) if *p == c) }
-fn ident(token: Option<&(Token, usize)>) -> Option<&str> {
-    match token { Some((Token::Ident(name), _)) => Some(name), _ => None }
+fn is(token: Option<&(Token<'_>, usize)>, c: char) -> bool { matches!(token, Some((Token::Punct(p), _)) if *p == c) }
+fn ident<'a>(token: Option<&(Token<'a>, usize)>) -> Option<&'a str> {
+    match token { Some((Token::Ident(name), _)) => Some(*name), _ => None }
 }
 
 /// The index after the bracket that closes the one at `open`.
-fn close(tokens: &[(Token, usize)], open: usize) -> Result<usize, String> {
+fn close(tokens: &[(Token<'_>, usize)], open: usize) -> Result<usize, String> {
     let mut stack = Vec::new();
     for (i, (token, line)) in tokens.iter().enumerate().skip(open) {
         match token {
@@ -194,12 +260,12 @@ fn scan(source: &str, mut test_file: bool) -> Result<Scan, String> {
     let tokens = lex(source)?;
     let mut out = Scan::default();
     // Each open bracket: which one, the function whose body it starts, the inline module it starts.
-    let mut open: Vec<(char, Option<String>, Option<String>)> = Vec::new();
-    let mut function: Option<(usize, String)> = None;
-    let mut inline: Option<(usize, String)> = None;
+    let mut open: Vec<(char, Option<&str>, Option<&str>)> = Vec::new();
+    let mut function: Option<(usize, &str)> = None;
+    let mut inline: Option<(usize, &str)> = None;
     // Where the current test-only item ends (exclusive), and the attributes before the next item.
     let (mut skip_until, mut at) = (0, 0);
-    let (mut pending_test, mut pending_path): (bool, Option<String>) = (false, None);
+    let (mut pending_test, mut pending_path): (bool, Option<&str>) = (false, None);
     while at < tokens.len() {
         let (token, line) = &tokens[at];
         let inner = is(tokens.get(at + 1), '!');
@@ -208,11 +274,11 @@ fn scan(source: &str, mut test_file: bool) -> Result<Scan, String> {
             let end = close(&tokens, start)?;
             let body = &tokens[start + 1..end - 1];
             let test = match body {
-                [(Token::Ident(cfg), _), (Token::Punct('('), _), predicate @ .., (Token::Punct(')'), _)] if cfg == "cfg" => test_only(predicate),
+                [(Token::Ident(cfg), _), (Token::Punct('('), _), predicate @ .., (Token::Punct(')'), _)] if *cfg == "cfg" => test_only(predicate),
                 // Only the test attributes this repo uses: `#[test]`, `#[tokio::test]` and `#[tokio::test(...)]`.
-                [(Token::Ident(test), _)] => !inner && test == "test",
+                [(Token::Ident(test), _)] => !inner && *test == "test",
                 [(Token::Ident(tokio), _), (Token::Punct(':'), _), (Token::Punct(':'), _), (Token::Ident(test), _), rest @ ..] =>
-                    !inner && tokio == "tokio" && test == "test" && (rest.is_empty() || is(rest.first(), '(')),
+                    !inner && *tokio == "tokio" && *test == "test" && (rest.is_empty() || is(rest.first(), '(')),
                 _ => false,
             };
             if ident(body.first()) == Some("cfg_attr") && body.windows(2).any(|pair| ident(pair.first()) == Some("path") && is(pair.get(1), '=')) {
@@ -224,7 +290,7 @@ fn scan(source: &str, mut test_file: bool) -> Result<Scan, String> {
             } else {
                 pending_test |= test;
                 if let [(Token::Ident(path), _), (Token::Punct('='), _), (Token::Text(file), _)] = body {
-                    if path == "path" { pending_path = Some(file.clone()); }
+                    if *path == "path" { pending_path = Some(*file); }
                 }
             }
             at = end;
@@ -239,9 +305,9 @@ fn scan(source: &str, mut test_file: bool) -> Result<Scan, String> {
         }
         if ident(tokens.get(item)) == Some("mod") && is(tokens.get(item + 2), ';') {
             if let Some(name) = ident(tokens.get(item + 1)) {
-                let mut path: Vec<String> = open.iter().filter_map(|(_, _, module)| module.clone()).collect();
+                let mut path: Vec<String> = open.iter().filter_map(|(_, _, module)| module.map(str::to_owned)).collect();
                 path.push(name.to_owned());
-                out.modules.push((path, pending_path.take(), in_test || pending_test));
+                out.modules.push((path, pending_path.take().map(str::to_owned), in_test || pending_test));
                 pending_test = false;
                 at = item + 3;
                 continue;
@@ -271,33 +337,41 @@ fn scan(source: &str, mut test_file: bool) -> Result<Scan, String> {
         // `pub` comes before the item it belongs to, so keep the item's attributes until the item itself.
         if !matches!(ident(tokens.get(at)), Some("pub")) { pending_test = false; pending_path = None; }
         let in_test = test_file || at < skip_until;
-        match token {
+        match *token {
             Token::Ident(name) => {
                 if name == "fn" {
-                    if let Some(name) = ident(tokens.get(at + 1)) { function = Some((open.len(), name.to_owned())); }
+                    if let Some(name) = ident(tokens.get(at + 1)) { function = Some((open.len(), name)); }
                 } else if name == "mod" {
-                    if let Some(name) = ident(tokens.get(at + 1)) { inline = Some((open.len(), name.to_owned())); }
+                    if let Some(name) = ident(tokens.get(at + 1)) { inline = Some((open.len(), name)); }
                 }
                 if name == "include" && is(tokens.get(at + 1), '!') && ['(', '[', '{'].iter().any(|c| is(tokens.get(at + 2), *c)) {
                     match &tokens[at + 3..close(&tokens, at + 2)? - 1] {
                         [(Token::Text(file), _)] | [(Token::Text(file), _), (Token::Punct(','), _)] =>
-                            out.modules.push((Vec::new(), Some(file.clone()), in_test)),
-                        path if in_test || path.iter().any(|(token, _)| *token == Token::Text("OUT_DIR".into())) => {}
+                            out.modules.push((Vec::new(), Some((*file).to_owned()), in_test)),
+                        path if in_test || path.iter().any(|(token, _)| *token == Token::Text("OUT_DIR")) => {}
                         _ => return Err(format!("line {line}: cannot follow an `include!` of an unknown path")),
                     }
                 }
-                if !in_test && [RECORD, PRECISION, RAW].concat().contains(&name.as_str()) {
-                    let around = open.iter().rev().find_map(|(_, function, _)| function.clone()).unwrap_or_default();
-                    *out.found.entry((around, name.clone())).or_default() += 1;
+                if !in_test && TARGETS.contains(&name) {
+                    let around = open.iter().rev().find_map(|(_, function, _)| *function).unwrap_or_default();
+                    *out.found.entry((around.to_owned(), name.to_owned())).or_default() += 1;
                 }
             }
             Token::Punct(c @ ('(' | '[' | '{')) => {
-                let body = |pending: &mut Option<(usize, String)>| match pending {
-                    Some((depth, _)) if *c == '{' && *depth == open.len() => pending.take().map(|(_, name)| name),
+                let body = |pending: &mut Option<(usize, &'static str)>| -> Option<&'static str> {
+                    let _ = pending;
+                    None
+                };
+                let _ = body;
+                let func = match function {
+                    Some((depth, name)) if c == '{' && depth == open.len() => { function = None; Some(name) }
                     _ => None,
                 };
-                let (function, module) = (body(&mut function), body(&mut inline));
-                open.push((*c, function, module));
+                let module = match inline {
+                    Some((depth, name)) if c == '{' && depth == open.len() => { inline = None; Some(name) }
+                    _ => None,
+                };
+                open.push((c, func, module));
             }
             Token::Punct(c @ (')' | ']' | '}')) => {
                 if !matches!((open.pop().map(|(c, _, _)| c), c), (Some('('), ')') | (Some('['), ']') | (Some('{'), '}')) {
@@ -305,7 +379,7 @@ fn scan(source: &str, mut test_file: bool) -> Result<Scan, String> {
                 }
             }
             Token::Punct(';') => {
-                if function.as_ref().is_some_and(|(depth, _)| *depth == open.len()) { function = None; }
+                if function.is_some_and(|(depth, _)| depth == open.len()) { function = None; }
             }
             _ => {}
         }
@@ -341,12 +415,22 @@ fn child_files((file, owns): &Node, path: &[String], attribute: Option<&str>) ->
 }
 
 /// The files each declaration in a file can mean, and whether it is test code. Every one must have a file.
-fn children(scans: &mut BTreeMap<PathBuf, Scan>, node: &Node, test_file: bool) -> Result<Vec<(Vec<Node>, bool)>, String> {
+fn children(
+    scans: &mut BTreeMap<PathBuf, Scan>,
+    prescanned: &mut BTreeMap<PathBuf, Result<Scan, String>>,
+    node: &Node,
+    test_file: bool,
+) -> Result<Vec<(Vec<Node>, bool)>, String> {
     let file = &node.0;
     let error = |error: String| format!("{}: {error}", file.display());
     if !scans.contains_key(file) {
-        let source = std::fs::read_to_string(file).map_err(|e| error(e.to_string()))?;
-        scans.insert(file.clone(), scan(&source, false).map_err(error)?);
+        let scanned = if let Some(res) = prescanned.remove(file) {
+            res?
+        } else {
+            let source = std::fs::read_to_string(file).map_err(|e| error(e.to_string()))?;
+            scan(&source, false).map_err(error)?
+        };
+        scans.insert(file.clone(), scanned);
     }
     scans[file].modules.iter().map(|(path, attribute, test)| {
         let test = test_file || *test;
@@ -389,6 +473,34 @@ fn production_uses(crates: &Path) -> Result<Vec<(String, String, String, usize)>
         }
         if folder.join("build.rs").is_file() { files.insert(folder.join("build.rs")); }
     }
+    let file_list: Vec<PathBuf> = files.iter().cloned().collect();
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(4)
+        .min(file_list.len().max(1));
+    let mut prescanned: BTreeMap<PathBuf, Result<Scan, String>> = if workers > 1 && file_list.len() >= 16 {
+        let chunk_size = file_list.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = file_list.chunks(chunk_size).map(|chunk| {
+                scope.spawn(move || {
+                    chunk.iter().map(|file| {
+                        let error = |error: String| format!("{}: {error}", file.display());
+                        let res = std::fs::read_to_string(file)
+                            .map_err(|e| error(e.to_string()))
+                            .and_then(|source| scan(&source, false).map_err(error));
+                        (file.clone(), res)
+                    }).collect::<Vec<_>>()
+                })
+            }).collect();
+            let mut map = BTreeMap::new();
+            for handle in handles {
+                for (file, res) in handle.join().unwrap() { map.insert(file, res); }
+            }
+            map
+        })
+    } else {
+        BTreeMap::new()
+    };
     let mut scans = BTreeMap::new();
     let mut pending: Vec<Node> = files.iter().filter(|file| crate_root(crates, file)).map(|file| (file.clone(), Some(true))).collect();
     let (mut production, mut test_roots) = (BTreeSet::new(), BTreeSet::new());
@@ -396,7 +508,7 @@ fn production_uses(crates: &Path) -> Result<Vec<(String, String, String, usize)>
         // Everything production code reaches comes first, whatever order the modules are declared in.
         while let Some(node) = pending.pop() {
             if !production.insert(node.clone()) { continue; }
-            for (found, test) in children(&mut scans, &node, false)? {
+            for (found, test) in children(&mut scans, &mut prescanned, &node, false)? {
                 // If a test declaration can mean more than one file, they are all production code.
                 if test && found.len() == 1 { test_roots.extend(found); } else { pending.extend(found); }
             }
@@ -404,7 +516,7 @@ fn production_uses(crates: &Path) -> Result<Vec<(String, String, String, usize)>
         let (mut tests, mut test_pending) = (BTreeSet::new(), Vec::from_iter(test_roots.iter().cloned()));
         while let Some(node) = test_pending.pop() {
             if !tests.insert(node.clone()) { continue; }
-            for (found, _) in children(&mut scans, &node, true)? {
+            for (found, _) in children(&mut scans, &mut prescanned, &node, true)? {
                 if found.len() == 1 { test_pending.extend(found); } else { pending.extend(found); }
             }
         }

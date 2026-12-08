@@ -107,6 +107,44 @@ pub(super) async fn spawn_server() -> Result<(SocketAddr, oneshot::Sender<()>)> 
     Ok((addr, shutdown_tx))
 }
 
+fn cached_protocol_v2_hidden_payload(row_count: usize) -> Vec<u8> {
+    const CACHED_ROWS: usize = 512;
+    static ROWS: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let table = ROWS.get_or_init(|| {
+        let lut: [[u8; 2]; 257] = std::array::from_fn(|k| {
+            let value = k as f32 / 257.0 - 0.5;
+            ((value.to_bits() >> 16) as u16).to_le_bytes()
+        });
+        let mut out = vec![0u8; CACHED_ROWS * DS4_FLASH_HIDDEN_BF16_BYTES];
+        for row in 0..CACHED_ROWS {
+            let base = row * DS4_FLASH_HIDDEN_BF16_BYTES;
+            let start = (row * 17) % 257;
+            let mut idx = start;
+            for col in 0..DS4_FLASH_HIDDEN_SIZE {
+                let bytes = lut[idx];
+                out[base + col * 2] = bytes[0];
+                out[base + col * 2 + 1] = bytes[1];
+                idx += 1;
+                if idx == 257 { idx = 0; }
+            }
+        }
+        out
+    });
+    if row_count <= CACHED_ROWS {
+        return table[..row_count * DS4_FLASH_HIDDEN_BF16_BYTES].to_vec();
+    }
+    let mut hidden_payload = Vec::with_capacity(row_count * DS4_FLASH_HIDDEN_BF16_BYTES);
+    hidden_payload.extend_from_slice(table);
+    for row in CACHED_ROWS..row_count {
+        for col in 0..DS4_FLASH_HIDDEN_SIZE {
+            let value = ((row * 17 + col) % 257) as f32 / 257.0 - 0.5;
+            let bf16 = (value.to_bits() >> 16) as u16;
+            hidden_payload.extend_from_slice(&bf16.to_le_bytes());
+        }
+    }
+    hidden_payload
+}
+
 pub(super) fn protocol_v2_request(
     request_id: u64,
     row_count: usize,
@@ -135,14 +173,7 @@ pub(super) fn protocol_v2_request(
             gate_weight: 0.375,
         });
     }
-    let mut hidden_payload = Vec::with_capacity(row_count * DS4_FLASH_HIDDEN_BF16_BYTES);
-    for row in 0..row_count {
-        for col in 0..DS4_FLASH_HIDDEN_SIZE {
-            let value = ((row * 17 + col) % 257) as f32 / 257.0 - 0.5;
-            let bf16 = (value.to_bits() >> 16) as u16;
-            hidden_payload.extend_from_slice(&bf16.to_le_bytes());
-        }
-    }
+    let hidden_payload = cached_protocol_v2_hidden_payload(row_count);
     ExpertProtocolV2Request::new(
         request_id,
         0x51CE,

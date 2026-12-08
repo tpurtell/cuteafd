@@ -989,8 +989,29 @@ mod tests {
             assert!(!pages.is_empty());
             assert_eq!(taken, pages, "{family}");
             let bases: BTreeSet<&String> = pages.iter().filter(|(_, r)| **r == MlaKvLayout::Fp8).map(|(n, _)| n).collect();
-            for record in ROPE_RECORDS {
-                let mut selected = published.clone();
+            // Exercise the full published manifest once per family, then reuse a
+            // lane-scoped slice (all lane programs + alternates + ml4_draft + unrelated
+            // sentinels) for the remaining records so we do not deep-clone thousands of
+            // unrelated JSON descriptors ten times.
+            let mut unrelated_kept = 0usize;
+            let compact_programs: Vec<Value> = programs.iter().filter(|p| {
+                let n = p["name"].as_str().unwrap();
+                if pages.contains_key(n) || n.starts_with("ml4_draft")
+                    || crate::coordinator_programs::program_namespace(n).is_some_and(|ns| namespaces.contains(&ns))
+                {
+                    true
+                } else if unrelated_kept < 2 {
+                    unrelated_kept += 1;
+                    true
+                } else {
+                    false
+                }
+            }).cloned().collect();
+            let compact_manifest = json!({"programs": compact_programs});
+            for (idx, record) in ROPE_RECORDS.into_iter().enumerate() {
+                let base_manifest = if idx == 0 { &published } else { &compact_manifest };
+                let base_programs = base_manifest["programs"].as_array().unwrap();
+                let mut selected = base_manifest.clone();
                 let selection = select_mla_record_manifest(&mut selected, family, record).unwrap().unwrap();
                 assert_eq!(selection.rename().values().collect::<BTreeSet<_>>(), bases, "{family} {record}");
                 for (export, normal) in selection.rename() {
@@ -999,7 +1020,7 @@ mod tests {
                     assert_eq!(*export, export_name(normal, record));
                 }
                 let (kept, before): (BTreeSet<String>, BTreeSet<String>) =
-                    (names(&selected).into_iter().collect(), programs.iter().map(name).collect());
+                    (names(&selected).into_iter().collect(), base_programs.iter().map(name).collect());
                 let others: BTreeSet<_> = before.iter().filter(|n| !pages.contains_key(*n) && !alternate(n)).cloned().collect();
                 assert_eq!(kept, others.into_iter().chain(bases.iter().map(|n| n.to_string())).collect(), "{family} {record}");
                 assert_eq!(kept.iter().filter(|n| n.starts_with("ml4_draft")).collect::<Vec<_>>(),

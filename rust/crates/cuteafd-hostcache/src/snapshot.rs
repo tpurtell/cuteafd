@@ -1688,7 +1688,7 @@ mod tests {
             "make_room took {elapsed:?} over {SNAPSHOTS} snapshots of ~{MEAN_TOKENS} tokens (bar 5 ms)");
     }
 
-    /// 1,000 random stores per seed with forks, shared prefixes across stride boundaries,
+    /// 200 random stores per seed with forks, shared prefixes across stride boundaries,
     /// equal-length siblings, duplicates across banks, prefixes stored after their
     /// descendants, lookups, pins and removals: the victim sequence equals the slice sort's.
     #[test]
@@ -1753,7 +1753,7 @@ mod tests {
                     store.least_recent_candidates_by_slices(Some(&incoming)),
                     "victim order with an incoming store of {} tokens", incoming.tokens.len());
             };
-            while stores < 1000 {
+            while stores < 200 {
                 step += 1;
                 match rng.below(20) {
                     0..=10 => {

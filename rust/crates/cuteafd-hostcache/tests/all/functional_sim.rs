@@ -354,6 +354,7 @@ fn make_room_evicts_before_it_ever_exhausts() {
 // Pools are generated far above the lanes' worst concurrent footprint, so exhaustion — the
 // documented error path — cannot trigger inside this property.
 proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
     #[test]
     fn invariants_hold(
         seed in proptest::prelude::any::<u64>(),

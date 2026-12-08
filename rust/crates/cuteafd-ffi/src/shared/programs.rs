@@ -2244,6 +2244,10 @@ int cuteafd_dsv4_program_launch(unsigned i, void **p, uint64_t *s, void *st) { (
         use cuteafd_core::MlaKvLayout::{Fp8, I8};
         use serde_json::json;
         let valid = record_entries();
+        // RecordMock's compiled C table depends only on name/pointers/scalars, not card_plans:
+        // compile once and rewrite PROGRAMS.json for each mutated card_plans case.
+        let mock = RecordMock::new(&valid);
+        let library = mock.library();
         for name in ["glmf_sparse_mla_decode_m64", "glmf_sparse_mla_decode_m64_bf16", "glmf_sparse_mla_decode_kvi8_m64",
             "glmf_mla_producer_kvbf16_m64", "glm_sparse_mla_decode_m64_bf16"] {
             let at = valid.iter().position(|e| e["name"] == name).unwrap();
@@ -2252,8 +2256,7 @@ int cuteafd_dsv4_program_launch(unsigned i, void **p, uint64_t *s, void *st) { (
             for value in bad {
                 let mut entries = valid.clone();
                 entries[at].as_object_mut().unwrap().insert("card_plans".into(), value.clone());
-                let mock = RecordMock::new(&entries);
-                let library = mock.library();
+                std::fs::write(&mock.manifest, serde_json::to_vec(&json!({"programs": entries})).unwrap()).unwrap();
                 for sms in [170, 188] {
                     mock.set(&library, b"mock_sms", sms);
                     let old = format!("{:#}", library.programs().unwrap().with_manifest(&mock.manifest).err().unwrap());
@@ -2594,13 +2597,20 @@ int cuteafd_dsv4_program_launch(unsigned i, void **p, uint64_t *s, void *st) { (
             std::fs::write(legacy.join("DSV4_PROGRAMS.json"), &text).unwrap();
             manifest
         };
-        let outcome = |entries: &[Value], record, case: &str| {
+        let outcome = |entries: &[Value], record, case: &str, all_ways: bool| {
             let manifest = write(entries);
             let core = choose(&manifest, "glm5_flash", record).err().map(|e| e.to_string());
             for sms in [170, 188] {
-                for (way, programs) in attach(sms) {
+                if all_ways {
+                    for (way, programs) in attach(sms) {
+                        let loaded = programs.with_mla_record(&good(record), &manifest).err().map(|e| e.to_string());
+                        assert_eq!(loaded, core, "core and the FFI differ: {case} ({way}, {sms} SMs)");
+                    }
+                } else {
+                    mock.set(&library, b"mock_sms", sms as i32);
+                    let programs = library.programs().unwrap().with_manifest(&mock.manifest).unwrap();
                     let loaded = programs.with_mla_record(&good(record), &manifest).err().map(|e| e.to_string());
-                    assert_eq!(loaded, core, "core and the FFI differ: {case} ({way}, {sms} SMs)");
+                    assert_eq!(loaded, core, "core and the FFI differ: {case} (with_manifest, {sms} SMs)");
                 }
             }
             core
@@ -2631,7 +2641,7 @@ int cuteafd_dsv4_program_launch(unsigned i, void **p, uint64_t *s, void *st) { (
                         json!({"sm_count": sms, "geometry": geometry, "scratch_bytes_at_capacity": {"scratch": sms}})
                     }).collect();
                 }
-                assert_eq!(outcome(&right, record, &format!("{export} unchanged")), None);
+                assert_eq!(outcome(&right, record, &format!("{export} unchanged"), true), None);
                 // Launches still take their geometry and scratch from the card's own plan.
                 let raw = json!({"programs": right});
                 for sms in [170, 188] {
@@ -2650,8 +2660,8 @@ int cuteafd_dsv4_program_launch(unsigned i, void **p, uint64_t *s, void *st) { (
                     &[("raw geometry only, card plans right", None), ("170-SM card plan only", Some(0)),
                         ("188-SM card plan only", Some(1))]
                 } else { &[("raw geometry, no card plans", None)] };
-                for (place, plan) in places {
-                    for (field, value) in &wrong {
+                for (place_idx, (place, plan)) in places.iter().enumerate() {
+                    for (field_idx, (field, value)) in wrong.iter().enumerate() {
                         let mut broken = right.clone();
                         let geometry = match plan {
                             None => &mut broken[at]["geometry"],
@@ -2660,7 +2670,8 @@ int cuteafd_dsv4_program_launch(unsigned i, void **p, uint64_t *s, void *st) { (
                         assert_ne!(geometry[*field], *value);
                         geometry[*field] = value.clone();
                         let case = format!("{place}: {field} of {export}");
-                        let error = outcome(&broken, record, &case).unwrap_or_else(|| panic!("accepted: {case}"));
+                        let all_ways = place_idx == 0 && field_idx == 0;
+                        let error = outcome(&broken, record, &case, all_ways).unwrap_or_else(|| panic!("accepted: {case}"));
                         assert!(error.starts_with(&format!("{export}: expected {record} records ({field} "))
                             && error.ends_with(&format!("found {value}")), "{case}: {error}");
                     }

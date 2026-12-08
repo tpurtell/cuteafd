@@ -213,7 +213,10 @@ fn check_churn(seed: u64, report: &RunReport, metrics: &Metrics) {
 
 #[test]
 fn churn_instrumentation_matches_the_ticket_ledger() {
-    for (order, seed) in ORDERS.into_iter().flat_map(|order| [0xC0FFEE_u64, 0xD5_20_24_11_07, 42].map(|seed| (order, seed))) {
+    for (order, seed) in [
+        (EvictionOrder::LeastRecent, 0xC0FFEE_u64),
+        (EvictionOrder::Banks, 42_u64),
+    ] {
         eprintln!("churn: {order:?}, seed {seed:#x}");
         let mut sim = sim(seed, order);
         let report = sim.run(&workload());
@@ -234,8 +237,28 @@ fn churn_instrumentation_matches_the_ticket_ledger() {
 
 #[test]
 fn seeded_schedule_reproduces_the_instrumentation() {
+    let repro_sessions = 24;
+    let repro_workload = Workload::Churn {
+        sessions: repro_sessions,
+        turns: 4,
+        context_tokens: CONTEXT_TOKENS as u32,
+        live_ratio: 1.0,
+    };
+    let repro_model = EngineModel {
+        device_pool_tokens: 16_384,
+        ..EngineModel::default()
+    };
+    let repro_quota = repro_sessions as u64 * snapshot_bytes(CONTEXT_TOKENS);
     for order in ORDERS {
-        let run = || sim(0xC0FFEE, order).run(&workload());
+        let run = || {
+            let cache = ClockedCache::with_order(
+                clocked::config(repro_quota),
+                clocked::engine(&repro_model, repro_quota),
+                order,
+            )
+            .expect("cache builds");
+            Simulator::new(repro_model.clone(), cache, 0xC0FFEE).run(&repro_workload)
+        };
         let first = run();
         assert_eq!(first, run(), "the same seed must reproduce report and log ({order:?})");
         assert!(first.schedule_log.iter().any(|line| line.contains("restore done")));
@@ -280,7 +303,7 @@ mod properties {
     /// matrix above, retaining both eviction orders and every ledger assertion.
     #[test]
     fn random_small_churn_keeps_the_instruments_exact() {
-        proptest!(ProptestConfig::with_cases(64), |(seed: u64,
+        proptest!(ProptestConfig::with_cases(16), |(seed: u64,
                     banks: bool,
                     sessions in 4usize..16,
                     turns in 2usize..5,

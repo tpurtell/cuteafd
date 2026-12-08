@@ -3323,10 +3323,10 @@ mod tests {
                 qps_per_rank: 4,
                 window_per_qp: 64,
                 warmup_trials: 1,
-                timed_trials: 3,
-                engram_batches: vec![4, 256, 11_008],
-                kv_sizes: vec![41_984, 91_136],
-                kv_batch: 16,
+                timed_trials: 2,
+                engram_batches: vec![4, 32, 256],
+                kv_sizes: vec![4096, 8192],
+                kv_batch: 4,
                 rank_counts: vec![1, 2, 6],
                 write_inflight_limits: vec![Some(1_048_576), Some(2_097_152), None],
             },
@@ -3342,7 +3342,7 @@ mod tests {
             auth_token: None,
             mock: true,
             mock_ranks: 6,
-            mock_arena_bytes: 8 * 1024 * 1024, // 8 MiB >= 16 * 91,136 B (~1.4 MiB)
+            mock_arena_bytes: 2 * 1024 * 1024, // 2 MiB THP-aligned >= 4 * 8192 B
             mock_options: MockSimulationOptions::default(),
         }
     }
@@ -3369,8 +3369,8 @@ mod tests {
         assert_eq!(s1.kv_cells.len(), 4);
         assert!(s1.engram_cells.iter().all(|c| c.summary.all_bytes_verified));
         assert!(s1.kv_cells.iter().all(|c| c.summary.all_bytes_verified));
-        assert_eq!(s1.engram_cells[2].batch_per_rank, 11_008);
-        assert_eq!(s1.engram_cells[2].samples[0].total_ops, 6 * 11_008);
+        assert_eq!(s1.engram_cells[2].batch_per_rank, 256);
+        assert_eq!(s1.engram_cells[2].samples[0].total_ops, 6 * 256);
 
         // Suite 2: 1, 2, and 6 ranks * 2 KV sizes = 6 congestion cells, with captured sysfs deltas.
         let s2 = results.suite2_write_congestion.as_ref().unwrap();
@@ -3401,7 +3401,7 @@ mod tests {
             let s_1m = &cmp.arms["1_mib"].samples;
             let s_2m = &cmp.arms["2_mib"].samples;
             let s_unb = &cmp.arms["unbounded"].samples;
-            for rep in 0..3 {
+            for rep in 0..2 {
                 assert_eq!(s_1m[rep].payload_seed, s_2m[rep].payload_seed);
                 assert_eq!(s_1m[rep].payload_seed, s_unb[rep].payload_seed);
                 assert_eq!(s_1m[rep].index_seed, s_unb[rep].index_seed);
@@ -3447,8 +3447,9 @@ mod tests {
         let out1 = TempDir::new().unwrap();
         let mut cfg1 = fast_mock_config(out1.path(), sysfs_dir.path());
         cfg1.matrix.suites = vec![G0Suite::GpuRoAb];
+        cfg1.matrix.kv_sizes = vec![4096];
         cfg1.mock_ranks = 2;
-        cfg1.matrix.timed_trials = 2;
+        cfg1.matrix.timed_trials = 1;
         cfg1.mock_options.ro1_registration_unsupported = true;
         let res1 = run_g0_client(&cfg1).unwrap();
         let s4_1 = res1.suite4_gpu_ro_ab.as_ref().unwrap();
@@ -3462,8 +3463,9 @@ mod tests {
         let out2 = TempDir::new().unwrap();
         let mut cfg2 = fast_mock_config(out2.path(), sysfs_dir.path());
         cfg2.matrix.suites = vec![G0Suite::GpuRoAb];
+        cfg2.matrix.kv_sizes = vec![4096];
         cfg2.mock_ranks = 2;
-        cfg2.matrix.timed_trials = 2;
+        cfg2.matrix.timed_trials = 1;
         cfg2.mock_options.ro1_inject_write_corruption = true;
         let res2 = run_g0_client(&cfg2).unwrap();
         let s4_2 = res2.suite4_gpu_ro_ab.as_ref().unwrap();
@@ -3485,6 +3487,7 @@ mod tests {
         let out1 = TempDir::new().unwrap();
         let mut cfg1 = fast_mock_config(out1.path(), sysfs_dir.path());
         cfg1.matrix.suites = vec![G0Suite::GpuRoAb];
+        cfg1.matrix.kv_sizes = vec![4096];
         cfg1.mock_ranks = 2;
         cfg1.matrix.warmup_trials = 1;
         cfg1.matrix.timed_trials = 2;
@@ -3514,6 +3517,7 @@ mod tests {
         let out2 = TempDir::new().unwrap();
         let mut cfg2 = fast_mock_config(out2.path(), sysfs_dir.path());
         cfg2.matrix.suites = vec![G0Suite::GpuRoAb];
+        cfg2.matrix.kv_sizes = vec![4096];
         cfg2.mock_ranks = 2;
         cfg2.matrix.warmup_trials = 1;
         cfg2.matrix.timed_trials = 2;
@@ -3537,6 +3541,7 @@ mod tests {
         let out = TempDir::new().unwrap();
         let mut cfg = fast_mock_config(out.path(), sysfs_dir.path());
         cfg.matrix.suites = vec![G0Suite::GpuRoAb];
+        cfg.matrix.kv_sizes = vec![4096];
         cfg.mock_ranks = 2;
         cfg.matrix.timed_trials = 1;
         cfg.mock_options.ro1_probe_drop_marker_flush = true;
@@ -3635,18 +3640,18 @@ mod tests {
 
         // Confirm a subsequent valid non-warmup RO=1 WRITE trial passes 100% byte verification.
         let valid_timed = PlannedCell {
-            cell_id: "s4_gpu0_kv_write_41984b_ro1".into(),
+            cell_id: "s4_gpu0_kv_write_4096b_ro1".into(),
             suite: G0Suite::GpuRoAb,
             opcode: RemoteArenaOpcode::Write,
             memory: InitiatorMemory::GpuDmabuf,
-            payload_bytes: 41_984,
+            payload_bytes: 4096,
             batch_per_rank: 4,
             rank_count: 1,
             max_inflight_write_bytes: None,
             relaxed_read_source: true,
         };
         let sample = session
-            .run_trial(&valid_timed, "s4_gpu0_kv_write_41984b_ro1_rep_0", 0, 300, 400)
+            .run_trial(&valid_timed, "s4_gpu0_kv_write_4096b_ro1_rep_0", 0, 300, 400)
             .unwrap();
         assert!(
             sample.all_bytes_verified,

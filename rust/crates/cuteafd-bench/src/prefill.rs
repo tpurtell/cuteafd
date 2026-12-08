@@ -195,7 +195,6 @@ mod tests {
         use std::io::{BufRead, BufReader, Read, Write};
         use serde_json::{json, Value};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
         let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop = done.clone();
@@ -213,28 +212,25 @@ mod tests {
         let server = std::thread::spawn(move || {
             let mut requests = 0;
             let mut prefix = None;
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                let (mut socket, _) = match listener.accept() {
-                    Ok(connection) => connection,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(std::time::Duration::from_millis(1)); continue;
-                    }
-                    Err(e) => panic!("{e}"),
-                };
+            let mut line = String::new();
+            let mut bytes = Vec::new();
+            while let Ok((mut socket, _)) = listener.accept() {
+                if stop.load(std::sync::atomic::Ordering::Relaxed) { break; }
                 socket.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
                 let mut reader = BufReader::new(&mut socket);
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 { continue; }
                 assert!(line.starts_with("POST /v1/bench/count_tokens "));
                 let mut length = 0;
                 loop {
                     line.clear(); reader.read_line(&mut line).unwrap();
                     if line == "\r\n" { break; }
-                    if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
                         length = value.trim().parse::<usize>().unwrap();
                     }
                 }
-                let mut bytes = vec![0; length]; reader.read_exact(&mut bytes).unwrap();
+                bytes.resize(length, 0);
+                reader.read_exact(&mut bytes).unwrap();
                 let body: Value = serde_json::from_slice(&bytes).unwrap();
                 assert_eq!(body["thinking"]["type"], "disabled");
                 let text = body["messages"][0]["content"].as_str().unwrap();
@@ -248,7 +244,9 @@ mod tests {
         });
         let client = Client::new(&format!("http://{address}"), None, Default::default());
         let result = prompt(&client, 99, 300, CARD_TOKENS, "Reply with the single word OK.");
+        drop(client);
         done.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(address);
         let requests = server.join().unwrap();
         if !exact {
             assert_eq!(requests, 1, "estimated counts must not drive the sizing search");
