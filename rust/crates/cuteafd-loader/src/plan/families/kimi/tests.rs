@@ -1438,10 +1438,16 @@ fn plain_k3_views_and_installed_planner_charge_match_option_b_split_contract() -
 
     // Both plain K3 original and plain K3 Core-K6 open with CoreView::Original and refuse explicit
     // compact views; only Core-K6 carries split core projections.
-    for (label, dir, expected_split) in [("K3 original", plain.path(), false), ("K3 Core-K6", split.path(), true)] {
-        let view = CheckpointView::select(dir, CoreView::Original)?;
-        assert_eq!(crate::families::kimi_k3::core::CoreInventory::view_has_split_core(&view)?, expected_split, "{label}");
-        let model = Model::open(&Checkpoint::open_view(&view)?)?;
+    let plain_view = CheckpointView::select(plain.path(), CoreView::Original)?;
+    let split_view = CheckpointView::select(split.path(), CoreView::Original)?;
+    let plain_input = testing::BudgetedPlanInput::open_view(&plain_view)?;
+    let split_input = testing::BudgetedPlanInput::open_view(&split_view)?;
+    for (label, dir, view, input, expected_split) in [
+        ("K3 original", plain.path(), &plain_view, &plain_input, false),
+        ("K3 Core-K6", split.path(), &split_view, &split_input, true),
+    ] {
+        assert_eq!(crate::families::kimi_k3::core::CoreInventory::view_has_split_core(view)?, expected_split, "{label}");
+        let model = Model::open(input.checkpoint())?;
         assert_eq!(model.core.has_split_core(), expected_split, "{label}");
         for compact in [CoreView::K6Compact, CoreView::K8Compact, CoreView::Fp8Compact] {
             assert!(CheckpointView::select(dir, compact).is_err(),
@@ -1472,9 +1478,8 @@ fn plain_k3_views_and_installed_planner_charge_match_option_b_split_contract() -
         }
     }).to_string())?;
 
-    let code_bytes = |dir: &std::path::Path, mla_kv: MlaKvLayout, draft: Option<&std::path::Path>,
+    let code_bytes = |input: &testing::BudgetedPlanInput, mla_kv: MlaKvLayout, draft: Option<&std::path::Path>,
                       draft_kv: MlaKvLayout| -> Result<Vec<u64>> {
-        let input = testing::BudgetedPlanInput::open(dir)?;
         let mut options = with_layout(6, Some(192 << 30));
         options.attention_placement = Some(AttentionPlacement::Context);
         let layout = options.layout.as_mut().unwrap();
@@ -1496,12 +1501,12 @@ fn plain_k3_views_and_installed_planner_charge_match_option_b_split_contract() -
 
     // 2-RTX K3 plain original: 138 names -> 50 MiB; 2-RTX K3 Core-K6 split: 150 names -> 52 MiB.
     for kv in [MlaKvLayout::Fp8] {
-        assert_eq!(code_bytes(plain.path(), kv, None, MlaKvLayout::Fp8)?, vec![50 * MIB, 50 * MIB], "plain {kv}");
-        assert_eq!(code_bytes(split.path(), kv, None, MlaKvLayout::Fp8)?, vec![52 * MIB, 52 * MIB], "split {kv}");
+        assert_eq!(code_bytes(&plain_input, kv, None, MlaKvLayout::Fp8)?, vec![50 * MIB, 50 * MIB], "plain {kv}");
+        assert_eq!(code_bytes(&split_input, kv, None, MlaKvLayout::Fp8)?, vec![52 * MIB, 52 * MIB], "split {kv}");
         // Absent with requested i8 draft behaves identically to absent with fp8 draft.
-        assert_eq!(code_bytes(split.path(), kv, None, MlaKvLayout::I8)?, vec![52 * MIB, 52 * MIB], "split {kv} absent i8");
+        assert_eq!(code_bytes(&split_input, kv, None, MlaKvLayout::I8)?, vec![52 * MIB, 52 * MIB], "split {kv} absent i8");
         // Mixed float target + active MLA i8 draft on split K3: 124 names -> 48 MiB.
-        assert_eq!(code_bytes(split.path(), kv, Some(dflash_dir.path()), MlaKvLayout::I8)?,
+        assert_eq!(code_bytes(&split_input, kv, Some(dflash_dir.path()), MlaKvLayout::I8)?,
             vec![48 * MIB, 48 * MIB], "split {kv} + MLA i8");
     }
 
@@ -1513,7 +1518,6 @@ fn plain_k3_views_and_installed_planner_charge_match_option_b_split_contract() -
     let trimmed_dir = tempfile::tempdir()?;
     let trimmed_path = trimmed_dir.path().join("PROGRAMS.json");
     std::fs::write(&trimmed_path, trimmed.to_string())?;
-    let input = testing::BudgetedPlanInput::open(split.path())?;
     let mut options = with_layout(6, Some(192 << 30));
     options.attention_placement = None;
     let layout = options.layout.as_mut().unwrap();
@@ -1524,7 +1528,7 @@ fn plain_k3_views_and_installed_planner_charge_match_option_b_split_contract() -
     layout.mla_kv = MlaKvLayout::Bf16;
     layout.context_tokens = 262_144;
     layout.onboard = Some(OnboardSetting::Layers(0));
-    let refused = input.plan(&options)?;
+    let refused = split_input.plan(&options)?;
     assert!(!refused.placement_supported, "1-GPU plan without kda_output_h96 must refuse");
     let hints = refused.hints.iter().map(|h| h.what.as_str()).collect::<Vec<_>>().join(" | ");
     assert!(hints.contains("missing required split program") && hints.contains("kda_output_h96"), "{hints}");

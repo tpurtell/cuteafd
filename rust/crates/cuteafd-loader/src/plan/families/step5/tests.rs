@@ -1492,6 +1492,7 @@ fn prefill_selection_preserves_overrides_and_never_retries_on_capacity() {
     for (kind, gpus, sparks) in [("nvfp4", 1, 4)] {
         let snapshot = snapshot(kind);
         let manifest = native_manifest(snapshot.path());
+        let input = testing::BudgetedPlanInput::open(snapshot.path()).unwrap();
         for (unit, waves) in [(0, 0), (1024, 2)] {
             let shape = crate::serving_capacity::prefill_waves::prefill_shape(sparks,
                 crate::plan::Family::prefill_limits(&super::STEP5),
@@ -1500,7 +1501,7 @@ fn prefill_selection_preserves_overrides_and_never_retries_on_capacity() {
                     reserve_rows: None,
                 }).unwrap();
             let (expected_unit, expected_waves, expected_span) = (shape.unit_rows, shape.waves, shape.span_rows);
-            let report = plan::plan(snapshot.path(), &PlanOptions {
+            let report = input.plan(&PlanOptions {
                 placement: ExpertPlacement::from_spark_ranks(sparks),
                 draft_ownership: Some(spec::DraftOwnership::None),
                 layout: Some(layout::LayoutOptions {

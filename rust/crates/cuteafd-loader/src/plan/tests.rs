@@ -6995,17 +6995,20 @@ fn step5_auto_pool_and_count_admission_preserve_one_recipe() {
             workspace_manifest: Some(manifest), ..Default::default()
         }), ..sparks(3) };
     let unset = plan_spark_count(dir.path(), &options, 3, Some(3)).unwrap();
+    // Retain the public path entry above, but reuse the complete immutable
+    // checkpoint inventory across the remaining options.
+    let input = BudgetedPlanInput::open(dir.path()).unwrap();
     let mut zero = options.clone();
     zero.layout.as_mut().unwrap().pool_tokens = Some(0);
-    let automatic = plan_spark_count(dir.path(), &zero, 3, Some(3)).unwrap();
+    let automatic = input.plan_spark_count(&zero, 3, Some(3)).unwrap();
     assert!(automatic.wip_launchable(), "{}", render(&automatic));
     assert_eq!(automatic.memory_layout.as_ref().unwrap().pool_tokens,
         unset.memory_layout.as_ref().unwrap().pool_tokens);
     assert_eq!(automatic.prefill_unit_rows, unset.prefill_unit_rows);
     // One typed refusal: the first solve's, not a smaller-prefill-reserve retry.
     zero.layout.as_mut().unwrap().pool_tokens = Some(64);
-    let direct = plan(dir.path(), &zero).unwrap();
-    let counted = plan_spark_count(dir.path(), &zero, 3, Some(3)).unwrap();
+    let direct = input.plan(&zero).unwrap();
+    let counted = input.plan_spark_count(&zero, 3, Some(3)).unwrap();
     assert!(!counted.wip_launchable());
     assert_eq!(direct.prefill_unit_rows, counted.prefill_unit_rows);
     for hint in &direct.hints {
