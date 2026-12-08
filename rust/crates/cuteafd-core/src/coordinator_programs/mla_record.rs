@@ -966,9 +966,11 @@ mod tests {
         let programs = published["programs"].as_array().unwrap();
         let name = |p: &Value| p["name"].as_str().unwrap().to_owned();
         let alternate = |name: &str| matches!(sparse_mla_precision_stem(name), Some((_, AttentionPrecision::Bf16)));
-        let sizes: BTreeMap<u64, MlaKvLayout> = ROPE_RECORDS.into_iter().chain([MlaKvLayout::Fp8])
-            .flat_map(|r| [(r.record_bytes() as u64, r)].into_iter()
-                .chain((stored_record(r, false) == r).then(|| (r.nope_record_bytes() as u64, r)))).collect();
+        // Keyed by page bytes: a BMS page ends in its block headers, so its stride is no whole
+        // number of records.
+        let sizes: BTreeMap<u64, MlaKvLayout> = ROPE_RECORDS.into_iter().chain(BMS_RECORDS).chain([MlaKvLayout::Fp8])
+            .flat_map(|r| [(r.page_bytes(64, PAGE_ROWS as usize) as u64, r)].into_iter()
+                .chain((stored_record(r, false) == r).then(|| (r.page_bytes(0, PAGE_ROWS as usize) as u64, r)))).collect();
         for (lane, family, namespaces) in [
             (Lane::Glm, "glm5", &["glm", "glm2", "glm_stage", "glm2_stage"][..]),
             (Lane::Ml4, "mistral_large4", &["ml4", "ml42"])] {
@@ -977,10 +979,11 @@ mod tests {
                 let name = name(program);
                 assert!(!matches!(listed_in(lane, &name), Listed::UnknownTag), "{name}");
                 let owned = crate::coordinator_programs::program_namespace(&name).is_some_and(|n| namespaces.contains(&n));
-                if !owned || name.starts_with("ml4_draft") || alternate(&name) { continue; }
+                // A BMS seal (`{glm,ml4}_mla_bms_*`) belongs to no listed base: every launch keeps it.
+                if !owned || name.starts_with("ml4_draft") || alternate(&name) || name.contains("_mla_bms_") { continue; }
                 let record = program["pointers"].as_array().unwrap().iter().find_map(|pointer| {
                     let bytes = pointer["shape"].as_str()?.strip_prefix("[pages,")?.strip_suffix(']')?.parse::<u64>().ok()?;
-                    sizes.get(&(bytes / PAGE_ROWS)).copied().filter(|_| bytes % PAGE_ROWS == 0)
+                    sizes.get(&bytes).copied()
                 });
                 if let Some(record) = record { pages.insert(name, record); }
             }

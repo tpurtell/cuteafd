@@ -94,12 +94,14 @@ fn bms_setup(args: &EngineArgs) -> bms::Setup {
 /// admitted for them). An explicit wider wave count or `--decode-graph-buckets on` stays as
 /// given, and the launch gate refuses it naming the setting.
 fn resolve_bms(args: &mut EngineArgs) {
-    if !args.mla_kv_cache.is_bms() { return; }
-    if args.prefill_waves == 0 { args.prefill_waves = 1; }
-    if args.decode_graphs {
-        tracing::info!(record = %args.mla_kv_cache, "BMS latent pages decode without CUDA graphs");
-        args.decode_graphs = false;
+    if args.mla_kv_cache.is_bms() {
+        if args.prefill_waves == 0 { args.prefill_waves = 1; }
+        if args.decode_graphs {
+            tracing::info!(record = %args.mla_kv_cache, "BMS latent pages decode without CUDA graphs");
+            args.decode_graphs = false;
+        }
     }
+    cuteafd_bench::context::set_resolved("decode-graphs", if args.decode_graphs { "true" } else { "false" });
 }
 
 impl EngineArgs {

@@ -389,6 +389,11 @@ fn selected_by_hand(manifest: &Value, record: MlaKvLayout) -> Value {
     let mut expected = manifest.clone();
     expected["programs"].as_array_mut().unwrap().retain_mut(|program| {
         let old = name(program).to_owned();
+        // GLM Flash's BMS record exports (#419: the `_kvi4m` writers and readers of listed bases)
+        // are only an `i4m` launch's. Its seals (`glmf_mla_bms_*`) belong to no listed base and
+        // stay in every launch, as every unrelated program does.
+        if old.starts_with("glmf") && !old.starts_with("glmf_mla_bms_")
+            && (old.contains("_kvi4m_") || old.ends_with("_kvi4m")) { return false; }
         if let Some((_, r, base)) = all.iter().find(|(export, ..)| *export == old) {
             if *r != record { return false; }
             program["name"] = base.as_str().into();

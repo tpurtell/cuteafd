@@ -37,6 +37,21 @@ pub struct Layout {
 impl Layout {
     fn pointers(self) -> &'static [&'static str] {
         match self.kind {
+            // A BMS page writer (#419) also stages its open page's rows: the fused K1 writer
+            // contract (`staging`, `staging_slots`, `launch_rows`).
+            Kind::RankPack if self.record.is_bms() => &[
+                "qkv",
+                "q_norm",
+                "kv_norm",
+                "positions",
+                "slots",
+                "cos_sin",
+                "q_resid",
+                "cache",
+                "staging",
+                "staging_slots",
+                "launch_rows",
+            ],
             Kind::RankPack => &[
                 "qkv",
                 "q_norm",
@@ -65,6 +80,15 @@ impl Layout {
         }
     }
 
+    /// The scalar ABI: `rows`, then a BMS page writer's two row strides.
+    fn scalars(self) -> &'static [(&'static str, &'static str, u8)] {
+        if self.kind == Kind::RankPack && self.record.is_bms() {
+            &[("rows", "int32", b'i'), ("staging_slot_stride", "int64", b'l'), ("launch_rows_stride", "int64", b'l')]
+        } else {
+            &[("rows", "int32", b'i')]
+        }
+    }
+
     fn pointer_contract(self) -> Vec<(&'static str, String, &'static str)> {
         let n = self.heads;
         let dim = self.query_dim;
@@ -75,6 +99,19 @@ impl Layout {
             format!("[rows,{n},{dim}] (rows {} apart)", self.query_row)
         };
         let contract: Vec<(&str, String, &str)> = match self.kind {
+            Kind::RankPack if self.record.is_bms() => vec![
+                ("bfloat16", "[rows,2624]".into(), "in"),
+                ("bfloat16", "[2048]".into(), "in"),
+                ("bfloat16", "[512]".into(), "in"),
+                ("int64", "[rows]".into(), "in"),
+                ("int64", "[rows]".into(), "in"),
+                ("float32", "[P,64]".into(), "in"),
+                ("bfloat16", "[rows,2048]".into(), "out"),
+                ("uint8", format!("[pages,{}]", self.record.page_bytes(64, 64)), "inout"),
+                ("bfloat16", "[staging_slots,64,512]".into(), "inout"),
+                ("int32", "[rows]".into(), "in"),
+                ("bfloat16", "[rows,512]".into(), "out"),
+            ],
             Kind::RankPack => vec![
                 ("bfloat16", "[rows,2624]".into(), "in"),
                 ("bfloat16", "[2048]".into(), "in"),
@@ -267,7 +304,8 @@ fn layout(spec: &ProgramSpec) -> Result<Layout> {
             .iter()
             .map(String::as_str)
             .eq(expected_pointers.iter().copied())
-        || spec.scalar_kinds != b"i"
+        || !spec.scalar_kinds.iter().copied().eq(layout.scalars().iter().map(|s| s.2))
+        || (record.is_bms() && g["page_stride_bytes"].as_u64() != Some(record.page_bytes(64, 64) as u64))
         || !spec.scratch.is_empty()
     {
         return Err(invalid(
@@ -283,8 +321,11 @@ pub fn validate_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> Result<L
     let scalars = entry["scalars"]
         .as_array()
         .ok_or_else(|| invalid("missing scalar ABI"))?;
-    if scalars.len() != 1 || scalars[0]["name"] != "rows" || scalars[0]["type"] != "int32" {
-        return Err(invalid("scalar ABI must be rows:int32"));
+    let expected = layout.scalars();
+    if scalars.len() != expected.len()
+        || scalars.iter().zip(expected).any(|(s, (name, kind, _))| s["name"] != *name || s["type"] != *kind)
+    {
+        return Err(invalid("scalar ABI must be rows:int32 (a BMS page writer: then its two int64 strides)"));
     }
     let pointers = entry["pointers"]
         .as_array()
@@ -360,6 +401,10 @@ impl<'a> GlmStage<'a> {
     pub fn bind(programs: &'a Programs<'a>, name: &str) -> Result<Self> {
         let spec = programs.spec(name).map_err(|e| invalid(e.to_string()))?;
         let layout = layout(spec)?;
+        if layout.record.is_bms() {
+            // Its staging operands have no slot in `Buffers`: the engine runs it by pointer name.
+            return Err(invalid("a BMS page writer launches through its engine's named run"));
+        }
         let live_rows = spec.geometry["live_rows"].as_bool().unwrap_or(false);
         let mut expected: Vec<&str> = layout.pointers().to_vec();
         if live_rows {
@@ -590,6 +635,39 @@ mod tests {
             let (mut other, entry) = fixture(Kind::QueryRope, 64, 64, false, false);
             other.name = format!("glm_stage_query_rope{}_m64", record.fp8_base_program_suffix(true));
             assert!(validate_entry(&other, &entry).is_err(), "{record:?}: query_rope");
+        }
+        // The BMS page writers (#419): the K1 record's tag and bytes, the page stride ending in its
+        // block headers, and the staging operands and strides after the cache.
+        for (record, stride) in [(MlaKvLayout::I4m, 27_712), (MlaKvLayout::I4mRopeI8, 23_616)] {
+            for heads in [32, 64] {
+                let (mut spec, _) = fixture(Kind::RankPack, heads, 4096, false, false);
+                let l = Layout { record, ..layout(&spec).unwrap() };
+                spec.name = format!("{}_stage_rank_pack{}_m4096", if heads == 64 { "glm" } else { "glm2" },
+                    record.fp8_base_program_suffix(true));
+                spec.pointers = l.pointers().iter().map(|s| s.to_string()).collect();
+                spec.scalar_kinds = b"ill".to_vec();
+                spec.geometry["record_bytes"] = json!(record.record_bytes());
+                spec.geometry["kv_cache"] = json!(record.program_tag());
+                spec.geometry["page_stride_bytes"] = json!(stride);
+                let pointers: Vec<_> = l.pointers().iter().zip(l.pointer_contract()).map(|(name, (dtype, shape, role))|
+                    json!({"name":name,"dtype":dtype,"shape":shape,"role":role})).collect();
+                assert_eq!(pointers[7]["shape"], json!(format!("[pages,{stride}]")));
+                let entry = json!({"pointers":pointers,"scalars":[{"name":"rows","type":"int32"},
+                    {"name":"staging_slot_stride","type":"int64"},{"name":"launch_rows_stride","type":"int64"}]});
+                assert_eq!(validate_entry(&spec, &entry).unwrap().record, record);
+                let mut bad = spec.clone();
+                bad.scalar_kinds = b"i".to_vec();
+                assert!(validate_entry(&bad, &entry).is_err(), "{record:?}: scalar kinds");
+                let mut bad = spec.clone();
+                bad.geometry["page_stride_bytes"] = json!(64 * record.record_bytes());
+                assert!(validate_entry(&bad, &entry).is_err(), "{record:?}: page stride");
+                let mut bad = entry.clone();
+                bad["scalars"].as_array_mut().unwrap().truncate(1);
+                assert!(validate_entry(&spec, &bad).is_err(), "{record:?}: scalar ABI");
+                let mut bad = entry.clone();
+                bad["pointers"].as_array_mut().unwrap().truncate(8);
+                assert!(validate_entry(&spec, &bad).is_err(), "{record:?}: staging operands");
+            }
         }
         let (mut spec, entry) = fixture(Kind::RankPack, 64, 64, false, false);
         spec.name = "glm_stage_rank_pack_kvi2_m64".into();

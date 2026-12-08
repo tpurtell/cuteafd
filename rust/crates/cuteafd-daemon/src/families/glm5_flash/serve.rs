@@ -1744,12 +1744,12 @@ fn prefill_chunk<'a>(cx: &PrefillCx<'_, '_, 'a>, selector: &mut TokenSelector<'_
                 "a BMS cold replay's last decode step of {} rows at {start} crosses a page end", chunk.len());
             let mut logits = None;
             for piece in pieces {
-                let rows = &chunk[piece.start - start..piece.end - start];
+                let chunk = &chunk[piece.start - start..piece.end - start];
                 let before = p.placement.len;
                 logits = if p.media.spans().is_empty() {
-                    engine.verify_device(&mut [(&mut p.placement, rows.len())], rows, false)?
+                    engine.verify_device(&mut [(&mut p.placement, chunk.len())], chunk, false)?
                 } else {
-                    engine.verify_media_device(&mut [(&mut p.placement, rows.len())], rows, &p.media)?
+                    engine.verify_media_device(&mut [(&mut p.placement, chunk.len())], chunk, &p.media)?
                 };
                 engine.seal_committed(&[(&p.placement, before)])?;
             }
