@@ -74,10 +74,28 @@ fn live_names(layout: GqaRowServingLayout, capacity: usize) -> BTreeSet<String> 
         .into_iter().map(|op| format!("qwen4moe_{op}_live")).collect()
 }
 
-fn live_record(name: &str, row: &Value, record: &Value, manifest: &BTreeMap<String, &Value>) -> Result<()> {
+fn core_scratch(name: &str, record: &Value, bind_abi: bool) -> Result<u64> {
+    let map = record["scratch_bytes_at_capacity"].as_object().context("core scratch_bytes_at_capacity")?;
+    ensure!(map.is_empty() || map.len() == 1 && map.contains_key("scratch"), "{name}: unknown scratch owner");
+    let bytes = map.get("scratch").map(|v| v.as_u64().context("scratch bytes")).transpose()?;
+    if bind_abi {
+        let pointers = record["pointers"].as_array().context("core pointers")?;
+        let mut scratch = pointers.iter().filter(|p| p["role"] == "scratch" || p["name"] == "scratch");
+        ensure!(match (scratch.next(), bytes) {
+            (None, None) => true,
+            (Some(p), Some(n)) => p["role"] == "scratch" && p["name"] == "scratch" && n > 0 && scratch.next().is_none(),
+            _ => false,
+        }, "{name}: scratch bytes do not match the signed scratch pointer");
+    }
+    Ok(bytes.unwrap_or(0))
+}
+
+fn live_record(name: &str, row: &Value, record: &Value, manifest: &BTreeMap<String, &Value>, scratch: u64) -> Result<()> {
+    // A v3 receipt stores the entire manifest record as its signed preimage. V2 stores individual fields.
     let raw = row["record_json"].as_str().context("live core record digest preimage")?;
     ensure!(row["record_sha256"] == format!("{:x}", Sha256::digest(raw.as_bytes()))
         && serde_json::from_str::<Value>(raw)? == *record, "{name}: core record digest or manifest mismatch");
+    ensure!(record["geometry"].is_object() && record["scalars"].is_array(), "{name}: missing core geometry or scalar ABI");
     let object = record["object_sha256"].as_str().context("core object digest")?;
     ensure!(object.len() == 64 && object.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
         && object.bytes().any(|c| c != b'0')
@@ -94,8 +112,7 @@ fn live_record(name: &str, row: &Value, record: &Value, manifest: &BTreeMap<Stri
     ensure!(record["geometry"] == Value::Object(geometry) && record["params"] == Value::Object(params)
         && record["pointers"] == Value::Array(pointers) && record["scalars"] == base["scalars"]
         && record["capacity_rows"] == base["capacity_rows"]
-        && record["scratch_bytes_at_capacity"]["scratch"].as_u64().unwrap_or(0)
-            <= base["scratch_bytes_at_capacity"]["scratch"].as_u64().unwrap_or(0),
+        && scratch <= core_scratch(base_name, base, true)?,
         "{name}: incompatible live core ABI, capacity, geometry or scratch");
     Ok(())
 }
@@ -233,28 +250,16 @@ impl CorePrograms {
             let manifest_entry = core_in_manifest
                 .get(name)
                 .with_context(|| format!("sibling PROGRAMS.json missing core program {name}"))?;
-            if live { live_record(name, row, manifest_entry, &core_in_manifest)?; }
             let cap = manifest_entry["capacity_rows"].as_u64().context("core capacity_rows")?;
-            let scratch_map = manifest_entry["scratch_bytes_at_capacity"]
-                .as_object()
-                .context("manifest scratch_bytes_at_capacity")?;
-            ensure!(
-                scratch_map.is_empty() || scratch_map.len() == 1 && scratch_map.contains_key("scratch"),
-                "{name}: unknown scratch owner"
-            );
-            let manifest_scratch =
-                scratch_map.get("scratch").map(|v| v.as_u64().context("scratch bytes")).transpose()?.unwrap_or(0);
-            ensure!(
-                cap > 0
-                    && (live || row["op"] == expected_op)
-                    && manifest_entry["op"] == expected_op
-                    && (live || row["capacity_rows"] == cap
-                    && row["scratch_bytes"] == manifest_scratch
-                    && manifest_entry["pointers"] == row["pointers"]
-                    && manifest_entry["scalars"] == row["scalars"]
-                    && manifest_entry["geometry"] == row["geometry"]),
-                "{name}: core receipt differs from sibling PROGRAMS.json"
-            );
+            let manifest_scratch = core_scratch(name, manifest_entry, live)?;
+            ensure!(cap > 0 && manifest_entry["op"] == expected_op, "{name}: invalid core capacity or operation");
+            if live {
+                live_record(name, row, manifest_entry, &core_in_manifest, manifest_scratch)?;
+            } else {
+                ensure!(row["op"] == expected_op && row["capacity_rows"] == cap && row["scratch_bytes"] == manifest_scratch
+                    && manifest_entry["pointers"] == row["pointers"] && manifest_entry["scalars"] == row["scalars"]
+                    && manifest_entry["geometry"] == row["geometry"], "{name}: core receipt differs from sibling PROGRAMS.json");
+            }
             ensure!(programs.insert(name.to_owned(), (cap, manifest_scratch)).is_none(), "{name}: duplicate core receipt entry");
         }
         ensure!(programs.len() == count, "incomplete union core inventory");
@@ -342,6 +347,39 @@ impl CorePrograms {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a sealed SM120 live coordinator role"]
+    fn sealed_live_core_receipt_binds_manifest_fields_and_scratch_owner() -> Result<()> {
+        let path = std::path::PathBuf::from(std::env::var("CUTEAFD_QWEN4_MOE_TEST_MANIFEST")?);
+        let root = super::super::ProgramKit::beside(&path).context("sealed coordinator kit")?.root;
+        let manifest: Value = serde_json::from_slice(&fs::read(path)?)?;
+        let receipt: Value = serde_json::from_slice(&fs::read(root.join("core/core-receipt.json"))?)?;
+        let entries: BTreeMap<_, _> = manifest["programs"].as_array().unwrap().iter()
+            .map(|entry| (entry["name"].as_str().unwrap().to_owned(), entry)).collect();
+        let name = "qwen4moe_gdn_m64_live";
+        let record = entries[name];
+        let row = receipt["programs"].as_array().unwrap().iter().find(|r| r["name"] == name).unwrap();
+        let bytes = core_scratch(name, record, true)?;
+        assert!(bytes > 0);
+        live_record(name, row, record, &entries, bytes)?;
+        for field in ["capacity_rows", "scratch_bytes_at_capacity", "pointers", "scalars", "geometry"] {
+            let mut changed = record.clone();
+            changed.as_object_mut().unwrap().remove(field);
+            assert!(live_record(name, row, &changed, &entries, bytes).is_err(), "{field}");
+        }
+        for invalid in [Value::Null, json!({}), json!({"scratch": 0}), json!({"scratch": "0"})] {
+            let mut changed = record.clone();
+            changed["scratch_bytes_at_capacity"] = invalid;
+            assert!(core_scratch(name, &changed, true).is_err());
+        }
+        let no_owner = "qwen4moe_attn_post_kv_fp8_live";
+        assert_eq!(core_scratch(no_owner, entries[no_owner], true)?, 0);
+        let mut changed = entries[no_owner].clone();
+        changed["scratch_bytes_at_capacity"] = record["scratch_bytes_at_capacity"].clone();
+        assert!(core_scratch(no_owner, &changed, true).is_err());
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires a sealed SM120 live coordinator role"]

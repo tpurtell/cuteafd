@@ -493,7 +493,7 @@ pub(crate) fn build_plan(
             .min(pool_pages);
 
         let mut new_captures_per_rank = vec![0u64; ranks];
-        let bucket = request.live_core.then(|| decode_graph_bucket(rows, DECODE_ROWS));
+        let bucket = request.live_core.then(|| decode_graph_bucket(rows, DECODE_ROWS)).transpose()?;
         for segment in 0..segments {
             let owner = owners.get(segment).copied().unwrap_or(0);
             let key = super::engine::GraphKey::for_segment(segment, cfg.attention.get(segment).copied(),

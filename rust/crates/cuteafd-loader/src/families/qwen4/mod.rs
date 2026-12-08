@@ -19,10 +19,10 @@ pub fn decode_graph_buckets(capacity: usize) -> &'static [usize] {
     &ROWS[..ROWS.partition_point(|&rows| rows <= capacity)]
 }
 
-pub fn decode_graph_bucket(rows: usize, capacity: usize) -> usize {
-    assert!(rows > 0 && rows <= capacity, "invalid Qwen decode extent {rows}/{capacity}");
+pub fn decode_graph_bucket(rows: usize, capacity: usize) -> anyhow::Result<usize> {
+    anyhow::ensure!(rows > 0 && rows <= capacity, "invalid Qwen decode extent {rows}/{capacity}");
     let buckets = decode_graph_buckets(capacity);
-    buckets.get(buckets.partition_point(|&bucket| bucket < rows)).copied().unwrap_or(capacity)
+    Ok(buckets.get(buckets.partition_point(|&bucket| bucket < rows)).copied().unwrap_or(capacity))
 }
 
 /// Exact exported writer/reader names identify their physical record layout.
@@ -223,6 +223,8 @@ pub struct StepTableBytes {
     pub ids: usize, pub ple_ids: usize,
 }
 
+/// Prefill stages cache lengths here. Decode top-k obtains lengths from positions and
+/// reuses the same device plane for the stream-ordered live-row header, even at one row.
 pub const fn index_metadata_minimum(decode: bool) -> usize {
     if decode { std::mem::size_of::<cuteafd_ffi::DecodeStepHeader>() } else { 0 }
 }

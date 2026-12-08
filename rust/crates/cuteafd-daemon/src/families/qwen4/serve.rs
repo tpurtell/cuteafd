@@ -398,8 +398,8 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
         _pool: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<crate::shared::token_io::DeviceLogits>> {
         self.engine.verify_device_ungraphed(sequences, false)
     }
-    fn verify_bucket_rows(&self, rows: usize, _speculative: bool) -> usize {
-        self.engine.last_verify_rows(rows)
+    fn verify_bucket_rows(&self, rows: usize, speculative: bool) -> usize {
+        self.engine.last_verify_rows(rows, speculative)
     }
     fn verify_attention_trace(&self, contexts: &[Vec<usize>], rows: usize) -> crate::shared::speculation_trace::Deferred {
         self.engine.verify_attention_trace(contexts, rows)

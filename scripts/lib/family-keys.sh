@@ -525,7 +525,8 @@ family_prefill_mode() {
 # Families that have cleared bitwise spec==decode + ABBA qualification for
 # zero-waste `*d_live_rows` bucketed decode/verify graphs (#300): unset/auto
 # defaults to ON when *_live programs/ABI and thresholds align (glm5_flash #299,
-# minimax_m3 #321, deepseek_v4 #317, deepseek_v41 #383, glm5 [GLM 5.3 + ML4] #315).
+# minimax_m3 #321, deepseek_v4 #317, deepseek_v41 #383, glm5 [GLM 5.3 + ML4] #315,
+# qwen4 and qwen4_moe on their qualified launch configurations #313).
 family_supports_decode_graph_buckets() {
   case "$1" in
     glm5_flash|minimax_m3|deepseek_v4|deepseek_v41|glm5|qwen4|qwen4_moe) return 0 ;;

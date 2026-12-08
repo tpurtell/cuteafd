@@ -254,6 +254,27 @@ impl crate::shared::mapped_table::RowSource for Vec<StepTables> {
     fn rows(&self, unit: usize) -> &[i64] { &self[unit].ple_ids }
 }
 
+/// Executed extent of the last successful verify, keyed by the scheduler's real rows and mode.
+#[derive(Default)]
+struct LastVerify(Cell<Option<(usize, bool, usize)>>);
+
+impl LastVerify {
+    fn clear(&self) {
+        self.0.set(None);
+    }
+
+    fn completed(&self, rows: usize, tables: &StepTables) {
+        self.0.set(Some((rows, tables.spec, tables.positions.len())));
+    }
+
+    fn rows_for(&self, rows: usize, speculative: bool) -> usize {
+        match self.0.get() {
+            Some((live, spec, executed)) if (live, spec) == (rows, speculative) => executed,
+            _ => rows,
+        }
+    }
+}
+
 impl StepTables {
     fn check_workspace_rows(&self, workspace_rows: usize) -> Result<()> {
         let staged = self.positions.len();
@@ -723,9 +744,14 @@ mod tests {
         assert_eq!(decode_graph_buckets(128), [1,4,8,16,24,32,48,64,96,128]);
         assert!(StepTables { decode: true, ..Default::default() }.pad_decode(1).is_err());
         assert!(StepTables { positions: vec![0], ..Default::default() }.pad_decode(1).is_err());
+        assert!(decode_graph_bucket(0, 128).is_err());
+        assert!(decode_graph_bucket(129, 128).is_err());
+        let measured = LastVerify::default();
         for (live, bucket) in [(16,16),(17,24),(23,24),(24,24),(25,32),(32,32),(65,96),(97,128)] {
             let mut tables = StepTables { decode: true, spec: false, positions: (0..live as i64).collect(), ..Default::default() };
-            let actual = decode_graph_bucket(live, 128);
+            measured.completed(live, &tables);
+            assert_eq!(measured.rows_for(live, false), live); // Direct eager execution.
+            let actual = decode_graph_bucket(live, 128)?;
             tables.pad_decode(actual)?;
             let header = tables.header.unwrap();
             assert_eq!((header.live_rows as usize,header.bucket_rows as usize,header.flags), (live,bucket,0));
@@ -733,6 +759,12 @@ mod tests {
             let key = GraphKey::new(0, live, Some(Qwen4Attention::Full), &tables);
             assert!(key.live);
             assert_eq!(key.rows, bucket);
+            measured.completed(live, &tables); // Replay and ticket-refused eager execute this same segment.
+            assert_eq!(measured.rows_for(live, false), bucket);
+            assert_eq!(measured.rows_for(live, true), live);
+            assert_eq!(measured.rows_for(live + 1, false), live + 1);
+            measured.clear();
+            assert_eq!(measured.rows_for(live, false), live);
         }
         Ok(())
     }
@@ -1497,11 +1529,12 @@ pub(crate) struct Qwen4Engine<'a> {
     graphs: RefCell<Vec<GraphBank<GraphKey, GraphExec<'a>>>>,
     pub(super) use_graphs: bool,
     pub(super) bucketed: bool,
-    last_verify_bucket: Cell<usize>,
+    last_verify: LastVerify,
     /// Non-null only while issuing the body of a live graph segment.
     live_rows_ptr: Cell<*mut c_void>,
-    /// Per-rank graph reserves admitted by `QwenMoe` for `Qwen4Architecture::Moe`.
+    /// Per-rank program and arena ownership observed by the graph census.
     pub(super) census_owners: Vec<super::graph_census::CensusOwner>,
+    /// Per-rank graph reserves admitted by `QwenMoe` for `Qwen4Architecture::Moe`.
     pub(super) moe_graph_reserves: Option<Vec<cuteafd_loader::placement::graph_reserve::Resolved>>,
     /// The bounded graph cache is configured for this launch: lazy exact-row
     /// capture and miss accounting are on. Cleared only by `--decode-graphs false`.
@@ -1649,9 +1682,8 @@ impl<'a> Qwen4Engine<'a> {
         Ok(())
     }
 
-    pub(super) fn last_verify_rows(&self, rows: usize) -> usize {
-        let last = self.last_verify_bucket.get();
-        if self.bucketed && last > 0 { last } else { rows }
+    pub(super) fn last_verify_rows(&self, rows: usize, speculative: bool) -> usize {
+        self.last_verify.rows_for(rows, speculative)
     }
 
     fn is_decode_cap(cap: &str) -> bool {
@@ -1803,7 +1835,7 @@ impl<'a> Qwen4Engine<'a> {
             decode_workspace: RefCell::new(None), peer_workspace: RefCell::new(None),
             peer_decode_workspace: RefCell::new(None), workspaces_prepared: Cell::new(false), experts: None, hops: None, profile: RefCell::new([0.0; 2]),
             graphs: RefCell::new(graphs),
-            use_graphs: true, bucketed: false, last_verify_bucket: Cell::new(0), live_rows_ptr: Cell::new(std::ptr::null_mut()),
+            use_graphs: true, bucketed: false, last_verify: LastVerify::default(), live_rows_ptr: Cell::new(std::ptr::null_mut()),
             census_owners: Vec::new(), moe_graph_reserves: None,
             graph_capture: Cell::new(false),
             graph_cycles: RefCell::new(None),
@@ -3193,7 +3225,7 @@ impl<'a> Qwen4Engine<'a> {
     fn verify_step(&self, sequences: &mut [(&mut Qwen4Placement, &[u32])], on_layer: LayerHook<'_>,
         spec: bool, graphs: bool) -> Result<Option<DeviceLogits>> {
         let rows: usize = sequences.iter().map(|(_, t)| t.len()).sum();
-        self.last_verify_bucket.set(rows);
+        self.last_verify.clear();
         // A packed head callback cannot re-enter decode before the pack's MTP
         // has submitted its last read of the borrowed planes.
         drop(self.decode_workspace.try_borrow()?);
@@ -3225,10 +3257,11 @@ impl<'a> Qwen4Engine<'a> {
             embedding_media(&media_rows)?
         } else { Default::default() };
         if self.bucketed && self.use_graphs && graphs && self.graph_capture.get() && on_layer.is_none() && media.indices.is_empty() {
-            tables.pad_decode(cuteafd_loader::families::qwen4::decode_graph_bucket(rows, self.decode_rows))?;
+            tables.pad_decode(cuteafd_loader::families::qwen4::decode_graph_bucket(rows, self.decode_rows)?)?;
         }
-        self.last_verify_bucket.set(tables.positions.len());
-        let logits = self.step(&Arc::new(tables), &tokens, rows, on_layer, None, &media, graphs)?;
+        let tables = Arc::new(tables);
+        let logits = self.step(&tables, &tokens, rows, on_layer, None, &media, graphs)?;
+        self.last_verify.completed(rows, &tables);
         for (placement, tokens) in sequences.iter_mut() {
             placement.len += tokens.len();
             if !spec {

@@ -382,18 +382,14 @@ def test_qwen_verify_histogram_uses_existing_timer_and_executed_rows():
     assert '"verify": verify.snapshot()' in serve
     assert serve.count("&cache, media, preparer, &lane.stats,\n") == 2
     engine = (ROOT / "rust/crates/cuteafd-daemon/src/families/qwen4/engine.rs").read_text()
-    assert "self.engine.last_verify_rows(rows)" in family
-    assert "self.last_verify_bucket.set(tables.positions.len())" in engine
-    reporting = engine.split("fn last_verify_rows(", 1)[1].split("\n    }", 1)[0]
-    assert "let last = self.last_verify_bucket.get()" in reporting
-    assert "if self.bucketed && last > 0 { last } else { rows }" in reporting
+    assert "self.engine.last_verify_rows(rows, speculative)" in family
     assert "fn verify_explore_bucket(" not in family
     assert '"by_real_rows"' in serve and '"by_bucket"' in serve
 
     engine = (ROOT / "rust/crates/cuteafd-daemon/src/families/qwen4/engine.rs").read_text()
     verify = engine.split("    fn verify_step(", 1)[1].split("\n    fn ", 1)[0]
-    assert verify.index("self.last_verify_bucket.set(rows)") < verify.index("?")
-    assert verify.index("tables.pad_decode(") < verify.index("self.last_verify_bucket.set(tables.positions.len())")
+    assert verify.index("self.last_verify.clear()") < verify.index("?")
+    assert verify.index("tables.pad_decode(") < verify.index("self.step(&tables") < verify.index("self.last_verify.completed(rows, &tables)")
 
 
 def test_shared_copy_extensions_precede_grammar_and_exact_verify_width():

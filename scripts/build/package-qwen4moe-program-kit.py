@@ -373,6 +373,11 @@ def bind_live_core(core_by_name: dict[str, dict], entries: list[dict]) -> None:
         entry = record.get("entry")
         require(isinstance(entry, str) and entry.startswith(f"_mlir_cuteafd_{name}__"),
                 f"{name}: wrong core object entry")
+        scratch_pointers = [p for p in core["pointers"] if p["name"] == "scratch" or p["role"] == "scratch"]
+        owners = record["scratch_bytes_at_capacity"]
+        require((not scratch_pointers and not owners) or
+                (len(scratch_pointers) == 1 and scratch_pointers[0]["name"] == scratch_pointers[0]["role"] == "scratch"
+                 and core["scratch_bytes"] > 0), f"{name}: scratch bytes do not match the scratch pointer")
         core["record_json"] = canonical_json_bytes(record).decode("utf-8")
         core["entry"] = entry
         core["object_sha256"] = validate_sha256(record.get("object_sha256"), f"{name}: object_sha256")
