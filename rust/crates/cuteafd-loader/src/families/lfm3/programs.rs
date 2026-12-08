@@ -1,7 +1,11 @@
 //! Bind only the selected RTX rank geometry and physical cache records.
 use super::cache::{KvFormats, PAGE_ROWS};
 use anyhow::{ensure, Context, Result};
-use cuteafd_ffi::programs::{BoundProgram, ProgramSpec, Programs};
+use cuteafd_core::KV_BMS_PAGE_VERSION;
+use cuteafd_ffi::{
+    lfm3::BmsFullLayout,
+    programs::{BoundProgram, ProgramSpec, Programs},
+};
 use serde_json::{json, Value};
 
 /// The private SM120 development package is frozen independently of the v8 pin.
@@ -141,6 +145,8 @@ pub struct RankPrograms<K> {
     pub head: K,
     /// Validated manifest `split_row_capacity` compiled into `global.attend`.
     pub full_split_row_capacity: usize,
+    /// Private candidate marker; the legacy operator refuses this binding.
+    pub bms_full: Option<BmsFullLayout>,
 }
 
 pub struct Attention<K> {
@@ -153,15 +159,35 @@ impl<K> RankPrograms<K> {
         world: usize,
         formats: KvFormats,
         capacity: usize,
+        bind: impl FnMut(Contract) -> Result<K>,
+    ) -> Result<Self> {
+        ensure!(
+            formats.full.bms_layout().is_none(),
+            "LFM3 BMS requires the qualified private writer, reader and sealer path (#413)"
+        );
+        Self::resolve_inner(world, formats, capacity, None, bind)
+    }
+
+    fn resolve_bms_candidate(
+        world: usize,
+        formats: KvFormats,
+        capacity: usize,
+        bind: impl FnMut(Contract) -> Result<K>,
+    ) -> Result<Self> {
+        let bms = BmsFullLayout::new(formats.full, world)?;
+        Self::resolve_inner(world, formats, capacity, Some(bms), bind)
+    }
+
+    fn resolve_inner(
+        world: usize,
+        formats: KvFormats,
+        capacity: usize,
+        bms: Option<BmsFullLayout>,
         mut bind: impl FnMut(Contract) -> Result<K>,
     ) -> Result<Self> {
         ensure!(
             matches!(world, 1 | 2) && capacity > 0 && capacity <= i32::MAX as usize,
             "invalid LFM3 RTX rank or row capacity"
-        );
-        ensure!(
-            formats.full.bms_layout().is_none(),
-            "LFM3 BMS requires new writer, reader and sealer contracts (#413)"
         );
         let heads = 16 / world;
         let kv_heads = 4 / world;
@@ -169,8 +195,10 @@ impl<K> RankPrograms<K> {
         let vocab = 128000 / world;
         let qkvg_width = cuteafd_ffi::lfm3::qkvg_width(world);
         let full_split_row_capacity = capacity.max(cuteafd_ffi::lfm3::MAX_SPLITS);
-        let full_attention_scratch =
-            cuteafd_ffi::lfm3::checked_full_attention_scratch_bytes(full_split_row_capacity, heads)?;
+        let full_attention_scratch = cuteafd_ffi::lfm3::checked_full_attention_scratch_bytes(
+            full_split_row_capacity,
+            heads,
+        )?;
         let rank = |suffix: &str| format!("tp{world}_{suffix}");
         let norm_geometry = || {
             json!({
@@ -200,35 +228,54 @@ impl<K> RankPrograms<K> {
             } else {
                 rank(&format!("qkvg_post_full_{}", fmt.program_tag()))
             };
-            let qkvg_post = bind(Contract::new(
-                post_name,
-                &[
-                    "qkvg",
-                    "q_weight",
-                    "k_weight",
-                    "cos",
-                    "sin",
-                    "positions",
-                    "slots",
-                    "query",
-                    "cache",
-                    "gate",
-                ],
-                b"i",
-                json!({
-                    "heads": heads,
-                    "kv_heads": kv_heads,
-                    "head_dim": 128,
-                    "in_width": qkvg_width,
-                    "active_pairs": active_pairs,
-                    "pair_stride": 64,
-                    "eps": 1e-5,
-                    "round_normalized_before_weight": true,
-                    "kv_format": fmt.label(),
-                    "record_bytes": record_bytes,
-                    "with_gate": true,
-                }),
-            ))?;
+            let layout = if sliding { None } else { bms };
+            const WRITER: &[&str] = &[
+                "qkvg",
+                "q_weight",
+                "k_weight",
+                "cos",
+                "sin",
+                "positions",
+                "slots",
+                "query",
+                "cache",
+                "gate",
+            ];
+            const BMS_WRITER: &[&str] = &[
+                "qkvg",
+                "q_weight",
+                "k_weight",
+                "cos",
+                "sin",
+                "positions",
+                "slots",
+                "query",
+                "cache",
+                "gate",
+                "staging",
+                "staging_slots",
+                "launch_rows",
+            ];
+            let mut post_geometry = json!({
+                "heads": heads, "kv_heads": kv_heads, "head_dim": 128,
+                "in_width": qkvg_width, "active_pairs": active_pairs, "pair_stride": 64,
+                "eps": 1e-5, "round_normalized_before_weight": true, "kv_format": fmt.label(),
+                "record_bytes": record_bytes, "with_gate": true,
+            });
+            let (pointers, scalars): (&[&str], &[u8]) = if let Some(layout) = layout {
+                post_geometry["page_rows"] = json!(PAGE_ROWS);
+                post_geometry["kv_cache"] = json!(fmt.label());
+                post_geometry["bms_version"] = json!(KV_BMS_PAGE_VERSION);
+                post_geometry["kv_bms_page_version"] = json!(KV_BMS_PAGE_VERSION);
+                post_geometry["header_bytes"] = json!(layout.page.header);
+                post_geometry["page_stride_bytes"] = json!(layout.page.stride());
+                post_geometry["staging_channels"] = json!(layout.channels);
+                post_geometry["staging_row_bytes"] = json!(layout.channels * 2);
+                (BMS_WRITER, b"ill")
+            } else {
+                (WRITER, b"i")
+            };
+            let qkvg_post = bind(Contract::new(post_name, pointers, scalars, post_geometry))?;
             let mut geometry = json!({
                 "heads": heads,
                 "kv_heads": kv_heads,
@@ -260,6 +307,11 @@ impl<K> RankPrograms<K> {
             } else {
                 geometry["max_splits"] = json!(cuteafd_ffi::lfm3::MAX_SPLITS);
                 geometry["split_row_capacity"] = json!(full_split_row_capacity);
+                if let Some(layout) = layout {
+                    geometry["bms_version"] = json!(KV_BMS_PAGE_VERSION);
+                    geometry["header_bytes"] = json!(layout.page.header);
+                    geometry["page_stride_bytes"] = json!(layout.page.stride());
+                }
                 Contract::new(
                     rank(&format!("full_gated_{}", fmt.program_tag())),
                     &["q", "cache", "positions", "pages", "gate", "out", "scratch"],
@@ -336,6 +388,7 @@ impl<K> RankPrograms<K> {
             ))?,
             head: bind(linear(2048, vocab))?,
             full_split_row_capacity,
+            bms_full: bms,
         })
     }
 }
@@ -348,6 +401,34 @@ impl<'a> RankPrograms<BoundProgram<'a>> {
         rows: usize,
         max_context: usize,
     ) -> Result<(Self, usize)> {
+        ensure!(
+            formats.full.bms_layout().is_none(),
+            "LFM3 BMS public program binding is disabled"
+        );
+        Self::load_inner(programs, world, formats, rows, max_context, false)
+    }
+
+    /// Candidate-only exact forward binder. No public serving entry calls it;
+    /// native dual sealers are bound separately through the shared r5 owner.
+    pub fn load_bms_candidate(
+        programs: &Programs<'a>,
+        world: usize,
+        formats: KvFormats,
+        rows: usize,
+        max_context: usize,
+    ) -> Result<(Self, usize)> {
+        BmsFullLayout::new(formats.full, world)?;
+        Self::load_inner(programs, world, formats, rows, max_context, true)
+    }
+
+    fn load_inner(
+        programs: &Programs<'a>,
+        world: usize,
+        formats: KvFormats,
+        rows: usize,
+        max_context: usize,
+        bms: bool,
+    ) -> Result<(Self, usize)> {
         programs.capacities().require_context("lfm3", max_context)?;
         let metadata = programs.family_metadata("lfm3")?;
         let (prefill, decode) = capacities(metadata)?;
@@ -357,12 +438,17 @@ impl<'a> RankPrograms<BoundProgram<'a>> {
             "requested LFM3 row capacity exceeds the export"
         );
         let mut scratch_bytes = 0;
-        let rank = Self::resolve(world, formats, capacity, |contract| {
+        let bind = |contract: Contract| {
             let spec = programs.spec(&contract.name)?;
             contract.validate(spec, rows)?;
             scratch_bytes = scratch_bytes.max(contract.scratch(spec)?);
             programs.bound(&contract.name, contract.pointers)
-        })?;
+        };
+        let rank = if bms {
+            Self::resolve_bms_candidate(world, formats, capacity, bind)?
+        } else {
+            Self::resolve(world, formats, capacity, bind)?
+        };
         let required_full_scratch = cuteafd_ffi::lfm3::checked_full_attention_scratch_bytes(
             rank.full_split_row_capacity,
             16 / world,
@@ -731,8 +817,8 @@ pub fn synthetic_fused_manifest(decode_rows: usize, prefill_rows: usize) -> Valu
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::*;
     pub(crate) use super::synthetic_fused_manifest;
+    use super::*;
     use cuteafd_core::{GqaKvFormat, KvPrecision};
     use std::collections::HashSet;
 
@@ -889,6 +975,69 @@ pub(crate) mod tests {
             .unwrap()["geometry"]["gated"] = json!(false);
         assert!(inventory(&bad_attn, 1, KvFormats::default()).is_err());
 
+        Ok(())
+    }
+
+    #[test]
+    fn private_bms_forward_descriptor_matches_native_writer_reader_contract() -> Result<()> {
+        use cuteafd_core::GqaRowServingLayout as L;
+        for (world, full, record, header, stride, channels) in [
+            (1, L::I4m, 560, 544, 38016, 1024),
+            (1, L::I8I4m, 816, 272, 53312, 512),
+            (2, L::I4m, 288, 288, 19584, 512),
+            (2, L::I8I4m, 416, 144, 27200, 256),
+        ] {
+            let mut formats = KvFormats::default();
+            formats.full = full;
+            let rank = RankPrograms::resolve_bms_candidate(world, formats, 512, Ok)?;
+            let writer = &rank.global.qkvg_post;
+            let reader = &rank.global.attend;
+            assert_eq!(rank.bms_full.unwrap().page.stride(), stride);
+            assert_eq!(
+                &writer.pointers[10..],
+                &["staging", "staging_slots", "launch_rows"]
+            );
+            assert_eq!(writer.scalars, b"ill");
+            assert_eq!(reader.scalars, b"iii");
+            assert_eq!(rank.sliding.qkvg_post.scalars, b"i");
+            assert_eq!(rank.sliding.qkvg_post.pointers.len(), 10);
+            assert_eq!(rank.sliding.attend.scalars, b"ii");
+            let spec = |contract: &Contract| ProgramSpec {
+                name: contract.name.clone(),
+                capacity_rows: 512,
+                pointers: contract.pointers.iter().map(|s| s.to_string()).collect(),
+                scalar_kinds: contract.scalars.to_vec(),
+                scratch: contract
+                    .exact_scratch
+                    .map(|n| ("scratch".to_owned(), n as u64))
+                    .into_iter()
+                    .collect(),
+                geometry: contract.geometry.clone(),
+            };
+            for contract in [writer, reader] {
+                let g = &contract.geometry;
+                assert_eq!(g["record_bytes"], record);
+                assert_eq!(g["header_bytes"], header);
+                assert_eq!(g["page_stride_bytes"], stride);
+                assert_eq!(g["bms_version"], 1);
+                let mut entry = spec(contract);
+                contract.validate(&entry, 512)?;
+                contract.scratch(&entry)?;
+                entry.geometry["page_stride_bytes"] = json!(record * 64);
+                assert!(contract.validate(&entry, 512).is_err());
+                let mut entry = spec(contract);
+                entry.scalar_kinds.pop();
+                assert!(contract.validate(&entry, 512).is_err());
+            }
+            assert_eq!(writer.geometry["staging_channels"], channels);
+            assert_eq!(writer.geometry["staging_row_bytes"], channels * 2);
+            assert_eq!(writer.geometry["kv_bms_page_version"], 1);
+            let mut old = spec(writer);
+            old.pointers.truncate(10);
+            old.scalar_kinds = b"i".to_vec();
+            assert!(writer.validate(&old, 512).is_err());
+            assert!(RankPrograms::<()>::resolve(world, formats, 512, |_| Ok(())).is_err());
+        }
         Ok(())
     }
 

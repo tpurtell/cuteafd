@@ -73,6 +73,10 @@ impl StoragePlan {
         })
     }
 
+    pub fn full_layout(&self) -> cuteafd_ffi::lfm3::BmsFullLayout {
+        self.full.layout
+    }
+
     pub fn staging(&self) -> BmsStaging {
         self.full.staging
     }
@@ -242,7 +246,16 @@ fn member_slots<'a>(
         row_end = member.rows.end;
     }
     ensure!(
-        !members.is_empty() && tables.positions[row_end..].iter().all(|&p| p == -1),
+        !members.is_empty()
+            && tables.positions[row_end..].iter().all(|&p| p == -1)
+            && tables
+                .full_slots
+                .get(row_end..)
+                .is_some_and(|slots| slots.iter().all(|&p| p == -1))
+            && tables
+                .state_slots
+                .get(row_end..)
+                .is_some_and(|slots| slots.iter().all(|&p| p == -1)),
         "LFM3 BMS padding contains live rows"
     );
     Ok(())
@@ -297,6 +310,7 @@ impl PrefillPlan {
 pub(super) struct DecodePlan {
     pub staging_slots: Vec<i32>,
     commits: Vec<BmsSeal>,
+    frontiers: Vec<(i32, usize)>,
 }
 
 impl DecodePlan {
@@ -306,6 +320,7 @@ impl DecodePlan {
         placement: impl Fn(usize) -> Result<Placement<'a>>,
     ) -> Result<Self> {
         let mut commits = Vec::new();
+        let mut frontiers = Vec::new();
         let mut staging_slots = vec![-1; tables.positions.len()];
         member_slots(tables, members, placement, |m, slot, pages| {
             ensure!(
@@ -313,6 +328,7 @@ impl DecodePlan {
                 "LFM3 BMS append must split and commit at the open page boundary"
             );
             staging_slots[m.rows.clone()].fill(slot);
+            frontiers.push((slot, m.tokens.end));
             commits.extend(commit_seals(
                 slot,
                 pages,
@@ -325,12 +341,97 @@ impl DecodePlan {
         Ok(Self {
             staging_slots,
             commits,
+            frontiers,
         })
     }
 
     /// Call after the successful full append commits, before another writer.
     pub fn commit(&self, sealer: &dyn BmsPageSealer) -> Result<()> {
         seal_commits(sealer, &self.commits)
+    }
+
+    /// All target rows must actually have committed; LFM3 has no draft path.
+    /// The backend supplies the observed position of each committed slot.
+    fn commit_at(&self, committed: &[(i32, usize)], sealer: &dyn BmsPageSealer) -> Result<()> {
+        ensure!(
+            committed == self.frontiers,
+            "LFM3 BMS commit differs from prepared append"
+        );
+        self.commit(sealer)
+    }
+}
+
+/// One validated ungraphed unit and its exact immutable row tables. Construct
+/// from the same placement/member spans used to build the native tables.
+pub(super) struct PreparedStep<'a> {
+    tables: &'a Tables,
+    phase: Phase,
+}
+
+enum Phase {
+    Prefill(PrefillPlan),
+    Decode(DecodePlan),
+}
+
+impl<'a> PreparedStep<'a> {
+    pub fn prefill<'p>(
+        tables: &'a Tables,
+        members: &[UnitSegment],
+        placement: impl Fn(usize) -> Result<Placement<'p>>,
+        call_end: impl Fn(usize) -> Result<usize>,
+    ) -> Result<Self> {
+        ensure!(
+            !tables.decode,
+            "LFM3 BMS prefill requires prefill row tables"
+        );
+        let phase = Phase::Prefill(PrefillPlan::new(tables, members, placement, call_end)?);
+        Ok(Self { tables, phase })
+    }
+
+    pub fn decode<'p>(
+        tables: &'a Tables,
+        members: &[UnitSegment],
+        placement: impl Fn(usize) -> Result<Placement<'p>>,
+    ) -> Result<Self> {
+        ensure!(tables.decode, "LFM3 BMS decode requires decode row tables");
+        let phase = Phase::Decode(DecodePlan::new(tables, members, placement)?);
+        Ok(Self { tables, phase })
+    }
+
+    pub fn tables(&self) -> &Tables {
+        self.tables
+    }
+    pub fn is_prefill(&self) -> bool {
+        matches!(self.phase, Phase::Prefill(_))
+    }
+    pub fn staging_slots(&self) -> &[i32] {
+        match &self.phase {
+            Phase::Prefill(plan) => &plan.staging_slots,
+            Phase::Decode(plan) => &plan.staging_slots,
+        }
+    }
+
+    pub fn before_attention(&self, sealer: &dyn BmsPageSealer, layer: usize) -> Result<()> {
+        if let Phase::Prefill(plan) = &self.phase {
+            plan.before_attention(sealer, layer)?;
+        }
+        Ok(())
+    }
+    pub fn after_attention(&self, sealer: &dyn BmsPageSealer, layer: usize) -> Result<()> {
+        if let Phase::Prefill(plan) = &self.phase {
+            plan.after_attention(sealer, layer)?;
+        }
+        Ok(())
+    }
+    pub fn commit_decode(
+        &self,
+        committed: &[(i32, usize)],
+        sealer: &dyn BmsPageSealer,
+    ) -> Result<()> {
+        let Phase::Decode(plan) = &self.phase else {
+            anyhow::bail!("prefill seals belong around layer attention, not commit");
+        };
+        plan.commit_at(committed, sealer)
     }
 }
 
@@ -456,6 +557,61 @@ mod tests {
                 assert!(commits.is_empty());
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_step_routes_prefill_and_accepts_only_exact_committed_decode() -> Result<()> {
+        let pages = [5, 6];
+        let placement = |_| {
+            Ok(Placement {
+                slot: 0,
+                pages: &pages,
+            })
+        };
+        let ring = cuteafd_core::prefix::swa_ring(256, 128, 64).unwrap();
+        let members = [member(0, 0..1, 63..64)];
+        let mut tables = Tables::new(&members, 4, 1024, ring, 12, 1, placement)?;
+        let recorder = RecordingSealer::default();
+
+        let prefill = PreparedStep::prefill(&tables, &members, placement, |_| Ok(64))?;
+        assert!(prefill.is_prefill());
+        assert_eq!(prefill.staging_slots(), [0, -1, -1, -1]);
+        assert!(std::ptr::eq(prefill.tables(), &tables));
+        prefill.before_attention(&recorder, 4)?;
+        assert!(recorder.launches.borrow().is_empty());
+        prefill.after_attention(&recorder, 4)?;
+        assert_eq!(recorder.launches.borrow().len(), 1);
+        assert!(prefill.commit_decode(&[(0, 64)], &recorder).is_err());
+        assert!(PreparedStep::decode(&tables, &members, placement).is_err());
+        drop(prefill);
+
+        tables.decode = true;
+        let decode = PreparedStep::decode(&tables, &members, placement)?;
+        assert!(!decode.is_prefill());
+        recorder.launches.borrow_mut().clear();
+        decode.before_attention(&recorder, 4)?;
+        decode.after_attention(&recorder, 4)?;
+        assert!(recorder.launches.borrow().is_empty());
+        assert!(decode.commit_decode(&[(0, 63)], &recorder).is_err());
+        assert!(decode.commit_decode(&[(1, 64)], &recorder).is_err());
+        assert!(recorder.launches.borrow().is_empty());
+        decode.commit_decode(&[(0, 64)], &recorder)?;
+        assert_eq!(
+            recorder.launches.borrow().as_slice(),
+            &[(
+                SealSite::Commit,
+                vec![BmsSeal {
+                    slot: 0,
+                    unit: 5,
+                    row: 0,
+                    start: FROM_STAGING
+                }]
+            )]
+        );
+        drop(decode);
+        tables.full_slots[3] = 0; // negative position alone is not a safe writer sentinel.
+        assert!(PreparedStep::decode(&tables, &members, placement).is_err());
         Ok(())
     }
 

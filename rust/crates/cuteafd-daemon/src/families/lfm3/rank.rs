@@ -2,12 +2,17 @@
 //! projection and the replicated post-operator RMS/residual on both ranks.
 use super::{
     batch::{attention_runs, Tables},
+    bms::PreparedStep,
     programs::RankPrograms,
     storage::Cache,
     weights::{Block, Operator, Target},
     workspace::Workspace,
 };
-use crate::shared::{memory::device::Stream, prefix::view};
+use crate::shared::{
+    bms_kernels::{self, ProgramSealer, SealPrograms},
+    memory::device::Stream,
+    prefix::view,
+};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{
     programs::{BoundProgram, Scalar},
@@ -92,7 +97,147 @@ pub struct Rank<'a> {
     pub programs: RankPrograms<BoundProgram<'a>>,
     pub index: usize,
 }
-impl Rank<'_> {
+/// Rank-local ungraphed candidate sealer. This contains exactly one
+/// RankSealer, so rank 0 can never seal rank 1 before rank 1's writer.
+pub(super) struct RankBms<'r, 'a> {
+    rank: &'r Rank<'a>,
+    sealer: ProgramSealer<'a>,
+    poisoned: bool,
+}
+
+pub(super) struct RankBmsStep<'s, 'r, 'a, 't> {
+    owner: &'s mut RankBms<'r, 'a>,
+    step: &'s PreparedStep<'t>,
+    next_layer: usize,
+    failed: bool,
+    finished: bool,
+}
+
+impl<'r, 'a> RankBms<'r, 'a> {
+    /// Upload one immutable prepared unit and its stage-slot table to the
+    /// same stream. Borrowing the owner mutably prevents a later unit from
+    /// replacing the tables while this step is still being submitted.
+    pub fn begin<'s, 't>(
+        &'s mut self,
+        step: &'s PreparedStep<'t>,
+        tokens: &[u32],
+    ) -> Result<RankBmsStep<'s, 'r, 'a, 't>> {
+        ensure!(
+            !self.poisoned,
+            "LFM3 BMS rank requires terminal retirement after incomplete work"
+        );
+        let rank = self.rank;
+        // Any partial upload failure poisons this owner. A new unit may not
+        // proceed until the submitted work has been retired by the outer runner.
+        self.poisoned = true;
+        rank.work.upload(&rank.stream, step.tables(), tokens)?;
+        rank.work
+            .upload_bms_slots(&rank.stream, step.staging_slots(), rank.cache.layout.slots)?;
+        Ok(RankBmsStep {
+            owner: self,
+            step,
+            next_layer: 0,
+            failed: false,
+            finished: false,
+        })
+    }
+}
+
+impl RankBmsStep<'_, '_, '_, '_> {
+    /// Existing rank-local operator path, called once per model layer in order.
+    /// The outer eager runner must complete reductions/FFN as usual, and
+    /// cannot use CUDA graph capture around this private step.
+    pub fn operator_partial(&mut self, layer: usize, prev_ffn_sum: Option<B>) -> Result<()> {
+        ensure!(
+            !self.failed && layer == self.next_layer,
+            "LFM3 BMS operator submitted out of order"
+        );
+        match self.owner.rank.operator_partial_inner(
+            layer,
+            self.step.tables(),
+            prev_ffn_sum,
+            Some((self.step, &self.owner.sealer)),
+        ) {
+            Ok(()) => {
+                self.next_layer += 1;
+                Ok(())
+            }
+            Err(error) => {
+                self.failed = true;
+                Err(error)
+            }
+        }
+    }
+
+    fn operators_complete(&self) -> Result<()> {
+        ensure!(
+            !self.failed && self.next_layer == self.owner.rank.weights.blocks.len(),
+            "LFM3 BMS append did not finish all rank operators"
+        );
+        Ok(())
+    }
+
+    /// Prefill seals run around attention; this is only a completion check.
+    pub fn finish_prefill(mut self) -> Result<()> {
+        self.operators_complete()?;
+        ensure!(
+            self.step.is_prefill(),
+            "LFM3 BMS decode requires a successful commit"
+        );
+        self.finished = true;
+        Ok(())
+    }
+
+    /// Call only after the complete eager append (including FFN/reductions
+    /// and any head work) succeeds and the scheduler commits all prepared
+    /// target rows. No speculation, partial acceptance or captured seal.
+    pub fn commit_decode(mut self, committed: &[(i32, usize)]) -> Result<()> {
+        self.operators_complete()?;
+        self.step.commit_decode(committed, &self.owner.sealer)?;
+        self.finished = true;
+        Ok(())
+    }
+}
+
+impl Drop for RankBmsStep<'_, '_, '_, '_> {
+    fn drop(&mut self) {
+        // Never issue another writer after a dropped/failed append or a
+        // decode that did not seal its committed frontier.
+        self.owner.poisoned = !self.finished;
+    }
+}
+
+impl<'a> Rank<'a> {
+    /// Prepare the private local sealer from prebound r5 modules.
+    ///
+    /// # Safety
+    /// Programs were bound on this rank's device. The caller keeps the rank
+    /// and its stream/backings live through all submitted work, drains before
+    /// retirement, and never invokes the candidate path in a CUDA capture.
+    pub(super) unsafe fn prepare_bms_rank(
+        &self,
+        programs: SealPrograms<'a>,
+    ) -> Result<RankBms<'_, 'a>> {
+        let plan = self
+            .cache
+            .layout
+            .bms
+            .as_ref()
+            .context("LFM3 candidate has no BMS storage")?;
+        ensure!(
+            self.programs.bms_full == Some(plan.full_layout())
+                && self.work.bms_staging_slots.is_some(),
+            "LFM3 candidate writer, metadata and cache layout disagree"
+        );
+        // SAFETY: same rank's stable stream and admitted backings; caller drains before retirement.
+        let sealer = unsafe { self.cache.rank_sealer(&self.stream, programs)? };
+        Ok(RankBms {
+            rank: self,
+            sealer: ProgramSealer::new(vec![sealer]),
+            poisoned: false,
+        })
+    }
+
     fn launch(&self, op: &BoundProgram<'_>, operands: &[B], scalars: &[Scalar]) -> Result<()> {
         let stream = &self.stream;
         ensure!(
@@ -126,7 +271,11 @@ impl Rank<'_> {
         self.launch(op, &[x, weight, out], &[self.rows(rows)?])
     }
     fn rms_norm(&self, x: B, weight: B, out: B, rows: usize) -> Result<()> {
-        self.launch(&self.programs.rms_norm, &[x, weight, out], &[self.rows(rows)?])
+        self.launch(
+            &self.programs.rms_norm,
+            &[x, weight, out],
+            &[self.rows(rows)?],
+        )
     }
     fn post_norm_residual(&self, branch: B, post_weight: B, rows: usize) -> Result<()> {
         let w = &self.work;
@@ -213,6 +362,20 @@ impl Rank<'_> {
         index: usize,
         tables: &Tables,
         prev_ffn_sum: Option<B>,
+    ) -> Result<()> {
+        ensure!(
+            self.programs.bms_full.is_none() && self.cache.layout.bms.is_none(),
+            "LFM3 BMS requires the explicit ungraphed prepared step"
+        );
+        self.operator_partial_inner(index, tables, prev_ffn_sum, None)
+    }
+
+    fn operator_partial_inner(
+        &self,
+        index: usize,
+        tables: &Tables,
+        prev_ffn_sum: Option<B>,
+        bms: Option<(&PreparedStep<'_>, &ProgramSealer<'_>)>,
     ) -> Result<()> {
         let w = &self.work;
         let p = &self.programs;
@@ -308,22 +471,55 @@ impl Rank<'_> {
                         ],
                     )?;
                 } else {
-                    self.launch(
-                        &att.qkvg_post,
-                        &[
-                            qkvg_buf,
-                            q_norm.buffer,
-                            k_norm.buffer,
-                            cos,
-                            sin,
-                            w.positions,
-                            w.full_slots,
-                            qr,
-                            cache,
-                            w.gate,
-                        ],
-                        &[count],
-                    )?;
+                    let base = [
+                        qkvg_buf,
+                        q_norm.buffer,
+                        k_norm.buffer,
+                        cos,
+                        sin,
+                        w.positions,
+                        w.full_slots,
+                        qr,
+                        cache,
+                        w.gate,
+                    ];
+                    if let Some((step, sealer)) = bms {
+                        let plan = self
+                            .cache
+                            .layout
+                            .bms
+                            .as_ref()
+                            .context("missing LFM3 BMS plan")?;
+                        let storage = self
+                            .cache
+                            .bms
+                            .as_ref()
+                            .context("missing LFM3 BMS storage")?;
+                        let range = plan.staging_layer(0, index)?;
+                        // The native slot-stride addresses all request slots; pass the interior
+                        // view through the end of the retained backing, not just slot zero.
+                        let staging = view(
+                            storage.staging.buffer,
+                            range.start,
+                            storage.staging.buffer.bytes - range.start,
+                        )?;
+                        let staging_slots = w
+                            .bms_staging_slots
+                            .context("missing LFM3 BMS stage slots")?;
+                        let mut operands = base.to_vec();
+                        operands.extend([staging, staging_slots, storage.launch_rows.buffer]);
+                        let mut scalars = vec![count];
+                        scalars.extend(bms_kernels::writer_scalars(
+                            plan.staging(),
+                            step.is_prefill(),
+                        )?);
+                        self.launch(&att.qkvg_post, &operands, &scalars)?;
+                        // Only the prefill interior seals run here. Both sealer and writer
+                        // are on this rank's stream before any split attention reads.
+                        step.before_attention(sealer, index)?;
+                    } else {
+                        self.launch(&att.qkvg_post, &base, &[count])?;
+                    }
                     let stride = tables.table_stride;
                     let width = w.heads * 128 * 2;
                     let gate_width = w.heads * 2;
@@ -359,6 +555,10 @@ impl Rank<'_> {
                                 Scalar::I32(splits),
                             ],
                         )?;
+                    }
+                    if let Some((step, sealer)) = bms {
+                        // Call-terminal page seals only after every split reader of this layer.
+                        step.after_attention(sealer, index)?;
                     }
                 }
                 self.projection(&p.output, w.op, output.buffer, w.delta, rows)

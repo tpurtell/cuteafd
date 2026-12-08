@@ -274,7 +274,11 @@ fn validate_full_gated(
             ("out", "bfloat16", &q_shape, "out"),
             ("scratch", "uint8", "[attention_scratch_bytes]", "scratch"),
         ],
-        &[("rows", "int32"), ("table_stride", "int32"), ("splits", "int32")],
+        &[
+            ("rows", "int32"),
+            ("table_stride", "int32"),
+            ("splits", "int32"),
+        ],
     )?;
     let g = &entry["geometry"];
     if let Some(bms) = bms {
@@ -397,12 +401,70 @@ fn validate_linear(name: &str, entry: &Value, width: usize, outputs: usize) -> R
     ensure_no_scratch(name, entry)
 }
 
+/// Shared r5 sealer geometry specialized to the LFM3 row owner. The
+/// native roles use the separate staging and packed launch-row ABIs.
+fn validate_bms_seal(
+    name: &str,
+    entry: &Value,
+    world: usize,
+    format: GqaRowServingLayout,
+    from_rows: bool,
+) -> Result<()> {
+    let full = BmsFullLayout::new(format, world)?;
+    let cache_shape = format!("[pages,{}]", full.page.stride());
+    let source_shape = if from_rows {
+        format!("[rows,{}]", full.channels)
+    } else {
+        format!("[staging_slots,{PAGE_ROWS},{}]", full.channels)
+    };
+    let (source, indices) = if from_rows {
+        ("launch_rows", "token_starts")
+    } else {
+        ("staging", "source_slots")
+    };
+    let (_, scalars, mode) = cuteafd_core::bms_seal_abi(from_rows);
+    validate_abi(
+        name,
+        entry,
+        &[
+            (source, "bfloat16", &source_shape, "in"),
+            ("kv_cache", "uint8", &cache_shape, "inout"),
+            (indices, "int32", "[count]", "in"),
+            ("page_ids", "int32", "[count]", "in"),
+        ],
+        scalars,
+    )?;
+    let g = &entry["geometry"];
+    full.validate_geometry(name, g, true)?;
+    ensure!(
+        g["mode"] == mode
+            && g["kv_heads"] == FULL_KV_HEADS / world
+            && g["k_dim"] == HEAD_DIM
+            && g["v_dim"] == HEAD_DIM
+            && g["block_rows"] == cuteafd_core::KV_BMS_BLOCK_ROWS
+            && g["kv_format"] == format.label()
+            && g["kv_cache"] == format.label()
+            && g["record_bytes"] == full.page.record,
+        "{name}: LFM3 BMS seal owner geometry mismatch"
+    );
+    ensure_no_scratch(name, entry)
+}
+
 /// Validate a manifest entry belonging to the fused SM120 LFM3 program set.
 /// Non-LFM3 names are ignored; obsolete/unfused or malformed `lfm3_*` entries fail closed.
 pub fn validate_record_entry(name: &str, entry: &Value) -> Result<()> {
     let Some(stem) = name.strip_prefix("lfm3_") else {
         return Ok(());
     };
+    for world in [1, 2] {
+        for format in [GqaRowServingLayout::I4m, GqaRowServingLayout::I8I4m] {
+            let names =
+                cuteafd_core::bms_seal_names(&format!("lfm3_tp{world}"), format.program_suffix());
+            if let Some(mode) = names.iter().position(|n| n == name) {
+                return validate_bms_seal(name, entry, world, format, mode == 1);
+            }
+        }
+    }
     match stem {
         "rope_tables" => {
             validate_abi(
@@ -579,9 +641,9 @@ pub fn validate_record_entry(name: &str, entry: &Value) -> Result<()> {
                         "{name}: LFM3 ffn geometry mismatch"
                     );
                     if let Some(scratch) = entry.get("scratch_bytes_at_capacity") {
-                        let map = scratch
-                            .as_object()
-                            .with_context(|| format!("{name}: invalid scratch_bytes_at_capacity"))?;
+                        let map = scratch.as_object().with_context(|| {
+                            format!("{name}: invalid scratch_bytes_at_capacity")
+                        })?;
                         ensure!(
                             map.len() == 1
                                 && map.get("scratch").and_then(Value::as_u64).is_some_and(|n| n > 0),
@@ -906,9 +968,19 @@ mod tests {
                 if writer {
                     let p = entry["pointers"].as_array_mut().unwrap();
                     p.extend([
-                        ptr("staging", "bfloat16", &format!("[staging_slots,64,{channels}]"), "inout"),
+                        ptr(
+                            "staging",
+                            "bfloat16",
+                            &format!("[staging_slots,64,{channels}]"),
+                            "inout",
+                        ),
                         ptr("staging_slots", "int32", "[rows]", "in"),
-                        ptr("launch_rows", "bfloat16", &format!("[rows,{channels}]"), "out"),
+                        ptr(
+                            "launch_rows",
+                            "bfloat16",
+                            &format!("[rows,{channels}]"),
+                            "out",
+                        ),
                     ]);
                     entry["scalars"].as_array_mut().unwrap().extend([
                         scalar("staging_slot_stride", "int64"),
@@ -945,6 +1017,71 @@ mod tests {
         assert!(BmsFullLayout::new(GqaRowServingLayout::I4m, 0).is_err());
         assert!(BmsFullLayout::new(GqaRowServingLayout::I4mr, 1).is_err());
         assert!(parse_layout("i4m", true).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn candidate_dual_r5_sealers_match_native_descriptor_shapes_and_roles() -> Result<()> {
+        // Descriptor literals from the shared native compiler; these are not
+        // claimed to be a real LFM3 AOT package or hardware receipt.
+        for (world, format, record, header, stride, channels) in [
+            (1, GqaRowServingLayout::I4m, 560, 544, 38016, 1024),
+            (1, GqaRowServingLayout::I8I4m, 816, 272, 53312, 512),
+            (2, GqaRowServingLayout::I4m, 288, 288, 19584, 512),
+            (2, GqaRowServingLayout::I8I4m, 416, 144, 27200, 256),
+        ] {
+            let names =
+                cuteafd_core::bms_seal_names(&format!("lfm3_tp{world}"), format.program_suffix());
+            for (i, name) in names.iter().enumerate() {
+                let (mode, source, shape, index, scalars) = if i == 0 {
+                    (
+                        "staging",
+                        "staging",
+                        format!("[staging_slots,64,{channels}]"),
+                        "source_slots",
+                        vec![
+                            scalar("staging_slot_stride", "int64"),
+                            scalar("num_pages", "int64"),
+                            scalar("count", "int32"),
+                        ],
+                    )
+                } else {
+                    (
+                        "launch_rows",
+                        "launch_rows",
+                        format!("[rows,{channels}]"),
+                        "token_starts",
+                        vec![scalar("num_pages", "int64"), scalar("count", "int32")],
+                    )
+                };
+                let entry = json!({
+                    "name": name,
+                    "pointers": [ptr(source, "bfloat16", &shape, "in"),
+                        ptr("kv_cache", "uint8", &format!("[pages,{stride}]"), "inout"),
+                        ptr(index, "int32", "[count]", "in"), ptr("page_ids", "int32", "[count]", "in")],
+                    "scalars": scalars,
+                    "geometry": {
+                        "mode": mode, "kv_heads": 4/world, "k_dim": 128, "v_dim": 128,
+                        "kv_format": format.label(), "kv_cache": format.label(),
+                        "bms_version": 1, "kv_bms_page_version": 1, "page_rows": 64,
+                        "block_rows": 16, "record_bytes": record, "header_bytes": header,
+                        "page_stride_bytes": stride, "staging_channels": channels, "staging_row_bytes": channels*2,
+                    },
+                    "scratch_bytes_at_capacity": {},
+                });
+                validate_record_entry(name, &entry)?;
+                assert!(validate_record_entry(&names[1 - i], &entry).is_err());
+                let mut bad = entry.clone();
+                bad["pointers"][1]["shape"] = json!("[slots,record]");
+                assert!(validate_record_entry(name, &bad).is_err());
+                bad = entry.clone();
+                bad["geometry"]["staging_channels"] = json!(channels + 1);
+                assert!(validate_record_entry(name, &bad).is_err());
+                bad = entry.clone();
+                bad["scalars"][0]["type"] = json!("int32");
+                assert!(validate_record_entry(name, &bad).is_err());
+            }
+        }
         Ok(())
     }
 
