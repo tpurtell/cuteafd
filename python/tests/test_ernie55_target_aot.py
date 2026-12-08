@@ -356,7 +356,8 @@ def test_ernie55_target_manifest_ok_requires_mhc_post_and_mhc_post_pre():
         (4096, 14336, 1), (14336, 4096, 1), (4096, 7168, 1), (7168, 4096, 2),
     }
     stems = ["mhc_pre", "mhc_post", "mhc_post_pre", "mhc_head", "swa", "pool", "commit",
-             "phase_target", "router", "multimax", "hca64", "hca32", "gate4096", "gate8192", "gate16384",
+             "phase_target", "router", "multimax", "hca64", "hca32", "hca64_m128", "hca32_m128",
+             "gate4096", "gate8192", "gate16384",
              *(f"vha_{op}_{heads}_{dim}" for op in ("partial", "apply") for heads in (64, 32) for dim in (512, 256))]
     programs = [{"name": f"ernie55f_{stem}", "family": "ernie55f"} for stem in stems]
     policies = []
@@ -373,7 +374,7 @@ def test_ernie55_target_manifest_ok_requires_mhc_post_and_mhc_post_pre():
         "programs": programs,
     }
     assert scopes["ernie55_target_manifest_ok"](manifest) is True
-    for dropped in ("ernie55f_mhc_post_pre", "ernie55f_mhc_post"):
+    for dropped in ("ernie55f_mhc_post_pre", "ernie55f_mhc_post", "ernie55f_hca64_m128", "ernie55f_hca32_m128"):
         without = {**manifest, "programs": [p for p in programs if p["name"] != dropped]}
         assert scopes["ernie55_target_manifest_ok"](without) is False
 

@@ -8,8 +8,9 @@ worklist from ``export_b12x_ernie55_aot``:
   compressor pool/commit, router, multimax, HCA, VHA partial/apply, gate) and
   every ``ernie55_*`` MLA/DSA and HCA query program, except the immutable phase
   tables (``ernie55f_phase_target``, ``ernie55_mla_phase``: their extents are
-  context lengths, not step rows) and the context-split ``ernie55_context_*``
-  programs (the live runtime refuses context-split placement);
+  context lengths, not step rows), the context-split ``ernie55_context_*``
+  programs (the live runtime refuses context-split placement) and the #437
+  ``DECODE_ROWS=128`` wide-decode ``*_m128`` programs (see ``WIDE_SUFFIX``);
 - the shared ``draft_bf16`` / ``native_attention`` projection twins and the
   non-fused MUL1 ``dense_trellis_k6`` live chain of the ERNIE target shapes
   (``live_programs._shared``);
@@ -38,6 +39,14 @@ CONTEXT_PREFIX = "context_"
 # BMS MLA programs (#418) stay exact-row and export no *_live twins.
 BMS_PREFIX = "mla_bms_"
 BMS_SUFFIXES = ("_i4m", "_i4m_i8")
+# #437 DECODE_ROWS=128 wide-decode programs (``export_b12x_ernie55_aot`` ``wide_decode_programs``
+# ``hca{64,32}_m128`` and ``mla_wide_decode_programs`` ``*_m128``) stay exact-row: the runtime
+# loads them only when DECODE_ROWS > 64, and live buckets refuse any decode capacity above 64
+# (``families/ernie55_flash/graphs.rs`` ``validate_live_target_buckets``: head_rows == decode_rows),
+# so no live section ever launches an m128 program. Their builders take no ``live_rows`` either.
+# The suffix is ``export_b12x_ernie55_aot.WIDE_DECODE_ROWS`` (not imported: this module never
+# imports the exporter); scripts/tests/test_live_programs_ernie55f.py pins the two together.
+WIDE_SUFFIX = "_m128"
 # ERNIE target trellis projections are MUL1 only (``RankProjections`` refuses any other).
 CODEBOOK = "mul1"
 
@@ -54,7 +63,8 @@ def native_live(family: str, suffix: str) -> bool:
     """Whether an exact ERNIE target program has a live twin."""
     return (family in NATIVE_FAMILIES and (family, suffix) not in PHASE_TABLES
             and not suffix.startswith(CONTEXT_PREFIX) and not suffix.startswith(BMS_PREFIX)
-            and not suffix.endswith(BMS_SUFFIXES) and not suffix.endswith("_live"))
+            and not suffix.endswith(BMS_SUFFIXES) and not suffix.endswith(WIDE_SUFFIX)
+            and not suffix.endswith("_live"))
 
 
 def target_shapes() -> frozenset[tuple[int, int, int]]:
