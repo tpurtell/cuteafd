@@ -2766,6 +2766,16 @@ def test_qwen_bucket_mode_and_packing_reach_plan_and_serve(tmp_path, family, mod
     for command in (plan, serve):
         assert _kv_flag(command, "--decode-graph-buckets") == mode
         assert _kv_flag(command, "--prefill-packing") == "exact"
+        if family == "qwen4_moe":
+            assert _kv_flag(command, "--embedding-placement") == "gpu"
+
+def test_qwen_moe_host_embedding_is_still_unqualified(tmp_path):
+    keys = ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=off\n"
+            "VISION=off\nEMBEDDING=host\n")
+    result = _family_launch_result(tmp_path, _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
+                                   keys, root_launcher=True)
+    assert result.returncode != 0
+    assert "Qwen4 MoE requires device token embedding" in result.stderr
 
 def test_qwen_moe_auto_encoder_fallback_keeps_exact_graph_owner(tmp_path):
     config = _qwen4_moe_config()

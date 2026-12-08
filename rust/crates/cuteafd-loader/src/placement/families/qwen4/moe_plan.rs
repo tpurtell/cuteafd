@@ -101,9 +101,36 @@ fn default_kv_format() -> GqaRowServingLayout {
     GqaRowServingLayout::Fp8
 }
 
+/// MoE has an independent BF16 output head on rank zero. There is no automatic
+/// embedding search or other device home.
+pub fn embedding_home(host: bool) -> EmbeddingHome {
+    if host { EmbeddingHome::HostPinned } else { EmbeddingHome::Device(0) }
+}
+
+/// Public planning and serving retain the existing fail-closed gate during CPU
+/// qualification. Internal recipes can price a pinned candidate without claiming
+/// that it has passed the physical gates.
+pub fn require_qualified_embedding(home: EmbeddingHome) -> Result<()> {
+    ensure!(home == EmbeddingHome::Device(0),
+        "Qwen4 MoE keeps embed_tokens on coordinator GPU 0; --embedding-placement host is unsupported until physical qualification");
+    Ok(())
+}
+
+fn default_embedding_home() -> EmbeddingHome {
+    EmbeddingHome::Device(0)
+}
+
+fn is_default_embedding_home(home: &EmbeddingHome) -> bool {
+    *home == default_embedding_home()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Shape {
+    /// Older sealed GPU-only shapes omit this field; the explicit host candidate
+    /// is distinct and cannot reuse their graph qualification.
+    #[serde(default = "default_embedding_home", skip_serializing_if = "is_default_embedding_home")]
+    pub embedding_home: EmbeddingHome,
     pub rtx: usize,
     pub sparks: usize,
     /// Exact prefix if pinned. Auto searches all legal whole-layer prefixes.
@@ -204,6 +231,9 @@ pub struct MoeExecution {
     pub onboard_layers: Vec<usize>,
     pub experts: AdmittedMoeExperts,
     pub host: QwenHost,
+    pub embedding_home: EmbeddingHome,
+    pub embedding_bytes: u64,
+    pub core_arenas: Vec<Allocation>,
     pub graph_reserves: Vec<graph_reserve::Resolved>,
     pub encoder: Option<EncoderPlacement>,
 }
@@ -485,6 +515,8 @@ impl Model {
         shape.live_core = match mode {
             BucketsMode::Off => false,
             BucketsMode::On => {
+                ensure!(shape.embedding_home == EmbeddingHome::Device(0),
+                    "Qwen4 MoE host embedding has no qualified live graph owner");
                 ensure!(vision_off, "Qwen4 MoE live decode requires explicit vision off");
                 ensure!(shape.kv_format.bms_layout().is_none(), "Qwen4 MoE BMS live decode is unqualified");
                 true
@@ -499,7 +531,7 @@ impl Model {
     }
 
     fn measured_live_owner(&self, shape: &Shape, expert: &ExpertPrograms, core: &CorePrograms) -> Result<bool> {
-        if shape.rtx != 1 || shape.sparks != 0 || shape.mtp || !shape.graphs
+        if shape.embedding_home != EmbeddingHome::Device(0) || shape.rtx != 1 || shape.sparks != 0 || shape.mtp || !shape.graphs
             || shape.decode_rows != DECODE_ROWS || shape.kv_format != GqaRowServingLayout::Fp8
             || !shape.separate_prefill_slot || shape.prefill_rows != 128 || shape.prefill_waves != 1
             || shape.sequences != 8 || shape.context_pin != Some(8192) || shape.pool_pin != Some(32_768)
@@ -516,6 +548,25 @@ impl Model {
 
     pub fn max_context(&self) -> u64 {
         self.max_context
+    }
+
+    /// Header extent of the one independent BF16 token table. Host placement
+    /// additionally requires a disjoint head, before the recipe prices anything.
+    pub fn embedding_bytes(&self, home: EmbeddingHome) -> Result<u64> {
+        let cfg = self.geometry();
+        let name = "model.language_model.embed_tokens.weight";
+        ensure!(matches!(home, EmbeddingHome::Device(0) | EmbeddingHome::HostPinned),
+            "Qwen4 MoE embedding must live on RTX0 or pinned host");
+        let header = self.headers.header(name).context("Qwen4 MoE missing token embedding")?;
+        let bytes = u64::try_from(cfg.vocab_size)?.checked_mul(u64::try_from(cfg.hidden)?)
+            .and_then(|n| n.checked_mul(2)).context("Qwen4 MoE embedding extent overflow")?;
+        ensure!(bytes > 0 && header.dtype == cuteafd_core::DType::Bf16
+            && header.shape == [cfg.vocab_size, cfg.hidden] && header.byte_length == bytes,
+            "Qwen4 MoE token embedding does not match the BF16 vocabulary");
+        if home == EmbeddingHome::HostPinned {
+            self.headers.require_untied_embedding(name)?;
+        }
+        Ok(bytes)
     }
 
     /// Exact byte size of the checkpoint's mapped PLE n-gram table.
@@ -559,6 +610,7 @@ pub fn host_owners(
     cfg: &Qwen4Config,
     s: &Shape,
     table: u64,
+    embedding_bytes: u64,
     memory: HostMemory,
     context: u64,
     remote: bool,
@@ -626,7 +678,14 @@ pub fn host_owners(
         // Shared `QwenEncoders::extend` owns the host media embedding cache (`qwen.encoder.*.media`)
         // strictly when a non-Off encoder candidate is active; never duplicate it here.
         loaded_media_cache: 0,
-        host_embedding: 0,
+        host_embedding: match s.embedding_home {
+            EmbeddingHome::Device(0) => 0,
+            EmbeddingHome::HostPinned => {
+                ensure!(embedding_bytes > 0, "Qwen4 MoE pinned embedding has no header extent");
+                embedding_bytes
+            }
+            _ => anyhow::bail!("Qwen4 MoE embedding cannot live on a nonzero RTX rank"),
+        },
         // A fully preloaded table never starts the process table reactor.
         table_reactor: 0,
         preloaded_tables: table,
@@ -720,6 +779,7 @@ enum GraphReserveSource {
 pub struct QwenMoe<'a> {
     model: &'a Model,
     shape: &'a Shape,
+    embedding_bytes: u64,
     expert: &'a ExpertPrograms,
     core: &'a CorePrograms,
     budgets: Vec<Budget>,
@@ -751,6 +811,9 @@ impl<'a> QwenMoe<'a> {
         blas_head: BlasHead,
     ) -> Result<Self> {
         let s = shape;
+        let embedding_bytes = model.embedding_bytes(s.embedding_home)?;
+        ensure!(!s.live_core || s.embedding_home == EmbeddingHome::Device(0),
+            "Qwen4 MoE host embedding has no qualified live graph owner");
         core.selected_names(s)?;
         ensure!(
             (1..=2).contains(&s.rtx)
@@ -831,7 +894,7 @@ impl<'a> QwenMoe<'a> {
             .push(PoolMemory { available_bytes: capacity, bytes_per_unit: cache.ranks[0].persistent_unit_bytes });
         let pool = prepare_pool(facts)?;
         ensure!(pool.ceiling() / UNIT > 0, "no complete QSA allocation unit fits the physical budgets");
-        Ok(Self { model, shape, expert, core, budgets, pending_code, blas_head,
+        Ok(Self { model, shape, embedding_bytes, expert, core, budgets, pending_code, blas_head,
             encoders: QwenEncoders::default(),
             graph_census: if s.live_core && model.measured_live_owner(s, expert, core)? {
                 GraphReserveSource::Census(crate::serving_capacity::qwen_graphs::qwen4_moe_live_resolve_reserve)
@@ -875,6 +938,8 @@ impl<'a> QwenMoe<'a> {
             cap_bytes > 0 && cap_bytes <= QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX,
             "Qwen4 MoE golden graph-census trial cap must be in 1..={QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX} B (4 GiB), got {cap_bytes} B"
         );
+        ensure!(s.embedding_home == EmbeddingHome::Device(0),
+            "Qwen4 MoE golden graph-census trial is GPU-embedding only");
         ensure!(s.graphs, "Qwen4 MoE golden graph-census trial mode requires decode graphs enabled");
         ensure!(!s.live_core || (s.rtx == 1 && s.sparks == 0),
             "Qwen4 MoE live graph-census trial requires one local RTX coordinator and no Sparks");
@@ -1130,6 +1195,7 @@ impl<'a> QwenMoe<'a> {
             });
         }
         let table = self.model.ple_table_bytes();
+        let embedding_bytes = self.embedding_bytes;
         ensure!(
             table.checked_add(2) == Some(self.model.model.source_bytes.ple_table_and_scale),
             "unexpected PLE table scale"
@@ -1181,11 +1247,11 @@ impl<'a> QwenMoe<'a> {
         self.encoders.require_spark_worker(&c.variables, &mut c.requires);
 
         let hop_spec = self.hop_spec();
-        let host_cache = host_owners(cfg, s, table, memory, context, false)?.prefix_quota > 0;
+        let host_cache = host_owners(cfg, s, table, embedding_bytes, memory, context, false)?.prefix_quota > 0;
         let ple_layer = cfg.ple_layers.first().copied().filter(|&layer| layer < layers);
         for (choice, owners) in self.profiles.iter().enumerate() {
             let act = Activation::choice(0, choice);
-            self.model.core_profile(&mut c, s, self.prefill_shape, owners, self.core, &act)?;
+            self.model.core_profile(&mut c, s, self.embedding_bytes, self.prefill_shape, owners, self.core, &act)?;
             if s.graphs {
                 let key = QwenGraphShapeKey::resolve(s.rtx, s.sparks > 0);
                 let dual_cut = (s.rtx == 2).then(|| owners.iter().filter(|&&o| o == 0).count());
@@ -1255,7 +1321,7 @@ impl<'a> QwenMoe<'a> {
         for (choice, &prefix) in self.counts.iter().enumerate() {
             let act = Activation::choice(1, choice);
             let remote = s.sparks > 0 && (prefix < layers || s.mtp_on_sparks);
-            for mut component in host_owners(cfg, s, table, memory, context, remote)?.components(max)? {
+            for mut component in host_owners(cfg, s, table, embedding_bytes, memory, context, remote)?.components(max)? {
                 component.activation = act.clone();
                 c.components.push(component);
             }
@@ -1473,6 +1539,9 @@ impl<'a> QwenMoe<'a> {
             }
         }
         c.components.extend(tails);
+        // All pre-existing indexed activations (attention=0, onboard=1, encoders)
+        // retain their indices. The requested home is one fixed choice.
+        c.variables.push(Variable::Embedding(vec![s.embedding_home]));
         Ok(c)
     }
 
@@ -1771,6 +1840,37 @@ impl<'a> QwenMoe<'a> {
         Ok(AdmittedMoeExperts { rtx: s.rtx, mount_mode: s.mount_mode, target, mtp })
     }
 
+    /// Confirm that the solve selected the requested home and one physical host
+    /// backing (if any), with the shared portable map charge on every RTX.
+    fn verify_embedding_owners(&self, solved: &ResolvedPlan, bytes: u64) -> Result<()> {
+        let s = self.shape;
+        ensure!(solved.decisions.embedding == Some(s.embedding_home),
+            "Qwen4 MoE embedding home differs from admitted decision");
+        let allocations: Vec<_> = solved.facts.allocations.iter()
+            .filter(|a| a.id == "qwen.host.embedding").collect();
+        let mappings: Vec<_> = solved.facts.driver_page_tables.iter()
+            .filter(|m| m.backing == "qwen.host.embedding").collect();
+        if s.embedding_home == EmbeddingHome::HostPinned {
+            ensure!(allocations.len() == 1 && allocations[0].view.is_none()
+                && allocations[0].location == Location::PINNED && allocations[0].bytes == bytes
+                && allocations[0].lifetime == Lifetime::RESIDENT
+                && allocations[0].category == Category::Embedding,
+                "Qwen4 MoE pinned embedding differs from admitted owner ledger");
+            ensure!(mappings.len() == s.rtx, "Qwen4 MoE embedding requires a portable map on every RTX");
+            for rank in 0..s.rtx {
+                ensure!(mappings.iter().filter(|m| m.location == Location::coordinator(rank as u8)
+                    && m.model == DriverPageTableModel::Sm120Portable
+                    && m.lifetime == Lifetime::RESIDENT && m.mapped_bytes == bytes
+                    && m.bytes() == driver_page_table_bytes(bytes)).count() == 1,
+                    "Qwen4 MoE embedding portable map differs from RTX{rank} admission");
+            }
+        } else {
+            ensure!(allocations.is_empty() && mappings.is_empty(),
+                "Qwen4 MoE device embedding must not charge a pinned backing");
+        }
+        Ok(())
+    }
+
     /// Mechanical execution descriptor from an admitted `ResolvedPlan` (no re-solving). The
     /// graph reserves are the same per-rank reserves `contract` charged before KV sizing.
     pub fn execution(&self, solved: &ResolvedPlan) -> Result<MoeExecution> {
@@ -1778,6 +1878,7 @@ impl<'a> QwenMoe<'a> {
         let MoeLoadGeometry { placement, owners, onboard_layers: local, experts } = self.load_geometry(solved)?;
         let cfg = &self.model.model.geometry;
         let table = self.model.ple_table_bytes();
+        let embedding_bytes = self.embedding_bytes;
         let host_budget = self.budgets.iter().find(|b| b.locations.contains(&Location::HOST)).context("host budget")?;
         let memory = HostMemory { total: host_budget.physical_bytes, available: host_budget.available()? };
         let context = match self.context.pin {
@@ -1785,7 +1886,27 @@ impl<'a> QwenMoe<'a> {
             Pin::Auto => self.context.maximum,
         };
         let remote = s.sparks > 0 && (local.len() < cfg.layers || s.mtp_on_sparks);
-        let host = host_owners(cfg, s, table, memory, context, remote)?;
+        let host = host_owners(cfg, s, table, embedding_bytes, memory, context, remote)?;
+        self.verify_embedding_owners(solved, embedding_bytes)?;
+        let emb = if s.embedding_home == EmbeddingHome::Device(0) {
+            usize::try_from(embedding_bytes)?
+        } else { 0 };
+        // The loader uses the same exact packed layouts; confirm the solver
+        // chose those backing extents and not a second standalone GPU table.
+        let layouts = weight_layout::coordinator_arenas(&self.model.headers, cfg,
+            &owners, s.rtx, s.mtp, Qwen4Representation::default(), emb)?;
+        let core_arenas: Vec<_> = solved.facts.allocations.iter().filter(|a|
+            a.group == "weight arena" && (a.id.starts_with("qwen4/target/")
+                || a.id.starts_with("qwen4/mtp/"))).cloned().collect();
+        ensure!(core_arenas.len() == layouts.len(), "Qwen4 MoE core arena owner count differs from admission");
+        for (rank, layout) in layouts {
+            let life = if layout.id().contains("/mtp/") { DRAFT } else { Lifetime::RESIDENT };
+            ensure!(core_arenas.iter().filter(|a| a.id == layout.id()
+                && a.location == Location::coordinator(rank as u8)
+                && a.view.is_none() && a.bytes == layout.bytes() as u64
+                && a.lifetime == life).count() == 1,
+                "Qwen4 MoE core arena {} differs from admitted backing", layout.id());
+        }
         let key = QwenGraphShapeKey::resolve(s.rtx, s.sparks > 0);
         let dual_cut = (s.rtx == 2).then(|| owners.iter().filter(|&&o| o == 0).count());
         let graph_reserves = (0..s.rtx).map(|rank| if s.graphs {
@@ -1812,6 +1933,9 @@ impl<'a> QwenMoe<'a> {
             onboard_layers: local,
             experts,
             host,
+            embedding_home: s.embedding_home,
+            embedding_bytes,
+            core_arenas,
             graph_reserves,
             encoder: self.encoders.admitted(solved),
         })
@@ -1835,6 +1959,7 @@ impl Model {
         &self,
         c: &mut Contract,
         s: &Shape,
+        embedding_bytes: u64,
         prefill_shape: UnitPrefillShape,
         owners: &[usize],
         core: &CorePrograms,
@@ -1842,7 +1967,9 @@ impl Model {
     ) -> Result<()> {
         let cfg = &self.model.geometry;
         let max = c.maximum_pages;
-        let emb = weight_layout::embedding_table_bytes(&self.headers)?;
+        let emb = if s.embedding_home == EmbeddingHome::Device(0) {
+            usize::try_from(embedding_bytes)?
+        } else { 0 };
         for (rank, arena) in weight_layout::coordinator_arenas(
             &self.headers,
             cfg,
@@ -2615,6 +2742,7 @@ pub(crate) mod tests {
 
     pub(super) fn shape() -> Shape {
         Shape {
+            embedding_home: EmbeddingHome::Device(0),
             live_core: false,
             rtx: 1,
             sparks: 5,
@@ -2732,7 +2860,7 @@ pub(crate) mod tests {
         let memory = HostMemory { total: 128 << 30, available: 120 << 30 };
         let table = 1 << 30;
         let owners = |s: &Shape, remote: bool| -> Result<Vec<Component>> {
-            Ok(host_owners(&cfg, s, table, memory, 262_144, remote)?.components(4096)?)
+            Ok(host_owners(&cfg, s, table, 0, memory, 262_144, remote)?.components(4096)?)
         };
         let allocation = |components: &[Component], id: &str| {
             components.iter().find_map(|c| match &c.kind {
@@ -2889,6 +3017,7 @@ pub(crate) mod tests {
                 (full * UNIT) as i128 * (record as i128 - 1040), "{kv}: per-token KV bytes");
             for pool_pin in [Some(32_768), None] {
                 let s = Shape {
+                    embedding_home: EmbeddingHome::Device(0),
                     rtx: 1, sparks: 0, onboard: Some(40), mtp: false, mtp_on_sparks: false,
                     graphs: false, live_core: false, prefill_rows: 128, prefill_waves: 1, decode_rows: DECODE_ROWS,
                     separate_prefill_slot: true, context_pin: Some(32_768), sequences: 1,
@@ -2976,6 +3105,7 @@ pub(crate) mod tests {
     fn text(rtx: usize, sparks: usize, onboard: Option<usize>, mtp: bool, prefill_rows: usize, prefill_waves: usize,
         kv_format: GqaRowServingLayout) -> Shape {
         Shape {
+            embedding_home: EmbeddingHome::Device(0),
             rtx, sparks, onboard, mtp, mtp_on_sparks: false, graphs: false, live_core: false, prefill_rows, prefill_waves,
             decode_rows: DECODE_ROWS, separate_prefill_slot: true, context_pin: Some(32_768), sequences: 4,
             retained_marks: 4, pool_pin: None, resident_weight_limit: None, host_cache_bytes: Some(0),
@@ -2983,6 +3113,136 @@ pub(crate) mod tests {
         }
     }
 
+
+    // The existing header-complete MoE fixture and union-role fixture retain
+    // the actual model geometry, independent head and shared planner owners.
+    #[test]
+    fn host_embedding_exact_owner_arena_and_maps() -> Result<()> {
+        let (_dir, expert, core, model) = fixture()?;
+        let table = model.embedding_bytes(EmbeddingHome::HostPinned)?;
+        for (rtx, sparks, prefix, mount) in [
+            (1, 0, 40, MountMode::DirectMount),
+            (2, 0, 40, MountMode::PushGroup),
+            (1, 5, 0, MountMode::PushGroup),
+            (2, 5, 0, MountMode::DirectMount),
+        ] {
+            let mut gpu = text(rtx, sparks, Some(prefix), false, 128, 1, GqaRowServingLayout::Fp8);
+            gpu.mount_mode = mount;
+            gpu.pool_pin = Some(32_768);
+            let host = Shape { embedding_home: EmbeddingHome::HostPinned, ..gpu.clone() };
+            let gpu_recipe = recipe(&model, &gpu, sampled_budgets(&gpu), &expert, &core)?;
+            let host_recipe = recipe(&model, &host, sampled_budgets(&host), &expert, &core)?;
+            let mut gpu_contract = gpu_recipe.contract()?;
+            let mut host_contract = host_recipe.contract()?;
+            // The singleton home choice is appended so the fixed attention and
+            // onboarding indices (and any encoder profiles) are unchanged.
+            assert_eq!(gpu_contract.variables.len(), host_contract.variables.len());
+            assert!(matches!(host_contract.variables.last(),
+                Some(Variable::Embedding(v)) if v == &[EmbeddingHome::HostPinned]));
+            gpu_contract.add_driver_page_tables();
+            host_contract.add_driver_page_tables();
+            let selected = vec![0; gpu_contract.variables.len()];
+            let pages = 32_768 / UNIT;
+            let gpu_facts = gpu_contract.facts(&selected, pages)?;
+            let host_facts = host_contract.facts(&selected, pages)?;
+            let pinned: Vec<_> = host_facts.allocations.iter()
+                .filter(|a| a.id == "qwen.host.embedding").collect();
+            assert_eq!(pinned.len(), 1);
+            assert_eq!((pinned[0].location, pinned[0].bytes, pinned[0].lifetime),
+                (Location::PINNED, table, Lifetime::RESIDENT));
+            assert!(pinned[0].view.is_none());
+            assert!(gpu_facts.allocations.iter().all(|a| a.id != "qwen.host.embedding"));
+            for rank in 0..rtx {
+                let loc = Location::coordinator(rank as u8);
+                let mappings: Vec<_> = host_facts.driver_page_tables.iter().filter(|m|
+                    m.backing == "qwen.host.embedding" && m.location == loc).collect();
+                assert_eq!(mappings.len(), 1);
+                assert_eq!(mappings[0].bytes(), driver_page_table_bytes(table));
+                assert_eq!(mappings[0].lifetime, Lifetime::RESIDENT);
+                assert!(!gpu_facts.driver_page_tables.iter().any(|m| m.backing == "qwen.host.embedding"));
+                let arena = format!("qwen4/target/rank{rank}");
+                let physical_arena = |facts: &Facts| -> Result<u64> {
+                    let root = facts.allocations.iter().find(|a| a.id == arena)
+                        .context("missing core arena")?;
+                    assert_eq!(root.location, loc);
+                    let tail = facts.allocation_granularity.iter().find(|g| g.id == format!("{arena}.tail"))
+                        .context("missing core arena granularity")?;
+                    Ok(root.bytes + tail.bytes()?)
+                };
+                let before = physical_arena(&gpu_facts)?;
+                let after = physical_arena(&host_facts)?;
+                // Rank0 removes the actual aligned extent, not a guessed raw
+                // table size. The other rank's backing is identical and it
+                // still pays the portable host map.
+                let owners = &host_recipe.profiles[0];
+                let layouts = |bytes| weight_layout::coordinator_arenas(&model.headers, model.geometry(),
+                    owners, rtx, false, Qwen4Representation::default(), bytes);
+                for (facts, layouts) in [(&gpu_facts, layouts(usize::try_from(table)?)?), (&host_facts, layouts(0)?)] {
+                    let actual = layouts.iter().find(|(r, _)| *r == rank).unwrap();
+                    assert_eq!(facts.allocations.iter().find(|a| a.id == arena).unwrap().bytes,
+                        actual.1.bytes() as u64);
+                }
+                if rank == 0 {
+                    assert!(before > after + mappings[0].bytes());
+                } else {
+                    assert_eq!(before, after);
+                }
+            }
+            let admitted = host_recipe.admit()?;
+            let exec = host_recipe.execution(&admitted)?;
+            assert_eq!((exec.embedding_home, exec.embedding_bytes, exec.host.host_embedding),
+                (EmbeddingHome::HostPinned, table, table));
+            let peak = admitted.phases.iter().filter(|p| p.budget == "host")
+                .map(|p| p.owned + p.opaque).max().unwrap();
+            let mut tight = admitted.budgets.clone();
+            let budget = tight.iter_mut().find(|b| b.id == "host").unwrap();
+            budget.headroom += budget.available()? - peak;
+            evaluate(&admitted.facts, &tight)?;
+            tight.iter_mut().find(|b| b.id == "host").unwrap().headroom += 1;
+            assert!(matches!(evaluate(&admitted.facts, &tight), Err(Refusal::Capacity { budget, .. }) if budget == "host"));
+            let mut bad = admitted.clone();
+            bad.facts.driver_page_tables.retain(|m| m.backing != "qwen.host.embedding");
+            assert!(host_recipe.execution(&bad).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn host_embedding_refuses_unqualified_modes_and_bad_headers() -> Result<()> {
+        use crate::serving_capacity::decode_graph_buckets::BucketsMode;
+        let (_dir, expert, core, mut model) = fixture()?;
+        let mut s = text(1, 0, Some(40), false, 128, 1, GqaRowServingLayout::Fp8);
+        s.embedding_home = EmbeddingHome::HostPinned;
+        s.graphs = true;
+        assert!(require_qualified_embedding(s.embedding_home).is_err());
+        assert!(require_qualified_embedding(EmbeddingHome::Device(0)).is_ok());
+        model.resolve_live_core(&mut s, BucketsMode::Auto, true, true, &expert, &core)?;
+        assert!(!s.live_core);
+        assert!(model.resolve_live_core(&mut s, BucketsMode::On, true, true, &expert, &core).is_err());
+        s.live_core = true;
+        assert!(recipe(&model, &s, sampled_budgets(&s), &expert, &core).is_err());
+        s.live_core = false;
+        assert!(recipe(&model, &s, sampled_budgets(&s), &expert, &core)?
+            .with_golden_graph_census_trial_cap(1 << 30).is_err());
+        let name = "model.language_model.embed_tokens.weight";
+        let index = model.headers.tensors.iter().position(|t| t.meta.name == name).unwrap();
+        let original = model.headers.tensors[index].meta.clone();
+        model.headers.tensors[index].meta.byte_length = 0;
+        assert!(model.embedding_bytes(EmbeddingHome::HostPinned).is_err());
+        model.headers.tensors[index].meta = original.clone();
+        model.headers.tensors[index].meta.dtype = DType::F32;
+        assert!(model.embedding_bytes(EmbeddingHome::HostPinned).is_err());
+        model.headers.tensors[index].meta = original;
+        model.headers.config["text_config"]["tie_word_embeddings"] = json!(true);
+        assert!(model.embedding_bytes(EmbeddingHome::HostPinned).is_err());
+        model.headers.config["text_config"]["tie_word_embeddings"] = json!(false);
+        model.headers.tensors.retain(|t| t.meta.name != "lm_head.weight");
+        assert!(model.embedding_bytes(EmbeddingHome::HostPinned).is_err());
+        model.headers.tensors.retain(|t| t.meta.name != name);
+        assert!(model.embedding_bytes(EmbeddingHome::HostPinned).is_err());
+        assert!(model.embedding_bytes(EmbeddingHome::Device(1)).is_err());
+        Ok(())
+    }
 
     #[test]
     fn exact_coordinator_receipt_refuses_live_selection() -> Result<()> {

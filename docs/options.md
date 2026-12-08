@@ -1051,7 +1051,7 @@ these are not `KEY=VALUE` launch-config keys.
 | `EXPERT_BACKEND` | `auto` | `auto`, `local`, `spark` | `local` requires `SPARK_COUNT=0`. Dense Qwen is local-only; the planner admits other families by fit. |
 | `RTX_EXPERT_LAYERS` | `auto` | `auto`, `all`, `N` | Pool-first onboarding of routed-expert layers on the RTX pair. |
 | `RTX_EXPERT_PEER` | `off` | `off` | `on` is refused; TP2 halves replaced it. |
-| `EMBEDDING` | `gpu` | `host`, `gpu` | Untied token-embedding placement. Kimi, Step-5 and Muse accept `gpu` only; plan and serve refuse `host`. |
+| `EMBEDDING` | `gpu` | `host`, `gpu` | Untied token-embedding placement. Kimi, Step-5, Muse and Qwen4 MoE accept `gpu` only; plan and serve refuse `host`. Qwen4 MoE host embedding requires separate physical qualification; the existing GPU-only measured live graph owner does not qualify it. |
 | `EXPERT_PORT` | `19441` | 1–65535 | Expert-worker port. |
 | `HOST_ISA` | `auto` | `auto`, `x86-64-v2`, `x86-64-v4` | Native library ISA. |
 | `RDMA_BOND_BALANCE` | `off` | `off`, `labels`, `probe` | RoCE v2 flow-label placement on a coordinator bond. |

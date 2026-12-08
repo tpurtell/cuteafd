@@ -3009,6 +3009,7 @@ audio_encoder_hash=""
     [[ -z "$decode_graph_buckets" ]] || plan_draft_args+=(--decode-graph-buckets "$decode_graph_buckets")
   fi
   if [[ "$family" == qwen4 || "$family" == qwen4_moe ]]; then
+    if [[ "$family" == qwen4_moe ]]; then plan_draft_args+=(--embedding-placement "$embedding"); fi
     [[ -z "$decode_graph_buckets" ]] || plan_draft_args+=(--decode-graph-buckets "$decode_graph_buckets")
     [[ -z "$prefill_packing" ]] || plan_draft_args+=(--prefill-packing "$prefill_packing")
   fi
