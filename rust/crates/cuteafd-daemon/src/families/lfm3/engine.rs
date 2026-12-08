@@ -115,6 +115,8 @@ impl<'a> Engine<'a> {
             matches!(world, 1 | 2) && (world == 1 || devices[0] != devices[1]),
             "LFM3 requires one or two distinct RTX devices"
         );
+        ensure!(formats.full.bms_layout().is_none(),
+            "LFM3 BMS private startup owners require the qualified native AOT role and complete lifecycle (#413)");
         let library = programs.library();
         let cfg = Config::parse(checkpoint)?;
         ensure!(

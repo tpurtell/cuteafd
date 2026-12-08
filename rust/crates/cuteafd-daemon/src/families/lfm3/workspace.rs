@@ -7,9 +7,16 @@ use crate::shared::{
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::{arena_class::ReadWrite, ArenaTag};
 use cuteafd_ffi::CuteafdDeviceBuffer as B;
-use cuteafd_loader::families::lfm3::{
-    cache::KvFormats,
-    workspace::{workspace_id, workspace_layout, ORDERED_UPLOADS},
+use cuteafd_loader::{
+    families::lfm3::{
+        bms_admission::{RankCandidate, RequestShape},
+        cache::KvFormats,
+        workspace::{
+            bms_candidate_workspace_layout, workspace_id, workspace_layout, BMS_STAGING_SLOTS,
+            ORDERED_UPLOADS,
+        },
+    },
+    serving_capacity::WeightArenaLayout,
 };
 
 pub struct Workspace<'a> {
@@ -42,13 +49,12 @@ pub struct Workspace<'a> {
     pub pages: B,
     pub step_slots: B,
     pub logits: B,
+    pub(super) bms_staging_slots: Option<B>,
 }
 
 impl<'a> Workspace<'a> {
     pub fn inventory(&self, inv: &mut Inventory<'_>, rank: usize) -> Result<()> {
-        self._arena
-            .allocation()
-            .inventory(inv, &workspace_id(rank))
+        self._arena.allocation().inventory(inv, &workspace_id(rank))
     }
     pub fn new(
         stream: &Stream<'a>,
@@ -60,15 +66,52 @@ impl<'a> Workspace<'a> {
         formats: KvFormats,
         scratch: usize,
     ) -> Result<Self> {
-        let layout = workspace_layout(
+        let layout = workspace_layout(rank, ranks, rows, context, head_rows, formats, scratch)?;
+        Self::new_with_layout(stream, ranks, rows, context, head_rows, layout)
+    }
+
+    /// Private startup constructor from the explicit candidate plan. The
+    /// public engine remains refused before selecting this path.
+    pub(super) fn new_bms_candidate(
+        stream: &Stream<'a>,
+        rank: usize,
+        ranks: usize,
+        shape: RequestShape,
+        formats: KvFormats,
+        scratch: usize,
+        candidate: &RankCandidate,
+    ) -> Result<Self> {
+        let layout = bms_candidate_workspace_layout(
             rank,
             ranks,
-            rows,
-            context,
-            head_rows,
+            shape.rows,
+            shape.context,
+            shape.head_rows,
             formats,
             scratch,
         )?;
+        ensure!(
+            layout == candidate.workspace,
+            "LFM3 BMS workspace differs from admission"
+        );
+        Self::new_with_layout(
+            stream,
+            ranks,
+            shape.rows,
+            shape.context,
+            shape.head_rows,
+            layout,
+        )
+    }
+
+    fn new_with_layout(
+        stream: &Stream<'a>,
+        ranks: usize,
+        rows: usize,
+        context: usize,
+        head_rows: usize,
+        layout: WeightArenaLayout,
+    ) -> Result<Self> {
         let arena = DeviceArena::new(stream.device, layout, ArenaTag::workspace("lfm3/workspace"))?;
         let plane = |name: &str| -> Result<B> {
             let bytes = arena
@@ -80,6 +123,11 @@ impl<'a> Workspace<'a> {
         };
         let ids = plane("expert_ids")?;
         let probabilities = plane("probabilities")?;
+        let bms_staging_slots = arena
+            .layout()
+            .view(BMS_STAGING_SLOTS)
+            .map(|_| plane(BMS_STAGING_SLOTS))
+            .transpose()?;
         stream.device.run(|| {
             for name in ORDERED_UPLOADS {
                 let destination = plane(name)?;
@@ -90,6 +138,15 @@ impl<'a> Workspace<'a> {
                         .library
                         .reserve_h2d_ordered(destination, stream.raw)?;
                 }
+            }
+            if let Some(destination) = bms_staging_slots {
+                // SAFETY: same stable destination/stream lifetime as ORDERED_UPLOADS.
+                unsafe {
+                    stream
+                        .device
+                        .library
+                        .reserve_h2d_ordered(destination, stream.raw)?
+                };
             }
             // SAFETY: these immutable constants occupy distinct admitted device planes. The ordered copies
             // finish consuming their temporary host inputs before returning.
@@ -135,6 +192,7 @@ impl<'a> Workspace<'a> {
             pages: plane("pages")?,
             step_slots: plane("step_slots")?,
             logits: plane("logits")?,
+            bms_staging_slots,
             _arena: arena,
         })
     }
@@ -181,6 +239,45 @@ impl<'a> Workspace<'a> {
         })
     }
 
+    /// Immutable metadata for the candidate writer, on the same ordered
+    /// stream as the full row table and rank sealer.
+    pub(super) fn upload_bms_slots(
+        &self,
+        stream: &Stream<'a>,
+        slots: &[i32],
+        admitted_slots: usize,
+    ) -> Result<()> {
+        let dst = self
+            .bms_staging_slots
+            .context("LFM3 BMS staging slot view absent")?;
+        ensure!(
+            !slots.is_empty()
+                && slots.len() <= self.capacity
+                && dst.device_id == stream.device.id
+                && slots
+                    .iter()
+                    .all(|&slot| slot == -1 || (slot >= 0 && (slot as usize) < admitted_slots)),
+            "invalid LFM3 BMS staging slots"
+        );
+        let bytes = slots
+            .iter()
+            .flat_map(|slot| slot.to_le_bytes())
+            .collect::<Vec<_>>();
+        ensure!(
+            bytes.len() <= dst.bytes,
+            "LFM3 BMS slot table exceeds admitted backing"
+        );
+        stream.device.run(|| {
+            // SAFETY: destination, arena and ordered source are retained on the write stream.
+            unsafe {
+                stream
+                    .device
+                    .library
+                    .copy_h2d_reserved(dst, &bytes, stream.raw)
+            }
+        })
+    }
+
     /// Disjoint `[qkvg, query]` views inside the shared `projection` plane
     /// (`3 * channels` BF16 values per row). `qkvg_width < 2 * channels` for both
     /// TP1 (`3088 < 4096`) and TP2 (`1544 < 2048`), keeping zero extra GPU bytes.
@@ -189,7 +286,12 @@ impl<'a> Workspace<'a> {
     }
 }
 
-fn qkvg_and_query_views(projection: B, heads: usize, kv_heads: usize, rows: usize) -> Result<[B; 2]> {
+fn qkvg_and_query_views(
+    projection: B,
+    heads: usize,
+    kv_heads: usize,
+    rows: usize,
+) -> Result<[B; 2]> {
     let channels = heads * 128;
     let qkvg_width = (heads + 2 * kv_heads) * 128 + heads;
     let qkvg_bytes = rows * qkvg_width * 2;
@@ -211,15 +313,8 @@ mod tests {
         for ranks in [1usize, 2] {
             let heads = 16 / ranks;
             let kv_heads = 4 / ranks;
-            let layout = workspace_layout(
-                0,
-                ranks,
-                4096,
-                32768,
-                64,
-                KvFormats::default(),
-                39_924_736,
-            )?;
+            let layout =
+                workspace_layout(0, ranks, 4096, 32768, 64, KvFormats::default(), 39_924_736)?;
             let proj_bytes = layout.view("projection").unwrap().bytes();
             let proj = B {
                 ptr: 0x1000_0000usize as *mut std::ffi::c_void,

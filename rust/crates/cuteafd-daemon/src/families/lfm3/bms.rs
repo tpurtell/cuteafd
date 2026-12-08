@@ -2,11 +2,14 @@
 //! until the rank programs, admission, graph and prefix owners are wired together.
 use super::batch::{Placement, Tables};
 use crate::shared::{
+    bms_kernels::{self, SealOwner, SealPrograms},
     bms_seal::{commit_seals, seal_commits, BmsPageSealer, BmsSeal, PrefillSealer},
+    memory::device::Device,
     prefill_pipeline::UnitSegment,
 };
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::{BmsLaunchRows, BmsSealList, KV_BMS_SEAL_ROWS};
+use cuteafd_core::{BmsLaunchRows, BmsSealList, BmsStaging, GqaRowServingLayout, KV_BMS_SEAL_ROWS};
+use cuteafd_ffi::programs::Programs;
 use cuteafd_loader::families::lfm3::{cache::BmsFullPlan, Layer};
 use std::{collections::HashSet, ops::Range};
 
@@ -68,6 +71,56 @@ impl StoragePlan {
             mark_offset,
             mark_bytes,
         })
+    }
+
+    pub fn staging(&self) -> BmsStaging {
+        self.full.staging
+    }
+
+    pub fn seal_owner(&self, format: GqaRowServingLayout, world: usize) -> Result<SealOwner> {
+        let layout = format.bms_layout().context("missing LFM3 BMS layout")?;
+        ensure!(
+            matches!(world, 1 | 2) && !layout.rotated(),
+            "unsupported LFM3 BMS owner"
+        );
+        let owner = SealOwner::Rows {
+            layout,
+            kv_heads: 4 / world,
+            k_dim: 128,
+            v_dim: 128,
+        };
+        self.validate_owner(owner)?;
+        Ok(owner)
+    }
+
+    pub fn validate_owner(&self, owner: SealOwner) -> Result<()> {
+        let geometry = owner.geometry();
+        ensure!(
+            matches!(owner, SealOwner::Rows { layout, .. } if !layout.rotated())
+                && geometry.channels == self.full.layout.channels
+                && geometry.page == self.full.layout.page,
+            "LFM3 BMS seal owner differs from full-layer storage"
+        );
+        Ok(())
+    }
+
+    /// Use the shared r5 bind path to load both sealer modules before any
+    /// startup memory sample, once the exact native role is exported.
+    pub fn bind_seals<'a>(
+        &self,
+        device: Device<'a>,
+        programs: &Programs<'a>,
+        format: GqaRowServingLayout,
+        world: usize,
+    ) -> Result<SealPrograms<'a>> {
+        let owner = self.seal_owner(format, world)?;
+        bms_kernels::bind_seals(
+            device,
+            programs,
+            &format!("lfm3_tp{world}"),
+            format.program_suffix(),
+            owner,
+        )
     }
 
     /// Dense physical GQA-only ordinal, also used by slot-major staging.
@@ -416,13 +469,21 @@ mod tests {
         ];
         for world in [1, 2] {
             for layout in [GqaRowServingLayout::I4m, GqaRowServingLayout::I8I4m] {
-                let layout = BmsFullLayout::new(layout, world)?;
+                let format = layout;
+                let layout = BmsFullLayout::new(format, world)?;
                 let full = BmsFullPlan {
                     layout,
                     page_bytes: 2 * layout.page.stride(),
                     staging: BmsStaging::new(3, 2, layout.channels, 2)?,
                 };
                 let storage = StoragePlan::new(full, &kinds, 12, 128, 17)?;
+                let seal = storage.seal_owner(format, world)?;
+                assert_eq!(seal.geometry().page, layout.page);
+                assert_eq!(seal.channels(), layout.channels);
+                assert!(storage.seal_owner(format, 3).is_err());
+                assert!(storage
+                    .seal_owner(format, if world == 1 { 2 } else { 1 })
+                    .is_err());
                 let stride = layout.page.stride();
                 assert_eq!(storage.layer_pool(1)?, 0..12 * stride);
                 assert_eq!(storage.layer_pool(3)?, 12 * stride..24 * stride);

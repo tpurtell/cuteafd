@@ -1,6 +1,7 @@
 //! Recurrent snapshots occur at the exact committed token frontier on every rank.
 use super::storage::{Cache, Plane};
 use crate::shared::{
+    bms_kernels::copy_open_page,
     memory::device::Stream,
     prefix::{view, PrefixCopies, Reader},
     qwen::scheduler,
@@ -114,6 +115,18 @@ impl<'a> Prefix<'a> {
                         };
                     }
                 }
+                if let Some(plan) = &cache.layout.bms {
+                    let bms = cache.bms.as_ref().context("missing LFM3 staging owner")?;
+                    let (range, _) = plan.mark_copy(slot)?;
+                    let dst = view(bms.staging.buffer, range.start, range.len())?;
+                    // SAFETY: same stream fences as conv reset; this slot belongs to the fresh placement.
+                    unsafe {
+                        self.readers[rank][0]
+                            .device
+                            .library
+                            .cuda_zero_bytes_async(dst, dst.bytes, stream)?
+                    };
+                }
                 Ok(())
             })?;
         }
@@ -144,6 +157,24 @@ impl<'a> Prefix<'a> {
                 }
                 Ok(())
             })?;
+            if let Some(plan) = &cache.layout.bms {
+                let bms = cache.bms.as_ref().context("missing LFM3 staging owner")?;
+                let (live, saved) = plan.mark_copy(p.slot)?;
+                // SAFETY: cache and mark allocations are retained by Prefix; the shared
+                // helper fences all reader streams and zeroes stale bytes on capture only.
+                unsafe {
+                    copy_open_page(
+                        &self.copies,
+                        library,
+                        rank,
+                        plan.staging().mark_segment(),
+                        view(bms.staging.buffer, live.start, live.len())?,
+                        view(mark, saved.start, saved.len())?,
+                        len,
+                        capture,
+                    )?
+                };
+            }
         }
         Ok(())
     }
@@ -155,16 +186,11 @@ impl<'a> Prefix<'a> {
         );
         let mut out = Vec::new();
         for (rank, cache) in self.caches.iter().enumerate() {
-            for plane in &cache.layout.layers {
-                if let Plane::Paged { start, record } = *plane {
-                    out.push((
-                        rank,
-                        view(
-                            cache.paged.buffer,
-                            start + page as usize * self.layout.page_rows * record,
-                            rows * record,
-                        )?,
-                    ));
+            for (layer, plane) in cache.layout.layers.iter().enumerate() {
+                if matches!(plane, Plane::Paged { .. }) {
+                    for range in cache.layout.page_ranges(layer, page as usize, rows)? {
+                        out.push((rank, view(cache.paged.buffer, range.start, range.len())?));
+                    }
                 }
             }
         }
@@ -174,6 +200,13 @@ impl<'a> Prefix<'a> {
 
 impl PrefixFamily for Prefix<'_> {
     type Placement = Placement;
+    fn write_frontier(&self, len: usize) -> usize {
+        if self.caches[0].layout.bms.is_some() {
+            cuteafd_core::bms_write_frontier(len)
+        } else {
+            len
+        }
+    }
     fn record_format(&self) -> cuteafd_core::PrefixIdentity {
         self.caches[0].layout.identity
     }
