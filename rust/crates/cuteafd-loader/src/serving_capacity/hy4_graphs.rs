@@ -36,13 +36,14 @@ impl Hy4GraphLayout {
 /// `Exl3MinSpark` 86 MiB, the max of zero and auto onboarding: 491 execs, 66 decode /
 /// 425 verify misses) thrashed the same way at C5..C16 (evictions == captures,
 /// pass-2 C1 misses, `eager_soft_room`).
-/// PROVISIONAL until their full-card census: those C1 W1 values times the measured
-/// `Exl3MaxSpark` full-card / C1 ratio (1420/116, 1340/108), with its growth.
+/// PROVISIONAL until their full-card census: each C1 W1 times the same rank's measured
+/// `Exl3MaxSpark` full-card / C1 ratio (rank 0 1420/116, rank 1 1340/108), rounded up
+/// to 2 MiB, with that rank's growth.
 const CENSUS: &[(Hy4GraphLayout, usize, WorkingSet)] = &[
-    (Hy4GraphLayout::Exl3Min, 0, WorkingSet { w1: 1080 << 20, step_growth: 28 << 20, capture_growth: 28 << 20 }),
-    (Hy4GraphLayout::Exl3Max, 0, WorkingSet { w1: 1230 << 20, step_growth: 28 << 20, capture_growth: 28 << 20 }),
-    (Hy4GraphLayout::Exl3Max, 1, WorkingSet { w1: 1206 << 20, step_growth: 26 << 20, capture_growth: 26 << 20 }),
-    (Hy4GraphLayout::Exl3MinSpark, 0, WorkingSet { w1: 1058 << 20, step_growth: 28 << 20, capture_growth: 28 << 20 }),
+    (Hy4GraphLayout::Exl3Min, 0, WorkingSet { w1: 1078 << 20, step_growth: 28 << 20, capture_growth: 28 << 20 }),
+    (Hy4GraphLayout::Exl3Max, 0, WorkingSet { w1: 1226 << 20, step_growth: 28 << 20, capture_growth: 28 << 20 }),
+    (Hy4GraphLayout::Exl3Max, 1, WorkingSet { w1: 1216 << 20, step_growth: 26 << 20, capture_growth: 26 << 20 }),
+    (Hy4GraphLayout::Exl3MinSpark, 0, WorkingSet { w1: 1054 << 20, step_growth: 28 << 20, capture_growth: 28 << 20 }),
     (Hy4GraphLayout::Exl3MaxSpark, 0, WorkingSet { w1: 1420 << 20, step_growth: 28 << 20, capture_growth: 28 << 20 }),
     (Hy4GraphLayout::Exl3MaxSpark, 1, WorkingSet { w1: 1340 << 20, step_growth: 26 << 20, capture_growth: 26 << 20 }),
 ];
@@ -88,10 +89,10 @@ mod tests {
     fn full_card_census_sets_rank_local_soft_and_hard_caps() {
         use Hy4GraphLayout::*;
         for (layout, rank, w1, step, capture, soft, hard) in [
-            (Exl3Min, 0, 1080, 28, 28, 1296, 1352),
-            (Exl3Max, 0, 1230, 28, 28, 1476, 1532),
-            (Exl3Max, 1, 1206, 26, 26, 1448, 1500),
-            (Exl3MinSpark, 0, 1058, 28, 28, 1270, 1326),
+            (Exl3Min, 0, 1078, 28, 28, 1294, 1350),
+            (Exl3Max, 0, 1226, 28, 28, 1472, 1528),
+            (Exl3Max, 1, 1216, 26, 26, 1460, 1512),
+            (Exl3MinSpark, 0, 1054, 28, 28, 1266, 1322),
             (Exl3MaxSpark, 0, 1420, 28, 28, 1704, 1760),
             (Exl3MaxSpark, 1, 1340, 26, 26, 1608, 1660),
         ] {
@@ -103,6 +104,21 @@ mod tests {
             assert_eq!(policy.base_bytes, soft << 20);
             assert_eq!(policy.bytes, hard << 20);
             assert_eq!(policy.growth_headroom, Some((2 * capture) << 20));
+        }
+    }
+
+    #[test]
+    fn provisional_rows_scale_their_c1_census_by_the_same_rank_full_card_ratio() {
+        use Hy4GraphLayout::*;
+        // (layout, rank, C1-only W1 MiB); Exl3MaxSpark rank r: full-card W1 / C1-only W1.
+        let ratio = [(1420u64, 116u64), (1340, 108)];
+        for (layout, rank, c1) in [(Exl3Min, 0, 88u64), (Exl3Max, 0, 100), (Exl3Max, 1, 98), (Exl3MinSpark, 0, 86)] {
+            let (full, base) = ratio[rank];
+            let expected = (c1 * full).div_ceil(base).next_multiple_of(2);
+            let row = working_set(Some(layout), rank).unwrap();
+            assert_eq!(row.w1, expected << 20, "{layout:?} rank {rank}");
+            let measured = working_set(Some(Exl3MaxSpark), rank).unwrap();
+            assert_eq!((row.step_growth, row.capture_growth), (measured.step_growth, measured.capture_growth));
         }
     }
 
@@ -122,8 +138,8 @@ mod tests {
     fn split_dfly2_delegates_to_shared_working_set_resolver() {
         let max = Some(Hy4GraphLayout::Exl3Max);
         for (rank, expected_w1, expected_soft, expected_hard) in [
-            (0, 1230, 1476, 1532),
-            (1, 1206, 1448, 1500),
+            (0, 1226, 1472, 1528),
+            (1, 1216, 1460, 1512),
         ] {
             let census = split_dfly2_working_set(max, rank).unwrap();
             assert_eq!(census.w1, expected_w1 << 20);
@@ -145,8 +161,8 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(reserve_policy(Hy4GraphLayout::resolve(1, 0), 1, 0, true).unwrap().bytes, 1352 << 20);
-            assert_eq!(reserve_policy(Hy4GraphLayout::resolve(2, 0), 2, 1, true).unwrap().bytes, 1500 << 20);
+            assert_eq!(reserve_policy(Hy4GraphLayout::resolve(1, 0), 1, 0, true).unwrap().bytes, 1350 << 20);
+            assert_eq!(reserve_policy(Hy4GraphLayout::resolve(2, 0), 2, 1, true).unwrap().bytes, 1512 << 20);
             assert_eq!(reserve_policy(Hy4GraphLayout::resolve(2, 4), 2, 0, true).unwrap().bytes, 1760 << 20);
             assert_eq!(reserve_policy(Hy4GraphLayout::resolve(2, 4), 2, 1, true).unwrap().bytes, 1660 << 20);
         });

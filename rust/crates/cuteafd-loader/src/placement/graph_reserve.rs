@@ -330,7 +330,7 @@ pub const ENVELOPES: &[(GraphFamily, usize, &[u64])] = &[
     (GraphFamily::GlmFlash, 2, &[198 * MIB, 198 * MIB]),
     (GraphFamily::Qwen4, 1, &[134 * MIB]),
     (GraphFamily::Qwen4, 2, &[116 * MIB, 120 * MIB]),
-    (GraphFamily::Hy4Flash, 1, &[1352 * MIB]),
+    (GraphFamily::Hy4Flash, 1, &[1350 * MIB]),
     (GraphFamily::Hy4Flash, 2, &[1760 * MIB, 1660 * MIB]),
     (GraphFamily::Hy4, 1, &[836 * MIB]),
     (GraphFamily::Hy4, 2, &[872 * MIB, 840 * MIB]),
