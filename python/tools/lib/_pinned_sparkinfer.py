@@ -141,6 +141,12 @@ def supports_dense_fitq(source: Path = SOURCE) -> bool:
     return (source / "b12x" / "gemm" / "trellis_linear" / "_fitq.py").is_file()
 
 
+def supports_fused_fitq(source: Path = SOURCE) -> bool:
+    """True when the verified SparkInfer tree compiles fitq_plain8 fused K8 programs (and their live twins)."""
+    fused = source / "b12x" / "integration" / "cuteafd" / "trellis_linear.py"
+    return fused.is_file() and "FITQ_PLAIN8" in fused.read_text(encoding="utf-8")
+
+
 def supports_routed_fitq(source: Path = SOURCE) -> bool:
     """True when the verified SparkInfer tree exports routed-expert MC-FITQ kernels."""
     mixed = source / "b12x" / "moe" / "_shared" / "kernels" / "w4a16" / "mixed_trellis.py"

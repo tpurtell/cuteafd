@@ -306,13 +306,19 @@ INKLING_TARGET_F32_GEOMETRIES = frozenset(
 
 
 # GLM 5.3 Flash MC-FITQ cores: width-bound FITQ codes (K6 t6, K8 plain8),
-# exported once the pinned SparkInfer tree decodes them. No fused K8 or live
-# program decodes FITQ, so FITQ rows run the unfused three-program path.
+# exported once the pinned SparkInfer tree decodes them. K8 plain8 rows take the
+# fused K8 program (and its live twin) once the pinned tree compiles it, exactly
+# as MCG/MUL1 do; until then they run the unfused three-program path.
 FITQ_DENSE_CODES = {6: "fitq_t6", 8: "fitq_plain8"}
 
 
 def _fitq_dense():
     probe = getattr(_pinned_sparkinfer, "supports_dense_fitq", None)
+    return bool(probe and probe())
+
+
+def _fitq_fused():
+    probe = getattr(_pinned_sparkinfer, "supports_fused_fitq", None)
     return bool(probe and probe())
 
 
@@ -327,8 +333,8 @@ def _codebooks(name, bits=6):
 
 
 def _fused_codebooks(name):
-    """Codebooks with fused K8 programs: FITQ has none."""
-    return tuple(book for book in _codebooks(name, 8) if not book.startswith("fitq"))
+    """Codebooks with fused K8 programs: FITQ plain8 only on a pinned tree that fuses it."""
+    return tuple(book for book in _codebooks(name, 8) if not book.startswith("fitq") or _fitq_fused())
 
 
 def row_policies(families=("kimik3",)):

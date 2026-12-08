@@ -331,7 +331,7 @@ impl<'a> DenseTrellis<'a> {
         let g = self.geometry;
         buffers("fused", &[
             ("x", input, rows * g.input * g.input_dtype.bytes()),
-            ("payload", payload, g.input * g.output * g.bits / 8),
+            ("payload", payload, self.payload_bytes()),
             ("suh", suh, g.input * 2),
             ("svh", svh, g.output * 2),
             ("scratch", scratch, fused_scratch_bytes(rows, g.input, g.output)?),
@@ -360,7 +360,7 @@ impl<'a> DenseTrellis<'a> {
         let g = self.geometry;
         buffers("fused_raw", &[
             ("x", input, rows * g.input * g.input_dtype.bytes()),
-            ("payload", payload, g.input * g.output * g.bits / 8),
+            ("payload", payload, self.payload_bytes()),
             ("suh", suh, g.input * 2),
             ("scratch", scratch, fused_scratch_bytes(rows, g.input, g.output)?),
             ("output", output, rows * g.output * 4),
@@ -394,7 +394,7 @@ impl<'a> DenseTrellis<'a> {
         let g = self.geometry;
         buffers("fused_live", &[
             ("x", input, rows * g.input * g.input_dtype.bytes()),
-            ("payload", payload, g.input * g.output * g.bits / 8),
+            ("payload", payload, self.payload_bytes()),
             ("suh", suh, g.input * 2),
             ("svh", svh, g.output * 2),
             ("scratch", scratch, fused_scratch_bytes(rows, g.input, g.output)?),
@@ -428,7 +428,7 @@ impl<'a> DenseTrellis<'a> {
         let g = self.geometry;
         buffers("fused_raw_live", &[
             ("x", input, rows * g.input * g.input_dtype.bytes()),
-            ("payload", payload, g.input * g.output * g.bits / 8),
+            ("payload", payload, self.payload_bytes()),
             ("suh", suh, g.input * 2),
             ("scratch", scratch, fused_scratch_bytes(rows, g.input, g.output)?),
             ("output", output, rows * g.output * 4),
@@ -710,7 +710,9 @@ pub fn validate_static_manifest(specs: [&ProgramSpec; 3], g: DenseTrellisGeometr
 }
 
 fn validate_fused_manifest(spec: &ProgramSpec, g: DenseTrellisGeometry, codebook: &str) -> Result<usize> {
-    if g.bits != 8 || !matches!(codebook, "mcg" | "mul1") || g.input_dtype != TrellisDType::Bf16 {
+    // fitq_plain8 fused payloads carry the F16 row scales after the tiles (payload_tail).
+    if g.bits != 8 || !(matches!(codebook, "mcg" | "mul1") || fitq_codebook(codebook, 8))
+        || g.input_dtype != TrellisDType::Bf16 {
         return Err(DenseTrellisError::Invalid("fused K8 geometry/codebook"));
     }
     let compiled_rows = spec.capacity_rows as usize;
@@ -1043,7 +1045,31 @@ mod tests {
             spec.scratch.insert("scratch".into(), fused_scratch_bytes(cap, 4096, 512).unwrap() as u64);
             spec.geometry["output_dtype"] = json!("f16");
             assert!(validate_fused_manifest(&spec, g, "mul1").is_err());
+            // FITQ plain8 has the same fused ABI (its row scales trail the payload); t4/t6 have none.
+            spec.geometry["output_dtype"] = json!(expected_odt);
+            spec.geometry["codebook"] = json!("fitq_plain8");
+            assert_eq!(validate_fused_manifest(&spec, g, "fitq_plain8").unwrap(), cap);
+            assert!(validate_fused_manifest(&spec, g, "mul1").is_err());
+            for code in ["fitq_t4", "fitq_t6"] {
+                spec.geometry["codebook"] = json!(code);
+                assert!(validate_fused_manifest(&spec, g, code).is_err(), "{code}");
+            }
         }
+        let fitq = json!({
+            "shape": "glmf_kda_o", "input_features": 4096, "output_features": 4096,
+            "sharded_side": 1, "bits": 8, "codebook": "fitq_plain8",
+            "native_program": "trellis_glmf_kda_o_fitq_plain8_k8",
+            "native_input": "trellis_input_k4096_bf16",
+            "output_program": "trellis_output_n4096_bf16",
+            "fused_program": "trellis_glmf_kda_o_fitq_plain8_k8_fused",
+        });
+        let p = DenseTrellisPolicy::from_geometry_metadata(&json!({"abi_version": 1, "row_policies": [fitq.clone()]}),
+            4096, 4096, 1, 8, "fitq_plain8").unwrap();
+        assert_eq!(p.fused_program_for(TrellisDType::Bf16), Some("dense_trellis_k6_trellis_glmf_kda_o_fitq_plain8_k8_fused"));
+        let mut t6 = fitq.clone();
+        t6["bits"] = json!(6);
+        t6["codebook"] = json!("fitq_t6");
+        assert!(DenseTrellisPolicy::parse(&t6).is_err());
         // Policy selects fused_f32_program for F32 on side=1 and fused_program for BF16 or side=2.
         let entry = json!({
             "shape": "inkling_rel", "input_features": 4608, "output_features": 768,
@@ -1385,8 +1411,6 @@ impl DenseTrellisPolicy {
         if self.input==0 || self.input%128!=0 || self.output==0 || self.output%128!=0 || !matches!(self.side,1|2)
             || !matches!(self.bits,4 | 6 | 8)
             || !(matches!(self.codebook.as_str(),"mcg"|"mul1") || fitq_codebook(&self.codebook,self.bits))
-            // No fused K8 program decodes FITQ.
-            || (self.codebook.starts_with("fitq") && (self.fused_program.is_some() || self.fused_f32_program.is_some()))
             || [&self.shape,&self.native,&self.native_input,&self.output_program].iter().any(|name|name.is_empty())
             || self.fused_program.as_deref().is_some_and(|n| n.is_empty() || self.bits != 8)
             || self.fused_f32_program.as_deref().is_some_and(|n| n.is_empty() || self.bits != 8 || self.side != 1) {

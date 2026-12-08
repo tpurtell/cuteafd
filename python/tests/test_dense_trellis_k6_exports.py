@@ -426,12 +426,45 @@ def test_k8_target_shapes_and_shared_mtp_widths(monkeypatch, family):
     keys = [(p["input_features"], p["output_features"], p["sharded_side"],
              p["codebook"], p.get("bits", 6)) for p in policies]
     assert len(keys) == len(set(keys))
+
+
+def test_glmf_fitq_plain8_takes_the_fused_k8_and_live_programs_on_a_tree_that_fuses_it(monkeypatch):
+    families = tuple(f for f in load_exporter(monkeypatch)["FAMILY_SHAPES"] if f != "ergo")
+    unfused = _fitq_exporter(monkeypatch, True)
+    base_programs = unfused["programs"](families=families, input_dtype="bf16")
+    base_policies = unfused["row_policies"](families)
+    base_live = unfused["glmf_fused_k8_live_programs"](families=families)
+    module = _fitq_exporter(monkeypatch, True, fused=True)
+    programs = module["programs"](families=families, input_dtype="bf16")
+    policies = module["row_policies"](families)
+    live = module["glmf_fused_k8_live_programs"](families=families)
+    # Only FITQ plain8 gains fused programs: every other export, policy and live program is unchanged.
+    plain8 = lambda name: "_fitq_plain8_" in name
+    assert [p[:3] for p in programs if not plain8(p[0]) or not p[0].endswith("_k8_fused")] == [p[:3] for p in base_programs]
+    assert [p[:3] for p in live if not plain8(p[0])] == [p[:3] for p in base_live]
+    assert [p for p in policies if p["codebook"] != "fitq_plain8"] == [p for p in base_policies if p["codebook"] != "fitq_plain8"]
+    k8 = [p for p in policies if p["codebook"] == "fitq_plain8"]
+    assert k8 and all(p["bits"] == 8 for p in k8)
+    by_name = {p[0]: p for p in programs}
+    live_names = {p[0] for p in live}
+    for policy in k8:
+        mcg = next(p for p in policies if p["codebook"] == "mcg" and p["shape"] == policy["shape"] and p.get("bits") == 8)
+        assert ("fused_program" in policy) == ("fused_program" in mcg)
+        if "fused_program" not in policy:
+            continue
+        name = policy["fused_program"]
+        assert name == f"trellis_{policy['shape']}_fitq_plain8_k8_fused" and name + "_live" in live_names
+        (mcg_params, params) = (by_name[mcg["fused_program"]][2], by_name[name][2])
+        assert params == dict(mcg_params, codebook="fitq_plain8")
+        assert "fused_f32_program" not in policy
+    assert not [p for p in programs if p[1] == "trellis_linear_fused" and p[2]["codebook"] in ("fitq_t4", "fitq_t6")]
     assert all(p["native_program"].endswith("_k8") for p in policies if p.get("bits") == 8)
 
 
-def _fitq_exporter(monkeypatch, supported):
+def _fitq_exporter(monkeypatch, supported, fused=False):
     pinned = ModuleType("_pinned_sparkinfer")
     pinned.supports_dense_fitq = lambda: supported
+    pinned.supports_fused_fitq = lambda: fused
     monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", pinned)
     monkeypatch.setattr(sys, "path", list(sys.path))
     module = runpy.run_path(str(EXPORTER))

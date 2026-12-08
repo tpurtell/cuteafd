@@ -132,8 +132,8 @@ def _trellis_core_live_unsupported(params: dict, fused_stems: frozenset[str], st
     """Mirror of ``b12x.gemm.trellis_linear._native.live_rows_unsupported`` on export params."""
     if params.get("groups", 1) != 1:
         return "grouped trellis projections have no live-rows route"
-    if params.get("codebook", "e4m3") not in ("mcg", "mul1"):
-        return "live trellis decode requires the mcg or mul1 codebook"
+    if params.get("codebook", "e4m3") not in ("mcg", "mul1", "fitq_t4", "fitq_t6", "fitq_plain8"):
+        return "live trellis decode requires the mcg, mul1 or a fitq codebook"
     if params.get("compact_head_shard") or (
             (params["input_features"], params["output_features"], params.get("sharded_side", 1))
             == (4608, 201088, 1) and params.get("bits", 4) in (6, 8)
