@@ -1,0 +1,4813 @@
+#!/usr/bin/env python3
+"""Shared BMS B5 (Design B 16-token Block-Mean Subtraction) G8-G11 Hardware Qualification Harness.
+
+Qualifies live serving of Design B 16-token INT4 Block-Mean Subtraction (`i4m`, `i8:i4m`, `i4m:i8`;
+RFC #402 R3 / #406) across all eligible GQA and MLA families using one unified, reproducible runner:
+
+  - G8 (`g8-invariance`): Strict `spec == decode` bitwise invariance, batch-width invariance
+    (`1/4/16/64` within legal `DECODE_ROWS <= 64`), and fail-closed refusal checks (rotated
+    `i4mr`/`i8:i4mr`, `SWA_KV_CACHE=i4m`, `DRAFT_KV_CACHE=i4m`, native MTP + BMS on Qwen4/Qwen3.8
+    per RFC C2, `DECODE_ROWS > 64`, and NoPE `i4m:i8`) matching exact verbatim refusal messages.
+  - G9 (`g9-prefix-host`): Exact prefix-cache restore and host offload (`HOST_CACHE_BYTES > 0`)
+    verifying byte-identical outputs (within-arm & vs chunk-1 reference), prefix-hit telemetry,
+    zero store/restore errors, and idle page conservation.
+  - G10 (`g10-fidelity-memory`): Generated-row `fidelity.rs` `verdict()` ONLY (refusing all-rows
+    or context-row substitution), golden `N=1` vs `N` boundary coverage at `64/65/128/8192`, and
+    `/v1/memory` reconciliation (`other_bytes == 0` across all devices/stages + single-counted
+    named BMS owners).
+  - G11 (`g11-matched-ab`): Alternating AB/BA matched performance and VRAM headroom curve
+    (baseline vs candidate BMS format) with explicit per-pair `CUTEAFD_BENCH_NONCE_SEED`, prompt
+    hash & generated-text comparison (explicitly flagging not-like-for-like when text differs),
+    guarded `safe_get_thermal()` window auditing (`CONFOUNDED` on unavailable/throttled windows),
+    and explicit `bms / baseline` ratio direction.
+
+Hardware leases are NEVER auto-acquired by this script; wrap real hardware runs inside:
+    peerswarm resource exec --locks <canonical-locks> --max-run 3600 -- \\
+        python3 scripts/qualify/bms_kv_qual.py \\
+            --family qwen4_moe --config cuteafd.config --wip <slot> \\
+            --nonce-seed <seed> --host-role formal-sm120 \\
+            --stages all --output-dir <dir>
+
+Use `--dry-run` to inspect the exact planned launch commands, env wiring, seed provenance,
+host-role attestation, and stage plan without touching Docker, SSH, or GPUs.
+"""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field
+import datetime
+import hashlib
+import http.client
+import json
+import math
+import os
+from pathlib import Path
+import re
+import secrets
+import shlex
+import signal
+import statistics
+import subprocess
+import sys
+import time
+import traceback
+from typing import Any, Callable, Iterable, Mapping, Sequence
+import urllib.error
+import urllib.parse
+import urllib.request
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+SCHEMA_VERSION = 1
+VALID_STAGES: tuple[str, ...] = (
+    "g8-invariance",
+    "g9-prefix-host",
+    "g10-fidelity-memory",
+    "g11-matched-ab",
+)
+VALID_HOST_ROLES: tuple[str, ...] = (
+    "correctness-indicative",
+    "formal-sm121",
+    "formal-sm120",
+)
+VALID_FIDELITY_TIERS: tuple[str, ...] = ("quick", "standard", "full")
+VALID_SCORING_POLICIES: tuple[str, ...] = (
+    "calibrated-generated",
+    "minimax-generated-aggregate",
+)
+
+KV_BMS_SEAL_ROWS = 64
+KV_BMS_BLOCK_ROWS = 16
+KV_BMS_STAGING_OWNER = "kv bms open pages"
+KV_BMS_LAUNCH_ROWS_OWNER = "kv bms launch rows"
+KV_BMS_SEAL_LIST_OWNER = "kv bms seal list"
+KV_BMS_STAGING_SLOTS_OWNER = "kv bms staging slots"
+KV_BMS_MARK_SEGMENTS_OWNER = "kv bms mark segments"
+KNOWN_BMS_OWNERS: tuple[str, ...] = (
+    KV_BMS_STAGING_OWNER,
+    KV_BMS_LAUNCH_ROWS_OWNER,
+    KV_BMS_SEAL_LIST_OWNER,
+    KV_BMS_STAGING_SLOTS_OWNER,
+    KV_BMS_MARK_SEGMENTS_OWNER,
+)
+
+BYTE_SIZE_RE = re.compile(r"^[0-9]+(?:\.[0-9]{1,6})?(?:B|MB|GB|MiB|GiB)?$")
+WIP_SLOT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+INSTANCE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+
+SSH_COMMON_OPTS: tuple[str, ...] = (
+    "ssh",
+    "-T",
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "StrictHostKeyChecking=yes",
+    "-o",
+    "ForwardAgent=no",
+    "-o",
+    "ForwardX11=no",
+    "-o",
+    "ClearAllForwardings=yes",
+    "-o",
+    "ConnectTimeout=10",
+)
+
+PRIOR_ARTIFACTS: tuple[str, ...] = (
+    "manifest.json",
+    "results.json",
+    "g8-invariance.json",
+    "g9-prefix-host.json",
+    "g10-fidelity-memory.json",
+    "g11-matched-ab.json",
+    "REPORT.md",
+    "SHA256SUMS",
+)
+
+# Parser/CLI/unknown-key errors that MUST fail closed on refusal checks (never allow a vacuous
+# PASS when a usage error or unknown configuration key fires before BMS validation).
+FORBIDDEN_REFUSAL_ERROR_PATTERNS: tuple[str, ...] = (
+    "unknown configuration key",
+    "unknown key",
+    "unsupported key",
+    "unused configuration key",
+    "unused key",
+    "unrecognized option",
+    "unexpected argument",
+    "unknown argument",
+    "usage:",
+)
+
+# RFC #402 Q9: DeepSeek V4 / V4.1 use `KvRecords::Native` and are explicitly excluded from BMS B5 (#406).
+EXCLUDED_FAMILIES: dict[str, str] = {
+    "deepseek_v4": "excluded from BMS B5 (#406) per RFC #402 Q9 (KvRecords::Native)",
+    "deepseek_v41": "excluded from BMS B5 (#406) per RFC #402 Q9 (KvRecords::Native)",
+    "dsv4": "excluded from BMS B5 (#406) per RFC #402 Q9 (KvRecords::Native; alias of deepseek_v4)",
+    "v4": "excluded from BMS B5 (#406) per RFC #402 Q9 (KvRecords::Native; alias of deepseek_v4)",
+    "v41": "excluded from BMS B5 (#406) per RFC #402 Q9 (KvRecords::Native; alias of deepseek_v41)",
+}
+
+
+@dataclass(frozen=True)
+class FamilyKvSpec:
+    family: str
+    canonical_family: str
+    checkpoint_family: str
+    attention_kind: str  # "gqa" or "mla"
+    kv_key: str  # "GQA_KV_CACHE" or "MLA_KV_CACHE"
+    golden_kv_flag: str  # "--gqa-kv-cache" or "--mla-kv-cache"
+    default_baseline: str
+    allowed_baselines: tuple[str, ...]
+    default_bms: str
+    supported_bms: tuple[str, ...]
+    rotated_refusal_formats: tuple[str, ...]
+    swa_key: str | None = None
+    swa_default: str | None = None
+    draft_key: str | None = None
+    nope: bool = False
+    native_mtp_refused_with_bms: bool = False
+    default_g8_speculator: str = "auto"
+    reuse_rule: str = "exact"  # "exact" or "paged(64)"
+    golden_family: str | None = None
+    rtx_only: bool = False
+    supports_prefill_waves: bool = True
+
+
+# Data-driven family registry matching `scripts/lib/family-keys.sh` and `docs/options.md`.
+# Never uses the unknown `KV_CACHE` key; always emits exact `GQA_KV_CACHE` or `MLA_KV_CACHE`.
+FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
+    # --- GQA families ---
+    "qwen4": FamilyKvSpec(
+        family="qwen4",
+        canonical_family="qwen4",
+        checkpoint_family="qwen4",
+        attention_kind="gqa",
+        kv_key="GQA_KV_CACHE",
+        golden_kv_flag="--gqa-kv-cache",
+        default_baseline="fp8",
+        allowed_baselines=("fp8", "bf16", "i8", "i8:i4", "i4"),
+        default_bms="i4m",
+        supported_bms=("i4m", "i8:i4m"),
+        rotated_refusal_formats=("i4mr", "i8:i4mr"),
+        native_mtp_refused_with_bms=True,
+        default_g8_speculator="off",
+        reuse_rule="exact",
+        golden_family="qwen4",
+    ),
+    "qwen4_moe": FamilyKvSpec(
+        family="qwen4_moe",
+        canonical_family="qwen4_moe",
+        checkpoint_family="qwen4_moe",
+        attention_kind="gqa",
+        kv_key="GQA_KV_CACHE",
+        golden_kv_flag="--gqa-kv-cache",
+        default_baseline="fp8",
+        allowed_baselines=("fp8", "bf16", "i8", "i8:i4", "i4"),
+        default_bms="i4m",
+        supported_bms=("i4m", "i8:i4m"),
+        rotated_refusal_formats=("i4mr", "i8:i4mr"),
+        native_mtp_refused_with_bms=True,
+        default_g8_speculator="off",
+        reuse_rule="exact",
+        golden_family="qwen4",
+    ),
+    "qwen3_5": FamilyKvSpec(
+        family="qwen3_5",
+        canonical_family="qwen3_5",
+        checkpoint_family="qwen3_5",
+        attention_kind="gqa",
+        kv_key="GQA_KV_CACHE",
+        golden_kv_flag="--gqa-kv-cache",
+        default_baseline="i8",
+        allowed_baselines=("i8", "bf16", "fp8", "i8:i4", "i4"),
+        default_bms="i4m",
+        supported_bms=("i4m", "i8:i4m"),
+        rotated_refusal_formats=("i4mr", "i8:i4mr"),
+        draft_key="DRAFT_KV_CACHE",
+        native_mtp_refused_with_bms=True,
+        default_g8_speculator="off",
+        reuse_rule="exact",
+        golden_family="qwen35",
+        rtx_only=True,
+        supports_prefill_waves=False,
+    ),
+    "qwen3_8": FamilyKvSpec(
+        family="qwen3_8",
+        canonical_family="qwen3_5",
+        checkpoint_family="qwen3_5",
+        attention_kind="gqa",
+        kv_key="GQA_KV_CACHE",
+        golden_kv_flag="--gqa-kv-cache",
+        default_baseline="i8",
+        allowed_baselines=("i8", "bf16", "fp8", "i8:i4", "i4"),
+        default_bms="i4m",
+        supported_bms=("i4m", "i8:i4m"),
+        rotated_refusal_formats=("i4mr", "i8:i4mr"),
+        draft_key="DRAFT_KV_CACHE",
+        native_mtp_refused_with_bms=True,
+        default_g8_speculator="off",
+        reuse_rule="exact",
+        golden_family="qwen35",
+        rtx_only=True,
+        supports_prefill_waves=False,
+    ),
+    "lfm3": FamilyKvSpec(
+        family="lfm3",
+        canonical_family="lfm3",
+        checkpoint_family="lfm3",
+        attention_kind="gqa",
+        kv_key="GQA_KV_CACHE",
+        golden_kv_flag="--gqa-kv-cache",
+        default_baseline="fp8",
+        allowed_baselines=("fp8", "bf16", "i8", "i8:i4", "i4"),
+        default_bms="i8:i4m",
+        supported_bms=("i8:i4m", "i4m"),
+        rotated_refusal_formats=("i8:i4mr", "i4mr"),
+        swa_key="SWA_KV_CACHE",
+        swa_default="fp8",
+        default_g8_speculator="off",
+        reuse_rule="exact",
+        golden_family="lfm3",
+        rtx_only=True,
+    ),
+    "muse_spark": FamilyKvSpec(
+        family="muse_spark",
+        canonical_family="muse_spark",
+        checkpoint_family="muse_spark",
+        attention_kind="gqa",
+        kv_key="GQA_KV_CACHE",
+        golden_kv_flag="--gqa-kv-cache",
+        default_baseline="i8",
+        allowed_baselines=("i8", "bf16", "fp8", "i8:i4", "i4"),
+        default_bms="i4m",
+        supported_bms=("i4m", "i8:i4m"),
+        rotated_refusal_formats=("i4mr", "i8:i4mr"),
+        swa_key="SWA_KV_CACHE",
+        swa_default="i8",
+        draft_key="DRAFT_KV_CACHE",
+        default_g8_speculator="auto",
+        reuse_rule="exact",
+        golden_family="muse",
+    ),
+    "inkling2": FamilyKvSpec(
+        family="inkling2",
+        canonical_family="inkling2",
+        checkpoint_family="inkling2",
+        attention_kind="gqa",
+        kv_key="GQA_KV_CACHE",
+        golden_kv_flag="--gqa-kv-cache",
+        default_baseline="i8",
+        allowed_baselines=("i8", "bf16", "fp8", "i8:i4", "i4"),
+        default_bms="i4m",
+        supported_bms=("i4m", "i8:i4m"),
+        rotated_refusal_formats=("i4mr", "i8:i4mr"),
+        swa_key="SWA_KV_CACHE",
+        swa_default="i8",
+        draft_key="DRAFT_KV_CACHE",
+        default_g8_speculator="auto",
+        reuse_rule="exact",
+        golden_family="inkling2",
+    ),
+    "inkling2_mini": FamilyKvSpec(
+        family="inkling2_mini",
+        canonical_family="inkling2_mini",
+        checkpoint_family="inkling2_mini",
+        attention_kind="gqa",
+        kv_key="GQA_KV_CACHE",
+        golden_kv_flag="--gqa-kv-cache",
+        default_baseline="i8",
+        allowed_baselines=("i8", "bf16", "fp8", "i8:i4", "i4"),
+        default_bms="i4m",
+        supported_bms=("i4m", "i8:i4m"),
+        rotated_refusal_formats=("i4mr", "i8:i4mr"),
+        swa_key="SWA_KV_CACHE",
+        swa_default="i8",
+        draft_key="DRAFT_KV_CACHE",
+        default_g8_speculator="auto",
+        reuse_rule="exact",
+        golden_family="inkling2_mini",
+    ),
+    "mimo_v2": FamilyKvSpec(
+        family="mimo_v2",
+        canonical_family="mimo_v2",
+        checkpoint_family="mimo_v2",
+        attention_kind="gqa",
+        kv_key="GQA_KV_CACHE",
+        golden_kv_flag="--gqa-kv-cache",
+        default_baseline="i8",
+        allowed_baselines=("i8", "bf16", "fp8", "i8:i4", "i4"),
+        default_bms="i4m",
+        supported_bms=("i4m", "i8:i4m"),
+        rotated_refusal_formats=("i4mr", "i8:i4mr"),
+        swa_key="SWA_KV_CACHE",
+        swa_default="i8",
+        draft_key="DRAFT_KV_CACHE",
+        default_g8_speculator="auto",
+        reuse_rule="exact",
+        golden_family="mimo",
+    ),
+    "minimax_m3": FamilyKvSpec(
+        family="minimax_m3",
+        canonical_family="minimax_m3",
+        checkpoint_family="minimax_m3",
+        attention_kind="gqa",
+        kv_key="GQA_KV_CACHE",
+        golden_kv_flag="--gqa-kv-cache",
+        default_baseline="fp8",
+        allowed_baselines=("fp8", "bf16", "i8", "i8:i4", "i4"),
+        default_bms="i4m",
+        supported_bms=("i4m", "i8:i4m"),
+        rotated_refusal_formats=("i4mr", "i8:i4mr"),
+        draft_key="DRAFT_KV_CACHE",
+        default_g8_speculator="auto",
+        reuse_rule="paged(64)",
+        golden_family="minimax",
+    ),
+    "ergo": FamilyKvSpec(
+        family="ergo",
+        canonical_family="ergo",
+        checkpoint_family="ergo",
+        attention_kind="gqa",
+        kv_key="GQA_KV_CACHE",
+        golden_kv_flag="--gqa-kv-cache",
+        default_baseline="fp8",
+        allowed_baselines=("fp8", "bf16", "i8"),
+        default_bms="i4m",
+        supported_bms=("i4m", "i8:i4m"),
+        rotated_refusal_formats=("i4mr", "i8:i4mr"),
+        swa_key="SWA_KV_CACHE",
+        swa_default="fp8",
+        default_g8_speculator="off",
+        reuse_rule="exact",
+        golden_family="ergo",
+    ),
+    "step5": FamilyKvSpec(
+        family="step5",
+        canonical_family="step5",
+        checkpoint_family="step5",
+        attention_kind="gqa",
+        kv_key="GQA_KV_CACHE",
+        golden_kv_flag="--gqa-kv-cache",
+        default_baseline="fp8",
+        allowed_baselines=("fp8", "bf16", "i8", "i8:i4", "i4"),
+        default_bms="i4m",
+        supported_bms=("i4m", "i8:i4m"),
+        rotated_refusal_formats=("i4mr", "i8:i4mr"),
+        swa_key="SWA_KV_CACHE",
+        swa_default="fp8",
+        default_g8_speculator="off",
+        reuse_rule="exact",
+        golden_family="step5",
+    ),
+    # --- MLA families ---
+    "glm5": FamilyKvSpec(
+        family="glm5",
+        canonical_family="glm5",
+        checkpoint_family="glm5",
+        attention_kind="mla",
+        kv_key="MLA_KV_CACHE",
+        golden_kv_flag="--mla-kv-cache",
+        default_baseline="fp8",
+        allowed_baselines=("fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8"),
+        default_bms="i4m",
+        supported_bms=("i4m", "i4m:i8"),
+        rotated_refusal_formats=("i4mr",),
+        draft_key="DRAFT_KV_CACHE",
+        default_g8_speculator="auto",
+        reuse_rule="paged(64)",
+        golden_family="glm",
+    ),
+    "mistral_large4": FamilyKvSpec(
+        family="mistral_large4",
+        canonical_family="glm5",
+        checkpoint_family="mistral_large4",
+        attention_kind="mla",
+        kv_key="MLA_KV_CACHE",
+        golden_kv_flag="--mla-kv-cache",
+        default_baseline="fp8",
+        allowed_baselines=("fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8"),
+        default_bms="i4m",
+        supported_bms=("i4m", "i4m:i8"),
+        rotated_refusal_formats=("i4mr",),
+        draft_key="DRAFT_KV_CACHE",
+        default_g8_speculator="auto",
+        reuse_rule="paged(64)",
+        golden_family="glm",
+    ),
+    "glm5_flash": FamilyKvSpec(
+        family="glm5_flash",
+        canonical_family="glm5_flash",
+        checkpoint_family="glm5_flash",
+        attention_kind="mla",
+        kv_key="MLA_KV_CACHE",
+        golden_kv_flag="--mla-kv-cache",
+        default_baseline="fp8",
+        allowed_baselines=("fp8", "bf16", "i8", "i4"),
+        default_bms="i4m",
+        supported_bms=("i4m",),
+        rotated_refusal_formats=("i4mr",),
+        draft_key="DRAFT_KV_CACHE",
+        nope=True,
+        default_g8_speculator="auto",
+        reuse_rule="exact",
+        golden_family="glmf",
+    ),
+    "kimi_k3": FamilyKvSpec(
+        family="kimi_k3",
+        canonical_family="kimi_k3",
+        checkpoint_family="kimi_k3",
+        attention_kind="mla",
+        kv_key="MLA_KV_CACHE",
+        golden_kv_flag="--mla-kv-cache",
+        default_baseline="fp8",
+        allowed_baselines=("fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8"),
+        default_bms="i4m",
+        supported_bms=("i4m", "i4m:i8"),
+        rotated_refusal_formats=("i4mr",),
+        draft_key="DRAFT_KV_CACHE",
+        default_g8_speculator="auto",
+        reuse_rule="exact",
+        golden_family="kimi",
+    ),
+    "kimi_k31": FamilyKvSpec(
+        family="kimi_k31",
+        canonical_family="kimi_k3",
+        checkpoint_family="kimi_k31",
+        attention_kind="mla",
+        kv_key="MLA_KV_CACHE",
+        golden_kv_flag="--mla-kv-cache",
+        default_baseline="fp8",
+        allowed_baselines=("fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8"),
+        default_bms="i4m",
+        supported_bms=("i4m", "i4m:i8"),
+        rotated_refusal_formats=("i4mr",),
+        draft_key="DRAFT_KV_CACHE",
+        default_g8_speculator="auto",
+        reuse_rule="exact",
+        golden_family="kimi",
+    ),
+    "hy4": FamilyKvSpec(
+        family="hy4",
+        canonical_family="hy4",
+        checkpoint_family="hy4",
+        attention_kind="mla",
+        kv_key="MLA_KV_CACHE",
+        golden_kv_flag="--mla-kv-cache",
+        default_baseline="fp8",
+        allowed_baselines=("fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8"),
+        default_bms="i4m",
+        supported_bms=("i4m", "i4m:i8"),
+        rotated_refusal_formats=("i4mr",),
+        default_g8_speculator="auto",
+        reuse_rule="exact",
+        golden_family="hy4",
+    ),
+    "hy4_flash": FamilyKvSpec(
+        family="hy4_flash",
+        canonical_family="hy4_flash",
+        checkpoint_family="hy4_flash",
+        attention_kind="mla",
+        kv_key="MLA_KV_CACHE",
+        golden_kv_flag="--mla-kv-cache",
+        default_baseline="i8",
+        allowed_baselines=("i8", "bf16", "fp8", "i8:i8", "i4", "i4:i8"),
+        default_bms="i4m",
+        supported_bms=("i4m", "i4m:i8"),
+        rotated_refusal_formats=("i4mr",),
+        swa_key="SWA_KV_CACHE",
+        swa_default="i8",
+        default_g8_speculator="auto",
+        reuse_rule="exact",
+        golden_family="hy4f",
+    ),
+    "ernie55_flash": FamilyKvSpec(
+        family="ernie55_flash",
+        canonical_family="ernie55_flash",
+        checkpoint_family="ernie55_flash",
+        attention_kind="mla",
+        kv_key="MLA_KV_CACHE",
+        golden_kv_flag="--mla-kv-cache",
+        default_baseline="i8",
+        allowed_baselines=("i8", "bf16", "fp8", "i8:i8", "i4", "i4:i8"),
+        default_bms="i4m",
+        supported_bms=("i4m", "i4m:i8"),
+        rotated_refusal_formats=("i4mr",),
+        draft_key="DRAFT_KV_CACHE",
+        default_g8_speculator="auto",
+        reuse_rule="exact",
+        golden_family=None,
+    ),
+}
+
+# Deterministic greedy prompt templates (explicit nonces derived strictly from pair seed).
+GREEDY_PROMPT_TEMPLATES: tuple[tuple[str, str], ...] = (
+    (
+        "bms_seal_boundary",
+        "Write a concise Python function `seal_pages(tokens, page_rows=64)` that groups a sequence "
+        "into complete 64-token pages and returns `(sealed_pages, open_tail_len)`. Explain in 2 sentences.",
+    ),
+    (
+        "kv_quant_math",
+        "Compute the exact sum of cubes 1^3 + 2^3 + ... + 12^3 step by step and state the final integer.",
+    ),
+    (
+        "ring_buffer_mod",
+        "A circular KV buffer has 64 slots, head=61, tail=5. How many slots are occupied and how many "
+        "remain free before wraparound? Show the modular arithmetic.",
+    ),
+    (
+        "sql_ranking",
+        "Write a standard SQL query that returns the top 3 models by throughput from table "
+        "`benchmarks(model, stage, tok_s)`, breaking ties alphabetically by `model`.",
+    ),
+    (
+        "json_contract",
+        "Output a valid compact JSON object with keys `codec`, `block_rows`, and `seal_rows` set to "
+        "`sealkv_i4`, `16`, and `64`.",
+    ),
+    (
+        "prefix_frontier",
+        "Explain in three numbered bullet points why a page-aligned write frontier prevents silent "
+        "corruption when prefix snapshots fork an open KV page.",
+    ),
+)
+
+G9_DOC_PARAGRAPHS: tuple[str, ...] = (
+    "Section {idx}.1 Block-Mean Sealing: Every 64-token KV page remains open with all-zero mean "
+    "headers until 64 committed tokens fill it, then seals once with four 16-token sealkv_i4 headers.",
+    "Section {idx}.2 Open-Page Marks: Exact-reuse families snapshot open-page BF16 staging rows "
+    "inside fixed-width positional marks so mid-page restores continue bit-identically.",
+    "Section {idx}.3 Host Offload Round-Trip: Spilled pages include their trailing header records "
+    "in full page_stride_bytes, guaranteeing zero silent format drift across device-host-device copies.",
+    "Section {idx}.4 Conservation Accounting: At idle, retained plus free pages equal total pool "
+    "pages, store/restore failure counters stay zero, and unnamed other_bytes stays strictly zero.",
+)
+
+
+# ---------------------------------------------------------------------------
+# Data models
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class HostRoleProvenance:
+    host_role: str
+    formal_perf_eligible: bool
+    indicative_only: bool
+    exclusive_attested: bool
+    arch_target: str
+    claim_policy: str
+
+
+@dataclass(frozen=True)
+class ClusterTopology:
+    config_path: str
+    model_id: str
+    model_revision: str
+    addr: str
+    base_url: str
+    expert_port: int
+    instance: str
+    rtx_gpus: str
+    coordinator_gpus: list[int]
+    spark_hosts: list[str]
+    spark_lane_a: dict[str, str]
+    spark_count: int
+    api_key_file: str | None
+    host_cache_bytes: str
+
+
+@dataclass(frozen=True)
+class ArmSpec:
+    stage: str
+    pair_index: int
+    arm_id: str
+    role: str  # "baseline", "candidate", "decode_ref", "spec_cand", "chunk1_ref"
+    label: str
+    kv_key: str
+    kv_format: str
+    is_bms: bool
+    speculator: str | None
+    decode_rows: int | None
+    host_cache_bytes: str | None
+    nonce_seed: str
+    config_path: str
+    launch_command: list[str]
+    stop_command: list[str]
+    launch_env: dict[str, str]
+    expected_bms_owners: list[str] = field(default_factory=list)
+    fallback_cleanup_commands: list[list[str]] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class FailClosedCheckSpec:
+    case_id: str
+    description: str
+    command: list[str]
+    env: dict[str, str]
+    expected_error_patterns: list[str]
+    live_launch: bool = False
+
+
+@dataclass(frozen=True)
+class GoldenBoundarySpec:
+    prompt_len: int
+    bms_format: str
+    command: list[str] | None
+    mode: str  # "command" or "http-boundary"
+
+
+@dataclass(frozen=True)
+class BmsQualPlan:
+    schema_version: int
+    session_id: str
+    git_sha: str
+    git_dirty: bool
+    family: str
+    family_spec: FamilyKvSpec
+    baseline_format: str
+    bms_formats: list[str]
+    wip_slot: str
+    stages: list[str]
+    host_role_provenance: HostRoleProvenance
+    repeats: int
+    interleave: bool
+    nonce_seed: str
+    pair_seeds: dict[str, list[str]]
+    batch_widths: list[int]
+    golden_prompt_lens: list[int]
+    fidelity_tier: str
+    topology: ClusterTopology
+    required_locks: list[str]
+    lease_command: list[str]
+    output_dir: str
+    memory_endpoint: str
+    g8_arms: list[ArmSpec]
+    g8_refusal_checks: list[FailClosedCheckSpec]
+    g9_arms: list[ArmSpec]
+    g10_arms: list[ArmSpec]
+    g10_golden_checks: list[GoldenBoundarySpec]
+    g11_arms: list[ArmSpec]
+    max_tokens: int = 64
+    g8_prompt_count: int = 3
+    g9_prefix_chars: int = 12000
+    g9_eviction_fillers: int = 4
+    g9_pool_tokens: int | None = None
+    g9_prefix_entries: int | None = None
+    g9_use_chunk1_ref: bool = True
+    g11_prompt_count: int = 4
+    cuteafd_bin: str = "cuteafd"
+    fidelity_baseline_json: str | None = None
+    fidelity_candidate_json: str | None = None
+    strict_like_for_like: bool = False
+    ready_timeout_s: float = 900.0
+    request_timeout_s: float = 300.0
+    max_throttle_fraction: float = 0.10
+    strict_zero_power_cap: bool = False
+    max_host_load_ratio: float = 0.0
+    memory_leak_tolerance_bytes: int = 0
+
+
+# ---------------------------------------------------------------------------
+# Family registry, host-role provenance, config & validation helpers
+# ---------------------------------------------------------------------------
+
+
+def resolve_family_spec(family: str) -> FamilyKvSpec:
+    """Resolves an eligible BMS B5 family or fails closed on excluded/unknown families (RFC Q9)."""
+    key = family.strip().lower()
+    if not key:
+        raise ValueError("--family cannot be empty")
+    if key in EXCLUDED_FAMILIES:
+        raise ValueError(f"family {key!r} is refused: {EXCLUDED_FAMILIES[key]}")
+    spec = FAMILY_REGISTRY.get(key)
+    if spec is None:
+        supported = ", ".join(sorted(FAMILY_REGISTRY))
+        raise ValueError(f"unknown BMS B5 family {family!r}; eligible families: {supported}")
+    return spec
+
+
+def resolve_host_role_provenance(host_role: str, *, exclusive: bool = False) -> HostRoleProvenance:
+    """Builds RFC #402 Q7 host-role provenance and enforces `--exclusive` on `formal-sm121`."""
+    role = host_role.strip()
+    if role not in VALID_HOST_ROLES:
+        raise ValueError(f"--host-role must be one of {list(VALID_HOST_ROLES)}, got {host_role!r}")
+    if role == "formal-sm121":
+        if not exclusive:
+            raise ValueError(
+                "--host-role formal-sm121 requires explicit --exclusive attestation per RFC #402 Q7 "
+                "(shared SM121 runs are not formal perf evidence)"
+            )
+        return HostRoleProvenance(
+            host_role=role,
+            formal_perf_eligible=True,
+            indicative_only=False,
+            exclusive_attested=True,
+            arch_target="sm121",
+            claim_policy="formal SM121 timing (RFC #402 Q7, --exclusive attested)",
+        )
+    if role == "formal-sm120":
+        return HostRoleProvenance(
+            host_role=role,
+            formal_perf_eligible=True,
+            indicative_only=False,
+            exclusive_attested=bool(exclusive),
+            arch_target="sm120",
+            claim_policy="formal SM120 matched A/B timing (RFC #402 Q7)",
+        )
+    return HostRoleProvenance(
+        host_role=role,
+        formal_perf_eligible=False,
+        indicative_only=True,
+        exclusive_attested=bool(exclusive),
+        arch_target="indicative",
+        claim_policy="correctness & indicative timings ONLY (RFC #402 Q7; never cite as formal A/B perf claims)",
+    )
+
+
+def parse_bms_formats(raw_formats: str | None, spec: FamilyKvSpec) -> list[str]:
+    """Parses and validates one or more candidate BMS formats against the family's KV contract."""
+    if raw_formats is None or not raw_formats.strip():
+        return [spec.default_bms]
+    parts = [tok.strip() for tok in raw_formats.split(",") if tok.strip()]
+    if not parts:
+        raise ValueError("--bms-format cannot be empty")
+    if len(set(parts)) != len(parts):
+        raise ValueError(f"duplicate BMS format(s) in --bms-format: {parts}")
+    for fmt in parts:
+        if fmt not in spec.supported_bms:
+            raise ValueError(
+                f"BMS format {fmt!r} is unsupported for {spec.family} ({spec.kv_key}); "
+                f"supported BMS formats: {list(spec.supported_bms)}"
+            )
+    return parts
+
+
+def resolve_baseline_format(raw_baseline: str | None, spec: FamilyKvSpec) -> str:
+    """Resolves and validates the non-BMS baseline KV format for a family."""
+    if raw_baseline is None or not raw_baseline.strip():
+        return spec.default_baseline
+    val = raw_baseline.strip()
+    if val not in spec.allowed_baselines:
+        raise ValueError(
+            f"baseline format {val!r} is unsupported for {spec.family} ({spec.kv_key}); "
+            f"allowed baselines: {list(spec.allowed_baselines)}"
+        )
+    return val
+
+
+def parse_batch_widths(raw: str) -> list[int]:
+    """Parses G8 decode batch widths (e.g. '1,4,16,64'), requiring width 1 and max <= 64."""
+    parts = [tok.strip() for tok in raw.split(",") if tok.strip()]
+    if not parts:
+        raise ValueError("--batch-widths cannot be empty")
+    widths: list[int] = []
+    for tok in parts:
+        if not tok.isdigit():
+            raise ValueError(f"invalid integer width {tok!r} in --batch-widths={raw!r}")
+        w = int(tok)
+        if w < 1 or w > KV_BMS_SEAL_ROWS:
+            raise ValueError(f"G8 batch width must be in 1..={KV_BMS_SEAL_ROWS} (RFC C5), got {w}")
+        if w in widths:
+            raise ValueError(f"duplicate width {w} in --batch-widths={raw!r}")
+        widths.append(w)
+    if 1 not in widths:
+        raise ValueError(f"--batch-widths must include 1 as single-row decode reference, got {widths}")
+    return widths
+
+
+def parse_golden_prompt_lens(raw: str) -> list[int]:
+    """Parses G10 golden N=1 vs N boundary prompt lengths (default 64,65,128,8192)."""
+    parts = [tok.strip() for tok in raw.split(",") if tok.strip()]
+    if not parts:
+        raise ValueError("--golden-prompt-lens cannot be empty")
+    lens: list[int] = []
+    for tok in parts:
+        if not tok.isdigit() or int(tok) < 1:
+            raise ValueError(f"invalid positive prompt length {tok!r} in --golden-prompt-lens={raw!r}")
+        n = int(tok)
+        if n in lens:
+            raise ValueError(f"duplicate prompt length {n} in --golden-prompt-lens={raw!r}")
+        lens.append(n)
+    return lens
+
+
+def parse_config_file(path: Path) -> dict[str, str]:
+    """Parses shell-style KEY=VALUE configuration files (matching cuteafd.config)."""
+    if not path.is_file():
+        raise FileNotFoundError(f"configuration file not found: {path}")
+    values: dict[str, str] = {}
+    for lineno, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            raise ValueError(f"malformed config line {path}:{lineno}: missing '='")
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        elif "#" in val:
+            parts = re.split(r"\s+#", val, maxsplit=1)
+            val = parts[0].strip()
+        values[key] = val
+    return values
+
+
+def normalize_base_url(addr: str) -> str:
+    """Converts a daemon ADDR (`HOST:PORT` or URL) into a local probe base URL."""
+    raw = addr.strip()
+    if raw.startswith(("http://", "https://")):
+        return raw.rstrip("/")
+    if ":" not in raw:
+        raise ValueError(f"ADDR must be HOST:PORT or http(s)://URL, got {addr!r}")
+    host, port = raw.rsplit(":", 1)
+    if not port.isdigit() or not (1 <= int(port) <= 65535):
+        raise ValueError(f"invalid port in ADDR {addr!r}")
+    if host in ("0.0.0.0", "", "::", "[::]"):
+        host = "127.0.0.1"
+    return f"http://{host}:{port}"
+
+
+def parse_coordinator_gpus(coord_gpus_raw: str, rtx_gpus_raw: str) -> list[int]:
+    """Resolves coordinator CUDA device ordinals from COORDINATOR_GPUS / RTX_GPUS."""
+    cleaned = coord_gpus_raw.strip()
+    if cleaned:
+        out: list[int] = []
+        for tok in cleaned.split(","):
+            tok = tok.strip()
+            if not tok.isdigit():
+                raise ValueError(f"invalid GPU ordinal {tok!r} in COORDINATOR_GPUS={coord_gpus_raw!r}")
+            idx = int(tok)
+            if idx not in out:
+                out.append(idx)
+        return out
+    rtx = rtx_gpus_raw.strip()
+    if rtx.isdigit() and int(rtx) > 0:
+        return list(range(int(rtx)))
+    return [0]
+
+
+def extract_topology(
+    config_path: Path,
+    config: Mapping[str, str],
+    *,
+    base_url_override: str | None = None,
+    model_id_override: str | None = None,
+    model_revision_override: str | None = None,
+    instance_override: str | None = None,
+    hosts_override: str | None = None,
+    peer_ips_override: str | None = None,
+    api_key_file_override: str | None = None,
+) -> ClusterTopology:
+    """Builds cluster topology from config values plus optional explicit CLI overrides."""
+    model_id = (model_id_override or config.get("MODEL_ID") or "").strip()
+    if not model_id or "/" not in model_id or any(ch.isspace() for ch in model_id):
+        raise ValueError(f"MODEL_ID must be a Hugging Face repo ID (`org/model`), got {model_id!r}")
+    model_revision = (model_revision_override or config.get("MODEL_REVISION") or "").strip()
+    addr = (config.get("ADDR") or "0.0.0.0:8000").strip()
+    base_url = normalize_base_url(base_url_override or addr)
+    port_raw = (config.get("EXPERT_PORT") or "19441").strip()
+    if not port_raw.isdigit() or not (1 <= int(port_raw) <= 65535):
+        raise ValueError(f"invalid EXPERT_PORT {port_raw!r}")
+    expert_port = int(port_raw)
+
+    instance = (instance_override if instance_override is not None else config.get("INSTANCE", "")).strip()
+    if instance and not INSTANCE_RE.fullmatch(instance):
+        raise ValueError(f"invalid INSTANCE {instance!r}; expected [A-Za-z0-9_.-]")
+
+    rtx_gpus = (config.get("RTX_GPUS") or "auto").strip()
+    coordinator_gpus = parse_coordinator_gpus(config.get("COORDINATOR_GPUS", ""), rtx_gpus)
+
+    indexed_hosts: list[tuple[int, str]] = []
+    lane_map: dict[str, str] = {}
+    for key, value in config.items():
+        m = re.fullmatch(r"SPARK_(\d+)_HOST", key)
+        if m and value.strip():
+            idx = int(m.group(1))
+            host = value.strip()
+            indexed_hosts.append((idx, host))
+            lane_ip = config.get(f"SPARK_{idx}_LANE_A", "").strip()
+            if lane_ip:
+                lane_map[host] = lane_ip
+    indexed_hosts.sort(key=lambda item: item[0])
+
+    if hosts_override is not None:
+        spark_hosts = [h.strip() for h in hosts_override.split(",") if h.strip()]
+        if len(set(spark_hosts)) != len(spark_hosts):
+            raise ValueError(f"duplicate Spark host in --hosts: {spark_hosts}")
+    else:
+        spark_hosts = [h for _, h in indexed_hosts]
+        spark_count_raw = config.get("SPARK_COUNT", "").strip()
+        if spark_count_raw.isdigit():
+            requested = int(spark_count_raw)
+            if requested == 0:
+                spark_hosts = []
+            elif spark_hosts and requested <= len(spark_hosts):
+                spark_hosts = spark_hosts[:requested]
+
+    if peer_ips_override is not None:
+        ips = [ip.strip() for ip in peer_ips_override.split(",") if ip.strip()]
+        if len(ips) != len(spark_hosts):
+            raise ValueError(
+                f"--peer-ips count ({len(ips)}) must match Spark host count ({len(spark_hosts)})"
+            )
+        lane_map = dict(zip(spark_hosts, ips))
+
+    api_key_file = (api_key_file_override or config.get("API_KEY_FILE") or "").strip() or None
+    host_cache_bytes = (config.get("HOST_CACHE_BYTES") or "auto").strip()
+
+    return ClusterTopology(
+        config_path=str(config_path),
+        model_id=model_id,
+        model_revision=model_revision,
+        addr=addr,
+        base_url=base_url,
+        expert_port=expert_port,
+        instance=instance,
+        rtx_gpus=rtx_gpus,
+        coordinator_gpus=coordinator_gpus,
+        spark_hosts=spark_hosts,
+        spark_lane_a={h: lane_map[h] for h in spark_hosts if h in lane_map},
+        spark_count=len(spark_hosts),
+        api_key_file=api_key_file,
+        host_cache_bytes=host_cache_bytes,
+    )
+
+
+def git_provenance(repo_root: Path = REPO_ROOT) -> tuple[str, bool]:
+    """Returns (git HEAD sha, dirty flag) without failing if git is unavailable."""
+    try:
+        sha = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        ).stdout.strip()
+        dirty = bool(
+            subprocess.run(
+                ["git", "-C", str(repo_root), "status", "--porcelain"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=True,
+            ).stdout.strip()
+        )
+        return sha or "unknown", dirty
+    except (OSError, subprocess.SubprocessError):
+        return "unknown", False
+
+
+def compute_required_locks(
+    topology: ClusterTopology,
+    spec: FamilyKvSpec,
+    explicit_locks_csv: str | None = None,
+) -> list[str]:
+    """Computes PeerSwarm hardware locks in canonical acquisition order."""
+    if explicit_locks_csv is not None:
+        raw_locks = [tok.strip() for tok in explicit_locks_csv.split(",") if tok.strip()]
+        if not raw_locks:
+            raise ValueError("--locks cannot be empty when specified")
+    else:
+        raw_locks = []
+        if topology.spark_count > 0 and not spec.rtx_only:
+            raw_locks.append("sparks")
+        for gpu_idx in topology.coordinator_gpus:
+            raw_locks.append(f"gpu{gpu_idx}")
+
+    deduped = list(dict.fromkeys(raw_locks))
+    try:
+        hw_dir = str(REPO_ROOT / "scripts" / "hw")
+        if hw_dir not in sys.path:
+            sys.path.insert(0, hw_dir)
+        import peerswarm_resource as pr  # type: ignore[import-not-found]
+
+        if all(lock in pr.ORDER for lock in deduped):
+            return list(pr.canonical(deduped))
+    except Exception:
+        pass
+
+    priority = ("sparks", "gpu0", "gpu1")
+    ordered = [lock for lock in priority if lock in deduped]
+    ordered.extend(lock for lock in deduped if lock not in priority)
+    return ordered
+
+
+def check_enclosing_lease(required_locks: Sequence[str], env: Mapping[str, str] | None = None) -> None:
+    """Verifies `PEERSWARM_LOCKS_HELD` covers every required hardware lock."""
+    if not required_locks:
+        return
+    environ = os.environ if env is None else env
+    held = {
+        tok.strip()
+        for tok in environ.get("PEERSWARM_LOCKS_HELD", "").split(",")
+        if tok.strip()
+    }
+    missing = [lock for lock in required_locks if lock not in held]
+    if missing:
+        locks_csv = ",".join(required_locks)
+        raise RuntimeError(
+            f"missing required PeerSwarm hardware locks {missing} in PEERSWARM_LOCKS_HELD "
+            f"(held={sorted(held)}). Run inside: "
+            f"peerswarm resource exec --locks {locks_csv} --max-run 3600 -- ..."
+        )
+
+
+def parse_stages(stages_csv: str) -> list[str]:
+    """Parses and validates `--stages` (`all` or comma-separated subset of G8-G11)."""
+    raw = stages_csv.strip()
+    if not raw:
+        raise ValueError("--stages cannot be empty")
+    if raw == "all":
+        return list(VALID_STAGES)
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if not parts:
+        raise ValueError("--stages must name at least one stage")
+    unknown = [p for p in parts if p not in VALID_STAGES]
+    if unknown:
+        raise ValueError(
+            f"unknown stage(s) {unknown}; expected 'all' or comma-separated subset of {list(VALID_STAGES)}"
+        )
+    if len(set(parts)) != len(parts):
+        raise ValueError(f"duplicate stage(s) in --stages: {parts}")
+    return parts
+
+
+def resolve_nonce_seed(cli_seed: str | None, env: Mapping[str, str] | None = None) -> str:
+    """Enforces an explicit non-empty CUTEAFD_BENCH_NONCE_SEED (CLI --nonce-seed or env)."""
+    environ = os.environ if env is None else env
+    raw = cli_seed if cli_seed is not None else environ.get("CUTEAFD_BENCH_NONCE_SEED")
+    if raw is None or not raw.strip():
+        raise ValueError(
+            "explicit CUTEAFD_BENCH_NONCE_SEED is required for BMS B5 qualification: "
+            "pass --nonce-seed <seed> or export CUTEAFD_BENCH_NONCE_SEED=<seed>"
+        )
+    seed = raw.strip()
+    if any(ch.isspace() for ch in seed):
+        raise ValueError(f"CUTEAFD_BENCH_NONCE_SEED must not contain whitespace: {seed!r}")
+    return seed
+
+
+def derive_pair_seeds(base_seed: str, stage: str, repeats: int) -> list[str]:
+    """Derives one deterministic explicit seed per matched pair (identical across arms, distinct across pairs)."""
+    if repeats < 1:
+        raise ValueError(f"--repeats must be >= 1, got {repeats}")
+    return [f"{base_seed}-{stage}-p{idx}" for idx in range(repeats)]
+
+
+def validate_host_cache_bytes(value: str, *, require_enabled: bool = False) -> str:
+    """Validates HOST_CACHE_BYTES and rejects numeric zero ('0', '0B', '0.0GiB', etc.) when required."""
+    raw = value.strip()
+    if raw != "auto" and not BYTE_SIZE_RE.fullmatch(raw):
+        raise ValueError(
+            f"HOST_CACHE_BYTES must be 'auto', '0', or a byte size (B/MB/GB/MiB/GiB), got {value!r}"
+        )
+    if require_enabled and raw != "auto":
+        num_match = re.match(r"[0-9.]+", raw)
+        if num_match is None or float(num_match.group(0)) == 0.0:
+            raise ValueError(
+                f"g9-prefix-host requires enabled HOST_CACHE_BYTES (cannot be zero, got {value!r})"
+            )
+    return raw
+
+
+def evaluate_fail_closed_output(
+    returncode: int,
+    combined_output: str,
+    expected_patterns: Sequence[str],
+    *,
+    forbidden_patterns: Sequence[str] = FORBIDDEN_REFUSAL_ERROR_PATTERNS,
+) -> dict[str, Any]:
+    """Evaluates a refusal check against exact verbatim substrings while rejecting unknown-key/usage errors."""
+    refused = returncode != 0
+    lowered = combined_output.lower()
+    forbidden_matched = next((pat for pat in forbidden_patterns if pat.lower() in lowered), None)
+    matched_pattern = next((pat for pat in expected_patterns if pat.lower() in lowered), None)
+    passed = refused and forbidden_matched is None and bool(expected_patterns) and matched_pattern is not None
+    return {
+        "refused_fail_closed": refused,
+        "matched_pattern": matched_pattern,
+        "forbidden_error_matched": forbidden_matched,
+        "passed": passed,
+    }
+
+
+def _kv_launch_pairs(spec: FamilyKvSpec, kv_format: str) -> list[tuple[str, str]]:
+    """Builds exact family launcher KV key=value overrides (handling hy4_flash SWA pairing)."""
+    pairs: list[tuple[str, str]] = [(spec.kv_key, kv_format)]
+    if spec.canonical_family == "hy4_flash" and spec.swa_key:
+        if kv_format in ("fp8", "bf16"):
+            pairs.append((spec.swa_key, kv_format))
+        else:
+            # Integer/BMS MLA pairs with SWA_KV_CACHE=i8 on hy4_flash.
+            pairs.append((spec.swa_key, "i8"))
+    return pairs
+
+
+def _build_g8_refusal_checks(
+    *,
+    repo_root: Path,
+    config_path: str,
+    wip_slot: str,
+    spec: FamilyKvSpec,
+    primary_bms: str,
+    nonce_seed: str,
+    live_fail_closed: bool,
+) -> list[FailClosedCheckSpec]:
+    """Builds exact verbatim fail-closed refusal checks for G8."""
+    run_sh = str(repo_root / "run.sh")
+    base_dry = [run_sh, "--config", config_path, "--wip", wip_slot, "--dry-run"]
+    runtime_mode = "--restart" if live_fail_closed else "--dry-run"
+    base_runtime = [run_sh, "--config", config_path, "--wip", wip_slot, runtime_mode]
+    env_dry = {"CUTEAFD_BENCH_NONCE_SEED": f"{nonce_seed}-g8-refusal"}
+    env_runtime = {**env_dry, "CUTEAFD_RELEASE_READY_TIMEOUT_SECONDS": "60"}
+
+    checks: list[FailClosedCheckSpec] = []
+    cache_label = "GQA" if spec.attention_kind == "gqa" else "MLA"
+
+    # 1. Rotated BMS refusal (`i4mr`, `i8:i4mr` for GQA; `i4mr` for MLA per RFC C7).
+    for rot_fmt in spec.rotated_refusal_formats:
+        safe_id = rot_fmt.replace(":", "_")
+        patterns = [
+            f"{spec.kv_key}={rot_fmt} is not a {spec.canonical_family} KV cache format",
+            f"{cache_label} KV cache {rot_fmt} is a BMS page format (Design B i4m) that no family serves in this build yet",
+            f"rotated BMS layout {rot_fmt} is unsupported",
+            f"{cache_label} KV cache has no {rot_fmt} layout",
+        ]
+        checks.append(
+            FailClosedCheckSpec(
+                case_id=f"refuse_rotated_{safe_id}",
+                description=f"Rotated BMS value {spec.kv_key}={rot_fmt} fails closed on {spec.family}",
+                command=[*base_dry, "--set", f"{spec.kv_key}={rot_fmt}"],
+                env=env_dry,
+                expected_error_patterns=patterns,
+                live_launch=False,
+            )
+        )
+
+    # 2. NoPE MLA refusal for RoPE-qualified `i4m:i8` (e.g. glm5_flash).
+    if spec.attention_kind == "mla" and spec.nope:
+        checks.append(
+            FailClosedCheckSpec(
+                case_id="refuse_nope_rope_i4m_i8",
+                description=f"NoPE MLA family {spec.family} refuses RoPE-qualified {spec.kv_key}=i4m:i8",
+                command=[*base_dry, "--set", f"{spec.kv_key}=i4m:i8"],
+                env=env_dry,
+                expected_error_patterns=[
+                    f"{spec.kv_key}=i4m:i8: {spec.canonical_family} MLA records have no RoPE key (NoPE)",
+                    "MLA records here have no RoPE key (NoPE)",
+                    f"{spec.kv_key}=i4m:i8 is not a {spec.canonical_family} KV cache format",
+                ],
+                live_launch=False,
+            )
+        )
+
+    # 3. Single-valued SWA / DRAFT cache keys refuse `i4m` (RFC C2 & C7).
+    if spec.swa_key:
+        checks.append(
+            FailClosedCheckSpec(
+                case_id="refuse_swa_i4m",
+                description=f"{spec.swa_key}=i4m fails closed on {spec.family} (RFC #402 C2)",
+                command=[*base_dry, "--set", f"{spec.swa_key}=i4m"],
+                env=env_dry,
+                expected_error_patterns=[
+                    f"{spec.swa_key}=i4m is not a {spec.canonical_family} KV cache format",
+                    f"{spec.swa_key}=i4m is not a {spec.canonical_family} windowed KV cache format",
+                    'unknown KV cache precision "i4m": expected bf16, fp8, i8 or i4',
+                ],
+                live_launch=False,
+            )
+        )
+    if spec.draft_key:
+        checks.append(
+            FailClosedCheckSpec(
+                case_id="refuse_draft_i4m",
+                description=f"{spec.draft_key}=i4m fails closed on {spec.family} (RFC #402 C2)",
+                command=[*base_dry, "--set", f"{spec.draft_key}=i4m"],
+                env=env_dry,
+                expected_error_patterns=[
+                    f"{spec.draft_key}=i4m is not a {spec.canonical_family} KV cache format",
+                    'unknown KV cache precision "i4m": expected bf16, fp8, i8 or i4',
+                ],
+                live_launch=False,
+            )
+        )
+
+    # 4. RFC C2: native MTP (`--mtp > 0` / `SPECULATOR=mtp`) refused with BMS on Qwen4 / dense Qwen.
+    if spec.native_mtp_refused_with_bms:
+        mtp_cmd = [
+            *base_runtime,
+            "--set",
+            f"{spec.kv_key}={primary_bms}",
+            "--set",
+            "SPECULATOR=mtp",
+            "--set",
+            "SPECULATOR_DEPTH=1",
+        ]
+        checks.append(
+            FailClosedCheckSpec(
+                case_id="refuse_native_mtp_with_bms",
+                description=f"Native MTP + {spec.kv_key}={primary_bms} fails closed on {spec.family} (RFC #402 C2)",
+                command=mtp_cmd,
+                env=env_runtime,
+                expected_error_patterns=[
+                    "BMS KV cache refuses native MTP (RFC #402 C2)",
+                    f"GQA_KV_CACHE={primary_bms} does not support native MTP (RFC #402 C2)",
+                    "refuses native MTP (RFC #402 C2)",
+                ],
+                live_launch=live_fail_closed,
+            )
+        )
+
+    # 5. RFC C5 / BmsError::DecodeRows: `DECODE_ROWS > 64` refused with BMS.
+    decode_rows_cmd = [
+        *base_runtime,
+        "--set",
+        f"{spec.kv_key}={primary_bms}",
+        "--set",
+        "SPECULATOR=off",
+        "--set",
+        "DECODE_ROWS=128",
+    ]
+    checks.append(
+        FailClosedCheckSpec(
+            case_id="refuse_decode_rows_gt_64",
+            description=f"DECODE_ROWS=128 with {spec.kv_key}={primary_bms} fails closed (RFC #402 C5)",
+            command=decode_rows_cmd,
+            env=env_runtime,
+            expected_error_patterns=[
+                f"BMS KV pages need DECODE_ROWS of at most {KV_BMS_SEAL_ROWS} (got 128)",
+                f"DECODE_ROWS of at most {KV_BMS_SEAL_ROWS}",
+                "does not support DECODE_ROWS > 64",
+            ],
+            live_launch=live_fail_closed,
+        )
+    )
+
+    return checks
+
+
+def _make_launch_and_stop(
+    *,
+    repo_root: Path,
+    config_path: str,
+    wip_slot: str,
+    topology: ClusterTopology,
+    set_pairs: Sequence[tuple[str, str]],
+    extra_env: Mapping[str, str],
+    ready_timeout_s: float,
+    explicit_instance_or_hosts: bool = False,
+) -> tuple[list[str], list[str], dict[str, str], list[list[str]]]:
+    launch_cmd = [
+        str(repo_root / "run.sh"),
+        "--config",
+        config_path,
+        "--wip",
+        wip_slot,
+        "--restart",
+    ]
+    if topology.model_id:
+        launch_cmd += ["--set", f"MODEL_ID={topology.model_id}"]
+    if topology.model_revision:
+        launch_cmd += ["--set", f"MODEL_REVISION={topology.model_revision}"]
+    if topology.instance:
+        launch_cmd += ["--set", f"INSTANCE={topology.instance}"]
+    for key, val in set_pairs:
+        launch_cmd += ["--set", f"{key}={val}"]
+
+    stop_cmd = [
+        str(repo_root / "stop.sh"),
+        "--config",
+        config_path,
+    ]
+    fallback_cleanups: list[list[str]] = []
+    if explicit_instance_or_hosts:
+        coord = f"cuteafd-coordinator-{topology.instance}" if topology.instance else "cuteafd-coordinator"
+        fallback_cleanups.append(["docker", "rm", "-f", coord])
+        for host in topology.spark_hosts:
+            worker = f"cuteafd-spark-expert-{host}-{topology.expert_port}"
+            fallback_cleanups.append(
+                [*SSH_COMMON_OPTS, host, f"docker rm -f {shlex.quote(worker)} >/dev/null 2>&1 || true"]
+            )
+    env = {
+        "CUTEAFD_RELEASE_READY_TIMEOUT_SECONDS": str(max(30, int(ready_timeout_s))),
+        **extra_env,
+    }
+    return launch_cmd, stop_cmd, env, fallback_cleanups
+
+
+def build_bms_qual_plan(
+    args: argparse.Namespace,
+    *,
+    session_id: str,
+    env: Mapping[str, str] | None = None,
+    repo_root: Path = REPO_ROOT,
+) -> BmsQualPlan:
+    """Validates all CLI inputs and constructs the complete deterministic BMS B5 qualification plan."""
+    spec = resolve_family_spec(args.family)
+    host_role_prov = resolve_host_role_provenance(args.host_role, exclusive=bool(args.exclusive))
+    stages = parse_stages(args.stages)
+    bms_formats = parse_bms_formats(args.bms_format, spec)
+    baseline_format = resolve_baseline_format(args.baseline_format, spec)
+    batch_widths = parse_batch_widths(args.batch_widths)
+    golden_prompt_lens = parse_golden_prompt_lens(args.golden_prompt_lens)
+
+    if args.fidelity_tier not in VALID_FIDELITY_TIERS:
+        raise ValueError(
+            f"--fidelity-tier must be one of {list(VALID_FIDELITY_TIERS)}, got {args.fidelity_tier!r}"
+        )
+    if not args.wip or not WIP_SLOT_RE.fullmatch(args.wip):
+        raise ValueError(f"--wip slot must match {WIP_SLOT_RE.pattern}, got {args.wip!r}")
+    if args.repeats < 1:
+        raise ValueError(f"--repeats must be >= 1, got {args.repeats}")
+    if args.max_tokens < 1:
+        raise ValueError(f"--max-tokens must be >= 1, got {args.max_tokens}")
+    if args.g8_prompts < 1:
+        raise ValueError(f"--g8-prompts must be >= 1, got {args.g8_prompts}")
+    if args.g9_prefix_chars < 256:
+        raise ValueError(f"--g9-prefix-chars must be >= 256, got {args.g9_prefix_chars}")
+    if args.g9_eviction_fillers < 1:
+        raise ValueError(f"--g9-eviction-fillers must be >= 1, got {args.g9_eviction_fillers}")
+    if args.g11_prompts < 1:
+        raise ValueError(f"--g11-prompts must be >= 1, got {args.g11_prompts}")
+    if not (0.0 <= args.max_throttle_fraction <= 1.0):
+        raise ValueError(f"--max-throttle-fraction must be in [0.0, 1.0], got {args.max_throttle_fraction}")
+    if args.memory_leak_tolerance_bytes < 0:
+        raise ValueError(f"--memory-leak-tolerance-bytes must be >= 0, got {args.memory_leak_tolerance_bytes}")
+    if getattr(args, "live_fail_closed", False) and getattr(args, "dry_run_fail_closed", False):
+        raise ValueError("--live-fail-closed and --dry-run-fail-closed are mutually exclusive")
+
+    nonce_seed = resolve_nonce_seed(args.nonce_seed, env=env)
+    config_path = Path(args.config)
+    if not config_path.is_absolute():
+        config_path = (repo_root / config_path).resolve()
+    config = parse_config_file(config_path)
+    topology = extract_topology(
+        config_path,
+        config,
+        base_url_override=args.base_url,
+        model_id_override=args.model_id,
+        model_revision_override=args.model_revision,
+        instance_override=args.instance,
+        hosts_override=args.hosts,
+        peer_ips_override=args.peer_ips,
+        api_key_file_override=args.api_key_file,
+    )
+
+    host_cache_bytes = validate_host_cache_bytes(
+        args.host_cache_bytes,
+        require_enabled=("g9-prefix-host" in stages),
+    )
+
+    interleave = not args.no_interleave
+    explicit_override = (args.instance is not None) or (args.hosts is not None)
+    g8_speculator = (
+        args.g8_speculator.strip() if args.g8_speculator is not None else spec.default_g8_speculator
+    )
+    if spec.native_mtp_refused_with_bms and g8_speculator == "mtp":
+        raise ValueError(
+            f"--g8-speculator=mtp is invalid for BMS on {spec.family} (native MTP is refused per RFC #402 C2; "
+            "tested automatically as a G8 fail-closed refusal check)"
+        )
+    g11_speculator = (
+        args.speculator.strip()
+        if args.speculator is not None
+        else ("off" if spec.native_mtp_refused_with_bms else None)
+    )
+    if spec.native_mtp_refused_with_bms and g11_speculator == "mtp":
+        raise ValueError(
+            f"--speculator=mtp is invalid for BMS on {spec.family} (native MTP is refused per RFC #402 C2)"
+        )
+
+    pair_seeds: dict[str, list[str]] = {}
+    g8_arms: list[ArmSpec] = []
+    g8_refusal_checks: list[FailClosedCheckSpec] = []
+    if "g8-invariance" in stages:
+        g8_seed = derive_pair_seeds(nonce_seed, "g8", 1)[0]
+        pair_seeds["g8-invariance"] = [g8_seed]
+        for bms_fmt in bms_formats:
+            safe_fmt = bms_fmt.replace(":", "_")
+            dec_pairs = [
+                *_kv_launch_pairs(spec, bms_fmt),
+                ("SPECULATOR", "off"),
+                ("DECODE_ROWS", str(KV_BMS_SEAL_ROWS)),
+            ]
+            dec_cmd, dec_stop, dec_env, dec_fb = _make_launch_and_stop(
+                repo_root=repo_root,
+                config_path=str(config_path),
+                wip_slot=args.wip,
+                topology=topology,
+                set_pairs=dec_pairs,
+                extra_env={"CUTEAFD_BENCH_NONCE_SEED": g8_seed},
+                ready_timeout_s=args.ready_timeout_s,
+                explicit_instance_or_hosts=explicit_override,
+            )
+            g8_arms.append(
+                ArmSpec(
+                    stage="g8-invariance",
+                    pair_index=0,
+                    arm_id=f"g8-{safe_fmt}-decode",
+                    role="decode_ref",
+                    label=f"{spec.kv_key}={bms_fmt} SPECULATOR=off DECODE_ROWS={KV_BMS_SEAL_ROWS}",
+                    kv_key=spec.kv_key,
+                    kv_format=bms_fmt,
+                    is_bms=True,
+                    speculator="off",
+                    decode_rows=KV_BMS_SEAL_ROWS,
+                    host_cache_bytes=None,
+                    nonce_seed=g8_seed,
+                    config_path=str(config_path),
+                    launch_command=dec_cmd,
+                    stop_command=dec_stop,
+                    launch_env=dec_env,
+                    expected_bms_owners=[KV_BMS_STAGING_OWNER],
+                    fallback_cleanup_commands=dec_fb,
+                )
+            )
+            if g8_speculator and g8_speculator != "off":
+                spec_pairs = [
+                    *_kv_launch_pairs(spec, bms_fmt),
+                    ("SPECULATOR", g8_speculator),
+                    ("DECODE_ROWS", str(KV_BMS_SEAL_ROWS)),
+                ]
+                sp_cmd, sp_stop, sp_env, sp_fb = _make_launch_and_stop(
+                    repo_root=repo_root,
+                    config_path=str(config_path),
+                    wip_slot=args.wip,
+                    topology=topology,
+                    set_pairs=spec_pairs,
+                    extra_env={"CUTEAFD_BENCH_NONCE_SEED": g8_seed},
+                    ready_timeout_s=args.ready_timeout_s,
+                    explicit_instance_or_hosts=explicit_override,
+                )
+                g8_arms.append(
+                    ArmSpec(
+                        stage="g8-invariance",
+                        pair_index=0,
+                        arm_id=f"g8-{safe_fmt}-spec",
+                        role="spec_cand",
+                        label=f"{spec.kv_key}={bms_fmt} SPECULATOR={g8_speculator} DECODE_ROWS={KV_BMS_SEAL_ROWS}",
+                        kv_key=spec.kv_key,
+                        kv_format=bms_fmt,
+                        is_bms=True,
+                        speculator=g8_speculator,
+                        decode_rows=KV_BMS_SEAL_ROWS,
+                        host_cache_bytes=None,
+                        nonce_seed=g8_seed,
+                        config_path=str(config_path),
+                        launch_command=sp_cmd,
+                        stop_command=sp_stop,
+                        launch_env=sp_env,
+                        expected_bms_owners=[KV_BMS_STAGING_OWNER],
+                        fallback_cleanup_commands=sp_fb,
+                    )
+                )
+        g8_refusal_checks = _build_g8_refusal_checks(
+            repo_root=repo_root,
+            config_path=str(config_path),
+            wip_slot=args.wip,
+            spec=spec,
+            primary_bms=bms_formats[0],
+            nonce_seed=nonce_seed,
+            live_fail_closed=bool(getattr(args, "live_fail_closed", False)),
+        )
+
+    g9_arms: list[ArmSpec] = []
+    use_chunk1_ref = not bool(getattr(args, "g9_skip_chunk1_ref", False))
+    if "g9-prefix-host" in stages:
+        g9_seed = derive_pair_seeds(nonce_seed, "g9", 1)[0]
+        pair_seeds["g9-prefix-host"] = [g9_seed]
+        for bms_fmt in bms_formats:
+            safe_fmt = bms_fmt.replace(":", "_")
+            if use_chunk1_ref:
+                ref_pairs: list[tuple[str, str]] = [
+                    *_kv_launch_pairs(spec, bms_fmt),
+                    ("SPECULATOR", "off"),
+                    ("PREFIX_CACHE_ENTRIES", "0"),
+                    ("HOST_CACHE_BYTES", "0"),
+                    ("PREFILL_PACKING", "exact"),
+                ]
+                if spec.supports_prefill_waves:
+                    ref_pairs.append(("PREFILL_WAVES", "1"))
+                ref_cmd, ref_stop, ref_env, ref_fb = _make_launch_and_stop(
+                    repo_root=repo_root,
+                    config_path=str(config_path),
+                    wip_slot=args.wip,
+                    topology=topology,
+                    set_pairs=ref_pairs,
+                    extra_env={"CUTEAFD_BENCH_NONCE_SEED": g9_seed},
+                    ready_timeout_s=args.ready_timeout_s,
+                    explicit_instance_or_hosts=explicit_override,
+                )
+                g9_arms.append(
+                    ArmSpec(
+                        stage="g9-prefix-host",
+                        pair_index=0,
+                        arm_id=f"g9-{safe_fmt}-chunk1-ref",
+                        role="chunk1_ref",
+                        label=f"{spec.kv_key}={bms_fmt} chunk-1 cold reference (cache off)",
+                        kv_key=spec.kv_key,
+                        kv_format=bms_fmt,
+                        is_bms=True,
+                        speculator="off",
+                        decode_rows=KV_BMS_SEAL_ROWS,
+                        host_cache_bytes="0",
+                        nonce_seed=g9_seed,
+                        config_path=str(config_path),
+                        launch_command=ref_cmd,
+                        stop_command=ref_stop,
+                        launch_env=ref_env,
+                        expected_bms_owners=[KV_BMS_STAGING_OWNER],
+                        fallback_cleanup_commands=ref_fb,
+                    )
+                )
+
+            hc_pairs: list[tuple[str, str]] = [
+                *_kv_launch_pairs(spec, bms_fmt),
+                ("SPECULATOR", "off"),
+                ("HOST_CACHE_BYTES", host_cache_bytes),
+            ]
+            if args.g9_pool_tokens is not None:
+                hc_pairs.append(("POOL_TOKENS", str(args.g9_pool_tokens)))
+            if args.g9_prefix_entries is not None:
+                hc_pairs.append(("PREFIX_CACHE_ENTRIES", str(args.g9_prefix_entries)))
+            hc_cmd, hc_stop, hc_env, hc_fb = _make_launch_and_stop(
+                repo_root=repo_root,
+                config_path=str(config_path),
+                wip_slot=args.wip,
+                topology=topology,
+                set_pairs=hc_pairs,
+                extra_env={"CUTEAFD_BENCH_NONCE_SEED": g9_seed},
+                ready_timeout_s=args.ready_timeout_s,
+                explicit_instance_or_hosts=explicit_override,
+            )
+            g9_arms.append(
+                ArmSpec(
+                    stage="g9-prefix-host",
+                    pair_index=0,
+                    arm_id=f"g9-{safe_fmt}-hostcache",
+                    role="candidate",
+                    label=f"{spec.kv_key}={bms_fmt} HOST_CACHE_BYTES={host_cache_bytes}",
+                    kv_key=spec.kv_key,
+                    kv_format=bms_fmt,
+                    is_bms=True,
+                    speculator="off",
+                    decode_rows=KV_BMS_SEAL_ROWS,
+                    host_cache_bytes=host_cache_bytes,
+                    nonce_seed=g9_seed,
+                    config_path=str(config_path),
+                    launch_command=hc_cmd,
+                    stop_command=hc_stop,
+                    launch_env=hc_env,
+                    expected_bms_owners=[KV_BMS_STAGING_OWNER],
+                    fallback_cleanup_commands=hc_fb,
+                )
+            )
+
+    g10_arms: list[ArmSpec] = []
+    g10_golden_checks: list[GoldenBoundarySpec] = []
+    if "g10-fidelity-memory" in stages:
+        g10_seed = derive_pair_seeds(nonce_seed, "g10", 1)[0]
+        pair_seeds["g10-fidelity-memory"] = [g10_seed]
+        base_pairs = [*_kv_launch_pairs(spec, baseline_format), ("SPECULATOR", "off")]
+        b_cmd, b_stop, b_env, b_fb = _make_launch_and_stop(
+            repo_root=repo_root,
+            config_path=str(config_path),
+            wip_slot=args.wip,
+            topology=topology,
+            set_pairs=base_pairs,
+            extra_env={"CUTEAFD_BENCH_NONCE_SEED": g10_seed},
+            ready_timeout_s=args.ready_timeout_s,
+            explicit_instance_or_hosts=explicit_override,
+        )
+        g10_arms.append(
+            ArmSpec(
+                stage="g10-fidelity-memory",
+                pair_index=0,
+                arm_id=f"g10-baseline-{baseline_format.replace(':', '_')}",
+                role="baseline",
+                label=f"{spec.kv_key}={baseline_format} (baseline fidelity + memory)",
+                kv_key=spec.kv_key,
+                kv_format=baseline_format,
+                is_bms=False,
+                speculator="off",
+                decode_rows=None,
+                host_cache_bytes=None,
+                nonce_seed=g10_seed,
+                config_path=str(config_path),
+                launch_command=b_cmd,
+                stop_command=b_stop,
+                launch_env=b_env,
+                expected_bms_owners=[],
+                fallback_cleanup_commands=b_fb,
+            )
+        )
+        for bms_fmt in bms_formats:
+            safe_fmt = bms_fmt.replace(":", "_")
+            cand_pairs = [
+                *_kv_launch_pairs(spec, bms_fmt),
+                ("SPECULATOR", "off"),
+                ("DECODE_ROWS", str(KV_BMS_SEAL_ROWS)),
+            ]
+            c_cmd, c_stop, c_env, c_fb = _make_launch_and_stop(
+                repo_root=repo_root,
+                config_path=str(config_path),
+                wip_slot=args.wip,
+                topology=topology,
+                set_pairs=cand_pairs,
+                extra_env={"CUTEAFD_BENCH_NONCE_SEED": g10_seed},
+                ready_timeout_s=args.ready_timeout_s,
+                explicit_instance_or_hosts=explicit_override,
+            )
+            g10_arms.append(
+                ArmSpec(
+                    stage="g10-fidelity-memory",
+                    pair_index=0,
+                    arm_id=f"g10-bms-{safe_fmt}",
+                    role="candidate",
+                    label=f"{spec.kv_key}={bms_fmt} (BMS fidelity + memory)",
+                    kv_key=spec.kv_key,
+                    kv_format=bms_fmt,
+                    is_bms=True,
+                    speculator="off",
+                    decode_rows=KV_BMS_SEAL_ROWS,
+                    host_cache_bytes=None,
+                    nonce_seed=g10_seed,
+                    config_path=str(config_path),
+                    launch_command=c_cmd,
+                    stop_command=c_stop,
+                    launch_env=c_env,
+                    expected_bms_owners=[KV_BMS_STAGING_OWNER],
+                    fallback_cleanup_commands=c_fb,
+                )
+            )
+            for plen in golden_prompt_lens:
+                if args.golden_command:
+                    rendered = shlex.split(
+                        args.golden_command.format(
+                            prompt_len=plen,
+                            bms_format=bms_fmt,
+                            kv_flag=spec.golden_kv_flag,
+                            family=spec.golden_family or spec.canonical_family,
+                            wip_slot=args.wip,
+                        )
+                    )
+                    g10_golden_checks.append(
+                        GoldenBoundarySpec(
+                            prompt_len=plen,
+                            bms_format=bms_fmt,
+                            command=rendered,
+                            mode="command",
+                        )
+                    )
+                else:
+                    g10_golden_checks.append(
+                        GoldenBoundarySpec(
+                            prompt_len=plen,
+                            bms_format=bms_fmt,
+                            command=None,
+                            mode="http-boundary",
+                        )
+                    )
+
+    g11_arms: list[ArmSpec] = []
+    if "g11-matched-ab" in stages:
+        seeds = derive_pair_seeds(nonce_seed, "g11", args.repeats)
+        pair_seeds["g11-matched-ab"] = seeds
+        for pair_idx, pseed in enumerate(seeds):
+            base_pairs = list(_kv_launch_pairs(spec, baseline_format))
+            if g11_speculator is not None:
+                base_pairs.append(("SPECULATOR", g11_speculator))
+            base_pairs.append(("DECODE_ROWS", str(KV_BMS_SEAL_ROWS)))
+            b_cmd, b_stop, b_env, b_fb = _make_launch_and_stop(
+                repo_root=repo_root,
+                config_path=str(config_path),
+                wip_slot=args.wip,
+                topology=topology,
+                set_pairs=base_pairs,
+                extra_env={"CUTEAFD_BENCH_NONCE_SEED": pseed},
+                ready_timeout_s=args.ready_timeout_s,
+                explicit_instance_or_hosts=explicit_override,
+            )
+            base_arm = ArmSpec(
+                stage="g11-matched-ab",
+                pair_index=pair_idx,
+                arm_id=f"g11-p{pair_idx}-baseline",
+                role="baseline",
+                label=f"{spec.kv_key}={baseline_format}",
+                kv_key=spec.kv_key,
+                kv_format=baseline_format,
+                is_bms=False,
+                speculator=g11_speculator,
+                decode_rows=KV_BMS_SEAL_ROWS,
+                host_cache_bytes=None,
+                nonce_seed=pseed,
+                config_path=str(config_path),
+                launch_command=b_cmd,
+                stop_command=b_stop,
+                launch_env=b_env,
+                expected_bms_owners=[],
+                fallback_cleanup_commands=b_fb,
+            )
+            cand_arms: list[ArmSpec] = []
+            for bms_fmt in bms_formats:
+                safe_fmt = bms_fmt.replace(":", "_")
+                cand_pairs = list(_kv_launch_pairs(spec, bms_fmt))
+                if g11_speculator is not None:
+                    cand_pairs.append(("SPECULATOR", g11_speculator))
+                cand_pairs.append(("DECODE_ROWS", str(KV_BMS_SEAL_ROWS)))
+                c_cmd, c_stop, c_env, c_fb = _make_launch_and_stop(
+                    repo_root=repo_root,
+                    config_path=str(config_path),
+                    wip_slot=args.wip,
+                    topology=topology,
+                    set_pairs=cand_pairs,
+                    extra_env={"CUTEAFD_BENCH_NONCE_SEED": pseed},
+                    ready_timeout_s=args.ready_timeout_s,
+                    explicit_instance_or_hosts=explicit_override,
+                )
+                cand_arms.append(
+                    ArmSpec(
+                        stage="g11-matched-ab",
+                        pair_index=pair_idx,
+                        arm_id=f"g11-p{pair_idx}-bms-{safe_fmt}",
+                        role="candidate",
+                        label=f"{spec.kv_key}={bms_fmt}",
+                        kv_key=spec.kv_key,
+                        kv_format=bms_fmt,
+                        is_bms=True,
+                        speculator=g11_speculator,
+                        decode_rows=KV_BMS_SEAL_ROWS,
+                        host_cache_bytes=None,
+                        nonce_seed=pseed,
+                        config_path=str(config_path),
+                        launch_command=c_cmd,
+                        stop_command=c_stop,
+                        launch_env=c_env,
+                        expected_bms_owners=[KV_BMS_STAGING_OWNER],
+                        fallback_cleanup_commands=c_fb,
+                    )
+                )
+            if interleave and pair_idx % 2 == 1:
+                g11_arms.extend(cand_arms)
+                g11_arms.append(base_arm)
+            else:
+                g11_arms.append(base_arm)
+                g11_arms.extend(cand_arms)
+
+    required_locks = compute_required_locks(topology, spec, args.locks)
+    self_argv = [
+        "python3",
+        "scripts/qualify/bms_kv_qual.py",
+        "--family",
+        spec.family,
+        "--config",
+        str(config_path),
+        "--wip",
+        args.wip,
+        "--bms-format",
+        ",".join(bms_formats),
+        "--baseline-format",
+        baseline_format,
+        "--host-role",
+        host_role_prov.host_role,
+        "--stages",
+        ",".join(stages),
+        "--nonce-seed",
+        nonce_seed,
+        "--repeats",
+        str(args.repeats),
+        "--output-dir",
+        str(args.output_dir),
+    ]
+    if args.exclusive:
+        self_argv.append("--exclusive")
+    if args.locks:
+        self_argv += ["--locks", args.locks]
+    if getattr(args, "live_fail_closed", False):
+        self_argv.append("--live-fail-closed")
+
+    lease_command = (
+        [
+            "peerswarm",
+            "resource",
+            "exec",
+            "--locks",
+            ",".join(required_locks),
+            "--max-run",
+            "3600",
+            "--",
+            *self_argv,
+        ]
+        if required_locks
+        else self_argv
+    )
+
+    git_sha, git_dirty = git_provenance(repo_root)
+    return BmsQualPlan(
+        schema_version=SCHEMA_VERSION,
+        session_id=session_id,
+        git_sha=git_sha,
+        git_dirty=git_dirty,
+        family=spec.family,
+        family_spec=spec,
+        baseline_format=baseline_format,
+        bms_formats=bms_formats,
+        wip_slot=args.wip,
+        stages=stages,
+        host_role_provenance=host_role_prov,
+        repeats=args.repeats,
+        interleave=interleave,
+        nonce_seed=nonce_seed,
+        pair_seeds=pair_seeds,
+        batch_widths=batch_widths,
+        golden_prompt_lens=golden_prompt_lens,
+        fidelity_tier=args.fidelity_tier,
+        topology=topology,
+        required_locks=required_locks,
+        lease_command=lease_command,
+        output_dir=str(args.output_dir),
+        memory_endpoint=args.memory_endpoint,
+        g8_arms=g8_arms,
+        g8_refusal_checks=g8_refusal_checks,
+        g9_arms=g9_arms,
+        g10_arms=g10_arms,
+        g10_golden_checks=g10_golden_checks,
+        g11_arms=g11_arms,
+        max_tokens=args.max_tokens,
+        g8_prompt_count=args.g8_prompts,
+        g9_prefix_chars=args.g9_prefix_chars,
+        g9_eviction_fillers=args.g9_eviction_fillers,
+        g9_pool_tokens=args.g9_pool_tokens,
+        g9_prefix_entries=args.g9_prefix_entries,
+        g9_use_chunk1_ref=use_chunk1_ref,
+        g11_prompt_count=args.g11_prompts,
+        cuteafd_bin=args.cuteafd_bin,
+        fidelity_baseline_json=args.fidelity_baseline_json,
+        fidelity_candidate_json=args.fidelity_candidate_json,
+        strict_like_for_like=bool(args.strict_like_for_like),
+        ready_timeout_s=args.ready_timeout_s,
+        request_timeout_s=args.request_timeout_s,
+        max_throttle_fraction=args.max_throttle_fraction,
+        strict_zero_power_cap=bool(args.strict_zero_power_cap),
+        max_host_load_ratio=args.max_host_load_ratio,
+        memory_leak_tolerance_bytes=args.memory_leak_tolerance_bytes,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Pure verification & analytics helpers
+# ---------------------------------------------------------------------------
+
+
+def build_greedy_prompts(pair_seed: str, stage: str, count: int) -> list[dict[str, str]]:
+    """Generates deterministic greedy prompts carrying explicit pair-seed nonces."""
+    prompts: list[dict[str, str]] = []
+    for idx in range(count):
+        base_id, template = GREEDY_PROMPT_TEMPLATES[idx % len(GREEDY_PROMPT_TEMPLATES)]
+        prompt_id = f"{base_id}_{idx}"
+        nonce = hashlib.sha256(f"{pair_seed}:{stage}:{idx}:{base_id}".encode("utf-8")).hexdigest()[:16]
+        text = f"[bms-qual:{nonce}] {template}"
+        prompts.append(
+            {
+                "id": prompt_id,
+                "nonce": nonce,
+                "prompt": text,
+                "prompt_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            }
+        )
+    return prompts
+
+
+def build_g9_workload(pair_seed: str, prefix_chars: int, eviction_fillers: int) -> dict[str, Any]:
+    """Builds a deterministic long target prefix + distinct eviction filler prompts for G9."""
+    target_nonce = hashlib.sha256(f"{pair_seed}:g9:target".encode("utf-8")).hexdigest()[:16]
+    blocks: list[str] = [f"[g9-bms-target:{target_nonce}] Design B BMS Prefix & Host-Offload Specification.\n"]
+    section = 1
+    while sum(len(b) for b in blocks) < prefix_chars:
+        for para in G9_DOC_PARAGRAPHS:
+            blocks.append(para.format(idx=section))
+        section += 1
+    system_text = "\n\n".join(blocks)[:prefix_chars]
+    user_text = (
+        "Based strictly on the BMS specification above, summarize the four core invariants "
+        "(Block-Mean Sealing, Open-Page Marks, Host Offload Round-Trip, Conservation Accounting) "
+        "in four numbered sentences."
+    )
+    target_messages = [
+        {"role": "system", "content": system_text},
+        {"role": "user", "content": user_text},
+    ]
+    target_hash = hashlib.sha256(json.dumps(target_messages, sort_keys=True).encode("utf-8")).hexdigest()
+
+    fillers: list[dict[str, Any]] = []
+    for idx in range(eviction_fillers):
+        fnonce = hashlib.sha256(f"{pair_seed}:g9:filler:{idx}".encode("utf-8")).hexdigest()[:16]
+        fblocks = [f"[g9-bms-filler-{idx}:{fnonce}] Cold eviction stream #{idx}.\n"]
+        fsec = 1000 * (idx + 1)
+        while sum(len(b) for b in fblocks) < prefix_chars:
+            fblocks.append(
+                f"Block {fsec} ({fnonce}): unshared token sequence {fsec} for BMS page pool "
+                f"eviction and host offload pressure round {idx}."
+            )
+            fsec += 1
+        fsystem = "\n\n".join(fblocks)[:prefix_chars]
+        fmessages = [
+            {"role": "system", "content": fsystem},
+            {"role": "user", "content": f"Acknowledge cold BMS filler #{idx} ({fnonce}) in one sentence."},
+        ]
+        fillers.append(
+            {
+                "id": f"filler_{idx}",
+                "nonce": fnonce,
+                "messages": fmessages,
+                "prompt_sha256": hashlib.sha256(
+                    json.dumps(fmessages, sort_keys=True).encode("utf-8")
+                ).hexdigest(),
+            }
+        )
+    return {
+        "target": {
+            "id": "target_prefix",
+            "nonce": target_nonce,
+            "messages": target_messages,
+            "prompt_sha256": target_hash,
+        },
+        "fillers": fillers,
+    }
+
+
+def build_boundary_prompt(seed: str, prompt_len: int) -> dict[str, Any]:
+    """Builds a deterministic prompt scaled to exercise a target R2 prefill boundary (64/65/128/8192)."""
+    nonce = hashlib.sha256(f"{seed}:boundary:{prompt_len}".encode("utf-8")).hexdigest()[:12]
+    # Approximate ~1 word/token padding deterministic text tailored to target boundary length.
+    header = f"[bms-boundary-{prompt_len}:{nonce}]"
+    words_needed = max(8, prompt_len - 4)
+    tokens = [f"tok{i % 251}" for i in range(words_needed)]
+    prompt_text = f"{header} " + " ".join(tokens) + " -> summarize next step in one line."
+    return {
+        "id": f"boundary_{prompt_len}",
+        "prompt_len": prompt_len,
+        "nonce": nonce,
+        "prompt": prompt_text,
+        "prompt_sha256": hashlib.sha256(prompt_text.encode("utf-8")).hexdigest(),
+    }
+
+
+def first_diff_index(a: str, b: str) -> int:
+    limit = min(len(a), len(b))
+    for i in range(limit):
+        if a[i] != b[i]:
+            return i
+    return limit
+
+
+def compare_greedy_outputs(
+    baseline_records: Sequence[Mapping[str, Any]],
+    candidate_records: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Compares matched greedy prompt outputs for exact prompt hash and bit-exact generated text/tokens."""
+    base_by_id = {str(r["id"]): r for r in baseline_records}
+    cand_by_id = {str(r["id"]): r for r in candidate_records}
+    all_ids = sorted(set(base_by_id) | set(cand_by_id))
+    prompt_mismatches: list[dict[str, Any]] = []
+    output_mismatches: list[dict[str, Any]] = []
+
+    if not all_ids:
+        return {
+            "prompts_checked": 0,
+            "prompts_matched": False,
+            "text_exact": False,
+            "like_for_like": False,
+            "confounded": True,
+            "confound_reason": "no_prompts_recorded",
+            "prompt_mismatches": [],
+            "output_mismatches": [],
+        }
+
+    for pid in all_ids:
+        if pid not in base_by_id or pid not in cand_by_id:
+            prompt_mismatches.append(
+                {
+                    "id": pid,
+                    "reason": "missing_in_arm",
+                    "in_baseline": pid in base_by_id,
+                    "in_candidate": pid in cand_by_id,
+                }
+            )
+            continue
+        b = base_by_id[pid]
+        c = cand_by_id[pid]
+        if b.get("prompt_sha256") != c.get("prompt_sha256"):
+            prompt_mismatches.append(
+                {
+                    "id": pid,
+                    "reason": "prompt_sha256_mismatch",
+                    "baseline_sha256": b.get("prompt_sha256"),
+                    "candidate_sha256": c.get("prompt_sha256"),
+                }
+            )
+            continue
+
+        for field_name in ("content", "reasoning_content"):
+            bv = str(b.get(field_name) or "")
+            cv = str(c.get(field_name) or "")
+            if bv != cv:
+                at = first_diff_index(bv, cv)
+                output_mismatches.append(
+                    {
+                        "id": pid,
+                        "field": field_name,
+                        "first_diff_char": at,
+                        "baseline_len": len(bv),
+                        "candidate_len": len(cv),
+                        "baseline_sha256": hashlib.sha256(bv.encode("utf-8")).hexdigest(),
+                        "candidate_sha256": hashlib.sha256(cv.encode("utf-8")).hexdigest(),
+                        "baseline_excerpt": bv[max(0, at - 24) : at + 48],
+                        "candidate_excerpt": cv[max(0, at - 24) : at + 48],
+                    }
+                )
+
+        if b.get("finish_reason") != c.get("finish_reason"):
+            output_mismatches.append(
+                {
+                    "id": pid,
+                    "field": "finish_reason",
+                    "baseline": b.get("finish_reason"),
+                    "candidate": c.get("finish_reason"),
+                }
+            )
+
+        btoks = b.get("completion_tokens")
+        ctoks = c.get("completion_tokens")
+        if btoks != ctoks:
+            output_mismatches.append(
+                {
+                    "id": pid,
+                    "field": "completion_tokens",
+                    "baseline": btoks,
+                    "candidate": ctoks,
+                }
+            )
+
+        if "token_ids" in b or "token_ids" in c:
+            if b.get("token_ids") != c.get("token_ids"):
+                output_mismatches.append(
+                    {
+                        "id": pid,
+                        "field": "token_ids",
+                        "baseline_len": len(b.get("token_ids") or []),
+                        "candidate_len": len(c.get("token_ids") or []),
+                    }
+                )
+
+    prompts_matched = len(prompt_mismatches) == 0
+    text_exact = prompts_matched and len(output_mismatches) == 0
+    confound_reason = None
+    if not prompts_matched:
+        confound_reason = "prompt_hash_mismatch"
+    elif not text_exact:
+        confound_reason = "generated_text_mismatch_not_like_for_like"
+
+    return {
+        "prompts_checked": len(all_ids),
+        "prompts_matched": prompts_matched,
+        "text_exact": text_exact,
+        "like_for_like": text_exact,
+        "confounded": not text_exact,
+        "confound_reason": confound_reason,
+        "prompt_mismatches": prompt_mismatches,
+        "output_mismatches": output_mismatches,
+    }
+
+
+def _is_nonneg_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _is_finite_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _parse_single_verdict_obj(obj: Any, *, label: str) -> dict[str, Any]:
+    """Strictly validates one `fidelity.rs::Verdict` JSON object (generated rows ONLY)."""
+    if not isinstance(obj, Mapping):
+        raise ValueError(
+            f"{label}: missing generated-row fidelity.rs verdict() object "
+            "(refusing all-rows or context-row substitution)"
+        )
+    if "pass" not in obj or not isinstance(obj["pass"], bool):
+        raise ValueError(f"{label}: verdict missing strict boolean 'pass' field")
+
+    policy = obj.get("scoring_policy")
+    if policy is not None and (not isinstance(policy, str) or policy not in VALID_SCORING_POLICIES):
+        raise ValueError(f"{label}: unrecognized scoring_policy {policy!r}")
+
+    generated = obj.get("generated")
+    if not isinstance(generated, Mapping):
+        raise ValueError(
+            f"{label}: verdict missing 'generated' Fidelity block "
+            "(refusing all-rows score or context-row substitution)"
+        )
+
+    positions = generated.get("positions")
+    if not isinstance(positions, int) or isinstance(positions, bool) or positions <= 0:
+        raise ValueError(f"{label}: generated-row verdict must have positions > 0, got {positions!r}")
+
+    top1 = generated.get("top1")
+    kl = generated.get("kl")
+    if not _is_finite_number(top1) or not _is_finite_number(kl):
+        raise ValueError(f"{label}: generated-row verdict requires finite top1 and kl (got top1={top1!r}, kl={kl!r})")
+
+    top1_min = obj.get("top1_min")
+    kl_max = obj.get("kl_max")
+    if not _is_finite_number(top1_min) or not _is_finite_number(kl_max):
+        raise ValueError(f"{label}: verdict missing finite tier bars top1_min/kl_max")
+
+    reasons = obj.get("reasons")
+    if not isinstance(reasons, list) or not all(isinstance(r, str) for r in reasons):
+        raise ValueError(f"{label}: verdict missing list[str] 'reasons'")
+
+    # Enforce consistency: a pass=True verdict with non-empty failure reasons is malformed.
+    if obj["pass"] and reasons:
+        raise ValueError(f"{label}: malformed verdict reports pass=True with non-empty reasons={reasons}")
+
+    nll = generated.get("nll")
+    ref_nll = generated.get("ref_nll")
+    top3 = generated.get("top3_contained")
+    conf_top1 = generated.get("confident_top1")
+
+    return {
+        "pass": obj["pass"],
+        "scoring_policy": policy or "calibrated-generated",
+        "active_tier": obj.get("active_tier"),
+        "label": obj.get("label"),
+        "top1_min": float(top1_min),
+        "kl_max": float(kl_max),
+        "reasons": list(reasons),
+        "generated": {
+            "positions": int(positions),
+            "top1": float(top1),
+            "kl": float(kl),
+            "nll": float(nll) if _is_finite_number(nll) else None,
+            "ref_nll": float(ref_nll) if _is_finite_number(ref_nll) else None,
+            "top3_contained": float(top3) if _is_finite_number(top3) else None,
+            "confident_top1": float(conf_top1) if _is_finite_number(conf_top1) else None,
+        },
+        # Context rows are explicitly NOT gated (AGENTS.md).
+        "context_gated": False,
+        "all_rows_gated": False,
+    }
+
+
+def parse_generated_row_verdict(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Parses `fidelity.rs` `verdict()` output strictly from generated rows ONLY.
+
+    Refuses raw all-rows `score` envelopes (without `verdict`) and refuses context-only payloads.
+    When both `verdict` (decode) and `prefill_verdict` (prefill) are present, BOTH must pass.
+    """
+    if not isinstance(payload, Mapping):
+        raise ValueError("fidelity payload must be a JSON object")
+
+    # Case 1: envelope containing `verdict` (e.g. `cuteafd fidelity run --tier standard`,
+    # `panels/fidelity.rs::record`, `baseline.rs::fidelity`, `minimax_golden_report`).
+    if "verdict" in payload and payload["verdict"] is not None:
+        decode_v = _parse_single_verdict_obj(payload["verdict"], label="decode_verdict")
+        prefill_v: dict[str, Any] | None = None
+        if "prefill_verdict" in payload and payload["prefill_verdict"] is not None:
+            prefill_v = _parse_single_verdict_obj(payload["prefill_verdict"], label="prefill_verdict")
+        passed = decode_v["pass"] and (prefill_v["pass"] if prefill_v is not None else True)
+        return {
+            "pass": passed,
+            "gated_rows": "generated_only",
+            "decode_verdict": decode_v,
+            "prefill_verdict": prefill_v,
+        }
+
+    # Case 2: direct `fidelity.rs::Verdict` object (must have `generated`, `top1_min`, `kl_max`, `pass`, `reasons`).
+    if "generated" in payload and "pass" in payload and "top1_min" in payload and "kl_max" in payload:
+        decode_v = _parse_single_verdict_obj(payload, label="verdict")
+        return {
+            "pass": decode_v["pass"],
+            "gated_rows": "generated_only",
+            "decode_verdict": decode_v,
+            "prefill_verdict": None,
+        }
+
+    # Fail closed on all-rows `score` / context-only payloads so they NEVER masquerade as `verdict()`.
+    if "score" in payload or "context" in payload:
+        raise ValueError(
+            "fidelity payload lacks generated-row fidelity.rs verdict(); refusing all-rows `score` "
+            "or `context`-row substitution (AGENTS.md)"
+        )
+    raise ValueError("fidelity payload missing generated-row fidelity.rs verdict()")
+
+
+def compare_generated_fidelity(
+    baseline_verdict: Mapping[str, Any],
+    candidate_verdict: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Compares candidate BMS generated-row fidelity verdict against family baseline generated-row verdict."""
+    b_gen = baseline_verdict["decode_verdict"]["generated"]
+    c_gen = candidate_verdict["decode_verdict"]["generated"]
+    out: dict[str, Any] = {
+        "gated_rows": "generated_only",
+        "baseline_pass": bool(baseline_verdict["pass"]),
+        "candidate_pass": bool(candidate_verdict["pass"]),
+        "decode_top1_delta": round(c_gen["top1"] - b_gen["top1"], 6),
+        "decode_kl_delta": round(c_gen["kl"] - b_gen["kl"], 6),
+        "decode_nll_delta": (
+            round(c_gen["nll"] - b_gen["nll"], 6)
+            if c_gen.get("nll") is not None and b_gen.get("nll") is not None
+            else None
+        ),
+        "baseline_decode_generated": dict(b_gen),
+        "candidate_decode_generated": dict(c_gen),
+    }
+    b_pf = baseline_verdict.get("prefill_verdict")
+    c_pf = candidate_verdict.get("prefill_verdict")
+    if isinstance(b_pf, Mapping) and isinstance(c_pf, Mapping):
+        bg = b_pf["generated"]
+        cg = c_pf["generated"]
+        out["prefill_top1_delta"] = round(cg["top1"] - bg["top1"], 6)
+        out["prefill_kl_delta"] = round(cg["kl"] - bg["kl"], 6)
+    return out
+
+
+def _extract_memory_stages(payload: Mapping[str, Any]) -> tuple[list[tuple[str, list[dict[str, Any]]]], str]:
+    """Normalizes `/v1/memory`, `/v1/stats` (`memory_reconciliation`), and `/console/memory` payloads."""
+    if not isinstance(payload, Mapping):
+        return [], "invalid_payload"
+
+    stats_obj = payload.get("stats")
+    if isinstance(stats_obj, Mapping) and isinstance(stats_obj.get("memory_reconciliation"), Mapping):
+        payload = stats_obj
+
+    mr = payload.get("memory_reconciliation")
+    if isinstance(mr, Mapping):
+        stages: list[tuple[str, list[dict[str, Any]]]] = []
+        for stage_key in ("ready", "first_request"):
+            stage = mr.get(stage_key)
+            if isinstance(stage, Mapping) and isinstance(stage.get("devices"), list) and stage["devices"]:
+                stages.append((stage_key, [d for d in stage["devices"] if isinstance(d, Mapping)]))
+        if stages:
+            return stages, "memory_reconciliation"
+        return [], "memory_reconciliation.empty"
+
+    devices: list[dict[str, Any]] = []
+    raw_devices = payload.get("devices")
+    if isinstance(raw_devices, list):
+        devices.extend(d for d in raw_devices if isinstance(d, Mapping))
+    raw_sparks = payload.get("spark_ranks")
+    if isinstance(raw_sparks, list):
+        for s in raw_sparks:
+            if isinstance(s, Mapping):
+                row = dict(s)
+                row.setdefault("kind", "spark")
+                if "device" not in row and "rank" in row:
+                    row["device"] = f"spark{row['rank']}"
+                devices.append(row)
+    if devices:
+        return [("direct", devices)], "direct.devices"
+
+    return [], "missing_devices"
+
+
+def _extract_memory_devices(payload: Mapping[str, Any]) -> tuple[list[dict[str, Any]], str]:
+    stages, source = _extract_memory_stages(payload)
+    if not stages:
+        return [], source
+    return stages[-1][1], f"{source}.{stages[-1][0]}"
+
+
+def _collect_device_allocations(device_row: Mapping[str, Any]) -> list[tuple[str, int]]:
+    """Extracts all named allocation `(owner/scope, bytes)` entries for one device row."""
+    entries: list[tuple[str, int]] = []
+
+    prov = device_row.get("provenance")
+    if isinstance(prov, Mapping):
+        ledger = prov.get("owner_ledger")
+        if isinstance(ledger, Mapping):
+            for section_key in ("runtime", "kv", "workspace", "reserve"):
+                sec = ledger.get(section_key)
+                if isinstance(sec, Mapping):
+                    detail = sec.get("detail")
+                    if isinstance(detail, Mapping) and isinstance(detail.get("allocations"), list):
+                        for alloc in detail["allocations"]:
+                            if isinstance(alloc, Mapping):
+                                scope = alloc.get("scope") or alloc.get("owner") or alloc.get("name")
+                                nbytes = alloc.get("bytes")
+                                if isinstance(scope, str) and _is_nonneg_int(nbytes):
+                                    entries.append((scope, int(nbytes)))
+            if isinstance(ledger.get("allocations"), list):
+                for alloc in ledger["allocations"]:
+                    if isinstance(alloc, Mapping):
+                        scope = alloc.get("scope") or alloc.get("owner") or alloc.get("name")
+                        nbytes = alloc.get("bytes")
+                        if isinstance(scope, str) and _is_nonneg_int(nbytes):
+                            entries.append((scope, int(nbytes)))
+
+    direct_allocs = device_row.get("allocations")
+    if isinstance(direct_allocs, list):
+        for alloc in direct_allocs:
+            if isinstance(alloc, Mapping):
+                scope = alloc.get("scope") or alloc.get("owner") or alloc.get("name")
+                nbytes = alloc.get("bytes")
+                if isinstance(scope, str) and _is_nonneg_int(nbytes):
+                    entries.append((scope, int(nbytes)))
+
+    owners_obj = device_row.get("owners")
+    if isinstance(owners_obj, Mapping):
+        components = owners_obj.get("components")
+        if isinstance(components, list):
+            for comp in components:
+                if isinstance(comp, Mapping):
+                    scope = comp.get("name") or comp.get("owner") or comp.get("scope")
+                    nbytes = comp.get("bytes")
+                    if isinstance(scope, str) and _is_nonneg_int(nbytes):
+                        entries.append((scope, int(nbytes)))
+
+    return entries
+
+
+def _is_bms_owner_name(name: str) -> bool:
+    low = name.strip().lower()
+    return low.startswith("kv bms") or "/bms-" in low or low in KNOWN_BMS_OWNERS
+
+
+def audit_bms_memory_ledger(
+    payload: Mapping[str, Any],
+    *,
+    require_bms_owners: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Validates `other_bytes == 0` across every device & stage and single-counted BMS owners."""
+    stages, source = _extract_memory_stages(payload)
+    violations: list[str] = []
+    device_other_bytes: dict[str, int | None] = {}
+    device_kv_bytes: dict[str, int] = {}
+    bms_owners_by_device: dict[str, dict[str, list[int]]] = {}
+
+    if not stages:
+        violations.append(f"memory ledger has no device rows (source={source})")
+        return {
+            "ok": False,
+            "source": source,
+            "devices_checked": 0,
+            "other_bytes_total": None,
+            "kv_bytes_total": 0,
+            "bms_staging_bytes_total": 0,
+            "device_other_bytes": {},
+            "device_kv_bytes": {},
+            "bms_owners": {},
+            "pinned_tracked_bytes": None,
+            "violations": violations,
+        }
+
+    total_other = 0
+    devices_checked = 0
+    multi_stage = len(stages) > 1
+    for stage_name, devices in stages:
+        for idx, row in enumerate(devices):
+            devices_checked += 1
+            dev_name = str(row.get("device") or f"device_{idx}")
+            dev_key = f"{stage_name}:{dev_name}" if multi_stage else dev_name
+            owners_obj = row.get("owners")
+            other_val: Any = None
+            kv_val: Any = None
+            if isinstance(owners_obj, Mapping):
+                if "other_bytes" in owners_obj:
+                    other_val = owners_obj["other_bytes"]
+                if "kv_bytes" in owners_obj:
+                    kv_val = owners_obj["kv_bytes"]
+            if other_val is None and "other_bytes" in row:
+                other_val = row["other_bytes"]
+            if kv_val is None and "kv_bytes" in row:
+                kv_val = row["kv_bytes"]
+
+            if not _is_nonneg_int(other_val):
+                device_other_bytes[dev_key] = None
+                violations.append(f"{dev_key}: missing or invalid other_bytes ({other_val!r})")
+            else:
+                device_other_bytes[dev_key] = int(other_val)
+                total_other += int(other_val)
+                if int(other_val) != 0:
+                    violations.append(f"{dev_key}: forbidden nonzero other_bytes={int(other_val)}")
+
+            if _is_nonneg_int(kv_val):
+                device_kv_bytes[dev_name] = int(kv_val)
+
+            raw_entries = _collect_device_allocations(row)
+            bms_map: dict[str, list[int]] = {}
+            for scope, nbytes in raw_entries:
+                if _is_bms_owner_name(scope):
+                    bms_map.setdefault(scope, []).append(nbytes)
+            if bms_map:
+                bms_owners_by_device[dev_name] = bms_map
+                for owner_name, hits in sorted(bms_map.items()):
+                    if len(hits) > 1:
+                        violations.append(
+                            f"{dev_key}: duplicate BMS owner `{owner_name}` counted {len(hits)} times ({hits})"
+                        )
+                    elif hits[0] <= 0:
+                        violations.append(f"{dev_key}: BMS owner `{owner_name}` has non-positive bytes ({hits[0]})")
+
+    pinned_tracked: int | None = None
+    top_pinned = payload.get("pinned")
+    if isinstance(top_pinned, Mapping) and _is_nonneg_int(top_pinned.get("tracked")):
+        pinned_tracked = int(top_pinned["tracked"])
+
+    if require_bms_owners:
+        for req in require_bms_owners:
+            matching_devs = [dev for dev, owners in bms_owners_by_device.items() if req in owners]
+            if not matching_devs:
+                violations.append(f"missing required BMS memory owner `{req}` across all devices")
+
+    bms_staging_total = sum(
+        sum(vals)
+        for owners in bms_owners_by_device.values()
+        for vals in owners.values()
+    )
+
+    return {
+        "ok": len(violations) == 0,
+        "source": source,
+        "devices_checked": devices_checked,
+        "other_bytes_total": total_other if all(v is not None for v in device_other_bytes.values()) else None,
+        "kv_bytes_total": sum(device_kv_bytes.values()),
+        "bms_staging_bytes_total": bms_staging_total,
+        "device_other_bytes": device_other_bytes,
+        "device_kv_bytes": device_kv_bytes,
+        "bms_owners": bms_owners_by_device,
+        "pinned_tracked_bytes": pinned_tracked,
+        "violations": violations,
+    }
+
+
+def check_bms_memory_leak(
+    before_audit: Mapping[str, Any],
+    after_audit: Mapping[str, Any],
+    *,
+    tolerance_bytes: int = 0,
+) -> dict[str, Any]:
+    """Verifies zero `other_bytes`, stable BMS owners, and bounded pinned RAM across requests."""
+    violations: list[str] = []
+    if not before_audit.get("ok"):
+        violations.extend(f"before: {v}" for v in before_audit.get("violations", []))
+    if not after_audit.get("ok"):
+        violations.extend(f"after: {v}" for v in after_audit.get("violations", []))
+
+    b_owners = before_audit.get("bms_owners") or {}
+    a_owners = after_audit.get("bms_owners") or {}
+    if b_owners != a_owners:
+        violations.append(f"BMS memory owners drifted across requests: before={b_owners} after={a_owners}")
+
+    b_pinned = before_audit.get("pinned_tracked_bytes")
+    a_pinned = after_audit.get("pinned_tracked_bytes")
+    pinned_delta: int | None = None
+    if isinstance(b_pinned, int) and isinstance(a_pinned, int):
+        pinned_delta = a_pinned - b_pinned
+        if pinned_delta > tolerance_bytes:
+            violations.append(
+                f"pinned host tracked bytes grew by {pinned_delta} B (tolerance={tolerance_bytes} B)"
+            )
+
+    return {
+        "ok": len(violations) == 0,
+        "pinned_delta_bytes": pinned_delta,
+        "violations": violations,
+    }
+
+
+def extract_kv_pool_capacity(stats: Mapping[str, Any] | None) -> dict[str, int | None]:
+    """Extracts KV pool token/page capacity from `/v1/stats` for G11 VRAM headroom deltas."""
+    if not isinstance(stats, Mapping):
+        return {"pool_tokens": None, "pages": None, "page_rows": None}
+    pc = stats.get("prefix_cache") if isinstance(stats.get("prefix_cache"), Mapping) else {}
+    kv = stats.get("kv_pool") if isinstance(stats.get("kv_pool"), Mapping) else {}
+    kv_cache = stats.get("kv_cache") if isinstance(stats.get("kv_cache"), Mapping) else {}
+
+    pages = pc.get("pages") if _is_nonneg_int(pc.get("pages")) else kv.get("pages")
+    page_rows = pc.get("page_rows") or kv.get("page_rows") or KV_BMS_SEAL_ROWS
+    pool_tokens = (
+        kv.get("pool_tokens")
+        or kv.get("capacity_tokens")
+        or kv_cache.get("pool_tokens")
+        or kv_cache.get("capacity_tokens")
+        or pc.get("pool_tokens")
+        or stats.get("pool_tokens")
+    )
+    if not _is_nonneg_int(pool_tokens) and _is_nonneg_int(pages) and _is_nonneg_int(page_rows):
+        pool_tokens = int(pages) * int(page_rows)
+    return {
+        "pool_tokens": int(pool_tokens) if _is_nonneg_int(pool_tokens) else None,
+        "pages": int(pages) if _is_nonneg_int(pages) else None,
+        "page_rows": int(page_rows) if _is_nonneg_int(page_rows) else None,
+    }
+
+
+def sample_host_load() -> dict[str, Any]:
+    """Captures host load averages and CPU count for matched A/B confounding reporting."""
+    cpus = os.cpu_count() or 1
+    try:
+        l1, l5, l15 = os.getloadavg()
+        return {
+            "loadavg_1m": round(l1, 3),
+            "loadavg_5m": round(l5, 3),
+            "loadavg_15m": round(l15, 3),
+            "cpu_count": cpus,
+            "load_per_cpu_1m": round(l1 / cpus, 4),
+        }
+    except OSError:
+        return {
+            "loadavg_1m": None,
+            "loadavg_5m": None,
+            "loadavg_15m": None,
+            "cpu_count": cpus,
+            "load_per_cpu_1m": None,
+        }
+
+
+def evaluate_thermal_window(
+    thermal_payload: Mapping[str, Any] | None,
+    *,
+    max_throttle_fraction: float = 0.10,
+    strict_zero_power_cap: bool = False,
+    host_load: Mapping[str, Any] | None = None,
+    max_host_load_ratio: float = 0.0,
+    fetch_error: str | None = None,
+) -> dict[str, Any]:
+    """Evaluates `/v1/thermal?from=...&to=...` for thermal slowdown, power cap, coverage, and confounding."""
+    reasons: list[str] = []
+    gpu_summaries: list[dict[str, Any]] = []
+
+    if not isinstance(thermal_payload, Mapping):
+        missing_reasons = ["thermal_payload_missing"]
+        if fetch_error:
+            missing_reasons.append(f"thermal_fetch_error({fetch_error})")
+        out: dict[str, Any] = {
+            "available": False,
+            "confounded": True,
+            "reasons": missing_reasons,
+            "seconds": None,
+            "gpus": [],
+            "host_load": dict(host_load) if host_load else None,
+        }
+        if fetch_error:
+            out["fetch_error"] = fetch_error
+        return out
+
+    available = thermal_payload.get("available")
+    if available is False:
+        reasons.append("thermal_sampler_unavailable")
+
+    window = thermal_payload.get("window")
+    if not isinstance(window, Mapping):
+        if "gpus" in thermal_payload and ("seconds" in thermal_payload or "from_s" in thermal_payload):
+            window = thermal_payload
+        else:
+            reasons.append("thermal_window_missing")
+            return {
+                "available": bool(available),
+                "confounded": True,
+                "reasons": reasons,
+                "seconds": None,
+                "gpus": [],
+                "host_load": dict(host_load) if host_load else None,
+            }
+
+    seconds = window.get("seconds")
+    window_s = float(seconds) if _is_finite_number(seconds) else 0.0
+    gpus = window.get("gpus")
+    if not isinstance(gpus, list) or not gpus:
+        reasons.append("thermal_window_has_no_gpus")
+
+    for gpu in (gpus if isinstance(gpus, list) else []):
+        if not isinstance(gpu, Mapping):
+            continue
+        idx = gpu.get("index")
+        uuid = gpu.get("uuid")
+        interval = gpu.get("interval") if isinstance(gpu.get("interval"), Mapping) else {}
+        throttle_s = interval.get("throttle_s") if isinstance(interval.get("throttle_s"), Mapping) else gpu.get("throttle_s")
+        covered_s = interval.get("covered_s", gpu.get("covered_s"))
+        reason_covered_s = interval.get("reason_covered_s", covered_s)
+
+        sw_power_cap = 0.0
+        sw_thermal = 0.0
+        hw_thermal = 0.0
+        hw_power_brake = 0.0
+        any_throttle = 0.0
+        throttle_unknown = False
+
+        if not isinstance(throttle_s, Mapping):
+            throttle_unknown = True
+            reasons.append(f"gpu{idx}:throttle_reasons_unknown")
+        else:
+            sw_power_cap = float(throttle_s.get("sw_power_cap") or 0.0)
+            sw_thermal = float(throttle_s.get("sw_thermal") or 0.0)
+            hw_thermal = float(throttle_s.get("hw_thermal") or 0.0)
+            hw_power_brake = float(throttle_s.get("hw_power_brake") or 0.0)
+            any_throttle = float(
+                throttle_s.get("any")
+                if throttle_s.get("any") is not None
+                else max(sw_power_cap, sw_thermal, hw_thermal, hw_power_brake)
+            )
+
+        if isinstance(covered_s, (int, float)) and isinstance(reason_covered_s, (int, float)):
+            if covered_s > 0 and reason_covered_s + 1e-6 < covered_s:
+                throttle_unknown = True
+                reasons.append(f"gpu{idx}:incomplete_reason_coverage({reason_covered_s:.3f}s/{covered_s:.3f}s)")
+
+        thermal_slowdown_s = sw_thermal + hw_thermal
+        power_cap_s = sw_power_cap + hw_power_brake
+        denom = float(covered_s) if isinstance(covered_s, (int, float)) and covered_s > 0 else window_s
+        throttle_frac = (any_throttle / denom) if denom > 0 else 0.0
+
+        if thermal_slowdown_s > 0.0:
+            reasons.append(f"gpu{idx}:thermal_slowdown({thermal_slowdown_s:.3f}s)")
+        if hw_power_brake > 0.0:
+            reasons.append(f"gpu{idx}:hw_power_brake({hw_power_brake:.3f}s)")
+        if strict_zero_power_cap and sw_power_cap > 0.0:
+            reasons.append(f"gpu{idx}:sw_power_cap({sw_power_cap:.3f}s)")
+        elif not throttle_unknown and throttle_frac >= max_throttle_fraction and any_throttle > 0.0:
+            reasons.append(f"gpu{idx}:throttle_fraction({throttle_frac:.3f}>={max_throttle_fraction:.3f})")
+
+        busy = gpu.get("busy") if isinstance(gpu.get("busy"), Mapping) else {}
+        sm_clock = gpu.get("sm_clock_mhz") if isinstance(gpu.get("sm_clock_mhz"), Mapping) else {}
+        temp = gpu.get("temperature_c") if isinstance(gpu.get("temperature_c"), Mapping) else {}
+        margin = gpu.get("tlimit_margin_c") if isinstance(gpu.get("tlimit_margin_c"), Mapping) else {}
+        power = gpu.get("power_w") if isinstance(gpu.get("power_w"), Mapping) else {}
+        plim = gpu.get("power_limit_w") if isinstance(gpu.get("power_limit_w"), Mapping) else {}
+
+        gpu_summaries.append(
+            {
+                "index": idx,
+                "uuid": uuid,
+                "pci_bus_id": gpu.get("pci_bus_id"),
+                "samples": gpu.get("samples"),
+                "covered_s": covered_s,
+                "reason_covered_s": reason_covered_s,
+                "sw_power_cap_s": round(sw_power_cap, 3),
+                "thermal_slowdown_s": round(thermal_slowdown_s, 3),
+                "hw_power_brake_s": round(hw_power_brake, 3),
+                "power_cap_s": round(power_cap_s, 3),
+                "throttle_any_s": round(any_throttle, 3),
+                "throttle_fraction": round(throttle_frac, 4),
+                "busy_sm_clock_mean_mhz": busy.get("sm_clock_mean_mhz") or sm_clock.get("mean"),
+                "busy_sm_clock_min_mhz": busy.get("sm_clock_min_mhz") or sm_clock.get("min"),
+                "max_temperature_c": temp.get("max"),
+                "min_tlimit_headroom_c": margin.get("min"),
+                "power_mean_w": power.get("mean"),
+                "power_limit_mean_w": plim.get("mean") or interval.get("power_limit_mean_w"),
+            }
+        )
+
+    if host_load and max_host_load_ratio > 0.0:
+        ratio = host_load.get("load_per_cpu_1m")
+        if isinstance(ratio, (int, float)) and ratio > max_host_load_ratio:
+            reasons.append(f"host_load_per_cpu({ratio:.2f}>{max_host_load_ratio:.2f})")
+
+    return {
+        "available": available is not False,
+        "confounded": len(reasons) > 0,
+        "reasons": reasons,
+        "seconds": round(window_s, 3),
+        "governor_name": window.get("governor_name"),
+        "gpus": gpu_summaries,
+        "host_load": dict(host_load) if host_load else None,
+    }
+
+
+def compute_hostcache_metrics(
+    before_stats: Mapping[str, Any],
+    after_stats: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Computes HostCache spill/restore deltas, zero-error checks, and idle page/mark conservation."""
+    b_hc = before_stats.get("host_cache") if isinstance(before_stats.get("host_cache"), Mapping) else {}
+    a_hc = after_stats.get("host_cache") if isinstance(after_stats.get("host_cache"), Mapping) else {}
+    a_pc = after_stats.get("prefix_cache") if isinstance(after_stats.get("prefix_cache"), Mapping) else {}
+
+    def delta(key: str) -> int:
+        bv = int(b_hc.get(key) or 0)
+        av = int(a_hc.get(key) or 0)
+        return av - bv
+
+    stores_completed = delta("stores_completed")
+    store_bytes = delta("store_bytes")
+    store_latency_ns = delta("store_latency_sum_ns")
+    stores_failed = delta("stores_failed")
+    store_drain_timeouts = delta("store_drain_timeouts")
+    device_evictions = delta("device_evictions")
+
+    host_hits = delta("host_hits")
+    restores = delta("restores")
+    restore_bytes = delta("restore_bytes")
+    restore_latency_ns = delta("restore_latency_sum_ns")
+    restore_failures = delta("restore_failures")
+    restore_timeouts = delta("restore_timeouts")
+
+    spill_mean_ms = (store_latency_ns / stores_completed / 1e6) if stores_completed > 0 else None
+    spill_gbps = (store_bytes / store_latency_ns) if store_latency_ns > 0 else None
+    restore_mean_ms = (restore_latency_ns / restores / 1e6) if restores > 0 else None
+    restore_gbps = (restore_bytes / restore_latency_ns) if restore_latency_ns > 0 else None
+
+    violations: list[str] = []
+    if not a_hc:
+        violations.append("missing host_cache telemetry in /v1/stats")
+    if stores_completed <= 0 or store_bytes <= 0:
+        violations.append(
+            f"expected nonzero host-tier spill (stores_completed={stores_completed}, store_bytes={store_bytes})"
+        )
+    if restores <= 0 or restore_bytes <= 0 or host_hits <= 0:
+        violations.append(
+            f"expected nonzero host-tier restore (restores={restores}, restore_bytes={restore_bytes}, host_hits={host_hits})"
+        )
+    if stores_failed != 0:
+        violations.append(f"nonzero host stores_failed={stores_failed}")
+    if store_drain_timeouts != 0:
+        violations.append(f"nonzero host store_drain_timeouts={store_drain_timeouts}")
+    if restore_failures != 0:
+        violations.append(f"nonzero host restore_failures={restore_failures}")
+    if restore_timeouts != 0:
+        violations.append(f"nonzero host restore_timeouts={restore_timeouts}")
+
+    pages_conserved: bool | None = None
+    if all(k in a_pc for k in ("pages", "pages_free", "pages_retained")):
+        pages_conserved = (int(a_pc["pages"]) - int(a_pc["pages_free"])) == int(a_pc["pages_retained"])
+        if not pages_conserved:
+            violations.append(
+                f"idle prefix_cache pages leaked: pages={a_pc['pages']} "
+                f"pages_free={a_pc['pages_free']} pages_retained={a_pc['pages_retained']}"
+            )
+    else:
+        violations.append("missing idle prefix_cache page conservation counters (pages/pages_free/pages_retained)")
+
+    marks_conserved: bool | None = None
+    if "entries_prompt" in a_pc or "entries_turn" in a_pc:
+        entries = int(a_pc.get("entries_prompt") or 0) + int(a_pc.get("entries_turn") or 0)
+        mark_family = bool(a_pc.get("mark_family", bool(a_pc.get("mark_slots", 0))))
+        marks = int(a_pc.get("marks_in_use") or 0) + int(a_pc.get("marks_on_host") or 0)
+        marks_conserved = (marks == (entries if mark_family else 0)) and (
+            mark_family or not int(a_pc.get("marks_in_use") or 0)
+        )
+        if not marks_conserved:
+            violations.append(
+                f"idle prefix_cache marks leaked: mark_family={mark_family} entries={entries} marks={marks}"
+            )
+
+    return {
+        "ok": len(violations) == 0,
+        "violations": violations,
+        "stores_completed": stores_completed,
+        "store_bytes": store_bytes,
+        "store_latency_sum_ns": store_latency_ns,
+        "spill_mean_ms": round(spill_mean_ms, 3) if spill_mean_ms is not None else None,
+        "spill_gbps": round(spill_gbps, 3) if spill_gbps is not None else None,
+        "stores_failed": stores_failed,
+        "store_drain_timeouts": store_drain_timeouts,
+        "device_evictions": device_evictions,
+        "host_hits": host_hits,
+        "restores": restores,
+        "restore_bytes": restore_bytes,
+        "restore_latency_sum_ns": restore_latency_ns,
+        "restore_mean_ms": round(restore_mean_ms, 3) if restore_mean_ms is not None else None,
+        "restore_gbps": round(restore_gbps, 3) if restore_gbps is not None else None,
+        "restore_failures": restore_failures,
+        "restore_timeouts": restore_timeouts,
+        "resident_snapshots": a_hc.get("resident_snapshots"),
+        "bytes_used": a_hc.get("bytes_used"),
+        "quota_bytes": a_hc.get("quota_bytes"),
+        "pages_conserved": pages_conserved,
+        "marks_conserved": marks_conserved,
+    }
+
+
+def summarize_prompt_timings(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Computes aggregate prefill/decode throughput and median latencies across greedy prompts."""
+    if not records:
+        return {
+            "prompt_count": 0,
+            "total_prompt_tokens": 0,
+            "total_completion_tokens": 0,
+            "median_ttft_s": None,
+            "median_decode_s": None,
+            "median_total_s": None,
+            "prefill_tok_s": None,
+            "decode_tok_s": None,
+        }
+    ttfts = [float(r["ttft_s"]) for r in records if _is_finite_number(r.get("ttft_s")) and float(r["ttft_s"]) > 0]
+    decodes = [float(r["decode_s"]) for r in records if _is_finite_number(r.get("decode_s")) and float(r["decode_s"]) > 0]
+    totals = [float(r["total_s"]) for r in records if _is_finite_number(r.get("total_s")) and float(r["total_s"]) > 0]
+
+    sum_ptok = sum(int(r.get("prompt_tokens") or 0) for r in records)
+    sum_ctok = sum(int(r.get("completion_tokens") or 0) for r in records)
+    sum_decode_tok = sum(max(int(r.get("completion_tokens") or 0) - 1, 0) for r in records)
+    sum_ttft = sum(ttfts)
+    sum_decode = sum(decodes)
+
+    if sum_decode_tok == 0 and sum_ctok > 0:
+        sum_decode_tok = sum_ctok
+
+    return {
+        "prompt_count": len(records),
+        "total_prompt_tokens": sum_ptok,
+        "total_completion_tokens": sum_ctok,
+        "median_ttft_s": round(statistics.median(ttfts), 4) if ttfts else None,
+        "median_decode_s": round(statistics.median(decodes), 4) if decodes else None,
+        "median_total_s": round(statistics.median(totals), 4) if totals else None,
+        "prefill_tok_s": round(sum_ptok / sum_ttft, 2) if sum_ttft > 0 and sum_ptok > 0 else None,
+        "decode_tok_s": round(sum_decode_tok / sum_decode, 2) if sum_decode > 0 and sum_decode_tok > 0 else None,
+    }
+
+
+def _safe_ratio(num: Any, den: Any) -> float | None:
+    if _is_finite_number(num) and _is_finite_number(den) and float(den) > 0:
+        return round(float(num) / float(den), 4)
+    return None
+
+
+def compute_bms_ab_ratios(
+    baseline_summary: Mapping[str, Any],
+    candidate_summary: Mapping[str, Any],
+    *,
+    baseline_vram: Mapping[str, Any] | None = None,
+    candidate_vram: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Computes explicit `bms / baseline` performance and VRAM capacity headroom ratios."""
+    b_kv = (baseline_vram or {}).get("kv_bytes_total")
+    c_kv = (candidate_vram or {}).get("kv_bytes_total")
+    b_toks = (baseline_vram or {}).get("pool_tokens")
+    c_toks = (candidate_vram or {}).get("pool_tokens")
+    b_bpt = _safe_ratio(b_kv, b_toks)
+    c_bpt = _safe_ratio(c_kv, c_toks)
+
+    return {
+        "direction": "candidate / baseline (bms / baseline)",
+        "interpretation": {
+            "tok_s_ratio": "> 1.0 means bms faster",
+            "latency_ratio": "< 1.0 means bms lower latency",
+            "kv_capacity_headroom_ratio": "> 1.0 means bms holds more KV tokens",
+            "bytes_per_token_ratio": "< 1.0 means bms more compact per KV token",
+        },
+        "decode_tok_s_ratio": _safe_ratio(candidate_summary.get("decode_tok_s"), baseline_summary.get("decode_tok_s")),
+        "prefill_tok_s_ratio": _safe_ratio(candidate_summary.get("prefill_tok_s"), baseline_summary.get("prefill_tok_s")),
+        "median_ttft_ratio": _safe_ratio(candidate_summary.get("median_ttft_s"), baseline_summary.get("median_ttft_s")),
+        "median_decode_latency_ratio": _safe_ratio(
+            candidate_summary.get("median_decode_s"), baseline_summary.get("median_decode_s")
+        ),
+        "kv_bytes_delta": (int(c_kv) - int(b_kv)) if _is_nonneg_int(b_kv) and _is_nonneg_int(c_kv) else None,
+        "kv_bytes_ratio": _safe_ratio(c_kv, b_kv),
+        "kv_pool_tokens_delta": (
+            (int(c_toks) - int(b_toks)) if _is_nonneg_int(b_toks) and _is_nonneg_int(c_toks) else None
+        ),
+        "kv_capacity_headroom_ratio": _safe_ratio(c_toks, b_toks),
+        "bytes_per_token_baseline": b_bpt,
+        "bytes_per_token_bms": c_bpt,
+        "bytes_per_token_ratio": _safe_ratio(c_bpt, b_bpt),
+    }
+
+
+# ---------------------------------------------------------------------------
+# HTTP client & deployment / teardown management
+# ---------------------------------------------------------------------------
+
+
+def read_api_key(
+    cli_api_key_file: str | None = None,
+    config_api_key_file: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Loads bearer API key from file or env; never logged or persisted."""
+    environ = os.environ if env is None else env
+    for candidate in (cli_api_key_file, environ.get("CUTEAFD_API_KEY_FILE"), config_api_key_file):
+        if candidate and Path(candidate).expanduser().is_file():
+            return Path(candidate).expanduser().read_text(encoding="utf-8").strip()
+    return environ.get("CUTEAFD_API_KEY", "").strip()
+
+
+class ServeHttpClient:
+    """Stdlib-only HTTP client for CuteAFD serving endpoints."""
+
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        api_key: str = "",
+        memory_endpoint: str = "/v1/memory",
+        console_secret_file: str | None = None,
+        request_timeout_s: float = 300.0,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+        self.memory_endpoint = memory_endpoint
+        self.console_secret_file = console_secret_file
+        self.request_timeout_s = request_timeout_s
+        self._console_cookie: str | None = None
+
+    def _headers(self, *, content_type: str | None = None, cookie: str | None = None) -> dict[str, str]:
+        hdrs: dict[str, str] = {}
+        if self.api_key:
+            hdrs["Authorization"] = f"Bearer {self.api_key}"
+        if content_type:
+            hdrs["Content-Type"] = content_type
+        if cookie:
+            hdrs["Cookie"] = cookie
+        return hdrs
+
+    def get_json(self, path: str, *, timeout: float = 30.0, cookie: str | None = None) -> dict[str, Any]:
+        req = urllib.request.Request(self.base_url + path, headers=self._headers(cookie=cookie))
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def wait_ready(self, timeout_s: float = 900.0, poll_interval_s: float = 1.0) -> None:
+        deadline = time.monotonic() + timeout_s
+        last_err = "no response"
+        while time.monotonic() < deadline:
+            try:
+                req = urllib.request.Request(self.base_url + "/health", headers=self._headers())
+                with urllib.request.urlopen(req, timeout=5.0) as resp:
+                    if resp.status == 200:
+                        return
+                    last_err = f"HTTP {resp.status}"
+            except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+                last_err = str(exc)
+            time.sleep(min(poll_interval_s, max(0.05, deadline - time.monotonic())))
+        raise TimeoutError(f"server at {self.base_url}/health did not become ready within {timeout_s:.1f}s ({last_err})")
+
+    def get_model_id(self) -> str:
+        data = self.get_json("/v1/models", timeout=30.0)
+        models = data.get("data") or []
+        if not models or not isinstance(models[0], Mapping) or not models[0].get("id"):
+            raise RuntimeError(f"/v1/models returned no model ID: {data!r}")
+        return str(models[0]["id"])
+
+    def get_stats(self) -> dict[str, Any]:
+        return self.get_json("/v1/stats", timeout=30.0)
+
+    def get_thermal(self, *, from_s: float | None = None, to_s: float | None = None) -> dict[str, Any]:
+        path = "/v1/thermal"
+        if from_s is not None:
+            params = {"from": f"{from_s:.6f}"}
+            if to_s is not None:
+                params["to"] = f"{to_s:.6f}"
+            path = f"{path}?{urllib.parse.urlencode(params)}"
+        return self.get_json(path, timeout=30.0)
+
+    def _unlock_console_cookie(self) -> str | None:
+        if self._console_cookie:
+            return self._console_cookie
+        if not self.console_secret_file:
+            return None
+        path = Path(self.console_secret_file).expanduser()
+        if not path.is_file():
+            return None
+        token = path.read_text(encoding="utf-8").strip()
+        if not token:
+            return None
+        url = f"{self.base_url}/console/unlock?{urllib.parse.urlencode({'token': token})}"
+        req = urllib.request.Request(url, headers=self._headers())
+        try:
+            with urllib.request.urlopen(req, timeout=10.0) as resp:
+                raw_cookie = resp.headers.get("Set-Cookie") or ""
+                if raw_cookie:
+                    self._console_cookie = raw_cookie.split(";", 1)[0].strip()
+                    return self._console_cookie
+        except (urllib.error.URLError, http.client.HTTPException, OSError):
+            return None
+        return None
+
+    def get_memory_snapshot(self) -> dict[str, Any]:
+        """Reads `/v1/memory`, falling back cleanly to `/v1/stats` or `/console/memory`."""
+        try:
+            data = self.get_json(self.memory_endpoint, timeout=30.0)
+            devices, _ = _extract_memory_devices(data)
+            if devices:
+                return data
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (401, 404, 405):
+                raise
+        except (urllib.error.URLError, http.client.HTTPException, OSError):
+            raise
+
+        stats = self.get_stats()
+        devices, _ = _extract_memory_devices(stats)
+        if devices:
+            return stats
+
+        cookie = self._unlock_console_cookie()
+        if cookie:
+            return self.get_json("/console/memory", timeout=30.0, cookie=cookie)
+        return stats
+
+    def chat_completion_greedy(
+        self,
+        *,
+        model: str,
+        messages: Sequence[Mapping[str, Any]],
+        max_tokens: int,
+    ) -> dict[str, Any]:
+        """Executes one deterministic greedy completion (streaming SSE with plain-JSON fallback)."""
+        payload = {
+            "model": model,
+            "messages": list(messages),
+            "temperature": 0.0,
+            "top_p": 1.0,
+            "top_k": 0,
+            "min_p": 0.0,
+            "max_tokens": int(max_tokens),
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        req = urllib.request.Request(
+            self.base_url + "/v1/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers=self._headers(content_type="application/json"),
+            method="POST",
+        )
+        t_start = time.monotonic()
+        t_first: float | None = None
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        finish_reason: str | None = None
+        usage: dict[str, Any] = {}
+        token_ids: list[int] | None = None
+
+        with urllib.request.urlopen(req, timeout=self.request_timeout_s) as resp:
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if "application/json" in ctype:
+                body = json.loads(resp.read().decode("utf-8"))
+                t_end = time.monotonic()
+                choice = (body.get("choices") or [{}])[0]
+                msg = choice.get("message") or {}
+                content = str(msg.get("content") or "")
+                reasoning = str(msg.get("reasoning_content") or "")
+                finish_reason = choice.get("finish_reason")
+                usage = dict(body.get("usage") or {})
+                if isinstance(choice.get("token_ids"), list):
+                    token_ids = list(choice["token_ids"])
+                total_s = max(t_end - t_start, 1e-9)
+                ttft_s = float(body.get("ttft_s", total_s * 0.5))
+                decode_s = float(body.get("decode_s", max(total_s - ttft_s, 1e-9)))
+            else:
+                for raw_line in resp:
+                    if not raw_line.startswith(b"data: "):
+                        continue
+                    chunk = raw_line[6:].strip()
+                    if chunk == b"[DONE]":
+                        break
+                    event = json.loads(chunk.decode("utf-8"))
+                    if event.get("error"):
+                        raise RuntimeError(f"SSE stream error: {event['error']}")
+                    if isinstance(event.get("usage"), Mapping):
+                        usage = dict(event["usage"])
+                    for choice in event.get("choices") or ():
+                        delta = choice.get("delta") or {}
+                        rc = delta.get("reasoning_content")
+                        ct = delta.get("content")
+                        if (rc or ct) and t_first is None:
+                            t_first = time.monotonic()
+                        if rc:
+                            reasoning_parts.append(str(rc))
+                        if ct:
+                            content_parts.append(str(ct))
+                        if choice.get("finish_reason"):
+                            finish_reason = str(choice["finish_reason"])
+                        if isinstance(choice.get("token_ids"), list):
+                            token_ids = (token_ids or []) + list(choice["token_ids"])
+                t_end = time.monotonic()
+                content = "".join(content_parts)
+                reasoning = "".join(reasoning_parts)
+                total_s = max(t_end - t_start, 1e-9)
+                ttft_s = max((t_first - t_start) if t_first is not None else total_s, 1e-9)
+                decode_s = max((t_end - t_first) if t_first is not None else total_s, 1e-9)
+
+        prompt_tokens = int(usage.get("prompt_tokens") or 0)
+        completion_tokens = int(usage.get("completion_tokens") or 0)
+        hit_tokens = int(usage.get("prompt_cache_hit_tokens") or 0)
+        rec: dict[str, Any] = {
+            "content": content,
+            "reasoning_content": reasoning,
+            "finish_reason": finish_reason,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "prompt_cache_hit_tokens": hit_tokens,
+            "ttft_s": round(ttft_s, 6),
+            "decode_s": round(decode_s, 6),
+            "total_s": round(total_s, 6),
+        }
+        if token_ids is not None:
+            rec["token_ids"] = token_ids
+        return rec
+
+
+def safe_get_thermal(
+    client: ServeHttpClient,
+    *,
+    from_s: float | None = None,
+    to_s: float | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Guarded `/v1/thermal` fetch returning `(None, error)` so transport/HTTP/JSON errors map cleanly to CONFOUNDED."""
+    try:
+        payload = client.get_thermal(from_s=from_s, to_s=to_s)
+    except (
+        urllib.error.HTTPError,
+        urllib.error.URLError,
+        http.client.HTTPException,
+        TimeoutError,
+        OSError,
+        json.JSONDecodeError,
+    ) as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+    if not isinstance(payload, Mapping):
+        return None, f"TypeError: expected JSON object from /v1/thermal, got {type(payload).__name__}"
+    return dict(payload), None
+
+
+def _decode_proc_stream(data: str | bytes | None) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data
+
+
+def _format_timeout_output(exc: subprocess.TimeoutExpired) -> str:
+    return (_decode_proc_stream(exc.stderr) + "\n" + _decode_proc_stream(exc.stdout)).strip()
+
+
+def _format_stage_exception(stage: str, exc: BaseException, *, interrupted: bool = False) -> dict[str, Any]:
+    tb_tail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))[-2000:]
+    return {
+        "stage": stage,
+        "verdict": "FAIL",
+        "interrupted": interrupted,
+        "error": {
+            "type": type(exc).__name__,
+            "message": str(exc),
+            "traceback_tail": tb_tail,
+        },
+    }
+
+
+class TeardownTracker:
+    """Tracks every started deployment and guarantees LIFO cleanup in `finally:` while accumulating events."""
+
+    def __init__(
+        self,
+        run_subprocess: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    ) -> None:
+        self._run = run_subprocess
+        self._stop_commands: list[tuple[str, list[str]]] = []
+        self._seen_keys: set[tuple[str, ...]] = set()
+        self.events: list[dict[str, Any]] = []
+
+    def register_stop(self, label: str, command: Sequence[str]) -> None:
+        key = tuple(command)
+        if key not in self._seen_keys:
+            self._seen_keys.add(key)
+            self._stop_commands.append((label, list(command)))
+
+    def teardown_all(self, *, timeout_s: float = 120.0) -> list[dict[str, Any]]:
+        """Executes every registered stop/cleanup command in LIFO order, never aborting on a single failure."""
+        results: list[dict[str, Any]] = []
+        while self._stop_commands:
+            label, cmd = self._stop_commands.pop()
+            self._seen_keys.discard(tuple(cmd))
+            started = time.monotonic()
+            try:
+                proc = self._run(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_s,
+                    check=False,
+                )
+                entry: dict[str, Any] = {
+                    "label": label,
+                    "command": cmd,
+                    "returncode": proc.returncode,
+                    "elapsed_s": round(time.monotonic() - started, 3),
+                    "ok": proc.returncode == 0,
+                }
+                if proc.returncode != 0:
+                    entry["stderr_tail"] = (proc.stderr or "")[-400:]
+            except (OSError, subprocess.SubprocessError) as exc:
+                entry = {
+                    "label": label,
+                    "command": cmd,
+                    "returncode": -1,
+                    "elapsed_s": round(time.monotonic() - started, 3),
+                    "ok": False,
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            results.append(entry)
+            self.events.append(entry)
+        return results
+
+
+def query_gpu_inventory(
+    run_subprocess: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> list[dict[str, Any]]:
+    """Queries local GPU UUIDs, product names, persistence/power mode, and power caps via nvidia-smi."""
+    cmd = [
+        "nvidia-smi",
+        "--query-gpu=index,uuid,name,pci.bus_id,persistence_mode,power.limit,pstate",
+        "--format=csv,noheader,nounits",
+    ]
+    try:
+        proc = run_subprocess(cmd, capture_output=True, text=True, timeout=15, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return []
+    gpus: list[dict[str, Any]] = []
+    for line in proc.stdout.strip().splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 7:
+            continue
+        gpus.append(
+            {
+                "index": int(parts[0]) if parts[0].isdigit() else parts[0],
+                "uuid": parts[1],
+                "name": parts[2],
+                "pci_bus_id": parts[3],
+                "persistence_mode": parts[4],
+                "power_limit_w": float(parts[5]) if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", parts[5]) else parts[5],
+                "pstate": parts[6],
+            }
+        )
+    return gpus
+
+
+def _launch_arm(
+    arm: ArmSpec,
+    tracker: TeardownTracker,
+    client: ServeHttpClient,
+    *,
+    ready_timeout_s: float,
+    run_subprocess: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> float:
+    """Stops prior state, launches one arm, registers unconditional teardown, and waits for /health."""
+    try:
+        run_subprocess(
+            arm.stop_command,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        tail = _format_timeout_output(exc)[-1000:]
+        raise RuntimeError(
+            f"arm {arm.arm_id} pre-launch stop timed out after {exc.timeout}s"
+            + (f": {tail}" if tail else "")
+        ) from exc
+    tracker.register_stop(f"stop:{arm.arm_id}", arm.stop_command)
+    for idx, fb_cmd in enumerate(arm.fallback_cleanup_commands):
+        tracker.register_stop(f"fallback-cleanup:{arm.arm_id}:{idx}", fb_cmd)
+    merged_env = {**os.environ, **arm.launch_env}
+    started = time.monotonic()
+    try:
+        proc = run_subprocess(
+            arm.launch_command,
+            env=merged_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=max(120.0, ready_timeout_s),
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        tail = _format_timeout_output(exc)[-1000:]
+        raise RuntimeError(
+            f"arm {arm.arm_id} launch timed out after {exc.timeout}s"
+            + (f": {tail}" if tail else "")
+        ) from exc
+    if proc.returncode != 0:
+        tail = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()[-1000:]
+        raise RuntimeError(f"arm {arm.arm_id} launch failed (rc={proc.returncode}): {tail}")
+    client.wait_ready(timeout_s=ready_timeout_s)
+    return round(time.monotonic() - started, 3)
+
+
+def _run_concurrent_width(
+    client: ServeHttpClient,
+    served_model: str,
+    prompts: Sequence[Mapping[str, str]],
+    *,
+    width: int,
+    max_tokens: int,
+) -> list[dict[str, Any]]:
+    """Dispatches prompts at concurrency `width` (replicated to fill width) and returns one record per unique prompt."""
+    if width <= 1:
+        records: list[dict[str, Any]] = []
+        for pspec in prompts:
+            reply = client.chat_completion_greedy(
+                model=served_model,
+                messages=[{"role": "user", "content": pspec["prompt"]}],
+                max_tokens=max_tokens,
+            )
+            records.append(
+                {
+                    "id": pspec["id"],
+                    "nonce": pspec["nonce"],
+                    "prompt_sha256": pspec["prompt_sha256"],
+                    **reply,
+                }
+            )
+        return records
+
+    batch_specs = [prompts[i % len(prompts)] for i in range(max(width, len(prompts)))]
+
+    def _call(pspec: Mapping[str, str]) -> dict[str, Any]:
+        reply = client.chat_completion_greedy(
+            model=served_model,
+            messages=[{"role": "user", "content": pspec["prompt"]}],
+            max_tokens=max_tokens,
+        )
+        return {
+            "id": pspec["id"],
+            "nonce": pspec["nonce"],
+            "prompt_sha256": pspec["prompt_sha256"],
+            **reply,
+        }
+
+    with ThreadPoolExecutor(max_workers=width) as pool:
+        all_results = list(pool.map(_call, batch_specs))
+
+    # Verify every duplicate replica inside the same concurrent batch agreed too, returning per-prompt records.
+    by_id: dict[str, list[dict[str, Any]]] = {}
+    for rec in all_results:
+        by_id.setdefault(str(rec["id"]), []).append(rec)
+
+    selected: list[dict[str, Any]] = []
+    for pspec in prompts:
+        pid = str(pspec["id"])
+        group = by_id[pid]
+        first = group[0]
+        # If any replica diverged inside the same width batch, surface the diverging replica so compare flags it.
+        diverged = next(
+            (
+                other
+                for other in group[1:]
+                if (
+                    other.get("content") != first.get("content")
+                    or other.get("reasoning_content") != first.get("reasoning_content")
+                    or other.get("token_ids") != first.get("token_ids")
+                    or other.get("finish_reason") != first.get("finish_reason")
+                )
+            ),
+            None,
+        )
+        if diverged is not None:
+            out = dict(diverged)
+            out["intra_batch_diverged"] = True
+            selected.append(out)
+        else:
+            selected.append(first)
+    return selected
+
+
+# ---------------------------------------------------------------------------
+# Stage execution runners (G8, G9, G10, G11)
+# ---------------------------------------------------------------------------
+
+
+def run_g8_invariance_stage(
+    plan: BmsQualPlan,
+    client: ServeHttpClient,
+    tracker: TeardownTracker,
+    *,
+    repo_root: Path = REPO_ROOT,
+    run_subprocess: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> dict[str, Any]:
+    """Executes G8: batch-width invariance (1/4/16/64), spec == decode exactness, and fail-closed refusals."""
+    td_start = len(tracker.events)
+    g8_seed = plan.pair_seeds["g8-invariance"][0]
+    prompts = build_greedy_prompts(g8_seed, "g8", plan.g8_prompt_count)
+    arm_receipts: dict[str, dict[str, Any]] = {}
+    width_checks: list[dict[str, Any]] = []
+    spec_checks: list[dict[str, Any]] = []
+    refusal_results: list[dict[str, Any]] = []
+    stop_cmd = [str(repo_root / "stop.sh"), "--config", plan.topology.config_path]
+
+    try:
+        # 1. Execute decode reference + batch widths and optional spec arm per BMS format.
+        for arm in plan.g8_arms:
+            try:
+                ready_s = _launch_arm(
+                    arm,
+                    tracker,
+                    client,
+                    ready_timeout_s=plan.ready_timeout_s,
+                    run_subprocess=run_subprocess,
+                )
+                served_model = client.get_model_id()
+                mem_before = audit_bms_memory_ledger(
+                    client.get_memory_snapshot(),
+                    require_bms_owners=arm.expected_bms_owners,
+                )
+                if arm.role == "decode_ref":
+                    by_width: dict[str, list[dict[str, Any]]] = {}
+                    for width in plan.batch_widths:
+                        by_width[str(width)] = _run_concurrent_width(
+                            client,
+                            served_model,
+                            prompts,
+                            width=width,
+                            max_tokens=plan.max_tokens,
+                        )
+                    ref_records = by_width["1"]
+                    for width in plan.batch_widths:
+                        if width == 1:
+                            continue
+                        w_records = by_width[str(width)]
+                        intra_bad = any(r.get("intra_batch_diverged") for r in w_records)
+                        cmp_res = compare_greedy_outputs(ref_records, w_records)
+                        passed = bool(cmp_res["text_exact"]) and not intra_bad
+                        width_checks.append(
+                            {
+                                "bms_format": arm.kv_format,
+                                "arm_id": arm.arm_id,
+                                "width": width,
+                                "intra_batch_diverged": intra_bad,
+                                "comparison": cmp_res,
+                                "passed": passed,
+                            }
+                        )
+                    arm_receipts[arm.arm_id] = {
+                        "arm": asdict(arm),
+                        "served_model": served_model,
+                        "ready_s": ready_s,
+                        "memory_before": mem_before,
+                        "by_width": by_width,
+                    }
+                else:
+                    spec_records = _run_concurrent_width(
+                        client,
+                        served_model,
+                        prompts,
+                        width=1,
+                        max_tokens=plan.max_tokens,
+                    )
+                    arm_receipts[arm.arm_id] = {
+                        "arm": asdict(arm),
+                        "served_model": served_model,
+                        "ready_s": ready_s,
+                        "memory_before": mem_before,
+                        "prompts": spec_records,
+                    }
+            finally:
+                tracker.teardown_all()
+
+        # Pair decode_ref vs spec_cand for each BMS format when spec arm ran.
+        for bms_fmt in plan.bms_formats:
+            safe_fmt = bms_fmt.replace(":", "_")
+            dec_id = f"g8-{safe_fmt}-decode"
+            sp_id = f"g8-{safe_fmt}-spec"
+            if dec_id in arm_receipts and sp_id in arm_receipts:
+                dec_records = arm_receipts[dec_id]["by_width"]["1"]
+                sp_records = arm_receipts[sp_id]["prompts"]
+                cmp_res = compare_greedy_outputs(dec_records, sp_records)
+                spec_checks.append(
+                    {
+                        "bms_format": bms_fmt,
+                        "decode_arm_id": dec_id,
+                        "spec_arm_id": sp_id,
+                        "comparison": cmp_res,
+                        "passed": bool(cmp_res["text_exact"]),
+                    }
+                )
+
+        # 2. Execute fail-closed refusal checks.
+        for spec in plan.g8_refusal_checks:
+            if spec.live_launch:
+                tracker.register_stop(f"g8-refusal:{spec.case_id}", stop_cmd)
+            merged_env = {**os.environ, **spec.env}
+            started = time.monotonic()
+            try:
+                try:
+                    proc = run_subprocess(
+                        spec.command,
+                        env=merged_env,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=120,
+                        check=False,
+                    )
+                except (subprocess.TimeoutExpired, OSError) as exc:
+                    excerpt = _format_timeout_output(exc) if isinstance(exc, subprocess.TimeoutExpired) else ""
+                    refusal_results.append(
+                        {
+                            "case_id": spec.case_id,
+                            "description": spec.description,
+                            "command": spec.command,
+                            "returncode": -1,
+                            "elapsed_s": round(time.monotonic() - started, 3),
+                            "refused_fail_closed": False,
+                            "matched_pattern": None,
+                            "forbidden_error_matched": None,
+                            "timed_out": isinstance(exc, subprocess.TimeoutExpired),
+                            "error": f"{type(exc).__name__}: {exc}",
+                            "output_excerpt": excerpt[:400],
+                            "passed": False,
+                        }
+                    )
+                else:
+                    combined = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
+                    eval_res = evaluate_fail_closed_output(
+                        proc.returncode,
+                        combined,
+                        spec.expected_error_patterns,
+                    )
+                    refusal_results.append(
+                        {
+                            "case_id": spec.case_id,
+                            "description": spec.description,
+                            "command": spec.command,
+                            "returncode": proc.returncode,
+                            "elapsed_s": round(time.monotonic() - started, 3),
+                            "refused_fail_closed": eval_res["refused_fail_closed"],
+                            "matched_pattern": eval_res["matched_pattern"],
+                            "forbidden_error_matched": eval_res["forbidden_error_matched"],
+                            "output_excerpt": combined[:400],
+                            "passed": eval_res["passed"],
+                        }
+                    )
+            finally:
+                if spec.live_launch:
+                    tracker.teardown_all()
+    finally:
+        tracker.teardown_all()
+
+    stage_teardown = list(tracker.events[td_start:])
+    teardown_ok = all(ev.get("ok", False) for ev in stage_teardown)
+    mem_ok = all(rec["memory_before"]["ok"] for rec in arm_receipts.values())
+    widths_ok = bool(width_checks) and all(c["passed"] for c in width_checks)
+    specs_ok = all(c["passed"] for c in spec_checks)
+    refusals_ok = bool(refusal_results) and all(c["passed"] for c in refusal_results)
+    verdict = "PASS" if (widths_ok and specs_ok and refusals_ok and mem_ok and teardown_ok) else "FAIL"
+
+    return {
+        "stage": "g8-invariance",
+        "verdict": verdict,
+        "batch_widths": list(plan.batch_widths),
+        "widths_ok": widths_ok,
+        "spec_vs_decode_ok": specs_ok,
+        "spec_vs_decode_tested": len(spec_checks) > 0,
+        "refusals_ok": refusals_ok,
+        "memory_ok": mem_ok,
+        "teardown_ok": teardown_ok,
+        "teardown_events": stage_teardown,
+        "width_checks": width_checks,
+        "spec_checks": spec_checks,
+        "fail_closed_checks": refusal_results,
+        "arms": arm_receipts,
+    }
+
+
+def run_g9_prefix_host_stage(
+    plan: BmsQualPlan,
+    client: ServeHttpClient,
+    tracker: TeardownTracker,
+    *,
+    run_subprocess: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> dict[str, Any]:
+    """Executes G9: Exact Prefix-Cache Restore + Host Offload (`HOST_CACHE_BYTES > 0`)."""
+    td_start = len(tracker.events)
+    g9_seed = plan.pair_seeds["g9-prefix-host"][0]
+    workload = build_g9_workload(g9_seed, plan.g9_prefix_chars, plan.g9_eviction_fillers)
+    target = workload["target"]
+    arm_receipts: dict[str, dict[str, Any]] = {}
+
+    try:
+        for arm in plan.g9_arms:
+            try:
+                ready_s = _launch_arm(
+                    arm,
+                    tracker,
+                    client,
+                    ready_timeout_s=plan.ready_timeout_s,
+                    run_subprocess=run_subprocess,
+                )
+                served_model = client.get_model_id()
+                mem_before = audit_bms_memory_ledger(
+                    client.get_memory_snapshot(),
+                    require_bms_owners=arm.expected_bms_owners,
+                )
+                if arm.role == "chunk1_ref":
+                    ref_reply = client.chat_completion_greedy(
+                        model=served_model,
+                        messages=target["messages"],
+                        max_tokens=plan.max_tokens,
+                    )
+                    ref_record = {
+                        "id": target["id"],
+                        "nonce": target["nonce"],
+                        "prompt_sha256": target["prompt_sha256"],
+                        **ref_reply,
+                    }
+                    mem_after = audit_bms_memory_ledger(
+                        client.get_memory_snapshot(),
+                        require_bms_owners=arm.expected_bms_owners,
+                    )
+                    leak_audit = check_bms_memory_leak(
+                        mem_before, mem_after, tolerance_bytes=plan.memory_leak_tolerance_bytes
+                    )
+                    arm_receipts[arm.arm_id] = {
+                        "arm": asdict(arm),
+                        "served_model": served_model,
+                        "ready_s": ready_s,
+                        "reference": ref_record,
+                        "memory_before": mem_before,
+                        "memory_after": mem_after,
+                        "memory_leak": leak_audit,
+                    }
+                    continue
+
+                stats_before = client.get_stats()
+                # Step A: Seed long target prefix.
+                seed_reply = client.chat_completion_greedy(
+                    model=served_model,
+                    messages=target["messages"],
+                    max_tokens=plan.max_tokens,
+                )
+                seed_record = {
+                    "id": target["id"],
+                    "nonce": target["nonce"],
+                    "prompt_sha256": target["prompt_sha256"],
+                    **seed_reply,
+                }
+                # Step B: Immediate repeat (device prefix hit exactness).
+                device_repeat_reply = client.chat_completion_greedy(
+                    model=served_model,
+                    messages=target["messages"],
+                    max_tokens=plan.max_tokens,
+                )
+                device_repeat_record = {
+                    "id": target["id"],
+                    "nonce": target["nonce"],
+                    "prompt_sha256": target["prompt_sha256"],
+                    **device_repeat_reply,
+                }
+                # Step C: Send distinct cold fillers to force device KV eviction into host tier.
+                filler_records: list[dict[str, Any]] = []
+                for filler in workload["fillers"]:
+                    freply = client.chat_completion_greedy(
+                        model=served_model,
+                        messages=filler["messages"],
+                        max_tokens=min(24, plan.max_tokens),
+                    )
+                    filler_records.append(
+                        {
+                            "id": filler["id"],
+                            "nonce": filler["nonce"],
+                            "prompt_sha256": filler["prompt_sha256"],
+                            **freply,
+                        }
+                    )
+                stats_post_evict = client.get_stats()
+                # Step D: Re-submit exact target prefix to trigger host-tier restore.
+                restore_reply = client.chat_completion_greedy(
+                    model=served_model,
+                    messages=target["messages"],
+                    max_tokens=plan.max_tokens,
+                )
+                restore_record = {
+                    "id": target["id"],
+                    "nonce": target["nonce"],
+                    "prompt_sha256": target["prompt_sha256"],
+                    **restore_reply,
+                }
+
+                stats_after = client.get_stats()
+                hc_metrics = compute_hostcache_metrics(stats_before, stats_after)
+                device_exact = compare_greedy_outputs([seed_record], [device_repeat_record])
+                host_exact = compare_greedy_outputs([seed_record], [restore_record])
+
+                hit_tokens = int(restore_record.get("prompt_cache_hit_tokens") or 0)
+                prompt_tokens = int(restore_record.get("prompt_tokens") or 0)
+                prefix_hit_ok = hit_tokens > 0 and (prompt_tokens == 0 or hit_tokens <= prompt_tokens)
+
+                mem_after = audit_bms_memory_ledger(
+                    client.get_memory_snapshot(),
+                    require_bms_owners=arm.expected_bms_owners,
+                )
+                leak_audit = check_bms_memory_leak(
+                    mem_before, mem_after, tolerance_bytes=plan.memory_leak_tolerance_bytes
+                )
+
+                arm_receipts[arm.arm_id] = {
+                    "arm": asdict(arm),
+                    "served_model": served_model,
+                    "ready_s": ready_s,
+                    "seed": seed_record,
+                    "device_repeat": device_repeat_record,
+                    "fillers": filler_records,
+                    "restore": restore_record,
+                    "within_arm_device_exact": device_exact,
+                    "within_arm_host_exact": host_exact,
+                    "prefix_hit_ok": prefix_hit_ok,
+                    "prefix_hit_ratio": _safe_ratio(hit_tokens, prompt_tokens),
+                    "host_cache": hc_metrics,
+                    "post_evict_host_cache": stats_post_evict.get("host_cache"),
+                    "memory_before": mem_before,
+                    "memory_after": mem_after,
+                    "memory_leak": leak_audit,
+                }
+            finally:
+                tracker.teardown_all()
+    finally:
+        tracker.teardown_all()
+
+    comparisons: list[dict[str, Any]] = []
+    for bms_fmt in plan.bms_formats:
+        safe_fmt = bms_fmt.replace(":", "_")
+        hc_id = f"g9-{safe_fmt}-hostcache"
+        ref_id = f"g9-{safe_fmt}-chunk1-ref"
+        hc_rec = arm_receipts[hc_id]
+        ref_rec = arm_receipts.get(ref_id)
+        vs_chunk1_exact: dict[str, Any] | None = None
+        chunk1_ok = True
+        if ref_rec is not None:
+            vs_chunk1_exact = compare_greedy_outputs([ref_rec["reference"]], [hc_rec["restore"]])
+            chunk1_ok = bool(vs_chunk1_exact["text_exact"]) and bool(ref_rec["memory_leak"]["ok"])
+
+        within_ok = bool(
+            hc_rec["within_arm_device_exact"]["text_exact"]
+            and hc_rec["within_arm_host_exact"]["text_exact"]
+        )
+        hc_ok = bool(hc_rec["host_cache"]["ok"] and hc_rec["prefix_hit_ok"])
+        mem_ok = bool(hc_rec["memory_leak"]["ok"])
+        verdict = "PASS" if (within_ok and chunk1_ok and hc_ok and mem_ok) else "FAIL"
+        comparisons.append(
+            {
+                "bms_format": bms_fmt,
+                "hostcache_arm_id": hc_id,
+                "chunk1_ref_arm_id": ref_id if ref_rec is not None else None,
+                "within_arm_exact_ok": within_ok,
+                "vs_chunk1_ref_exact": vs_chunk1_exact,
+                "chunk1_ref_ok": chunk1_ok,
+                "host_cache_ok": hc_ok,
+                "memory_ok": mem_ok,
+                "verdict": verdict,
+            }
+        )
+
+    stage_teardown = list(tracker.events[td_start:])
+    teardown_ok = all(ev.get("ok", False) for ev in stage_teardown)
+    all_pass = bool(comparisons) and all(c["verdict"] == "PASS" for c in comparisons)
+    stage_verdict = "PASS" if (all_pass and teardown_ok) else "FAIL"
+
+    return {
+        "stage": "g9-prefix-host",
+        "verdict": stage_verdict,
+        "reuse_rule": plan.family_spec.reuse_rule,
+        "teardown_ok": teardown_ok,
+        "teardown_events": stage_teardown,
+        "comparisons": comparisons,
+        "arms": arm_receipts,
+    }
+
+
+def _invoke_fidelity_for_arm(
+    plan: BmsQualPlan,
+    arm: ArmSpec,
+    *,
+    output_dir: Path,
+    run_subprocess: Callable[..., subprocess.CompletedProcess[str]],
+) -> dict[str, Any]:
+    """Obtains and strictly parses generated-row `fidelity.rs` `verdict()` for one G10 arm."""
+    precomputed = plan.fidelity_baseline_json if arm.role == "baseline" else plan.fidelity_candidate_json
+    if precomputed:
+        raw_payload = json.loads(Path(precomputed).read_text(encoding="utf-8"))
+        parsed = parse_generated_row_verdict(raw_payload)
+        return {"source": str(precomputed), "parsed": parsed}
+
+    fid_out = output_dir / f"fidelity-{arm.arm_id}.json"
+    cmd = [
+        plan.cuteafd_bin,
+        "fidelity",
+        "run",
+        "--url",
+        plan.topology.base_url,
+        "--tier",
+        plan.fidelity_tier,
+        "--arm",
+        arm.arm_id,
+        "--out",
+        str(fid_out),
+    ]
+    if plan.topology.api_key_file:
+        cmd += ["--api-key-file", plan.topology.api_key_file]
+
+    proc = run_subprocess(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=max(300.0, plan.request_timeout_s * 3.0),
+        check=False,
+    )
+    if proc.returncode != 0 and not fid_out.is_file():
+        tail = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()[-600:]
+        raise RuntimeError(f"fidelity command failed for {arm.arm_id} (rc={proc.returncode}): {tail}")
+    if not fid_out.is_file():
+        raise FileNotFoundError(f"fidelity command did not write expected output file {fid_out}")
+    raw_payload = json.loads(fid_out.read_text(encoding="utf-8"))
+    parsed = parse_generated_row_verdict(raw_payload)
+    # Fail closed if the binary returned non-zero even if JSON claimed pass.
+    if proc.returncode != 0 and parsed["pass"]:
+        raise RuntimeError(
+            f"fidelity command exited rc={proc.returncode} while JSON reported pass=True for {arm.arm_id}"
+        )
+    return {"source": str(fid_out), "command": cmd, "returncode": proc.returncode, "parsed": parsed}
+
+
+def run_g10_fidelity_memory_stage(
+    plan: BmsQualPlan,
+    client: ServeHttpClient,
+    tracker: TeardownTracker,
+    *,
+    output_dir: Path,
+    run_subprocess: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> dict[str, Any]:
+    """Executes G10: Generated-row `fidelity.rs` `verdict()`, Golden N=1 vs N boundaries, and `/v1/memory` reconcile."""
+    td_start = len(tracker.events)
+    g10_seed = plan.pair_seeds["g10-fidelity-memory"][0]
+    arm_receipts: dict[str, dict[str, Any]] = {}
+    golden_results: list[dict[str, Any]] = []
+
+    try:
+        for arm in plan.g10_arms:
+            try:
+                ready_s = _launch_arm(
+                    arm,
+                    tracker,
+                    client,
+                    ready_timeout_s=plan.ready_timeout_s,
+                    run_subprocess=run_subprocess,
+                )
+                served_model = client.get_model_id()
+                mem_before = audit_bms_memory_ledger(
+                    client.get_memory_snapshot(),
+                    require_bms_owners=arm.expected_bms_owners,
+                )
+                fidelity_res = _invoke_fidelity_for_arm(
+                    plan, arm, output_dir=output_dir, run_subprocess=run_subprocess
+                )
+
+                # For candidate BMS arms, also run configured boundary checks (64/65/128/8192).
+                if arm.is_bms:
+                    for chk in plan.g10_golden_checks:
+                        if chk.bms_format != arm.kv_format:
+                            continue
+                        if chk.mode == "command" and chk.command:
+                            started = time.monotonic()
+                            proc = run_subprocess(
+                                chk.command,
+                                stdin=subprocess.DEVNULL,
+                                capture_output=True,
+                                text=True,
+                                timeout=max(300.0, plan.request_timeout_s * 2.0),
+                                check=False,
+                            )
+                            combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+                            passed = proc.returncode == 0
+                            golden_results.append(
+                                {
+                                    "bms_format": chk.bms_format,
+                                    "prompt_len": chk.prompt_len,
+                                    "mode": "command",
+                                    "command": chk.command,
+                                    "returncode": proc.returncode,
+                                    "elapsed_s": round(time.monotonic() - started, 3),
+                                    "output_excerpt": combined[:400],
+                                    "passed": passed,
+                                }
+                            )
+                        else:
+                            # Live HTTP boundary determinism probe at exact R2 prefill boundary length.
+                            bp = build_boundary_prompt(g10_seed, chk.prompt_len)
+                            r1 = client.chat_completion_greedy(
+                                model=served_model,
+                                messages=[{"role": "user", "content": bp["prompt"]}],
+                                max_tokens=min(32, plan.max_tokens),
+                            )
+                            r2 = client.chat_completion_greedy(
+                                model=served_model,
+                                messages=[{"role": "user", "content": bp["prompt"]}],
+                                max_tokens=min(32, plan.max_tokens),
+                            )
+                            rec1 = {"id": bp["id"], "prompt_sha256": bp["prompt_sha256"], **r1}
+                            rec2 = {"id": bp["id"], "prompt_sha256": bp["prompt_sha256"], **r2}
+                            cmp_res = compare_greedy_outputs([rec1], [rec2])
+                            golden_results.append(
+                                {
+                                    "bms_format": chk.bms_format,
+                                    "prompt_len": chk.prompt_len,
+                                    "mode": "http-boundary",
+                                    "comparison": cmp_res,
+                                    "passed": bool(cmp_res["text_exact"]),
+                                }
+                            )
+
+                mem_after = audit_bms_memory_ledger(
+                    client.get_memory_snapshot(),
+                    require_bms_owners=arm.expected_bms_owners,
+                )
+                leak_audit = check_bms_memory_leak(
+                    mem_before, mem_after, tolerance_bytes=plan.memory_leak_tolerance_bytes
+                )
+                arm_receipts[arm.arm_id] = {
+                    "arm": asdict(arm),
+                    "served_model": served_model,
+                    "ready_s": ready_s,
+                    "fidelity": fidelity_res,
+                    "memory_before": mem_before,
+                    "memory_after": mem_after,
+                    "memory_leak": leak_audit,
+                }
+            finally:
+                tracker.teardown_all()
+    finally:
+        tracker.teardown_all()
+
+    base_arm_id = f"g10-baseline-{plan.baseline_format.replace(':', '_')}"
+    base_rec = arm_receipts[base_arm_id]
+    comparisons: list[dict[str, Any]] = []
+    for bms_fmt in plan.bms_formats:
+        cand_id = f"g10-bms-{bms_fmt.replace(':', '_')}"
+        cand_rec = arm_receipts[cand_id]
+        fid_cmp = compare_generated_fidelity(
+            base_rec["fidelity"]["parsed"],
+            cand_rec["fidelity"]["parsed"],
+        )
+        fmt_golden = [g for g in golden_results if g["bms_format"] == bms_fmt]
+        golden_ok = bool(fmt_golden) and all(g["passed"] for g in fmt_golden)
+        mem_ok = bool(base_rec["memory_leak"]["ok"] and cand_rec["memory_leak"]["ok"])
+        fid_ok = bool(fid_cmp["candidate_pass"])
+        verdict = "PASS" if (fid_ok and golden_ok and mem_ok) else "FAIL"
+        comparisons.append(
+            {
+                "bms_format": bms_fmt,
+                "baseline_arm_id": base_arm_id,
+                "candidate_arm_id": cand_id,
+                "fidelity_comparison": fid_cmp,
+                "golden_boundaries_ok": golden_ok,
+                "memory_ok": mem_ok,
+                "verdict": verdict,
+            }
+        )
+
+    stage_teardown = list(tracker.events[td_start:])
+    teardown_ok = all(ev.get("ok", False) for ev in stage_teardown)
+    all_pass = bool(comparisons) and all(c["verdict"] == "PASS" for c in comparisons)
+    stage_verdict = "PASS" if (all_pass and teardown_ok) else "FAIL"
+
+    return {
+        "stage": "g10-fidelity-memory",
+        "verdict": stage_verdict,
+        "gated_rows": "generated_only",
+        "golden_prompt_lens": list(plan.golden_prompt_lens),
+        "teardown_ok": teardown_ok,
+        "teardown_events": stage_teardown,
+        "golden_boundaries": golden_results,
+        "comparisons": comparisons,
+        "arms": arm_receipts,
+    }
+
+
+def run_g11_matched_ab_stage(
+    plan: BmsQualPlan,
+    client: ServeHttpClient,
+    tracker: TeardownTracker,
+    *,
+    run_subprocess: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> dict[str, Any]:
+    """Executes G11: Alternating AB/BA Matched Perf & VRAM Headroom Curve."""
+    td_start = len(tracker.events)
+    arm_receipts: dict[str, dict[str, Any]] = {}
+    prompts_by_pair: dict[int, list[dict[str, str]]] = {
+        idx: build_greedy_prompts(seed, "g11", plan.g11_prompt_count)
+        for idx, seed in enumerate(plan.pair_seeds.get("g11-matched-ab", ()))
+    }
+
+    try:
+        for arm in plan.g11_arms:
+            try:
+                ready_s = _launch_arm(
+                    arm,
+                    tracker,
+                    client,
+                    ready_timeout_s=plan.ready_timeout_s,
+                    run_subprocess=run_subprocess,
+                )
+                served_model = client.get_model_id()
+                mem_before = audit_bms_memory_ledger(
+                    client.get_memory_snapshot(),
+                    require_bms_owners=arm.expected_bms_owners,
+                )
+
+                # 1 untimed warm-up request (excluded from timed metrics per AGENTS.md).
+                _ = client.chat_completion_greedy(
+                    model=served_model,
+                    messages=[{"role": "user", "content": f"[warmup:{arm.nonce_seed}] Reply with OK."}],
+                    max_tokens=min(16, plan.max_tokens),
+                )
+
+                thermal_start, thermal_start_err = safe_get_thermal(client)
+                t0 = thermal_start.get("now_s") if isinstance(thermal_start, Mapping) else None
+                load_before = sample_host_load()
+
+                prompt_records: list[dict[str, Any]] = []
+                for pspec in prompts_by_pair[arm.pair_index]:
+                    reply = client.chat_completion_greedy(
+                        model=served_model,
+                        messages=[{"role": "user", "content": pspec["prompt"]}],
+                        max_tokens=plan.max_tokens,
+                    )
+                    prompt_records.append(
+                        {
+                            "id": pspec["id"],
+                            "nonce": pspec["nonce"],
+                            "prompt_sha256": pspec["prompt_sha256"],
+                            **reply,
+                        }
+                    )
+
+                thermal_end, thermal_end_err = safe_get_thermal(
+                    client,
+                    from_s=float(t0) if _is_finite_number(t0) else None,
+                )
+                load_after = sample_host_load()
+                thermal_audit = evaluate_thermal_window(
+                    thermal_end,
+                    max_throttle_fraction=plan.max_throttle_fraction,
+                    strict_zero_power_cap=plan.strict_zero_power_cap,
+                    host_load=load_after,
+                    max_host_load_ratio=plan.max_host_load_ratio,
+                    fetch_error=thermal_end_err,
+                )
+                if thermal_start_err:
+                    thermal_audit["start_fetch_error"] = thermal_start_err
+                    thermal_audit["confounded"] = True
+                    thermal_audit["reasons"].append(f"thermal_start_error({thermal_start_err})")
+
+                mem_after = audit_bms_memory_ledger(
+                    client.get_memory_snapshot(),
+                    require_bms_owners=arm.expected_bms_owners,
+                )
+                leak_audit = check_bms_memory_leak(
+                    mem_before, mem_after, tolerance_bytes=plan.memory_leak_tolerance_bytes
+                )
+                stats_after = client.get_stats()
+                kv_cap = extract_kv_pool_capacity(stats_after)
+                vram_summary = {
+                    "kv_bytes_total": mem_after["kv_bytes_total"],
+                    "bms_staging_bytes_total": mem_after["bms_staging_bytes_total"],
+                    **kv_cap,
+                }
+                timing_summary = summarize_prompt_timings(prompt_records)
+
+                arm_receipts[arm.arm_id] = {
+                    "arm": asdict(arm),
+                    "served_model": served_model,
+                    "ready_s": ready_s,
+                    "prompts": prompt_records,
+                    "timing": timing_summary,
+                    "vram": vram_summary,
+                    "memory_before": mem_before,
+                    "memory_after": mem_after,
+                    "memory_leak": leak_audit,
+                    "thermal": thermal_audit,
+                    "host_load_before": load_before,
+                    "host_load_after": load_after,
+                }
+            finally:
+                tracker.teardown_all()
+    finally:
+        tracker.teardown_all()
+
+    comparisons: list[dict[str, Any]] = []
+    for pair_idx in range(plan.repeats):
+        base_id = f"g11-p{pair_idx}-baseline"
+        base_rec = arm_receipts[base_id]
+        for bms_fmt in plan.bms_formats:
+            cand_id = f"g11-p{pair_idx}-bms-{bms_fmt.replace(':', '_')}"
+            cand_rec = arm_receipts[cand_id]
+            exactness = compare_greedy_outputs(base_rec["prompts"], cand_rec["prompts"])
+            ratios = compute_bms_ab_ratios(
+                base_rec["timing"],
+                cand_rec["timing"],
+                baseline_vram=base_rec["vram"],
+                candidate_vram=cand_rec["vram"],
+            )
+            thermal_confounded = bool(base_rec["thermal"]["confounded"] or cand_rec["thermal"]["confounded"])
+            mem_ok = bool(base_rec["memory_leak"]["ok"] and cand_rec["memory_leak"]["ok"])
+            prompts_matched = bool(exactness["prompts_matched"])
+            like_for_like = bool(exactness["text_exact"])
+
+            confound_reasons: list[str] = []
+            notes: list[str] = []
+            if not prompts_matched:
+                confound_reasons.append("prompt_hash_mismatch")
+            if not like_for_like and prompts_matched:
+                notes.append("generated_text_mismatch_not_like_for_like")
+                if plan.strict_like_for_like:
+                    confound_reasons.append("generated_text_mismatch_not_like_for_like")
+            if base_rec["thermal"]["confounded"]:
+                confound_reasons.extend(f"baseline:{r}" for r in base_rec["thermal"]["reasons"])
+            if cand_rec["thermal"]["confounded"]:
+                confound_reasons.extend(f"candidate:{r}" for r in cand_rec["thermal"]["reasons"])
+            if plan.host_role_provenance.indicative_only:
+                notes.append("host_role=correctness-indicative (timings indicative only; not formal A/B perf claims)")
+
+            if not prompts_matched or not mem_ok:
+                verdict = "FAIL"
+            elif thermal_confounded or (plan.strict_like_for_like and not like_for_like):
+                verdict = "CONFOUNDED"
+            else:
+                verdict = "PASS"
+
+            comparisons.append(
+                {
+                    "pair_index": pair_idx,
+                    "nonce_seed": base_rec["arm"]["nonce_seed"],
+                    "baseline_format": plan.baseline_format,
+                    "bms_format": bms_fmt,
+                    "baseline_arm_id": base_id,
+                    "candidate_arm_id": cand_id,
+                    "prompts_matched": prompts_matched,
+                    "like_for_like": like_for_like,
+                    "not_like_for_like_warning": None
+                    if like_for_like
+                    else "Generated output text differs between BMS and baseline; decode tok/s is NOT like-for-like.",
+                    "exactness": exactness,
+                    "memory_ok": mem_ok,
+                    "thermal_confounded": thermal_confounded,
+                    "confounded": bool(confound_reasons),
+                    "confound_reasons": confound_reasons,
+                    "notes": notes,
+                    "baseline_timing": base_rec["timing"],
+                    "candidate_timing": cand_rec["timing"],
+                    "baseline_vram": base_rec["vram"],
+                    "candidate_vram": cand_rec["vram"],
+                    "ratios": ratios,
+                    "verdict": verdict,
+                }
+            )
+
+    stage_teardown = list(tracker.events[td_start:])
+    teardown_ok = all(ev.get("ok", False) for ev in stage_teardown)
+
+    if not teardown_ok or any(c["verdict"] == "FAIL" for c in comparisons):
+        stage_verdict = "FAIL"
+    elif any(c["verdict"] == "CONFOUNDED" for c in comparisons):
+        stage_verdict = "CONFOUNDED"
+    else:
+        stage_verdict = "PASS"
+
+    return {
+        "stage": "g11-matched-ab",
+        "verdict": stage_verdict,
+        "host_role_provenance": asdict(plan.host_role_provenance),
+        "teardown_ok": teardown_ok,
+        "teardown_events": stage_teardown,
+        "comparisons": comparisons,
+        "arms": arm_receipts,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Artifact rendering & atomic SHA256SUMS sealing
+# ---------------------------------------------------------------------------
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
+
+def invalidate_prior_artifacts(output_dir: Path) -> None:
+    """Removes prior run artifacts before writing a new manifest so stale reports never pair with a new run."""
+    for name in PRIOR_ARTIFACTS:
+        p = output_dir / name
+        if p.is_symlink() or p.is_file():
+            p.unlink()
+        elif p.exists():
+            raise IsADirectoryError(f"expected artifact file {p}, found directory")
+    for p in output_dir.glob("fidelity-*.json"):
+        if p.is_symlink() or p.is_file():
+            p.unlink()
+
+
+def seal_sha256sums(output_dir: Path, filenames: Iterable[str]) -> Path:
+    names = sorted(set(filenames))
+    missing = [n for n in names if not (output_dir / n).is_file()]
+    if missing:
+        raise FileNotFoundError(f"cannot seal SHA256SUMS in {output_dir}: missing {missing}")
+    lines = []
+    for name in names:
+        digest = hashlib.sha256((output_dir / name).read_bytes()).hexdigest()
+        lines.append(f"{digest}  {name}\n")
+    sums_path = output_dir / "SHA256SUMS"
+    _atomic_write_text(sums_path, "".join(lines))
+    return sums_path
+
+
+def _fmt(val: Any, suffix: str = "") -> str:
+    if val is None:
+        return "n/a"
+    if isinstance(val, float):
+        return f"{val:.4f}{suffix}"
+    return f"{val}{suffix}"
+
+
+def _append_stage_error_lines(lines: list[str], stage_data: Mapping[str, Any]) -> bool:
+    err = stage_data.get("error")
+    if not isinstance(err, Mapping):
+        return False
+    tag = "Stage Interrupted" if stage_data.get("interrupted") else "Stage Error"
+    lines.extend(
+        [
+            "",
+            f"- **{tag} (`{err.get('type', 'BaseException')}`):** `{err.get('message', '')}`",
+        ]
+    )
+    tb = err.get("traceback_tail")
+    if tb:
+        lines.extend(["", "```text", str(tb).rstrip(), "```"])
+    return True
+
+
+def render_report_md(manifest: Mapping[str, Any], results: Mapping[str, Any]) -> str:
+    """Renders self-contained BMS B5 qualification REPORT.md with provenance, verdicts, and ratios."""
+    topo = manifest["topology"]
+    fspec = manifest["family_spec"]
+    hrole = manifest["host_role_provenance"]
+    lines: list[str] = [
+        "# BMS B5 (Design B 16-Token Block-Mean Subtraction) Qualification Report (G8-G11)",
+        "",
+        f"- **Overall Verdict:** `{results['overall_verdict']}`",
+        f"- **Teardown Hygiene (`teardown_ok`):** `{'PASS' if results.get('teardown_ok') else 'FAIL'}`",
+        f"- **Interrupted:** `{bool(results.get('interrupted', False))}`",
+        f"- **Session ID:** `{manifest['session_id']}`",
+        f"- **Timestamp (UTC):** `{results['completed_utc']}`",
+        f"- **Git SHA:** `{manifest['git_sha']}` (dirty=`{manifest['git_dirty']}`)",
+        f"- **Family:** `{manifest['family']}` (canonical=`{fspec['canonical_family']}`, key=`{fspec['kv_key']}`, reuse=`{fspec['reuse_rule']}`)",
+        f"- **Baseline vs Candidate BMS:** `{manifest['baseline_format']}` vs `{', '.join(manifest['bms_formats'])}`",
+        f"- **WIP Slot:** `{manifest['wip_slot']}`",
+        f"- **Model:** `{topo['model_id']}` (revision `{topo['model_revision'] or 'config-default'}`)",
+        f"- **Host Role (RFC #402 Q7):** `{hrole['host_role']}` "
+        f"(formal_perf_eligible=`{hrole['formal_perf_eligible']}`, "
+        f"indicative_only=`{hrole['indicative_only']}`, "
+        f"exclusive_attested=`{hrole['exclusive_attested']}`)",
+        f"- **Claim Policy:** {hrole['claim_policy']}",
+        f"- **Stages:** `{', '.join(manifest['stages'])}`",
+        f"- **Explicit `CUTEAFD_BENCH_NONCE_SEED`:** `{manifest['nonce_seed']}`",
+    ]
+
+    gpus = manifest.get("gpu_inventory") or []
+    if gpus:
+        lines.extend(
+            [
+                "",
+                "## Coordinator GPU Inventory",
+                "",
+                "| GPU | Name | UUID | PCI Bus | Persistence | Power Cap (W) | P-State |",
+                "|---:|---|---|---|---|---:|---|",
+            ]
+        )
+        for g in gpus:
+            lines.append(
+                f"| {g.get('index')} | `{g.get('name')}` | `{g.get('uuid')}` | `{g.get('pci_bus_id')}` | "
+                f"{g.get('persistence_mode')} | {g.get('power_limit_w')} | {g.get('pstate')} |"
+            )
+
+    stages_data = results.get("stages") or {}
+
+    if "g8-invariance" in stages_data:
+        g8 = stages_data["g8-invariance"]
+        lines.extend(["", f"## G8 — Batch-Width Invariance, `spec == decode`, and Fail-Closed Refusals (`{g8['verdict']}`)"])
+        if not _append_stage_error_lines(lines, g8):
+            lines.extend(
+                [
+                    "",
+                    "| BMS Format | Width vs 1 | Prompts | Exact | Intra-Batch Clean | Verdict |",
+                    "|---|---:|---:|---|---|---|",
+                ]
+            )
+            for wc in g8.get("width_checks") or []:
+                cmp_res = wc["comparison"]
+                lines.append(
+                    f"| `{wc['bms_format']}` | {wc['width']} | {cmp_res['prompts_checked']} | "
+                    f"{'PASS' if cmp_res['text_exact'] else 'FAIL'} | "
+                    f"{'PASS' if not wc['intra_batch_diverged'] else 'FAIL'} | "
+                    f"{'PASS' if wc['passed'] else 'FAIL'} |"
+                )
+            if g8.get("spec_checks"):
+                lines.extend(
+                    [
+                        "",
+                        "### G8 `spec == decode` Bitwise Invariance",
+                        "",
+                        "| BMS Format | Prompts | Exact Match | Verdict |",
+                        "|---|---:|---|---|",
+                    ]
+                )
+                for sc in g8["spec_checks"]:
+                    lines.append(
+                        f"| `{sc['bms_format']}` | {sc['comparison']['prompts_checked']} | "
+                        f"{'PASS' if sc['comparison']['text_exact'] else 'FAIL'} | "
+                        f"{'PASS' if sc['passed'] else 'FAIL'} |"
+                    )
+            lines.extend(
+                [
+                    "",
+                    "### G8 Fail-Closed Refusal Checks",
+                    "",
+                    "| Check | Exit Code | Refused | Matched Pattern | Verdict |",
+                    "|---|---:|---|---|---|",
+                ]
+            )
+            for chk in g8.get("fail_closed_checks") or []:
+                lines.append(
+                    f"| `{chk['case_id']}` | {chk['returncode']} | {chk['refused_fail_closed']} | "
+                    f"`{chk.get('matched_pattern') or 'none'}` | {'PASS' if chk['passed'] else 'FAIL'} |"
+                )
+                if chk.get("forbidden_error_matched"):
+                    lines.append(
+                        f"  - `{chk['case_id']}` rejected forbidden error pattern: `{chk['forbidden_error_matched']}`"
+                    )
+
+    if "g9-prefix-host" in stages_data:
+        g9 = stages_data["g9-prefix-host"]
+        lines.extend(["", f"## G9 — Exact Prefix-Cache Restore & Host Offload (`{g9['verdict']}`)"])
+        if not _append_stage_error_lines(lines, g9):
+            lines.extend(
+                [
+                    "",
+                    "| BMS Format | Within-Arm Exact | vs Chunk-1 Ref | HostCache OK | Memory OK | Verdict |",
+                    "|---|---|---|---|---|---|",
+                ]
+            )
+            for comp in g9.get("comparisons") or []:
+                lines.append(
+                    f"| `{comp['bms_format']}` | {'PASS' if comp['within_arm_exact_ok'] else 'FAIL'} | "
+                    f"{'PASS' if comp['chunk1_ref_ok'] else 'FAIL'} | "
+                    f"{'PASS' if comp['host_cache_ok'] else 'FAIL'} | "
+                    f"{'PASS' if comp['memory_ok'] else 'FAIL'} | `{comp['verdict']}` |"
+                )
+
+    if "g10-fidelity-memory" in stages_data:
+        g10 = stages_data["g10-fidelity-memory"]
+        lines.extend(["", f"## G10 — Generated-Row Fidelity `verdict()`, Golden Boundaries, and `/v1/memory` (`{g10['verdict']}`)"])
+        if not _append_stage_error_lines(lines, g10):
+            lines.extend(
+                [
+                    "",
+                    "Fidelity gates **generated rows only** (`fidelity.rs` `verdict()`); context and all-rows metrics are excluded from gating.",
+                    "",
+                    "| BMS Format | Gen Positions | Baseline Top-1 | BMS Top-1 | Δ Top-1 | Baseline KL | BMS KL | Δ KL | Fidelity `verdict()` | Golden Boundaries | `other_bytes == 0` | Verdict |",
+                    "|---|---:|---:|---:|---:|---:|---:|---:|---|---|---|---|",
+                ]
+            )
+            for comp in g10.get("comparisons") or []:
+                fc = comp["fidelity_comparison"]
+                bg = fc["baseline_decode_generated"]
+                cg = fc["candidate_decode_generated"]
+                lines.append(
+                    f"| `{comp['bms_format']}` | {cg['positions']} | {_fmt(bg['top1'])} | {_fmt(cg['top1'])} | "
+                    f"{_fmt(fc['decode_top1_delta'])} | {_fmt(bg['kl'])} | {_fmt(cg['kl'])} | "
+                    f"{_fmt(fc['decode_kl_delta'])} | {'PASS' if fc['candidate_pass'] else 'FAIL'} | "
+                    f"{'PASS' if comp['golden_boundaries_ok'] else 'FAIL'} | "
+                    f"{'PASS' if comp['memory_ok'] else 'FAIL'} | `{comp['verdict']}` |"
+                )
+            boundaries = g10.get("golden_boundaries") or []
+            if boundaries:
+                lines.extend(
+                    [
+                        "",
+                        "### G10 Golden `N=1` vs `N` Prefill Boundaries",
+                        "",
+                        "| BMS Format | Prompt Length | Mode | Verdict |",
+                        "|---|---:|---|---|",
+                    ]
+                )
+                for bchk in boundaries:
+                    lines.append(
+                        f"| `{bchk['bms_format']}` | {bchk['prompt_len']} | `{bchk['mode']}` | "
+                        f"{'PASS' if bchk['passed'] else 'FAIL'} |"
+                    )
+
+    if "g11-matched-ab" in stages_data:
+        g11 = stages_data["g11-matched-ab"]
+        lines.extend(["", f"## G11 — Matched A/B Performance & VRAM Headroom Curve (`{g11['verdict']}`)"])
+        if not _append_stage_error_lines(lines, g11):
+            lines.extend(
+                [
+                    "",
+                    "Ratios are **`candidate / baseline` (`bms / baseline`)**: `> 1.0x` means BMS higher tok/s or larger KV pool capacity; `< 1.0x` means BMS lower latency or fewer bytes/token.",
+                    "",
+                    "| Pair | Seed | BMS Format | Prompts Match | Like-for-Like | Memory OK | Thermal Confounded | Base Decode tok/s | BMS Decode tok/s | Decode Ratio (bms/base) | KV Headroom Ratio (bms/base) | B/tok Ratio (bms/base) | Verdict |",
+                    "|---:|---|---|---|---|---|---|---:|---:|---:|---:|---:|---|",
+                ]
+            )
+            for comp in g11.get("comparisons") or []:
+                bt = comp["baseline_timing"]
+                ct = comp["candidate_timing"]
+                rt = comp["ratios"]
+                lines.append(
+                    f"| {comp['pair_index']} | `{comp['nonce_seed']}` | `{comp['bms_format']}` | "
+                    f"{'PASS' if comp['prompts_matched'] else 'FAIL'} | "
+                    f"{'YES' if comp['like_for_like'] else 'NO (text differs)'} | "
+                    f"{'PASS' if comp['memory_ok'] else 'FAIL'} | "
+                    f"{'YES' if comp['thermal_confounded'] else 'NO'} | "
+                    f"{_fmt(bt.get('decode_tok_s'))} | {_fmt(ct.get('decode_tok_s'))} | "
+                    f"{_fmt(rt.get('decode_tok_s_ratio'), 'x')} | "
+                    f"{_fmt(rt.get('kv_capacity_headroom_ratio'), 'x')} | "
+                    f"{_fmt(rt.get('bytes_per_token_ratio'), 'x')} | `{comp['verdict']}` |"
+                )
+                if comp.get("not_like_for_like_warning"):
+                    lines.append(f"  - Pair {comp['pair_index']} warning: {comp['not_like_for_like_warning']}")
+                if comp.get("confound_reasons"):
+                    lines.append(
+                        f"  - Pair {comp['pair_index']} confound reasons: {', '.join(comp['confound_reasons'])}"
+                    )
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+def run_qualification(
+    plan: BmsQualPlan,
+    *,
+    api_key: str = "",
+    console_secret_file: str | None = None,
+    http_client: ServeHttpClient | None = None,
+    teardown_tracker: TeardownTracker | None = None,
+    repo_root: Path = REPO_ROOT,
+    run_subprocess: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> dict[str, Any]:
+    """Runs all planned stages with BaseException-safe unconditional teardown and atomic SHA256SUMS sealing."""
+    output_dir = Path(plan.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    invalidate_prior_artifacts(output_dir)
+
+    gpu_inv = query_gpu_inventory(run_subprocess=run_subprocess)
+    manifest = {
+        **asdict(plan),
+        "gpu_inventory": gpu_inv,
+    }
+    _atomic_write_text(output_dir / "manifest.json", json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+
+    client = http_client or ServeHttpClient(
+        plan.topology.base_url,
+        api_key=api_key,
+        memory_endpoint=plan.memory_endpoint,
+        console_secret_file=console_secret_file,
+        request_timeout_s=plan.request_timeout_s,
+    )
+    tracker = teardown_tracker if teardown_tracker is not None else TeardownTracker(run_subprocess=run_subprocess)
+    stage_results: dict[str, Any] = {}
+    written_files = ["manifest.json"]
+    interrupted = False
+
+    try:
+        for stage in plan.stages:
+            stage_filename = f"{stage}.json"
+            try:
+                if stage == "g8-invariance":
+                    res = run_g8_invariance_stage(
+                        plan, client, tracker, repo_root=repo_root, run_subprocess=run_subprocess
+                    )
+                elif stage == "g9-prefix-host":
+                    res = run_g9_prefix_host_stage(plan, client, tracker, run_subprocess=run_subprocess)
+                elif stage == "g10-fidelity-memory":
+                    res = run_g10_fidelity_memory_stage(
+                        plan, client, tracker, output_dir=output_dir, run_subprocess=run_subprocess
+                    )
+                elif stage == "g11-matched-ab":
+                    res = run_g11_matched_ab_stage(plan, client, tracker, run_subprocess=run_subprocess)
+                else:
+                    raise ValueError(f"unsupported stage {stage!r}")
+            except Exception as exc:
+                tracker.teardown_all()
+                res = _format_stage_exception(stage, exc, interrupted=False)
+            except BaseException as exc:
+                tracker.teardown_all()
+                res = _format_stage_exception(stage, exc, interrupted=True)
+                interrupted = True
+            stage_results[stage] = res
+            _atomic_write_text(output_dir / stage_filename, json.dumps(res, indent=2, sort_keys=True) + "\n")
+            written_files.append(stage_filename)
+            if interrupted:
+                break
+    finally:
+        tracker.teardown_all()
+        all_teardown = list(tracker.events)
+        teardown_ok = all(ev.get("ok", False) for ev in all_teardown)
+        verdicts = [res["verdict"] for res in stage_results.values()]
+        if interrupted or not teardown_ok or not verdicts or any(v == "FAIL" for v in verdicts):
+            overall_verdict = "FAIL"
+        elif any(v == "CONFOUNDED" for v in verdicts):
+            overall_verdict = "CONFOUNDED"
+        else:
+            overall_verdict = "PASS"
+
+        results = {
+            "schema_version": SCHEMA_VERSION,
+            "session_id": plan.session_id,
+            "family": plan.family,
+            "host_role_provenance": asdict(plan.host_role_provenance),
+            "completed_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+            "overall_verdict": overall_verdict,
+            "interrupted": interrupted,
+            "teardown_ok": teardown_ok,
+            "stages": stage_results,
+            "teardown_events": all_teardown,
+        }
+        _atomic_write_text(output_dir / "results.json", json.dumps(results, indent=2, sort_keys=True) + "\n")
+        written_files.append("results.json")
+
+        report_md = render_report_md(manifest, results)
+        _atomic_write_text(output_dir / "REPORT.md", report_md)
+        written_files.append("REPORT.md")
+
+        seal_sha256sums(output_dir, written_files)
+
+    return results
+
+
+# ---------------------------------------------------------------------------
+# CLI entrypoint
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Shared BMS B5 (Design B 16-token Block-Mean Subtraction) G8-G11 qualification harness."
+    )
+    parser.add_argument(
+        "--family",
+        required=True,
+        help="Target BMS B5 model family (e.g. qwen4_moe, qwen3_8, lfm3, muse_spark, glm5, kimi_k3, hy4, ernie55_flash)",
+    )
+    parser.add_argument(
+        "--config",
+        default="cuteafd.config",
+        help="Serving configuration file defining MODEL_ID, topology, and ports (default: cuteafd.config)",
+    )
+    parser.add_argument(
+        "--wip",
+        "--wip-slot",
+        dest="wip",
+        required=True,
+        help="WIP slot name built by ./wip.sh --slot <slot> --role both (shared across all matched arms)",
+    )
+    parser.add_argument(
+        "--bms-format",
+        default=None,
+        help="Candidate BMS format(s), comma-separated (default: family default, e.g. i4m or i8:i4m)",
+    )
+    parser.add_argument(
+        "--baseline-format",
+        default=None,
+        help="Baseline non-BMS KV format for G10/G11 comparison (default: family default, e.g. fp8 or i8)",
+    )
+    parser.add_argument(
+        "--host-role",
+        default="correctness-indicative",
+        choices=VALID_HOST_ROLES,
+        help="RFC #402 Q7 host role provenance (default: correctness-indicative)",
+    )
+    parser.add_argument(
+        "--exclusive",
+        action="store_true",
+        help="Attest exclusive host ownership (required for --host-role formal-sm121 per RFC #402 Q7)",
+    )
+    parser.add_argument(
+        "--stages",
+        default="all",
+        help="Stages to run: 'all' or comma-separated subset of g8-invariance,g9-prefix-host,g10-fidelity-memory,g11-matched-ab",
+    )
+    parser.add_argument(
+        "--nonce-seed",
+        default=None,
+        help="Explicit CUTEAFD_BENCH_NONCE_SEED (falls back only to env CUTEAFD_BENCH_NONCE_SEED)",
+    )
+    parser.add_argument("--repeats", type=int, default=1, help="Number of matched A/B pairs in G11 (default: 1)")
+    parser.add_argument("--no-interleave", action="store_true", help="Disable AB/BA alternation across G11 repeats")
+    parser.add_argument(
+        "--batch-widths",
+        default="1,4,16,64",
+        help="Comma-separated G8 decode batch widths within legal DECODE_ROWS<=64 (default: 1,4,16,64)",
+    )
+    parser.add_argument(
+        "--g8-speculator",
+        default=None,
+        help="Optional speculator mode for G8 spec==decode check (default: family-dependent; 'off' disables spec arm)",
+    )
+    parser.add_argument("--g8-prompts", type=int, default=3, help="Number of greedy prompts per G8 width check")
+    parser.add_argument(
+        "--speculator",
+        default=None,
+        help="Optional matched SPECULATOR setting for both G11 arms (default: 'off' on native-MTP families, config default otherwise)",
+    )
+    parser.add_argument(
+        "--host-cache-bytes",
+        default="4GiB",
+        help="HOST_CACHE_BYTES for G9 host-offload qualification (byte size or 'auto'; non-zero required for G9)",
+    )
+    parser.add_argument("--g9-prefix-chars", type=int, default=12000, help="Target prefix char length for G9")
+    parser.add_argument("--g9-eviction-fillers", type=int, default=4, help="Cold eviction filler prompts for G9")
+    parser.add_argument("--g9-pool-tokens", type=int, default=None, help="Optional POOL_TOKENS cap for G9")
+    parser.add_argument("--g9-prefix-entries", type=int, default=None, help="Optional PREFIX_CACHE_ENTRIES for G9")
+    parser.add_argument(
+        "--g9-skip-chunk1-ref",
+        action="store_true",
+        help="Skip separate cold chunk-1 reference arm in G9 (keeps within-arm seed/repeat/host-restore checks)",
+    )
+    parser.add_argument(
+        "--golden-prompt-lens",
+        default="64,65,128,8192",
+        help="Comma-separated G10 golden N=1 vs N prompt boundary lengths (default: 64,65,128,8192)",
+    )
+    parser.add_argument(
+        "--golden-command",
+        default=None,
+        help="Optional shell command template for G10 golden N=1 vs N boundary checks ({prompt_len}, {bms_format}, {kv_flag}, {family}, {wip_slot})",
+    )
+    parser.add_argument(
+        "--fidelity-tier",
+        default="standard",
+        choices=VALID_FIDELITY_TIERS,
+        help="Fidelity tier passed to `cuteafd fidelity run` in G10 (default: standard, emits fidelity.rs verdict())",
+    )
+    parser.add_argument("--cuteafd-bin", default="cuteafd", help="Path to cuteafd binary for G10 fidelity scoring")
+    parser.add_argument(
+        "--fidelity-baseline-json",
+        default=None,
+        help="Optional pre-generated baseline fidelity.rs verdict JSON for G10 offline/reuse scoring",
+    )
+    parser.add_argument(
+        "--fidelity-candidate-json",
+        default=None,
+        help="Optional pre-generated candidate BMS fidelity.rs verdict JSON for G10 offline/reuse scoring",
+    )
+    parser.add_argument("--g11-prompts", type=int, default=4, help="Number of deterministic greedy prompts per G11 arm")
+    parser.add_argument("--max-tokens", type=int, default=64, help="Max greedy generated tokens per prompt (default: 64)")
+    parser.add_argument(
+        "--strict-like-for-like",
+        action="store_true",
+        help="Mark G11 pair CONFOUNDED (in addition to not-like-for-like warning) when BMS vs baseline text differs",
+    )
+    parser.add_argument("--base-url", default=None, help="Override HTTP base URL (default derived from config ADDR)")
+    parser.add_argument(
+        "--memory-endpoint",
+        default="/v1/memory",
+        help="Primary memory ledger HTTP path (falls back to /v1/stats and /console/memory)",
+    )
+    parser.add_argument("--api-key-file", default=None, help="Optional API key file for Bearer auth")
+    parser.add_argument("--console-secret-file", default=None, help="Optional console secret file for /console/memory")
+    parser.add_argument("--model-id", default=None, help="Override MODEL_ID from config")
+    parser.add_argument("--model-revision", default=None, help="Override MODEL_REVISION from config")
+    parser.add_argument("--instance", default=None, help="Override INSTANCE container namespace from config")
+    parser.add_argument("--hosts", default=None, help="Optional comma-separated Spark host override")
+    parser.add_argument("--peer-ips", default=None, help="Optional comma-separated Spark Lane-A IP override")
+    parser.add_argument("--locks", default=None, help="Explicit comma-separated PeerSwarm hardware locks")
+    parser.add_argument("--ready-timeout-s", type=float, default=900.0)
+    parser.add_argument("--request-timeout-s", type=float, default=300.0)
+    parser.add_argument("--max-throttle-fraction", type=float, default=0.10)
+    parser.add_argument("--strict-zero-power-cap", action="store_true")
+    parser.add_argument("--max-host-load-ratio", type=float, default=0.0)
+    parser.add_argument("--memory-leak-tolerance-bytes", type=int, default=0)
+    parser.add_argument(
+        "--dry-run-fail-closed",
+        action="store_true",
+        help="Run G8 runtime refusal checks (MTP+BMS, DECODE_ROWS>64) via --dry-run (default)",
+    )
+    parser.add_argument(
+        "--live-fail-closed",
+        action="store_true",
+        help="Run G8 runtime refusal checks (MTP+BMS, DECODE_ROWS>64) via live ./run.sh --restart with guaranteed stop",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        required=True,
+        help="Output directory for manifest.json, stage receipts, results.json, REPORT.md, and SHA256SUMS",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print exact planned launch commands, env wiring, host-role provenance, and seeds as JSON without touching Docker/SSH/GPUs",
+    )
+    parser.add_argument(
+        "--allow-unleased",
+        action="store_true",
+        help="Bypass PEERSWARM_LOCKS_HELD check (never use on shared fleet hardware)",
+    )
+    return parser
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    repo_root: Path | None = None,
+    http_client: ServeHttpClient | None = None,
+    run_subprocess: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    resolved_root = REPO_ROOT if repo_root is None else repo_root
+    session_id = f"bms-qual-{os.getpid()}-{int(time.time())}-{secrets.token_hex(4)}"
+    try:
+        plan = build_bms_qual_plan(args, session_id=session_id, repo_root=resolved_root)
+    except (ValueError, FileNotFoundError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.dry_run:
+        print(json.dumps(asdict(plan), indent=2, sort_keys=True))
+        return 0
+
+    if not args.allow_unleased:
+        try:
+            check_enclosing_lease(plan.required_locks)
+        except RuntimeError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+
+    def _on_signal(signum: int, _frame: Any) -> None:
+        raise KeyboardInterrupt(f"received signal {signum}")
+
+    prev_sigterm = signal.signal(signal.SIGTERM, _on_signal)
+    try:
+        api_key = read_api_key(args.api_key_file, plan.topology.api_key_file)
+        results = run_qualification(
+            plan,
+            api_key=api_key,
+            console_secret_file=args.console_secret_file,
+            http_client=http_client,
+            repo_root=resolved_root,
+            run_subprocess=subprocess.run if run_subprocess is None else run_subprocess,
+        )
+    finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
+
+    if results.get("interrupted"):
+        return 130
+    return 0 if results["overall_verdict"] == "PASS" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
