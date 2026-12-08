@@ -7,7 +7,7 @@ use clap::{CommandFactory, FromArgMatches, Parser};
 use cuteafd_loader::placement::{
     families::qwen4::moe_plan::{CorePrograms, ExpertPrograms, Model, MoeExecution, MountMode, ProgramKit, QwenMoe},
     inventory::{ArchContext, PRO_TOTAL_BYTES, loaded_code_allowance},
-    planner::{Baseline, Budget, DriverPageTableModel, EmbeddingHome, Location, ResolvedPlan, serving::BlasHead},
+    planner::{Baseline, Budget, Device, Domain, DriverPageTableModel, EmbeddingHome, Location, ResolvedPlan, serving::BlasHead},
 };
 use std::path::{Path, PathBuf};
 
@@ -196,6 +196,51 @@ fn prepare(args: &GoldenArgs, ticket: &Ticket) -> Result<(Model, MoeStartupPlan,
     Ok((model, plan, reference))
 }
 
+fn require_dry_budgets(budgets: &[Budget], rtx: usize, sparks: usize) -> Result<()> {
+    use std::collections::BTreeSet;
+    // One physical host budget owns both host/pinned domains; each coordinator
+    // and Spark has its own singleton domain budget. No duplicate/mixed groups.
+    let mut expected = BTreeSet::from([BTreeSet::from([Location::HOST, Location::PINNED])]);
+    for rank in 0..rtx {
+        expected.insert(BTreeSet::from([Location::coordinator(u8::try_from(rank)?)]));
+    }
+    for rank in 0..sparks {
+        expected.insert(BTreeSet::from([Location { device: Device::Spark(u8::try_from(rank)?), domain: Domain::Managed }]));
+    }
+    ensure!(!budgets.is_empty() && budgets.len() == expected.len(),
+        "dry-run requires exactly one budget per physical host/coordinator/Spark device");
+    let mut ids = BTreeSet::new();
+    for budget in budgets {
+        ensure!(matches!(&budget.baseline, Baseline::Forecast { assumed: true, source, .. } if !source.trim().is_empty()),
+            "dry-run budgets must be explicitly labelled assumed forecasts, never physical samples");
+        ensure!(!budget.id.trim().is_empty() && ids.insert(budget.id.as_str()),
+            "dry-run budgets require distinct nonempty IDs");
+        let locations: BTreeSet<_> = budget.locations.iter().copied().collect();
+        ensure!(locations.len() == budget.locations.len() && expected.remove(&locations),
+            "dry-run requires unique exact host/coordinator/Spark location groups");
+    }
+    ensure!(expected.is_empty(), "dry-run is missing an admitted device budget");
+    Ok(())
+}
+
+fn verify_public_mode(args: &EngineArgs, cfg: &Qwen4Config, plan: &MoeStartupPlan) -> Result<()> {
+    let public = super::validate_moe_startup_args(args, cfg, plan.shape.mount_mode);
+    match plan.shape.embedding_home {
+        EmbeddingHome::HostPinned => {
+            let error = public.err().context("public startup unexpectedly accepts HostPinned")?;
+            ensure!(error.to_string().contains("--embedding-placement host is unsupported until physical qualification"),
+                "public HostPinned refused for an unrelated reason: {error:#}");
+        }
+        EmbeddingHome::Device(0) => {
+            let public = public.context("private GPU control must remain an ordinary legal public startup")?;
+            ensure!(public.shape == plan.shape && public.devices == plan.devices,
+                "private GPU control changed ordinary public startup shape");
+        }
+        _ => anyhow::bail!("unexpected private embedding home"),
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "CPU-only real sealed checkpoint/reference/role forecast; needs private ticket"]
 fn host_embedding_qualification_dry_run() -> Result<()> {
@@ -204,8 +249,7 @@ fn host_embedding_qualification_dry_run() -> Result<()> {
     let (model, mut plan, _) = prepare(&args, &ticket)?;
     let (expert, core) = verify_kit(&args.engine, &ticket, &plan, false)?;
     model.resolve_live_core(&mut plan.shape, args.engine.decode_graph_buckets.into(), true, true, &expert, &core)?;
-    ensure!(ticket.dry_budgets.iter().all(|b| matches!(b.baseline, Baseline::Forecast { assumed: true, .. })),
-        "dry-run budgets must be explicitly labelled assumed forecasts, never physical samples");
+    require_dry_budgets(&ticket.dry_budgets, plan.shape.rtx, plan.shape.sparks)?;
     let arch = ArchContext::for_device("sm_120", PRO_TOTAL_BYTES);
     let code = (0..plan.shape.rtx).map(|rank| {
         let selected = model.selected_programs(&plan.shape, &expert, &core, rank)?;
@@ -215,11 +259,9 @@ fn host_embedding_qualification_dry_run() -> Result<()> {
     let solved = recipe.forecast()?;
     let exec = recipe.execution(&solved)?;
     verify_admitted(&plan, &solved, &exec)?;
-    // The normal startup must continue to reject the very same HostPinned request.
-    if plan.shape.embedding_home == EmbeddingHome::HostPinned {
-        ensure!(super::validate_moe_startup_args(&args.engine, model.geometry(), plan.shape.mount_mode).is_err(),
-            "public startup unexpectedly accepts HostPinned");
-    }
+    // HostPinned is private-only; GPU0 is intentionally a legal public control.
+    // Assert the same request in both arms, including the exact refusal reason.
+    verify_public_mode(&args.engine, model.geometry(), &plan)?;
     println!("qualification forecast only: no CUDA, no physical claim");
     Ok(())
 }
@@ -257,15 +299,129 @@ fn host_embedding_qualification_physical() -> Result<()> {
     crate::shared::memory_report::finish(result)
 }
 
+fn valid_graphless_args() -> Result<EngineArgs> {
+    let args = Invocation::try_parse_from(["qual", "--snapshot", "/unused", "--native-lib", "/unused",
+        "--golden", "/unused", "--local-experts", "--embedding-placement", "host",
+        "--device", "0", "--decode-graphs", "false", "--decode-graph-buckets", "off",
+        "--prefill-packing", "exact", "--core-view", "original", "--gqa-kv-cache", "fp8",
+        "--mtp", "0", "--max-context-tokens", "32768", "--pool-tokens", "32768",
+        "--prefill-units", "128", "--prefill-waves", "1", "--rtx-expert-layers", "all"])?;
+    Ok(args.golden.engine)
+}
+
 #[test]
 fn host_embedding_qualification_guard_requires_explicit_controls() -> Result<()> {
-    let args = Invocation::try_parse_from(["qual", "--snapshot", "/unused", "--native-lib", "/unused",
-        "--golden", "/unused", "--local-experts", "--embedding-placement", "host"])?;
-    assert!(require_graphless(&args.golden.engine).is_err());
-    let mut engine = args.golden.engine;
-    engine.decode_graphs = false;
-    assert!(require_graphless(&engine).is_err(), "Auto is not explicit graph-off");
-    engine.decode_graph_buckets = crate::shared::decode_graph::DecodeGraphBuckets::Off;
-    assert!(require_graphless(&engine).is_err(), "unpinned geometry accepted");
+    use crate::shared::{decode_graph::DecodeGraphBuckets, prefill_packing::PackingMode};
+    use cuteafd_loader::plan::{checkpoint::CoreView, encoder::{EncoderKind, EncoderPlacement}};
+    let valid = valid_graphless_args()?;
+    require_graphless(&valid)?;
+    let reject = |label: &str, change: fn(&mut EngineArgs), expected: &str| {
+        let mut args = valid.clone();
+        change(&mut args);
+        let error = require_graphless(&args).expect_err(label).to_string();
+        assert_eq!(error, expected, "{label}");
+    };
+    let graph = "qualification requires --decode-graphs false --decode-graph-buckets off";
+    let mode = "qualification is graphless original BF16 core/FP8 KV, exact packing, text-only, MTP off";
+    let geometry = "qualification requires the same checkpoint and explicit context, pool, unit/waves and onboarding";
+    reject("graphs on", |a| a.decode_graphs = true, graph);
+    reject("Auto is not graph-off", |a| a.decode_graph_buckets = DecodeGraphBuckets::Auto, graph);
+    reject("bucket on", |a| a.decode_graph_buckets = DecodeGraphBuckets::On, graph);
+    reject("native MTP", |a| a.mtp = 1, mode);
+    reject("vision", |a| a.serving_encoder = Some(EncoderPlacement {
+        kind: EncoderKind::Rtx { gpu: 0 }, weights: 1, scratch: 0, replicas: vec![],
+        reason: "test control".into(), shortfall: 0,
+    }), mode);
+    reject("media weights", |a| a.planner_media_weights = Some((0, cuteafd_loader::placement::ResidentWeights(1))), mode);
+    reject("media cache", |a| a.planner_media_cache_bytes = 1, mode);
+    reject("different KV", |a| a.kv_format = cuteafd_core::GqaRowServingLayout::Bf16, mode);
+    reject("compact core", |a| a.core_view = CoreView::K8Compact, mode);
+    reject("unrestricted packing", |a| a.prefill_packing = PackingMode::Unrestricted, mode);
+    reject("other experts checkpoint", |a| a.experts_snapshot = Some("/other".into()), geometry);
+    reject("auto context", |a| a.max_context = 0, geometry);
+    reject("auto pool", |a| a.pool_tokens = 0, geometry);
+    reject("auto unit", |a| a.prefill_units = None, geometry);
+    reject("auto waves", |a| a.prefill_waves = 0, geometry);
+    reject("missing onboarding", |a| a.onboard = None, geometry);
+    Ok(())
+}
+
+#[test]
+fn host_embedding_qualification_public_and_private_modes_are_distinct() -> Result<()> {
+    use crate::shared::token_io::EmbedPlacement;
+    let hf = serde_json::from_str(include_str!("../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"))?;
+    let cfg = Qwen4Config::from_moe_hf(&hf)?;
+    let mut args = valid_graphless_args()?;
+    let host = validate_moe_startup_args_for(&args, &cfg, MountMode::DirectMount,
+        MoeStartupMode::GraphlessEmbeddingQualification)?;
+    assert_eq!(host.shape.embedding_home, EmbeddingHome::HostPinned);
+    verify_public_mode(&args, &cfg, &host)?;
+    args.token_io.embed_placement = EmbedPlacement::Gpu;
+    let gpu = validate_moe_startup_args_for(&args, &cfg, MountMode::DirectMount,
+        MoeStartupMode::GraphlessEmbeddingQualification)?;
+    assert_eq!(gpu.shape.embedding_home, EmbeddingHome::Device(0));
+    verify_public_mode(&args, &cfg, &gpu)?;
+    // Only the private qualification excludes graphful GPU0. The ordinary
+    // public path must keep its existing graph-on GPU semantics.
+    args.decode_graphs = true;
+    let error = validate_moe_startup_args_for(&args, &cfg, MountMode::DirectMount,
+        MoeStartupMode::GraphlessEmbeddingQualification).err().context("private graphful GPU0 accepted")?;
+    assert_eq!(error.to_string(), "qualification requires --decode-graphs false --decode-graph-buckets off");
+    let ordinary = super::validate_moe_startup_args(&args, &cfg, MountMode::DirectMount)?;
+    assert!(ordinary.shape.graphs && ordinary.shape.embedding_home == EmbeddingHome::Device(0));
+    Ok(())
+}
+
+#[test]
+fn host_embedding_qualification_dry_budget_groups_are_exact() -> Result<()> {
+    let budget = |id: &str, locations: Vec<Location>| Budget {
+        id: id.into(), locations, physical_bytes: 1 << 30, logical_bytes: 1 << 30, headroom: 0,
+        baseline: Baseline::Forecast { occupied: 0, source: "assumed test budget".into(), assumed: true },
+    };
+    let valid = vec![
+        budget("host", vec![Location::HOST, Location::PINNED]),
+        budget("rtx0", vec![Location::coordinator(0)]),
+        budget("rtx1", vec![Location::coordinator(1)]),
+        budget("spark0", vec![Location { device: Device::Spark(0), domain: Domain::Managed }]),
+        budget("spark1", vec![Location { device: Device::Spark(1), domain: Domain::Managed }]),
+    ];
+    require_dry_budgets(&valid, 2, 2)?;
+    require_dry_budgets(&valid[..2], 1, 0)?;
+    let count = "exactly one budget per physical";
+    let group = "unique exact host/coordinator/Spark location groups";
+    let label = "explicitly labelled assumed forecasts";
+    let reject = |budgets: &[Budget], expected: &str| {
+        let error = require_dry_budgets(budgets, 2, 2).unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+    };
+    reject(&[], count);
+    reject(&valid[1..], count);
+    let mut invalid = valid.clone();
+    invalid.push(budget("extra", vec![Location::coordinator(2)]));
+    reject(&invalid, count);
+    invalid = valid.clone();
+    invalid[2].locations = invalid[1].locations.clone();
+    reject(&invalid, group);
+    invalid = valid.clone();
+    invalid[0].locations.push(Location::HOST);
+    reject(&invalid, group);
+    invalid = valid.clone();
+    invalid[0].locations = vec![Location::HOST];
+    reject(&invalid, group);
+    invalid = valid.clone();
+    invalid[4].locations = vec![Location { device: Device::Spark(2), domain: Domain::Managed }];
+    reject(&invalid, group);
+    invalid = valid.clone();
+    invalid[2].id = invalid[1].id.clone();
+    reject(&invalid, "distinct nonempty IDs");
+    invalid = valid.clone();
+    invalid[0].baseline = Baseline::Forecast { occupied: 0, source: " ".into(), assumed: true };
+    reject(&invalid, label);
+    invalid = valid.clone();
+    invalid[2].baseline = Baseline::Forecast { occupied: 0, source: "unassumed".into(), assumed: false };
+    reject(&invalid, label);
+    invalid = valid.clone();
+    invalid[4].baseline = Baseline::Sampled { free: 1, phase: cuteafd_loader::placement::planner::Phase::Load, source: "sample".into() };
+    reject(&invalid, label);
     Ok(())
 }
