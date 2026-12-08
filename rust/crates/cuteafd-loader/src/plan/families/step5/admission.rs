@@ -729,6 +729,54 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CPU-only: requires the installed Step-5 K8 MC coordinator headers"]
+    fn real_step5_prepared_bms_owners_follow_complete_call_rows() -> Result<()> {
+        use crate::plan::checkpoint::{CheckpointView, CoreView};
+        use cuteafd_core::GqaPlaneServingLayout as F;
+        let path = std::env::var_os("CUTEAFD_STEP5_PREPARED_SNAPSHOT")
+            .context("CUTEAFD_STEP5_PREPARED_SNAPSHOT is required")?;
+        let view = CheckpointView::select(std::path::Path::new(&path), CoreView::K8Compact)?;
+        let checkpoint = Checkpoint::coordinator_view(&view, false, true)?;
+        ensure!(checkpoint.missing_shards.is_empty() && !checkpoint.tensors.is_empty(),
+            "Step-5 real coordinator header inventory is incomplete");
+        for ranks in [1, 2] {
+            for format in [F::I4m, F::I8I4m] {
+                let mut input = inputs(ranks);
+                input.inventory.spark_ranks = ranks * 3;
+                input.rows = 512;
+                input.unit = 256;
+                input.waves = 2;
+                input.full_format = format;
+                input.kv_format = F::Fp8;
+                let admitted = admit_mtp(&checkpoint, &input, 3)?;
+                let mut mirrored_ranks = 0;
+                for rank in 0..ranks {
+                    let Some(bms) = admitted.cache.bms_rank(rank, input.sequences, input.rows.min(64),
+                        input.unit_rows(), input.rows)? else { continue };
+                    mirrored_ranks += 1;
+                    let banks = bms.seal_list;
+                    assert_eq!(banks.prefill_bytes, 8 * (16 + 512 / 64));
+                    assert_eq!(banks.commit_bytes, 8 * 16);
+                    for (kind, bytes) in [("prefill", banks.prefill_bytes), ("commit", banks.commit_bytes)] {
+                        let id = format!("step5.host.upload.bms_seal_{kind}.{rank}");
+                        let owner = admitted.solved.facts.allocations.iter().find(|owner| owner.id == id)
+                            .with_context(|| format!("missing real Step-5 mirror {id}"))?;
+                        assert_eq!(owner.bytes, bytes);
+                        assert_eq!(owner.location, crate::placement::planner::Location::PINNED);
+                    }
+                    let device = admitted.placement.items[rank].iter().filter(|item|
+                        item.group == cuteafd_core::KV_BMS_SEAL_LIST_OWNER).map(|item| item.bytes).sum::<u64>();
+                    assert_eq!(device, banks.bytes()?);
+                }
+                assert!(mirrored_ranks > 0);
+                eprintln!("real Step-5 {format:?} TP{ranks}: {} headers, {mirrored_ranks} CSA ranks, bank 192+128 B per rank, CUDA_initialized=false",
+                    checkpoint.tensors.len());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn independent_step5_records_admit_exact_owned_pages_rings_and_staging() -> Result<()> {
         use cuteafd_core::GqaPlaneServingLayout;
         let cfg = config();

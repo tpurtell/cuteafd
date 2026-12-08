@@ -378,6 +378,7 @@ impl<'e, 'a> Step5Backend<'e, 'a> {
             let [only] = descriptors.as_slice() else { anyhow::bail!("Step-5 BMS prefill must be singleton") };
             let depth = self.depth.as_ref().context("Step-5 BMS prefill depth")?;
             ensure!(first_row <= depth.call_rows(), "Step-5 BMS prefill exceeds admitted call span");
+            only.base.checked_add(first_row).context("Step-5 BMS prefill frontier overflow")?;
             Some(super::bms::call_units(only.base, first_row, depth.unit_rows, depth.waves)?)
         } else { None };
         let bms_plan = if let Some(sealer) = self.bms {

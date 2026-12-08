@@ -227,14 +227,16 @@ impl<'e, 'a> PreparedSealer<'e, 'a> {
 impl BmsPageSealer for PreparedSealer<'_, '_> {
     fn seal(&self, site: SealSite, seals: &[BmsSeal]) -> Result<()> {
         ensure!(site == SealSite::Commit, "Step-5 prepared commit adapter cannot seal prefill");
-        let mut seen = std::collections::BTreeSet::new();
-        ensure!(seals.iter().all(|seal| usize::try_from(seal.slot).is_ok_and(|slot| slot < self.slots)
-            && seen.insert(seal.slot)), "Step-5 commit exceeds one seal per admitted slot");
-        // The scope is planned before any upload. A failed issue or finish
-        // poisons the sealer and the target cache, after draining its streams.
-        ensure!(self.stages.iter().all(|stage| stage.idle()), "Step-5 commit overlaps a target issuer");
-        let plan = self.prepared.plan_commit(seals)?;
+        // The host frontier already advanced in the scheduler's accept
+        // path. Even a pure refusal must now retire this cache rather than
+        // allow a later request to consume an unsealed committed page.
         let result = (|| {
+            let mut seen = std::collections::BTreeSet::new();
+            ensure!(seals.iter().all(|seal| usize::try_from(seal.slot).is_ok_and(|slot| slot < self.slots)
+                && seen.insert(seal.slot)), "Step-5 commit exceeds one seal per admitted slot");
+            ensure!(self.stages.iter().all(|stage| stage.idle()), "Step-5 commit overlaps a target issuer");
+            // All rank lists validate before the first upload.
+            let plan = self.prepared.plan_commit(seals)?;
             let scope = self.prepared.issue(plan)?;
             scope.seal_commit()?;
             scope.finish()
