@@ -181,7 +181,7 @@ fn budgeted_inventory_plans_carry_their_host_across_crate_boundaries() {
     for available in [0, 4 << 30] {
         let host = SimulatedHost { host_ram: (20 << 30, available), ..SimulatedHost::raptor() };
         let expected = available.saturating_sub(host.host_ram.0 / 10);
-        let report = BudgetedPlanInput::open_on(snapshot.path(), host).unwrap().plan(&options).unwrap();
+        let report = BudgetedPlanInput::open_on(snapshot.path(), host.clone()).unwrap().plan(&options).unwrap();
         assert!(report.mapped_placement.scale_bytes > 0, "fixture must exercise mapped-scale host sampling");
         assert_eq!(report.mapped_placement.host_budget_bytes, expected,
             "inventory-only plan sampled live RAM instead of the owned fixture");
