@@ -550,7 +550,7 @@ def extract_topology(
             if idx in configured_lane_a_slots:
                 spark_override_set_pairs.append((f"SPARK_{idx}_LANE_A", ""))
         if configured_lane_b_slots:
-            if peer_ips_override is None and all(h in lane_b_map for h in spark_hosts):
+            if all(h in lane_b_map for h in spark_hosts):
                 for idx, host in enumerate(spark_hosts):
                     spark_override_set_pairs.append((f"SPARK_{idx}_LANE_B", lane_b_map[host]))
                 for idx in sorted(configured_lane_b_slots):

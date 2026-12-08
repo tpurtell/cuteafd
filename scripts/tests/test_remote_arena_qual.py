@@ -2063,7 +2063,7 @@ def test_hosts_and_peer_ips_forwarding_and_fail_closed_validation(tmp_path: Path
     assert reorder_map["SPARK_2_LANE_A"] == ""
     assert reorder_map["SPARK_2_LANE_B"] == ""
 
-    # 4. --peer-ips alone (without --hosts) forwards updated SPARK_<n>_LANE_A and clears stale LANE_B.
+    # 4. --peer-ips alone (without --hosts) overrides Lane-A while preserving known LANE_B mappings.
     topo_ips_only = mod.extract_topology(
         cfg_with_lane_b,
         mod.parse_config_file(cfg_with_lane_b),
@@ -2084,9 +2084,34 @@ def test_hosts_and_peer_ips_forwarding_and_fail_closed_validation(tmp_path: Path
     assert ips_map["SPARK_0_LANE_A"] == "192.0.2.81"
     assert ips_map["SPARK_1_LANE_A"] == "192.0.2.82"
     assert ips_map["SPARK_2_LANE_A"] == "192.0.2.83"
-    assert ips_map["SPARK_0_LANE_B"] == ""
-    assert ips_map["SPARK_1_LANE_B"] == ""
-    assert ips_map["SPARK_2_LANE_B"] == ""
+    assert ips_map["SPARK_0_LANE_B"] == "198.51.100.1"
+    assert ips_map["SPARK_1_LANE_B"] == "198.51.100.2"
+    assert ips_map["SPARK_2_LANE_B"] == "198.51.100.3"
+
+    # 4b. --hosts + --peer-ips selecting unmapped hosts clears all configured LANE_B slots (all-or-none invariant).
+    topo_unmapped_lane_b = mod.extract_topology(
+        cfg_with_lane_b,
+        mod.parse_config_file(cfg_with_lane_b),
+        hosts_override="spark-new-0,spark-new-1",
+        peer_ips_override="192.0.2.91,192.0.2.92",
+    )
+    unmapped_cmd, _, _, _ = mod._make_launch_and_stop(
+        repo_root=fake_repo,
+        config_path=str(cfg_with_lane_b),
+        wip_slot="agy-unmapped",
+        topology=topo_unmapped_lane_b,
+        set_pairs=[],
+        extra_env={},
+        ready_timeout_s=60.0,
+        explicit_instance_or_hosts=True,
+    )
+    unmapped_map = dict(_extract_set_pairs(unmapped_cmd))
+    assert unmapped_map["SPARK_COUNT"] == "2"
+    assert unmapped_map["SPARK_0_LANE_A"] == "192.0.2.91"
+    assert unmapped_map["SPARK_1_LANE_A"] == "192.0.2.92"
+    assert unmapped_map["SPARK_0_LANE_B"] == ""
+    assert unmapped_map["SPARK_1_LANE_B"] == ""
+    assert unmapped_map["SPARK_2_LANE_B"] == ""
 
     # 5. build_qual_plan propagates forwarded Spark overrides to G2, G3, G4, and container probes.
     args = mod.build_parser().parse_args(
