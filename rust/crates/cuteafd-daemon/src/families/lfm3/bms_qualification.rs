@@ -399,7 +399,7 @@ fn planned_host_layout(
     Ok(layout)
 }
 
-/// One bounded retained conversation at the admitted context plus the shared
+/// Bounded retained conversations at the admitted context plus the shared
 /// geometry's prescribed overage, with no live host-memory discovery.
 fn host_probe_config(layout: &FamilyLayout) -> Result<cuteafd_hostcache::config::Config> {
     let geometry = layout.host_geometry();
@@ -1023,7 +1023,10 @@ fn bms_qualification_host_prefix_probe() -> Result<()> {
         Some(frontier),
         Some(frontier - 1..frontier),
     )?;
-    ensure!(logits.len() == f.vocab, "retained predictor row missing");
+    ensure!(
+        logits.len() == f.vocab && logits.iter().all(|x| x.is_finite()),
+        "retained predictor row missing or nonfinite"
+    );
     ensure!(
         cache.capture(
             &prefix,
@@ -1082,8 +1085,8 @@ fn bms_qualification_host_prefix_probe() -> Result<()> {
             && direct
                 .iter()
                 .zip(&resumed)
-                .all(|(a, b)| a.to_bits() == b.to_bits()),
-        "host restore scalar continuation differs"
+                .all(|(a, b)| a.is_finite() && b.is_finite() && a.to_bits() == b.to_bits()),
+        "host restore scalar continuation differs or is nonfinite"
     );
     // Evict any promoted retained entry, not the live request, before the
     // temporary mark oracle writes its owned slot.
