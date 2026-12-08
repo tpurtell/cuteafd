@@ -1746,6 +1746,43 @@ impl<'a> LocalLane<'a> {
                 Ok(())
             }
             fn attention(&mut self) -> Result<()> {
+                // Private capture runs only in an explicitly armed unit test,
+                // after both producer/DSA merge phases, before scratch reuse.
+                #[cfg(test)]
+                if super::bms::capture::armed(self.layer, self.local.rank, self.batch.rows)? {
+                    use crate::shared::placement::layers::AttentionShare;
+                    let local = self.local;
+                    let weights = local.layer(self.layer)?;
+                    ensure!(local.mla.parity() && local.mla.format() == cuteafd_core::MlaKvLayout::Fp8
+                        && weights.attention == AttentionShare::Whole && self.batch.requests == 1,
+                        "Kimi private capture requires actual full-head FP8 Context gathered prefill");
+                    let split = local.native_attention(self.layer)?;
+                    let (packed, route, kv_stride) = if split {
+                        // The pinned split RankPack emits the exact first
+                        // rows*2112 BF16 bytes in this scratch; query and DSA
+                        // own different scratch. No host projection or QDQ.
+                        let stride = if let Some(kv) = weights.native.get("mla.kv_a") {
+                            kv.layout.shape[0]
+                        } else { weights.core("mla.kv_a")?.shape[0] };
+                        (local.lane.buffer(if local.lane.layout.operands.contains_key("K6 MLA scratch") {
+                            "K6 MLA scratch" } else { "MLA producer scratch" })?, "split-k6", stride)
+                    } else {
+                        // Stock qkv occupies scratch start, query uses the
+                        // aligned following q_b region; preserve exact bytes.
+                        (self.batch.producer_scratch, "stock-bf16", 576)
+                    };
+                    let selection = if local.programs.dsa.is_some() {
+                        let owner = &self.context.ranks[local.rank];
+                        Some((owner.buffer("DSA merged indices")?,
+                            owner.metadata("DSA merged lengths", local.lane.metadata_bank)?))
+                    } else { None };
+                    super::bms::capture::record(local.stream(), local.rank, self.batch.rows,
+                        super::bms::capture::Operands {
+                            packed, q_norm: weights.buffer("mla.q_norm")?, kv_norm: weights.buffer("mla.kv_norm")?,
+                            query: self.batch.query, q_resid: self.batch.q_resid, slots: self.batch.slots,
+                            selection, route, kv_stride,
+                        })?;
+                }
                 if self.local.programs.dsa.is_some() {
                     let owner = &self.context.ranks[self.local.rank];
                     let stream = self.local.stream();

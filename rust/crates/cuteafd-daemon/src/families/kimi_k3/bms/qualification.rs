@@ -22,6 +22,7 @@ struct Capture {
     q_norm: Vec<u8>,
     kv_norm: Vec<u8>,
     query: Vec<u8>,
+    q_resid: Vec<u8>,
     selected: Option<(Vec<i32>, Vec<i32>)>,
 }
 fn i32_bytes(v: impl IntoIterator<Item=i32>) -> Vec<u8> {
@@ -35,7 +36,8 @@ impl Capture {
         let r = self.rows;
         ensure!((1..=4096).contains(&r), "Kimi BMS private fresh unit row capacity");
         ensure!(self.qkv.len() == r*2112*2 && self.q_norm.len() == 1536*2
-            && self.kv_norm.len() == 512*2 && self.query.len() == r*96*576*2,
+            && self.kv_norm.len() == 512*2 && self.query.len() == r*96*576*2
+            && self.q_resid.len() == r*1536*2,
             "Kimi BMS captured operand geometry");
         if let Some((indices, lengths)) = &self.selected {
             ensure!(indices.len() == r*2048 && lengths.len() == r, "Kimi BMS captured selection extent");
@@ -290,7 +292,11 @@ fn run(programs: &Programs<'_>, role: &KimiBmsCandidateRole, format: MlaKvLayout
     }
     for rank in &ranks {rank.stream.drain()?;}
     for name in ["attn","lse","q_resid","gathered"] {
-        ensure!(ranks[0].read(name)?==ranks[1].read(name)?,"Kimi BMS private paired {name} differs");
+        let a=ranks[0].read(name)?;
+        ensure!(a==ranks[1].read(name)?,"Kimi BMS private paired {name} differs");
+        if name=="q_resid" {
+            ensure!(a==capture.q_resid,"Kimi BMS fused writer changed real FP8-KV normalized Q residual");
+        }
     }
     // Check whole before-sealed pages including headers against compact
     // owner storage; final staged seal happens after read and is distinct.
@@ -387,7 +393,8 @@ fn native_private_fresh_bms_prefill() -> Result<()> {
     let capture=Capture{
         rows:usize::try_from(meta["rows"].as_u64().context("capture rows")?)?,
         qkv:read("packed_qkv.bf16")?, q_norm:read("q_norm.bf16")?,
-        kv_norm:read("kv_norm.bf16")?,query:read("query.bf16")?,selected,
+        kv_norm:read("kv_norm.bf16")?,query:read("query.bf16")?,
+        q_resid:read("q_resid.bf16")?,selected,
     };
     let manifest_path=PathBuf::from(std::env::var("CUTEAFD_KIMI_BMS_CANONICAL_MANIFEST")?);
     let manifest:serde_json::Value=serde_json::from_slice(&fs::read(&manifest_path)?)?;

@@ -450,3 +450,6 @@ mod tests {
 
 #[cfg(test)]
 mod qualification;
+
+#[cfg(test)]
+pub(super) mod capture;
