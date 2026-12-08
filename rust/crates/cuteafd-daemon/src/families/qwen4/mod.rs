@@ -2616,7 +2616,7 @@ fn score_moe_wide_eager(
         let mut follow_control = Vec::new();
         for (i, ((p, history), &(_, _, kept))) in placements.iter_mut().zip(histories).zip(&accepted).enumerate() {
             let start = starts[i];
-            engine.rewind(p, start, history, &window.tokens[start..start + kept]);
+            engine.rewind(p, start, history, &window.tokens[start..start + kept])?;
             let logits = engine.verify_device_ungraphed(&mut [(p, &window.tokens[start + kept..start + kept + 1])], false)?
                 .context("MoE post-commit scalar follow-up logits")?;
             follow.push(hash(&logits.to_host(engine.library)?)?);
