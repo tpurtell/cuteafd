@@ -87,8 +87,9 @@ fn score_panel(cfg:&Config,base:&str,key:&str,handle:&tokio::runtime::Handle)->R
             dataset_revision:Some(REV.into()),dataset_config:Some(CONFIG.into()),dataset_cache:Some(cfg.dataset_cache.clone()),
             rows:None,dump_dir:Some(cfg.dump_root.clone()),score_path:path.into(),verify_rows:Vec::new(),
             api_key:None,api_key_file:None};
-        let mut cleanup_error=None;
+        let cleanup_error=std::cell::RefCell::new(None::<String>);
         let run=fidelity_cli::run_with(&args,MODEL,&model_record,|request|{
+            if let Some(e)=cleanup_error.borrow().as_ref(){anyhow::bail!("previous dump cleanup failed: {e}");}
             let body=serde_json::to_vec(&request)?;
             handle.block_on(async {
                 let resp=client.post(&endpoint).bearer_auth(key).header("content-type","application/json").body(body).send().await?.error_for_status()?;
@@ -98,9 +99,12 @@ fn score_panel(cfg:&Config,base:&str,key:&str,handle:&tokio::runtime::Handle)->R
             // The canonical scorer consumed this window's raw rows. Only remove
             // our own known, newly allocated window path. No shared cleanup.
             let p=cfg.dump_root.join(format!("window-{path}-{:03}",done-1));
-            if let Err(e)=std::fs::remove_dir_all(&p){cleanup_error=Some(e);}
+            let mut first_error=cleanup_error.borrow_mut();
+            if first_error.is_none() {
+                if let Err(e)=std::fs::remove_dir_all(&p){*first_error=Some(format!("{}: {e}",p.display()));}
+            }
         })?;
-        if let Some(e)=cleanup_error {return Err(e.into());}
+        if let Some(e)=cleanup_error.into_inner() {anyhow::bail!("dump cleanup failed: {e}");}
         validate_run(&run,path)?;
         let verdict=fidelity::verdict(&run);
         write_new(&args.out,&serde_json::to_value(&run)?)?;
@@ -182,7 +186,7 @@ fn mini_fp8_swa_authenticated_standard()->Result<()> {
     write_new(&cfg.out.join("binding.json"),&provenance)?;
     let runtime=tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let actual=runtime.block_on(serve_private(args,&cfg,&key_file,&key));
-    let summary=match &actual {Ok(v)=>json!({"status":"pass","receipt":v}),Err(e)=>json!({"status":"fail","error":format!("{e:#}")})};
+    let summary=match &actual {Ok(v)=>json!({"status":"pass","scope":"path_absolute_diagnostic","precision_qualification_pass":false,"receipt":v}),Err(e)=>json!({"status":"fail","error":format!("{e:#}")})};
     write_new(&cfg.out.join("summary.json"),&summary)?;
     actual?;Ok(())
 }
