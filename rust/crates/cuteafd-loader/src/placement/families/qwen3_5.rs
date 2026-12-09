@@ -128,9 +128,10 @@ impl DrafterBytes {
         use crate::families::glm5::draft_representation::{block_dspark_paged_resident_bytes, GlmDraftRepresentation};
         let model = crate::formats::block_dspark::BlockDsparkConfig::from_json(config)?;
         ensure!(model.window.is_none(), "dense dSpark requires full-context cache");
-        let layout = model.paged_cache_layout(slots, context, PAGE_ROWS as usize, kv_cache)?;
+        let storage = crate::formats::block_dspark::DraftStorage::Paged { context_limit: context, window: None };
+        let layout = model.paged_cache_layout(storage, slots, PAGE_ROWS as usize, kv_cache)?;
         let residency = block_dspark_paged_resident_bytes(config, slots, slots, sms,
-            GlmDraftRepresentation::Bf16Only, 0, context, PAGE_ROWS as usize, kv_cache)?;
+            GlmDraftRepresentation::Bf16Only, 0, storage, PAGE_ROWS as usize, kv_cache)?;
         let host_prefetch = crate::read_safetensors_metadata(&snapshot.join("model.safetensors"))?.iter()
             .filter(|tensor| tensor.name != "embed_tokens.weight" && tensor.name != "lm_head.weight")
             .try_fold(0u64, |bytes, tensor| bytes.checked_add(tensor.byte_length))

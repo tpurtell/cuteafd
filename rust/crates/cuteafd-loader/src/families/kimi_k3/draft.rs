@@ -113,7 +113,7 @@ impl DraftLayout {
             Self::Mla(l) => ensure!(l.program().context == context
                 && l.cache().layers.iter().all(|layer| layer.slots() == slots),
                 "Kimi MLA drafter cache differs from target capacity"),
-            Self::Block(l) => ensure!(l.config.window.is_some() || l.context_capacity == context, "block drafter context differs from admission"),
+            Self::Block(l) => ensure!(!l.storage.is_paged() || l.context_capacity == context, "block drafter context differs from admission"),
             Self::BlockTp2 { ranks,lead }=>ensure!(*lead<2 && ranks.iter().all(|r|r.config.window.is_some() && r.capacity.context_slots==slots),"invalid TP2 block capacity"),
         }
         Ok(())
