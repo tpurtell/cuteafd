@@ -4296,9 +4296,6 @@ impl<'a> Qwen4Engine<'a> {
                             self.finish_ple(w)?;
                         }
                         self.enter(w, &mut cur, None, next, index + 1, rows, spec)?;
-                        if let Some(on_layer) = on_layer.as_mut() {
-                            on_layer(super::dflash_probe::PREMIX_PROBE + index, &self.download(&w.x, t * row)?)?;
-                        }
                     } else {
                         self.enter(w, &mut cur, Some(()), next, index + 1, rows, spec)?;
                     }

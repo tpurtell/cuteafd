@@ -14,7 +14,6 @@ mod programs;
 mod dual;
 mod mtp_golden;
 mod dflash;
-mod dflash_probe;
 pub(crate) mod ple;
 pub(crate) mod prefix;
 pub(crate) mod serve;
@@ -295,10 +294,6 @@ pub(crate) struct GoldenArgs {
     /// or settle only at completed cycle boundaries (`false`, refusing single-capture aggregate attribution).
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set, requires = "graph_census_trial_cap")]
     pub graph_census_isolate_captures: bool,
-    /// Bring-up: greedy-decode this many tokens after `prompt.txt` and replay the drafter
-    /// (`--draft`) against them for every candidate tap source.
-    #[arg(long)]
-    pub draft_replay: Option<usize>,
 }
 
 /// Every engine startup refuses an external drafter it would not load: `--draft` drafts for
@@ -2289,9 +2284,6 @@ fn golden(mut args: GoldenArgs) -> Result<()> {
         }
         if let Some(dir) = &args.mtp_oracle {
             return mtp_golden::mtp_oracle(&args, &opened, engine, dir);
-        }
-        if let Some(count) = args.draft_replay {
-            return dflash_probe::tap_probe(&args, &opened, engine, count);
         }
         if let Some(count) = args.spec_decode {
             return mtp_golden::spec_decode(&args, &opened, engine, count, args.engine.mtp, moe_reference.as_ref());
