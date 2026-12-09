@@ -186,7 +186,7 @@ fn run(mut args: GoldenArgs) -> Result<()> {
         encoder_plan_hash: None,
         encoder_revision: None,
     };
-    let (mut execution, _inputs, admitted, _encoding, _media) = super::startup::whole(
+    let (mut execution, inputs, admitted, _encoding, _media) = super::startup::whole(
         &library,
         &programs,
         &view,
@@ -221,9 +221,11 @@ fn run(mut args: GoldenArgs) -> Result<()> {
     let draft = execution.draft.iter().flat_map(|binding| binding.golden_owners()).collect();
     let kv_records = crate::shared::golden_kv::records(target, swa, draft);
     crate::shared::golden_kv::emit(&kv_records, cfg.text.unpadded_vocab_size)?;
+    #[cfg(not(test))]
+    let _ = &inputs;
     #[cfg(test)]
     if args.private_swa_checks {
-        return private_qualification::check(&args, &tokens, &library, &mut execution, _inputs.host_prefix.quota_bytes, admitted.solved.served_context() as usize);
+        return private_qualification::check(&args, &tokens, &library, &mut execution, inputs.host_prefix.quota_bytes, admitted.solved.served_context() as usize);
     }
     if let Some(oracle) = &args.draft_oracle {
         let binding = execution.draft.as_ref().ok_or_else(|| anyhow::anyhow!("Mini draft oracle missing body"))?;

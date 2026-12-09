@@ -104,8 +104,10 @@ fn widths(e:&mut Execution<'_>,family:&MiniPrefix<'_>,tokens:&[u32],n:usize,lib:
 fn mixed_slots(e:&mut Execution<'_>,family:&MiniPrefix<'_>,tokens:&[u32],lib:&NativeLibrary,receipt:&mut File)->Result<()> {
     ensure!(e.requests.cache.layout.sequences>=16,"16 admitted slots required");
     let sites=e.draft.as_ref().context("mixed verify drafter")?.sites.clone();
-    let mut capture=None;
     for slots in [15usize,16] {
+        // A distinct slot-count shape may capture once. Only steady-state
+        // repetitions of this exact admitted slot/row shape must not recapture.
+        let mut capture=None;
         let mut expected=Vec::new();
         let counts:Vec<_>=(0..slots).map(|i|40/slots+usize::from(i<40%slots)).collect();
         for (i,&count) in counts.iter().enumerate() {
@@ -149,8 +151,20 @@ fn bytes(lib:&NativeLibrary,b:Buffer)->Result<Vec<u8>> {
     lib.copy_d2h_quiescent(&mut out,b)?;Ok(out)
 }
 fn digest(v:&[u8])->String {format!("{:x}",Sha256::digest(v))}
-fn owner_receipt(e:&Execution<'_>,family:&MiniPrefix<'_>,p:&Placement,lib:&NativeLibrary,mark:MarkSlot)->Result<Value> {
+fn owner_receipt(e:&Execution<'_>,family:&MiniPrefix<'_>,p:&Placement,lib:&NativeLibrary,
+    cache:&PrefixCache<HostCopyEngine<'_>>)->Result<Value> {
+    // The immutable borrow excludes cache capture/admit/evict throughout
+    // this entire scratch mark use. No private reservation API is needed:
+    // assert the real arena is entirely idle immediately before writing slot 0.
+    // All family readers have drained, and completed host stores own no mark.
+    family.drain().map_err(|err|anyhow::anyhow!("{err}"))?;
     let bank=&e.requests.cache;
+    let idle=cache.stats();
+    ensure!(cache.settled() && idle.marks_in_use==0 && idle.mark_slots==bank.mark_slots() &&
+        idle.mark_slots>0 && idle.entries_prompt==0 && idle.entries_turn==0 &&
+        idle.host.as_ref().is_some_and(|h|h.stores_issued==h.stores_completed && h.stores_failed==0),
+        "receipt scratch mark is not exclusively idle");
+    let mark=MarkSlot(0);
     family.capture(mark,p,p.len).map_err(|err|anyhow::anyhow!("{err}"))?;
     family.drain().map_err(|err|anyhow::anyhow!("{err}"))?;
     let m=bytes(lib,bank.mark(mark.0 as usize)?)?;
@@ -181,8 +195,7 @@ fn restore(e:&mut Execution<'_>,family:&MiniPrefix<'_>,tokens:&[u32],n:usize,lib
     let mut original=cache.admit(family,&tokens[..n],n+9,false,|pages|placement(0,pages))?.placement;
     let after=prefill(e,&mut original,&tokens[..n],lib)?;
     // Before cache capture owns staging marks, inspect full real mark (target+drafter).
-    ensure!(cache.stats().marks_in_use==0,"unexpected retained mark before receipt");
-    let expected=owner_receipt(e,family,&original,lib,MarkSlot(0))?;
+    let expected=owner_receipt(e,family,&original,lib,&cache)?;
     ensure!(cache.capture(family,SnapshotKind::Prompt,&tokens[..n],&original,after)?,"actual capture not retained");
     cache.release(family,&original.units)?;
     // Actual cache eviction path must consume clean pending host copy and remove all device entries.
@@ -200,8 +213,7 @@ fn restore(e:&mut Execution<'_>,family:&MiniPrefix<'_>,tokens:&[u32],n:usize,lib
     ensure!(restored.len==n && restored.state_len==n,"host restored live frontier differs");
     // Retire cache entries first; the active request still pins its pages.
     cache.clear(family)?;cache.tick();
-    ensure!(cache.stats().marks_in_use==0,"receipt mark still owned by retained entry");
-    let actual=owner_receipt(e,family,&restored,lib,MarkSlot(0))?;
+    let actual=owner_receipt(e,family,&restored,lib,&cache)?;
     ensure!(actual==expected,"host restored exact owner bytes differ");
     let resumed=append(e,&mut restored,&tokens[n..n+8],lib,false)?;
     cache.release(family,&restored.units)?;
