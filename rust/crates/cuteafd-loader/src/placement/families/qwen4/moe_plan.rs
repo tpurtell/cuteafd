@@ -797,6 +797,15 @@ impl MoeDrafter {
     /// The program family of [`Self::program_names`].
     pub const PROGRAM_FAMILY: &'static str = "draft_bf16";
 
+    /// The drafter's `config.json`, read once per plan: its programs and its owners come from
+    /// the same parsed value.
+    pub fn read_config(snapshot: &Path) -> Result<serde_json::Value> {
+        let path = snapshot.join("config.json");
+        serde_json::from_slice(&fs::read(&path)
+            .with_context(|| format!("read Qwen4 DFlash2 drafter config {}", path.display()))?)
+            .with_context(|| format!("parse Qwen4 DFlash2 drafter config {}", path.display()))
+    }
+
     /// The coordinator programs a drafter of `config` loads beside the target's own.
     pub fn program_names(config: &serde_json::Value) -> Result<Vec<String>> {
         let draft = crate::families::glm5::draft_physical::GlmDflashConfig::from_value(config)?;
@@ -5466,6 +5475,15 @@ pub(crate) mod tests {
         assert_eq!(with_draft.names.len(), target.names.len() + names.len());
         assert!(names.iter().all(|name| with_draft.names.contains(name)) && with_draft.module_bytes() >= target.module_bytes());
         assert_eq!(with_draft.clone().with_names(&[MoeDrafter::PROGRAM_FAMILY], names.iter().map(String::as_str)), with_draft);
+        // One read serves the programs and the owners; a missing or malformed config names its path.
+        let snapshot = tempfile::tempdir()?;
+        let missing = MoeDrafter::read_config(snapshot.path()).unwrap_err();
+        assert!(format!("{missing:#}").contains(&snapshot.path().join("config.json").display().to_string()));
+        fs::write(snapshot.path().join("config.json"), b"{ not json")?;
+        let malformed = format!("{:#}", MoeDrafter::read_config(snapshot.path()).unwrap_err());
+        assert!(malformed.contains("parse") && malformed.contains(&snapshot.path().display().to_string()));
+        fs::write(snapshot.path().join("config.json"), serde_json::to_vec(&config)?)?;
+        assert_eq!(MoeDrafter::read_config(snapshot.path())?, config);
         // A wider ring costs the drafter, never the target.
         let bf16 = MoeDrafter::new(model.geometry(), &config, sequences, sequences, 188,
             cuteafd_core::GqaPlaneKvLayout::Bf16)?;

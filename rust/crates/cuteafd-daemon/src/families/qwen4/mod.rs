@@ -1607,14 +1607,10 @@ impl Opened {
         }
         let selected = |name: &str| selected_core.contains(name);
         // An external drafter's projection programs load beside the target's verified core.
-        let draft_programs = match &args.draft {
-            Some(draft) => {
-                let config: serde_json::Value = serde_json::from_slice(&std::fs::read(draft.join("config.json"))
-                    .with_context(|| format!("read DFlash2 drafter config in {}", draft.display()))?)?;
-                cuteafd_loader::placement::families::qwen4::moe_plan::MoeDrafter::program_names(&config)?
-            }
-            None => Vec::new(),
-        };
+        use cuteafd_loader::placement::families::qwen4::moe_plan::MoeDrafter;
+        // One parsed drafter config serves its programs here and its admitted owners below.
+        let draft_config = args.draft.as_deref().map(MoeDrafter::read_config).transpose()?;
+        let draft_programs = draft_config.as_ref().map(MoeDrafter::program_names).transpose()?.unwrap_or_default();
         let attn_plan = attention_plan(args, plan.mtp)?;
         let mut programs = Vec::with_capacity(devices.len());
         for &device in &devices {
@@ -1797,14 +1793,11 @@ impl Opened {
         };
         let recipe = QwenMoe::new(&model, &plan.shape, budgets, &expert_programs, &core_programs, pending_code, head)?
             .with_encoders(encoders);
-        let recipe = match &args.draft {
-            Some(draft) => {
-                let config: serde_json::Value = serde_json::from_slice(&std::fs::read(draft.join("config.json"))
-                    .with_context(|| format!("read DFlash2 drafter config in {}", draft.display()))?)?;
+        let recipe = match &draft_config {
+            Some(config) => {
                 let sequences = usize::try_from(plan.shape.sequences)?;
-                recipe.with_drafter(cuteafd_loader::placement::families::qwen4::moe_plan::MoeDrafter::new(
-                    &self.cfg, &config, sequences, sequences, u64::try_from(self.library.sm_count()?)?,
-                    args.draft_kv_cache)?)?
+                recipe.with_drafter(MoeDrafter::new(&self.cfg, config, sequences, sequences,
+                    u64::try_from(self.library.sm_count()?)?, args.draft_kv_cache)?)?
             }
             None => recipe,
         };

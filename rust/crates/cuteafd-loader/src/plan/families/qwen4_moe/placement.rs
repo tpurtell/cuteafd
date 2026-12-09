@@ -260,13 +260,14 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
                 cfg, &shape, &table, model.embedding_bytes(shape.embedding_home)?, mem, context_for_refusal, ranks > 0,
             ).ok();
         }
+        use crate::placement::families::qwen4::moe_plan::MoeDrafter;
+        // One parsed drafter config serves the program forecast and the drafter's owners.
+        let drafter_config = opts.qwen4_moe_drafter_snapshot.as_deref().map(MoeDrafter::read_config).transpose()?;
         let code = arches.iter().enumerate().map(|(rank, arch)| {
             let selected = model.selected_programs(&shape, &expert, &core, rank)?;
-            let selected = match &opts.qwen4_moe_drafter_snapshot {
-                Some(draft) if rank == 0 => {
-                    use crate::placement::families::qwen4::moe_plan::MoeDrafter;
-                    let config: serde_json::Value = serde_json::from_slice(&std::fs::read(draft.join("config.json"))?)?;
-                    let names = MoeDrafter::program_names(&config)?;
+            let selected = match &drafter_config {
+                Some(config) if rank == 0 => {
+                    let names = MoeDrafter::program_names(config)?;
                     selected.with_names(&[MoeDrafter::PROGRAM_FAMILY], names.iter().map(String::as_str))
                 }
                 _ => selected,
@@ -276,13 +277,12 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
         }).collect::<anyhow::Result<Vec<_>>>()?;
         let recipe = QwenMoe::new(&model, &shape, budgets, &expert, &core, code, opts.bf16_target_head)?
             .with_encoders(encoders.clone());
-        let recipe = match &opts.qwen4_moe_drafter_snapshot {
-            Some(draft) => {
-                let config: serde_json::Value = serde_json::from_slice(&std::fs::read(draft.join("config.json"))?)?;
+        let recipe = match &drafter_config {
+            Some(config) => {
                 let sequences = usize::try_from(shape.sequences)?;
                 let sms = opts.physical_sms.unwrap_or(arches[0].sms);
-                recipe.with_drafter(crate::placement::families::qwen4::moe_plan::MoeDrafter::new(
-                    cfg, &config, sequences, sequences, u64::from(sms), opts.draft_kv_cache)?)?
+                recipe.with_drafter(MoeDrafter::new(cfg, config, sequences, sequences, u64::from(sms),
+                    opts.draft_kv_cache)?)?
             }
             None => recipe,
         };
