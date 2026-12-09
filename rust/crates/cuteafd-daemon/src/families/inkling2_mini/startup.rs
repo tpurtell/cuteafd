@@ -106,6 +106,10 @@ pub(crate) struct PreparedBms<'a> {
     prepared: Prepared<'a>,
     programs:&'a Programs<'a>,
     owners_started:bool,
+    snapshot: std::path::PathBuf,
+    manifest_path: std::path::PathBuf,
+    native_path: std::path::PathBuf,
+    preweight_ledger: Vec<cuteafd_ffi::memory_ledger::AllocationRecord>,
     solved: cuteafd_loader::families::inkling2::bms_plan::SolvedMini,
 }
 impl<'a> PreparedBms<'a> {
@@ -124,7 +128,10 @@ pub(crate) fn prepare_bms_candidate<'a>(library:&'a NativeLibrary,programs:&'a P
     checkpoint:&Checkpoint,cfg:&Inkling2MiniConfig,options:Options<'_>)->Result<PreparedBms<'a>> {
     let revision=cuteafd_loader::families::inkling2::bms_plan::pinned_revision()?;
     let (prepared,solved)=prepare_target(library,programs,checkpoint,cfg,options,Some(&revision))?;
-    Ok(PreparedBms {prepared,programs,owners_started:false,solved:solved.context("private Mini BMS solve absent")?})
+    Ok(PreparedBms {prepared,programs,owners_started:false,
+        snapshot: checkpoint.snapshot.clone(), manifest_path: options.manifest.to_owned(),
+        native_path: options.native_lib.to_owned(), preweight_ledger: cuteafd_ffi::memory_ledger::allocations(),
+        solved:solved.context("private Mini BMS solve absent")?})
 }
 fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkpoint:&Checkpoint,
     cfg:&Inkling2MiniConfig,options:Options<'_>,bms_revision:Option<&str>)
@@ -263,6 +270,129 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
     Ok((Prepared {kernels,encoding,eos,inputs,admitted,runtime,module_pins},private))
 }
 
+enum OwnerMode<'a> {
+    Ordinary(Prepared<'a>),
+    Private(PreparedBms<'a>),
+}
+
+impl<'a> OwnerMode<'a> {
+    fn prepared(&self) -> &Prepared<'a> {
+        match self { Self::Ordinary(p) => p, Self::Private(p) => &p.prepared }
+    }
+}
+
+/// Private runtime retains the consumed solved witness, real selector and
+/// receipt. It is not reachable through public serve/golden construction.
+pub(crate) struct PrivateRuntime<'a> {
+    pub(super) execution: super::engine::Execution<'a>,
+    pub(super) solved: cuteafd_loader::families::inkling2::bms_plan::SolvedMini,
+    pub(super) encoding: ModelEncoding,
+    pub(super) selector: crate::shared::token_io::TokenSelector<'a>,
+    pub(super) receipt: super::admission::PrivateRuntimeReceipt,
+}
+
+/// Create the exact relative-to-absolute BMS units in at most four-unit
+/// bursts; the Mini retained upload arena holds only four token+metadata
+/// pairs. The schedule is checked before the first real producer is issued.
+fn private_prefill_bursts(start: usize, span: usize, unit_rows: usize, visits: usize)
+    -> Result<Vec<Vec<crate::shared::prefill_pipeline::Unit>>> {
+    use crate::shared::{bms_seal::call_units,prefill_pipeline::UnitSegment};
+    let end = start.checked_add(span).context("Mini BMS private prefill extent overflow")?;
+    ensure!(span>0 && unit_rows==64 && visits==48, "Mini BMS private prefill shape differs");
+    let units=call_units(true,start,span,unit_rows,1,visits)?;
+    let mut bursts=Vec::new();
+    let mut frontier=start;
+    for group in units.chunks(4) {
+        let mut burst=Vec::new();
+        for (index, relative) in group.iter().enumerate() {
+            let rows=start+relative.rows.start..start+relative.rows.end;
+            let mut unit=relative.clone();
+            unit.index=index;
+            unit.rows=rows.clone();
+            unit.segments=vec![UnitSegment {
+                sequence:0, rows:0..rows.len(), tokens:rows.clone(),
+                prompt_end:rows.end==end, snapshot:false, head:true,
+            }];
+            burst.push(unit);
+        }
+        super::super::inkling2::bms::CallSchedule::new(&burst,false,&[frontier])?;
+        frontier=burst.last().context("empty Mini BMS burst")?.rows.end;
+        bursts.push(burst);
+    }
+    ensure!(frontier==end,"Mini BMS private prefill did not cover the requested suffix");
+    Ok(bursts)
+}
+
+impl PrivateRuntime<'_> {
+    /// Direct private teacher-forced append, not the public scheduler. Never
+    /// enqueue a fifth retained upload pair without the actual completion
+    /// fence; the same absolute burst recipe is used on both oracle arms.
+    pub(super) fn prefill_bounded(&mut self, placement: &mut super::cache::Placement,
+        tokens: &[u32], on_logits: &mut dyn FnMut(usize,usize,crate::shared::token_io::DeviceLogits)->Result<()>)
+        -> Result<()> {
+        self.execution.require_live()?;
+        ensure!(placement.len==placement.state_len && placement.len.checked_add(tokens.len())
+            .is_some_and(|end|end<=self.solved.solved().served_context() as usize),
+            "private Mini prefill frontier outside admission");
+        let start=placement.len;
+        let bursts=private_prefill_bursts(start,tokens.len(),self.solved.inputs().prefill.rows as usize,
+            self.execution.cfg.total_visits())?;
+        let result=(|| {
+            for units in bursts {
+                let first=units.first().context("empty private burst")?.rows.start;
+                let end=units.last().context("empty private burst")?.rows.end;
+                ensure!(first==placement.len,"private Mini burst lost its committed frontier");
+                self.execution.prefill(std::slice::from_mut(placement), &[&tokens[first-start..end-start]],
+                    &units,super::prefill::HeadProjection::AllHeadRows,on_logits)?;
+                self.execution.requests.decode.stream.drain()?;
+                self.execution.requests.cache.drain()?;
+                ensure!(placement.len==end && placement.state_len==end,"private Mini burst did not commit");
+            }
+            Ok(())
+        })();
+        if result.is_err() { self.execution.terminate(); }
+        result
+    }
+}
+
+struct PrivateFinished<'a> {
+    solved: cuteafd_loader::families::inkling2::bms_plan::SolvedMini,
+    selector: crate::shared::token_io::TokenSelector<'a>,
+    receipt: super::admission::PrivateRuntimeReceipt,
+}
+
+impl<'a> PreparedBms<'a> {
+    /// Consume the witness by value. An earlier owner-only diagnostic can
+    /// never be upgraded into a full runtime or trigger a second allocation.
+    pub(crate) fn into_runtime(self, library: &'a Arc<NativeLibrary>,
+        view: &cuteafd_loader::plan::checkpoint::CheckpointView, checkpoint: &Checkpoint,
+        options: Options<'_>) -> Result<PrivateRuntime<'a>> {
+        ensure!(!self.owners_started, "Mini BMS request owners already started");
+        ensure!(std::ptr::eq(self.programs.library(), library.as_ref())
+            && self.prepared.runtime.gpus.len()==1 && self.prepared.runtime.gpus[0].device==options.device
+            && self.snapshot==checkpoint.snapshot && self.snapshot==view.snapshot()
+            && self.manifest_path==options.manifest && self.native_path==options.native_lib,
+            "private Mini runtime differs from sampled checkpoint/program/device");
+        let inputs=self.solved.inputs();
+        ensure!(!options.decode_graphs && !options.prewarm_graphs && options.drafter.is_none()
+            && options.dflash.is_none() && options.vision.vision==cuteafd_loader::plan::MediaMode::Off
+            && options.pool_tokens==Some(self.solved.solved().pool_tokens)
+            && options.context_tokens==inputs.context.maximum && options.sequences==inputs.sequences
+            && options.prefill==inputs.prefill && options.decode_rows==inputs.decode_rows
+            && options.kv_format==self.solved.candidate().ranks[0].serving_format()? && options.swa_format==inputs.swa_format
+            && options.prefix.prefix_cache_entries as u64==inputs.prefix_entries
+            && (options.prefix.prefix_cache_mark_mib as u64)*(1<<20)==inputs.prefix_mark_budget
+            && !options.expert_usage,
+            "private Mini runtime options differ from solved witness");
+        let cfg=inputs.cfg.clone();
+        let programs=self.programs;
+        let (execution, _, _, encoding, _, private)=finish_whole(library,programs,view,checkpoint,&cfg,options,
+            OwnerMode::Private(self),std::time::Instant::now(),0.)?;
+        let private=private.context("private Mini runtime witness lost")?;
+        Ok(PrivateRuntime {execution, solved:private.solved, encoding, selector:private.selector, receipt:private.receipt})
+    }
+}
+
 pub(crate) fn whole<'a>(
     library: &'a Arc<NativeLibrary>,
     programs: &'a Programs<'a>,
@@ -277,16 +407,36 @@ pub(crate) fn whole<'a>(
     ModelEncoding,
     crate::shared::vision::still::Ready,
 )> {
-    use crate::shared::memory::device::{Device, Stream};
     let total_start = std::time::Instant::now();
     let phase = crate::shared::memory::load_timing::Split::start();
     let t_admit = std::time::Instant::now();
-    let decode_graphs = options.decode_graphs;
     let prepared = prepare(library, programs, checkpoint, cfg, options)?;
     let admit_secs = t_admit.elapsed().as_secs_f64();
     phase.log("inkling2_mini code and admission");
     cuteafd_bench::context::phase("Inkling 2 Mini code and admission");
+    let (execution, inputs, admitted, encoding, media, private)=finish_whole(library,programs,view,checkpoint,cfg,options,
+        OwnerMode::Ordinary(prepared),total_start,admit_secs)?;
+    ensure!(private.is_none(), "public Mini runtime selected private owner mode");
+    Ok((execution, inputs, admitted, encoding, media))
+}
 
+fn finish_whole<'a>(
+    library: &'a Arc<NativeLibrary>, programs: &'a Programs<'a>,
+    view: &cuteafd_loader::plan::checkpoint::CheckpointView, checkpoint: &Checkpoint,
+    cfg: &Inkling2MiniConfig, options: Options<'_>, mode: OwnerMode<'a>,
+    total_start: std::time::Instant, admit_secs: f64,
+) -> Result<(super::engine::Execution<'a>, MiniInputs, AdmittedMini, ModelEncoding,
+    crate::shared::vision::still::Ready, Option<PrivateFinished<'a>>)> {
+    use crate::shared::memory::device::{Device, Stream};
+    let preweight=if let OwnerMode::Private(witness)=&mode {
+        let current=cuteafd_ffi::memory_ledger::allocations();
+        ensure!(current.len()==witness.preweight_ledger.len()
+            && current.iter().all(|r|witness.preweight_ledger.contains(r)),
+            "private Mini ledger changed after sampled preweight admission");
+        Some(witness.preweight_ledger.clone())
+    } else { None };
+    let prepared=mode.prepared();
+    let decode_graphs=options.decode_graphs;
     let phase = crate::shared::memory::load_timing::Split::start();
     let t_load = std::time::Instant::now();
     let physical = [options.device];
@@ -324,16 +474,20 @@ pub(crate) fn whole<'a>(
 
     let phase = crate::shared::memory::load_timing::Split::start();
     let t_bind = std::time::Instant::now();
-    let Prepared {
-        kernels,
-        encoding,
-        inputs,
-        admitted,
-        module_pins,
-        ..
-    } = prepared;
     let stream = std::rc::Rc::new(Stream::new(device)?);
-    let requests = super::owners::RequestOwners::new(stream.clone(), &inputs, &admitted)?;
+    let (prepared, requests, private_solved) = match mode {
+        OwnerMode::Ordinary(prepared) => {
+            let requests=super::owners::RequestOwners::new(stream.clone(),&prepared.inputs,&prepared.admitted)?;
+            (prepared,requests,None)
+        }
+        OwnerMode::Private(mut witness) => {
+            let requests=witness.request_owners(stream.clone())?;
+            (witness.prepared,requests,Some(witness.solved))
+        }
+    };
+    let Prepared {
+        kernels, encoding, inputs, admitted, module_pins, ..
+    } = prepared;
     let LocalPackage::Installed { backings } = &inputs.local else {
         anyhow::bail!("Inkling 2 Mini admitted resident expert backings absent");
     };
@@ -441,21 +595,38 @@ pub(crate) fn whole<'a>(
     let mut census = crate::shared::memory::receipts::Census::default();
     execution.requests.allocation_receipts(&mut inventory, &mut census, devices)?;
     execution.head.inventory(&mut inventory, "inkling2_mini.head")?;
-    super::admission::reconcile_requests(&admitted.solved, &inputs, &inventory.receipts)?;
-
-    let graph_keys = cuteafd_loader::serving_capacity::inkling2_mini_graphs::KeySpace::for_config(
-        inputs.sequences,
-        decode_rows,
-        inputs.drafter.is_some() || inputs.dflash.is_some(),
-    );
-    let graph_policy = cuteafd_loader::serving_capacity::inkling2_mini_graphs::policy(0, graph_keys, decode_graphs)?;
-    ensure!(
-        inputs.graph_reserve == graph_policy.bytes,
-        "Mini graph cache disagrees with admission"
-    );
-    execution.graphs = super::graphs::DecodeGraphs::new(&execution.requests.decode.stream, graph_policy)?;
+    let private = if let Some(solved) = private_solved {
+        use crate::shared::token_io::{SelectPlacement,TokenSelector};
+        let planned=admitted.solved.facts.allocations.iter().filter(|a|a.id.starts_with("selector.")).cloned().collect::<Vec<_>>();
+        ensure!(!planned.is_empty(),"private Mini selector admission absent");
+        let selector=device.run(|| {
+            let mut selector=TokenSelector::new(library,SelectPlacement::Device,cfg.text.unpadded_vocab_size,
+                usize::try_from(inputs.sequences)?.max(decode_rows))?;
+            selector.reserve_sampler()?;
+            Ok(selector)
+        })?;
+        let selector_receipts=super::backend::reconcile_selector_receipts(&selector,device.id,&planned)?;
+        let receipt=super::admission::reconcile_private_runtime(&solved,&execution,
+            weights_inv.receipts,inventory.receipts,selector_receipts,preweight.as_deref().context("private preweight ledger absent")?)?;
+        ensure!(execution.graphs.is_none() && execution.draft.is_none() && inputs.graph_reserve==0,
+            "private Mini acquired unadmitted graph/draft owner");
+        Some(PrivateFinished {solved,selector,receipt})
+    } else {
+        super::admission::reconcile_requests(&admitted.solved, &inputs, &inventory.receipts)?;
+        let graph_keys = cuteafd_loader::serving_capacity::inkling2_mini_graphs::KeySpace::for_config(
+            inputs.sequences, decode_rows, inputs.drafter.is_some() || inputs.dflash.is_some());
+        let graph_policy = cuteafd_loader::serving_capacity::inkling2_mini_graphs::policy(0, graph_keys, decode_graphs)?;
+        ensure!(inputs.graph_reserve == graph_policy.bytes, "Mini graph cache disagrees with admission");
+        execution.graphs = super::graphs::DecodeGraphs::new(&execution.requests.decode.stream, graph_policy)?;
+        None
+    };
     drop(module_pins);
     let bind_secs = t_bind.elapsed().as_secs_f64();
+    if private.is_some() {
+        phase.log("inkling2_mini private request owners");
+        tracing::info!(load_secs, bind_secs, "Inkling 2 Mini private materialization (not Ready)");
+        return Ok((execution, inputs, admitted, encoding, media, private));
+    }
     phase.log("inkling2_mini request owners and graph attachment");
     cuteafd_bench::context::phase("Inkling 2 Mini request owners and graph attachment");
 
@@ -492,7 +663,7 @@ pub(crate) fn whole<'a>(
         load_gb_per_sec = format_args!("{:.2}", resident_gb / load_secs.max(1e-9)),
         "Inkling 2 Mini readiness breakdown"
     );
-    Ok((execution, inputs, admitted, encoding, media))
+    Ok((execution, inputs, admitted, encoding, media, private))
 }
 
 #[cfg(test)]
@@ -552,4 +723,29 @@ mod public_bms_tests {
         assert!(crate::families::inkling2::parse_swa_kv("inkling2_mini","i4m").is_err());
         Ok(())
     }
+
+    #[test]
+    fn private_bms_bursts_bound_upload_pairs_and_resume_open_page() -> Result<()> {
+        for (start, first_end) in [(0,64),(1536,1600),(1537,1600),(1599,1600)] {
+            let bursts=private_prefill_bursts(start,2040-start,64,48)?;
+            assert!(bursts.iter().all(|b| !b.is_empty() && b.len()<=4));
+            assert_eq!(bursts[0][0].rows,start..first_end);
+            let mut frontier=start;
+            for burst in bursts {
+                assert_eq!(burst[0].rows.start,frontier);
+                for (index,unit) in burst.iter().enumerate() {
+                    assert_eq!(unit.index,index);
+                    assert_eq!(unit.slot,0);
+                    assert_eq!(unit.rows.start,frontier);
+                    assert!(unit.rows.len()<=64);
+                    frontier=unit.rows.end;
+                }
+                assert!(frontier%64==0 || frontier==2040);
+            }
+            assert_eq!(frontier,2040);
+        }
+        assert!(private_prefill_bursts(1537,64,63,48).is_err());
+        Ok(())
+    }
+
 }
