@@ -26,9 +26,10 @@ inference_mode = torch.inference_mode if torch is not None else lambda: (lambda 
 SNAP=os.environ.get("QWEN4_MOE_TEST_SNAPSHOT")
 PROMPTS=os.environ.get("QWEN4_MOE_TEST_PROMPTS")
 RECEIPT=os.environ.get("QWEN4_MOE_TEST_CACHE_RECEIPT")
+RUNTIME=os.environ.get("QWEN4_MOE_TEST_RUNTIME_LOCK")
 
 
-@unittest.skipIf(torch is None or not (SNAP and PROMPTS and RECEIPT),
+@unittest.skipIf(torch is None or not (SNAP and PROMPTS and RECEIPT and RUNTIME),
                  "actual official snapshot/native prompt and receipt paths required")
 class RealVendorCacheComponents(unittest.TestCase):
     PREFILL=17  # same mod4 as actual E789; traverse >=8 token boundaries
@@ -36,6 +37,7 @@ class RealVendorCacheComponents(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        runtime=sources.verify_vendor(Path(RUNTIME),os.environ["QWEN4_MOE_TEST_RUNTIME_SHA"])
         from transformers.models.qwen4_moe import modeling_qwen4_moe as vendor
         from transformers.models.qwen4_moe.configuration_qwen4_moe import Qwen4MoeTextConfig
         from families.muse_spark.model import Checkpoint
@@ -74,7 +76,8 @@ class RealVendorCacheComponents(unittest.TestCase):
             pass
         cls.write({"event":"source","prompt_sha256":cls.prompt_sha,"input_ids":cls.ids[0].tolist(),
                    "tokenizer_sha256":identity["tokenizer_sha256"],"prefill":cls.PREFILL,"decode":cls.DECODE,
-                   "vendor_sha256":sources.sha256(vendor.__file__),"diagnostic_only":True})
+                   "vendor_sha256":sources.sha256(vendor.__file__),
+                   "runtime_lock_sha256":runtime["runtime_lock_sha256"],"diagnostic_only":True})
 
     @classmethod
     def write(cls,row):
@@ -93,7 +96,7 @@ class RealVendorCacheComponents(unittest.TestCase):
             rel=float((a-b).norm()/b.norm().clamp_min(1e-30))
             absmax=float((a-b).abs().max()) if a.numel() else 0.
             equal=torch.equal(cached.contiguous().view(torch.int32),replay.contiguous().view(torch.int32))
-            row={"relative_l2":rel,"max_abs":absmax}
+            row={"relative_l2":rel if finite else None,"max_abs":absmax if finite else None}
         else:
             equal=torch.equal(cached,replay)
             row={"different_values":int((cached!=replay).sum())}
@@ -140,7 +143,7 @@ class RealVendorCacheComponents(unittest.TestCase):
             self.metric("causal_conv1d",step,conv[:,:,-1],full_conv[:,:,-1])
             fresh_conv=v.DynamicCache(config=c)
             v.causal_conv1d_forward(module.conv1d,conv_input[:,:,:t+1],fresh_conv,idx,activation=module.activation)
-            self.metric("causal_conv_state",step,conv_cache.get_conv_state(idx),fresh_conv.get_conv_state(idx))
+            self.assertTrue(self.metric("causal_conv_state",step,conv_cache.get_conv_state(idx),fresh_conv.get_conv_state(idx)))
             got=module(self.x[:,t:t+1],cache=cache)
             full=module(self.x[:,:t+1],cache=None)
             self.metric("gdn_output",step,got[:,-1],full[:,-1])
@@ -171,8 +174,8 @@ class RealVendorCacheComponents(unittest.TestCase):
                     got,indices=run(t,t+1,cache)
                     full,full_indices=run(0,t+1,None)
                     self.metric("qsa_output",step,got[:,-1],full[:,-1])
-                    self.metric("qsa_indices_order",step,indices[:,-1],full_indices[:,-1])
-                    self.metric("qsa_indices_set",step,indices[:,-1].sort(-1).values,full_indices[:,-1].sort(-1).values)
+                    self.assertTrue(self.metric("qsa_indices_order",step,indices[:,-1],full_indices[:,-1]))
+                    self.assertTrue(self.metric("qsa_indices_set",step,indices[:,-1].sort(-1).values,full_indices[:,-1].sort(-1).values))
                     fresh=v.DynamicCache(config=c)
                     run(0,t+1,fresh)
                     self.metric("qsa_compression_tail",step,cache.get_compression_tail(idx),fresh.get_compression_tail(idx))
@@ -198,10 +201,10 @@ class RealVendorCacheComponents(unittest.TestCase):
                 got,ids=run(t,t+1,cache)
                 full,full_ids=run(0,t+1,None)
                 self.metric("ple_output",step,got[:,-1],full[:,-1])
-                self.metric("ple_ngram_ids",step,ids[:,-1],full_ids[:,-1])
+                self.assertTrue(self.metric("ple_ngram_ids",step,ids[:,-1],full_ids[:,-1]))
                 fresh=v.DynamicCache(config=c)
                 run(0,t+1,fresh)
-                self.metric("ple_history",step,cache.get_conv_state(idx,state_idx=2),fresh.get_conv_state(idx,state_idx=2))
+                self.assertTrue(self.metric("ple_history",step,cache.get_conv_state(idx,state_idx=2),fresh.get_conv_state(idx,state_idx=2)))
                 self.metric("ple_short_conv_state",step,cache.get_conv_state(idx,state_idx=1),fresh.get_conv_state(idx,state_idx=1))
         finally:
             handle.remove()
