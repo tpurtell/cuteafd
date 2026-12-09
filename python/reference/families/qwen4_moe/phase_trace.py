@@ -27,10 +27,21 @@ class PhaseTrace:
                 for line in Path(path).read_text().splitlines() if ":" in line}
 
     @staticmethod
+    def _optional_kib(fields, key):
+        value = fields.get(key)
+        return int(value.split()[0]) * 1024 if value is not None else None
+
+    @staticmethod
     def _psi(path):
+        try:
+            lines = Path(path).read_text().splitlines()
+        except (FileNotFoundError, PermissionError):
+            # Diagnostic availability only. The independent launcher still
+            # requires a real pressure reading before admitting hardware.
+            return None
         return {parts[0]: {k: float(v) if k != "total" else int(v)
                            for k, v in (item.split("=") for item in parts[1:])}
-                for parts in (line.split() for line in Path(path).read_text().splitlines())}
+                for parts in (line.split() for line in lines) if parts} or None
 
     def emit(self, event, phase, span_id, **fields):
         if self.path is None:
@@ -44,10 +55,10 @@ class PhaseTrace:
                "rss_bytes": int(status["VmRSS"].split()[0]) * 1024,
                "peak_rss_bytes": usage.ru_maxrss * 1024,
                "mem_available_bytes": int(mem["MemAvailable"].split()[0]) * 1024,
-               "rss_anon_bytes": int(status["RssAnon"].split()[0]) * 1024,
-               "rss_file_bytes": int(status["RssFile"].split()[0]) * 1024,
-               "rss_shmem_bytes": int(status["RssShmem"].split()[0]) * 1024,
-               "host_file_cache_bytes": {k: int(mem[k].split()[0]) * 1024 for k in
+               "rss_anon_bytes": self._optional_kib(status, "RssAnon"),
+               "rss_file_bytes": self._optional_kib(status, "RssFile"),
+               "rss_shmem_bytes": self._optional_kib(status, "RssShmem"),
+               "host_file_cache_bytes": {k: self._optional_kib(mem, k) for k in
                                          ("Cached", "Active(file)", "Inactive(file)", "Mapped", "Shmem")},
                "memory_psi": self._psi("/proc/pressure/memory"),
                "minor_faults": usage.ru_minflt, "major_faults": usage.ru_majflt,

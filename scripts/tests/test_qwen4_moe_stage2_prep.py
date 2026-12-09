@@ -95,14 +95,53 @@ class Locks(unittest.TestCase):
             for row in rows:
                 self.assertGreater(row["rss_bytes"],0)
                 self.assertGreater(row["mem_available_bytes"],0)
-                self.assertGreaterEqual(row["rss_file_bytes"],0)
-                self.assertGreaterEqual(row["host_file_cache_bytes"]["Cached"],0)
-                self.assertGreaterEqual(row["memory_psi"]["some"]["avg10"],0)
+                if row["rss_file_bytes"] is not None:
+                    self.assertGreaterEqual(row["rss_file_bytes"],0)
+                if row["host_file_cache_bytes"]["Cached"] is not None:
+                    self.assertGreaterEqual(row["host_file_cache_bytes"]["Cached"],0)
+                if row["memory_psi"] is not None:
+                    self.assertGreaterEqual(row["memory_psi"]["some"]["avg10"],0)
                 self.assertGreaterEqual(row["major_faults"],0)
                 self.assertGreaterEqual(row["process_rchar"],0)
                 self.assertEqual(row["checkpoint_read_bytes"],12)
             with self.assertRaises(FileExistsError):
                 PhaseTrace(p)
+
+    def test_phase_trace_unavailable_optional_proc_fields_are_null(self):
+        from unittest.mock import patch
+        from families.qwen4_moe.phase_trace import PhaseTrace
+        original_read = Path.read_text
+        observed=[]
+        def read(path, *args, **kwargs):
+            if str(path) == "/proc/pressure/memory":
+                raise FileNotFoundError(str(path))
+            data = original_read(path, *args, **kwargs)
+            if str(path)=="/proc/self/status":
+                observed.append({line.split(":",1)[0]:line.split(":",1)[1].strip() for line in data.splitlines() if ":" in line})
+                return "\n".join(line for line in data.splitlines() if line.split(":",1)[0]
+                                 not in ("RssAnon","RssShmem"))
+            if str(path)=="/proc/meminfo":
+                return "\n".join(line for line in data.splitlines() if line.split(":",1)[0]!="Mapped")
+            return data
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/"trace.jsonl"
+            trace=PhaseTrace(path)
+            with patch.object(Path,"read_text",read):
+                with trace.span("component"):
+                    pass
+            rows=[json.loads(line) for line in path.read_text().splitlines()]
+            self.assertEqual(len(rows),2)
+            for row in rows:
+                self.assertIsNone(row["memory_psi"])
+                self.assertIsNone(row["rss_anon_bytes"])
+                self.assertIsNone(row["rss_shmem_bytes"])
+                self.assertIsNone(row["host_file_cache_bytes"]["Mapped"])
+                self.assertGreater(row["rss_bytes"],0)
+                self.assertGreater(row["mem_available_bytes"],0)
+            # Real optional fields remain measured when available, not silently zeroed.
+            self.assertEqual(len(observed),2)
+            for row,status in zip(rows,observed):
+                self.assertEqual(row["rss_file_bytes"],PhaseTrace._optional_kib(status,"RssFile"))
 
     def test_wheel_inventory_rejects_aliases_at_boundary(self):
         canonical = {"huggingface-hub": {"version": "2.4.0"}, "tokenizers": {"version": "0.23.3"}}
