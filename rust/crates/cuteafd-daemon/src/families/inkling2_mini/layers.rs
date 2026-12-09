@@ -933,7 +933,10 @@ pub(crate) fn begin_visit<'a>(
                     cache:cache_buffer,staging,staging_slots:b("bms_staging_slots")?,launch_rows};
                 // SAFETY: validated packed member page/slot metadata and one
                 // rank stream; all inputs and persistent owners survive drain.
-                unsafe {writer.launch(args,rank.plan.staging,!decode,owner.stream().raw)}
+                unsafe {writer.launch(args,rank.plan.staging,!decode,owner.stream().raw)}?;
+                #[cfg(test)]
+                rank.qualification_writer(cache_slot, rows);
+                Ok(())
             },||attention.global(batch,global,owner.stream().raw)))?;
         } else {attention.global(batch,global,owner.stream().raw)?;}
     }
