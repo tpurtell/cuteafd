@@ -24,7 +24,7 @@ use crate::shared::{
 };
 use anyhow::{Context, Result, ensure};
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, NativeLibrary};
-pub(crate) use cuteafd_loader::placement::families::ergo::draft::{TAP_LAYERS, draft_batch};
+pub(crate) use cuteafd_loader::placement::families::ergo::draft::{TAP_LAYERS, draft_batch, matrices};
 use std::ffi::c_void;
 
 /// The tap index whose `LayerExit` feeds `layer`'s attention segment: the cast
@@ -360,12 +360,11 @@ fn load_on_home<'a>(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::progr
     ensure!(current == device.id, "Ergo drafter must load on its head rank GPU {}, not current GPU {current}", device.id);
     use crate::shared::{fp8_linear::{Fp8Rows, Fp8Scales}, memory::weight_arena::DeviceWeightArena,
         speculation::block_dspark};
-    use cuteafd_loader::{families::glm5::draft_representation::GlmDraftRepresentation,
-        formats::block_dspark::{BlockDsparkConfig, DraftStorage}};
-    let representation = if args.fp8 { GlmDraftRepresentation::Fp8Only } else { GlmDraftRepresentation::Bf16Only };
+    use cuteafd_loader::formats::block_dspark::{BlockDsparkConfig, DraftStorage};
+    let matrices = matrices(args.fp8);
     let config = BlockDsparkConfig::read(args.snapshot)?;
     let window = config.window.context("Ergo dSpark declares a sliding window")?;
-    let mut requests = DsparkDrafter::arena_requests(args.snapshot, representation, device.id)?;
+    let mut requests = DsparkDrafter::arena_requests(args.snapshot, matrices, device.id)?;
     let layout = cuteafd_loader::serving_capacity::WeightArenaLayout::new(format!("ergo/dspark/gpu{}", device.id),
         requests.remove(&device.id).context("Ergo dSpark arena lacks the head rank")?)?;
     ensure!(layout.bytes() as u64 == owners.weights,
@@ -379,7 +378,7 @@ fn load_on_home<'a>(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::progr
             block_dspark::prefetch(args.snapshot).join().map_err(|_| anyhow::anyhow!("Ergo draft loader panicked"))??
         };
         DsparkDrafter::load_storage_with(library, programs, crate::shared::speculation::dflash::TargetProjection::Native,
-            args.snapshot, tensors, stream, slots, draft_batch(slots), mask, representation, Fp8Scales::Amax,
+            args.snapshot, tensors, stream, slots, draft_batch(slots), mask, matrices, Fp8Scales::Amax,
             Fp8Rows::W8a16, target_tokens, args.kv_cache,
             DraftStorage::Paged { context_limit: context, window: Some(window) },
             |id, name, bytes| {

@@ -12,7 +12,7 @@ use cuteafd_core::GqaPlaneKvLayout;
 use cuteafd_ffi::programs::{VocabularyHead, VOCABULARY_HEAD_WORKSPACE};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_loader::read_safetensors_metadata;
-use cuteafd_loader::formats::block_dspark::{DraftStorage, PageScan};
+use cuteafd_loader::formats::block_dspark::{DraftStorage, DsparkMatrixPolicy, PageScan};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -286,6 +286,13 @@ impl DsparkConfig {
 
     pub(crate) fn qkv_width(&self) -> usize {
         self.q_width() + 2 * self.kv_width()
+    }
+
+    /// Projections `(k, n)` in the loader's order: fc, qkv, context K/V, o, gate/up, down.
+    pub(crate) fn projection_shapes(&self) -> [(usize, usize); 6] {
+        let h = self.hidden;
+        [(h * self.taps.len(), h), (h, self.qkv_width()), (h, 2 * self.kv_width()), (self.q_width(), h),
+            (h, 2 * self.intermediate), (self.intermediate, h)]
     }
 }
 
@@ -630,11 +637,11 @@ impl<'a> DsparkDrafter<'a> {
 
     /// Actual physical CUDA device is supplied by the binding, not inferred from rank.
     /// The loader's request list (`block_dspark_arena_requests`) on one physical device.
-    pub fn arena_requests(snapshot: &Path, representation: GlmDraftRepresentation, device: i32)
+    pub fn arena_requests(snapshot: &Path, matrices: impl Into<DsparkMatrixPolicy>, device: i32)
         -> Result<std::collections::BTreeMap<i32, Vec<(String, usize)>>> {
         ensure!(device >= 0, "negative block dSpark device");
         Ok(std::collections::BTreeMap::from([(device,
-            cuteafd_loader::formats::block_dspark::block_dspark_arena_requests(snapshot, representation)?)]))
+            cuteafd_loader::formats::block_dspark::block_dspark_arena_requests(snapshot, matrices)?)]))
     }
 
     pub(crate) fn allocation_receipts(&self, inventory: &mut crate::shared::memory::receipts::Inventory<'_>,
@@ -675,7 +682,7 @@ impl<'a> DsparkDrafter<'a> {
         let cfg=DsparkConfig::read(snapshot)?;
         let window=cfg.window.context("block TP2 requires sliding window")?;
         let mut load=|rank,projection|Self::load_rank_with(library,programs,projection,snapshot,HashMap::new(),
-            exchange.stream(rank),slots,sequences,vec![0;cfg.hidden*2],representation,
+            exchange.stream(rank),slots,sequences,vec![0;cfg.hidden*2],representation.into(),
             fp8_linear::Fp8Scales::Amax,fp8_linear::Fp8Rows::W8a16,DraftStorage::Ring { window },slots*window,kv,None,
             rank,2,lead,&mut allocate);
         let mut body=load(lead,target_projection)?;
@@ -770,21 +777,22 @@ impl<'a> DsparkDrafter<'a> {
         context_window: usize, mut allocate: impl FnMut(i32,&str,usize)->Result<device::Allocation<'a>>) -> Result<Self> {
         let storage = Self::legacy_storage(snapshot, context_capacity, context_window)?;
         Self::load_rank_with(library,programs,target_projection,snapshot,tensors,stream,slots,max_sequences,
-            mask_row,representation,scales,fp8_rows,storage,target_tokens,kv_cache,None,
+            mask_row,representation.into(),scales,fp8_rows,storage,target_tokens,kv_cache,None,
             0,1,0,&mut allocate)
     }
 
     /// Loads under an explicit storage: the binding, never the checkpoint window,
-    /// decides between a ring and shared pages. `target_tokens` sizes the page pool.
+    /// decides between a ring and shared pages. `target_tokens` sizes the page pool;
+    /// `matrices` how each checkpoint projection is stored.
     #[allow(clippy::too_many_arguments)]
     pub fn load_storage_with(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>,
         target_projection: super::dflash::TargetProjection, snapshot: &Path, tensors: HashMap<String, Vec<u8>>,
         stream: *mut c_void, slots: usize, max_sequences: usize, mask_row: Vec<u8>,
-        representation: GlmDraftRepresentation, scales: fp8_linear::Fp8Scales, fp8_rows: fp8_linear::Fp8Rows,
+        matrices: DsparkMatrixPolicy, scales: fp8_linear::Fp8Scales, fp8_rows: fp8_linear::Fp8Rows,
         target_tokens: usize, kv_cache: cuteafd_core::GqaPlaneKvLayout, storage: DraftStorage,
         mut allocate: impl FnMut(i32,&str,usize)->Result<device::Allocation<'a>>) -> Result<Self> {
         Self::load_rank_with(library,programs,target_projection,snapshot,tensors,stream,slots,max_sequences,
-            mask_row,representation,scales,fp8_rows,storage,target_tokens,kv_cache,None,
+            mask_row,matrices,scales,fp8_rows,storage,target_tokens,kv_cache,None,
             0,1,0,&mut allocate)
     }
 
@@ -810,18 +818,20 @@ impl<'a> DsparkDrafter<'a> {
         allocate: &mut WeightAllocator<'a, '_>) -> Result<Self> {
         let storage = Self::legacy_storage(snapshot, context_capacity, 0)?;
         Self::load_rank_with(library,programs,target_projection,snapshot,tensors,stream,slots,max_sequences,
-            mask_row,representation,scales,fp8_rows,storage,target_tokens,kv_cache,native_rope,
+            mask_row,representation.into(),scales,fp8_rows,storage,target_tokens,kv_cache,native_rope,
             0,1,0,allocate)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn load_rank_with(library:&'a NativeLibrary,programs:&'a cuteafd_ffi::programs::Programs<'a>,
         target_projection:super::dflash::TargetProjection,snapshot:&Path,tensors:HashMap<String,Vec<u8>>,
-        stream:*mut c_void,slots:usize,max_sequences:usize,mask_row:Vec<u8>,representation:GlmDraftRepresentation,
+        stream:*mut c_void,slots:usize,max_sequences:usize,mask_row:Vec<u8>,matrices:DsparkMatrixPolicy,
         scales:fp8_linear::Fp8Scales,fp8_rows:fp8_linear::Fp8Rows,storage:DraftStorage,target_tokens:usize,
         kv_cache:cuteafd_core::GqaPlaneKvLayout,native_rope:Option<(CuteafdDeviceBuffer,usize)>,
         physical_rank:usize,physical_ranks:usize,lead:usize,allocate:&mut WeightAllocator<'a,'_>)->Result<Self> {
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("drafter");
+        // The body representation; fc follows it except where the binding keeps it BF16.
+        let representation = matrices.body;
         let mut cfg = DsparkConfig::read(snapshot)?;
         let config:serde_json::Value = serde_json::from_slice(&std::fs::read(snapshot.join("config.json"))?)?;
         // The storage's window (checkpoint or override) is the mask window; full-context
@@ -832,19 +842,19 @@ impl<'a> DsparkDrafter<'a> {
         ensure!(matches!(physical_ranks,1|2) && physical_rank<physical_ranks && lead<physical_ranks,
             "invalid block physical rank inventory");
         if physical_ranks==2 {
-            ensure!(native_rope.is_none()
+            ensure!(native_rope.is_none() && matrices.is_uniform()
                 && matches!(storage, DraftStorage::Ring { .. }) && cfg.heads%2==0 && cfg.kv_heads%2==0 && cfg.intermediate%2==0,
                 "block TP2 requires ring GQA with divisible heads/neurons");
             cfg.heads/=2; cfg.kv_heads/=2; cfg.intermediate/=2;
         }
-        ensure!(cfg.backbone.is_qwen3(cfg.head_dim) == native_rope.is_none(),
+        ensure!(cfg.backbone.is_qwen3(cfg.head_dim) == native_rope.is_none() && (native_rope.is_none() || matrices.is_uniform()),
             "dSpark backbone needs its declared native arithmetic bindings");
         let h = cfg.hidden;
-        let shapes = [(h * cfg.taps.len(), h), (h, cfg.qkv_width()), (h, 2 * cfg.kv_heads * cfg.head_dim),
-            (cfg.q_width(), h), (h, 2 * cfg.intermediate), (cfg.intermediate, h)];
+        let shapes = cfg.projection_shapes();
         let native_bf16 = [(h * cfg.taps.len(), h)];
-        let projections = cuteafd_ffi::draft_projection::DraftProjections::load(programs,
-            if native_rope.is_some() { &native_bf16 } else if representation == GlmDraftRepresentation::Bf16Only { &shapes } else { &[] },
+        let linked = if native_rope.is_some() { native_bf16.to_vec() }
+            else { matrices.select(&shapes, GlmDraftRepresentation::Bf16Only) };
+        let projections = cuteafd_ffi::draft_projection::DraftProjections::load(programs, &linked,
             cuteafd_ffi::draft_projection::batch_rows(TAP_ROWS, cfg.block, max_sequences,
                 programs.capacities().decode_rows.unwrap_or(0)))?;
         ensure!(context_capacity > 0 && slots > 0 && max_sequences <= slots,
@@ -875,7 +885,7 @@ impl<'a> DsparkDrafter<'a> {
             library.cuda_zero_bytes(allocation.buffer, allocation.buffer.bytes)?;
             Ok(allocation)
         };
-        let (h, kv, inter) = (cfg.hidden, cfg.kv_width(), cfg.intermediate);
+        let (h, kv) = (cfg.hidden, cfg.kv_width());
         let weights=if physical_ranks==2 {
             let source=cuteafd_loader::formats::block_dspark::BlockDsparkConfig::read(snapshot)?;
             cuteafd_loader::formats::block_dspark::block_dspark_rank_recipe(&source,physical_rank,physical_ranks,lead,
@@ -894,7 +904,8 @@ impl<'a> DsparkDrafter<'a> {
                     }
                     return super::weights::NativeProjection::load(&load,programs,parts,cols,Rc::clone(workspace)).map(Matrix::Native);
                 }
-                load.matrix(parts, cols, representation == GlmDraftRepresentation::Fp8Only, scales, stream).map(Matrix::Legacy)
+                load.matrix(parts, cols, matrices.matrix(&model, parts) == GlmDraftRepresentation::Fp8Only, scales, stream)
+                    .map(Matrix::Legacy)
             })?;
             cuteafd_loader::formats::block_dspark::BlockDsparkRankWeights { layers:weights.layers,fc:weights.fc,
                 hidden_norm:weights.hidden_norm,norm:weights.norm,
@@ -907,14 +918,10 @@ impl<'a> DsparkDrafter<'a> {
                 v_ring: zeroed(cache_rows * kv_cache.plane_record_bytes(cfg.kv_heads, cfg.head_dim), Tag::drafter_kv("shared/dspark-rings"))? })
         }).collect::<Result<Vec<_>>>()?;
         let taps = cfg.taps.len() * h;
-        let fp8_workspace = match representation {
-            GlmDraftRepresentation::Bf16Only => None,
-            GlmDraftRepresentation::Fp8Only => {
-                let shapes = [(taps, h), (h, cfg.qkv_width()), (h, 2 * kv), (cfg.q_width(), h), (h, 2 * inter),
-                    (inter, h)];
-                Some(fp8_linear::scratch_rows(library, TAP_ROWS.max(max_sequences * cfg.block), &shapes, fp8_rows)?)
-            }
-        };
+        // GEMV scratch for the FP8 projections only (a BF16 fc needs none).
+        let fp8_shapes = matrices.select(&shapes, GlmDraftRepresentation::Fp8Only);
+        let fp8_workspace = (!fp8_shapes.is_empty()).then(|| fp8_linear::scratch_rows(library,
+            TAP_ROWS.max(max_sequences * cfg.block), &fp8_shapes, fp8_rows)).transpose()?;
         let head=weights.head.map(|(w1,w2,confidence_w,confidence_b)|->Result<_> {
             let norms=load.allocation("markov_norms",cfg.vocab*4)?;
             load.row_norms(w2.buffer,norms.buffer,cfg.vocab,cfg.rank,stream)?;

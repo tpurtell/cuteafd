@@ -3,11 +3,17 @@
 //! vocabulary head), its draft K/V joined into the target pool's per-page
 //! stride, and Ergo's own tap and input staging. Every owner is named once,
 //! sized from the shared runtime layout, and charged on its actual rank.
-use crate::formats::block_dspark::{BlockDsparkConfig, BlockDsparkRuntimeLayout, DraftStorage};
+use crate::formats::block_dspark::{BlockDsparkConfig, BlockDsparkRuntimeLayout, DraftStorage, DsparkMatrixPolicy};
 use crate::families::glm5::draft_representation::GlmDraftRepresentation;
 use crate::families::ergo::ErgoConfig;
 use anyhow::{ensure, Context, Result};
 use std::path::Path;
+
+/// Ergo's projection storage: `SPECULATOR_FP8` converts the body projections;
+/// fc, like the Markov head and the norms, stays BF16.
+pub fn matrices(fp8: bool) -> DsparkMatrixPolicy {
+    DsparkMatrixPolicy::bf16_fc(if fp8 { GlmDraftRepresentation::Fp8Only } else { GlmDraftRepresentation::Bf16Only })
+}
 
 /// Draft steps run at most this many sequences; larger batches chunk.
 pub const DRAFT_BATCH: usize = 16;
@@ -78,10 +84,9 @@ impl DraftOwners {
     pub fn from_snapshot(snapshot: &Path, target: &ErgoConfig, request: DraftRequest) -> Result<Self> {
         let config = BlockDsparkConfig::read(snapshot)?;
         let window = config.window.context("Ergo dSpark declares a sliding window")?;
-        let representation = if request.fp8 { GlmDraftRepresentation::Fp8Only } else { GlmDraftRepresentation::Bf16Only };
         let storage = DraftStorage::Paged { context_limit: request.context, window: Some(window) };
         let layout = BlockDsparkRuntimeLayout::with_storage(snapshot, request.slots, draft_batch(request.slots),
-            request.sms, "ergo/dspark", request.kv_cache, representation, storage, super::PAGE_ROWS as usize)?;
+            request.sms, "ergo/dspark", request.kv_cache, matrices(request.fp8), storage, super::PAGE_ROWS as usize)?;
         Self::from_layout(&layout, target, request)
     }
 
@@ -106,6 +111,7 @@ impl DraftOwners {
             workspace.push((name.clone(), *bytes as u64));
         }
         let page_tables = page_tables.context("Ergo paged drafter layout has no page table owner")?;
+        ensure!(layout.matrices() == matrices(request.fp8), "Ergo dSpark layout differs from its fc/body storage");
         let row = config.taps.len().checked_mul(config.hidden).and_then(|n| n.checked_mul(2))
             .context("Ergo tap row overflow")?;
         let tap = |rows: usize| rows.checked_mul(row).map(|n| n as u64).context("Ergo tap owner overflow");
@@ -158,4 +164,80 @@ mod tests {
         assert_eq!(home(2).unwrap(), 1);
         assert!(home(3).is_err());
     }
+
+    /// The pinned Ergo-dspark config as a header-only BF16 snapshot.
+    fn ergo_snapshot() -> Result<tempfile::TempDir> {
+        use crate::plan::testing::{t, write_safetensors};
+        let raw: serde_json::Value =
+            serde_json::from_str(include_str!("../../../formats/block_dspark/fixtures/ergo-dspark-config.json"))?;
+        let root = tempfile::tempdir()?;
+        std::fs::write(root.path().join("config.json"), serde_json::to_vec(&raw)?)?;
+        let cfg = BlockDsparkConfig::from_json(&raw)?;
+        let tensors = std::cell::RefCell::new(Vec::new());
+        crate::formats::block_dspark::block_dspark_weight_recipe(&cfg, |name, shape| {
+            tensors.borrow_mut().push(t(name, "BF16", shape)); Ok::<_, anyhow::Error>(())
+        }, |parts, cols| { for (name, rows) in parts { tensors.borrow_mut().push(t(*name, "BF16", &[*rows, cols])); } Ok(()) })?;
+        write_safetensors(&root.path().join("model.safetensors"), &tensors.into_inner());
+        Ok(root)
+    }
+
+    fn request(fp8: bool) -> DraftRequest {
+        DraftRequest { gpus: 1, slots: 16, sms: 188, context: 1 << 20, unit_rows: 1024, waves: 3, decode_rows: 64,
+            kv_cache: cuteafd_core::GqaPlaneKvLayout::Fp8, fp8 }
+    }
+
+    /// Review #1482 I2: `SPECULATOR_FP8` converts every body projection while fc,
+    /// the Markov head and the norms stay BF16; the admitted weight owner is exactly
+    /// the arena the runtime requests, and the FP8 scratch covers the body only.
+    #[test]
+    fn ergo_fp8_converts_the_body_keeps_fc_bf16_and_admits_its_arena() -> Result<()> {
+        use crate::formats::block_dspark::block_dspark_arena_requests;
+        use crate::families::glm5::draft_representation::draft_fp8_scratch_bytes;
+        use crate::serving_capacity::WeightArenaLayout;
+        let root = ergo_snapshot()?;
+        let target = ErgoConfig::from_hf(&crate::plan::testing::ergo_config())?;
+        let (h, q, kv, inter) = (8192usize, 64 * 128, 8 * 128, 16384usize);
+        let body = |layer: usize| {
+            let (p, a) = (format!("layers.{layer}"), format!("layers.{layer}.self_attn"));
+            [(format!("{a}.q_proj.weight+{a}.k_proj.weight+{a}.v_proj.weight"), (q + 2 * kv) * h),
+                (format!("{a}.o_proj.weight"), h * q),
+                (format!("{p}.mlp.gate_proj.weight+{p}.mlp.up_proj.weight"), 2 * inter * h),
+                (format!("{p}.mlp.down_proj.weight"), h * inter)]
+        };
+        let mut totals = Vec::new();
+        for fp8 in [false, true] {
+            assert_eq!(matrices(fp8).fc, GlmDraftRepresentation::Bf16Only);
+            let owners = DraftOwners::from_snapshot(root.path(), &target, request(fp8))?;
+            let requests = block_dspark_arena_requests(root.path(), matrices(fp8))?;
+            assert_eq!(owners.weights, WeightArenaLayout::new("ergo/dspark/gpu0", requests.clone())?.bytes() as u64,
+                "ergo.draft.weights is the arena draft::load requests");
+            let get = |name: &str| requests.iter().find(|(n, _)| n == name).map(|(_, bytes)| *bytes);
+            assert_eq!(get("fc.weight"), Some(WeightArenaLayout::allocation_bytes(h * 5 * h * 2)), "fc stays BF16");
+            assert_eq!((get("fc.weight.payload"), get("fc.weight.scales")), (None, None));
+            for layer in 0..5 {
+                for (matrix, values) in body(layer) {
+                    let (bf16, payload, scales) = (get(&matrix), get(&format!("{matrix}.payload")),
+                        get(&format!("{matrix}.scales")));
+                    if fp8 {
+                        assert_eq!((bf16, payload, scales), (None, Some(values), Some(values / 128 * 4)), "{matrix}");
+                    } else {
+                        assert_eq!((bf16, payload, scales),
+                            (Some(WeightArenaLayout::allocation_bytes(values * 2)), None, None), "{matrix}");
+                    }
+                }
+            }
+            assert_eq!(get("markov_head.markov_w1.weight"), Some(262_144 * 256 * 2));
+            assert_eq!(get("layers.0.input_layernorm.weight"), Some(h * 2));
+            let scratch = owners.workspace.iter().find(|(name, _)| name == "workspace.fp8-linear").map(|(_, n)| *n);
+            let body_scratch = [(h, q + 2 * kv), (h, 2 * kv), (q, h), (h, 2 * inter), (inter, h)].into_iter()
+                .map(|(k, n)| draft_fp8_scratch_bytes(2048, k as u64, n as u64, 188, 0)).max().unwrap();
+            assert_eq!(scratch, fp8.then_some(body_scratch.max(256)), "FP8 scratch serves the body projections only");
+            totals.push(requests.iter().map(|(_, n)| *n).sum::<usize>());
+        }
+        let converted = (0..5).flat_map(body).map(|(_, values)| values).sum::<usize>();
+        assert_eq!(totals[0] - totals[1], converted * 2 - converted - converted / 128 * 4,
+            "FP8 saves exactly the body's BF16 halves less its scales");
+        Ok(())
+    }
+
 }

@@ -210,11 +210,67 @@ impl DraftStorage {
     }
 }
 
+/// The roles of `BlockDsparkConfig::projection_shapes`, in load order.
+pub const PROJECTION_ROLES: [&str; 6] = ["fc", "qkv", "context-kv", "o", "gate-up", "down"];
+
+/// How the shared Qwen3 block drafter stores each checkpoint projection. Every
+/// binding converts its matrices uniformly, except Ergo (#530): `SPECULATOR_FP8`
+/// converts its body projections and keeps fc BF16. Norms and the Markov and
+/// confidence heads never convert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DsparkMatrixPolicy {
+    pub body: crate::families::glm5::draft_representation::GlmDraftRepresentation,
+    pub fc: crate::families::glm5::draft_representation::GlmDraftRepresentation,
+}
+
+impl DsparkMatrixPolicy {
+    pub const fn uniform(representation: crate::families::glm5::draft_representation::GlmDraftRepresentation) -> Self {
+        Self { body: representation, fc: representation }
+    }
+
+    /// `body` projections, BF16 fc.
+    pub const fn bf16_fc(body: crate::families::glm5::draft_representation::GlmDraftRepresentation) -> Self {
+        Self { body, fc: crate::families::glm5::draft_representation::GlmDraftRepresentation::Bf16Only }
+    }
+
+    pub fn is_uniform(self) -> bool { self.body == self.fc }
+
+    /// The storage of projection `index` of `PROJECTION_ROLES`.
+    fn role(self, index: usize) -> crate::families::glm5::draft_representation::GlmDraftRepresentation {
+        if index == 0 { self.fc } else { self.body }
+    }
+
+    /// The storage of the recipe matrix of `parts` (dialect tensor names).
+    pub fn matrix(self, cfg: &BlockDsparkConfig, parts: &[(&str, usize)])
+        -> crate::families::glm5::draft_representation::GlmDraftRepresentation {
+        match parts {
+            [(name, _)] if *name == cfg.dialect.tensor("fc.weight") => self.fc,
+            _ => self.body,
+        }
+    }
+
+    /// The projections of `shapes` (in `PROJECTION_ROLES` order) stored as `representation`.
+    pub fn select(self, shapes: &[(usize, usize)],
+        representation: crate::families::glm5::draft_representation::GlmDraftRepresentation) -> Vec<(usize, usize)> {
+        shapes.iter().enumerate().filter(|(index, _)| self.role(*index) == representation)
+            .map(|(_, shape)| *shape).collect()
+    }
+}
+
+impl From<crate::families::glm5::draft_representation::GlmDraftRepresentation> for DsparkMatrixPolicy {
+    fn from(representation: crate::families::glm5::draft_representation::GlmDraftRepresentation) -> Self {
+        Self::uniform(representation)
+    }
+}
+
 /// Physical owners of the shared Qwen3 block executor, excluding target taps/head.
 /// Ring storage is slot-local; paged storage shares the target token pool.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BlockDsparkRuntimeLayout {
+    /// The body projections' storage.
     pub representation: crate::families::glm5::draft_representation::GlmDraftRepresentation,
+    /// `fc.weight`'s storage: `representation`, except a binding that keeps fc BF16.
+    pub fc: crate::families::glm5::draft_representation::GlmDraftRepresentation,
     pub config: BlockDsparkConfig,
     pub storage: DraftStorage,
     /// `storage.capacity()`: ring rows or the paged context limit.
@@ -266,11 +322,11 @@ impl BlockDsparkRuntimeLayout {
 
     #[allow(clippy::too_many_arguments)]
     pub fn with_storage(snapshot: &Path, slots: usize, sequences: usize, sms: usize, arena: &str,
-        kv_cache: cuteafd_core::GqaPlaneKvLayout,
-        representation: crate::families::glm5::draft_representation::GlmDraftRepresentation,
+        kv_cache: cuteafd_core::GqaPlaneKvLayout, matrices: impl Into<DsparkMatrixPolicy>,
         storage: DraftStorage, target_tokens: usize) -> anyhow::Result<Self> {
         use anyhow::{ensure, Context};
         use crate::families::glm5::draft_representation::GlmDraftCapacity;
+        let matrices = matrices.into();
         let config = BlockDsparkConfig::read(snapshot)?.with_storage(storage)?;
         ensure!(config.dialect == DsparkDialect::Qwen3 && config.backbone.is_qwen3(config.head_dim)
             && matches!(config.head_dim, 64 | 128) && matches!(config.rank, 256 | 512)
@@ -278,7 +334,7 @@ impl BlockDsparkRuntimeLayout {
             "unsupported shared Qwen3 block drafter arithmetic/capacity");
         let capacity = GlmDraftCapacity::new(slots, sequences, config.block)?;
         let cache = config.paged_cache_layout(storage, slots, target_tokens, kv_cache)?;
-        let weight_requests = block_dspark_arena_requests(snapshot, representation)?;
+        let weight_requests = block_dspark_arena_requests(snapshot, matrices)?;
         let weights = crate::serving_capacity::WeightArenaLayout::new(arena, weight_requests.clone())?;
         let mul = |values: &[usize]| values.iter().try_fold(1usize, |n, value| n.checked_mul(*value))
             .context("block runtime owner extent overflow");
@@ -317,7 +373,7 @@ impl BlockDsparkRuntimeLayout {
             sequences as u64, config.kv_heads as u64,
             mul(&[config.heads / config.kv_heads, config.block])?.div_ceil(32) as u64,
             storage.scan_keys(config.block) as u64, config.head_dim as u64, sms as u64)?)?);
-        let mut layout = Self { representation, config, storage, context_capacity:storage.capacity(), target_tokens, kv_cache, weight_requests, capacity, weights, buffers,
+        let mut layout = Self { representation: matrices.body, fc: matrices.fc, config, storage, context_capacity:storage.capacity(), target_tokens, kv_cache, weight_requests, capacity, weights, buffers,
             host_landing:mul(&[rows,8])?, reduction_bytes:0,reduction_peer:false,exchange_buffers:Vec::new() };
         layout.set_fp8_scratch(sms)?;
         Ok(layout)
@@ -398,11 +454,19 @@ impl BlockDsparkRuntimeLayout {
         Ok(layout)
     }
 
+    /// How each checkpoint projection is stored.
+    pub fn matrices(&self) -> DsparkMatrixPolicy {
+        DsparkMatrixPolicy { body: self.representation, fc: self.fc }
+    }
+
+    /// GEMV scratch for the FP8 projections only: a BF16 fc needs none.
     fn set_fp8_scratch(&mut self, sms: usize) -> anyhow::Result<()> {
+        use crate::families::glm5::draft_representation::GlmDraftRepresentation;
         self.buffers.retain(|(name,_)| name != "workspace.fp8-linear");
-        if self.representation == crate::families::glm5::draft_representation::GlmDraftRepresentation::Fp8Only {
+        let shapes = self.matrices().select(&self.projection_shapes(), GlmDraftRepresentation::Fp8Only);
+        if !shapes.is_empty() {
             let rows = 2048usize.max(self.capacity.block_rows);
-            let bytes = self.projection_shapes().into_iter().map(|(k,n)|
+            let bytes = shapes.into_iter().map(|(k,n)|
                 crate::families::glm5::draft_representation::draft_fp8_scratch_bytes(rows as u64,k as u64,n as u64,sms as u64,0))
                 .max().unwrap_or(256);
             self.buffers.push(("workspace.fp8-linear".into(), usize::try_from(bytes)?.max(256)));
@@ -411,18 +475,14 @@ impl BlockDsparkRuntimeLayout {
     }
 
     pub fn projection_shapes(&self)->Vec<(usize,usize)> {
-        let c=&self.config;
-        let (h,q,kv)=(c.hidden,c.heads*c.head_dim,c.kv_heads*c.head_dim);
-        vec![(c.taps.len()*h,h),(h,q+2*kv),(h,2*kv),(q,h),(h,2*c.intermediate),(c.intermediate,h)]
+        self.config.projection_shapes()
     }
 
+    /// The BF16 projection programs this layout links, validated against the raw manifest.
     pub fn validate_projection_programs(&self,manifest:&serde_json::Value)->anyhow::Result<Vec<String>> {
-        if self.representation == crate::families::glm5::draft_representation::GlmDraftRepresentation::Fp8Only {
-            return Ok(Vec::new());
-        }
         let rows=2048usize.max(self.capacity.block_rows).max(64);
-        self.projection_shapes().into_iter().map(|(k,n)|Ok(cuteafd_ffi::draft_projection::validate_package_geometry(
-            manifest,k,n,rows)?)).collect()
+        self.config.linked_projections(self.matrices()).into_iter().map(|(_,k,n)|Ok(
+            cuteafd_ffi::draft_projection::validate_package_geometry(manifest,k,n,rows)?)).collect()
     }
 
     /// One 64-row draft page of every layer's K and V planes, as the drafter's page
@@ -735,6 +795,22 @@ impl BlockDsparkConfig {
             self.window=Some(window);
         }
         Ok(self)
+    }
+
+    /// Projections `(k, n)` in load order (`PROJECTION_ROLES`): fc, qkv, context K/V,
+    /// o, gate/up, down.
+    pub fn projection_shapes(&self) -> Vec<(usize, usize)> {
+        let (h, q, kv) = (self.hidden, self.heads * self.head_dim, self.kv_heads * self.head_dim);
+        vec![(self.taps.len() * h, h), (h, q + 2 * kv), (h, 2 * kv), (q, h), (h, 2 * self.intermediate), (self.intermediate, h)]
+    }
+
+    /// `(role, k, n)` of every projection `matrices` keeps BF16: the BF16 programs the
+    /// drafter links, in load order.
+    pub fn linked_projections(&self, matrices: DsparkMatrixPolicy) -> Vec<(&'static str, usize, usize)> {
+        use crate::families::glm5::draft_representation::GlmDraftRepresentation;
+        PROJECTION_ROLES.into_iter().zip(self.projection_shapes()).enumerate()
+            .filter(|(index, _)| matrices.role(*index) == GlmDraftRepresentation::Bf16Only)
+            .map(|(_, (role, (k, n)))| (role, k, n)).collect()
     }
 
     pub fn tap_sites(&self) -> Vec<cuteafd_core::TapSite> {
@@ -1293,6 +1369,29 @@ mod tests {
             ("glmf-redhat/fp8", [2048, 1686614528, 8825805542810835175, 89129216, 0, 8825805542810835175, 4189376000, 38928384, 2541689856]),
         ];
         assert_eq!(actual, expected.map(|(name, values)| (name.to_string(), values)));
+        // Every legacy binding converts all its matrices uniformly: the BF16 and FP8
+        // weight requests and the FP8 owner layout (with its GEMV scratch) stay put.
+        let mut represented = Vec::new();
+        for (binding, raw, slots, context, window) in [("kimi-lithos-full", installed::LITHOS, 16, 8192, 0),
+            ("kimi-lithos-window", installed::LITHOS, 16, 8192, 2048), ("kimi-inferact-k31", installed::INFERACT_K31, 16, 8192, 0),
+            ("qwen38-full", installed::QWEN38, 4, 262144, 0), ("glmf-redhat", installed::REDHAT_GLMF, 16, 2048, 0)] {
+            let root = header_snapshot(&installed::config(raw))?;
+            let layout = |representation| BlockDsparkRuntimeLayout::with_context(root.path(), slots, slots.min(8), 188,
+                "test/draft", GqaPlaneKvLayout::Fp8, representation, context, slots * context, window);
+            let (bf16, fp8) = (layout(GlmDraftRepresentation::Bf16Only)?, layout(GlmDraftRepresentation::Fp8Only)?);
+            represented.push((binding.to_string(), [owners_digest(&bf16.weight_requests), bf16.weights.bytes() as u64,
+                owners_digest(&fp8.weight_requests), fp8.weights.bytes() as u64, owners_digest(&fp8.buffers)]));
+        }
+        // Captured at 2271d07588, before the per-matrix representation policy (Review #1482 I2):
+        // BF16 request digest and arena bytes, FP8 request digest and arena bytes, FP8 owner digest.
+        let expected: [(&str, [u64; 5]); 5] = [
+            ("kimi-lithos-full", [13396275055503061363, 4499236352, 9940263553366418774, 2401592832, 18045808545359588350]),
+            ("kimi-lithos-window", [13396275055503061363, 4499236352, 9940263553366418774, 2401592832, 4275964777883301947]),
+            ("kimi-inferact-k31", [10792965509791366736, 4960610048, 5875451386459923529, 2720753408, 8491026649058988468]),
+            ("qwen38-full", [10070104456203453170, 2719563264, 4336289922543198376, 1525988864, 11131472717617853807]),
+            ("glmf-redhat", [3316467597425430243, 2541691136, 3182358598610233919, 1387733248, 1806134600996042700]),
+        ];
+        assert_eq!(represented, expected.map(|(name, values)| (name.to_string(), values)));
         Ok(())
     }
 
@@ -2079,11 +2178,11 @@ fn native_arena_requests(cfg: &BlockDsparkConfig,
 /// one request per tensor, row-concatenated BF16 matrix, or FP8 payload/scales
 /// plane pair, plus the Markov norms and the RoPE table. A runtime arena and
 /// admission both size from exactly this list.
-pub fn block_dspark_arena_requests(snapshot: &Path,
-    representation: crate::families::glm5::draft_representation::GlmDraftRepresentation)
+pub fn block_dspark_arena_requests(snapshot: &Path, matrices: impl Into<DsparkMatrixPolicy>)
     -> anyhow::Result<Vec<(String, usize)>> {
     use crate::families::glm5::draft_representation::GlmDraftRepresentation;
     use anyhow::{ensure, Context};
+    let matrices = matrices.into();
     let cfg = BlockDsparkConfig::read(snapshot)?;
     let checkpoint = crate::plan::checkpoint::Checkpoint::open(snapshot)?;
     let headers = checkpoint.tensors.iter().map(|t| (t.meta.name.clone(), t.meta.clone()))
@@ -2109,7 +2208,7 @@ pub fn block_dspark_arena_requests(snapshot: &Path,
             n.checked_add(bf16(name, &[*rows, cols])?).context("block dSpark matrix extent overflow")
         })?;
         let name = parts.iter().map(|(name, _)| *name).collect::<Vec<_>>().join("+");
-        if representation == GlmDraftRepresentation::Bf16Only {
+        if matrices.matrix(&cfg, parts) == GlmDraftRepresentation::Bf16Only {
             requests.borrow_mut().push((name, crate::serving_capacity::WeightArenaLayout::allocation_bytes(bytes)));
         } else {
             let rows = parts.iter().try_fold(0usize, |n, (_, rows)| n.checked_add(*rows))
