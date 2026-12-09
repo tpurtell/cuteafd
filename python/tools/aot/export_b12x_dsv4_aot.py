@@ -373,13 +373,23 @@ def draft_bf16_shapes():
     return result
 
 
-def shared_draft_bf16_work():
-    """Every shared drafter BF16 projection, in table order."""
+def ergo_only_draft_bf16_shapes():
+    """Projection shapes only the Ergo dSpark drafter needs (#530)."""
+    return sorted(shape for shape, families in draft_bf16_shapes().items() if families == ["dspark-ergo"])
+
+
+def shared_draft_bf16_work(ergo=False):
+    """The shared drafter BF16 projections in table order. The shared list keeps its
+    pre-#530 shapes and order; `ergo` appends the Ergo-only shapes after them, so the
+    Ergo coordinator is the only export that gains objects and no index moves."""
+    shapes = draft_bf16_shapes()
+    own = ergo_only_draft_bf16_shapes()
+    order = sorted(shape for shape in shapes if shape not in own) + (own if ergo else [])
     return [("draft_bf16", f"k{k}_n{n}", "bf16_projection",
              {"max_rows": 4096 if (k, n) in flash_native_bf16_shapes()
-                 or "native-core" in draft_bf16_shapes()[(k, n)] else 2048},
+                 or "native-core" in shapes[(k, n)] else 2048},
              lambda k=k, n=n: compile_draft_bf16_projection(k, n))
-            for k, n in sorted(draft_bf16_shapes())]
+            for k, n in order]
 
 
 def inkling_draft_programs():
@@ -4022,10 +4032,10 @@ def build_worklist(args, props):
         }
         work.extend(canonical_work())
     if "ergo_attention" in geometries and props.minor == 0:
-        # The coordinator-resident Ergo dSpark drafter shares the drafter projections,
-        # appended after every existing object so table indices stay stable.
+        # The coordinator-resident Ergo dSpark drafter takes the shared drafter projections
+        # it lacks, then its own shapes, after every existing object: no index moves.
         existing = {(family, suffix) for family, suffix, *_ in work}
-        work += [item for item in shared_draft_bf16_work() if item[:2] not in existing]
+        work += [item for item in shared_draft_bf16_work(ergo=True) if item[:2] not in existing]
     return manifest, work
 
 
