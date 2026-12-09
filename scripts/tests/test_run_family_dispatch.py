@@ -2984,6 +2984,56 @@ def test_ergo_decode_rows_128_forwards_and_refuses_above_128(tmp_path, rtx):
     assert "serve-ergo --snapshot" not in too_wide.stderr
 
 
+ERGO_DSPARK_REVISION = "dd6ea892381880c614a3b6167efb37ebd6dc781f"
+
+
+@pytest.mark.parametrize("keys,serve_flags,refusal", [
+    # auto stays off until #530's hardware qualification: no drafter is resolved or sent.
+    ("", {}, None),
+    ("SPECULATOR=auto\n", {}, None),
+    ("SPECULATOR=off\nDRAFT_KV_CACHE=bf16\n", {}, None),
+    ("SPECULATOR=dspark\n", {"--draft-kv-cache": "fp8"}, None),
+    ("SPECULATOR=dspark\nDRAFT_KV_CACHE=i8\nSPECULATOR_FP8=on\n",
+     {"--draft-kv-cache": "i8", "--draft-fp8": "true"}, None),
+    ("SPECULATOR=dspark\nDRAFT_KV_CACHE=bf16\nSPECULATOR_FP8=off\n", {"--draft-kv-cache": "bf16"}, None),
+    ("SPECULATOR=dspark\nDRAFT_KV_CACHE=i4\n", {}, "DRAFT_KV_CACHE"),
+    ("SPECULATOR=off\nDRAFT_KV_CACHE=i4\n", {}, "DRAFT_KV_CACHE"),
+    ("SPECULATOR=dspark\nSPECULATOR_FP8=bogus\n", {}, "Ergo SPECULATOR_FP8 must be auto, on or off"),
+    ("SPECULATOR=dflash2\n", {}, "SPECULATOR=dflash2 does not apply to ergo"),
+])
+@pytest.mark.parametrize("rtx", [1, 2])
+def test_ergo_dspark_drafts_on_request_with_the_pinned_drafter(tmp_path, rtx, keys, serve_flags, refusal):
+    """#530: ergo:dspark resolves Amazon-FMR/Ergo-dspark at its pinned revision, sends it to
+    serve-ergo (--draft) and the plan (--drafter-snapshot), and forwards DRAFT_KV_CACHE and
+    SPECULATOR_FP8 only while drafting; DRAFT_KV_CACHE is validated either way."""
+    _snapshot(tmp_path / "hf", "Amazon-FMR/Ergo-dspark",
+              {"architectures": ["DSparkDraftModel"], "projector_type": "dspark"}, ERGO_DSPARK_REVISION)
+    result = _family_launch_result(tmp_path, ERGO_FIXTURE_CONFIG, "test/ergo",
+                                   f"RTX_GPUS={rtx}\nSPARK_COUNT=6\n{keys}")
+    if refusal is not None:
+        assert result.returncode != 0, result.stderr
+        assert refusal in result.stderr, result.stderr
+        assert "serve-ergo --snapshot" not in result.stderr
+        return
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "serve-ergo --snapshot" in line)
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    drafting = bool(serve_flags)
+    if drafting:
+        assert _kv_flag(serve, "--draft").endswith(
+            f"models--Amazon-FMR--Ergo-dspark/snapshots/{ERGO_DSPARK_REVISION}"), serve
+        assert _kv_flag(plan, "--drafter-snapshot") == _kv_flag(serve, "--draft")
+    else:
+        assert _kv_flag(serve, "--draft") is None and _kv_flag(plan, "--drafter-snapshot") is None
+    for flag in ("--draft-kv-cache", "--draft-fp8"):
+        if flag in serve_flags:
+            assert _kv_flag(serve, flag) == serve_flags[flag], serve
+        else:
+            assert flag not in serve, serve
+    if "DRAFT_KV_CACHE" in keys and not drafting:
+        assert "DRAFT_KV_CACHE=bf16 is ignored with SPECULATOR=off" in result.stderr
+
+
 def _qwen4_moe_config() -> dict:
     return json.loads((ROOT / "rust/crates/cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json").read_text())
 
