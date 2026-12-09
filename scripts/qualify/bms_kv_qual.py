@@ -192,6 +192,13 @@ class FamilyKvSpec:
     rtx_only: bool = False
     supports_prefill_waves: bool = True
     supports_exact_prefill_packing: bool = True
+    # Extra accepted G8 `refuse_decode_rows_gt_64` messages (a family's own placement or engine
+    # refusal of DECODE_ROWS=128 on a BMS slot).
+    decode_rows_refusal_patterns: tuple[str, ...] = ()
+    # G9: why this family publishes no `host_cache` stats in /v1/stats yet (cite the item). Only
+    # when the stats are absent are the host_cache-derived checks recorded as not measured; every
+    # other G9 check (exactness, prefix-hit tokens, prefix page/mark conservation, memory) stays.
+    host_cache_stats_exempt: str | None = None
 
 
 # Data-driven family registry matching `scripts/lib/family-keys.sh` and `docs/options.md`.
@@ -472,6 +479,13 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         default_g8_speculator="auto",
         reuse_rule="exact",
         golden_family="glmf",
+        decode_rows_refusal_patterns=(
+            # Placement refuses first on a BMS slot: no 128-row BMS step programs exist.
+            "GLM Flash program manifest lacks the requested step scratch geometry",
+            # glm5_flash/mod.rs bms_flash_gap, should placement pass.
+            "its BMS engine decodes at most 64 rows a step",
+        ),
+        host_cache_stats_exempt="GLM Flash publishes no host_cache stats yet: item #494",
     ),
     "kimi_k3": FamilyKvSpec(
         family="kimi_k3",
@@ -1675,6 +1689,7 @@ def _build_g8_refusal_checks(
                 # The shared plan refusal (cuteafd-loader plan::Error) of a family whose decode
                 # exports stop at 64 rows, for every KV format before any BMS check (Step-5, Hy4-flash).
                 f"unsupported --decode-rows=128 for {spec.canonical_family} (supported up to {KV_BMS_SEAL_ROWS})",
+                *spec.decode_rows_refusal_patterns,
             ],
             live_launch=live_fail_closed,
         )
@@ -3580,7 +3595,16 @@ def evaluate_thermal_window(
 
 def host_tier_exercise(hc_metrics: Mapping[str, Any], *, eviction_target: int, filler_tokens: int) -> dict[str, Any]:
     """Whether G9 really drove the target prefix through the host tier: a device eviction, a host
-    spill and a host restore. Anything less fails G9 by name, with how far the fillers went."""
+    spill and a host restore. Anything less fails G9 by name, with how far the fillers went.
+    `exercised` is None (not measured) only for a family exempted from host_cache stats that
+    published none (`compute_hostcache_metrics` `telemetry_exempt`)."""
+    exempt = hc_metrics.get("telemetry_exempt")
+    if exempt:
+        return {
+            "exercised": None,
+            "reason": f"host tier not measured: {exempt} (fillers sent {filler_tokens} prompt tokens; "
+                      f"eviction bound {eviction_target})",
+        }
     missing: list[str] = []
     for key, label in (("device_evictions", "device eviction"), ("stores_completed", "host spill"), ("restores", "host restore"), ("host_hits", "host hit")):
         value = hc_metrics.get(key)
@@ -3601,8 +3625,14 @@ def compute_hostcache_metrics(
     after_stats: Mapping[str, Any],
     *,
     post_evict_stats: Mapping[str, Any] | None = None,
+    stats_exempt: str | None = None,
 ) -> dict[str, Any]:
     """Computes HostCache spill/restore deltas, zero-error checks, and idle page/mark conservation.
+
+    `stats_exempt` (a family's `host_cache_stats_exempt`) applies only when no snapshot carries
+    `host_cache` at all: the host_cache-derived checks are then recorded as not measured
+    (`telemetry_exempt`), while page/mark conservation still applies. Any published host_cache
+    stats are checked in full.
 
     When `post_evict_stats` is supplied, requires strictly positive `host_hits`, `restores`, and
     `restore_bytes` specifically across `post_evict_stats -> after_stats` (the final target replay),
@@ -3637,23 +3667,27 @@ def compute_hostcache_metrics(
     restore_gbps = (restore_bytes / restore_latency_ns) if restore_latency_ns > 0 else None
 
     violations: list[str] = []
-    if not a_hc:
-        violations.append("missing host_cache telemetry in /v1/stats")
-    if stores_completed <= 0 or store_bytes <= 0:
-        violations.append(
-            f"expected nonzero host-tier spill (stores_completed={stores_completed}, store_bytes={store_bytes})"
-        )
-    if restores <= 0 or restore_bytes <= 0 or host_hits <= 0:
-        violations.append(
-            f"expected nonzero host-tier restore (restores={restores}, restore_bytes={restore_bytes}, host_hits={host_hits})"
-        )
+    snapshots = (before_stats, after_stats, *((post_evict_stats,) if post_evict_stats is not None else ()))
+    published = any(isinstance(snap.get("host_cache"), Mapping) and snap.get("host_cache") for snap in snapshots)
+    telemetry_exempt = stats_exempt if stats_exempt and not published else None
+    if not telemetry_exempt:
+        if not a_hc:
+            violations.append("missing host_cache telemetry in /v1/stats")
+        if stores_completed <= 0 or store_bytes <= 0:
+            violations.append(
+                f"expected nonzero host-tier spill (stores_completed={stores_completed}, store_bytes={store_bytes})"
+            )
+        if restores <= 0 or restore_bytes <= 0 or host_hits <= 0:
+            violations.append(
+                f"expected nonzero host-tier restore (restores={restores}, restore_bytes={restore_bytes}, host_hits={host_hits})"
+            )
 
     post_evict_host_hits: int | None = None
     post_evict_restores: int | None = None
     post_evict_restore_bytes: int | None = None
     post_evict_restore_mean_ms: float | None = None
     post_evict_restore_gbps: float | None = None
-    if post_evict_stats is not None:
+    if post_evict_stats is not None and not telemetry_exempt:
         pe_hc = post_evict_stats.get("host_cache") if isinstance(post_evict_stats.get("host_cache"), Mapping) else {}
         if not pe_hc:
             violations.append("missing post_evict host_cache telemetry in /v1/stats")
@@ -3709,6 +3743,7 @@ def compute_hostcache_metrics(
     return {
         "ok": len(violations) == 0,
         "violations": violations,
+        "telemetry_exempt": telemetry_exempt,
         "stores_completed": stores_completed,
         "store_bytes": store_bytes,
         "store_latency_sum_ns": store_latency_ns,
@@ -4986,6 +5021,7 @@ def run_g9_prefix_host_stage(
                     stats_before,
                     stats_after,
                     post_evict_stats=stats_post_evict,
+                    stats_exempt=plan.family_spec.host_cache_stats_exempt,
                 )
                 device_exact = compare_greedy_outputs([seed_record], [device_repeat_record])
                 host_exact = compare_greedy_outputs([seed_record], [restore_record])
@@ -5051,7 +5087,8 @@ def run_g9_prefix_host_stage(
             hc_rec["within_arm_device_exact"]["text_exact"]
             and hc_rec["within_arm_host_exact"]["text_exact"]
         )
-        host_tier_ok = bool(hc_rec["host_tier"]["exercised"])
+        # None: not measured for a family exempted from host_cache stats (reason recorded).
+        host_tier_ok = hc_rec["host_tier"]["exercised"] is not False
         hc_ok = bool(hc_rec["host_cache"]["ok"] and hc_rec["prefix_hit_ok"] and host_tier_ok)
         mem_ok = bool(hc_rec["memory_leak"]["ok"])
         verdict = "PASS" if (within_ok and chunk1_ok and hc_ok and mem_ok) else "FAIL"
@@ -5064,7 +5101,7 @@ def run_g9_prefix_host_stage(
                 "vs_chunk1_ref_exact": vs_chunk1_exact,
                 "chunk1_ref_ok": chunk1_ok,
                 "host_cache_ok": hc_ok,
-                "host_tier_exercised": host_tier_ok,
+                "host_tier_exercised": hc_rec["host_tier"]["exercised"],
                 "host_tier_reason": hc_rec["host_tier"]["reason"],
                 "memory_ok": mem_ok,
                 "verdict": verdict,

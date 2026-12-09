@@ -3196,3 +3196,60 @@ def test_g10_plan_refuses_live_fidelity_without_an_api_key(tmp_path: Path):
         "--family", "hy4_flash", "--config", str(cfg), "--wip", "slot", "--bms-format", "i4m:i8",
         "--stages", "g8-invariance", "--nonce-seed", "s", "--output-dir", str(tmp_path / "out8")])
     assert mod.build_bms_qual_plan(args, session_id="g8", env={}, repo_root=ROOT).g8_arms
+
+
+def test_glm5_flash_decode_rows_refusals_accept_placement_and_engine_messages(tmp_path: Path):
+    """#419 GLMF step 1 (#8484): on a BMS slot DECODE_ROWS=128 is refused at placement (no 128-row
+    BMS step programs), or by the engine (bms_flash_gap) should placement pass. Only GLM Flash
+    accepts those messages."""
+    mod = load_module(launch_report=None)
+    placement = ("Error: GLM Flash pool-first placement: GLM Flash program manifest lacks the requested "
+                 "step scratch geometry")
+    engine = "Error: MLA_KV_CACHE=i4m: its BMS engine decodes at most 64 rows a step"
+    patterns = {}
+    for family in ("glm5_flash", "hy4_flash", "glm5"):
+        if family not in mod.FAMILY_REGISTRY:
+            continue
+        spec = mod.resolve_family_spec(family)
+        checks = mod._build_g8_refusal_checks(
+            repo_root=ROOT, config_path=str(tmp_path / "cfg"), wip_slot="slot", spec=spec,
+            primary_bms=spec.supported_bms[0], nonce_seed="s", live_fail_closed=False)
+        patterns[family] = next(c for c in checks if c.case_id == "refuse_decode_rows_gt_64").expected_error_patterns
+    for message in (placement, engine):
+        assert mod.evaluate_fail_closed_output(2, message, patterns["glm5_flash"])["passed"] is True, message
+        for other in set(patterns) - {"glm5_flash"}:
+            assert mod.evaluate_fail_closed_output(2, message, patterns[other])["passed"] is False, (other, message)
+    # A launch that succeeds is never a refusal.
+    assert mod.evaluate_fail_closed_output(0, placement, patterns["glm5_flash"])["passed"] is False
+
+
+def test_g9_host_cache_stats_exemption_applies_only_when_none_are_published():
+    """#419/#494: GLM Flash publishes no host_cache stats yet. With none in any snapshot, its
+    host_cache-derived checks are recorded as not measured (with the reason); page/mark
+    conservation still applies; any published stats are checked in full, and other families
+    get no exemption."""
+    mod = load_module(launch_report=None)
+    reason = mod.resolve_family_spec("glm5_flash").host_cache_stats_exempt
+    assert reason == "GLM Flash publishes no host_cache stats yet: item #494"
+    assert [name for name, spec in mod.FAMILY_REGISTRY.items() if spec.host_cache_stats_exempt] == ["glm5_flash"]
+    prefix = {"prefix_cache": {"pages": 64, "pages_free": 60, "pages_retained": 4,
+                               "entries_prompt": 1, "entries_turn": 0, "mark_family": True,
+                               "marks_in_use": 1, "marks_on_host": 0}}
+    bare = mod.compute_hostcache_metrics({}, prefix, post_evict_stats={}, stats_exempt=reason)
+    assert bare["ok"] is True and bare["telemetry_exempt"] == reason and bare["violations"] == []
+    tier = mod.host_tier_exercise(bare, eviction_target=100, filler_tokens=120)
+    assert tier["exercised"] is None and tier["reason"].startswith(f"host tier not measured: {reason}")
+    # Without the exemption the same snapshots fail on the missing telemetry.
+    strict = mod.compute_hostcache_metrics({}, prefix, post_evict_stats={})
+    assert strict["ok"] is False and "missing host_cache telemetry in /v1/stats" in strict["violations"]
+    assert "missing post_evict host_cache telemetry in /v1/stats" in strict["violations"]
+    assert mod.host_tier_exercise(strict, eviction_target=100, filler_tokens=120)["exercised"] is False
+    # Page conservation still applies under the exemption.
+    leaked = json.loads(json.dumps(prefix))
+    leaked["prefix_cache"]["pages_free"] = 59
+    assert mod.compute_hostcache_metrics({}, leaked, stats_exempt=reason)["ok"] is False
+    # Published stats (here: no spill) are checked in full even for GLM Flash.
+    zero = {**prefix, "host_cache": {"stores_completed": 0, "restores": 0, "device_evictions": 0}}
+    published = mod.compute_hostcache_metrics({"host_cache": {"stores_completed": 0}}, zero, stats_exempt=reason)
+    assert published["telemetry_exempt"] is None and published["ok"] is False
+    assert any(v.startswith("expected nonzero host-tier spill") for v in published["violations"])
