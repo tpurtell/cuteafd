@@ -384,6 +384,83 @@ impl Qwen4Placement {
     }
 }
 
+/// Validate the complete retained Whole256 placement even on a short call
+/// which seals nothing, or on an all-GDN diagnostic with no seal consumers.
+fn validate_prepared_placement(p: &Qwen4Placement, end: usize, slots: usize, pages: usize, pool_pages: usize) -> Result<()> {
+    ensure!(p.slot >= 0 && (p.slot as usize) < slots, "Qwen prepared BMS slot outside admission");
+    ensure!(end.div_ceil(UNIT_ROWS) <= p.units.len() && p.units.len().checked_mul(UNIT_PAGES) == Some(p.pages.len())
+        && p.pool_pages.len() == p.units.len(), "Qwen prepared BMS Whole256 table extent");
+    let mut seen = std::collections::BTreeSet::new();
+    for (index, &unit) in p.units.iter().enumerate() {
+        let unit = usize::try_from(unit)?;
+        ensure!(unit < pool_pages && seen.insert(unit) && p.pool_pages[index] == i32::try_from(unit)?,
+            "Qwen prepared BMS invalid/aliased pool unit");
+        let first = unit.checked_mul(UNIT_PAGES).context("Qwen Whole256 page overflow")?;
+        for row in 0..UNIT_PAGES {
+            let page = first.checked_add(row).context("Qwen Whole256 page overflow")?;
+            ensure!(page < pages && p.pages[index * UNIT_PAGES + row] == i32::try_from(page)?,
+                "Qwen prepared BMS record table differs from Whole256 unit");
+        }
+    }
+    Ok(())
+}
+
+/// Complete pure producer plan, kept independently of the number of live wave slots.
+struct PreparedPrefillPlan {
+    units: Option<Vec<crate::shared::prefill_pipeline::Unit>>,
+    lead: Option<usize>,
+    members: Vec<super::bms::ActivePrefill>,
+}
+
+fn plan_prepared_prefill(p: &Qwen4Placement, rows: usize, span: usize, context: usize,
+    shape: Option<cuteafd_loader::serving_capacity::PrefillShape>, use_units: bool,
+    resident: usize, layers: usize, slots: usize, pages: usize, pool_pages: usize) -> Result<PreparedPrefillPlan> {
+    let start = p.len;
+    let unit_rows = cuteafd_loader::families::qwen4::bms_launch_rows(span, shape);
+    validate_prefill_span(rows, start, if use_units { span } else { unit_rows }, context)?;
+    let end = start.checked_add(rows).context("Qwen prepared prefill overflow")?;
+    validate_prepared_placement(p, end, slots, pages, pool_pages)?;
+    let (units, lead, ranges) = if use_units {
+        let shape = shape.context("Qwen prepared unit shape absent")?.validate()?;
+        ensure!(usize::try_from(shape.slot_rows())? == span, "Qwen prepared span differs from unit shape");
+        let mut units = crate::shared::bms_seal::call_units(true, start, rows, shape.unit_rows as usize, 1, resident)?;
+        for unit in &mut units { unit.slot = unit.index % shape.waves as usize; }
+        let ranges = units.iter().map(|u| start + u.rows.start..start + u.rows.end).collect::<Vec<_>>();
+        (Some(units), None, ranges)
+    } else {
+        let first = if start % cuteafd_core::KV_BMS_SEAL_ROWS != 0 {
+            cuteafd_core::prefill_unit_end(start, end, unit_rows)?
+        } else { end };
+        let lead = (first < end).then_some(first - start);
+        let mut ranges = vec![start..first];
+        // The direct hooked partial model intentionally returns None after the lead.
+        if lead.is_some() && resident == layers { ranges.push(first..end); }
+        (None, lead, ranges)
+    };
+    let members = ranges.into_iter().map(|unit| {
+        // Validate pure rope/media extents before any issue; rows() mutates PLE history.
+        for position in unit.clone() {
+            p.rope.at(position)?;
+            p.rope.at(position - position % BLOCK)?;
+        }
+        embedding_media(&[(p, unit.start, unit.len())])?;
+        let sealer = super::bms::unit_sealer(p.slot, &p.units, UNIT_ROWS, unit.clone(), end)?;
+        Ok(super::bms::ActivePrefill { unit, call_end: end, sealer })
+    }).collect::<Result<Vec<_>>>()?;
+    Ok(PreparedPrefillPlan { units, lead, members })
+}
+
+struct PreparedExecution<'p, 's, 'a> {
+    plan: &'p PreparedPrefillPlan,
+    scope: Option<&'p crate::shared::bms_kernels::PreparedScope<'s, 'a>>,
+}
+impl<'p, 's, 'a> PreparedExecution<'p, 's, 'a> {
+    fn visit(&self, index: usize) -> Result<super::bms::PreparedVisit<'_, 's, 'a>> {
+        Ok(super::bms::PreparedVisit { active: self.plan.members.get(index).context("Qwen prepared member missing")?,
+            member: index, scope: self.scope })
+    }
+}
+
 /// Pack media rows in the same order as native token gathers (MTP uses p+1).
 fn embedding_media(groups: &[(&Qwen4Placement, usize, usize)]) -> Result<cuteafd_engine::media::MediaChunk> {
     let mut packed = cuteafd_engine::media::MediaChunk::default();
@@ -1851,7 +1928,7 @@ impl<'a> Qwen4Engine<'a> {
             let launch_rows = cuteafd_loader::families::qwen4::bms_launch_rows(prefill_rows, prefill_shape);
             Some(super::bms::Qwen4Bms::new(
                 &cfg, kv_format, ranks, owners, &kv, pages, UNIT_ROWS, slots,
-                launch_rows, decode_rows,
+                launch_rows, prefill_rows, decode_rows,
             )?)
         } else {
             None
@@ -2493,7 +2570,8 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     pub(crate) fn bms_sealer(&self) -> Option<&dyn crate::shared::bms_seal::BmsPageSealer> {
-        self.bms.as_ref().map(super::bms::Qwen4Bms::sealer)
+        self.bms.as_ref().map(|bms| if bms.prepared() { self as &dyn crate::shared::bms_seal::BmsPageSealer }
+            else { bms.legacy_sealer().expect("legacy Qwen BMS sealer") })
     }
 
     pub(crate) fn bms_mark_regions(&self, slot: usize)
@@ -2977,6 +3055,9 @@ impl<'a> Qwen4Engine<'a> {
     /// [`Self::prefill_forced`] leaving the logits on the device.
     pub fn prefill_device(&self, placement: &mut Qwen4Placement, tokens: &[u32], mut on_layer: LayerHook<'_>,
         forced: Forced<'_>, logit_rows: usize) -> Result<Option<DeviceLogits>> {
+        if self.bms.as_ref().is_some_and(|bms| bms.prepared()) {
+            return self.prefill_prepared(placement, tokens, on_layer, forced, logit_rows, None);
+        }
         if self.prefill_shape.is_some() && on_layer.is_none() && forced.is_none() {
             return crate::shared::experts::rtx::pair::submit_recoverable(|| self.require_live(), |kind| self.cancel_submission(kind), || self.shutdown_submission(),
                 |_| self.prefill_units(placement, tokens, logit_rows));
@@ -2994,13 +3075,74 @@ impl<'a> Qwen4Engine<'a> {
             let lead = cuteafd_core::prefill_unit_end(start, call_end, max_chunk)? - start;
             if lead < t {
                 return self.prefill_device_split(
-                    placement, tokens, lead, call_end, &mut on_layer, forced, logit_rows, None,
+                    placement, tokens, lead, call_end, &mut on_layer, forced, logit_rows, None, None,
                 );
             }
         }
         let forced_checked_fn = |layer: usize| -> Result<Option<Vec<u8>>> { Ok(forced.and_then(|f| f(layer))) };
         let forced_checked: CheckedForced<'_> = forced.map(|_| &forced_checked_fn as &dyn Fn(usize) -> Result<Option<Vec<u8>>>);
-        self.prefill_device_chunk(placement, tokens, call_end, &mut on_layer, forced_checked, logit_rows.clamp(1, t))
+        self.prefill_device_chunk(placement, tokens, call_end, &mut on_layer, forced_checked, logit_rows.clamp(1, t), None)
+    }
+
+    /// One pure plan, all-rank plan, one recoverable-or-terminal outer guard.
+    /// The borrowed scope stays live through every head/hop/callback enqueue.
+    fn prefill_prepared(&self, placement: &mut Qwen4Placement, tokens: &[u32], mut on_layer: LayerHook<'_>,
+        forced: Forced<'_>, logit_rows: usize, scoring: Option<crate::shared::probe::ScoringRows<'_>>)
+        -> Result<Option<DeviceLogits>> {
+        let bms = self.bms.as_ref().context("Qwen prepared BMS storage absent")?;
+        bms.require_idle()?;
+        self.require_live()?;
+        let use_units = self.prefill_shape.is_some() && on_layer.is_none() && forced.is_none();
+        if use_units { ensure!(self.experts.is_some(), "Qwen prefill units need admitted experts"); }
+        if scoring.is_some() { ensure!(logit_rows > 0 && logit_rows <= tokens.len(), "Qwen scoring logits extent"); }
+        let plan = plan_prepared_prefill(placement, tokens.len(), self.prefill_rows, self.max_context,
+            self.prefill_shape, use_units, self.weights.layers.len(), self.cfg.layers, self.slots, self.pages, self.pool_pages)?;
+        let refs = plan.members.iter().map(|member| &member.sealer).collect::<Vec<_>>();
+        let rank_plan = bms.prepared_sealer().map(|sealer| sealer.plan_prefill(&refs)).transpose()?;
+        let _producer = bms.begin_producer()?;
+        let issued = Cell::new(false);
+        crate::shared::experts::rtx::pair::submit_recoverable(|| self.require_live(), |kind| {
+            ensure!(!issued.get(), "Qwen prepared BMS issuance cannot recover request-locally");
+            self.cancel_submission(kind)
+        }, || self.shutdown_submission(), |_| {
+            // Includes an issue call failing before it returns its scope; the
+            // no-consumer branch also becomes terminal once the body starts.
+            issued.set(true);
+            let scope = match (bms.prepared_sealer(), rank_plan) {
+                (Some(sealer), Some(plan)) => Some(sealer.issue(plan)?),
+                (None, None) => None,
+                _ => anyhow::bail!("Qwen prepared BMS owner/plan mismatch"),
+            };
+            let output = {
+                let execution = PreparedExecution { plan: &plan, scope: scope.as_ref() };
+                if use_units {
+                    self.prefill_units_with(placement, tokens, logit_rows, scoring, Some(&execution))?
+                } else {
+                    self.last_stream_offset.set(0);
+                    let call_end = plan.members[0].call_end;
+                    if let Some(lead) = plan.lead {
+                        self.prefill_device_split(placement, tokens, lead, call_end, &mut on_layer,
+                            forced, logit_rows, scoring, Some(&execution))?
+                    } else {
+                        let checked = |layer| -> Result<Option<Vec<u8>>> { Ok(forced.and_then(|f| f(layer))) };
+                        let forced_checked: CheckedForced<'_> = forced.map(|_| &checked as &dyn Fn(usize) -> Result<Option<Vec<u8>>>);
+                        let visit = execution.visit(0)?;
+                        let projected = if scoring.is_some() { 1 } else { logit_rows.clamp(1, tokens.len()) };
+                        let output = self.prefill_device_chunk(placement, tokens, call_end, &mut on_layer,
+                            forced_checked, projected, Some(&visit))?;
+                        if let Some(scoring) = scoring.filter(|_| output.is_some()) {
+                            let workspace = self.workspace.borrow();
+                            let w = workspace.as_ref().context("Qwen scoring workspace")?;
+                            let (_, cur) = self.last_streams.get();
+                            self.on_owner(0, || self.record_head(w, &w.streams[cur], tokens.len(), logit_rows, scoring))?;
+                        }
+                        output
+                    }
+                }
+            };
+            if let Some(scope) = scope { scope.finish()?; }
+            Ok(output)
+        })
     }
 
     /// Ensure the prefill workspace's logits plane can hold all `logit_rows` before chunk 1 of a
@@ -3044,6 +3186,7 @@ impl<'a> Qwen4Engine<'a> {
         forced: Forced<'_>,
         logit_rows: usize,
         scoring: Option<crate::shared::probe::ScoringRows<'_>>,
+        prepared: Option<&PreparedExecution<'_, '_, 'a>>,
     ) -> Result<Option<DeviceLogits>> {
         let t = tokens.len();
         let stream_row = HC * self.cfg.hidden * 2;
@@ -3059,6 +3202,7 @@ impl<'a> Qwen4Engine<'a> {
         let forced_first_fn = |layer: usize| slice_forced_bytes(forced, layer, 0, lead, t, stream_row);
         let forced_first: CheckedForced<'_> = forced.map(|_| &forced_first_fn as &dyn Fn(usize) -> Result<Option<Vec<u8>>>);
         let first_logits_req = if straddled_device { first_head } else { 0 };
+        let first_visit = prepared.map(|p| p.visit(0)).transpose()?;
         let first = if on_layer.is_some() {
             let mut capture = |layer: usize, bytes: &[u8]| -> Result<()> {
                 if first_layers.len() <= layer {
@@ -3068,9 +3212,9 @@ impl<'a> Qwen4Engine<'a> {
                 Ok(())
             };
             let mut hook: LayerHook<'_> = Some(&mut capture);
-            self.prefill_device_chunk(placement, &tokens[..lead], call_end, &mut hook, forced_first, first_logits_req)?
+            self.prefill_device_chunk(placement, &tokens[..lead], call_end, &mut hook, forced_first, first_logits_req, first_visit.as_ref())?
         } else {
-            self.prefill_device_chunk(placement, &tokens[..lead], call_end, &mut None, forced_first, first_logits_req)?
+            self.prefill_device_chunk(placement, &tokens[..lead], call_end, &mut None, forced_first, first_logits_req, first_visit.as_ref())?
         };
         if first.is_none() {
             return Ok(None);
@@ -3086,6 +3230,7 @@ impl<'a> Qwen4Engine<'a> {
         let forced_second_fn = |layer: usize| slice_forced_bytes(forced, layer, lead, t, t, stream_row);
         let forced_second: CheckedForced<'_> = forced.map(|_| &forced_second_fn as &dyn Fn(usize) -> Result<Option<Vec<u8>>>);
         let second_logits_req = if scoring.is_some() || straddled_device { 0 } else { second_head };
+        let second_visit = prepared.map(|p| p.visit(1)).transpose()?;
         let second = if let Some(user_hook) = on_layer.as_deref_mut() {
             let mut stitch = |layer: usize, second_bytes: &[u8]| -> Result<()> {
                 let mut combined = first_layers
@@ -3096,9 +3241,9 @@ impl<'a> Qwen4Engine<'a> {
                 user_hook(layer, &combined)
             };
             let mut hook: LayerHook<'_> = Some(&mut stitch);
-            self.prefill_device_chunk(placement, &tokens[lead..], call_end, &mut hook, forced_second, second_logits_req)?
+            self.prefill_device_chunk(placement, &tokens[lead..], call_end, &mut hook, forced_second, second_logits_req, second_visit.as_ref())?
         } else {
-            self.prefill_device_chunk(placement, &tokens[lead..], call_end, &mut None, forced_second, second_logits_req)?
+            self.prefill_device_chunk(placement, &tokens[lead..], call_end, &mut None, forced_second, second_logits_req, second_visit.as_ref())?
         };
         if second.is_none() {
             return Ok(None);
@@ -3142,8 +3287,13 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     fn prefill_device_chunk(&self, placement: &mut Qwen4Placement, tokens: &[u32], call_end: usize,
-        on_layer: &mut LayerHook<'_>, forced: CheckedForced<'_>, logit_rows: usize) -> Result<Option<DeviceLogits>> {
+        on_layer: &mut LayerHook<'_>, forced: CheckedForced<'_>, logit_rows: usize,
+        visit: Option<&super::bms::PreparedVisit<'_, '_, 'a>>) -> Result<Option<DeviceLogits>> {
         let (t, start) = (tokens.len(), placement.len);
+        if let Some(visit) = visit {
+            ensure!(visit.active.unit == (start..start + t) && visit.active.call_end == call_end,
+                "Qwen prepared direct member differs from immutable plan");
+        }
         if start == 0 {
             self.start(placement)?;
         }
@@ -3152,16 +3302,21 @@ impl<'a> Qwen4Engine<'a> {
         self.rows(placement, tokens, 0, &mut tables)?;
         let media = embedding_media(&[(placement, start, t)])?;
         let _bms_prefill = match &self.bms {
-            Some(bms) => {
+            Some(bms) if !bms.prepared() => {
                 let sealer = super::bms::unit_sealer(placement.slot, &placement.units, UNIT_ROWS, start..start + t, call_end)?;
                 Some(bms.enter_prefill(super::bms::ActivePrefill {
                     unit: start..start + t, call_end, sealer,
                 }))
             }
-            None => None,
+            _ => None,
         };
         let mut hook = on_layer.as_mut().map(|f| -> &mut dyn FnMut(usize, &[u8]) -> Result<()> { &mut **f });
-        let logits = self.step(&Arc::new(tables), tokens, logit_rows.min(t), hook.take(), forced, &media, true)?;
+        let tables = Arc::new(tables);
+        let logits = if visit.is_some() {
+            self.step_body(&tables, tokens, logit_rows.min(t), hook.take(), forced, &media, true, visit)?
+        } else {
+            self.step(&tables, tokens, logit_rows.min(t), hook.take(), forced, &media, true)?
+        };
         drop(_bms_prefill);
         placement.len += t;
         placement.state_len = placement.len;
@@ -3184,9 +3339,13 @@ impl<'a> Qwen4Engine<'a> {
         mut on_layer: LayerHook<'_>, forced: Forced<'_>, logit_rows: usize,
         scoring: crate::shared::probe::ScoringRows<'_>) -> Result<Option<crate::shared::probe::ScoreLogits>> {
         ensure!(logit_rows > 0 && logit_rows <= tokens.len(), "Qwen scoring logits extent");
+        if self.bms.as_ref().is_some_and(|bms| bms.prepared()) {
+            return Ok(self.prefill_prepared(placement, tokens, on_layer, forced, logit_rows, Some(scoring))?
+                .map(|_| crate::shared::probe::ScoreLogits::Recorded));
+        }
         crate::shared::experts::rtx::pair::submit_recoverable(|| self.require_live(), |kind| self.cancel_submission(kind), || self.shutdown_submission(), |_| {
             if self.prefill_shape.is_some() && on_layer.is_none() && forced.is_none() {
-                if self.prefill_units_with(placement, tokens, logit_rows, Some(scoring))?.is_none() { return Ok(None); }
+                if self.prefill_units_with(placement, tokens, logit_rows, Some(scoring), None)?.is_none() { return Ok(None); }
             } else {
                 let (t, start) = (tokens.len(), placement.len);
                 let max_chunk = if self.bms.is_some() {
@@ -3201,7 +3360,7 @@ impl<'a> Qwen4Engine<'a> {
                     if lead < t {
                         self.last_stream_offset.set(0);
                         if self.prefill_device_split(
-                            placement, tokens, lead, call_end, &mut on_layer, forced, logit_rows, Some(scoring),
+                            placement, tokens, lead, call_end, &mut on_layer, forced, logit_rows, Some(scoring), None,
                         )?.is_none() {
                             return Ok(None);
                         }
@@ -3220,11 +3379,12 @@ impl<'a> Qwen4Engine<'a> {
 
     fn prefill_units(&self, placement: &mut Qwen4Placement, tokens: &[u32], logit_rows: usize)
         -> Result<Option<DeviceLogits>> {
-        self.prefill_units_with(placement, tokens, logit_rows, None)
+        self.prefill_units_with(placement, tokens, logit_rows, None, None)
     }
 
     fn prefill_units_with(&self, placement: &mut Qwen4Placement, tokens: &[u32], logit_rows: usize,
-        scoring: Option<crate::shared::probe::ScoringRows<'_>>) -> Result<Option<DeviceLogits>> {
+        scoring: Option<crate::shared::probe::ScoringRows<'_>>,
+        prepared: Option<&PreparedExecution<'_, '_, 'a>>) -> Result<Option<DeviceLogits>> {
         use crate::shared::prefill_pipeline::{run_prefill_units, sequence_units};
         let shape = self.prefill_shape.context("Qwen prefill unit shape")?.validate()?;
         ensure!(self.experts.is_some(), "Qwen prefill units need admitted experts");
@@ -3238,7 +3398,9 @@ impl<'a> Qwen4Engine<'a> {
         let waves = shape.waves as usize;
         // Keep the cuts independent of wave count for same-cut identity checks; on BMS, finish any
         // mid-page resumed page in its own first unit before page-aligned units.
-        let mut units = if self.bms.is_some() {
+        let mut units = if let Some(prepared) = prepared {
+            prepared.plan.units.as_ref().context("Qwen prepared units missing")?.clone()
+        } else if self.bms.is_some() {
             crate::shared::bms_seal::call_units(
                 true, start, t, shape.unit_rows as usize, 1, self.weights.layers.len(),
             )?
@@ -3246,7 +3408,7 @@ impl<'a> Qwen4Engine<'a> {
             sequence_units(t, shape.unit_rows as usize, 1, self.weights.layers.len())?
         };
         for unit in &mut units { unit.slot = unit.index % waves; }
-        let bms_prefill = if self.bms.is_some() {
+        let bms_prefill = if prepared.is_none() && self.bms.is_some() {
             let seals = units.iter().map(|unit| {
                 super::bms::unit_sealer(
                     placement.slot, &placement.units, UNIT_ROWS,
@@ -3297,7 +3459,7 @@ impl<'a> Qwen4Engine<'a> {
         let mut hooks = UnitHooks { engine: self, transports, work, placement, tokens,
             tables: unit_tables, ple_batch, current: vec![[0; 2]; units.len()],
             entered: vec![false; units.len()], pending: (0..units.len()).map(|_| None).collect(), logit_rows, scoring,
-            bms_prefill };
+            bms_prefill, prepared };
         let result = run_prefill_units(&mut hooks, &units, waves);
         for w in work.iter().flatten() {
             w.row_offset.set(0); w.logit_offset.set(0); w.position.set(0); w.units.set(false);
@@ -3805,7 +3967,7 @@ impl<'a> Qwen4Engine<'a> {
         // The embedding branch joins every stream (unit injection), then the attention site.
         self.post_pre(w, dst, &mtp.layer, "attn", rows)?;
         let pages = packed.unwrap_or_else(|| w.attention_tables([0; 2], tables.page_width));
-        self.attend(w, None, &mtp.layer, kv.buffer.ptr, keys.buffer.ptr, blocks.buffer.ptr, rows, cap, &tables, pages)?;
+        self.attend(w, None, &mtp.layer, kv.buffer.ptr, keys.buffer.ptr, blocks.buffer.ptr, rows, cap, &tables, pages, None)?;
         self.post_pre(w, dst ^ 1, &mtp.layer, "mlp", rows)?;
         self.moe(w, self.cfg.layers, &mtp.layer, t, rows, decode)?;
         let mut out = dst;
@@ -3891,16 +4053,28 @@ impl<'a> Qwen4Engine<'a> {
 
     fn step(&self, tables: &Arc<StepTables>, tokens: &[u32], logit_rows: usize, on_layer: LayerHook<'_>,
         forced: CheckedForced<'_>, media: &cuteafd_engine::media::MediaChunk, graphs: bool) -> Result<Option<DeviceLogits>> {
+        if let Some(bms) = &self.bms { bms.require_idle()?; }
         crate::shared::experts::rtx::pair::submit_recoverable(|| self.require_live(), |kind| self.cancel_submission(kind), || self.shutdown_submission(), |_| {
-            self.begin_graph_cycle()?;
-            let output = self.step_inner(tables, tokens, logit_rows, on_layer, forced, media, graphs)?;
-            self.graph_completed()?;
-            Ok(output)
+            self.step_body(tables, tokens, logit_rows, on_layer, forced, media, graphs, None)
         })
     }
 
+    /// Prepared direct chunks run this body under the enclosing producer guard;
+    /// decode and legacy step callers retain their own submission guard above.
+    fn step_body(&self, tables: &Arc<StepTables>, tokens: &[u32], logit_rows: usize, on_layer: LayerHook<'_>,
+        forced: CheckedForced<'_>, media: &cuteafd_engine::media::MediaChunk, graphs: bool,
+        visit: Option<&super::bms::PreparedVisit<'_, '_, 'a>>) -> Result<Option<DeviceLogits>> {
+        if !tables.decode && self.bms.as_ref().is_some_and(|bms| bms.prepared()) {
+            ensure!(visit.is_some(), "Qwen prepared direct step lacks member");
+        }
+        self.begin_graph_cycle()?;
+        let output = self.step_inner(tables, tokens, logit_rows, on_layer, forced, media, graphs, visit)?;
+        self.graph_completed()?;
+        Ok(output)
+    }
+
     fn step_inner(&self, tables: &Arc<StepTables>, tokens: &[u32], logit_rows: usize, mut on_layer: LayerHook<'_>,
-        forced: CheckedForced<'_>, media: &cuteafd_engine::media::MediaChunk, graphs: bool) -> Result<Option<DeviceLogits>> {
+        forced: CheckedForced<'_>, media: &cuteafd_engine::media::MediaChunk, graphs: bool, visit: Option<&super::bms::PreparedVisit<'_, '_, 'a>>) -> Result<Option<DeviceLogits>> {
         self.last_stream_offset.set(0);
         self.graph_cycle(tables);
         if let Some(w) = self.workspace.borrow().as_ref() {
@@ -3910,7 +4084,7 @@ impl<'a> Qwen4Engine<'a> {
         ensure!(self.gdn_banks.len() == 1 || self.hops.is_some(),
             "Qwen dual owner execution needs TP2 exchange and owner graph admission");
         if self.gdn_banks.len() == 2 {
-            return self.step_placed(tables, tokens, logit_rows, on_layer, forced, media, graphs);
+            return self.step_placed(tables, tokens, logit_rows, on_layer, forced, media, graphs, visit);
         }
         let (h, t) = (self.cfg.hidden, tables.header.map_or(tables.kv_slots.len(), |h| h.live_rows as usize));
         let (slot, capacity) = if tables.decode { (&self.decode_workspace, self.decode_rows) } else { (&self.workspace, self.prefill_rows) };
@@ -3927,7 +4101,7 @@ impl<'a> Qwen4Engine<'a> {
         w.position.set(tables.positions.first().copied().unwrap_or(0) as usize);
         ensure!(tokens.len() == t && logit_rows <= t, "invalid Qwen step rows");
         tables.check_workspace_rows(w.rows)?;
-        self.stage_step_tables(w, tables)?;
+        self.stage_step_tables_with_bms(w, tables, visit.map(|v| (&v.active.unit, v.active.call_end)))?;
         if let Some(mapped) = self.ple.as_ref().map(|p| p.mapped()) {
             // Gather real PLE rows while the layers before its consumer are queued.
             drop(self.ple_pending.borrow_mut().take());
@@ -3954,7 +4128,7 @@ impl<'a> Qwen4Engine<'a> {
         for (index, layer) in layers.iter().enumerate() {
             match layer.attention {
                 Qwen4Attention::Gdn => self.gdn(w, index, layer, rows, cap, spec)?,
-                Qwen4Attention::Full => self.full(w, index, layer, rows, cap, tables)?,
+                Qwen4Attention::Full => self.full(w, index, layer, rows, cap, tables, visit)?,
             }
             // Attention back into the streams, then the MLP site's input.
             self.post_pre(w, cur, layer, "mlp", rows)?;
@@ -4040,7 +4214,7 @@ impl<'a> Qwen4Engine<'a> {
     /// the new owner. Same-owner boundaries retain the fused post/pre path.
     #[allow(clippy::too_many_arguments)]
     fn step_placed(&self, tables: &Arc<StepTables>, tokens: &[u32], logit_rows: usize, mut on_layer: LayerHook<'_>,
-        forced: CheckedForced<'_>, media: &cuteafd_engine::media::MediaChunk, graphs: bool) -> Result<Option<DeviceLogits>> {
+        forced: CheckedForced<'_>, media: &cuteafd_engine::media::MediaChunk, graphs: bool, visit: Option<&super::bms::PreparedVisit<'_, '_, 'a>>) -> Result<Option<DeviceLogits>> {
         let graphed = graphs && self.use_graphs && self.graph_capture.get() && tables.decode
             && on_layer.is_none() && forced.is_none() && media.indices.is_empty();
         let hops = self.hops.as_ref().context("Qwen dual residual hops")?;
@@ -4062,7 +4236,7 @@ impl<'a> Qwen4Engine<'a> {
                 let workspace = slot.borrow();
                 let w = workspace.as_ref().context("Qwen owner workspace")?;
                 tables.check_workspace_rows(w.rows)?;
-                self.stage_step_tables(w, tables)
+                self.stage_step_tables_with_bms(w, tables, visit.map(|v| (&v.active.unit, v.active.call_end)))
             })?;
         }
         let root = self.workspace_slot(0, tables.decode)?.borrow();
@@ -4091,7 +4265,7 @@ impl<'a> Qwen4Engine<'a> {
             self.on_owner(owner, || {
                 match layer.attention {
                     Qwen4Attention::Gdn => self.gdn(w, index, layer, rows, cap, tables.spec)?,
-                    Qwen4Attention::Full => self.full(w, index, layer, rows, cap, tables)?,
+                    Qwen4Attention::Full => self.full(w, index, layer, rows, cap, tables, visit)?,
                 }
                 self.post_pre(w, cur[owner], layer, "mlp", rows)?;
                 cur[owner] ^= 1;
@@ -4200,7 +4374,7 @@ impl<'a> Qwen4Engine<'a> {
                     }
                     match layer.attention {
                         Qwen4Attention::Gdn => self.gdn(w, index, layer, rows, self.decode_cap(), tables.spec)?,
-                        Qwen4Attention::Full => self.full(w, index, layer, rows, self.decode_cap(), tables)?,
+                        Qwen4Attention::Full => self.full(w, index, layer, rows, self.decode_cap(), tables, None)?,
                     }
                     self.post_pre(w, c, layer, "mlp", rows)?;
                     // Routed experts run between segments (and outside capture).
@@ -4386,7 +4560,7 @@ impl<'a> Qwen4Engine<'a> {
                 }
                 match layer.attention {
                     Qwen4Attention::Gdn => self.gdn(w, index, layer, rows, self.decode_cap(), spec)?,
-                    Qwen4Attention::Full => self.full(w, index, layer, rows, self.decode_cap(), tables)?,
+                    Qwen4Attention::Full => self.full(w, index, layer, rows, self.decode_cap(), tables, None)?,
                 }
                 self.post_pre(w, c, layer, "mlp", rows)?;
                 // Routed experts run between segments (and outside capture).
@@ -4675,25 +4849,25 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     fn full(&self, w: &Workspace<'_>, index: usize, layer: &Qwen4Layer<'_>, rows: Scalar, cap: &str,
-        tables: &StepTables) -> Result<()> {
+        tables: &StepTables, visit: Option<&super::bms::PreparedVisit<'_, '_, 'a>>) -> Result<()> {
         let cache = self.kv[index].as_ref().context("full attention layer without a record pool")?;
         let (keys, blocks) = self.index[index].as_ref().context("full attention layer without an index cache")?;
         let pages = w.attention_tables([0; 2], tables.page_width);
-        self.attend(w, Some(index), layer, cache.buffer.ptr, keys.buffer.ptr, blocks.buffer.ptr, rows, cap, tables, pages)
+        self.attend(w, Some(index), layer, cache.buffer.ptr, keys.buffer.ptr, blocks.buffer.ptr, rows, cap, tables, pages, visit)
     }
 
     fn packed_full(&self, w: &Workspace<'_>, index: usize, layer: &Qwen4Layer<'_>, rows: Scalar,
         tables: &StepTables, pages: AttentionTables) -> Result<()> {
         let cache = self.kv[index].as_ref().context("full attention layer without a record pool")?;
         let (keys, blocks) = self.index[index].as_ref().context("full attention layer without an index cache")?;
-        self.attend(w, Some(index), layer, cache.buffer.ptr, keys.buffer.ptr, blocks.buffer.ptr, rows, "m4096", tables, pages)
+        self.attend(w, Some(index), layer, cache.buffer.ptr, keys.buffer.ptr, blocks.buffer.ptr, rows, "m4096", tables, pages, None)
     }
 
     /// Full attention of `layer` over the record pool `cache`, raw index keys
     /// `keys` and pooled block keys `blocks` (a target layer's or the MTP layer's).
     #[allow(clippy::too_many_arguments)]
     fn attend(&self, w: &Workspace<'_>, global_layer: Option<usize>, layer: &Qwen4Layer<'_>, cache: *mut c_void, keys: *mut c_void,
-        blocks: *mut c_void, rows: Scalar, cap: &str, tables: &StepTables, pages: AttentionTables) -> Result<()> {
+        blocks: *mut c_void, rows: Scalar, cap: &str, tables: &StepTables, pages: AttentionTables, visit: Option<&super::bms::PreparedVisit<'_, '_, 'a>>) -> Result<()> {
         let mut pointers = vec![("x", w.live(&w.x, self.cfg.hidden * 2))];
         pointers.extend(Self::projection(layer, "w_in")?);
         pointers.push(("scratch", w.scratch.buffer.ptr));
@@ -4722,7 +4896,7 @@ impl<'a> Qwen4Engine<'a> {
                 &[rows, Scalar::I64(rank.slot_stride), Scalar::I64(launch_stride)],
             )?;
             if !tables.decode {
-                bms.before_attention(layer_idx)?;
+                bms.attention_seals(layer_idx, self.active_owner.get(), visit, true)?;
             }
         } else {
             self.run(&self.kv_program("attn_post"), &post_pointers, &[rows])?;
@@ -4743,7 +4917,7 @@ impl<'a> Qwen4Engine<'a> {
         if let Some(bms) = &self.bms {
             if !tables.decode {
                 let layer_idx = global_layer.context("Qwen4 BMS does not support MTP attention")?;
-                bms.after_attention(layer_idx)?;
+                bms.attention_seals(layer_idx, self.active_owner.get(), visit, false)?;
             }
         }
         let mut pointers = vec![("attn", w.attn.buffer.ptr), ("gate", w.gate.buffer.ptr)];
@@ -5110,7 +5284,7 @@ impl crate::shared::prefill_pipeline::PrefillHooks for PackedHooks<'_, '_, '_, '
 
 /// Live rows survive hooks in slot planes; all tables and scratch are shared
 /// and rewritten on the execution stream before the hook that consumes them.
-struct UnitHooks<'e, 'w, 'p, 't, 'a, 'r, 'n> {
+struct UnitHooks<'e, 'w, 'p, 't, 'a, 'r, 'n, 'c, 's> {
     engine: &'e Qwen4Engine<'a>,
     transports: Vec<&'r mut crate::shared::spark_waves::Waves<'n>>,
     work: [Option<&'w Workspace<'a>>; 2],
@@ -5124,9 +5298,10 @@ struct UnitHooks<'e, 'w, 'p, 't, 'a, 'r, 'n> {
     logit_rows: usize,
     scoring: Option<crate::shared::probe::ScoringRows<'t>>,
     bms_prefill: Option<(usize, usize, Vec<crate::shared::bms_seal::PrefillSealer>)>,
+    prepared: Option<&'c PreparedExecution<'c, 's, 'a>>,
 }
 
-impl<'a, 'w> UnitHooks<'_, 'w, '_, '_, 'a, '_, '_> {
+impl<'a, 'w> UnitHooks<'_, 'w, '_, '_, 'a, '_, '_, '_, '_> {
     fn owner(&self, layer: usize) -> usize { self.engine.state_map.layers[layer].owner }
     fn workspace(&self, owner: usize) -> Result<&'w Workspace<'a>> { self.work[owner].context("Qwen unit owner workspace") }
     fn select(&self, owner: usize, unit: &crate::shared::prefill_pipeline::Unit) -> Result<()> {
@@ -5134,9 +5309,14 @@ impl<'a, 'w> UnitHooks<'_, 'w, '_, '_, 'a, '_, '_> {
         let w = self.workspace(owner)?;
         w.row_offset.set(Workspace::unit_offset(unit.slot, shape.unit_rows as usize));
         w.position.set(self.tables[unit.index].positions[0] as usize);
-        let prefill = self.bms_prefill.as_ref().map(|&(start, call_end, _)| {
-            (start + unit.rows.start..start + unit.rows.end, call_end)
-        });
+        let visit = self.prepared.map(|prepared| prepared.visit(unit.index)).transpose()?;
+        let prefill = if let Some(visit) = &visit {
+            Some((visit.active.unit.clone(), visit.active.call_end))
+        } else {
+            self.bms_prefill.as_ref().map(|&(start, call_end, _)| {
+                (start + unit.rows.start..start + unit.rows.end, call_end)
+            })
+        };
         self.engine.stage_step_tables_with_bms(
             w,
             &self.tables[unit.index],
@@ -5195,7 +5375,7 @@ impl<'a, 'w> UnitHooks<'_, 'w, '_, '_, 'a, '_, '_> {
     }
 }
 
-impl crate::shared::prefill_pipeline::PrefillHooks for UnitHooks<'_, '_, '_, '_, '_, '_, '_> {
+impl crate::shared::prefill_pipeline::PrefillHooks for UnitHooks<'_, '_, '_, '_, '_, '_, '_, '_, '_> {
     type Ticket = crate::shared::spark_waves::WaveTicket;
     fn route(&self, layer: usize) -> crate::shared::prefill_pipeline::FfnRoute {
         if self.engine.spark_layer(layer) { crate::shared::prefill_pipeline::FfnRoute::Spark }
@@ -5220,6 +5400,7 @@ impl crate::shared::prefill_pipeline::PrefillHooks for UnitHooks<'_, '_, '_, '_,
     }
     fn attention(&mut self, layer: usize, unit: &crate::shared::prefill_pipeline::Unit) -> Result<()> {
         let owner = self.owner(layer);
+        let visit = self.prepared.map(|prepared| prepared.visit(unit.index)).transpose()?;
         let _bms_prefill = match (&self.engine.bms, &self.bms_prefill) {
             (Some(bms), Some((start, call_end, seals))) => Some(bms.enter_prefill(super::bms::ActivePrefill {
                 unit: start + unit.rows.start..start + unit.rows.end,
@@ -5236,7 +5417,7 @@ impl crate::shared::prefill_pipeline::PrefillHooks for UnitHooks<'_, '_, '_, '_,
             let weights = &self.engine.weights.layers[layer];
             match weights.attention {
                 Qwen4Attention::Gdn => self.engine.gdn(w, layer, weights, rows, "m4096", false)?,
-                Qwen4Attention::Full => self.engine.full(w, layer, weights, rows, "m4096", &self.tables[unit.index])?,
+                Qwen4Attention::Full => self.engine.full(w, layer, weights, rows, "m4096", &self.tables[unit.index], visit.as_ref())?,
             }
             self.engine.post_pre(w, self.current[unit.index][owner], weights, "mlp", rows)?;
             self.current[unit.index][owner] ^= 1;
@@ -5476,6 +5657,14 @@ mod gather_recovery_tests {
         let body = source.split("\n#[cfg(test)]\nmod gather_recovery_tests").next().unwrap();
         assert!(!body.contains("pair::submit(") && !body.contains("pair::submit_scoped("));
         assert_eq!(body.matches("pair::submit_recoverable(|| self.require_live(), |kind| self.cancel_submission(kind), || self.shutdown_submission(),").count(), 4);
+        assert_eq!(body.matches("pair::submit_recoverable(|| self.require_live(), |kind| {").count(), 2);
+        let prepared = body.split_once("    fn prefill_prepared(").unwrap().1.split_once("    /// Ensure the prefill workspace").unwrap().0;
+        assert!(prepared.find("plan_prepared_prefill").unwrap() < prepared.find("plan_prefill(&refs)").unwrap());
+        assert!(prepared.find("plan_prefill(&refs)").unwrap() < prepared.find("pair::submit_recoverable").unwrap());
+        assert!(prepared.find("issued.set(true)").unwrap() < prepared.find("sealer.issue(plan)").unwrap());
+        assert!(prepared.find("scope.finish()?").unwrap() > prepared.find("self.prefill_device_split").unwrap());
+        assert!(!prepared.contains("self.prefill_device(placement"));
+        assert!(prepared.contains("ensure!(!issued.get()"));
         let cancel = body.split("    fn cancel_submission(").nth(1).unwrap().split("    pub(crate) fn drain_state(").next().unwrap();
         assert!(cancel.contains("self.gdn_banks.len() == 1 && self.hops.is_none()"));
         assert!(cancel.contains("!self.has_sparks()"));
@@ -5496,6 +5685,63 @@ mod gather_recovery_tests {
         let step = source.split("    fn step(").nth(1).unwrap().split("    fn step_inner(").next().unwrap();
         assert!(step.find("self.begin_graph_cycle()?").unwrap() < step.find("self.step_inner(").unwrap());
         assert!(step.find("self.step_inner(").unwrap() < step.find("self.graph_completed()?").unwrap());
+    }
+}
+
+#[cfg(test)]
+mod prepared_bms_contract_tests {
+    use super::*;
+    use crate::shared::bms_seal::{BmsSeal, FROM_STAGING};
+    #[test]
+    fn prepared_qwen_prefill_plans_all_members_and_refuses_bad_empty_seal_geometry() -> Result<()> {
+        let hf = serde_json::from_str(include_str!("../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"))?;
+        let cfg = Qwen4Config::from_moe_hf(&hf)?;
+        let mut p = Qwen4Placement::new((1..34).collect(), 3, NgramHistory(vec![0]));
+        p.len = 63;
+        let shape = cuteafd_loader::serving_capacity::PrefillShape { unit_rows: 2752, waves: 3 };
+        let plan = plan_prepared_prefill(&p, 8256, 8256, 32768, Some(shape), true,
+            cfg.layers, cfg.layers, 8, 256, 64)?;
+        assert_eq!(plan.members.len(), 4);
+        assert_eq!(plan.units.as_ref().unwrap().last().unwrap().slot, 0);
+        assert_eq!(plan.members[0].unit, 63..64);
+        assert_eq!(plan.members.last().unwrap().unit.end, 8319);
+        let partial = plan_prepared_prefill(&p, 65, 8256, 32768, Some(shape), false,
+            4, cfg.layers, 8, 256, 64)?;
+        assert_eq!(partial.lead, Some(1));
+        assert_eq!(partial.members.len(), 1);
+        assert_eq!(partial.members[0].call_end, 128);
+        let full = plan_prepared_prefill(&p, 65, 8256, 32768, Some(shape), false,
+            cfg.layers, cfg.layers, 8, 256, 64)?;
+        assert_eq!(full.members.len(), 2);
+        assert_eq!(full.members[1].unit, 64..128);
+        // Partial GDN-only multi-unit still executes every member (unlike direct cut).
+        let gdn = plan_prepared_prefill(&p, 8256, 8256, 32768, Some(shape), true, 3, cfg.layers, 8, 256, 64)?;
+        assert_eq!(gdn.members.len(), plan.members.len());
+        p.len = 0;
+        assert!(plan_prepared_prefill(&p, 1, 8256, 32768, Some(shape), false, 3, cfg.layers, 8, 256, 64)?.members[0].sealer.is_empty());
+        p.pages[0] += 1;
+        assert!(plan_prepared_prefill(&p, 1, 8256, 32768, Some(shape), false, 3, cfg.layers, 8, 256, 64).is_err());
+        p.pages[0] -= 1;
+        p.slot = 8;
+        assert!(plan_prepared_prefill(&p, 1, 8256, 32768, Some(shape), false, 3, cfg.layers, 8, 256, 64).is_err());
+        p.slot = 3;
+        p.units[1] = p.units[0];
+        assert!(plan_prepared_prefill(&p, 1, 8256, 32768, Some(shape), false, 3, cfg.layers, 8, 256, 64).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_qwen_commit_checks_whole256_one_page_per_slot_even_without_consumers() -> Result<()> {
+        let a = BmsSeal { slot: 3, unit: 7, row: 192, start: FROM_STAGING };
+        validate_prepared_commit(&[], 8, 32, 8)?;
+        validate_prepared_commit(&[a, BmsSeal { slot: 4, row: 0, ..a }], 8, 32, 8)?;
+        for bad in [BmsSeal { row: 256, ..a }, BmsSeal { row: 1, ..a }, BmsSeal { slot: 8, ..a },
+            BmsSeal { unit: 8, ..a }, BmsSeal { start: 0, ..a }] {
+            assert!(validate_prepared_commit(&[bad], 8, 32, 8).is_err());
+        }
+        assert!(validate_prepared_commit(&[a, BmsSeal { row: 0, ..a }], 8, 32, 8).is_err());
+        assert!(validate_prepared_commit(&[a, BmsSeal { slot: 4, ..a }], 8, 32, 8).is_err());
+        Ok(())
     }
 }
 
@@ -6045,6 +6291,48 @@ mod prefill_unit_tests {
     }
 }
 
+fn validate_prepared_commit(seals: &[crate::shared::bms_seal::BmsSeal], admitted_slots: usize,
+    pages: usize, pool_pages: usize) -> Result<()> {
+    use crate::shared::bms_seal::FROM_STAGING;
+    let mut slots = std::collections::BTreeSet::new();
+    let mut seen_pages = std::collections::BTreeSet::new();
+    for seal in seals {
+        ensure!(seal.start == FROM_STAGING && seal.slot >= 0 && (seal.slot as usize) < admitted_slots
+            && slots.insert(seal.slot), "Qwen prepared commit must seal one page per admitted slot from staging");
+        ensure!((seal.unit as usize) < pool_pages && seal.row as usize % PAGE_ROWS == 0
+            && (seal.row as usize) < UNIT_ROWS, "Qwen prepared commit Whole256 extent");
+        let page = (seal.unit as usize).checked_mul(UNIT_PAGES)
+            .and_then(|p| p.checked_add(seal.row as usize / PAGE_ROWS)).context("Qwen commit page overflow")?;
+        ensure!(page < pages && i32::try_from(page).is_ok() && seen_pages.insert(page), "Qwen prepared commit outside record pool");
+    }
+    Ok(())
+}
+
+impl crate::shared::bms_seal::BmsPageSealer for Qwen4Engine<'_> {
+    fn seal(&self, site: crate::shared::bms_seal::SealSite, seals: &[crate::shared::bms_seal::BmsSeal]) -> Result<()> {
+        use crate::shared::bms_seal::SealSite;
+        let bms = self.bms.as_ref().context("Qwen prepared commit without BMS")?;
+        ensure!(bms.prepared() && site == SealSite::Commit, "Qwen prepared public sealer accepts only Commit");
+        bms.require_idle()?;
+        self.require_live()?;
+        validate_prepared_commit(seals, self.slots, self.pages, self.pool_pages)?;
+        if seals.is_empty() { return Ok(()); }
+        let Some(sealer) = bms.prepared_sealer() else { return Ok(()); }; // proven zero-full diagnostic
+        let plan = sealer.plan_commit(seals)?;
+        let _producer = bms.begin_producer()?;
+        let issued = Cell::new(false);
+        crate::shared::experts::rtx::pair::submit_recoverable(|| self.require_live(), |kind| {
+            ensure!(!issued.get(), "Qwen prepared BMS commit cannot recover after issue");
+            self.cancel_submission(kind)
+        }, || self.shutdown_submission(), |_| {
+            issued.set(true);
+            let scope = sealer.issue(plan)?;
+            scope.seal_commit()?;
+            scope.finish()
+        })
+    }
+}
+
 impl Drop for Qwen4Engine<'_> {
     fn drop(&mut self) {
         crate::shared::decode_graph::fatal_drain(self.shutdown_submission(), "Qwen engine retirement");
@@ -6536,7 +6824,7 @@ mod verify_invariance_tests {
         let decode_graphed = body.split_once("    fn decode_graphed(").unwrap().1
             .split_once("    fn replay(").unwrap().0;
         assert!(decode_graphed.contains("self.gdn(w, index, layer, rows, self.decode_cap(), spec)?"));
-        assert!(decode_graphed.contains("self.full(w, index, layer, rows, self.decode_cap(), tables)?"));
+        assert!(decode_graphed.contains("self.full(w, index, layer, rows, self.decode_cap(), tables, None)?"));
 
         let gdn = body.split_once("    fn gdn(").unwrap().1
             .split_once("    fn full(").unwrap().0;

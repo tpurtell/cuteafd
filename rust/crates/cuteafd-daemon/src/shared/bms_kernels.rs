@@ -689,6 +689,15 @@ impl<'a> PreparedRankSealer<'a> {
             layers, pages: SealPages::Whole { pool_rows: KV_BMS_SEAL_ROWS } })
     }
 
+    /// Set a checked whole-pool page map before the retained ordered mirrors
+    /// are reserved. Qwen4-MoE holds four seal pages in each 256-row unit.
+    pub(crate) fn with_pool_rows(mut self, pool_rows: usize) -> Result<Self> {
+        let pages = SealPages::Whole { pool_rows };
+        pages.check()?;
+        self.pages = pages;
+        Ok(self)
+    }
+
     fn bank(&self, kind: PreparedKind) -> Buffer {
         match kind { PreparedKind::Prefill => self.prefill, PreparedKind::Commit => self.commit }
     }

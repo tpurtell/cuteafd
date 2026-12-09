@@ -405,13 +405,12 @@ impl Recipe for QwenSingle<'_> {
         let rank_full_layers = cfg.attention[..a.layers].iter().filter(|&&k| k == Qwen4Attention::Full).count();
         let unit_rows = crate::families::qwen4::bms_launch_rows(a.prefill_rows as usize, a.prefill_shape);
         if let Some(bms) = crate::families::qwen4::Qwen4BmsRank::new(
-            cfg, rank_full_layers, a.slots as usize, unit_rows, a.decode_rows, a.kv_format,
+            cfg, rank_full_layers, a.slots as usize, unit_rows, a.prefill_rows as usize, a.decode_rows, a.kv_format,
         ).map_err(|e| Refusal::InvalidFact(e.to_string()))? {
             let staging = bms.staging_bytes().map_err(|e| Refusal::InvalidFact(e.to_string()))?;
             let launch_rows = bms.launch_rows_bytes().map_err(|e| Refusal::InvalidFact(e.to_string()))?;
             let seal_list = bms.seal_list_bytes().map_err(|e| Refusal::InvalidFact(e.to_string()))?;
             let staging_slots = bms.staging_slots_bytes();
-            let pinned = bms.pinned_upload_bytes().map_err(|e| Refusal::InvalidFact(e.to_string()))?;
             for (suffix, group, cat, bytes) in [
                 ("staging", cuteafd_core::KV_BMS_STAGING_OWNER, Category::Kv, staging),
                 ("launch-rows", cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER, Category::Workspace, launch_rows),
@@ -423,8 +422,10 @@ impl Recipe for QwenSingle<'_> {
                 components.extend(exact_owner_tail(format!("{id}.tail"), id, gpu,
                     PlanLifetime::RESIDENT, vec![bytes], self.maximum_pages)?);
             }
-            components.push(owner("qwen.bms.pinned-uploads", Location::PINNED, pinned,
-                Category::Staging, "staging/bms-uploads", PlanLifetime::RESIDENT, self.maximum_pages));
+            for (suffix, group, bytes) in bms.pinned_upload_components().map_err(|e| Refusal::InvalidFact(e.to_string()))? {
+                components.push(owner(format!("qwen.bms.{suffix}"), Location::PINNED, bytes,
+                    Category::Staging, group, PlanLifetime::RESIDENT, self.maximum_pages));
+            }
         }
         if inputs.spark_ranks > 0 && (inputs.preallocation || matches!(inputs.baseline, Baseline::Planned { .. })) {
             // A pre-weight sample cannot already include the future SparkLink.
@@ -1221,14 +1222,13 @@ impl Recipe for QwenDual<'_> {
                 .filter(|(&owner_gpu, &kind)| owner_gpu == gpu && kind == Qwen4Attention::Full).count();
             let unit_rows = crate::families::qwen4::bms_launch_rows(a.prefill_rows as usize, a.prefill_shape);
             if let Some(bms) = crate::families::qwen4::Qwen4BmsRank::new(
-                cfg, rank_full_layers, a.slots as usize, unit_rows, a.decode_rows, a.kv_format,
+                cfg, rank_full_layers, a.slots as usize, unit_rows, a.prefill_rows as usize, a.decode_rows, a.kv_format,
             ).map_err(|e| Refusal::InvalidFact(e.to_string()))? {
                 let staging = bms.staging_bytes().map_err(|e| Refusal::InvalidFact(e.to_string()))?;
                 let launch_rows = bms.launch_rows_bytes().map_err(|e| Refusal::InvalidFact(e.to_string()))?;
                 let seal_list = bms.seal_list_bytes().map_err(|e| Refusal::InvalidFact(e.to_string()))?;
                 let staging_slots = bms.staging_slots_bytes();
-                let pinned = bms.pinned_upload_bytes().map_err(|e| Refusal::InvalidFact(e.to_string()))?;
-                for (suffix, group, cat, bytes) in [
+                    for (suffix, group, cat, bytes) in [
                     ("staging", cuteafd_core::KV_BMS_STAGING_OWNER, Category::Kv, staging),
                     ("launch-rows", cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER, Category::Workspace, launch_rows),
                     ("seal-list", cuteafd_core::KV_BMS_SEAL_LIST_OWNER, Category::Workspace, seal_list),
@@ -1240,8 +1240,10 @@ impl Recipe for QwenDual<'_> {
                     components.extend(exact_owner_tail(format!("{id}.tail"), id, location,
                         PlanLifetime::RESIDENT, vec![bytes], self.maximum_pages)?);
                 }
-                components.push(owner(format!("qwen.owner{gpu}.bms.pinned-uploads"), Location::PINNED, pinned,
-                    Category::Staging, "staging/bms-uploads", PlanLifetime::RESIDENT, self.maximum_pages));
+                for (suffix, group, bytes) in bms.pinned_upload_components().map_err(|e| Refusal::InvalidFact(e.to_string()))? {
+                    components.push(owner(format!("qwen.owner{gpu}.bms.{suffix}"), Location::PINNED, bytes,
+                        Category::Staging, group, PlanLifetime::RESIDENT, self.maximum_pages));
+                }
             }
             let rank_ple = cfg.ple_layers.iter().any(|&layer| layer < a.layers && self.owners[layer] == gpu);
             let owner_admission = QwenAdmissionInputs { prefill_shape: a.prefill_shape, cfg,

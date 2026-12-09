@@ -99,10 +99,16 @@ pub fn bms_launch_rows(
 /// over the rank's own full-attention layers, shared BF16 launch rows for one prefill unit, the
 /// shared seal list (`16 B/entry`), and the per-launch `staging_slots` (`i32 [rows]`) table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Qwen4SealStorage {
+    Legacy(cuteafd_core::BmsSealList),
+    Prepared(cuteafd_core::BmsPreparedSealBanks),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Qwen4BmsRank {
     pub staging: cuteafd_core::BmsStaging,
     pub launch_rows: cuteafd_core::BmsLaunchRows,
-    pub seal_list: cuteafd_core::BmsSealList,
+    pub seal_list: Qwen4SealStorage,
     pub staging_slot_rows: usize,
 }
 
@@ -112,6 +118,7 @@ impl Qwen4BmsRank {
         rank_full_layers: usize,
         slots: usize,
         launch_rows: usize,
+        prefill_span: usize,
         decode_rows: usize,
         layout: cuteafd_core::GqaRowServingLayout,
     ) -> Result<Option<Self>, cuteafd_core::BmsError> {
@@ -127,8 +134,16 @@ impl Qwen4BmsRank {
         let rows = launch_rows.max(cuteafd_core::KV_BMS_SEAL_ROWS);
         let launch = cuteafd_core::BmsLaunchRows { rows, channels };
         launch.bytes()?;
-        let seal_list = cuteafd_core::BmsSealList::new(slots, rows)?;
-        seal_list.bytes()?;
+        let seal_list = if cfg.architecture == config::Qwen4Architecture::Moe {
+            if prefill_span < rows || prefill_span % cuteafd_core::KV_BMS_SEAL_ROWS != 0 {
+                return Err(cuteafd_core::BmsError::PreparedExtent { slots, rows: prefill_span });
+            }
+            Qwen4SealStorage::Prepared(cuteafd_core::BmsPreparedSealBanks::new(slots, prefill_span)?)
+        } else {
+            let legacy = cuteafd_core::BmsSealList::new(slots, rows)?;
+            legacy.bytes()?;
+            Qwen4SealStorage::Legacy(legacy)
+        };
         Ok(Some(Self {
             staging,
             launch_rows: launch,
@@ -139,10 +154,27 @@ impl Qwen4BmsRank {
 
     pub fn staging_bytes(self) -> Result<u64, cuteafd_core::BmsError> { self.staging.bytes() }
     pub fn launch_rows_bytes(self) -> Result<u64, cuteafd_core::BmsError> { self.launch_rows.bytes() }
-    pub fn seal_list_bytes(self) -> Result<u64, cuteafd_core::BmsError> { self.seal_list.bytes() }
+    pub fn seal_list_bytes(self) -> Result<u64, cuteafd_core::BmsError> {
+        match self.seal_list {
+            Qwen4SealStorage::Legacy(list) => list.bytes(),
+            Qwen4SealStorage::Prepared(banks) => banks.bytes(),
+        }
+    }
     pub const fn staging_slots_bytes(self) -> u64 { (self.staging_slot_rows * 4) as u64 }
     pub fn pinned_upload_bytes(self) -> Result<u64, cuteafd_core::BmsError> {
         Ok(self.seal_list_bytes()? + self.staging_slots_bytes())
+    }
+    /// The two retained prepared seal mirrors have their own owner; the existing
+    /// staging-slot upload remains separate. FlashNext's legacy ledger is unchanged.
+    pub fn pinned_upload_components(self) -> Result<Vec<(&'static str, &'static str, u64)>, cuteafd_core::BmsError> {
+        match self.seal_list {
+            Qwen4SealStorage::Legacy(_) => Ok(vec![("pinned-uploads", "staging/bms-uploads", self.pinned_upload_bytes()?)]),
+            Qwen4SealStorage::Prepared(banks) => Ok(vec![
+                ("prefill-seal-upload", cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER, banks.prefill_bytes),
+                ("commit-seal-upload", cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER, banks.commit_bytes),
+                ("staging-slot-upload", "staging/bms-uploads", self.staging_slots_bytes()),
+            ]),
+        }
     }
     pub const fn mark_segment(self) -> cuteafd_core::BmsMarkSegment { self.staging.mark_segment() }
 }

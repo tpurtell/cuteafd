@@ -2052,13 +2052,12 @@ impl Model {
                 .filter(|(r, a)| **r == rank && **a == Qwen4Attention::Full).count();
             let bms_rows = crate::families::qwen4::bms_launch_rows(s.prefill_rows, Some(prefill_shape));
             if let Some(bms) = crate::families::qwen4::Qwen4BmsRank::new(
-                cfg, rank_full, s.sequences as usize, bms_rows, s.decode_rows, s.kv_format,
+                cfg, rank_full, s.sequences as usize, bms_rows, usize::try_from(prefill_shape.slot_rows())?, s.decode_rows, s.kv_format,
             )? {
                 let staging = bms.staging_bytes()?;
                 let launch_rows = bms.launch_rows_bytes()?;
                 let seal_list = bms.seal_list_bytes()?;
                 let staging_slots = bms.staging_slots_bytes();
-                let pinned = bms.pinned_upload_bytes()?;
                 for (suffix, group, cat, bytes) in [
                     ("staging", cuteafd_core::KV_BMS_STAGING_OWNER, Category::Kv, staging),
                     ("launch-rows", cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER, Category::Workspace, launch_rows),
@@ -2072,16 +2071,10 @@ impl Model {
                         c.components.push(tail);
                     }
                 }
-                add_grouped(
-                    c,
-                    format!("qwen4moe.rtx{rank}.target.bms.pinned-uploads"),
-                    "staging/bms-uploads".into(),
-                    Location::PINNED,
-                    Category::Staging,
-                    Lifetime::TARGET,
-                    ByteCurve::fixed(pinned, max),
-                    act,
-                )?;
+                for (suffix, group, bytes) in bms.pinned_upload_components()? {
+                    add_grouped(c, format!("qwen4moe.rtx{rank}.target.bms.{suffix}"), group.into(),
+                        Location::PINNED, Category::Staging, Lifetime::TARGET, ByteCurve::fixed(bytes, max), act)?;
+                }
             }
             // Exact request tails of this rank's own state banks: one `GdnBank` over the GDN
             // layers it owns (two state pools, one replay pool) and the PLE state/replay on
@@ -5206,6 +5199,38 @@ pub(crate) mod tests {
             .find(|g| g.id == "qwen4moe.rtx0.mtp.prefix-marks.tail").expect("mtp.prefix-marks.tail");
         assert_eq!(mark_tail.bytes()?, 512 << 10);
         assert_eq!(mark_tail.lifetime, DRAFT);
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4_moe_prepared_bms_ledger_uses_resolved_span_and_exact_mirrors() -> Result<()> {
+        let (_dir, expert, core, model) = fixture()?;
+        let core = core.with_bms_exports();
+        for layout in [GqaRowServingLayout::I4m, GqaRowServingLayout::I8I4m] {
+            for (rtx, sparks, onboard, unit, waves) in [(1, 0, 40, 4096, 1), (2, 0, 40, 4096, 1),
+                (1, 5, 0, 2752, 3), (2, 5, 0, 2752, 3)] {
+                let mut s = text(rtx, sparks, Some(onboard), false, unit, waves, layout);
+                s.sequences = 8;
+                let solved = recipe(&model, &s, sampled_budgets(&s), &expert, &core)?.admit()?;
+                let span = unit * waves;
+                let bank = cuteafd_core::BmsPreparedSealBanks::new(8, span)?;
+                for rank in 0..rtx {
+                    let prefix = format!("qwen4moe.rtx{rank}.target.bms.");
+                    for (suffix, group, bytes, loc) in [
+                        ("seal-list", cuteafd_core::KV_BMS_SEAL_LIST_OWNER, bank.bytes()?, Location::coordinator(rank as u8)),
+                        ("prefill-seal-upload", cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER, bank.prefill_bytes, Location::PINNED),
+                        ("commit-seal-upload", cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER, bank.commit_bytes, Location::PINNED),
+                        ("staging-slot-upload", "staging/bms-uploads", (unit * 4) as u64, Location::PINNED),
+                    ] {
+                        let rows = solved.facts.allocations.iter().filter(|a| a.id == format!("{prefix}{suffix}")).collect::<Vec<_>>();
+                        assert_eq!(rows.len(), 1, "{layout} rank{rank} {suffix}");
+                        assert_eq!((rows[0].group.as_str(), rows[0].bytes, rows[0].location), (group, bytes, loc));
+                        assert!(rows[0].view.is_none());
+                    }
+                    assert!(!solved.facts.allocations.iter().any(|a| a.id == format!("{prefix}pinned-uploads")));
+                }
+            }
+        }
         Ok(())
     }
 
