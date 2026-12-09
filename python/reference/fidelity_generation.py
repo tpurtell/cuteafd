@@ -48,8 +48,11 @@ def valid_arguments(call):
 
 
 class ChatRenderer:
-    def __init__(self, tokenizer, template_date=None):
+    def __init__(self, tokenizer, template_date=None, template_kwargs=None):
         self.tokenizer = tokenizer
+        # Fixed template variables for checkpoints whose template defaults differ between
+        # tokenizer_config.json and chat_template.jinja (Ling: enable_thinking).
+        self.template_kwargs = dict(template_kwargs or {})
         # Templates that print a "current date" (Muse Spark: strftime_now) render the
         # provider's request date; pin it so local re-renders are date-independent.
         self.template_date = template_date
@@ -70,6 +73,8 @@ class ChatRenderer:
             self.identity = {"chat_template_sha256": hashlib.sha256(template.encode()).hexdigest()}
             if template_date is not None and re.search(r"\bcurrent_date\b", template):
                 self.identity["template_current_date"] = template_date
+            if self.template_kwargs:
+                self.identity["template_kwargs"] = self.template_kwargs
 
     def template_options(self, body):
         effort = body.get("reasoning_effort")
@@ -87,6 +92,7 @@ class ChatRenderer:
                    if effort is not None and re.search(r"\b" + key + r"\b", template)}
         if self.template_date is not None and re.search(r"\bcurrent_date\b", template):
             options["current_date"] = self.template_date
+        options.update(self.template_kwargs)
         if body.get("response_format") is not None and re.search(r"\bresponse_format\b", template):
             # Templates that render the response format (Mistral [MODEL_SETTINGS]) must
             # see it, as the provider's own renderer does.

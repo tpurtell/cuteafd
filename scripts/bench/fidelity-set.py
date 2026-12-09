@@ -28,7 +28,10 @@ from checkpoint_tokenizer import load_tokenizer, tokenizer_identity
 from fidelity_generation import token_ids
 
 FAMILIES = ("deepseek_v41", "mimo_v2", "qwen4", "qwen3_5", "glm5_flash", "deepseek_v4", "glm5", "step5", "kimi_k3", "kimi_k31",
-            "muse_spark", "mistral_large4", "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "ernie55_flash", "lfm3", "ergo")
+            "muse_spark", "mistral_large4", "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "ernie55_flash", "lfm3", "ergo", "ling3")
+# Ling's tokenizer_config.json chat_template defaults enable_thinking to false while its
+# chat_template.jinja defaults to true; pin the thinking-on, preserved-thinking recipe.
+TEMPLATE_KWARGS = {"ling3": {"enable_thinking": True, "preserve_thinking": True}}
 REPO_FILES = ["rust/crates/cuteafd-api/src/openai/probe.rs", "scripts/bench/bench-agentic-session.py",
               "python/reference/families/deepseek_v41/golden.py", "rust/crates/cuteafd-bench/src/client.rs",
               "scripts/bench/make-fidelity-reference.py", "rust/crates/cuteafd-bench/src/reference.rs",
@@ -1136,7 +1139,8 @@ def main(argv=None):
                 p.error("--tokenizer must match the generation snapshot")
             config = json.loads((snapshot / "config.json").read_text())
             tokenizer = load_tokenizer(a.tokenizer, chat=True)
-            renderer = ChatRenderer(tokenizer, template_date=a.template_date)
+            renderer = ChatRenderer(tokenizer, template_date=a.template_date,
+                                    template_kwargs=TEMPLATE_KWARGS.get(a.family))
             identity = {**tokenizer_pin,
                         "config_sha256": hashlib.sha256((snapshot / "config.json").read_bytes()).hexdigest(),
                         "snapshot_revision": snapshot.name,
