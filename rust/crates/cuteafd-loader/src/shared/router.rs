@@ -23,6 +23,13 @@ fn parse_optional_usize(v: &Value, family: &str, key: &str) -> Result<Option<usi
     }
 }
 
+/// Parse an optional unsigned-integer router group field (`n_group`, `num_expert_group`,
+/// or `topk_group`), defaulting only absent or `null` values to `1` and failing closed on
+/// malformed non-integer JSON values (`"2"`, `-1`, `1.5`, booleans, arrays, objects).
+pub fn parse_optional_router_group(v: &Value, family: &str, key: &str) -> Result<usize> {
+    Ok(parse_optional_usize(v, family, key)?.unwrap_or(1))
+}
+
 /// Parse `(n_group, topk_group)` from a Hugging Face text config object and validate it
 /// against [`cuteafd_core::router::validate_router_groups`].
 ///
@@ -110,8 +117,26 @@ mod tests {
             json!({"n_group": 8, "topk_group": 9}),
             json!({"n_group": "8", "topk_group": 4}),
             json!({"n_group": 8, "topk_group": -1}),
+            json!({"n_group": 1.5, "topk_group": 1}),
+            json!({"n_group": true, "topk_group": 1}),
+            json!({"n_group": [1], "topk_group": 1}),
+            json!({"n_group": {}, "topk_group": 1}),
+            json!({"n_group": 1, "topk_group": "2"}),
+            json!({"n_group": 1, "topk_group": 1.5}),
+            json!({"n_group": 1, "topk_group": false}),
+            json!({"n_group": 1, "topk_group": []}),
+            json!({"n_group": 1, "topk_group": {}}),
         ] {
             assert!(parse_router_groups(&bad, "ling3", 512, 8).is_err(), "{bad}");
+        }
+        assert_eq!(parse_optional_router_group(&json!({}), "test", "n_group").unwrap(), 1);
+        assert_eq!(parse_optional_router_group(&json!({"n_group": null}), "test", "n_group").unwrap(), 1);
+        assert_eq!(parse_optional_router_group(&json!({"n_group": 4}), "test", "n_group").unwrap(), 4);
+        for bad_val in [json!("2"), json!(-1), json!(1.5), json!(true), json!([]), json!({})] {
+            assert!(
+                parse_optional_router_group(&json!({"n_group": bad_val}), "test", "n_group").is_err(),
+                "{bad_val}"
+            );
         }
         // group_size < 2 when n_group > 1
         assert!(parse_router_groups(&json!({"n_group": 8, "topk_group": 4}), "tiny", 8, 2).is_err());

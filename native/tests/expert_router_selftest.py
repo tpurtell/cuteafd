@@ -27,17 +27,35 @@ def oracle(logits, correction, topk=16, scale=1.0, sigmoid=True):
     return ids, selected / (total + np.float32(1e-20)) * np.float32(scale)
 
 
+def _top2_sum_group(vals: list[float]) -> np.float32:
+    """Exact FP32 sum of top-2 values under total order non-NaN > NaN."""
+    ordered = sorted(vals, key=lambda x: (1, 0.0) if np.isnan(x) else (0, -float(x)))
+    with np.errstate(invalid="ignore"):
+        return np.float32(np.float32(ordered[0]) + np.float32(ordered[1]))
+
+
+def _select_topk_eligible(scores_row: list[float], eligible_indices: list[int], k: int) -> list[int]:
+    """Select top-k indices exclusively from eligible_indices under total order:
+    non-NaN > NaN (including -inf > NaN), higher score first, lower index on ties."""
+    ordered = sorted(
+        eligible_indices,
+        key=lambda idx: (1, 0.0, idx) if np.isnan(scores_row[idx]) else (0, -float(scores_row[idx]), idx),
+    )
+    return ordered[:k]
+
+
 def oracle_grouped(logits, correction, topk=8, n_group=8, topk_group=4, scale=2.5, sigmoid=True):
-    """Group-limited noaux_tc gate math with explicit lower-index tie-breaking.
+    """Group-limited noaux_tc gate math with explicit non-finite total ordering.
 
     Matches `cuteafd_router_select_grouped`:
     - `scores = sigmoid(logits)` (or `sqrtsoftplus(logits)` when `sigmoid=False`)
     - `choice = scores + correction`
+    - Total ordering across all stages: any non-NaN beats NaN (including `-inf > NaN`),
+      higher score wins, ties among non-NaN scores and among NaN scores break by lower
+      index, and excluded groups can never enter top-k.
     - When `n_group > 1`: each group's score is the FP32 sum of its top-2 `choice`
-      values; the `topk_group` groups with highest score survive (lower group index
-      wins exact ties).
-    - Global `topk` experts are chosen from surviving groups in descending `choice`
-      order (lower expert index wins exact ties).
+      values; the `topk_group` groups with highest score survive.
+    - Global `topk` experts are chosen exclusively from surviving groups.
     - Output weights normalize the gathered unbiased `scores` with `+ 1e-20` times `scale`.
     """
     logits = np.asarray(logits, dtype=np.float32)
@@ -61,33 +79,42 @@ def oracle_grouped(logits, correction, topk=8, n_group=8, topk_group=4, scale=2.
     if not np.isfinite(scale):
         raise ValueError(f"non-finite route_scale={scale}")
 
-    if sigmoid:
-        with np.errstate(over="ignore"):
-            scores = np.float32(1) / (np.float32(1) + np.exp(-logits))
-    else:
-        scores = np.sqrt(np.where(logits > 20, logits, np.logaddexp(0, logits))).astype(np.float32)
-    choice = (scores + correction).astype(np.float32)
+    with np.errstate(over="ignore", invalid="ignore"):
+        if sigmoid:
+            scores = (np.float32(1) / (np.float32(1) + np.exp(-logits))).astype(np.float32)
+        else:
+            scores = np.sqrt(np.where(logits > 20, logits, np.logaddexp(0, logits))).astype(np.float32)
+        choice = (scores + correction).astype(np.float32)
 
-    if n_group > 1 and topk_group < n_group:
-        grouped = choice.reshape(rows, n_group, group_size)
-        # Exact top-2 sum per group (sorted descending so [..., 0] + [..., 1] is top-2 sum).
-        top2 = np.sort(grouped, axis=-1)[..., -2:]
-        group_scores = (top2[..., 1] + top2[..., 0]).astype(np.float32)
-        # Stable argsort on negated group scores gives lower group index on exact ties.
-        winning_groups = np.argsort(-group_scores, axis=-1, kind="stable")[:, :topk_group]
-        mask = np.zeros((rows, n_group), dtype=bool)
-        np.put_along_axis(mask, winning_groups, True, axis=1)
-        expert_mask = np.repeat(mask, group_size, axis=1)
-        masked_choice = np.where(expert_mask, choice, np.float32(-np.inf))
-    else:
-        masked_choice = choice
+    choice_rows = choice.tolist()
+    all_groups = list(range(n_group))
+    all_experts = list(range(experts))
+    ids_rows = []
+    for r in range(rows):
+        row_choice = choice_rows[r]
+        if n_group > 1 and topk_group < n_group:
+            group_scores = [
+                float(_top2_sum_group(row_choice[g * group_size:(g + 1) * group_size]))
+                for g in all_groups
+            ]
+            winning_groups = _select_topk_eligible(group_scores, all_groups, topk_group)
+            eligible = [
+                e
+                for g in winning_groups
+                for e in range(g * group_size, (g + 1) * group_size)
+            ]
+        else:
+            eligible = all_experts
+        ids_rows.append(_select_topk_eligible(row_choice, eligible, topk))
 
-    ids = np.argsort(-masked_choice, axis=-1, kind="stable")[:, :topk]
+    ids = np.asarray(ids_rows, dtype=np.int64)
     selected = np.take_along_axis(scores, ids, axis=1)
     total = np.zeros((rows, 1), dtype=np.float32)
-    for rank in range(topk):
-        total += selected[:, rank:rank + 1]
-    return ids, (selected / (total + np.float32(1e-20)) * np.float32(scale)).astype(np.float32)
+    with np.errstate(invalid="ignore"):
+        for rank in range(topk):
+            total += selected[:, rank:rank + 1]
+        weights = (selected / (total + np.float32(1e-20)) * np.float32(scale)).astype(np.float32)
+    return ids, weights
 
 
 def range_tensor(snapshot, index, name):

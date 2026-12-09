@@ -11,6 +11,11 @@
 //!   with largest group score (lower group index wins exact ties).
 //! - Global top-k selection: pick `top_k` experts from surviving groups in
 //!   descending `choice` order (lower expert index wins exact ties).
+//! - Non-finite ordering: any non-NaN score beats `NaN` (including `-inf > NaN`),
+//!   ties among non-NaN scores and ties among `NaN` scores break by lower index,
+//!   and excluded groups / sentinel entries can never be selected. Padded rows in
+//!   [`router_select_grouped_live_cpu`] remain strictly exempt (`ids = u32::MAX`,
+//!   `weights = 0.0` before reading logits or bias).
 //! - Weight normalization: gather unbiased activated scores for the selected
 //!   experts, sum in rank order `0..top_k`, divide by `(total + 1e-20f)`, and
 //!   multiply by `routed_scaling_factor`.
@@ -163,14 +168,19 @@ pub fn validate_router_groups(
 }
 
 /// Validated geometry and scoring configuration for shared bias/group-limited routing.
+///
+/// Fields are private so every instance constructed through [`Self::new`] preserves
+/// the validated invariants (`n_group >= 1`, `experts % n_group == 0`,
+/// `group_size >= 2` when grouped, `top_k <= topk_group * group_size`, and finite
+/// `routed_scaling_factor`), guaranteeing [`Self::group_size`] never panics.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RouterGroupConfig {
-    pub experts: usize,
-    pub top_k: usize,
-    pub n_group: usize,
-    pub topk_group: usize,
-    pub routed_scaling_factor: f32,
-    pub scoring: RouterScoreKind,
+    experts: usize,
+    top_k: usize,
+    n_group: usize,
+    topk_group: usize,
+    routed_scaling_factor: f32,
+    scoring: RouterScoreKind,
 }
 
 impl RouterGroupConfig {
@@ -204,6 +214,36 @@ impl RouterGroupConfig {
     }
 
     #[inline]
+    pub const fn experts(&self) -> usize {
+        self.experts
+    }
+
+    #[inline]
+    pub const fn top_k(&self) -> usize {
+        self.top_k
+    }
+
+    #[inline]
+    pub const fn n_group(&self) -> usize {
+        self.n_group
+    }
+
+    #[inline]
+    pub const fn topk_group(&self) -> usize {
+        self.topk_group
+    }
+
+    #[inline]
+    pub const fn routed_scaling_factor(&self) -> f32 {
+        self.routed_scaling_factor
+    }
+
+    #[inline]
+    pub const fn scoring(&self) -> RouterScoreKind {
+        self.scoring
+    }
+
+    #[inline]
     pub const fn group_size(&self) -> usize {
         self.experts / self.n_group
     }
@@ -212,6 +252,51 @@ impl RouterGroupConfig {
     pub const fn is_grouped(&self) -> bool {
         self.n_group > 1
     }
+}
+
+/// Total ordering for group top-2 value slots:
+/// valid beats empty, non-NaN beats NaN (including `-inf > NaN`), higher value wins.
+#[inline]
+fn top2_val_better(val_a: f32, ok_a: bool, val_b: f32, ok_b: bool) -> bool {
+    if !ok_a {
+        return false;
+    }
+    if !ok_b {
+        return true;
+    }
+    let a_nan = val_a.is_nan();
+    let b_nan = val_b.is_nan();
+    if a_nan != b_nan {
+        return !a_nan;
+    }
+    if a_nan {
+        return false;
+    }
+    val_a > val_b
+}
+
+/// Shared total ordering for `(score, index)` candidates across group and expert selection:
+/// 1. Any valid candidate (`idx != u32::MAX`) beats the sentinel (`u32::MAX`).
+/// 2. Any non-NaN score beats NaN (including `-inf > NaN`).
+/// 3. Among non-NaN scores: higher score wins; exact ties break by lower index.
+/// 4. Among NaN scores: lower index wins.
+#[inline]
+fn better_candidate(score_a: f32, idx_a: u32, score_b: f32, idx_b: u32) -> bool {
+    if idx_a == u32::MAX {
+        return false;
+    }
+    if idx_b == u32::MAX {
+        return true;
+    }
+    let a_nan = score_a.is_nan();
+    let b_nan = score_b.is_nan();
+    if a_nan != b_nan {
+        return !a_nan;
+    }
+    if a_nan {
+        return idx_a < idx_b;
+    }
+    score_a > score_b || (score_a == score_b && idx_a < idx_b)
 }
 
 /// Output tensors produced by [`router_select_grouped_cpu`] and
@@ -304,13 +389,16 @@ pub fn router_select_grouped_live_cpu(
                 let base = g * group_size;
                 let mut first = f32::NEG_INFINITY;
                 let mut second = f32::NEG_INFINITY;
+                let mut count = 0u8;
                 for j in 0..group_size {
                     let v = choice[base + j];
-                    if v > first {
+                    if top2_val_better(v, true, first, count >= 1) {
                         second = first;
                         first = v;
-                    } else if v > second {
+                        count = if count == 0 { 1 } else { 2 };
+                    } else if top2_val_better(v, true, second, count >= 2) {
                         second = v;
+                        count = 2;
                     }
                 }
                 group_scores[g] = first + second;
@@ -318,22 +406,19 @@ pub fn router_select_grouped_live_cpu(
             group_active.fill(false);
             for _ in 0..cfg.topk_group {
                 let mut best_v = f32::NEG_INFINITY;
-                let mut best_g: Option<usize> = None;
+                let mut best_g = u32::MAX;
                 for (g, &v) in group_scores.iter().enumerate() {
                     if group_active[g] {
                         continue;
                     }
-                    let better = match best_g {
-                        None => true,
-                        Some(bg) => v > best_v || (v == best_v && g < bg),
-                    };
-                    if better {
+                    let gi = g as u32;
+                    if better_candidate(v, gi, best_v, best_g) {
                         best_v = v;
-                        best_g = Some(g);
+                        best_g = gi;
                     }
                 }
-                if let Some(bg) = best_g {
-                    group_active[bg] = true;
+                if (best_g as usize) < cfg.n_group {
+                    group_active[best_g as usize] = true;
                 }
             }
         } else {
@@ -344,23 +429,24 @@ pub fn router_select_grouped_live_cpu(
         let out_off = row * cfg.top_k;
         for rank in 0..cfg.top_k {
             let mut best_v = f32::NEG_INFINITY;
-            let mut best_e: Option<usize> = None;
+            let mut best_e = u32::MAX;
             for (e, &v) in choice.iter().enumerate() {
                 if expert_used[e] || !group_active[e / group_size] {
                     continue;
                 }
-                let better = match best_e {
-                    None => true,
-                    Some(be) => v > best_v || (v == best_v && e < be),
-                };
-                if better {
+                let ei = e as u32;
+                if better_candidate(v, ei, best_v, best_e) {
                     best_v = v;
-                    best_e = Some(e);
+                    best_e = ei;
                 }
             }
-            let winner = best_e.expect("validated group geometry guarantees at least top_k surviving experts");
+            let winner = best_e as usize;
+            assert!(
+                winner < cfg.experts,
+                "validated group geometry guarantees at least top_k surviving experts"
+            );
             expert_used[winner] = true;
-            ids[out_off + rank] = winner as u32;
+            ids[out_off + rank] = best_e;
             selected[rank] = scores[row_off + winner];
         }
 
@@ -610,9 +696,96 @@ mod tests {
         assert!(RouterGroupConfig::new(512, 8, 8, 4, f32::INFINITY, RouterScoreKind::Sigmoid).is_err());
 
         let valid = RouterGroupConfig::new(16, 2, 4, 2, 1.0, RouterScoreKind::Sigmoid).unwrap();
+        assert_eq!(valid.experts(), 16);
+        assert_eq!(valid.top_k(), 2);
+        assert_eq!(valid.n_group(), 4);
+        assert_eq!(valid.topk_group(), 2);
+        assert_eq!(valid.group_size(), 4);
+        assert_eq!(valid.routed_scaling_factor(), 1.0);
+        assert_eq!(valid.scoring(), RouterScoreKind::Sigmoid);
+        assert!(valid.is_grouped());
         assert!(router_select_grouped_cpu(&[], &[0.0; 16], 0, &valid).is_err());
         assert!(router_select_grouped_cpu(&[0.0; 15], &[0.0; 16], 1, &valid).is_err());
         assert!(router_select_grouped_cpu(&[0.0; 16], &[0.0; 15], 1, &valid).is_err());
         assert!(router_select_grouped_live_cpu(&[0.0; 16], &[0.0; 16], 1, 2, &valid).is_err());
+    }
+
+    #[test]
+    fn non_finite_total_order_nan_bias_first_expert_loses_to_positive() {
+        // Case A (Review #1449 I4): 64 experts, 2 surviving groups, top_k=1, zero logits,
+        // NaN bias at expert 0, positive bias at expert 32 -> must select expert 32
+        // both when topk_group == n_group (2/2) and when topk_group < n_group (4/2).
+        let logits = vec![0.0_f32; 64];
+        let mut bias = vec![0.0_f32; 64];
+        bias[0] = f32::NAN;
+        bias[32] = 1.0;
+
+        for (n_group, topk_group) in [(2usize, 2usize), (4usize, 2usize)] {
+            let cfg = RouterGroupConfig::new(64, 1, n_group, topk_group, 2.5, RouterScoreKind::Sigmoid).unwrap();
+            let sel = router_select_grouped_cpu(&logits, &bias, 1, &cfg).unwrap();
+            assert_eq!(sel.ids, vec![32], "n_group={n_group} topk_group={topk_group}");
+            assert!((sel.weights[0] - 2.5).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn non_finite_total_order_all_nan_active_row_picks_lowest_eligible_indices() {
+        // Case B (Review #1449 I7): active row with all-NaN logits deterministically selects
+        // lowest eligible groups and lowest eligible expert indices (0..top_k).
+        for (experts, n_group, topk_group, top_k) in [
+            (512usize, 8usize, 4usize, 8usize),
+            (512, 64, 16, 8),
+            (64, 4, 2, 2),
+            (1024, 512, 16, 16),
+        ] {
+            let cfg = RouterGroupConfig::new(experts, top_k, n_group, topk_group, 2.5, RouterScoreKind::Sigmoid)
+                .unwrap();
+            let logits = vec![f32::NAN; experts];
+            let bias = vec![0.0_f32; experts];
+            let sel = router_select_grouped_cpu(&logits, &bias, 1, &cfg).unwrap();
+            let expected: Vec<u32> = (0..top_k as u32).collect();
+            assert_eq!(sel.ids, expected, "shape {experts}/{n_group}/{topk_group}/{top_k}");
+            assert!(sel.scores.iter().all(|v| v.is_nan()));
+            assert!(sel.weights.iter().all(|v| v.is_nan()));
+        }
+
+        // Padded rows remain exempt even when active rows are all-NaN.
+        let cfg = RouterGroupConfig::new(64, 4, 4, 2, 2.0, RouterScoreKind::Sigmoid).unwrap();
+        let poison = f32::from_bits(0x7fc0_1234);
+        let mut logits = vec![f32::NAN; 4 * 64];
+        for v in &mut logits[2 * 64..] {
+            *v = poison;
+        }
+        let sel = router_select_grouped_live_cpu(&logits, &vec![0.0; 64], 4, 2, &cfg).unwrap();
+        assert_eq!(&sel.ids[..8], &[0, 1, 2, 3, 0, 1, 2, 3]);
+        assert!(sel.ids[8..].iter().all(|&id| id == u32::MAX));
+        assert!(sel.weights[8..].iter().all(|w| w.to_bits() == 0));
+        assert!(sel.scores[2 * 64..].iter().all(|s| s.to_bits() == poison.to_bits()));
+    }
+
+    #[test]
+    fn non_finite_total_order_excluded_group_neginf_never_bleeds_into_eligible_group() {
+        // Case C (Review #1449 I6): Group 2 survives with [1.0, 2.0, -inf, -inf] while lower-index
+        // Groups 0 and 1 are excluded with all -inf; selected experts must come solely from Group 2.
+        let cfg = RouterGroupConfig::new(16, 4, 4, 1, 2.5, RouterScoreKind::Sigmoid).unwrap();
+        let logits = vec![0.0_f32; 16];
+        let mut bias = vec![f32::NEG_INFINITY; 16];
+        bias[8] = 1.0;
+        bias[9] = 2.0;
+        let sel = router_select_grouped_cpu(&logits, &bias, 1, &cfg).unwrap();
+        assert_eq!(sel.ids, vec![9, 8, 10, 11]);
+        for w in &sel.weights {
+            assert!((w - 2.5 / 4.0).abs() < 1e-6);
+        }
+
+        // Also verify -inf beats NaN inside surviving Group 2, while excluded Group 0's single +100
+        // expert (with -inf peers -> group score -inf) never leaks into top-k.
+        bias[0] = 100.0;
+        bias[10] = f32::NAN;
+        let sel2 = router_select_grouped_cpu(&logits, &bias, 1, &cfg).unwrap();
+        assert_eq!(sel2.ids, vec![9, 8, 11, 10]);
+        for w in &sel2.weights {
+            assert!((w - 2.5 / 4.0).abs() < 1e-6);
+        }
     }
 }

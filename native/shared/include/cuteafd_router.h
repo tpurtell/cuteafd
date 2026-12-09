@@ -70,8 +70,14 @@ int32_t cuteafd_router_select_softmax_live(const float* logits,uint32_t* ids,flo
 // (lower group index wins exact ties), and global `topk` experts are chosen from
 // surviving groups in descending corrected-score order (lower expert ID wins exact ties).
 // Weights normalize uncorrected activated scores with `+ 1e-20f` times `route_scale`.
-// Dispatch depends only on static geometry, never on `rows` (strict decode invariance).
-// When `n_group == 1` (`topk_group == 1`) and `rows <= 4096`, delegates to `cuteafd_router_select`.
+// Non-finite ordering in the grouped kernel: any non-NaN score beats NaN (including
+// `-inf` > `NaN`), ties among non-NaN scores and ties among NaN scores break by lower
+// index, and excluded/sentinel slots never win.
+// Within the grouped kernel (`n_group > 1` or `rows > 4096`), kernel dispatch depends
+// only on static geometry (`experts`, `sigmoid`), never on `rows` (strict decode/spec
+// invariance). When `n_group == 1` (`topk_group == 1`) and `rows <= 4096`, both entry
+// points delegate to `cuteafd_router_select{,_live}`; for finite inputs, outputs stay
+// bitwise-invariant across the `4096`/`4097` boundary (matching `M=1` bit-for-bit).
 int32_t cuteafd_router_select_grouped(float* logits,const float* bias,uint32_t* ids,float* routing,
     int32_t rows,int32_t experts,int32_t topk,int32_t n_group,int32_t topk_group,
     float route_scale,int32_t sigmoid,void* stream);

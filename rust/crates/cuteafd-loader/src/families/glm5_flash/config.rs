@@ -95,9 +95,10 @@ impl GlmNextConfig {
             "the glmf programs are built for MLA without RoPE (mla_use_nope)");
         ensure!(v["indexer_types"].as_array().map_or(true, |t| t.iter().all(|x| x == "full")),
             "shared-indexer layers are not supported yet");
+        let n_group = crate::shared::router::parse_optional_router_group(v, "glm5_next", "n_group")?;
+        let topk_group = crate::shared::router::parse_optional_router_group(v, "glm5_next", "topk_group")?;
         ensure!(v["scoring_func"].as_str().unwrap_or("sigmoid") == "sigmoid"
-            && v["n_group"].as_u64().unwrap_or(1) == 1
-            && v["topk_group"].as_u64().unwrap_or(1) == 1
+            && n_group == 1 && topk_group == 1
             && v["norm_topk_prob"].as_bool().unwrap_or(true),
             "glm5_next routing must be normalized sigmoid noaux_tc without groups");
         ensure!(linear["gate_lower_bound"].as_f64() == Some(-5.0) && int(linear, "short_conv_kernel_size")? == 4,
@@ -186,7 +187,13 @@ mod tests {
         assert_eq!(cfg.dense.iter().filter(|d| **d).count(), 3);
         assert_eq!(cfg.dense_context(), 2051);
 
-        // Non-grouped family must fail closed if a checkpoint sets n_group > 1 or topk_group != 1.
+        // Non-grouped family must fail closed if a checkpoint sets n_group > 1 or topk_group != 1,
+        // or passes malformed non-integer metadata (only absent or null defaults to 1).
+        let mut null_groups = raw.clone();
+        null_groups["text_config"]["n_group"] = serde_json::Value::Null;
+        null_groups["text_config"]["topk_group"] = serde_json::Value::Null;
+        assert!(GlmNextConfig::from_hf(&null_groups).is_ok());
+
         let mut grouped = raw.clone();
         grouped["text_config"]["n_group"] = serde_json::json!(8);
         grouped["text_config"]["topk_group"] = serde_json::json!(4);
@@ -194,6 +201,23 @@ mod tests {
         let mut bad_topk_group = raw.clone();
         bad_topk_group["text_config"]["topk_group"] = serde_json::json!(2);
         assert!(GlmNextConfig::from_hf(&bad_topk_group).unwrap_err().to_string().contains("without groups"));
+
+        for key in ["n_group", "topk_group"] {
+            for bad in [
+                serde_json::json!("2"),
+                serde_json::json!("1"),
+                serde_json::json!(-1),
+                serde_json::json!(1.5),
+                serde_json::json!(true),
+                serde_json::json!([]),
+                serde_json::json!({}),
+            ] {
+                let mut malformed = raw.clone();
+                malformed["text_config"][key] = bad.clone();
+                let err = GlmNextConfig::from_hf(&malformed).unwrap_err().to_string();
+                assert!(err.contains("unsigned integer"), "{key}={bad}: {err}");
+            }
+        }
         Ok(())
     }
 }

@@ -152,7 +152,11 @@ impl KimiK3Config {
         ensure!(v["moe_router_activation_func"] == "sigmoid" && v["moe_renormalize"].as_bool() == Some(true),
             "Kimi K3 routing must be renormalized sigmoid");
         ensure!(v["topk_method"].as_str().unwrap_or("noaux_tc") == "noaux_tc", "Kimi K3 routing must be noaux_tc");
-        ensure!(v["num_expert_group"].as_u64().unwrap_or(1) == 1 && v["topk_group"].as_u64().unwrap_or(1) == 1,
+        let num_expert_group =
+            crate::shared::router::parse_optional_router_group(v, "Kimi K3", "num_expert_group")?;
+        let topk_group =
+            crate::shared::router::parse_optional_router_group(v, "Kimi K3", "topk_group")?;
+        ensure!(num_expert_group == 1 && topk_group == 1,
             "Kimi K3 routing has one expert group");
         ensure!(flag("latent_moe_use_norm"), "Kimi K3 latent MoE requires routed_expert_norm (latent_moe_use_norm)");
         ensure!(v["num_nextn_predict_layers"].as_u64().unwrap_or(0) == 0, "Kimi K3 ships no native MTP layers");
@@ -367,6 +371,18 @@ pub(crate) mod tests {
             config["text_config"][key] = value;
             let error = KimiK3Config::from_hf(&config).unwrap_err().to_string();
             assert!(error.contains(needle), "{key}: {error}");
+        }
+        let mut null_groups = release_config();
+        null_groups["text_config"]["num_expert_group"] = serde_json::Value::Null;
+        null_groups["text_config"]["topk_group"] = serde_json::Value::Null;
+        assert!(KimiK3Config::from_hf(&null_groups).is_ok());
+        for key in ["num_expert_group", "topk_group"] {
+            for bad in [json!("2"), json!("1"), json!(-1), json!(1.5), json!(true), json!([]), json!({})] {
+                let mut malformed = release_config();
+                malformed["text_config"][key] = bad.clone();
+                let err = KimiK3Config::from_hf(&malformed).unwrap_err().to_string();
+                assert!(err.contains("unsigned integer"), "{key}={bad}: {err}");
+            }
         }
         let mut config = release_config();
         config["text_config"]["linear_attn_config"]["use_full_rank_gate"] = json!(false);

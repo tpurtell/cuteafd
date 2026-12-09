@@ -37,6 +37,8 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -106,6 +108,26 @@ uint64_t fnv1a_update(uint64_t h, uint32_t word) {
   return h;
 }
 
+bool top2_val_better(float va, bool ok_a, float vb, bool ok_b) {
+  if (!ok_a) return false;
+  if (!ok_b) return true;
+  const bool a_nan = std::isnan(va);
+  const bool b_nan = std::isnan(vb);
+  if (a_nan != b_nan) return !a_nan;
+  if (a_nan) return false;
+  return va > vb;
+}
+
+bool better_candidate(float score_a, uint32_t idx_a, float score_b, uint32_t idx_b) {
+  if (idx_a == UINT32_MAX) return false;
+  if (idx_b == UINT32_MAX) return true;
+  const bool a_nan = std::isnan(score_a);
+  const bool b_nan = std::isnan(score_b);
+  if (a_nan != b_nan) return !a_nan;
+  if (a_nan) return idx_a < idx_b;
+  return score_a > score_b || (score_a == score_b && idx_a < idx_b);
+}
+
 // Exact FP32 CPU reference matching cuteafd_router_select_grouped contract.
 void cpu_router_select_grouped(
     const float* logits, const float* bias,
@@ -142,13 +164,16 @@ void cpu_router_select_grouped(
       for (int32_t g = 0; g < n_group; ++g) {
         float first = -std::numeric_limits<float>::infinity();
         float second = -std::numeric_limits<float>::infinity();
+        int count = 0;
         for (int32_t j = 0; j < group_size; ++j) {
           const float v = choice[g * group_size + j];
-          if (v > first) {
+          if (top2_val_better(v, true, first, count >= 1)) {
             second = first;
             first = v;
-          } else if (v > second) {
+            count = count == 0 ? 1 : 2;
+          } else if (top2_val_better(v, true, second, count >= 2)) {
             second = v;
+            count = 2;
           }
         }
         group_scores[g] = first + second;
@@ -156,16 +181,19 @@ void cpu_router_select_grouped(
       std::fill(group_active.begin(), group_active.end(), 0);
       for (int32_t rank = 0; rank < topk_group; ++rank) {
         float best_v = -std::numeric_limits<float>::infinity();
-        int32_t best_g = -1;
+        uint32_t best_g = UINT32_MAX;
         for (int32_t g = 0; g < n_group; ++g) {
           if (group_active[g]) continue;
           const float v = group_scores[g];
-          if (best_g < 0 || v > best_v || (v == best_v && g < best_g)) {
+          const uint32_t gi = static_cast<uint32_t>(g);
+          if (better_candidate(v, gi, best_v, best_g)) {
             best_v = v;
-            best_g = g;
+            best_g = gi;
           }
         }
-        group_active[best_g] = 1;
+        if (best_g < static_cast<uint32_t>(n_group)) {
+          group_active[best_g] = 1;
+        }
       }
     }
 
@@ -173,18 +201,23 @@ void cpu_router_select_grouped(
     const size_t out_off = static_cast<size_t>(r) * static_cast<size_t>(topk);
     for (int32_t rank = 0; rank < topk; ++rank) {
       float best_v = -std::numeric_limits<float>::infinity();
-      int32_t best_e = -1;
+      uint32_t best_e = UINT32_MAX;
       for (int32_t e = 0; e < experts; ++e) {
         if (expert_used[e] || !group_active[e / group_size]) continue;
         const float v = choice[e];
-        if (best_e < 0 || v > best_v || (v == best_v && e < best_e)) {
+        const uint32_t ei = static_cast<uint32_t>(e);
+        if (better_candidate(v, ei, best_v, best_e)) {
           best_v = v;
-          best_e = e;
+          best_e = ei;
         }
       }
-      expert_used[best_e] = 1;
-      ids_out[out_off + rank] = static_cast<uint32_t>(best_e);
-      selected[rank] = scores_out[row_off + best_e];
+      ids_out[out_off + rank] = best_e;
+      if (best_e < static_cast<uint32_t>(experts)) {
+        expert_used[best_e] = 1;
+        selected[rank] = scores_out[row_off + best_e];
+      } else {
+        selected[rank] = 0.0f;
+      }
     }
 
     float total = 0.0f;
@@ -405,23 +438,41 @@ void verify_against_cpu(
                                      n_group, topk_group, scale, sigmoid);
 
   int id_mismatches = 0;
+  int nonfinite_mismatches = 0;
   float max_score_err = 0.0f;
   float max_weight_err = 0.0f;
   int bit_mismatches = 0;
 
   for (size_t i = 0; i < ref_scores.size(); ++i) {
-    const float err = std::fabs(gpu.scores[i] - ref_scores[i]);
-    if (err > max_score_err) max_score_err = err;
-    if (expect_bitwise && f32_bits(gpu.scores[i]) != f32_bits(ref_scores[i])) ++bit_mismatches;
+    const float g = gpu.scores[i];
+    const float r = ref_scores[i];
+    if (std::isnan(g) || std::isnan(r)) {
+      if (!(std::isnan(g) && std::isnan(r))) ++nonfinite_mismatches;
+    } else if (std::isinf(g) || std::isinf(r)) {
+      if (g != r) ++nonfinite_mismatches;
+    } else {
+      const float err = std::fabs(g - r);
+      if (err > max_score_err) max_score_err = err;
+      if (expect_bitwise && f32_bits(g) != f32_bits(r)) ++bit_mismatches;
+    }
   }
   for (size_t i = 0; i < ref_ids.size(); ++i) {
     if (gpu.ids[i] != ref_ids[i]) ++id_mismatches;
-    const float err = std::fabs(gpu.weights[i] - ref_weights[i]);
-    if (err > max_weight_err) max_weight_err = err;
-    if (expect_bitwise && f32_bits(gpu.weights[i]) != f32_bits(ref_weights[i])) ++bit_mismatches;
+    const float g = gpu.weights[i];
+    const float r = ref_weights[i];
+    if (std::isnan(g) || std::isnan(r)) {
+      if (!(std::isnan(g) && std::isnan(r))) ++nonfinite_mismatches;
+    } else if (std::isinf(g) || std::isinf(r)) {
+      if (g != r) ++nonfinite_mismatches;
+    } else {
+      const float err = std::fabs(g - r);
+      if (err > max_weight_err) max_weight_err = err;
+      if (expect_bitwise && f32_bits(g) != f32_bits(r)) ++bit_mismatches;
+    }
   }
 
   check(id_mismatches == 0, label, id_mismatches, rows);
+  check(nonfinite_mismatches == 0, label, nonfinite_mismatches, rows);
   const float score_tol = sigmoid ? 2e-7f : 2e-6f;
   const float weight_tol = std::max(2e-7f, 3e-6f * std::fabs(scale));
   check(max_score_err <= score_tol, label, static_cast<long long>(max_score_err * 1e9f), rows);
@@ -429,9 +480,9 @@ void verify_against_cpu(
   if (expect_bitwise) {
     check(bit_mismatches == 0, label, bit_mismatches, rows);
   }
-  std::printf("  %-36s M=%-4d E=%-4d G=%-3d TG=%-2d K=%-2d sig=%d | id_err=%d max_s=%.2e max_w=%.2e%s\n",
+  std::printf("  %-36s M=%-4d E=%-4d G=%-3d TG=%-2d K=%-2d sig=%d | id_err=%d nf_err=%d max_s=%.2e max_w=%.2e%s\n",
               label, rows, experts, n_group, topk_group, topk, sigmoid ? 1 : 0,
-              id_mismatches, max_score_err, max_weight_err,
+              id_mismatches, nonfinite_mismatches, max_score_err, max_weight_err,
               expect_bitwise ? (bit_mismatches == 0 ? " [0-bit exact]" : " [BIT MISMATCH]") : "");
 }
 
@@ -684,6 +735,143 @@ void verify_adversarial_cases() {
     }
     verify_against_cpu("adversarial_1ulp_near_ties", logits, bias, 1, e, k, ng, tg, 2.5f, true, true);
   }
+
+  // 6. Case A (Review #1449 I4): 64 experts, 2 surviving groups, top_k=1, zero logits,
+  // NaN bias at expert 0, positive bias at expert 32 -> must select expert 32 on both GPU & CPU.
+  {
+    std::vector<float> logits(64, 0.0f);
+    std::vector<float> bias(64, 0.0f);
+    bias[0] = std::numeric_limits<float>::quiet_NaN();
+    bias[32] = 1.0f;
+    for (auto [ng, tg] : std::vector<std::pair<int32_t, int32_t>>{{2, 2}, {4, 2}}) {
+      verify_against_cpu("adversarial_case_a_nan_bias_e0", logits, bias, 1, 64, 1, ng, tg, 2.5f, true, true);
+      GpuRunResult res = run_gpu_grouped(logits, bias, 1, 64, 1, ng, tg, 2.5f, true);
+      check(res.ids[0] == 32u, "case A selects expert 32", res.ids[0], ng);
+    }
+  }
+
+  // 7. Case B (Review #1449 I7): active rows with all-NaN logits across n_group<=32,
+  // many-group (32 < n_group <= 512), non-warp-aligned, and wide (E > 512) shapes.
+  // Must produce 0 OOB accesses under compute-sanitizer memcheck and pick [0..topk-1].
+  for (auto cfg : std::vector<std::tuple<const char*, int32_t, int32_t, int32_t, int32_t>>{
+           {"adversarial_case_b_allnan_512_8", 512, 8, 4, 8},
+           {"adversarial_case_b_allnan_512_64", 512, 64, 16, 8},
+           {"adversarial_case_b_allnan_64_4", 64, 4, 2, 2},
+           {"adversarial_case_b_allnan_1024_512", 1024, 512, 16, 16},
+       }) {
+    const auto [name, e, ng, tg, k] = cfg;
+    std::vector<float> logits(2 * static_cast<size_t>(e), std::numeric_limits<float>::quiet_NaN());
+    std::vector<float> bias(static_cast<size_t>(e), 0.0f);
+    verify_against_cpu(name, logits, bias, 2, e, k, ng, tg, 2.5f, true, false);
+    GpuRunResult res = run_gpu_grouped(logits, bias, 2, e, k, ng, tg, 2.5f, true);
+    for (int r = 0; r < 2; ++r) {
+      for (int rank = 0; rank < k; ++rank) {
+        check(res.ids[static_cast<size_t>(r) * k + rank] == static_cast<uint32_t>(rank),
+              name, res.ids[static_cast<size_t>(r) * k + rank], rank);
+        check(std::isnan(res.weights[static_cast<size_t>(r) * k + rank]), name, r, rank);
+      }
+    }
+  }
+
+  // Case B live-rows check: active rows all-NaN + padded rows poisoned -> padded rows stay untouched.
+  {
+    const int32_t bucket = 8, live = 3, e = 512, ng = 64, tg = 16, k = 8;
+    const uint32_t poison_bits = 0x7fc01234u;
+    std::vector<float> logits(static_cast<size_t>(bucket) * e, std::numeric_limits<float>::quiet_NaN());
+    for (int32_t r = live; r < bucket; ++r) {
+      for (int32_t j = 0; j < e; ++j) {
+        logits[static_cast<size_t>(r) * e + j] = bits_to_f32(poison_bits);
+      }
+    }
+    std::vector<float> bias(static_cast<size_t>(e), 0.0f);
+    GpuRunResult res = run_gpu_grouped(logits, bias, bucket, e, k, ng, tg, 2.5f, true, live, false);
+    for (int32_t r = 0; r < live; ++r) {
+      for (int32_t rank = 0; rank < k; ++rank) {
+        check(res.ids[static_cast<size_t>(r) * k + rank] == static_cast<uint32_t>(rank),
+              "case B live active row ids", res.ids[static_cast<size_t>(r) * k + rank], rank);
+      }
+    }
+    for (int32_t r = live; r < bucket; ++r) {
+      for (int32_t j = 0; j < e; ++j) {
+        check(f32_bits(res.scores[static_cast<size_t>(r) * e + j]) == poison_bits,
+              "case B live padded logits untouched", r, j);
+      }
+      for (int32_t rank = 0; rank < k; ++rank) {
+        check(res.ids[static_cast<size_t>(r) * k + rank] == UINT32_MAX, "case B live padded id", r, rank);
+        check(f32_bits(res.weights[static_cast<size_t>(r) * k + rank]) == 0u, "case B live padded weight", r, rank);
+      }
+    }
+  }
+
+  // 8. Case C (Review #1449 I6): eligible Group 2 has -inf (and -inf + NaN) scores while excluded
+  // lower-index Groups 0 and 1 have -inf (or +100 with -inf peers) -> only Group 2 experts selected.
+  {
+    const int32_t e = 16, ng = 4, tg = 1, k = 4;
+    std::vector<float> logits(16, 0.0f);
+    std::vector<float> bias(16, -std::numeric_limits<float>::infinity());
+    bias[8] = 1.0f;
+    bias[9] = 2.0f;
+    verify_against_cpu("adversarial_case_c_neginf_elig", logits, bias, 1, e, k, ng, tg, 2.5f, true, true);
+    GpuRunResult res = run_gpu_grouped(logits, bias, 1, e, k, ng, tg, 2.5f, true);
+    check(res.ids[0] == 9u && res.ids[1] == 8u && res.ids[2] == 10u && res.ids[3] == 11u,
+          "case C neginf eligible group isolation", res.ids[2], res.ids[3]);
+
+    bias[0] = 100.0f;
+    bias[10] = std::numeric_limits<float>::quiet_NaN();
+    verify_against_cpu("adversarial_case_c_neginf_vs_nan", logits, bias, 1, e, k, ng, tg, 2.5f, true, true);
+    GpuRunResult res2 = run_gpu_grouped(logits, bias, 1, e, k, ng, tg, 2.5f, true);
+    check(res2.ids[0] == 9u && res2.ids[1] == 8u && res2.ids[2] == 11u && res2.ids[3] == 10u,
+          "case C neginf beats nan in eligible group", res2.ids[2], res2.ids[3]);
+  }
+}
+
+void verify_host_nonfinite_cases() {
+  std::vector<float> scores, weights;
+  std::vector<uint32_t> ids;
+
+  // Case A (I4): 64 experts, 2 surviving groups, top_k=1, NaN bias at expert 0, +1 bias at expert 32.
+  {
+    std::vector<float> logits(64, 0.0f);
+    std::vector<float> bias(64, 0.0f);
+    bias[0] = std::numeric_limits<float>::quiet_NaN();
+    bias[32] = 1.0f;
+    for (auto [ng, tg] : std::vector<std::pair<int32_t, int32_t>>{{2, 2}, {4, 2}}) {
+      cpu_router_select_grouped(logits.data(), bias.data(), 1, 64, 1, ng, tg, 2.5f, true,
+                                scores, ids, weights);
+      check(ids.size() == 1 && ids[0] == 32u, "host case A selects expert 32", ids[0], ng);
+    }
+  }
+
+  // Case B (I7): all-NaN active row -> deterministic lowest eligible indices [0..topk-1].
+  for (auto cfg : std::vector<std::tuple<int32_t, int32_t, int32_t, int32_t>>{
+           {512, 8, 4, 8}, {512, 64, 16, 8}}) {
+    const auto [e, ng, tg, k] = cfg;
+    std::vector<float> logits(static_cast<size_t>(e), std::numeric_limits<float>::quiet_NaN());
+    std::vector<float> bias(static_cast<size_t>(e), 0.0f);
+    cpu_router_select_grouped(logits.data(), bias.data(), 1, e, k, ng, tg, 2.5f, true,
+                              scores, ids, weights);
+    for (int32_t rank = 0; rank < k; ++rank) {
+      check(ids[rank] == static_cast<uint32_t>(rank), "host case B all-NaN id", ids[rank], rank);
+    }
+  }
+
+  // Case C (I6): eligible Group 2 with -inf / NaN vs excluded lower-index Groups 0 & 1 with -inf.
+  {
+    std::vector<float> logits(16, 0.0f);
+    std::vector<float> bias(16, -std::numeric_limits<float>::infinity());
+    bias[8] = 1.0f;
+    bias[9] = 2.0f;
+    cpu_router_select_grouped(logits.data(), bias.data(), 1, 16, 4, 4, 1, 2.5f, true,
+                              scores, ids, weights);
+    check(ids[0] == 9u && ids[1] == 8u && ids[2] == 10u && ids[3] == 11u,
+          "host case C neginf eligible group isolation", ids[2], ids[3]);
+    bias[0] = 100.0f;
+    bias[10] = std::numeric_limits<float>::quiet_NaN();
+    cpu_router_select_grouped(logits.data(), bias.data(), 1, 16, 4, 4, 1, 2.5f, true,
+                              scores, ids, weights);
+    check(ids[0] == 9u && ids[1] == 8u && ids[2] == 11u && ids[3] == 10u,
+          "host case C neginf beats nan in eligible group", ids[2], ids[3]);
+  }
 }
 
 void verify_invalid_args() {
@@ -760,15 +948,20 @@ int main(int argc, char** argv) {
     check(f32_bits(g_weights[2 * 8 + k]) == 0u, "golden row2 zero weights", k);
   }
   std::printf("host golden_digest=0x%016llx\n", static_cast<unsigned long long>(cpu_digest));
+  verify_host_nonfinite_cases();
 
   if (host_only) {
     std::printf("%s (host-only, failures=%d)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures);
     return g_failures == 0 ? 0 : 1;
   }
+  if (g_failures != 0) {
+    std::printf("FAIL (host checks failed before CUDA check, failures=%d)\n", g_failures);
+    return 1;
+  }
 
   int count = 0;
   if (cudaGetDeviceCount(&count) != cudaSuccess || count < 1) {
-    std::printf("SKIP: no CUDA device\n");
+    std::printf("SKIP: no CUDA device (host checks passed)\n");
     return 77;
   }
   cudaDeviceProp prop{};

@@ -16,30 +16,72 @@ constexpr int kGroupMaskWords = (kGroupedMaxGroups + 31) / 32;
 struct Top2 {
   float first;
   float second;
+  int count;  // Number of valid elements stored: 0, 1, or 2.
 };
 
-__device__ __forceinline__ Top2 merge_top2(Top2 a, Top2 b) {
-  if (b.first > a.first) {
-    return {b.first, a.first >= b.second ? a.first : b.second};
-  }
-  return {a.first, a.second >= b.first ? a.second : b.first};
+// Total ordering for group top-2 value slots:
+// valid beats empty, non-NaN beats NaN (including `-inf > NaN`), higher value wins.
+__device__ __forceinline__ bool top2_val_better(float va, bool ok_a, float vb, bool ok_b) {
+  if (!ok_a) return false;
+  if (!ok_b) return true;
+  const bool a_nan = isnan(va);
+  const bool b_nan = isnan(vb);
+  if (a_nan != b_nan) return !a_nan;
+  if (a_nan) return false;
+  return va > vb;
 }
 
-__device__ __forceinline__ Top2 warp_top2_reduce(float val) {
-  Top2 t{val, -CUDART_INF_F};
+__device__ __forceinline__ Top2 insert_top2(Top2 t, float v, bool valid) {
+  if (!valid) return t;
+  if (top2_val_better(v, true, t.first, t.count >= 1)) {
+    t.second = t.first;
+    t.first = v;
+    t.count = t.count == 0 ? 1 : 2;
+  } else if (top2_val_better(v, true, t.second, t.count >= 2)) {
+    t.second = v;
+    t.count = 2;
+  }
+  return t;
+}
+
+__device__ __forceinline__ Top2 merge_top2(Top2 a, Top2 b) {
+  a = insert_top2(a, b.first, b.count >= 1);
+  a = insert_top2(a, b.second, b.count >= 2);
+  return a;
+}
+
+__device__ __forceinline__ Top2 warp_top2_reduce(float val, bool valid) {
+  Top2 t{val, -CUDART_INF_F, valid ? 1 : 0};
   for (int offset = 16; offset; offset >>= 1) {
     const float of = __shfl_down_sync(0xffffffffu, t.first, offset);
     const float os = __shfl_down_sync(0xffffffffu, t.second, offset);
-    t = merge_top2(t, {of, os});
+    const int oc = __shfl_down_sync(0xffffffffu, t.count, offset);
+    t = merge_top2(t, {of, os, oc});
   }
   return t;
+}
+
+// Shared total ordering on `(score, index)` pairs across group and expert selection:
+//   1. Any valid candidate (`idx != UINT32_MAX`) beats sentinel (`UINT32_MAX`).
+//   2. Any non-NaN score beats NaN (including `-inf > NaN`).
+//   3. Among non-NaN scores: higher score wins; exact ties break by lower index.
+//   4. Among NaN scores: lower index wins.
+__device__ __forceinline__ bool better_candidate(
+    float score_a, uint32_t idx_a, float score_b, uint32_t idx_b) {
+  if (idx_a == UINT32_MAX) return false;
+  if (idx_b == UINT32_MAX) return true;
+  const bool a_nan = isnan(score_a);
+  const bool b_nan = isnan(score_b);
+  if (a_nan != b_nan) return !a_nan;
+  if (a_nan) return idx_a < idx_b;
+  return score_a > score_b || (score_a == score_b && idx_a < idx_b);
 }
 
 __device__ __forceinline__ void warp_argmax_reduce(float& v, uint32_t& i) {
   for (int offset = 16; offset; offset >>= 1) {
     const float ov = __shfl_down_sync(0xffffffffu, v, offset);
     const uint32_t oi = __shfl_down_sync(0xffffffffu, i, offset);
-    if (ov > v || (ov == v && oi < i)) {
+    if (better_candidate(ov, oi, v, i)) {
       v = ov;
       i = oi;
     }
@@ -60,8 +102,9 @@ __device__ __forceinline__ bool inactive_live_row(uint64_t row, int tid, int top
 
 // Group-limited sigmoid/sqrtsoftplus bias top-k selector in a separate TU so
 // all existing kernels in `expert_router.cu` remain byte-identical.
-// One CTA owns one row (`blockIdx.x`); dispatch depends only on static geometry,
-// never on `rows`, preserving strict bitwise decode/spec invariance.
+// One CTA owns one row (`blockIdx.x`); within the grouped kernel (`n_group > 1`
+// or `rows > 4096`), dispatch depends only on static geometry, never on `rows`,
+// preserving strict bitwise decode/spec invariance.
 template <int BlockThreads, bool Sigmoid, bool LiveRows>
 __global__ void __launch_bounds__(BlockThreads) select_grouped_kernel(
     float* scores, const float* bias, uint32_t* ids, float* routing,
@@ -103,7 +146,7 @@ __global__ void __launch_bounds__(BlockThreads) select_grouped_kernel(
     if ((group_size & 31) == 0) {
       // Fast warp-aligned top-2 reduction (e.g., Ling 512/8 => group_size=64 => 2 warps/group,
       // DeepSeek-V3 256/8 => group_size=32 => 1 warp/group).
-      const Top2 wt = warp_top2_reduce(candidate);
+      const Top2 wt = warp_top2_reduce(candidate, tid < experts);
       if (lane == 0) warp_top2[warp] = wt;
       __syncthreads();
       if (tid < n_group) {
@@ -122,9 +165,9 @@ __global__ void __launch_bounds__(BlockThreads) select_grouped_kernel(
       __syncthreads();
       if (tid < n_group) {
         const int base = tid * group_size;
-        Top2 t{-CUDART_INF_F, -CUDART_INF_F};
+        Top2 t{-CUDART_INF_F, -CUDART_INF_F, 0};
         for (int j = 0; j < group_size; ++j) {
-          t = merge_top2(t, {choice_smem[base + j], -CUDART_INF_F});
+          t = insert_top2(t, choice_smem[base + j], true);
         }
         group_score[tid] = t.first + t.second;
       }
@@ -142,7 +185,9 @@ __global__ void __launch_bounds__(BlockThreads) select_grouped_kernel(
           uint32_t i = gi;
           warp_argmax_reduce(v, i);
           const uint32_t winner = __shfl_sync(0xffffffffu, i, 0);
-          if (lane == 0) active_mask |= (1u << winner);
+          if (lane == 0 && winner < uint32_t(n_group)) {
+            active_mask |= (1u << winner);
+          }
           if (uint32_t(lane) == winner) {
             gv = -CUDART_INF_F;
             gi = UINT32_MAX;
@@ -169,7 +214,9 @@ __global__ void __launch_bounds__(BlockThreads) select_grouped_kernel(
           warp_argmax_reduce(v, i);
           if (lane == 0) {
             winner_index = i;
-            group_mask[i >> 5] |= (1u << (i & 31));
+            if (i < uint32_t(n_group)) {
+              group_mask[i >> 5] |= (1u << (i & 31));
+            }
           }
         }
         __syncthreads();
@@ -209,7 +256,7 @@ __global__ void __launch_bounds__(BlockThreads) select_grouped_kernel(
       if (lane == 0) {
         winner_index = i;
         ids[row * topk + rank] = i;
-        selected[rank] = scores[row * experts + i];
+        selected[rank] = (i < uint32_t(experts)) ? scores[row * experts + i] : 0.0f;
       }
     }
     __syncthreads();

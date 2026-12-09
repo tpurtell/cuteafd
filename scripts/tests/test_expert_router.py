@@ -345,3 +345,52 @@ def test_grouped_router_cross_language_golden_digest():
                 h ^= (word >> shift) & 0xff
                 h = (h * 0x100000001b3) & mask
     assert h == 0x07c9a224040682e3, f"expected 0x07c9a224040682e3, got 0x{h:016x}"
+
+
+def test_grouped_router_non_finite_total_ordering_and_eligible_group_isolation():
+    # Case A (Review #1449 I4): 64 experts, 2 surviving groups, top_k=1, zero logits,
+    # NaN bias at expert 0, positive bias at expert 32 -> must select expert 32.
+    logits_a = np.zeros((1, 64), dtype=np.float32)
+    bias_a = np.zeros(64, dtype=np.float32)
+    bias_a[0] = np.nan
+    bias_a[32] = 1.0
+    for n_group, topk_group in ((2, 2), (4, 2)):
+        ids_a, w_a = ROUTER.oracle_grouped(
+            logits_a, bias_a, topk=1, n_group=n_group, topk_group=topk_group, scale=2.5
+        )
+        np.testing.assert_array_equal(ids_a[0], np.array([32]))
+        np.testing.assert_allclose(w_a[0], np.array([2.5], dtype=np.float32), rtol=2e-7)
+
+    # Case B (Review #1449 I7): active row with all-NaN logits deterministically picks lowest
+    # eligible indices 0..top_k without error across both n_group<=32 and many-group shapes.
+    for experts, n_group, topk_group, topk in (
+        (512, 8, 4, 8),
+        (512, 64, 16, 8),
+        (64, 4, 2, 2),
+        (1024, 512, 16, 16),
+    ):
+        ids_b, w_b = ROUTER.oracle_grouped(
+            np.full((1, experts), np.nan, dtype=np.float32),
+            np.zeros(experts, dtype=np.float32),
+            topk=topk, n_group=n_group, topk_group=topk_group, scale=2.5,
+        )
+        np.testing.assert_array_equal(ids_b[0], np.arange(topk))
+        assert np.isnan(w_b).all()
+
+    # Case C (Review #1449 I6): eligible Group 2 has -inf scores while excluded Groups 0 & 1
+    # have lower-index -inf scores -> only Group 2 experts {8, 9, 10, 11} may be selected.
+    logits_c = np.zeros((1, 16), dtype=np.float32)
+    bias_c = np.full(16, -np.inf, dtype=np.float32)
+    bias_c[8] = 1.0
+    bias_c[9] = 2.0
+    ids_c, w_c = ROUTER.oracle_grouped(logits_c, bias_c, topk=4, n_group=4, topk_group=1, scale=2.5)
+    np.testing.assert_array_equal(ids_c[0], np.array([9, 8, 10, 11]))
+    np.testing.assert_allclose(w_c[0], np.full(4, 2.5 / 4, dtype=np.float32), rtol=2e-7)
+
+    # Also verify -inf beats NaN within surviving Group 2, while excluded Group 0's single +100
+    # expert (group top-2 sum = -inf) cannot leak into top-k.
+    bias_c[0] = 100.0
+    bias_c[10] = np.nan
+    ids_c2, w_c2 = ROUTER.oracle_grouped(logits_c, bias_c, topk=4, n_group=4, topk_group=1, scale=2.5)
+    np.testing.assert_array_equal(ids_c2[0], np.array([9, 8, 11, 10]))
+    np.testing.assert_allclose(w_c2[0], np.full(4, 2.5 / 4, dtype=np.float32), rtol=2e-7)

@@ -142,9 +142,10 @@ impl GlmDsaConfig {
             }
             None => first_k.context("glm_moe_dsa config lacks first_k_dense_replace")?,
         };
+        let n_group = crate::shared::router::parse_optional_router_group(v, "glm_moe_dsa", "n_group")?;
+        let topk_group = crate::shared::router::parse_optional_router_group(v, "glm_moe_dsa", "topk_group")?;
         ensure!(v["scoring_func"] == "sigmoid" && v["topk_method"] == "noaux_tc"
-            && v["n_group"].as_u64().unwrap_or(1) == 1
-            && v["topk_group"].as_u64().unwrap_or(1) == 1,
+            && n_group == 1 && topk_group == 1,
             "GLM routing must be sigmoid noaux_tc without groups");
         ensure!(v["rope_interleave"].as_bool().unwrap_or(true), "GLM RoPE is interleaved");
         let rope_theta = v["rope_parameters"]["rope_theta"].as_f64()
@@ -365,7 +366,13 @@ mod tests {
         }
         assert!((cfg.softmax_scale() - 1.0 / 16.0).abs() < 1e-12);
 
-        // Non-grouped family must fail closed if a checkpoint sets n_group > 1 or topk_group != 1.
+        // Non-grouped family must fail closed if a checkpoint sets n_group > 1 or topk_group != 1,
+        // or passes malformed non-integer metadata (only absent or null defaults to 1).
+        let mut null_groups = v.clone();
+        null_groups["n_group"] = serde_json::Value::Null;
+        null_groups["topk_group"] = serde_json::Value::Null;
+        assert!(GlmDsaConfig::from_hf(&null_groups).is_ok());
+
         let mut grouped = v.clone();
         grouped["n_group"] = serde_json::json!(8);
         grouped["topk_group"] = serde_json::json!(4);
@@ -373,6 +380,23 @@ mod tests {
         let mut bad_topk_group = v.clone();
         bad_topk_group["topk_group"] = serde_json::json!(2);
         assert!(GlmDsaConfig::from_hf(&bad_topk_group).unwrap_err().to_string().contains("without groups"));
+
+        for key in ["n_group", "topk_group"] {
+            for bad in [
+                serde_json::json!("2"),
+                serde_json::json!("1"),
+                serde_json::json!(-1),
+                serde_json::json!(1.5),
+                serde_json::json!(true),
+                serde_json::json!([]),
+                serde_json::json!({}),
+            ] {
+                let mut malformed = v.clone();
+                malformed[key] = bad.clone();
+                let err = GlmDsaConfig::from_hf(&malformed).unwrap_err().to_string();
+                assert!(err.contains("unsigned integer"), "{key}={bad}: {err}");
+            }
+        }
         Ok(())
     }
 }
