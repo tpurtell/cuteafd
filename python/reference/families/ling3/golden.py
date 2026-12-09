@@ -34,6 +34,22 @@ def numerics_digest(numerics):
     return hashlib.sha256(json.dumps(numerics.as_dict(), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def recorded_numerics(meta):
+    """The Numerics a sealed golden ran with, validated against its digests (L3 packaging calls this).
+
+    ``open_decisions.numerics`` must parse as a valid ``sources.Numerics`` (every switch present, no
+    unknown key) and hash to both ``open_decisions.numerics_source_sha256`` and the source pin."""
+    decisions = meta.get("open_decisions") or {}
+    values = decisions.get("numerics")
+    if not isinstance(values, dict) or set(values) != set(sources.NUMERICS_DOC):
+        raise ValueError("Ling golden meta lacks the full selected numerics")
+    numerics = sources.Numerics(**values)
+    digest = numerics_digest(numerics)
+    if digest != decisions.get(NUMERICS_PIN) or digest != (meta.get("source_pin") or {}).get(NUMERICS_PIN):
+        raise ValueError("Ling golden numerics differ from their recorded digest")
+    return numerics
+
+
 def expected_source_identity(runtime=None, *, numerics=None):
     """Source pins for this reference. ``runtime`` is the finalizer's recorded ``*_source_sha256`` subset;
     it must carry the numerics digest the golden ran with (never replaced by the defaults)."""
