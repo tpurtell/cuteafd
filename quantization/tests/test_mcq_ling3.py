@@ -597,6 +597,20 @@ def test_kill_mid_layer_then_restart_is_byte_identical(reference, snapshot, tmp_
     layers = lambda root: [json.loads(path.read_text()) | dict(evidence=None)
                            for path in sorted((root / "journal/layers").iterdir())]
     assert layers(tmp_path / "root") == layers(reference_root)
+    # Provenance across the restart: every persisted selection record (the journal's per-unit metrics,
+    # read back on resume, and the package CSV built from them) names the grouped contract, for the
+    # layers sealed before the kill and after it alike. The pass's default label is persisted nowhere:
+    # not in the journal's layer manifests, events, frontier or metrics, nor in the package.
+    default, ours = calibrate.CANDIDATE_GAMMA_CONTRACT.encode(), grouped.CANDIDATE_GAMMA_CONTRACT
+    for run_root, run_output in ((tmp_path / "root", tmp_path / "output"), (reference_root, reference_output)):
+        metrics = {path.stem: json.loads(path.read_text()) for path in (run_root / "journal/metrics").iterdir()}
+        routed = [f"layer-{index:02d}" for index in range(1, 6)]
+        assert all(len(metrics[name]) == 3 * 32 for name in routed) and unit in routed
+        assert {row["candidate_gamma_contract"] for name in routed for row in metrics[name]} == {ours}
+        assert ours in (run_output / "per-module-errors.csv").read_text()
+        persisted = [path for base in (run_root, run_output) for path in base.rglob("*")
+                     if path.is_file() and path.suffix != ".safetensors"]
+        assert len(persisted) > 20 and not any(default in path.read_bytes() for path in persisted)
 
 
 def test_a_pilot_over_the_leading_layers_is_not_a_package_and_an_mc_recipe_is_refused(reference, snapshot, tmp_path,
