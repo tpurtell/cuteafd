@@ -2538,8 +2538,9 @@ print(json.dumps({
     assert payload["cuda_initialized"] is False
     assert payload["q4_live_bms"] == []
     assert payload["q4m_live_bms"] == []
-    assert payload["q4m_total"] == 59
-    assert payload["q4m_live_total"] == 28
+    # 59 core programs plus the opt-in FP8 group (16), whose decode twins add 10 live programs.
+    assert payload["q4m_total"] == 59 + 16
+    assert payload["q4m_live_total"] == 28 + 10
     bms = payload["bms"]
     expected = {}
     for tag, fmt in (("i4m", "i4m"), ("i8_i4m", "i8:i4m")):
