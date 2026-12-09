@@ -515,8 +515,42 @@ def test_reference_forward_preflight_passes_and_keeps_the_heldout_boundaries(sna
     class Unclamped(ling3.Adapter):
         numerics = ops.Numerics(swiglu_limit="none")
     assert Unclamped(source, []).preflight_units() == ["embed", "layer-00", "layer-01", "layer-02"]
+    # The whole-prefix preflight reaches every clamped kind itself: nothing is left to a standalone probe.
+    assert report["standalone"] == []
     for unit in report["units"][1:]:
         assert len(journaling.RecordStore.load(tmp_path / "heldout" / unit)) == 3
+
+
+def test_a_pilot_scoped_preflight_probes_the_clamped_layers_standalone(snapshot, tmp_path, monkeypatch):
+    """The early pilot's prerequisite: its own prefix, plus one bounded probe per clamped kind past it."""
+    source = sourcing.SnapshotSource(snapshot)
+    pilot = ["embed", "layer-00", "layer-01"]
+    report = preflight.run(ling3.Adapter, source, probes(), tmp_path / "pilot", device="cpu", scope=pilot)
+    assert report["units"] == pilot and [row["unit"] for row in report["checks"]] == ["layer-00", "layer-01"]
+    rows = report["standalone"]
+    assert [(row["unit"], row["kind"]) for row in rows] == [("layer-04", "kda"), ("layer-05", "mla")]
+    for row in rows:
+        # The constructed input provably triggers both limits, and staged math meets the reference on it.
+        assert row["routed_clamp_active"] > 0 and row["shared_clamp_active"] > 0 and row["clamp_effect_nmse"] > 0
+        assert 0 <= row["nmse"] <= row["bar"] == ling3.REFERENCE_BAR
+        assert row["tokens"] == 32 and 1 <= row["expert_groups_read"] <= 2 and row["input_scale"] >= 1
+    assert not (tmp_path / "pilot/preflight").exists()            # the probe's scratch goes with the preflight's
+    # A wider pilot that reaches the clamped KDA layer leaves only the clamped MLA layer to a probe.
+    wide = ling3.Adapter(source, [], units=["embed", *[f"layer-{i:02d}" for i in range(5)]])
+    assert wide.preflight_units() == ["embed", *[f"layer-{i:02d}" for i in range(5)]]
+    assert [row["unit"] for row in wide.standalone_checks(tmp_path / "wide", "cpu")] == ["layer-05"]
+    # Fail closed: a staged activation that skips the limit, and an input that cannot reach it.
+    activate = ling3._Workspace.activate
+    monkeypatch.setattr(ling3._Workspace, "activate",
+                        lambda self, chunk, restored, limit: activate(self, chunk, restored, None))
+    with pytest.raises(ValueError, match="layer-04: the clamped probe's staged path differs from the reference"):
+        preflight.run(ling3.Adapter, source, probes(), tmp_path / "unclamped", device="cpu", scope=pilot)
+    assert not (tmp_path / "unclamped/preflight.json").exists()
+    monkeypatch.undo()
+    monkeypatch.setattr(ling3, "CLAMP_PROBE_DOUBLINGS", 0)
+    monkeypatch.setattr(ops.Geometry, "swiglu_limits", lambda self, index, mode: (1e30, 1e30) if index >= 4 else (None, None))
+    with pytest.raises(ValueError, match="could not make both SwiGLU limits act"):
+        ling3.Adapter(source, [], units=pilot).standalone_checks(tmp_path / "unreachable", "cpu")
 
 
 def test_preflight_fails_closed_when_the_staged_path_leaves_the_whole_layer_forward(snapshot, tmp_path, monkeypatch):
@@ -549,7 +583,7 @@ def test_adapter_keeps_the_template_contract_and_pins_what_it_executes(adapter, 
     import inspect
     public = lambda cls: {name: member for name, member in vars(cls).items() if not name.startswith("_")}
     ours, template = public(ling3.Adapter), public(_template.Adapter)
-    assert ours.keys() - template.keys() == {"numerics", "candidate_gamma_contract"} and template.keys() <= ours.keys()
+    assert ours.keys() - template.keys() == {"numerics", "candidate_gamma_contract", "standalone_checks"} and template.keys() <= ours.keys()
     for name, member in template.items():
         if inspect.isfunction(member):
             assert list(inspect.signature(member).parameters) == list(inspect.signature(ours[name]).parameters), name
@@ -684,6 +718,16 @@ def test_a_pilot_over_the_leading_layers_is_not_a_package_and_an_mc_recipe_is_re
     assert not (tmp_path / "output/config.json").exists()
     audit = cli.audit(recipe, root, layers=2)
     assert audit["kind"] == "plain" and audit["views"] == [] and set(audit["stacks"]) == {"native", "experts"}
+    # A pilot-scoped preflight admits that pilot (and a shorter one), never a longer pass.
+    scoped_recipe = cli.Recipe.load(tiny.write_recipe(tmp_path / "scoped.toml", snapshot, tmp_path / "scoped-output"))
+    scoped = tmp_path / "scoped"
+    tiny.prepare(scoped, monkeypatch.setattr)
+    receipt = cli.preflight(scoped_recipe, scoped, device="cpu", layers=2)
+    assert receipt["units"] == ["embed", "layer-00", "layer-01"] and len(receipt["standalone"]) == 2
+    assert cli.run(scoped_recipe, scoped, device="cpu", layers=2, budgets=tiny.BUDGETS)["status"] == "pilot"
+    for longer in (dict(layers=4), dict()):
+        with pytest.raises(ValueError, match="scoped to a shorter pass"):
+            cli.run(scoped_recipe, scoped, device="cpu", budgets=tiny.BUDGETS, **longer)
     mc = cli.Recipe.load(tiny.write_recipe(tmp_path / "mc.toml", snapshot, tmp_path / "mc", core_widths="[8, 6]"))
     with pytest.raises(ValueError, match="plain package"):
         cli.audit(mc, root)

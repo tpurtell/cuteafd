@@ -36,6 +36,9 @@ is the smallest runnable one. Rules that every adapter keeps:
 - Per-unit intermediates go to ``context.scratch(name)`` (layer-local, on
   disk); delete a store when its last reader is done. Nothing of calibration
   size stays in memory across captures except the routed layer's input bank.
+- Optional: an adapter that bounds a pilot's preflight to the pilot's own units
+  (``preflight_units`` reading its ``units``) defines ``standalone_checks(scratch,
+  device)`` for the kinds past that prefix; the preflight records what it returns.
 """
 from __future__ import annotations
 
