@@ -289,6 +289,54 @@ fn with(mut components: Vec<Component>, activation: &Activation) -> Vec<Componen
     components
 }
 
+/// Family-local single-use recipe. Capture precisely the raw physical contract
+/// prepared with the solver's normalized request, before sampled baseline
+/// accounting adds named occupancy. No reprepare or format substitution occurs
+/// at the later owner reconciliation boundary.
+pub(super) struct CapturedSwaRecipe<F> {
+    prepare: F,
+    contract: std::cell::OnceCell<Contract>,
+}
+impl<F> CapturedSwaRecipe<F> {
+    pub(super) fn new(prepare: F) -> Self {
+        Self { prepare, contract: std::cell::OnceCell::new() }
+    }
+    pub(super) fn into_contract(self) -> Result<Contract, Refusal> {
+        self.contract.into_inner().ok_or_else(|| invalid("private FP8 SWA contract was not prepared"))
+    }
+}
+impl<F: Fn(&Request) -> Result<Contract, Refusal>> Recipe for CapturedSwaRecipe<F> {
+    fn prepare(&self, request: &Request) -> Result<Contract, Refusal> {
+        let contract = (self.prepare)(request)?;
+        self.contract.set(contract.clone()).map_err(|_| invalid("private FP8 SWA contract prepared more than once"))?;
+        Ok(contract)
+    }
+}
+
+/// Test the exact raw curves captured for late physical reconciliation, using
+/// real planner fixture inputs and the solved request's owner inventory.
+#[cfg(test)]
+pub(crate) fn assert_captured_swa_curves(contract: &Contract, plan: &ResolvedPlan, family: &str) -> anyhow::Result<()> {
+    let pages = plan.pool_tokens.div_ceil(plan.pool_page_rows);
+    let prefixes = ["cache.", "kv.", "decode.", "unit.", "attention.", "target.", "head."];
+    let mut count = 0;
+    for owner in plan.facts.allocations.iter().filter(|a| a.view.is_none()) {
+        let Some(name) = owner.id.strip_prefix(family).and_then(|s| s.strip_prefix('.')) else { continue; };
+        if !prefixes.iter().any(|prefix| name.starts_with(prefix)) { continue; }
+        let curves = contract.components.iter().filter(|c| matches!(&c.kind,
+            ComponentKind::Allocation { template, .. } if template.id == owner.id))
+            .map(|c| &c.bytes).collect::<Vec<_>>();
+        let curve = curves.first().expect("captured request owner curve");
+        assert!(curves.iter().all(|other| *other == *curve), "{}", owner.id);
+        assert_eq!(curve.at(pages)?, owner.bytes, "{}", owner.id);
+        let piece = curve.0.iter().find(|p| (p.first..=p.last).contains(&pages)).expect("admitted pool curve");
+        assert_eq!(piece.backings, 1, "{}", owner.id);
+        count += 1;
+    }
+    assert!(count > 0, "no fixture-generated request owners");
+    Ok(())
+}
+
 impl InklingInputs {
     pub fn maximum_pages(&self) -> u64 { self.pool.maximum_tokens().div_ceil(self.page_rows()) }
 
@@ -345,7 +393,47 @@ impl InklingInputs {
     pub fn counts(&self) -> Vec<usize> { (0..=self.routed.len()).collect() }
 
     pub fn admit(&self, request: Request) -> Result<AdmittedInkling, Refusal> {
-        let solved = crate::placement::sampled_baseline::solve_prepared(request, self.budgets.clone(), self,
+        self.admit_with_recipe(request, self)
+    }
+
+    /// Diagnostic golden only. The public Recipe continues to refuse FP8 SWA.
+    /// Require the selected raw + attached native role before using the same
+    /// physical recipe/solver with only the candidate-format gate relaxed.
+    pub fn admit_fp8_swa_candidate(&self, request: Request, manifest: &serde_json::Value,
+        programs: &cuteafd_ffi::programs::Programs<'_>) -> Result<(AdmittedInkling, Contract), Refusal> {
+        if self.swa_format != cuteafd_core::GqaRowServingLayout::Fp8 || self.kv_format.bms_layout().is_some() {
+            return Err(invalid("private FP8 SWA candidate requires FP8 rings and non-BMS global pages"));
+        }
+        if self.placement != crate::placement::AttentionPlacement::Heads || !(1..=2).contains(&self.gpus) {
+            return Err(invalid("private FP8 SWA requires whole/head-split Small ranks"));
+        }
+        let parts = self.gpus;
+        crate::families::inkling2::require_fp8_swa_linked_programs(manifest,programs,false,parts,self.decode_rows as usize)
+            .map_err(invalid)?;
+        self.admit_fp8_swa_contract(request)
+    }
+
+    /// Capture the exact raw contract the guarded recipe returned to the
+    /// sampled-baseline solver. Late physical reconciliation must not
+    /// reconstruct it through the ordinary public recipe.
+    fn admit_fp8_swa_contract(&self, request: Request) -> Result<(AdmittedInkling, Contract), Refusal> {
+        let recipe = CapturedSwaRecipe::new(|request: &Request| self.prepare_target_impl(request, None, true));
+        let admitted = self.admit_with_recipe(request, &recipe)?;
+        Ok((admitted, recipe.into_contract()?))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn admit_fp8_swa_fixture(&self, request: Request, manifest: &serde_json::Value)
+        -> Result<(AdmittedInkling, Contract), Refusal> {
+        // A CPU fixture exercises the real private solver/contract capture;
+        // production alone must additionally prove the attached native table.
+        crate::families::inkling2::validate_fp8_swa_target_records(Some(manifest), false, self.gpus, self.decode_rows as usize)
+            .map_err(invalid)?;
+        self.admit_fp8_swa_contract(request)
+    }
+
+    fn admit_with_recipe(&self, request: Request, recipe: &impl Recipe) -> Result<AdmittedInkling, Refusal> {
+        let solved = crate::placement::sampled_baseline::solve_prepared(request, self.budgets.clone(), recipe,
             &self.pool, "Inkling 2")?;
         let placement = self.execution(&solved)?;
         let onboard = placement.onboard_layers;
@@ -596,7 +684,21 @@ impl Recipe for InklingInputs {
 impl InklingInputs {
     pub(crate) fn prepare_target(&self, request: &Request,
         candidate: Option<&crate::families::inkling2::bms_admission::CandidateAdmission>) -> Result<Contract, Refusal> {
-        cuteafd_core::require_p3d_row_serving("inkling2", self.kv_format, Some(self.swa_format)).map_err(invalid)?;
+        self.prepare_target_impl(request, candidate, false)
+    }
+
+    fn prepare_target_impl(&self, request: &Request,
+        candidate: Option<&crate::families::inkling2::bms_admission::CandidateAdmission>,
+        private_fp8_swa: bool) -> Result<Contract, Refusal> {
+        let swa_gate = if private_fp8_swa {
+            if candidate.is_some() || self.swa_format != cuteafd_core::GqaRowServingLayout::Fp8 || self.kv_format.bms_layout().is_some() {
+                return Err(invalid("private FP8 SWA recipe is independent of the BMS candidate"));
+            }
+            cuteafd_core::GqaRowServingLayout::I8
+        } else { self.swa_format };
+        // The validation substitution never affects the physical selected
+        // format used below for all cache, prefix and scratch owners.
+        cuteafd_core::require_p3d_row_serving("inkling2", self.kv_format, Some(swa_gate)).map_err(invalid)?;
         let cfg = &self.cfg;
         let maximum = self.maximum_pages();
         if !(1..=2).contains(&self.gpus) || self.spark_ranks > 8 || maximum == 0 || maximum == u64::MAX

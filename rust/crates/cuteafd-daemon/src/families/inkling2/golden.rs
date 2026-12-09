@@ -19,6 +19,9 @@ pub(crate) struct GoldenArgs {
     /// Local sliding-window target record (`SWA_KV_CACHE`, default `i8`).
     #[arg(long = "swa-kv-cache", default_value = "i8", value_parser = |value: &str| crate::families::inkling2::parse_swa_kv("inkling2", value))]
     pub swa_format: cuteafd_core::GqaRowServingLayout,
+    /// Private candidate only: exact FP8 SWA readers must be present before allocation.
+    #[arg(long, hide = true)]
+    pub(crate) qualify_fp8_swa: bool,
     /// JSON array of token ids; no tokenizer or prompt preprocessing in golden.
     #[arg(long)] pub tokens: PathBuf,
     /// Prefix stops after this zero-based layer; no full-model claim if <47.
@@ -53,8 +56,12 @@ pub(crate) struct GoldenArgs {
     #[command(flatten)] pub prefix: crate::shared::prefix::PrefixArgs,
 }
 
-pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
-    cuteafd_core::require_p3d_row_serving("inkling2", args.kv_format, Some(args.swa_format))?;
+pub(crate) async fn run_golden(mut args: GoldenArgs) -> Result<()> {
+    // Small's cold runner binds m64/TP1; width oracle binds the admitted rank/cap.
+    let (parts, cap) = if args.width_invariance.is_empty() { (1, 64) }
+        else { (1 + usize::from(args.split_device.is_some()), args.decode_rows as usize) };
+    super::qualify_fp8_swa_candidate("inkling2", false, parts, cap,
+        args.kv_format, &mut args.swa_format, &args.manifest, args.qualify_fp8_swa)?;
     tokio::task::spawn_blocking(move || run(args)).await?
 }
 
@@ -187,6 +194,10 @@ fn run(mut args: GoldenArgs) -> Result<()> {
     let library = unsafe { cuteafd_ffi::NativeLibrary::load_for_experts(&args.native_lib, geometry) }?;
     let device = Device { library: &library, id: args.device };
     let programs = device.run(|| Ok(library.programs()?.with_manifest(&args.manifest)?))?;
+    if args.qualify_fp8_swa {
+        let manifest = serde_json::from_slice(&std::fs::read(&args.manifest)?)?;
+        cuteafd_loader::families::inkling2::require_fp8_swa_linked_programs(&manifest, &programs, false, 1, 64)?;
+    }
     let mut kernels = device.run(|| Kernels::bind_rank_formats(&programs, args.kv_format, args.swa_format, 1, 64))?;
     // Load expert code before taking the pre-weight CUDA sample.
     let _expert_code = if metadata.is_some() {

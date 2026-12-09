@@ -87,13 +87,12 @@ impl ServeArgs {
     }
 }
 
-pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
-    use crate::shared::{
-        inventory::{InventoryPhase, RuntimeInventory},
-        qwen::scheduler::{self, Backend},
-    };
-    use cuteafd_api::openai::{chat::inkling2::InklingEncoding, ModelEncoding, ModelProfile, NativeRequest};
+pub(crate) type Ready = tokio::sync::oneshot::Sender<Result<(usize, Option<Arc<cuteafd_api::openai::media::MediaPreparer>>)>>;
 
+pub(crate) fn resolve_worker_args(args: &mut ServeArgs) -> Result<(u32,
+    cuteafd_loader::serving_capacity::prefill_waves::PrefillPlan,
+    cuteafd_api::openai::ModelEncoding, Vec<u32>)> {
+    use cuteafd_api::openai::{ModelEncoding, chat::inkling2::InklingEncoding};
     cuteafd_core::concurrency::validate("inkling2_mini", args.max_sequences as u64)?;
     let decode_rows = cuteafd_loader::plan::decode_rows::resolve(
         &cuteafd_loader::plan::families::inkling2_mini::INKLING2_MINI,
@@ -124,6 +123,144 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
     let encoding = ModelEncoding::Inkling(Arc::new(InklingEncoding::from_snapshot(&args.snapshot)?));
     let eos = encoding.eos_token_ids();
     ensure!(eos == [200_006], "Inkling 2 Mini native EOS differs");
+    Ok((decode_rows, prefill, encoding, eos))
+}
+
+/// The HTTP wrapper and the private ignored test use this exact worker.
+/// A private qualification mode is not a CLI option; only the test build
+/// can construct it. The public worker still runs the public SWA gate.
+pub(crate) fn worker(mut worker_args: ServeArgs, decode_rows: u32,
+    prefill: cuteafd_loader::serving_capacity::prefill_waves::PrefillPlan,
+    eos: Vec<u32>, mut receive: tokio::sync::mpsc::Receiver<cuteafd_api::openai::NativeRequest>,
+    worker_stats: Arc<Mutex<serde_json::Value>>, ready_tx: Ready,
+    mode: crate::families::inkling2::SchedulerMode) -> Result<()> {
+    use crate::shared::{qwen::scheduler::{self, Backend}, inventory::{InventoryPhase, RuntimeInventory}};
+    let qualify_fp8_swa = mode.qualifies_fp8_swa();
+    let mut ready = Some(ready_tx);
+    let result = (|| {
+        if qualify_fp8_swa {
+            crate::families::inkling2::qualify_fp8_swa_candidate("inkling2_mini", true, 1, decode_rows as usize,
+                worker_args.kv_format, &mut worker_args.swa_format, &worker_args.manifest, true)?;
+        }
+        let view = worker_args
+            .attention
+            .selected_view
+            .clone()
+            .map(Ok)
+            .unwrap_or_else(|| worker_args.attention.select(&worker_args.snapshot))?;
+        worker_args.attention.validate_view(&view)?;
+        let checkpoint = Checkpoint::open_view(&view)?;
+        let cfg = Inkling2MiniConfig::from_hf(&checkpoint.config)?;
+        cuteafd_bench::context::set_family("inkling2_mini");
+        cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::INKLING2_MINI)
+            .map_err(|prev| anyhow::anyhow!("Mini process geometry already fixed to {prev:?}"))?;
+        // SAFETY: every GPU/graph owner retires before library drops.
+        let library = Arc::new(unsafe { cuteafd_ffi::NativeLibrary::load(&worker_args.native_lib)? });
+        let programs = library.programs()?.with_manifest(&worker_args.manifest)?;
+        let (execution, inputs, admitted, _, media) = super::startup::whole(
+            &library,
+            &programs,
+            &view,
+            &checkpoint,
+            &cfg,
+            super::startup::Options {
+                device: worker_args.device,
+                manifest: &worker_args.manifest,
+                native_lib: &worker_args.native_lib,
+                prefill: PrefillShape {
+                    rows: prefill.unit_rows,
+                    waves: prefill.waves,
+                },
+                decode_rows,
+                sequences: worker_args.max_sequences as u64,
+                context_tokens: worker_args.max_context.unwrap_or(0) as u64,
+                pool_tokens: worker_args.pool_tokens,
+                kv_format: worker_args.kv_format, swa_format: worker_args.swa_format, qualify_fp8_swa,
+                drafter: (worker_args.dspark && worker_args.draft.is_none()).then_some(worker_args.draft_kv_cache),
+                dflash: worker_args.draft.as_deref().map(|p| (p, worker_args.draft_kv_cache)),
+                prefix: &worker_args.prefix,
+                resident_weights: crate::shared::memory::budget::resident_weight_limit(),
+                expert_usage: false,
+                prewarm_graphs: worker_args.decode_graphs,
+                vision: &worker_args.vision,
+                decode_graphs: worker_args.decode_graphs,
+            },
+            super::startup::WholeUse::Serving,
+        )?;
+        let context = usize::try_from(admitted.solved.served_context())?;
+        let family = super::cache::MiniPrefix::for_execution(&execution);
+        let host = (inputs.host_prefix.quota_bytes > 0)
+            .then(|| {
+                use cuteafd_engine::prefix::PrefixFamily;
+                worker_args
+                    .prefix
+                    .host_config_for(family.layout(), context, inputs.host_prefix.quota_bytes)
+            })
+            .transpose()?;
+        let drafts = execution.draft.as_ref().map_or(scheduler::Drafts::None, |draft| {
+            scheduler::Drafts::Neural {
+                depth: draft.block - 1,
+            }
+        });
+        if qualify_fp8_swa {
+            ensure!(matches!(drafts, scheduler::Drafts::Neural { depth } if depth > 0),
+                "private FP8 SWA lossless scheduler requires an admitted active drafter");
+        }
+        let binding = crate::shared::vision::perception::Binding::new(
+            &worker_args.snapshot,
+            cuteafd_loader::media::ImageFamily::Inkling2,
+            media.preparer.is_some(),
+            cfg.text.unpadded_vocab_size as u32,
+        )?;
+        let backend =
+            super::backend::MiniBackend::new(execution, context, host, &admitted.solved)?.with_vision(binding);
+        let mut media_admission = cuteafd_engine::media::MediaAdmission::new(
+            cuteafd_engine::media::EmbeddingCache::new(media.cache_bytes),
+            media.encoder,
+            worker_args.max_sequences,
+        );
+        library.cuda_set_device(worker_args.device)?;
+        scheduler::schedule(
+            &backend,
+            &worker_args.snapshot,
+            &mut receive,
+            &worker_stats,
+            worker_args.max_sequences,
+            drafts,
+            worker_args.draft_length,
+            eos,
+            worker_args.decode_share,
+            &worker_args.prefix,
+            worker_args.loop_abort.config(),
+            worker_args.token_io.token_select,
+            &mut media_admission,
+            None,
+            || {
+                backend.settle_ready()?;
+                RuntimeInventory::measure(&library, &[worker_args.device], InventoryPhase::PostLoad, |_| Ok(()))?
+                    .record("inkling2_mini-serving-loaded", &[]);
+                if let Some(ready) = ready.take() {
+                    let _ = ready.send(Ok((context, media.preparer.clone())));
+                }
+                Ok(())
+            },
+        )
+    })();
+    crate::shared::serve::forward_initialization(result, ready.is_some(), "Inkling 2 Mini initialization failed", |error| {
+        ready
+            .take()
+            .expect("pending readiness")
+            .send(Err(error))
+            .map_err(|result| match result {
+                Err(error) => error,
+                Ok(_) => unreachable!("sent error"),
+            })
+    })
+}
+
+pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
+    use cuteafd_api::openai::{ModelProfile, NativeRequest};
+    let (decode_rows, prefill, encoding, eos) = resolve_worker_args(&mut args)?;
     let model = args
         .model_id
         .clone()
@@ -131,7 +268,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
         .context("Inkling 2 Mini snapshot without HF identity requires --model-id")?;
     let profile = ModelProfile::new(model, encoding);
     let api = args.api.load()?;
-    let (queue, mut receive) = tokio::sync::mpsc::channel::<NativeRequest>(
+    let (queue, receive) = tokio::sync::mpsc::channel::<NativeRequest>(
         cuteafd_core::concurrency::queue_depth(args.max_sequences as u64) as usize,
     );
     let stats = Arc::new(Mutex::new(serde_json::Value::Null));
@@ -139,120 +276,10 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
     let (ready_tx, ready_rx) =
         tokio::sync::oneshot::channel::<Result<(usize, Option<Arc<cuteafd_api::openai::media::MediaPreparer>>)>>();
     let worker_args = args.clone();
-    let worker = tokio::task::spawn_blocking(move || -> Result<()> {
-        let mut ready = Some(ready_tx);
-        let result = (|| {
-            let view = worker_args
-                .attention
-                .selected_view
-                .clone()
-                .map(Ok)
-                .unwrap_or_else(|| worker_args.attention.select(&worker_args.snapshot))?;
-            worker_args.attention.validate_view(&view)?;
-            let checkpoint = Checkpoint::open_view(&view)?;
-            let cfg = Inkling2MiniConfig::from_hf(&checkpoint.config)?;
-            cuteafd_bench::context::set_family("inkling2_mini");
-            cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::INKLING2_MINI)
-                .map_err(|prev| anyhow::anyhow!("Mini process geometry already fixed to {prev:?}"))?;
-            // SAFETY: every GPU/graph owner retires before library drops.
-            let library = Arc::new(unsafe { cuteafd_ffi::NativeLibrary::load(&worker_args.native_lib)? });
-            let programs = library.programs()?.with_manifest(&worker_args.manifest)?;
-            let (execution, inputs, admitted, _, media) = super::startup::whole(
-                &library,
-                &programs,
-                &view,
-                &checkpoint,
-                &cfg,
-                super::startup::Options {
-                    device: worker_args.device,
-                    manifest: &worker_args.manifest,
-                    native_lib: &worker_args.native_lib,
-                    prefill: PrefillShape {
-                        rows: prefill.unit_rows,
-                        waves: prefill.waves,
-                    },
-                    decode_rows,
-                    sequences: worker_args.max_sequences as u64,
-                    context_tokens: worker_args.max_context.unwrap_or(0) as u64,
-                    pool_tokens: worker_args.pool_tokens,
-                    kv_format: worker_args.kv_format, swa_format: worker_args.swa_format,
-                    drafter: (worker_args.dspark && worker_args.draft.is_none()).then_some(worker_args.draft_kv_cache),
-                    dflash: worker_args.draft.as_deref().map(|p| (p, worker_args.draft_kv_cache)),
-                    prefix: &worker_args.prefix,
-                    resident_weights: crate::shared::memory::budget::resident_weight_limit(),
-                    expert_usage: false,
-                    prewarm_graphs: worker_args.decode_graphs,
-                    vision: &worker_args.vision,
-                    decode_graphs: worker_args.decode_graphs,
-                },
-                super::startup::WholeUse::Serving,
-            )?;
-            let context = usize::try_from(admitted.solved.served_context())?;
-            let family = super::cache::MiniPrefix::for_execution(&execution);
-            let host = (inputs.host_prefix.quota_bytes > 0)
-                .then(|| {
-                    use cuteafd_engine::prefix::PrefixFamily;
-                    worker_args
-                        .prefix
-                        .host_config_for(family.layout(), context, inputs.host_prefix.quota_bytes)
-                })
-                .transpose()?;
-            let drafts = execution.draft.as_ref().map_or(scheduler::Drafts::None, |draft| {
-                scheduler::Drafts::Neural {
-                    depth: draft.block - 1,
-                }
-            });
-            let binding = crate::shared::vision::perception::Binding::new(
-                &worker_args.snapshot,
-                cuteafd_loader::media::ImageFamily::Inkling2,
-                media.preparer.is_some(),
-                cfg.text.unpadded_vocab_size as u32,
-            )?;
-            let backend =
-                super::backend::MiniBackend::new(execution, context, host, &admitted.solved)?.with_vision(binding);
-            let mut media_admission = cuteafd_engine::media::MediaAdmission::new(
-                cuteafd_engine::media::EmbeddingCache::new(media.cache_bytes),
-                media.encoder,
-                worker_args.max_sequences,
-            );
-            library.cuda_set_device(worker_args.device)?;
-            scheduler::schedule(
-                &backend,
-                &worker_args.snapshot,
-                &mut receive,
-                &worker_stats,
-                worker_args.max_sequences,
-                drafts,
-                worker_args.draft_length,
-                eos,
-                worker_args.decode_share,
-                &worker_args.prefix,
-                worker_args.loop_abort.config(),
-                worker_args.token_io.token_select,
-                &mut media_admission,
-                None,
-                || {
-                    backend.settle_ready()?;
-                    RuntimeInventory::measure(&library, &[worker_args.device], InventoryPhase::PostLoad, |_| Ok(()))?
-                        .record("inkling2_mini-serving-loaded", &[]);
-                    if let Some(ready) = ready.take() {
-                        let _ = ready.send(Ok((context, media.preparer.clone())));
-                    }
-                    Ok(())
-                },
-            )
-        })();
-        crate::shared::serve::forward_initialization(result, ready.is_some(), "Inkling 2 Mini initialization failed", |error| {
-            ready
-                .take()
-                .expect("pending readiness")
-                .send(Err(error))
-                .map_err(|result| match result {
-                    Err(error) => error,
-                    Ok(_) => unreachable!("sent error"),
-                })
-        })
-    });
+    let worker = tokio::task::spawn_blocking(move || worker(
+        worker_args, decode_rows, prefill, eos, receive, worker_stats, ready_tx,
+        crate::families::inkling2::SchedulerMode::Public,
+    ));
     let (context, preparer) = ready_rx
         .await
         .context("Inkling 2 Mini worker exited before readiness")??;
@@ -301,6 +328,11 @@ mod tests {
         let backend = include_str!("backend.rs");
         let serve = include_str!("serve.rs").split_once("#[cfg(test)]").unwrap().0;
         let golden = include_str!("golden.rs");
+        let direct = include_str!("golden_private_qualification.rs");
+        let restore = direct.split_once("fn restore(").unwrap().1;
+        assert!(restore.find("admit_host_memory(").unwrap() < restore.find("HostCopyEngine::registered_retained(").unwrap());
+        assert!(restore.find("admit_host_memory(").unwrap() < restore.find("PrefixCache::new(").unwrap());
+        assert!(restore.contains("hc.bytes / hc.chunk_bytes * hc.chunk_bytes, &[], 0, args.prefix.host_cache_headroom_bytes"));
         let whole = startup.split_once("pub(crate) fn whole").unwrap().1;
         assert!(whole.find("publish_allocating_plan(&prepared").unwrap() <
             whole.find("Ready::load(").unwrap());

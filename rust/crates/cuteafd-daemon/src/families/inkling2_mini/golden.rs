@@ -14,6 +14,9 @@ use std::{path::PathBuf, sync::Arc};
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct GoldenArgs {
+    #[cfg(test)]
+    #[arg(skip)]
+    pub(crate) private_swa_checks: bool,
     #[command(flatten)]
     pub attention: crate::cli::CoreViewArgs,
     #[arg(long)]
@@ -28,6 +31,9 @@ pub(crate) struct GoldenArgs {
     /// Local sliding-window target record (`SWA_KV_CACHE`, default `i8`).
     #[arg(long = "swa-kv-cache", default_value = "i8", value_parser = |value: &str| crate::families::inkling2::parse_swa_kv("inkling2_mini", value))]
     pub swa_format: cuteafd_core::GqaRowServingLayout,
+    /// Private candidate only: exact FP8 SWA readers must be present before allocation.
+    #[arg(long, hide = true)]
+    pub(crate) qualify_fp8_swa: bool,
     /// JSON array of token ids.
     #[arg(long)]
     pub tokens: PathBuf,
@@ -79,14 +85,15 @@ pub(crate) struct GoldenArgs {
     pub prefix: PrefixArgs,
 }
 
-pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
+pub(crate) async fn run_golden(mut args: GoldenArgs) -> Result<()> {
     if let Some(layout) = args.kv_format.bms_layout() {
         return Err(cuteafd_core::BmsEngineNotWired {
             family: "inkling2_mini", key: "GQA_KV_CACHE", choice: layout.label(),
             gap: "standalone direct golden does not use the scheduler-owned BMS transaction",
         }.into());
     }
-    cuteafd_core::require_p3d_row_serving("inkling2_mini", args.kv_format, Some(args.swa_format))?;
+    super::super::inkling2::qualify_fp8_swa_candidate("inkling2_mini", true, 1, args.decode_rows as usize,
+        args.kv_format, &mut args.swa_format, &args.manifest, args.qualify_fp8_swa)?;
     tokio::task::spawn_blocking(move || run(args)).await?
 }
 
@@ -185,7 +192,7 @@ fn run(mut args: GoldenArgs) -> Result<()> {
         encoder_plan_hash: None,
         encoder_revision: None,
     };
-    let (mut execution, _inputs, admitted, _encoding, _media) = super::startup::whole(
+    let (mut execution, inputs, admitted, _encoding, _media) = super::startup::whole(
         &library,
         &programs,
         &view,
@@ -204,6 +211,7 @@ fn run(mut args: GoldenArgs) -> Result<()> {
             context_tokens: tokens.len().max(4096) as u64,
             pool_tokens: args.pool_tokens,
             kv_format: args.kv_format, swa_format: args.swa_format,
+            qualify_fp8_swa: args.qualify_fp8_swa,
             drafter: (args.dspark && args.draft.is_none()).then_some(args.draft_kv_cache),
             dflash: args.draft.as_deref().map(|p| (p, args.draft_kv_cache)),
             prefix: &args.prefix,
@@ -220,6 +228,12 @@ fn run(mut args: GoldenArgs) -> Result<()> {
     let draft = execution.draft.iter().flat_map(|binding| binding.golden_owners()).collect();
     let kv_records = crate::shared::golden_kv::records(target, swa, draft);
     crate::shared::golden_kv::emit(&kv_records, cfg.text.unpadded_vocab_size)?;
+    #[cfg(not(test))]
+    let _ = &inputs;
+    #[cfg(test)]
+    if args.private_swa_checks {
+        return private_qualification::check(&args, &tokens, &library, &mut execution, inputs.host_prefix.quota_bytes, admitted.solved.served_context() as usize);
+    }
     if let Some(oracle) = &args.draft_oracle {
         let binding = execution.draft.as_ref().ok_or_else(|| anyhow::anyhow!("Mini draft oracle missing body"))?;
         let embed = execution.target.operand("model.llm.embed.weight")?.buffer;
@@ -756,3 +770,7 @@ mod kv_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "golden_private_qualification.rs"]
+mod private_qualification;

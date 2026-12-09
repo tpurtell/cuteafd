@@ -28,6 +28,7 @@ pub(crate) struct Options<'a> {
     pub pool_tokens: Option<u64>,
     pub kv_format: GqaRowServingLayout,
     pub swa_format: GqaRowServingLayout,
+    pub(crate) qualify_fp8_swa: bool,
     pub drafter: Option<cuteafd_core::GqaPlaneKvLayout>,
     pub dflash: Option<(&'a Path, cuteafd_core::GqaPlaneKvLayout)>,
     pub prefix: &'a PrefixArgs,
@@ -45,12 +46,13 @@ pub(crate) struct Prepared<'a> {
     pub eos: Vec<u32>,
     pub inputs: MiniInputs,
     pub admitted: AdmittedMini,
+    private_swa_contract: Option<cuteafd_loader::placement::planner::Contract>,
     pub runtime: RuntimeInventory,
     pub module_pins: Vec<cuteafd_ffi::fp8_moe::Fp8MoeModule>,
 }
 
 fn validate(options: &Options<'_>, cfg: &Inkling2MiniConfig) -> Result<()> {
-    cuteafd_core::require_p3d_row_serving("inkling2_mini", options.kv_format, Some(options.swa_format))?;
+    crate::families::inkling2::validate_startup_swa("inkling2_mini", options.kv_format, options.swa_format, options.qualify_fp8_swa)?;
     ensure!(options.device >= 0, "Inkling 2 Mini requires a valid GPU device");
     cuteafd_core::concurrency::validate("inkling2_mini", options.sequences)?;
     let ring = cuteafd_loader::families::inkling2::execution::SequenceLayout::new(&cfg.text, true, 1)?.ring_rows;
@@ -94,6 +96,7 @@ pub(crate) fn prepare<'a>(
         }, options.decode_rows, options.prefill)?;
     validate(&options,cfg)?;
     if bms_layout.is_some() {
+        ensure!(!options.qualify_fp8_swa, "FP8 SWA qualification is independent of BMS");
         ensure!(std::ptr::eq(library,programs.library()),"Mini BMS library/program role mismatch");
         ensure!(!options.prewarm_graphs,"Mini BMS excludes graph prewarm");
     }
@@ -106,6 +109,10 @@ pub(crate) fn prepare<'a>(
         None => cuteafd_loader::read_expert_catalog(&checkpoint.snapshot)?,
     };
     let manifest = Arc::new(serde_json::from_slice(&std::fs::read(options.manifest)?)?);
+    if options.qualify_fp8_swa {
+        ensure!(std::ptr::eq(library,programs.library()), "Mini FP8 SWA library/program role mismatch");
+        cuteafd_loader::families::inkling2::require_fp8_swa_linked_programs(&manifest, programs, true, 1, options.decode_rows as usize)?;
+    }
     let bms_prototype=bms_layout.map(|layout|CandidateAdmission::mini(cfg,layout,options.swa_format,
         bms_plan::shape(options.sequences,if options.context_tokens==0 {cfg.text.max_position as u64} else {options.context_tokens},
             options.decode_rows,options.prefill,0,1)?)).transpose()?;
@@ -171,7 +178,7 @@ pub(crate) fn prepare<'a>(
         }),
         dflash: options.dflash.map(|(snapshot, kv_cache)| (snapshot, Selection { kv_cache, sms: library.sm_count().unwrap_or(1) as usize })),
         manifest_path: Some(options.manifest),
-        manifest: Some(manifest),
+        manifest: Some(manifest.clone()),
         coordinator: Coordinator::Measured {
             sample: (sample.total_bytes, policy.gpu_cap_bytes(sample.total_bytes), sample.free_bytes),
             loaded_code: 0,
@@ -192,10 +199,14 @@ pub(crate) fn prepare<'a>(
         resident_weight_limit: options.resident_weights,
     };
     let inputs = gather_with_weights(&request, selected_weights)?;
-    let admitted = inputs.admit(shared::request(
+    let placement_request = shared::request(
         inputs.context,options.pool_tokens,inputs.routed.len(),options.prefill,
         cuteafd_loader::placement::planner::Operation::Serving,inputs.resident_weight_limit,
-    ))?;
+    );
+    let (admitted, private_swa_contract) = if options.qualify_fp8_swa {
+        let (admitted, contract) = inputs.admit_fp8_swa_candidate(placement_request, &manifest, programs)?;
+        (admitted, Some(contract))
+    } else { (inputs.admit(placement_request)?, None) };
     if admitted.bms_candidate().is_some() {
         let location=cuteafd_loader::placement::planner::Location::coordinator(0);
         let occupied=sample.total_bytes.checked_sub(sample.free_bytes).context("invalid Mini preweight sample")?;
@@ -212,7 +223,7 @@ pub(crate) fn prepare<'a>(
     cuteafd_bench::context::ResolvedSettings::placement(&admitted.placement).publish();
     cuteafd_bench::context::set_resolved("max-context-tokens", &admitted.solved.served_context().to_string());
     cuteafd_bench::context::set_resolved("decode-rows", &options.decode_rows.to_string());
-    Ok(Prepared {kernels,encoding,eos,inputs,admitted,runtime,module_pins})
+    Ok(Prepared {kernels,encoding,eos,inputs,admitted,private_swa_contract,runtime,module_pins})
 }
 
 /// Report identity failures diagnostically, not as new startup refusals.
@@ -333,6 +344,7 @@ pub(crate) fn whole<'a>(
         encoding,
         inputs,
         admitted,
+        private_swa_contract,
         module_pins,
         ..
     } = prepared;
@@ -445,7 +457,9 @@ pub(crate) fn whole<'a>(
     let mut census = crate::shared::memory::receipts::Census::default();
     execution.requests.allocation_receipts(&mut inventory, &mut census, devices)?;
     execution.head.inventory(&mut inventory, "inkling2_mini.head")?;
-    super::admission::reconcile_requests(&admitted.solved, &inputs, &inventory.receipts)?;
+    ensure!(private_swa_contract.is_some() == options.qualify_fp8_swa,
+        "private FP8 SWA reconciliation contract does not match startup mode");
+    super::admission::reconcile_requests(&admitted.solved, &inputs, private_swa_contract.as_ref(), &inventory.receipts)?;
     if let Some(candidate) = admitted.bms_candidate() {
         let subset = inventory.receipts.iter().filter(|receipt| {
             let id = receipt.allocation.id.strip_prefix("retained.").unwrap_or(&receipt.allocation.id);

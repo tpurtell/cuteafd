@@ -8,18 +8,21 @@ use anyhow::{ensure, Context, Result};
 /// Shipping SWA rings retain BF16; global GQA is selected independently.
 pub const RING_LAYOUT: GqaRowServingLayout = GqaRowServingLayout::Bf16;
 
-/// The frozen Inkling local attention exports only BF16 and i8. Selecting a
+/// Public selection keeps FP8 SWA closed until native qualification. Selecting a
 /// global integer format never implicitly changes the local ring.
 pub fn swa_layout(precision: cuteafd_core::KvPrecision) -> Result<GqaRowServingLayout> {
     use cuteafd_core::{GqaKvFormat, PhysicalKvLayout};
     let format = GqaRowServingLayout::resolve(GqaKvFormat::uniform(precision))?;
+    ensure!(format != GqaRowServingLayout::Fp8, "Inkling FP8 SWA is private pending qualification (#524)");
     validate_swa_format(format)?;
     Ok(format)
 }
 
+/// Physical row contract, including the private FP8 candidate. Public gates
+/// in core and swa_layout are intentionally stricter until qualification.
 pub fn validate_swa_format(format: GqaRowServingLayout) -> Result<()> {
-    ensure!(matches!(format, GqaRowServingLayout::Bf16 | GqaRowServingLayout::I8),
-        "Inkling native SWA ring supports only bf16 or i8");
+    ensure!(matches!(format, GqaRowServingLayout::Bf16 | GqaRowServingLayout::I8 | GqaRowServingLayout::Fp8),
+        "Inkling native SWA ring supports only bf16, i8 or fp8");
     Ok(())
 }
 
@@ -415,8 +418,20 @@ mod tests {
             let unit = UnitLayout::serving_formats(&cfg, 64, 1024, Fp8, I8, 3, parts)?;
             assert_eq!(unit.buffers["kv_step"], 64 * integer.ring_record_bytes());
             assert!(!unit.buffers.contains_key("ring"));
+            let candidate = CacheLayout::with_formats(&cfg, 3, 17, Fp8, Fp8, parts)?;
+            assert_eq!(candidate.page_bytes, integer.page_bytes);
+            assert_eq!(candidate.conv, integer.conv);
+            assert_eq!(candidate.ring_record_bytes(), 2112 / parts);
+            assert_eq!(candidate.ring_stride_records(), integer.ring_stride_records());
+            assert_eq!(integer.sequence_bytes - candidate.sequence_bytes,
+                integer.ring_sequence_bytes - candidate.ring_sequence_bytes);
+            assert_eq!(candidate.prefix_identity(parts, None).kv, integer.prefix_identity(parts,None).kv);
+            assert_ne!(candidate.prefix_identity(parts,None), integer.prefix_identity(parts,None));
+            assert_eq!(candidate.prefix_identity(parts,None).swa.unwrap().record_bytes(),Some(2112));
+            let unit = UnitLayout::serving_formats(&cfg,64,1024,Fp8,Fp8,3,parts)?;
+            assert_eq!(unit.buffers["kv_step"],64*(2112/parts));
         }
-        for unsupported in [Fp8, I8I4, I4] {
+        for unsupported in [I8I4, I4] {
             assert!(CacheLayout::with_formats(&cfg, 3, 17, Fp8, unsupported, 1).is_err());
         }
         Ok(())

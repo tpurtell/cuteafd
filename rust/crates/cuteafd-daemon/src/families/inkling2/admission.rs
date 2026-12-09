@@ -151,10 +151,14 @@ pub(crate) fn reconcile_native(plan: &ResolvedPlan, devices: CoordinatorDevices<
 /// Compare retained mutable serving requests against the solved recipe's raw
 /// physical payloads. Rounded KV curves already charge their allocation tail;
 /// that tail must not be mistaken for bytes requested from cudaMalloc.
-pub(crate) fn reconcile_requests(plan: &ResolvedPlan, inputs: &cuteafd_loader::placement::families::inkling2::InklingInputs,
-    receipts: &[Receipt]) -> Result<()> {
+pub(crate) fn reconcile_requests(plan: &ResolvedPlan, inputs: &impl Recipe,
+    private_swa_contract: Option<&Contract>, receipts: &[Receipt]) -> Result<()> {
     use std::collections::BTreeMap;
-    let contract = inputs.prepare(&plan.request)?;
+    let public_contract;
+    let contract = match private_swa_contract {
+        Some(contract) => contract,
+        None => { public_contract = inputs.prepare(&plan.request)?; &public_contract }
+    };
     let selected = |id: &str| id.starts_with("inkling2.cache.") || id.starts_with("inkling2.kv.")
         || id.starts_with("inkling2.decode.") || id.starts_with("inkling2.unit.") || id.starts_with("inkling2.attention.")
         || id.starts_with("inkling2.target.") || id.starts_with("inkling2.head.");
@@ -191,7 +195,7 @@ pub(crate) fn reconcile_requests(plan: &ResolvedPlan, inputs: &cuteafd_loader::p
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     fn fixture() -> ResolvedPlan {
         let owner = Allocation::buffer("unit.partial", Location::coordinator(0), 4096,
@@ -211,6 +215,58 @@ mod tests {
             encoder: None, prefill: shape, lanes: 1, spark_reply_formats: None }, pool_tokens: 64, pool_page_rows: 64,
             phases: evaluate(&facts, &budgets).unwrap(), facts, budgets }
     }
+    // Use the actual compiled FP8 reader's record extent to exercise the
+    // physical reconciliation boundary. Full generated-checkpoint owner
+    // curves and public refusal are independently exercised in loader tests.
+    pub(crate) struct PublicSwaRecipe(pub &'static str);
+    impl Recipe for PublicSwaRecipe {
+        fn prepare(&self, _: &Request) -> std::result::Result<Contract, Refusal> {
+            use cuteafd_core::GqaRowServingLayout as L;
+            cuteafd_core::require_p3d_row_serving(self.0,L::I8,Some(L::Fp8))
+                .map_err(|e| Refusal::InvalidFact(e.to_string()))?;
+            unreachable!("public FP8 SWA must refuse")
+        }
+    }
+
+    pub(crate) fn assert_private_swa_reconcile(family: &str,
+        run: impl Fn(&ResolvedPlan, Option<&Contract>, &[Receipt]) -> Result<()>) -> Result<()> {
+        let manifest: serde_json::Value=serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/tests/fixtures/inkling2_fp8_swa_records.json"))?;
+        let name=format!("{family}_local_attention_decode_fp8_v2_m64");
+        let record=manifest["programs"].as_array().unwrap().iter().find(|p|p["name"]==name).unwrap();
+        let geometry=&record["geometry"];
+        let bytes=geometry["record_bytes"].as_u64().unwrap()*geometry["ring_rows"].as_u64().unwrap();
+        let owner=Allocation::buffer(format!("{family}.cache.0.active"),Location::coordinator(0),
+            bytes,Lifetime::TARGET,Category::Kv,"actual FP8 ring extent fixture");
+        let mut plan=fixture();
+        plan.facts.allocations=vec![owner.clone()];
+        let contract=cold_contract(plan.facts.clone(),64);
+        let receipt=Receipt {allocation:owner,address:0x1000};
+        assert!(run(&plan,None,&[receipt.clone()]).unwrap_err().to_string().contains("Inkling SWA"));
+        run(&plan,Some(&contract),&[receipt.clone()])?;
+        assert!(run(&plan,Some(&contract),&[]).is_err());
+        assert!(run(&plan,Some(&contract),&[receipt.clone(),receipt.clone()]).is_err());
+        for bad in [
+            Receipt {allocation:Allocation {bytes:bytes-1,..receipt.allocation.clone()},..receipt.clone()},
+            Receipt {allocation:Allocation {location:Location::coordinator(1),..receipt.allocation.clone()},..receipt.clone()},
+            Receipt {allocation:Allocation {id:format!("{family}.cache.0.unadmitted"),..receipt.allocation.clone()},..receipt.clone()},
+            Receipt {address:0,..receipt.clone()},
+        ] {
+            assert!(run(&plan,Some(&contract),&[bad]).is_err());
+        }
+        let mut wrong=contract.clone();
+        wrong.components.iter_mut().find(|c|matches!(&c.kind,ComponentKind::Allocation {template,..}
+            if template.id==receipt.allocation.id)).unwrap().bytes=ByteCurve::fixed(bytes-1,1);
+        assert!(run(&plan,Some(&wrong),&[receipt]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn fp8_swa_private_reconciliation_uses_captured_small_contract() -> Result<()> {
+        assert_private_swa_reconcile("inkling2",|plan,contract,receipts|
+            reconcile_requests(plan,&PublicSwaRecipe("inkling2"),contract,receipts))
+    }
+
     #[test]
     fn retained_reconciliation_omits_load_only_trellis_granularity() {
         let mut plan = fixture();
