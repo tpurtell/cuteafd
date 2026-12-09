@@ -2500,7 +2500,11 @@ def test_mcq_image_accepts_only_matching_immutable_local_image(monkeypatch):
     toolchain, base, image = ('1' * 16, 'nvcr.io/nvidia/pytorch:26.05-py3@sha256:' + '2' * 64,
                               'sha256:' + '3' * 64)
     monkeypatch.setattr(gate.platform, 'machine', lambda: 'x86_64')
-    monkeypatch.setattr(gate, 'checked', lambda argv, **_kw: base if argv[-1] == 'amd64' else toolchain)
+    def probe(argv, **kw):
+        assert kw['timeout'] == 30
+        return base if argv[-1] == 'amd64' else toolchain
+
+    monkeypatch.setattr(gate, 'checked', probe)
     calls = []
 
     def inspect(cmd, **kw):
@@ -2638,3 +2642,148 @@ def test_mcq_failure_ids_recollect_in_same_image_for_base_compare(tmp_path, monk
     assert record['verdict'] == 'pass' and record['new_failing'] == {'mcq': []}
     shown = gate.publishable(record)
     assert shown['suites'][0]['failing'] == [test_id]
+
+
+def mcq_revision(source, *, tests=True, toolchain=True):
+    """Real tracked tree, including deliberately old revisions without one input."""
+    source.mkdir()
+    subprocess.run(['git', 'init', '-q', str(source)], check=True)
+    if tests:
+        module = source / 'quantization/tests/test_mcq_one.py'
+        module.parent.mkdir(parents=True)
+        module.write_text('def test_witness(): pass\n')
+    if toolchain:
+        script = source / 'scripts/build/dev-toolchain.py'
+        script.parent.mkdir(parents=True)
+        script.write_text('# toolchain stub; never execute this fixture\n')
+    subprocess.run(['git', '-C', str(source), 'add', '.'], check=True)
+    subprocess.run(['git', '-C', str(source), '-c', 'user.name=gate', '-c',
+                    'user.email=gate@example.invalid', 'commit', '-qm', 'base', '--allow-empty'], check=True)
+    return subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
+
+
+@pytest.mark.parametrize('tests, toolchain, absent', [
+    (False, True, 'no tracked MCQ test modules'),
+    (True, False, 'no tracked dev-toolchain.py'),
+    (False, False, 'no tracked MCQ test modules'),
+])
+def test_mcq_legacy_base_absence_requires_pinned_tree_evidence(tmp_path, monkeypatch, tests, toolchain, absent):
+    source = tmp_path / 'old'
+    head = mcq_revision(source, tests=tests, toolchain=toolchain)
+
+    def forbidden(*a):
+        pytest.fail('legacy baselines must not execute a runner')
+
+    monkeypatch.setattr(gate, 'mcq_image', forbidden)
+    result = gate.mcq(source, tmp_path, ARGS, {}, legacy_base_head=head)
+    assert result['status'] == 'not_present' and absent in result['note']
+    assert result['passed'] == result['failed'] == 0 and result['failing'] == []
+    # A base can retain untracked files from a different checkout; their
+    # existence is not evidence that its pinned commit supports this suite.
+    module = source / 'quantization/tests/test_mcq_other.py'
+    module.parent.mkdir(parents=True, exist_ok=True)
+    module.write_text('def test_new(): pass\n')
+    assert gate.mcq(source, tmp_path, ARGS, {}, legacy_base_head=head)['status'] == 'not_present'
+
+
+def test_mcq_new_head_missing_inputs_and_base_checkout_failures_fail_closed(tmp_path, monkeypatch):
+    source = tmp_path / 'present'
+    pin = mcq_revision(source)
+    module = source / 'quantization/tests/test_mcq_one.py'
+    module.unlink()
+    # The HEAD tree still declares MCQ: a broken base checkout isn't legacy.
+    lost = gate.mcq(source, tmp_path, ARGS, {}, legacy_base_head=pin)
+    assert lost['status'] == 'failed' and 'could not verify MCQ inputs' in lost['error']
+    head = gate.mcq(source, tmp_path, ARGS, {})
+    assert head['status'] == 'failed' and head['error'] == 'no MCQ test files found'
+    # Verify a git error also cannot stand in for a missing pinned tree.
+    bad_tree = gate.mcq(source, tmp_path, ARGS, {}, legacy_base_head='f' * 40)
+    assert bad_tree['status'] == 'failed' and 'could not verify MCQ inputs' in bad_tree['error']
+    module.write_text('def test_witness(): pass\n')
+
+    def no_image(*a):
+        raise ValueError('image unavailable')
+
+    monkeypatch.setattr(gate, 'mcq_image', no_image)
+    base = gate.mcq(source, tmp_path, ARGS, {}, legacy_base_head=pin)
+    assert base['status'] == 'failed' and 'no usable checkout-matched' in base['error']
+    assert gate.mcq(source, tmp_path, ARGS, {})['status'] == 'failed'
+
+
+@pytest.mark.parametrize('failed, missing, base_status, moved, want_ids, verdict', [
+    (False, False, 'not_present', False, [], 'pass'),
+    (True, False, 'not_present', False, ['new'], 'failed'),
+    (False, True, 'not_present', False, None, 'failed'),
+    (False, False, 'failed', False, None, 'failed'),
+    (False, False, 'not_present', True, None, 'failed'),
+    (True, False, 'pass', False, ['new'], 'failed'),
+])
+def test_mcq_legacy_base_compare_counts_all_new_failures_and_never_masks_runner_failures(
+        failed, missing, base_status, moved, want_ids, verdict):
+    head = dict(suite='mcq', status='failed' if failed or missing else 'pass',
+                passed=0 if missing else 1, failed=int(failed), failing=['new'] if failed else [],
+                ids_certain=True, exit=1 if failed or missing else 0)
+    base = dict(suite='mcq', status=base_status, passed=1 if base_status == 'pass' else 0,
+                failed=0, failing=[], ids_certain=True, note='legacy base: tests not present')
+    record = dict(task='mcq', head='a' * 40, dirty=False, suites=[head],
+                  base=dict(head='b' * 40, moved=moved, suites=[base]))
+    gate.compare_suites(record, SimpleNamespace(mcq=True))
+    assert record['new_failing']['mcq'] == want_ids and record['verdict'] == verdict
+    if base_status == 'not_present':
+        assert 'base mcq: not_present (legacy base: tests not present)' in gate.render(record)
+
+
+def test_mcq_toolchain_probe_timeout_fails_base_not_empty(tmp_path, monkeypatch):
+    source = tmp_path / 'source'
+    pin = mcq_revision(source)
+    real_run = subprocess.run
+    commands = []
+
+    def timed(cmd, **kw):
+        if cmd[0] == sys.executable:
+            commands.append(cmd)
+            assert kw['timeout'] == 30
+            raise subprocess.TimeoutExpired(cmd, 30)
+        return real_run(cmd, **kw)
+
+    monkeypatch.setattr(gate.subprocess, 'run', timed)
+    result = gate.mcq(source, tmp_path, ARGS, {}, legacy_base_head=pin)
+    assert result['status'] == 'failed' and 'no usable checkout-matched' in result['error']
+    assert len(commands) == 1
+
+
+def test_mcq_legacy_absence_is_only_permitted_on_owned_base_side(tmp_path):
+    source = tmp_path / 'source'
+    pin = mcq_revision(source, tests=False, toolchain=False)
+    scratch = tmp_path / 'tmp'
+    scratch.mkdir()
+    side = dict(source=source, root=tmp_path, head=pin, run_tmp=scratch,
+                args=SimpleNamespace(**vars(ARGS), cargo=False, scripts=False, mcq=True, benches=False, jobs=1),
+                held=set(), script_env={}, scrubbed_env=[], placement={'stub': True})
+    base = gate._run_side_phase_b({**side, 'owned': True}, lease=None)
+    head = gate._run_side_phase_b({**side, 'owned': False}, lease=None)
+    assert base['status'] == 'pass' and base['suites'][0]['status'] == 'not_present'
+    assert head['status'] == 'failed' and head['suites'][0]['status'] == 'failed'
+
+
+def test_mcq_genuine_base_collection_error_is_not_an_empty_baseline(tmp_path, monkeypatch):
+    source = tmp_path / 'source'
+    pin = mcq_revision(source)
+    monkeypatch.setattr(gate, 'mcq_image', lambda *a: ('sha256:' + 'a' * 64, 'b' * 16))
+    monkeypatch.setattr(gate, 'pytest_ids', lambda *a, **kw: ([], {}, False))
+
+    def run(cmd, log, *a, **kw):
+        log.write_text('1 error in 1.00s\n')
+        return 2, 1.
+
+    real_run = subprocess.run
+    monkeypatch.setattr(gate, 'run_logged', run)
+    monkeypatch.setattr(gate.subprocess, 'run', lambda cmd, **kw:
+                        SimpleNamespace(returncode=1, stderr='No such container')
+                        if cmd[0] == 'docker' else real_run(cmd, **kw))
+    base = gate.mcq(source, tmp_path, ARGS, {}, legacy_base_head=pin)
+    assert base['status'] == 'failed' and base['exit'] == 2 and base['failed'] == 1
+    head = dict(suite='mcq', status='pass', passed=1, failed=0, failing=[], ids_certain=True)
+    record = dict(suites=[head], base=dict(suites=[base]))
+    gate.compare_suites(record, SimpleNamespace(mcq=True))
+    assert record['verdict'] == 'failed' and record['new_failing'] == {'mcq': None}

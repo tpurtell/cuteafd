@@ -47,7 +47,11 @@ focused --scripts TARGET does not. --mcq runs ALL quantization/tests/test_mcq_*.
 installed dev image (CPU-only, offline, read-only source, isolated HOME/tmp).
 No other quantization/tests modules are covered: they need the separate pinned
 quantization coordinator environment. This is an explicit suite, not a filter
-on --scripts TARGET. The gate never pulls or installs the image.
+on --scripts TARGET. The gate never pulls or installs the image. In --base
+mode only, a legacy base whose pinned commit has no MCQ tests or no dev
+toolchain identity script is reported as not_present (empty baseline); the
+head must still run MCQ, and any real base runner or collection failure is
+not an empty baseline.
 --benches runs
 the release host-cost bounds (BENCHES: the draft policy's round median at C16
 under CUTEAFD_POLICY_BENCH_MAX_US) as their own suite,
@@ -2521,8 +2525,8 @@ def mcq_image(source, docker, env):
     if arch is None:
         raise ValueError('unsupported MCQ host architecture')
     script = source / 'scripts/build/dev-toolchain.py'
-    toolchain = checked([sys.executable, '-I', str(script)], env=env).strip()
-    base = checked([sys.executable, '-I', str(script), arch], env=env).strip()
+    toolchain = checked([sys.executable, '-I', str(script)], env=env, timeout=30).strip()
+    base = checked([sys.executable, '-I', str(script), arch], env=env, timeout=30).strip()
     if not re.fullmatch(r'[0-9a-f]{16}', toolchain) or not re.fullmatch(
             r'nvcr.io/nvidia/pytorch:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}', base):
         raise ValueError('invalid MCQ toolchain identity')
@@ -2543,17 +2547,39 @@ def mcq_image(source, docker, env):
     raise ValueError('no matching installed MCQ dev image')
 
 
-def mcq(source, root, args, env):
+def mcq_legacy_base_absence(source, head, env):
+    """Positive absence in the pinned base tree, not a failed runner or missing checkout file."""
+    toolchain = 'scripts/build/dev-toolchain.py'
+    files = set(checked(['git', '-C', str(source), 'ls-tree', '-r', '--name-only', '-z',
+                         head, '--', 'quantization/tests', toolchain], env=env, timeout=30).split('\0'))
+    tests = [name for name in files if re.fullmatch(r'quantization/tests/test_mcq_[^/]*\.py', name)]
+    if not tests:
+        return 'legacy base: no tracked MCQ test modules at its pinned commit'
+    if toolchain not in files:
+        return 'legacy base: no tracked dev-toolchain.py at its pinned commit'
+    if not all((source / name).is_file() for name in [*tests, toolchain]):
+        raise ValueError('pinned MCQ inputs missing from base checkout')
+    return None
+
+
+def mcq(source, root, args, env, *, legacy_base_head=None):
     """Separate CPU MCQ process: pinned fork source, no credentials, devices or downloads."""
     result = dict(suite='mcq', status='failed', passed=0, failed=0, skipped=0,
                   failing=[], note=MCQ_SCOPE)
+    host_env = {**child_env(), **privacy.NO_LOGINS}
+    if legacy_base_head is not None:
+        try:
+            absent = mcq_legacy_base_absence(source, legacy_base_head, host_env)
+        except (OSError, ValueError, subprocess.SubprocessError, SystemExit):
+            return {**result, 'error': 'could not verify MCQ inputs in pinned base tree'}
+        if absent:
+            return {**result, 'status': 'not_present', 'ids_certain': True, 'note': absent}
     tests = sorted(str(path.relative_to(source))
                    for path in (source / 'quantization/tests').glob('test_mcq_*.py') if path.is_file())
     if not tests:
         return {**result, 'error': 'no MCQ test files found'}
     # Do not forward caller Docker context/host, even if the host uses another default runtime.
     docker = ['docker', '--host', 'unix:///var/run/docker.sock']
-    host_env = {**child_env(), **privacy.NO_LOGINS}
     try:
         image, toolchain = mcq_image(source, docker, host_env)
     except (OSError, ValueError, subprocess.SubprocessError, SystemExit):
@@ -2644,14 +2670,16 @@ def _skipped_suite_entries(args, already_suites, note, *, cargo_prepared=None, b
     return skipped
 
 
-def _finalize_side(source, root, head, run_tmp, suites, scrubbed_env, held, placement, lease, *, phase_a_failed=False):
+def _finalize_side(source, root, head, run_tmp, suites, scrubbed_env, held, placement, lease, *, phase_a_failed=False, owned=False):
     for suite in suites:
         suite['scrubbed_env'] = listed({*suite.get('scrubbed_env', []), *scrubbed_env, *held})
     suites.sort(key=lambda suite: SUITE_ORDER.index(suite['suite']))
     scratch = scratch_usage(run_tmp)
     moved = checked(['git', '-C', str(source), 'rev-parse', 'HEAD']).strip() != head
     dirty = bool(checked(['git', '-C', str(source), 'status', '--porcelain', '--untracked-files=no']).strip())
-    passed = suites and all(s['status'] == 'pass' for s in suites) and not moved
+    passed = suites and all(s['status'] == 'pass' or
+                            (owned and s['suite'] == 'mcq' and s['status'] == 'not_present')
+                            for s in suites) and not moved
     return dict(source=str(source), head=head, dirty=dirty, moved=moved, suites=suites, scratch=scratch,
                 scrubbed_env=scrubbed_env, placement_inputs=placement, gate_lease=lease,
                 phase_a_failed=phase_a_failed,
@@ -2731,7 +2759,7 @@ def _prepare_side(stack, source, root, args, owned=False):
                                 phase_a_failed=True)
         return dict(phase_a_record=record)
     return dict(
-        phase_a_record=None, source=source, root=root, args=args, head=head, run_tmp=run_tmp,
+        phase_a_record=None, source=source, root=root, args=args, head=head, run_tmp=run_tmp, owned=owned,
         script_env=script_env, scrubbed_env=scrubbed_env, held=held, placement=placement,
         cargo_prepared=cargo_prepared, benches_prepared=benches_prepared,
     )
@@ -2758,7 +2786,8 @@ def _run_side_phase_b(side, lease):
         if args.scripts:
             out.append(scripts(source, root, args, side['script_env']))
         if getattr(args, 'mcq', False):
-            out.append(mcq(source, root, args, side['script_env']))
+            out.append(mcq(source, root, args, side['script_env'],
+                           legacy_base_head=side['head'] if side.get('owned', False) else None))
         return out
 
     with ThreadPoolExecutor(max_workers=1 if getattr(args, 'jobs', 2) == 1 else 2) as pool:
@@ -2768,7 +2797,8 @@ def _run_side_phase_b(side, lease):
         if python is not None:
             suites.extend(python.result())
     return _finalize_side(source, root, side['head'], side['run_tmp'], suites,
-                          side['scrubbed_env'], held, side['placement'], lease, phase_a_failed=False)
+                          side['scrubbed_env'], held, side['placement'], lease, phase_a_failed=False,
+                          owned=side.get('owned', False))
 
 
 def _finalize_side_skipped(side, note):
@@ -3088,8 +3118,13 @@ def compare_suites(record, args):
             continue
         head = next((s for s in record['suites'] if s['suite'] == name), {})
         base = next((s for s in record['base']['suites'] if s['suite'] == name), {})
-        if comparable(head, record) and comparable(base, record['base']):
-            record['new_failing'][name] = sorted(set(head.get('failing', [])) - set(base.get('failing', [])))
+        # For a positively verified absent legacy base, all head failures are new.
+        # A real base test/collection/runner failure is never converted to absence.
+        legacy_empty = (name == 'mcq' and base.get('status') == 'not_present'
+                        and not record['base'].get('moved') and not record['base'].get('phase_a_failed'))
+        if comparable(head, record) and (legacy_empty or comparable(base, record['base'])):
+            baseline = [] if legacy_empty else base.get('failing', [])
+            record['new_failing'][name] = sorted(set(head.get('failing', [])) - set(baseline))
         else:
             record['new_failing'][name] = None
     record['verdict'] = 'pass' if record['new_failing'] and all(
