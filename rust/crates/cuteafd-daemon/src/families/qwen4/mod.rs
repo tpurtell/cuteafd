@@ -268,6 +268,9 @@ pub(crate) struct GoldenArgs {
     /// Private Qwen4 MoE exact eager decode/verify row-capacity qualification.
     #[arg(long, hide = true, value_delimiter = ',', requires = "save_logits")]
     pub moe_wide_eager_rows: Vec<usize>,
+    /// Private independent state-slot qualification: one target verify row per member.
+    #[arg(long, hide = true, requires = "moe_wide_eager_rows")]
+    pub moe_wide_eager_independent: bool,
     /// Golden-only diagnostic trial cap (`0 < cap <= 4 GiB` per coordinator rank, e.g. `4GiB`) for
     /// the `qwen4_moe` 1- or 2-RTX (0-Spark all-local or 1..=8-Spark remote/hybrid) whole-layer /
     /// FP8-GQA-KV / no-MTP / no-vision decode-graph census. Charged once per coordinator rank
@@ -1007,10 +1010,34 @@ mod weight_representation_tests {
         assert!(validate_moe_startup_args_for(&a, &cfg, MountMode::DirectMount, MoeStartupMode::GraphlessWideEagerQualification).is_err());
         assert_eq!(validate_moe_startup_args(&a, &cfg, MountMode::DirectMount)?.decode_rows, 64);
         for width in 1..=128 {
-            let groups = moe_wide_member_rows(width);
+            let groups = moe_wide_member_rows(width, false);
             assert_eq!(groups.iter().sum::<usize>(), width);
             assert!(groups.len() <= 32 && groups.iter().all(|&n| (1..=4).contains(&n)));
+            let independent = moe_wide_member_rows(width, true);
+            assert_eq!(independent, vec![1; width]);
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the sealed Qwen4 MoE generated target window and actual checkpoint"]
+    fn sealed_moe_wide_independent_slots() -> Result<()> {
+        let snapshot = std::path::PathBuf::from(std::env::var("CUTEAFD_QWEN4_MOE_TEST_SNAPSHOT")?);
+        let golden = std::path::PathBuf::from(std::env::var("CUTEAFD_QWEN4_MOE_TEST_GOLDEN")?);
+        let cfg = Qwen4Config::read(&snapshot)?;
+        let reference = mtp_golden::moe_target(&golden, &snapshot)?;
+        let window = reference.windows.first().context("missing sealed MoE reference window")?;
+        let starts = moe_wide_starts(window, 128)?;
+        let mut allocator = engine::Allocator::new(65_536 / engine::PAGE_ROWS, 128, &cfg);
+        let placements = starts.iter().map(|&start| allocator.admit(start + 5)).collect::<Result<Vec<_>>>()?;
+        assert_eq!(placements.iter().map(|p| p.slot).collect::<std::collections::BTreeSet<_>>().len(), 128);
+        let unit_count: usize = placements.iter().map(|p| p.pages.len()).sum();
+        assert_eq!(unit_count, 128 * engine::UNIT_PAGES);
+        assert!(allocator.admit(starts[0] + 5).is_err(), "129th independent slot must refuse");
+        for p in placements { allocator.release(p); }
+        let reused = allocator.admit(starts[0] + 5)?;
+        allocator.release(reused);
+        eprintln!("authentic independent slots: 128 distinct, {unit_count} record pages, reuse after release");
         Ok(())
     }
 
@@ -2178,7 +2205,7 @@ fn golden(mut args: GoldenArgs) -> Result<()> {
             "MoE eager capacity check rows must increase within 1..={decode_cap}");
         // Keep the same number of slots in both capacity arms, with at most four
         // target verify rows per sequence. MTP pending depth remains independent.
-        args.engine.slots = args.engine.slots.max(32);
+        args.engine.slots = args.engine.slots.max(if args.moe_wide_eager_independent { 128 } else { 32 });
         let reference = mtp_golden::moe_target(&args.golden, &args.engine.snapshot)?;
         let window = reference.windows.first().context("missing sealed MoE reference window")?;
         let output = args.save_logits.as_deref().context("MoE eager capacity check needs --save-logits")?;
@@ -2188,7 +2215,7 @@ fn golden(mut args: GoldenArgs) -> Result<()> {
         let mode = if decode_cap == 128 { MoeStartupMode::GraphlessWideEagerQualification } else { MoeStartupMode::Public };
         return opened.with_moe_engine_media_for(&args.engine, || Ok(Default::default()), None, mode, |engine| {
                 crate::shared::golden_kv::emit(&engine.golden_kv_records(), opened.cfg.vocab_size)?;
-                score_moe_wide_eager(engine, window, &args.moe_wide_eager_rows, output)
+                score_moe_wide_eager(engine, window, &args.moe_wide_eager_rows, args.moe_wide_eager_independent, output)
             });
     }
     let published = args.golden.join("manifest.json").try_exists()?;
@@ -2546,21 +2573,14 @@ fn score_moe_wide_eager(
     engine: &engine::Qwen4Engine<'_>,
     window: &cuteafd_bench::reference::Window,
     widths: &[usize],
+    independent: bool,
     output: &std::path::Path,
 ) -> Result<()> {
     use sha2::{Digest, Sha256};
-    const MEMBERS: usize = 32;
+    let members = if independent { 128 } else { 32 };
+    ensure!(engine.slots >= members, "MoE capacity check missing admitted state slots");
     const VERIFY: usize = 4;
-    let starts: Vec<_> = window.positions.iter().filter_map(|p| {
-        // Position p denotes the token predicted by input token p-1.
-        let end = p.pos.checked_add(VERIFY)?;
-        (p.pos > 1 && end < window.tokens.len()
-            && window.roles[p.pos..=end].iter().all(|role| role == "gen")
-            && (p.pos..=end).all(|pos| window.positions.iter().any(|p| p.pos == pos)))
-            .then_some(p.pos - 1)
-    }).collect();
-    ensure!(!starts.is_empty(), "sealed MoE window has no consecutive generated verify/follow-up positions");
-    let starts: Vec<_> = (0..MEMBERS).map(|i| starts[i % starts.len()]).collect();
+    let starts = moe_wide_starts(window, members)?;
     let hash = |row: &[f32]| -> Result<String> {
         ensure!(row.len() == engine.cfg.vocab_size && row.iter().all(|v| v.is_finite()),
             "MoE capacity check returned malformed/non-finite vocabulary row");
@@ -2570,7 +2590,7 @@ fn score_moe_wide_eager(
     };
     engine.prepare_serving_workspaces()?;
     let mut allocator = engine::Allocator::new(engine.pages, engine.slots, &engine.cfg);
-    let mut scalar = Vec::with_capacity(MEMBERS);
+    let mut scalar = Vec::with_capacity(members);
     for &start in &starts {
         let mut p = allocator.admit(start + VERIFY + 1)?;
         engine.prefill_device(&mut p, &window.tokens[..start], None, None, 1)?;
@@ -2587,13 +2607,16 @@ fn score_moe_wide_eager(
     let mut receipts = Vec::new();
     let mut passed = true;
     for &width in widths {
-        let counts = moe_wide_member_rows(width);
+        let counts = moe_wide_member_rows(width, independent);
         let mut placements = Vec::with_capacity(counts.len());
         for &start in starts.iter().take(counts.len()) {
             let mut p = allocator.admit(start + VERIFY + 1)?;
             engine.prefill_device(&mut p, &window.tokens[..start], None, None, 1)?;
             placements.push(p);
         }
+        let slots: Vec<_> = placements.iter().map(|p| p.slot).collect();
+        ensure!(slots.iter().collect::<std::collections::BTreeSet<_>>().len() == counts.len(),
+            "MoE capacity check reused a live state slot");
         let histories: Vec<_> = placements.iter().map(|p| p.history.clone()).collect();
         let values = {
             let mut batch: Vec<_> = placements.iter_mut().zip(&starts).zip(&counts)
@@ -2628,13 +2651,15 @@ fn score_moe_wide_eager(
         let follow_matches = follow.iter().zip(&follow_control).filter(|(a,b)| a == b).count();
         passed &= verify_matches == width && follow_matches == counts.len();
         receipts.push(serde_json::json!({
-            "width": width, "member_rows": counts, "verify_hashes": verify_hashes, "verify_matches": verify_matches,
+            "width": width, "member_rows": counts, "state_slots": slots, "verify_hashes": verify_hashes, "verify_matches": verify_matches,
             "follow_hashes": follow, "follow_matches": follow_matches
         }));
+        if !passed { break; } // Preserve the first failure; no more hardware work.
     }
     std::fs::create_dir(output)?;
     let receipt = serde_json::json!({
         "schema": "cuteafd.qwen4moe.eager-width/1", "decode_rows": engine.decode_rows,
+        "independent": independent, "admitted_slots": engine.slots,
         "kv_records": engine.golden_kv_records(), "window": window.id, "starts": starts,
         "scalar_hashes": scalar, "batches": receipts, "passed": passed
     });
@@ -2643,8 +2668,23 @@ fn score_moe_wide_eager(
     Ok(())
 }
 
-fn moe_wide_member_rows(width: usize) -> Vec<usize> {
-    (0..width.div_ceil(4)).map(|i| (width - i * 4).min(4)).collect()
+fn moe_wide_starts(window: &cuteafd_bench::reference::Window, members: usize) -> Result<Vec<usize>> {
+    const VERIFY: usize = 4;
+    let starts: Vec<_> = window.positions.iter().filter_map(|p| {
+        // Position p denotes the token predicted by input token p-1.
+        let end = p.pos.checked_add(VERIFY)?;
+        (p.pos > 1 && end < window.tokens.len()
+            && window.roles[p.pos..=end].iter().all(|role| role == "gen")
+            && (p.pos..=end).all(|pos| window.positions.iter().any(|p| p.pos == pos)))
+            .then_some(p.pos - 1)
+    }).collect();
+    ensure!(!starts.is_empty(), "sealed MoE window has no consecutive generated verify/follow-up positions");
+    Ok((0..members).map(|i| starts[i % starts.len()]).collect())
+}
+
+fn moe_wide_member_rows(width: usize, independent: bool) -> Vec<usize> {
+    let rows = if independent { 1 } else { 4 };
+    (0..width.div_ceil(rows)).map(|i| (width - i * rows).min(rows)).collect()
 }
 
 fn score_wide_batch(args: &GoldenArgs, opened: &Opened, engine: &engine::Qwen4Engine<'_>,

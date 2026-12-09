@@ -3480,6 +3480,54 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[ignore = "requires current linked coordinator role and actual Qwen4 MoE checkpoint"]
+    fn sealed_wide_exact_qualification_shapes() -> Result<()> {
+        let manifest = PathBuf::from(std::env::var("CUTEAFD_QWEN4_MOE_TEST_MANIFEST")?);
+        let snapshot = PathBuf::from(std::env::var("CUTEAFD_QWEN4_MOE_TEST_SNAPSHOT")?);
+        let (expert, core) = ProgramKit::beside(&manifest).context("sealed coordinator kit")?.open(false)?;
+        let model = Model::open(&snapshot)?;
+        for rtx in [1, 2] {
+            for (sequences, pool) in [(32, 32_768), (128, 65_536)] {
+                for width in [64, 128] {
+                    let mut s = text(rtx, 0, Some(40), false, 128, 1, GqaRowServingLayout::Fp8);
+                    s.sequences = sequences;
+                    s.context_pin = Some(8192);
+                    s.pool_pin = Some(pool);
+                    s.retained_marks = u32::try_from(crate::placement::families::qwen4::DEFAULT_MARK_SLOTS)?;
+                    s.mount_mode = MountMode::DirectMount;
+                    s.decode_rows = width;
+                    let code = (0..rtx).map(|rank| {
+                        let selected = model.selected_programs(&s, &expert, &core, rank)?;
+                        ensure!(selected.names.iter().all(|n| !n.ends_with("_live")), "exact-only qualification");
+                        ensure!(selected.names.contains(&format!("qwen4moe_sparse_gqa_kv_fp8_m{width}")), "decode reader");
+                        Ok(selected.module_bytes())
+                    }).collect::<Result<Vec<_>>>()?;
+                    let budgets = sampled_budgets(&s);
+                    let make = |budgets: Vec<Budget>| {
+                        if width == 128 {
+                            QwenMoe::new_golden_wide_eager(&model, &s, budgets, &expert, &core, code.clone(), BlasHead::TensorLt)
+                        } else {
+                            QwenMoe::new(&model, &s, budgets, &expert, &core, code.clone(), BlasHead::TensorLt)
+                        }
+                    };
+                    let trial = make(budgets.clone())?;
+                    let solved = trial.admit()?;
+                    let exec = trial.execution(&solved)?;
+                    assert_eq!(solved.pool_tokens, pool);
+                    assert!(exec.graph_reserves.iter().all(|r| r.bytes == 0));
+                    let forecast = make(forecast_budgets(&budgets))?.forecast()?;
+                    crate::placement::sampled_baseline::testing::assert_charged_once(&forecast, &solved, &samples(&budgets));
+                    if width == 128 {
+                        assert!(QwenMoe::new(&model, &s, budgets.clone(), &expert, &core, code.clone(), BlasHead::TensorLt).is_err());
+                    }
+                    eprintln!("actual planned FP8 rtx={rtx} slots={sequences} width={width} pool={} code={code:?} graph=0", solved.pool_tokens);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires a sealed both-role kit and actual Qwen4 MoE checkpoint"]
     fn sealed_wide_eager_spark_admission() -> Result<()> {
         let manifest = PathBuf::from(std::env::var("CUTEAFD_QWEN4_MOE_TEST_MANIFEST")?);

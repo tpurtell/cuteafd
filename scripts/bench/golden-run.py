@@ -162,7 +162,7 @@ GPU_CHECK_EXIT = 86
 # operand; the rest take one. scripts/tests/test_golden_run.py checks this list
 # against every `hide = true` field in rust/crates/cuteafd-daemon/src.
 HIDDEN_FLAGS = ('--skip-routed-experts', '--skip-experts', '--resume-cold',
-                '--resume-poison-unit0', '--independent-decode-lanes')
+                '--resume-poison-unit0', '--independent-decode-lanes', '--moe-wide-eager-independent')
 HIDDEN_OPTIONS = ('--save-logits', '--kda-nvfp4-gate', '--draft-window-marks', '--moe-wide-eager-rows')
 WRITERS = ('--dump-dir', '--save-logits', '--bench-dump', '--replay-dump', '--geometry-trace')
 CONTAINER_HOME = '/tmp/cuteafd-home'
