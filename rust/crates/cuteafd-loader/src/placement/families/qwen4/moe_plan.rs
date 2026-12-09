@@ -26,7 +26,7 @@ use super::{
 };
 use crate::{
     families::qwen4::{
-        moe_fp8::Qwen4MoeFp8, resident::Qwen4Representation, weight_layout, Qwen4Attention, Qwen4Config,
+        draft_prefix::{CombinedMarks, WarmRingLayout}, moe_fp8::Qwen4MoeFp8, resident::Qwen4Representation, weight_layout, Qwen4Attention, Qwen4Config,
         StepTableBytes,
     },
     placement::{
@@ -681,6 +681,21 @@ pub fn host_owners(
     context: u64,
     remote: bool,
 ) -> Result<QwenHost> {
+    host_owners_with_warm(cfg, s, table, embedding_bytes, memory, context, remote, None)
+}
+
+/// The same host recipe for admission, stream census and execution. A warm
+/// ring expands the positional mark class, not the separate draft slab.
+pub(crate) fn host_owners_with_warm(
+    cfg: &Qwen4Config,
+    s: &Shape,
+    table: &crate::formats::mapped_preload::MappedPlacement,
+    embedding_bytes: u64,
+    memory: HostMemory,
+    context: u64,
+    remote: bool,
+    warm: Option<WarmRingLayout>,
+) -> Result<QwenHost> {
     let vocab = cfg.vocab_size as u64;
     let mapped = cfg.ple_layers.first().is_some_and(|&layer| layer < cfg.layers);
     ensure!(mapped && table.mapped == 1 && table.table_bytes > 0 && table.preloaded == 0 && table.preloaded_bytes == 0,
@@ -706,8 +721,13 @@ pub fn host_owners(
     let (prefix_quota, prefix_chunk) = if s.host_cache_bytes == Some(0) {
         (0, 0)
     } else {
+        let target = prefix_geometry(cfg, cfg.layers, s.mtp, s.kv_format)?;
+        let geometry = match warm {
+            Some(layout) => layout.host_geometry(target)?,
+            None => target,
+        };
         prefix_quota(
-            prefix_geometry(cfg, cfg.layers, s.mtp, s.kv_format)?,
+            geometry,
             s.host_cache_bytes,
             context,
             s.sequences.into(),
@@ -850,6 +870,8 @@ pub struct MoeDrafter {
     pub context_slots: usize,
     pub sequences: usize,
     pub block: usize,
+    // Not a second allocation. The existing target mark owner carries this raw ring.
+    warm: Option<(WarmRingLayout, CombinedMarks)>,
 }
 
 impl MoeDrafter {
@@ -862,41 +884,59 @@ impl MoeDrafter {
     /// The program family of [`Self::program_names`].
     pub const PROGRAM_FAMILY: &'static str = "draft_bf16";
 
-    /// The drafter's `config.json`, read once per plan: its programs and its owners come from
-    /// the same parsed value.
-    pub fn read_config(snapshot: &Path) -> Result<serde_json::Value> {
-        let path = snapshot.join("config.json");
-        serde_json::from_slice(&fs::read(&path)
-            .with_context(|| format!("read Qwen4 DFlash2 drafter config {}", path.display()))?)
-            .with_context(|| format!("parse Qwen4 DFlash2 drafter config {}", path.display()))
-    }
-
     /// The coordinator programs a drafter of `config` loads beside the target's own.
-    pub fn program_names(config: &serde_json::Value) -> Result<Vec<String>> {
-        let draft = crate::families::glm5::draft_physical::GlmDflashConfig::from_value(config)?;
+    pub fn program_names(config: &crate::families::qwen4::draft_prefix::ParsedDrafter) -> Vec<String> {
+        let draft = config.config();
         let mut names = draft.projection_shapes().iter().map(|(k, n)| format!("draft_bf16_k{k}_n{n}")).collect::<Vec<_>>();
         names.sort();
         names.dedup();
-        Ok(names)
+        names
     }
 
     /// `config` is the drafter's `config.json`; `slots` its context rings (the target's state
     /// slots), `sequences` a draft step's widest batch, `sms` the coordinator's SM count.
-    pub fn new(cfg: &Qwen4Config, config: &serde_json::Value, slots: usize, sequences: usize, sms: u64,
+    pub fn new(cfg: &Qwen4Config, config: &crate::families::qwen4::draft_prefix::ParsedDrafter, slots: usize, sequences: usize, sms: u64,
         kv_cache: cuteafd_core::GqaPlaneKvLayout) -> Result<Self> {
-        use crate::families::glm5::{draft_physical::{gqa_arena_requests, GlmDflashConfig, GlmDflashPhysicalLayout},
+        Self::new_with_warm_marks(cfg, config, slots, sequences, sms, kv_cache, None)
+    }
+
+    /// The explicit warm path consumes the validated launch witness; the
+    /// shape must already carry its combined retained mark count.
+    pub fn new_with_prefix(
+        cfg: &Qwen4Config,
+        config: &crate::families::qwen4::draft_prefix::ParsedDrafter,
+        slots: usize, sequences: usize, sms: u64,
+        kv_cache: cuteafd_core::GqaPlaneKvLayout,
+        warm: Option<crate::families::qwen4::draft_prefix::WarmAdmission>,
+    ) -> Result<Self> {
+        if let Some(warm) = warm {
+            ensure!(warm.layout() == WarmRingLayout::new(config.config(), kv_cache)?,
+                "warm DFlash2 admission identity differs from its physical ring");
+        }
+        Self::new_with_warm_marks(cfg, config, slots, sequences, sms, kv_cache, warm.map(|w| w.marks))
+    }
+
+    fn new_with_warm_marks(
+        cfg: &Qwen4Config,
+        config: &crate::families::qwen4::draft_prefix::ParsedDrafter,
+        slots: usize, sequences: usize, sms: u64,
+        kv_cache: cuteafd_core::GqaPlaneKvLayout,
+        marks: Option<CombinedMarks>,
+    ) -> Result<Self> {
+        use crate::families::glm5::{draft_physical::{gqa_arena_requests, GlmDflashPhysicalLayout},
             draft_representation::GlmDraftCapacity};
-        let draft = GlmDflashConfig::from_value(config)?;
-        Self::check_target(&draft, cfg.hidden, cfg.vocab_size, cfg.layers)?;
+        let draft = config.config();
+        Self::check_target(draft, cfg.hidden, cfg.vocab_size, cfg.layers)?;
         let representation = Self::REPRESENTATION;
         let capacity = GlmDraftCapacity::new(slots, sequences, draft.block).map_err(|error| anyhow::anyhow!("{error}"))?;
-        let layout = GlmDflashPhysicalLayout::new(&draft, representation, capacity, usize::try_from(sms)?,
+        let layout = GlmDflashPhysicalLayout::new(draft, representation, capacity, usize::try_from(sms)?,
             Self::FP8_MODE, kv_cache)?;
         let (resident, scratch) = layout.device_requests();
         let arena = crate::serving_capacity::WeightArenaLayout::new(Self::ARENA,
-            gqa_arena_requests(&draft, representation, 0, 1)?)?;
+            gqa_arena_requests(draft, representation, 0, 1)?)?;
+        let warm = marks.map(|marks| Ok::<_, anyhow::Error>((WarmRingLayout::new(draft, kv_cache)?, marks))).transpose()?;
         Ok(Self { arena, resident, scratch, context_slots: capacity.context_slots,
-            sequences: capacity.max_batch_sequences, block: draft.block })
+            sequences: capacity.max_batch_sequences, block: draft.block, warm })
     }
 
     /// The drafter's own config against the target; admission and serving refuse the same drafters.
@@ -923,6 +963,21 @@ impl MoeDrafter {
     pub fn bytes(&self) -> u64 {
         self.owners().iter().flat_map(|(_, _, requests)| requests).sum()
     }
+}
+
+/// Price a positional mark on the actual placed device owner. The warm witness
+/// was checked against the host target geometry; that is only authoritative
+/// for this physical owner when the two target strides agree exactly.
+fn target_mark_stride(
+    rank: usize,
+    ranks: usize,
+    device_bytes: u64,
+    warm: Option<(WarmRingLayout, u64)>,
+) -> Result<u64> {
+    let Some((layout, host_bytes)) = warm else { return Ok(device_bytes); };
+    ensure!(rank == 0 && ranks == 1, "warm DFlash2 requires the sole coordinator mark owner");
+    ensure!(device_bytes == host_bytes, "warm DFlash2 device and host target mark strides differ");
+    device_bytes.checked_add(layout.mark_bytes()).context("Qwen combined prefix mark stride overflow")
 }
 
 /// The Qwen4 MoE recipe over the shared planner. It states the legal attention cuts,
@@ -1108,8 +1163,19 @@ impl<'a> QwenMoe<'a> {
             "Qwen4 MoE DFlash2 needs one RTX coordinator without native MTP or BMS KV");
         ensure!(drafter.context_slots >= s.sequences as usize && drafter.sequences >= 1,
             "Qwen4 MoE DFlash2 context slots below the admitted sequences");
+        if let Some((layout, marks)) = drafter.warm {
+            let target = prefix_geometry(&self.model.model.geometry, self.model.model.geometry.layers, false, s.kv_format)?;
+            let combined = layout.host_geometry(target)?.mark_bytes;
+            ensure!(marks.mark_bytes == combined && marks.slots == u64::from(s.retained_marks)
+                && combined.checked_mul(marks.slots) == Some(marks.owner_bytes),
+                "Qwen4 MoE warm DFlash2 combined mark witness differs from the admitted target geometry or slots");
+        }
         self.drafter = Some(drafter);
         Ok(self)
+    }
+
+    fn warm_mark_layout(&self) -> Option<WarmRingLayout> {
+        self.drafter.as_ref().and_then(|d| d.warm.map(|(layout, _)| layout))
     }
 
     fn has_active_vision_candidate(&self) -> bool {
@@ -1459,7 +1525,7 @@ impl<'a> QwenMoe<'a> {
         }
 
         let hop_spec = self.hop_spec();
-        let host_cache = host_owners(cfg, s, table, embedding_bytes, memory, context, false)?.prefix_quota > 0;
+        let host_cache = host_owners_with_warm(cfg, s, table, embedding_bytes, memory, context, false, self.warm_mark_layout())?.prefix_quota > 0;
         let ple_layer = cfg.ple_layers.first().copied().filter(|&layer| layer < layers);
         let emb = if s.embedding_home == EmbeddingHome::Device(0) {
             usize::try_from(self.embedding_bytes)?
@@ -1475,6 +1541,7 @@ impl<'a> QwenMoe<'a> {
             let act = Activation::choice(0, choice);
             self.model.core_profile(
                 &mut c, s, &arena_plan, self.prefill_shape, owners, self.core, &act, self.allow_rotated_i4mr,
+                self.warm_mark_layout(),
             )?;
             if s.graphs {
                 let key = QwenGraphShapeKey::resolve(s.rtx, s.sparks > 0);
@@ -1545,7 +1612,7 @@ impl<'a> QwenMoe<'a> {
         for (choice, &prefix) in self.counts.iter().enumerate() {
             let act = Activation::choice(1, choice);
             let remote = s.sparks > 0 && (prefix < layers || s.mtp_on_sparks);
-            for mut component in host_owners(cfg, s, table, embedding_bytes, memory, context, remote)?.components(max)? {
+            for mut component in host_owners_with_warm(cfg, s, table, embedding_bytes, memory, context, remote, self.warm_mark_layout())?.components(max)? {
                 component.activation = act.clone();
                 c.components.push(component);
             }
@@ -2110,7 +2177,7 @@ impl<'a> QwenMoe<'a> {
             Pin::Auto => self.context.maximum,
         };
         let remote = s.sparks > 0 && (local.len() < cfg.layers || s.mtp_on_sparks);
-        let host = host_owners(cfg, s, table, embedding_bytes, memory, context, remote)?;
+        let host = host_owners_with_warm(cfg, s, table, embedding_bytes, memory, context, remote, self.warm_mark_layout())?;
         self.verify_embedding_owners(solved, embedding_bytes)?;
         let emb = if s.embedding_home == EmbeddingHome::Device(0) {
             usize::try_from(embedding_bytes)?
@@ -2190,6 +2257,7 @@ impl Model {
         core: &CorePrograms,
         act: &Activation,
         allow_rotated_i4mr: bool,
+        warm: Option<WarmRingLayout>,
     ) -> Result<()> {
         let cfg = &self.model.geometry;
         let max = c.maximum_pages;
@@ -2218,8 +2286,16 @@ impl Model {
             qwen_cache_geometry_placed_rows(cfg, owners, s.mtp, s.kv_format, s.decode_rows)?
         };
         ensure!(target.logical_unit_rows == UNIT && total.ranks.len() == s.rtx, "unqualified QSA unit geometry");
+        let warm = warm.map(|layout| -> Result<_> {
+            let host = prefix_geometry(cfg, cfg.layers, false, s.kv_format)?;
+            Ok((layout, host.mark_bytes))
+        }).transpose()?;
         for (rank, (a, b)) in target.ranks.iter().zip(&total.ranks).enumerate() {
             let loc = Location::coordinator(rank as u8);
+            // Warm DFlash2 extends the existing target arena only after proving
+            // its placed device stride is exactly the one the host witness uses.
+            // Cold and native MTP owners retain their prior independent strides.
+            let target_mark = target_mark_stride(rank, total.ranks.len(), a.retained_mark_bytes, warm)?;
             // The draft's QSA record, saved hidden rows and prefix marks are separate owners.
             for (scope, life, unit, active, mark, replay, fixed) in [
                 (
@@ -2227,7 +2303,7 @@ impl Model {
                     Lifetime::TARGET,
                     a.persistent_unit_bytes,
                     a.active_state_per_sequence_bytes,
-                    a.retained_mark_bytes,
+                    target_mark,
                     a.speculative_replay_bytes,
                     a.fixed_state_bytes,
                 ),
@@ -2355,7 +2431,7 @@ impl Model {
                 let marks = u64::from(s.retained_marks);
                 let groups = [
                     ("sequence-state", vec![gdn * conv * sequences, gdn * recurrent * sequences, ple * sequences]),
-                    ("prefix-marks", vec![a.retained_mark_bytes * marks]),
+                    ("prefix-marks", vec![target_mark.checked_mul(marks).context("Qwen combined prefix mark arena overflow")?]),
                     ("state-replay", vec![gdn_replay, ple_replay]),
                 ];
                 for (name, mut requests) in groups {
@@ -5594,6 +5670,102 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn dflash2_warm_mark_stride_refuses_device_host_divergence_or_extra_rank() -> Result<()> {
+        use crate::families::qwen4::draft_prefix::ParsedDrafter;
+        let parsed = ParsedDrafter::from_value(&serde_json::from_str(
+            include_str!("../../../../tests/fixtures/qwen4_dflash2_config.json"))?)?;
+        let cfg = Qwen4Config::from_moe_hf(&serde_json::from_str(
+            include_str!("../../../../tests/fixtures/qwen4_moe_text_config.json"))?)?;
+        let host = prefix_geometry(&cfg, cfg.layers, false, GqaRowServingLayout::Fp8)?;
+        let layout = WarmRingLayout::new(parsed.config(), cuteafd_core::GqaPlaneKvLayout::Fp8)?;
+        let placed = qwen_cache_geometry_placed_rows(&cfg, &vec![0; cfg.layers], false,
+            GqaRowServingLayout::Fp8, DECODE_ROWS)?;
+        let device = placed.ranks[0].retained_mark_bytes;
+        let warm = Some((layout, host.mark_bytes));
+        assert_eq!(target_mark_stride(0, 1, device, warm)?, host.mark_bytes + layout.mark_bytes());
+        assert!(target_mark_stride(0, 1, device + 1, warm).unwrap_err().to_string().contains("strides differ"));
+        assert!(target_mark_stride(0, 2, device, warm).is_err());
+        assert!(target_mark_stride(1, 2, device, warm).is_err());
+        assert!(target_mark_stride(0, 1, u64::MAX, Some((layout, u64::MAX))).is_err());
+        // The normal dual-rank route may have unequal per-rank strides; it
+        // must not acquire the single-rank warm geometry restriction.
+        let mut owners = vec![0; cfg.layers];
+        owners[cfg.layers / 2..].fill(1);
+        let dual = qwen_cache_geometry_placed_rows(&cfg, &owners, false, GqaRowServingLayout::Fp8, DECODE_ROWS)?;
+        for (rank, geometry) in dual.ranks.iter().enumerate() {
+            assert_eq!(target_mark_stride(rank, 2, geometry.retained_mark_bytes, None)?, geometry.retained_mark_bytes);
+        }
+        assert_eq!(target_mark_stride(0, 1, device, None)?, device);
+        Ok(())
+    }
+
+    #[test]
+    fn dflash2_warm_admission_extends_the_same_target_mark_owner_and_host_class() -> Result<()> {
+        use crate::families::qwen4::draft_prefix::ParsedDrafter;
+        use cuteafd_core::GqaPlaneKvLayout::{Bf16, Fp8, I8};
+        let (_dir, expert, core, model) = fixture()?;
+        let cfg = model.geometry();
+        let parsed = ParsedDrafter::from_value(&serde_json::from_str(
+            include_str!("../../../../tests/fixtures/qwen4_dflash2_config.json"))?)?;
+        let owner = "qwen4moe.rtx0.target.prefix-marks";
+        let tail_id = format!("{owner}.tail");
+        for kv in [Fp8, I8, Bf16] {
+            for host in [false, true] {
+                let mut s = text(1, 0, Some(40), false, 4096, 1, GqaRowServingLayout::Fp8);
+                s.pool_pin = Some(32_768);
+                s.host_cache_bytes = if host { None } else { Some(0) };
+                let target = prefix_geometry(cfg, cfg.layers, false, s.kv_format)?;
+                let warm = WarmRingLayout::new(parsed.config(), kv)?;
+                let marks = warm.combined_marks(target.mark_bytes, u64::from(s.sequences), 32, 2048 << 20, host, None)?;
+                s.retained_marks = u32::try_from(marks.slots)?;
+                let seq = s.sequences as usize;
+                let cold = MoeDrafter::new(cfg, &parsed, seq, seq, 188, kv)?;
+                let draft = MoeDrafter::new_with_warm_marks(cfg, &parsed, seq, seq, 188, kv, Some(marks))?;
+                assert_eq!(draft.bytes(), cold.bytes(), "warm ring does not add a drafter owner");
+                let cold_recipe = recipe(&model, &s, sampled_budgets(&s), &expert, &core)?.with_drafter(cold)?;
+                let warm_recipe = recipe(&model, &s, sampled_budgets(&s), &expert, &core)?.with_drafter(draft.clone())?;
+                let cold_plan = cold_recipe.admit()?;
+                let warm_plan = warm_recipe.admit()?;
+                for (plan, bytes) in [(&cold_plan, target.mark_bytes * marks.slots), (&warm_plan, marks.owner_bytes)] {
+                    let allocations = plan.facts.allocations.iter().filter(|a| a.id == owner && a.view.is_none()).collect::<Vec<_>>();
+                    assert_eq!(allocations.len(), 1);
+                    assert_eq!((allocations[0].bytes, allocations[0].category, allocations[0].location),
+                        (bytes, Category::Prefix, Location::coordinator(0)));
+                    let tails = plan.facts.allocation_granularity.iter().filter(|g| g.id == tail_id).collect::<Vec<_>>();
+                    assert_eq!(tails.len(), 1);
+                    assert_eq!(tails[0].requests(), vec![bytes]);
+                    assert_eq!(tails[0].bytes()?, bytes.next_multiple_of(SM120_ALLOCATION_GRANULARITY_BYTES) - bytes);
+                    assert!(!plan.facts.allocations.iter().any(|a| a.id.contains(".dflash2.") && a.category == Category::Prefix));
+                }
+                let cold_host = cold_recipe.execution(&cold_plan)?.host;
+                let warm_host = warm_recipe.execution(&warm_plan)?.host;
+                let expected = if host {
+                    prefix_quota(warm.host_geometry(target)?, None, s.context_pin.unwrap(), u64::from(s.sequences),
+                        warm_host.memory.total)?
+                } else { (0, 0) };
+                assert_eq!((warm_host.prefix_quota, warm_host.prefix_chunk), expected);
+                if host {
+                    assert!(warm_host.prefix_quota > cold_host.prefix_quota, "{kv:?}: warm two-mark host quota");
+                    assert_eq!(s.retained_marks, 2, "host has exactly two transfer marks");
+                } else {
+                    assert_eq!(cold_host.prefix_quota, 0);
+                    assert_eq!(s.retained_marks, if kv == Bf16 { 28 } else { 30 });
+                }
+
+                // A stale count or forged owner extent must fail before contract construction.
+                let mut stale = s.clone();
+                stale.retained_marks += 1;
+                assert!(recipe(&model, &stale, sampled_budgets(&stale), &expert, &core)?.with_drafter(draft).is_err());
+                let mut bad = marks;
+                bad.owner_bytes += 1;
+                let invalid = MoeDrafter::new_with_warm_marks(cfg, &parsed, seq, seq, 188, kv, Some(bad))?;
+                assert!(recipe(&model, &s, sampled_budgets(&s), &expert, &core)?.with_drafter(invalid).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn dflash2_drafter_charges_its_weights_state_and_scratch_on_the_one_coordinator() -> Result<()> {
         let (_dir, expert, core, model) = fixture()?;
         let config: serde_json::Value =
@@ -5601,7 +5773,9 @@ pub(crate) mod tests {
         let mut off = text(1, 0, Some(40), false, 4096, 1, GqaRowServingLayout::Fp8);
         off.pool_pin = Some(32_768);
         let sequences = off.sequences as usize;
-        let drafter = MoeDrafter::new(model.geometry(), &config, sequences, sequences, 188,
+        use crate::families::qwen4::draft_prefix::ParsedDrafter;
+        let parsed = ParsedDrafter::from_value(&config)?;
+        let drafter = MoeDrafter::new(model.geometry(), &parsed, sequences, sequences, 188,
             cuteafd_core::GqaPlaneKvLayout::Fp8)?;
         assert_eq!((drafter.block, drafter.context_slots), (8, sequences));
         assert!(drafter.resident.iter().chain(&drafter.scratch).all(|&bytes| bytes > 0));
@@ -5617,7 +5791,7 @@ pub(crate) mod tests {
         assert!(!plain.facts.allocations.iter().any(|a| a.id.contains(".dflash2.")));
         assert!(!plain.facts.allocation_granularity.iter().any(|g| g.id.contains(".dflash2.")));
         // The BF16 body's projections are coordinator programs of their own family, added to the launch's set.
-        let names = MoeDrafter::program_names(&config)?;
+        let names = MoeDrafter::program_names(&parsed);
         assert_eq!(names, ["draft_bf16_k10240_n2048", "draft_bf16_k2048_n12288", "draft_bf16_k2048_n2048",
             "draft_bf16_k2048_n256", "draft_bf16_k2048_n2560", "draft_bf16_k2048_n512", "draft_bf16_k6144_n2048"]);
         let target = model.selected_programs(&off, &expert, &core, 0)?;
@@ -5627,15 +5801,15 @@ pub(crate) mod tests {
         assert_eq!(with_draft.clone().with_names(&[MoeDrafter::PROGRAM_FAMILY], names.iter().map(String::as_str)), with_draft);
         // One read serves the programs and the owners; a missing or malformed config names its path.
         let snapshot = tempfile::tempdir()?;
-        let missing = MoeDrafter::read_config(snapshot.path()).unwrap_err();
+        let missing = ParsedDrafter::read(snapshot.path()).unwrap_err();
         assert!(format!("{missing:#}").contains(&snapshot.path().join("config.json").display().to_string()));
         fs::write(snapshot.path().join("config.json"), b"{ not json")?;
-        let malformed = format!("{:#}", MoeDrafter::read_config(snapshot.path()).unwrap_err());
+        let malformed = format!("{:#}", ParsedDrafter::read(snapshot.path()).unwrap_err());
         assert!(malformed.contains("parse") && malformed.contains(&snapshot.path().display().to_string()));
         fs::write(snapshot.path().join("config.json"), serde_json::to_vec(&config)?)?;
-        assert_eq!(MoeDrafter::read_config(snapshot.path())?, config);
+        assert_eq!(MoeDrafter::program_names(&ParsedDrafter::read(snapshot.path())?), names);
         // A wider ring costs the drafter, never the target.
-        let bf16 = MoeDrafter::new(model.geometry(), &config, sequences, sequences, 188,
+        let bf16 = MoeDrafter::new(model.geometry(), &parsed, sequences, sequences, 188,
             cuteafd_core::GqaPlaneKvLayout::Bf16)?;
         assert!(bf16.bytes() > drafter.bytes() && bf16.arena == drafter.arena);
 
@@ -5646,7 +5820,7 @@ pub(crate) mod tests {
         assert!(recipe(&model, &dual, sampled_budgets(&dual), &expert, &core)?.with_drafter(drafter).is_err());
         let mut other = config.clone();
         other["hidden_size"] = serde_json::json!(4096);
-        assert!(MoeDrafter::new(model.geometry(), &other, sequences, sequences, 188,
+        assert!(MoeDrafter::new(model.geometry(), &ParsedDrafter::from_value(&other)?, sequences, sequences, 188,
             cuteafd_core::GqaPlaneKvLayout::Fp8).is_err());
         // Taps are bounded by the target without arithmetic on the checkpoint's own numbers.
         for taps in [serde_json::json!([]), serde_json::json!([19, 23, 27, 31, 39]),

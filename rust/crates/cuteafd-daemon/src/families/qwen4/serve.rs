@@ -54,6 +54,9 @@ pub(crate) struct ServeArgs {
     pub decode_share: DecodeShareArgs,
     #[command(flatten)]
     pub prefix: PrefixArgs,
+    /// Experimental exact retained DFlash2 ring marks (off by default).
+    #[arg(long)]
+    pub qwen4_moe_prefix_draft: bool,
     #[command(flatten)]
     pub loop_abort: crate::shared::loop_abort::LoopAbortArgs,
     #[command(flatten)]
@@ -109,14 +112,24 @@ pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
     let snapshot: PathBuf = args.engine.snapshot.clone();
     let cfg = Qwen4Config::read(&snapshot)?;
     let family = cfg.family_id();
-    let block_drafts = args.engine.draft.as_deref().map(|draft| -> Result<usize> {
+    if args.qwen4_moe_prefix_draft {
+        super::check_draft_target(cfg.architecture, &args.engine)?;
+        anyhow::ensure!(cfg.architecture == Qwen4Architecture::Moe && args.engine.draft.is_some()
+            && args.engine.core_view == cuteafd_loader::plan::checkpoint::CoreView::Original
+            && !args.engine.mtp_fp8_head && args.prefix.prefix_partial == Toggle::Off,
+            "--qwen4-moe-prefix-draft requires the original Qwen4 MoE external DFlash2 exact-prefix route");
+    }
+    let block_drafts = if let Some(snapshot) = &args.engine.draft {
         anyhow::ensure!(cfg.architecture == Qwen4Architecture::Moe && args.engine.mtp == 0
             && args.engine.split_device.is_none() && args.engine.kv_format.bms_layout().is_none(),
             "{family} --draft (DFlash2) needs Qwen4 MoE on one RTX coordinator, without --mtp or BMS KV");
-        let config = crate::shared::speculation::dflash::DflashConfig::read(draft)?;
-        super::dflash::check_config(&config, cfg.hidden, cfg.vocab_size, cfg.layers)?;
-        Ok(config.block - 1)
-    }).transpose()?;
+        let parsed = cuteafd_loader::families::qwen4::draft_prefix::ParsedDrafter::read(snapshot)?;
+        let config = parsed.config();
+        super::dflash::check_config(config, cfg.hidden, cfg.vocab_size, cfg.layers)?;
+        let drafts = config.block - 1;
+        args.engine.parsed_drafter = Some(parsed);
+        Some(drafts)
+    } else { None };
     if args.engine.kv_format.bms_layout().is_some() {
         anyhow::ensure!(args.engine.mtp == 0,
             "{family} BMS KV cache refuses native MTP (RFC #402 C2); set SPECULATOR=off");
@@ -163,7 +176,7 @@ pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
     let media_cache_bytes = args.media_cache_bytes;
     let worker = tokio::task::spawn_blocking(move ||
         serve_loop(engine_args, receive, ready_tx, worker_stats, max_sequences, drafts, args.draft_length, eos, decode_share, prefix,
-            vision, media_cache_bytes, remote, args.loop_abort.config()));
+            vision, media_cache_bytes, remote, args.loop_abort.config(), args.qwen4_moe_prefix_draft));
     let (max_context, media) = ready_rx.await.context("engine failed before it was ready")??;
     let limits = args.prefix.reserve.limits(max_context)?;
     if let Some((preparer, health)) = media {
@@ -228,7 +241,7 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
     draft: Drafts,
     length: crate::shared::draft::length::DraftLength, eos: Vec<u32>, decode_share: DecodeShareArgs, prefix: PrefixArgs,
     vision: cuteafd_loader::plan::MediaMode, media_cache_bytes: Option<u64>, remote: Option<super::media::RemoteVision>,
-    loop_abort: crate::shared::loop_abort::LoopAbortConfig) -> Result<()> {
+    loop_abort: crate::shared::loop_abort::LoopAbortConfig, warm_prefix: bool) -> Result<()> {
     let opened = match open(&args) {
         Ok(opened) => opened,
         Err(error) => {
@@ -269,13 +282,27 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
     // The MoE named mark arena is part of the shared solve even with a
     // pinned KV pool. Use the same runtime mark rule before either solve.
     if args.pool_tokens == 0 || opened.cfg.architecture == Qwen4Architecture::Moe {
-        let geometry = cuteafd_loader::serving_capacity::qwen_cache_geometry(&opened.cfg,
-            opened.cfg.layers, args.mtp > 0, args.kv_format)?;
-        let mark = geometry.ranks[0].retained_mark_bytes as usize;
-        let slots = prefix.mark_rule(max_sequences).slots(mark);
-        args.planner_prefix_bytes = Some(slots as u64 * mark as u64);
+        args.planner_mark_rule = Some(prefix.mark_rule(max_sequences));
     }
     args.planner_host_prefix = Some((prefix.clone(), max_sequences));
+    if warm_prefix {
+        use cuteafd_loader::families::qwen4::draft_prefix::{WarmAdmission, WarmMarkRule};
+        let rule = prefix.mark_rule(max_sequences);
+        let warm = args.parsed_drafter.as_ref().context("warm DFlash2 requires a validated drafter")
+            .and_then(|parsed| WarmAdmission::resolve(parsed, &opened.checkpoint, &cuteafd_loader::default_hf_home(),
+                &opened.cfg, args.kv_format, args.draft_kv_cache, WarmMarkRule {
+                    lanes: rule.lanes as u64, entries: rule.entries as u64, budget_bytes: rule.budget_bytes,
+                    host: rule.host, explicit_slots: None,
+                }));
+        match warm {
+            Ok(witness) => {
+                tracing::info!(mark_bytes = witness.marks.mark_bytes, slots = witness.marks.slots,
+                    owner_bytes = witness.marks.owner_bytes, "Qwen4 exact warm DFlash2 prefix opt-in");
+                args.warm_prefix = Some(witness);
+            }
+            Err(error) => { let _ = ready.send(Err(error)); return Ok(()); }
+        }
+    }
     let prepared = std::cell::RefCell::new(None);
     let mut ready = Some(ready);
     let result = opened.with_engine_media(&args, || {
@@ -419,6 +446,9 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
         super::media::rope_positions(tokens, job, media, &self.opened.checkpoint.config)
     }
     fn placement(&self, units: Vec<u32>, slot: i32) -> Self::Placement {
+        // The placement factory runs before either exact cache restore or a
+        // cold bind, including neural-off requests that skip restore_draft.
+        if let Some(draft) = self.engine.dflash() { draft.invalidate_binding(slot); }
         Self::Placement::new(units, slot, super::engine::history_of(&self.engine.cfg, &[]))
     }
     fn bind_request(&self, placement: &mut Self::Placement, coordinates: Self::Coordinates,

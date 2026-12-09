@@ -1536,6 +1536,7 @@ release_reject_kv_kinds "$family" "$checkpoint_family"
 # Muse's drafter cache is validated whether or not this launch drafts (SPECULATOR=off still
 # refuses a bad DRAFT_KV_CACHE); it is forwarded only when the DFlash2 drafter is served.
 [[ "$family" != muse_spark ]] || release_kv_cache muse_draft_kv DRAFT_KV_CACHE
+[[ "$family" != qwen4_moe ]] || release_kv_cache qwen4_draft_kv DRAFT_KV_CACHE
 # Refuse retired GLM/ML4 keys before handling their values or staging anything.
 if [[ "$family" == glm5 ]]; then
   for key in CHAT_TEMPLATE_FROM EXPERT_INPUT RTX_EXPERT_PEER PREFILL_BATCH_TOKENS; do
@@ -2208,6 +2209,21 @@ case "$speculator" in
   mtp)
     [[ "$family" == mimo_v2 || "$family" == qwen4 || "$family" == qwen4_moe ]] || family_args+=(--mtp "$(get SPECULATOR_DEPTH "$mtp_depth")") ;;
 esac
+qwen4_warm_prefix=off
+if [[ "$family" == qwen4_moe ]]; then
+  qwen4_warm_prefix="$(get QWEN4_MOE_PREFIX_DRAFT off)"
+  case "$qwen4_warm_prefix" in
+    on)
+      [[ "$speculator" == dflash2 ]] || release_die "QWEN4_MOE_PREFIX_DRAFT=on requires SPECULATOR=dflash2"
+      family_args+=(--qwen4-moe-prefix-draft)
+      ;;
+    off) ;;
+    *) release_die "QWEN4_MOE_PREFIX_DRAFT must be on or off" ;;
+  esac
+  if [[ "$speculator" == dflash2 ]]; then
+    draft_args+=(--draft-kv-cache "$qwen4_draft_kv")
+  fi
+fi
 draft_model_args=${#draft_args[@]}
 draft_context_window="$(get DRAFT_CONTEXT_WINDOW 0)"
 [[ "$draft_context_window" =~ ^[0-9]+$ ]] || release_die "DRAFT_CONTEXT_WINDOW must be a nonnegative integer"
@@ -2271,7 +2287,7 @@ case $family in
 esac
 # The shared-scheduler families plan PREFIX_CACHE_MARK_MIB below; serve the same budget.
 case $family in
-  minimax_m3|inkling2|inkling2_mini|hy4_flash|ernie55_flash|lfm3|ergo)
+  minimax_m3|inkling2|inkling2_mini|hy4_flash|ernie55_flash|lfm3|ergo|qwen4_moe)
     [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || family_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)") ;;
 esac
 if [[ $family == mimo_v2 || $family == glm5 ]]; then
@@ -3009,7 +3025,8 @@ audio_encoder_hash=""
     plan_draft_args+=(--drafter-snapshot "$draft_snapshot")
   fi
   if [[ "$family:$speculator" == qwen4_moe:dflash2 ]]; then
-    plan_draft_args+=(--drafter-snapshot "$draft_snapshot")
+    plan_draft_args+=(--drafter-snapshot "$draft_snapshot" --draft-kv-cache "$qwen4_draft_kv")
+    [[ "$qwen4_warm_prefix" != on ]] || plan_draft_args+=(--qwen4-moe-prefix-draft)
   fi
   # Read the effective serve argv, including family modes that enable auto.
   plan_host_cache=0
@@ -3155,7 +3172,8 @@ audio_encoder_hash=""
     [[ "$(get RTX_EXPERT_LAYERS auto)" == auto ]] || plan_draft_args+=(--rtx-expert-layers "$(get RTX_EXPERT_LAYERS auto)")
   fi
   if [[ "$family" == qwen4_moe ]]; then
-    plan_draft_args+=(--gqa-kv-cache "$kv_cache")
+    plan_draft_args+=(--gqa-kv-cache "$kv_cache" --prefix-cache-entries "$effective_prefix_entries")
+    [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || plan_draft_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
     [[ "$(get RTX_EXPERT_LAYERS auto)" == auto ]] || plan_draft_args+=(--rtx-expert-layers "$(get RTX_EXPERT_LAYERS auto)")

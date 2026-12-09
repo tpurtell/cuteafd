@@ -133,6 +133,10 @@ pub struct LayoutOptions {
     /// Qwen4 MoE's external DFlash2 drafter (opt-in, one RTX, instead of native MTP), charged
     /// from its own config on the coordinator.
     pub qwen4_moe_drafter_snapshot: Option<std::path::PathBuf>,
+    /// Presence explicitly selects warm retained DFlash2 marks in a trusted HF cache.
+    pub qwen4_moe_warm_hf_home: Option<std::path::PathBuf>,
+    /// Resolved only by the QwenMoe recipe; reused by generic host reporting.
+    pub qwen4_moe_warm_admission: Option<crate::families::qwen4::draft_prefix::WarmAdmission>,
     /// Muse Spark's lossless partial-reply cutoff (`--expert-partial-bf16-max-rows`).
     pub muse_partial_bf16_max_rows: usize,
     pub kimi_draft_fp8: bool,
@@ -404,6 +408,8 @@ impl Default for LayoutOptions {
             kimi_drafter_snapshot: None,
             muse_drafter_snapshot: None,
             qwen4_moe_drafter_snapshot: None,
+            qwen4_moe_warm_hf_home: None,
+            qwen4_moe_warm_admission: None,
             muse_partial_bf16_max_rows: crate::families::muse_spark::replies::DEFAULT_BF16_MAX_ROWS,
             kimi_draft_fp8: false,
             mla_kv: cuteafd_core::MlaKvLayout::Fp8,
@@ -1840,6 +1846,12 @@ pub(crate) fn selected_host_geometry(report: &mut PlanReport, options: &LayoutOp
                 .map_err(anyhow::Error::msg)?.0
         } else { 0 };
         mark_bytes = mark_bytes.checked_add(draft).context("MiMo draft mark overflow")?;
+    }
+    if id == "qwen4_moe" && options.qwen4_moe_warm_hf_home.is_some() {
+        let warm = options.qwen4_moe_warm_admission.context("warm DFlash2 host geometry requires admitted witness")?;
+        let combined = mark_bytes.checked_add(warm.layout().mark_bytes()).context("warm DFlash2 host mark overflow")?;
+        ensure!(combined == warm.marks.mark_bytes, "warm DFlash2 host mark geometry differs from admitted witness");
+        mark_bytes = combined;
     }
     if id == "deepseek_v4" && options.context_tokens == 0 {
         if let Some(memory) = &report.memory_layout {

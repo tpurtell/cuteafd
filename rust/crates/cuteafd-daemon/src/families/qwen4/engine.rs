@@ -2372,6 +2372,15 @@ impl<'a> Qwen4Engine<'a> {
                 self.decode_rows as u64,
                 self.prefill_rows as u64, self.cfg.vocab_size as u64).context("Qwen host scoring overflow")?, 0),
         };
+        if self.dflash().and_then(|draft| draft.warm_mark()).is_some() {
+            let host = self.admitted_host.as_ref().context("warm DFlash2 requires admitted host owner geometry")?;
+            match &config {
+                Some(actual) => ensure!(actual.bytes <= host.prefix_quota
+                    && actual.chunk_bytes == host.prefix_chunk.min(actual.bytes),
+                    "warm DFlash2 runtime host chunk differs from combined mark admission"),
+                None => ensure!(host.prefix_quota == 0, "warm DFlash2 omitted admitted host prefix tier"),
+            }
+        }
         let tables = self.future_host_workspaces()?;
         match &self.admitted_host {
             // The recipe charged every host owner against one host sample before
@@ -2937,6 +2946,7 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     fn reset_slot_body(&self, slot: i32) -> Result<()> {
+        if let Some(draft) = self.dflash() { draft.invalidate_binding(slot); }
         let slot = usize::try_from(slot)?;
         ensure!(slot < self.slots, "state slot {slot} out of range");
         for region in self.slot_regions(slot) {

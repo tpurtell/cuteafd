@@ -24,8 +24,18 @@ impl GlmDflashPhysicalLayout {
 
     pub fn read_tp(snapshot: &Path, representation: GlmDraftRepresentation, capacity: GlmDraftCapacity,
         sm_count: usize, fp8_mode: u8, kv_cache: impl Into<WindowedPlaneKvLayout>, rank: usize, ranks: usize) -> Result<Self> {
-        ensure!(rank < ranks, "invalid DFlash rank {rank}/{ranks}");
         let cfg = GlmDflashConfig::read(snapshot)?;
+        Self::read_tp_with_config(snapshot, &cfg, representation, capacity, sm_count, fp8_mode, kv_cache, rank, ranks)
+    }
+
+    /// Reuse a snapshot-bound validated launch config; still validate the checkpoint's headers.
+    /// Caller must pass the configuration read from this exact snapshot: header shapes
+    /// alone do not validate config-only fields (window, taps, block, causal semantics).
+    /// Qwen's ParsedDrafter::require_snapshot enforces this at the launch boundary.
+    pub fn read_tp_with_config(snapshot: &Path, cfg: &GlmDflashConfig, representation: GlmDraftRepresentation,
+        capacity: GlmDraftCapacity, sm_count: usize, fp8_mode: u8, kv_cache: impl Into<WindowedPlaneKvLayout>,
+        rank: usize, ranks: usize) -> Result<Self> {
+        ensure!(rank < ranks, "invalid DFlash rank {rank}/{ranks}");
         let mut layout = Self::new(&cfg.for_tp(ranks)?, representation, capacity, sm_count, fp8_mode, kv_cache)?;
         if ranks == 2 {
             layout.owners.push(Allocation::buffer("workspace.reduced", Location::coordinator(0),

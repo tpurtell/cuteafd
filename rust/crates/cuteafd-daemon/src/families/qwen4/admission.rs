@@ -1,6 +1,6 @@
 //! Qwen automatic KV admission after weights/PLE and exact expert ownership are established.
 use super::EngineArgs;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader::families::qwen4::Qwen4Config;
 use cuteafd_loader::serving_capacity::qwen_cache_geometry;
@@ -72,7 +72,8 @@ pub(super) fn inputs<'a>(args: &EngineArgs, cfg: &'a Qwen4Config, layers: usize,
     let decode_rows = args.resolved_decode_rows(args.slots.max(1) as u64)?;
     let geometry = cuteafd_loader::serving_capacity::qwen_cache_geometry_rows(cfg, layers, mtp, args.kv_format, decode_rows)?;
     let shape = args.resolved_prefill()?;
-    let marks = args.planner_prefix_bytes.unwrap_or(geometry.ranks[0].retained_mark_bytes * qwen4::DEFAULT_MARK_SLOTS);
+    let stride = geometry.ranks[0].retained_mark_bytes;
+    let marks = stride.checked_mul(args.planned_mark_slots(stride)?).context("Qwen prefix mark arena extent overflow")?;
     Ok(QwenAdmissionInputs { prefill_shape: args.prefill_shape()?, cfg, layers, mtp, kv_format: args.kv_format, manifest, prefill_rows: shape.span_rows,
         slots: args.slots as u64, mark_bytes: marks, ple, future_expert_bytes,
         headroom: cuteafd_loader::placement::reserve::gpu("qwen4"), decode_rows })
@@ -1507,7 +1508,7 @@ mod tests {
         prefix.resolve_entries(8);
         args.planner_host_prefix = Some((prefix, 8));
         args.mtp = if mtp { 3 } else { 0 };
-        args.planner_prefix_bytes = Some(0);
+        args.planner_mark_rule = Some(crate::shared::prefix::MarkRule { lanes: 1, entries: 0, budget_bytes: 0, host: false });
         for (host, fp8_projections, fp8_head, attention_rows, capacities) in [
             (false, false, true, None, [101_973_491_712; 2]),
             (true, false, true, None, [32 << 30, 101_973_491_712]),
@@ -1637,7 +1638,7 @@ mod tests {
                     "--slots", &concurrency.to_string(), "--prefill-rows", &prefill_rows,
                     "--prefill-waves", "1",
                     "--pool-tokens", &pool.unwrap_or(0).to_string(), "--gqa-kv-cache", &kv_format.to_string()])?.engine;
-                args.planner_prefix_bytes = Some(0);
+                args.planner_mark_rule = Some(crate::shared::prefix::MarkRule { lanes: 1, entries: 0, budget_bytes: 0, host: false });
                 let inputs = super::inputs(&args, &cfg, cfg.layers, false, None, None, 0)?;
                 let arenas = cuteafd_loader::families::qwen4::weight_layout::coordinator_arenas(&checkpoint,
                     &cfg, &vec![0; cfg.layers], 1, false, Default::default(),

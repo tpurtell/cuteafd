@@ -58,7 +58,7 @@ family_kv_caches() {
     # (i4m, i4m:i8; one RTX or ContextSplit on two) are DSA records only and pair with SWA_KV_CACHE=i8 likewise.
     hy4_flash) printf '%s\n' 'MLA_KV_CACHE i8 bf16 fp8 i8:i8 i4 i4:i8 i4m i4m:i8' 'SWA_KV_CACHE i8 bf16 fp8' ;;
     qwen4) echo 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4 i4m i8:i4m' ;;
-    qwen4_moe) echo 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4 i4m i8:i4m' ;;
+    qwen4_moe) printf '%s\n' 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4 i4m i8:i4m' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
     qwen3_5) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4 i4m i8:i4m i4mr' 'DRAFT_KV_CACHE i8 bf16 fp8' ;;
     minimax_m3) printf '%s\n' 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4 i4m i8:i4m' 'DRAFT_KV_CACHE bf16 fp8' ;;
     step5) printf '%s\n' 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4 i4m i8:i4m' 'SWA_KV_CACHE fp8 bf16 i8' ;;
@@ -512,6 +512,8 @@ PREFILL_PACKING
 PREFILL_ROWS
 PREFILL_WAVES
 SPECULATOR_DEPTH
+QWEN4_MOE_PREFIX_DRAFT
+PREFIX_CACHE_MARK_MIB
 MEDIA_CACHE_BYTES
 L2_PREFETCH
 FP8_SCALES

@@ -324,7 +324,13 @@ pub fn gqa_arena_requests(cfg: &GlmDflashConfig, representation: GlmDraftReprese
 pub fn gqa_checkpoint_arena_requests(snapshot: &Path, representation: GlmDraftRepresentation,
     rank: usize, ranks: usize) -> Result<Vec<(String, usize)>> {
     let cfg = GlmDflashConfig::read(snapshot)?;
-    let requests = gqa_arena_requests(&cfg, representation, rank, ranks)?;
+    gqa_checkpoint_arena_requests_with_config(snapshot, &cfg, representation, rank, ranks)
+}
+
+/// The launch already parsed the config for program and owner selection.
+pub fn gqa_checkpoint_arena_requests_with_config(snapshot: &Path, cfg: &GlmDflashConfig,
+    representation: GlmDraftRepresentation, rank: usize, ranks: usize) -> Result<Vec<(String, usize)>> {
+    let requests = gqa_arena_requests(cfg, representation, rank, ranks)?;
     validate_bf16_headers(snapshot, cfg.tensor_shapes())?;
     Ok(requests)
 }

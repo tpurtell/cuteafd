@@ -245,29 +245,44 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
     let result = (|| -> anyhow::Result<_> {
         model.resolve_live_core(&mut shape, opts.decode_graph_buckets, opts.qwen_exact_packing,
             report.vision == crate::plan::MediaMode::Off, &expert, &core)?;
+        use crate::families::qwen4::draft_prefix::{ParsedDrafter, WarmAdmission, WarmMarkRule};
+        use crate::placement::families::qwen4::moe_plan::MoeDrafter;
+        // One validated descriptor serves program selection and owner geometry.
+        let drafter_config = opts.qwen4_moe_drafter_snapshot.as_deref().map(ParsedDrafter::read).transpose()?;
         let mark = crate::serving_capacity::qwen_cache_geometry_rows(cfg, cfg.layers, shape.mtp,
             shape.kv_format, shape.decode_rows)?.ranks[0].retained_mark_bytes;
         let entries = opts.prefix_entries(cfg.family_id());
-        let marks = opts.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(
-            opts.resolved_concurrency(cfg.family_id()), entries, mark, opts.mimo_prefix_mark_bytes,
-            opts.host_cache_bytes != Some(0)));
+        let warm = opts.qwen4_moe_warm_hf_home.as_ref().map(|home| -> anyhow::Result<_> {
+            anyhow::ensure!(shape.rtx == 1 && !shape.mtp && shape.kv_format.bms_layout().is_none(),
+                "warm DFlash2 requires one RTX without native MTP or BMS KV");
+            let parsed = drafter_config.as_ref().ok_or_else(|| anyhow::anyhow!("warm DFlash2 requires a validated external drafter"))?;
+            WarmAdmission::resolve(parsed, input.checkpoint(), home, cfg, shape.kv_format, opts.draft_kv_cache,
+                WarmMarkRule { lanes: opts.resolved_concurrency(cfg.family_id()), entries,
+                    budget_bytes: opts.mimo_prefix_mark_bytes, host: opts.host_cache_bytes != Some(0),
+                    explicit_slots: opts.prefix_slots })
+        }).transpose()?;
+        let marks = match warm {
+            Some(warm) => warm.marks.slots,
+            None => opts.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(
+                opts.resolved_concurrency(cfg.family_id()), entries, mark, opts.mimo_prefix_mark_bytes,
+                opts.host_cache_bytes != Some(0))),
+        };
+        opts.qwen4_moe_warm_admission = warm;
         shape.retained_marks = u32::try_from(marks)?;
         if entries == 0 { shape.host_cache_bytes = Some(0); }
         let table = model.mapped_placement();
         if let Ok(avail) = budgets[0].available() {
             let mem = crate::placement::families::qwen4::host::HostMemory { total, available: avail };
-            host_for_refusal = crate::placement::families::qwen4::moe_plan::host_owners(
+            host_for_refusal = crate::placement::families::qwen4::moe_plan::host_owners_with_warm(
                 cfg, &shape, &table, model.embedding_bytes(shape.embedding_home)?, mem, context_for_refusal, ranks > 0,
+                warm.map(WarmAdmission::layout),
             ).ok();
         }
-        use crate::placement::families::qwen4::moe_plan::MoeDrafter;
-        // One parsed drafter config serves the program forecast and the drafter's owners.
-        let drafter_config = opts.qwen4_moe_drafter_snapshot.as_deref().map(MoeDrafter::read_config).transpose()?;
         let code = arches.iter().enumerate().map(|(rank, arch)| {
             let selected = model.selected_programs(&shape, &expert, &core, rank)?;
             let selected = match &drafter_config {
                 Some(config) if rank == 0 => {
-                    let names = MoeDrafter::program_names(config)?;
+                    let names = MoeDrafter::program_names(config);
                     selected.with_names(&[MoeDrafter::PROGRAM_FAMILY], names.iter().map(String::as_str))
                 }
                 _ => selected,
@@ -281,8 +296,8 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
             Some(config) => {
                 let sequences = usize::try_from(shape.sequences)?;
                 let sms = opts.physical_sms.unwrap_or(arches[0].sms);
-                recipe.with_drafter(MoeDrafter::new(cfg, config, sequences, sequences, u64::from(sms),
-                    opts.draft_kv_cache)?)?
+                recipe.with_drafter(MoeDrafter::new_with_prefix(cfg, config, sequences, sequences, u64::from(sms),
+                    opts.draft_kv_cache, warm)?)?
             }
             None => recipe,
         };

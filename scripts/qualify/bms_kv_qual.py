@@ -244,6 +244,7 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         default_bms="i4m",
         supported_bms=("i4m", "i8:i4m"),
         rotated_refusal_formats=("i4mr", "i8:i4mr"),
+        draft_key="DRAFT_KV_CACHE",
         native_mtp_refused_with_bms=True,
         default_g8_speculator="off",
         reuse_rule="exact",

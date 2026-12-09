@@ -19,13 +19,55 @@ use crate::shared::speculation::dflash::{self, ContextRow, DflashConfig, DflashD
     TAP_ROWS};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::ArenaTag;
+use cuteafd_loader::families::qwen4::draft_prefix::{CommittedInterval, WarmAdmission, WarmDflashContext, WarmRingLayout};
+use cuteafd_ffi::CuteafdDeviceBuffer;
 use std::{cell::RefCell, ffi::c_void, path::Path};
 
 
 pub(crate) struct Qwen4Dflash<'a> {
     drafter: DflashDrafter<'a>,
-    /// Per state slot: the end of the positions committed to its context ring.
-    committed: RefCell<Vec<usize>>,
+    /// Per bound state slot: cold deduplication and the independent certificate
+    /// of contiguous, successfully written ring rows.
+    committed: RefCell<Vec<SlotCommit>>,
+    /// Immutable launch identity and exact combined owner witness.
+    warm: Option<WarmAdmission>,
+}
+
+/// Preserve the existing cold-path chunk deduplication end independently of
+/// the stronger warm certificate. An end alone is not proof of valid ring bytes.
+#[derive(Debug, Clone, Copy, Default)]
+struct SlotCommit {
+    cold_end: usize,
+    certified: Option<CommittedInterval>,
+}
+
+impl SlotCommit {
+    fn bind(&mut self) { self.certified = None; }
+
+    fn restore_cold(&mut self, frontier: usize) {
+        self.cold_end = frontier;
+        self.bind();
+    }
+
+    fn restore_warm(&mut self, frontier: usize, interval: CommittedInterval) -> Result<()> {
+        self.bind();
+        ensure!(interval.bounds().end == frontier, "invalid Qwen4 restored DFlash2 interval");
+        self.cold_end = frontier;
+        self.certified = Some(interval);
+        Ok(())
+    }
+
+    /// Withdraw the certificate before any potentially partial write. Publish
+    /// only after the stream-ordered context update has successfully queued.
+    fn update(&mut self, first: usize, rows: usize, write: impl FnOnce() -> Result<()>) -> Result<()> {
+        let previous = self.certified.take();
+        let end = first.checked_add(rows).context("DFlash2 context frontier overflow")?;
+        let certified = CommittedInterval::append(previous, first, rows)?;
+        write()?;
+        self.cold_end = end;
+        self.certified = certified;
+        Ok(())
+    }
 }
 
 /// The drafter's own config against the target.
@@ -37,15 +79,23 @@ impl<'a> Qwen4Dflash<'a> {
     /// Loads `snapshot` on the engine's device and stream with one context ring
     /// per state slot; a draft step takes up to `sequences` blocks.
     pub(super) fn load(engine: &Qwen4Engine<'a>, snapshot: &Path, kv_cache: cuteafd_core::GqaPlaneKvLayout,
-        sequences: usize) -> Result<Self> {
-        let config = DflashConfig::read(snapshot)?;
-        check_config(&config, engine.cfg.hidden, engine.cfg.vocab_size, engine.cfg.layers)?;
+        parsed: &cuteafd_loader::families::qwen4::draft_prefix::ParsedDrafter, sequences: usize,
+        warm: Option<WarmAdmission>) -> Result<Self> {
+        parsed.require_snapshot(snapshot)?;
+        let config = parsed.config();
+        check_config(config, engine.cfg.hidden, engine.cfg.vocab_size, engine.cfg.layers)?;
+        if let Some(warm) = warm {
+            ensure!(WarmRingLayout::new(config, kv_cache)? == warm.layout(),
+                "Qwen4 warm DFlash2 runtime layout differs from admitted identity");
+            ensure!(parsed.warm_identity(&cuteafd_loader::default_hf_home(), warm.layout(), warm.identity.target())? == warm.identity,
+                "Qwen4 warm DFlash2 checkpoint changed after admission");
+        }
         ensure!(matches!(engine.weights.head, Qwen4Head::Bf16(_)), "Qwen4 DFlash2 drafts through the BF16 target head");
         let library = engine.library;
         let device = Device { library, id: library.cuda_get_device()? };
         let tag = || ArenaTag::drafter_weights("qwen4/dflash2");
-        let requests = DflashDrafter::arena_requests(snapshot, cuteafd_loader::placement::families::qwen4::moe_plan::MoeDrafter::REPRESENTATION, &[device.id], 0)?
-            .remove(&device.id).context("Qwen4 DFlash2 arena lacks the coordinator device")?;
+        let requests = cuteafd_loader::families::glm5::draft_physical::gqa_checkpoint_arena_requests_with_config(
+            snapshot, config, cuteafd_loader::placement::families::qwen4::moe_plan::MoeDrafter::REPRESENTATION, 0, 1)?;
         let layout = cuteafd_loader::serving_capacity::WeightArenaLayout::new(
             cuteafd_loader::placement::families::qwen4::moe_plan::MoeDrafter::ARENA, requests)?;
         let arena = DeviceWeightArena::new(device, layout, tag())?;
@@ -56,7 +106,7 @@ impl<'a> Qwen4Dflash<'a> {
             let file = if crate::shared::experts::rtx::dense::is_recording() { Vec::new() } else {
                 dflash::prefetch(snapshot).join().map_err(|_| anyhow::anyhow!("Qwen4 DFlash2 read panicked"))??
             };
-            DflashDrafter::load_with(library, engine.programs, TargetProjection::Bf16, snapshot, file, engine.stream,
+            DflashDrafter::load_with_config(library, engine.programs, TargetProjection::Bf16, snapshot, config, file, engine.stream,
                 engine.slots, sequences, mask, true, cuteafd_loader::placement::families::qwen4::moe_plan::MoeDrafter::REPRESENTATION,
                 crate::shared::fp8_linear::Fp8Scales::Amax, crate::shared::fp8_linear::Fp8Rows::W8a16, kv_cache,
                 |id, name, bytes| {
@@ -65,7 +115,7 @@ impl<'a> Qwen4Dflash<'a> {
                 })
         })?;
         drafter.prepare_workspace()?;
-        Ok(Self { drafter, committed: RefCell::new(vec![0; engine.slots]) })
+        Ok(Self { drafter, committed: RefCell::new(vec![SlotCommit::default(); engine.slots]), warm })
     }
 
     pub(super) fn taps(&self, layer: usize) -> bool { self.drafter.tap_index(layer).is_some() }
@@ -88,15 +138,72 @@ impl<'a> Qwen4Dflash<'a> {
         self.drafter.tap_streams_at(layer, mixed, 1, first, rows, to)
     }
 
+    pub(super) fn warm_mark(&self) -> Option<WarmAdmission> { self.warm }
+
+    /// Physical K/V planes in the immutable layout order. These are views of
+    /// existing slot rings, never another retained allocation.
+    pub(super) fn warm_planes(&self, slot: usize) -> Result<Vec<CuteafdDeviceBuffer>> {
+        let warm = self.warm.context("Qwen4 DFlash2 warm ring is not enabled")?;
+        let planes = self.drafter.gqa_window_planes(slot)?;
+        ensure!(planes.len() == warm.layout().planes()
+            && planes.iter().all(|p| p.bytes == warm.layout().plane_bytes()),
+            "Qwen4 DFlash2 live ring planes differ from admitted warm mark");
+        Ok(planes)
+    }
+
+    fn certified(&self, slot: usize, frontier: usize) -> Option<CommittedInterval> {
+        self.committed.borrow().get(slot).and_then(|state| state.certified)
+            .filter(|interval| interval.bounds().end == frontier)
+    }
+
+    pub(super) fn capture_warm(&self, slot: usize, frontier: usize) -> Option<WarmDflashContext> {
+        let warm = self.warm?;
+        WarmDflashContext::capture(warm.identity, self.certified(slot, frontier), frontier)
+    }
+
+    /// The certificate supplied by a device/host mark is consumed only when
+    /// both immutable identity and exact target frontier match.
+    pub(super) fn restored_interval(&self, saved: Option<WarmDflashContext>, frontier: usize) -> Option<CommittedInterval> {
+        saved?.restore(self.warm?.identity, frontier)
+    }
+
+    /// Called only after the prefix stream has queued its landed join.
+    pub(super) fn install_restored_interval(&self, slot: usize, frontier: usize, interval: CommittedInterval) -> Result<()> {
+        ensure!(self.warm.is_some(), "Qwen4 DFlash2 warm ring is not enabled");
+        self.committed.borrow_mut().get_mut(slot).context("Qwen4 DFlash2 state slot")?
+            .restore_warm(frontier, interval)
+    }
+
+    fn clamp_warm_floor(&self, slot: usize, frontier: usize, seq: &mut MtpSeq) -> Result<()> {
+        if self.warm.is_some() {
+            let valid = self.certified(slot, frontier).context("Qwen4 DFlash2 ready without committed context")?;
+            seq.block.valid_from = valid.bounds().start;
+        }
+        Ok(())
+    }
+
+    /// A new placement owns no certified bytes, even if another sequence left
+    /// the same numeric frontier in the slot. This runs before prefix restore.
+    pub(super) fn invalidate_binding(&self, slot: i32) {
+        let mut committed = self.committed.borrow_mut();
+        if let Some(state) = usize::try_from(slot).ok().and_then(|slot| committed.get_mut(slot)) {
+            state.bind();
+        }
+    }
+
     /// Commits tap rows `tap_row..tap_row + rows` as positions `first..first + rows` of `slot`.
     fn commit(&self, slot: usize, tap_row: usize, first: usize, rows: usize) -> Result<()> {
-        ensure!(tap_row + rows <= TAP_ROWS, "Qwen4 DFlash2 tap rows beyond {TAP_ROWS}");
-        if rows > 0 {
-            self.drafter.update(&(0..rows).map(|r| ContextRow { tap_row: tap_row + r, slot, position: first + r })
-                .collect::<Vec<_>>())?;
-        }
-        *self.committed.borrow_mut().get_mut(slot).context("Qwen4 DFlash2 state slot")? = first + rows;
-        Ok(())
+        let mut committed = self.committed.borrow_mut();
+        let state = committed.get_mut(slot).context("Qwen4 DFlash2 state slot")?;
+        state.update(first, rows, || {
+            ensure!(tap_row.checked_add(rows).is_some_and(|end| end <= TAP_ROWS),
+                "Qwen4 DFlash2 tap rows beyond {TAP_ROWS}");
+            if rows > 0 {
+                self.drafter.update(&(0..rows).map(|r| ContextRow { tap_row: tap_row + r, slot, position: first + r })
+                    .collect::<Vec<_>>())?;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -108,13 +215,30 @@ fn slot(placement: &Qwen4Placement) -> Result<usize> {
     Ok(usize::try_from(placement.slot)?)
 }
 
-/// A restored prefix carries no drafter context: the sequence starts cold at
-/// `frontier`, whatever an earlier request left in its slot's ring.
+fn restore_block(seq: &mut MtpSeq, frontier: usize, warm: bool, valid: Option<CommittedInterval>) {
+    use crate::shared::qwen::scheduler::DraftState;
+    seq.restored(frontier);
+    if warm {
+        // A mark never preserves a proposal, anchor or ready flag.
+        seq.block.anchor = None;
+        seq.block.scores.clear();
+        if let Some(interval) = valid.filter(|v| v.bounds().end == frontier) {
+            seq.block.valid_from = interval.bounds().start;
+        }
+    }
+}
+
+/// A restored prefix starts cold unless restore_with installed a successful
+/// exact warm certificate at this frontier. A new slot never reuses old bytes.
 pub(crate) fn restore(engine: &Qwen4Engine<'_>, placement: &Qwen4Placement, frontier: usize, seq: &mut MtpSeq)
     -> Result<()> {
-    use crate::shared::qwen::scheduler::DraftState;
-    *drafter(engine)?.committed.borrow_mut().get_mut(slot(placement)?).context("Qwen4 DFlash2 state slot")? = frontier;
-    seq.restored(frontier);
+    let draft = drafter(engine)?;
+    let slot = slot(placement)?;
+    let valid = draft.warm.and_then(|_| draft.certified(slot, frontier));
+    restore_block(seq, frontier, draft.warm.is_some(), valid);
+    if valid.is_none() {
+        draft.committed.borrow_mut().get_mut(slot).context("Qwen4 DFlash2 state slot")?.restore_cold(frontier);
+    }
     Ok(())
 }
 
@@ -134,11 +258,17 @@ pub(crate) fn prefill_chunk(engine: &Qwen4Engine<'_>, placement: &Qwen4Placement
     let end = start + chunk.len();
     ensure!(!chunk.is_empty() && placement.len == end, "Qwen4 DFlash2 prefill differs from the committed target frontier");
     let slot = slot(placement)?;
-    if draft.committed.borrow().get(slot).copied() != Some(end) || start == 0 {
-        let rows = chunk.len().min(TAP_ROWS);
+    let rows = chunk.len().min(TAP_ROWS);
+    let eager = if draft.warm.is_some() {
+        draft.certified(slot, end).is_some_and(|valid| valid.covers(end - rows, end))
+    } else {
+        draft.committed.borrow().get(slot).map(|state| state.cold_end) == Some(end)
+    };
+    if !eager || start == 0 {
         draft.commit(slot, 0, end - rows, rows)?;
     }
     chunk_ready(seq, start, next);
+    draft.clamp_warm_floor(slot, end, seq)?;
     Ok(())
 }
 
@@ -151,6 +281,7 @@ pub(crate) fn prefill_packed(engine: &Qwen4Engine<'_>,
         if !s.neural { continue; }
         draft.commit(slot(s.placement)?, segment.tap_offset, s.start + segment.rows - segment.tap_rows, segment.tap_rows)?;
         chunk_ready(s.draft, s.start, s.next);
+        draft.clamp_warm_floor(slot(s.placement)?, s.placement.len, s.draft)?;
     }
     Ok(())
 }
@@ -177,9 +308,14 @@ pub(crate) fn draft(engine: &Qwen4Engine<'_>, seqs: &mut [DraftSeq<'_>], timing:
     for s in seqs.iter_mut() { s.seq.block.scores.clear(); }
     let selected = seqs.iter().enumerate().filter(|(_, s)| s.depth > 0).map(|(index, s)| {
         ensure!(s.seq.block.ready && s.depth <= draft.drafts(), "Qwen4 DFlash2 continuation is cold or too deep");
-        Ok((index, dflash::DraftSeq { slot: slot(s.placement)?,
+        let slot = slot(s.placement)?;
+        let valid_from = if draft.warm.is_some() {
+            let interval = draft.certified(slot, s.placement.len).context("Qwen4 DFlash2 proposal lacks certified ring context")?;
+            s.seq.block.valid_from.max(interval.bounds().start)
+        } else { s.seq.block.valid_from };
+        Ok((index, dflash::DraftSeq { slot,
             anchor: s.seq.block.anchor.context("Qwen4 DFlash2 anchor absent")?, position: s.placement.len,
-            valid_from: s.seq.block.valid_from }))
+            valid_from }))
     }).collect::<Result<Vec<_>>>()?;
     for batch in selected.chunks(draft.drafter.max_batch_sequences()) {
         let rows = batch.iter().map(|(_, seq)| *seq).collect::<Vec<_>>();
@@ -218,6 +354,7 @@ pub(crate) fn accept(engine: &Qwen4Engine<'_>, verified: &mut [Verified<'_>], sp
         draft.commit(slot(v.placement)?, v.first_row, v.start, kept)?;
         v.seq.block.ready = true;
         v.seq.block.anchor = Some(after);
+        draft.clamp_warm_floor(slot(v.placement)?, v.placement.len, v.seq)?;
     }
     Ok(())
 }
@@ -233,6 +370,69 @@ mod tests {
     /// RadixArk/Qwen4-35B-A3B-Dflash2 @ 162f0a55 (config.json fields the shared reader takes).
     fn radixark() -> serde_json::Value {
         serde_json::from_str(include_str!("../../../../cuteafd-loader/tests/fixtures/qwen4_dflash2_config.json")).unwrap()
+    }
+
+    #[test]
+    fn dflash2_warm_full_hit_needs_new_anchor_and_committed_continuation() -> Result<()> {
+        use crate::shared::qwen::scheduler::DraftState;
+        let mut state = SlotCommit::default();
+        let saved = CommittedInterval::append(None, 2040, 24)?.unwrap();
+        state.restore_warm(2064, saved)?;
+        let mut seq = MtpSeq::default();
+        seq.block.ready = true;
+        seq.block.anchor = Some(7);
+        seq.block.scores.push(0.5);
+        restore_block(&mut seq, 2064, true, state.certified);
+        assert_eq!(seq.block.valid_from, 2040);
+        assert!(!seq.block.ready);
+        assert!(seq.block.scores.is_empty() && seq.block.anchor.is_none());
+        DraftState::close(&mut seq, 9);
+        assert_eq!(seq.block.anchor, Some(9));
+        assert_eq!(seq.pending_rows(), 0, "full prompt hit needs actual newly committed anchor row");
+        state.update(2064, 1, || Ok(()))?;
+        assert_eq!(state.certified.unwrap().bounds(), 2040..2065);
+        assert!(state.restore_warm(2066, saved).is_err());
+        assert!(state.certified.is_none(), "mismatched restore withdraws certificate");
+        restore_block(&mut seq, 2066, true, Some(saved));
+        assert_eq!(seq.block.valid_from, 2066);
+        assert_eq!(seq.pending_rows(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn dflash2_runtime_slot_certificate_is_bound_to_successful_committed_rows() -> Result<()> {
+        let mut state = SlotCommit::default();
+        let range = |state: SlotCommit| state.certified.map(CommittedInterval::bounds);
+        state.restore_cold(20);
+        assert_eq!((state.cold_end, range(state)), (20, None));
+        state.update(20, 16, || Ok(()))?;
+        state.update(36, 7, || Ok(()))?;
+        assert_eq!((state.cold_end, range(state)), (43, Some(20..43)));
+        assert!(state.certified.unwrap().covers(36, 43));
+        // A partial write failure withdraws the whole prior certificate,
+        // including apparently unaffected rows; the legacy end is unchanged.
+        assert!(state.update(43, 8, || anyhow::bail!("failed update")).is_err());
+        assert_eq!((state.cold_end, range(state)), (43, None));
+        state.update(43, 3, || Ok(()))?;
+        assert_eq!(range(state), Some(43..46));
+        state.update(80, 2, || Ok(()))?;
+        assert_eq!(range(state), Some(80..82));
+        state.update(81, 2, || Ok(()))?;
+        assert_eq!(range(state), Some(81..83));
+        state.update(83, TAP_ROWS, || Ok(()))?;
+        assert_eq!(range(state), Some(83..83 + TAP_ROWS));
+        let end = state.cold_end;
+        // New bind (also for non-neural requests) cannot reuse the prior slot
+        // certificate, even if the new request has the same numeric end.
+        state.bind();
+        assert_eq!((state.cold_end, range(state)), (end, None));
+        state.update(end, 0, || Ok(()))?;
+        assert_eq!(range(state), None);
+        state.update(end, 1, || Ok(()))?;
+        state.restore_cold(end + 1);
+        assert_eq!(range(state), None);
+        assert!(state.update(usize::MAX, 1, || panic!("overflow must not call update")).is_err());
+        Ok(())
     }
 
     #[test]

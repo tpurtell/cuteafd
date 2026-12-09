@@ -3249,11 +3249,38 @@ def test_qwen_moe_dflash2_is_an_explicit_pinned_drafter(tmp_path):
     assert _kv_flag(plan, "--drafter-snapshot").endswith(pinned)
     assert _kv_flag(serve, "--draft").endswith(pinned)
     assert _kv_flag(serve, "--mtp") in (None, "0")
+    assert "--qwen4-moe-prefix-draft" not in serve and "--qwen4-moe-prefix-draft" not in plan
     # The automatic choice stays off, and never loads the drafter.
     auto = _family_launch_result(tmp_path / "auto", _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
                                  keys, root_launcher=True)
     assert auto.returncode == 0, auto.stderr
     assert not any("--draft " in line for line in auto.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
+
+
+@pytest.mark.parametrize("kv", ["fp8", "i8", "bf16"])
+def test_qwen_moe_warm_prefix_forwards_same_mark_rule_to_plan_and_serve(tmp_path, kv):
+    keys = ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nVISION=off\n"
+            "SPECULATOR=dflash2\nQWEN4_MOE_PREFIX_DRAFT=on\nPREFIX_CACHE_ENTRIES=32\n"
+            f"PREFIX_CACHE_MARK_MIB=1024\nDRAFT_KV_CACHE={kv}\n")
+    result = _family_launch_result(tmp_path, _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
+                                   keys, root_launcher=True)
+    assert result.returncode == 0, result.stderr
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    serve = next(line for line in result.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
+    for command in (plan, serve):
+        assert "--qwen4-moe-prefix-draft" in command
+        assert _kv_flag(command, "--draft-kv-cache") == kv
+        assert _kv_flag(command, "--prefix-cache-entries") == "32"
+        assert _kv_flag(command, "--prefix-cache-mark-mib") == "1024"
+
+
+def test_qwen_moe_warm_prefix_refuses_no_drafter(tmp_path):
+    keys = ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nVISION=off\n"
+            "SPECULATOR=off\nQWEN4_MOE_PREFIX_DRAFT=on\n")
+    result = _family_launch_result(tmp_path, _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
+                                   keys, root_launcher=True)
+    assert result.returncode != 0
+    assert "QWEN4_MOE_PREFIX_DRAFT=on requires SPECULATOR=dflash2" in result.stderr
 
 
 @pytest.mark.parametrize("bucket_mode", ["auto", None, "off"])

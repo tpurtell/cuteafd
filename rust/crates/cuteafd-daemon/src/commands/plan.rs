@@ -151,6 +151,8 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 kimi_drafter_snapshot: None,
                 muse_drafter_snapshot: None,
                 qwen4_moe_drafter_snapshot: None,
+                qwen4_moe_warm_hf_home: args.qwen4_moe_prefix_draft
+                    .then(|| args.hf_home.clone().unwrap_or_else(default_hf_home)),
                 muse_partial_bf16_max_rows: args.expert_partial_bf16_max_rows,
                 dense_qwen_drafter_snapshot: args.drafter_snapshot.clone().filter(|_| args.speculator != "off"),
                 kimi_draft_fp8: args.draft_fp8.unwrap_or(false),
@@ -765,6 +767,12 @@ fn resolve_config(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, 
     configured!(concurrency, "CONCURRENCY");
     configured!(draft_context_window, "DRAFT_CONTEXT_WINDOW");
     configured!(prefill_waves, "PREFILL_WAVES");
+    if !args.explicit_settings.contains("qwen4_moe_prefix_draft") {
+        if let Some(value) = get("QWEN4_MOE_PREFIX_DRAFT") {
+            anyhow::ensure!(matches!(value.as_str(), "on" | "off"), "QWEN4_MOE_PREFIX_DRAFT must be on or off");
+            args.qwen4_moe_prefix_draft = value == "on";
+        }
+    }
     if args.decode_lanes.is_none() {
         args.decode_lanes = get("DECODE_LANES").map(|v| v.parse().context("DECODE_LANES")).transpose()?;
     }
@@ -892,8 +900,8 @@ fn kv_cache_keys(family: &str) -> &'static [&'static str] {
         "glm5" | "glm5_flash" | "mistral_large4" | "kimi_k3" | "ernie55_flash" => &[MLA_KV_CACHE, DRAFT_KV_CACHE],
         "hy4" => &[MLA_KV_CACHE],
         "hy4_flash" => &[MLA_KV_CACHE, SWA_KV_CACHE],
-        "qwen4" | "qwen4_moe" => &[GQA_KV_CACHE],
-        "qwen3_5" | "minimax_m3" => &[GQA_KV_CACHE, DRAFT_KV_CACHE],
+        "qwen4" => &[GQA_KV_CACHE],
+        "qwen4_moe" | "qwen3_5" | "minimax_m3" => &[GQA_KV_CACHE, DRAFT_KV_CACHE],
         "step5" | "lfm3" => &[GQA_KV_CACHE, SWA_KV_CACHE],
         "ergo" => &[GQA_KV_CACHE, SWA_KV_CACHE, DRAFT_KV_CACHE],
         "muse_spark" | "inkling2" | "inkling2_mini" | "mimo_v2" => &[GQA_KV_CACHE, SWA_KV_CACHE, DRAFT_KV_CACHE],
@@ -1472,6 +1480,12 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     }
     let requested_speculator = args.speculator.clone();
     resolve_speculator(&mut args, &snapshot, family, &cfg)?;
+    if args.qwen4_moe_prefix_draft {
+        anyhow::ensure!(family == "qwen4_moe" && args.speculator == "dflash2"
+            && args.attention.core_view == cuteafd_loader::plan::checkpoint::CoreView::Original
+            && args.kv.qwen.bms_layout().is_none(),
+            "QWEN4_MOE_PREFIX_DRAFT requires the original Qwen4 MoE external DFlash2 non-BMS route");
+    }
     let replay_explicit = args.replay_records;
     let mut settings = resolve_settings(&mut args, family, &cfg)?;
     if family == "glm5_flash" {
@@ -5454,6 +5468,7 @@ mod tests {
             prefix_cache_entries: None,
             prefix_cache_mark_mib: 2048,
             mimo_prefix_draft: false,
+            qwen4_moe_prefix_draft: false,
             mimo_rings: 0,
             expert_input: crate::families::mimo_v2::engine::ExpertInput::Fp8,
             draft_sequences: None,
@@ -7146,13 +7161,21 @@ mod tests {
             dir.path().join("config.json"),
             include_str!("../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"),
         ).unwrap();
-        assert_eq!(kv_cache_keys("qwen4_moe"), &[GQA_KV_CACHE]);
+        assert_eq!(kv_cache_keys("qwen4_moe"), &[GQA_KV_CACHE, DRAFT_KV_CACHE]);
+        assert_eq!(kv_cache_keys("qwen4"), &[GQA_KV_CACHE]);
         for choice in ["fp8", "bf16", "i8", "i8:i4", "i4"] {
             assert_eq!(resolved_kv("qwen4_moe", &[("GQA_KV_CACHE", choice)]).unwrap().qwen.to_string(), choice);
         }
-        for foreign in ["MLA_KV_CACHE", "SWA_KV_CACHE", "DRAFT_KV_CACHE"] {
+        for foreign in ["MLA_KV_CACHE", "SWA_KV_CACHE"] {
             assert!(resolved_kv("qwen4_moe", &[(foreign, "fp8")]).is_err(), "qwen4_moe must refuse {foreign}");
         }
+        for (choice, expected) in [("fp8", cuteafd_core::GqaPlaneKvLayout::Fp8),
+            ("i8", cuteafd_core::GqaPlaneKvLayout::I8), ("bf16", cuteafd_core::GqaPlaneKvLayout::Bf16)] {
+            assert_eq!(resolved_kv_with("qwen4_moe", &[("DRAFT_KV_CACHE", choice)], K2Serving::BUILD)
+                .unwrap().draft_kv_cache, expected);
+        }
+        assert!(resolved_kv("qwen4_moe", &[("DRAFT_KV_CACHE", "i4")]).is_err());
+        assert!(resolved_kv("qwen4", &[("DRAFT_KV_CACHE", "fp8")]).is_err());
         let cfg = std::collections::BTreeMap::new();
         let mut auto_req = args(dir.path(), 0, false);
         auto_req.rtx = 1;
@@ -7181,6 +7204,10 @@ mod tests {
 
         // The external DFlash2 drafter is an explicit choice that replaces native MTP.
         let mut draft_req = args(dir.path(), 0, false);
+        assert!(!draft_req.qwen4_moe_prefix_draft);
+        let warm_cfg = [("QWEN4_MOE_PREFIX_DRAFT".to_owned(), "on".to_owned())].into_iter().collect();
+        resolve_config(&mut draft_req, &warm_cfg).unwrap();
+        assert!(draft_req.qwen4_moe_prefix_draft);
         draft_req.speculator = "dflash2".into();
         draft_req.native_mtp_layers = 3;
         resolve_speculator(&mut draft_req, dir.path(), "qwen4_moe", &cfg).unwrap();
