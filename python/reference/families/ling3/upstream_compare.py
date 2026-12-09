@@ -89,6 +89,8 @@ TOLERANCES = {
     # control (a): sublayers with the backend's full precision flow on upstream's own sublayer inputs
     "exact.attn_pre": Tolerance("operands handed to the attention kernel; BF16 storage upstream", rel_l2_max=5e-3),
     "exact.attn_post": Tolerance("gate, norm and output projection on upstream's kernel output", rel_l2_max=5e-3),
+    "exact.attn_kernel": Tolerance("our F32 kernel on upstream's kernel operands, then the output path: the kernel's "
+                                   "internal rounding after one FP8 input quantization", rel_l2_max=2e-2),
     "exact.attn": Tolerance("whole attention; upstream's KDA / softmax kernels round inside, ours are F32, and "
                             "that difference passes one FP8 input quantization", rel_l2_max=2e-2),
     "exact.mlp": Tolerance("whole MLP; BF16 accumulation of routed experts upstream", rel_l2_max=5e-3),
@@ -231,15 +233,21 @@ class exact_arithmetic:
     rotation with their kernels' rounding. Operators the backend runs in F32 (norms, gates, the KDA and attention kernels' outer
     arithmetic) stay F32; their BF16 storage is the next linear's input rounding."""
 
+    def __init__(self, *, swiglu_f32_once: bool = False):
+        """``swiglu_f32_once`` uses the step kernel's rounding (F32, rounded once) for every SwiGLU, with or
+        without a limit: the routed experts' fused kernel is compared under both rounding styles."""
+        self.swiglu_f32_once = swiglu_f32_once
+
     def __enter__(self):
         import torch
         self.previous = model.linear, model.swiglu, model.rotate
-        plain = model.swiglu
+        plain, once = model.swiglu, self.swiglu_f32_once
 
         def swiglu(gate, up, limit):
             model.swiglu = plain          # ``upstream_swiglu`` calls the reference formula itself
             try:
-                return upstream_swiglu(gate.to(torch.bfloat16), up.to(torch.bfloat16), limit, limit is not None).float()
+                return upstream_swiglu(gate.to(torch.bfloat16), up.to(torch.bfloat16), limit,
+                                       once or limit is not None).float()
             finally:
                 model.swiglu = swiglu
         model.linear, model.swiglu = UpstreamExact(model.linear), swiglu
@@ -717,6 +725,27 @@ class Runner:
         def feed_forward(normed):
             return model.moe(normed, w, c, layer, n) if c.is_moe(layer) else model.mlp(normed, w, "mlp.")
 
+        def kernel_then_post():
+            """Our F32 kernel on upstream's own kernel operands, then everything after it: the attention
+            output when only the kernel differs. Its distance from attn_post is the kernel's internal
+            rounding after the output projection's FP8 input quantization."""
+            if c.is_mla(layer):
+                p = ".self_attn"
+                q_up = t.get(f"{p}.mla_attn.mla_attn:in.0", dev).float()
+                kv = t.get(f"{p}.kv_b_proj:out.0", dev).float().reshape(len(x), heads, c.qk_nope_head_dim + c.v_head_dim)
+                k_nope, v_up = kv.split([c.qk_nope_head_dim, c.v_head_dim], -1)
+                k_up = torch.cat((k_nope, t.get(f"{p}.mla_attn.mla_attn:in.2", dev).float().expand(-1, heads, -1)), -1)
+                ones = torch.ones(len(x), heads, 1, device=dev)
+                core = model.bf16(model.causal_attention(q_up, k_up, v_up, ones, model.mla_softmax_scale(c, n)))
+                gate = model.mla_gate(model.linear(x, w["attention.g_proj.weight"]), n)[:, :, None]
+                return model.linear((core.reshape(len(x), heads, c.v_head_dim) * gate).reshape(len(x), -1),
+                                    w["attention.dense.weight"])
+            q_up, k_up, v_up = (t.get(f"/chunk_kda:in.{name}", dev)[0].float() for name in "qkv")
+            qn, kn = model.kda_normalize(q_up, k_up, c, n)
+            o, _ = model.kda_chunked(qn, kn, v_up, t.get("/chunk_kda:in.g", dev)[0].float(),
+                                     t.get("/chunk_kda:in.beta", dev)[0].float())
+            return model.kda_output(model.bf16(o), x, w, c, n)
+
         with exact_arithmetic():
             if c.is_mla(layer):
                 p = ".self_attn"
@@ -742,8 +771,17 @@ class Runner:
                     add("exact.attn_pre", "k_normalized", k, t.get("/l2norm_fwd:out#1", dev))
                 post = model.kda_output(t.get("/chunk_kda:out.0", dev)[0].float(), x, w, c, n)
             add("exact.attn_post", "default", post, attn_up)
+            add("exact.attn_kernel", "default", kernel_then_post(), attn_up)
             add("exact.attn", "default", attention(x), attn_up)
             add("exact.mlp", "default", feed_forward(x2), mlp_up)
+            if c.is_moe(layer):
+                # the routed experts' fused kernel may round its SwiGLU like the step kernel: measured
+                routed_limit, shared_limit = c.swiglu_limits(layer, n.swiglu_limit)
+                ids, probs = model.route(x2, w, c)
+                shared = model.mlp(x2, w, "mlp.shared_experts.", shared_limit)
+                with exact_arithmetic(swiglu_f32_once=True):
+                    routed = model.routed_experts(x2, ids, probs, w["experts"], c, routed_limit)
+                add("exact.mlp", "routed_swiglu=f32_once", routed + shared, mlp_up)
             # the whole layer: upstream keeps the residual stream in BF16 and its norms read the rounded sums
             total = model.bf16(hidden)
             mid = model.bf16(total + model.bf16(attention(model.bf16(

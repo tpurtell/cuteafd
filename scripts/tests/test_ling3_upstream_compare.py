@@ -245,7 +245,7 @@ def test_upstream_fp8_arm_explains_the_block_difference():
     # The control, run with the upstream-matched switches as base: with the full precision flow every
     # sublayer is at BF16 noise, far below the emulated arm. With a base that rounds elsewhere it is not.
     matched = replay(sources.Numerics(**UPSTREAM_LIKE), base=sources.Numerics(**UPSTREAM_LIKE))[0].report
-    for tap in ("exact.attn_pre", "exact.attn_post", "exact.attn", "exact.mlp", "exact.layer"):
+    for tap in ("exact.attn_pre", "exact.attn_post", "exact.attn_kernel", "exact.attn", "exact.mlp", "exact.layer"):
         assert max(row["rel_l2"] for row in matched.rows if row["tap"] == tap) < 4e-3, tap
     assert matched.worst("exact.layer", "default") < 0.5 * matched.worst("emulated.layer", "default")
     assert report.worst("exact.attn", "default") > 2 * matched.worst("exact.attn", "default")
