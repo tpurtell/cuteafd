@@ -704,3 +704,6 @@ fn byte_comparison_never_substitutes_numerical_equality() -> Result<()> {
     assert!(compare_row(&1f32.to_le_bytes(), &[1, 2]).is_err());
     Ok(())
 }
+
+#[path = "bms_gate_entry.rs"]
+mod gate_entry;
