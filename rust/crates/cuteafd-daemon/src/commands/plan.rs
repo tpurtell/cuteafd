@@ -2021,7 +2021,7 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
     let enabled = match (family, args.speculator.as_str()) {
         (_, "off") | ("hy4" | "hy4_flash", "dfly2") | ("qwen3_5", "dspark" | "mtp") | ("kimi_k3", "dflash2"|"dspark") | ("muse_spark" | "inkling2_mini", "dflash2") | ("glm5", "dflash2") | ("glm5_flash", "dflash2" | "dspark")
         | ("mimo_v2", "dflash2" | "mtp") | ("qwen4", "auto") | ("qwen4" | "qwen4_moe" | "step5", "mtp")
-        | ("deepseek_v4" | "deepseek_v41" | "mistral_large4" | "minimax_m3" | "inkling2" | "inkling2_mini" | "ernie55_flash", "dspark") => true,
+        | ("deepseek_v4" | "deepseek_v41" | "mistral_large4" | "minimax_m3" | "inkling2" | "inkling2_mini" | "ernie55_flash" | "ergo", "dspark") => true,
         _ => false,
     };
     anyhow::ensure!(enabled, "SPECULATOR={} does not apply to {family}", args.speculator);
@@ -2534,6 +2534,25 @@ mod tests {
         assert_eq!((layout.prefill_lanes, layout.prefill_waves, layout.prefill_span_rows), (2, 2, Some(8192)));
         let default = parse(&["cuteafd", "plan", "model", "--layout"]);
         assert_eq!((default.prefill_lanes, default.prefill_waves, default.prefill_span_rows), (0, 1, None));
+    }
+
+    /// #530: Ergo drafts only on request (SPECULATOR=dspark); auto and off stay off, and
+    /// other drafter kinds are refused before admission.
+    #[test]
+    fn ergo_speculator_is_opt_in_dspark_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = std::collections::BTreeMap::new();
+        for (selected, expected) in [("dspark", Ok("dspark")), ("auto", Ok("off")), ("off", Ok("off")),
+            ("dflash2", Err("SPECULATOR=dflash2 does not apply to ergo")), ("mtp", Err("SPECULATOR=mtp does not apply to ergo"))] {
+            let mut request = args(dir.path(), 1, false);
+            request.speculator = selected.into();
+            let resolved = resolve_speculator(&mut request, dir.path(), "ergo", &cfg).map(|()| request.speculator.clone());
+            match (resolved, expected) {
+                (Ok(value), Ok(want)) => assert_eq!(value, want, "{selected}"),
+                (Err(error), Err(want)) => assert!(error.to_string().contains(want), "{selected}: {error}"),
+                (got, want) => panic!("{selected}: {got:?} vs {want:?}"),
+            }
+        }
     }
 
     #[test]
