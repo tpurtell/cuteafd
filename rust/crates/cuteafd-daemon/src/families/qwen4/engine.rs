@@ -4989,10 +4989,10 @@ impl<'a> Qwen4Engine<'a> {
         unsafe { table.mapped().consumed(self.execution_stream()) }
     }
 
-    /// Whether `stem`'s program over `layer` reads an E4M3 projection: layers
-    /// whose projections are held FP8-only (`--fp8-decode`, or the Qwen4 MoE
-    /// `--fp8-projections` groups) take the `_w8*` programs in every step
+    /// Layers whose projections are held FP8-only (`--fp8-decode`, or the Qwen4
+    /// MoE `--fp8-projections` groups) take the `_w8*` programs in every step
     /// shape; their prefill programs then add the W8A8 switch (`fp8_rows`).
+    /// Whether `stem`'s program over `layer` reads an E4M3 projection.
     fn w8(layer: &Qwen4Layer<'_>, stem: &str) -> bool {
         let fp8 = layer.fp8_projections();
         fp8.program_stem(stem) != Fp8Projections::NONE.program_stem(stem)
