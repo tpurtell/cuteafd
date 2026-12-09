@@ -78,6 +78,12 @@ const RELEASE_IN_PROGRESS_POLL_INTERVAL: Duration = Duration::from_millis(20);
 pub enum RemoteArenaControlError {
     #[error("control socket I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("control socket timed out during {operation}: {source}")]
+    SocketTimeout {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("control frame JSON error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("invalid control magic header")]
@@ -103,6 +109,24 @@ pub enum RemoteArenaControlError {
     Backend(#[from] RemoteArenaError),
     #[error("invalid control argument: {0}")]
     InvalidArgument(String),
+}
+
+impl RemoteArenaControlError {
+    /// Only call for I/O on a blocking, timeout-configured control stream. Linux
+    /// SO_RCVTIMEO/SO_SNDTIMEO expiration appears as EAGAIN (WouldBlock); other
+    /// platforms may return TimedOut. Do not retry a partially transferred frame.
+    fn blocking_socket_io(operation: &'static str, source: std::io::Error) -> Self {
+        if matches!(source.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+            Self::SocketTimeout { operation, source }
+        } else {
+            Self::Io(source)
+        }
+    }
+
+    fn is_timeout(&self) -> bool {
+        matches!(self, Self::SocketTimeout { .. })
+            || matches!(self, Self::Io(err) if err.kind() == ErrorKind::TimedOut)
+    }
 }
 
 /// How the Spark Engram arena is populated during startup (RFC #425 R2 §4b).
@@ -315,7 +339,8 @@ pub fn peek_is_remote_arena_control(stream: &TcpStream) -> std::io::Result<bool>
     result
 }
 
-/// Writes one 4-byte big-endian length-prefixed JSON control frame (`1..=1 MiB`).
+/// Writes one 4-byte big-endian length-prefixed JSON control frame (`1..=1 MiB`)
+/// on a blocking, timeout-configured control stream.
 pub fn write_len_frame<T: Serialize>(
     stream: &mut TcpStream,
     msg: &T,
@@ -327,24 +352,35 @@ pub fn write_len_frame<T: Serialize>(
         });
     }
     let len_be = (payload.len() as u32).to_be_bytes();
-    stream.write_all(&len_be)?;
-    stream.write_all(&payload)?;
-    stream.flush()?;
+    stream.write_all(&len_be).map_err(|err| {
+        RemoteArenaControlError::blocking_socket_io("write frame length", err)
+    })?;
+    stream.write_all(&payload).map_err(|err| {
+        RemoteArenaControlError::blocking_socket_io("write frame payload", err)
+    })?;
+    stream.flush().map_err(|err| {
+        RemoteArenaControlError::blocking_socket_io("flush frame", err)
+    })?;
     Ok(())
 }
 
-/// Reads one 4-byte big-endian length-prefixed JSON control frame (`1..=1 MiB`).
+/// Reads one 4-byte big-endian length-prefixed JSON control frame (`1..=1 MiB`)
+/// on a blocking, timeout-configured control stream.
 pub fn read_len_frame<T: for<'de> Deserialize<'de>>(
     stream: &mut TcpStream,
 ) -> Result<T, RemoteArenaControlError> {
     let mut len_buf = [0u8; 4];
-    stream.read_exact(&mut len_buf)?;
+    stream.read_exact(&mut len_buf).map_err(|err| {
+        RemoteArenaControlError::blocking_socket_io("read frame length", err)
+    })?;
     let len = u32::from_be_bytes(len_buf) as usize;
     if len == 0 || len > MAX_REMOTE_ARENA_CONTROL_FRAME_BYTES {
         return Err(RemoteArenaControlError::InvalidFrameLength { bytes: len });
     }
     let mut payload = vec![0u8; len];
-    stream.read_exact(&mut payload)?;
+    stream.read_exact(&mut payload).map_err(|err| {
+        RemoteArenaControlError::blocking_socket_io("read frame payload", err)
+    })?;
     Ok(serde_json::from_slice(&payload)?)
 }
 
@@ -381,10 +417,17 @@ fn write_all_until(
             }
             Ok(n) => buf = &buf[n..],
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(err) => return Err(RemoteArenaControlError::Io(err)),
+            Err(err) => {
+                return Err(RemoteArenaControlError::blocking_socket_io(
+                    "write before cleanup deadline",
+                    err,
+                ));
+            }
         }
     }
-    stream.flush()?;
+    stream.flush().map_err(|err| {
+        RemoteArenaControlError::blocking_socket_io("flush before cleanup deadline", err)
+    })?;
     Ok(())
 }
 
@@ -405,7 +448,12 @@ fn read_exact_until(
             }
             Ok(n) => buf = &mut buf[n..],
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(err) => return Err(RemoteArenaControlError::Io(err)),
+            Err(err) => {
+                return Err(RemoteArenaControlError::blocking_socket_io(
+                    "read before cleanup deadline",
+                    err,
+                ));
+            }
         }
     }
     Ok(())
@@ -817,7 +865,9 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
     pub fn serve_stream(&self, mut stream: TcpStream) -> Result<(), RemoteArenaControlError> {
         configure_control_stream(&stream, self.timeout)?;
         let mut magic = [0u8; 4];
-        stream.read_exact(&mut magic)?;
+        stream.read_exact(&mut magic).map_err(|err| {
+            RemoteArenaControlError::blocking_socket_io("read magic", err)
+        })?;
         if magic != REMOTE_ARENA_CONTROL_MAGIC {
             return Err(RemoteArenaControlError::InvalidMagic);
         }
@@ -2174,13 +2224,7 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
             ))
         };
         let map_deadline_err = |err: RemoteArenaControlError, saw_in_progress: bool| {
-            if saw_in_progress
-                && matches!(
-                    &err,
-                    RemoteArenaControlError::Io(io_err)
-                        if matches!(io_err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
-                )
-            {
+            if saw_in_progress && err.is_timeout() {
                 in_progress_timeout_err()
             } else {
                 err
@@ -2641,7 +2685,8 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
             return Phase1RankResult::Failed {
                 rank: peer.rank,
                 refusal: RemoteArenaRefusal::RegistrationFailed {
-                    detail: format!("write magic failed: {err}"),
+                    detail: RemoteArenaControlError::blocking_socket_io("write magic", err)
+                        .to_string(),
                 },
             };
         }
@@ -2790,7 +2835,12 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
         configure_control_stream(&stream, self.timeout).map_err(|e| (peer, e.to_string()))?;
         stream
             .write_all(&REMOTE_ARENA_CONTROL_MAGIC)
-            .map_err(|e| (peer, format!("write magic failed: {e}")))?;
+            .map_err(|err| {
+                (
+                    peer,
+                    RemoteArenaControlError::blocking_socket_io("write magic", err).to_string(),
+                )
+            })?;
 
         write_len_frame(
             &mut stream,
@@ -4113,27 +4163,44 @@ pub mod test_fabric {
 
     impl<D: RemoteArenaResponderDriver + 'static> LoopbackSparkControlServer<D> {
         pub fn spawn(host: Arc<SparkRemoteArenaHost<D>>) -> Self {
+            Self::spawn_inner(host, false)
+        }
+
+        /// One outstanding RPC per rank: the HostTier integration tests complete
+        /// each handshake (including release ACK) before opening the next one.
+        /// Run the whole RPC on the rank's joined thread, with no dispatch delay
+        /// or detached connection handler between release and retry.
+        pub fn spawn_serial(host: Arc<SparkRemoteArenaHost<D>>) -> Self {
+            Self::spawn_inner(host, true)
+        }
+
+        fn spawn_inner(host: Arc<SparkRemoteArenaHost<D>>, serial: bool) -> Self {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-            listener.set_nonblocking(true).expect("set_nonblocking");
             let addr = listener.local_addr().expect("local_addr");
             let stop = Arc::new(AtomicBool::new(false));
             let stop_bg = Arc::clone(&stop);
             let host_bg = Arc::clone(&host);
             let join = std::thread::spawn(move || {
-                while !stop_bg.load(Ordering::Relaxed) {
+                while !stop_bg.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            let _ = stream.set_nonblocking(false);
-                            let h = Arc::clone(&host_bg);
-                            std::thread::spawn(move || {
-                                if peek_is_remote_arena_control(&stream).unwrap_or(false) {
-                                    let _ = h.serve_stream(stream);
-                                }
-                            });
+                            if stop_bg.load(Ordering::Acquire) {
+                                break;
+                            }
+                            if serial {
+                                // Dedicated RemoteArena socket: serve_stream reads
+                                // and validates its own magic; no timed discriminator.
+                                let _ = host_bg.serve_stream(stream);
+                            } else {
+                                let h = Arc::clone(&host_bg);
+                                std::thread::spawn(move || {
+                                    if peek_is_remote_arena_control(&stream).unwrap_or(false) {
+                                        let _ = h.serve_stream(stream);
+                                    }
+                                });
+                            }
                         }
-                        Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(2));
-                        }
+                        Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                         Err(_) => break,
                     }
                 }
@@ -4149,8 +4216,10 @@ pub mod test_fabric {
 
     impl<D: RemoteArenaResponderDriver + 'static> Drop for LoopbackSparkControlServer<D> {
         fn drop(&mut self) {
-            self.stop.store(true, Ordering::Relaxed);
-            let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(50));
+            self.stop.store(true, Ordering::Release);
+            // Wake the blocking accept; the stop check prevents dispatching
+            // a spurious handshake for this connection.
+            let _ = TcpStream::connect(self.addr);
             if let Some(join) = self.join.take() {
                 let _ = join.join();
             }
@@ -4162,6 +4231,7 @@ pub mod test_fabric {
 mod tests {
     use super::test_fabric::*;
     use super::*;
+
     use crate::remote_arena::engine::TransferOp;
     use crate::remote_arena::engram::{
         fill_spark_engram, spot_check_spark_engram, RegisteredHostBuffer, RegisteredRowCacheMr,
@@ -4183,6 +4253,36 @@ mod tests {
         row_cache::RowCache, ReadPriority, TableStats,
     };
     use cuteafd_loader::{EngramTable, MappedTable, RowFormat, SparkEngramReader};
+
+    #[test]
+    fn blocking_control_socket_classifies_timeout_without_retrying_io() {
+        use std::io::Error;
+        for source in [
+            Error::from_raw_os_error(libc::EAGAIN),
+            Error::from(ErrorKind::TimedOut),
+        ] {
+            let kind = source.kind();
+            let errno = source.raw_os_error();
+            let err = RemoteArenaControlError::blocking_socket_io("read frame payload", source);
+            assert!(err.is_timeout());
+            assert!(err.to_string().contains("timed out during read frame payload"));
+            assert!(matches!(err, RemoteArenaControlError::SocketTimeout { source, .. }
+                if source.kind() == kind && source.raw_os_error() == errno));
+        }
+        for kind in [
+            ErrorKind::UnexpectedEof,
+            ErrorKind::ConnectionReset,
+            ErrorKind::BrokenPipe,
+        ] {
+            let err =
+                RemoteArenaControlError::blocking_socket_io("read frame payload", Error::from(kind));
+            assert!(!err.is_timeout());
+            assert!(matches!(err, RemoteArenaControlError::Io(source) if source.kind() == kind));
+        }
+        // An unqualified WouldBlock is not necessarily a timed blocking socket.
+        let err = RemoteArenaControlError::from(Error::from(ErrorKind::WouldBlock));
+        assert!(!err.is_timeout());
+    }
 
     fn build_synthetic_fp8_engram_table(
         dir: &std::path::Path,
@@ -5954,8 +6054,7 @@ mod tests {
                     peer,
                     deadline,
                     started,
-                    timed_out: matches!(result, Err(RemoteArenaControlError::Io(err))
-                        if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)),
+                    timed_out: matches!(result, Err(err) if err.is_timeout()),
                     ok: result.is_ok(),
                 });
             }

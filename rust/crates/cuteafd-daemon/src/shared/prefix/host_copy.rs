@@ -511,8 +511,9 @@ impl HostTier {
         for reg in &device_regions {
             validate_dmabuf_export_buffer(reg.buffer)?;
         }
-        let client =
-            RemoteArenaClusterClient::new(driver).with_timeout(Duration::from_secs(5));
+        // Use the production control-I/O timeout; assertions are ordered by
+        // handshake acknowledgements, not a shorter test-only timing threshold.
+        let client = RemoteArenaClusterClient::new(driver);
         let attached = client
             .attach_kv(control_peers, per_rank_arena_bytes, EngineConfig::default())
             .context("two-phase Spark remote-arena/kv attachment failed")?;
@@ -608,13 +609,13 @@ mod tests {
     {
         let _telemetry_lock = crate::shared::memory_report::reconcile::test_remote_arena_lock();
         let fabric = MockControlFabric::new();
-        let s0 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+        let s0 = LoopbackSparkControlServer::spawn_serial(Arc::new(SparkRemoteArenaHost::new(
             0,
             7000,
             fabric.responder_driver(0, false),
             None,
         )));
-        let s1 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+        let s1 = LoopbackSparkControlServer::spawn_serial(Arc::new(SparkRemoteArenaHost::new(
             1,
             7001,
             fabric.responder_driver(1, false),
@@ -677,7 +678,7 @@ mod tests {
         assert!(!s1.host.has_committed_kv());
 
         // 2. Spark rank refusal MUST fail closed and abort the healthy sibling rank (0 leaks!).
-        let s_refuse = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+        let s_refuse = LoopbackSparkControlServer::spawn_serial(Arc::new(SparkRemoteArenaHost::new(
             1,
             7002,
             fabric.responder_driver(1, true),
@@ -767,13 +768,13 @@ mod tests {
     fn host_tier_spark_validates_regions_before_attach_and_releases_on_post_commit_failure() {
         let _telemetry_lock = crate::shared::memory_report::reconcile::test_remote_arena_lock();
         let fabric = MockControlFabric::new();
-        let s0 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+        let s0 = LoopbackSparkControlServer::spawn_serial(Arc::new(SparkRemoteArenaHost::new(
             0,
             7100,
             fabric.responder_driver(0, false),
             None,
         )));
-        let s1 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+        let s1 = LoopbackSparkControlServer::spawn_serial(Arc::new(SparkRemoteArenaHost::new(
             1,
             7101,
             fabric.responder_driver(1, false),
@@ -910,13 +911,13 @@ mod tests {
     fn host_tier_spark_kv_commit_records_reconciliation_owners_and_clears_on_drop() {
         let _telemetry_lock = crate::shared::memory_report::reconcile::test_remote_arena_lock();
         let fabric = MockControlFabric::new();
-        let s0 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+        let s0 = LoopbackSparkControlServer::spawn_serial(Arc::new(SparkRemoteArenaHost::new(
             0,
             7201,
             fabric.responder_driver(0, false),
             None,
         )));
-        let s1 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+        let s1 = LoopbackSparkControlServer::spawn_serial(Arc::new(SparkRemoteArenaHost::new(
             1,
             7202,
             fabric.responder_driver(1, false),
