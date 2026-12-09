@@ -3202,18 +3202,27 @@ QWEN_MOE_2RTX_LOCAL = "RTX_GPUS=2\nCOORDINATOR_GPUS=0,1\nATTENTION_PLACEMENT=lay
 QWEN_MOE_1RTX_SPARKS = "RTX_GPUS=1\nSPARK_COUNT=6\nEXPERT_BACKEND=spark\nRTX_EXPERT_LAYERS=0\n"
 
 
+QWEN_MOE_DFLASH2 = "models--RadixArk--Qwen4-35B-A3B-Dflash2/snapshots/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8"
+
+
 @pytest.mark.parametrize("layout,gpus,configured,mtp_layers,expected", [
-    (QWEN_MOE_1RTX_LOCAL, (0,), "", 1, "mtp"),
-    (QWEN_MOE_1RTX_LOCAL, (0,), "SPECULATOR=auto\n", 1, "mtp"),
-    (QWEN_MOE_1RTX_LOCAL, (0,), "", 0, "off"),
-    (QWEN_MOE_1RTX_LOCAL, (0,), "", 2, "off"),
+    # The qualified layout defaults to the external DFlash2 drafter, whatever MTP the checkpoint ships.
+    (QWEN_MOE_1RTX_LOCAL, (0,), "", 1, "dflash2"),
+    (QWEN_MOE_1RTX_LOCAL, (0,), "SPECULATOR=auto\n", 1, "dflash2"),
+    (QWEN_MOE_1RTX_LOCAL, (0,), "", 0, "dflash2"),
+    (QWEN_MOE_1RTX_LOCAL, (0,), "", 2, "dflash2"),
+    # Explicit choices override the default.
+    (QWEN_MOE_1RTX_LOCAL, (0,), "SPECULATOR=mtp\n", 1, "mtp"),
     (QWEN_MOE_1RTX_LOCAL, (0,), "SPECULATOR=off\n", 1, "off"),
+    # BMS KV pages, a second coordinator and Spark experts keep the planner's automatic choice.
+    (QWEN_MOE_1RTX_LOCAL, (0,), "GQA_KV_CACHE=i4m\n", 0, "off"),
     (QWEN_MOE_2RTX_LOCAL, (0, 1), "", 1, "off"),
     (QWEN_MOE_1RTX_SPARKS, (0,), "", 1, "off"),
 ])
-def test_qwen_moe_auto_speculator_follows_checkpoint_mtp(tmp_path, layout, gpus, configured, mtp_layers, expected):
-    """Qwen4 MoE auto drafts with native MTP only on the qualified 1 RTX / no-Spark layout and a
-    single-MTP-layer checkpoint (#551); 2x RTX and Spark-expert layouts stay off until qualified."""
+def test_qwen_moe_default_speculator_by_layout(tmp_path, layout, gpus, configured, mtp_layers, expected):
+    """Qwen4 MoE on its qualified 1 RTX / no-Spark layout defaults to the pinned external DFlash2
+    drafter (#551); SPECULATOR=mtp or off overrides it, and other layouts keep the planner's auto
+    (native MTP only on the qualified layout with one MTP layer, otherwise off)."""
     config = _qwen4_moe_config()
     config["text_config"]["mtp_num_hidden_layers"] = mtp_layers
     keys = layout + "VISION=off\n" + configured
@@ -3223,11 +3232,21 @@ def test_qwen_moe_auto_speculator_follows_checkpoint_mtp(tmp_path, layout, gpus,
     plan = shlex.split(next(line for line in result.stderr.splitlines()
                             if "cuteafd plan" in line and "--deployment" in line))
     serve = shlex.split(next(line for line in result.stderr.splitlines() if "serve-qwen4 --snapshot" in line))
-    assert plan[plan.index("--speculator") + 1] == ("off" if "SPECULATOR=off" in configured else "auto"), plan
-    if expected == "mtp":
-        assert serve[serve.index("--mtp") + 1] == "3", serve
-    else:
+    requested = next((value for value in ("mtp", "off") if f"SPECULATOR={value}" in configured),
+                     "dflash2" if expected == "dflash2" else "auto")
+    assert plan[plan.index("--speculator") + 1] == requested, plan
+    note = "drafts with DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2); SPECULATOR=mtp or off overrides it"
+    assert (note in result.stderr) == (expected == "dflash2")
+    if expected == "dflash2":
+        assert plan[plan.index("--drafter-snapshot") + 1].endswith(QWEN_MOE_DFLASH2), plan
+        assert serve[serve.index("--draft") + 1].endswith(QWEN_MOE_DFLASH2), serve
         assert "--mtp" not in serve, serve
+    else:
+        assert "--draft" not in serve and "--drafter-snapshot" not in plan
+        if expected == "mtp":
+            assert serve[serve.index("--mtp") + 1] == "3", serve
+        else:
+            assert "--mtp" not in serve, serve
 
 
 def test_qwen_moe_host_embedding_is_still_unqualified(tmp_path):
@@ -3249,11 +3268,11 @@ def test_qwen_moe_dflash2_is_an_explicit_pinned_drafter(tmp_path):
     assert _kv_flag(plan, "--drafter-snapshot").endswith(pinned)
     assert _kv_flag(serve, "--draft").endswith(pinned)
     assert _kv_flag(serve, "--mtp") in (None, "0")
-    # The automatic choice stays off, and never loads the drafter.
-    auto = _family_launch_result(tmp_path / "auto", _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
-                                 keys, root_launcher=True)
-    assert auto.returncode == 0, auto.stderr
-    assert not any("--draft " in line for line in auto.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
+    # Explicit DFlash2 is refused where the drafter cannot run, before any launch.
+    refused = _family_launch_result(tmp_path / "dual", _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
+                                    QWEN_MOE_2RTX_LOCAL + "VISION=off\nSPECULATOR=dflash2\n",
+                                    physical_gpus=(0, 1), root_launcher=True)
+    assert refused.returncode != 0 and "SPECULATOR=dflash2 needs Qwen4 MoE on 1 RTX" in refused.stderr
 
 
 @pytest.mark.parametrize("bucket_mode", ["auto", None, "off"])
