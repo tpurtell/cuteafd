@@ -385,16 +385,16 @@ def test_opt_in_kv_does_not_relax_unrelated_cards(tmp_path, case):
 
 
 def _write_quick_report(job, *, additional_failure=None, missing=0, nonfinite=0, outcome='done',
-                        report_status='done', reasons=None):
+                        report_status='done', reasons=None, kl=0.03084115995949268, top1=0.9493464052287787):
     # Reduced report protocol fixture from job #8574's recorded MiMo i4m
     # generated-row quick-fidelity miss; no model/reference rows are re-created.
     dest = Path(job['state'])
     fidelity = dict(id='fidelity', status='fail',
-                    summary='KL 0.031 · top-1 94.9% · 1836 generated / 4096 total rows · 8 windows',
-                    metrics=dict(kl=0.03084115995949268, top1=0.9493464052287787, positions=1836,
+                    summary=f'KL {kl:.3f} · top-1 {100 * top1:.1f}% · 1836 generated / 4096 total rows · 8 windows',
+                    metrics=dict(kl=kl, top1=top1, positions=1836,
                                  missing=missing, run={'score': {'missing': missing, 'non_finite': nonfinite}},
                                  verdict={'pass': False, 'generated': {
-                                     'kl': 0.03084115995949268, 'top1': 0.9493464052287787,
+                                     'kl': kl, 'top1': top1,
                                      'positions': 1836, 'missing': missing, 'non_finite': nonfinite},
                                      'reasons': reasons if reasons is not None else [
                                      'generated top-1 below strict tier bar 0.95',
@@ -429,12 +429,42 @@ def test_opt_in_kv_report_preserves_missed_bar_and_card_metrics(tmp_path):
     assert 'KL 0.031 · top-1 94.9%' in (tmp_path / 'summary.md').read_text()
 
 
+@pytest.mark.parametrize('tier,top1_bar,kl_bar', [
+    ('strict', 0.95, 0.03),
+    ('3 to <6 bpw', 0.93, 0.05),
+    ('<3 bpw', 0.90, 0.08),
+])
+def test_opt_in_kv_numeric_miss_accepts_all_rust_tier_names(tmp_path, tier, top1_bar, kl_bar):
+    # Report-protocol test only: use scores below/above the selected tier
+    # bar and the exact reason strings emitted by fidelity::verdict.
+    jobs, variants = _kv_quality_pair(tmp_path, candidate_kv='i4m', control_kv='fp8', family='minimax_m3')
+    cards.mark_opt_in_kv_arms(jobs, variants, ['ctl', 'kv'])
+    job = jobs[1]
+    top1, kl = top1_bar - .01, kl_bar + .01
+    _write_quick_report(job, kl=kl, top1=top1, reasons=[
+        f'generated top-1 below {tier} tier bar {top1_bar:.2f}',
+        f'generated KL above {tier} tier bar {kl_bar:.2f}',
+    ])
+    row = cards.summarize_job(job, 0)
+    assert row['status'] == 'pass' and row['exit_code'] == 0
+    assert row['quality'] == 'fail' and row['opt_in_kv_quality']
+    assert row['kl'] == kl and row['top1'] == top1
+    assert cards.record_outcomes(tmp_path, [], {'kv': {}}, [row]) == 0
+
+
 @pytest.mark.parametrize('kwargs,rc', [
     ({'additional_failure': 'cache_exact'}, 0),
     ({'additional_failure': 'spec_lossless'}, 0),
     ({'missing': 1}, 0),
     ({'nonfinite': 1}, 0),
     ({'reasons': ['missing routed-expert precision/tier']}, 0),
+    ({'reasons': ['generated KL above unresolved tier bar 0.00']}, 0),
+    ({'reasons': ['generated KL above unknown tier bar 0.05']}, 0),
+    ({'reasons': ['generated KL above mid tier bar 0.05']}, 0),
+    ({'reasons': ['generated KL above 3 to <6 bpw tier bar 0.050']}, 0),
+    ({'reasons': ['generated KL above <3 bpw tier bar 0.08 extra']}, 0),
+    ({'reasons': ['generated KL above 3 to <6 bpw tier bar 0.05',
+                  'missing routed-expert precision/tier']}, 0),
     ({'report_status': 'failed'}, 0),
     ({'outcome': 'failed'}, 0),
     ({}, 1),
