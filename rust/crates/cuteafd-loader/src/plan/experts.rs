@@ -1096,7 +1096,7 @@ fn ling_bank_recipe(cfg: &crate::families::ling3::Ling3Config, world: usize,
     let layer_slices = layers.iter().map(|&layer| {
         (0..world).map(|rank| {
             let slice = LingLayerSlice::new(cfg, layer, world, rank)?;
-            rank_layouts[rank].insert(LingBankKey::new(slice, role, format).directory(world));
+            rank_layouts[rank].insert(LingBankKey::new(slice, role, format).directory());
             Ok(slice)
         }).collect::<anyhow::Result<Vec<_>>>()
     }).collect::<anyhow::Result<Vec<_>>>()?;

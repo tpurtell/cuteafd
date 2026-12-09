@@ -52,26 +52,27 @@ pub enum LingRoutedRole { Spark, Rtx }
 /// Role is part of the binding (wire inputs and native code can differ).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct LingBankKey {
-    pub role: LingRoutedRole,
-    pub format: LingRoutedFormat,
-    pub width: usize,
-    pub class: LingRoutedClass,
+    role: LingRoutedRole,
+    format: LingRoutedFormat,
+    world: usize,
+    width: usize,
+    class: LingRoutedClass,
 }
 
 impl LingBankKey {
     pub fn new(slice: LingLayerSlice, role: LingRoutedRole, format: LingRoutedFormat) -> Self {
-        Self { role, format, width: slice.width, class: slice.class }
+        Self { role, format, world: slice.world, width: slice.width, class: slice.class }
     }
 
     /// World-qualified logical path; physical binary dedup requires later
     /// receipt/hash verification, never width alone.
-    pub fn directory(self, world: usize) -> String {
+    pub fn directory(self) -> String {
         let root = match self.format {
             LingRoutedFormat::Exl3K45Mul1 => "exl3-ling3-k45-mul1",
             LingRoutedFormat::Fp8 => "fp8-ling3",
         };
         let role = match self.role { LingRoutedRole::Spark => "spark", LingRoutedRole::Rtx => "rtx" };
-        format!("{root}/{role}/tp{world}-w{}-{}", self.width, self.class.tag())
+        format!("{root}/{role}/tp{}-w{}-{}", self.world, self.width, self.class.tag())
     }
 }
 
@@ -95,7 +96,19 @@ mod tests {
                 }
             }
         }
-        assert_eq!(keys.len(), 12);
+        assert_eq!(keys.len(), 26); // world-qualified aliases
+        assert_eq!(keys.iter().map(|k| (k.width, k.class)).collect::<std::collections::BTreeSet<_>>().len(), 12);
+        assert_eq!(keys.iter().map(|k| k.directory()).collect::<std::collections::BTreeSet<_>>().len(), keys.len());
+        // Same width and class across two worlds must remain distinct keys/paths.
+        let slice = (0..6).map(|rank| LingLayerSlice::new(&cfg, 64, 6, rank).unwrap())
+            .find(|slice| slice.width == 256).unwrap();
+        let tp5 = LingLayerSlice::new(&cfg, 64, 5, 0).unwrap();
+        let a = LingBankKey::new(slice, LingRoutedRole::Spark, LingRoutedFormat::Exl3K45Mul1);
+        let b = LingBankKey::new(tp5, LingRoutedRole::Spark, LingRoutedFormat::Exl3K45Mul1);
+        assert_ne!(a, b);
+        assert_ne!(a.directory(), b.directory());
+        assert!(a.directory().contains("/tp6-w256-post10-v1"));
+        assert!(b.directory().contains("/tp5-w256-post10-v1"));
         assert_eq!(keys.iter().map(|k| k.width).collect::<std::collections::BTreeSet<_>>(),
             [128, 256, 384, 512, 640, 1280].into_iter().collect());
         assert!(LingLayerSlice::new(&cfg, 3, 1, 0).is_err());

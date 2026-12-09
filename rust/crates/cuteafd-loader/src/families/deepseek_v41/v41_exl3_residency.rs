@@ -123,7 +123,7 @@ impl V41Exl3Residency {
         Ok((offsets, bytes))
     }
 
-    fn validate_ling_catalog_binding(&self, catalog: &OfficialV41Catalog) -> Result<()> {
+    pub(crate) fn validate_ling_catalog_binding(&self, catalog: &OfficialV41Catalog) -> Result<()> {
         let actual = catalog.exl3().context("missing EXL3 catalog")?
             .ling_slice(self.layer, self.world, self.rank)?;
         ensure!(actual == self.ling_slice, "Ling EXL3 residency/catalog mismatch");
@@ -342,13 +342,11 @@ impl V41Exl3Manifest {
     /// Validate the mutable header signature once, then use the exact native
     /// residency builder for every distinct rank that is not already cached.
     pub(crate) fn resident_arena_bytes_all_ranks(&self, layer: V41Exl3Layer, world: usize, balanced: bool) -> Result<Vec<u64>> {
-        if self.ling3.is_some() {
-            return (0..world).map(|rank| self.resident_arena_bytes(layer, world, rank, balanced)).collect();
-        }
         let signature = self.resident_bytes_key(layer, world, 0, balanced)?;
         (0..world).map(|rank| {
             let mut key = signature.clone();
             key.rank = rank;
+            key.ling_slice = self.ling_slice(layer, world, rank)?;
             self.resident_bytes_for_key(layer, key)
         }).collect()
     }

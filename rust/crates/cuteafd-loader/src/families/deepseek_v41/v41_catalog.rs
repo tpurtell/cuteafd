@@ -1217,6 +1217,7 @@ fn read_ling3_expert_catalog(snapshot: &Path, checkpoint: Option<&crate::plan::C
                 && manifest.decoder_tiers() == [4, 5]
                 && manifest.projections.values().all(|p| p.bits == 4),
                 "Ling EXL3 routed experts require uniform K4 MUL1 with an empty K5 tier");
+            ensure!(manifest.ling3.is_none(), "Ling EXL3 manifest already bound to a config");
             manifest.ling3 = Some(crate::families::ling3::Ling3Config::from_hf(&cp.config)?);
             Ok(catalog)
         }
