@@ -227,6 +227,55 @@ mod program_selection_tests {
     use cuteafd_core::{GqaPlaneKvLayout, GqaRowServingLayout as Layout, PhysicalKvLayout};
 
     #[test]
+    fn fp8_swa_writer_compiler_records_use_public_dispatch() -> anyhow::Result<()> {
+        use cuteafd_ffi::inkling2::records::validate_entry;
+
+        // These are the six actual shared FP8 packer records, not synthesized
+        // descriptors. Both precision names must route after TP2 normalization.
+        let manifest: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/inkling2_fp8_swa_records.json"))?;
+        let records = manifest["programs"].as_array().unwrap();
+        let mut writers = 0;
+        for (family, suffix) in [("inkling2", ""), ("inkling2", "_tp2"), ("inkling2_mini", "")] {
+            for precision in ["bf16", "f32"] {
+                let name = format!("{family}_kv_pack_fp8_{precision}_v2{suffix}");
+                let entry = records.iter().find(|e| e["name"] == name).unwrap();
+                validate_entry(&name, entry)?;
+                writers += 1;
+                for field in ["cache_abi", "kv_format", "record_bytes", "scale_offset",
+                              "max_rows", "heads", "dim", "input_dtype"] {
+                    let mut bad = entry.clone();
+                    bad["geometry"][field] = "corrupt".into();
+                    assert!(validate_entry(&name, &bad).is_err(), "{name} geometry {field}");
+                }
+                for field in ["input_dtype", "max_rows", "kv_format"] {
+                    let mut bad = entry.clone();
+                    bad["params"][field] = "corrupt".into();
+                    assert!(validate_entry(&name, &bad).is_err(), "{name} params {field}");
+                }
+                for idx in 0..4 {
+                    for field in ["name", "shape", "role", "dtype"] {
+                        let mut bad = entry.clone();
+                        bad["pointers"][idx][field] = "corrupt".into();
+                        assert!(validate_entry(&name, &bad).is_err(), "{name} pointer {idx} {field}");
+                    }
+                }
+                let mut bad = entry.clone();
+                bad["scalars"][0]["type"] = "int64".into();
+                assert!(validate_entry(&name, &bad).is_err(), "{name} scalar");
+                let mut bad = entry.clone();
+                bad["scratch_bytes_at_capacity"]["scratch"] = 1024.into();
+                assert!(validate_entry(&name, &bad).is_err(), "{name} scratch");
+                let mut bad = entry.clone();
+                bad["capacity_rows"] = 64.into();
+                assert!(validate_entry(&name, &bad).is_err(), "{name} capacity");
+            }
+        }
+        assert_eq!(writers, 6);
+        Ok(())
+    }
+
+    #[test]
     fn fp8_swa_candidate_compiler_records_fail_closed_and_preserve_global_i8() -> anyhow::Result<()> {
         // 9 readers from #524 CPU AOT SM120, 6 FP8 packers + 15 unchanged
         // i8 global controls from the actual installed B6 manifest (same pin as Wave4 source).

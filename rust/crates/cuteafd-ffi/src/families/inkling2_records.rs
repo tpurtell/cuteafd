@@ -13,7 +13,8 @@ pub fn validate_entry(name: &str, entry: &Value) -> Result<()> {
         return Ok(());
     };
     let (core, parts) = core.strip_suffix("_tp2").map_or((core, 1), |op| (op, 2));
-    if core.starts_with("local_attention_") && core.contains("_fp8_v2_m") {
+    if (core.starts_with("local_attention_") && core.contains("_fp8_v2_m"))
+        || (core.starts_with("kv_pack_fp8_") && core.ends_with("_v2")) {
         return validate_fp8_swa_entry(name, entry);
     }
     if let Some(layout) = [GqaBmsKvLayout::I4mr, GqaBmsKvLayout::I8I4mr,
