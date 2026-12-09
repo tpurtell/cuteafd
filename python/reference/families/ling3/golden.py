@@ -4,19 +4,47 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+import hashlib
 import json
 import math
 from pathlib import Path
 import sys
 
 ROOT = Path(__file__).resolve().parents[4]
-sys.path.insert(0, str(ROOT / "python/reference"))
+for path in (ROOT / "python/reference", ROOT / "third_party/sparkinfer"):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
 import layer_major
+import shape_invariant
+from b12x.sequence._shared import kda_math
 from families import hy4_common
 from families.ling3 import model, sources, vision
 
+NUMERICS_PIN = "numerics_source_sha256"
 
-def expected_source_identity(numerics=sources.Numerics()):
+
+def arithmetic_files():
+    """Every reference module whose code runs in the forward, keyed as its source pin."""
+    return {"common_sha256": hy4_common.__file__, "shape_invariant_sha256": shape_invariant.__file__,
+            "kda_math_sha256": kda_math.__file__, "model_sha256": model.__file__, "vision_sha256": vision.__file__,
+            "sources_sha256": sources.__file__, "golden_sha256": __file__, "layer_major_sha256": layer_major.__file__}
+
+
+def numerics_digest(numerics):
+    return hashlib.sha256(json.dumps(numerics.as_dict(), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def expected_source_identity(runtime=None, *, numerics=None):
+    """Source pins for this reference. ``runtime`` is the finalizer's recorded ``*_source_sha256`` subset;
+    it must carry the numerics digest the golden ran with (never replaced by the defaults)."""
+    recorded = (runtime or {}).get(NUMERICS_PIN)
+    if numerics is not None:
+        recorded_for_run = numerics_digest(numerics)
+        if recorded is not None and recorded != recorded_for_run:
+            raise ValueError("recorded Ling numerics differ from the run's numerics")
+        recorded = recorded_for_run
+    if not isinstance(recorded, str) or len(recorded) != 64 or set(recorded) - set("0123456789abcdef"):
+        raise ValueError("Ling source identity needs the run's numerics digest")
     return {
         "checkpoint": sources.CHECKPOINT,
         "revision": sources.REVISION,
@@ -27,12 +55,8 @@ def expected_source_identity(numerics=sources.Numerics()):
         "vllm_files": sources.VLLM_FILES,
         "sglang_revision": sources.SGLANG_REVISION,
         "sglang_files": sources.SGLANG_FILES,
-        "numerics": numerics.as_dict(),
-        "common_sha256": layer_major.digest(hy4_common.__file__),
-        "model_sha256": layer_major.digest(model.__file__),
-        "golden_sha256": layer_major.digest(__file__),
-        "sources_sha256": layer_major.digest(sources.__file__),
-        "layer_major_sha256": layer_major.digest(layer_major.__file__),
+        NUMERICS_PIN: recorded,
+        **{key: layer_major.digest(path) for key, path in arithmetic_files().items()},
     }
 
 
@@ -66,7 +90,7 @@ class Family:
     observe = staticmethod(layer_major.no_observation)
 
     def provenance(self):
-        return expected_source_identity(self.numerics)
+        return expected_source_identity(numerics=self.numerics)
 
     def tensors(self, index):
         return model.tensor_contract(self.config, index)
@@ -137,12 +161,14 @@ class Family:
 
         @contextmanager
         def untiled():
-            previous = model.linear
-            model.linear = F.linear
+            # Full-M projections, router and head and an untiled causal softmax; KDA keeps its
+            # 64-token chunk form (the algorithm itself), qualified against the token recurrence.
+            previous = model.linear, model.ATTENTION_TILED
+            model.linear, model.ATTENTION_TILED = F.linear, False
             try:
                 yield
             finally:
-                model.linear = previous
+                model.linear, model.ATTENTION_TILED = previous
         return untiled()
 
     def forward(self, module, index, hidden, carry):
@@ -157,19 +183,22 @@ class Family:
     def release_final(self):
         self.release_outer()
 
-    def final(self, hidden):
-        return model.lm_head_logits(model.final_hidden(hidden, self.outer, self.config), self.outer, to_cpu=True)
+    def final(self, hidden, *, tiled=True):
+        features = model.final_hidden(hidden, self.outer, self.config)
+        return model.lm_head_logits(features, self.outer, to_cpu=True, tiled=tiled)
 
     def official_final(self, hidden):
         with self.official_geometry():
-            return self.final(hidden)
+            return self.final(hidden, tiled=False)
 
     def golden_meta(self):
         return {
             "reference": "Independent Ling-3.2-flash layer-major IEEE F32 text reference",
             "source_identity_provider": "families.ling3.golden",
             "root_arithmetic": sources.ROOT_ARITHMETIC,
-            "open_decisions": {"numerics": self.numerics.as_dict(),
+            "official_geometry": "full-M projections, router and head; untiled causal MLA softmax; "
+                                 "KDA in its 64-token chunk form",
+            "open_decisions": {"numerics": self.numerics.as_dict(), NUMERICS_PIN: numerics_digest(self.numerics),
                                "frozen_by": "L1b #514 authentic tensor comparison"},
         }
 

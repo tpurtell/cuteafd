@@ -538,3 +538,72 @@ def test_switch_semantics():
     cos, sin = model.mrope_phase(torch.arange(5), c, sources.Numerics(rope_pairing="half"))
     assert torch.equal(cos[:, 0, :4], cos[:, 0, 4:])
     assert model.mla_softmax_scale(c) == 16 ** -0.5
+
+
+@container
+def test_source_identity_binds_every_reference_module_the_forward_loads():
+    import inspect
+    pins = golden.expected_source_identity(numerics=sources.Numerics())
+    digests = {value for value in pins.values() if isinstance(value, str)}
+    roots = (ROOT / "python/reference", ROOT / "third_party/sparkinfer")
+    used = set()
+    for owner in (model, vision, golden):
+        for value in vars(owner).values():
+            module = value if inspect.ismodule(value) else inspect.getmodule(value)
+            path = Path(getattr(module, "__file__", None) or "/").resolve()
+            if any(path.is_relative_to(root) for root in roots) and path.suffix == ".py":
+                used.add(path)
+    assert {Path(p).resolve() for p in golden.arithmetic_files().values()} >= used
+    for path in used:
+        assert hashlib.sha256(path.read_bytes()).hexdigest() in digests, path
+
+
+def _bench_tool(name):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(name.replace("-", "_"), ROOT / "scripts/bench" / (name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@container
+def test_finalizer_round_trip_preserves_nondefault_numerics():
+    finalizer, packager = _bench_tool("finalize-fidelity-dataset"), _bench_tool("package-reference-only-fidelity")
+    chosen = sources.Numerics(kda_beta="bf16", swiglu_limit="none", kda_l2_eps=1e-5)
+    pins = golden.expected_source_identity(numerics=chosen)
+    meta = {"source_pin": pins, "source_identity_provider": "families.ling3.golden"}
+    expected = finalizer.expected_source_pins(meta)
+    assert expected == pins and packager.validate_source_pins(pins, expected) == pins
+    default = golden.expected_source_identity(numerics=sources.Numerics())
+    assert default[golden.NUMERICS_PIN] != pins[golden.NUMERICS_PIN]
+    with pytest.raises(ValueError, match="source pin identity differs"):
+        packager.validate_source_pins(pins, default)
+    with pytest.raises(ValueError):
+        golden.expected_source_identity({})
+    with pytest.raises(ValueError):
+        golden.expected_source_identity({golden.NUMERICS_PIN: default[golden.NUMERICS_PIN]}, numerics=chosen)
+
+
+@container
+def test_official_arm_reaches_router_attention_and_head(monkeypatch):
+    c = _tiny()
+    w = _weights(c, 7)
+    x = torch.randn(150, c.hidden_size, generator=torch.Generator().manual_seed(16))
+    positions = model.text_positions(150)
+    tiled = model.mla_attention(x, w, c, positions)
+    calls = []
+
+    def full(a, b, bias=None):
+        calls.append(tuple(a.shape))
+        return torch.nn.functional.linear(a, b, bias)
+    monkeypatch.setattr(model, "linear", full)
+    monkeypatch.setattr(model, "ATTENTION_TILED", False)
+    untiled = model.mla_attention(x, w, c, positions)
+    torch.testing.assert_close(untiled, tiled, rtol=1e-5, atol=1e-5)
+    calls.clear()
+    model.route(x, w, c)
+    assert calls == [(150, c.hidden_size)]
+    outer = _outer(c)
+    calls.clear()
+    model.lm_head_logits(x, outer, tiled=False)
+    assert calls == [(150, c.hidden_size)]

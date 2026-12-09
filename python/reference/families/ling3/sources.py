@@ -186,8 +186,8 @@ ROOT_ARITHMETIC = {
     ),
     "arithmetic": (
         "Official FP8 E4M3 checkpoint with 128x128 FP32 block scales dequantized to F32 (BF16 tensors as "
-        "stored), IEEE F32 forward; 63 KDA layers (chunked delta rule, 64-token chunks, exact against the "
-        "token recurrence) + 9 gated MLA layers (interleaved M-RoPE, 128-row causal tiles); 4 dense + 68 "
+        "stored), IEEE F32 forward; 63 KDA layers (chunked WY delta rule, 64-token chunks: mathematically "
+        "equivalent to the token recurrence and tolerance-qualified against it, not bitwise) + 9 gated MLA layers (interleaved M-RoPE, 128-row causal tiles); 4 dense + 68 "
         "MoE layers with group-limited sigmoid routing; every open choice per sources.Numerics; untied F32 "
         "lm_head; fixed-M128 projections."
     ),

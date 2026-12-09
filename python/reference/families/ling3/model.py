@@ -596,6 +596,18 @@ def mla_qkv(x, w, c, cos, sin, gate_input=None, numerics: Numerics = DEFAULT_NUM
     return q, k, v, _round(gate, numerics.mla_gate_round)[:, :, None]
 
 
+# The golden's official arm clears this for an untiled full-length causal softmax (short windows only).
+ATTENTION_TILED = True
+
+
+def causal_attention(q, k, v, gate, scale):
+    """Untiled causal softmax attention ``[T, H, D] -> [T, H * V]`` with the head gate applied."""
+    scores = torch.einsum("thd,shd->hts", q, k) * scale
+    future = torch.triu(torch.ones(len(q), len(q), dtype=torch.bool, device=q.device), diagonal=1)
+    probs = scores.masked_fill(future, float("-inf")).softmax(-1)
+    return (torch.einsum("hts,shd->thd", probs, v) * gate).reshape(len(q), -1)
+
+
 def mla_softmax_scale(c, numerics: Numerics = DEFAULT_NUMERICS) -> float:
     if numerics.mla_softmax_scale == "qk_head_dim":
         return c.qk_head_dim ** -0.5
@@ -607,6 +619,8 @@ def mla_attention(x, w, c, positions, residual=None, numerics: Numerics = DEFAUL
     ``Numerics.mla_gate_input == "residual"``."""
     gate_input = residual if numerics.mla_gate_input == "residual" else x
     q, k, v, gate = mla_qkv(x, w, c, *mrope_phase(positions, c, numerics), gate_input, numerics)
+    if not ATTENTION_TILED:
+        return linear(causal_attention(q, k, v, gate, mla_softmax_scale(c, numerics)), w["attention.dense.weight"])
     # No attention sink: a -inf sink column is an exact zero in the shared tiled softmax.
     sink = torch.full((c.num_attention_heads, 1, 1), float("-inf"), device=x.device)
     out = tiled_sink_attention(q, k, v, gate, sink, mla_softmax_scale(c, numerics))
@@ -616,7 +630,8 @@ def mla_attention(x, w, c, positions, residual=None, numerics: Numerics = DEFAUL
 def route(x, w, c):
     """Group-limited sigmoid routing with expert bias: (ids ``[T, 8]``, weights ``[T, 8]``)."""
     gate = {"mlp.gate.weight": w["mlp.gate.weight"], "mlp.gate.e_score_correction_bias": w["mlp.gate.expert_bias"]}
-    return native_routes(*routing_scores(x, gate, c), c)
+    # ``linear`` is looked up at call time, so the official arm's untiled matmul reaches the router too.
+    return native_routes(*routing_scores(x, gate, c, matmul=linear), c)
 
 
 def routed_experts(x, ids, probs, experts, c, limit):
@@ -674,9 +689,10 @@ def final_hidden(hidden, outer, c):
     return norm(hidden, outer[OUTER_NAMES[1]], c.rms_norm_eps)
 
 
-def lm_head_logits(features, outer, *, to_cpu=False):
-    """Untied F32 head over already-normalized features, 128 rows at a time."""
-    chunks = [linear(tile, outer[OUTER_NAMES[2]]) for tile in features.split(ROWS)]
+def lm_head_logits(features, outer, *, to_cpu=False, tiled=True):
+    """Untied F32 head over already-normalized features: 128 rows at a time, or one full-M GEMM."""
+    tiles = features.split(ROWS) if tiled else (features,)
+    chunks = [linear(tile, outer[OUTER_NAMES[2]]) for tile in tiles]
     return torch.cat([chunk.cpu() for chunk in chunks] if to_cpu else chunks, dim=0)
 
 
@@ -704,7 +720,7 @@ def load_config(snapshot) -> Config:
 __all__ = [
     "BLOCK", "Checkpoint", "Config", "DEFAULT_NUMERICS", "DictExpertStore", "FP8ExpertStore", "KDA_CHUNK", "MTP_NAMES", "OUTER_NAMES",
     "ROWS", "block_forward", "configure_f32", "contract_bytes", "dequant_fp8", "final_hidden", "hf_mrope_positions",
-    "inv_freq", "kda_attention", "kda_decay", "kda_output", "latent_norm", "mla_softmax_scale", "kda_chunked", "kda_inputs", "kda_recurrent", "layer_forward", "linear",
+    "causal_attention", "inv_freq", "kda_attention", "kda_decay", "kda_output", "latent_norm", "mla_softmax_scale", "kda_chunked", "kda_inputs", "kda_recurrent", "layer_forward", "linear",
     "lm_head_logits", "load_config", "mla_attention", "mla_qkv", "mlp", "moe", "mrope_axes", "mrope_phase",
     "mrope_positions", "mtp_forward", "route", "routed_experts", "short_conv", "swiglu", "tensor_contract",
     "text_positions", "vllm_mrope_positions",
