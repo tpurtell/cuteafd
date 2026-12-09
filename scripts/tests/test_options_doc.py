@@ -650,7 +650,8 @@ def test_ernie_qualification_selects_only_its_six_mla_layers():
 
 def test_ergo_kv_caches_and_attention_placement_are_documented():
     caches = kv_caches("ergo")
-    assert caches == {"GQA_KV_CACHE": ["fp8", "bf16", "i8"], "SWA_KV_CACHE": ["fp8", "bf16", "i8"]}
+    assert caches == {"GQA_KV_CACHE": ["fp8", "bf16", "i8"], "SWA_KV_CACHE": ["fp8", "bf16", "i8"],
+                      "DRAFT_KV_CACHE": ["fp8", "bf16", "i8"]}
     assert ATTENTION["auto"]["Ergo"] == "✓"
     assert ATTENTION["heads"]["Ergo"] == "✓"
     assert ATTENTION["context"]["Ergo"] == "✗"

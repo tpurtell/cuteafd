@@ -407,6 +407,7 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         rotated_refusal_formats=("i4mr", "i8:i4mr"),
         swa_key="SWA_KV_CACHE",
         swa_default="fp8",
+        draft_key="DRAFT_KV_CACHE",
         default_g8_speculator="off",
         reuse_rule="exact",
         golden_family="ergo",
