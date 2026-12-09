@@ -607,9 +607,9 @@ impl Fp8MoeModule {
 
     /// The loaded capacity and selected form's static traffic contract.
     pub fn weight_read_group(&self, rows: usize) -> Result<(usize, Fp8MoeTrafficContract)> {
-        let capacity = if rows == 0 { self.info.capacities.last().copied() }
-            else { self.info.capacity_for(rows) }
-            .context("FP8 expert traffic query exceeds installed capacities")?;
+        let capacity = if rows == 0 { self.info.capacities.last().copied()
+            .context("FP8 expert traffic query exceeds installed capacities")? }
+            else { self.info.implicit_capacity_for(rows)? };
         self.weight_read_group_for_capacity(capacity, rows)
     }
 
