@@ -101,13 +101,49 @@ fn widths(e:&mut Execution<'_>,family:&MiniPrefix<'_>,tokens:&[u32],n:usize,lib:
     }
     Ok(())
 }
+/// Exact Mini graph first-touch is eager, the next invocation may capture.
+/// The first actual executable is the baseline, not the eager initialization.
+#[derive(Default)]
+struct MixedGraphWarmup {
+    initial:Option<usize>,
+    baseline:Option<(usize,usize)>,
+}
+impl MixedGraphWarmup {
+    fn observe(&mut self,slots:usize,rep:usize,before:usize,after:usize,exec:Option<usize>)->Result<()> {
+        ensure!(after>=before,"mixed graph counter regressed");
+        match rep {
+            0=>{
+                ensure!(self.initial.is_none() && self.baseline.is_none(),"duplicate mixed first touch");
+                self.initial=Some(before);
+                // Row40 is a new key at the first slot-count shape. Its first
+                // touch is eager; subsequent slot-count warmup may reuse it.
+                ensure!(after-before<=usize::from(slots!=15),"unexpected mixed first-touch capture");
+            }
+            1=>{
+                let initial=self.initial.context("mixed first-touch receipt missing")?;
+                let actual=exec.context("mixed capture/cache-launch warmup ran eagerly")?;
+                ensure!(after>=initial && after-initial<=1,"mixed warmup made more than one capture");
+                if slots==15 {ensure!(after-initial==1,"new mixed row40 key never captured");}
+                self.baseline=Some((after,actual));
+            }
+            2|3=>{
+                let (count,actual)=self.baseline.context("mixed actual graph warmup missing")?;
+                ensure!(before==count && after==count,"mixed steady replay recaptured graph");
+                ensure!(exec==Some(actual),"mixed steady replay changed executable or ran eagerly");
+            }
+            _=>anyhow::bail!("unexpected mixed replay stage"),
+        }
+        Ok(())
+    }
+}
+
 fn mixed_slots(e:&mut Execution<'_>,family:&MiniPrefix<'_>,tokens:&[u32],lib:&NativeLibrary,receipt:&mut File)->Result<()> {
     ensure!(e.requests.cache.layout.sequences>=16,"16 admitted slots required");
     let sites=e.draft.as_ref().context("mixed verify drafter")?.sites.clone();
     for slots in [15usize,16] {
-        // A distinct slot-count shape may capture once. Only steady-state
-        // repetitions of this exact admitted slot/row shape must not recapture.
-        let mut capture=None;
+        // Execute two explicit warmup invocations and two actual steady
+        // graph launches per slot-count shape. Never use an eager baseline.
+        let mut warm=MixedGraphWarmup::default();
         let mut expected=Vec::new();
         let counts:Vec<_>=(0..slots).map(|i|40/slots+usize::from(i<40%slots)).collect();
         for (i,&count) in counts.iter().enumerate() {
@@ -115,7 +151,7 @@ fn mixed_slots(e:&mut Execution<'_>,family:&MiniPrefix<'_>,tokens:&[u32],lib:&Na
             for j in 0..count {expected.extend(append(e,&mut p,&tokens[n+j..n+j+1],lib,false)?);}
         }
         // Different causal frontiers, distinct actual slots and page extents, same total live rows.
-        for rep in 0..2 {
+        for rep in 0..4 {
             let mut ps=Vec::new();let mut rows=Vec::new();let mut page=0u32;
             for (slot,&count) in counts.iter().enumerate() {
                 let n=FRONTIERS[slot%FRONTIERS.len()];
@@ -128,19 +164,37 @@ fn mixed_slots(e:&mut Execution<'_>,family:&MiniPrefix<'_>,tokens:&[u32],lib:&Na
                 rows.extend(tokens[n..n+count].iter().enumerate().map(|(j,&t)|VerifyRow{slot,position:n+j,token:Some(t)}));
             }
             ensure!(rows.len()==40,"mixed slots live row mismatch");
+            let before=e.graphs.as_ref().context("mixed slot graphs absent")?.capture_count();
             let ids:Vec<_>=(0..slots).collect();let mut target=Target::new(e,&mut ps);
             let mark=target.checkpoint(&ids)?;
             let out=target.verify(&mark,VerifyRequest{rows:&rows,tap_sites:&sites})?;
-            let result=bits(out.logits.to_host(lib)?)?;exact(&result,&expected,"mixed slots verify vs serial")?;
+            let values=out.logits.to_host(lib)?;
+            let finite=values.iter().all(|x|x.is_finite());
+            let result:Vec<_>=values.into_iter().map(f32::to_bits).collect();
+            let exact_bits=finite && result==expected;
+            let graphs=target.execution.graphs.as_ref().context("mixed slot graphs absent")?;
+            let after=graphs.capture_count();
+            // First-touch returns before clearing last_launched_exec; never
+            // read it as evidence at rep0. Rep1+ always runs past stale clear.
+            let exec=if rep==0{None}else{graphs.last_launched_exec()};
+            let graph_result=warm.observe(slots,rep,before,after,exec);
+            let stage=match rep{0=>"first_touch_or_cached",1=>"capture_or_cached",_=>"steady_replay"};
+            // Persist actual attempted row/counter/exec evidence before either
+            // numerical or graph-motion gate can fail. Complete receipt is
+            // emitted only after every commit/remaining stage succeeds.
+            emit(receipt,json!({"phase":"mixed_slots","stage":stage,"slots":slots,"rep":rep,"rows":40,"row_counts":counts,
+                "prefix_lens":(0..slots).map(|i|FRONTIERS[i%FRONTIERS.len()]).collect::<Vec<_>>(),
+                "graph_captures_before":before,"graph_captures":after,
+                "actual_exec_sha256":exec.map(|identity|digest(&identity.to_le_bytes())),
+                "graph_check_error":graph_result.as_ref().err().map(|e|format!("{e:#}")),
+                "serial_bits_sha256":digest_bits(&expected),"verify_bits_sha256":digest_bits(&result),
+                "finite":finite,"expected_bits":expected.len(),"actual_bits":result.len(),
+                "first_unequal_bit":result.iter().zip(&expected).position(|(a,b)|a!=b),"exact":exact_bits}))?;
+            ensure!(finite,"mixed slots nonfinite native logits");
+            exact(&result,&expected,"mixed slots verify vs serial")?;
+            graph_result?;
             let accepted:Vec<_>=counts.iter().enumerate().map(|(slot,&rows)|AcceptedPrefix{slot,rows}).collect();
             target.commit(&mark,&accepted)?;drop(target);
-            let graphs=e.graphs.as_ref().context("mixed slot graphs absent")?;
-            let c=graphs.capture_count();
-            if let Some(old)=capture {ensure!(c==old,"mixed slot graph recaptured after first warmup");}
-            else {capture=Some(c);}
-            emit(receipt,json!({"phase":"mixed_slots","slots":slots,"rep":rep,"rows":40,"row_counts":counts,
-                "prefix_lens":(0..slots).map(|i|FRONTIERS[i%FRONTIERS.len()]).collect::<Vec<_>>(),
-                "graph_captures":c,"serial_bits_sha256":digest_bits(&expected),"verify_bits_sha256":digest_bits(&result),"exact":true}))?;
         }
     }
     Ok(())
@@ -286,4 +340,28 @@ fn mini_fp8_swa_width_restore()->Result<()> {
     args.private_swa_checks=true;
     let runtime=tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     runtime.block_on(super::run_golden(args))
+}
+
+
+#[test]
+fn mini_mixed_graph_warmup_requires_real_steady_replay()->Result<()> {
+    // Only state-machine metadata, not synthetic numerical reference data.
+    let mut w=MixedGraphWarmup::default();
+    w.observe(15,0,8,8,None)?;
+    w.observe(15,1,8,9,Some(42))?;
+    w.observe(15,2,9,9,Some(42))?;
+    w.observe(15,3,9,9,Some(42))?;
+    assert!(w.observe(15,3,9,10,Some(42)).is_err());
+    assert!(w.observe(15,3,9,9,None).is_err());
+    assert!(w.observe(15,3,9,9,Some(43)).is_err());
+    let mut cache_reuse=MixedGraphWarmup::default();
+    cache_reuse.observe(16,0,9,9,None)?;
+    cache_reuse.observe(16,1,9,9,Some(42))?;
+    cache_reuse.observe(16,2,9,9,Some(42))?;
+    cache_reuse.observe(16,3,9,9,Some(42))?;
+    let mut bad=MixedGraphWarmup::default();
+    bad.observe(15,0,8,8,None)?;
+    assert!(bad.observe(15,1,8,8,Some(42)).is_err());
+    assert!(bad.observe(15,1,8,9,None).is_err());
+    Ok(())
 }
