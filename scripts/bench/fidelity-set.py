@@ -27,7 +27,7 @@ from fidelity_windows import MAX_TOKENS, SET_SCHEMA, bucket, canonical, set_hash
 from checkpoint_tokenizer import load_tokenizer, tokenizer_identity
 from fidelity_generation import token_ids
 
-FAMILIES = ("deepseek_v41", "mimo_v2", "qwen4", "qwen3_5", "glm5_flash", "deepseek_v4", "glm5", "step5", "kimi_k3", "kimi_k31",
+FAMILIES = ("deepseek_v41", "mimo_v2", "qwen4", "qwen4_moe", "qwen3_5", "glm5_flash", "deepseek_v4", "glm5", "step5", "kimi_k3", "kimi_k31",
             "muse_spark", "mistral_large4", "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "ernie55_flash", "lfm3", "ergo", "ling3")
 # Ling's tokenizer_config.json chat_template defaults enable_thinking to false while its
 # chat_template.jinja defaults to true; pin the thinking-on, preserved-thinking recipe.
@@ -211,6 +211,16 @@ def build_set(*, family: str, model: str, checkpoint: str, version: str, arm: di
               legacy_provenance: dict | None = None, recipe: str = "v1", topup_b: int = 0) -> dict:
     if recipe not in RECIPES:
         raise ValueError("unknown fidelity text recipe")
+    if family == "qwen4_moe":
+        from families.qwen4_moe import sources as qmoe
+        from families.qwen4_moe.legacy import validate_scored_legacy
+        binding = getattr(probe, "identity", {})
+        if (checkpoint != qmoe.CHECKPOINT or model != checkpoint or recipe != "v2"
+                or binding.get("checkpoint") != checkpoint or binding.get("text_source") != "hf"
+                or binding.get("dtype") != "float32" or not binding.get("greedy_pilot_sha256")
+                or topup_b < 0 or topup_b % 2):
+            raise ValueError("Qwen4 MoE requires original-root F32 own-text and reviewed even topup plan")
+        validate_scored_legacy(legacy_reference or {}, binding)
     if recipe == "v2" and (getattr(probe, "identity", {}).get("text_source") not in ("api", "hf", "engine") or recordings):
         raise ValueError("recipe v2 is defined for own-text api/hf generation without recordings")
     if getattr(probe, "identity", {}).get("text_source") not in ("api", "hf", "engine"):
@@ -1051,6 +1061,11 @@ def main(argv=None):
     p.add_argument("--api-wire-order", choices=("request", "sorted"), default="request",
                    help="JSON key order sent to the provider; 'sorted' only to reuse a verified pre-2026-10-31 cache")
     p.add_argument("--snapshot", type=pathlib.Path, help="local HF checkpoint for generation")
+    for name in ("lfs-lock", "runtime-lock", "pilot"):
+        p.add_argument("--qwen4-moe-" + name, type=pathlib.Path)
+    for name in ("lfs-sha", "runtime-sha", "pilot-sha", "legacy-sha"):
+        p.add_argument("--qwen4-moe-" + name)
+    p.add_argument("--qwen4-moe-device", choices=("cuda", "cpu"))
     auth = p.add_mutually_exclusive_group()
     auth.add_argument("--bench-token")
     auth.add_argument("--bench-token-file", type=pathlib.Path,
@@ -1064,6 +1079,21 @@ def main(argv=None):
                    help="own-text recipe; v2 continues tool turns in-window and wraps trailing context")
     p.add_argument("--out", type=pathlib.Path)
     a = p.parse_args(argv)
+    qwen4_moe_args = (a.qwen4_moe_lfs_lock, a.qwen4_moe_lfs_sha, a.qwen4_moe_runtime_lock,
+                      a.qwen4_moe_runtime_sha, a.qwen4_moe_pilot, a.qwen4_moe_pilot_sha,
+                      a.qwen4_moe_legacy_sha, a.qwen4_moe_device)
+    if a.family == "qwen4_moe":
+        from families.qwen4_moe import sources as qmoe
+        from families.qwen4_moe.legacy import validate_scored_legacy
+        if (a.backend != "hf" or a.recipe != "v2" or a.model != qmoe.CHECKPOINT or a.checkpoint != qmoe.CHECKPOINT
+                or not a.snapshot or not a.legacy_reference or not all(qwen4_moe_args)
+                or a.qwen4_moe_device != "cuda" or a.pinned_text or a.retokenize_text
+                or a.recording or a.media_fixtures or a.topup_b < 0 or a.topup_b % 2):
+            p.error("Qwen4 MoE requires original BF16 HF F32 own-text v2, reviewed locks/pilot/legacy, CUDA venue and even B topups")
+        pin = qmoe.verify_metadata(a.snapshot)
+        validate_scored_legacy(qmoe.sealed_json(a.legacy_reference, a.qwen4_moe_legacy_sha), pin)
+    elif any(qwen4_moe_args):
+        p.error("Qwen4 MoE lock arguments require its exact family")
     a.bench_token = probe_token(a.bench_token, a.bench_token_file)
     if not a.version or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for c in a.version):
         p.error("version must be a safe directory name")
@@ -1162,6 +1192,12 @@ def main(argv=None):
                 from fidelity_generation import EngineClient
                 probe = EngineClient(renderer, a.response_cache, checkpoint=a.checkpoint, family=a.family,
                                      base=a.engine_base, token=a.bench_token, identity=identity, timeout=a.timeout)
+            elif a.family == "qwen4_moe":
+                from families.qwen4_moe.text import Qwen4MoeHFClient
+                probe = Qwen4MoeHFClient(renderer, a.response_cache, snapshot=snapshot, identity=identity,
+                    device=a.qwen4_moe_device, lfs_lock=a.qwen4_moe_lfs_lock, lfs_sha=a.qwen4_moe_lfs_sha,
+                    runtime_lock=a.qwen4_moe_runtime_lock, runtime_sha=a.qwen4_moe_runtime_sha,
+                    pilot=a.qwen4_moe_pilot, pilot_sha=a.qwen4_moe_pilot_sha, topup_b=a.topup_b)
             else:
                 if a.family not in ("qwen3_5", "lfm3") or config.get("model_type") != a.family:
                     p.error("HF backend requires an official dense Qwen3.5 or LFM3 reference")
@@ -1184,6 +1220,13 @@ def main(argv=None):
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(canonical(manifest) + b"\n")
     count = len(manifest["windows"])
+    if a.family == "qwen4_moe":
+        from fidelity_split import standard_half
+        counts = {half: sum(w["roles"][w["score_from"]:].count("gen") for w in manifest["windows"]
+                           if standard_half(w["id"]) == half) for half in ("decode", "prefill")}
+        print(f"Actual generated rows: {counts}; unscored own-text manifest (not a reference)")
+        if min(counts.values()) < 10_000:
+            raise ValueError("generated row floor missed; retain manifest/cache, use reviewed even B topup in a new set")
     print(f"{out}: {count} windows, {count * 512} rows, sha256 {manifest['set_sha256']}")
 
 

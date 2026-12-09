@@ -46,6 +46,24 @@ def sealed_json(path, expected_sha256):
     return json.loads(data)
 
 
+def verify_metadata(snapshot):
+    """Bind original BF16 native metadata before importing checkpoint Python."""
+    snapshot = Path(snapshot)
+    if snapshot.name != REVISION:
+        raise ValueError("requires original BF16 snapshot revision")
+    for name, digest in METADATA.items():
+        if sha256(snapshot / name) != digest:
+            raise ValueError(f"BF16 metadata differs: {name}")
+    from checkpoint_tokenizer import tokenizer_identity
+    identity = tokenizer_identity(snapshot)
+    expected = {name: METADATA[name] for name in (
+        "encoding_qwen4.py", "tokenization_qwen4.py", "tokenizer_config.json", "tiktoken.model")}
+    if identity.get("tokenizer_files") != expected:
+        raise ValueError("native tokenizer resources differ")
+    return {**identity, "checkpoint": CHECKPOINT, "snapshot_revision": REVISION,
+            "config_sha256": METADATA["config.json"]}
+
+
 def verify_snapshot(snapshot, lock_path, lock_sha):
     """Verify every actual BF16 shard payload before any model is loaded."""
     snapshot = Path(snapshot)
@@ -57,9 +75,7 @@ def verify_snapshot(snapshot, lock_path, lock_sha):
         raise ValueError("BF16 root or independently reviewed LFS inventory differs")
     if {p.name for p in snapshot.glob("*.safetensors")} != set(SHARDS):
         raise ValueError("snapshot shard inventory differs")
-    for name, digest in METADATA.items():
-        if sha256(snapshot / name) != digest:
-            raise ValueError(f"BF16 metadata differs: {name}")
+    verify_metadata(snapshot)
     index = json.loads((snapshot / "model.safetensors.index.json").read_text())["weight_map"]
     found, combined = {}, hashlib.sha256()
     for name in SHARDS:

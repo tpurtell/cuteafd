@@ -284,6 +284,7 @@ def main():
     mode = a.add_mutually_exclusive_group(required=True)
     mode.add_argument("--pilot-layers", type=int, choices=range(1, 40))
     mode.add_argument("--prefix-only", action="store_true")
+    mode.add_argument("--legacy-only", action="store_true", help="score only genuine first-party context anchor")
     args = a.parse_args()
     # Full panel/publishing deliberately held until sparse and own-text contracts.
     layer_major.DEVICE = args.device
@@ -292,6 +293,11 @@ def main():
         raise ValueError("requires own BF16-root qwen4_moe text manifest")
     if manifest.get("reference_snapshot", manifest.get("generation_arm", {})).get("snapshot_revision") != sources.REVISION:
         raise ValueError("manifest requires pinned BF16 root revision")
+    if args.legacy_only:
+        if args.device != "cuda":
+            raise ValueError("qualified legacy needs approved GPU provenance; CPU is diagnostic only")
+        from families.qwen4_moe.legacy import validate_legacy_manifest
+        validate_legacy_manifest(manifest)
     if any(w.get("media") for w in manifest["windows"]):
         raise ValueError("text only")
     family = Family(args.snapshot, device=args.device, lfs_lock=args.lfs_lock,

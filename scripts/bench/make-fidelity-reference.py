@@ -250,8 +250,12 @@ def main() -> None:
         "expect": {"kl_max": args.kl_max, "top1_min": args.top1_min},
     }
     if args.legacy_window:
+        if meta["snapshot_identity"].get("tokenizer_kind") == "checkpoint_python":
+            reference["tokenizer_sha256"] = meta["snapshot_identity"]["tokenizer_sha256"]
         reference["source"].update(window=args.legacy_window, set_sha256=manifest["set_sha256"],
             snapshot_identity=meta["snapshot_identity"], **geometry)
+        if manifest["family"] == "qwen4_moe" and manifest.get("legacy_context_only") is True:
+            reference["source"]["legacy_context_source"] = window["provenance"]
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(reference, separators=(",", ":")) + "\n")
     print(f"{args.out}: {end - args.start} positions, top-{args.top_k}, ref NLL {reference['nll']:.4f}, "
