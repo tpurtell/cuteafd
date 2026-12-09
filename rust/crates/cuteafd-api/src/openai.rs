@@ -1155,7 +1155,9 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
     }.map_err(Rejection::bad)?;
     let streaming = converted.stream;
     let tools_declared = !converted.conversation.tools.is_empty();
-    let stop_token_ids = profile.stop_token_ids(tools_declared);
+    let stop_token_ids = profile.stop_token_ids(tools_declared &&
+        (!matches!(profile.encoding, ModelEncoding::Ling3(_))
+            || converted.conversation.tool_choice != deepseek_recipe_core::tools::ToolChoice::None));
     // Streamed requests let parsers produce incremental deltas; the shared
     // CompletionValidator passes them through only for declared constrained
     // non-fallback tools and holds buffered/unconstrained/fallback calls

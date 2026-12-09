@@ -91,15 +91,18 @@ fn xml_implicit_think_close_is_chunk_invariant_and_schema_typed() {
                 .chain(parser.push(&output[index..])).chain(parser.finish()).collect();
             let mut reasoning = String::new();
             let mut name = None;
+            let mut starts = 0;
             let mut arguments = String::new();
             for chunk in chunks {
                 match chunk {
                     OutputChunk::Reasoning { content } => reasoning.push_str(&content),
+                    OutputChunk::ToolCallBegin => starts += 1,
                     OutputChunk::ToolCall { tool_name, arguments: first } => { name = Some(tool_name); arguments.push_str(&first); }
                     OutputChunk::ToolArgumentsDelta { content } => arguments.push_str(&content),
                     other => panic!("unexpected chunk at split {index}: {other:?}"),
                 }
             }
+            assert_eq!(starts, usize::from(stream));
             assert_eq!(reasoning, "Need lookup.");
             assert_eq!(name.as_deref(), Some("lookup"));
             assert_eq!(serde_json::from_str::<Value>(&arguments).unwrap(), json!({
@@ -147,6 +150,7 @@ fn structured_and_assisted_calls_cannot_bypass_reasoning_boundary() {
     disabled["tool_choice"] = json!("none");
     let built = build(&profile, Default::default(), &Default::default(), disabled).unwrap();
     assert!(!built.prompt.contains("<tools>"));
+    assert!(built.stop_token_ids.contains(&156896));
 }
 
 #[test]
