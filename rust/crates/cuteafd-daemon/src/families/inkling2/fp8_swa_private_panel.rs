@@ -3,7 +3,7 @@
 use super::{prepare_cli, sha256_file};
 use crate::{cli::{Cli,Commands}, families::{inkling2::SchedulerMode,inkling2_mini::serve}};
 use anyhow::{ensure,Context,Result};
-use cuteafd_bench::{fidelity::{self,Run,Pairing},fidelity_cli::{self,RunArgs},fidelity_dataset as ds};
+use cuteafd_bench::{fidelity::{self,Run},fidelity_cli::{self,RunArgs},fidelity_dataset as ds};
 use serde::Deserialize;
 use serde_json::{json,Value};
 use std::{fs::{File,OpenOptions},io::{Read,Write},os::unix::fs::OpenOptionsExt,path::{Path,PathBuf},sync::{Arc,Mutex}};
@@ -197,19 +197,44 @@ fn mini_fp8_swa_standard_reference_offline()->Result<()> {
 fn mini_fp8_swa_standard_paired_verdict()->Result<()> {
     let load=|var:&str|->Result<PathBuf>{Ok(PathBuf::from(std::env::var_os(var).context("paired arm receipt missing")?))};
     let base=load("CUTEAFD_INKLING_STANDARD_I8")?;let cand=load("CUTEAFD_INKLING_STANDARD_FP8")?;let out=load("CUTEAFD_INKLING_STANDARD_PAIR_OUT")?;
-    let mut evidence=serde_json::Map::new();let mut pass=true;
+    let cache=load("CUTEAFD_INKLING_REFERENCE_CACHE")?;
+    offline_reference(&cache)?;
+    ensure!(!out.exists(),"new pair receipt required");
+    let mut a=serde_json::Map::new();let mut b=serde_json::Map::new();
     for path in ["decode","prefill"] {
-        let a:Run=serde_json::from_reader(File::open(cand.join(format!("{path}-run.json")))?)?;
-        let b:Run=serde_json::from_reader(File::open(base.join(format!("{path}-run.json")))?)?;
-        validate_run(&a,path)?;validate_run(&b,path)?;
-        let av=fidelity::verdict(&a);let bv=fidelity::verdict(&b);
-        let c=fidelity::compare_paired(&a,&b,0.005,0.005,1000,20260829,Pairing::LayoutChange)?;
+        let ar:Run=serde_json::from_reader(File::open(cand.join(format!("{path}-run.json")))?)?;
+        let br:Run=serde_json::from_reader(File::open(base.join(format!("{path}-run.json")))?)?;
+        validate_run(&ar,path)?;validate_run(&br,path)?;
+        a.insert(path.into(),serde_json::to_value(ar)?);
+        b.insert(path.into(),serde_json::to_value(br)?);
+    }
+    let ap=out.with_extension("candidate.json");let bp=out.with_extension("baseline.json");
+    write_new(&ap,&Value::Object(a))?;write_new(&bp,&Value::Object(b))?;
+    // Exact landed Wave33 checked CLI: authenticated sealed reference metadata,
+    // both paths, canonical bootstrap/seed, explicit layout change. Do NOT
+    // substitute per-path test-only statistics for the actual joint verdict.
+    let precision_pass=fidelity_cli::execute(fidelity_cli::Args{action:fidelity_cli::Action::Compare{
+        a:ap,b:bp,score_path:"both".into(),top1_margin:None,kl_margin:None,
+        bootstrap:fidelity::PAIRED_BOOTSTRAP,seed:fidelity::PAIRED_SEED,
+        out:Some(out.clone()),dataset_cache:Some(cache),cross_checkpoint:false,code_ab:false,layout_ab:true,
+    }})?;
+    let official:fidelity::FullComparison=serde_json::from_reader(File::open(&out)?)?;
+    ensure!(precision_pass==official.pass,"official checked verdict disagreement");
+    for c in [&official.decode,&official.prefill] {
         let d=&c.layout_ab.as_ref().context("actual layout comparison missing")?.differences;
         ensure!(d.iter().any(|x|x.key=="swa-kv-cache")&&d.iter().all(|x|["swa-kv-cache","kv-format"].contains(&x.key.as_str())),
             "settings changed beyond exact SWA layout");
-        pass &= av.pass && bv.pass && c.pass;
-        evidence.insert(path.into(),json!({"candidate":av,"baseline":bv,"comparison":c}));
     }
-    write_new(&out,&json!({"pass":pass,"paths":evidence}))?;
-    ensure!(pass,"paired generated fidelity gate failed");Ok(())
+    // #562 intentionally forbids layout A/B and reference-estimator runs from
+    // precision qualification. Preserve Unqualified (pass=false) exactly,
+    // even if the diagnostic paths pass; this test never waives that gate.
+    ensure!(!precision_pass && official.decision==Some(fidelity::Decision::Unqualified),
+        "unexpected official precision qualification decision");
+    write_new(&out.with_extension("classification.json"),&json!({
+        "precision_qualification_pass":official.pass,"decision":official.decision,
+        "diagnostic_pass":official.diagnostic_pass,
+        "policy":"Wave33 checked dual layout-ab; no public qualification"
+    }))?;
+    ensure!(official.diagnostic_pass==Some(true),"paired generated fidelity diagnostic did not pass");
+    Ok(())
 }
