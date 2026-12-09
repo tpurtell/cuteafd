@@ -402,7 +402,7 @@ pub(crate) fn split_bucket(owned_pages: usize, rows: usize, sms: usize) -> Resul
 }
 
 /// Batch-width-invariant split count for strict `spec == decode` bitwise parity:
-/// depends only on per-rank context `owned_pages` and static device `sms` (`cudaDevAttr`),
+/// depends only on the row's local context page count and static device `sms` (`cudaDevAttr`),
 /// never on batch row count `M` or decode graph bucket width. Matches 1-row decode identically.
 pub(crate) fn split_bucket_invariant(owned_pages: usize, sms: usize) -> Result<usize> {
     split_bucket(owned_pages, 1, sms)
@@ -496,6 +496,23 @@ impl DecodeRows {
         Ok(())
     }
 
+    /// Encode one split count per physical launch row, including masked padding.
+    /// The local causal length is authoritative; no max-context or batch-width
+    /// reduction participates in this decision.
+    pub(crate) fn active_splits_bytes(&self, sms: usize) -> Result<Vec<u8>> {
+        ensure!(self.lengths.len().is_multiple_of(4)
+            && (self.rows..=self.decode_limit).contains(&(self.lengths.len() / 4)),
+            "Kimi context split vector extent");
+        let mut splits = Vec::with_capacity(self.lengths.len());
+        for bytes in self.lengths.chunks_exact(4) {
+            let length = usize::try_from(i32::from_le_bytes(bytes.try_into().unwrap()))
+                .context("negative Kimi shard length")?;
+            let count = split_bucket_invariant(length.div_ceil(64), sms)? as i32;
+            splits.extend_from_slice(&count.to_le_bytes());
+        }
+        Ok(splits)
+    }
+
     pub(crate) fn uploads(&self) -> [(&'static str, &[u8]); 4] {
         [("context slots", &self.slots), ("compact page tables", &self.tables), ("shard lengths", &self.lengths),
             ("context offsets", &self.offsets)]
@@ -505,6 +522,60 @@ impl DecodeRows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_split_vector_matches_standalone_and_padding_on_both_ranks() -> Result<()> {
+        use super::super::device::SequenceRows;
+        // Causal windows covering a08/a20 reference-frontier transitions; the
+        // standard parity pool supplies the same validated metadata as serving.
+        let positions = [0, 63, 1023, 2047, 2048, 2112, 4095, 4096, 4160, 8191, 8192, 8256, 10826];
+        let pages = (0..positions.len()).map(|slot| (0..170)
+            .map(|page| (2 * (slot * 85 + page / 2) + page % 2) as u32).collect::<Vec<_>>()).collect::<Vec<_>>();
+        // The pool extent must fit all disjoint sequence pages.
+        let mut pool = cuteafd_engine::prefix::RefPagePool::parity(positions.len() * 170, 64, 0);
+        pool.alloc_for(0..positions.len() * 170)?;
+        let seq = positions.iter().enumerate().map(|(slot, &start)| SequenceRows {
+            slot, start, rows: 1, pages: &pages[slot],
+        }).collect::<Vec<_>>();
+        let counts = |bytes: &[u8]| bytes.chunks_exact(4)
+            .map(|b| i32::from_le_bytes(b.try_into().unwrap())).collect::<Vec<_>>();
+        for rank in 0..2 { for sms in [48, 170, 188] {
+            let mixed = DecodeRows::with_decode_limit(rank, &seq, 10880, seq.len(), &pool, 128)?;
+            let expected = seq.iter().map(|s| {
+                let single = DecodeRows::with_decode_limit(rank, std::slice::from_ref(s), 10880, seq.len(), &pool, 128)?;
+                Ok(counts(&single.active_splits_bytes(sms)?)[0])
+            }).collect::<Result<Vec<_>>>()?;
+            assert_eq!(counts(&mixed.active_splits_bytes(sms)?), expected);
+            for (&position, &split) in positions.iter().zip(&expected) {
+                let local = crate::shared::peer_split::context::shard_rows(position + 1, 64, rank);
+                assert_eq!(split as usize, split_bucket_invariant(local.div_ceil(64), sms)?);
+            }
+            assert!(expected.windows(2).any(|w| w[0] != w[1]));
+            let mut invalid = mixed.clone();
+            invalid.lengths[..4].copy_from_slice(&(-1i32).to_le_bytes());
+            assert!(invalid.active_splits_bytes(sms).is_err());
+            assert!(mixed.active_splits_bytes(0).is_err());
+            // A verify stretch straddles a parity frontier and must equal its
+            // own one-row oracle at every position.
+            let stretch = [SequenceRows { slot: 0, start: 2040, rows: 80, pages: &pages[0] }];
+            let verified = DecodeRows::with_decode_limit(rank, &stretch, 10880, 1, &pool, 128)?;
+            for (offset, split) in counts(&verified.active_splits_bytes(sms)?).into_iter().enumerate() {
+                let local = crate::shared::peer_split::context::shard_rows(2041 + offset, 64, rank);
+                assert_eq!(split as usize, split_bucket_invariant(local.div_ceil(64), sms)?);
+            }
+            for cap in [16, 64, 128] { for live in [false, true] {
+                let mut padded = mixed.clone();
+                if live { padded.pad_live(cap)?; } else { padded.pad(cap)?; }
+                let v = counts(&padded.active_splits_bytes(sms)?);
+                assert_eq!(&v[..seq.len()], &expected);
+                assert!(v[seq.len()..].iter().all(|&s| s == 2));
+            }}
+            let reversed = seq.iter().rev().map(|s| SequenceRows { slot:s.slot, start:s.start, rows:s.rows, pages:s.pages }).collect::<Vec<_>>();
+            let reverse = DecodeRows::with_decode_limit(rank, &reversed, 10880, seq.len(), &pool, 128)?;
+            assert_eq!(counts(&reverse.active_splits_bytes(sms)?), expected.iter().rev().copied().collect::<Vec<_>>());
+        }}
+        Ok(())
+    }
 
     #[test]
     fn k31_gathered_metadata_chunks_match_decode_and_replicated_selection() -> Result<()> {
@@ -1038,7 +1109,7 @@ mod tests {
             for head in [0, 48] { for tile in [8, 16] {
                 programs.push(serde_json::json!({
                     "name":format!("kimik3_mla_partial{tag}_h{head}_t{tile}_m64"),
-                    "geometry":{"num_splits":16,"runtime_splits":true,"device_splits":true,"fixed_split_grid":16,"lse_base":2,
+                    "geometry":{"num_splits":16,"runtime_splits":true,"device_splits":true,"per_row_splits":true,"fixed_split_grid":16,"lse_base":2,
                         "heads_per_tile":tile,"context_heads_per_tile":vec![8; 64]},
                     "scratch_bytes_at_capacity":{"scratch":64*48*16*(512*2+4)}}));
             }}
@@ -1242,7 +1313,7 @@ mod tests {
                             "q_lora_rank": 1536, "kv_lora_rank": 512, "qk_nope_dim": 128,
                             "qk_rope_dim": 64, "v_head_dim": 128, "page_rows": 64, "lse_base": 2,
                             "max_rows": decode_cap, "max_context": 8192, "num_splits": 16,
-                            "runtime_splits": true, "device_splits": true, "fixed_split_grid": 16,
+                            "runtime_splits": true, "device_splits": true, "per_row_splits": true, "fixed_split_grid": 16,
                             "heads_per_tile": tile, "context_heads_per_tile": routes,
                             "kv_cache": format.kernel_kv_cache(true), "norm_eps": 1e-6,
                         });
@@ -1311,6 +1382,12 @@ mod tests {
                         entry["geometry"]["context_heads_per_tile"][cap - 1] = 16.into();
                         fixture.register_programs(&library, &mixed)?;
                         let programs = library.programs()?.with_manifest_value(serde_json::json!({"programs": mixed}))?;
+                        assert!(Programs::load_for_config_rows(&programs, format, cfg, cap, cap).is_err());
+                        let mut scalar = build_manifest(cap, cap as u32, serde_json::json!({}));
+                        let entry = scalar.iter_mut().find(|entry| entry["name"] == name).unwrap();
+                        entry["geometry"].as_object_mut().unwrap().remove("per_row_splits");
+                        fixture.register_programs(&library, &scalar)?;
+                        let programs = library.programs()?.with_manifest_value(serde_json::json!({"programs": scalar}))?;
                         assert!(Programs::load_for_config_rows(&programs, format, cfg, cap, cap).is_err());
                     }
                 }
