@@ -1725,9 +1725,6 @@ pub(crate) struct Qwen4Engine<'a> {
     /// Rows of the running prefill call the drafter taps, as (first row, rows, first tap row)
     /// relative to the rows a layer entry covers; None taps the entry's tail from tap row 0.
     tap_spans: RefCell<Option<Vec<(usize, usize, usize)>>>,
-    /// Cleared while layer entries are issued inside graph capture: the graphed
-    /// decode taps between its segments instead.
-    tap_on_entry: Cell<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -2081,7 +2078,7 @@ impl<'a> Qwen4Engine<'a> {
             l2: None, embedding,
             decode_rows,
             mtp_drafts,
-            dflash: std::cell::OnceCell::new(), tap_spans: RefCell::new(None), tap_on_entry: Cell::new(true),
+            dflash: std::cell::OnceCell::new(), tap_spans: RefCell::new(None),
             attention_plan: cuteafd_core::coordinator_programs::AttentionReductionPlan::new(DECODE_ROWS, None, None)? })
     }
 
@@ -4715,12 +4712,7 @@ impl<'a> Qwen4Engine<'a> {
                 // Routed experts run between segments (and outside capture).
                 Ok(())
             };
-            {
-                let _entry = RestoreCell(&self.tap_on_entry, self.tap_on_entry.replace(false));
-                if index == layers.len() && (!head || key.live) { segment()?; } else { self.replay_layer(w, key, segment)?; }
-            }
-            // The segment posted layer `index - 1` into the other stream buffer.
-            if index > 0 { self.tap_layer(w, index - 1, start ^ 1, t)?; }
+            if index == layers.len() && (!head || key.live) { segment()?; } else { self.replay_layer(w, key, segment)?; }
             cur ^= if index == 0 || index == layers.len() { 1 } else { 0 };
             if index < layers.len() {
                 self.moe_front(w, index, &layers[index], t, rows)?;
@@ -4877,35 +4869,35 @@ impl<'a> Qwen4Engine<'a> {
         if posted.is_some() {
             self.post_pre(w, *cur, layer, "attn", rows)?;
             *cur ^= 1;
-            if index > 0 && self.tap_on_entry.get() { self.tap_layer(w, index - 1, *cur, count as usize)?; }
-            return Ok(());
+            return self.tap_entry(w, index, count as usize);
         }
-        // The previous layer's output, before this layer's PLE adds to it in place.
-        if index > 0 && self.tap_on_entry.get() { self.tap_layer(w, index - 1, *cur, count as usize)?; }
         if self.cfg.ple_layers.contains(&index) {
             self.ple(w, &w.streams[*cur], layer, rows, spec)?;
         }
         self.run(FixedProgram::HcPre.name(self.cfg.architecture), &[("residual", w.live(&w.streams[*cur], HC * self.cfg.hidden * 2)), ("norm", norm), ("w_di", di),
             ("w_up", up), ("y", w.live(&w.x, self.cfg.hidden * 2)), ("inject", w.live(&w.inject, HC * 2)), ("scratch", w.scratch.buffer.ptr)],
-            &[rows])
+            &[rows])?;
+        self.tap_entry(w, index, count as usize)
     }
 
-    /// The drafter taps of `layer`'s output: the mean of the four streams in `cur`
-    /// (`rows` rows at the workspace's live offset), on the layer owner's stream.
-    fn tap_layer(&self, w: &Workspace<'_>, layer: usize, cur: usize, rows: usize) -> Result<()> {
+    /// The drafter's tap of layer `index - 1`: the hidden state layer `index` reads, its
+    /// attention site's mix of the four streams (`x`, just written by the entry; measured the
+    /// best tap source, #551). `rows` rows at the workspace's live offset, on the layer
+    /// owner's stream; inside a captured decode segment the tap is part of its graph.
+    fn tap_entry(&self, w: &Workspace<'_>, index: usize, rows: usize) -> Result<()> {
         let Some(draft) = self.dflash.get() else { return Ok(()) };
-        if !draft.taps(layer) { return Ok(()); }
+        if index == 0 || !draft.taps(index - 1) { return Ok(()); }
         ensure!(self.active_owner.get() == 0 && self.execution_stream() == self.stream,
             "Qwen DFlash2 taps need the drafter's rank-0 stream");
-        let streams = w.live(&w.streams[cur], HC * self.cfg.hidden * 2).cast_const();
+        let mixed = w.live(&w.x, self.cfg.hidden * 2).cast_const();
         match self.tap_spans.borrow().as_deref() {
             Some(spans) => spans.iter().try_for_each(|&(first, count, to)| {
                 ensure!(first + count <= rows, "Qwen DFlash2 tap span outside its {rows}-row entry");
-                draft.tap(layer, streams, first, count, to)
+                draft.tap(index - 1, mixed, first, count, to)
             }),
             None => {
                 let count = rows.min(crate::shared::speculation::dflash::TAP_ROWS);
-                draft.tap(layer, streams, rows - count, count, 0)
+                draft.tap(index - 1, mixed, rows - count, count, 0)
             }
         }
     }

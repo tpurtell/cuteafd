@@ -62,8 +62,12 @@ readiness/placement checks.
 `162f0a55c9d0649a91eaf7d4514df15f6c5c95c8`) beside the target instead of
 native MTP. Its body runs in the checkpoint's BF16 through seven
 `draft_bf16` projection programs in the Qwen4 MoE coordinator program kit; a
-kit built before them refuses the launch by program name. The drafter reads the mean of the four hyper-connection
-streams after target layers 19, 23, 27, 31 and 35, keeps a 2048-token
+kit built before them refuses the launch by program name. The drafter reads
+the hidden state the next layer reads (its attention site's mix of the four
+hyper-connection streams) after target layers 19, 23, 27, 31 and 35: in a
+256-token replay that source accepted 4.74 of 7 drafts per block against
+3.35 for the mean of the four streams and under 1.8 for any single stream.
+It keeps a 2048-token
 FP8 context ring per sequence, and proposes seven tokens a block through
 the target's embedding and BF16 head; the target verifies every token. A
 restored prefix starts the drafter's context empty at the restored

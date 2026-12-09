@@ -1,8 +1,9 @@
 //! Qwen4 MoE's external DFlash2 drafter on the shared executor (`DflashDrafter`),
 //! beside the target on the one RTX coordinator and on its stream.
 //!
-//! - Taps: after each tapped layer the engine copies the mean of the layer's
-//!   four HC output streams into the drafter's tap rows (`Qwen4Engine::tap_layer`);
+//! - Taps: after each tapped layer the engine copies the next layer's mixed input
+//!   (its attention site's mix of the four HC streams) into the drafter's tap rows
+//!   (`Qwen4Engine::tap_entry`), inside the captured decode segment when graphed;
 //!   a prefill call keeps only its tail (`TAP_ROWS`, the drafter's sliding window).
 //! - Context: a prefill chunk's tapped tail and a decode step's kept rows are
 //!   committed to the sequence's ring after the target has committed them.
@@ -20,8 +21,6 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::ArenaTag;
 use std::{cell::RefCell, ffi::c_void, path::Path};
 
-/// The target's HC stream count: a tap is the mean of a layer's output streams.
-const HC: usize = 4;
 
 pub(crate) struct Qwen4Dflash<'a> {
     drafter: DflashDrafter<'a>,
@@ -82,11 +81,11 @@ impl<'a> Qwen4Dflash<'a> {
         self.drafter.set_selector_readback(traced, scored);
     }
 
-    /// Rows `[first, first + rows)` of `streams` (`[*, 4, hidden]` BF16, a tapped
-    /// layer's output) into tap rows `to..`.
-    pub(super) fn tap(&self, layer: usize, streams: *const c_void, first: usize, rows: usize, to: usize) -> Result<()> {
+    /// Rows `[first, first + rows)` of `mixed` (`[*, hidden]` BF16: the next layer's mixed
+    /// input after tapped `layer`) into tap rows `to..`.
+    pub(super) fn tap(&self, layer: usize, mixed: *const c_void, first: usize, rows: usize, to: usize) -> Result<()> {
         if rows == 0 { return Ok(()); }
-        self.drafter.tap_streams_at(layer, streams, HC, first, rows, to)
+        self.drafter.tap_streams_at(layer, mixed, 1, first, rows, to)
     }
 
     /// Commits tap rows `tap_row..tap_row + rows` as positions `first..first + rows` of `slot`.
