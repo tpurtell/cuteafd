@@ -44,8 +44,10 @@ pub use int_format::{
     KV_INT_LAYOUT_VERSION, KV_INT_RECORD_ALIGN, KV_INT_ROPE_PAIR_ALIGN,
 };
 pub use rht128::{
-    bms_rotates_k, bms_rotates_v, rht128_seed, rht128_sign_table_bytes, rht128_sign_words,
-    rht128_sign_words_for_seed, Rht128Error, Rht128LayerOffsets, Rht128LayerSpec, Rht128Role,
-    Rht128TablePlan, RHT128_SIGN_TABLES_OWNER, RHT128_SLICE_ALIGN, RHT128_UPSTREAM_OPERAND_ALIGN,
-    RHT_BLOCK, RHT_LAYOUT_VERSION, RHT_SCALE_BITS, RHT_SEED_BASE, RHT_SEED_LAYER_STRIDE,
+    bms_rotates_k, bms_rotates_v, rht128_identity_digest, rht128_seed, rht128_sign_table_bytes,
+    rht128_sign_words, rht128_sign_words_for_seed, Rht128ArenaIdentity, Rht128Error,
+    Rht128LayerIdentity, Rht128LayerOffsets, Rht128LayerOwnership, Rht128LayerSpec, Rht128Role,
+    Rht128TablePlan, RHT128_IDENTITY_DOMAIN, RHT128_SIGN_TABLES_OWNER, RHT128_SLICE_ALIGN,
+    RHT128_UPSTREAM_OPERAND_ALIGN, RHT_BLOCK, RHT_LAYOUT_VERSION, RHT_SCALE_BITS, RHT_SEED_BASE,
+    RHT_SEED_LAYER_STRIDE,
 };

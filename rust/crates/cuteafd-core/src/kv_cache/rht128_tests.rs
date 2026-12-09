@@ -421,3 +421,466 @@ fn plan_rejects_duplicates_and_non_128_rotated_dims() {
     assert_eq!((w0.v_offset, w0.v_bytes), (Some(512), 320));
     assert_eq!(wide.total_bytes(), 512 + 512);
 }
+
+#[test]
+fn empty_bytes_sha256_constant_matches_sha256_of_empty_slice() {
+    let actual = Sha256::digest([]);
+    assert_eq!(actual.as_slice(), EMPTY_BYTES_SHA256.as_slice());
+}
+
+fn build_layer_split_pair(
+    num_layers: usize,
+    owners: &[usize],
+    rotated_layout: Option<GqaBmsKvLayout>,
+    rotated_layers: &[usize],
+    k_dim: usize,
+    v_dim: usize,
+    num_kv_heads: usize,
+) -> Vec<Rht128ArenaIdentity> {
+    assert_eq!(owners.len(), num_layers);
+    let world_size = 2;
+    (0..world_size)
+        .map(|rank| {
+            let mut specs = Vec::with_capacity(num_layers);
+            let mut layers = Vec::with_capacity(num_layers);
+            for layer_index in 0..num_layers {
+                if owners[layer_index] == rank {
+                    let layout = if rotated_layers.contains(&layer_index) {
+                        rotated_layout
+                    } else {
+                        None
+                    };
+                    specs.push(Rht128LayerSpec::from_bms_layout(layer_index, layout, k_dim, v_dim));
+                    layers.push(Rht128LayerIdentity::owned_from_bms_layout(
+                        layer_index,
+                        layout,
+                        k_dim,
+                        v_dim,
+                        num_kv_heads,
+                    ));
+                } else {
+                    specs.push(Rht128LayerSpec::unrotated(layer_index));
+                    layers.push(Rht128LayerIdentity::foreign(layer_index, owners[layer_index]));
+                }
+            }
+            let plan = Rht128TablePlan::new(&specs).unwrap();
+            Rht128ArenaIdentity::from_plan(rank, world_size, num_layers, layers, &plan).unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn identity_digest_is_deterministic_order_independent_and_none_only_when_valid_unrotated() {
+    // 1. Complete valid unrotated single-rank & 2-rank layer-split worlds return Ok(None).
+    let unrotated_plan = Rht128TablePlan::from_bms_layers(&[
+        (0, None, 256, 256),
+        (1, Some(GqaBmsKvLayout::I4m), 256, 256),
+        (2, Some(GqaBmsKvLayout::I8I4m), 256, 256),
+        (3, None, 256, 256),
+    ])
+    .unwrap();
+    let single_unrotated = Rht128ArenaIdentity::from_plan(
+        0,
+        1,
+        4,
+        (0..4).map(Rht128LayerIdentity::owned_unrotated).collect(),
+        &unrotated_plan,
+    )
+    .unwrap();
+    assert_eq!(single_unrotated.sign_table_sha256, None);
+    assert_eq!(rht128_identity_digest(&[single_unrotated]), Ok(None));
+
+    let split_unrotated = build_layer_split_pair(4, &[0, 0, 1, 1], Some(GqaBmsKvLayout::I4m), &[1, 3], 256, 256, 2);
+    assert_eq!(rht128_identity_digest(&split_unrotated), Ok(None));
+
+    // 2. Identical rotated layout/seed/rank-split produces the exact same digest, independent of
+    //    input rank order and input layer order.
+    let a = build_layer_split_pair(8, &[0, 0, 0, 0, 1, 1, 1, 1], Some(GqaBmsKvLayout::I4mr), &[3, 7], 256, 256, 2);
+    let b = build_layer_split_pair(8, &[0, 0, 0, 0, 1, 1, 1, 1], Some(GqaBmsKvLayout::I4mr), &[3, 7], 256, 256, 2);
+    let digest_a = rht128_identity_digest(&a).unwrap().expect("rotated world yields Some(digest)");
+    let digest_b = rht128_identity_digest(&b).unwrap().expect("rotated world yields Some(digest)");
+    assert_eq!(digest_a, digest_b);
+
+    let mut reordered = vec![a[1].clone(), a[0].clone()];
+    reordered[0].layers.reverse();
+    reordered[1].layers.reverse();
+    assert_eq!(rht128_identity_digest(&reordered).unwrap(), Some(digest_a));
+
+    // 3. Single rotated rank in a 2-rank split (rank 0 has 0 rotated layers, rank 1 has 1 rotated
+    //    layer) is valid and produces Some(digest).
+    let one_sided = build_layer_split_pair(4, &[0, 0, 1, 1], Some(GqaBmsKvLayout::I4mr), &[3], 256, 256, 2);
+    assert_eq!(one_sided[0].sign_table_sha256, None);
+    assert!(one_sided[1].sign_table_sha256.is_some());
+    assert!(rht128_identity_digest(&one_sided).unwrap().is_some());
+}
+
+#[test]
+fn identity_digest_changes_on_every_semantic_mutation_including_owned_unrotated_vs_foreign() {
+    let base_arenas =
+        build_layer_split_pair(8, &[0, 0, 0, 0, 1, 1, 1, 1], Some(GqaBmsKvLayout::I4mr), &[3, 7], 256, 256, 2);
+    let base = rht128_identity_digest(&base_arenas).unwrap().unwrap();
+
+    // (a) Seed / sign_table_sha256 mutation.
+    let mut mutated_seed = base_arenas.clone();
+    mutated_seed[0].sign_table_sha256.as_mut().unwrap()[0] ^= 0x80;
+    assert_ne!(rht128_identity_digest(&mutated_seed).unwrap().unwrap(), base, "seed/sha256 mutation");
+
+    // (b) rht_layout_version mutation (uniformly bumped across world).
+    let mut mutated_version = base_arenas.clone();
+    for arena in &mut mutated_version {
+        arena.rht_layout_version = RHT_LAYOUT_VERSION + 1;
+    }
+    assert_ne!(rht128_identity_digest(&mutated_version).unwrap().unwrap(), base, "version mutation");
+
+    // (c) Global layer_index mutation (moving rotated layer from 3 -> 2, and compacting 8 -> 2 layers).
+    let moved_layer =
+        build_layer_split_pair(8, &[0, 0, 0, 0, 1, 1, 1, 1], Some(GqaBmsKvLayout::I4mr), &[2, 7], 256, 256, 2);
+    assert_ne!(rht128_identity_digest(&moved_layer).unwrap().unwrap(), base, "global layer_index shift");
+
+    let compacted = build_layer_split_pair(2, &[0, 1], Some(GqaBmsKvLayout::I4mr), &[0, 1], 256, 256, 2);
+    assert_ne!(rht128_identity_digest(&compacted).unwrap().unwrap(), base, "layer_index compaction");
+
+    // (d) Role mutation (K+V i4mr vs V-only i8:i4mr, AND with identical synthetic sign_table_sha256).
+    let v_only =
+        build_layer_split_pair(8, &[0, 0, 0, 0, 1, 1, 1, 1], Some(GqaBmsKvLayout::I8I4mr), &[3, 7], 256, 256, 2);
+    assert_ne!(rht128_identity_digest(&v_only).unwrap().unwrap(), base, "role mutation (plan)");
+    let mut same_sha_role = base_arenas.clone();
+    same_sha_role[0].layers[3].ownership = Rht128LayerOwnership::OwnedRotated {
+        k_dim: None,
+        v_dim: Some(256),
+        num_kv_heads: 2,
+    };
+    assert_ne!(rht128_identity_digest(&same_sha_role).unwrap().unwrap(), base, "role mutation (metadata only)");
+
+    // (e) Head dim mutation (k_dim 256 -> 128, v_dim 256 -> 128, even with identical synthetic sha256).
+    let mut mutated_k_dim = base_arenas.clone();
+    mutated_k_dim[0].layers[3].ownership = Rht128LayerOwnership::OwnedRotated {
+        k_dim: Some(128),
+        v_dim: Some(256),
+        num_kv_heads: 2,
+    };
+    assert_ne!(rht128_identity_digest(&mutated_k_dim).unwrap().unwrap(), base, "k_dim mutation");
+    let mut mutated_v_dim = base_arenas.clone();
+    mutated_v_dim[0].layers[3].ownership = Rht128LayerOwnership::OwnedRotated {
+        k_dim: Some(256),
+        v_dim: Some(128),
+        num_kv_heads: 2,
+    };
+    assert_ne!(rht128_identity_digest(&mutated_v_dim).unwrap().unwrap(), base, "v_dim mutation");
+
+    // (f) num_kv_heads mutation (2 -> 4).
+    let mut mutated_heads = base_arenas.clone();
+    mutated_heads[0].layers[3].ownership = Rht128LayerOwnership::OwnedRotated {
+        k_dim: Some(256),
+        v_dim: Some(256),
+        num_kv_heads: 4,
+    };
+    assert_ne!(rht128_identity_digest(&mutated_heads).unwrap().unwrap(), base, "num_kv_heads mutation");
+
+    // (g) owner_rank mutation for a rotated layer (rank 0 -> rank 1 owns layer 3).
+    let moved_owner =
+        build_layer_split_pair(8, &[0, 0, 0, 1, 1, 1, 1, 1], Some(GqaBmsKvLayout::I4mr), &[3, 7], 256, 256, 2);
+    assert_ne!(rht128_identity_digest(&moved_owner).unwrap().unwrap(), base, "rotated layer owner_rank mutation");
+
+    // (h) Review #1411 I1: OwnedUnrotated vs Foreign mutation on an UNROTATED layer while sign
+    //     tables (`sign_table_sha256`) on EVERY rank stay 100% byte-identical!
+    let split_l1_r0 = build_layer_split_pair(4, &[0, 0, 1, 1], Some(GqaBmsKvLayout::I4mr), &[0], 256, 256, 2);
+    let split_l1_r1 = build_layer_split_pair(4, &[0, 1, 1, 1], Some(GqaBmsKvLayout::I4mr), &[0], 256, 256, 2);
+    let mut co_owned_l1 = split_l1_r0.clone();
+    co_owned_l1[1].layers[1].ownership = Rht128LayerOwnership::OwnedUnrotated;
+
+    // Prove sign_table_sha256 is identical across all three ownership variants on both ranks.
+    assert_eq!(split_l1_r0[0].sign_table_sha256, split_l1_r1[0].sign_table_sha256);
+    assert_eq!(split_l1_r0[1].sign_table_sha256, split_l1_r1[1].sign_table_sha256);
+    assert_eq!(split_l1_r0[0].sign_table_sha256, co_owned_l1[0].sign_table_sha256);
+    assert_eq!(split_l1_r0[1].sign_table_sha256, co_owned_l1[1].sign_table_sha256);
+
+    let d_r0 = rht128_identity_digest(&split_l1_r0).unwrap().unwrap();
+    let d_r1 = rht128_identity_digest(&split_l1_r1).unwrap().unwrap();
+    let d_both = rht128_identity_digest(&co_owned_l1).unwrap().unwrap();
+    assert_ne!(d_r0, d_r1, "OwnedUnrotated vs Foreign owner flip must change digest");
+    assert_ne!(d_r0, d_both, "Foreign vs co-owned OwnedUnrotated must change digest");
+    assert_ne!(d_r1, d_both, "Foreign vs co-owned OwnedUnrotated must change digest");
+
+    // (i) 3-rank Foreign { owner_rank: 1 } vs Foreign { owner_rank: 2 } on an unrotated layer.
+    let make_3rank = |l1_owner: usize| -> Vec<Rht128ArenaIdentity> {
+        let plan0 = Rht128TablePlan::from_bms_layers(&[
+            (0, Some(GqaBmsKvLayout::I4mr), 128, 128),
+            (1, None, 128, 128),
+            (2, None, 128, 128),
+        ])
+        .unwrap();
+        let empty = Rht128TablePlan::from_bms_layers(&[
+            (0, None, 128, 128),
+            (1, None, 128, 128),
+            (2, None, 128, 128),
+        ])
+        .unwrap();
+        let owners = [0, l1_owner, 2];
+        (0..3)
+            .map(|rank| {
+                let layers = (0..3)
+                    .map(|l| {
+                        if owners[l] == rank {
+                            if l == 0 {
+                                Rht128LayerIdentity::owned_rotated(l, Some(128), Some(128), 4)
+                            } else {
+                                Rht128LayerIdentity::owned_unrotated(l)
+                            }
+                        } else {
+                            Rht128LayerIdentity::foreign(l, owners[l])
+                        }
+                    })
+                    .collect();
+                let plan = if rank == 0 { &plan0 } else { &empty };
+                Rht128ArenaIdentity::from_plan(rank, 3, 3, layers, plan).unwrap()
+            })
+            .collect()
+    };
+    let d_owner1 = rht128_identity_digest(&make_3rank(1)).unwrap().unwrap();
+    let d_owner2 = rht128_identity_digest(&make_3rank(2)).unwrap().unwrap();
+    assert_ne!(d_owner1, d_owner2, "distinct Foreign owner_rank values must produce distinct digests");
+
+    // (j) TP1 (1 rank, 4 KV heads) vs TP2 head-sharded (2 ranks, 2 KV heads each, both co-own all layers).
+    let lfm_plan = Rht128TablePlan::from_bms_layers(&[
+        (0, None, 128, 128),
+        (1, Some(GqaBmsKvLayout::I4mr), 128, 128),
+    ])
+    .unwrap();
+    let tp1 = vec![Rht128ArenaIdentity::from_plan(
+        0,
+        1,
+        2,
+        vec![
+            Rht128LayerIdentity::owned_unrotated(0),
+            Rht128LayerIdentity::owned_rotated(1, Some(128), Some(128), 4),
+        ],
+        &lfm_plan,
+    )
+    .unwrap()];
+    let tp2: Vec<_> = (0..2)
+        .map(|rank| {
+            Rht128ArenaIdentity::from_plan(
+                rank,
+                2,
+                2,
+                vec![
+                    Rht128LayerIdentity::owned_unrotated(0),
+                    Rht128LayerIdentity::owned_rotated(1, Some(128), Some(128), 2),
+                ],
+                &lfm_plan,
+            )
+            .unwrap()
+        })
+        .collect();
+    assert_ne!(
+        rht128_identity_digest(&tp1).unwrap().unwrap(),
+        rht128_identity_digest(&tp2).unwrap().unwrap(),
+        "TP1 vs TP2 head-sharded must produce distinct digests"
+    );
+}
+
+#[test]
+fn identity_digest_and_from_plan_fail_closed_on_invalid_worlds_layers_and_ownership() {
+    // Empty world.
+    assert_eq!(rht128_identity_digest(&[]), Err(Rht128Error::EmptyWorld));
+
+    let valid = build_layer_split_pair(4, &[0, 0, 1, 1], Some(GqaBmsKvLayout::I4mr), &[1, 3], 256, 256, 2);
+
+    // Missing rank (only rank 0 of world_size 2).
+    assert!(matches!(
+        rht128_identity_digest(&valid[..1]),
+        Err(Rht128Error::InvalidWorldSize { world_size: 2, provided: 1 })
+    ));
+
+    // Duplicate rank.
+    assert_eq!(
+        rht128_identity_digest(&[valid[0].clone(), valid[0].clone()]),
+        Err(Rht128Error::DuplicateRank { rank: 0 })
+    );
+
+    // Rank out of range.
+    let mut bad_rank = valid.clone();
+    bad_rank[1].rank = 2;
+    assert_eq!(
+        rht128_identity_digest(&bad_rank),
+        Err(Rht128Error::RankOutOfRange { rank: 2, world_size: 2 })
+    );
+
+    // Inconsistent world_size / num_hidden_layers / rht_layout_version across ranks.
+    let mut bad_world = valid.clone();
+    bad_world[1].world_size = 3;
+    assert!(matches!(rht128_identity_digest(&bad_world), Err(Rht128Error::InconsistentWorldMetadata { .. })));
+
+    let mut bad_layers_count = valid.clone();
+    bad_layers_count[1].num_hidden_layers = 5;
+    assert!(matches!(
+        rht128_identity_digest(&bad_layers_count),
+        Err(Rht128Error::InconsistentWorldMetadata { .. })
+    ));
+
+    let mut bad_ver_mismatch = valid.clone();
+    bad_ver_mismatch[1].rht_layout_version = 2;
+    assert!(matches!(
+        rht128_identity_digest(&bad_ver_mismatch),
+        Err(Rht128Error::InconsistentWorldMetadata { .. })
+    ));
+
+    // Layout version 0 and empty layer set fail closed.
+    let mut zero_ver = valid.clone();
+    for a in &mut zero_ver {
+        a.rht_layout_version = 0;
+    }
+    assert_eq!(rht128_identity_digest(&zero_ver), Err(Rht128Error::InvalidLayoutVersion { version: 0 }));
+
+    let mut zero_layers = valid.clone();
+    for a in &mut zero_layers {
+        a.num_hidden_layers = 0;
+        a.layers.clear();
+    }
+    assert_eq!(rht128_identity_digest(&zero_layers), Err(Rht128Error::EmptyLayerSet));
+
+    // Missing layer, duplicate layer, out-of-range layer.
+    let mut missing_layer = valid.clone();
+    missing_layer[0].layers.pop();
+    assert_eq!(
+        rht128_identity_digest(&missing_layer),
+        Err(Rht128Error::MissingLayer {
+            rank: 0,
+            layer_index: 3,
+            num_hidden_layers: 4,
+        })
+    );
+
+    let mut dup_layer = valid.clone();
+    dup_layer[0].layers[1].layer_index = 0;
+    assert_eq!(rht128_identity_digest(&dup_layer), Err(Rht128Error::DuplicateLayer { layer_index: 0 }));
+
+    let mut oob_layer = valid.clone();
+    oob_layer[0].layers[3].layer_index = 4;
+    assert_eq!(
+        rht128_identity_digest(&oob_layer),
+        Err(Rht128Error::LayerOutOfRange {
+            rank: 0,
+            layer_index: 4,
+            num_hidden_layers: 4,
+        })
+    );
+
+    // Invalid OwnedRotated (no rotated role, zero heads, non-128 dim).
+    let mut no_role = valid.clone();
+    no_role[0].layers[1].ownership = Rht128LayerOwnership::OwnedRotated {
+        k_dim: None,
+        v_dim: None,
+        num_kv_heads: 2,
+    };
+    assert!(matches!(rht128_identity_digest(&no_role), Err(Rht128Error::InvalidLayerOwnership { .. })));
+
+    let mut zero_heads = valid.clone();
+    zero_heads[0].layers[1].ownership = Rht128LayerOwnership::OwnedRotated {
+        k_dim: Some(256),
+        v_dim: Some(256),
+        num_kv_heads: 0,
+    };
+    assert!(matches!(rht128_identity_digest(&zero_heads), Err(Rht128Error::InvalidLayerOwnership { .. })));
+
+    let mut bad_dim = valid.clone();
+    bad_dim[0].layers[1].ownership = Rht128LayerOwnership::OwnedRotated {
+        k_dim: Some(192),
+        v_dim: Some(256),
+        num_kv_heads: 2,
+    };
+    assert_eq!(
+        rht128_identity_digest(&bad_dim),
+        Err(Rht128Error::InvalidHeadDim {
+            layer: Some(1),
+            role: Some(Rht128Role::K),
+            dim: 192,
+        })
+    );
+
+    // Invalid Foreign claims: self-foreign, out-of-range foreign, zero owners, co-owner mismatch.
+    let mut self_foreign = valid.clone();
+    self_foreign[0].layers[2].ownership = Rht128LayerOwnership::Foreign { owner_rank: 0 };
+    assert!(matches!(rht128_identity_digest(&self_foreign), Err(Rht128Error::InvalidLayerOwnership { .. })));
+
+    let mut oob_foreign = valid.clone();
+    oob_foreign[0].layers[2].ownership = Rht128LayerOwnership::Foreign { owner_rank: 5 };
+    assert!(matches!(rht128_identity_digest(&oob_foreign), Err(Rht128Error::InvalidLayerOwnership { .. })));
+
+    let mut zero_owners = valid.clone();
+    zero_owners[0].layers[0].ownership = Rht128LayerOwnership::Foreign { owner_rank: 1 };
+    assert!(matches!(
+        rht128_identity_digest(&zero_owners),
+        Err(Rht128Error::InconsistentLayerOwnership { layer_index: 0, .. })
+    ));
+
+    let mut contradictory_co_owners = valid.clone();
+    contradictory_co_owners[1].layers[1].ownership = Rht128LayerOwnership::OwnedUnrotated;
+    assert!(matches!(
+        rht128_identity_digest(&contradictory_co_owners),
+        Err(Rht128Error::InconsistentLayerOwnership { layer_index: 1, .. })
+    ));
+
+    // Sign-table digest mismatches (missing on rotated, EMPTY_BYTES_SHA256 on rotated, present on unrotated).
+    let mut missing_sha = valid.clone();
+    missing_sha[0].sign_table_sha256 = None;
+    assert!(matches!(rht128_identity_digest(&missing_sha), Err(Rht128Error::InvalidSignTableDigest { rank: 0, .. })));
+
+    let mut empty_sha_on_rotated = valid.clone();
+    empty_sha_on_rotated[0].sign_table_sha256 = Some(EMPTY_BYTES_SHA256);
+    assert!(matches!(
+        rht128_identity_digest(&empty_sha_on_rotated),
+        Err(Rht128Error::InvalidSignTableDigest { rank: 0, .. })
+    ));
+
+    // Unrotated worlds MUST still fail closed on invalid ownership/world/digest (never silently Ok(None)).
+    let unrotated = build_layer_split_pair(4, &[0, 0, 1, 1], None, &[], 256, 256, 2);
+    let mut unrotated_stray_sha = unrotated.clone();
+    unrotated_stray_sha[0].sign_table_sha256 = Some([0x11u8; 32]);
+    assert!(matches!(
+        rht128_identity_digest(&unrotated_stray_sha),
+        Err(Rht128Error::InvalidSignTableDigest { rank: 0, .. })
+    ));
+
+    let mut unrotated_zero_owner = unrotated.clone();
+    unrotated_zero_owner[0].layers[0].ownership = Rht128LayerOwnership::Foreign { owner_rank: 1 };
+    assert!(matches!(
+        rht128_identity_digest(&unrotated_zero_owner),
+        Err(Rht128Error::InconsistentLayerOwnership { layer_index: 0, .. })
+    ));
+
+    assert!(matches!(
+        rht128_identity_digest(&unrotated[..1]),
+        Err(Rht128Error::InvalidWorldSize { world_size: 2, provided: 1 })
+    ));
+
+    // `Rht128ArenaIdentity::from_plan` rejects plan/ownership mismatches fail-closed.
+    let plan_i4mr = Rht128TablePlan::from_bms_layers(&[
+        (0, None, 256, 256),
+        (1, Some(GqaBmsKvLayout::I4mr), 256, 256),
+    ])
+    .unwrap();
+    assert!(Rht128ArenaIdentity::from_plan(
+        0,
+        1,
+        2,
+        vec![
+            Rht128LayerIdentity::owned_unrotated(0),
+            Rht128LayerIdentity::owned_unrotated(1),
+        ],
+        &plan_i4mr,
+    )
+    .is_err());
+    assert!(Rht128ArenaIdentity::from_plan(
+        0,
+        1,
+        2,
+        vec![
+            Rht128LayerIdentity::owned_unrotated(0),
+            Rht128LayerIdentity::owned_rotated(1, None, Some(256), 2),
+        ],
+        &plan_i4mr,
+    )
+    .is_err());
+}

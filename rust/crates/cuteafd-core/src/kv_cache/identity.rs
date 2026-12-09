@@ -292,7 +292,7 @@ pub const fn geometry_fingerprint(parts: &[u64]) -> u64 {
 }
 
 /// What a retained prefix snapshot's bytes are. Restores require equality.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrefixIdentity {
     /// The family's own snapshot schema and its version: every byte beside the KV records
     /// (recurrent and convolution state, index keys, marks).
@@ -306,6 +306,25 @@ pub struct PrefixIdentity {
     pub split: KvSplit,
     /// [`geometry_fingerprint`] of family geometry beyond the typed fields; 0 when none.
     pub geometry: u64,
+    /// Deterministic cross-rank RHT-128 sign-table aggregate digest
+    /// ([`super::rht128_identity_digest`]); `None` when no layer is RHT-128 rotated.
+    pub rht128: Option<[u8; 32]>,
+}
+
+impl std::hash::Hash for PrefixIdentity {
+    /// Manual `Hash` skipping `rht128` completely when `None` so every unrotated
+    /// [`PrefixIdentity`] produces the 100% bit-identical legacy partition hash (Review #1411 N1).
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.schema.hash(state);
+        self.kv.hash(state);
+        self.swa.hash(state);
+        self.draft.hash(state);
+        self.split.hash(state);
+        self.geometry.hash(state);
+        if let Some(digest) = &self.rht128 {
+            digest.hash(state);
+        }
+    }
 }
 
 impl PrefixIdentity {
@@ -314,7 +333,7 @@ impl PrefixIdentity {
 
     /// `kv` records on one rank, no second cache, drafters restoring cold.
     pub const fn new(schema: &'static str, kv: KvRecords) -> Self {
-        Self { schema, kv, swa: None, draft: None, split: KvSplit::Whole, geometry: 0 }
+        Self { schema, kv, swa: None, draft: None, split: KvSplit::Whole, geometry: 0, rht128: None }
     }
 
     pub const fn with_swa(mut self, swa: KvRecords) -> Self {
@@ -337,10 +356,16 @@ impl PrefixIdentity {
         self.geometry = geometry_fingerprint(parts);
         self
     }
+
+    /// Bind an additive RHT-128 sign-table aggregate digest without touching `self.geometry`.
+    pub const fn with_rht128_digest(mut self, digest: Option<[u8; 32]>) -> Self {
+        self.rht128 = digest;
+        self
+    }
 }
 
 impl std::fmt::Display for PrefixIdentity {
-    /// `schema/kv=…[/swa=…]/draft=species:…|cold/tp=…[/geometry=…]`, e.g.
+    /// `schema/kv=…[/swa=…]/draft=species:…|cold/tp=…[/geometry=…][/rht128=…]`, e.g.
     /// `glm5_v1/kv=mla-fp8-v1[512+64]/draft=cold/tp=layers2`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}/kv={}", self.schema, self.kv)?;
@@ -351,6 +376,12 @@ impl std::fmt::Display for PrefixIdentity {
         }
         write!(f, "/tp={}", self.split)?;
         if self.geometry != 0 { write!(f, "/geometry={:016x}", self.geometry)?; }
+        if let Some(digest) = self.rht128 {
+            f.write_str("/rht128=")?;
+            for byte in digest {
+                write!(f, "{byte:02x}")?;
+            }
+        }
         Ok(())
     }
 }
@@ -578,5 +609,125 @@ mod tests {
                 || matches!(records, KvRecords::Mla { layout, .. } if layout.is_bms());
             if !bms { assert_eq!(records.page_bytes(64), records.record_bytes().map(|bytes| 64 * bytes), "{records}"); }
         }
+    }
+
+    #[test]
+    fn rht128_none_preserves_bit_identical_legacy_hash_eq_and_display() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        // Mirror of the exact pre-PR0 6-field `#[derive(Hash)]` layout.
+        #[derive(Hash)]
+        struct LegacyPrefixIdentity {
+            schema: &'static str,
+            kv: KvRecords,
+            swa: Option<KvRecords>,
+            draft: Option<DraftRecords>,
+            split: KvSplit,
+            geometry: u64,
+        }
+
+        fn hash_of<T: Hash>(v: &T) -> u64 {
+            let mut h = DefaultHasher::new();
+            v.hash(&mut h);
+            h.finish()
+        }
+
+        let samples = [
+            PrefixIdentity::NATIVE,
+            PrefixIdentity::new("glm5_v1", KvRecords::mla(MlaKvLayout::Fp8)).with_split(KvSplit::layers(2)),
+            PrefixIdentity::new("lfm3_v1", KvRecords::gqa_serving_rows(GqaRowServingLayout::I4m, 4, 128))
+                .with_geometry(&[64, 3, 2048, 2048, 1, 2, 3]),
+            PrefixIdentity::new("mimo_mtp_hidden_bf16_v1", KvRecords::mimo(MimoKvLayout::I8, 4, 192, 128))
+                .with_swa(KvRecords::mimo(MimoKvLayout::Fp8, 8, 192, 128))
+                .with_draft(Some(DraftRecords::new(
+                    DraftSpecies::Dflash,
+                    KvRecords::gqa_planes(GqaPlaneKvLayout::Fp8, 8, 128),
+                )))
+                .with_split(KvSplit::Heads { ranks: 2 })
+                .with_geometry(&[656, 528]),
+        ];
+
+        for id in samples {
+            assert_eq!(id.rht128, None);
+            assert_eq!(id.with_rht128_digest(None), id);
+            let legacy = LegacyPrefixIdentity {
+                schema: id.schema,
+                kv: id.kv,
+                swa: id.swa,
+                draft: id.draft,
+                split: id.split,
+                geometry: id.geometry,
+            };
+            assert_eq!(
+                hash_of(&id),
+                hash_of(&legacy),
+                "Review #1411 N1: unrotated PrefixIdentity ({id}) MUST preserve 100% bit-identical legacy hash"
+            );
+            assert!(!id.to_string().contains("/rht128="), "unrotated Display must stay unchanged: {id}");
+        }
+    }
+
+    #[test]
+    fn with_rht128_digest_is_non_destructive_to_geometry_and_isolates_rotated_identities() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let hash_of = |id: &PrefixIdentity| -> u64 {
+            let mut h = DefaultHasher::new();
+            id.hash(&mut h);
+            h.finish()
+        };
+
+        // LFM3-style geometry fingerprint (page_rows, conv_width, sliding_window, hidden_size, layer_types...).
+        let lfm_geom_a = [64u64, 3, 0, 2048, 1, 1, 2, 3];
+        let lfm_geom_b = [64u64, 4, 0, 2048, 1, 1, 2, 3];
+        let d1 = [0xab_u8; 32];
+        let mut d2 = d1;
+        d2[31] ^= 0x01;
+
+        let base_i4m = PrefixIdentity::new("lfm3_v1", KvRecords::gqa_serving_rows(GqaRowServingLayout::I4m, 4, 128))
+            .with_geometry(&lfm_geom_a);
+        let base_i4mr = PrefixIdentity::new("lfm3_v1", KvRecords::gqa_serving_rows(GqaRowServingLayout::I4mr, 4, 128))
+            .with_geometry(&lfm_geom_a);
+        let rot_d1 = base_i4mr.with_rht128_digest(Some(d1));
+        let rot_d1_commuted = PrefixIdentity::new("lfm3_v1", KvRecords::gqa_serving_rows(GqaRowServingLayout::I4mr, 4, 128))
+            .with_rht128_digest(Some(d1))
+            .with_geometry(&lfm_geom_a);
+        let rot_d2 = base_i4mr.with_rht128_digest(Some(d2));
+        let rot_d1_other_geom = PrefixIdentity::new("lfm3_v1", KvRecords::gqa_serving_rows(GqaRowServingLayout::I4mr, 4, 128))
+            .with_geometry(&lfm_geom_b)
+            .with_rht128_digest(Some(d1));
+
+        // Non-destructive geometry preservation & commutativity.
+        assert_eq!(rot_d1.geometry, geometry_fingerprint(&lfm_geom_a));
+        assert_eq!(rot_d1.rht128, Some(d1));
+        assert_eq!(rot_d1, rot_d1_commuted);
+        assert_eq!(hash_of(&rot_d1), hash_of(&rot_d1_commuted));
+
+        // Geometry differences remain distinct even under identical RHT-128 digest.
+        assert_ne!(rot_d1, rot_d1_other_geom);
+        assert_ne!(hash_of(&rot_d1), hash_of(&rot_d1_other_geom));
+        assert_ne!(rot_d1.to_string(), rot_d1_other_geom.to_string());
+
+        // None vs Some(d1) vs Some(d2) are mutually distinct in Eq, Hash, and Display.
+        assert_ne!(base_i4mr, rot_d1);
+        assert_ne!(rot_d1, rot_d2);
+        assert_ne!(hash_of(&base_i4mr), hash_of(&rot_d1));
+        assert_ne!(hash_of(&rot_d1), hash_of(&rot_d2));
+        assert_ne!(base_i4mr.to_string(), rot_d1.to_string());
+        assert_ne!(rot_d1.to_string(), rot_d2.to_string());
+        assert_eq!(
+            rot_d1.to_string(),
+            format!(
+                "lfm3_v1/kv=gqa_rows-i4mr-v1[4x128]/draft=cold/tp=whole/geometry={:016x}/rht128={}",
+                geometry_fingerprint(&lfm_geom_a),
+                "ab".repeat(32)
+            )
+        );
+
+        // Unrotated `I4m` and rotated `I4mr` remain strictly distinct in PrefixIdentity even without digest.
+        assert_ne!(base_i4m, base_i4mr);
+        assert_ne!(base_i4m, rot_d1);
     }
 }

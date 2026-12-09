@@ -110,6 +110,32 @@ pub(crate) enum SealOwner {
 }
 
 impl SealOwner {
+    /// The underlying BMS KV layout of this owner (preserves rotation for diagnostics and
+    /// sealer-suffix validation).
+    pub(crate) const fn layout(self) -> GqaBmsKvLayout {
+        match self {
+            Self::Rows { layout, .. } | Self::Planes { layout, .. } => layout,
+        }
+    }
+
+    /// Map a family's BMS program suffix to its unrotated sealer cubin suffix strictly for
+    /// sealer lookup (`_kv_i4mr` -> `_kv_i4m`, `_kv_i8_i4mr` -> `_kv_i8_i4m`, preserving any
+    /// trailing family tag such as `_tp2`).
+    ///
+    /// Confined strictly to `SealOwner` cubin lookup (RFC #493 §2.3); mismatches against
+    /// `self.layout()` are never rewritten and fail closed in `validate_seal_spec`.
+    pub(crate) fn sealer_suffix<'s>(&self, suffix: &'s str) -> std::borrow::Cow<'s, str> {
+        let layout = self.layout();
+        if layout.rotated() {
+            let rotated = layout.program_suffix();
+            let base = layout.unrotated_sealer_base().program_suffix();
+            if let Some(tail) = suffix.strip_prefix(rotated) {
+                return std::borrow::Cow::Owned(format!("{base}{tail}"));
+            }
+        }
+        std::borrow::Cow::Borrowed(suffix)
+    }
+
     /// BF16 channels of one staged (and launch) row (`C`).
     pub(crate) const fn channels(self) -> usize {
         match self {
@@ -118,15 +144,20 @@ impl SealOwner {
         }
     }
 
-    /// The geometry both seal exports of this owner bake.
+    /// The geometry both seal exports of this owner bake (mapping rotated layouts strictly to
+    /// their exact unrotated sealer base for sealer cubin lookup only; RFC #493 §2.3).
     pub(crate) fn geometry(self) -> SealGeometry {
         let channels = self.channels();
         match self {
-            Self::Rows { layout, kv_heads, k_dim, v_dim } => SealGeometry { kv_format: layout.label(), kv_heads, k_dim, v_dim,
-                page: BmsPageLayout::gqa_rows(layout, kv_heads, k_dim, v_dim, KV_BMS_SEAL_ROWS), channels },
+            Self::Rows { layout, kv_heads, k_dim, v_dim } => {
+                let sealer = layout.unrotated_sealer_base();
+                SealGeometry { kv_format: sealer.label(), kv_heads, k_dim, v_dim,
+                    page: BmsPageLayout::gqa_rows(sealer, kv_heads, k_dim, v_dim, KV_BMS_SEAL_ROWS), channels }
+            }
             Self::Planes { layout, kv_heads, dim, named } => {
-                let [_, value] = BmsPageLayout::gqa_planes(layout, kv_heads, dim, KV_BMS_SEAL_ROWS);
-                SealGeometry { kv_format: named.label(), kv_heads, k_dim: dim, v_dim: 0, page: value, channels }
+                let sealer = layout.unrotated_sealer_base();
+                let [_, value] = BmsPageLayout::gqa_planes(sealer, kv_heads, dim, KV_BMS_SEAL_ROWS);
+                SealGeometry { kv_format: named.unrotated_sealer_base().label(), kv_heads, k_dim: dim, v_dim: 0, page: value, channels }
             }
         }
     }
@@ -204,7 +235,8 @@ pub(crate) fn validate_seal_spec(
 /// seal ABI and `owner`: the one binding every GQA family's seals take.
 pub(crate) fn bind_seals<'a>(device: Device<'a>, programs: &Programs<'a>, prefix: &str, suffix: &str,
     owner: SealOwner) -> Result<SealPrograms<'a>> {
-    let [staging, from_rows] = seal_names(prefix, suffix);
+    let sealer_suffix = owner.sealer_suffix(suffix);
+    let [staging, from_rows] = seal_names(prefix, &sealer_suffix);
     for (name, from) in [(&staging, false), (&from_rows, true)] {
         validate_seal_spec(name, from, owner, programs.spec(name)?)?;
     }
@@ -1783,5 +1815,73 @@ mod tests {
         assert_eq!((planes.len(), planes[0].staging as usize, planes[0].pages), (1, 0x1000, 2));
         let torn = Buffer { bytes: whole.bytes + 16, ..whole };
         assert!(rows.layer_planes(0x1000 as *mut c_void, 0x9000 as *mut c_void, &[torn]).is_err());
+    }
+
+    /// Rotated BMS layouts (`i4mr`, `i8:i4mr`) reuse their exact unrotated sealer cubins strictly
+    /// inside `SealOwner` (`geometry()` + `sealer_suffix()`), while preserving exact
+    /// `(k_is_bms, v_is_bms, page_rows, channels, page_stride)` and failing closed on any
+    /// cross-layout mismatch (RFC #493 §2.3).
+    #[test]
+    fn rotated_seal_owner_maps_strictly_to_exact_unrotated_sealer_base() {
+        let qwen_manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/gqa_bms_seal_programs_qwen_dd15198a.json")).unwrap();
+        let qwen_programs = qwen_manifest["programs"].as_array().unwrap();
+        for (prefix, kv_heads) in [("qwen4", 2usize), ("qwen4moe", 2), ("qwen35", 4), ("qwen38", 4)] {
+            for (rotated, base, other_base) in [
+                (GqaBmsKvLayout::I4mr, GqaBmsKvLayout::I4m, GqaBmsKvLayout::I8I4m),
+                (GqaBmsKvLayout::I8I4mr, GqaBmsKvLayout::I8I4m, GqaBmsKvLayout::I4m),
+            ] {
+                let owner = SealOwner::Rows { layout: rotated, kv_heads, k_dim: 256, v_dim: 256 };
+                let base_owner = SealOwner::Rows { layout: base, kv_heads, k_dim: 256, v_dim: 256 };
+                assert_eq!(owner.layout(), rotated, "SealOwner retains rotated layout");
+                assert_eq!(owner.geometry(), base_owner.geometry(), "exact sealer geometry + label match");
+                assert_eq!(owner.sealer_suffix(rotated.program_suffix()).as_ref(), base.program_suffix());
+                assert_eq!(owner.sealer_suffix(base.program_suffix()).as_ref(), base.program_suffix());
+                assert_eq!(
+                    owner.sealer_suffix(&format!("{}_tp2", rotated.program_suffix())).as_ref(),
+                    format!("{}_tp2", base.program_suffix())
+                );
+                // Mismatched rotated suffix is never silently rewritten to the wrong base layout.
+                let wrong_rot = if rotated == GqaBmsKvLayout::I4mr { GqaBmsKvLayout::I8I4mr } else { GqaBmsKvLayout::I4mr };
+                assert_eq!(owner.sealer_suffix(wrong_rot.program_suffix()).as_ref(), wrong_rot.program_suffix());
+
+                let names = seal_names(prefix, &owner.sealer_suffix(rotated.program_suffix()));
+                assert_eq!(names, seal_names(prefix, base.program_suffix()));
+                for (from, name) in [(false, &names[0]), (true, &names[1])] {
+                    let entry = qwen_programs.iter().find(|entry| entry["name"] == name.as_str()).unwrap();
+                    let spec = cuteafd_ffi::programs::ProgramSpec {
+                        name: name.clone(),
+                        pointers: entry["pointers"].as_array().unwrap().iter()
+                            .map(|p| p["name"].as_str().unwrap().to_owned()).collect(),
+                        scalar_kinds: entry["scalars"].as_array().unwrap().iter()
+                            .map(|s| if s["type"] == "int64" { b'l' } else { b'i' }).collect(),
+                        scratch: Default::default(),
+                        capacity_rows: if from { 4096 } else { 64 },
+                        geometry: entry["geometry"].clone(),
+                    };
+                    validate_seal_spec(name, from, owner, &spec).unwrap();
+                    // Cross-layout spec (i4m vs i8:i4m) must fail closed.
+                    let wrong_owner = SealOwner::Rows { layout: other_base, kv_heads, k_dim: 256, v_dim: 256 };
+                    assert!(validate_seal_spec(name, from, wrong_owner, &spec).is_err());
+                }
+            }
+        }
+
+        // Planar owners also clear only rotation on both `layout` and `named`.
+        let planar_rot = SealOwner::Planes {
+            layout: GqaBmsKvLayout::I8I4mr,
+            kv_heads: 4,
+            dim: 128,
+            named: GqaBmsKvLayout::I8I4mr,
+        };
+        let planar_base = SealOwner::Planes {
+            layout: GqaBmsKvLayout::I8I4m,
+            kv_heads: 4,
+            dim: 128,
+            named: GqaBmsKvLayout::I8I4m,
+        };
+        assert_eq!(planar_rot.geometry(), planar_base.geometry());
+        assert_eq!(planar_rot.geometry().kv_format, "i8:i4m");
+        assert_eq!(planar_rot.plane_channels(), planar_base.plane_channels());
     }
 }

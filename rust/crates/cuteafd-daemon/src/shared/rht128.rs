@@ -23,6 +23,14 @@ pub(crate) use cuteafd_core::RHT128_SIGN_TABLES_OWNER;
 #[allow(dead_code, reason = "shared RHT_128 sign-table arena consumed by rotated BMS family wiring (#486)")]
 pub(crate) const RHT128_SIGN_TABLES_TAG: Tag = Tag::tables("shared/rht128-sign-tables");
 
+/// Named transient ledger scope & tag owner for the startup-only pinned H2D upload buffer.
+#[allow(dead_code, reason = "shared RHT_128 sign-table arena consumed by rotated BMS family wiring (#486)")]
+pub(crate) const RHT128_UPLOAD_SCOPE: &str = "shared/rht128-upload";
+
+/// Immutable allocation ledger tag for the transient load-only pinned H2D upload buffer.
+#[allow(dead_code, reason = "shared RHT_128 sign-table arena consumed by rotated BMS family wiring (#486)")]
+pub(crate) const RHT128_UPLOAD_TAG: Tag = Tag::staging(RHT128_UPLOAD_SCOPE);
+
 /// Typed errors for RHT_128 static device arena address resolution and sizing invariants.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[allow(dead_code, reason = "shared RHT_128 sign-table arena consumed by rotated BMS family wiring (#486)")]
@@ -240,11 +248,10 @@ impl<'a> Rht128SignArena<'a> {
 
         let host_bytes = plan.materialize_host_bytes();
         debug_assert_eq!(host_bytes.len(), total_bytes);
-        let mut staging = HostAllocation::new(
-            device.library,
-            total_bytes,
-            Tag::staging("shared/rht128-upload"),
-        )?;
+        let mut staging = {
+            let _upload_scope = cuteafd_ffi::memory_ledger::scope(RHT128_UPLOAD_SCOPE);
+            HostAllocation::new(device.library, total_bytes, RHT128_UPLOAD_TAG)?
+        };
         staging.bytes_mut().copy_from_slice(&host_bytes);
 
         let mut guard = StreamDrainGuard { stream, armed: true };
@@ -336,6 +343,10 @@ impl<'a> Rht128SignArena<'a> {
 mod tests {
     use super::*;
     use cuteafd_core::{rht128_sign_words, GqaBmsKvLayout, Rht128LayerSpec};
+    use std::sync::Mutex;
+
+    /// Serializes tests that inspect process-global `memory_ledger` events for RHT_128 tags.
+    static RHT128_LEDGER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn pure_cpu_unrotated_arena_allocates_zero_bytes_and_refuses_unknown_layers() {
@@ -450,6 +461,7 @@ mod tests {
 
     #[test]
     fn single_static_arena_allocates_once_uploads_on_stream_and_matches_sign_words() -> Result<()> {
+        let _ledger_guard = RHT128_LEDGER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use crate::shared::memory::receipts::Inventory;
         use cuteafd_core::memory_layout::Category;
         use cuteafd_loader::placement::planner::{CoordinatorDevices, Lifetime, Phase};
@@ -571,6 +583,151 @@ mod tests {
         drop(arena);
         drop(arena2);
         assert_eq!(cuteafd_ffi::memory_ledger::tag_of(addr), None);
+        Ok(())
+    }
+
+    #[test]
+    fn upload_staging_uses_named_ledger_scope_and_leaves_zero_steady_state_bytes() -> Result<()> {
+        use cuteafd_ffi::memory_ledger::{self, AllocationAudit, AllocationEvent, Space};
+
+        let _ledger_guard = RHT128_LEDGER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+        let library = fixture.load()?;
+        let device = Device { library: &library, id: 0 };
+
+        // Even with an enclosing caller scope active, transient upload staging MUST bind strictly
+        // to `shared/rht128-upload` and leave 0 B live once upload returns.
+        let _outer_scope = memory_ledger::scope("outer-caller-load-scope");
+
+        // 1. Unrotated plans record 0 upload staging events and 0 residual bytes (both `load` and `load_on_stream`).
+        let unrotated_plan = Rht128TablePlan::from_bms_layers(&[
+            (0, None, 128, 128),
+            (1, Some(GqaBmsKvLayout::I4m), 256, 256),
+            (2, Some(GqaBmsKvLayout::I8I4m), 256, 256),
+        ])?;
+        let audit_unrotated = AllocationAudit::begin();
+        let unrotated_a = Rht128SignArena::load(device, unrotated_plan.clone())?;
+        let caller_stream = Stream::new(device)?;
+        let unrotated_b = Rht128SignArena::load_on_stream(device, &caller_stream, unrotated_plan)?;
+        let history_unrotated = audit_unrotated.finish();
+        assert!(
+            history_unrotated.events.iter().all(|event| {
+                let rec = match event {
+                    AllocationEvent::Allocated(r)
+                    | AllocationEvent::Freed(r)
+                    | AllocationEvent::Enriched(r)
+                    | AllocationEvent::UnobservedRelease(r) => r,
+                };
+                rec.key.tag != RHT128_UPLOAD_TAG
+                    && rec.key.scope != RHT128_UPLOAD_SCOPE
+                    && rec.key.tag != RHT128_SIGN_TABLES_TAG
+            }),
+            "unrotated plans must emit zero upload staging or sign-table ledger events"
+        );
+        assert_eq!(
+            memory_ledger::snapshot().by_scope(Space::Pinned, -1).get(RHT128_UPLOAD_SCOPE),
+            None
+        );
+        drop(unrotated_a);
+        drop(unrotated_b);
+
+        // 2. Rotated plan via `load`: transient pinned upload buffer is attributed to
+        //    `shared/rht128-upload`, freed before `load` returns, and leaves 0 B steady-state.
+        let rotated_plan = Rht128TablePlan::from_bms_layers(&[
+            (0, None, 256, 256),
+            (3, Some(GqaBmsKvLayout::I4mr), 256, 256),
+            (7, Some(GqaBmsKvLayout::I8I4mr), 192, 128),
+        ])?;
+        let expected_bytes = rotated_plan.total_bytes();
+        assert_eq!(expected_bytes, 3 * RHT128_SLICE_ALIGN);
+
+        let audit_load = AllocationAudit::begin();
+        let arena = Rht128SignArena::load(device, rotated_plan.clone())?;
+        let history_load = audit_load.finish();
+
+        let upload_allocs: Vec<_> = history_load
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                AllocationEvent::Allocated(r) if r.key.tag == RHT128_UPLOAD_TAG => Some(*r),
+                _ => None,
+            })
+            .collect();
+        let upload_frees: Vec<_> = history_load
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                AllocationEvent::Freed(r) if r.key.tag == RHT128_UPLOAD_TAG => Some(*r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(upload_allocs.len(), 1, "expected exactly one transient upload staging alloc");
+        assert_eq!(upload_frees.len(), 1, "expected transient upload staging to free before load returns");
+        assert_eq!(upload_allocs[0].key.space, Space::Pinned);
+        assert_eq!(upload_allocs[0].key.scope, RHT128_UPLOAD_SCOPE);
+        assert_eq!(upload_allocs[0].key.tag, RHT128_UPLOAD_TAG);
+        assert_eq!(upload_allocs[0].bytes, expected_bytes);
+        assert_eq!(upload_frees[0].address, upload_allocs[0].address);
+        assert_eq!(upload_frees[0].bytes, expected_bytes);
+        assert_eq!(upload_frees[0].key.scope, RHT128_UPLOAD_SCOPE);
+
+        // Steady-state after `load` returns (while `arena` is still alive): 0 B in upload scope!
+        let live_upload_bytes: usize = history_load
+            .final_allocations
+            .iter()
+            .filter(|r| r.key.scope == RHT128_UPLOAD_SCOPE || r.key.tag == RHT128_UPLOAD_TAG)
+            .map(|r| r.bytes)
+            .sum();
+        assert_eq!(live_upload_bytes, 0, "0 B must remain charged to shared/rht128-upload after load");
+        assert_eq!(
+            memory_ledger::snapshot().by_scope(Space::Pinned, -1).get(RHT128_UPLOAD_SCOPE),
+            None
+        );
+
+        let backing_addr = arena.buffer().expect("live device arena").ptr as usize;
+        let live_device = history_load
+            .final_allocations
+            .iter()
+            .find(|r| r.address == backing_addr)
+            .expect("static device arena must remain live in ledger");
+        assert_eq!(live_device.key.space, Space::Device);
+        assert_eq!(live_device.key.scope, RHT128_SIGN_TABLES_OWNER);
+        assert_eq!(live_device.key.tag, RHT128_SIGN_TABLES_TAG);
+        assert_eq!(live_device.bytes, expected_bytes);
+
+        // 3. Same guarantee for `load_on_stream`.
+        let audit_stream = AllocationAudit::begin();
+        let arena_stream = Rht128SignArena::load_on_stream(device, &caller_stream, rotated_plan)?;
+        let history_stream = audit_stream.finish();
+        let stream_upload_allocs: Vec<_> = history_stream
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                AllocationEvent::Allocated(r) if r.key.tag == RHT128_UPLOAD_TAG => Some(*r),
+                _ => None,
+            })
+            .collect();
+        let stream_upload_frees: Vec<_> = history_stream
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                AllocationEvent::Freed(r) if r.key.tag == RHT128_UPLOAD_TAG => Some(*r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stream_upload_allocs.len(), 1);
+        assert_eq!(stream_upload_frees.len(), 1);
+        assert_eq!(stream_upload_allocs[0].key.scope, RHT128_UPLOAD_SCOPE);
+        assert_eq!(stream_upload_allocs[0].bytes, expected_bytes);
+        assert_eq!(stream_upload_frees[0].address, stream_upload_allocs[0].address);
+        assert_eq!(
+            memory_ledger::snapshot().by_scope(Space::Pinned, -1).get(RHT128_UPLOAD_SCOPE),
+            None
+        );
+
+        caller_stream.destroy()?;
+        drop(arena_stream);
+        drop(arena);
         Ok(())
     }
 }
