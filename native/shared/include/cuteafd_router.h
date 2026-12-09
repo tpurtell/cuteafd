@@ -55,6 +55,10 @@ int32_t cuteafd_router_select_live(float* logits,const float* bias,const int32_t
 // `route_scale`. experts <= 512, topk <= 16.
 int32_t cuteafd_router_select_softmax(const float* logits,uint32_t* ids,float* routing,int32_t rows,
     int32_t experts,int32_t topk,float route_scale,int32_t round_bf16,void* stream);
+// cuteafd_router_select_softmax's results (bit-identical for non-NaN logits) from one
+// warp per row instead of one 512-thread block: the decode-latency variant.
+int32_t cuteafd_router_select_softmax_warp(const float* logits,uint32_t* ids,float* routing,int32_t rows,
+    int32_t experts,int32_t topk,float route_scale,int32_t round_bf16,void* stream);
 int32_t cuteafd_router_select_softmax_live(const float* logits,uint32_t* ids,float* routing,int32_t rows,
     int32_t experts,int32_t topk,float route_scale,int32_t round_bf16,const uint32_t* live_rows_ptr,void* stream);
 // Group-limited sigmoid/sqrtsoftplus bias routing (DeepSeek-V3 noaux_tc / Ling):
