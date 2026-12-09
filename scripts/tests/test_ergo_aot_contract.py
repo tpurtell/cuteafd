@@ -22,18 +22,23 @@ def test_worklist(monkeypatch):
     from export_b12x_ergo_aot import programs
 
     for module, symbol in (("ergo_tp", "compile_ergo_tp_combine_aot"),
-                           ("ergo_mxfp4", "compile_ergo_mxfp4_partials_aot")):
+                           ("ergo_mxfp4", "compile_ergo_mxfp4_partials_aot"),
+                           ("ergo_mxfp4_a8", "compile_ergo_mxfp4_a8_partials_aot")):
         mod = ModuleType(f"b12x.integration.cuteafd.{module}")
-        setattr(mod, symbol, lambda **kw: kw)
+        setattr(mod, symbol, lambda _symbol=symbol, **kw: {"symbol": _symbol, **kw})
         monkeypatch.setitem(sys.modules, mod.__name__, mod)
+    symbols = {"a4": "compile_ergo_mxfp4_partials_aot", "a8": "compile_ergo_mxfp4_a8_partials_aot"}
     for sm, role, widths in ((120, "bf16", {2048, 4096}), (121, "fp8", {672, 704, 1024})):
         entries = programs("ergo_mxfp4", sm, 4096)
+        # ERGO_EXPERT_ACTIVATIONS: the W4A4 set and the ``a8_`` W4A8 set on every route.
         assert {name for name, _, _, _ in entries} == {
-            f"{role}_w{w}_partials_{fmt}" for w in widths for fmt in MXFP4_FORMATS}
-        for _, op, params, compile_ in entries:
+            f"{prefix}{role}_w{w}_partials_{fmt}" for prefix in ("", "a8_") for w in widths for fmt in MXFP4_FORMATS}
+        for name, op, params, compile_ in entries:
             assert op == "ergo_mxfp4_partials"
-            assert compile_() == {"input_format": role, "slice_width": params["slice"],
-                                  "format": params["partial_format"], "max_rows": 4096}
+            assert params["activations"] == ("a8" if name.startswith("a8_") else "a4")
+            assert compile_() == {"symbol": symbols[params["activations"]], "input_format": role,
+                                  "slice_width": params["slice"], "format": params["partial_format"],
+                                  "max_rows": 4096}
     assert {name: compile_()["format"] for name, _, _, compile_ in programs("ergo_tp", 120, 4096)} == {
         f"combine_{fmt}": RECORDS[fmt] for fmt in FORMATS}
     with pytest.raises(ValueError):
@@ -195,7 +200,7 @@ def test_exported_abi():
     if not path:
         pytest.skip("set ERGO_AOT_MANIFEST to a CPU-exported union manifest")
     manifest = json.loads(Path(path).read_text())
-    counts = {"ergo_tp": 3, "ergo_mxfp4": 6 if manifest["capability"] == [12, 0] else 9,
+    counts = {"ergo_tp": 3, "ergo_mxfp4": 2 * (6 if manifest["capability"] == [12, 0] else 9),
               "ergo_attention": 33, "ergo_exl3": 11}
     if manifest["capability"] == [12, 0]:
         names={p["name"] for p in manifest["programs"]}
@@ -234,7 +239,8 @@ def test_exported_abi():
                             ("scratch", "uint8")]
             assert scalars == [(s, "int32") for s in ("region_rows", "rows")]
             assert p["pointers"][5]["shape"] == f"[256,8192,{width//32}]"
-            assert geometry["activations"] == "a4" and geometry["activation"] == "relu2"
+            assert geometry["activation"] == "relu2"
+            assert geometry["activations"] == ("a8" if p["name"].startswith("ergo_mxfp4_a8_") else "a4")
             assert p["scratch_bytes_at_capacity"]["scratch"] > 0
 
 

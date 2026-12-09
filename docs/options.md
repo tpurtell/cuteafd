@@ -788,6 +788,12 @@ ranks (MXFP4 TP4 or TP6; EXL3 TP1, 2, 4, 6, 7 or 8) on one RTX or a
 head-split pair; the family stays `Planned`, so a release image refuses it,
 and a layout without Spark expert ranks is sizing-only.
 
+`ERGO_EXPERT_ACTIVATIONS=a4|a8` (default `a4`) selects the native MXFP4
+expert activations: `a4` is W4A4 (expert input and ReLU² intermediate
+re-quantized to MXFP4); `a8` is W4A8, using the MXFP8 wire input as is and an
+MXFP8 intermediate, with double the expert input and intermediate scratch
+(see [Precision](#precision)). EXL3 experts ignore it.
+
 `CORE_VIEW=original|k8-compact|k6-compact|fp8-compact` selects the dense core
 on MC checkpoints. `GQA_KV_CACHE` and `SWA_KV_CACHE` each default to `fp8` and
 independently accept `bf16` or `i8` (`i4` is refused). `ATTENTION_PLACEMENT`
@@ -1459,6 +1465,7 @@ Keys here that are optional and off by default are also listed under
 | `EXLR8_MANIFEST` | published `bit325` | manifest name (`up1`, `bit325`, `k1p5`, …) | Native EXLR8 experts (GLM v2 and Kimi K3.1 native EXLR8 v4); needs 1–2 RTX and 0–8 Sparks (1–8 on GLM 5.3 / ML4 and Kimi K3.1). |
 | `EXLR8_PREFILL_ACTIVATIONS` | `a16` | `a16`, `a8` | Native EXLR8 trellis prefill activations; decode stays A16. |
 | `FITQ_PREFILL` | `int8` | `int8`, `exact` | GLM Flash MC-FITQ checkpoints: dense core prefill (attention, dense and shared FFN; never the LM head) quantizes activations per (row, K128) to INT8 on INT8 IMMA tensor cores, with FITQ weights decoded with no weight error (#491). `exact` keeps A16 prefill. Routed experts on the 2-RTX TP2 lane also run their prefill capacities (above 128 rows) on the #490 FITQ WS A8 fused direct-reduce exports (`rtx-tp2/m<capacity>-a8`). These use INT8 activations, a fixed-point FC2 shift certified per layer at load from the resident FC2 scales, and one zeroed private accumulator per prefill capacity (4 MiB at m256 to 64 MiB at m4096 per rank). They replace the A16 FC2 and rotation scratch, so the TP2 expert workspace shrinks from 943 to 642 MiB per rank. Whole-layer (1 RTX) and Spark experts stay exact. Decode and verify always run exact A16. MCG/MUL1 and other cores ignore it. Charges one prefill-only dense A8 scratch per rank (76 MiB at 1 RTX, 43 MiB per rank at TP2). A package without the A8 programs refuses `int8` and names `FITQ_PREFILL=exact`. Fidelity and speed vs exact: unmeasured end to end (per projection on #447 kernels: rel_l2 0.0067, KL 3e-5; 0.63-0.70x the exact time). |
+| `ERGO_EXPERT_ACTIVATIONS` | `a4` | `a4`, `a8` | Ergo native MXFP4 experts (RTX-onboarded and Spark TP4/TP6 ranks): `a4` re-quantizes the expert input and the ReLU² intermediate to MXFP4 (W4A4, E2M1 × E2M1 MMAs); `a8` keeps both as MXFP8 (the input exactly as the MXFP8 wire carries it, BF16 onboarded input quantized with the wire's rule) on E4M3 × E2M1 MMAs over the same MXFP4 weights. `a8` doubles the per-rank expert input and intermediate scratch. Coordinator and Spark workers read the same key (#556). |
 | `V41_FP8_HEAD` | `auto` (engine `packed`) | `auto`, `off`, `draft`, `all`, `packed` | V4.1: unset/`auto` selects the exact packed BF16 target head and coarse dSpark plane on single/dual RTX, including push loading. `all` uses E4M3 for both; `off` keeps BF16; `draft` keeps BF16 plus E4M3 and requires mounted loading. Packed adds 300.214 MiB total over `all` (150.107 MiB/GPU on dual RTX); ordinary admission decides fit. |
 | `FP8_SCALES` | `amax` | `amax`, `pow2`, `best` | Scale rule for FP8 copies made at load. |
 | `L2_PREFETCH` | `off` | `off`, `auto`, MiB | Pull the next layer's weights into L2 during one-lane decode. |
@@ -2043,6 +2050,7 @@ original core is already FP8, not an MC publication.
 | `EXLR8_MANIFEST` | ✗ | ✗ | ✓ | ✓ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `EXLR8_PREFILL_ACTIVATIONS` | ✗ | ✗ | ✓ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `FITQ_PREFILL` | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| `ERGO_EXPERT_ACTIVATIONS` | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ |
 | `V41_FP8_HEAD` | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `FP8_SCALES` | ✗ | ✗ | ✓ | ✓ | ✓ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `L2_PREFETCH` | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ | ✓ | ✗ | ✗ | ✗ | ✗ |

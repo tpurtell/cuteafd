@@ -130,14 +130,17 @@ def programs(family, capability, max_rows):
         raise ValueError(f"unsupported Ergo AOT family {family} on SM{capability}")
 
     from b12x.integration.cuteafd.ergo_mxfp4 import compile_ergo_mxfp4_partials_aot
+    from b12x.integration.cuteafd.ergo_mxfp4_a8 import compile_ergo_mxfp4_a8_partials_aot
     from package_fp8_moe_aot import exact_widths
 
     # RTX contiguous/TP2 onboarding receives BF16. The Spark TP4/6 worker
     # receives FP8 K32 records. Both TP6 widths have exact packed K32 rows.
+    # ERGO_EXPERT_ACTIVATIONS selects the W4A4 (a4) or W4A8 (a8, ``a8_`` prefix) set.
     worlds, input_format = ((1, 2), "bf16") if capability == 120 else ((4, 6), "fp8")
     widths = sorted({w for world in worlds for w in exact_widths(4096, world, 32)})
-    return [(f"{input_format}_w{width}_partials_{format}", "ergo_mxfp4_partials",
-             {"max_rows": max_rows, "slice": width, "input_format": input_format, "partial_format": format},
-             partial(compile_ergo_mxfp4_partials_aot, slice_width=width, input_format=input_format,
-                     format=format, max_rows=max_rows))
-            for width in widths for format in MXFP4_FORMATS]
+    sets = (("", "a4", compile_ergo_mxfp4_partials_aot), ("a8_", "a8", compile_ergo_mxfp4_a8_partials_aot))
+    return [(f"{prefix}{input_format}_w{width}_partials_{format}", "ergo_mxfp4_partials",
+             {"max_rows": max_rows, "slice": width, "input_format": input_format, "partial_format": format,
+              "activations": activations},
+             partial(compile, slice_width=width, input_format=input_format, format=format, max_rows=max_rows))
+            for prefix, activations, compile in sets for width in widths for format in MXFP4_FORMATS]
