@@ -107,7 +107,7 @@ mod tests {
     use super::*;
     #[test]
     fn kimi_defaults_follow_content_pairing_not_view_layout_or_kv() {
-        let qualified = KimiDraftQualification { content_qualified: true, core_view: "original", rtx: 2,
+        let qualified = KimiDraftQualification { content_qualified: true, k3_target: false, core_view: "original", rtx: 2,
             target_kv: "fp8", draft_kv: "bf16" };
         assert_eq!(kimi_speculator(None, None, qualified).unwrap().value, "dspark");
         assert_eq!(kimi_speculator(Some("auto"), Some("off"), qualified).unwrap().value, "dspark");
