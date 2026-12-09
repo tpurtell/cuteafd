@@ -148,6 +148,8 @@ def runtime_lock_from_installed(vendor_manifest, *, manifest_sha, image, image_s
     if packages["transformers"].version != sources.TRANSFORMERS_VERSION:
         raise ValueError("runtime provisioning is not exact Transformers 5.26.0")
     spec = importlib.util.find_spec("transformers")
+    if spec is None or spec.origin is None:
+        raise ValueError("installed Transformers source is unavailable")
     root = Path(spec.origin).parent.resolve()
     for name,sha in files.items():
         path=(root/name).resolve()

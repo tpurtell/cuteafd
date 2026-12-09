@@ -164,6 +164,8 @@ def verify_vendor(runtime_lock, runtime_sha):
     if any(files.get(name) != digest for name, digest in required.items()) or "masking_utils.py" not in files:
         raise ValueError("runtime lock must include historical source pins and masking utils")
     spec = importlib.util.find_spec("transformers")
+    if spec is None or spec.origin is None:
+        raise ValueError("installed Transformers source is unavailable")
     root = Path(spec.origin).parent
     for name, digest in files.items():
         path = root / name
