@@ -246,7 +246,11 @@ def test_upstream_fp8_arm_explains_the_block_difference():
     # sublayer is at BF16 noise, far below the emulated arm. With a base that rounds elsewhere it is not.
     matched = replay(sources.Numerics(**UPSTREAM_LIKE), base=sources.Numerics(**UPSTREAM_LIKE))[0].report
     for tap in ("exact.attn_pre", "exact.attn_post", "exact.attn_kernel", "exact.attn", "exact.mlp", "exact.layer"):
-        assert max(row["rel_l2"] for row in matched.rows if row["tap"] == tap) < 4e-3, tap
+        assert max(row["rel_l2"] for row in matched.rows
+                   if row["tap"] == tap and not row["variant"].startswith("routed_swiglu=")) < 4e-3, tap
+    # the teacher's routed experts round like the plain kernel, so the other two roundings stand out
+    for style in ("f32_once", "fused_fp8"):
+        assert matched.worst("exact.mlp", f"routed_swiglu={style}") > 4e-3, style
     assert matched.worst("exact.layer", "default") < 0.5 * matched.worst("emulated.layer", "default")
     assert report.worst("exact.attn", "default") > 2 * matched.worst("exact.attn", "default")
     # with every rounding point reproduced, the shared expert is bit-identical: what remains above is rounding
@@ -439,3 +443,25 @@ def test_self_noise_compares_a_chunked_capture_with_the_single_forward_one(tmp_p
     assert result["prefill_rows"] == [3, 2] and result["logits"]["rows"] == 5
     assert result["logits"]["top1"] == pytest.approx(0.8) and result["logits"]["text_rows"]["top1"] == pytest.approx(2 / 3)
     assert uc.self_noise(uc.Capture(tmp_path / "a"), uc.Capture(tmp_path / "a"))["probes"]["p"]["logits"]["kl_max"] == 0.0
+
+
+@container
+def test_a_nested_rounding_variant_replaces_the_outer_control_rounding():
+    """A SwiGLU rounding variant opened inside the control must not fall through to the outer rounding."""
+    generator = torch.Generator().manual_seed(9)
+    gate, up = (torch.randn(4096, generator=generator).to(torch.bfloat16).float() for _ in range(2))
+    plain, linear = model.swiglu, model.linear
+    with uc.exact_arithmetic():
+        kernel = model.swiglu(gate, up, None)
+        with uc.exact_arithmetic(swiglu="f32_once"):
+            once = model.swiglu(gate, up, None)
+        with uc.exact_arithmetic(swiglu="fused_fp8"):
+            fused = model.swiglu(gate, up, None)
+            assert not isinstance(model.linear.base, uc.UpstreamExact)       # no wrapper around a wrapper
+        assert torch.equal(model.swiglu(gate, up, None), kernel)             # the outer rounding is restored
+    assert model.swiglu is plain and model.linear is linear
+    assert torch.equal(fused, plain(gate, up, None)) and getattr(fused, "upstream_f32", False)
+    assert torch.equal(once, model.bf16(plain(gate, up, None)))
+    assert not torch.equal(kernel, once) and not torch.equal(once, fused)
+    with pytest.raises(ValueError, match="unknown SwiGLU rounding"):
+        uc.exact_arithmetic(swiglu="other")

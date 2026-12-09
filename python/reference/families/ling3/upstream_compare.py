@@ -247,7 +247,8 @@ class exact_arithmetic:
     def __enter__(self):
         import torch
         self.previous = model.linear, model.swiglu, model.rotate
-        plain, style = model.swiglu, self.style
+        # nested contexts (a rounding variant inside the control) must reach the reference formula itself
+        plain, style = getattr(model.swiglu, "reference", model.swiglu), self.style
 
         def swiglu(gate, up, limit):
             model.swiglu = plain          # ``upstream_swiglu`` calls the reference formula itself
@@ -260,7 +261,9 @@ class exact_arithmetic:
                 return upstream_swiglu(gate, up, limit, style == "f32_once" or limit is not None).float()
             finally:
                 model.swiglu = swiglu
-        model.linear, model.swiglu = UpstreamExact(model.linear), swiglu
+        swiglu.reference = plain
+        model.linear, model.swiglu = UpstreamExact(getattr(model.linear, "reference", model.linear)), swiglu
+        model.linear.reference = self.previous[0] if not hasattr(self.previous[0], "reference") else self.previous[0].reference
         # the interleaved rotation with upstream's product rounding, stored in BF16
         model.rotate = lambda x, cos, sin: model.bf16(rotate_bf16_products(x, cos, sin))
         return self
