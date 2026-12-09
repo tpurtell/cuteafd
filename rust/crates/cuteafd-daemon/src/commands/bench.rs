@@ -254,7 +254,7 @@ const DERIVED_ARGUMENTS: &[DerivedArguments] = &[
     DerivedArguments { family: None, names: &["max-context-tokens", "pool-tokens", "kv-format", "prefill-rows", "prefill-waves",
         "prefill-span-rows", "prefill-units", "rtx-expert-layers", "onboard", "attention-placement",
         "attention-plan-rows", "decode-rows", "prefix-cache-entries", "spark-prefill-reply-format", "spark-decode-reply-format"] },
-    DerivedArguments { family: Some("glm5"), names: &["max-sequences", "draft-context-slots", "draft-window-marks", "draft-fp8",
+    DerivedArguments { family: Some("glm5"), names: &["max-sequences", "draft-context-slots", "prefix-mark-slots", "draft-fp8",
         "decode-graphs"] },
     DerivedArguments { family: Some("glm5_flash"), names: &["max-sequences", "slots", "draft-sequences", "draft-context-slots",
         "index-cache", "prefix-marks", "split-device", "draft-fp8", "kda-output-shard", "kda-prefill-expanded", "kda-fp32-partials", "fp8-head",

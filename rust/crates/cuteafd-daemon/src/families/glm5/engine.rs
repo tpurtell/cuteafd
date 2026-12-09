@@ -819,8 +819,9 @@ pub(crate) struct GlmEngine<'a> {
     graphs_ready: Cell<bool>,
     /// The DFlash2 drafter; every step taps its target layers.
     pub drafter: Option<super::drafter::GlmDrafter<'a>>,
-    /// Prefix marks admission charged for a window-ring drafter's draft windows (0: none).
-    pub draft_window_marks: usize,
+    /// Prefix mark slots admission charged (0: none): each a window-ring drafter's draft windows
+    /// and, on BMS pages, one request slot's open-page staging.
+    pub prefix_mark_slots: usize,
     draft_core_head: Option<super::core_runtime::CoreHead<'a>>,
     pub(super) attention_plan: cuteafd_core::coordinator_programs::AttentionReductionPlan,
     /// L2 prefetch of the next layer's weights during decode exchanges.
@@ -1005,7 +1006,7 @@ impl<'a> GlmEngine<'a> {
             use_graphs: true,
             decode_buckets_active: Cell::new(false),
             active_live_rows_ptr: [Cell::new(std::ptr::null()), Cell::new(std::ptr::null())],
-            expert_usage: None, usage_lookup: None, usage_active: Cell::new(false), graph_cycles: RefCell::new(None), graphs_ready: Cell::new(false), drafter: None, draft_window_marks: 0, draft_core_head: None, target_core_head: None, embedding, fp8_prefill: Default::default(), selection_dump: None })
+            expert_usage: None, usage_lookup: None, usage_active: Cell::new(false), graph_cycles: RefCell::new(None), graphs_ready: Cell::new(false), drafter: None, prefix_mark_slots: 0, draft_core_head: None, target_core_head: None, embedding, fp8_prefill: Default::default(), selection_dump: None })
     }
 
     pub(super) fn initialize_usage(&mut self, geometry: Option<cuteafd_core::expert_usage::Geometry>,
@@ -1155,6 +1156,16 @@ impl<'a> GlmEngine<'a> {
 
     /// Give a released placement's staging slot back.
     pub(crate) fn give_bms_slot(&self, slot: Option<usize>) { super::bms_slots::give(self.bms_slots(), slot) }
+
+    /// The open-page segment a prefix mark carries (None: no BMS pages).
+    pub(crate) fn bms_mark_segment(&self) -> Option<cuteafd_core::BmsMarkSegment> {
+        self.bms.as_ref().map(super::bms_state::GlmBms::mark_segment)
+    }
+
+    /// Staging slot `slot`'s open pages, as [`Self::bms_mark_segment`] lays them out.
+    pub(crate) fn bms_slot_staging(&self, slot: usize) -> Result<cuteafd_ffi::CuteafdDeviceBuffer> {
+        self.bms.as_ref().context("GLM BMS staging without BMS pages")?.slot_staging(slot)
+    }
 
     /// Seal, on the engine stream, every BMS page the host commits `(placement, length before)`
     /// completed (each placement's committed length now): after a decode round's accept loop and

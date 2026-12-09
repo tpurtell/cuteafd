@@ -10,8 +10,9 @@ const DECLARATIONS: &[(&str, &str)] = &[
     // Marks carry the staging: its mark segment (cache.rs, `bms_mark_offset`). The predicate is
     // `write_frontier`'s.
     ("families/ernie55_flash/cache.rs", "OpenPageRows::of(first.kv.formats.mla.is_bms(), true)"),
-    // No mark carries it: every hit resumes on a sealed page (#419).
-    ("families/glm5/prefix.rs", "OpenPageRows::of(self.bms(), false)"),
+    // Its marks carry one request slot's staging (prefix.rs, `move_bms_staging`), whenever
+    // admission gave the cache mark slots (#419).
+    ("families/glm5/prefix.rs", "OpenPageRows::of(self.bms(), self.bms_marks.is_some())"),
     // The open page's BF16 staging rides with the KDA state in the mark.
     ("families/glm5_flash/prefix.rs", "OpenPageRows::of(self.engine.bms_pages(), true)"),
     // Positional marks keep the slot's staged rows.

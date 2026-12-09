@@ -249,10 +249,11 @@ pub(crate) struct EngineArgs {
     pub l2: crate::shared::l2_prefetch::L2PrefetchArgs,
     /// Keep every prefill row's logits (glm-golden --nll; 2.5 GiB at 4096 rows).
     #[arg(long, hide = true)]
-    /// Prefix-cache marks of a window-ring drafter (mtp_dspark): each holds one slot's draft
-    /// windows; serve sets it from the prefix mark rule (0: no retained draft windows).
+    /// Prefix-cache mark slots: each holds a window-ring drafter's (mtp_dspark) draft windows
+    /// and, on BMS pages (`i4m`, `i4m:i8`), one request slot's open-page staging (#419); serve
+    /// sets it from the prefix mark rule (0: snapshots carry no mark).
     #[arg(long, hide = true, default_value_t = 0)]
-    pub draft_window_marks: usize,
+    pub prefix_mark_slots: usize,
     /// Benchmarks only: MoE layers skip the Spark exchange (routed experts
     /// contribute zero) but keep the route/wire download, the host sync, the
     /// shared expert, the plane uploads and the reduce, timing the
@@ -941,7 +942,7 @@ mod draft_cli_tests {
             argv.extend_from_slice(extra);
             let mut args = Parse::try_parse_from(argv).unwrap().engine;
             crate::commands::bench::assert_resolved_family_seam("glm5",
-                &["max-context-tokens", "pool-tokens", "rtx-expert-layers", "draft-window-marks", "attention-plan-rows"], || {
+                &["max-context-tokens", "pool-tokens", "rtx-expert-layers", "prefix-mark-slots", "attention-plan-rows"], || {
                     crate::commands::bench::fixture_prefix().resolve_entries(16);
                     serve::resolve_serving_capacity(&mut args, 16);
                     serve::resolve_decode_rows("glm5", &mut args, 16, None)?;
@@ -2215,9 +2216,12 @@ impl Opened {
         let source = local.as_ref().map(|local| LocalPhysicalSource::read(&self.cfg, &self.catalog, local,
             &physical, metadata.as_ref())).transpose()?;
         let host = cuteafd_loader::formats::mapped_preload::host_memory_before_process()?;
-        let mark_bytes = ml4_draft.as_ref().map(|layout| glm::draft_window_mark_bytes(layout.lead())).transpose()?.unwrap_or(0);
+        let draft_mark_bytes = ml4_draft.as_ref().map(|layout| glm::draft_window_mark_bytes(layout.lead())).transpose()?.unwrap_or(0);
+        // A mark carries the drafter's windows and, on BMS pages, the open page's staging (#419).
+        let bms_marks = glm::bms_mark_segment(&self.cfg, layers);
+        let mark_bytes = draft_mark_bytes + bms_marks.map_or(0, |segment| segment.bytes());
         let host_config = if devices.len() == 2 && attention == cuteafd_loader::placement::AttentionPlacement::Heads { None }
-            else { serving.map(|(prefix, concurrency)| prefix.resolve_host_config(cuteafd_engine::prefix::FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(self.cfg.kv_cache.is_bms(), false),
+            else { serving.map(|(prefix, concurrency)| prefix.resolve_host_config(cuteafd_engine::prefix::FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(self.cfg.kv_cache.is_bms(), true),
                 page_rows: 64, pages: pool.maximum_tokens() as usize / 64,
                 page_bytes: cache.ranks[0].persistent_unit_bytes as usize, mark_bytes, draft_bytes: 0,
                 rule: cuteafd_engine::prefix::ReuseRule::EXACT, mark_store: cuteafd_engine::prefix::MarkStore::Arena,
@@ -2251,6 +2255,10 @@ impl Opened {
             let owner = Allocation::buffer("glm.media.cache", Location::HOST, media_owners.1,
                 Lifetime::TARGET, cuteafd_core::memory_layout::Category::Embedding, "media embedding cache");
             additional.push(Component::allocation(owner, ByteCurve::fixed(media_owners.1, maximum_pages), false, maximum_pages));
+        }
+        if let Some(owner) = glm::bms_mark_owner(bms_marks, args.prefix_mark_slots, Lifetime::TARGET)? {
+            let bytes = owner.bytes;
+            additional.push(Component::allocation(owner, ByteCurve::fixed(bytes, maximum_pages), false, maximum_pages));
         }
         if serving.is_some() {
             use cuteafd_loader::placement::planner::serving::{ServingOwners, SelectorOwners, HostPrefixOwners};
@@ -2289,7 +2297,7 @@ impl Opened {
             pool, attention, gpus: devices.len(), prefill, decode_rows: decode_rows as u64,
             blas_head: crate::shared::target_head::TargetHead::configured().blas_head(!native
                 && !core.as_ref().is_some_and(|core| core.ranks[0].target_head.is_some() || core.ranks[0].fp8_head_scratch.is_some())), blas, target,
-            draft: draft_facts.clone().with_window_marks(mark_bytes.checked_mul(args.draft_window_marks)
+            draft: draft_facts.clone().with_window_marks(draft_mark_bytes.checked_mul(args.prefix_mark_slots)
                 .context("GLM draft marks overflow")? as u64),
             scratch: [scratch(true)?, scratch(false)?], context_scratch: context,
             exchange_element_bytes: if exchange_f32 { 4 } else { 2 }, peer_diagnostics: physical.peer_diagnostics,
@@ -2759,9 +2767,9 @@ impl Opened {
             engine.skip_routed_experts()?;
         }
         engine.drafter = drafter;
-        engine.draft_window_marks = if engine.drafter.as_ref().is_some_and(|d| d.mla_windows_only())
-            { args.draft_window_marks } else { 0 };
-        cuteafd_bench::context::set_resolved("draft-window-marks", &engine.draft_window_marks.to_string());
+        engine.prefix_mark_slots = if engine.drafter.as_ref().is_some_and(|d| d.mla_windows_only()) || self.cfg.kv_cache.is_bms()
+            { args.prefix_mark_slots } else { 0 };
+        cuteafd_bench::context::set_resolved("prefix-mark-slots", &engine.prefix_mark_slots.to_string());
         engine.bind_draft_core_head()?;
         if let (Some(drafter), Some((device, stream))) = (&engine.drafter, peer_stream) {
             drafter.bind_target(crate::shared::peer_split::RankDevice { device, stream }, &engine.embedding,

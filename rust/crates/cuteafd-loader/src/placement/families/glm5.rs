@@ -511,6 +511,30 @@ pub fn draft_window_mark_bytes(layout: &crate::formats::dflash::MlaDraftRuntimeL
     Ok(DRAFT_MARK_HEADER + layout.window_mark_bytes()?)
 }
 
+/// The BMS open-page segment of one GLM 5.3 / ML4 prefix mark (`MLA_KV_CACHE=i4m`, `i4m:i8`;
+/// #419): one request slot's BF16 staging of every latent owner among the first `layers`
+/// layers (78 x 64 x 512 x 2 B = 5.0 MiB on GLM 5.3). None on every other record.
+pub fn bms_mark_segment(cfg: &GlmDsaConfig, layers: usize) -> Option<cuteafd_core::BmsMarkSegment> {
+    cfg.kv_cache.is_bms().then(|| cuteafd_core::BmsMarkSegment {
+        layers: (0..layers.min(cfg.layers)).filter(|&layer| cfg.owns_kv(layer)).count(),
+        channels: cuteafd_core::KV_BMS_MLA_CHANNELS,
+    })
+}
+
+/// The prefix arena of `slots` BMS mark segments on the attention GPU, a dma-buf exportable
+/// allocation the host tier registers (its physical bytes); none without marks.
+pub fn bms_mark_owner(segment: Option<cuteafd_core::BmsMarkSegment>, slots: usize, lifetime: planner::Lifetime)
+    -> Result<Option<planner::Allocation>, planner::Refusal> {
+    use planner::*;
+    let Some(segment) = segment.filter(|_| slots > 0) else { return Ok(None) };
+    let overflow = Refusal::Overflow("GLM BMS prefix marks");
+    let logical = segment.checked_bytes().and_then(|bytes| bytes.checked_mul(slots)).ok_or(overflow.clone())?;
+    let bytes = cuteafd_core::remote_arena::dmabuf_overalloc_bytes(logical,
+        cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN).map_err(|_| overflow)?;
+    Ok(Some(Allocation::buffer("glm.prefix.bms_marks", Location::coordinator(0), bytes as u64, lifetime,
+        Category::Prefix, "exact retained BMS open-page prefix marks")))
+}
+
 /// The mtp_dspark drafter's resident bytes beside `marks` prefix marks of its draft windows
 /// (one slot's rings each; the warm state a prefix restore copies back).
 pub fn ml4_draft_resident_bytes(layout: &crate::formats::dflash::MlaDraftRuntimeLayout, marks: usize)

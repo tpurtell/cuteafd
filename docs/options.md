@@ -1710,9 +1710,9 @@ with the MLA BMS kernels (`mla_bms.py`) the exporter adds, per value, every reco
 `*_live` twin, partial and gather at the record's tag (ML4's NoPE owners and GLM Flash at `_kvi4m`)
 and the three page programs above; GLM Flash's 128-row wide decode gets none. An older pin exports
 none of them, so the launch refuses. GLM pages are BMS pages whole (64 records, then 4 headers), Flash's 256-row units hold
-four of them, and `ATTENTION_PLACEMENT=context` is refused with BMS pages. GLM 5.3 / ML4 with BMS
-pages resume prefix snapshots at sealed page boundaries only; GLM Flash marks carry the open
-page's staged rows. ERNIE (`MLA_KV_CACHE=i4m` or `i4m:i8` on its six MLA-DSA layers), Hy4 (all
+four of them, and `ATTENTION_PLACEMENT=context` is refused with BMS pages. GLM 5.3 / ML4 and GLM Flash
+prefix marks carry the open page's staged rows (GLM 5.3 / ML4: one request slot's staging, 64 x 512
+BF16 per latent owner, 5.0 MiB per GLM 5.3 snapshot), so a hit resumes at its exact frontier. ERNIE (`MLA_KV_CACHE=i4m` or `i4m:i8` on its six MLA-DSA layers), Hy4 (all
 DSA layers) and Hy4-flash (its DSA layers only: the SWA-512 ring keeps its `SWA_KV_CACHE` record,
 so `i4m` pairs with `SWA_KV_CACHE=i8` and stores `i8` rings, `i4m:i8` stores `i8:i8` rings) accept
 these values on their launchers and serve them once the image's `PROGRAMS.json` exports their BMS
