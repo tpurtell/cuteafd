@@ -24,6 +24,7 @@ pub(crate) struct Options<'a> {
     pub pool_tokens: Option<u64>,
     pub kv_format: cuteafd_core::GqaRowServingLayout,
     pub swa_format: cuteafd_core::GqaRowServingLayout,
+    pub(crate) qualify_fp8_swa: bool,
     pub drafter:Option<cuteafd_core::GqaPlaneKvLayout>,
     pub onboard: Onboard,
     pub prefix: &'a PrefixArgs,
@@ -49,7 +50,7 @@ pub(crate) struct Prepared<'a> {
 }
 
 fn validate(options: &Options<'_>, cfg: &Inkling2Config) -> Result<()> {
-    cuteafd_core::require_p3d_row_serving("inkling2", options.kv_format, Some(options.swa_format))?;
+    crate::families::inkling2::validate_startup_swa("inkling2", options.kv_format, options.swa_format, options.qualify_fp8_swa)?;
     ensure!(options.device >= 0 && (2..=8).contains(&options.peers.len()),
         "Inkling distributed startup requires 2..8 Spark endpoints");
     ensure!(options.peers.iter().collect::<std::collections::BTreeSet<_>>().len() == options.peers.len(),
@@ -112,6 +113,7 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
     let bms_layout=bms_revision.map(|_|bms_plan::guard(options.kv_format,options.decode_graphs,
         options.drafter.is_some(),options.vision.vision)).transpose()?;
     if let Some(layout)=bms_layout {
+        ensure!(!options.qualify_fp8_swa, "FP8 SWA qualification is independent of BMS");
         ensure!(std::ptr::eq(library,programs.library()),"Inkling BMS library/program role mismatch");
         validate(&Options{kv_format:bms_plan::base_format(layout)?,..options},cfg)?;
     } else {validate(&options,cfg)?;}
@@ -134,6 +136,10 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
     }).transpose()?;
     let devices = std::iter::once(options.device).chain(peers).collect::<Vec<_>>();
     let gpus = devices.len();
+    if options.qualify_fp8_swa {
+        ensure!(std::ptr::eq(library,programs.library()), "Small FP8 SWA library/program role mismatch");
+        cuteafd_loader::families::inkling2::require_fp8_swa_linked_programs(&manifest, programs, false, gpus, options.decode_rows as usize)?;
+    }
     let bms_prototype=bms_layout.map(|layout|CandidateAdmission::small(cfg,gpus,layout,options.swa_format,
         bms_plan::shape(options.sequences,if options.context_tokens==0 {cfg.max_position as u64} else {options.context_tokens},
             options.decode_rows,options.prefill,0,1)?)).transpose()?;

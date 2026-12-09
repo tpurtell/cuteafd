@@ -168,7 +168,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                     sequences: worker_args.max_sequences as u64,
                     context_tokens: worker_args.max_context.unwrap_or(0) as u64,
                     pool_tokens: worker_args.pool_tokens,
-                    kv_format: worker_args.kv_format, swa_format: worker_args.swa_format,
+                    kv_format: worker_args.kv_format, swa_format: worker_args.swa_format, qualify_fp8_swa: false,
                     drafter: (worker_args.dspark && worker_args.draft.is_none()).then_some(worker_args.draft_kv_cache),
                     dflash: worker_args.draft.as_deref().map(|p| (p, worker_args.draft_kv_cache)),
                     prefix: &worker_args.prefix,

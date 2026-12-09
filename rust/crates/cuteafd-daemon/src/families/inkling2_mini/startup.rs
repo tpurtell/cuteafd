@@ -28,6 +28,7 @@ pub(crate) struct Options<'a> {
     pub pool_tokens: Option<u64>,
     pub kv_format: GqaRowServingLayout,
     pub swa_format: GqaRowServingLayout,
+    pub(crate) qualify_fp8_swa: bool,
     pub drafter: Option<cuteafd_core::GqaPlaneKvLayout>,
     pub dflash: Option<(&'a Path, cuteafd_core::GqaPlaneKvLayout)>,
     pub prefix: &'a PrefixArgs,
@@ -50,7 +51,7 @@ pub(crate) struct Prepared<'a> {
 }
 
 fn validate(options: &Options<'_>, cfg: &Inkling2MiniConfig) -> Result<()> {
-    cuteafd_core::require_p3d_row_serving("inkling2_mini", options.kv_format, Some(options.swa_format))?;
+    crate::families::inkling2::validate_startup_swa("inkling2_mini", options.kv_format, options.swa_format, options.qualify_fp8_swa)?;
     ensure!(options.device >= 0, "Inkling 2 Mini requires a valid GPU device");
     cuteafd_core::concurrency::validate("inkling2_mini", options.sequences)?;
     let ring = cuteafd_loader::families::inkling2::execution::SequenceLayout::new(&cfg.text, true, 1)?.ring_rows;
@@ -122,6 +123,7 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
     let bms_layout=bms_revision.map(|_|bms_plan::guard(options.kv_format,options.decode_graphs,
         options.drafter.is_some()||options.dflash.is_some(),options.vision.vision)).transpose()?;
     if let Some(layout)=bms_layout {
+        ensure!(!options.qualify_fp8_swa, "FP8 SWA qualification is independent of BMS");
         ensure!(std::ptr::eq(library,programs.library()),"Mini BMS library/program role mismatch");
         ensure!(!options.prewarm_graphs,"private Mini BMS excludes graph prewarm");
         validate(&Options{kv_format:bms_plan::base_format(layout)?,..options},cfg)?;
@@ -135,6 +137,10 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
         None => cuteafd_loader::read_expert_catalog(&checkpoint.snapshot)?,
     };
     let manifest = Arc::new(serde_json::from_slice(&std::fs::read(options.manifest)?)?);
+    if options.qualify_fp8_swa {
+        ensure!(std::ptr::eq(library,programs.library()), "Mini FP8 SWA library/program role mismatch");
+        cuteafd_loader::families::inkling2::require_fp8_swa_linked_programs(&manifest, programs, true, 1, options.decode_rows as usize)?;
+    }
     let bms_prototype=bms_layout.map(|layout|CandidateAdmission::mini(cfg,layout,options.swa_format,
         bms_plan::shape(options.sequences,if options.context_tokens==0 {cfg.text.max_position as u64} else {options.context_tokens},
             options.decode_rows,options.prefill,0,1)?)).transpose()?;

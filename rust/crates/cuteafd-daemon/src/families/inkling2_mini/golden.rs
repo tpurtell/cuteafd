@@ -28,6 +28,9 @@ pub(crate) struct GoldenArgs {
     /// Local sliding-window target record (`SWA_KV_CACHE`, default `i8`).
     #[arg(long = "swa-kv-cache", default_value = "i8", value_parser = |value: &str| crate::families::inkling2::parse_swa_kv("inkling2_mini", value))]
     pub swa_format: cuteafd_core::GqaRowServingLayout,
+    /// Private candidate only: exact FP8 SWA readers must be present before allocation.
+    #[arg(long, hide = true)]
+    pub(crate) qualify_fp8_swa: bool,
     /// JSON array of token ids.
     #[arg(long)]
     pub tokens: PathBuf,
@@ -79,8 +82,9 @@ pub(crate) struct GoldenArgs {
     pub prefix: PrefixArgs,
 }
 
-pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
-    cuteafd_core::require_p3d_row_serving("inkling2_mini", args.kv_format, Some(args.swa_format))?;
+pub(crate) async fn run_golden(mut args: GoldenArgs) -> Result<()> {
+    super::super::inkling2::qualify_fp8_swa_golden("inkling2_mini", true, 1, args.decode_rows as usize,
+        args.kv_format, &mut args.swa_format, &args.manifest, args.qualify_fp8_swa)?;
     tokio::task::spawn_blocking(move || run(args)).await?
 }
 
@@ -198,6 +202,7 @@ fn run(mut args: GoldenArgs) -> Result<()> {
             context_tokens: tokens.len().max(4096) as u64,
             pool_tokens: args.pool_tokens,
             kv_format: args.kv_format, swa_format: args.swa_format,
+            qualify_fp8_swa: args.qualify_fp8_swa,
             drafter: (args.dspark && args.draft.is_none()).then_some(args.draft_kv_cache),
             dflash: args.draft.as_deref().map(|p| (p, args.draft_kv_cache)),
             prefix: &args.prefix,

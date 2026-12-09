@@ -112,7 +112,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                     prefill: PrefillShape { rows: prefill.unit_rows, waves: prefill.waves },
                     decode_rows,
                     sequences: worker_args.max_sequences as u64, context_tokens: worker_args.max_context.unwrap_or(0) as u64,
-                    pool_tokens: worker_args.pool_tokens, kv_format: worker_args.kv_format, swa_format: worker_args.swa_format, drafter:worker_args.dspark.then_some(worker_args.draft_kv_cache), onboard: worker_args.rtx_expert_layers.resolve(cfg.layers),
+                    pool_tokens: worker_args.pool_tokens, kv_format: worker_args.kv_format, swa_format: worker_args.swa_format, qualify_fp8_swa: false, drafter:worker_args.dspark.then_some(worker_args.draft_kv_cache), onboard: worker_args.rtx_expert_layers.resolve(cfg.layers),
                     prefix: &worker_args.prefix, resident_weights: crate::shared::memory::budget::resident_weight_limit(),
                     expert_usage: false, vision: &worker_args.vision, decode_graphs: worker_args.decode_graphs })?;
             let context = usize::try_from(admitted.solved.served_context())?;

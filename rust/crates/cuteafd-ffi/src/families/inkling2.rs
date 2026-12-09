@@ -90,7 +90,7 @@ impl<'a> Attention<'a> {
     pub fn load_rank_rows(programs: &'a Programs<'a>, kind: Kind, route: Route, format: Kv,
         head_parts: usize, capacity: usize) -> Result<Self> {
         ensure!(matches!(head_parts, 1 | 2), "Inkling attention head partition differs");
-        ensure!(kind == Kind::Global || matches!(format, Kv::Bf16 | Kv::I8), "Inkling local ring format unsupported");
+        ensure!(kind == Kind::Global || matches!(format, Kv::Bf16 | Kv::I8 | Kv::Fp8), "Inkling local ring format unsupported");
         let valid_capacity = match route {
             Route::Decode => matches!(capacity, 64 | 128),
             Route::Prefill => capacity == 4096,

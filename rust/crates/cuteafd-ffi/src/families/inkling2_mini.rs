@@ -41,7 +41,7 @@ impl<'a> Attention<'a> {
         format: Kv,
         capacity: usize,
     ) -> Result<Self> {
-        ensure!(kind == Kind::Global || matches!(format, Kv::Bf16 | Kv::I8), "Inkling 2 Mini local ring format unsupported");
+        ensure!(kind == Kind::Global || matches!(format, Kv::Bf16 | Kv::I8 | Kv::Fp8), "Inkling 2 Mini local ring format unsupported");
         let valid_cap = match route {
             Route::Decode => matches!(capacity, 64 | 128),
             Route::Prefill => capacity == 4096,

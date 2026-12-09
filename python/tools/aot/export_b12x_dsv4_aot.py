@@ -3806,6 +3806,11 @@ def build_worklist(args, props):
                 work.append(("draft_bf16", suffix, "bf16_projection", {"max_rows": 4096},
                              lambda k=k, n=n: compile_draft_bf16_projection(k, n, "f32")))
                 existing_all.add(("draft_bf16", suffix))
+    if getattr(args, "inkling_swa_fp8", False):
+        from export_b12x_inkling_swa_fp8 import programs as inkling_swa_fp8_programs
+        for family in ("inkling2", "inkling2_mini"):
+            if family in geometries:
+                work += inkling_swa_fp8_programs(family, args.decode_rows, args.prefill_rows)
     if "hy4f2" in geometries and "hy4f" not in geometries:
         from export_b12x_hy4_aot import programs as hy4_programs
         draft_shared = {"rms_norm_3072", "q_a", "kv_a", "q_b_dsa", "linear_gate_dsa", "o_proj_dsa",
@@ -4188,6 +4193,8 @@ def parse_args(argv=None):
     parser.add_argument("--prefill-rows", type=int, default=4096)
     parser.add_argument("--max-context", type=int, default=DEFAULT_MAX_CONTEXT)
     parser.add_argument("--only", help="comma-separated stem suffixes (diagnostics)")
+    parser.add_argument("--inkling-swa-fp8", action="store_true",
+                        help="append private Inkling FP8 SWA reader candidates (#524; requires candidate pin)")
     parser.add_argument("--p3c-k3-kv", action="store_true",
                         help="append candidate K3 MiMo/Step-5/Muse KV exports after pin assembly")
     parser.add_argument("--context-split-only", action="store_true",
