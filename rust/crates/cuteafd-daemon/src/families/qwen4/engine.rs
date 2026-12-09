@@ -5169,8 +5169,14 @@ impl<'a> Qwen4Engine<'a> {
         self.run(FixedProgram::Scores.name(self.cfg.architecture), scores, &[rows])?;
         // SAFETY: logits and route outputs are live buffers of `t` rows.
         unsafe {
-            self.library.router_select_softmax(w.router_logits.buffer.ptr, w.route_ids.buffer.ptr,
-                w.route_weights.buffer.ptr, t, self.cfg.experts, self.cfg.topk, 1.0, true, self.execution_stream())?;
+            if self.cfg.architecture == Qwen4Architecture::Moe && t <= DECODE_ROWS {
+                // The same ids and weights from one warp per row (decode latency).
+                self.library.router_select_softmax_warp(w.router_logits.buffer.ptr, w.route_ids.buffer.ptr,
+                    w.route_weights.buffer.ptr, t, self.cfg.experts, self.cfg.topk, 1.0, true, self.execution_stream())?;
+            } else {
+                self.library.router_select_softmax(w.router_logits.buffer.ptr, w.route_ids.buffer.ptr,
+                    w.route_weights.buffer.ptr, t, self.cfg.experts, self.cfg.topk, 1.0, true, self.execution_stream())?;
+            }
         }
         if !self.spark_layer(index) { self.shared(w, layer, rows)?; }
         let wire = match experts {

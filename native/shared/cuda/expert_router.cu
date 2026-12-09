@@ -369,6 +369,82 @@ extern "C" int32_t cuteafd_router_select_softmax(const float* logits,uint32_t* i
       route_scale,round_bf16);
   return cudaGetLastError();
 }
+// Defined outside the pinned selector region (test_expert_router.py) so the
+// retained selectors stay byte-identical.
+// softmax_select_kernel's outputs from one warp per row (Qwen4 MoE decode: the
+// 512-thread block's 2*topk barriers dominate its latency). Lane l holds experts
+// l+32k. For non-NaN logits the result is bit-identical: each rank's winner is the
+// maximum of the same (value, lowest index) total order over the same masked
+// candidates, so the reduction shape is free; the softmax denominator repeats the
+// block kernel's per-warp shuffle trees (experts 32k..32k+31 as warp k) and its
+// sequential sum over the 16 warp sums; the weights use the same expressions.
+constexpr int kWarpSelectRowsPerBlock=4;
+__global__ void __launch_bounds__(32*kWarpSelectRowsPerBlock) softmax_select_warp_kernel(const float* logits,
+    uint32_t* ids,float* routing,int rows,int experts,int topk,float scale,int round_bf16) {
+  const int lane=threadIdx.x&31;
+  const int64_t row=int64_t(blockIdx.x)*kWarpSelectRowsPerBlock+(threadIdx.x>>5);
+  if(row>=rows) return;
+  float logit[16],candidate[16];
+  #pragma unroll
+  for(int k=0;k<16;++k) {
+    const int e=lane+32*k;
+    logit[k]=-CUDART_INF_F;
+    if(e<experts) {
+      logit[k]=logits[row*experts+e];
+      if(round_bf16) logit[k]=__bfloat162float(__float2bfloat16_rn(logit[k]));
+    }
+    candidate[k]=logit[k];
+  }
+  float selected[kSoftmaxTopkMax];
+  for(int rank=0;rank<topk;++rank) {
+    float v=-CUDART_INF_F;uint32_t i=UINT32_MAX;
+    #pragma unroll
+    for(int k=0;k<16;++k) {
+      const int e=lane+32*k;
+      const uint32_t ci=e<experts?uint32_t(e):UINT32_MAX;
+      if(candidate[k]>v || (candidate[k]==v && ci<i)) {v=candidate[k];i=ci;}
+    }
+    for(int offset=16;offset;offset>>=1) {
+      const float ov=__shfl_xor_sync(0xffffffffu,v,offset);
+      const uint32_t oi=__shfl_xor_sync(0xffffffffu,i,offset);
+      if(ov>v || (ov==v && oi<i)) {v=ov;i=oi;}
+    }
+    selected[rank]=v;
+    if(lane==0) ids[row*topk+rank]=i;
+    #pragma unroll
+    for(int k=0;k<16;++k) if(uint32_t(lane+32*k)==i) candidate[k]=-CUDART_INF_F;
+  }
+  const float top=selected[0];
+  float z=0;
+  #pragma unroll
+  for(int k=0;k<16;++k) {
+    float e=lane+32*k<experts?expf(logit[k]-top):0.0f;
+    for(int offset=16;offset;offset>>=1) e+=__shfl_down_sync(0xffffffffu,e,offset);
+    z+=__shfl_sync(0xffffffffu,e,0);
+  }
+  float total=0;for(int j=0;j<topk;++j) total+=expf(selected[j]-top)/z;
+  for(int j=0;j<topk;++j) {
+    if(lane!=j) continue;
+    float weight=(expf(selected[j]-top)/z)/total;
+    if(round_bf16) weight=__bfloat162float(__float2bfloat16_rn(weight));
+    routing[row*topk+j]=weight*scale;
+  }
+}
+// cuteafd_router_select_softmax's results (bit-identical for non-NaN logits) from
+// one warp per row, for decode-sized row counts.
+extern "C" int32_t cuteafd_router_select_softmax_warp(const float* logits,uint32_t* ids,float* routing,
+    int32_t rows,int32_t experts,int32_t topk,float route_scale,int32_t round_bf16,void* stream) {
+  if(rows<1 || rows>65536 || experts<1 || experts>512 || topk<1 || topk>kSoftmaxTopkMax || topk>experts)
+    return cudaErrorInvalidValue;
+  const void* p[]={logits,ids,routing};
+  const uint64_t n[]={uint64_t(rows)*experts*4,uint64_t(rows)*topk*4,uint64_t(rows)*topk*4};
+  for(int i=0;i<3;++i) if(!span(p[i],n[i],4)) return cudaErrorInvalidValue;
+  for(int i=1;i<3;++i) for(int j=0;j<i;++j) if(!disjoint(p[i],n[i],p[j],n[j])) return cudaErrorInvalidValue;
+  const int blocks=(rows+kWarpSelectRowsPerBlock-1)/kWarpSelectRowsPerBlock;
+  softmax_select_warp_kernel<<<blocks,32*kWarpSelectRowsPerBlock,0,reinterpret_cast<cudaStream_t>(stream)>>>(
+      logits,ids,routing,rows,experts,topk,route_scale,round_bf16);
+  return cudaGetLastError();
+}
 namespace {
 // Dedicated *_live router kernels keep all existing non-live specializations
 // and their PTX/SASS byte-identical while masking padded bucket rows on device.

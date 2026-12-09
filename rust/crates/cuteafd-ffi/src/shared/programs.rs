@@ -3469,6 +3469,27 @@ impl NativeLibrary {
         Ok(())
     }
 
+    /// [`Self::router_select_softmax`]'s results (bit-identical for non-NaN logits)
+    /// from one warp per row (`cuteafd_router_select_softmax_warp`): the
+    /// decode-latency variant.
+    ///
+    /// # Safety
+    /// As [`Self::router_select_softmax`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn router_select_softmax_warp(&self, logits: *const c_void, ids: *mut c_void, routing: *mut c_void,
+        rows: usize, experts: usize, topk: usize, route_scale: f32, round_bf16: bool, stream: *mut c_void)
+        -> Result<()> {
+        type Select = unsafe extern "C" fn(*const c_void, *mut c_void, *mut c_void, i32, i32, i32, f32, i32,
+            *mut c_void) -> i32;
+        let select = *unsafe { self.lib.get::<Select>(b"cuteafd_router_select_softmax_warp") }?;
+        let status = unsafe {
+            select(logits, ids, routing, i32::try_from(rows)?, i32::try_from(experts)?, i32::try_from(topk)?,
+                route_scale, i32::from(round_bf16), stream)
+        };
+        if status != 0 { return Err(crate::memory_ledger::capture_failure(anyhow::anyhow!("warp softmax router select failed with {status}"))); }
+        Ok(())
+    }
+
     /// Zero-waste `*live_rows_ptr` variant of [`Self::router_select_softmax`].
     ///
     /// # Safety
