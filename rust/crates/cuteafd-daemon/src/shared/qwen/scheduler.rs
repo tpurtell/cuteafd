@@ -189,6 +189,10 @@ pub(crate) trait Backend<'a> {
     fn verify_bucket_rows(&self, rows: usize, speculative: bool) -> usize;
     /// `None` declares an exact-row path; `Some(rows)` on a padded path may have no slack.
     fn verify_explore_bucket(&self, _rows: usize) -> Option<usize> { None }
+    /// The widest speculative step of at most `rows` rows this backend serves, never below its
+    /// `anchors` (one per sequence). An exact-row path that captures one graph set per row
+    /// count returns a bounded set of shapes; the scheduler drops the deepest draft rows to fit.
+    fn verify_row_shape(&self, rows: usize, _anchors: usize) -> usize { rows }
     fn verify_attention_trace(&self, contexts: &[Vec<usize>], rows: usize) -> crate::shared::speculation_trace::Deferred;
     fn prefill_draft(&self, placement: &Self::Placement, start: usize, chunk: &[u32], next: Option<u32>,
         draft: &mut Self::Draft) -> Result<()>;
@@ -387,7 +391,14 @@ impl<P: Placement, D> Active<'_, P, D> {
     }
 }
 
-/// Diagnostic row trimming preserves every anchor and each proposal's prefix.
+/// The bounded verify shapes of an exact-row graph path, for a step of `rows` rows over
+/// `anchors` sequences: every count up to eight rows (one sequence's whole block), and above
+/// that only multiples of four, never fewer than the anchors.
+pub(crate) fn exact_row_shape(rows: usize, anchors: usize) -> usize {
+    if rows <= 8 { rows } else { (rows / 4 * 4).max(anchors).max(8) }
+}
+
+/// Row trimming preserves every anchor and each proposal's prefix.
 pub(crate) fn trim_copy_rows(sequences: &mut [Vec<u32>], limit: usize) {
     let mut rows: usize = sequences.iter().map(Vec::len).sum();
     while rows > limit {
@@ -585,6 +596,23 @@ impl VerifyStats {
 
 #[cfg(test)]
 mod verify_tests {
+    #[test]
+    fn exact_row_shapes_are_bounded_and_keep_every_anchor() {
+        use super::exact_row_shape;
+        for rows in 1..=8 { assert_eq!(exact_row_shape(rows, 1), rows); }
+        for (rows, anchors, shape) in [(9, 1, 8), (11, 8, 8), (12, 8, 12), (37, 8, 36), (64, 8, 64), (63, 8, 60),
+            (13, 13, 13), (14, 13, 13), (17, 13, 16)] {
+            assert_eq!(exact_row_shape(rows, anchors), shape, "{rows} rows, {anchors} anchors");
+        }
+        // Eight sequences over a 64-row step reach at most fifteen shapes.
+        let shapes: std::collections::BTreeSet<_> = (8..=64).map(|rows| exact_row_shape(rows, 8)).collect();
+        assert_eq!(shapes.len(), 15);
+        for rows in 1..=128 { for anchors in 1..=rows {
+            let shape = exact_row_shape(rows, anchors);
+            assert!(shape <= rows && shape >= anchors.min(rows));
+        } }
+    }
+
     #[test]
     fn copy_trim_retains_mandatory_tokens_and_proposal_prefixes() {
         for sequences in 1..=16 {
@@ -1789,6 +1817,14 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
         }
         Ok(rows)
     }).collect::<Result<_>>()?;
+    let mut sequences: Vec<Vec<u32>> = sequences;
+    let step_rows: usize = sequences.iter().map(Vec::len).sum();
+    let shape_rows = engine.verify_row_shape(step_rows, sequences.len());
+    if shape_rows < step_rows {
+        anyhow::ensure!(shape_rows >= sequences.len(), "verify row shape {shape_rows} below {} anchors", sequences.len());
+        trim_copy_rows(&mut sequences, shape_rows);
+        for (rows, neural) in sequences.iter().zip(neural_lengths.iter_mut()) { *neural = (*neural).min(rows.len() - 1); }
+    }
     // Boundary 2: replace pending hints only with a complete verify batch.
     // The full draft batch includes the anchors; the prior hint may not have started.
     let spec = sequences.iter().any(|rows| rows.len() > 1);

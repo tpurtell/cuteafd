@@ -1861,6 +1861,9 @@ impl<'a> Qwen4Engine<'a> {
         Ok(())
     }
 
+    /// Decode graphs keyed by each step's own row count (no live-row buckets).
+    pub(super) fn exact_row_graphs(&self) -> bool { self.use_graphs && !self.bucketed }
+
     pub(super) fn last_verify_rows(&self, rows: usize, speculative: bool) -> usize {
         self.last_verify.rows_for(rows, speculative)
     }
@@ -4296,6 +4299,9 @@ impl<'a> Qwen4Engine<'a> {
                             self.finish_ple(w)?;
                         }
                         self.enter(w, &mut cur, None, next, index + 1, rows, spec)?;
+                        if let Some(on_layer) = on_layer.as_mut() {
+                            on_layer(super::dflash_probe::PREMIX_PROBE + index, &self.download(&w.x, t * row)?)?;
+                        }
                     } else {
                         self.enter(w, &mut cur, Some(()), next, index + 1, rows, spec)?;
                     }
