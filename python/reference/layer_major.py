@@ -246,6 +246,29 @@ def official_state_equality(path, state, manifest, snapshot):
     return proof
 
 
+def write_exit(root, window, layer, hidden):
+    """Residual exit of `layer` for `window` as `root/<id>/layerNN.bin` [T, hidden] BF16
+    (round to nearest even) beside its `tokens.bin` (int32): the engine's tap layout.
+    Written atomically, so a resumed run never leaves a torn exit."""
+    import torch
+
+    folder = Path(root) / window["id"]
+    folder.mkdir(parents=True, exist_ok=True)
+    tokens = folder / "tokens.bin"
+    if not tokens.exists():
+        partial = tokens.with_suffix(".partial")
+        torch.tensor(window["tokens"], dtype=torch.int32).numpy().tofile(partial)
+        os.replace(partial, tokens)
+    rows = hidden.reshape(-1, hidden.shape[-1])
+    if rows.shape[0] != len(window["tokens"]):
+        raise ValueError(f"exit of layer {layer} has {rows.shape[0]} rows for {len(window['tokens'])} tokens")
+    path = folder / f"layer{layer:02d}.bin"
+    partial = path.with_suffix(".partial")
+    rows.float().to(torch.bfloat16).view(torch.int16).cpu().numpy().tofile(partial)
+    os.replace(partial, path)
+    return path
+
+
 def embed_window(family, window, features=None):
     """Replace only native image span rows before any decoder layer runs."""
     if hasattr(family, "embed_media"):
@@ -286,6 +309,9 @@ def run(a, family, *, extras_root=None, media_adapter=None):
 
     checking = getattr(a, "_prefix_probe", False)
     pilot_layers = getattr(a, "pilot_layers", None)
+    exits = set(getattr(a, "exits", None) or ())
+    if exits and (checking or not all(0 <= layer < family.layers for layer in exits)):
+        raise ValueError(f"exit layers {sorted(exits)} must lie inside 0..{family.layers - 1}")
     started = time.monotonic()
     a.out.mkdir(parents=True, exist_ok=True)
     arithmetic = family.configure()
@@ -412,6 +438,8 @@ def run(a, family, *, extras_root=None, media_adapter=None):
                 with context, family.observe(module, index) as observed:
                     hidden, carry, reuse = family.forward(module, index, hidden, values)
                 state.save(pending, wid, {"hidden": hidden, **carry}, reuse=reuse)
+                if index in exits:
+                    write_exit(a.out / "exits", window, index, hidden)
                 if observed is not None and extras_root is not None and not checking:
                     extras[wid] = observed
                 if checking and wid in ("official_short", "adapted_short"):

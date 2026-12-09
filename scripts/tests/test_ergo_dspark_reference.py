@@ -148,3 +148,41 @@ def test_tap_rows_round_to_nearest_even_in_projector_order(ergo):
         ergo.tap_rows(residuals[:4])
     with pytest.raises(ValueError):
         ergo.tap_rows([r.bfloat16() for r in residuals])
+
+
+def test_oracle_argv_pins_dense_noncausal_window():
+    """#530 drafter oracle: the shared replay runs with every Ergo parameter explicit."""
+    argv = dspark.oracle_argv("/d", "/t", "/target", "64:512:16", "/o")
+    named = dict(zip(argv[::2], argv[1::2]))
+    assert named == {"--draft": "/d", "--golden": "/t", "--target": "/target", "--streams": "1", "--causal": "0",
+                     "--context-window": "32768", "--positions": "64:512:16", "--out": "/o",
+                     "--kv-cache": "bf16", "--device": "cuda"}
+    assert dspark.oracle_argv("/d", "/t", "/target", "1", "/o", "fp8", "cpu")[-4:] == ["--kv-cache", "fp8",
+                                                                                          "--device", "cpu"]
+
+
+def test_oracle_cli_refuses_an_unpinned_drafter(tmp_path):
+    with pytest.raises(ValueError, match="is not Amazon-FMR/Ergo-dspark"):
+        dspark.main(["--draft", str(tmp_path), "--taps", str(tmp_path), "--target", str(tmp_path),
+                     "--positions", "1", "--out", str(tmp_path / "o")])
+
+
+@pytest.mark.container_torch
+def test_layer_major_writes_exits_in_the_engine_tap_layout(tmp_path):
+    """#530 tap check: reference exits are [T, hidden] BF16 (round to nearest even) beside int32 tokens."""
+    torch = pytest.importorskip("torch")
+    import layer_major
+
+    window = {"id": "w0", "tokens": [5, 6, 7]}
+    hidden = torch.tensor([[[1.0, 1.00390625, -2.5], [1.01171875, 0.0, 3.0], [7.0, -1.0, 0.5]]])
+    path = layer_major.write_exit(tmp_path, window, 16, hidden)
+    assert path == tmp_path / "w0" / "layer16.bin"
+    rows = torch.frombuffer(bytearray(path.read_bytes()), dtype=torch.bfloat16).view(3, 3)
+    assert torch.equal(rows, hidden[0].to(torch.bfloat16))
+    # 1.00390625 is halfway between BF16 1.0 and 1.0078125: round to even keeps 1.0.
+    assert rows[0, 1].item() == 1.0 and rows[1, 0].item() == 1.015625
+    tokens = torch.frombuffer(bytearray((tmp_path / "w0" / "tokens.bin").read_bytes()), dtype=torch.int32)
+    assert tokens.tolist() == [5, 6, 7]
+    assert not list(tmp_path.glob("w0/*.partial"))
+    with pytest.raises(ValueError, match="has 2 rows for 3 tokens"):
+        layer_major.write_exit(tmp_path, window, 17, hidden[:, :2])
