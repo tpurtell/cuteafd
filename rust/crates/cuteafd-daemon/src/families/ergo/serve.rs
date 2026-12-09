@@ -1037,6 +1037,9 @@ pub(super) fn with_runtime<T>(
             let drafter = super::draft::load(&library, &programs[gpus - 1], home, stream, args, owners,
                 req.max_sequences, context, usize::try_from(admitted.placement.pool_tokens)?,
                 super::draft::mask_row(&row)?)?;
+            // `ergo.draft.load.upload` lives only in DraftLoad: free the shared synchronous
+            // upload window the drafter grew instead of holding it until the startup seal.
+            crate::shared::memory_report::release_load_staging(&library)?;
             let draft_rows = super::draft::draft_batch(req.max_sequences) * config.block;
             let mounted = super::draft::MountedDraft {
                 taps: super::draft::TapOwners::allocate(home, stream, cfg.hidden, unit, waves, decode as usize)?,
@@ -1289,6 +1292,22 @@ mod tests {
         for later in ["DraftOwners::from_snapshot(", ".prepare()?", "prepared.admit(", "RankCache::allocate(",
             "DeviceWeightArena::new(", "RankWeights::load(", "LocalRank::mount", "open_spark(", "super::draft::load("] {
             assert!(preload < at(later), "the drafter links before {later}");
+        }
+    }
+    /// Review #1489 (1): `ergo.draft.load.upload` is charged in DraftLoad only, so the
+    /// shared synchronous upload window the drafter grows is freed right after the
+    /// drafter loads, before any later owner or the target mount, and not held to Ready.
+    /// The loader pins the charge (`draft_upload_window_is_charged_in_draft_load_only`).
+    #[test]
+    fn drafter_upload_window_is_freed_when_its_draft_load_charge_ends() {
+        let source = include_str!("serve.rs");
+        let body = source.split("pub(super) fn with_runtime<T>(").nth(1).unwrap()
+            .split("\nfn refuse_target_head").next().unwrap();
+        let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("with_runtime lacks {needle}"));
+        let release = at("memory_report::release_load_staging(&library)?;");
+        assert!(at("super::draft::load(") < release);
+        for later in ["TapOwners::allocate(", "InputOwners::allocate(", "Mounted::mount(", "seal_sync_h2d_staging()"] {
+            assert!(release < at(later), "the window is freed before {later}");
         }
     }
     #[test]

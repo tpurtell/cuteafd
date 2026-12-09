@@ -2542,6 +2542,23 @@ mod tests {
     /// on the head rank as their largest (sequential, never summed), the prefetched
     /// tensors and the upload window on the host. Every owner is named once, and fixed
     /// budgets one byte under each draft-loading peak refuse while the peak admits.
+    /// Review #1489 (1): the drafter's share of the synchronous upload window lives
+    /// in DraftLoad only; the daemon frees it right after the drafter loads
+    /// (`drafter_upload_window_is_freed_when_its_draft_load_charge_ends`).
+    #[test]
+    fn draft_upload_window_is_charged_in_draft_load_only() {
+        use super::super::draft::{DraftLoad, DraftOwners};
+        let draft = DraftOwners { home: 0, weights: 0, kv_planes: Vec::new(), page_tables: 0, workspace: Vec::new(),
+            landing: 0, staging: Vec::new(), taps_prefill: Vec::new(), taps_decode: 0, input: Vec::new(),
+            input_upload: 0, load: DraftLoad::Mount { prefetch: 1, sources: Vec::new(), upload: 32 << 20 } };
+        let upload = draft_components(&draft, 1).unwrap().into_iter().find_map(|component| match component.kind {
+            ComponentKind::Allocation { template, .. } if template.id == "ergo.draft.load.upload" => Some(template),
+            _ => None,
+        }).expect("the upload window is charged");
+        assert_eq!((upload.location, upload.bytes), (Location::PINNED, 32 << 20));
+        assert_eq!(upload.lifetime, Lifetime { first: Phase::DraftLoad, last: Phase::DraftLoad });
+    }
+
     #[test]
     fn drafter_load_peak_admits_at_the_peak_and_refuses_one_byte_under() {
         use super::super::draft::{DraftLoad, DraftOwners};
