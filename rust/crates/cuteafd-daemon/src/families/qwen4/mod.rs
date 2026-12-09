@@ -411,7 +411,7 @@ pub(super) fn validate_moe_startup_args(
 #[derive(Clone, Copy)]
 enum MoeStartupMode {
     Public,
-    GraphlessWideEagerQualification,
+    GraphlessEagerQualification,
     #[cfg(test)]
     GraphlessEmbeddingQualification,
 }
@@ -445,7 +445,7 @@ fn validate_moe_startup_args_for(
     let embedding_home = moe_plan::embedding_home(
         args.token_io.embed_placement == crate::shared::token_io::EmbedPlacement::Host);
     match mode {
-        MoeStartupMode::Public | MoeStartupMode::GraphlessWideEagerQualification =>
+        MoeStartupMode::Public | MoeStartupMode::GraphlessEagerQualification =>
             moe_plan::require_qualified_embedding(embedding_home)?,
         #[cfg(test)]
         MoeStartupMode::GraphlessEmbeddingQualification => {
@@ -514,14 +514,14 @@ fn validate_moe_startup_args_for(
         prefill.waves,
         prefill.unit_rows
     );
-    let decode_rows = if matches!(mode, MoeStartupMode::GraphlessWideEagerQualification) {
-        ensure!(args.decode_rows.as_option() == Some(128)
+    let decode_rows = if matches!(mode, MoeStartupMode::GraphlessEagerQualification) {
+        ensure!(args.decode_rows.as_option().is_some_and(|v| v == 64 || v == 128)
             && !args.decode_graphs
             && args.decode_graph_buckets == crate::shared::decode_graph::DecodeGraphBuckets::Off
             && args.prefill_packing == crate::shared::prefill_packing::PackingMode::Exact
             && encoder.is_none() && args.kv_format.bms_layout().is_none(),
-            "Qwen4 MoE wide golden requires explicit m128, exact packing, graphs and buckets off, legacy KV and no vision");
-        128
+            "Qwen4 MoE eager golden requires explicit m64/m128, exact packing, graphs and buckets off, legacy KV and no vision");
+        usize::try_from(args.decode_rows.as_option().context("explicit MoE golden decode capacity")?)?
     } else {
         let rows = args.resolved_decode_rows_for(cfg.family_id(), args.slots.max(1) as u64)?;
         ensure!(rows == engine::DECODE_ROWS, "Qwen4 MoE decode/verify capacity is {} rows (resolved {rows})", engine::DECODE_ROWS);
@@ -985,6 +985,28 @@ mod weight_representation_tests {
     }
 
     #[test]
+    fn moe_private_wide_eager_flags_are_golden_only() -> Result<()> {
+        #[derive(Parser)]
+        struct GoldenCommand {
+            #[command(flatten)]
+            golden: GoldenArgs,
+        }
+        let base = ["qwen", "--snapshot", "/missing/checkpoint", "--native-lib", "/missing/native.so",
+            "--golden", "/missing/golden", "--save-logits", "/missing/output", "--local-experts"];
+        for cap in ["64", "128"] {
+            let parsed = GoldenCommand::try_parse_from(base.into_iter().chain([
+                "--decode-rows", cap, "--moe-wide-eager-rows", "1,64", "--moe-wide-eager-independent",
+            ]))?.golden;
+            assert!(parsed.moe_wide_eager_independent);
+            assert_eq!(parsed.moe_wide_eager_rows, [1, 64]);
+        }
+        assert!(GoldenCommand::try_parse_from(base.into_iter().chain(["--moe-wide-eager-independent"])).is_err());
+        assert!(args(&["--moe-wide-eager-independent"]).is_err());
+        assert!(args(&["--moe-wide-eager-rows", "1"]).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn moe_private_wide_eager_startup_preserves_public_cap() -> Result<()> {
         use cuteafd_loader::placement::families::qwen4::moe_plan::MountMode;
         use cuteafd_loader::plan::decode_rows::DecodeRowsSetting;
@@ -997,17 +1019,25 @@ mod weight_representation_tests {
         a.decode_graph_buckets = crate::shared::decode_graph::DecodeGraphBuckets::Off;
         a.prefill_packing = crate::shared::prefill_packing::PackingMode::Exact;
         assert!(validate_moe_startup_args(&a, &cfg, MountMode::DirectMount).is_err());
-        let p = validate_moe_startup_args_for(&a, &cfg, MountMode::DirectMount, MoeStartupMode::GraphlessWideEagerQualification)?;
+        let p = validate_moe_startup_args_for(&a, &cfg, MountMode::DirectMount, MoeStartupMode::GraphlessEagerQualification)?;
         assert_eq!((p.decode_rows, p.shape.decode_rows, p.shape.prefill_rows), (128, 128, 64));
         assert!(!p.shape.live_core && !p.shape.graphs);
-        let mut graphs = a.clone();
-        graphs.decode_graphs = true;
-        assert!(validate_moe_startup_args_for(&graphs, &cfg, MountMode::DirectMount, MoeStartupMode::GraphlessWideEagerQualification).is_err());
-        let mut buckets = a.clone();
-        buckets.decode_graph_buckets = crate::shared::decode_graph::DecodeGraphBuckets::Auto;
-        assert!(validate_moe_startup_args_for(&buckets, &cfg, MountMode::DirectMount, MoeStartupMode::GraphlessWideEagerQualification).is_err());
+        for cap in [64, 128] {
+            a.slots = 128;
+            a.decode_rows = DecodeRowsSetting::explicit(cap);
+            let p = validate_moe_startup_args_for(&a, &cfg, MountMode::DirectMount, MoeStartupMode::GraphlessEagerQualification)?;
+            assert_eq!((p.decode_rows, p.shape.decode_rows, p.shape.sequences), (cap as usize, cap as usize, 128));
+            assert!(!p.shape.live_core && !p.shape.graphs);
+            assert_eq!(validate_moe_startup_args(&a, &cfg, MountMode::DirectMount).is_ok(), cap == 64);
+            let mut graphs = a.clone();
+            graphs.decode_graphs = true;
+            assert!(validate_moe_startup_args_for(&graphs, &cfg, MountMode::DirectMount, MoeStartupMode::GraphlessEagerQualification).is_err());
+            let mut buckets = a.clone();
+            buckets.decode_graph_buckets = crate::shared::decode_graph::DecodeGraphBuckets::Auto;
+            assert!(validate_moe_startup_args_for(&buckets, &cfg, MountMode::DirectMount, MoeStartupMode::GraphlessEagerQualification).is_err());
+        }
         a.decode_rows = DecodeRowsSetting::AUTO;
-        assert!(validate_moe_startup_args_for(&a, &cfg, MountMode::DirectMount, MoeStartupMode::GraphlessWideEagerQualification).is_err());
+        assert!(validate_moe_startup_args_for(&a, &cfg, MountMode::DirectMount, MoeStartupMode::GraphlessEagerQualification).is_err());
         assert_eq!(validate_moe_startup_args(&a, &cfg, MountMode::DirectMount)?.decode_rows, 64);
         for width in 1..=128 {
             let groups = moe_wide_member_rows(width, false);
@@ -1030,7 +1060,14 @@ mod weight_representation_tests {
         let starts = moe_wide_starts(window, 128)?;
         let mut allocator = engine::Allocator::new(65_536 / engine::PAGE_ROWS, 128, &cfg);
         let placements = starts.iter().map(|&start| allocator.admit(start + 5)).collect::<Result<Vec<_>>>()?;
-        assert_eq!(placements.iter().map(|p| p.slot).collect::<std::collections::BTreeSet<_>>().len(), 128);
+        assert_eq!(moe_wide_placement_witness(&placements, 128, 65_536 / engine::PAGE_ROWS)?.len(), 128);
+        // This metadata-only witness must reject aliasing even when token spans repeat.
+        let mut alias = placements[0].clone();
+        alias.slot = placements[1].slot;
+        assert!(moe_wide_placement_witness(&[placements[0].clone(), alias], 128, 65_536 / engine::PAGE_ROWS).is_err());
+        let mut slot_alias = placements[1].clone();
+        slot_alias.slot = placements[0].slot;
+        assert!(moe_wide_placement_witness(&[placements[0].clone(), slot_alias], 128, 65_536 / engine::PAGE_ROWS).is_err());
         let unit_count: usize = placements.iter().map(|p| p.pages.len()).sum();
         assert_eq!(unit_count, 128 * engine::UNIT_PAGES);
         assert!(allocator.admit(starts[0] + 5).is_err(), "129th independent slot must refuse");
@@ -1802,7 +1839,7 @@ impl Opened {
         } else {
             Default::default()
         };
-        let recipe = if matches!(mode, MoeStartupMode::GraphlessWideEagerQualification) {
+        let recipe = if matches!(mode, MoeStartupMode::GraphlessEagerQualification) && plan.decode_rows == 128 {
             QwenMoe::new_golden_wide_eager(&model, &plan.shape, budgets, &expert_programs, &core_programs, pending_code, head)?
         } else {
             QwenMoe::new(&model, &plan.shape, budgets, &expert_programs, &core_programs, pending_code, head)?
@@ -2212,7 +2249,9 @@ fn golden(mut args: GoldenArgs) -> Result<()> {
         ensure!(!output.try_exists()? && output.parent().is_some_and(std::path::Path::is_dir),
             "MoE eager capacity check needs an existing output parent and new directory");
         let opened = open(&args.engine)?;
-        let mode = if decode_cap == 128 { MoeStartupMode::GraphlessWideEagerQualification } else { MoeStartupMode::Public };
+        // Both matched arms are private golden diagnostics, even though m64
+        // retains the ordinary 64-row recipe and the public capacity is unchanged.
+        let mode = MoeStartupMode::GraphlessEagerQualification;
         return opened.with_moe_engine_media_for(&args.engine, || Ok(Default::default()), None, mode, |engine| {
                 crate::shared::golden_kv::emit(&engine.golden_kv_records(), opened.cfg.vocab_size)?;
                 score_moe_wide_eager(engine, window, &args.moe_wide_eager_rows, args.moe_wide_eager_independent, output)
@@ -2615,8 +2654,7 @@ fn score_moe_wide_eager(
             placements.push(p);
         }
         let slots: Vec<_> = placements.iter().map(|p| p.slot).collect();
-        ensure!(slots.iter().collect::<std::collections::BTreeSet<_>>().len() == counts.len(),
-            "MoE capacity check reused a live state slot");
+        let state_records = moe_wide_placement_witness(&placements, engine.slots, engine.pages)?;
         let histories: Vec<_> = placements.iter().map(|p| p.history.clone()).collect();
         let values = {
             let mut batch: Vec<_> = placements.iter_mut().zip(&starts).zip(&counts)
@@ -2651,7 +2689,7 @@ fn score_moe_wide_eager(
         let follow_matches = follow.iter().zip(&follow_control).filter(|(a,b)| a == b).count();
         passed &= verify_matches == width && follow_matches == counts.len();
         receipts.push(serde_json::json!({
-            "width": width, "member_rows": counts, "state_slots": slots, "verify_hashes": verify_hashes, "verify_matches": verify_matches,
+            "width": width, "member_rows": counts, "state_slots": slots, "state_records": state_records, "verify_hashes": verify_hashes, "verify_matches": verify_matches,
             "follow_hashes": follow, "follow_matches": follow_matches
         }));
         if !passed { break; } // Preserve the first failure; no more hardware work.
@@ -2666,6 +2704,40 @@ fn score_moe_wide_eager(
     std::fs::write(output.join("widths.json"), serde_json::to_vec_pretty(&receipt)?)?;
     ensure!(passed, "MoE eager decode/verify bitwise parity failed; inspect widths.json");
     Ok(())
+}
+
+/// Logical allocator/row-table identities of independently admitted members.
+/// Distinct state slots and units, with their exact record and index-page
+/// expansion, rule out shared allocation identities even when inputs repeat.
+/// This does not claim every possible device-side addressing bug is observable.
+fn moe_wide_placement_witness(
+    placements: &[engine::Qwen4Placement], slot_count: usize, page_count: usize,
+) -> Result<Vec<serde_json::Value>> {
+    use std::collections::BTreeSet;
+    let (mut slots, mut units, mut pages, mut pool_pages) =
+        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let mut records = Vec::with_capacity(placements.len());
+    for p in placements {
+        ensure!(usize::try_from(p.slot).is_ok_and(|v| v < slot_count) && slots.insert(p.slot),
+            "MoE capacity check reused or exceeded a live state slot");
+        ensure!(!p.units.is_empty(), "MoE capacity check has no allocated units");
+        let mut expected_pages = Vec::new();
+        let mut expected_pool = Vec::new();
+        for &unit in &p.units {
+            ensure!((unit as usize) < page_count / engine::UNIT_PAGES && units.insert(unit),
+                "MoE capacity check reused or exceeded a live allocation unit");
+            expected_pool.push(i32::try_from(unit)?);
+            for offset in 0..engine::UNIT_PAGES {
+                expected_pages.push(i32::try_from(unit as usize * engine::UNIT_PAGES + offset)?);
+            }
+        }
+        ensure!(p.pages == expected_pages && p.pool_pages == expected_pool,
+            "MoE capacity check has mismatched record/index page identities");
+        ensure!(p.pages.iter().all(|v| pages.insert(*v)) && p.pool_pages.iter().all(|v| pool_pages.insert(*v)),
+            "MoE capacity check reused live record/index pages");
+        records.push(serde_json::json!({"slot": p.slot, "units": p.units, "pages": p.pages, "pool_pages": p.pool_pages}));
+    }
+    Ok(records)
 }
 
 fn moe_wide_starts(window: &cuteafd_bench::reference::Window, members: usize) -> Result<Vec<usize>> {

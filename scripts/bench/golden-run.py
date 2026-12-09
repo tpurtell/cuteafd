@@ -159,8 +159,8 @@ GPU_CHECK_EXIT = 86
 # Golden flags that write files: only the arm's {out} directory is writable.
 # Diagnostic options the daemons declare with `#[arg(long, hide = true)]`: Clap's
 # --help omits them, so the help-derived schema adds them here. Booleans take no
-# operand; the rest take one. scripts/tests/test_golden_run.py checks this list
-# against every `hide = true` field in rust/crates/cuteafd-daemon/src.
+# operand; the rest take one. scripts/tests/test_qwen4_moe_wide_golden.py
+# checks the Qwen MoE private width fields and their hidden-option parser roles.
 HIDDEN_FLAGS = ('--skip-routed-experts', '--skip-experts', '--resume-cold',
                 '--resume-poison-unit0', '--independent-decode-lanes', '--moe-wide-eager-independent')
 HIDDEN_OPTIONS = ('--save-logits', '--kda-nvfp4-gate', '--draft-window-marks', '--moe-wide-eager-rows')
