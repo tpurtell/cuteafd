@@ -2720,6 +2720,49 @@ def calibrate_boundary_prompt(
     return last_bp, False, last_pt, attempts
 
 
+# Slack above the measured template floor: boundary prompts differ from the floor probe only in
+# their header's length digits, a few tokens at most.
+GOLDEN_FLOOR_SLACK_TOKENS = 8
+
+
+def measure_boundary_prompt_floor(client: ServeHttpClient, served_model: str, seed: str, prompt_len: int) -> int:
+    """The fewest prompt tokens a boundary prompt renders to on the served chat template: the
+    prompt with no filler, as `usage.prompt_tokens` reports it."""
+    bp = build_boundary_prompt(seed, prompt_len, filler_tokens=0)
+    reply = client.chat_completion_greedy(
+        model=served_model, messages=[{"role": "user", "content": bp["prompt"]}], max_tokens=1
+    )
+    return int(reply["prompt_tokens"])
+
+
+def template_aware_boundaries(
+    requested: Sequence[int],
+    floor_tokens: int,
+    *,
+    page_rows: int = KV_BMS_SEAL_ROWS,
+    slack: int = GOLDEN_FLOOR_SLACK_TOKENS,
+) -> dict[int, int]:
+    """Maps each requested golden prompt length to one the served chat template can reach.
+
+    A template's fixed prefix can put even the shortest prompt past the requested short lengths
+    (MiniMax renders 206+ tokens, #416). The short boundary classes, the smallest requested length
+    and every length within one page above it (page end, page end + 1, the next page end), then
+    move together by whole pages to the first page boundary at or above `floor_tokens + slack`;
+    longer lengths stay unless they are unreachable too. A family whose minimum allows the
+    requested lengths keeps them all."""
+    if not requested:
+        return {}
+    need = floor_tokens + slack
+    low = min(requested)
+    if low >= need:
+        return {n: n for n in requested}
+    shift = -(-(need - low) // page_rows) * page_rows
+    chosen = {n: (n + shift if n - low <= page_rows or n < need else n) for n in requested}
+    if len(set(chosen.values())) != len(chosen):
+        raise ValueError(f"template-aware golden lengths collide: {chosen} (floor {floor_tokens})")
+    return chosen
+
+
 def evaluate_golden_boundary_check(
     *,
     target_prompt_len: int,
@@ -5589,8 +5632,18 @@ def run_g10_fidelity_memory_stage(
                             for chk in plan.g10_golden_checks
                             if chk.bms_format == arm.kv_format and chk.mode == "http-n1-vs-batch"
                         ]
+                        floor_tokens = (
+                            measure_boundary_prompt_floor(
+                                client, served_model, g10_seed, max(chk.prompt_len for chk in n1_checks)
+                            )
+                            if n1_checks
+                            else 0
+                        )
+                        chosen = template_aware_boundaries([chk.prompt_len for chk in n1_checks], floor_tokens)
                         calibrated = {
-                            chk.prompt_len: calibrate_boundary_prompt(client, served_model, g10_seed, chk.prompt_len)
+                            chk.prompt_len: calibrate_boundary_prompt(
+                                client, served_model, g10_seed, chosen[chk.prompt_len]
+                            )
                             for chk in n1_checks
                         }
                         if plan.golden_reference == "matched":
@@ -5626,6 +5679,8 @@ def run_g10_fidelity_memory_stage(
                                 "prompt": bp,
                                 "record": rec_n1,
                                 "mode_meta": n1_mode_meta,
+                                "effective_prompt_len": chosen[chk.prompt_len],
+                                "template_floor_tokens": floor_tokens,
                                 "calibration_matched": cal_matched,
                                 "calibration_prompt_tokens": cal_pt,
                                 "calibration_attempts": cal_attempts,
@@ -5643,7 +5698,9 @@ def run_g10_fidelity_memory_stage(
                             "ready_s": ready_s,
                             "n1_boundaries": {
                                 str(k): {
-                                    "prompt_len": k,
+                                    "prompt_len": v["effective_prompt_len"],
+                                    "requested_prompt_len": k,
+                                    "template_floor_tokens": v["template_floor_tokens"],
                                     "observed_prompt_tokens": v["record"]["prompt_tokens"],
                                     "calibration_matched": v["calibration_matched"],
                                     "calibration_attempts": v["calibration_attempts"],
@@ -5716,7 +5773,7 @@ def run_g10_fidelity_memory_stage(
                                     "prefill_packing": "default",
                                 }
                                 eval_res = evaluate_golden_boundary_check(
-                                    target_prompt_len=chk.prompt_len,
+                                    target_prompt_len=n1_entry["effective_prompt_len"],
                                     n1_record=n1_entry["record"],
                                     batch_record=batch_rec,
                                     n1_mode=n1_entry["mode_meta"],
@@ -5726,7 +5783,9 @@ def run_g10_fidelity_memory_stage(
                                 golden_results.append(
                                     {
                                         "bms_format": chk.bms_format,
-                                        "prompt_len": chk.prompt_len,
+                                        "prompt_len": n1_entry["effective_prompt_len"],
+                                        "requested_prompt_len": chk.prompt_len,
+                                        "template_floor_tokens": n1_entry["template_floor_tokens"],
                                         "mode": "http-n1-vs-batch",
                                         "control": chk.control,
                                         "calibration_matched": n1_entry["calibration_matched"],
@@ -6316,14 +6375,19 @@ def render_report_md(manifest: Mapping[str, Any], results: Mapping[str, Any]) ->
                         "`matched`: launched as the batch arm, only the request count differs). "
                         "Control rows are reported, never gated; a control's cleanup gates like every arm's.",
                         "",
-                        "| BMS Format | Target Tokens | N=1 Tokens | Batch (N) Tokens | Mode | Verdict |",
-                        "|---|---:|---:|---:|---|---|",
+                        "Target tokens are template-aware: when the chat template's shortest rendered prompt "
+                        "(the floor) exceeds the requested short lengths, they move by whole pages to the first "
+                        "page boundary above it.",
+                        "",
+                        "| BMS Format | Requested | Template Floor | Target Tokens | N=1 Tokens | Batch (N) Tokens | Mode | Verdict |",
+                        "|---|---:|---:|---:|---:|---:|---|---|",
                     ]
                 )
                 for bchk in boundaries:
                     fmt_cell = f"`{bchk['bms_format']}` (control)" if bchk.get("control") else f"`{bchk['bms_format']}`"
                     lines.append(
-                        f"| {fmt_cell} | {bchk['prompt_len']} | "
+                        f"| {fmt_cell} | {bchk.get('requested_prompt_len', bchk['prompt_len'])} | "
+                        f"{_fmt(bchk.get('template_floor_tokens'))} | {bchk['prompt_len']} | "
                         f"{_fmt(bchk.get('n1_prompt_tokens'))} | "
                         f"{_fmt(bchk.get('batch_prompt_tokens'))} | "
                         f"`{bchk['mode']}` | {'PASS' if bchk['passed'] else 'FAIL'} |"

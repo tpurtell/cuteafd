@@ -950,6 +950,8 @@ class MockServeState:
         self.thermal_paths: list[str] = []
         self.early_host_restore_only = False
         self.force_prompt_tokens: int | None = None
+        # A chat template's fixed prefix: added to every boundary prompt's word count.
+        self.boundary_template_tokens = 0
         # G9 fillers before the device first spills to the host tier.
         self.evict_after_fillers = 0
         self.fillers_seen = 0
@@ -1117,7 +1119,7 @@ def start_mock_server(state: MockServeState) -> tuple[socketserver.ThreadingTCPS
             elif "g9-bms-target" in prompt_blob:
                 ptok = 2048
             elif "[bms-boundary-" in prompt_blob and messages:
-                ptok = len(str(messages[0].get("content") or "").split())
+                ptok = len(str(messages[0].get("content") or "").split()) + state.boundary_template_tokens
             else:
                 ptok = 128
 
@@ -2266,10 +2268,12 @@ def test_i6_g10_golden_requires_distinct_n1_vs_batch_and_exact_prompt_tokens(tmp
         g10 = results["stages"]["g10-fidelity-memory"]
         assert g10["verdict"] == "FAIL"
         assert g10["comparisons"][0]["golden_boundaries_ok"] is False
-        by_len = {b["prompt_len"]: b for b in g10["golden_boundaries"]}
+        by_len = {b["requested_prompt_len"]: b for b in g10["golden_boundaries"]}
         assert by_len[64]["passed"] is False
         assert by_len[65]["passed"] is False
-        assert by_len[128]["passed"] is True
+        # The constant 128 is also the template floor, so 128 moves past it (#416) and misses too.
+        assert {n: b["prompt_len"] for n, b in by_len.items()} == {64: 192, 65: 193, 128: 256}
+        assert all(b["template_floor_tokens"] == 128 and b["passed"] is False for b in by_len.values())
     finally:
         srv.shutdown()
         srv.server_close()
@@ -3483,7 +3487,7 @@ def test_g10_golden_control_format_plans_an_ungated_non_bms_pair(tmp_path: Path)
 
 def _run_g10_matched_with_control(tmp_path: Path, monkeypatch, *, control_launch_fails: bool = False,
                                   control_stop_fails: bool = False, control_port_stays_bound: bool = False,
-                                  stages: str = "g10-fidelity-memory"):
+                                  stages: str = "g10-fidelity-memory", boundary_template_tokens: int = 0):
     """Mocked muse_spark G10 with `--golden-reference matched --golden-control-format fp8`.
     Returns (results, log): log holds ("launch", label), ("chat", max_tokens) and ("fidelity", arm)
     in order, labels being i4m, fp8-control or fp8-baseline, plus ("stop", ok) and ("docker-ps",).
@@ -3500,6 +3504,7 @@ def _run_g10_matched_with_control(tmp_path: Path, monkeypatch, *, control_launch
 
     monkeypatch.setattr(mod.ServeHttpClient, "chat_completion_greedy", logged_chat)
     state = MockServeState(api_key="")
+    state.boundary_template_tokens = boundary_template_tokens
     srv, port = start_mock_server(state)
     active = {"label": "", "alive": False}
     monkeypatch.setattr(mod, "endpoint_listening", lambda base_url, **_: active["alive"])
@@ -3739,3 +3744,46 @@ def test_every_stage_stats_check_reads_settled_stats():
     raw = [line.strip() for line in source.splitlines() if "client.get_stats()" in line]
     assert raw == ['hc_now = client.get_stats().get("host_cache")']
     assert source.count("client.get_settled_stats()") == 6
+
+
+def test_template_aware_boundaries_move_short_classes_above_the_template_floor():
+    """#416: a template whose shortest prompt exceeds the short lengths tests the same boundary
+    classes (page end, page end + 1, next page end) at the first page boundary above its floor;
+    the long length stays, and a family whose floor allows 64/65/128 keeps them."""
+    mod = load_module()
+    lens = [64, 65, 128, 8192]
+    assert mod.template_aware_boundaries(lens, 20) == {n: n for n in lens}
+    assert mod.template_aware_boundaries(lens, 64 - mod.GOLDEN_FLOOR_SLACK_TOKENS) == {n: n for n in lens}
+    # MiniMax: 206 tokens with no filler.
+    assert mod.template_aware_boundaries(lens, 206) == {64: 256, 65: 257, 128: 320, 8192: 8192}
+    assert mod.template_aware_boundaries(lens, 100) == {64: 128, 65: 129, 128: 192, 8192: 8192}
+    # A long length the floor makes unreachable moves too; lengths never collide silently.
+    assert mod.template_aware_boundaries([64, 200], 300) == {64: 320, 200: 456}
+    with pytest.raises(ValueError, match="collide"):
+        mod.template_aware_boundaries([64, 320], 300)
+    assert mod.template_aware_boundaries([], 500) == {}
+
+
+def test_g10_golden_boundaries_follow_the_template_floor_and_report_the_chosen_lengths(
+    tmp_path: Path, monkeypatch
+):
+    """#416: with a 150-token template prefix, 64 and 128 are unreachable; the floor probe (152:
+    prefix + header + suffix) moves them to 192 and 256, both arms check those lengths, and the
+    report records requested, floor and chosen lengths."""
+    results, _ = _run_g10_matched_with_control(tmp_path, monkeypatch, boundary_template_tokens=150)
+    g10 = results["stages"]["g10-fidelity-memory"]
+    rows = sorted((b for b in g10["golden_boundaries"] if not b["control"]), key=lambda b: b["prompt_len"])
+    assert [(b["requested_prompt_len"], b["prompt_len"], b["template_floor_tokens"]) for b in rows] == [
+        (64, 192, 152),
+        (128, 256, 152),
+    ]
+    assert all(b["passed"] and b["n1_prompt_tokens"] == b["batch_prompt_tokens"] == b["prompt_len"] for b in rows)
+    assert g10["comparisons"][0]["golden_boundaries_ok"] is True
+    ref = g10["arms"]["g10-bms-i4m-n1-ref"]["n1_boundaries"]
+    assert {k: (v["prompt_len"], v["observed_prompt_tokens"]) for k, v in ref.items()} == {
+        "64": (192, 192),
+        "128": (256, 256),
+    }
+    report = (tmp_path / "out" / "REPORT.md").read_text(encoding="utf-8")
+    assert "| `i4m` | 64 | 152 | 192 | 192 | 192 |" in report
+    assert "| `i4m` | 128 | 152 | 256 | 256 | 256 |" in report
