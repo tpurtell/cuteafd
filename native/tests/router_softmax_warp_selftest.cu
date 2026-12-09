@@ -100,7 +100,7 @@ int main() {
   for (int experts : {256, 512, 128, 100, 33, 8})
     for (int topk : {8, 1, 4, 16})
       if (topk <= experts)
-        for (int rows : {1, 2, 3, 4, 5, 7, 64, 129})
+        for (int rows : {1, 2, 3, 4, 5, 7, 64, 128, 129})
           for (int round_bf16 : {1, 0})
             for (Fill fill : {Fill::Normal, Fill::Ties, Fill::NegInf, Fill::AllEqual, Fill::Wide})
               compare(rows, experts, topk, round_bf16, fill, gen);
@@ -109,7 +109,7 @@ int main() {
   if (!cuteafd_router_select_softmax_warp(nullptr, nullptr, nullptr, 1, 256, 8, 1.0f, 1, nullptr)) {
     std::fputs("FAIL: null pointers accepted\n", stderr); ++g_failures;
   }
-  for (int rows : {1, 8, 64})
+  for (int rows : {1, 8, 64, 128})
     std::printf("256 experts top-8 rows=%d: block %.2f us, warp %.2f us per launch\n", rows, time_us(false, rows),
                 time_us(true, rows));
   if (g_failures) { std::fprintf(stderr, "router_softmax_warp_selftest: %d failure(s)\n", g_failures); return 1; }
