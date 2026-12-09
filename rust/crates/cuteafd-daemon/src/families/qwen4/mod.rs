@@ -85,6 +85,9 @@ pub(crate) struct EngineArgs {
     /// once by the shared admission solver before local CUDA allocation runs.
     #[arg(skip)]
     pub serving_encoder: Option<cuteafd_loader::plan::encoder::EncoderPlacement>,
+    /// True only for explicit text-only serving intent. Golden defaults to text-only.
+    #[arg(skip = true)]
+    pub requested_vision_off: bool,
     /// Actual local encoder checkpoint weights, keyed by physical CUDA ordinal.
     #[arg(skip)]
     pub planner_media_weights: Option<(i32, cuteafd_loader::placement::ResidentWeights)>,
@@ -1471,7 +1474,7 @@ impl Opened {
         let mut engine = engine::Qwen4Engine::new_with_decode_rows(&self.library, &programs, self.cfg.clone(), model, ple, std::rc::Rc::clone(&stream_owner),
             max_context, args.prefill_rows, prefill_shape, pages, args.slots, decode_rows, args.kv_format, embedding)?;
         engine.use_graphs = args.decode_graphs;
-        engine.configure_buckets(args.decode_graph_buckets, live)?;
+        engine.configure_buckets(args.decode_graph_buckets, live, None)?;
         engine.attention_plan = attention_plan;
         engine.spark_bf16 = self.spark_bf16();
         engine.w8a8_prefill = args.fp8_prefill_w8a8;
@@ -1567,10 +1570,15 @@ impl Opened {
         let (expert_programs, core_programs) =
             kit.open_with_native_lib(plan.shape.sparks > 0, Some(&args.native_lib))?;
         let model = moe_plan::Model::open(&args.snapshot)?;
-        if graph_census_trial_cap.is_none() {
+        let bucket_reason = if graph_census_trial_cap.is_none() {
             model.resolve_live_core(&mut plan.shape, args.decode_graph_buckets.into(),
-                args.prefill_packing == crate::shared::prefill_packing::PackingMode::Exact, plan.encoder.is_none(), &expert_programs, &core_programs)?;
-        }
+                args.prefill_packing == crate::shared::prefill_packing::PackingMode::Exact,
+                args.requested_vision_off && plan.encoder.is_none(), &expert_programs, &core_programs)?
+        } else {
+            // Golden trials are isolated diagnostic owners, never serving qualification.
+            use crate::shared::decode_graph::BucketReason;
+            if plan.shape.live_core { BucketReason::DiagnosticTrial } else { BucketReason::ExplicitOff }
+        };
         let selected_core = core_programs.selected_names(&plan.shape)?;
 
         // 2. Resolve context, check floor, and measure pre-weight device residency.
@@ -1883,11 +1891,11 @@ impl Opened {
             )?
         };
         engine.use_graphs = args.decode_graphs;
-        engine.configure_buckets(args.decode_graph_buckets, plan.shape.live_core)?;
+        engine.moe_graph_reserves = Some(exec.graph_reserves);
+        engine.configure_buckets(args.decode_graph_buckets, plan.shape.live_core, Some(bucket_reason))?;
         ensure!(engine.bucketed == plan.shape.live_core,
             "Qwen4 MoE graph route differs from its admitted owner; use --decode-graph-buckets off to re-admit exact rows");
         engine.census_owners = census_owners;
-        engine.moe_graph_reserves = Some(exec.graph_reserves);
         engine.attention_plan = attn_plan;
         engine.spark_bf16 = true;
         engine.w8a8_prefill = false;

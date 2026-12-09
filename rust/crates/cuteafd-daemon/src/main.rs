@@ -257,6 +257,12 @@ fn validate_command_host_cache_placement(command: &Commands) -> Result<()> {
 fn resolve_serve_media(command: &mut Commands, vision: cuteafd_loader::plan::MediaMode,
     audio: cuteafd_loader::plan::MediaMode) -> Result<(cuteafd_loader::plan::MediaMode, cuteafd_loader::plan::MediaMode)> {
     use cuteafd_loader::plan::MediaMode;
+    if let Commands::ServeQwen4(args) = command {
+        // Direct daemon invocations can also resolve Auto to Off on a text-only
+        // checkpoint. Save intent before resolving the checkpoint media policy.
+        families::qwen4::serve::requested_vision_off(vision, args.requested_vision)?;
+        args.requested_vision.get_or_insert(vision);
+    }
     // Once selected, a missing view is an error, never permission to reopen defaults.
     let selected = command_attention(command).map(|(_, attention, _)| {
         attention.selected_view.as_ref().context("media requires its selected checkpoint view")?.config()
@@ -408,6 +414,20 @@ mod media_defaults_tests {
             super::cli::Cli::try_parse_from(["cuteafd", "plan", "/not-read", "--core-view", view])?;
         }
         assert!(super::cli::Cli::try_parse_from(["cuteafd", "plan", "/not-read", "--core-view", "compact"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn qwen_direct_vision_auto_fallback_preserves_bucket_intent() -> anyhow::Result<()> {
+        let text = tempfile::tempdir()?;
+        std::fs::write(text.path().join("config.json"), r#"{"model_type":"qwen4_exp"}"#)?;
+        let mut command = media_command("serve-qwen4", text.path());
+        assert_eq!(super::resolve_serve_media(&mut command, MediaMode::Auto, MediaMode::Off)?,
+            (MediaMode::Off, MediaMode::Off));
+        let super::cli::Commands::ServeQwen4(args) = command else { unreachable!() };
+        assert_eq!(args.vision, MediaMode::Off);
+        assert_eq!(args.requested_vision, Some(MediaMode::Auto));
+        assert!(!super::families::qwen4::serve::requested_vision_off(args.vision, args.requested_vision)?);
         Ok(())
     }
 

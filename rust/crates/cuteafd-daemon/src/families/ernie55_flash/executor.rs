@@ -327,8 +327,10 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
         mode: crate::shared::decode_graph::DecodeGraphBuckets,
         graphs: crate::shared::decode_graph::DecodeGraphState, context_split: bool,
     ) -> Result<()> {
-        let live = self.resolve_decode_buckets(programs, mode, graphs, context_split)?;
-        self.apply_decode_buckets(programs, live)
+        let (live, decision) = self.resolve_decode_buckets(programs, mode, graphs, context_split)?;
+        self.apply_decode_buckets(programs, live)?;
+        crate::shared::decode_graph::publish_bucket_resolution(decision);
+        Ok(())
     }
 
     /// The live ladder this rank resolves, or `None` for the padded family ladder
@@ -339,9 +341,9 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
     fn resolve_decode_buckets(&self, programs: &Programs<'a>,
         mode: crate::shared::decode_graph::DecodeGraphBuckets,
         graphs: crate::shared::decode_graph::DecodeGraphState, context_split: bool,
-    ) -> Result<Option<Vec<usize>>> {
+    ) -> Result<(Option<Vec<usize>>, crate::shared::decode_graph::BucketResolution)> {
         let thresholds = self.forward.weights.decode_route_thresholds(self.head_rows)?;
-        super::graphs::resolve_live_buckets(mode, graphs, context_split, self.head_rows, &thresholds,
+        super::graphs::resolve_live_bucket_decision(mode, graphs, context_split, self.head_rows, &thresholds,
             self.cfg.layers > self.cfg.first_dense,
             |buckets| {
                 let mut missing = self.forward.weights.missing_live_projections(buckets);

@@ -816,7 +816,7 @@ mod tests {
         }
         let buckets = decode_graph_buckets(128);
         let resolve = |mode, graphs, ladder: &[usize], required: &BTreeSet<(usize,String)>, linked: &BTreeSet<(usize,String)>| {
-            resolve_qwen_buckets("qwen4", mode, graphs, ladder, true, true, || required.clone(),
+            resolve_qwen_buckets("qwen4", mode, graphs, ladder, true, true, None, || required.clone(),
                 |rank, name| linked.contains(&(rank, name.to_owned())))
         };
         assert!(!resolve(Off, true, buckets, &both_ranks, &both_ranks)?);
@@ -1809,14 +1809,13 @@ fn required_live_programs(arch: Qwen4Architecture, layout: cuteafd_core::GqaRowS
 }
 
 fn resolve_qwen_buckets(family: &str, mode: crate::shared::decode_graph::DecodeGraphBuckets,
-    use_graphs: bool, buckets: &[usize], ple: bool, selected: bool,
+    graphs: impl Into<crate::shared::decode_graph::DecodeGraphState>, buckets: &[usize], ple: bool, selected: bool,
+    reason: Option<crate::shared::decode_graph::BucketReason>,
     required: impl FnOnce() -> std::collections::BTreeSet<(usize, String)>,
     linked: impl Fn(usize, &str) -> bool) -> Result<bool> {
-    use crate::shared::decode_graph::{self, DecodeGraphBuckets, LiveDecodeRequirements, ProjectionThreshold};
-    decode_graph::resolve_decode_graph_buckets(family, mode, use_graphs, buckets, || {
-        if mode == DecodeGraphBuckets::Auto && !selected {
-            return LiveDecodeRequirements::ineligible("Qwen live decode is unavailable for this launch");
-        }
+    use crate::shared::decode_graph::{self, BucketReason, DecodeGraphBuckets, LiveDecodeRequirements, ProjectionThreshold};
+    let reason = reason.or_else(|| (mode == DecodeGraphBuckets::Auto && !selected).then_some(BucketReason::FamilyUnqualified));
+    decode_graph::resolve_decode_graph_buckets_with_preflight(family, mode, graphs, buckets, reason, || {
         let missing = required().into_iter().filter(|(rank, name)| !linked(*rank, name))
             .map(|(rank, name)| format!("rank {rank} {name}")).collect();
         LiveDecodeRequirements::checked(Vec::new(), missing)
@@ -1841,16 +1840,15 @@ impl<'a> Qwen4Engine<'a> {
         decode_cap_for(self.decode_rows)
     }
 
-    pub(super) fn configure_buckets(&mut self, mode: crate::shared::decode_graph::DecodeGraphBuckets, selected: bool) -> Result<()> {
-        if self.kv_format.bms_layout().is_some() {
-            ensure!(mode != crate::shared::decode_graph::DecodeGraphBuckets::On,
-                "Qwen BMS live decode is unqualified");
-            self.bucketed = false;
-            return Ok(());
-        }
+    pub(super) fn configure_buckets(&mut self, mode: crate::shared::decode_graph::DecodeGraphBuckets, selected: bool,
+        reason: Option<crate::shared::decode_graph::BucketReason>) -> Result<()> {
+        use crate::shared::decode_graph::{BucketReason, DecodeGraphState};
+        let reason = if self.kv_format.bms_layout().is_some() { Some(BucketReason::BmsUnqualified) } else { reason };
+        let graphs = self.moe_graph_reserves.as_ref().map_or_else(|| self.use_graphs.into(),
+            |reserves| DecodeGraphState::effective(self.use_graphs, reserves.iter().copied()));
         let ple = self.cfg.ple_layers.iter().any(|&index| index < self.weights.layers.len());
-        self.bucketed = resolve_qwen_buckets(self.cfg.family_id(), mode, self.use_graphs,
-            cuteafd_loader::families::qwen4::decode_graph_buckets(self.decode_rows), ple, selected,
+        self.bucketed = resolve_qwen_buckets(self.cfg.family_id(), mode, graphs,
+            cuteafd_loader::families::qwen4::decode_graph_buckets(self.decode_rows), ple, selected, reason,
             || required_live_programs(self.cfg.architecture, self.kv_format, self.decode_cap(),
                 self.weights.layers.iter().enumerate().map(|(index, layer)| LiveLayer {
                     owner: self.state_map.layers[index].owner, attention: layer.attention, w8: Self::w8(layer),

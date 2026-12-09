@@ -203,7 +203,7 @@ impl Opened {
         let mut engine = engine::Qwen4Engine::new_placed_with_decode_rows(&self.library, self.cfg.clone(), model, ple, &owners,
             &engine_ranks, context, args.prefill_rows, prefill_shape, pool.div_ceil(engine::PAGE_ROWS), args.slots, decode_rows, args.kv_format, embedding)?;
         engine.use_graphs = args.decode_graphs;
-        engine.configure_buckets(args.decode_graph_buckets, live)?;
+        engine.configure_buckets(args.decode_graph_buckets, live, None)?;
         engine.attention_plan = plan;
         engine.spark_bf16 = self.spark_bf16();
         engine.w8a8_prefill = args.fp8_prefill_w8a8;

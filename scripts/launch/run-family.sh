@@ -2235,13 +2235,11 @@ case $family in
 esac
 decode_graph_buckets="$(get DECODE_GRAPH_BUCKETS)"
 release_check_decode_graph_buckets "$family" "$decode_graphs" "$decode_graph_buckets"
-# Qwen4 MoE's live census is text-only. Preserve the exact graph owner if
-# encoder Auto later solves to Off; planner and daemon must not price different owners.
-if [[ "$family" == qwen4_moe && "$vision" != off ]]; then
-  case "$decode_graph_buckets" in
-    ""|auto) decode_graph_buckets=off ;;
-    on) release_die "Qwen4 MoE live decode requires VISION=off" ;;
-  esac
+# Keep the original bucket and vision policy. The planner can resolve Auto
+# vision to Off, but Qwen4 MoE's live census still needs explicit VISION=off.
+requested_vision="$vision"
+if [[ "$family" == qwen4_moe && "$vision" != off && "$decode_graph_buckets" == on ]]; then
+  release_die "Qwen4 MoE live decode requires VISION=off"
 fi
 if [[ -n "$decode_graph_buckets" ]] && family_wires_decode_graph_buckets "$family"; then
   family_args+=(--decode-graph-buckets "$decode_graph_buckets")
@@ -3429,6 +3427,11 @@ else: raise ValueError("enabled audio has no launchable admitted owner")
   fi
 elif [[ "$vision" == spark* || "$vision" == rtx* || "$audio" != off ]]; then
   release_die "explicit media placement requires a supported bundled vision/audio checkpoint"
+fi
+# The Qwen4 MoE daemon must distinguish an Auto request from explicit Off
+# after the launcher selected a concrete encoder. This is internal plan intent.
+if [[ "$family" == qwen4_moe && "$requested_vision" != "$vision" ]]; then
+  family_args+=(--requested-vision "$requested_vision")
 fi
 # Replace the original policy with the selected placement, without duplicated flags.
 for ((arg = 0; arg < ${#family_args[@]}; arg++)); do

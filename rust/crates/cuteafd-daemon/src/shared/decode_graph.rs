@@ -303,17 +303,147 @@ impl From<bool> for DecodeGraphState {
     fn from(decode_graphs: bool) -> Self { if decode_graphs { Self::Captured } else { Self::Off } }
 }
 
-/// Resolves whether zero-waste `*d_live_rows` bucketed decode graphs activate for `family`.
-///
-/// Evaluation order (fail-closed for [`DecodeGraphBuckets::On`], fall back to exact-row for
-/// [`DecodeGraphBuckets::Auto`]):
-/// 1. [`DecodeGraphBuckets::Off`] returns `Ok(false)` without evaluating requirements or thresholds.
-/// 2. Graphs that will not capture ([`DecodeGraphState::Off`] or [`DecodeGraphState::NoReserve`])
-///    fail closed for `On` and return `Ok(false)` for `Auto`.
-/// 3. Non-empty `requirements().ineligible` fails closed for `On` and returns `Ok(false)` for `Auto`.
-/// 4. Non-empty `requirements().missing` fails closed for `On` and returns `Ok(false)` for `Auto`.
-/// 5. A failing `check_thresholds(buckets)` fails closed for `On` and returns `Ok(false)` for `Auto`.
-/// 6. Otherwise returns `Ok(true)`.
+pub(crate) use cuteafd_loader::serving_capacity::decode_graph_buckets::BucketReason;
+
+/// A startup decision, independent of the request-time graph-cache counters.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct BucketResolution {
+    family: String,
+    requested: &'static str,
+    effective: &'static str,
+    reason: BucketReason,
+    detail: &'static str,
+    /// Only published by a joint owner after resolving all ranks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner_reasons: Option<[BucketReason; 2]>,
+    #[serde(skip)]
+    diagnostic: Option<String>,
+}
+
+impl BucketResolution {
+    fn new(family: &str, mode: DecodeGraphBuckets, reason: BucketReason, diagnostic: Option<String>) -> Self {
+        Self { family: family.into(), requested: mode.as_str(),
+            effective: if reason.active() { "on" } else { "off" },
+            reason, detail: reason.detail(), owner_reasons: None, diagnostic }
+    }
+    pub(crate) fn active(&self) -> bool { self.reason.active() }
+
+    /// A paired owner which goes live only if both ranks do. The caller applies
+    /// its actual shared ladder before publishing this aggregate. Mixed Auto
+    /// is exact on both ranks; never let a successful first probe mask that.
+    pub(crate) fn paired(left: Self, right: Self) -> Self {
+        let reasons = [left.reason, right.reason];
+        // Diagnostics are private tracing only. Preserve both rank labels,
+        // including when two fallback owners have different missing twins.
+        let diagnostics = [left.diagnostic.as_deref(), right.diagnostic.as_deref()]
+            .into_iter().enumerate().filter_map(|(rank, detail)| detail.map(|d| format!("rank {rank}: {d}")))
+            .collect::<Vec<_>>();
+        let mut aggregate = match (left.active(), right.active()) {
+            (true, false) => right,
+            (false, true) => left,
+            (false, false) if left.reason != right.reason => {
+                let mut both = left;
+                both.reason = BucketReason::OwnersIneligible;
+                both.detail = both.reason.detail();
+                both
+            }
+            _ => left,
+        };
+        aggregate.owner_reasons = Some(reasons);
+        aggregate.diagnostic = (!diagnostics.is_empty()).then(|| diagnostics.join("; "));
+        aggregate
+    }
+}
+
+static BUCKET_RESOLUTION: std::sync::Mutex<Option<BucketResolution>> = std::sync::Mutex::new(None);
+
+pub(crate) fn bucket_resolution() -> Option<BucketResolution> {
+    BUCKET_RESOLUTION.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Publication { Initial, Identical, Replaced }
+
+/// Publish only an authoritative startup decision, not an intermediate rank
+/// probe. Telemetry must not reject an otherwise valid re-resolution.
+fn publish_bucket_resolution_to(
+    state: &std::sync::Mutex<Option<BucketResolution>>,
+    decision: BucketResolution,
+) -> Publication {
+    let mut slot = state.lock().unwrap_or_else(|p| p.into_inner());
+    if slot.as_ref() == Some(&decision) { return Publication::Identical; }
+    let previous = slot.replace(decision);
+    let decision = slot.as_ref().unwrap();
+    if let Some(previous) = &previous {
+        tracing::warn!(previous = ?previous.reason, current = ?decision.reason, family = %decision.family,
+            "decode graph buckets: replacing prior startup resolution with authoritative outcome");
+    }
+    if decision.requested == "auto" && !decision.active() {
+        tracing::warn!(family = %decision.family, requested = decision.requested, effective = decision.effective,
+            reason = ?decision.reason, detail = decision.detail, diagnostic = ?decision.diagnostic,
+            owner_reasons = ?decision.owner_reasons, "decode graph buckets: Auto fallback");
+    } else {
+        tracing::info!(family = %decision.family, requested = decision.requested, effective = decision.effective,
+            reason = ?decision.reason, detail = decision.detail, "decode graph buckets");
+    }
+    if previous.is_some() { Publication::Replaced } else { Publication::Initial }
+}
+
+pub(crate) fn publish_bucket_resolution(decision: BucketResolution) {
+    // Tests pass their own independent state to the same production publication
+    // helper; ordinary unit-test resolver calls cannot leak global startup state.
+    #[cfg(not(test))]
+    publish_bucket_resolution_to(&BUCKET_RESOLUTION, decision);
+    #[cfg(test)]
+    publish_bucket_resolution_to(&std::sync::Mutex::new(None), decision);
+}
+
+/// Pure shared resolver. A preflight reason carries a family admission outcome
+/// (or Auto's prior qualification suppression) without replacing its requested mode.
+/// Errors keep the detailed refusal, but stats expose only a stable safe detail.
+pub(crate) fn resolve_bucket_resolution(
+    family: &str,
+    mode: DecodeGraphBuckets,
+    graphs: impl Into<DecodeGraphState>,
+    buckets: &[usize],
+    preflight: Option<BucketReason>,
+    requirements: impl FnOnce() -> LiveDecodeRequirements,
+    check_thresholds: impl FnOnce(&[usize]) -> anyhow::Result<()>,
+) -> anyhow::Result<BucketResolution> {
+    let graphs = graphs.into();
+    let decision = |reason, diagnostic| BucketResolution::new(family, mode, reason, diagnostic);
+    if mode == DecodeGraphBuckets::Off {
+        return Ok(decision(BucketReason::ExplicitOff, None));
+    }
+    if graphs != DecodeGraphState::Captured {
+        let reason = if graphs == DecodeGraphState::Off { BucketReason::GraphsDisabled } else { BucketReason::ZeroReserve };
+        anyhow::ensure!(mode != DecodeGraphBuckets::On, "{family}: --decode-graph-buckets on {}", reason.detail());
+        return Ok(decision(reason, None));
+    }
+    if let Some(reason) = preflight.filter(|reason| !reason.active()) {
+        anyhow::ensure!(mode != DecodeGraphBuckets::On, "{family}: --decode-graph-buckets on: {}", reason.detail());
+        return Ok(decision(reason, None));
+    }
+    let req = requirements();
+    if !req.ineligible.is_empty() {
+        let diagnostic = req.ineligible.join("; ");
+        anyhow::ensure!(mode != DecodeGraphBuckets::On,
+            "{family}: --decode-graph-buckets on is unsupported for this launch: {diagnostic}");
+        return Ok(decision(BucketReason::Ineligible, Some(diagnostic)));
+    }
+    if !req.missing.is_empty() {
+        let diagnostic = req.missing.join(", ");
+        anyhow::ensure!(mode != DecodeGraphBuckets::On,
+            "{family}: --decode-graph-buckets on requires zero-waste *_live decode programs/ABI; missing: {diagnostic}");
+        return Ok(decision(BucketReason::MissingLiveExports, Some(diagnostic)));
+    }
+    if let Err(error) = check_thresholds(buckets) {
+        anyhow::ensure!(mode != DecodeGraphBuckets::On, "{family}: --decode-graph-buckets on: {error:#}");
+        return Ok(decision(BucketReason::ThresholdMismatch, Some(format!("{error:#}"))));
+    }
+    Ok(decision(preflight.unwrap_or(BucketReason::Qualified), None))
+}
+
 pub(crate) fn resolve_decode_graph_buckets(
     family: &str,
     mode: DecodeGraphBuckets,
@@ -322,59 +452,22 @@ pub(crate) fn resolve_decode_graph_buckets(
     requirements: impl FnOnce() -> LiveDecodeRequirements,
     check_thresholds: impl FnOnce(&[usize]) -> anyhow::Result<()>,
 ) -> anyhow::Result<bool> {
-    let graphs = graphs.into();
-    if mode == DecodeGraphBuckets::Off {
-        tracing::info!(family, ?mode, active = false, ?graphs, "decode graph buckets");
-        return Ok(false);
-    }
-    if graphs != DecodeGraphState::Captured {
-        anyhow::ensure!(
-            mode != DecodeGraphBuckets::On,
-            "{family}: --decode-graph-buckets on requires {}",
-            if graphs == DecodeGraphState::Off { "--decode-graphs true" }
-            else { "a non-zero GPU_GRAPH_RESERVE (a zero reserve runs decode eagerly)" }
-        );
-        tracing::info!(family, ?mode, active = false, ?graphs, "decode graph buckets");
-        return Ok(false);
-    }
-    let req = requirements();
-    if !req.ineligible.is_empty() {
-        anyhow::ensure!(
-            mode != DecodeGraphBuckets::On,
-            "{family}: --decode-graph-buckets on is unsupported for this launch: {}",
-            req.ineligible.join("; ")
-        );
-        tracing::warn!(
-            family,
-            ?mode,
-            active = false,
-            ineligible = ?req.ineligible,
-            "decode graph buckets unsupported for this launch; keeping exact-row graphs"
-        );
-        return Ok(false);
-    }
-    if !req.missing.is_empty() {
-        anyhow::ensure!(
-            mode != DecodeGraphBuckets::On,
-            "{family}: --decode-graph-buckets on requires zero-waste *_live decode programs/ABI; missing: {}",
-            req.missing.join(", ")
-        );
-        tracing::warn!(
-            family,
-            ?mode,
-            active = false,
-            missing = ?req.missing,
-            "decode graph buckets unavailable in this build; keeping exact-row graphs"
-        );
-        return Ok(false);
-    }
-    if let Err(error) = check_thresholds(buckets) {
-        anyhow::ensure!(mode != DecodeGraphBuckets::On, "{family}: --decode-graph-buckets on: {error:#}");
-        tracing::warn!(family, ?mode, active = false, %error, "decode graph buckets: threshold mismatch; keeping exact-row graphs");
-        return Ok(false);
-    }
-    tracing::info!(family, ?mode, active = true, ?buckets, "zero-waste *d_live_rows decode graph buckets active");
-    Ok(true)
+    resolve_decode_graph_buckets_with_preflight(family, mode, graphs, buckets, None, requirements, check_thresholds)
+}
+
+pub(crate) fn resolve_decode_graph_buckets_with_preflight(
+    family: &str,
+    mode: DecodeGraphBuckets,
+    graphs: impl Into<DecodeGraphState>,
+    buckets: &[usize],
+    preflight: Option<BucketReason>,
+    requirements: impl FnOnce() -> LiveDecodeRequirements,
+    check_thresholds: impl FnOnce(&[usize]) -> anyhow::Result<()>,
+) -> anyhow::Result<bool> {
+    let decision = resolve_bucket_resolution(family, mode, graphs, buckets, preflight, requirements, check_thresholds)?;
+    let active = decision.active();
+    publish_bucket_resolution(decision);
+    Ok(active)
 }
 
 /// Canonical cross-family capture policy for drafters, hidden-state taps, LM head, and
@@ -695,6 +788,101 @@ mod tests {
         assert!(err.to_string().contains("fam_topk_m64_live"), "{err:#}");
         let err = resolve_live_program(&programs, "fam_unknown", live_ptr).unwrap_err();
         assert!(err.to_string().contains("fam_unknown_live"), "{err:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn bucket_resolution_reports_requested_mode_and_stable_reasons() -> anyhow::Result<()> {
+        use super::*;
+        use BucketReason as R;
+        use DecodeGraphBuckets as M;
+        let ready = || LiveDecodeRequirements::checked(Vec::new(), Vec::new());
+        let valid = |_: &[usize]| Ok(());
+        let buckets = zero_waste_row_buckets(64);
+        for (mode, graphs, preflight, expected) in [
+            (M::Off, DecodeGraphState::Captured, None, R::ExplicitOff),
+            (M::Auto, DecodeGraphState::Off, None, R::GraphsDisabled),
+            (M::Auto, DecodeGraphState::NoReserve, Some(R::Qualified), R::ZeroReserve),
+            (M::Auto, DecodeGraphState::Captured, Some(R::VisionNotOff), R::VisionNotOff),
+            (M::Auto, DecodeGraphState::Captured, Some(R::PrefillPackingNotExact), R::PrefillPackingNotExact),
+            (M::Auto, DecodeGraphState::Captured, Some(R::BmsUnqualified), R::BmsUnqualified),
+            (M::Auto, DecodeGraphState::Captured, Some(R::UnmeasuredSelection), R::UnmeasuredSelection),
+            (M::Auto, DecodeGraphState::Captured, Some(R::FamilyUnqualified), R::FamilyUnqualified),
+            (M::Auto, DecodeGraphState::Captured, Some(R::Qualified), R::Qualified),
+            (M::On, DecodeGraphState::Captured, Some(R::DiagnosticTrial), R::DiagnosticTrial),
+        ] {
+            let status = resolve_bucket_resolution("qwen4_moe", mode, graphs, buckets, preflight, ready, valid)?;
+            let json = serde_json::to_value(&status)?;
+            assert_eq!(json["requested"], mode.as_str());
+            assert_eq!(json["effective"], if expected.active() { "on" } else { "off" });
+            assert_eq!(json["reason"], serde_json::to_value(expected)?);
+            assert_eq!(json["detail"], expected.detail());
+            assert_eq!(status.active(), expected.active());
+            if !expected.active() && mode != M::Off {
+                assert!(resolve_bucket_resolution("qwen4_moe", M::On, graphs, buckets, preflight, ready, valid).is_err());
+            }
+        }
+        let status = resolve_bucket_resolution("other", M::Auto, true, buckets, None,
+            || LiveDecodeRequirements::checked(Vec::new(), vec!["private-detail".into()]), valid)?;
+        assert_eq!(status.reason, R::MissingLiveExports);
+        assert!(!serde_json::to_string(&status)?.contains("private-detail"));
+        assert!(resolve_bucket_resolution("other", M::Auto, true, buckets,
+            Some(R::FamilyUnqualified), || panic!("must not probe unqualified mode"), valid)?.reason == R::FamilyUnqualified);
+        Ok(())
+    }
+
+    #[test]
+    fn bucket_resolution_publication_uses_authoritative_pair_and_allows_reresolution() -> anyhow::Result<()> {
+        use super::*;
+        use BucketReason as R;
+        use DecodeGraphBuckets as M;
+        let state = std::sync::Mutex::new(None);
+        let ready = || LiveDecodeRequirements::checked(Vec::new(), Vec::new());
+        let valid = |_: &[usize]| Ok(());
+        let buckets = zero_waste_row_buckets(64);
+        let probe = |graphs, missing| resolve_bucket_resolution("ernie55_flash", M::Auto, graphs, buckets, None,
+            || if missing { LiveDecodeRequirements::checked(Vec::new(), vec!["missing-twin".into()]) }
+                else { ready() }, valid);
+        let live = probe(DecodeGraphState::Captured, false)?;
+        let missing = probe(DecodeGraphState::Captured, true)?;
+        let zero = probe(DecodeGraphState::NoReserve, false)?;
+        assert!(state.lock().unwrap().is_none(), "rank probes cannot publish an intermediate decision");
+
+        for (left, right, actual, reason) in [
+            (live.clone(), live.clone(), true, R::Qualified),
+            (live.clone(), missing.clone(), false, R::MissingLiveExports),
+            (missing.clone(), live.clone(), false, R::MissingLiveExports),
+            (live.clone(), zero.clone(), false, R::ZeroReserve),
+            (zero.clone(), missing.clone(), false, R::OwnersIneligible),
+        ] {
+            let rank_reasons = [left.reason, right.reason];
+            let pair = BucketResolution::paired(left, right);
+            assert_eq!(pair.active(), actual);
+            assert_eq!(pair.reason, reason);
+            assert_eq!(pair.owner_reasons, Some(rank_reasons));
+            let expected = if state.lock().unwrap().is_none() { Publication::Initial } else { Publication::Replaced };
+            assert_eq!(publish_bucket_resolution_to(&state, pair.clone()), expected);
+            assert_eq!(publish_bucket_resolution_to(&state, pair.clone()), Publication::Identical);
+            let stats = serde_json::to_value(state.lock().unwrap().as_ref().unwrap())?;
+            assert_eq!(stats["effective"], if actual { "on" } else { "off" });
+            assert_eq!(stats["requested"], "auto");
+            assert_eq!(stats["owner_reasons"], serde_json::to_value(rank_reasons)?);
+            assert!(!stats.to_string().contains("missing-twin"));
+        }
+        // A later *authoritative* successful resolution must not inherit an old
+        // fallback (nor return an error in telemetry).
+        assert_eq!(publish_bucket_resolution_to(&state, live.clone()), Publication::Replaced);
+        assert_eq!(state.lock().unwrap().as_ref(), Some(&live));
+        let left = BucketResolution::new("ernie55_flash", M::Auto, R::MissingLiveExports, Some("left-twin".into()));
+        let right = BucketResolution::new("ernie55_flash", M::Auto, R::ThresholdMismatch, Some("right-threshold".into()));
+        let pair = BucketResolution::paired(left, right);
+        assert_eq!(pair.reason, R::OwnersIneligible);
+        assert_eq!(pair.diagnostic.as_deref(), Some("rank 0: left-twin; rank 1: right-threshold"));
+        let json = serde_json::to_string(&pair)?;
+        assert!(!json.contains("left-twin") && !json.contains("right-threshold"));
+        let other = BucketResolution::new("another-family", M::Off, R::ExplicitOff, None);
+        assert_eq!(publish_bucket_resolution_to(&state, other.clone()), Publication::Replaced);
+        assert_eq!(state.lock().unwrap().as_ref(), Some(&other));
         Ok(())
     }
 

@@ -84,6 +84,58 @@ impl std::str::FromStr for BucketsMode {
     }
 }
 
+/// Stable reason for the effective bucket route, shared by placement and startup.
+/// This is admission telemetry, not a new qualification or memory policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BucketReason {
+    ExplicitOff,
+    GraphsDisabled,
+    ZeroReserve,
+    VisionNotOff,
+    PrefillPackingNotExact,
+    BmsUnqualified,
+    UnsupportedShape,
+    HostEmbedding,
+    MissingLiveExports,
+    UnmeasuredSelection,
+    CheckpointMismatch,
+    FamilyUnqualified,
+    OwnersIneligible,
+    Ineligible,
+    ThresholdMismatch,
+    Qualified,
+    DiagnosticTrial,
+}
+
+impl BucketReason {
+    /// Public detail is deliberately static: no model paths, prompts or credentials.
+    pub fn detail(self) -> &'static str {
+        match self {
+            Self::ExplicitOff => "bucketed decode explicitly disabled",
+            Self::GraphsDisabled => "requires --decode-graphs true",
+            Self::ZeroReserve => "requires a non-zero GPU_GRAPH_RESERVE (a zero reserve runs decode eagerly)",
+            Self::VisionNotOff => "live decode requires explicit vision off",
+            Self::PrefillPackingNotExact => "automatic live decode kept exact-row graphs because prefill packing is not exact",
+            Self::BmsUnqualified => "BMS live decode is unqualified",
+            Self::UnsupportedShape => "decode-graph working set is uncalibrated for this shape",
+            Self::HostEmbedding => "host embedding has no qualified live graph owner",
+            Self::MissingLiveExports => "requires zero-waste *_live decode programs/ABI",
+            Self::UnmeasuredSelection => "decode-graph working set is uncalibrated for the selected programs",
+            Self::CheckpointMismatch => "decode-graph working set is uncalibrated for this checkpoint",
+            Self::FamilyUnqualified => "live decode has not been qualified for this launch",
+            Self::OwnersIneligible => "multiple owners prevent a common live graph mode",
+            Self::Ineligible => "live decode is unsupported for this launch",
+            Self::ThresholdMismatch => "live bucket ladder straddles a route threshold",
+            Self::Qualified => "live decode admission and thresholds qualified",
+            Self::DiagnosticTrial => "private golden graph-census trial only",
+        }
+    }
+    pub fn active(self) -> bool {
+        matches!(self, Self::Qualified | Self::DiagnosticTrial)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

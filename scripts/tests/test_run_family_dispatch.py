@@ -3238,7 +3238,8 @@ def test_qwen_moe_dflash2_is_an_explicit_pinned_drafter(tmp_path):
     assert not any("--draft " in line for line in auto.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
 
 
-def test_qwen_moe_auto_encoder_fallback_keeps_exact_graph_owner(tmp_path):
+@pytest.mark.parametrize("bucket_mode", ["auto", None, "off"])
+def test_qwen_moe_auto_encoder_fallback_keeps_exact_graph_owner(tmp_path, bucket_mode):
     config = _qwen4_moe_config()
     config["vision_config"] = {"model_type": "qwen4_vision"}
     plan = {"placement_supported": True, "fits": True, "max_image_tokens": 1024,
@@ -3246,13 +3247,15 @@ def test_qwen_moe_auto_encoder_fallback_keeps_exact_graph_owner(tmp_path):
     keys = ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=off\n"
             "DECODE_GRAPHS=on\nVISION=auto\nPREFILL_PACKING=exact\n")
     result = _family_launch_result(tmp_path / "auto", config, "Qwen/Qwen4-35B-A3B-FP8",
-                                   keys + "DECODE_GRAPH_BUCKETS=auto\n", encoder_plan=plan, root_launcher=True)
+                                   keys + (f"DECODE_GRAPH_BUCKETS={bucket_mode}\n" if bucket_mode else ""),
+                                   encoder_plan=plan, root_launcher=True)
     assert result.returncode == 0, result.stderr
     plan_args = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
     serve = next(line for line in result.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
-    assert _kv_flag(plan_args, "--decode-graph-buckets") == "off"
-    assert _kv_flag(serve, "--decode-graph-buckets") == "off"
+    assert _kv_flag(plan_args, "--decode-graph-buckets") == bucket_mode
+    assert _kv_flag(serve, "--decode-graph-buckets") == bucket_mode
     assert _kv_flag(serve, "--vision") == "off"
+    assert _kv_flag(serve, "--requested-vision") == "auto"
     refused = _family_launch_result(tmp_path / "on", config, "Qwen/Qwen4-35B-A3B-FP8",
                                     keys + "DECODE_GRAPH_BUCKETS=on\n", encoder_plan=plan, root_launcher=True)
     assert refused.returncode != 0 and "requires VISION=off" in refused.stderr

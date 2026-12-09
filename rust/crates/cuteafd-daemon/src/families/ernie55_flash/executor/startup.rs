@@ -252,11 +252,17 @@ pub(crate) unsafe fn with_resident_pair<T>(
     let context_split = request.attention == cuteafd_loader::placement::AttentionPlacement::Context;
     let resolved = [0, 1].map(|i| ranks[i].resolve_decode_buckets(&programs[i], bucket_mode,
         decode_graph_state(&request), context_split));
-    let [left_live, right_live] = resolved;
-    let live = pair_live_buckets(bucket_mode, [left_live?, right_live?])?;
+    let [left, right] = resolved;
+    let (left_live, left_decision) = left?;
+    let (right_live, right_decision) = right?;
+    let live = pair_live_buckets(bucket_mode, [left_live, right_live])?;
     for (i, rank) in ranks.iter().enumerate() {
         rank.apply_decode_buckets(&programs[i], live.clone())?;
     }
+    // Report the joint decision only after the existing pair policy has
+    // accepted and applied the same ladder on both ranks.
+    let decision = crate::shared::decode_graph::BucketResolution::paired(left_decision, right_decision);
+    crate::shared::decode_graph::publish_bucket_resolution(decision);
     // Under ContextSplit each rank seals and writes both parity banks of the layers it owns.
     if context_split {
         for rank in 0..2 { ranks[rank].bind_split_bms(&programs[rank], &ranks[1 - rank])?; }
@@ -478,6 +484,35 @@ fn pair_live_buckets(mode: crate::shared::decode_graph::DecodeGraphBuckets,
             Ok(None)
         }
     }
+}
+
+#[test]
+fn pair_bucket_resolution_matches_applied_ladder() -> Result<()> {
+    use crate::shared::decode_graph::{BucketReason as R, BucketResolution, DecodeGraphBuckets::Auto, DecodeGraphState};
+    use super::super::graphs::resolve_live_bucket_decision;
+    let edges = [8, 16, 32, 48];
+    let probe = |graphs, missing| resolve_live_bucket_decision(Auto, graphs, false, 64, &edges, true,
+        |_| if missing { vec!["rank-twin".into()] } else { Vec::new() });
+    for (left, right, reason, owners) in [
+        (probe(DecodeGraphState::Captured, false)?, probe(DecodeGraphState::Captured, false)?,
+            R::Qualified, [R::Qualified, R::Qualified]),
+        (probe(DecodeGraphState::Captured, false)?, probe(DecodeGraphState::Captured, true)?,
+            R::MissingLiveExports, [R::Qualified, R::MissingLiveExports]),
+        (probe(DecodeGraphState::NoReserve, false)?, probe(DecodeGraphState::Captured, false)?,
+            R::ZeroReserve, [R::ZeroReserve, R::Qualified]),
+        (probe(DecodeGraphState::NoReserve, false)?, probe(DecodeGraphState::Captured, true)?,
+            R::OwnersIneligible, [R::ZeroReserve, R::MissingLiveExports]),
+    ] {
+        let (left_ladder, left_decision) = left;
+        let (right_ladder, right_decision) = right;
+        let actual = pair_live_buckets(Auto, [left_ladder, right_ladder])?;
+        let decision = BucketResolution::paired(left_decision, right_decision);
+        assert_eq!(decision.active(), actual.is_some());
+        let json = serde_json::to_value(decision)?;
+        assert_eq!(json["reason"], serde_json::to_value(reason)?);
+        assert_eq!(json["owner_reasons"], serde_json::to_value(owners)?);
+    }
+    Ok(())
 }
 
 #[test]

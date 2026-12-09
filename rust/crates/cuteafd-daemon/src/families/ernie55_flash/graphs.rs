@@ -226,15 +226,15 @@ pub(crate) const LIVE_QUALIFIED: bool = true;
 /// padded ladder; unqualified `auto` keeps it without probing; qualified `auto` probes
 /// and keeps it on a context-split launch, a straddled route threshold or any `missing`
 /// live program, where `on` fails closed.
-pub(crate) fn resolve_live_buckets(
+pub(crate) fn resolve_live_bucket_decision(
     mode: decode_graph::DecodeGraphBuckets, graphs: decode_graph::DecodeGraphState,
     context_split: bool, head_rows: usize, linear_thresholds: &[usize], has_exl3: bool,
     missing: impl FnOnce(&[usize]) -> Vec<String>,
-) -> Result<Option<Vec<usize>>> {
-    use decode_graph::{DecodeGraphBuckets, LiveDecodeRequirements, resolve_decode_graph_buckets};
+) -> Result<(Option<Vec<usize>>, decode_graph::BucketResolution)> {
+    use decode_graph::{DecodeGraphBuckets, LiveDecodeRequirements, resolve_bucket_resolution};
     let buckets = validate_live_target_buckets(head_rows, linear_thresholds, has_exl3);
-    let active = resolve_decode_graph_buckets(
-        "ernie55_flash", mode, graphs, buckets.as_deref().unwrap_or(&[]),
+    let decision = resolve_bucket_resolution(
+        "ernie55_flash", mode, graphs, buckets.as_deref().unwrap_or(&[]), None,
         || {
             if mode == DecodeGraphBuckets::Auto && !LIVE_QUALIFIED {
                 return LiveDecodeRequirements::ineligible("ERNIE live buckets await physical qualification");
@@ -247,7 +247,15 @@ pub(crate) fn resolve_live_buckets(
         },
         |_| buckets.as_ref().map(|_| ()).map_err(|e| anyhow::anyhow!("{e:#}")),
     )?;
-    Ok(if active { Some(buckets?) } else { None })
+    Ok((if decision.active() { Some(buckets?) } else { None }, decision))
+}
+#[cfg(test)]
+fn resolve_live_buckets(
+    mode: decode_graph::DecodeGraphBuckets, graphs: decode_graph::DecodeGraphState,
+    context_split: bool, head_rows: usize, linear_thresholds: &[usize], has_exl3: bool,
+    missing: impl FnOnce(&[usize]) -> Vec<String>,
+) -> Result<Option<Vec<usize>>> {
+    Ok(resolve_live_bucket_decision(mode, graphs, context_split, head_rows, linear_thresholds, has_exl3, missing)?.0)
 }
 
 #[test]

@@ -28,7 +28,7 @@
 use anyhow::Result;
 use cuteafd_ffi::programs::ProgramSpec;
 use cuteafd_ffi::LiveDecodeAbiSymbol;
-use crate::shared::decode_graph::{check_bucket_thresholds, resolve_decode_graph_buckets,
+use crate::shared::decode_graph::{check_bucket_thresholds, resolve_decode_graph_buckets_with_preflight, BucketReason,
     zero_waste_row_bucket, zero_waste_row_buckets, BucketedTailCapturePolicy, DecodeGraphBuckets,
     LiveDecodeRequirements, ProjectionThreshold};
 
@@ -230,7 +230,8 @@ pub(crate) fn resolve(requested: DecodeGraphBuckets, qualified: bool, use_graphs
     if mode != requested {
         tracing::info!(family = FAMILY, ?requested, "decode graph buckets: auto keeps exact-row graphs until V4 qualifies");
     }
-    let active = resolve_decode_graph_buckets(FAMILY, mode, use_graphs, &ladder(max_rows), requirements,
+    let active = resolve_decode_graph_buckets_with_preflight(FAMILY, requested, use_graphs, &ladder(max_rows),
+        (mode != requested).then_some(BucketReason::FamilyUnqualified), requirements,
         |buckets| check_bucket_thresholds(buckets, &route_thresholds(max_rows)))?;
     if active { TAIL_CAPTURE_POLICY.validate("deepseek_v4 head/taps/dSpark", None)?; }
     Ok(active)
