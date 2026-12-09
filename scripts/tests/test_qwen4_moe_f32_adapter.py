@@ -102,8 +102,10 @@ class RealDemandReadContract(unittest.TestCase):
     def test_actual_ple_demand_rows_are_bit_exact(self):
         from safetensors import safe_open
         cp=self.checkpoint
-        # The official table lives in layer id2 (config).
-        prefix=model.PREFIX+"layers.2."+model.PLE
+        # Derive actual storage name; configured PLE layer ids are one-based.
+        names=[n for n in cp.index if model.PLE in n and n.endswith("shard_0.weight")]
+        self.assertEqual(len(names),1)
+        prefix=names[0].removesuffix("shard_0.weight")
         rows,dim=128*model.SHARD_ROWS,128
         selected=[0,model.SHARD_ROWS+1,0]
         expected=[]
