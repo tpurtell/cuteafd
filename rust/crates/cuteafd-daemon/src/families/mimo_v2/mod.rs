@@ -2295,6 +2295,26 @@ struct SuffixRun {
     last: Vec<f32>,
 }
 
+/// The chunks (rows of the call) of a digest prefill of `span` rows resuming at `start`, at most
+/// `chunk` rows each. On BMS pages a chunk resuming inside a page ends at that page's end
+/// ([`cuteafd_core::prefill_unit_end`]: no later row may overwrite its staged rows before it
+/// seals), as serve's units do; otherwise plain `chunk`-row chunks.
+fn digest_parts(start: usize, span: usize, chunk: usize, bms: bool) -> Result<Vec<std::ops::Range<usize>>> {
+    ensure!(chunk > 0, "digest chunks of 0 rows");
+    let mut parts = Vec::new();
+    let mut at = 0;
+    while at < span {
+        let end = if bms {
+            cuteafd_core::prefill_unit_end(start + at, start + span, chunk).map_err(|e| anyhow::anyhow!("{e}"))? - start
+        } else {
+            (at + chunk).min(span)
+        };
+        parts.push(at..end);
+        at = end;
+    }
+    Ok(parts)
+}
+
 /// Prefill `tokens` into `placement` in chunks, hashing each layer's rows and (with `logits`)
 /// every row's logits.
 fn prefill_digest(engine: &engine::MimoEngine<'_>, placement: &mut engine::MimoPlacement, tokens: &[u32], chunk: usize,
@@ -2304,7 +2324,8 @@ fn prefill_digest(engine: &engine::MimoEngine<'_>, placement: &mut engine::MimoP
     let mut hashers: Vec<std::collections::hash_map::DefaultHasher> = Vec::new();
     let mut logit_hash = std::collections::hash_map::DefaultHasher::new();
     let (mut argmax, mut last) = (Vec::new(), Vec::new());
-    for part in tokens.chunks(chunk) {
+    for rows in digest_parts(placement.len, tokens.len(), chunk, engine.bms_pages())? {
+        let part = &tokens[rows];
         let mut on_layer = |layer: usize, rows: &[u8]| -> Result<()> {
             if hashers.len() <= layer {
                 hashers.resize_with(layer + 1, Default::default);
@@ -2629,6 +2650,54 @@ fn drafter_report(dflash_split: Option<bool>, mtp: bool, devices: &[i32], plan: 
         None => return Ok(None),
     };
     Ok(Some(report::from_plan(kind, placement, 0, devices, plan, |owner| owner.group == "draft.fp8_scratch")?))
+}
+
+/// #416: a BMS resume at 65 cut its continuation 65..2817, past the open page's end, which the
+/// BMS seals refuse; the digest now finishes that page first, as serve does.
+#[cfg(test)]
+#[test]
+fn bms_digest_resuming_inside_a_page_finishes_that_page_first() -> Result<()> {
+    // Resume at 65 of 8256 in 2752-row chunks: 65..128, then page-aligned chunks.
+    let parts = digest_parts(65, 8256 - 65, 2752, true)?;
+    assert_eq!(parts, vec![0..63, 63..2815, 2815..5567, 5567..8191]);
+    for part in &parts {
+        cuteafd_core::prefill_seals(65 + part.start..65 + part.end, 8256).map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+    // Page-aligned resumes and other records keep plain chunks.
+    assert_eq!(digest_parts(128, 8128, 2752, true)?, vec![0..2752, 2752..5504, 5504..8128]);
+    assert_eq!(digest_parts(65, 8191, 2752, false)?, vec![0..2752, 2752..5504, 5504..8191]);
+    assert_eq!(digest_parts(0, 64, 2752, true)?, vec![0..64]);
+    Ok(())
+}
+
+/// A BMS resume digest's units never cross a page end when resuming mid-page: every unit that
+/// starts inside a page ends by that page's end, non-final units end on a page boundary, the
+/// units tile the call, and the BMS seals accept each.
+#[cfg(test)]
+#[test]
+fn bms_digest_units_never_cross_a_page_end_when_resuming_mid_page() -> Result<()> {
+    const PAGE: usize = cuteafd_core::KV_BMS_SEAL_ROWS;
+    for start in (1..3 * PAGE).filter(|start| start % PAGE != 0) {
+        for span in [1, 2, PAGE - 1, PAGE, PAGE + 1, 2752, 8256 - start, 10_000] {
+            for chunk in [PAGE, 2 * PAGE, 2752] {
+                let parts = digest_parts(start, span, chunk, true)?;
+                let end = start + span;
+                assert_eq!(parts.first().map(|p| p.start), Some(0));
+                assert_eq!(parts.last().map(|p| p.end), Some(span));
+                assert!(parts.windows(2).all(|w| w[0].end == w[1].start), "{start}+{span}/{chunk}: {parts:?}");
+                for part in &parts {
+                    let (first, last) = (start + part.start, start + part.end);
+                    assert!(part.len() <= chunk && !part.is_empty());
+                    if first % PAGE != 0 {
+                        assert!(last <= first.next_multiple_of(PAGE), "{start}+{span}/{chunk}: {first}..{last} crosses a page end");
+                    }
+                    assert!(last == end || last % PAGE == 0, "{start}+{span}/{chunk}: non-final {first}..{last} off a page boundary");
+                    cuteafd_core::prefill_seals(first..last, end).map_err(|e| anyhow::anyhow!("{first}..{last} of {end}: {e}"))?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
