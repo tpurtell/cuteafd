@@ -447,7 +447,9 @@ class APIClient(TextGenerator):
             **self.identity, "date": record["date"], "provider": raw.get("provider"),
             "rendered_reasoning": {"template_options": self.renderer.template_options(rendered_body),
                 "source": "documented Kimi K3 provider default max" if self.family in ("kimi_k3", "kimi_k31")
-                    and rendered_body != record["binding"]["request"] else "cached wire request"},
+                    and rendered_body != record["binding"]["request"]
+                    else "local template pin, not sent to the provider" if self.renderer.template_kwargs
+                    else "cached wire request"},
             "response_model": raw.get("model"), "response_id": raw.get("id"),
             "usage": raw.get("usage"), "finish_reason": choice.get("finish_reason"),
             "reasoning_content": reasoning, "content": message.get("content") or "",

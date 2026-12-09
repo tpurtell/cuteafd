@@ -158,3 +158,24 @@ def test_tool_declaration_call_and_response_round_trip(renderer):
         prompt + "<role>HUMAN</role>U" + END + "<role>ASSISTANT</role>\n<think>R</think>" + calls + "\n" + calls + END
         + "<role>OBSERVATION</role>\n<tool_response>\none\n</tool_response>\n<tool_response>\ntwo\n</tool_response>" + END
         + "<role>ASSISTANT</role>\n<think>")
+
+
+def test_provenance_labels_pinned_template_variables_as_local(tmp_path):
+    from fidelity_generation import APIClient
+    key = tmp_path / "key"
+    key.write_text("k")
+    key.chmod(0o600)
+    pinned = Recorder()
+    pinned.encode = lambda text, **kw: list(text.encode())
+    pinned.decode = lambda ids, **kw: bytes(ids).decode()
+    pinned.apply_chat_template = lambda messages, tools=None, tokenize=False, add_generation_prompt=False, **kw: (
+        "".join(m["role"] + ":" + (m.get("content") or "") for m in messages) + ("assistant:" if add_generation_prompt else ""))
+    client = APIClient(ChatRenderer(pinned, template_kwargs=KWARGS), tmp_path / "cache", checkpoint="m", family="ling3",
+                       base="http://127.0.0.1:1", model="m", key_file=key)
+    request = {"model": "m", "messages": [{"role": "user", "content": "x"}], "max_tokens": 8}
+    raw = {"id": "r", "model": "m", "provider": "DeepInfra", "choices": [{"finish_reason": "stop",
+           "message": {"role": "assistant", "content": "A", "reasoning": "R"}}]}
+    client.request = lambda body: raw
+    provenance = client(request)["generation_provenance"]
+    assert provenance["rendered_reasoning"]["source"] == "local template pin, not sent to the provider"
+    assert provenance["rendered_reasoning"]["template_options"] == KWARGS
