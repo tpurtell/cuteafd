@@ -757,7 +757,7 @@ mod tests {
         quarantined: std::cell::RefCell<Vec<i32>>,
     }
     struct PoolState {
-        pool: cuteafd_engine::prefix::DraftPagePool,
+        draft_pool: cuteafd_engine::prefix::DraftPagePool,
         bindings: Vec<Option<cuteafd_engine::prefix::DraftBinding>>,
     }
     impl PoolState {
@@ -766,7 +766,7 @@ mod tests {
         }
         fn discard(&mut self, slot: usize) -> Result<()> {
             if let Some(binding) = self.bindings[slot].take() {
-                self.pool.release(binding)?;
+                self.draft_pool.release(binding)?;
             }
             Ok(())
         }
@@ -776,7 +776,7 @@ mod tests {
         fn new(pages: usize, slots: usize, context: usize) -> Rc<Self> {
             let pool = cuteafd_engine::prefix::DraftPagePool::new(pages * 64, slots, context, LAYOUT).unwrap();
             Rc::new(Self {
-                state: std::cell::RefCell::new(PoolState { pool, bindings: vec![None; slots] }),
+                state: std::cell::RefCell::new(PoolState { draft_pool: pool, bindings: vec![None; slots] }),
                 block: 8,
                 log: Default::default(),
                 fail_bind: Default::default(),
@@ -789,19 +789,19 @@ mod tests {
             self.log.borrow_mut().push(call);
         }
         fn free(&self) -> usize {
-            self.state.borrow().pool.free()
+            self.state.borrow().draft_pool.free()
         }
         /// Canonical producer rows: reserve then commit every row (an accepted step).
         fn write(&self, slot: usize, rows: usize) -> Result<()> {
             let mut state = self.state.borrow_mut();
             let binding = state.binding(slot)?;
-            let start = state.pool.frontier(binding)?.1;
-            let reservation = state.pool.reserve(binding, start, rows)?;
-            Ok(state.pool.commit(reservation, rows)?)
+            let start = state.draft_pool.frontier(binding)?.1;
+            let reservation = state.draft_pool.reserve(binding, start, rows)?;
+            Ok(state.draft_pool.commit(reservation, rows)?)
         }
         fn table(&self, slot: usize) -> Vec<i32> {
             let state = self.state.borrow();
-            state.pool.committed_page_table(state.binding(slot).unwrap()).unwrap()
+            state.draft_pool.committed_page_table(state.binding(slot).unwrap()).unwrap()
         }
     }
     impl DraftPages for PoolPages {
@@ -810,18 +810,18 @@ mod tests {
         }
         fn reservation(&self, slot: usize) -> Option<DraftDemand> {
             let state = self.state.borrow();
-            state.pool.reservation(state.binding(slot).ok()?, self.block).ok()
+            state.draft_pool.reservation(state.binding(slot).ok()?, self.block).ok()
         }
         fn reservable(&self) -> Option<usize> {
-            Some(self.state.borrow().pool.reservable())
+            Some(self.state.borrow().draft_pool.reservable())
         }
         fn lifetime_rows(&self) -> Option<usize> {
-            Some(self.state.borrow().pool.lifetime_rows(self.block))
+            Some(self.state.borrow().draft_pool.lifetime_rows(self.block))
         }
         fn admit_pages(&self, slot: usize, end: usize) -> Result<()> {
             let mut state = self.state.borrow_mut();
             let binding = state.binding(slot)?;
-            state.pool.admit(binding, end, self.block)?;
+            state.draft_pool.admit(binding, end, self.block)?;
             self.note("draft.admit");
             if self.fail_admit.get() {
                 self.note("!admit");
@@ -832,50 +832,50 @@ mod tests {
         fn capture_pages(&self, slot: usize, frontier: usize, write_frontier: usize) -> Result<DraftPageAttachment> {
             let mut state = self.state.borrow_mut();
             let binding = state.binding(slot)?;
-            ensure!(state.pool.frontier(binding)?.1 == frontier, "frontier differs");
-            let (snapshot, _) = state.pool.capture_writable(binding, write_frontier)?;
-            Ok(state.pool.attachment(snapshot)?)
+            ensure!(state.draft_pool.frontier(binding)?.1 == frontier, "frontier differs");
+            let (snapshot, _) = state.draft_pool.capture_writable(binding, write_frontier)?;
+            Ok(state.draft_pool.attachment(snapshot)?)
         }
         fn pages_valid(&self, attachment: &DraftPageAttachment) -> bool {
-            self.state.borrow().pool.check_attachment(attachment).is_ok()
+            self.state.borrow().draft_pool.check_attachment(attachment).is_ok()
         }
         fn pages_revocable(&self, attachment: &DraftPageAttachment) -> bool {
-            self.state.borrow().pool.snapshot_revocable(attachment.snapshot)
+            self.state.borrow().draft_pool.snapshot_revocable(attachment.snapshot)
         }
         fn retain_pages(&self, attachment: &DraftPageAttachment) -> Result<()> {
             let mut state = self.state.borrow_mut();
-            state.pool.check_attachment(attachment)?;
-            Ok(state.pool.retain_snapshot(attachment.snapshot)?)
+            state.draft_pool.check_attachment(attachment)?;
+            Ok(state.draft_pool.retain_snapshot(attachment.snapshot)?)
         }
         fn release_pages(&self, attachment: &DraftPageAttachment) -> Result<()> {
             let mut state = self.state.borrow_mut();
-            state.pool.check_attachment(attachment)?;
-            Ok(state.pool.release_snapshot(attachment.snapshot)?)
+            state.draft_pool.check_attachment(attachment)?;
+            Ok(state.draft_pool.release_snapshot(attachment.snapshot)?)
         }
         fn promote_pages(&self, saved: &DraftPageAttachment) -> Result<DraftPageAttachment> {
-            Ok(self.state.borrow_mut().pool.promote(saved)?)
+            Ok(self.state.borrow_mut().draft_pool.promote(saved)?)
         }
         fn restore_pages(&self, slot: usize, attachment: &DraftPageAttachment, write_frontier: usize) -> Result<()> {
             let mut state = self.state.borrow_mut();
-            state.pool.check_attachment(attachment)?;
-            state.pool.pin_snapshot(attachment.snapshot)?;
+            state.draft_pool.check_attachment(attachment)?;
+            state.draft_pool.pin_snapshot(attachment.snapshot)?;
             state.discard(slot)?;
-            let (binding, _) = match state.pool.restore_writable(slot, attachment.snapshot, attachment.frontier,
+            let (binding, _) = match state.draft_pool.restore_writable(slot, attachment.snapshot, attachment.frontier,
                 write_frontier) {
                 Ok(restored) => restored,
                 Err(error) => {
-                    state.pool.unpin_snapshot(attachment.snapshot)?;
+                    state.draft_pool.unpin_snapshot(attachment.snapshot)?;
                     return Err(error.into());
                 }
             };
             state.bindings[slot] = Some(binding);
             self.note("draft.restore");
-            Ok(state.pool.unpin_snapshot(attachment.snapshot)?)
+            Ok(state.draft_pool.unpin_snapshot(attachment.snapshot)?)
         }
         fn reset_context(&self, slot: usize, origin: usize) -> Result<()> {
             let mut state = self.state.borrow_mut();
             state.discard(slot)?;
-            state.bindings[slot] = Some(state.pool.bind(slot, origin)?);
+            state.bindings[slot] = Some(state.draft_pool.bind(slot, origin)?);
             self.note("draft.bind");
             if self.fail_bind.get() {
                 self.note("!bind");
@@ -891,9 +891,9 @@ mod tests {
             self.note("draft.quarantine");
             let mut state = self.state.borrow_mut();
             if let Some(binding) = state.bindings.get(slot).copied().flatten() {
-                let table = state.pool.committed_page_table(binding).unwrap();
+                let table = state.draft_pool.committed_page_table(binding).unwrap();
                 self.quarantined.borrow_mut().extend(table);
-                state.pool.quarantine(binding).unwrap();
+                state.draft_pool.quarantine(binding).unwrap();
             }
         }
         fn page_bytes(&self) -> usize {
@@ -932,7 +932,7 @@ mod tests {
         let pages = PoolPages::new(64, 2, 4096);
         let draft = drafted(&pages);
         assert_eq!(draft.admission(128), Some(DraftDemand { origin: 128, headroom: 2, held: 0 }));
-        assert_eq!(draft.lifetime_rows(), Some(pages.state.borrow().pool.lifetime_rows(8)));
+        assert_eq!(draft.lifetime_rows(), Some(pages.state.borrow().draft_pool.lifetime_rows(8)));
         assert_eq!(draft.reservable(), Some(64));
         let p = placement(0, 0);
         draft.bind(&p)?;
@@ -995,7 +995,7 @@ mod tests {
         assert!(table[2] != source[2] && table[2] != attachment.pages[2].index as i32);
         // Continue with drafts: a proposal block, then an accepted step.
         pages.write(1, 9)?;
-        assert_eq!(pages.state.borrow().pool.frontier(pages.state.borrow().binding(1)?)?, (0, 138));
+        assert_eq!(pages.state.borrow().draft_pool.frontier(pages.state.borrow().binding(1)?)?, (0, 138));
         assert!(draft.valid(&attachment), "the snapshot is untouched by the continuation");
         draft.release(&attachment)?;
         assert!(!draft.valid(&attachment));
@@ -1326,14 +1326,14 @@ mod tests {
         assert!(forked.iter().all(|&page| cache.pool().refs(page) > 0));
         assert!(family.bind(&mut placement(1, 0)).is_err(), "the quarantined slot stays occupied");
         let mut state = pages.state.borrow_mut();
-        let later = state.pool.bind(2, 0)?;
-        let free = state.pool.free();
-        let reservation = state.pool.reserve(later, 0, free * 64)?;
-        let rows = state.pool.destinations(reservation)?;
+        let later = state.draft_pool.bind(2, 0)?;
+        let free = state.draft_pool.free();
+        let reservation = state.draft_pool.reserve(later, 0, free * 64)?;
+        let rows = state.draft_pool.destinations(reservation)?;
         assert!(rows.iter().all(|row| !held.contains(&((row / 64) as i32))),
             "a quarantined draft page was recycled");
-        state.pool.commit(reservation, free * 64)?;
-        assert!(state.pool.reserve(later, free * 64, 1).is_err(), "only the unquarantined pages exist");
+        state.draft_pool.commit(reservation, free * 64)?;
+        assert!(state.draft_pool.reserve(later, free * 64, 1).is_err(), "only the unquarantined pages exist");
         Ok(())
     }
 
@@ -1373,7 +1373,7 @@ mod tests {
         assert!(draft.restore(Some(&shifted), &p, 70).is_err(), "nonzero origin");
         assert!(draft.restore(None, &p, 70).is_err(), "no attachment past frontier 0");
         draft.restore(None, &placement(1, 0), 0)?;
-        assert_eq!(pages.state.borrow().pool.frontier(pages.state.borrow().binding(1)?)?, (0, 0));
+        assert_eq!(pages.state.borrow().draft_pool.frontier(pages.state.borrow().binding(1)?)?, (0, 0));
         draft.restore(Some(&attachment), &p, 70)?;
         let off = PrefixDraft::new(None);
         assert!(off.restore(Some(&attachment), &p, 70).is_err());
