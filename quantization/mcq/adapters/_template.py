@@ -22,6 +22,10 @@ is the smallest runnable one. Rules that every adapter keeps:
   projection, stored once at the expert width for every view) or ``native``
   (kept byte for byte and shared). ``audit`` fails on a tensor without a role
   and compares each layer's native leaves with the vendor module's own state.
+- A plain recipe (``core_widths=()``) has no core modules: every non-expert
+  tensor is ``native``, an FP8 core keeping its block scales. A routed expert's
+  FP8 block scales are ``expert`` tensors, read with its weight in the expert
+  group and never stored.
 - A lease's tensors are views of a buffer that is refilled after release: copy
   what you keep (``tensor.to(device, copy=True)``).
 - Each capture's rows are computed from the module as it stands, so later
@@ -171,7 +175,7 @@ class Adapter:
     # 4. Package metadata.
     def view_config(self, view, config, index) -> dict:
         """Family-specific edits to one view's ``config.json`` (already carrying the shared
-        ``quantization_config``); return it."""
+        ``quantization_config``); return it. ``view`` is ``"plain"`` for a plain package."""
         return config
 
     def expert_patterns(self) -> list[str]:

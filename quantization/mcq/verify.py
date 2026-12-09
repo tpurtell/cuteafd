@@ -15,6 +15,9 @@
   the engine's independent decode reference, bit for bit.
 - ``loader_views``: ``cuteafd plan --require-ready`` with the real loader on all
   four views; ``fp8-compact`` is derived from ``original`` at load.
+- ``plain_package`` / ``loader_plain``: a plain package (``plain.py``) against
+  the plan, the source (every native byte) and the writer's metadata, then one
+  ``cuteafd plan --require-ready``.
 
 Quant quality is still qualified only by the engine's generated-row verdict.
 Nothing here is a quality gate, and no weight byte is hashed.
@@ -27,11 +30,10 @@ import math
 import os
 from pathlib import Path
 import shutil
-import subprocess
 
 import torch
 
-from . import calibrate, encode, journal as journaling
+from . import calibrate, encode, journal as journaling, plain
 from .fork import REPOSITORY, fork_module
 from .writer import MANIFEST, VIEW_BITS, file_layout, package as mc_package, packed_specs, required_features
 
@@ -205,11 +207,7 @@ def package(adapter, plan, codebook, output, *, exhaustive=False):
         raise ValueError("unplanned or missing weight files in the package")
     reader, compared = Package(output, plan), 0
     try:
-        for filename in plan.files:
-            header = plan.headers[filename]
-            if (output / filename).stat().st_size != plan.sizes[filename] \
-                    or _pread(reader.fd(filename), 0, len(header)) != header:
-                raise ValueError(f"{filename} differs from its planned header or length")
+        _planned_files(output, plan, reader)
         for view in plan.views:
             index, _, _, bits = mc_package.mc_manifest.FILES[view]
             weights = json.loads((output / index).read_text())["weight_map"]
@@ -223,14 +221,7 @@ def package(adapter, plan, codebook, output, *, exhaustive=False):
                          [f"{module.name}.{suffix}" for suffix in packed_specs(codebook, module, width)])
                 if not set(names) <= weights.keys() or (module.expert and module.source in weights):
                     raise ValueError(f"{view} does not hold {module.name} as planned")
-        for module in plan.modules.values():
-            for bits in module.bits:
-                marker = codebook.marker(bits)
-                if marker is not None:
-                    stored = reader.read("shared" if module.expert else VIEW_BITS[bits],
-                                         f"{module.name}.{marker[0].removeprefix('.')}")
-                    if int(stored.view(torch.uint32).item()) != marker[1]:
-                        raise ValueError(f"{module.name} K{bits} codebook marker differs")
+        _markers(plan, codebook, reader)
         for (kind, name), entry in plan.entries.items():
             if name in adapter.inventory and kind in ("shared", "original"):
                 compared += _source_bytes(adapter, reader, entry, exhaustive)
@@ -239,6 +230,54 @@ def package(adapter, plan, codebook, output, *, exhaustive=False):
     return dict(layout=layout, views=list(plan.views), modules=len(plan.modules), weight_files=len(plan.files),
                 source_bytes_compared=compared, source_comparison="exhaustive" if exhaustive else "sampled",
                 required_features=required_features(codebook), fp8_source="original")
+
+
+def _planned_files(output, plan, reader):
+    for filename in plan.files:
+        header = plan.headers[filename]
+        if (output / filename).stat().st_size != plan.sizes[filename] \
+                or _pread(reader.fd(filename), 0, len(header)) != header:
+            raise ValueError(f"{filename} differs from its planned header or length")
+
+
+def _markers(plan, codebook, reader):
+    for module in plan.modules.values():
+        for bits in module.bits:
+            marker = codebook.marker(bits)
+            if marker is not None:
+                stored = reader.read("shared" if module.expert else VIEW_BITS[bits],
+                                     f"{module.name}.{marker[0].removeprefix('.')}")
+                if int(stored.view(torch.uint32).item()) != marker[1]:
+                    raise ValueError(f"{module.name} K{bits} codebook marker differs")
+
+
+def plain_package(adapter, plan, codebook, output):
+    """Check a complete plain package: the layout rule, discovery as the loader reads it, every
+    header and the index against the plan, codebook markers, every native byte against the
+    source, the dropped expert tensors, and the metadata against the writer's."""
+    output = Path(output)
+    layout = file_layout.require_snapshot_layout(output, what="plain package")
+    discovered = plain.discover(output)
+    if set(discovered.weight_map.values()) != set(plan.files):
+        raise ValueError("unplanned or missing weight files in the package")
+    kept = {name for name in adapter.inventory if adapter.role(name) != "expert"}
+    if kept != discovered.native.keys():
+        raise ValueError("the native tensors differ from the source tensors the adapter keeps: "
+                         f"{sorted(kept ^ discovered.native.keys())[:4]}")
+    if discovered.weight_map != plan.weight_map():
+        raise ValueError("the index differs from the plan")
+    if discovered.storage.keys() != plan.modules.keys():
+        raise ValueError("the storage map differs from the planned modules")
+    reader = Package(output, plan)
+    try:
+        _planned_files(output, plan, reader)
+        _markers(plan, codebook, reader)
+    finally:
+        reader.close()
+    return dict(kind="plain", layout=layout, discovered=discovered.summary(), modules=len(plan.modules),
+                weight_files=len(plan.files), source=plain.compare_source(discovered, adapter.source),
+                writer=plain.writer_agreement(discovered, adapter.document, codebook,
+                                              lambda config: adapter.view_config("plain", config, plain.PLAIN_INDEX)))
 
 
 def engine_reference(codebook):
@@ -294,15 +333,11 @@ def golden_modules(plan):
 
 def loader_views(plan, output, planner, arguments=()):
     """``cuteafd plan --require-ready`` on all four views with the real loader."""
-    plans = {}
-    for view in (*plan.views, "fp8-compact"):
-        command = [str(planner), "plan", str(output), *arguments, "--json", "--require-ready", "--core-view", view]
-        result = subprocess.run(command, capture_output=True, text=True, timeout=600)
-        plans[view] = dict(command=command, exit_code=result.returncode)
-        if result.returncode:
-            raise ValueError(f"loader refused the {view} view: {result.stderr.strip()[-2000:]}")
-        parsed = json.loads(result.stdout)
-        if (not parsed["fits"] or parsed["config_error"] or parsed["missing_shards"]
-                or parsed["numerics_deviations"] or parsed.get("hints")):
-            raise ValueError(f"the {view} view is not ready: {result.stdout.strip()[-2000:]}")
-    return plans
+    return {view: plain.ready([str(planner), "plan", str(output), *arguments, "--json", "--require-ready",
+                               "--core-view", view], f"{view} view")
+            for view in (*plan.views, "fp8-compact")}
+
+
+def loader_plain(output, planner, arguments=()):
+    """``cuteafd plan --require-ready`` once on a plain package: it has no views."""
+    return plain.loader(output, planner, arguments)

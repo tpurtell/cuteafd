@@ -3,7 +3,9 @@
 One recipe file names everything that decides the output: the adapter, the
 source snapshot path, one codebook, the expert width, the core widths, the
 panel revision, the pinned numerics contract and the output directory. Nothing
-else is configurable. The run root holds this run's journal, prefetch scratch,
+else is configurable. ``core_widths = []`` makes a plain package (routed
+experts in EXL3, the source's core kept byte for byte, no MC views); any other
+list makes an MC package with one compact view per width. The run root holds this run's journal, prefetch scratch,
 prepared corpus, preflight boundaries and receipts; it is orchestration.
 
 Order: ``corpus`` (render the panel), ``audit``, ``preflight`` (reference
@@ -45,7 +47,7 @@ class Recipe:
             raise ValueError(f"a recipe has exactly these keys: {', '.join(RECIPE_KEYS)}; "
                              f"got {', '.join(sorted(document))}")
         widths, bits, numerics = document["core_widths"], document["expert_bits"], document["numerics"]
-        if (not isinstance(widths, list) or not widths or any(type(width) is not int for width in widths)
+        if (not isinstance(widths, list) or any(type(width) is not int for width in widths)
                 or len(set(widths)) != len(widths) or type(bits) is not int
                 or not all(isinstance(document[key], str) and document[key]
                            for key in ("adapter", "source", "codebook", "panel_revision", "output"))):
@@ -99,6 +101,16 @@ def _pilot(adapter_class, source, recipe, layers):
     return adapter.units()[:1 + layers]
 
 
+def _plan(recipe, adapter, codebook):
+    """The file plan; a plain package exactly when the recipe asks for one."""
+    from . import writer
+    plan = writer.Plan(adapter, codebook)
+    if plan.plain != (not recipe.core_widths):
+        raise ValueError(f"core widths {list(recipe.core_widths)} but the adapter plans "
+                         f"{'no' if plan.plain else 'a'} quantized core")
+    return plan
+
+
 def _identity(recipe, root, source, adapter, **scope):
     """Everything that decides the numbers: source, corpus, recipe, contract, the fork and the
     adapter's vendor pins, and the numeric source files. ``scope`` adds a run's unit list."""
@@ -136,20 +148,21 @@ def corpus(recipe, root, panel):
 def audit(recipe, root, *, layers=None):
     """Roles for every source tensor, the planned files and the working set. Reads headers only."""
     import torch
-    from . import adapters, encode, profiles, writer
+    from . import adapters, encode, profiles
     adapter_class, source = adapters.load(recipe.adapter), _source(recipe)
     prompts = []
     if (Path(root) / "corpus/manifest.json").exists():
         prompts = [torch.tensor(row["input_ids"]) for row in _records(root, recipe, "calibration")[0]]
     adapter = adapter_class(source, prompts, units=_pilot(adapter_class, source, recipe, layers), **_options(recipe))
     report = adapter.audit()
-    plan = writer.Plan(adapter, encode.ForkCodec(recipe.codebook).codebook)
+    plan = _plan(recipe, adapter, encode.ForkCodec(recipe.codebook).codebook)
     stacks = {}
     for filename in plan.files:
         row = stacks.setdefault(plan.stacks[filename], dict(files=0, bytes=0))
         row["files"] += 1
         row["bytes"] += plan.sizes[filename]
-    report.update(views=list(plan.views), output_bytes=plan.total_bytes, stacks=stacks,
+    report.update(kind="plain" if plan.plain else "mc", views=list(plan.views), output_bytes=plan.total_bytes,
+                  stacks=stacks,
                   working_set=adapter.working_set(profiles.profile(recipe.contract().host_class).workers)
                   if prompts else None)
     return report
@@ -209,7 +222,7 @@ def run(recipe, root, *, device, layers=None, workers=None, witness=False, budge
     adapter.audit()
     contract, codec = recipe.contract(), encode.ForkCodec(recipe.codebook)
     profile = profiles.profile(contract.host_class)
-    plan = writer.Plan(adapter, codec.codebook)
+    plan = _plan(recipe, adapter, codec.codebook)
     identity = _identity(recipe, root, source, adapter, units=adapter.units())
     provenance = dict(schema="cuteafd-mcq-v1", identity=journaling.digest(identity),
                       source=dict(repo=source.repo, revision=source.revision), fork=identity["fork"],
@@ -245,14 +258,15 @@ def run(recipe, root, *, device, layers=None, workers=None, witness=False, budge
 
 def verify(recipe, root, *, device, layers=None, planner=None, plan_arguments=(), exhaustive=False):
     """Held-out bars from packed bytes; for a complete package also format, source bytes, the
-    golden decode and, with ``planner``, the real loader on all four views."""
+    golden decode and, with ``planner``, the real loader: on all four MC views, or once on a
+    plain package (whose native bytes are always compared exhaustively)."""
     import torch
-    from . import adapters, encode, journal as journaling, verify as verifying, writer
+    from . import adapters, encode, journal as journaling, verify as verifying
     root = Path(root).resolve()
     adapter_class, source = adapters.load(recipe.adapter), _source(recipe)
     codec = encode.ForkCodec(recipe.codebook)
     subject = adapter_class(source, [], units=_pilot(adapter_class, source, recipe, layers), **_options(recipe))
-    plan = writer.Plan(subject, codec.codebook)
+    plan = _plan(recipe, subject, codec.codebook)
     _require_preflight(root, journaling.digest(_identity(recipe, root, source, subject)))
     records, _ = _records(root, recipe, "heldout")
     probes = [torch.as_tensor(ids) for ids in subject.probes(records)]
@@ -260,13 +274,16 @@ def verify(recipe, root, *, device, layers=None, planner=None, plan_arguments=()
     report = dict(status="pilot-passed", output=str(recipe.output), source=source.identity(), loader="not run",
                   heldout=verifying.heldout(probe, plan, codec, recipe.output, root, device=device))
     if subject.complete:
-        report["package"] = verifying.package(subject, plan, codec.codebook, recipe.output, exhaustive=exhaustive)
+        report["package"] = (verifying.plain_package(subject, plan, codec.codebook, recipe.output) if plan.plain
+                             else verifying.package(subject, plan, codec.codebook, recipe.output,
+                                                    exhaustive=exhaustive))
         report["golden_decode"] = [verifying.golden_decode(plan, codec.codebook, recipe.output, module, bits,
                                                            device=device)
                                    for module, bits in verifying.golden_modules(plan)]
         report["status"] = "loader-pending"
         if planner is not None:
-            report["loader"] = verifying.loader_views(plan, recipe.output, planner, plan_arguments)
+            report["loader"] = (verifying.loader_plain(recipe.output, planner, plan_arguments) if plan.plain
+                                else verifying.loader_views(plan, recipe.output, planner, plan_arguments))
             report["status"] = "passed"
     journaling.atomic_json(root / "verification.json", report)
     return report
@@ -284,10 +301,11 @@ def main(argv=None):
     parser.add_argument("--workers", type=int, help="run: expert slot workers (default: the memory profile's)")
     parser.add_argument("--witness", action="store_true",
                         help="run: record raw Hessian, route and boundary digests per layer (determinism matrix)")
-    parser.add_argument("--planner", type=Path, help="verify: the cuteafd binary for the four-view loader check")
+    parser.add_argument("--planner", type=Path, help="verify: the cuteafd binary for the loader check")
     parser.add_argument("--plan-args", default="", help="verify: layout arguments passed to cuteafd plan")
     parser.add_argument("--exhaustive", action="store_true",
-                        help="verify: compare every native byte with the source, not its first and last megabyte")
+                        help="verify: compare every native byte with the source, not its first and last "
+                             "megabyte (always, for a plain package)")
     args = parser.parse_args(argv)
     recipe = Recipe.load(args.recipe)
     args.root.mkdir(parents=True, exist_ok=True)

@@ -1,4 +1,15 @@
-"""The MC package writer: every file planned before the first byte, appended in place.
+"""The package writer: every file planned before the first byte, appended in place.
+
+Two package kinds, chosen by the recipe's core widths:
+
+- MC (``core_widths`` non-empty): the ``original`` view plus one compact view
+  per core width, discovered through ``cuteafd-mc.json``.
+- plain (``core_widths = []``, D1 #515): routed experts in EXL3 at the expert
+  width, every other tensor the source's own bytes (an FP8 core keeps its
+  ``weight_scale_inv`` block scales; a routed expert's FP8 scales are dropped
+  with its weight). One view: ``config.json`` names
+  ``quantize_config.json:tensor_storage`` and the loader discovers the rest
+  from the safetensors headers. No ``cuteafd-mc.json`` and no view files.
 
 The plan follows ``file_layout`` (ask #132): routed experts at most one file
 per layer, core at most one file per layer and stack, files of 2 to 5 GB
@@ -13,7 +24,7 @@ finish, committed when the layer seals, truncated to the committed length on
 recovery. Nothing is written twice and nothing is read back. The package is on
 disk once.
 
-The only SHA-256 here are the ``cuteafd-mc-v1`` format fields over names and
+The only SHA-256 here are the MC ``cuteafd-mc-v1`` format fields over names and
 the small metadata files (``shared_inventory_sha256``, ``metadata_sha256``,
 ``fingerprint``), computed from the bytes in hand as they are written. No
 weight byte is hashed with SHA-256: the format's per-layer weight digests
@@ -45,6 +56,8 @@ VIEW_BITS = {8: "k8-compact", 6: "k6-compact"}
 DTYPE_CODES = {"int16": "I16", "float16": "F16", "int32": "I32", "float32": "F32", "bfloat16": "BF16"}
 ERROR_CSV = "per-module-errors.csv"
 MANIFEST = package.mc_manifest.MANIFEST
+PLAIN_INDEX, PLAIN_CONFIG, PLAIN_QUANTIZE = "model.safetensors.index.json", "config.json", "quantize_config.json"
+PLAIN_STORAGE = f"{PLAIN_QUANTIZE}:tensor_storage"
 
 
 def packed_specs(codebook, module, bits):
@@ -100,16 +113,24 @@ class Entry:
 
 
 class Plan:
-    """Every output file, tensor and offset, from the adapter's geometry alone."""
+    """Every output file, tensor and offset, from the adapter's geometry alone.
+
+    An adapter without quantized core modules (the recipe's ``core_widths = []``)
+    plans a plain package: ``views`` is empty and every tensor is shared.
+    """
 
     def __init__(self, adapter, codebook, *, min_bytes=file_layout.MIN_FILE_BYTES,
                  max_bytes=file_layout.MAX_FILE_BYTES):
         widths = tuple(dict.fromkeys(bits for unit in adapter.units() for module in adapter.modules(unit)
                                      if not module.expert for bits in module.bits))
-        if not widths or set(widths) - VIEW_BITS.keys():
+        self.plain = not widths
+        if self.plain:
+            self.views, self.upstream = (), None
+        elif set(widths) - VIEW_BITS.keys():
             raise ValueError(f"core widths must be drawn from {sorted(VIEW_BITS)}: {widths}")
-        self.views = ("original", *(VIEW_BITS[bits] for bits in sorted(widths, reverse=True)))
-        self.upstream = VIEW_BITS[widths[0]]
+        else:
+            self.views = ("original", *(VIEW_BITS[bits] for bits in sorted(widths, reverse=True)))
+            self.upstream = VIEW_BITS[widths[0]]
         entries, self.modules = [], {}
         seen = set()
         for unit in adapter.units():
@@ -120,11 +141,15 @@ class Plan:
                 role = adapter.role(extent.name)
                 if role == "expert":
                     raise ValueError(f"routed expert in a core read unit: {extent.name}")
+                if role == "core" and self.plain:
+                    raise ValueError(f"a plain package keeps every core tensor native: {extent.name} is core")
                 entries.append(Entry("original" if role == "core" else "shared", extent.name, extent.dtype,
                                      tuple(extent.shape), extent.nbytes, unit))
             for module in adapter.modules(unit):
                 if module.name in self.modules or (not module.expert and module.source not in seen):
                     raise ValueError(f"module is planned twice or its source is never read: {module.name}")
+                if self.plain and not module.expert:
+                    raise ValueError(f"a plain package quantizes routed experts only: {module.name}")
                 self.modules[module.name] = module
                 for bits in module.bits:
                     kind = "shared" if module.expert else VIEW_BITS[bits]
@@ -169,13 +194,14 @@ class Plan:
         self.files = sorted(files)
         self.units = adapter.units()
 
-    def weight_map(self, view):
+    def weight_map(self, view=None):
+        """The view's index; a plain package's single index is ``weight_map()``."""
         return {name: entry.file for (kind, name), entry in self.entries.items() if kind in ("shared", view)}
 
     def core_tensors(self, view):
         return sorted(name for kind, name in self.entries if kind == view)
 
-    def payload(self, view):
+    def payload(self, view=None):
         return sum(entry.nbytes for (kind, _), entry in self.entries.items() if kind in ("shared", view))
 
     @property
@@ -196,6 +222,47 @@ def required_features(codebook):
     return [] if codebook.name in package.CODEBOOK_MULTIPLIERS else [f"exl3-codebook-{codebook.name}"]
 
 
+def storage_entry(codebook, module, bits):
+    """One module's ``tensor_storage`` record: what the loader reads for it."""
+    tensors = {f"{module.name}.{suffix}": dict(torch_dtype=package.DTYPES[dtype], shape=shape)
+               for suffix, (dtype, shape) in packed_specs(codebook, module, bits).items()}
+    geometry = dict(bits=bits, in_features=module.in_features, out_features=module.out_features,
+                    stored_out_features=module.stored_out_features)
+    return package.tensor_storage_entry(geometry, tensors, side=1,
+                                        **{"mcg_multiplier": None, **codebook_fields(codebook, bits)})
+
+
+def plain_metadata(document, codebook, *, bits, tensor_storage, retained, provenance, module_include, weight_map,
+                   total_size, view_config=lambda config: config):
+    """The bytes of a plain package's index, ``config.json`` and ``quantize_config.json``.
+
+    ``document`` is the source ``config.json``. Its ``quantization_config`` (an
+    FP8 source's block contract) becomes ``native_quantization_config`` in both
+    declarations: it describes the native core the package keeps. The rest of
+    the declaration is the one GPTQModel writes for an MC view without a core
+    width.
+    """
+    name = codebook.name
+    declaration = dict(quant_method="exl3", format="exl3", codebook=name, per_module_metadata=PLAIN_STORAGE)
+    multiplier = package.CODEBOOK_MULTIPLIERS.get(name)
+    if multiplier is not None:
+        declaration["codebook_multiplier"] = multiplier
+    config = deepcopy(document)
+    native = config.pop("quantization_config", None)
+    config["quantization_config"] = declaration
+    metadata = package.quantize_config_for_view(declaration, tensor_storage=tensor_storage,
+                                                retained_native_tensors=retained, provenance=provenance)
+    metadata, config = package.gptqmodel_mc_view(config, metadata, bits=bits, module_include=module_include,
+                                                 codebook=name)
+    if native is not None:
+        config["quantization_config"]["native_quantization_config"] = deepcopy(native)
+    config = view_config(config)
+    metadata.update(config["quantization_config"])
+    documents = {PLAIN_INDEX: dict(metadata=dict(total_size=total_size), weight_map=weight_map),
+                 PLAIN_CONFIG: config, PLAIN_QUANTIZE: metadata}
+    return {filename: (canonical(document) + "\n").encode() for filename, document in documents.items()}
+
+
 class Writer:
     """The causal pass's sink, and the package's metadata once every unit has sealed."""
 
@@ -204,7 +271,7 @@ class Writer:
             raise ValueError("the journal was opened with a different file plan")
         source = adapter.source
         if not source.repo or not source.revision:
-            raise ValueError("an MC package needs its pinned source repository and revision")
+            raise ValueError("a package needs its pinned source repository and revision")
         self.journal, self.plan, self.adapter, self.codebook = journal, plan, adapter, codebook
         self.provenance = json.loads(canonical(provenance))
         self.metrics_dir = journal.root / "metrics"
@@ -269,15 +336,29 @@ class Writer:
 
     # Metadata.
     def _storage(self, module, bits):
-        tensors = {f"{module.name}.{suffix}": dict(torch_dtype=package.DTYPES[dtype], shape=shape)
-                   for suffix, (dtype, shape) in packed_specs(self.codebook, module, bits).items()}
-        geometry = dict(bits=bits, in_features=module.in_features, out_features=module.out_features,
-                        stored_out_features=module.stored_out_features)
-        return package.tensor_storage_entry(geometry, tensors, side=1,
-                                            **{"mcg_multiplier": None, **codebook_fields(self.codebook, bits)})
+        return storage_entry(self.codebook, module, bits)
+
+    def _build_plain_metadata(self):
+        """The plain package's index, config and storage map: no manifest, no views."""
+        plan, modules = self.plan, list(self.plan.modules.values())
+        widths = sorted({module.bits[0] for module in modules})
+        if len(widths) > 1:
+            raise ValueError(f"routed experts must share one width: {widths}")
+        if self.adapter.complete and not modules:
+            raise ValueError("a plain package quantizes routed experts, and none are planned")
+        retained = {entry.name: dict(dtype=entry.dtype, shape=list(entry.shape))
+                    for entry in plan.entries.values() if entry.name in self.adapter.inventory}
+        return plain_metadata(
+            self.adapter.document, self.codebook, bits=widths[0] if widths else None,
+            tensor_storage={module.name: self._storage(module, module.bits[0]) for module in modules},
+            retained=retained, provenance=self.provenance, module_include=self.adapter.expert_patterns(),
+            weight_map=plan.weight_map(), total_size=plan.payload(),
+            view_config=lambda config: self.adapter.view_config("plain", config, PLAIN_INDEX))
 
     def _build_metadata(self):
         """The bytes of every per-view metadata file and of the discovery manifest."""
+        if self.plan.plain:
+            return self._build_plain_metadata()
         plan, name = self.plan, self.codebook.name
         modules = list(plan.modules.values())
         core = [module for module in modules if not module.expert]
@@ -361,22 +442,30 @@ class Writer:
         return text.getvalue().encode()
 
     def finalize(self):
-        """Write indexes, configs, per-module errors, assets and the manifest (last). Idempotent."""
+        """Write indexes, configs, per-module errors, assets and the discovery file last: the MC
+        manifest, or a plain package's ``config.json``. Idempotent."""
         journal, plan = self.journal, self.plan
         if not self.adapter.complete or journal.sealed != plan.units:
             raise ValueError("only a complete pass over every unit becomes a package")
         if journal.committed() != plan.sizes:
             raise ValueError("committed file lengths differ from the plan")
         documents = dict(self._metadata)
-        manifest = documents.pop(MANIFEST)
+        last = PLAIN_CONFIG if plan.plain else MANIFEST
+        discovery = documents.pop(last)
         documents[ERROR_CSV] = self._error_csv()
         for asset in self.adapter.assets:
+            if asset in documents or asset == last:
+                raise ValueError(f"a source asset would replace package metadata: {asset}")
             documents[asset] = (self.adapter.source.snapshot / asset).read_bytes()
         if documents.keys() & set(plan.files):
             raise ValueError("a metadata file would replace a weight file")
-        for filename, data in (*documents.items(), (MANIFEST, manifest)):
+        for filename, data in (*documents.items(), (last, discovery)):
             self._write(filename, data)
         fsync_directory(journal.output)
+        if plan.plain:
+            return dict(status="complete", output=str(journal.output), kind="plain", weight_files=len(plan.files),
+                        weight_bytes=plan.total_bytes, payload_bytes=plan.payload(),
+                        metadata_files=sorted([*documents, last]))
         return dict(status="complete", output=str(journal.output), views=list(plan.views),
                     weight_files=len(plan.files), weight_bytes=plan.total_bytes,
                     view_payload_bytes={view: plan.payload(view) for view in plan.views},
