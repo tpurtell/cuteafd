@@ -46,6 +46,7 @@ pub(crate) struct Prepared<'a> {
     pub eos: Vec<u32>,
     pub inputs: MiniInputs,
     pub admitted: AdmittedMini,
+    private_swa_contract: Option<cuteafd_loader::placement::planner::Contract>,
     pub runtime: RuntimeInventory,
     pub module_pins: Vec<cuteafd_ffi::fp8_moe::Fp8MoeModule>,
 }
@@ -226,7 +227,7 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
         expert_usage: options.expert_usage,
         resident_weight_limit: options.resident_weights,
     };
-    let (inputs,admitted,private)=if let Some(revision)=bms_revision {
+    let (inputs,admitted,private,private_swa_contract)=if let Some(revision)=bms_revision {
         let candidate=cuteafd_loader::families::inkling2_mini::admission::gather_bms_with_weights(&request,selected_weights,revision)?;
         let req=shared::request(candidate.inputs().context,options.pool_tokens,candidate.inputs().routed.len(),
             options.prefill,cuteafd_loader::placement::planner::Operation::Serving,candidate.inputs().resident_weight_limit);
@@ -239,17 +240,18 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
         ensure!(solved.inputs().code==0 && matches!(budget.baseline,cuteafd_loader::placement::planner::Baseline::Forecast {occupied:0,..})
             && (occupied==0 && named.is_empty() || named.len()==1 && named[0].bytes==occupied),
             "Mini BMS preloaded code not charged exactly once");
-        (solved.inputs().clone(),solved.admitted().clone(),Some(solved))
+        (solved.inputs().clone(),solved.admitted().clone(),Some(solved),None)
     } else {
         let inputs = gather_with_weights(&request, selected_weights)?;
         let placement_request = shared::request(
             inputs.context,options.pool_tokens,inputs.routed.len(),options.prefill,
             cuteafd_loader::placement::planner::Operation::Serving,inputs.resident_weight_limit,
         );
-        let admitted = if options.qualify_fp8_swa {
-            inputs.admit_fp8_swa_candidate(placement_request, &manifest, programs)?
-        } else { inputs.admit(placement_request)? };
-        (inputs,admitted,None)
+        let (admitted,contract) = if options.qualify_fp8_swa {
+            let (admitted,contract) = inputs.admit_fp8_swa_candidate(placement_request, &manifest, programs)?;
+            (admitted,Some(contract))
+        } else { (inputs.admit(placement_request)?,None) };
+        (inputs,admitted,None,contract)
     };
     let sampled_free = [sample.free_bytes];
     runtime.record("inkling2_mini", &sampled_free);
@@ -258,7 +260,7 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
         cuteafd_bench::context::set_resolved("max-context-tokens", &admitted.solved.served_context().to_string());
         cuteafd_bench::context::set_resolved("decode-rows", &options.decode_rows.to_string());
     }
-    Ok((Prepared {kernels,encoding,eos,inputs,admitted,runtime,module_pins},private))
+    Ok((Prepared {kernels,encoding,eos,inputs,admitted,private_swa_contract,runtime,module_pins},private))
 }
 
 pub(crate) fn whole<'a>(
@@ -327,6 +329,7 @@ pub(crate) fn whole<'a>(
         encoding,
         inputs,
         admitted,
+        private_swa_contract,
         module_pins,
         ..
     } = prepared;
@@ -439,7 +442,9 @@ pub(crate) fn whole<'a>(
     let mut census = crate::shared::memory::receipts::Census::default();
     execution.requests.allocation_receipts(&mut inventory, &mut census, devices)?;
     execution.head.inventory(&mut inventory, "inkling2_mini.head")?;
-    super::admission::reconcile_requests(&admitted.solved, &inputs, &inventory.receipts)?;
+    ensure!(private_swa_contract.is_some() == options.qualify_fp8_swa,
+        "private FP8 SWA reconciliation contract does not match startup mode");
+    super::admission::reconcile_requests(&admitted.solved, &inputs, private_swa_contract.as_ref(), &inventory.receipts)?;
 
     let graph_keys = cuteafd_loader::serving_capacity::inkling2_mini_graphs::KeySpace::for_config(
         inputs.sequences,

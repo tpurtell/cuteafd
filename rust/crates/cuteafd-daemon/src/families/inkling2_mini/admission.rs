@@ -1,13 +1,17 @@
 //! Runtime allocation reconciliation against solved `MiniInputs` admission.
 use anyhow::{ensure, Context as _, Result};
 use cuteafd_loader::placement::{
-    families::inkling2_mini::MiniInputs,
-    planner::{ComponentKind, Location, Receipt, Recipe, ResolvedPlan},
+    planner::{ComponentKind, Contract, Location, Receipt, Recipe, ResolvedPlan},
 };
 use std::collections::BTreeMap;
 
-pub(crate) fn reconcile_requests(plan: &ResolvedPlan, inputs: &MiniInputs, receipts: &[Receipt]) -> Result<()> {
-    let contract = inputs.prepare(&plan.request)?;
+pub(crate) fn reconcile_requests(plan: &ResolvedPlan, inputs: &impl Recipe,
+    private_swa_contract: Option<&Contract>, receipts: &[Receipt]) -> Result<()> {
+    let public_contract;
+    let contract = match private_swa_contract {
+        Some(contract) => contract,
+        None => { public_contract = inputs.prepare(&plan.request)?; &public_contract }
+    };
     let selected = |id: &str| {
         id.starts_with("inkling2_mini.cache.")
             || id.starts_with("inkling2_mini.kv.")
@@ -82,4 +86,15 @@ pub(crate) fn reconcile_requests(plan: &ResolvedPlan, inputs: &MiniInputs, recei
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fp8_swa_private_reconciliation_uses_captured_mini_contract() -> Result<()> {
+        use crate::families::inkling2::admission::tests::{assert_private_swa_reconcile,PublicSwaRecipe};
+        assert_private_swa_reconcile("inkling2_mini",|plan,contract,receipts|
+            reconcile_requests(plan,&PublicSwaRecipe("inkling2_mini"),contract,receipts))
+    }
 }

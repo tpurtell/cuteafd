@@ -198,20 +198,33 @@ impl MiniInputs {
     /// Require the selected raw + attached native role before using the same
     /// physical recipe/solver with only the candidate-format gate relaxed.
     pub fn admit_fp8_swa_candidate(&self, request: Request, manifest: &serde_json::Value,
-        programs: &cuteafd_ffi::programs::Programs<'_>) -> Result<AdmittedMini, Refusal> {
+        programs: &cuteafd_ffi::programs::Programs<'_>) -> Result<(AdmittedMini, Contract), Refusal> {
         if self.swa_format != cuteafd_core::GqaRowServingLayout::Fp8 || self.kv_format.bms_layout().is_some() {
             return Err(invalid("private FP8 SWA candidate requires FP8 rings and non-BMS global pages"));
         }
         let parts = 1;
         crate::families::inkling2::require_fp8_swa_linked_programs(manifest,programs,true,parts,self.decode_rows as usize)
             .map_err(invalid)?;
-        struct Candidate<'a>(&'a MiniInputs);
-        impl Recipe for Candidate<'_> {
-            fn prepare(&self, request: &Request) -> Result<Contract, Refusal> {
-                self.0.prepare_target_impl(request, None, true)
-            }
-        }
-        self.admit_with_recipe(request, &Candidate(self))
+        self.admit_fp8_swa_contract(request)
+    }
+
+    /// Capture the exact raw contract the guarded recipe returned to the
+    /// sampled-baseline solver. Late physical reconciliation must not
+    /// reconstruct it through the ordinary public recipe.
+    fn admit_fp8_swa_contract(&self, request: Request) -> Result<(AdmittedMini, Contract), Refusal> {
+        let recipe = super::inkling2::CapturedSwaRecipe::new(|request: &Request| self.prepare_target_impl(request, None, true));
+        let admitted = self.admit_with_recipe(request, &recipe)?;
+        Ok((admitted, recipe.into_contract()?))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn admit_fp8_swa_fixture(&self, request: Request, manifest: &serde_json::Value)
+        -> Result<(AdmittedMini, Contract), Refusal> {
+        // A CPU fixture exercises the real private solver/contract capture;
+        // production alone must additionally prove the attached native table.
+        crate::families::inkling2::validate_fp8_swa_target_records(Some(manifest), true, 1, self.decode_rows as usize)
+            .map_err(invalid)?;
+        self.admit_fp8_swa_contract(request)
     }
 
     fn admit_with_recipe(&self, req: Request, recipe: &impl Recipe) -> Result<AdmittedMini, Refusal> {

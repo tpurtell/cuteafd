@@ -1106,6 +1106,57 @@ fn eager_expert_headers_classify_inventory_and_roles_without_payload_ownership()
 }
 
 #[test]
+fn fp8_swa_private_reconciliation_captures_small_tp1_tp2_physical_contract() -> anyhow::Result<()> {
+    use crate::families::inkling2::admission::{self, Coordinator, FactsRequest, SelectedWeights};
+    use crate::placement::families::inkling2 as shared;
+    use crate::placement::{AttentionPlacement, Onboard, ResidentWeights};
+    use crate::placement::planner::{Operation, PrefillShape, Recipe, ComponentKind};
+    use cuteafd_core::GqaRowServingLayout as L;
+    let (dir,config,_)=fixture_with_geometry(Fixture::Mxfp8,384,8,true);
+    let cfg=Inkling2Config::from_hf(&config)?;
+    let checkpoint=Checkpoint::open(dir.path())?;
+    let catalog=crate::read_expert_catalog(dir.path())?;
+    let manifest: serde_json::Value=serde_json::from_str(include_str!("../../../../tests/fixtures/inkling2_fp8_swa_records.json"))?;
+    let shape=PrefillShape {rows:256,waves:1};
+    for gpus in [1,2] {
+        let request=FactsRequest {
+            vision:plan::MediaMode::Off,vision_replicas:1,media_cache_bytes:None,
+            checkpoint:&checkpoint,catalog:&catalog,cfg:&cfg,kv_format:L::I8,swa_format:L::Fp8,drafter:None,
+            manifest_path:None,manifest:Some(manifest.clone()),
+            coordinator:Coordinator::Planned {cards:vec![crate::placement::CoordinatorCard::planned(96<<30,None);gpus]},
+            attention:AttentionPlacement::Heads,spark_ranks:2,spark_bytes:1<<40,
+            prefill:shape,decode_graphs:false,decode_rows:64,context_tokens:4096,pool_tokens:Some(8192),target_pool_tokens:None,
+            sequences:4,host:(512<<30,480<<30),host_cache_bytes:Some(512<<20),prefix_entries:8,prefix_mark_budget:2<<30,
+            replies:cuteafd_core::spark_reply::SparkReplyFormats::default(),
+            head:crate::plan::layout::LayoutOptions::default().bf16_target_head,expert_usage:false,
+            resident_weight_limit:ResidentWeights(u64::MAX),
+        };
+        let inputs=admission::gather_with_weights(&request,SelectedWeights::new(&checkpoint,&cfg,gpus,AttentionPlacement::Heads,false)?)?;
+        let req=shared::request(inputs.context,Some(8192),Onboard::Layers(0),shape,Operation::Serving,inputs.resident_weight_limit,request.replies);
+        assert!(inputs.prepare(&req).unwrap_err().to_string().contains("Inkling SWA"));
+        assert!(inputs.admit(req.clone()).is_err());
+        let (admitted,contract)=inputs.admit_fp8_swa_fixture(req,&manifest)?;
+        assert_eq!(inputs.swa_format,L::Fp8);
+        assert_eq!(admitted.solved.pool_tokens,8192);
+        shared::assert_captured_swa_curves(&contract,&admitted.solved,"inkling2")?;
+        let suffix=if gpus==2 {"_tp2"} else {""};
+        let name=format!("inkling2_local_attention_decode_fp8_v2_m64{suffix}");
+        let record=manifest["programs"].as_array().unwrap().iter().find(|p|p["name"]==name).unwrap();
+        let bytes=record["geometry"]["record_bytes"].as_u64().unwrap()*record["geometry"]["ring_rows"].as_u64().unwrap()
+            *cfg.local.iter().filter(|v|**v).count() as u64*inputs.sequences;
+        for rank in 0..gpus {
+            let id=format!("inkling2.cache.{rank}.active");
+            let active=contract.components.iter().find(|c|matches!(&c.kind,ComponentKind::Allocation {template,..} if template.id==id)).unwrap();
+            assert_eq!(active.bytes.0[0].bytes_at_first,bytes,"rank {rank}");
+        }
+        let mut missing=manifest.clone();
+        missing["programs"].as_array_mut().unwrap().retain(|p|p["name"]!=name);
+        assert!(inputs.admit_fp8_swa_fixture(admitted.solved.request.clone(),&missing).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn inkling_bms_private_full_solver_small_tp1_tp2() -> anyhow::Result<()> {
     use crate::families::inkling2::{admission::{self, Coordinator, FactsRequest, SelectedWeights},bms_plan};
     use crate::placement::families::inkling2 as shared;

@@ -276,6 +276,51 @@ fn mini_pre_weight_sample_is_one_owner_and_admits_the_forecast_plan() -> anyhow:
 }
 
 #[test]
+fn fp8_swa_private_reconciliation_captures_mini_physical_contract() -> anyhow::Result<()> {
+    use crate::families::inkling2_mini::admission::{self, Coordinator, FactsRequest, SelectedWeights};
+    use crate::placement::families::{inkling2::assert_captured_swa_curves, inkling2_mini as shared};
+    use crate::placement::planner::{Operation, PrefillShape, Recipe, ComponentKind};
+    use cuteafd_core::GqaRowServingLayout as L;
+    let (cfg,dir,checkpoint)=mini_test_checkpoint()?;
+    let input=PlanInput::open(dir.path())?;
+    let manifest: serde_json::Value=serde_json::from_str(include_str!("../../../../tests/fixtures/inkling2_fp8_swa_records.json"))?;
+    let shape=PrefillShape {rows:256,waves:1};
+    let request=FactsRequest {
+        vision:crate::plan::MediaMode::Off,vision_replicas:1,media_cache_bytes:None,
+        checkpoint:&checkpoint,catalog:input.expert_catalog()?,cfg:&cfg,kv_format:L::I8,swa_format:L::Fp8,
+        drafter:None,dflash:None,manifest_path:None,manifest:Some(manifest.clone()),
+        coordinator:Coordinator::Planned {card:crate::placement::CoordinatorCard::planned(96<<30,None)},
+        prefill:shape,decode_graphs:false,decode_rows:64,context_tokens:4096,pool_tokens:Some(8192),target_pool_tokens:None,
+        sequences:4,host:(512<<30,480<<30),host_cache_bytes:Some(512<<20),prefix_entries:8,prefix_mark_budget:2<<30,
+        head:crate::plan::layout::LayoutOptions::default().bf16_target_head,expert_usage:false,
+        resident_weight_limit:crate::placement::ResidentWeights(u64::MAX),
+    };
+    let inputs=admission::gather_with_weights(&request,SelectedWeights::new(&checkpoint,&cfg,false)?)?;
+    let req=shared::request(inputs.context,Some(8192),inputs.routed.len(),shape,
+        Operation::Serving,inputs.resident_weight_limit);
+    // This is the exact public reprepare error observed at physical startup.
+    assert!(inputs.prepare(&req).unwrap_err().to_string().contains("Inkling SWA"));
+    assert!(inputs.admit(req.clone()).is_err());
+    let (admitted,contract)=inputs.admit_fp8_swa_fixture(req, &manifest)?;
+    assert_eq!(inputs.swa_format,L::Fp8);
+    assert_eq!(admitted.solved.pool_tokens,8192);
+    assert_captured_swa_curves(&contract,&admitted.solved,"inkling2_mini")?;
+    // Expected active rings from the actual native export descriptor, not i8.
+    let record=manifest["programs"].as_array().unwrap().iter().find(|p|p["name"]=="inkling2_mini_local_attention_decode_fp8_v2_m64").unwrap();
+    let bytes=record["geometry"]["record_bytes"].as_u64().unwrap()
+        *record["geometry"]["ring_rows"].as_u64().unwrap()*40*inputs.sequences;
+    let active=contract.components.iter().find(|c|matches!(&c.kind,ComponentKind::Allocation {template,..}
+        if template.id=="inkling2_mini.cache.0.active")).unwrap();
+    assert_eq!(active.bytes.0[0].bytes_at_first,bytes);
+    // Absent linked-candidate descriptor coverage is a refusal even in the
+    // fixture path; the runtime's separate actual table guard remains required.
+    let mut missing=manifest.clone();
+    missing["programs"].as_array_mut().unwrap().retain(|p|p["name"]!="inkling2_mini_local_attention_decode_fp8_v2_m64");
+    assert!(inputs.admit_fp8_swa_fixture(admitted.solved.request.clone(),&missing).is_err());
+    Ok(())
+}
+
+#[test]
 fn inkling_bms_private_full_solver_mini() -> anyhow::Result<()> {
     use crate::families::inkling2::{bms_plan,draft::prefix_mark_slots};
     use crate::families::inkling2_mini::admission::{self, Coordinator, FactsRequest, SelectedWeights};

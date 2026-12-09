@@ -43,6 +43,7 @@ pub(crate) struct Prepared<'a> {
     pub eos: Vec<u32>,
     pub inputs: InklingInputs,
     pub admitted: AdmittedInkling,
+    private_swa_contract: Option<cuteafd_loader::placement::planner::Contract>,
     pub runtime: RuntimeInventory,
     /// Expert code belongs to the sampled baseline until its runtime binds.
     pub module_pins: Vec<cuteafd_ffi::fp8_moe::Fp8MoeModule>,
@@ -220,24 +221,25 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
         expert_usage: options.expert_usage, resident_weight_limit: options.resident_weights };
     let spark_bytes=cuteafd_loader::serving_capacity::spark_memory::runtime_bytes(
         &options.peers.iter().map(ToString::to_string).collect::<Vec<_>>())?;
-    let (inputs,admitted,private)=if let Some(revision)=bms_revision {
+    let (inputs,admitted,private,private_swa_contract)=if let Some(revision)=bms_revision {
         let mut candidate=cuteafd_loader::families::inkling2::admission::gather_bms_with_weights(&request,selected_weights,revision)?;
         candidate.apply_spark_budgets(&spark_bytes)?;
         let req=inkling2::request(candidate.inputs().context,options.pool_tokens,options.onboard,
             options.prefill,cuteafd_loader::placement::planner::Operation::Serving,
             candidate.inputs().resident_weight_limit,request.replies);
         let solved=candidate.admit(req)?;
-        (solved.inputs().clone(),solved.admitted().clone(),Some(solved))
+        (solved.inputs().clone(),solved.admitted().clone(),Some(solved),None)
     } else {
         let mut inputs = gather_with_weights(&request, selected_weights)?;
         cuteafd_loader::serving_capacity::spark_memory::apply_rank_budgets(&mut inputs.budgets,&spark_bytes)?;
         let placement_request = inkling2::request(inputs.context, options.pool_tokens, options.onboard,
             options.prefill, cuteafd_loader::placement::planner::Operation::Serving,
             inputs.resident_weight_limit, request.replies);
-        let admitted = if options.qualify_fp8_swa {
-            inputs.admit_fp8_swa_candidate(placement_request, &manifest, programs)?
-        } else { inputs.admit(placement_request)? };
-        (inputs,admitted,None)
+        let (admitted,contract) = if options.qualify_fp8_swa {
+            let (admitted,contract) = inputs.admit_fp8_swa_candidate(placement_request, &manifest, programs)?;
+            (admitted,Some(contract))
+        } else { (inputs.admit(placement_request)?,None) };
+        (inputs,admitted,None,contract)
     };
     let sampled_free = runtime.gpus.iter().map(|gpu| gpu.free_bytes).collect::<Vec<_>>();
     for (rank, sample) in runtime.gpus.iter().enumerate() {
@@ -266,7 +268,7 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
         cuteafd_bench::context::set_resolved("max-context-tokens", &admitted.solved.served_context().to_string());
         cuteafd_bench::context::set_resolved("decode-rows", &options.decode_rows.to_string());
     }
-    Ok((Prepared { kernels, encoding, eos, inputs, admitted, runtime, module_pins, exl3_modules },private))
+    Ok((Prepared { kernels, encoding, eos, inputs, admitted, private_swa_contract, runtime, module_pins, exl3_modules },private))
 }
 
 /// Admitted grouped delivery entry, still not a public serving executor. The
@@ -327,7 +329,7 @@ pub(crate) fn whole<'a>(library: &'a Arc<NativeLibrary>, programs: &'a Programs<
     phase.log("inkling2 grouped weight delivery");
     cuteafd_bench::context::phase("Inkling grouped weight delivery");
     let phase = crate::shared::memory::load_timing::Split::start();
-    let Prepared { kernels, encoding, inputs, admitted, module_pins, exl3_modules, .. } = prepared;
+    let Prepared { kernels, encoding, inputs, admitted, private_swa_contract, module_pins, exl3_modules, .. } = prepared;
     let device = Device { library, id: options.device };
     let stream = std::rc::Rc::new(Stream::new(device)?);
     let requests = super::owners::RequestOwners::rank(stream.clone(), &inputs, &admitted, 0)?;
@@ -433,7 +435,9 @@ pub(crate) fn whole<'a>(library: &'a Arc<NativeLibrary>, programs: &'a Programs<
             inventory.device(&format!("inkling2.attention.{rank}.{name}"), buffer)?;
         }
     }
-    super::admission::reconcile_requests(&admitted.solved, &inputs, &inventory.receipts)?;
+    ensure!(private_swa_contract.is_some() == options.qualify_fp8_swa,
+        "private FP8 SWA reconciliation contract does not match startup mode");
+    super::admission::reconcile_requests(&admitted.solved, &inputs, private_swa_contract.as_ref(), &inventory.receipts)?;
     // Attach after every persistent target/draft owner is resident, so the
     // graph controller starts from the same non-graph allocation baseline.
     use super::graphs::DecodeGraphs;
