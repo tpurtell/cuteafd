@@ -21,6 +21,7 @@ use cuteafd_engine::prefix::{
     ReuseRule, SnapshotKind,
 };
 use cuteafd_ffi::NativeLibrary;
+use cuteafd_hostcache::copy::{CopyEngine, DeviceRange};
 use cuteafd_loader::{
     families::lfm3::{
         bms_admission::{CandidateAdmission, RequestShape},
@@ -899,6 +900,7 @@ fn bms_qualification_host_prefix_probe() -> Result<()> {
         layout.host_geometry() == planned_layout.host_geometry()
             && layout.pages == cap.pages
             && layout.rule == ReuseRule::EXACT
+            && layout.open_page == cuteafd_core::prefix::OpenPageRows::CarriedByMark
             && prefix.record_format() == admission.identity,
         "physical host geometry or identity differs from admission"
     );
@@ -913,6 +915,26 @@ fn bms_qualification_host_prefix_probe() -> Result<()> {
         })
         .collect();
     let copy = HostCopyEngine::registered_owned(&library, copy_owners)?;
+    // Exercise the actual W32 registry before host-cache construction. These
+    // are real header-inclusive page and whole mark arena subviews, not a
+    // synthetic copy. The shared PrefixCache::host_store independently checks
+    // every actual snapshot segment on capture before issuing its store.
+    let mut registration = Vec::new();
+    for page in [0, 1] {
+        let ranges = prefix.page_segments(page);
+        ensure!(ranges.iter().map(|r| r.bytes).sum::<usize>() == layout.page_bytes,
+            "registered LFM3 page extents differ from host class");
+        registration.extend(ranges);
+    }
+    for slot in 0..cap.marks {
+        let ranges = prefix.mark_segments(MarkSlot(u32::try_from(slot)?));
+        ensure!(ranges.iter().map(|r| r.bytes).sum::<usize>() == layout.mark_bytes,
+            "registered LFM3 mark extents differ from host class");
+        registration.extend(ranges);
+    }
+    copy.check_registered(&registration)?;
+    println!("W32 host registration preflight: {} real page/mark ranges, {} bytes, {} marks",
+        registration.len(), registration.iter().map(|r| r.bytes).sum::<usize>(), cap.marks);
     let mut cache: PrefixCache<HostCopyEngine<'_>> = PrefixCache::new(
         layout,
         PrefixConfig {
@@ -1107,5 +1129,86 @@ fn bms_qualification_host_prefix_probe() -> Result<()> {
     drop(runtime);
     println!("private host prefix probe 65->128 exact continuation and terminal bytes; plan quota={} chunk={} stats={}",
         host.bytes, host.chunk_bytes, serde_json::to_string(&cache.stats())?);
+    Ok(())
+}
+
+
+/// Real checkpoint and canonical B9 manifest geometry, CPU address-extents
+/// only. This does not stage or authenticate a linked native role, load
+/// CUDA, allocate device owners, or qualify host transfers.
+#[test]
+#[ignore = "authentic pinned canonical manifest and checkpoint; CPU-only registration plan"]
+fn bms_qualification_host_registration_plan_dry_run() -> Result<()> {
+    use crate::shared::prefix::check_snapshot_registration_for_test;
+    use cuteafd_ffi::CuteafdDeviceBuffer;
+    let f = Fixtures::open()?;
+    let cfg = Config::parse(&f.checkpoint)?;
+    for world in [1, 2] {
+        for full in ["i4m", "i8:i4m"] {
+            let (formats, inv) = f.inventory(world, full)?;
+            let (_, host) = host_config_for_candidate(&f, formats, world, inv.scratch_bytes)?;
+            let samples = vec![(94 << 30, 96 << 30); world];
+            let memory = HostMemory { total: 128 << 30, available: 96 << 30 };
+            let (cap, shape, admission, plan) = solve(&f, formats, &samples, memory,
+                inv.scratch_bytes, None, Some((host.bytes, host.chunk_bytes)))?;
+            ensure!(cap.pages == SLOTS * CONTEXT / 64, "unexpected CPU owner pool");
+            verify_host_owners(&admission, &plan, &host)?;
+            let family = planned_host_layout(&f, formats, world, shape, &admission)?;
+            ensure!(family.open_page == cuteafd_core::prefix::OpenPageRows::CarriedByMark,
+                "LFM3 registration fixture needs carried-open-page marks");
+            // Nonoverlapping abstract address ranges, not device pointers.
+            // Geometry and exact subrange offsets come only from the real
+            // checkpoint/cache constructor. Regions checks metadata alone.
+            let mut next = 1u64 << 32;
+            let mut owners = Vec::new();
+            let mut pages_only = Vec::new();
+            let mut ranges = Vec::<DeviceRange>::new();
+            let mut marks = Vec::<DeviceRange>::new();
+            let mut reserve = |bytes: usize, rank: usize| -> Result<CuteafdDeviceBuffer> {
+                let addr = next;
+                next = next.checked_add(u64::try_from(bytes)?)
+                    .and_then(|x| x.checked_add(1 << 20)).context("abstract extent overflow")?;
+                Ok(CuteafdDeviceBuffer { ptr: addr as *mut std::ffi::c_void,
+                    bytes, device_id: i32::try_from(rank)?, flags: 0 })
+            };
+            for rank in 0..world {
+                let layout = CacheLayout::new_bms_candidate(&cfg, formats, world, rank, shape, &admission)?;
+                let page = reserve(shared::full_kv_backing(layout.page_bytes, shape.pages)?, rank)?;
+                let mark = reserve(layout.mark_bytes.checked_mul(shape.mark_slots).context("mark extent overflow")?, rank)?;
+                owners.extend([page, mark]);
+                pages_only.push(page);
+                for page_index in [0, 1, shape.pages - 1] {
+                    let before = ranges.len();
+                    for (layer, plane) in layout.layers.iter().enumerate() {
+                        if matches!(plane, super::storage::Plane::Paged { .. }) {
+                            for span in layout.page_ranges(layer, page_index, 64)? {
+                                ensure!(span.end <= page.bytes, "header-inclusive LFM3 extent outside admitted page backing");
+                                ranges.push(DeviceRange { addr: page.ptr as u64 + span.start as u64, bytes: span.len() });
+                            }
+                        }
+                    }
+                    ensure!(ranges[before..].iter().map(|r| r.bytes).sum::<usize>() == layout.page_bytes,
+                        "LFM3 full page spans disagree with host class");
+                }
+                for slot in 0..shape.mark_slots {
+                    marks.push(DeviceRange { addr: mark.ptr as u64 + (slot * layout.mark_bytes) as u64,
+                        bytes: layout.mark_bytes });
+                }
+            }
+            check_snapshot_registration_for_test(&pages_only, &ranges)?;
+            let mut all_ranges = ranges;
+            all_ranges.extend(marks.iter().copied());
+            check_snapshot_registration_for_test(&owners, &all_ranges)?;
+            ensure!(check_snapshot_registration_for_test(&pages_only, &all_ranges).is_err(),
+                "W32 registration oracle accepted omitted LFM3 mark arena");
+            // A registration covering the first mark but not the second
+            // must also refuse, with all other real planned owners retained.
+            let mut short = owners.clone();
+            short[1].bytes = marks[0].bytes;
+            ensure!(check_snapshot_registration_for_test(&short, &all_ranges).is_err(),
+                "W32 registration oracle accepted truncated LFM3 mark arena");
+            println!("W32 CPU LFM3 {full} TP{world}: {} abstract ranges checked; omitted/truncated mark refused; no CUDA or linked-role claim", all_ranges.len());
+        }
+    }
     Ok(())
 }

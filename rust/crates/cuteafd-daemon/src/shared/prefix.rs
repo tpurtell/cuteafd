@@ -15,6 +15,19 @@ pub(crate) use copy_stream::{PrefixCopies, Reader};
 pub(crate) use cuda_copy::CudaCopyEngine;
 pub(crate) use host_copy::{HostCopyEngine, HostTier, SparkKvTierSpec};
 
+/// CPU-only registration oracle using the same Regions::check as the W32
+/// CUDA/remote CopyEngines. Callers supply address extents only; no memory
+/// is allocated, read, dereferenced or copied by this helper.
+#[cfg(test)]
+pub(crate) fn check_snapshot_registration_for_test(
+    owners: &[CuteafdDeviceBuffer],
+    ranges: &[cuteafd_hostcache::copy::DeviceRange],
+) -> Result<()> {
+    let regions = cuda_copy::Regions::new(owners)?;
+    ranges.iter().try_for_each(|&range| regions.check(range))
+}
+
+
 /// The prefix cache's knobs.
 #[derive(Debug, Clone, clap::Args)]
 pub(crate) struct PrefixArgs {
