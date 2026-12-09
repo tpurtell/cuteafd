@@ -76,8 +76,9 @@ frontier. It is refused with 2× RTX, BMS KV, or native MTP in the same
 launch; `SPECULATOR=mtp` or `off` overrides the default, and 2× RTX,
 Spark-expert and BMS KV launches keep the planner's automatic choice.
 Measured on 1× RTX PRO 6000 (three interleaved rounds, 2026-12-10, not a
-quiet-window qualification): 299.2 tok/s at C1 and 1204 at C8, against
-168.2 and 832.5 for native MTP and 94.3 and 557.6 with speculation off.
+quiet-window qualification): a median 390.8 tok/s at C1 and 1392 at C8,
+against 241.4 and 1054 for native MTP and 149.4 and 758.9 with speculation
+off, ahead of MTP in every round.
 With exact-row decode
 graphs, a speculative step keeps every row count up to eight and only
 multiples of four above, dropping the deepest draft rows, so concurrent
