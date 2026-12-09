@@ -25,11 +25,11 @@ def ergo(monkeypatch):
                                                "compile_ergo_swa_commit_aot"),
         "integration.cuteafd.ergo_residual": ("compile_ergo_norm_aot", "compile_ergo_residual_gate_aot"),
         "integration.cuteafd.rope": ("compile_rope_tables_aot",),
-        "integration.cuteafd.ergo_exl3_rank": ("compile_ergo_exl3_rank_aot", "compile_ergo_exl3_route_rows_aot"),
+        "integration.cuteafd.ergo_exl3_rank": ("compile_ergo_exl3_rank_aot", "compile_ergo_exl3_route_rows_aot",
+                                               "compile_ergo_exl3_partial_aot"),
         "integration.cuteafd.ergo_exl3_grouped": ("compile_ergo_exl3_grouped_aot",),
         "integration.cuteafd.ergo_tp": ("compile_ergo_tp_combine_aot",),
         "integration.cuteafd.ergo_mxfp4": ("compile_ergo_mxfp4_partials_aot",),
-        "moe._shared.kernels.w4a16.expert_partial": ("compile_expert_partial_aot",),
     }.items():
         mod = ModuleType("b12x." + module)
         mod.WIDTHS = (512, 1024, 2048)
@@ -82,7 +82,7 @@ def test_ergo_twins_cover_every_bucketed_section_program_and_nothing_else(ergo):
     expected |= {"ergo_attention_norm_pre_live", "ergo_attention_norm_post_live",
                  "ergo_attention_residual_gate_live", "ergo_attention_expert_input_quant_live"}
     expected |= {f"ergo_tp_combine_{fmt}_live" for fmt in FORMATS}
-    expected |= {f"ergo_mxfp4_bf16_w{w}_partials_{fmt}_live" for w in (2048, 4096) for fmt in FORMATS}
+    expected |= {f"ergo_mxfp4_bf16_w{w}_partials_{fmt}_live" for w in (2048, 4096) for fmt in ("bf16", "fp8")}
     expected |= {"ergo_exl3_grouped_2048_live", "ergo_exl3_grouped_4096_live"}
     head = "draft_bf16_k8192_n262144_f32_static_live"
     static = {f"draft_bf16_k{k}_n{n}" + ("_f32" if o == "f32" else "") + "_static_live"

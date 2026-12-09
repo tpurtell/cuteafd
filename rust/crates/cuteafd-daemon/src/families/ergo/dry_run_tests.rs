@@ -138,7 +138,7 @@ fn exl3_programs_manifest() -> Result<serde_json::Value> {
         programs.push(serde_json::json!({
             "name": format!("ergo_exl3_partial_{}", format.label()), "family": "ergo_exl3", "op": "ergo_exl3_partial",
             "params": {"max_rows": MAX_ROWS, "format": format.label()},
-            "geometry": {"width": HIDDEN, "topk": TOPK, "format": format.label(), "rotated": false,
+            "geometry": {"width": HIDDEN, "topk": TOPK, "format": format.record(), "rotated": false,
                 "row_bytes": format.row_bytes()},
             "pointers": names(&["fc2", "svh", "ids", "expert_map", "row_map", "out"]),
             "scalars": ints(&["region_rows", "rows", "local_experts", "experts"]),
@@ -149,11 +149,12 @@ fn exl3_programs_manifest() -> Result<serde_json::Value> {
 }
 
 /// The image's Ergo MXFP4 Spark partial exports (export_b12x_ergo_aot.py, SM121):
-/// FP8 input, every partial format, at the exact K32 widths of TP4 and TP6.
+/// FP8 input, BF16 and FP8 partials (the epilogue cannot write row-scaled NVFP4), at the
+/// exact K32 widths of TP4 and TP6.
 fn programs_manifest() -> Result<serde_json::Value> {
     let mut programs = Vec::new();
     for width in [672usize, 704, 1024] {
-        for format in PartialFormat::ALL {
+        for format in [PartialFormat::Bf16, PartialFormat::Fp8] {
             let name = format!("ergo_mxfp4_fp8_w{width}_partials_{}", format.label());
             let pointers = ["x", "ids", "up", "up_scale", "down", "down_scale", "row_map", "out", "scratch"]
                 .map(|name| serde_json::json!({"name": name}));

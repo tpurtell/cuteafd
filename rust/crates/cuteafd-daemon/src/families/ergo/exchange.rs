@@ -449,7 +449,7 @@ mod tests {
                     reply.validate_wire(partial, rows)?;
                     assert_eq!(
                         partial.layout(K, H)?.total,
-                        rows * K * selected.row_bytes(H).unwrap()
+                        rows * K * cuteafd_loader::families::ergo::replies::PartialFormat::from(selected).row_bytes(H)
                     );
                     assert_eq!(ExpertProtocolV2Request::decode(&req.encode()?)?, req);
                 }
