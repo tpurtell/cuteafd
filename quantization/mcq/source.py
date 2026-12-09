@@ -72,7 +72,10 @@ def _padded(nbytes):
 
 def dequantize_fp8(weight, scale_inv, *, block=FP8_BLOCK):
     """The FP32 value of a block-scaled FP8 E4M3 matrix: each ``block`` x ``block`` tile (partial
-    edge tiles included) times its FP32 ``weight_scale_inv`` entry. Calibration only."""
+    edge tiles included) times its FP32 ``weight_scale_inv`` entry. Calibration only.
+
+    The scales are applied in place through block views of the one FP32 result: the peak is that
+    matrix, never a second expanded-scale matrix beside it."""
     import torch
     if weight.dtype != torch.float8_e4m3fn or weight.ndim != 2 or scale_inv.dtype != torch.float32:
         raise ValueError("expected an FP8 E4M3 matrix and its FP32 block scales")
@@ -81,8 +84,24 @@ def dequantize_fp8(weight, scale_inv, *, block=FP8_BLOCK):
         raise ValueError(f"FP8 block scale shape {tuple(scale_inv.shape)} does not cover a "
                          f"{rows}x{columns} matrix in {block}x{block} blocks")
     value = weight.to(torch.float32)
-    value *= scale_inv.repeat_interleave(block, 0)[:rows].repeat_interleave(block, 1)[:, :columns]
-    if not bool(torch.isfinite(value).all()):
+    whole_rows, whole_columns = rows // block, columns // block
+    top, left = whole_rows * block, whole_columns * block
+    # Splitting a dimension of a strided slice is a view: whole tiles, then the two edge strips
+    # and the corner, each multiplied by its own block's scale.
+    if whole_rows and whole_columns:
+        value[:top, :left].view(whole_rows, block, whole_columns, block).mul_(
+            scale_inv[:whole_rows, None, :whole_columns, None])
+    if whole_rows and left < columns:
+        value[:top, left:].view(whole_rows, block, columns - left).mul_(scale_inv[:whole_rows, None, whole_columns:])
+    if whole_columns and top < rows:
+        value[top:, :left].view(rows - top, whole_columns, block).mul_(scale_inv[whole_rows:, :whole_columns, None])
+    if top < rows and left < columns:
+        value[top:, left:].mul_(scale_inv[whole_rows, whole_columns])
+    # The finite test builds temporaries of its operand's size: bound them to a few rows.
+    finite = torch.ones((), dtype=torch.bool, device=value.device)
+    for part in value.split(max(1, (1 << 20) // max(columns, 1))):
+        finite.logical_and_(torch.isfinite(part).all())
+    if not bool(finite):
         raise ValueError("nonfinite FP8 block dequantization")
     return value
 

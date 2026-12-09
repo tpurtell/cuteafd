@@ -198,8 +198,9 @@ def test_fp8_tensors_are_leased_as_stored_and_dequantized_for_calibration_only(a
     value = sourcing.dequantize_fp8(wide, scale)
     assert scale.shape == (2, 3)
     assert torch.equal(value[130, 260], wide[130, 260].float() * scale[1, 2])
-    torch.testing.assert_close(value, wide.float() * scale.repeat_interleave(128, 0)[:144]
-                               .repeat_interleave(128, 1)[:, :300], rtol=0, atol=0)
+    for rows, columns in ((144, 300), (128, 256), (100, 256), (256, 60), (50, 70), (129, 128)):
+        matrix, blocks = tiny.fp8(torch.randn(rows, columns, generator=g))
+        assert torch.equal(sourcing.dequantize_fp8(matrix, blocks), expanded_dequant(matrix, blocks)), (rows, columns)
     bf16 = torch.randn(4, 4, generator=g).to(torch.bfloat16)
     assert torch.equal(sourcing.dequantized(dict(x=bf16), "x"), bf16.float())
     with pytest.raises(ValueError, match="block scale shape"):
@@ -208,6 +209,53 @@ def test_fp8_tensors_are_leased_as_stored_and_dequantized_for_calibration_only(a
         sourcing.dequantized(dict(w=wide), "w")
     with pytest.raises(ValueError, match="nonfinite FP8"):
         sourcing.dequantize_fp8(wide, torch.full((2, 3), float("inf")))
+
+
+def expanded_dequant(weight, scale):
+    """The plain form: the scales expanded to a full matrix beside the FP32 weight."""
+    rows, columns = weight.shape
+    return weight.float() * scale.repeat_interleave(128, 0)[:rows].repeat_interleave(128, 1)[:, :columns]
+
+
+PEAK_PROBE = """
+import sys, torch
+sys.path.insert(0, sys.argv[1])
+from mcq import source as sourcing
+rows, columns, form = int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+torch.set_num_threads(1)
+weight = torch.empty((rows, columns), dtype=torch.uint8).random_(0, 127).view(torch.float8_e4m3fn)
+scale = torch.rand(-(-rows // 128), -(-columns // 128)) / 50 + 1e-3
+def expanded(weight, scale):
+    return weight.float() * scale.repeat_interleave(128, 0)[:rows].repeat_interleave(128, 1)[:, :columns]
+function = sourcing.dequantize_fp8 if form == "in-place" else expanded
+function(weight[:256, :256].contiguous(), scale[:2, :2].contiguous())      # code paths warm, small
+def status(field):
+    line = next(row for row in open("/proc/self/status") if row.startswith(field + ":"))
+    return int(line.split()[1]) * 1024
+open("/proc/self/clear_refs", "w").write("5")      # reset the resident high-water mark to the present
+base = status("VmRSS")
+value = function(weight, scale)
+print(status("VmHWM") - base, float(value.abs().sum()))
+"""
+
+
+def peak_bytes(rows, columns, form):
+    """Growth of the resident high-water mark across one dequantization, in a fresh process
+    (the mark is reset first: a child otherwise inherits its parent's)."""
+    out = subprocess.run([sys.executable, "-c", PEAK_PROBE, str(Path(__file__).resolve().parents[1]), str(rows),
+                          str(columns), form], capture_output=True, text=True, check=True).stdout.split()
+    return int(out[0])
+
+
+@pytest.mark.parametrize("rows,columns", [(4096, 8192), (4100, 8000)])     # whole blocks; both edges partial
+def test_fp8_dequantization_peaks_at_one_fp32_matrix(rows, columns):
+    """Scales are applied in place: the peak is the FP32 result, not the plain form's result plus a
+    full matrix of expanded scales and their product."""
+    matrix = rows * columns * 4
+    before, after = peak_bytes(rows, columns, "expanded"), peak_bytes(rows, columns, "in-place")
+    assert before >= 2 * matrix, (before, matrix)
+    assert 0.9 * matrix <= after <= 1.2 * matrix, (after, matrix)
+    print(f"FP8 dequant peak {rows}x{columns}: expanded {before / matrix:.2f}x, in place {after / matrix:.2f}x of the FP32 matrix")
 
 
 def test_numerics_switches_carry_the_reference_names_and_defaults():
@@ -456,12 +504,17 @@ def probes():
 def test_reference_forward_preflight_passes_and_keeps_the_heldout_boundaries(snapshot, tmp_path):
     source = sourcing.SnapshotSource(snapshot)
     report = preflight.run(ling3.Adapter, source, probes(), tmp_path, device="cpu")
-    assert report["status"] == "passed" and report["units"] == ["embed", "layer-00", "layer-01", "layer-02"]
+    # Through the first clamped KDA layer (4) and the first clamped MLA layer (5): every kind.
+    assert report["status"] == "passed" and report["units"] == ["embed", *[f"layer-{i:02d}" for i in range(6)]]
     checks = {row["unit"]: row for row in report["checks"]}
-    assert checks.keys() == {"layer-00", "layer-01", "layer-02"}
+    assert checks.keys() == {f"layer-{i:02d}" for i in range(6)}
     assert checks["layer-00"]["exact"] and checks["layer-00"]["equal"] and checks["layer-00"]["records"] == 3
-    for unit in ("layer-01", "layer-02"):
+    for unit in ("layer-01", "layer-02", "layer-03", "layer-04", "layer-05"):
         assert not checks[unit]["exact"] and 0 <= checks[unit]["nmse"] <= ling3.REFERENCE_BAR
+
+    class Unclamped(ling3.Adapter):
+        numerics = ops.Numerics(swiglu_limit="none")
+    assert Unclamped(source, []).preflight_units() == ["embed", "layer-00", "layer-01", "layer-02"]
     for unit in report["units"][1:]:
         assert len(journaling.RecordStore.load(tmp_path / "heldout" / unit)) == 3
 
@@ -483,6 +536,13 @@ def test_preflight_fails_closed_when_the_staged_path_leaves_the_whole_layer_forw
     monkeypatch.setattr(ops, "mlp", once)
     with pytest.raises(ValueError, match="layer-00 differs from the vendor forward"):
         preflight.run(ling3.Adapter, source, probes(), tmp_path / "dense", device="cpu")
+    monkeypatch.undo()
+    # The clamped path: a staged activation that skips the limit leaves the reference at layer 4.
+    activate = ling3._Workspace.activate
+    monkeypatch.setattr(ling3._Workspace, "activate",
+                        lambda self, chunk, restored, limit: activate(self, chunk, restored, None))
+    with pytest.raises(ValueError, match="layer-04 differs from the vendor forward"):
+        preflight.run(ling3.Adapter, source, probes(), tmp_path / "clamped", device="cpu")
 
 
 def test_adapter_keeps_the_template_contract_and_pins_what_it_executes(adapter, monkeypatch, tmp_path):
@@ -573,7 +633,7 @@ def test_the_package_keeps_every_native_byte_and_drops_the_routed_fp8_scales(ref
     assert report["status"] == "loader-pending" and report["package"]["kind"] == "plain"
     assert [row["module"] for row in report["golden_decode"]] == [P + "1.mlp.experts.0.gate_proj"]
     measured = {row["module"].rsplit(".", 1)[1] for row in report["heldout"]}
-    assert measured == {"gate_proj", "up_proj", "down_proj"} and len(report["heldout"]) == 2 * 3
+    assert measured == {"gate_proj", "up_proj", "down_proj"} and len(report["heldout"]) == 5 * 3
     assert all(0 < row["heldout_nmse"] <= row["heldout_bar"] for row in report["heldout"])
 
 
