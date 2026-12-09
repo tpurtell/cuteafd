@@ -3806,11 +3806,6 @@ def build_worklist(args, props):
                 work.append(("draft_bf16", suffix, "bf16_projection", {"max_rows": 4096},
                              lambda k=k, n=n: compile_draft_bf16_projection(k, n, "f32")))
                 existing_all.add(("draft_bf16", suffix))
-    if getattr(args, "inkling_swa_fp8", False):
-        from export_b12x_inkling_swa_fp8 import programs as inkling_swa_fp8_programs
-        for family in ("inkling2", "inkling2_mini"):
-            if family in geometries:
-                work += inkling_swa_fp8_programs(family, args.decode_rows, args.prefill_rows)
     if "hy4f2" in geometries and "hy4f" not in geometries:
         from export_b12x_hy4_aot import programs as hy4_programs
         draft_shared = {"rms_norm_3072", "q_a", "kv_a", "q_b_dsa", "linear_gate_dsa", "o_proj_dsa",
@@ -4020,6 +4015,13 @@ def build_worklist(args, props):
             "source_tree_sha256": _pinned_sparkinfer.LOCK_DATA["source_tree_sha256"],
         }
         work.extend(canonical_work())
+    # The private candidate appends only its readers, without changing
+    # shipping program indices, metadata or keys.
+    if not args.context_split_only and getattr(args, "inkling_swa_fp8", False):
+        from export_b12x_inkling_swa_fp8 import programs as inkling_swa_fp8_programs
+        for family in ("inkling2", "inkling2_mini"):
+            if family in geometries:
+                work += inkling_swa_fp8_programs(family, args.decode_rows, args.prefill_rows)
     return manifest, work
 
 

@@ -191,7 +191,31 @@ impl MiniInputs {
     }
 
     pub fn admit(&self, req: Request) -> Result<AdmittedMini, Refusal> {
-        let solved = crate::placement::sampled_baseline::solve_prepared(req, self.budgets.clone(), self,
+        self.admit_with_recipe(req, self)
+    }
+
+    /// Diagnostic golden only. The public Recipe continues to refuse FP8 SWA.
+    /// Require the selected raw + attached native role before using the same
+    /// physical recipe/solver with only the candidate-format gate relaxed.
+    pub fn admit_fp8_swa_candidate(&self, request: Request, manifest: &serde_json::Value,
+        programs: &cuteafd_ffi::programs::Programs<'_>) -> Result<AdmittedMini, Refusal> {
+        if self.swa_format != cuteafd_core::GqaRowServingLayout::Fp8 || self.kv_format.bms_layout().is_some() {
+            return Err(invalid("private FP8 SWA candidate requires FP8 rings and non-BMS global pages"));
+        }
+        let parts = 1;
+        crate::families::inkling2::require_fp8_swa_linked_programs(manifest,programs,true,parts,self.decode_rows as usize)
+            .map_err(invalid)?;
+        struct Candidate<'a>(&'a MiniInputs);
+        impl Recipe for Candidate<'_> {
+            fn prepare(&self, request: &Request) -> Result<Contract, Refusal> {
+                self.0.prepare_target_impl(request, None, true)
+            }
+        }
+        self.admit_with_recipe(request, &Candidate(self))
+    }
+
+    fn admit_with_recipe(&self, req: Request, recipe: &impl Recipe) -> Result<AdmittedMini, Refusal> {
+        let solved = crate::placement::sampled_baseline::solve_prepared(req, self.budgets.clone(), recipe,
             &self.pool, "Inkling 2 Mini")?;
         let placement = self.execution(&solved)?;
         Ok(AdmittedMini {
@@ -478,7 +502,21 @@ impl Recipe for MiniInputs {
 impl MiniInputs {
     pub(crate) fn prepare_target(&self, request: &Request,
         candidate: Option<&crate::families::inkling2::bms_admission::CandidateAdmission>) -> Result<Contract, Refusal> {
-        cuteafd_core::require_p3d_row_serving("inkling2_mini", self.kv_format, Some(self.swa_format)).map_err(invalid)?;
+        self.prepare_target_impl(request, candidate, false)
+    }
+
+    fn prepare_target_impl(&self, request: &Request,
+        candidate: Option<&crate::families::inkling2::bms_admission::CandidateAdmission>,
+        private_fp8_swa: bool) -> Result<Contract, Refusal> {
+        let swa_gate = if private_fp8_swa {
+            if candidate.is_some() || self.swa_format != cuteafd_core::GqaRowServingLayout::Fp8 || self.kv_format.bms_layout().is_some() {
+                return Err(invalid("private FP8 SWA recipe is independent of the BMS candidate"));
+            }
+            cuteafd_core::GqaRowServingLayout::I8
+        } else { self.swa_format };
+        // The validation substitution never affects the physical selected
+        // format used below for all cache, prefix and scratch owners.
+        cuteafd_core::require_p3d_row_serving("inkling2_mini", self.kv_format, Some(swa_gate)).map_err(invalid)?;
         let t = &self.cfg.text;
         let maximum = self.maximum_pages();
         if maximum == 0

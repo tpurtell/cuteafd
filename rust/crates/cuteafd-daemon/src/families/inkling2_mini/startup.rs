@@ -206,7 +206,7 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
         }),
         dflash: options.dflash.map(|(snapshot, kv_cache)| (snapshot, Selection { kv_cache, sms: library.sm_count().unwrap_or(1) as usize })),
         manifest_path: Some(options.manifest),
-        manifest: Some(manifest),
+        manifest: Some(manifest.clone()),
         coordinator: Coordinator::Measured {
             sample: (sample.total_bytes, policy.gpu_cap_bytes(sample.total_bytes), sample.free_bytes),
             loaded_code: 0,
@@ -242,10 +242,13 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
         (solved.inputs().clone(),solved.admitted().clone(),Some(solved))
     } else {
         let inputs = gather_with_weights(&request, selected_weights)?;
-        let admitted = inputs.admit(shared::request(
+        let placement_request = shared::request(
             inputs.context,options.pool_tokens,inputs.routed.len(),options.prefill,
             cuteafd_loader::placement::planner::Operation::Serving,inputs.resident_weight_limit,
-        ))?;
+        );
+        let admitted = if options.qualify_fp8_swa {
+            inputs.admit_fp8_swa_candidate(placement_request, &manifest, programs)?
+        } else { inputs.admit(placement_request)? };
         (inputs,admitted,None)
     };
     let sampled_free = [sample.free_bytes];

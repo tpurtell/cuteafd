@@ -208,7 +208,7 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
     let request = FactsRequest { target_pool_tokens: None, vision: options.vision.vision,
         vision_replicas: options.vision.vision_replicas,
         media_cache_bytes: options.vision.media_cache_bytes, kv_format: options.kv_format, swa_format: options.swa_format, drafter: options.drafter.map(|kv_cache|cuteafd_loader::families::inkling2::draft::Selection{
-        kv_cache,sms:library.sm_count().unwrap_or(1) as usize}), checkpoint, catalog: &catalog, cfg, manifest_path: Some(options.manifest), manifest: Some(manifest),
+        kv_cache,sms:library.sm_count().unwrap_or(1) as usize}), checkpoint, catalog: &catalog, cfg, manifest_path: Some(options.manifest), manifest: Some(manifest.clone()),
         coordinator: Coordinator::Measured { samples, loaded_code: vec![0; gpus] }, attention: AttentionPlacement::Heads,
         spark_ranks: options.peers.len(), spark_bytes: cuteafd_loader::serving_capacity::spark_memory::runtime_bytes(&options.peers.iter().map(ToString::to_string).collect::<Vec<_>>())?.into_iter().max().unwrap_or(0),
         prefill: options.prefill, decode_graphs: options.decode_graphs, decode_rows: options.decode_rows, context_tokens: options.context_tokens, pool_tokens: options.pool_tokens,
@@ -231,9 +231,12 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
     } else {
         let mut inputs = gather_with_weights(&request, selected_weights)?;
         cuteafd_loader::serving_capacity::spark_memory::apply_rank_budgets(&mut inputs.budgets,&spark_bytes)?;
-        let admitted = inputs.admit(inkling2::request(inputs.context, options.pool_tokens, options.onboard,
+        let placement_request = inkling2::request(inputs.context, options.pool_tokens, options.onboard,
             options.prefill, cuteafd_loader::placement::planner::Operation::Serving,
-            inputs.resident_weight_limit, request.replies))?;
+            inputs.resident_weight_limit, request.replies);
+        let admitted = if options.qualify_fp8_swa {
+            inputs.admit_fp8_swa_candidate(placement_request, &manifest, programs)?
+        } else { inputs.admit(placement_request)? };
         (inputs,admitted,None)
     };
     let sampled_free = runtime.gpus.iter().map(|gpu| gpu.free_bytes).collect::<Vec<_>>();
