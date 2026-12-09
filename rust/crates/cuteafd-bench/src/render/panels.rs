@@ -191,49 +191,145 @@ fn fidelity(doc: &mut Doc, t: &Theme, v: &Value, w: f64) -> f64 {
         if verdict.is_null() { continue; }
         y += fidelity_path(doc, t, 0.0, y, w, path, verdict, windows, num(&v[path], "seconds"));
     }
-    if let Some(error) = v["paired"]["unavailable"].as_str() {
-        doc.text(0.0, y + 12.0, Font::new(11.0, t.ink2), &format!("Pair unavailable: {}", super::svg::fit(error, 11.0, w - 110.0)));
-        y += 26.0;
-    } else if let Some(pair) = v["paired"]["comparison"].as_object() {
-        doc.text(0.0, y + 12.0, Font::new(11.0, t.ink2), &format!("Paired decode: {}",
-            if pair.get("pass") == Some(&Value::Bool(true)) { "PASS" } else { "FAIL" }));
-        y += 20.0;
-        doc.text(0.0, y + 12.0, Font::new(11.0, t.ink2), &format!("{} generated rows · {} windows", pair["positions"], pair["windows"]));
-        y += 28.0;
-        let current = &v["verdict"]["generated"];
-        let prior = v["paired"]["earlier_score"].clone();
-        if let Ok(prior) = serde_json::from_value::<crate::reference::Fidelity>(prior) {
-            // Validated palette; direct labels and 2px gaps distinguish the pair in CVD/print.
-            let colors = ["#309dcc", "#ae6299"];
-            for (title, a, b, unit) in [("Top-1", num(current, "top1").unwrap_or(0.0)*100.0, prior.top1*100.0, "%"),
-                ("KL", num(current, "kl").unwrap_or(0.0), prior.kl, "nat")] {
-                doc.text(0.0, y + 12.0, Font::new(11.0, t.ink).weight(600), title);
-                y += 20.0;
-                y += legend(doc, t, 0.0, y + 8.0, &[("current", colors[0]), ("earlier", colors[1])]);
-                let max = a.max(b).max(1e-9) * 1.1;
-                let track = (w - 170.0).max(20.0);
-                for (label, value, color) in [("current", a, colors[0]), ("earlier", b, colors[1])] {
-                    let value_text = if unit == "nat" { format!("{value:.6} nat") } else { format!("{value:.3}%") };
-                    doc.titled(&format!("{label}: {value_text}"));
-                    doc.text(0.0, y + 12.0, Font::new(11.0, t.ink2), label);
-                    doc.rect(64.0, y + 3.0, track, 10.0, 3.0, t.well);
-                    doc.rect(64.0, y + 3.0, track * (value / max).clamp(0.0, 1.0), 10.0, 3.0, color);
-                    doc.text(w, y + 12.0, Font::new(10.0, t.ink).anchor(Anchor::End), &value_text);
-                    doc.end(); y += 22.0;
+    let joint = &v["paired_joint"];
+    if let Some(error) = joint["unavailable"].as_str() {
+        paired_line(doc, &mut y, w, &format!("Joint precision qualification unavailable: {error}"), t.warn);
+    }
+    let joint_comparison = &joint["comparison"];
+    if let Some(joint) = checked_joint_for_render(joint_comparison) {
+        let status = paired_status(joint_comparison, false);
+        if let Some(id) = v["paired_joint"]["earlier_run"].as_str() {
+            paired_line(doc, &mut y, w, &format!("Compared to saved run: {id}"), t.ink2);
+        }
+        paired_line(doc, &mut y, w, &format!("Joint precision qualification: {status}"), t.ink);
+        paired_line(doc, &mut y, w, &format!("{} · {}",
+            joint.tier.as_deref().unwrap_or("tier not recorded"),
+            joint_comparison["pairing"].as_str().unwrap_or("pairing not recorded")), t.ink2);
+        if let Some(pass) = joint.diagnostic_pass {
+            paired_line(doc, &mut y, w, &format!("Joint diagnostic result: {}", if pass { "PASS" } else { "FAIL" }), t.ink2);
+        }
+        paired_identities(doc, t, &mut y, w, joint_comparison, true);
+        for path in ["decode", "prefill"] {
+            paired_path(doc, t, &mut y, w, path, &joint_comparison[path], false);
+        }
+    } else {
+        if !joint_comparison.is_null() {
+            paired_line(doc, &mut y, w, "Joint precision qualification unavailable: invalid or incomplete decision", t.warn);
+        }
+        for (path, pair) in [("decode", &v["paired"]), ("prefill", &v["paired_prefill"])] {
+            if let Some(error) = pair["unavailable"].as_str() {
+                paired_line(doc, &mut y, w, &format!("Paired {path} unavailable: {error}"), t.warn);
+            } else if pair["comparison"].is_object() {
+                if let Some(id) = pair["earlier_run"].as_str() {
+                    paired_line(doc, &mut y, w, &format!("Compared to saved run: {id}"), t.ink2);
                 }
-                y += 10.0;
+                paired_path(doc, t, &mut y, w, path, &pair["comparison"], true);
             }
         }
     }
-    if let Some(error) = v["paired_prefill"]["unavailable"].as_str() {
-        doc.text(0.0, y + 12.0, Font::new(11.0, t.ink2), &format!("Prefill pair unavailable: {}", super::svg::fit(error, 11.0, w - 140.0)));
-        y += 26.0;
-    } else if let Some(pair) = v["paired_prefill"]["comparison"].as_object() {
-        doc.text(0.0, y + 12.0, Font::new(11.0, t.ink2), &format!("Paired prefill: {} · n={}",
-            if pair.get("pass") == Some(&Value::Bool(true)) { "PASS" } else { "FAIL" }, pair["positions"]));
-        y += 26.0;
-    }
     y
+}
+
+fn paired_line(doc: &mut Doc, y: &mut f64, w: f64, text: &str, color: &str) {
+    doc.titled(text);
+    doc.text(0.0, *y + 12.0, Font::new(11.0, color), &super::svg::fit(text, 11.0, w));
+    doc.end();
+    *y += 18.0;
+}
+
+/// An older single-path record may have a bool but no decision; it is never
+/// presented as a joint gate. Unknown or contradictory new decisions fail closed.
+fn paired_status(value: &Value, legacy: bool) -> &'static str {
+    match (value["decision"].as_str(), value["pass"].as_bool()) {
+        (Some("pass"), Some(true)) => "PASS",
+        (Some("fail"), Some(false)) => "FAIL",
+        (Some("inconclusive"), Some(false)) => "INCONCLUSIVE",
+        (Some("unqualified"), Some(false)) => "UNQUALIFIED",
+        (None, Some(true)) if legacy && value["decision"].is_null() => "PASS (legacy path only)",
+        (None, Some(false)) if legacy && value["decision"].is_null() => "FAIL (legacy path only)",
+        _ => "not recorded",
+    }
+}
+
+fn checked_joint_for_render(value: &Value) -> Option<crate::fidelity::FullComparison> {
+    use crate::fidelity::{Decision, DecisionScope, FullComparison};
+    let joint: FullComparison = serde_json::from_value(value.clone()).ok()?;
+    // A joint report is the checked comparator's precision result, not an
+    // archived per-path pass or an unknown newer decision.
+    if !matches!(joint.tier.as_deref(), Some("full" | crate::fidelity_dataset::STANDARD_TIER))
+        || joint.pairing.is_none() || joint.diagnostic_pass.is_none()
+        || joint.candidate_identity.is_none() || joint.baseline_identity.is_none() || joint.reference_root.is_none()
+        || joint.diagnostic_pass != Some(joint.decode.diagnostic_pass? && joint.prefill.diagnostic_pass?)
+        || joint.pass != (joint.decode.pass && joint.prefill.pass)
+        || joint.decision.is_none() || joint.pass != (joint.decision == Some(Decision::Pass)) {
+        return None;
+    }
+    for path in [&joint.decode, &joint.prefill] {
+        if path.decision_scope != Some(DecisionScope::PrecisionQualification)
+            || path.decision.is_none() || path.pass != (path.decision == Some(Decision::Pass))
+            || path.diagnostic_pass.is_none() || path.candidate_verdict.is_none() || path.baseline_verdict.is_none()
+            || path.absolute_pass != (path.candidate_verdict.as_ref()?.pass && path.baseline_verdict.as_ref()?.pass)
+            || (path.pass && (!path.absolute_pass || path.diagnostic_pass != Some(true))) {
+            return None;
+        }
+    }
+    Some(joint)
+}
+
+/// One shared formatter for both scoring shapes, whether diagnostic or part
+/// of the authenticated joint precision decision. Missing historical numbers
+/// are not represented as zeros.
+fn paired_path(doc: &mut Doc, t: &Theme, y: &mut f64, w: f64, path: &str, pair: &Value, diagnostic: bool) {
+    let scope = if diagnostic { "path diagnostic" } else { "qualification" };
+    paired_line(doc, y, w, &format!("Paired {path} · {scope}: {}", paired_status(pair, diagnostic)), t.ink);
+    if !diagnostic {
+        if let Some(pass) = pair["diagnostic_pass"].as_bool() {
+            paired_line(doc, y, w, &format!("Path diagnostic result: {}", if pass { "PASS" } else { "FAIL" }), t.ink2);
+        }
+    }
+    let count = |field: &str| pair[field].as_u64().map(|n| n.to_string()).unwrap_or_else(|| "not recorded".into());
+    paired_line(doc, y, w, &format!("{} generated rows · {} windows", count("positions"), count("windows")), t.ink2);
+    let delta = |field: &str, scale: f64, unit: &str, digits: usize| {
+        pair[field].as_f64().filter(|v| v.is_finite()).map(|n| format!("{:+.*} {unit}", digits, n * scale))
+            .unwrap_or_else(|| "not recorded".into())
+    };
+    for (label, field, upper, scale, unit, digits) in [
+        ("KL delta", "kl_delta", "kl_upper95", 1.0, "nat", 6),
+        ("Top-1 loss", "top1_loss", "top1_upper95", 100.0, "pp", 3),
+    ] {
+        paired_line(doc, y, w, &format!("{label}: {}", delta(field, scale, unit, digits)), t.ink2);
+        paired_line(doc, y, w, &format!("upper95: {}", delta(upper, scale, unit, digits)), t.ink2);
+    }
+    paired_line(doc, y, w, "Negative delta = improvement", t.muted);
+    let margin = |field: &str, scale: f64, unit: &str| {
+        pair[field].as_f64().map(|n| format!("{:.3} {unit}", n * scale)).unwrap_or_else(|| "not recorded".into())
+    };
+    paired_line(doc, y, w, &format!("Margins: KL {}; top-1 {}", margin("kl_margin", 1.0, "nat"), margin("top1_margin", 100.0, "pp")), t.ink2);
+    paired_line(doc, y, w, &format!("Bootstrap {} · seed {}", count("bootstrap"), count("seed")), t.ink2);
+    for (label, arm, key) in [("Candidate", "candidate_arm", "candidate_verdict"), ("Baseline", "baseline_arm", "baseline_verdict")] {
+        let verdict = &pair[key];
+        let result = match verdict["pass"].as_bool() { Some(true) => "PASS", Some(false) => "FAIL", None => "not recorded" };
+        paired_line(doc, y, w, &format!("{label} absolute: {result} · {}", pair[arm].as_str().unwrap_or("arm not recorded")), t.ink2);
+        if let (Some(top1), Some(kl)) = (num(&verdict["generated"], "top1"), num(&verdict["generated"], "kl")) {
+            paired_line(doc, y, w, &format!("Generated top-1 {:.3}% · KL {:.6} nat", top1 * 100.0, kl), t.ink2);
+        }
+    }
+    if diagnostic { paired_identities(doc, t, y, w, pair, false); }
+    *y += 8.0;
+}
+
+fn paired_identities(doc: &mut Doc, t: &Theme, y: &mut f64, w: f64, value: &Value, joint: bool) {
+    let source = if joint { value } else { &value["checkpoints"] };
+    if let Some(root) = source["reference_root"].as_str() {
+        paired_line(doc, y, w, &format!("Reference root: {root}"), t.ink2);
+    }
+    let keys = if joint { ["candidate_identity", "baseline_identity"] } else { ["candidate", "baseline"] };
+    for (label, key) in ["Candidate", "Baseline"].into_iter().zip(keys) {
+        if let Some(id) = source[key]["checkpoint"].as_str() {
+            paired_line(doc, y, w, &format!("{label}: {id}"), t.ink2);
+            paired_line(doc, y, w, &format!("Revision: {}", source[key]["revision"].as_str().unwrap_or("not recorded")), t.ink2);
+        }
+    }
 }
 
 /// One scoring path: a headline (PASS/FAIL and the four metrics against their
@@ -917,6 +1013,41 @@ mod context_load_tests {
             let svg = doc.finish();
             assert!(svg.contains("4.0 bpw"));
             assert!(svg.contains(if root { "reference-root format" } else { "tier:" }));
+        }
+    }
+
+    #[test]
+    fn paired_fidelity_renderer_uses_signed_units_and_exact_height_at_both_widths() {
+        let report = crate::sample::full_report();
+        let mut value = report.panel("fidelity").unwrap().latest().unwrap().clone();
+        let paired = &mut value["paired"]["comparison"];
+        paired["kl_delta"] = serde_json::json!(-0.00123);
+        paired["kl_upper95"] = serde_json::json!(0.00045);
+        paired["top1_loss"] = serde_json::json!(0.0025);
+        paired["top1_upper95"] = serde_json::json!(0.006);
+        paired["decision"] = serde_json::json!("inconclusive");
+        paired["pass"] = serde_json::json!(false);
+        paired["diagnostic_pass"] = serde_json::json!(false);
+        value["paired_prefill"] = value["paired"].clone();
+        // Old diagnostic reports have no absolute/decision metadata; they stay readable.
+        for key in ["candidate_verdict", "baseline_verdict", "candidate_arm", "baseline_arm", "decision", "decision_scope"] {
+            value["paired_prefill"]["comparison"].as_object_mut().unwrap().remove(key);
+        }
+        value["paired_joint"] = serde_json::json!({"unavailable":"authentic sealed offline panel metadata unavailable"});
+        let theme = &super::super::theme::NORMAL;
+        for width in [320.0,960.0] {
+            let mut probe = super::Doc::new(width,0.0);
+            let height = super::fidelity(&mut probe,theme,&value,width);
+            let mut doc = super::Doc::new(width,height);
+            assert_eq!(super::fidelity(&mut doc,theme,&value,width),height);
+            let svg = doc.finish();
+            assert!(svg.contains(&format!(r#"height="{height}""#)));
+            for expected in ["Paired decode · path diagnostic: INCONCLUSIVE", "KL delta: -0.001230 nat",
+                "Top-1 loss: +0.250 pp", "upper95: +0.600 pp", "Paired prefill · path diagnostic: FAIL (legacy path only)",
+                "Candidate absolute: not recorded", "Joint precision qualification unavailable"] {
+                assert!(svg.contains(expected), "{expected} at {width}");
+            }
+            super::super::png::png(&svg, 1.0).unwrap();
         }
     }
 

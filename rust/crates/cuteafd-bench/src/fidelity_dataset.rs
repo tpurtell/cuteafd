@@ -146,11 +146,11 @@ pub fn standard_half(id: &str) -> Result<&'static str> {
 
 /// Exact ids a set with these per-block window counts must contain, derived from the
 /// windows present (block counts include the anchor in its block).
-pub fn standard_layout(reference: &Reference) -> Result<std::collections::BTreeMap<String, usize>> {
+fn layout(windows: &[&Window]) -> Result<std::collections::BTreeMap<String, usize>> {
     use std::collections::{BTreeMap, BTreeSet};
     let split = split();
     let mut counts = BTreeMap::new();
-    for w in &reference.windows { *counts.entry(w.block.clone()).or_insert(0usize) += 1; }
+    for w in windows { *counts.entry(w.block.clone()).or_insert(0usize) += 1; }
     let mut expected = BTreeSet::new();
     for (block, count) in &counts {
         let prefix = &split.blocks.iter().find(|(b, _)| b == block)
@@ -160,10 +160,10 @@ pub fn standard_layout(reference: &Reference) -> Result<std::collections::BTreeM
         for index in 0..count - anchored { expected.insert(format!("{prefix}{index:02}")); }
         if anchored == 1 { expected.insert(split.anchor.clone()); }
     }
-    let present: BTreeSet<_> = reference.windows.iter().map(|w| w.id.clone()).collect();
-    ensure!(present.len() == reference.windows.len() && present == expected,
+    let present: BTreeSet<_> = windows.iter().map(|w| w.id.clone()).collect();
+    ensure!(present.len() == windows.len() && present == expected,
         "dataset window ids differ from its declared block counts (gap, duplicate or misnamed window)");
-    for w in &reference.windows {
+    for w in windows {
         let prefix = &split.blocks.iter().find(|(b, _)| *b == w.block).unwrap().1;
         ensure!(w.id == split.anchor || w.id.starts_with(prefix.as_str()), "window {} block {} differs", w.id, w.block);
         standard_half(&w.id)?;
@@ -171,28 +171,42 @@ pub fn standard_layout(reference: &Reference) -> Result<std::collections::BTreeM
     Ok(counts)
 }
 
-pub fn standard_ids(reference: &Reference, path: &str) -> Result<Vec<String>> {
-    standard_layout(reference)?;
+fn split_ids(windows: &[&Window], path: &str) -> Result<Vec<String>> {
+    layout(windows)?;
     let mut ids = Vec::new();
-    for w in &reference.windows { if standard_half(&w.id)? == path { ids.push(w.id.clone()); } }
+    for w in windows { if standard_half(&w.id)? == path { ids.push(w.id.clone()); } }
     // Sealed order first, then extension ids in window order.
     let sealed = if path == "decode" { &split().decode } else { &split().prefill };
     ids.sort_by_key(|id| sealed.iter().position(|s| s == id).unwrap_or(usize::MAX));
     Ok(ids)
 }
 
-pub fn standard_balance(reference: &Reference) -> Value {
+fn split_balance(windows: &[&Window], positions: impl Fn(&Window) -> Vec<usize>) -> Value {
     let mut balance = json!({});
     for path in ["decode", "prefill"] {
         let mut buckets = std::collections::BTreeMap::new();
         let mut generated = 0usize;
-        for w in reference.windows.iter().filter(|w| standard_half(&w.id).ok() == Some(path)) {
+        for w in windows.iter().filter(|w| standard_half(&w.id).ok() == Some(path)) {
             *buckets.entry(w.bucket.as_str()).or_insert(0usize) += 1;
-            generated += w.positions.iter().filter(|p| w.roles[p.pos] == "gen").count();
+            generated += positions(w).iter().filter(|&&p| w.roles[p] == "gen").count();
         }
         balance[path] = json!({"context_buckets":buckets,"generated_positions":generated});
     }
     balance
+}
+
+fn window_refs(reference: &Reference) -> Vec<&Window> { reference.windows.iter().collect() }
+fn scored_positions(window: &Window) -> Vec<usize> { window.positions.iter().map(|p| p.pos).collect() }
+fn sealed_positions(window: &Window) -> Vec<usize> { (window.score_from..window.tokens.len()).collect() }
+
+pub fn standard_layout(reference: &Reference) -> Result<std::collections::BTreeMap<String, usize>> {
+    layout(&window_refs(reference))
+}
+pub fn standard_ids(reference: &Reference, path: &str) -> Result<Vec<String>> {
+    split_ids(&window_refs(reference), path)
+}
+pub fn standard_balance(reference: &Reference) -> Value {
+    split_balance(&window_refs(reference), scored_positions)
 }
 
 pub fn prefill_admitted(settings: &[crate::report::Setting]) -> bool {
@@ -202,14 +216,13 @@ pub fn prefill_admitted(settings: &[crate::report::Setting]) -> bool {
 
 /// Fail closed unless the set's windows are exactly its declared block counts under
 /// the sealed split rule; then check per-half rows and bucket balance.
-pub fn standard_windows(reference: &Reference, path: &str, admitted: bool) -> Result<Vec<Window>> {
+fn validate_standard(windows: &[&Window], positions: impl Fn(&Window) -> Vec<usize>) -> Result<()> {
     use std::collections::BTreeMap;
-    reference.validate()?;
-    standard_layout(reference)?;
-    ensure!(reference.windows.iter().all(|w| w.positions.len() == 512), "dataset differs from 512-row standard windows");
+    layout(windows)?;
+    ensure!(windows.iter().all(|w| positions(w).len() == 512), "dataset differs from 512-row standard windows");
     let halves: Vec<Vec<&Window>> = ["decode", "prefill"].iter().map(|half| {
-        let ids = standard_ids(reference, half).unwrap();
-        ids.iter().map(|id| reference.windows.iter().find(|w| &w.id == id).unwrap()).collect()
+        let ids = split_ids(windows, half).unwrap();
+        ids.iter().map(|id| *windows.iter().find(|w| &w.id == id).unwrap()).collect()
     }).collect();
     let mut buckets = Vec::new();
     for half in &halves {
@@ -217,7 +230,7 @@ pub fn standard_windows(reference: &Reference, path: &str, admitted: bool) -> Re
         let mut roles = BTreeMap::new();
         for w in half {
             *counts.entry(w.bucket.as_str()).or_insert(0i32) += 1;
-            for p in &w.positions { *roles.entry(w.roles[p.pos].as_str()).or_insert(0usize) += 1; }
+            for p in positions(w) { *roles.entry(w.roles[p].as_str()).or_insert(0usize) += 1; }
         }
         ensure!(roles.get("ctx").copied().unwrap_or(0) > 0,
             "standard-v2 requires context and generated rows in each half");
@@ -229,10 +242,18 @@ pub fn standard_windows(reference: &Reference, path: &str, admitted: bool) -> Re
     ensure!(buckets[0].keys().chain(buckets[1].keys()).all(|k|
         (buckets[0].get(k).copied().unwrap_or(0) - buckets[1].get(k).copied().unwrap_or(0)).abs() <= STANDARD_BUCKET_DIFF_MAX),
         "standard-v2 context buckets are not balanced");
+    Ok(())
+}
+
+pub fn standard_windows(reference: &Reference, path: &str, admitted: bool) -> Result<Vec<Window>> {
+    reference.validate()?;
+    let windows = window_refs(reference);
+    validate_standard(&windows, scored_positions)?;
     ensure!(matches!(path, "decode" | "prefill") && (admitted || path == "decode"),
         "standard-v2 prefill scoring not admitted");
     if !admitted { return Ok(reference.windows.clone()); }
-    Ok(halves[usize::from(path == "prefill")].iter().map(|w| (*w).clone()).collect())
+    let ids = split_ids(&windows, path)?;
+    Ok(ids.iter().map(|id| reference.windows.iter().find(|w| &w.id == id).unwrap().clone()).collect())
 }
 
 pub fn ensure_valid_publication(repo: &str, commit: &str, config: &str) -> Result<()> {
@@ -386,7 +407,7 @@ fn pinned_manifest_sha256(repo: &str, commit: &str, config: &str) -> Option<&'st
 
 /// Offline-only loader for an already-cached sealed dataset publication.
 /// Returns `Ok(None)` if the manifest is not present in `cache`; never performs network I/O.
-pub fn load_cached(cache: &Path, repo: &str, commit: &str, config: &str) -> Result<Option<(Reference, String, Value)>> {
+fn cached_manifest(cache: &Path, repo: &str, commit: &str, config: &str) -> Result<Option<(PathBuf, String, Value)>> {
     ensure_valid_publication(repo, commit, config)?;
     ensure!(revision(commit), "dataset revision must be an immutable lowercase 40-hex HF commit");
     let parts: Vec<_> = repo.split('/').collect();
@@ -408,10 +429,11 @@ pub fn load_cached(cache: &Path, repo: &str, commit: &str, config: &str) -> Resu
                 "pinned publication logit root differs from highest official root {}", p.root);
         }
     }
-    let reference = load(&base, &manifest)?;
-    let qualification: Value = serde_json::from_slice(&checked(&base, "qualification.json",
-        manifest["qualification_sha256"].as_str().context("qualification hash")?)?)?;
-    let label = qualification_label(&qualification, &manifest)?;
+    Ok(Some((base, digest(&bytes), manifest)))
+}
+
+fn dataset_identity(qualification: &Value, manifest: &Value, repo: &str, commit: &str, config: &str) -> Result<Value> {
+    let label = qualification_label(qualification, manifest)?;
     let dataset = json!({
         "repository": repo,
         "revision": commit,
@@ -420,7 +442,133 @@ pub fn load_cached(cache: &Path, repo: &str, commit: &str, config: &str) -> Resu
         "root_checkpoint": manifest["root_checkpoint"],
         "text_checkpoint": manifest.get("text_checkpoint").unwrap_or(&manifest["checkpoint"]),
     });
-    Ok(Some((reference, digest(&bytes), dataset)))
+    Ok(dataset)
+}
+
+pub fn load_cached(cache: &Path, repo: &str, commit: &str, config: &str) -> Result<Option<(Reference, String, Value)>> {
+    let Some((base, digest, manifest)) = cached_manifest(cache, repo, commit, config)? else { return Ok(None); };
+    let reference = load(&base, &manifest)?;
+    let qualification: Value = serde_json::from_slice(&checked(&base, "qualification.json",
+        manifest["qualification_sha256"].as_str().context("qualification hash")?)?)?;
+    let dataset = dataset_identity(&qualification, &manifest, repo, commit, config)?;
+    Ok(Some((reference, digest, dataset)))
+}
+
+
+/// Authenticated panel metadata only. No scored tensor rows are loaded or synthesized.
+pub(crate) struct VerifiedPanel {
+    digest: String,
+    set_sha256: String,
+    dataset: Value,
+    expect: crate::reference::Expect,
+    windows: Vec<Window>,
+}
+
+pub(crate) fn load_cached_panel_metadata(cache: &Path, run: &crate::fidelity::Run) -> Result<Option<VerifiedPanel>> {
+    let dataset = run.dataset.as_ref().context("checked dual comparison requires published dataset metadata")?;
+    let repo = dataset["repository"].as_str().context("missing dataset repository")?;
+    let commit = dataset["revision"].as_str().context("missing dataset revision")?;
+    let config = dataset["config"].as_str().context("missing dataset config")?;
+    let Some((base, digest, manifest)) = cached_manifest(cache, repo, commit, config)? else { return Ok(None); };
+    let (panel, qualification) = panel_documents(&base, &manifest)?;
+    let dataset = dataset_identity(&qualification, &manifest, repo, commit, config)?;
+    let files = manifest["files"].as_array().context("tensor files")?;
+    let raw_windows = panel["windows"].as_array().context("panel windows")?;
+    ensure!(!raw_windows.is_empty() && files.len() == raw_windows.len(), "dataset window coverage differs");
+    let mut seen = std::collections::BTreeSet::new();
+    let mut windows = Vec::new();
+    for raw in raw_windows {
+        let entry = window_entry(files, raw)?;
+        let window = parse_panel_window(raw, &qualification, &manifest)?;
+        ensure!(seen.insert(window.id.clone()), "duplicate window {}", window.id);
+        ensure!(window.tokens.len() - window.score_from == 512 && entry["shape"] == json!([512,1024]),
+            "dataset scored row count differs");
+        windows.push(window);
+    }
+    if matches!(qualification["kind"].as_str(), Some("reference" | "reference_only")) {
+        layout(&windows.iter().collect::<Vec<_>>())?;
+    }
+    ensure!(dataset["root_checkpoint"]["id"].as_str().is_some_and(|s| !s.is_empty())
+        && dataset["text_checkpoint"].as_str().is_some_and(|s| !s.is_empty()), "missing panel root/text identity");
+    let set_sha256 = manifest["set_sha256"].as_str().context("missing set digest")?.to_owned();
+    ensure!(!set_sha256.is_empty(), "empty set digest");
+    let expect = serde_json::from_value(manifest["expect"].clone())?;
+    let verified = VerifiedPanel { digest, set_sha256, dataset, expect, windows };
+    verified.verify(run)?;
+    Ok(Some(verified))
+}
+
+/// Exact publication identity, with tier-specific metadata removed by the caller.
+pub(crate) fn verify_dataset_identity(dataset: &Value, manifest_dataset: &Value) -> Result<()> {
+    for field in ["repository", "revision", "config", "qualification", "root_checkpoint", "text_checkpoint"] {
+        ensure!(dataset.get(field) == manifest_dataset.get(field),
+            "claimed dataset.{field} differs from authentic sealed manifest");
+    }
+    ensure!(dataset == manifest_dataset, "claimed dataset publication metadata differs from authentic sealed manifest");
+    Ok(())
+}
+
+impl VerifiedPanel {
+    /// Validate exactly the authentic row keys and run identity, not absent reference logits.
+    pub(crate) fn verify(&self, run: &crate::fidelity::Run) -> Result<()> {
+        ensure!(run.reference_sha256 == self.digest && run.set_sha256 == self.set_sha256,
+            "run reference or set digest differs from sealed manifest");
+        let mut dataset = run.dataset.clone().context("missing dataset identity")?;
+        let object = dataset.as_object_mut().context("dataset must be an object")?;
+        let subset = object.remove("standard_subset");
+        verify_dataset_identity(&dataset, &self.dataset)?;
+        let expected_kind = match dataset["qualification"].as_str() {
+            Some("paired qualified") => "qualified-top1024-plus-tail",
+            Some("reference") => "reference-top1024-plus-tail",
+            Some("reference-only qualified") => "reference-only-top1024-plus-tail",
+            _ => anyhow::bail!("unsupported dataset qualification label"),
+        };
+        ensure!(run.kl_kind == expected_kind, "run KL estimator differs from sealed qualification");
+        if let Some(recorded) = &run.reference_selection {
+            ensure!(dataset["root_checkpoint"]["id"] == recorded.reference_root
+                && dataset["revision"] == recorded.revision && dataset["config"] == recorded.config,
+                "recorded reference resolution differs from manifest");
+            if let Some(text) = &recorded.text_checkpoint {
+                ensure!(dataset["text_checkpoint"] == *text, "recorded text checkpoint differs from manifest");
+            }
+        }
+        ensure!(run.floor_top1 == self.expect.top1_min && run.floor_kl == self.expect.kl_max
+            && run.tripwire_expect == self.expect.tripwires, "run expectations differ from sealed manifest");
+        let windows: Vec<&Window> = self.windows.iter().collect();
+        let path = match run.path_shape.as_str() {
+            "decode-shaped" => "decode", "prefill-shaped" => "prefill",
+            _ => anyhow::bail!("unknown scoring shape"),
+        };
+        let ids = match run.tier.as_str() {
+            STANDARD_TIER => {
+                validate_standard(&windows, sealed_positions)?;
+                let decode = split_ids(&windows, "decode")?;
+                let prefill = split_ids(&windows, "prefill")?;
+                let expected = json!({"version":STANDARD_TIER,"sha256":STANDARD_SPLIT_SHA256,
+                    "mode":format!("{} decode / {} prefill", decode.len(), prefill.len()),"decode":decode,"prefill":prefill});
+                ensure!(subset.as_ref() == Some(&expected), "standard_subset differs from authentic split");
+                if path == "decode" { decode } else { prefill }
+            }
+            "full" => {
+                ensure!(subset.is_none(), "full comparison must not claim a standard_subset");
+                windows.iter().map(|w| w.id.clone()).collect()
+            }
+            _ => anyhow::bail!("checked dual comparison requires Full or Standard-v2"),
+        };
+        let mut expected = std::collections::BTreeSet::new();
+        for w in windows.into_iter().filter(|w| ids.contains(&w.id)) {
+            for p in sealed_positions(w) {
+                expected.insert((w.id.as_str(), w.block.as_str(), w.bucket.as_str(), w.roles[p].as_str(), p));
+            }
+        }
+        let mut actual = std::collections::BTreeSet::new();
+        for row in &run.score.records {
+            ensure!(actual.insert((row.window.as_str(),row.block.as_str(),row.bucket.as_str(),row.role.as_str(),row.position)),
+                "duplicate scored row");
+        }
+        ensure!(actual == expected, "run row coverage differs from authentic panel");
+        Ok(())
+    }
 }
 
 pub fn download(agent: &ureq::Agent, cache: &Path, repo: &str, commit: &str, config: &str)
@@ -491,7 +639,7 @@ fn floats(bytes: &[u8]) -> Vec<f64> {
     bytes.chunks_exact(4).map(|b| f64::from(f32::from_le_bytes(b.try_into().unwrap()))).collect()
 }
 
-pub fn load(root: &Path, manifest: &Value) -> Result<Reference> {
+fn panel_documents(root: &Path, manifest: &Value) -> Result<(Value, Value)> {
     // Ergo's independent-window proof is qualified for the sealed publication
     // only; even local callers must use its exact immutable manifest.
     if is_ergo_reference(manifest) {
@@ -510,6 +658,38 @@ pub fn load(root: &Path, manifest: &Value) -> Result<Reference> {
             && manifest["checkpoint"] == manifest["root_checkpoint"]["id"],
             "reference-only panel identity differs");
     }
+    Ok((panel, qualification))
+}
+
+fn window_entry<'a>(files: &'a [Value], raw: &Value) -> Result<&'a Value> {
+    let matches: Vec<_> = files.iter().filter(|e| e["window"] == raw["id"]).collect();
+    ensure!(matches.len() == 1, "missing or duplicate tensor window");
+    Ok(matches[0])
+}
+
+fn parse_panel_window(raw: &Value, qualification: &Value, manifest: &Value) -> Result<Window> {
+    let mut value = raw.clone(); value["positions"] = json!([]); value["top_k"] = json!(1024);
+    let window: Window = serde_json::from_value(value)?;
+    if manifest["family"] == "lfm3" {
+        // qualification_label has required the official-full reference kind.
+        let proof = &qualification["official_full"]["windows"][window.id.as_str()];
+        ensure!(proof["tokens"] == json!(window.tokens.len())
+            && proof["tokens_sha256"] == digest(&serde_json::to_vec(&window.tokens)?),
+            "LFM3 official-full token proof differs: {}", window.id);
+    }
+    if is_ergo_reference(manifest) {
+        let proof = &qualification["independent_windows"]["windows"][window.id.as_str()];
+        ensure!(proof["tokens"] == json!(window.tokens.len())
+            && proof["tokens_sha256"] == digest(&serde_json::to_vec(&window.tokens)?)
+            && proof["query_heads_per_call"] == json!(if window.tokens.len() <= 8448 { 64 } else { 8 }),
+            "Ergo independent-window token or attention geometry differs: {}", window.id);
+    }
+    window.validate_metadata(manifest["vocab"].as_u64().context("missing vocabulary")? as usize)?;
+    Ok(window)
+}
+
+pub fn load(root: &Path, manifest: &Value) -> Result<Reference> {
+    let (panel, qualification) = panel_documents(root, manifest)?;
     let mut reference: Reference = serde_json::from_value(json!({"name":manifest["config"],
         "models":[manifest["checkpoint"]],"vocab":manifest["vocab"],"expect":manifest["expect"],
         "schema":"cuteafd.fidelity.reference/2","checkpoint":manifest["checkpoint"],
@@ -518,25 +698,8 @@ pub fn load(root: &Path, manifest: &Value) -> Result<Reference> {
     let windows = panel["windows"].as_array().context("panel windows")?;
     ensure!(files.len() == windows.len(), "dataset window coverage differs");
     for raw in windows {
-        let matches: Vec<_> = files.iter().filter(|e| e["window"] == raw["id"]).collect();
-        ensure!(matches.len() == 1, "missing or duplicate tensor window");
-        let entry = matches[0];
-        let mut value = raw.clone(); value["positions"] = json!([]); value["top_k"] = json!(1024);
-        let mut window: Window = serde_json::from_value(value)?;
-        if manifest["family"] == "lfm3" {
-            // qualification_label has required the official-full reference kind.
-            let proof = &qualification["official_full"]["windows"][window.id.as_str()];
-            ensure!(proof["tokens"] == json!(window.tokens.len())
-                && proof["tokens_sha256"] == digest(&serde_json::to_vec(&window.tokens)?),
-                "LFM3 official-full token proof differs: {}", window.id);
-        }
-        if is_ergo_reference(manifest) {
-            let proof = &qualification["independent_windows"]["windows"][window.id.as_str()];
-            ensure!(proof["tokens"] == json!(window.tokens.len())
-                && proof["tokens_sha256"] == digest(&serde_json::to_vec(&window.tokens)?)
-                && proof["query_heads_per_call"] == json!(if window.tokens.len() <= 8448 { 64 } else { 8 }),
-                "Ergo independent-window token or attention geometry differs: {}", window.id);
-        }
+        let entry = window_entry(files, raw)?;
+        let mut window = parse_panel_window(raw, &qualification, manifest)?;
         let bytes = checked(root, entry["path"].as_str().context("tensor path")?, entry["sha256"].as_str().context("tensor hash")?)?;
         ensure!(entry["bytes"].as_u64() == Some(bytes.len() as u64), "tensor byte length differs");
         let n = window.tokens.len().checked_sub(window.score_from).context("invalid score start")?;

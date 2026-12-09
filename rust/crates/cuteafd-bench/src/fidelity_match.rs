@@ -72,7 +72,7 @@ pub fn official(model: &str) -> Option<&'static Publication> {
     PUBLICATIONS.iter().find(|p| p.siblings.contains(&model))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Resolution {
     pub reference_match: String,
     pub reference_root: String,

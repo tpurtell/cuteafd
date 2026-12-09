@@ -1,5 +1,5 @@
 //! Remote fidelity probes and local paired comparison, without a teacher service.
-use crate::fidelity::{compare_full_paired, compare_paired, CrossCheckpoints, Pairing, Run};
+use crate::fidelity::{compare_dual_paired, compare_paired, CrossCheckpoints, FullComparison, Pairing, Run, PAIRED_BOOTSTRAP, PAIRED_SEED};
 use crate::reference::{Fidelity, Reference};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
@@ -32,12 +32,15 @@ pub enum Action {
         a_prefill: PathBuf,
         #[arg(long)]
         b_prefill: PathBuf,
-        #[arg(long, default_value_t = 5000)]
+        #[arg(long, default_value_t = PAIRED_BOOTSTRAP)]
         bootstrap: usize,
-        #[arg(long, default_value_t = 20260829)]
+        #[arg(long, default_value_t = PAIRED_SEED)]
         seed: u64,
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Local sealed-dataset cache for checked dual comparisons.
+        #[arg(long)]
+        dataset_cache: Option<PathBuf>,
         /// Pair two quants of one reference root (same pinned set, reference and build);
         /// the checkpoints and a closed list of quant-selection settings may differ.
         #[arg(long, conflicts_with_all = ["code_ab", "layout_ab"])]
@@ -54,18 +57,21 @@ pub enum Action {
         a: PathBuf,
         b: PathBuf,
         /// Select a path from an automatic Standard report (also accepts standalone Run files).
-        #[arg(long, value_parser = ["decode", "prefill"], default_value = "decode")]
+        #[arg(long, value_parser = ["decode", "prefill", "both"], default_value = "decode")]
         score_path: String,
         #[arg(long)]
         top1_margin: Option<f64>,
         #[arg(long)]
         kl_margin: Option<f64>,
-        #[arg(long, default_value_t = 5000)]
+        #[arg(long, default_value_t = PAIRED_BOOTSTRAP)]
         bootstrap: usize,
-        #[arg(long, default_value_t = 20260829)]
+        #[arg(long, default_value_t = PAIRED_SEED)]
         seed: u64,
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Local sealed-dataset cache for checked dual comparisons.
+        #[arg(long)]
+        dataset_cache: Option<PathBuf>,
         /// Pair two quants of one reference root (same pinned set, reference and build);
         /// the checkpoints and a closed list of quant-selection settings may differ.
         #[arg(long, conflicts_with_all = ["code_ab", "layout_ab"])]
@@ -597,6 +603,32 @@ fn cross_checkpoint_line(c: &CrossCheckpoints) -> String {
         c.candidate.checkpoint, c.candidate.revision, c.baseline.checkpoint, c.baseline.revision, c.reference_root)
 }
 
+pub(crate) fn dataset_cache_path(explicit: Option<PathBuf>) -> PathBuf {
+    explicit.or_else(|| std::env::var_os("CUTEAFD_FIDELITY_CACHE").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache/cuteafd/fidelity"))
+}
+
+fn ensure_fixed_bootstrap(bootstrap: usize, seed: u64) -> Result<()> {
+    ensure!(bootstrap == PAIRED_BOOTSTRAP && seed == PAIRED_SEED, "checked dual comparisons require 5000 bootstrap replicates and seed 20260829");
+    Ok(())
+}
+
+fn checked_dual(ad: &Run, bd: &Run, ap: &Run, bp: &Run, cache: Option<PathBuf>, pairing: Pairing) -> Result<FullComparison> {
+    let cache = dataset_cache_path(cache);
+    let panel = crate::fidelity_dataset::load_cached_panel_metadata(&cache, ad)?
+        .with_context(|| format!("authentic sealed offline metadata not found in {}", cache.display()))?;
+    compare_dual_paired(ad, bd, ap, bp, &panel, pairing)
+}
+
+fn emit_dual(comparison: &FullComparison, out: Option<PathBuf>) -> Result<bool> {
+    let text = serde_json::to_string_pretty(comparison)?;
+    if let Some(path) = out { std::fs::write(path, &text)?; }
+    println!("{text}");
+    if let Some(checkpoints) = &comparison.checkpoints { eprintln!("{}", cross_checkpoint_line(checkpoints)); }
+    eprintln!("Both {} statistical paths checked; separate agentic replay remains required.", comparison.tier.as_deref().unwrap_or("unknown tier"));
+    Ok(comparison.pass)
+}
+
 /// Exit 0 pass / 3 gate failure / 1 error is handled at the daemon edge.
 pub fn execute(args: Args) -> Result<bool> {
     match args.action {
@@ -621,30 +653,36 @@ pub fn execute(args: Args) -> Result<bool> {
             }
             Ok(runs.iter().all(run_pass))
         }
-        Action::CompareFull { a_decode, b_decode, a_prefill, b_prefill, bootstrap, seed, out, cross_checkpoint, code_ab, layout_ab } => {
-            let load = |path: PathBuf| -> Result<Run> {
-                Ok(cuteafd_loader::read_json_file(&path)?)
-            };
+        Action::CompareFull { a_decode, b_decode, a_prefill, b_prefill, bootstrap, seed, out, dataset_cache, cross_checkpoint, code_ab, layout_ab } => {
+            ensure_fixed_bootstrap(bootstrap, seed)?;
+            let load = |path: PathBuf| -> Result<Run> { Ok(cuteafd_loader::read_json_file(&path)?) };
+            let (ad, bd, ap, bp) = (load(a_decode)?, load(b_decode)?, load(a_prefill)?, load(b_prefill)?);
+            ensure!(ad.tier == "full", "CompareFull requires the full tier");
             let hub = crate::fidelity_match::hub();
-            let comparison = compare_full_paired(&load(a_decode)?, &load(b_decode)?,
-                &load(a_prefill)?, &load(b_prefill)?, bootstrap, seed, pairing(cross_checkpoint, code_ab, layout_ab, &hub))?;
-            let text = serde_json::to_string_pretty(&comparison)?;
-            if let Some(path) = out { std::fs::write(path, &text)?; }
-            println!("{text}");
-            if let Some(checkpoints) = &comparison.checkpoints { eprintln!("{}", cross_checkpoint_line(checkpoints)); }
-            eprintln!("Both full-tier statistical paths checked; separate agentic replay remains required.");
-            Ok(comparison.pass)
+            let comparison = checked_dual(&ad, &bd, &ap, &bp, dataset_cache, pairing(cross_checkpoint, code_ab, layout_ab, &hub))?;
+            emit_dual(&comparison, out)
         }
-        Action::Compare { a, b, score_path, top1_margin, kl_margin, bootstrap, seed, out, cross_checkpoint, code_ab, layout_ab } => {
-            let load = |path: PathBuf| -> Result<Run> {
-                let value: Value = cuteafd_loader::read_json_file(&path)?;
+        Action::Compare { a, b, score_path, top1_margin, kl_margin, bootstrap, seed, out, dataset_cache, cross_checkpoint, code_ab, layout_ab } => {
+            let a: Value = cuteafd_loader::read_json_file(&a)?;
+            let b: Value = cuteafd_loader::read_json_file(&b)?;
+            let hub = crate::fidelity_match::hub();
+            if score_path == "both" {
+                ensure!(top1_margin.is_none() && kl_margin.is_none(), "both paths require fixed margins");
+                ensure_fixed_bootstrap(bootstrap, seed)?;
+                let path = |value: &Value, name: &str| -> Result<Run> {
+                    serde_json::from_value(value[name].clone()).with_context(|| format!("missing complete {name} scoring path"))
+                };
+                let comparison = checked_dual(&path(&a,"decode")?, &path(&b,"decode")?,
+                    &path(&a,"prefill")?, &path(&b,"prefill")?, dataset_cache, pairing(cross_checkpoint, code_ab, layout_ab, &hub))?;
+                return emit_dual(&comparison, out);
+            }
+            let load = |value: Value| -> Result<Run> {
                 let value = if value["schema"] == "cuteafd.fidelity.run/2" { value } else { value[&score_path].clone() };
                 serde_json::from_value(value).context("missing selected scoring path")
             };
             let a = load(a)?;
             let b = load(b)?;
             let margin = if a.tier == "quick" { 0.01 } else { 0.005 };
-            let hub = crate::fidelity_match::hub();
             let comparison = compare_paired(&a, &b, top1_margin.unwrap_or(margin), kl_margin.unwrap_or(margin),
                 bootstrap, seed, pairing(cross_checkpoint, code_ab, layout_ab, &hub))?;
             let text = serde_json::to_string_pretty(&comparison)?;
@@ -724,7 +762,7 @@ fn ensure_full_pair_identity(decode: &Run, prefill: &Run) -> Result<()> {
     ensure!(decode.verify_rows == prefill.verify_rows,
         "full-decode and full-prefill verify_rows differ ({:?} vs {:?})", decode.verify_rows, prefill.verify_rows);
     ensure!(decode.dataset == prefill.dataset, "full-decode and full-prefill dataset identity differ");
-    ensure!(serde_json::to_value(&decode.reference_selection)? == serde_json::to_value(&prefill.reference_selection)?,
+    ensure!(decode.reference_selection == prefill.reference_selection,
         "full-decode and full-prefill reference_selection differ");
     ensure_server_identity(&decode.engine, &decode.settings, &prefill.engine, &prefill.settings)?;
     ensure!(decode.floor_top1.to_bits() == prefill.floor_top1.to_bits()
@@ -765,9 +803,7 @@ fn load_and_verify_reference(
     let repo = dataset["repository"].as_str().context("dataset missing repository")?;
     let revision = dataset["revision"].as_str().context("dataset missing revision")?;
     let config = dataset["config"].as_str().context("dataset missing config")?;
-    let cache = args.dataset_cache.clone()
-        .or_else(|| std::env::var_os("CUTEAFD_FIDELITY_CACHE").map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache/cuteafd/fidelity"));
+    let cache = dataset_cache_path(args.dataset_cache.clone());
     let (reference, digest, manifest_dataset) = match crate::fidelity_dataset::load_cached(&cache, repo, revision, config)? {
         Some(loaded) => loaded,
         None => bail!(
@@ -797,17 +833,7 @@ fn verify_loaded_reference(
     ensure!(full_decode.set_sha256 == expected_set_sha256,
         "full runs set_sha256 ({}) differs from reference ({expected_set_sha256})", full_decode.set_sha256);
 
-    // Bind every claimed publication metadata field in the Full runs' dataset to the manifest-derived identity.
-    for field in ["repository", "revision", "config", "qualification", "root_checkpoint", "text_checkpoint"] {
-        ensure!(
-            dataset.get(field) == manifest_dataset.get(field),
-            "full runs claimed dataset.{field} differs from authentic sealed manifest"
-        );
-    }
-    ensure!(
-        dataset == manifest_dataset,
-        "full runs claimed dataset publication metadata differs from authentic sealed manifest"
-    );
+    crate::fidelity_dataset::verify_dataset_identity(dataset, manifest_dataset)?;
 
     let ref_decode_windows = crate::fidelity_dataset::standard_windows(&reference, "decode", true)?;
     let ref_prefill_windows = crate::fidelity_dataset::standard_windows(&reference, "prefill", true)?;
@@ -956,7 +982,7 @@ fn verify_direct_path(path_name: &str, derived: &Run, direct: &Run) -> Result<us
         "direct {path_name} dataset/standard_subset identity differs from derived");
     ensure!(direct.standard_balance == derived.standard_balance,
         "direct {path_name} standard_balance differs from derived");
-    ensure!(serde_json::to_value(&direct.reference_selection)? == serde_json::to_value(&derived.reference_selection)?,
+    ensure!(direct.reference_selection == derived.reference_selection,
         "direct {path_name} reference_selection differs from derived");
     ensure_server_identity(&derived.engine, &derived.settings, &direct.engine, &direct.settings)
         .with_context(|| format!("direct {path_name} engine/settings differ from derived"))?;
@@ -2082,6 +2108,97 @@ mod tests {
             records.iter().filter(|p| !(p.window == "a00" && p.position == 512)).map(row_key).collect();
         let err = verify_reference_row_coverage(&reference, &missing_row).unwrap_err().to_string();
         assert!(err.contains("differs from authentic reference"), "{err}");
+
+        // Reuse the preexisting generated metadata fixture for contract checks only.
+        // Delete its dense fixture after the dense loader tests: the checked comparator
+        // must not need any tensors, nor a locally present model snapshot.
+        let dense = cache_root.join(crate::fidelity_dataset::REPOSITORY.replace('/', "--"))
+            .join("1".repeat(40)).join("qwen4-v2_synthetic_test/tensors/shared.safetensors");
+        std::fs::remove_file(dense).unwrap();
+        let mut fd = full_decode.clone();
+        let mut fp = full_prefill.clone();
+        for run in [&mut fd, &mut fp] {
+            run.settings["snapshot"] = json!(format!("/missing/snapshots/{}", "a".repeat(40)));
+            run.settings["build"] = json!({"commit":"test-build"});
+        }
+        let verified = crate::fidelity_dataset::load_cached_panel_metadata(&cache_root, &fd).unwrap().unwrap();
+        let full = compare_dual_paired(&fd, &fd, &fp, &fp, &verified, Pairing::SameCheckpoint).unwrap();
+        assert!(full.pass && full.diagnostic_pass == Some(true));
+        assert!(full.decode.candidate_verdict.as_ref().unwrap().pass);
+        let mut truncated = fd.clone();
+        truncated.score.records.pop();
+        truncated.score = Fidelity::from_records(truncated.score.records);
+        assert!(compare_dual_paired(&truncated, &truncated, &fp, &fp, &verified, Pairing::SameCheckpoint).is_err());
+        let direct = build_independent_direct_standard(&reference, &manifest_sha256, &records);
+        let (mut sd, mut sp): (Run, Run) = (serde_json::from_value(direct["decode"].clone()).unwrap(),
+            serde_json::from_value(direct["prefill"].clone()).unwrap());
+        sd.settings = fd.settings.clone();
+        sp.settings = fp.settings.clone();
+        sd.verify_rows = Some(16);
+        let panel = crate::fidelity_dataset::load_cached_panel_metadata(&cache_root, &sd).unwrap().unwrap();
+        let standard = compare_dual_paired(&sd, &sd, &sp, &sp, &panel, Pairing::SameCheckpoint).unwrap();
+        assert!(standard.pass && standard.tier.as_deref() == Some(crate::fidelity_dataset::STANDARD_TIER));
+        let both_path = dir.path().join("checked-standard.json");
+        write_json(&both_path, &json!({"decode":sd,"prefill":sp}));
+        let output = dir.path().join("checked-standard-result.json");
+        let cli = Cli::try_parse_from(["fidelity","compare",both_path.to_str().unwrap(),both_path.to_str().unwrap(),
+            "--score-path","both","--dataset-cache",cache_root.to_str().unwrap(),"--out",output.to_str().unwrap()]).unwrap();
+        assert!(execute(cli.args).unwrap());
+        let saved: Value = cuteafd_loader::read_json_file(&output).unwrap();
+        assert_eq!(saved["pass"], true);
+        assert_eq!(saved["tier"], crate::fidelity_dataset::STANDARD_TIER);
+        assert_eq!(saved["decode"]["bootstrap"], PAIRED_BOOTSTRAP);
+        let cli = Cli::try_parse_from(["fidelity","compare",both_path.to_str().unwrap(),both_path.to_str().unwrap(),
+            "--score-path","both","--dataset-cache",cache_root.to_str().unwrap(),"--top1-margin","0.01"]).unwrap();
+        assert!(execute(cli.args).is_err());
+        let mut bad = sd.clone();
+        bad.dataset.as_mut().unwrap()["standard_subset"]["mode"] = json!(crate::fidelity_dataset::STANDARD_FALLBACK);
+        assert!(panel.verify(&bad).is_err());
+        let mut bad_prefill = sp.clone();
+        bad_prefill.verify_rows = Some(16);
+        assert!(compare_dual_paired(&sd, &sd, &bad_prefill, &bad_prefill, &panel, Pairing::SameCheckpoint).is_err());
+        let mut bad = sd.clone();
+        bad.reference_selection.as_mut().unwrap().text_checkpoint = Some("other/text".into());
+        assert!(panel.verify(&bad).is_err());
+        let mut bad = sd.clone();
+        bad.settings["settings"][1]["source"] = json!("unresolved");
+        assert!(compare_dual_paired(&bad, &bad, &sp, &sp, &panel, Pairing::SameCheckpoint).is_err());
+        let code = compare_dual_paired(&sd, &sd, &sp, &sp, &panel, Pairing::CodeChange).unwrap();
+        assert!(!code.pass && code.diagnostic_pass == Some(true));
+        assert_eq!(code.decision, Some(crate::fidelity::Decision::Unqualified));
+
+        // The same already-generated sealed fixture feeds the HTTP report path.
+        // Dense tensors are still absent; both paths must use the core qualifier.
+        for (id, decode, prefill) in [("fidelity", &sd, &sp), ("fidelity_full", &fd, &fp)] {
+            let mut report = crate::sample::full_report();
+            let mut value = crate::panels::fidelity::record(decode, None);
+            for (key, field) in crate::panels::fidelity::record(prefill, None).as_object().unwrap() {
+                if key.starts_with("prefill") { value[key] = field.clone(); }
+            }
+            report.panels = vec![crate::report::PanelResult { id: id.into(), passes: vec![value], ..Default::default() }];
+            let earlier = report.clone();
+            crate::http::attach_fidelity_comparison(&mut report, |id| earlier.panel(id).cloned(), "fixture",
+                Pairing::SameCheckpoint, &cache_root);
+            let latest = report.panel(id).unwrap().latest().unwrap();
+            assert_eq!(latest["paired_joint"]["comparison"]["pass"], true);
+            assert_eq!(latest["paired_joint"]["comparison"]["diagnostic_pass"], true);
+            assert_eq!(latest["paired_joint"]["comparison"]["decode"]["decision_scope"], "precision_qualification");
+            assert_eq!(latest["paired_prefill"]["comparison"]["decision_scope"], "path_diagnostic");
+            for width in [320.0,960.0] {
+                let svg = crate::render::report::panel_body_svg(&report,id,width);
+                assert!(svg.contains("Joint precision qualification: PASS"));
+                assert!(svg.contains("Paired prefill · qualification: PASS"));
+                assert!(svg.contains("KL delta: +0.000000 nat"));
+                assert!(svg.contains("Top-1 loss: +0.000 pp"));
+            }
+            // No partial joint pass, even from complete-looking rows on a verified cache.
+            report.panels[0].partial = Some(latest.clone());
+            crate::http::attach_fidelity_comparison(&mut report, |id| earlier.panel(id).cloned(), "partial",
+                Pairing::SameCheckpoint, &cache_root);
+            assert!(report.panel(id).unwrap().latest().unwrap()["paired_joint"]["unavailable"].is_string());
+        }
+
+
     }
 
     #[test]

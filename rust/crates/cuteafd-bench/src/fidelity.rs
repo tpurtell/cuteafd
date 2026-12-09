@@ -43,6 +43,20 @@ pub struct Run {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Comparison {
     pub pass: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_verdict: Option<Verdict>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_verdict: Option<Verdict>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_arm: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_arm: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<Decision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_pass: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_scope: Option<DecisionScope>,
     pub positions: usize,
     pub windows: usize,
     pub baseline_only: usize,
@@ -71,6 +85,22 @@ pub struct Comparison {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout_ab: Option<LayoutComparison>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Decision { Pass, Fail, Inconclusive, Unqualified }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionScope { PathDiagnostic, PrecisionQualification }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PairingKind { SameCheckpoint, CrossCheckpoint, CodeChange, LayoutChange }
+
+pub const PAIRED_MARGIN: f64 = 0.005;
+pub const PAIRED_BOOTSTRAP: usize = 5000;
+pub const PAIRED_SEED: u64 = 20260829;
 
 /// The original evidence is retained, including every permitted changed key.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -133,7 +163,22 @@ pub struct CalibratedTripwires {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FullComparison {
+    /// Precision-only for checked dual comparisons. Historical diagnostic outcomes are separate.
     pub pass: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_pass: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<Decision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing: Option<PairingKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_identity: Option<CheckpointIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_identity: Option<CheckpointIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_root: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cross_checkpoint: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -143,7 +188,8 @@ pub struct FullComparison {
 }
 
 /// A full precision decision requires both scoring shapes from the same arms.
-pub fn compare_full(
+#[cfg(test)]
+fn compare_full(
     a_decode: &Run, b_decode: &Run, a_prefill: &Run, b_prefill: &Run,
     bootstrap: usize, seed: u64,
 ) -> Result<FullComparison> {
@@ -151,26 +197,92 @@ pub fn compare_full(
 }
 
 /// [`compare_full`] under an explicit pairing; each arm still keeps one checkpoint on both paths.
-pub fn compare_full_paired(
+#[cfg(test)]
+fn compare_full_paired(
     a_decode: &Run, b_decode: &Run, a_prefill: &Run, b_prefill: &Run,
     bootstrap: usize, seed: u64, pairing: Pairing,
 ) -> Result<FullComparison> {
-    for (decode, prefill) in [(a_decode, a_prefill), (b_decode, b_prefill)] {
-        ensure!(decode.tier == "full" && prefill.tier == "full", "both paths must use the full tier");
-        ensure!(decode.path_shape == "decode-shaped" && prefill.path_shape == "prefill-shaped",
-            "full decision requires decode and prefill scoring paths");
-        ensure!(decode.arm == prefill.arm && decode.checkpoint == prefill.checkpoint
-            && decode.set_sha256 == prefill.set_sha256 && decode.reference_sha256 == prefill.reference_sha256
-            && decode.engine == prefill.engine && decode.settings == prefill.settings && decode.dataset == prefill.dataset,
-            "scoring paths use different arms, references or server settings");
-        ensure!(decode.tripwire_expect == prefill.tripwire_expect,
-            "scoring paths use different calibrated tripwire expectations");
-    }
-    let decode = compare_paired(a_decode, b_decode, 0.005, 0.005, bootstrap, seed, pairing)?;
-    let prefill = compare_paired(a_prefill, b_prefill, 0.005, 0.005, bootstrap, seed, pairing)?;
+    ensure!(a_decode.tier == "full", "both paths must use the full tier");
+    dual_statistics(a_decode, b_decode, a_prefill, b_prefill, bootstrap, seed, pairing)
+}
+
+/// Common within-arm identity check for scored Full and Standard-v2 paths.
+pub(crate) fn ensure_dual_arm_identity(decode: &Run, prefill: &Run) -> Result<()> {
+    ensure!(decode.tier == prefill.tier, "scoring paths use different tiers");
+    ensure!(decode.path_shape == "decode-shaped" && prefill.path_shape == "prefill-shaped",
+        "dual decision requires decode and prefill scoring paths");
+    ensure!(decode.arm == prefill.arm && decode.checkpoint == prefill.checkpoint
+        && decode.set_sha256 == prefill.set_sha256 && decode.reference_sha256 == prefill.reference_sha256
+        && decode.engine == prefill.engine && decode.settings == prefill.settings && decode.dataset == prefill.dataset
+        && decode.family == prefill.family && decode.kl_kind == prefill.kl_kind
+        && decode.reference_selection == prefill.reference_selection && decode.precision == prefill.precision
+        && decode.floor_top1 == prefill.floor_top1 && decode.floor_kl == prefill.floor_kl,
+        "scoring paths use different arms, references or server settings");
+    ensure!(decode.tripwire_expect == prefill.tripwire_expect,
+        "scoring paths use different calibrated tripwire expectations");
+    Ok(())
+}
+
+fn dual_statistics(
+    a_decode: &Run, b_decode: &Run, a_prefill: &Run, b_prefill: &Run,
+    bootstrap: usize, seed: u64, pairing: Pairing,
+) -> Result<FullComparison> {
+    ensure!(a_decode.tier == b_decode.tier, "scoring paths use different tiers");
+    ensure_dual_arm_identity(a_decode, a_prefill)?;
+    ensure_dual_arm_identity(b_decode, b_prefill)?;
+    let decode = compare_paired(a_decode, b_decode, PAIRED_MARGIN, PAIRED_MARGIN, bootstrap, seed, pairing)?;
+    let prefill = compare_paired(a_prefill, b_prefill, PAIRED_MARGIN, PAIRED_MARGIN, bootstrap, seed, pairing)?;
     ensure!(decode.checkpoints == prefill.checkpoints, "scoring paths resolve to different checkpoints");
-    Ok(FullComparison { pass: decode.pass && prefill.pass, cross_checkpoint: decode.cross_checkpoint,
+    Ok(FullComparison { pass: decode.pass && prefill.pass, diagnostic_pass: Some(decode.pass && prefill.pass),
+        decision: None, tier: Some(a_decode.tier.clone()), pairing: Some(match pairing {
+            Pairing::SameCheckpoint => PairingKind::SameCheckpoint, Pairing::CrossCheckpoint { .. } => PairingKind::CrossCheckpoint,
+            Pairing::CodeChange => PairingKind::CodeChange, Pairing::LayoutChange => PairingKind::LayoutChange,
+        }), candidate_identity: None, baseline_identity: None, reference_root: None, cross_checkpoint: decode.cross_checkpoint,
         checkpoints: decode.checkpoints.clone(), decode, prefill })
+}
+
+/// Dual precision qualification requires authenticated panel coverage; no public unchecked bypass.
+pub(crate) fn compare_dual_paired(
+    a_decode: &Run, b_decode: &Run, a_prefill: &Run, b_prefill: &Run,
+    panel: &crate::fidelity_dataset::VerifiedPanel, pairing: Pairing,
+) -> Result<FullComparison> {
+    for run in [a_decode, b_decode, a_prefill, b_prefill] {
+        panel.verify(run)?;
+        ensure!(run.schema == "cuteafd.fidelity.run/2", "unsupported run schema");
+        snapshot_revision(run)?;
+        ensure!(run.settings["build"]["commit"].as_str().is_some_and(|s| !s.is_empty()),
+            "missing server build commit");
+        ensure!(run.settings["model"] == run.checkpoint, "recorded served model differs");
+        ensure!(run.family.as_deref() == run.settings["family"].as_str(), "recorded served family differs");
+        let settings = run.settings["settings"].as_array().context("missing server settings array")?;
+        ensure!(settings.iter().all(|s| s["source"].as_str().is_some_and(|source|
+            matches!(source, "resolved" | "default" | "cli" | "env"))), "unresolved or invalid server setting source");
+        if run.tier == crate::fidelity_dataset::STANDARD_TIER {
+            let settings = serde_json::from_value::<Vec<crate::report::Setting>>(run.settings["settings"].clone())?;
+            ensure!(crate::fidelity_dataset::prefill_admitted(&settings), "standard-v2 prefill scoring not admitted");
+        }
+    }
+    ensure!(a_decode.family == b_decode.family, "dual comparison requires identical family");
+    ensure!(a_prefill.verify_rows.is_none() && b_prefill.verify_rows.is_none(), "prefill verify_rows must be absent");
+    let mut joint = dual_statistics(a_decode, b_decode, a_prefill, b_prefill,
+        PAIRED_BOOTSTRAP, PAIRED_SEED, pairing)?;
+    let eligible = a_decode.kl_kind == "qualified-top1024-plus-tail"
+        && matches!(pairing, Pairing::SameCheckpoint | Pairing::CrossCheckpoint { .. });
+    for comparison in [&mut joint.decode, &mut joint.prefill] {
+        comparison.decision_scope = Some(DecisionScope::PrecisionQualification);
+        if !eligible {
+            comparison.pass = false;
+            comparison.decision = Some(Decision::Unqualified);
+        }
+    }
+    joint.candidate_identity = Some(CheckpointIdentity {checkpoint:a_decode.checkpoint.clone(), revision:snapshot_revision(a_decode)?});
+    joint.baseline_identity = Some(CheckpointIdentity {checkpoint:b_decode.checkpoint.clone(), revision:snapshot_revision(b_decode)?});
+    joint.reference_root = a_decode.dataset.as_ref().and_then(|d| d["root_checkpoint"]["id"].as_str()).map(str::to_owned);
+    joint.pass = joint.decode.pass && joint.prefill.pass;
+    joint.decision = Some(if !eligible { Decision::Unqualified } else if joint.pass { Decision::Pass }
+        else if [joint.decode.decision, joint.prefill.decision].contains(&Some(Decision::Fail)) { Decision::Fail }
+        else { Decision::Inconclusive });
+    Ok(joint)
 }
 
 /// Cluster-robust SE of a ratio-of-sums token mean, using whole windows as clusters.
@@ -450,17 +562,6 @@ pub fn minimax_golden_report(score: Fidelity, provenance: serde_json::Value) -> 
         "per_window":crate::panels::fidelity::window_summaries(&run)}))
 }
 
-fn absolute(run: &Run) -> bool {
-    let score = Fidelity::from_records(run.score.records.iter().filter(|p| p.role == "gen").cloned().collect());
-    let Some(precision) = &run.precision else { return false; };
-    let policy = ScoringPolicy::for_family(run.family.as_deref());
-    let Ok(precision) = policy.precision(precision) else { return false; };
-    if !run.floor_top1.is_finite() || !run.floor_kl.is_finite() { return false; }
-    let (top1_bar, kl_bar) = precision.tier.bars();
-    score.positions > 0 && score.top1 + 1e-12 >= top1_bar && score.kl <= kl_bar
-        && (policy.aggregate_only() || score.groups("window").values().all(|w| w.top1 + 1e-12 >= 0.80))
-}
-
 /// Precision switches: the only settings a same-checkpoint pair may change. Scheduling,
 /// layout and unknown knobs stay fixed. GLM 5.3 Flash's kda-state (its KDA recurrent
 /// state's storage) and target-head (the target LM head's GEMM) change numerics only.
@@ -469,7 +570,7 @@ fn absolute(run: &Run) -> bool {
 /// `fitq-prefill` the FITQ dense core's prefill activations (A8 or exact A16).
 const PRECISION_SETTINGS: &[&str] = &["CUTEAFD_V41_FP8_HEAD", "fp8-head", "kda-fp8", "fp8-prefill", "CUTEAFD_FP8_PREFILL",
     "fitq-prefill", "CUTEAFD_FITQ_PREFILL",
-    "fp8-decode", "mtp-fp8-head", "mla-kv-cache", "gqa-kv-cache", "swa-kv-cache", "kv-format", "expert-input", "kda-state", "target-head",
+    "fp8-decode", "fp8-prefill-w8a8", "fp8-scales", "fp8-o-proj", "mtp-fp8-head", "mla-kv-cache", "gqa-kv-cache", "swa-kv-cache", "kv-format", "expert-input", "kda-state", "target-head",
     "CUTEAFD_SPARK_PREFILL_REPLY_FORMAT", "CUTEAFD_SPARK_DECODE_REPLY_FORMAT",
     "spark-prefill-reply-format", "spark-decode-reply-format",
     "spark-prefill-reply-format-explicit", "spark-decode-reply-format-explicit",
@@ -573,7 +674,10 @@ fn snapshot_revision(run: &Run) -> Result<String> {
     let path = Path::new(snapshot);
     ensure!(path.parent().and_then(Path::file_name).is_some_and(|name| name == "snapshots"),
         "{} snapshot {snapshot} is not a hub snapshots/<revision> path", run.checkpoint);
-    Ok(path.file_name().context("snapshot revision")?.to_string_lossy().into_owned())
+    let revision = path.file_name().context("snapshot revision")?.to_string_lossy();
+    ensure!(revision.len() == 40 && revision.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
+        "snapshot revision must be lowercase 40-hex");
+    Ok(revision.into_owned())
 }
 
 /// Both checkpoints must resolve through `fidelity_match` to one reference root, and that
@@ -591,8 +695,8 @@ fn cross_checkpoints(a: &Run, b: &Run, hub: &Path) -> Result<CrossCheckpoints> {
         let resolved = crate::fidelity_match::resolve_in(&run.checkpoint, snapshot, hub)
             .with_context(|| format!("cannot resolve {} through fidelity_match", run.checkpoint))?;
         if let Some(recorded) = &run.reference_selection {
-            ensure!(recorded.reference_root == resolved.reference_root,
-                "{} scored against reference root {} but resolves to {}", run.checkpoint,
+            ensure!(recorded.reference_root == resolved.reference_root && recorded.revision == resolved.revision && recorded.config == resolved.config,
+                "{} scored against reference root {} but resolves to {} (or revision/config differs)", run.checkpoint,
                 recorded.reference_root, resolved.reference_root);
         }
         sides.push((CheckpointIdentity { checkpoint: run.checkpoint.clone(), revision: snapshot_revision(run)? },
@@ -702,9 +806,12 @@ pub fn compare_paired(a: &Run, b: &Run, top1_margin: f64, kl_margin: f64, bootst
     let se = (top_reps.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (bootstrap - 1) as f64).sqrt();
     let top_upper = loss + 1.6448536269514722 * se;
     let kl_upper = quantile(&kl_reps, 0.95);
+    ensure!([loss, kl_delta, se, top_upper, kl_upper].iter().all(|x| x.is_finite()), "nonfinite paired statistics");
     let discordant = a_only + b_only;
     let chi2 = if discordant > 0 { ((a_only.abs_diff(b_only) as f64 - 1.0).max(0.0)).powi(2) / discordant as f64 } else { 0.0 };
-    let absolute_pass = absolute(a) && absolute(b);
+    let candidate_verdict = verdict(a);
+    let baseline_verdict = verdict(b);
+    let absolute_pass = candidate_verdict.pass && baseline_verdict.pass;
     let mut tripwires = Vec::new();
     ensure!(a.tripwire_expect == b.tripwire_expect, "runs use different calibrated tripwire expectations");
     let aggregate_only = ScoringPolicy::for_family(a.family.as_deref()).aggregate_only();
@@ -757,8 +864,8 @@ pub fn compare_paired(a: &Run, b: &Run, top1_margin: f64, kl_margin: f64, bootst
         // Frozen legacy runs retain their original constants and verdicts.
         for (name, r) in [("candidate", a), ("baseline", b)] {
             let f = Fidelity::from_records(r.score.records.iter().filter(|p| p.role == "gen").cloned().collect());
-            if f.confident_top1.is_some_and(|v| v < 0.98) { tripwires.push(format!("{name}: confident top1 <98%")); }
-            if f.top3_contained < 0.99 { tripwires.push(format!("{name}: reference top3 containment <99%")); }
+            if f.confident_top1.is_some_and(|v| v + 1e-12 < 0.98) { tripwires.push(format!("{name}: confident top1 <98%")); }
+            if f.top3_contained + 1e-12 < 0.99 { tripwires.push(format!("{name}: reference top3 containment <99%")); }
         }
         None
     };
@@ -767,8 +874,15 @@ pub fn compare_paired(a: &Run, b: &Run, top1_margin: f64, kl_margin: f64, bootst
     if !aggregate_only && ac.positions > 0 && ac.nll - bc.nll > 0.01 { tripwires.push("human code NLL increases >0.01 nat".into()); }
     // One cluster cannot estimate window uncertainty. Never certify by silently treating it as zero.
     let enough_windows = by_window.len() >= 2;
+    let observed_failure = !absolute_pass || !tripwires.is_empty() || loss > top1_margin || kl_delta > kl_margin;
     if !enough_windows { tripwires.push("insufficient windows for clustered uncertainty".into()); }
-    Ok(Comparison { pass: enough_windows && absolute_pass && tripwires.is_empty() && top_upper < top1_margin && kl_upper < kl_margin,
+    let decision = if observed_failure { Decision::Fail }
+        else if enough_windows && top_upper < top1_margin && kl_upper < kl_margin { Decision::Pass }
+        else { Decision::Inconclusive };
+    let pass = decision == Decision::Pass;
+    Ok(Comparison { pass, candidate_verdict: Some(candidate_verdict), baseline_verdict: Some(baseline_verdict),
+        candidate_arm: Some(a.arm.clone()), baseline_arm: Some(b.arm.clone()),
+        decision: Some(decision), diagnostic_pass: Some(pass), decision_scope: Some(DecisionScope::PathDiagnostic),
         positions: n, windows: by_window.len(), baseline_only: b_only, candidate_only: a_only,
         discordance: discordant as f64 / n as f64, top1_loss: loss, top1_upper95: top_upper,
         top1_se_bootstrap: se, kl_delta, kl_upper95: kl_upper,
@@ -826,7 +940,7 @@ mod tests {
             r.family = family.map(str::to_owned);
             let v = verdict(&r);
             assert_eq!(v.scoring_policy, ScoringPolicy::CalibratedGenerated);
-            assert!(!v.pass); assert!(!absolute(&r));
+            assert!(!v.pass);
             assert_eq!((v.top1_min, v.kl_max), (0.95, 0.03));
             assert_eq!(v.active_tier.as_deref(), Some("strict"));
             assert_eq!(v.precision_bar_note, None);
@@ -835,7 +949,7 @@ mod tests {
         }
         r.family = Some("minimax_m3".into());
         let v = verdict(&r);
-        assert!(v.pass, "{:?}", v.reasons); assert!(absolute(&r));
+        assert!(v.pass, "{:?}", v.reasons);
         assert_eq!((v.top1_min, v.kl_max), (0.93, 0.05));
         assert_eq!(v.active_tier.as_deref(), Some("3 to <6 bpw"));
         let note = v.precision_bar_note.as_deref().expect("MiniMax verdict must disambiguate active vs precision-block bars");
@@ -967,13 +1081,22 @@ mod tests {
     fn every_tier_bar_is_inclusive_and_rejects_the_next_value() {
         for (bpw, top1, kl) in [(2.0, 0.90, 0.08), (3.0, 0.93, 0.05), (6.0, 0.95, 0.03)] {
             let at = tier_run(bpw, false, top1, kl);
-            assert!(verdict(&at).pass, "{:?}", verdict(&at).reasons);
-            assert!(absolute(&at));
-            for past in [tier_run(bpw, false, top1 - 0.0001, kl), tier_run(bpw, false, top1, kl + 1e-8)] {
-                assert!(!verdict(&past).pass);
-                assert!(!absolute(&past));
-                assert!(verdict(&past).reasons.iter().any(|s| s.contains("tier bar")));
-            }
+            // The expected bars and the adjacent inputs are independent of
+            // Precision::bars(), the paired comparator and its preconditions.
+            let v = verdict(&at);
+            assert_eq!((v.top1_min, v.kl_max), (top1, kl));
+            assert_eq!(v.generated.positions, 10000);
+            assert!((v.generated.top1 - top1).abs() < 1e-12);
+            assert!((v.generated.kl - kl).abs() < 1e-12);
+            assert!(v.pass, "{:?}", v.reasons);
+            let below = verdict(&tier_run(bpw, false, top1 - 0.0001, kl));
+            assert!(!below.pass);
+            assert_eq!(below.reasons.len(), 1);
+            assert!(below.reasons[0].contains("generated top-1 below"));
+            let above = verdict(&tier_run(bpw, false, top1, kl + 1e-8));
+            assert!(!above.pass);
+            assert_eq!(above.reasons.len(), 1);
+            assert!(above.reasons[0].contains("generated KL above"));
         }
     }
 
@@ -988,7 +1111,6 @@ mod tests {
         ] {
             let r = tier_run(bpw, root, top1, kl);
             assert_eq!(verdict(&r).pass, pass, "{name}: {:?}", verdict(&r).reasons);
-            assert_eq!(absolute(&r), pass, "{name}");
         }
         let mut r = tier_run(4.25, false, 0.94, 0.045);
         r.floor_top1 = 0.99; r.floor_kl = 0.04;
@@ -1004,10 +1126,67 @@ mod tests {
     fn missing_or_inconsistent_saved_precision_fails_closed() {
         let mut r = tier_run(4.0, false, 1.0, 0.0);
         r.precision.as_mut().unwrap().tier = crate::fidelity_precision::Tier::Low;
-        assert!(!verdict(&r).pass); assert!(!absolute(&r));
+        let v = verdict(&r);
+        assert!(!v.pass);
+        assert_eq!(v.active_tier.as_deref(), Some("unresolved"));
+        assert_eq!(v.reasons.len(), 1);
+        // All rows are good; only missing or inconsistent precision can veto.
         r.precision = None;
-        assert!(verdict(&r).reasons.iter().any(|s| s.contains("missing routed-expert")));
-        assert!(!verdict(&r).pass); assert!(!absolute(&r));
+        let v = verdict(&r);
+        assert!(!v.pass);
+        assert_eq!(v.reasons, ["missing routed-expert precision/tier"]);
+        assert!((v.generated.top1 - 1.0).abs() < 1e-12);
+        assert_eq!(v.generated.kl, 0.0);
+    }
+
+    #[test]
+    fn absolute_generated_window_floor_is_inclusive_and_isolated() {
+        // A single 80% window passes; a single 79% window fails while aggregate
+        // top-1, KL, confident top-1 and top-3 all remain above their bars.
+        for (correct, expected) in [(80, true), (79, false)] {
+            let mut r = run(10, 100);
+            for p in &mut r.score.records {
+                p.agree = p.window != "0" || p.position < correct;
+                p.confident = p.agree;
+            }
+            r.score = Fidelity::from_records(r.score.records);
+            let v = verdict(&r);
+            assert_eq!(v.generated.positions, 1000);
+            assert!((v.generated.top1 - (900.0 + correct as f64) / 1000.0).abs() < 1e-12);
+            assert!((v.generated.confident_top1.unwrap() - 1.0).abs() < 1e-12);
+            assert!((v.generated.top3_contained - 1.0).abs() < 1e-12);
+            assert!(v.generated.kl < 0.08);
+            assert_eq!(v.pass, expected, "{:?}", v.reasons);
+            if expected {
+                assert!(v.reasons.is_empty());
+            } else {
+                assert_eq!(v.reasons, ["generated window top-1 below 80% floor"]);
+            }
+        }
+    }
+
+    #[test]
+    fn absolute_nonfinite_expectations_and_missing_rows_fail_closed() {
+        // Legacy manifest floors are provenance rather than active bars, but a
+        // malformed/non-finite floor must still fail an otherwise perfect run.
+        let good = tier_run(4.0, false, 1.0, 0.0);
+        assert!(verdict(&good).pass);
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for top1 in [true, false] {
+                let mut r = good.clone();
+                if top1 { r.floor_top1 = value; } else { r.floor_kl = value; }
+                let v = verdict(&r);
+                assert!(!v.pass);
+                assert_eq!(v.reasons, ["nonfinite expectation"]);
+            }
+        }
+        for missing in [true, false] {
+            let mut r = good.clone();
+            if missing { r.score.missing = 1; } else { r.score.non_finite = 1; }
+            let v = verdict(&r);
+            assert!(!v.pass);
+            assert_eq!(v.reasons, ["missing or nonfinite rows"]);
+        }
     }
 
     #[test]
@@ -1537,9 +1716,30 @@ mod tests {
         for p in r.score.records.iter_mut().filter(|p| p.position < 3) { p.agree = false; }
         r.score = Fidelity::from_records(r.score.records);
         let c = compare(&r, &r, 0.005, 0.005, 100, 1).unwrap();
-        assert!(c.absolute_pass); assert_eq!(c.top1_loss, 0.0); assert!(!c.pass);
+        assert!(!c.absolute_pass); assert_eq!(c.top1_loss, 0.0); assert!(!c.pass);
         assert!(c.tripwires.iter().any(|s| s.contains("confident")));
     }
+    #[test]
+    fn paired_uncertainty_is_distinct_from_regression() {
+        let baseline = run(2, 1000);
+        let mut candidate = baseline.clone();
+        for p in candidate.score.records.iter_mut().filter(|p| p.window == "0" && p.position < 8) {
+            p.agree = false;
+        }
+        let result = compare(&candidate, &baseline, PAIRED_MARGIN, PAIRED_MARGIN, PAIRED_BOOTSTRAP, PAIRED_SEED).unwrap();
+        assert_eq!(result.decision, Some(Decision::Inconclusive));
+        assert_eq!(result.top1_loss, 0.004);
+        assert!(result.top1_upper95 >= PAIRED_MARGIN && !result.pass && result.absolute_pass);
+        let improvement = compare(&baseline, &candidate, PAIRED_MARGIN, PAIRED_MARGIN, PAIRED_BOOTSTRAP, PAIRED_SEED).unwrap();
+        assert!(improvement.top1_loss < 0.0 && improvement.pass);
+        for p in candidate.score.records.iter_mut().filter(|p| p.window == "0" && p.position < 12) {
+            p.agree = false;
+        }
+        let result = compare(&candidate, &baseline, PAIRED_MARGIN, PAIRED_MARGIN, PAIRED_BOOTSTRAP, PAIRED_SEED).unwrap();
+        assert_eq!(result.decision, Some(Decision::Fail));
+        assert!(result.top1_loss > PAIRED_MARGIN && !result.pass);
+    }
+
     fn calibrated_run() -> Run {
         let mut r = run(4, 1000);
         r.tripwire_expect = Some(crate::reference::TripwireExpect {

@@ -239,8 +239,8 @@ pub fn media_probe_payload(window: &Window, model: &serde_json::Value, root: &st
 fn default_top_k() -> usize { 32 }
 
 impl Window {
-    pub fn validate(&self, vocab: usize) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.id.is_empty() && !self.positions.is_empty(), "empty window");
+    pub(crate) fn validate_metadata(&self, vocab: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.id.is_empty(), "empty window");
         anyhow::ensure!(self.score_from > 0 && self.score_from < self.tokens.len(), "score_from outside window");
         anyhow::ensure!(self.roles.len() == self.tokens.len() && self.roles.iter().all(|r| r == "gen" || r == "ctx"),
             "invalid role mask for {}", self.id);
@@ -262,6 +262,12 @@ impl Window {
                 "media placeholders must be ctx and one repeated id");
             media_end = end;
         }
+        Ok(())
+    }
+
+    pub fn validate(&self, vocab: usize) -> anyhow::Result<()> {
+        self.validate_metadata(vocab)?;
+        anyhow::ensure!(!self.positions.is_empty(), "empty window");
         let mut previous = None;
         for p in &self.positions {
             anyhow::ensure!(p.pos > 0 && p.pos < self.tokens.len() && p.pos >= self.score_from
