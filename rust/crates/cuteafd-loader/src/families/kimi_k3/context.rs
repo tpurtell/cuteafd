@@ -3,7 +3,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::MlaKvLayout;
 use crate::placement::ContextBuffers;
 
-/// Runtime split choices share one captured executable and fixed device scalar.
+/// Per-row runtime split choices share one captured executable and fixed grid.
 pub const SPLIT_BUCKETS: [usize; 4] = [2, 4, 8, 16];
 
 /// Context-only padding inventory. Native route edges come from the package,
@@ -241,6 +241,10 @@ impl ContextLayout {
                 } else {
                     let tile = if name.contains("_t8_") { 8 } else { 16 };
                     ensure!(geometry["heads_per_tile"] == tile, "Kimi context {name} tile geometry differs");
+                    let split_contract = |g: &serde_json::Value| if format.is_bms() {
+                        g.get("per_row_splits").is_none()
+                    } else { g["per_row_splits"].as_bool() == Some(true) };
+                    ensure!(split_contract(geometry), "Kimi context {name} split ABI differs");
                     let policy = TilePolicy::from_geometry_rows(geometry, decode_cap)?;
                     ensure!(tiles.as_ref().is_none_or(|expected| *expected == policy),
                         "Kimi context tile policies differ between programs");
@@ -251,7 +255,8 @@ impl ContextLayout {
                     if let Some(entry) = live.next() {
                         ensure!(live.next().is_none(), "duplicate Kimi Context {live_name}");
                         let live_geometry = &entry["geometry"];
-                        ensure!(live_geometry["heads_per_tile"] == tile
+                        ensure!(split_contract(live_geometry)
+                            && live_geometry["heads_per_tile"] == tile
                             && TilePolicy::from_geometry_rows(live_geometry, decode_cap)? == policy,
                             "Kimi Context {live_name} tile policy differs");
                     }
@@ -281,7 +286,7 @@ impl ContextLayout {
             workspace.push(("DSA merged lengths", stride * metadata_banks));
         } else {
             workspace.extend([("decode input", decode_rows * 7168 * 2), ("decode output", decode_rows * 7168 * 2),
-                ("active splits", 256 * metadata_banks)]);
+                ("active splits", (if format.is_bms() { 256 } else { (decode_rows * 4).max(256).next_multiple_of(256) }) * metadata_banks)]);
         }
         let metadata_rows = if dsa { unit_rows.max(decode_rows) } else { decode_rows };
         for (name, bytes) in METADATA.into_iter().zip([unit_rows * 8,
@@ -346,23 +351,31 @@ impl ContextLayout {
 #[cfg(test)]
 pub(crate) fn add_manifest_programs(manifest: &mut serde_json::Value) {
     for &format in <MlaKvLayout as cuteafd_core::PhysicalKvLayout>::ALL {
-        for name in program_names(format) {
-            let splits = 16;
-            let bytes = if name.contains("_partial") {
-                (ROWS * HEADS * splits * 512 * 2).next_multiple_of(1024) + ROWS * HEADS * splits * 4
-            } else { 0 };
-            // Combine is shared by the two record formats.
-            let programs = manifest["programs"].as_array_mut().unwrap();
-            if !programs.iter().any(|p| p["name"] == name) {
-                let geometry = if name.contains("paged_staging_gather") {
-                    serde_json::json!({"row_bytes":format.record_bytes(),"page_rows":ROWS,"page_bytes":ROWS * format.record_bytes()})
-                } else {
-                    serde_json::json!({"num_splits":16,"runtime_splits":true,"device_splits":true,"fixed_split_grid":16,"lse_base":2,
-                        "heads_per_tile":if name.contains("_t8_") {8} else {16},
-                        "context_heads_per_tile":vec![8; 64]})
-                };
-                programs.push(serde_json::json!({"name":name,"scratch_bytes_at_capacity":{"scratch":bytes},"geometry":geometry}));
+        add_manifest_programs_for(manifest, format);
+    }
+}
+
+#[cfg(test)]
+fn add_manifest_programs_for(manifest: &mut serde_json::Value, format: MlaKvLayout) {
+    for name in program_names(format) {
+        let splits = 16;
+        let bytes = if name.contains("_partial") {
+            (ROWS * HEADS * splits * 512 * 2).next_multiple_of(1024) + ROWS * HEADS * splits * 4
+        } else { 0 };
+        // Combine is shared by the two record formats.
+        let programs = manifest["programs"].as_array_mut().unwrap();
+        if !programs.iter().any(|p| p["name"] == name) {
+            let mut geometry = if name.contains("paged_staging_gather") {
+                serde_json::json!({"row_bytes":format.record_bytes(),"page_rows":ROWS,"page_bytes":ROWS * format.record_bytes()})
+            } else {
+                serde_json::json!({"num_splits":16,"runtime_splits":true,"device_splits":true,"fixed_split_grid":16,"lse_base":2,
+                    "heads_per_tile":if name.contains("_t8_") {8} else {16},
+                    "context_heads_per_tile":vec![8; 64]})
+            };
+            if name.contains("_partial") && !format.is_bms() {
+                geometry["per_row_splits"] = true.into();
             }
+            programs.push(serde_json::json!({"name":name,"scratch_bytes_at_capacity":{"scratch":bytes},"geometry":geometry}));
         }
     }
 }
@@ -467,30 +480,61 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "CPU only: authentic B6 manifest and explicitly staged metadata-only Batch7 candidate"]
-    fn context_tile_real_manifest_contract() -> Result<()> {
+    fn context_split_abi_rejects_old_and_mixed_live_markers() -> Result<()> {
+        let mut manifest = native_manifest(serde_json::json!([8, 16, 32, 48]));
+        add_manifest_programs(&mut manifest);
+        // BMS is excluded from PhysicalKvLayout::ALL (public candidates).
+        // Add an explicit private scalar descriptor only for this ABI unit test.
+        add_manifest_programs_for(&mut manifest, MlaKvLayout::I4m);
+        for format in [MlaKvLayout::Bf16, MlaKvLayout::I4m] {
+            let name = format!("kimik3_mla_partial{}_h0_t8_m64", format.program_suffix());
+            let programs = manifest["programs"].as_array().unwrap();
+            let index = programs.iter().position(|p| p["name"] == name).unwrap();
+            let mut with_live = manifest.clone();
+            let mut live = programs[index].clone();
+            live["name"] = format!("{name}_live").into();
+            with_live["programs"].as_array_mut().unwrap().push(live);
+            let load = |m: &serde_json::Value| ContextLayout::from_manifest(m, format, 8192, 128, 3);
+            load(&with_live)?;
+            let live_index = programs.len();
+            for which in [index, live_index] {
+                let mut mismatched = with_live.clone();
+                mismatched["programs"][which]["geometry"]["per_row_splits"] = format.is_bms().into();
+                assert!(load(&mismatched).is_err());
+                let mut missing = with_live.clone();
+                missing["programs"][which]["geometry"].as_object_mut().unwrap().remove("per_row_splits");
+                assert_eq!(load(&missing).is_ok(), format.is_bms());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "CPU only: authentic scalar manifest and metadata-only per-row projection (not linked objects)"]
+    fn context_per_row_splits_real_manifest_contract() -> Result<()> {
         let read = |env| -> Result<serde_json::Value> {
             Ok(serde_json::from_slice(&std::fs::read(std::env::var(env)?)?)?)
         };
-        let old = read("CUTEAFD_KIMI_TILE_OLD_MANIFEST")?;
-        let candidate = read("CUTEAFD_KIMI_TILE_CANDIDATE_MANIFEST")?;
+        let old = read("CUTEAFD_KIMI_SPLITS_OLD_MANIFEST")?;
+        let candidate = read("CUTEAFD_KIMI_SPLITS_PROJECTED_MANIFEST")?;
         for format in [MlaKvLayout::Bf16, MlaKvLayout::Fp8, MlaKvLayout::I8, MlaKvLayout::I8RopeI8,
             MlaKvLayout::I4, MlaKvLayout::I4RopeI8] {
             for cap in [64, 128] {
-                let load = |manifest| ContextLayout::from_variant(manifest, format, 8192, 128, 3, false, cap);
-                assert!(load(&old).is_err(), "old row-dependent table accepted: {format}/{cap}");
+                let load = |manifest: &serde_json::Value| ContextLayout::from_variant(manifest, format, 8192, 128, 3, false, cap);
+                assert!(load(&old).is_err(), "old scalar split ABI accepted: {format}/{cap}");
                 let layout = load(&candidate)?;
                 let policy = layout.tiles().context("missing Context tile policy")?;
-                for rows in 1..=cap {
-                    assert_eq!(policy.tile(rows)?, 8);
-                    assert_eq!(policy.index(rows)?, 0);
+                for rows in 1..=cap { assert_eq!(policy.tile(rows)?, 8); }
+                let stride = cap * 4;
+                assert_eq!(layout.metadata_extent("active splits", 2)?, (2 * stride, stride));
+                for suffix in ["", "_live"] {
+                    let mut mixed = candidate.clone();
+                    let name = format!("kimik3_mla_partial{}_h0_t8_m{cap}{suffix}", format.program_suffix());
+                    if let Some(entry) = mixed["programs"].as_array_mut().unwrap().iter_mut().find(|p| p["name"] == name) {
+                        entry["geometry"]["per_row_splits"] = false.into();
+                        assert!(load(&mixed).is_err(), "mixed split ABI accepted: {name}");
+                    } else { assert_eq!(suffix, "_live", "required base missing: {name}"); }
                 }
-                let mut mixed = candidate.clone();
-                let name = format!("kimik3_mla_partial{}_h0_t8_m{cap}_live", format.program_suffix());
-                let entry = mixed["programs"].as_array_mut().unwrap().iter_mut().find(|p| p["name"] == name)
-                    .context("actual live twin missing")?;
-                entry["geometry"]["context_heads_per_tile"][cap-1] = 16.into();
-                assert!(load(&mixed).is_err(), "mixed actual live table accepted: {format}/{cap}");
             }
         }
         Ok(())
