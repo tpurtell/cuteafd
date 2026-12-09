@@ -1416,7 +1416,7 @@ def test_qwen4_moe_draft_configs_are_private_v9_and_unlisted_in_matrix() -> None
         assert values["CORE_VIEW"] == "original"
         assert values["GQA_KV_CACHE"] == "fp8"
         assert values["DECODE_GRAPHS"] == "off"
-        # The default path: auto resolves to native MTP when the checkpoint ships MTP layers (#551).
+        # The default path: DFlash2 on the qualified 1 RTX layout, the planner's auto elsewhere (#551).
         assert "SPECULATOR" not in values, name
         assert values["VISION"] == "off" and values["AUDIO"] == "off"
         assert values["EMBEDDING"] == "gpu"
