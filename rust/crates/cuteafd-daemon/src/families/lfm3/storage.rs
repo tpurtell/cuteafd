@@ -10,13 +10,16 @@ use crate::shared::{
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{memory_layout::Tag, prefix::AppendRing, KvRecords, KvSplit, PrefixIdentity};
-use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
+use cuteafd_ffi::{
+    memory_ledger::{self, AllocationRecord, Space},
+    CuteafdDeviceBuffer as Buffer,
+};
 use cuteafd_loader::families::lfm3::{
     bms_admission::{CandidateAdmission, RequestShape},
     cache::{KvFormats, PAGE_ROWS},
     Config, Layer,
 };
-use std::{ops::Range, rc::Rc};
+use std::{collections::BTreeSet, ops::Range, rc::Rc};
 
 pub enum Plane {
     Paged {
@@ -272,6 +275,34 @@ impl CacheLayout {
     }
 }
 
+/// One actual seal backing owned by this cache or runner. Allocation labels
+/// stay global accounting names; identity is the retained backing's address.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SealBacking {
+    address: usize,
+    bytes: usize,
+    space: Space,
+    device: i32,
+    owner: &'static str,
+}
+
+/// Verify only the selected live allocations, not a global total or delta.
+/// Concurrent allocations under the same accounting label are immaterial.
+pub(super) fn validate_seal_backings(expected: &[SealBacking], live: &[AllocationRecord]) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for backing in expected {
+        ensure!(backing.address != 0 && backing.bytes > 0 && seen.insert(backing.address),
+            "LFM3 BMS seal backing is absent, empty or aliased");
+        let mut records = live.iter().filter(|record| record.address == backing.address);
+        let actual = records.next().context("LFM3 BMS seal backing is missing from the live ledger")?;
+        ensure!(records.next().is_none() && actual.key.space == backing.space
+            && actual.key.device == backing.device && actual.key.owner == Some(backing.owner)
+            && actual.bytes == backing.bytes,
+            "LFM3 BMS seal backing differs from its admitted owner: {backing:?}");
+    }
+    Ok(())
+}
+
 pub(super) struct BmsAllocations<'a> {
     pub staging: Allocation<'a>,
     pub launch_rows: Allocation<'a>,
@@ -341,15 +372,13 @@ impl<'a> Cache<'a> {
                         let _owner = cuteafd_ffi::memory_ledger::owner(cuteafd_core::KV_BMS_SEAL_LIST_OWNER);
                         let allocation = Allocation::new(device, usize::try_from(plan.seal_list.bytes()?)?,
                             Tag::workspace("kv bms seal list"))?;
-                        let snapshot = cuteafd_ffi::memory_ledger::snapshot();
-                        let bytes = snapshot.by_owner(cuteafd_ffi::memory_ledger::Space::Device, device.id)
-                            .get(cuteafd_core::KV_BMS_SEAL_LIST_OWNER).copied().unwrap_or(0);
-                        let count: usize = snapshot.rows.iter().filter(|row|
-                            row.key.space == cuteafd_ffi::memory_ledger::Space::Device
-                            && row.key.device == device.id && row.key.owner == Some(cuteafd_core::KV_BMS_SEAL_LIST_OWNER))
-                            .map(|row| row.allocations).sum();
-                        ensure!(bytes as u64 == plan.seal_list.bytes()? && count == 1,
-                            "LFM3 prepared seal list allocation differs from admission");
+                        let bytes = usize::try_from(plan.seal_list.bytes()?)?;
+                        ensure!(allocation.buffer.bytes == bytes && allocation.buffer.device_id == device.id,
+                            "LFM3 prepared seal list view differs from admission");
+                        validate_seal_backings(&[SealBacking {
+                            address: allocation.buffer.ptr as usize, bytes, space: Space::Device,
+                            device: device.id, owner: cuteafd_core::KV_BMS_SEAL_LIST_OWNER,
+                        }], &memory_ledger::allocations())?;
                         allocation
                     },
                 })
@@ -363,6 +392,34 @@ impl<'a> Cache<'a> {
             mark_slots,
             bms,
         })
+    }
+
+    fn seal_bank_views(&self) -> Result<[Buffer; 2]> {
+        let plan = self.layout.bms.as_ref().context("LFM3 has no BMS cache plan")?;
+        let bms = self.bms.as_ref().context("LFM3 has no BMS allocations")?;
+        let prefill = usize::try_from(plan.seal_list.prefill_bytes)?;
+        let commit = usize::try_from(plan.seal_list.commit_bytes)?;
+        ensure!(prefill.checked_add(commit) == Some(bms.seal_list.buffer.bytes),
+            "LFM3 BMS seal views differ from combined backing");
+        Ok([view(bms.seal_list.buffer, 0, prefill)?,
+            view(bms.seal_list.buffer, prefill, commit)?])
+    }
+
+    /// Recover the exact mirrors reserved for these bank destinations on this
+    /// stream. The inspection API does not allocate, copy or wait on CUDA.
+    pub(super) fn seal_mirror_backings(&self, stream: &Stream<'a>) -> Result<[SealBacking; 2]> {
+        let [prefill, commit] = self.seal_bank_views()?;
+        let receipt = |bank: Buffer| -> Result<SealBacking> {
+            ensure!(bank.device_id == stream.device.id, "LFM3 BMS bank and stream device differ");
+            let mirror = stream.device.library.ordered_h2d_staging_buffer(bank, stream.raw)?
+                .context("LFM3 BMS ordered seal mirror was not reserved")?;
+            ensure!(mirror.bytes == bank.bytes, "LFM3 BMS ordered seal mirror extent differs from bank");
+            Ok(SealBacking {
+                address: mirror.ptr as usize, bytes: bank.bytes, space: Space::Pinned,
+                device: -1, owner: cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER,
+            })
+        };
+        Ok([receipt(prefill)?, receipt(commit)?])
     }
 
     /// Bind a rank's real r5 sealer over retained, already-admitted storage.
@@ -400,15 +457,15 @@ impl<'a> Cache<'a> {
                 None
             });
         }
+        let [prefill, commit] = self.seal_bank_views()?;
         // SAFETY: owner/range checks above and the caller's lifetime contract.
         unsafe {
             PreparedRankSealer::new(
                 stream.device,
                 stream.raw,
                 programs,
-                view(bms.seal_list.buffer, 0, usize::try_from(plan.seal_list.prefill_bytes)?)?,
-                view(bms.seal_list.buffer, usize::try_from(plan.seal_list.prefill_bytes)?,
-                     usize::try_from(plan.seal_list.commit_bytes)?)?,
+                prefill,
+                commit,
                 bms_kernels::staging_slot_stride(plan.staging())?,
                 layers,
                 plan.launch_rows.rows,
@@ -464,6 +521,47 @@ mod tests {
     use super::*;
     use cuteafd_loader::plan::Checkpoint;
     use std::{collections::HashSet, path::PathBuf};
+
+    #[test]
+    fn lfm3_prepared_seal_receipts_are_local_to_each_retained_owner() -> Result<()> {
+        // Inert inventory descriptors: two simultaneous caches on one device,
+        // each with one combined device backing and two independent mirrors.
+        let banks = cuteafd_core::BmsPreparedSealBanks::new(3, 512)?;
+        let device = |address| SealBacking {
+            address, bytes: usize::try_from(banks.bytes().unwrap()).unwrap(), space: Space::Device,
+            device: 0, owner: cuteafd_core::KV_BMS_SEAL_LIST_OWNER,
+        };
+        let pinned = |address, bytes| SealBacking {
+            address, bytes, space: Space::Pinned, device: -1,
+            owner: cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER,
+        };
+        let first = [device(0x1000), pinned(0x2000, banks.prefill_bytes as usize),
+            pinned(0x3000, banks.commit_bytes as usize)];
+        let second = [device(0x4000), pinned(0x5000, banks.prefill_bytes as usize),
+            pinned(0x6000, banks.commit_bytes as usize)];
+        let mut live = first.iter().chain(&second).map(|b| AllocationRecord {
+            address: b.address, bytes: b.bytes, endpoint: None,
+            key: memory_ledger::Key {
+                space: b.space, device: b.device, owner: Some(b.owner),
+                tag: Tag::workspace(b.owner), scope: b.owner, tensor: None, format: None,
+            },
+        }).collect::<Vec<_>>();
+        validate_seal_backings(&first[..1], &live)?;
+        validate_seal_backings(&first[1..], &live)?;
+        validate_seal_backings(&second[..1], &live)?;
+        validate_seal_backings(&second[1..], &live)?;
+        // A bad receipt cannot be masked by another instance's valid bytes,
+        // nor can two views claim one physical mirror as distinct owners.
+        live[1].bytes += 8;
+        assert!(validate_seal_backings(&first[1..], &live).is_err());
+        validate_seal_backings(&second[1..], &live)?;
+        assert!(validate_seal_backings(&[second[1], second[1]], &live).is_err());
+        live[0].key.owner = Some("different owner");
+        assert!(validate_seal_backings(&first[..1], &live).is_err());
+        live.retain(|r| r.address != second[2].address);
+        assert!(validate_seal_backings(&second[1..], &live).is_err());
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires actual LFM3 checkpoint headers"]

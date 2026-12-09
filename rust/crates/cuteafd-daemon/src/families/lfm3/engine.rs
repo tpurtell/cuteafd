@@ -1158,19 +1158,14 @@ impl<'e, 'a> BmsRunner<'e, 'a> {
                 })
                 .collect::<Result<Vec<_>>>()?.into_iter().unzip();
             let sealer = PreparedProgramSealer::new(rank_sealers)?;
-            let expected_pinned = engine.ranks.iter().try_fold(0u64, |total, rank| {
-                let bytes = rank.cache.layout.bms.as_ref().context("missing LFM3 BMS cache")?.seal_list.bytes()?;
-                total.checked_add(bytes).context("LFM3 BMS pinned extent overflow")
-            })?;
-            let ledger = cuteafd_ffi::memory_ledger::snapshot();
-            let bytes = ledger.by_owner(cuteafd_ffi::memory_ledger::Space::Pinned, -1)
-                .get(cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER).copied().unwrap_or(0);
-            let allocations: usize = ledger.rows.iter().filter(|row|
-                row.key.space == cuteafd_ffi::memory_ledger::Space::Pinned &&
-                row.key.owner == Some(cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER)
-            ).map(|row| row.allocations).sum();
-            ensure!(bytes as u64 == expected_pinned && allocations == ranks.len() * 2,
-                "LFM3 prepared seal pinned allocations differ from admission");
+            // Resolve the two retained mirrors by actual destination and
+            // stream, then reconcile their exact addresses against the ledger.
+            // Other LFM3 runners may legitimately have the same owner labels.
+            let mut mirrors = Vec::with_capacity(ranks.len() * 2);
+            for rank in &engine.ranks {
+                mirrors.extend(rank.cache.seal_mirror_backings(&rank.stream)?);
+            }
+            super::storage::validate_seal_backings(&mirrors, &cuteafd_ffi::memory_ledger::allocations())?;
             Ok((ranks, sealer))
         })?;
         Ok(Self { engine, ranks, sealer })

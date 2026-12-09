@@ -19,6 +19,11 @@ use cuteafd_loader::{
     serving_capacity::WeightArenaLayout,
 };
 
+/// CPU-only bounds check for the signed host positions before any BMS upload.
+fn bms_positions_in_context(positions: &[i64], context: usize) -> bool {
+    positions.iter().all(|&position| usize::try_from(position).is_ok_and(|p| p < context))
+}
+
 pub struct Workspace<'a> {
     _arena: DeviceArena<'a, ReadWrite>,
     pub capacity: usize,
@@ -254,7 +259,7 @@ impl<'a> Workspace<'a> {
         let rows = tables.positions.len();
         ensure!(rows > 0 && rows <= self.capacity && tokens.len() == rows
             && tokens.iter().all(|&t| t < 128000)
-            && tables.positions.iter().all(|&p| p < self.context as i64)
+            && bms_positions_in_context(&tables.positions, self.context)
             && slots.len() == rows
             && slots.iter().all(|&slot| slot == -1 || (slot >= 0 && (slot as usize) < admitted_slots)),
             "invalid LFM3 BMS unit upload");
@@ -361,6 +366,16 @@ fn qkvg_and_query_views(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lfm3_bms_positions_require_nonnegative_in_context_values() {
+        assert!(bms_positions_in_context(&[0, 63, 64, 8191], 8192));
+        assert!(!bms_positions_in_context(&[-1, 0], 8192));
+        assert!(!bms_positions_in_context(&[8192], 8192));
+        assert!(!bms_positions_in_context(&[i64::MIN], 8192));
+        assert!(!bms_positions_in_context(&[i64::MAX], 8192));
+        assert!(!bms_positions_in_context(&[0], 0));
+    }
 
     #[test]
     fn qkvg_and_query_views_are_disjoint_aligned_and_zero_overhead() -> Result<()> {
