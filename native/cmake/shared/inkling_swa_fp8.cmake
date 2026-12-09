@@ -1,0 +1,33 @@
+# Private #524 qualification role only. No serving option or release default.
+function(cuteafd_validate_private_inkling_swa_fp8)
+  if(NOT CUTEAFD_PRIVATE_INKLING_SWA_FP8_AOT)
+    return()
+  endif()
+  if(NOT CUTEAFD_BUILD_KIND STREQUAL "development"
+      OR NOT CUTEAFD_CUDA_ARCHITECTURES MATCHES "^120(f|a)?$")
+    message(FATAL_ERROR "Private Inkling FP8 SWA AOT requires an SM120 development coordinator")
+  endif()
+  if(NOT CUTEAFD_ENABLE_INKLING2_AOT OR NOT CUTEAFD_ENABLE_INKLING2_MINI_AOT)
+    message(FATAL_ERROR "Private Inkling FP8 SWA AOT requires both Small and Mini coordinator programs")
+  endif()
+  string(TOLOWER "${CUTEAFD_CONTEXT_SPLIT_AOT}" split_mode)
+  if(split_mode STREQUAL "only")
+    message(FATAL_ERROR "Private Inkling FP8 SWA AOT cannot use a context-only program export")
+  endif()
+  if(NOT CUTEAFD_DSV4_DECODE_ROWS MATCHES "^(64|128)$" OR NOT CUTEAFD_DSV4_PREFILL_ROWS STREQUAL "4096")
+    message(FATAL_ERROR "Private Inkling FP8 SWA AOT requires m64/m128 decode and m4096 prefill")
+  endif()
+endfunction()
+
+function(cuteafd_append_private_inkling_swa_fp8)
+  set(CUTEAFD_INKLING_SWA_FP8_EXPORT_INPUTS "" PARENT_SCOPE)
+  if(NOT CUTEAFD_PRIVATE_INKLING_SWA_FP8_AOT)
+    return()
+  endif()
+  cuteafd_validate_private_inkling_swa_fp8()
+  list(APPEND CUTEAFD_DSV4_EXPORT_ARGS --inkling-swa-fp8)
+  set(CUTEAFD_DSV4_EXPORT_ARGS "${CUTEAFD_DSV4_EXPORT_ARGS}" PARENT_SCOPE)
+  set(CUTEAFD_INKLING_SWA_FP8_EXPORT_INPUTS
+    "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../../python/tools/aot/export_b12x_inkling_swa_fp8.py"
+    PARENT_SCOPE)
+endfunction()

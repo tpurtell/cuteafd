@@ -4019,11 +4019,11 @@ def build_worklist(args, props):
         work.extend(canonical_work())
     # The private candidate appends only its readers, without changing
     # shipping program indices, metadata or keys.
-    if not args.context_split_only and getattr(args, "inkling_swa_fp8", False):
-        from export_b12x_inkling_swa_fp8 import programs as inkling_swa_fp8_programs
-        for family in ("inkling2", "inkling2_mini"):
-            if family in geometries:
-                work += inkling_swa_fp8_programs(family, args.decode_rows, args.prefill_rows)
+    if getattr(args, "inkling_swa_fp8", False):
+        from export_b12x_inkling_swa_fp8 import append_private_readers
+        work = append_private_readers(work, geometries, args.decode_rows, args.prefill_rows,
+                                      (props.major, props.minor), context_only=args.context_split_only,
+                                      selected=selected)
     return manifest, work
 
 
@@ -4198,7 +4198,7 @@ def parse_args(argv=None):
     parser.add_argument("--max-context", type=int, default=DEFAULT_MAX_CONTEXT)
     parser.add_argument("--only", help="comma-separated stem suffixes (diagnostics)")
     parser.add_argument("--inkling-swa-fp8", action="store_true",
-                        help="append private Inkling FP8 SWA reader candidates (#524; requires candidate pin)")
+                        help="append complete private SM120 Inkling FP8 SWA qualification readers (#524)")
     parser.add_argument("--p3c-k3-kv", action="store_true",
                         help="append candidate K3 MiMo/Step-5/Muse KV exports after pin assembly")
     parser.add_argument("--context-split-only", action="store_true",

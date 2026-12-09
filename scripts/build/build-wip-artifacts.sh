@@ -102,6 +102,14 @@ v41_nvfp4_aot=OFF
 # would otherwise keep an earlier build's ON.
 exlr8_aot="${CUTEAFD_WIP_EXLR8_AOT:-OFF}"
 case "$exlr8_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_EXLR8_AOT must be ON or OFF, got: $exlr8_aot" >&2; exit 2 ;; esac
+# Private #524 role flag is strictly coordinator-only and is not a serve knob.
+private_inkling_swa_fp8_aot="${CUTEAFD_WIP_PRIVATE_INKLING_SWA_FP8_AOT:-OFF}"
+case "$private_inkling_swa_fp8_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_PRIVATE_INKLING_SWA_FP8_AOT must be ON or OFF" >&2; exit 2 ;; esac
+if [[ "$private_inkling_swa_fp8_aot" == ON ]]; then
+  [[ "$role" == coordinator && "$cuda_arch" == 120 &&
+     "${CUTEAFD_WIP_INKLING2_AOT:-OFF}" == ON && "${CUTEAFD_WIP_INKLING2_MINI_AOT:-OFF}" == ON ]] ||
+    { echo "Private Inkling FP8 SWA requires the complete SM120 coordinator role" >&2; exit 2; }
+fi
 # Coordinator namespaces that export zero-waste *_live decode programs (#300):
 # comma- or semicolon-separated, default the qualified glmf,minimax,dsv4,glm,ml4,step5,mimo,qwen4,qwen4moe,kimik3,ernie55f
 # (the CMake default), empty disables. Always passed explicitly so a reused build
@@ -258,7 +266,7 @@ wip_native_key() {
     printf 'image %s\n' "${CUTEAFD_WIP_DEV_IMAGE_ID:?the native cache needs the dev image ID}"
     # Every scope switch that reaches CMake or an exporter.
     env | grep -E '^CUTEAFD_WIP_[A-Z0-9_]+=' |
-      grep -vE '^CUTEAFD_WIP_(KIMIK3|MUSE|ML4|INKLING2|HY4F|HY4|ERNIE55F|LFM3|ERGO|QWEN4_MOE)_AOT=OFF$' |
+      grep -vE '^CUTEAFD_WIP_(KIMIK3|MUSE|ML4|INKLING2|HY4F|HY4|ERNIE55F|LFM3|ERGO|QWEN4_MOE|PRIVATE_INKLING_SWA_FP8)_AOT=OFF$' |
       grep -vE '^CUTEAFD_WIP_(CARGO_FEATURES|EXPORT_LOCKS|EXPORT_LOCK_FILES|HOST_EXPORT_TURN|SEED_WAIT_S|EXPORT_WAIT_S|NATIVE_STORE|NATIVE_CACHE|EXPORT_CACHE|NATIVE_REQUIRE_HIT|DEV_IMAGE_ID|QWEN4_MOE_SPARK_ROLE_RECEIPT)=' |
       LC_ALL=C sort
     printf 'audio %s exl3 %s nvfp4 %s coordinator_aot %s xgrammar %s v41 %s %s %s vision %s\n' "$audio_aot" "$exl3_aot" "$nvfp4_aot" \
@@ -372,6 +380,7 @@ cmake \
   -DCUTEAFD_ENABLE_MINIMAX_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_WIP_MINIMAX_AOT:-OFF}" || echo OFF)" \
   -DCUTEAFD_ENABLE_INKLING2_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_WIP_INKLING2_AOT:-OFF}" || echo OFF)" \
   -DCUTEAFD_ENABLE_INKLING2_MINI_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_WIP_INKLING2_MINI_AOT:-OFF}" || echo OFF)" \
+  -DCUTEAFD_PRIVATE_INKLING_SWA_FP8_AOT="$private_inkling_swa_fp8_aot" \
   -DCUTEAFD_ENABLE_HY4F_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_WIP_HY4F_AOT:-OFF}" || echo OFF)" \
   -DCUTEAFD_ENABLE_HY4_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_WIP_HY4_AOT:-OFF}" || echo OFF)" \
   -DCUTEAFD_ENABLE_ERNIE55F_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_WIP_ERNIE55F_AOT:-OFF}" || echo OFF)" \

@@ -2,7 +2,7 @@
 
 The existing FP8 packers are shared with global attention. No producer,
 global reader, i8/BF16 reader or fused Mini BF16 prep is replaced. The
-shipping pin still refuses these local reader compilations.
+native pin supports these readers, but the public runtime remains disabled.
 """
 from dataclasses import replace
 from functools import partial
@@ -28,3 +28,19 @@ def programs(family: str, decode_rows: int = 64, prefill_rows: int = 4096):
             work.append((family, f"local_attention_{route}_fp8_v2_m{rows}{suffix}",
                          "attention", params, partial(compile_inkling2_attention_aot, geometry, **params)))
     return work
+
+
+def append_private_readers(work, geometries, decode_rows, prefill_rows, capability,
+                           *, context_only=False, selected=None):
+    """Append a complete qualification inventory, never a partial native role."""
+    if capability != (12, 0) or context_only or selected is not None:
+        raise ValueError("private Inkling FP8 SWA requires the complete SM120 program union")
+    if not {"inkling2", "inkling2_mini"}.issubset(geometries):
+        raise ValueError("private Inkling FP8 SWA requires both Small and Mini")
+    readers = [entry for family in ("inkling2", "inkling2_mini")
+               for entry in programs(family, decode_rows, prefill_rows)]
+    existing = {(entry[0], entry[1]) for entry in work}
+    keys = {(entry[0], entry[1]) for entry in readers}
+    if len(readers) != 9 or len(keys) != 9 or keys & existing:
+        raise ValueError("private Inkling FP8 SWA reader inventory is not nine additive names")
+    return work + readers

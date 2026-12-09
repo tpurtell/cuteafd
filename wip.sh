@@ -215,6 +215,19 @@ if [[ "${CUTEAFD_WIP_EXLR8_AOT:-OFF}" == ON ]]; then
   [[ -n "${CUTEAFD_WIP_EXLR8_FAMILIES:-}" ]] || release_die "EXLR8 enabled without explicit family scope"
   wip_exlr8_env=(-e CUTEAFD_WIP_EXLR8_AOT=ON -e "CUTEAFD_WIP_EXLR8_FAMILIES=$CUTEAFD_WIP_EXLR8_FAMILIES")
 fi
+# Private #524 build-only candidate role. Both families must be explicit in
+# the resolved union; a borrowed role is not a qualified candidate. OFF
+# preserves the existing forwarding and slot-key behavior.
+private_inkling_swa_fp8_aot="${CUTEAFD_WIP_PRIVATE_INKLING_SWA_FP8_AOT:-OFF}"
+case "$private_inkling_swa_fp8_aot" in ON|OFF) ;; *) release_die "CUTEAFD_WIP_PRIVATE_INKLING_SWA_FP8_AOT must be ON or OFF" ;; esac
+wip_private_inkling_swa_fp8_env=()
+if [[ "$private_inkling_swa_fp8_aot" == ON ]]; then
+  [[ "${CUTEAFD_WIP_INKLING2_AOT:-OFF}" == ON && "${CUTEAFD_WIP_INKLING2_MINI_AOT:-OFF}" == ON ]] ||
+    release_die "Private Inkling FP8 SWA requires both Small and Mini coordinator AOT scopes"
+  [[ "$role" != expert ]] || release_die "Private Inkling FP8 SWA requires the coordinator role"
+  [[ -z "$from_slot" ]] || release_die "Private Inkling FP8 SWA requires a freshly selected role, not --from-slot"
+  wip_private_inkling_swa_fp8_env=(-e CUTEAFD_WIP_PRIVATE_INKLING_SWA_FP8_AOT=ON)
+fi
 # Live-row namespaces (*_live decode programs, #300): forwarded to the coordinator
 # leg only when set, so an unset build's environment, slot key and native key
 # are unchanged (the build then passes CMake its default, glmf).
@@ -1224,6 +1237,7 @@ if [[ "$source_revision" != *dirty* && "$source_revision" != unknown && -z "$fro
       # Keyed only when on, so every existing slot keeps its build key.
       [[ "${CUTEAFD_WIP_EXLR8_AOT:-OFF}" == OFF ]] || printf 'CUTEAFD_WIP_EXLR8_AOT=%s\nCUTEAFD_WIP_EXLR8_FAMILIES=%s\n' "$CUTEAFD_WIP_EXLR8_AOT" "$CUTEAFD_WIP_EXLR8_FAMILIES"
       [[ ! -v CUTEAFD_WIP_LIVE_ROW_FAMILIES ]] || printf 'CUTEAFD_WIP_LIVE_ROW_FAMILIES=%s\n' "$CUTEAFD_WIP_LIVE_ROW_FAMILIES"
+      [[ "$private_inkling_swa_fp8_aot" == OFF ]] || printf 'CUTEAFD_WIP_PRIVATE_INKLING_SWA_FP8_AOT=ON\n'
     } | sha256sum | awk '{print $1}'
   )"
   # Each role's key adds the dev image that builds it.
@@ -1612,6 +1626,7 @@ build_coordinator() {
     -e "CUTEAFD_WIP_QWEN4_MOE_AOT=${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}" \
     ${wip_exlr8_env[@]+"${wip_exlr8_env[@]}"} \
     ${wip_live_row_env[@]+"${wip_live_row_env[@]}"} \
+    ${wip_private_inkling_swa_fp8_env[@]+"${wip_private_inkling_swa_fp8_env[@]}"} \
     -e "CUTEAFD_WIP_EXPERT_FAMILIES=${CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES:-${CUTEAFD_WIP_EXPERT_FAMILIES:-}}" \
     -e "CUTEAFD_WIP_GENERIC_SPARK_COUNTS=${CUTEAFD_WIP_GENERIC_SPARK_COUNTS:-}" \
     -e "CUTEAFD_WIP_FP8_MOE_BF16_FAMILIES=$bf16_families" \
