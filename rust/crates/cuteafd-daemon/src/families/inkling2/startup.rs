@@ -471,7 +471,13 @@ mod tests {
         assert!(source.contains("gather_with_weights(&request, selected_weights)"));
         assert!(source.find("programs.load_matching(|name| names.contains(name))").unwrap()
             < source.find("Coordinator::Measured { samples").unwrap());
-        assert!(source.contains("inputs.admit(inkling2::request("));
+        assert!(source.contains("let placement_request = inkling2::request("));
+        assert!(source.contains("inputs.admit(placement_request)?"));
+        assert!(source.contains("inputs.admit_fp8_swa_candidate(placement_request, &manifest, programs)?"));
+        // Qualification is separate from ordinary admission and its selected
+        // native role is checked before PreWeight profiling or allocations.
+        assert!(source.find("require_fp8_swa_linked_programs(&manifest, programs").unwrap()
+            < source.find("RuntimeInventory::measure(").unwrap());
         assert!(!source.contains("ready_tx"));
         assert!(!source.contains("TargetWeights::load"));
         assert!(source.contains("SparkAdmission::plan_view("));

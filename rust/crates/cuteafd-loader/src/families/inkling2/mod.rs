@@ -229,7 +229,7 @@ mod program_selection_tests {
     #[test]
     fn fp8_swa_candidate_compiler_records_fail_closed_and_preserve_global_i8() -> anyhow::Result<()> {
         // 9 readers from #524 CPU AOT SM120, 6 FP8 packers + 15 unchanged
-        // i8 global controls from the actual Wave4 installed manifest.
+        // i8 global controls from the actual installed B6 manifest (same pin as Wave4 source).
         let manifest: serde_json::Value = serde_json::from_str(include_str!(
             "../../../tests/fixtures/inkling2_fp8_swa_records.json"))?;
         let records = manifest["programs"].as_array().unwrap();
