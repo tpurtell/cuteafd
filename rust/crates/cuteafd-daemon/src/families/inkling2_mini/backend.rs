@@ -19,6 +19,61 @@ use cuteafd_engine::{
 };
 use std::{cell::RefCell, collections::BTreeSet, path::Path};
 
+/// Exact admitted selector owner receipts, shared by public scheduler startup
+/// and the private teacher-forced runtime (which still reserves its selector).
+pub(super) fn reconcile_selector_receipts(
+    selector: &TokenSelector<'_>, device: i32,
+    planned: &[cuteafd_loader::placement::planner::Allocation],
+) -> Result<Vec<cuteafd_loader::placement::planner::Receipt>> {
+    use cuteafd_loader::placement::planner::{CoordinatorDevices, Location};
+    let physical = [device];
+    let mut inventory = crate::shared::memory::receipts::Inventory::new(
+        CoordinatorDevices::new(&physical)?,
+        "selector",
+        cuteafd_loader::placement::planner::serving::ServingOwners::LIFETIME,
+        cuteafd_core::memory_layout::Category::Workspace,
+        "Inkling 2 Mini selector",
+    );
+    selector.allocation_receipts(&mut inventory, "next")?;
+    for receipt in &mut inventory.receipts {
+        receipt.allocation.id = receipt.allocation.id.replacen("selector.next.", "selector.", 1);
+    }
+    let actual: std::collections::BTreeMap<_, _> = inventory
+        .receipts
+        .iter()
+        .filter(|r| r.allocation.location != Location::HOST)
+        .map(|r| (r.allocation.id.as_str(), r))
+        .collect();
+    ensure!(actual.len() == planned.len()
+        && actual.len()==inventory.receipts.iter().filter(|r|r.allocation.location!=Location::HOST).count(),
+        "Mini selector owner count differs from admission");
+    let mut verified = Vec::new();
+    for planned in planned {
+        let id = match planned.id.strip_prefix("selector.sampler.") {
+            Some(id) => format!(
+                "selector.sampler.{}",
+                cuteafd_core::target_sampler_receipt_key(id)
+                    .with_context(|| format!("Mini sampler owner has no shared receipt key {id}"))?
+            ),
+            None => planned.id.clone(),
+        };
+        let receipt = actual
+            .get(id.as_str())
+            .with_context(|| format!("Mini missing selector owner {id}"))?;
+        ensure!(
+            receipt.allocation.bytes == planned.bytes
+                && receipt.allocation.location == planned.location
+                && receipt.allocation.lifetime == planned.lifetime
+                && receipt.address != 0,
+            "Mini selector physical request differs from admission {id}"
+        );
+        let mut normalized = (*receipt).clone();
+        normalized.allocation.id = planned.id.clone();
+        verified.push(normalized);
+    }
+    Ok(verified)
+}
+
 const HIDDEN: usize = 2304;
 
 fn check_writable(placement: &Placement, rows: usize, context: usize, pool: &RefPagePool) -> Result<()> {
@@ -350,48 +405,10 @@ impl<'a> Backend<'a> for MiniBackend<'a> {
     }
 
     fn selector_ready(&self, selector: &mut TokenSelector<'a>) -> Result<()> {
-        use cuteafd_loader::placement::planner::{CoordinatorDevices, Location};
         ensure!(!self.selector_ready.get(), "Mini selector initialized twice");
         selector.reserve_sampler()?;
-        let physical = [self.execution.borrow().requests.decode.stream.device.id];
-        let mut inventory = crate::shared::memory::receipts::Inventory::new(
-            CoordinatorDevices::new(&physical)?,
-            "selector",
-            cuteafd_loader::placement::planner::serving::ServingOwners::LIFETIME,
-            cuteafd_core::memory_layout::Category::Workspace,
-            "Inkling 2 Mini selector",
-        );
-        selector.allocation_receipts(&mut inventory, "next")?;
-        for receipt in &mut inventory.receipts {
-            receipt.allocation.id = receipt.allocation.id.replacen("selector.next.", "selector.", 1);
-        }
-        let actual: std::collections::BTreeMap<_, _> = inventory
-            .receipts
-            .iter()
-            .filter(|r| r.allocation.location != Location::HOST)
-            .map(|r| (r.allocation.id.as_str(), r))
-            .collect();
-        ensure!(actual.len() == self.selector.len(), "Mini selector owner count differs from admission");
-        for planned in &self.selector {
-            let id = match planned.id.strip_prefix("selector.sampler.") {
-                Some(id) => format!(
-                    "selector.sampler.{}",
-                    cuteafd_core::target_sampler_receipt_key(id)
-                        .with_context(|| format!("Mini sampler owner has no shared receipt key {id}"))?
-                ),
-                None => planned.id.clone(),
-            };
-            let receipt = actual
-                .get(id.as_str())
-                .with_context(|| format!("Mini missing selector owner {id}"))?;
-            ensure!(
-                receipt.allocation.bytes == planned.bytes
-                    && receipt.allocation.location == planned.location
-                    && receipt.allocation.lifetime == planned.lifetime
-                    && receipt.address != 0,
-                "Mini selector physical request differs from admission {id}"
-            );
-        }
+        let device = self.execution.borrow().requests.decode.stream.device.id;
+        reconcile_selector_receipts(selector, device, &self.selector)?;
         self.selector_ready.set(true);
         Ok(())
     }
