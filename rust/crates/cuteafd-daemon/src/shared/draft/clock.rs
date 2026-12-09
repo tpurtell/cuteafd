@@ -25,6 +25,7 @@ pub(crate) struct LayerClock<'a> {
     /// Recorded when a layer's input arrives from another device.
     entry: *mut c_void,
     entry_layer: Option<usize>,
+    entry_recorded: bool,
 }
 
 impl<'a> LayerClock<'a> {
@@ -44,17 +45,18 @@ impl<'a> LayerClock<'a> {
             }
         }
         let entry = events.pop().expect("entry event");
-        Ok(Self { library, events, recorded: vec![false; layers], entry, entry_layer: None })
+        Ok(Self { library, events, recorded: vec![false; layers], entry, entry_layer: None, entry_recorded: false })
     }
     pub fn layers(&self) -> usize { self.events.len() }
     /// Forget the previous pass's marks.
     pub fn reset(&mut self) {
         self.recorded.fill(false);
         self.entry_layer = None;
+        self.entry_recorded = false;
     }
     /// Mark the end of `layer` on `stream`. `drain` waits for the event at once
     /// (a stream the engine already drained and must find idle). Returns
-    /// whether the mark was recorded.
+    /// whether the mark is valid (record and any requested wait succeeded).
     ///
     /// # Safety
     /// `stream` is a live stream on this clock's device, and no read of this
@@ -62,9 +64,9 @@ impl<'a> LayerClock<'a> {
     pub unsafe fn mark(&mut self, layer: usize, stream: *mut c_void, drain: bool) -> bool {
         let Some(&event) = self.events.get(layer) else { return false };
         // SAFETY: the caller guarantees the stream; the event belongs to this clock.
-        if !unsafe { self.record(event, stream, drain) } { return false; }
-        self.recorded[layer] = true;
-        true
+        let recorded = unsafe { self.record(event, stream, drain) };
+        self.recorded[layer] = recorded;
+        recorded
     }
     /// Mark the arrival of `layer`'s input from another device.
     ///
@@ -72,9 +74,12 @@ impl<'a> LayerClock<'a> {
     /// As [`mark`](Self::mark).
     pub unsafe fn mark_entry(&mut self, layer: usize, stream: *mut c_void, drain: bool) -> bool {
         // SAFETY: the caller guarantees the stream; the event belongs to this clock.
-        if !unsafe { self.record(self.entry, stream, drain) } { return false; }
+        // Even if the timing record fails, this layer is an owner cut.
+        // Do not fall back to a previous mark across that boundary.
+        let recorded = unsafe { self.record(self.entry, stream, drain) };
         self.entry_layer = Some(layer);
-        true
+        self.entry_recorded = recorded;
+        recorded
     }
     unsafe fn record(&self, event: *mut c_void, stream: *mut c_void, drain: bool) -> bool {
         // SAFETY: forwarded from `mark`/`mark_entry`.
@@ -83,6 +88,7 @@ impl<'a> LayerClock<'a> {
             // SAFETY: the event was just recorded on a live stream.
             if let Err(error) = unsafe { self.library.cuda_event_synchronize(event) } {
                 tracing::warn!(%error, "layer timing event wait failed");
+                return false;
             }
         }
         true
@@ -96,7 +102,7 @@ impl<'a> LayerClock<'a> {
     }
     /// Device µs from `layer`'s entry mark to its own mark.
     pub fn since_entry(&self, layer: usize) -> Option<f64> {
-        if self.entry_layer != Some(layer) || !*self.recorded.get(layer)? { return None; }
+        if !self.entry_recorded || self.entry_layer != Some(layer) || !*self.recorded.get(layer)? { return None; }
         // SAFETY: both events were recorded in this pass and its work completed.
         unsafe { self.library.cuda_event_elapsed_ms(self.entry, self.events[layer]) }
             .ok().map(|ms| f64::from(ms) * 1e3)

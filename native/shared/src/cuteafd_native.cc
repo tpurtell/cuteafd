@@ -545,6 +545,19 @@ cuteafd_status_t fail_cuda(cuteafd_status_t status, const char* action, cudaErro
   return fail(status, std::string(action) + ": " + cudaGetErrorString(err));
 }
 
+// An event API failure may be handled by optional timing callers. Consume the
+// last-error slot only after a genuine returned error, never success, local
+// argument validation, or a polling result. This neither repairs nor drains CUDA.
+cudaError_t consume_event_error(cudaError_t err) {
+  return err == cudaErrorNotReady ? err : cuteafd::diagnostic_cuda(err);
+}
+
+cuteafd_status_t fail_cuda_event(cuteafd_status_t status, const char* action, cudaError_t err) {
+  const auto primary = fail_cuda(status, action, err);
+  (void)consume_event_error(err);
+  return primary;
+}
+
 std::string cuda_allocation_failure(const char* action, size_t bytes, const char* owner,
                                     cudaError_t err) {
   const auto describe = [](cudaError_t code) {
@@ -584,8 +597,8 @@ struct CensusSpan {
     int previous = -1;
     cuteafd::diagnostic_cuda(cudaGetDevice(&previous));
     if (device >= 0 && previous != device) { cuteafd::diagnostic_cuda(cudaSetDevice(device)); }
-    if (start) { cuteafd::diagnostic_cuda(cudaEventDestroy(start)); }
-    if (end) { cuteafd::diagnostic_cuda(cudaEventDestroy(end)); }
+    if (start) { consume_event_error(cudaEventDestroy(start)); }
+    if (end) { consume_event_error(cudaEventDestroy(end)); }
     if (previous >= 0 && previous != device) { cuteafd::diagnostic_cuda(cudaSetDevice(previous)); }
   }
 };
@@ -600,10 +613,13 @@ void drain_census_spans(int device, size_t limit = SIZE_MAX) {
     cursor %= census_pending.size();
     auto& span = census_pending[cursor];
     if (span->device != device) { ++cursor; continue; }
-    const cudaError_t ready = cuteafd::diagnostic_cuda(cudaEventQuery(span->end));
+    const cudaError_t ready = cudaEventQuery(span->end);
     if (ready == cudaErrorNotReady) { ++cursor; continue; }
     float elapsed = 0;
-    const cudaError_t status = ready == cudaSuccess ? cuteafd::diagnostic_cuda(cudaEventElapsedTime(&elapsed, span->start, span->end)) : ready;
+    const cudaError_t status = ready == cudaSuccess
+        ? consume_event_error(cudaEventElapsedTime(&elapsed, span->start, span->end))
+        : consume_event_error(ready);
+    if (status != cudaSuccess) elapsed = 0;
     std::fprintf(stderr,
         "CUTEAFD_GRAPH_CENSUS {\"event\":\"device_call\",\"bank\":\"%s\",\"device\":%d,"
         "\"rows\":%llu,\"replay\":%d,\"arm\":%d,\"submitted_unix_ns\":%llu,\"device_us\":%.6f,\"status\":%d}\n",
@@ -1619,7 +1635,7 @@ extern "C" cuteafd_status_t cuteafd_cuda_event_create(void** out_cuda_event) {
   cudaEvent_t event = nullptr;
   cudaError_t err = cudaEventCreateWithFlags(&event, cudaEventDefault);
   if (err != cudaSuccess) {
-    return fail_cuda(CUTEAFD_STATUS_CUDA_UNAVAILABLE, "cudaEventCreateWithFlags failed", err);
+    return fail_cuda_event(CUTEAFD_STATUS_CUDA_UNAVAILABLE, "cudaEventCreateWithFlags failed", err);
   }
   register_owned_event(event);
   *out_cuda_event = reinterpret_cast<void*>(event);
@@ -1642,7 +1658,7 @@ extern "C" cuteafd_status_t cuteafd_cuda_event_create_blocking(void** out_cuda_e
   cudaEvent_t event = nullptr;
   cudaError_t err = cudaEventCreateWithFlags(&event, cudaEventDisableTiming | cudaEventBlockingSync);
   if (err != cudaSuccess) {
-    return fail_cuda(CUTEAFD_STATUS_CUDA_UNAVAILABLE, "cudaEventCreateWithFlags(blocking) failed", err);
+    return fail_cuda_event(CUTEAFD_STATUS_CUDA_UNAVAILABLE, "cudaEventCreateWithFlags(blocking) failed", err);
   }
   register_owned_event(event);
   *out_cuda_event = reinterpret_cast<void*>(event);
@@ -1661,7 +1677,7 @@ extern "C" cuteafd_status_t cuteafd_cuda_event_create_ordering(void** out_cuda_e
   cudaEvent_t event = nullptr;
   cudaError_t err = cudaEventCreateWithFlags(&event, cudaEventDisableTiming);
   if (err != cudaSuccess) {
-    return fail_cuda(CUTEAFD_STATUS_CUDA_UNAVAILABLE, "cudaEventCreateWithFlags failed", err);
+    return fail_cuda_event(CUTEAFD_STATUS_CUDA_UNAVAILABLE, "cudaEventCreateWithFlags failed", err);
   }
   register_owned_event(event);
   *out_cuda_event = reinterpret_cast<void*>(event);
@@ -1680,7 +1696,7 @@ extern "C" cuteafd_status_t cuteafd_cuda_event_destroy(void* cuda_event) {
   unregister_owned_event(event);
   cudaError_t err = cudaEventDestroy(event);
   if (err != cudaSuccess) {
-    return fail_cuda(CUTEAFD_STATUS_INTERNAL_ERROR, "cudaEventDestroy failed", err);
+    return fail_cuda_event(CUTEAFD_STATUS_INTERNAL_ERROR, "cudaEventDestroy failed", err);
   }
   return ok();
 #else
@@ -1696,7 +1712,7 @@ extern "C" cuteafd_status_t cuteafd_cuda_event_record(void* cuda_event, void* cu
   auto event = reinterpret_cast<cudaEvent_t>(cuda_event);
   cudaError_t err = cudaEventRecord(event, reinterpret_cast<cudaStream_t>(cuda_stream));
   if (err != cudaSuccess) {
-    return fail_cuda(CUTEAFD_STATUS_INTERNAL_ERROR, "cudaEventRecord failed", err);
+    return fail_cuda_event(CUTEAFD_STATUS_INTERNAL_ERROR, "cudaEventRecord failed", err);
   }
   note_event_stream_record(event, cuda_stream);
   return ok();
@@ -1718,7 +1734,7 @@ extern "C" cuteafd_status_t cuteafd_cuda_event_record_external(void* cuda_event,
   cudaStreamCaptureStatus capture_status;
   cudaError_t err = cudaStreamIsCapturing(stream, &capture_status);
   if (err != cudaSuccess) {
-    return fail_cuda(CUTEAFD_STATUS_INTERNAL_ERROR, "cudaStreamIsCapturing failed", err);
+    return fail_cuda_event(CUTEAFD_STATUS_INTERNAL_ERROR, "cudaStreamIsCapturing failed", err);
   }
   // External records are graph nodes, not eager records. Drafters warm eagerly
   // before capturing the same markers, and may reuse them for uncaptured shapes.
@@ -1726,7 +1742,7 @@ extern "C" cuteafd_status_t cuteafd_cuda_event_record_external(void* cuda_event,
       ? cudaEventRecordDefault : cudaEventRecordExternal;
   err = cudaEventRecordWithFlags(event, stream, flags);
   if (err != cudaSuccess) {
-    return fail_cuda(CUTEAFD_STATUS_INTERNAL_ERROR, "cudaEventRecordWithFlags failed", err);
+    return fail_cuda_event(CUTEAFD_STATUS_INTERNAL_ERROR, "cudaEventRecordWithFlags failed", err);
   }
   note_event_stream_record(event, cuda_stream);
   return ok();
@@ -1746,7 +1762,7 @@ extern "C" cuteafd_status_t cuteafd_cuda_event_query(void* cuda_event, int32_t* 
   const cudaError_t err = cudaEventQuery(reinterpret_cast<cudaEvent_t>(cuda_event));
   if (err == cudaErrorNotReady) return ok();
   if (err != cudaSuccess) {
-    return fail_cuda(CUTEAFD_STATUS_INTERNAL_ERROR, "cudaEventQuery failed", err);
+    return fail_cuda_event(CUTEAFD_STATUS_INTERNAL_ERROR, "cudaEventQuery failed", err);
   }
   *ready = 1;
   return ok();
@@ -1858,7 +1874,7 @@ extern "C" cuteafd_status_t cuteafd_cuda_event_synchronize(void* cuda_event) {
 #if CUTEAFD_NATIVE_ENABLE_CUDA
   const cudaError_t err = cudaEventSynchronize(reinterpret_cast<cudaEvent_t>(cuda_event));
   if (err != cudaSuccess) {
-    return fail_cuda(CUTEAFD_STATUS_CUDA_UNAVAILABLE, "cudaEventSynchronize failed", err);
+    return fail_cuda_event(CUTEAFD_STATUS_CUDA_UNAVAILABLE, "cudaEventSynchronize failed", err);
   }
   return ok();
 #else
@@ -1869,19 +1885,21 @@ extern "C" cuteafd_status_t cuteafd_cuda_event_synchronize(void* cuda_event) {
 
 extern "C" cuteafd_status_t cuteafd_cuda_event_elapsed_ms(void* start_event, void* end_event,
                                                        float* out_ms) {
+  if (out_ms != nullptr) *out_ms = 0.0f;
   if (start_event == nullptr || end_event == nullptr) {
     return fail(CUTEAFD_STATUS_INVALID_ARGUMENT, "CUDA event elapsed input event is null");
   }
   if (out_ms == nullptr) {
     return fail(CUTEAFD_STATUS_INVALID_ARGUMENT, "CUDA event elapsed output pointer is null");
   }
-  *out_ms = 0.0f;
 #if CUTEAFD_NATIVE_ENABLE_CUDA
-  cudaError_t err = cudaEventElapsedTime(out_ms, reinterpret_cast<cudaEvent_t>(start_event),
+  float elapsed = 0.0f;
+  cudaError_t err = cudaEventElapsedTime(&elapsed, reinterpret_cast<cudaEvent_t>(start_event),
                                          reinterpret_cast<cudaEvent_t>(end_event));
   if (err != cudaSuccess) {
-    return fail_cuda(CUTEAFD_STATUS_INTERNAL_ERROR, "cudaEventElapsedTime failed", err);
+    return fail_cuda_event(CUTEAFD_STATUS_INTERNAL_ERROR, "cudaEventElapsedTime failed", err);
   }
+  *out_ms = elapsed;
   return ok();
 #else
   return fail(CUTEAFD_STATUS_CUDA_UNAVAILABLE, "CUDA event elapsed timing is unavailable in this build");
@@ -1895,7 +1913,7 @@ extern "C" cuteafd_status_t cuteafd_cuda_graph_census_begin(
 #if CUTEAFD_NATIVE_ENABLE_CUDA
   if (!graph_census_enabled()) { return ok(); }
   cudaStreamCaptureStatus capture_status;
-  const cudaError_t capture_query = cuteafd::diagnostic_cuda(cudaStreamIsCapturing(reinterpret_cast<cudaStream_t>(stream), &capture_status));
+  const cudaError_t capture_query = consume_event_error(cudaStreamIsCapturing(reinterpret_cast<cudaStream_t>(stream), &capture_status));
   if (capture_query != cudaSuccess) { return fail_cuda(CUTEAFD_STATUS_INTERNAL_ERROR, "census capture query", capture_query); }
   if (capture_status != cudaStreamCaptureStatusNone) { return ok(); }
   int device = -1;
@@ -1912,15 +1930,15 @@ extern "C" cuteafd_status_t cuteafd_cuda_graph_census_begin(
     }
     span = std::make_unique<CensusSpan>();
     span->device = device;
-    cudaError_t status = cuteafd::diagnostic_cuda(cudaEventCreate(&span->start));
-    if (status == cudaSuccess) { status = cuteafd::diagnostic_cuda(cudaEventCreate(&span->end)); }
+    cudaError_t status = consume_event_error(cudaEventCreate(&span->start));
+    if (status == cudaSuccess) { status = consume_event_error(cudaEventCreate(&span->end)); }
     if (status != cudaSuccess) { return fail_cuda(CUTEAFD_STATUS_INTERNAL_ERROR, "census event creation", status); }
   }
   span->stream = reinterpret_cast<cudaStream_t>(stream);
   span->bank = bank; span->rows = rows; span->replay = replay; span->arm = arm;
   span->submitted_unix_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
       std::chrono::system_clock::now().time_since_epoch()).count());
-  cudaError_t status = cuteafd::diagnostic_cuda(cudaEventRecord(span->start, span->stream));
+  cudaError_t status = consume_event_error(cudaEventRecord(span->start, span->stream));
   if (status != cudaSuccess) { return fail_cuda(CUTEAFD_STATUS_INTERNAL_ERROR, "census start event", status); }
   *token = span.release();
   return ok();
@@ -1933,7 +1951,7 @@ extern "C" cuteafd_status_t cuteafd_cuda_graph_census_end(void* token) {
 #if CUTEAFD_NATIVE_ENABLE_CUDA
   if (!token) { return ok(); }
   std::unique_ptr<CensusSpan> span(static_cast<CensusSpan*>(token));
-  cudaError_t status = cuteafd::diagnostic_cuda(cudaEventRecord(span->end, span->stream));
+  cudaError_t status = consume_event_error(cudaEventRecord(span->end, span->stream));
   if (status != cudaSuccess) { return fail_cuda(CUTEAFD_STATUS_INTERNAL_ERROR, "census end event", status); }
   census_pending.push_back(std::move(span));
   return ok();
