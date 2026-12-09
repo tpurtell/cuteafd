@@ -337,6 +337,7 @@ def draft_bf16_shapes():
         "dspark-qwen": (5120, 40, 8, 128, 10240, 5),
         "dspark-kimi": (7168, 64, 16, 64, 14336, 5),
         "dspark-kimi-k31": (7168, 96, 16, 64, 14336, 5),
+        "dspark-ergo": (8192, 64, 8, 128, 16384, 5),
         "dflash2-glm": (6144, 64, 8, 128, 12288, 6),
         "dflash2-glmf": (4096, 32, 8, 128, 12288, 5),
         "dflash-qwen27": (5120, 32, 8, 128, 17408, 5),
@@ -370,6 +371,15 @@ def draft_bf16_shapes():
     for shape in native_attention_bf16_shapes():
         result.setdefault(shape, []).append("native-core")
     return result
+
+
+def shared_draft_bf16_work():
+    """Every shared drafter BF16 projection, in table order."""
+    return [("draft_bf16", f"k{k}_n{n}", "bf16_projection",
+             {"max_rows": 4096 if (k, n) in flash_native_bf16_shapes()
+                 or "native-core" in draft_bf16_shapes()[(k, n)] else 2048},
+             lambda k=k, n=n: compile_draft_bf16_projection(k, n))
+            for k, n in sorted(draft_bf16_shapes())]
 
 
 def inkling_draft_programs():
@@ -3703,11 +3713,7 @@ def build_worklist(args, props):
             manifest["families"][family]["programs"] += [f"{family}_{item[0]}" for item in segments]
     # Append shared drafter exports after all existing objects: table indices stay stable.
     if any(name in geometries for name in ("glm", "glm2", "glmf", "glmf2", "mimo", "mimo2", "mimop", "mimop2", "mimof", "mimof2", "qwen4", "qwen35", "qwen38", "kimik3", "kimik31", "ml4", "muse", "muse2", "step5", "step52")):
-        work += [("draft_bf16", f"k{k}_n{n}", "bf16_projection",
-                  {"max_rows": 4096 if (k, n) in flash_native_bf16_shapes()
-                      or "native-core" in draft_bf16_shapes()[(k, n)] else 2048},
-                  lambda k=k, n=n: compile_draft_bf16_projection(k, n))
-                 for k, n in sorted(draft_bf16_shapes())]
+        work += shared_draft_bf16_work()
         work += [("draft_bf16", f"k{k}_n{n}_f32", "bf16_projection", {"max_rows": 4096},
                   lambda k=k, n=n: compile_draft_bf16_projection(k, n, "f32"))
                  for n, k in sorted(native_attention_bf16_f32_shapes())]
@@ -4015,6 +4021,11 @@ def build_worklist(args, props):
             "source_tree_sha256": _pinned_sparkinfer.LOCK_DATA["source_tree_sha256"],
         }
         work.extend(canonical_work())
+    if "ergo_attention" in geometries and props.minor == 0:
+        # The coordinator-resident Ergo dSpark drafter shares the drafter projections,
+        # appended after every existing object so table indices stay stable.
+        existing = {(family, suffix) for family, suffix, *_ in work}
+        work += [item for item in shared_draft_bf16_work() if item[:2] not in existing]
     return manifest, work
 
 

@@ -1415,6 +1415,30 @@ def test_kimi_k31_dspark_exports_checkpoint_native_gqa_projections(exporter):
     assert {shape for shape, families in shapes.items() if "dspark-kimi-k31-tp2" in families} == split
 
 
+def test_ergo_dspark_exports_checkpoint_native_gqa_projections(exporter):
+    """Amazon-FMR/Ergo-dspark: H8192, 64/8 heads x 128, I16384, 5 taps (#530)."""
+    shapes = exporter.draft_bf16_shapes()
+    expected = {(40960, 8192), (8192, 10240), (8192, 2048),
+                (8192, 8192), (8192, 32768), (16384, 8192)}
+    assert {shape for shape, families in shapes.items() if "dspark-ergo" in families} == expected
+    shared = {shape for shape, families in shapes.items() if set(families) - {"dspark-ergo"}}
+    assert expected - shared == {(8192, 32768), (16384, 8192)}
+    work = exporter.shared_draft_bf16_work()
+    assert [item[:3] for item in work] == [("draft_bf16", f"k{k}_n{n}", "bf16_projection")
+                                           for k, n in sorted(shapes)]
+    rows = {suffix: params["max_rows"] for _, suffix, _, params, _ in work}
+    assert rows["k8192_n32768"] == rows["k16384_n8192"] == 2048
+    # The Ergo coordinator takes them last, after every existing object, so the
+    # table indices of every other export stay where they were.
+    tree = ast.parse(EXPORTER.read_text())
+    build = next(node for node in tree.body
+                 if isinstance(node, ast.FunctionDef) and node.name == "build_worklist")
+    *_, appended, returned = build.body
+    assert isinstance(returned, ast.Return) and isinstance(appended, ast.If)
+    assert ast.unparse(appended.test) == "'ergo_attention' in geometries and props.minor == 0"
+    assert "shared_draft_bf16_work()" in ast.unparse(appended) and "not in existing" in ast.unparse(appended)
+
+
 def test_glmf_tp2_drafter_exports_every_rank_local_projection(exporter):
     shapes = exporter.draft_bf16_shapes()
     expected = {(20480, 4096), (4096, 3072), (4096, 1024),
