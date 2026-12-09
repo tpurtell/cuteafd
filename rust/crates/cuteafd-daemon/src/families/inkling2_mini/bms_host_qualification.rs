@@ -73,6 +73,37 @@ pub(super) fn budget(layout: FamilyLayout, config: &Config, owners: HostPrefixOw
     Ok(allocations)
 }
 
+/// W32's actual shared copy registration guard, exercised on every physical
+/// target page and both arena mark slots before any host store. The ranges
+/// originate from this very MiniPrefix, not guessed pointer arithmetic.
+pub(super) fn check_registered_snapshots(family: &MiniPrefix<'_>, engine: &HostCopyEngine<'_>,
+    mark_slots: usize) -> Result<serde_json::Value> {
+    use cuteafd_engine::prefix::MarkSlot;
+    use cuteafd_hostcache::copy::CopyEngine;
+    let layout = family.layout();
+    geometry(layout)?;
+    ensure!(mark_slots == 2, "G9 actual mark slots differ");
+    let mut page_ranges = 0usize;
+    let mut mark_ranges = 0usize;
+    for page in 0..layout.pages as u32 {
+        let ranges = family.page_segments(page);
+        ensure!(ranges.len() == PLANES && ranges.iter().all(|r| r.bytes == PLANE_BYTES),
+            "G9 actual registered page planes differ");
+        engine.check_registered(&ranges)?;
+        page_ranges += ranges.len();
+    }
+    for slot in 0..mark_slots as u32 {
+        let ranges = family.mark_segments(MarkSlot(slot));
+        ensure!(ranges.len() == 1 && ranges[0].bytes == layout.mark_bytes,
+            "G9 actual registered mark extent differs");
+        engine.check_registered(&ranges)?;
+        mark_ranges += ranges.len();
+    }
+    Ok(serde_json::json!({"page_ranges":page_ranges,"mark_ranges":mark_ranges,
+        "page_bytes":layout.pages*layout.page_bytes,"mark_bytes":mark_slots*layout.mark_bytes,
+        "registered_by_actual_copy_engine":true}))
+}
+
 /// Use precisely the same retained registration constructor as MiniBackend,
 /// but only after the fresh private runtime's solved 4096-pool admission.
 pub(super) fn cache_for<'a>(runtime: &PrivateRuntime<'a>, family: &MiniPrefix<'a>,

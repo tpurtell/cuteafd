@@ -1,9 +1,9 @@
 //! G9-only physical entry fence, test-build-only. No allocation/native library
-//! opening until the independent launcher grant and sealed B8 receipt, runner,
+//! opening until the independent launcher grant and sealed B9 receipt, runner,
 //! reference, transport and fresh CPU solve have passed.
 use super::super::{Panel, g9};
 use super::{
-    B8, CANONICAL_SHA, DSL_DIR, IMAGE, INPUTS_SHA, MODEL, PIN, PUBLICATION, Role, SNAPSHOT,
+    B9, CANONICAL_SHA, DSL_DIR, IMAGE, INPUTS_SHA, MODEL, PIN, PUBLICATION, Role, SNAPSHOT,
     canonical, check_grant, check_snapshot, checked, checked_role, env, path, prefix, readonly,
     static_expert_abi, statvfs,
 };
@@ -34,9 +34,9 @@ use cuteafd_loader::{
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
-const B8_ROLE_RECEIPT_SHA: &str =
-    "3289f247fe5ea3ba70151dc783844b36e3436f14511b080a952a3bee0c1a53a8";
-const V4_INPUTS_SHA: &str = "bac3bcadfcbb8e89e7b54e84335b99d970f6b0b960701a82904ba172a82660ee";
+const B9_ROLE_RECEIPT_SHA: &str =
+    "d2b2511d846c46b85428c2da79cbd36fed9aee038e2e29b7d225c22be78ef4e8";
+const V4_INPUTS_SHA: &str = "7c64d50ce28f0cc78f0e55ec1f95b7b96122086f035c4272553deba8fb7f8794";
 // Phase B exact raw payload, plus measured Gate1 worst JSON file/log and a
 // bounded file-count allowance for this finite expanded harness. The 24 GB
 // floor rounds the exact raw extent up, separately from metadata and blocks.
@@ -119,8 +119,8 @@ fn grant(
         "G9 durable job and explicit master grant ID required"
     );
     ensure!(
-        receipt == Some(B8_ROLE_RECEIPT_SHA),
-        "G9 frozen exact B8 role receipt required"
+        receipt == Some(B9_ROLE_RECEIPT_SHA),
+        "G9 frozen exact B9 role receipt required"
     );
     Ok(())
 }
@@ -446,7 +446,7 @@ fn mini_bms_private_a06_g9() -> Result<()> {
     let role = checked_role(
         Path::new("/role"),
         &receipt,
-        B8_ROLE_RECEIPT_SHA,
+        B9_ROLE_RECEIPT_SHA,
         &public,
         &Path::new(DSL_DIR).join("libcute_dsl_runtime.so"),
     )?;
@@ -466,9 +466,9 @@ fn mini_bms_private_a06_g9() -> Result<()> {
         output.join("entry.json"),
         serde_json::to_vec_pretty(&json!({
             "scope":"private G9; no G8/public Ready","runner_source":env!("CUTEAFD_BUILD_COMMIT"),
-            "runner_sha256":runner_sha,"base":B8,"pin":PIN,"publication":PUBLICATION,
+            "runner_sha256":runner_sha,"base":B9,"pin":PIN,"publication":PUBLICATION,
             "inputs_sha256":INPUTS_SHA,"v4_inputs_sha256":V4_INPUTS_SHA,"canonical_manifest_sha256":CANONICAL_SHA,
-            "role_receipt_sha256":B8_ROLE_RECEIPT_SHA,"role_receipt":role.receipt,"image":IMAGE,
+            "role_receipt_sha256":B9_ROLE_RECEIPT_SHA,"role_receipt":role.receipt,"image":IMAGE,
             "lease":locks,"job":job,"master_grant":binding,"actual_cdi_uuid":observed,
             "checkpoint":MODEL,"snapshot":SNAPSHOT,"reference_manifest_sha256":super::super::MANIFEST_SHA,
             "reference_windows_sha256":"e8e134272ec9bcf6993a5d4efc2fd95500d25f656f815ec6946ffe37b16c3fa6",
@@ -585,7 +585,7 @@ fn g9_grant_rejects_no_token_wrong_receipt_uuid_and_multiple_locks() {
         Some(uuid),
         Some("123"),
         Some("456"),
-        Some(B8_ROLE_RECEIPT_SHA),
+        Some(B9_ROLE_RECEIPT_SHA),
     );
     if env!("CUTEAFD_BUILD_DIRTY") == "0" {
         assert!(
@@ -613,7 +613,7 @@ fn g9_grant_rejects_no_token_wrong_receipt_uuid_and_multiple_locks() {
         (
             valid.0,
             good,
-            Some("unpromoted-b9"),
+            Some("unknown-b10"),
             valid.3,
             valid.4,
             valid.5,
@@ -710,16 +710,23 @@ fn g9_scratch_floor_counts_exact_raw_and_measured_overhead() -> Result<()> {
 }
 
 #[test]
-#[ignore = "authentic installed B8 role and checkpoint/reference CPU-only"]
-fn g9_actual_b8_role_fresh_4096_solver_preflight() -> Result<()> {
+#[ignore = "authentic installed B9 role and checkpoint/reference CPU-only"]
+fn g9_actual_b9_role_fresh_4096_solver_preflight() -> Result<()> {
     let canonical_path = path("CUTEAFD_MINI_G9_CANONICAL")?;
     checked(&path("CUTEAFD_MINI_G9_INPUTS")?, INPUTS_SHA)?;
     checked(&path("CUTEAFD_MINI_G9_V4_INPUTS")?, V4_INPUTS_SHA)?;
     let public = canonical(&canonical_path)?;
+    let stale: Value = serde_json::from_reader(std::fs::File::open(path(
+        "CUTEAFD_MINI_G9_STALE_B8_RECEIPT",
+    )?)?)?;
+    ensure!(
+        super::receipt_identity(&stale).is_err(),
+        "old exact B8 receipt cannot pass B9"
+    );
     let role = checked_role(
         &path("CUTEAFD_MINI_G9_ROLE_ROOT")?,
         &path("CUTEAFD_MINI_G9_ROLE_RECEIPT")?,
-        B8_ROLE_RECEIPT_SHA,
+        B9_ROLE_RECEIPT_SHA,
         &public,
         &Path::new(DSL_DIR).join("libcute_dsl_runtime.so"),
     )?;
@@ -737,7 +744,7 @@ fn g9_actual_b8_role_fresh_4096_solver_preflight() -> Result<()> {
     );
     assert!(derived["host_chunks"].as_u64().unwrap() > 0);
     println!(
-        "G9 actual B8 CPU fixed-budget forecast {}\nrequired push namespace {}",
+        "G9 actual B9 CPU fixed-budget forecast {}\nrequired push namespace {}",
         serde_json::to_string(&derived)?,
         n
     );

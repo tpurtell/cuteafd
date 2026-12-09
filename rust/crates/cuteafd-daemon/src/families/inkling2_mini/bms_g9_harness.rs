@@ -276,6 +276,11 @@ impl<'a> Arm<'a> {
         let eager = ledger::allocations();
         if host {
             let receipts = contract::pinned_receipts(runtime, &cache)?;
+            let registered = contract::check_registered_snapshots(
+                &family,
+                cache.host_engine().context("G9 host engine absent")?,
+                runtime.execution.requests.cache.mark_slots(),
+            )?;
             let delta = eager
                 .iter()
                 .filter(|row| !original.contains(row))
@@ -317,6 +322,7 @@ impl<'a> Arm<'a> {
                         "address":r.address,"bytes":r.allocation.bytes})).collect::<Vec<_>>(),
                     "actual_added_ledger":ledger_rows(&delta),
                     "measured_device_pinned_mapping_bytes":mapping,
+                "w32_registered_snapshots":registered,
                     "prepublic_gaps":["measured mapping not admitted","four driver-stream-slabs absent","/v1/memory"],
                     "copy_queues":cache.host_engine().context("host engine")?.terminal_fixture_streams()
                         .iter().map(|(id,ptr)| json!({"device":id,"stream":*ptr as usize})).collect::<Vec<_>>()

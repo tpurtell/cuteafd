@@ -748,3 +748,46 @@ impl cuteafd_engine::prefix::PrefixFamily for MiniPrefix<'_> {
         segments
     }
 }
+
+
+#[cfg(test)]
+mod g9_registered_tests {
+    use super::*;
+    use cuteafd_core::{GqaBmsKvLayout, GqaRowServingLayout};
+    use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+    use cuteafd_hostcache::copy::{CopyEngine, DeviceRange};
+    use cuteafd_loader::families::{inkling2::bms_admission::{CandidateAdmission, RequestShape},
+        inkling2_mini::Inkling2MiniConfig};
+
+    #[test]
+    fn mini_g9_real_bms_layout_mark_and_page_registrations() -> Result<()> {
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        fixture.configure_device_flags(&library, 0)?;
+        let device = crate::shared::memory::device::Device {library:&library,id:0};
+        let stream = Rc::new(Stream::new(device)?);
+        let cfg = Inkling2MiniConfig::from_hf(&serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/src/families/inkling2_mini/fixtures/config.json"))?)?;
+        let shape = RequestShape {sequences:4,pool_pages:64,mark_slots:2,
+            context:2048,decode_rows:64,prefill_rows:64,prefill_waves:1};
+        let candidate = CandidateAdmission::mini(&cfg,GqaBmsKvLayout::I4m,
+            GqaRowServingLayout::I8,shape)?;
+        let layout = candidate.ranks[0].mini_cache_layout(&cfg)?;
+        // Allocate real candidate-shaped page and full mark arena backings
+        // via the existing lifetime fixture. No arithmetic or BMS kernel is
+        // bound: this is only the real registration/extent seam.
+        let bank = Rc::new(CacheBank::allocate(vec![stream],layout,shape.mark_slots)?);
+        let family = MiniPrefix {bank:bank.clone(),draft:None,qualification_observer:None};
+        let engine = crate::shared::prefix::HostCopyEngine::registered_retained(
+            &library,vec![],family.snapshot_owners())?;
+        let measured = super::super::bms_host_qualification::check_registered_snapshots(
+            &family,&engine,bank.mark_slots())?;
+        assert_eq!(measured["page_ranges"],512);
+        assert_eq!(measured["mark_ranges"],2);
+        assert_eq!(measured["page_bytes"],64u64*599040);
+        assert_eq!(measured["mark_bytes"],2u64*99237888);
+        assert!(engine.check_registered(&[DeviceRange{addr:0,bytes:1}]).is_err());
+        Ok(())
+    }
+}

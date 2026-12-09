@@ -1,5 +1,5 @@
-//! Test-build-only Gate 1 entry. No input is opened via NativeLibrary until
-//! a clean source, explicit single-device grant, exact B8 publication,
+//! Test-build-only pinned role/checkpoint helpers and historical Gate1 entry. No input is opened via NativeLibrary until
+//! a clean source, explicit single-device grant, exact B9 publication,
 //! checkpoint, reference, and independently sealed role have passed CPU checks.
 use super::{Panel, qualify};
 use crate::families::inkling2_mini::startup::{Options, prepare_bms_candidate};
@@ -26,12 +26,12 @@ use std::{
     sync::Arc,
 };
 
-const B8: &str = "959759cd3f4277c8f366aa8ded7051432e273b9e";
-const PIN: &str = "80e23f21b08d45a2a60a9787a565b8b13c403709";
-const TREE: &str = "80c86878fc8718309cbb9bee6edbebbb8d5d0862cf525e041a209e066869678d";
-const PUBLICATION: &str = "cand-agy-batch8-959759cd3f42";
-const INPUTS_SHA: &str = "42c84f4e9d31dace944dc7b0069274c3848c50a7bc13f578ee0c43c8bc7ecb92";
-const CANONICAL_SHA: &str = "cafb59eb7105099af5ef649d8b14cc3ce10ab4019db8babfa1394650eccf4bef";
+const B9: &str = "9fe57a60e0f6669ff5b921042b136bed34e95b5d";
+const PIN: &str = "d5caae8119874a137d6d76e3e5a447f3f28e024f";
+const TREE: &str = "85f17a803e6cb808ddd486bebca9a748797d03744d792dcb26511158635b9999";
+const PUBLICATION: &str = "cand-agy-batch9-9fe57a60e0f6";
+const INPUTS_SHA: &str = "58a633fd519616a2d8bf3457b105ab243bc3e2a8f73e8260ce963d13529ed838";
+const CANONICAL_SHA: &str = "03007edf8460868263496d8bbac5065706d1fd8f4f3ede14104b8aeb2442e6f4";
 const ROLE_NAMES_SHA: &str = "8100f2fda44c812ec55e719e9ff3f1bc168f4021966e349dc034199b2f25bfa1";
 const IMAGE: &str = "sha256:50e4378b51e430889d7d002135f8792d28ae2565eddf6552256df0007ce686a8";
 const MODEL: &str = "thinkingmachines/Inkling-2-Mini";
@@ -109,7 +109,7 @@ fn check_grant(
     );
     ensure!(
         publication == Some(PUBLICATION),
-        "Mini A06 requires exact B8 publication"
+        "Mini A06 requires exact B9 publication"
     );
     ensure!(
         matches!(gpu, Some("gpu0" | "gpu1")) && visible == Some("0"),
@@ -149,7 +149,7 @@ fn programs(raw: &Value) -> Result<BTreeMap<&str, &Value>> {
 fn canonical(path: &Path) -> Result<Value> {
     ensure!(
         cuteafd_loader::families::inkling2::bms_plan::pinned_revision()? == PIN,
-        "compiled native pin differs from B8"
+        "compiled native pin differs from B9"
     );
     let raw = checked_json(path, CANONICAL_SHA)?;
     let rows = programs(&raw)?;
@@ -162,10 +162,10 @@ fn canonical(path: &Path) -> Result<Value> {
                 .filter(|r| r["family"] == "inkling2_mini")
                 .count()
                 == 107,
-        "B8 canonical inventory differs"
+        "B9 canonical inventory differs"
     );
     // Preserve previous exact BMS/base ABI entries; these are real exporter
-    // fixtures, not invented program manifests. B8 changed the native pin,
+    // fixtures, not invented program manifests. B9 changed the native pin,
     // not these canonical object records.
     for (body, count, mini) in [
         (
@@ -191,7 +191,7 @@ fn canonical(path: &Path) -> Result<Value> {
                     .count()
                     == mini
                 && previous.iter().all(|(n, r)| rows.get(n) == Some(r)),
-            "B8 exported BMS/base records differ"
+            "B9 exported BMS/base records differ"
         );
     }
     Ok(raw)
@@ -201,12 +201,15 @@ fn receipt_identity(receipt: &Value) -> Result<()> {
     ensure!(
         receipt["schema"] == 1
             && receipt["role"] == "coordinator"
-            && receipt["source_commit"] == B8
+            && receipt["source_commit"] == B9
             && receipt["pin"] == PIN
             && receipt["source_tree_sha256"] == TREE
             && receipt["compute"] == json!([12, 0])
             && receipt["dev_image"] == IMAGE
             && receipt["canonical_manifest_sha256"] == CANONICAL_SHA
+            && receipt["publication"] == PUBLICATION
+            && receipt["inputs_sha256"] == INPUTS_SHA
+            && receipt["v4_inputs_sha256"] == "7c64d50ce28f0cc78f0e55ec1f95b7b96122086f035c4272553deba8fb7f8794"
             && receipt["canonical_count"] == 5194
             && receipt["all_prior_bms_exact"] == 42
             && receipt["all_prior_base_exact"] == 36
@@ -214,7 +217,7 @@ fn receipt_identity(receipt: &Value) -> Result<()> {
             && receipt["mini_base"] == 12
             && receipt["mini_core_count"] == 107
             && receipt["linked_count"] == 165,
-        "Mini A06 role receipt not exact B8 coordinator"
+        "Mini A06 role receipt not exact B9 coordinator"
     );
     Ok(())
 }
@@ -554,8 +557,12 @@ fn static_expert_abi(role: &Role) -> Result<()> {
 }
 
 #[test]
-#[ignore = "explicit physical grant, sealed B8 role and one peer-scheduled RTX required"]
+#[ignore = "explicit physical grant, sealed B9 role and one peer-scheduled RTX required"]
 fn mini_bms_private_a06_gate1() -> Result<()> {
+    // Gate1 has already passed on its frozen B8 runner. The reanchored B9
+    // runner is G9-only; a Gate1 token cannot authorize a repeated launch.
+    ensure!(PIN == "80e23f21b08d45a2a60a9787a565b8b13c403709",
+        "historical Mini Gate1 requires its frozen B8 runner; no repeat on B9");
     // The externally scheduled launcher must provide the exact single lease
     // and matching UUID; this test never discovers, acquires or retries a GPU.
     let val = |n| std::env::var(n).ok();
@@ -615,7 +622,7 @@ fn mini_bms_private_a06_gate1() -> Result<()> {
     std::fs::write(
         output.join("entry.json"),
         serde_json::to_vec_pretty(&json!({
-        "entry":"private Gate1, no public Ready","runner_source":env!("CUTEAFD_BUILD_COMMIT"),"base":B8,"pin":PIN,
+        "entry":"private Gate1, no public Ready","runner_source":env!("CUTEAFD_BUILD_COMMIT"),"base":B9,"pin":PIN,
         "publication":PUBLICATION,"inputs_sha256":INPUTS_SHA,"canonical_manifest_sha256":CANONICAL_SHA,
         "role_receipt_sha256":receipt_sha,"role_receipt":role.receipt,"image":IMAGE,"gpu":gpu,"gpu_uuid":uuid,
         "checkpoint":MODEL,"snapshot":SNAPSHOT,"reference_manifest_sha256":super::MANIFEST_SHA,
@@ -788,8 +795,8 @@ fn entry_grant_missing_and_mismatched_refuse_before_native() -> Result<()> {
 }
 
 #[test]
-#[ignore = "CPU-only exact B8 published metadata and native HF checkpoint headers"]
-fn actual_b8_checkpoint_and_publication_preflight() -> Result<()> {
+#[ignore = "CPU-only exact B9 published metadata and native HF checkpoint headers"]
+fn actual_b9_checkpoint_and_publication_preflight() -> Result<()> {
     checked(&path("CUTEAFD_MINI_A06_INPUTS")?, INPUTS_SHA)?;
     let public = canonical(&path("CUTEAFD_MINI_A06_CANONICAL")?)?;
     let (_, _, cfg, precision) = check_snapshot(Path::new(SNAPSHOT))?;
@@ -800,7 +807,7 @@ fn actual_b8_checkpoint_and_publication_preflight() -> Result<()> {
         serde_json::from_reader(File::open(path("CUTEAFD_MINI_A06_STALE_RECEIPT")?)?)?;
     assert!(
         receipt_identity(&stale).is_err(),
-        "prior B6 native receipt must not pass B8"
+        "prior B6 native receipt must not pass B9"
     );
     assert!(
         checked_role(
@@ -814,7 +821,7 @@ fn actual_b8_checkpoint_and_publication_preflight() -> Result<()> {
         "missing role cannot load native"
     );
     println!(
-        "actual B8 5194 records, exact Mini107, prior42/36 exact; real checkpoint original view, native NVFP4 0..20 / MXFP8 20..24; resolved precision {precision:?}; stale/missing receipt refused before CUDA"
+        "actual B9 5194 records, exact Mini107, prior42/36 exact; real checkpoint original view, native NVFP4 0..20 / MXFP8 20..24; resolved precision {precision:?}; stale/missing receipt refused before CUDA"
     );
     Ok(())
 }
