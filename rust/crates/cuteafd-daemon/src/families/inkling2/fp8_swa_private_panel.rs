@@ -99,8 +99,9 @@ fn score_panel(cfg:&Config,base:&str,key:&str,handle:&tokio::runtime::Handle)->R
             // The canonical scorer consumed this window's raw rows. Only remove
             // our own known, newly allocated window path. No shared cleanup.
             let p=cfg.dump_root.join(format!("window-{path}-{:03}",done-1));
-            if cleanup_error.borrow().is_none() {
-                if let Err(e)=std::fs::remove_dir_all(&p){*cleanup_error.borrow_mut()=Some(format!("{}: {e}",p.display()));}
+            let mut first_error=cleanup_error.borrow_mut();
+            if first_error.is_none() {
+                if let Err(e)=std::fs::remove_dir_all(&p){*first_error=Some(format!("{}: {e}",p.display()));}
             }
         })?;
         if let Some(e)=cleanup_error.into_inner() {anyhow::bail!("dump cleanup failed: {e}");}
@@ -201,4 +202,10 @@ fn mini_fp8_swa_standard_paired_verdict()->Result<()> {
     // This frozen width/restore binary predates the checked dual policy.
     // Never emit even a per-path PASS masquerading as precision qualification.
     anyhow::bail!("pre-Wave33 paired verdict is unavailable; use the exact Wave33 checked joint runner")
+}
+
+#[test]
+fn private_pre_wave33_pair_refuses_without_inputs() {
+    let error=mini_fp8_swa_standard_paired_verdict().expect_err("superseded verdict must fail closed");
+    assert!(error.to_string().contains("pre-Wave33 paired verdict is unavailable"));
 }
