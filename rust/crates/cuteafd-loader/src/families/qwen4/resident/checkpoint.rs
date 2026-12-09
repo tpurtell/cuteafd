@@ -73,7 +73,7 @@ pub fn checkpoint_resident_bytes(checkpoint: &Checkpoint, cfg: &Qwen4Config,
     for (layer, bytes) in out.layer_bytes.iter_mut().enumerate() {
         let projections = super::layer_projections(cfg, cfg.attention[layer], Some(layer));
         let bf16 = projections.iter().map(|p| super::bf16_bytes(p.rows, p.cols) as u64).sum::<u64>();
-        let selected = projections.iter().map(|p| if representation.fp8_projections {
+        let selected = projections.iter().map(|p| if representation.fp8_projections.selects(p.attention, p.operand) {
             super::fp8_block_bytes(p.rows, p.cols) as u64
         } else { super::bf16_bytes(p.rows, p.cols) as u64 }).sum::<u64>();
         *bytes = bytes.checked_add(padding + if cfg.ple_layers.contains(&layer) { 256 } else { 0 })
@@ -97,6 +97,7 @@ pub fn checkpoint_resident_bytes(checkpoint: &Checkpoint, cfg: &Qwen4Config,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::Fp8Projections;
     use crate::plan::testing::{qwen4_config, t, write_snapshot};
 
     #[test]
@@ -137,10 +138,10 @@ mod tests {
         assert_eq!(bf16.layer_bytes, vec![bf16.target_bytes]);
         assert_eq!(bf16.entry_bytes, 0);
         let fp8 = checkpoint_resident_bytes(&checkpoint, &cfg, 1, false,
-            Qwen4Representation { fp8_projections: true, fp8_head: true }).unwrap();
+            Qwen4Representation { fp8_projections: Fp8Projections::ALL, fp8_head: true }).unwrap();
         assert_eq!(fp8.head_bytes, 64 * 2560 + 64 * 20 * 4);
         let selection = resident_bytes(&cfg, 1, false,
-            Qwen4Representation { fp8_projections: true, fp8_head: true });
+            Qwen4Representation { fp8_projections: Fp8Projections::ALL, fp8_head: true });
         assert_eq!(bf16.target_bytes - fp8.target_bytes,
             (selection.projections_bf16 - selection.projections_fp8) as u64);
         let mut two_config = qwen4_config(2);
@@ -154,7 +155,7 @@ mod tests {
         write_snapshot(&dir, &two_config, &two_tensors, None);
         let two_checkpoint = Checkpoint::open(&dir).unwrap();
         for representation in [Qwen4Representation::default(),
-            Qwen4Representation { fp8_projections: true, fp8_head: true }] {
+            Qwen4Representation { fp8_projections: Fp8Projections::ALL, fp8_head: true }] {
             let single = checkpoint_resident_bytes(&checkpoint, &cfg, 1, false, representation).unwrap();
             let two = checkpoint_resident_bytes(&two_checkpoint, &two_cfg, 2, false, representation).unwrap();
             assert_eq!(two.entry_bytes, 2560 * 2);
