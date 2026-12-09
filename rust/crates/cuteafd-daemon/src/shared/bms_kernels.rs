@@ -1315,6 +1315,120 @@ mod tests {
         assert!(require_local_bank(1, &bank(0), "open-page write").is_err());
     }
 
+    /// CPU design witness for the Qwen4-MoE Phase2B complete-call migration.
+    /// This does not instantiate `PreparedRankSealer` or claim runtime wiring:
+    /// evaluate the actual admitted shape, shared member planner and Whole256
+    /// encoder together before changing the production owner/guard lifecycle.
+    #[test]
+    fn qwen4_moe_phase2b_whole_call_preflight_contract() -> Result<()> {
+        use cuteafd_loader::families::qwen4::{Qwen4Attention, Qwen4Config};
+        use cuteafd_loader::plan::families::qwen4_moe::{prefill_limits, CAPACITIES};
+        use cuteafd_loader::serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides};
+        use cuteafd_core::BmsPreparedSealBanks;
+
+        let hf = serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
+            "/../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json")))?;
+        let cfg = Qwen4Config::from_moe_hf(&hf)?;
+        let full = cfg.attention.iter().map(|&layer| layer == Qwen4Attention::Full).collect::<Vec<_>>();
+        let first_full = full.iter().position(|has| *has).context("real MoE full layer")?;
+        assert!(first_full > 0, "real prefix of only recurrent layers");
+        let total_full = full.iter().filter(|has| **has).count();
+        let whole = SealPages::Whole { pool_rows: 256 };
+        whole.check()?;
+        let slots = 8;
+        let mut cases = 0;
+        let mut extra_members = 0;
+        let mut rejected_shapes = 0;
+        let mut max_span = 0;
+        for cap in CAPACITIES {
+            for waves in 1..=4u64 {
+                let Ok(resolved) = prefill_shape(6, prefill_limits(false), PrefillOverrides {
+                    unit_rows: Some(u64::from(cap)), waves: Some(waves), ..Default::default()
+                }) else { rejected_shapes += 1; continue; };
+                let (unit_rows, span) = (usize::try_from(resolved.unit_rows)?, usize::try_from(resolved.span_rows)?);
+                assert_eq!(span, unit_rows * waves as usize);
+                max_span = max_span.max(span);
+                let bank = BmsPreparedSealBanks::new(slots, span)?;
+                let capacity = usize::try_from(bank.prefill_bytes)?;
+                // The proposed planner charges full call extent, not concurrent member count.
+                // A short resumed head can introduce an additional member beyond waves.
+                for start in 0..64 {
+                    for len in [1, 63, unit_rows, span] {
+                        let end = start + len;
+                        let units = (0..end.div_ceil(256) as u32).map(|unit| 7 + unit).collect::<Vec<_>>();
+                        let members = crate::shared::bms_seal::call_units(true, start, len, unit_rows, 1, full.len())?;
+                        extra_members += usize::from(members.len() > waves as usize);
+                        let mut groups = Vec::new();
+                        for member in &members {
+                            let mut sealer = PrefillSealer::default();
+                            sealer.member(3, &units, 256, start + member.rows.start..start + member.rows.end, end, 0)?;
+                            groups.extend(sealer.lists().map(|list| list.to_vec()));
+                        }
+                        let sites = groups.iter().filter(|g| !g.is_empty()).count();
+                        let max_pages = Some(i64::from(units.last().copied().unwrap() + 1) * 4);
+                        let shape = |bank, layers| PreparedRankShape { bank, capacity, pages: &whole,
+                            slots, max_pages, launch_rows: unit_rows, layers };
+                        // A real all-GDN prefix cut has no prepared rank at all; a rank with
+                        // that cut followed by full layers on its peer has just one retained
+                        // prepared rank. The positional array retains global layer indices.
+                        let (plans, uploads, pending) = plan_rank_shapes(PreparedKind::Prefill, &groups, 1,
+                            [shape(0, full.clone())])?;
+                        assert_eq!(plans.len(), 1);
+                        assert_eq!(pending, sites * total_full);
+                        let count = groups.iter().map(Vec::len).sum::<usize>();
+                        let bytes = uploads[0].as_ref().map_or(0, Vec::len);
+                        assert_eq!(bytes, count * 8);
+                        assert!(bytes <= capacity);
+                        let split = full.len() / 2;
+                        let left = full.iter().enumerate().map(|(i, &f)| i < split && f).collect();
+                        let right = full.iter().enumerate().map(|(i, &f)| i >= split && f).collect();
+                        let (_, both, both_pending) = plan_rank_shapes(PreparedKind::Prefill, &groups, 2,
+                            [shape(0, left), shape(1, right)])?;
+                        assert_eq!(both_pending, pending);
+                        assert_eq!(both[0], uploads[0]);
+                        assert_eq!(both[1], uploads[0]);
+                        // Verify each named Whole256 subpage against the independent expected
+                        // record table expansion. No actual device allocation is simulated.
+                        for seal in groups.iter().flatten() {
+                            assert_eq!(whole.page(seal)?, Some((4 * seal.unit + seal.row / 64) as i32));
+                        }
+                        cases += 1;
+                    }
+                }
+            }
+        }
+        assert!(extra_members > 0);
+        assert!(rejected_shapes > 0);
+        assert_eq!(max_span, 8256); // actual Qwen admission, not universal MiMo 16384 maximum
+        eprintln!("{cases} real-shape/member plans; {extra_members} exceed live wave slots; {rejected_shapes} refused shapes; max span {max_span}");
+        // Direct split with a partial resident model returns successful None
+        // after the lead chunk; only its group pair is allowed to owe visits.
+        let (start, end) = (63, 128);
+        let mut first = PrefillSealer::default();
+        first.member(3, &[7], 256, start..64, end, 0)?;
+        let mut second = PrefillSealer::default();
+        second.member(3, &[7], 256, 64..end, end, 0)?;
+        let first_groups = first.lists().map(|list| list.to_vec());
+        let full_groups = first_groups.clone().into_iter().chain(second.lists().map(|list| list.to_vec())).collect::<Vec<_>>();
+        let cut = first_full + 1;
+        let resident = full[..cut].to_vec();
+        let shape = || PreparedRankShape { bank: 0, capacity: 8 * (slots + 2), pages: &whole,
+            slots, max_pages: Some(32), launch_rows: 128, layers: resident.clone() };
+        let (_, first_upload, first_pending) = plan_rank_shapes(PreparedKind::Prefill, &first_groups, 1, [shape()])?;
+        let (_, both_upload, both_pending) = plan_rank_shapes(PreparedKind::Prefill, &full_groups, 1, [shape()])?;
+        assert_eq!(first_pending, 1);
+        assert_eq!(both_pending, 2);
+        assert_eq!(first_upload[0].as_ref().unwrap().len(), 8);
+        assert_eq!(both_upload[0].as_ref().unwrap().len(), 16);
+        // Empty shapes can reduce to zero work in the pure planner, but that
+        // alone doesn't validate the logical slot/table; an explicit
+        // no-consumer runtime variant still needs that validation.
+        let (none, none_upload, none_pending) = plan_rank_shapes(PreparedKind::Prefill, &first_groups, 0,
+            std::iter::empty::<PreparedRankShape<'_, '_>>())?;
+        assert!(none.is_empty() && none_upload.is_empty() && none_pending == 0);
+        Ok(())
+    }
+
     #[test]
     fn prepared_bms_compact_lists_keep_four_byte_alignment_and_eight_bytes_per_page() {
         let pages = SealPages::Whole { pool_rows: 64 };
