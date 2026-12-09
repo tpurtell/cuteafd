@@ -50,6 +50,7 @@ import shutil
 import shlex
 import signal
 import threading
+import unicodedata
 import statistics
 import subprocess
 import sys
@@ -1463,21 +1464,35 @@ def require_g10_api_key(
     if api_key_file:
         path = Path(api_key_file).expanduser()
         try:
-            readable = bool(path.read_text(encoding="utf-8").strip())
-        except OSError:
-            readable = False
-        if not readable:
+            key: str | None = path.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            key = None
+        if key is None or not valid_cli_api_key(key):
+            # Never echo the key itself.
             raise ValueError(
-                f"G10 live fidelity for {', '.join(live)}: API_KEY_FILE {str(path)!r} is missing, unreadable or empty"
+                f"G10 live fidelity for {', '.join(live)}: API_KEY_FILE {str(path)!r} is missing, unreadable, empty "
+                "or not one token without whitespace or control characters"
             )
         return
-    if environ.get("CUTEAFD_API_KEY", "").strip():
+    env_key = environ.get("CUTEAFD_API_KEY")
+    if env_key is not None:
+        if not valid_cli_api_key(env_key):
+            raise ValueError(
+                f"G10 live fidelity for {', '.join(live)}: CUTEAFD_API_KEY must be non-empty without whitespace "
+                "or control characters (the fidelity CLI does not trim it)"
+            )
         return
     raise ValueError(
         f"G10 live fidelity for {', '.join(live)} needs the server API key (/v1/bench/probe answers 403 "
         "without it): set API_KEY_FILE in the config or pass --api-key-file, export CUTEAFD_API_KEY, "
         "or bind precomputed --fidelity-*-json artifacts"
     )
+
+
+def valid_cli_api_key(key: str) -> bool:
+    """`cuteafd bench fidelity run`'s key rule (fidelity_cli.rs `api_key`): after the file's
+    trim, non-empty with no whitespace or control characters."""
+    return bool(key) and not any(ch.isspace() or unicodedata.category(ch) == "Cc" for ch in key)
 
 
 def resolve_nonce_seed(cli_seed: str | None, env: Mapping[str, str] | None = None) -> str:
@@ -2977,16 +2992,21 @@ def validate_fidelity_artifact_metadata(
     format_names = ("kv_format", "kv-format", "format", expected_kv_key, kv_lower, kv_dash)
     recorded_tier = _extract_fidelity_setting(payload, ("tier",))
     runs = _fidelity_run_sections(payload)
-    identities = (
-        [(f"{name}: ", _recorded_fidelity_identity(run, format_names, revision_keys=("model_revision",)))
-         for name, run in runs]
-        if runs
-        else [("", _recorded_fidelity_identity(payload, format_names, revision_keys=("revision", "model_revision")))]
-    )
+    errors: list[str] = []
+    if runs is None:
+        identities = [("", _recorded_fidelity_identity(payload, format_names, revision_keys=("revision", "model_revision")))]
+    else:
+        identities = []
+        for name, run in runs:
+            if run is None:
+                errors.append(f"{name}: scored run records no settings (model, snapshot, KV format)")
+            else:
+                identities.append(
+                    (f"{name}: ", _recorded_fidelity_identity(run, format_names, revision_keys=("model_revision",)))
+                )
 
     # A fidelity-run artifact always records its runs' identity: a missing field there fails.
-    strict_identity = strict_required or bool(runs)
-    errors: list[str] = []
+    strict_identity = strict_required or runs is not None
     for prefix, (recorded_format, recorded_model, recorded_revision) in identities:
         _check_fidelity_identity(
             errors,
@@ -3022,21 +3042,26 @@ def validate_fidelity_artifact_metadata(
         "model": recorded_model,
         "revision": recorded_revision,
         "tier": recorded_tier,
-        "runs": [name for name, _run in runs],
+        "runs": [name for name, _run in runs] if runs is not None else [],
     }
 
 
 FIDELITY_RUN_SECTIONS = ("decode", "prefill")
 
 
-def _fidelity_run_sections(payload: Mapping[str, Any]) -> list[tuple[str, Mapping[str, Any]]]:
-    """The `cuteafd bench fidelity run` scored-run settings (`<section>.settings`), in section order."""
-    out = []
-    for name in FIDELITY_RUN_SECTIONS:
+def _fidelity_run_sections(payload: Mapping[str, Any]) -> list[tuple[str, Mapping[str, Any] | None]] | None:
+    """Every scored run of a `cuteafd bench fidelity run` artifact with its settings
+    (`<section>.settings`; None when absent or malformed), in section order; None for a legacy
+    flat artifact (no `dataset`, `decode` or `prefill` envelope). Decode is always scored (the
+    top-level `verdict`); prefill when the artifact carries a `prefill` run or `prefill_verdict`."""
+    if not any(key in payload for key in ("dataset", *FIDELITY_RUN_SECTIONS)):
+        return None
+    scored = ["decode"] + (["prefill"] if ("prefill" in payload or "prefill_verdict" in payload) else [])
+    out: list[tuple[str, Mapping[str, Any] | None]] = []
+    for name in scored:
         section = payload.get(name)
         settings = section.get("settings") if isinstance(section, Mapping) else None
-        if isinstance(settings, Mapping):
-            out.append((name, settings))
+        out.append((name, settings if isinstance(settings, Mapping) and settings else None))
     return out
 
 
@@ -3668,9 +3693,13 @@ def compute_hostcache_metrics(
 
     violations: list[str] = []
     snapshots = (before_stats, after_stats, *((post_evict_stats,) if post_evict_stats is not None else ()))
-    published = any(isinstance(snap.get("host_cache"), Mapping) and snap.get("host_cache") for snap in snapshots)
-    telemetry_exempt = stats_exempt if stats_exempt and not published else None
+    # Genuine absence only: a null, empty or non-mapping host_cache is malformed, never exempt.
+    present = any("host_cache" in snap for snap in snapshots)
+    telemetry_exempt = stats_exempt if stats_exempt and not present else None
     if not telemetry_exempt:
+        for label, snap in zip(("before", "after", "post_evict"), snapshots):
+            if "host_cache" in snap and not (isinstance(snap["host_cache"], Mapping) and snap["host_cache"]):
+                violations.append(f"malformed host_cache telemetry in /v1/stats ({label}: {snap['host_cache']!r})")
         if not a_hc:
             violations.append("missing host_cache telemetry in /v1/stats")
         if stores_completed <= 0 or store_bytes <= 0:
@@ -4426,6 +4455,43 @@ def query_gpu_inventory(
 # The launcher's dry-run report for an arm's exact launch: what the server will admit.
 LAUNCH_REPORT_TIMEOUT_S = 600.0
 # G9 fillers stop at the first device eviction into the host tier, and never go past prompt
+# A G9 comparison/stage whose every measured check passed but whose host tier could not be
+# measured (a family exempted from host_cache stats published none): never a full PASS; the run's
+# overall verdict is then INCOMPLETE (exit 3).
+G9_PASS_HOST_NOT_MEASURED = "PASS_HOST_NOT_MEASURED"
+
+
+def g9_comparison_verdict(
+    *, within_ok: bool, chunk1_ok: bool, memory_ok: bool, host_checks_ok: bool, exercised: bool | None
+) -> tuple[str, bool | None, str]:
+    """(verdict, host_cache_ok, host tier status) of one G9 format. `exercised` None means a family
+    exempted from host_cache stats published none: the host tier is NOT_MEASURED (host_cache_ok
+    None), never a host-cache pass, and the verdict is at best PASS_HOST_NOT_MEASURED."""
+    status = "NOT_MEASURED" if exercised is None else ("PASS" if exercised else "FAIL")
+    host_ok: bool | None = None if (exercised is None and host_checks_ok) else bool(host_checks_ok and exercised)
+    if not (within_ok and chunk1_ok and memory_ok and host_checks_ok) or exercised is False:
+        return "FAIL", host_ok, status
+    return (G9_PASS_HOST_NOT_MEASURED if exercised is None else "PASS"), host_ok, status
+
+
+def g9_stage_verdict(verdicts: Sequence[str], *, teardown_ok: bool) -> str:
+    if not verdicts or not teardown_ok or any(v == "FAIL" for v in verdicts):
+        return "FAIL"
+    if any(v == G9_PASS_HOST_NOT_MEASURED for v in verdicts):
+        return G9_PASS_HOST_NOT_MEASURED
+    return "PASS"
+
+
+def overall_verdict_of(verdicts: Sequence[str], *, interrupted: bool, teardown_ok: bool) -> str:
+    """FAIL, CONFOUNDED, INCOMPLETE (every measured check passed but the G9 host tier was not
+    measured; exit 3) or PASS."""
+    if interrupted or not teardown_ok or not verdicts or any(v == "FAIL" for v in verdicts):
+        return "FAIL"
+    if any(v == "CONFOUNDED" for v in verdicts):
+        return "CONFOUNDED"
+    if any(v == G9_PASS_HOST_NOT_MEASURED for v in verdicts):
+        return "INCOMPLETE"
+    return "PASS"
 # tokens of this factor times the admitted pool (by then the pool alone must have evicted).
 G9_EVICTION_POOL_FACTOR = 1.25
 # Upper bound on G9 fillers, so a server that never reports prompt tokens cannot loop forever.
@@ -5087,11 +5153,15 @@ def run_g9_prefix_host_stage(
             hc_rec["within_arm_device_exact"]["text_exact"]
             and hc_rec["within_arm_host_exact"]["text_exact"]
         )
-        # None: not measured for a family exempted from host_cache stats (reason recorded).
-        host_tier_ok = hc_rec["host_tier"]["exercised"] is not False
-        hc_ok = bool(hc_rec["host_cache"]["ok"] and hc_rec["prefix_hit_ok"] and host_tier_ok)
+        exercised = hc_rec["host_tier"]["exercised"]
         mem_ok = bool(hc_rec["memory_leak"]["ok"])
-        verdict = "PASS" if (within_ok and chunk1_ok and hc_ok and mem_ok) else "FAIL"
+        verdict, hc_ok, host_tier_status = g9_comparison_verdict(
+            within_ok=within_ok,
+            chunk1_ok=chunk1_ok,
+            memory_ok=mem_ok,
+            host_checks_ok=bool(hc_rec["host_cache"]["ok"] and hc_rec["prefix_hit_ok"]),
+            exercised=exercised,
+        )
         comparisons.append(
             {
                 "bms_format": bms_fmt,
@@ -5101,7 +5171,8 @@ def run_g9_prefix_host_stage(
                 "vs_chunk1_ref_exact": vs_chunk1_exact,
                 "chunk1_ref_ok": chunk1_ok,
                 "host_cache_ok": hc_ok,
-                "host_tier_exercised": hc_rec["host_tier"]["exercised"],
+                "host_tier_exercised": exercised,
+                "host_tier_status": host_tier_status,
                 "host_tier_reason": hc_rec["host_tier"]["reason"],
                 "memory_ok": mem_ok,
                 "verdict": verdict,
@@ -5110,8 +5181,7 @@ def run_g9_prefix_host_stage(
 
     stage_teardown = list(tracker.events[td_start:])
     teardown_ok = all(ev.get("ok", False) for ev in stage_teardown)
-    all_pass = bool(comparisons) and all(c["verdict"] == "PASS" for c in comparisons)
-    stage_verdict = "PASS" if (all_pass and teardown_ok) else "FAIL"
+    stage_verdict = g9_stage_verdict([c["verdict"] for c in comparisons], teardown_ok=teardown_ok)
 
     return {
         "stage": "g9-prefix-host",
@@ -5210,7 +5280,8 @@ def _invoke_fidelity_for_arm(
     ]
     extra: dict[str, Any] = {}
     if plan.topology.api_key_file:
-        cmd += ["--api-key-file", plan.topology.api_key_file]
+        # The CLI takes the path verbatim (no ~ expansion).
+        cmd += ["--api-key-file", str(Path(plan.topology.api_key_file).expanduser())]
         # The CLI refuses --api-key-file together with CUTEAFD_API_KEY.
         if "CUTEAFD_API_KEY" in os.environ:
             extra["env"] = {k: v for k, v in os.environ.items() if k != "CUTEAFD_API_KEY"}
@@ -5924,12 +5995,17 @@ def render_report_md(manifest: Mapping[str, Any], results: Mapping[str, Any]) ->
                 ]
             )
             for comp in g9.get("comparisons") or []:
+                host = {True: "PASS", False: "FAIL", None: "NOT_MEASURED"}[comp["host_cache_ok"]]
                 lines.append(
                     f"| `{comp['bms_format']}` | {'PASS' if comp['within_arm_exact_ok'] else 'FAIL'} | "
                     f"{'PASS' if comp['chunk1_ref_ok'] else 'FAIL'} | "
-                    f"{'PASS' if comp['host_cache_ok'] else 'FAIL'} | "
+                    f"{host} | "
                     f"{'PASS' if comp['memory_ok'] else 'FAIL'} | `{comp['verdict']}` |"
                 )
+            for comp in g9.get("comparisons") or []:
+                if comp.get("host_tier_reason"):
+                    lines.append(f"- `{comp['bms_format']}` host tier {comp.get('host_tier_status', '')}: "
+                                 f"{comp['host_tier_reason']}")
 
     if "g10-fidelity-memory" in stages_data:
         g10 = stages_data["g10-fidelity-memory"]
@@ -6085,13 +6161,9 @@ def run_qualification(
         tracker.teardown_all()
         all_teardown = list(tracker.events)
         teardown_ok = all(ev.get("ok", False) for ev in all_teardown)
-        verdicts = [res["verdict"] for res in stage_results.values()]
-        if interrupted or not teardown_ok or not verdicts or any(v == "FAIL" for v in verdicts):
-            overall_verdict = "FAIL"
-        elif any(v == "CONFOUNDED" for v in verdicts):
-            overall_verdict = "CONFOUNDED"
-        else:
-            overall_verdict = "PASS"
+        overall_verdict = overall_verdict_of(
+            [res["verdict"] for res in stage_results.values()], interrupted=interrupted, teardown_ok=teardown_ok
+        )
 
         results = {
             "schema_version": SCHEMA_VERSION,
@@ -6364,7 +6436,7 @@ def main(
 
     if results.get("interrupted"):
         return 130
-    return 0 if results["overall_verdict"] == "PASS" else 1
+    return {"PASS": 0, "INCOMPLETE": 3}.get(results["overall_verdict"], 1)
 
 
 if __name__ == "__main__":

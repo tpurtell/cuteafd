@@ -3158,6 +3158,25 @@ def test_fidelity_run_artifact_identity_comes_from_each_run_not_the_dataset_revi
     bare["prefill"]["settings"]["settings"] = [{"name": "mla-kv-cache", "value": "i8"}]
     with pytest.raises(ValueError, match="prefill: missing revision"):
         mod.validate_fidelity_artifact_metadata(bare, **expected)
+    # Every scored run must carry its settings: a scored prefill (prefill_verdict) without its
+    # run, or a run whose settings are absent, empty or malformed, fails by name.
+    for mutate in (lambda a: a.pop("prefill"), lambda a: a["prefill"].pop("settings"),
+                   lambda a: a["prefill"].__setitem__("settings", {}),
+                   lambda a: a["decode"].__setitem__("settings", ["x"]),
+                   lambda a: a.__setitem__("decode", None)):
+        art = _fidelity_run_artifact(kv="i8", snapshot_rev=rev, model_id=model_id)
+        mutate(art)
+        with pytest.raises(ValueError, match="scored run records no settings"):
+            mod.validate_fidelity_artifact_metadata(art, **expected)
+    # A decode-only artifact (no prefill run, no prefill_verdict) checks decode alone.
+    decode_only = _fidelity_run_artifact(kv="i8", snapshot_rev=rev, model_id=model_id)
+    del decode_only["prefill"], decode_only["prefill_verdict"]
+    assert mod.validate_fidelity_artifact_metadata(decode_only, **expected)["runs"] == ["decode"]
+    # A genuinely legacy flat artifact (no dataset/decode/prefill envelope) keeps the flat reading.
+    legacy = make_fidelity_verdict_payload(passed=True, include_prefill=True, kv_format="i8",
+                                           model_id=model_id, model_revision=rev, tier="standard")
+    assert mod.validate_fidelity_artifact_metadata(
+        legacy, **{**expected, "expected_kv_key": "GQA_KV_CACHE"})["runs"] == []
 
 
 def test_g10_plan_refuses_live_fidelity_without_an_api_key(tmp_path: Path):
@@ -3180,10 +3199,27 @@ def test_g10_plan_refuses_live_fidelity_without_an_api_key(tmp_path: Path):
     assert plan(cfg, env={"CUTEAFD_API_KEY": "k"}).g10_arms
     empty = tmp_path / "empty.key"
     empty.write_text("\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="missing, unreadable or empty"):
+    with pytest.raises(ValueError, match="is missing, unreadable, empty"):
         plan(cfg, "--api-key-file", str(empty))
-    with pytest.raises(ValueError, match="missing, unreadable or empty"):
+    with pytest.raises(ValueError, match="is missing, unreadable, empty"):
         plan(cfg, "--api-key-file", str(tmp_path / "absent.key"))
+    # The CLI's rule: the file is trimmed, then one token without whitespace or control characters;
+    # CUTEAFD_API_KEY is not trimmed. The key never appears in the refusal.
+    for bad in ("two tokens\n", "tab\tkey", "bell\x07key"):
+        spaced = tmp_path / "bad.key"
+        spaced.write_text(bad, encoding="utf-8")
+        with pytest.raises(ValueError, match="not one token") as err:
+            plan(cfg, "--api-key-file", str(spaced))
+        assert bad.strip() not in str(err.value)
+    trimmed = tmp_path / "trimmed.key"
+    trimmed.write_text("  token-123\n", encoding="utf-8")
+    assert plan(cfg, "--api-key-file", str(trimmed)).g10_arms
+    with pytest.raises(ValueError, match="CUTEAFD_API_KEY must be non-empty") as err:
+        plan(cfg, env={"CUTEAFD_API_KEY": "secret-value\n"})
+    assert "secret-value" not in str(err.value)
+    with pytest.raises(ValueError, match="CUTEAFD_API_KEY must be non-empty"):
+        plan(cfg, env={"CUTEAFD_API_KEY": ""})
+    assert mod.valid_cli_api_key("abc.DEF-123") and not mod.valid_cli_api_key("a\u00a0b")
     assert plan(tmp_path / "test-bms.config").g10_arms
     # Precomputed artifacts for every arm need no key; one live arm still does.
     assert mod.require_g10_api_key(baseline_format="i8", bms_formats=["i4m:i8"], fidelity_baseline_json="b.json",
@@ -3253,3 +3289,57 @@ def test_g9_host_cache_stats_exemption_applies_only_when_none_are_published():
     published = mod.compute_hostcache_metrics({"host_cache": {"stores_completed": 0}}, zero, stats_exempt=reason)
     assert published["telemetry_exempt"] is None and published["ok"] is False
     assert any(v.startswith("expected nonzero host-tier spill") for v in published["violations"])
+    # A null, empty or non-mapping host_cache is malformed telemetry, never genuine absence.
+    for bad in (None, {}, [], "n/a"):
+        res = mod.compute_hostcache_metrics({}, {**prefix, "host_cache": bad}, post_evict_stats={}, stats_exempt=reason)
+        assert res["telemetry_exempt"] is None and res["ok"] is False, bad
+        assert any(v.startswith("malformed host_cache telemetry in /v1/stats (after") for v in res["violations"]), bad
+
+
+def test_g9_host_not_measured_is_never_a_pass():
+    """Review #1420 I1: a NOT_MEASURED host tier is never a host-cache pass or a full PASS: the
+    format and stage read PASS_HOST_NOT_MEASURED, the run INCOMPLETE (exit 3), with the reason in
+    the report; any failed measured check still fails."""
+    mod = load_module(launch_report=None)
+    ok = dict(within_ok=True, chunk1_ok=True, memory_ok=True, host_checks_ok=True)
+    assert mod.g9_comparison_verdict(**ok, exercised=True) == ("PASS", True, "PASS")
+    assert mod.g9_comparison_verdict(**ok, exercised=None) == ("PASS_HOST_NOT_MEASURED", None, "NOT_MEASURED")
+    assert mod.g9_comparison_verdict(**ok, exercised=False) == ("FAIL", False, "FAIL")
+    for key in ok:
+        verdict, host_ok, _ = mod.g9_comparison_verdict(**{**ok, key: False}, exercised=None)
+        assert verdict == "FAIL", key
+        assert host_ok is (False if key == "host_checks_ok" else None), key
+    assert mod.g9_stage_verdict(["PASS", "PASS_HOST_NOT_MEASURED"], teardown_ok=True) == "PASS_HOST_NOT_MEASURED"
+    assert mod.g9_stage_verdict(["PASS_HOST_NOT_MEASURED", "FAIL"], teardown_ok=True) == "FAIL"
+    assert mod.g9_stage_verdict(["PASS_HOST_NOT_MEASURED"], teardown_ok=False) == "FAIL"
+    assert mod.g9_stage_verdict(["PASS", "PASS"], teardown_ok=True) == "PASS"
+    overall = lambda *v, **kw: mod.overall_verdict_of(list(v), interrupted=kw.get("i", False), teardown_ok=True)
+    assert overall("PASS", "PASS_HOST_NOT_MEASURED", "PASS") == "INCOMPLETE"
+    assert overall("PASS_HOST_NOT_MEASURED", "CONFOUNDED") == "CONFOUNDED"
+    assert overall("PASS_HOST_NOT_MEASURED", "FAIL") == "FAIL"
+    assert overall("PASS_HOST_NOT_MEASURED", i=True) == "FAIL"
+    assert overall("PASS", "PASS") == "PASS"
+
+
+def test_g9_report_shows_host_not_measured_with_its_reason():
+    mod = load_module(launch_report=None)
+    manifest = {
+        "topology": {"model_id": "org/GLMF", "model_revision": "r"},
+        "family_spec": {"canonical_family": "glm5_flash", "kv_key": "MLA_KV_CACHE", "reuse_rule": "exact"},
+        "host_role_provenance": {"host_role": "formal-sm120", "formal_perf_eligible": True, "indicative_only": False,
+                                 "exclusive_attested": False, "claim_policy": "x"},
+        "session_id": "s", "git_sha": "g", "git_dirty": False, "family": "glm5_flash", "baseline_format": "fp8",
+        "bms_formats": ["i4m"], "wip_slot": "w", "stages": ["g9-prefix-host"], "nonce_seed": "n",
+    }
+    reason = "host tier not measured: GLM Flash publishes no host_cache stats yet: item #494 (fillers sent 9 prompt tokens)"
+    results = {
+        "overall_verdict": "INCOMPLETE", "teardown_ok": True, "completed_utc": "t",
+        "stages": {"g9-prefix-host": {"verdict": "PASS_HOST_NOT_MEASURED", "comparisons": [{
+            "bms_format": "i4m", "within_arm_exact_ok": True, "chunk1_ref_ok": True, "host_cache_ok": None,
+            "memory_ok": True, "verdict": "PASS_HOST_NOT_MEASURED", "host_tier_status": "NOT_MEASURED",
+            "host_tier_reason": reason}]}},
+    }
+    md = mod.render_report_md(manifest, results)
+    assert "- **Overall Verdict:** `INCOMPLETE`" in md
+    assert "| `i4m` | PASS | PASS | NOT_MEASURED | PASS | `PASS_HOST_NOT_MEASURED` |" in md
+    assert f"- `i4m` host tier NOT_MEASURED: {reason}" in md
