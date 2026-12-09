@@ -3330,6 +3330,8 @@ def summarize_job(job, exit_code):
                 hashes = []
                 fail(row, f'matched timed prompt attestation: {error}', 'measurement')
         row['all_prompt_token_hashes'] = all_hashes
+        if report and not exit_code and outcome.get('status') == 'done' and not outcome.get('error'):
+            record_quick_quality_prompt_evidence(row, job, report, text)
         # Concurrent admission reorders requests, so pairs match on the whole
         # set of shared input-determined prompts; follow-up and arm-local
         # diagnostic prompts are reported but not compared.
@@ -3382,6 +3384,126 @@ ARM_LOCAL_PROMPT = re.compile(r'benchmark arm-local prompt')
 def prompt_token_hashes(text):
     """The input-determined prompt hashes of a coordinator log, in log order."""
     return MATCHED_PROMPT.findall(text)
+
+
+# The bench-v1 baseline attempts these eight windows sequentially. The
+# coordinator logs each admission, then the scorer prints its named progress
+# line. Only that completed sequence can attest which hashes were fidelity
+# probes (not timed admissions). Do not infer them from a set difference.
+QUICK_WINDOWS = ('legacy', 'a00', 'a04', 'a08', 'a20', 'c00', 'd00', 'e00')
+QUICK_PROGRESS = re.compile(r'^(' + '|'.join(QUICK_WINDOWS) + r'): (?:gen|ctx) [0-9]+ rows(?:,| \()')
+MINIMAX_BMS_SCORING_REFUSAL = 'stream error: {"message":"scoring: MiniMax BMS diagnostic scoring runs without a drafter","type":"native_v41_error"}'
+
+
+def record_quick_quality_prompt_evidence(row, job, report, text):
+    """Record only a complete scored panel or the specific unsupported MiniMax
+    BMS+drafter diagnostic. A refusal is still a quality failure, not a score."""
+    if report.get('status') != 'done' or report.get('error'):
+        return
+    quality = (report.get('baseline') or {}).get('quality') or {}
+    checks = quality.get('checks') or []
+    fidelities = [c for c in checks if c.get('id') == 'fidelity']
+    if len(fidelities) != 1:
+        return
+    fidelity = fidelities[0]
+    server = report.get('server') or {}
+    identity = {k: server.get(k) for k in ('family', 'model', 'revision')}
+    if identity['family'] != 'minimax_m3' or not all(identity.values()):
+        return
+    progress, admissions = [], []
+    for line in text.splitlines():
+        if match := MATCHED_PROMPT.search(line):
+            admissions.append(match[1])
+        if match := QUICK_PROGRESS.match(line):
+            progress.append((match[1], len(admissions) - 1))
+
+    opt_in = job.get('opt_in_kv_quality') or {}
+    formats = opt_in.get('formats') or {}
+    if (fidelity.get('status') == 'fail' and quality.get('status') == 'fail'
+            and fidelity.get('summary') == MINIMAX_BMS_SCORING_REFUSAL
+            and fidelity.get('metrics') == {}
+            and opt_in.get('control') and len(formats) == 1
+            and formats.get('GQA_KV_CACHE') in ('i4m', 'i8:i4m')
+            and row.get('served_speculator') == job.get('planned_speculator') == 'dspark'
+            and not progress
+            and all(c.get('status') not in ('fail', 'failed') for c in checks if c is not fidelity)):
+        row['quick_quality_refusal'] = {**opt_in, 'server': identity, 'reason': fidelity['summary']}
+        return
+    if fidelity.get('status') != 'pass' or quality.get('status') != 'pass':
+        return
+    metrics = fidelity.get('metrics') or {}
+    subset = (metrics.get('dataset') or {}).get('quick_subset')
+    score = (metrics.get('run') or {}).get('score') or {}
+    generated = (metrics.get('verdict') or {}).get('generated') or {}
+    windows = metrics.get('per_window') or {}
+    if (subset != {'version': 'bench-v1', 'windows': list(QUICK_WINDOWS)}
+            or metrics.get('quick_subset') != 'bench-v1:' + ','.join(QUICK_WINDOWS)
+            or (metrics.get('verdict') or {}).get('pass') is not True
+            or not isinstance(windows, dict) or set(windows) != set(QUICK_WINDOWS)
+            or not isinstance(score, dict) or score.get('positions') != 4096
+            or not isinstance(generated, dict)
+            or not all(isinstance(w, dict) and w.get('positions') == 512 for w in windows.values())
+            or not all(w.get('missing') == w.get('non_finite') == 0
+                       and type(w.get('kl')) in (int, float) and math.isfinite(w['kl'])
+                       and type(w.get('top1')) in (int, float) and 0 <= w['top1'] <= 1
+                       for w in (score, generated, *windows.values()))
+            or type(generated.get('positions')) is not int or generated['positions'] <= 0
+            or tuple(name for name, _ in progress) != QUICK_WINDOWS):
+        return
+    indices = [i for _, i in progress]
+    start, end = indices[0], indices[-1] + 1
+    if start <= 0 or end >= len(admissions) or indices != list(range(start, end)):
+        return
+    hashes = admissions[start:end]
+    if len(set(hashes)) != len(hashes) or any(admissions.count(h) != 1 for h in hashes):
+        return
+    row['quick_quality_trace'] = {'server': identity, 'windows': dict(zip(QUICK_WINDOWS, hashes)),
+                                  'before': admissions[start - 1], 'after': admissions[end]}
+
+
+def matched_quick_quality_skip(control, candidate):
+    """Known refusal skips only the unattempted suffix of the scorer's exact
+    named window sequence. Compare the entire remaining admission multiset.
+    Legacy is the failed attempt logged in both arms, not a scored candidate."""
+    trace, refusal = control.get('quick_quality_trace'), candidate.get('quick_quality_refusal')
+    if (not isinstance(trace, dict) or not isinstance(refusal, dict)
+            or refusal.get('control') != control['arm']
+            or refusal.get('reason') != MINIMAX_BMS_SCORING_REFUSAL
+            or refusal.get('formats') not in ({'GQA_KV_CACHE': 'i4m'}, {'GQA_KV_CACHE': 'i8:i4m'})
+            or control['status'] != 'pass' or candidate.get('failure_kind') != 'quality'
+            or candidate.get('error') != 'quality: fidelity: ' + MINIMAX_BMS_SCORING_REFUSAL
+            or not trace.get('server') or refusal.get('server') != trace.get('server')
+            or any(not control.get(k) or control[k] != candidate.get(k)
+                   for k in ('artifacts', 'launcher', 'nonce_seed', 'prompt_identity'))
+            or control.get('served_speculator') != 'dspark' or candidate.get('served_speculator') != 'dspark'
+            or any(r.get('retry_prompt_admissions') or 'measured_prompt_waves' in r for r in (control, candidate))):
+        return None
+    windows = trace.get('windows')
+    if not isinstance(windows, dict) or set(windows) != set(QUICK_WINDOWS):
+        return None
+    hashes = [windows[window] for window in QUICK_WINDOWS]
+    a, b = (r.get('all_prompt_token_hashes') or [] for r in (control, candidate))
+    if (any(not isinstance(h, str) or not re.fullmatch(r'[0-9a-f]{16}', h) for h in hashes)
+            or len(set(hashes)) != len(hashes)
+            or any(not isinstance(h, list) or not all(isinstance(x, str) for x in h)
+                   or sorted(h) != r.get('prompt_token_hashes') for h, r in ((a, control), (b, candidate)))):
+        return None
+    first = hashes[0]
+    if a.count(first) != 1 or b.count(first) != 1:
+        return None
+    i, j = a.index(first), b.index(first)
+    before, after = trace.get('before'), trace.get('after')
+    if (i == 0 or j == 0 or a[i - 1:i + len(hashes) + 1] != [before, *hashes, after]
+            or b[j - 1:j + 2] != [before, first, after]):
+        return None
+    common = sorted(a[:i + 1] + a[i + len(hashes):])
+    if not common or common != sorted(b):
+        return None
+    return {'control': control['arm'], 'reason': refusal['reason'], 'formats': refusal['formats'],
+            'attempted_unscored': {'window': QUICK_WINDOWS[0], 'prompt_token_hash': first},
+            'skipped': [{'window': window, 'prompt_token_hash': h}
+                        for window, h in zip(QUICK_WINDOWS[1:], hashes[1:])],
+            'common_prompt_token_hashes': common}
 
 
 def measured_prompt_hashes(text, window, report):
@@ -3498,11 +3620,15 @@ def validate_matched_pairs(rows, arm_names):
         present = [(row, h) for row, h in zip(pair, hashes) if h]
         use_waves = any('measured_prompt_waves' in row for row, _h in present)
         mismatch = False
+        skipped_quality = {}
         if present:
-            row0, h0 = present[0]
+            # The opt-in marker binds the original control, independent of completion order.
+            row0, h0 = next(((r, h) for r, h in present if r['arm'] == arm_names[0]), present[0])
             extra0 = 0 if use_waves else int(row0.get('retry_prompt_admissions') or 0)
             id0 = row0.get('prompt_identity') or {}
-            for row, h in present[1:]:
+            for row, h in present:
+                if row is row0:
+                    continue
                 if use_waves:
                     if h != h0:
                         mismatch = True
@@ -3510,6 +3636,9 @@ def validate_matched_pairs(rows, arm_names):
                     continue
                 extra = int(row.get('retry_prompt_admissions') or 0)
                 if not _matched_hashes_equal(h0, extra0, h, extra):
+                    if receipt := matched_quick_quality_skip(row0, row):
+                        skipped_quality[row['arm']] = receipt
+                        continue
                     mismatch = True
                     break
                 if extra0 or extra:
@@ -3520,6 +3649,7 @@ def validate_matched_pairs(rows, arm_names):
                         break
         if mismatch:
             for row, _h in present:
+                row.pop('quick_quality_pairing', None)
                 fail(row, 'matched pair mismatched prompt token hashes', 'measurement')
                 row['exit_code'] = row.get('exit_code') or 81
                 (Path(row['state']) / 'exit').write_text('81\n')
@@ -3528,7 +3658,11 @@ def validate_matched_pairs(rows, arm_names):
             for row, _h in present:
                 # A resumed arm that now has hashes clears the mark.
                 marked = dict(status='unverifiable', reason=f"{', '.join(missing)} produced no prompt token hashes") if missing else None
-                if row.get('matched_pair') != marked:
+                receipt = skipped_quality.get(row['arm'])
+                if row.get('matched_pair') != marked or row.get('quick_quality_pairing') != receipt:
+                    row.pop('quick_quality_pairing', None)
+                    if receipt:
+                        row['quick_quality_pairing'] = receipt
                     row.pop('matched_pair', None)
                     if marked:
                         row['matched_pair'] = marked
@@ -4047,6 +4181,16 @@ def write_summary(state, rows, arms):
             if (measurement := r.get('opt_in_kv_quality')):
                 text += '| ' + ' | '.join(map(cell, [r['card'], r['arm'], r['repeat'],
                     measurement['control'], measurement['formats'], measurement['summary']])) + ' |\n'
+        text += '\n'
+    if any(r.get('quick_quality_pairing') for r in rows):
+        text += '## Matched prompt coverage (quick fidelity refused, not measured)\n\n'
+        text += 'Quality failures remain; only common admission hashes were paired. Full hashes are in result.json.\n\n'
+        text += '| Card | Arm | Repeat | Control | Common admissions | Unscored attempt | Skipped windows | Reason |\n| --- | --- | ---: | --- | ---: | --- | --- | --- |\n'
+        for r in rows:
+            if (receipt := r.get('quick_quality_pairing')):
+                text += '| ' + ' | '.join(map(cell, [r['card'], r['arm'], r['repeat'], receipt['control'],
+                    len(receipt['common_prompt_token_hashes']), receipt['attempted_unscored']['window'],
+                    ', '.join(w['window'] for w in receipt['skipped']), receipt['reason']])) + ' |\n'
         text += '\n'
     text += '## Jobs\n\n| Card | Arm | Repeat | Status | Failure | Spec | Cache | Trace | Per-layer timing | Profile | Error |\n| --- | --- | ---: | --- | --- | --- | --- | --- | --- | --- | --- |\n'
     for r in rows:

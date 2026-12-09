@@ -492,3 +492,167 @@ def test_opt_in_kv_multi_plane_and_draft_defaults(tmp_path):
     assert cards.opt_in_kv_format('kimi_k3', 'DRAFT_KV_CACHE', 'i8', 'dflash2')
     assert not cards.opt_in_kv_format('qwen3_5', 'DRAFT_KV_CACHE', 'bf16', 'mtp')
     assert cards.opt_in_kv_format('qwen3_5', 'DRAFT_KV_CACHE', 'fp8', 'mtp')
+
+
+def _quick_skip_protocol(tmp_path):
+    # Reduced report/log protocol from job #8575. Only measured counts,
+    # hashes and progress records are retained; no model/reference fixture.
+    jobs, variants = _kv_quality_pair(tmp_path, control_kv='fp8', family='minimax_m3')
+    for job in jobs:
+        job['planned_speculator'] = 'dspark'
+    cards.mark_opt_in_kv_arms(jobs, variants, ['ctl', 'kv'])
+    trace = [
+        ('legacy', '2bf27f937b47bd3c', 2.5965710491311493, .357421875, 'ctx 512 rows'),
+        ('a00', 'd9c10969a7db764c', 2.1587362103209915, .638671875, 'gen 68 rows'),
+        ('a04', 'db33364d59e495c4', 1.8236428025918354, .671875, 'gen 71 rows'),
+        ('a08', '62f013ff562e59a4', .0030022460385192855, .9921875, 'gen 512 rows'),
+        ('a20', '8a2c19dca9796ca2', .015051818632359359, .958984375, 'gen 512 rows'),
+        ('c00', 'a00eaa0238d78e0a', 1.0146421576905784, .75390625, 'ctx 512 rows'),
+        ('d00', '669b734bd15a3e0d', .2992209982056226, .859375, 'gen 401 rows'),
+        ('e00', 'd0a01e3af485aa70', .023104880963291545, .95703125, 'gen 512 rows'),
+    ]
+    def admission(h):
+        return f'matched benchmark prompt engine="minimax_m3" prompt_token_hash={h}\n'
+    prefix = admission('ed5c81c3cd6bb087') + admission('35bcc7673e02d48d') * 2
+    suffix = admission('548bf9a3316e7fce') * 2 + admission('4b8884382f67c2be')
+    logs = [
+        prefix + ''.join(admission(h) + f'{window}: {progress}, top1 {top1*100:.2f}%, KL {kl:.6f}\n'
+                         for window, h, kl, top1, progress in trace) + suffix,
+        prefix + admission(trace[0][1]) + suffix,
+    ]
+    def score(positions, kl, top1):
+        return dict(positions=positions, kl=kl, top1=top1, missing=0, non_finite=0)
+    metrics = dict(
+        dataset={'quick_subset': {'version': 'bench-v1', 'windows': list(cards.QUICK_WINDOWS)}},
+        quick_subset='bench-v1:' + ','.join(cards.QUICK_WINDOWS),
+        run={'score': score(4096, .9917465204467916, .773681640625)},
+        verdict={'pass': True, 'generated': score(2076, .023709178914683937, .9571290944122867)},
+        per_window={window: score(512, kl, top1) for window, _, kl, top1, _ in trace},
+    )
+    identity = dict(family='minimax_m3', model='MiniMaxAI/MiniMax-M3.1-Flash',
+                    revision='54e4e69dfc452b1e94a426c24a4fdeeaa8e3ad5e')
+    fidelities = [
+        dict(id='fidelity', status='pass', metrics=metrics),
+        dict(id='fidelity', status='fail', summary=cards.MINIMAX_BMS_SCORING_REFUSAL, metrics={}),
+    ]
+    reports = [dict(server=dict(identity), status='done', baseline={'quality': {
+        'status': f['status'], 'checks': [f, {'id': 'spec_lossless', 'status': 'pass'}]}})
+        for f in fidelities]
+    return jobs, logs, reports
+
+
+def _quick_skip_rows(jobs, logs, reports):
+    rows = []
+    for job, log, report in zip(jobs, logs, reports):
+        Path(job['state']).mkdir(parents=True)
+        hashes = cards.prompt_token_hashes(log)
+        row = {k: job[k] for k in ('card', 'arm', 'repeat', 'state', 'artifacts', 'launcher')}
+        row.update(status='pass', exit_code=0, nonce_seed='927474aea3ebc93c', served_speculator='dspark',
+                   prompt_identity={'C1': 'b66cf4c225f25ed4d1e9f0a0078f72346a450d7e43038e8233a3adc8887eb0d0'},
+                   all_prompt_token_hashes=hashes, prompt_token_hashes=sorted(hashes))
+        if job['arm'] == 'kv':
+            row.update(status='failed', exit_code=81, failure_kind='quality',
+                       error='quality: fidelity: ' + cards.MINIMAX_BMS_SCORING_REFUSAL)
+        cards.record_quick_quality_prompt_evidence(row, job, report, log)
+        rows.append(row)
+    return rows
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+def test_matched_quality_refusal_keeps_control_and_records_only_proved_skips(tmp_path, reverse):
+    rows = _quick_skip_rows(*_quick_skip_protocol(tmp_path))
+    ctl, candidate = rows
+    before = ctl['prompt_token_hashes'][:]
+    cards.validate_matched_pairs(rows[::-1] if reverse else rows, ['ctl', 'kv'])
+    assert ctl['status'] == 'pass' and ctl['exit_code'] == 0
+    assert ctl['prompt_token_hashes'] == before  # never drop raw evidence
+    assert candidate['status'] == 'failed' and candidate['exit_code'] == 81
+    assert candidate['failure_kind'] == 'quality'
+    receipt = candidate['quick_quality_pairing']
+    assert [s['window'] for s in receipt['skipped']] == list(cards.QUICK_WINDOWS[1:])
+    assert receipt['attempted_unscored']['window'] == 'legacy'
+    assert receipt['common_prompt_token_hashes'] == candidate['prompt_token_hashes']
+    assert receipt['reason'] == cards.MINIMAX_BMS_SCORING_REFUSAL
+    assert json.loads((Path(candidate['state']) / 'result.json').read_text())['quick_quality_pairing'] == receipt
+
+
+@pytest.mark.parametrize('case', [
+    'no-opt-in', 'other-format', 'wrong-refusal', 'partial-score', 'candidate-progress',
+    'other-quality-failure', 'incomplete-report', 'wrong-server', 'wrong-revision',
+    'no-generated', 'nonfinite-score', 'incomplete-window', 'missing-window-progress',
+    'reordered-windows', 'duplicate-fidelity-hash', 'missing-measured', 'extra-measured',
+    'changed-measured', 'missing-attempt', 'wrong-attempt-boundary', 'wrong-prompt-identity',
+    'wrong-artifacts', 'wrong-launcher', 'wrong-nonce', 'no-prompt-provenance',
+    'malformed-trace', 'malformed-refusal', 'retry', 'waves',
+])
+def test_quick_quality_refusal_does_not_mask_other_pair_mismatches(tmp_path, case):
+    jobs, logs, reports = _quick_skip_protocol(tmp_path)
+    f0, f1 = (r['baseline']['quality']['checks'][0] for r in reports)
+    if case == 'no-opt-in':
+        jobs[1].pop('opt_in_kv_quality')
+    elif case == 'other-format':
+        jobs[1]['opt_in_kv_quality']['formats']['GQA_KV_CACHE'] = 'i4'
+    elif case == 'wrong-refusal':
+        f1['summary'] += ' unexpected failure'
+    elif case == 'partial-score':
+        f1['metrics']['positions'] = 512
+    elif case == 'candidate-progress':
+        logs[1] += 'legacy: ctx 512 rows, top1 35.74%, KL 2.596571\n'
+    elif case == 'other-quality-failure':
+        reports[1]['baseline']['quality']['checks'][1]['status'] = 'fail'
+    elif case == 'incomplete-report':
+        reports[1]['status'] = 'failed'
+    elif case == 'wrong-server':
+        reports[1]['server']['family'] = 'mimo_v2'
+    elif case == 'wrong-revision':
+        reports[1]['server']['revision'] = 'different'
+    elif case == 'no-generated':
+        f0['metrics']['verdict']['generated']['positions'] = 0
+    elif case == 'nonfinite-score':
+        f0['metrics']['run']['score']['kl'] = float('nan')
+    elif case == 'incomplete-window':
+        f0['metrics']['per_window']['a00']['missing'] = 1
+    elif case == 'missing-window-progress':
+        logs[0] = logs[0].replace('a00: gen', 'not-a-window: gen')
+    elif case == 'reordered-windows':
+        logs[0] = logs[0].replace('a00: gen', 'a08: gen', 1)
+    elif case == 'duplicate-fidelity-hash':
+        logs[0] += 'matched benchmark prompt prompt_token_hash=62f013ff562e59a4\n'
+    elif case == 'missing-measured':
+        logs[1] = logs[1].replace('matched benchmark prompt engine="minimax_m3" prompt_token_hash=ed5c81c3cd6bb087\n', '')
+    elif case == 'extra-measured':
+        logs[1] += 'matched benchmark prompt prompt_token_hash=ed5c81c3cd6bb087\n'
+    elif case == 'changed-measured':
+        logs[1] = logs[1].replace('ed5c81c3cd6bb087', 'c732bdea72a40e8c')
+    elif case == 'missing-attempt':
+        logs[1] = logs[1].replace('matched benchmark prompt engine="minimax_m3" prompt_token_hash=2bf27f937b47bd3c\n', '')
+    elif case == 'wrong-attempt-boundary':
+        # Same multiset, but the attempted quality admission is not at the
+        # sequential panel boundary. Do not infer coverage from counts alone.
+        logs[1] = logs[1].replace('35bcc7673e02d48d\nmatched benchmark prompt engine="minimax_m3" prompt_token_hash=2bf27f937b47bd3c',
+                                  '2bf27f937b47bd3c\nmatched benchmark prompt engine="minimax_m3" prompt_token_hash=35bcc7673e02d48d')
+    rows = _quick_skip_rows(jobs, logs, reports)
+    ctl, candidate = rows
+    if case == 'wrong-prompt-identity':
+        candidate['prompt_identity'] = {'C1': 'different'}
+    elif case == 'wrong-artifacts':
+        candidate['artifacts'] = {'bad': 'seal'}
+    elif case == 'wrong-launcher':
+        candidate['launcher'] = {'repo': '/other'}
+    elif case == 'wrong-nonce':
+        candidate['nonce_seed'] = 'different'
+    elif case == 'no-prompt-provenance':
+        ctl.pop('prompt_identity')
+        candidate.pop('prompt_identity')
+    elif case == 'malformed-trace':
+        ctl['quick_quality_trace'].pop('windows')
+    elif case == 'malformed-refusal':
+        candidate['quick_quality_refusal'].pop('reason')
+    elif case == 'retry':
+        candidate['retry_prompt_admissions'] = 1
+    elif case == 'waves':
+        candidate['measured_prompt_waves'] = [candidate['prompt_token_hashes']]
+    cards.validate_matched_pairs(rows, ['ctl', 'kv'])
+    assert ctl['status'] == 'failed' and ctl['exit_code'] == 81
+    assert ctl['error'] == 'matched pair mismatched prompt token hashes'
+    assert 'quick_quality_pairing' not in candidate
