@@ -135,7 +135,8 @@ def teacher(c, w, layer, hidden, residual, positions, n: sources.Numerics, fp8: 
 
     def swiglu_mlp(prefix, tap, limit):
         gate_up = bf(torch.cat((lin(mlp_x, prefix + "gate_proj.weight"), lin(mlp_x, prefix + "up_proj.weight")), -1))
-        act = model.swiglu(*gate_up.chunk(2, -1), limit)                    # BF16 arithmetic
+        act = uc.Runner.upstream_swiglu(*gate_up.chunk(2, -1), limit, c.swiglu_limits(layer, "vllm")[1] is not None
+                                        and tap.endswith("shared_experts"))
         down = bf(lin(act, prefix + "down_proj.weight"))
         t[tap + ".act_fn:in.0"], t[tap + ".act_fn:out"], t[tap + ".down_proj:out.0"] = gate_up, act, down
         return down
@@ -241,6 +242,8 @@ def test_upstream_fp8_arm_explains_the_block_difference():
     for tap, variant in (("attn", "default"), ("mlp", "swiglu_limit=vllm"), ("layer", "default")):
         assert report.worst(f"emulated.{tap}", variant) < report.worst(f"block.{tap}", variant)
     assert report.worst("block.layer", "default") > 2 * report.worst("emulated.layer", "default")
+    # with every rounding point reproduced, the shared expert is bit-identical: what remains above is rounding
+    assert report.worst("emulated.shared_exact", "default", "exact") == 1.0 > report.worst("emulated.shared", "default", "exact")
     assert report.worst("norm.attn_x", "bf16_residual", "exact") == 1.0 > report.worst("norm.attn_x", "default", "exact")
 
 

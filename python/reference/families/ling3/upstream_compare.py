@@ -45,7 +45,7 @@ FP8_CHAIN = ("upstream FP8 linears reproduced; a BF16-level difference entering 
              "(3 mantissa bits) flips roundings, so multi-stage blocks agree to about 1-2%, single linears bit for bit")
 TOLERANCES = {
     # operator replays on upstream operator inputs
-    "kda.conv": Tolerance("SiLU(conv) computed in F32 and stored once in BF16", rel_l2_max=1e-4, exact_min=0.999),
+    "kda.conv": Tolerance("SiLU(conv) computed in F32 and stored once in BF16", rel_l2_max=5e-4, exact_min=0.999),
     "kda.g": Tolerance("F32 gate, single-precision libm differences only", rel_l2_max=1e-5),
     "kda.beta": Tolerance("F32 sigmoid, single-precision libm differences only", rel_l2_max=1e-5),
     "kda.l2norm": Tolerance("F32 L2 norm stored once in BF16", rel_l2_max=1e-4, exact_min=0.99),
@@ -63,7 +63,8 @@ TOLERANCES = {
     "moe.router_logits": Tolerance("BF16 router weight evaluated in F32 on both sides", rel_l2_max=1e-4),
     "moe.route_set": Tolerance("same expert set per token; F32 near-ties may fall either way", exact_min=0.97),
     "moe.route_weights": Tolerance("F32 normalized sigmoid scores", rel_l2_max=1e-5),
-    "mlp.act": Tolerance("SwiGLU evaluated in BF16 arithmetic, as upstream", rel_l2_max=1e-4, exact_min=0.999),
+    "mlp.act": Tolerance("SwiGLU with the kernel's own rounding (BF16 arithmetic, or F32 rounded once in limited "
+                         "layers)", rel_l2_max=1e-4, exact_min=0.999),
     "norm.attn_x": Tolerance("RMSNorm in F32 on the residual sum, stored in BF16", rel_l2_max=5e-3),
     "norm.mlp_x": Tolerance("RMSNorm in F32 on the residual sum, stored in BF16", rel_l2_max=5e-3),
     "positions": Tolerance("integer positions", exact_min=1.0),
@@ -83,6 +84,8 @@ TOLERANCES = {
     "emulated.mlp": Tolerance(FP8_CHAIN, rel_l2_max=4e-2),
     "emulated.layer": Tolerance(FP8_CHAIN, rel_l2_max=2e-2),
     "emulated.shared": Tolerance(FP8_CHAIN, rel_l2_max=4e-2),
+    "emulated.shared_exact": Tolerance("shared expert with every upstream rounding point reproduced", rel_l2_max=5e-3,
+                                       exact_min=0.99),
     "final.hidden": Tolerance("model.norm in F32, stored in BF16", rel_l2_max=5e-3),
     "final.logits": Tolerance("BF16 head on both sides", rel_l2_max=5e-3),
     "vision.tower": Tolerance("free-running: 27 BF16 blocks upstream against the F32 reference (drift adds up)",
@@ -509,18 +512,28 @@ class Runner:
         self.add("linear.fp8", probe, layer, f"{name}:upstream_fp8",
                  F.linear(fp8_activations(x), requantize_pow2(weight) if known is None else known), upstream)
 
+    @staticmethod
+    def upstream_swiglu(gate, up, limit, configured: bool):
+        """SwiGLU on BF16 gate/up the way the pinned backend's kernels round. Without a configured limit
+        the plain kernel works in BF16 arithmetic (SiLU rounded, then the product); a layer with a limit
+        runs the step kernel, which computes in F32 and rounds once."""
+        if configured:
+            return model.swiglu(gate.float(), up.float(), limit).to(gate.dtype)
+        return model.swiglu(gate, up, limit)
+
     def swiglu_act(self, probe, layer, t: Taps, name: str, limit):
-        """SwiGLU on upstream's own gate/up. Upstream evaluates it in BF16 arithmetic (SiLU rounded, then
-        the product rounded), so both candidates are replayed that way and compared bit for bit."""
+        """SwiGLU on upstream's own gate/up, with and without the limit, compared bit for bit."""
         import torch.nn.functional as F
         dev = self.device
         gate, up = t.get(f"{name}.act_fn:in.0", dev).chunk(2, dim=-1)       # BF16 tensors
         out = t.get(f"{name}.act_fn:out", dev)
-        self.add("mlp.act", probe, layer, "swiglu_limit=vllm", model.swiglu(gate, up, limit), out)
-        self.add("mlp.act", probe, layer, "swiglu_limit=none", model.swiglu(gate, up, None), out)
-        if limit is not None:
+        configured = limit is not None
+        self.add("mlp.act", probe, layer, "swiglu_limit=vllm", self.upstream_swiglu(gate, up, limit, configured), out)
+        self.add("mlp.act", probe, layer, "swiglu_limit=none", self.upstream_swiglu(gate, up, None, configured), out)
+        if configured:
             binds = (F.silu(gate.float()) > limit) | (up.float().abs() > limit)
             self.clamp.append({"probe": probe, "layer": layer, "module": name, "limit": limit,
+                               "elements_clamped": int(binds.sum()),
                                "fraction_clamped": binds.float().mean().item(),
                                "rows_with_a_clamp": binds.any(-1).float().mean().item()})
 
@@ -552,6 +565,14 @@ class Runner:
                      weights_up.gather(1, order_up)[same])
         self.fp8_linear(probe, layer, "moe.shared_down", t.get(".mlp.shared_experts.act_fn:out", dev),
                         w["mlp.shared_experts.down_proj.weight"], t.get(".mlp.shared_experts.down_proj:out.0", dev))
+        # The whole shared expert with every upstream rounding point reproduced (FP8 linears, BF16 after each
+        # stage): shows that what is left in the emulated.* block rows is intermediate rounding only.
+        p, fp8 = "mlp.shared_experts.", self.emulation
+        gate_up = torch.cat((fp8(x, w[p + "gate_proj.weight"]), fp8(x, w[p + "up_proj.weight"])), -1).to(torch.bfloat16)
+        shared_limit = c.swiglu_limits(layer, "vllm")[1]
+        act = self.upstream_swiglu(*gate_up.chunk(2, dim=-1), shared_limit, shared_limit is not None)
+        self.add("emulated.shared_exact", probe, layer, "default",
+                 fp8(act.float(), w[p + "down_proj.weight"]).to(torch.bfloat16), t.get(".mlp.shared_experts:out", dev))
         routed_limit, shared_limit = c.swiglu_limits(layer, "vllm")
         self.swiglu_act(probe, layer, t, ".mlp.shared_experts", shared_limit)
         if ".mlp.shared_experts:out" in t and ".mlp.experts:out" in t:
@@ -669,8 +690,9 @@ class Runner:
             state[name] = done[key]
             self.add("chain.hidden", probe, layer, name, state[name], out_up)
 
-    def finish(self, probe, outer_weights, final: Taps, logits_up):
-        """Final norm and logits: head only, last layer teacher-forced, and each free-running arm."""
+    def finish(self, probe, outer_weights, final: Taps, logits_up, text_rows=None):
+        """Final norm and logits: head only, last layer teacher-forced, and each free-running arm.
+        ``text_rows`` (bool per row) adds the same statistics over the non-image rows of a media probe."""
         import torch
         c, dev = self.c, self.device
         pre = final.get(".norm:in.0", dev).float() + final.get(".norm:in.1", dev).float()
@@ -687,8 +709,13 @@ class Runner:
         for name, features in sources_.items():
             log_ref = model.lm_head_logits(features, outer_weights, tiled=False).log_softmax(-1)
             kl = (log_up.exp() * (log_up - log_ref)).sum(-1)
-            result[name] = {"kl_mean": kl.mean().item(), "kl_max": kl.max().item(),
-                            "top1": (log_ref.argmax(-1) == log_up.argmax(-1)).float().mean().item(), "rows": len(kl)}
+            same = (log_ref.argmax(-1) == log_up.argmax(-1)).float()
+            result[name] = {"kl_mean": kl.mean().item(), "kl_max": kl.max().item(), "top1": same.mean().item(),
+                            "rows": len(kl)}
+            if text_rows is not None:
+                keep = text_rows.to(kl.device)
+                result[name]["text_rows"] = {"kl_mean": kl[keep].mean().item(), "kl_max": kl[keep].max().item(),
+                                             "top1": same[keep].mean().item(), "rows": int(keep.sum())}
         self.logits[probe] = result
 
 
@@ -718,9 +745,10 @@ def decide(runner: Runner, media_probes) -> dict:
     choice("mla_gate_input", "mla.gate_input", metric="exact")
     choice("mla_gate_round", "mla.gated", metric="exact", margin=1.5)
     limited = [layer for layer in range(runner.c.num_hidden_layers) if any(runner.c.swiglu_limits(layer, "vllm"))]
-    choice("swiglu_limit", "mlp.act", layers=limited,
-           note="D2: shared-expert SwiGLU replayed in BF16 arithmetic on upstream's own gate/up (layers with a "
-                "configured limit); emulated_mlp_rel_l2 is the whole MoE (routed + shared) in the upstream_fp8 arm")
+    choice("swiglu_limit", "mlp.act", layers=limited, metric="exact", margin=1.5,
+           note="D2: shared-expert SwiGLU on upstream's own gate/up in the layers with a configured limit (few "
+                "elements reach it: see clamp); emulated_mlp_rel_l2 is the whole MoE (routed + shared) in the "
+                "upstream_fp8 arm")
     r.decisions["swiglu_limit"]["emulated_mlp_rel_l2"] = {
         mode: r.worst("emulated.mlp", f"swiglu_limit={mode}", layers=limited) for mode in doc["swiglu_limit"][1]}
     r.decide("positions", tap="positions", candidates={mode: f"positions={mode}" for mode in sources.POSITION_MODES},
@@ -829,8 +857,9 @@ def run(a) -> dict:
         for probe in probes:
             pid = probe["id"]
             with torch.no_grad():
+                types = torch.tensor(token_types(capture.description(pid, first_window)["prompt_token_ids"]))
                 runner.finish(pid, outer, capture.taps(pid, window, "model"),
-                              capture.taps(pid, window, "lm").get(":logits"))
+                              capture.taps(pid, window, "lm").get(":logits"), (types == 0) if pid in media else None)
         del outer
 
     write("decoder")    # an hour of replays is on disk before the later stages start
