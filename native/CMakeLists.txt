@@ -827,6 +827,7 @@ if(CUTEAFD_ENABLE_CUDA)
   set_target_properties(cuteafd_cuda_selftest PROPERTIES CUDA_ARCHITECTURES "${CUTEAFD_CUDA_ARCHITECTURES}")
   target_link_libraries(cuteafd_cuda_selftest PRIVATE cuteafd_native CUDA::cudart CUDA::cublas CUDA::cuda_driver)
   add_test(NAME cuteafd_cuda_selftest COMMAND cuteafd_cuda_selftest)
+  set_tests_properties(cuteafd_cuda_selftest PROPERTIES SKIP_RETURN_CODE 77)
   add_executable(cuteafd_vision_pointwise_selftest tests/vision_pointwise_test.cu)
   set_target_properties(cuteafd_vision_pointwise_selftest PROPERTIES
     CUDA_ARCHITECTURES "${CUTEAFD_CUDA_ARCHITECTURES}")
