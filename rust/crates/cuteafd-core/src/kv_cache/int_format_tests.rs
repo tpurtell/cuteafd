@@ -673,3 +673,46 @@ fn bms_gqa_names_and_channels() {
     assert_eq!(GqaBmsKvLayout::I4m.token_rows(), GqaRowIntKvLayout::I4);
     assert_eq!(GqaBmsKvLayout::I8I4m.token_rows(), GqaRowIntKvLayout::I8I4);
 }
+
+#[test]
+fn bms_unrotated_sealer_base_clears_only_rotation_and_never_aliases_prefix_identity() {
+    use crate::kv_cache::{KvRecords, PrefixIdentity};
+
+    assert_eq!(GqaBmsKvLayout::I4mr.unrotated_sealer_base(), GqaBmsKvLayout::I4m);
+    assert_eq!(GqaBmsKvLayout::I8I4mr.unrotated_sealer_base(), GqaBmsKvLayout::I8I4m);
+    assert_eq!(GqaBmsKvLayout::I4m.unrotated_sealer_base(), GqaBmsKvLayout::I4m);
+    assert_eq!(GqaBmsKvLayout::I8I4m.unrotated_sealer_base(), GqaBmsKvLayout::I8I4m);
+
+    for layout in GqaBmsKvLayout::ALL {
+        let base = layout.unrotated_sealer_base();
+        assert!(!base.rotated());
+        assert_eq!(base.key_means(), layout.key_means());
+        assert_eq!(base.token_rows(), layout.token_rows());
+        assert_eq!(base.token_planes(), layout.token_planes());
+        for (heads, k_dim, v_dim) in [(2, 256, 256), (4, 128, 128), (4, 192, 128)] {
+            assert_eq!(base.channels(heads, k_dim, v_dim), layout.channels(heads, k_dim, v_dim));
+            assert_eq!(base.header(heads, k_dim, v_dim), layout.header(heads, k_dim, v_dim));
+            assert_eq!(
+                BmsPageLayout::gqa_rows(base, heads, k_dim, v_dim, KV_BMS_SEAL_ROWS),
+                BmsPageLayout::gqa_rows(layout, heads, k_dim, v_dim, KV_BMS_SEAL_ROWS)
+            );
+        }
+        for (heads, dim) in [(2, 128), (4, 256)] {
+            assert_eq!(
+                BmsPageLayout::gqa_planes(base, heads, dim, KV_BMS_SEAL_ROWS),
+                BmsPageLayout::gqa_planes(layout, heads, dim, KV_BMS_SEAL_ROWS)
+            );
+        }
+    }
+
+    // PrefixIdentity MUST remain strictly distinct between I4m/I4mr and I8I4m/I8I4mr.
+    for (plain, rotated) in [
+        (GqaRowServingLayout::I4m, GqaRowServingLayout::I4mr),
+        (GqaRowServingLayout::I8I4m, GqaRowServingLayout::I8I4mr),
+    ] {
+        let id_plain = PrefixIdentity::new("qwen4_v1", KvRecords::gqa_serving_rows(plain, 2, 256));
+        let id_rot = PrefixIdentity::new("qwen4_v1", KvRecords::gqa_serving_rows(rotated, 2, 256));
+        assert_ne!(id_plain, id_rot);
+        assert_ne!(id_plain.to_string(), id_rot.to_string());
+    }
+}

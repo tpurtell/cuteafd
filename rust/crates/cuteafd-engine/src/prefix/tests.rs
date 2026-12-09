@@ -1330,6 +1330,24 @@ fn host_snapshot_rejects_a_different_identity_before_copying() {
     let drafted = saved.with_draft(dflash(KvRecords::gqa_planes(Planes::Fp8, 8, 128)));
     let swa = PrefixIdentity::new("fake_v1", KvRecords::mimo(MimoKvLayout::I8, 4, 192, 128))
         .with_swa(KvRecords::mimo(MimoKvLayout::I8, 8, 192, 128));
+    let bms_plain = PrefixIdentity::new(
+        "lfm3_v1",
+        KvRecords::gqa_serving_rows(cuteafd_core::GqaRowServingLayout::I4m, 4, 128),
+    )
+    .with_geometry(&[64, 3, 2048]);
+    let bms_rot_base = PrefixIdentity::new(
+        "lfm3_v1",
+        KvRecords::gqa_serving_rows(cuteafd_core::GqaRowServingLayout::I4mr, 4, 128),
+    )
+    .with_geometry(&[64, 3, 2048]);
+    let bms_rot_a = bms_rot_base.with_rht128_digest(Some([0x11u8; 32]));
+    let bms_rot_b = bms_rot_base.with_rht128_digest(Some([0x22u8; 32]));
+    let bms_rot_other_geom = PrefixIdentity::new(
+        "lfm3_v1",
+        KvRecords::gqa_serving_rows(cuteafd_core::GqaRowServingLayout::I4mr, 4, 128),
+    )
+    .with_geometry(&[64, 4, 2048])
+    .with_rht128_digest(Some([0x11u8; 32]));
     for (a, b) in [
         (saved, PrefixIdentity { kv: KvRecords::gqa_planes(Planes::Bf16, 2, 256), ..saved }),
         (saved, PrefixIdentity { kv: KvRecords::gqa_planes(Planes::Fp8, 4, 256), ..saved }),
@@ -1345,6 +1363,10 @@ fn host_snapshot_rejects_a_different_identity_before_copying() {
         (saved.with_split(KvSplit::Heads { ranks: 2 }), saved.with_split(KvSplit::Layers { ranks: 2 })),
         (saved.with_split(KvSplit::Layers { ranks: 2 }), saved.with_split(KvSplit::Tokens { ranks: 2 })),
         (swa, swa.with_swa(KvRecords::mimo(MimoKvLayout::Fp8, 8, 192, 128))),
+        (bms_plain, bms_rot_a),
+        (bms_rot_base, bms_rot_a),
+        (bms_rot_a, bms_rot_b),
+        (bms_rot_a, bms_rot_other_geom),
     ] {
         assert_ne!(a, b);
         different_record_format_is_cold(a, b);

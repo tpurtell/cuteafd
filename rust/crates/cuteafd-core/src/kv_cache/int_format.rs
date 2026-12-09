@@ -574,6 +574,24 @@ impl GqaBmsKvLayout {
     /// Whether the BMS components are RHT-128 rotated (`i4mr`, `i8:i4mr`).
     pub const fn rotated(self) -> bool { matches!(self, Self::I8I4mr | Self::I4mr) }
 
+    /// Unrotated twin strictly for BMS sealer cubin lookup (`gqa_bms_seal.py` / `SealOwner`):
+    /// `I4mr -> I4m`, `I8I4mr -> I8I4m`, leaving `I4m` and `I8I4m` unchanged.
+    ///
+    /// Sealing operates on already-rotated BF16 staging/launch rows and writes the identical
+    /// physical BMS page layout (`key_means`, `channels`, `token_rows`, `token_planes`, `header`,
+    /// `BmsPageLayout`).
+    ///
+    /// **STRICT ISOLATION BOUNDARY**: Restrict strictly to exact `(geometry + label + suffix)`
+    /// lookup inside the sealer (`SealOwner` / `bms_seal_names`). NEVER use this to erase
+    /// rotation from `PrefixIdentity`, `KvRecords`, `Rht128TablePlan`, `Rht128SignArena`,
+    /// writers (`attn_post`/`qkvg_post`), attention readers, or admission / refusal gates.
+    pub const fn unrotated_sealer_base(self) -> Self {
+        match self {
+            Self::I8I4m | Self::I8I4mr => Self::I8I4m,
+            Self::I4m | Self::I4mr => Self::I4m,
+        }
+    }
+
     /// Whether the keys carry means too (`i4m`, `i4mr`); the values always do.
     pub const fn key_means(self) -> bool { matches!(self, Self::I4m | Self::I4mr) }
 
