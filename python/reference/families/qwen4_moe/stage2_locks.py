@@ -209,7 +209,7 @@ def validate_runtime_provenance(lock):
     wheels = require_canonical_wheel_names(lock.get("wheel_sha256", {}))
     if (not sources.digest_is_sha256(lock.get("wheel_lock_sha256"))
             or not sources.digest_is_sha256(lock.get("vendor_source_manifest_sha256"))
-            or not {"transformers", "tokenizers", "tiktoken", "accelerate"} <= set(wheels)
+            or not {"transformers", "tokenizers", "tiktoken", "accelerate", "xgrammar"} <= set(wheels)
             or not set(wheels) <= set(lock.get("packages", {}))
             or not all(sources.digest_is_sha256(v) for v in wheels.values())):
         raise ValueError("missing sealed overlay wheel provenance")
@@ -250,7 +250,7 @@ def runtime_lock_from_installed(vendor_manifest, *, manifest_sha, image, image_s
         raise ValueError("reviewed immutable runtime image required")
     try:
         packages = {name:distribution(name) for name in
-                    ("torch","transformers","tokenizers","safetensors","tiktoken","accelerate")}
+                    ("torch","transformers","tokenizers","safetensors","tiktoken","accelerate","xgrammar")}
     except PackageNotFoundError as e:
         raise ValueError(f"runtime provisioning missing {e.name}; no installation attempted") from None
     if packages["transformers"].version != sources.TRANSFORMERS_VERSION:

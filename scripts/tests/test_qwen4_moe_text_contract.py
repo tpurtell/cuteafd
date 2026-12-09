@@ -142,7 +142,23 @@ class NativeProtocol(unittest.TestCase):
         body={"messages":[{"role":"user","content":"literal <think>"}],"reasoning_effort":"high"}
         self.assertEqual(renderer.prompt(body)[-1],text.THINK_OPEN)
         self.assertNotIn(text.THINK_OPEN,token_ids(tok,"literal <think>"))
-        self.assertTrue(callable(text.native_parser(tok)))
+        self.assertEqual(type(tok).__name__,"Qwen4Tokenizer")
+        parse=text.native_parser(tok)
+        literal="literal <think> and <|im_end|> and <tool_call>"
+        ordinary=tok.encode(literal,allow_special_tokens=False)
+        self.assertEqual(ordinary,token_ids(tok,literal))
+        self.assertEqual(tok.decode(ordinary),literal)
+        self.assertNotIn(text.IM_END,ordinary)
+        self.assertEqual(renderer.prompt({**body,"reasoning_effort":"off"})[-2:],[248068,248069])
+        # Protocol component only: build real BPE IDs for a known response,
+        # not model-generated output, not a scored reference.
+        generated=[*token_ids(tok,"reason"),248069,*token_ids(tok,"literal <tool_call>"),248046]
+        msg,proof=text.assistant_ids(tok,renderer.prompt(body),generated,parse,turn=1)
+        self.assertEqual(msg["reasoning_content"],"reason")
+        self.assertEqual(msg["content"],"literal <tool_call>")
+        self.assertEqual(msg["tool_calls"],[])
+        self.assertEqual(proof["parse_outcome"],"parsed")
+        self.assertEqual(proof["stop"],"im_end")
 
 
 if __name__ == "__main__":
