@@ -4258,7 +4258,10 @@ mod tests {
     fn blocking_control_socket_classifies_timeout_without_retrying_io() {
         use std::io::Error;
         for source in [
-            Error::from_raw_os_error(libc::EAGAIN),
+            #[cfg(target_os = "linux")]
+            // Linux EAGAIN is os error 11, as seen in #537. Keep the actual errno.
+            Error::from_raw_os_error(11),
+            Error::from(ErrorKind::WouldBlock),
             Error::from(ErrorKind::TimedOut),
         ] {
             let kind = source.kind();
