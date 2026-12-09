@@ -517,16 +517,21 @@ mod public_bms_tests {
             .join("../cuteafd-loader/tests/fixtures/inkling2_bms_records.json");
         let manifest = manifest.to_str().context("fixture path")?;
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-        for format in ["i4m", "i8:i4m"] {
-            let serve = ServeCli::try_parse_from(["serve", "--snapshot", "/no-mini-checkpoint",
+        for (format, layout) in [("i4m",GqaRowServingLayout::I4m),("i8:i4m",GqaRowServingLayout::I8I4m)] {
+            // The public CLI parser itself remains strict. Exercise the
+            // entry guard as well for a programmatically constructed Args.
+            assert!(crate::families::inkling2::parse_global_kv("inkling2_mini",format).is_err());
+            let mut serve = ServeCli::try_parse_from(["serve", "--snapshot", "/no-mini-checkpoint",
                 "--native-lib", "/no-mini-native", "--manifest", manifest,
-                "--gqa-kv-cache", format, "--decode-rows", "64", "--dspark", "false"])?.args;
+                "--gqa-kv-cache", "i8", "--decode-rows", "64", "--dspark", "false"])?.args;
+            serve.kv_format=layout;
             let error = runtime.block_on(super::super::serve::run(serve)).unwrap_err();
             assert!(error.downcast_ref::<cuteafd_core::BmsEngineNotWired>().is_some(), "{error:#}");
-            let golden = GoldenCli::try_parse_from(["golden", "--snapshot", "/no-mini-checkpoint",
+            let mut golden = GoldenCli::try_parse_from(["golden", "--snapshot", "/no-mini-checkpoint",
                 "--native-lib", "/no-mini-native", "--manifest", manifest,
-                "--gqa-kv-cache", format, "--decode-rows", "64", "--tokens", "/no-tokens",
+                "--gqa-kv-cache", "i8", "--decode-rows", "64", "--tokens", "/no-tokens",
                 "--save-logits", "/no-output", "--dspark", "false"])?.args;
+            golden.kv_format=layout;
             let error = runtime.block_on(super::super::golden::run_golden(golden)).unwrap_err();
             assert!(error.downcast_ref::<cuteafd_core::BmsEngineNotWired>().is_some(), "{error:#}");
         }

@@ -80,8 +80,8 @@ pub(crate) struct GoldenArgs {
 }
 
 pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
-    cuteafd_core::require_p3d_row_serving("inkling2_mini", args.kv_format, Some(args.swa_format))?;
     super::startup::refuse_public_bms(&args.manifest, args.decode_rows as usize, args.kv_format, args.swa_format)?;
+    cuteafd_core::require_p3d_row_serving("inkling2_mini", args.kv_format, Some(args.swa_format))?;
     tokio::task::spawn_blocking(move || run(args)).await?
 }
 
