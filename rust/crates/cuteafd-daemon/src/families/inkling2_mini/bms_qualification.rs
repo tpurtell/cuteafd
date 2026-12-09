@@ -907,3 +907,6 @@ fn byte_comparison_never_substitutes_numerical_equality() -> Result<()> {
 
 #[path = "bms_gate_entry.rs"]
 mod gate_entry;
+
+#[path = "bms_g9_harness.rs"]
+mod g9;
