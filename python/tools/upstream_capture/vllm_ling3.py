@@ -176,11 +176,7 @@ def install(state: State) -> None:
             return loaded
         found = core.hook_modules(self, recorder, outputs=OUTPUTS, inputs=INPUTS, scopes=SCOPES)
         state.hooked.update(found["hooked"])
-        for path, module in self.named_modules():
-            if callable(getattr(module, "select_experts", None)) and core.path_matches(path, (SCOPES[0] + r"\..*",)):
-                core.tap_function(module, "select_experts", recorder,
-                                  argnames=("hidden_states", "router_logits"))
-                state.hooked[path + "/select_experts"] = "function"
+        tap_routers(self, state)
         state.language_model, state.built = self, True
         return loaded
 
@@ -216,9 +212,19 @@ def install(state: State) -> None:
             state.mtp_model = self
             found = core.hook_modules(self, recorder, outputs=OUTPUTS, inputs=INPUTS, scopes=SCOPES, prefix="mtp.")
             state.hooked.update(found["hooked"])
+            tap_routers(self, state, prefix="mtp.")
             return loaded
 
         mtp.BailingMoeV3MTPModel.load_weights = mtp_load_weights
+
+
+def tap_routers(root, state: State, prefix: str = "") -> None:
+    """Record each layer's expert selection (its ``select_experts`` call) inside that layer's scope."""
+    for path, module in root.named_modules():
+        name = prefix + path
+        if callable(getattr(module, "select_experts", None)) and core.path_matches(name, (SCOPES[0] + r"\..*",)):
+            core.tap_function(module, "select_experts", state.recorder, argnames=("hidden_states", "router_logits"))
+            state.hooked[name + "/select_experts"] = "function"
 
 
 class _Root:
@@ -227,7 +233,7 @@ class _Root:
     def __init__(self, module):
         self.module = module
 
-    def named_modules(self):
+    def named_modules(self, remove_duplicate: bool = True):
         return [("", self.module)]
 
 

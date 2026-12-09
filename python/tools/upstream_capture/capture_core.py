@@ -161,15 +161,22 @@ def hook_modules(root, recorder: Recorder, *, outputs, inputs=(), scopes=(), pre
     it actually found and remove the hooks."""
     import torch
     hooked, handles = {}, []
-    for path, module in root.named_modules():
+    # remove_duplicate=False: a module reachable under several paths (vLLM shares one rotary embedding
+    # between all layers that use the same parameters) is hooked once per path and records only under
+    # the path inside the scope that is running, never under every path at once.
+    for path, module in root.named_modules(remove_duplicate=False):
         name = prefix + path
         want_in, want_out, is_scope = (path_matches(name, group) for group in (inputs, outputs, scopes))
         if not (want_in or want_out or is_scope):
             continue
         hooked[name] = type(module).__name__
 
-        def before(module, args, kwargs, *, name=name, want_in=want_in, is_scope=is_scope):
-            if not recorder.armed:
+        def outside(name=name):
+            scope = recorder.scope
+            return bool(scope) and name != scope and not name.startswith(scope + ".")
+
+        def before(module, args, kwargs, *, name=name, want_in=want_in, is_scope=is_scope, outside=outside):
+            if not recorder.armed or outside():
                 return
             if is_scope:
                 recorder.scopes.append(name)
@@ -177,8 +184,8 @@ def hook_modules(root, recorder: Recorder, *, outputs, inputs=(), scopes=(), pre
                 recorder.record(name + ":in", list(args))
                 recorder.record(name + ":in", kwargs)
 
-        def after(module, args, kwargs, output, *, name=name, want_out=want_out, is_scope=is_scope):
-            if not recorder.armed:
+        def after(module, args, kwargs, output, *, name=name, want_out=want_out, is_scope=is_scope, outside=outside):
+            if not recorder.armed or outside():
                 return
             if want_out:
                 recorder.record(name + ":out", output)

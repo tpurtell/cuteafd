@@ -723,6 +723,8 @@ def decide(runner: Runner, media_probes) -> dict:
 def parse_layers(text: str, total: int) -> list[int]:
     if text == "all":
         return list(range(total))
+    if text == "none":
+        return []
     first, _, last = text.partition("-")
     return list(range(int(first), int(last or first) + 1))
 
@@ -762,6 +764,9 @@ def run(a) -> dict:
                 runner.add("positions", probe["id"], None, f"positions={mode}", ours, up)
             elif mode == "vllm":
                 runner.identity("text positions are 0..T-1 on all three axes", probe["id"], None, ours, up)
+
+    def write(stage):
+        return write_results(Path(a.out), runner, media, base, layers, probes, stage)
 
     chain = a.chain and layers and layers[0] == 0
     first_limited = min((i for i in range(config.num_hidden_layers) if any(config.swiglu_limits(i, "vllm"))),
@@ -817,6 +822,8 @@ def run(a) -> dict:
                               capture.taps(pid, window, "lm").get(":logits"))
         del outer
 
+    write("decoder")    # an hour of replays is on disk before the later stages start
+
     drafter = next((w for w in capture.windows if w.get("mtp_layer") is not None and capture.has(w["id"])), None)
     if a.mtp and drafter is not None:
         layer = drafter["mtp_layer"]
@@ -867,23 +874,29 @@ def run(a) -> dict:
                            vision.project(vision_weights, outer.get(".linear_proj:in.0", device).float()),
                            outer.get(".linear_proj:out", device))
 
+    result = write("complete")
+    for switch, decision in sorted(result["decisions"].items()):
+        print(f"{switch}: {decision['verdict']} (decisive={decision['decisive']}) {decision['scores']}", flush=True)
+    return result
+
+
+def write_results(out: Path, runner: Runner, media, base, layers, probes, stage: str) -> dict:
+    """compare.json (every row) and verdicts.json (decisions and summaries) for the stages run so far."""
     decisions = decide(runner, media)
+    dtypes = {name: sorted(values) for name, values in sorted(runner.dtypes.items())}
     extra = {
         "item": 514, "checkpoint": sources.CHECKPOINT, "revision": sources.REVISION, "image": sources.VLLM_IMAGE,
-        "base_numerics": base.as_dict(), "layers": layers, "probes": [probe["id"] for probe in probes],
+        "stage": stage, "base_numerics": base.as_dict(), "layers": layers, "probes": [probe["id"] for probe in probes],
         "identities": runner.identities, "clamp": runner.clamp, "logits": runner.logits, "kl_limits": KL_LIMITS,
-        "route_ties": runner.route_ties,
-        "dtypes": {name: sorted(values) for name, values in sorted(runner.dtypes.items())},
+        "route_ties": runner.route_ties, "dtypes": dtypes,
     }
-    result = runner.report.write(Path(a.out) / "compare.json", extra=extra)
-    (Path(a.out) / "verdicts.json").write_text(json.dumps({
-        "decisions": decisions, "logits": runner.logits, "dtypes": extra["dtypes"], "clamp": runner.clamp,
+    result = runner.report.write(out / "compare.json", extra=extra)
+    (out / "verdicts.json").write_text(json.dumps({
+        "stage": stage, "decisions": decisions, "logits": runner.logits, "dtypes": dtypes, "clamp": runner.clamp,
         "route_ties": runner.route_ties,
         "identities_failed": [row for row in runner.identities if not row["equal"]],
         "identities": len(runner.identities), "summary": result["summary"]}, indent=1, sort_keys=True) + "\n")
-    for switch, decision in sorted(decisions.items()):
-        print(f"{switch}: {decision['verdict']} (decisive={decision['decisive']}) {decision['scores']}", flush=True)
-    return result
+    return {**result, "decisions": decisions}
 
 
 def main(argv=None) -> int:
@@ -894,7 +907,7 @@ def main(argv=None) -> int:
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     parser.add_argument("--gpu-memory-gib", type=float, default=48.0,
                         help="torch refuses GPU allocations beyond this (unified-memory hosts)")
-    parser.add_argument("--layers", default="all", help="'all' or FIRST-LAST")
+    parser.add_argument("--layers", default="all", help="'all', 'none' (MTP and vision only) or FIRST-LAST")
     parser.add_argument("--probes", help="comma-separated probe ids (default all)")
     parser.add_argument("--numerics", action="append", default=[], metavar="KEY=VALUE")
     parser.add_argument("--no-chain", dest="chain", action="store_false", help="skip the free-running chain")

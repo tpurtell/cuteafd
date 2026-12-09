@@ -237,6 +237,28 @@ def test_module_taps_reach_classes_that_bypass_forward_hooks():
 
 
 @container
+def test_a_module_shared_between_layers_records_under_the_running_layer_only():
+    class Layer(torch.nn.Module):
+        def __init__(self, shared):
+            super().__init__()
+            self.rotary = shared
+
+        def forward(self, x):
+            return self.rotary(x)
+
+    root = torch.nn.Module()
+    shared = torch.nn.Identity()
+    root.layers = torch.nn.ModuleList([Layer(shared), Layer(shared)])
+    recorder = core.Recorder()
+    found = core.hook_modules(root, recorder, outputs=(r"layers\.\d+\.rotary",), scopes=(r"layers\.\d+",))
+    assert {"layers.0.rotary", "layers.1.rotary"} <= set(found["hooked"])
+    recorder.arm()
+    root.layers[1](root.layers[0](torch.zeros(2)) + 1)
+    assert sorted(recorder.tensors) == ["layers.0.rotary:out", "layers.1.rotary:out"]
+    assert recorder.tensors["layers.1.rotary:out"].sum() == 2 and recorder.scopes == []
+
+
+@container
 def test_module_hooks_and_function_taps():
     class Layer(torch.nn.Module):
         def __init__(self):
