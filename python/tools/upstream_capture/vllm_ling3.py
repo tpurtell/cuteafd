@@ -95,9 +95,13 @@ class RankView:
 
 
 class State:
-    def __init__(self, window: dict, total_layers: int, recorder: core.Recorder):
+    def __init__(self, window: dict, total_layers: int, recorder: core.Recorder, *, chunked: bool = False,
+                 boundary_only: bool = False):
         self.window, self.total, self.recorder = window, total_layers, recorder
         self.start, self.stop = window["layers"]
+        self.chunked = chunked              # the engine prefills a prompt in several forwards (plan "prefill")
+        self.boundary_only = boundary_only  # record only the window's last layer, the final norm and logits
+        self.offset = 0                     # boundary rows already handed to earlier chunks of this request
         self.built = False          # set once the language model has loaded its weights
         self.carry = None           # {"hidden_states", "residual"} for the armed request
         self.hooked: dict = {}
@@ -123,10 +127,11 @@ def install(state: State) -> None:
     bm.make_layers = sliced_make_layers(state.start, state.stop, state.total, bm.PPMissingLayer)
     real_group = bm.get_pp_group
     bm.get_pp_group = lambda: RankView(real_group(), state)
-    for name in FUNCTION_TAPS:
-        core.tap_function(bm, name, recorder, skip=FUNCTION_SKIP)
-    # chunk_kda normalizes q and k itself; its module global is the function to tap (two calls: q, k)
-    core.tap_function(importlib.import_module(KDA_OPS_MODULE), "l2norm_fwd", recorder, argnames=("x", "eps"))
+    if not state.boundary_only:
+        for name in FUNCTION_TAPS:
+            core.tap_function(bm, name, recorder, skip=FUNCTION_SKIP)
+        # chunk_kda normalizes q and k itself; its module global is the function to tap (two calls: q, k)
+        core.tap_function(importlib.import_module(KDA_OPS_MODULE), "l2norm_fwd", recorder, argnames=("x", "eps"))
 
     inner_forward = bm.BailingMoeV3Model.forward
 
@@ -135,17 +140,25 @@ def install(state: State) -> None:
         if state.injecting:
             tokens = positions.shape[-1]
             weight = self.norm.weight
-            if recorder.armed and recorder.forwards == 0:
-                pair = {key: value.to(device=weight.device) for key, value in state.carry.items()}
-                if any(value.shape[0] != tokens for value in pair.values()):
-                    raise RuntimeError(f"carry rows {[v.shape[0] for v in pair.values()]} != {tokens} request tokens")
+            if recorder.armed and (state.chunked or recorder.forwards == 0):
+                if state.carry is None:
+                    raise RuntimeError(f"window starting at layer {state.start} was armed without the previous "
+                                       "window's boundary pair")
+                # one forward takes the whole pair; a chunked prefill takes the next rows of it each forward
+                rows = [value.shape[0] for value in state.carry.values()]
+                first = state.offset if state.chunked else 0
+                state.offset = first + tokens
+                if any(count < state.offset or (not state.chunked and count != tokens) for count in rows):
+                    raise RuntimeError(f"carry rows {rows} != {tokens} request tokens"
+                                       + (f" at row {first}" if state.chunked else ""))
+                pair = {key: value[first:state.offset].to(device=weight.device) for key, value in state.carry.items()}
             else:   # engine warm-up, or a decode step after the captured prefill: no boundary pair exists
                 pair = {key: torch.zeros((tokens, self.embed_dim), dtype=weight.dtype, device=weight.device)
                         for key in ("hidden_states", "residual")}
             intermediate_tensors = bm.IntermediateTensors(pair)
         if recorder.armed:
             recorder.forwards += 1
-            if recorder.forwards > 1:     # only the prefill forward is captured
+            if recorder.forwards > 1 and not state.chunked:     # only the prefill forward is captured
                 recorder.disarm()
                 state.extra_forwards += 1
             else:
@@ -174,9 +187,12 @@ def install(state: State) -> None:
         loaded = load_weights(self, weights)
         if state.language_model is self:      # the loader may call this more than once
             return loaded
-        found = core.hook_modules(self, recorder, outputs=OUTPUTS, inputs=INPUTS, scopes=SCOPES)
+        if state.boundary_only:
+            found = core.hook_modules(self, recorder, outputs=(rf"model\.layers\.{state.stop - 1}", r"model\.norm"))
+        else:
+            found = core.hook_modules(self, recorder, outputs=OUTPUTS, inputs=INPUTS, scopes=SCOPES)
+            tap_routers(self, state)
         state.hooked.update(found["hooked"])
-        tap_routers(self, state)
         state.language_model, state.built = self, True
         return loaded
 
@@ -187,7 +203,7 @@ def install(state: State) -> None:
 
     def vl_load_weights(self, weights):
         loaded = vl_load(self, weights)
-        if state.vision_hooked:
+        if state.vision_hooked or state.boundary_only:
             return loaded
         state.vision_hooked = True
         for path, module in (("vl.visual", self.visual), ("vl.linear_proj", self.linear_proj)):
@@ -251,7 +267,19 @@ def load_carry(out: Path, probe: str, previous: dict) -> dict:
     from safetensors.torch import load_file
     last = previous["layers"][1] - 1
     tensors = load_file(str(out / "taps" / probe / f"{previous['id']}.safetensors"))
-    return {"hidden_states": tensors[f"model.layers.{last}:out.0"], "residual": tensors[f"model.layers.{last}:out.1"]}
+    return {"hidden_states": core.joined(tensors, f"model.layers.{last}:out.0"),
+            "residual": core.joined(tensors, f"model.layers.{last}:out.1")}
+
+
+def previous_window(plan: dict, window: dict):
+    """The decoder window whose last layer feeds ``window`` (None for a window starting at layer 0)."""
+    start = window["layers"][0]
+    if start == 0:
+        return None
+    previous = next((w for w in plan["windows"] if w["layers"][1] == start and w.get("mtp_layer") is None), None)
+    if previous is None:
+        raise RuntimeError(f"window {window['id']} starts at layer {start}, but no preceding window ends there")
+    return previous
 
 
 def build_prompt(probe: dict, out: Path):
@@ -264,7 +292,8 @@ def build_prompt(probe: dict, out: Path):
         content = []
         for part in message["content"]:
             if part["type"] == "image":
-                content.append({"type": "image_pil", "image_pil": Image.open(out / part["path"]).convert("RGB")})
+                with Image.open(out / part["path"]) as image:      # decoded here; the file is closed at once
+                    content.append({"type": "image_pil", "image_pil": image.convert("RGB")})
             else:
                 content.append({"type": "text", "text": part["text"]})
         messages.append({"role": message["role"], "content": content})
@@ -293,7 +322,10 @@ def run(plan: dict, window: dict, out: Path, work: Path) -> dict:
     snapshot = Path(plan["model"]["dir"])
     derived = core.derive_model_dir(snapshot, work / "model", window_patterns(window))
     recorder = core.Recorder(max_bytes=int(plan.get("max_tap_bytes", 1 << 30)))
-    state = State(window, int(plan["total_layers"]), recorder)
+    if plan.get("prefill", "single") not in ("single", "chunked") or plan.get("taps", "all") not in ("all", "boundary"):
+        raise RuntimeError("plan prefill must be single or chunked, taps all or boundary")
+    state = State(window, int(plan["total_layers"]), recorder, chunked=plan.get("prefill") == "chunked",
+                  boundary_only=plan.get("taps") == "boundary")
     install(state)
 
     from vllm import LLM, SamplingParams
@@ -307,16 +339,14 @@ def run(plan: dict, window: dict, out: Path, work: Path) -> dict:
         raise RuntimeError("the engine did not build the tapped language model in this process")
     sampling = SamplingParams(temperature=0.0, max_tokens=int(window.get("max_tokens", 1)), logprobs=5)
 
-    previous = None
-    if state.start > 0:
-        previous = next(w for w in plan["windows"] if w["layers"][1] == state.start and w.get("mtp_layer") is None)
+    previous = previous_window(plan, window)
     probes = {}
     for probe in plan["probes"]:
         if previous is not None:
             state.carry = load_carry(out, probe["id"], previous)
         kind, request = build_prompt(probe, out)
         recorder.arm()
-        state.capturing, state.extra_forwards = True, 0
+        state.capturing, state.extra_forwards, state.offset = True, 0, 0
         try:
             if kind == "generate":
                 output = llm.generate([request], sampling, use_tqdm=False)[0]
@@ -327,14 +357,17 @@ def run(plan: dict, window: dict, out: Path, work: Path) -> dict:
             recorder.disarm()
             state.capturing = False
         result = describe_output(output)
-        rows = recorder.tensors["model:positions"].shape[-1] if "model:positions" in recorder.tensors else None
+        chunks = [tensor.shape[-1] for name, tensor in recorder.tensors.items()
+                  if name.split("#")[0] == "model:positions"]
+        rows = sum(chunks) if state.chunked else (chunks[0] if chunks else None)
         if recorder.forwards < 1 or rows != len(result["prompt_token_ids"]):
-            raise RuntimeError(f"probe {probe['id']}: {recorder.forwards} forwards, first with {rows} rows for "
-                               f"{len(result['prompt_token_ids'])} prompt tokens (expected one prefill forward)")
+            raise RuntimeError(f"probe {probe['id']}: {recorder.forwards} forwards with {chunks} rows for "
+                               f"{len(result['prompt_token_ids'])} prompt tokens (expected "
+                               + ("the prefill chunks to cover the prompt)" if state.chunked else "one prefill forward)"))
         if state.extra_forwards and window.get("mtp_layer") is None:
             raise RuntimeError(f"probe {probe['id']}: {state.extra_forwards} target forwards after the prefill")
         description = recorder.flush(out / "taps" / probe["id"] / f"{window['id']}.safetensors",
-                                     extra_meta={"probe": probe["id"], "window": window,
+                                     extra_meta={"probe": probe["id"], "window": window, "prefill_rows": chunks,
                                                  "extra_forwards": state.extra_forwards, **result})
         probes[probe["id"]] = {"file": f"taps/{probe['id']}/{window['id']}.safetensors",
                                "sha256": description["sha256"], "tensors": len(description["tensors"]), **result}

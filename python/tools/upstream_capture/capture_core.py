@@ -57,7 +57,9 @@ def derive_model_dir(snapshot, destination, patterns, *, index_name="model.safet
     snapshot, destination = Path(snapshot), Path(destination)
     index = json.loads((snapshot / index_name).read_text())
     shards = select_shards(index["weight_map"], patterns)
-    destination.mkdir(parents=True, exist_ok=False)
+    if destination.exists():     # never mix two windows' links: a reused work directory is an error
+        raise FileExistsError(f"derived model directory {destination} already exists; use a fresh work directory")
+    destination.mkdir(parents=True)
     for entry in sorted(snapshot.iterdir()):
         if entry.name == index_name or (entry.name.endswith(".safetensors") and entry.name not in shards):
             continue
@@ -85,11 +87,14 @@ class Recorder:
         self.forwards = 0
 
     def arm(self) -> None:
-        self.tensors, self.meta, self.skipped, self.forwards = {}, {}, {}, 0
+        # scopes too: a forward that raised inside a layer never ran the hook that pops its scope, and a
+        # stale scope would drop every other layer's taps in the next armed forward (review #1491 I4)
+        self.tensors, self.meta, self.skipped, self.scopes, self.forwards = {}, {}, {}, [], 0
         self.armed = True
 
     def disarm(self) -> None:
         self.armed = False
+        self.scopes = []
 
     @property
     def scope(self) -> str:
@@ -217,6 +222,16 @@ class _ForwardWrap:
 
     def remove(self):
         self.module.__dict__.pop("forward", None)
+
+
+def joined(tensors, name: str):
+    """A tap recorded once per forward, as one tensor over all rows: ``name``, ``name#1``, ... along the
+    row axis (a chunked prefill records one piece per chunk)."""
+    import torch
+    pieces = [tensors[name]]
+    while f"{name}#{len(pieces)}" in tensors:
+        pieces.append(tensors[f"{name}#{len(pieces)}"])
+    return pieces[0] if len(pieces) == 1 else torch.cat(pieces, dim=0)
 
 
 def tap_function(namespace, attribute: str, recorder: Recorder, *, label: str | None = None, argnames=(),

@@ -88,8 +88,12 @@ def load_plan(path: Path) -> dict:
     ids = [window["id"] for window in plan["windows"]]
     if len(set(ids)) != len(ids) or not all(re.fullmatch(r"[a-z0-9-]+", i) for i in ids):
         raise ValueError("window ids must be unique lowercase slugs")
-    if not all(re.fullmatch(r"[a-z0-9-]+", probe["id"]) for probe in plan["probes"]):
-        raise ValueError("probe ids must be lowercase slugs")
+    if not ids or not plan["probes"]:
+        raise ValueError("a plan needs at least one window and one probe")
+    # probe ids name the tap files: a duplicate would overwrite another probe's capture (review #1491 I2)
+    probe_ids = [probe["id"] for probe in plan["probes"]]
+    if len(set(probe_ids)) != len(probe_ids) or not all(re.fullmatch(r"[a-z0-9-]+", i) for i in probe_ids):
+        raise ValueError("probe ids must be unique lowercase slugs")
     return plan
 
 
@@ -112,6 +116,15 @@ def stage(plan_path: Path, plan: dict, out: Path, inputs) -> dict:
         shutil.copyfile(source, out / "input" / name)
         staged[f"input/{name}"] = hashlib.sha256((out / "input" / name).read_bytes()).hexdigest()
     return staged
+
+
+def earlier_invocations(path: Path) -> list:
+    """Earlier launches into the same capture directory (a resumed or repeated capture), oldest first, each
+    with the plan and driver hashes it staged: launch.json is the whole history, not the last call."""
+    if not path.exists():
+        return []
+    previous = json.loads(path.read_text())
+    return previous.pop("earlier", []) + [previous]
 
 
 def image_present(image: str) -> dict:
@@ -158,7 +171,9 @@ def main(argv=None) -> int:
     parser.add_argument("--input", action="append", default=[], metavar="SOURCE:NAME",
                         help="copy a probe input file to <out>/input/NAME (repeatable)")
     parser.add_argument("--gpu", default="nvidia.com/gpu=all", help="CDI device for the container")
-    parser.add_argument("--resume", action="store_true", help="skip windows that already have a manifest")
+    parser.add_argument("--resume", action="store_true",
+                        help="skip windows that already have a manifest (the plan, driver and inputs are staged "
+                             "again; launch.json keeps every invocation with the hashes it staged)")
     parser.add_argument("--print", action="store_true", help="print the docker commands and stop")
     a = parser.parse_args(argv)
 
@@ -169,6 +184,8 @@ def main(argv=None) -> int:
         raise SystemExit(f"unknown windows: {sorted(unknown)}")
     if a.snapshot.resolve().name != plan["model"]["revision"]:
         raise SystemExit(f"snapshot directory is not revision {plan['model']['revision']}")
+    if plan.get("image") and a.image != plan["image"]:      # the plan's pin wins (review #1491 I5)
+        raise SystemExit(f"--image {a.image!r} does not match plan image {plan['image']!r}")
     model_files = snapshot_files(a.snapshot)
     staged = stage(a.plan, plan, a.out, a.input)
     out = a.out.resolve()
@@ -181,7 +198,7 @@ def main(argv=None) -> int:
         return 0
     record = {"schema": "cuteafd.upstream-capture.launch.v1", "host": socket.gethostname(), "uid": os.getuid(),
               "image": image_present(a.image), "staged": staged, "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-              "runs": []}
+              "runs": [], "earlier": earlier_invocations(out / "launch.json")}
     for window in [w["id"] for w in plan["windows"] if w["id"] in chosen]:
         manifest = out / "windows" / f"{window}.json"
         if a.resume and manifest.exists():

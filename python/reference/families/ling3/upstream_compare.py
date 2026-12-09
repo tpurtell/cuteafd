@@ -86,6 +86,13 @@ TOLERANCES = {
     "emulated.shared": Tolerance(FP8_CHAIN, rel_l2_max=4e-2),
     "emulated.shared_exact": Tolerance("shared expert with every upstream rounding point reproduced", rel_l2_max=5e-3,
                                        exact_min=0.99),
+    # control (a): sublayers with the backend's full precision flow on upstream's own sublayer inputs
+    "exact.attn_pre": Tolerance("operands handed to the attention kernel; BF16 storage upstream", rel_l2_max=5e-3),
+    "exact.attn_post": Tolerance("gate, norm and output projection on upstream's kernel output", rel_l2_max=5e-3),
+    "exact.attn": Tolerance("whole attention; upstream's KDA / softmax kernels round inside, ours are F32, and "
+                            "that difference passes one FP8 input quantization", rel_l2_max=2e-2),
+    "exact.mlp": Tolerance("whole MLP; BF16 accumulation of routed experts upstream", rel_l2_max=5e-3),
+    "exact.layer": Tolerance("whole layer; dominated by exact.attn", rel_l2_max=2e-2),
     "final.hidden": Tolerance("model.norm in F32, stored in BF16", rel_l2_max=5e-3),
     "final.logits": Tolerance("BF16 head on both sides", rel_l2_max=5e-3),
     "vision.tower": Tolerance("free-running: 27 BF16 blocks upstream against the F32 reference (drift adds up)",
@@ -194,6 +201,57 @@ class RequantizedExperts:
         return tuple(UpstreamFp8.register(w, already=True) for w in matrices)
 
 
+def upstream_swiglu(gate, up, limit, configured: bool):
+    """SwiGLU on BF16 gate/up the way the pinned backend's kernels round. Without a configured limit the
+    plain kernel works in BF16 arithmetic (SiLU rounded, then the product); a layer with a limit runs the
+    step kernel, which computes in F32 and rounds once."""
+    if configured:
+        return model.swiglu(gate.float(), up.float(), limit).to(gate.dtype)
+    return model.swiglu(gate, up, limit)
+
+
+class UpstreamExact(UpstreamFp8):
+    """``UpstreamFp8`` with the backend's rounding points as well: every linear reads a BF16 tensor and
+    stores a BF16 result, except a matrix marked ``upstream_f32`` (the router, which the backend
+    evaluates and keeps in F32)."""
+
+    def __call__(self, x, weight, bias=None):
+        import torch.nn.functional as F
+        x = model.bf16(x.float())
+        requantized = self.requantized(weight)
+        if requantized is None:
+            out = self.base(x, weight, bias)
+            return out if getattr(weight, "upstream_f32", False) else model.bf16(out)
+        return model.bf16(F.linear(fp8_activations(x), requantized, bias))
+
+
+class exact_arithmetic:
+    """Context: the reference evaluated with the pinned backend's full precision flow, for the control
+    that separates rounding from semantics. FP8 linears as ``UpstreamExact``, SwiGLU and the interleaved
+    rotation with their kernels' rounding. Operators the backend runs in F32 (norms, gates, the KDA and attention kernels' outer
+    arithmetic) stay F32; their BF16 storage is the next linear's input rounding."""
+
+    def __enter__(self):
+        import torch
+        self.previous = model.linear, model.swiglu, model.rotate
+        plain = model.swiglu
+
+        def swiglu(gate, up, limit):
+            model.swiglu = plain          # ``upstream_swiglu`` calls the reference formula itself
+            try:
+                return upstream_swiglu(gate.to(torch.bfloat16), up.to(torch.bfloat16), limit, limit is not None).float()
+            finally:
+                model.swiglu = swiglu
+        model.linear, model.swiglu = UpstreamExact(model.linear), swiglu
+        # the interleaved rotation with upstream's product rounding, stored in BF16
+        model.rotate = lambda x, cos, sin: model.bf16(rotate_bf16_products(x, cos, sin))
+        return self
+
+    def __exit__(self, *exc):
+        model.linear, model.swiglu, model.rotate = self.previous
+        return False
+
+
 class Arm:
     """Context for one replay arm: the layer weights, with ``model.linear`` switched to upstream's FP8
     arithmetic for the ``upstream_fp8`` arm."""
@@ -281,6 +339,14 @@ class Taps:
                 return self.get(name, device)
         raise KeyError(f"capture has none of {[self.prefix + n for n in names]}")
 
+    def joined(self, name, device=None):
+        """A tap recorded once per forward as one tensor over all rows (chunked prefill: name, name#1, ...)."""
+        import torch
+        pieces = [self.get(name, device)]
+        while f"{name}#{len(pieces)}" in self.names:
+            pieces.append(self.get(f"{name}#{len(pieces)}", device))
+        return pieces[0] if len(pieces) == 1 else torch.cat(pieces, dim=0)
+
 
 def probe_images(plan: dict, probe: dict) -> list[str]:
     return [part["path"] for message in probe.get("messages", ()) for part in message["content"] if part["type"] == "image"]
@@ -342,6 +408,8 @@ class Runner:
         for name, (_, dtype) in model.tensor_contract(self.c, layer, include_experts=False).items():
             if dtype == "F8_E4M3":
                 self.emulation.register(w[name.removeprefix(prefix)])
+        if "mlp.gate.weight" in w:
+            w["mlp.gate.weight"].upstream_f32 = True
         self.emulated_weights = dict(w)
         if "experts" in w:
             self.emulated_weights["experts"] = self.emulation.experts(w["experts"])
@@ -512,15 +580,6 @@ class Runner:
         self.add("linear.fp8", probe, layer, f"{name}:upstream_fp8",
                  F.linear(fp8_activations(x), requantize_pow2(weight) if known is None else known), upstream)
 
-    @staticmethod
-    def upstream_swiglu(gate, up, limit, configured: bool):
-        """SwiGLU on BF16 gate/up the way the pinned backend's kernels round. Without a configured limit
-        the plain kernel works in BF16 arithmetic (SiLU rounded, then the product); a layer with a limit
-        runs the step kernel, which computes in F32 and rounds once."""
-        if configured:
-            return model.swiglu(gate.float(), up.float(), limit).to(gate.dtype)
-        return model.swiglu(gate, up, limit)
-
     def swiglu_act(self, probe, layer, t: Taps, name: str, limit):
         """SwiGLU on upstream's own gate/up, with and without the limit, compared bit for bit."""
         import torch.nn.functional as F
@@ -528,8 +587,8 @@ class Runner:
         gate, up = t.get(f"{name}.act_fn:in.0", dev).chunk(2, dim=-1)       # BF16 tensors
         out = t.get(f"{name}.act_fn:out", dev)
         configured = limit is not None
-        self.add("mlp.act", probe, layer, "swiglu_limit=vllm", self.upstream_swiglu(gate, up, limit, configured), out)
-        self.add("mlp.act", probe, layer, "swiglu_limit=none", self.upstream_swiglu(gate, up, None, configured), out)
+        self.add("mlp.act", probe, layer, "swiglu_limit=vllm", upstream_swiglu(gate, up, limit, configured), out)
+        self.add("mlp.act", probe, layer, "swiglu_limit=none", upstream_swiglu(gate, up, None, configured), out)
         if configured:
             binds = (F.silu(gate.float()) > limit) | (up.float().abs() > limit)
             self.clamp.append({"probe": probe, "layer": layer, "module": name, "limit": limit,
@@ -570,10 +629,9 @@ class Runner:
         p, fp8 = "mlp.shared_experts.", self.emulation
         gate_up = torch.cat((fp8(x, w[p + "gate_proj.weight"]), fp8(x, w[p + "up_proj.weight"])), -1).to(torch.bfloat16)
         shared_limit = c.swiglu_limits(layer, "vllm")[1]
-        act = self.upstream_swiglu(*gate_up.chunk(2, dim=-1), shared_limit, shared_limit is not None)
+        act = upstream_swiglu(*gate_up.chunk(2, dim=-1), shared_limit, shared_limit is not None)
         self.add("emulated.shared_exact", probe, layer, "default",
                  fp8(act.float(), w[p + "down_proj.weight"]).to(torch.bfloat16), t.get(".mlp.shared_experts:out", dev))
-        routed_limit, shared_limit = c.swiglu_limits(layer, "vllm")
         self.swiglu_act(probe, layer, t, ".mlp.shared_experts", shared_limit)
         if ".mlp.shared_experts:out" in t and ".mlp.experts:out" in t:
             self.identity("experts output is the MLP output", probe, layer, t.get(".mlp.experts:out"), t.get(".mlp:out"))
@@ -622,6 +680,76 @@ class Runner:
                                  t.get(".mlp.shared_experts:out", dev))
                 self.add(f"{family}.layer", probe, layer, "default",
                          model.block_forward(hidden, weights, c, layer, positions, numerics=base)[0], out_up)
+
+    def exact_ops(self, probe, layer, t: Taps):
+        """Control: each sublayer on upstream's own sublayer input, with the backend's full precision flow
+        (``exact_arithmetic``). With FP8 linears, BF16 storage and the kernels' rounding reproduced, what
+        is left is the arithmetic inside upstream's KDA and attention kernels; a semantic difference would
+        stay far above that. Rows: the operands handed to the kernel (attn_pre), everything after the
+        kernel from upstream's kernel output (attn_post), the whole attention with our F32 kernel inside
+        (attn), the whole MLP (mlp) and the whole layer."""
+        import torch
+        c, dev, n, w = self.c, self.device, self.base, self.emulated_weights
+        heads = c.num_attention_heads
+        hidden = t.get(":in.0", dev).float()
+        if ":in.2" in t:
+            hidden = hidden + t.get(":in.2", dev).float()
+        x = t.first(".input_layernorm:out.0", ".input_layernorm:out", device=dev).float()
+        attn_up = t.get(".post_attention_layernorm:in.0", dev)
+        x2 = t.first(".post_attention_layernorm:out.0", ".post_attention_layernorm:out", device=dev).float()
+        mlp_up = t.get(".mlp:out", dev)
+        out_up = t.get(":out.0", dev).float() + t.get(":out.1", dev).float()
+
+        def add(tap, variant, ours, upstream):
+            self.add(tap, probe, layer, variant, ours.to(dev).reshape(upstream.shape), upstream)
+
+        def attention(normed):
+            """The reference attention with its kernel output stored in BF16, as upstream stores it."""
+            if c.is_mla(layer):
+                cos, sin = model.mrope_phase(t.get(".self_attn.rotary_emb:in.0", dev), c, n)
+                q, k, v, gate = model.mla_qkv(normed, w, c, cos, sin, None, n)
+                core = model.bf16(model.causal_attention(q, k, v, torch.ones_like(gate), model.mla_softmax_scale(c, n)))
+                return model.linear((core.reshape(len(normed), heads, c.v_head_dim) * gate).reshape(len(normed), -1),
+                                    w["attention.dense.weight"])
+            q, k, v, g, beta, _ = model.kda_inputs(normed, w, c, None, n)
+            return model.kda_output(model.bf16(model.kda_chunked(q, k, v, g, beta)[0]), normed, w, c, n)
+
+        def feed_forward(normed):
+            return model.moe(normed, w, c, layer, n) if c.is_moe(layer) else model.mlp(normed, w, "mlp.")
+
+        with exact_arithmetic():
+            if c.is_mla(layer):
+                p = ".self_attn"
+                cos, sin = model.mrope_phase(t.get(f"{p}.rotary_emb:in.0", dev), c, n)
+                q, k, v, gate = model.mla_qkv(x, w, c, cos, sin, None, n)
+                kv_up = t.get(f"{p}.kv_b_proj:out.0", dev).reshape(len(x), heads, c.qk_nope_head_dim + c.v_head_dim)
+                add("exact.attn_pre", "q", q, t.get(f"{p}.mla_attn.mla_attn:in.0", dev))
+                add("exact.attn_pre", "k_nope", k[..., :c.qk_nope_head_dim], kv_up[..., :c.qk_nope_head_dim])
+                add("exact.attn_pre", "k_rope", k[:, :1, c.qk_nope_head_dim:], t.get(f"{p}.mla_attn.mla_attn:in.2", dev))
+                add("exact.attn_pre", "v", v, kv_up[..., c.qk_nope_head_dim:])
+                core = t.get(f"{p}.mla_attn.mla_attn:out", dev).float().reshape(len(x), heads, c.v_head_dim)
+                post = model.linear((core * gate).reshape(len(x), -1), w["attention.dense.weight"])
+            else:
+                dim = c.head_dim
+                with model.observing() as taps:
+                    q, k, _, _, _, _ = model.kda_inputs(x, w, c, None, n)
+                for name in "qkv":
+                    add("exact.attn_pre", f"{name}_conv", taps[f"kda.{name}_conv"], t.get(f"/chunk_kda:in.{name}", dev)[0])
+                add("exact.attn_pre", "g", taps["kda.g"], t.get("/chunk_kda:in.g", dev)[0])
+                add("exact.attn_pre", "beta", taps["kda.beta"], t.get("/chunk_kda:in.beta", dev)[0])
+                if "/l2norm_fwd:out" in t:
+                    add("exact.attn_pre", "q_normalized", q * dim ** 0.5, t.get("/l2norm_fwd:out", dev))
+                    add("exact.attn_pre", "k_normalized", k, t.get("/l2norm_fwd:out#1", dev))
+                post = model.kda_output(t.get("/chunk_kda:out.0", dev)[0].float(), x, w, c, n)
+            add("exact.attn_post", "default", post, attn_up)
+            add("exact.attn", "default", attention(x), attn_up)
+            add("exact.mlp", "default", feed_forward(x2), mlp_up)
+            # the whole layer: upstream keeps the residual stream in BF16 and its norms read the rounded sums
+            total = model.bf16(hidden)
+            mid = model.bf16(total + model.bf16(attention(model.bf16(
+                model.norm(total, w["input_layernorm.weight"], c.rms_norm_eps)))))
+            update = feed_forward(model.bf16(model.norm(mid, w["post_attention_layernorm.weight"], c.rms_norm_eps)))
+            add("exact.layer", "default", mid + model.bf16(update), out_up)
 
     def mtp_ops(self, probe, t: Taps, target: Taps, outer):
         """MTP layer 72 on the rows upstream's drafter ran (after a prefill: the last prompt row with the
@@ -708,14 +836,9 @@ class Runner:
         log_up = up.log_softmax(-1)
         for name, features in sources_.items():
             log_ref = model.lm_head_logits(features, outer_weights, tiled=False).log_softmax(-1)
-            kl = (log_up.exp() * (log_up - log_ref)).sum(-1)
-            same = (log_ref.argmax(-1) == log_up.argmax(-1)).float()
-            result[name] = {"kl_mean": kl.mean().item(), "kl_max": kl.max().item(), "top1": same.mean().item(),
-                            "rows": len(kl)}
+            result[name] = logits_agreement(log_ref, log_up)
             if text_rows is not None:
-                keep = text_rows.to(kl.device)
-                result[name]["text_rows"] = {"kl_mean": kl[keep].mean().item(), "kl_max": kl[keep].max().item(),
-                                             "top1": same[keep].mean().item(), "rows": int(keep.sum())}
+                result[name]["text_rows"] = logits_agreement(log_ref, log_up, text_rows.to(log_up.device))
         self.logits[probe] = result
 
 
@@ -768,6 +891,62 @@ def parse_layers(text: str, total: int) -> list[int]:
     return list(range(int(first), int(last or first) + 1))
 
 
+def logits_agreement(log_other, log_base, keep=None) -> dict:
+    """KL(base || other) and top-1 agreement per row, optionally over a subset of rows."""
+    kl = (log_base.exp() * (log_base - log_other)).sum(-1)
+    same = (log_other.argmax(-1) == log_base.argmax(-1)).float()
+    if keep is not None:
+        kl, same = kl[keep], same[keep]
+    return {"kl_mean": kl.mean().item(), "kl_max": kl.max().item(), "top1": same.mean().item(), "rows": len(kl)}
+
+
+def self_noise(base: Capture, other: Capture) -> dict:
+    """Control (b): the pinned backend against itself. ``other`` is a capture of the same probes that differs
+    only in how the engine ran them (chunked prefill); the result is the backend's own drift per window
+    boundary and its end-to-end logits KL / top-1, the floor any free-running comparison sits on."""
+    import torch
+    result = {"base": str(base.root), "other": str(other.root), "other_prefill": other.plan.get("prefill"),
+              "other_engine": other.plan.get("engine"), "probes": {}}
+    windows = [w for w in base.windows if w.get("mtp_layer") is None]
+    for probe in base.plan["probes"]:
+        pid, entry = probe["id"], {"boundaries": {}}
+        ids = base.description(pid, windows[0]["id"])["prompt_token_ids"]
+        if other.description(pid, windows[0]["id"])["prompt_token_ids"] != ids:
+            raise SystemExit(f"probe {pid}: the two captures ran different prompts")
+        entry["prefill_rows"] = other.description(pid, windows[0]["id"]).get("prefill_rows")
+        for window in windows:
+            last = window["layers"][1] - 1
+            pair = []
+            for capture in (base, other):
+                taps = capture.layer(pid, last)
+                pair.append(taps.joined(":out.0").float() + taps.joined(":out.1").float())
+            entry["boundaries"][str(last)] = ((pair[1] - pair[0]).norm() / pair[0].norm()).item()
+        final = windows[-1]["id"]
+        logs = [capture.taps(pid, final, "lm").joined(":logits").float().log_softmax(-1) for capture in (base, other)]
+        entry["logits"] = logits_agreement(logs[1], logs[0])
+        types = torch.tensor(token_types(ids))
+        if types.any():
+            entry["logits"]["text_rows"] = logits_agreement(logs[1], logs[0], types == 0)
+        result["probes"][pid] = entry
+    return result
+
+
+def select_layers(capture, text: str, total: int) -> list[int]:
+    """The requested layers. A requested layer whose capture window is missing is a failure, never a
+    skip: verdicts must not quietly rest on fewer layers than were asked for (review #1491 I1)."""
+    layers = parse_layers(text, total)
+    missing = sorted({capture.window(layer)["id"] for layer in layers if not capture.has(capture.window(layer)["id"])})
+    if missing:
+        raise SystemExit(f"capture has no manifest for window(s) {missing} needed by --layers {text}")
+    return layers
+
+
+def chain_possible(layers) -> bool:
+    """The free-running chain feeds each layer the previous one's output, so it needs every layer from 0
+    on with no gap."""
+    return bool(layers) and list(layers) == list(range(len(layers)))
+
+
 def run(a) -> dict:
     import torch
     capture = Capture(a.capture)
@@ -783,7 +962,7 @@ def run(a) -> dict:
         total = torch.cuda.get_device_properties(index).total_memory
         torch.cuda.set_per_process_memory_fraction(min(1.0, a.gpu_memory_gib * 2**30 / total), index)
     runner = Runner(capture, checkpoint, config, base, device)
-    layers = [layer for layer in parse_layers(a.layers, config.num_hidden_layers) if capture.has(capture.window(layer)["id"])]
+    layers = select_layers(capture, a.layers, config.num_hidden_layers)
     probes = [probe for probe in capture.plan["probes"] if a.probes is None or probe["id"] in a.probes.split(",")]
     grids = image_grids(capture)
     media = {probe["id"] for probe in probes if probe["id"] in grids}
@@ -807,7 +986,7 @@ def run(a) -> dict:
     def write(stage):
         return write_results(Path(a.out), runner, media, base, layers, probes, stage)
 
-    chain = a.chain and layers and layers[0] == 0
+    chain = a.chain and chain_possible(layers)
     first_limited = min((i for i in range(config.num_hidden_layers) if any(config.swiglu_limits(i, "vllm"))),
                         default=config.num_hidden_layers)
     other_limit = next(mode for mode in sources.NUMERICS_DOC["swiglu_limit"][1] if mode != base.swiglu_limit)
@@ -830,6 +1009,8 @@ def run(a) -> dict:
                 else:
                     runner.swiglu_act(pid, layer, t, ".mlp", None)
                 runner.block(pid, layer, t, up_positions)
+                if a.exact:
+                    runner.exact_ops(pid, layer, t)
                 if chain:
                     arms = {"reference": (base, up_positions, False, None), "upstream_fp8": (base, up_positions, True, None)}
                     if layer >= first_limited:
@@ -930,19 +1111,30 @@ def write_results(out: Path, runner: Runner, media, base, layers, probes, stage:
         "identities": runner.identities, "clamp": runner.clamp, "logits": runner.logits, "kl_limits": KL_LIMITS,
         "route_ties": runner.route_ties, "findings": runner.findings, "dtypes": dtypes,
     }
+    by_layer: dict = {}
+    for row in runner.report.rows:      # worst probe per layer and sublayer, for the control table
+        family = row["tap"].split(".")[0]
+        if family in ("exact", "emulated", "block") and "rel_l2" in row and row["variant"] != "swiglu_limit=none":
+            cell = by_layer.setdefault(str(row["layer"]), {})
+            cell[row["tap"]] = max(cell.get(row["tap"], 0.0), row["rel_l2"])
+    extra["by_layer"] = by_layer
     result = runner.report.write(out / "compare.json", extra=extra)
     (out / "verdicts.json").write_text(json.dumps({
         "stage": stage, "decisions": decisions, "logits": runner.logits, "dtypes": dtypes, "clamp": runner.clamp,
         "route_ties": runner.route_ties, "findings": runner.findings,
         "identities_failed": [row for row in runner.identities if not row["equal"]],
-        "identities": len(runner.identities), "summary": result["summary"]}, indent=1, sort_keys=True) + "\n")
+        "identities": len(runner.identities), "by_layer": by_layer, "summary": result["summary"]},
+        indent=1, sort_keys=True) + "\n")
     return {**result, "decisions": decisions}
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--capture", type=Path, required=True)
-    parser.add_argument("--snapshot", type=Path, required=True)
+    parser.add_argument("--self-noise", type=Path, metavar="CAPTURE",
+                        help="only compare --capture with this second capture of the same probes (the backend "
+                             "against itself); writes self_noise.json and needs no snapshot")
+    parser.add_argument("--snapshot", type=Path)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     parser.add_argument("--gpu-memory-gib", type=float, default=48.0,
@@ -953,7 +1145,18 @@ def main(argv=None) -> int:
     parser.add_argument("--no-chain", dest="chain", action="store_false", help="skip the free-running chain")
     parser.add_argument("--no-vision", dest="vision", action="store_false")
     parser.add_argument("--no-mtp", dest="mtp", action="store_false")
-    run(parser.parse_args(argv))
+    parser.add_argument("--no-exact", dest="exact", action="store_false", help="skip the full-precision control")
+    a = parser.parse_args(argv)
+    if a.self_noise:
+        result = self_noise(Capture(a.capture), Capture(a.self_noise))
+        Path(a.out).mkdir(parents=True, exist_ok=True)
+        (Path(a.out) / "self_noise.json").write_text(json.dumps(result, indent=1, sort_keys=True) + "\n")
+        for pid, entry in result["probes"].items():
+            print(f"{pid}: {entry['logits']} boundaries {entry['boundaries']}", flush=True)
+        return 0
+    if a.snapshot is None:
+        parser.error("--snapshot is required")
+    run(a)
     return 0
 
 

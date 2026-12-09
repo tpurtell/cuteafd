@@ -135,7 +135,7 @@ def teacher(c, w, layer, hidden, residual, positions, n: sources.Numerics, fp8: 
 
     def swiglu_mlp(prefix, tap, limit):
         gate_up = bf(torch.cat((lin(mlp_x, prefix + "gate_proj.weight"), lin(mlp_x, prefix + "up_proj.weight")), -1))
-        act = uc.Runner.upstream_swiglu(*gate_up.chunk(2, -1), limit, c.swiglu_limits(layer, "vllm")[1] is not None
+        act = uc.upstream_swiglu(*gate_up.chunk(2, -1), limit, c.swiglu_limits(layer, "vllm")[1] is not None
                                         and tap.endswith("shared_experts"))
         down = bf(lin(act, prefix + "down_proj.weight"))
         t[tap + ".act_fn:in.0"], t[tap + ".act_fn:out"], t[tap + ".down_proj:out.0"] = gate_up, act, down
@@ -147,11 +147,8 @@ def teacher(c, w, layer, hidden, residual, positions, n: sources.Numerics, fp8: 
         t[".mlp.gate:out.0"], t["/select_experts:out.0"], t["/select_experts:out.1"] = logits, weights, ids.int()
         shared = swiglu_mlp("mlp.shared_experts.", ".mlp.shared_experts", shared_limit)
         t[".mlp.shared_experts:in.0"], t[".mlp.shared_experts:out"] = mlp_x, shared
-        previous, model.linear = model.linear, fp8
-        try:
+        with uc.exact_arithmetic():      # FP8 linears, BF16 storage and kernel rounding, as upstream
             routed = model.routed_experts(mlp_x.float(), ids, weights, fp8.experts(w["experts"]), c, routed_limit)
-        finally:
-            model.linear = previous
         update = bf(routed + shared.float())
         t[".mlp.experts:out"] = update
     else:
@@ -160,10 +157,10 @@ def teacher(c, w, layer, hidden, residual, positions, n: sources.Numerics, fp8: 
     return t
 
 
-def replay(numerics, layers=(4, 5, 6, 7), seed=21):
+def replay(numerics, layers=(4, 5, 6, 7), seed=21, base=None):
     """Run the adapter's per-layer replays against a teacher chain and return its decisions."""
     c = _tiny()
-    runner = uc.Runner(None, None, c, sources.Numerics(), torch.device("cpu"))
+    runner = uc.Runner(None, None, c, base or sources.Numerics(), torch.device("cpu"))
     generator = torch.Generator().manual_seed(seed)
     hidden, residual = bf(torch.randn(ROWS, c.hidden_size, generator=generator) * 2), None
     positions = model.mrope_positions("vllm", [0] * 6 + [1] * 32 + [0] * (ROWS - 38), image_grids=[(1, 8, 16)])
@@ -186,6 +183,7 @@ def replay(numerics, layers=(4, 5, 6, 7), seed=21):
             else:
                 runner.swiglu_act("probe", layer, taps, ".mlp", None)
             runner.block("probe", layer, taps, positions)
+            runner.exact_ops("probe", layer, taps)
             hidden, residual = tensors[":out.0"], tensors[":out.1"]
     finally:
         model.ATTENTION_TILED = previous
@@ -200,7 +198,9 @@ OPPOSITE = dict(swiglu_limit="none", kda_gate="softplus", kda_beta="bf16", kda_o
 EPSILONS = dict(kda_l2_eps=1e-5, kda_qk_round="bf16", kda_onorm_eps=1e-5)
 
 
-SHARED_TAP = {id(EPSILONS): ("kda_qk_round",), id(OPPOSITE): ("rope_pairing", "mrope_layout")}
+# kda_l2_eps at its default: 1e-6 and 1e-12 only differ on near-zero vectors, which this small chain may lack.
+SHARED_TAP = {id(EPSILONS): ("kda_qk_round",), id(OPPOSITE): ("rope_pairing", "mrope_layout", "kda_l2_eps"),
+              id(UPSTREAM_LIKE): ("kda_l2_eps",)}
 
 
 @container
@@ -242,6 +242,13 @@ def test_upstream_fp8_arm_explains_the_block_difference():
     for tap, variant in (("attn", "default"), ("mlp", "swiglu_limit=vllm"), ("layer", "default")):
         assert report.worst(f"emulated.{tap}", variant) < report.worst(f"block.{tap}", variant)
     assert report.worst("block.layer", "default") > 2 * report.worst("emulated.layer", "default")
+    # The control, run with the upstream-matched switches as base: with the full precision flow every
+    # sublayer is at BF16 noise, far below the emulated arm. With a base that rounds elsewhere it is not.
+    matched = replay(sources.Numerics(**UPSTREAM_LIKE), base=sources.Numerics(**UPSTREAM_LIKE))[0].report
+    for tap in ("exact.attn_pre", "exact.attn_post", "exact.attn", "exact.mlp", "exact.layer"):
+        assert max(row["rel_l2"] for row in matched.rows if row["tap"] == tap) < 4e-3, tap
+    assert matched.worst("exact.layer", "default") < 0.5 * matched.worst("emulated.layer", "default")
+    assert report.worst("exact.attn", "default") > 2 * matched.worst("exact.attn", "default")
     # with every rounding point reproduced, the shared expert is bit-identical: what remains above is rounding
     assert report.worst("emulated.shared_exact", "default", "exact") == 1.0 > report.worst("emulated.shared", "default", "exact")
     assert report.worst("norm.attn_x", "bf16_residual", "exact") == 1.0 > report.worst("norm.attn_x", "default", "exact")
@@ -352,3 +359,83 @@ def test_adapter_reads_back_the_mtp_wiring(concat, main):
         assert uc.decide(broken, {"probe"})["mtp_concat"]["verdict"] == "embed_first"
     if concat == "embed_first":     # the whole-layer replay runs the base numerics
         assert runner.report.worst("emulated.mtp", "default") < runner.report.worst("block.mtp", "default") < 0.2
+
+
+# --- review #1491 findings ---------------------------------------------------------------------------
+
+class _Windows:
+    """Capture stand-in: windows of two layers, some without a manifest."""
+
+    def __init__(self, present):
+        self.present = set(present)
+
+    def window(self, layer):
+        return {"id": f"w{layer // 2 * 2:02d}"}
+
+    def has(self, window_id):
+        return window_id in self.present
+
+
+@container
+def test_review_1491_i1_a_missing_capture_window_is_a_failure_not_a_skip():
+    assert uc.select_layers(_Windows({"w00", "w02"}), "0-3", 8) == [0, 1, 2, 3]
+    with pytest.raises(SystemExit, match=r"no manifest for window\(s\) \['w02'\] needed by --layers all"):
+        uc.select_layers(_Windows({"w00", "w04", "w06"}), "all", 8)
+    assert uc.select_layers(_Windows(set()), "none", 8) == []
+
+
+@container
+def test_review_1491_i1_the_chain_needs_every_layer_from_zero():
+    assert uc.chain_possible([0, 1, 2]) and not uc.chain_possible([])
+    assert not uc.chain_possible([0, 1, 4, 5]) and not uc.chain_possible([2, 3])
+
+
+@container
+def test_review_1491_n1_shared_limit_is_looked_up_once_per_layer():
+    import inspect
+    assert inspect.getsource(uc.Runner.moe_ops).count("swiglu_limits(") == 1
+
+
+def _write_capture(root, plan, taps):
+    """A capture directory with the given {probe: {window: {name: tensor}}} taps."""
+    import json
+    from safetensors.torch import save_file
+    root.mkdir()
+    (root / "plan.json").write_text(json.dumps(plan))
+    (root / "windows").mkdir()
+    for window in plan["windows"]:
+        (root / "windows" / f"{window['id']}.json").write_text("{}")
+    for probe, by_window in taps.items():
+        for window, tensors in by_window.items():
+            path = root / "taps" / probe / f"{window}.safetensors"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            save_file({name: tensor.clone() for name, tensor in tensors.items()}, str(path))
+            path.with_suffix(".json").write_text(json.dumps({
+                "prompt_token_ids": [1, uc.IMAGE_PAD, uc.IMAGE_PAD, 4, 5], "prefill_rows": [len(t) for n, t in tensors.items()
+                                                                                       if n.split("#")[0].endswith(":out.0")]}))
+
+
+@container
+def test_self_noise_compares_a_chunked_capture_with_the_single_forward_one(tmp_path):
+    generator = torch.Generator().manual_seed(4)
+    plan = {"windows": [{"id": "w00", "layers": [0, 2]}, {"id": "w02", "layers": [2, 4]},
+                        {"id": "mtp", "layers": [2, 4], "mtp_layer": 4}], "probes": [{"id": "p"}]}
+    hidden = {layer: torch.randn(5, 8, generator=generator) for layer in (1, 3)}
+    logits = torch.randn(5, 16, generator=generator)
+    single = {"p": {"w00": {"model.layers.1:out.0": hidden[1], "model.layers.1:out.1": hidden[1]},
+                    "w02": {"model.layers.3:out.0": hidden[3], "model.layers.3:out.1": hidden[3], "lm:logits": logits}}}
+    drift = 0.01 * torch.randn(5, 8, generator=generator)
+    moved = logits.clone()
+    moved[4, logits[4].argmax()] -= 100.0                       # one text row changes its top-1
+    chunked = {"p": {"w00": {"model.layers.1:out.0": hidden[1][:3], "model.layers.1:out.0#1": hidden[1][3:],
+                             "model.layers.1:out.1": hidden[1][:3], "model.layers.1:out.1#1": hidden[1][3:]},
+                     "w02": {"model.layers.3:out.0": (hidden[3] + drift)[:3], "model.layers.3:out.0#1": (hidden[3] + drift)[3:],
+                             "model.layers.3:out.1": hidden[3][:3], "model.layers.3:out.1#1": hidden[3][3:],
+                             "lm:logits": moved[:3], "lm:logits#1": moved[3:]}}}
+    _write_capture(tmp_path / "a", plan, single)
+    _write_capture(tmp_path / "b", {**plan, "prefill": "chunked", "windows": plan["windows"][:2]}, chunked)
+    result = uc.self_noise(uc.Capture(tmp_path / "a"), uc.Capture(tmp_path / "b"))["probes"]["p"]
+    assert result["boundaries"]["1"] == 0.0 and 0.001 < result["boundaries"]["3"] < 0.01
+    assert result["prefill_rows"] == [3, 2] and result["logits"]["rows"] == 5
+    assert result["logits"]["top1"] == pytest.approx(0.8) and result["logits"]["text_rows"]["top1"] == pytest.approx(2 / 3)
+    assert uc.self_noise(uc.Capture(tmp_path / "a"), uc.Capture(tmp_path / "a"))["probes"]["p"]["logits"]["kl_max"] == 0.0

@@ -76,7 +76,20 @@ def windows(width: int) -> list[dict]:
     return result
 
 
-def build(l2: dict, *, width: int, engine: dict | None = None, image_file: str, expect: dict) -> dict:
+def build(l2: dict, *, width: int, engine: dict | None = None, image_file: str, expect: dict,
+          chunked_prefill: int | None = None) -> dict:
+    """The capture plan. ``chunked_prefill=N`` builds the self-consistency control instead: the same probes
+    and windows with the engine prefilling N tokens per forward and only the window boundaries and logits
+    recorded, to measure how far the backend drifts from its own single-forward run."""
+    plan = _build(l2, width=width, engine=engine, image_file=image_file, expect=expect)
+    if chunked_prefill is not None:
+        plan["windows"] = [window for window in plan["windows"] if "mtp_layer" not in window]
+        plan["engine"]["max_num_batched_tokens"] = int(chunked_prefill)
+        plan.update(prefill="chunked", taps="boundary")
+    return plan
+
+
+def _build(l2: dict, *, width: int, engine: dict | None, image_file: str, expect: dict) -> dict:
     return {
         "schema": PLAN_SCHEMA,
         "family": "vllm_ling3",
@@ -99,9 +112,11 @@ def main(argv=None) -> int:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--window-layers", type=int, default=8)
     parser.add_argument("--engine", type=json.loads, default={}, help="JSON overrides for the engine arguments")
+    parser.add_argument("--chunked-prefill", type=int, metavar="TOKENS",
+                        help="build the self-consistency control: prefill TOKENS per forward, boundary taps only")
     a = parser.parse_args(argv)
     plan = build(json.loads(a.windows_json.read_text()), width=a.window_layers, engine=a.engine,
-                 image_file=sources.VLLM_IMAGE, expect=sources.VLLM_IMAGE_FILES)
+                 image_file=sources.VLLM_IMAGE, expect=sources.VLLM_IMAGE_FILES, chunked_prefill=a.chunked_prefill)
     a.out.write_text(json.dumps(plan, indent=1, sort_keys=True) + "\n")
     print(f"{a.out}: {len(plan['windows'])} windows, {len(plan['probes'])} probes", flush=True)
     for name, source in IMAGES.items():

@@ -147,6 +147,7 @@ def test_only_the_container_driver_imports_upstream_code():
 def test_ling_plan_covers_every_layer_and_the_position_cases():
     l2 = {"set_sha256": "s", "windows": [{"id": "legacy", "tokens": list(range(300))}, {"id": "b", "tokens": list(range(120))}]}
     plan = upstream_plan.build(l2, width=8, image_file=sources.VLLM_IMAGE, expect=sources.VLLM_IMAGE_FILES)
+    assert plan["image"] == sources.VLLM_IMAGE        # the pin the launcher holds --image to
     spans = [window["layers"] for window in plan["windows"] if "mtp_layer" not in window]
     assert spans[0][0] == 0 and spans[-1][1] == 72 and all(a[1] == b[0] for a, b in zip(spans, spans[1:]))
     drafter = plan["windows"][-1]
@@ -521,3 +522,151 @@ def test_metrics_and_decisions():
     assert not bad.decide("s", tap="op", candidates={"a": "s=a", "b": "s=b"})["decisive"]   # best is out of tolerance
     summary = report.summary()
     assert summary["op|s=b"]["within"] is False and summary["op|s=a"]["rows"] == 2
+
+
+# --- review #1491 findings, one named test each ---------------------------------------------------
+
+@pytest.mark.parametrize("change", [{"probes": [{"id": "p", "token_ids": [1]}, {"id": "p", "token_ids": [2]}]},
+                                    {"probes": []}, {"windows": []}])
+def test_review_1491_i2_plan_rejects_duplicate_probe_ids_and_empty_plans(tmp_path, change):
+    with pytest.raises(ValueError, match="unique lowercase slugs|at least one window and one probe"):
+        launch.load_plan(_plan(tmp_path, **change))
+
+
+def test_review_1491_i2_launch_json_keeps_every_invocation(tmp_path):
+    path = tmp_path / "launch.json"
+    assert launch.earlier_invocations(path) == []
+    path.write_text(json.dumps({"started": "first", "staged": {"plan.json": "aa"}, "runs": [{"window": "w00"}], "earlier": []}))
+    second = {"started": "second", "staged": {"plan.json": "bb"}, "runs": [], "earlier": launch.earlier_invocations(path)}
+    path.write_text(json.dumps(second))
+    history = launch.earlier_invocations(path)
+    assert [entry["started"] for entry in history] == ["first", "second"]
+    assert history[0]["staged"] == {"plan.json": "aa"} and all("earlier" not in entry for entry in history)
+
+
+def test_review_1491_i5_image_argument_must_match_the_plan_pin(tmp_path, capsys):
+    snapshot = _snapshot(tmp_path, {"a": "model-00001.safetensors"})
+    plan = _plan(tmp_path, image=IMAGE)
+    other = "example/backend@sha256:" + "cd" * 32
+    with pytest.raises(SystemExit, match="does not match plan image"):
+        launch.main(["--plan", str(plan), "--out", str(tmp_path / "out"), "--snapshot", str(snapshot), "--image", other, "--print"])
+    assert not (tmp_path / "out").exists()                 # refused before anything is staged
+    assert launch.main(["--plan", str(plan), "--out", str(tmp_path / "out"), "--snapshot", str(snapshot),
+                        "--image", IMAGE, "--print"]) == 0
+
+
+def test_review_1491_i3_a_single_candidate_is_never_decisive():
+    import compare
+    report = compare.Report({"op": compare.Tolerance("identity", exact_min=1.0)})
+    report.add(tap="op", probe="p", layer=0, variant="s=a", values={"exact": 1.0, "elements": 4})
+    lone = report.decide("s", tap="op", candidates={"a": "s=a"}, metric="exact")
+    assert lone["verdict"] == "a" and lone["within_tolerance"] and not lone["decisive"]
+
+
+@container
+def test_review_1491_i4_arming_clears_a_scope_left_by_a_failed_forward():
+    class Layer(torch.nn.Module):
+        def forward(self, x, fail=False):
+            if fail:
+                raise RuntimeError("boom")
+            return x + 1
+
+    root = torch.nn.Module()
+    root.layers = torch.nn.ModuleList([Layer(), Layer()])
+    recorder = core.Recorder()
+    core.hook_modules(root, recorder, outputs=(r"layers\.\d+",), scopes=(r"layers\.\d+",))
+    recorder.arm()
+    with pytest.raises(RuntimeError, match="boom"):
+        root.layers[0](torch.zeros(1), fail=True)
+    assert recorder.scopes == ["layers.0"]                 # the hook that pops it never ran
+    recorder.disarm()
+    assert recorder.scopes == []
+    recorder.scopes.append("layers.0")                     # and a stale scope never survives arming
+    recorder.arm()
+    root.layers[1](torch.zeros(1))
+    assert list(recorder.tensors) == ["layers.1:out"] and recorder.scopes == []
+
+
+def test_review_1491_n2_a_window_without_a_predecessor_is_a_clear_error():
+    import vllm_ling3 as driver
+    plan = {"windows": [{"id": "w00", "layers": [0, 8]}, {"id": "w16", "layers": [16, 24]},
+                        {"id": "mtp", "layers": [0, 8], "mtp_layer": 72}]}
+    assert driver.previous_window(plan, plan["windows"][0]) is None
+    with pytest.raises(RuntimeError, match="window w16 starts at layer 16, but no preceding window ends there"):
+        driver.previous_window(plan, plan["windows"][1])
+    assert driver.previous_window(plan, {"id": "w08", "layers": [8, 16]})["id"] == "w00"   # never the MTP window
+
+
+def test_review_1491_n3_probe_images_are_closed_after_decoding(tmp_path, monkeypatch):
+    import vllm_ling3 as driver
+    events = []
+
+    class Picture:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            events.append("closed")
+
+        def convert(self, mode):
+            events.append(mode)
+            return "decoded"
+
+    monkeypatch.setitem(sys.modules, "PIL", types.SimpleNamespace(Image=types.SimpleNamespace(open=lambda path: Picture())))
+    kind, messages = driver.build_prompt({"messages": [{"role": "user", "content": [
+        {"type": "image", "path": "input/a.png"}, {"type": "text", "text": "hi"}]}]}, tmp_path)
+    assert kind == "chat" and events == ["RGB", "closed"]
+    assert messages[0]["content"] == [{"type": "image_pil", "image_pil": "decoded"}, {"type": "text", "text": "hi"}]
+
+
+def test_review_1491_n3_a_reused_work_directory_is_refused(tmp_path):
+    snapshot = _snapshot(tmp_path, {"model.layers.0.x": "model-00001.safetensors"})
+    core.derive_model_dir(snapshot, tmp_path / "work/model", ["model.layers.0.*"])
+    with pytest.raises(FileExistsError, match="already exists; use a fresh work directory"):
+        core.derive_model_dir(snapshot, tmp_path / "work/model", ["model.layers.0.*"])
+
+
+# --- self-consistency control: chunked prefill, boundary taps ---------------------------------------
+
+@container
+def test_chunked_prefill_feeds_the_boundary_pair_chunk_by_chunk(monkeypatch):
+    driver, bm, vl, calls = _stub_upstream(monkeypatch)
+    recorder = core.Recorder()
+    state = driver.State({"id": "w02", "layers": [2, 4]}, 4, recorder, chunked=True, boundary_only=True)
+    driver.install(state)
+    lm = bm.BailingMoeV3ForCausalLM()
+    lm.load_weights(iter(()))
+    assert sorted(state.hooked) == ["model.layers.3", "model.norm"]          # the boundary and the final norm only
+    carry = {"hidden_states": torch.arange(10.0).reshape(5, 2), "residual": torch.ones(5, 2)}
+    whole = driver.State({"id": "w02", "layers": [2, 4]}, 4, core.Recorder())  # reference: one forward
+    state.carry, state.offset = carry, 0
+    recorder.arm()
+    ids, positions = torch.tensor([1, 2, 3, 4, 5]), torch.arange(5).expand(3, -1)
+    first = lm(ids[:3], positions[:, :3])
+    second = lm(ids[3:], positions[:, 3:])
+    assert recorder.armed and recorder.forwards == 2 and state.offset == 5
+    assert [recorder.tensors[name].shape[-1] for name in ("model:positions", "model:positions#1")] == [3, 2]
+    joined = core.joined(recorder.tensors, "model.layers.3:out.0")
+    assert joined.shape == (5, 2) and torch.equal(joined[3:], recorder.tensors["model.layers.3:out.0#1"])
+    assert core.joined(recorder.tensors, "lm:logits").shape == (5, 1)
+    assert not any("/" in name or ".input_layernorm" in name for name in recorder.tensors)   # no operator taps
+    # the same rows in one forward give the same boundary: only the engine's chunking differs
+    del whole
+    recorder.arm()
+    state.offset = 0
+    lm(ids, positions)
+    assert torch.equal(recorder.tensors["model.layers.3:out.0"], joined)
+    with pytest.raises(RuntimeError, match="carry rows .* at row 5"):           # more rows than the pair holds
+        lm(ids[:1], positions[:, :1])
+    assert first.shape == (3, 2) and second.shape == (2, 2)
+
+
+def test_chunked_prefill_plan_is_the_same_probes_without_the_drafter():
+    l2 = {"set_sha256": "s", "windows": [{"id": "legacy", "tokens": list(range(300))}, {"id": "b", "tokens": list(range(120))}]}
+    plain = upstream_plan.build(l2, width=8, image_file=sources.VLLM_IMAGE, expect=sources.VLLM_IMAGE_FILES)
+    control = upstream_plan.build(l2, width=8, image_file=sources.VLLM_IMAGE, expect=sources.VLLM_IMAGE_FILES,
+                                  chunked_prefill=64)
+    assert control["probes"] == plain["probes"] and control["prefill"] == "chunked" and control["taps"] == "boundary"
+    assert control["engine"]["max_num_batched_tokens"] == 64 != plain["engine"]["max_num_batched_tokens"]
+    assert [w["id"] for w in control["windows"]] == [w["id"] for w in plain["windows"] if "mtp_layer" not in w]
+    assert "prefill" not in plain and "taps" not in plain

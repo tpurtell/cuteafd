@@ -122,7 +122,9 @@ class Report:
         within = all(row["within"] for row in self.rows
                      if row["tap"] == tap and row["variant"] == candidates[best] and (layers is None or row["layer"] in layers))
         others = [value for value in loss if value != best]
-        separated = all(loss[value] >= margin * max(loss[best], 1e-30) and loss[value] > 0 for value in others)
+        # a lone candidate has nothing to be separated from: never decisive (review #1491 I3)
+        separated = bool(others) and all(loss[value] >= margin * max(loss[best], 1e-30) and loss[value] > 0
+                                         for value in others)
         decision = {"switch": switch, "tap": tap, "metric": metric, "scores": scores, "verdict": best,
                     "decisive": bool(within and separated), "within_tolerance": within, "margin": margin,
                     "tolerance": tolerance.as_dict(), "note": note}
