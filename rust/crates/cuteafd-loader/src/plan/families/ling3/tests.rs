@@ -660,7 +660,18 @@ fn ling_k4_layer_rotation_catalog_residency_and_bank_plan_agree() {
                 assert!(plan.rank_layouts[rank].contains(&LingBankKey::new(slice, LingRoutedRole::Spark,
                     LingRoutedFormat::Exl3K45Mul1).directory(world)));
                 for load in &resident.loads {
-                    assert_eq!(catalog.exl3_tensor_slice_for_ling(&load.tensor, slice).unwrap().bytes(), load.bytes);
+                    let source = catalog.exl3_tensor_slice_for_ling(&load.tensor, slice).unwrap();
+                    assert_eq!(source.bytes(), load.bytes);
+                    let down = load.tensor.contains(".down_proj.");
+                    let suffix = load.tensor.rsplit_once('.').unwrap().1;
+                    let expected_offset = match suffix {
+                        "trellis" if down => slice.first / 16 * (256 / 16) * 128,
+                        "trellis" => slice.first / 16 * 128,
+                        "suh" if down => slice.first * 2,
+                        "svh" if !down => slice.first * 2,
+                        _ => 0,
+                    };
+                    assert_eq!(source.column_start_bytes, expected_offset);
                 }
                 // Existing repo header fixture; test bounded raw source read, not numerical fidelity.
                 let name = &resident.loads[0].tensor;
@@ -671,6 +682,11 @@ fn ling_k4_layer_rotation_catalog_residency_and_bank_plan_agree() {
                 let mut bad = slice;
                 bad.class = if slice.class == LingRoutedClass::Once0 { LingRoutedClass::Post10 } else { LingRoutedClass::Once0 };
                 assert!(catalog.exl3_tensor_slice_for_ling(name, bad).is_err());
+                let other = LingLayerSlice::new(&cfg, if layer == 1 { 2 } else { 1 }, world, rank).unwrap();
+                assert!(catalog.exl3_tensor_slice_for_ling(name, other).is_err());
+                let mut unbound = manifest.balanced_residency(Backbone(layer), world, rank).unwrap();
+                unbound.ling_slice = None;
+                assert!(unbound.scratch_bytes(&catalog).is_err());
             }
         }
     }
@@ -678,4 +694,27 @@ fn ling_k4_layer_rotation_catalog_residency_and_bank_plan_agree() {
     assert!(crate::plan::experts::checkpoint_ling_bank_recipe(input.checkpoint(), 3, &[0], LingRoutedRole::Spark).is_err());
     assert!(crate::plan::experts::checkpoint_ling_bank_recipe(input.checkpoint(), 3, &[5], LingRoutedRole::Rtx).is_err());
     assert!(crate::plan::experts::spark_serving_recipe("ling3:exl3-k4", 512, 3).is_err());
+}
+
+#[test]
+fn ling_fp8_bank_paths_are_disjoint_from_exl3_and_role_specific() {
+    use crate::families::ling3::routed::*;
+    let dir = tiny_snapshot(true);
+    let input = PlanInput::open(dir.path()).unwrap();
+    let spark = crate::plan::experts::checkpoint_ling_bank_recipe(input.checkpoint(), 2,
+        &[5, 6], LingRoutedRole::Spark).unwrap();
+    let rtx = crate::plan::experts::checkpoint_ling_bank_recipe(input.checkpoint(), 2,
+        &[5, 6], LingRoutedRole::Rtx).unwrap();
+    assert_eq!(spark.layers, rtx.layers);
+    for rank in 0..2 {
+        assert_eq!(spark.rank_layouts[rank].len(), 2);
+        assert!(spark.rank_layouts[rank].is_disjoint(&rtx.rank_layouts[rank]));
+        for slice in spark.layers.iter().map(|layer| layer[rank]) {
+            assert!(spark.rank_layouts[rank].contains(&LingBankKey::new(slice, LingRoutedRole::Spark,
+                LingRoutedFormat::Fp8).directory(2)));
+            assert!(!spark.rank_layouts[rank].contains(&LingBankKey::new(slice, LingRoutedRole::Spark,
+                LingRoutedFormat::Exl3K45Mul1).directory(2)));
+        }
+    }
+    assert!(crate::plan::experts::spark_serving_recipe("ling3:fp8", 512, 2).is_err());
 }
