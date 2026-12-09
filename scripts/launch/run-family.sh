@@ -1847,16 +1847,6 @@ if [[ "$family" == lfm3 && ( -z "$speculator" || "$speculator" == auto ) ]]; the
 # Qwen resolves auto in the planner: dense Qwen4 after expert admission, Qwen4 MoE to
 # native MTP when the checkpoint ships MTP layers (otherwise off).
 if [[ ( "$family" == qwen4 || "$family" == qwen4_moe ) && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=auto; fi
-# Qwen4 MoE's qualified layout (one RTX coordinator, no Spark experts) defaults to its fastest
-# drafter by delivered tokens, the external DFlash2 (#551). It takes neither BMS KV pages nor a
-# second coordinator, so those layouts keep the planner's automatic choice.
-if [[ "$family" == qwen4_moe && "$speculator" == auto && ${#RELEASE_COORDINATOR_GPU_INDICES[@]} == 1 &&
-      "$ranks" == 0 && "$kv_cache" != *i4m* ]]; then
-  speculator=dflash2
-  echo "note: Qwen4 MoE on 1 RTX with no Spark experts drafts with DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2); SPECULATOR=mtp or off overrides it" >&2
-fi
-[[ "$family:$speculator" != qwen4_moe:dflash2 || ( ${#RELEASE_COORDINATOR_GPU_INDICES[@]} == 1 && "$kv_cache" != *i4m* ) ]] ||
-  release_die "SPECULATOR=dflash2 needs Qwen4 MoE on 1 RTX without BMS GQA_KV_CACHE; use SPECULATOR=mtp or off"
 if [[ "$family" == hy4_flash && ( -z "$speculator" || "$speculator" == auto ) ]]; then
   speculator=off
   if python3 -c 'import json,sys; n=json.load(open(sys.argv[1])).get("dfly_num_hidden_layers"); sys.exit(type(n) is not int or n != 5)' "$snapshot/$selected_config"; then
@@ -1948,6 +1938,16 @@ if [[ "$family" == ernie55_flash && "$coordinator_gpu_count" == auto && "$explic
   if ((ranks == 0)); then coordinator_gpu_count=2; else coordinator_gpu_count=1; fi
 fi
 release_resolve_coordinator_gpus "$explicit_coordinator_gpus" "$coordinator_gpu_count"
+# With the coordinator cards resolved: Qwen4 MoE's qualified layout (one RTX coordinator, no Spark experts) defaults to its fastest
+# drafter by delivered tokens, the external DFlash2 (#551). It takes neither BMS KV pages nor a
+# second coordinator, so those layouts keep the planner's automatic choice.
+if [[ "$family" == qwen4_moe && "$speculator" == auto && ${#RELEASE_COORDINATOR_GPU_INDICES[@]} == 1 &&
+      "$ranks" == 0 && "$kv_cache" != *i4m* ]]; then
+  speculator=dflash2
+  echo "note: Qwen4 MoE on 1 RTX with no Spark experts drafts with DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2); SPECULATOR=mtp or off overrides it" >&2
+fi
+[[ "$family:$speculator" != qwen4_moe:dflash2 || ( ${#RELEASE_COORDINATOR_GPU_INDICES[@]} == 1 && "$kv_cache" != *i4m* ) ]] ||
+  release_die "SPECULATOR=dflash2 needs Qwen4 MoE on 1 RTX without BMS GQA_KV_CACHE; use SPECULATOR=mtp or off"
 # Check KEY=VALUE records this build may not serve with the launch plan's own Rust resolver
 # (the settings-only plan, the records in --config, --speculator off unless the caller sets
 # RELEASE_KV_CHECK_SPECULATOR) now, before --restart stops any service; a refusal names the
