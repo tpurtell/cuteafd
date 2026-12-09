@@ -44,13 +44,19 @@ class PhaseTrace:
                "rss_bytes": int(status["VmRSS"].split()[0]) * 1024,
                "peak_rss_bytes": usage.ru_maxrss * 1024,
                "mem_available_bytes": int(mem["MemAvailable"].split()[0]) * 1024,
+               "rss_anon_bytes": int(status["RssAnon"].split()[0]) * 1024,
+               "rss_file_bytes": int(status["RssFile"].split()[0]) * 1024,
+               "rss_shmem_bytes": int(status["RssShmem"].split()[0]) * 1024,
+               "host_file_cache_bytes": {k: int(mem[k].split()[0]) * 1024 for k in
+                                         ("Cached", "Active(file)", "Inactive(file)", "Mapped", "Shmem")},
                "memory_psi": self._psi("/proc/pressure/memory"),
                "minor_faults": usage.ru_minflt, "major_faults": usage.ru_majflt,
                "process_read_bytes": int(io["read_bytes"]), "process_rchar": int(io["rchar"]),
                **fields}
         if self.checkpoint is not None:
             row.update(checkpoint_read_bytes=self.checkpoint.read_bytes,
-                       checkpoint_read_seconds=self.checkpoint.read_seconds)
+                       checkpoint_read_seconds=self.checkpoint.read_seconds,
+                       demand_reads=getattr(self.checkpoint, "qwen4_demand_reads", {}))
         data = json.dumps(row, sort_keys=True, separators=(",", ":")).encode() + b"\n"
         with self.path.open("ab") as stream:
             stream.write(data)

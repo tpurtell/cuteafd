@@ -72,6 +72,8 @@ class RealDemandReadContract(unittest.TestCase):
                 del prior, stack
             ref.append(old)
         self.assertEqual(cp.read_bytes, expected_bytes)
+        self.assertEqual(cp.qwen4_demand_reads["expert"]["bytes"],expected_bytes)
+        self.assertEqual(cp.qwen4_demand_reads["expert"]["reads"],4)
         self.assertEqual(cp.files,{})
         for reader in readers:
             self.assertFalse(any(isinstance(v,torch.Tensor) for v in vars(reader).values()))
@@ -117,6 +119,7 @@ class RealDemandReadContract(unittest.TestCase):
         result=model.lazy_ple(cp,prefix,rows,dim,"cpu")(torch.tensor(selected,dtype=torch.int64))
         self.assertTrue(torch.equal(result.view(torch.int32),torch.stack(expected).view(torch.int32)))
         self.assertEqual(cp.read_bytes,2*dim*2)
+        self.assertEqual(cp.qwen4_demand_reads["ple"]["reads"],2)
         self.assertEqual(cp.files,{})
 
 

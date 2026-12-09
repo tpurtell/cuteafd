@@ -59,6 +59,18 @@ def ordered_experts(experts, hidden_states, top_k_index, top_k_weights):
     return result
 
 
+def record_demand_read(checkpoint, owner, count, seconds):
+    """Aggregate exact requested bytes, not file-cache residency or I/O estimates."""
+    checkpoint.read_bytes += count
+    checkpoint.read_seconds += seconds
+    if not hasattr(checkpoint, "qwen4_demand_reads"):
+        checkpoint.qwen4_demand_reads = {}
+    row = checkpoint.qwen4_demand_reads.setdefault(owner, {"bytes": 0, "seconds": 0.0, "reads": 0})
+    row["bytes"] += count
+    row["seconds"] += seconds
+    row["reads"] += 1
+
+
 class LazyExperts:
     """Read one routed BF16 slab; own only its promoted F32 result.
 
@@ -92,8 +104,7 @@ class LazyExperts:
             value = stored[0].to(torch.float32)
             del stored, view
         value = value.to(self.device)
-        self.checkpoint.read_bytes += read_bytes
-        self.checkpoint.read_seconds += time.monotonic() - start
+        record_demand_read(self.checkpoint, "expert", read_bytes, time.monotonic() - start)
         return value
 
 
@@ -129,8 +140,8 @@ def lazy_ple(checkpoint, prefix, rows, dim, device):
                         if value.dtype != torch.bfloat16:
                             raise ValueError("BF16 PLE table required")
                         out[j] = value[0].float()
-                        checkpoint.read_bytes += value.numel() * value.element_size()
-                        checkpoint.read_seconds += time.monotonic() - started
+                        record_demand_read(checkpoint, "ple", value.numel() * value.element_size(),
+                                           time.monotonic() - started)
                     del value, view
             return out[inverse].reshape(*ids.shape, dim).to(ids.device)
 

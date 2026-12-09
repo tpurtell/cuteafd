@@ -95,6 +95,8 @@ class Locks(unittest.TestCase):
             for row in rows:
                 self.assertGreater(row["rss_bytes"],0)
                 self.assertGreater(row["mem_available_bytes"],0)
+                self.assertGreaterEqual(row["rss_file_bytes"],0)
+                self.assertGreaterEqual(row["host_file_cache_bytes"]["Cached"],0)
                 self.assertGreaterEqual(row["memory_psi"]["some"]["avg10"],0)
                 self.assertGreaterEqual(row["major_faults"],0)
                 self.assertGreaterEqual(row["process_rchar"],0)
