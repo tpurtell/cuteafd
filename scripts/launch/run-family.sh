@@ -2327,8 +2327,33 @@ if [[ $family == qwen4 ]]; then
     esac
   done
 fi
+# Qwen4 MoE: the checkpoint keeps its nonexpert projections and head BF16.
+# QWEN_FP8_DECODE=on|off|<groups> holds the listed projection groups (gdn-in,
+# gdn-out, attn-in, attn-o; on = all) as E4M3 copies made at load;
+# QWEN_FP8_HEAD=on|off does the same for the shared LM head. Unset = checkpoint.
+qwen_fp8_args=()
 if [[ $family == qwen4_moe ]]; then
   family_args+=(--gqa-kv-cache "$kv_cache")
+  mode="$(get QWEN_FP8_DECODE)"
+  case "$mode" in
+    "") ;;
+    on) qwen_fp8_args+=(--fp8-projections all) ;;
+    off) qwen_fp8_args+=(--fp8-projections none) ;;
+    *)
+      if [[ "$mode" =~ ^(gdn-in|gdn-out|attn-in|attn-o)(,(gdn-in|gdn-out|attn-in|attn-o))*$ ]]; then
+        qwen_fp8_args+=(--fp8-projections "$mode")
+      else
+        echo "QWEN_FP8_DECODE must be on, off or a comma list of gdn-in, gdn-out, attn-in, attn-o" >&2; exit 2
+      fi
+      ;;
+  esac
+  case "$(get QWEN_FP8_HEAD)" in
+    "") ;;
+    on) qwen_fp8_args+=(--mtp-fp8-head true) ;;
+    off) qwen_fp8_args+=(--mtp-fp8-head false) ;;
+    *) echo "QWEN_FP8_HEAD must be on or off" >&2; exit 2 ;;
+  esac
+  family_args+=(${qwen_fp8_args[@]+"${qwen_fp8_args[@]}"})
 fi
 # POOL_TOKENS=auto (GLM 5.3, GLM 5.3 Flash, MiMo, Qwen, DeepSeek V4): the largest pool the GPUs hold after the
 # planner's remaining costs (up to 2M tokens). Every family defaults to auto,
@@ -3089,7 +3114,7 @@ audio_encoder_hash=""
     [[ "$(get RTX_EXPERT_LAYERS auto)" == auto ]] || plan_draft_args+=(--rtx-expert-layers "$(get RTX_EXPERT_LAYERS auto)")
   fi
   if [[ "$family" == qwen4_moe ]]; then
-    plan_draft_args+=(--gqa-kv-cache "$kv_cache")
+    plan_draft_args+=(--gqa-kv-cache "$kv_cache" ${qwen_fp8_args[@]+"${qwen_fp8_args[@]}"})
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
     [[ "$(get RTX_EXPERT_LAYERS auto)" == auto ]] || plan_draft_args+=(--rtx-expert-layers "$(get RTX_EXPERT_LAYERS auto)")

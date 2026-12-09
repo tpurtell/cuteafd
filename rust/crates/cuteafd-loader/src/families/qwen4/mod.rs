@@ -931,7 +931,7 @@ mod live_record_tests {
                     workspace_manifest: Some(manifest.clone()), physical_sms: Some(188),
                     concurrency: 32, native_mtp_layers: 3, prefill_rows: 4096, prefill_waves: 1,
                     qwen_kv: cuteafd_core::GqaRowServingLayout::Fp8, qwen_exact_packing: true,
-                    qwen_representation: resident::Qwen4Representation { fp8_projections: false, fp8_head: false },
+                    qwen_representation: resident::Qwen4Representation::default(),
                     decode_graph_buckets: mode, ..Default::default()
                 }), ..Default::default()
             };

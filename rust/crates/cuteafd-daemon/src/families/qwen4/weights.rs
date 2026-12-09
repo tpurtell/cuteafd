@@ -15,7 +15,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::DType;
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader::plan::checkpoint::{Checkpoint, CheckpointTensor};
-use cuteafd_loader::families::qwen4::resident::{self, fp8_operands, BF16_PROJECTION_OPERANDS};
+use cuteafd_loader::families::qwen4::resident::{self, fp8_operands, Fp8Projections, BF16_PROJECTION_OPERANDS};
 use cuteafd_loader::families::qwen4::{Qwen4Attention, Qwen4Config};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -63,11 +63,20 @@ impl Qwen4Layer<'_> {
         Ok(device)
     }
 
+    /// The projection groups this layer holds as E4M3 (from its resident operands).
+    pub fn fp8_projections(&self) -> Fp8Projections {
+        let fp8 = |operand| self.has(fp8_operands(operand).expect("projection operand").0);
+        match self.attention {
+            Qwen4Attention::Gdn => Fp8Projections { gdn_in: fp8("w_in"), gdn_out: fp8("w_out"), ..Fp8Projections::NONE },
+            Qwen4Attention::Full => Fp8Projections { attn_in: fp8("w_in"), attn_o: fp8("w_o"), ..Fp8Projections::NONE },
+        }
+    }
+
     /// Bytes of the selectable projections, after checking that each is held in
-    /// exactly one representation: BF16 only, or (`fp8`) E4M3 + scales only.
-    pub fn check_single_residency(&self, fp8: bool) -> Result<usize> {
+    /// exactly one representation: BF16 only, or (selected in `fp8`) E4M3 + scales only.
+    pub fn check_single_residency(&self, fp8: Fp8Projections) -> Result<usize> {
         let names: Vec<&str> = self.operands.keys().copied().collect();
-        projection_residency(&names, fp8)?;
+        projection_residency(&names, self.attention, fp8)?;
         Ok(BF16_PROJECTION_OPERANDS.iter().flat_map(|&name| {
             let (q, s) = fp8_operands(name).expect("projection operand");
             [name, q, s]
@@ -75,9 +84,9 @@ impl Qwen4Layer<'_> {
     }
 }
 
-/// Checks a layer's operand names: every selectable projection present in
-/// exactly one representation (BF16, or with `fp8` its E4M3 values and scales).
-pub(crate) fn projection_residency(names: &[&str], fp8: bool) -> Result<()> {
+/// Checks the operand names of a layer with `attention`: every selectable projection present in
+/// exactly one representation (BF16, or when `fp8` selects it its E4M3 values and scales).
+pub(crate) fn projection_residency(names: &[&str], attention: Qwen4Attention, fp8: Fp8Projections) -> Result<()> {
     let has = |n: &str| names.contains(&n);
     let mut found = 0;
     for name in BF16_PROJECTION_OPERANDS {
@@ -85,8 +94,8 @@ pub(crate) fn projection_residency(names: &[&str], fp8: bool) -> Result<()> {
         let (bf16, fp8_pair) = (has(name), has(q) && has(s));
         ensure!(!(bf16 && (has(q) || has(s))), "{name} is resident as BF16 and as E4M3 ({q}/{s})");
         ensure!(has(q) == has(s), "{q} and {s} must be resident together");
-        if fp8 {
-            ensure!(!bf16, "--fp8-decode holds {name} as E4M3 only, but its BF16 copy is resident");
+        if fp8.selects(attention, name) {
+            ensure!(!bf16, "FP8 projections ({fp8}) hold {name} as E4M3 only, but its BF16 copy is resident");
         } else {
             ensure!(!fp8_pair, "{name} is BF16 by default, but an E4M3 copy ({q}) is resident");
         }
@@ -137,10 +146,17 @@ impl Qwen4Weights<'_> {
             + self.mixer.iter().map(|a| a.buffer.bytes).sum::<usize>() + self.head.bytes()
     }
 
+    /// The projection groups any target or MTP layer holds as E4M3.
+    pub fn fp8_projections(&self) -> Fp8Projections {
+        self.layers.iter().chain(self.mtp.iter().map(|mtp| &mtp.layer)).map(Qwen4Layer::fp8_projections)
+            .fold(Fp8Projections::NONE, |a, b| Fp8Projections { gdn_in: a.gdn_in || b.gdn_in,
+                gdn_out: a.gdn_out || b.gdn_out, attn_in: a.attn_in || b.attn_in, attn_o: a.attn_o || b.attn_o })
+    }
+
     /// Every layer (target and MTP) with its projections in the representation
     /// `fp8` selects and no other, and the head likewise: device bytes of the
     /// selectable weights as loaded (projections, head).
-    pub fn check_single_residency(&self, fp8_projections: bool, fp8_head: bool) -> Result<(usize, usize)> {
+    pub fn check_single_residency(&self, fp8_projections: Fp8Projections, fp8_head: bool) -> Result<(usize, usize)> {
         let mut projections = 0;
         for (index, layer) in self.layers.iter().chain(self.mtp.as_ref().map(|m| &m.layer)).enumerate() {
             let which = if index < self.layers.len() { format!("layer {index}") } else { "the MTP layer".into() };
@@ -180,10 +196,10 @@ impl MtpWeights<'_> {
 pub(crate) struct Qwen4Loader<'a> {
     pub library: &'a NativeLibrary,
     pub checkpoint: &'a Checkpoint,
-    /// Hold the GDN and attention in/out projections as E4M3 with FP32 128x128
-    /// block scales only (the `qwen4_*_w8_*` programs); the BF16 source is
+    /// The GDN and attention in/out projection groups held as E4M3 with FP32
+    /// 128x128 block scales only (the `*_w8*` programs); the BF16 source is
     /// device staging, freed once its copy is made.
-    pub fp8_decode: bool,
+    pub fp8_projections: Fp8Projections,
     /// Scale rule of the E4M3 copies (projections, head).
     pub fp8_scales: crate::shared::fp8_linear::Fp8Scales,
     pub stream: *mut c_void,
@@ -366,8 +382,8 @@ impl<'a> Qwen4Loader<'a> {
                 ops.insert(name, value);
             }
         }
-        // The selectable projections' sources: BF16 operands, or with
-        // `fp8_decode` their only resident copy, E4M3 with 128x128 block scales.
+        // The selectable projections' sources: BF16 operands, or for the groups
+        // `fp8_projections` selects their only resident copy, E4M3 with 128x128 block scales.
         let mut projections: Vec<(&'static str, Vec<String>)> = Vec::new();
         match attention {
             Qwen4Attention::Gdn => {
@@ -392,20 +408,20 @@ impl<'a> Qwen4Loader<'a> {
                 projections.push(("w_o", vec![a("o_proj.weight")]));
             }
         }
-        if self.fp8_decode {
-            // One representation per weight: each projection's E4M3 copy is
-            // quantized on the GPU straight from staged BF16 rows.
-            for projection in resident::layer_projections(cfg, attention, None) {
-                let names = &projections.iter().find(|(operand, _)| *operand == projection.operand)
-                    .context("projection to quantize")?.1;
+        // One representation per weight: each selected projection's E4M3 copy
+        // is quantized on the GPU straight from staged BF16 rows.
+        for projection in resident::layer_projections(cfg, attention, None) {
+            let names = &projections.iter().find(|(operand, _)| *operand == projection.operand)
+                .context("projection to load")?.1;
+            if self.fp8_projections.selects(attention, projection.operand) {
                 let (q, scale) = self.block_fp8(names, projection.rows, projection.cols)
                     .with_context(|| format!("{p} {}", projection.operand))?;
                 let (fp8, scales) = resident::fp8_operands(projection.operand).context("projection operand")?;
                 ops.insert(fp8, q);
                 ops.insert(scales, scale);
+            } else {
+                ops.insert(projection.operand, self.rows(names, 0)?);
             }
-        } else {
-            for (operand, names) in &projections { ops.insert(operand, self.rows(names, 0)?); }
         }
         let m = |name: &str| format!("{p}.mlp.{name}");
         ops.insert("gate", self.one(&m("gate.weight"))?);
@@ -479,7 +495,7 @@ impl<'a> Qwen4Loader<'a> {
             layers: owners.iter().enumerate().map(|(layer, &owner)| {
                 let (device, stream) = ranks[owner];
                 let loader = Qwen4Loader { library: self.library, checkpoint: self.checkpoint,
-                    fp8_decode: self.fp8_decode, fp8_scales: self.fp8_scales, stream, dense: self.dense.clone(), arenas: self.arenas.clone() };
+                    fp8_projections: self.fp8_projections, fp8_scales: self.fp8_scales, stream, dense: self.dense.clone(), arenas: self.arenas.clone() };
                 device.run(|| loader.layer(cfg, layer))
             }).collect::<Result<_>>()?,
             mixer: self.hc(&format!("{PREFIX}hyper_connection_mixer"), false)?,
@@ -565,13 +581,13 @@ mod tests {
                 std::fs::File::options().write(true).open(checkpoint.snapshot.join(&tensor.shard))?
                     .write_all_at(&bytes, tensor.meta.byte_offset)?;
             }
-            let loader = Qwen4Loader { library: &library, checkpoint: &checkpoint, fp8_decode: false,
+            let loader = Qwen4Loader { library: &library, checkpoint: &checkpoint, fp8_projections: Fp8Projections::NONE,
                 fp8_scales: crate::shared::fp8_linear::Fp8Scales::Amax, stream: std::ptr::null_mut(),
                 dense: std::rc::Rc::new(DenseLoad::mount(&library)), arenas: None };
-            let fp8_loader = Qwen4Loader { fp8_decode: true, ..loader.clone() };
+            let fp8_loader = Qwen4Loader { fp8_projections: Fp8Projections::ALL, ..loader.clone() };
             let layouts = cuteafd_loader::families::qwen4::weight_layout::coordinator_arenas(
                 &checkpoint, &cfg, &[0], 1, false,
-                resident::Qwen4Representation { fp8_projections: true, fp8_head: false }, 0)?;
+                resident::Qwen4Representation { fp8_projections: Fp8Projections::ALL, fp8_head: false }, 0)?;
             let payload = layouts.iter().map(|(_, layout)| layout.payload_bytes()).sum::<usize>();
             fixture.configure_memory(&library, 0, payload)?;
             let before = library.cuda_memory_info()?.0;
@@ -672,7 +688,7 @@ mod tests {
                 let ranks = [(Device { library: &library, id: 0 }, std::ptr::null_mut()),
                     (Device { library: &library, id: 1 }, std::ptr::null_mut())];
                 let load = std::rc::Rc::new(DenseLoad::push(&library));
-                let loader = Qwen4Loader { library: &library, checkpoint: &checkpoint, fp8_decode: false,
+                let loader = Qwen4Loader { library: &library, checkpoint: &checkpoint, fp8_projections: Fp8Projections::NONE,
                     fp8_scales: crate::shared::fp8_linear::Fp8Scales::Amax, stream: std::ptr::null_mut(),
                     dense: std::rc::Rc::new(DenseLoad::mount(&library)), arenas: None };
                 let mounted = device.run(|| loader.with_arenas(&cfg, &[gpu as usize, 1 - gpu as usize],
@@ -723,19 +739,30 @@ mod tests {
 
     #[test]
     fn a_projection_is_resident_in_exactly_one_representation() {
-        projection_residency(&["w_in", "w_out", "conv_w"], false).unwrap();
-        projection_residency(&["w_in", "w_o", "q_norm"], false).unwrap();
-        projection_residency(&["w_in_fp8", "w_in_scale", "w_out_fp8", "w_out_scale"], true).unwrap();
-        projection_residency(&["w_in_fp8", "w_in_scale", "w_o_fp8", "w_o_scale"], true).unwrap();
+        use Qwen4Attention::{Full, Gdn};
+        let (none, all) = (Fp8Projections::NONE, Fp8Projections::ALL);
+        projection_residency(&["w_in", "w_out", "conv_w"], Gdn, none).unwrap();
+        projection_residency(&["w_in", "w_o", "q_norm"], Full, none).unwrap();
+        projection_residency(&["w_in_fp8", "w_in_scale", "w_out_fp8", "w_out_scale"], Gdn, all).unwrap();
+        projection_residency(&["w_in_fp8", "w_in_scale", "w_o_fp8", "w_o_scale"], Full, all).unwrap();
+        // Each group alone: the selected projection E4M3 only, the other BF16 only.
+        let gdn_in: Fp8Projections = "gdn-in".parse().unwrap();
+        projection_residency(&["w_in_fp8", "w_in_scale", "w_out"], Gdn, gdn_in).unwrap();
+        projection_residency(&["w_in", "w_o"], Full, gdn_in).unwrap();
+        assert!(projection_residency(&["w_in_fp8", "w_in_scale", "w_out_fp8", "w_out_scale"], Gdn, gdn_in).is_err());
+        assert!(projection_residency(&["w_in", "w_out"], Gdn, gdn_in).is_err());
+        let attn_o: Fp8Projections = "attn-o".parse().unwrap();
+        projection_residency(&["w_in", "w_o_fp8", "w_o_scale"], Full, attn_o).unwrap();
+        projection_residency(&["w_in", "w_out"], Gdn, attn_o).unwrap();
         // Dual copies (the old decode-only E4M3 route) are refused either way.
-        for fp8 in [false, true] {
-            let error = projection_residency(&["w_in", "w_in_fp8", "w_in_scale", "w_o", "w_o_fp8", "w_o_scale"], fp8)
+        for fp8 in [none, all] {
+            let error = projection_residency(&["w_in", "w_in_fp8", "w_in_scale", "w_o", "w_o_fp8", "w_o_scale"], Full, fp8)
                 .unwrap_err().to_string();
             assert!(error.contains("BF16 and as E4M3"), "{error}");
         }
-        assert!(projection_residency(&["w_in", "w_out"], true).is_err());
-        assert!(projection_residency(&["w_in_fp8", "w_in_scale", "w_o_fp8", "w_o_scale"], false).is_err());
-        assert!(projection_residency(&["w_in_fp8", "w_out_fp8", "w_out_scale"], true).is_err());
-        assert!(projection_residency(&["w_in"], false).is_err());
+        assert!(projection_residency(&["w_in", "w_out"], Gdn, all).is_err());
+        assert!(projection_residency(&["w_in_fp8", "w_in_scale", "w_o_fp8", "w_o_scale"], Full, none).is_err());
+        assert!(projection_residency(&["w_in_fp8", "w_out_fp8", "w_out_scale"], Gdn, all).is_err());
+        assert!(projection_residency(&["w_in"], Gdn, none).is_err());
     }
 }

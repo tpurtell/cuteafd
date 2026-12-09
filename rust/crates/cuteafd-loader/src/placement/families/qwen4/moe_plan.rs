@@ -169,6 +169,11 @@ pub struct Shape {
     /// Full-attention KV record layout (`fp8`, `bf16`, `i8`, `i8:i4`, `i4`); index keys remain BF16.
     #[serde(default = "default_kv_format")]
     pub kv_format: GqaRowServingLayout,
+    /// Resident representation of the checkpoint's BF16 GDN/attention projections and LM head
+    /// (`--fp8-projections`, `--fp8-head`); the checkpoint's BF16 unless a serve configuration
+    /// opts into E4M3 copies made at load.
+    #[serde(default, skip_serializing_if = "Qwen4Representation::is_checkpoint")]
+    pub representation: Qwen4Representation,
 }
 
 impl Shape {
@@ -1020,7 +1025,8 @@ impl<'a> QwenMoe<'a> {
         );
         // The Spark service never holds the MTP layer (`service/qwen4_moe.rs::rank_plan`).
         ensure!(!s.mtp_on_sparks, "Qwen4 MoE Spark ranks never hold the MTP experts");
-        ensure!(blas_head.bf16(), "Qwen4 MoE projects its target head in BF16");
+        ensure!(blas_head.bf16() != s.representation.fp8_head,
+            "Qwen4 MoE projects its target head through the BLAS head exactly when it holds the BF16 head");
         ensure!(pending_code.len() == s.rtx, "Qwen4 MoE needs one loaded-code owner per RTX rank");
         let resolved_prefill = prefill_shape(
             s.sparks,
@@ -1423,6 +1429,20 @@ impl<'a> QwenMoe<'a> {
                 ByteCurve::fixed(core_upload_pinned, max),
                 &Activation::always(),
             )?;
+            if s.representation.fp8_projections.any() {
+                // The dense loader's one STEP_BYTES device buffer per GPU for the projections'
+                // on-GPU E4M3 quantization (`RowQuant`); the head quantizes from pinned staging.
+                add_grouped(
+                    &mut c,
+                    format!("qwen4moe.rtx{rank}.fp8-projection-load-staging"),
+                    "FP8 projection load staging".into(),
+                    Location::coordinator(rank as u8),
+                    Category::Staging,
+                    Lifetime { first: Phase::Load, last: Phase::Load },
+                    ByteCurve::fixed(crate::shared::dense_read::STEP_BYTES as u64, max),
+                    &Activation::always(),
+                )?;
+            }
             let bytes = self.pending_code[rank];
             if bytes > 0 {
                 c.components.push(Component { activation: Activation::always(), bytes: ByteCurve::fixed(bytes, max),
@@ -1468,7 +1488,7 @@ impl<'a> QwenMoe<'a> {
             &self.model.headers,
             cfg,
             s.mtp,
-            Qwen4Representation::default(),
+            s.representation,
             emb,
         )?;
         for (choice, owners) in self.profiles.iter().enumerate() {
@@ -2118,7 +2138,7 @@ impl<'a> QwenMoe<'a> {
         // The loader uses the same exact packed layouts; confirm the solver
         // chose those backing extents and not a second standalone GPU table.
         let layouts = weight_layout::coordinator_arenas(&self.model.headers, cfg,
-            &owners, s.rtx, s.mtp, Qwen4Representation::default(), emb)?;
+            &owners, s.rtx, s.mtp, s.representation, emb)?;
         let core_arenas: Vec<_> = solved.facts.allocations.iter().filter(|a|
             a.group == "weight arena" && (a.id.starts_with("qwen4/target/")
                 || a.id.starts_with("qwen4/mtp/"))).cloned().collect();
@@ -2424,6 +2444,7 @@ impl Model {
                     s.mtp && rank == 0,
                     s.kv_format,
                     !decode,
+                    s.representation.fp8_projections,
                 )?;
                 let waves = if decode { 1 } else { s.prefill_waves };
                 let terminal_rows = if slot != "decode" && s.mtp && rank == 0 {
@@ -2512,6 +2533,7 @@ impl Model {
                     true,
                     s.kv_format,
                     true,
+                    s.representation.fp8_projections,
                 )?;
                 let mtp_step = qwen_step_workspace_requests(cfg, s.prefill_rows as u64, 1, false, 0, None,
                     general_mtp, index_mtp);
@@ -3010,6 +3032,7 @@ pub(crate) mod tests {
             host_cache_bytes: None,
             mount_mode: MountMode::DirectMount,
             kv_format: GqaRowServingLayout::Fp8,
+            representation: Default::default(),
         }
     }
 
@@ -3201,10 +3224,10 @@ pub(crate) mod tests {
         let (expert, core) = kit.open_with_native_lib(false, Some(&lib))?;
         assert_eq!(expert.coordinator_identity().sm, 120);
         assert!(expert.spark_identity().is_none());
-        assert_eq!(core.workspace(64, true, true, true, true, true, GqaRowServingLayout::Fp8, false)?.0, 234_881_024);
-        let prefill = core.workspace(4096, true, true, true, true, true, GqaRowServingLayout::Fp8, true)?;
-        assert_eq!(core.workspace(64, true, true, true, true, true, GqaRowServingLayout::Fp8, true)?, prefill);
-        assert_eq!(core.workspace(128, true, true, true, true, true, GqaRowServingLayout::Fp8, true)?, prefill);
+        assert_eq!(core.workspace(64, true, true, true, true, true, GqaRowServingLayout::Fp8, false, Default::default())?.0, 234_881_024);
+        let prefill = core.workspace(4096, true, true, true, true, true, GqaRowServingLayout::Fp8, true, Default::default())?;
+        assert_eq!(core.workspace(64, true, true, true, true, true, GqaRowServingLayout::Fp8, true, Default::default())?, prefill);
+        assert_eq!(core.workspace(128, true, true, true, true, true, GqaRowServingLayout::Fp8, true, Default::default())?, prefill);
         // Requesting Spark roles without an attached Spark receipt must fail closed.
         assert!(kit.open_with_native_lib(true, Some(&lib)).is_err());
 
@@ -3275,7 +3298,7 @@ pub(crate) mod tests {
                     separate_prefill_slot: true, context_pin: Some(32_768), sequences: 1,
                     retained_marks: 1, pool_pin, resident_weight_limit: None,
                     host_cache_bytes: Some(0), mount_mode: MountMode::PushGroup,
-                    kv_format: kv,
+                    kv_format: kv, representation: Default::default(),
                 };
                 let recipe = recipe(&model, &s, sampled_budgets(&s), &expert, &core)?;
                 let solved = recipe.admit().with_context(|| format!("{kv} pool {pool_pin:?}"))?;
@@ -3361,7 +3384,7 @@ pub(crate) mod tests {
             rtx, sparks, onboard, mtp, mtp_on_sparks: false, graphs: false, live_core: false, prefill_rows, prefill_waves,
             decode_rows: DECODE_ROWS, separate_prefill_slot: true, context_pin: Some(32_768), sequences: 4,
             retained_marks: 4, pool_pin: None, resident_weight_limit: None, host_cache_bytes: Some(0),
-            mount_mode: MountMode::PushGroup, kv_format,
+            mount_mode: MountMode::PushGroup, kv_format, representation: Default::default(),
         }
     }
 
@@ -4351,7 +4374,7 @@ pub(crate) mod tests {
                 assert!(seen.insert(alloc.id.clone()), "duplicate owner {}", alloc.id);
             }
             let find = |id: &str| solved.facts.allocations.iter().find(|a| a.id == id).map(|a| a.bytes);
-            let (general, index) = core.workspace(unit_rows, true, true, true, true, true, s.kv_format, true)?;
+            let (general, index) = core.workspace(unit_rows, true, true, true, true, true, s.kv_format, true, Default::default())?;
             assert_eq!(find("qwen4moe.rtx0.prefill.activation-and-auxiliary-planes"),
                 Some(activation_and_auxiliary_planes(&cfg, unit_rows, waves, false, (unit_rows * waves) as u64, mapped,
                     general, index)));
@@ -4388,7 +4411,7 @@ pub(crate) mod tests {
             s.mount_mode = MountMode::DirectMount;
             let solved = recipe(&model, &s, sampled_budgets(&s), &expert, &core)?.admit()?;
             let find = |id: &str| solved.facts.allocations.iter().find(|a| a.id == id).map(|a| a.bytes);
-            let (general, index) = core.workspace(prefill_rows, true, true, true, true, true, s.kv_format, !decode)?;
+            let (general, index) = core.workspace(prefill_rows, true, true, true, true, true, s.kv_format, !decode, Default::default())?;
             let waves = if decode { 1 } else { prefill_waves };
             let planes = |terminal| activation_and_auxiliary_planes(&cfg, prefill_rows, waves, decode, terminal, mapped,
                 general, index);
@@ -4451,7 +4474,7 @@ pub(crate) mod tests {
             assert_eq!(independent_backing_slack(requests[..2].iter().copied())?, 2 * 1_048_576);
             assert_eq!(tail.bytes()?, independent_backing_slack(requests.iter().copied())?);
             if rtx == 1 {
-                let (general, index) = core.workspace(2752, true, true, false, true, true, s.kv_format, true)?;
+                let (general, index) = core.workspace(2752, true, true, false, true, true, s.kv_format, true, Default::default())?;
                 assert_eq!(*requests,
                     qwen_step_workspace_requests(&cfg, 2752, 1, false, 0, None, general, index).non_table_requests());
             }
@@ -5681,7 +5704,7 @@ pub(crate) mod tests {
         }
 
         // 2. Unused PLE gather workspace is omitted from MTP-only prefill workspace.
-        let (general, index) = core.workspace(4096, true, true, false, true, true, GqaRowServingLayout::Fp8, true)?;
+        let (general, index) = core.workspace(4096, true, true, false, true, true, GqaRowServingLayout::Fp8, true, Default::default())?;
         let expected_no_ple = qwen_step_workspace_requests(&cfg, 4096, 1, false, 0, None, general, index).non_table_bytes();
         let with_ple = qwen_step_workspace_requests(&cfg, 4096, 1, false, 0, Some(128), general, index).non_table_bytes();
         assert_eq!(find(&solved_small, "qwen4moe.rtx0.mtp.prefill-step-workspace"), Some(expected_no_ple));

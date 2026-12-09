@@ -117,6 +117,14 @@ pub(crate) struct EngineArgs {
     /// --fp8-prefill-w8a8). Default false: checkpoint BF16.
     #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
     pub fp8_decode: bool,
+    /// Qwen4 MoE: the projection groups held as E4M3 copies made at load
+    /// (FP32 128x128 block scales, the checkpoint FP8 modules' format) instead
+    /// of the checkpoint's BF16: `all`, `none`, or a comma list of gdn-in
+    /// (GDN in_proj_qkv/z/b/a), gdn-out (GDN out_proj), attn-in (attention
+    /// q/k/v/indexer projections), attn-o (attention o_proj); target and MTP
+    /// layers alike. Default: the checkpoint's BF16 (`none`).
+    #[arg(long, conflicts_with = "fp8_decode")]
+    pub fp8_projections: Option<cuteafd_loader::families::qwen4::resident::Fp8Projections>,
     /// With --fp8-decode: prefill programs quantize their activations too
     /// (E4M3 per row and 128-K block; the GDN in-projection stays W8A16).
     #[arg(long, default_value_t = false, action = clap::ArgAction::Set, requires = "fp8_decode")]
@@ -309,6 +317,15 @@ pub(super) fn check_draft_target(architecture: Qwen4Architecture, args: &EngineA
 }
 
 impl EngineArgs {
+    /// The resident representation of the checkpoint's BF16 projections and head.
+    pub(super) fn representation(&self) -> cuteafd_loader::families::qwen4::resident::Qwen4Representation {
+        use cuteafd_loader::families::qwen4::resident::{Fp8Projections, Qwen4Representation};
+        Qwen4Representation {
+            fp8_projections: self.fp8_projections.unwrap_or(Fp8Projections::uniform(self.fp8_decode)),
+            fp8_head: self.mtp_fp8_head,
+        }
+    }
+
     fn flash_decode_shape(&self, checkpoint: &Checkpoint, experts: Option<&cuteafd_loader::OfficialV41Catalog>,
         prefill: cuteafd_loader::serving_capacity::prefill_waves::PrefillPlan, decode_rows: usize)
         -> cuteafd_loader::families::qwen4::FlashDecodeShape {
@@ -464,10 +481,9 @@ fn validate_moe_startup_args_for(
             host_embedding_qualification::require_graphless(args)?;
         }
     }
-    ensure!(
-        !args.fp8_decode && !args.fp8_prefill_w8a8 && !args.mtp_fp8_head,
-        "Qwen4 MoE core projections and shared lm_head are BF16-only; disable --fp8-decode / --mtp-fp8-head"
-    );
+    // The checkpoint keeps these modules BF16; E4M3 copies made at load are opt-in per group.
+    let representation = args.representation();
+    ensure!(!args.fp8_prefill_w8a8, "Qwen4 MoE FP8 projections prefill W8A16 (--fp8-prefill-w8a8 is unqualified)");
     let mut devices = vec![args.device];
     if let Some(peer) = args.split_device {
         ensure!(peer != args.device, "Qwen4 MoE dual devices must differ");
@@ -588,6 +604,7 @@ fn validate_moe_startup_args_for(
         host_cache_bytes,
         mount_mode,
         kv_format: args.kv_format,
+        representation,
     };
     Ok(MoeStartupPlan { shape, encoder, decode_rows, prefill, mtp, devices })
 }
@@ -779,6 +796,7 @@ mod weight_representation_tests {
                     host_cache_bytes: Some(0),
                     mount_mode: MountMode::PushGroup,
                     kv_format: cuteafd_core::GqaRowServingLayout::Fp8,
+                    representation: Default::default(),
                 };
                 let host: QwenHost = host_owners(&cfg, &shape, &mapped, 0, memory, 32_768, sparks > 0)?;
                 let pool_pages = 32_768usize / engine::UNIT_ROWS;
@@ -1081,11 +1099,32 @@ mod weight_representation_tests {
             );
         }
 
-        // Negative: BF16-only core/head flags, host embedding, non-layer attention, 1-GPU layers, shared-only, partial layers,
+        // Positive 5: FP8 copies of the checkpoint's BF16 projection groups and head, opt-in per group.
+        use cuteafd_loader::families::qwen4::resident::Fp8Projections;
+        let local_plan = |extra: &[&str]| -> Result<MoeStartupPlan> {
+            let parsed = args(&[&["--local-experts", "--prefill-rows", "128"][..], extra].concat())?;
+            validate_moe_startup_args(&parsed, &cfg, MountMode::DirectMount)
+        };
+        assert!(local_plan(&[])?.shape.representation.is_checkpoint());
+        for (extra, projections, head) in [
+            (&["--fp8-decode", "true"][..], Fp8Projections::ALL, false),
+            (&["--fp8-projections", "all"][..], Fp8Projections::ALL, false),
+            (&["--fp8-projections", "none", "--mtp-fp8-head", "true"][..], Fp8Projections::NONE, true),
+            (&["--fp8-projections", "gdn-out,attn-in"][..],
+                Fp8Projections { gdn_out: true, attn_in: true, ..Fp8Projections::NONE }, false),
+            (&["--mtp", "1", "--mtp-fp8-head", "true"][..], Fp8Projections::NONE, true),
+        ] {
+            let representation = local_plan(extra)?.shape.representation;
+            assert_eq!((representation.fp8_projections, representation.fp8_head), (projections, head), "{extra:?}");
+        }
+        // Group lists conflict with the uniform switch; unknown groups and the W8A8 prefill switch are refused.
+        assert!(args(&["--local-experts", "--fp8-decode", "true", "--fp8-projections", "all"]).is_err());
+        assert!(args(&["--local-experts", "--fp8-projections", "gdn"]).is_err());
+        assert!(local_plan(&["--fp8-decode", "true", "--fp8-prefill-w8a8", "true"]).is_err());
+
+        // Negative: host embedding, non-layer attention, 1-GPU layers, shared-only, partial layers,
         // unsupported prefill unit, local multi-wave, reserve-exceeding Spark waves, no experts
         for bad in [
-            &["--local-experts", "--fp8-decode", "true"][..],
-            &["--local-experts", "--mtp", "1", "--mtp-fp8-head", "true"][..],
             &["--local-experts", "--embedding-placement", "host"][..],
             &["--local-experts", "--attention-placement", "heads"][..],
             &["--local-experts", "--attention-placement", "layers"][..],
@@ -1296,6 +1335,8 @@ impl Opened {
         if self.cfg.architecture == Qwen4Architecture::Moe {
             return self.with_moe_engine_media(args, media, body);
         }
+        ensure!(args.fp8_projections.is_none(),
+            "--fp8-projections selects Qwen4 MoE projection groups; Qwen 3.8 Flash Next uses --fp8-decode");
         let requested = cuteafd_loader::placement::attention::parse(&args.attention_placement).map_err(anyhow::Error::msg)?;
         let selected = if args.split_device.is_some() {
             ensure!(requested.is_none() || requested == Some(cuteafd_loader::placement::AttentionPlacement::Layers),
@@ -1382,7 +1423,8 @@ impl Opened {
         let stream = stream_owner.raw;
         let started = Instant::now();
         let loader = weights::Qwen4Loader { library: &self.library, checkpoint: &self.checkpoint,
-            fp8_decode: args.fp8_decode, fp8_scales: args.fp8_scales, stream,
+            fp8_projections: cuteafd_loader::families::qwen4::resident::Fp8Projections::uniform(args.fp8_decode),
+            fp8_scales: args.fp8_scales, stream,
             dense: std::rc::Rc::new(crate::shared::experts::rtx::dense::DenseLoad::mount(&self.library)), arenas: None };
         let source = self.embed_source()?;
         cuteafd_bench::context::set_resolved("mtp", &if with_mtp { args.mtp.min(engine::DECODE_ROWS - 1) } else { 0 }.to_string());
@@ -1432,9 +1474,8 @@ impl Opened {
         };
         let resident = model.bytes();
         // One resident representation per selectable weight, as the plan accounts for it.
-        let (projections, head) = model.check_single_residency(args.fp8_decode, args.mtp_fp8_head)?;
-        let selection = cuteafd_loader::families::qwen4::resident::Qwen4Representation {
-            fp8_projections: args.fp8_decode, fp8_head: args.mtp_fp8_head };
+        let selection = args.representation();
+        let (projections, head) = model.check_single_residency(selection.fp8_projections, selection.fp8_head)?;
         let plan = cuteafd_loader::families::qwen4::resident::resident_bytes(&self.cfg, layers, model.mtp.is_some(),
             selection);
         ensure!(projections == plan.projections && head == plan.head,
@@ -1789,7 +1830,7 @@ impl Opened {
                 });
             }
         }
-        let head = crate::shared::target_head::TargetHead::configured().blas_head(true);
+        let head = crate::shared::target_head::TargetHead::configured().blas_head(!plan.shape.representation.fp8_head);
         let encoders = if let Some(enc) = plan.encoder.clone() {
             encoder::QwenEncoders {
                 candidates: vec![enc],
@@ -1977,16 +2018,17 @@ impl Opened {
             .collect::<Result<Vec<_>>>()?;
         let rank_pairs: Vec<(Device<'_>, *mut std::ffi::c_void)> =
             devices.iter().copied().zip(streams.iter().map(|s| s.raw)).collect();
+        let representation = plan.shape.representation;
         let loader = weights::Qwen4Loader {
             library: &self.library,
             checkpoint: &self.checkpoint,
-            fp8_decode: false,
+            fp8_projections: representation.fp8_projections,
             fp8_scales: args.fp8_scales,
             stream: streams[0].raw,
             dense: std::rc::Rc::new(crate::shared::experts::rtx::dense::DenseLoad::mount(&self.library)),
             arenas: None,
         };
-        let loader = loader.with_arenas(&self.cfg, owners, &rank_pairs, plan.mtp, false, gpu_embedding)?;
+        let loader = loader.with_arenas(&self.cfg, owners, &rank_pairs, plan.mtp, representation.fp8_head, gpu_embedding)?;
         let started = Instant::now();
         let (embedding, model_weights) = match push_policy {
             PushPolicy::Required => {
@@ -1994,7 +2036,7 @@ impl Opened {
                 let planning = weights::Qwen4Loader { dense: load.clone(), ..loader.clone() };
                 let model_weights = {
                     let _scope = cuteafd_ffi::memory_ledger::scope("weights");
-                    planning.model_placed(&self.cfg, owners, &rank_pairs, plan.mtp, false)?
+                    planning.model_placed(&self.cfg, owners, &rank_pairs, plan.mtp, representation.fp8_head)?
                 };
                 let ((embedding, ()), mut records) = crate::shared::experts::rtx::dense::recording(|| {
                     crate::shared::token_io::TokenEmbedding::load_with(
@@ -2030,7 +2072,7 @@ impl Opened {
                     || {
                         let _scope = cuteafd_ffi::memory_ledger::scope("weights");
                         let _operation = cuteafd_ffi::memory_ledger::load_diagnostic::operation("core-direct-mount");
-                        loader.model_placed(&self.cfg, owners, &rank_pairs, plan.mtp, false)
+                        loader.model_placed(&self.cfg, owners, &rank_pairs, plan.mtp, representation.fp8_head)
                     },
                     |name, bytes| loader.embedding_allocation(name, bytes),
                 )?
@@ -2049,12 +2091,12 @@ impl Opened {
             tracing::info!(bytes = exec.embedding_bytes, devices = ?plan.devices, push_policy = ?push_policy,
                 "Qwen4 MoE qualification: pinned owner, portable aliases, committed landing and core arenas verified");
         }
-        let (projections, head) = model_weights.check_single_residency(false, false)?;
+        let (projections, head) = model_weights.check_single_residency(representation.fp8_projections, representation.fp8_head)?;
         let expected = cuteafd_loader::families::qwen4::resident::resident_bytes(
             &self.cfg,
             self.cfg.layers,
             plan.mtp,
-            cuteafd_loader::families::qwen4::resident::Qwen4Representation::default(),
+            representation,
         );
         ensure!(
             projections == expected.projections && head == expected.head,
@@ -2063,7 +2105,9 @@ impl Opened {
         tracing::info!(
             layers = self.cfg.layers,
             elapsed_ms = started.elapsed().as_millis() as u64,
-            "Qwen4 MoE coordinator BF16 weights resident"
+            fp8_projections = %representation.fp8_projections,
+            fp8_head = representation.fp8_head,
+            "Qwen4 MoE coordinator weights resident (checkpoint BF16 except the selected E4M3 copies)"
         );
         let ple = match self.cfg.ple_layers.first().copied().filter(|&layer| layer < self.cfg.layers) {
             Some(layer) => Some(devices[owners[layer]].run(|| {

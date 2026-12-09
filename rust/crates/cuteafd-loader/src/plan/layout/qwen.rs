@@ -74,10 +74,10 @@ fn resident(checkpoint: &crate::plan::Checkpoint, mtp: bool,
     crate::families::qwen4::weight_layout::single_arena_bytes(checkpoint, &cfg, cfg.layers, mtp,
         representation, 0).ok()?;
     Some(vec![vec![
-        ("target incl PLE projections".into(), if representation.fp8_projections { "fp8+bf16+f32" } else { "bf16+f32" }.into(), bytes.target_bytes),
+        ("target incl PLE projections".into(), if representation.fp8_projections.any() { "fp8+bf16+f32" } else { "bf16+f32" }.into(), bytes.target_bytes),
         ("embedding".into(), "bf16".into(), bytes.embedding_bytes),
         ("lm_head".into(), if representation.fp8_head { "fp8-row128" } else { "bf16" }.into(), bytes.head_bytes),
-        ("speculator".into(), if representation.fp8_projections { "fp8+bf16+f32" } else { "bf16+f32" }.into(), bytes.mtp_bytes),
+        ("speculator".into(), if representation.fp8_projections.any() { "fp8+bf16+f32" } else { "bf16+f32" }.into(), bytes.mtp_bytes),
     ]])
 }
 
@@ -100,7 +100,7 @@ fn single_layout(report: &mut PlanReport, model: &dyn super::super::FamilyModel,
                 && crate::families::qwen4::FlashDecodeShape::has_qualified_ple(checkpoint),
             kv: options.qwen_kv, decode_rows: u64::from(report.decode_rows), prefill_rows: shape.prefill_rows,
             prefill_waves: options.prefill_waves, slots: shape.concurrency, mtp_depth: options.native_mtp_layers,
-            fp8_projections: options.qwen_representation.fp8_projections, fp8_head: options.qwen_representation.fp8_head,
+            fp8_projections: options.qwen_representation.fp8_projections.any(), fp8_head: options.qwen_representation.fp8_head,
         };
         let live = decode.live(options.decode_graph_buckets, options.decode_graphs, options.qwen_exact_packing,
             |name| manifest["programs"].as_array().is_some_and(|rows| rows.iter().any(|row| row["name"].as_str() == Some(name))));

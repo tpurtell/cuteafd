@@ -34,7 +34,8 @@ impl<'a> PleTable<'a> {
         admitted: Option<&cuteafd_loader::formats::mapped_preload::MappedPlacement>) -> Result<Self> {
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("ple");
         let _operation = cuteafd_ffi::memory_ledger::load_diagnostic::operation("ple-mapping");
-        let loader = super::weights::Qwen4Loader { library, checkpoint, fp8_decode: false,
+        let loader = super::weights::Qwen4Loader { library, checkpoint,
+            fp8_projections: cuteafd_loader::families::qwen4::resident::Fp8Projections::NONE,
             fp8_scales: crate::shared::fp8_linear::Fp8Scales::Amax, stream: std::ptr::null_mut(),
             dense: std::rc::Rc::new(crate::shared::experts::rtx::dense::DenseLoad::mount(library)), arenas: None };
         let prefix = format!("{}layers.{layer}.ple.ple_embedding.", super::weights::PREFIX);

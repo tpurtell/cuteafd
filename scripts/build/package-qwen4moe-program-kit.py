@@ -133,10 +133,21 @@ LIVE_CORE_BASES = frozenset(
 LIVE_CORE_SET = EXPECTED_CORE_SET | {f"{name}_live" for name in LIVE_CORE_BASES}
 LIVE_BMS_CORE_SET = LIVE_CORE_SET | EXPECTED_BMS_CORE_SET
 LIVE_BMS_RHT128_CORE_SET = LIVE_BMS_CORE_SET | EXPECTED_RHT128_CORE_SET
-VALID_EXACT_CORE_SETS = (EXPECTED_CORE_SET, BMS_CORE_SET, BMS_RHT128_CORE_SET)
-VALID_LIVE_CORE_SETS = (LIVE_CORE_SET, LIVE_BMS_CORE_SET, LIVE_BMS_RHT128_CORE_SET)
+# Opt-in FP8 copies of the checkpoint's BF16 projections and head (qwen4moe_core.FP8_CORE_STEMS):
+# a complete group or none, with live twins for the decode capacities in live kits.
+FP8_PROJECTION_STEMS = ("gdn_w8", "gdn_w8in", "gdn_w8out", "attn_projection_w8", "attn_o_w8")
+EXPECTED_FP8_CORE_SET = frozenset(
+    {"qwen4moe_head_fp8"}
+    | {f"qwen4moe_{stem}_m{cap}" for stem in FP8_PROJECTION_STEMS for cap in (64, 128, 4096)}
+)
+LIVE_FP8_CORE_BASES = frozenset(f"qwen4moe_{stem}_m{cap}" for stem in FP8_PROJECTION_STEMS for cap in (64, 128))
+LIVE_FP8_CORE_SET = EXPECTED_FP8_CORE_SET | {f"{name}_live" for name in LIVE_FP8_CORE_BASES}
+_EXACT_BASE_SETS = (EXPECTED_CORE_SET, BMS_CORE_SET, BMS_RHT128_CORE_SET)
+_LIVE_BASE_SETS = (LIVE_CORE_SET, LIVE_BMS_CORE_SET, LIVE_BMS_RHT128_CORE_SET)
+VALID_EXACT_CORE_SETS = (*_EXACT_BASE_SETS, *(s | EXPECTED_FP8_CORE_SET for s in _EXACT_BASE_SETS))
+VALID_LIVE_CORE_SETS = (*_LIVE_BASE_SETS, *(s | LIVE_FP8_CORE_SET for s in _LIVE_BASE_SETS))
 LIVE_CORE_COUNTS = frozenset(len(s) for s in VALID_LIVE_CORE_SETS)
-ALL_CORE_NAMES_SET = LIVE_BMS_RHT128_CORE_SET
+ALL_CORE_NAMES_SET = LIVE_BMS_RHT128_CORE_SET | LIVE_FP8_CORE_SET
 LIVE_ROWS_OPERAND = {"name": "live_rows_ptr", "dtype": "int32", "shape": "[1]", "role": "in"}
 
 
@@ -408,7 +419,8 @@ def bind_live_core(core_by_name: dict[str, dict], entries: list[dict]) -> None:
         core["record_json"] = canonical_json_bytes(record).decode("utf-8")
         core["entry"] = entry
         core["object_sha256"] = validate_sha256(record.get("object_sha256"), f"{name}: object_sha256")
-    for base_name in LIVE_CORE_BASES:
+    live_bases = LIVE_CORE_BASES | (LIVE_FP8_CORE_BASES if "qwen4moe_head_fp8" in core_by_name else frozenset())
+    for base_name in sorted(live_bases):
         name = f"{base_name}_live"
         base, live = core_by_name[base_name], core_by_name[name]
         require(live["capacity_rows"] == base["capacity_rows"]

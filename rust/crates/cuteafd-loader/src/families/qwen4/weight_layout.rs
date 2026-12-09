@@ -125,7 +125,7 @@ impl<'a> Requests<'a> {
         self.one(format!("{p}.input_mix_weight_up.weight"), false)
     }
     fn layer(&mut self, cfg: &Qwen4Config, p: &str, attention: Qwen4Attention, ple: bool,
-        fp8: bool) -> Result<()> {
+        fp8: resident::Fp8Projections) -> Result<()> {
         for site in ["attn_hyper_connection", "mlp_hyper_connection"] {
             self.hc(&format!("{p}.{site}"), true)?;
         }
@@ -135,8 +135,8 @@ impl<'a> Requests<'a> {
                 for n in ["conv1d.weight", "A_log", "dt_bias"] { self.one(format!("{a}.{n}"), true)?; }
                 self.one(format!("{a}.norm.weight"), false)?;
                 self.rows(["in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a"].map(|n|
-                    format!("{a}.{n}.weight")).to_vec(), 0, fp8)?;
-                self.rows(vec![format!("{a}.out_proj.weight")], 0, fp8)?;
+                    format!("{a}.{n}.weight")).to_vec(), 0, fp8.gdn_in)?;
+                self.rows(vec![format!("{a}.out_proj.weight")], 0, fp8.gdn_out)?;
             }
             Qwen4Attention::Full => {
                 let a = format!("{p}.self_attn");
@@ -144,8 +144,8 @@ impl<'a> Requests<'a> {
                     self.one(format!("{a}.{n}.weight"), false)?;
                 }
                 self.rows(["q_proj", "k_proj", "v_proj", "indexer.index_qk_proj"].map(|n|
-                    format!("{a}.{n}.weight")).to_vec(), 0, fp8)?;
-                self.rows(vec![format!("{a}.o_proj.weight")], 0, fp8)?;
+                    format!("{a}.{n}.weight")).to_vec(), 0, fp8.attn_in)?;
+                self.rows(vec![format!("{a}.o_proj.weight")], 0, fp8.attn_o)?;
             }
         }
         self.one(format!("{p}.mlp.gate.weight"), false)?;
@@ -417,7 +417,7 @@ mod tests {
         let embedding = embedding_table_bytes(&checkpoint)?;
         assert_eq!(embedding, cfg.vocab_size * cfg.hidden * 2);
         for fp8_projections in [false, true] { for fp8_head in [false, true] { for mtp in [false, true] {
-            let selected = resident::Qwen4Representation { fp8_projections, fp8_head };
+            let selected = resident::Qwen4Representation { fp8_projections: resident::Fp8Projections::uniform(fp8_projections), fp8_head };
             for device_embedding in [0, embedding] {
                 let layouts = coordinator_arenas(&checkpoint, &cfg, &vec![0; cfg.layers], 1, mtp, selected, device_embedding)?;
                 assert_eq!(layouts.len(), 1 + usize::from(mtp));
@@ -441,7 +441,7 @@ mod tests {
     fn named_layout_preserves_placement_head_scope_formats_and_padding() -> Result<()> {
         let (_dir, checkpoint, cfg) = checkpoint();
         for fp8_projections in [false, true] { for fp8_head in [false, true] {
-            let selected = resident::Qwen4Representation { fp8_projections, fp8_head };
+            let selected = resident::Qwen4Representation { fp8_projections: resident::Fp8Projections::uniform(fp8_projections), fp8_head };
             for owners in [vec![0, 0], vec![0, 1], vec![1, 0]] {
                 let ranks = 1 + usize::from(owners.contains(&1));
                 for mtp in [false, true] {
@@ -494,7 +494,7 @@ mod tests {
         let tail = |bytes: u64| bytes.div_ceil(2 << 20) * (2 << 20) - bytes;
         let embedding = embedding_table_bytes(&checkpoint)?;
         for fp8_projections in [false, true] { for fp8_head in [false, true] { for device_embedding in [false, true] {
-            let selected = resident::Qwen4Representation { fp8_projections, fp8_head };
+            let selected = resident::Qwen4Representation { fp8_projections: resident::Fp8Projections::uniform(fp8_projections), fp8_head };
             let r = resident::checkpoint_resident_bytes(&checkpoint, &cfg, cfg.layers, true, selected)?;
             let table = if device_embedding { embedding } else { 0 };
             let embed = if device_embedding { r.embedding_bytes } else { 0 };

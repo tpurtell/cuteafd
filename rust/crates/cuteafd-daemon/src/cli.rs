@@ -637,6 +637,10 @@ pub(crate) struct PlanArgs {
     /// Qwen projection residency for --layout.
     #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
     pub(crate) fp8_decode: bool,
+    /// Qwen4 MoE projection groups held as E4M3 for --layout: `all`, `none`, or a comma list of
+    /// gdn-in, gdn-out, attn-in, attn-o (`--fp8-decode true` is `all`).
+    #[arg(long, conflicts_with = "fp8_decode")]
+    pub(crate) fp8_projections: Option<cuteafd_loader::families::qwen4::resident::Fp8Projections>,
     /// Qwen head residency for --layout.
     #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
     pub(crate) mtp_fp8_head: bool,
