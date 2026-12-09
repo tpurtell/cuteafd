@@ -276,8 +276,11 @@ class Adapter:
         self.prompts = [ids.reshape(-1).to(torch.int64) for ids in prompts]
         self._all = ["embed", *[self._unit(i) for i in range(self.layers)], "head", self._unit(self.layers)]
         self._units = list(self._all if units is None else units)
-        if [unit for unit in self._all if unit in self._units] != self._units or self._units[:1] != ["embed"]:
-            raise ValueError("units must start at the embedding and keep the causal order")
+        if not self._units or self._units != self._all[:len(self._units)]:
+            # A sparse subset would feed a layer the wrong boundary, and a preflight prefix built
+            # from it would run units outside the scope.
+            raise ValueError(f"units must be a causal prefix of the checkpoint's units, starting at the "
+                             f"embedding with no unit skipped: {self._units[:6]}")
         self._roles, self._owned = self._assign_roles()
 
     # The layer graph.
@@ -503,7 +506,7 @@ class Adapter:
         kind (late in the release: nearly the whole decoder), which is the preflight a full run
         starts with. A pilot's prefix stays inside the pilot; ``standalone_checks`` then covers the
         clamped kinds past it."""
-        kinds, last = set(), 0
+        kinds, last = set(), -1          # an embedding-only scope has no layer to represent
         for index in self._decoder_layers():
             if self._kind(index) not in kinds:
                 kinds.add(self._kind(index))
@@ -536,16 +539,17 @@ class Adapter:
         """One clamped MoE layer without its causal input: staged expert math against the reference.
 
         No boundary exists for a late layer in a pilot, so the MLP input is constructed: seeded
-        normal rows, scaled up by doublings until the limit provably acts on both the routed experts
-        and the shared expert (counted on the pre-clamp factors; the probe fails if either count
-        stays zero). On that one input the staged path (the bank, ``_Experts.forward`` and the
+        normal rows, scaled up by doublings until every limit the layer configures provably acts
+        (the routed and the shared limit are independent: each configured one is counted on its own
+        pre-clamp factors, and the probe fails if a configured limit's count stays zero; a limit
+        that is not configured is not probed and reports None). On that one input the staged path (the bank, ``_Experts.forward`` and the
         ordered reduction, plus the shared expert) must meet the reference sum within
         ``reference_bar``, and the limit must change the result. Only the routed experts' read
         groups are read."""
         c, unit = self.config, self._unit(index)
         routed_limit, shared_limit = c.swiglu_limits(index, self.numerics.swiglu_limit)
-        if routed_limit is None or shared_limit is None:
-            raise ValueError(f"{unit}: the clamped probe expects a routed and a shared SwiGLU limit")
+        if routed_limit is None and shared_limit is None:
+            raise ValueError(f"{unit}: the clamped probe needs a configured SwiGLU limit")
         context = calibrate.UnitContext(unit, device, None, None)
         plan = self.read_plan(unit)
         with self.source.open(plan[:1], scratch / "core") as prefetcher, prefetcher.take(plan[0].id) as lease:
@@ -574,20 +578,23 @@ class Adapter:
             bank = calibrate.ExpertBank(iter([(x, ids, gamma, near, near_gamma)]), tokens=len(x), width=self.width,
                                         experts=spec.count, top_k=spec.top_k, device=device,
                                         input_dtype=spec.input_dtype, minimum=0)
-            routed_active = 0
-            for expert in ids.unique().tolist():
-                gate, up, _ = block.expert(expert)
-                rows = x[bank.natural(expert)[0]]
-                routed_active += active(ops.linear(rows, gate), ops.linear(rows, up), routed_limit)
+            routed_active = shared_active = None
+            if routed_limit is not None:
+                routed_active = 0
+                for expert in ids.unique().tolist():
+                    gate, up, _ = block.expert(expert)
+                    rows = x[bank.natural(expert)[0]]
+                    routed_active += active(ops.linear(rows, gate), ops.linear(rows, up), routed_limit)
             p = "mlp.shared_experts."
-            shared_active = active(ops.linear(x, w[p + "gate_proj.weight"]), ops.linear(x, w[p + "up_proj.weight"]),
-                                   shared_limit)
-            if routed_active and shared_active:
+            if shared_limit is not None:
+                shared_active = active(ops.linear(x, w[p + "gate_proj.weight"]),
+                                       ops.linear(x, w[p + "up_proj.weight"]), shared_limit)
+            if routed_active != 0 and shared_active != 0:      # None: that limit is not configured
                 break
             scale *= 2.0
         else:
-            raise ValueError(f"{unit}: the clamped probe could not make both SwiGLU limits act "
-                             f"(routed {routed_active}, shared {shared_active})")
+            raise ValueError(f"{unit}: the clamped probe could not make every configured SwiGLU limit act "
+                             f"(clamp-active counts: routed {routed_active}, shared {shared_active})")
         buffers, workspace = encode.GatherBuffers.allocate(spec, device), math.workspace(device)
 
         def staged(expert, rows):

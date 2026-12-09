@@ -88,7 +88,7 @@ def test_units_roles_and_modules_follow_the_config(adapter):
         + r")\.(?:gate_proj|up_proj|down_proj)$"]
     with pytest.raises(ValueError, match="plain package"):
         ling3.Adapter(adapter.source, [], core_widths=(8, 6))
-    with pytest.raises(ValueError, match="causal order"):
+    with pytest.raises(ValueError, match="causal prefix"):
         ling3.Adapter(adapter.source, [], units=["layer-00"])
     with pytest.raises(ValueError, match="no MC views"):
         adapter.view_config("original", {}, "model.safetensors.index.json")
@@ -521,6 +521,51 @@ def test_reference_forward_preflight_passes_and_keeps_the_heldout_boundaries(sna
         assert len(journaling.RecordStore.load(tmp_path / "heldout" / unit)) == 3
 
 
+def test_a_sparse_or_reordered_scope_is_refused_not_widened(snapshot, tmp_path):
+    """(#1469 1) ``embed, layer-00, layer-04`` once became a preflight over layers 0-4, outside the scope."""
+    source = sourcing.SnapshotSource(snapshot)
+    for units in (["embed", "layer-00", "layer-04"], ["embed", "layer-01"], ["embed", "layer-01", "layer-00"],
+                  ["embed", "layer-00", "head"], ["layer-00", "layer-01"], []):
+        with pytest.raises(ValueError, match="causal prefix of the checkpoint's units"):
+            ling3.Adapter(source, [], units=units)
+        with pytest.raises(ValueError, match="causal prefix of the checkpoint's units"):
+            preflight.run(ling3.Adapter, source, probes(), tmp_path / "-".join(units or ["none"]), device="cpu",
+                          scope=units)
+        assert not (tmp_path / "-".join(units or ["none"]) / "preflight.json").exists()
+    everything = ling3.Adapter(source, []).units()
+    for length in range(1, len(everything) + 1):
+        prefix = ling3.Adapter(source, [], units=everything[:length])
+        assert prefix.units() == everything[:length] and set(prefix.preflight_units()) <= set(everything[:length])
+
+
+def test_the_clamped_probe_takes_each_configured_limit_on_its_own(snapshot, tmp_path, monkeypatch):
+    """(#1469 2) The config sets the routed and the shared limit independently: a one-sided clamp is valid."""
+    source = sourcing.SnapshotSource(snapshot)
+    one_sided = {4: (None, tiny.LIMIT), 5: (tiny.LIMIT, None)}
+    monkeypatch.setattr(ops.Geometry, "swiglu_limits",
+                        lambda self, index, mode: one_sided.get(index, (None, None)) if mode == "vllm" else (None, None))
+    pilot = ling3.Adapter(source, [], units=["embed", "layer-00", "layer-01"])
+    assert pilot._kind(4) == (False, True, False, True) and pilot._kind(5) == (True, True, True, False)
+    shared_only, routed_only = pilot.standalone_checks(tmp_path / "one-sided", "cpu")
+    assert (shared_only["unit"], routed_only["unit"]) == ("layer-04", "layer-05")
+    assert shared_only["routed_clamp_active"] is None and shared_only["shared_clamp_active"] > 0
+    assert routed_only["routed_clamp_active"] > 0 and routed_only["shared_clamp_active"] is None
+    for row in (shared_only, routed_only):
+        assert 0 <= row["nmse"] <= row["bar"] and row["clamp_effect_nmse"] > 0
+    # Staged math is still held to the reference on the one-sided routed clamp.
+    activate = ling3._Workspace.activate
+    monkeypatch.setattr(ling3._Workspace, "activate",
+                        lambda self, chunk, restored, limit: activate(self, chunk, restored, None))
+    with pytest.raises(ValueError, match="layer-05: the clamped probe's staged path differs from the reference"):
+        pilot.standalone_checks(tmp_path / "staged", "cpu")
+    # Fail closed only for a configured limit that never acts: here the shared one of layer 4.
+    monkeypatch.setattr(ling3._Workspace, "activate", activate)
+    one_sided[4] = (None, 1e30)
+    monkeypatch.setattr(ling3, "CLAMP_PROBE_DOUBLINGS", 0)
+    with pytest.raises(ValueError, match=r"layer-04: .*every configured SwiGLU limit act .*routed None, shared 0"):
+        pilot.standalone_checks(tmp_path / "never", "cpu")
+
+
 def test_a_pilot_scoped_preflight_probes_the_clamped_layers_standalone(snapshot, tmp_path, monkeypatch):
     """The early pilot's prerequisite: its own prefix, plus one bounded probe per clamped kind past it."""
     source = sourcing.SnapshotSource(snapshot)
@@ -549,7 +594,7 @@ def test_a_pilot_scoped_preflight_probes_the_clamped_layers_standalone(snapshot,
     monkeypatch.undo()
     monkeypatch.setattr(ling3, "CLAMP_PROBE_DOUBLINGS", 0)
     monkeypatch.setattr(ops.Geometry, "swiglu_limits", lambda self, index, mode: (1e30, 1e30) if index >= 4 else (None, None))
-    with pytest.raises(ValueError, match="could not make both SwiGLU limits act"):
+    with pytest.raises(ValueError, match="could not make every configured SwiGLU limit act"):
         ling3.Adapter(source, [], units=pilot).standalone_checks(tmp_path / "unreachable", "cpu")
 
 
@@ -723,11 +768,29 @@ def test_a_pilot_over_the_leading_layers_is_not_a_package_and_an_mc_recipe_is_re
     scoped = tmp_path / "scoped"
     tiny.prepare(scoped, monkeypatch.setattr)
     receipt = cli.preflight(scoped_recipe, scoped, device="cpu", layers=2)
-    assert receipt["units"] == ["embed", "layer-00", "layer-01"] and len(receipt["standalone"]) == 2
+    assert receipt["units"] == receipt["scope"] == ["embed", "layer-00", "layer-01"] and len(receipt["standalone"]) == 2
     assert cli.run(scoped_recipe, scoped, device="cpu", layers=2, budgets=tiny.BUDGETS)["status"] == "pilot"
     for longer in (dict(layers=4), dict()):
         with pytest.raises(ValueError, match="scoped to a shorter pass"):
             cli.run(scoped_recipe, scoped, device="cpu", budgets=tiny.BUDGETS, **longer)
+    # (#1469 3) Pilots of 3 and 4 layers share the representative prefix embed + layers 0-2 (layer 3 is
+    # layer 1's kind), so the prefix alone cannot tell them apart: the receipt's recorded scope does.
+    source = sourcing.SnapshotSource(snapshot)
+    three, four = (ling3.Adapter(source, [], units=["embed", *[f"layer-{i:02d}" for i in range(n)]]) for n in (3, 4))
+    assert three.preflight_units() == four.preflight_units() == ["embed", "layer-00", "layer-01", "layer-02"]
+    same_recipe = cli.Recipe.load(tiny.write_recipe(tmp_path / "same.toml", snapshot, tmp_path / "same-output"))
+    same = tmp_path / "same"
+    tiny.prepare(same, monkeypatch.setattr)
+    receipt = cli.preflight(same_recipe, same, device="cpu", layers=3)
+    assert receipt["units"] == three.preflight_units() and receipt["scope"] == three.units()
+    with pytest.raises(ValueError, match=r"scoped to a shorter pass: it lacks \['layer-03'\]"):
+        cli.run(same_recipe, same, device="cpu", layers=4, budgets=tiny.BUDGETS)
+    with pytest.raises(ValueError, match="scoped to a shorter pass"):
+        cli.verify(same_recipe, same, device="cpu", layers=4)
+    assert not (tmp_path / "same-output").exists() or not list((tmp_path / "same-output").iterdir())
+    assert cli.run(same_recipe, same, device="cpu", layers=3, budgets=tiny.BUDGETS)["units"] == three.units()
+    # An unscoped (whole-prefix) receipt carries no scope and admits any pilot, as before.
+    assert "scope" not in json.loads((root / "preflight.json").read_text())
     mc = cli.Recipe.load(tiny.write_recipe(tmp_path / "mc.toml", snapshot, tmp_path / "mc", core_widths="[8, 6]"))
     with pytest.raises(ValueError, match="plain package"):
         cli.audit(mc, root)

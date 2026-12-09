@@ -79,7 +79,8 @@ def run(adapter_class, source, probes, root, *, device, host_class="gb10", bindi
 
     ``scope`` is a pilot's unit list: an adapter may then bound its representative units to that
     prefix and cover what lies past it with ``standalone_checks(scratch, device)`` (bounded
-    probes of single units, recorded in the receipt). The receipt names the units it covers.
+    probes of single units, recorded in the receipt). The receipt names the units it covers and,
+    when scoped, the pilot's unit list it was made for.
 
     ``binding`` is recorded in the receipt: what the caller requires to be unchanged (recipe,
     contract, pins, corpus) for this receipt and its held-out boundaries to stay valid."""
@@ -136,6 +137,8 @@ def run(adapter_class, source, probes, root, *, device, host_class="gb10", bindi
     report = dict(status="passed", adapter=adapter.name, units=units, audit=audit, checks=checks,
                   probe_tokens=[int(ids.numel()) for ids in probes], source=source.identity(),
                   binding=binding)
+    if scope is not None:
+        report["scope"] = list(scope)
     if extra is not None:
         report["standalone"] = extra
     journaling.atomic_json(root / "preflight.json", report)
