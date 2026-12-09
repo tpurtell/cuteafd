@@ -67,7 +67,7 @@ fn raw_file(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn load_inputs(root: &Path, panel: &Panel) -> Result<Vec<(&'static str, Vec<u32>)>> {
+pub(super) fn load_inputs(root: &Path, panel: &Panel) -> Result<Vec<(&'static str, Vec<u32>)>> {
     let raw = std::fs::read(root.join("windows.json"))?;
     ensure!(
         format!("{:x}", Sha256::digest(&raw)) == WINDOWS_SHA,

@@ -818,3 +818,6 @@ fn actual_b8_checkpoint_and_publication_preflight() -> Result<()> {
     );
     Ok(())
 }
+
+#[path = "bms_g9_entry.rs"]
+mod g9_entry;

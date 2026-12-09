@@ -113,6 +113,11 @@ pub(crate) struct PreparedBms<'a> {
     solved: cuteafd_loader::families::inkling2::bms_plan::SolvedMini,
 }
 impl<'a> PreparedBms<'a> {
+    #[cfg(test)]
+    pub(super) fn qualification_solved(&self) -> &cuteafd_loader::families::inkling2::bms_plan::SolvedMini {
+        &self.solved
+    }
+
     pub(crate) fn request_owners(&mut self,
         stream:std::rc::Rc<crate::shared::memory::device::Stream<'a>>)->Result<super::owners::RequestOwners<'a>> {
         ensure!(!self.owners_started,"Mini BMS request owners already started");
