@@ -1435,7 +1435,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     }
     if family == "kimi_k3" {
         settings.insert("speculator".into(),setting(cuteafd_core::launch_settings::kimi_speculator(
-            (requested_speculator != "auto").then_some(requested_speculator.as_str()),cfg.get("SPECULATOR").map(String::as_str), kimi_qualification(&args, &cfg))?));
+            if args.no_speculator { Some("off") } else { (requested_speculator != "auto").then_some(requested_speculator.as_str()) },cfg.get("SPECULATOR").map(String::as_str), kimi_qualification(&args, &cfg))?));
     }
     if args.resolve_settings_only {
         if family == "glm5_flash" { check_flash_record(args.kv.mla, &snapshot, args.workspace_manifest.as_deref())?; }
@@ -1933,14 +1933,17 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
     if family == "kimi_k3" {
         resolve_kimi_draft_kv(args, cfg, K2Serving::BUILD.kimi)?;
         args.kimi_content_qualified = resolve_kimi_content(args, snapshot, cfg)?;
-        args.kimi_k3_target = !args.no_speculator && args.speculator != "off" && !kimi_target_matches(snapshot)?;
+        args.kimi_k3_target = !kimi_target_matches(snapshot)?;
         let selection = cuteafd_core::launch_settings::kimi_speculator(
             (args.speculator != "auto").then_some(args.speculator.as_str()),cfg.get("SPECULATOR").map(String::as_str), kimi_qualification(&args, &cfg))?;
-        if args.kimi_k3_target && selection.value == "dflash2" && selection.provenance.starts_with("auto:") {
-            require_default_drafter(args, cfg, cuteafd_core::launch_settings::KIMI_K3_DFLASH2,
-                Some(cuteafd_core::launch_settings::KIMI_K3_DFLASH2_REVISION))?;
+        // The opt-outs apply to the selection and the drafter check, never to the target class.
+        if args.no_speculator { args.speculator = "off".into(); } else {
+            if args.kimi_k3_target && selection.value == "dflash2" && selection.provenance.starts_with("auto:") {
+                require_default_drafter(args, cfg, cuteafd_core::launch_settings::KIMI_K3_DFLASH2,
+                    Some(cuteafd_core::launch_settings::KIMI_K3_DFLASH2_REVISION))?;
+            }
+            args.speculator = selection.value;
         }
-        args.speculator = selection.value;
     }
     let default = match family {
         "minimax_m3" | "inkling2" => "dspark",
@@ -2833,6 +2836,43 @@ mod tests {
         let mut no_speculator = PlanArgs { no_speculator: true, ..request()? };
         resolve_speculator(&mut no_speculator, &target, "kimi_k3", &Default::default())?;
         assert_eq!(no_speculator.speculator, "off");
+        Ok(())
+    }
+
+    #[test]
+    fn kimi_settings_only_reports_the_target_class_drafter_under_every_opt_out() -> Result<()> {
+        use clap::Parser;
+        let root = tempfile::tempdir()?;
+        let (k3, k31) = (root.path().join("k3"), root.path().join("k31"));
+        for (dir, config) in [(&k3, r#"{"model_type":"kimi_k3"}"#), (&k31, r#"{"model_type":"kimi_k31"}"#)] {
+            std::fs::create_dir_all(dir)?;
+            std::fs::write(dir.join("config.json"), config)?;
+        }
+        let off: std::collections::BTreeMap<String, String> = [("SPECULATOR".into(), "off".into())].into();
+        for (target, model, revision) in [
+            (&k3, cuteafd_core::launch_settings::KIMI_K3_DFLASH2, cuteafd_core::launch_settings::KIMI_K3_DFLASH2_REVISION),
+            (&k31, cuteafd_core::launch_settings::KIMI_K31_DSPARK, cuteafd_core::launch_settings::KIMI_K31_DSPARK_REVISION),
+        ] {
+            for opt_out in ["config", "speculator-off", "no-speculator"] {
+                let crate::cli::Commands::Plan(mut request) = crate::cli::Cli::try_parse_from([
+                    "cuteafd", "plan", target.to_str().unwrap(), "--rtx", "2", "--resolve-settings-only"])?.command
+                    else { panic!("plan") };
+                request.hf_home = Some(root.path().join("hf"));
+                let cfg = if opt_out == "config" { off.clone() } else { Default::default() };
+                match opt_out {
+                    "speculator-off" => request.speculator = "off".into(),
+                    "no-speculator" => request.no_speculator = true,
+                    _ => {}
+                }
+                resolve_speculator(&mut request, target, "kimi_k3", &cfg)?;
+                let resolved = resolve_settings(&mut request, "kimi_k3", &cfg)?;
+                let output = settings_only_output("kimi_k3", &request, resolved, &cfg, None);
+                let label = format!("{} {opt_out}: {output}", target.display());
+                assert_eq!(output["speculator"], "off", "{label}");
+                assert_eq!(output["default_drafter"], model, "{label}");
+                assert_eq!(output["default_drafter_revision"], revision, "{label}");
+            }
+        }
         Ok(())
     }
 
