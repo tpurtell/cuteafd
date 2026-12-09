@@ -40,11 +40,16 @@ SGLANG_FILES = {
     "python/sglang/srt/models/bailing_moe_v3.py": "4658f12c696ad1e106d8df2f597c49d629fe86aaff313dfcc16d0cc9e9233808",
 }
 
-# Numerical switches L1b (#514) flips and freezes against the pinned vLLM run (D2 + the attention
-# audit ling503-attn-design REPORT.md section 4.1, L1b-1..L1b-10). Each default follows the upstream
-# modeling code (modeling_bailing_moe_v3_vl.py @ REVISION, cited as "HF L<n>") except swiglu_limit
-# (PLAN.md D2: vLLM/SGLang). The reference computes in F32; a "bf16" choice rounds that one value to
-# BF16 where the upstream BF16 model holds it in BF16, so L1b can measure each rounding point alone.
+# Numerical switches (D2 + the attention audit ling503-attn-design REPORT.md section 4.1, L1b-1..L1b-10),
+# cited against the upstream modeling code (modeling_bailing_moe_v3_vl.py @ REVISION, "HF L<n>"). The
+# reference computes in F32; a "bf16" choice rounds that one value to BF16 where the upstream BF16 model
+# holds it in BF16.
+#
+# FROZEN by L1b (#514, 2026-12-09): every default below is the value that matched the pinned vLLM backend
+# (VLLM_IMAGE) on the real FP8 snapshot in an authentic tensor comparison, all decisive (PLAN.md R3 section
+# 0.1; evidence on #514, comments #5572 and #5655). Four moved from the L1 default "f32" to "bf16":
+# kda_conv_round, kda_qk_round, mla_gate_round, rope_phase_round. Changing a default needs a new comparison.
+NUMERICS_FROZEN = "L1b #514 2026-12-09"
 NUMERICS_DOC = {
     "swiglu_limit": ("vllm", ("vllm", "none"),
                      "D2: vLLM SwigluStepAndMul (activation.py:528-534) / SGLang bailing_moe_v3.py:714-726 clamp "
@@ -55,11 +60,11 @@ NUMERICS_DOC = {
                  "-exp(A_log) * softplus(f + dt_bias)"),
     "kda_beta": ("f32", ("f32", "bf16"),
                  "L1b-1: HF L1222 beta = b_proj(x).float().sigmoid(), kept FP32; 'bf16' rounds beta (GLM Flash)"),
-    "kda_conv_round": ("f32", ("f32", "bf16"),
+    "kda_conv_round": ("bf16", ("f32", "bf16"),
                        "L1b-3: HF L1114-1128 ShortConvolution(activation='silu') output feeds the in-kernel L2 "
                        "norm; the BF16 model holds it in BF16 ('bf16')"),
     "kda_l2_eps": (1e-6, None, "L1b-3: HF L1239 use_qk_l2norm_in_kernel=True, fla l2norm eps 1e-6"),
-    "kda_qk_round": ("f32", ("f32", "bf16"),
+    "kda_qk_round": ("bf16", ("f32", "bf16"),
                      "L1b-3: fla l2norm_fwd (l2norm.py:139-148) writes the normalized q and k in the input dtype, so "
                      "the BF16 model feeds BF16 q/k to the recurrence ('bf16')"),
     "kda_onorm_eps": ("config", None, "L1b-4: HF L1149 FusedRMSNormGated(eps=config.rms_norm_eps); 'config' = 1e-6"),
@@ -71,7 +76,7 @@ NUMERICS_DOC = {
     "rope_pairing": ("interleaved", ("interleaved", "half"),
                      "L1b-7d: HF L1042-1043 rope_interleave (configuration default True): GPT-J pairs (2k, 2k+1); "
                      "'half' = rotate_half pairs (k, k+32)"),
-    "rope_phase_round": ("f32", ("f32", "bf16"),
+    "rope_phase_round": ("bf16", ("f32", "bf16"),
                          "L1b-7e: HF L286-288 casts cos/sin to the hidden dtype; vLLM bailing_mrope.py "
                          "_match_cos_sin_cache_dtype keeps a BF16 cos/sin table ('bf16')"),
     "mrope_layout": ("video_rope", ("video_rope", "sections"),
@@ -82,7 +87,7 @@ NUMERICS_DOC = {
     "mla_gate_input": ("normed", ("normed", "residual"),
                        "L1b-9: HF L1076 g_proj(hidden_states) on the attention input, i.e. after "
                        "input_layernorm (L1426)"),
-    "mla_gate_round": ("f32", ("f32", "bf16"),
+    "mla_gate_round": ("bf16", ("f32", "bf16"),
                        "L1b-9: HF L1077 sigmoid(gate.float()).type_as(hidden_states) rounds the gate to BF16"),
     "mtp_main_hidden": ("final_norm", ("final_norm", "pre_norm"),
                         "L1b-10: HF L1793-1794 + L1800-1823 feed model.norm output to the MTP layer "
@@ -146,6 +151,9 @@ class Numerics:
 # Text-only windows are identical under both. Media positions take an explicit mode until L1b
 # (#514) freezes one; there is deliberately no default.
 POSITION_MODES = ("hf", "vllm")
+# D3, frozen by L1b (#514): the backend's positions (2x temporal step, centred H/W) match on text, one-image,
+# multi-image and after-image rows (exact 1.0; "hf" 0.18).
+POSITION_MODE = "vllm"
 
 SEMANTICS = {
     "layer_map": (

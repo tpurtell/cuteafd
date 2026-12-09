@@ -234,7 +234,8 @@ def test_adapter_reads_back_the_teachers_numerics(settings):
 
 @container
 def test_upstream_fp8_arm_explains_the_block_difference():
-    runner, _ = replay(sources.Numerics(**UPSTREAM_LIKE))
+    # a base that keeps F32 where upstream rounds (the defaults before the L1b freeze)
+    runner, _ = replay(sources.Numerics(**UPSTREAM_LIKE), base=sources.Numerics(**{name: "f32" for name in UPSTREAM_LIKE}))
     report = runner.report
     for name in ("kda.g_proj", "kda.o_proj", "mla.dense", "moe.shared_down"):
         assert report.worst("linear.fp8", f"{name}:upstream_fp8", "exact") > 0.99

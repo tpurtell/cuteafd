@@ -4,7 +4,7 @@ Zero engine imports, no upstream code imported or run. Arithmetic and line refer
 ``sources.SEMANTICS``; the two open numerical questions are explicit switches:
 ``numerics`` (``sources.Numerics``: D2 and the L1b-1..L1b-10 questions of the attention audit, each
 defaulting to the upstream modeling code with a file:line citation) and the media position ``mode``
-(D3, ``sources.POSITION_MODES``), all frozen later by L1b (#514).
+(D3, ``sources.POSITION_MODES``, frozen as ``sources.POSITION_MODE``); the defaults are frozen by L1b (#514).
 
 Weights: FP8 E4M3 tensors carry 128x128 FP32 ``weight_scale_inv`` blocks and are dequantized to
 F32 here; BF16 and F32 tensors are used as stored. Which form a tensor has is read from the
@@ -414,7 +414,7 @@ def vllm_mrope_positions(token_types, image_grids=(), video_grids=(), merge: int
 
 
 def mrope_positions(mode: str, token_types, image_grids=(), video_grids=(), merge: int = 2) -> torch.Tensor:
-    """Media positions under an explicit D3 mode (no default until L1b freezes one)."""
+    """Media positions under an explicit D3 mode (``sources.POSITION_MODE`` is the frozen one)."""
     if mode not in POSITION_MODES:
         raise ValueError(f"unknown M-RoPE position mode {mode!r}; expected one of {POSITION_MODES}")
     function = hf_mrope_positions if mode == "hf" else vllm_mrope_positions

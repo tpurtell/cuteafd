@@ -26,6 +26,14 @@ def test_sources_pins_well_formed():
         assert len(digest) == 64 and int(digest, 16) >= 0
     assert sources.Numerics().as_dict() == {name: doc[0] for name, doc in sources.NUMERICS_DOC.items()}
     assert all(" L" in doc[2] or ".py:" in doc[2] for doc in sources.NUMERICS_DOC.values())
+    # the L1b freeze (#514): the defaults are the values that matched the pinned backend
+    assert sources.NUMERICS_FROZEN.startswith("L1b #514") and sources.POSITION_MODE == "vllm"
+    assert sources.Numerics().as_dict() == {
+        "swiglu_limit": "vllm", "kda_gate": "lower_bound", "kda_beta": "f32", "kda_conv_round": "bf16",
+        "kda_l2_eps": 1e-6, "kda_qk_round": "bf16", "kda_onorm_eps": "config", "kda_onorm_gate": "sigmoid",
+        "mla_norm_round": "f32", "rope_pairing": "interleaved", "rope_phase_round": "bf16",
+        "mrope_layout": "video_rope", "mla_softmax_scale": "qk_head_dim", "mla_gate_input": "normed",
+        "mla_gate_round": "bf16", "mtp_main_hidden": "final_norm", "mtp_concat": "embed_first"}
     assert sources.Numerics.parse(["kda_beta=bf16", "kda_l2_eps=1e-5"]) == sources.Numerics(kda_beta="bf16",
                                                                                            kda_l2_eps=1e-5)
     for bad in (["kda_beta=f16"], ["nope=1"], ["kda_l2_eps=-1"], ["kda_beta"]):
@@ -272,7 +280,8 @@ def test_mrope_video_rope_layout_matches_hf_construction():
     generator = torch.Generator().manual_seed(6)
     q, k = torch.randn(7, 2, 64, generator=generator), torch.randn(7, 2, 64, generator=generator)
     positions = torch.randint(-5, 40, (3, 7), generator=generator)
-    cos, sin = model.mrope_phase(positions, c)
+    # the HF construction is compared in F32; the frozen default rounds the table to BF16 as the backend does
+    cos, sin = model.mrope_phase(positions, c, sources.Numerics(rope_phase_round="f32"))
     ours = torch.einsum("thd,shd->hts", model.rotate(q, cos, sin), model.rotate(k, cos, sin))
     torch.testing.assert_close(ours, _hf_video_rope_scores(q, k, positions, c), rtol=1e-5, atol=1e-5)
     text = torch.arange(7)
@@ -503,10 +512,10 @@ def test_installed_snapshot_headers_match_the_contract():
     assert family.check_all() == sources.TENSORS
 
 
-ALTERNATIVES = {"swiglu_limit": "none", "kda_gate": "softplus", "kda_beta": "bf16", "kda_conv_round": "bf16",
-                "kda_l2_eps": 1e-3, "kda_qk_round": "bf16", "rope_phase_round": "bf16", "kda_onorm_eps": 1e-2, "kda_onorm_gate": "silu", "mla_norm_round": "bf16",
+ALTERNATIVES = {"swiglu_limit": "none", "kda_gate": "softplus", "kda_beta": "bf16", "kda_conv_round": "f32",
+                "kda_l2_eps": 1e-3, "kda_qk_round": "f32", "rope_phase_round": "f32", "kda_onorm_eps": 1e-2, "kda_onorm_gate": "silu", "mla_norm_round": "bf16",
                 "rope_pairing": "half", "mrope_layout": "sections", "mla_softmax_scale": 0.05,
-                "mla_gate_input": "residual", "mla_gate_round": "bf16"}
+                "mla_gate_input": "residual", "mla_gate_round": "f32"}
 
 
 @container
