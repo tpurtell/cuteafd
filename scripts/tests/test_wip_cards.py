@@ -316,3 +316,149 @@ def test_inline_check_error_names_foreign_owner_from_traceback(label):
     error = subprocess.CalledProcessError(1, 'python3', stderr=stderr)
     message = str(cards.inline_check_error(error, 'raptor', 'owner', 'x'))
     assert 'owned by task other-task;' in message
+
+
+def _kv_quality_pair(tmp_path, candidate_kv='i4m', *, control_kv='i8', family='mimo_v2',
+                     candidate_edits=None):
+    # Same control/arm settings and role receipts as a same-slot interleaved card.
+    shared = dict(artifacts={'raptor': {'slot': 'slot', 'seal_sha256': 'same'}},
+                  launcher={'repo': '/repo', 'commit': 'commit'}, binary='/runner',
+                  probes={'fabric'}, planned_speculator='off')
+    jobs, variants = [], {}
+    for name, kv in [('ctl', control_kv), ('kv', candidate_kv)]:
+        values = {'MODEL': 'checkpoint', 'GQA_KV_CACHE': kv}
+        if name == 'kv':
+            values.update(candidate_edits or {})
+        variants['card', name] = dict(family=family, resolved_values=values)
+        jobs.append(dict(shared, card='card', arm=name, repeat=1, simulated=False,
+                         state=str(tmp_path / name), entry=dict(name=name, set=values, profile='smoke')))
+    return jobs, variants
+
+
+@pytest.mark.parametrize('format', ['i4', 'i4m', 'i8:i4m', 'fp8'])
+def test_opt_in_kv_measurement_only_for_candidate(tmp_path, format):
+    jobs, variants = _kv_quality_pair(tmp_path, candidate_kv=format)
+    cards.mark_opt_in_kv_arms(jobs, variants, ['ctl', 'kv'])
+    assert 'opt_in_kv_quality' not in jobs[0]
+    assert jobs[1]['opt_in_kv_quality'] == {'control': 'ctl', 'formats': {'GQA_KV_CACHE': format}}
+
+
+@pytest.mark.parametrize('case', ['no-change', 'default', 'default-alias', 'unknown-format', 'model',
+                                  'core-view', 'other-option', 'other-artifacts', 'other-binary',
+                                  'other-launcher', 'other-env', 'other-probes', 'unknown-family',
+                                  'no-control', 'missing-seal'])
+def test_opt_in_kv_does_not_relax_unrelated_cards(tmp_path, case):
+    jobs, variants = _kv_quality_pair(tmp_path)
+    a, b = jobs
+    values = variants['card', 'kv']['resolved_values']
+    if case == 'no-change':
+        values['GQA_KV_CACHE'] = 'i8'
+    elif case in ('default', 'default-alias'):
+        variants['card', 'ctl']['resolved_values']['GQA_KV_CACHE'] = 'i4m'
+        values['GQA_KV_CACHE'] = 'i8' if case == 'default' else 'i8:i8'
+    elif case == 'unknown-format':
+        values['GQA_KV_CACHE'] = 'unknown'
+    elif case == 'model':
+        values['MODEL'] = 'other-checkpoint'
+    elif case == 'core-view':
+        values['CORE_VIEW'] = 'k4-compact'
+    elif case == 'other-option':
+        values['SPECULATOR'] = 'mtp'
+    elif case == 'other-artifacts':
+        b['artifacts'] = {'raptor': {'slot': 'slot', 'seal_sha256': 'different'}}
+    elif case == 'other-binary':
+        b['binary'] = '/other'
+    elif case == 'other-launcher':
+        b['launcher'] = {'repo': '/repo', 'commit': 'different'}
+    elif case == 'other-env':
+        b['arm_env'] = {'CUTEAFD_DIAG_FOO': 'on'}
+    elif case == 'other-probes':
+        b['probes'] = {'fabric', 'memory'}
+    elif case == 'unknown-family':
+        variants['card', 'kv']['family'] = 'unknown'
+    elif case == 'no-control':
+        jobs = [b]
+    elif case == 'missing-seal':
+        a.pop('artifacts')
+    cards.mark_opt_in_kv_arms(jobs, variants, ['ctl', 'kv'])
+    assert all('opt_in_kv_quality' not in j for j in jobs)
+
+
+def _write_quick_report(job, *, additional_failure=None, missing=0, nonfinite=0, outcome='done',
+                        report_status='done', reasons=None):
+    # Reduced report protocol fixture from job #8574's recorded MiMo i4m
+    # generated-row quick-fidelity miss; no model/reference rows are re-created.
+    dest = Path(job['state'])
+    fidelity = dict(id='fidelity', status='fail',
+                    summary='KL 0.031 · top-1 94.9% · 1836 generated / 4096 total rows · 8 windows',
+                    metrics=dict(kl=0.03084115995949268, top1=0.9493464052287787, positions=1836,
+                                 missing=missing, run={'score': {'missing': missing, 'non_finite': nonfinite}},
+                                 verdict={'pass': False, 'generated': {
+                                     'kl': 0.03084115995949268, 'top1': 0.9493464052287787,
+                                     'positions': 1836, 'missing': missing, 'non_finite': nonfinite},
+                                     'reasons': reasons if reasons is not None else [
+                                     'generated top-1 below strict tier bar 0.95',
+                                     'generated KL above strict tier bar 0.03']}))
+    checks = [fidelity, {'id': 'cache_exact', 'status': 'info'}, {'id': 'spec_lossless', 'status': 'pass'}]
+    if additional_failure:
+        checks.append({'id': additional_failure, 'status': 'fail', 'summary': 'check failed'})
+    card = {'decode': [{'content': 'code', 'tok_s': 60.0}], 'prefill': {'tok_s': 1000.0}}
+    cards.save(dest / 'reports' / 'run' / 'report.json',
+               dict(status=report_status, server={'configuration': {'settings': [
+                   {'name': 'speculator', 'source': 'resolved', 'value': 'off'}]}},
+                    baseline={'quality': {'status': 'fail', 'checks': checks}, 'card': card}))
+    cards.save(dest / 'smoke' / 'state.json', {job['entry']['name']: {'status': outcome}})
+
+
+def test_opt_in_kv_report_preserves_missed_bar_and_card_metrics(tmp_path):
+    jobs, variants = _kv_quality_pair(tmp_path)
+    cards.mark_opt_in_kv_arms(jobs, variants, ['ctl', 'kv'])
+    for job in jobs:
+        _write_quick_report(job)
+    ctl, kv = [cards.summarize_job(j, 0) for j in jobs]
+    assert ctl['status'] == 'failed' and ctl['failure_kind'] == 'quality'
+    assert kv['status'] == 'pass' and kv['exit_code'] == 0 and kv['quality'] == 'fail'
+    assert kv['kl'] == 0.03084115995949268 and kv['top1'] == 0.9493464052287787
+    assert json.loads((Path(jobs[1]['state']) / 'result.json').read_text()) == kv
+    # A valid measured arm remains in the card medians and preserves the
+    # failed-bar notation; unlike the strict failure it doesn't fail a run.
+    assert cards.record_outcomes(tmp_path, [], {'kv': {}}, [kv]) == 0
+    summary = json.loads((tmp_path / 'summary.json').read_text())
+    assert summary['medians'][0]['kl'] == kv['kl'] and summary['medians'][0]['top1'] == kv['top1']
+    assert 'Opt-in KV Quality (measured, not gated)' in (tmp_path / 'summary.md').read_text()
+    assert 'KL 0.031 · top-1 94.9%' in (tmp_path / 'summary.md').read_text()
+
+
+@pytest.mark.parametrize('kwargs,rc', [
+    ({'additional_failure': 'cache_exact'}, 0),
+    ({'additional_failure': 'spec_lossless'}, 0),
+    ({'missing': 1}, 0),
+    ({'nonfinite': 1}, 0),
+    ({'reasons': ['missing routed-expert precision/tier']}, 0),
+    ({'report_status': 'failed'}, 0),
+    ({'outcome': 'failed'}, 0),
+    ({}, 1),
+])
+def test_opt_in_kv_keeps_non_fidelity_and_incomplete_failures(tmp_path, kwargs, rc):
+    jobs, variants = _kv_quality_pair(tmp_path)
+    cards.mark_opt_in_kv_arms(jobs, variants, ['ctl', 'kv'])
+    job = jobs[1]
+    _write_quick_report(job, **kwargs)
+    row = cards.summarize_job(job, rc)
+    assert row['status'] == 'failed'
+    assert cards.record_outcomes(tmp_path, [], {'kv': {}}, [row]) == 1
+
+
+def test_opt_in_kv_multi_plane_and_draft_defaults(tmp_path):
+    jobs, variants = _kv_quality_pair(tmp_path, candidate_kv='fp8',
+                                       candidate_edits={'SWA_KV_CACHE': 'fp8'})
+    variants['card', 'ctl']['resolved_values']['SWA_KV_CACHE'] = 'i8'
+    cards.mark_opt_in_kv_arms(jobs, variants, ['ctl', 'kv'])
+    assert jobs[1]['opt_in_kv_quality']['formats'] == {'GQA_KV_CACHE': 'fp8', 'SWA_KV_CACHE': 'fp8'}
+    assert cards.opt_in_kv_format('step5', 'GQA_KV_CACHE', 'i8', 'off')
+    assert not cards.opt_in_kv_format('mimo_v2', 'GQA_KV_CACHE', 'i8', 'off')
+    assert not cards.opt_in_kv_format('kimi_k3', 'MLA_KV_CACHE', 'fp8:bf16', 'off')
+    assert not cards.opt_in_kv_format('kimi_k3', 'DRAFT_KV_CACHE', 'i8', 'off')
+    assert cards.opt_in_kv_format('kimi_k3', 'DRAFT_KV_CACHE', 'i8', 'dflash2')
+    assert not cards.opt_in_kv_format('qwen3_5', 'DRAFT_KV_CACHE', 'bf16', 'mtp')
+    assert cards.opt_in_kv_format('qwen3_5', 'DRAFT_KV_CACHE', 'fp8', 'mtp')

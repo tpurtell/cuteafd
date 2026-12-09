@@ -2795,7 +2795,7 @@ def classify(row, launched):
         return 'preflight'
     if not launched:
         return 'launch'
-    if row.get('quality') in ('fail', 'failed') or any(isinstance(row.get(k), dict) and row[k].get('status') in ('fail', 'failed') for k in ('cache', 'spec', 'lossless_set')):
+    if (row.get('quality') in ('fail', 'failed') and not row.get('opt_in_kv_quality')) or any(isinstance(row.get(k), dict) and row[k].get('status') in ('fail', 'failed') for k in ('cache', 'spec', 'lossless_set')):
         return 'quality'
     return 'measurement'
 
@@ -2958,6 +2958,102 @@ def verify_rows(verify):
     return rows
 
 
+# Known shipping defaults from docs/options.md (Attention and KV). Unknown
+# family/key combinations retain the strict gate; deployment admission still
+# checks which explicit formats are supported by the sealed build.
+KV_DEFAULTS = {
+    'GQA_KV_CACHE': {
+        'i8': {'mimo_v2', 'muse_spark', 'qwen3_5', 'qwen3_8', 'inkling2', 'inkling2_mini'},
+        'fp8': {'qwen4', 'qwen4_moe', 'step5', 'minimax_m3', 'ergo', 'lfm3'},
+    },
+    'MLA_KV_CACHE': {
+        'fp8': {'glm5', 'glm5_flash', 'mistral_large4', 'kimi_k3', 'hy4'},
+        'i8': {'hy4_flash', 'ernie55_flash'},
+    },
+    'SWA_KV_CACHE': {
+        'i8': {'mimo_v2', 'muse_spark', 'inkling2', 'inkling2_mini', 'hy4_flash'},
+        'fp8': {'step5', 'ergo', 'lfm3'},
+    },
+    'DRAFT_KV_CACHE': {
+        'fp8': {'glm5', 'glm5_flash', 'mistral_large4', 'kimi_k3', 'muse_spark', 'inkling2', 'inkling2_mini'},
+        'i8': {'mimo_v2'},
+        'bf16': {'minimax_m3'},
+    },
+}
+KV_FORMATS = {
+    'GQA_KV_CACHE': {'bf16', 'fp8', 'i8', 'i4', 'i8:i4', 'i4m', 'i8:i4m', 'i4mr', 'i8:i4mr'},
+    'MLA_KV_CACHE': {'bf16', 'fp8', 'i8', 'i8:i8', 'i4', 'i4:i8', 'i4m', 'i4m:i8'},
+    'SWA_KV_CACHE': {'bf16', 'fp8', 'i8'},
+    'DRAFT_KV_CACHE': {'bf16', 'fp8', 'i8'},
+}
+
+
+def opt_in_kv_format(family, key, value, speculator):
+    # Normalize aliases of the default too: an explicit spelling isn't an opt-in.
+    if isinstance(value, str):
+        if key == 'MLA_KV_CACHE':
+            value = value.removesuffix(':bf16')
+        elif key == 'GQA_KV_CACHE':
+            for same in ('bf16', 'fp8', 'i8', 'i4'):
+                if value == f'{same}:{same}':
+                    value = same
+    if key == 'DRAFT_KV_CACHE' and speculator in (None, 'off'):
+        return False  # An ignored setting is not a KV experiment.
+    defaults = KV_DEFAULTS.get(key, {})
+    known_default = next((default for default, families in defaults.items() if family in families), None)
+    if key == 'DRAFT_KV_CACHE' and family in ('qwen3_5', 'qwen3_8'):
+        known_default = {'dspark': 'i8', 'mtp': 'bf16'}.get(speculator)
+    return known_default is not None and value in KV_FORMATS[key] and value != known_default
+
+
+def mark_opt_in_kv_arms(jobs, variants, arm_names):
+    """Only a candidate compared with its same-card control on the same sealed
+    artifacts may treat a fidelity bar miss as measurement. Use resolved values
+    before generated instance/path differences. No model, core view, binary,
+    launcher, or other arm settings may change."""
+    by_arm = {(j['card'], j['repeat'], j['arm']): j for j in jobs}
+    controls = dict(arm_pairs(arm_names))
+    for job in jobs:
+        control = by_arm.get((job['card'], job['repeat'], controls.get(job['arm'])))
+        if not control or not job.get('artifacts') or job['artifacts'] != control.get('artifacts'):
+            continue
+        if any(job.get(k) != control.get(k) for k in ('launcher', 'binary', 'probes', 'arm_env', 'planned_speculator')):
+            continue
+        candidate = variants[job['card'], job['arm']]
+        baseline = variants[control['card'], control['arm']]
+        a, b = baseline['resolved_values'], candidate['resolved_values']
+        delta = {k: b.get(k) for k in a.keys() | b.keys() if a.get(k) != b.get(k)}
+        if delta and all(opt_in_kv_format(candidate.get('family'), k, v, job.get('planned_speculator'))
+                         for k, v in delta.items()):
+            job['opt_in_kv_quality'] = {'control': control['arm'], 'formats': delta}
+
+
+def measured_fidelity_miss(check):
+    """A complete generated-row score which missed a numeric quality bar,
+    never an errored, missing, nonfinite or unqualified fidelity measurement."""
+    if check.get('id') != 'fidelity' or check.get('status') not in ('fail', 'failed'):
+        return False
+    metrics = check.get('metrics') or {}
+    verdict = metrics.get('verdict') or {}
+    score = (metrics.get('run') or {}).get('score') or {}
+    kl, top1, positions = (metrics.get(k) for k in ('kl', 'top1', 'positions'))
+    reasons = verdict.get('reasons')
+    generated = verdict.get('generated') or {}
+    return (generated.get('positions') == positions and generated.get('kl') == kl
+            and generated.get('top1') == top1 and generated.get('missing') == 0
+            and generated.get('non_finite') == 0
+            and type(positions) is int and positions > 0 and metrics.get('missing') == 0
+            and score.get('missing') == 0 and score.get('non_finite') == 0
+            and type(kl) in (int, float) and math.isfinite(kl)
+            and type(top1) in (int, float) and 0 <= top1 <= 1
+            and verdict.get('pass') is False and isinstance(reasons, list) and bool(reasons)
+            and all(isinstance(r, str) and (
+                re.fullmatch(r'generated (top-1 below|KL above) \w+ tier bar \d+\.\d+', r)
+                or r in ('confident top-1 below calibrated tripwire', 'top-3 below calibrated tripwire',
+                         'generated window top-1 below 80% floor')
+            ) for r in reasons))
+
+
 def summarize_job(job, exit_code):
     dest = Path(job['state'])
     row = {k: job[k] for k in ('card', 'arm', 'repeat', 'simulated')}
@@ -3027,10 +3123,18 @@ def summarize_job(job, exit_code):
         row.update(C1=next((d['tok_s'] for d in card.get('decode', []) if d['content'] == 'code'), None), C8=next((c['aggregate_tok_s'] for c in card.get('concurrency', []) if c['width'] == 8), None), **{'8K': (card.get('prefill') or {}).get('tok_s'), '8K w/tail': (card.get('prefill_tail') or {}).get('tok_s')}, kl=fidelity.get('metrics', {}).get('kl'), top1=fidelity.get('metrics', {}).get('top1'), cache=next((c for c in checks if c['id'] in ('cache_exact', 'cache')), None), spec=next((c for c in checks if 'spec' in c['id']), None), pool=(card.get('capacity') or {}).get('kv_tokens'), readiness_s=report.get('server', {}).get('readiness_s'), report=str(reports[0]), quality=quality.get('status'))
         # Report/panel statuses serialize as 'failed'; Rust CheckStatus as 'fail'.
         failed = {'fail', 'failed'}
-        bad = [c['id'] + (': ' + c['summary'] if c.get('summary') else '') for c in checks if c.get('status') in failed]
+        measured = (job.get('opt_in_kv_quality') and not exit_code
+                    and outcome.get('status') == 'done' and not outcome.get('error')
+                    and report.get('status') == 'done' and not report.get('error')
+                    and quality.get('status') in failed and measured_fidelity_miss(fidelity))
+        if measured:
+            # Keep the original failed-bar status and numeric data visible.
+            row['opt_in_kv_quality'] = {**job['opt_in_kv_quality'], 'summary': fidelity.get('summary', '')}
+        bad = [c['id'] + (': ' + c['summary'] if c.get('summary') else '') for c in checks
+               if c.get('status') in failed and not (measured and c is fidelity)]
         if bad:
             fail(row, 'quality: ' + '; '.join(bad)[:400], 'quality')
-        elif report.get('status') in failed or quality.get('status') in failed:
+        elif report.get('status') in failed or (quality.get('status') in failed and not measured):
             fail(row, 'report ' + str(report.get('status')) + ': ' + str(report.get('error') or '')[:300])
         for panel in report.get('panels', []):
             if panel.get('status') in failed:
@@ -3934,6 +4038,14 @@ def write_summary(state, rows, arms):
                 for phase, values in [('all', memory), *memory['phases'].items()]:
                     text += '| ' + ' | '.join(map(cell, [r['card'], r['arm'], r['repeat'], rank, memory['host'], phase,
                                                        values['samples'], values['min_mem_available_bytes']])) + ' |\n'
+        text += '\n'
+    if any(r.get('opt_in_kv_quality') for r in rows):
+        text += '## Opt-in KV Quality (measured, not gated)\n\n'
+        text += '| Card | Arm | Repeat | Control | KV format | Quick fidelity |\n| --- | --- | ---: | --- | --- | --- |\n'
+        for r in rows:
+            if (measurement := r.get('opt_in_kv_quality')):
+                text += '| ' + ' | '.join(map(cell, [r['card'], r['arm'], r['repeat'],
+                    measurement['control'], measurement['formats'], measurement['summary']])) + ' |\n'
         text += '\n'
     text += '## Jobs\n\n| Card | Arm | Repeat | Status | Failure | Spec | Cache | Trace | Per-layer timing | Profile | Error |\n| --- | --- | ---: | --- | --- | --- | --- | --- | --- | --- | --- |\n'
     for r in rows:
@@ -5374,6 +5486,11 @@ def main():
     if problems:
         save(state / 'preflight.json', {'status': 'failed', 'problems': problems})
         raise ValueError('preflight failed before queuing:\n  ' + '\n  '.join(problems))
+    if args.interleave:
+        mark_opt_in_kv_arms(jobs, variants, list(arms))
+        for job in jobs:
+            if job.get('opt_in_kv_quality'):
+                save(Path(job['state']) / 'job.json', {**job, 'probes': sorted(job['probes'])})
     save(state / 'preflight.json', {'status': 'pass', 'jobs': len(jobs) - len(kept)})
     if args.preflight_only:
         print(f'wip-cards: preflight pass for {len(jobs) - len(kept)} job(s); plan {state / "plan.json"}')
