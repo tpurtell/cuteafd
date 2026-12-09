@@ -16,6 +16,13 @@ namespace {
 constexpr int kMaxRanges = 16;
 constexpr int kUnroll = 4;
 
+// Keep the returned query status (and the exported failure sentinel), while
+// preventing an optional sizing fallback from poisoning a later launch check.
+cudaError_t sizing_status(cudaError_t status) {
+  if (status != cudaSuccess) (void)cudaGetLastError();
+  return status;
+}
+
 struct Ranges {
   const char* ptr[kMaxRanges];
   int64_t lines[kMaxRanges];
@@ -55,16 +62,16 @@ __global__ void __launch_bounds__(256) l2_prefetch_kernel(const Ranges r) {
 // The device's L2 bytes (0 when the query fails).
 extern "C" int64_t cuteafd_l2_cache_bytes(void) {
   int device = 0, bytes = 0;
-  if (cudaGetDevice(&device) != cudaSuccess) return 0;
-  if (cudaDeviceGetAttribute(&bytes, cudaDevAttrL2CacheSize, device) != cudaSuccess) return 0;
+  if (sizing_status(cudaGetDevice(&device)) != cudaSuccess) return 0;
+  if (sizing_status(cudaDeviceGetAttribute(&bytes, cudaDevAttrL2CacheSize, device)) != cudaSuccess) return 0;
   return bytes;
 }
 
 // The current device's multiprocessor count (0 when the query fails).
 extern "C" int32_t cuteafd_sm_count(void) {
   int device = 0, count = 0;
-  if (cudaGetDevice(&device) != cudaSuccess) return 0;
-  if (cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device) != cudaSuccess) return 0;
+  if (sizing_status(cudaGetDevice(&device)) != cudaSuccess) return 0;
+  if (sizing_status(cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device)) != cudaSuccess) return 0;
   return count;
 }
 
