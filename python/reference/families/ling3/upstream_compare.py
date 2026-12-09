@@ -724,8 +724,9 @@ def run(a) -> dict:
     model.ATTENTION_TILED = False
     if device.type == "cuda":
         # A Spark's GPU memory is the host's memory: fail in torch before the host runs out.
-        total = torch.cuda.get_device_properties(device).total_memory
-        torch.cuda.set_per_process_memory_fraction(min(1.0, a.gpu_memory_gib * 2**30 / total), device)
+        index = torch.cuda.current_device() if device.index is None else device.index
+        total = torch.cuda.get_device_properties(index).total_memory
+        torch.cuda.set_per_process_memory_fraction(min(1.0, a.gpu_memory_gib * 2**30 / total), index)
     runner = Runner(capture, checkpoint, config, base, device)
     layers = [layer for layer in parse_layers(a.layers, config.num_hidden_layers) if capture.has(capture.window(layer)["id"])]
     probes = [probe for probe in capture.plan["probes"] if a.probes is None or probe["id"] in a.probes.split(",")]
