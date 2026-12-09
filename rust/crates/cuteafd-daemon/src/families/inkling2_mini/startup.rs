@@ -79,6 +79,17 @@ fn validate(options: &Options<'_>, cfg: &Inkling2MiniConfig) -> Result<()> {
     Ok(())
 }
 
+/// Public serve/golden must diagnose installed BMS records and refuse before
+/// opening a native library or allocating CUDA state. The private witness
+/// below is the only path that may bind the candidate's native programs.
+pub(crate) fn refuse_public_bms(manifest: &Path, decode_rows: usize,
+    global: GqaRowServingLayout, swa: GqaRowServingLayout) -> Result<()> {
+    if global.bms_layout().is_none() { return Ok(()); }
+    let raw = serde_json::from_slice(&std::fs::read(manifest)?)?;
+    cuteafd_loader::families::inkling2::validate_integer_target_records(
+        Some(&raw), true, 1, decode_rows, global, swa)
+}
+
 pub(crate) fn prepare<'a>(
     library: &'a NativeLibrary,
     programs: &'a Programs<'a>,
@@ -482,4 +493,58 @@ pub(crate) fn whole<'a>(
         "Inkling 2 Mini readiness breakdown"
     );
     Ok((execution, inputs, admitted, encoding, media))
+}
+
+#[cfg(test)]
+mod public_bms_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct ServeCli {
+        #[command(flatten)]
+        args: super::super::serve::ServeArgs,
+    }
+    #[derive(Parser)]
+    struct GoldenCli {
+        #[command(flatten)]
+        args: super::super::golden::GoldenArgs,
+    }
+
+    #[test]
+    fn exported_bms_still_refused_before_public_serve_or_golden_native_load() -> Result<()> {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../cuteafd-loader/tests/fixtures/inkling2_bms_records.json");
+        let manifest = manifest.to_str().context("fixture path")?;
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        for format in ["i4m", "i8:i4m"] {
+            let serve = ServeCli::try_parse_from(["serve", "--snapshot", "/no-mini-checkpoint",
+                "--native-lib", "/no-mini-native", "--manifest", manifest,
+                "--gqa-kv-cache", format, "--decode-rows", "64", "--dspark", "false"])?.args;
+            let error = runtime.block_on(super::super::serve::run(serve)).unwrap_err();
+            assert!(error.downcast_ref::<cuteafd_core::BmsEngineNotWired>().is_some(), "{error:#}");
+            let golden = GoldenCli::try_parse_from(["golden", "--snapshot", "/no-mini-checkpoint",
+                "--native-lib", "/no-mini-native", "--manifest", manifest,
+                "--gqa-kv-cache", format, "--decode-rows", "64", "--tokens", "/no-tokens",
+                "--save-logits", "/no-output", "--dspark", "false"])?.args;
+            let error = runtime.block_on(super::super::golden::run_golden(golden)).unwrap_err();
+            assert!(error.downcast_ref::<cuteafd_core::BmsEngineNotWired>().is_some(), "{error:#}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_kv_parser_remains_strict_and_requires_no_bms_manifest() -> Result<()> {
+        use GqaRowServingLayout as L;
+        for (text, expected) in [("bf16", L::Bf16), ("fp8", L::Fp8), ("i8", L::I8),
+            ("i4", L::I4), ("i8:i4", L::I8I4)] {
+            let parsed = crate::families::inkling2::parse_global_kv("inkling2_mini", text)
+                .map_err(anyhow::Error::msg)?;
+            assert_eq!(parsed, expected);
+            refuse_public_bms(Path::new("/no-manifest"),64,parsed,L::I8)?;
+        }
+        assert!(crate::families::inkling2::parse_global_kv("inkling2_mini","not-a-kv-format").is_err());
+        assert!(crate::families::inkling2::parse_swa_kv("inkling2_mini","i4m").is_err());
+        Ok(())
+    }
 }
