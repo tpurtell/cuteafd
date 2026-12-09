@@ -248,6 +248,20 @@ impl Fp8MoeInfo {
         self.capacities.iter().copied().find(|&c| c >= rows)
     }
 
+    /// Implicit direct/core/reply routing is not yet qualified for byte 6.
+    fn implicit_capacity_for(&self, rows: usize) -> Result<usize> {
+        ensure!(self.activation != Fp8MoeActivation::SiluFp32Once,
+            "FP32-once FP8 requires an explicit qualified capacity (no nearest dispatch)");
+        self.capacity_for(rows).context("FP8 rows exceed installed capacities")
+    }
+
+    /// Byte 6 has no qualified segmented program or reply layout yet.
+    fn validate_segmented_activation(&self) -> Result<()> {
+        ensure!(self.activation != Fp8MoeActivation::SiluFp32Once,
+            "FP32-once FP8 has no segmented launch contract");
+        Ok(())
+    }
+
     /// Validate an explicitly selected physical artifact (not nearest).
     pub fn validate_launch_capacity(&self, capacity: usize, rows: usize) -> Result<()> {
         ensure!(rows > 0 && rows <= capacity && self.capacities.contains(&capacity),
@@ -371,7 +385,25 @@ impl Fp8MoeInfo {
     }
 }
 
+fn selected_segment_recipe(info: &Fp8MoeInfo, segments: &[Fp8MoeSegment],
+    form: Fp8MoePrefill) -> Result<Fp8MoeSegment> {
+    info.validate_segmented_activation()?;
+    segments.iter().find(|segment| segment.form == form).copied()
+        .context("package has no selected segmented recipe")
+}
+
+/// Reply selection shares the same fail-closed contracts as its producer.
+fn reply_capacity(info: &Fp8MoeInfo, segments: &[Fp8MoeSegment], form: Fp8MoePrefill,
+    rows: usize, segmented: bool) -> Result<usize> {
+    if segmented {
+        Ok(selected_segment_recipe(info, segments, form)?.maximum_rows as usize)
+    } else {
+        info.implicit_capacity_for(rows)
+    }
+}
+
 fn segment_scratch(info: &Fp8MoeInfo, segments: &[Fp8MoeSegment], rows: u32) -> Result<usize> {
+    info.validate_segmented_activation()?;
     segments.iter().map(|segment| {
         cuteafd_core::spark_executions::segment_scratch_bytes(info.hidden.try_into()?, info.experts.try_into()?,
             info.topk.try_into()?, info.segment_arithmetic(segment.act_row_bytes)?, rows, segment.maximum_rows)
@@ -460,6 +492,9 @@ impl Fp8MoeMetadata {
             ensure!(unsafe { segment_info(form.option(), &mut maximum, &mut minimum, &mut act_row_bytes) } == 0,
                 "FP8 segment info query failed");
             if maximum == 0 { continue; }
+            // Refuse a byte-6 segment table before publishing CPU metadata
+            // or creating the native module/context.
+            metadata.info.validate_segmented_activation()?;
             // Wire FP8/MXFP4/MXFP8 streams, or calibrated NVFP4 W4A4 over BF16 rows.
             let stream = match metadata.info.weights {
                 Fp8MoeWeights::Fp8 | Fp8MoeWeights::Mxfp4 | Fp8MoeWeights::Mxfp8 => metadata.info.wire_input,
@@ -623,7 +658,7 @@ impl Fp8MoeModule {
     }
 
     pub fn segment_recipe(&self) -> Option<Fp8MoeSegment> {
-        self.segments.iter().find(|segment| segment.form == self.prefill).copied()
+        selected_segment_recipe(&self.info, &self.segments, self.prefill).ok()
     }
 
     pub fn segment_scratch_bytes(&self, rows: u32) -> Result<usize> {
@@ -636,7 +671,7 @@ impl Fp8MoeModule {
     /// must be populated before launch and scratch sized at the admitted sum.
     pub unsafe fn launch_segments(&self, pointers: &[*mut c_void; FP8_MOE_POINTERS], rows: usize,
         stream: *mut c_void) -> Result<()> {
-        let recipe = self.segment_recipe().context("package has no selected segmented recipe")?;
+        let recipe = selected_segment_recipe(&self.info, &self.segments, self.prefill)?;
         ensure!(rows > 0 && rows <= recipe.maximum_rows as usize, "segmented rows exceed code extent");
         // SAFETY: caller guarantees ordered, live operands; context belongs to this library.
         let status = unsafe { (self.launch_segments)(self.context.as_ptr(), pointers.as_ptr(),
@@ -648,8 +683,7 @@ impl Fp8MoeModule {
     /// Existing BF16 route plane and pair-position map inside admitted scratch.
     pub fn reply_sources(&self, scratch: crate::CuteafdDeviceBuffer, rows: usize, segmented: bool)
         -> Result<(crate::CuteafdDeviceBuffer, crate::CuteafdDeviceBuffer)> {
-        let capacity = if segmented { self.segment_recipe().map(|s| s.maximum_rows as usize) }
-            else { self.info.capacity_for(rows) }.context("FP8 reply rows exceed installed capacity")?;
+        let capacity = reply_capacity(&self.info, &self.segments, self.prefill, rows, segmented)?;
         let mut words = [0u64; 4];
         // SAFETY: static package query writes only the supplied four words.
         let status = unsafe { (self.reply_layout)(capacity.try_into()?, self.prefill.option(), rows.try_into()?,
@@ -675,14 +709,12 @@ impl Fp8MoeModule {
     pub unsafe fn launch_core(&self, pointers: &[*mut c_void; FP8_MOE_POINTERS], rows: usize,
         segmented: bool, stream: *mut c_void) -> Result<()> {
         let status = if segmented {
-            let recipe = self.segment_recipe().context("package has no selected segmented recipe")?;
+            let recipe = selected_segment_recipe(&self.info, &self.segments, self.prefill)?;
             ensure!(rows > 0 && rows <= recipe.maximum_rows as usize, "segmented core rows exceed extent");
             // SAFETY: caller retains every operand through the consuming epilogue.
             unsafe { (self.launch_segments_core)(self.context.as_ptr(), pointers.as_ptr(), rows.try_into()?, stream) }
         } else {
-            ensure!(self.info.activation != Fp8MoeActivation::SiluFp32Once,
-                "FP32-once FP8 core requires an explicit qualified capacity");
-            let capacity = self.info.capacity_for(rows).context("FP8 core rows exceed capacity")?;
+            let capacity = self.info.implicit_capacity_for(rows)?;
             ensure!(rows > 0, "FP8 core rows must be positive");
             // SAFETY: same retained operands and capacity contract as the ordinary launch.
             unsafe { (self.launch_core)(self.context.as_ptr(), capacity.try_into()?, pointers.as_ptr(), rows.try_into()?, stream) }
@@ -699,10 +731,7 @@ impl Fp8MoeModule {
     /// the loading device and is drained before any of it is released.
     pub unsafe fn launch(&self, pointers: &[*mut c_void; FP8_MOE_POINTERS], rows: usize, stream: *mut c_void)
         -> Result<()> {
-        ensure!(self.info.activation != Fp8MoeActivation::SiluFp32Once,
-            "FP32-once FP8 requires an explicit qualified capacity (no nearest dispatch)");
-        let capacity = self.info.capacity_for(rows)
-            .with_context(|| format!("{rows} rows exceed the FP8 expert package capacities"))?;
+        let capacity = self.info.implicit_capacity_for(rows)?;
         let status = (self.launch)(self.context.as_ptr(), capacity as u32, pointers.as_ptr(), i32::try_from(rows)?,
             stream);
         ensure!(status == 0, "FP8 expert launch ({rows} rows, capacity {capacity}) failed with {status}");
@@ -857,6 +886,53 @@ mod metadata_tests {
         w[0] = u32::from(FP8_MOE_ABI) | 1 << 8 | 2 << 16 | 1 << 24;
         let legacy = Fp8MoeInfo::from_words(w).unwrap();
         assert!(legacy.validate_activation(FfnActivation::SiluFp32Once, Fp8MoeProjection::Bf16).is_err());
+    }
+
+    #[test]
+    fn once_activation_refuses_implicit_direct_segmented_and_reply_selection() {
+        let mut w = words();
+        w[0] = u32::from(FP8_MOE_ABI) | 1 << 8 | 6 << 16 | 1 << 24;
+        w[1..8].copy_from_slice(&[4096, 640, 512, 8, 1280, 2, 7]);
+        w[8] = 0;
+        w[9] = 2;
+        w[10] = 1;
+        w[11] = 64;
+        let once = Fp8MoeInfo::from_words(w).unwrap();
+        let segments = [Fp8MoePrefill::Auto, Fp8MoePrefill::W8a16, Fp8MoePrefill::W8a8].map(|form|
+            Fp8MoeSegment { form, maximum_rows: cuteafd_core::spark_executions::SEGMENT_MAX_ROWS,
+                minimum_rows: 1, act_row_bytes: 4096 });
+        // Metadata parser rejects even otherwise well-formed segment entries.
+        assert!(once.validate_segmented_activation().is_err());
+        for form in segments.map(|segment| segment.form) {
+            // Both segmented launch entrypoints share this selection helper.
+            assert!(selected_segment_recipe(&once, &segments, form).is_err());
+            // Both direct and segmented reply layout requests are fail-closed.
+            for segmented in [false, true] {
+                assert!(reply_capacity(&once, &segments, form, 1, segmented).is_err());
+            }
+        }
+        assert!(segment_scratch(&once, &segments, 1).is_err());
+        // Nearest ordinary/core launches share implicit_capacity_for; the
+        // explicitly preselected capacity remains usable for later owners.
+        for rows in 1..=64 {
+            assert!(once.implicit_capacity_for(rows).is_err());
+            once.validate_launch_capacity(64, rows).unwrap();
+        }
+        // Preserve existing FP8 pre/post-product choices and traffic layout.
+        for activation in [1, 2] {
+            w[0] = u32::from(FP8_MOE_ABI) | 1 << 8 | activation << 16 | 1 << 24;
+            w[8] = 10.0f32.to_bits();
+            let control = Fp8MoeInfo::from_words(w).unwrap();
+            control.validate_segmented_activation().unwrap();
+            assert_eq!(control.implicit_capacity_for(1).unwrap(), 1);
+            assert_eq!(control.implicit_capacity_for(2).unwrap(), 64);
+            for recipe in segments {
+                assert_eq!(selected_segment_recipe(&control, &segments, recipe.form).unwrap(), recipe);
+                assert_eq!(reply_capacity(&control, &segments, recipe.form, 2, false).unwrap(), 64);
+                assert_eq!(reply_capacity(&control, &segments, recipe.form, 2, true).unwrap(),
+                    recipe.maximum_rows as usize);
+            }
+        }
     }
 
     #[test]
