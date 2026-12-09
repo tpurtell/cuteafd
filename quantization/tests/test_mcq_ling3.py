@@ -17,7 +17,7 @@ import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mcq import (calibrate, cli, encode, fork, journal as journaling, kda, ling3_ops as ops, plain, preflight,
+from mcq import (calibrate, cli, encode, fork, grouped, journal as journaling, ling3_ops as ops, plain, preflight,
                  profiles, source as sourcing, verify, writer)
 from mcq.adapters import _template, ling3, load
 import mcq_glm5_flash_tiny as glm_tiny
@@ -109,9 +109,9 @@ def test_read_plan_reads_every_tensor_once_and_expert_scales_with_their_weights(
     assert len(mtp) == 1 and sum(".mlp.experts." in extent.name for extent in mtp[0].extents) == 32 * 3 * 2
     assert adapter.expert_groups("layer-00") is None and adapter.expert_groups("layer-06") is None
     spec = adapter.expert_groups("layer-05")
-    assert (spec.count, spec.top_k, spec.stages, spec.input_dtype, spec.candidate_contract) == (
-        32, 4, (("gate_proj", "up_proj"), ("down_proj",)), torch.float32,
-        "group-eligible-last-ranked-topk-substitution-renormalized-v1")
+    assert (spec.count, spec.top_k, spec.stages, spec.input_dtype) == (
+        32, 4, (("gate_proj", "up_proj"), ("down_proj",)), torch.float32)
+    assert adapter.candidate_gamma_contract == "group-eligible-last-ranked-topk-substitution-renormalized-v1"
     owners = adapter.working_set(2)
     tokens = sum(tiny.PROMPTS)
     assert owners["device"]["input_bank"] == owners["device"]["output_sum"] == tokens * 128 * 4
@@ -285,17 +285,17 @@ def test_kda_block_is_the_lower_bound_gated_delta_rule(blocks, tokens):
     w, x = built[1].w, ops.rms_norm(hidden(tokens), built[1].w["input_layernorm.weight"], 1e-6)
     heads, dim, a = 2, 128, "attention."
     raw = (x @ w[a + "f_proj.weight"].T).reshape(tokens, heads, dim)
-    g = kda.lower_bound_decay(raw, w[a + "dt_bias"].reshape(heads, dim), w[a + "A_log"], -5)
+    g = ops.lower_bound_decay(raw, w[a + "dt_bias"].reshape(heads, dim), w[a + "A_log"], -5)
     assert float(g.min()) >= -5 and float(g.max()) < 0
     torch.testing.assert_close(g, -5 * torch.sigmoid(w[a + "A_log"].exp()[:, None] * (raw + w[a + "dt_bias"].reshape(heads, dim))))
-    soft = kda.softplus_decay(raw, w[a + "dt_bias"].reshape(heads, dim), w[a + "A_log"])
+    soft = ops.softplus_decay(raw, w[a + "dt_bias"].reshape(heads, dim), w[a + "A_log"])
     torch.testing.assert_close(soft, -w[a + "A_log"].exp()[:, None] * F.softplus(raw + w[a + "dt_bias"].reshape(heads, dim)))
 
     def conv(name):
         projected = x @ w[f"{a}{name}_proj.weight"].T
         taps = w[f"{a}{name}_conv1d.weight"]
         causal = F.conv1d(F.pad(projected.T[None], (3, 0)), taps, groups=taps.shape[0])[0].T
-        ours = kda.short_conv(projected, taps)
+        ours = ops.short_conv(projected, taps)
         torch.testing.assert_close(ours, F.silu(causal), rtol=1e-5, atol=1e-6)
         return ours.reshape(tokens, heads, dim).double()
     q, k, v = conv("q"), conv("k"), conv("v")
@@ -366,7 +366,7 @@ def test_router_is_group_limited_and_the_candidates_stay_in_the_tokens_groups(bl
     torch.testing.assert_close(gamma.sum(-1), torch.full((200,), 2.5))
     # Some token's global top-4 leaves its groups: an ungrouped router would route differently.
     assert any(sorted(ids[t].tolist()) != sorted(choice[t].topk(4).indices.tolist()) for t in range(200))
-    near, near_gamma = calibrate.grouped_candidate_routes(scores, choice, ids, groups=4, topk_group=2, group_top=2,
+    near, near_gamma = grouped.grouped_candidate_routes(scores, choice, ids, groups=4, topk_group=2, group_top=2,
                                                           norm_topk_prob=True, scale=2.5)
     assert near.shape == (200, 4) and all(
         set((near[t] // 8).tolist()) <= set(best[t].tolist()) for t in range(200))
@@ -439,8 +439,6 @@ def test_worker_count_and_a_repeat_give_the_same_bytes_through_head_and_mtp(snap
     assert len(rows) == tiny.EXPERTS and sum(natural for natural, _, _ in rows) == sum(tiny.PROMPTS) * tiny.TOP_K
     assert any(augmented for _, augmented, _ in rows) and any(identity for _, _, identity in rows)
     assert all(sum(row) >= 64 for row in rows)
-    assert {row["candidate_gamma_contract"] for row in first.metrics} == {
-        "group-eligible-last-ranked-topk-substitution-renormalized-v1"}
     # A provisional switch that reaches a layer changes its bytes from that layer on.
     class Unclamped(ling3.Adapter):
         numerics = ops.Numerics(swiglu_limit="none")
@@ -491,18 +489,19 @@ def test_adapter_keeps_the_template_contract_and_pins_what_it_executes(adapter, 
     import inspect
     public = lambda cls: {name: member for name, member in vars(cls).items() if not name.startswith("_")}
     ours, template = public(ling3.Adapter), public(_template.Adapter)
-    assert ours.keys() - template.keys() == {"numerics"} and template.keys() <= ours.keys()
+    assert ours.keys() - template.keys() == {"numerics", "candidate_gamma_contract"} and template.keys() <= ours.keys()
     for name, member in template.items():
         if inspect.isfunction(member):
             assert list(inspect.signature(member).parameters) == list(inspect.signature(ours[name]).parameters), name
     assert list(inspect.signature(ling3.Adapter.__init__).parameters) == list(
         inspect.signature(_template.Adapter.__init__).parameters)
     assert [Path(path).name for path in adapter.numeric_files] == [
-        "ling3.py", "ling3_ops.py", "kda.py", "source.py", "modeling_glm5_next.py"]
+        "ling3.py", "ling3_ops.py", "grouped.py", "kda.py", "source.py", "modeling_glm5_next.py"]
     lock = json.loads((fork.REPOSITORY / "third_party/transformers.lock.json").read_text())
     assert adapter.pins() == dict(
         transformers=dict(revision=lock["revision"], source_tree_sha256=lock["source_tree_sha256"]),
-        numerics=ops.Numerics().as_dict())
+        numerics=ops.Numerics().as_dict(),
+        candidate_gamma_contract="group-eligible-last-ranked-topk-substitution-renormalized-v1")
 
     class Rounded(ling3.Adapter):
         numerics = ops.Numerics(kda_beta="bf16")
@@ -562,6 +561,11 @@ def test_the_package_keeps_every_native_byte_and_drops_the_routed_fp8_scales(ref
     source_config = tiny.document()
     assert declaration["native_quantization_config"] == source_config.pop("quantization_config")
     assert config == source_config and declaration["bits"] == 4 and "core_bits" not in declaration
+    # Every expert's selection is recorded under the grouped recovery contract.
+    import csv
+    rows = list(csv.DictReader((output / "per-module-errors.csv").read_text().splitlines()))
+    assert len(rows) == 5 * 32 * 3 and {row["candidate_gamma_contract"] for row in rows} == {
+        grouped.CANDIDATE_GAMMA_CONTRACT}
     assert sorted(path.name for path in output.iterdir() if path.suffix != ".safetensors") == sorted(
         [*tiny.ASSETS, "config.json", "model.safetensors.index.json", "quantize_config.json", "per-module-errors.csv"])
     monkeypatch.setattr(encode.fork, "codebook", Decode)

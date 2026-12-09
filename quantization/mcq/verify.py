@@ -147,8 +147,7 @@ def heldout(adapter, plan, codec, output, root, *, device):
             # No recovery rows here: only real held-out routes measure an expert.
             bank = calibrate.ExpertBank(adapter.routes(module, context), tokens=adapter.tokens(unit),
                                         width=spec.width, experts=spec.count, top_k=spec.top_k, device=device,
-                                        input_dtype=spec.input_dtype, minimum=0,
-                                        candidate_contract=spec.candidate_contract)
+                                        input_dtype=spec.input_dtype, minimum=0)
             bounds = bank.native.bounds
             expert = max(range(spec.count), key=lambda e: (bounds[e + 1] - bounds[e], -e))
             selected, gamma = bank.natural(expert)

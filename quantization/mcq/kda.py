@@ -14,11 +14,6 @@ runs the previous path: the fork's 4-head ``bounded_kda`` over the vendor functi
 
 Everything else in ``chunk_kda`` is the vendor function's code, verbatim. With the decay mask gone
 it runs all heads in one call (the vendor function gives the same bits at every head-slice width).
-
-The operator inputs of a projected KDA (no decay LoRA: the gate input is one full-rank projection)
-are here too, in FP32: the lower-bound and softplus decay gates, the FLA query/key L2 norm and the
-causal depthwise short convolution. A family whose vendor module cannot be imported composes them
-around ``chunk_kda`` (``adapters/ling3.py``).
 """
 from __future__ import annotations
 
@@ -98,37 +93,6 @@ def pair_sums(left, key, g, *, negate, strict):
             _pair_sums[(chunks, CHUNK * CHUNK // PAIRS)](
                 left, key, g, out, NEGATE=negate, STRICT=strict, BLOCK=PAIRS, enable_fp_fusion=False)
     return out
-
-
-def lower_bound_decay(raw, dt_bias, a_log, lower_bound):
-    """The log decay per key channel of a lower-bound gate, in ``[lower_bound, 0)``:
-    ``lower_bound * sigmoid(exp(A_log[h]) * (raw + dt_bias))`` (FLA ``kda`` gate with a lower bound).
-
-    ``raw`` is the gate projection ``[..., heads, dim]`` (no LoRA), ``dt_bias`` ``[heads, dim]``,
-    ``a_log`` ``[heads]``."""
-    return float(lower_bound) * torch.sigmoid(a_log.float().exp()[:, None] * (raw.float() + dt_bias.float()))
-
-
-def softplus_decay(raw, dt_bias, a_log):
-    """FLA's unbounded gate, ``-exp(A_log[h]) * softplus(raw + dt_bias)``, in the same layout."""
-    return -a_log.float().exp()[:, None] * F.softplus(raw.float() + dt_bias.float())
-
-
-def l2_normalize(x, eps=1e-6):
-    """FLA's in-kernel query/key norm: ``x * rsqrt(sum(x^2) + eps)`` over the last axis."""
-    return x * torch.rsqrt(x.square().sum(dim=-1, keepdim=True) + float(eps))
-
-
-def short_conv(x, weight):
-    """SiLU of a causal depthwise convolution over ``x [T, C]`` from a zero history; ``weight`` is
-    ``[C, 1, K]`` and its last tap multiplies the current token. Taps are added oldest first."""
-    channels, _, taps = weight.shape
-    padded = torch.cat((x.new_zeros(taps - 1, channels), x))
-    kernel = weight.reshape(channels, taps).to(x.dtype)
-    y = padded[:len(x)] * kernel[:, 0]
-    for tap in range(1, taps):
-        y = y + padded[tap:tap + len(x)] * kernel[:, tap]
-    return F.silu(y)
 
 
 _trusted, _errors = {}, {}

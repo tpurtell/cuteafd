@@ -26,7 +26,7 @@ import re
 import torch
 import torch.nn.functional as F
 
-from .. import calibrate, kda, ling3_ops as ops, source as sourcing
+from .. import calibrate, grouped, kda, ling3_ops as ops, source as sourcing
 from ..fork import REPOSITORY
 from . import Module
 
@@ -233,12 +233,16 @@ class Adapter:
     reference_bar = REFERENCE_BAR
     numerics = ops.Numerics()
     """The provisional L1b switches of the calibration forward; part of the numeric identity."""
+    candidate_gamma_contract = grouped.CANDIDATE_GAMMA_CONTRACT
+    """How low-row recovery picks candidates for this group-limited router; the writer records it
+    with every expert's selection, and it is part of the numeric identity."""
 
     @property
     def numeric_files(self):
-        """This file, the block arithmetic, the chunked KDA with the pinned vendor function it runs,
-        and the FP8 dequantization."""
-        return (__file__, ops.__file__, kda.__file__, sourcing.__file__, self._vendor_module().__file__)
+        """This file, the block arithmetic, the grouped recovery, the chunked KDA with the pinned
+        vendor function it runs, and the FP8 dequantization."""
+        return (__file__, ops.__file__, grouped.__file__, kda.__file__, sourcing.__file__,
+                self._vendor_module().__file__)
 
     @staticmethod
     def _vendor_module():
@@ -254,7 +258,7 @@ class Adapter:
         if not Path(module.__file__).resolve().is_relative_to(tree):
             raise ValueError(f"{module.__name__} is not imported from the pinned Transformers source")
         return dict(transformers=dict(revision=lock["revision"], source_tree_sha256=lock["source_tree_sha256"]),
-                    numerics=self.numerics.as_dict())
+                    numerics=self.numerics.as_dict(), candidate_gamma_contract=self.candidate_gamma_contract)
 
     def __init__(self, source, prompts, *, core_widths=(), expert_bits=4, units=None):
         """``prompts`` are the calibration token rows in corpus order; ``units`` restricts the pass
@@ -423,8 +427,7 @@ class Adapter:
         c = self.config
         return calibrate.ExpertSpec(
             count=c.num_experts, top_k=c.num_experts_per_tok, width=self.width, group_size=GROUP_SIZE,
-            stages=EXPERT_STAGES, bits=self.expert_bits, input_dtype=torch.float32, chunk_rows=CHUNK_ROWS,
-            candidate_contract=calibrate.GROUPED_CANDIDATE_GAMMA_CONTRACT)
+            stages=EXPERT_STAGES, bits=self.expert_bits, input_dtype=torch.float32, chunk_rows=CHUNK_ROWS)
 
     def _residuals(self, module, context):
         """(residual stream after attention, the MLP input) per prompt, in corpus order."""
@@ -438,7 +441,7 @@ class Adapter:
             torch.cuda.empty_cache()
         for _, x in self._residuals(module, context):
             scores, choice, ids, gamma = ops.route(x, module.w, c)
-            near, near_gamma = calibrate.grouped_candidate_routes(
+            near, near_gamma = grouped.grouped_candidate_routes(
                 scores, choice, ids, groups=c.n_group, topk_group=c.topk_group, group_top=ops.GROUP_TOP,
                 norm_topk_prob=True, scale=c.routed_scaling_factor)
             yield x, ids, gamma, near, near_gamma

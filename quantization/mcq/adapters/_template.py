@@ -135,8 +135,7 @@ class Adapter:
     def routes(self, module, context):
         """Yield ``(hidden, ids, gamma, candidate_ids, candidate_gamma)`` per prompt in corpus
         order: the native top-k routes and, from ``calibrate.candidate_routes`` with the family's
-        ranking score, the next k candidates for low-row recovery. A group-limited router uses
-        ``calibrate.grouped_candidate_routes`` and names its contract in ``ExpertSpec``."""
+        ranking score, the next k candidates for low-row recovery."""
         raise NotImplementedError
 
     def expert_math(self, module, context) -> calibrate.ExpertMath:
