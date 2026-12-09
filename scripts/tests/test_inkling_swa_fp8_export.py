@@ -176,7 +176,10 @@ def test_private_inkling_swa_fp8_role_option_reaches_union_and_reuse_identity():
     assert '-DCUTEAFD_PRIVATE_INKLING_SWA_FP8_AOT="$private_inkling_swa_fp8_aot"' in builder
     assert "PRIVATE_INKLING_SWA_FP8)_AOT=OFF$" in builder
     wip = (ROOT / "wip.sh").read_text()
-    assert 'wip_private_inkling_swa_fp8_env=(-e "CUTEAFD_WIP_PRIVATE_INKLING_SWA_FP8_AOT=$private_inkling_swa_fp8_aot")' in wip
+    assert 'wip_private_inkling_swa_fp8_env=(-e "CUTEAFD_WIP_PRIVATE_INKLING_SWA_FP8_AOT=$private_inkling_swa_fp8_aot"' in wip
+    assert '-e CUTEAFD_WIP_NATIVE_STORE=/wip/cache/native-store)' in wip
+    sync = wip.split("native_store_sync() {", 1)[1].split("  local script=", 1)[0]
+    assert 'if [[ "$output" == coordinator && "$private_inkling_swa_fp8_aot" != OFF ]]; then\n    return 0' in sync
     assert r"""printf 'CUTEAFD_WIP_PRIVATE_INKLING_SWA_FP8_AOT=%s\n' "$private_inkling_swa_fp8_aot" """ .strip() in wip
     assert wip.count('${wip_private_inkling_swa_fp8_env[@]+"${wip_private_inkling_swa_fp8_env[@]}"}') == 1
     assert "PRIVATE_INKLING_SWA_FP8_AOT" not in (ROOT / "scripts/build/build-release-artifacts.sh").read_text()
