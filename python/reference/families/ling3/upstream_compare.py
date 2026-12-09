@@ -228,6 +228,12 @@ class UpstreamExact(UpstreamFp8):
         return model.bf16(F.linear(fp8_activations(x), requantized, bias))
 
 
+# The routed experts' fused kernel computes SwiGLU in F32 and rounds once, with or without a limit (measured
+# on layers 4-7 of the release: whole-MLP rel 2.3e-3 against 1.0e-2 for the plain kernel's BF16 arithmetic
+# and 1.5e-2 for an unrounded hand-over). The dense MLPs and the shared expert use the plain kernel.
+ROUTED_SWIGLU = "f32_once"
+
+
 class exact_arithmetic:
     """Context: the reference evaluated with the pinned backend's full precision flow, for the control
     that separates rounding from semantics. FP8 linears as ``UpstreamExact``, SwiGLU and the interleaved
@@ -735,8 +741,14 @@ class Runner:
             q, k, v, g, beta, _ = model.kda_inputs(normed, w, c, None, n)
             return model.kda_output(model.bf16(model.kda_chunked(q, k, v, g, beta)[0]), normed, w, c, n)
 
-        def feed_forward(normed):
-            return model.moe(normed, w, c, layer, n) if c.is_moe(layer) else model.mlp(normed, w, "mlp.")
+        def feed_forward(normed, routed_swiglu=ROUTED_SWIGLU):
+            if not c.is_moe(layer):
+                return model.mlp(normed, w, "mlp.")
+            routed_limit, shared_limit = c.swiglu_limits(layer, n.swiglu_limit)
+            ids, probs = model.route(normed, w, c)
+            shared = model.mlp(normed, w, "mlp.shared_experts.", shared_limit)
+            with exact_arithmetic(swiglu=routed_swiglu):
+                return model.routed_experts(normed, ids, probs, w["experts"], c, routed_limit) + shared
 
         def kernel_then_post():
             """Our F32 kernel on upstream's own kernel operands, then everything after it: the attention
@@ -788,14 +800,8 @@ class Runner:
             add("exact.attn", "default", attention(x), attn_up)
             add("exact.mlp", "default", feed_forward(x2), mlp_up)
             if c.is_moe(layer):
-                # the routed experts' fused kernel may round its SwiGLU like the step kernel: measured
-                routed_limit, shared_limit = c.swiglu_limits(layer, n.swiglu_limit)
-                ids, probs = model.route(x2, w, c)
-                shared = model.mlp(x2, w, "mlp.shared_experts.", shared_limit)
-                for style in ("f32_once", "fused_fp8"):
-                    with exact_arithmetic(swiglu=style):
-                        routed = model.routed_experts(x2, ids, probs, w["experts"], c, routed_limit)
-                    add("exact.mlp", f"routed_swiglu={style}", routed + shared, mlp_up)
+                for style in ("kernel", "fused_fp8"):       # the roundings the measurement ruled out
+                    add("exact.mlp", f"routed_swiglu={style}", feed_forward(x2, style), mlp_up)
             # the whole layer: upstream keeps the residual stream in BF16 and its norms read the rounded sums
             total = model.bf16(hidden)
             mid = model.bf16(total + model.bf16(attention(model.bf16(

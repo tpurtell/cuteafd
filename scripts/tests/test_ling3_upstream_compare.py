@@ -147,7 +147,8 @@ def teacher(c, w, layer, hidden, residual, positions, n: sources.Numerics, fp8: 
         t[".mlp.gate:out.0"], t["/select_experts:out.0"], t["/select_experts:out.1"] = logits, weights, ids.int()
         shared = swiglu_mlp("mlp.shared_experts.", ".mlp.shared_experts", shared_limit)
         t[".mlp.shared_experts:in.0"], t[".mlp.shared_experts:out"] = mlp_x, shared
-        with uc.exact_arithmetic():      # FP8 linears, BF16 storage and kernel rounding, as upstream
+        # FP8 linears, BF16 storage and the routed kernel's rounding, as upstream
+        with uc.exact_arithmetic(swiglu=uc.ROUTED_SWIGLU):
             routed = model.routed_experts(mlp_x.float(), ids, weights, fp8.experts(w["experts"]), c, routed_limit)
         update = bf(routed + shared.float())
         t[".mlp.experts:out"] = update
@@ -248,8 +249,8 @@ def test_upstream_fp8_arm_explains_the_block_difference():
     for tap in ("exact.attn_pre", "exact.attn_post", "exact.attn_kernel", "exact.attn", "exact.mlp", "exact.layer"):
         assert max(row["rel_l2"] for row in matched.rows
                    if row["tap"] == tap and not row["variant"].startswith("routed_swiglu=")) < 4e-3, tap
-    # the teacher's routed experts round like the plain kernel, so the other two roundings stand out
-    for style in ("f32_once", "fused_fp8"):
+    # the teacher's routed experts round once from F32 (as measured upstream): the other roundings stand out
+    for style in ("kernel", "fused_fp8"):
         assert matched.worst("exact.mlp", f"routed_swiglu={style}") > 4e-3, style
     assert matched.worst("exact.layer", "default") < 0.5 * matched.worst("emulated.layer", "default")
     assert report.worst("exact.attn", "default") > 2 * matched.worst("exact.attn", "default")
