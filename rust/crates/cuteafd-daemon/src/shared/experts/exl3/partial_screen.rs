@@ -169,6 +169,11 @@ fn decode_wide(record: &[u8], wide: PartialWire) -> Vec<f32> {
             let (values, scales) = record.split_at(WIDTH);
             (0..WIDTH).map(|i| e4m3_decode(values[i]) * (scales[i / 32] as f32 - 127.0).exp2()).collect()
         }
+        PartialWire::Nvfp4Row => {
+            let mut row = vec![0.0; WIDTH];
+            cuteafd_core::nvfp4_row::decode(record, &mut row);
+            row
+        }
     }
 }
 
