@@ -807,7 +807,7 @@ impl Rht128ArenaIdentity {
             });
         }
 
-        let mut canonical_layers = Vec::with_capacity(num_hidden_layers);
+        let mut canonical_layers = Vec::with_capacity(ordered_ownership.len());
         for (layer_index, ownership) in ordered_ownership.into_iter().enumerate() {
             let entry = plan
                 .layers
@@ -863,7 +863,13 @@ fn validate_rank_layers(
     num_hidden_layers: usize,
     layers: &[Rht128LayerIdentity],
 ) -> Result<(Vec<Rht128LayerOwnership>, bool), Rht128Error> {
-    let mut slots: Vec<Option<Rht128LayerOwnership>> = vec![None; num_hidden_layers];
+    if num_hidden_layers == 0 {
+        return Err(Rht128Error::EmptyLayerSet);
+    }
+
+    // Bound allocations strictly by `layers.len()` instead of `num_hidden_layers` so an oversized
+    // declared `num_hidden_layers` (e.g. `usize::MAX`) returns `Err` instead of panicking.
+    let mut by_layer: BTreeMap<usize, Rht128LayerOwnership> = BTreeMap::new();
     let mut rank_has_rotated = false;
 
     for &Rht128LayerIdentity {
@@ -878,7 +884,7 @@ fn validate_rank_layers(
                 num_hidden_layers,
             });
         }
-        if slots[layer_index].is_some() {
+        if by_layer.contains_key(&layer_index) {
             return Err(Rht128Error::DuplicateLayer { layer_index });
         }
         match ownership {
@@ -932,16 +938,29 @@ fn validate_rank_layers(
                 }
             }
         }
-        slots[layer_index] = Some(ownership);
+        by_layer.insert(layer_index, ownership);
     }
 
-    let mut ordered = Vec::with_capacity(num_hidden_layers);
-    for (layer_index, slot) in slots.into_iter().enumerate() {
-        let ownership = slot.ok_or(Rht128Error::MissingLayer {
+    if by_layer.len() != num_hidden_layers {
+        // Every inserted key is unique and `< num_hidden_layers`, so
+        // `by_layer.len() < num_hidden_layers` and the first gap in sorted keys (or
+        // `by_layer.len()` when keys are contiguous `0..by_layer.len()`) is the smallest missing
+        // global layer index.
+        let layer_index = by_layer
+            .keys()
+            .enumerate()
+            .find_map(|(expected, &actual)| (actual != expected).then_some(expected))
+            .unwrap_or(by_layer.len());
+        return Err(Rht128Error::MissingLayer {
             rank,
             layer_index,
             num_hidden_layers,
-        })?;
+        });
+    }
+
+    let mut ordered = Vec::with_capacity(by_layer.len());
+    for (expected_index, (layer_index, ownership)) in by_layer.into_iter().enumerate() {
+        debug_assert_eq!(layer_index, expected_index);
         ordered.push(ownership);
     }
 
@@ -991,7 +1010,7 @@ pub fn rht128_identity_digest(
         });
     }
 
-    let mut ordered_arenas: Vec<Option<&Rht128ArenaIdentity>> = vec![None; world_size];
+    let mut ordered_arenas: Vec<Option<&Rht128ArenaIdentity>> = vec![None; arenas.len()];
     for arena in arenas {
         if arena.world_size != world_size {
             return Err(Rht128Error::InconsistentWorldMetadata {
@@ -1033,7 +1052,7 @@ pub fn rht128_identity_digest(
         .map(|slot| slot.expect("contiguous ranks 0..world_size verified above"))
         .collect();
 
-    let mut rank_layers: Vec<Vec<Rht128LayerOwnership>> = Vec::with_capacity(world_size);
+    let mut rank_layers: Vec<Vec<Rht128LayerOwnership>> = Vec::with_capacity(ordered_arenas.len());
     let mut any_rotated = false;
 
     for (rank, &arena) in ordered_arenas.iter().enumerate() {
