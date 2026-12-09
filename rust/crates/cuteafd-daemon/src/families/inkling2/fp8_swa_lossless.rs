@@ -251,7 +251,7 @@ fn run_cases(family:&str,speculator:&str,encoding:ModelEncoding,eos:Vec<u32>,max
 
 /// Apply the actual family CLI's relevant process policy, without starting
 /// its HTTP wrapper. Unsupported media is excluded from this text-only test.
-fn prepare_cli(cli:&mut Cli,matches:&clap::ArgMatches,native:&Path)->Result<()> {
+pub(crate) fn prepare_cli(cli:&mut Cli,matches:&clap::ArgMatches,native:&Path)->Result<()> {
     use cuteafd_loader::plan::MediaMode;
     ensure!(cli.vision==Some(MediaMode::Off) && cli.audio.is_none_or(|a|a==MediaMode::Off),
         "private CaseSet10 requires --vision off and no audio tower");
@@ -405,3 +405,6 @@ fn private_case_mode_is_not_a_public_server_argument() {
         assert!(Cli::command().try_get_matches_from(private).is_err());
     }
 }
+
+#[path = "fp8_swa_private_panel.rs"]
+mod private_panel;

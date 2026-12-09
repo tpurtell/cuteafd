@@ -95,4 +95,4 @@ impl SchedulerMode {
 }
 
 #[cfg(test)]
-mod fp8_swa_lossless;
+pub(crate) mod fp8_swa_lossless;

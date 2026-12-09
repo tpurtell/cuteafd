@@ -14,6 +14,9 @@ use std::{path::PathBuf, sync::Arc};
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct GoldenArgs {
+    #[cfg(test)]
+    #[arg(skip)]
+    pub(crate) private_swa_checks: bool,
     #[command(flatten)]
     pub attention: crate::cli::CoreViewArgs,
     #[arg(long)]
@@ -218,6 +221,10 @@ fn run(mut args: GoldenArgs) -> Result<()> {
     let draft = execution.draft.iter().flat_map(|binding| binding.golden_owners()).collect();
     let kv_records = crate::shared::golden_kv::records(target, swa, draft);
     crate::shared::golden_kv::emit(&kv_records, cfg.text.unpadded_vocab_size)?;
+    #[cfg(test)]
+    if args.private_swa_checks {
+        return private_qualification::check(&args, &tokens, &library, &mut execution, _inputs.host_prefix.quota_bytes, admitted.solved.served_context() as usize);
+    }
     if let Some(oracle) = &args.draft_oracle {
         let binding = execution.draft.as_ref().ok_or_else(|| anyhow::anyhow!("Mini draft oracle missing body"))?;
         let embed = execution.target.operand("model.llm.embed.weight")?.buffer;
@@ -754,3 +761,7 @@ mod kv_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "golden_private_qualification.rs"]
+mod private_qualification;
