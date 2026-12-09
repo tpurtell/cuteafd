@@ -2,6 +2,9 @@
 
 The upstream files below were read as text only; none of them is imported or run.
 """
+from __future__ import annotations
+
+from dataclasses import dataclass
 
 CHECKPOINT = "inclusionAI/Ling-3.2-flash"
 REVISION = "e3042e5f03c61d012b1574a0956bb03b16f464fc"
@@ -27,12 +30,98 @@ SGLANG_FILES = {
     "python/sglang/srt/models/bailing_moe_v3.py": "4658f12c696ad1e106d8df2f597c49d629fe86aaff313dfcc16d0cc9e9233808",
 }
 
-# D2 (PLAN.md): the HF remote code ignores expert_swiglu_limit_list / share_expert_swiglu_limit_list;
-# vLLM (SwigluStepAndMul, activation.py:528-534) and SGLang (bailing_moe_v3.py:714-726) apply
-# silu(gate).clamp(max=L) * up.clamp(-L, L) to routed and shared experts on every layer with L != 0.
-# "vllm" is the working assumption; L1b (#514) freezes it against the pinned backend.
-SWIGLU_LIMIT_MODES = ("vllm", "none")
-DEFAULT_SWIGLU_LIMIT_MODE = "vllm"
+# Numerical switches L1b (#514) flips and freezes against the pinned vLLM run (D2 + the attention
+# audit ling503-attn-design REPORT.md section 4.1, L1b-1..L1b-10). Each default follows the upstream
+# modeling code (modeling_bailing_moe_v3_vl.py @ REVISION, cited as "HF L<n>") except swiglu_limit
+# (PLAN.md D2: vLLM/SGLang). The reference computes in F32; a "bf16" choice rounds that one value to
+# BF16 where the upstream BF16 model holds it in BF16, so L1b can measure each rounding point alone.
+NUMERICS_DOC = {
+    "swiglu_limit": ("vllm", ("vllm", "none"),
+                     "D2: vLLM SwigluStepAndMul (activation.py:528-534) / SGLang bailing_moe_v3.py:714-726 clamp "
+                     "layers 64-71; HF ignores expert_swiglu_limit_list ('none')"),
+    "kda_gate": ("lower_bound", ("lower_bound", "softplus"),
+                 "L1b-2: HF L1240-1242 chunk_kda(use_gate_in_kernel=True, lower_bound=kda_lower_bound): "
+                 "lb * sigmoid(exp(A_log) * (f + dt_bias)); 'softplus' = fla's unbounded "
+                 "-exp(A_log) * softplus(f + dt_bias)"),
+    "kda_beta": ("f32", ("f32", "bf16"),
+                 "L1b-1: HF L1222 beta = b_proj(x).float().sigmoid(), kept FP32; 'bf16' rounds beta (GLM Flash)"),
+    "kda_conv_round": ("f32", ("f32", "bf16"),
+                       "L1b-3: HF L1114-1128 ShortConvolution(activation='silu') output feeds the in-kernel L2 "
+                       "norm; the BF16 model holds it in BF16 ('bf16')"),
+    "kda_l2_eps": (1e-6, None, "L1b-3: HF L1239 use_qk_l2norm_in_kernel=True, fla l2norm eps 1e-6"),
+    "kda_onorm_eps": ("config", None, "L1b-4: HF L1149 FusedRMSNormGated(eps=config.rms_norm_eps); 'config' = 1e-6"),
+    "kda_onorm_gate": ("sigmoid", ("sigmoid", "silu"),
+                       "L1b-4: HF L1149 FusedRMSNormGated(..., activation='sigmoid'): rmsnorm(o) * w * sigmoid(g)"),
+    "mla_norm_round": ("f32", ("f32", "bf16"),
+                       "L1b-6: HF L170-175 RMSNorm returns weight * normalized.to(input_dtype); 'bf16' rounds the "
+                       "normalized q_a/kv_a latents before the weight"),
+    "rope_pairing": ("interleaved", ("interleaved", "half"),
+                     "L1b-7d: HF L1042-1043 rope_interleave (configuration default True): GPT-J pairs (2k, 2k+1); "
+                     "'half' = rotate_half pairs (k, k+32)"),
+    "mrope_layout": ("video_rope", ("video_rope", "sections"),
+                     "L1b-7a-c: HF L253 apply_video_rope (L257-288): slots 0-23 H/W alternating, 24-31 T; "
+                     "'sections' = contiguous [T 8 | H 12 | W 12] (Qwen2-VL)"),
+    "mla_softmax_scale": ("qk_head_dim", None,
+                          "L1b-8: HF L1003-1009 qk_head_dim^-0.5 = 192^-0.5, no mscale (rope_scaling null); or a float"),
+    "mla_gate_input": ("normed", ("normed", "residual"),
+                       "L1b-9: HF L1076 g_proj(hidden_states) on the attention input, i.e. after "
+                       "input_layernorm (L1426)"),
+    "mla_gate_round": ("f32", ("f32", "bf16"),
+                       "L1b-9: HF L1077 sigmoid(gate.float()).type_as(hidden_states) rounds the gate to BF16"),
+    "mtp_main_hidden": ("final_norm", ("final_norm", "pre_norm"),
+                        "L1b-10: HF L1793-1794 + L1800-1823 feed model.norm output to the MTP layer "
+                        "(vLLM returns normed hidden, bailing_moe_v3.py:1463)"),
+    "mtp_concat": ("embed_first", ("embed_first", "hidden_first"),
+                   "L1b-10: HF L1323 eh_proj(cat([enorm(embed), hnorm(hidden)]))"),
+}
+
+
+@dataclass(frozen=True)
+class Numerics:
+    """One explicit choice per open numerical question; ``Numerics()`` is the documented default."""
+    swiglu_limit: str = NUMERICS_DOC["swiglu_limit"][0]
+    kda_gate: str = NUMERICS_DOC["kda_gate"][0]
+    kda_beta: str = NUMERICS_DOC["kda_beta"][0]
+    kda_conv_round: str = NUMERICS_DOC["kda_conv_round"][0]
+    kda_l2_eps: float = NUMERICS_DOC["kda_l2_eps"][0]
+    kda_onorm_eps: str | float = NUMERICS_DOC["kda_onorm_eps"][0]
+    kda_onorm_gate: str = NUMERICS_DOC["kda_onorm_gate"][0]
+    mla_norm_round: str = NUMERICS_DOC["mla_norm_round"][0]
+    rope_pairing: str = NUMERICS_DOC["rope_pairing"][0]
+    mrope_layout: str = NUMERICS_DOC["mrope_layout"][0]
+    mla_softmax_scale: str | float = NUMERICS_DOC["mla_softmax_scale"][0]
+    mla_gate_input: str = NUMERICS_DOC["mla_gate_input"][0]
+    mla_gate_round: str = NUMERICS_DOC["mla_gate_round"][0]
+    mtp_main_hidden: str = NUMERICS_DOC["mtp_main_hidden"][0]
+    mtp_concat: str = NUMERICS_DOC["mtp_concat"][0]
+
+    def __post_init__(self):
+        for name, (default, choices, _) in NUMERICS_DOC.items():
+            value = getattr(self, name)
+            if choices is not None:
+                if value not in choices:
+                    raise ValueError(f"numerics {name}={value!r}; expected one of {choices}")
+            elif value != default and (isinstance(value, bool) or not isinstance(value, (int, float))
+                                       or not value > 0):
+                raise ValueError(f"numerics {name}={value!r}; expected {default!r} or a positive float")
+
+    @classmethod
+    def parse(cls, items=()) -> "Numerics":
+        """``["kda_beta=bf16", "kda_l2_eps=1e-5", ...]`` -> Numerics; unknown keys are refused."""
+        values = {}
+        for item in items:
+            name, sep, text = item.partition("=")
+            if not sep or name not in NUMERICS_DOC:
+                raise ValueError(f"unknown numerics switch {item!r}; known: {sorted(NUMERICS_DOC)}")
+            if NUMERICS_DOC[name][1] is None and text != NUMERICS_DOC[name][0]:
+                values[name] = float(text)
+            else:
+                values[name] = text
+        return cls(**values)
+
+    def as_dict(self) -> dict:
+        return {name: getattr(self, name) for name in NUMERICS_DOC}
+
 
 # D3 (PLAN.md): image/video M-RoPE positions differ between the HF remote code (get_rope_index,
 # modeling L1914-1977) and vLLM (_get_bailing_mrope_positions, bailing_moe_v3_vl.py:85-150).
@@ -73,7 +162,7 @@ SEMANTICS = {
     ),
     "swiglu_limit": (
         "Layers 64-71 carry limit 10 for routed and shared experts. vLLM/SGLang: silu(gate).clamp(max=10) * "
-        "up.clamp(-10, 10). HF remote code ignores the lists. Switch: SWIGLU_LIMIT_MODES, default 'vllm' "
+        "up.clamp(-10, 10). HF remote code ignores the lists. Switch: Numerics.swiglu_limit, default 'vllm' "
         "pending L1b (#514)."
     ),
     "mtp": (
@@ -99,7 +188,7 @@ ROOT_ARITHMETIC = {
         "Official FP8 E4M3 checkpoint with 128x128 FP32 block scales dequantized to F32 (BF16 tensors as "
         "stored), IEEE F32 forward; 63 KDA layers (chunked delta rule, 64-token chunks, exact against the "
         "token recurrence) + 9 gated MLA layers (interleaved M-RoPE, 128-row causal tiles); 4 dense + 68 "
-        "MoE layers with group-limited sigmoid routing; SwiGLU limit per SWIGLU_LIMIT_MODES; untied F32 "
+        "MoE layers with group-limited sigmoid routing; every open choice per sources.Numerics; untied F32 "
         "lm_head; fixed-M128 projections."
     ),
 }

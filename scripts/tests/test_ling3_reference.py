@@ -24,7 +24,13 @@ def test_sources_pins_well_formed():
     for digest in (sources.CONFIG_SHA256, sources.INDEX_SHA256, sources.MODELING_SHA256,
                    *sources.VLLM_FILES.values(), *sources.SGLANG_FILES.values()):
         assert len(digest) == 64 and int(digest, 16) >= 0
-    assert sources.DEFAULT_SWIGLU_LIMIT_MODE in sources.SWIGLU_LIMIT_MODES
+    assert sources.Numerics().as_dict() == {name: doc[0] for name, doc in sources.NUMERICS_DOC.items()}
+    assert all(" L" in doc[2] or ".py:" in doc[2] for doc in sources.NUMERICS_DOC.values())
+    assert sources.Numerics.parse(["kda_beta=bf16", "kda_l2_eps=1e-5"]) == sources.Numerics(kda_beta="bf16",
+                                                                                           kda_l2_eps=1e-5)
+    for bad in (["kda_beta=f16"], ["nope=1"], ["kda_l2_eps=-1"], ["kda_beta"]):
+        with pytest.raises(ValueError):
+            sources.Numerics.parse(bad)
     assert set(sources.POSITION_MODES) == {"hf", "vllm"}
 
 
@@ -335,9 +341,11 @@ def test_swiglu_limit_switch_and_moe_against_naive():
                     p = f"mlp.experts.{ids[t, slot].item()}."
                     expected[t] += probs[t, slot] * model.mlp(x[t:t + 1], w, p, limit)[0]
             expected += model.mlp(x, w, "mlp.shared_experts.", limit)
-            torch.testing.assert_close(model.moe(x, w, c, index, mode), expected, rtol=1e-5, atol=1e-5)
+            numerics = sources.Numerics(swiglu_limit=mode)
+            torch.testing.assert_close(model.moe(x, w, c, index, numerics), expected, rtol=1e-5, atol=1e-5)
     w = _weights(c, 6)
-    assert not torch.allclose(model.moe(x, w, c, 6, "vllm"), model.moe(x, w, c, 6, "none"))
+    assert not torch.allclose(model.moe(x, w, c, 6, sources.Numerics(swiglu_limit="vllm")),
+                              model.moe(x, w, c, 6, sources.Numerics(swiglu_limit="none")))
     gate, up = torch.tensor([-3.0, 0.2, 20.0]), torch.tensor([30.0, -30.0, 2.0])
     assert torch.equal(model.swiglu(gate, up, 10.0),
                        torch.nn.functional.silu(gate).clamp(max=10.0) * up.clamp(-10.0, 10.0))
@@ -365,7 +373,7 @@ def _run(c, tokens, seed=0):
     for index in range(c.num_hidden_layers):
         hidden = model.layer_forward(hidden, _weights(c, index, seed), c, index)
     features = model.final_hidden(hidden, outer, c)
-    return features, model.lm_head_logits(features, outer), outer
+    return hidden, model.lm_head_logits(features, outer), outer
 
 
 @container
@@ -391,18 +399,21 @@ def test_full_tiny_model_is_bitwise_prefix_invariant():
 def test_mtp_layer_reads_next_token_and_main_features():
     c = _tiny()
     tokens = torch.randint(0, c.vocab_size, (12,), generator=torch.Generator().manual_seed(11)).tolist()
-    features, logits, outer = _run(c, tokens)
+    hidden, logits, outer = _run(c, tokens)
     w = _weights(c, c.mtp_index)
     assert c.is_mla(c.mtp_index) and c.is_moe(c.mtp_index)
     nxt = tokens[1:] + [0]
-    out, mtp_logits = model.mtp_forward(features, nxt, w, outer, c)
-    assert out.shape == features.shape and mtp_logits.shape == logits.shape
+    out, mtp_logits = model.mtp_forward(hidden, nxt, w, outer, c)
+    assert out.shape == hidden.shape and mtp_logits.shape == logits.shape
     changed = list(nxt)
     changed[5] = (changed[5] + 1) % c.vocab_size
-    _, other = model.mtp_forward(features, changed, w, outer, c)
+    _, other = model.mtp_forward(hidden, changed, w, outer, c)
     assert torch.equal(other[:5], mtp_logits[:5]) and not torch.equal(other[5], mtp_logits[5])
+    for switch in ({"mtp_main_hidden": "pre_norm"}, {"mtp_concat": "hidden_first"}):
+        _, moved = model.mtp_forward(hidden, nxt, w, outer, c, numerics=sources.Numerics(**switch))
+        assert not torch.allclose(moved, mtp_logits), switch
     with pytest.raises(ValueError):
-        model.layer_forward(features, w, c, c.mtp_index)
+        model.layer_forward(hidden, w, c, c.mtp_index)
 
 
 @container
@@ -490,3 +501,40 @@ def test_config_refuses_unsupported_variants():
 def test_installed_snapshot_headers_match_the_contract():
     family = golden.Family(Path(os.environ["CUTEAFD_LING3_SNAPSHOT"]), "cpu")
     assert family.check_all() == sources.TENSORS
+
+
+ALTERNATIVES = {"swiglu_limit": "none", "kda_gate": "softplus", "kda_beta": "bf16", "kda_conv_round": "bf16",
+                "kda_l2_eps": 1e-3, "kda_onorm_eps": 1e-2, "kda_onorm_gate": "silu", "mla_norm_round": "bf16",
+                "rope_pairing": "half", "mrope_layout": "sections", "mla_softmax_scale": 0.05,
+                "mla_gate_input": "residual", "mla_gate_round": "bf16"}
+
+
+@container
+@pytest.mark.parametrize("name", sorted(ALTERNATIVES))
+def test_every_numerics_switch_moves_the_value_it_governs(name):
+    assert set(ALTERNATIVES) | {"mtp_main_hidden", "mtp_concat"} == set(sources.NUMERICS_DOC)
+    c = _tiny()
+    index = 6 if name == "swiglu_limit" else 7 if name.startswith(("mla", "rope", "mrope")) else 5
+    w = _weights(c, index)
+    x = torch.randn(40, c.hidden_size, generator=torch.Generator().manual_seed(14)) * 3
+    # Media positions (T, H, W differ) so the rotary layout switches are observable.
+    positions = model.mrope_positions("vllm", [0] * 4 + [1] * 32 + [0] * 4, image_grids=[(1, 8, 16)])
+    base = model.layer_forward(x, w, c, index, positions)
+    moved = model.layer_forward(x, w, c, index, positions, numerics=sources.Numerics(**{name: ALTERNATIVES[name]}))
+    assert torch.isfinite(moved).all() and not torch.allclose(moved, base), name
+
+
+@container
+def test_switch_semantics():
+    c = _tiny()
+    w = _weights(c, 1)
+    x = torch.randn(9, c.hidden_size, generator=torch.Generator().manual_seed(15))
+    beta = model.kda_inputs(x, w, c, numerics=sources.Numerics(kda_beta="bf16"))[4]
+    assert torch.equal(beta, torch.sigmoid(x @ w["attention.b_proj.weight"].T).to(torch.bfloat16).float())
+    g = model.kda_inputs(x, w, c, numerics=sources.Numerics(kda_gate="softplus"))[3]
+    raw = (x @ w["attention.f_proj.weight"].T).reshape(9, 2, 16) + w["attention.dt_bias"].reshape(2, 16)
+    torch.testing.assert_close(g, -w["attention.A_log"].exp()[:, None] * torch.nn.functional.softplus(raw))
+    assert model.mrope_axes(c, "sections") == [0, 0, 1, 2] and model.mrope_axes(c) == [1, 2, 0, 0]
+    cos, sin = model.mrope_phase(torch.arange(5), c, sources.Numerics(rope_pairing="half"))
+    assert torch.equal(cos[:, 0, :4], cos[:, 0, 4:])
+    assert model.mla_softmax_scale(c) == 16 ** -0.5
