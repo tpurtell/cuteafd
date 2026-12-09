@@ -8,6 +8,7 @@
 pub mod cache;
 pub mod config;
 pub mod routed;
+pub mod package_attestation;
 pub mod weights;
 pub mod workspace;
 

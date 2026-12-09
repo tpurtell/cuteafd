@@ -64,6 +64,10 @@ impl LingBankKey {
         Self { role, format, world: slice.world, width: slice.width, class: slice.class }
     }
 
+    pub(super) fn parts(self) -> (LingRoutedFormat, LingRoutedRole, usize, usize, LingRoutedClass) {
+        (self.format, self.role, self.world, self.width, self.class)
+    }
+
     /// World-qualified logical path; physical binary dedup requires later
     /// receipt/hash verification, never width alone.
     pub fn directory(self) -> String {
