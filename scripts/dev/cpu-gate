@@ -51,7 +51,9 @@ on --scripts TARGET. The gate never pulls or installs the image. In --base
 mode only, a legacy base whose pinned commit has no MCQ tests or no dev
 toolchain identity script is reported as not_present (empty baseline); the
 head must still run MCQ, and any real base runner or collection failure is
-not an empty baseline.
+not an empty baseline. For a present base, only its pinned tracked MCQ modules
+run; stale modules or changed/missing tracked inputs in the gate-owned checkout
+fail closed without deleting any files.
 --benches runs
 the release host-cost bounds (BENCHES: the draft policy's round median at C16
 under CUTEAFD_POLICY_BENCH_MAX_US) as their own suite,
@@ -2547,19 +2549,35 @@ def mcq_image(source, docker, env):
     raise ValueError('no matching installed MCQ dev image')
 
 
-def mcq_legacy_base_absence(source, head, env):
-    """Positive absence in the pinned base tree, not a failed runner or missing checkout file."""
+def mcq_base_inputs(source, head, env):
+    """Pinned base run set or positive absence, never a working-tree glob as the run set."""
     toolchain = 'scripts/build/dev-toolchain.py'
     files = set(checked(['git', '-C', str(source), 'ls-tree', '-r', '--name-only', '-z',
                          head, '--', 'quantization/tests', toolchain], env=env, timeout=30).split('\0'))
-    tests = [name for name in files if re.fullmatch(r'quantization/tests/test_mcq_[^/]*\.py', name)]
+    tests = sorted(name for name in files if re.fullmatch(r'quantization/tests/test_mcq_[^/]*\.py', name))
     if not tests:
-        return 'legacy base: no tracked MCQ test modules at its pinned commit'
+        return [], 'legacy base: no tracked MCQ test modules at its pinned commit'
     if toolchain not in files:
-        return 'legacy base: no tracked dev-toolchain.py at its pinned commit'
+        return [], 'legacy base: no tracked dev-toolchain.py at its pinned commit'
     if not all((source / name).is_file() for name in [*tests, toolchain]):
         raise ValueError('pinned MCQ inputs missing from base checkout')
-    return None
+    # An owned base may retain untracked files when switching revisions. Refuse
+    # unmatched modules rather than accidentally executing or importing one.
+    found = {str(path.relative_to(source)) for path in
+             (source / 'quantization/tests').glob('test_mcq_*.py')}
+    if found != set(tests):
+        raise ValueError('MCQ module set differs from pinned base checkout')
+    # A stale helper can be imported even if pytest is given only tracked test
+    # paths. Reject untracked Python sources (including ignored ones) here too.
+    others = checked(['git', '-C', str(source), 'ls-files', '--others', '-z', '--', 'quantization'],
+                     env=env, timeout=30).split('\0')
+    if any(name.endswith('.py') for name in others):
+        raise ValueError('untracked Python sources in base quantization checkout')
+    # Require tracked quantization and dev toolchain inputs (including imported
+    # helpers and image recipe) to match the base, not just exist.
+    checked(['git', '-C', str(source), 'diff', '--quiet', head, '--', 'quantization', 'docker', 'scripts/build'],
+            env=env, timeout=30)
+    return tests, None
 
 
 def mcq(source, root, args, env, *, legacy_base_head=None):
@@ -2569,13 +2587,14 @@ def mcq(source, root, args, env, *, legacy_base_head=None):
     host_env = {**child_env(), **privacy.NO_LOGINS}
     if legacy_base_head is not None:
         try:
-            absent = mcq_legacy_base_absence(source, legacy_base_head, host_env)
+            tests, absent = mcq_base_inputs(source, legacy_base_head, host_env)
         except (OSError, ValueError, subprocess.SubprocessError, SystemExit):
             return {**result, 'error': 'could not verify MCQ inputs in pinned base tree'}
         if absent:
             return {**result, 'status': 'not_present', 'ids_certain': True, 'note': absent}
-    tests = sorted(str(path.relative_to(source))
-                   for path in (source / 'quantization/tests').glob('test_mcq_*.py') if path.is_file())
+    else:
+        tests = sorted(str(path.relative_to(source))
+                       for path in (source / 'quantization/tests').glob('test_mcq_*.py') if path.is_file())
     if not tests:
         return {**result, 'error': 'no MCQ test files found'}
     # Do not forward caller Docker context/host, even if the host uses another default runtime.

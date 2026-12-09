@@ -2787,3 +2787,50 @@ def test_mcq_genuine_base_collection_error_is_not_an_empty_baseline(tmp_path, mo
     record = dict(suites=[head], base=dict(suites=[base]))
     gate.compare_suites(record, SimpleNamespace(mcq=True))
     assert record['verdict'] == 'failed' and record['new_failing'] == {'mcq': None}
+
+
+@pytest.mark.parametrize('stale', ['quantization/tests/test_mcq_stale.py',
+                                  'quantization/tests/mcq_stale_helper.py'])
+def test_mcq_pinned_base_rejects_stale_untracked_modules_but_head_scope_stays_complete(
+        tmp_path, monkeypatch, stale):
+    source = tmp_path / 'source'
+    pin = mcq_revision(source)
+    tracked = 'quantization/tests/test_mcq_one.py'
+    # First check the clean owned base's actual target list.
+    assert gate.mcq_base_inputs(source, pin, {}) == ([tracked], None)
+    path = source / stale
+    path.write_text('def test_stale(): pass\n')
+    assert gate.mcq(source, tmp_path, ARGS, {}, legacy_base_head=pin)['status'] == 'failed'
+    assert path.is_file(), 'gate must not delete caller files'
+    monkeypatch.setattr(gate, 'mcq_image', lambda *a: ('sha256:' + 'a' * 64, 'b' * 16))
+    seen = []
+
+    def run(cmd, log, *a, **kw):
+        seen.append(cmd)
+        log.write_text('1 passed in 1.00s\n')
+        return 0, 1.
+
+    real_run = subprocess.run
+    monkeypatch.setattr(gate, 'run_logged', run)
+    monkeypatch.setattr(gate.subprocess, 'run', lambda cmd, **kw:
+                        SimpleNamespace(returncode=1, stderr='No such container')
+                        if cmd[0] == 'docker' else real_run(cmd, **kw))
+    # A head can intentionally include new not-yet-committed tests, preserving
+    # the existing head glob behavior; helpers themselves aren't test targets.
+    assert gate.mcq(source, tmp_path, ARGS, {})['status'] == 'pass'
+    expected = sorted([tracked, stale] if 'test_mcq_' in stale else [tracked])
+    assert seen[0][-len(expected):] == expected
+    path.unlink()
+    assert gate.mcq(source, tmp_path, ARGS, {}, legacy_base_head=pin)['status'] == 'pass'
+    assert seen[-1][-1] == tracked
+
+
+@pytest.mark.parametrize('changed', ['quantization/tests/test_mcq_one.py', 'scripts/build/dev-toolchain.py'])
+def test_mcq_present_base_refuses_changed_tracked_inputs(tmp_path, changed):
+    source = tmp_path / 'source'
+    pin = mcq_revision(source)
+    path = source / changed
+    path.write_text('# changed tracked input\n')
+    result = gate.mcq(source, tmp_path, ARGS, {}, legacy_base_head=pin)
+    assert result['status'] == 'failed' and 'could not verify MCQ inputs' in result['error']
+    assert path.read_text() == '# changed tracked input\n'
