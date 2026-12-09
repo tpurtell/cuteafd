@@ -164,11 +164,8 @@ impl<'a> Hy4Backend<'a> {
         let prefill_waves = engine.prefill_waves();
         let vocab = engine.cfg.vocab_size;
         let bms = engine.bms_sealer();
-        let layout = family.layout();
-        ensure!(
-            context > 0 && context <= engine.cfg.max_position && context <= layout.pages * PAGE_ROWS,
-            "Hy4 served context {context} outside admitted pool/checkpoint"
-        );
+        crate::families::hy4_common::ensure_served_context(
+            context, engine.cfg.max_position, engine.served_context_tokens())?;
         ensure!(
             unit_rows > 0 && unit_rows <= engine.max_rows,
             "Hy4 unit_rows {unit_rows} outside 1..={}",

@@ -2052,7 +2052,8 @@ impl<'a> Hy4Engine<'a> {
         onboarded_experts: Vec<Option<Exl3Tp2<'a>>>,
     ) -> Result<Self> {
         let context_split = devices.len() == 2 && attention == AttentionPlacement::Context;
-        let max_context = max_pages * if context_split { 2 * PAGE_ROWS } else { PAGE_ROWS };
+        let max_context = crate::families::hy4_common::served_context_tokens(
+            max_pages, if context_split { devices.len() } else { 1 });
         Self::new_serving(
             devices,
             programs,
@@ -2986,6 +2987,12 @@ impl<'a> Hy4Engine<'a> {
             "Hy4-flash decode graph prewarm completed"
         );
         Ok(())
+    }
+
+    /// Tokens this launch serves: `max_pages` on each rank the context is split over (#483).
+    pub(crate) fn served_context_tokens(&self) -> usize {
+        crate::families::hy4_common::served_context_tokens(
+            self.max_pages, if self.context_split { self.ranks.len() } else { 1 })
     }
 
     pub(crate) fn prefix(&self) -> Result<Hy4Prefix<'a>> {
