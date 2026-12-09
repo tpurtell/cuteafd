@@ -6,6 +6,7 @@ from __future__ import annotations
 import ast
 import dataclasses
 import functools
+import hashlib
 import importlib.util
 import json
 import re
@@ -1456,6 +1457,20 @@ def test_shared_draft_exports_keep_their_table_order_and_ergo_appends_last(expor
     calls = [ast.unparse(node) for node in ast.walk(build)
              if isinstance(node, ast.Call) and ast.unparse(node.func) == "shared_draft_bf16_work"]
     assert sorted(calls) == ["shared_draft_bf16_work()", "shared_draft_bf16_work(ergo=True)"]
+
+
+# sha256 of repr([(suffix, max_rows), ...]) of the shared drafter worklist at dev 93b7944a7b
+# (before #530): 100 projections in table order.
+DEV_BASE_SHARED_DRAFT_WORK = (100, "5d16235f57042947a9dbfadd50bbd2abd0f6ef2ed9e253898170963c87f0bfc9")
+
+
+def test_default_shared_draft_worklist_equals_the_dev_base(exporter):
+    """Review #1489 (2): the default (non-Ergo) worklist is exactly dev's, item for item and
+    in order, so no other export's object indices move; Ergo's shapes join only its own export."""
+    work = [(item[1], item[3]["max_rows"]) for item in exporter.shared_draft_bf16_work()]
+    assert (len(work), hashlib.sha256(repr(work).encode()).hexdigest()) == DEV_BASE_SHARED_DRAFT_WORK
+    ergo = [(item[1], item[3]["max_rows"]) for item in exporter.shared_draft_bf16_work(ergo=True)]
+    assert ergo[:len(work)] == work and [suffix for suffix, _ in ergo[len(work):]] == ["k8192_n32768", "k16384_n8192"]
 
 
 def test_glmf_tp2_drafter_exports_every_rank_local_projection(exporter):
