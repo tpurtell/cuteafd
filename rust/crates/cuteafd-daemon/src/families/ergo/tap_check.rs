@@ -38,6 +38,14 @@ pub(crate) fn similarity(a: &[f32], b: &[f32]) -> (f64, f64) {
     (dot / (na.sqrt() * nb.sqrt()).max(f64::MIN_POSITIVE), diff.sqrt() / nb.sqrt().max(f64::MIN_POSITIVE))
 }
 
+/// Refuse a non-finite value: f64 `min`/`max` would silently skip a NaN.
+fn finite(values: &[f32], what: &str) -> Result<()> {
+    match values.iter().position(|v| !v.is_finite()) {
+        None => Ok(()),
+        Some(at) => anyhow::bail!("{what}: non-finite value {} at element {at}", values[at]),
+    }
+}
+
 /// Little-endian BF16 bytes as f32.
 pub(crate) fn bf16s(bytes: &[u8]) -> Vec<f32> {
     bytes.chunks_exact(2).map(|b| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16)).collect()
@@ -60,9 +68,14 @@ pub(crate) fn judge_tap(layer: usize, engine: &[u8], previous: &[u8], exit: &[u8
     ensure!(!exit.is_empty() && [engine, previous, next].iter().all(|v| v.len() == exit.len()),
         "Ergo tap check layer {layer}: engine and reference exits differ in extent");
     let (engine, previous, exit, next) = (bf16s(engine), bf16s(previous), bf16s(exit), bf16s(next));
+    for (values, what) in [(&engine, "engine tap"), (&previous, "reference exit l-1"), (&exit, "reference exit l"),
+        (&next, "reference exit l+1")] {
+        finite(values, &format!("Ergo tap check layer {layer} {what}"))?;
+    }
     let (cosine, error) = similarity(&engine, &exit);
     let step = similarity(&previous, &exit).1.min(similarity(&next, &exit).1);
-    ensure!(step > 0.0, "Ergo tap check layer {layer}: neighbouring reference exits equal the exit");
+    ensure!(step.is_finite() && step > 0.0 && error.is_finite() && cosine.is_finite(),
+        "Ergo tap check layer {layer}: degenerate reference (layer step {step}, error {error}, cosine {cosine})");
     Ok(TapVerdict { layer, error, step, cosine, pass: error <= TAP_SITE_MARGIN * step })
 }
 
@@ -81,20 +94,32 @@ impl OracleScore {
     }
 
     /// One anchor: engine vs reference drafts, confidences and final-norm rows.
-    pub(crate) fn record(&mut self, ours: &[u32], theirs: &[u32], our_confidence: &[f32], their_confidence: &[f32],
-        our_hidden: &[f32], their_hidden: &[f32]) {
+    /// Every slice must be complete (`depth` drafts and confidences, equal
+    /// nonempty hidden rows) and finite; an incomplete or non-finite anchor
+    /// fails the oracle instead of being scored on its overlap.
+    pub(crate) fn record(&mut self, depth: usize, ours: &[u32], theirs: &[u32], our_confidence: &[f32],
+        their_confidence: &[f32], our_hidden: &[f32], their_hidden: &[f32]) -> Result<()> {
+        ensure!(depth > 0 && [ours.len(), theirs.len(), our_confidence.len(), their_confidence.len()]
+            .iter().all(|&n| n == depth), "Ergo draft oracle anchor is incomplete: drafts {}/{}, confidence {}/{}, \
+            depth {depth}", ours.len(), theirs.len(), our_confidence.len(), their_confidence.len());
+        ensure!(!their_hidden.is_empty() && our_hidden.len() == their_hidden.len(),
+            "Ergo draft oracle final-norm rows differ in extent: {} vs {}", our_hidden.len(), their_hidden.len());
+        for (values, what) in [(our_confidence, "engine confidence"), (their_confidence, "reference confidence"),
+            (our_hidden, "engine final-norm rows"), (their_hidden, "reference final-norm rows")] {
+            finite(values, &format!("Ergo draft oracle {what}"))?;
+        }
         self.anchors += 1;
         self.identical += usize::from(ours == theirs);
         self.first += usize::from(ours.first().is_some() && ours.first() == theirs.first());
         self.worst_cosine = self.worst_cosine.min(similarity(our_hidden, their_hidden).0);
-        let rows = ours.len().min(theirs.len()).min(our_confidence.len()).min(their_confidence.len());
-        for k in 0..rows {
+        for k in 0..depth {
             if k > 0 && ours[k - 1] != theirs[k - 1] {
                 break;
             }
             let error = f64::from((our_confidence[k] - their_confidence[k]).abs());
             self.confidence_error = self.confidence_error.max(error);
         }
+        Ok(())
     }
 
     pub(crate) fn pass(&self) -> bool {
@@ -161,13 +186,13 @@ mod tests {
     }
 
     #[test]
-    fn oracle_passes_only_inside_every_bound() {
+    fn oracle_passes_only_inside_every_bound() -> Result<()> {
         let hidden = vec![1.0f32; 16];
         let drafts = [1u32, 2, 3, 4, 5, 6, 7, 8];
         let confidence = [0.5f32; 8];
         let mut score = OracleScore::new();
         for _ in 0..20 {
-            score.record(&drafts, &drafts, &confidence, &confidence, &hidden, &hidden);
+            score.record(8, &drafts, &drafts, &confidence, &confidence, &hidden, &hidden)?;
         }
         assert!(score.pass());
         assert_eq!((score.identical, score.first), (20, 20));
@@ -176,8 +201,8 @@ mod tests {
         for (misses, pass) in [(1, true), (2, false)] {
             let mut mixed = OracleScore::new();
             for i in 0..20 {
-                mixed.record(if i < misses { &other } else { &drafts }, &drafts, &confidence, &confidence,
-                    &hidden, &hidden);
+                mixed.record(8, if i < misses { &other } else { &drafts }, &drafts, &confidence, &confidence,
+                    &hidden, &hidden)?;
             }
             assert_eq!((mixed.first, mixed.pass()), (20 - misses, pass));
         }
@@ -185,17 +210,46 @@ mod tests {
         let mut off = OracleScore::new();
         let mut shifted = confidence;
         shifted[3] = 0.53;
-        off.record(&drafts, &drafts, &shifted, &confidence, &hidden, &hidden);
+        off.record(8, &drafts, &drafts, &shifted, &confidence, &hidden, &hidden)?;
         assert!(!off.pass());
         let mut diverged = OracleScore::new();
         let branch = [1u32, 2, 0, 4, 5, 6, 7, 8];
-        diverged.record(&branch, &drafts, &shifted, &confidence, &hidden, &hidden);
+        diverged.record(8, &branch, &drafts, &shifted, &confidence, &hidden, &hidden)?;
         assert!(diverged.confidence_error < 1e-9 && diverged.pass());
         // A final-norm cosine below 0.995 fails.
         let mut bent = OracleScore::new();
         let tilted: Vec<f32> = (0..16).map(|i| if i < 2 { -1.0 } else { 1.0 }).collect();
-        bent.record(&drafts, &drafts, &confidence, &confidence, &tilted, &hidden);
+        bent.record(8, &drafts, &drafts, &confidence, &confidence, &tilted, &hidden)?;
         assert!(bent.worst_cosine < ORACLE_HIDDEN_COSINE_MIN && !bent.pass());
         assert!(!OracleScore::new().pass());
+        Ok(())
+    }
+
+    /// Review #1482 B2: a NaN never hides behind min/max, and a short anchor is
+    /// refused rather than scored on its overlap.
+    #[test]
+    fn non_finite_or_incomplete_inputs_refuse() {
+        let s = stream(4, 256);
+        let (prev, exit, next) = (bytes(&s[0]), bytes(&s[1]), bytes(&s[2]));
+        let mut poisoned = s[1].clone();
+        poisoned[17] = f32::NAN;
+        assert!(judge_tap(1, &bytes(&poisoned), &prev, &exit, &next).is_err());
+        assert!(judge_tap(1, &exit, &bytes(&poisoned), &exit, &next).is_err());
+        let mut inf = s[2].clone();
+        inf[3] = f32::INFINITY;
+        assert!(judge_tap(1, &exit, &prev, &exit, &bytes(&inf)).is_err());
+        let (hidden, drafts, confidence) = (vec![1.0f32; 16], [1u32, 2, 3, 4, 5, 6, 7, 8], [0.5f32; 8]);
+        let mut score = OracleScore::new();
+        assert!(score.record(8, &drafts[..7], &drafts, &confidence, &confidence, &hidden, &hidden).is_err());
+        assert!(score.record(8, &drafts, &drafts, &confidence[..7], &confidence, &hidden, &hidden).is_err());
+        assert!(score.record(8, &drafts, &drafts, &confidence, &confidence, &hidden[..8], &hidden).is_err());
+        assert!(score.record(8, &drafts, &drafts, &confidence, &confidence, &[], &[]).is_err());
+        let mut nan_confidence = confidence;
+        nan_confidence[7] = f32::NAN;
+        assert!(score.record(8, &drafts, &drafts, &nan_confidence, &confidence, &hidden, &hidden).is_err());
+        let mut nan_hidden = hidden.clone();
+        nan_hidden[0] = f32::NAN;
+        assert!(score.record(8, &drafts, &drafts, &confidence, &confidence, &hidden, &nan_hidden).is_err());
+        assert_eq!(score, OracleScore::new(), "a refused anchor changes nothing");
     }
 }

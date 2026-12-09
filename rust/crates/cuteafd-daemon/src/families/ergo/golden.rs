@@ -940,8 +940,9 @@ fn run_draft_oracle<'r, 'a>(
             let ours = bf16s(&drafter.last_hidden(1)?);
             let span = index * depth..(index + 1) * depth;
             let theirs = &ref_drafts[span.clone()];
-            score.record(&draft.tokens, theirs, &draft.confidence, &ref_confidence[span],
-                &ours, &ref_hidden[index * depth * hidden..][..depth * hidden]);
+            score.record(depth, &draft.tokens, theirs, &draft.confidence, &ref_confidence[span],
+                &ours, &ref_hidden[index * depth * hidden..][..depth * hidden])
+                .with_context(|| format!("anchor {position}"))?;
             if draft.tokens != theirs {
                 println!("anchor {position}: engine {:?} reference {theirs:?}", draft.tokens);
             }
