@@ -333,5 +333,19 @@ def test_adapter_reads_back_the_mtp_wiring(concat, main):
     for switch, value in (("mtp_concat", concat), ("mtp_main_hidden", main)):
         assert decisions[switch]["verdict"] == value and decisions[switch]["decisive"], decisions[switch]
     assert all(row["equal"] for row in runner.identities)
+    assert runner.findings == []
+    if concat == "embed_first":
+        # A drafter whose eh_proj output is not finite (the pinned backend on this release) keeps its wiring
+        # rows and contributes nothing else.
+        broken = uc.Runner(None, None, c, sources.Numerics(**UPSTREAM_LIKE), torch.device("cpu"))
+        broken.weights = w
+        broken.prepare_layer(layer, w)
+        poisoned = {**tensors, ".eh_proj:out": torch.full_like(eh, float("nan"))}
+        broken.mtp_ops("probe", uc.Taps(Handle({prefix + k: v for k, v in poisoned.items()}), prefix,
+                                        [prefix + k for k in poisoned]),
+                       uc.Taps(Handle(target), "model", list(target)), outer)
+        assert [f["tap"] for f in broken.findings] == ["mtp.eh_proj:out"]
+        assert {row["tap"] for row in broken.report.rows} == {"mtp.main_hidden", "mtp.mixed"}
+        assert uc.decide(broken, {"probe"})["mtp_concat"]["verdict"] == "embed_first"
     if concat == "embed_first":     # the whole-layer replay runs the base numerics
         assert runner.report.worst("emulated.mtp", "default") < runner.report.worst("block.mtp", "default") < 0.2

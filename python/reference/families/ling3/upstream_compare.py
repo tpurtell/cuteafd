@@ -327,6 +327,7 @@ class Runner:
         self.dtypes: dict = {}
         self.chain: dict = {}
         self.route_ties: list = []
+        self.findings: list = []
         self.weights = self.emulated_weights = self.emulation = None
         self.logits: dict = {}
 
@@ -604,6 +605,7 @@ class Runner:
     def mtp_ops(self, probe, t: Taps, target: Taps, outer):
         """MTP layer 72 on the rows upstream's drafter ran (after a prefill: the last prompt row with the
         sampled token), with the same operator replays as a decoder MLA layer."""
+        import torch
         import torch.nn.functional as F
         c, dev, base, w = self.c, self.device, self.base, self.weights
         layer = c.mtp_index
@@ -619,6 +621,15 @@ class Runner:
             self.add("mtp.mixed", probe, layer, f"mtp_concat={value}",
                      model.mtp_mix(embedded_up.float(), hidden_up.float(), w, c, numerics), mixed_up)
         eh_up = t.first(".eh_proj:out", ".eh_proj:out.0", device=dev)
+        bad = ~torch.isfinite(eh_up.float())
+        if bad.any():
+            # Observed at the pin: the release stores eh_proj (and the MTP router) in BF16 without a scale
+            # while the backend builds them as FP8 linears, so the layer body runs on NaN. The wiring rows
+            # above read tensors upstream of that and stand; nothing after eh_proj is comparable.
+            self.findings.append({"probe": probe, "layer": layer, "tap": "mtp.eh_proj:out",
+                                  "finding": "upstream output is not finite; the MTP layer body is not compared",
+                                  "non_finite_fraction": bad.float().mean().item()})
+            return
         # The release keeps eh_proj in BF16 without a scale; the two rows show which path upstream takes.
         self.fp8_linear(probe, layer, "mtp.eh_proj", mixed_up, w["eh_proj.weight"], eh_up)
         self.identity("MTP layer input norm reads eh_proj's output", probe, layer, eh_up.cpu(),
@@ -888,12 +899,12 @@ def write_results(out: Path, runner: Runner, media, base, layers, probes, stage:
         "item": 514, "checkpoint": sources.CHECKPOINT, "revision": sources.REVISION, "image": sources.VLLM_IMAGE,
         "stage": stage, "base_numerics": base.as_dict(), "layers": layers, "probes": [probe["id"] for probe in probes],
         "identities": runner.identities, "clamp": runner.clamp, "logits": runner.logits, "kl_limits": KL_LIMITS,
-        "route_ties": runner.route_ties, "dtypes": dtypes,
+        "route_ties": runner.route_ties, "findings": runner.findings, "dtypes": dtypes,
     }
     result = runner.report.write(out / "compare.json", extra=extra)
     (out / "verdicts.json").write_text(json.dumps({
         "stage": stage, "decisions": decisions, "logits": runner.logits, "dtypes": dtypes, "clamp": runner.clamp,
-        "route_ties": runner.route_ties,
+        "route_ties": runner.route_ties, "findings": runner.findings,
         "identities_failed": [row for row in runner.identities if not row["equal"]],
         "identities": len(runner.identities), "summary": result["summary"]}, indent=1, sort_keys=True) + "\n")
     return {**result, "decisions": decisions}

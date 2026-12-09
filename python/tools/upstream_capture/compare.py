@@ -44,6 +44,9 @@ def metrics(reference, upstream) -> dict:
         equal = (reference.to(upstream.dtype) == upstream).float().mean().item()
         return {"exact": equal, "elements": upstream.numel()}
     ref, up = reference.double().flatten(), upstream.double().flatten()
+    for side, values in (("reference", ref), ("upstream", up)):
+        if not torch.isfinite(values).all():      # NaN compares unequal to everything: never score it
+            raise ValueError(f"{side} tensor has {int((~torch.isfinite(values)).sum())} non-finite values")
     difference = (ref - up).abs()
     norm_up, norm_ref = up.norm().item(), ref.norm().item()
     rounded = reference.to(upstream.dtype)
