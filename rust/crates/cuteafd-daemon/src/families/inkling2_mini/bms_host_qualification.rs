@@ -49,13 +49,13 @@ pub(super) fn geometry(layout: FamilyLayout) -> Result<()> {
     Ok(())
 }
 
-fn restore_bytes(layout: FamilyLayout, cut: usize) -> Result<u64> {
+pub(super) fn restore_bytes(layout: FamilyLayout, cut: usize) -> Result<u64> {
     geometry(layout)?;
     ensure!([1536,1537,1599].contains(&cut), "G9 unreviewed capture cut");
     Ok((cut.div_ceil(layout.page_rows) * layout.page_bytes + layout.mark_bytes) as u64)
 }
 
-fn budget(layout: FamilyLayout, config: &Config, owners: HostPrefixOwners) -> Result<Vec<Allocation>> {
+pub(super) fn budget(layout: FamilyLayout, config: &Config, owners: HostPrefixOwners) -> Result<Vec<Allocation>> {
     geometry(layout)?;
     config.validate()?;
     let g = layout.host_geometry();
