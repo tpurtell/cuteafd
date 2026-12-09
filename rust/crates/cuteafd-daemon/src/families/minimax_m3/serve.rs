@@ -107,15 +107,16 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
     ensure!(matches!(args.token_io.embed_placement, crate::shared::token_io::EmbedPlacement::Gpu)
         && args.token_io.token_select == crate::shared::token_io::SelectPlacement::Device,
         "MiniMax serving requires admitted GPU embedding and device selection");
-    cuteafd_bench::context::set(cuteafd_bench::context::ServerContext {
-        command: "serve-minimax".into(), family: Some("minimax_m3".into()), snapshot: Some(args.snapshot.clone()),
-        supports_thinking_off: Some(false), ..Default::default()
-    });
+    // Amend the serve context `commands::bench::capture` recorded (command, snapshot and every
+    // option with its source, among them `gqa-kv-cache`), never replace it.
+    cuteafd_bench::context::set_family("minimax_m3");
+    cuteafd_bench::context::set_thinking_off(false);
     cuteafd_bench::context::ResolvedSettings::default().value("max-sequences", args.max_sequences)
         .value("decode-rows", decode_rows)
         .value("prefill-packing", format!("{:?}", args.prefill_packing).to_lowercase())
         .value("draft-mode", if args.dspark { "adaptive" } else { "no speculation" })
-        .value("dspark",args.dspark).value("expert-usage", args.expert_usage).publish();
+        .value("dspark",args.dspark).value("expert-usage", args.expert_usage)
+        .value("gqa-kv-cache", args.kv_layout.format()).publish();
     args.prefix.resolve_entries(usize::from(args.max_sequences));
     let prefill = args.prefill()?;
     let api = args.api.load()?;

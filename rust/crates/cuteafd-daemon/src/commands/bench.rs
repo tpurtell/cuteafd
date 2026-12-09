@@ -495,6 +495,44 @@ mod tests {
         assert_eq!(value(&mimo, "swa-kv-cache").as_deref(), Some("fp8"));
     }
 
+    /// #416: every serve command with a KV option records its precision key (`gqa-kv-cache` or
+    /// `mla-kv-cache`) in the captured context that reports and fidelity runs carry, and no family
+    /// serve replaces that context afterwards (MiniMax's did, so its runs held only `kv-format`).
+    #[test]
+    fn every_kv_family_serve_records_its_precision_key() {
+        let command = crate::cli::Cli::command();
+        let mut checked = Vec::new();
+        for &(id, serve, _) in crate::commands::family::FAMILIES {
+            let definition = command.find_subcommand(serve).unwrap_or_else(|| panic!("{serve}"));
+            let longs = definition.get_arguments().filter_map(|arg| arg.get_long()).collect::<Vec<_>>();
+            let Some(key) = ["gqa-kv-cache", "mla-kv-cache"].into_iter().find(|key| longs.contains(key)) else {
+                assert!(!longs.iter().any(|long| long.ends_with("kv-cache") && *long != "draft-kv-cache"
+                    && *long != "swa-kv-cache"), "{serve}: a KV option without a precision key: {longs:?}");
+                continue;
+            };
+            let matches = command.clone().try_get_matches_from(["cuteafd", serve, "--snapshot", "/s",
+                "--native-lib", "/l"]).unwrap();
+            let context = serve_context(&matches, None).unwrap().unwrap();
+            assert!(context.settings.iter().any(|s| s.name == key && s.value.is_some()), "{id} ({serve}) records no {key}");
+            checked.push(id);
+        }
+        assert!(checked.contains(&"minimax_m3") && checked.contains(&"mimo_v2") && checked.contains(&"kimi_k3"), "{checked:?}");
+        // Families amend the captured context; replacing it drops every recorded option.
+        let families = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/families");
+        let mut stack = vec![families];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() { stack.push(path); continue; }
+                if path.extension().is_some_and(|e| e == "rs") {
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    assert!(!source.contains("cuteafd_bench::context::set(cuteafd_bench::context::ServerContext"),
+                        "{} replaces the captured serve context", path.display());
+                }
+            }
+        }
+    }
+
     #[test]
     fn derived_cli_requests_are_not_effective_runtime_values() {
         let matches = crate::cli::Cli::command().try_get_matches_from([
