@@ -7,6 +7,9 @@ repository.workspace = true
 
 [features]
 test-support = []
+# Private opt-in cross-crate RHT-128 (`i4mr`) candidate admission hooks for
+# daemon qualification (#493); disabled unless explicitly requested.
+bms-rht128-candidate = []
 
 [dependencies]
 anyhow.workspace = true

@@ -133,20 +133,39 @@ impl<'a> DenseEngine<'a> {
         crate::shared::golden_kv::records(target, vec![], draft)
     }
 
-    pub(crate) fn coordinator_packed_cap(&self) -> Result<usize> {
-        use crate::shared::prefill_packing::{coordinator_row_cap, validate_program_inventory, ProgramRows::*};
+    /// Build and verify the packed-row program classification for `coordinator_packed_cap`.
+    /// Note: this checks packed-row role coverage via `crate::shared::prefill_packing::validate_program_inventory`,
+    /// which is distinct from `cuteafd_loader::placement::families::qwen3_5::validate_program_inventory`.
+    fn packed_inventory_for(
+        prefix: &'static str,
+        fp8: bool,
+        kv_format: cuteafd_core::GqaRowServingLayout,
+        required_names: &[String],
+    ) -> Result<Vec<(String, crate::shared::prefill_packing::ProgramRows)>> {
+        use crate::shared::prefill_packing::{self, ProgramRows::*};
         // Attention (including its dense projections) runs inside the member loop;
         // FFN projections, norm and add run on the aggregate row span.
         let inventory = cuteafd_loader::placement::families::qwen3_5::native_program_inventory_for_kv(
-            self.admitted.format.fp8(), self.admitted.kv_format)
+            fp8, kv_format)
             .into_iter().map(|(op, rows)| {
                 let role = if matches!(op, "norm" | "add" | "ffn") { PackedRows } else { SequenceLocal };
-                (cuteafd_loader::placement::families::qwen3_5::native_program_name(self.admitted.prefix,
-                    op, rows, self.admitted.kv_format, self.admitted.format.fp8()), role)
+                (cuteafd_loader::placement::families::qwen3_5::native_program_name(prefix,
+                    op, rows, kv_format, fp8), role)
             }).collect::<Vec<_>>();
         let refs = inventory.iter().map(|(name, role)| (name.as_str(), *role)).collect::<Vec<_>>();
-        validate_program_inventory(self.admitted.required_names.iter().map(String::as_str), &refs)?;
-        coordinator_row_cap(self.programs, refs, 64)
+        prefill_packing::validate_program_inventory(required_names.iter().map(String::as_str), &refs)?;
+        Ok(inventory)
+    }
+
+    pub(crate) fn coordinator_packed_cap(&self) -> Result<usize> {
+        let inventory = Self::packed_inventory_for(
+            self.admitted.prefix,
+            self.admitted.format.fp8(),
+            self.admitted.kv_format,
+            &self.admitted.required_names,
+        )?;
+        let refs = inventory.iter().map(|(name, role)| (name.as_str(), *role)).collect::<Vec<_>>();
+        crate::shared::prefill_packing::coordinator_row_cap(self.programs, refs, 64)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -173,7 +192,8 @@ impl<'a> DenseEngine<'a> {
 
     /// Private BMS candidate constructor admitting rotated `i4mr` while keeping public
     /// [`Self::with_prefix`] / [`Self::with_owners`] fail-closed (`NeedsBmsRollout`) and keeping
-    /// `i8:i4mr` and native MTP refused everywhere.
+    /// `i8:i4mr` and native MTP refused everywhere. Compiled only with `--features bms-rht128-candidate`.
+    #[cfg(feature = "bms-rht128-candidate")]
     #[allow(dead_code, clippy::too_many_arguments)]
     pub(crate) fn with_bms_candidate_owners(library: &'a NativeLibrary, programs: &'a Programs<'a>, checkpoint: &'a Checkpoint,
         cfg: Qwen35Config, requested_pool: Option<u64>, drafter: Option<DrafterBytes>, slots: usize,
@@ -206,7 +226,7 @@ impl<'a> DenseEngine<'a> {
         }
         let reader = WeightReader { library, checkpoint };
         let format = super::weights::DenseFormat::detect(checkpoint)?;
-        let admitted = DensePrograms::new(&cfg, programs, kv_format, format)?;
+        let admitted = dense_programs(&cfg, programs, kv_format, format, allow_rotated_i4mr)?;
         let weight_bytes = NativeWeights::native(checkpoint, &cfg, admitted.norm_dtype.clone())?;
         let target_arena = super::weights::target_arena(checkpoint, &cfg, admitted.norm_dtype.clone(), format)?;
         let required = |name: &str| admitted.required_names.iter().any(|n| n == name)
@@ -219,7 +239,7 @@ impl<'a> DenseEngine<'a> {
             device.run(|| library.cuda_enable_peer(peer.id))?;
             peer.run(|| {
                 library.cuda_enable_peer(device.id)?;
-                let peer_admitted = DensePrograms::new(&cfg, programs, kv_format, format)?;
+                let peer_admitted = dense_programs(&cfg, programs, kv_format, format, allow_rotated_i4mr)?;
                 // Native MTP is bound to rank zero; its independent record
                 // layout must not occupy the target-only peer's module bank.
                 programs.load_matching(|name| peer_admitted.required_names.iter().any(|n| n == name))?;
@@ -236,18 +256,10 @@ impl<'a> DenseEngine<'a> {
         let shared_scratch = admitted.scratch_bytes.max(drafter.as_ref()
             .map(|draft| usize::try_from(draft.shared_scratch).context("dense MTP shared scratch exceeds usize"))
             .transpose()?.unwrap_or(0));
-        let mark_bytes = if allow_rotated_i4mr {
-            NativeBuffers::new_bms_candidate(&cfg, shared_scratch, slots, 0, kv_format)?.mark_bytes
-        } else {
-            NativeBuffers::new_for_kv(&cfg, shared_scratch, slots, 0, kv_format)?.mark_bytes
-        };
+        let mark_bytes = dense_buffers(&cfg, shared_scratch, slots, 0, kv_format, allow_rotated_i4mr)?.mark_bytes;
         let prefix_marks = prefix.map_or(0, |rule| rule.slots(mark_bytes));
         let prefix_bytes = prefix_marks.checked_mul(mark_bytes).context("dense prefix arena overflow")?;
-        let buffers = if allow_rotated_i4mr {
-            NativeBuffers::new_bms_candidate(&cfg, shared_scratch, slots, prefix_marks, kv_format)?
-        } else {
-            NativeBuffers::new_for_kv(&cfg, shared_scratch, slots, prefix_marks, kv_format)?
-        };
+        let buffers = dense_buffers(&cfg, shared_scratch, slots, prefix_marks, kv_format, allow_rotated_i4mr)?;
         ensure!(buffers.gdn_mark_bytes == gdn_mark_bytes && buffers.mark_bytes == mark_bytes && buffers.prefix == prefix_bytes,
             "dense native prefix admission differs from state layout");
         let logit_bytes = buffers.logits;
@@ -295,18 +307,10 @@ impl<'a> DenseEngine<'a> {
                 quota_bytes: host_config.as_ref().map_or(0, |config| config.bytes),
                 chunk_bytes: host_config.as_ref().map_or(0, |config| config.chunk_bytes) }, verify_check };
         let (admitted_plan, owners, arenas) = if peer_programs.is_some() {
-            let admission = if allow_rotated_i4mr {
-                qwen3_5::dual::admit_dual_bms_candidate(request, budgets, facts)?
-            } else {
-                qwen3_5::dual::admit_dual(request, budgets, facts)?
-            };
+            let admission = dense_admit_dual(request, budgets, facts, allow_rotated_i4mr)?;
             (admission.plan, admission.owners, Vec::from(admission.arenas))
         } else {
-            let plan = if allow_rotated_i4mr {
-                qwen3_5::admit_bms_candidate(request, budgets, facts)?
-            } else {
-                qwen3_5::admit(request, budgets, facts)?
-            };
+            let plan = dense_admit(request, budgets, facts, allow_rotated_i4mr)?;
             (plan, vec![0; cfg.attention.len()], vec![target_arena])
         };
         let owners_usize: Vec<usize> = owners.iter().map(|&rank| usize::from(rank)).collect();
@@ -316,11 +320,9 @@ impl<'a> DenseEngine<'a> {
         local_cfg.attention = cfg.attention.iter().zip(&owners).filter_map(|(&kind, &rank)| (rank == 0).then_some(kind)).collect();
         // Size rank-0 buffers from uncompacted global `cfg` + `owners_usize` so RHT-128 tables
         // never inherit compacted local indices.
-        let mut buffers = if allow_rotated_i4mr {
-            NativeBuffers::new_bms_candidate_for_owners(&cfg, &owners_usize, 0, shared_scratch, slots, prefix_marks, kv_format)?
-        } else {
-            NativeBuffers::new_for_owners(&cfg, &owners_usize, 0, shared_scratch, slots, prefix_marks, kv_format)?
-        };
+        let mut buffers = dense_buffers_for_owners(
+            &cfg, &owners_usize, 0, shared_scratch, slots, prefix_marks, kv_format, allow_rotated_i4mr,
+        )?;
         buffers.verify[2] = cfg.attention.len() * HEAD_ROWS * cfg.hidden * 2;
         let sizes = buffers.planes;
         let prefix_bytes = buffers.prefix;
@@ -392,11 +394,9 @@ impl<'a> DenseEngine<'a> {
             Some((peer_dev, peer_progs)) => {
                 // Size rank-1 buffers from uncompacted global `cfg` + `owners_usize` so rank 1
                 // preserves global HF layer indices for RHT-128 sign tables.
-                let peer_buffers = if allow_rotated_i4mr {
-                    NativeBuffers::new_bms_candidate_for_owners(&cfg, &owners_usize, 1, shared_scratch, slots, prefix_marks, kv_format)?
-                } else {
-                    NativeBuffers::new_for_owners(&cfg, &owners_usize, 1, shared_scratch, slots, prefix_marks, kv_format)?
-                };
+                let peer_buffers = dense_buffers_for_owners(
+                    &cfg, &owners_usize, 1, shared_scratch, slots, prefix_marks, kv_format, allow_rotated_i4mr,
+                )?;
                 let p = dual::make_peer(peer_dev, peer_progs, &cfg, &admitted, &peer_buffers, &homes, &stream, &owners, slots, decode_graphs)?;
                 (Some(p), peer_buffers.bms)
             }
@@ -1024,6 +1024,88 @@ fn draft_report(kind: crate::shared::draft::report::Kind, devices: &[i32],
     report::admitted(kind, Placement::Whole, 0, devices, plan)
 }
 
+#[cfg(feature = "bms-rht128-candidate")]
+fn dense_programs(cfg: &Qwen35Config, programs: &Programs<'_>, kv_format: cuteafd_core::GqaRowServingLayout,
+    format: super::weights::DenseFormat, allow_rotated_i4mr: bool) -> Result<DensePrograms> {
+    if allow_rotated_i4mr {
+        DensePrograms::new_bms_candidate(cfg, programs, kv_format, format)
+    } else {
+        DensePrograms::new(cfg, programs, kv_format, format)
+    }
+}
+
+#[cfg(not(feature = "bms-rht128-candidate"))]
+fn dense_programs(cfg: &Qwen35Config, programs: &Programs<'_>, kv_format: cuteafd_core::GqaRowServingLayout,
+    format: super::weights::DenseFormat, _allow_rotated_i4mr: bool) -> Result<DensePrograms> {
+    DensePrograms::new(cfg, programs, kv_format, format)
+}
+
+#[cfg(feature = "bms-rht128-candidate")]
+fn dense_buffers(cfg: &Qwen35Config, scratch: usize, slots: usize, marks: usize,
+    kv_format: cuteafd_core::GqaRowServingLayout, allow_rotated_i4mr: bool) -> Result<NativeBuffers> {
+    if allow_rotated_i4mr {
+        NativeBuffers::new_bms_candidate(cfg, scratch, slots, marks, kv_format)
+    } else {
+        NativeBuffers::new_for_kv(cfg, scratch, slots, marks, kv_format)
+    }
+}
+
+#[cfg(not(feature = "bms-rht128-candidate"))]
+fn dense_buffers(cfg: &Qwen35Config, scratch: usize, slots: usize, marks: usize,
+    kv_format: cuteafd_core::GqaRowServingLayout, _allow_rotated_i4mr: bool) -> Result<NativeBuffers> {
+    NativeBuffers::new_for_kv(cfg, scratch, slots, marks, kv_format)
+}
+
+#[cfg(feature = "bms-rht128-candidate")]
+#[allow(clippy::too_many_arguments)]
+fn dense_buffers_for_owners(cfg: &Qwen35Config, owners: &[usize], rank: usize, scratch: usize,
+    slots: usize, marks: usize, kv_format: cuteafd_core::GqaRowServingLayout, allow_rotated_i4mr: bool) -> Result<NativeBuffers> {
+    if allow_rotated_i4mr {
+        NativeBuffers::new_bms_candidate_for_owners(cfg, owners, rank, scratch, slots, marks, kv_format)
+    } else {
+        NativeBuffers::new_for_owners(cfg, owners, rank, scratch, slots, marks, kv_format)
+    }
+}
+
+#[cfg(not(feature = "bms-rht128-candidate"))]
+#[allow(clippy::too_many_arguments)]
+fn dense_buffers_for_owners(cfg: &Qwen35Config, owners: &[usize], rank: usize, scratch: usize,
+    slots: usize, marks: usize, kv_format: cuteafd_core::GqaRowServingLayout, _allow_rotated_i4mr: bool) -> Result<NativeBuffers> {
+    NativeBuffers::new_for_owners(cfg, owners, rank, scratch, slots, marks, kv_format)
+}
+
+#[cfg(feature = "bms-rht128-candidate")]
+fn dense_admit(request: Request, budgets: Vec<cuteafd_loader::placement::planner::Budget>,
+    facts: DenseFacts<'_>, allow_rotated_i4mr: bool) -> Result<cuteafd_loader::placement::planner::ResolvedPlan> {
+    Ok(if allow_rotated_i4mr {
+        qwen3_5::admit_bms_candidate(request, budgets, facts)?
+    } else {
+        qwen3_5::admit(request, budgets, facts)?
+    })
+}
+
+#[cfg(not(feature = "bms-rht128-candidate"))]
+fn dense_admit(request: Request, budgets: Vec<cuteafd_loader::placement::planner::Budget>,
+    facts: DenseFacts<'_>, _allow_rotated_i4mr: bool) -> Result<cuteafd_loader::placement::planner::ResolvedPlan> {
+    Ok(qwen3_5::admit(request, budgets, facts)?)
+}
+
+#[cfg(feature = "bms-rht128-candidate")]
+fn dense_admit_dual(request: Request, budgets: Vec<cuteafd_loader::placement::planner::Budget>,
+    facts: DenseFacts<'_>, allow_rotated_i4mr: bool) -> Result<qwen3_5::dual::DualAdmission> {
+    Ok(if allow_rotated_i4mr {
+        qwen3_5::dual::admit_dual_bms_candidate(request, budgets, facts)?
+    } else {
+        qwen3_5::dual::admit_dual(request, budgets, facts)?
+    })
+}
+
+#[cfg(not(feature = "bms-rht128-candidate"))]
+fn dense_admit_dual(request: Request, budgets: Vec<cuteafd_loader::placement::planner::Budget>,
+    facts: DenseFacts<'_>, _allow_rotated_i4mr: bool) -> Result<qwen3_5::dual::DualAdmission> {
+    Ok(qwen3_5::dual::admit_dual(request, budgets, facts)?)
+}
+
 #[cfg(test)]
 #[test]
 fn dense_qwen_draft_stays_whole_when_target_layers_split() -> Result<()> {
@@ -1059,4 +1141,50 @@ fn dense_bms_split_prefill_never_short_circuits_on_zero_logit_rows() {
     // logit_rows == 80 (straddling units 0 and 1): unit 0 writes 10, unit 1 writes 70 (no direct return).
     assert_eq!(bms_split_unit_head(&units[0], 100, 80, 0), (10, false));
     assert_eq!(bms_split_unit_head(&units[1], 100, 80, 10), (70, false));
+}
+
+#[cfg(test)]
+#[test]
+fn coordinator_packed_inventory_accepts_i4mr_while_loader_public_validator_stays_fail_closed() -> Result<()> {
+    use crate::shared::prefill_packing::ProgramRows;
+    use cuteafd_core::GqaRowServingLayout;
+    use cuteafd_loader::families::qwen::{GdnGeometry, GdnOutputGate};
+
+    let cfg = Qwen35Config {
+        hidden: 4096, intermediate: 12288, vocab: 248320,
+        attention: vec![HybridAttention::Gdn, HybridAttention::Full],
+        heads: 16, kv_heads: 4, head_dim: 256,
+        gdn: GdnGeometry {
+            key_heads: 16, value_heads: 32, key_dim: 128, value_dim: 128,
+            conv_kernel: 4, output_gate: GdnOutputGate::Silu,
+        },
+        rope_dim: 64, rope_theta: 1e7, rms_norm_eps: 1e-6,
+        max_context: 262144, mtp_layers: 0, tied_embeddings: false,
+    };
+
+    for prefix in ["qwen35", "qwen38"] {
+        for fp8 in [false, true] {
+            let required = qwen3_5::native_program_names(prefix, GqaRowServingLayout::I4mr, fp8);
+            let classified = DenseEngine::packed_inventory_for(prefix, fp8, GqaRowServingLayout::I4mr, &required)?;
+            assert_eq!(classified.len(), required.len());
+            for expected in [
+                format!("{prefix}_attn_post_kv_i4mr"),
+                format!("{prefix}_full_gqa_kv_i4mr_m64"),
+                format!("{prefix}_full_gqa_kv_i4mr_m4096"),
+                format!("{prefix}_bms_seal_kv_i4m"),
+                format!("{prefix}_bms_seal_from_kv_i4m"),
+            ] {
+                assert!(
+                    classified.iter().any(|(name, role)| name == &expected && *role == ProgramRows::SequenceLocal),
+                    "expected {expected} classified as SequenceLocal in {classified:?}"
+                );
+            }
+            assert!(classified.iter().any(|(name, role)| name == &format!("{prefix}_norm") && *role == ProgramRows::PackedRows));
+            // Public offline loader inventory validator remains strictly fail-closed for i4mr.
+            let err = qwen3_5::validate_program_inventory(&cfg, &[], prefix, GqaRowServingLayout::I4mr, fp8)
+                .unwrap_err();
+            assert!(err.to_string().contains("not supported yet"), "{err}");
+        }
+    }
+    Ok(())
 }

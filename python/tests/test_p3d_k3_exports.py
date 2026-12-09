@@ -522,3 +522,64 @@ def test_qwen4_and_dense_qwen_rht128_i4mr_pages_export_only_on_rht_pin_without_d
 
     # Zero cross-family leakage.
     assert not any("i4mr" in r[1] for r in m.programs(("minimax",), 64, 4096))
+
+
+def test_qwen_dense_bms_emits_fixed_m64_and_m4096_even_with_non_4096_prefill_rows(modules, monkeypatch):
+    """I1 (#1438): dense Qwen BMS inventory (both unrotated i4m/i8:i4m and rotated i4mr) always
+    emits runtime-required `m64`/`m4096` readers and `max_rows=4096` writers/sealers even when the
+    caller passes non-4096 `prefill_rows` (e.g. 2048, 64) or non-64 `decode_rows` (e.g. 32, 128)."""
+    m, exporter, c, _ = modules
+    bms_supported = ("bf16", "fp8", "i8", "i8:i4", "i4", "i4m", "i8:i4m")
+    for g in (c.QWEN35_9B, c.QWEN38_27B):
+        monkeypatch.setattr(
+            g, "kv_record_bytes",
+            lambda fmt, _g=g: _g.kv_heads * _g.head_dim if fmt in bms_supported else (_ for _ in ()).throw(ValueError(fmt)),
+        )
+        monkeypatch.setattr(
+            g, "kv_page_stride_bytes",
+            lambda fmt, _g=g: 64 * _g.kv_heads * _g.head_dim if fmt in bms_supported else (_ for _ in ()).throw(ValueError(fmt)),
+            raising=False,
+        )
+    seal_mod = ModuleType("b12x.integration.cuteafd.gqa_bms_seal")
+    seal_mod.compile_gqa_bms_seal_aot = lambda *, kv_heads, head_dim, kv_format, name: ("seal", kv_heads, head_dim, kv_format, name)
+    seal_mod.compile_gqa_bms_seal_from_launch_rows_aot = lambda *, kv_heads, head_dim, kv_format, name: ("seal_from", kv_heads, head_dim, kv_format, name)
+    monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd.gqa_bms_seal", seal_mod)
+    monkeypatch.setattr(c, "gqa_bms_seal", seal_mod, raising=False)
+    monkeypatch.setattr(
+        c.qwen_dense, "compile_qwen_dense_rht128_post_aot",
+        lambda g, *, max_rows, kv_format, live_rows=False: ("dense_rht_post", g.name, max_rows, kv_format, live_rows),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        c.qwen_dense, "compile_qwen_dense_rht128_full_gqa_aot",
+        lambda g, *, max_rows, max_splits, kv_format, split_chunk=0, live_rows=False: (
+            "dense_rht_gqa", g.name, max_rows, max_splits, split_chunk, kv_format, live_rows),
+        raising=False,
+    )
+
+    for family, geom in (("qwen35", c.QWEN35_9B), ("qwen38", c.QWEN38_27B)):
+        for decode_rows, prefill_rows in ((64, 2048), (64, 64), (128, 64), (32, 2048)):
+            bms_work = m.qwen_dense_bms_programs(family, geom, c.qwen_dense, decode_rows, prefill_rows)
+            stems = [exporter.program_stem(*r[:3]) for r in bms_work]
+            assert len(stems) == len(set(stems)) == 13, (family, decode_rows, prefill_rows, stems)
+            by_stem = {exporter.program_stem(*r[:3]): r for r in bms_work}
+            assert {
+                f"{family}_attn_post_kv_i4mr",
+                f"{family}_full_gqa_kv_i4mr_m64",
+                f"{family}_full_gqa_kv_i4mr_m4096",
+                f"{family}_attn_post_kv_i4m",
+                f"{family}_full_gqa_kv_i4m_m64",
+                f"{family}_full_gqa_kv_i4m_m4096",
+                f"{family}_bms_seal_kv_i4m",
+                f"{family}_bms_seal_from_kv_i4m",
+                f"{family}_attn_post_kv_i8_i4m",
+                f"{family}_full_gqa_kv_i8_i4m_m64",
+                f"{family}_full_gqa_kv_i8_i4m_m4096",
+                f"{family}_bms_seal_kv_i8_i4m",
+                f"{family}_bms_seal_from_kv_i8_i4m",
+            } == set(by_stem)
+            assert by_stem[f"{family}_attn_post_kv_i4mr"][3] == {"max_rows": 4096, "kv_format": "i4mr"}
+            assert by_stem[f"{family}_full_gqa_kv_i4mr_m64"][3] == {"max_rows": 64, "max_splits": 1, "kv_format": "i4mr"}
+            assert by_stem[f"{family}_full_gqa_kv_i4mr_m4096"][3] == {"max_rows": 4096, "max_splits": 1, "kv_format": "i4mr"}
+            assert by_stem[f"{family}_full_gqa_kv_i4mr_m4096"][-1]() == ("dense_rht_gqa", family, 4096, 1, 0, "i4mr", False)
+            assert by_stem[f"{family}_bms_seal_from_kv_i4m"][3]["max_rows"] == 4096

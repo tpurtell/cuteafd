@@ -773,8 +773,8 @@ pub fn qwen_cache_geometry_placed_rows(cfg: &crate::families::qwen4::Qwen4Config
     qwen_cache_geometry_placed_rows_inner(cfg, owners, mtp, kv_format, decode_rows, false)
 }
 
-/// Private BMS candidate placed geometry admitting rotated `i4mr` while keeping `i8:i4mr` fail-closed.
-pub fn qwen_cache_geometry_placed_rows_bms_candidate(cfg: &crate::families::qwen4::Qwen4Config, owners: &[usize], mtp: bool,
+/// Crate-private BMS candidate placed geometry admitting rotated `i4mr` while keeping `i8:i4mr` fail-closed.
+pub(crate) fn qwen_cache_geometry_placed_rows_bms_candidate(cfg: &crate::families::qwen4::Qwen4Config, owners: &[usize], mtp: bool,
     kv_format: cuteafd_core::GqaRowServingLayout, decode_rows: usize)
     -> anyhow::Result<super::FamilyCacheGeometry> {
     qwen_cache_geometry_placed_rows_inner(cfg, owners, mtp, kv_format, decode_rows, true)
@@ -1075,8 +1075,8 @@ pub fn qwen_admission(inputs: &QwenAdmissionInputs<'_>) -> Result<QwenAdmission,
     qwen_admission_inner(inputs, false)
 }
 
-/// Private BMS candidate admission admitting rotated `i4mr` while keeping `i8:i4mr` fail-closed.
-pub fn qwen_admission_bms_candidate(inputs: &QwenAdmissionInputs<'_>) -> Result<QwenAdmission, super::CacheGeometryError> {
+/// Crate-private BMS candidate admission admitting rotated `i4mr` while keeping `i8:i4mr` fail-closed.
+pub(crate) fn qwen_admission_bms_candidate(inputs: &QwenAdmissionInputs<'_>) -> Result<QwenAdmission, super::CacheGeometryError> {
     qwen_admission_inner(inputs, true)
 }
 

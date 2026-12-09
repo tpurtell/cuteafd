@@ -1746,9 +1746,11 @@ impl<'a> Qwen4Engine<'a> {
 
     /// Private BMS candidate constructor admitting rotated `i4mr` while keeping public
     /// [`Self::new_placed_with_decode_rows`] fail-closed (`NeedsBmsRollout`) and keeping
-    /// `i8:i4mr`, native MTP, and `decode_rows > 64` refused everywhere.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_bms_candidate_placed_with_decode_rows(library: &'a NativeLibrary, cfg: Qwen4Config, weights: Qwen4Weights<'a>,
+    /// `i8:i4mr`, native MTP, and `decode_rows > 64` refused everywhere. Compiled only with
+    /// `--features bms-rht128-candidate`.
+    #[cfg(feature = "bms-rht128-candidate")]
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(crate) fn new_bms_candidate_placed_with_decode_rows(library: &'a NativeLibrary, cfg: Qwen4Config, weights: Qwen4Weights<'a>,
         ple: Option<super::ple::PleTable<'a>>, owners: &[usize],
         ranks: &[(Device<'a>, &'a Programs<'a>, Rc<crate::shared::memory::device::Stream<'a>>)], max_context: usize,
         prefill_rows: usize, prefill_shape: Option<cuteafd_loader::serving_capacity::PrefillShape>,

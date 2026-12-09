@@ -27,6 +27,8 @@ pub fn admit_dual(request: Request, budgets: Vec<Budget>, facts: DenseFacts<'_>)
 
 /// Private BMS candidate dual-GPU admission admitting rotated `i4mr` while keeping public
 /// [`admit_dual`] fail-closed (`NeedsBmsRollout`) and keeping `i8:i4mr` and native MTP refused.
+#[cfg(any(test, feature = "bms-rht128-candidate"))]
+#[doc(hidden)]
 pub fn admit_dual_bms_candidate(request: Request, budgets: Vec<Budget>, facts: DenseFacts<'_>)
     -> Result<DualAdmission, Refusal> {
     admit_dual_inner(request, budgets, facts, true)

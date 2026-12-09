@@ -35,6 +35,22 @@ fn validate_abi(op: &str, rows: usize, format: cuteafd_core::GqaRowServingLayout
 
 impl DensePrograms {
     pub(crate) fn new(cfg: &Qwen35Config, programs: &Programs<'_>, kv_format: cuteafd_core::GqaRowServingLayout, format: DenseFormat) -> Result<Self> {
+        if let Some(bms) = kv_format.bms_layout() {
+            ensure!(!bms.rotated(), "dense Qwen rotated BMS KV layout {} is not supported yet", bms.label());
+        }
+        Self::new_inner(cfg, programs, kv_format, format)
+    }
+
+    #[cfg(feature = "bms-rht128-candidate")]
+    pub(crate) fn new_bms_candidate(cfg: &Qwen35Config, programs: &Programs<'_>, kv_format: cuteafd_core::GqaRowServingLayout, format: DenseFormat) -> Result<Self> {
+        ensure!(
+            kv_format.bms_layout() != Some(cuteafd_core::GqaBmsKvLayout::I8I4mr),
+            "dense Qwen rotated BMS KV layout i8:i4mr is not supported yet"
+        );
+        Self::new_inner(cfg, programs, kv_format, format)
+    }
+
+    fn new_inner(cfg: &Qwen35Config, programs: &Programs<'_>, kv_format: cuteafd_core::GqaRowServingLayout, format: DenseFormat) -> Result<Self> {
         // These are actual exported geometries, not aliases for Flash Next.
         let prefix = match (cfg.hidden, cfg.intermediate, cfg.heads, cfg.gdn.value_heads) {
             (4096, 12288, 16, 32) => "qwen35",

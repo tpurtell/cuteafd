@@ -229,10 +229,11 @@ impl<'a> QwenSingle<'a> {
         Self::new_inner(inputs, false)
     }
 
-    /// Private BMS candidate constructor admitting rotated `i4mr` while keeping public `new()`
+    /// Crate-private BMS candidate constructor admitting rotated `i4mr` while keeping public `new()`
     /// fail-closed (`NeedsBmsRollout`) and keeping `i8:i4mr`, native MTP, and `decode_rows > 64`
     /// refused everywhere.
-    pub fn new_bms_candidate(inputs: &'a QwenInputs<'a>) -> Result<Self, Refusal> {
+    #[cfg(test)]
+    pub(crate) fn new_bms_candidate(inputs: &'a QwenInputs<'a>) -> Result<Self, Refusal> {
         Self::new_inner(inputs, true)
     }
 
@@ -558,8 +559,9 @@ pub fn admitted(inputs: &QwenInputs<'_>) -> anyhow::Result<(Placement, ResolvedP
     Ok((recipe.execution(&solved)?, solved))
 }
 
-/// Private BMS candidate single-owner admission admitting rotated `i4mr`.
-pub fn admitted_bms_candidate(inputs: &QwenInputs<'_>) -> anyhow::Result<(Placement, ResolvedPlan)> {
+/// Crate-private BMS candidate single-owner admission admitting rotated `i4mr`.
+#[cfg(test)]
+pub(crate) fn admitted_bms_candidate(inputs: &QwenInputs<'_>) -> anyhow::Result<(Placement, ResolvedPlan)> {
     let recipe = QwenSingle::new_bms_candidate(inputs)?;
     let solved = recipe.admit()?;
     Ok((recipe.execution(&solved)?, solved))
@@ -981,10 +983,11 @@ impl<'a> QwenDual<'a> {
         Self::new_inner(inputs, false)
     }
 
-    /// Private BMS candidate constructor admitting rotated `i4mr` while keeping public `new()`
+    /// Crate-private BMS candidate constructor admitting rotated `i4mr` while keeping public `new()`
     /// fail-closed (`NeedsBmsRollout`) and keeping `i8:i4mr`, native MTP, and `decode_rows > 64`
     /// refused everywhere.
-    pub fn new_bms_candidate(inputs: &'a QwenDualInputs<'a>) -> Result<Self, Refusal> {
+    #[cfg(test)]
+    pub(crate) fn new_bms_candidate(inputs: &'a QwenDualInputs<'a>) -> Result<Self, Refusal> {
         Self::new_inner(inputs, true)
     }
 
@@ -1461,8 +1464,9 @@ pub fn dual_admitted(inputs: &QwenDualInputs<'_>) -> anyhow::Result<(Placement, 
     Ok((recipe.execution(&solved)?, solved))
 }
 
-/// Private BMS candidate dual-owner admission admitting rotated `i4mr`.
-pub fn dual_admitted_bms_candidate(inputs: &QwenDualInputs<'_>) -> anyhow::Result<(Placement, ResolvedPlan)> {
+/// Crate-private BMS candidate dual-owner admission admitting rotated `i4mr`.
+#[cfg(test)]
+pub(crate) fn dual_admitted_bms_candidate(inputs: &QwenDualInputs<'_>) -> anyhow::Result<(Placement, ResolvedPlan)> {
     let recipe = QwenDual::new_bms_candidate(inputs)?;
     let solved = recipe.admit()?;
     Ok((recipe.execution(&solved)?, solved))

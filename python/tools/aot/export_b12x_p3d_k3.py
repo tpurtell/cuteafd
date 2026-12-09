@@ -323,33 +323,38 @@ def qwen4_bms_programs(g, attention, decode_rows, prefill_rows):
 
 def qwen_dense_bms_programs(family, g, dense, decode_rows, prefill_rows):
     """Opt-in dense Qwen (`qwen35`/`qwen38`) BMS pages (#412, #493): per unrotated BMS format
-    (`i4m`, `i8:i4m`), the Option (a) attn_post writer, single-split `full_gqa` readers (`m64` and
-    `m4096`, no `route` key, no `_m128`), and both shared GQA BMS sealers (`bms_seal` at capacity
-    64, `bms_seal_from` at capacity `prefill_rows`). On S1 RHT-capable pins, also exports the
-    private rotated `i4mr` exact-row writer and single-split (`max_splits=1`) `m64`/`m4096` readers
-    (+3 programs per family, reusing the base `i4m` sealer cubins with zero duplicate sealers).
-    Exact-row only (no `*_live` twins). A pin without dense Qwen BMS layouts exports none; on a pin
-    that has them a missing sealer is an export error."""
+    (`i4m`, `i8:i4m`), the Option (a) attn_post writer (capacity 4096), single-split `full_gqa`
+    readers (`m64` and `m4096`, no `route` key, no `_m128`), and both shared GQA BMS sealers
+    (`bms_seal` at capacity 64, `bms_seal_from` at capacity 4096). On S1 RHT-capable pins, also
+    exports the private rotated `i4mr` exact-row writer (capacity 4096) and single-split
+    (`max_splits=1`) `m64`/`m4096` readers (+3 programs per family, reusing the base `i4m` sealer
+    cubins with zero duplicate sealers). Exact-row only (no `*_live` twins). Always emits the
+    fixed dense Qwen runtime capacities (`64` and `4096`) regardless of caller `decode_rows` /
+    `prefill_rows` overrides so non-4096 prefill or equal capacities never drop `m4096` or collide.
+    A pin without dense Qwen BMS layouts exports none; on a pin that has them a missing sealer is
+    an export error."""
     if not _supports_qwen_bms(g):
         return []
     seals = _require_gqa_bms_seal()
-    bms_decode_rows = min(decode_rows, 64)
+    bms_decode_rows = 64
+    bms_prefill_rows = 4096
+    reader_capacities = (bms_decode_rows, bms_prefill_rows)
     work = []
     for fmt in QWEN_BMS_FORMATS:
         tag = fmt.replace(":", "_")
-        post_params = dict(max_rows=prefill_rows, kv_format=fmt)
+        post_params = dict(max_rows=bms_prefill_rows, kv_format=fmt)
         work.append((family, f"attn_post_kv_{tag}", "attn_post", post_params,
                      partial(dense.compile_qwen_dense_post_aot, g, **post_params)))
-        for rows in dict.fromkeys((bms_decode_rows, prefill_rows)):
+        for rows in reader_capacities:
             reader_params = dict(max_rows=rows, max_splits=1, kv_format=fmt)
             work.append((family, f"full_gqa_kv_{tag}_m{rows}", "full_gqa", reader_params,
                          partial(dense.compile_qwen_dense_full_gqa_aot, g, **reader_params)))
         work.append((family, f"bms_seal_kv_{tag}", "bms_seal",
-                     dict(max_rows=64, kv_format=fmt, mode="staging"),
+                     dict(max_rows=bms_decode_rows, kv_format=fmt, mode="staging"),
                      partial(seals.compile_gqa_bms_seal_aot, kv_heads=g.kv_heads, head_dim=g.head_dim,
                              kv_format=fmt, name=f"{family}_bms_seal_kv_{tag}")))
         work.append((family, f"bms_seal_from_kv_{tag}", "bms_seal_from",
-                     dict(max_rows=prefill_rows, kv_format=fmt, mode="launch_rows"),
+                     dict(max_rows=bms_prefill_rows, kv_format=fmt, mode="launch_rows"),
                      partial(seals.compile_gqa_bms_seal_from_launch_rows_aot, kv_heads=g.kv_heads,
                              head_dim=g.head_dim, kv_format=fmt, name=f"{family}_bms_seal_from_kv_{tag}")))
     rht = _require_qwen_dense_rht128(dense)
@@ -357,10 +362,10 @@ def qwen_dense_bms_programs(family, g, dense, decode_rows, prefill_rows):
         rht_post, rht_reader = rht
         for fmt in QWEN_RHT128_BMS_FORMATS:
             tag = fmt.replace(":", "_")
-            post_params = dict(max_rows=prefill_rows, kv_format=fmt)
+            post_params = dict(max_rows=bms_prefill_rows, kv_format=fmt)
             work.append((family, f"attn_post_kv_{tag}", "attn_post", post_params,
                          partial(rht_post, g, live_rows=False, **post_params)))
-            for rows in dict.fromkeys((bms_decode_rows, prefill_rows)):
+            for rows in reader_capacities:
                 reader_params = dict(max_rows=rows, max_splits=1, kv_format=fmt)
                 work.append((family, f"full_gqa_kv_{tag}_m{rows}", "full_gqa", reader_params,
                              partial(rht_reader, g, live_rows=False, **reader_params)))

@@ -815,10 +815,11 @@ impl<'a> QwenMoe<'a> {
         Self::new_inner(model, shape, budgets, expert, core, pending_code, blas_head, false)
     }
 
-    /// Private BMS candidate constructor admitting rotated `i4mr` while keeping public `new()`
+    /// Crate-private BMS candidate constructor admitting rotated `i4mr` while keeping public `new()`
     /// fail-closed (`NeedsBmsRollout`) and keeping `i8:i4mr`, native MTP, `live_core`, and
     /// `decode_rows > 64` refused everywhere.
-    pub fn new_bms_candidate(
+    #[cfg(test)]
+    pub(crate) fn new_bms_candidate(
         model: &'a Model,
         shape: &'a Shape,
         budgets: Vec<Budget>,

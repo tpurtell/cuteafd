@@ -107,6 +107,8 @@ pub fn admit(request: Request, budgets: Vec<Budget>, facts: DenseFacts<'_>)
 
 /// Private BMS candidate single-GPU admission admitting rotated `i4mr` while keeping public
 /// [`admit`] fail-closed (`NeedsBmsRollout`) and keeping `i8:i4mr` and native MTP refused.
+#[cfg(any(test, feature = "bms-rht128-candidate"))]
+#[doc(hidden)]
 pub fn admit_bms_candidate(request: Request, budgets: Vec<Budget>, facts: DenseFacts<'_>)
     -> Result<ResolvedPlan, Refusal> {
     admit_inner(request, budgets, facts, true)

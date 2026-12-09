@@ -7,7 +7,10 @@ use cuteafd_core::DType;
 
 mod admission;
 pub mod dual;
-pub use admission::{DenseFacts, ServingFacts, admit, admit_bms_candidate, forecast_budgets, sampled_budgets};
+pub use admission::{DenseFacts, ServingFacts, admit, forecast_budgets, sampled_budgets};
+#[cfg(any(test, feature = "bms-rht128-candidate"))]
+#[doc(hidden)]
+pub use admission::admit_bms_candidate;
 
 pub const PAGE_ROWS: u64 = 64;
 const WHOLE: LayerMode = LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner };
@@ -545,6 +548,8 @@ impl NativeBuffers {
 
     /// Private BMS candidate buffer layout admitting rotated `i4mr` while keeping public
     /// [`Self::new_for_kv`] fail-closed and keeping `i8:i4mr` refused everywhere.
+    #[cfg(any(test, feature = "bms-rht128-candidate"))]
+    #[doc(hidden)]
     pub fn new_bms_candidate(cfg: &Qwen35Config, scratch: usize, slots: usize, marks: usize,
         kv: cuteafd_core::GqaRowServingLayout) -> Result<Self> {
         Self::new_inner(cfg, None, scratch, slots, marks, kv, true)
@@ -567,6 +572,8 @@ impl NativeBuffers {
 
     /// Private BMS candidate buffer layout for one coordinator rank of a multi-GPU layer split,
     /// retaining uncompacted global HF layer indices from `global_cfg` and `owners`.
+    #[cfg(any(test, feature = "bms-rht128-candidate"))]
+    #[doc(hidden)]
     pub fn new_bms_candidate_for_owners(
         global_cfg: &Qwen35Config,
         owners: &[usize],
@@ -1042,9 +1049,10 @@ pub fn validate_program_inventory(cfg: &Qwen35Config, entries: &[serde_json::Val
     validate_program_inventory_inner(cfg, entries, prefix, kv, fp8)
 }
 
-/// Private BMS candidate inventory validator admitting rotated `i4mr` (with reused base `i4m`
-/// sealers) while keeping `i8:i4mr` fail-closed.
-pub fn validate_program_inventory_bms_candidate(cfg: &Qwen35Config, entries: &[serde_json::Value], prefix: &str,
+/// Crate-private BMS candidate inventory validator admitting rotated `i4mr` (with reused base
+/// `i4m` sealers) while keeping `i8:i4mr` fail-closed.
+#[cfg(test)]
+pub(crate) fn validate_program_inventory_bms_candidate(cfg: &Qwen35Config, entries: &[serde_json::Value], prefix: &str,
     kv: cuteafd_core::GqaRowServingLayout, fp8: bool) -> Result<(u64, DType)> {
     if kv.bms_layout() == Some(cuteafd_core::GqaBmsKvLayout::I8I4mr) {
         anyhow::bail!("dense Qwen rotated BMS KV layout i8:i4mr is not supported yet");

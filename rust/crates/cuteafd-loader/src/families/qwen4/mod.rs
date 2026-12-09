@@ -387,9 +387,10 @@ pub fn validate_integer_target_records(manifest: Option<&serde_json::Value>,
     validate_target_records_inner(manifest, layout, decode_rows)
 }
 
-/// Private BMS candidate validator admitting rotated `i4mr` (with reused base `i4m` sealers)
+/// Crate-private BMS candidate validator admitting rotated `i4mr` (with reused base `i4m` sealers)
 /// while keeping `i8:i4mr` fail-closed.
-pub fn validate_bms_candidate_target_records(manifest: Option<&serde_json::Value>,
+#[cfg(test)]
+pub(crate) fn validate_bms_candidate_target_records(manifest: Option<&serde_json::Value>,
     layout: cuteafd_core::GqaRowServingLayout, decode_rows: u64) -> anyhow::Result<()> {
     if layout.bms_layout() == Some(cuteafd_core::GqaBmsKvLayout::I8I4mr) {
         anyhow::bail!("Qwen4 rotated BMS KV layout i8:i4mr is not supported yet");

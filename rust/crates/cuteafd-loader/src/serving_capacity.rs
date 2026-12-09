@@ -935,10 +935,10 @@ pub fn qwen_cache_geometry_rows(
     qwen_cache_geometry_rows_inner(cfg, layers, mtp, kv_format, decode_rows, false)
 }
 
-/// Private BMS candidate geometry admitting rotated `i4mr` while keeping `i8:i4mr`,
+/// Crate-private BMS candidate geometry admitting rotated `i4mr` while keeping `i8:i4mr`,
 /// native MTP, and `decode_rows > 64` fail-closed. Public callers must use
 /// [`qwen_cache_geometry_rows`].
-pub fn qwen_cache_geometry_rows_bms_candidate(
+pub(crate) fn qwen_cache_geometry_rows_bms_candidate(
     cfg: &Qwen4Config,
     layers: usize,
     mtp: bool,

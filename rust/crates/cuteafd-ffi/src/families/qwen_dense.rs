@@ -159,9 +159,11 @@ fn validate_bms_entry(name: &str, entry: &Value, heads: usize, bms: GqaBmsKvLayo
                     geometry["rht_layout_version"] == RHT_LAYOUT_VERSION
                         && geometry["base_layout"] == bms.unrotated_sealer_base().label()
                         && geometry["max_splits"] == 1
+                        && entry["params"]["max_splits"] == 1
+                        && entry["params"].get("split_chunk").is_none_or(|v| v == 0)
                         && geometry["split_chunk"] == 0
                         && geometry["per_row_splits"] == false,
-                    "{name}: rotated BMS dense Qwen reader requires rht_layout_version=1, base_layout, and max_splits=1"
+                    "{name}: rotated BMS dense Qwen reader requires rht_layout_version=1, base_layout, and single-split params/geometry (max_splits=1)"
                 );
             } else {
                 ensure!(
@@ -514,6 +516,16 @@ mod tests {
                 let mut bad_splits = reader.clone();
                 bad_splits["geometry"]["max_splits"] = 32.into();
                 assert!(validate_record_entry(&reader_name, &bad_splits).is_err());
+                // I2 (#1438): params.max_splits must also equal 1 even when geometry claims single-split.
+                let mut bad_param_splits = reader.clone();
+                bad_param_splits["params"]["max_splits"] = 2.into();
+                assert!(validate_record_entry(&reader_name, &bad_param_splits).is_err());
+                let mut missing_param_splits = reader.clone();
+                missing_param_splits["params"].as_object_mut().unwrap().remove("max_splits");
+                assert!(validate_record_entry(&reader_name, &missing_param_splits).is_err());
+                let mut bad_param_chunk = reader.clone();
+                bad_param_chunk["params"]["split_chunk"] = 512.into();
+                assert!(validate_record_entry(&reader_name, &bad_param_chunk).is_err());
                 let mut bad_chunk = reader.clone();
                 bad_chunk["geometry"]["split_chunk"] = 512.into();
                 assert!(validate_record_entry(&reader_name, &bad_chunk).is_err());
