@@ -83,7 +83,7 @@ pub(crate) struct GoldenArgs {
 }
 
 pub(crate) async fn run_golden(mut args: GoldenArgs) -> Result<()> {
-    super::super::inkling2::qualify_fp8_swa_golden("inkling2_mini", true, 1, args.decode_rows as usize,
+    super::super::inkling2::qualify_fp8_swa_candidate("inkling2_mini", true, 1, args.decode_rows as usize,
         args.kv_format, &mut args.swa_format, &args.manifest, args.qualify_fp8_swa)?;
     tokio::task::spawn_blocking(move || run(args)).await?
 }

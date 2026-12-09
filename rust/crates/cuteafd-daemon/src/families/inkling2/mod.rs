@@ -47,15 +47,15 @@ pub(crate) fn parse_swa_kv(family: &str, value: &str) -> std::result::Result<cut
 
 
 // The ordinary command-line option and serving/planner gates remain closed.
-// Only explicit diagnostic golden preparation may name this candidate.
-pub(crate) fn qualify_fp8_swa_golden(family: &str, mini: bool, parts: usize, decode_rows: usize,
+// Only explicit diagnostic golden or test-only scheduler preparation may name this candidate.
+pub(crate) fn qualify_fp8_swa_candidate(family: &str, mini: bool, parts: usize, decode_rows: usize,
     global: cuteafd_core::GqaRowServingLayout, swa: &mut cuteafd_core::GqaRowServingLayout,
     manifest: &std::path::Path, qualify: bool) -> anyhow::Result<()> {
     use cuteafd_core::GqaRowServingLayout as Layout;
     cuteafd_core::require_p3d_row_serving(family, global, Some(*swa))?;
     if qualify {
         anyhow::ensure!(*swa == Layout::I8 && global.bms_layout().is_none(),
-            "private FP8 SWA golden requires the i8 SWA baseline and a non-BMS global record");
+            "private FP8 SWA qualification requires the i8 SWA baseline and a non-BMS global record");
         let raw = serde_json::from_slice(&std::fs::read(manifest)?)?;
         cuteafd_loader::families::inkling2::validate_fp8_swa_target_records(Some(&raw), mini, parts, decode_rows)?;
         *swa = Layout::Fp8;
@@ -75,3 +75,24 @@ pub(crate) fn validate_startup_swa(family: &str, global: cuteafd_core::GqaRowSer
     }
     Ok(())
 }
+
+/// The normal binary has no private scheduler qualification constructor.
+/// The ignored integration test uses the identical worker in-process.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SchedulerMode {
+    Public,
+    #[cfg(test)]
+    Fp8SwaQualification,
+}
+impl SchedulerMode {
+    pub(crate) fn qualifies_fp8_swa(self) -> bool {
+        match self {
+            Self::Public => false,
+            #[cfg(test)]
+            Self::Fp8SwaQualification => true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod fp8_swa_lossless;

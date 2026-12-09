@@ -60,7 +60,7 @@ pub(crate) async fn run_golden(mut args: GoldenArgs) -> Result<()> {
     // Small's cold runner binds m64/TP1; width oracle binds the admitted rank/cap.
     let (parts, cap) = if args.width_invariance.is_empty() { (1, 64) }
         else { (1 + usize::from(args.split_device.is_some()), args.decode_rows as usize) };
-    super::qualify_fp8_swa_golden("inkling2", false, parts, cap,
+    super::qualify_fp8_swa_candidate("inkling2", false, parts, cap,
         args.kv_format, &mut args.swa_format, &args.manifest, args.qualify_fp8_swa)?;
     tokio::task::spawn_blocking(move || run(args)).await?
 }
