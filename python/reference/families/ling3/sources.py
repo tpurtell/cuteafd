@@ -24,6 +24,16 @@ VLLM_FILES = {
     "vllm/model_executor/layers/rotary_embedding/bailing_mrope.py": "074e1b9e8add2f6a36a3fa6b9b5d1536316475723af67993e856aab47123526e",
     "vllm/model_executor/layers/activation.py": "ad0c12977ac901c38bffd94b0068236a639647e5f65e9c1b78d97e30d27d590a",
 }
+# L1b (#514) runs the upstream backend from this digest-pinned release image (vLLM v0.35.0, aarch64).
+# Four of the five pinned files are byte-identical to VLLM_REVISION; bailing_moe_v3.py differs only by
+# VLLM_REVISION's later 6-line ``get_kv_cache_spec`` method and its two imports (KV cache layout for
+# tensor-parallel slicing, no arithmetic), so the image file has its own digest here.
+VLLM_IMAGE = "vllm/vllm-openai@sha256:d23cd898706aaf511fe2bf57cd248c3685dbd8436c4a99b647e7ae287efe2152"
+VLLM_IMAGE_TAG = "v0.35.0-aarch64"
+VLLM_IMAGE_FILES = {
+    **VLLM_FILES,
+    "vllm/model_executor/models/bailing_moe_v3.py": "a2410483d4f795361ad1873330c105cabc9c178eef2dd9246013e8701b0fcdda",
+}
 SGLANG_REPO = "https://github.com/sgl-project/sglang"
 SGLANG_REVISION = "aa754655a936ff17a0efe2b256303fa7f1604ae5"
 SGLANG_FILES = {
@@ -49,6 +59,9 @@ NUMERICS_DOC = {
                        "L1b-3: HF L1114-1128 ShortConvolution(activation='silu') output feeds the in-kernel L2 "
                        "norm; the BF16 model holds it in BF16 ('bf16')"),
     "kda_l2_eps": (1e-6, None, "L1b-3: HF L1239 use_qk_l2norm_in_kernel=True, fla l2norm eps 1e-6"),
+    "kda_qk_round": ("f32", ("f32", "bf16"),
+                     "L1b-3: fla l2norm_fwd (l2norm.py:139-148) writes the normalized q and k in the input dtype, so "
+                     "the BF16 model feeds BF16 q/k to the recurrence ('bf16')"),
     "kda_onorm_eps": ("config", None, "L1b-4: HF L1149 FusedRMSNormGated(eps=config.rms_norm_eps); 'config' = 1e-6"),
     "kda_onorm_gate": ("sigmoid", ("sigmoid", "silu"),
                        "L1b-4: HF L1149 FusedRMSNormGated(..., activation='sigmoid'): rmsnorm(o) * w * sigmoid(g)"),
@@ -58,6 +71,9 @@ NUMERICS_DOC = {
     "rope_pairing": ("interleaved", ("interleaved", "half"),
                      "L1b-7d: HF L1042-1043 rope_interleave (configuration default True): GPT-J pairs (2k, 2k+1); "
                      "'half' = rotate_half pairs (k, k+32)"),
+    "rope_phase_round": ("f32", ("f32", "bf16"),
+                         "L1b-7e: HF L286-288 casts cos/sin to the hidden dtype; vLLM bailing_mrope.py "
+                         "_match_cos_sin_cache_dtype keeps a BF16 cos/sin table ('bf16')"),
     "mrope_layout": ("video_rope", ("video_rope", "sections"),
                      "L1b-7a-c: HF L253 apply_video_rope (L257-288): slots 0-23 H/W alternating, 24-31 T; "
                      "'sections' = contiguous [T 8 | H 12 | W 12] (Qwen2-VL)"),
@@ -84,10 +100,12 @@ class Numerics:
     kda_beta: str = NUMERICS_DOC["kda_beta"][0]
     kda_conv_round: str = NUMERICS_DOC["kda_conv_round"][0]
     kda_l2_eps: float = NUMERICS_DOC["kda_l2_eps"][0]
+    kda_qk_round: str = NUMERICS_DOC["kda_qk_round"][0]
     kda_onorm_eps: str | float = NUMERICS_DOC["kda_onorm_eps"][0]
     kda_onorm_gate: str = NUMERICS_DOC["kda_onorm_gate"][0]
     mla_norm_round: str = NUMERICS_DOC["mla_norm_round"][0]
     rope_pairing: str = NUMERICS_DOC["rope_pairing"][0]
+    rope_phase_round: str = NUMERICS_DOC["rope_phase_round"][0]
     mrope_layout: str = NUMERICS_DOC["mrope_layout"][0]
     mla_softmax_scale: str | float = NUMERICS_DOC["mla_softmax_scale"][0]
     mla_gate_input: str = NUMERICS_DOC["mla_gate_input"][0]

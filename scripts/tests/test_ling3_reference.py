@@ -504,7 +504,7 @@ def test_installed_snapshot_headers_match_the_contract():
 
 
 ALTERNATIVES = {"swiglu_limit": "none", "kda_gate": "softplus", "kda_beta": "bf16", "kda_conv_round": "bf16",
-                "kda_l2_eps": 1e-3, "kda_onorm_eps": 1e-2, "kda_onorm_gate": "silu", "mla_norm_round": "bf16",
+                "kda_l2_eps": 1e-3, "kda_qk_round": "bf16", "rope_phase_round": "bf16", "kda_onorm_eps": 1e-2, "kda_onorm_gate": "silu", "mla_norm_round": "bf16",
                 "rope_pairing": "half", "mrope_layout": "sections", "mla_softmax_scale": 0.05,
                 "mla_gate_input": "residual", "mla_gate_round": "bf16"}
 

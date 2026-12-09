@@ -13,6 +13,7 @@ import torch.nn.functional as F
 
 from shape_invariant import linear
 from families.hy4_common import rotate_split_half
+from families.ling3.model import _tap
 
 PREFIX = "model.visual."
 PROJECTOR = ("linear_proj.0", "linear_proj.2")
@@ -102,23 +103,39 @@ def _attention(x, w, q, heads, cos, sin, frames):
     return linear(torch.cat(out), w[q + "attn.proj.weight"], w[q + "attn.proj.bias"])
 
 
+def block(x: torch.Tensor, w: dict, index: int, vc: dict, cos, sin, frames) -> torch.Tensor:
+    """One pre-norm tower block: per-frame attention, then the tanh-GELU MLP."""
+    h, q = vc["hidden_size"], f"{PREFIX}blocks.{index}."
+    y = F.layer_norm(x, (h,), w[q + "norm1.weight"], w[q + "norm1.bias"], LN_EPS)
+    x = x + _attention(y, w, q, vc["num_heads"], cos, sin, frames)
+    y = F.layer_norm(x, (h,), w[q + "norm2.weight"], w[q + "norm2.bias"], LN_EPS)
+    y = F.gelu(linear(y, w[q + "mlp.linear_fc1.weight"], w[q + "mlp.linear_fc1.bias"]), approximate="tanh")
+    return x + linear(y, w[q + "mlp.linear_fc2.weight"], w[q + "mlp.linear_fc2.bias"])
+
+
+def block_inputs(grid_thw, vc: dict, device):
+    """(cos, sin, frames) shared by every block of one tower call."""
+    cos, sin = rotary(grid_thw, vc["hidden_size"] // vc["num_heads"], vc["spatial_merge_size"], device)
+    return cos, sin, [hh * ww for t, hh, ww in _grids(grid_thw) for _ in range(t)]
+
+
+def merge(x: torch.Tensor, w: dict, vc: dict) -> torch.Tensor:
+    """The norm-only merger: LayerNorm, then each 2x2 group of patches concatenated."""
+    h = vc["hidden_size"]
+    x = F.layer_norm(x, (h,), w[PREFIX + "merger.norm.weight"], w[PREFIX + "merger.norm.bias"], LN_EPS)
+    return x.reshape(-1, h * vc["spatial_merge_size"] ** 2)
+
+
 def encode(w: dict, pixels: torch.Tensor, grid_thw, vc: dict) -> torch.Tensor:
     """Tower output ``[patches / merge^2, hidden * merge^2]`` (after the norm-only merger)."""
-    h, heads, merge = vc["hidden_size"], vc["num_heads"], vc["spatial_merge_size"]
+    h = vc["hidden_size"]
     patch = w[PREFIX + "patch_embed.proj.weight"]
-    x = linear(pixels.float(), patch.reshape(h, -1), w[PREFIX + "patch_embed.proj.bias"])
-    x = x + position_embeddings(w[PREFIX + "pos_embed.weight"], grid_thw, merge)
-    cos, sin = rotary(grid_thw, h // heads, merge, x.device)
-    frames = [hh * ww for t, hh, ww in _grids(grid_thw) for _ in range(t)]
+    x = _tap("vision.patch", linear(pixels.float(), patch.reshape(h, -1), w[PREFIX + "patch_embed.proj.bias"]))
+    x = x + position_embeddings(w[PREFIX + "pos_embed.weight"], grid_thw, vc["spatial_merge_size"])
+    cos, sin, frames = block_inputs(grid_thw, vc, x.device)
     for b in range(vc["depth"]):
-        q = f"{PREFIX}blocks.{b}."
-        y = F.layer_norm(x, (h,), w[q + "norm1.weight"], w[q + "norm1.bias"], LN_EPS)
-        x = x + _attention(y, w, q, heads, cos, sin, frames)
-        y = F.layer_norm(x, (h,), w[q + "norm2.weight"], w[q + "norm2.bias"], LN_EPS)
-        y = F.gelu(linear(y, w[q + "mlp.linear_fc1.weight"], w[q + "mlp.linear_fc1.bias"]), approximate="tanh")
-        x = x + linear(y, w[q + "mlp.linear_fc2.weight"], w[q + "mlp.linear_fc2.bias"])
-    x = F.layer_norm(x, (h,), w[PREFIX + "merger.norm.weight"], w[PREFIX + "merger.norm.bias"], LN_EPS)
-    return x.reshape(-1, h * merge * merge)
+        x = _tap(f"vision.block.{b}", block(x, w, b, vc, cos, sin, frames))
+    return merge(x, w, vc)
 
 
 def project(w: dict, features: torch.Tensor) -> torch.Tensor:

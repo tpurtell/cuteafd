@@ -1,0 +1,874 @@
+#!/usr/bin/env python3
+"""L1b (#514): compare the Ling-3.2-flash reference against tensors captured from the pinned vLLM image.
+
+Our side only: reads the capture directory written by ``python/tools/upstream_capture`` and the
+checkpoint; no upstream code is imported.
+
+Three kinds of evidence, all teacher-forced from upstream's own tensors:
+
+* operator replays: one reference operator applied to the *upstream inputs of that operator*, once per
+  candidate value of a ``sources.Numerics`` switch, against the upstream output of the same operator
+  (upstream's FP8 activation quantization never enters, so rounding points can be read bit-exactly);
+* block replays: the reference attention / MLP / whole layer on the upstream layer input;
+* a free-running reference chain over all layers from upstream's embeddings, ending in logits KL/top-1.
+
+The pinned backend does not evaluate the checkpoint's FP8 linears as stored: on its DeepGEMM path it
+re-quantizes every FP8 weight to power-of-two 128x128 block scales at load and quantizes each linear's
+input to FP8 with per-token power-of-two scales over 128 columns. ``UpstreamFp8`` reproduces exactly that
+arithmetic (bit-level on single linears) so block and chain replays can also run as the ``upstream_fp8``
+arm: the reference with only its FP8 linears evaluated the upstream way. That arm is a measurement tool,
+never a reference default.
+
+    upstream_compare.py --capture DIR --snapshot DIR --out DIR [--layers 0-71] [--numerics KEY=VALUE]
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import replace
+import json
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parents[4]
+for path in (ROOT / "python/reference", ROOT / "third_party/sparkinfer", ROOT / "python/tools/upstream_capture"):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
+import compare
+from compare import Tolerance
+from families.ling3 import model, sources, vision
+
+IMAGE_PAD = 157157
+BF16_NOISE = "one BF16 rounding of an F32 result (relative spacing 2^-8..2^-7)"
+FP8_PATH = "upstream re-quantizes FP8 weights to power-of-two scales and quantizes activations to FP8"
+FP8_CHAIN = ("upstream FP8 linears reproduced; a BF16-level difference entering a later FP8 input quantization "
+             "(3 mantissa bits) flips roundings, so multi-stage blocks agree to about 1-2%, single linears bit for bit")
+TOLERANCES = {
+    # operator replays on upstream operator inputs
+    "kda.conv": Tolerance("SiLU(conv) computed in F32 and stored once in BF16", rel_l2_max=1e-4, exact_min=0.999),
+    "kda.g": Tolerance("F32 gate, single-precision libm differences only", rel_l2_max=1e-5),
+    "kda.beta": Tolerance("F32 sigmoid, single-precision libm differences only", rel_l2_max=1e-5),
+    "kda.l2norm": Tolerance("F32 L2 norm stored once in BF16", rel_l2_max=1e-4, exact_min=0.99),
+    "kda.kernel_o": Tolerance("upstream chunk kernel keeps BF16 intermediates (fla Triton)", rel_l2_max=1e-2),
+    "kda.kernel_state": Tolerance("upstream chunk kernel keeps BF16 intermediates (fla Triton)", rel_l2_max=1e-2),
+    "kda.gated": Tolerance("FusedRMSNormGated in F32, stored in BF16", rel_l2_max=5e-3),
+    "mla.q_latent": Tolerance(BF16_NOISE, rel_l2_max=5e-3),
+    "mla.kv_latent": Tolerance(BF16_NOISE, rel_l2_max=5e-3),
+    "mla.rope_q": Tolerance("BF16 cos/sin table and BF16 products in upstream's rotation", rel_l2_max=1e-2),
+    "mla.rope_k": Tolerance("BF16 cos/sin table and BF16 products in upstream's rotation", rel_l2_max=1e-2),
+    "mla.rope_products": Tolerance("rotation reproduced with upstream's BF16 product rounding", rel_l2_max=5e-3, exact_min=0.99),
+    "mla.attn": Tolerance("BF16 softmax attention kernel upstream", rel_l2_max=2e-2),
+    "mla.gated": Tolerance("BF16 product of the attention output and the BF16 gate", rel_l2_max=5e-3),
+    "mla.gate_input": Tolerance("identity", exact_min=1.0),
+    "moe.router_logits": Tolerance("BF16 router weight evaluated in F32 on both sides", rel_l2_max=1e-4),
+    "moe.route_set": Tolerance("same expert set per token; F32 near-ties may fall either way", exact_min=0.97),
+    "moe.route_weights": Tolerance("F32 normalized sigmoid scores", rel_l2_max=1e-5),
+    "mlp.act": Tolerance("SwiGLU evaluated in BF16 arithmetic, as upstream", rel_l2_max=1e-4, exact_min=0.999),
+    "norm.attn_x": Tolerance("RMSNorm in F32 on the residual sum, stored in BF16", rel_l2_max=5e-3),
+    "norm.mlp_x": Tolerance("RMSNorm in F32 on the residual sum, stored in BF16", rel_l2_max=5e-3),
+    "positions": Tolerance("integer positions", exact_min=1.0),
+    "block.mtp": Tolerance(FP8_PATH + "; whole MTP layer", rel_l2_max=1.5e-1),
+    "emulated.mtp": Tolerance(FP8_CHAIN, rel_l2_max=4e-2),
+    "mtp.mixed": Tolerance("two RMSNorms in F32 stored in BF16", rel_l2_max=5e-3),
+    "mtp.main_hidden": Tolerance("identity", exact_min=1.0),
+    "linear.fp8": Tolerance("one FP8 linear; the reference arm differs by upstream's weight re-quantization and "
+                            "FP8 activations, the upstream_fp8 arm by one BF16 rounding", rel_l2_max=4e-2),
+    # block replays. reference arm: checkpoint FP8 weights and F32 activations against upstream's lossy FP8
+    # path (about 2.5% per linear); upstream_fp8 arm: same linears as upstream, BF16 intermediates remain.
+    "block.attn": Tolerance(FP8_PATH, rel_l2_max=8e-2),
+    "block.mlp": Tolerance(FP8_PATH, rel_l2_max=1e-1),
+    "block.layer": Tolerance(FP8_PATH, rel_l2_max=4e-2),
+    "block.shared": Tolerance(FP8_PATH, rel_l2_max=1e-1),
+    "emulated.attn": Tolerance(FP8_CHAIN, rel_l2_max=4e-2),
+    "emulated.mlp": Tolerance(FP8_CHAIN, rel_l2_max=4e-2),
+    "emulated.layer": Tolerance(FP8_CHAIN, rel_l2_max=2e-2),
+    "emulated.shared": Tolerance(FP8_CHAIN, rel_l2_max=4e-2),
+    "final.hidden": Tolerance("model.norm in F32, stored in BF16", rel_l2_max=5e-3),
+    "final.logits": Tolerance("BF16 head on both sides", rel_l2_max=5e-3),
+    "vision.tower": Tolerance("free-running: 27 BF16 blocks upstream against the F32 reference (drift adds up)",
+                              rel_l2_max=1.5e-1),
+    "vision.block_chain": Tolerance("free-running: BF16 blocks upstream against the F32 reference (drift adds up)",
+                                    rel_l2_max=1.5e-1),
+    "vision.patch": Tolerance("BF16 patch embedding upstream against the F32 reference", rel_l2_max=5e-3),
+    "vision.block": Tolerance("one block on upstream's previous block output; BF16 intermediates upstream",
+                              rel_l2_max=1e-2),
+    "vision.merger": Tolerance("LayerNorm on upstream's last block output, stored in BF16", rel_l2_max=5e-3),
+    "vision.projector": Tolerance("BF16 projector upstream against the F32 reference", rel_l2_max=2e-2),
+    "chain.hidden": Tolerance("free-running over all layers; the reference arm accumulates upstream's FP8 path error",
+                              rel_l2_max=0.5),
+}
+KL_LIMITS = {"head": 1e-4, "last_layer": 5e-3, "chain:upstream_fp8": 2e-2, "chain:reference": 0.2}
+
+
+def fp8_activations(x):
+    """Upstream's dynamic input quantization: per token and 128 columns, FP8 E4M3 at a power-of-two scale
+    2^ceil(log2(max(amax, 1e-10) / 448)) (vLLM per_token_group_quant_fp8 with UE8M0 scales)."""
+    import torch
+    import torch.nn.functional as F
+    rows, columns = x.shape
+    groups = F.pad(x.float(), (0, -columns % 128)).reshape(rows, -1, 128)
+    scale = torch.exp2(torch.ceil(torch.log2(groups.abs().amax(-1, keepdim=True).clamp_min(1e-10) / 448.0)))
+    quantized = (groups / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float() * scale
+    return quantized.reshape(rows, -1)[:, :columns]
+
+
+def requantize_pow2_parts(weight):
+    """Upstream's load-time weight re-quantization (vLLM requant_weight_ue8m0_inplace): per 128x128 block,
+    FP8 E4M3 at scale 2^ceil(log2(max(amax, 1e-4) / 448)). ``weight`` is the dequantized F32 matrix;
+    returns (FP8 matrix, block scales) in the checkpoint's own layout."""
+    import torch
+    rows, columns = weight.shape
+    padded = weight.new_zeros(-(-rows // 128) * 128, -(-columns // 128) * 128)
+    padded[:rows, :columns] = weight
+    view = padded.view(-1, 128, padded.shape[1] // 128, 128)
+    scale = torch.exp2(torch.ceil(torch.log2(view.abs().amax(dim=(1, 3), keepdim=True).clamp(1e-4) / 448.0)))
+    quantized = (view * (1.0 / scale)).to(torch.float8_e4m3fn)
+    return quantized.view_as(padded)[:rows, :columns].contiguous(), scale.reshape(view.shape[0], view.shape[2])
+
+
+def requantize_pow2(weight):
+    """F32 value of ``requantize_pow2_parts``."""
+    return model.dequant_fp8(*requantize_pow2_parts(weight))
+
+
+class UpstreamFp8:
+    """``model.linear`` replacement evaluating registered FP8 matrices the way the pinned backend does."""
+
+    def __init__(self, base_linear):
+        self.base, self.requantized = base_linear, {}
+
+    def register(self, weight, *, already=False):
+        # the key tensor is kept alive so its id cannot be reused within the layer
+        self.requantized[id(weight)] = (weight, weight if already else requantize_pow2(weight))
+        return weight
+
+    def __call__(self, x, weight, bias=None):
+        import torch.nn.functional as F
+        entry = self.requantized.get(id(weight))
+        if entry is None:
+            return self.base(x, weight, bias)
+        return F.linear(fp8_activations(x), entry[1], bias)
+
+    def experts(self, store):
+        """The layer's routed experts with re-quantized weights. A packed FP8 store is re-quantized once
+        (kept in FP8 with its new scales); other stores are re-quantized per call."""
+        emulation = self
+        if hasattr(store, "parts"):
+            import torch
+            parts = []
+            for weights, scales in store.parts:
+                new_weights, new_scales = torch.empty_like(weights), torch.empty_like(scales)
+                for expert in range(len(weights)):
+                    new_weights[expert], new_scales[expert] = requantize_pow2_parts(
+                        model.dequant_fp8(weights[expert], scales[expert]))
+                parts += [new_weights, new_scales]
+            packed = model.FP8ExpertStore(parts[0], parts[2], parts[4], parts[1], parts[3], parts[5])
+
+        class Store:
+            def get(self, expert, device):
+                if hasattr(store, "parts"):
+                    matrices = packed.get(expert, device)
+                else:
+                    matrices = tuple(requantize_pow2(w) for w in store.get(expert, device))
+                return tuple(emulation.register(w, already=True) for w in matrices)
+        return Store()
+
+
+def rotate_bf16_products(x, cos, sin):
+    """Interleaved rotation with each product rounded to BF16 before the add (upstream's kernel order)."""
+    import torch
+    even, odd, c, s = x[..., ::2], x[..., 1::2], cos[..., ::2], sin[..., ::2]
+    return torch.stack((model.bf16(even * c) - model.bf16(odd * s), model.bf16(odd * c) + model.bf16(even * s)), -1).flatten(-2)
+
+
+class Capture:
+    """Read access to a capture directory (plan, window manifests, per-probe tap files)."""
+
+    def __init__(self, root):
+        self.root = Path(root)
+        self.plan = json.loads((self.root / "plan.json").read_text())
+        self.windows = self.plan["windows"]
+        self._open = {}
+
+    def window(self, layer: int) -> dict:
+        for window in self.windows:
+            if window["layers"][0] <= layer < window["layers"][1] and window.get("mtp_layer") is None:
+                return window
+        raise KeyError(f"no window holds layer {layer}")
+
+    def has(self, window_id: str) -> bool:
+        return (self.root / "windows" / f"{window_id}.json").exists()
+
+    def manifest(self, window_id: str) -> dict:
+        return json.loads((self.root / "windows" / f"{window_id}.json").read_text())
+
+    def description(self, probe: str, window_id: str) -> dict:
+        return json.loads((self.root / "taps" / probe / f"{window_id}.json").read_text())
+
+    def file(self, probe: str, window_id: str):
+        from safetensors import safe_open
+        key = (probe, window_id)
+        if key not in self._open:
+            self._open.clear()
+            self._open[key] = safe_open(str(self.root / "taps" / probe / f"{window_id}.safetensors"), "pt")
+        return self._open[key]
+
+    def taps(self, probe: str, window_id: str, prefix: str) -> "Taps":
+        handle = self.file(probe, window_id)
+        names = [name for name in handle.keys() if name.startswith(prefix) and name[len(prefix):len(prefix) + 1] in ".:/"]
+        return Taps(handle, prefix, names)
+
+    def layer(self, probe: str, index: int, *, prefix="model.layers.") -> "Taps":
+        return self.taps(probe, self.window(index)["id"], f"{prefix}{index}")
+
+
+class Taps:
+    """One module subtree's taps, addressed without the subtree prefix (".self_attn.o_norm:out")."""
+
+    def __init__(self, handle, prefix, names):
+        self.handle, self.prefix, self.names = handle, prefix, {name[len(prefix):] for name in names}
+
+    def __contains__(self, name):
+        return name in self.names
+
+    def get(self, name, device=None):
+        if name not in self.names:
+            raise KeyError(f"capture has no tap {self.prefix}{name}")
+        tensor = self.handle.get_tensor(self.prefix + name)
+        return tensor if device is None else tensor.to(device)
+
+    def first(self, *names, device=None):
+        for name in names:
+            if name in self.names:
+                return self.get(name, device)
+        raise KeyError(f"capture has none of {[self.prefix + n for n in names]}")
+
+
+def probe_images(plan: dict, probe: dict) -> list[str]:
+    return [part["path"] for message in probe.get("messages", ()) for part in message["content"] if part["type"] == "image"]
+
+
+def image_grids(capture: Capture) -> dict:
+    """{probe id: [(t, h, w) per image]} from the vision tower calls of the first window.
+
+    The engine encodes an image once per process and caches it, so a probe records only the images no
+    earlier probe has shown; the grids are assigned in that order and checked against the placeholder runs."""
+    first = capture.windows[0]["id"]
+    seen, result = {}, {}
+    for probe in capture.plan["probes"]:
+        images = probe_images(capture.plan, probe)
+        if not images:
+            continue
+        outer = capture.taps(probe["id"], first, "vl")
+        fresh = [name for name in dict.fromkeys(images) if name not in seen]
+        grids = []
+        for call in range(len(outer.names)):
+            key = ".visual:in.grid_thw" + (f"#{call}" if call else "")
+            if key not in outer:
+                break
+            grids += [tuple(int(v) for v in row) for row in outer.get(key).tolist()]
+        if len(grids) != len(fresh):
+            raise ValueError(f"probe {probe['id']}: {len(grids)} encoded grids for {len(fresh)} new images")
+        seen.update(zip(fresh, grids))
+        result[probe["id"]] = [seen[name] for name in images]
+    return result
+
+
+def token_types(token_ids) -> list[int]:
+    return [1 if token == IMAGE_PAD else 0 for token in token_ids]
+
+
+def variants(base: sources.Numerics, switch: str, values) -> dict:
+    """{value: Numerics} for the candidate values of one switch around ``base``."""
+    return {value: replace(base, **{switch: value}) for value in values}
+
+
+class Runner:
+    def __init__(self, capture: Capture, checkpoint, config, base: sources.Numerics, device):
+        self.capture, self.checkpoint, self.c, self.base, self.device = capture, checkpoint, config, base, device
+        self.report = compare.Report(TOLERANCES)
+        self.identities: list = []
+        self.clamp: list = []
+        self.dtypes: dict = {}
+        self.chain: dict = {}
+        self.route_ties: list = []
+        self.weights = self.emulated_weights = self.emulation = None
+        self.logits: dict = {}
+
+    # -- helpers ---------------------------------------------------------------------------------
+    def prepare_layer(self, layer, w):
+        """Register this layer's FP8 matrices for the ``upstream_fp8`` arm."""
+        self.emulation = UpstreamFp8(model.linear)
+        prefix = f"model.layers.{layer}."
+        for name, (_, dtype) in model.tensor_contract(self.c, layer, include_experts=False).items():
+            if dtype == "F8_E4M3":
+                self.emulation.register(w[name.removeprefix(prefix)])
+        self.emulated_weights = dict(w)
+        if "experts" in w:
+            self.emulated_weights["experts"] = self.emulation.experts(w["experts"])
+
+    def arm(self, emulate: bool):
+        """Context for one replay arm: (weights, linear) switched to upstream's FP8 arithmetic or not."""
+        runner = self
+
+        class Arm:
+            def __enter__(self):
+                self.previous = model.linear
+                if emulate:
+                    model.linear = runner.emulation
+                return runner.emulated_weights if emulate else runner.weights
+
+            def __exit__(self, *exc):
+                model.linear = self.previous
+                if emulate:   # per-call expert registrations
+                    runner.emulation.requantized = {k: v for k, v in runner.emulation.requantized.items() if v[0] is not v[1]}
+                return False
+        return Arm()
+
+    def add(self, tap, probe, layer, variant, reference, upstream):
+        return self.report.add(tap=tap, probe=probe, layer=layer, variant=variant,
+                               values=compare.metrics(reference, upstream))
+
+    def identity(self, name, probe, layer, left, right):
+        import torch
+        self.identities.append({"check": name, "probe": probe, "layer": layer,
+                                "equal": bool(left.shape == right.shape and torch.equal(left, right))})
+
+    def note_dtype(self, name, tensor):
+        self.dtypes.setdefault(name, set()).add(str(tensor.dtype).removeprefix("torch."))
+
+    # -- KDA -------------------------------------------------------------------------------------
+    def kda_ops(self, probe, layer, t: Taps, w):
+        import torch
+        c, base, dev = self.c, self.base, self.device
+        heads, dim = c.num_attention_heads, c.head_dim
+        rows = t.get(":in.0").shape[0]
+        qkv = t.get(".self_attn.qkv_proj:out.0")
+        for index, name in enumerate("qkv"):
+            call = "" if index == 0 else f"#{index}"
+            x = t.get("/causal_conv1d_fn:in.0" + call, dev)
+            weight = t.get("/causal_conv1d_fn:in.1" + call, dev)
+            out = t.get("/causal_conv1d_fn:out" + call, dev).t()
+            self.identity(f"kda.{name}_proj feeds the conv", probe, layer, x.t().cpu(), qkv[:, index * heads * dim:(index + 1) * heads * dim])
+            self.identity(f"kda.{name}_conv feeds the kernel unchanged", probe, layer, out.cpu(),
+                          t.get(f"/chunk_kda:in.{name}")[0].reshape(rows, heads * dim))
+            y, _ = model.short_conv(x.t().float(), weight.reshape(heads * dim, 1, -1).float())
+            for value in sources.NUMERICS_DOC["kda_conv_round"][1]:
+                self.add("kda.conv", probe, layer, f"kda_conv_round={value}", model._round(y, value), out)
+            self.note_dtype("kda.conv_out", out), self.note_dtype("kda.conv_weight", weight)
+
+        raw = t.get("/fused_kda_gate:in.0", dev).float().reshape(rows, heads, dim)
+        a_log = t.get("/fused_kda_gate:in.1", dev).reshape(heads)
+        bias = t.get("/fused_kda_gate:in.g_bias", dev).reshape(heads, dim)
+        g_up = t.get("/fused_kda_gate:out", dev)
+        for value, numerics in variants(base, "kda_gate", sources.NUMERICS_DOC["kda_gate"][1]).items():
+            self.add("kda.g", probe, layer, f"kda_gate={value}", model.kda_decay(raw, bias, a_log, c, numerics), g_up)
+        self.identity("kda gate feeds the kernel unchanged", probe, layer, g_up.cpu(), t.get("/chunk_kda:in.g")[0])
+        self.note_dtype("kda.g", g_up)
+
+        beta_up = t.get("/chunk_kda:in.beta", dev)[0]
+        logits = t.get(".self_attn.b_proj:out.0", dev)
+        for value, numerics in variants(base, "kda_beta", sources.NUMERICS_DOC["kda_beta"][1]).items():
+            self.add("kda.beta", probe, layer, f"kda_beta={value}", model.kda_beta_gate(logits, numerics), beta_up)
+        self.note_dtype("kda.beta", beta_up)
+
+        q, k, v = (t.get(f"/chunk_kda:in.{name}", dev)[0].float() for name in "qkv")
+        if "/l2norm_fwd:out" in t:   # chunk_kda's own normalization of q, then k
+            for call, x in (("", q), ("#1", k)):
+                out = t.get("/l2norm_fwd:out" + call, dev).reshape(rows, heads, dim)
+                self.note_dtype("kda.l2norm_out", out)
+                for eps in (1e-6, 1e-5, 1e-12):     # compared at the stored precision
+                    self.add("kda.l2norm", probe, layer, f"kda_l2_eps={eps:g}",
+                             model.l2_normalize(x, eps).to(out.dtype).float(), out)
+                for value in sources.NUMERICS_DOC["kda_qk_round"][1]:
+                    self.add("kda.l2norm", probe, layer, f"kda_qk_round={value}",
+                             model._round(model.l2_normalize(x, base.kda_l2_eps), value), out)
+        g = g_up.float()
+        state_up = t.get("/chunk_kda:out.1", dev)[0]
+        self.identity("kda initial state is zero", probe, layer, t.get("/chunk_kda:in.initial_state"),
+                      torch.zeros_like(t.get("/chunk_kda:in.initial_state")))
+        self.note_dtype("kda.state", state_up)
+        o_up = t.get("/chunk_kda:out.0", dev)[0]
+        for value, numerics in variants(base, "kda_qk_round", sources.NUMERICS_DOC["kda_qk_round"][1]).items():
+            qn, kn = model.kda_normalize(q, k, c, numerics)
+            o, state = model.kda_chunked(qn, kn, v, g, beta_up.float())
+            self.add("kda.kernel_o", probe, layer, f"kda_qk_round={value}", o, o_up)
+            # upstream keeps the state as [heads, value, key]
+            self.add("kda.kernel_state", probe, layer, f"kda_qk_round={value}", state.transpose(1, 2), state_up)
+
+        core = t.get(".self_attn.o_norm:in.0", dev)[0].float()
+        gate_logits = t.get(".self_attn.o_norm:in.1", dev).float()
+        gated_up = t.get(".self_attn.o_norm:out", dev)[0]
+        weight = w["attention.o_norm.weight"]
+        for value in ("config", 1e-5):
+            numerics = replace(base, kda_onorm_eps=value)
+            self.add("kda.gated", probe, layer, f"kda_onorm_eps={value}",
+                     model.kda_gated_norm(core, gate_logits, weight, c, numerics), gated_up)
+        for value, numerics in variants(base, "kda_onorm_gate", sources.NUMERICS_DOC["kda_onorm_gate"][1]).items():
+            self.add("kda.gated", probe, layer, f"kda_onorm_gate={value}",
+                     model.kda_gated_norm(core, gate_logits, weight, c, numerics), gated_up)
+        self.fp8_linear(probe, layer, "kda.g_proj", t.get(".self_attn.g_proj:in.0", dev), w["attention.g_proj.weight"],
+                        t.get(".self_attn.g_proj:out.0", dev))
+        self.fp8_linear(probe, layer, "kda.o_proj", t.get(".self_attn.o_proj:in.0", dev), w["attention.o_proj.weight"],
+                        t.get(".self_attn.o_proj:out.0", dev))
+        self.identity("kda output gate reads the normed input", probe, layer, t.get(".self_attn.g_proj:in.0"),
+                      t.first(".input_layernorm:out.0", ".input_layernorm:out"))
+        self.identity("kda o_proj reads the gated norm", probe, layer, t.get(".self_attn.o_proj:in.0"),
+                      gated_up.reshape(rows, heads * dim).cpu())
+
+    # -- MLA -------------------------------------------------------------------------------------
+    def mla_ops(self, probe, layer, t: Taps, w, *, media: bool, prefix=".self_attn"):
+        import torch
+        c, base, dev = self.c, self.base, self.device
+        heads, eps = c.num_attention_heads, c.rms_norm_eps
+        for name, weight in (("q", w["attention.q_a_layernorm.weight"]), ("kv", w["attention.kv_a_layernorm.weight"])):
+            x = t.get(f"{prefix}.{name}_a_layernorm:in.0", dev).float()
+            out = t.get(f"{prefix}.{name}_a_layernorm:out", dev)
+            for value, numerics in variants(base, "mla_norm_round", sources.NUMERICS_DOC["mla_norm_round"][1]).items():
+                self.add(f"mla.{name}_latent", probe, layer, f"mla_norm_round={value}",
+                         model.latent_norm(x, weight, eps, numerics), out)
+
+        positions = t.get(f"{prefix}.rotary_emb:in.0", dev)
+        q_in, k_in = t.get(f"{prefix}.rotary_emb:in.1", dev).float(), t.get(f"{prefix}.rotary_emb:in.2", dev).float()
+        q_out, k_out = t.get(f"{prefix}.rotary_emb:out.0", dev), t.get(f"{prefix}.rotary_emb:out.1", dev)
+        choices = [("rope_pairing", sources.NUMERICS_DOC["rope_pairing"][1])]
+        if media:   # the layouts differ only where T, H and W differ
+            choices.append(("mrope_layout", sources.NUMERICS_DOC["mrope_layout"][1]))
+        for switch, values in choices:
+            for value, numerics in variants(base, switch, values).items():
+                cos, sin = model.mrope_phase(positions, c, numerics)
+                turn = model.rotate if numerics.rope_pairing == "interleaved" else model.rotate_split_half
+                self.add("mla.rope_q", probe, layer, f"{switch}={value}", turn(q_in, cos, sin), q_out)
+                self.add("mla.rope_k", probe, layer, f"{switch}={value}", turn(k_in, cos, sin), k_out)
+        # The cos/sin precision is only visible with upstream's own product rounding (bailing_mrope.py:
+        # each of the four products is rounded to BF16 before the add), which this replay reproduces.
+        for value, numerics in variants(base, "rope_phase_round", sources.NUMERICS_DOC["rope_phase_round"][1]).items():
+            cos, sin = model.mrope_phase(positions, c, replace(numerics, rope_pairing="interleaved"))
+            self.add("mla.rope_products", probe, layer, f"rope_phase_round={value}", rotate_bf16_products(q_in, cos, sin), q_out)
+            self.add("mla.rope_products", probe, layer, f"rope_phase_round={value}", rotate_bf16_products(k_in, cos, sin), k_out)
+
+        q = t.get(f"{prefix}.mla_attn.mla_attn:in.0", dev).float()
+        k_pe = t.get(f"{prefix}.mla_attn.mla_attn:in.2", dev).float()
+        self.identity("mla attention reads the rotated q", probe, layer,
+                      t.get(f"{prefix}.mla_attn.mla_attn:in.0")[..., c.qk_nope_head_dim:], q_out.cpu())
+        kv = t.get(f"{prefix}.kv_b_proj:out.0", dev).float().reshape(len(q), heads, c.qk_nope_head_dim + c.v_head_dim)
+        k_nope, v = kv.split([c.qk_nope_head_dim, c.v_head_dim], -1)
+        k = torch.cat((k_nope, k_pe.expand(-1, heads, -1)), -1)
+        attn_up = t.get(f"{prefix}.mla_attn.mla_attn:out", dev)
+        ones = torch.ones(len(q), heads, 1, device=dev)
+        for value in ("qk_head_dim", c.qk_nope_head_dim ** -0.5, c.qk_rope_head_dim ** -0.5):
+            scale = model.mla_softmax_scale(c, replace(base, mla_softmax_scale=value))
+            label = value if isinstance(value, str) else f"{value:.6g}"
+            self.add("mla.attn", probe, layer, f"mla_softmax_scale={label}", model.causal_attention(q, k, v, ones, scale), attn_up)
+
+        logits = t.get(f"{prefix}.g_proj:out.0", dev).float()
+        gated_up = t.get(f"{prefix}.dense:in.0", dev)
+        attn = attn_up.float().reshape(len(q), heads, c.v_head_dim)
+        for value, numerics in variants(base, "mla_gate_round", sources.NUMERICS_DOC["mla_gate_round"][1]).items():
+            self.add("mla.gated", probe, layer, f"mla_gate_round={value}",
+                     (attn * model.mla_gate(logits, numerics)[:, :, None]).reshape(len(q), -1), gated_up)
+        self.fp8_linear(probe, layer, "mla.dense", gated_up, w["attention.dense.weight"], t.get(f"{prefix}.dense:out.0", dev))
+        self.fp8_linear(probe, layer, "mla.q_b_proj", t.get(f"{prefix}.q_a_layernorm:out", dev), w["attention.q_b_proj.weight"],
+                        t.get(f"{prefix}.q_b_proj:out.0", dev))
+        gate_in = t.get(f"{prefix}.g_proj:in.0")
+        normed = t.first(".input_layernorm:out.0", ".input_layernorm:out")
+        if layer == c.mtp_index:    # the MTP layer's stream starts at eh_proj's output
+            residual = t.get(".input_layernorm:in.0").float()
+        else:
+            residual = (t.get(":in.0").float() + t.get(":in.2").float()) if ":in.2" in t else t.get(":in.0").float()
+        self.add("mla.gate_input", probe, layer, "mla_gate_input=normed", normed, gate_in)
+        self.add("mla.gate_input", probe, layer, "mla_gate_input=residual", residual, gate_in)
+
+    # -- MLP / MoE -------------------------------------------------------------------------------
+    def fp8_linear(self, probe, layer, name, x, weight, upstream):
+        """One FP8 linear on upstream's own input: as the reference evaluates it, and the upstream way."""
+        import torch.nn.functional as F
+        self.add("linear.fp8", probe, layer, f"{name}:reference", F.linear(x.float(), weight), upstream)
+        known = self.emulation.requantized.get(id(weight))     # a matrix the checkpoint keeps in BF16 is not registered
+        self.add("linear.fp8", probe, layer, f"{name}:upstream_fp8",
+                 F.linear(fp8_activations(x), known[1] if known else requantize_pow2(weight)), upstream)
+
+    def swiglu_act(self, probe, layer, t: Taps, name: str, limit):
+        """SwiGLU on upstream's own gate/up. Upstream evaluates it in BF16 arithmetic (SiLU rounded, then
+        the product rounded), so both candidates are replayed that way and compared bit for bit."""
+        import torch.nn.functional as F
+        dev = self.device
+        gate, up = t.get(f"{name}.act_fn:in.0", dev).chunk(2, dim=-1)       # BF16 tensors
+        out = t.get(f"{name}.act_fn:out", dev)
+        self.add("mlp.act", probe, layer, "swiglu_limit=vllm", model.swiglu(gate, up, limit), out)
+        self.add("mlp.act", probe, layer, "swiglu_limit=none", model.swiglu(gate, up, None), out)
+        if limit is not None:
+            binds = (F.silu(gate.float()) > limit) | (up.float().abs() > limit)
+            self.clamp.append({"probe": probe, "layer": layer, "module": name, "limit": limit,
+                               "fraction_clamped": binds.float().mean().item(),
+                               "rows_with_a_clamp": binds.any(-1).float().mean().item()})
+
+    def moe_ops(self, probe, layer, t: Taps, w):
+        import torch
+        c, dev = self.c, self.device
+        x = t.first(".post_attention_layernorm:out.0", ".post_attention_layernorm:out", device=dev).float()
+        logits_up = t.get(".mlp.gate:out.0", dev)
+        self.note_dtype("moe.router_logits", logits_up)
+        self.add("moe.router_logits", probe, layer, "default", model.linear(x, w["mlp.gate.weight"]), logits_up)
+        ids, weights = model.route_logits(logits_up.float(), w["mlp.gate.expert_bias"], c)
+        weights_up, ids_up = t.get("/select_experts:out.0", dev), t.get("/select_experts:out.1", dev).long()
+        order, order_up = ids.argsort(-1), ids_up.argsort(-1)
+        same = (ids.gather(1, order) == ids_up.gather(1, order_up)).all(-1)
+        self.report.add(tap="moe.route_set", probe=probe, layer=layer, variant="default",
+                        values={"exact": same.float().mean().item(), "elements": len(same)})
+        if not same.all():
+            # A differing set must be an F32 near-tie: the 4th/5th group scores or the 8th/9th expert choices.
+            choice = logits_up.float().sigmoid() + w["mlp.gate.expert_bias"]
+            groups = choice.reshape(len(choice), c.n_group, -1).topk(2, dim=-1).values.sum(-1).topk(c.topk_group + 1, -1).values
+            valid = torch.zeros(len(choice), c.num_experts, dtype=torch.bool, device=dev)
+            valid.scatter_(1, torch.cat((ids, ids_up), 1), True)
+            picked = choice.masked_fill(~valid, float("-inf")).topk(c.num_experts_per_tok + 1, -1).values
+            margin = torch.minimum(groups[:, -2] - groups[:, -1], picked[:, -2] - picked[:, -1])[~same]
+            self.route_ties.append({"probe": probe, "layer": layer, "tokens": int((~same).sum()),
+                                    "largest_margin": margin.max().item()})
+        if same.any():
+            self.add("moe.route_weights", probe, layer, "default", weights.gather(1, order)[same],
+                     weights_up.gather(1, order_up)[same])
+        self.fp8_linear(probe, layer, "moe.shared_down", t.get(".mlp.shared_experts.act_fn:out", dev),
+                        w["mlp.shared_experts.down_proj.weight"], t.get(".mlp.shared_experts.down_proj:out.0", dev))
+        routed_limit, shared_limit = c.swiglu_limits(layer, "vllm")
+        self.swiglu_act(probe, layer, t, ".mlp.shared_experts", shared_limit)
+        if ".mlp.shared_experts:out" in t and ".mlp.experts:out" in t:
+            self.identity("experts output is the MLP output", probe, layer, t.get(".mlp.experts:out"), t.get(".mlp:out"))
+
+    # -- blocks and chain ------------------------------------------------------------------------
+    def block(self, probe, layer, t: Taps, positions):
+        """Attention, MLP and whole-layer replays on upstream's layer input, in both arms."""
+        c, dev, base = self.c, self.device, self.base
+        hidden = t.get(":in.0", dev).float()
+        if ":in.2" in t:
+            hidden = hidden + t.get(":in.2", dev).float()
+        normed_up = t.first(".input_layernorm:out.0", ".input_layernorm:out", device=dev)
+        attn_up = t.get(".post_attention_layernorm:in.0", dev)
+        mlp_x_up = t.get(".post_attention_layernorm:out.0", dev)
+        mlp_up = t.get(".mlp:out", dev)
+        out_up = t.get(":out.0", dev).float() + t.get(":out.1", dev).float()
+        w = self.weights
+        # Upstream keeps the residual stream in BF16: each add is rounded before the next norm reads it.
+        rounded_hidden = model.bf16(hidden)
+        sums = {"default": (hidden, hidden + attn_up.float()),
+                "bf16_residual": (rounded_hidden, model.bf16(rounded_hidden + attn_up.float()))}
+        for variant, (first, second) in sums.items():
+            self.add("norm.attn_x", probe, layer, variant, model.norm(first, w["input_layernorm.weight"], c.rms_norm_eps), normed_up)
+            self.add("norm.mlp_x", probe, layer, variant,
+                     model.norm(second, w["post_attention_layernorm.weight"], c.rms_norm_eps), mlp_x_up)
+
+        x, x2 = normed_up.float(), mlp_x_up.float()
+        limited = any(c.swiglu_limits(layer, "vllm"))
+        modes = sources.NUMERICS_DOC["swiglu_limit"][1] if limited else (base.swiglu_limit,)
+        for emulate, family in ((False, "block"), (True, "emulated")):
+            with self.arm(emulate) as weights:
+                if c.is_mla(layer):
+                    attended = model.mla_attention(x, weights, c, positions, hidden, base)
+                else:
+                    attended, _ = model.kda_attention(x, weights, c, numerics=base)
+                self.add(f"{family}.attn", probe, layer, "default", attended, attn_up)
+                for mode in modes:
+                    numerics = replace(base, swiglu_limit=mode)
+                    with model.observing() as taps:
+                        update = (model.moe(x2, weights, c, layer, numerics) if c.is_moe(layer)
+                                  else model.mlp(x2, weights, "mlp."))
+                    variant = f"swiglu_limit={mode}" if limited else "default"
+                    self.add(f"{family}.mlp", probe, layer, variant, update, mlp_up)
+                    if "moe.shared" in taps and ".mlp.shared_experts:out" in t:
+                        self.add(f"{family}.shared", probe, layer, variant, taps["moe.shared"].to(dev),
+                                 t.get(".mlp.shared_experts:out", dev))
+                self.add(f"{family}.layer", probe, layer, "default",
+                         model.block_forward(hidden, weights, c, layer, positions, numerics=base)[0], out_up)
+
+    def mtp_ops(self, probe, t: Taps, target: Taps, outer):
+        """MTP layer 72 on the rows upstream's drafter ran (after a prefill: the last prompt row with the
+        sampled token), with the same operator replays as a decoder MLA layer."""
+        import torch.nn.functional as F
+        c, dev, base, w = self.c, self.device, self.base, self.weights
+        layer = c.mtp_index
+        hidden_up, embedded_up = t.get(".hnorm:in.0", dev), t.get(".enorm:in.0", dev)
+        rows = len(hidden_up)
+        # mtp_main_hidden: what the drafter is given, against the target's own last rows of this request.
+        normed = target.first(".norm:out.0", ".norm:out", device=dev)[-rows:]
+        before = model.bf16(target.get(".norm:in.0", dev).float() + target.get(".norm:in.1", dev).float())[-rows:]
+        self.add("mtp.main_hidden", probe, layer, "mtp_main_hidden=final_norm", normed, hidden_up)
+        self.add("mtp.main_hidden", probe, layer, "mtp_main_hidden=pre_norm", before, hidden_up)
+        mixed_up = t.get(".eh_proj:in.0", dev)
+        for value, numerics in variants(base, "mtp_concat", sources.NUMERICS_DOC["mtp_concat"][1]).items():
+            self.add("mtp.mixed", probe, layer, f"mtp_concat={value}",
+                     model.mtp_mix(embedded_up.float(), hidden_up.float(), w, c, numerics), mixed_up)
+        eh_up = t.first(".eh_proj:out", ".eh_proj:out.0", device=dev)
+        # The release keeps eh_proj in BF16 without a scale; the two rows show which path upstream takes.
+        self.fp8_linear(probe, layer, "mtp.eh_proj", mixed_up, w["eh_proj.weight"], eh_up)
+        self.identity("MTP layer input norm reads eh_proj's output", probe, layer, eh_up.cpu(),
+                      t.get(".input_layernorm:in.0"))
+        self.mla_ops(probe, layer, t, w, media=False)
+        self.moe_ops(probe, layer, t, w)
+        tokens, positions = t.get(":in.0", dev).long(), t.get(":in.1", dev)
+        self.identity("MTP embeds the drafted-from token with the target's table", probe, layer,
+                      F.embedding(tokens, outer[model.OUTER_NAMES[0]].to(dev)).to(embedded_up.dtype).cpu(), embedded_up.cpu())
+        features_up = t.get(".final_layernorm:out", dev)
+        given = replace(base, mtp_main_hidden="pre_norm")       # ``hidden_up`` is already what hnorm reads
+        for emulate, family in ((False, "block"), (True, "emulated")):
+            with self.arm(emulate) as weights:
+                features, _ = model.mtp_forward(hidden_up.float(), tokens, weights, outer, c, positions, numerics=given)
+            self.add(f"{family}.mtp", probe, layer, "default", features, features_up)
+
+    def chain_step(self, probe, layer, t: Taps, arms: dict):
+        """Advance every free-running arm one layer. ``arms``: name -> (numerics, positions, emulate, parent).
+
+        A new arm starts from its parent's state; arms whose input, numerics, linears and (on MLA layers)
+        positions agree share one computation, so an arm costs nothing before it can differ."""
+        dev = self.device
+        state = self.chain.setdefault(probe, {})
+        start = t.get(":in.0", dev).float() if not state else None
+        for name, (_, _, _, parent) in arms.items():
+            if name not in state:
+                state[name] = start if parent is None else state[parent]
+        out_up = t.get(":out.0", dev).float() + t.get(":out.1", dev).float()
+        done = {}
+        for name, (numerics, positions, emulate, _) in arms.items():
+            key = (id(state[name]), numerics, emulate, id(positions) if self.c.is_mla(layer) else None)
+            if key not in done:
+                with self.arm(emulate) as weights:
+                    done[key] = model.block_forward(state[name], weights, self.c, layer, positions, numerics=numerics)[0]
+        for name, (numerics, positions, emulate, _) in arms.items():
+            key = (id(state[name]), numerics, emulate, id(positions) if self.c.is_mla(layer) else None)
+            state[name] = done[key]
+            self.add("chain.hidden", probe, layer, name, state[name], out_up)
+
+    def finish(self, probe, outer_weights, final: Taps, logits_up):
+        """Final norm and logits: head only, last layer teacher-forced, and each free-running arm."""
+        import torch
+        c, dev = self.c, self.device
+        pre = final.get(".norm:in.0", dev).float() + final.get(".norm:in.1", dev).float()
+        hidden_up = final.get(".norm:out.0", dev)
+        self.add("final.hidden", probe, c.num_hidden_layers, "default", model.final_hidden(pre, outer_weights, c), hidden_up)
+        up = logits_up.to(dev).float()
+        self.add("final.logits", probe, c.num_hidden_layers, "default",
+                 model.lm_head_logits(hidden_up.float(), outer_weights, tiled=False), logits_up.to(dev))
+        sources_ = {"head": hidden_up.float(), "last_layer": model.final_hidden(pre, outer_weights, c)}
+        sources_.update({f"chain:{name}": model.final_hidden(hidden, outer_weights, c)
+                         for name, hidden in self.chain.get(probe, {}).items()})
+        result = {}
+        log_up = up.log_softmax(-1)
+        for name, features in sources_.items():
+            log_ref = model.lm_head_logits(features, outer_weights, tiled=False).log_softmax(-1)
+            kl = (log_up.exp() * (log_up - log_ref)).sum(-1)
+            result[name] = {"kl_mean": kl.mean().item(), "kl_max": kl.max().item(),
+                            "top1": (log_ref.argmax(-1) == log_up.argmax(-1)).float().mean().item(), "rows": len(kl)}
+        self.logits[probe] = result
+
+
+def decide(runner: Runner, media_probes) -> dict:
+    """Per-switch verdicts from the collected rows (see compare.Report.decide for the rule)."""
+    r, doc = runner.report, sources.NUMERICS_DOC
+
+    def choice(switch, tap, values=None, **kwargs):
+        values = doc[switch][1] if values is None else values
+        return r.decide(switch, tap=tap, candidates={str(v): f"{switch}={v}" for v in values}, **kwargs)
+
+    choice("kda_conv_round", "kda.conv")
+    choice("kda_gate", "kda.g")
+    choice("kda_beta", "kda.beta")
+    choice("kda_l2_eps", "kda.l2norm", values=("1e-06", "1e-05", "1e-12"), metric="exact", margin=1.5)
+    choice("kda_qk_round", "kda.l2norm", note="chunk_kda's own l2norm output; kda.kernel_* rows show the effect")
+    choice("kda_onorm_eps", "kda.gated", values=("config", "1e-05"))
+    choice("kda_onorm_gate", "kda.gated")
+    choice("mla_norm_round", "mla.q_latent", metric="exact", margin=1.5)
+    choice("rope_pairing", "mla.rope_q")
+    choice("rope_phase_round", "mla.rope_products", metric="exact",
+           note="replayed with upstream's BF16 product rounding, which exposes the table precision")
+    r.decide("mrope_layout", tap="mla.rope_q", candidates={v: f"mrope_layout={v}" for v in doc["mrope_layout"][1]},
+             note=f"image probes only ({sorted(media_probes)}); text rows are identical under both layouts")
+    scales = sorted({row["variant"] for row in r.rows if row["tap"] == "mla.attn"})
+    r.decide("mla_softmax_scale", tap="mla.attn", candidates={v.split("=", 1)[1]: v for v in scales})
+    choice("mla_gate_input", "mla.gate_input", metric="exact")
+    choice("mla_gate_round", "mla.gated", metric="exact", margin=1.5)
+    limited = [layer for layer in range(runner.c.num_hidden_layers) if any(runner.c.swiglu_limits(layer, "vllm"))]
+    choice("swiglu_limit", "mlp.act", layers=limited,
+           note="D2: shared-expert SwiGLU replayed in BF16 arithmetic on upstream's own gate/up (layers with a "
+                "configured limit); emulated_mlp_rel_l2 is the whole MoE (routed + shared) in the upstream_fp8 arm")
+    r.decisions["swiglu_limit"]["emulated_mlp_rel_l2"] = {
+        mode: r.worst("emulated.mlp", f"swiglu_limit={mode}", layers=limited) for mode in doc["swiglu_limit"][1]}
+    r.decide("positions", tap="positions", candidates={mode: f"positions={mode}" for mode in sources.POSITION_MODES},
+             metric="exact", note="D3: image probes; text-only probes are identical under both")
+    if any(row["tap"] == "mtp.mixed" for row in r.rows):
+        choice("mtp_concat", "mtp.mixed")
+        choice("mtp_main_hidden", "mtp.main_hidden", metric="exact")
+    return r.decisions
+
+
+def parse_layers(text: str, total: int) -> list[int]:
+    if text == "all":
+        return list(range(total))
+    first, _, last = text.partition("-")
+    return list(range(int(first), int(last or first) + 1))
+
+
+def run(a) -> dict:
+    import torch
+    capture = Capture(a.capture)
+    config = model.load_config(a.snapshot)
+    device = torch.device(a.device)
+    checkpoint = model.Checkpoint(a.snapshot, device)
+    base = sources.Numerics.parse(a.numerics)
+    model.configure_f32()
+    model.ATTENTION_TILED = False
+    runner = Runner(capture, checkpoint, config, base, device)
+    layers = [layer for layer in parse_layers(a.layers, config.num_hidden_layers) if capture.has(capture.window(layer)["id"])]
+    probes = [probe for probe in capture.plan["probes"] if a.probes is None or probe["id"] in a.probes.split(",")]
+    grids = image_grids(capture)
+    media = {probe["id"] for probe in probes if probe["id"] in grids}
+    first_window = capture.windows[0]["id"]
+
+    # D3: positions from the token types and image grids under both modes, against upstream's positions
+    positions = {}
+    for probe in probes:
+        description = capture.description(probe["id"], first_window)
+        up = capture.taps(probe["id"], first_window, "model").get(":positions")
+        positions[probe["id"]] = {"upstream": up.to(device)}
+        types = token_types(description["prompt_token_ids"])
+        for mode in sources.POSITION_MODES:
+            ours = model.mrope_positions(mode, types, grids.get(probe["id"], ()), merge=config.vision["spatial_merge_size"])
+            positions[probe["id"]][mode] = ours.to(device)
+            if probe["id"] in media:
+                runner.add("positions", probe["id"], None, f"positions={mode}", ours, up)
+            elif mode == "vllm":
+                runner.identity("text positions are 0..T-1 on all three axes", probe["id"], None, ours, up)
+
+    chain = a.chain and layers and layers[0] == 0
+    first_limited = min((i for i in range(config.num_hidden_layers) if any(config.swiglu_limits(i, "vllm"))),
+                        default=config.num_hidden_layers)
+    other_limit = next(mode for mode in sources.NUMERICS_DOC["swiglu_limit"][1] if mode != base.swiglu_limit)
+    for layer in layers:
+        weights = checkpoint.layer(config, layer, experts_on_device=device.type == "cuda")
+        checkpoint.close()
+        runner.weights = weights
+        runner.prepare_layer(layer, weights)
+        for probe in probes:
+            pid = probe["id"]
+            t = capture.layer(pid, layer)
+            up_positions = positions[pid]["upstream"]
+            with torch.no_grad():
+                if config.is_mla(layer):
+                    runner.mla_ops(pid, layer, t, weights, media=pid in media)
+                else:
+                    runner.kda_ops(pid, layer, t, weights)
+                if config.is_moe(layer):
+                    runner.moe_ops(pid, layer, t, weights)
+                else:
+                    runner.swiglu_act(pid, layer, t, ".mlp", None)
+                runner.block(pid, layer, t, up_positions)
+                if chain:
+                    arms = {"reference": (base, up_positions, False, None), "upstream_fp8": (base, up_positions, True, None)}
+                    if layer >= first_limited:
+                        arms[f"upstream_fp8,swiglu_limit={other_limit}"] = (
+                            replace(base, swiglu_limit=other_limit), up_positions, True, "upstream_fp8")
+                    if pid in media:
+                        arms["upstream_fp8,positions=hf"] = (base, positions[pid]["hf"], True, "upstream_fp8")
+                    runner.chain_step(pid, layer, t, arms)
+        print(f"layer {layer}: {len(runner.report.rows)} rows", flush=True)
+        runner.weights = runner.emulated_weights = runner.emulation = None
+        weights.clear()
+        del weights
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    last = config.num_hidden_layers - 1
+    if layers and layers[-1] == last:
+        outer = {name: checkpoint.weight(name) for name in model.OUTER_NAMES}
+        window = capture.window(last)["id"]
+        for probe in probes:
+            pid = probe["id"]
+            with torch.no_grad():
+                runner.finish(pid, outer, capture.taps(pid, window, "model"),
+                              capture.taps(pid, window, "lm").get(":logits"))
+        del outer
+
+    drafter = next((w for w in capture.windows if w.get("mtp_layer") is not None and capture.has(w["id"])), None)
+    if a.mtp and drafter is not None:
+        layer = drafter["mtp_layer"]
+        outer = {name: checkpoint.weight(name) for name in model.OUTER_NAMES}
+        weights = checkpoint.layer(config, layer, experts_on_device=device.type == "cuda")
+        checkpoint.close()
+        runner.weights = weights
+        runner.prepare_layer(layer, weights)
+        for probe in probes:
+            pid = probe["id"]
+            with torch.no_grad():
+                runner.mtp_ops(pid, capture.taps(pid, drafter["id"], f"mtp.model.layers.{layer}"),
+                               capture.taps(pid, drafter["id"], "model"), outer)
+        print(f"mtp layer {layer}: {len(runner.report.rows)} rows", flush=True)
+        runner.weights = runner.emulated_weights = runner.emulation = None
+        del weights, outer
+
+    if a.vision and media:
+        vision_weights = {name: checkpoint.weight(name) for name in vision.contract(config.vision, config.hidden_size)}
+        for probe in probes:
+            outer = capture.taps(probe["id"], first_window, "vl")
+            if ".visual:in.0" not in outer:
+                continue
+            with torch.no_grad():
+                pixels, grid = outer.get(".visual:in.0", device).float(), outer.get(".visual:in.grid_thw")
+                with model.observing() as taps:
+                    features = vision.encode(vision_weights, pixels, grid, config.vision)
+                runner.add("vision.tower", probe["id"], None, "default", features, outer.get(".visual:out", device))
+                # Upstream's tower runs in BF16 end to end. Each reference block on upstream's own previous
+                # block output isolates the block; the free-running rows show the BF16 drift adding up.
+                if ".visual.patch_embed:out" in outer:
+                    runner.add("vision.patch", probe["id"], None, "default", taps["vision.patch"].to(device),
+                               outer.get(".visual.patch_embed:out", device))
+                    cos, sin, frames = vision.block_inputs(grid, config.vision, device)
+                    depth = config.vision["depth"]
+                    for index in range(depth):
+                        block_up = outer.get(f".visual.blocks.{index}:out", device).squeeze(1)
+                        runner.add("vision.block_chain", probe["id"], index, "default",
+                                   taps[f"vision.block.{index}"].to(device), block_up)
+                        if index:
+                            previous = outer.get(f".visual.blocks.{index - 1}:out", device).squeeze(1).float()
+                            runner.add("vision.block", probe["id"], index, "default",
+                                       vision.block(previous, vision_weights, index, config.vision, cos, sin, frames), block_up)
+                    runner.add("vision.merger", probe["id"], None, "default",
+                               vision.merge(block_up.float(), vision_weights, config.vision), outer.get(".visual:out", device))
+                runner.add("vision.projector", probe["id"], None, "default",
+                           vision.project(vision_weights, outer.get(".linear_proj:in.0", device).float()),
+                           outer.get(".linear_proj:out", device))
+
+    decisions = decide(runner, media)
+    extra = {
+        "item": 514, "checkpoint": sources.CHECKPOINT, "revision": sources.REVISION, "image": sources.VLLM_IMAGE,
+        "base_numerics": base.as_dict(), "layers": layers, "probes": [probe["id"] for probe in probes],
+        "identities": runner.identities, "clamp": runner.clamp, "logits": runner.logits, "kl_limits": KL_LIMITS,
+        "route_ties": runner.route_ties,
+        "dtypes": {name: sorted(values) for name, values in sorted(runner.dtypes.items())},
+    }
+    result = runner.report.write(Path(a.out) / "compare.json", extra=extra)
+    (Path(a.out) / "verdicts.json").write_text(json.dumps({
+        "decisions": decisions, "logits": runner.logits, "dtypes": extra["dtypes"], "clamp": runner.clamp,
+        "route_ties": runner.route_ties,
+        "identities_failed": [row for row in runner.identities if not row["equal"]],
+        "identities": len(runner.identities), "summary": result["summary"]}, indent=1, sort_keys=True) + "\n")
+    for switch, decision in sorted(decisions.items()):
+        print(f"{switch}: {decision['verdict']} (decisive={decision['decisive']}) {decision['scores']}", flush=True)
+    return result
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--capture", type=Path, required=True)
+    parser.add_argument("--snapshot", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    parser.add_argument("--layers", default="all", help="'all' or FIRST-LAST")
+    parser.add_argument("--probes", help="comma-separated probe ids (default all)")
+    parser.add_argument("--numerics", action="append", default=[], metavar="KEY=VALUE")
+    parser.add_argument("--no-chain", dest="chain", action="store_false", help="skip the free-running chain")
+    parser.add_argument("--no-vision", dest="vision", action="store_false")
+    parser.add_argument("--no-mtp", dest="mtp", action="store_false")
+    run(parser.parse_args(argv))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
