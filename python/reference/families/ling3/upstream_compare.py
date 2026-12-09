@@ -131,22 +131,31 @@ def requantize_pow2(weight):
 
 
 class UpstreamFp8:
-    """``model.linear`` replacement evaluating registered FP8 matrices the way the pinned backend does."""
+    """``model.linear`` replacement evaluating marked FP8 matrices the way the pinned backend does.
+
+    A matrix is marked on the tensor object itself (``upstream_fp8``: its re-quantized value, or True when
+    it already is one), so nothing outlives the matrix: one layer's routed experts are 32 GB in F32."""
 
     def __init__(self, base_linear):
-        self.base, self.requantized = base_linear, {}
+        self.base = base_linear
 
-    def register(self, weight, *, already=False):
-        # the key tensor is kept alive so its id cannot be reused within the layer
-        self.requantized[id(weight)] = (weight, weight if already else requantize_pow2(weight))
+    @staticmethod
+    def register(weight, *, already=False):
+        weight.upstream_fp8 = True if already else requantize_pow2(weight)
         return weight
+
+    @staticmethod
+    def requantized(weight):
+        """The re-quantized value of a marked matrix, else None."""
+        mark = getattr(weight, "upstream_fp8", None)
+        return weight if mark is True else mark
 
     def __call__(self, x, weight, bias=None):
         import torch.nn.functional as F
-        entry = self.requantized.get(id(weight))
-        if entry is None:
+        requantized = self.requantized(weight)
+        if requantized is None:
             return self.base(x, weight, bias)
-        return F.linear(fp8_activations(x), entry[1], bias)
+        return F.linear(fp8_activations(x), requantized, bias)
 
     def experts(self, store):
         """The layer's routed experts with re-quantized weights. A packed FP8 store is re-quantized once
@@ -319,8 +328,6 @@ class Runner:
 
             def __exit__(self, *exc):
                 model.linear = self.previous
-                if emulate:   # per-call expert registrations
-                    runner.emulation.requantized = {k: v for k, v in runner.emulation.requantized.items() if v[0] is not v[1]}
                 return False
         return Arm()
 
@@ -483,9 +490,9 @@ class Runner:
         """One FP8 linear on upstream's own input: as the reference evaluates it, and the upstream way."""
         import torch.nn.functional as F
         self.add("linear.fp8", probe, layer, f"{name}:reference", F.linear(x.float(), weight), upstream)
-        known = self.emulation.requantized.get(id(weight))     # a matrix the checkpoint keeps in BF16 is not registered
+        known = self.emulation.requantized(weight)     # a matrix the checkpoint keeps in BF16 is not marked
         self.add("linear.fp8", probe, layer, f"{name}:upstream_fp8",
-                 F.linear(fp8_activations(x), known[1] if known else requantize_pow2(weight)), upstream)
+                 F.linear(fp8_activations(x), requantize_pow2(weight) if known is None else known), upstream)
 
     def swiglu_act(self, probe, layer, t: Taps, name: str, limit):
         """SwiGLU on upstream's own gate/up. Upstream evaluates it in BF16 arithmetic (SiLU rounded, then
@@ -715,6 +722,10 @@ def run(a) -> dict:
     base = sources.Numerics.parse(a.numerics)
     model.configure_f32()
     model.ATTENTION_TILED = False
+    if device.type == "cuda":
+        # A Spark's GPU memory is the host's memory: fail in torch before the host runs out.
+        total = torch.cuda.get_device_properties(device).total_memory
+        torch.cuda.set_per_process_memory_fraction(min(1.0, a.gpu_memory_gib * 2**30 / total), device)
     runner = Runner(capture, checkpoint, config, base, device)
     layers = [layer for layer in parse_layers(a.layers, config.num_hidden_layers) if capture.has(capture.window(layer)["id"])]
     probes = [probe for probe in capture.plan["probes"] if a.probes is None or probe["id"] in a.probes.split(",")]
@@ -768,12 +779,16 @@ def run(a) -> dict:
                     if pid in media:
                         arms["upstream_fp8,positions=hf"] = (base, positions[pid]["hf"], True, "upstream_fp8")
                     runner.chain_step(pid, layer, t, arms)
-        print(f"layer {layer}: {len(runner.report.rows)} rows", flush=True)
         runner.weights = runner.emulated_weights = runner.emulation = None
         weights.clear()
         del weights
+        peak = ""
         if device.type == "cuda":
             torch.cuda.empty_cache()
+            peak = (f", GPU peak {torch.cuda.max_memory_allocated() / 2**30:.1f} GiB, "
+                    f"held {torch.cuda.memory_allocated() / 2**30:.1f} GiB")
+            torch.cuda.reset_peak_memory_stats()
+        print(f"layer {layer}: {len(runner.report.rows)} rows{peak}", flush=True)
 
     last = config.num_hidden_layers - 1
     if layers and layers[-1] == last:
@@ -860,6 +875,8 @@ def main(argv=None) -> int:
     parser.add_argument("--snapshot", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    parser.add_argument("--gpu-memory-gib", type=float, default=48.0,
+                        help="torch refuses GPU allocations beyond this (unified-memory hosts)")
     parser.add_argument("--layers", default="all", help="'all' or FIRST-LAST")
     parser.add_argument("--probes", help="comma-separated probe ids (default all)")
     parser.add_argument("--numerics", action="append", default=[], metavar="KEY=VALUE")

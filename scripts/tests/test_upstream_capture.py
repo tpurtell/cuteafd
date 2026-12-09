@@ -489,6 +489,7 @@ def test_metrics_and_decisions():
     same = report.decide("t", tap="op", candidates={"a": "t=a", "b": "t=b"})
     assert not same["decisive"]                          # equal evidence is never a verdict
     missing = report.decide("u", tap="op", candidates={"a": "u=a", "b": "s=b"})
+    assert report.decide("v", tap="op", candidates={})["verdict"] is None    # a tap with no rows at all
     assert missing["verdict"] is None and not missing["decisive"]
     bad = compare.Report({"op": compare.Tolerance("tight", rel_l2_max=1e-9)})
     bad.add(tap="op", probe="p", layer=0, variant="s=a", values=exact)

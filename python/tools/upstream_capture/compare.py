@@ -108,7 +108,7 @@ class Report:
         times worse (for 'exact': at least ``margin`` times more mismatching elements); otherwise the
         switch is reported as not distinguishable on this evidence."""
         scores = {value: self.worst(tap, variant, metric, layers=layers) for value, variant in candidates.items()}
-        if any(score is None for score in scores.values()):
+        if not scores or any(score is None for score in scores.values()):
             decision = {"switch": switch, "tap": tap, "metric": metric, "scores": scores, "verdict": None,
                         "decisive": False, "note": "no captured data for at least one candidate. " + note}
             self.decisions[switch] = decision
