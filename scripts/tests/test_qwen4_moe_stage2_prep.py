@@ -77,6 +77,15 @@ class Locks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"invalid declared base provenance"):
             stage2_locks.verify_installed_record(dist,base_provenance=bad)
 
+    def test_wheel_inventory_rejects_aliases_at_boundary(self):
+        canonical = {"huggingface-hub": {"version": "2.4.0"}, "tokenizers": {"version": "0.23.3"}}
+        self.assertIs(stage2_locks.require_canonical_wheel_names(canonical), canonical)
+        for names in ({"huggingface_hub": {}}, {"Tokenizers": {}},
+                      {**canonical, "huggingface_hub": {}},
+                      {**canonical, "TOKENIZERS": {}}):
+            with self.subTest(names=names), self.assertRaisesRegex(ValueError,"non-canonical overlay wheel"):
+                stage2_locks.require_canonical_wheel_names(names)
+
     def test_vendor_runtime_lock_rejects_non_manifest(self):
         path=Path(sources.__file__).with_name("reference-lock.json")
         with self.assertRaisesRegex(ValueError,"vendor-source manifest"):

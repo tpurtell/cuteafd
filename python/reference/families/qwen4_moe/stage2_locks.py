@@ -185,6 +185,20 @@ def runtime_dependency_closure(names):
     return packages
 
 
+def require_canonical_wheel_names(wheels):
+    """Sealed wheel maps use PEP 503 distribution identities without aliases."""
+    from packaging.utils import canonicalize_name, InvalidName
+    if not isinstance(wheels, dict):
+        raise ValueError("overlay wheel inventory must be a mapping")
+    for name in wheels:
+        try:
+            if not isinstance(name, str) or canonicalize_name(name, validate=True) != name:
+                raise ValueError("non-canonical overlay wheel name")
+        except InvalidName as error:
+            raise ValueError("invalid overlay wheel name") from error
+    return wheels
+
+
 def validate_runtime_provenance(lock):
     """Validate review-bound base exception and sealed overlay wheel inventory."""
     provenance = lock.get("base_image_provenance")
@@ -192,7 +206,7 @@ def validate_runtime_provenance(lock):
             or provenance != NGC_BASE_PROVENANCE
             or lock.get("packages", {}).get("torch") != provenance["distribution_version"]):
         raise ValueError("missing exact NGC base binary provenance")
-    wheels = lock.get("wheel_sha256", {})
+    wheels = require_canonical_wheel_names(lock.get("wheel_sha256", {}))
     if (not sources.digest_is_sha256(lock.get("wheel_lock_sha256"))
             or not sources.digest_is_sha256(lock.get("vendor_source_manifest_sha256"))
             or not {"transformers", "tokenizers", "tiktoken", "accelerate"} <= set(wheels)
@@ -252,7 +266,7 @@ def runtime_lock_from_installed(vendor_manifest, *, manifest_sha, image, image_s
     if wheel_lock is None:
         raise ValueError("sealed overlay wheel lock required")
     wheel_doc = sources.sealed_json(wheel_lock, wheel_lock_sha)
-    wheels = wheel_doc.get("wheels", {})
+    wheels = require_canonical_wheel_names(wheel_doc.get("wheels", {}))
     if (wheel_doc.get("schema") != "cuteafd.qwen4_moe.overlay-wheels/1"
             or wheel_doc.get("base_image_sha256") != image_sha
             or wheel_doc.get("transformers_revision") != sources.TRANSFORMERS_REVISION
