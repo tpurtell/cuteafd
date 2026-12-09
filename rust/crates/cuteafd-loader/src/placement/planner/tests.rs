@@ -398,7 +398,7 @@ fn driver_models_preserve_physical_backings_opaque_costs_and_fixed_replay() {
                 let mut wrong_model = owners.clone();
                 wrong_model.driver_page_tables.iter_mut().find(|item| item.backing == row.backing).unwrap().model =
                     match row.model {
-                        DriverPageTableModel::Sm120Portable => DriverPageTableModel::Sm121Arena,
+                        DriverPageTableModel::Sm120Portable | DriverPageTableModel::Sm120PortableQwenEmbedding970Mib => DriverPageTableModel::Sm121Arena,
                         DriverPageTableModel::Sm121Arena => DriverPageTableModel::Sm120Portable,
                     };
                 assert!(matches!(evaluate(&wrong_model, &budgets), Err(Refusal::InvalidFact(_))));

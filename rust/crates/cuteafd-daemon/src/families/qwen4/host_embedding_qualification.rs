@@ -5,7 +5,7 @@ use super::{GoldenArgs, EngineArgs, MoeStartupMode, MoeStartupPlan, Qwen4Archite
 use anyhow::{ensure, Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser};
 use cuteafd_loader::placement::{
-    families::qwen4::moe_plan::{CorePrograms, ExpertPrograms, Model, MoeExecution, MountMode, ProgramKit, QwenMoe},
+    families::qwen4::moe_plan::{CorePrograms, EmbeddingMapMeasurement, ExpertPrograms, Model, MoeExecution, MountMode, ProgramKit, QwenMoe},
     inventory::{ArchContext, PRO_TOTAL_BYTES, loaded_code_allowance},
     planner::{Baseline, Budget, Device, Domain, DriverPageTableModel, EmbeddingHome, Location, ResolvedPlan, serving::BlasHead},
 };
@@ -33,6 +33,9 @@ struct Ticket {
     // Physical qualification must bind the exact approved clean test binary.
     source_commit: String,
     dry_budgets: Vec<Budget>,
+    /// CPU forecast assumption only. Physical admission observes live identity.
+    #[serde(default)]
+    assume_measured_embedding_map: bool,
 }
 
 pub(super) fn require_graphless(args: &EngineArgs) -> Result<()> {
@@ -143,6 +146,48 @@ fn verify_kit(args: &EngineArgs, ticket: &Ticket, plan: &MoeStartupPlan, physica
     Ok((expert, core))
 }
 
+const MEASURED_MAP_UUID: &str = "GPU-95f8f212-9131-df99-fd53-7535965197d7";
+
+fn measured_map_forecast_identity() -> EmbeddingMapMeasurement<'static> {
+    EmbeddingMapMeasurement {
+        uuid: MEASURED_MAP_UUID, driver: "595.91.07", cuda_driver: "13.2",
+        cuda_runtime: "13.2", arch: "sm_120", module_loading: "LAZY",
+    }
+}
+
+/// Private physical path only: match the actual CUDA ordinal to the measured
+/// NVML identity, never the NVML index or a ticket's assumed CPU identity.
+/// Missing identity keeps the existing unqualified forecast.
+pub(super) fn apply_measured_embedding_map<'a>(recipe: QwenMoe<'a>,
+    library: &cuteafd_ffi::NativeLibrary, plan: &MoeStartupPlan) -> QwenMoe<'a> {
+    if plan.shape.embedding_home != EmbeddingHome::HostPinned || plan.devices.len() != 1 {
+        return recipe;
+    }
+    let id = plan.devices[0];
+    let Ok(info) = library.cuda_device_info(id) else { return recipe };
+    let Some(pci) = library.cuda_device_pci_bus_id(id) else { return recipe };
+    if !pci.eq_ignore_ascii_case("0000:E1:00.0") { return recipe; }
+    let Ok(nvml) = cuteafd_ffi::nvml::Nvml::open() else { return recipe };
+    let Ok(devices) = nvml.devices() else { return recipe };
+    let Some(gpu) = devices.iter().find(|d| d.identity.uuid == MEASURED_MAP_UUID
+        && d.identity.pci_bus_id.eq_ignore_ascii_case("00000000:E1:00.0")) else { return recipe };
+    let Ok(version) = std::fs::read_to_string("/proc/driver/nvidia/version") else { return recipe };
+    let Some(driver) = version.lines().next().and_then(|line| line.split_whitespace()
+        .skip_while(|part| *part != "x86_64").nth(1)) else { return recipe };
+    if info.cuda_available != 1 || info.integrated != 0 || info.can_map_host_memory != 1
+        || info.unified_addressing != 1 { return recipe; }
+    let text = |chars: &[std::ffi::c_char]| String::from_utf8_lossy(&chars.iter()
+        .take_while(|&&c| c != 0).map(|&c| c as u8).collect::<Vec<_>>()).into_owned();
+    let cuda_driver = text(&info.driver_version);
+    let cuda_runtime = text(&info.runtime_version);
+    let arch = format!("sm_{}{}", info.compute_capability_major, info.compute_capability_minor);
+    let module_loading = std::env::var("CUDA_MODULE_LOADING").unwrap_or_default();
+    recipe.with_embedding_map_measurement(EmbeddingMapMeasurement {
+        uuid: &gpu.identity.uuid, driver, cuda_driver: &cuda_driver,
+        cuda_runtime: &cuda_runtime, arch: &arch, module_loading: &module_loading,
+    })
+}
+
 pub(super) fn verify_admitted(plan: &MoeStartupPlan, solved: &ResolvedPlan, exec: &MoeExecution) -> Result<()> {
     ensure!(!plan.shape.graphs && !plan.shape.live_core
         && exec.graph_reserves.len() == plan.devices.len() && exec.graph_reserves.iter().all(|r| r.bytes == 0),
@@ -158,7 +203,8 @@ pub(super) fn verify_admitted(plan: &MoeStartupPlan, solved: &ResolvedPlan, exec
             "qualification requires exactly one pinned backing and a map on every rank");
         for rank in 0..plan.devices.len() {
             ensure!(maps.iter().filter(|m| m.location == Location::coordinator(rank as u8)
-                && m.model == DriverPageTableModel::Sm120Portable && m.mapped_bytes == exec.embedding_bytes).count() == 1,
+                && matches!(m.model, DriverPageTableModel::Sm120Portable | DriverPageTableModel::Sm120PortableQwenEmbedding970Mib)
+                && m.mapped_bytes == exec.embedding_bytes).count() == 1,
                 "qualification missing unique portable mapping at rank {rank}");
         }
     } else {
@@ -256,7 +302,15 @@ fn host_embedding_qualification_dry_run() -> Result<()> {
         Ok(loaded_code_allowance("qwen4moe", "fp8", plan.shape.rtx == 2, rank as u8, arch, Some(&selected)).bytes)
     }).collect::<Result<Vec<_>>>()?;
     let recipe = QwenMoe::new(&model, &plan.shape, ticket.dry_budgets, &expert, &core, code, BlasHead::TensorLt)?;
+    let recipe = if ticket.assume_measured_embedding_map {
+        println!("qualification assumes #8656 measured single RTX identity for CPU forecast only");
+        recipe.with_embedding_map_measurement(measured_map_forecast_identity())
+    } else { recipe };
     let solved = recipe.forecast()?;
+    ensure!(solved.facts.driver_page_tables.iter().any(|m|
+        m.model == DriverPageTableModel::Sm120PortableQwenEmbedding970Mib)
+        == ticket.assume_measured_embedding_map,
+        "qualification forecast measured embedding profile does not match the assumed identity/request");
     let exec = recipe.execution(&solved)?;
     verify_admitted(&plan, &solved, &exec)?;
     // HostPinned is private-only; GPU0 is intentionally a legal public control.

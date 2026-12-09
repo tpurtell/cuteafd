@@ -772,6 +772,28 @@ enum GraphReserveSource {
     GoldenCensusTrial { cap_bytes: u64 },
 }
 
+/// Runtime identity (or an explicitly assumed CPU forecast identity) for the
+/// isolated #8656 exact-size graphless embedding measurement. Unknown or
+/// different identity keeps the existing forecast; it is not qualified.
+#[derive(Clone, Copy)]
+pub struct EmbeddingMapMeasurement<'a> {
+    pub uuid: &'a str,
+    pub driver: &'a str,
+    pub cuda_driver: &'a str,
+    pub cuda_runtime: &'a str,
+    pub arch: &'a str,
+    pub module_loading: &'a str,
+}
+
+impl EmbeddingMapMeasurement<'_> {
+    fn matches_exact(self) -> bool {
+        self.uuid == "GPU-95f8f212-9131-df99-fd53-7535965197d7"
+            && self.driver == "595.91.07" && self.cuda_driver == "13.2"
+            && self.cuda_runtime == "13.2" && self.arch == "sm_120"
+            && self.module_loading == "LAZY"
+    }
+}
+
 /// The Qwen4 MoE recipe over the shared planner. It states the legal attention cuts,
 /// onboarded prefixes and every typed physical owner; the pool, the cut and the prefix are
 /// the solver's decisions. Spark ranks serve routed weights only and the RTX attention
@@ -780,6 +802,7 @@ pub struct QwenMoe<'a> {
     model: &'a Model,
     shape: &'a Shape,
     embedding_bytes: u64,
+    embedding_map_identity_matches: bool,
     expert: &'a ExpertPrograms,
     core: &'a CorePrograms,
     budgets: Vec<Budget>,
@@ -889,7 +912,7 @@ impl<'a> QwenMoe<'a> {
             .push(PoolMemory { available_bytes: capacity, bytes_per_unit: cache.ranks[0].persistent_unit_bytes });
         let pool = prepare_pool(facts)?;
         ensure!(pool.ceiling() / UNIT > 0, "no complete QSA allocation unit fits the physical budgets");
-        Ok(Self { model, shape, embedding_bytes, expert, core, budgets, pending_code, blas_head,
+        Ok(Self { model, shape, embedding_bytes, embedding_map_identity_matches: false, expert, core, budgets, pending_code, blas_head,
             encoders: QwenEncoders::default(),
             graph_census: if s.live_core && model.measured_live_owner(s, expert, core)? {
                 GraphReserveSource::Census(crate::serving_capacity::qwen_graphs::qwen4_moe_live_resolve_reserve)
@@ -897,6 +920,33 @@ impl<'a> QwenMoe<'a> {
                 GraphReserveSource::Census(|key, rank| Err(GraphCensusError::Uncalibrated { key, rank }))
             } else { GraphReserveSource::Default },
             context, pool, counts, profiles, prefill_shape: resolved_prefill })
+    }
+
+    /// Admit the exact measured mapping only with observed (or explicitly
+    /// assumed, for offline forecast) identity. The public HostPinned gate is
+    /// independent and remains closed.
+    pub fn with_embedding_map_measurement(mut self, identity: EmbeddingMapMeasurement<'_>) -> Self {
+        self.embedding_map_identity_matches = identity.matches_exact();
+        self
+    }
+
+    fn embedding_mapping_model(&self) -> DriverPageTableModel {
+        let s = self.shape;
+        if self.embedding_map_identity_matches
+            && s.embedding_home == EmbeddingHome::HostPinned
+            && self.embedding_bytes == DriverPageTableModel::QWEN_EMBEDDING_MAPPED_BYTES
+            && s.rtx == 1 && s.sparks == 0 && !s.graphs && !s.live_core && !s.mtp
+            && !self.has_active_vision_candidate()
+            && s.mount_mode == MountMode::PushGroup
+            && self.model.geometry().layers == 40 && s.onboard == Some(40)
+            && s.kv_format == GqaRowServingLayout::Fp8
+            && s.prefill_rows == 128 && s.prefill_waves == 1 && s.sequences == 4
+            && s.context_pin == Some(32_768) && s.pool_pin == Some(32_768)
+        {
+            DriverPageTableModel::Sm120PortableQwenEmbedding970Mib
+        } else {
+            DriverPageTableModel::Sm120Portable
+        }
     }
 
     /// Attach shared Qwen vision encoder candidates and host media cache quota.
@@ -1534,6 +1584,20 @@ impl<'a> QwenMoe<'a> {
             }
         }
         c.components.extend(tails);
+        if self.embedding_mapping_model() == DriverPageTableModel::Sm120PortableQwenEmbedding970Mib {
+            let backing = c.components.iter().find(|component| matches!(&component.kind,
+                ComponentKind::Allocation { template, .. } if template.id == "qwen.host.embedding"))
+                .context("missing qualified pinned Qwen embedding backing")?;
+            let mapping = Component {
+                activation: backing.activation.clone(),
+                bytes: backing.bytes.clone(),
+                kind: ComponentKind::DriverPageTables {
+                    model: self.embedding_mapping_model(), backing: "qwen.host.embedding".into(),
+                    location: Location::coordinator(0), lifetime: Lifetime::RESIDENT,
+                },
+            };
+            c.components.push(mapping);
+        }
         // All pre-existing indexed activations (attention=0, onboard=1, encoders)
         // retain their indices. The requested home is one fixed choice.
         c.variables.push(Variable::Embedding(vec![s.embedding_home]));
@@ -1854,9 +1918,9 @@ impl<'a> QwenMoe<'a> {
             ensure!(mappings.len() == s.rtx, "Qwen4 MoE embedding requires a portable map on every RTX");
             for rank in 0..s.rtx {
                 ensure!(mappings.iter().filter(|m| m.location == Location::coordinator(rank as u8)
-                    && m.model == DriverPageTableModel::Sm120Portable
+                    && m.model == self.embedding_mapping_model()
                     && m.lifetime == Lifetime::RESIDENT && m.mapped_bytes == bytes
-                    && m.bytes() == driver_page_table_bytes(bytes)).count() == 1,
+                    && m.bytes() == self.embedding_mapping_model().bytes(bytes)).count() == 1,
                     "Qwen4 MoE embedding portable map differs from RTX{rank} admission");
             }
         } else {
@@ -3199,6 +3263,94 @@ pub(crate) mod tests {
             bad.facts.driver_page_tables.retain(|m| m.backing != "qwen.host.embedding");
             assert!(host_recipe.execution(&bad).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn host_embedding_measured_map_exact_profile_reconciles_forecast_and_replay() -> Result<()> {
+        let (_dir, expert, core, model) = fixture()?;
+        let mut s = text(1, 0, Some(40), false, 128, 1, GqaRowServingLayout::Fp8);
+        s.pool_pin = Some(32_768);
+        let gpu = s.clone();
+        s.embedding_home = EmbeddingHome::HostPinned;
+        let table = model.embedding_bytes(s.embedding_home)?;
+        assert_eq!(table, DriverPageTableModel::QWEN_EMBEDDING_MAPPED_BYTES);
+        let identity = EmbeddingMapMeasurement {
+            uuid: "GPU-95f8f212-9131-df99-fd53-7535965197d7",
+            driver: "595.91.07", cuda_driver: "13.2", cuda_runtime: "13.2", arch: "sm_120", module_loading: "LAZY",
+        };
+        let baseline_recipe = recipe(&model, &s, forecast_budgets(&sampled_budgets(&s)), &expert, &core)?;
+        let baseline = baseline_recipe.forecast()?;
+        let measured_recipe = recipe(&model, &s, forecast_budgets(&sampled_budgets(&s)), &expert, &core)?
+            .with_embedding_map_measurement(identity);
+        let measured = measured_recipe.forecast()?;
+        assert_eq!(baseline.decisions, measured.decisions);
+        assert_eq!(baseline.pool_tokens, measured.pool_tokens);
+        let mut expected = baseline.facts.clone();
+        let maps: Vec<_> = expected.driver_page_tables.iter_mut().filter(|m| m.backing == "qwen.host.embedding").collect();
+        assert_eq!(maps.len(), 1);
+        let map = maps.into_iter().next().unwrap();
+        assert_eq!(map.bytes(), 1_986_560);
+        map.model = DriverPageTableModel::Sm120PortableQwenEmbedding970Mib;
+        assert_eq!(map.bytes(), 2_097_152);
+        assert_eq!(table - map.bytes(), 1_015_021_568); // #8618 loaded/drained actual
+        assert!(map.source().contains("#8656"));
+        // Allow only the model substitution; every other owner unchanged.
+        // Mapping order is irrelevant (explicit exact row precedes derived rows).
+        expected.driver_page_tables.sort_by_key(|m| (m.location, m.backing.clone()));
+        let mut actual = measured.facts.clone();
+        actual.driver_page_tables.sort_by_key(|m| (m.location, m.backing.clone()));
+        assert_eq!(expected, actual);
+        for (a,b) in baseline.phases.iter().zip(&measured.phases) {
+            assert_eq!((&a.budget,a.phase,a.owned,a.available),(&b.budget,b.phase,b.owned,b.available));
+            let delta = if a.budget == "rtx0" && Lifetime::RESIDENT.contains(a.phase, measured.facts.phase_order) {
+                110_592
+            } else { 0 };
+            assert_eq!(a.opaque + delta, b.opaque);
+        }
+        assert_eq!(measured_recipe.execution(&measured)?.embedding_bytes, table);
+        assert!(baseline_recipe.execution(&measured).is_err());
+        assert!(measured_recipe.execution(&baseline).is_err());
+        let serialized = serde_json::to_vec(&measured.facts)?;
+        let mut replay = Contract::fixed(UNIT, 1, 1, serde_json::from_slice(&serialized)?);
+        replay.variables = vec![Variable::Prefill(vec![PrefillShape { rows: 128, waves: 1 }]), Variable::Lanes(vec![1])];
+        replay.add_driver_page_tables();
+        replay.add_driver_page_tables();
+        let replayed = replay.facts(&[0,0], 1)?;
+        assert_eq!(evaluate(&replayed,&measured.budgets)?,measured.phases);
+        assert_eq!(replayed.driver_page_tables.iter().filter(|m| m.backing == "qwen.host.embedding").count(),1);
+        // A false exact backing/extent must never borrow the named measurement.
+        for bad_extent in [table-512, table+512] {
+            let mut bad = measured.facts.clone();
+            bad.driver_page_tables.iter_mut().find(|m| m.backing == "qwen.host.embedding").unwrap().mapped_bytes = bad_extent;
+            bad.allocations.iter_mut().find(|a| a.id == "qwen.host.embedding").unwrap().bytes = bad_extent;
+            assert!(evaluate(&bad,&measured.budgets).is_err());
+        }
+        // Missing/other actual identity retains the generic forecast, not the measured receipt.
+        for bad in [
+            EmbeddingMapMeasurement { uuid:"other", ..identity },
+            EmbeddingMapMeasurement { driver:"595.91.08", ..identity },
+            EmbeddingMapMeasurement { cuda_driver:"13.1", ..identity },
+            EmbeddingMapMeasurement { cuda_runtime:"13.1", ..identity },
+            EmbeddingMapMeasurement { arch:"sm_121", ..identity },
+            EmbeddingMapMeasurement { module_loading:"EAGER", ..identity },
+        ] {
+            let r = recipe(&model,&s,sampled_budgets(&s),&expert,&core)?.with_embedding_map_measurement(bad);
+            assert_eq!(r.embedding_mapping_model(),DriverPageTableModel::Sm120Portable);
+        }
+        for unqualified in [
+            Shape { rtx:2, ..s.clone() },
+            Shape { mount_mode:MountMode::DirectMount, ..s.clone() },
+            gpu,
+        ] {
+            let r = recipe(&model,&unqualified,sampled_budgets(&unqualified),&expert,&core)?
+                .with_embedding_map_measurement(identity);
+            assert_eq!(r.embedding_mapping_model(),DriverPageTableModel::Sm120Portable);
+            let result = r.admit()?;
+            assert!(result.facts.driver_page_tables.iter().all(|m|
+                m.model != DriverPageTableModel::Sm120PortableQwenEmbedding970Mib));
+        }
+        assert!(require_qualified_embedding(s.embedding_home).is_err());
         Ok(())
     }
 

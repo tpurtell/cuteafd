@@ -807,6 +807,11 @@ fn validate(facts: &Facts, budgets: &[Budget]) -> Result<(), Refusal> {
         }
     }
     validate_owners(facts)?;
+    if facts.driver_page_tables.iter().any(|m| m.model == DriverPageTableModel::Sm120PortableQwenEmbedding970Mib)
+        && locations.iter().any(|loc| matches!(loc.device, Device::Coordinator(rank) if rank != 0)
+            || matches!(loc.device, Device::Spark(_))) {
+        return Err(Refusal::InvalidFact("exact Qwen embedding map is qualified only for one RTX and no Sparks".into()));
+    }
     if facts
         .allocations
         .iter()
@@ -930,6 +935,11 @@ fn validate_owners(facts: &Facts) -> Result<(), Refusal> {
         let backing_location = match (mapping.model, mapping.location) {
             (DriverPageTableModel::Sm120Portable,
                 Location { device: Device::Coordinator(_), domain: Domain::Device }) => Some(Location::PINNED),
+            (DriverPageTableModel::Sm120PortableQwenEmbedding970Mib, location)
+                if location == Location::coordinator(0) && mapping.backing == "qwen.host.embedding"
+                    && mapping.lifetime == Lifetime::RESIDENT
+                    && ids.get(&mapping.backing).is_some_and(|owner| owner.category == Category::Embedding)
+                    && mapping.model.supports_extent(mapping.mapped_bytes) => Some(Location::PINNED),
             (DriverPageTableModel::Sm121Arena,
                 location @ Location { device: Device::Spark(_), domain: Domain::Managed })
                 if ids.get(&mapping.backing).is_some_and(|owner| owner.category == Category::Experts) => Some(location),

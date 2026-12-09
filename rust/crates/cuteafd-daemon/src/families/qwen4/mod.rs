@@ -1733,6 +1733,10 @@ impl Opened {
         };
         let recipe = QwenMoe::new(&model, &plan.shape, budgets, &expert_programs, &core_programs, pending_code, head)?
             .with_encoders(encoders);
+        #[cfg(test)]
+        let recipe = if matches!(mode, MoeStartupMode::GraphlessEmbeddingQualification) {
+            host_embedding_qualification::apply_measured_embedding_map(recipe, &self.library, &plan)
+        } else { recipe };
         let recipe = if let Some(cap) = graph_census_trial_cap {
             ensure!(
                 args.core_view == cuteafd_loader::plan::checkpoint::CoreView::Original,

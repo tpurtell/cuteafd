@@ -369,25 +369,43 @@ pub const DRIVER_PAGE_TABLES_GROUP: &str = "driver page tables";
 #[serde(rename_all = "snake_case")]
 pub enum DriverPageTableModel {
     Sm120Portable,
+    /// One measured qwen.host.embedding backing on the qualified single RTX.
+    /// No interpolation or rounding model is inferred from this observation.
+    Sm120PortableQwenEmbedding970Mib,
     Sm121Arena,
 }
 impl DriverPageTableModel {
     pub fn quantum(self) -> u64 {
-        match self { Self::Sm120Portable => 512, Self::Sm121Arena => 4096 }
+        match self { Self::Sm120Portable | Self::Sm120PortableQwenEmbedding970Mib => 512, Self::Sm121Arena => 4096 }
     }
 
     pub fn bytes_per_quantum(self) -> u64 {
-        match self { Self::Sm120Portable => 1, Self::Sm121Arena => 48 }
+        match self { Self::Sm120Portable | Self::Sm120PortableQwenEmbedding970Mib => 1, Self::Sm121Arena => 48 }
+    }
+
+    pub const QWEN_EMBEDDING_MAPPED_BYTES: u64 = 970 << 20;
+    pub const QWEN_EMBEDDING_MEASURED_BYTES: u64 = 2 << 20;
+
+    /// The measured profile is deliberately discrete; validated facts and
+    /// contract curves must not borrow its source at any other extent.
+    pub fn supports_extent(self, backing_bytes: u64) -> bool {
+        self != Self::Sm120PortableQwenEmbedding970Mib
+            || backing_bytes == Self::QWEN_EMBEDDING_MAPPED_BYTES
     }
 
     /// Round once per physical backing, not once per logical pool page or view.
+    /// Unsupported extents use the existing generic forecast, not a new slope.
     pub fn bytes(self, backing_bytes: u64) -> u64 {
+        if self == Self::Sm120PortableQwenEmbedding970Mib && self.supports_extent(backing_bytes) {
+            return Self::QWEN_EMBEDDING_MEASURED_BYTES;
+        }
         backing_bytes.div_ceil(self.quantum()) * self.bytes_per_quantum()
     }
 
     pub fn source(self) -> &'static str {
         match self {
             Self::Sm120Portable => "SM120 CUDA 13.2, RTX PRO 6000 both contexts, Portable|Mapped allocation and Portable registration 1/4/16/32 GiB, 2026-11-07: mapped bytes/512, zero intercept and residuals; cudaMalloc control zero",
+            Self::Sm120PortableQwenEmbedding970Mib => "Qwen4 MoE graphless required-push 1RTX qwen.host.embedding; 970 MiB Portable|Mapped physical backing, GPU-95f8f212-9131-df99-fd53-7535965197d7, 595.91.07 CUDA13.2 LAZY; #8656 grant15354 2026-12-09 three isolated exact alloc/alias/touch/free cases, 2 MiB incremental device charge and zero retained, reconciles #8618; audit manifest 652e88ae048df99c5873b25a233149a2fceb949c9d65633c9be074bf392dce9b",
             Self::Sm121Arena => "moa ARM/SM121 driver 580.178.04 actual-worker 40.508/75.059/103.652-GiB arenas, 2026-11-07 #1454: zero-intercept VmallocUsed fit 10.052338 MiB/GiB and SecPageTables 1.949590 MiB/GiB, calibrated to 40+8 B/page; nvidia_pte_t 16 B/page and nv_dma pages[] 8 B/page source-known, remaining vmalloc 16 B/page unattributed; no fitted intercept or maximum envelope",
         }
     }
@@ -757,6 +775,22 @@ mod tests {
             assert_eq!(device.items.iter().find(|item| item.group == "upload").unwrap().bytes, 4096);
             assert_eq!(device.items.iter().find(|item| item.group == "SPARK_RESERVE").unwrap().bytes, 7);
         });
+    }
+
+    #[test]
+    fn measured_qwen_embedding_mapping_is_one_exact_extent() {
+        let model = DriverPageTableModel::Sm120PortableQwenEmbedding970Mib;
+        let size = DriverPageTableModel::QWEN_EMBEDDING_MAPPED_BYTES;
+        assert!(model.supports_extent(size));
+        assert_eq!(model.bytes(size), 2_097_152);
+        assert_eq!(DriverPageTableModel::Sm120Portable.bytes(size), 1_986_560);
+        for unqualified in [0, size - 512, size + 512, 1 << 30] {
+            assert!(!model.supports_extent(unqualified));
+            assert_eq!(model.bytes(unqualified), DriverPageTableModel::Sm120Portable.bytes(unqualified));
+        }
+        assert!(model.source().contains("#8656"));
+        let json = serde_json::to_value(model).unwrap();
+        assert_eq!(serde_json::from_value::<DriverPageTableModel>(json).unwrap(), model);
     }
 
     #[test]

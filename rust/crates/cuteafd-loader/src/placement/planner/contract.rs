@@ -485,6 +485,14 @@ impl Contract {
     pub fn add_driver_page_tables(&mut self) {
         self.components.retain(|component| !matches!(component.kind,
             ComponentKind::DriverPageTables { model: DriverPageTableModel::Sm120Portable, .. }));
+        // Explicit exact-profile rows survive materialization and replay.
+        // Keep their backing/location key instead of adding a second generic
+        // estimate. Validation below still checks the exact fixed extent.
+        let measured: BTreeSet<_> = self.components.iter().filter_map(|component| match &component.kind {
+            ComponentKind::DriverPageTables { model: DriverPageTableModel::Sm120PortableQwenEmbedding970Mib,
+                location, backing, .. } => Some((*location, backing.as_str())),
+            _ => None,
+        }).collect();
         let mut mappings = Vec::new();
         for component in &self.components {
             let owner = match &component.kind {
@@ -500,6 +508,9 @@ impl Contract {
             };
             if let Some((backing, lifetime)) = owner {
                 for gpu in 0..self.gpus {
+                    if measured.contains(&(Location::coordinator(gpu as u8), backing.as_str())) {
+                        continue;
+                    }
                     mappings.push(Component {
                         activation: component.activation.clone(),
                         bytes: component.bytes.clone(),
@@ -901,6 +912,19 @@ impl Contract {
                 return Err(Refusal::InvalidFact("invalid component activation".into()));
             }
             component.bytes.validate(self.maximum_pages)?;
+            if let ComponentKind::DriverPageTables { model: DriverPageTableModel::Sm120PortableQwenEmbedding970Mib,
+                location, lifetime, backing } = &component.kind {
+                if self.gpus != 1 || *location != Location::coordinator(0) || backing != "qwen.host.embedding"
+                    || *lifetime != Lifetime::RESIDENT
+                    || component.bytes != ByteCurve::fixed(DriverPageTableModel::QWEN_EMBEDDING_MAPPED_BYTES, self.maximum_pages)
+                    || self.components.iter().filter(|owner| matches!(&owner.kind,
+                        ComponentKind::Allocation { template, .. } if template.id == *backing
+                            && template.location == Location::PINNED && template.view.is_none()
+                            && template.category == Category::Embedding && template.lifetime == *lifetime)
+                        && owner.activation == component.activation && owner.bytes == component.bytes).count() != 1 {
+                    return Err(Refusal::InvalidFact("invalid exact Qwen embedding map profile".into()));
+                }
+            }
             if component.charge().is_some_and(|(_, life, _)|
                 !self.phase_order.at_or_before(life.first, life.last)) {
                 return Err(Refusal::InvalidFact("component lifetime contradicts family phase order".into()));
