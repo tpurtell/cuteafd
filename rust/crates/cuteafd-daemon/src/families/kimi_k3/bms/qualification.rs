@@ -383,9 +383,13 @@ fn native_private_fresh_bms_prefill() -> Result<()> {
     use std::{fs,path::PathBuf};
     let d=PathBuf::from(std::env::var("CUTEAFD_KIMI_BMS_CAPTURE")?);
     let meta:serde_json::Value=serde_json::from_slice(&fs::read(d.join("capture.json"))?)?;
-    ensure!(meta["schema"]==1 && meta["checkpoint"].as_str().is_some_and(|s|!s.is_empty())
+    ensure!(meta["schema"]==2 && meta["checkpoint"].as_str().is_some_and(|s|!s.is_empty())
         && meta["checkpoint_revision"].as_str().is_some_and(|s|!s.is_empty())
-        && meta["layer"].as_u64().is_some() && meta["start"]==0,"Kimi BMS real capture identity");
+        && meta["layer"]==3 && meta["start"]==0,"Kimi BMS real capture identity");
+    super::capture::validate_capture_receipt(&d,&meta)?;
+    // This is an H96 private diagnostic reconstructed from actual H48 Context
+    // query stripes, not the route-matched production H48 reader or a G9 restore.
+    eprintln!("Kimi BMS private H96 diagnostic (actual H48x2 rowwise query); not route-matched H48/G9");
     let read=|name:&str| -> Result<Vec<u8>> {
         let bytes=fs::read(d.join(name))?;
         let hash=format!("{:x}",Sha256::digest(&bytes));
@@ -409,7 +413,10 @@ fn native_private_fresh_bms_prefill() -> Result<()> {
         q_resid:read("q_resid.bf16")?,selected,
     };
     let manifest_path=PathBuf::from(std::env::var("CUTEAFD_KIMI_BMS_CANONICAL_MANIFEST")?);
-    let manifest:serde_json::Value=serde_json::from_slice(&fs::read(&manifest_path)?)?;
+    let manifest_bytes=fs::read(&manifest_path)?;
+    ensure!(meta["provenance"]["native_manifest_sha256"]==format!("{:x}",Sha256::digest(&manifest_bytes)),
+        "Kimi BMS capture/replay native manifest differs");
+    let manifest:serde_json::Value=serde_json::from_slice(&manifest_bytes)?;
     let lock:serde_json::Value=serde_json::from_str(include_str!("../../../../../../../third_party/sparkinfer.lock.json"))?;
     let role=KimiBmsCandidateRole::check_canonical(&manifest,lock["revision"].as_str().context("native pin")?,
         lock["source_tree_sha256"].as_str().context("native source hash")?)?;

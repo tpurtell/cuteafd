@@ -5,10 +5,153 @@ use crate::shared::memory::device::Stream;
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
 use serde_json::{json, Value};
 use sha2::{Digest,Sha256};
-use std::{cell::RefCell, collections::{BTreeMap,BTreeSet}, fs, io::Write, path::{Path,PathBuf}};
+use std::{cell::RefCell, collections::{BTreeMap,BTreeSet}, fs, io::{Read,Write}, path::{Path,PathBuf}};
 
 const ROWS: &[usize] = &[1,63,64,65,128,129,4096];
 const CHUNK: usize = 16*1024*1024;
+const QUERY_HEADS: usize = 48;
+const QUERY_DIM: usize = 576;
+const QUERY_STRIPE: usize = QUERY_HEADS * QUERY_DIM * 2;
+pub(super) const QUERY_ASSEMBLY: &str = "context-split-h48x2-rowwise-h96";
+
+fn query_range(rank:usize, head_start:usize, heads:usize, rows:usize)->Result<usize> {
+    ensure!(rank<2 && ROWS.contains(&rows) && head_start==rank*QUERY_HEADS && heads==QUERY_HEADS,
+        "Kimi capture requires exact non-overlapping H48 rank ranges");
+    Ok(rows*QUERY_STRIPE)
+}
+
+fn plane_sizes(rows:usize,sparse:bool,rank_local:bool)->BTreeMap<&'static str,usize> {
+    let mut sizes=BTreeMap::from([
+        ("packed_qkv.bf16",rows*2112*2),("q_norm.bf16",1536*2),("kv_norm.bf16",512*2),
+        ("query.bf16",rows*QUERY_STRIPE*if rank_local {1}else{2}),
+        ("q_resid.bf16",rows*1536*2),("slots.i64le",rows*8)]);
+    if sparse { sizes.extend([("indices.i32le",rows*2048*4),("lengths.i32le",rows*4)]); }
+    sizes
+}
+
+fn exact_hashes(hashes:&Value,sizes:&BTreeMap<&str,usize>)->Result<()> {
+    let map=hashes.as_object().context("Kimi capture hash map")?;
+    ensure!(map.len()==sizes.len() && sizes.keys().all(|name|map.get(*name).and_then(Value::as_str)
+        .is_some_and(|s|s.len()==64 && s.bytes().all(|b|b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))),
+        "Kimi capture exact plane inventory/digest");
+    Ok(())
+}
+
+fn validate_rank_pair(receipts:&[Value],rows:usize,sparse:bool)->Result<()> {
+    ensure!(receipts.len()==2 && receipts[0]["device"].as_i64().is_some_and(|d|d>=0)
+        && receipts[1]["device"].as_i64().is_some_and(|d|d>=0) && receipts[0]["device"]!=receipts[1]["device"],
+        "Kimi capture needs distinct physical ranks");
+    let sizes=plane_sizes(rows,sparse,true);
+    for (rank,r) in receipts.iter().enumerate() {
+        ensure!(r["rank"].as_u64()==Some(rank as u64) && r["rows"].as_u64()==Some(rows as u64)
+            && r["query_head_start"].as_u64()==Some((rank*QUERY_HEADS) as u64)
+            && r["query_heads"].as_u64()==Some(QUERY_HEADS as u64)
+            && r["query_shape"]==json!([rows,QUERY_HEADS,QUERY_DIM]),
+            "Kimi capture rank identity/head geometry");
+        query_range(rank,rank*QUERY_HEADS,QUERY_HEADS,rows)?;
+        exact_hashes(&r["sha256"],&sizes)?;
+        let views=r["operand_views"].as_array().context("Kimi capture operand views")?;
+        let mut names=BTreeSet::new();
+        let mut spans=Vec::new();
+        for view in views {
+            let name=view["name"].as_str().context("Kimi capture operand name")?;
+            let bytes=*sizes.get(name).context("Kimi capture unexpected operand")?;
+            let ptr=view["ptr"].as_u64().context("Kimi capture operand pointer")?;
+            ensure!(names.insert(name) && ptr!=0 && view["extent"].as_u64()==Some(bytes as u64)
+                && view["view_bytes"].as_u64().is_some_and(|v|v>=bytes as u64),"Kimi capture operand extent");
+            spans.push((ptr,ptr.checked_add(bytes as u64).context("Kimi capture operand overflow")?));
+        }
+        spans.sort_unstable();
+        ensure!(names.len()==sizes.len() && spans.windows(2).all(|w|w[0].1<=w[1].0),
+            "Kimi capture incomplete/aliased operand views");
+    }
+    ensure!(receipts[0]["route"]==receipts[1]["route"] && receipts[0]["kv_stride"]==receipts[1]["kv_stride"],
+        "Kimi capture rank route differs");
+    for name in sizes.keys().filter(|&&n|n!="query.bf16") {
+        ensure!(receipts[0]["sha256"][*name]==receipts[1]["sha256"][*name],
+            "Kimi capture replicated operand differs: {name}");
+    }
+    Ok(())
+}
+
+fn verify_file(path:&Path,size:usize,hash:&Value)->Result<()> {
+    let mut file=fs::File::open(path)?;
+    ensure!(file.metadata()?.len()==size as u64,"Kimi capture file extent {}",path.display());
+    let mut h=Sha256::new(); let mut block=vec![0;size.min(CHUNK)];
+    let mut remaining=size;
+    while remaining>0 {
+        let n=remaining.min(block.len());file.read_exact(&mut block[..n])?;
+        h.update(&block[..n]);remaining-=n;
+    }
+    ensure!(hash.as_str()==Some(format!("{:x}",h.finalize()).as_str()),
+        "Kimi capture file hash {}",path.display());
+    Ok(())
+}
+
+/// Assemble/verify byte-only row stripes. No projection, numerical conversion,
+/// padding or independently invented query. Raw rank file hashes remain separate.
+fn query_assembly(root:&Path,rows:usize,write:bool)->Result<String> {
+    let local=rows*QUERY_STRIPE;
+    let mut ranks=[fs::File::open(root.join("rank0/query.bf16"))?,
+        fs::File::open(root.join("rank1/query.bf16"))?];
+    for rank in &ranks {ensure!(rank.metadata()?.len()==local as u64,"Kimi rank query extent");}
+    let mut full=if write {fs::OpenOptions::new().write(true).create_new(true).open(root.join("query.bf16"))?}
+        else {let f=fs::File::open(root.join("query.bf16"))?;
+            ensure!(f.metadata()?.len()==2*local as u64,"Kimi assembled query extent");f};
+    if write {
+        query_stripes(&mut ranks,rows,|stripe| {full.write_all(stripe)?;Ok(())})
+    } else {
+        let mut comparison=vec![0;QUERY_STRIPE];
+        query_stripes(&mut ranks,rows,|stripe| {
+            full.read_exact(&mut comparison)?;
+            ensure!(stripe==comparison,"Kimi assembled H96 query differs from raw rank stripes");
+            Ok(())
+        })
+    }
+}
+
+fn query_stripes<R:Read>(ranks:&mut [R;2],rows:usize,mut consume:impl FnMut(&[u8])->Result<()>)->Result<String> {
+    let mut stripe=vec![0;QUERY_STRIPE];let mut h=Sha256::new();
+    for _ in 0..rows {for rank in &mut *ranks {
+        rank.read_exact(&mut stripe)?;consume(&stripe)?;h.update(&stripe);
+    }}
+    Ok(format!("{:x}",h.finalize()))
+}
+
+/// Replay validates both raw rank receipts and the assembled logical query,
+/// never just a root SHA map. No GPU library is opened by this helper.
+pub(super) fn validate_capture_receipt(root:&Path,meta:&Value)->Result<()> {
+    let rows=meta["rows"].as_u64().and_then(|v|usize::try_from(v).ok()).context("Kimi capture rows")?;
+    let sparse=match meta["family"].as_str(){Some("kimik3")=>false,Some("kimik31")=>true,
+        _=>anyhow::bail!("Kimi capture family")};
+    ensure!(meta["schema"]==2 && meta["start"]==0 && meta["layer"]==3 && ROWS.contains(&rows)
+        && meta["query_assembly"]==QUERY_ASSEMBLY && meta["provenance"]["path"]=="real-fp8-context-fresh-layer"
+        && meta["provenance"]["full_routed"]==true,"Kimi capture schema/topology/provenance");
+    ensure!(matches!((meta["projection"].as_str(),meta["kv_stride"].as_u64()),
+        (Some("split-k6"),Some(640)) | (Some("stock-bf16"),Some(576))),
+        "Kimi capture projection/stride");
+    let receipts=meta["rank_receipts"].as_array().context("Kimi capture rank receipts")?;
+    validate_rank_pair(receipts,rows,sparse)?;
+    ensure!(receipts.iter().all(|r|r["route"]==meta["projection"] && r["kv_stride"]==meta["kv_stride"]),
+        "Kimi capture rank projection/stride mismatch");
+    let local=plane_sizes(rows,sparse,true);let full=plane_sizes(rows,sparse,false);
+    exact_hashes(&meta["sha256"],&full)?;
+    for (rank,r) in receipts.iter().enumerate() {
+        let path=root.join(format!("rank{rank}"));
+        ensure!(read_json(&path.join("rank.json"))?.0==*r,"Kimi capture rank receipt differs");
+        for (&name,&size) in &local {
+            verify_file(&path.join(name),size,&r["sha256"][name])?;
+            if name!="query.bf16" {ensure!(r["sha256"][name]==meta["sha256"][name],
+                "Kimi capture replicated root hash differs: {name}");}
+        }
+    }
+    for (&name,&size) in &full {verify_file(&root.join(name),size,&meta["sha256"][name])?;}
+    ensure!(meta["sha256"]["query.bf16"]==query_assembly(root,rows,false)?,
+        "Kimi capture assembled H96 hash differs");
+    validate_slots(&fs::read(root.join("slots.i64le"))?,rows)?;
+    if sparse {validate_selected(&fs::read(root.join("indices.i32le"))?,&fs::read(root.join("lengths.i32le"))?,rows)?;}
+    Ok(())
+}
 
 struct Session {
     root: PathBuf,
@@ -45,6 +188,8 @@ pub(in super::super) struct Operands {
     pub selection:Option<(Buffer,Buffer)>,
     pub route:&'static str,
     pub kv_stride:usize,
+    pub query_head_start:usize,
+    pub query_heads:usize,
 }
 
 fn extent(buffer:Buffer, bytes:usize, stream:&Stream<'_>) -> Result<Buffer> {
@@ -106,10 +251,11 @@ pub(in super::super) fn record(stream:&Stream<'_>, rank:usize, rows:usize, o:Ope
             && s.packet["projection"]==o.route && s.packet["kv_stride"]==o.kv_stride
             && (s.packet["family"]=="kimik31")==o.selection.is_some(),
             "Kimi capture runtime route differs from actual packet");
+        let query_bytes=query_range(rank,o.query_head_start,o.query_heads,rows)?;
         let mut planes=vec![
             ("packed_qkv.bf16",o.packed,rows*2112*2),
             ("q_norm.bf16",o.q_norm,1536*2),("kv_norm.bf16",o.kv_norm,512*2),
-            ("query.bf16",o.query,rows*96*576*2),("q_resid.bf16",o.q_resid,rows*1536*2),
+            ("query.bf16",o.query,query_bytes),("q_resid.bf16",o.q_resid,rows*1536*2),
             ("slots.i64le",o.slots,rows*8),
         ];
         if let Some((indices,lengths))=o.selection {
@@ -149,6 +295,8 @@ pub(in super::super) fn record(stream:&Stream<'_>, rank:usize, rows:usize, o:Ope
         // synthesized physical owner metadata. Same arena may back disjoint views.
         let receipt=json!({"rank":rank,"device":stream.device.id,"route":o.route,
             "kv_stride":o.kv_stride,"rows":rows,"sha256":hashes,
+            "query_head_start":o.query_head_start,"query_heads":o.query_heads,
+            "query_shape":[rows,o.query_heads,QUERY_DIM],
             "operand_views":planes.iter().map(|(n,b,len)|json!({"name":n,"ptr":b.ptr as usize,
                 "extent":len,"view_bytes":b.bytes})).collect::<Vec<_>>()});
         write_bytes(&dir.join("rank.json"),&serde_json::to_vec_pretty(&receipt)?)?;
@@ -172,18 +320,23 @@ fn finish(provenance:Value)->Result<()> {
         let s=s.as_ref().context("Kimi capture not armed")?;
         let a=s.receipts[0].as_ref().context("missing rank0 capture")?;
         let b=s.receipts[1].as_ref().context("missing rank1 capture")?;
-        ensure!(a["device"]!=b["device"] && a["sha256"]==b["sha256"],
-            "Kimi capture replicated rank operands differ; retain both rank receipts, no canonical fixture");
-        for name in a["sha256"].as_object().context("capture hashes")?.keys() {
+        let packet=&s.packet;
+        validate_rank_pair(&[a.clone(),b.clone()],s.rows,packet["family"]=="kimik31")?;
+        // Non-query planes must be independently captured and byte-identical.
+        // Preserve raw rank H48 query files; only root H96 uses rowwise assembly.
+        let mut hashes=a["sha256"].clone();
+        for name in a["sha256"].as_object().context("capture hashes")?.keys().filter(|n|*n!="query.bf16") {
             fs::hard_link(s.root.join("rank0").join(name),s.root.join(name))?;
         }
-        let packet=&s.packet;
-        // capture.json is the last file. Without it, the directory is an
-        // incomplete or non-identical capture and is never replay eligible.
-        let receipt=json!({"schema":1,"checkpoint":packet["checkpoint"],
+        hashes["query.bf16"]=json!(query_assembly(&s.root,s.rows,true)?);
+        // capture.json is the last file, after independently rechecking raw
+        // rank views/hashes and byte-for-byte root assembly.
+        let receipt=json!({"schema":2,"checkpoint":packet["checkpoint"],
             "checkpoint_revision":packet["checkpoint_revision"],"family":packet["family"],
             "core_view":packet["core_view"],"layer":packet["layer"],"start":0,"rows":s.rows,
-            "sha256":a["sha256"],"rank_receipts":[a,b],"provenance":provenance});
+            "projection":packet["projection"],"kv_stride":packet["kv_stride"],
+            "query_assembly":QUERY_ASSEMBLY,"sha256":hashes,"rank_receipts":[a,b],"provenance":provenance});
+        validate_capture_receipt(&s.root,&receipt)?;
         write_bytes(&s.root.join("capture.json"),&serde_json::to_vec_pretty(&receipt)?)?;
         Ok(())
     })
@@ -231,6 +384,76 @@ fn real_capture_packet_preflight()->Result<()>{
     for &rows in ROWS {let (p,_,_)=packet(&path,rows)?;check_view(&p)?;}
     Ok(())
 }
+/// Metadata-only negatives and rowwise transfer check against real checkpoint
+/// index bytes. The opaque metadata bytes below are NOT Q operands, and never
+/// written to a capture directory or accepted by replay.
+#[test]
+#[ignore="requires actual local checkpoint/fidelity preflight packet; CPU-only"]
+fn real_capture_head_split_geometry_preflight()->Result<()> {
+    use std::io::Cursor;
+    let path=PathBuf::from(std::env::var("CUTEAFD_KIMI_BMS_CAPTURE_PACKET")?);
+    let (p,_,_)=packet(&path,129)?;let view=check_view(&p)?;
+    let config:Value=serde_json::from_slice(&fs::read(PathBuf::from(p["snapshot"].as_str().context("snapshot")?).join(view.config_name()))?)?;
+    let text=config.get("text_config").unwrap_or(&config);
+    ensure!(text["num_attention_heads"]==96 && text["qk_nope_head_dim"]==128
+        && text["qk_rope_head_dim"]==64 && text["kv_lora_rank"]==512,"Kimi actual H48 split geometry");
+    for &rows in ROWS {
+        assert_eq!(query_range(0,0,48,rows)?,rows*55296);
+        assert_eq!(query_range(1,48,48,rows)?,rows*55296);
+        assert!(query_range(0,48,48,rows).is_err());
+        assert!(query_range(1,0,48,rows).is_err());
+        assert!(query_range(1,48,96,rows).is_err());
+        assert!(query_range(2,96,48,rows).is_err());
+    }
+    // Abstract receipt metadata only (not capture files). Use real packet
+    // hashes as opaque digest tokens, and disjoint abstract offsets to test
+    // the validation contract. No invented activation arrays or rank claims.
+    let sizes=plane_sizes(129,p["family"]=="kimik31",true);
+    let make=|rank:usize| {
+        let mut offset=1u64;let mut views=Vec::new();let mut hashes=serde_json::Map::new();
+        for (&name,&bytes) in &sizes {
+            let digest=if name=="query.bf16" {p["fidelity"]["prefix_sha256_u32le"][if rank==0 {"63"}else{"64"}].clone()}
+                else {p["config_sha256"].clone()};
+            hashes.insert(name.into(),digest);
+            views.push(json!({"name":name,"ptr":offset,"extent":bytes,"view_bytes":bytes}));offset+=bytes as u64;
+        }
+        json!({"rank":rank,"device":rank,"rows":129,"query_head_start":48*rank,"query_heads":48,
+            "query_shape":[129,48,576],"route":p["projection"],"kv_stride":p["kv_stride"],
+            "sha256":hashes,"operand_views":views})
+    };
+    let pair=[make(0),make(1)];validate_rank_pair(&pair,129,p["family"]=="kimik31")?;
+    for (key,value) in [("rank",json!(0)),("device",json!(0)),("query_head_start",json!(0)),
+        ("query_heads",json!(96)),("query_shape",json!([129,96,576])),("rows",json!(128))] {
+        let mut bad=pair.clone();bad[1][key]=value;
+        assert!(validate_rank_pair(&bad,129,p["family"]=="kimik31").is_err(),"{key}");
+    }
+    let mut bad=pair.clone();bad[1]["sha256"]["q_norm.bf16"]=p["index_sha256"].clone();
+    assert!(validate_rank_pair(&bad,129,p["family"]=="kimik31").is_err());
+    let mut bad=pair.clone();bad[0]["sha256"].as_object_mut().unwrap().remove("query.bf16");
+    assert!(validate_rank_pair(&bad,129,p["family"]=="kimik31").is_err());
+    let mut bad=pair.clone();bad[1]["operand_views"][0]["extent"]=json!(0);
+    assert!(validate_rank_pair(&bad,129,p["family"]=="kimik31").is_err());
+    // Exercise the byte-only stripe ordering on real index metadata, not a
+    // numerical fixture. Two rows distinguish rowwise from whole-file concat.
+    let index=fs::read(PathBuf::from(p["snapshot"].as_str().unwrap()).join(view.index_name()))?;
+    ensure!(index.len()>=4*QUERY_STRIPE,"real checkpoint index metadata extent");
+    let a=&index[..2*QUERY_STRIPE];let b=&index[2*QUERY_STRIPE..4*QUERY_STRIPE];
+    let mut output=Vec::new();
+    let digest=query_stripes(&mut [Cursor::new(a),Cursor::new(b)],2,|stripe|{output.extend_from_slice(stripe);Ok(())})?;
+    assert_eq!(digest,format!("{:x}",Sha256::digest(&output)));
+    assert_eq!(&output[..QUERY_STRIPE],&a[..QUERY_STRIPE]);
+    assert_eq!(&output[QUERY_STRIPE..2*QUERY_STRIPE],&b[..QUERY_STRIPE]);
+    assert_eq!(&output[2*QUERY_STRIPE..3*QUERY_STRIPE],&a[QUERY_STRIPE..]);
+    assert_eq!(&output[3*QUERY_STRIPE..],&b[QUERY_STRIPE..]);
+    assert!(query_stripes(&mut [Cursor::new(&a[..a.len()-1]),Cursor::new(b)],2,|_|Ok(())).is_err());
+    let mut wrong=Cursor::new(&index[..4*QUERY_STRIPE]);let mut stripe=vec![0;QUERY_STRIPE];
+    assert!(query_stripes(&mut [Cursor::new(a),Cursor::new(b)],2,|actual| {
+        wrong.read_exact(&mut stripe)?;ensure!(actual==stripe,"wrong stripe order");Ok(())
+    }).is_err());
+    println!("actual {} H48x2 logical H96 geometry, malformed receipts and opaque metadata stripe ordering PASS",p["family"]);
+    Ok(())
+}
+
 pub(in super::super) fn check_view(p:&Value)->Result<cuteafd_loader::plan::checkpoint::CheckpointView>{
     use cuteafd_loader::plan::checkpoint::CheckpointView;
     let snapshot=PathBuf::from(p["snapshot"].as_str().context("checkpoint path")?);

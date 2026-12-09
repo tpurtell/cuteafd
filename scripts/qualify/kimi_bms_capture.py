@@ -155,19 +155,91 @@ def fidelity_info(path,family,window_id):
             "tokens":tokens}
 
 
+QUERY_STRIPE = 48*576*2
+QUERY_ASSEMBLY = "context-split-h48x2-rowwise-h96"
+
+
+def capture_sizes(n, family, local):
+    result={"packed_qkv.bf16":n*2112*2,"q_norm.bf16":3072,"kv_norm.bf16":1024,
+            "query.bf16":n*QUERY_STRIPE*(1 if local else 2),
+            "q_resid.bf16":n*1536*2,"slots.i64le":n*8}
+    if family=="kimik31":result.update({"indices.i32le":n*2048*4,"lengths.i32le":n*4})
+    return result
+
+
+def exact_hashes(hashes, sizes):
+    need(type(hashes) is dict and set(hashes)==set(sizes)
+         and all(type(h) is str and re.fullmatch(r"[0-9a-f]{64}",h) for h in hashes.values()),
+         "capture exact plane inventory/digest")
+
+
+def validate_rank_pair(meta):
+    n=meta["rows"];family=meta["family"]
+    need(type(n) is int and n in BOUNDARIES and family in ("kimik3","kimik31"),
+         "capture identity/rows")
+    sizes=capture_sizes(n,family,True)
+    receipts=meta["rank_receipts"]
+    need(type(receipts) is list and len(receipts)==2
+         and all(type(r["device"]) is int and r["device"]>=0 for r in receipts)
+         and receipts[0]["device"]!=receipts[1]["device"],"capture distinct physical ranks")
+    for rank,r in enumerate(receipts):
+        need(type(r["rank"]) is int and r["rank"]==rank and type(r["rows"]) is int and r["rows"]==n
+             and type(r["query_head_start"]) is int and r["query_head_start"]==rank*48
+             and type(r["query_heads"]) is int and r["query_heads"]==48
+             and r["query_shape"]==[n,48,576],"capture rank identity/head geometry")
+        need(r["route"]==meta["projection"] and r["kv_stride"]==meta["kv_stride"],"capture rank route")
+        exact_hashes(r["sha256"],sizes)
+        views=r["operand_views"];seen=set();spans=[]
+        for view in views:
+            name=view["name"];ptr=view["ptr"]
+            need(name in sizes and name not in seen and type(ptr) is int and ptr>0
+                 and type(view["extent"]) is int and view["extent"]==sizes[name]
+                 and type(view["view_bytes"]) is int and view["view_bytes"]>=sizes[name]
+                 and ptr+sizes[name]<(1<<64),"capture operand extent")
+            seen.add(name);spans.append((ptr,ptr+sizes[name]))
+        spans.sort()
+        need(seen==set(sizes) and all(a[1]<=b[0] for a,b in zip(spans,spans[1:])),
+             "capture incomplete/aliased operand views")
+    for name in sizes:
+        if name!="query.bf16":
+            need(receipts[0]["sha256"][name]==receipts[1]["sha256"][name],
+                 f"capture replicated operand differs: {name}")
+
+
 def validate_capture(root):
     meta,_=json_file(root/"capture.json")
     n=meta["rows"];family=meta["family"]
-    need(meta["schema"]==1 and family in ("kimik3","kimik31") and meta["start"]==0
-         and n in BOUNDARIES, "capture identity/rows")
-    sizes={"packed_qkv.bf16":n*2112*2,"q_norm.bf16":3072,"kv_norm.bf16":1024,
-           "query.bf16":n*96*576*2,"q_resid.bf16":n*1536*2,"slots.i64le":n*8}
-    if family=="kimik31":sizes.update({"indices.i32le":n*2048*4,"lengths.i32le":n*4})
+    need(type(meta["schema"]) is int and meta["schema"]==2 and family in ("kimik3","kimik31") and meta["start"]==0
+         and meta["layer"]==LAYER and type(n) is int and n in BOUNDARIES
+         and meta["query_assembly"]==QUERY_ASSEMBLY
+         and meta["provenance"]["full_routed"] is True
+         and meta["provenance"]["path"]=="real-fp8-context-fresh-layer"
+         and (meta["projection"],meta["kv_stride"]) in (("split-k6",640),("stock-bf16",576)),
+         "capture identity/schema/topology/route")
+    validate_rank_pair(meta)
+    sizes=capture_sizes(n,family,False)
+    local=capture_sizes(n,family,True)
+    exact_hashes(meta["sha256"],sizes)
+    for rank,r in enumerate(meta["rank_receipts"]):
+        d=root/f"rank{rank}"
+        need(json_file(d/"rank.json")[0]==r,"capture rank receipt differs")
+        for f,size in local.items():
+            need((d/f).stat().st_size==size and file_hash(d/f)==r["sha256"][f],
+                 f"capture rank file size/hash {rank}/{f}")
+            if f!="query.bf16":
+                need(r["sha256"][f]==meta["sha256"][f],f"capture replicated root hash {rank}/{f}")
     for f,size in sizes.items():
         need((root/f).stat().st_size==size and file_hash(root/f)==meta["sha256"][f],f"capture size/hash {f}")
-        for rank in ("rank0","rank1"):
-            need((root/rank/f).stat().st_size==size and file_hash(root/rank/f)==meta["sha256"][f],
-                 f"capture rank agreement {rank}/{f}")
+    # Raw rank query files are distinct actual operands; verify the full logical
+    # H96 file by byte ranges per row, not whole-file concatenation or numerical
+    # projection. No synthesized reference activations.
+    with (root/"rank0/query.bf16").open("rb") as a,(root/"rank1/query.bf16").open("rb") as b, (root/"query.bf16").open("rb") as full:
+        for row in range(n):
+            for rank,source in enumerate((a,b)):
+                stripe=source.read(QUERY_STRIPE)
+                need(len(stripe)==QUERY_STRIPE and stripe==full.read(QUERY_STRIPE),
+                     f"assembled H96 differs at row {row} rank {rank}")
+        need(not a.read(1) and not b.read(1) and not full.read(1),"query trailing bytes")
     need(struct.unpack(f"<{n}q",(root/"slots.i64le").read_bytes())==tuple(range(n)), "capture slots are not fresh logical positions")
     if family=="kimik31":
         lengths=struct.unpack(f"<{n}i",(root/"lengths.i32le").read_bytes())
@@ -177,7 +249,9 @@ def validate_capture(root):
                 need(1<=length<=min(row+1,2048) and len(set(ids[:length]))==length
                      and all(0<=i<=row for i in ids[:length]) and all(i==-1 for i in ids[length:]),
                      f"capture index causality/padding row {row}")
-    return {"capture":str(root),"rows":n,"family":family,"verified_bytes_per_rank":sum(sizes.values())}
+    return {"capture":str(root),"rows":n,"family":family,"query_assembly":QUERY_ASSEMBLY,
+            "private_diagnostic":"h96-not-route-matched-h48","verified_bytes_per_rank":sum(local.values()),
+            "verified_root_bytes":sum(sizes.values())}
 
 
 def main():

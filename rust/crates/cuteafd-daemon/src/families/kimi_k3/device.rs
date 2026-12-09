@@ -2112,10 +2112,30 @@ impl<'a> LocalLane<'a> {
                     use crate::shared::placement::layers::AttentionShare;
                     let local = self.local;
                     let weights = local.layer(self.layer)?;
-                    ensure!(local.mla.parity() && local.mla.format() == cuteafd_core::MlaKvLayout::Fp8
-                        && weights.attention == AttentionShare::Whole && self.batch.requests == 1,
-                        "Kimi private capture requires actual full-head FP8 Context gathered prefill");
+                    // ContextSplit retains two contiguous 48-head projection/UK shards,
+                    // not two full-head owners. Bind the actual admitted rank-local shape.
                     let split = local.native_attention(self.layer)?;
+                    let q_b_shape = if let Some(q_b) = weights.native.get("mla.q_b") {
+                        ensure!(q_b.layout.rank==local.rank && q_b.layout.ranks==2
+                            && q_b.layout.split==cuteafd_loader::formats::trellis_core::CoreSplit::Output,
+                            "Kimi capture native q_b shard identity");
+                        q_b.layout.shape
+                    } else if split {
+                        let q_b=weights.core("mla.q_b")?;
+                        ensure!(q_b.side==cuteafd_loader::formats::dense_trellis::TrellisSide::Output,
+                            "Kimi capture K6 q_b output share");
+                        q_b.shape
+                    } else {
+                        [weights.buffer("mla.q_b")?.bytes / (1536 * 2), 1536]
+                    };
+                    ensure!(local.mla.parity() && local.mla.format() == cuteafd_core::MlaKvLayout::Fp8
+                        && weights.attention == AttentionShare::Split && self.batch.requests == 1
+                        && local.cfg.heads == 96 && local.rank < 2
+                        && q_b_shape == [48 * 192, 1536]
+                        && weights.buffer("mla.uk")?.bytes == 48 * 512 * 128 * 2
+                        && (split || weights.buffer("mla.q_b")?.bytes == 48 * 192 * 1536 * 2),
+                        "Kimi private capture requires exact H48 FP8 Context gathered rank: rank={} parity={} format={:?} attention={:?} requests={} q_b_shape={q_b_shape:?}",
+                        local.rank, local.mla.parity(), local.mla.format(), weights.attention, self.batch.requests);
                     let (packed, route, kv_stride) = if split {
                         // The pinned split RankPack emits the exact first
                         // rows*2112 BF16 bytes in this scratch; query and DSA
@@ -2140,6 +2160,7 @@ impl<'a> LocalLane<'a> {
                             packed, q_norm: weights.buffer("mla.q_norm")?, kv_norm: weights.buffer("mla.kv_norm")?,
                             query: self.batch.query, q_resid: self.batch.q_resid, slots: self.batch.slots,
                             selection, route, kv_stride,
+                            query_head_start: local.rank * 48, query_heads: 48,
                         })?;
                 }
                 if self.local.programs.dsa.is_some() {
