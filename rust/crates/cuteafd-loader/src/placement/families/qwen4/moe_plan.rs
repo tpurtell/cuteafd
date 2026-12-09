@@ -5457,6 +5457,15 @@ pub(crate) mod tests {
         assert!(drafted.facts.allocation_granularity.iter().all(|g| !g.id.contains(".dflash2.") || g.lifetime == DRAFT));
         assert!(!plain.facts.allocations.iter().any(|a| a.id.contains(".dflash2.")));
         assert!(!plain.facts.allocation_granularity.iter().any(|g| g.id.contains(".dflash2.")));
+        // The BF16 body's projections are coordinator programs of their own family, added to the launch's set.
+        let names = MoeDrafter::program_names(&config)?;
+        assert_eq!(names, ["draft_bf16_k10240_n2048", "draft_bf16_k2048_n12288", "draft_bf16_k2048_n2048",
+            "draft_bf16_k2048_n256", "draft_bf16_k2048_n2560", "draft_bf16_k2048_n512", "draft_bf16_k6144_n2048"]);
+        let target = model.selected_programs(&off, &expert, &core, 0)?;
+        let with_draft = target.clone().with_names(&[MoeDrafter::PROGRAM_FAMILY], names.iter().map(String::as_str));
+        assert_eq!(with_draft.names.len(), target.names.len() + names.len());
+        assert!(names.iter().all(|name| with_draft.names.contains(name)) && with_draft.module_bytes() >= target.module_bytes());
+        assert_eq!(with_draft.clone().with_names(&[MoeDrafter::PROGRAM_FAMILY], names.iter().map(String::as_str)), with_draft);
         // A wider ring costs the drafter, never the target.
         let bf16 = MoeDrafter::new(model.geometry(), &config, sequences, sequences, 188,
             cuteafd_core::GqaPlaneKvLayout::Bf16)?;

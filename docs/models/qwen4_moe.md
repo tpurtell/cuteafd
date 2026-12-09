@@ -60,14 +60,18 @@ readiness/placement checks.
 **External DFlash2 drafter (#551, opt-in):** `SPECULATOR=dflash2` on
 1× RTX serves `RadixArk/Qwen4-35B-A3B-Dflash2` (pinned revision
 `162f0a55c9d0649a91eaf7d4514df15f6c5c95c8`) beside the target instead of
-native MTP. Its body weights load as FP8 (the Qwen4 MoE program kit has no
-drafter BF16 projections). The drafter reads the mean of the four hyper-connection
+native MTP. Its body runs in the checkpoint's BF16 through seven
+`draft_bf16` projection programs in the Qwen4 MoE coordinator program kit; a
+kit built before them refuses the launch by program name. The drafter reads the mean of the four hyper-connection
 streams after target layers 19, 23, 27, 31 and 35, keeps a 2048-token
 FP8 context ring per sequence, and proposes seven tokens a block through
 the target's embedding and BF16 head; the target verifies every token. A
 restored prefix starts the drafter's context empty at the restored
 frontier. It is refused with 2× RTX, BMS KV, or native MTP in the same
-launch. `SPECULATOR=auto` does not select it.
+launch. `SPECULATOR=auto` does not select it. With exact-row decode
+graphs, a speculative step keeps every row count up to eight and only
+multiples of four above, dropping the deepest draft rows, so concurrent
+blocks reuse a bounded set of captured graphs.
 
 ## Changelog
 
