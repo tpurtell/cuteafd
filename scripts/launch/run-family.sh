@@ -294,7 +294,7 @@ spark_prefill_reply_format="$(get SPARK_PREFILL_REPLY_FORMAT "")"
 spark_decode_reply_format="$(get SPARK_DECODE_REPLY_FORMAT "")"
 for phase in prefill decode; do
   key="spark_${phase}_reply_format"
-  case "${!key}" in ""|bf16|fp8|nvfp4) ;; *) release_die "SPARK_${phase^^}_REPLY_FORMAT must be bf16, fp8 or nvfp4" ;; esac
+  case "${!key}" in ""|bf16|fp8|nvfp4|i8) ;; *) release_die "SPARK_${phase^^}_REPLY_FORMAT must be bf16, fp8, nvfp4 or i8" ;; esac
 done
 attention_plan_rows="$(get ATTENTION_PLAN_ROWS auto)"
 if [[ $attention_plan_rows != auto && ! $attention_plan_rows =~ ^[1-9][0-9]*$ ]]; then
@@ -1443,6 +1443,8 @@ generic_worker_mounts=("${RELEASE_HUB_MOUNTS[@]}")
 # Family, the serving command and the layers with routed experts.
 described="$(python3 "$repo_root/scripts/lib/checkpoint-family.py" "$root/snapshots/$revision/$selected_config")" || exit 2
 read -r detected model_type first_layer last_layer <<<"$described"
+[[ "$detected" == ergo || "$(get SPARK_PREFILL_REPLY_FORMAT)" != i8 && "$(get SPARK_DECODE_REPLY_FORMAT)" != i8 ]] ||
+  release_die "SPARK_PREFILL_REPLY_FORMAT / SPARK_DECODE_REPLY_FORMAT = i8 is an Ergo reply format"
 [[ -z "$family" || "$family" == "$detected" ]] ||
   { echo "--family $family does not match the checkpoint ($detected, model_type $model_type)" >&2; exit 2; }
 family="$detected"

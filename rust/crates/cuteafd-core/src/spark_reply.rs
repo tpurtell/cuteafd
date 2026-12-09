@@ -9,6 +9,9 @@ pub enum SparkReplyFormat {
     Bf16,
     Fp8,
     Nvfp4,
+    /// K1 v1 asymmetric per-64 `i8` groups. Only families whose partial replies are
+    /// normalized after the reply (Ergo) produce it.
+    I8,
 }
 
 /// Explicit selections remain optional so omission retains each family's defaults.
@@ -28,7 +31,20 @@ pub fn requested() -> SparkReplyFormats {
     REQUESTED.get().copied().unwrap_or_default()
 }
 
+/// Refusal of an `i8` selection outside the families that produce it. Every other
+/// family's reply code may treat `SparkReplyFormat::I8` as unreachable behind it.
+pub const I8_FAMILIES: &str = "SPARK_PREFILL_REPLY_FORMAT / SPARK_DECODE_REPLY_FORMAT = i8 is an Ergo reply format";
+
 impl SparkReplyFormats {
+    pub fn selects_i8(self) -> bool {
+        self.prefill == Some(SparkReplyFormat::I8) || self.decode == Some(SparkReplyFormat::I8)
+    }
+
+    /// `i8` replies exist only where partials are normalized after the reply (Ergo).
+    pub fn require_family(self, family: &str) -> Result<(), &'static str> {
+        if self.selects_i8() && family != "ergo" { Err(I8_FAMILIES) } else { Ok(()) }
+    }
+
     pub fn prefill(self, partial: bool) -> SparkReplyFormat {
         SparkReplyFormat::resolve(self.prefill, partial)
     }
@@ -75,6 +91,7 @@ impl SparkReplyFormat {
             Self::Bf16 => hidden.checked_mul(2),
             Self::Fp8 => hidden.checked_add(hidden / 32),
             Self::Nvfp4 => (hidden / 2).checked_add(hidden / 16),
+            Self::I8 => hidden.checked_add(hidden / 32)?.checked_add(hidden / 64),
         }
     }
 
@@ -103,6 +120,7 @@ impl fmt::Display for SparkReplyFormat {
             Self::Bf16 => "bf16",
             Self::Fp8 => "fp8",
             Self::Nvfp4 => "nvfp4",
+            Self::I8 => "i8",
         })
     }
 }
@@ -113,7 +131,8 @@ impl FromStr for SparkReplyFormat {
             "bf16" => Ok(Self::Bf16),
             "fp8" => Ok(Self::Fp8),
             "nvfp4" => Ok(Self::Nvfp4),
-            _ => Err("Spark reply format must be bf16, fp8 or nvfp4"),
+            "i8" => Ok(Self::I8),
+            _ => Err("Spark reply format must be bf16, fp8, nvfp4 or i8"),
         }
     }
 }

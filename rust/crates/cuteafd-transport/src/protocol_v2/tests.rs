@@ -1838,8 +1838,8 @@ fn malformed_partial_region_data_is_refused() -> Result<()> {
     corrupt[header_len + 10] = 3;
     assert!(ExpertProtocolV2Request::decode(&corrupt).is_err(), "region 3");
     let mut corrupt = bytes.clone();
-    corrupt[46] = 3;
-    assert!(ExpertProtocolV2Request::decode(&corrupt).is_err(), "wide format 3");
+    corrupt[46] = 5;
+    assert!(ExpertProtocolV2Request::decode(&corrupt).is_err(), "wide format 5");
     // A request without the flag carrying region data or a wide format is refused.
     let mut plain_bytes = Vec::new();
     plain.encode_into(&mut plain_bytes)?;
@@ -1896,7 +1896,9 @@ fn partial_reply_payload_is_two_aligned_regions_with_stride_zero() -> Result<()>
     assert_eq!(row_scaled.layout(8, 8192)?.bytes, [0, 2 * 8 * 4624, 8 * 8448]);
     assert_eq!(PartialWire::from_u16(PartialWire::Nvfp4Row as u16)?, PartialWire::Nvfp4Row);
     assert_eq!(Some(PartialWire::Nvfp4Row.record_bytes(8192)), cuteafd_core::nvfp4_row::record_bytes(8192));
-    assert!(PartialWire::from_u16(4).is_err());
+    assert_eq!(PartialWire::from_u16(PartialWire::I8 as u16)?, PartialWire::I8);
+    assert_eq!(Some(PartialWire::I8.record_bytes(8192)), cuteafd_core::i8_row::record_bytes(8192));
+    assert!(PartialWire::from_u16(5).is_err());
     // A partial response has stride 0 and is never read per row.
     let mut response = ExpertProtocolV2Response::new_with_output_stride(42, 7, 13, 3, 4096, ExpertV2Dtype::Bf16,
         8192, ExpertProtocolV2Status::Ok, vec![0; 3 * 8192])?;

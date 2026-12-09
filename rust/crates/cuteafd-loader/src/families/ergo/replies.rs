@@ -13,16 +13,19 @@ pub enum PartialFormat {
     Bf16,
     Nvfp4,
     Fp8,
+    /// K1 v1 per-64 `i8` groups (`cuteafd_core::i8_row`).
+    I8,
 }
 
 impl PartialFormat {
     /// Bytes of one `width`-element partial record (`8192` -> BF16 `16384`, FP8 `8448`,
-    /// row-scaled NVFP4 `4624`).
+    /// `i8` `8576`, row-scaled NVFP4 `4624`).
     pub const fn row_bytes(self, width: usize) -> usize {
         match self {
             Self::Bf16 => width * 2,
             Self::Nvfp4 => width / 2 + width / 16 + cuteafd_core::nvfp4_row::ROW_SCALE_BYTES,
             Self::Fp8 => width + width / 32,
+            Self::I8 => width + width / 32 + width / 64,
         }
     }
 }
@@ -33,6 +36,7 @@ impl From<cuteafd_core::SparkReplyFormat> for PartialFormat {
             cuteafd_core::SparkReplyFormat::Bf16 => Self::Bf16,
             cuteafd_core::SparkReplyFormat::Fp8 => Self::Fp8,
             cuteafd_core::SparkReplyFormat::Nvfp4 => Self::Nvfp4,
+            cuteafd_core::SparkReplyFormat::I8 => Self::I8,
         }
     }
 }
@@ -43,6 +47,7 @@ impl From<PartialFormat> for cuteafd_core::SparkReplyFormat {
             PartialFormat::Bf16 => Self::Bf16,
             PartialFormat::Nvfp4 => Self::Nvfp4,
             PartialFormat::Fp8 => Self::Fp8,
+            PartialFormat::I8 => Self::I8,
         }
     }
 }
@@ -139,6 +144,8 @@ mod tests {
         assert_eq!(PartialFormat::Bf16.row_bytes(8192), 16384);
         assert_eq!(PartialFormat::Fp8.row_bytes(8192), 8448);
         assert_eq!(PartialFormat::Nvfp4.row_bytes(8192), 4624);
+        assert_eq!(Some(PartialFormat::I8.row_bytes(8192)), cuteafd_core::i8_row::record_bytes(8192));
+        assert_eq!(PartialFormat::from(SparkReplyFormat::I8), PartialFormat::I8);
         assert_eq!(cuteafd_core::nvfp4_row::record_bytes(8192), Some(4624));
 
         for prefill in [SparkReplyFormat::Bf16, SparkReplyFormat::Fp8, SparkReplyFormat::Nvfp4] {
