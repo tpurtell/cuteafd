@@ -417,7 +417,8 @@ these request values do not imply that a Planned checkpoint has a serving execut
 Inkling and Step-5 use the shared bundled PE tower runtime and image admission.
 Step-5 defaults to `VISION=auto`: joint admission selects a Spark-first packed
 owner with RTX fallback. `VISION=off` explicitly selects text-only operation.
-Inkling remains text-only by default while normal image answers are qualified (#1930).
+Inkling also defaults to `VISION=auto` for a bundled tower; use `VISION=off`
+for text-only qualification (#1930).
 Explicit `VISION=spark[:rank]` or `VISION=rtx[:gpu]` selects the jointly admitted packed owner;
 `VISION_REPLICAS=1..8` and `MEDIA_CACHE_BYTES` use the shared media options.
 Each tower has one weight arena and one scratch backing per replica; tensor
@@ -768,7 +769,9 @@ on MC checkpoints. `GQA_KV_CACHE` and `SWA_KV_CACHE` each default to `fp8` and
 independently accept `bf16` or `i8` (`i4` is refused). `ATTENTION_PLACEMENT`
 accepts `auto` or `heads` (`context` and `layers` are refused). `EMBEDDING`
 defaults to automatic GPU/host admission when unset and accepts explicit `gpu`
-or `host`. `DECODE_ROWS` accepts `auto` or an integer up to 64; `PREFILL_WAVES`
+or `host`. `DECODE_ROWS` accepts `auto` (64) or a positive integer up to 128
+on one or two RTX with matching exports, subject to the boot verify demand
+and lane member count. `PREFILL_WAVES`
 accepts `1` to `3`; `PREFILL_PACKING=unrestricted|exact` defaults to
 `unrestricted`. Ergo attests no coordinator or Spark expert packed-route cap,
 so `exact` packs nothing: each request prefills alone through its own
@@ -1835,9 +1838,15 @@ marks stay FP32. Tail copies include the scales byte-exactly.
 
 Media:
 
+For Kimi K3 / K3.1, Step-5, Inkling and MiniMax, `VISION=auto` admits the
+checkpoint's bundled still tower when present and supported by joint placement
+without reducing the KV pool below `KV_MIN_TOKENS` (Spark-first with RTX
+fallback). If the tower is absent or cannot be admitted, auto leaves it unloaded;
+explicit `VISION=off` always selects text-only operation.
+
 | Key | V4.1 | V4 | GLM 5.3 / ML4 | GLM Flash | MiMo | Qwen4 | Qwen dense | Kimi K3 | Step-5 | Muse | Inkling | Inkling Mini | Hy4-flash | Hy4 | MiniMax | ERNIE | Ergo | LFM3 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `VISION` | ✓ (`rtx`/`spark`; local is `rtx:0`) | ✓ | ✓ | ✓ (`auto` needs a template that can mark images) | ✓ | ✓ | ✓ (`auto`/`off`; auto starts none) | ✓ (`auto`/`off`; auto starts none) | ✓ (`auto`/`off`; auto starts none) | ✓ | `auto`/`off` (auto starts none) | ✓ (`auto`/`rtx`/`off`; bundled PE-Lang) | ✓ | ✓ | ✓ (`auto`/`off`; auto starts none) | `auto`/`off` (auto starts none) | `auto`/`off` (auto starts none) | `auto`/`off` (auto starts none) |
+| `VISION` | ✓ (`rtx`/`spark`; local is `rtx:0`) | ✓ | ✓ | ✓ (`auto` needs a template that can mark images) | ✓ | ✓ | ✓ (`auto`/`off`; auto starts none) | ✓ (`auto`: bundled tower if admitted) | ✓ (`auto`: bundled tower if admitted) | ✓ | ✓ (`auto`: bundled tower if admitted) | ✓ (`auto`/`rtx`/`off`; bundled PE-Lang) | ✓ | ✓ | ✓ (`auto`: bundled tower if admitted) | `auto`/`off` (auto starts none) | `auto`/`off` (auto starts none) | `auto`/`off` (auto starts none) |
 | `AUDIO` | `off` (default; no tower) | `auto`/`off` | `auto`/`off` | `auto`/`off` | `auto`/`off` | `auto`/`off` | `auto`/`off` (auto starts none) | `auto`/`off` (auto starts none) | `auto`/`off` (auto starts none) | `auto`/`off` | `auto`/`off` (auto starts none) | `auto`/`off` (auto starts none) | `auto`/`off` (auto starts none) | `auto`/`off` (auto starts none) | `auto`/`off` (auto starts none) | `auto`/`off` (auto starts none) | `auto`/`off` (auto starts none) | `auto`/`off` (auto starts none) |
 
 Native EXLR8 (`EXLR8_MANIFEST`): GLM 5.3/ML4, GLM Flash, and native EXLR8 v4
