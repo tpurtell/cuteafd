@@ -341,10 +341,23 @@ pub(crate) struct DraftArgs<'p> {
 
 /// Load the whole drafter on `device` (the head rank) into its own weight
 /// arena, with paged draft storage over the served context and its window.
+/// Every program, weight, plane and scratch allocation lands on the head
+/// rank whatever device earlier startup left current (TP2: GPU 1); the
+/// ambient device is restored on success and on error.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn load<'a>(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>,
     device: Device<'a>, stream: *mut c_void, args: DraftArgs<'_>, owners: &cuteafd_loader::placement::families::ergo::draft::DraftOwners,
     slots: usize, context: usize, target_tokens: usize, mask: Vec<u8>) -> Result<DsparkDrafter<'a>> {
+    device.run(|| load_on_home(library, programs, device, stream, args, owners, slots, context, target_tokens, mask))
+}
+
+/// [`load`]'s body; it refuses to run unless the head rank is current.
+#[allow(clippy::too_many_arguments)]
+fn load_on_home<'a>(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>,
+    device: Device<'a>, stream: *mut c_void, args: DraftArgs<'_>, owners: &cuteafd_loader::placement::families::ergo::draft::DraftOwners,
+    slots: usize, context: usize, target_tokens: usize, mask: Vec<u8>) -> Result<DsparkDrafter<'a>> {
+    let current = library.cuda_get_device()?;
+    ensure!(current == device.id, "Ergo drafter must load on its head rank GPU {}, not current GPU {current}", device.id);
     use crate::shared::{fp8_linear::{Fp8Rows, Fp8Scales}, memory::weight_arena::DeviceWeightArena,
         speculation::block_dspark};
     use cuteafd_loader::{families::glm5::draft_representation::GlmDraftRepresentation,
@@ -405,6 +418,35 @@ mod tests {
         let row = mask_row(&[1.0f32, -0.0].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
         assert_eq!(row, [0x80, 0x3f, 0x00, 0x80]);
         assert!(mask_row(&[0; 3]).is_err());
+    }
+
+    /// Review #1482 B3: the TP2 drafter loads in the head rank's device scope
+    /// (ambient GPU 0, home GPU 1), restores the ambient device after an error,
+    /// and the inner load refuses to run on any other current device.
+    #[test]
+    fn tp2_drafter_load_runs_on_the_head_rank_and_restores_the_ambient_device() -> Result<()> {
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let programs = library.programs()?;
+        let home = Device { library: &library, id: 1 };
+        let missing = tempfile::tempdir()?;
+        let args = DraftArgs { snapshot: missing.path(), kv_cache: cuteafd_core::GqaPlaneKvLayout::Fp8, fp8: false };
+        let owners = cuteafd_loader::placement::families::ergo::draft::DraftOwners {
+            home: 1, weights: 0, kv_planes: Vec::new(), page_tables: 0, workspace: Vec::new(), landing: 0,
+            staging: Vec::new(), taps_prefill: Vec::new(), taps_decode: 0, input: Vec::new(), input_upload: 0,
+        };
+        library.cuda_set_device(0)?;
+        // Scoped: the head-rank check passes and the load fails later, on the empty snapshot.
+        let error = load(&library, &programs, home, std::ptr::null_mut(), args, &owners, 1, 1024, 1024, Vec::new())
+            .err().context("an empty snapshot cannot load")?;
+        assert!(!format!("{error:#}").contains("head rank GPU"), "{error:#}");
+        assert_eq!(library.cuda_get_device()?, 0, "the ambient device is restored after an error");
+        // Unscoped: the body refuses before touching anything.
+        let error = load_on_home(&library, &programs, home, std::ptr::null_mut(), args, &owners, 1, 1024, 1024,
+            Vec::new()).err().context("an unscoped load must refuse")?;
+        assert!(format!("{error:#}").contains("must load on its head rank GPU 1, not current GPU 0"), "{error:#}");
+        assert_eq!(library.cuda_get_device()?, 0);
+        Ok(())
     }
 
     #[test]
