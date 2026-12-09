@@ -1038,6 +1038,8 @@ WORKER_LEASE_ENV = {
 
 def test_v4_live_planners_are_explicit_full_tier_requirements():
     assert set(gate.LIVE_PLANNERS) <= set(gate.FULL_TESTS)
+    for sms in (188, 170):
+        assert f'families::deepseek_v4::placement_tests::planner_equals_runtime_deepseek_v4_sm{sms}' in gate.LIVE_PLANNERS
     assert 'families::deepseek_v4::placement_tests::planner_equals_runtime_deepseek_v4_measured' in gate.LIVE_PLANNERS
     assert 'serving_capacity::v4_placement::tp2_tests::real_tp2_costs_match_catalog_reference' in gate.LIVE_PLANNERS
 

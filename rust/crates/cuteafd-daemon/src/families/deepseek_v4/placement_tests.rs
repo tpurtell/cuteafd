@@ -1,4 +1,4 @@
-//! `planner_equals_runtime_deepseek_v4`: `cuteafd plan --layout` and
+//! `planner_equals_runtime_deepseek_v4_sm188` / `_sm170`: `cuteafd plan --layout` and
 //! serve-dsv4's admission build their placement requests on separate paths
 //! (planned charges vs one measured sample per GPU) and must solve to the
 //! same placement. The runtime side runs serve-dsv4's own `admission::inputs`
@@ -675,17 +675,37 @@ fn equality_input_refuses_missing_or_truncated_shards() {
 /// and physical-card recipes for 188 and 170 SMs. Missing inputs fail the
 /// full CPU tier; the default cpu-gate explicitly excludes live tests.
 #[test]
-fn planner_equals_runtime_deepseek_v4() {
+fn planner_equals_runtime_deepseek_v4_sm188() {
+    run_live_v4_equality(188, "families::deepseek_v4::placement_tests::planner_equals_runtime_deepseek_v4_sm188");
+}
+
+#[test]
+fn planner_equals_runtime_deepseek_v4_sm170() {
+    run_live_v4_equality(170, "families::deepseek_v4::placement_tests::planner_equals_runtime_deepseek_v4_sm170");
+}
+
+fn run_live_v4_equality(sms: u32, test_name: &str) {
     const CHILD: &str = "CUTEAFD_V4_EQUALITY_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        // Bound real-checkpoint/FUSE work without dropping any of the 160 cases.
+    let marker = sms.to_string();
+    if let Some(child) = std::env::var_os(CHILD) {
+        assert_eq!(child, marker.as_str(), "wrong V4 equality child architecture");
+    } else {
+        // The nextest memory-heavy group serializes the sweeps across
+        // processes. Also serialize their parents in cargo test's fallback
+        // runner: each child retains both checkpoint catalogs.
+        static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Bound each independent 80-case architecture sweep to the existing
+        // deadline (time waiting for the lock/group is not child work).
         let started = std::time::Instant::now();
         let output = std::process::Command::new("timeout").args(["--kill-after=5s", "300s"])
             .arg(std::env::current_exe().unwrap())
-            .args(["--exact", "families::deepseek_v4::placement_tests::planner_equals_runtime_deepseek_v4",
-                "--nocapture", "--test-threads=1"])
-            .env(CHILD, "1").output().unwrap();
-        assert!(output.status.success(),
+            .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
+            .env(CHILD, &marker).output().unwrap();
+        // A stale exact test ID can exit successfully with zero tests; require
+        // the architecture-specific case-count witness as well as exit zero.
+        assert!(output.status.success() && String::from_utf8_lossy(&output.stderr)
+            .contains(&format!("live V4 equality: sm{sms} 80 cases in ")),
             "V4 equality gate failed after {:?}: status={} HOME={:?} HF_HOME={:?} CUTEAFD_V4_PLACEMENT_INPUTS={:?}\n{}\n{}",
             started.elapsed(), output.status, std::env::var_os("HOME"), std::env::var_os("HF_HOME"),
             std::env::var_os("CUTEAFD_V4_PLACEMENT_INPUTS"), String::from_utf8_lossy(&output.stdout),
@@ -706,7 +726,8 @@ fn planner_equals_runtime_deepseek_v4() {
     let flash = Shared::open(&flash).unwrap();
     eprintln!("live V4 equality: opening Pro checkpoint {} after {:?}", pro.display(), sweep_started.elapsed());
     let pro = Shared::open(&pro).unwrap();
-    {
+    // Preserve the original SM188-only Pro graph reserve witness once.
+    if sms == 188 {
         let manifest = inputs.join("pro-2-1048576/PROGRAMS.json");
         let case = Case { snapshot: &pro.input.checkpoint().snapshot, manifest: &manifest, rtx: 2, sparks: 6,
             context: 1_048_576, budget, physical_sms: Some(188), onboard: Some(OnboardSetting::Layers(16)),
@@ -742,55 +763,53 @@ fn planner_equals_runtime_deepseek_v4() {
     }
     eprintln!("live V4 equality: checkpoints ready after {:?}", sweep_started.elapsed());
     let mut failures = Vec::new();
-    for sms in [188, 170] {
-        let mut cases = 0;
-        for context in [131_072u64, 1_048_576] {
-            for (model, shared, rtx, sparks) in [("flash", &flash, 1, 2), ("flash", &flash, 2, 4),
-                ("pro", &pro, 1, 4), ("pro", &pro, 2, 6)] {
-                let snapshot: &Path = &shared.input.checkpoint().snapshot;
-                let manifest = inputs.join(format!("{model}-{rtx}-{context}/PROGRAMS.json"));
-                for onboard in [None, Some(OnboardSetting::Auto), Some(OnboardSetting::Layers(0)),
-                    Some(OnboardSetting::Layers(1)), Some(OnboardSetting::Layers(2))] {
-                    for asymmetric in [false, true] {
-                        let case = Case { snapshot, manifest: &manifest, rtx, sparks, context, budget,
-                            onboard, dspark: true, tp2_draft: rtx == 2, exchange_f32: asymmetric,
-                            peer_budget: asymmetric.then_some(budget - (2 << 30)), physical_sms: Some(sms), attention: None };
-                        eprintln!("live V4 equality: starting case {} after {:?}: sm{sms} {model} rtx{rtx} {context} {onboard:?} asym={asymmetric}",
-                            cases + 1, sweep_started.elapsed());
-                        let label = format!("sm{sms} {model} rtx{rtx} {context} {onboard:?} asym={asymmetric}");
-                        // Run the complete matrix even when one case fails; retain every diagnostic.
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            let placement = assert_equal(shared, &case, &label);
-                            if rtx == 2 {
-                                assert!(placement.expert_ranges.iter().all(|r| r.layers == 0));
-                                assert_eq!(placement.tp2.map_or(0, |t| t.layers), placement.onboard_layers);
-                                assert_eq!(placement.expert_ranges[1].peak_bytes, 0);
-                                if placement.onboard_layers > 0 {
-                                    assert_eq!(placement.expert_ranges[0].peak_bytes, 0);
-                                    if onboard.is_none() || onboard == Some(OnboardSetting::Auto) {
-                                        // An unbounded KV max grows the pool past the target
-                                        // into the memory the layout leaves; `assert_equal`
-                                        // already pins the exact plan/runtime extent.
-                                        assert!(placement.pool_tokens >= 2 << 20,
-                                            "automatic pool {} below the 2M target", placement.pool_tokens);
-                                    }
+    let mut cases = 0;
+    for context in [131_072u64, 1_048_576] {
+        for (model, shared, rtx, sparks) in [("flash", &flash, 1, 2), ("flash", &flash, 2, 4),
+            ("pro", &pro, 1, 4), ("pro", &pro, 2, 6)] {
+            let snapshot: &Path = &shared.input.checkpoint().snapshot;
+            let manifest = inputs.join(format!("{model}-{rtx}-{context}/PROGRAMS.json"));
+            for onboard in [None, Some(OnboardSetting::Auto), Some(OnboardSetting::Layers(0)),
+                Some(OnboardSetting::Layers(1)), Some(OnboardSetting::Layers(2))] {
+                for asymmetric in [false, true] {
+                    let case = Case { snapshot, manifest: &manifest, rtx, sparks, context, budget,
+                        onboard, dspark: true, tp2_draft: rtx == 2, exchange_f32: asymmetric,
+                        peer_budget: asymmetric.then_some(budget - (2 << 30)), physical_sms: Some(sms), attention: None };
+                    eprintln!("live V4 equality: starting case {} after {:?}: sm{sms} {model} rtx{rtx} {context} {onboard:?} asym={asymmetric}",
+                        cases + 1, sweep_started.elapsed());
+                    let label = format!("sm{sms} {model} rtx{rtx} {context} {onboard:?} asym={asymmetric}");
+                    // Run the complete matrix even when one case fails; retain every diagnostic.
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let placement = assert_equal(shared, &case, &label);
+                        if rtx == 2 {
+                            assert!(placement.expert_ranges.iter().all(|r| r.layers == 0));
+                            assert_eq!(placement.tp2.map_or(0, |t| t.layers), placement.onboard_layers);
+                            assert_eq!(placement.expert_ranges[1].peak_bytes, 0);
+                            if placement.onboard_layers > 0 {
+                                assert_eq!(placement.expert_ranges[0].peak_bytes, 0);
+                                if onboard.is_none() || onboard == Some(OnboardSetting::Auto) {
+                                    // An unbounded KV max grows the pool past the target
+                                    // into the memory the layout leaves; `assert_equal`
+                                    // already pins the exact plan/runtime extent.
+                                    assert!(placement.pool_tokens >= 2 << 20,
+                                        "automatic pool {} below the 2M target", placement.pool_tokens);
                                 }
-                            } else { assert!(placement.tp2.is_none()); }
-                        }));
-                        cases += 1;
-                        if let Err(payload) = result {
-                            let message = payload.downcast_ref::<String>().map(String::as_str)
-                                .or_else(|| payload.downcast_ref::<&str>().copied())
-                                .unwrap_or("non-string panic payload");
-                            failures.push(format!("case {cases}: {label}\n{message}"));
-                        }
+                            }
+                        } else { assert!(placement.tp2.is_none()); }
+                    }));
+                    cases += 1;
+                    if let Err(payload) = result {
+                        let message = payload.downcast_ref::<String>().map(String::as_str)
+                            .or_else(|| payload.downcast_ref::<&str>().copied())
+                            .unwrap_or("non-string panic payload");
+                        failures.push(format!("case {cases}: {label}\n{message}"));
                     }
                 }
             }
         }
-        assert_eq!(cases, 80);
-        eprintln!("live V4 equality: sm{sms} {cases} cases in {:?}", sweep_started.elapsed());
     }
+    assert_eq!(cases, 80);
+    eprintln!("live V4 equality: sm{sms} {cases} cases in {:?}", sweep_started.elapsed());
     assert!(failures.is_empty(), "{} V4 equality cases failed:\n{}", failures.len(), failures.join("\n\n"));
 }
 
@@ -908,7 +927,7 @@ fn measured_fixture_replays_pending_code_without_changing_raw_sample() {
 
 const MIB: u64 = 1 << 20;
 
-/// `planner_equals_runtime_deepseek_v4` against measured inventories: the
+/// The live V4 equality sweep against measured inventories: the
 /// runtime side solves from the free bytes a real launch sampled (not the
 /// planner's own loaded bytes), and the planner, at the same CUDA total, must
 /// predict that sample within 64 MiB per GPU and resolve the same placement

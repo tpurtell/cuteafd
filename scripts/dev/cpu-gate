@@ -219,7 +219,8 @@ import gate_privacy as privacy  # noqa: E402
 BUILDS = cuteafd_paths.builds_root(REPO)
 GATE_REQUIREMENTS = REPO / 'scripts/dev/gate-requirements.txt'
 # Real-checkpoint V4 placement tests: minutes each, need sparknest snapshots.
-LIVE_PLANNERS = ('families::deepseek_v4::placement_tests::planner_equals_runtime_deepseek_v4',
+LIVE_PLANNERS = ('families::deepseek_v4::placement_tests::planner_equals_runtime_deepseek_v4_sm188',
+                 'families::deepseek_v4::placement_tests::planner_equals_runtime_deepseek_v4_sm170',
                  'families::deepseek_v4::placement_tests::planner_equals_runtime_deepseek_v4_missing_tp2_package',
                  'families::deepseek_v4::placement_tests::planner_equals_runtime_deepseek_v4_measured',
                  'serving_capacity::v4_placement::tp2_tests::real_tp2_costs_match_catalog_reference')

@@ -3,6 +3,7 @@
 # raptor). Serve dry runs spawn a coordinator and expertd ranks over the CPU fixture
 # (3-6 GiB per test); the MiMo audio push test mounts real host weights (~7-8 GiB);
 # the fixture's no-host-RAM guard would hold 2 GiB if what it guards regressed.
+# The live V4 equality children each retain both checkpoint catalogs.
 # Default-profile overrides apply to every profile, the cpu-gate ones included.
 [test-groups]
 memory-heavy = { max-threads = 1 }
@@ -10,7 +11,9 @@ memory-heavy = { max-threads = 1 }
 [[profile.default.overrides]]
 filter = '''test(/::dry_run_tests::/)
   | test(=shared::vision::push::tests::mimo_fp32_audio_plan_pushes_codebooks_and_widens_bounded_matrices)
-  | test(=native_library_lifetime_fixture::device_free_tests::untouched_fake_device_memory_costs_no_host_ram)'''
+  | test(=native_library_lifetime_fixture::device_free_tests::untouched_fake_device_memory_costs_no_host_ram)
+  | test(=families::deepseek_v4::placement_tests::planner_equals_runtime_deepseek_v4_sm188)
+  | test(=families::deepseek_v4::placement_tests::planner_equals_runtime_deepseek_v4_sm170)'''
 test-group = 'memory-heavy'
 
 [profile.cpu-gate]
