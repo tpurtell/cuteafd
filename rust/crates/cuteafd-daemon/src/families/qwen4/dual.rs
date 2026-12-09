@@ -2,6 +2,7 @@
 use super::{admission, attention_plan, engine, ple, required_fp8_programs, weights, EngineArgs, Opened};
 use anyhow::{ensure, Context, Result};
 use crate::shared::memory::device::{Device, Stream};
+use cuteafd_loader::families::qwen4::resident::Fp8Projections;
 use cuteafd_loader::placement::{families::qwen4, GpuBudget, LayerMode, Onboard};
 
 impl Opened {
@@ -138,7 +139,7 @@ impl Opened {
             "Qwen dual solved owners differ from the planned arena cut");
         let streams = [std::rc::Rc::new(Stream::new(devices[0])?), std::rc::Rc::new(Stream::new(devices[1])?)];
         let loader = weights::Qwen4Loader { library: &self.library, checkpoint: &self.checkpoint,
-            fp8_decode: args.fp8_decode, fp8_scales: args.fp8_scales, stream: streams[0].raw,
+            fp8_projections: Fp8Projections::uniform(args.fp8_decode), fp8_scales: args.fp8_scales, stream: streams[0].raw,
             dense: std::rc::Rc::new(crate::shared::experts::rtx::dense::DenseLoad::mount(&self.library)), arenas: None };
         let ranks = [(devices[0], streams[0].raw), (devices[1], streams[1].raw)];
         let loader = loader.with_arenas(&self.cfg, &owners, &ranks, mtp, args.mtp_fp8_head,
@@ -179,10 +180,10 @@ impl Opened {
                     }, |name, bytes| loader.embedding_allocation(name, bytes))?
             }
         };
-        let (projections, head) = model.check_single_residency(args.fp8_decode, args.mtp_fp8_head)?;
+        let (projections, head) = model.check_single_residency(Fp8Projections::uniform(args.fp8_decode), args.mtp_fp8_head)?;
         let expected = cuteafd_loader::families::qwen4::resident::resident_bytes(&self.cfg, layers, mtp,
             cuteafd_loader::families::qwen4::resident::Qwen4Representation {
-                fp8_projections: args.fp8_decode, fp8_head: args.mtp_fp8_head });
+                fp8_projections: Fp8Projections::uniform(args.fp8_decode), fp8_head: args.mtp_fp8_head });
         ensure!(projections == expected.projections && head == expected.head,
             "Qwen dual selectable weight residency disagrees with admission");
         let ple = match self.cfg.ple_layers.first().copied().filter(|&layer| layer < layers) {

@@ -211,10 +211,10 @@ const GIB: f64 = (1u64 << 30) as f64;
 /// The selectable resident representations (serve-qwen4 `--fp8-decode`, `--mtp-fp8-head`):
 /// one format per weight, never BF16 plus an FP8 copy.
 fn representation_notes(cfg: &Qwen4Config) -> Vec<String> {
-    use crate::families::qwen4::resident::{resident_bytes, Qwen4Representation};
+    use crate::families::qwen4::resident::{resident_bytes, Fp8Projections, Qwen4Representation};
 
     let mtp = cfg.mtp_layers > 0;
-    let all = resident_bytes(cfg, cfg.layers, mtp, Qwen4Representation { fp8_projections: true, fp8_head: true });
+    let all = resident_bytes(cfg, cfg.layers, mtp, Qwen4Representation { fp8_projections: Fp8Projections::ALL, fp8_head: true });
     let gib = |bytes: usize| bytes as f64 / GIB;
     vec![
         format!("GDN/attention in-out projections ({} layers{}): checkpoint BF16 {:.2} GiB resident by default; \
