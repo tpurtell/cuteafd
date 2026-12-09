@@ -493,6 +493,25 @@ fn spark_slot_io_bytes(cfg: &Qwen4Config, rows: usize) -> Result<(u64, u64, u64,
     Ok((hidden, output, routes, staging))
 }
 
+/// Pure policy around the unchanged measured-selection predicate. Deliberately keep
+/// the Auto-only exact-packing restriction and all existing shape prerequisites.
+fn live_core_reason(shape: &Shape, mode: crate::serving_capacity::decode_graph_buckets::BucketsMode,
+    exact_packing: bool, vision_off: bool, live_exports: bool,
+    measured: impl FnOnce() -> Result<crate::serving_capacity::decode_graph_buckets::BucketReason>,
+    reserve: impl FnOnce() -> Result<u64>) -> Result<crate::serving_capacity::decode_graph_buckets::BucketReason> {
+    use crate::serving_capacity::decode_graph_buckets::{BucketReason, BucketsMode};
+    if mode == BucketsMode::Off { return Ok(BucketReason::ExplicitOff); }
+    if !shape.graphs { return Ok(BucketReason::GraphsDisabled); }
+    if !vision_off { return Ok(BucketReason::VisionNotOff); }
+    if shape.kv_format.bms_layout().is_some() { return Ok(BucketReason::BmsUnqualified); }
+    if shape.embedding_home != EmbeddingHome::Device(0) { return Ok(BucketReason::HostEmbedding); }
+    if mode == BucketsMode::Auto && !exact_packing { return Ok(BucketReason::PrefillPackingNotExact); }
+    if !live_exports { return Ok(BucketReason::MissingLiveExports); }
+    let reason = measured()?;
+    if reason == BucketReason::Qualified && reserve()? == 0 { return Ok(BucketReason::ZeroReserve); }
+    Ok(reason)
+}
+
 impl Model {
     pub fn open(snapshot: &Path) -> Result<Self> {
         let headers = Checkpoint::open_complete_headers(snapshot)?;
@@ -512,40 +531,45 @@ impl Model {
     /// Only this checkpoint, SM120 selected objects and capture geometry have a live census.
     /// Resolve Auto against the same sealed object set and owner used to price the graph reserve.
     pub fn resolve_live_core(&self, shape: &mut Shape, mode: crate::serving_capacity::decode_graph_buckets::BucketsMode,
-        exact_packing: bool, vision_off: bool, expert: &ExpertPrograms, core: &CorePrograms) -> Result<()> {
-        use crate::serving_capacity::decode_graph_buckets::BucketsMode;
-        shape.live_core = match mode {
-            BucketsMode::Off => false,
-            BucketsMode::On => {
-                ensure!(shape.embedding_home == EmbeddingHome::Device(0),
-                    "Qwen4 MoE host embedding has no qualified live graph owner");
-                ensure!(vision_off, "Qwen4 MoE live decode requires explicit vision off");
-                ensure!(shape.kv_format.bms_layout().is_none(), "Qwen4 MoE BMS live decode is unqualified");
-                true
-            },
-            BucketsMode::Auto if vision_off && exact_packing && core.live => {
-                let candidate = Shape { live_core: true, ..shape.clone() };
-                self.measured_live_owner(&candidate, expert, core)?
-            }
-            BucketsMode::Auto => false,
-        };
-        Ok(())
+        exact_packing: bool, vision_off: bool, expert: &ExpertPrograms, core: &CorePrograms)
+        -> Result<crate::serving_capacity::decode_graph_buckets::BucketReason> {
+        use crate::serving_capacity::decode_graph_buckets::{BucketReason, BucketsMode};
+        let candidate = Shape { live_core: true, ..shape.clone() };
+        let reason = live_core_reason(&candidate, mode, exact_packing, vision_off, core.live,
+            || self.measured_live_reason(&candidate, expert, core),
+            || Ok(crate::serving_capacity::qwen_graphs::qwen4_moe_live_resolve_reserve(
+                QwenGraphShapeKey::Single0Spark, 0)?.bytes))?;
+        if mode == BucketsMode::On && reason != BucketReason::Qualified {
+            anyhow::bail!("{}", reason.detail());
+        }
+        shape.live_core = reason == BucketReason::Qualified;
+        Ok(reason)
     }
 
-    fn measured_live_owner(&self, shape: &Shape, expert: &ExpertPrograms, core: &CorePrograms) -> Result<bool> {
+    fn measured_live_reason(&self, shape: &Shape, expert: &ExpertPrograms, core: &CorePrograms)
+        -> Result<crate::serving_capacity::decode_graph_buckets::BucketReason> {
+        use crate::serving_capacity::decode_graph_buckets::BucketReason;
         if shape.embedding_home != EmbeddingHome::Device(0) || shape.rtx != 1 || shape.sparks != 0 || shape.mtp || !shape.graphs
             || shape.decode_rows != DECODE_ROWS || shape.kv_format != GqaRowServingLayout::Fp8
             || !shape.separate_prefill_slot || shape.prefill_rows != 128 || shape.prefill_waves != 1
             || shape.sequences != 8 || shape.context_pin != Some(8192) || shape.pool_pin != Some(32_768)
             || self.headers.view.as_ref().is_some_and(|v| v.mode() != crate::plan::checkpoint::CoreView::Original)
         {
-            return Ok(false);
+            return Ok(BucketReason::UnsupportedShape);
         }
         let selected = self.selected_programs(shape, expert, core, 0)?;
-        if !core.has_measured_live_selection(&selected) { return Ok(false); }
+        if !core.has_measured_live_selection(&selected) { return Ok(BucketReason::UnmeasuredSelection); }
         let config = fs::read(self.headers.snapshot.join("config.json")).context("live census checkpoint config")?;
-        Ok(format!("{:x}", Sha256::digest(&config)) == "fd8c8182b75563f52bec557fabaa54b451dbb2a34ae80e2d641cf1c3ea51e70f"
-            && serde_json::from_slice::<serde_json::Value>(&config)? == self.headers.config)
+        let parsed: serde_json::Value = serde_json::from_slice(&config)?;
+        Ok(if format!("{:x}", Sha256::digest(&config)) == "fd8c8182b75563f52bec557fabaa54b451dbb2a34ae80e2d641cf1c3ea51e70f"
+            && parsed == self.headers.config {
+            BucketReason::Qualified
+        } else { BucketReason::CheckpointMismatch })
+    }
+
+    fn measured_live_owner(&self, shape: &Shape, expert: &ExpertPrograms, core: &CorePrograms) -> Result<bool> {
+        Ok(self.measured_live_reason(shape, expert, core)?
+            == crate::serving_capacity::decode_graph_buckets::BucketReason::Qualified)
     }
 
     pub fn max_context(&self) -> u64 {
@@ -3454,6 +3478,43 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[test]
+    fn bucket_resolution_labels_qwen_admission_and_zero_reserve() -> Result<()> {
+        use crate::serving_capacity::decode_graph_buckets::{BucketReason as R, BucketsMode as M};
+        let (_dir, expert, core, model) = fixture()?;
+        let mut shape = text(1, 0, Some(40), false, 128, 1, GqaRowServingLayout::Fp8);
+        shape.graphs = true;
+        // Real receipt without live exports, exact-packing gate, and requested vision.
+        for (mode, packing, vision, expected) in [
+            (M::Off, true, true, R::ExplicitOff),
+            (M::Auto, false, true, R::PrefillPackingNotExact),
+            (M::Auto, true, false, R::VisionNotOff),
+            (M::Auto, true, true, R::MissingLiveExports),
+        ] {
+            assert_eq!(model.resolve_live_core(&mut shape, mode, packing, vision, &expert, &core)?, expected);
+            assert!(!shape.live_core);
+        }
+        assert!(model.resolve_live_core(&mut shape, M::On, true, true, &expert, &core).is_err());
+        // Deterministic pure reserve inputs: no process-env mutation, no fabricated
+        // physical census. Only a qualified predicate checks the live reserve.
+        let decide = |reason, bytes| live_core_reason(&shape, M::Auto, true, true, true,
+            || Ok(reason), || Ok(bytes));
+        assert_eq!(decide(R::Qualified, 0)?, R::ZeroReserve);
+        assert_eq!(decide(R::Qualified, 122 << 20)?, R::Qualified);
+        assert_eq!(live_core_reason(&shape, M::Auto, true, true, true,
+            || Ok(R::UnmeasuredSelection), || panic!("stale selection cannot borrow a live reserve"))?, R::UnmeasuredSelection);
+        assert!(live_core_reason(&shape, M::Auto, true, true, true,
+            || anyhow::bail!("bad receipt"), || unreachable!()).is_err());
+        assert!(live_core_reason(&shape, M::Auto, true, true, true,
+            || Ok(R::Qualified), || anyhow::bail!("invalid reserve")).is_err());
+        shape.kv_format = GqaRowServingLayout::ALL.iter().copied().find(|layout| layout.bms_layout().is_some()).unwrap();
+        assert_eq!(model.resolve_live_core(&mut shape, M::Auto, true, true, &expert, &core)?, R::BmsUnqualified);
+        shape.graphs = false;
+        assert_eq!(model.resolve_live_core(&mut shape, M::Auto, true, true, &expert, &core)?, R::GraphsDisabled);
+        Ok(())
+    }
+
+
     /// Run against the packaged role and published checkpoint after the CPU-only native build.
     #[test]
     #[ignore = "requires a sealed SM120 live coordinator role and Qwen4-35B-A3B-FP8 checkpoint"]
@@ -3488,9 +3549,10 @@ pub(crate) mod tests {
                     code.push(live.module_bytes());
                 }
                 use crate::serving_capacity::decode_graph_buckets::BucketsMode;
+                let measured = model.measured_live_owner(&s, &expert, &core)?;
                 for (mode, exact_packing, expected) in [
-                    (BucketsMode::Auto, true, rtx == 1 && layout == GqaRowServingLayout::Fp8),
-                    (BucketsMode::Auto, false, false), (BucketsMode::Off, true, false), (BucketsMode::On, true, true),
+                    (BucketsMode::Auto, true, measured),
+                    (BucketsMode::Auto, false, false), (BucketsMode::Off, true, false),
                 ] {
                     let mut shape = s.clone();
                     model.resolve_live_core(&mut shape, mode, exact_packing, true, &expert, &core)?;
@@ -3499,10 +3561,12 @@ pub(crate) mod tests {
                     assert!(!shape.live_core, "an Auto encoder must not change the exact owner on Off fallback");
                     assert!(model.resolve_live_core(&mut shape, BucketsMode::On, true, false, &expert, &core).is_err());
                 }
+                let mut requested_on = s.clone();
+                assert_eq!(model.resolve_live_core(&mut requested_on, BucketsMode::On, true, true, &expert, &core).is_ok(), measured);
                 let budgets = sampled_budgets(&s);
                 let forecast = QwenMoe::new(&model, &s, forecast_budgets(&budgets), &expert, &core, code.clone(), BlasHead::TensorLt)?;
                 let recipe = QwenMoe::new(&model, &s, budgets, &expert, &core, code, BlasHead::TensorLt)?;
-                if rtx == 1 && layout == GqaRowServingLayout::Fp8 {
+                if measured {
                     let admitted = recipe.admit()?;
                     for plan in [&admitted, &forecast.forecast()?] {
                         let owners: Vec<_> = plan.facts.allowances.iter().filter(|a| graph_reserve::is_source(&a.source)).collect();

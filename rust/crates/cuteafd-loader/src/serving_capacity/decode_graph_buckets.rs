@@ -84,6 +84,56 @@ impl std::str::FromStr for BucketsMode {
     }
 }
 
+/// Stable reason for the effective bucket route, shared by placement and startup.
+/// This is admission telemetry, not a new qualification or memory policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BucketReason {
+    ExplicitOff,
+    GraphsDisabled,
+    ZeroReserve,
+    VisionNotOff,
+    PrefillPackingNotExact,
+    BmsUnqualified,
+    UnsupportedShape,
+    HostEmbedding,
+    MissingLiveExports,
+    UnmeasuredSelection,
+    CheckpointMismatch,
+    FamilyUnqualified,
+    Ineligible,
+    ThresholdMismatch,
+    Qualified,
+    DiagnosticTrial,
+}
+
+impl BucketReason {
+    /// Public detail is deliberately static: no model paths, prompts or credentials.
+    pub fn detail(self) -> &'static str {
+        match self {
+            Self::ExplicitOff => "bucketed decode explicitly disabled",
+            Self::GraphsDisabled => "requires --decode-graphs true",
+            Self::ZeroReserve => "requires a non-zero GPU_GRAPH_RESERVE (a zero reserve runs decode eagerly)",
+            Self::VisionNotOff => "Qwen4 MoE live decode requires explicit vision off",
+            Self::PrefillPackingNotExact => "Qwen4 MoE auto requires exact prefill packing",
+            Self::BmsUnqualified => "Qwen BMS live decode is unqualified",
+            Self::UnsupportedShape => "Qwen4 MoE decode-graph working set is uncalibrated (T1): unsupported shape",
+            Self::HostEmbedding => "Qwen4 MoE host embedding has no qualified live graph owner",
+            Self::MissingLiveExports => "requires zero-waste *_live decode programs/ABI",
+            Self::UnmeasuredSelection => "Qwen4 MoE decode-graph working set is uncalibrated (T1): selected objects differ",
+            Self::CheckpointMismatch => "Qwen4 MoE decode-graph working set is uncalibrated (T1): checkpoint differs",
+            Self::FamilyUnqualified => "live decode has not been qualified for this launch",
+            Self::Ineligible => "live decode is unsupported for this launch",
+            Self::ThresholdMismatch => "live bucket ladder straddles a route threshold",
+            Self::Qualified => "live decode admission and thresholds qualified",
+            Self::DiagnosticTrial => "private golden graph-census trial only",
+        }
+    }
+    pub fn active(self) -> bool {
+        matches!(self, Self::Qualified | Self::DiagnosticTrial)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -63,6 +63,9 @@ pub(crate) struct ServeArgs {
     /// Resolved global vision policy, assigned before dispatch.
     #[arg(skip = cuteafd_loader::plan::MediaMode::Auto)]
     pub vision: cuteafd_loader::plan::MediaMode,
+    /// Original operator vision policy, when the launcher selected a concrete encoder.
+    #[arg(long, hide = true)]
+    pub requested_vision: Option<cuteafd_loader::plan::MediaMode>,
     /// Host embedding-cache quota; default min(8 GiB, 5% RAM).
     #[arg(long, value_parser = crate::shared::prefix::parse_bytes)]
     pub media_cache_bytes: Option<u64>,
@@ -86,6 +89,19 @@ fn model_id(snapshot: &std::path::Path) -> Option<String> {
         let (org, model) = name.split_once("--")?;
         Some(format!("{org}/{model}"))
     })
+}
+
+/// A launcher may refine Auto or an unpinned encoder to the selected concrete
+/// placement, but cannot turn an explicit non-Off intent into an Off intent.
+pub(crate) fn requested_vision_off(vision: cuteafd_loader::plan::MediaMode, requested: Option<cuteafd_loader::plan::MediaMode>) -> Result<bool> {
+    use cuteafd_loader::plan::MediaMode;
+    let intent = requested.unwrap_or(vision);
+    anyhow::ensure!(match (intent, vision) {
+        (MediaMode::Auto, _) => true,
+        (MediaMode::Rtx(None), MediaMode::Rtx(_)) | (MediaMode::Spark(None), MediaMode::Spark(_)) => true,
+        (intent, resolved) => intent == resolved,
+    }, "requested vision policy disagrees with the resolved encoder placement");
+    Ok(intent == MediaMode::Off)
 }
 
 pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
@@ -128,6 +144,7 @@ pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
     let stats = Arc::new(Mutex::new(serde_json::Value::Null));
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let mut engine_args = args.engine.clone();
+    engine_args.requested_vision_off = requested_vision_off(args.vision, args.requested_vision)?;
     engine_args.slots = cuteafd_core::concurrency::state_slots(args.max_sequences as u64) as usize;
     let decode_rows = engine_args.resolved_decode_rows_for(family, args.max_sequences as u64)?;
     cuteafd_bench::context::set_resolved("slots", &engine_args.slots.to_string());
@@ -223,18 +240,12 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
         let _ = ready.send(Err(anyhow::anyhow!("{error:#}")));
         return Ok(());
     }
-    // Qualification is text-only intent, not an Auto encoder's eventual fallback.
-    // The launcher preserves this decision when its encoder plan resolves Auto to Off.
-    if opened.cfg.architecture == Qwen4Architecture::Moe && vision != cuteafd_loader::plan::MediaMode::Off {
-        use crate::shared::decode_graph::DecodeGraphBuckets;
-        match args.decode_graph_buckets {
-            DecodeGraphBuckets::Auto => args.decode_graph_buckets = DecodeGraphBuckets::Off,
-            DecodeGraphBuckets::On => {
-                let _ = ready.send(Err(anyhow::anyhow!("Qwen4 MoE live decode requires explicit vision off")));
-                return Ok(());
-            }
-            DecodeGraphBuckets::Off => {}
-        }
+    // Keep Auto as the operator requested it. Qualification sees the original
+    // vision intent even if the launcher or encoder planner resolved Auto to Off.
+    if opened.cfg.architecture == Qwen4Architecture::Moe && !args.requested_vision_off
+        && args.decode_graph_buckets == crate::shared::decode_graph::DecodeGraphBuckets::On {
+        let _ = ready.send(Err(anyhow::anyhow!("Qwen4 MoE live decode requires explicit vision off")));
+        return Ok(());
     }
     args.serving_encoder = match super::media::ReadyVision::plan(
         &args, opened.cfg.architecture, vision, remote.as_ref(),
@@ -599,5 +610,25 @@ mod launch_argv_tests {
         let crate::cli::Commands::ServeQwen4(args) = cli.command else { panic!("expected ServeQwen4"); };
         assert_eq!(args.vision_peer_ranks.as_deref(), Some("2"));
         assert_eq!(args.media_cache_bytes, Some(0));
+    }
+}
+
+#[cfg(test)]
+mod bucket_vision_intent_tests {
+    use super::requested_vision_off;
+    use cuteafd_loader::plan::MediaMode::*;
+
+    #[test]
+    fn bucket_vision_intent_survives_encoder_fallback() -> anyhow::Result<()> {
+        assert!(!requested_vision_off(Off, Some(Auto))?);
+        assert!(!requested_vision_off(Rtx(Some(0)), Some(Auto))?);
+        assert!(!requested_vision_off(Spark(Some(1)), Some(Spark(None)))?);
+        assert!(requested_vision_off(Off, None)?);
+        assert!(!requested_vision_off(Auto, None)?);
+        assert!(requested_vision_off(Off, Some(Off))?);
+        assert!(requested_vision_off(Auto, Some(Off)).is_err());
+        assert!(requested_vision_off(Off, Some(Rtx(None))).is_err());
+        assert!(requested_vision_off(Rtx(Some(0)), Some(Rtx(Some(1)))).is_err());
+        Ok(())
     }
 }

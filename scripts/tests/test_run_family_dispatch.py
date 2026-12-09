@@ -3250,9 +3250,10 @@ def test_qwen_moe_auto_encoder_fallback_keeps_exact_graph_owner(tmp_path):
     assert result.returncode == 0, result.stderr
     plan_args = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
     serve = next(line for line in result.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
-    assert _kv_flag(plan_args, "--decode-graph-buckets") == "off"
-    assert _kv_flag(serve, "--decode-graph-buckets") == "off"
+    assert _kv_flag(plan_args, "--decode-graph-buckets") == "auto"
+    assert _kv_flag(serve, "--decode-graph-buckets") == "auto"
     assert _kv_flag(serve, "--vision") == "off"
+    assert _kv_flag(serve, "--requested-vision") == "auto"
     refused = _family_launch_result(tmp_path / "on", config, "Qwen/Qwen4-35B-A3B-FP8",
                                     keys + "DECODE_GRAPH_BUCKETS=on\n", encoder_plan=plan, root_launcher=True)
     assert refused.returncode != 0 and "requires VISION=off" in refused.stderr
