@@ -35,7 +35,8 @@ import torch
 
 from . import calibrate, encode, journal as journaling, plain
 from .fork import REPOSITORY, fork_module
-from .writer import MANIFEST, VIEW_BITS, file_layout, package as mc_package, packed_specs, required_features
+from .writer import (MANIFEST, VIEW_BITS, file_layout, package as mc_package, packed_specs, required_features,
+                     storage_entry)
 
 SAMPLE_BYTES = 1 << 20
 COMPARE_BYTES = 8 << 20
@@ -268,6 +269,16 @@ def plain_package(adapter, plan, codebook, output):
         raise ValueError("the index differs from the plan")
     if discovered.storage.keys() != plan.modules.keys():
         raise ValueError("the storage map differs from the planned modules")
+    # Every emitted record against the plan's own module and width, not the package's metadata.
+    for name, module in plan.modules.items():
+        expected = plain.loader_view(storage_entry(codebook, module, module.bits[0]))
+        if plain.loader_view(discovered.storage[name]) != expected:
+            raise ValueError(f"{name}: the emitted storage record differs from the planned {expected}")
+    retained = discovered.quantize.get("retained_native_tensors")
+    expected = {name: dict(dtype=adapter.inventory[name].dtype, shape=list(adapter.inventory[name].shape))
+                for name in kept}
+    if retained != expected:
+        raise ValueError("retained_native_tensors differs from the source tensors the adapter keeps")
     reader = Package(output, plan)
     try:
         _planned_files(output, plan, reader)

@@ -19,7 +19,9 @@ FP8 scales leave with its weight. It is discovered the way the loader does:
 for byte against the pinned source, every source tensor either kept or a
 quantized expert's, the plain writer's metadata for the discovered inventory
 against the package's own, and one ``cuteafd plan --require-ready``. The file
-layout rule is audited here; the writer enforces it on what it writes.
+layout rule is advisory here (an existing package is checked as published, not
+regenerated); the writer's plan and ``verify.plain_package`` enforce it on
+every package MCQ writes.
 
 ``python -m quantization.mcq.plain --package DIR --source DIR [--planner BIN]``
 prints the report as JSON. Reads headers and native bytes only; no hashing.
@@ -178,14 +180,15 @@ def compare_source(discovered, source):
             origin = inventory.get(name)
             if origin is None or (origin.dtype, origin.shape) != (extent.dtype, extent.shape):
                 raise ValueError(f"native {name} is not the source tensor of that dtype and shape")
-            if extent.file not in fds:
-                fds[extent.file] = os.open(discovered.root / extent.file, os.O_RDONLY)
-            if origin.file not in fds:
-                fds[origin.file] = source.open_file(origin.file)
+            # One descriptor namespace per snapshot: a package file may share a source shard's name.
+            ours, theirs = ("package", extent.file), ("source", origin.file)
+            if ours not in fds:
+                fds[ours] = os.open(discovered.root / extent.file, os.O_RDONLY)
+            if theirs not in fds:
+                fds[theirs] = source.open_file(origin.file)
             for start in range(0, extent.nbytes, COMPARE_BYTES):
                 size = min(COMPARE_BYTES, extent.nbytes - start)
-                if _pread(fds[extent.file], extent.offset + start, size) != \
-                        _pread(fds[origin.file], origin.offset + start, size):
+                if _pread(fds[ours], extent.offset + start, size) != _pread(fds[theirs], origin.offset + start, size):
                     raise ValueError(f"{name} differs from the source bytes at offset {start}")
             compared += extent.nbytes
     finally:
@@ -196,7 +199,7 @@ def compare_source(discovered, source):
                 source=dict(repo=source.repo, revision=source.revision))
 
 
-def _loader_view(entry):
+def loader_view(entry):
     view = {key: entry[key] for key in STORAGE_KEYS if key in entry}
     view["stored_tensors"] = {name: (spec["torch_dtype"], list(spec["shape"]))
                               for name, spec in entry["stored_tensors"].items()}
@@ -218,9 +221,9 @@ def writer_agreement(discovered, document, codebook, view_config=lambda config: 
         module = Module(name, entry["in_features"], entry["out_features"], (entry["bits_per_weight"],), expert=True)
         modules[name] = module
         storage[name] = storage_entry(codebook, module, entry["bits_per_weight"])
-        if _loader_view(storage[name]) != _loader_view(entry):
-            raise ValueError(f"{name}: the writer's storage record {_loader_view(storage[name])} differs from "
-                             f"the package's {_loader_view(entry)}")
+        if loader_view(storage[name]) != loader_view(entry):
+            raise ValueError(f"{name}: the writer's storage record {loader_view(storage[name])} differs from "
+                             f"the package's {loader_view(entry)}")
     widths = sorted({module.bits[0] for module in modules.values()})
     if len(widths) != 1:
         raise ValueError(f"routed experts must share one width: {widths}")
@@ -272,7 +275,9 @@ def check(package_root, source_root, *, planner=None, plan_arguments=()):
     layout = file_layout.audit(package_root)
     report = dict(package=str(package_root), discovered=discovered.summary(),
                   layout=dict(files=layout["files"], violations=len(layout["violations"]),
-                              first_violations=layout["violations"][:4]),
+                              first_violations=layout["violations"][:4],
+                              rule="advisory: audited on this existing package, which is checked as published "
+                                   "and not regenerated; the plan enforces the rule on every package MCQ writes"),
                   source=compare_source(discovered, source),
                   writer=writer_agreement(discovered, json.loads((source.snapshot / PLAIN_CONFIG).read_text()),
                                           registry(discovered.codebook)),

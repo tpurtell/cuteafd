@@ -298,6 +298,7 @@ def test_the_pilot_check_reads_any_plain_package_with_its_source(made, tmp_path,
     monkeypatch.setattr(fork, "codebook", tiny.Codebook)
     report = plain.check(output, adapter.source.snapshot, planner=planner(tmp_path / "cuteafd"))
     assert report["status"] == "passed" and report["layout"]["violations"] == 0
+    assert report["layout"]["rule"].startswith("advisory")
     assert report["discovered"]["fp8_native"] == sum(
         extent.dtype == "F8_E4M3" for name, extent in adapter.inventory.items() if adapter.role(name) == "native")
     assert plain.check(output, adapter.source.snapshot)["status"] == "loader-pending"
@@ -369,6 +370,47 @@ def test_source_and_writer_checks_fail_closed(made, tmp_path):
         plain.writer_agreement(plain.discover(changed), adapter.document, codebook)
     with pytest.raises(ValueError, match="the package is mul1, not mcg"):
         plain.writer_agreement(plain.discover(output), adapter.document, tiny.Codebook("mcg"))
+
+
+def test_source_comparison_keeps_the_package_and_source_files_apart(made, tmp_path):
+    """A package weight file named like a source shard is still read from the package."""
+    adapter, plan, _, output = made
+    native = plan.entries["shared", "model.norm.weight"].file
+    shard = adapter.inventory["model.norm.weight"].file
+    assert native != shard and (adapter.source.snapshot / shard).exists()
+    package = copy(output, tmp_path / "renamed")
+    (package / native).rename(package / shard)
+    index = json.loads((package / writer.PLAIN_INDEX).read_text())
+    index["weight_map"] = {name: shard if filename == native else filename
+                           for name, filename in index["weight_map"].items()}
+    (package / writer.PLAIN_INDEX).write_text(json.dumps(index))
+    assert (package / shard).read_bytes() != (adapter.source.snapshot / shard).read_bytes()
+    discovered = plain.discover(package)
+    assert plain.compare_source(discovered, adapter.source)["native_bytes_compared"] == sum(
+        extent.nbytes for name, extent in adapter.inventory.items() if adapter.role(name) == "native")
+    extent = discovered.native["model.norm.weight"]
+    with (package / shard).open("r+b") as handle:
+        handle.seek(extent.offset)
+        first = handle.read(1)
+        handle.seek(extent.offset)
+        handle.write(bytes([first[0] ^ 0x55]))
+    with pytest.raises(ValueError, match="model.norm.weight differs from the source bytes"):
+        plain.compare_source(plain.discover(package), adapter.source)
+
+
+def test_verify_binds_storage_and_retained_metadata_to_the_plan_and_source(made, tmp_path):
+    adapter, plan, _, output = made
+    codebook = tiny.Codebook("mul1")
+    name = f"{PREFIX}1.mlp.experts.2.down_proj"
+    changed = copy(output, tmp_path / "storage")
+    edit(changed, "quantize_config.json", lambda d: d["tensor_storage"][name].update(out_features=96))
+    with pytest.raises(ValueError, match="emitted storage record differs from the planned"):
+        verify.plain_package(adapter, plan, codebook, changed)
+    changed = copy(output, tmp_path / "retained")
+    edit(changed, "quantize_config.json",
+         lambda d: d["retained_native_tensors"]["model.norm.weight"].update(shape=[64]))
+    with pytest.raises(ValueError, match="retained_native_tensors differs from the source tensors"):
+        verify.plain_package(adapter, plan, codebook, changed)
 
 
 def test_a_plain_recipe_needs_an_adapter_without_a_quantized_core(snapshot_glmf, tmp_path):
