@@ -3844,6 +3844,22 @@ struct EventQueryGate {
   std::mutex mutex;
   std::condition_variable ready;
   bool released = false;
+  cudaStream_t stream = nullptr;
+  void release() {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      released = true;
+    }
+    ready.notify_one();
+  }
+  ~EventQueryGate() {
+    // Exception-safe callback lifetime: stream remains live until its gated
+    // work completes, including if the diagnostic string allocation throws.
+    if (stream) {
+      release();
+      require_cuda(cudaStreamSynchronize(stream), "event test gate cleanup");
+    }
+  }
 };
 void CUDART_CB hold_event_query(void* data) {
   auto& gate = *static_cast<EventQueryGate*>(data);
@@ -3866,10 +3882,15 @@ int test_cuda_event_error_consumption() {
 
   void* start = nullptr;
   require_status(cuteafd_cuda_event_create(&start), "event test create timing event");
+  // Keep the owner stream live through the second-context test so handle
+  // address reuse cannot disguise a failed record changing its ownership.
+  cudaStream_t blocking = nullptr;
+  require_cuda(cudaStreamCreateWithFlags(&blocking, cudaStreamDefault), "event test blocking stream");
   // A live event and a live stream in different contexts are incompatible for
   // record. The CUDA call rejects them before enqueueing work on either stream.
   const CUresult created = cuCtxCreate(&foreign, nullptr, 0, driver_device);
   if (created == CUDA_ERROR_NOT_SUPPORTED) {
+    require_cuda(cudaStreamDestroy(blocking), "event test destroy blocking on skip");
     require_status(cuteafd_cuda_event_destroy(start), "event test destroy on skip");
     std::cerr << "SKIP: device does not support a second CUDA context\n";
     return 77;
@@ -3877,6 +3898,7 @@ int test_cuda_event_error_consumption() {
   require_driver(created, "event test second context");
   cudaStream_t foreign_stream = nullptr;
   require_cuda(cudaStreamCreateWithFlags(&foreign_stream, cudaStreamNonBlocking), "event test second stream");
+  assert(foreign_stream != blocking);
   expect_event_error(cuteafd_cuda_event_record(start, foreign_stream),
                      cudaErrorInvalidResourceHandle, "cudaEventRecord failed");
   expect_event_error(cuteafd_cuda_event_record_external(start, foreign_stream),
@@ -3889,9 +3911,8 @@ int test_cuda_event_error_consumption() {
   assert(restored == original);
   require_driver(cuCtxDestroy(foreign), "event test destroy second context");
 
-  cudaStream_t stream = nullptr, blocking = nullptr;
+  cudaStream_t stream = nullptr;
   require_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "event test stream");
-  require_cuda(cudaStreamCreateWithFlags(&blocking, cudaStreamDefault), "event test blocking stream");
   // A documented nonfatal capture-query error on the live legacy stream. The
   // blocking stream capture must remain active, and can end normally.
   require_cuda(cudaStreamBeginCapture(blocking, cudaStreamCaptureModeThreadLocal), "event test begin capture");
@@ -3900,11 +3921,19 @@ int test_cuda_event_error_consumption() {
   cudaStreamCaptureStatus capture_status{};
   require_cuda(cudaStreamIsCapturing(blocking, &capture_status), "event test capture still usable");
   assert(capture_status == cudaStreamCaptureStatusActive);
-  require_status(cuteafd_cuda_event_record_external(start, blocking), "event test captured external record");
-  cudaGraph_t graph = nullptr;
-  require_cuda(cudaStreamEndCapture(blocking, &graph), "event test end capture");
-  assert(graph != nullptr);
-  require_cuda(cudaGraphDestroy(graph), "event test destroy graph");
+  for (int n = 0; n < 3; ++n) {
+    require_status(cuteafd_cuda_event_record_external(start, blocking), "event test captured external record");
+  }
+  // The transfer signature admits only events owned by this single stream.
+  // A failed record must not have recorded either of the rejected streams.
+  void* source = nullptr;
+  size_t nodes = 0, width = 0, words = 0;
+  int spans = 0;
+  const uint64_t* signature = nullptr;
+  require_status(cuteafd_cuda_graph_capture_source(blocking, &source, &nodes, &width, &spans, &signature, &words),
+                 "event test capture owner signature");
+  assert(source && nodes == 3 && spans == 0 && words > 0);
+  require_status(cuteafd_cuda_graph_source_destroy(source), "event test destroy source");
   require_cuda(cudaStreamDestroy(blocking), "event test destroy blocking stream");
 
   void* end = nullptr;
@@ -3922,6 +3951,7 @@ int test_cuda_event_error_consumption() {
 
   EventQueryGate gate;
   require_cuda(cudaLaunchHostFunc(stream, hold_event_query, &gate), "event test pending callback");
+  gate.stream = stream;
   require_status(cuteafd_cuda_event_record(end, stream), "event test record pending end");
   // Seed a synchronous, nonfatal error independent of the event calls.
   int value = 0;
@@ -3932,6 +3962,7 @@ int test_cuda_event_error_consumption() {
   assert(cudaPeekAtLastError() == cudaErrorInvalidDevice);
   assert(cuteafd_cuda_event_record(nullptr, stream) == CUTEAFD_STATUS_INVALID_ARGUMENT);
   assert(cuteafd_cuda_event_record_external(nullptr, stream) == CUTEAFD_STATUS_INVALID_ARGUMENT);
+  elapsed = -1.0f;
   assert(cuteafd_cuda_event_elapsed_ms(nullptr, end, &elapsed) == CUTEAFD_STATUS_INVALID_ARGUMENT);
   assert(elapsed == 0.0f && cudaPeekAtLastError() == cudaErrorInvalidDevice);
   assert(cuteafd_cuda_event_query(end, &ready) == CUTEAFD_STATUS_OK && ready == 0);
@@ -3945,20 +3976,26 @@ int test_cuda_event_error_consumption() {
   const cudaError_t expected_pending = cudaGetLastError();
   assert(expected_pending != cudaSuccess);
   assert(cudaDeviceGetAttribute(&value, cudaDevAttrMultiProcessorCount, -1) == cudaErrorInvalidDevice);
+  elapsed = -1.0f;
   assert(cuteafd_cuda_event_elapsed_ms(start, end, &elapsed) == CUTEAFD_STATUS_INTERNAL_ERROR);
   assert(elapsed == 0.0f && cudaPeekAtLastError() == expected_pending);
   char error[256] = {};
   cuteafd_last_error(error, sizeof(error));
   assert(std::string(error) == std::string("cudaEventElapsedTime failed: ") + cudaGetErrorString(cudaErrorNotReady));
   assert(cudaGetLastError() == expected_pending);
-  {
-    std::lock_guard<std::mutex> lock(gate.mutex);
-    gate.released = true;
-  }
-  gate.ready.notify_one();
+  gate.release();
   require_status(cuteafd_cuda_event_synchronize(end), "event test wait pending end");
+  gate.stream = nullptr;
+  assert(cudaDeviceGetAttribute(&value, cudaDevAttrMultiProcessorCount, -1) == cudaErrorInvalidDevice);
+  require_status(cuteafd_cuda_event_record(end, stream), "event test successful record with pending error");
+  assert(cudaPeekAtLastError() == cudaErrorInvalidDevice);
+  require_status(cuteafd_cuda_event_record_external(end, stream), "event test successful external record with pending error");
+  assert(cudaGetLastError() == cudaErrorInvalidDevice);
+  require_status(cuteafd_cuda_event_synchronize(end), "event test wait successful end");
+  assert(cudaDeviceGetAttribute(&value, cudaDevAttrMultiProcessorCount, -1) == cudaErrorInvalidDevice);
+  elapsed = -1.0f;
   require_status(cuteafd_cuda_event_elapsed_ms(start, end, &elapsed), "event test completed elapsed");
-  assert(elapsed >= 0.0f);
+  assert(elapsed >= 0.0f && cudaGetLastError() == cudaErrorInvalidDevice);
   require_cuda(cudaGetLastError(), "event test final clean slot");
   require_status(cuteafd_cuda_event_destroy(ordering), "event test destroy ordering");
   require_status(cuteafd_cuda_event_destroy(end), "event test destroy end");
