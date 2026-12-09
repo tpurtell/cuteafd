@@ -4661,9 +4661,22 @@ impl<'a> Qwen4Engine<'a> {
         }
     }
 
+    /// Whether layer `index`'s MoE block (router, shared expert, routed experts) is
+    /// capture-safe: Qwen4 MoE with the layer's experts resident whole on this
+    /// device (no Spark exchange, no TP2 pair), BF16 expert input, and no emulated
+    /// exchange window (its host wait cannot run inside a capture).
+    fn moe_capturable(&self, index: usize) -> bool {
+        self.cfg.architecture == Qwen4Architecture::Moe
+            && crate::shared::l2_prefetch::emulated_exchange_us() == 0
+            && matches!(self.experts.as_ref(), Some(Experts::Hybrid(experts)) if index < self.cfg.layers
+                && experts.local_layer(index)
+                && matches!(experts.local.as_ref(), Some(local @ LocalRouted::Whole(_)) if !local.wire()))
+    }
+
     /// A decode step as captured segments: segment `i` finishes layer `i - 1`
     /// (its MoE output into the streams) and runs layer `i` up to its routed
-    /// experts, which run (local or on the Sparks) between segments. Every
+    /// experts, which run (on the Sparks or a TP2 pair) between segments; resident
+    /// whole-expert layers capture their MoE block in the segment. Every
     /// post flips the stream buffer: segment 0 flips once (the MLP site),
     /// later layers twice (their attention entry, then the MLP site), and the
     /// final segment once; the parity is the same every step, so replays
@@ -4681,6 +4694,8 @@ impl<'a> Qwen4Engine<'a> {
             if self.cfg.ple_layers.contains(&index) {
                 self.finish_ple(w)?;
             }
+            // Fixed-row segments of resident whole-expert layers capture their MoE block too.
+            let moe_inside = index < layers.len() && !key.live && self.moe_capturable(index);
             let segment = || -> Result<()> {
                 let rows = if index == layers.len() && (!head || key.live) { rows } else { Scalar::I32(key.rows as i32) };
                 let mut c = start;
@@ -4712,7 +4727,11 @@ impl<'a> Qwen4Engine<'a> {
                     Qwen4Attention::Full => self.full(w, index, layer, rows, self.decode_cap(), tables, None)?,
                 }
                 self.post_pre(w, c, layer, "mlp", rows)?;
-                // Routed experts run between segments (and outside capture).
+                if moe_inside {
+                    self.moe_front(w, index, layer, t, rows)?;
+                    self.moe_experts(w, index, t, rows, true)?;
+                }
+                // Otherwise the routed experts run between segments (and outside capture).
                 Ok(())
             };
             {
@@ -4723,8 +4742,10 @@ impl<'a> Qwen4Engine<'a> {
             if index > 0 { self.tap_layer(w, index - 1, start ^ 1, t)?; }
             cur ^= if index == 0 || index == layers.len() { 1 } else { 0 };
             if index < layers.len() {
-                self.moe_front(w, index, &layers[index], t, rows)?;
-                self.moe_experts(w, index, t, rows, true)?;
+                if !moe_inside {
+                    self.moe_front(w, index, &layers[index], t, rows)?;
+                    self.moe_experts(w, index, t, rows, true)?;
+                }
                 crate::shared::console::layer_mark(index);
             }
         }
@@ -7133,6 +7154,13 @@ mod verify_invariance_tests {
             .split_once("    fn replay(").unwrap().0;
         assert!(decode_graphed.contains("self.gdn(w, index, layer, rows, self.decode_cap(), spec)?"));
         assert!(decode_graphed.contains("self.full(w, index, layer, rows, self.decode_cap(), tables, None)?"));
+        // Resident whole-expert MoE blocks run inside fixed-row segments, exactly once per layer.
+        assert!(decode_graphed.contains("let moe_inside = index < layers.len() && !key.live && self.moe_capturable(index);"));
+        assert_eq!(decode_graphed.matches("self.moe_experts(w, index, t, rows, true)?;").count(), 2);
+        assert!(decode_graphed.contains("if moe_inside {") && decode_graphed.contains("if !moe_inside {"));
+        let capturable = body.split_once("    fn moe_capturable(").unwrap().1
+            .split_once("    /// A decode step as captured segments").unwrap().0;
+        assert!(capturable.contains("emulated_exchange_us() == 0") && capturable.contains("LocalRouted::Whole(_)"));
 
         let gdn = body.split_once("    fn gdn(").unwrap().1
             .split_once("    fn full(").unwrap().0;
