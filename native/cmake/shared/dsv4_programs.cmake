@@ -317,6 +317,8 @@ set(CUTEAFD_DSV4_EXPORT_ARGS --capability "${CUTEAFD_DSV4_CAPABILITY}" --geometr
 if(NOT context_split_aot STREQUAL "only" AND CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)(all|mimo|step5|muse)")
   list(APPEND CUTEAFD_DSV4_EXPORT_ARGS --p3c-k3-kv)
 endif()
+# Appended only to the explicit private candidate role; included in the export stamp.
+cuteafd_append_private_inkling_swa_fp8()
 file(GLOB CUTEAFD_LIVE_PROGRAM_MODULES CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_LIST_DIR}/../../../python/tools/aot/live_programs/*.py")
 set(_available_live_row_families)
@@ -437,7 +439,7 @@ add_custom_command(
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_exlr8_dense_aot.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_dense_trellis_k6_aot.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_kimi_split_aot.py"
-    ${CUTEAFD_LIVE_PROGRAM_MODULES}
+    ${CUTEAFD_LIVE_PROGRAM_MODULES} ${CUTEAFD_INKLING_SWA_FP8_EXPORT_INPUTS}
     ${CUTEAFD_SPARKINFER_PROVENANCE_INPUTS} ${CUTEAFD_SPARKINFER_EXPORT_INPUTS}
   COMMENT "Exporting coordinator programs (${CUTEAFD_PROGRAM_GEOMETRY})"
   VERBATIM)

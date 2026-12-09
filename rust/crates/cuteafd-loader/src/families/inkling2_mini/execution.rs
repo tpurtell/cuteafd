@@ -492,6 +492,18 @@ mod tests {
         assert_eq!(integer.prefix_identity(None).swa.unwrap().record_bytes(), Some(2144));
         let unit = MiniUnitLayout::serving_formats(&cfg, 64, 1024, Fp8, I8, 3)?;
         assert_eq!(unit.buffers["kv_step"], 64 * 2144);
+        let candidate=MiniCacheLayout::with_formats(&cfg,3,17,Fp8,Fp8)?;
+        assert_eq!(candidate.page_bytes,integer.page_bytes);
+        assert_eq!(candidate.conv,integer.conv);
+        assert_eq!(candidate.ring_record_bytes(),2112);
+        assert_eq!(candidate.ring_stride_records(),integer.ring_stride_records());
+        assert_eq!(integer.sequence_bytes-candidate.sequence_bytes,
+            integer.ring_sequence_bytes-candidate.ring_sequence_bytes);
+        assert_eq!(candidate.prefix_identity(None).kv,integer.prefix_identity(None).kv);
+        assert_ne!(candidate.prefix_identity(None),integer.prefix_identity(None));
+        assert_eq!(candidate.prefix_identity(None).swa.unwrap().record_bytes(),Some(2112));
+        let unit=MiniUnitLayout::serving_formats(&cfg,64,1024,Fp8,Fp8,3)?;
+        assert_eq!(unit.buffers["kv_step"],64*2112);
         assert!(MiniCacheLayout::with_formats(&cfg, 3, 17, Fp8, I4).is_err());
         Ok(())
     }

@@ -4108,6 +4108,13 @@ def build_worklist(args, props):
         # it lacks, then its own shapes, after every existing object: no index moves.
         existing = {(family, suffix) for family, suffix, *_ in work}
         work += [item for item in shared_draft_bf16_work(ergo=True) if item[:2] not in existing]
+    # The private candidate appends only its readers, without changing
+    # shipping program indices, metadata or keys.
+    if getattr(args, "inkling_swa_fp8", False) or getattr(args, "inkling_swa_fp8_mini", False):
+        from export_b12x_inkling_swa_fp8 import append_private_readers
+        work = append_private_readers(work, geometries, args.decode_rows, args.prefill_rows,
+                                      (props.major, props.minor), context_only=args.context_split_only,
+                                      selected=selected, mode="MINI" if getattr(args, "inkling_swa_fp8_mini", False) else "ON")
     return manifest, work
 
 
@@ -4281,6 +4288,11 @@ def parse_args(argv=None):
     parser.add_argument("--prefill-rows", type=int, default=4096)
     parser.add_argument("--max-context", type=int, default=DEFAULT_MAX_CONTEXT)
     parser.add_argument("--only", help="comma-separated stem suffixes (diagnostics)")
+    private_swa = parser.add_mutually_exclusive_group()
+    private_swa.add_argument("--inkling-swa-fp8", action="store_true",
+                        help="append complete private SM120 Inkling FP8 SWA qualification readers (#524)")
+    private_swa.add_argument("--inkling-swa-fp8-mini", action="store_true",
+                             help="append three private SM120 Mini-only FP8 SWA readers (#524)")
     parser.add_argument("--p3c-k3-kv", action="store_true",
                         help="append candidate K3 MiMo/Step-5/Muse KV exports after pin assembly")
     parser.add_argument("--context-split-only", action="store_true",

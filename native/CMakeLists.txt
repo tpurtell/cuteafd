@@ -114,6 +114,9 @@ option(CUTEAFD_ENABLE_ML4_AOT "Build Mistral Large 4 coordinator programs (ml4 +
 option(CUTEAFD_ENABLE_MINIMAX_AOT "Build vendor MiniMax native MXFP8 A8 projections" OFF)
 option(CUTEAFD_ENABLE_INKLING2_AOT "Build Inkling 2 Small biased-sink GQA attention programs" OFF)
 option(CUTEAFD_ENABLE_INKLING2_MINI_AOT "Build Inkling 2 Mini looped transformer programs" OFF)
+set(CUTEAFD_PRIVATE_INKLING_SWA_FP8_AOT "OFF" CACHE STRING
+  "Private SM120 qualification-only readers: OFF, ON (Small and Mini), MINI (Mini only)")
+set_property(CACHE CUTEAFD_PRIVATE_INKLING_SWA_FP8_AOT PROPERTY STRINGS OFF ON MINI)
 set(CUTEAFD_PMUL_AOT_DIR "" CACHE PATH "Verified standalone Kimi PMUL1x K1.5 export for this build role")
 set(CUTEAFD_EXLR8_FAMILIES "" CACHE STRING "Explicit EXLR8 checkpoint families: glm;glmf")
 option(CUTEAFD_ENABLE_EXLR8_AOT "Build the EXLR8 programs into the program table (SM120: shared-expert K1 and rotated glue beside the family programs; SM121: routed K1 serving alone)" OFF)
@@ -136,6 +139,8 @@ option(CUTEAFD_ENABLE_RDMA "Build RDMA helper components when libibverbs is avai
 option(CUTEAFD_ENABLE_NCCL "Build multi-node NCCL helper components" OFF)
 option(CUTEAFD_ENABLE_XGRAMMAR "Build constrained-decoding grammar support" ON)
 set(CUTEAFD_CUDA_ARCHITECTURES "120" CACHE STRING "CUDA architectures for native kernels")
+include(cmake/shared/inkling_swa_fp8.cmake)
+cuteafd_validate_private_inkling_swa_fp8()
 set(CUTEAFD_SPARKINFER_SOURCE_DIR
   "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/sparkinfer"
   CACHE PATH "Pinned SparkInfer source tree used by every SparkInfer-backed AOT export")

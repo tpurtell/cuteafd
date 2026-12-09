@@ -13,6 +13,10 @@ pub fn validate_entry(name: &str, entry: &Value) -> Result<()> {
         return Ok(());
     };
     let (core, parts) = core.strip_suffix("_tp2").map_or((core, 1), |op| (op, 2));
+    if (core.starts_with("local_attention_") && core.contains("_fp8_v2_m"))
+        || (core.starts_with("kv_pack_fp8_") && core.ends_with("_v2")) {
+        return validate_fp8_swa_entry(name, entry);
+    }
     if let Some(layout) = [GqaBmsKvLayout::I4mr, GqaBmsKvLayout::I8I4mr,
         GqaBmsKvLayout::I4m, GqaBmsKvLayout::I8I4m].into_iter().find(|layout| {
         let tag = layout.program_tag();
@@ -85,6 +89,71 @@ pub fn validate_entry(name: &str, entry: &Value) -> Result<()> {
     crate::programs::validate_integer_record_operands(name, entry, pointers, scalars)
 }
 
+
+/// Validate a private FP8 SWA reader or its existing shared packer from the
+/// actual compiler record. This deliberately never changes global FP8 reader
+/// validation or accepts another family's FP8 physical record.
+pub fn validate_fp8_swa_entry(name: &str, entry: &Value) -> Result<()> {
+    let (op, mini, family) = if let Some(op) = name.strip_prefix("inkling2_mini_") {
+        (op, true, "inkling2_mini")
+    } else if let Some(op) = name.strip_prefix("inkling2_") {
+        (op, false, "inkling2")
+    } else {
+        anyhow::bail!("{name}: FP8 SWA family differs");
+    };
+    let (op, parts) = op.strip_suffix("_tp2").map_or((op, 1), |op| (op, 2));
+    ensure!(!mini || parts == 1, "{name}: Mini FP8 SWA requires TP1");
+    let h = 8 / parts;
+    let heads = (if mini { 24 } else { 48 }) / parts;
+    let layout = cuteafd_core::GqaRowKvLayout::Fp8;
+    let record = layout.record_bytes(h, 128);
+    let scale_offset = layout.payload_bytes(h, 128);
+    let g = &entry["geometry"];
+    ensure!(entry["name"] == name && entry["family"] == family
+        && g["kv_format"] == "fp8" && g["cache_abi"] == 2
+        && g["record_bytes"] == record && g["scale_offset"] == scale_offset,
+        "{name}: FP8 SWA byte layout/family differs");
+    let scratch = entry["scratch_bytes_at_capacity"].as_object().context("FP8 SWA scratch manifest missing")?;
+    let kv = format!("[rows,{h},128]");
+    let cache = format!("[slots,{record}]");
+    let q = format!("[rows,{heads},128]");
+    let step = format!("[rows,{record}]");
+    let ring = format!("[rings*1088,{record}]");
+    let rel = format!("[rows,{heads},1024]");
+    let sinks = format!("[rows,{heads}]");
+    let params = &entry["params"];
+    if let Some(precision) = op.strip_prefix("kv_pack_fp8_").and_then(|s|s.strip_suffix("_v2")) {
+        let dtype = match precision { "bf16" => "bfloat16", "f32" => "float32", _ => anyhow::bail!("{name}: FP8 pack precision differs") };
+        ensure!(entry["op"] == "kv_pack" && entry["capacity_rows"] == 4096 && g["max_rows"] == 4096
+            && g["heads"] == h && g["dim"] == 128 && g["input_dtype"] == format!("torch.{dtype}")
+            && params["input_dtype"] == dtype && params["max_rows"] == 4096 && params["kv_format"] == "fp8"
+            && scratch.is_empty(), "{name}: FP8 SWA writer geometry/precision/capacity differs");
+        crate::programs::validate_integer_record_operands(name, entry,
+            &[("k",dtype,&kv,"in"), ("v",dtype,&kv,"in"), ("slots","int64","[rows]","in"),
+              ("cache","uint8",&cache,"inout")], &["rows"])
+    } else {
+        let (route, capacity) = op.strip_prefix("local_attention_")
+            .and_then(|s|s.split_once("_fp8_v2_m")).context("FP8 SWA reader symbol differs")?;
+        let capacity: usize = capacity.parse().context("FP8 SWA reader capacity suffix")?;
+        let prefill = route == "prefill";
+        ensure!(match route { "decode" => matches!(capacity,64|128), "prefill" => capacity == 4096, _ => false },
+            "{name}: FP8 SWA reader unsupported route/capacity");
+        ensure!(entry["op"] == "attention" && entry["capacity_rows"] == capacity
+            && params["kind"] == "local" && params["route"] == route && params["max_rows"] == capacity && params["kv_format"] == "fp8"
+            && g["kind"] == "local" && g["route"] == route && g["max_rows"] == capacity
+            && g["heads"] == heads && g["kv_heads"] == h && g["head_dim"] == 128 && g["record_elems"] == scale_offset
+            && g["window"] == 1024 && g["extent"] == 1024 && g["ring_rows"] == 1088 && g["page_rows"] == 64
+            && g["sinks"] == "per_row_head" && g["max_splits"] == 1 && g["split_chunk"] == 0 && g["runtime_sm_count"] == false
+            && g["rows_per_cta"] == if prefill { if mini { 21 } else { 10 } } else { 1 }
+            && scratch.len() == 1 && scratch.get("scratch").and_then(Value::as_u64) == Some(1024),
+            "{name}: FP8 SWA biased-sink reader geometry/capacity/scratch differs");
+        crate::programs::validate_integer_record_operands(name, entry,
+            &[("q","bfloat16",&q,"in"), ("kv_step","uint8",&step,"in"), ("ring","uint8",&ring,"inout"),
+              ("positions","int64","[rows]","in"), ("ring_slots","int64","[rows]","in"), ("seq_first","int32","[rows]","in"),
+              ("tile_rows","int32","[tiles]","in"), ("rel","bfloat16",&rel,"in"), ("sinks","float32",&sinks,"in"),
+              ("out","bfloat16",&q,"out"), ("scratch","uint8","[attention_scratch_bytes]","scratch")], &["rows","tiles"])
+    }
+}
 
 /// Geometry shared by the native BMS writer, reader and both sealing routes.
 /// The sealers are separate ABIs; they do not accept a packed seal list.
