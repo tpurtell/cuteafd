@@ -2897,7 +2897,7 @@ mod tests {
         assert_eq!(output["default_drafter_revision"], cuteafd_core::launch_settings::KIMI_K3_DFLASH2_REVISION, "{output}");
         // Without the opt-out the invalid value is still refused.
         let mut refused = request.clone();
-        refused.no_speculator = false;
+        (refused.no_speculator, refused.speculator) = (false, "auto".into());
         assert!(resolve_speculator(&mut refused, &target, "kimi_k3", &cfg).is_err());
         Ok(())
     }
