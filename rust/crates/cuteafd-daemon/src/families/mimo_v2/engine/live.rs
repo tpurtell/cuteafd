@@ -1,7 +1,7 @@
 //! Local graph boundaries for MiMo Pro. Transport, taps and experts consume exact extents.
 use super::*;
 use crate::shared::decode_graph::{
-    check_bucket_thresholds, padded_to, resolve_decode_graph_buckets, zero_waste_row_bucket,
+    check_bucket_thresholds, padded_to, resolve_decode_graph_buckets_with_preflight, BucketReason, zero_waste_row_bucket,
     zero_waste_row_buckets, DecodeGraphBuckets, DecodeGraphState, LiveDecodeRequirements, ProjectionThreshold,
 };
 use cuteafd_ffi::{DecodeStepHeader, LiveDecodeAbiRequirements};
@@ -108,8 +108,8 @@ pub(crate) fn decide(requested: DecodeGraphBuckets, facts: &LiveFacts,
 /// The shared resolver over MiMo's ladder and route thresholds.
 pub(crate) fn resolve(requested: DecodeGraphBuckets, graphs: impl Into<DecodeGraphState>,
     requirements: impl FnOnce() -> LiveDecodeRequirements) -> Result<bool> {
-    resolve_decode_graph_buckets("mimo_v2", effective_mode(requested), graphs,
-        zero_waste_row_buckets(DECODE_ROWS), requirements, check_thresholds)
+    resolve_decode_graph_buckets_with_preflight("mimo_v2", requested, graphs,
+        zero_waste_row_buckets(DECODE_ROWS), (effective_mode(requested) != requested).then_some(BucketReason::FamilyUnqualified), requirements, check_thresholds)
 }
 
 fn check_thresholds(buckets: &[usize]) -> Result<()> {

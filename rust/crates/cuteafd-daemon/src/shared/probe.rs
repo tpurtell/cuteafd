@@ -130,6 +130,7 @@ pub(crate) fn graph_capture_stats(stats: &mut serde_json::Value) {
     let tables = cuteafd_loader::mapped_table_stats_with_intervals();
     if !tables.is_empty() { stats["mapped_tables"] = serde_json::json!(tables); }
     stats["graph_cache"] = serde_json::json!(crate::shared::decode_graph::device::snapshots());
+    stats["decode_graph_buckets"] = serde_json::json!(crate::shared::decode_graph::bucket_resolution());
     stats["graph_instantiate_ns"] = crate::shared::decode_graph::stats::GLOBAL.graph_instantiate_ns().into();
     stats["memory_reconciliation"] = crate::shared::memory_report::reconcile::snapshot();
     let sites = cuteafd_ffi::graph_capture_sites();

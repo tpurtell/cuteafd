@@ -22,7 +22,7 @@
 //! route edge therefore sits on a ladder rung, checked by the registered
 //! thresholds below, so an eager exact-row run and a bucketed replay agree.
 use anyhow::{ensure, Context, Result};
-use crate::shared::decode_graph::{check_bucket_thresholds, resolve_decode_graph_buckets,
+use crate::shared::decode_graph::{check_bucket_thresholds, resolve_decode_graph_buckets_with_preflight, BucketReason,
     zero_waste_row_bucket, zero_waste_row_buckets, BucketedTailCapturePolicy, DecodeGraphBuckets,
     LiveDecodeRequirements, ProjectionThreshold};
 use cuteafd_ffi::programs::{Program, Programs, Scalar};
@@ -147,7 +147,8 @@ pub(super) fn resolve(requested: DecodeGraphBuckets, qualified: bool, use_graphs
     if mode != requested {
         tracing::info!(family = FAMILY, ?requested, "decode graph buckets: auto keeps exact-row graphs until Step-5 qualifies");
     }
-    let active = resolve_decode_graph_buckets(FAMILY, mode, use_graphs, &ladder(max_rows), requirements,
+    let active = resolve_decode_graph_buckets_with_preflight(FAMILY, requested, use_graphs, &ladder(max_rows),
+        (mode != requested).then_some(BucketReason::FamilyUnqualified), requirements,
         |buckets| check_bucket_thresholds(buckets, thresholds))?;
     if active { TAIL_CAPTURE_POLICY.validate("step5 head/greedy/MTP", None)?; }
     Ok(active)

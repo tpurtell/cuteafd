@@ -41,9 +41,11 @@
 //! homes. The LM head stays on rank 0; the drafter follows its admitted movable placement.
 //! Explicit per-layer placement keeps KDA/FFNs split and assigns each MLA layer
 //! (complete operands, KV and index state) to one owner with BF16 residual handoff.
+#[cfg(test)]
+use crate::shared::decode_graph::resolve_decode_graph_buckets;
 use crate::shared::decode_graph::{
     BucketedTailCapturePolicy, DecodeGraphBuckets, GraphBank, GraphOwner, LiveDecodeRequirements,
-    ProjectionThreshold, check_bucket_thresholds, padded_to, resolve_decode_graph_buckets,
+    ProjectionThreshold, check_bucket_thresholds, padded_to,
     resolve_live_program, zero_waste_row_bucket, zero_waste_row_buckets,
 };
 use cuteafd_ffi::{DecodeStepHeader, LiveDecodeAbiRequirements};
@@ -2068,11 +2070,12 @@ impl<'a> GlmfEngine<'a> {
             other => other,
         };
         let buckets = zero_waste_row_buckets(self.decode_rows);
-        let active = resolve_decode_graph_buckets(
+        let active = crate::shared::decode_graph::resolve_decode_graph_buckets_with_preflight(
             "glm5_flash",
-            effective,
+            mode,
             crate::shared::decode_graph::DecodeGraphState::effective(self.use_graphs, reserve.iter().copied()),
             buckets,
+            (effective != mode).then_some(crate::shared::decode_graph::BucketReason::FamilyUnqualified),
             || self.live_decode_requirements(),
             |buckets| {
                 let mut thresholds = glmf_projection_thresholds(self.decode_rows);

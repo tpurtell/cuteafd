@@ -29,7 +29,7 @@
 //! captured at bucket `B` replays for any live count `1..=B`; the live count only
 //! bounds early exit, whole-row skips and masked stores, never K-reduction order.
 use anyhow::{ensure, Result};
-use crate::shared::decode_graph::{check_bucket_thresholds, resolve_decode_graph_buckets,
+use crate::shared::decode_graph::{check_bucket_thresholds, resolve_decode_graph_buckets_with_preflight, BucketReason,
     BucketedTailCapturePolicy, DecodeGraphBuckets, LiveDecodeRequirements, ProjectionThreshold};
 use cuteafd_ffi::LiveDecodeAbiRequirements;
 
@@ -128,7 +128,8 @@ pub(crate) fn resolve(requested: DecodeGraphBuckets, qualified: bool, use_graphs
         tracing::info!(family = FAMILY, ?requested, "decode graph buckets: auto keeps the padded ladder until MiniMax qualifies");
     }
     let rungs = super::graphs::ladder(true, max_rows);
-    let active = resolve_decode_graph_buckets(FAMILY, mode, use_graphs, &rungs, requirements,
+    let active = resolve_decode_graph_buckets_with_preflight(FAMILY, requested, use_graphs, &rungs,
+        (mode != requested).then_some(BucketReason::FamilyUnqualified), requirements,
         |buckets| check_bucket_thresholds(buckets, &route_thresholds()))?;
     if active { TAIL_CAPTURE_POLICY.validate("minimax_m3 head/greedy/DSpark", None)?; }
     Ok(active)
