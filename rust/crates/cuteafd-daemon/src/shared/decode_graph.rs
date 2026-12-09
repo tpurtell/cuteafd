@@ -333,6 +333,11 @@ impl BucketResolution {
     /// is exact on both ranks; never let a successful first probe mask that.
     pub(crate) fn paired(left: Self, right: Self) -> Self {
         let reasons = [left.reason, right.reason];
+        // Diagnostics are private tracing only. Preserve both rank labels,
+        // including when two fallback owners have different missing twins.
+        let diagnostics = [left.diagnostic.as_deref(), right.diagnostic.as_deref()]
+            .into_iter().enumerate().filter_map(|(rank, detail)| detail.map(|d| format!("rank {rank}: {d}")))
+            .collect::<Vec<_>>();
         let mut aggregate = match (left.active(), right.active()) {
             (true, false) => right,
             (false, true) => left,
@@ -345,6 +350,7 @@ impl BucketResolution {
             _ => left,
         };
         aggregate.owner_reasons = Some(reasons);
+        aggregate.diagnostic = (!diagnostics.is_empty()).then(|| diagnostics.join("; "));
         aggregate
     }
 }
@@ -867,6 +873,13 @@ mod tests {
         // fallback (nor return an error in telemetry).
         assert_eq!(publish_bucket_resolution_to(&state, live.clone()), Publication::Replaced);
         assert_eq!(state.lock().unwrap().as_ref(), Some(&live));
+        let left = BucketResolution::new("ernie55_flash", M::Auto, R::MissingLiveExports, Some("left-twin".into()));
+        let right = BucketResolution::new("ernie55_flash", M::Auto, R::ThresholdMismatch, Some("right-threshold".into()));
+        let pair = BucketResolution::paired(left, right);
+        assert_eq!(pair.reason, R::OwnersIneligible);
+        assert_eq!(pair.diagnostic.as_deref(), Some("rank 0: left-twin; rank 1: right-threshold"));
+        let json = serde_json::to_string(&pair)?;
+        assert!(!json.contains("left-twin") && !json.contains("right-threshold"));
         let other = BucketResolution::new("another-family", M::Off, R::ExplicitOff, None);
         assert_eq!(publish_bucket_resolution_to(&state, other.clone()), Publication::Replaced);
         assert_eq!(state.lock().unwrap().as_ref(), Some(&other));

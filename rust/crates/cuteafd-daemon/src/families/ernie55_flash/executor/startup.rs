@@ -488,22 +488,29 @@ fn pair_live_buckets(mode: crate::shared::decode_graph::DecodeGraphBuckets,
 
 #[test]
 fn pair_bucket_resolution_matches_applied_ladder() -> Result<()> {
-    use crate::shared::decode_graph::{BucketResolution, DecodeGraphBuckets::Auto, DecodeGraphState};
+    use crate::shared::decode_graph::{BucketReason as R, BucketResolution, DecodeGraphBuckets::Auto, DecodeGraphState};
     use super::super::graphs::resolve_live_bucket_decision;
     let edges = [8, 16, 32, 48];
     let probe = |graphs, missing| resolve_live_bucket_decision(Auto, graphs, false, 64, &edges, true,
         |_| if missing { vec!["rank-twin".into()] } else { Vec::new() });
-    for (left, right) in [
-        (probe(DecodeGraphState::Captured, false)?, probe(DecodeGraphState::Captured, false)?),
-        (probe(DecodeGraphState::Captured, false)?, probe(DecodeGraphState::Captured, true)?),
-        (probe(DecodeGraphState::NoReserve, false)?, probe(DecodeGraphState::Captured, false)?),
-        (probe(DecodeGraphState::NoReserve, false)?, probe(DecodeGraphState::Captured, true)?),
+    for (left, right, reason, owners) in [
+        (probe(DecodeGraphState::Captured, false)?, probe(DecodeGraphState::Captured, false)?,
+            R::Qualified, [R::Qualified, R::Qualified]),
+        (probe(DecodeGraphState::Captured, false)?, probe(DecodeGraphState::Captured, true)?,
+            R::MissingLiveExports, [R::Qualified, R::MissingLiveExports]),
+        (probe(DecodeGraphState::NoReserve, false)?, probe(DecodeGraphState::Captured, false)?,
+            R::ZeroReserve, [R::ZeroReserve, R::Qualified]),
+        (probe(DecodeGraphState::NoReserve, false)?, probe(DecodeGraphState::Captured, true)?,
+            R::OwnersIneligible, [R::ZeroReserve, R::MissingLiveExports]),
     ] {
         let (left_ladder, left_decision) = left;
         let (right_ladder, right_decision) = right;
         let actual = pair_live_buckets(Auto, [left_ladder, right_ladder])?;
         let decision = BucketResolution::paired(left_decision, right_decision);
         assert_eq!(decision.active(), actual.is_some());
+        let json = serde_json::to_value(decision)?;
+        assert_eq!(json["reason"], serde_json::to_value(reason)?);
+        assert_eq!(json["owner_reasons"], serde_json::to_value(owners)?);
     }
     Ok(())
 }
