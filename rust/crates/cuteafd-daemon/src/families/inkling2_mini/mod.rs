@@ -28,3 +28,6 @@ pub(crate) mod weights;
 
 #[cfg(test)]
 mod bms_qualification;
+
+#[cfg(test)]
+mod bms_host_qualification;

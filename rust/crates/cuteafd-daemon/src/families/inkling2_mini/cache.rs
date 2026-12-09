@@ -311,6 +311,54 @@ impl<'a> CacheBank<'a> {
         self.copies.drain()
     }
 
+    // Read-only probes on the existing consumer stream. No mark/arena slot or
+    // device buffer is allocated by the observer.
+    #[cfg(test)]
+    fn qualification_read(&self, buffer: Buffer) -> Result<Vec<u8>> {
+        let stream = &self.readers[0];
+        ensure!(buffer.device_id == stream.device.id, "G9 observation device differs");
+        let mut bytes = vec![0; buffer.bytes];
+        stream.device.run(|| {
+            // SAFETY: bank owns live buffer; callers drain every reader/copy
+            // before observation, and the read is ordered on the consumer stream.
+            unsafe { stream.device.library.copy_d2h(&mut bytes, buffer, stream.raw) }
+        })?;
+        Ok(bytes)
+    }
+
+    #[cfg(test)]
+    pub(super) fn qualification_pages(&self, pages: &[u32])
+        -> Result<Vec<super::bms_host_qualification::PageBytes>> {
+        self.drain()?;
+        pages.iter().map(|&page| Ok(super::bms_host_qualification::PageBytes {
+            physical: page,
+            planes: self.layout.global_slots.iter().map(|&visit|
+                self.qualification_read(self.page(visit, page as usize)?)).collect::<Result<_>>()?,
+        })).collect()
+    }
+
+    #[cfg(test)]
+    fn qualification_mark(&self, placement: &Placement, slot: usize, restored: bool)
+        -> Result<Vec<u8>> {
+        let mark = self.qualification_read(self.mark(slot)?)?;
+        let rings = self.qualification_read(self.rings_for_sequence(placement.slot)?)?;
+        let conv = self.qualification_read(self.conv_for_sequence(placement.slot)?)?;
+        let rank = self.bms().context("G9 observation missing live BMS rank")?;
+        let segment = rank.plan.mark();
+        let (offset, bytes) = segment.extend(rings.len() + conv.len()).context("G9 mark extent")?;
+        let mut stage = self.qualification_read(rank.qualification_stage(placement.slot)?)?;
+        ensure!(mark.len() == bytes && stage.len() == segment.bytes(), "G9 mark/stage extent differs");
+        for stale in segment.stale(placement.len) {
+            ensure!(!restored || stage[stale.clone()].iter().all(|&b| b == 0),
+                "G9 restored stale BF16 staging rows are nonzero");
+            stage[stale].fill(0);
+        }
+        ensure!(mark[..rings.len()] == rings
+            && mark[rings.len()..rings.len()+conv.len()] == conv
+            && mark[offset..] == stage, "G9 arena mark disagrees with actual active state");
+        Ok(mark)
+    }
+
     pub fn inventory(&self, inventory: &mut Inventory<'_>) -> Result<()> {
         self.active.inventory(inventory, "inkling2_mini.cache.0.active")?;
         self.conv.inventory(inventory, "inkling2_mini.cache.0.conv")?;
@@ -373,6 +421,8 @@ impl crate::shared::qwen::scheduler::Placement for Placement {
 pub(crate) struct MiniPrefix<'a> {
     bank: Rc<CacheBank<'a>>,
     draft: Option<Rc<super::draft::Binding<'a>>>,
+    #[cfg(test)]
+    qualification_observer: Option<Rc<dyn Fn(super::bms_host_qualification::Observation) -> Result<()> + 'a>>,
 }
 
 impl<'a> MiniPrefix<'a> {
@@ -380,7 +430,35 @@ impl<'a> MiniPrefix<'a> {
         Self {
             bank: execution.requests.cache.clone(),
             draft: execution.draft.clone(),
+            #[cfg(test)]
+            qualification_observer: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_qualification_observer(
+        mut self, observer: Rc<dyn Fn(super::bms_host_qualification::Observation) -> Result<()> + 'a>,
+    ) -> Result<Self> {
+        ensure!(self.draft.is_none() && self.bank.bms().is_some()
+            && self.qualification_observer.is_none(), "G9 observer requires private undrafted BMS");
+        self.qualification_observer = Some(observer);
+        Ok(self)
+    }
+
+    #[cfg(test)]
+    fn observe_mark(&self, slot: cuteafd_engine::prefix::MarkSlot, placement: &Placement,
+        restored: bool) -> Result<()> {
+        if let Some(observer) = &self.qualification_observer {
+            self.bank.drain()?;
+            observer(super::bms_host_qualification::Observation::Mark {
+                restored,
+                slot: slot.0 as usize,
+                len: placement.len,
+                bytes: self.bank.qualification_mark(placement, slot.0 as usize, restored)?,
+                pages: self.bank.qualification_pages(&placement.units[..placement.len.div_ceil(64)])?,
+            })?;
+        }
+        Ok(())
     }
 
     pub fn snapshot_owners(&self) -> Vec<Rc<dyn crate::shared::prefix::cuda_copy::SnapshotOwner + 'a>> {
@@ -590,6 +668,8 @@ impl cuteafd_engine::prefix::PrefixFamily for MiniPrefix<'_> {
         if let Some(draft) = &self.draft {
             draft.capture(placement.slot, slot.0 as usize, len)?;
         }
+        #[cfg(test)]
+        self.observe_mark(slot, placement, false)?;
         Ok(())
     }
 
@@ -607,6 +687,20 @@ impl cuteafd_engine::prefix::PrefixFamily for MiniPrefix<'_> {
         }
         placement.len = len;
         placement.state_len = len;
+        #[cfg(test)]
+        self.observe_mark(slot, placement, true)?;
+        Ok(())
+    }
+
+    // PrefixCache calls this after real H2D completion and before fork/COW.
+    // Observe the *actual* restored destination pages, not only the later request placement.
+    #[cfg(test)]
+    fn host_restored(&self, pages: &[u32]) -> Result<(), cuteafd_engine::prefix::BoxError> {
+        if let Some(observer) = &self.qualification_observer {
+            self.bank.drain()?;
+            observer(super::bms_host_qualification::Observation::HostRestored(
+                self.bank.qualification_pages(pages)?))?;
+        }
         Ok(())
     }
 
