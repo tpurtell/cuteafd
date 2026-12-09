@@ -35,6 +35,48 @@ class Locks(unittest.TestCase):
         digest=stage2_locks.verify_installed_record(dist)
         self.assertTrue(sources.digest_is_sha256(digest))
 
+    def test_record_scope_keeps_overlay_inside_venv(self):
+        import base64
+        import hashlib
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as d:
+            base, overlay = Path(d)/"base", Path(d)/"overlay"
+            for p in (base, overlay):
+                (p/"site").mkdir(parents=True)
+                (p/"bin").mkdir()
+            data = Path(sources.__file__).read_bytes()
+            encoded = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip("=")
+            for p in (base, overlay):
+                (p/"bin"/"source.py").write_bytes(data)
+            def dist(p, name):
+                return SimpleNamespace(locate_file=lambda n: p/"site"/n,
+                    read_text=lambda _: f"{name},sha256={encoded},{len(data)}\n")
+            with patch.object(sys,"prefix",str(overlay)), patch.object(sys,"base_prefix",str(base)):
+                # Existing actual repo source copied into each test prefix, not a model oracle.
+                self.assertTrue(sources.digest_is_sha256(stage2_locks.verify_installed_record(dist(base,"../bin/source.py"))))
+                self.assertTrue(sources.digest_is_sha256(stage2_locks.verify_installed_record(dist(overlay,"../bin/source.py"))))
+                with self.assertRaisesRegex(ValueError,"RECORD entry"):
+                    stage2_locks.verify_installed_record(dist(overlay,"../../base/bin/source.py"))
+                with self.assertRaisesRegex(ValueError,"RECORD entry"):
+                    stage2_locks.verify_installed_record(dist(base,"../../overlay/bin/source.py"))
+                with self.assertRaisesRegex(ValueError,"invalid declared base provenance"):
+                    stage2_locks.verify_installed_record(dist(overlay,"../bin/source.py"),
+                        base_provenance=stage2_locks.NGC_BASE_PROVENANCE)
+                (base/"bin"/"source.py").write_bytes(b" "+data[1:])
+                with self.assertRaisesRegex(ValueError,"differs from RECORD"):
+                    stage2_locks.verify_installed_record(dist(base,"../bin/source.py"))
+
+    @unittest.skipUnless(os.environ.get("QWEN4_MOE_TEST_NGC_PROVENANCE"),"exact approved base only")
+    def test_actual_ngc_binary_provenance(self):
+        dist = importlib.metadata.distribution("torch")
+        with self.assertRaisesRegex(ValueError,"libtorch_global_deps"):
+            stage2_locks.verify_installed_record(dist)
+        self.assertTrue(sources.digest_is_sha256(stage2_locks.verify_installed_record(
+            dist,base_provenance=stage2_locks.NGC_BASE_PROVENANCE)))
+        bad = {**stage2_locks.NGC_BASE_PROVENANCE,"observed_sha256":"0"*64}
+        with self.assertRaisesRegex(ValueError,"invalid declared base provenance"):
+            stage2_locks.verify_installed_record(dist,base_provenance=bad)
+
     def test_vendor_runtime_lock_rejects_non_manifest(self):
         path=Path(sources.__file__).with_name("reference-lock.json")
         with self.assertRaisesRegex(ValueError,"vendor-source manifest"):

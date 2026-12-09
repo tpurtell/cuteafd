@@ -139,7 +139,7 @@ def verify_vendor(runtime_lock, runtime_sha):
     """Validate installed sources before importing the family modeling module."""
     import importlib.util
     import os
-    from importlib.metadata import distribution, version
+    from importlib.metadata import version
     lock = sealed_json(runtime_lock, runtime_sha)
     if (lock.get("schema") != "cuteafd.qwen4_moe.f32-runtime/1"
             or lock.get("transformers_revision") != TRANSFORMERS_REVISION
@@ -171,13 +171,8 @@ def verify_vendor(runtime_lock, runtime_sha):
         path = root / name
         if not path.resolve().is_relative_to(root.resolve()) or sha256(path) != digest:
             raise ValueError(f"vendor source differs: {name}")
-    if set(lock["package_records_sha256"]) != set(lock["packages"]):
-        raise ValueError("runtime lock distribution inventory differs")
-    for name, expected in lock["packages"].items():
-        record = distribution(name).read_text("RECORD")
-        if (version(name) != expected or record is None
-                or hashlib.sha256(record.encode()).hexdigest() != lock["package_records_sha256"][name]):
-            raise ValueError(f"runtime package record differs: {name}")
+    from .stage2_locks import verify_runtime_records
+    verify_runtime_records(lock)
     # Exact source bytes and installed records were checked before importing.
     import torch
     import transformers

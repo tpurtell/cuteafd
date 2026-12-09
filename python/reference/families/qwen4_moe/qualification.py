@@ -155,6 +155,8 @@ def expected_base_source(lfs, runtime, digests):
             or not isinstance(runtime.get("image"), str)
             or not runtime["image"].endswith("@sha256:" + runtime["image_sha256"])):
         raise ValueError("invalid exact vendor runtime lock")
+    from .stage2_locks import validate_runtime_provenance
+    validate_runtime_provenance(runtime)
     return {"checkpoint": sources.CHECKPOINT, "revision": sources.REVISION,
             "config_sha256": sources.METADATA["config.json"], "headers_sha256": sources.HEADERS_SHA256,
             "payload_inventory_sha256": payload, "lfs_lock_sha256": digests["lfs_lock_sha256"],

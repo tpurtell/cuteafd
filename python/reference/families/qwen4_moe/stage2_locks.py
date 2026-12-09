@@ -93,36 +93,130 @@ def verify_serial(snapshot, lock, *, lock_sha, receipt_path):
 
 
 
-def verify_installed_record(distribution):
-    """Verify every recorded installed file, with bounded streaming reads."""
+# Master #16606: exact immutable NGC image post-install binary, not a RECORD rewrite.
+NGC_BASE_PROVENANCE = {
+    "image_sha256": "f1ea6930cc4fb29c63399d804f0a63ed3cc1db536b7870066189102a6acdd9d3",
+    "distribution": "torch",
+    "distribution_version": "2.12.0a0+5aff3928d8.nv26.5.50603568",
+    "path": "torch/lib/libtorch_global_deps.so",
+    "bytes": 71856,
+    "record_sha256": "c36f6012f409081b150e8d8c72323e47432176f2c0fac3e32b4ee793900842da",
+    "observed_sha256": "0f205e07bd948b5ec3036c01bf17eac67536cdab9d525a53cace60a6ba821c20",
+}
+
+
+def distribution_scope(distribution):
+    """Only an installed prefix (overlay or its immutable base) owns RECORD paths."""
+    import sys
+    root = Path(distribution.locate_file("")).resolve()
+    prefix, base = Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve()
+    if prefix != base and root.is_relative_to(prefix):
+        return prefix, True
+    if root.is_relative_to(base):
+        return base, False
+    raise ValueError("distribution outside runtime prefixes")
+
+
+def verify_installed_record(distribution, *, base_provenance=None):
+    """Hash all hashed RECORD entries; one explicitly sealed base-only exception."""
     import base64
     import csv
     import io
-    import sys
     record = distribution.read_text("RECORD")
     if not record:
         raise ValueError("installed distribution lacks RECORD")
-    prefix = Path(sys.prefix).resolve()
-    root = Path(distribution.locate_file("")).resolve()
+    prefix, overlay = distribution_scope(distribution)
+    if base_provenance is not None and (
+            base_provenance != NGC_BASE_PROVENANCE or overlay
+            or distribution.metadata["Name"].lower() != "torch"
+            or distribution.version != base_provenance["distribution_version"]
+            or os.environ.get("CUTEAFD_REFERENCE_IMAGE_SHA256", "").removeprefix("sha256:")
+                != base_provenance["image_sha256"]):
+        raise ValueError("invalid declared base provenance")
     files = 0
+    matched_exception = False
     for name, encoded, size in csv.reader(io.StringIO(record)):
         if not encoded:
             continue
         algorithm, expected = encoded.split("=",1)
         path = Path(distribution.locate_file(name)).resolve()
-        if (algorithm != "sha256" or not (path.is_relative_to(prefix) or path.is_relative_to(root))
+        if (algorithm != "sha256" or not path.is_relative_to(prefix)
                 or not path.is_file() or path.stat().st_size != int(size)):
-            raise ValueError("invalid installed distribution RECORD entry")
-        actual = base64.urlsafe_b64encode(bytes.fromhex(sources.sha256(path))).decode().rstrip("=")
-        if actual != expected:
-            raise ValueError("installed package differs from RECORD")
+            raise ValueError(f"invalid installed distribution RECORD entry: {name}")
+        actual_sha = sources.sha256(path)
+        actual = base64.urlsafe_b64encode(bytes.fromhex(actual_sha)).decode().rstrip("=")
+        if base_provenance is not None and name == base_provenance["path"]:
+            expected_sha = base64.urlsafe_b64decode(expected+"=").hex()
+            if (expected_sha != base_provenance["record_sha256"]
+                    or actual_sha != base_provenance["observed_sha256"]
+                    or int(size) != base_provenance["bytes"] or matched_exception):
+                raise ValueError("declared base binary provenance differs")
+            matched_exception = True
+        elif actual != expected:
+            raise ValueError(f"installed package differs from RECORD: {name}")
         files += 1
-    if not files:
-        raise ValueError("installed distribution has no hashed files")
+    if not files or (base_provenance is not None and not matched_exception):
+        raise ValueError("installed distribution has no hashed files or missing declared binary")
     return hashlib.sha256(record.encode()).hexdigest()
 
 
-def runtime_lock_from_installed(vendor_manifest, *, manifest_sha, image, image_sha):
+def runtime_dependency_closure(names):
+    """Resolve and validate actual installed mandatory dependency constraints."""
+    from importlib.metadata import distribution
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+    packages = {}
+    def add(name):
+        key = canonicalize_name(name)
+        if key in packages:
+            return
+        dist = distribution(name)
+        packages[key] = dist
+        for text in dist.requires or []:
+            req = Requirement(text)
+            if req.marker and not req.marker.evaluate({"extra": ""}):
+                continue
+            ver = distribution(req.name).version
+            if req.specifier and not req.specifier.contains(ver, prereleases=True):
+                raise ValueError(f"installed dependency differs: {key} requires {req}, got {ver}")
+            add(req.name)
+    for name in names:
+        add(name)
+    return packages
+
+
+def validate_runtime_provenance(lock):
+    """Validate review-bound base exception and sealed overlay wheel inventory."""
+    provenance = lock.get("base_image_provenance")
+    if (lock.get("image_sha256") != NGC_BASE_PROVENANCE["image_sha256"]
+            or provenance != NGC_BASE_PROVENANCE
+            or lock.get("packages", {}).get("torch") != provenance["distribution_version"]):
+        raise ValueError("missing exact NGC base binary provenance")
+    wheels = lock.get("wheel_sha256", {})
+    if (not sources.digest_is_sha256(lock.get("wheel_lock_sha256"))
+            or not sources.digest_is_sha256(lock.get("vendor_source_manifest_sha256"))
+            or not {"transformers", "tokenizers", "tiktoken", "accelerate"} <= set(wheels)
+            or not set(wheels) <= set(lock.get("packages", {}))
+            or not all(sources.digest_is_sha256(v) for v in wheels.values())):
+        raise ValueError("missing sealed overlay wheel provenance")
+    return provenance, wheels
+
+
+def verify_runtime_records(lock):
+    """Recheck exact dependency closure, scope and bytes; never trust RECORD alone."""
+    provenance, wheels = validate_runtime_provenance(lock)
+    packages = runtime_dependency_closure(lock["packages"])
+    if set(packages) != set(lock["packages"]) or set(packages) != set(lock["package_records_sha256"]):
+        raise ValueError("runtime dependency closure differs")
+    for name, dist in packages.items():
+        _, overlay = distribution_scope(dist)
+        if (overlay != (name in wheels) or dist.version != lock["packages"][name]
+                or verify_installed_record(dist, base_provenance=provenance if name == "torch" else None)
+                    != lock["package_records_sha256"][name]):
+            raise ValueError(f"runtime distribution differs: {name}")
+
+def runtime_lock_from_installed(vendor_manifest, *, manifest_sha, image, image_sha,
+                                wheel_lock=None, wheel_lock_sha=None):
     """Pin provisioned environment only when exact reviewed vendor source exists."""
     from importlib.metadata import distribution, PackageNotFoundError
     import importlib.util
@@ -155,7 +249,21 @@ def runtime_lock_from_installed(vendor_manifest, *, manifest_sha, image, image_s
         path=(root/name).resolve()
         if not path.is_relative_to(root) or not path.is_file() or sources.sha256(path)!=sha:
             raise ValueError(f"installed vendor source differs: {name}")
-    records={k:verify_installed_record(d) for k,d in packages.items()}
+    if wheel_lock is None:
+        raise ValueError("sealed overlay wheel lock required")
+    wheel_doc = sources.sealed_json(wheel_lock, wheel_lock_sha)
+    wheels = wheel_doc.get("wheels", {})
+    if (wheel_doc.get("schema") != "cuteafd.qwen4_moe.overlay-wheels/1"
+            or wheel_doc.get("base_image_sha256") != image_sha
+            or wheel_doc.get("transformers_revision") != sources.TRANSFORMERS_REVISION
+            or image_sha != NGC_BASE_PROVENANCE["image_sha256"]):
+        raise ValueError("invalid overlay wheel lock")
+    packages = runtime_dependency_closure(set(packages) | set(wheels))
+    for name, row in wheels.items():
+        if packages[name].version != row["version"]:
+            raise ValueError(f"overlay wheel version differs: {name}")
+    records = {k:verify_installed_record(d, base_provenance=NGC_BASE_PROVENANCE if k == "torch" else None)
+               for k,d in packages.items()}
     # NGC dist-info version and torch.__version__ legitimately differ. Both
     # are sealed, rather than falsely comparing package metadata to imports.
     import torch
@@ -163,12 +271,18 @@ def runtime_lock_from_installed(vendor_manifest, *, manifest_sha, image, image_s
     import tokenizers
     actual={"torch":str(torch.__version__),"cuda":str(torch.version.cuda),
             "transformers":transformers.__version__,"tokenizers":tokenizers.__version__}
-    return {"schema":"cuteafd.qwen4_moe.f32-runtime/1",
+    lock = {"schema":"cuteafd.qwen4_moe.f32-runtime/1",
             "transformers_revision":sources.TRANSFORMERS_REVISION,
             "transformers_version":sources.TRANSFORMERS_VERSION,"transformers_files":files,
             "image":image,"image_sha256":image_sha,"determinism":DETERMINISM,
             "packages":{k:d.version for k,d in packages.items()},
-            "package_records_sha256":records,"runtime_versions":actual}
+            "package_records_sha256":records,"runtime_versions":actual,
+            "base_image_provenance":NGC_BASE_PROVENANCE,
+            "wheel_lock_sha256":wheel_lock_sha,
+            "wheel_sha256":{k:row["sha256"] for k,row in wheels.items()},
+            "vendor_source_manifest_sha256":manifest_sha}
+    verify_runtime_records(lock)
+    return lock
 
 
 def runtime_main(argv=None):
@@ -177,10 +291,13 @@ def runtime_main(argv=None):
     p.add_argument("--manifest-sha",required=True)
     p.add_argument("--image",required=True)
     p.add_argument("--image-sha",required=True)
+    p.add_argument("--wheel-lock",type=Path,required=True)
+    p.add_argument("--wheel-lock-sha",required=True)
     p.add_argument("--out",type=Path,required=True)
     a=p.parse_args(argv)
     lock=runtime_lock_from_installed(a.vendor_manifest,manifest_sha=a.manifest_sha,
-                                    image=a.image,image_sha=a.image_sha)
+                                    image=a.image,image_sha=a.image_sha,
+                                    wheel_lock=a.wheel_lock,wheel_lock_sha=a.wheel_lock_sha)
     with a.out.open("xb") as f:
         f.write(json.dumps(lock,sort_keys=True,separators=(",",":")).encode()+b"\n")
     print("Verified installed runtime lock",sources.sha256(a.out))
