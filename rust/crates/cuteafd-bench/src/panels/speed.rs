@@ -62,13 +62,18 @@ const TOPICS: [&str; 24] = [
     "recycling",
 ];
 
-/// The prompt set every concurrent point records. Bump it with any change to
-/// [`STYLES`], [`TOPICS`] or [`distinct_prompt`]: points from different sets
-/// are not comparable.
+/// Prompt-set version for the existing C1..C32 protocol (also used by cards).
+/// Keep those exact prompts and their version comparable to historical runs.
 pub const DISTINCT_PROMPTS: &str = "distinct-v1";
+/// C64 extends the distinct set; it has its own version and digest.
+const DISTINCT_PROMPTS_C64: &str = "distinct-v2";
+
+fn concurrency_prompts(width: usize) -> &'static str {
+    if width == 64 { DISTINCT_PROMPTS_C64 } else { DISTINCT_PROMPTS }
+}
 
 /// Stream `stream` of wave `wave` gets its own style and topic. Neighbouring
-/// streams differ in both, and up to 32 streams of one wave never repeat a
+/// streams differ in both, and up to 64 streams of one wave never repeat a
 /// pair, so a wave routes and drafts like independent users rather than N
 /// copies of one request (which share their experts and drafts).
 pub(crate) fn distinct_prompt(wave: usize, stream: usize) -> String {
@@ -76,11 +81,14 @@ pub(crate) fn distinct_prompt(wave: usize, stream: usize) -> String {
     STYLES[style].replace("{topic}", TOPICS[topic])
 }
 
-/// Style and topic indices of [`distinct_prompt`]. 7 is coprime with the 24
-/// topics, and the 5-topic wave offset can never meet a 1-style shift, so the
-/// warm-up wave shares no pair with the timed one.
+/// Style and topic indices of [`distinct_prompt`]. The old pair repeats every
+/// lcm(16, 24) = 48 streams, so shift its topic by one for streams 48..63.
+/// The timed/warm-up topic residues for a given style, modulo 8, differ by
+/// two; the extra shift introduces a separate residue in each wave. Thus both
+/// waves have 64 distinct prompts with no intersections and the original
+/// C1..C32 prompts remain unchanged.
 fn distinct_pair(wave: usize, stream: usize) -> (usize, usize) {
-    ((stream + wave) % STYLES.len(), (stream * 7 + wave * 5) % TOPICS.len())
+    ((stream + wave) % STYLES.len(), (stream * 7 + wave * 5 + stream / 48) % TOPICS.len())
 }
 
 /// The request texts of one concurrent wave of `width` streams with distinct
@@ -216,7 +224,7 @@ impl Panel for DecodeContent {
 impl Concurrency {
     fn levels(info: &ServerInfo) -> Vec<usize> {
         let limit = common::concurrency(info).max(1);
-        [1usize, 2, 4, 8, 16, 32].into_iter().filter(|&c| c <= limit.max(1)).collect()
+        [1usize, 2, 4, 8, 16, 32, 64].into_iter().filter(|&c| c <= limit).collect()
     }
 }
 
@@ -224,7 +232,7 @@ impl Panel for Concurrency {
     fn id(&self) -> &'static str { "concurrency" }
     fn title(&self) -> &'static str { "Concurrency sweep" }
     fn description(&self) -> &'static str {
-        "Aggregate and per-request decode tok/s and TTFT from C1 to C32 (up to the server's concurrency), a \
+        "Aggregate and per-request decode tok/s and TTFT from C1 to C64 (up to the server's concurrency), a \
          distinct prompt per stream, thinking off."
     }
     fn estimate_s(&self, rates: &Rates, info: &ServerInfo) -> f64 {
@@ -252,7 +260,7 @@ impl Panel for Concurrency {
             // per-token counters (mapped-table reads), since EOS can shorten requests.
             let tokens: u64 = ok.iter().map(|r| r.chat.timing.completion_tokens).sum();
             points.push(json!({"c": c, "aggregate_tok_s": aggregate(&ok), "per_request_tok_s": common::median(&mut per),
-                "ttft_s": common::median(&mut ttft), "errors": errors, "tokens": tokens, "prompts": DISTINCT_PROMPTS,
+                "ttft_s": common::median(&mut ttft), "errors": errors, "tokens": tokens, "prompts": concurrency_prompts(c),
                 "mapped_tables": common::mapped_interval(&table_before, &common::mapped_counters(ctx.client)),
                 "fabric": ctx.client.fabric_since(fabric_mark, &format!("{}/{}", self.id(), i), true)}));
             ctx.progress.partial(json!({"points": points}));
@@ -621,29 +629,50 @@ mod tests {
     }
 
     #[test]
+    fn concurrency_ladder_is_bounded_by_the_server_limit() {
+        let ladder = [1, 2, 4, 8, 16, 32, 64];
+        for setting in ["concurrency", "max-sequences"] {
+            for limit in 1..=128 {
+                let mut info = ServerInfo::default();
+                info.configuration.settings.push(crate::report::Setting {
+                    name: setting.into(), value: Some(limit.to_string()), ..Default::default()
+                });
+                assert_eq!(Concurrency::levels(&info),
+                    ladder.into_iter().filter(|&c| c <= limit).collect::<Vec<_>>());
+            }
+        }
+        // Preserve the legacy default fallback before configuration is reported.
+        assert_eq!(Concurrency::levels(&ServerInfo::default()), vec![1, 2, 4, 8]);
+    }
+
+    #[test]
     fn concurrent_waves_give_every_stream_its_own_prompt() {
         for wave_index in 0..2 {
-            for width in [2usize, 4, 8, 16, 32] {
+            for width in [2usize, 4, 8, 16, 32, 64] {
                 let pairs: HashSet<_> = (0..width).map(|i| distinct_pair(wave_index, i)).collect();
                 let prompts: HashSet<_> = (0..width).map(|i| distinct_prompt(wave_index, i)).collect();
                 assert_eq!((pairs.len(), prompts.len()), (width, width), "wave {wave_index} C{width}");
             }
-            for stream in 0..31 {
+            for stream in 0..63 {
                 let (a, b) = (distinct_pair(wave_index, stream), distinct_pair(wave_index, stream + 1));
                 assert!(a.0 != b.0 && a.1 != b.1, "neighbours {stream} share a style or topic");
             }
         }
-        let timed: HashSet<_> = (0..32).map(|i| distinct_pair(0, i)).collect();
-        assert!((0..32).all(|i| !timed.contains(&distinct_pair(1, i))), "warm-up repeats a timed prompt");
-        assert!((0..32).all(|i| !distinct_prompt(0, i).contains("{topic}")));
+        let timed: HashSet<_> = (0..64).map(|i| distinct_pair(0, i)).collect();
+        assert!((0..64).all(|i| !timed.contains(&distinct_pair(1, i))), "warm-up repeats a timed prompt");
+        assert!((0..64).all(|i| !distinct_prompt(0, i).contains("{topic}")));
     }
 
     #[test]
     fn distinct_prompt_set_changes_only_with_its_version() {
-        // Every concurrent point records DISTINCT_PROMPTS; bump it with this digest.
-        let digest = (0..2).flat_map(|w| (0..32).map(move |i| distinct_prompt(w, i)))
-            .flat_map(|p| p.into_bytes().into_iter().chain([b'\n']))
-            .fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
-        assert_eq!((DISTINCT_PROMPTS, format!("{digest:016x}")), ("distinct-v1", "39f446641a12c590".to_string()));
+        // Each point records a version; bump the corresponding version with
+        // its digest if any of the prompts in that set change.
+        for (width, version, expected) in [(32, "distinct-v1", 0x39f4_4664_1a12_c590u64),
+            (64, "distinct-v2", 0x00f0_c55d_5181_6a56u64)] {
+            let digest = (0..2).flat_map(|w| (0..width).map(move |i| distinct_prompt(w, i)))
+                .flat_map(|p| p.into_bytes().into_iter().chain([b'\n']))
+                .fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+            assert_eq!((concurrency_prompts(width), digest), (version, expected));
+        }
     }
 }

@@ -656,3 +656,19 @@ def test_quick_quality_refusal_does_not_mask_other_pair_mismatches(tmp_path, cas
     assert ctl['status'] == 'failed' and ctl['exit_code'] == 81
     assert ctl['error'] == 'matched pair mismatched prompt token hashes'
     assert 'quick_quality_pairing' not in candidate
+
+
+@pytest.mark.parametrize(('width', 'version'), [(1, 'distinct-v1'), (32, 'distinct-v1'), (64, 'distinct-v2')])
+def test_scoped_concurrency_matches_only_timed_versioned_wave(width, version):
+    # The wire protocol emits one prompt hash per admission: warm-up first,
+    # then the equal-width timed wave. No measured model data is needed here.
+    hashes = [f'{i:016x}' for i in range(2 * width)]
+    log = '\n'.join(f'2026-12-01T00:00:00Z matched benchmark prompt prompt_token_hash={h}'
+                    for h in hashes)
+    window = dict(prelude_path='server-v1', start_unix_s=1796083199, end_unix_s=1796083201)
+    point = dict(c=width, errors=0, prompts=version)
+    report = dict(panels=[dict(id='concurrency', status='done', passes=[dict(points=[point])])])
+    assert cards.measured_prompt_hashes(log, window, report) == ([hashes[width:]], hashes[:width])
+    point['prompts'] = 'distinct-v1' if version == 'distinct-v2' else 'distinct-v2'
+    with pytest.raises(ValueError, match='versioned distinct closed batch'):
+        cards.measured_prompt_hashes(log, window, report)

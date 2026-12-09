@@ -3541,8 +3541,12 @@ def measured_prompt_hashes(text, window, report):
             else:
                 for point in result['points']:
                     c = point['c']
-                    if type(c) is not int or c < 1 or point.get('errors') != 0 or point.get('prompts') != 'distinct-v1' or point.get('phase'):
-                        raise ValueError('concurrency point is not a successful distinct-v1 closed batch')
+                    # C64 has a new prompt-set version; older levels retain
+                    # their byte-identical distinct-v1 sets.
+                    version = 'distinct-v2' if c == 64 else 'distinct-v1'
+                    if (type(c) is not int or c not in (1, 2, 4, 8, 16, 32, 64)
+                            or point.get('errors') != 0 or point.get('prompts') != version or point.get('phase')):
+                        raise ValueError('concurrency point is not a successful versioned distinct closed batch')
                     phases.append((c, c))
     if not phases or any(n <= 0 for _, n in phases) or sum(a + b for a, b in phases) != len(inside):
         raise ValueError(f'expected {sum(a + b for a, b in phases)} panel admissions, got {len(inside)}')
