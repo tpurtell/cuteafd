@@ -79,10 +79,17 @@ impl<'a> RetainedUploads<'a> {
     /// carry (a plane over [`METADATA_SM_COPY_BYTES`], more planes than one copy
     /// takes, or no contiguous range) uploads plane by plane.
     ///
+    /// The written destination ranges must be pairwise disjoint (adjacent is
+    /// fine): the single SM copy gives its regions no order, so the stream-order
+    /// destination reuse [`Self::upload`] allows is refused here, on every path.
+    ///
     /// # Safety
     /// As [`Self::upload`], for every destination.
     pub unsafe fn upload_batch(&mut self, planes: &[(CuteafdDeviceBuffer, &[u8])], stream: *mut c_void) -> Result<()> {
         let planes: Vec<_> = planes.iter().filter(|(_, bytes)| !bytes.is_empty()).collect();
+        let disjoint = disjoint_destinations(&planes);
+        debug_assert!(disjoint, "batched token-table upload destinations overlap");
+        ensure!(disjoint, "batched token-table upload destinations overlap; upload overlapping planes one by one");
         let aligned = |n: usize| n.div_ceil(16) * 16;
         let total: usize = planes.iter().map(|(_, bytes)| aligned(bytes.len())).sum();
         let batchable = planes.len() > 1 && planes.len() <= cuteafd_ffi::peer_exchange::SM_COPY_MAX_REGIONS
@@ -212,6 +219,16 @@ impl<'a> RetainedUploads<'a> {
         Ok(())
     }
 }
+/// Written ranges `[ptr, ptr + len)` never overlap on one device; touching
+/// ranges are disjoint.
+fn disjoint_destinations(planes: &[&(CuteafdDeviceBuffer, &[u8])]) -> bool {
+    let mut ranges: Vec<_> = planes.iter()
+        .map(|(destination, bytes)| (destination.device_id, destination.ptr as usize, destination.ptr as usize + bytes.len()))
+        .collect();
+    ranges.sort_unstable();
+    ranges.windows(2).all(|pair| pair[0].0 != pair[1].0 || pair[1].1 >= pair[0].2)
+}
+
 #[cfg(test)]
 mod retained_inventory_tests {
     use super::*;
@@ -248,6 +265,43 @@ mod retained_inventory_tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn batch_destinations_must_be_disjoint_but_may_touch() {
+        let buffer = |device_id, ptr: usize, bytes| CuteafdDeviceBuffer { ptr: ptr as *mut c_void, bytes, device_id, flags: 0 };
+        let check = |planes: &[(CuteafdDeviceBuffer, &[u8])]| disjoint_destinations(&planes.iter().collect::<Vec<_>>());
+        let data = [0u8; 64];
+        // Adjacent, given out of address order.
+        assert!(check(&[(buffer(0, 0x1040, 64), &data[..16]), (buffer(0, 0x1000, 64), &data)]));
+        // Same destination twice: the stream-order reuse a single copy cannot keep.
+        assert!(!check(&[(buffer(0, 0x1000, 64), &data[..8]), (buffer(0, 0x1000, 64), &data[..8])]));
+        // Partial overlap, judged on written bytes rather than capacity.
+        assert!(!check(&[(buffer(0, 0x1000, 64), &data[..32]), (buffer(0, 0x1010, 64), &data[..8])]));
+        assert!(check(&[(buffer(0, 0x1000, 64), &data[..16]), (buffer(0, 0x1010, 64), &data[..8])]));
+        // The same address on another device is a different destination.
+        assert!(check(&[(buffer(0, 0x1000, 64), &data), (buffer(1, 0x1000, 64), &data)]));
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "batched token-table upload destinations overlap"))]
+    fn batched_upload_refuses_overlapping_destinations_without_native_work() {
+        use super::super::memory::device::Allocation;
+        let fixture = Fixture::build_for_tests().unwrap();
+        let library = fixture.load().unwrap();
+        fixture.immediate_copies(&library).unwrap();
+        let device = Device { library: &library, id: 0 };
+        let mut shape = UploadShape::default();
+        shape.append(&[8, 8], 2).unwrap();
+        let mut owner = RetainedUploads::new(device, shape).unwrap();
+        let target = Allocation::new(device, 64, crate::shared::memory::TEST).unwrap();
+        let stream = Stream::new_named(device, "test/overlapping-batch").unwrap();
+        let before = fixture.events().unwrap();
+        let batch: [(CuteafdDeviceBuffer, &[u8]); 2] = [(target.buffer, &[1; 8]), (target.buffer, &[2; 8])];
+        // SAFETY: refused before any copy is issued.
+        let refused = unsafe { owner.upload_batch(&batch, stream.raw) };
+        assert!(refused.unwrap_err().to_string().contains("destinations overlap"));
+        assert_eq!(fixture.events().unwrap(), before, "a refused batch must not copy or record");
     }
 
     #[test]

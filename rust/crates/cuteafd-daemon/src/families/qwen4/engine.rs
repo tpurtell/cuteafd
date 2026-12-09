@@ -4354,6 +4354,8 @@ impl<'a> Qwen4Engine<'a> {
         }
         // SAFETY: this workspace and all table readers share the execution
         // stream; the arena retains the immutable source range through its read.
+        // Every plane is its own workspace allocation, so the batch's
+        // destinations are disjoint as upload_batch requires.
         unsafe { w.staging.borrow_mut().upload_batch(&planes, self.execution_stream())? };
         self.stage_bms_slots(self.active_owner.get(), tables, bms_prefill)?;
         Ok(())
