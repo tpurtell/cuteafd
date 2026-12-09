@@ -81,15 +81,15 @@ impl<'a> RetainedUploads<'a> {
     ///
     /// The written destination ranges must be pairwise disjoint (adjacent is
     /// fine): the single SM copy gives its regions no order, so the stream-order
-    /// destination reuse [`Self::upload`] allows is refused here, on every path.
+    /// destination reuse [`Self::upload`] allows is refused here with an error,
+    /// on every path and in every build, before any copy or fence.
     ///
     /// # Safety
     /// As [`Self::upload`], for every destination.
     pub unsafe fn upload_batch(&mut self, planes: &[(CuteafdDeviceBuffer, &[u8])], stream: *mut c_void) -> Result<()> {
         let planes: Vec<_> = planes.iter().filter(|(_, bytes)| !bytes.is_empty()).collect();
-        let disjoint = disjoint_destinations(&planes);
-        debug_assert!(disjoint, "batched token-table upload destinations overlap");
-        ensure!(disjoint, "batched token-table upload destinations overlap; upload overlapping planes one by one");
+        ensure!(disjoint_destinations(&planes),
+            "batched token-table upload destinations overlap; upload overlapping planes one by one");
         let aligned = |n: usize| n.div_ceil(16) * 16;
         let total: usize = planes.iter().map(|(_, bytes)| aligned(bytes.len())).sum();
         let batchable = planes.len() > 1 && planes.len() <= cuteafd_ffi::peer_exchange::SM_COPY_MAX_REGIONS
@@ -284,7 +284,6 @@ mod retained_inventory_tests {
     }
 
     #[test]
-    #[cfg_attr(debug_assertions, should_panic(expected = "batched token-table upload destinations overlap"))]
     fn batched_upload_refuses_overlapping_destinations_without_native_work() {
         use super::super::memory::device::Allocation;
         let fixture = Fixture::build_for_tests().unwrap();
