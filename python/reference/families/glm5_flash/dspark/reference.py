@@ -89,14 +89,27 @@ def target_tensor(snapshot: Path, suffix: str, device: str) -> torch.Tensor:
     return tensor
 
 
+def dialect_causal(cfg: dict) -> bool:
+    """In-block causality from the checkpoint dialect, never from the window alone.
+
+    Speculators (speculators_model_type=dspark) declares sliding_window_non_causal
+    for its sliding layers. SpecForge DSparkDraftModel/Qwen3DSparkModel attention is
+    is_causal=False with no mask at inference, sliding or not."""
+    if cfg.get("speculators_model_type") == "dspark":
+        t = cfg["transformer_layer_config"]
+        sliding = all(kind == "sliding_attention" for kind in t.get("layer_types") or [])
+        return sliding and not cfg.get("sliding_window_non_causal", False)
+    if any(a in ("DSparkDraftModel", "Qwen3DSparkModel") for a in cfg.get("architectures", [])):
+        return False
+    raise ValueError("not a dSpark checkpoint")
+
+
 class Drafter:
     def __init__(self, draft: Path, device: str, tap_shift: int = 1, causal: bool | None = None,
                  target: Path | None = None):
         self.cfg = json.loads((draft / "config.json").read_text())
         speculators = self.cfg.get("speculators_model_type") == "dspark"
-        if not speculators and not any(a in ("DSparkDraftModel", "Qwen3DSparkModel")
-                                       for a in self.cfg.get("architectures", [])):
-            raise ValueError("not a dSpark checkpoint")
+        declared_causal = dialect_causal(self.cfg)
         t = self.cfg["transformer_layer_config"] if speculators else self.cfg
         d = self.cfg if speculators else self.cfg["dflash_config"]
         self.block, self.mask = self.cfg["block_size"], d["mask_token_id"]
@@ -111,8 +124,7 @@ class Drafter:
             raise ValueError("invalid GQA grouping")
         self.theta, self.eps = float(t["rope_parameters"]["rope_theta"]), float(t["rms_norm_eps"])
         self.window, self.layers, self.hidden = t["sliding_window"], t["num_hidden_layers"], t["hidden_size"]
-        sliding = all(kind == "sliding_attention" for kind in t.get("layer_types") or [])
-        self.causal = (sliding and not self.cfg.get("sliding_window_non_causal", False)) if causal is None else causal
+        self.causal = declared_causal if causal is None else causal
         self.rope_config = t["rope_parameters"]
         self.device = device
         f = safe_open(str(draft / "model.safetensors"), framework="pt", device=device)
@@ -157,10 +169,11 @@ class Drafter:
             out.append((self.rotary(rms(k, self.w[p + "k_norm.weight"], self.eps), positions), v))
         return out
 
-    def body(self, anchor: int, position: int, ctx: list[tuple[torch.Tensor, torch.Tensor]]) -> torch.Tensor:
-        """Final-norm output [block, hidden] of one block at `position`."""
+    def attention_mask(self, position: int, n_ctx: int) -> torch.Tensor:
+        """[block, n_ctx + block] visibility of the block at `position` over the
+        context rows position - n_ctx .. position - 1 and the block itself. The
+        window is relative to each query position position + row."""
         b = self.block
-        n_ctx = ctx[0][0].shape[0]
         mask = torch.ones(b, n_ctx + b, dtype=torch.bool, device=self.device)
         if self.window is not None:
             keys = torch.arange(position - n_ctx, position, device=self.device)
@@ -168,6 +181,13 @@ class Drafter:
             mask[:, :n_ctx] = keys[None] >= lowest[:, None]
         if self.causal:
             mask[:, n_ctx:] = torch.ones(b, b, dtype=torch.bool, device=self.device).tril()
+        return mask
+
+    def body(self, anchor: int, position: int, ctx: list[tuple[torch.Tensor, torch.Tensor]]) -> torch.Tensor:
+        """Final-norm output [block, hidden] of one block at `position`."""
+        b = self.block
+        n_ctx = ctx[0][0].shape[0]
+        mask = self.attention_mask(position, n_ctx)
         tokens = torch.tensor([anchor] + [self.mask] * (b - 1))
         h = self.embed[tokens].to(self.device)
         positions = torch.arange(position, position + b, device=self.device)

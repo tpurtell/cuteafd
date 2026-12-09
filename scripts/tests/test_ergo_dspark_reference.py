@@ -1,0 +1,147 @@
+"""Dialect causality of the shared block oracle and the pinned Ergo dSpark wrapper (#530).
+
+Configs are the read-only copies of the installed checkpoints that the loader tests
+embed; no test reads a live checkpoint path.
+"""
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "python/reference"))
+from families.ergo import dspark  # noqa: E402
+
+FIXTURES = ROOT / "rust/crates/cuteafd-loader/src/formats/block_dspark/fixtures"
+CONFIGS = {
+    "ergo": FIXTURES / "ergo-dspark-config.json",
+    "inferact-k31": FIXTURES / "inferact-k31-dspark-config.json",
+    "redhat-glmf": FIXTURES / "redhat-glmf-dspark-config.json",
+    "qwen38": FIXTURES / "radixark-qwen38-dspark-config.json",
+    "lithos": ROOT / "rust/crates/cuteafd-loader/src/families/kimi_k3/fixtures/lithos-dspark-config.json",
+}
+# SpecForge is always non-causal; Speculators keeps its declared sliding_window_non_causal.
+CAUSAL = {"ergo": False, "inferact-k31": True, "redhat-glmf": True, "qwen38": False, "lithos": False}
+
+
+def load(path, name):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def config(name):
+    return json.loads(CONFIGS[name].read_text())
+
+
+@pytest.fixture
+def ergo():
+    return dspark
+
+
+def test_pinned_config_matches_the_installed_copy(ergo):
+    import hashlib
+    raw = CONFIGS["ergo"].read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == ergo.CONFIG_SHA256
+    cfg = json.loads(raw)
+    ergo.check_config(cfg)
+    assert (ergo.WINDOW, ergo.CAUSAL, ergo.TAPS) == (cfg["sliding_window"], False,
+                                                     tuple(cfg["dflash_config"]["target_layer_ids"]))
+    for key in ergo.ABSENT:
+        assert key not in cfg
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda c: c.update(sliding_window_non_causal=False),
+    lambda c: c.update(speculators_model_type="dspark"),
+    lambda c: c.update(sliding_window=4096),
+    lambda c: c.update(block_size=7),
+    lambda c: c.update(layer_types=["full_attention"] * 5),
+    lambda c: c["dflash_config"].update(target_layer_ids=[1, 16, 31, 46, 60]),
+    lambda c: c["dflash_config"].update(mask_token_id=5),
+    lambda c: c.pop("dflash_config"),
+])
+def test_config_check_refuses_any_semantic_change(ergo, mutate):
+    cfg = config("ergo")
+    mutate(cfg)
+    with pytest.raises(ValueError):
+        ergo.check_config(cfg)
+
+
+def test_snapshot_check_requires_the_pinned_revision_and_bytes(ergo, tmp_path):
+    raw = CONFIGS["ergo"].read_bytes()
+    pinned = tmp_path / "models--Amazon-FMR--Ergo-dspark" / "snapshots" / ergo.REVISION
+    pinned.mkdir(parents=True)
+    (pinned / "config.json").write_bytes(raw)
+    assert ergo.check_snapshot(pinned)["sliding_window"] == ergo.WINDOW
+    other = pinned.parent / ("0" * 40)
+    other.mkdir()
+    (other / "config.json").write_bytes(raw)
+    with pytest.raises(ValueError):
+        ergo.check_snapshot(other)
+    (pinned / "config.json").write_bytes(raw.replace(b'"rms_norm_eps":1e-12', b'"rms_norm_eps": 1e-12'))
+    with pytest.raises(ValueError):
+        ergo.check_snapshot(pinned)
+
+
+@pytest.mark.parametrize("window", [96, 130, 32768])
+def test_pinned_rule_is_the_kernel_lowest_bound(ergo, window):
+    block = ergo.BLOCK
+    for frontier in (0, window - 1, window, window + 1, 2 * window + 37):
+        key_length = frontier + block
+        for row in range(block):
+            query = frontier + row
+            lowest = frontier + row - window + 1
+            for key in {0, max(0, lowest - 1), max(0, lowest), max(0, frontier - 1), frontier, frontier + block - 1}:
+                if key >= key_length:
+                    continue
+                kernel = key >= frontier or key >= lowest
+                assert ergo.visible(query, key, key_length, window) == kernel, (window, frontier, row, key)
+
+
+@pytest.mark.container_torch
+@pytest.mark.parametrize("name", sorted(CONFIGS))
+def test_reference_causality_follows_the_dialect(name):
+    pytest.importorskip("torch")
+    pytest.importorskip("safetensors")
+    oracle = load(ROOT / "python/reference/families/glm5_flash/dspark/reference.py", f"dialect_{name}")
+    assert oracle.dialect_causal(config(name)) is CAUSAL[name]
+    with pytest.raises(ValueError):
+        oracle.dialect_causal({"architectures": ["Qwen3ForCausalLM"]})
+
+
+@pytest.mark.container_torch
+@pytest.mark.parametrize("window", [96, 130, 32768])
+@pytest.mark.parametrize("block", [1, 8])
+def test_shared_oracle_mask_equals_the_pinned_rule(ergo, window, block):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("safetensors")
+    oracle = load(ROOT / "python/reference/families/glm5_flash/dspark/reference.py", "ergo_mask_oracle")
+    drafter = object.__new__(oracle.Drafter)
+    drafter.block, drafter.window, drafter.causal, drafter.device = block, window, ergo.CAUSAL, "cpu"
+    for frontier in (0, window - 1, window, window + 1, 2 * window + 37):
+        # The whole history, and the reference's own window-truncated feed.
+        for context in {frontier, min(frontier, window)}:
+            actual = drafter.attention_mask(frontier, context)
+            assert torch.equal(actual, ergo.pinned_mask(frontier, context, block, window)), (window, frontier, context)
+
+
+@pytest.mark.container_torch
+def test_tap_rows_round_to_nearest_even_in_projector_order(ergo):
+    torch = pytest.importorskip("torch")
+    hidden = ergo.CONFIG["hidden_size"]
+    # 1 + 2^-8 is a BF16 tie: RNE keeps the even mantissa 1.0; 1 + 3 * 2^-8 rounds up.
+    residuals = [torch.full((2, hidden), float(i), dtype=torch.float32) for i in range(5)]
+    residuals[0][0, 0] = 1 + 2 ** -8
+    residuals[0][0, 1] = 1 + 3 * 2 ** -8
+    rows = ergo.tap_rows(residuals)
+    assert rows.dtype == torch.bfloat16 and rows.shape == (2, 5 * hidden)
+    assert rows[0, 0].item() == 1.0 and rows[0, 1].item() == 1 + 2 ** -6
+    assert [rows[1, i * hidden].item() for i in range(5)] == [0.0, 1.0, 2.0, 3.0, 4.0]
+    with pytest.raises(ValueError):
+        ergo.tap_rows(residuals[:4])
+    with pytest.raises(ValueError):
+        ergo.tap_rows([r.bfloat16() for r in residuals])
