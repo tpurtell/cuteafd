@@ -228,6 +228,7 @@ impl<'a> Rht128SignArena<'a> {
         let total_bytes = plan.total_bytes();
         let allocation = {
             let _scope = cuteafd_ffi::memory_ledger::scope(RHT128_SIGN_TABLES_OWNER);
+            let _owner = cuteafd_ffi::memory_ledger::owner(RHT128_SIGN_TABLES_OWNER);
             Allocation::new(device, total_bytes, RHT128_SIGN_TABLES_TAG)?
         };
         if allocation.buffer.bytes != total_bytes {
@@ -250,6 +251,7 @@ impl<'a> Rht128SignArena<'a> {
         debug_assert_eq!(host_bytes.len(), total_bytes);
         let mut staging = {
             let _upload_scope = cuteafd_ffi::memory_ledger::scope(RHT128_UPLOAD_SCOPE);
+            let _upload_owner = cuteafd_ffi::memory_ledger::owner(RHT128_UPLOAD_SCOPE);
             HostAllocation::new(device.library, total_bytes, RHT128_UPLOAD_TAG)?
         };
         staging.bytes_mut().copy_from_slice(&host_bytes);
@@ -665,13 +667,14 @@ mod tests {
         assert_eq!(upload_frees.len(), 1, "expected transient upload staging to free before load returns");
         assert_eq!(upload_allocs[0].key.space, Space::Pinned);
         assert_eq!(upload_allocs[0].key.scope, RHT128_UPLOAD_SCOPE);
+        assert_eq!(upload_allocs[0].key.owner, Some(RHT128_UPLOAD_SCOPE));
         assert_eq!(upload_allocs[0].key.tag, RHT128_UPLOAD_TAG);
         assert_eq!(upload_allocs[0].bytes, expected_bytes);
         assert_eq!(upload_frees[0].address, upload_allocs[0].address);
         assert_eq!(upload_frees[0].bytes, expected_bytes);
         assert_eq!(upload_frees[0].key.scope, RHT128_UPLOAD_SCOPE);
 
-        // Steady-state after `load` returns (while `arena` is still alive): 0 B in upload scope!
+        // Steady-state after `load` returns (while `arena` is still alive): 0 B in upload scope & owner!
         let live_upload_bytes: usize = history_load
             .final_allocations
             .iter()
@@ -683,6 +686,10 @@ mod tests {
             memory_ledger::snapshot().by_scope(Space::Pinned, -1).get(RHT128_UPLOAD_SCOPE),
             None
         );
+        assert_eq!(
+            memory_ledger::snapshot().by_owner(Space::Pinned, -1).get(RHT128_UPLOAD_SCOPE),
+            None
+        );
 
         let backing_addr = arena.buffer().expect("live device arena").ptr as usize;
         let live_device = history_load
@@ -692,8 +699,13 @@ mod tests {
             .expect("static device arena must remain live in ledger");
         assert_eq!(live_device.key.space, Space::Device);
         assert_eq!(live_device.key.scope, RHT128_SIGN_TABLES_OWNER);
+        assert_eq!(live_device.key.owner, Some(RHT128_SIGN_TABLES_OWNER));
         assert_eq!(live_device.key.tag, RHT128_SIGN_TABLES_TAG);
         assert_eq!(live_device.bytes, expected_bytes);
+        assert_eq!(
+            memory_ledger::snapshot().by_owner(Space::Device, 0).get(RHT128_SIGN_TABLES_OWNER),
+            Some(&expected_bytes)
+        );
 
         // 3. Same guarantee for `load_on_stream`.
         let audit_stream = AllocationAudit::begin();

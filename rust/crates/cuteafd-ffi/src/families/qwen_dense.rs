@@ -1,7 +1,8 @@
 //! Pin #54 integer and Design B BMS record ABI, shared by offline admission and native binding.
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{
-    BmsPageLayout, GqaBmsKvLayout, GqaRowIntKvLayout, KV_BMS_PAGE_VERSION, KV_BMS_SEAL_ROWS,
+    bms_rotates_k, BmsPageLayout, GqaBmsKvLayout, GqaRowIntKvLayout, KV_BMS_PAGE_VERSION,
+    KV_BMS_SEAL_ROWS, RHT_LAYOUT_VERSION,
 };
 use serde_json::Value;
 
@@ -15,11 +16,12 @@ pub enum DenseQwenBmsProgram {
 }
 
 /// Parse Option (a) BMS symbols for dense Qwen (`qwen35_*` = 16 heads, `qwen38_*` = 24 heads).
-/// Returns `(heads, layout, kind)` for unrotated BMS (`i4m` / `i8_i4m`), refuses rotated tags
-/// (`i4mr` / `i8_i4mr`) and unsupported reader capacities fail-closed, and returns `Ok(None)`
-/// for non-BMS symbols.
+/// Returns `(heads, layout, kind)` for unrotated BMS (`i4m` / `i8_i4m`) and private rotated
+/// `i4mr` writers/readers (base `i4m` sealers are reused). Refuses `i8_i4mr`, rotated sealer
+/// symbols, and unsupported reader capacities fail-closed, and returns `Ok(None)` for non-BMS.
 pub fn bms_record_name(name: &str) -> Result<Option<(usize, GqaBmsKvLayout, DenseQwenBmsProgram)>> {
-    let parse_tag = crate::qwen4::parse_unrotated_bms_tag;
+    let parse_seal_tag = crate::qwen4::parse_unrotated_bms_tag;
+    let parse_rw_tag = crate::qwen4::parse_qwen_bms_tag;
     let (heads, op) = if let Some(op) = name.strip_prefix("qwen35_") {
         (16, op)
     } else if let Some(op) = name.strip_prefix("qwen38_") {
@@ -28,22 +30,22 @@ pub fn bms_record_name(name: &str) -> Result<Option<(usize, GqaBmsKvLayout, Dens
         return Ok(None);
     };
     if let Some(tag) = op.strip_prefix("bms_seal_from_kv_") {
-        let bms = parse_tag(name, tag)?
+        let bms = parse_seal_tag(name, tag)?
             .with_context(|| format!("{name}: unknown BMS launch-rows seal tag {tag}"))?;
         return Ok(Some((heads, bms, DenseQwenBmsProgram::SealFromLaunchRows)));
     }
     if let Some(tag) = op.strip_prefix("bms_seal_kv_") {
-        let bms = parse_tag(name, tag)?
+        let bms = parse_seal_tag(name, tag)?
             .with_context(|| format!("{name}: unknown BMS staging seal tag {tag}"))?;
         return Ok(Some((heads, bms, DenseQwenBmsProgram::SealStaging)));
     }
     if let Some(tag) = op.strip_prefix("attn_post_kv_") {
-        let Some(bms) = parse_tag(name, tag)? else { return Ok(None); };
+        let Some(bms) = parse_rw_tag(name, tag)? else { return Ok(None); };
         return Ok(Some((heads, bms, DenseQwenBmsProgram::Writer)));
     }
     if let Some(stem) = op.strip_prefix("full_gqa_kv_") {
         let Some((tag, suffix)) = stem.rsplit_once("_m") else { return Ok(None); };
-        let Some(bms) = parse_tag(name, tag)? else { return Ok(None); };
+        let Some(bms) = parse_rw_tag(name, tag)? else { return Ok(None); };
         let rows = suffix.parse::<u64>().with_context(|| format!("{name}: invalid BMS full reader capacity"))?;
         ensure!(suffix == rows.to_string() && matches!(rows, 64 | 4096),
             "{name}: BMS full reader supports only m64 and m4096 (got m{suffix})");
@@ -91,9 +93,23 @@ fn validate_bms_entry(name: &str, entry: &Value, heads: usize, bms: GqaBmsKvLayo
                 && geometry["kv_bms_page_version"] == KV_BMS_PAGE_VERSION
                 && geometry["staging_channels"] == channels
                 && geometry["staging_row_bytes"] == staging_row_bytes
-                && geometry.get("route").is_none(),
+                && geometry.get("route").is_none()
+                && geometry.get("live_rows").is_none(),
                 "{name}: BMS dense Qwen writer geometry differs");
-            let operands: &[(&str, &str, &str, &str)] = &[
+            if bms.rotated() {
+                ensure!(
+                    geometry["rht_layout_version"] == RHT_LAYOUT_VERSION
+                        && geometry["base_layout"] == bms.unrotated_sealer_base().label(),
+                    "{name}: rotated BMS dense Qwen writer missing rht_layout_version or base_layout"
+                );
+            } else {
+                ensure!(
+                    geometry.get("rht_layout_version").is_none(),
+                    "{name}: unrotated BMS dense Qwen writer must not set rht_layout_version"
+                );
+            }
+            let sign_shape = format!("[{}]", head_dim / 32);
+            let mut operands: Vec<(&str, &str, &str, &str)> = vec![
                 ("proj", "bfloat16", &projection, "in"), ("q_norm", "bfloat16", "[256]", "in"),
                 ("k_norm", "bfloat16", "[256]", "in"), ("rope_positions", "int32", "[rows,3]", "in"),
                 ("kv_slots", "int64", "[rows]", "in"), ("kv_cache", "uint8", &page, "inout"),
@@ -102,12 +118,18 @@ fn validate_bms_entry(name: &str, entry: &Value, heads: usize, bms: GqaBmsKvLayo
                 ("staging_slots", "int32", "[rows]", "in"),
                 ("launch_rows", "bfloat16", &launch_rows, "out"),
             ];
+            if bms.rotated() {
+                if bms_rotates_k(bms) {
+                    operands.push(("k_signs", "int32", &sign_shape, "in"));
+                }
+                operands.push(("v_signs", "int32", &sign_shape, "in"));
+            }
             let scalars = &[
                 ("rows", "int32"),
                 ("staging_slot_stride", "int64"),
                 ("launch_rows_stride", "int64"),
             ];
-            crate::programs::validate_typed_record_operands(name, entry, operands, scalars)
+            crate::programs::validate_typed_record_operands(name, entry, &operands, scalars)
         }
         DenseQwenBmsProgram::Reader(rows) => {
             // Dense Qwen `full_gqa` exports omit `route` (unlike sparse `qwen4` `sparse_gqa`).
@@ -129,15 +151,35 @@ fn validate_bms_entry(name: &str, entry: &Value, heads: usize, bms: GqaBmsKvLayo
                 && geometry["header_bytes"] == page_layout.header
                 && geometry["page_stride_bytes"] == page_layout.stride()
                 && geometry["bms_version"] == KV_BMS_PAGE_VERSION
-                && geometry.get("route").is_none(),
+                && geometry.get("route").is_none()
+                && geometry.get("live_rows").is_none(),
                 "{name}: BMS dense Qwen reader geometry differs");
-            let operands: &[(&str, &str, &str, &str)] = &[
+            if bms.rotated() {
+                ensure!(
+                    geometry["rht_layout_version"] == RHT_LAYOUT_VERSION
+                        && geometry["base_layout"] == bms.unrotated_sealer_base().label()
+                        && geometry["max_splits"] == 1
+                        && geometry["split_chunk"] == 0
+                        && geometry["per_row_splits"] == false,
+                    "{name}: rotated BMS dense Qwen reader requires rht_layout_version=1, base_layout, and max_splits=1"
+                );
+            } else {
+                ensure!(
+                    geometry.get("rht_layout_version").is_none(),
+                    "{name}: unrotated BMS dense Qwen reader must not set rht_layout_version"
+                );
+            }
+            let sign_shape = format!("[{}]", head_dim / 32);
+            let mut operands: Vec<(&str, &str, &str, &str)> = vec![
                 ("query", "bfloat16", &query, "in"), ("kv_cache", "uint8", &page, "in"),
                 ("positions", "int64", "[rows]", "in"), ("page_table", "int32", "[rows|1,table_stride]", "in"),
                 ("out", "bfloat16", &query, "out"), ("scratch", "uint8", "[full_attention_scratch_bytes]", "scratch"),
             ];
+            if bms.rotated() {
+                operands.push(("v_signs", "int32", &sign_shape, "in"));
+            }
             let scalars = &[("rows", "int32"), ("table_stride", "int32"), ("splits", "int32")];
-            crate::programs::validate_typed_record_operands(name, entry, operands, scalars)
+            crate::programs::validate_typed_record_operands(name, entry, &operands, scalars)
         }
         DenseQwenBmsProgram::SealStaging | DenseQwenBmsProgram::SealFromLaunchRows => {
             let is_staging = kind == DenseQwenBmsProgram::SealStaging;
@@ -374,10 +416,108 @@ mod tests {
             }
         }
         for bad in [
-            "qwen35_attn_post_kv_i4mr", "qwen38_attn_post_kv_i8_i4mr",
-            "qwen35_bms_seal_kv_i4mr", "qwen38_full_gqa_kv_i4m_m128",
+            "qwen35_attn_post_kv_i8_i4mr", "qwen38_attn_post_kv_i8_i4mr",
+            "qwen35_full_gqa_kv_i8_i4mr_m64", "qwen38_full_gqa_kv_i8_i4mr_m4096",
+            "qwen35_bms_seal_kv_i4mr", "qwen38_bms_seal_from_kv_i4mr",
+            "qwen38_full_gqa_kv_i4m_m128", "qwen38_full_gqa_kv_i4mr_m128",
         ] {
             assert!(bms_record_name(bad).is_err(), "{bad}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dense_qwen_i4mr_entries_validate_s1_rht128_abi_and_fail_closed() -> Result<()> {
+        for (prefix, heads) in [("qwen35", 16usize), ("qwen38", 24usize)] {
+            let bms = GqaBmsKvLayout::I4mr;
+            let page = BmsPageLayout::gqa_rows(bms, 4, 256, 256, 64);
+            let c = bms.channels(4, 256, 256);
+            let page_shape = format!("[pages,{}]", page.stride());
+            let staging_shape = format!("[staging_slots,64,{c}]");
+            let launch_shape = format!("[rows,{c}]");
+            let proj = format!("[rows,{}]", 2 * (heads + 4) * 256);
+            let query = format!("[rows,{heads},256]");
+            let gate = format!("[rows,{}]", heads * 256);
+            let writer_name = format!("{prefix}_attn_post_kv_i4mr");
+            let writer = json!({
+                "family": prefix, "op": "attn_post",
+                "params": { "max_rows": 4096, "kv_format": "i4mr" },
+                "capacity_rows": 4096,
+                "geometry": {
+                    "heads": heads, "kv_heads": 4, "head_dim": 256, "page_rows": 64, "max_rows": 4096,
+                    "kv_format": "i4mr", "base_layout": "i4m", "kv_cache": "i4mr",
+                    "record_bytes": page.record, "header_bytes": page.header,
+                    "page_stride_bytes": page.stride(), "bms_version": 1, "kv_bms_page_version": 1,
+                    "staging_channels": c, "staging_row_bytes": c * 2,
+                    "rht_layout_version": RHT_LAYOUT_VERSION,
+                },
+                "pointers": [
+                    {"name": "proj", "dtype": "bfloat16", "shape": proj, "role": "in"},
+                    {"name": "q_norm", "dtype": "bfloat16", "shape": "[256]", "role": "in"},
+                    {"name": "k_norm", "dtype": "bfloat16", "shape": "[256]", "role": "in"},
+                    {"name": "rope_positions", "dtype": "int32", "shape": "[rows,3]", "role": "in"},
+                    {"name": "kv_slots", "dtype": "int64", "shape": "[rows]", "role": "in"},
+                    {"name": "kv_cache", "dtype": "uint8", "shape": page_shape, "role": "inout"},
+                    {"name": "query", "dtype": "bfloat16", "shape": query, "role": "out"},
+                    {"name": "gate", "dtype": "bfloat16", "shape": gate, "role": "out"},
+                    {"name": "staging", "dtype": "bfloat16", "shape": staging_shape, "role": "inout"},
+                    {"name": "staging_slots", "dtype": "int32", "shape": "[rows]", "role": "in"},
+                    {"name": "launch_rows", "dtype": "bfloat16", "shape": launch_shape, "role": "out"},
+                    {"name": "k_signs", "dtype": "int32", "shape": "[8]", "role": "in"},
+                    {"name": "v_signs", "dtype": "int32", "shape": "[8]", "role": "in"},
+                ],
+                "scalars": [
+                    {"name": "rows", "type": "int32"},
+                    {"name": "staging_slot_stride", "type": "int64"},
+                    {"name": "launch_rows_stride", "type": "int64"},
+                ]
+            });
+            assert_eq!(bms_record_name(&writer_name)?, Some((heads, bms, DenseQwenBmsProgram::Writer)));
+            validate_record_entry(&writer_name, &writer)?;
+            let mut bad_ver = writer.clone();
+            bad_ver["geometry"]["rht_layout_version"] = 0.into();
+            assert!(validate_record_entry(&writer_name, &bad_ver).is_err());
+            let mut bad_live = writer.clone();
+            bad_live["geometry"]["live_rows"] = true.into();
+            assert!(validate_record_entry(&writer_name, &bad_live).is_err());
+
+            for rows in [64u64, 4096] {
+                let reader_name = format!("{prefix}_full_gqa_kv_i4mr_m{rows}");
+                let reader = json!({
+                    "family": prefix, "op": "full_gqa",
+                    "params": { "max_rows": rows, "max_splits": 1, "kv_format": "i4mr" },
+                    "capacity_rows": rows,
+                    "geometry": {
+                        "heads": heads, "kv_heads": 4, "head_dim": 256, "page_rows": 64, "max_rows": rows,
+                        "kv_format": "i4mr", "base_layout": "i4m",
+                        "record_bytes": page.record, "header_bytes": page.header,
+                        "page_stride_bytes": page.stride(), "bms_version": 1,
+                        "rht_layout_version": RHT_LAYOUT_VERSION,
+                        "max_splits": 1, "split_chunk": 0, "per_row_splits": false,
+                    },
+                    "pointers": [
+                        {"name": "query", "dtype": "bfloat16", "shape": query, "role": "in"},
+                        {"name": "kv_cache", "dtype": "uint8", "shape": page_shape, "role": "in"},
+                        {"name": "positions", "dtype": "int64", "shape": "[rows]", "role": "in"},
+                        {"name": "page_table", "dtype": "int32", "shape": "[rows|1,table_stride]", "role": "in"},
+                        {"name": "out", "dtype": "bfloat16", "shape": query, "role": "out"},
+                        {"name": "scratch", "dtype": "uint8", "shape": "[full_attention_scratch_bytes]", "role": "scratch"},
+                        {"name": "v_signs", "dtype": "int32", "shape": "[8]", "role": "in"},
+                    ],
+                    "scalars": [
+                        {"name": "rows", "type": "int32"}, {"name": "table_stride", "type": "int32"},
+                        {"name": "splits", "type": "int32"},
+                    ]
+                });
+                assert_eq!(bms_record_name(&reader_name)?, Some((heads, bms, DenseQwenBmsProgram::Reader(rows))));
+                validate_record_entry(&reader_name, &reader)?;
+                let mut bad_splits = reader.clone();
+                bad_splits["geometry"]["max_splits"] = 32.into();
+                assert!(validate_record_entry(&reader_name, &bad_splits).is_err());
+                let mut bad_chunk = reader.clone();
+                bad_chunk["geometry"]["split_chunk"] = 512.into();
+                assert!(validate_record_entry(&reader_name, &bad_chunk).is_err());
+            }
         }
         Ok(())
     }

@@ -16,8 +16,8 @@ use crate::placement::planner::{
 };
 use crate::placement::*;
 use crate::serving_capacity::qwen_graphs::{
-    qwen_admission, qwen_admission_step_requests, qwen_resolve_reserve, QwenAdmission, QwenAdmissionInputs,
-    QwenGraphShapeKey, QWEN_DECODE_ROWS, QWEN_UNIT_ROWS,
+    qwen_admission, qwen_admission_bms_candidate, qwen_admission_step_requests, qwen_resolve_reserve, QwenAdmission,
+    QwenAdmissionInputs, QwenGraphShapeKey, QWEN_DECODE_ROWS, QWEN_UNIT_ROWS,
 };
 use crate::serving_capacity::Exl3Epilogue;
 use cuteafd_core::memory_layout::{Basis, Category};
@@ -221,12 +221,28 @@ pub struct QwenSingle<'a> {
     pool: PoolPolicy,
     context: u64,
     maximum_pages: u64,
+    allow_rotated_i4mr: bool,
 }
 
 impl<'a> QwenSingle<'a> {
     pub fn new(inputs: &'a QwenInputs<'a>) -> Result<Self, Refusal> {
-        cuteafd_core::require_p3d_row_serving("qwen4", inputs.admission.kv_format, None)
-            .map_err(|e| Refusal::InvalidFact(e.to_string()))?;
+        Self::new_inner(inputs, false)
+    }
+
+    /// Private BMS candidate constructor admitting rotated `i4mr` while keeping public `new()`
+    /// fail-closed (`NeedsBmsRollout`) and keeping `i8:i4mr`, native MTP, and `decode_rows > 64`
+    /// refused everywhere.
+    pub fn new_bms_candidate(inputs: &'a QwenInputs<'a>) -> Result<Self, Refusal> {
+        Self::new_inner(inputs, true)
+    }
+
+    fn new_inner(inputs: &'a QwenInputs<'a>, allow_rotated_i4mr: bool) -> Result<Self, Refusal> {
+        let rotated_i4mr = allow_rotated_i4mr
+            && inputs.admission.kv_format == cuteafd_core::GqaRowServingLayout::I4mr;
+        if !rotated_i4mr {
+            cuteafd_core::require_p3d_row_serving("qwen4", inputs.admission.kv_format, None)
+                .map_err(|e| Refusal::InvalidFact(e.to_string()))?;
+        }
         if inputs.admission.kv_format.bms_layout().is_some() {
             if inputs.admission.mtp {
                 return Err(Refusal::InvalidFact(
@@ -239,7 +255,11 @@ impl<'a> QwenSingle<'a> {
                 ));
             }
         }
-        let admission = qwen_admission(&inputs.admission)
+        let admission = if allow_rotated_i4mr {
+            qwen_admission_bms_candidate(&inputs.admission)
+        } else {
+            qwen_admission(&inputs.admission)
+        }
             .map_err(|error| Refusal::InvalidFact(format!("Qwen admission: {error}")))?;
         let page = QWEN_UNIT_ROWS as u64;
         if let Some(tokens) = inputs.requested_pool.filter(|&tokens| tokens > 0 && tokens < inputs.context.required()) {
@@ -263,7 +283,7 @@ impl<'a> QwenSingle<'a> {
         if pool.floor() == 0 || maximum_pages == 0 || maximum_pages == u64::MAX {
             return Err(Refusal::InvalidFact("invalid Qwen single-owner pool extent".into()));
         }
-        Ok(Self { inputs, admission, pool, context, maximum_pages })
+        Ok(Self { inputs, admission, pool, context, maximum_pages, allow_rotated_i4mr })
     }
 
     pub fn request(&self) -> Result<Request, Refusal> {
@@ -351,8 +371,18 @@ impl Recipe for QwenSingle<'_> {
         {
             return Err(Refusal::InvalidFact("invalid Qwen single-owner extent".into()));
         }
-        let compute = |layers, mtp| crate::serving_capacity::qwen_cache_geometry_rows(cfg, layers, mtp,
-            a.kv_format, a.decode_capacity()).map_err(|error| Refusal::InvalidFact(format!("Qwen cache geometry: {error}")));
+        let compute = |layers, mtp| {
+            let res = if self.allow_rotated_i4mr {
+                crate::serving_capacity::qwen_cache_geometry_rows_bms_candidate(
+                    cfg, layers, mtp, a.kv_format, a.decode_capacity(),
+                )
+            } else {
+                crate::serving_capacity::qwen_cache_geometry_rows(
+                    cfg, layers, mtp, a.kv_format, a.decode_capacity(),
+                )
+            };
+            res.map_err(|error| Refusal::InvalidFact(format!("Qwen cache geometry: {error}")))
+        };
         let mut components = Vec::new();
         let mut previous = 0u64;
         for layer in 0..a.layers {
@@ -402,10 +432,10 @@ impl Recipe for QwenSingle<'_> {
             components.push(owner("qwen.loaded.code", gpu, inputs.pending_code_bytes,
                 Category::Runtime, "loaded code", PlanLifetime::RESIDENT, self.maximum_pages));
         }
-        let rank_full_layers = cfg.attention[..a.layers].iter().filter(|&&k| k == Qwen4Attention::Full).count();
+        let single_owners = vec![0usize; a.layers];
         let unit_rows = crate::families::qwen4::bms_launch_rows(a.prefill_rows as usize, a.prefill_shape);
-        if let Some(bms) = crate::families::qwen4::Qwen4BmsRank::new(
-            cfg, rank_full_layers, a.slots as usize, unit_rows, a.decode_rows, a.kv_format,
+        if let Some(bms) = crate::families::qwen4::Qwen4BmsRank::for_owners(
+            cfg, &single_owners, 0, a.slots as usize, unit_rows, a.decode_rows, a.kv_format,
         ).map_err(|e| Refusal::InvalidFact(e.to_string()))? {
             let staging = bms.staging_bytes().map_err(|e| Refusal::InvalidFact(e.to_string()))?;
             let launch_rows = bms.launch_rows_bytes().map_err(|e| Refusal::InvalidFact(e.to_string()))?;
@@ -422,6 +452,22 @@ impl Recipe for QwenSingle<'_> {
                 components.push(owner(id.clone(), gpu, bytes, cat, group, PlanLifetime::RESIDENT, self.maximum_pages));
                 components.extend(exact_owner_tail(format!("{id}.tail"), id, gpu,
                     PlanLifetime::RESIDENT, vec![bytes], self.maximum_pages)?);
+            }
+            if bms.rht128_bytes > 0 {
+                let id = "qwen.bms.rht128-signs".to_string();
+                components.push(owner(
+                    id.clone(), gpu, bms.rht128_bytes, Category::Tables,
+                    cuteafd_core::RHT128_SIGN_TABLES_OWNER, PlanLifetime::RESIDENT, self.maximum_pages,
+                ));
+                components.extend(exact_owner_tail(
+                    format!("{id}.tail"), id, gpu, PlanLifetime::RESIDENT,
+                    vec![bms.rht128_bytes], self.maximum_pages,
+                )?);
+                components.push(owner(
+                    "qwen.bms.rht128-upload", Location::PINNED, bms.rht128_bytes, Category::Staging,
+                    "shared/rht128-upload", PlanLifetime { first: Phase::Load, last: Phase::Load },
+                    self.maximum_pages,
+                ));
             }
             components.push(owner("qwen.bms.pinned-uploads", Location::PINNED, pinned,
                 Category::Staging, "staging/bms-uploads", PlanLifetime::RESIDENT, self.maximum_pages));
@@ -508,6 +554,13 @@ pub fn placement(inputs: &QwenInputs<'_>) -> anyhow::Result<Placement> {
 /// The placement with its solved plan (phase ledger and host owners).
 pub fn admitted(inputs: &QwenInputs<'_>) -> anyhow::Result<(Placement, ResolvedPlan)> {
     let recipe = QwenSingle::new(inputs)?;
+    let solved = recipe.admit()?;
+    Ok((recipe.execution(&solved)?, solved))
+}
+
+/// Private BMS candidate single-owner admission admitting rotated `i4mr`.
+pub fn admitted_bms_candidate(inputs: &QwenInputs<'_>) -> anyhow::Result<(Placement, ResolvedPlan)> {
+    let recipe = QwenSingle::new_bms_candidate(inputs)?;
     let solved = recipe.admit()?;
     Ok((recipe.execution(&solved)?, solved))
 }
@@ -920,12 +973,28 @@ pub struct QwenDual<'a> {
     resident: [u64; 2],
     hop_spec: HopSpec,
     hop_bytes: [u64; 2],
+    allow_rotated_i4mr: bool,
 }
 
 impl<'a> QwenDual<'a> {
     pub fn new(inputs: &'a QwenDualInputs<'a>) -> Result<Self, Refusal> {
-        cuteafd_core::require_p3d_row_serving("qwen4", inputs.admission.kv_format, None)
-            .map_err(|e| Refusal::InvalidFact(e.to_string()))?;
+        Self::new_inner(inputs, false)
+    }
+
+    /// Private BMS candidate constructor admitting rotated `i4mr` while keeping public `new()`
+    /// fail-closed (`NeedsBmsRollout`) and keeping `i8:i4mr`, native MTP, and `decode_rows > 64`
+    /// refused everywhere.
+    pub fn new_bms_candidate(inputs: &'a QwenDualInputs<'a>) -> Result<Self, Refusal> {
+        Self::new_inner(inputs, true)
+    }
+
+    fn new_inner(inputs: &'a QwenDualInputs<'a>, allow_rotated_i4mr: bool) -> Result<Self, Refusal> {
+        let rotated_i4mr = allow_rotated_i4mr
+            && inputs.admission.kv_format == cuteafd_core::GqaRowServingLayout::I4mr;
+        if !rotated_i4mr {
+            cuteafd_core::require_p3d_row_serving("qwen4", inputs.admission.kv_format, None)
+                .map_err(|e| Refusal::InvalidFact(e.to_string()))?;
+        }
         if inputs.admission.kv_format.bms_layout().is_some() {
             if inputs.admission.mtp {
                 return Err(Refusal::InvalidFact(
@@ -987,9 +1056,18 @@ impl<'a> QwenDual<'a> {
         let cards = inputs.gpus.map(|gpu| gpu.capacity_bytes);
         let mut facts = PoolFacts::new(inputs.context, requested, page);
         let decode_cap = a.decode_capacity() as u64;
-        let compute = |layers, mtp| crate::serving_capacity::qwen_cache_geometry_rows(
-            a.cfg, layers, mtp, a.kv_format, a.decode_capacity())
-            .map_err(|error| Refusal::InvalidFact(format!("Qwen cache geometry: {error}")));
+        let compute = |layers, mtp| {
+            let res = if allow_rotated_i4mr {
+                crate::serving_capacity::qwen_cache_geometry_rows_bms_candidate(
+                    a.cfg, layers, mtp, a.kv_format, a.decode_capacity(),
+                )
+            } else {
+                crate::serving_capacity::qwen_cache_geometry_rows(
+                    a.cfg, layers, mtp, a.kv_format, a.decode_capacity(),
+                )
+            };
+            res.map_err(|error| Refusal::InvalidFact(format!("Qwen cache geometry: {error}")))
+        };
         // Records are owned by the layer's rank; the probe accumulates each
         // owner's full-attention layers exactly as the contract prices them.
         let mut records = [0u64; 2];
@@ -1030,7 +1108,7 @@ impl<'a> QwenDual<'a> {
             return Err(Refusal::InvalidFact("invalid Qwen dual pool extent".into()));
         }
         Ok(Self { inputs, owners, pool: policy, context: policy.compiled_context(), maximum_pages, arena, resident,
-            hop_spec, hop_bytes })
+            hop_spec, hop_bytes, allow_rotated_i4mr })
     }
 
     pub fn request(&self) -> Result<Request, Refusal> {
@@ -1133,8 +1211,18 @@ impl Recipe for QwenDual<'_> {
             return Err(Refusal::InvalidFact("invalid Qwen dual extent".into()));
         }
         let decode_cap = a.decode_capacity() as u64;
-        let compute = |layers, mtp| crate::serving_capacity::qwen_cache_geometry_rows(cfg, layers, mtp,
-            a.kv_format, a.decode_capacity()).map_err(|error| Refusal::InvalidFact(format!("Qwen cache geometry: {error}")));
+        let compute = |layers, mtp| {
+            let res = if self.allow_rotated_i4mr {
+                crate::serving_capacity::qwen_cache_geometry_rows_bms_candidate(
+                    cfg, layers, mtp, a.kv_format, a.decode_capacity(),
+                )
+            } else {
+                crate::serving_capacity::qwen_cache_geometry_rows(
+                    cfg, layers, mtp, a.kv_format, a.decode_capacity(),
+                )
+            };
+            res.map_err(|error| Refusal::InvalidFact(format!("Qwen cache geometry: {error}")))
+        };
         let mut components = Vec::new();
         let mut previous = crate::serving_capacity::RankCacheGeometry::default();
         for (layer, &gpu) in self.owners.iter().enumerate() {
@@ -1217,11 +1305,9 @@ impl Recipe for QwenDual<'_> {
                 PlanLifetime::RESIDENT, self.maximum_pages));
             components.push(owner(format!("qwen.owner{gpu}.hops"), location, self.hop_bytes[gpu],
                 Category::Transport, "residual hops", PlanLifetime::RESIDENT, self.maximum_pages));
-            let rank_full_layers = self.owners.iter().zip(&cfg.attention[..a.layers])
-                .filter(|(&owner_gpu, &kind)| owner_gpu == gpu && kind == Qwen4Attention::Full).count();
             let unit_rows = crate::families::qwen4::bms_launch_rows(a.prefill_rows as usize, a.prefill_shape);
-            if let Some(bms) = crate::families::qwen4::Qwen4BmsRank::new(
-                cfg, rank_full_layers, a.slots as usize, unit_rows, a.decode_rows, a.kv_format,
+            if let Some(bms) = crate::families::qwen4::Qwen4BmsRank::for_owners(
+                cfg, &self.owners, gpu, a.slots as usize, unit_rows, a.decode_rows, a.kv_format,
             ).map_err(|e| Refusal::InvalidFact(e.to_string()))? {
                 let staging = bms.staging_bytes().map_err(|e| Refusal::InvalidFact(e.to_string()))?;
                 let launch_rows = bms.launch_rows_bytes().map_err(|e| Refusal::InvalidFact(e.to_string()))?;
@@ -1240,6 +1326,22 @@ impl Recipe for QwenDual<'_> {
                     components.extend(exact_owner_tail(format!("{id}.tail"), id, location,
                         PlanLifetime::RESIDENT, vec![bytes], self.maximum_pages)?);
                 }
+                if bms.rht128_bytes > 0 {
+                    let id = format!("qwen.owner{gpu}.bms.rht128-signs");
+                    components.push(owner(
+                        id.clone(), location, bms.rht128_bytes, Category::Tables,
+                        cuteafd_core::RHT128_SIGN_TABLES_OWNER, PlanLifetime::RESIDENT, self.maximum_pages,
+                    ));
+                    components.extend(exact_owner_tail(
+                        format!("{id}.tail"), id, location, PlanLifetime::RESIDENT,
+                        vec![bms.rht128_bytes], self.maximum_pages,
+                    )?);
+                    components.push(owner(
+                        format!("qwen.owner{gpu}.bms.rht128-upload"), Location::PINNED, bms.rht128_bytes,
+                        Category::Staging, "shared/rht128-upload",
+                        PlanLifetime { first: Phase::Load, last: Phase::Load }, self.maximum_pages,
+                    ));
+                }
                 components.push(owner(format!("qwen.owner{gpu}.bms.pinned-uploads"), Location::PINNED, pinned,
                     Category::Staging, "staging/bms-uploads", PlanLifetime::RESIDENT, self.maximum_pages));
             }
@@ -1249,7 +1351,11 @@ impl Recipe for QwenDual<'_> {
                 manifest: inputs.owner_manifests[gpu].or(a.manifest), prefill_rows: a.prefill_rows,
                 slots: a.slots, mark_bytes: a.mark_bytes,
                 ple: rank_ple.then_some(a.ple).flatten(), future_expert_bytes: 0, headroom: a.headroom, decode_rows: a.decode_rows };
-            let admitted = qwen_admission(&owner_admission)
+            let admitted = if self.allow_rotated_i4mr {
+                qwen_admission_bms_candidate(&owner_admission)
+            } else {
+                qwen_admission(&owner_admission)
+            }
                 .map_err(|error| Refusal::InvalidFact(format!("Qwen owner admission: {error}")))?;
             let steps = qwen_admission_step_requests(&owner_admission);
             for (index, &(category, group, bytes)) in admitted.items.iter().enumerate() {
@@ -1351,6 +1457,13 @@ pub fn dual_placement(inputs: &QwenDualInputs<'_>) -> anyhow::Result<Placement> 
 /// The placement with its solved plan (phase ledger and host owners).
 pub fn dual_admitted(inputs: &QwenDualInputs<'_>) -> anyhow::Result<(Placement, ResolvedPlan)> {
     let recipe = QwenDual::new(inputs)?;
+    let solved = recipe.admit()?;
+    Ok((recipe.execution(&solved)?, solved))
+}
+
+/// Private BMS candidate dual-owner admission admitting rotated `i4mr`.
+pub fn dual_admitted_bms_candidate(inputs: &QwenDualInputs<'_>) -> anyhow::Result<(Placement, ResolvedPlan)> {
+    let recipe = QwenDual::new_bms_candidate(inputs)?;
     let solved = recipe.admit()?;
     Ok((recipe.execution(&solved)?, solved))
 }
@@ -2712,5 +2825,104 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn rht128_i4mr_public_admission_stays_fail_closed_and_candidate_charges_sign_tables() {
+        let config = crate::plan::testing::qwen4_config(48);
+        let cfg = Qwen4Config::from_hf(&config).unwrap();
+        let (_dir, arenas) = dual_fixture(&config, false);
+        let extra = vec![Vec::new(); 48];
+        let experts = vec![None; 48];
+        let gib = 1u64 << 30;
+        let make_single = |kv_format: GqaRowServingLayout, mtp: bool, decode_rows: usize| QwenInputs {
+            decode_graphs: true, target_pool: None, experts: None, onboard: Onboard::Auto,
+            resident_weight_limit: None, loaded_weights: ResidentWeights::default(),
+            arenas: Vec::new(), expert_arenas: Vec::new(), preallocation: false, future: Vec::new(),
+            spark_reply_format: SparkReplyFormat::Bf16,
+            context: crate::placement::planner::Context::pinned(131_072),
+            admission: QwenAdmissionInputs {
+                prefill_shape: None, cfg: &cfg, layers: 48, mtp, kv_format, manifest: None,
+                prefill_rows: 4096, slots: 8, mark_bytes: 0, ple: None,
+                future_expert_bytes: 0, headroom: 0, decode_rows,
+            },
+            capacity_bytes: 96 * gib, baseline: Baseline::Measured { free_bytes: 96 * gib },
+            pending_code_bytes: 0, blas_head: crate::placement::planner::serving::BlasHead::Native,
+            max_context: 131_072, requested_pool: Some(131_072), spark_ranks: 0,
+            host: QwenHost::ample(&cfg, 1, 4096).unwrap(), encoders: Default::default(),
+        };
+        let make_dual = |kv_format: GqaRowServingLayout, mtp: bool, decode_rows: usize| QwenDualInputs {
+            decode_graphs: true, target_pool: None, experts: None,
+            blas_head: crate::placement::planner::serving::BlasHead::Native,
+            resident_weight_limit: None, context: crate::placement::planner::Context::pinned(131_072),
+            admission: QwenAdmissionInputs {
+                prefill_shape: None, cfg: &cfg, layers: 48, mtp, kv_format, manifest: None,
+                prefill_rows: 4096, slots: 8, mark_bytes: 0, ple: None,
+                future_expert_bytes: 0, headroom: 0, decode_rows,
+            },
+            owner_manifests: [None, None],
+            gpus: [GpuBudget { capacity_bytes: 96 * gib, reserve_bytes: 0,
+                baseline: Baseline::Measured { free_bytes: 96 * gib } }; 2],
+            arenas: &arenas, layer_experts: &experts, layer_extra: &extra,
+            fixed: Vec::new(), tp2_workspace: [0; 2], pending_code_bytes: [0; 2],
+            mark_slots: 8, max_context: 131_072, requested_pool: Some(131_072),
+            spark_ranks: 0, onboard: Onboard::Auto,
+            host: QwenHost::ample(&cfg, 2, 4096).unwrap(), encoders: Default::default(),
+        };
+
+        // 1. Public admission stays fail-closed (NeedsBmsRollout) for BOTH i4mr and i8:i4mr.
+        for rotated in [GqaRowServingLayout::I4mr, GqaRowServingLayout::I8I4mr] {
+            let err1 = QwenSingle::new(&make_single(rotated, false, 64)).err().expect("public single must refuse");
+            assert!(err1.to_string().contains("BMS page format"), "{rotated}: {err1}");
+            let err2 = QwenDual::new(&make_dual(rotated, false, 64)).err().expect("public dual must refuse");
+            assert!(err2.to_string().contains("BMS page format"), "{rotated}: {err2}");
+        }
+
+        // 2. Private candidate refuses i8:i4mr, native MTP, and DECODE_ROWS > 64.
+        assert!(QwenSingle::new_bms_candidate(&make_single(GqaRowServingLayout::I8I4mr, false, 64)).is_err());
+        assert!(QwenDual::new_bms_candidate(&make_dual(GqaRowServingLayout::I8I4mr, false, 64)).is_err());
+        assert!(QwenSingle::new_bms_candidate(&make_single(GqaRowServingLayout::I4mr, true, 64)).is_err());
+        assert!(QwenSingle::new_bms_candidate(&make_single(GqaRowServingLayout::I4mr, false, 128)).is_err());
+        assert!(QwenDual::new_bms_candidate(&make_dual(GqaRowServingLayout::I4mr, true, 64)).is_err());
+        assert!(QwenDual::new_bms_candidate(&make_dual(GqaRowServingLayout::I4mr, false, 128)).is_err());
+
+        // 3. Private single-RTX i4mr admits exact 6,144 B RHT-128 sign tables (other_bytes == 0)
+        //    and load-only pinned staging (0 B at Growth); unrotated i4m charges 0 B RHT-128.
+        let (placed1, solved1) = admitted_bms_candidate(&make_single(GqaRowServingLayout::I4mr, false, 64)).unwrap();
+        let signs1 = placed1.items[0].iter().find(|i| i.group == cuteafd_core::RHT128_SIGN_TABLES_OWNER)
+            .expect("single i4mr must charge rht128-sign-tables");
+        assert_eq!(signs1.bytes, 6_144);
+        let bd1 = crate::placement::reserve::breakdown(
+            "rtx0", cuteafd_core::memory_policy::DeviceKind::Gpu, 96 * gib, 0, &placed1.items[0],
+        );
+        assert_eq!(bd1.other_bytes, 0, "rht128-sign-tables must not land in other_bytes");
+        assert!(bd1.reserve.iter().any(|c| c.name == cuteafd_core::RHT128_SIGN_TABLES_OWNER && c.bytes == 6_144));
+        let load_upload = solved1.facts.allocations.iter().find(|a| a.group == "shared/rht128-upload")
+            .expect("single i4mr must charge load-only rht128 upload");
+        assert_eq!((load_upload.location, load_upload.bytes, load_upload.lifetime),
+            (Location::PINNED, 6_144, PlanLifetime { first: Phase::Load, last: Phase::Load }));
+
+        let (unrot1, solved_unrot1) = admitted(&make_single(GqaRowServingLayout::I4m, false, 64)).unwrap();
+        assert!(!unrot1.items[0].iter().any(|i| i.group == cuteafd_core::RHT128_SIGN_TABLES_OWNER));
+        assert!(!solved_unrot1.facts.allocations.iter().any(|a| a.group == "shared/rht128-upload"));
+
+        // 4. Private 2-RTX i4mr splits 6,144 B across ranks (3,072 + 3,072 on 24/24 split), other_bytes == 0.
+        let (placed2, solved2) = dual_admitted_bms_candidate(&make_dual(GqaRowServingLayout::I4mr, false, 64)).unwrap();
+        let r0_signs = placed2.items[0].iter().find(|i| i.group == cuteafd_core::RHT128_SIGN_TABLES_OWNER).unwrap().bytes;
+        let r1_signs = placed2.items[1].iter().find(|i| i.group == cuteafd_core::RHT128_SIGN_TABLES_OWNER).unwrap().bytes;
+        assert_eq!((r0_signs, r1_signs, r0_signs + r1_signs), (3_072, 3_072, 6_144));
+        for gpu in 0..2 {
+            let bd = crate::placement::reserve::breakdown(
+                format!("rtx{gpu}"), cuteafd_core::memory_policy::DeviceKind::Gpu, 96 * gib, 0, &placed2.items[gpu],
+            );
+            assert_eq!(bd.other_bytes, 0);
+        }
+        assert_eq!(
+            solved2.facts.allocations.iter()
+                .filter(|a| a.group == "shared/rht128-upload" && a.lifetime == PlanLifetime { first: Phase::Load, last: Phase::Load })
+                .map(|a| a.bytes)
+                .sum::<u64>(),
+            6_144
+        );
     }
 }

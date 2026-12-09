@@ -1,7 +1,8 @@
 //! Sparse Qwen target programs store whole pages of integer or Design B BMS records.
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::{
-    BmsPageLayout, GqaBmsKvLayout, GqaRowIntKvLayout, KV_BMS_BLOCK_ROWS, KV_BMS_PAGE_VERSION, KV_BMS_SEAL_ROWS,
+    bms_rotates_k, BmsPageLayout, GqaBmsKvLayout, GqaRowIntKvLayout, KV_BMS_BLOCK_ROWS,
+    KV_BMS_PAGE_VERSION, KV_BMS_SEAL_ROWS, RHT_LAYOUT_VERSION,
 };
 use serde_json::Value;
 
@@ -19,6 +20,20 @@ pub(crate) fn parse_unrotated_bms_tag(name: &str, tag: &str) -> Result<Option<Gq
         "i4m" => Ok(Some(GqaBmsKvLayout::I4m)),
         "i8_i4m" => Ok(Some(GqaBmsKvLayout::I8I4m)),
         "i4mr" | "i8_i4mr" => bail!("{name}: rotated BMS KV layout {tag} is not supported yet"),
+        _ => Ok(None),
+    }
+}
+
+/// Parse BMS writer/reader tags for Qwen4 / Qwen4-MoE / dense Qwen (#493 PR 1):
+/// admits unrotated `i4m` / `i8_i4m` plus private rotated `i4mr`, and keeps `i8_i4mr` fail-closed.
+/// Sealer exports MUST continue using [`parse_unrotated_bms_tag`] so rotated seal cubins are never
+/// duplicated (base `i4m` sealers are reused strictly inside `SealOwner`).
+pub(crate) fn parse_qwen_bms_tag(name: &str, tag: &str) -> Result<Option<GqaBmsKvLayout>> {
+    match tag {
+        "i4m" => Ok(Some(GqaBmsKvLayout::I4m)),
+        "i8_i4m" => Ok(Some(GqaBmsKvLayout::I8I4m)),
+        "i4mr" => Ok(Some(GqaBmsKvLayout::I4mr)),
+        "i8_i4mr" => bail!("{name}: rotated BMS KV layout {tag} is not supported yet"),
         _ => Ok(None),
     }
 }
@@ -78,9 +93,10 @@ pub(crate) fn validate_gqa_split_seal_entry(
 }
 
 /// Parse Option (a) BMS sparse-Qwen target symbols (`qwen4_*` and `qwen4moe_*`).
-/// Returns `(is_moe, layout, kind)` when `name` is an unrotated BMS symbol (`i4m` / `i8_i4m`),
-/// refuses rotated tags (`i4mr` / `i8_i4mr`) and unsupported capacities (e.g. `_m128` on BMS),
-/// and returns `Ok(None)` for non-BMS symbols.
+/// Returns `(is_moe, layout, kind)` when `name` is an admitted BMS symbol (`i4m` / `i8_i4m` for
+/// writers, readers, and sealers; private `i4mr` for writers and readers only — base `i4m`
+/// sealers are reused). Refuses `i8_i4mr`, rotated sealer symbols, and unsupported capacities
+/// (e.g. `_m128` on BMS), and returns `Ok(None)` for non-BMS symbols.
 pub fn bms_record_name(name: &str) -> Result<Option<(bool, GqaBmsKvLayout, Qwen4BmsProgram)>> {
     let (is_moe, op) = if let Some(op) = name.strip_prefix("qwen4_") {
         (false, op)
@@ -100,12 +116,12 @@ pub fn bms_record_name(name: &str) -> Result<Option<(bool, GqaBmsKvLayout, Qwen4
         return Ok(Some((is_moe, bms, Qwen4BmsProgram::SealStaging)));
     }
     if let Some(tag) = op.strip_prefix("attn_post_kv_") {
-        let Some(bms) = parse_unrotated_bms_tag(name, tag)? else { return Ok(None); };
+        let Some(bms) = parse_qwen_bms_tag(name, tag)? else { return Ok(None); };
         return Ok(Some((is_moe, bms, Qwen4BmsProgram::Writer)));
     }
     if let Some(stem) = op.strip_prefix("sparse_gqa_kv_") {
         let Some((tag, suffix)) = stem.rsplit_once("_m") else { return Ok(None); };
-        let Some(bms) = parse_unrotated_bms_tag(name, tag)? else { return Ok(None); };
+        let Some(bms) = parse_qwen_bms_tag(name, tag)? else { return Ok(None); };
         let rows = suffix.parse::<u64>().with_context(|| format!("{name}: invalid BMS sparse reader capacity"))?;
         ensure!(suffix == rows.to_string() && matches!(rows, 64 | 4096),
             "{name}: BMS sparse reader supports only m64 and m4096 (got m{suffix})");
@@ -195,9 +211,23 @@ fn validate_bms_entry(name: &str, entry: &Value, is_moe: bool, bms: GqaBmsKvLayo
                 && geometry["head_dim"] == head_dim
                 && geometry["page_rows"] == KV_BMS_SEAL_ROWS
                 && geometry["max_rows"] == 4096
-                && geometry.get("route").is_none(),
+                && geometry.get("route").is_none()
+                && geometry.get("live_rows").is_none(),
                 "{name}: BMS sparse writer geometry differs");
-            let operands: &[(&str, &str, &str, &str)] = &[
+            if bms.rotated() {
+                ensure!(
+                    geometry["rht_layout_version"] == RHT_LAYOUT_VERSION
+                        && geometry["base_layout"] == bms.unrotated_sealer_base().label(),
+                    "{name}: rotated BMS sparse writer missing rht_layout_version or base_layout"
+                );
+            } else {
+                ensure!(
+                    geometry.get("rht_layout_version").is_none(),
+                    "{name}: unrotated BMS sparse writer must not set rht_layout_version"
+                );
+            }
+            let sign_shape = format!("[{}]", head_dim / 32);
+            let mut operands: Vec<(&str, &str, &str, &str)> = vec![
                 ("proj", "bfloat16", &proj, "in"), ("q_norm", "bfloat16", "[256]", "in"),
                 ("k_norm", "bfloat16", "[256]", "in"), ("iq_norm", "bfloat16", "[128]", "in"),
                 ("ik_norm", "bfloat16", "[128]", "in"), ("rope_positions", "int32", "[rows,3]", "in"),
@@ -211,12 +241,18 @@ fn validate_bms_entry(name: &str, entry: &Value, is_moe: bool, bms: GqaBmsKvLayo
                 ("staging_slots", "int32", "[rows]", "in"),
                 ("launch_rows", "bfloat16", &launch_rows, "out"),
             ];
+            if bms.rotated() {
+                if bms_rotates_k(bms) {
+                    operands.push(("k_signs", "int32", &sign_shape, "in"));
+                }
+                operands.push(("v_signs", "int32", &sign_shape, "in"));
+            }
             let scalars = &[
                 ("rows", "int32"),
                 ("staging_slot_stride", "int64"),
                 ("launch_rows_stride", "int64"),
             ];
-            crate::programs::validate_typed_record_operands(name, entry, operands, scalars)
+            crate::programs::validate_typed_record_operands(name, entry, &operands, scalars)
         }
         Qwen4BmsProgram::Reader(rows) => {
             let route = if rows == 4096 { "prefill" } else { "decode" };
@@ -249,18 +285,37 @@ fn validate_bms_entry(name: &str, entry: &Value, is_moe: bool, bms: GqaBmsKvLayo
                 && geometry["head_dim"] == head_dim
                 && geometry["width"] == 2112
                 && geometry["route"] == route
-                && geometry["max_rows"] == rows,
+                && geometry["max_rows"] == rows
+                && geometry.get("live_rows").is_none(),
                 "{name}: BMS sparse reader geometry differs");
-            let operands: &[(&str, &str, &str, &str)] = &[
+            if bms.rotated() {
+                ensure!(
+                    geometry["rht_layout_version"] == RHT_LAYOUT_VERSION
+                        && geometry["base_layout"] == bms.unrotated_sealer_base().label()
+                        && geometry["splits"] == 1
+                        && geometry["inverse_fused"] == true,
+                    "{name}: rotated BMS sparse reader missing rht_layout_version, base_layout, splits=1, or inverse_fused=true"
+                );
+            } else {
+                ensure!(
+                    geometry.get("rht_layout_version").is_none(),
+                    "{name}: unrotated BMS sparse reader must not set rht_layout_version"
+                );
+            }
+            let sign_shape = format!("[{}]", head_dim / 32);
+            let mut operands: Vec<(&str, &str, &str, &str)> = vec![
                 ("query", "bfloat16", &query, "in"), ("kv_cache", "uint8", &page, "in"),
                 ("positions", "int64", "[rows]", "in"), ("page_table", "int32", "[rows|1,table_stride]", "in"),
                 ("indices", "int32", "[rows,2112]", "in"), ("out", "bfloat16", &gate, "out"),
                 ("scratch", "uint8", "[sparse_gqa_scratch_bytes]", "scratch"),
             ];
+            if bms.rotated() {
+                operands.push(("v_signs", "int32", &sign_shape, "in"));
+            }
             let scalars = &[
                 ("rows", "int32"), ("table_width", "int32"), ("table_stride", "int32"), ("plan_rows", "int32"),
             ];
-            crate::programs::validate_typed_record_operands(name, entry, operands, scalars)
+            crate::programs::validate_typed_record_operands(name, entry, &operands, scalars)
         }
         Qwen4BmsProgram::SealStaging | Qwen4BmsProgram::SealFromLaunchRows => {
             let is_staging = kind == Qwen4BmsProgram::SealStaging;
@@ -525,13 +580,131 @@ mod tests {
                 }
             }
         }
-        // Rotated BMS tags and m128 BMS readers are refused fail-closed.
+        // Rotated `i8_i4mr`, rotated sealer symbols, and m128 BMS readers stay refused fail-closed.
         for bad in [
-            "qwen4_attn_post_kv_i4mr", "qwen4_attn_post_kv_i8_i4mr",
-            "qwen4moe_bms_seal_kv_i4mr", "qwen4moe_bms_seal_from_kv_i8_i4mr",
-            "qwen4_sparse_gqa_kv_i4m_m128", "qwen4moe_sparse_gqa_kv_i8_i4m_m128",
+            "qwen4_attn_post_kv_i8_i4mr", "qwen4moe_attn_post_kv_i8_i4mr",
+            "qwen4_sparse_gqa_kv_i8_i4mr_m64", "qwen4moe_sparse_gqa_kv_i8_i4mr_m4096",
+            "qwen4_bms_seal_kv_i4mr", "qwen4moe_bms_seal_kv_i4mr",
+            "qwen4_bms_seal_from_kv_i4mr", "qwen4moe_bms_seal_from_kv_i8_i4mr",
+            "qwen4_sparse_gqa_kv_i4m_m128", "qwen4_sparse_gqa_kv_i4mr_m128",
+            "qwen4moe_sparse_gqa_kv_i8_i4m_m128", "qwen4moe_sparse_gqa_kv_i4mr_m128",
         ] {
             assert!(bms_record_name(bad).is_err(), "{bad}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4_and_qwen4moe_i4mr_entries_validate_s1_rht128_abi_and_fail_closed() -> Result<()> {
+        for is_moe in [false, true] {
+            let prefix = if is_moe { "qwen4moe" } else { "qwen4" };
+            let heads = if is_moe { 16 } else { 24 };
+            let in_width = 2 * heads * 256 + 2 * 2 * 256 + 4 * 128 + 128;
+            let gate_width = heads * 256;
+            let bms = GqaBmsKvLayout::I4mr;
+            let page = BmsPageLayout::gqa_rows(bms, 2, 256, 256, 64);
+            let c = bms.channels(2, 256, 256);
+            let page_shape = format!("[pages,{}]", page.stride());
+            let staging_shape = format!("[staging_slots,64,{c}]");
+            let launch_shape = format!("[rows,{c}]");
+            let writer_name = format!("{prefix}_attn_post_kv_i4mr");
+            let writer = json!({
+                "name": writer_name, "family": prefix,
+                "op": if is_moe { "attn_post_kv_i4mr" } else { "attn_post" },
+                "params": { "max_rows": 4096, "kv_format": "i4mr" },
+                "capacity_rows": 4096,
+                "geometry": {
+                    "heads": heads, "kv_heads": 2, "head_dim": 256, "page_rows": 64, "max_rows": 4096,
+                    "kv_format": "i4mr", "base_layout": "i4m", "kv_cache": "i4mr",
+                    "record_bytes": page.record, "header_bytes": page.header,
+                    "page_stride_bytes": page.stride(), "bms_version": 1, "kv_bms_page_version": 1,
+                    "staging_channels": c, "staging_row_bytes": c * 2,
+                    "rht_layout_version": RHT_LAYOUT_VERSION,
+                },
+                "pointers": [
+                    {"name": "proj", "dtype": "bfloat16", "shape": format!("[rows,{in_width}]"), "role": "in"},
+                    {"name": "q_norm", "dtype": "bfloat16", "shape": "[256]", "role": "in"},
+                    {"name": "k_norm", "dtype": "bfloat16", "shape": "[256]", "role": "in"},
+                    {"name": "iq_norm", "dtype": "bfloat16", "shape": "[128]", "role": "in"},
+                    {"name": "ik_norm", "dtype": "bfloat16", "shape": "[128]", "role": "in"},
+                    {"name": "rope_positions", "dtype": "int32", "shape": "[rows,3]", "role": "in"},
+                    {"name": "block_rope_positions", "dtype": "int32", "shape": "[rows,3]", "role": "in"},
+                    {"name": "kv_slots", "dtype": "int64", "shape": "[rows]", "role": "in"},
+                    {"name": "pool_slots", "dtype": "int64", "shape": "[rows]", "role": "in"},
+                    {"name": "kv_cache", "dtype": "uint8", "shape": page_shape, "role": "inout"},
+                    {"name": "token_keys", "dtype": "bfloat16", "shape": "[record_slots,128]", "role": "inout"},
+                    {"name": "index_cache", "dtype": "bfloat16", "shape": "[pool_slots,128]", "role": "inout"},
+                    {"name": "query", "dtype": "bfloat16", "shape": format!("[rows,{heads},256]"), "role": "out"},
+                    {"name": "gate", "dtype": "bfloat16", "shape": format!("[rows,{gate_width}]"), "role": "out"},
+                    {"name": "index_q", "dtype": "bfloat16", "shape": "[rows,4,128]", "role": "out"},
+                    {"name": "staging", "dtype": "bfloat16", "shape": staging_shape, "role": "inout"},
+                    {"name": "staging_slots", "dtype": "int32", "shape": "[rows]", "role": "in"},
+                    {"name": "launch_rows", "dtype": "bfloat16", "shape": launch_shape, "role": "out"},
+                    {"name": "k_signs", "dtype": "int32", "shape": "[8]", "role": "in"},
+                    {"name": "v_signs", "dtype": "int32", "shape": "[8]", "role": "in"},
+                ],
+                "scalars": [
+                    {"name": "rows", "type": "int32"},
+                    {"name": "staging_slot_stride", "type": "int64"},
+                    {"name": "launch_rows_stride", "type": "int64"},
+                ]
+            });
+            assert_eq!(bms_record_name(&writer_name)?, Some((is_moe, bms, Qwen4BmsProgram::Writer)));
+            validate_record_entry(&writer_name, &writer)?;
+            // Fail closed on wrong rht_layout_version, live_rows, or missing sign pointer.
+            let mut bad_ver = writer.clone();
+            bad_ver["geometry"]["rht_layout_version"] = 2.into();
+            assert!(validate_record_entry(&writer_name, &bad_ver).is_err());
+            let mut bad_live = writer.clone();
+            bad_live["geometry"]["live_rows"] = true.into();
+            assert!(validate_record_entry(&writer_name, &bad_live).is_err());
+            let mut missing_sign = writer.clone();
+            missing_sign["pointers"].as_array_mut().unwrap().pop();
+            assert!(validate_record_entry(&writer_name, &missing_sign).is_err());
+
+            for (rows, route) in [(64u64, "decode"), (4096u64, "prefill")] {
+                let reader_name = format!("{prefix}_sparse_gqa_kv_i4mr_m{rows}");
+                let reader = json!({
+                    "name": reader_name, "family": prefix,
+                    "op": if is_moe { format!("sparse_gqa_kv_i4mr_m{rows}") } else { "sparse_gqa".into() },
+                    "params": { "max_rows": rows, "kv_format": "i4mr", "route": route },
+                    "capacity_rows": rows,
+                    "geometry": {
+                        "heads": heads, "kv_heads": 2, "head_dim": 256, "page_rows": 64, "width": 2112,
+                        "route": route, "max_rows": rows, "kv_format": "i4mr", "base_layout": "i4m",
+                        "record_bytes": page.record, "header_bytes": page.header,
+                        "page_stride_bytes": page.stride(), "bms_version": 1,
+                        "rht_layout_version": RHT_LAYOUT_VERSION,
+                        "splits": 1, "inverse_fused": true,
+                    },
+                    "pointers": [
+                        {"name": "query", "dtype": "bfloat16", "shape": format!("[rows,{heads},256]"), "role": "in"},
+                        {"name": "kv_cache", "dtype": "uint8", "shape": page_shape, "role": "in"},
+                        {"name": "positions", "dtype": "int64", "shape": "[rows]", "role": "in"},
+                        {"name": "page_table", "dtype": "int32", "shape": "[rows|1,table_stride]", "role": "in"},
+                        {"name": "indices", "dtype": "int32", "shape": "[rows,2112]", "role": "in"},
+                        {"name": "out", "dtype": "bfloat16", "shape": format!("[rows,{gate_width}]"), "role": "out"},
+                        {"name": "scratch", "dtype": "uint8", "shape": "[sparse_gqa_scratch_bytes]", "role": "scratch"},
+                        {"name": "v_signs", "dtype": "int32", "shape": "[8]", "role": "in"},
+                    ],
+                    "scalars": [
+                        {"name": "rows", "type": "int32"}, {"name": "table_width", "type": "int32"},
+                        {"name": "table_stride", "type": "int32"}, {"name": "plan_rows", "type": "int32"},
+                    ]
+                });
+                assert_eq!(bms_record_name(&reader_name)?, Some((is_moe, bms, Qwen4BmsProgram::Reader(rows))));
+                validate_record_entry(&reader_name, &reader)?;
+                let mut bad_splits = reader.clone();
+                bad_splits["geometry"]["splits"] = 4.into();
+                assert!(validate_record_entry(&reader_name, &bad_splits).is_err());
+                let mut bad_unfused = reader.clone();
+                bad_unfused["geometry"]["inverse_fused"] = false.into();
+                assert!(validate_record_entry(&reader_name, &bad_unfused).is_err());
+                let mut with_live = reader.clone();
+                with_live["pointers"].as_array_mut().unwrap()
+                    .push(json!({"name": "live_rows_ptr", "dtype": "int32", "shape": "[1]", "role": "in"}));
+                assert!(validate_record_entry(&reader_name, &with_live).is_err());
+            }
         }
         Ok(())
     }

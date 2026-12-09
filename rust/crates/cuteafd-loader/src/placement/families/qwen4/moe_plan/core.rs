@@ -14,8 +14,19 @@ use std::{
 pub(crate) const CORE_RECEIPT_SCHEMA_V2: &str = "qwen4moe.union-core-receipt.v2";
 pub(crate) const EXPECTED_CORE_PROGRAMS: usize = 46;
 pub(crate) const EXPECTED_BMS_CORE_PROGRAMS: usize = 10;
+pub(crate) const EXPECTED_RHT128_CORE_PROGRAMS: usize = 3;
+pub(crate) const EXPECTED_BMS_RHT128_CORE_PROGRAMS: usize =
+    EXPECTED_CORE_PROGRAMS + EXPECTED_BMS_CORE_PROGRAMS + EXPECTED_RHT128_CORE_PROGRAMS;
 pub(crate) const LIVE_CORE_PROGRAMS: usize = 74;
 pub(crate) const LIVE_BMS_CORE_PROGRAMS: usize = LIVE_CORE_PROGRAMS + EXPECTED_BMS_CORE_PROGRAMS;
+pub(crate) const LIVE_BMS_RHT128_CORE_PROGRAMS: usize =
+    LIVE_BMS_CORE_PROGRAMS + EXPECTED_RHT128_CORE_PROGRAMS;
+
+pub(crate) const EXPECTED_RHT128_CORE_NAMES: [&str; EXPECTED_RHT128_CORE_PROGRAMS] = [
+    "qwen4moe_attn_post_kv_i4mr",
+    "qwen4moe_sparse_gqa_kv_i4mr_m4096",
+    "qwen4moe_sparse_gqa_kv_i4mr_m64",
+];
 
 pub(crate) const EXPECTED_BMS_CORE_NAMES: [&str; EXPECTED_BMS_CORE_PROGRAMS] = [
     "qwen4moe_attn_post_kv_i4m",
@@ -144,7 +155,7 @@ impl CorePrograms {
     /// Verified coordinator core objects loaded for one rank. Routed objects are independently bound.
     pub fn selected_names(&self, shape: &super::Shape) -> Result<BTreeSet<&str>> {
         ensure!(!shape.live_core || shape.graphs && self.live,
-            "Qwen4 MoE live decode requires decode graphs and a sealed 74-entry (or 84-entry BMS) v3 coordinator core");
+            "Qwen4 MoE live decode requires decode graphs and a sealed 74-entry (or 84/87-entry BMS) v3 coordinator core");
         let live = if shape.live_core {
             let capacity = crate::families::qwen4::decode_capacity(shape.decode_rows);
             let names = live_names(shape.kv_format, capacity);
@@ -157,7 +168,7 @@ impl CorePrograms {
         Ok(self.programs.keys().map(String::as_str).filter(|name| {
             if name.ends_with("_live") { return live.contains(*name); }
             let op = name.trim_start_matches("qwen4moe_");
-            crate::families::qwen4::kv_record_operation(op).is_none_or(|layout| layout == shape.kv_format)
+            crate::families::qwen4::kv_record_operation_matches(op, shape.kv_format)
         }).collect())
     }
 
@@ -217,6 +228,38 @@ impl CorePrograms {
         out
     }
 
+    #[cfg(test)]
+    pub(super) fn with_bms_rht128_exports(&self) -> Self {
+        let mut out = self.with_bms_exports();
+        for name in EXPECTED_RHT128_CORE_NAMES {
+            let (cap, scratch) = if name.ends_with("_m64") {
+                (64, 2_048)
+            } else if name.ends_with("_m4096") {
+                (4096, 32_768)
+            } else {
+                (4096, 0)
+            };
+            out.programs.entry(name.to_owned()).or_insert((cap, scratch));
+        }
+        out
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_live_and_bms_rht128_exports(&self) -> Self {
+        let mut out = self.with_live_and_bms_exports();
+        for name in EXPECTED_RHT128_CORE_NAMES {
+            let (cap, scratch) = if name.ends_with("_m64") {
+                (64, 2_048)
+            } else if name.ends_with("_m4096") {
+                (4096, 32_768)
+            } else {
+                (4096, 0)
+            };
+            out.programs.entry(name.to_owned()).or_insert((cap, scratch));
+        }
+        out
+    }
+
     /// Open coordinator BF16 core programs from a production union-role `ProgramKit` sidecar
     /// (`core/core-receipt.json`), verified fail-closed against `kit.json` and sibling `PROGRAMS.json`.
     pub(super) fn open_union(
@@ -227,8 +270,11 @@ impl CorePrograms {
     ) -> Result<Self> {
         let core_meta = kit["core"].as_object().context("coordinator kit missing core receipt metadata")?;
         let count = usize::try_from(core_meta.get("program_count").and_then(Value::as_u64).context("core program count")?)?;
-        let live = count == LIVE_CORE_PROGRAMS || count == LIVE_BMS_CORE_PROGRAMS;
-        let has_bms = count == EXPECTED_CORE_PROGRAMS + EXPECTED_BMS_CORE_PROGRAMS || count == LIVE_BMS_CORE_PROGRAMS;
+        let live = matches!(count, LIVE_CORE_PROGRAMS | LIVE_BMS_CORE_PROGRAMS | LIVE_BMS_RHT128_CORE_PROGRAMS);
+        let has_rht128 = matches!(count, EXPECTED_BMS_RHT128_CORE_PROGRAMS | LIVE_BMS_RHT128_CORE_PROGRAMS);
+        let has_bms = has_rht128
+            || count == EXPECTED_CORE_PROGRAMS + EXPECTED_BMS_CORE_PROGRAMS
+            || count == LIVE_BMS_CORE_PROGRAMS;
         ensure!(
             core_meta.get("receipt").and_then(Value::as_str) == Some("core/core-receipt.json")
                 && (count == EXPECTED_CORE_PROGRAMS || has_bms || live),
@@ -287,6 +333,9 @@ impl CorePrograms {
         let mut expected_names: BTreeSet<String> = EXPECTED_CORE_NAMES.into_iter().map(str::to_owned).collect();
         if has_bms {
             expected_names.extend(EXPECTED_BMS_CORE_NAMES.into_iter().map(str::to_owned));
+        }
+        if has_rht128 {
+            expected_names.extend(EXPECTED_RHT128_CORE_NAMES.into_iter().map(str::to_owned));
         }
         if live {
             for layout in GqaRowServingLayout::ALL.iter().copied().filter(|layout| layout.bms_layout().is_none()) {

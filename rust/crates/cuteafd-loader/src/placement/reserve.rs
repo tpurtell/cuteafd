@@ -166,6 +166,11 @@ fn categorize(device: String, cap_bytes: u64, items: &[cuteafd_core::memory_layo
             Category::Weights | Category::Embedding | Category::Experts | Category::Drafter => &mut breakdown.weights_bytes,
             Category::Workspace | Category::Transport | Category::Staging => &mut breakdown.workspace_bytes,
             Category::Kv | Category::Prefix => &mut breakdown.kv_bytes,
+            Category::Tables if item.group == cuteafd_core::RHT128_SIGN_TABLES_OWNER => {
+                let entry = components.entry(item.group.clone()).or_default();
+                *entry = entry.saturating_add(item.bytes);
+                continue;
+            }
             Category::Tables => &mut breakdown.other_bytes,
             Category::Runtime | Category::Reserved => {
                 // Named by the item group's leading label (sources carry long evidence).
@@ -476,5 +481,20 @@ mod tests {
             .scoped(|| layout_lines(&layout, "glm5", &[96 << 30], &super::super::prepare_pool(
                 crate::plan::testing::pool_facts(&[96 << 30], super::super::planner::Context::automatic(1 << 20), None, 1, &[20 * 1024])).unwrap()));
         assert!(overridden[1].contains("(overridden)") && overridden[1].contains("SPARK_RESERVE 3072MiB"), "{}", overridden[1]);
+    }
+
+    #[test]
+    fn rht128_sign_tables_categorize_as_named_component_with_zero_other_bytes() {
+        use cuteafd_core::memory_layout::{Basis, Category, Item};
+        let items = [
+            Item::new(Category::Weights, "attention", "", 4 << 30, Basis::Exact),
+            Item::new(Category::Tables, cuteafd_core::RHT128_SIGN_TABLES_OWNER, "", 6_144, Basis::Exact),
+            Item::new(Category::Kv, "records", "", 1 << 30, Basis::Formula),
+        ];
+        let device = MemoryPolicy { gpu_reserve: Some(0), ..Default::default() }
+            .scoped(|| breakdown("rtx0", DeviceKind::Gpu, 96 << 30, gpu("qwen4"), &items));
+        assert_eq!(device.other_bytes, 0, "RHT-128 sign tables must never charge other_bytes");
+        assert!(device.reserve.iter().any(|c| c.name == cuteafd_core::RHT128_SIGN_TABLES_OWNER && c.bytes == 6_144),
+            "expected named rht128-sign-tables component, got {:?}", device.reserve);
     }
 }

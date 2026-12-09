@@ -205,6 +205,11 @@ impl Blocks<'_, '_> {
                         ("staging_slots", rank_storage.staging_slots.buffer.ptr),
                         ("launch_rows", rank_storage.launch_rows.buffer.ptr),
                     ]);
+                    if self.admitted.kv_format == cuteafd_core::GqaRowServingLayout::I4mr {
+                        let ptrs = rank_storage.rht128.layer_ptrs(index)?;
+                        post_pointers.push(("k_signs", ptrs.require_k(index)? as *mut std::ffi::c_void));
+                        post_pointers.push(("v_signs", ptrs.require_v(index)? as *mut std::ffi::c_void));
+                    }
                     self.launch(
                         "attn_post",
                         None,
@@ -217,9 +222,20 @@ impl Blocks<'_, '_> {
                 } else {
                     self.launch("attn_post", None, &post_pointers, &rows)?;
                 }
-                self.launch("full_gqa", Some(step.capacity), &[("query", p.query.ptr), ("kv_cache", kv.ptr),
-                    ("positions", p.positions.ptr), ("page_table", p.page_table.ptr),
-                    ("out", p.attention.ptr), ("scratch", p.scratch.ptr)],
+                let mut gqa_pointers = vec![
+                    ("query", p.query.ptr),
+                    ("kv_cache", kv.ptr),
+                    ("positions", p.positions.ptr),
+                    ("page_table", p.page_table.ptr),
+                    ("out", p.attention.ptr),
+                    ("scratch", p.scratch.ptr),
+                ];
+                if self.admitted.kv_format == cuteafd_core::GqaRowServingLayout::I4mr {
+                    let (bms, rank) = self.bms.context("dense Qwen i4mr requires BMS runtime state")?;
+                    let rank_storage = bms.rank(rank).context("dense BMS missing rank storage")?;
+                    gqa_pointers.push(("v_signs", rank_storage.rht128.require_v_ptr(index)? as *mut std::ffi::c_void));
+                }
+                self.launch("full_gqa", Some(step.capacity), &gqa_pointers,
                     &[rows[0], Scalar::I32(i32::try_from(step.table_stride)?), Scalar::I32(i32::try_from(step.splits)?)])?;
                 if let (Some((bms, rank)), Some((plan, scope))) = (self.bms, prepared) {
                     plan.after_attention(&scope.rank_member(bms.prepared_rank(rank)?, 0)?, index)?;

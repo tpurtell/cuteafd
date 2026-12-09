@@ -11,20 +11,25 @@ use crate::shared::bms_kernels::{
     bind_seals, launch_rows_stride, staging_slot_stride, PreparedPlan, PreparedProgramSealer, PreparedRankSealer, PreparedScope, SealLayer, SealOwner,
 };
 use crate::shared::bms_seal::{BmsSeal, PrefillSealer, FROM_STAGING};
-use crate::shared::memory::device::{Allocation, Device};
+use crate::shared::memory::device::{Allocation, Device, Stream};
 use crate::shared::memory::Tag;
+use crate::shared::rht128::Rht128SignArena;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{
-    prefill_stages, BmsKernelsNotExported, BmsMarkSegment, GqaRowServingLayout,
-    KV_BMS_LAUNCH_ROWS_OWNER, KV_BMS_SEAL_LIST_OWNER, KV_BMS_SEAL_ROWS, KV_BMS_STAGING_OWNER,
-    KV_BMS_STAGING_SLOTS_OWNER, KV_BMS_SEAL_UPLOAD_OWNER,
+    prefill_stages, rht128_identity_digest, BmsKernelsNotExported, BmsMarkSegment,
+    GqaRowServingLayout, Rht128ArenaIdentity, Rht128LayerIdentity, KV_BMS_LAUNCH_ROWS_OWNER,
+    KV_BMS_SEAL_LIST_OWNER, KV_BMS_SEAL_ROWS, KV_BMS_SEAL_UPLOAD_OWNER, KV_BMS_STAGING_OWNER,
+    KV_BMS_STAGING_SLOTS_OWNER,
 };
 use cuteafd_ffi::programs::Programs;
 use cuteafd_ffi::CuteafdDeviceBuffer;
+use cuteafd_loader::families::qwen::HybridAttention;
 use cuteafd_loader::families::qwen3_5::Qwen35Config;
 #[cfg(test)]
 use cuteafd_loader::placement::families::qwen3_5::bms_programs;
-use cuteafd_loader::placement::families::qwen3_5::{require_bms_programs, DenseBmsRank};
+use cuteafd_loader::placement::families::qwen3_5::{
+    require_bms_programs, rht128_table_plan, DenseBmsRank,
+};
 use std::ffi::c_void;
 use std::ops::Range;
 use std::rc::Rc;
@@ -47,9 +52,15 @@ pub(super) fn require_programs(
 }
 
 /// Canonical shared GQA seal owner for dense Qwen (`kv_heads=4, head_dim=256`).
+/// Rotated `i4mr` maps strictly inside [`SealOwner`] to the reused base `i4m` sealer cubins;
+/// `i8:i4mr` stays fail-closed.
 pub(super) fn seal_owner(cfg: &Qwen35Config, layout: GqaRowServingLayout) -> Result<SealOwner> {
     let bms = layout.bms_layout().context("dense Qwen BMS seal owner without BMS layout")?;
-    ensure!(!bms.rotated(), "dense Qwen rotated BMS layout {} is unsupported", bms.label());
+    ensure!(
+        bms != cuteafd_core::GqaBmsKvLayout::I8I4mr,
+        "dense Qwen rotated BMS layout {} is unsupported",
+        bms.label()
+    );
     Ok(SealOwner::Rows {
         layout: bms,
         kv_heads: cfg.kv_heads,
@@ -133,6 +144,8 @@ pub(super) struct DenseBmsRankStorage<'a> {
     pub launch_rows_stride: i64,
     /// Global layer index -> local full-attention ordinal on this rank (`None` if not owned/not full).
     pub layer_ordinals: Vec<Option<usize>>,
+    /// Single static RHT-128 sign-table arena for this rank (`0 B` when unrotated).
+    pub rht128: Rht128SignArena<'a>,
 }
 
 impl<'a> DenseBmsRankStorage<'a> {
@@ -206,6 +219,8 @@ pub(super) struct DenseBms<'a> {
     sealer: PreparedProgramSealer<'a>,
     slots: usize,
     pub ranks: Vec<Option<DenseBmsRankStorage<'a>>>,
+    /// Canonical cross-rank RHT-128 prefix identity digest (`None` when unrotated).
+    pub rht128_digest: Option<[u8; 32]>,
 }
 
 impl<'a> DenseBms<'a> {
@@ -214,13 +229,14 @@ impl<'a> DenseBms<'a> {
         cfg: &Qwen35Config,
         prefix: &'static str,
         layout: GqaRowServingLayout,
-        ranks: &[(Device<'a>, &'a Programs<'a>, *mut c_void)],
+        ranks: &[(Device<'a>, &'a Programs<'a>, &Stream<'a>)],
         owners: &[usize],
         kv: &[Option<Dev<'a>>],
         pages: usize,
         slots: usize,
     ) -> Result<Self> {
         let bms = layout.bms_layout().context("DenseBms::new without BMS layout")?;
+        let rotated_bms = bms.rotated().then_some(bms);
         let suffix = bms.program_suffix();
         let owner = seal_owner(cfg, layout)?;
         let expected_pool_bytes = pages
@@ -228,6 +244,7 @@ impl<'a> DenseBms<'a> {
             .context("dense Qwen BMS pool bytes overflow")?;
         let mut rank_storages = Vec::with_capacity(ranks.len());
         let mut rank_sealers = Vec::with_capacity(ranks.len());
+        let mut arena_identities = Vec::with_capacity(ranks.len());
 
         for (rank_idx, &(device, programs, stream)) in ranks.iter().enumerate() {
             let mut layer_ordinals = vec![None; kv.len()];
@@ -238,7 +255,35 @@ impl<'a> DenseBms<'a> {
                     owned_full += 1;
                 }
             }
-            let Some(plan) = DenseBmsRank::for_layers(cfg, owned_full, slots, layout)? else {
+            let rht_plan = rht128_table_plan(cfg, owners, rank_idx, layout)?;
+            let layers_identity: Vec<Rht128LayerIdentity> = owners
+                .iter()
+                .enumerate()
+                .map(|(layer_index, &layer_owner)| {
+                    if layer_owner != rank_idx {
+                        Rht128LayerIdentity::foreign(layer_index, layer_owner)
+                    } else if cfg.attention[layer_index] == HybridAttention::Full {
+                        Rht128LayerIdentity::owned_from_bms_layout(
+                            layer_index,
+                            rotated_bms,
+                            cfg.head_dim,
+                            cfg.head_dim,
+                            cfg.kv_heads,
+                        )
+                    } else {
+                        Rht128LayerIdentity::owned_unrotated(layer_index)
+                    }
+                })
+                .collect();
+            let Some(plan) = DenseBmsRank::for_owners(cfg, owners, rank_idx, slots, layout)? else {
+                ensure!(rht_plan.is_empty(), "dense Qwen rank {rank_idx} has non-empty RHT-128 plan without full layers");
+                arena_identities.push(Rht128ArenaIdentity::from_plan(
+                    rank_idx,
+                    ranks.len(),
+                    cfg.attention.len(),
+                    layers_identity,
+                    &rht_plan,
+                )?);
                 rank_storages.push(None);
                 continue;
             };
@@ -264,8 +309,22 @@ impl<'a> DenseBms<'a> {
             let prefill = crate::shared::prefix::view(seal_list.buffer, 0, prefill_bytes)?;
             let commit = crate::shared::prefix::view(seal_list.buffer, prefill_bytes, usize::try_from(plan.seal_list.commit_bytes)?)?;
             let staging_slots = zeroed(KV_BMS_STAGING_SLOTS_OWNER, usize::try_from(plan.staging_slots_bytes())?, Tag::workspace("qwen35/bms-staging-slots"))?;
-            // SAFETY: `staging_slots` and `stream` belong to `device` and stay owned inside `DenseBms`.
-            unsafe { device.library.reserve_h2d_ordered(staging_slots.buffer, stream)? };
+            let rht128 = Rht128SignArena::load_on_stream(device, stream, rht_plan)?;
+            ensure!(
+                rht128.bytes() as u64 == plan.rht128_bytes,
+                "dense Qwen rank {rank_idx} RHT-128 arena ({} B) differs from admitted {} B",
+                rht128.bytes(),
+                plan.rht128_bytes
+            );
+            arena_identities.push(Rht128ArenaIdentity::from_plan(
+                rank_idx,
+                ranks.len(),
+                cfg.attention.len(),
+                layers_identity,
+                rht128.plan(),
+            )?);
+            // SAFETY: `staging_slots` and `stream.raw` belong to `device` and stay owned inside `DenseBms`.
+            unsafe { device.library.reserve_h2d_ordered(staging_slots.buffer, stream.raw)? };
 
             let seal_programs = bind_seals(device, programs, prefix, suffix, owner)?;
             let mut seal_layers = vec![None; kv.len()];
@@ -290,14 +349,14 @@ impl<'a> DenseBms<'a> {
             // SAFETY: every buffer belongs to `device` and remains pinned inside `DenseBms` (and
             // `DenseEngine::kv`, declared after `bms`) for the lifetime of `ProgramSealer`.
             let rank_sealer = unsafe {
-                PreparedRankSealer::new(device, stream, seal_programs, prefill, commit,
+                PreparedRankSealer::new(device, stream.raw, seal_programs, prefill, commit,
                     slot_stride, seal_layers, plan.launch_rows.rows)?
             };
             rank_sealers.push(rank_sealer);
             rank_storages.push(Some(DenseBmsRankStorage {
                 plan,
                 device,
-                stream,
+                stream: stream.raw,
                 staging,
                 launch_rows: launch_buf,
                 seal_list,
@@ -305,6 +364,7 @@ impl<'a> DenseBms<'a> {
                 slot_stride,
                 launch_rows_stride: launch_stride,
                 layer_ordinals,
+                rht128,
             }));
         }
         let sealer = PreparedProgramSealer::new(rank_sealers)?;
@@ -319,7 +379,15 @@ impl<'a> DenseBms<'a> {
                 && row.key.owner == Some(KV_BMS_SEAL_UPLOAD_OWNER)).map(|row| row.allocations).sum();
         ensure!(allocated_pinned == admitted_pinned && allocations == 2 * rank_storages.iter().flatten().count(),
             "dense Qwen BMS pinned mirrors differ from admitted bytes/backings");
-        Ok(Self { sealer, slots, ranks: rank_storages })
+        let rht128_digest = rht128_identity_digest(&arena_identities)?;
+        let any_rotated = bms.rotated() && cfg.full_layer_count() > 0;
+        ensure!(
+            rht128_digest.is_some() == any_rotated,
+            "dense Qwen RHT-128 digest presence ({}) disagrees with rotated BMS layout {}",
+            rht128_digest.is_some(),
+            bms.label()
+        );
+        Ok(Self { sealer, slots, ranks: rank_storages, rht128_digest })
     }
 
     pub(super) fn plan_prefill(&self, rows: usize, slot: i32, plan: &PrefillSealer) -> Result<PreparedPlan<'_, 'a>> {
@@ -391,6 +459,12 @@ impl<'a> DenseBms<'a> {
                     actual.allocated_bytes() == expected_bytes,
                     "dense Qwen rank {rank_idx} BMS allocations {:?} differ from admitted {expected_bytes:?}",
                     actual.allocated_bytes()
+                );
+                ensure!(
+                    actual.rht128.bytes() as u64 == plan.rht128_bytes,
+                    "dense Qwen rank {rank_idx} RHT-128 arena ({} B) differs from admitted {} B",
+                    actual.rht128.bytes(),
+                    plan.rht128_bytes
                 );
                 Ok(())
             }
@@ -659,6 +733,28 @@ mod tests {
                     cuteafd_loader::placement::families::qwen3_5::validate(&cfg, op, 0, layout, &native)?;
                     cuteafd_loader::placement::families::qwen3_5::validate_abi(op, 0, &native, layout)?;
                 }
+            }
+            // #493 PR 1: rotated `i4mr` reuses base `i4m` sealer cubins via `SealOwner::sealer_suffix`;
+            // `i8:i4mr` stays fail-closed.
+            assert!(seal_owner(&cfg, GqaRowServingLayout::I8I4mr).is_err());
+            let i4mr_owner = seal_owner(&cfg, GqaRowServingLayout::I4mr)?;
+            let sealer_suffix = i4mr_owner.sealer_suffix(GqaRowServingLayout::I4mr.program_suffix());
+            assert_eq!(sealer_suffix.as_ref(), "_kv_i4m");
+            let reused_names = cuteafd_core::bms_seal_names(prefix, &sealer_suffix);
+            for (from, name) in [(false, &reused_names[0]), (true, &reused_names[1])] {
+                let entry = entries.iter().find(|e| e["name"] == name.as_str())
+                    .with_context(|| format!("missing fixture entry {name}"))?;
+                let spec = cuteafd_ffi::programs::ProgramSpec {
+                    name: name.clone(),
+                    pointers: entry["pointers"].as_array().unwrap().iter()
+                        .map(|p| p["name"].as_str().unwrap().to_owned()).collect(),
+                    scalar_kinds: entry["scalars"].as_array().unwrap().iter()
+                        .map(|s| if s["type"] == "int64" { b'l' } else { b'i' }).collect(),
+                    scratch: Default::default(),
+                    capacity_rows: if from { 4096 } else { 64 },
+                    geometry: entry["geometry"].clone(),
+                };
+                crate::shared::bms_kernels::validate_seal_spec(name, from, i4mr_owner, &spec)?;
             }
         }
         Ok(())

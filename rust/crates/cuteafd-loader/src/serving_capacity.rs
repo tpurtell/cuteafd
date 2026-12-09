@@ -932,6 +932,30 @@ pub fn qwen_cache_geometry_rows(
     kv_format: GqaRowServingLayout,
     decode_rows: usize,
 ) -> Result<FamilyCacheGeometry, CacheGeometryError> {
+    qwen_cache_geometry_rows_inner(cfg, layers, mtp, kv_format, decode_rows, false)
+}
+
+/// Private BMS candidate geometry admitting rotated `i4mr` while keeping `i8:i4mr`,
+/// native MTP, and `decode_rows > 64` fail-closed. Public callers must use
+/// [`qwen_cache_geometry_rows`].
+pub fn qwen_cache_geometry_rows_bms_candidate(
+    cfg: &Qwen4Config,
+    layers: usize,
+    mtp: bool,
+    kv_format: GqaRowServingLayout,
+    decode_rows: usize,
+) -> Result<FamilyCacheGeometry, CacheGeometryError> {
+    qwen_cache_geometry_rows_inner(cfg, layers, mtp, kv_format, decode_rows, true)
+}
+
+fn qwen_cache_geometry_rows_inner(
+    cfg: &Qwen4Config,
+    layers: usize,
+    mtp: bool,
+    kv_format: GqaRowServingLayout,
+    decode_rows: usize,
+    allow_rotated_i4mr: bool,
+) -> Result<FamilyCacheGeometry, CacheGeometryError> {
     selected("qwen4", cfg.layers, layers)?;
     if !(1..=crate::families::qwen4::MAX_DECODE_ROWS).contains(&decode_rows) {
         return Err(CacheGeometryError::Unsupported {
@@ -940,7 +964,8 @@ pub fn qwen_cache_geometry_rows(
         });
     }
     if let Some(bms) = kv_format.bms_layout() {
-        if bms.rotated() {
+        let rotated_allowed = allow_rotated_i4mr && bms == cuteafd_core::GqaBmsKvLayout::I4mr;
+        if bms.rotated() && !rotated_allowed {
             return Err(CacheGeometryError::Unsupported {
                 family: "qwen4",
                 what: "rotated BMS KV cache (i4mr / i8:i4mr)",

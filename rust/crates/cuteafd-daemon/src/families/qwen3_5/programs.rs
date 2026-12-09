@@ -290,4 +290,86 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn rht128_i4mr_dense_abi_enforces_single_split_v_signs_and_reused_base_sealer() -> Result<()> {
+        let cfg = cfg();
+        let i4mr = cuteafd_core::GqaRowServingLayout::I4mr;
+        let post = ProgramSpec {
+            name: "qwen35_attn_post_kv_i4mr".into(),
+            pointers: ["proj", "q_norm", "k_norm", "rope_positions", "kv_slots", "kv_cache",
+                "query", "gate", "staging", "staging_slots", "launch_rows", "k_signs", "v_signs"]
+                .map(str::to_owned).to_vec(),
+            scalar_kinds: b"ill".to_vec(),
+            scratch: Default::default(),
+            capacity_rows: 4096,
+            geometry: json!({
+                "hidden": 4096, "max_rows": 4096, "heads": 16, "kv_heads": 4, "head_dim": 256,
+                "in_width": 10240, "indexed": false,
+                "rope_dim": 64, "rope_theta": 1e7, "eps": 1e-6, "zero_centered": true,
+                "kv_format": "i4mr", "kv_cache": "i4mr", "record_bytes": 1104, "page_rows": 64,
+                "bms_version": 1, "kv_bms_page_version": 1, "block_rows": 16,
+                "header_bytes": 1056, "page_stride_bytes": 74_880,
+                "staging_channels": 2048, "staging_row_bytes": 4096,
+                "rht_layout_version": 1, "base_layout": "i4m"
+            }),
+        };
+        validate(&cfg, "attn_post", 4096, i4mr, &post)?;
+        validate_abi("attn_post", 4096, i4mr, &post)?;
+        assert!(validate(&cfg, "attn_post", 4096, cuteafd_core::GqaRowServingLayout::I8I4mr, &post).is_err());
+
+        let gqa = ProgramSpec {
+            name: "qwen35_full_gqa_kv_i4mr_m64".into(),
+            pointers: ["query", "kv_cache", "positions", "page_table", "out", "scratch", "v_signs"]
+                .map(str::to_owned).to_vec(),
+            scalar_kinds: b"iii".to_vec(),
+            scratch: [("scratch".into(), 1_052_672)].into(),
+            capacity_rows: 64,
+            geometry: json!({
+                "max_rows": 64, "heads": 16, "kv_heads": 4, "head_dim": 256,
+                "record_bytes": 1104, "kv_format": "i4mr", "indexed": false,
+                "page_rows": 64, "max_splits": 1, "split_chunk": 0, "per_row_splits": false,
+                "causal": true, "empty_rows_zero": true,
+                "bms_version": 1, "kv_bms_page_version": 1, "block_rows": 16,
+                "header_bytes": 1056, "page_stride_bytes": 74_880,
+                "rht_layout_version": 1, "base_layout": "i4m"
+            }),
+        };
+        validate(&cfg, "full_gqa", 64, i4mr, &gqa)?;
+        validate_abi("full_gqa", 64, i4mr, &gqa)?;
+
+        // Dense rotated i4mr MUST enforce max_splits == 1 (refuses multi-split!).
+        let mut multi_split = gqa.clone();
+        multi_split.geometry["max_splits"] = json!(8);
+        multi_split.geometry["split_chunk"] = json!(512);
+        multi_split.geometry["per_row_splits"] = json!(true);
+        assert!(validate(&cfg, "full_gqa", 64, i4mr, &multi_split).is_err());
+
+        // Missing v_signs or zero scratch fails closed.
+        let mut no_v = gqa.clone();
+        no_v.pointers.pop();
+        assert!(validate_abi("full_gqa", 64, i4mr, &no_v).is_err());
+        let mut zero_scratch = gqa;
+        zero_scratch.scratch.clear();
+        assert!(validate_abi("full_gqa", 64, i4mr, &zero_scratch).is_err());
+
+        // Reused base i4m sealers validate when layout == I4mr.
+        let seal = ProgramSpec {
+            name: "qwen35_bms_seal_kv_i4m".into(),
+            pointers: ["staging", "kv_cache", "source_slots", "page_ids"].map(str::to_owned).to_vec(),
+            scalar_kinds: b"lli".to_vec(),
+            scratch: Default::default(),
+            capacity_rows: 64,
+            geometry: json!({
+                "kv_heads": 4, "k_dim": 256, "v_dim": 256, "kv_format": "i4m", "kv_cache": "i4m",
+                "bms_version": 1, "kv_bms_page_version": 1, "page_rows": 64, "block_rows": 16,
+                "record_bytes": 1104, "header_bytes": 1056, "page_stride_bytes": 74_880,
+                "staging_channels": 2048, "staging_row_bytes": 4096, "mode": "staging"
+            }),
+        };
+        validate(&cfg, "bms_seal", 0, i4mr, &seal)?;
+        validate_abi("bms_seal", 0, i4mr, &seal)?;
+        assert!(validate(&cfg, "bms_seal", 0, cuteafd_core::GqaRowServingLayout::I8I4mr, &seal).is_err());
+        Ok(())
+    }
 }

@@ -429,10 +429,15 @@ impl PrefixFamily for DensePrefix<'_, '_> {
         let target = self.engine.borrow();
         let draft = self.mtp.as_ref().map(|mtp| mtp.draft_records())
             .or_else(|| self.drafter.as_ref().map(|draft| draft.draft_records()));
-        cuteafd_core::PrefixIdentity::new("qwen_dense_gdn_f32_v1",
-                cuteafd_core::KvRecords::gqa_serving_rows(target.kv_format, target.cfg.kv_heads, target.cfg.head_dim))
-            .with_draft(draft)
-            .with_split(cuteafd_core::KvSplit::layers(target.homes.gdn_layers.len()))
+        let rht128 = target.bms.as_ref().and_then(|bms| bms.rht128_digest);
+        identity(
+            target.kv_format,
+            target.cfg.kv_heads,
+            target.cfg.head_dim,
+            draft,
+            target.homes.gdn_layers.len(),
+            rht128,
+        )
     }
     fn layout(&self) -> FamilyLayout {
         FamilyLayout { draft_page_bytes: self.mtp.as_ref()
@@ -548,6 +553,23 @@ impl PrefixFamily for DensePrefix<'_, '_> {
     }
 }
 
+fn identity(
+    kv_format: cuteafd_core::GqaRowServingLayout,
+    kv_heads: usize,
+    head_dim: usize,
+    draft: Option<cuteafd_core::DraftRecords>,
+    ranks: usize,
+    rht128: Option<[u8; 32]>,
+) -> cuteafd_core::PrefixIdentity {
+    cuteafd_core::PrefixIdentity::new(
+        "qwen_dense_gdn_f32_v1",
+        cuteafd_core::KvRecords::gqa_serving_rows(kv_format, kv_heads, head_dim),
+    )
+    .with_draft(draft)
+    .with_split(cuteafd_core::KvSplit::layers(ranks))
+    .with_rht128_digest(rht128)
+}
+
 /// #2342: Qwen3.5's engine state is GPU-only, so the rollback contract is
 /// checked on the source: a restore validates before it writes, and the
 /// engine's abandon path resets the bound slot before the cold bind.
@@ -578,5 +600,43 @@ mod rollback_tests {
         let bind = body(source, "fn bind(&self, placement: &mut Placement)");
         assert!(bind.contains("reset_slot(placement.slot)"));
         assert!(bind.contains("bind_slot(placement.slot, &placement.units)"));
+    }
+
+    #[test]
+    fn dense_prefix_identity_attaches_rht128_digest_preserving_global_2rtx_layer_indices() {
+        use cuteafd_core::GqaRowServingLayout;
+        use cuteafd_loader::families::qwen::{GdnGeometry, GdnOutputGate, HybridAttention};
+        use cuteafd_loader::families::qwen3_5::Qwen35Config;
+        use cuteafd_loader::placement::families::qwen3_5::rht128_prefix_digest;
+        let cfg = Qwen35Config {
+            hidden: 5120, intermediate: 17408, vocab: 248320,
+            attention: (0..64).map(|l| if l % 4 == 3 { HybridAttention::Full } else { HybridAttention::Gdn }).collect(),
+            heads: 24, kv_heads: 4, head_dim: 256,
+            gdn: GdnGeometry { key_heads: 16, value_heads: 48, key_dim: 128, value_dim: 128,
+                conv_kernel: 4, output_gate: GdnOutputGate::Silu },
+            rope_dim: 64, rope_theta: 1e7, rms_norm_eps: 1e-6, max_context: 262144, mtp_layers: 0, tied_embeddings: false,
+        };
+        let all0 = vec![0usize; 64];
+        let dual: Vec<usize> = (0..64).map(|l| usize::from(l >= 32)).collect();
+
+        // Unrotated layouts have None digest and zero /rht128= tag.
+        for layout in [GqaRowServingLayout::Bf16, GqaRowServingLayout::I8, GqaRowServingLayout::I4m] {
+            let d = rht128_prefix_digest(&cfg, &all0, 1, layout).unwrap();
+            assert_eq!(d, None);
+            let id = super::identity(layout, cfg.kv_heads, cfg.head_dim, None, 1, d);
+            assert_eq!(id.rht128, None);
+            assert!(!id.to_string().contains("/rht128="));
+        }
+
+        // Rotated i4mr isolates 1-RTX vs 2-RTX (and keeps global HF layer indices intact across ranks).
+        let d1 = rht128_prefix_digest(&cfg, &all0, 1, GqaRowServingLayout::I4mr).unwrap().unwrap();
+        let d2 = rht128_prefix_digest(&cfg, &dual, 2, GqaRowServingLayout::I4mr).unwrap().unwrap();
+        let id1 = super::identity(GqaRowServingLayout::I4mr, cfg.kv_heads, cfg.head_dim, None, 1, Some(d1));
+        let id2 = super::identity(GqaRowServingLayout::I4mr, cfg.kv_heads, cfg.head_dim, None, 2, Some(d2));
+        assert_eq!(id1.rht128, Some(d1));
+        assert_eq!(id2.rht128, Some(d2));
+        assert_ne!(id1, id2);
+        assert!(id1.to_string().contains("/rht128="));
+        assert!(id2.to_string().contains("/rht128="));
     }
 }

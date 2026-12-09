@@ -161,10 +161,42 @@ impl<'a> DenseEngine<'a> {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_owners(library: &'a NativeLibrary, programs: &'a Programs<'a>, checkpoint: &'a Checkpoint,
-        mut cfg: Qwen35Config, requested_pool: Option<u64>, drafter: Option<DrafterBytes>, slots: usize,
+        cfg: Qwen35Config, requested_pool: Option<u64>, drafter: Option<DrafterBytes>, slots: usize,
         prefix: Option<crate::shared::prefix::MarkRule>, kv_format: cuteafd_core::GqaRowServingLayout,
         serving: Option<(&crate::shared::prefix::PrefixArgs, usize, bool, Option<u64>)>, verify_check: bool,
         decode_graphs: bool, peer_programs: Option<(Device<'a>, &'a Programs<'a>)>) -> Result<Self> {
+        Self::with_owners_inner(
+            library, programs, checkpoint, cfg, requested_pool, drafter, slots, prefix,
+            kv_format, serving, verify_check, decode_graphs, peer_programs, false,
+        )
+    }
+
+    /// Private BMS candidate constructor admitting rotated `i4mr` while keeping public
+    /// [`Self::with_prefix`] / [`Self::with_owners`] fail-closed (`NeedsBmsRollout`) and keeping
+    /// `i8:i4mr` and native MTP refused everywhere.
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(crate) fn with_bms_candidate_owners(library: &'a NativeLibrary, programs: &'a Programs<'a>, checkpoint: &'a Checkpoint,
+        cfg: Qwen35Config, requested_pool: Option<u64>, drafter: Option<DrafterBytes>, slots: usize,
+        prefix: Option<crate::shared::prefix::MarkRule>, kv_format: cuteafd_core::GqaRowServingLayout,
+        serving: Option<(&crate::shared::prefix::PrefixArgs, usize, bool, Option<u64>)>, verify_check: bool,
+        decode_graphs: bool, peer_programs: Option<(Device<'a>, &'a Programs<'a>)>) -> Result<Self> {
+        Self::with_owners_inner(
+            library, programs, checkpoint, cfg, requested_pool, drafter, slots, prefix,
+            kv_format, serving, verify_check, decode_graphs, peer_programs, true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_owners_inner(library: &'a NativeLibrary, programs: &'a Programs<'a>, checkpoint: &'a Checkpoint,
+        mut cfg: Qwen35Config, requested_pool: Option<u64>, drafter: Option<DrafterBytes>, slots: usize,
+        prefix: Option<crate::shared::prefix::MarkRule>, kv_format: cuteafd_core::GqaRowServingLayout,
+        serving: Option<(&crate::shared::prefix::PrefixArgs, usize, bool, Option<u64>)>, verify_check: bool,
+        decode_graphs: bool, peer_programs: Option<(Device<'a>, &'a Programs<'a>)>,
+        allow_rotated_i4mr: bool) -> Result<Self> {
+        let rotated_i4mr = allow_rotated_i4mr && kv_format == cuteafd_core::GqaRowServingLayout::I4mr;
+        if kv_format.bms_layout().is_some_and(cuteafd_core::GqaBmsKvLayout::rotated) && !rotated_i4mr {
+            cuteafd_core::require_p3d_row_serving("qwen3_5", kv_format, None)?;
+        }
         ensure!((1..=cuteafd_core::concurrency::state_slots(cuteafd_core::concurrency::MAX_CONCURRENCY) as usize).contains(&slots), "dense state storage must be in 1..=64 slots");
         if kv_format.bms_layout().is_some() {
             ensure!(
@@ -204,10 +236,18 @@ impl<'a> DenseEngine<'a> {
         let shared_scratch = admitted.scratch_bytes.max(drafter.as_ref()
             .map(|draft| usize::try_from(draft.shared_scratch).context("dense MTP shared scratch exceeds usize"))
             .transpose()?.unwrap_or(0));
-        let mark_bytes = NativeBuffers::new_for_kv(&cfg, shared_scratch, slots, 0, kv_format)?.mark_bytes;
+        let mark_bytes = if allow_rotated_i4mr {
+            NativeBuffers::new_bms_candidate(&cfg, shared_scratch, slots, 0, kv_format)?.mark_bytes
+        } else {
+            NativeBuffers::new_for_kv(&cfg, shared_scratch, slots, 0, kv_format)?.mark_bytes
+        };
         let prefix_marks = prefix.map_or(0, |rule| rule.slots(mark_bytes));
         let prefix_bytes = prefix_marks.checked_mul(mark_bytes).context("dense prefix arena overflow")?;
-        let buffers = NativeBuffers::new_for_kv(&cfg, shared_scratch, slots, prefix_marks, kv_format)?;
+        let buffers = if allow_rotated_i4mr {
+            NativeBuffers::new_bms_candidate(&cfg, shared_scratch, slots, prefix_marks, kv_format)?
+        } else {
+            NativeBuffers::new_for_kv(&cfg, shared_scratch, slots, prefix_marks, kv_format)?
+        };
         ensure!(buffers.gdn_mark_bytes == gdn_mark_bytes && buffers.mark_bytes == mark_bytes && buffers.prefix == prefix_bytes,
             "dense native prefix admission differs from state layout");
         let logit_bytes = buffers.logits;
@@ -255,17 +295,32 @@ impl<'a> DenseEngine<'a> {
                 quota_bytes: host_config.as_ref().map_or(0, |config| config.bytes),
                 chunk_bytes: host_config.as_ref().map_or(0, |config| config.chunk_bytes) }, verify_check };
         let (admitted_plan, owners, arenas) = if peer_programs.is_some() {
-            let admission = qwen3_5::dual::admit_dual(request, budgets, facts)?;
+            let admission = if allow_rotated_i4mr {
+                qwen3_5::dual::admit_dual_bms_candidate(request, budgets, facts)?
+            } else {
+                qwen3_5::dual::admit_dual(request, budgets, facts)?
+            };
             (admission.plan, admission.owners, Vec::from(admission.arenas))
         } else {
-            (qwen3_5::admit(request, budgets, facts)?, vec![0; cfg.attention.len()], vec![target_arena])
+            let plan = if allow_rotated_i4mr {
+                qwen3_5::admit_bms_candidate(request, budgets, facts)?
+            } else {
+                qwen3_5::admit(request, budgets, facts)?
+            };
+            (plan, vec![0; cfg.attention.len()], vec![target_arena])
         };
-        let homes = LayerStateMap::new(&cfg.attention, &owners.iter().map(|&rank| rank as usize).collect::<Vec<_>>(),
+        let owners_usize: Vec<usize> = owners.iter().map(|&rank| usize::from(rank)).collect();
+        let homes = LayerStateMap::new(&cfg.attention, &owners_usize,
             1 + usize::from(peer_programs.is_some()))?;
         let mut local_cfg = cfg.clone();
         local_cfg.attention = cfg.attention.iter().zip(&owners).filter_map(|(&kind, &rank)| (rank == 0).then_some(kind)).collect();
-        let buffers = NativeBuffers::new_for_kv(&local_cfg, shared_scratch, slots, prefix_marks, kv_format)?;
-        let mut buffers = buffers;
+        // Size rank-0 buffers from uncompacted global `cfg` + `owners_usize` so RHT-128 tables
+        // never inherit compacted local indices.
+        let mut buffers = if allow_rotated_i4mr {
+            NativeBuffers::new_bms_candidate_for_owners(&cfg, &owners_usize, 0, shared_scratch, slots, prefix_marks, kv_format)?
+        } else {
+            NativeBuffers::new_for_owners(&cfg, &owners_usize, 0, shared_scratch, slots, prefix_marks, kv_format)?
+        };
         buffers.verify[2] = cfg.attention.len() * HEAD_ROWS * cfg.hidden * 2;
         let sizes = buffers.planes;
         let prefix_bytes = buffers.prefix;
@@ -335,20 +390,23 @@ impl<'a> DenseEngine<'a> {
         let verification = verify::Verification::new_placed(device, &cfg, &local_cfg, slots)?;
         let (peer, peer_bms_plan) = match peer_programs {
             Some((peer_dev, peer_progs)) => {
-                let mut peer_cfg = cfg.clone();
-                peer_cfg.attention = cfg.attention.iter().zip(&owners).filter_map(|(&kind, &owner)| (owner == 1).then_some(kind)).collect();
-                let peer_buffers = NativeBuffers::new_for_kv(&peer_cfg, shared_scratch, slots, prefix_marks, kv_format)?;
+                // Size rank-1 buffers from uncompacted global `cfg` + `owners_usize` so rank 1
+                // preserves global HF layer indices for RHT-128 sign tables.
+                let peer_buffers = if allow_rotated_i4mr {
+                    NativeBuffers::new_bms_candidate_for_owners(&cfg, &owners_usize, 1, shared_scratch, slots, prefix_marks, kv_format)?
+                } else {
+                    NativeBuffers::new_for_owners(&cfg, &owners_usize, 1, shared_scratch, slots, prefix_marks, kv_format)?
+                };
                 let p = dual::make_peer(peer_dev, peer_progs, &cfg, &admitted, &peer_buffers, &homes, &stream, &owners, slots, decode_graphs)?;
                 (Some(p), peer_buffers.bms)
             }
             None => (None, None),
         };
         let bms = if kv_format.bms_layout().is_some() {
-            let mut rank_specs = vec![(device, programs, stream.raw)];
+            let mut rank_specs = vec![(device, programs, &stream)];
             if let Some(ref p) = peer {
-                rank_specs.push((p.stream.device, p.programs, p.stream.raw));
+                rank_specs.push((p.stream.device, p.programs, &p.stream));
             }
-            let owners_usize: Vec<usize> = owners.iter().map(|&r| usize::from(r)).collect();
             let bms = super::bms::DenseBms::new(
                 &cfg, admitted.prefix, kv_format, &rank_specs, &owners_usize, &kv, pool_tokens / 64, slots,
             )?;

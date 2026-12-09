@@ -22,6 +22,25 @@ pub struct DualAdmission {
 /// cut with the smallest residual-headroom gap, including KV and workspaces.
 pub fn admit_dual(request: Request, budgets: Vec<Budget>, facts: DenseFacts<'_>)
     -> Result<DualAdmission, Refusal> {
+    admit_dual_inner(request, budgets, facts, false)
+}
+
+/// Private BMS candidate dual-GPU admission admitting rotated `i4mr` while keeping public
+/// [`admit_dual`] fail-closed (`NeedsBmsRollout`) and keeping `i8:i4mr` and native MTP refused.
+pub fn admit_dual_bms_candidate(request: Request, budgets: Vec<Budget>, facts: DenseFacts<'_>)
+    -> Result<DualAdmission, Refusal> {
+    admit_dual_inner(request, budgets, facts, true)
+}
+
+fn admit_dual_inner(request: Request, budgets: Vec<Budget>, facts: DenseFacts<'_>, allow_rotated_i4mr: bool)
+    -> Result<DualAdmission, Refusal> {
+    if let Some(bms) = facts.buffers.bms {
+        let rotated_i4mr = allow_rotated_i4mr && bms.layout == cuteafd_core::GqaRowServingLayout::I4mr;
+        if !rotated_i4mr {
+            cuteafd_core::require_p3d_row_serving("qwen3_5", bms.layout, None)
+                .map_err(|e| Refusal::InvalidFact(e.to_string()))?;
+        }
+    }
     if facts.buffers.bms.is_some() && facts.drafter.as_ref().is_some_and(|draft| !draft.gemm_head) {
         return Err(Refusal::InvalidFact(
             "dense Qwen BMS KV cache refuses native MTP (RFC #402 C2); set SPECULATOR=off or use external dSpark".into(),
@@ -50,7 +69,7 @@ pub fn admit_dual(request: Request, budgets: Vec<Budget>, facts: DenseFacts<'_>)
         let owners = (0..groups.len()).map(|i| u8::from(i >= cut)).collect::<Vec<_>>();
         let arenas = crate::families::qwen3_5::weight_layout::placed_arenas(facts.target_arena, &owners)
             .map_err(|error| Refusal::InvalidFact(error.to_string()))?;
-        let candidate = prepare(&facts, &owners, &arenas).and_then(|contract| {
+        let candidate = prepare_inner(&facts, &owners, &arenas, allow_rotated_i4mr).and_then(|contract| {
             super::admission::admit_contract(request.clone(), budgets.clone(), contract, &pool)
         });
         match candidate {
@@ -96,8 +115,14 @@ fn namespace(component: &mut Component, rank: u8) {
     }
 }
 
+#[cfg(test)]
 fn prepare(facts: &DenseFacts<'_>, owners: &[u8], arenas: &[WeightArenaLayout; 2]) -> Result<Contract, Refusal> {
+    prepare_inner(facts, owners, arenas, false)
+}
+
+fn prepare_inner(facts: &DenseFacts<'_>, owners: &[u8], arenas: &[WeightArenaLayout; 2], allow_rotated_i4mr: bool) -> Result<Contract, Refusal> {
     let mut contracts = Vec::new();
+    let owners_usize: Vec<usize> = owners.iter().map(|&owner| usize::from(owner)).collect();
     for rank in 0..2u8 {
         let indices = owners.iter().enumerate().filter_map(|(i, &owner)| (owner == rank).then_some(i)).collect::<Vec<_>>();
         let mut cfg = facts.cfg.clone();
@@ -107,7 +132,12 @@ fn prepare(facts: &DenseFacts<'_>, owners: &[u8], arenas: &[WeightArenaLayout; 2
             head: if rank == 0 { facts.weights.head } else { 0 },
             embedding: if rank == 0 { facts.weights.embedding } else { 0 } };
         let kv_layout = facts.buffers.bms.map_or(cuteafd_core::GqaRowServingLayout::Bf16, |b| b.layout);
-        let mut buffers = NativeBuffers::new_for_kv(&cfg, facts.buffers.planes[6], facts.slots, facts.buffers.marks, kv_layout)
+        // Pass uncompacted global `facts.cfg` + `owners_usize` so RHT-128 sign-table sizing
+        // never collapses global HF layer indices onto rank-local compacted slots.
+        let mut buffers = NativeBuffers::new_for_owners_inner(
+            facts.cfg, &owners_usize, usize::from(rank),
+            facts.buffers.planes[6], facts.slots, facts.buffers.marks, kv_layout, allow_rotated_i4mr,
+        )
             .map_err(|error| Refusal::InvalidFact(error.to_string()))?;
         if rank == 0 { buffers.verify[2] = facts.buffers.verify[2]; }
         else { buffers.ids = 0; buffers.logits = 0; buffers.head = 0; buffers.verify[1] = 0; buffers.verify[2] = 0; }

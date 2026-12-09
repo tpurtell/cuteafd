@@ -34,9 +34,10 @@ pub(super) fn required(layout: cuteafd_core::GqaRowServingLayout) -> Vec<String>
             names.push(format!("{prefix}sparse_gqa{record}_{cap}"));
         }
     }
-    if is_bms {
-        names.push(format!("{prefix}bms_seal{record}"));
-        names.push(format!("{prefix}bms_seal_from{record}"));
+    if let Some(bms) = layout.bms_layout() {
+        let seal = bms.unrotated_sealer_base().program_suffix();
+        names.push(format!("{prefix}bms_seal{seal}"));
+        names.push(format!("{prefix}bms_seal_from{seal}"));
     }
     names
 }
@@ -53,6 +54,7 @@ pub(super) fn validate_abi(op: &str, spec: &ProgramSpec) -> Result<()> {
     let record = kv_record_operation(op);
     let stem = record.and_then(|layout| stem.strip_suffix(layout.program_suffix())).unwrap_or(stem);
     let is_bms = record.is_some_and(|layout| layout.bms_layout().is_some());
+    let is_rotated_i4mr = record == Some(cuteafd_core::GqaRowServingLayout::I4mr);
     let (pointers, scalars, capacity): (&str, &[u8], u32) = match (stem, cap) {
         ("hc_pre", None) => ("residual norm w_di w_up y inject scratch", b"i", 4096),
         ("hc_post_pre", None) => ("x residual inject norm w_di w_up residual_out y scratch", b"i", 4096),
@@ -69,6 +71,11 @@ pub(super) fn validate_abi(op: &str, spec: &ProgramSpec) -> Result<()> {
         ("gdn", Some(4096)) => ("x w_in conv_w a_log dt_bias norm_w w_out conv_state state slots seq_first out scratch", b"i", 4096),
         ("attn_projection", Some(rows)) => ("x w_in scratch", b"i", rows),
         ("attn_o", Some(rows)) => ("attn gate w_o out scratch", b"i", rows),
+        ("attn_post", None) if is_rotated_i4mr => (
+            "proj q_norm k_norm iq_norm ik_norm rope_positions block_rope_positions kv_slots pool_slots kv_cache token_keys index_cache query gate index_q staging staging_slots launch_rows k_signs v_signs",
+            b"ill",
+            4096,
+        ),
         ("attn_post", None) if is_bms => (
             "proj q_norm k_norm iq_norm ik_norm rope_positions block_rope_positions kv_slots pool_slots kv_cache token_keys index_cache query gate index_q staging staging_slots launch_rows",
             b"ill",
@@ -77,6 +84,7 @@ pub(super) fn validate_abi(op: &str, spec: &ProgramSpec) -> Result<()> {
         ("attn_post", None) if record.is_some() => ("proj q_norm k_norm iq_norm ik_norm rope_positions block_rope_positions kv_slots pool_slots kv_cache token_keys index_cache query gate index_q", b"i", 4096),
         ("index_expand", None) => ("positions blocks indices lengths", b"i", 4096),
         ("index_topk", Some(rows)) => ("index_q positions index_cache page_table output_indices scratch", b"ii", rows),
+        ("sparse_gqa", Some(rows @ (64 | 4096))) if is_rotated_i4mr => ("query kv_cache positions page_table indices out scratch v_signs", b"iiii", rows),
         ("sparse_gqa", Some(rows @ (64 | 4096))) if is_bms => ("query kv_cache positions page_table indices out scratch", b"iiii", rows),
         ("sparse_gqa", Some(rows)) if record.is_some() && !is_bms => ("query kv_cache positions page_table indices out scratch", b"iiii", rows),
         ("bms_seal", None) if is_bms => ("staging kv_cache source_slots page_ids", b"lli", 64),
@@ -96,7 +104,7 @@ pub(super) fn validate_abi(op: &str, spec: &ProgramSpec) -> Result<()> {
         "{}: expected launch scalars {:?}, got {:?}",
         spec.name, String::from_utf8_lossy(scalars), String::from_utf8_lossy(&spec.scalar_kinds));
     ensure!(spec.capacity_rows == capacity, "{}: expected row capacity {capacity}", spec.name);
-    let scratch = pointers.ends_with(" scratch");
+    let scratch = pointers.split_ascii_whitespace().any(|p| p == "scratch");
     ensure!(spec.scratch.len() == usize::from(scratch)
         && (!scratch || spec.scratch.get("scratch").is_some_and(|&bytes| bytes > 0)),
         "{}: missing or unexpected scratch extent", spec.name);
@@ -383,6 +391,118 @@ mod tests {
         // Non-BMS layouts remain unaffected on the 56-program inventory.
         for &layout in GqaRowServingLayout::ALL {
             bind(&cfg, layout, &with_bms)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn moe_rht128_i4mr_binds_with_v_signs_after_scratch_and_reuses_base_i4m_sealers() -> Result<()> {
+        use cuteafd_core::{
+            BmsPageLayout, GqaBmsKvLayout, KV_BMS_BLOCK_ROWS, KV_BMS_PAGE_VERSION, KV_BMS_SEAL_ROWS,
+            RHT_LAYOUT_VERSION,
+        };
+        let cfg = config()?;
+        let base = exported()?;
+        let mut with_rht = base.clone();
+        let bms = GqaBmsKvLayout::I4mr;
+        let sealer_base = bms.unrotated_sealer_base();
+        let page = BmsPageLayout::gqa_rows(bms, cfg.kv_heads, cfg.head_dim, cfg.head_dim, KV_BMS_SEAL_ROWS);
+        let channels = bms.channels(cfg.kv_heads, cfg.head_dim, cfg.head_dim);
+
+        // Writer: attn_post_kv_i4mr with trailing k_signs, v_signs.
+        let mut post = base["qwen4moe_attn_post_kv_i4"].clone();
+        post.name = "qwen4moe_attn_post_kv_i4mr".into();
+        post.pointers.extend(["staging", "staging_slots", "launch_rows", "k_signs", "v_signs"].map(str::to_owned));
+        post.scalar_kinds = b"ill".to_vec();
+        post.geometry["kv_format"] = serde_json::json!("i4mr");
+        post.geometry["kv_cache"] = serde_json::json!("i4mr");
+        post.geometry["record_bytes"] = serde_json::json!(page.record);
+        post.geometry["header_bytes"] = serde_json::json!(page.header);
+        post.geometry["page_stride_bytes"] = serde_json::json!(page.stride());
+        post.geometry["page_rows"] = serde_json::json!(KV_BMS_SEAL_ROWS);
+        post.geometry["bms_version"] = serde_json::json!(KV_BMS_PAGE_VERSION);
+        post.geometry["kv_bms_page_version"] = serde_json::json!(KV_BMS_PAGE_VERSION);
+        post.geometry["staging_channels"] = serde_json::json!(channels);
+        post.geometry["staging_row_bytes"] = serde_json::json!(channels * 2);
+        post.geometry["rht_layout_version"] = serde_json::json!(RHT_LAYOUT_VERSION);
+        post.geometry["base_layout"] = serde_json::json!("i4m");
+        with_rht.insert(post.name.clone(), post.clone());
+
+        // Readers: sparse_gqa_kv_i4mr_m{64,4096} with v_signs AFTER scratch (regression guard for moe.rs:99!).
+        for (cap, scratch_bytes) in [(64u32, 2_048u64), (4096, 32_768)] {
+            let mut reader = base[&format!("qwen4moe_sparse_gqa_kv_i4_m{cap}")].clone();
+            reader.name = format!("qwen4moe_sparse_gqa_kv_i4mr_m{cap}");
+            reader.pointers.push("v_signs".into());
+            reader.scratch = [("scratch".into(), scratch_bytes)].into();
+            reader.geometry["kv_format"] = serde_json::json!("i4mr");
+            reader.geometry["record_bytes"] = serde_json::json!(page.record);
+            reader.geometry["header_bytes"] = serde_json::json!(page.header);
+            reader.geometry["page_stride_bytes"] = serde_json::json!(page.stride());
+            reader.geometry["page_rows"] = serde_json::json!(KV_BMS_SEAL_ROWS);
+            reader.geometry["bms_version"] = serde_json::json!(KV_BMS_PAGE_VERSION);
+            reader.geometry["rht_layout_version"] = serde_json::json!(RHT_LAYOUT_VERSION);
+            reader.geometry["base_layout"] = serde_json::json!("i4m");
+            reader.geometry["splits"] = serde_json::json!(1);
+            reader.geometry["inverse_fused"] = serde_json::json!(true);
+            with_rht.insert(reader.name.clone(), reader);
+        }
+
+        // Reused unrotated base i4m sealers ONLY (zero *_i4mr sealers!).
+        for (stem, from, cap) in [("bms_seal", false, 64u32), ("bms_seal_from", true, 4096)] {
+            let (ptrs, _, mode) = cuteafd_core::bms_seal_abi(from);
+            let name = format!("qwen4moe_{stem}_kv_i4m");
+            with_rht.insert(name.clone(), ProgramSpec {
+                name,
+                pointers: ptrs.iter().map(|&s| s.to_owned()).collect(),
+                scalar_kinds: cuteafd_core::bms_seal_scalar_kinds(from),
+                capacity_rows: cap,
+                scratch: Default::default(),
+                geometry: serde_json::json!({
+                    "kv_heads": cfg.kv_heads, "k_dim": cfg.head_dim, "v_dim": cfg.head_dim,
+                    "kv_format": sealer_base.label(), "kv_cache": sealer_base.label(),
+                    "bms_version": KV_BMS_PAGE_VERSION, "kv_bms_page_version": KV_BMS_PAGE_VERSION,
+                    "page_rows": KV_BMS_SEAL_ROWS, "block_rows": KV_BMS_BLOCK_ROWS,
+                    "record_bytes": page.record, "header_bytes": page.header,
+                    "page_stride_bytes": page.stride(),
+                    "staging_channels": channels, "staging_row_bytes": channels * 2,
+                    "mode": mode,
+                }),
+            });
+        }
+
+        bind(&cfg, GqaRowServingLayout::I4mr, &with_rht)?;
+        let selected_names: BTreeSet<&str> = with_rht.keys()
+            .filter(|name| selected(cfg.architecture, name, GqaRowServingLayout::I4mr))
+            .map(String::as_str)
+            .collect();
+        let required_names = required(GqaRowServingLayout::I4mr);
+        assert_eq!(selected_names, required_names.iter().map(String::as_str).collect());
+        assert_eq!(selected_names.len(), 31);
+        assert!(selected_names.contains("qwen4moe_bms_seal_kv_i4m"));
+        assert!(selected_names.contains("qwen4moe_bms_seal_from_kv_i4m"));
+        assert!(!selected_names.iter().any(|n| n.contains("bms_seal") && n.contains("i4mr")));
+        packed_inventory(cfg.architecture, selected_names.iter().copied())?;
+
+        // Zero scratch on sparse_gqa_kv_i4mr_m64 must fail closed (verifies scratch check works even with v_signs trailing!).
+        let mut zero_scratch = with_rht["qwen4moe_sparse_gqa_kv_i4mr_m64"].clone();
+        zero_scratch.scratch.clear();
+        assert!(validate(&cfg, 1_048_576, &zero_scratch).is_err());
+
+        // Missing v_signs or _live twin on i4mr must fail closed.
+        let mut no_v_signs = with_rht["qwen4moe_sparse_gqa_kv_i4mr_m64"].clone();
+        no_v_signs.pointers.pop();
+        assert!(validate(&cfg, 1_048_576, &no_v_signs).is_err());
+
+        let mut live_post = post;
+        live_post.name.push_str("_live");
+        live_post.pointers.push("live_rows_ptr".into());
+        live_post.geometry["live_rows"] = serde_json::json!(true);
+        assert!(validate(&cfg, 1_048_576, &live_post).is_err());
+
+        // Non-BMS layouts still bind cleanly and select zero i4mr programs.
+        for &layout in GqaRowServingLayout::ALL {
+            bind(&cfg, layout, &with_rht)?;
+            assert!(!with_rht.keys().any(|name| selected(cfg.architecture, name, layout) && name.contains("i4mr")));
         }
         Ok(())
     }

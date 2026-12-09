@@ -48,7 +48,8 @@ use crate::{
         prefill_return_bytes_with_format,
         prefill_waves::{prefill_shape, PrefillOverrides},
         qwen_graphs::{
-            qwen_cache_geometry_placed_rows, qwen_unit_workspace_bytes, qwen_workspace_bytes,
+            qwen_cache_geometry_placed_rows, qwen_cache_geometry_placed_rows_bms_candidate,
+            qwen_unit_workspace_bytes, qwen_workspace_bytes,
             qwen_step_workspace_requests, GraphCensusError, QwenGraphShapeKey, QWEN_UNIT_PAGES, QWEN_UNIT_ROWS,
         },
         spark_host_transport,
@@ -796,6 +797,7 @@ pub struct QwenMoe<'a> {
     profiles: Vec<Vec<usize>>,
     /// Resolved unit-prefill shape validated from `shape.prefill_rows` and `shape.prefill_waves`.
     prefill_shape: UnitPrefillShape,
+    allow_rotated_i4mr: bool,
 }
 
 impl<'a> QwenMoe<'a> {
@@ -809,6 +811,35 @@ impl<'a> QwenMoe<'a> {
         core: &'a CorePrograms,
         pending_code: Vec<u64>,
         blas_head: BlasHead,
+    ) -> Result<Self> {
+        Self::new_inner(model, shape, budgets, expert, core, pending_code, blas_head, false)
+    }
+
+    /// Private BMS candidate constructor admitting rotated `i4mr` while keeping public `new()`
+    /// fail-closed (`NeedsBmsRollout`) and keeping `i8:i4mr`, native MTP, `live_core`, and
+    /// `decode_rows > 64` refused everywhere.
+    pub fn new_bms_candidate(
+        model: &'a Model,
+        shape: &'a Shape,
+        budgets: Vec<Budget>,
+        expert: &'a ExpertPrograms,
+        core: &'a CorePrograms,
+        pending_code: Vec<u64>,
+        blas_head: BlasHead,
+    ) -> Result<Self> {
+        Self::new_inner(model, shape, budgets, expert, core, pending_code, blas_head, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_inner(
+        model: &'a Model,
+        shape: &'a Shape,
+        budgets: Vec<Budget>,
+        expert: &'a ExpertPrograms,
+        core: &'a CorePrograms,
+        pending_code: Vec<u64>,
+        blas_head: BlasHead,
+        allow_rotated_i4mr: bool,
     ) -> Result<Self> {
         let s = shape;
         let embedding_bytes = model.embedding_bytes(s.embedding_home)?;
@@ -846,8 +877,11 @@ impl<'a> QwenMoe<'a> {
         )
         .context("unsupported Qwen4 MoE prefill wave shape")?
         .units();
-        cuteafd_core::require_p3d_row_serving("qwen4_moe", s.kv_format, None)
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let rotated_i4mr = allow_rotated_i4mr && s.kv_format == GqaRowServingLayout::I4mr;
+        if !rotated_i4mr {
+            cuteafd_core::require_p3d_row_serving("qwen4_moe", s.kv_format, None)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
         if s.kv_format.bms_layout().is_some() {
             ensure!(!s.mtp, "Qwen4 MoE BMS KV cache refuses native MTP (RFC #402 C2); set SPECULATOR=off");
             ensure!(s.decode_rows <= cuteafd_core::KV_BMS_SEAL_ROWS,
@@ -870,7 +904,11 @@ impl<'a> QwenMoe<'a> {
         };
         let context = Context::resolve(model.max_context, s.context_pin);
         let mut facts = PoolFacts::new(context, s.pool_pin, UNIT);
-        let cache = qwen_cache_geometry_placed_rows(cfg, &vec![0; layers], s.mtp, s.kv_format, s.decode_rows)?;
+        let cache = if allow_rotated_i4mr {
+            qwen_cache_geometry_placed_rows_bms_candidate(cfg, &vec![0; layers], s.mtp, s.kv_format, s.decode_rows)?
+        } else {
+            qwen_cache_geometry_placed_rows(cfg, &vec![0; layers], s.mtp, s.kv_format, s.decode_rows)?
+        };
         let mut capacity = 0u64;
         // Post-weight free samples already include the very arenas this recipe charges.
         for budget in &budgets {
@@ -896,7 +934,7 @@ impl<'a> QwenMoe<'a> {
             } else if s.live_core {
                 GraphReserveSource::Census(|key, rank| Err(GraphCensusError::Uncalibrated { key, rank }))
             } else { GraphReserveSource::Default },
-            context, pool, counts, profiles, prefill_shape: resolved_prefill })
+            context, pool, counts, profiles, prefill_shape: resolved_prefill, allow_rotated_i4mr })
     }
 
     /// Attach shared Qwen vision encoder candidates and host media cache quota.
@@ -1246,7 +1284,9 @@ impl<'a> QwenMoe<'a> {
         let ple_layer = cfg.ple_layers.first().copied().filter(|&layer| layer < layers);
         for (choice, owners) in self.profiles.iter().enumerate() {
             let act = Activation::choice(0, choice);
-            self.model.core_profile(&mut c, s, self.embedding_bytes, self.prefill_shape, owners, self.core, &act)?;
+            self.model.core_profile(
+                &mut c, s, self.embedding_bytes, self.prefill_shape, owners, self.core, &act, self.allow_rotated_i4mr,
+            )?;
             if s.graphs {
                 let key = QwenGraphShapeKey::resolve(s.rtx, s.sparks > 0);
                 let dual_cut = (s.rtx == 2).then(|| owners.iter().filter(|&&o| o == 0).count());
@@ -1959,6 +1999,7 @@ impl Model {
         owners: &[usize],
         core: &CorePrograms,
         act: &Activation,
+        allow_rotated_i4mr: bool,
     ) -> Result<()> {
         let cfg = &self.model.geometry;
         let max = c.maximum_pages;
@@ -1987,8 +2028,16 @@ impl Model {
             }
             c.components.extend(components);
         }
-        let target = qwen_cache_geometry_placed_rows(cfg, owners, false, s.kv_format, s.decode_rows)?;
-        let total = qwen_cache_geometry_placed_rows(cfg, owners, s.mtp, s.kv_format, s.decode_rows)?;
+        let target = if allow_rotated_i4mr {
+            qwen_cache_geometry_placed_rows_bms_candidate(cfg, owners, false, s.kv_format, s.decode_rows)?
+        } else {
+            qwen_cache_geometry_placed_rows(cfg, owners, false, s.kv_format, s.decode_rows)?
+        };
+        let total = if allow_rotated_i4mr {
+            qwen_cache_geometry_placed_rows_bms_candidate(cfg, owners, s.mtp, s.kv_format, s.decode_rows)?
+        } else {
+            qwen_cache_geometry_placed_rows(cfg, owners, s.mtp, s.kv_format, s.decode_rows)?
+        };
         ensure!(target.logical_unit_rows == UNIT && total.ranks.len() == s.rtx, "unqualified QSA unit geometry");
         for (rank, (a, b)) in target.ranks.iter().zip(&total.ranks).enumerate() {
             let loc = Location::coordinator(rank as u8);
@@ -2048,11 +2097,9 @@ impl Model {
                     )?;
                 }
             }
-            let rank_full = owners.iter().zip(&cfg.attention)
-                .filter(|(r, a)| **r == rank && **a == Qwen4Attention::Full).count();
             let bms_rows = crate::families::qwen4::bms_launch_rows(s.prefill_rows, Some(prefill_shape));
-            if let Some(bms) = crate::families::qwen4::Qwen4BmsRank::new(
-                cfg, rank_full, s.sequences as usize, bms_rows, s.decode_rows, s.kv_format,
+            if let Some(bms) = crate::families::qwen4::Qwen4BmsRank::for_owners(
+                cfg, owners, rank, s.sequences as usize, bms_rows, s.decode_rows, s.kv_format,
             )? {
                 let staging = bms.staging_bytes()?;
                 let launch_rows = bms.launch_rows_bytes()?;
@@ -2071,6 +2118,40 @@ impl Model {
                         tail.activation = act.clone();
                         c.components.push(tail);
                     }
+                }
+                if bms.rht128_bytes > 0 {
+                    let id = format!("qwen4moe.rtx{rank}.target.bms.rht128-signs");
+                    add_grouped(
+                        c,
+                        id.clone(),
+                        cuteafd_core::RHT128_SIGN_TABLES_OWNER.into(),
+                        loc,
+                        Category::Tables,
+                        Lifetime::TARGET,
+                        ByteCurve::fixed(bms.rht128_bytes, max),
+                        act,
+                    )?;
+                    if let Some(mut tail) = exact_owner_tail(
+                        format!("{id}.tail"),
+                        id,
+                        loc,
+                        Lifetime::TARGET,
+                        vec![bms.rht128_bytes],
+                        max,
+                    )? {
+                        tail.activation = act.clone();
+                        c.components.push(tail);
+                    }
+                    add_grouped(
+                        c,
+                        format!("qwen4moe.rtx{rank}.load.bms.rht128-upload"),
+                        "shared/rht128-upload".into(),
+                        Location::PINNED,
+                        Category::Staging,
+                        Lifetime { first: Phase::Load, last: Phase::Load },
+                        ByteCurve::fixed(bms.rht128_bytes, max),
+                        act,
+                    )?;
                 }
                 add_grouped(
                     c,
@@ -5297,6 +5378,114 @@ pub(crate) mod tests {
         let fp8 = text(1, 0, Some(40), false, 4096, 1, GqaRowServingLayout::Fp8);
         for kit_core in [&core_56, &core_84] {
             assert!(recipe(&model, &fp8, sampled_budgets(&fp8), &expert, kit_core)?.admit().is_ok());
+            let selected = model.selected_programs(&fp8, &expert, kit_core, 0)?;
+            assert!(!selected.names.iter().any(|n| n.contains("i4m") || n.contains("bms_seal")));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4_moe_rht128_i4mr_stays_fail_closed_publicly_and_admits_via_candidate_on_59_and_87_kits() -> Result<()> {
+        let (_dir, expert, core, model) = fixture()?;
+        let core_56 = core.with_bms_exports();
+        let core_59 = core.with_bms_rht128_exports();
+        let core_87 = core.with_live_and_bms_rht128_exports();
+
+        // 1. Public QwenMoe::new MUST stay fail-closed (NeedsBmsRollout) on i4mr and i8:i4mr even on 59/87 kits.
+        for rotated in [GqaRowServingLayout::I4mr, GqaRowServingLayout::I8I4mr] {
+            let s = text(1, 0, Some(40), false, 4096, 1, rotated);
+            let err = recipe(&model, &s, sampled_budgets(&s), &expert, &core_59).err()
+                .expect("public QwenMoe::new must refuse rotated BMS");
+            assert!(err.to_string().contains("BMS page format"), "{rotated}: {err:#}");
+        }
+
+        // 2. Private candidate refuses i8:i4mr, native MTP, live_core, and 56-kit missing the 3 i4mr exports.
+        let s_i8r = text(1, 0, Some(40), false, 4096, 1, GqaRowServingLayout::I8I4mr);
+        let i8r_err = QwenMoe::new_bms_candidate(
+            &model, &s_i8r, sampled_budgets(&s_i8r), &expert, &core_59, code(&s_i8r), BlasHead::TensorLt,
+        ).err().expect("private candidate must still refuse i8:i4mr");
+        assert!(i8r_err.to_string().contains("BMS page format"), "i8:i4mr: {i8r_err:#}");
+
+        let s1 = text(1, 0, Some(40), false, 4096, 1, GqaRowServingLayout::I4mr);
+        let s_mtp = text(1, 0, Some(40), true, 4096, 1, GqaRowServingLayout::I4mr);
+        let mtp_err = QwenMoe::new_bms_candidate(
+            &model, &s_mtp, sampled_budgets(&s_mtp), &expert, &core_59, code(&s_mtp), BlasHead::TensorLt,
+        ).err().expect("private candidate must refuse native MTP");
+        assert!(mtp_err.to_string().contains("SPECULATOR=off"), "mtp: {mtp_err:#}");
+
+        let mut s_live = s1.clone();
+        s_live.graphs = true;
+        s_live.live_core = true;
+        let live_err = QwenMoe::new_bms_candidate(
+            &model, &s_live, sampled_budgets(&s_live), &expert, &core_87, code(&s_live), BlasHead::TensorLt,
+        ).err().expect("private candidate must refuse live_core on i4mr");
+        assert!(live_err.to_string().contains("live"), "live_core: {live_err:#}");
+
+        let missing_err = QwenMoe::new_bms_candidate(
+            &model, &s1, sampled_budgets(&s1), &expert, &core_56, code(&s1), BlasHead::TensorLt,
+        ).err().expect("56-kit missing i4mr must refuse");
+        let missing = missing_err.downcast_ref::<cuteafd_core::BmsKernelsNotExported>()
+            .unwrap_or_else(|| panic!("expected BmsKernelsNotExported, got {missing_err:#}"));
+        assert_eq!((missing.family, missing.key, missing.choice), ("qwen4_moe", "GQA_KV_CACHE", "i4mr"));
+
+        // 3. 59-program and 87-program kits admit i4mr privately with exact 5,120 B RHT-128 sign tables,
+        //    other_bytes == 0, load-only pinned staging, and reused base i4m sealers.
+        let want_i4mr = crate::families::qwen4::bms_programs("qwen4moe", GqaRowServingLayout::I4mr);
+        assert_eq!(want_i4mr, vec![
+            "qwen4moe_attn_post_kv_i4mr",
+            "qwen4moe_sparse_gqa_kv_i4mr_m64",
+            "qwen4moe_sparse_gqa_kv_i4mr_m4096",
+            "qwen4moe_bms_seal_kv_i4m",
+            "qwen4moe_bms_seal_from_kv_i4m",
+        ]);
+        for kit_core in [&core_59, &core_87] {
+            let solved = QwenMoe::new_bms_candidate(
+                &model, &s1, sampled_budgets(&s1), &expert, kit_core, code(&s1), BlasHead::TensorLt,
+            )?.admit()?;
+            let gpu0 = solved.items(Location::coordinator(0))?;
+            let signs = gpu0.iter().find(|i| i.group == cuteafd_core::RHT128_SIGN_TABLES_OWNER)
+                .expect("1-RTX Qwen4-MoE i4mr must charge rht128-sign-tables");
+            assert_eq!(signs.bytes, 5_120);
+            let bd = crate::placement::reserve::breakdown(
+                "rtx0", cuteafd_core::memory_policy::DeviceKind::Gpu, 96 << 30, 0, &gpu0,
+            );
+            assert_eq!(bd.other_bytes, 0);
+            let upload = solved.facts.allocations.iter().find(|a| a.group == "shared/rht128-upload")
+                .expect("1-RTX Qwen4-MoE i4mr must charge load-only upload");
+            assert_eq!((upload.location, upload.bytes, upload.lifetime),
+                (Location::PINNED, 5_120, Lifetime { first: Phase::Load, last: Phase::Load }));
+            let selected = model.selected_programs(&s1, &expert, kit_core, 0)?;
+            for want in &want_i4mr {
+                assert!(selected.names.contains(want), "missing selected {want}");
+            }
+            assert!(!selected.names.iter().any(|n| n == "qwen4moe_attn_post_kv_i4m"));
+            assert!(!selected.names.iter().any(|n| n.ends_with("_live")));
+        }
+
+        // 4. 2-RTX Qwen4-MoE i4mr splits exact 5,120 B across ranks with other_bytes == 0.
+        let s2 = text(2, 0, Some(40), false, 4096, 1, GqaRowServingLayout::I4mr);
+        let solved2 = QwenMoe::new_bms_candidate(
+            &model, &s2, sampled_budgets(&s2), &expert, &core_59, code(&s2), BlasHead::TensorLt,
+        )?.admit()?;
+        let mut total_signs = 0u64;
+        for rank in 0u8..2 {
+            let items = solved2.items(Location::coordinator(rank))?;
+            if let Some(signs) = items.iter().find(|i| i.group == cuteafd_core::RHT128_SIGN_TABLES_OWNER) {
+                total_signs += signs.bytes;
+            }
+            let bd = crate::placement::reserve::breakdown(
+                format!("rtx{rank}"), cuteafd_core::memory_policy::DeviceKind::Gpu, 96 << 30, 0, &items,
+            );
+            assert_eq!(bd.other_bytes, 0);
+        }
+        assert_eq!(total_signs, 5_120);
+
+        // 5. FP8 on 59/87 kits selects zero i4mr or bms programs and charges 0 B RHT-128.
+        let fp8 = text(1, 0, Some(40), false, 4096, 1, GqaRowServingLayout::Fp8);
+        for kit_core in [&core_59, &core_87] {
+            let solved_fp8 = recipe(&model, &fp8, sampled_budgets(&fp8), &expert, kit_core)?.admit()?;
+            assert!(!solved_fp8.facts.allocations.iter().any(|a|
+                a.group == cuteafd_core::RHT128_SIGN_TABLES_OWNER || a.group == "shared/rht128-upload"));
             let selected = model.selected_programs(&fp8, &expert, kit_core, 0)?;
             assert!(!selected.names.iter().any(|n| n.contains("i4m") || n.contains("bms_seal")));
         }

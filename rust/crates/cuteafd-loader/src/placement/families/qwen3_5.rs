@@ -7,7 +7,7 @@ use cuteafd_core::DType;
 
 mod admission;
 pub mod dual;
-pub use admission::{DenseFacts, ServingFacts, admit, forecast_budgets, sampled_budgets};
+pub use admission::{DenseFacts, ServingFacts, admit, admit_bms_candidate, forecast_budgets, sampled_budgets};
 
 pub const PAGE_ROWS: u64 = 64;
 const WHOLE: LayerMode = LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner };
@@ -220,11 +220,14 @@ pub fn host_prefix_geometry_for_kv(cfg: &Qwen35Config, kv: cuteafd_core::GqaRowS
         draft_page_bytes: drafter.map_or(0, DrafterBytes::page_bytes) }
 }
 
-/// Every exported BMS program dense Qwen (`qwen35` / `qwen38`) requires for `kv`; empty for non-BMS.
+/// Every exported BMS program dense Qwen (`qwen35` / `qwen38`) requires for `kv`;
+/// rotated layouts reuse their unrotated base sealer cubins (`unrotated_sealer_base`).
+/// Empty for non-BMS layouts.
 pub fn bms_programs(prefix: &str, kv: cuteafd_core::GqaRowServingLayout) -> Vec<String> {
     let Some(bms) = kv.bms_layout() else { return Vec::new(); };
     let suffix = bms.program_suffix();
-    let [seal, seal_from] = cuteafd_core::bms_seal_names(prefix, suffix);
+    let seal_suffix = bms.unrotated_sealer_base().program_suffix();
+    let [seal, seal_from] = cuteafd_core::bms_seal_names(prefix, seal_suffix);
     vec![
         format!("{prefix}_attn_post{suffix}"),
         format!("{prefix}_full_gqa{suffix}_m64"),
@@ -232,6 +235,104 @@ pub fn bms_programs(prefix: &str, kv: cuteafd_core::GqaRowServingLayout) -> Vec<
         seal,
         seal_from,
     ]
+}
+
+/// Plan one coordinator rank's RHT-128 sign-table arena using global HF layer indices
+/// `0..cfg.attention.len()`, assigning `Rht128LayerSpec::unrotated(layer)` to GDN and foreign
+/// layers. Always pass the uncompacted global `cfg` and `owners` slice so 2-RTX rank 1 keeps
+/// exact global HF layer indices.
+pub fn rht128_table_plan(
+    cfg: &Qwen35Config,
+    owners: &[usize],
+    rank: usize,
+    layout: cuteafd_core::GqaRowServingLayout,
+) -> Result<cuteafd_core::Rht128TablePlan> {
+    ensure!(
+        owners.len() == cfg.attention.len(),
+        "dense Qwen RHT-128 layer owners ({}) must match global layer count ({})",
+        owners.len(),
+        cfg.attention.len()
+    );
+    let bms = layout.bms_layout().filter(|b| b.rotated());
+    let specs: Vec<cuteafd_core::Rht128LayerSpec> = owners
+        .iter()
+        .enumerate()
+        .map(|(layer_index, &owner)| {
+            if owner == rank && cfg.attention[layer_index] == HybridAttention::Full {
+                cuteafd_core::Rht128LayerSpec::from_bms_layout(layer_index, bms, cfg.head_dim, cfg.head_dim)
+            } else {
+                cuteafd_core::Rht128LayerSpec::unrotated(layer_index)
+            }
+        })
+        .collect();
+    Ok(cuteafd_core::Rht128TablePlan::new(&specs)?)
+}
+
+/// Build canonical cross-rank [`cuteafd_core::Rht128ArenaIdentity`] descriptors over all ranks
+/// and global HF layer indices `0..cfg.attention.len()`.
+pub fn rht128_arena_identities(
+    cfg: &Qwen35Config,
+    owners: &[usize],
+    world_size: usize,
+    layout: cuteafd_core::GqaRowServingLayout,
+) -> Result<Vec<cuteafd_core::Rht128ArenaIdentity>> {
+    ensure!(world_size > 0, "dense Qwen RHT-128 arena identity requires positive world_size");
+    ensure!(
+        owners.len() == cfg.attention.len(),
+        "dense Qwen RHT-128 layer owners ({}) must match global layer count ({})",
+        owners.len(),
+        cfg.attention.len()
+    );
+    ensure!(
+        owners.iter().all(|&owner| owner < world_size),
+        "dense Qwen RHT-128 owner rank out of range for world_size {world_size}"
+    );
+    let bms = layout.bms_layout().filter(|b| b.rotated());
+    let mut arenas = Vec::with_capacity(world_size);
+    for rank in 0..world_size {
+        let plan = rht128_table_plan(cfg, owners, rank, layout)?;
+        let layers: Vec<cuteafd_core::Rht128LayerIdentity> = owners
+            .iter()
+            .enumerate()
+            .map(|(layer_index, &owner)| {
+                if owner != rank {
+                    cuteafd_core::Rht128LayerIdentity::foreign(layer_index, owner)
+                } else if cfg.attention[layer_index] == HybridAttention::Full {
+                    cuteafd_core::Rht128LayerIdentity::owned_from_bms_layout(
+                        layer_index,
+                        bms,
+                        cfg.head_dim,
+                        cfg.head_dim,
+                        cfg.kv_heads,
+                    )
+                } else {
+                    cuteafd_core::Rht128LayerIdentity::owned_unrotated(layer_index)
+                }
+            })
+            .collect();
+        arenas.push(cuteafd_core::Rht128ArenaIdentity::from_plan(
+            rank,
+            world_size,
+            cfg.attention.len(),
+            layers,
+            &plan,
+        )?);
+    }
+    Ok(arenas)
+}
+
+/// Canonical RHT-128 prefix-identity digest across all coordinator ranks (`None` when unrotated).
+pub fn rht128_prefix_digest(
+    cfg: &Qwen35Config,
+    owners: &[usize],
+    world_size: usize,
+    layout: cuteafd_core::GqaRowServingLayout,
+) -> Result<Option<[u8; 32]>> {
+    if !layout.bms_layout().is_some_and(cuteafd_core::GqaBmsKvLayout::rotated) {
+        return Ok(None);
+    }
+    let arenas = rht128_arena_identities(cfg, owners, world_size, layout)?;
+    Ok(cuteafd_core::rht128_identity_digest(&arenas)?)
 }
 
 /// Fail closed with [`cuteafd_core::BmsKernelsNotExported`] while the manifest lacks any program
@@ -251,6 +352,7 @@ pub struct DenseBmsRank {
     pub launch_rows: cuteafd_core::BmsLaunchRows,
     pub seal_list: cuteafd_core::BmsPreparedSealBanks,
     pub staging_slot_rows: usize,
+    pub rht128_bytes: u64,
 }
 
 impl DenseBmsRank {
@@ -271,7 +373,45 @@ impl DenseBmsRank {
         launch_rows.bytes()?;
         let seal_list = cuteafd_core::BmsPreparedSealBanks::new(slots, PREFILL_ROWS)?;
         seal_list.bytes()?;
-        Ok(Some(Self { layout, staging, launch_rows, seal_list, staging_slot_rows: PREFILL_ROWS }))
+        let rht128_bytes = if bms.rotated() {
+            let specs: Vec<_> = (0..full)
+                .map(|l| cuteafd_core::Rht128LayerSpec::from_bms_layout(l, Some(bms), cfg.head_dim, cfg.head_dim))
+                .collect();
+            cuteafd_core::Rht128TablePlan::new(&specs)
+                .map_err(|_| cuteafd_core::BmsError::Overflow { slots, layers: full, channels })?
+                .total_bytes() as u64
+        } else {
+            0
+        };
+        Ok(Some(Self { layout, staging, launch_rows, seal_list, staging_slot_rows: PREFILL_ROWS, rht128_bytes }))
+    }
+
+    /// Plan one coordinator rank's dense BMS buffers + exact RHT-128 sign-table bytes from global
+    /// HF layer ownership (`0..cfg.attention.len()`).
+    pub fn for_owners(
+        cfg: &Qwen35Config,
+        owners: &[usize],
+        rank: usize,
+        slots: usize,
+        layout: cuteafd_core::GqaRowServingLayout,
+    ) -> Result<Option<Self>> {
+        ensure!(
+            owners.len() == cfg.attention.len(),
+            "dense Qwen BMS layer owners ({}) must match global layer count ({})",
+            owners.len(),
+            cfg.attention.len()
+        );
+        let full = owners
+            .iter()
+            .zip(&cfg.attention)
+            .filter(|(&owner, &kind)| owner == rank && kind == HybridAttention::Full)
+            .count();
+        let Some(mut plan) = Self::for_layers(cfg, full, slots, layout)? else {
+            return Ok(None);
+        };
+        let rht_plan = rht128_table_plan(cfg, owners, rank, layout)?;
+        plan.rht128_bytes = rht_plan.total_bytes() as u64;
+        Ok(Some(plan))
     }
 
     pub fn staging_bytes(self) -> Result<u64, cuteafd_core::BmsError> { self.staging.bytes() }
@@ -400,6 +540,68 @@ impl NativeBuffers {
 
     pub fn new_for_kv(cfg: &Qwen35Config, scratch: usize, slots: usize, marks: usize,
         kv: cuteafd_core::GqaRowServingLayout) -> Result<Self> {
+        Self::new_inner(cfg, None, scratch, slots, marks, kv, false)
+    }
+
+    /// Private BMS candidate buffer layout admitting rotated `i4mr` while keeping public
+    /// [`Self::new_for_kv`] fail-closed and keeping `i8:i4mr` refused everywhere.
+    pub fn new_bms_candidate(cfg: &Qwen35Config, scratch: usize, slots: usize, marks: usize,
+        kv: cuteafd_core::GqaRowServingLayout) -> Result<Self> {
+        Self::new_inner(cfg, None, scratch, slots, marks, kv, true)
+    }
+
+    /// Buffer layout for one coordinator rank of a multi-GPU layer split, retaining uncompacted
+    /// global HF layer indices from `global_cfg` and `owners`. Public entry point: rotated BMS
+    /// layouts remain fail-closed.
+    pub fn new_for_owners(
+        global_cfg: &Qwen35Config,
+        owners: &[usize],
+        rank: usize,
+        scratch: usize,
+        slots: usize,
+        marks: usize,
+        kv: cuteafd_core::GqaRowServingLayout,
+    ) -> Result<Self> {
+        Self::new_inner(global_cfg, Some((owners, rank)), scratch, slots, marks, kv, false)
+    }
+
+    /// Private BMS candidate buffer layout for one coordinator rank of a multi-GPU layer split,
+    /// retaining uncompacted global HF layer indices from `global_cfg` and `owners`.
+    pub fn new_bms_candidate_for_owners(
+        global_cfg: &Qwen35Config,
+        owners: &[usize],
+        rank: usize,
+        scratch: usize,
+        slots: usize,
+        marks: usize,
+        kv: cuteafd_core::GqaRowServingLayout,
+    ) -> Result<Self> {
+        Self::new_inner(global_cfg, Some((owners, rank)), scratch, slots, marks, kv, true)
+    }
+
+    pub(crate) fn new_for_owners_inner(
+        global_cfg: &Qwen35Config,
+        owners: &[usize],
+        rank: usize,
+        scratch: usize,
+        slots: usize,
+        marks: usize,
+        kv: cuteafd_core::GqaRowServingLayout,
+        allow_rotated_i4mr: bool,
+    ) -> Result<Self> {
+        Self::new_inner(global_cfg, Some((owners, rank)), scratch, slots, marks, kv, allow_rotated_i4mr)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_inner(
+        cfg: &Qwen35Config,
+        placement: Option<(&[usize], usize)>,
+        scratch: usize,
+        slots: usize,
+        marks: usize,
+        kv: cuteafd_core::GqaRowServingLayout,
+        allow_rotated_i4mr: bool,
+    ) -> Result<Self> {
         ensure!((1..=cuteafd_core::concurrency::state_slots(cuteafd_core::concurrency::MAX_CONCURRENCY) as usize).contains(&slots), "dense state storage must be in 1..=128 slots");
         // Bound all products below before computing the native allocation recipe.
         ensure!(cfg.hidden <= 16_777_216 && cfg.vocab <= 16_777_216
@@ -410,15 +612,34 @@ impl NativeBuffers {
             && g.key_dim == 128 && g.value_dim == 128 && g.conv_kernel == 4
             && cfg.max_context <= 16_777_216, "unsupported dense native state geometry");
         if let Some(bms) = kv.bms_layout() {
-            ensure!(!bms.rotated(), "dense Qwen rotated BMS KV layout {} is not supported yet", bms.label());
+            let allowed = allow_rotated_i4mr && bms == cuteafd_core::GqaBmsKvLayout::I4mr;
+            ensure!(!bms.rotated() || allowed,
+                "dense Qwen rotated BMS KV layout {} is not supported yet", bms.label());
         }
         let state_per_layer = g.state_bytes();
         let replay_row = g.key_heads * g.key_dim * 4 + g.value_heads * g.value_dim * 4
             + g.value_heads * 8 + g.conv_width() * 2;
         let replay_per_layer = (VERIFY_ROWS * replay_row).div_ceil(1024) * 1024;
-        let gdn = cfg.attention.iter().filter(|&&kind| kind == HybridAttention::Gdn).count();
+        let (local_layers, gdn, bms) = match placement {
+            Some((owners, rank)) => {
+                ensure!(owners.len() == cfg.attention.len(),
+                    "dense Qwen layer owners ({}) must match global layer count ({})",
+                    owners.len(), cfg.attention.len());
+                let local_layers = owners.iter().filter(|&&owner| owner == rank).count();
+                let gdn = owners.iter().zip(&cfg.attention)
+                    .filter(|(&owner, &kind)| owner == rank && kind == HybridAttention::Gdn)
+                    .count();
+                let bms = DenseBmsRank::for_owners(cfg, owners, rank, slots, kv)?;
+                (local_layers, gdn, bms)
+            }
+            None => {
+                let single_owners = vec![0usize; cfg.attention.len()];
+                let gdn = cfg.attention.iter().filter(|&&kind| kind == HybridAttention::Gdn).count();
+                let bms = DenseBmsRank::for_owners(cfg, &single_owners, 0, slots, kv)?;
+                (cfg.attention.len(), gdn, bms)
+            }
+        };
         let gdn_mark_bytes = gdn.checked_mul(state_per_layer).ok_or_else(|| anyhow::anyhow!("dense mark overflow"))?;
-        let bms = DenseBmsRank::new(cfg, slots, kv)?;
         let mark_bytes = match bms {
             Some(rank) => rank.mark_segment().extend(gdn_mark_bytes)
                 .ok_or_else(|| anyhow::anyhow!("dense BMS mark overflow"))?.1,
@@ -433,7 +654,7 @@ impl NativeBuffers {
         Ok(Self { planes, logits: head_rows * cfg.vocab * 4, head_rows, ids: PREFILL_ROWS * 4,
             head: HEAD_WORKSPACE, commit: 3 * VERIFY_ROWS * 4, state_per_layer, replay_per_layer,
             verify: [gdn_mark_bytes.checked_mul(slots).ok_or_else(|| anyhow::anyhow!("dense verify mark overflow"))?.max(256),
-                VERIFY_ROWS * cfg.vocab * 4, cfg.attention.len() * VERIFY_ROWS * cfg.hidden * 2],
+                VERIFY_ROWS * cfg.vocab * 4, local_layers * VERIFY_ROWS * cfg.hidden * 2],
             prefix: marks.checked_mul(mark_bytes).ok_or_else(|| anyhow::anyhow!("dense prefix overflow"))?,
             gdn_mark_bytes, mark_bytes, marks, bms })
     }
@@ -592,7 +813,13 @@ pub fn native_program_inventory_for_kv(fp8: bool, kv: cuteafd_core::GqaRowServin
 
 pub fn native_program_name(prefix: &str, op: &str, rows: usize,
     kv: cuteafd_core::GqaRowServingLayout, fp8: bool) -> String {
-    let suffix = if matches!(op, "attn_post" | "full_gqa" | "bms_seal" | "bms_seal_from") { kv.program_suffix() } else { "" };
+    let suffix = match op {
+        "attn_post" | "full_gqa" => kv.program_suffix(),
+        "bms_seal" | "bms_seal_from" => kv
+            .bms_layout()
+            .map_or("", |bms| bms.unrotated_sealer_base().program_suffix()),
+        _ => "",
+    };
     // The BF16 projection is row-dynamic, and both step workspaces already
     // charge the maximum scratch. The writer is independent of the projection.
     let rows = if op == "attn_projection" && !fp8 { 4096 } else if matches!(op, "attn_post" | "bms_seal" | "bms_seal_from") { 0 } else { rows };
@@ -663,12 +890,24 @@ pub fn validate(cfg: &Qwen35Config, op: &str, rows: usize, format: cuteafd_core:
             ensure!(spec.geometry["kv_format"] == format.to_string(), "{}: dense KV format mismatch", spec.name);
             ensure!(spec.geometry["indexed"] == false, "{}: dense attention must not use QSA", spec.name);
             if let Some(bms) = format.bms_layout() {
+                ensure!(bms != cuteafd_core::GqaBmsKvLayout::I8I4mr,
+                    "{}: dense rotated BMS KV layout i8:i4mr is not supported yet", spec.name);
+                ensure!(spec.geometry.get("live_rows").is_none(),
+                    "{}: dense BMS program must not declare live_rows", spec.name);
                 let page = cuteafd_core::BmsPageLayout::gqa_rows(
                     bms, cfg.kv_heads, cfg.head_dim, cfg.head_dim, cuteafd_core::KV_BMS_SEAL_ROWS);
                 integer(spec, "bms_version", cuteafd_core::KV_BMS_PAGE_VERSION as usize)?;
                 integer(spec, "header_bytes", page.header)?;
                 integer(spec, "page_stride_bytes", page.stride())?;
                 integer(spec, "page_rows", cuteafd_core::KV_BMS_SEAL_ROWS)?;
+                if bms.rotated() {
+                    integer(spec, "rht_layout_version", cuteafd_core::RHT_LAYOUT_VERSION as usize)?;
+                    ensure!(spec.geometry["base_layout"] == bms.unrotated_sealer_base().label(),
+                        "{}: dense rotated BMS base_layout mismatch", spec.name);
+                } else {
+                    ensure!(spec.geometry.get("rht_layout_version").is_none(),
+                        "{}: unrotated dense BMS must not declare rht_layout_version", spec.name);
+                }
                 if op == "attn_post" {
                     let channels = bms.channels(cfg.kv_heads, cfg.head_dim, cfg.head_dim);
                     ensure!(spec.geometry["kv_cache"] == bms.label(), "{}: dense BMS kv_cache mismatch", spec.name);
@@ -683,13 +922,23 @@ pub fn validate(cfg: &Qwen35Config, op: &str, rows: usize, format: cuteafd_core:
                 number(spec, "rope_theta", cfg.rope_theta)?;
             } else {
                 integer(spec, "page_rows", 64)?;
-                full_gqa_splits(rows, spec)?;
+                let splits = full_gqa_splits(rows, spec)?;
+                if format.bms_layout().is_some_and(cuteafd_core::GqaBmsKvLayout::rotated) {
+                    ensure!(splits.max_splits == 1 && splits.split_chunk == 0,
+                        "{}: dense rotated i4mr full_gqa must be single-split (max_splits=1, split_chunk=0)",
+                        spec.name);
+                }
                 ensure!(spec.geometry["causal"] == true && spec.geometry["empty_rows_zero"] == true,
                     "{}: dense attention requires causal traversal and zero inactive rows", spec.name);
             }
         }
         "bms_seal" | "bms_seal_from" => {
-            let bms = format.bms_layout().ok_or_else(|| anyhow::anyhow!("{}: BMS seal requires BMS layout", spec.name))?;
+            let raw_bms = format.bms_layout().ok_or_else(|| anyhow::anyhow!("{}: BMS seal requires BMS layout", spec.name))?;
+            ensure!(raw_bms != cuteafd_core::GqaBmsKvLayout::I8I4mr,
+                "{}: dense rotated BMS KV layout i8:i4mr is not supported yet", spec.name);
+            ensure!(spec.geometry.get("rht_layout_version").is_none(),
+                "{}: dense BMS sealer must not declare rht_layout_version", spec.name);
+            let bms = raw_bms.unrotated_sealer_base();
             let page = cuteafd_core::BmsPageLayout::gqa_rows(
                 bms, cfg.kv_heads, cfg.head_dim, cfg.head_dim, cuteafd_core::KV_BMS_SEAL_ROWS);
             let channels = bms.channels(cfg.kv_heads, cfg.head_dim, cfg.head_dim);
@@ -721,7 +970,11 @@ pub fn validate(cfg: &Qwen35Config, op: &str, rows: usize, format: cuteafd_core:
 }
 
 pub fn validate_abi(op: &str, rows: usize, spec: &NativeProgram, kv: cuteafd_core::GqaRowServingLayout) -> Result<()> {
+    if kv.bms_layout() == Some(cuteafd_core::GqaBmsKvLayout::I8I4mr) {
+        anyhow::bail!("{}: dense rotated BMS KV layout i8:i4mr is not supported yet", spec.name);
+    }
     let is_bms = kv.bms_layout().is_some();
+    let is_rotated_i4mr = kv == cuteafd_core::GqaRowServingLayout::I4mr;
     let is_bms_post = op == "attn_post" && is_bms;
     let mut pointers: Vec<&str> = match op {
         "norm" => vec!["x", "weight", "out"],
@@ -730,10 +983,13 @@ pub fn validate_abi(op: &str, rows: usize, spec: &NativeProgram, kv: cuteafd_cor
         "gdn" => vec!["x", "w_in", "conv_w", "a_log", "dt_bias", "norm_w", "w_out",
             "conv_state", "state", "slots", "seq_first", "out"],
         "attn_projection" => vec!["x", "w_in", "scratch"],
+        "attn_post" if is_bms_post && is_rotated_i4mr => vec!["proj", "q_norm", "k_norm", "rope_positions", "kv_slots",
+            "kv_cache", "query", "gate", "staging", "staging_slots", "launch_rows", "k_signs", "v_signs"],
         "attn_post" if is_bms_post => vec!["proj", "q_norm", "k_norm", "rope_positions", "kv_slots",
             "kv_cache", "query", "gate", "staging", "staging_slots", "launch_rows"],
         "attn_post" => vec!["proj", "q_norm", "k_norm", "rope_positions", "kv_slots",
             "kv_cache", "query", "gate"],
+        "full_gqa" if is_rotated_i4mr => vec!["query", "kv_cache", "positions", "page_table", "out", "scratch", "v_signs"],
         "full_gqa" => vec!["query", "kv_cache", "positions", "page_table", "out", "scratch"],
         "bms_seal" if is_bms => cuteafd_core::KV_BMS_SEAL_POINTERS.to_vec(),
         "bms_seal_from" if is_bms => cuteafd_core::KV_BMS_SEAL_FROM_POINTERS.to_vec(),
@@ -779,6 +1035,24 @@ pub fn validate_abi(op: &str, rows: usize, spec: &NativeProgram, kv: cuteafd_cor
 /// for both the target model and checkpoint-native MTP so a variant missing from
 /// the manifest or requiring larger shared scratch never passes planning.
 pub fn validate_program_inventory(cfg: &Qwen35Config, entries: &[serde_json::Value], prefix: &str,
+    kv: cuteafd_core::GqaRowServingLayout, fp8: bool) -> Result<(u64, DType)> {
+    if let Some(bms) = kv.bms_layout() {
+        ensure!(!bms.rotated(), "dense Qwen rotated BMS KV layout {} is not supported yet", bms.label());
+    }
+    validate_program_inventory_inner(cfg, entries, prefix, kv, fp8)
+}
+
+/// Private BMS candidate inventory validator admitting rotated `i4mr` (with reused base `i4m`
+/// sealers) while keeping `i8:i4mr` fail-closed.
+pub fn validate_program_inventory_bms_candidate(cfg: &Qwen35Config, entries: &[serde_json::Value], prefix: &str,
+    kv: cuteafd_core::GqaRowServingLayout, fp8: bool) -> Result<(u64, DType)> {
+    if kv.bms_layout() == Some(cuteafd_core::GqaBmsKvLayout::I8I4mr) {
+        anyhow::bail!("dense Qwen rotated BMS KV layout i8:i4mr is not supported yet");
+    }
+    validate_program_inventory_inner(cfg, entries, prefix, kv, fp8)
+}
+
+fn validate_program_inventory_inner(cfg: &Qwen35Config, entries: &[serde_json::Value], prefix: &str,
     kv: cuteafd_core::GqaRowServingLayout, fp8: bool) -> Result<(u64, DType)> {
     use anyhow::Context;
     require_bms_programs(prefix, kv, |name| entries.iter().any(|entry| entry["name"] == name))?;

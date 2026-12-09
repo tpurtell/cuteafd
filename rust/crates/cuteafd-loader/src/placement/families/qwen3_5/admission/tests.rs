@@ -609,3 +609,123 @@ fn bms_admission_charges_named_owners_uses_header_stride_and_refuses_native_mtp_
     assert!(NativeBuffers::new_for_kv(&cfg, 1 << 20, 4, 8, GqaRowServingLayout::I4mr).is_err());
     assert!(NativeBuffers::new_for_kv(&cfg, 1 << 20, 4, 8, GqaRowServingLayout::I8I4mr).is_err());
 }
+
+#[test]
+fn rht128_i4mr_global_plan_2rtx_seed_immunity_public_fail_closed_and_candidate_admission() {
+    use cuteafd_core::{GqaRowServingLayout, Rht128Role};
+    use crate::families::qwen::{GdnGeometry, GdnOutputGate, HybridAttention};
+    use crate::placement::families::qwen3_5::{
+        admit, admit_bms_candidate, bms_programs, rht128_prefix_digest, rht128_table_plan,
+        validate_program_inventory, validate_program_inventory_bms_candidate,
+    };
+
+    // 1. Exact Rht128SignArena bytes for qwen35 (32 layers, 8 full -> 4,096 B) & qwen38 (64 layers, 16 full -> 8,192 B).
+    let make_dense_cfg = |layers: usize| Qwen35Config {
+        hidden: 5120, intermediate: 17408, vocab: 248320,
+        attention: (0..layers).map(|l| if l % 4 == 3 { HybridAttention::Full } else { HybridAttention::Gdn }).collect(),
+        heads: 24, kv_heads: 4, head_dim: 256,
+        gdn: GdnGeometry { key_heads: 16, value_heads: 48, key_dim: 128, value_dim: 128,
+            conv_kernel: 4, output_gate: GdnOutputGate::Silu },
+        rope_dim: 64, rope_theta: 1e7, rms_norm_eps: 1e-6, max_context: 262144, mtp_layers: 0, tied_embeddings: false,
+    };
+    let q35 = make_dense_cfg(32);
+    let q38 = make_dense_cfg(64);
+    assert_eq!(rht128_table_plan(&q35, &vec![0; 32], 0, GqaRowServingLayout::I4mr).unwrap().total_bytes(), 4_096);
+    assert_eq!(rht128_table_plan(&q38, &vec![0; 64], 0, GqaRowServingLayout::I4mr).unwrap().total_bytes(), 8_192);
+    assert_eq!(rht128_table_plan(&q35, &vec![0; 32], 0, GqaRowServingLayout::I4m).unwrap().total_bytes(), 0);
+    assert_eq!(rht128_table_plan(&q38, &vec![0; 64], 0, GqaRowServingLayout::Bf16).unwrap().total_bytes(), 0);
+
+    // 2. 2-RTX rank 1 preserves GLOBAL HF layer 35 sign words (explicitly immune to local_cfg.attention compaction!).
+    let q38_all0 = vec![0usize; 64];
+    let q38_dual: Vec<usize> = (0..64).map(|l| usize::from(l >= 32)).collect();
+    let single_plan = rht128_table_plan(&q38, &q38_all0, 0, GqaRowServingLayout::I4mr).unwrap();
+    let dual_r0 = rht128_table_plan(&q38, &q38_dual, 0, GqaRowServingLayout::I4mr).unwrap();
+    let dual_r1 = rht128_table_plan(&q38, &q38_dual, 1, GqaRowServingLayout::I4mr).unwrap();
+    assert_eq!((dual_r0.total_bytes(), dual_r1.total_bytes()), (4_096, 4_096));
+    let s_bytes = single_plan.materialize_host_bytes();
+    let r1_bytes = dual_r1.materialize_host_bytes();
+    let s35 = single_plan.layer_offsets(35).unwrap();
+    let d35 = dual_r1.layer_offsets(35).unwrap();
+    let s_k35 = &s_bytes[s35.k_offset.unwrap()..s35.k_offset.unwrap() + 32];
+    let d_k35 = &r1_bytes[d35.k_offset.unwrap()..d35.k_offset.unwrap() + 32];
+    let s_v35 = &s_bytes[s35.v_offset.unwrap()..s35.v_offset.unwrap() + 32];
+    let d_v35 = &r1_bytes[d35.v_offset.unwrap()..d35.v_offset.unwrap() + 32];
+    assert_eq!(d_k35, s_k35, "2-RTX rank 1 layer 35 K signs must match 1-RTX global layer 35");
+    assert_eq!(d_v35, s_v35, "2-RTX rank 1 layer 35 V signs must match 1-RTX global layer 35");
+    let read_u32s = |slice: &[u8]| slice.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<_>>();
+    assert_eq!(read_u32s(d_k35), cuteafd_core::rht128_sign_words(35, Rht128Role::K, 256).unwrap());
+    assert_ne!(read_u32s(d_k35), cuteafd_core::rht128_sign_words(3, Rht128Role::K, 256).unwrap());
+
+    // Prefix digest is None on unrotated and topology-distinct Some(digest) on i4mr.
+    assert_eq!(rht128_prefix_digest(&q38, &q38_all0, 1, GqaRowServingLayout::I4m).unwrap(), None);
+    let d_single = rht128_prefix_digest(&q38, &q38_all0, 1, GqaRowServingLayout::I4mr).unwrap().unwrap();
+    let d_dual = rht128_prefix_digest(&q38, &q38_dual, 2, GqaRowServingLayout::I4mr).unwrap().unwrap();
+    assert_ne!(d_single, d_dual);
+
+    // 3. Reused base i4m sealers in bms_programs; public validators stay fail-closed; private candidate admits i4mr.
+    assert_eq!(
+        bms_programs("qwen35", GqaRowServingLayout::I4mr),
+        vec![
+            "qwen35_attn_post_kv_i4mr",
+            "qwen35_full_gqa_kv_i4mr_m64",
+            "qwen35_full_gqa_kv_i4mr_m4096",
+            "qwen35_bms_seal_kv_i4m",
+            "qwen35_bms_seal_from_kv_i4m",
+        ]
+    );
+    let (cfg, weights, _, arena) = fixture();
+    assert!(validate_program_inventory(&cfg, &[], "qwen35", GqaRowServingLayout::I4mr, false).is_err());
+    assert!(validate_program_inventory(&cfg, &[], "qwen35", GqaRowServingLayout::I8I4mr, false).is_err());
+    assert!(validate_program_inventory_bms_candidate(&cfg, &[], "qwen35", GqaRowServingLayout::I8I4mr, false).is_err());
+    let missing_err = validate_program_inventory_bms_candidate(&cfg, &[], "qwen35", GqaRowServingLayout::I4mr, false).unwrap_err();
+    let missing = missing_err.downcast_ref::<cuteafd_core::BmsKernelsNotExported>().unwrap();
+    assert_eq!((missing.family, missing.key, missing.choice), ("qwen3_5", "GQA_KV_CACHE", "i4mr"));
+
+    // 4. Public admit / admit_dual refuse i4mr even with candidate NativeBuffers; private candidate admits and charges rht128-sign-tables with other_bytes == 0.
+    assert!(NativeBuffers::new_bms_candidate(&cfg, 1 << 20, 4, 8, GqaRowServingLayout::I8I4mr).is_err());
+    let cand_buffers = NativeBuffers::new_bms_candidate(&cfg, 1 << 20, 4, 8, GqaRowServingLayout::I4mr).unwrap();
+    let expected_rht = (cfg.full_layer_count() * 512) as u64;
+    assert_eq!(cand_buffers.bms.unwrap().rht128_bytes, expected_rht);
+    let mut input = facts(&cfg, &weights, &cand_buffers, &arena);
+    input.record_bytes = GqaRowServingLayout::I4mr.record_bytes(cfg.kv_heads, cfg.head_dim) as u64;
+
+    let pub_err = admit(request(), budgets(), input.clone()).unwrap_err();
+    assert!(pub_err.to_string().contains("BMS page format"), "{pub_err}");
+
+    let plan = admit_bms_candidate(request(), budgets(), input.clone()).unwrap();
+    let ready = plan.items(Location::coordinator(0)).unwrap();
+    let signs = ready.iter().find(|i| i.group == cuteafd_core::RHT128_SIGN_TABLES_OWNER)
+        .expect("dense candidate i4mr must charge rht128-sign-tables");
+    assert_eq!(signs.bytes, expected_rht);
+    let bd = crate::placement::reserve::breakdown(
+        "rtx0", cuteafd_core::memory_policy::DeviceKind::Gpu, 96 << 30, 0, &ready,
+    );
+    assert_eq!(bd.other_bytes, 0);
+    let upload = plan.facts.allocations.iter().find(|a| a.group == "shared/rht128-upload")
+        .expect("dense candidate i4mr must charge load-only rht128 upload");
+    assert_eq!((upload.location, upload.bytes, upload.lifetime),
+        (Location::PINNED, expected_rht, Lifetime { first: Phase::Load, last: Phase::Load }));
+
+    // Dual-GPU public admit_dual refuses i4mr; private admit_dual_bms_candidate admits cleanly.
+    let mut dual_budgets = budgets();
+    let mut rtx1 = dual_budgets[0].clone();
+    rtx1.id = "rtx1".into();
+    rtx1.locations = vec![Location::coordinator(1)];
+    dual_budgets.insert(1, rtx1);
+    let pub_dual_err = super::super::dual::admit_dual(request(), dual_budgets.clone(), input.clone()).err()
+        .expect("public admit_dual must refuse i4mr");
+    assert!(pub_dual_err.to_string().contains("BMS page format"), "{pub_dual_err}");
+    let dual_adm = super::super::dual::admit_dual_bms_candidate(request(), dual_budgets, input).unwrap();
+    let mut dual_signs = 0u64;
+    for rank in 0u8..2 {
+        let items = dual_adm.plan.items(Location::coordinator(rank)).unwrap();
+        if let Some(s) = items.iter().find(|i| i.group == cuteafd_core::RHT128_SIGN_TABLES_OWNER) {
+            dual_signs += s.bytes;
+        }
+        let bd = crate::placement::reserve::breakdown(
+            format!("rtx{rank}"), cuteafd_core::memory_policy::DeviceKind::Gpu, 96 << 30, 0, &items,
+        );
+        assert_eq!(bd.other_bytes, 0);
+    }
+    assert_eq!(dual_signs, expected_rht);
+}

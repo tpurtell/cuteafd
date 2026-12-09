@@ -1738,6 +1738,40 @@ impl<'a> Qwen4Engine<'a> {
         prefill_rows: usize, prefill_shape: Option<cuteafd_loader::serving_capacity::PrefillShape>,
         pages: usize, slots: usize, decode_rows: usize,
         kv_format: cuteafd_core::GqaRowServingLayout, embedding: TokenEmbedding<'a>) -> Result<Self> {
+        Self::new_placed_with_decode_rows_inner(
+            library, cfg, weights, ple, owners, ranks, max_context, prefill_rows, prefill_shape,
+            pages, slots, decode_rows, kv_format, embedding, false,
+        )
+    }
+
+    /// Private BMS candidate constructor admitting rotated `i4mr` while keeping public
+    /// [`Self::new_placed_with_decode_rows`] fail-closed (`NeedsBmsRollout`) and keeping
+    /// `i8:i4mr`, native MTP, and `decode_rows > 64` refused everywhere.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_bms_candidate_placed_with_decode_rows(library: &'a NativeLibrary, cfg: Qwen4Config, weights: Qwen4Weights<'a>,
+        ple: Option<super::ple::PleTable<'a>>, owners: &[usize],
+        ranks: &[(Device<'a>, &'a Programs<'a>, Rc<crate::shared::memory::device::Stream<'a>>)], max_context: usize,
+        prefill_rows: usize, prefill_shape: Option<cuteafd_loader::serving_capacity::PrefillShape>,
+        pages: usize, slots: usize, decode_rows: usize,
+        kv_format: cuteafd_core::GqaRowServingLayout, embedding: TokenEmbedding<'a>) -> Result<Self> {
+        Self::new_placed_with_decode_rows_inner(
+            library, cfg, weights, ple, owners, ranks, max_context, prefill_rows, prefill_shape,
+            pages, slots, decode_rows, kv_format, embedding, true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_placed_with_decode_rows_inner(library: &'a NativeLibrary, cfg: Qwen4Config, weights: Qwen4Weights<'a>,
+        ple: Option<super::ple::PleTable<'a>>, owners: &[usize],
+        ranks: &[(Device<'a>, &'a Programs<'a>, Rc<crate::shared::memory::device::Stream<'a>>)], max_context: usize,
+        prefill_rows: usize, prefill_shape: Option<cuteafd_loader::serving_capacity::PrefillShape>,
+        pages: usize, slots: usize, decode_rows: usize,
+        kv_format: cuteafd_core::GqaRowServingLayout, embedding: TokenEmbedding<'a>,
+        allow_rotated_i4mr: bool) -> Result<Self> {
+        let rotated_i4mr = allow_rotated_i4mr && kv_format == cuteafd_core::GqaRowServingLayout::I4mr;
+        if kv_format.bms_layout().is_some_and(cuteafd_core::GqaBmsKvLayout::rotated) && !rotated_i4mr {
+            cuteafd_core::require_p3d_row_serving(cfg.family_id(), kv_format, None)?;
+        }
         let decode_rows = cuteafd_loader::families::qwen4::decode_capacity(decode_rows);
         if kv_format.bms_layout().is_some() {
             ensure!(weights.mtp.is_none(),
@@ -2494,6 +2528,10 @@ impl<'a> Qwen4Engine<'a> {
 
     pub(crate) fn bms_sealer(&self) -> Option<&dyn crate::shared::bms_seal::BmsPageSealer> {
         self.bms.as_ref().map(super::bms::Qwen4Bms::sealer)
+    }
+
+    pub(super) fn rht128_digest(&self) -> Option<[u8; 32]> {
+        self.bms.as_ref().and_then(|bms| bms.rht128_digest)
     }
 
     pub(crate) fn bms_mark_regions(&self, slot: usize)
@@ -4716,6 +4754,11 @@ impl<'a> Qwen4Engine<'a> {
                 ("staging_slots", rank.staging_slots.buffer.ptr),
                 ("launch_rows", rank.launch_rows.buffer.ptr),
             ]);
+            if self.kv_format == cuteafd_core::GqaRowServingLayout::I4mr {
+                let ptrs = rank.rht128.layer_ptrs(layer_idx)?;
+                post_pointers.push(("k_signs", ptrs.require_k(layer_idx)? as *mut c_void));
+                post_pointers.push(("v_signs", ptrs.require_v(layer_idx)? as *mut c_void));
+            }
             self.run(
                 &self.kv_program("attn_post"),
                 &post_pointers,
@@ -4735,9 +4778,25 @@ impl<'a> Qwen4Engine<'a> {
         }
         self.run(FixedProgram::IndexExpand.name(self.cfg.architecture), &[("positions", w.row_table(&w.positions, 8)), ("blocks", w.blocks.buffer.ptr),
             ("indices", w.indices.buffer.ptr), ("lengths", w.lengths.buffer.ptr)], &[rows])?;
-        self.run(&format!("{}_{cap}", self.kv_program("sparse_gqa")), &[("query", w.query.buffer.ptr), ("kv_cache", cache),
-            ("positions", w.row_table(&w.positions, 8)), ("page_table", pages.pages),
-            ("indices", w.indices.buffer.ptr), ("out", w.attn.buffer.ptr), ("scratch", w.scratch.buffer.ptr)],
+        let mut gqa_pointers = vec![
+            ("query", w.query.buffer.ptr),
+            ("kv_cache", cache),
+            ("positions", w.row_table(&w.positions, 8)),
+            ("page_table", pages.pages),
+            ("indices", w.indices.buffer.ptr),
+            ("out", w.attn.buffer.ptr),
+            ("scratch", w.scratch.buffer.ptr),
+        ];
+        if self.kv_format == cuteafd_core::GqaRowServingLayout::I4mr {
+            let layer_idx = global_layer.context("Qwen4 BMS does not support MTP attention")?;
+            let rank = self
+                .bms
+                .as_ref()
+                .and_then(|bms| bms.rank(self.active_owner.get()))
+                .context("Qwen4 BMS missing rank storage")?;
+            gqa_pointers.push(("v_signs", rank.rht128.require_v_ptr(layer_idx)? as *mut c_void));
+        }
+        self.run(&format!("{}_{cap}", self.kv_program("sparse_gqa")), &gqa_pointers,
             &[rows, Scalar::I32(pages.width as i32), Scalar::I32(tables.page_stride as i32),
                 Scalar::I32(self.attention_plan.rows() as i32)])?;
         if let Some(bms) = &self.bms {

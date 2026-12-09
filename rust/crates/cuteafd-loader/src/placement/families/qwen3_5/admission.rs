@@ -100,10 +100,29 @@ impl DenseFacts<'_> {
     }
 }
 
-pub fn admit(request: Request, mut budgets: Vec<Budget>, facts: DenseFacts<'_>)
+pub fn admit(request: Request, budgets: Vec<Budget>, facts: DenseFacts<'_>)
+    -> Result<ResolvedPlan, Refusal> {
+    admit_inner(request, budgets, facts, false)
+}
+
+/// Private BMS candidate single-GPU admission admitting rotated `i4mr` while keeping public
+/// [`admit`] fail-closed (`NeedsBmsRollout`) and keeping `i8:i4mr` and native MTP refused.
+pub fn admit_bms_candidate(request: Request, budgets: Vec<Budget>, facts: DenseFacts<'_>)
+    -> Result<ResolvedPlan, Refusal> {
+    admit_inner(request, budgets, facts, true)
+}
+
+fn admit_inner(request: Request, mut budgets: Vec<Budget>, facts: DenseFacts<'_>, allow_rotated_i4mr: bool)
     -> Result<ResolvedPlan, Refusal> {
     if matches!(request.onboard, Pin::Exact(layers) if layers > 0) {
         return Err(Refusal::InvalidPin("model has 0 routed-expert layers"));
+    }
+    if let Some(bms) = facts.buffers.bms {
+        let rotated_i4mr = allow_rotated_i4mr && bms.layout == cuteafd_core::GqaRowServingLayout::I4mr;
+        if !rotated_i4mr {
+            cuteafd_core::require_p3d_row_serving("qwen3_5", bms.layout, None)
+                .map_err(|e| Refusal::InvalidFact(e.to_string()))?;
+        }
     }
     if facts.buffers.bms.is_some() && facts.drafter.as_ref().is_some_and(|draft| !draft.gemm_head) {
         return Err(Refusal::InvalidFact(
@@ -358,6 +377,24 @@ impl DenseFacts<'_> {
             add("bms.launch-rows".into(), gpu, launch_rows, Lifetime::TARGET, Category::Workspace, cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER);
             add("bms.seal-list".into(), gpu, seal_list, Lifetime::TARGET, Category::Workspace, cuteafd_core::KV_BMS_SEAL_LIST_OWNER);
             add("bms.staging-slots".into(), gpu, staging_slots, Lifetime::TARGET, Category::Workspace, cuteafd_core::KV_BMS_STAGING_SLOTS_OWNER);
+            if bms.rht128_bytes > 0 {
+                add(
+                    "bms.rht128-signs".into(),
+                    gpu,
+                    bms.rht128_bytes,
+                    Lifetime::TARGET,
+                    Category::Tables,
+                    cuteafd_core::RHT128_SIGN_TABLES_OWNER,
+                );
+                add(
+                    "bms.rht128-upload".into(),
+                    Location::PINNED,
+                    bms.rht128_bytes,
+                    Lifetime { first: Phase::Load, last: Phase::Load },
+                    Category::Staging,
+                    "shared/rht128-upload",
+                );
+            }
             add("bms.seal-list.prefill-upload".into(), Location::PINNED, bms.seal_list.prefill_bytes, Lifetime::TARGET, Category::Staging, cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER);
             add("bms.seal-list.commit-upload".into(), Location::PINNED, bms.seal_list.commit_bytes, Lifetime::TARGET, Category::Staging, cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER);
             add("bms.staging-slots.upload".into(), Location::PINNED, staging_slots, Lifetime::TARGET, Category::Staging, "ordered BMS staging slots staging");

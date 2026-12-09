@@ -770,11 +770,29 @@ pub fn qwen_cache_geometry_placed(cfg: &crate::families::qwen4::Qwen4Config, own
 pub fn qwen_cache_geometry_placed_rows(cfg: &crate::families::qwen4::Qwen4Config, owners: &[usize], mtp: bool,
     kv_format: cuteafd_core::GqaRowServingLayout, decode_rows: usize)
     -> anyhow::Result<super::FamilyCacheGeometry> {
+    qwen_cache_geometry_placed_rows_inner(cfg, owners, mtp, kv_format, decode_rows, false)
+}
+
+/// Private BMS candidate placed geometry admitting rotated `i4mr` while keeping `i8:i4mr` fail-closed.
+pub fn qwen_cache_geometry_placed_rows_bms_candidate(cfg: &crate::families::qwen4::Qwen4Config, owners: &[usize], mtp: bool,
+    kv_format: cuteafd_core::GqaRowServingLayout, decode_rows: usize)
+    -> anyhow::Result<super::FamilyCacheGeometry> {
+    qwen_cache_geometry_placed_rows_inner(cfg, owners, mtp, kv_format, decode_rows, true)
+}
+
+fn qwen_cache_geometry_placed_rows_inner(cfg: &crate::families::qwen4::Qwen4Config, owners: &[usize], mtp: bool,
+    kv_format: cuteafd_core::GqaRowServingLayout, decode_rows: usize, allow_rotated_i4mr: bool)
+    -> anyhow::Result<super::FamilyCacheGeometry> {
     use super::{KvPlacement, RankCacheGeometry};
     let segments = qwen_graph_segments(owners).ok_or_else(|| anyhow::anyhow!("invalid Qwen cache owners"))?;
     anyhow::ensure!(owners.len() <= cfg.layers, "Qwen cache owner count exceeds the backbone");
     let cap = crate::families::qwen4::decode_capacity(decode_rows) as u64;
-    let mut geometry = super::qwen_cache_geometry_rows(cfg, owners.len(), mtp, kv_format, decode_rows)?;
+    let rows_fn = if allow_rotated_i4mr {
+        super::qwen_cache_geometry_rows_bms_candidate
+    } else {
+        super::qwen_cache_geometry_rows
+    };
+    let mut geometry = rows_fn(cfg, owners.len(), mtp, kv_format, decode_rows)?;
     if segments.len() == 1 { return Ok(geometry); }
     let mut ranks = vec![RankCacheGeometry::default(); 2];
     let mut previous = RankCacheGeometry::default();
@@ -783,7 +801,7 @@ pub fn qwen_cache_geometry_placed_rows(cfg: &crate::families::qwen4::Qwen4Config
         Ok(())
     };
     for (layer, &owner) in owners.iter().enumerate() {
-        let current = super::qwen_cache_geometry_rows(cfg, layer + 1, false, kv_format, decode_rows)?.ranks[0];
+        let current = rows_fn(cfg, layer + 1, false, kv_format, decode_rows)?.ranks[0];
         let rank = &mut ranks[owner];
         add(&mut rank.persistent_unit_bytes, current.persistent_unit_bytes - previous.persistent_unit_bytes)?;
         add(&mut rank.active_state_per_sequence_bytes,
@@ -1054,9 +1072,22 @@ pub fn qwen_admission_step_requests(inputs: &QwenAdmissionInputs<'_>) -> Vec<(&'
 }
 
 pub fn qwen_admission(inputs: &QwenAdmissionInputs<'_>) -> Result<QwenAdmission, super::CacheGeometryError> {
+    qwen_admission_inner(inputs, false)
+}
+
+/// Private BMS candidate admission admitting rotated `i4mr` while keeping `i8:i4mr` fail-closed.
+pub fn qwen_admission_bms_candidate(inputs: &QwenAdmissionInputs<'_>) -> Result<QwenAdmission, super::CacheGeometryError> {
+    qwen_admission_inner(inputs, true)
+}
+
+fn qwen_admission_inner(inputs: &QwenAdmissionInputs<'_>, allow_rotated_i4mr: bool) -> Result<QwenAdmission, super::CacheGeometryError> {
     use cuteafd_core::memory_layout::Category;
     let decode_rows = inputs.decode_capacity();
-    let geometry = super::qwen_cache_geometry_rows(inputs.cfg, inputs.layers, inputs.mtp, inputs.kv_format, decode_rows)?;
+    let geometry = if allow_rotated_i4mr {
+        super::qwen_cache_geometry_rows_bms_candidate(inputs.cfg, inputs.layers, inputs.mtp, inputs.kv_format, decode_rows)?
+    } else {
+        super::qwen_cache_geometry_rows(inputs.cfg, inputs.layers, inputs.mtp, inputs.kv_format, decode_rows)?
+    };
     let rank = &geometry.ranks[0];
     let unit = geometry.logical_unit_rows;
     // Prefill owns one page table and decode one per row, each with four

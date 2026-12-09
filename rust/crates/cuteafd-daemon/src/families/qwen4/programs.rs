@@ -2,7 +2,9 @@
 mod moe;
 use anyhow::{bail, ensure, Result};
 use cuteafd_ffi::programs::{ProgramSpec, Programs};
-use cuteafd_loader::families::qwen4::{config::Qwen4Architecture, kv_record_operation, Qwen4Config};
+use cuteafd_loader::families::qwen4::{
+    config::Qwen4Architecture, kv_record_operation, kv_record_operation_matches, Qwen4Config,
+};
 use serde_json::{json, Value};
 
 pub(super) fn prefix(arch: Qwen4Architecture) -> &'static str {
@@ -44,7 +46,7 @@ pub(super) fn selected(arch: Qwen4Architecture, name: &str, layout: cuteafd_core
         let op = op.strip_suffix("_live").unwrap_or(op);
         // Rank-bound routed experts are owned and validated by the expert runtime.
         !moe::is_routed_receipt(op)
-            && kv_record_operation(op).is_none_or(|record| record == layout)
+            && kv_record_operation_matches(op, layout)
     })
 }
 
@@ -221,12 +223,24 @@ fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
         geometry["kv_format"] = json!(layout.label());
         geometry["record_bytes"] = json!(layout.record_bytes(cfg.kv_heads, cfg.head_dim));
         if let Some(bms) = layout.bms_layout() {
+            ensure!(
+                bms != cuteafd_core::GqaBmsKvLayout::I8I4mr,
+                "{name}: Qwen4 rotated BMS KV layout i8:i4mr is not supported yet"
+            );
             let page = cuteafd_core::BmsPageLayout::gqa_rows(
                 bms, cfg.kv_heads, cfg.head_dim, cfg.head_dim, cuteafd_core::KV_BMS_SEAL_ROWS);
             geometry["bms_version"] = json!(cuteafd_core::KV_BMS_PAGE_VERSION);
             geometry["header_bytes"] = json!(page.header);
             geometry["page_stride_bytes"] = json!(page.stride());
             geometry["page_rows"] = json!(cuteafd_core::KV_BMS_SEAL_ROWS);
+            if bms.rotated() {
+                geometry["rht_layout_version"] = json!(cuteafd_core::RHT_LAYOUT_VERSION);
+                geometry["base_layout"] = json!(bms.unrotated_sealer_base().label());
+                if stem == "sparse_gqa" {
+                    geometry["splits"] = json!(1);
+                    geometry["inverse_fused"] = json!(true);
+                }
+            }
             if stem == "attn_post" {
                 let channels = bms.channels(cfg.kv_heads, cfg.head_dim, cfg.head_dim);
                 geometry["kv_cache"] = json!(bms.label());
@@ -251,8 +265,63 @@ fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
 fn validate(cfg: &Qwen4Config, context: usize, spec: &ProgramSpec) -> Result<()> {
     let base = spec.name.strip_suffix("_live").unwrap_or(&spec.name);
     let expected = expected(cfg, base)?;
+    let op = base.strip_prefix(prefix(cfg.architecture)).expect("validated program namespace");
     if cfg.architecture == Qwen4Architecture::Moe {
-        moe::validate_abi(base.strip_prefix(prefix(cfg.architecture)).expect("validated program namespace"), spec)?;
+        moe::validate_abi(op, spec)?;
+    }
+    if let Some(layout) = kv_record_operation(op) {
+        if let Some(bms) = layout.bms_layout() {
+            ensure!(
+                !spec.name.ends_with("_live") && spec.geometry.get("live_rows").is_none(),
+                "{}: Qwen4 BMS program must not use _live ABI",
+                spec.name
+            );
+            if bms.rotated() {
+                if op.starts_with("attn_post") {
+                    const EXPECTED_POST: [&str; 20] = [
+                        "proj", "q_norm", "k_norm", "iq_norm", "ik_norm",
+                        "rope_positions", "block_rope_positions", "kv_slots", "pool_slots",
+                        "kv_cache", "token_keys", "index_cache", "query", "gate", "index_q",
+                        "staging", "staging_slots", "launch_rows", "k_signs", "v_signs",
+                    ];
+                    ensure!(
+                        spec.pointers.iter().map(String::as_str).eq(EXPECTED_POST),
+                        "{}: rotated BMS attn_post pointer ABI mismatch",
+                        spec.name
+                    );
+                    ensure!(
+                        spec.scalar_kinds == b"ill",
+                        "{}: rotated BMS attn_post scalar ABI mismatch",
+                        spec.name
+                    );
+                } else if op.starts_with("sparse_gqa") {
+                    const EXPECTED_GQA: [&str; 8] = [
+                        "query", "kv_cache", "positions", "page_table", "indices", "out", "scratch", "v_signs",
+                    ];
+                    ensure!(
+                        spec.pointers.iter().map(String::as_str).eq(EXPECTED_GQA),
+                        "{}: rotated BMS sparse_gqa pointer ABI mismatch",
+                        spec.name
+                    );
+                    ensure!(
+                        spec.scalar_kinds == b"iiii",
+                        "{}: rotated BMS sparse_gqa scalar ABI mismatch",
+                        spec.name
+                    );
+                    ensure!(
+                        spec.scratch.len() == 1 && spec.scratch.get("scratch").is_some_and(|&n| n > 0),
+                        "{}: rotated BMS sparse_gqa missing positive scratch extent",
+                        spec.name
+                    );
+                }
+            } else {
+                ensure!(
+                    spec.geometry.get("rht_layout_version").is_none(),
+                    "{}: unrotated BMS program must not declare rht_layout_version",
+                    spec.name
+                );
+            }
+        }
     }
     for (key, value) in expected.as_object().expect("geometry object") {
         let actual = spec.geometry.get(key);

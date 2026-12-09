@@ -247,7 +247,9 @@ impl PrefixFamily<Frontier> for Qwen4Prefix<'_, '_> {
 
     fn record_format(&self) -> cuteafd_core::PrefixIdentity {
         let cfg = &self.engine.cfg;
+        let rht128 = self.engine.rht128_digest();
         identity(cfg.architecture, self.engine.kv_format, cfg.kv_heads, cfg.head_dim, self.engine.weights.mtp.is_some(), self.owners.len())
+            .with_rht128_digest(rht128)
     }
 
     fn layout(&self) -> FamilyLayout {
@@ -930,5 +932,39 @@ mod rollback_tests {
         let engine = include_str!("engine.rs");
         assert!(body(engine, "pub fn new(units: Vec<u32>, slot: i32, history: NgramHistory)")
             .contains("len: 0, state_len: 0"), "the cold build starts every request at zero rows");
+    }
+
+    #[test]
+    fn qwen4_prefix_identity_attaches_rht128_digest_non_destructively_and_keeps_unrotated_identical() {
+        use cuteafd_core::GqaRowServingLayout;
+        use cuteafd_loader::families::qwen4::{config::Qwen4Architecture, rht128_prefix_digest, Qwen4Config};
+        let hf: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"
+        )).unwrap();
+        let cfg = Qwen4Config::from_moe_hf(&hf).unwrap();
+        let all0 = vec![0usize; 40];
+        let dual: Vec<usize> = (0..40).map(|l| usize::from(l >= 12)).collect();
+
+        // Unrotated layouts produce None digest and bit-identical PrefixIdentity.
+        for layout in [GqaRowServingLayout::Fp8, GqaRowServingLayout::I4m, GqaRowServingLayout::I8I4m] {
+            let d = rht128_prefix_digest(&cfg, &all0, 1, layout).unwrap();
+            assert_eq!(d, None);
+            let base = super::identity(Qwen4Architecture::Moe, layout, cfg.kv_heads, cfg.head_dim, false, 1);
+            assert_eq!(base.with_rht128_digest(d), base);
+            assert!(!base.to_string().contains("/rht128="));
+        }
+
+        // Rotated i4mr attaches exact digest for 1-RTX and distinct digest for 2-RTX.
+        let d1 = rht128_prefix_digest(&cfg, &all0, 1, GqaRowServingLayout::I4mr).unwrap().unwrap();
+        let d2 = rht128_prefix_digest(&cfg, &dual, 2, GqaRowServingLayout::I4mr).unwrap().unwrap();
+        let id1 = super::identity(Qwen4Architecture::Moe, GqaRowServingLayout::I4mr, cfg.kv_heads, cfg.head_dim, false, 1)
+            .with_rht128_digest(Some(d1));
+        let id2 = super::identity(Qwen4Architecture::Moe, GqaRowServingLayout::I4mr, cfg.kv_heads, cfg.head_dim, false, 2)
+            .with_rht128_digest(Some(d2));
+        assert_eq!(id1.rht128, Some(d1));
+        assert_eq!(id2.rht128, Some(d2));
+        assert_ne!(id1, id2);
+        assert!(id1.to_string().contains("/rht128="));
+        assert!(id2.to_string().contains("/rht128="));
     }
 }

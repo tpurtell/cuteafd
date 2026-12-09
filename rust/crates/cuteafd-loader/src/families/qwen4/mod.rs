@@ -44,7 +44,7 @@ pub fn kv_record_operation(op: &str) -> Option<cuteafd_core::GqaRowServingLayout
     }) {
         return Some(layout);
     }
-    [GqaRowServingLayout::I4m, GqaRowServingLayout::I8I4m].into_iter().find(|layout| {
+    if let Some(layout) = [GqaRowServingLayout::I4m, GqaRowServingLayout::I8I4m].into_iter().find(|layout| {
         let suffix = layout.program_suffix();
         op.strip_prefix("attn_post") == Some(suffix)
             || op.strip_prefix("bms_seal") == Some(suffix)
@@ -52,15 +52,45 @@ pub fn kv_record_operation(op: &str) -> Option<cuteafd_core::GqaRowServingLayout
             || op.strip_prefix("sparse_gqa")
                 .and_then(|rest| rest.strip_prefix(suffix))
                 .is_some_and(|rows| matches!(rows, "_m64" | "_m4096"))
-    })
+    }) {
+        return Some(layout);
+    }
+    // Rotated `i4mr` exports writer + exact-row readers only; sealers reuse base `i4m`.
+    let i4mr_suffix = GqaRowServingLayout::I4mr.program_suffix();
+    if op.strip_prefix("attn_post") == Some(i4mr_suffix)
+        || op.strip_prefix("sparse_gqa")
+            .and_then(|rest| rest.strip_prefix(i4mr_suffix))
+            .is_some_and(|rows| matches!(rows, "_m64" | "_m4096"))
+    {
+        return Some(GqaRowServingLayout::I4mr);
+    }
+    None
 }
 
-/// Every exported program a Qwen4 / Qwen4-MoE unrotated BMS layout needs (5 Option (a) programs);
-/// empty for non-BMS layouts.
+/// Whether a family-qualified operation `op` belongs to `layout` (or is a non-record op).
+/// Reuses base unrotated `bms_seal` / `bms_seal_from` cubins for rotated BMS layouts while
+/// keeping writer (`attn_post`) and reader (`sparse_gqa`) selection exact-match.
+pub fn kv_record_operation_matches(op: &str, layout: cuteafd_core::GqaRowServingLayout) -> bool {
+    let Some(candidate) = kv_record_operation(op) else {
+        return true;
+    };
+    if op.starts_with("bms_seal") {
+        layout
+            .bms_layout()
+            .is_some_and(|bms| Some(bms.unrotated_sealer_base()) == candidate.bms_layout())
+    } else {
+        candidate == layout
+    }
+}
+
+/// Every exported program a Qwen4 / Qwen4-MoE BMS layout needs (5 Option (a) programs);
+/// rotated layouts reuse their unrotated base sealer cubins (`unrotated_sealer_base`).
+/// Empty for non-BMS layouts.
 pub fn bms_programs(prefix: &str, layout: cuteafd_core::GqaRowServingLayout) -> Vec<String> {
     let Some(bms) = layout.bms_layout() else { return Vec::new(); };
     let suffix = bms.program_suffix();
-    let [seal, seal_from] = cuteafd_core::bms_seal_names(prefix, suffix);
+    let seal_suffix = bms.unrotated_sealer_base().program_suffix();
+    let [seal, seal_from] = cuteafd_core::bms_seal_names(prefix, seal_suffix);
     vec![
         format!("{prefix}_attn_post{suffix}"),
         format!("{prefix}_sparse_gqa{suffix}_m64"),
@@ -68,6 +98,102 @@ pub fn bms_programs(prefix: &str, layout: cuteafd_core::GqaRowServingLayout) -> 
         seal,
         seal_from,
     ]
+}
+
+/// Plan one coordinator rank's RHT-128 sign-table arena using global HF layer indices
+/// `0..owners.len()`, assigning `Rht128LayerSpec::unrotated(layer)` to GDN and foreign layers.
+pub fn rht128_table_plan(
+    cfg: &Qwen4Config,
+    owners: &[usize],
+    rank: usize,
+    layout: cuteafd_core::GqaRowServingLayout,
+) -> anyhow::Result<cuteafd_core::Rht128TablePlan> {
+    anyhow::ensure!(
+        owners.len() <= cfg.attention.len(),
+        "Qwen4 RHT-128 layer owners ({}) exceed model layers ({})",
+        owners.len(),
+        cfg.attention.len()
+    );
+    let bms = layout.bms_layout().filter(|b| b.rotated());
+    let specs: Vec<cuteafd_core::Rht128LayerSpec> = owners
+        .iter()
+        .enumerate()
+        .map(|(layer_index, &owner)| {
+            if owner == rank && cfg.attention[layer_index] == Qwen4Attention::Full {
+                cuteafd_core::Rht128LayerSpec::from_bms_layout(layer_index, bms, cfg.head_dim, cfg.head_dim)
+            } else {
+                cuteafd_core::Rht128LayerSpec::unrotated(layer_index)
+            }
+        })
+        .collect();
+    Ok(cuteafd_core::Rht128TablePlan::new(&specs)?)
+}
+
+/// Build canonical cross-rank [`cuteafd_core::Rht128ArenaIdentity`] descriptors over all ranks
+/// and global HF layer indices `0..owners.len()`.
+pub fn rht128_arena_identities(
+    cfg: &Qwen4Config,
+    owners: &[usize],
+    world_size: usize,
+    layout: cuteafd_core::GqaRowServingLayout,
+) -> anyhow::Result<Vec<cuteafd_core::Rht128ArenaIdentity>> {
+    anyhow::ensure!(world_size > 0, "Qwen4 RHT-128 arena identity requires positive world_size");
+    anyhow::ensure!(
+        owners.len() <= cfg.attention.len(),
+        "Qwen4 RHT-128 layer owners ({}) exceed model layers ({})",
+        owners.len(),
+        cfg.attention.len()
+    );
+    anyhow::ensure!(
+        owners.iter().all(|&owner| owner < world_size),
+        "Qwen4 RHT-128 owner rank out of range for world_size {world_size}"
+    );
+    let bms = layout.bms_layout().filter(|b| b.rotated());
+    let mut arenas = Vec::with_capacity(world_size);
+    for rank in 0..world_size {
+        let plan = rht128_table_plan(cfg, owners, rank, layout)?;
+        let layers: Vec<cuteafd_core::Rht128LayerIdentity> = owners
+            .iter()
+            .enumerate()
+            .map(|(layer_index, &owner)| {
+                if owner != rank {
+                    cuteafd_core::Rht128LayerIdentity::foreign(layer_index, owner)
+                } else if cfg.attention[layer_index] == Qwen4Attention::Full {
+                    cuteafd_core::Rht128LayerIdentity::owned_from_bms_layout(
+                        layer_index,
+                        bms,
+                        cfg.head_dim,
+                        cfg.head_dim,
+                        cfg.kv_heads,
+                    )
+                } else {
+                    cuteafd_core::Rht128LayerIdentity::owned_unrotated(layer_index)
+                }
+            })
+            .collect();
+        arenas.push(cuteafd_core::Rht128ArenaIdentity::from_plan(
+            rank,
+            world_size,
+            owners.len(),
+            layers,
+            &plan,
+        )?);
+    }
+    Ok(arenas)
+}
+
+/// Canonical RHT-128 prefix-identity digest across all coordinator ranks (`None` when unrotated).
+pub fn rht128_prefix_digest(
+    cfg: &Qwen4Config,
+    owners: &[usize],
+    world_size: usize,
+    layout: cuteafd_core::GqaRowServingLayout,
+) -> anyhow::Result<Option<[u8; 32]>> {
+    if !layout.bms_layout().is_some_and(cuteafd_core::GqaBmsKvLayout::rotated) {
+        return Ok(None);
+    }
+    let arenas = rht128_arena_identities(cfg, owners, world_size, layout)?;
+    Ok(cuteafd_core::rht128_identity_digest(&arenas)?)
 }
 
 /// Fail closed with [`cuteafd_core::BmsKernelsNotExported`] while the manifest lacks any program
@@ -97,13 +223,15 @@ pub fn bms_launch_rows(
 
 /// One coordinator rank's Option (a) BMS runtime buffers for Qwen4 / Qwen4-MoE: open-page staging
 /// over the rank's own full-attention layers, shared BF16 launch rows for one prefill unit, the
-/// shared seal list (`16 B/entry`), and the per-launch `staging_slots` (`i32 [rows]`) table.
+/// shared seal list (`16 B/entry`), the per-launch `staging_slots` (`i32 [rows]`) table, and the
+/// exact static RHT-128 sign-table arena bytes (`0` when unrotated).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Qwen4BmsRank {
     pub staging: cuteafd_core::BmsStaging,
     pub launch_rows: cuteafd_core::BmsLaunchRows,
     pub seal_list: cuteafd_core::BmsSealList,
     pub staging_slot_rows: usize,
+    pub rht128_bytes: u64,
 }
 
 impl Qwen4BmsRank {
@@ -129,12 +257,53 @@ impl Qwen4BmsRank {
         launch.bytes()?;
         let seal_list = cuteafd_core::BmsSealList::new(slots, rows)?;
         seal_list.bytes()?;
+        let rht128_bytes = if bms.rotated() {
+            let specs: Vec<_> = (0..rank_full_layers)
+                .map(|l| cuteafd_core::Rht128LayerSpec::from_bms_layout(l, Some(bms), cfg.head_dim, cfg.head_dim))
+                .collect();
+            cuteafd_core::Rht128TablePlan::new(&specs)
+                .map_err(|_| cuteafd_core::BmsError::Overflow { slots, layers: rank_full_layers, channels })?
+                .total_bytes() as u64
+        } else {
+            0
+        };
         Ok(Some(Self {
             staging,
             launch_rows: launch,
             seal_list,
             staging_slot_rows: rows.max(decode_rows).max(cuteafd_core::KV_BMS_SEAL_ROWS),
+            rht128_bytes,
         }))
+    }
+
+    /// Plan one coordinator rank's BMS buffers + exact RHT-128 sign-table bytes from global
+    /// HF layer ownership (`0..owners.len()`).
+    pub fn for_owners(
+        cfg: &Qwen4Config,
+        owners: &[usize],
+        rank: usize,
+        slots: usize,
+        launch_rows: usize,
+        decode_rows: usize,
+        layout: cuteafd_core::GqaRowServingLayout,
+    ) -> anyhow::Result<Option<Self>> {
+        anyhow::ensure!(
+            owners.len() <= cfg.attention.len(),
+            "Qwen4 BMS layer owners ({}) exceed model layers ({})",
+            owners.len(),
+            cfg.attention.len()
+        );
+        let rank_full_layers = owners
+            .iter()
+            .zip(&cfg.attention)
+            .filter(|(&owner, &kind)| owner == rank && kind == Qwen4Attention::Full)
+            .count();
+        let Some(mut plan) = Self::new(cfg, rank_full_layers, slots, launch_rows, decode_rows, layout)? else {
+            return Ok(None);
+        };
+        let rht_plan = rht128_table_plan(cfg, owners, rank, layout)?;
+        plan.rht128_bytes = rht_plan.total_bytes() as u64;
+        Ok(Some(plan))
     }
 
     pub fn staging_bytes(self) -> Result<u64, cuteafd_core::BmsError> { self.staging.bytes() }
@@ -203,26 +372,55 @@ impl FlashDecodeShape {
 /// Only the selected record ABI is loaded; all non-record Qwen names retain
 /// their existing startup/validation policy (including fail-closed new names).
 pub fn selected_program(name: &str, layout: cuteafd_core::GqaRowServingLayout, live: bool) -> bool {
-    name.starts_with("qwen4_") && (live || !name.ends_with("_live")) && kv_record_program(name).is_none_or(|candidate| candidate == layout)
+    let Some(op) = name.strip_prefix("qwen4_") else { return false; };
+    if !live && op.ends_with("_live") { return false; }
+    kv_record_operation_matches(op.strip_suffix("_live").unwrap_or(op), layout)
 }
 
 /// Check paged-record ABI and the decode/prefill routes actually required by this launch.
+/// Public entry point: rotated BMS layouts remain fail-closed until rollout promotion.
 pub fn validate_integer_target_records(manifest: Option<&serde_json::Value>,
+    layout: cuteafd_core::GqaRowServingLayout, decode_rows: u64) -> anyhow::Result<()> {
+    if let Some(bms) = layout.bms_layout() {
+        anyhow::ensure!(!bms.rotated(), "Qwen4 rotated BMS KV layout {} is not supported yet", bms.label());
+    }
+    validate_target_records_inner(manifest, layout, decode_rows)
+}
+
+/// Private BMS candidate validator admitting rotated `i4mr` (with reused base `i4m` sealers)
+/// while keeping `i8:i4mr` fail-closed.
+pub fn validate_bms_candidate_target_records(manifest: Option<&serde_json::Value>,
+    layout: cuteafd_core::GqaRowServingLayout, decode_rows: u64) -> anyhow::Result<()> {
+    if layout.bms_layout() == Some(cuteafd_core::GqaBmsKvLayout::I8I4mr) {
+        anyhow::bail!("Qwen4 rotated BMS KV layout i8:i4mr is not supported yet");
+    }
+    validate_target_records_inner(manifest, layout, decode_rows)
+}
+
+fn validate_target_records_inner(manifest: Option<&serde_json::Value>,
     layout: cuteafd_core::GqaRowServingLayout, decode_rows: u64) -> anyhow::Result<()> {
     if layout.legacy().is_some() { return Ok(()); }
     if let Some(bms) = layout.bms_layout() {
-        anyhow::ensure!(!bms.rotated(), "Qwen4 rotated BMS KV layout {} is not supported yet", bms.label());
         let rows = usize::try_from(decode_rows)?;
         if rows > cuteafd_core::KV_BMS_SEAL_ROWS {
             return Err(cuteafd_core::BmsError::DecodeRows(rows).into());
         }
         let entries = manifest.and_then(|m| m["programs"].as_array())
             .ok_or_else(|| anyhow::anyhow!("Qwen4 BMS target requires a native program manifest"))?;
+        let sealer_base = bms.unrotated_sealer_base();
         let mut by_name = std::collections::BTreeMap::new();
         for entry in entries {
             let Some(name) = entry["name"].as_str() else { continue; };
-            let Some((is_moe, candidate, _)) = cuteafd_ffi::qwen4::bms_record_name(name)? else { continue; };
-            if is_moe || candidate != bms { continue; }
+            let Some((is_moe, candidate, kind)) = cuteafd_ffi::qwen4::bms_record_name(name)? else { continue; };
+            if is_moe { continue; }
+            let selected = match kind {
+                cuteafd_ffi::qwen4::Qwen4BmsProgram::SealStaging
+                | cuteafd_ffi::qwen4::Qwen4BmsProgram::SealFromLaunchRows => {
+                    candidate == sealer_base
+                }
+                _ => candidate == bms,
+            };
+            if !selected { continue; }
             anyhow::ensure!(by_name.insert(name, entry).is_none(), "duplicate selected Qwen4 BMS target export {name}");
         }
         require_bms_programs("qwen4", "qwen4", layout, |name| by_name.contains_key(name))?;
@@ -577,6 +775,87 @@ mod native_record_tests {
             bms_launch_rows(4096, Some(crate::serving_capacity::PrefillShape { unit_rows: 2048, waves: 2 })),
             2048
         );
+        Ok(())
+    }
+
+    #[test]
+    fn rht128_i4mr_global_plan_bytes_prefix_digest_and_reused_base_sealer_contract() -> anyhow::Result<()> {
+        // 1. FlashNext (48 layers, 12 full) -> 6,144 B; Qwen4-MoE (40 layers, 10 full) -> 5,120 B; unrotated -> 0 B.
+        let flash_cfg = Qwen4Config::from_hf(&crate::plan::testing::qwen4_config(48))?;
+        let moe_hf: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/qwen4_moe_text_config.json"
+        ))?;
+        let moe_cfg = Qwen4Config::from_moe_hf(&moe_hf)?;
+
+        let flash_owners = vec![0usize; 48];
+        let flash_plan = rht128_table_plan(&flash_cfg, &flash_owners, 0, Layout::I4mr)?;
+        assert_eq!(flash_plan.total_bytes(), 6_144);
+        assert_eq!(flash_plan.layer_count(), 48);
+        assert_eq!(flash_plan.rotated_layer_count(), 12);
+        assert_eq!(rht128_table_plan(&flash_cfg, &flash_owners, 0, Layout::Fp8)?.total_bytes(), 0);
+        assert_eq!(rht128_table_plan(&flash_cfg, &flash_owners, 0, Layout::I4m)?.total_bytes(), 0);
+
+        let moe_all0 = vec![0usize; 40];
+        let moe_plan = rht128_table_plan(&moe_cfg, &moe_all0, 0, Layout::I4mr)?;
+        assert_eq!(moe_plan.total_bytes(), 5_120);
+        assert_eq!(moe_plan.rotated_layer_count(), 10);
+
+        // 2. 2-RTX Qwen4-MoE cut=12 preserves global HF layer index 39 on rank 1 (never compacted to 27).
+        let moe_dual: Vec<usize> = (0..40).map(|l| usize::from(l >= 12)).collect();
+        let moe_r0 = rht128_table_plan(&moe_cfg, &moe_dual, 0, Layout::I4mr)?;
+        let moe_r1 = rht128_table_plan(&moe_cfg, &moe_dual, 1, Layout::I4mr)?;
+        assert_eq!((moe_r0.total_bytes(), moe_r1.total_bytes()), (1_536, 3_584));
+        assert_eq!(moe_r0.total_bytes() + moe_r1.total_bytes(), 5_120);
+        let r1_bytes = moe_r1.materialize_host_bytes();
+        let l39 = moe_r1.layer_offsets(39)?;
+        let k39_off = l39.k_offset.expect("global layer 39 K rotated on rank 1");
+        let v39_off = l39.v_offset.expect("global layer 39 V rotated on rank 1");
+        let read_u32s = |slice: &[u8]| slice.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<_>>();
+        assert_eq!(read_u32s(&r1_bytes[k39_off..k39_off + 32]), cuteafd_core::rht128_sign_words(39, cuteafd_core::Rht128Role::K, 256)?);
+        assert_eq!(read_u32s(&r1_bytes[v39_off..v39_off + 32]), cuteafd_core::rht128_sign_words(39, cuteafd_core::Rht128Role::V, 256)?);
+        assert_ne!(read_u32s(&r1_bytes[k39_off..k39_off + 32]), cuteafd_core::rht128_sign_words(27, cuteafd_core::Rht128Role::K, 256)?);
+
+        // 3. Prefix digest is None on unrotated and topology-distinct Some(digest) on i4mr.
+        assert_eq!(rht128_prefix_digest(&moe_cfg, &moe_all0, 1, Layout::Fp8)?, None);
+        assert_eq!(rht128_prefix_digest(&moe_cfg, &moe_all0, 1, Layout::I4m)?, None);
+        let d1 = rht128_prefix_digest(&moe_cfg, &moe_all0, 1, Layout::I4mr)?.expect("1-RTX i4mr digest");
+        let d2 = rht128_prefix_digest(&moe_cfg, &moe_dual, 2, Layout::I4mr)?.expect("2-RTX i4mr digest");
+        assert_ne!(d1, d2, "1-RTX and 2-RTX ownership splits must isolate PrefixIdentity");
+
+        // 4. Reused base i4m sealer names + exact program selection (no duplicate *_i4mr sealers).
+        assert_eq!(
+            bms_programs("qwen4", Layout::I4mr),
+            vec![
+                "qwen4_attn_post_kv_i4mr",
+                "qwen4_sparse_gqa_kv_i4mr_m64",
+                "qwen4_sparse_gqa_kv_i4mr_m4096",
+                "qwen4_bms_seal_kv_i4m",
+                "qwen4_bms_seal_from_kv_i4m",
+            ]
+        );
+        assert!(selected_program("qwen4_attn_post_kv_i4mr", Layout::I4mr, false));
+        assert!(selected_program("qwen4_sparse_gqa_kv_i4mr_m64", Layout::I4mr, false));
+        assert!(selected_program("qwen4_bms_seal_kv_i4m", Layout::I4mr, false));
+        assert!(selected_program("qwen4_bms_seal_from_kv_i4m", Layout::I4mr, false));
+        assert!(!selected_program("qwen4_attn_post_kv_i4m", Layout::I4mr, false));
+        assert!(!selected_program("qwen4_sparse_gqa_kv_i4m_m64", Layout::I4mr, false));
+        assert!(!selected_program("qwen4_bms_seal_kv_i8_i4m", Layout::I4mr, false));
+        assert!(!selected_program("qwen4_attn_post_kv_i4mr", Layout::I4m, false));
+        assert!(!selected_program("qwen4_attn_post_kv_i4mr", Layout::Fp8, false));
+
+        // 5. Public validator stays fail-closed on i4mr/i8:i4mr; private candidate admits i4mr (checking missing 5) and refuses i8:i4mr.
+        let empty = serde_json::json!({ "programs": [] });
+        assert!(validate_integer_target_records(Some(&empty), Layout::I4mr, 64).is_err());
+        assert!(validate_integer_target_records(Some(&empty), Layout::I8I4mr, 64).is_err());
+        assert!(validate_bms_candidate_target_records(Some(&empty), Layout::I8I4mr, 64).is_err());
+        assert!(validate_bms_candidate_target_records(None, Layout::I4mr, 128).is_err());
+        let err = validate_bms_candidate_target_records(Some(&empty), Layout::I4mr, 64).unwrap_err();
+        let bms = err.downcast_ref::<cuteafd_core::BmsKernelsNotExported>()
+            .expect("private i4mr candidate must surface typed BmsKernelsNotExported");
+        assert_eq!((bms.family, bms.key, bms.choice), ("qwen4", "GQA_KV_CACHE", "i4mr"));
+        for expected in bms_programs("qwen4", Layout::I4mr) {
+            assert!(bms.missing.contains(&expected), "missing {} lacks {expected}", bms.missing);
+        }
         Ok(())
     }
 }
