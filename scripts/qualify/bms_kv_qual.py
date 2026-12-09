@@ -446,6 +446,11 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         default_g8_speculator="auto",
         reuse_rule="paged(64)",
         golden_family="glm",
+        decode_rows_refusal_patterns=(
+            # #419 GLM 5.3 step 1 (#8797): a BMS slot exports no 128-row step programs
+            # (bms_omits_base), so placement refuses before the engine's BMS check.
+            "GLM step needs program glm_producer_m128",
+        ),
     ),
     "mistral_large4": FamilyKvSpec(
         family="mistral_large4",
@@ -463,6 +468,10 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         default_g8_speculator="auto",
         reuse_rule="paged(64)",
         golden_family="glm",
+        decode_rows_refusal_patterns=(
+            # The same placement-first refusal on Mistral Large 4's BMS slot (#419 CPU dry-run).
+            "Mistral Large 4 K6 requires ml4_rank_pack_m128",
+        ),
     ),
     "glm5_flash": FamilyKvSpec(
         family="glm5_flash",

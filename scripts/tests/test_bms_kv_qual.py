@@ -3281,6 +3281,29 @@ def test_glm5_flash_decode_rows_refusals_accept_placement_and_engine_messages(tm
     assert mod.evaluate_fail_closed_output(0, placement, patterns["glm5_flash"])["passed"] is False
 
 
+def test_glm5_and_ml4_decode_rows_refusals_accept_their_placement_messages(tmp_path: Path):
+    """#419: on a BMS slot (no 128-row step programs) GLM 5.3 and Mistral Large 4 refuse
+    DECODE_ROWS=128 at placement, each with its own message; each family accepts only its own."""
+    mod = load_module(launch_report=None)
+    messages = {
+        "glm5": "Error: GLM placement: GLM step needs program glm_producer_m128",
+        "mistral_large4": "Error: GLM placement: Mistral Large 4 K6 requires ml4_rank_pack_m128",
+    }
+    patterns = {}
+    for family in ("glm5", "mistral_large4", "glm5_flash"):
+        spec = mod.resolve_family_spec(family)
+        checks = mod._build_g8_refusal_checks(
+            repo_root=ROOT, config_path=str(tmp_path / "cfg"), wip_slot="slot", spec=spec,
+            primary_bms=spec.supported_bms[0], nonce_seed="s", live_fail_closed=False)
+        patterns[family] = next(c for c in checks if c.case_id == "refuse_decode_rows_gt_64").expected_error_patterns
+    for family, message in messages.items():
+        assert mod.evaluate_fail_closed_output(2, message, patterns[family])["passed"] is True, family
+        for other in set(patterns) - {family}:
+            assert mod.evaluate_fail_closed_output(2, message, patterns[other])["passed"] is False, (other, family)
+        # A launch that succeeds is never a refusal.
+        assert mod.evaluate_fail_closed_output(0, message, patterns[family])["passed"] is False
+
+
 def test_g9_host_cache_stats_exemption_applies_only_when_none_are_published():
     """#419/#494: GLM Flash publishes no host_cache stats yet. With none in any snapshot, its
     host_cache-derived checks are recorded as not measured (with the reason); page/mark
