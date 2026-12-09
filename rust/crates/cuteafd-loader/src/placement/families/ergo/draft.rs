@@ -47,6 +47,45 @@ impl DraftPrograms {
     }
 }
 
+/// The drafter's load-stage transients, alive only while it loads (`Phase::DraftLoad`,
+/// after the target's owners have mounted), by the route `load_alone` takes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DraftLoad {
+    /// Ordinary mount: every drafter tensor prefetched into host memory, each FP8
+    /// body matrix's BF16 conversion source on the head rank one at a time, and the
+    /// library's bounded synchronous upload window they land through.
+    Mount { prefetch: u64, sources: Vec<(String, u64)>, upload: u64 },
+    /// SparkNest push group: the pinned receive ring, and for FP8 packs one device
+    /// step and the upload window that fills it.
+    Push { ring: u64, scratch: u64, upload: u64 },
+}
+
+impl DraftLoad {
+    /// From `snapshot`'s namespace and headers, and the FP8 planes `layout` requests.
+    pub fn read(snapshot: &Path, layout: &BlockDsparkRuntimeLayout) -> Result<Self> {
+        use crate::shared::dense_read::STEP_BYTES;
+        let step = STEP_BYTES as u64;
+        // One `.payload` plane per FP8 matrix, `rows x cols` bytes of a `rows x cols` BF16 source.
+        let fp8 = layout.weight_requests.iter().filter_map(|(name, bytes)|
+            name.strip_suffix(".payload").map(|matrix| (matrix.to_owned(), *bytes as u64))).collect::<Vec<_>>();
+        if crate::push_load::required_namespace(snapshot, crate::push_load::namespace(snapshot))?.is_some() {
+            use cuteafd_ffi::push_ring::{DEFAULT_SLOT_BYTES, DEFAULT_SLOTS};
+            let packs = if fp8.is_empty() { 0 } else { step };
+            return Ok(Self::Push { ring: (DEFAULT_SLOTS * DEFAULT_SLOT_BYTES) as u64, scratch: packs, upload: packs });
+        }
+        // `block_dspark::prefetch`: every tensor but the checkpoint's embedding and LM head.
+        let headers = crate::read_safetensors_metadata(&snapshot.join("model.safetensors"))?;
+        let wanted = headers.iter().filter(|t| t.name != "embed_tokens.weight" && t.name != "lm_head.weight");
+        let prefetch = wanted.clone().try_fold(0u64, |sum, t| sum.checked_add(t.byte_length))
+            .context("Ergo draft prefetch overflow")?;
+        let largest = wanted.map(|t| t.byte_length).max().unwrap_or(0);
+        let sources = fp8.into_iter().map(|(matrix, payload)| Ok((matrix,
+            payload.checked_mul(2).context("Ergo draft FP8 source overflow")?.max(256))))
+            .collect::<Result<_>>()?;
+        Ok(Self::Mount { prefetch, sources, upload: largest.min(step) })
+    }
+}
+
 /// Draft steps run at most this many sequences; larger batches chunk.
 pub const DRAFT_BATCH: usize = 16;
 /// Target layers whose joined residual the drafter reads (checkpoint order).
@@ -104,6 +143,8 @@ pub struct DraftOwners {
     pub input: Vec<(String, u64)>,
     /// Pinned ordered upload of the draft input token IDs.
     pub input_upload: u64,
+    /// `ergo.draft.load.*`: the load-stage transients.
+    pub load: DraftLoad,
 }
 
 impl DraftOwners {
@@ -119,10 +160,12 @@ impl DraftOwners {
         let storage = DraftStorage::Paged { context_limit: request.context, window: Some(window) };
         let layout = BlockDsparkRuntimeLayout::with_storage(snapshot, request.slots, draft_batch(request.slots),
             request.sms, "ergo/dspark", request.kv_cache, matrices(request.fp8), storage, super::PAGE_ROWS as usize)?;
-        Self::from_layout(&layout, target, request)
+        let load = DraftLoad::read(snapshot, &layout)?;
+        Self::from_layout(&layout, target, request, load)
     }
 
-    pub fn from_layout(layout: &BlockDsparkRuntimeLayout, target: &ErgoConfig, request: DraftRequest) -> Result<Self> {
+    pub fn from_layout(layout: &BlockDsparkRuntimeLayout, target: &ErgoConfig, request: DraftRequest, load: DraftLoad)
+        -> Result<Self> {
         let config = &layout.config;
         ensure!(config.hidden == target.hidden && config.vocab == target.vocab_size,
             "Ergo dSpark hidden/vocabulary {}/{} differ from the target {}/{}", config.hidden, config.vocab,
@@ -174,6 +217,7 @@ impl DraftOwners {
             taps_decode: tap(request.decode_rows)?,
             input,
             input_upload: (rows * 4).max(256) as u64,
+            load,
         })
     }
 }

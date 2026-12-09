@@ -369,13 +369,24 @@ fn load_on_home<'a>(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::progr
         requests.remove(&device.id).context("Ergo dSpark arena lacks the head rank")?)?;
     ensure!(layout.bytes() as u64 == owners.weights,
         "Ergo dSpark weight arena {} B differs from admitted ergo.draft.weights {} B", layout.bytes(), owners.weights);
+    // The admitted load-stage transients follow the route `load_alone` takes.
+    use crate::shared::experts::rtx::push::PushPolicy;
+    use cuteafd_loader::placement::families::ergo::draft::DraftLoad;
+    let pushed = PushPolicy::for_snapshot(args.snapshot)? == PushPolicy::Required;
+    ensure!(pushed == matches!(owners.load, DraftLoad::Push { .. }),
+        "Ergo dSpark load route differs from its admitted ergo.draft.load owners");
     let arena = DeviceWeightArena::new(device, layout,
         cuteafd_core::memory_layout::ArenaTag::drafter_weights("ergo.draft.weights"))?;
     let drafter = crate::shared::experts::rtx::push::load_alone(args.snapshot, &[device], || {
         let tensors = if crate::shared::experts::rtx::dense::is_recording() {
             Default::default()
         } else {
-            block_dspark::prefetch(args.snapshot).join().map_err(|_| anyhow::anyhow!("Ergo draft loader panicked"))??
+            let tensors = block_dspark::prefetch(args.snapshot).join()
+                .map_err(|_| anyhow::anyhow!("Ergo draft loader panicked"))??;
+            let prefetched = tensors.values().map(|bytes| bytes.len() as u64).sum::<u64>();
+            ensure!(matches!(owners.load, DraftLoad::Mount { prefetch, .. } if prefetch == prefetched),
+                "Ergo dSpark prefetched {prefetched} B differ from admitted ergo.draft.load.prefetch");
+            tensors
         };
         DsparkDrafter::load_storage_with(library, programs, crate::shared::speculation::dflash::TargetProjection::Native,
             args.snapshot, tensors, stream, slots, draft_batch(slots), mask, matrices, Fp8Scales::Amax,
@@ -433,6 +444,8 @@ mod tests {
         let owners = cuteafd_loader::placement::families::ergo::draft::DraftOwners {
             home: 1, weights: 0, kv_planes: Vec::new(), page_tables: 0, workspace: Vec::new(), landing: 0,
             staging: Vec::new(), taps_prefill: Vec::new(), taps_decode: 0, input: Vec::new(), input_upload: 0,
+            load: cuteafd_loader::placement::families::ergo::draft::DraftLoad::Mount {
+                prefetch: 0, sources: Vec::new(), upload: 0 },
         };
         library.cuda_set_device(0)?;
         // Scoped: the head-rank check passes and the load fails later, on the empty snapshot.

@@ -576,7 +576,8 @@ fn weights(
 /// The dSpark drafter's owners (`draft.rs`), each charged once on its rank:
 /// weights, workspace, page tables and tap owners on the head rank; the draft
 /// K/V planes as per-page curves joining the target pool; the input gather on
-/// the embedding rank (GPU 0).
+/// the embedding rank (GPU 0); and its load-stage transients in draft loading
+/// only, after the target has mounted, sequential sources as their largest one.
 fn draft_components(draft: &super::draft::DraftOwners, maximum: u64) -> Result<Vec<Component>, Refusal> {
     let home = Location::coordinator(draft.home);
     let mut out = device_buffer("ergo.draft.weights".into(), home, draft.weights, Lifetime::RESIDENT,
@@ -615,6 +616,30 @@ fn draft_components(draft: &super::draft::DraftOwners, maximum: u64) -> Result<V
     }
     out.extend(buffer("ergo.draft.input.upload".into(), Location::PINNED, draft.input_upload,
         Lifetime::RESIDENT, Category::Staging, "Ergo dSpark ordered input IDs", maximum));
+    let load = Lifetime { first: Phase::DraftLoad, last: Phase::DraftLoad };
+    match &draft.load {
+        super::draft::DraftLoad::Mount { prefetch, sources, upload } => {
+            out.extend(buffer("ergo.draft.load.prefetch".into(), Location::HOST, *prefetch, load, Category::Staging,
+                "Ergo dSpark prefetched drafter tensors", maximum));
+            if !sources.is_empty() {
+                let group = Sequential { id: "ergo.draft.load.sources".into(), members: sources.iter()
+                    .map(|(matrix, bytes)| Allocation::buffer(format!("ergo.draft.load.source.{matrix}"), home, *bytes,
+                        load, Category::Staging, "Ergo dSpark FP8 conversion source")).collect() };
+                out.push(Component { activation: Activation::always(), bytes: ByteCurve::fixed(group.peak(), maximum),
+                    kind: ComponentKind::Sequential(group) });
+            }
+            out.extend(buffer("ergo.draft.load.upload".into(), Location::PINNED, *upload, load, Category::Staging,
+                "Ergo dSpark bounded shared sync upload", maximum));
+        }
+        super::draft::DraftLoad::Push { ring, scratch, upload } => {
+            out.extend(buffer("ergo.draft.load.push.ring".into(), Location::PINNED, *ring, load, Category::Staging,
+                "Ergo dSpark push receive ring", maximum));
+            out.extend(buffer("ergo.draft.load.push.scratch".into(), home, *scratch, load, Category::Staging,
+                "Ergo dSpark push FP8 pack step", maximum));
+            out.extend(buffer("ergo.draft.load.upload".into(), Location::PINNED, *upload, load, Category::Staging,
+                "Ergo dSpark bounded shared sync upload", maximum));
+        }
+    }
     Ok(out)
 }
 
@@ -2395,6 +2420,9 @@ mod tests {
                 taps_decode: tap(decode_rows),
                 input,
                 input_upload: (rows * 4).max(256),
+                load: super::super::draft::DraftLoad::Mount { prefetch: 6_480_000_000,
+                    sources: vec![("layers.0.mlp.gate_proj.weight+layers.0.mlp.up_proj.weight".to_owned(), 512 << 20)],
+                    upload: 32 << 20 },
             }
         };
         let prepare = |gpus: usize, slots: usize, decode_rows: usize, draft: &DraftOwners, card: u64| {
@@ -2507,6 +2535,92 @@ mod tests {
         let mut misplaced = owners(2, 16, 64, 6_480_000_000);
         misplaced.home = 0;
         assert!(prepare(2, 16, 64, &misplaced, 512 * GIB).is_err());
+    }
+
+    /// Review #1482 I4: the drafter's load-stage transients join the joint inventory
+    /// in draft loading only, after the target has mounted: the FP8 conversion sources
+    /// on the head rank as their largest (sequential, never summed), the prefetched
+    /// tensors and the upload window on the host. Every owner is named once, and fixed
+    /// budgets one byte under each draft-loading peak refuse while the peak admits.
+    #[test]
+    fn drafter_load_peak_admits_at_the_peak_and_refuses_one_byte_under() {
+        use super::super::draft::{DraftLoad, DraftOwners};
+        struct Prepared(Contract);
+        impl Recipe for Prepared {
+            fn prepare(&self, _: &Request) -> Result<Contract, Refusal> { Ok(self.0.clone()) }
+        }
+        const MIB: u64 = 1 << 20;
+        let (prefetch, upload) = (6_480_000_000u64, 32 * MIB);
+        let sources = [("qkv", 160 * MIB), ("gate_up", 512 * MIB), ("down", 256 * MIB), ("o", 128 * MIB)];
+        let draft = DraftOwners {
+            home: 0,
+            weights: 3 << 30,
+            kv_planes: vec![64 * 2304; 10],
+            page_tables: 16 * 513 * 4,
+            workspace: vec![("taps".into(), 2048 * 5 * 8192 * 2), ("logits".into(), 128 * 262_144 * 4)],
+            landing: 128 * 8,
+            staging: vec![("positions".into(), 1024)],
+            taps_prefill: vec![1024 * 5 * 8192 * 2; 3],
+            taps_decode: 64 * 5 * 8192 * 2,
+            input: vec![("ids".into(), 512), ("f32".into(), 128 * 8192 * 4)],
+            input_upload: 512,
+            load: DraftLoad::Mount { prefetch, upload,
+                sources: sources.iter().map(|&(name, bytes)| (name.to_owned(), bytes)).collect() },
+        };
+        let maximum = 16;
+        let mut components = draft_components(&draft, maximum).unwrap();
+        // The target's owners, mounted before the drafter loads.
+        let target = Allocation::buffer("ergo.target", Location::coordinator(0), 40 << 30, Lifetime::RESIDENT,
+            Category::Weights, "Ergo target");
+        components.push(Component::allocation(target, ByteCurve::fixed(40 << 30, maximum), false, maximum));
+        let mut ids = std::collections::BTreeSet::new();
+        for component in &components {
+            match &component.kind {
+                ComponentKind::Allocation { template, .. } =>
+                    assert!(ids.insert(template.id.clone()), "{} charged twice", template.id),
+                ComponentKind::Sequential(group) => for member in &group.members {
+                    assert!(ids.insert(member.id.clone()), "{} charged twice", member.id);
+                    assert_eq!((member.location, member.lifetime), (Location::coordinator(0),
+                        Lifetime { first: Phase::DraftLoad, last: Phase::DraftLoad }));
+                },
+                _ => {}
+            }
+        }
+        for id in ["ergo.draft.load.prefetch", "ergo.draft.load.upload", "ergo.draft.load.source.gate_up"] {
+            assert!(ids.contains(id), "{id}");
+        }
+        let mut contract = Contract::fixed(PAGE_ROWS, maximum, 1, Facts { phase_order: PhaseOrder::TARGET_THEN_DRAFT,
+            allocations: vec![], deferred: vec![], sequential: vec![], reservations: vec![], allowances: vec![],
+            resident_weights: vec![], allocation_granularity: vec![], driver_page_tables: vec![] });
+        contract.components = components;
+        contract.variables = vec![Variable::Prefill(vec![PrefillShape { rows: PAGE_ROWS, waves: 1 }]), Variable::Lanes(vec![1])];
+        let request = Request { context: Context::resolve(PAGE_ROWS, Some(PAGE_ROWS)), pool: Pin::Exact(PAGE_ROWS),
+            onboard: Pin::Auto, prefill: Pin::Auto, operation: Operation::Serving, resident_weight_limit: None,
+            spark_reply_formats: SparkReplyFormats::default() };
+        let budget = |id: &str, locations: Vec<Location>, bytes: u64| Budget { id: id.into(), locations,
+            physical_bytes: bytes, logical_bytes: bytes, headroom: 0,
+            baseline: Baseline::Forecast { occupied: 0, source: "fixed test budget".into(), assumed: false } };
+        let budgets = |device: u64, host: u64| vec![budget("rtx0", vec![Location::coordinator(0)], device),
+            budget("host", vec![Location::HOST, Location::PINNED], host)];
+        let recipe = Prepared(contract);
+        let roomy = solve(request.clone(), budgets(1 << 40, 1 << 40), &recipe).unwrap();
+        let used = |budget: &str, phase: Phase| roomy.phases.iter()
+            .find(|row| row.budget == budget && row.phase == phase).map(|row| row.owned + row.opaque).unwrap();
+        // Draft loading adds the largest conversion source on the head rank, not their sum,
+        // plus the device page tables mapping the pinned upload window.
+        assert_eq!(used("rtx0", Phase::DraftLoad) - used("rtx0", Phase::PostTargetKv),
+            512 * MIB + driver_page_table_bytes(upload));
+        assert_eq!(used("rtx0", Phase::Ready), used("rtx0", Phase::PostTargetKv));
+        assert_eq!(used("host", Phase::DraftLoad) - used("host", Phase::Ready), prefetch + upload);
+        for budget_id in ["rtx0", "host"] {
+            let peak = used(budget_id, Phase::DraftLoad);
+            assert!(PhaseOrder::TARGET_THEN_DRAFT.phases().iter().all(|&phase| used(budget_id, phase) <= peak));
+            let fixed = |bytes: u64| if budget_id == "rtx0" { budgets(bytes, 1 << 40) } else { budgets(1 << 40, bytes) };
+            assert!(solve(request.clone(), fixed(peak), &recipe).is_ok(), "{budget_id} admits at its draft-loading peak");
+            let refused = solve(request.clone(), fixed(peak - 1), &recipe).unwrap_err();
+            assert!(matches!(&refused, Refusal::Capacity { budget, phase: Phase::DraftLoad, .. } if budget == budget_id),
+                "{budget_id} one byte under: {refused:?}");
+        }
     }
 
     #[test]
