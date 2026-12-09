@@ -1589,7 +1589,7 @@ def test_qwen4moe_live_exports_use_native_core_templates(exporter, monkeypatch):
     work = []
     append_live_programs(work, ("qwen4moe",), ctx)
     names = {stem for _, stem, _, _, _ in work}
-    expected = {"hc_pre", "hc_post_pre", "hc_post", "ple_fp8", "index_expand"}
+    expected = {"hc_pre", "hc_post_pre", "hc_post", "hc_normed", "ple_fp8", "index_expand"}
     formats = ("", "_kv_fp8", "_kv_i8", "_kv_i8_i4", "_kv_i4")
     expected.update(f"attn_post{tag}" for tag in formats)
     for cap in (64, 128):
