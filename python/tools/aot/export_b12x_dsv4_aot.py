@@ -2444,7 +2444,7 @@ def kimi_context_kv_variants(decode_rows: int, max_context: int, kv_caches, *, g
     def partial(kv_cache, begin, tile):
         program = kimi_mla.compile_kimi_mla_partial_aot(
             kimi_mla.KimiMlaGeometry(kv_cache=kv_cache), max_rows=decode_rows, max_context=max_context,
-            head_begin=begin, head_count=48, num_splits=16, device_splits=True, heads_per_tile=tile)
+            head_begin=begin, head_count=48, num_splits=16, device_splits=True, heads_per_tile=tile, per_row_splits=True)
         return dataclasses.replace(program, geometry={**program.geometry, "context_heads_per_tile": routes})
 
     out = []
@@ -2453,7 +2453,7 @@ def kimi_context_kv_variants(decode_rows: int, max_context: int, kv_caches, *, g
             for tile in (8, 16):
                 out.append((f"mla_partial_{tag}_h{begin}_t{tile}_m{decode_rows}", "mla_partial",
                             {"max_rows": decode_rows, "max_context": max_context, "head_begin": begin,
-                             "head_count": 48, "num_splits": 16, "device_splits": True,
+                             "head_count": 48, "num_splits": 16, "device_splits": True, "per_row_splits": True,
                              "heads_per_tile": tile, "kv_cache": kernel},
                             lambda k=kernel, b=begin, t=tile: partial(k, b, t)))
         if gather:
@@ -2715,7 +2715,7 @@ def kimi_context_programs(decode_rows: int, max_context: int):
     def partial(g, begin, tile):
         program = kimi_mla.compile_kimi_mla_partial_aot(
             g, max_rows=decode_rows, max_context=max_context, head_begin=begin,
-            head_count=48, num_splits=16, device_splits=True, heads_per_tile=tile)
+            head_count=48, num_splits=16, device_splits=True, heads_per_tile=tile, per_row_splits=True)
         return dataclasses.replace(program, geometry={**program.geometry,
             "context_heads_per_tile": routes})
 
@@ -2728,7 +2728,7 @@ def kimi_context_programs(decode_rows: int, max_context: int):
             for tile in tiles:
                 out.append((f"mla_partial{suffix}_h{begin}_t{tile}_m{decode_rows}", "mla_partial",
                             {"max_rows": decode_rows, "max_context": max_context, "head_begin": begin,
-                             "head_count": 48, "num_splits": 16, "device_splits": True,
+                             "head_count": 48, "num_splits": 16, "device_splits": True, "per_row_splits": True,
                              "heads_per_tile": tile, "kv_cache": cache},
                             lambda g=g, begin=begin, tile=tile: partial(g, begin, tile)))
         out.append((f"paged_staging_gather{suffix}", "paged_staging_gather",

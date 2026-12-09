@@ -841,6 +841,8 @@ def test_kimi_context_exports_native_partial_ranges_and_shared_primitives(export
             assert params["head_begin"] in (0, 48) and params["head_count"] == 48
             assert params["num_splits"] == 16
             assert params["device_splits"] is True
+            assert params["per_row_splits"] is True
+            assert result.geometry["per_row_splits"] is True
         else:
             assert module == "context_split"
             assert fn == f"compile_{op}_aot"
@@ -856,6 +858,8 @@ def test_kimi_context_integer_base_exports_constant_t8_both_objects(exporter, ca
     for stem, op, params, thunk in programs:
         result = thunk()
         assert result.geometry["context_heads_per_tile"] == [8] * cap
+        assert params["per_row_splits"] is True
+        assert result.geometry["per_row_splits"] is True
         assert result.geometry["heads_per_tile"] == params["heads_per_tile"]
         assert f'_t{params["heads_per_tile"]}_' in stem
     assert {params["heads_per_tile"] for _, _, params, _ in programs} == {8, 16}

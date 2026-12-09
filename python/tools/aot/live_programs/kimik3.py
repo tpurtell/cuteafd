@@ -264,6 +264,7 @@ def kimik3_context_live_programs(decode_rows: int, max_context: int, kv_caches=(
             head_count=48,
             num_splits=16,
             device_splits=True,
+            per_row_splits=True,
             heads_per_tile=tile,
             live_rows=True,
         )
@@ -299,6 +300,7 @@ def kimik3_context_live_programs(decode_rows: int, max_context: int, kv_caches=(
                             "head_count": 48,
                             "num_splits": 16,
                             "device_splits": True,
+                            "per_row_splits": True,
                             "heads_per_tile": tile,
                             "kv_cache": cache,
                             "live_rows": True,

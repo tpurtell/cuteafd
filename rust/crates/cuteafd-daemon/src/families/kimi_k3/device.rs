@@ -1172,7 +1172,8 @@ impl<'a> LocalLane<'a> {
             }
         }
         if let Some(metadata) = &metadata.context {
-            let owner = &self.context.as_ref().context("Kimi parity metadata without context")?.0.ranks[self.rank];
+            let (context, programs) = self.context.as_ref().context("Kimi parity metadata without context")?;
+            let owner = &context.ranks[self.rank];
             if let Some(decode) = metadata.decode.as_ref()
                 .filter(|_| metadata.gathered.is_none() || self.programs.dsa.is_some()) {
                 let mut decode = decode[self.rank].clone();
@@ -1184,6 +1185,11 @@ impl<'a> LocalLane<'a> {
                     }
                 }
                 for (name, bytes) in decode.uploads() { owner.upload(name, bank, bytes, self.stream())?; }
+                if metadata.gathered.is_none() && self.programs.dsa.is_none() {
+                    ensure!(bank == 0 && self.lane.window.is_none(),
+                        "Kimi dense Context splits need the fixed decode metadata bank");
+                    owner.upload("active splits", bank, &decode.active_splits_bytes(programs.sms)?, self.stream())?;
+                }
                 self.context_pages[bank] = decode.owned_pages;
             }
             if let Some(gathered) = &metadata.gathered {
@@ -1996,15 +2002,6 @@ impl<'a> LocalLane<'a> {
             "Kimi context decode needs its fixed metadata bank");
         ensure!(self.graphs.is_some(), "Kimi context decode requires the graph cache");
         if let Some(bucket) = self.decode_bucket_for(rows)? {
-            if self.programs.dsa.is_none() {
-                let (context, programs) = self.context.as_ref().context("Kimi context not bound")?;
-                let (context, sms) = (context.clone(), programs.sms);
-                let stream = self.stream().clone();
-                // Strict spec == decode bitwise invariance: active_splits depends only on
-                // per-rank context owned_pages and static device SM count, never on M or bucket.
-                let splits = super::context::split_bucket_invariant(self.context_pages[0], sms)? as i32;
-                context.ranks[self.rank].upload("active splits", 0, &splits.to_le_bytes(), &stream)?;
-            }
             let header = self.step_header()?;
             return self.with_step_header(header, |lane| {
                 lane.graph_step(bucket, super::graphs::Op::Context { layer, speculative },
@@ -2030,9 +2027,6 @@ impl<'a> LocalLane<'a> {
                 stream.device.library.copy_d2d_async(input, source, rows * 7168 * 2, stream.raw)
             }
         })?;
-        let splits = super::context::split_bucket(self.context_pages[0], bucket,
-            self.context.as_ref().unwrap().1.sms)? as i32;
-        context.ranks[self.rank].upload("active splits", 0, &splits.to_le_bytes(), &stream)?;
         self.graph_step(bucket, super::graphs::Op::Context { layer, speculative },
             |lane| lane.context_step(layer, bucket, speculative))?;
         // Both replay and eager submission write the persistent F32 lane plane.

@@ -1298,7 +1298,7 @@ pub struct KimiMlaPartial<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct KimiMlaPartialBatch {
     pub rows: usize,
-    /// Fixed device scalar, updated outside capture; contents must be in 2..=16.
+    /// Device i32 vector of length rows, updated outside capture; entries must be in 2..=16.
     pub active_splits: Buffer,
     pub cache_pages: usize,
     pub page_table_width: usize,
@@ -1340,17 +1340,22 @@ impl<'a> KimiMlaPartial<'a> {
     pub fn live_name(&self) -> &str { &self.live_name }
 
     fn validate_batch(&self, b: KimiMlaPartialBatch) -> Result<()> {
-        if b.rows == 0 || b.rows > self.rows || b.page_table_width == 0
-            || b.page_table_width > self.context.div_ceil(MLA_PAGE_ROWS)
+        Self::validate_batch_for(b, self.rows, self.context, self.scratch, self.record_bytes)
+    }
+
+    fn validate_batch_for(b: KimiMlaPartialBatch, capacity: usize, context: usize, scratch: usize,
+        record_bytes: usize) -> Result<()> {
+        if b.rows == 0 || b.rows > capacity || b.page_table_width == 0
+            || b.page_table_width > context.div_ceil(MLA_PAGE_ROWS)
             || b.cache_pages == 0 || b.cache_pages > i32::MAX as usize {
             return Err(KimiMlaError::Invalid("context partial batch geometry"));
         }
-        let cache = b.cache_pages.checked_mul(MLA_PAGE_ROWS * self.record_bytes)
+        let cache = b.cache_pages.checked_mul(MLA_PAGE_ROWS * record_bytes)
             .ok_or(KimiMlaError::Invalid("context partial cache overflow"))?;
         let operands = [(b.query, b.rows * 96 * 576 * 2), (b.cache, cache),
             (b.page_table, b.rows * b.page_table_width * 4), (b.lengths, b.rows * 4),
             (b.query_offsets, (b.rows + 1) * 4), (b.attention, b.rows * 48 * 512 * 2),
-            (b.lse, b.rows * 48 * 4), (b.scratch, self.scratch), (b.active_splits, 4)];
+            (b.lse, b.rows * 48 * 4), (b.scratch, scratch), (b.active_splits, b.rows * 4)];
         validate_buffers(&operands, b.query.device_id)?;
         for (buffer, bytes) in operands {
             if buffer.flags != 0 || (buffer.ptr as usize).checked_add(bytes).is_none() {
@@ -1358,7 +1363,7 @@ impl<'a> KimiMlaPartial<'a> {
             }
         }
         if !(b.active_splits.ptr as usize).is_multiple_of(4) {
-            return Err(KimiMlaError::Invalid("context partial split scalar alignment"));
+            return Err(KimiMlaError::Invalid("context partial split vector alignment"));
         }
         for writer in 5..8 { for other in 0..9 {
             if writer != other {
@@ -1412,9 +1417,18 @@ fn validate_partial_manifest(spec: &ProgramSpec, begin: usize, rows: usize, form
 fn validate_partial_manifest_with_live(spec: &ProgramSpec, begin: usize, rows: usize, format: MlaKvLayout,
     live: bool) -> Result<(usize, usize)> {
     let g = &spec.geometry;
-    if format.is_bms() { validate_bms_page(spec, format)?; }
-    else if g.get("bms_version").is_some() {
-        return Err(KimiMlaError::Invalid("BMS partial layout under a K1 record"));
+    if format.is_bms() {
+        validate_bms_page(spec, format)?;
+        if g.get("per_row_splits").is_some() {
+            return Err(KimiMlaError::Invalid("BMS partial must retain scalar splits"));
+        }
+    } else {
+        if g.get("bms_version").is_some() {
+            return Err(KimiMlaError::Invalid("BMS partial layout under a K1 record"));
+        }
+        if g["per_row_splits"].as_bool() != Some(true) {
+            return Err(KimiMlaError::Invalid("context partial requires per-row splits"));
+        }
     }
     if !matches!(begin, 0 | 48) || !(1..=4096).contains(&rows)
         || !matches!(g["heads_per_tile"].as_u64(), Some(8 | 16))
@@ -2897,6 +2911,11 @@ mod tests {
             let layout = if spec.name.contains("i4m_i8") { MlaKvLayout::I4mRopeI8 } else { MlaKvLayout::I4m };
             KimiBmsDenseContract::validate_candidate(&spec, layout)
                 .unwrap_or_else(|e| panic!("{}: {e}", spec.name));
+            if spec.name.starts_with("kimik3_mla_partial") {
+                spec.geometry["per_row_splits"] = true.into();
+                assert!(KimiBmsDenseContract::validate_candidate(&spec, layout).is_err());
+                spec.geometry.as_object_mut().unwrap().remove("per_row_splits");
+            }
             let other = if layout == MlaKvLayout::I4m { MlaKvLayout::I4mRopeI8 } else { MlaKvLayout::I4m };
             assert!(KimiBmsDenseContract::validate_candidate(&spec, other).is_err());
             let field = if spec.name.contains("gather") { "page_bytes" } else { "page_stride_bytes" };
@@ -3445,6 +3464,39 @@ mod tests {
     }
 
     #[test]
+    fn context_partial_vector_extent_alignment_device_and_alias() -> Result<()> {
+        let rows = 128;
+        let scratch_bytes = rows * 48 * 16 * (512 * 2 + 4);
+        let mut address = 0x1000usize;
+        // Pure descriptor validation; none of these pointers is dereferenced.
+        let mut buffer = |bytes: usize| {
+            let ptr = address as *mut c_void;
+            address += bytes.next_multiple_of(16) + 16;
+            Buffer { ptr, bytes, device_id: 0, flags: 0 }
+        };
+        let batch = KimiMlaPartialBatch {
+            rows, active_splits: buffer(rows * 4), cache_pages: 1, page_table_width: 1,
+            query: buffer(rows * 96 * 576 * 2), cache: buffer(MLA_PAGE_ROWS * MLA_RECORD_BYTES),
+            page_table: buffer(rows * 4), lengths: buffer(rows * 4),
+            query_offsets: buffer((rows + 1) * 4), attention: buffer(rows * 48 * 512 * 2),
+            lse: buffer(rows * 48 * 4), scratch: buffer(scratch_bytes),
+        };
+        let validate = |b| KimiMlaPartial::validate_batch_for(b, rows, 64, scratch_bytes, MLA_RECORD_BYTES);
+        validate(batch)?;
+        for bad in [
+            Buffer { bytes: 4, ..batch.active_splits },
+            Buffer { bytes: rows * 4 - 1, ..batch.active_splits },
+            Buffer { ptr: (batch.active_splits.ptr as usize + 1) as *mut c_void, ..batch.active_splits },
+            Buffer { device_id: 1, ..batch.active_splits },
+            Buffer { flags: 1, ..batch.active_splits },
+            Buffer { ptr: batch.scratch.ptr, ..batch.active_splits },
+        ] {
+            assert!(validate(KimiMlaPartialBatch { active_splits: bad, ..batch }).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn context_partial_manifest_rejects_lse_base_and_owned_traversal_drift() {
         for format in [MlaKvLayout::Bf16, MlaKvLayout::Fp8] {
             for begin in [0, 48] {
@@ -3452,6 +3504,7 @@ mod tests {
                 spec.scalar_kinds = b"il".to_vec();
                 spec.geometry["runtime_splits"] = true.into();
                 spec.geometry["device_splits"] = true.into();
+                spec.geometry["per_row_splits"] = true.into();
                 spec.geometry["fixed_split_grid"] = 16.into();
                 spec.geometry["kv_cache"] = format.label().into();
                 spec.geometry["head_begin"] = begin.into();
@@ -3461,12 +3514,15 @@ mod tests {
                 spec.geometry["lse_base"] = 2.into();
                 spec.scratch.insert("scratch".into(), (64 * 48 * 16 * (512 * 2 + 4)) as u64);
                 assert!(validate_partial_manifest(&spec, begin, 64, format).is_ok());
+                let mut scalar = spec.clone();
+                scalar.geometry.as_object_mut().unwrap().remove("per_row_splits");
+                assert!(validate_partial_manifest(&scalar, begin, 64, format).is_err());
                 let mut tile8 = spec.clone();
                 tile8.geometry["heads_per_tile"] = 8.into();
                 assert!(validate_partial_manifest(&tile8, begin, 64, format).is_ok());
                 for (key, bad) in [("lse_base", 0), ("heads", 48), ("head_count", 96),
                     ("num_splits", 1), ("runtime_splits", 0), ("device_splits", 0),
-                    ("fixed_split_grid", 8), ("max_context", 0), ("heads_per_tile", 4)] {
+                    ("fixed_split_grid", 8), ("per_row_splits", 0), ("max_context", 0), ("heads_per_tile", 4)] {
                     let mut wrong = spec.clone();
                     wrong.geometry[key] = bad.into();
                     assert!(validate_partial_manifest(&wrong, begin, 64, format).is_err(), "{key}");
@@ -3911,6 +3967,7 @@ mod tests {
         partial.scalar_kinds = b"il".to_vec();
         partial.geometry["runtime_splits"] = true.into();
         partial.geometry["device_splits"] = true.into();
+        partial.geometry["per_row_splits"] = true.into();
         partial.geometry["fixed_split_grid"] = 16.into();
         partial.geometry["head_begin"] = 0.into();
         partial.geometry["head_count"] = 48.into();
@@ -3920,6 +3977,11 @@ mod tests {
         partial.geometry["live_rows"] = true.into();
         partial.scratch.insert("scratch".into(), (64 * 48 * 16 * (512 * 2 + 4)) as u64);
         assert!(validate_partial_manifest_with_live(&partial, 0, 64, MlaKvLayout::Bf16, true).is_ok());
+        for bad in [serde_json::Value::Null, false.into(), 1.into()] {
+            let mut scalar = partial.clone();
+            scalar.geometry["per_row_splits"] = bad;
+            assert!(validate_partial_manifest_with_live(&scalar, 0, 64, MlaKvLayout::Bf16, true).is_err());
+        }
         // Swapping active_splits and live_rows_ptr must fail closed.
         let mut swapped = partial.clone();
         swapped.pointers.swap(8, 9);
