@@ -15,6 +15,10 @@ released but not yet reusable. Both caps block rather than overrun.
 
 No extent or file digests are computed here. The header XXH3 in the identity
 is the only hash, so that a resume can tell it is reading the same source.
+
+FP8 E4M3 tensors are leased as they are stored. ``dequantized`` gives the FP32
+value of a block-scaled FP8 projection for the calibration forward only; the
+writer copies the stored bytes (``Lease.raw``) and never re-encodes them.
 """
 from __future__ import annotations
 
@@ -44,7 +48,10 @@ ITEM_BYTES = {"BOOL": 1, "U8": 1, "I8": 1, "F8_E4M3": 1, "F8_E5M2": 1, "F8_E8M0"
               "I16": 2, "U16": 2, "BF16": 2, "F16": 2, "I32": 4, "U32": 4, "F32": 4,
               "I64": 8, "U64": 8, "F64": 8}
 _TORCH_DTYPES = {"BOOL": "bool", "U8": "uint8", "I8": "int8", "I16": "int16", "BF16": "bfloat16",
-                 "F16": "float16", "I32": "int32", "F32": "float32", "I64": "int64", "F64": "float64"}
+                 "F16": "float16", "I32": "int32", "F32": "float32", "I64": "int64", "F64": "float64",
+                 "F8_E4M3": "float8_e4m3fn"}
+FP8_BLOCK = 128
+FP8_SCALE_SUFFIX = "_scale_inv"      # ``<module>.weight`` -> ``<module>.weight_scale_inv``
 
 
 class SourceChanged(RuntimeError):
@@ -61,6 +68,40 @@ class LeaseError(RuntimeError):
 
 def _padded(nbytes):
     return -(-nbytes // ALIGNMENT) * ALIGNMENT
+
+
+def dequantize_fp8(weight, scale_inv, *, block=FP8_BLOCK):
+    """The FP32 value of a block-scaled FP8 E4M3 matrix: each ``block`` x ``block`` tile (partial
+    edge tiles included) times its FP32 ``weight_scale_inv`` entry. Calibration only."""
+    import torch
+    if weight.dtype != torch.float8_e4m3fn or weight.ndim != 2 or scale_inv.dtype != torch.float32:
+        raise ValueError("expected an FP8 E4M3 matrix and its FP32 block scales")
+    rows, columns = weight.shape
+    if tuple(scale_inv.shape) != (-(-rows // block), -(-columns // block)):
+        raise ValueError(f"FP8 block scale shape {tuple(scale_inv.shape)} does not cover a "
+                         f"{rows}x{columns} matrix in {block}x{block} blocks")
+    value = weight.to(torch.float32)
+    value *= scale_inv.repeat_interleave(block, 0)[:rows].repeat_interleave(block, 1)[:, :columns]
+    if not bool(torch.isfinite(value).all()):
+        raise ValueError("nonfinite FP8 block dequantization")
+    return value
+
+
+def dequantized(tensors, name, *, device=None):
+    """The FP32 value of the stored tensor ``name`` among one lease's ``tensors``, as an owned copy.
+
+    An FP8 tensor needs its ``<name>_scale_inv`` companion in the same read unit; its stored bytes
+    go to ``device`` first, so the FP32 copy is made there. BF16 and FP32 tensors are widened."""
+    import torch
+    value = tensors[name]
+    if value.dtype != torch.float8_e4m3fn:
+        if value.dtype not in (torch.bfloat16, torch.float32):
+            raise ValueError(f"{name} is {value.dtype}, not a floating-point weight")
+        return value.to(device=device, dtype=torch.float32, copy=True)
+    scale = tensors.get(name + FP8_SCALE_SUFFIX)
+    if scale is None:
+        raise ValueError(f"FP8 tensor {name} has no {name + FP8_SCALE_SUFFIX} in its read unit")
+    return dequantize_fp8(value.to(device), scale.to(device))
 
 
 @dataclass(frozen=True)
