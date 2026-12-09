@@ -207,6 +207,7 @@ fn run(mut args: GoldenArgs) -> Result<()> {
             vision: &vision,
             decode_graphs: true,
         },
+        super::startup::WholeUse::Golden,
     )?;
 
     let (target, swa) = cache_records(&execution.requests.cache.layout, &cfg);

@@ -97,6 +97,8 @@ pub const ERGO: u64 = 0;
 /// engine's retained owners against that plan before readiness. No Ready
 /// residual has been measured yet; 0 until one is.
 pub const LFM3: u64 = 0;
+/// Mini: named stream, mapping and other calibrated physical owners; no family padding.
+pub const INKLING2_MINI: u64 = 0;
 
 /// The family's `FAMILY_RESERVE` constant by family id.
 pub fn family_constant(family: &str) -> u64 {
@@ -113,6 +115,7 @@ pub fn family_constant(family: &str) -> u64 {
         "mimo_v2" => MIMO_V2,
         "ergo" => ERGO,
         "lfm3" => LFM3,
+        "inkling2_mini" => INKLING2_MINI,
         _ => 0,
     }
 }

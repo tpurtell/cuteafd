@@ -294,7 +294,7 @@ fn inkling_bms_private_full_solver_mini() -> anyhow::Result<()> {
             drafter:None,dflash:None,manifest_path:None,manifest:Some(manifest.clone()),
             coordinator:Coordinator::Planned {card:crate::placement::CoordinatorCard::planned(96<<30,None)},
             prefill:shape,decode_graphs:false,decode_rows:64,context_tokens:4096,pool_tokens:Some(8192),target_pool_tokens:None,
-            sequences:4,host:(512<<30,480<<30),host_cache_bytes:Some(512<<20),prefix_entries:8,prefix_mark_budget:2<<30,
+            sequences:4,host:(512<<30,480<<30),host_cache_bytes:Some(9*(256<<20)),prefix_entries:8,prefix_mark_budget:2<<30,
             head:crate::plan::layout::LayoutOptions::default().bf16_target_head,expert_usage:false,
             resident_weight_limit:crate::placement::ResidentWeights(u64::MAX),
         };
@@ -314,8 +314,39 @@ fn inkling_bms_private_full_solver_mini() -> anyhow::Result<()> {
         let component=contract.components.iter().find(|c|matches!(&c.kind,ComponentKind::Allocation {template,..}
             if template.id=="inkling2_mini.kv.5.0.records")).unwrap();
         assert_eq!(component.bytes.at(97)?,crate::placement::planner::sm120_request_backing(97*page)?);
-        let solved=prepared.admit(req)?;
+        // An explicit zero reserve removes anonymous overhead, not the live
+        // streams or calibrated mapping of each pinned host prefix backing.
+        let solved=cuteafd_core::memory_policy::MemoryPolicy { gpu_reserve: Some(0), ..Default::default() }
+            .scoped(|| prepared.admit(req))?;
         solved.candidate().validate_solved(solved.solved())?;
+        let plan = solved.solved();
+        let slabs = plan.facts.allowances.iter().filter(|owner|
+            owner.source.starts_with("inkling2_mini/driver-stream-slabs/gpu0")).collect::<Vec<_>>();
+        assert_eq!(slabs.len(), 1);
+        assert_eq!(slabs[0].bytes, 4 << 20);
+        assert!(slabs[0].source.contains("serve 6"));
+        let prefix: Vec<_> = plan.facts.allocations.iter().filter(|a| a.id.starts_with("host.prefix.")).collect();
+        assert_eq!(prefix.len(), 9);
+        let maps: Vec<_> = plan.facts.driver_page_tables.iter().filter(|row|
+            row.backing.starts_with("host.prefix.")).collect();
+        assert_eq!(maps.len(), prefix.len());
+        for backing in &prefix {
+            let matching: Vec<_> = maps.iter().filter(|row| row.backing == backing.id).collect();
+            assert_eq!(matching.len(), 1);
+            assert_eq!(matching[0].mapped_bytes, backing.bytes);
+            assert_eq!(matching[0].bytes(), (256 << 20) / 512);
+        }
+        assert_eq!(maps.iter().map(|row| row.bytes()).sum::<u64>(), 4_718_592);
+        cuteafd_core::memory_policy::MemoryPolicy { gpu_reserve: Some(0), ..Default::default() }
+            .scoped(|| crate::placement::reserve::log_plan(plan, "inkling2_mini"));
+        let report = cuteafd_ffi::memory_ledger::fault::inputs();
+        assert_eq!(report["family"], "inkling2_mini");
+        assert_eq!(report["kv_geometry"]["pages"], plan.pool_tokens / 64);
+        assert_eq!(report["kv_geometry"]["tokens_per_page"], 64);
+        let domains = report["memory_dashboard_plan"]["domains"].as_array().unwrap();
+        let items = domains.iter().flat_map(|domain| domain["items"].as_array().unwrap()).collect::<Vec<_>>();
+        assert_eq!(items.iter().filter(|item| item["group"].as_str().is_some_and(|name|
+            name.starts_with("inkling2_mini/driver-stream-slabs/gpu0"))).count(), 1);
         let mut bad=solved.solved().clone();
         bad.facts.allocations.retain(|a|a.id!="inkling2_mini.cache.0.bms_seal_list.upload");
         assert!(solved.candidate().validate_solved(&bad).is_err());

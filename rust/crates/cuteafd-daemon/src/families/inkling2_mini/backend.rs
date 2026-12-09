@@ -157,6 +157,15 @@ impl<'a> MiniBackend<'a> {
         })
     }
 
+    /// Complete queued model and prefix-state work before the HTTP ready
+    /// boundary. The eager host slab cache has no submitted copies at startup.
+    pub(crate) fn settle_ready(&self) -> Result<()> {
+        let execution = self.execution.borrow();
+        execution.require_live()?;
+        execution.requests.decode.stream.drain()?;
+        self.family.drain().map_err(|error| anyhow::anyhow!("{error}"))
+    }
+
     pub fn with_vision(mut self, binding: crate::shared::vision::perception::Binding) -> Self {
         self.vision = Some(binding);
         self
@@ -406,6 +415,20 @@ impl<'a> Backend<'a> for MiniBackend<'a> {
             "Inkling 2 Mini prefix geometry requires exact admitted frontiers"
         );
         let bank = self.execution.borrow().requests.cache.clone();
+        // The scheduler builds the prefix cache before the selector. Sample
+        // the already-retained pinned owners once and add only the future
+        // selector pins, whole cache chunks and deferred scoring extent.
+        let scoring = args.with_scoring(
+            self.execution.borrow().requests.decode.layout.rows,
+            self.unit_rows, self.vocab)?;
+        let future = self.selector.iter()
+            .filter(|owner| owner.location == cuteafd_loader::placement::planner::Location::PINNED)
+            .map(|owner| (owner.id.as_str(), owner.bytes)).collect::<Vec<_>>();
+        let bytes = self.host.as_ref().map_or(0, |config|
+            config.bytes / config.chunk_bytes * config.chunk_bytes);
+        crate::shared::memory::budget::admit_host_memory(
+            bytes, &future, scoring.scoring_host_bytes, scoring.host_cache_headroom_bytes)?;
+
         let host = self
             .host
             .clone()

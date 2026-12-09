@@ -252,6 +252,54 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
     Ok((Prepared {kernels,encoding,eos,inputs,admitted,runtime,module_pins},private))
 }
 
+/// Report identity failures diagnostically, not as new startup refusals.
+fn artifact_hash(path: &Path, kind: &'static str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let read = || -> Result<String> {
+        let mut file = std::fs::File::open(path)?;
+        let mut digest = Sha256::new();
+        std::io::copy(&mut file, &mut digest)?;
+        Ok(format!("{:x}", digest.finalize()))
+    };
+    match read() {
+        Ok(hash) => Some(hash),
+        Err(error) => {
+            tracing::warn!(artifact = kind, %error, "Mini memory reconciliation artifact hash unavailable");
+            None
+        }
+    }
+}
+
+fn publish_allocating_plan(prepared: &Prepared<'_>, options: &Options<'_>,
+    checkpoint: &Checkpoint, library: &NativeLibrary) {
+    let admitted = &prepared.admitted.solved;
+    cuteafd_loader::placement::reserve::log_plan(admitted, "inkling2_mini");
+    cuteafd_ffi::memory_ledger::fault::set_inputs(serde_json::json!({
+        "memory_reconciliation_provenance": {
+            "schema_version": 1, "family": "inkling2_mini",
+            "source_commit": env!("CUTEAFD_BUILD_COMMIT"),
+            "source_dirty": env!("CUTEAFD_BUILD_DIRTY"),
+            "toolchain": env!("CUTEAFD_BUILD_TOOLCHAIN"),
+            "native_sha256": artifact_hash(library.loaded_path(), "native"),
+            "programs_sha256": artifact_hash(options.manifest, "PROGRAMS manifest"),
+            "layout": format!("{}; 1 RTX + 0 Sparks", checkpoint.core_view().name()),
+            "devices": prepared.runtime.gpus,
+            "device_sample_phase": "after native preload before weight allocation",
+            "spark_world": 0,
+            "prefill": {"unit_rows": admitted.decisions.prefill.rows, "waves": admitted.decisions.prefill.waves},
+            "decode_rows": options.decode_rows, "sequences": options.sequences,
+            "pool_tokens": admitted.pool_tokens, "context_tokens": admitted.served_context(),
+            "host_cache_bytes": prepared.inputs.host_prefix.quota_bytes,
+            "gqa_kv_cache": options.kv_format.to_string(), "swa_kv_cache": options.swa_format.to_string(),
+            "decode_graphs": options.decode_graphs, "graph_basis": "admitted soft-cap lazy graph reserve",
+            "graph_reserve": prepared.inputs.graph_reserve,
+        }
+    }));
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum WholeUse { Serving, Golden }
+
 pub(crate) fn whole<'a>(
     library: &'a Arc<NativeLibrary>,
     programs: &'a Programs<'a>,
@@ -259,6 +307,7 @@ pub(crate) fn whole<'a>(
     checkpoint: &Checkpoint,
     cfg: &Inkling2MiniConfig,
     options: Options<'_>,
+    purpose: WholeUse,
 ) -> Result<(
     super::engine::Execution<'a>,
     MiniInputs,
@@ -272,6 +321,9 @@ pub(crate) fn whole<'a>(
     let t_admit = std::time::Instant::now();
     let decode_graphs = options.decode_graphs;
     let prepared = prepare(library, programs, checkpoint, cfg, options)?;
+    if matches!(purpose, WholeUse::Serving) {
+        publish_allocating_plan(&prepared, &options, checkpoint, library);
+    }
     let admit_secs = t_admit.elapsed().as_secs_f64();
     phase.log("inkling2_mini code and admission");
     cuteafd_bench::context::phase("Inkling 2 Mini code and admission");

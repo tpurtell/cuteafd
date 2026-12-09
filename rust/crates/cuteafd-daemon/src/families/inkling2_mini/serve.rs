@@ -178,6 +178,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                     vision: &worker_args.vision,
                     decode_graphs: worker_args.decode_graphs,
                 },
+                super::startup::WholeUse::Serving,
             )?;
             let context = usize::try_from(admitted.solved.served_context())?;
             let family = super::cache::MiniPrefix::for_execution(&execution);
@@ -224,7 +225,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                 &mut media_admission,
                 None,
                 || {
-                    backend.require_live()?;
+                    backend.settle_ready()?;
                     RuntimeInventory::measure(&library, &[worker_args.device], InventoryPhase::PostLoad, |_| Ok(()))?
                         .record("inkling2_mini-serving-loaded", &[]);
                     if let Some(ready) = ready.take() {
@@ -286,6 +287,32 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn mini_serving_memory_lifecycle_uses_the_actual_plan_and_single_ready_capture() {
+        let startup = include_str!("startup.rs");
+        let backend = include_str!("backend.rs");
+        let serve = include_str!("serve.rs").split_once("#[cfg(test)]").unwrap().0;
+        let golden = include_str!("golden.rs");
+        let whole = startup.split_once("pub(crate) fn whole").unwrap().1;
+        assert!(whole.find("publish_allocating_plan(&prepared").unwrap() <
+            whole.find("Ready::load(").unwrap());
+        assert!(whole.contains("if matches!(purpose, WholeUse::Serving)"));
+        assert!(startup.contains(r#"reserve::log_plan(admitted, "inkling2_mini")"#));
+        assert!(startup.contains(r#"artifact_hash(library.loaded_path(), "native")"#));
+        assert!(startup.contains(r#""devices": prepared.runtime.gpus"#));
+        assert!(serve.contains("WholeUse::Serving") && golden.contains("WholeUse::Golden"));
+        let cache = backend.split_once("    fn prefix_cache(").unwrap().1;
+        assert!(cache.find("args.with_scoring(").unwrap() < cache.find("admit_host_memory(").unwrap());
+        assert!(cache.find("admit_host_memory(").unwrap() < cache.find("PrefixCache::new(").unwrap());
+        let settled = backend.split_once("fn settle_ready(").unwrap().1;
+        assert!(settled.contains("execution.requests.decode.stream.drain()?"));
+        assert!(settled.contains("self.family.drain()"));
+        assert!(serve.find("backend.settle_ready()?").unwrap() < serve.find("ready.send(Ok(").unwrap());
+        assert_eq!(serve.matches(r#"memory_report::log("ready")"#).count(), 1);
+        assert!(!serve.contains("reconcile::capture("));
+        assert!(!startup.contains("reconcile::capture("));
+    }
 
     #[test]
     fn inkling2_mini_serve_startup_seam_resolves_settings_and_rejects_exact_packing() -> Result<()> {

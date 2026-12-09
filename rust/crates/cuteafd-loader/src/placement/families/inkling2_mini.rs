@@ -169,6 +169,30 @@ fn allowance(
     })
 }
 
+/// Push copies and the model do not coexist. The device cache copy stream
+/// is always retained; the draft mark copy stream follows admitted marks.
+fn stream_counts(push: bool, draft_marks: bool, vision: bool, host: bool) -> (u64, u64) {
+    let vision = u64::from(vision);
+    let load = if push { crate::push_load::COPY_STREAMS as u64 } else { 1 } + vision;
+    let serve = 1 + 1 + u64::from(draft_marks) + vision + if host { 4 } else { 0 };
+    (load, serve)
+}
+
+fn stream_slabs(push: bool, draft_marks: bool, vision: bool, host: bool,
+    activation: Activation, maximum: u64) -> Result<Option<Component>, Refusal> {
+    let (load, serve) = stream_counts(push, draft_marks, vision, host);
+    let bytes = cuda_stream_slab_bytes(load.max(serve))?;
+    Ok((bytes > 0).then(|| Component {
+        activation,
+        bytes: ByteCurve::fixed(bytes, maximum),
+        kind: ComponentKind::PhysicalAllowance(Allowance {
+            location: Location::coordinator(0), bytes, lifetime: Lifetime::RESIDENT,
+            source: format!("inkling2_mini/driver-stream-slabs/gpu0 (load {load}, serve {serve} peak live streams: push or mount, model, cache copy, draft marks, RTX vision, host raw/probe)"),
+            assumed: false,
+        }),
+    }))
+}
+
 impl MiniInputs {
     pub fn maximum_pages(&self) -> u64 {
         self.pool.maximum_tokens().div_ceil(PAGE_ROWS)
@@ -426,15 +450,6 @@ impl MiniInputs {
             true,
             maximum,
         ));
-        let peak = 1 + crate::push_load::COPY_STREAMS as u64 + 1;
-        out.extend(allowance(
-            location,
-            cuda_stream_slab_bytes(peak)?,
-            Lifetime::RESIDENT,
-            format!("inkling2_mini/driver-stream-slabs/gpu0 ({peak} peak live streams: model + push copies + conv)"),
-            false,
-            maximum,
-        ));
         if !self.push_required {
             for owner in self.mount.allocations("inkling2_mini.mount.0") {
                 let bytes = ByteCurve::fixed(owner.bytes, maximum);
@@ -658,8 +673,21 @@ impl MiniInputs {
             }
         }
 
+        let draft_marks = (self.drafter.is_some() || self.dflash.is_some()) && self.prefix_mark_slots > 0;
+        let host_streams = self.host_prefix.quota_bytes > 0;
+        // Charge the selected encoder choice, not the candidate's maximum. Slabs
+        // survive the load-phase stream destruction and are reused by serving.
         if let Some(vision) = &self.vision {
+            let variable = contract_variables.len();
             vision.extend(&mut contract_variables, &mut components, maximum)?;
+            for (option, encoder) in vision.candidates.iter().enumerate() {
+                let local = matches!(encoder.kind, crate::plan::encoder::EncoderKind::Rtx { gpu: 0 });
+                components.extend(stream_slabs(self.push_required, draft_marks, local, host_streams,
+                    Activation::choice(variable, option), maximum)?);
+            }
+        } else {
+            components.extend(stream_slabs(self.push_required, draft_marks, false, host_streams,
+                Activation::always(), maximum)?);
         }
 
         if self.head.bf16() {
@@ -739,5 +767,33 @@ pub fn measured_budget(physical: u64, logical: u64, free: u64) -> Budget {
             phase: Phase::Load,
             source: "Inkling 2 Mini pre-weight CUDA sample".into(),
         },
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    #[test]
+    fn mini_phase_stream_counts_and_physical_slabs() -> Result<(), Refusal> {
+        for (push, draft, vision, host, load, serve, bytes) in [
+            (true, false, false, false, 4, 2, 2 << 20),
+            (true, false, false, true, 4, 6, 4 << 20),
+            (true, true, true, true, 5, 8, 4 << 20),
+            (false, false, true, false, 2, 3, 2 << 20),
+        ] {
+            assert_eq!(stream_counts(push, draft, vision, host), (load, serve));
+            let slab = stream_slabs(push, draft, vision, host, Activation::always(), 10)?.unwrap();
+            let ComponentKind::PhysicalAllowance(owner) = slab.kind else { panic!("physical stream owner") };
+            assert_eq!(owner.bytes, bytes);
+            assert_eq!(owner.location, Location::coordinator(0));
+            assert_eq!(owner.lifetime, Lifetime::RESIDENT);
+            assert!(!owner.assumed);
+        }
+        assert_eq!(cuda_stream_slab_bytes(5)?, 2 << 20);
+        assert_eq!(cuda_stream_slab_bytes(6)?, 4 << 20);
+        assert_eq!(cuda_stream_slab_bytes(9)?, 4 << 20);
+        assert_eq!(cuda_stream_slab_bytes(10)?, 6 << 20);
+        Ok(())
     }
 }
