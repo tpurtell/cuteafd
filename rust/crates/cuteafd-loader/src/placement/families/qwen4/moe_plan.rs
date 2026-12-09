@@ -495,10 +495,15 @@ fn spark_slot_io_bytes(cfg: &Qwen4Config, rows: usize) -> Result<(u64, u64, u64,
 
 /// Pure policy around the unchanged measured-selection predicate. Deliberately keep
 /// the Auto-only exact-packing restriction and all existing shape prerequisites.
-fn live_core_reason(shape: &Shape, mode: crate::serving_capacity::decode_graph_buckets::BucketsMode,
-    exact_packing: bool, vision_off: bool, live_exports: bool,
+fn live_core_reason(
+    shape: &Shape,
+    mode: crate::serving_capacity::decode_graph_buckets::BucketsMode,
+    exact_packing: bool,
+    vision_off: bool,
+    live_exports: bool,
     measured: impl FnOnce() -> Result<crate::serving_capacity::decode_graph_buckets::BucketReason>,
-    reserve: impl FnOnce() -> Result<u64>) -> Result<crate::serving_capacity::decode_graph_buckets::BucketReason> {
+    reserve: impl FnOnce() -> Result<u64>,
+) -> Result<crate::serving_capacity::decode_graph_buckets::BucketReason> {
     use crate::serving_capacity::decode_graph_buckets::{BucketReason, BucketsMode};
     if mode == BucketsMode::Off { return Ok(BucketReason::ExplicitOff); }
     if !shape.graphs { return Ok(BucketReason::GraphsDisabled); }
@@ -509,6 +514,42 @@ fn live_core_reason(shape: &Shape, mode: crate::serving_capacity::decode_graph_b
     if !live_exports { return Ok(BucketReason::MissingLiveExports); }
     let reason = measured()?;
     if reason == BucketReason::Qualified && reserve()? == 0 { return Ok(BucketReason::ZeroReserve); }
+    Ok(reason)
+}
+
+/// Apply the same typed decision used by production admission. Inject the
+/// measured predicate and reserve resolver in CPU tests, not a synthetic
+/// manifest or a process-global GPU_GRAPH_RESERVE override.
+fn apply_live_core_resolution(
+    shape: &mut Shape,
+    mode: crate::serving_capacity::decode_graph_buckets::BucketsMode,
+    exact_packing: bool,
+    vision_off: bool,
+    live_exports: bool,
+    measured: impl FnOnce(&Shape) -> Result<crate::serving_capacity::decode_graph_buckets::BucketReason>,
+    reserve: impl FnOnce(QwenGraphShapeKey, usize) -> Result<u64>,
+) -> Result<crate::serving_capacity::decode_graph_buckets::BucketReason> {
+    use crate::serving_capacity::decode_graph_buckets::{BucketReason, BucketsMode};
+    let candidate = Shape { live_core: true, ..shape.clone() };
+    let reason = live_core_reason(
+        &candidate, mode, exact_packing, vision_off, live_exports,
+        || measured(&candidate), || reserve(QwenGraphShapeKey::Single0Spark, 0),
+    )?;
+    if mode == BucketsMode::On && reason != BucketReason::Qualified {
+        // Preserve useful family-specific refusal text. The shared public
+        // details are family-neutral and omit internal gate identifiers.
+        let refusal = match reason {
+            BucketReason::VisionNotOff => "Qwen4 MoE live decode requires explicit vision off",
+            BucketReason::HostEmbedding => "Qwen4 MoE host embedding has no qualified live graph owner",
+            BucketReason::BmsUnqualified => "Qwen BMS live decode is unqualified",
+            BucketReason::UnsupportedShape => "Qwen4 MoE decode-graph working set is uncalibrated (T1): unsupported shape",
+            BucketReason::UnmeasuredSelection => "Qwen4 MoE decode-graph working set is uncalibrated (T1): selected objects differ",
+            BucketReason::CheckpointMismatch => "Qwen4 MoE decode-graph working set is uncalibrated (T1): checkpoint differs",
+            _ => reason.detail(),
+        };
+        anyhow::bail!("{refusal}");
+    }
+    shape.live_core = reason == BucketReason::Qualified;
     Ok(reason)
 }
 
@@ -530,20 +571,20 @@ impl Model {
 
     /// Only this checkpoint, SM120 selected objects and capture geometry have a live census.
     /// Resolve Auto against the same sealed object set and owner used to price the graph reserve.
-    pub fn resolve_live_core(&self, shape: &mut Shape, mode: crate::serving_capacity::decode_graph_buckets::BucketsMode,
-        exact_packing: bool, vision_off: bool, expert: &ExpertPrograms, core: &CorePrograms)
-        -> Result<crate::serving_capacity::decode_graph_buckets::BucketReason> {
-        use crate::serving_capacity::decode_graph_buckets::{BucketReason, BucketsMode};
-        let candidate = Shape { live_core: true, ..shape.clone() };
-        let reason = live_core_reason(&candidate, mode, exact_packing, vision_off, core.live,
-            || self.measured_live_reason(&candidate, expert, core),
-            || Ok(crate::serving_capacity::qwen_graphs::qwen4_moe_live_resolve_reserve(
-                QwenGraphShapeKey::Single0Spark, 0)?.bytes))?;
-        if mode == BucketsMode::On && reason != BucketReason::Qualified {
-            anyhow::bail!("{}", reason.detail());
-        }
-        shape.live_core = reason == BucketReason::Qualified;
-        Ok(reason)
+    pub fn resolve_live_core(
+        &self,
+        shape: &mut Shape,
+        mode: crate::serving_capacity::decode_graph_buckets::BucketsMode,
+        exact_packing: bool,
+        vision_off: bool,
+        expert: &ExpertPrograms,
+        core: &CorePrograms,
+    ) -> Result<crate::serving_capacity::decode_graph_buckets::BucketReason> {
+        apply_live_core_resolution(
+            shape, mode, exact_packing, vision_off, core.live,
+            |candidate| self.measured_live_reason(candidate, expert, core),
+            |key, rank| Ok(crate::serving_capacity::qwen_graphs::qwen4_moe_live_resolve_reserve(key, rank)?.bytes),
+        )
     }
 
     fn measured_live_reason(&self, shape: &Shape, expert: &ExpertPrograms, core: &CorePrograms)
@@ -3518,6 +3559,47 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[test]
+    fn bucket_resolution_apply_wires_qualified_reserve_and_explicit_on() -> Result<()> {
+        use crate::serving_capacity::decode_graph_buckets::{BucketReason as R, BucketsMode as M};
+        let mut shape = text(1, 0, Some(40), false, 128, 1, GqaRowServingLayout::Fp8);
+        shape.graphs = true;
+        shape.sequences = 8;
+        shape.context_pin = Some(8192);
+        shape.pool_pin = Some(32768);
+        let measured = |candidate: &Shape| {
+            assert!(candidate.live_core, "qualification must inspect the live selection");
+            Ok(R::Qualified)
+        };
+        let reserve = |key, rank| {
+            assert_eq!(key, QwenGraphShapeKey::Single0Spark);
+            assert_eq!(rank, 0);
+            Ok(122 << 20)
+        };
+        for mode in [M::Auto, M::On] {
+            shape.live_core = false;
+            assert_eq!(apply_live_core_resolution(&mut shape, mode, true, true, true, measured, reserve)?, R::Qualified);
+            assert!(shape.live_core);
+            let zero = |key, rank| {
+                assert_eq!((key, rank), (QwenGraphShapeKey::Single0Spark, 0));
+                Ok(0)
+            };
+            let mut fallback = shape.clone();
+            let outcome = apply_live_core_resolution(&mut fallback, mode, true, true, true, measured, zero);
+            if mode == M::Auto {
+                assert_eq!(outcome?, R::ZeroReserve);
+                assert!(!fallback.live_core);
+            } else {
+                assert!(outcome.unwrap_err().to_string().contains("GPU_GRAPH_RESERVE"));
+            }
+        }
+        shape.live_core = false;
+        let refused = apply_live_core_resolution(&mut shape, M::On, true, true, true,
+            |_| Ok(R::UnmeasuredSelection), |_, _| unreachable!()).unwrap_err().to_string();
+        assert!(refused.contains("working set is uncalibrated (T1)"));
+        assert!(!shape.live_core);
+        Ok(())
+    }
 
     /// Run against the packaged role and published checkpoint after the CPU-only native build.
     #[test]

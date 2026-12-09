@@ -313,6 +313,9 @@ pub(crate) struct BucketResolution {
     effective: &'static str,
     reason: BucketReason,
     detail: &'static str,
+    /// Only published by a joint owner after resolving all ranks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner_reasons: Option<[BucketReason; 2]>,
     #[serde(skip)]
     diagnostic: Option<String>,
 }
@@ -321,47 +324,78 @@ impl BucketResolution {
     fn new(family: &str, mode: DecodeGraphBuckets, reason: BucketReason, diagnostic: Option<String>) -> Self {
         Self { family: family.into(), requested: mode.as_str(),
             effective: if reason.active() { "on" } else { "off" },
-            reason, detail: reason.detail(), diagnostic }
+            reason, detail: reason.detail(), owner_reasons: None, diagnostic }
     }
     pub(crate) fn active(&self) -> bool { self.reason.active() }
+
+    /// A paired owner which goes live only if both ranks do. The caller applies
+    /// its actual shared ladder before publishing this aggregate. Mixed Auto
+    /// is exact on both ranks; never let a successful first probe mask that.
+    pub(crate) fn paired(left: Self, right: Self) -> Self {
+        let reasons = [left.reason, right.reason];
+        let mut aggregate = match (left.active(), right.active()) {
+            (true, false) => right,
+            (false, true) => left,
+            (false, false) if left.reason != right.reason => {
+                let mut both = left;
+                both.reason = BucketReason::OwnersIneligible;
+                both.detail = both.reason.detail();
+                both
+            }
+            _ => left,
+        };
+        aggregate.owner_reasons = Some(reasons);
+        aggregate
+    }
 }
 
-static BUCKET_RESOLUTION: std::sync::OnceLock<BucketResolution> = std::sync::OnceLock::new();
+static BUCKET_RESOLUTION: std::sync::Mutex<Option<BucketResolution>> = std::sync::Mutex::new(None);
 
-pub(crate) fn bucket_resolution() -> Option<&'static BucketResolution> { BUCKET_RESOLUTION.get() }
+pub(crate) fn bucket_resolution() -> Option<BucketResolution> {
+    BUCKET_RESOLUTION.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
 
-/// Repeated identical resolution is harmless. A different decision for a second
-/// owner is a startup error, rather than silently advertising the wrong mode.
-fn publish_bucket_resolution(decision: BucketResolution) -> anyhow::Result<()> {
-    fn log(decision: &BucketResolution) {
-        if decision.requested == "auto" && !decision.active() {
-            tracing::warn!(family = %decision.family, requested = decision.requested, effective = decision.effective,
-                reason = ?decision.reason, detail = decision.detail, diagnostic = ?decision.diagnostic,
-                "decode graph buckets: Auto fallback");
-        } else {
-            tracing::info!(family = %decision.family, requested = decision.requested, effective = decision.effective,
-                reason = ?decision.reason, detail = decision.detail, "decode graph buckets");
-        }
+#[derive(Debug, PartialEq, Eq)]
+enum Publication { Initial, Identical, Replaced }
+
+/// Publish only an authoritative startup decision, not an intermediate rank
+/// probe. Telemetry must not reject an otherwise valid re-resolution.
+fn publish_bucket_resolution_to(
+    state: &std::sync::Mutex<Option<BucketResolution>>,
+    decision: BucketResolution,
+) -> Publication {
+    let mut slot = state.lock().unwrap_or_else(|p| p.into_inner());
+    if slot.as_ref() == Some(&decision) { return Publication::Identical; }
+    let previous = slot.replace(decision);
+    let decision = slot.as_ref().unwrap();
+    if let Some(previous) = &previous {
+        tracing::warn!(previous = ?previous.reason, current = ?decision.reason, family = %decision.family,
+            "decode graph buckets: replacing prior startup resolution with authoritative outcome");
     }
-    // Unit tests exercise independent startup decisions in one process; never
-    // let them populate the production once-lock or interfere across threads.
+    if decision.requested == "auto" && !decision.active() {
+        tracing::warn!(family = %decision.family, requested = decision.requested, effective = decision.effective,
+            reason = ?decision.reason, detail = decision.detail, diagnostic = ?decision.diagnostic,
+            owner_reasons = ?decision.owner_reasons, "decode graph buckets: Auto fallback");
+    } else {
+        tracing::info!(family = %decision.family, requested = decision.requested, effective = decision.effective,
+            reason = ?decision.reason, detail = decision.detail, "decode graph buckets");
+    }
+    if previous.is_some() { Publication::Replaced } else { Publication::Initial }
+}
+
+pub(crate) fn publish_bucket_resolution(decision: BucketResolution) {
+    // Tests pass their own independent state to the same production publication
+    // helper; ordinary unit-test resolver calls cannot leak global startup state.
     #[cfg(not(test))]
-    {
-        let published = BUCKET_RESOLUTION.get_or_init(|| {
-            log(&decision);
-            decision.clone()
-        });
-        anyhow::ensure!(*published == decision, "conflicting decode graph bucket startup resolutions");
-    }
+    publish_bucket_resolution_to(&BUCKET_RESOLUTION, decision);
     #[cfg(test)]
-    log(&decision);
-    Ok(())
+    publish_bucket_resolution_to(&std::sync::Mutex::new(None), decision);
 }
 
 /// Pure shared resolver. A preflight reason carries a family admission outcome
 /// (or Auto's prior qualification suppression) without replacing its requested mode.
 /// Errors keep the detailed refusal, but stats expose only a stable safe detail.
-fn resolve_bucket_resolution(
+pub(crate) fn resolve_bucket_resolution(
     family: &str,
     mode: DecodeGraphBuckets,
     graphs: impl Into<DecodeGraphState>,
@@ -426,7 +460,7 @@ pub(crate) fn resolve_decode_graph_buckets_with_preflight(
 ) -> anyhow::Result<bool> {
     let decision = resolve_bucket_resolution(family, mode, graphs, buckets, preflight, requirements, check_thresholds)?;
     let active = decision.active();
-    publish_bucket_resolution(decision)?;
+    publish_bucket_resolution(decision);
     Ok(active)
 }
 
@@ -788,8 +822,54 @@ mod tests {
         assert!(!serde_json::to_string(&status)?.contains("private-detail"));
         assert!(resolve_bucket_resolution("other", M::Auto, true, buckets,
             Some(R::FamilyUnqualified), || panic!("must not probe unqualified mode"), valid)?.reason == R::FamilyUnqualified);
-        // Normal unit tests never set the global serving startup decision.
-        assert!(bucket_resolution().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn bucket_resolution_publication_uses_authoritative_pair_and_allows_reresolution() -> anyhow::Result<()> {
+        use super::*;
+        use BucketReason as R;
+        use DecodeGraphBuckets as M;
+        let state = std::sync::Mutex::new(None);
+        let ready = || LiveDecodeRequirements::checked(Vec::new(), Vec::new());
+        let valid = |_: &[usize]| Ok(());
+        let buckets = zero_waste_row_buckets(64);
+        let probe = |graphs, missing| resolve_bucket_resolution("ernie55_flash", M::Auto, graphs, buckets, None,
+            || if missing { LiveDecodeRequirements::checked(Vec::new(), vec!["missing-twin".into()]) }
+                else { ready() }, valid);
+        let live = probe(DecodeGraphState::Captured, false)?;
+        let missing = probe(DecodeGraphState::Captured, true)?;
+        let zero = probe(DecodeGraphState::NoReserve, false)?;
+        assert!(state.lock().unwrap().is_none(), "rank probes cannot publish an intermediate decision");
+
+        for (left, right, actual, reason) in [
+            (live.clone(), live.clone(), true, R::Qualified),
+            (live.clone(), missing.clone(), false, R::MissingLiveExports),
+            (missing.clone(), live.clone(), false, R::MissingLiveExports),
+            (live.clone(), zero.clone(), false, R::ZeroReserve),
+            (zero.clone(), missing.clone(), false, R::OwnersIneligible),
+        ] {
+            let rank_reasons = [left.reason, right.reason];
+            let pair = BucketResolution::paired(left, right);
+            assert_eq!(pair.active(), actual);
+            assert_eq!(pair.reason, reason);
+            assert_eq!(pair.owner_reasons, Some(rank_reasons));
+            let expected = if state.lock().unwrap().is_none() { Publication::Initial } else { Publication::Replaced };
+            assert_eq!(publish_bucket_resolution_to(&state, pair.clone()), expected);
+            assert_eq!(publish_bucket_resolution_to(&state, pair.clone()), Publication::Identical);
+            let stats = serde_json::to_value(state.lock().unwrap().as_ref().unwrap())?;
+            assert_eq!(stats["effective"], if actual { "on" } else { "off" });
+            assert_eq!(stats["requested"], "auto");
+            assert_eq!(stats["owner_reasons"], serde_json::to_value(rank_reasons)?);
+            assert!(!stats.to_string().contains("missing-twin"));
+        }
+        // A later *authoritative* successful resolution must not inherit an old
+        // fallback (nor return an error in telemetry).
+        assert_eq!(publish_bucket_resolution_to(&state, live.clone()), Publication::Replaced);
+        assert_eq!(state.lock().unwrap().as_ref(), Some(&live));
+        let other = BucketResolution::new("another-family", M::Off, R::ExplicitOff, None);
+        assert_eq!(publish_bucket_resolution_to(&state, other.clone()), Publication::Replaced);
+        assert_eq!(state.lock().unwrap().as_ref(), Some(&other));
         Ok(())
     }
 
