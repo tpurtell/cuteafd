@@ -616,3 +616,66 @@ fn bms_with_mtp_charges_the_draft_layers_private_owners() {
 }
 
 fn placement_head(gpus: usize) -> u8 { crate::families::ling3::weights::head_rank(gpus) as u8 }
+
+#[test]
+fn ling_k4_layer_rotation_catalog_residency_and_bank_plan_agree() {
+    use crate::families::ling3::routed::*;
+    use crate::V41Exl3Layer::Backbone;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = tiny_config();
+    config["quantization_config"] = json!({"quant_method": "exl3", "format": "exl3", "bits": 4, "codebook": "mul1",
+        "native_quantization_config": {"quant_method": "fp8", "activation_scheme": "dynamic",
+            "weight_block_size": [128, 128], "modules_to_not_convert": []}});
+    testing::write_snapshot(dir.path(), &config, &tiny_tensors(true, true), None);
+    let input = PlanInput::open(dir.path()).unwrap();
+    let catalog = input.expert_catalog().unwrap();
+    let manifest = catalog.exl3().unwrap();
+    let cfg = Ling3Config::from_hf(&config).unwrap();
+    let layers = (1..8).collect::<Vec<_>>();
+    for world in 1..=4 {
+        let plan = crate::plan::experts::checkpoint_ling_bank_recipe(input.checkpoint(), world,
+            &layers, LingRoutedRole::Spark).unwrap();
+        assert_eq!(plan.rule, cuteafd_core::tp_units::layer_rule(4, world));
+        for (&layer, slices) in layers.iter().zip(&plan.layers) {
+            let bytes = manifest.resident_arena_bytes_all_ranks(Backbone(layer), world, true).unwrap();
+            for (rank, &slice) in slices.iter().enumerate() {
+                let expected = LingLayerSlice::new(&cfg, layer, world, rank).unwrap();
+                assert_eq!(slice, expected);
+                let resident = manifest.balanced_residency(Backbone(layer), world, rank).unwrap();
+                assert_eq!(resident.ling_slice, Some(slice));
+                assert_eq!((resident.intermediate_start, resident.intermediate), (slice.first, slice.width));
+                assert!(resident.unit_map.is_none());
+                assert_eq!(resident.projection_counts, vec![[16; 3], [0; 3]]);
+                assert_eq!(resident.tiers, [4, 5]);
+                let payload = 16 * 256 * slice.width / 2;
+                assert_eq!(resident.buffers[0].bytes, 2 * payload);
+                assert_eq!(resident.buffers[1].bytes, payload);
+                assert_eq!(resident.buffers[2].bytes, 0);
+                assert_eq!(resident.buffers[3].bytes, 0);
+                let (offsets, arena) = resident.device_arena_layout().unwrap();
+                assert_eq!(arena as u64, bytes[rank]);
+                assert!(offsets[3] >= offsets[2] + 16 && offsets[4] >= offsets[3] + 16);
+                assert_eq!(resident.buffers[4].bytes, 16 * 2 * 256 * 2);
+                assert_eq!(resident.buffers[7].bytes, 16 * 2 * slice.width * 6);
+                assert!(plan.rank_layouts[rank].contains(&LingBankKey::new(slice, LingRoutedRole::Spark,
+                    LingRoutedFormat::Exl3K45Mul1).directory(world)));
+                for load in &resident.loads {
+                    assert_eq!(catalog.exl3_tensor_slice_for_ling(&load.tensor, slice).unwrap().bytes(), load.bytes);
+                }
+                // Existing repo header fixture; test bounded raw source read, not numerical fidelity.
+                let name = &resident.loads[0].tensor;
+                let source = catalog.exl3_tensor_slice_for_ling(name, slice).unwrap();
+                let mut bytes = vec![0u8; source.bytes()];
+                let mut scratch = vec![0u8; source.scratch_bytes()];
+                assert_eq!(catalog.read_exl3_tensor_into_slice(name, slice, &mut bytes, &mut scratch).unwrap(), source.bytes());
+                let mut bad = slice;
+                bad.class = if slice.class == LingRoutedClass::Once0 { LingRoutedClass::Post10 } else { LingRoutedClass::Once0 };
+                assert!(catalog.exl3_tensor_slice_for_ling(name, bad).is_err());
+            }
+        }
+    }
+    assert!(crate::plan::experts::checkpoint_ling_bank_recipe(input.checkpoint(), 3, &[6, 5], LingRoutedRole::Spark).is_err());
+    assert!(crate::plan::experts::checkpoint_ling_bank_recipe(input.checkpoint(), 3, &[0], LingRoutedRole::Spark).is_err());
+    assert!(crate::plan::experts::checkpoint_ling_bank_recipe(input.checkpoint(), 3, &[5], LingRoutedRole::Rtx).is_err());
+    assert!(crate::plan::experts::spark_serving_recipe("ling3:exl3-k4", 512, 3).is_err());
+}

@@ -248,6 +248,8 @@ pub struct V41Exl3Manifest {
     pub(crate) decoder_tiers: Vec<usize>,
     /// Where the storage layout was read from (always checked against the headers).
     pub storage: Exl3StorageSource,
+    /// Explicit LayerRotation contract, bound only by Ling catalog admission.
+    pub(crate) ling3: Option<crate::families::ling3::Ling3Config>,
     pub(crate) resident_bytes: super::v41_exl3_residency::ResidentBytesCache,
 }
 
@@ -664,6 +666,7 @@ fn build_deepseek_v4_manifest(
         decoder_tiers: decoder_family_preferring(&projections, tiers)?,
         projections,
         storage,
+        ling3: None,
         resident_bytes: Default::default(),
     })
 }

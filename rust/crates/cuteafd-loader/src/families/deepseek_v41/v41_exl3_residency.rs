@@ -47,6 +47,8 @@ pub struct V41Exl3Residency {
     /// the loader/push finalizer rearranges them before publishing readiness.
     #[serde(skip_serializing_if = "false_value")]
     pub ergo_unit_major: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ling_slice: Option<crate::families::ling3::routed::LingLayerSlice>,
     pub intermediate_start: usize,
     pub experts: usize,
     pub intermediate: usize,
@@ -121,6 +123,23 @@ impl V41Exl3Residency {
         Ok((offsets, bytes))
     }
 
+    fn validate_ling_catalog_binding(&self, catalog: &OfficialV41Catalog) -> Result<()> {
+        let actual = catalog.exl3().context("missing EXL3 catalog")?
+            .ling_slice(self.layer, self.world, self.rank)?;
+        ensure!(actual == self.ling_slice, "Ling EXL3 residency/catalog mismatch");
+        if let Some(slice) = actual { self.validate_ling_slice(slice)?; }
+        Ok(())
+    }
+
+    fn validate_ling_slice(&self, slice: crate::families::ling3::routed::LingLayerSlice) -> Result<()> {
+        ensure!(matches!(self.layer, V41Exl3Layer::Backbone(layer) if layer == slice.layer)
+            && self.world == slice.world && self.rank == slice.rank
+            && self.intermediate_start == slice.first && self.intermediate == slice.width
+            && self.unit_map.is_none() && self.codebook == crate::Exl3Codebook::Mul1
+            && self.tiers == [4, 5], "Ling EXL3 resident slice does not match owner");
+        Ok(())
+    }
+
     /// Loads per projection, in order: `trellis`, `suh`, `svh`, and for FITQ
     /// its `fitq_srow` row scale.
     pub fn loads_per_projection(&self) -> usize {
@@ -151,10 +170,14 @@ impl V41Exl3Residency {
     }
 
     pub fn scratch_bytes(&self, catalog: &OfficialV41Catalog) -> Result<usize> {
+        self.validate_ling_catalog_binding(catalog)?;
         self.loads.iter().try_fold(0, |n, load| {
             let scratch = if let Some(map) = &self.unit_map {
                 catalog.exl3_tensor_gather(&load.tensor, map,
                     load.expert.context("compact EXL3 load lacks expert")?)?.scratch_bytes()
+            } else if let Some(slice) = self.ling_slice {
+                self.validate_ling_slice(slice)?;
+                catalog.exl3_tensor_slice_for_ling(&load.tensor, slice)?.scratch_bytes()
             } else {
                 catalog.exl3_tensor_slice(&load.tensor, self.world, self.rank)?.scratch_bytes()
             };
@@ -172,13 +195,19 @@ impl V41Exl3Residency {
         staging: &mut [u8],
         scratch: &mut [u8],
     ) -> Result<usize> {
+        self.validate_ling_catalog_binding(catalog)?;
         let load = self
             .loads
             .get(index)
             .context("EXL3 load index out of range")?;
         if let Some((name, expected)) = self.trellis_marker(load)? {
             let mut marker = [0u8; 4];
-            catalog.read_exl3_tensor_into(&name, self.world, self.rank, &mut marker, &mut [])?;
+            if let Some(slice) = self.ling_slice {
+                self.validate_ling_slice(slice)?;
+                catalog.read_exl3_tensor_into_slice(&name, slice, &mut marker, &mut [])?;
+            } else {
+                catalog.read_exl3_tensor_into(&name, self.world, self.rank, &mut marker, &mut [])?;
+            }
             ensure!(
                 u32::from_le_bytes(marker) == expected,
                 "unsupported EXL3 {} marker for {name}",
@@ -194,6 +223,9 @@ impl V41Exl3Residency {
             // weights have no padding. Zero scales make missing H128 blocks inert.
             staging[bytes..load.bytes].fill(0);
             load.bytes
+        } else if let Some(slice) = self.ling_slice {
+            self.validate_ling_slice(slice)?;
+            catalog.read_exl3_tensor_into_slice(&load.tensor, slice, staging, scratch)?
         } else {
             catalog.read_exl3_tensor_into(&load.tensor, self.world, self.rank, staging, scratch)?
         };
@@ -284,11 +316,22 @@ struct ResidentBytesKey {
     experts: usize,
     tiers: Vec<usize>,
     compact_layer: Option<usize>,
+    ling_slice: Option<crate::families::ling3::routed::LingLayerSlice>,
     balanced: bool,
     projections: Vec<(usize, usize, usize, usize)>,
 }
 
 impl V41Exl3Manifest {
+    pub(crate) fn ling_slice(&self, layer: V41Exl3Layer, world: usize, rank: usize)
+        -> Result<Option<crate::families::ling3::routed::LingLayerSlice>> {
+        let Some(cfg) = &self.ling3 else { return Ok(None); };
+        let V41Exl3Layer::Backbone(layer) = layer else { anyhow::bail!("Ling EXL3 has no draft owner"); };
+        ensure!(self.codebook == crate::Exl3Codebook::Mul1 && self.decoder_tiers == [4, 5]
+            && self.experts.intermediate == cfg.moe_intermediate && self.experts.hidden == cfg.hidden
+            && self.experts.experts == cfg.experts, "Ling EXL3 descriptor disagrees with config");
+        Ok(Some(crate::families::ling3::routed::LingLayerSlice::new(cfg, layer, world, rank)?))
+    }
+
     /// Exact arena bytes without rebuilding load jobs for every admission shape.
     /// The key contains header geometry, not tensor names or a mutable manifest's address.
     pub fn resident_arena_bytes(&self, layer: V41Exl3Layer, world: usize, rank: usize, balanced: bool) -> Result<u64> {
@@ -299,6 +342,9 @@ impl V41Exl3Manifest {
     /// Validate the mutable header signature once, then use the exact native
     /// residency builder for every distinct rank that is not already cached.
     pub(crate) fn resident_arena_bytes_all_ranks(&self, layer: V41Exl3Layer, world: usize, balanced: bool) -> Result<Vec<u64>> {
+        if self.ling3.is_some() {
+            return (0..world).map(|rank| self.resident_arena_bytes(layer, world, rank, balanced)).collect();
+        }
         let signature = self.resident_bytes_key(layer, world, 0, balanced)?;
         (0..world).map(|rank| {
             let mut key = signature.clone();
@@ -334,9 +380,11 @@ impl V41Exl3Manifest {
                     .context("missing EXL3 resident projection")?;
                 Ok((p.kind.slot(), p.bits, p.input_features, p.output_features))
             }).collect::<Result<Vec<_>>>()?;
+        let ling_slice = self.ling_slice(layer, world, rank)?;
         Ok(ResidentBytesKey { world, rank, codebook: self.codebook, hidden: self.experts.hidden,
             intermediate: self.experts.intermediate, experts, tiers: self.decoder_tiers.clone(),
-            compact_layer: (balanced && self.experts.intermediate / 128 % world != 0).then_some(index), balanced, projections })
+            compact_layer: (ling_slice.is_none() && balanced && self.experts.intermediate / 128 % world != 0).then_some(index),
+            ling_slice, balanced, projections })
     }
 
     fn resident_bytes_for_key(&self, layer: V41Exl3Layer, key: ResidentBytesKey) -> Result<u64> {
@@ -354,7 +402,7 @@ impl V41Exl3Manifest {
     pub fn balanced_residency(&self, layer: V41Exl3Layer, world: usize, rank: usize) -> Result<V41Exl3Residency> {
         use cuteafd_core::tp_units::RankUnits;
         let mut plan = self.residency(layer, world, rank)?;
-        if self.experts.intermediate / 128 % world == 0 {
+        if plan.ling_slice.is_some() || self.experts.intermediate / 128 % world == 0 {
             return Ok(plan);
         }
         ensure!(self.codebook != crate::Exl3Codebook::Fitq,
@@ -497,8 +545,9 @@ impl V41Exl3Manifest {
                 "Ergo rank residency requires all expert projections K4 MUL1");
             vec![4]
         } else { self.decoder_tiers.clone() };
-        let partition =
-            projections[0][0].intermediate_partition(world, rank)?;
+        let ling_slice = self.ling_slice(layer, world, rank)?;
+        let partition = if let Some(slice) = ling_slice { slice.range() }
+            else { projections[0][0].intermediate_partition(world, rank)? };
         let width = partition.end - partition.start;
         let hidden = shape.hidden;
         let mut counts = vec![[0; 3]; tiers.len()];
@@ -510,7 +559,13 @@ impl V41Exl3Manifest {
             for p in row {
                 let projection = p.kind.slot();
                 ensure!(
-                    p.intermediate_partition(world, rank)? == partition,
+                    if ling_slice.is_some() {
+                        p.codebook == crate::Exl3Codebook::Mul1 && p.bits == 4
+                            && match p.kind {
+                                V41Exl3ProjectionKind::Down => p.input_features == shape.intermediate && p.output_features == hidden,
+                                _ => p.output_features == shape.intermediate && p.input_features == hidden,
+                            }
+                    } else { p.intermediate_partition(world, rank)? == partition },
                     "inconsistent EXL3 intermediate partition"
                 );
                 let tier = tiers.binary_search(&p.bits).map_err(|_| {
@@ -643,6 +698,7 @@ impl V41Exl3Manifest {
             rank,
             codebook: self.codebook,
             ergo_unit_major,
+            ling_slice,
             intermediate_start: partition.start,
             experts,
             intermediate: width,
@@ -879,6 +935,7 @@ pub(super) mod tests {
             decoder_tiers: crate::families::deepseek_v41::v41_exl3::decoder_family(&projections).unwrap(),
             projections,
             storage: crate::formats::exl3_storage::Exl3StorageSource::GptqModel,
+            ling3: None,
             resident_bytes: Default::default(),
         }
     }

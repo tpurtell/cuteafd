@@ -7,6 +7,7 @@
 //! placement; the engine is L8 (#506).
 pub mod cache;
 pub mod config;
+pub mod routed;
 pub mod weights;
 pub mod workspace;
 
