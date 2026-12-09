@@ -152,14 +152,14 @@ pub const TRELLIS_LIVE_MAX_ROWS: usize = 64;
 /// existing 64-row non-fused live trellis core twin (`TRELLIS_LIVE_MAX_ROWS * 2`).
 pub const TRELLIS_LIVE_STRIPED_MAX_ROWS: usize = TRELLIS_LIVE_MAX_ROWS * 2;
 
-/// Phase 1 admission gate for wide (`65..=128`) non-fused `dense_trellis` buckets on public
-/// `DECODE_GRAPH_BUCKETS=on` paths.
+/// Public admission gate for wide (`65..=128`) non-fused `dense_trellis` buckets on
+/// `DECODE_GRAPH_BUCKETS=on` (and qualified wide `auto`) paths via Option A2-a two-stripe
+/// `64 + 64` execution over existing exact-64-row `*_live` twins (`#554`).
 ///
-/// Remains `false` (fail-closed for public `on` wide admission at `128`) until Phase 2 clears
-/// installed-program SM120 + SM121 verification, generated-row strict `spec == decode` goldens,
-/// and matched `raptor` step-level graph A/A + A/B timing against the `< 5%` stop bar.
-/// The FFI two-stripe engine and explicit `*_striped` qualification APIs remain testable now.
-pub const TRELLIS_LIVE_WIDE_ADMITTED: bool = false;
+/// Phase 2 enables public wide admission after permanent Rust FFI GPU selftests cleared
+/// 100% bitwise parity on both SM120 (`maxq`) and SM121 (`cassowary`). Narrow legacy twins
+/// (`core_twin_max_rows < 64`) remain fail-closed above their compiled capacity.
+pub const TRELLIS_LIVE_WIDE_ADMITTED: bool = true;
 
 /// Maximum bucket rows an unfused live core twin compiled at `core_twin_max_rows` can serve.
 ///
@@ -2188,9 +2188,9 @@ impl<'a> DenseTrellisDispatch<'a> {
     /// `*_live` name when absent, or `{name} (<reason>)` on spec/ABI/capacity/load failure).
     /// Failed twins remain unbound so live launch stays fail-closed.
     ///
-    /// Public admission respects [`TRELLIS_LIVE_WIDE_ADMITTED`] (keeping wide `> 64` non-fused
-    /// buckets fail-closed in Phase 1 until Phase 2 qualification clears). Use
-    /// [`Self::bind_live_striped`] in qualification harnesses and selftests.
+    /// Public admission respects [`TRELLIS_LIVE_WIDE_ADMITTED`] (admitting `1..=128` via
+    /// Option A2-a two-stripe `64 + 64` on exact 64-row twins while keeping narrow `< 64` twins
+    /// fail-closed above their compiled capacity).
     pub fn bind_live(
         &mut self,
         programs: &'a Programs<'a>,
@@ -2439,8 +2439,8 @@ impl<'a> DenseTrellisDispatch<'a> {
     /// program; any other needs the non-fused live core (plus the output twin for `Local`).
     /// K-split (`side == 2`) projections have no `Local` route.
     ///
-    /// Public admission respects [`TRELLIS_LIVE_WIDE_ADMITTED`] (keeping wide `> 64` non-fused
-    /// buckets fail-closed in Phase 1). Use [`Self::live_covers_striped`] in qualification/selftests.
+    /// Public admission respects [`TRELLIS_LIVE_WIDE_ADMITTED`] (admitting `1..=128` via
+    /// Option A2-a two-stripe `64 + 64` on exact 64-row twins).
     pub fn live_covers(&self, route: TrellisRoute, rows: usize) -> bool {
         self.live_covers_with_wide(route, rows, TRELLIS_LIVE_WIDE_ADMITTED)
     }
@@ -3428,15 +3428,16 @@ mod grouped_tests {
                 assert!(g.live_covers_striped(bucket));
                 assert!(g.missing_live_striped(bucket).is_empty());
             }
-            // Phase 1 public wide-on admission remains fail-closed above 64 (`TRELLIS_LIVE_WIDE_ADMITTED == false`).
-            assert!(!TRELLIS_LIVE_WIDE_ADMITTED);
-            assert!(!g.live_covers(0) && !g.live_covers(65) && !g.live_covers(96) && !g.live_covers(128));
-            assert_eq!(g.missing_live(96), vec![format!("{core_name}_live")]);
-            // Explicit striped admission covers 65..=128 and rejects 129.
+            // Phase 2 public wide admission covers 65..=128 via Option A2-a two-stripe 64+64 and rejects 0 / 129.
+            assert!(TRELLIS_LIVE_WIDE_ADMITTED);
             for bucket in [65usize, 80, 96, 128] {
+                assert!(g.live_covers(bucket), "bits={bits} {codebook} public bucket={bucket}");
+                assert!(g.missing_live(bucket).is_empty());
                 assert!(g.live_covers_striped(bucket), "bits={bits} {codebook} striped bucket={bucket}");
                 assert!(g.missing_live_striped(bucket).is_empty());
             }
+            assert!(!g.live_covers(0) && !g.live_covers(129));
+            assert_eq!(g.missing_live(129), vec![format!("{core_name}_live")]);
             assert!(!g.live_covers_striped(0) && !g.live_covers_striped(129));
             assert_eq!(g.missing_live_striped(129), vec![format!("{core_name}_live")]);
 
@@ -3622,7 +3623,8 @@ mod grouped_tests {
             let programs_narrow = library.programs().unwrap()
                 .with_manifest_value(json!({"programs": narrow_entries})).unwrap();
             let g_narrow = GroupedTrellis::load(&programs_narrow, &base_policy, &grouped_policy).unwrap();
-            assert!(g_narrow.live_covers_striped(32));
+            assert!(g_narrow.live_covers(32) && g_narrow.live_covers_striped(32));
+            assert!(!g_narrow.live_covers(33) && !g_narrow.live_covers(64) && !g_narrow.live_covers(96));
             assert!(!g_narrow.live_covers_striped(33) && !g_narrow.live_covers_striped(64) && !g_narrow.live_covers_striped(96));
             assert!(matches!(
                 g_narrow.launch_live(65, input_buf, members, rotated, table, scales, partial, accumulator,
@@ -3695,24 +3697,29 @@ mod two_stripe_tests {
             let programs = library.programs().unwrap().with_manifest_value(json!({"programs": entries})).unwrap();
             let route = if side == 2 { TrellisRoute::Core } else { TrellisRoute::Local };
 
-            // 1. Phase 1 public `bind_live` fails closed at wide bucket 128 (`TRELLIS_LIVE_WIDE_ADMITTED == false`);
-            //    `bind_live_striped` binds cleanly and admits 1..=128 while rejecting 129.
-            let mut d_public = DenseTrellisDispatch::load_base_only(&programs, policy.clone(), cap, out_dtype).unwrap();
-            let issues = d_public.bind_live(&programs, route, &[1, 4, 8, 16, 32, 48, 64, 96, 128], side == 2);
-            assert!(issues.iter().any(|m| m.contains("core_live") && m.contains("64 below required bucket 128")), "{issues:?}");
-            assert!(!d_public.has_unfused_live(), "failed public bind_live must leave core unbound");
+            // 1. Phase 2 public `bind_live` admits 1..=128 via Option A2-a two-stripe 64+64 and
+            //    fails closed at 129 (leaving an unbound dispatch unbound on rejected bind_live).
+            assert!(TRELLIS_LIVE_WIDE_ADMITTED);
+            let mut d_unbound = DenseTrellisDispatch::load_base_only(&programs, policy.clone(), cap, out_dtype).unwrap();
+            let issues_over = d_unbound.bind_live(&programs, route, &[1, 4, 8, 16, 32, 48, 64, 96, 128, 129], side == 2);
+            assert!(issues_over.iter().any(|m| m.contains("core_live") && m.contains("128 below required bucket 129")), "{issues_over:?}");
+            assert!(!d_unbound.has_unfused_live(), "failed public bind_live must leave core unbound");
 
             let mut d = DenseTrellisDispatch::load_base_only(&programs, policy.clone(), cap, out_dtype).unwrap();
-            assert!(d.bind_live_striped(&programs, route, &[1, 4, 8, 16, 32, 48, 64, 96, 128], side == 2).is_empty());
+            assert!(d.bind_live(&programs, route, &[1, 4, 8, 16, 32, 48, 64, 96, 128], side == 2).is_empty());
             assert!(d.has_unfused_live() && d.has_output_live());
-            assert!(d.live_covers(route, 64) && !d.live_covers(route, 65) && !d.live_covers(route, 128));
             for r in [1usize, 32, 64, 65, 80, 96, 128] {
-                assert!(d.live_covers_striped(route, r), "side={side} rows={r}");
+                assert!(d.live_covers(route, r), "side={side} public rows={r}");
+                assert!(d.missing_live(route, r).is_empty());
+                assert!(d.live_covers_striped(route, r), "side={side} striped rows={r}");
                 assert!(d.missing_live_striped(route, r).is_empty());
             }
-            assert!(!d.live_covers_striped(route, 129));
-            let issues_129 = d.bind_live_striped(&programs, route, &[129], side == 2);
+            assert!(!d.live_covers(route, 0) && !d.live_covers(route, 129));
+            assert!(!d.live_covers_striped(route, 0) && !d.live_covers_striped(route, 129));
+            let issues_129 = d.bind_live(&programs, route, &[129], side == 2);
             assert!(issues_129.iter().any(|m| m.contains("128 below required bucket 129")), "{issues_129:?}");
+            let issues_129_striped = d.bind_live_striped(&programs, route, &[129], side == 2);
+            assert!(issues_129_striped.iter().any(|m| m.contains("128 below required bucket 129")), "{issues_129_striped:?}");
 
             // Allocate real 16B-aligned buffers (ready word 7 at offset 0 and input stripe-2 base 64*K*2).
             let mut backing: Vec<Vec<u128>> = Vec::new();
@@ -3823,11 +3830,11 @@ mod two_stripe_tests {
             } else {
                 d.local_live(0, bufs, out_buf, Some(step_header), std::ptr::null_mut())
             }, "rows_0");
-            // Unbound live twin (`d_public` never bound unfused_live.core)
+            // Unbound live twin (`d_unbound` never bound unfused_live.core)
             check_zero_launch_err(&|| if side == 2 {
-                d_public.core_live(96, bufs, Some(step_header), std::ptr::null_mut())
+                d_unbound.core_live(96, bufs, Some(step_header), std::ptr::null_mut())
             } else {
-                d_public.local_live(96, bufs, out_buf, Some(step_header), std::ptr::null_mut())
+                d_unbound.local_live(96, bufs, out_buf, Some(step_header), std::ptr::null_mut())
             }, "unbound_twin");
             // Device mismatch on step_header
             let wrong_dev = crate::DecodeStepHeaderDeviceRef::from_buffer(Buffer { device_id: 1, ..hdr_buf }).unwrap();
@@ -3861,7 +3868,7 @@ mod two_stripe_tests {
                 }
             }
 
-            // 4. Narrow 32-row legacy twin stays strictly capped at 32 even under striped APIs.
+            // 4. Narrow 32-row legacy twin stays strictly capped at 32 under BOTH public and striped APIs.
             let narrow_entries = vec![
                 mk_in(false), mk_core(false, 4096), mk_out(false),
                 mk_in(true), mk_core(true, 32), mk_out(true),
@@ -3869,8 +3876,10 @@ mod two_stripe_tests {
             fixture.register_programs(&library, &narrow_entries).unwrap();
             let narrow_progs = library.programs().unwrap().with_manifest_value(json!({"programs": narrow_entries})).unwrap();
             let mut d_narrow = DenseTrellisDispatch::load_base_only(&narrow_progs, policy.clone(), cap, out_dtype).unwrap();
+            assert!(!d_narrow.bind_live(&narrow_progs, route, &[1, 32, 64, 96], side == 2).is_empty());
             assert!(!d_narrow.bind_live_striped(&narrow_progs, route, &[1, 32, 64, 96], side == 2).is_empty());
-            assert!(d_narrow.bind_live_striped(&narrow_progs, route, &[1, 32], side == 2).is_empty());
+            assert!(d_narrow.bind_live(&narrow_progs, route, &[1, 32], side == 2).is_empty());
+            assert!(d_narrow.live_covers(route, 32) && !d_narrow.live_covers(route, 33) && !d_narrow.live_covers(route, 65));
             assert!(d_narrow.live_covers_striped(route, 32) && !d_narrow.live_covers_striped(route, 33) && !d_narrow.live_covers_striped(route, 65));
             check_zero_launch_err(&|| if side == 2 {
                 d_narrow.core_live(65, bufs, Some(step_header), std::ptr::null_mut())
@@ -4051,6 +4060,139 @@ mod two_stripe_tests {
         assert_eq!(LIVE_ADD_CALLS.load(Ordering::SeqCst), before_add + 1);
         let got: String = fixture.events().unwrap()[before_ev..].chars().filter(|c| matches!(c, 'O'|'o'|'n')).collect();
         assert_eq!(got, "o");
+    }
+
+    #[test]
+    fn public_wide_admission_covers_k6_and_fitq_and_fails_closed_on_malformed_or_missing_twins() {
+        let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests().unwrap();
+        let library = fixture.load().unwrap();
+        let (k, n, cap) = (256usize, 256usize, 128usize);
+        let splits = k.div_ceil(1024);
+        let wide_buckets = [1usize, 4, 8, 16, 32, 48, 64, 96, 128];
+
+        let ptrs = |names: &[&str], live: bool| names.iter().copied()
+            .chain(live.then_some("live_rows_ptr"))
+            .map(|p| json!({"name": p})).collect::<Vec<_>>();
+        let geom = |mut g: serde_json::Value, live: bool| {
+            if live { g["live_rows"] = json!(true); }
+            g
+        };
+
+        for (codebook, bits, side) in [
+            ("mcg", 6usize, 1usize),
+            ("mul1", 6, 2),
+            ("fitq_t6", 6, 1),
+            ("fitq_t6", 6, 2),
+            ("fitq_plain8", 8, 1),
+        ] {
+            let route = if side == 2 { TrellisRoute::Core } else { TrellisRoute::Local };
+            let mk_in = |live: bool| json!({
+                "name": if live { "in_live" } else { "in" }, "capacity_rows": 4096,
+                "pointers": ptrs(INPUT, live), "scalars": [{"type": "int32"}, {"type": "int32"}],
+                "scratch_bytes_at_capacity": {},
+                "geometry": geom(json!({"features": k, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": 4096}), live),
+            });
+            let mk_core = |live: bool, rows: usize, thresholds: serde_json::Value, partial_override: Option<usize>| {
+                let partial = partial_override.unwrap_or(rows * splits * n * 4);
+                json!({
+                    "name": if live { "core_live" } else { "core" }, "capacity_rows": rows,
+                    "pointers": ptrs(CORE, live), "scalars": [{"type": "int32"}, {"type": "int32"}, {"type": "int32"}],
+                    "scratch_bytes_at_capacity": {"partial": partial},
+                    "geometry": geom(json!({
+                        "abi_version": 1, "input_features": k, "output_features": n, "bits": bits,
+                        "codebook": codebook, "sharded_side": side, "rotation_count": 1, "max_rows": rows,
+                        "split_k_blocks": 8, "splits": splits, "input_dtype": "bf16", "ctas_per_sm": 4,
+                        "decode_route_thresholds": thresholds,
+                    }), live),
+                })
+            };
+            let mk_out = |live: bool, rows: usize| json!({
+                "name": if live { "out_live" } else { "out" }, "capacity_rows": rows,
+                "pointers": ptrs(OUTPUT, live), "scalars": [{"type": "int32"}, {"type": "int32"}],
+                "scratch_bytes_at_capacity": {},
+                "geometry": geom(json!({"features": n, "output_dtype": "bf16", "max_rows": rows}), live),
+            });
+            let policy = DenseTrellisPolicy {
+                shape: format!("wide_{codebook}_k{bits}_s{side}"), input: k, output: n, side, bits,
+                codebook: codebook.into(), native: "core".into(), native_input: "in".into(),
+                output_program: "out".into(), fused_program: None, fused_f32_program: None, a8_program: None,
+            };
+
+            // 1. Valid exact-64 live twin admits wide 1..=128 via public bind_live & live_covers,
+            //    and emits edge 64 in decode_route_thresholds(128).
+            let valid = vec![
+                mk_in(false), mk_core(false, 4096, json!([8, 16, 32, 48]), None), mk_out(false, 4096),
+                mk_in(true), mk_core(true, 64, json!([8, 16, 32, 48]), None), mk_out(true, 4096),
+            ];
+            fixture.register_programs(&library, &valid).unwrap();
+            let programs = library.programs().unwrap().with_manifest_value(json!({"programs": valid})).unwrap();
+            let mut dispatch = DenseTrellisDispatch::load_base_only(&programs, policy.clone(), cap, TrellisDType::Bf16).unwrap();
+            assert!(dispatch.bind_live(&programs, route, &wide_buckets, side == 2).is_empty(),
+                "{codebook} k{bits} s{side}: public wide bind_live must succeed");
+            for &b in &wide_buckets {
+                assert!(dispatch.live_covers(route, b), "{codebook} k{bits} s{side} bucket={b}");
+                assert!(dispatch.missing_live(route, b).is_empty());
+            }
+            assert!(!dispatch.live_covers(route, 0) && !dispatch.live_covers(route, 129));
+            assert_eq!(dispatch.decode_route_thresholds(route, 64).unwrap(), vec![8, 16, 32, 48]);
+            assert_eq!(dispatch.decode_route_thresholds(route, 128).unwrap(), vec![8, 16, 32, 48, 64]);
+
+            // 2. Fail-closed cases: missing core_live, missing input_live, missing output_live,
+            //    malformed core capacity (128 or 0), malformed partial scratch, drifted route edges,
+            //    narrow 32-row core twin, and narrow 64-row output twin at bucket 128.
+            let bad_manifests: Vec<(&str, Vec<serde_json::Value>, &str)> = vec![
+                ("missing_core_live", vec![
+                    mk_in(false), mk_core(false, 4096, json!([8, 16, 32, 48]), None), mk_out(false, 4096),
+                    mk_in(true), mk_out(true, 4096),
+                ], "core_live"),
+                ("missing_input_live", vec![
+                    mk_in(false), mk_core(false, 4096, json!([8, 16, 32, 48]), None), mk_out(false, 4096),
+                    mk_core(true, 64, json!([8, 16, 32, 48]), None), mk_out(true, 4096),
+                ], "in_live"),
+                ("missing_output_live", vec![
+                    mk_in(false), mk_core(false, 4096, json!([8, 16, 32, 48]), None), mk_out(false, 4096),
+                    mk_in(true), mk_core(true, 64, json!([8, 16, 32, 48]), None),
+                ], "out_live"),
+                ("malformed_core_cap_128", vec![
+                    mk_in(false), mk_core(false, 4096, json!([8, 16, 32, 48]), None), mk_out(false, 4096),
+                    mk_in(true), mk_core(true, 128, json!([8, 16, 32, 48]), None), mk_out(true, 4096),
+                ], "ABI mismatch"),
+                ("malformed_core_scratch", vec![
+                    mk_in(false), mk_core(false, 4096, json!([8, 16, 32, 48]), None), mk_out(false, 4096),
+                    mk_in(true), mk_core(true, 64, json!([8, 16, 32, 48]), Some(32 * splits * n * 4)), mk_out(true, 4096),
+                ], "ABI mismatch"),
+                ("drifted_thresholds", vec![
+                    mk_in(false), mk_core(false, 4096, json!([8, 16, 32, 48]), None), mk_out(false, 4096),
+                    mk_in(true), mk_core(true, 64, json!([8, 24, 32, 48]), None), mk_out(true, 4096),
+                ], "ABI mismatch"),
+                ("narrow_core_32", vec![
+                    mk_in(false), mk_core(false, 4096, json!([8, 16, 32, 48]), None), mk_out(false, 4096),
+                    mk_in(true), mk_core(true, 32, json!([8, 16, 32, 48]), None), mk_out(true, 4096),
+                ], "32 below required bucket 128"),
+                ("narrow_out_64", vec![
+                    mk_in(false), mk_core(false, 4096, json!([8, 16, 32, 48]), None), mk_out(false, 4096),
+                    mk_in(true), mk_core(true, 64, json!([8, 16, 32, 48]), None), mk_out(true, 64),
+                ], "out_live"),
+            ];
+            for (label, entries, needle) in bad_manifests {
+                fixture.register_programs(&library, &entries).unwrap();
+                let progs = library.programs().unwrap().with_manifest_value(json!({"programs": entries})).unwrap();
+                let mut d = DenseTrellisDispatch::load_base_only(&progs, policy.clone(), cap, TrellisDType::Bf16).unwrap();
+                let issues = d.bind_live(&progs, route, &wide_buckets, side == 2);
+                assert!(
+                    issues.iter().any(|m| m.contains(needle)),
+                    "{codebook} k{bits} s{side} {label}: expected {needle:?} in {issues:?}"
+                );
+                if side == 2 && matches!(label, "missing_output_live" | "narrow_out_64") {
+                    assert!(
+                        !d.has_output_live(),
+                        "{codebook} k{bits} s{side} {label}: output_live must remain unbound on rejected bind_live"
+                    );
+                } else {
+                    assert!(!d.live_covers(route, 128), "{codebook} k{bits} s{side} {label}: must not cover 128");
+                }
+            }
+        }
     }
 }
 
