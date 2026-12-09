@@ -25,3 +25,6 @@ pub(crate) mod startup;
 pub(crate) mod verify;
 pub(crate) mod verify_target;
 pub(crate) mod weights;
+
+#[cfg(test)]
+mod bms_qualification;

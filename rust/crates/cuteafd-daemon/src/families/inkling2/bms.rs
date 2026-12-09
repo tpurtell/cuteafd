@@ -34,6 +34,26 @@ pub(crate) struct RankBms<'a> {
     upload_id: String,
     base_mark_bytes: usize,
     mark_bytes: usize,
+    #[cfg(test)]
+    qualification_trace: std::cell::RefCell<Option<Vec<QualificationEvent>>>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum QualificationEvent {
+    Writer { layer: usize, rows: usize },
+    Seal { site: crate::shared::bms_seal::SealSite, seals: Vec<BmsSeal> },
+}
+
+#[cfg(test)]
+impl BmsPageSealer for RankBms<'_> {
+    fn seal(&self, site: crate::shared::bms_seal::SealSite, seals: &[BmsSeal]) -> Result<()> {
+        self.sealer.seal(site, seals)?;
+        if let Some(events) = self.qualification_trace.borrow_mut().as_mut() {
+            events.push(QualificationEvent::Seal { site, seals: seals.to_vec() });
+        }
+        Ok(())
+    }
 }
 
 impl<'a> RankBms<'a> {
@@ -114,7 +134,8 @@ impl<'a> RankBms<'a> {
             && planned.bytes == upload.bytes as u64 && upload.bytes == list.buffer.bytes,
             "Inkling BMS seal-list pinned mirror differs from planned payload");
         Ok(Self {sealer:ProgramSealer::new(vec![rank]),stream,plan,staging,rows,list,
-            rank:candidate.rank,owner_ids,upload_id,base_mark_bytes:candidate.base_mark_bytes,mark_bytes:candidate.mark_bytes})
+            rank:candidate.rank,owner_ids,upload_id,base_mark_bytes:candidate.base_mark_bytes,mark_bytes:candidate.mark_bytes,
+            #[cfg(test)] qualification_trace:std::cell::RefCell::new(None)})
     }
 
     /// Inventory only this owner's independent allocations. The cache
@@ -160,10 +181,36 @@ impl<'a> RankBms<'a> {
         Ok((view(self.staging.buffer,span.start,span.len())?,self.rows.buffer))
     }
 
-    pub fn sealer(&self) -> &dyn BmsPageSealer { &self.sealer }
+    pub fn sealer(&self) -> &dyn BmsPageSealer {
+        #[cfg(test)] { self }
+        #[cfg(not(test))] { &self.sealer }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_qualification_trace(&self) {
+        *self.qualification_trace.borrow_mut() = Some(Vec::new());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn qualification_trace(&self) -> Result<Vec<QualificationEvent>> {
+        self.qualification_trace.borrow_mut().take().context("BMS qualification trace not started")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn qualification_writer(&self, layer: usize, rows: usize) {
+        if let Some(events) = self.qualification_trace.borrow_mut().as_mut() {
+            events.push(QualificationEvent::Writer { layer, rows });
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn qualification_stage(&self, slot: usize) -> Result<Buffer> {
+        let span = self.plan.staging_slot(slot)?;
+        view(self.staging.buffer, span.start, span.len())
+    }
 
     pub fn seal_commits(&self, seals: &[BmsSeal]) -> Result<()> {
-        seal_commits(&self.sealer,seals)
+        seal_commits(self.sealer(),seals)
     }
 
     /// # Safety

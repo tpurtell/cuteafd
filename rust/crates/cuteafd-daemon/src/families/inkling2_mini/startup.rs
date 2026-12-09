@@ -294,7 +294,7 @@ pub(crate) struct PrivateRuntime<'a> {
 /// Create the exact relative-to-absolute BMS units in at most four-unit
 /// bursts; the Mini retained upload arena holds only four token+metadata
 /// pairs. The schedule is checked before the first real producer is issued.
-fn private_prefill_bursts(start: usize, span: usize, unit_rows: usize, visits: usize)
+pub(super) fn private_prefill_bursts(start: usize, span: usize, unit_rows: usize, visits: usize)
     -> Result<Vec<Vec<crate::shared::prefill_pipeline::Unit>>> {
     use crate::shared::{bms_seal::call_units,prefill_pipeline::UnitSegment};
     let end = start.checked_add(span).context("Mini BMS private prefill extent overflow")?;
