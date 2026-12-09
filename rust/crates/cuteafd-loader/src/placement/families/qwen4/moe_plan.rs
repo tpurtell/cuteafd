@@ -3507,8 +3507,12 @@ pub(crate) mod tests {
             || anyhow::bail!("bad receipt"), || unreachable!()).is_err());
         assert!(live_core_reason(&shape, M::Auto, true, true, true,
             || Ok(R::Qualified), || anyhow::bail!("invalid reserve")).is_err());
-        shape.kv_format = GqaRowServingLayout::ALL.iter().copied().find(|layout| layout.bms_layout().is_some()).unwrap();
-        assert_eq!(model.resolve_live_core(&mut shape, M::Auto, true, true, &expert, &core)?, R::BmsUnqualified);
+        // ALL is the default legacy layout set, not the opt-in BMS layouts.
+        for layout in [GqaRowServingLayout::I4m, GqaRowServingLayout::I8I4m] {
+            shape.kv_format = layout;
+            assert_eq!(model.resolve_live_core(&mut shape, M::Auto, true, true, &expert, &core)?, R::BmsUnqualified);
+            assert!(model.resolve_live_core(&mut shape, M::On, true, true, &expert, &core).is_err());
+        }
         shape.graphs = false;
         assert_eq!(model.resolve_live_core(&mut shape, M::Auto, true, true, &expert, &core)?, R::GraphsDisabled);
         Ok(())
