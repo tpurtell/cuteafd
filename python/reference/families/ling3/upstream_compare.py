@@ -219,7 +219,8 @@ class UpstreamExact(UpstreamFp8):
 
     def __call__(self, x, weight, bias=None):
         import torch.nn.functional as F
-        x = model.bf16(x.float())
+        if not getattr(x, "upstream_f32", False):      # a fused activation hands over F32 (see exact_arithmetic)
+            x = model.bf16(x.float())
         requantized = self.requantized(weight)
         if requantized is None:
             out = self.base(x, weight, bias)
@@ -233,21 +234,30 @@ class exact_arithmetic:
     rotation with their kernels' rounding. Operators the backend runs in F32 (norms, gates, the KDA and attention kernels' outer
     arithmetic) stay F32; their BF16 storage is the next linear's input rounding."""
 
-    def __init__(self, *, swiglu_f32_once: bool = False):
-        """``swiglu_f32_once`` uses the step kernel's rounding (F32, rounded once) for every SwiGLU, with or
-        without a limit: the routed experts' fused kernel is compared under both rounding styles."""
-        self.swiglu_f32_once = swiglu_f32_once
+    def __init__(self, *, swiglu: str = "kernel"):
+        """``swiglu`` selects the rounding of every SwiGLU in the context, to measure which one the routed
+        experts' fused kernel uses: "kernel" (the plain kernel's BF16 arithmetic, or the step kernel's F32
+        rounded once when a limit is configured), "f32_once" (the step kernel's rounding always), or
+        "fused_fp8" (an unlimited SwiGLU stays F32 and goes straight into the next linear's FP8 input
+        quantization, with no BF16 storage in between)."""
+        if swiglu not in ("kernel", "f32_once", "fused_fp8"):
+            raise ValueError(f"unknown SwiGLU rounding {swiglu!r}")
+        self.style = swiglu
 
     def __enter__(self):
         import torch
         self.previous = model.linear, model.swiglu, model.rotate
-        plain, once = model.swiglu, self.swiglu_f32_once
+        plain, style = model.swiglu, self.style
 
         def swiglu(gate, up, limit):
             model.swiglu = plain          # ``upstream_swiglu`` calls the reference formula itself
             try:
-                return upstream_swiglu(gate.to(torch.bfloat16), up.to(torch.bfloat16), limit,
-                                       once or limit is not None).float()
+                gate, up = gate.to(torch.bfloat16), up.to(torch.bfloat16)
+                if style == "fused_fp8" and limit is None:
+                    out = plain(gate.float(), up.float(), None)
+                    out.upstream_f32 = True       # the next linear quantizes this F32 value directly
+                    return out
+                return upstream_swiglu(gate, up, limit, style == "f32_once" or limit is not None).float()
             finally:
                 model.swiglu = swiglu
         model.linear, model.swiglu = UpstreamExact(model.linear), swiglu
@@ -779,9 +789,10 @@ class Runner:
                 routed_limit, shared_limit = c.swiglu_limits(layer, n.swiglu_limit)
                 ids, probs = model.route(x2, w, c)
                 shared = model.mlp(x2, w, "mlp.shared_experts.", shared_limit)
-                with exact_arithmetic(swiglu_f32_once=True):
-                    routed = model.routed_experts(x2, ids, probs, w["experts"], c, routed_limit)
-                add("exact.mlp", "routed_swiglu=f32_once", routed + shared, mlp_up)
+                for style in ("f32_once", "fused_fp8"):
+                    with exact_arithmetic(swiglu=style):
+                        routed = model.routed_experts(x2, ids, probs, w["experts"], c, routed_limit)
+                    add("exact.mlp", f"routed_swiglu={style}", routed + shared, mlp_up)
             # the whole layer: upstream keeps the residual stream in BF16 and its norms read the rounded sums
             total = model.bf16(hidden)
             mid = model.bf16(total + model.bf16(attention(model.bf16(
