@@ -607,3 +607,29 @@ def test_official_arm_reaches_router_attention_and_head(monkeypatch):
     calls.clear()
     model.lm_head_logits(x, outer, tiled=False)
     assert calls == [(150, c.hidden_size)]
+
+
+@container
+def test_recorded_numerics_round_trip_through_golden_meta(tmp_path):
+    chosen = sources.Numerics(kda_beta="bf16", mla_softmax_scale=0.07, kda_l2_eps=1e-5)
+    family = golden.Family.__new__(golden.Family)
+    family.numerics = chosen
+    meta = json.loads(json.dumps({**family.golden_meta(), "source_pin": family.provenance()}))
+    assert golden.recorded_numerics(meta) == chosen
+    for name, value in (("kda_beta", "f32"), ("kda_l2_eps", 1e-6)):
+        bad = json.loads(json.dumps(meta))
+        bad["open_decisions"]["numerics"][name] = value
+        with pytest.raises(ValueError, match="digest"):
+            golden.recorded_numerics(bad)
+    missing = json.loads(json.dumps(meta))
+    del missing["open_decisions"]["numerics"]["mtp_concat"]
+    with pytest.raises(ValueError, match="full selected numerics"):
+        golden.recorded_numerics(missing)
+    invalid = json.loads(json.dumps(meta))
+    invalid["open_decisions"]["numerics"]["kda_beta"] = "f16"
+    with pytest.raises(ValueError):
+        golden.recorded_numerics(invalid)
+    pin = json.loads(json.dumps(meta))
+    pin["source_pin"][golden.NUMERICS_PIN] = golden.numerics_digest(sources.Numerics())
+    with pytest.raises(ValueError, match="digest"):
+        golden.recorded_numerics(pin)
