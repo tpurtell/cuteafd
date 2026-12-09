@@ -493,11 +493,14 @@ class Adapter:
         return [torch.tensor(record["input_ids"][-PROBE_TOKENS:]) for record in records[:PROBES]]
 
     def preflight_units(self):
-        """The shortest causal prefix that reaches every (attention, MLP) kind. ``head`` and the MTP
-        layer compute nothing and are left out; the SwiGLU-limited layers lie past any short prefix."""
+        """The shortest causal prefix that reaches every layer kind: attention, dense or routed MLP,
+        and which SwiGLU limits (routed, shared) act under the numerics in force, so a clamped layer
+        is compared with the whole-layer forward too. ``head`` and the MTP layer compute nothing and
+        are left out. On the release the first clamped layer is late, so the prefix is long."""
         c, kinds, last = self.config, set(), 0
         for index in range(self.layers):
-            kind = (c.is_mla(index), c.is_moe(index))
+            routed, shared = c.swiglu_limits(index, self.numerics.swiglu_limit) if c.is_moe(index) else (None, None)
+            kind = (c.is_mla(index), c.is_moe(index), routed is not None, shared is not None)
             if kind not in kinds:
                 kinds.add(kind)
                 last = index
