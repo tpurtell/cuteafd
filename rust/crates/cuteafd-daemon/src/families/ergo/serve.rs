@@ -785,6 +785,7 @@ pub(super) fn with_runtime<T>(
         graph_programs: graph_programs.as_deref(),
         graph_physical_sms: Some(graph_physical_sms),
         target_mount,
+        draft: None,
     }
     .prepare()?;
     let admitted = prepared.admit(fit::production_request(

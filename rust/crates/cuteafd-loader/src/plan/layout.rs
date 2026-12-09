@@ -221,6 +221,11 @@ pub struct LayoutOptions {
     pub step5_kv: crate::serving_capacity::step5::Step5KvFormats,
     pub muse_kv: crate::families::muse_spark::cache::MuseKvFormats,
     pub ergo_kv: crate::families::ergo::cache::ErgoKvFormats,
+    /// Ergo's dSpark drafter (`SPECULATOR=dspark`), charged on the head rank.
+    pub ergo_drafter_snapshot: Option<std::path::PathBuf>,
+    pub ergo_draft_kv: cuteafd_core::GqaPlaneKvLayout,
+    /// `SPECULATOR_FP8=on`: FP8 drafter body projections.
+    pub ergo_draft_fp8: bool,
     pub inkling_swa_kv: cuteafd_core::GqaRowServingLayout,
     pub inkling_kv: cuteafd_core::GqaRowServingLayout,
     /// Plan the same Qwen prefill arithmetic that serving uses.
@@ -440,6 +445,9 @@ impl Default for LayoutOptions {
             step5_kv: crate::plan::families::step5::DEFAULT_KV.into(),
             muse_kv: crate::families::muse_spark::cache::MuseKvFormats::DEFAULT,
             ergo_kv: crate::families::ergo::cache::ErgoKvFormats::DEFAULT,
+            ergo_drafter_snapshot: None,
+            ergo_draft_kv: cuteafd_core::GqaPlaneKvLayout::Fp8,
+            ergo_draft_fp8: false,
             inkling_swa_kv: crate::families::inkling2::DEFAULT_SWA_KV,
             inkling_kv: crate::families::inkling2::DEFAULT_KV,
             qwen_exact_packing: false,

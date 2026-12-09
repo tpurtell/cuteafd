@@ -1,0 +1,161 @@
+//! The Ergo dSpark drafter's device owners (#530): the whole shared block
+//! drafter on the head rank (the TP1 RTX, or GPU1 of a TP2 pair beside the
+//! vocabulary head), its draft K/V joined into the target pool's per-page
+//! stride, and Ergo's own tap and input staging. Every owner is named once,
+//! sized from the shared runtime layout, and charged on its actual rank.
+use crate::formats::block_dspark::{BlockDsparkConfig, BlockDsparkRuntimeLayout, DraftStorage};
+use crate::families::glm5::draft_representation::GlmDraftRepresentation;
+use crate::families::ergo::ErgoConfig;
+use anyhow::{ensure, Context, Result};
+use std::path::Path;
+
+/// Draft steps run at most this many sequences; larger batches chunk.
+pub const DRAFT_BATCH: usize = 16;
+/// Target layers whose joined residual the drafter reads (checkpoint order).
+pub const TAP_LAYERS: [usize; 5] = [1, 16, 31, 46, 61];
+
+/// The draft batch a launch admits: `min(CONCURRENCY, 16)`.
+pub fn draft_batch(slots: usize) -> usize {
+    slots.min(DRAFT_BATCH)
+}
+
+/// The drafter's home: the rank that holds the vocabulary head.
+pub fn home(gpus: usize) -> Result<u8> {
+    ensure!(matches!(gpus, 1 | 2), "Ergo drafter needs one or two RTX ranks");
+    Ok(u8::try_from(gpus - 1)?)
+}
+
+/// What the launch asks the drafter to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DraftRequest {
+    pub gpus: usize,
+    pub slots: usize,
+    pub sms: usize,
+    /// Served context: the paged draft pool's per-request limit.
+    pub context: usize,
+    pub unit_rows: usize,
+    pub waves: usize,
+    pub decode_rows: usize,
+    pub kv_cache: cuteafd_core::GqaPlaneKvLayout,
+    /// `SPECULATOR_FP8`: FP8 body projections (fc, Markov and norms stay BF16).
+    pub fp8: bool,
+}
+
+/// The drafter's owners, in the order the engine allocates them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DraftOwners {
+    pub home: u8,
+    /// `ergo.draft.weights`: the drafter's own weight arena.
+    pub weights: u64,
+    /// `ergo.draft.kv.<layer>.<k|v>`: bytes of each K and V plane per 64-row target page.
+    pub kv_planes: Vec<u64>,
+    /// `ergo.draft.page_tables`: the rebased per-sequence page tables.
+    pub page_tables: u64,
+    /// `ergo.draft.workspace.<name>`: the shared drafter's runtime buffers.
+    pub workspace: Vec<(String, u64)>,
+    /// Pinned host landing of draft tokens and confidence.
+    pub landing: u64,
+    /// `ergo.draft.workspace.staging.<name>`: the drafter's ordered H2D staging,
+    /// each sized to its destination on first upload.
+    pub staging: Vec<(String, u64)>,
+    /// `ergo.draft.taps.prefill[w]`: one per prefill wave.
+    pub taps_prefill: Vec<u64>,
+    /// `ergo.draft.taps.decode`: the only tap owner decode/verify graphs read.
+    pub taps_decode: u64,
+    /// `ergo.draft.input.<name>`: draft input gather on the embedding rank (GPU 0).
+    pub input: Vec<(String, u64)>,
+    /// Pinned ordered upload of the draft input token IDs.
+    pub input_upload: u64,
+}
+
+impl DraftOwners {
+    /// Bytes of one drafter page (`DraftPagePool` page of 64 rows) over every plane.
+    pub fn page_bytes(&self) -> u64 {
+        self.kv_planes.iter().sum()
+    }
+
+    /// Owners of `snapshot` under `request`, from the shared runtime layout.
+    pub fn from_snapshot(snapshot: &Path, target: &ErgoConfig, request: DraftRequest) -> Result<Self> {
+        let config = BlockDsparkConfig::read(snapshot)?;
+        let window = config.window.context("Ergo dSpark declares a sliding window")?;
+        let representation = if request.fp8 { GlmDraftRepresentation::Fp8Only } else { GlmDraftRepresentation::Bf16Only };
+        let storage = DraftStorage::Paged { context_limit: request.context, window: Some(window) };
+        let layout = BlockDsparkRuntimeLayout::with_storage(snapshot, request.slots, draft_batch(request.slots),
+            request.sms, "ergo/dspark", request.kv_cache, representation, storage, super::PAGE_ROWS as usize)?;
+        Self::from_layout(&layout, target, request)
+    }
+
+    pub fn from_layout(layout: &BlockDsparkRuntimeLayout, target: &ErgoConfig, request: DraftRequest) -> Result<Self> {
+        let config = &layout.config;
+        ensure!(config.hidden == target.hidden && config.vocab == target.vocab_size,
+            "Ergo dSpark hidden/vocabulary {}/{} differ from the target {}/{}", config.hidden, config.vocab,
+            target.hidden, target.vocab_size);
+        ensure!(config.taps == TAP_LAYERS && config.block > 0,
+            "Ergo dSpark taps {:?} differ from LayerExit{TAP_LAYERS:?}", config.taps);
+        ensure!(request.unit_rows > 0 && (1..=3).contains(&request.waves) && request.decode_rows > 0,
+            "Ergo dSpark tap owners need admitted unit, wave and decode rows");
+        let plane = (super::PAGE_ROWS as usize)
+            .checked_mul(request.kv_cache.plane_record_bytes(config.kv_heads, config.head_dim))
+            .context("Ergo draft page overflow")? as u64;
+        let kv_planes = vec![plane; config.layers.checked_mul(2).context("Ergo draft planes overflow")?];
+        let mut page_tables = None;
+        let mut workspace = Vec::new();
+        for (name, bytes) in &layout.buffers {
+            if name.ends_with(".k_ring") || name.ends_with(".v_ring") { continue; }
+            if name == "context.page-table" { page_tables = Some(*bytes as u64); continue; }
+            workspace.push((name.clone(), *bytes as u64));
+        }
+        let page_tables = page_tables.context("Ergo paged drafter layout has no page table owner")?;
+        let row = config.taps.len().checked_mul(config.hidden).and_then(|n| n.checked_mul(2))
+            .context("Ergo tap row overflow")?;
+        let tap = |rows: usize| rows.checked_mul(row).map(|n| n as u64).context("Ergo tap owner overflow");
+        let batch = draft_batch(request.slots);
+        let rows = batch.checked_mul(config.block).context("Ergo draft rows overflow")?;
+        const TAP_ROWS: u64 = 2048;
+        let staging = [("page-table", page_tables), ("positions", rows as u64 * 8),
+            ("tables", batch as u64 * 12), ("anchors", batch as u64 * 4),
+            ("context-positions", TAP_ROWS * 8), ("context-slots", TAP_ROWS * 4)]
+            .map(|(name, bytes)| (name.to_owned(), bytes.max(256))).to_vec();
+        let hidden = config.hidden;
+        let mut input = vec![
+            ("ids".to_owned(), (rows * 4).max(256) as u64),
+            ("f32".to_owned(), rows.checked_mul(hidden * 4).context("Ergo draft input overflow")? as u64),
+        ];
+        if request.gpus == 2 {
+            input.push(("bf16".to_owned(), (rows * hidden * 2) as u64));
+        }
+        Ok(Self {
+            home: home(request.gpus)?,
+            weights: layout.weights.bytes() as u64,
+            kv_planes,
+            page_tables,
+            workspace,
+            landing: layout.host_landing as u64,
+            staging,
+            taps_prefill: (0..request.waves).map(|_| tap(request.unit_rows)).collect::<Result<_>>()?,
+            taps_decode: tap(request.decode_rows)?,
+            input,
+            input_upload: (rows * 4).max(256) as u64,
+        })
+    }
+}
+
+/// Per-rank bytes of one 64-row pool page: the target's records, plus the
+/// drafter's K/V planes on its home rank (the draft pool shares the token budget).
+pub fn pool_unit_bytes(cache: &crate::families::ergo::cache::ErgoCacheLayout, draft: Option<&DraftOwners>) -> Vec<u64> {
+    cache.geometry.ranks.iter().enumerate().map(|(rank, geometry)| geometry.persistent_unit_bytes
+        + draft.filter(|draft| usize::from(draft.home) == rank).map_or(0, DraftOwners::page_bytes)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draft_batch_chunks_at_sixteen_and_home_is_the_head_rank() {
+        assert_eq!([1, 4, 16, 17, 64].map(draft_batch), [1, 4, 16, 16, 16]);
+        assert_eq!(home(1).unwrap(), 0);
+        assert_eq!(home(2).unwrap(), 1);
+        assert!(home(3).is_err());
+    }
+}

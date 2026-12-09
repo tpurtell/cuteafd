@@ -600,6 +600,13 @@ fn resolve_settings(args: &mut PlanArgs, family: &str, cfg: &std::collections::B
     if family == "hy4" && args.kv.mla != cuteafd_core::MlaKvLayout::Fp8 {
         resolved.insert("mla_kv_cache".into(), setting(defaults::selected(Some(args.kv.mla.label()), None, "", "")));
     }
+    if family == "ergo" && args.draft_fp8.is_none() {
+        // SPECULATOR_FP8: auto and off keep the drafter's BF16 checkpoint body.
+        args.draft_fp8 = match cfg.get("SPECULATOR_FP8").map(String::as_str) {
+            Some("on") => Some(true), Some("off") | Some("auto") | Some("") | None => Some(false),
+            _ => anyhow::bail!("SPECULATOR_FP8 must be auto, on or off"),
+        };
+    }
     if family == "kimi_k3" {
         if args.draft_fp8.is_none() {
             args.draft_fp8 = match cfg.get("SPECULATOR_FP8").map(String::as_str) {
@@ -844,6 +851,7 @@ pub(crate) struct PlanKv {
     pub(crate) inkling: cuteafd_core::GqaRowServingLayout,
     pub(crate) muse: cuteafd_loader::families::muse_spark::cache::MuseKvFormats,
     pub(crate) ergo: cuteafd_loader::families::ergo::cache::ErgoKvFormats,
+    pub(crate) ergo_draft: cuteafd_core::GqaPlaneKvLayout,
     pub(crate) windowed_draft: Option<cuteafd_core::WindowedPlaneKvLayout>,
     pub(crate) mimo_draft: cuteafd_core::WindowedPlaneKvLayout,
     pub(crate) mimo: cuteafd_loader::families::mimo_v2::MimoKvFormats,
@@ -858,6 +866,7 @@ impl Default for PlanKv {
             step5: layout.step5_kv,
             inkling_swa: layout.inkling_swa_kv, inkling: layout.inkling_kv, muse: layout.muse_kv,
             ergo: layout.ergo_kv,
+            ergo_draft: layout.ergo_draft_kv,
             windowed_draft: layout.windowed_draft_kv,
             mimo_draft: layout.mimo_draft_kv,
             mimo: cuteafd_loader::families::mimo_v2::MimoKvFormats { full: layout.mimo_full_kv, sliding: layout.mimo_swa_kv } }
@@ -880,7 +889,8 @@ fn kv_cache_keys(family: &str) -> &'static [&'static str] {
         "hy4_flash" => &[MLA_KV_CACHE, SWA_KV_CACHE],
         "qwen4" | "qwen4_moe" => &[GQA_KV_CACHE],
         "qwen3_5" | "minimax_m3" => &[GQA_KV_CACHE, DRAFT_KV_CACHE],
-        "step5" | "ergo" | "lfm3" => &[GQA_KV_CACHE, SWA_KV_CACHE],
+        "step5" | "lfm3" => &[GQA_KV_CACHE, SWA_KV_CACHE],
+        "ergo" => &[GQA_KV_CACHE, SWA_KV_CACHE, DRAFT_KV_CACHE],
         "muse_spark" | "inkling2" | "inkling2_mini" | "mimo_v2" => &[GQA_KV_CACHE, SWA_KV_CACHE, DRAFT_KV_CACHE],
         _ => &[],
     }
@@ -1104,6 +1114,11 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
             }
         }
         "kimi_k3" => resolve_kimi_draft_kv(args, cfg, serving.kimi)?,
+        // Ergo's paged dSpark K/V: fp8 (default), bf16 or i8.
+        "ergo" => {
+            resolve_draft_kv_config(args, family, cfg)?;
+            args.kv.ergo_draft = if draft { args.draft_kv_cache } else { cuteafd_core::GqaPlaneKvLayout::Fp8 };
+        }
         _ if keys.contains(&DRAFT_KV_CACHE) => resolve_draft_kv_config(args, family, cfg)?,
         _ => {}
     }
@@ -1568,6 +1583,15 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
             let resolved = file_args(args.clone(), &snapshot)?;
             layout.muse_drafter_snapshot = Some(resolved.drafter_snapshot
                 .context("Muse Spark DFlash2 planning requires its checkpoint")?);
+        }
+        if family == "ergo" {
+            layout.ergo_draft_kv = args.kv.ergo_draft;
+            layout.ergo_draft_fp8 = args.draft_fp8.unwrap_or(false);
+            if args.speculator != "off" {
+                anyhow::ensure!(args.speculator == "dspark" && args.drafter_snapshot.is_some(),
+                    "Ergo speculation requires --speculator dspark --drafter-snapshot SNAPSHOT");
+                layout.ergo_drafter_snapshot = args.drafter_snapshot.clone();
+            }
         }
         if family == "kimi_k3" && args.speculator != "off" {
             anyhow::ensure!(matches!(args.speculator.as_str(),"dflash2"|"dspark") && args.drafter_snapshot.is_some(),
@@ -3141,7 +3165,7 @@ mod tests {
             ("kimi_k3", "GQA_KV_CACHE"), ("kimi_k3", "SWA_KV_CACHE"), ("hy4", "SWA_KV_CACHE"), ("hy4", "DRAFT_KV_CACHE"),
             ("hy4_flash", "GQA_KV_CACHE"), ("qwen4", "MLA_KV_CACHE"), ("qwen4", "SWA_KV_CACHE"), ("qwen4", "DRAFT_KV_CACHE"),
             ("qwen3_5", "SWA_KV_CACHE"), ("minimax_m3", "SWA_KV_CACHE"), ("minimax_m3", "MLA_KV_CACHE"),
-            ("step5", "MLA_KV_CACHE"), ("step5", "DRAFT_KV_CACHE"), ("ergo", "MLA_KV_CACHE"), ("ergo", "DRAFT_KV_CACHE"), ("muse_spark", "MLA_KV_CACHE"),
+            ("step5", "MLA_KV_CACHE"), ("step5", "DRAFT_KV_CACHE"), ("ergo", "MLA_KV_CACHE"), ("muse_spark", "MLA_KV_CACHE"),
             ("inkling2", "MLA_KV_CACHE"), ("mimo_v2", "MLA_KV_CACHE"), ("deepseek_v4", "MLA_KV_CACHE"),
             ("deepseek_v41", "GQA_KV_CACHE"), ("deepseek_v41", "DRAFT_KV_CACHE")] {
             let error = refused(family, &[(key, "fp8")]);
@@ -4784,7 +4808,7 @@ mod tests {
                     let native_gqa = matches!(family, "qwen4" | "qwen3_5" | "minimax_m3" | "inkling2" | "inkling2_mini")
                         && key == GQA_KV_CACHE && label.parse::<cuteafd_core::GqaRowServingLayout>().is_ok();
                     let inkling_ring = matches!(family, "inkling2" | "inkling2_mini") && key == SWA_KV_CACHE && label == "i8";
-                    let draft_plane = matches!(family, "inkling2" | "inkling2_mini" | "qwen3_5") && key == DRAFT_KV_CACHE && label == "i8";
+                    let draft_plane = matches!(family, "inkling2" | "inkling2_mini" | "qwen3_5" | "ergo") && key == DRAFT_KV_CACHE && label == "i8";
                     if native_gqa || inkling_ring || draft_plane || p3c_selects(family, key, label) {
                         assert!(result.is_ok(), "{family} {key}={label}: {result:?}");
                     } else if k2_selects(family, key, label) {
@@ -6842,12 +6866,17 @@ mod tests {
         };
         run_cli(&["--gqa-kv-cache", "bf16", "--swa-kv-cache", "i8"]).unwrap();
         run_cli(&["--gqa-kv-cache", "i8", "--swa-kv-cache", "fp8"]).unwrap();
+        // The dSpark ring key applies (fp8 default, bf16, i8); without a drafter it charges nothing.
+        run_cli(&["--draft-kv-cache", "bf16"]).unwrap();
+        run_cli(&["--draft-kv-cache", "i8"]).unwrap();
         for bad in [
             &["--gqa-kv-cache", "i4"][..],
             &["--gqa-kv-cache", "i8:i4"][..],
             &["--swa-kv-cache", "i4"][..],
             &["--mla-kv-cache", "fp8"][..],
-            &["--draft-kv-cache", "fp8"][..],
+            &["--draft-kv-cache", "i4"][..],
+            // Speculation needs the drafter checkpoint the launcher resolves.
+            &["--speculator", "dspark"][..],
         ] {
             assert!(run_cli(bad).is_err(), "Ergo CLI plan should refuse {bad:?}");
         }

@@ -12,6 +12,7 @@ use cuteafd_core::memory_layout::{Basis, Category};
 
 pub mod admission;
 pub use admission::*;
+pub mod draft;
 
 pub const PAGE_ROWS: u64 = 64;
 /// Prefill transport endpoints: one persistent shared link.
