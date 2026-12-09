@@ -53,7 +53,7 @@ impl<'e, 'a> DensePrefix<'e, 'a> {
         ensure!(target.prefix_arena.as_ref().map_or(0, |arena| arena.buffer.bytes)
             + target.peer.as_ref().and_then(|peer| peer.prefix.as_ref()).map_or(0, |arena| arena.buffer.bytes)
             == target.prefix_marks * mark.bytes, "dense prefix marks differ from admission");
-        let layout = FamilyLayout { page_rows: 64, pages: target.pool_tokens / 64,
+        let layout = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(target.kv_format.bms_layout().is_some(), true), page_rows: 64, pages: target.pool_tokens / 64,
             page_bytes: target.cfg.full_kv_page_bytes(target.kv_format, 64),
             mark_bytes: mark.bytes, draft_bytes: 0, rule: ReuseRule::EXACT,
             mark_store: MarkStore::Arena, page_owners: Default::default(), draft_page_bytes: 0 };

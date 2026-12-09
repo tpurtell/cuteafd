@@ -544,7 +544,7 @@ mod tests {
                 assert!(request.pool.requested.is_none() && matches!(request.onboard,cuteafd_loader::placement::Onboard::Auto));
                 assert_eq!(request.prefix_mark_slots as u64,cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS);
                 let geometry=TargetCacheGeometry::host_geometry(&cfg,gpus,true,KvFormats::DEFAULT)?;
-                let layout=FamilyLayout { page_rows:geometry.unit_rows as usize,pages:8192,
+                let layout=FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages, page_rows:geometry.unit_rows as usize,pages:8192,
                     page_bytes:geometry.page_bytes as usize,mark_bytes:geometry.mark_bytes as usize,
                     draft_bytes:geometry.draft_bytes as usize,draft_page_bytes:0,
                     rule:cuteafd_core::prefix::ReuseRule::EXACT,mark_store:MarkStore::Arena,page_owners:PageOwners::Uniform };

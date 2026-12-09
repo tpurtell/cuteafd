@@ -322,7 +322,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
                 if layout.mark_bytes > 0 {
                     host_config.min_tokens = host_config.min_tokens.min(u32::try_from(config.min_tokens.max(1)).unwrap_or(u32::MAX));
                 }
-                HostCache::with_rule(host_config, layout.host_layout(), engine, layout.rule, EvictionOrder::LeastRecent)
+                HostCache::with_rule(host_config, layout.host_layout(), engine, layout.reuse(), EvictionOrder::LeastRecent)
                     .map_err(|e| PrefixError::Host(format!("{e:#}")))?
             }),
             _ => None,
@@ -330,7 +330,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         let arena = config.entries > 0 && layout.mark_bytes > 0 && layout.mark_store == MarkStore::Arena;
         let slots = if arena { config.mark_slots } else { 0 };
         Ok(Self {
-            retained: Retention::with_rule(config.entries, layout.rule),
+            retained: Retention::with_rule(config.entries, layout.reuse()),
             entries: BTreeMap::new(),
             pending: Vec::new(),
             completed_captures: Vec::new(),
@@ -480,7 +480,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
                 }
             }
             hit = hit.and_then(|h| self.markless_hit(h, tokens, media));
-            let rule = self.layout.rule;
+            let rule = self.layout.reuse();
             let device_rank = hit.as_ref().map_or((0, false), |h| rule.rank(h.common, h.frontier, h.resume));
             // A host snapshot that ranks above the device hit under the same rule (rows saved,
             // with the ancestor slack of an approximate partial rule) is promoted. Exact-only
@@ -578,7 +578,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         let mut query = tokens;
         loop {
             let (common, frontier, &id) = self.retained.lookup_reusable(query)?;
-            let resume = self.layout.rule.skipped(common, frontier);
+            let resume = self.layout.reuse().skipped(common, frontier);
             let entry = self.entries.get_mut(&id)?;
             // A snapshot of another identity is a miss, before any LRU touch.
             if entry.identity != *identity { return None; }
@@ -604,7 +604,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
 
     pub fn peek_media(&self, tokens: &[u32], media: &[MediaSpan], sampled: bool) -> usize {
         if !self.enabled() { return 0; }
-        let rule = self.layout.rule;
+        let rule = self.layout.reuse();
         // (rank, resume): the better-ranked tier and the rows it saves.
         let none = ((0, false), 0);
         let device = if media.is_empty() {
@@ -612,7 +612,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             loop {
                 let Some((common, frontier, &id)) = self.retained.peek_reusable(query) else { break none };
                 let Some(entry) = self.entries.get(&id) else { break none };
-                let resume = self.layout.rule.skipped(common, frontier);
+                let resume = self.layout.reuse().skipped(common, frontier);
                 if !verify_media(resume, &entry.media, media) { break none; }
                 if resume == tokens.len() && !entry.after.serves(sampled) {
                     if query.len() < tokens.len() || tokens.len() < 2 { break none; }
@@ -631,7 +631,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     pub fn peek_media_compatible(&self, tokens: &[u32], media: &[MediaSpan], sampled: bool,
         compatible: &dyn Fn(&M, usize) -> bool) -> usize {
         if !self.enabled() { return 0; }
-        let rule = self.layout.rule;
+        let rule = self.layout.reuse();
         let none = ((0, false), 0);
         let device = self.device_compatible_hit(tokens, media, sampled, compatible, None)
             .map_or(none, |h| (rule.rank(h.common, h.frontier, h.resume), h.resume));
@@ -643,10 +643,10 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     fn device_compatible_hit(&self, tokens: &[u32], media: &[MediaSpan], sampled: bool,
         compatible: &dyn Fn(&M, usize) -> bool, identity: Option<&PrefixIdentity>) -> Option<Hit> {
         self.entries.iter().filter(|(_, entry)| identity.is_none_or(|i| entry.identity == *i)).filter_map(|(&id, entry)| {
-            let (resume, common, _) = media_resume(self.layout.rule, tokens, media, &entry.tokens,
+            let (resume, common, _) = media_resume(self.layout.reuse(), tokens, media, &entry.tokens,
                 &entry.media, &entry.after, sampled);
             (resume > 0 && compatible(&entry.meta, entry.len())).then_some((
-                (self.layout.rule.rank(common, entry.len(), resume), entry.kind == SnapshotKind::Turn, entry.last_use),
+                (self.layout.reuse().rank(common, entry.len(), resume), entry.kind == SnapshotKind::Turn, entry.last_use),
                 Hit { id, kind: entry.kind, resume, common, frontier: entry.len() }))
         }).max_by_key(|(rank, _)| *rank).map(|(_, hit)| hit)
     }
@@ -657,10 +657,10 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         self.host.as_ref()?.resident_payloads()
             .filter(|(_, _, payload)| identity.is_none_or(|i| payload.record_format == *i))
             .filter_map(|(meta, key, payload)| {
-            let (resume, common, _) = media_resume(self.layout.rule, tokens, media, &meta.tokens,
+            let (resume, common, _) = media_resume(self.layout.reuse(), tokens, media, &meta.tokens,
                 &payload.media, &payload.after, sampled);
             (resume > 0 && compatible(&payload.family, meta.tokens.len())).then_some((
-                (self.layout.rule.rank(common, meta.tokens.len(), resume), meta.kind == SnapshotKind::Turn, key),
+                (self.layout.reuse().rank(common, meta.tokens.len(), resume), meta.kind == SnapshotKind::Turn, key),
                 (cuteafd_hostcache::snapshot::Hit { key, kind: meta.kind, common,
                     frontier: meta.tokens.len() }, resume)))
         }).max_by_key(|(rank, _)| *rank).map(|(_, hit)| hit)
@@ -672,10 +672,10 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         let mut rank = ((0, false), false, 0);
         let mut collisions = 0;
         for (&id, entry) in self.entries.iter().filter(|(_, entry)| identity.is_none_or(|i| entry.identity == *i)) {
-            let (resume, common, collision) = media_resume(self.layout.rule, tokens, media, &entry.tokens,
+            let (resume, common, collision) = media_resume(self.layout.reuse(), tokens, media, &entry.tokens,
                 &entry.media, &entry.after, sampled);
             collisions += u64::from(collision);
-            let candidate = (self.layout.rule.rank(common, entry.len(), resume), entry.kind == SnapshotKind::Turn, entry.last_use);
+            let candidate = (self.layout.reuse().rank(common, entry.len(), resume), entry.kind == SnapshotKind::Turn, entry.last_use);
             if resume > 0 && candidate > rank {
                 rank = candidate;
                 best = Some(Hit { id, kind: entry.kind, resume, common, frontier: entry.len() });
@@ -703,10 +703,10 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         let mut collisions = 0;
         for (meta, key, payload) in host.resident_payloads()
             .filter(|(_, _, payload)| identity.is_none_or(|i| payload.record_format == *i)) {
-            let (resume, common, collision) = media_resume(self.layout.rule, tokens, media, &meta.tokens,
+            let (resume, common, collision) = media_resume(self.layout.reuse(), tokens, media, &meta.tokens,
                 &payload.media, &payload.after, sampled);
             collisions += u64::from(collision);
-            let candidate = (self.layout.rule.rank(common, meta.tokens.len(), resume), meta.kind == SnapshotKind::Turn, key);
+            let candidate = (self.layout.reuse().rank(common, meta.tokens.len(), resume), meta.kind == SnapshotKind::Turn, key);
             if resume > 0 && candidate > rank {
                 rank = candidate;
                 best = Some((cuteafd_hostcache::snapshot::Hit {
@@ -730,7 +730,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         let hit = host.peek(tokens)?;
         let payload = host.payload(hit.key)?;
         if identity.is_some_and(|i| payload.record_format != *i) { return None; }
-        let resume = self.layout.rule.skipped(hit.common, hit.frontier);
+        let resume = self.layout.reuse().skipped(hit.common, hit.frontier);
         (resume > 0 && verify_media(resume, &payload.media, media)
             && (resume != tokens.len() || payload.after.serves(sampled))).then_some((hit, resume))
     }
@@ -740,14 +740,18 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         context: &RestoreContext<'_>, total: usize, draft_capacity: usize, promoted: bool, build: &mut impl FnMut(Vec<u32>) -> P)
         -> Result<Option<Admitted<P>>, PrefixError> {
         let saved_media = self.entries[&hit.id].media.clone();
-        let mut plan = family.plan_restore(RestoreCandidate { common: hit.common, snapshot_end: hit.frontier,
+        // An ancestor held short of its frontier (a BMS open page whose staged rows its mark does
+        // not carry, `FamilyLayout::reuse`) is reused as a partial match sharing `resume` rows.
+        let exact_ancestor = hit.common == hit.frontier && hit.resume == hit.frontier;
+        let shared = if hit.common == hit.frontier && !exact_ancestor { hit.resume } else { hit.common };
+        let mut plan = family.plan_restore(RestoreCandidate { common: shared, snapshot_end: hit.frontier,
             target_end: tokens.len(), resume: hit.resume, media: context.media, saved_media: &saved_media });
         // Media atomicity holds at both frontiers: shared rows never end inside an image, and a
         // replay never starts inside one. An exact plan is verified at the snapshot's frontier.
         let media_safe = |at: usize| round_frontier(at, context.media) == at && round_frontier(at, &saved_media) == at;
-        let checked = plan.check(hit.common).map_err(|e| PrefixError::Family { what: "plan", source: e.into() })
-            .and_then(|()| if plan.restores_mark() != (hit.common == hit.frontier)
-                || (!plan.restores_mark() && self.layout.rule.replay.is_some() && plan.exact())
+        let checked = plan.check(shared).map_err(|e| PrefixError::Family { what: "plan", source: e.into() })
+            .and_then(|()| if plan.restores_mark() != exact_ancestor
+                || (!plan.restores_mark() && self.layout.reuse().replay.is_some() && plan.exact())
                 || hit.common < plan.lag.source_end
                 || !media_safe(plan.lag.source_end) || !media_safe(plan.lag.replay_start)
                 || !verify_media(plan.lag.source_end, &self.entries[&hit.id].media, context.media) {
@@ -798,7 +802,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
                     tracing::error!(target: "cuteafd::prefix", tokens = hit.frontier, "device entry lost its host mark");
                     self.stats.dead_marks += 1;
                     if let Some(entry) = self.entries.get_mut(&hit.id) { entry.host_mark = None; }
-                    if !self.layout.rule.approximate_partial() { self.evict(family, hit.id)?; }
+                    if !self.layout.reuse().approximate_partial() { self.evict(family, hit.id)?; }
                     return Err(PrefixError::DeadMark);
                 }
                 return Ok(None);
@@ -1342,7 +1346,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         debug_assert!(false, "a live device entry lost its pinned host mark");
         tracing::error!(target: "cuteafd::prefix", tokens = entry.len(), "device entry lost its host mark");
         self.stats.dead_marks += 1;
-        if self.layout.rule.approximate_partial() {
+        if self.layout.reuse().approximate_partial() {
             self.entries.get_mut(&id).expect("checked").host_mark = None;
             Ok(())
         } else {
@@ -1356,10 +1360,10 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     fn markless_hit(&self, mut hit: Hit, tokens: &[u32], media: &[MediaSpan]) -> Option<Hit> {
         let entry = self.entries.get(&hit.id)?;
         if hit.common < hit.frontier || self.has_mark(entry) { return Some(hit); }
-        if !self.layout.rule.approximate_partial() { return None; }
+        if !self.layout.reuse().approximate_partial() { return None; }
         let common = hit.frontier - 1;
-        let plan = RestorePlan::under(self.layout.rule, RestoreCandidate { common, snapshot_end: hit.frontier,
-            target_end: tokens.len(), resume: self.layout.rule.skipped(common, hit.frontier), media, saved_media: &entry.media });
+        let plan = RestorePlan::under(self.layout.reuse(), RestoreCandidate { common, snapshot_end: hit.frontier,
+            target_end: tokens.len(), resume: self.layout.reuse().skipped(common, hit.frontier), media, saved_media: &entry.media });
         let resume = plan.resume();
         (resume > 0 && verify_media(plan.lag.source_end, &entry.media, media))
             .then(|| { hit.common = common; hit.resume = resume; hit })
@@ -1413,7 +1417,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             } else {
                 // Uncacheable/failed host writes retain their mark only until staging pressure.
                 let Some(id) = self.mark_victim() else { break };
-                if self.layout.rule.approximate_partial() {
+                if self.layout.reuse().approximate_partial() {
                     // Keep the exact pages: the entry restores by bounded replay from them.
                     let mark = self.entries.get_mut(&id).and_then(|e| e.mark.take());
                     self.give_back(family, mark)?;
@@ -1845,7 +1849,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         let meta = payload.family.clone();
         let approximate_from = payload.approximate_from;
         let saved_draft = payload.draft.clone();
-        let (resume, common, collision) = media_resume(self.layout.rule, tokens, media, &snapshot_tokens,
+        let (resume, common, collision) = media_resume(self.layout.reuse(), tokens, media, &snapshot_tokens,
             &saved_media, &after, sampled);
         if resume == 0 {
             self.stats.media_key_collisions += u64::from(collision);

@@ -1049,7 +1049,7 @@ mod tests {
             let serve = Cli::try_parse_from(["serve", "--snapshot", "/model", "--native-lib", "/lib.so",
                 "--host-cache-bytes", value, "--max-context-tokens", context])?.serve;
             assert_eq!(plan.host_cache_bytes, serve.prefix.host_cache_bytes);
-            let live = serve.prefix.resolve_host_config_with(cuteafd_engine::prefix::FamilyLayout {
+            let live = serve.prefix.resolve_host_config_with(cuteafd_engine::prefix::FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages,
                 page_rows: 64, pages: 4096, page_bytes: geometry.page_bytes as usize,
                 mark_bytes: buffers.mark_bytes, draft_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT,
                 mark_store: Default::default(), page_owners: Default::default(),

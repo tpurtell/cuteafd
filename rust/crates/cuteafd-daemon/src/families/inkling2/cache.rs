@@ -285,7 +285,7 @@ impl cuteafd_engine::prefix::PrefixFamily for InklingPrefix<'_> {
     }
     fn layout(&self) -> cuteafd_engine::prefix::FamilyLayout {
         use cuteafd_engine::prefix::{FamilyLayout, MarkStore, ReuseRule};
-        FamilyLayout { page_rows: 64, pages: self.bank.layout.pool_pages,
+        FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(self.bank.layout.kv_format.bms_layout().is_some(), true), page_rows: 64, pages: self.bank.layout.pool_pages,
             page_bytes: self.banks().map(|bank| bank.layout.page_bytes * bank.layout.global_layers.len()).sum(),
             mark_bytes: self.banks().map(|bank| bank.layout.sequence_bytes).sum::<usize>()+self.draft.as_ref().map_or(0,|draft|draft.marks.iter().map(|marks|marks.bytes()).sum()), draft_bytes: 0,
             rule: ReuseRule::EXACT, mark_store: MarkStore::Arena, page_owners: Default::default(),

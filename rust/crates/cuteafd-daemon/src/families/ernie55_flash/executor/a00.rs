@@ -928,7 +928,7 @@ fn published_min_max_host_graph_auto_fit() -> Result<()> {
                 Some(&manifest)).map_err(anyhow::Error::msg)?;
             assert!(measured.devices.iter().all(|d| d.used_bytes() <= d.capacity_bytes));
             assert_eq!(measured.host_geometry, header.host_geometry);
-            let family = FamilyLayout { page_rows: header.host_geometry.unit_rows as usize,
+            let family = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages, page_rows: header.host_geometry.unit_rows as usize,
                 pages: usize::try_from(header.pool_tokens / UNIT_TOKENS)?,
                 page_bytes: header.host_geometry.page_bytes as usize, mark_bytes: header.host_geometry.mark_bytes as usize,
                 draft_bytes: header.host_geometry.draft_bytes as usize, draft_page_bytes: 0,

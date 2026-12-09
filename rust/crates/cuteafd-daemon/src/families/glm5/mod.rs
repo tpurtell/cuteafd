@@ -2217,7 +2217,7 @@ impl Opened {
         let host = cuteafd_loader::formats::mapped_preload::host_memory_before_process()?;
         let mark_bytes = ml4_draft.as_ref().map(|layout| glm::draft_window_mark_bytes(layout.lead())).transpose()?.unwrap_or(0);
         let host_config = if devices.len() == 2 && attention == cuteafd_loader::placement::AttentionPlacement::Heads { None }
-            else { serving.map(|(prefix, concurrency)| prefix.resolve_host_config(cuteafd_engine::prefix::FamilyLayout {
+            else { serving.map(|(prefix, concurrency)| prefix.resolve_host_config(cuteafd_engine::prefix::FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(self.cfg.kv_cache.is_bms(), false),
                 page_rows: 64, pages: pool.maximum_tokens() as usize / 64,
                 page_bytes: cache.ranks[0].persistent_unit_bytes as usize, mark_bytes, draft_bytes: 0,
                 rule: cuteafd_engine::prefix::ReuseRule::EXACT, mark_store: cuteafd_engine::prefix::MarkStore::Arena,

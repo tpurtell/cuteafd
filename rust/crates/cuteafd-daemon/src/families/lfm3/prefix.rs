@@ -77,7 +77,7 @@ impl<'a> Prefix<'a> {
             );
         }
         let copies = PrefixCopies::new(library, groups)?;
-        let layout = FamilyLayout {
+        let layout = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(first.layout.bms.is_some(), true),
             page_rows: PAGE_ROWS as usize,
             pages: first.layout.pages,
             page_bytes: caches.iter().map(|c| c.layout.page_bytes).sum(),

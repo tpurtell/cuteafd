@@ -2400,7 +2400,7 @@ impl Opened {
         let geometry = admission::admission::host_geometry(&inputs)?;
         let host_config = args.serving_prefix.as_ref().map(|prefix| {
             use cuteafd_engine::prefix::{FamilyLayout, MarkStore, PageOwners};
-            prefix.resolve_host_config(FamilyLayout { page_rows: 256, pages: 0,
+            prefix.resolve_host_config(FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(args.mla_kv_cache.is_bms(), true), page_rows: 256, pages: 0,
                 page_bytes: usize::try_from(geometry.page_bytes)?, mark_bytes: usize::try_from(geometry.mark_bytes)?,
                 draft_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT, mark_store: MarkStore::Arena,
                 page_owners: if attention.mode == placement::AttentionPlacement::Context { PageOwners::Parity } else { PageOwners::Uniform }, draft_page_bytes: 0 },

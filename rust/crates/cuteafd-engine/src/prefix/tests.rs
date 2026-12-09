@@ -120,6 +120,7 @@ struct Fake {
     epoch: Cell<u32>,
     drains: Cell<usize>,
     rule: ReuseRule,
+    open_page: OpenPageRows,
     /// A pages-only family (GLM 5.3): no mark; restores resume at the snapshot's length and the
     /// host tier keeps a one-byte stand-in tail.
     markless: bool,
@@ -142,7 +143,7 @@ impl Fake {
         let bytes = (pages * ROWS + rings * RING + slots * WINDOW) * ROW;
         let mem = Rc::new(RefCell::new(StubCopyEngine::new(CopyModel::default(), bytes, 1 << 26)));
         Self { mem, pages, rings, slots, writable_lag: 0, queue: RefCell::new(Vec::new()), fail_restore: Cell::new(false), fail_discard: Cell::new(false), fail_draft_admission: Cell::new(false), fail_copy: Cell::new(false), fail_drain: Cell::new(false), record_format: Cell::new(cuteafd_core::PrefixIdentity::NATIVE), epoch: Cell::new(0), drains: Cell::new(0),
-            rule: ReuseRule::EXACT, markless: false, pooled: false, split_mark: false, reserved: 0, draft: RefCell::new(None) }
+            rule: ReuseRule::EXACT, open_page: OpenPageRows::NoBmsPages, markless: false, pooled: false, split_mark: false, reserved: 0, draft: RefCell::new(None) }
     }
     /// Marks in pool pages: no arena slot exists (any use of one panics). `pages` pages hand
     /// out, past the reserved page 0.
@@ -159,7 +160,8 @@ impl Fake {
             mark_bytes: if self.markless { 0 } else { WINDOW * ROW - draft_bytes }, draft_bytes, rule: self.rule,
             mark_store: if self.pooled { MarkStore::Pool { pages: MARK_PAGES, reserved: self.reserved } }
                 else { MarkStore::Arena }, page_owners: Default::default(),
-            draft_page_bytes: if self.draft.borrow().is_some() { DRAFT_PAGE_ROWS * ROW } else { 0 } }
+            draft_page_bytes: if self.draft.borrow().is_some() { DRAFT_PAGE_ROWS * ROW } else { 0 },
+            open_page: self.open_page }
     }
     fn draft_range(&self, page: u32) -> DeviceRange {
         DeviceRange { addr: ((self.pages * ROWS + self.rings * RING + self.slots * WINDOW) * ROW
@@ -706,6 +708,51 @@ fn zero_mark_budget_skips_capture_without_changing_active_state() {
     cache.clear(&fake).unwrap();
     assert_eq!(cache.pool().free(), 16);
     assert_eq!(cache.arena().in_use(), 0);
+}
+
+/// #419 (GLM 5.3 BMS): a snapshot ending inside a BMS open page (100 = 64 + 36 rows) whose
+/// mark does not carry the page's staged rows is reused only up to the sealed boundary. The
+/// reported hit is the 64 rows really reused, the 36-row tail is recomputed, and the next
+/// request appending past it sees every context row exactly (the forward checks each one).
+/// With the staging carried, or without BMS pages, the exact frontier is reused whole.
+#[test]
+fn bms_hits_without_carried_staging_resume_at_the_last_sealed_page() {
+    let seal = cuteafd_core::KV_BMS_SEAL_ROWS;
+    let prompt = seq(100, seal + 36);
+    for (open_page, rule, want) in [
+        (OpenPageRows::NotCarried, ReuseRule::paged(ROWS), seal),
+        (OpenPageRows::CarriedByMark, ReuseRule::paged(ROWS), prompt.len()),
+        (OpenPageRows::NoBmsPages, ReuseRule::paged(ROWS), prompt.len()),
+        // A rule without partial reuse cannot resume short of the frontier: no reuse at all.
+        (OpenPageRows::NotCarried, ReuseRule::EXACT, 0),
+        (OpenPageRows::CarriedByMark, ReuseRule::EXACT, prompt.len()),
+    ] {
+        let mut fake = Fake::new(96, 4, 8);
+        fake.rule = rule;
+        fake.open_page = open_page;
+        let mut cache = cache(&fake, 4, 0);
+        let (resume, _, a) = serve(&mut cache, &fake, 0, &prompt, &[], 160);
+        assert_eq!(resume, 0);
+        let (resume, _, mut b) = serve(&mut cache, &fake, 1, &prompt, &[], 160);
+        assert_eq!(resume, want, "{open_page:?} {rule:?}");
+        assert_eq!(cache.stats().hit_tokens, want as u64, "{open_page:?} {rule:?}: the reported hit is the reuse");
+        // The next request appends and the rows it reads back are the straight prefill's.
+        let mut longer = prompt.clone();
+        longer.extend(seq(900, 40));
+        fake.forward(&mut b, &longer).unwrap();
+        cache.release(&fake, &a.pages).unwrap();
+        cache.release(&fake, &b.pages).unwrap();
+        cache.clear(&fake).unwrap();
+        assert_eq!(cache.pool().free(), 96);
+    }
+    // A frontier on a sealed boundary is whole under every declaration.
+    for open_page in [OpenPageRows::NotCarried, OpenPageRows::CarriedByMark, OpenPageRows::NoBmsPages] {
+        assert_eq!(open_page.rule(ReuseRule::EXACT).skipped(2 * seal, 2 * seal), 2 * seal);
+        assert_eq!(open_page.rule(ReuseRule::paged(seal)).skipped(2 * seal + 36, 2 * seal + 36),
+            if open_page == OpenPageRows::NotCarried { 2 * seal } else { 2 * seal + 36 });
+        assert_eq!(open_page.resumes_at(2 * seal + 36), open_page != OpenPageRows::NotCarried);
+        assert!(open_page.resumes_at(2 * seal));
+    }
 }
 
 #[test]
@@ -1656,7 +1703,7 @@ fn rewritten_assistant_turn_restores_the_stable_message_boundary() {
 #[test]
 fn opt_in_partial_reuse_replays_the_window_without_touching_shared_pages() {
     let mut fake = Fake::new(64, 4, 8);
-    fake.rule = ReuseRule { align: ROWS, replay: Some(WINDOW) };
+    fake.rule = ReuseRule { align: ROWS, replay: Some(WINDOW), seal: 0 };
     let mut cache = cache(&fake, 4, 0);
     let prompt = seq(100, 30);
     let (_, _, a) = serve(&mut cache, &fake, 0, &prompt, &[], 30);

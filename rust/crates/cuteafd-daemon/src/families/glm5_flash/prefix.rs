@@ -465,7 +465,7 @@ impl PrefixFamily for GlmfPrefix<'_, '_> {
     }
 
     fn layout(&self) -> FamilyLayout {
-        FamilyLayout {
+        FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(self.engine.bms_pages(), true),
             page_rows: UNIT_ROWS,
             pages: self.engine.pool_pages,
             page_bytes: self.page_bytes(),

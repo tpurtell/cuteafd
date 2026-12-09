@@ -237,7 +237,7 @@ impl PrefixFamily for MusePrefix<'_, '_> {
     fn record_format(&self) -> cuteafd_core::PrefixIdentity { self.identity }
 
     fn layout(&self) -> FamilyLayout {
-        FamilyLayout { page_rows: PAGE_ROWS as usize, pages: self.pages, page_bytes: self.page_bytes(),
+        FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(self.bms, true), page_rows: PAGE_ROWS as usize, pages: self.pages, page_bytes: self.page_bytes(),
             mark_bytes: self.states.iter().map(|s| s.mark_bytes() as usize).sum(), draft_bytes: 0,
             rule: ReuseRule::EXACT, mark_store: MarkStore::Arena, page_owners: Default::default(), draft_page_bytes: 0 }
     }
@@ -317,7 +317,7 @@ mod tests {
     impl PrefixFamily for Paged {
         type Placement = Placement;
         fn layout(&self) -> FamilyLayout {
-            FamilyLayout { page_rows: PAGE_ROWS as usize, pages: 84, page_bytes: 64, mark_bytes: 0,
+            FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages, page_rows: PAGE_ROWS as usize, pages: 84, page_bytes: 64, mark_bytes: 0,
                 draft_bytes: 0, rule: ReuseRule::EXACT, mark_store: MarkStore::Arena, page_owners: Default::default(), draft_page_bytes: 0 }
         }
         fn pages<'p>(&self, p: &'p Placement) -> &'p [u32] { &p.pages }

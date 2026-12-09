@@ -287,7 +287,7 @@ impl<'a> DenseEngine<'a> {
         };
         let geometry = qwen3_5::host_prefix_geometry_for_kv(&cfg, kv_format, mark_bytes as u64, drafter.as_ref());
         let host_config = serving.map(|(prefix, concurrency, _, _)| prefix.resolve_host_config(
-            cuteafd_engine::prefix::FamilyLayout { page_rows: 64, pages: cfg.max_context.div_ceil(64),
+            cuteafd_engine::prefix::FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(kv_format.bms_layout().is_some(), true), page_rows: 64, pages: cfg.max_context.div_ceil(64),
                 page_bytes: geometry.page_bytes as usize, mark_bytes, draft_bytes: 0,
                 rule: cuteafd_engine::prefix::ReuseRule::EXACT,
                 mark_store: cuteafd_engine::prefix::MarkStore::Arena, page_owners: Default::default(),

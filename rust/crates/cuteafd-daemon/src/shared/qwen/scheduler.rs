@@ -1958,7 +1958,7 @@ mod failed_release_tests {
     impl PrefixFamily for Queued {
         type Placement = Placed;
         fn layout(&self) -> FamilyLayout {
-            FamilyLayout { page_rows: 64, pages: 2, page_bytes: 64, mark_bytes: self.mark_bytes.get(),
+            FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages, page_rows: 64, pages: 2, page_bytes: 64, mark_bytes: self.mark_bytes.get(),
                 draft_bytes: 0, rule: ReuseRule::EXACT, mark_store: MarkStore::Arena,
                 page_owners: PageOwners::Uniform, draft_page_bytes: 0 }
         }
@@ -2522,7 +2522,7 @@ mod probed_decode_tests {
     impl PrefixFamily for Family {
         type Placement = Placed;
         fn layout(&self) -> FamilyLayout {
-            FamilyLayout { page_rows: 64, pages: 4, page_bytes: 64, mark_bytes: 0, draft_bytes: 0,
+            FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages, page_rows: 64, pages: 4, page_bytes: 64, mark_bytes: 0, draft_bytes: 0,
                 rule: ReuseRule::EXACT, mark_store: MarkStore::Arena, page_owners: PageOwners::Uniform, draft_page_bytes: 0 }
         }
         fn pages<'p>(&self, p: &'p Placed) -> &'p [u32] { &p.pages }

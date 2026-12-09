@@ -2,7 +2,7 @@
 use super::entry::Mark;
 use super::marks::MarkSlot;
 use super::pages::TailCopy;
-use cuteafd_core::prefix::ReuseRule;
+use cuteafd_core::prefix::{OpenPageRows, ReuseRule};
 use cuteafd_core::PrefixIdentity;
 use cuteafd_hostcache::copy::DeviceRange;
 use cuteafd_hostcache::pool::Layout;
@@ -233,9 +233,19 @@ pub struct FamilyLayout {
     pub mark_store: MarkStore,
     /// Which GPU holds each page ([`PageOwners::Parity`]: two half pools; marks in an arena).
     pub page_owners: PageOwners,
+    /// Where a snapshot keeps a BMS open page's staged rows. Required of every family: one that
+    /// does not carry them in its mark has every hit held to a sealed page boundary
+    /// ([`FamilyLayout::reuse`]).
+    pub open_page: OpenPageRows,
 }
 
 impl FamilyLayout {
+    /// The reuse rule the cache applies: the family's `rule`, held to sealed page boundaries
+    /// when its snapshots do not carry a BMS open page's staged rows (RFC #402 C6).
+    pub fn reuse(&self) -> ReuseRule {
+        self.open_page.rule(self.rule)
+    }
+
     /// The host tier's slab sizes for this family.
     pub fn host_layout(&self) -> Layout {
         Layout::family(self.page_bytes, self.mark_bytes.max(1), self.draft_bytes).with_draft_pages(self.draft_page_bytes)

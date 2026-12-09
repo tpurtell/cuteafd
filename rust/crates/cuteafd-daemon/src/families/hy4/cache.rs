@@ -573,7 +573,7 @@ impl cuteafd_engine::prefix::PrefixFamily for Hy4Prefix<'_> {
 
     fn layout(&self) -> cuteafd_engine::prefix::FamilyLayout {
         use cuteafd_engine::prefix::{FamilyLayout, MarkStore, PageOwners, ReuseRule};
-        FamilyLayout {
+        FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(self.ranks[0].bms.is_some(), true),
             page_rows: PAGE_ROWS,
             pages: if self.parity {
                 self.ranks[0].pages * 2

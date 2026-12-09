@@ -111,7 +111,7 @@ impl<'a> KimiPrefix<'a> {
         ensure!(page_bytes > 0, "Kimi prefix has no resident MLA pages");
         let copies = PrefixCopies::new(kda[0].stream.device.library, kda.iter().map(|bank| bank.readers().iter()
             .map(|reader| Reader { device: reader.device.id, stream: reader.raw }).collect()).collect())?;
-        let layout = FamilyLayout { page_rows: MLA_PAGE_ROWS, pages: mla[0].pages(), page_bytes,
+        let layout = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages, page_rows: MLA_PAGE_ROWS, pages: mla[0].pages(), page_bytes,
             mark_bytes, draft_bytes: 0,
             rule: PREFIX_REUSE, mark_store: MarkStore::Arena,
             page_owners: if parity { cuteafd_engine::prefix::PageOwners::Parity } else { Default::default() }, draft_page_bytes: 0 };
@@ -477,7 +477,7 @@ mod tests {
         for (page_owners, mark_store) in [(PageOwners::Uniform, MarkStore::Arena),
             (PageOwners::Uniform, MarkStore::Pool { pages: 2, reserved: 2 }),
             (PageOwners::Parity, MarkStore::Arena)] {
-            let layout = FamilyLayout { pages: 16, page_rows: MLA_PAGE_ROWS, page_bytes: 128,
+            let layout = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages, pages: 16, page_rows: MLA_PAGE_ROWS, page_bytes: 128,
                 mark_bytes: 64, draft_bytes: 0, rule: PREFIX_REUSE, mark_store, page_owners, draft_page_bytes: 0 };
             let mut pool = diagnostic_pool(layout);
             assert_eq!(pool.is_parity(), page_owners == PageOwners::Parity);

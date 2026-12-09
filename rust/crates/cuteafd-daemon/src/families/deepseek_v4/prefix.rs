@@ -280,7 +280,7 @@ impl<'e, 'a> Dsv4Prefix<'e, 'a> {
 }
 
 fn snapshot_layout(pages: usize, page_bytes: usize, rank_mark_bytes: &[usize], parity: bool) -> FamilyLayout {
-    FamilyLayout {
+    FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages,
         page_rows: SOURCE_PAGE_TOKENS,
         pages,
         page_bytes,

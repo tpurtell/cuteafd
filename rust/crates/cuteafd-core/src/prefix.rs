@@ -311,24 +311,71 @@ pub fn mark_slots_with_host(lanes: u64, entries: u64, slot_bytes: u64, budget_by
     else { mark_slots_for(lanes, entries, slot_bytes, budget_bytes) }
 }
 
+/// Where a family's snapshots keep a BMS open page's staged rows (RFC #402 C4, C6). An open
+/// page's rows live in the request's BF16 staging slot until the page seals, not in its pool
+/// page, so a snapshot ending inside an open page is only whole if its positional mark carries
+/// that staging. Every family declares this in its prefix `FamilyLayout` (cuteafd-engine);
+/// there is no default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OpenPageRows {
+    /// The launch keeps no BMS pages: every retained row lives in its page.
+    NoBmsPages,
+    /// BMS pages whose snapshot marks carry the open page's staged rows: a snapshot may end, and
+    /// a hit may resume, inside the open page.
+    CarriedByMark,
+    /// BMS pages whose snapshots carry no staged rows: a hit resumes at the last sealed page
+    /// boundary ([`crate::KV_BMS_SEAL_ROWS`]) and the open page's rows are recomputed.
+    NotCarried,
+}
+impl OpenPageRows {
+    /// The declaration of a launch with (`bms`) or without BMS pages, whose marks do or do not
+    /// carry the open page's staging.
+    pub const fn of(bms: bool, carried_by_mark: bool) -> Self {
+        match (bms, carried_by_mark) {
+            (false, _) => Self::NoBmsPages,
+            (true, true) => Self::CarriedByMark,
+            (true, false) => Self::NotCarried,
+        }
+    }
+    /// Whether a snapshot may end, or a restore resume, at `len`: anywhere unless the staged rows
+    /// are not carried, then only on a sealed page boundary, where the open page is empty.
+    pub const fn resumes_at(self, len: usize) -> bool {
+        !matches!(self, Self::NotCarried) || len % crate::KV_BMS_SEAL_ROWS == 0
+    }
+    /// The reuse rule the cache applies for a family declaring `rule`: unchanged, or (staged rows
+    /// not carried) every resume, exact ancestors included, held to a sealed page boundary.
+    pub const fn rule(self, rule: ReuseRule) -> ReuseRule {
+        match self {
+            Self::NotCarried => rule.sealed(crate::KV_BMS_SEAL_ROWS),
+            Self::NoBmsPages | Self::CarriedByMark => rule,
+        }
+    }
+}
+
 /// How much computation a retained frontier saves for a query that shares `common` tokens with
 /// it. An exact ancestor (`common == frontier`) always saves `common`. A partial match resumes at
 /// `common` rounded down to `align`, minus `replay` tokens replayed before it; `align == 0`
 /// disables partial reuse (a family whose snapshot holds positional state, such as sliding-window
-/// rings, cannot resume byte-identically anywhere but at the frontier it captured).
+/// rings, cannot resume byte-identically anywhere but at the frontier it captured). `seal > 0`
+/// holds every resume, an exact ancestor's too, to a multiple of `seal` ([`OpenPageRows::NotCarried`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReuseRule {
     pub align: usize,
     pub replay: Option<usize>,
+    pub seal: usize,
 }
 impl ReuseRule {
     /// V4.1: even-aligned, with a 128-token approximate encoder replay window.
-    pub const V41: Self = Self { align: 2, replay: Some(128) };
+    pub const V41: Self = Self { align: 2, replay: Some(128), seal: 0 };
     /// Exact frontiers only.
-    pub const EXACT: Self = Self { align: 0, replay: None };
+    pub const EXACT: Self = Self { align: 0, replay: None, seal: 0 };
     /// A family whose whole state lives in pages of `page_rows` rows: resume at the page boundary.
     pub const fn paged(page_rows: usize) -> Self {
-        Self { align: page_rows, replay: None }
+        Self { align: page_rows, replay: None, seal: 0 }
+    }
+    /// This rule with every resume held to a multiple of `rows`.
+    pub const fn sealed(self, rows: usize) -> Self {
+        Self { seal: rows, ..self }
     }
     /// Whether a partial match can be reused at all.
     pub const fn partial(self) -> bool {
@@ -347,14 +394,23 @@ impl ReuseRule {
         (resume, common == frontier && resume > 0)
     }
 
-    /// Tokens a match of `common` against a frontier at `frontier` saves.
+    /// Tokens a match of `common` against a frontier at `frontier` saves. Under `seal`, a resume
+    /// off a seal boundary rounds down to one where the rule resumes partial matches exactly
+    /// (`align > 0`, no replay), and is no reuse otherwise.
     pub fn skipped(self, common: usize, frontier: usize) -> usize {
-        if common == frontier {
+        let saved = if common == frontier {
             common
         } else if self.align == 0 {
             0
         } else {
             (common / self.align * self.align).saturating_sub(self.replay.unwrap_or(0))
+        };
+        if self.seal == 0 || saved % self.seal == 0 {
+            saved
+        } else if self.align > 0 && self.replay.is_none() {
+            saved - saved % self.seal
+        } else {
+            0
         }
     }
 }
@@ -759,7 +815,7 @@ mod tests {
     /// formula the engine shipped with (`(common / 2 * 2) - 128` for partial matches).
     #[test]
     fn v41_reuse_rule_is_pinned() {
-        assert_eq!(ReuseRule::V41, ReuseRule { align: 2, replay: Some(128) });
+        assert_eq!(ReuseRule::V41, ReuseRule { align: 2, replay: Some(128), seal: 0 });
         assert_eq!(Radix::<u8>::new(4).rule(), ReuseRule::V41);
         assert_eq!(Retention::<u8>::new(4).rule(), ReuseRule::V41);
         for frontier in [1usize, 2, 127, 128, 129, 130, 255, 256, 4096, 4243] {
