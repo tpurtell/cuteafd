@@ -676,6 +676,8 @@ class ArmSpec:
     launch_env: dict[str, str]
     expected_bms_owners: list[str] = field(default_factory=list)
     fallback_cleanup_commands: list[list[str]] = field(default_factory=list)
+    # A G10 `--golden-control-format` arm: its failures and teardown are reported, never gated.
+    golden_control: bool = False
 
 
 @dataclass(frozen=True)
@@ -2283,6 +2285,7 @@ def build_bms_qual_plan(
                         launch_env=n1_env,
                         expected_bms_owners=list(owners),
                         fallback_cleanup_commands=n1_fb,
+                        golden_control=control,
                     )
                 )
             c_cmd, c_stop, c_env, c_fb = _make_launch_and_stop(
@@ -2318,6 +2321,7 @@ def build_bms_qual_plan(
                     launch_env=c_env,
                     expected_bms_owners=list(owners),
                     fallback_cleanup_commands=c_fb,
+                    golden_control=control,
                 )
             )
             for plen in golden_prompt_lens:
@@ -4557,6 +4561,12 @@ def g9_comparison_verdict(
     return (G9_PASS_HOST_NOT_MEASURED if exercised is None else "PASS"), host_ok, status
 
 
+def gated_teardown_ok(events: Sequence[Mapping[str, Any]]) -> bool:
+    """Every gated teardown event succeeded; a G10 golden control's events carry `gated: False`
+    and are reported with the control instead."""
+    return all(ev.get("ok", False) for ev in events if ev.get("gated", True))
+
+
 def g9_stage_verdict(verdicts: Sequence[str], *, teardown_ok: bool) -> str:
     if not verdicts or not teardown_ok or any(v == "FAIL" for v in verdicts):
         return "FAIL"
@@ -5424,98 +5434,213 @@ def run_g10_fidelity_memory_stage(
     arm_receipts: dict[str, dict[str, Any]] = {}
     golden_results: list[dict[str, Any]] = []
     n1_boundaries: dict[str, dict[int, dict[str, Any]]] = {}
+    control_errors: dict[str, str] = {}
 
     try:
         for arm in plan.g10_arms:
+            events_start = len(tracker.events)
             try:
-                if any(part == f"PROBE_DUMP_ROOT={plan.g10_dump_root}" for part in arm.launch_command):
-                    # The launcher mounts an existing directory; teardown removes it after the
-                    # arm's server stops (registered first, so it runs after the stop).
-                    Path(plan.g10_dump_root).mkdir(parents=True, exist_ok=True)
-                    tracker.register_stop(
-                        f"cleanup:{arm.arm_id}:probe-rows",
-                        remove_tree_command(plan.g10_dump_root, str(Path(plan.g10_dump_root).parent)),
-                    )
-                ready_s = _launch_arm(
-                    arm,
-                    tracker,
-                    client,
-                    ready_timeout_s=plan.ready_timeout_s,
-                    run_subprocess=run_subprocess,
-                )
-                served_model = client.get_model_id()
-                mem_before = audit_bms_memory_ledger(
-                    client.get_memory_snapshot(),
-                    require_bms_owners=arm.expected_bms_owners,
-                )
-
-                if arm.role == "golden_n1_ref":
-                    fmt_map = n1_boundaries.setdefault(arm.kv_format, {})
-                    if plan.golden_reference == "matched":
-                        n1_mode_meta = {
-                            "mode": "n1_matched_ref",
-                            "arm_id": arm.arm_id,
-                            "width": 1,
-                            "launch": "batch_arm",
-                            "prefill_packing": "default",
-                        }
-                    else:
-                        n1_mode_meta = {
-                            "mode": "n1_exact_ref",
-                            "arm_id": arm.arm_id,
-                            "width": 1,
-                            "concurrency": 1,
-                            "prefix_cache_entries": 0,
-                            "prefill_packing": (
-                                "exact" if plan.family_spec.supports_exact_prefill_packing else "unrestricted"
-                            ),
-                        }
-                    n1_checks = [
-                        chk
-                        for chk in plan.g10_golden_checks
-                        if chk.bms_format == arm.kv_format and chk.mode == "http-n1-vs-batch"
-                    ]
-                    calibrated = {
-                        chk.prompt_len: calibrate_boundary_prompt(client, served_model, g10_seed, chk.prompt_len)
-                        for chk in n1_checks
-                    }
-                    if plan.golden_reference == "matched":
-                        # Calibration sent each boundary prompt, and a matched launch keeps the prefix
-                        # cache on: relaunch so every N=1 request meets the cold cache the batch arm's
-                        # requests meet.
-                        ready_s = _launch_arm(
-                            arm,
-                            tracker,
-                            client,
-                            ready_timeout_s=plan.ready_timeout_s,
-                            run_subprocess=run_subprocess,
+                try:
+                    if any(part == f"PROBE_DUMP_ROOT={plan.g10_dump_root}" for part in arm.launch_command):
+                        # The launcher mounts an existing directory; teardown removes it after the
+                        # arm's server stops (registered first, so it runs after the stop).
+                        Path(plan.g10_dump_root).mkdir(parents=True, exist_ok=True)
+                        tracker.register_stop(
+                            f"cleanup:{arm.arm_id}:probe-rows",
+                            remove_tree_command(plan.g10_dump_root, str(Path(plan.g10_dump_root).parent)),
                         )
-                        served_model = client.get_model_id()
-                        mem_before = audit_bms_memory_ledger(
+                    ready_s = _launch_arm(
+                        arm,
+                        tracker,
+                        client,
+                        ready_timeout_s=plan.ready_timeout_s,
+                        run_subprocess=run_subprocess,
+                    )
+                    served_model = client.get_model_id()
+                    mem_before = audit_bms_memory_ledger(
+                        client.get_memory_snapshot(),
+                        require_bms_owners=arm.expected_bms_owners,
+                    )
+
+                    if arm.role == "golden_n1_ref":
+                        fmt_map = n1_boundaries.setdefault(arm.kv_format, {})
+                        if plan.golden_reference == "matched":
+                            n1_mode_meta = {
+                                "mode": "n1_matched_ref",
+                                "arm_id": arm.arm_id,
+                                "width": 1,
+                                "launch": "batch_arm",
+                                "prefill_packing": "default",
+                            }
+                        else:
+                            n1_mode_meta = {
+                                "mode": "n1_exact_ref",
+                                "arm_id": arm.arm_id,
+                                "width": 1,
+                                "concurrency": 1,
+                                "prefix_cache_entries": 0,
+                                "prefill_packing": (
+                                    "exact" if plan.family_spec.supports_exact_prefill_packing else "unrestricted"
+                                ),
+                            }
+                        n1_checks = [
+                            chk
+                            for chk in plan.g10_golden_checks
+                            if chk.bms_format == arm.kv_format and chk.mode == "http-n1-vs-batch"
+                        ]
+                        calibrated = {
+                            chk.prompt_len: calibrate_boundary_prompt(client, served_model, g10_seed, chk.prompt_len)
+                            for chk in n1_checks
+                        }
+                        if plan.golden_reference == "matched":
+                            # Calibration sent each boundary prompt, and a matched launch keeps the prefix
+                            # cache on: relaunch so every N=1 request meets the cold cache the batch arm's
+                            # requests meet.
+                            ready_s = _launch_arm(
+                                arm,
+                                tracker,
+                                client,
+                                ready_timeout_s=plan.ready_timeout_s,
+                                run_subprocess=run_subprocess,
+                            )
+                            served_model = client.get_model_id()
+                            mem_before = audit_bms_memory_ledger(
+                                client.get_memory_snapshot(),
+                                require_bms_owners=arm.expected_bms_owners,
+                            )
+                        for chk in n1_checks:
+                            bp, cal_matched, cal_pt, cal_attempts = calibrated[chk.prompt_len]
+                            r_n1 = client.chat_completion_greedy(
+                                model=served_model,
+                                messages=[{"role": "user", "content": bp["prompt"]}],
+                                max_tokens=min(32, plan.max_tokens),
+                            )
+                            rec_n1 = {
+                                "id": bp["id"],
+                                "nonce": bp["nonce"],
+                                "prompt_sha256": bp["prompt_sha256"],
+                                **r_n1,
+                            }
+                            fmt_map[chk.prompt_len] = {
+                                "prompt": bp,
+                                "record": rec_n1,
+                                "mode_meta": n1_mode_meta,
+                                "calibration_matched": cal_matched,
+                                "calibration_prompt_tokens": cal_pt,
+                                "calibration_attempts": cal_attempts,
+                            }
+                        mem_after = audit_bms_memory_ledger(
                             client.get_memory_snapshot(),
                             require_bms_owners=arm.expected_bms_owners,
                         )
-                    for chk in n1_checks:
-                        bp, cal_matched, cal_pt, cal_attempts = calibrated[chk.prompt_len]
-                        r_n1 = client.chat_completion_greedy(
-                            model=served_model,
-                            messages=[{"role": "user", "content": bp["prompt"]}],
-                            max_tokens=min(32, plan.max_tokens),
+                        leak_audit = check_bms_memory_leak(
+                            mem_before, mem_after, tolerance_bytes=plan.memory_leak_tolerance_bytes
                         )
-                        rec_n1 = {
-                            "id": bp["id"],
-                            "nonce": bp["nonce"],
-                            "prompt_sha256": bp["prompt_sha256"],
-                            **r_n1,
+                        arm_receipts[arm.arm_id] = {
+                            "arm": asdict(arm),
+                            "served_model": served_model,
+                            "ready_s": ready_s,
+                            "n1_boundaries": {
+                                str(k): {
+                                    "prompt_len": k,
+                                    "observed_prompt_tokens": v["record"]["prompt_tokens"],
+                                    "calibration_matched": v["calibration_matched"],
+                                    "calibration_attempts": v["calibration_attempts"],
+                                }
+                                for k, v in fmt_map.items()
+                            },
+                            "memory_before": mem_before,
+                            "memory_after": mem_after,
+                            "memory_leak": leak_audit,
                         }
-                        fmt_map[chk.prompt_len] = {
-                            "prompt": bp,
-                            "record": rec_n1,
-                            "mode_meta": n1_mode_meta,
-                            "calibration_matched": cal_matched,
-                            "calibration_prompt_tokens": cal_pt,
-                            "calibration_attempts": cal_attempts,
-                        }
+                        continue
+
+                    # Boundary checks (64/65/128/8192) run first, on a server that has served no other
+                    # request since launch, as its N=1 reference did; fidelity follows.
+                    if arm.is_bms or arm.golden_control:
+                        for chk in plan.g10_golden_checks:
+                            if chk.bms_format != arm.kv_format:
+                                continue
+                            if chk.mode == "command" and chk.command:
+                                started = time.monotonic()
+                                proc = run_subprocess(
+                                    chk.command,
+                                    stdin=subprocess.DEVNULL,
+                                    capture_output=True,
+                                    text=True,
+                                    timeout=max(300.0, plan.request_timeout_s * 2.0),
+                                    check=False,
+                                )
+                                combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+                                passed = proc.returncode == 0
+                                golden_results.append(
+                                    {
+                                        "bms_format": chk.bms_format,
+                                        "prompt_len": chk.prompt_len,
+                                        "mode": "command",
+                                        "command": chk.command,
+                                        "returncode": proc.returncode,
+                                        "elapsed_s": round(time.monotonic() - started, 3),
+                                        "output_excerpt": combined[:400],
+                                        "passed": passed,
+                                    }
+                                )
+                            else:
+                                n1_entry = n1_boundaries.get(arm.kv_format, {}).get(chk.prompt_len)
+                                if n1_entry is None:
+                                    golden_results.append(
+                                        {
+                                            "bms_format": chk.bms_format,
+                                            "prompt_len": chk.prompt_len,
+                                            "mode": "http-n1-vs-batch",
+                                            "control": chk.control,
+                                            "violations": ["missing_n1_golden_reference_arm"],
+                                            "passed": False,
+                                        }
+                                    )
+                                    continue
+                                bp = n1_entry["prompt"]
+                                batch_records = _run_concurrent_width(
+                                    client,
+                                    served_model,
+                                    [bp],
+                                    width=chk.batch_n,
+                                    max_tokens=min(32, plan.max_tokens),
+                                )
+                                batch_rec = batch_records[0]
+                                batch_mode_meta = {
+                                    "mode": "batched_n",
+                                    "arm_id": arm.arm_id,
+                                    "width": chk.batch_n,
+                                    "prefill_packing": "default",
+                                }
+                                eval_res = evaluate_golden_boundary_check(
+                                    target_prompt_len=chk.prompt_len,
+                                    n1_record=n1_entry["record"],
+                                    batch_record=batch_rec,
+                                    n1_mode=n1_entry["mode_meta"],
+                                    batch_mode=batch_mode_meta,
+                                    intra_batch_diverged=bool(batch_rec.get("intra_batch_diverged")),
+                                )
+                                golden_results.append(
+                                    {
+                                        "bms_format": chk.bms_format,
+                                        "prompt_len": chk.prompt_len,
+                                        "mode": "http-n1-vs-batch",
+                                        "control": chk.control,
+                                        "calibration_matched": n1_entry["calibration_matched"],
+                                        "calibration_attempts": n1_entry["calibration_attempts"],
+                                        **eval_res,
+                                    }
+                                )
+
+                    # A golden control arm runs only its N=1 vs N boundaries; fidelity is the BMS arms'.
+                    fidelity_res = (
+                        None
+                        if arm.golden_control
+                        else _invoke_fidelity_for_arm(plan, arm, output_dir=output_dir, run_subprocess=run_subprocess)
+                    )
+
                     mem_after = audit_bms_memory_ledger(
                         client.get_memory_snapshot(),
                         require_bms_owners=arm.expected_bms_owners,
@@ -5527,125 +5652,21 @@ def run_g10_fidelity_memory_stage(
                         "arm": asdict(arm),
                         "served_model": served_model,
                         "ready_s": ready_s,
-                        "n1_boundaries": {
-                            str(k): {
-                                "prompt_len": k,
-                                "observed_prompt_tokens": v["record"]["prompt_tokens"],
-                                "calibration_matched": v["calibration_matched"],
-                                "calibration_attempts": v["calibration_attempts"],
-                            }
-                            for k, v in fmt_map.items()
-                        },
+                        "fidelity": fidelity_res,
                         "memory_before": mem_before,
                         "memory_after": mem_after,
                         "memory_leak": leak_audit,
                     }
-                    continue
-
-                # A golden control arm runs only its N=1 vs N boundaries; fidelity is the BMS arms'.
-                fidelity_res = (
-                    None
-                    if arm.role == "golden_control"
-                    else _invoke_fidelity_for_arm(plan, arm, output_dir=output_dir, run_subprocess=run_subprocess)
-                )
-
-                # For candidate BMS arms (and a golden control), also run the configured boundary
-                # checks (64/65/128/8192).
-                if arm.is_bms or arm.role == "golden_control":
-                    for chk in plan.g10_golden_checks:
-                        if chk.bms_format != arm.kv_format:
-                            continue
-                        if chk.mode == "command" and chk.command:
-                            started = time.monotonic()
-                            proc = run_subprocess(
-                                chk.command,
-                                stdin=subprocess.DEVNULL,
-                                capture_output=True,
-                                text=True,
-                                timeout=max(300.0, plan.request_timeout_s * 2.0),
-                                check=False,
-                            )
-                            combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
-                            passed = proc.returncode == 0
-                            golden_results.append(
-                                {
-                                    "bms_format": chk.bms_format,
-                                    "prompt_len": chk.prompt_len,
-                                    "mode": "command",
-                                    "command": chk.command,
-                                    "returncode": proc.returncode,
-                                    "elapsed_s": round(time.monotonic() - started, 3),
-                                    "output_excerpt": combined[:400],
-                                    "passed": passed,
-                                }
-                            )
-                        else:
-                            n1_entry = n1_boundaries.get(arm.kv_format, {}).get(chk.prompt_len)
-                            if n1_entry is None:
-                                golden_results.append(
-                                    {
-                                        "bms_format": chk.bms_format,
-                                        "prompt_len": chk.prompt_len,
-                                        "mode": "http-n1-vs-batch",
-                                        "control": chk.control,
-                                        "violations": ["missing_n1_golden_reference_arm"],
-                                        "passed": False,
-                                    }
-                                )
-                                continue
-                            bp = n1_entry["prompt"]
-                            batch_records = _run_concurrent_width(
-                                client,
-                                served_model,
-                                [bp],
-                                width=chk.batch_n,
-                                max_tokens=min(32, plan.max_tokens),
-                            )
-                            batch_rec = batch_records[0]
-                            batch_mode_meta = {
-                                "mode": "batched_n",
-                                "arm_id": arm.arm_id,
-                                "width": chk.batch_n,
-                                "prefill_packing": "default",
-                            }
-                            eval_res = evaluate_golden_boundary_check(
-                                target_prompt_len=chk.prompt_len,
-                                n1_record=n1_entry["record"],
-                                batch_record=batch_rec,
-                                n1_mode=n1_entry["mode_meta"],
-                                batch_mode=batch_mode_meta,
-                                intra_batch_diverged=bool(batch_rec.get("intra_batch_diverged")),
-                            )
-                            golden_results.append(
-                                {
-                                    "bms_format": chk.bms_format,
-                                    "prompt_len": chk.prompt_len,
-                                    "mode": "http-n1-vs-batch",
-                                    "control": chk.control,
-                                    "calibration_matched": n1_entry["calibration_matched"],
-                                    "calibration_attempts": n1_entry["calibration_attempts"],
-                                    **eval_res,
-                                }
-                            )
-
-                mem_after = audit_bms_memory_ledger(
-                    client.get_memory_snapshot(),
-                    require_bms_owners=arm.expected_bms_owners,
-                )
-                leak_audit = check_bms_memory_leak(
-                    mem_before, mem_after, tolerance_bytes=plan.memory_leak_tolerance_bytes
-                )
-                arm_receipts[arm.arm_id] = {
-                    "arm": asdict(arm),
-                    "served_model": served_model,
-                    "ready_s": ready_s,
-                    "fidelity": fidelity_res,
-                    "memory_before": mem_before,
-                    "memory_after": mem_after,
-                    "memory_leak": leak_audit,
-                }
+                except Exception as exc:
+                    if not arm.golden_control:
+                        raise
+                    # The control is a diagnostic: its failure is reported, never gated.
+                    control_errors[arm.arm_id] = f"{type(exc).__name__}: {exc}"
             finally:
                 tracker.teardown_all()
+                if arm.golden_control:
+                    for event in tracker.events[events_start:]:
+                        event["gated"] = False
     finally:
         tracker.teardown_all()
 
@@ -5684,19 +5705,25 @@ def run_g10_fidelity_memory_stage(
             }
         )
 
-    # The control's checks are reported, never gated.
-    golden_controls = [
-        {
-            "format": fmt,
-            "passed": bool(rows) and all(g["passed"] for g in rows),
-            "gated": False,
-        }
-        for fmt in ([plan.golden_control_format] if plan.golden_control_format else [])
-        for rows in [[g for g in golden_results if g.get("control") and g["bms_format"] == fmt]]
-    ]
-
     stage_teardown = list(tracker.events[td_start:])
-    teardown_ok = all(ev.get("ok", False) for ev in stage_teardown)
+    # The control's checks, errors and teardown are reported here, never gated.
+    golden_controls = []
+    if plan.golden_control_format:
+        rows = [g for g in golden_results if g.get("control")]
+        errors = {a.arm_id: control_errors[a.arm_id] for a in plan.g10_arms if a.arm_id in control_errors}
+        control_teardown = [ev for ev in stage_teardown if ev.get("gated") is False]
+        golden_controls.append(
+            {
+                "format": plan.golden_control_format,
+                "gated": False,
+                "boundaries_ok": bool(rows) and all(g["passed"] for g in rows),
+                "errors": errors,
+                "teardown_ok": all(ev.get("ok", False) for ev in control_teardown),
+                "passed": bool(rows) and all(g["passed"] for g in rows) and not errors
+                and all(ev.get("ok", False) for ev in control_teardown),
+            }
+        )
+    teardown_ok = gated_teardown_ok(stage_teardown)
     all_pass = bool(comparisons) and all(c["verdict"] == "PASS" for c in comparisons)
     stage_verdict = "PASS" if (all_pass and teardown_ok) else "FAIL"
 
@@ -6184,6 +6211,14 @@ def render_report_md(manifest: Mapping[str, Any], results: Mapping[str, Any]) ->
                         f"{_fmt(bchk.get('batch_prompt_tokens'))} | "
                         f"`{bchk['mode']}` | {'PASS' if bchk['passed'] else 'FAIL'} |"
                     )
+            for ctl in g10.get("golden_controls") or []:
+                lines.append("")
+                lines.append(
+                    f"- **Golden control `{ctl['format']}` (not gated):** boundaries "
+                    f"`{'PASS' if ctl['boundaries_ok'] else 'FAIL'}`, teardown "
+                    f"`{'PASS' if ctl['teardown_ok'] else 'FAIL'}`"
+                    + (f", errors: {'; '.join(f'{k}: {v}' for k, v in ctl['errors'].items())}" if ctl["errors"] else "")
+                )
 
     if "g11-matched-ab" in stages_data:
         g11 = stages_data["g11-matched-ab"]
@@ -6295,7 +6330,7 @@ def run_qualification(
     finally:
         tracker.teardown_all()
         all_teardown = list(tracker.events)
-        teardown_ok = all(ev.get("ok", False) for ev in all_teardown)
+        teardown_ok = gated_teardown_ok(all_teardown)
         overall_verdict = overall_verdict_of(
             [res["verdict"] for res in stage_results.values()], interrupted=interrupted, teardown_ok=teardown_ok
         )
