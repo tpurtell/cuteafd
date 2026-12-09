@@ -1464,7 +1464,7 @@ def require_g10_api_key(
     if api_key_file:
         path = Path(api_key_file).expanduser()
         try:
-            key: str | None = path.read_text(encoding="utf-8").strip()
+            key: str | None = cli_api_key_file_text(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError):
             key = None
         if key is None or not valid_cli_api_key(key):
@@ -1489,10 +1489,23 @@ def require_g10_api_key(
     )
 
 
+# Rust `char::is_whitespace` / `str::trim` (Unicode White_Space). Python's `str.isspace` and
+# `str.strip` also take the C0 separators U+001C-U+001F, which Rust keeps (and then refuses as
+# control characters).
+RUST_WHITESPACE = "".join(map(chr, (
+    *range(0x09, 0x0E), 0x20, 0x85, 0xA0, 0x1680, *range(0x2000, 0x200B), 0x2028, 0x2029, 0x202F, 0x205F, 0x3000,
+)))
+
+
+def cli_api_key_file_text(text: str) -> str:
+    """The key `cuteafd bench fidelity run` reads from `--api-key-file`: the file trimmed as Rust does."""
+    return text.strip(RUST_WHITESPACE)
+
+
 def valid_cli_api_key(key: str) -> bool:
-    """`cuteafd bench fidelity run`'s key rule (fidelity_cli.rs `api_key`): after the file's
-    trim, non-empty with no whitespace or control characters."""
-    return bool(key) and not any(ch.isspace() or unicodedata.category(ch) == "Cc" for ch in key)
+    """`cuteafd bench fidelity run`'s key rule (fidelity_cli.rs `api_key`): non-empty with no
+    whitespace or control characters (after the file's trim; CUTEAFD_API_KEY is not trimmed)."""
+    return bool(key) and not any(ch in RUST_WHITESPACE or unicodedata.category(ch) == "Cc" for ch in key)
 
 
 def resolve_nonce_seed(cli_seed: str | None, env: Mapping[str, str] | None = None) -> str:
@@ -3623,11 +3636,11 @@ def host_tier_exercise(hc_metrics: Mapping[str, Any], *, eviction_target: int, f
     spill and a host restore. Anything less fails G9 by name, with how far the fillers went.
     `exercised` is None (not measured) only for a family exempted from host_cache stats that
     published none (`compute_hostcache_metrics` `telemetry_exempt`)."""
-    exempt = hc_metrics.get("telemetry_exempt")
-    if exempt:
+    unmeasured = hc_metrics.get("telemetry_exempt") or hc_metrics.get("telemetry_incomplete")
+    if unmeasured:
         return {
             "exercised": None,
-            "reason": f"host tier not measured: {exempt} (fillers sent {filler_tokens} prompt tokens; "
+            "reason": f"host tier not measured: {unmeasured} (fillers sent {filler_tokens} prompt tokens; "
                       f"eviction bound {eviction_target})",
         }
     missing: list[str] = []
@@ -3694,12 +3707,20 @@ def compute_hostcache_metrics(
     violations: list[str] = []
     snapshots = (before_stats, after_stats, *((post_evict_stats,) if post_evict_stats is not None else ()))
     # Genuine absence only: a null, empty or non-mapping host_cache is malformed, never exempt.
-    present = any("host_cache" in snap for snap in snapshots)
-    telemetry_exempt = stats_exempt if stats_exempt and not present else None
+    labels = ("before", "after", "post_evict")
+    absent = [label for label, snap in zip(labels, snapshots) if "host_cache" not in snap]
+    telemetry_exempt = stats_exempt if stats_exempt and len(absent) == len(snapshots) else None
+    # Some snapshots publish host_cache and others do not: the deltas have no measured endpoint
+    # (no implicit zero), so the host tier is INCOMPLETE rather than measured.
+    telemetry_incomplete = (
+        f"host_cache missing from the {', '.join(absent)} /v1/stats snapshot(s) while others publish it"
+        if absent and len(absent) < len(snapshots) else None
+    )
     if not telemetry_exempt:
-        for label, snap in zip(("before", "after", "post_evict"), snapshots):
+        for label, snap in zip(labels, snapshots):
             if "host_cache" in snap and not (isinstance(snap["host_cache"], Mapping) and snap["host_cache"]):
                 violations.append(f"malformed host_cache telemetry in /v1/stats ({label}: {snap['host_cache']!r})")
+    if not telemetry_exempt and not telemetry_incomplete:
         if not a_hc:
             violations.append("missing host_cache telemetry in /v1/stats")
         if stores_completed <= 0 or store_bytes <= 0:
@@ -3716,7 +3737,7 @@ def compute_hostcache_metrics(
     post_evict_restore_bytes: int | None = None
     post_evict_restore_mean_ms: float | None = None
     post_evict_restore_gbps: float | None = None
-    if post_evict_stats is not None and not telemetry_exempt:
+    if post_evict_stats is not None and not telemetry_exempt and not telemetry_incomplete:
         pe_hc = post_evict_stats.get("host_cache") if isinstance(post_evict_stats.get("host_cache"), Mapping) else {}
         if not pe_hc:
             violations.append("missing post_evict host_cache telemetry in /v1/stats")
@@ -3773,6 +3794,7 @@ def compute_hostcache_metrics(
         "ok": len(violations) == 0,
         "violations": violations,
         "telemetry_exempt": telemetry_exempt,
+        "telemetry_incomplete": telemetry_incomplete,
         "stores_completed": stores_completed,
         "store_bytes": store_bytes,
         "store_latency_sum_ns": store_latency_ns,

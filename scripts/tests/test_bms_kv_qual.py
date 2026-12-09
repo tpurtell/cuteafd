@@ -3220,6 +3220,15 @@ def test_g10_plan_refuses_live_fidelity_without_an_api_key(tmp_path: Path):
     with pytest.raises(ValueError, match="CUTEAFD_API_KEY must be non-empty"):
         plan(cfg, env={"CUTEAFD_API_KEY": ""})
     assert mod.valid_cli_api_key("abc.DEF-123") and not mod.valid_cli_api_key("a\u00a0b")
+    # Review #1422 N: Rust's trim keeps the C0 separators U+001C-U+001F (Python's strip would
+    # drop them), so a key file edged with one is refused, as the CLI would.
+    for sep in "\x1c\x1d\x1e\x1f":
+        assert mod.cli_api_key_file_text(f"{sep}token\n") == f"{sep}token"
+        edged = tmp_path / "edged.key"
+        edged.write_text(f"token{sep}\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="not one token"):
+            plan(cfg, "--api-key-file", str(edged))
+    assert mod.cli_api_key_file_text("\u3000 token\u2028\n") == "token"
     assert plan(tmp_path / "test-bms.config").g10_arms
     # Precomputed artifacts for every arm need no key; one live arm still does.
     assert mod.require_g10_api_key(baseline_format="i8", bms_formats=["i4m:i8"], fidelity_baseline_json="b.json",
@@ -3294,6 +3303,33 @@ def test_g9_host_cache_stats_exemption_applies_only_when_none_are_published():
         res = mod.compute_hostcache_metrics({}, {**prefix, "host_cache": bad}, post_evict_stats={}, stats_exempt=reason)
         assert res["telemetry_exempt"] is None and res["ok"] is False, bad
         assert any(v.startswith("malformed host_cache telemetry in /v1/stats (after") for v in res["violations"]), bad
+
+
+def test_g9_partial_host_cache_snapshots_are_incomplete_never_an_implicit_zero():
+    """Review #1422 I: when some /v1/stats snapshots publish host_cache and others do not, no
+    delta is measured from an implicit zero: the host tier is NOT_MEASURED (INCOMPLETE), for any
+    family, and a complete published set is still checked in full."""
+    mod = load_module(launch_report=None)
+    prefix = {"prefix_cache": {"pages": 64, "pages_free": 60, "pages_retained": 4}}
+    after = {**prefix, "host_cache": {"stores_completed": 2, "store_bytes": 1 << 20, "store_latency_sum_ns": 10,
+                                      "device_evictions": 2, "host_hits": 1, "restores": 1,
+                                      "restore_bytes": 1 << 20, "restore_latency_sum_ns": 10}}
+    post = {"host_cache": {"stores_completed": 2, "store_bytes": 1 << 20, "device_evictions": 2}}
+    reason = mod.resolve_family_spec("glm5_flash").host_cache_stats_exempt
+    for exempt in (None, reason):
+        for before, post_evict, missing in (({}, post, "before"), ({"x": 1}, {}, "before, post_evict")):
+            res = mod.compute_hostcache_metrics(before, after, post_evict_stats=post_evict, stats_exempt=exempt)
+            assert res["telemetry_exempt"] is None
+            assert res["telemetry_incomplete"].startswith(f"host_cache missing from the {missing} /v1/stats"), res
+            assert res["ok"] is True and res["violations"] == []
+            tier = mod.host_tier_exercise(res, eviction_target=10, filler_tokens=12)
+            assert tier["exercised"] is None and "host_cache missing from the" in tier["reason"]
+            assert mod.g9_comparison_verdict(within_ok=True, chunk1_ok=True, memory_ok=True,
+                                             host_checks_ok=res["ok"], exercised=tier["exercised"])[0] == "PASS_HOST_NOT_MEASURED"
+    # The complete set measures the deltas.
+    full = mod.compute_hostcache_metrics({"host_cache": {"stores_completed": 0}}, after, post_evict_stats=post)
+    assert full["telemetry_incomplete"] is None and full["ok"] is True and full["stores_completed"] == 2
+    assert mod.host_tier_exercise(full, eviction_target=10, filler_tokens=12)["exercised"] is True
 
 
 def test_g9_host_not_measured_is_never_a_pass():
