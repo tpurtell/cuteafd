@@ -185,8 +185,10 @@ def test_lithos_parity_fixture_uses_native_config_and_explicit_context_only_wind
     assert '"--fixture-rows"' in source
     assert 'drafter.window = args.context_window' in source
     assert 'drafter.causal =' not in source
-    body = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "body")
-    assert 'self.causal' in ast.unparse(body)
+    def method(name):
+        return next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == name)
+    assert 'self.attention_mask(position, n_ctx)' in ast.unparse(method("body"))
+    assert 'self.causal' in ast.unparse(method("attention_mask"))
 
 
 def test_checkpoint_window_reaches_every_block_attention_entrypoint():
@@ -212,16 +214,13 @@ def test_checkpoint_window_reaches_every_block_attention_entrypoint():
 @pytest.mark.parametrize("window,position", [(17, 2500), (2048, 2500), (3072, 8192)])
 def test_reference_block_mask_is_query_relative(window, position):
     torch = pytest.importorskip("torch")
-    # Exercise the mask statements used by body(), without loading any weights.
-    body = next(node for node in ast.walk(ast.parse(ORACLE.read_text()))
-                if isinstance(node, ast.FunctionDef) and node.name == "body")
-    start = next(i for i, node in enumerate(body.body)
-                 if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "mask" for t in node.targets))
+    # body()'s mask, without loading any weights.
+    spec = importlib.util.spec_from_file_location("block_dspark_reference_mask_under_test", ORACLE)
+    reference = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(reference)
     from types import SimpleNamespace
-    scope = dict(torch=torch, b=8, n_ctx=window, position=position,
-                 self=SimpleNamespace(window=window, causal=True, device="cpu"))
-    exec(compile(ast.Module(body=body.body[start:start + 3], type_ignores=[]), str(ORACLE), "exec"), scope)
-    mask = scope["mask"]
+    drafter = SimpleNamespace(block=8, window=window, causal=True, device="cpu")
+    mask = reference.Drafter.attention_mask(drafter, position, window)
     keys = torch.arange(position - window, position + 8)
     queries = torch.arange(position, position + 8)
     expected = (keys[None] > queries[:, None] - window) & (keys[None] <= queries[:, None])

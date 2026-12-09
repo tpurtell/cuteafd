@@ -82,7 +82,10 @@ def test_snapshot_check_requires_the_pinned_revision_and_bytes(ergo, tmp_path):
     (other / "config.json").write_bytes(raw)
     with pytest.raises(ValueError):
         ergo.check_snapshot(other)
-    (pinned / "config.json").write_bytes(raw.replace(b'"rms_norm_eps":1e-12', b'"rms_norm_eps": 1e-12'))
+    # Same value, other bytes: the pin is on the bytes, not only the parsed fields.
+    respelled = raw.replace(b'"rms_norm_eps": 1e-12', b'"rms_norm_eps": 1.0e-12')
+    assert respelled != raw and json.loads(respelled) == json.loads(raw)
+    (pinned / "config.json").write_bytes(respelled)
     with pytest.raises(ValueError):
         ergo.check_snapshot(pinned)
 
