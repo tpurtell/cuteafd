@@ -57,6 +57,31 @@ int32_t cuteafd_router_select_softmax(const float* logits,uint32_t* ids,float* r
     int32_t experts,int32_t topk,float route_scale,int32_t round_bf16,void* stream);
 int32_t cuteafd_router_select_softmax_live(const float* logits,uint32_t* ids,float* routing,int32_t rows,
     int32_t experts,int32_t topk,float route_scale,int32_t round_bf16,const uint32_t* live_rows_ptr,void* stream);
+// Group-limited sigmoid/sqrtsoftplus bias routing (DeepSeek-V3 noaux_tc / Ling):
+// `logits` FP32 [rows,experts] (rewritten in place to activated scores),
+// `bias` FP32 [experts] (used for group scoring and selection only),
+// `ids` U32 [rows,topk], `routing` FP32 [rows,topk].
+// Partitions `experts` into `n_group` contiguous groups of `group_size = experts / n_group`
+// (`1 <= rows <= 65536`, `1 <= experts <= 1024`, `1 <= topk <= 16`, `topk <= experts`,
+// `1 <= n_group <= experts`, `experts % n_group == 0`, `1 <= topk_group <= n_group`,
+// `n_group == 1 || group_size >= 2`, `topk <= topk_group * group_size`, finite `route_scale`).
+// When `n_group > 1`, each group's score is the sum of the top-2 corrected scores
+// (`score + bias`) in that group; the `topk_group` highest-scoring groups survive
+// (lower group index wins exact ties), and global `topk` experts are chosen from
+// surviving groups in descending corrected-score order (lower expert ID wins exact ties).
+// Weights normalize uncorrected activated scores with `+ 1e-20f` times `route_scale`.
+// Dispatch depends only on static geometry, never on `rows` (strict decode invariance).
+// When `n_group == 1` (`topk_group == 1`) and `rows <= 4096`, delegates to `cuteafd_router_select`.
+int32_t cuteafd_router_select_grouped(float* logits,const float* bias,uint32_t* ids,float* routing,
+    int32_t rows,int32_t experts,int32_t topk,int32_t n_group,int32_t topk_group,
+    float route_scale,int32_t sigmoid,void* stream);
+// Zero-waste bucketed-graph variant of `cuteafd_router_select_grouped`: reads
+// `*live_rows_ptr` on device (when non-null) and masks padded rows `row >= *live_rows_ptr`
+// to `ids = UINT32_MAX`, `routing = 0.0f` before touching `logits` or `bias`.
+// A null `live_rows_ptr` dispatches to `cuteafd_router_select_grouped`.
+int32_t cuteafd_router_select_grouped_live(float* logits,const float* bias,uint32_t* ids,float* routing,
+    int32_t rows,int32_t experts,int32_t topk,int32_t n_group,int32_t topk_group,
+    float route_scale,int32_t sigmoid,const uint32_t* live_rows_ptr,void* stream);
 #ifdef __cplusplus
 }
 #endif

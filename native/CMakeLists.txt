@@ -445,6 +445,7 @@ if(CUTEAFD_ENABLE_CUDA)
     families/deepseek_v41/cuda/v41_dspark.cu
     families/deepseek_v41/cuda/v41_hc.cu
     shared/cuda/expert_router.cu
+    shared/cuda/expert_router_grouped.cu
     families/deepseek_v4/cuda/dsv4_dspark.cu
     families/glm5/cuda/glm_dflash.cu
     families/glm5_flash/cuda/glmf_dspark.cu
@@ -863,6 +864,14 @@ if(CUTEAFD_ENABLE_CUDA)
   target_link_libraries(cuteafd_glm_mla_prefill_selftest PRIVATE cuteafd_native CUDA::cudart)
   add_test(NAME cuteafd_glm_mla_prefill_selftest COMMAND cuteafd_glm_mla_prefill_selftest 512 656 64 2)
   add_test(NAME cuteafd_glm_mla_prefill_selftest_528 COMMAND cuteafd_glm_mla_prefill_selftest 512 528 64 2)
+  # Group-limited router (n_group/topk_group): CPU oracle, Ling 512/8/4/8, batch invariance,
+  # live-row masking, control parity, adversarial ties, and invalid-arg rejection.
+  add_executable(cuteafd_expert_router_grouped_selftest tests/expert_router_grouped_selftest.cu)
+  set_target_properties(cuteafd_expert_router_grouped_selftest PROPERTIES
+    CUDA_ARCHITECTURES "${CUTEAFD_CUDA_ARCHITECTURES}")
+  target_link_libraries(cuteafd_expert_router_grouped_selftest PRIVATE cuteafd_native CUDA::cudart)
+  add_test(NAME cuteafd_expert_router_grouped_selftest COMMAND cuteafd_expert_router_grouped_selftest)
+  set_tests_properties(cuteafd_expert_router_grouped_selftest PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 # Host-ISA variants (CUTEAFD_HOST_ISA beyond its first entry): the base library

@@ -64,6 +64,16 @@ pub struct MoeSpec {
     pub groups: Option<(usize, usize)>,
 }
 
+impl MoeSpec {
+    /// Validate `self.groups` (when present) against the shared group-limited router contract.
+    pub fn validate_groups(&self) -> Result<(), cuteafd_core::router::RouterError> {
+        if let Some((n_group, topk_group)) = self.groups {
+            cuteafd_core::router::validate_router_groups(self.experts, self.top_k, n_group, topk_group)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum SpeculatorSpec {
@@ -205,5 +215,34 @@ impl TensorRole {
     }
     pub fn expert(component: Component, layer: usize, expert: usize) -> Self {
         Self { component, layer: Some(layer), expert: Some(expert) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moe_spec_validates_group_limited_routing() {
+        let ling = MoeSpec {
+            experts: 512,
+            top_k: 8,
+            intermediate: 1280,
+            shared_experts: 1,
+            shared_intermediate: 1280,
+            scoring: "sigmoid".into(),
+            routed_scaling: Some(2.5),
+            groups: Some((8, 4)),
+        };
+        assert!(ling.validate_groups().is_ok());
+
+        let ungrouped = MoeSpec { groups: None, ..ling.clone() };
+        assert!(ungrouped.validate_groups().is_ok());
+
+        let bad_div = MoeSpec { groups: Some((6, 4)), ..ling.clone() };
+        assert!(bad_div.validate_groups().is_err());
+
+        let bad_topk = MoeSpec { experts: 16, top_k: 5, groups: Some((8, 2)), ..ling };
+        assert!(bad_topk.validate_groups().is_err());
     }
 }

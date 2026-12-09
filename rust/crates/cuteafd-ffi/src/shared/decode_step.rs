@@ -49,6 +49,8 @@ impl DecodeStepHeader {
 pub enum LiveDecodeAbiSymbol {
     /// `cuteafd_router_select_live` (sigmoid / bias-routed MoE selection).
     RouterSelect,
+    /// `cuteafd_router_select_grouped_live` (group-limited sigmoid / bias-routed MoE selection).
+    RouterSelectGrouped,
     /// `cuteafd_router_select_softmax_live` (softmax-routed MoE selection).
     RouterSelectSoftmax,
     /// `cuteafd_cuda_embed_gather_bf16_live_async` (in-graph BF16 token embedding gather).
@@ -77,8 +79,9 @@ pub enum LiveDecodeAbiSymbol {
 
 impl LiveDecodeAbiSymbol {
     /// Every shared zero-waste `*live_rows_ptr` native ABI symbol exported by `libcuteafd_native.so`.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::RouterSelect,
+        Self::RouterSelectGrouped,
         Self::RouterSelectSoftmax,
         Self::EmbedGatherBf16,
         Self::VocabHeadRows,
@@ -97,6 +100,7 @@ impl LiveDecodeAbiSymbol {
     pub const fn c_name(self) -> &'static str {
         match self {
             Self::RouterSelect => "cuteafd_router_select_live",
+            Self::RouterSelectGrouped => "cuteafd_router_select_grouped_live",
             Self::RouterSelectSoftmax => "cuteafd_router_select_softmax_live",
             Self::EmbedGatherBf16 => "cuteafd_cuda_embed_gather_bf16_live_async",
             Self::VocabHeadRows => "cuteafd_vocab_head_rows_live",
@@ -123,6 +127,7 @@ impl LiveDecodeAbiSymbol {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LiveDecodeAbiRequirements {
     pub router_select: bool,
+    pub router_select_grouped: bool,
     pub router_select_softmax: bool,
     pub embed_gather_bf16: bool,
     pub vocab_head_rows: bool,
@@ -142,6 +147,7 @@ impl LiveDecodeAbiRequirements {
     pub const fn all() -> Self {
         Self {
             router_select: true,
+            router_select_grouped: true,
             router_select_softmax: true,
             embed_gather_bf16: true,
             vocab_head_rows: true,
@@ -161,6 +167,7 @@ impl LiveDecodeAbiRequirements {
     pub fn symbols(self) -> Vec<LiveDecodeAbiSymbol> {
         let pairs = [
             (self.router_select, LiveDecodeAbiSymbol::RouterSelect),
+            (self.router_select_grouped, LiveDecodeAbiSymbol::RouterSelectGrouped),
             (self.router_select_softmax, LiveDecodeAbiSymbol::RouterSelectSoftmax),
             (self.embed_gather_bf16, LiveDecodeAbiSymbol::EmbedGatherBf16),
             (self.vocab_head_rows, LiveDecodeAbiSymbol::VocabHeadRows),
@@ -377,11 +384,16 @@ mod tests {
         // Verify each individual requirement flag yields exactly its matching symbol,
         // explicitly including the 3 symbols previously omitted from the fixed probe
         // (`vocab_head_rows`, `logits_greedy_f32`, `router_select_softmax`) and `rtx_tp2_sum`.
-        let cases: [(LiveDecodeAbiRequirements, LiveDecodeAbiSymbol, &str); 13] = [
+        let cases: [(LiveDecodeAbiRequirements, LiveDecodeAbiSymbol, &str); 14] = [
             (
                 LiveDecodeAbiRequirements { router_select: true, ..Default::default() },
                 LiveDecodeAbiSymbol::RouterSelect,
                 "cuteafd_router_select_live",
+            ),
+            (
+                LiveDecodeAbiRequirements { router_select_grouped: true, ..Default::default() },
+                LiveDecodeAbiSymbol::RouterSelectGrouped,
+                "cuteafd_router_select_grouped_live",
             ),
             (
                 LiveDecodeAbiRequirements { router_select_softmax: true, ..Default::default() },

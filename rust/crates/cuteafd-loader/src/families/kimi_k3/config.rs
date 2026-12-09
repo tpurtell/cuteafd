@@ -359,6 +359,7 @@ pub(crate) mod tests {
             ("mla_use_output_gate", json!(false), "output gate"),
             ("moe_router_activation_func", json!("softmax"), "sigmoid"),
             ("num_expert_group", json!(4), "one expert group"),
+            ("topk_group", json!(2), "one expert group"),
             ("latent_moe_use_norm", json!(false), "routed_expert_norm"),
             ("num_nextn_predict_layers", json!(1), "MTP"),
         ] {

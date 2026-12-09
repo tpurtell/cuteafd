@@ -206,3 +206,142 @@ def test_v41_reference_qualifier_compares_all_fields_bitwise(monkeypatch):
     signed_zero[0][0, 0] = -0.0
     with pytest.raises(AssertionError):
         qualifier.assert_outputs_bitwise(signed_zero, reference, 128, 1)
+
+
+def test_grouped_router_ling_shape_and_general_shapes():
+    rng = np.random.default_rng(504)
+    for experts, n_group, topk_group, topk, scale in (
+        (512, 8, 4, 8, 2.5),
+        (256, 8, 4, 8, 2.5),
+        (128, 4, 2, 4, 1.5),
+        (64, 4, 2, 2, 2.0),
+        (160, 8, 3, 6, 1.0),
+    ):
+        logits = rng.standard_normal((16, experts), dtype=np.float32) * 2.0
+        bias = rng.standard_normal(experts, dtype=np.float32) * 0.25
+        ids, weights = ROUTER.oracle_grouped(
+            logits, bias, topk=topk, n_group=n_group, topk_group=topk_group, scale=scale, sigmoid=True
+        )
+        assert ids.shape == (16, topk)
+        assert weights.shape == (16, topk)
+        group_size = experts // n_group
+        for r in range(16):
+            # At most topk_group distinct groups may appear in any row's selected experts.
+            assert len(set((ids[r] // group_size).tolist())) <= topk_group
+            assert len(set(ids[r].tolist())) == topk
+        np.testing.assert_allclose(weights.sum(axis=-1), scale, rtol=3e-6, atol=2e-7)
+
+
+def test_grouped_router_ties_negative_biases_and_top2_vs_top1():
+    # Group 1 & Group 2 tie at top-2 sum = -3.0 (Group 1 wins lower index).
+    # Group 3 has single highest expert (+0.25), but top-2 sum = -9.25 (excluded!).
+    logits = np.zeros((1, 16), dtype=np.float32)
+    bias = np.array(
+        [-5, -5, -5, -5, -2, -2, -10, -10, -2, -2, -3, -3, -0.25, -10, -10, -10],
+        dtype=np.float32,
+    )
+    ids, weights = ROUTER.oracle_grouped(logits, bias, topk=4, n_group=4, topk_group=1, scale=2.5)
+    np.testing.assert_array_equal(ids[0], np.array([4, 5, 6, 7]))
+    np.testing.assert_allclose(weights[0], np.full(4, 2.5 / 4, dtype=np.float32), rtol=2e-7)
+
+    # Zero-sum underflow (-1000 logits -> scores 0 -> weights 0 without NaN).
+    ids_z, weights_z = ROUTER.oracle_grouped(
+        np.full((2, 512), -1000.0, dtype=np.float32),
+        np.zeros(512, dtype=np.float32),
+        topk=8, n_group=8, topk_group=4, scale=2.5,
+    )
+    np.testing.assert_array_equal(ids_z[0], np.arange(8))
+    np.testing.assert_array_equal(weights_z, 0.0)
+
+
+def test_grouped_router_n_group_1_parity_and_batch_bitwise_invariance():
+    rng = np.random.default_rng(5041)
+    logits = rng.standard_normal((128, 512), dtype=np.float32) * 2.5
+    bias = rng.standard_normal(512, dtype=np.float32) * 0.2
+
+    # n_group=1 matches existing ungrouped oracle bitwise.
+    ref_ids, ref_w = ROUTER.oracle(logits, bias, topk=8, scale=2.5, sigmoid=True)
+    grp_ids, grp_w = ROUTER.oracle_grouped(logits, bias, topk=8, n_group=1, topk_group=1, scale=2.5)
+    np.testing.assert_array_equal(grp_ids, ref_ids)
+    np.testing.assert_array_equal(grp_w.view(np.uint32), ref_w.view(np.uint32))
+
+    # Batch-size bitwise invariance across M=1 vs M=64 vs M=128 on Ling 512/8/4/8.
+    b128_ids, b128_w = ROUTER.oracle_grouped(logits, bias, topk=8, n_group=8, topk_group=4, scale=2.5)
+    b64_ids, b64_w = ROUTER.oracle_grouped(logits[:64], bias, topk=8, n_group=8, topk_group=4, scale=2.5)
+    for row in (0, 1, 7, 63):
+        s_ids, s_w = ROUTER.oracle_grouped(logits[row:row + 1], bias, topk=8, n_group=8, topk_group=4, scale=2.5)
+        np.testing.assert_array_equal(b64_ids[row], s_ids[0])
+        np.testing.assert_array_equal(b128_ids[row], s_ids[0])
+        np.testing.assert_array_equal(b64_w[row].view(np.uint32), s_w[0].view(np.uint32))
+        np.testing.assert_array_equal(b128_w[row].view(np.uint32), s_w[0].view(np.uint32))
+
+
+def test_grouped_router_rejects_invalid_params():
+    import pytest
+
+    logits = np.zeros((1, 16), dtype=np.float32)
+    bias = np.zeros(16, dtype=np.float32)
+    for kwargs in (
+        dict(topk=2, n_group=0, topk_group=1),
+        dict(topk=2, n_group=3, topk_group=1),
+        dict(topk=2, n_group=4, topk_group=0),
+        dict(topk=2, n_group=4, topk_group=5),
+        dict(topk=2, n_group=16, topk_group=4),  # group_size == 1 < 2
+        dict(topk=5, n_group=8, topk_group=2),   # topk > 2 * 2
+        dict(topk=2, n_group=4, topk_group=2, scale=float("nan")),
+    ):
+        with pytest.raises(ValueError):
+            ROUTER.oracle_grouped(logits, bias, **kwargs)
+
+
+def test_grouped_router_is_separate_tu_and_row_invariant():
+    header = (ROOT / "native/shared/include/cuteafd_router.h").read_text()
+    assert "cuteafd_router_select_grouped(" in header
+    assert "cuteafd_router_select_grouped_live(" in header
+
+    cmake = (ROOT / "native/CMakeLists.txt").read_text()
+    assert "shared/cuda/expert_router_grouped.cu" in cmake
+
+    grouped = (ROOT / "native/shared/cuda/expert_router_grouped.cu").read_text()
+    assert 'extern "C" int32_t cuteafd_router_select_grouped(' in grouped
+    assert 'extern "C" int32_t cuteafd_router_select_grouped_live(' in grouped
+    # Null live_rows_ptr must dispatch to the exact-row entry point.
+    live_fn = grouped[grouped.index('extern "C" int32_t cuteafd_router_select_grouped_live('):]
+    assert "if (!live_rows_ptr)" in live_fn
+    assert "return cuteafd_router_select_grouped(" in live_fn
+    # Padded rows must exit before reading logits or bias.
+    kernel = grouped[grouped.index("select_grouped_kernel("):grouped.index("bool span(")]
+    assert kernel.index("inactive_live_row(") < kernel.index("scores[row * experts + tid]")
+    # Kernel launch template must depend only on static geometry, never on rows.
+    launcher = grouped[grouped.index("int32_t launch_grouped("):grouped.index("}  // namespace")]
+    assert "rows <=" not in launcher and "rows >" not in launcher and "rows<" not in launcher and "rows>" not in launcher
+
+
+def test_grouped_router_cross_language_golden_digest():
+    """Bit-exact FNV-1a digest matching Rust cuteafd_core::router and C++/CUDA selftest."""
+    rows, experts = 4, 512
+    logits = np.zeros((rows, experts), dtype=np.float32)
+    bias = np.array(
+        [((e // 64) * 3 + ((e % 64) % 7) - 12) * 0.0625 for e in range(experts)],
+        dtype=np.float32,
+    )
+    logits[1, :] = -1000.0
+    logits[1, 0] = 1000.0
+    for g in (2, 3, 5, 7):
+        logits[1, g * 64 + 5] = 1000.0
+        logits[1, g * 64 + 37] = 1000.0
+    logits[2, :] = -1000.0
+    logits[3, ::16] = 1000.0
+
+    with np.errstate(over="ignore"):
+        scores = (np.float32(1) / (np.float32(1) + np.exp(-logits))).astype(np.float32)
+    ids, weights = ROUTER.oracle_grouped(logits, bias, topk=8, n_group=8, topk_group=4, scale=2.5, sigmoid=True)
+
+    h = 0xcbf29ce484222325
+    mask = 0xffffffffffffffff
+    for arr in (scores.view(np.uint32).ravel(), ids.astype(np.uint32).ravel(), weights.view(np.uint32).ravel()):
+        for word in arr.tolist():
+            for shift in (0, 8, 16, 24):
+                h ^= (word >> shift) & 0xff
+                h = (h * 0x100000001b3) & mask
+    assert h == 0x07c9a224040682e3, f"expected 0x07c9a224040682e3, got 0x{h:016x}"

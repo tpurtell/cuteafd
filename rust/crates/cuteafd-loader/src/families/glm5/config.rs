@@ -143,7 +143,9 @@ impl GlmDsaConfig {
             None => first_k.context("glm_moe_dsa config lacks first_k_dense_replace")?,
         };
         ensure!(v["scoring_func"] == "sigmoid" && v["topk_method"] == "noaux_tc"
-            && v["n_group"].as_u64().unwrap_or(1) == 1, "GLM routing must be sigmoid noaux_tc without groups");
+            && v["n_group"].as_u64().unwrap_or(1) == 1
+            && v["topk_group"].as_u64().unwrap_or(1) == 1,
+            "GLM routing must be sigmoid noaux_tc without groups");
         ensure!(v["rope_interleave"].as_bool().unwrap_or(true), "GLM RoPE is interleaved");
         let rope_theta = v["rope_parameters"]["rope_theta"].as_f64()
             .or_else(|| v["rope_theta"].as_f64()).context("glm_moe_dsa config lacks rope_theta")?;
@@ -362,6 +364,15 @@ mod tests {
             assert_eq!(cfg.kv_source(layer), layer, "GLM 5.3 owns every KV layer");
         }
         assert!((cfg.softmax_scale() - 1.0 / 16.0).abs() < 1e-12);
+
+        // Non-grouped family must fail closed if a checkpoint sets n_group > 1 or topk_group != 1.
+        let mut grouped = v.clone();
+        grouped["n_group"] = serde_json::json!(8);
+        grouped["topk_group"] = serde_json::json!(4);
+        assert!(GlmDsaConfig::from_hf(&grouped).unwrap_err().to_string().contains("without groups"));
+        let mut bad_topk_group = v.clone();
+        bad_topk_group["topk_group"] = serde_json::json!(2);
+        assert!(GlmDsaConfig::from_hf(&bad_topk_group).unwrap_err().to_string().contains("without groups"));
         Ok(())
     }
 }

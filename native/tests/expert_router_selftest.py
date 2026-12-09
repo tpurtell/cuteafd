@@ -27,6 +27,69 @@ def oracle(logits, correction, topk=16, scale=1.0, sigmoid=True):
     return ids, selected / (total + np.float32(1e-20)) * np.float32(scale)
 
 
+def oracle_grouped(logits, correction, topk=8, n_group=8, topk_group=4, scale=2.5, sigmoid=True):
+    """Group-limited noaux_tc gate math with explicit lower-index tie-breaking.
+
+    Matches `cuteafd_router_select_grouped`:
+    - `scores = sigmoid(logits)` (or `sqrtsoftplus(logits)` when `sigmoid=False`)
+    - `choice = scores + correction`
+    - When `n_group > 1`: each group's score is the FP32 sum of its top-2 `choice`
+      values; the `topk_group` groups with highest score survive (lower group index
+      wins exact ties).
+    - Global `topk` experts are chosen from surviving groups in descending `choice`
+      order (lower expert index wins exact ties).
+    - Output weights normalize the gathered unbiased `scores` with `+ 1e-20` times `scale`.
+    """
+    logits = np.asarray(logits, dtype=np.float32)
+    correction = np.asarray(correction, dtype=np.float32)
+    if logits.ndim != 2:
+        raise ValueError(f"expected 2D logits, got shape {logits.shape}")
+    rows, experts = logits.shape
+    if correction.shape != (experts,):
+        raise ValueError(f"expected correction shape ({experts},), got {correction.shape}")
+    if rows < 1 or experts < 1 or experts > 1024 or topk < 1 or topk > 16 or topk > experts:
+        raise ValueError(f"invalid router geometry rows={rows}, experts={experts}, topk={topk}")
+    if n_group < 1 or n_group > experts or experts % n_group != 0:
+        raise ValueError(f"invalid n_group={n_group} for experts={experts}")
+    if topk_group < 1 or topk_group > n_group:
+        raise ValueError(f"invalid topk_group={topk_group} for n_group={n_group}")
+    group_size = experts // n_group
+    if n_group > 1 and group_size < 2:
+        raise ValueError(f"group_size={group_size} must be >= 2 when n_group > 1")
+    if topk > topk_group * group_size:
+        raise ValueError(f"topk={topk} exceeds surviving experts {topk_group * group_size}")
+    if not np.isfinite(scale):
+        raise ValueError(f"non-finite route_scale={scale}")
+
+    if sigmoid:
+        with np.errstate(over="ignore"):
+            scores = np.float32(1) / (np.float32(1) + np.exp(-logits))
+    else:
+        scores = np.sqrt(np.where(logits > 20, logits, np.logaddexp(0, logits))).astype(np.float32)
+    choice = (scores + correction).astype(np.float32)
+
+    if n_group > 1 and topk_group < n_group:
+        grouped = choice.reshape(rows, n_group, group_size)
+        # Exact top-2 sum per group (sorted descending so [..., 0] + [..., 1] is top-2 sum).
+        top2 = np.sort(grouped, axis=-1)[..., -2:]
+        group_scores = (top2[..., 1] + top2[..., 0]).astype(np.float32)
+        # Stable argsort on negated group scores gives lower group index on exact ties.
+        winning_groups = np.argsort(-group_scores, axis=-1, kind="stable")[:, :topk_group]
+        mask = np.zeros((rows, n_group), dtype=bool)
+        np.put_along_axis(mask, winning_groups, True, axis=1)
+        expert_mask = np.repeat(mask, group_size, axis=1)
+        masked_choice = np.where(expert_mask, choice, np.float32(-np.inf))
+    else:
+        masked_choice = choice
+
+    ids = np.argsort(-masked_choice, axis=-1, kind="stable")[:, :topk]
+    selected = np.take_along_axis(scores, ids, axis=1)
+    total = np.zeros((rows, 1), dtype=np.float32)
+    for rank in range(topk):
+        total += selected[:, rank:rank + 1]
+    return ids, (selected / (total + np.float32(1e-20)) * np.float32(scale)).astype(np.float32)
+
+
 def range_tensor(snapshot, index, name):
     """Read only one indexed tensor's bytes, never the containing weight shard."""
     with (snapshot / index[name]).open("rb") as f:

@@ -15,6 +15,12 @@ pub mod dense_attention;
 pub mod attention;
 pub mod ffn_activation;
 pub use ffn_activation::FfnActivation;
+pub mod router;
+pub use router::{
+    router_select_grouped_cpu, router_select_grouped_live_cpu, validate_router_groups,
+    RouterError, RouterGroupConfig, RouterScoreKind, RouterSelection, ROUTER_MAX_EXPERTS,
+    ROUTER_MAX_ROWS, ROUTER_MAX_TOPK, ROUTER_NORM_EPS,
+};
 pub mod coordinator_programs;
 pub mod expert_geometry;
 pub mod expert_usage;

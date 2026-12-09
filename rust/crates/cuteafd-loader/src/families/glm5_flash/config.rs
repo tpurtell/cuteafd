@@ -96,7 +96,9 @@ impl GlmNextConfig {
         ensure!(v["indexer_types"].as_array().map_or(true, |t| t.iter().all(|x| x == "full")),
             "shared-indexer layers are not supported yet");
         ensure!(v["scoring_func"].as_str().unwrap_or("sigmoid") == "sigmoid"
-            && v["n_group"].as_u64().unwrap_or(1) == 1 && v["norm_topk_prob"].as_bool().unwrap_or(true),
+            && v["n_group"].as_u64().unwrap_or(1) == 1
+            && v["topk_group"].as_u64().unwrap_or(1) == 1
+            && v["norm_topk_prob"].as_bool().unwrap_or(true),
             "glm5_next routing must be normalized sigmoid noaux_tc without groups");
         ensure!(linear["gate_lower_bound"].as_f64() == Some(-5.0) && int(linear, "short_conv_kernel_size")? == 4,
             "the glmf KDA program is built for a -5 gate bound and a 4-tap short conv");
@@ -167,7 +169,7 @@ mod tests {
         let types: Vec<&str> = (0..45).map(|l| if l % 4 == 3 { "deepseek_sparse_attention" } else { "linear_attention" })
             .collect();
         let mlp: Vec<&str> = (0..45).map(|l| if l < 3 { "dense" } else { "sparse" }).collect();
-        let cfg = GlmNextConfig::from_hf(&serde_json::json!({
+        let raw = serde_json::json!({
             "model_type": "glm5_next", "text_config": {
                 "model_type": "glm5_next_text", "vocab_size": 154880, "hidden_size": 4096, "num_hidden_layers": 45,
                 "layer_types": types, "mlp_layer_types": mlp, "intermediate_size": 12288, "n_routed_experts": 288,
@@ -177,11 +179,21 @@ mod tests {
                 "qk_nope_head_dim": 256, "v_head_dim": 256, "index_topk": 2048, "index_kpool": 4,
                 "eos_token_id": [154820, 154827, 154829],
                 "linear_attn_config": {"num_heads": 64, "head_dim": 128, "short_conv_kernel_size": 4,
-                                       "gate_lower_bound": -5.0}}}))?;
+                                       "gate_lower_bound": -5.0}}});
+        let cfg = GlmNextConfig::from_hf(&raw)?;
         assert_eq!(cfg.attention.iter().filter(|a| **a == GlmNextAttention::Kda).count(), 34);
         assert_eq!(cfg.attention[3], GlmNextAttention::Mla);
         assert_eq!(cfg.dense.iter().filter(|d| **d).count(), 3);
         assert_eq!(cfg.dense_context(), 2051);
+
+        // Non-grouped family must fail closed if a checkpoint sets n_group > 1 or topk_group != 1.
+        let mut grouped = raw.clone();
+        grouped["text_config"]["n_group"] = serde_json::json!(8);
+        grouped["text_config"]["topk_group"] = serde_json::json!(4);
+        assert!(GlmNextConfig::from_hf(&grouped).unwrap_err().to_string().contains("without groups"));
+        let mut bad_topk_group = raw.clone();
+        bad_topk_group["text_config"]["topk_group"] = serde_json::json!(2);
+        assert!(GlmNextConfig::from_hf(&bad_topk_group).unwrap_err().to_string().contains("without groups"));
         Ok(())
     }
 }

@@ -3381,6 +3381,55 @@ impl NativeLibrary {
         if status != 0 { return Err(crate::memory_ledger::capture_failure(anyhow::anyhow!("live router select failed with {status}"))); }
         Ok(())
     }
+
+    /// Group-limited sigmoid/sqrtsoftplus bias routing (`cuteafd_router_select_grouped`):
+    /// partitions `experts` into `n_group` contiguous groups, scores each group by the sum
+    /// of its top-2 corrected scores (`score + bias`), keeps `topk_group` groups (lower group
+    /// index wins ties), and selects global `topk` experts from surviving groups (lower expert
+    /// index wins ties). Weights normalize uncorrected activated scores with `+ 1e-20` times
+    /// `route_scale`.
+    ///
+    /// # Safety
+    /// Device pointers of the documented sizes (`logits` `[rows, experts]`, `bias` `[experts]`,
+    /// `ids` and `routing` `[rows, topk]`), 4-byte aligned, disjoint, and live until `stream` drains.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn router_select_grouped(&self, logits: *mut c_void, bias: *const c_void, ids: *mut c_void,
+        routing: *mut c_void, rows: usize, experts: usize, topk: usize, n_group: usize, topk_group: usize,
+        route_scale: f32, sigmoid: bool, stream: *mut c_void) -> Result<()> {
+        type Select = unsafe extern "C" fn(*mut c_void, *const c_void, *mut c_void, *mut c_void,
+            i32, i32, i32, i32, i32, f32, i32, *mut c_void) -> i32;
+        let select = *unsafe { self.lib.get::<Select>(b"cuteafd_router_select_grouped") }?;
+        let status = unsafe {
+            select(logits, bias, ids, routing, i32::try_from(rows)?, i32::try_from(experts)?,
+                i32::try_from(topk)?, i32::try_from(n_group)?, i32::try_from(topk_group)?,
+                route_scale, i32::from(sigmoid), stream)
+        };
+        if status != 0 { return Err(crate::memory_ledger::capture_failure(anyhow::anyhow!("grouped router select failed with {status}"))); }
+        Ok(())
+    }
+
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::router_select_grouped`]: masks padded
+    /// rows `row >= *live_rows_ptr` to `ids = UINT32_MAX, routing = 0.0f` before reading logits
+    /// or bias. A null `live_rows_ptr` dispatches to [`Self::router_select_grouped`].
+    ///
+    /// # Safety
+    /// As [`Self::router_select_grouped`], plus `live_rows_ptr` (when non-null) points to a live
+    /// 4-byte aligned `u32` in device memory on `stream`'s device.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn router_select_grouped_live(&self, logits: *mut c_void, bias: *const c_void, ids: *mut c_void,
+        routing: *mut c_void, rows: usize, experts: usize, topk: usize, n_group: usize, topk_group: usize,
+        route_scale: f32, sigmoid: bool, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        type Select = unsafe extern "C" fn(*mut c_void, *const c_void, *mut c_void, *mut c_void,
+            i32, i32, i32, i32, i32, f32, i32, *const u32, *mut c_void) -> i32;
+        let select = *unsafe { self.lib.get::<Select>(b"cuteafd_router_select_grouped_live") }?;
+        let status = unsafe {
+            select(logits, bias, ids, routing, i32::try_from(rows)?, i32::try_from(experts)?,
+                i32::try_from(topk)?, i32::try_from(n_group)?, i32::try_from(topk_group)?,
+                route_scale, i32::from(sigmoid), live_rows_ptr, stream)
+        };
+        if status != 0 { return Err(crate::memory_ledger::capture_failure(anyhow::anyhow!("live grouped router select failed with {status}"))); }
+        Ok(())
+    }
 }
 
 impl NativeLibrary {
