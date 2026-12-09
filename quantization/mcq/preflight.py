@@ -74,15 +74,19 @@ def _compare(unit, ours, theirs, exact, bar):
 
 
 @torch.inference_mode()
-def run(adapter_class, source, probes, root, *, device, host_class="gb10", binding=None, **options):
+def run(adapter_class, source, probes, root, *, device, host_class="gb10", binding=None, scope=None, **options):
     """Run the preflight under ``root``; return and write ``preflight.json``. Never resumed.
+
+    ``scope`` is a pilot's unit list: an adapter may then bound its representative units to that
+    prefix and cover what lies past it with ``standalone_checks(scratch, device)`` (bounded
+    probes of single units, recorded in the receipt). The receipt names the units it covers.
 
     ``binding`` is recorded in the receipt: what the caller requires to be unchanged (recipe,
     contract, pins, corpus) for this receipt and its held-out boundaries to stay valid."""
     root, device = Path(root), torch.device(device)
     if (root / "preflight.json").exists():
         raise ValueError(f"{root} already holds a preflight receipt")
-    units = adapter_class(source, probes, **options).preflight_units()
+    units = adapter_class(source, probes, units=scope, **options).preflight_units()
     adapter = adapter_class(source, probes, units=units, **options)
     audit = adapter.audit()
     work = root / "preflight"
@@ -126,9 +130,13 @@ def run(adapter_class, source, probes, root, *, device, host_class="gb10", bindi
             if reference is not None:
                 checks.append(_compare(unit, records(), reference, adapter.exact(unit), adapter.reference_bar))
     journal.close()
+    standalone = getattr(adapter, "standalone_checks", None)
+    extra = None if standalone is None else standalone(work / "standalone", device)
     shutil.rmtree(work)
     report = dict(status="passed", adapter=adapter.name, units=units, audit=audit, checks=checks,
                   probe_tokens=[int(ids.numel()) for ids in probes], source=source.identity(),
                   binding=binding)
+    if extra is not None:
+        report["standalone"] = extra
     journaling.atomic_json(root / "preflight.json", report)
     return report

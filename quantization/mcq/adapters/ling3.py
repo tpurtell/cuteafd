@@ -26,7 +26,7 @@ import re
 import torch
 import torch.nn.functional as F
 
-from .. import calibrate, grouped, kda, ling3_ops as ops, source as sourcing
+from .. import calibrate, encode, grouped, kda, ling3_ops as ops, source as sourcing
 from ..fork import REPOSITORY
 from . import Module
 
@@ -41,6 +41,8 @@ CHUNK_ROWS = 2048
 PROBE_TOKENS = 256
 PROBES = 6
 REFERENCE_BAR = 1e-9                           # FP32 on both sides: only the routed sum's order differs
+CLAMP_PROBE_TOKENS = 32                        # rows of one standalone clamped-layer probe
+CLAMP_PROBE_DOUBLINGS = 24
 ASSETS = ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "chat_template.jinja",
           "generation_config.json", "preprocessor_config.json")
 # How the panel is rendered for this family: thinking on, as chat_template.jinja defaults (D4).
@@ -493,18 +495,121 @@ class Adapter:
         return [torch.tensor(record["input_ids"][-PROBE_TOKENS:]) for record in records[:PROBES]]
 
     def preflight_units(self):
-        """The shortest causal prefix that reaches every layer kind: attention, dense or routed MLP,
-        and which SwiGLU limits (routed, shared) act under the numerics in force, so a clamped layer
-        is compared with the whole-layer forward too. ``head`` and the MTP layer compute nothing and
-        are left out. On the release the first clamped layer is late, so the prefix is long."""
-        c, kinds, last = self.config, set(), 0
-        for index in range(self.layers):
-            routed, shared = c.swiglu_limits(index, self.numerics.swiglu_limit) if c.is_moe(index) else (None, None)
-            kind = (c.is_mla(index), c.is_moe(index), routed is not None, shared is not None)
-            if kind not in kinds:
-                kinds.add(kind)
+        """The shortest causal prefix, inside this pass's own units, that reaches every layer kind
+        found there: attention, dense or routed MLP, and which SwiGLU limits (routed, shared) act
+        under the numerics in force. ``head`` and the MTP layer compute nothing and are left out.
+
+        For the whole checkpoint that prefix runs through the first clamped layer of each attention
+        kind (late in the release: nearly the whole decoder), which is the preflight a full run
+        starts with. A pilot's prefix stays inside the pilot; ``standalone_checks`` then covers the
+        clamped kinds past it."""
+        kinds, last = set(), 0
+        for index in self._decoder_layers():
+            if self._kind(index) not in kinds:
+                kinds.add(self._kind(index))
                 last = index
         return ["embed", *[self._unit(i) for i in range(last + 1)]]
+
+    def _decoder_layers(self):
+        return [self._index(unit) for unit in self._units if unit.startswith("layer-") and self._index(unit) < self.layers]
+
+    def _kind(self, index):
+        c = self.config
+        routed, shared = c.swiglu_limits(index, self.numerics.swiglu_limit) if c.is_moe(index) else (None, None)
+        return c.is_mla(index), c.is_moe(index), routed is not None, shared is not None
+
+    def standalone_checks(self, scratch, device):
+        """Bounded probes of the clamped layer kinds this pass's preflight prefix does not reach:
+        the first decoder layer of each such kind, alone, on its real weights (``_clamp_probe``).
+        Empty when the prefix reaches them all."""
+        reached = {self._kind(index) for index in self._decoder_layers()}
+        rows = []
+        for index in range(self.layers):
+            kind = self._kind(index)
+            if (kind[2] or kind[3]) and kind not in reached:
+                reached.add(kind)
+                rows.append(self._clamp_probe(index, scratch / self._unit(index), torch.device(device)))
+        return rows
+
+    @torch.inference_mode()
+    def _clamp_probe(self, index, scratch, device):
+        """One clamped MoE layer without its causal input: staged expert math against the reference.
+
+        No boundary exists for a late layer in a pilot, so the MLP input is constructed: seeded
+        normal rows, scaled up by doublings until the limit provably acts on both the routed experts
+        and the shared expert (counted on the pre-clamp factors; the probe fails if either count
+        stays zero). On that one input the staged path (the bank, ``_Experts.forward`` and the
+        ordered reduction, plus the shared expert) must meet the reference sum within
+        ``reference_bar``, and the limit must change the result. Only the routed experts' read
+        groups are read."""
+        c, unit = self.config, self._unit(index)
+        routed_limit, shared_limit = c.swiglu_limits(index, self.numerics.swiglu_limit)
+        if routed_limit is None or shared_limit is None:
+            raise ValueError(f"{unit}: the clamped probe expects a routed and a shared SwiGLU limit")
+        context = calibrate.UnitContext(unit, device, None, None)
+        plan = self.read_plan(unit)
+        with self.source.open(plan[:1], scratch / "core") as prefetcher, prefetcher.take(plan[0].id) as lease:
+            block = self.build(unit, lease.tensors, context)
+        w, spec, math = block.w, self.expert_groups(unit), self.expert_math(block, context)
+        base = torch.randn((CLAMP_PROBE_TOKENS, self.width), generator=torch.Generator().manual_seed(index)).to(device)
+
+        def active(gate, up, limit):
+            return int((F.silu(gate) > limit).sum()) + int((up.abs() > limit).sum())
+
+        loaded, scale = set(), 1.0
+        for attempt in range(CLAMP_PROBE_DOUBLINGS + 1):
+            x = base * scale
+            scores, choice, ids, gamma = ops.route(x, w, c)
+            groups = sorted({int(expert) // spec.group_size for expert in ids.unique().tolist()} - loaded)
+            if groups:
+                units = [plan[1 + group] for group in groups]
+                with self.source.open(units, scratch / f"experts-{attempt}") as prefetcher:
+                    for group in units:
+                        with prefetcher.take(group.id) as lease:
+                            self.load_experts(block, lease.tensors)
+                loaded.update(groups)
+            near, near_gamma = grouped.grouped_candidate_routes(
+                scores, choice, ids, groups=c.n_group, topk_group=c.topk_group, group_top=ops.GROUP_TOP,
+                norm_topk_prob=True, scale=c.routed_scaling_factor)
+            bank = calibrate.ExpertBank(iter([(x, ids, gamma, near, near_gamma)]), tokens=len(x), width=self.width,
+                                        experts=spec.count, top_k=spec.top_k, device=device,
+                                        input_dtype=spec.input_dtype, minimum=0)
+            routed_active = 0
+            for expert in ids.unique().tolist():
+                gate, up, _ = block.expert(expert)
+                rows = x[bank.natural(expert)[0]]
+                routed_active += active(ops.linear(rows, gate), ops.linear(rows, up), routed_limit)
+            p = "mlp.shared_experts."
+            shared_active = active(ops.linear(x, w[p + "gate_proj.weight"]), ops.linear(x, w[p + "up_proj.weight"]),
+                                   shared_limit)
+            if routed_active and shared_active:
+                break
+            scale *= 2.0
+        else:
+            raise ValueError(f"{unit}: the clamped probe could not make both SwiGLU limits act "
+                             f"(routed {routed_active}, shared {shared_active})")
+        buffers, workspace = encode.GatherBuffers.allocate(spec, device), math.workspace(device)
+
+        def staged(expert, rows):
+            if len(rows):
+                restored = dict(zip(PARTS, block.expert(expert)))
+                for chunk in bank.chunks(rows, buffers.gather, native_buffer=buffers.native):
+                    yield math.forward(chunk, restored, workspace)
+        ours = bank.combine(staged) + ops.mlp(x, w, p, shared_limit)
+        reference = ops.routed_experts(x, ids, gamma, block.expert, c, routed_limit) + ops.mlp(x, w, p, shared_limit)
+        unclamped = ops.routed_experts(x, ids, gamma, block.expert, c, None) + ops.mlp(x, w, p, None)
+
+        def nmse(actual, expected):
+            expected = expected.double()
+            return float((actual.double() - expected).square().sum() / expected.square().sum().clamp_min(1e-300))
+        error, effect = nmse(ours, reference), nmse(unclamped, reference)
+        if not bool(torch.isfinite(ours).all()) or not error <= self.reference_bar:
+            raise ValueError(f"{unit}: the clamped probe's staged path differs from the reference: NMSE {error:.3e}")
+        if not effect > 0:
+            raise ValueError(f"{unit}: the SwiGLU limit did not change the clamped probe's output")
+        return dict(unit=unit, kind="mla" if c.is_mla(index) else "kda", tokens=len(x), input_scale=scale,
+                    routed_clamp_active=routed_active, shared_clamp_active=shared_active, nmse=error,
+                    bar=self.reference_bar, clamp_effect_nmse=effect, expert_groups_read=len(loaded))
 
     def exact(self, unit):
         """A dense layer must equal the whole-layer forward bit for bit. A routed layer sums expert

@@ -122,14 +122,18 @@ def _identity(recipe, root, source, adapter, **scope):
         contract=recipe.contract().identity())
 
 
-def _require_preflight(root, binding):
+def _require_preflight(root, binding, units):
     """The receipt and the held-out boundaries beside it belong to exactly this recipe, contract,
-    corpus and code; a run root reused after any of them changed needs a new preflight."""
+    corpus and code; a run root reused after any of them changed needs a new preflight. ``units``
+    are the representative units this pass needs: a pilot-scoped receipt does not admit a longer pass."""
     path = Path(root) / "preflight.json"
     receipt = json.loads(path.read_text()) if path.exists() else {}
     if receipt.get("status") != "passed" or receipt.get("binding") != binding:
         raise ValueError("this needs a passed reference-forward preflight of the same source, recipe, "
                          "numerics contract, pins and corpus in the run root")
+    missing = [unit for unit in units if unit not in receipt.get("units", [])]
+    if missing:
+        raise ValueError(f"the preflight in the run root was scoped to a shorter pass: it lacks {missing[:4]}")
 
 
 def corpus(recipe, root, panel):
@@ -168,7 +172,9 @@ def audit(recipe, root, *, layers=None):
     return report
 
 
-def preflight(recipe, root, *, device):
+def preflight(recipe, root, *, device, layers=None):
+    """``layers`` scopes the preflight to a pilot's units, for an adapter that bounds it (see
+    ``preflight.run``); the receipt then admits that pilot only."""
     import torch
     from . import adapters, journal as journaling, preflight as preflighting
     adapter_class, source = adapters.load(recipe.adapter), _source(recipe)
@@ -177,7 +183,7 @@ def preflight(recipe, root, *, device):
     return preflighting.run(adapter_class, source, [torch.as_tensor(ids) for ids in adapter.probes(records)], root,
                             device=device, host_class=recipe.contract().host_class,
                             binding=journaling.digest(_identity(recipe, root, source, adapter)),
-                            **_options(recipe))
+                            scope=_pilot(adapter_class, source, recipe, layers), **_options(recipe))
 
 
 def _admit(journal, adapter, plan, read_plan, profile, workers, recipe, root, device, budgets):
@@ -218,7 +224,7 @@ def run(recipe, root, *, device, layers=None, workers=None, witness=False, budge
     records, manifest = _records(root, recipe, "calibration")
     adapter = adapter_class(source, [torch.tensor(row["input_ids"]) for row in records],
                             units=_pilot(adapter_class, source, recipe, layers), **_options(recipe))
-    _require_preflight(root, journaling.digest(_identity(recipe, root, source, adapter)))
+    _require_preflight(root, journaling.digest(_identity(recipe, root, source, adapter)), adapter.preflight_units())
     adapter.audit()
     contract, codec = recipe.contract(), encode.ForkCodec(recipe.codebook)
     profile = profiles.profile(contract.host_class)
@@ -267,7 +273,7 @@ def verify(recipe, root, *, device, layers=None, planner=None, plan_arguments=()
     codec = encode.ForkCodec(recipe.codebook)
     subject = adapter_class(source, [], units=_pilot(adapter_class, source, recipe, layers), **_options(recipe))
     plan = _plan(recipe, subject, codec.codebook)
-    _require_preflight(root, journaling.digest(_identity(recipe, root, source, subject)))
+    _require_preflight(root, journaling.digest(_identity(recipe, root, source, subject)), subject.preflight_units())
     records, _ = _records(root, recipe, "heldout")
     probes = [torch.as_tensor(ids) for ids in subject.probes(records)]
     probe = adapter_class(source, probes, units=subject.preflight_units(), **_options(recipe))
@@ -296,7 +302,8 @@ def main(argv=None):
     parser.add_argument("--recipe", required=True, type=Path)
     parser.add_argument("--root", required=True, type=Path, help="this run's journal, scratch, corpus and receipts")
     parser.add_argument("--device", default="cuda:0")
-    parser.add_argument("--layers", type=int, help="pilot: the embedding and the first N layers only")
+    parser.add_argument("--layers", type=int, help="pilot: the embedding and the first N layers only "
+                                                   "(preflight: scope the receipt to that pilot)")
     parser.add_argument("--panel", type=Path, help="corpus: the pinned panel dataset snapshot")
     parser.add_argument("--workers", type=int, help="run: expert slot workers (default: the memory profile's)")
     parser.add_argument("--witness", action="store_true",
@@ -316,7 +323,7 @@ def main(argv=None):
     elif args.command == "audit":
         result = audit(recipe, args.root, layers=args.layers)
     elif args.command == "preflight":
-        result = preflight(recipe, args.root, device=args.device)
+        result = preflight(recipe, args.root, device=args.device, layers=args.layers)
     elif args.command == "run":
         result = run(recipe, args.root, device=args.device, layers=args.layers, workers=args.workers,
                      witness=args.witness)
