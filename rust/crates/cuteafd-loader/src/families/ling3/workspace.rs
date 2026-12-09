@@ -28,7 +28,12 @@ pub struct RankStep<'a> {
 }
 
 impl RankStep<'_> {
-    fn ffn_width(&self) -> u64 { (self.cfg.dense_intermediate as u64) / self.ranks }
+    /// The widest dense-or-shared FFN this rank runs: the shared expert of every
+    /// MoE layer (and the NextN layer), and the dense FFN only when dense layers exist.
+    fn ffn_width(&self) -> u64 {
+        let dense = if self.cfg.first_dense > 0 { self.cfg.dense_intermediate } else { 0 };
+        (self.cfg.shared_intermediate.max(dense) as u64) / self.ranks
+    }
 
     /// MLA stage rows: q_a, q (nope + rope), absorbed latent queries, the
     /// attended latent, the per-head value up-projection and the gate (BF16).

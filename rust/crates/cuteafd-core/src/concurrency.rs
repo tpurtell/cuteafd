@@ -78,6 +78,16 @@ mod tests {
             assert_eq!((error.requested, error.capacity, error.cause), (c, 64, "decode program"));
         }
     }
+    /// Review #1483 R1 #6: Ling's KDA state slots hold CONCURRENCY 64 exactly.
+    #[test]
+    fn ling3_concurrency_capacity_is_64() {
+        for c in [1, 16, 32, 64] {
+            validate("ling3", c).unwrap();
+        }
+        let error = validate("ling3", 65).unwrap_err();
+        assert_eq!((error.requested, error.capacity), (65, 64));
+        assert!(error.to_string().contains("ling3"));
+    }
     #[test]
     fn every_family_has_explicit_capacity_at_all_concurrencies() {
         for family in ["deepseek_v41", "deepseek_v4", "glm5", "glm5_flash", "mimo_v2", "qwen4", "qwen4_moe", "qwen3_5",

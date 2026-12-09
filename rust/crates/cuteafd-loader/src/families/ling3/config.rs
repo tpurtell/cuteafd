@@ -167,6 +167,12 @@ impl Ling3Config {
             "Ling-3.2-flash text_config.model_type must be {TEXT_MODEL_TYPE}, found {}", raw.model_type);
         let layers = raw.num_hidden_layers;
         ensure!(layers > 0 && raw.layer_group_size > 0, "Ling-3.2-flash needs layers and a layer_group_size");
+        // Both per-layer lists must cover num_hidden_layers before any schedule is
+        // sized from it, so a malformed layer count is a named error, not an allocation.
+        for (name, list) in [("expert_swiglu_limit_list", &raw.expert_swiglu_limit_list),
+            ("share_expert_swiglu_limit_list", &raw.share_expert_swiglu_limit_list)] {
+            ensure!(list.len() == layers, "Ling-3.2-flash {name} has {} entries for {layers} layers", list.len());
+        }
         // modeling L1633 / ARCH section 2: the last layer of every group, and every
         // layer past the final whole group, is softmax attention.
         let tail = layers / raw.layer_group_size * raw.layer_group_size;
@@ -183,7 +189,8 @@ impl Ling3Config {
             "Ling-3.2-flash KDA has no grouped key heads (num_kv_heads_for_linear_attn must be 0)");
         ensure!(raw.short_conv_kernel_size >= 2, "Ling-3.2-flash short_conv_kernel_size must be at least 2");
         ensure!(raw.head_dim == 128, "Ling-3.2-flash KDA head_dim must be 128, found {}", raw.head_dim);
-        ensure!(raw.num_attention_heads * raw.head_dim == 2 * raw.hidden_size,
+        ensure!(raw.num_attention_heads.checked_mul(raw.head_dim).is_some_and(|width|
+            raw.hidden_size.checked_mul(2) == Some(width)),
             "Ling-3.2-flash KDA width {} x {} must be twice hidden {}", raw.num_attention_heads, raw.head_dim,
             raw.hidden_size);
         ensure!(raw.gated_attention_proj_granularity_type == "head_wise",
@@ -193,7 +200,9 @@ impl Ling3Config {
             cuteafd_core::MLA_ROPE_DIMS, raw.kv_lora_rank, raw.qk_rope_head_dim);
         ensure!(raw.q_lora_rank > 0, "Ling-3.2-flash MLA needs a q_lora_rank");
         if !raw.mrope_section.is_empty() {
-            ensure!(raw.mrope_section.iter().sum::<usize>() * 2 == raw.qk_rope_head_dim,
+            let covered = raw.mrope_section.iter().try_fold(0usize, |sum, &n| sum.checked_add(n))
+                .and_then(|sum| sum.checked_mul(2));
+            ensure!(covered == Some(raw.qk_rope_head_dim),
                 "Ling-3.2-flash mrope_section {:?} must cover the {} RoPE dims in pairs", raw.mrope_section,
                 raw.qk_rope_head_dim);
         }
@@ -210,11 +219,16 @@ impl Ling3Config {
         ensure!(raw.first_k_dense_replace < layers, "Ling-3.2-flash first_k_dense_replace leaves no MoE layer");
         ensure!(raw.moe_intermediate_size > 0 && raw.num_experts > 0 && raw.num_experts_per_tok > 0,
             "Ling-3.2-flash MoE geometry is empty");
+        // Expert slices find the intermediate axis by size (whole, 16-wide EXL3 tiles,
+        // 128-wide scale blocks); a hidden axis of any of those sizes would be ambiguous.
+        let axes = |n: usize| [n, n / 16, n / 128];
+        ensure!(axes(raw.moe_intermediate_size).iter().all(|i| *i == 0 || !axes(raw.hidden_size).contains(i)),
+            "Ling-3.2-flash moe_intermediate_size {} aliases hidden_size {} in its expert axes (whole, /16 or /128)",
+            raw.moe_intermediate_size, raw.hidden_size);
 
         // Per-layer SwiGLU limits (D2, ARCH section 2): routed and shared lists.
         for (name, list) in [("expert_swiglu_limit_list", &raw.expert_swiglu_limit_list),
             ("share_expert_swiglu_limit_list", &raw.share_expert_swiglu_limit_list)] {
-            ensure!(list.len() == layers, "Ling-3.2-flash {name} has {} entries for {layers} layers", list.len());
             ensure!(list.iter().all(|limit| limit.is_finite() && *limit >= 0.0),
                 "Ling-3.2-flash {name} must hold finite non-negative limits");
             ensure!(list[..raw.first_k_dense_replace].iter().all(|&limit| limit == 0.0) || name.starts_with("share"),
@@ -227,8 +241,9 @@ impl Ling3Config {
                 let raw: RawVision = serde_json::from_value(value.clone()).context("Ling-3.2-flash vision_config")?;
                 ensure!(raw.disable_merger_proj && raw.deepstack_visual_indexes.is_empty(),
                     "Ling-3.2-flash's tower is the norm-only merger without DeepStack");
-                let merge = raw.spatial_merge_size * raw.spatial_merge_size;
-                ensure!(raw.out_hidden_size == raw.hidden_size * merge,
+                let merge = raw.spatial_merge_size.checked_mul(raw.spatial_merge_size)
+                    .context("Ling-3.2-flash vision spatial_merge_size overflows")?;
+                ensure!(raw.hidden_size.checked_mul(merge) == Some(raw.out_hidden_size),
                     "Ling-3.2-flash merged width {} must be {} x {merge}", raw.out_hidden_size, raw.hidden_size);
                 Some(Ling3Vision { depth: raw.depth, hidden: raw.hidden_size, heads: raw.num_heads,
                     intermediate: raw.intermediate_size, patch: raw.patch_size, spatial_merge: raw.spatial_merge_size,
@@ -236,7 +251,9 @@ impl Ling3Config {
                     position_embeddings: raw.num_position_embeddings })
             }
         };
-        if config.get("tie_word_embeddings").and_then(Value::as_bool) == Some(true) {
+        // The reference parser rejects tying at either level (wrapper or text_config).
+        if [config, text_config(config)].iter().any(|level|
+            level.get("tie_word_embeddings").and_then(Value::as_bool) == Some(true)) {
             bail!("Ling-3.2-flash has an untied lm_head (tie_word_embeddings must be false)");
         }
         Ok(Self {

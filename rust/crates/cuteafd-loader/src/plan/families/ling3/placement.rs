@@ -70,6 +70,10 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
     let attention = report.requested_attention;
     ensure!(attention.is_none_or(|a| a != AttentionPlacement::Context),
         "Ling-3.2-flash has no context-split MLA executor (two RTX split KDA heads and alternate whole MLA owners)");
+    // Two RTX always run KDA head-split with whole MLA layers alternating owners;
+    // an explicit Heads request would ask for an MLA split no executor provides.
+    ensure!(gpus == 1 || attention != Some(AttentionPlacement::Heads),
+        "Ling-3.2-flash on two RTX places MLA in alternating whole layers; ATTENTION_PLACEMENT=heads is not an executor (leave it automatic or use layers)");
     report.attention_placement = if gpus == 1 { AttentionPlacement::Heads } else { AttentionPlacement::Layers };
     if opts.inventory {
         return Ok(empty(vec!["Ling-3.2-flash inventory: run --layout for the joint owner solve".into()]));

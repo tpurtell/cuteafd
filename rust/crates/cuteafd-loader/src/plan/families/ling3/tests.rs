@@ -372,3 +372,169 @@ fn installed_ling3_k4_package_min_and_max_layouts() {
     assert!(max.fits && max.sizing_admitted, "K4 max: {:?}", max.hints);
     assert!(plan(1, 3, 64, Some(80)).fits);
 }
+
+// Review #1483 R1 findings, one named test each.
+
+/// R1 #1: tying is refused at either level, not only on the wrapper.
+#[test]
+fn tied_embeddings_are_refused_at_wrapper_and_text_config() {
+    for nested in [false, true] {
+        let mut config = tiny_config();
+        let level = if nested { &mut config["text_config"] } else { &mut config };
+        level["tie_word_embeddings"] = json!(true);
+        let error = Ling3Config::from_hf(&config).unwrap_err().to_string();
+        assert!(error.contains("tie_word_embeddings must be false"), "nested={nested}: {error}");
+    }
+}
+
+/// R1 #2: a hidden width whose whole, /16 or /128 size equals an expert axis
+/// would make the slice axis ambiguous; admission refuses it by name.
+#[test]
+fn expert_width_aliasing_hidden_is_refused_at_admission() {
+    // Whole width (both 256), and the 16-wide tile (4096 / 16 == 256).
+    for (hidden, heads, moe) in [(256, 4, 256), (4096, 64, 256)] {
+        let mut config = tiny_config();
+        config["text_config"]["hidden_size"] = json!(hidden);
+        config["text_config"]["num_attention_heads"] = json!(heads);
+        config["text_config"]["moe_intermediate_size"] = json!(moe);
+        let error = Ling3Config::from_hf(&config).unwrap_err().to_string();
+        assert!(error.contains("aliases hidden_size"), "hidden {hidden} moe {moe}: {error}");
+    }
+    // The release geometry (4096 / 1280) and the tiny one (256 / 512) do not alias.
+    Ling3Config::from_hf(&tiny_config()).unwrap();
+    Ling3Config::from_hf(&serde_json::from_str(include_str!("../../../families/ling3/fixtures/config.json")).unwrap())
+        .unwrap();
+}
+
+/// R1 #3: the step workspace budgets the wider of the shared expert and the
+/// dense FFN (only when dense layers exist), split over the coordinator ranks.
+#[test]
+fn step_workspace_budgets_the_widest_shared_or_dense_ffn() {
+    use crate::families::ling3::cache::align;
+    use crate::families::ling3::workspace::RankStep;
+    for (shared, dense, first_dense, width) in [(1024, 512, 1, 1024), (256, 512, 1, 512), (256, 4096, 0, 256)] {
+        let mut config = tiny_config();
+        let text = &mut config["text_config"];
+        text["moe_shared_expert_intermediate_size"] = json!(shared);
+        text["intermediate_size"] = json!(dense);
+        text["first_k_dense_replace"] = json!(first_dense);
+        let cfg = Ling3Config::from_hf(&config).unwrap();
+        for ranks in [1u64, 2] {
+            let kda = KdaLayout::new(&cfg, ranks as usize, KdaState::F32).unwrap();
+            let step = RankStep { cfg: &cfg, kda, ranks, mla: false };
+            let rows = 64;
+            let ffn = align(rows * (2 * 3 * (width / ranks) + 4 * 256));
+            assert_eq!(step.decode_bytes(rows).unwrap(), kda.decode_scratch_bytes(rows).unwrap() + ffn,
+                "shared {shared} dense {dense} first_dense {first_dense} ranks {ranks}");
+        }
+    }
+}
+
+/// R1 #4: two RTX always alternate whole MLA layers; an explicit Heads request
+/// is refused, while the automatic and Layers requests plan Layers.
+#[test]
+fn explicit_heads_attention_on_two_rtx_is_refused() {
+    let dir = tiny_snapshot(false);
+    let input = PlanInput::open(dir.path()).unwrap();
+    let mut options = cluster(2, 2);
+    options.attention_placement = Some(crate::placement::AttentionPlacement::Heads);
+    let report = input.plan(&options).unwrap();
+    assert!(!report.fits && report.hints.iter().any(|h| h.what.contains("alternating whole layers")),
+        "{:?}", report.hints);
+    for requested in [None, Some(crate::placement::AttentionPlacement::Layers)] {
+        options.attention_placement = requested;
+        let report = input.plan(&options).unwrap();
+        assert!(report.fits, "{requested:?}: {:?}", report.hints);
+        assert_eq!(report.attention_placement, crate::placement::AttentionPlacement::Layers);
+    }
+    // One RTX keeps Heads.
+    let mut options = cluster(1, 2);
+    options.attention_placement = Some(crate::placement::AttentionPlacement::Heads);
+    assert!(input.plan(&options).unwrap().fits);
+}
+
+/// R1 #5: a capacity witness names only owners live in the failing phase, and
+/// marks owners only some candidates charge (onboarding/Spark homes) as such.
+#[test]
+fn capacity_witness_names_phase_live_owners_and_marks_choice_owners() {
+    let cfg = cfg();
+    let s = settings(&cfg, 16, 2, 64, cuteafd_core::MlaKvLayout::Fp8);
+    let capacity = |refusal: p::Refusal| match refusal {
+        p::Refusal::FullContextShortfall { limiting, .. } => *limiting,
+        other => other,
+    };
+    let refusal = capacity(solve(1, 2, &s, 64 << 20).unwrap_err());
+    let p::Refusal::Capacity { budget, phase, owners, .. } = refusal else { panic!("{refusal:?}") };
+    assert!(budget.starts_with("spark"), "{budget}");
+    assert!(!owners.is_empty());
+    // Every Spark expert slice is count-indexed by the onboarding choice.
+    assert!(owners.iter().any(|o| o.starts_with("ling3.spark0.experts.{n}") && o.ends_with("(if selected)")),
+        "{owners:?}");
+    // MTP owners exist only from DraftLoad; a Load-phase witness never names them.
+    if phase == p::Phase::Load {
+        assert!(owners.iter().all(|o| !o.contains(".mtp.")), "{phase:?}: {owners:?}");
+    }
+    // A coordinator witness before DraftLoad: shrink the RTX until Load fails.
+    let dir = tiny_snapshot(true);
+    let input = PlanInput::open(dir.path()).unwrap();
+    let model = Model::open(input.checkpoint()).unwrap();
+    let inv = placement::inventory(&model, &input, 1, 2).unwrap();
+    let mut tight = budgets(1, 2, 110 * GIB);
+    let context = crate::placement::ArchContext::coordinator(96 * GIB, None).context_bytes;
+    tight[0] = recipe::planned_budget(0, context + crate::placement::reserve::gpu("ling3") + (1 << 20));
+    let mut pinned = s.clone();
+    pinned.pool = Some(512);
+    let refusal = capacity(recipe::solve(&cfg, &inv, &pinned, tight).unwrap_err());
+    let p::Refusal::Capacity { budget, phase, owners, .. } = refusal else { panic!("{refusal:?}") };
+    assert_eq!((budget.as_str(), phase), ("rtx0", p::Phase::Load), "{owners:?}");
+    assert!(owners.iter().all(|o| !o.contains(".mtp.") && !o.contains("graphs")), "{owners:?}");
+    assert!(owners.iter().any(|o| !o.ends_with("(if selected)")), "{owners:?}");
+}
+
+/// R1 #7: a malformed layer count or overflowing widths are named errors,
+/// checked before any per-layer schedule is allocated.
+#[test]
+fn malformed_geometry_is_a_named_error_before_allocation() {
+    let mut config = tiny_config();
+    config["text_config"]["num_hidden_layers"] = json!(u64::MAX / 2);
+    let error = Ling3Config::from_hf(&config).unwrap_err().to_string();
+    assert!(error.contains("entries for"), "{error}");
+    let mut config = tiny_config();
+    config["text_config"]["num_attention_heads"] = json!(u64::MAX / 4);
+    let error = Ling3Config::from_hf(&config).unwrap_err().to_string();
+    assert!(error.contains("KDA width"), "{error}");
+    let mut config = tiny_config();
+    config["text_config"]["mrope_section"] = json!([u64::MAX, 2]);
+    let error = Ling3Config::from_hf(&config).unwrap_err().to_string();
+    assert!(error.contains("mrope_section"), "{error}");
+    let mut config: Value = serde_json::from_str(include_str!("../../../families/ling3/fixtures/config.json")).unwrap();
+    config["vision_config"]["spatial_merge_size"] = json!(u64::MAX / 2);
+    let error = format!("{:#}", Ling3Config::from_hf(&config).unwrap_err());
+    assert!(error.contains("spatial_merge_size"), "{error}");
+}
+
+/// R1 #8: with BMS records and native MTP, the NextN layer carries its own
+/// staging and seal owners on the head GPU for the draft lifetime.
+#[test]
+fn bms_with_mtp_charges_the_draft_layers_private_owners() {
+    let cfg = cfg();
+    for gpus in [1usize, 2] {
+        let s = settings(&cfg, 16, 2, 64, cuteafd_core::MlaKvLayout::I4m);
+        let plan = solve(gpus, 2, &s, 110 * GIB).unwrap();
+        let draft = crate::placement::families::glm5_flash::GlmfBmsCharges::new(1, 16, 64, s.prefill.rows).unwrap();
+        for (name, bytes) in draft.owners().unwrap() {
+            let id = format!("ling3.mtp.bms.{name}");
+            let allocation = plan.facts.allocations.iter().find(|a| a.id == id)
+                .unwrap_or_else(|| panic!("{id} not charged"));
+            assert_eq!(allocation.bytes, bytes, "{id}");
+            assert_eq!(allocation.location, p::Location::coordinator(placement_head(gpus)));
+            assert_eq!(allocation.lifetime.first, p::Phase::DraftLoad);
+        }
+        let mut off = s.clone();
+        off.mtp = false;
+        let plan = solve(gpus, 2, &off, 110 * GIB).unwrap();
+        assert!(plan.facts.allocations.iter().all(|a| !a.id.starts_with("ling3.mtp.")));
+    }
+}
+
+fn placement_head(gpus: usize) -> u8 { crate::families::ling3::weights::head_rank(gpus) as u8 }

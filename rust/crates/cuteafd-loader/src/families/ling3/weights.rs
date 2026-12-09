@@ -136,7 +136,7 @@ pub fn rank_bytes(share: Share, bytes: u64, rank: usize, ranks: usize, name: &st
 pub fn slice_bytes(name: &str, shape: &[usize], bytes: u64, intermediate: usize, width: usize) -> Result<u64> {
     ensure!(width > 0 && width <= intermediate && width % BLOCK == 0 && intermediate % BLOCK == 0,
         "{name}: slice {width} of {intermediate} is not whole {BLOCK}-row blocks");
-    // The other dims (hidden 4096 and its /16 and /128 tiles) never alias these;
+    // Config admission refuses hidden widths whose whole, /16 or /128 sizes alias these;
     // a trellis's last axis is its 16 x bits tile width, never a model dim.
     let dims = if name.ends_with(".trellis") { &shape[..shape.len().min(2)] } else { shape };
     let axes = dims.iter().filter(|&&n| n == intermediate || n == intermediate / 16 || n == intermediate / BLOCK).count();

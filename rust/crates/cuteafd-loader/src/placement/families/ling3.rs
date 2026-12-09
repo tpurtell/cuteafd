@@ -242,6 +242,16 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
             Category::Drafter, "MTP MLA records"), mla_curve(layer_page, 1, maximum), false, maximum));
         components.extend(fixed("ling3.mtp.scratch", location, workspace::mtp_bytes(cfg, s.decode_rows.max(rows)),
             draft, Category::Drafter, "MTP step workspace (provisional #508)", maximum));
+        // BMS draft pages: the NextN layer stages and seals its own open pages, so it
+        // carries a private BMS owner set (one MLA layer) beside the target layers'.
+        if s.record.is_bms() {
+            let bms = crate::placement::families::glm5_flash::GlmfBmsCharges::new(1, s.slots, s.decode_rows, rows)
+                .map_err(|error| invalid(format!("ling3 MTP BMS owners: {error}")))?;
+            for (name, bytes) in bms.owners().map_err(|error| invalid(format!("ling3 MTP BMS owners: {error}")))? {
+                components.extend(fixed(format!("ling3.mtp.bms.{name}"), location, bytes, draft, Category::Drafter,
+                    "MTP BMS staging and seal owners", maximum));
+            }
+        }
         if inv.sparks == 0 {
             components.extend(p::weight_arena_extent_components("ling3.mtp.experts", experts.whole.bytes(), location,
                 draft, maximum, MemoryKind::DrafterWeights)?);
@@ -484,37 +494,56 @@ pub fn solve(cfg: &Ling3Config, inv: &Inventory, s: &Settings, mut budgets: Vec<
         .map_err(|refusal| with_owners(refusal, &budgets, &named))
 }
 
-/// Every owner the contract charges, by location: allocation ids, allowance
-/// sources and page-table backings, with the onboarding count of a
+/// One contract owner a capacity witness may name.
+struct Owner {
+    location: Location,
+    name: String,
+    lifetime: Lifetime,
+    /// Charged by every candidate (unconditional), not only by some choices.
+    always: bool,
+}
+
+/// Every owner the contract charges: allocation ids, allowance sources and
+/// page-table backings with their lifetimes, the onboarding count of a
 /// count-indexed owner written as `{n}`.
-fn owner_names(contract: &p::Contract) -> Vec<(Location, String)> {
+struct Owners { order: p::PhaseOrder, owners: Vec<Owner> }
+
+fn owner_names(contract: &p::Contract) -> Owners {
     let generic = |id: &str| match id.split_once(".experts.") {
         Some((head, tail)) if tail.split('.').next().is_some_and(|n| n.parse::<usize>().is_ok()) =>
             format!("{head}.experts.{{n}}{}", tail.split_once('.').map_or(String::new(), |(_, rest)| format!(".{rest}"))),
         _ => id.to_owned(),
     };
-    let mut out = std::collections::BTreeSet::new();
-    for component in &contract.components {
-        let (location, name) = match &component.kind {
-            ComponentKind::Allocation { template, .. } => (template.location, generic(&template.id)),
-            ComponentKind::Allowance(a) | ComponentKind::PhysicalAllowance(a) => (a.location, a.source.clone()),
-            ComponentKind::DriverPageTables { location, backing, .. } =>
-                (*location, format!("{} page tables", generic(backing))),
-            _ => continue,
+    let owners = contract.components.iter().filter_map(|component| {
+        let (location, name, lifetime) = match &component.kind {
+            ComponentKind::Allocation { template, .. } => (template.location, generic(&template.id), template.lifetime),
+            ComponentKind::Allowance(a) | ComponentKind::PhysicalAllowance(a) => (a.location, a.source.clone(), a.lifetime),
+            ComponentKind::DriverPageTables { location, backing, lifetime, .. } =>
+                (*location, format!("{} page tables", generic(backing)), *lifetime),
+            _ => return None,
         };
-        out.insert((location, name));
-    }
-    out.into_iter().collect()
+        Some(Owner { location, name, lifetime, always: component.activation.clauses.iter().any(Vec::is_empty) })
+    }).collect();
+    Owners { order: contract.phase_order, owners }
 }
 
-/// The shared search reports a capacity witness by budget; name the Ling
-/// owners that budget holds so a refusal says which owner does not fit.
-fn with_owners(refusal: Refusal, budgets: &[p::Budget], named: &[(Location, String)]) -> Refusal {
+/// The shared search reports a capacity witness by budget and phase without
+/// the failing candidate's choices. Name the Ling owners live on that budget
+/// in that phase: unconditional owners as contributors, and choice-dependent
+/// owners (onboarding prefixes, Spark homes) marked `(if selected)`, since
+/// only some candidates charge them.
+fn with_owners(refusal: Refusal, budgets: &[p::Budget], named: &Owners) -> Refusal {
     match refusal {
         Refusal::Capacity { budget, phase, required, available, owners } if owners.is_empty() => {
             let locations = budgets.iter().find(|b| b.id == budget).map(|b| b.locations.clone()).unwrap_or_default();
-            let owners = named.iter().filter(|(location, _)| locations.contains(location))
-                .map(|(_, name)| name.clone()).collect();
+            let live: Vec<&Owner> = named.owners.iter()
+                .filter(|o| locations.contains(&o.location) && o.lifetime.contains(phase, named.order)).collect();
+            let contributors: std::collections::BTreeSet<&str> =
+                live.iter().filter(|o| o.always).map(|o| o.name.as_str()).collect();
+            let possible: std::collections::BTreeSet<&str> = live.iter()
+                .filter(|o| !o.always && !contributors.contains(o.name.as_str())).map(|o| o.name.as_str()).collect();
+            let owners = contributors.into_iter().map(str::to_owned)
+                .chain(possible.into_iter().map(|name| format!("{name} (if selected)"))).collect();
             Refusal::Capacity { budget, phase, required, available, owners }
         }
         Refusal::FullContextShortfall { context, requirement, tokens, limiting } => Refusal::FullContextShortfall {
