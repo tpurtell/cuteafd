@@ -1640,7 +1640,7 @@ impl<'a> Drafter<'a> {
             .iter()
             .enumerate()
             .map(|(member, m)| {
-                let tokens: Vec<u32> = (0..m.depth)
+                let mut tokens: Vec<u32> = (0..m.depth)
                     .map(|step| {
                         let off = (step * count + member) * 4;
                         u32::from_le_bytes(ids[off..off + 4].try_into().unwrap())
@@ -1650,7 +1650,8 @@ impl<'a> Drafter<'a> {
                 if valid < tokens.len() {
                     crate::shared::draft::note_invalid_proposal("hy4_flash", m.slot, valid, tokens.len());
                 }
-                tokens[..valid].to_vec()
+                tokens.truncate(valid);
+                tokens
             })
             .collect())
     }
