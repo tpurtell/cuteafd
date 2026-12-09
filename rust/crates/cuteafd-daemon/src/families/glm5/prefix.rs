@@ -365,7 +365,15 @@ impl<D: PrefixDevice> PrefixFamily for Prefix<D> {
         placement.len
     }
     fn capture(&self, slot: MarkSlot, placement: &GlmPlacement, len: usize) -> Result<(), BoxError>{ self.device.capture(slot, placement, len) }
-    fn restore(&self, mark: Option<MarkSlot>, placement: &mut GlmPlacement, len: usize) -> Result<(), BoxError>{ self.device.restore(mark, placement, len) }
+    /// GLM snapshots carry no BMS open page's staged rows (the layout declares
+    /// [`cuteafd_core::prefix::OpenPageRows::NotCarried`]), so the cache resumes them on sealed pages; a restore inside
+    /// an open page would read the slot's stale staging in place of the snapshot's rows.
+    fn restore(&self, mark: Option<MarkSlot>, placement: &mut GlmPlacement, len: usize) -> Result<(), BoxError>{
+        if !self.device.layout().open_page.resumes_at(len) {
+            return Err(format!("GLM BMS restore at {len} rows lies inside an open page whose staged rows no snapshot carries").into());
+        }
+        self.device.restore(mark, placement, len)
+    }
     fn bind(&self, placement: &mut GlmPlacement) -> Result<(), BoxError>{ self.device.bind(placement) }
     fn discard(&self, placement: &mut GlmPlacement) -> Result<(), BoxError>{ self.device.discard(placement) }
     fn quarantine_draft_pages(&self, placement: &GlmPlacement) { self.device.quarantine_draft_pages(placement) }
@@ -414,7 +422,7 @@ impl PrefixDevice for NativePrefix<'_, '_> {
     }
 
     fn layout(&self) -> FamilyLayout {
-        FamilyLayout {
+        FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(self.bms(), false),
             page_rows: PAGE_ROWS,
             pages: self.engine.pages,
             page_bytes: self.page_bytes(),
@@ -422,7 +430,8 @@ impl PrefixDevice for NativePrefix<'_, '_> {
             draft_bytes: 0,
             draft_page_bytes: self.draft_page_bytes(),
             // BMS pages resume only at sealed page boundaries (RFC #402 C6): GLM keeps no mark
-            // to carry an open page's staged rows.
+            // to carry an open page's staged rows, so it declares them not carried and the cache
+            // holds every hit, an exact frontier's too, to a sealed page.
             rule: if self.partial || self.bms() { ReuseRule::paged(PAGE_ROWS) } else { ReuseRule::EXACT },
             mark_store: MarkStore::Arena,
             page_owners: if self.parity() { PageOwners::Parity } else { PageOwners::Uniform },
@@ -983,7 +992,7 @@ mod ownership_tests {
         for parity in [false, true] {
             let pages = if parity { 850 } else { 849 };
             let family = Prefix { device: MockDevice {
-                layout: FamilyLayout { page_rows: PAGE_ROWS, pages, page_bytes: 64,
+                layout: FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages, page_rows: PAGE_ROWS, pages, page_bytes: 64,
                     mark_bytes: 0, draft_bytes: 0, rule: ReuseRule::EXACT, mark_store: MarkStore::Arena,
                     page_owners: if parity { PageOwners::Parity } else { PageOwners::Uniform }, draft_page_bytes: 0 },
                 frontiers: std::cell::RefCell::new([0; 3]) } };
@@ -1052,6 +1061,32 @@ mod ownership_tests {
     /// BMS latent pages (#419): each page is its 64 records then four 272 B headers; snapshots and
     /// host offload carry the whole page, a tail copy carries the rows and the header region, and
     /// every other record keeps its plain page (no header bytes).
+    /// #419 (GLM 5.3 G9): a BMS launch declares its open page's staged rows not carried, so the
+    /// cache holds a hit on a 2660-row prompt (41 sealed pages and 36 open rows) to 2624 rows,
+    /// and a restore inside the open page is refused rather than read from stale staging.
+    #[test]
+    fn bms_launches_resume_on_sealed_pages_and_refuse_open_page_restores() {
+        use cuteafd_core::prefix::OpenPageRows;
+        let open_page = OpenPageRows::of(true, false);
+        assert_eq!(open_page, OpenPageRows::NotCarried);
+        let layout = FamilyLayout { open_page, page_rows: PAGE_ROWS, pages: 64, page_bytes: 64, mark_bytes: 0,
+            draft_bytes: 0, rule: ReuseRule::paged(PAGE_ROWS), mark_store: MarkStore::Arena,
+            page_owners: PageOwners::Uniform, draft_page_bytes: 0 };
+        assert_eq!(layout.reuse().skipped(2660, 2660), 2624, "an exact frontier inside the open page");
+        assert_eq!(layout.reuse().skipped(2700, 2760), 2688, "a partial match");
+        assert_eq!(layout.reuse().skipped(2624, 2624), 2624);
+        let family = Prefix { device: MockDevice { layout, frontiers: std::cell::RefCell::new([0; 3]) } };
+        let mut placement = GlmPlacement { pages: (0..42).collect(), len: 0, draft_slot: None, bms_slot: None };
+        let refused = family.restore(None, &mut placement, 2660).unwrap_err().to_string();
+        assert!(refused.contains("inside an open page"), "{refused}");
+        assert_eq!(placement.len, 0, "nothing restored");
+        family.restore(None, &mut placement, 2624).unwrap();
+        assert_eq!(placement.len, 2624);
+        // The production layout declares it from the launch's record (fp8: no BMS pages).
+        let source = include_str!("prefix.rs").split("\n#[cfg(test)]").next().unwrap();
+        assert!(source.contains("open_page: cuteafd_core::prefix::OpenPageRows::of(self.bms(), false)"));
+    }
+
     #[test]
     fn bms_pages_snapshot_their_headers_with_their_rows() {
         use cuteafd_core::MlaKvLayout::{Fp8, I4, I4m, I4mRopeI8};

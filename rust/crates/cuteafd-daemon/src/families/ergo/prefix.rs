@@ -306,7 +306,7 @@ impl PrefixFamily for ErgoPrefix<'_, '_> {
         self.identity
     }
     fn layout(&self) -> FamilyLayout {
-        FamilyLayout {
+        FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages,
             page_rows: PAGE_ROWS as usize,
             pages: self.ranks[0].pages,
             page_bytes: self.page_bytes * self.ranks.len(),

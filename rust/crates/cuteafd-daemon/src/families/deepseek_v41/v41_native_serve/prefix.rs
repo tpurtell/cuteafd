@@ -206,7 +206,7 @@ pub(crate) fn mark_bytes(draft: bool) -> usize {
 
 /// V4.1 geometry: exact ancestor marks and vendor-specified bounded partial replay.
 pub(crate) fn layout(units: usize, draft: bool) -> FamilyLayout {
-    FamilyLayout {
+    FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages,
         page_rows: UNIT_TOKENS,
         pages: units,
         page_bytes: UNIT_BYTES,

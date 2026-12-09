@@ -336,7 +336,7 @@ fn preflight_shape(
                 .iter()
                 .try_fold(0u64, |sum, r| sum.checked_add(r.persistent_unit_bytes))
                 .context("MiMo aggregate page bytes")?;
-            let layout = cuteafd_engine::prefix::FamilyLayout {
+            let layout = cuteafd_engine::prefix::FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(matches!(kv.full, cuteafd_core::MimoServingKvLayout::Bms(_)), true),
                 page_rows: super::engine::PAGE_ROWS,
                 // An automatic pool is at most the common target; the host tier sizes for that.
                 pages: if args.pool_tokens == 0 {

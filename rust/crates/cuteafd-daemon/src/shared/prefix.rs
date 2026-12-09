@@ -531,7 +531,7 @@ mod tests {
     #[test]
     fn resolve_host_config_defers_admission_but_still_validates_geometry() {
         let prefix = Cli::parse_from(["serve", "--host-cache-bytes", "1MiB"]).prefix;
-        let layout = FamilyLayout { page_rows: 64, pages: 1024, page_bytes: 65536, mark_bytes: 4096,
+        let layout = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages, page_rows: 64, pages: 1024, page_bytes: 65536, mark_bytes: 4096,
             draft_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT,
             mark_store: Default::default(), page_owners: Default::default(), draft_page_bytes: 0 };
         let mut impossible = prefix.clone();
@@ -551,11 +551,11 @@ mod tests {
         let cli = Cli::try_parse_from(["serve", "--host-cache-bytes", "auto", "--prefix-cache-entries", "0"])
             .unwrap();
         assert_eq!(cli.prefix.host_cache_bytes, HostBudget::Auto);
-        let invalid = FamilyLayout { page_rows: 0, pages: 0, page_bytes: 0, mark_bytes: 0,
+        let invalid = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages, page_rows: 0, pages: 0, page_bytes: 0, mark_bytes: 0,
             draft_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT, mark_store: Default::default(), page_owners: Default::default(), draft_page_bytes: 0 };
         assert!(cli.prefix.host_config(invalid, 0, 1).unwrap().is_none());
         let cli = Cli::parse_from(["serve", "--host-cache-bytes", "1MiB", "--host-cache-headroom-bytes", "0"]);
-        let layout = FamilyLayout { page_rows: 64, pages: 1024, page_bytes: 65536, mark_bytes: 4096,
+        let layout = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages, page_rows: 64, pages: 1024, page_bytes: 65536, mark_bytes: 4096,
             draft_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT, mark_store: Default::default(), page_owners: Default::default(), draft_page_bytes: 0 };
         let config = cli.prefix.host_config(layout, 32768, 1).unwrap().unwrap();
         assert_eq!((config.bytes, config.max_tokens), (1 << 20, 32768));
@@ -567,7 +567,7 @@ mod tests {
     /// (V4.1) accepts it cleanly.
     #[test]
     fn spark_host_cache_placement_fails_closed_for_local_only_helpers() {
-        let layout = FamilyLayout {
+        let layout = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages,
             page_rows: 64,
             pages: 1024,
             page_bytes: 65536,

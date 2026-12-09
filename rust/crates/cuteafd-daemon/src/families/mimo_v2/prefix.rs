@@ -358,14 +358,14 @@ impl PrefixFamily for MimoPrefix<'_, '_> {
 
 
     fn layout(&self) -> FamilyLayout {
-        FamilyLayout {
+        FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(self.engine.bms.is_some(), true),
             page_rows: PAGE_ROWS,
             pages: self.engine.pages,
             page_bytes: self.page_bytes(),
             mark_bytes: self.mark_bytes,
             draft_bytes: 0,
             rule: if self.partial {
-                ReuseRule { align: PAGE_ROWS, replay: Some(self.engine.cfg.window) }
+                ReuseRule { align: PAGE_ROWS, replay: Some(self.engine.cfg.window), seal: 0 }
             } else {
                 ReuseRule::EXACT
             },

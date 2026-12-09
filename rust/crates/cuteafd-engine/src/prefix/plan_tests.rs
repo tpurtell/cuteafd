@@ -29,7 +29,7 @@ struct Lagged {
 impl Lagged {
     fn new(pages: usize, rings: usize, slots: usize) -> Self {
         let mut fake = Fake::new(pages, rings, slots);
-        fake.rule = ReuseRule { align: 2, replay: Some(WINDOW) };
+        fake.rule = ReuseRule { align: 2, replay: Some(WINDOW), seal: 0 };
         Self { fake, align: 2, replay: WINDOW, queued: RefCell::new(Vec::new()), next: Cell::new(0),
             stuck: Cell::new(false), restored: RefCell::new(Vec::new()), lineage: RefCell::new(vec![None; rings]) }
     }

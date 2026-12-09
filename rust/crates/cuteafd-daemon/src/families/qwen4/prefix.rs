@@ -75,7 +75,7 @@ impl<'e, 'a> Qwen4Prefix<'e, 'a> {
         let mark = MarkLayout::new(&all_regions)?;
         ensure!(mark.bytes > 0, "{label} without GDN state");
         let unit_kv_bytes = UNIT_PAGES * engine.kv_page_bytes;
-        Ok(FamilyLayout { page_rows: UNIT_ROWS, pages: engine.pool_pages,
+        Ok(FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(engine.kv_format.bms_layout().is_some(), true), page_rows: UNIT_ROWS, pages: engine.pool_pages,
             page_bytes: paged.len() * (unit_kv_bytes + UNIT_ROWS * KEY_BYTES + POOL_PAGE_BYTES),
             mark_bytes: mark.bytes, draft_bytes: 0, rule: ReuseRule::EXACT,
             mark_store: MarkStore::Arena, page_owners: Default::default(), draft_page_bytes: 0 })
@@ -253,7 +253,7 @@ impl PrefixFamily<Frontier> for Qwen4Prefix<'_, '_> {
     }
 
     fn layout(&self) -> FamilyLayout {
-        FamilyLayout {
+        FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(self.engine.kv_format.bms_layout().is_some(), true),
             page_rows: UNIT_ROWS,
             pages: self.engine.pool_pages,
             page_bytes: self.page_bytes(),

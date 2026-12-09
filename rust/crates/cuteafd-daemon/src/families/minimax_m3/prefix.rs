@@ -23,14 +23,6 @@ fn mark_bytes(draft: usize, banks: &[Rc<PageBank<'_>>], exact: bool) -> Result<u
     })
 }
 
-/// Whether a snapshot may end at `len`. BMS open-page rows live in the request's staging as
-/// well as its pool page (RFC #402 C6): only an exact mark (with a drafter) carries them, so
-/// without one a snapshot ends on a sealed page boundary, where the open page is empty, and
-/// partial matches resume on page boundaries ([`ReuseRule::paged`]).
-fn snapshot_frontier(bms: bool, marks: bool, len: usize) -> bool {
-    !bms || marks || len % PAGE_ROWS == 0
-}
-
 struct Inner<'a> {
     // Copy streams drain before the retained page planes or their readers retire.
     copies: PrefixCopies<'a>,
@@ -140,7 +132,7 @@ impl<'a> MiniMaxPrefix<'a> {
         ensure!(banks.iter().all(|bank| bank.bms.is_some() == bms
             && bank.bms.as_ref().is_none_or(|owners| (owners.plan.marks as usize) == draft.as_ref().map_or(0, |draft| draft.slots))),
             "MiniMax BMS mark segments differ from the exact marks");
-        let layout = FamilyLayout { page_rows: PAGE_ROWS, pages: first.layout.pool_pages as usize,
+        let layout = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(bms, draft.is_some()), page_rows: PAGE_ROWS, pages: first.layout.pool_pages as usize,
             page_bytes, mark_bytes: mark_bytes(draft.as_ref().map_or(0, |draft| draft.marks.mark_bytes()), &banks, draft.is_some())?,
             draft_bytes: 0, rule: if draft.is_some() { ReuseRule::EXACT } else { ReuseRule::paged(PAGE_ROWS) },
             mark_store: MarkStore::Arena, page_owners: Default::default(), draft_page_bytes: 0 };
@@ -236,7 +228,9 @@ impl PrefixFamily for MiniMaxPrefix<'_> {
     }
     fn capture_meta(&self, placement: &Placement, len: usize) -> Result<(), BoxError> {
         // Reject before the cache reserves mark/pages or evicts an older entry.
-        if !snapshot_frontier(self.0.bms, self.0.draft.is_some(), len) {
+        // BMS open-page rows live in the request's staging (RFC #402 C6); only an exact mark
+        // (with a drafter) carries them, so without one a snapshot ends on a sealed page.
+        if !self.0.layout.open_page.resumes_at(len) {
             return Err("MiniMax BMS snapshots without a positional mark end on a sealed page".into());
         }
         if let Some(draft) = &self.0.draft {
@@ -279,7 +273,7 @@ impl PrefixFamily for MiniMaxPrefix<'_> {
                 }
             }
         } else if mark.is_some() { return Err("MiniMax paged snapshots have no positional mark".into()); }
-        if !snapshot_frontier(self.0.bms, self.0.draft.is_some(), len) {
+        if !self.0.layout.open_page.resumes_at(len) {
             return Err("MiniMax BMS restore inside an open page without its staged rows".into());
         }
         self.validate(placement, len)?;
@@ -340,17 +334,20 @@ mod tests {
     /// page; page boundaries, exact marks and K1 records snapshot anywhere.
     #[test]
     fn bms_snapshots_without_marks_end_on_sealed_pages() {
+        use cuteafd_core::prefix::OpenPageRows;
         for len in [1, 63, 65, 127, 200] {
-            assert!(!snapshot_frontier(true, false, len), "{len}");
-            assert!(snapshot_frontier(true, true, len), "{len}: exact marks carry the open page");
-            assert!(snapshot_frontier(false, false, len), "{len}: K1 records");
+            assert!(!OpenPageRows::of(true, false).resumes_at(len), "{len}");
+            assert!(OpenPageRows::of(true, true).resumes_at(len), "{len}: exact marks carry the open page");
+            assert!(OpenPageRows::of(false, false).resumes_at(len), "{len}: K1 records");
         }
-        for len in [0, 64, 128, 4096] { assert!(snapshot_frontier(true, false, len), "{len}"); }
+        for len in [0, 64, 128, 4096] { assert!(OpenPageRows::of(true, false).resumes_at(len), "{len}"); }
         let source = include_str!("prefix.rs").split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        // The layout declares the drafter's exact marks as carrying the open page.
+        assert!(source.contains("open_page: cuteafd_core::prefix::OpenPageRows::of(bms, draft.is_some())"));
         let meta = source.split_once("fn capture_meta(").unwrap().1.split_once("\n    }\n").unwrap().0;
-        assert!(meta.contains("snapshot_frontier(self.0.bms, self.0.draft.is_some(), len)"));
+        assert!(meta.contains("self.0.layout.open_page.resumes_at(len)"));
         let restore = source.split_once("    fn restore(&self").unwrap().1.split_once("\n    }\n").unwrap().0;
-        let check = restore.find("snapshot_frontier(self.0.bms, self.0.draft.is_some(), len)").unwrap();
+        let check = restore.find("self.0.layout.open_page.resumes_at(len)").unwrap();
         assert!(check < restore.find("self.install(&next)").unwrap(), "refused before the install");
     }
 

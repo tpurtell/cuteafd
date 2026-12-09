@@ -915,7 +915,7 @@ impl<'a> Admission<'a> {
 fn host_prefix_layout(host: cuteafd_core::prefix::HostCacheGeometry, context: bool)
     -> Result<cuteafd_engine::prefix::FamilyLayout> {
     ensure!(host.unit_rows == MLA_PAGE_ROWS as u64, "Kimi host prefix unit rows");
-    Ok(cuteafd_engine::prefix::FamilyLayout { page_rows: MLA_PAGE_ROWS, pages: 0,
+    Ok(cuteafd_engine::prefix::FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages, page_rows: MLA_PAGE_ROWS, pages: 0,
         page_bytes: usize::try_from(host.page_bytes)?, mark_bytes: usize::try_from(host.mark_bytes)?,
         draft_bytes: 0, rule: super::mla::PREFIX_REUSE, mark_store: cuteafd_engine::prefix::MarkStore::Arena,
         page_owners: if context { cuteafd_engine::prefix::PageOwners::Parity } else { Default::default() },

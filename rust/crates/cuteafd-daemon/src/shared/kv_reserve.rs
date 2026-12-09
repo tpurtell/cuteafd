@@ -227,7 +227,7 @@ mod tests {
     impl PrefixFamily for Paged {
         type Placement = Placed;
         fn layout(&self) -> FamilyLayout {
-            FamilyLayout { page_rows: ROWS, pages: self.pages, page_bytes: 64, mark_bytes: 0, draft_bytes: 0,
+            FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages, page_rows: ROWS, pages: self.pages, page_bytes: 64, mark_bytes: 0, draft_bytes: 0,
                 rule: ReuseRule::EXACT, mark_store: MarkStore::Arena, page_owners: PageOwners::Uniform, draft_page_bytes: 0 }
         }
         fn pages<'p>(&self, placement: &'p Placed) -> &'p [u32] { &placement.pages }

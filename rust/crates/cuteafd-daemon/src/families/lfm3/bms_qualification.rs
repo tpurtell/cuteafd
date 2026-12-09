@@ -381,7 +381,7 @@ fn planned_host_layout(
             "candidate layout drift"
         );
     }
-    let layout = FamilyLayout {
+    let layout = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::CarriedByMark,
         page_rows: 64,
         pages: shape.pages,
         page_bytes: layouts.iter().map(|l| l.page_bytes).sum(),

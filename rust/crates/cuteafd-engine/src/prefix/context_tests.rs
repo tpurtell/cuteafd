@@ -109,7 +109,8 @@ impl Split {
     }
     fn layout(&self) -> FamilyLayout {
         FamilyLayout { page_rows: ROWS, pages: self.pages, page_bytes: ROWS * ROW + ROW, mark_bytes: WINDOW * ROW,
-            draft_bytes: 0, rule: ReuseRule::EXACT, mark_store: MarkStore::Arena, page_owners: PageOwners::Parity, draft_page_bytes: 0 }
+            draft_bytes: 0, rule: ReuseRule::EXACT, mark_store: MarkStore::Arena, page_owners: PageOwners::Parity, draft_page_bytes: 0,
+            open_page: OpenPageRows::NoBmsPages }
     }
     /// Row `row` of page `page`, on its owner.
     fn page_row(&self, page: u32, row: usize) -> DeviceRange {

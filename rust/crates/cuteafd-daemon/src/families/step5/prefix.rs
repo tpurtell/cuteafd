@@ -99,7 +99,7 @@ impl<'e, 'a, T> Step5Prefix<'e, 'a, T> {
         }
         ensure!(pages <= u32::MAX as u64 && slots <= u32::MAX as u64,
             "Step-5 shared pool index overflow");
-        let layout = FamilyLayout { page_rows: 64, pages: usize::try_from(pages)?, page_bytes,
+        let layout = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(ranks[0].borrow().layout().full_format.bms_layout().is_some(), true), page_rows: 64, pages: usize::try_from(pages)?, page_bytes,
             mark_bytes, draft_bytes: 0, rule: ReuseRule::EXACT,
             mark_store: MarkStore::Arena, page_owners: PageOwners::Uniform, draft_page_bytes: 0 };
         Ok(Self { ranks, layout, identity: shape.prefix_identity(), sequences, context, pending })
@@ -277,7 +277,7 @@ mod tests {
         // A nonzero committed prompt avoids resetting a device sequence at bind.
         let family = Step5Prefix { ranks: Vec::new(), sequences: 3, context: 1 << 20,
             identity: super::super::cache::tests::layout_with_format(65, 1, 3, 64, cuteafd_core::GqaPlaneKvLayout::Bf16).prefix_identity(),
-            layout: FamilyLayout { page_rows: 64, pages: 849, page_bytes: 64,
+            layout: FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages, page_rows: 64, pages: 849, page_bytes: 64,
                 mark_bytes: 0, draft_bytes: 0, rule: ReuseRule::EXACT,
                 mark_store: MarkStore::Arena, page_owners: PageOwners::Uniform, draft_page_bytes: 0 },
             pending: Pending::<()>::default() };
@@ -366,7 +366,7 @@ mod tests {
         }
         let mut family = Step5Prefix { ranks: Vec::new(), sequences: 0, context: 0,
             identity: bf16,
-            layout: FamilyLayout { page_rows: 64, pages: 1, page_bytes: 64,
+            layout: FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages, page_rows: 64, pages: 1, page_bytes: 64,
                 mark_bytes: 0, draft_bytes: 0, rule: ReuseRule::EXACT,
                 mark_store: MarkStore::Arena, page_owners: PageOwners::Uniform, draft_page_bytes: 0 },
             pending: pending.clone() };

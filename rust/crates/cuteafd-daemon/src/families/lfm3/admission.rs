@@ -62,7 +62,7 @@ pub fn solve(
     let layout = CacheLayout::new(&cfg, s.formats, world, s.rows, 1, s.slots)?;
     let mark_bytes = layout.mark_bytes * world;
     let mark_slots = s.prefix.mark_rule(s.slots).slots(mark_bytes);
-    let family = FamilyLayout {
+    let family = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(layout.bms.is_some(), true),
         page_rows: 64,
         pages: context.div_ceil(64),
         page_bytes: layout.page_bytes * world,

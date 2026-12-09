@@ -112,7 +112,7 @@ mod tests {
         let memory = HostMemory { total: 128 * GIB, available: 128 * GIB };
         let chunk = 256u64 << 20;
         for (family, page_rows, page_bytes, mark_bytes, context) in fixtures {
-            let layout = FamilyLayout { page_rows, pages: 8192, page_bytes, mark_bytes,
+            let layout = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages, page_rows, pages: 8192, page_bytes, mark_bytes,
                 draft_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT,
                 mark_store: Default::default(), page_owners: Default::default(), draft_page_bytes: 0 };
             for context in [context, 4096] {
@@ -154,7 +154,7 @@ mod tests {
             let gdn = crate::shared::qwen::GdnLayout::new(cfg.gdn_geometry())?;
             let marks = (cfg.layers - full) * (gdn.conv_slot_bytes + gdn.state_slot_bytes)
                 + if cfg.ple_layers.is_empty() { 0 } else { 9 * cfg.hc_count * cfg.hidden * 2 };
-            let layout = FamilyLayout { page_rows: 256, pages: 4096,
+            let layout = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages, page_rows: 256, pages: 4096,
                 page_bytes: (full + usize::from(mtp)) * (256 * (kv.record_bytes(cfg.kv_heads, cfg.head_dim) + 256) + 64 * 256),
                 mark_bytes: marks, draft_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT,
                 mark_store: Default::default(), page_owners: Default::default(), draft_page_bytes: 0 };
@@ -170,7 +170,7 @@ mod tests {
     fn auto_is_a_fixed_fraction_capped_at_32_gib_and_respects_cgroup_total() -> Result<()> {
         assert_eq!(cuteafd_core::prefix::default_host_cache_bytes(183 * GIB), 32 * GIB);
         assert_eq!(cuteafd_core::prefix::default_host_cache_bytes(64 * GIB), 16 * GIB);
-        let layout = FamilyLayout { page_rows: 1, pages: 1, page_bytes: GIB as usize, mark_bytes: 0,
+        let layout = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages, page_rows: 1, pages: 1, page_bytes: GIB as usize, mark_bytes: 0,
             draft_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT, mark_store: Default::default(), page_owners: Default::default(), draft_page_bytes: 0 };
         let resolve = |memory| resolve_bytes(layout, None, 16, 200, GIB, memory).unwrap();
         assert_eq!(resolve(HostMemory { total: 128 * GIB, available: 96 * GIB }), 32 * GIB);
@@ -184,7 +184,7 @@ mod tests {
     /// draft-page class, never in the scores row V4.1 alone sizes.
     #[test]
     fn draft_pages_take_their_own_quota_and_headroom_class() -> Result<()> {
-        let target = FamilyLayout { page_rows: 64, pages: 100, page_bytes: 512, mark_bytes: 140,
+        let target = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages, page_rows: 64, pages: 100, page_bytes: 512, mark_bytes: 140,
             draft_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT, mark_store: Default::default(),
             page_owners: Default::default(), draft_page_bytes: 0 };
         let drafted = FamilyLayout { draft_page_bytes: 256, ..target };
@@ -210,7 +210,7 @@ mod tests {
 
     #[test]
     fn auto_never_allocates_more_than_full_retention_or_a_fractional_chunk() -> Result<()> {
-        let layout = FamilyLayout { page_rows: 64, pages: 100, page_bytes: 512, mark_bytes: 140,
+        let layout = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages, page_rows: 64, pages: 100, page_bytes: 512, mark_bytes: 140,
             draft_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT, mark_store: Default::default(), page_owners: Default::default(), draft_page_bytes: 0 };
         // Six conversations: twelve pages in six chunks and twelve marks in two.
         assert_eq!(retained_bytes(layout, 2, 65, 1024)?, 8 * 1024);

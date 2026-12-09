@@ -238,6 +238,7 @@ fn image_frontiers_round_down_for_capture_park_and_partial_resume() {
     fake.rule = ReuseRule {
         align: 1,
         replay: None,
+        seal: 0,
     };
     let mut cache = cache(&fake, 8, 0);
     let a = media_keys(ImageKey([1; 32]), 8);
