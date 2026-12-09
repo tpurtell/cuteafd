@@ -255,8 +255,8 @@ impl ContextLayout {
                     if let Some(entry) = live.next() {
                         ensure!(live.next().is_none(), "duplicate Kimi Context {live_name}");
                         let live_geometry = &entry["geometry"];
-                        ensure!(split_contract(live_geometry)
-                            && live_geometry["heads_per_tile"] == tile
+                        ensure!(split_contract(live_geometry), "Kimi Context {live_name} split ABI differs");
+                        ensure!(live_geometry["heads_per_tile"] == tile
                             && TilePolicy::from_geometry_rows(live_geometry, decode_cap)? == policy,
                             "Kimi Context {live_name} tile policy differs");
                     }
