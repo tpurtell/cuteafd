@@ -2475,3 +2475,166 @@ def test_slow_prebuild_failure_fails_phase_a_without_acquiring_cpu_gate_lease(tm
     assert by_suite['scripts']['note'] == 'skipped after Phase A compile failure'
 
 
+
+
+@pytest.mark.parametrize('flags, expected', [
+    ({}, (True, True, True, False)),
+    ({'scripts': 'scripts/tests'}, (False, True, True, False)),
+    ({'scripts': 'scripts/tests/test_cpu_gate.py'}, (False, True, False, False)),
+    ({'scripts': 'scripts/tests/test_cpu_gate.py::test_cargo_passes_only_with_parsed_tests_and_no_failures'},
+     (False, True, False, False)),
+    ({'cargo': 'foo'}, (True, False, False, False)),
+    ({'mcq': True}, (False, False, True, False)),
+    ({'benches': True}, (False, False, False, True)),
+    ({'scripts': 'scripts/tests/test_cpu_gate.py', 'mcq': True}, (False, True, True, False)),
+])
+def test_mcq_selection_preserves_focused_script_and_cargo_gates(flags, expected):
+    args = SimpleNamespace(**({**dict(cargo=None, scripts=None, mcq=False, benches=False), **flags}))
+    gate.configure_suites(args)
+    assert (args.cargo, args.scripts, args.mcq, args.benches) == expected
+    if expected[2]:
+        assert 'cpu-gate' in gate.required_peerswarm_locks(args)
+
+
+def test_mcq_image_accepts_only_matching_immutable_local_image(monkeypatch):
+    toolchain, base, image = ('1' * 16, 'nvcr.io/nvidia/pytorch:26.05-py3@sha256:' + '2' * 64,
+                              'sha256:' + '3' * 64)
+    monkeypatch.setattr(gate.platform, 'machine', lambda: 'x86_64')
+    monkeypatch.setattr(gate, 'checked', lambda argv, **_kw: base if argv[-1] == 'amd64' else toolchain)
+    calls = []
+
+    def inspect(cmd, **kw):
+        calls.append(cmd)
+        assert kw['stdin'] == subprocess.DEVNULL
+        assert cmd[:4] == ['docker', 'image', 'inspect', '--format']
+        # First candidate's stale label must not be accepted.
+        tag = '0' * 16 if len(calls) == 1 else toolchain
+        return SimpleNamespace(returncode=0, stdout=f'{image} amd64 {tag} {base}')
+
+    monkeypatch.setattr(gate.subprocess, 'run', inspect)
+    assert gate.mcq_image(ROOT, ['docker'], {}) == (image, toolchain)
+    assert len(calls) == 2
+    assert all('pull' not in cmd for cmd in calls)
+
+
+@pytest.mark.parametrize('code, output, expected', [
+    (0, '12 passed, 5 skipped in 2.00s\n', 'pass'),
+    (1, '11 passed, 1 failed, 5 skipped in 2.00s\n', 'failed'),
+    (2, '1 error in 2.00s\n', 'failed'),
+    (0, '5 skipped in 2.00s\n', 'failed'),
+    (0, 'no summary\n', 'failed'),
+    (124, '', 'failed'),
+])
+def test_mcq_reports_independent_suite_and_cleans_own_container(tmp_path, monkeypatch, code, output, expected):
+    sources = tmp_path / 'source'
+    tests = sources / 'quantization/tests'
+    tests.mkdir(parents=True)
+    # No hard-coded allowlist: each matching MCQ file is selected, other files
+    # intentionally excluded and explicitly named as out of scope in the receipt.
+    for name in ('test_mcq_first.py', 'test_mcq_new.py', 'test_other.py'):
+        (tests / name).write_text('# runner fixture\n')
+    image, toolchain = 'sha256:' + '1' * 64, '2' * 16
+    monkeypatch.setattr(gate, 'mcq_image', lambda *a: (image, toolchain))
+    monkeypatch.setattr(gate, 'pytest_ids', lambda *a, **kw: ([], {}, True))
+    root = tmp_path / 'gate'
+    root.mkdir()
+    runner = []
+
+    def run(cmd, log, env, cwd, timeout, **kw):
+        runner.append(cmd)
+        assert kw['stdin'] == subprocess.DEVNULL
+        assert '--gpus' not in cmd and '--device' not in cmd
+        assert cmd[cmd.index('--runtime') + 1] == 'runc'
+        assert cmd[cmd.index('--network') + 1] == 'none'
+        assert cmd[cmd.index('--pull') + 1] == 'never'
+        assert '--read-only' in cmd and '--privileged' not in cmd
+        assert 'CUDA_VISIBLE_DEVICES=' in cmd
+        assert 'NVIDIA_VISIBLE_DEVICES=void' in cmd
+        assert 'HOME=/gate-home' in cmd
+        assert image in cmd
+        assert cmd[-2:] == ['quantization/tests/test_mcq_first.py', 'quantization/tests/test_mcq_new.py']
+        assert all('/var/run/docker.sock,dst=' not in part for part in cmd)
+        log.write_text(output)
+        return code, 2.0
+
+    def cleanup(cmd, **kw):
+        assert kw['stdin'] == subprocess.DEVNULL
+        assert cmd[-3:] == ['rm', '-f', runner[0][runner[0].index('--name') + 1]]
+        return SimpleNamespace(returncode=1, stderr='No such container')
+
+    monkeypatch.setattr(gate, 'run_logged', run)
+    monkeypatch.setattr(gate.subprocess, 'run', cleanup)
+    result = gate.mcq(sources, root, ARGS, {})
+    assert result['suite'] == 'mcq' and result['status'] == expected
+    assert 'other quantization tests not covered' in result['note']
+    assert result['image_id'] == image and result['toolchain_hash'] == toolchain
+    if code == 0 and expected == 'pass':
+        assert (result['passed'], result['skipped']) == (12, 5)
+        assert '5 skipped (see private log)' in gate.render(dict(
+            task='mcq', verdict='pass', head='a' * 40, dirty=False, suites=[result]))
+
+
+def test_mcq_fails_closed_with_no_test_inventory_or_matching_image(tmp_path, monkeypatch):
+    source = tmp_path / 'source'
+    tests = source / 'quantization/tests'
+    tests.mkdir(parents=True)
+    assert gate.mcq(source, tmp_path, ARGS, {})['error'] == 'no MCQ test files found'
+    (tests / 'test_mcq_one.py').write_text('# runner fixture\n')
+
+    def no_image(*a):
+        raise ValueError('unmatched')
+
+    monkeypatch.setattr(gate, 'mcq_image', no_image)
+    result = gate.mcq(source, tmp_path, ARGS, {})
+    assert result['status'] == 'failed' and 'no usable checkout-matched' in result['error']
+
+
+def test_mcq_requested_suite_is_not_silently_removed_if_phase_a_fails():
+    args = SimpleNamespace(cargo=True, scripts=True, mcq=True, benches=False)
+    skipped = gate._skipped_suite_entries(args, [dict(suite='cargo', status='failed')], 'compile failed')
+    assert [suite['suite'] for suite in skipped] == ['scripts', 'mcq']
+    assert all(suite['status'] == 'skipped' for suite in skipped)
+
+
+def test_mcq_failure_ids_recollect_in_same_image_for_base_compare(tmp_path, monkeypatch):
+    source = tmp_path / 'source'
+    tests = source / 'quantization/tests'
+    tests.mkdir(parents=True)
+    module = 'quantization/tests/test_mcq_one.py'
+    test_id = module + '::test_witness'
+    (source / module).write_text('def test_witness(): pass\n')
+    subprocess.run(['git', 'init', '-q', str(source)], check=True)
+    subprocess.run(['git', '-C', str(source), 'add', module], check=True)
+    image, toolchain = 'sha256:' + 'a' * 64, 'b' * 16
+    monkeypatch.setattr(gate, 'mcq_image', lambda *a: (image, toolchain))
+    root = tmp_path / 'gate'
+    root.mkdir()
+    seen = []
+
+    def run(cmd, log, env, cwd, timeout, **kw):
+        seen.append(cmd)
+        assert image in cmd
+        if '--collect-only' in cmd:
+            assert cmd[-1] == module
+            log.write_text(f'{test_id}\n\n1 test collected in 1.00s\n')
+            return 0, 1.
+        log.write_text(f'FAILED {test_id} - private output\n1 failed, 1 passed in 1.00s\n')
+        return 1, 1.
+
+    def cleanup(cmd, **kw):
+        assert cmd[-1] == seen[-1][seen[-1].index('--name') + 1]
+        return SimpleNamespace(returncode=1, stderr='No such container')
+
+    monkeypatch.setattr(gate, 'run_logged', run)
+    real_run = subprocess.run
+    monkeypatch.setattr(gate.subprocess, 'run', lambda cmd, **kw:
+                        cleanup(cmd, **kw) if cmd[0] == 'docker' else real_run(cmd, **kw))
+    result = gate.mcq(source, root, ARGS, {})
+    assert result['failing'] == [test_id] and result['ids_certain'] and result['status'] == 'failed'
+    assert len(seen) == 2 and '--collect-only' in seen[1]
+    record = dict(task='mcq', head='a' * 40, dirty=False, source=str(source), suites=[result],
+                  base=dict(head='b' * 40, source=str(source), suites=[result]))
+    gate.compare_suites(record, SimpleNamespace(mcq=True))
+    assert record['verdict'] == 'pass' and record['new_failing'] == {'mcq': []}
+    shown = gate.publishable(record)
+    assert shown['suites'][0]['failing'] == [test_id]

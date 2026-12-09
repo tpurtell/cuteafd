@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """One CPU gate for a checkout: cargo workspace tests and the script suite.
 
-  scripts/dev/cpu-gate --task NAME [--jobs N] [--full] [--slow] [--cargo] [--scripts] [--benches] [--skip-live-planners] [--base REV] [--keep]
+  scripts/dev/cpu-gate --task NAME [--jobs N] [--full] [--slow] [--cargo] [--scripts] [--mcq] [--benches] [--skip-live-planners] [--base REV] [--keep]
 
 --jobs is the total worker budget: split evenly between Cargo and pytest when
 both run, otherwise given entirely to the requested suite. No suite gets more
@@ -41,7 +41,14 @@ such as test_cleanup_foreign_root_refused reach /var/run/docker.sock when the
 user is in the docker group. Don't pass -p SupplementaryGroups=docker: a user
 manager can't set supplementary groups and the unit fails with 216/GROUP.
 
-With none of --cargo, --scripts, --benches the first two run. --benches runs
+With none of --cargo, --scripts, --mcq, --benches, Cargo and the complete
+script suite run. The complete --scripts suite also runs --mcq; supplying a
+focused --scripts TARGET does not. --mcq runs ALL quantization/tests/test_mcq_*.py files in a checkout-matched, already
+installed dev image (CPU-only, offline, read-only source, isolated HOME/tmp).
+No other quantization/tests modules are covered: they need the separate pinned
+quantization coordinator environment. This is an explicit suite, not a filter
+on --scripts TARGET. The gate never pulls or installs the image.
+--benches runs
 the release host-cost bounds (BENCHES: the draft policy's round median at C16
 under CUTEAFD_POLICY_BENCH_MAX_US) as their own suite,
 recording each bench's medians. Everything lives under
@@ -64,7 +71,7 @@ same build-affecting environment (only runtime-only test settings such as
 CUTEAFD_TEST_PYTHON, CUTEAFD_DEPLOYMENT_TEST_HF_HOME, and bench bounds are added in
 Phase B; doctest snippets still compile via rustdoc). In --base mode, both head and base
 complete Phase A under build slots before one shared cpu-gate lease runs both Phase B
-suites. Each suite has its own timeout. The python is always <cache root>/gate-venv, verified against
+suites. Each suite has its own timeout. The script-suite Python is always <cache root>/gate-venv, verified against
 scripts/dev/gate-requirements.txt. The gate stops when it is missing or does not
 match, and never installs anything.
 
@@ -367,6 +374,8 @@ SLOW_TESTS = (('cuteafd-hostcache', 'stability_hc_5::soak_has_no_leak_and_balanc
               ('cuteafd-loader', 'mounted_mimo_audio_inventory_is_independently_admitted'))
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]*\Z')
 TOOLCHAIN = ('cargo', 'rustc')
+SUITE_ORDER = ('cargo', 'scripts', 'mcq', 'benches')
+MCQ_SCOPE = 'quantization/tests/test_mcq_*.py (other quantization tests not covered)'
 # Script tests need these, besides a checked peerswarm (script_tools). Without one, they
 # fail while pytest collects (ldconfig) or are skipped (node, cmake, bwrap, cc, c++, nm).
 SCRIPT_TOOLS = ('ldconfig', 'node', 'cmake', 'bwrap', 'cc', 'c++', 'nm', 'tmux', 'curl', 'jq', 'findmnt')
@@ -648,7 +657,7 @@ def pin_changes(source):
     return sorted(moved)
 
 
-def run_logged(cmd, log_path, env, cwd, timeout, stderr_path=None):
+def run_logged(cmd, log_path, env, cwd, timeout, stderr_path=None, *, stdin=None):
     started = time.monotonic()
     with ExitStack() as stack:
         output = stack.enter_context(privacy.create_private(log_path))
@@ -662,6 +671,7 @@ def run_logged(cmd, log_path, env, cwd, timeout, stderr_path=None):
             cmd,
             cwd=cwd,
             env=env,
+            stdin=stdin,
             stdout=output,
             stderr=err_output if err_output is not None else subprocess.STDOUT,
             start_new_session=True,
@@ -1606,6 +1616,7 @@ def required_peerswarm_locks(args):
     whole_gate = (
         (args.cargo and not getattr(args, 'cargo_filter', None))
         or (args.scripts and getattr(args, 'pytest_target', 'scripts/tests') == 'scripts/tests')
+        or getattr(args, 'mcq', False)
         or args.benches
     )
     locks = []
@@ -2391,7 +2402,7 @@ def script_tools(path):
     return binary
 
 
-def pytest_ids(source, root, args, env, python, lines):
+def pytest_ids(source, root, args, env, python, lines, *, collect=None, suite='scripts'):
     """(full ids, cases, whether every id is certain) for pytest's `FAILED`/`ERROR` lines.
 
     A line is `<id>` or `<id> - <message>`, and an id can hold ` - ` itself, so the text
@@ -2407,10 +2418,13 @@ def pytest_ids(source, root, args, env, python, lines):
     collected, unreadable = [], []
     if modules:
         run_tmp = _scratch_dir(root, env)
-        path = private_logs(root) / 'pytest-collect.log'
-        code, _ = run_logged(['nice', '-n', '19', str(python), '-m', 'pytest', '--collect-only', '-q', '-p', 'no:cacheprovider',
-                    '-p', 'no:randomly', '--basetemp', str(run_tmp / 'pytest-collect'), *modules],
-                   path, env, source, args.scripts_timeout)
+        path = private_logs(root) / ('pytest-collect.log' if suite == 'scripts' else f'{suite}-collect.log')
+        if collect is None:
+            code, _ = run_logged(['nice', '-n', '19', str(python), '-m', 'pytest', '--collect-only', '-q', '-p', 'no:cacheprovider',
+                        '-p', 'no:randomly', '--basetemp', str(run_tmp / 'pytest-collect'), *modules],
+                       path, env, source, args.scripts_timeout)
+        else:
+            code, _ = collect(modules, path)
         text = path.read_text(errors='replace')
         collected = [line for line in text.splitlines() if line.split('::', 1)[0] in modules and '::' in line]
         # Files that pytest itself says it could not collect: only these can fail without a test.
@@ -2460,6 +2474,15 @@ def scripts(source, root, args, env):
            str(run_tmp / 'pytest'), '-n', str(getattr(args, 'pytest_jobs', 16)),
            '-p', 'no:randomly', getattr(args, 'pytest_target', 'scripts/tests')]
     code, seconds = run_logged(cmd, test_log, env, source, args.scripts_timeout)
+    result = pytest_result(source, root, args, env, python, 'scripts', code, seconds,
+                           test_log, scrubbed_env)
+    if getattr(args, 'pytest_target', 'scripts/tests') == 'scripts/tests':
+        result['note'] = ('other quantization tests not covered' if getattr(args, 'mcq', False) else
+                          'quantization tests not run (use --mcq for MCQ)')
+    return result
+
+
+def pytest_result(source, root, args, env, python, suite, code, seconds, test_log, scrubbed_env, *, collect=None):
     text = test_log.read_text(errors='replace')
     # Only the last line shaped like a summary counts. A known one printed earlier (by a
     # test) never stands in for a last one that the gate does not know.
@@ -2469,8 +2492,9 @@ def scripts(source, root, args, env):
     # Recorded apart, never added to the test counts. pytest 9.1.1 itself counts a failed
     # subtest as `failed`, with the test that holds it, and a skipped one as `skipped`.
     subtests = {name.split()[1]: counts[name] for name in PYTEST_SUBTESTS if name in counts}
-    ids, cases, certain = pytest_ids(source, root, args, env, python, PYTEST_FAIL.findall(text))
-    result = dict(suite='scripts', exit=code, test_s=round(seconds), log=str(test_log), python=str(python),
+    ids, cases, certain = pytest_ids(source, root, args, env, python, PYTEST_FAIL.findall(text),
+                                    collect=collect, suite=suite)
+    result = dict(suite=suite, exit=code, test_s=round(seconds), log=str(test_log), python=str(python),
                   passed=counts.get('passed', 0), failed=counts.get('failed', 0) + counts.get('error', 0) + counts.get('errors', 0),
                   skipped=counts.get('skipped', 0), failing=ids, cases=cases, ids_certain=certain,
                   summary=summary[-1] if summary else None, scrubbed_env=scrubbed_env,
@@ -2491,11 +2515,114 @@ def scripts(source, root, args, env):
     return result
 
 
+def mcq_image(source, docker, env):
+    """Use the release toolchain's identity and verification without its pull/build policy."""
+    arch = {'x86_64': 'amd64', 'aarch64': 'arm64'}.get(platform.machine())
+    if arch is None:
+        raise ValueError('unsupported MCQ host architecture')
+    script = source / 'scripts/build/dev-toolchain.py'
+    toolchain = checked([sys.executable, '-I', str(script)], env=env).strip()
+    base = checked([sys.executable, '-I', str(script), arch], env=env).strip()
+    if not re.fullmatch(r'[0-9a-f]{16}', toolchain) or not re.fullmatch(
+            r'nvcr.io/nvidia/pytorch:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}', base):
+        raise ValueError('invalid MCQ toolchain identity')
+    role = 'cuteafd-coordinator-dev' if arch == 'amd64' else 'cuteafd-spark-expert-dev'
+    names = (f'{role}:tc-{toolchain}', f'cuteafd-dev-local:tc-{toolchain}-{arch}',
+             f'ghcr.io/tpurtell/cuteafd-dev:tc-{toolchain}-{arch}')
+    for name in names:
+        result = subprocess.run([*docker, 'image', 'inspect', '--format',
+                                 '{{.Id}} {{.Architecture}} {{index .Config.Labels "io.cuteafd.toolchain.hash"}} '
+                                 '{{index .Config.Labels "io.cuteafd.base.digest"}}', name],
+                                env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+        if result.returncode:
+            continue
+        values = result.stdout.split()
+        if len(values) == 4 and values[1:] == [arch, toolchain, base] and re.fullmatch(
+                r'sha256:[0-9a-f]{64}', values[0]):
+            return values[0], toolchain
+    raise ValueError('no matching installed MCQ dev image')
+
+
+def mcq(source, root, args, env):
+    """Separate CPU MCQ process: pinned fork source, no credentials, devices or downloads."""
+    result = dict(suite='mcq', status='failed', passed=0, failed=0, skipped=0,
+                  failing=[], note=MCQ_SCOPE)
+    tests = sorted(str(path.relative_to(source))
+                   for path in (source / 'quantization/tests').glob('test_mcq_*.py') if path.is_file())
+    if not tests:
+        return {**result, 'error': 'no MCQ test files found'}
+    # Do not forward caller Docker context/host, even if the host uses another default runtime.
+    docker = ['docker', '--host', 'unix:///var/run/docker.sock']
+    host_env = {**child_env(), **privacy.NO_LOGINS}
+    try:
+        image, toolchain = mcq_image(source, docker, host_env)
+    except (OSError, ValueError, subprocess.SubprocessError, SystemExit):
+        return {**result, 'error': 'no usable checkout-matched local dev image for MCQ (no pull/build attempted)'}
+    result.update(image_id=image, toolchain_hash=toolchain)
+    scratch = _scratch_dir(root, env) / 'mcq'
+    home, tmp = scratch / 'home', scratch / 'tmp'
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Docker's --mount value is comma-separated; refuse ambiguous bind paths.
+    if any(not re.fullmatch(r'/[A-Za-z0-9._/+\-]+', str(path)) for path in (source, home, tmp)):
+        return {**result, 'error': 'MCQ bind paths must be plain absolute paths'}
+    container_env = dict(
+        NVIDIA_VISIBLE_DEVICES='void', CUDA_VISIBLE_DEVICES='', HOME='/gate-home', TMPDIR='/tmp',
+        HF_HOME='/gate-home/hf', HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1',
+        HF_HUB_DISABLE_IMPLICIT_TOKEN='1', HF_TOKEN_PATH='/dev/null', HF_TOKEN='', HF_HUB_DISABLE_XET='1',
+        USER='gate', LOGNAME='gate',
+        GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1', GIT_TERMINAL_PROMPT='0',
+        PYTHONNOUSERSITE='1', PYTHONDONTWRITEBYTECODE='1',
+        OMP_NUM_THREADS='1', MKL_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1',
+        PYTHONPATH=os.pathsep.join(str(source / path) for path in (
+            '.', 'third_party/gptqmodel', 'third_party/transformers/src', 'quantization',
+        )),
+    )
+
+    def run_container(targets, path, *, collecting=False):
+        name = 'cuteafd-cpu-mcq-' + uuid.uuid4().hex
+        cmd = [*docker, 'run', '--rm', '--init', '--name', name, '--pull', 'never',
+               '--runtime', 'runc', '--network', 'none', '--read-only',
+               '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+               '--user', f'{os.getuid()}:{os.getgid()}', '--cpus', str(getattr(args, 'pytest_jobs', 1)),
+               '--mount', f'type=bind,src={source},dst={source},readonly',
+               '--mount', f'type=bind,src={home},dst=/gate-home',
+               '--mount', f'type=bind,src={tmp},dst=/tmp', '--workdir', str(source),
+               *(part for key, value in container_env.items() for part in ('--env', f'{key}={value}')),
+               '--entrypoint', 'python3', image, '-m', 'pytest', '-q',
+               '-p', 'no:cacheprovider', '-p', 'no:randomly', '-o', 'addopts=', '--basetemp',
+               '/tmp/pytest-collect' if collecting else '/tmp/pytest',
+               *(['--collect-only'] if collecting else ['-rs']), *targets]
+        try:
+            return run_logged(cmd, path, host_env, source, args.scripts_timeout, stdin=subprocess.DEVNULL)
+        finally:
+            # run_logged can terminate the client independently of its container. Only remove
+            # the unique name created for this invocation, even after a timeout or signal.
+            cleanup = subprocess.run([*docker, 'rm', '-f', name], env=host_env,
+                                     stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+            if cleanup.returncode and 'No such container' not in cleanup.stderr:
+                raise RuntimeError('MCQ container cleanup failed')
+
+    test_log = private_logs(root) / 'mcq-pytest.log'
+    log(f'MCQ: {len(tests)} modules in {image} (serial CPU pytest)')
+    try:
+        code, seconds = run_container(tests, test_log)
+        parsed = pytest_result(
+            source, root, args, env, 'python3 (dev image)', 'mcq', code, seconds,
+            test_log, [], collect=lambda targets, path: run_container(targets, path, collecting=True),
+        )
+    except (OSError, subprocess.SubprocessError, RuntimeError) as error:
+        return {**result, 'error': f'MCQ container execution failed ({error_kind(error)})',
+                'log': str(test_log)}
+    return {**result, **parsed}
+
+
+
 def _skipped_suite_entries(args, already_suites, note, *, cargo_prepared=None, benches_prepared=None):
     """Build explicit skipped suite records for every requested suite that did not run in Phase B."""
     present = {suite['suite'] for suite in already_suites}
     skipped = []
-    for name in ('cargo', 'scripts', 'benches'):
+    for name in SUITE_ORDER:
         if not getattr(args, name, False) or name in present:
             continue
         if name == 'cargo' and cargo_prepared is not None:
@@ -2520,7 +2647,7 @@ def _skipped_suite_entries(args, already_suites, note, *, cargo_prepared=None, b
 def _finalize_side(source, root, head, run_tmp, suites, scrubbed_env, held, placement, lease, *, phase_a_failed=False):
     for suite in suites:
         suite['scrubbed_env'] = listed({*suite.get('scrubbed_env', []), *scrubbed_env, *held})
-    suites.sort(key=lambda suite: ('cargo', 'scripts', 'benches').index(suite['suite']))
+    suites.sort(key=lambda suite: SUITE_ORDER.index(suite['suite']))
     scratch = scratch_usage(run_tmp)
     moved = checked(['git', '-C', str(source), 'rev-parse', 'HEAD']).strip() != head
     dirty = bool(checked(['git', '-C', str(source), 'status', '--porcelain', '--untracked-files=no']).strip())
@@ -2561,7 +2688,7 @@ def _prepare_side(stack, source, root, args, owned=False):
         failed_suites = [dict(suite='cargo', status='failed', error=f'placement inputs: {error}',
                               passed=0, failed=0, failing=[], placement_inputs=placement)]
         failed_suites.extend(_skipped_suite_entries(args, failed_suites, 'skipped after Phase A placement-inputs failure'))
-        failed_suites.sort(key=lambda suite: ('cargo', 'scripts', 'benches').index(suite['suite']))
+        failed_suites.sort(key=lambda suite: SUITE_ORDER.index(suite['suite']))
         record = dict(source=str(source), head=head, dirty=False, moved=False, scratch=[], scrubbed_env=[],
                       placement_inputs=placement, gate_lease=None, phase_a_failed=True, status='failed',
                       suites=failed_suites)
@@ -2572,7 +2699,7 @@ def _prepare_side(stack, source, root, args, owned=False):
         failed_suites = [dict(suite='cargo' if args.cargo else 'benches', status='failed', error=error,
                               passed=0, failed=0, failing=[])]
         failed_suites.extend(_skipped_suite_entries(args, failed_suites, 'skipped after Phase A dependency-fetch failure'))
-        failed_suites.sort(key=lambda suite: ('cargo', 'scripts', 'benches').index(suite['suite']))
+        failed_suites.sort(key=lambda suite: SUITE_ORDER.index(suite['suite']))
         record = dict(source=str(source), head=head, dirty=False, moved=False, scratch=[], scrubbed_env=[],
                       placement_inputs=placement, gate_lease=None, phase_a_failed=True, status='failed',
                       private_logs=str(private_logs(root)), suites=failed_suites)
@@ -2626,12 +2753,20 @@ def _run_side_phase_b(side, lease):
             out.append(run_benches_tests(source, root, args, side['benches_prepared']))
         return out
 
+    def python_suites():
+        out = []
+        if args.scripts:
+            out.append(scripts(source, root, args, side['script_env']))
+        if getattr(args, 'mcq', False):
+            out.append(mcq(source, root, args, side['script_env']))
+        return out
+
     with ThreadPoolExecutor(max_workers=1 if getattr(args, 'jobs', 2) == 1 else 2) as pool:
         rust = pool.submit(rust_suites) if (args.cargo or args.benches) else None
-        python = pool.submit(scripts, source, root, args, side['script_env']) if args.scripts else None
+        python = pool.submit(python_suites) if (args.scripts or getattr(args, 'mcq', False)) else None
         suites = rust.result() if rust is not None else []
         if python is not None:
-            suites.append(python.result())
+            suites.extend(python.result())
     return _finalize_side(source, root, side['head'], side['run_tmp'], suites,
                           side['scrubbed_env'], held, side['placement'], lease, phase_a_failed=False)
 
@@ -2660,7 +2795,7 @@ RECORD_FIELDS = ('task', 'started', 'verdict', 'status', 'exit', 'error', 'head'
                  'skip_live_planners', 'gate_lease', 'resolved_tools', 'scrubbed_env', 'private_logs')
 SUITE_FIELDS = ('suite', 'status', 'error', 'note', 'errors', 'exit', 'passed', 'failed', 'ignored', 'skipped', 'binaries',
                 'full', 'summary', 'build_exit', 'build_complete', 'build_s', 'test_s', 'build_log', 'log', 'logs',
-                'python', 'medians', 'bounds', 'compiler_cache', 'scrubbed_env', 'ids_certain', 'subtests',
+                'python', 'image_id', 'toolchain_hash', 'medians', 'bounds', 'compiler_cache', 'scrubbed_env', 'ids_certain', 'subtests',
                 'inventory_exit', 'inventory_s', 'inventory_log', 'missing_full_tests',
                 'missing_merge_installed_planners', 'skipped_full_tests', 'skipped_live_planners')
 PLACEMENT_FIELDS = ('key', 'how', 'matches')
@@ -2702,6 +2837,9 @@ def publishable(record):
         safe['suites'] = []
         for suite in part['suites']:
             shown = {key: suite[key] for key in SUITE_FIELDS if key in suite}
+            for key, shape in (('image_id', r'sha256:[0-9a-f]{64}'), ('toolchain_hash', r'[0-9a-f]{16}')):
+                if key in shown and not re.fullmatch(shape, str(shown[key])):
+                    shown.pop(key)
             if 'failing' in suite:
                 shown['failing'] = [names.identifier(raw) for raw in suite['failing']]
             if suite.get('deployment_test_programs'):
@@ -2758,6 +2896,8 @@ def render(record):
             note = (note + '; ' if note else '') + f"default tier: {len(suite['skipped_full_tests'])} full tests excluded; merge gate (use --full for releases)"
         elif suite.get('full'):
             note = (note + '; ' if note else '') + 'full tier'
+        if suite.get('suite') == 'mcq' and suite.get('skipped'):
+            note = (note + '; ' if note else '') + f"{suite['skipped']} skipped (see private log)"
         for test, values in suite.get('medians', {}).items():
             note = (note + '; ' if note else '') + f"{test} medians " + ', '.join(f'{k} {v:.0f} us' for k, v in values.items())
         lines.append(f"| {suite['suite']} | {suite['status']} | {suite.get('passed', '')} | {suite.get('failed', '')} | "
@@ -2803,6 +2943,16 @@ def render(record):
     return '\n'.join(lines) + '\n'
 
 
+def configure_suites(args):
+    """The full script gate includes MCQ; focused --scripts TARGET stays narrow."""
+    args.cargo_filter = args.cargo or None
+    args.pytest_target = args.scripts or 'scripts/tests'
+    args.cargo, args.scripts = args.cargo is not None, args.scripts is not None
+    if not (args.cargo or args.scripts or args.mcq or args.benches):
+        args.cargo = args.scripts = True
+    args.mcq = args.mcq or (args.scripts and args.pytest_target == 'scripts/tests')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--jobs', type=int, default=default_test_jobs(),
@@ -2813,6 +2963,7 @@ def main():
     parser.add_argument('--task', required=True, help='build directory name under <cache root>/builds')
     parser.add_argument('--cargo', nargs='?', const='', metavar='FILTER', help='Cargo suite, optionally a focused test filter (no gate lease)')
     parser.add_argument('--scripts', nargs='?', const='scripts/tests', metavar='TARGET', help='script suite, optionally a focused pytest path/node (no gate lease)')
+    parser.add_argument('--mcq', action='store_true', help='all MCQ quantization tests in pinned CPU dev image (included with complete --scripts)')
     parser.add_argument('--benches', action='store_true', help='release host-cost bounds (BENCHES), recorded as their own suite')
     parser.add_argument('--skip-live-planners', action='store_true', help='skip live V4 and installed-checkpoint planners (explicitly recorded)')
     parser.add_argument('--base', metavar='REV', help='also gate REV in a detached worktree; fail only on new failing ids')
@@ -2825,11 +2976,7 @@ def main():
     args = parser.parse_args()
     if not NAME.fullmatch(args.task):
         parser.error('--task must be a plain name')
-    args.cargo_filter = args.cargo or None
-    args.pytest_target = args.scripts or 'scripts/tests'
-    args.cargo, args.scripts = args.cargo is not None, args.scripts is not None
-    if not (args.cargo or args.scripts or args.benches):
-        args.cargo = args.scripts = True
+    configure_suites(args)
     if args.jobs < 1:
         parser.error('--jobs must be positive')
     nested_error = check_outer_lease(args)
@@ -2849,7 +2996,7 @@ def main():
                      '(systemd-run --setenv=PATH=...)')
     os.environ['PATH'], args.resolved_tools = resolved_child_tools(os.environ)
     log(f"resolved child tools: {json.dumps(args.resolved_tools, sort_keys=True)}")
-    concurrent =args.scripts and (args.cargo or args.benches)
+    concurrent = (args.scripts or args.mcq) and (args.cargo or args.benches)
     cap = host_test_capacity()
     args.cargo_jobs, args.pytest_jobs = suite_jobs(args.jobs, concurrent, cap)
     if (args.cargo_jobs, args.pytest_jobs) != suite_jobs(args.jobs, concurrent, args.jobs):
@@ -2873,7 +3020,7 @@ def main():
             if error:
                 failed_suites = [dict(suite='cargo', status='failed', error=f'placement inputs: {error}')]
                 failed_suites.extend(_skipped_suite_entries(args, failed_suites, 'skipped after Phase A placement-inputs failure'))
-                failed_suites.sort(key=lambda suite: ('cargo', 'scripts', 'benches').index(suite['suite']))
+                failed_suites.sort(key=lambda suite: SUITE_ORDER.index(suite['suite']))
                 record = dict(task=args.task, verdict='failed', status='failed', exit=1, error=f'placement inputs: {error}',
                               head=checked(['git', '-C', str(args.source), 'rev-parse', 'HEAD']).strip(),
                               dirty=False, suites=failed_suites)
@@ -2936,7 +3083,7 @@ def compare_suites(record, args):
                     and suite.get('build_complete', True))))
 
     record['new_failing'] = {}
-    for name in ('cargo', 'scripts', 'benches'):
+    for name in SUITE_ORDER:
         if not getattr(args, name, False):
             continue
         head = next((s for s in record['suites'] if s['suite'] == name), {})
