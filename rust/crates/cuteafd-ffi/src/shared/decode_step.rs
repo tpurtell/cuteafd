@@ -3,12 +3,18 @@
 //! per-requirement probing for native `*_live` ABI symbols in `libcuteafd_native.so`.
 //!
 //! `live_rows` is fixed at byte offset 0 so the header's device address doubles as
-//! `const uint32_t* live_rows_ptr` for every zero-waste CUDA and b12x AOT kernel.
+//! `const uint32_t* live_rows_ptr` for every zero-waste CUDA and b12x AOT kernel, and
+//! `stripe2_live_rows` is fixed at byte offset 12 (`live_rows.saturating_sub(64)`) for
+//! two-stripe (64+64) non-fused `dense_trellis` `*_live` execution.
 
 use std::collections::BTreeSet;
 
 /// `flags` bit set on speculative verify steps (`CUTEAFD_DECODE_STEP_FLAG_SPEC`).
 pub const DECODE_STEP_FLAG_SPEC: u32 = 1;
+
+/// Byte offset of `stripe2_live_rows` inside [`DecodeStepHeader`]
+/// (`CUTEAFD_DECODE_STEP_HEADER_STRIPE2_OFFSET`).
+pub const DECODE_STEP_HEADER_STRIPE2_OFFSET: usize = 12;
 
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -16,8 +22,17 @@ pub struct DecodeStepHeader {
     pub live_rows: u32,
     pub bucket_rows: u32,
     pub flags: u32,
-    pub reserved: u32,
+    pub stripe2_live_rows: u32,
 }
+
+const _: () = {
+    assert!(std::mem::size_of::<DecodeStepHeader>() == 16);
+    assert!(std::mem::align_of::<DecodeStepHeader>() == 16);
+    assert!(std::mem::offset_of!(DecodeStepHeader, live_rows) == 0);
+    assert!(std::mem::offset_of!(DecodeStepHeader, bucket_rows) == 4);
+    assert!(std::mem::offset_of!(DecodeStepHeader, flags) == 8);
+    assert!(std::mem::offset_of!(DecodeStepHeader, stripe2_live_rows) == DECODE_STEP_HEADER_STRIPE2_OFFSET);
+};
 
 impl DecodeStepHeader {
     pub fn new(live_rows: usize, bucket_rows: usize, spec: bool) -> anyhow::Result<Self> {
@@ -25,17 +40,132 @@ impl DecodeStepHeader {
             live_rows > 0 && live_rows <= bucket_rows,
             "invalid decode step header extent {live_rows}/{bucket_rows}"
         );
+        let stripe2 = live_rows.saturating_sub(crate::dense_trellis::TRELLIS_LIVE_MAX_ROWS);
         Ok(Self {
             live_rows: u32::try_from(live_rows)?,
             bucket_rows: u32::try_from(bucket_rows)?,
             flags: if spec { DECODE_STEP_FLAG_SPEC } else { 0 },
-            reserved: 0,
+            stripe2_live_rows: u32::try_from(stripe2)?,
+        })
+    }
+
+    /// Test-only zero-live header constructor (`live_rows = 0, stripe2_live_rows = 0`) for
+    /// exercising `0..=128` early-exit replay without relaxing the production `live_rows > 0`
+    /// invariant of [`Self::new`].
+    #[cfg(test)]
+    pub(crate) fn new_zero_for_test(bucket_rows: usize, spec: bool) -> anyhow::Result<Self> {
+        anyhow::ensure!(bucket_rows > 0, "invalid zero-live decode step header bucket {bucket_rows}");
+        Ok(Self {
+            live_rows: 0,
+            bucket_rows: u32::try_from(bucket_rows)?,
+            flags: if spec { DECODE_STEP_FLAG_SPEC } else { 0 },
+            stripe2_live_rows: 0,
         })
     }
 
     pub fn as_bytes(&self) -> &[u8; 16] {
         // SAFETY: `DecodeStepHeader` is 16-byte `#[repr(C, align(16))]` POD of four `u32`s with no padding.
         unsafe { &*(self as *const Self).cast::<[u8; 16]>() }
+    }
+}
+
+/// Validated, owner-backed reference to a 16-byte device [`DecodeStepHeader`] allocation.
+///
+/// Constructed exclusively from an actual device [`crate::CuteafdDeviceBuffer`] via
+/// [`Self::from_buffer`] (checking non-null pointer, 16-byte alignment, `bytes >= 16`,
+/// valid non-negative `device_id`, `flags == 0`, and non-wrapping address range) so bare
+/// 4-byte `*const u32` pointers can never be silently widened or offset to `+12`.
+///
+/// Lifetime & ordering contract: the caller's backing allocation must remain resident on
+/// `self.device_id()` for the full lifetime of every async launch and captured CUDA graph
+/// replay, and each step must upload the 16-byte [`DecodeStepHeader`] on the consuming
+/// stream before replay.
+#[derive(Debug, Clone, Copy)]
+pub struct DecodeStepHeaderDeviceRef {
+    buffer: crate::CuteafdDeviceBuffer,
+}
+
+impl PartialEq for DecodeStepHeaderDeviceRef {
+    fn eq(&self, other: &Self) -> bool {
+        self.buffer.ptr == other.buffer.ptr
+            && self.buffer.bytes == other.buffer.bytes
+            && self.buffer.device_id == other.buffer.device_id
+            && self.buffer.flags == other.buffer.flags
+    }
+}
+
+impl Eq for DecodeStepHeaderDeviceRef {}
+
+impl DecodeStepHeaderDeviceRef {
+    /// Validate a caller-owned device buffer backing a 16-byte [`DecodeStepHeader`].
+    pub fn from_buffer(buffer: crate::CuteafdDeviceBuffer) -> anyhow::Result<Self> {
+        let size = std::mem::size_of::<DecodeStepHeader>();
+        let align = std::mem::align_of::<DecodeStepHeader>();
+        let addr = buffer.ptr as usize;
+        anyhow::ensure!(!buffer.ptr.is_null(), "decode step header buffer pointer is null");
+        anyhow::ensure!(buffer.device_id >= 0, "decode step header buffer has invalid device_id {}", buffer.device_id);
+        anyhow::ensure!(buffer.flags == 0, "decode step header buffer has unsupported flags {}", buffer.flags);
+        anyhow::ensure!(
+            buffer.bytes >= size,
+            "decode step header buffer extent {} is smaller than required {} bytes",
+            buffer.bytes,
+            size
+        );
+        anyhow::ensure!(
+            addr.is_multiple_of(align),
+            "decode step header buffer pointer {addr:#x} is not {align}-byte aligned"
+        );
+        anyhow::ensure!(
+            addr.checked_add(buffer.bytes).is_some(),
+            "decode step header buffer address range overflows ({addr:#x} + {})",
+            buffer.bytes
+        );
+        Ok(Self { buffer })
+    }
+
+    /// Underlying validated device buffer metadata.
+    pub const fn buffer(self) -> crate::CuteafdDeviceBuffer {
+        self.buffer
+    }
+
+    /// CUDA device ordinal owning this step header allocation.
+    pub const fn device_id(self) -> i32 {
+        self.buffer.device_id
+    }
+
+    /// Byte extent of the owning device allocation (`>= 16`).
+    pub const fn bytes(self) -> usize {
+        self.buffer.bytes
+    }
+
+    /// Base device address of the 16-byte [`DecodeStepHeader`].
+    pub fn address(self) -> usize {
+        self.buffer.ptr as usize
+    }
+
+    /// Typed device pointer to the 16-byte [`DecodeStepHeader`].
+    pub const fn as_ptr(self) -> *const DecodeStepHeader {
+        self.buffer.ptr.cast_const().cast::<DecodeStepHeader>()
+    }
+
+    /// Device pointer to `DecodeStepHeader::live_rows` (byte offset `+0`).
+    pub const fn live_rows_ptr(self) -> *const u32 {
+        self.buffer.ptr.cast_const().cast::<u32>()
+    }
+
+    /// Device pointer to `DecodeStepHeader::stripe2_live_rows` (byte offset `+12`).
+    ///
+    /// Computes the byte offset with `wrapping_add` rather than `ptr::add` so safe code
+    /// never asserts Rust host allocation provenance (e.g., on device addresses or synthetic
+    /// test addresses). Callers remain responsible at the `unsafe` launch boundary for
+    /// keeping a real, resident 16-byte device allocation backing `self` on `self.device_id()`.
+    pub const fn stripe2_live_rows_ptr(self) -> *const u32 {
+        self.buffer
+            .ptr
+            .cast::<u8>()
+            .wrapping_add(DECODE_STEP_HEADER_STRIPE2_OFFSET)
+            .cast_const()
+            .cast::<u32>()
     }
 }
 
@@ -356,12 +486,90 @@ mod tests {
         assert_eq!(offset_of!(DecodeStepHeader, live_rows), 0);
         assert_eq!(offset_of!(DecodeStepHeader, bucket_rows), 4);
         assert_eq!(offset_of!(DecodeStepHeader, flags), 8);
-        assert_eq!(offset_of!(DecodeStepHeader, reserved), 12);
+        assert_eq!(offset_of!(DecodeStepHeader, stripe2_live_rows), DECODE_STEP_HEADER_STRIPE2_OFFSET);
+        assert_eq!(DECODE_STEP_HEADER_STRIPE2_OFFSET, 12);
+
+        // Verify C header defines matching offset & field name.
+        let c_header = include_str!("../../../../../native/shared/include/cuteafd_decode_step.h");
+        assert!(c_header.contains("CUTEAFD_DECODE_STEP_HEADER_STRIPE2_OFFSET 12u"));
+        assert!(c_header.contains("uint32_t stripe2_live_rows;"));
+
         let h = DecodeStepHeader::new(5, 8, true).unwrap();
-        assert_eq!((h.live_rows, h.bucket_rows, h.flags, h.reserved), (5, 8, DECODE_STEP_FLAG_SPEC, 0));
+        assert_eq!((h.live_rows, h.bucket_rows, h.flags, h.stripe2_live_rows), (5, 8, DECODE_STEP_FLAG_SPEC, 0));
         assert_eq!(&h.as_bytes()[0..4], &5u32.to_le_bytes());
+        assert_eq!(&h.as_bytes()[12..16], &0u32.to_le_bytes());
+
+        // Exhaustive 1..=128 check: stripe2_live_rows == live_rows.saturating_sub(64).
+        for live in 1usize..=128 {
+            let bucket = if live <= 64 { 64 } else if live <= 96 { 96 } else { 128 };
+            let hdr = DecodeStepHeader::new(live, bucket, live > 1).unwrap();
+            let expected_s2 = live.saturating_sub(64) as u32;
+            assert_eq!(hdr.live_rows, live as u32);
+            assert_eq!(hdr.bucket_rows, bucket as u32);
+            assert_eq!(hdr.stripe2_live_rows, expected_s2);
+            assert_eq!(&hdr.as_bytes()[12..16], &expected_s2.to_le_bytes());
+        }
+
+        // Unrelated families constructing >128 headers preserve live_rows/bucket_rows/flags unchanged.
+        let wide_unrelated = DecodeStepHeader::new(200, 256, false).unwrap();
+        assert_eq!(
+            (wide_unrelated.live_rows, wide_unrelated.bucket_rows, wide_unrelated.flags, wide_unrelated.stripe2_live_rows),
+            (200, 256, 0, 136)
+        );
+
+        // Production constructor keeps rejecting live_rows == 0 and live_rows > bucket_rows.
         assert!(DecodeStepHeader::new(0, 8, false).is_err());
         assert!(DecodeStepHeader::new(9, 8, false).is_err());
+
+        // Test-only constructor supports zero-live replay testing without altering production API.
+        let zero = DecodeStepHeader::new_zero_for_test(128, false).unwrap();
+        assert_eq!((zero.live_rows, zero.bucket_rows, zero.flags, zero.stripe2_live_rows), (0, 128, 0, 0));
+        assert!(DecodeStepHeader::new_zero_for_test(0, false).is_err());
+    }
+
+    #[test]
+    fn decode_step_header_device_ref_enforces_owner_extent_alignment_and_device() {
+        use std::ffi::c_void;
+        let mk = |ptr: usize, bytes: usize, device_id: i32, flags: u64| crate::CuteafdDeviceBuffer {
+            ptr: ptr as *mut c_void,
+            bytes,
+            device_id,
+            flags,
+        };
+        let valid16 = DecodeStepHeaderDeviceRef::from_buffer(mk(0x10000, 16, 0, 0)).unwrap();
+        assert_eq!(valid16.device_id(), 0);
+        assert_eq!(valid16.bytes(), 16);
+        assert_eq!(valid16.address(), 0x10000);
+        assert_eq!(valid16.live_rows_ptr() as usize, 0x10000);
+        assert_eq!(valid16.stripe2_live_rows_ptr() as usize, 0x1000c);
+        assert_eq!(valid16.as_ptr() as usize, 0x10000);
+
+        let valid256 = DecodeStepHeaderDeviceRef::from_buffer(mk(0x20000, 256, 1, 0)).unwrap();
+        assert_eq!(valid256.device_id(), 1);
+        assert_eq!(valid256.stripe2_live_rows_ptr() as usize, 0x2000c);
+
+        // Highest 16-byte-aligned non-wrapping synthetic address (no host backing allocation).
+        let high_base = usize::MAX - 31;
+        let valid_high = DecodeStepHeaderDeviceRef::from_buffer(mk(high_base, 16, 0, 0)).unwrap();
+        assert_eq!(valid_high.live_rows_ptr() as usize, high_base);
+        assert_eq!(valid_high.stripe2_live_rows_ptr() as usize, high_base + DECODE_STEP_HEADER_STRIPE2_OFFSET);
+
+        // Reject null, short (<16B), misaligned (4B/8B aligned), negative device, nonzero flags, overflow.
+        for (label, bad) in [
+            ("null", mk(0, 16, 0, 0)),
+            ("short_4b", mk(0x10000, 4, 0, 0)),
+            ("short_15b", mk(0x10000, 15, 0, 0)),
+            ("misaligned_4", mk(0x10004, 16, 0, 0)),
+            ("misaligned_8", mk(0x10008, 16, 0, 0)),
+            ("neg_device", mk(0x10000, 16, -1, 0)),
+            ("nonzero_flags", mk(0x10000, 16, 0, 1)),
+            ("overflow", mk(usize::MAX - 15, 32, 0, 0)),
+        ] {
+            assert!(
+                DecodeStepHeaderDeviceRef::from_buffer(bad).is_err(),
+                "{label} must be rejected"
+            );
+        }
     }
 
     #[test]

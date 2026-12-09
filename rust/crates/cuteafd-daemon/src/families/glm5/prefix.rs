@@ -7,6 +7,14 @@
 //! shares the full pages, copies the partial tail page and sets the length. Full pages are
 //! shared by reference; nobody writes them again (every sequence appends past its own length).
 //!
+//! BMS latent pages (`MLA_KV_CACHE=i4m`, `i4m:i8`, #419): an open page's rows live in the
+//! request's BF16 staging slot until the page seals, so every mark carries that slot's staging
+//! (one [`cuteafd_core::BmsMarkSegment`], 64 x 512 x 2 B per latent owner: 5.0 MiB on GLM 5.3),
+//! as GLM Flash and ERNIE marks do. A capture zero-fills its rows past `len % 64` so one prefix
+//! always yields the same bytes, and a restore copies it into the new sequence's slot; the
+//! layout declares the rows carried, so a hit resumes at its exact frontier inside an open page
+//! and recomputes nothing.
+//!
 //! Exact frontiers by default (the deepest retained snapshot whose tokens prefix the request).
 //! With `--prefix-partial on` a request that shares only part of a snapshot resumes at its last
 //! common page boundary (`ReuseRule::paged`): the shared rows are the snapshot's own bytes, so
@@ -107,6 +115,22 @@ pub(crate) struct NativePrefix<'e, 'a> {
     /// then one slot's draft windows. None for every other drafter (GLM DFlash2's unpaged GQA
     /// ring restarts cold), so their layout is unchanged.
     draft_marks: Option<DraftMarks<'a>>,
+    /// On BMS pages, every mark's open-page staging (one request slot's), on the attention GPU.
+    bms_marks: Option<BmsMarks<'a>>,
+}
+
+/// The open-page staging of every mark slot: `slots` segments end to end.
+struct BmsMarks<'a> {
+    storage: DeviceAllocation<'a>,
+    segment: cuteafd_core::BmsMarkSegment,
+    slots: usize,
+}
+
+impl BmsMarks<'_> {
+    fn mark(&self, slot: MarkSlot) -> Result<CuteafdDeviceBuffer> {
+        anyhow::ensure!((slot.0 as usize) < self.slots, "BMS mark outside the arena");
+        view(self.storage.buffer, slot.0 as usize * self.segment.bytes(), self.segment.bytes())
+    }
 }
 
 /// Bytes ahead of a draft-window mark: the captured canonical frontier (u64 little endian;
@@ -171,7 +195,16 @@ impl<'e, 'a> NativePrefix<'e, 'a> {
             }
             _ => None,
         };
-        Ok(Self { engine, paged, partial, copies, draft_marks,
+        let bms_marks = match engine.bms_mark_segment() {
+            Some(segment) if mark_slots > 0 => {
+                let bytes = segment.checked_bytes().and_then(|bytes| bytes.checked_mul(mark_slots))
+                    .ok_or_else(|| anyhow::anyhow!("BMS prefix marks overflow"))?;
+                Some(engine.on(0, || Ok(BmsMarks { segment, slots: mark_slots,
+                    storage: DeviceAllocation::dmabuf_exportable(engine.library, bytes, Tag::prefix("glm/prefix-staging-marks"))? }))?)
+            }
+            _ => None,
+        };
+        Ok(Self { engine, paged, partial, copies, draft_marks, bms_marks,
             scratch: DeviceAllocation::dmabuf_exportable(engine.library, 256, Tag::prefix("glm/prefix-tail"))? })
     }
 
@@ -187,6 +220,7 @@ impl<'e, 'a> NativePrefix<'e, 'a> {
             marks.storage.inventory(&mut inventory, "draft_marks")?;
             inventory.pinned("draft_header", marks.header.borrow().buffer)?;
         }
+        if let Some(marks) = &self.bms_marks { marks.storage.inventory(&mut inventory, "bms_marks")?; }
         // Paged descriptors borrow target KV/index storage; charge only their host container here.
         inventory.host("paged_descriptors", &self.paged)?;
         self.copies.allocation_receipts(&mut inventory, "copies")?;
@@ -196,8 +230,33 @@ impl<'e, 'a> NativePrefix<'e, 'a> {
     /// Give a released placement's BMS staging slot back to the engine ([`GlmEngine::give_bms_slot`]).
     pub(crate) fn release_bms_slot(&self, slot: Option<usize>) { self.engine.give_bms_slot(slot) }
 
-    /// The bytes of one prefix mark: a window-ring drafter's windows, otherwise none.
-    pub fn mark_bytes(&self) -> usize { self.draft_marks.as_ref().map_or(0, DraftMarks::bytes) }
+    /// The bytes of one prefix mark: a window-ring drafter's windows, then on BMS pages one
+    /// request slot's open-page staging; none without either.
+    pub fn mark_bytes(&self) -> usize {
+        self.draft_marks.as_ref().map_or(0, DraftMarks::bytes) + self.bms_marks.as_ref().map_or(0, |m| m.segment.bytes())
+    }
+
+    /// Copies the placement's open-page staging into (`capture`) or out of its mark. A capture
+    /// zero-fills the rows past `len % 64` in every layer ([`cuteafd_core::BmsMarkSegment::stale`]),
+    /// so one prefix always yields the same mark bytes.
+    fn move_bms_staging(&self, mark: MarkSlot, placement: &GlmPlacement, len: usize, capture: bool) -> Result<()> {
+        let marks = self.bms_marks.as_ref().ok_or_else(|| anyhow::anyhow!("no BMS marks"))?;
+        let slot = placement.bms_slot.ok_or_else(|| anyhow::anyhow!("GLM BMS placement without a staging slot"))?;
+        let (saved, live) = (marks.mark(mark)?, self.engine.bms_slot_staging(slot)?);
+        // SAFETY: the mark arena and the staging slot are distinct live allocations on rank 0;
+        // the copy fence orders the copy against the engine stream.
+        unsafe { self.copies.copy_d2d(&[if capture { (0, saved, live) } else { (0, live, saved) }])? };
+        if !capture { return Ok(()); }
+        let stale = marks.segment.stale(len).map(|range| view(saved, range.start, range.len())).collect::<Result<Vec<_>>>()?;
+        let library = self.engine.library;
+        self.copies.ordered(0, |stream| {
+            for part in &stale {
+                // SAFETY: this rank's mark arena, ordered after the copy above on the same stream.
+                unsafe { library.cuda_zero_bytes_async(*part, part.bytes, stream)? };
+            }
+            Ok(())
+        })
+    }
 
     /// The drafter whose state a snapshot of `placement` carries (a window-ring MLA drafter
     /// with the placement's slot), if any.
@@ -286,6 +345,7 @@ impl<'e, 'a> NativePrefix<'e, 'a> {
     pub fn buffers(&self) -> Vec<CuteafdDeviceBuffer> {
         self.paged.iter().flat_map(|&(_, records, index)| records.map(|(records, _)| records).into_iter().chain(index))
             .chain(self.draft_marks.as_ref().map(|m| m.storage.buffer))
+            .chain(self.bms_marks.as_ref().map(|m| m.storage.buffer))
             .chain(std::iter::once(self.scratch.buffer)).collect()
     }
 
@@ -365,12 +425,13 @@ impl<D: PrefixDevice> PrefixFamily for Prefix<D> {
         placement.len
     }
     fn capture(&self, slot: MarkSlot, placement: &GlmPlacement, len: usize) -> Result<(), BoxError>{ self.device.capture(slot, placement, len) }
-    /// GLM snapshots carry no BMS open page's staged rows (the layout declares
-    /// [`cuteafd_core::prefix::OpenPageRows::NotCarried`]), so the cache resumes them on sealed pages; a restore inside
-    /// an open page would read the slot's stale staging in place of the snapshot's rows.
+    /// A restore inside a BMS open page needs the mark carrying its staged rows (the layout
+    /// declares them [`cuteafd_core::prefix::OpenPageRows::CarriedByMark`] when marks exist, else
+    /// `NotCarried` and the cache resumes on sealed pages): without it the slot's stale staging
+    /// would stand in for the snapshot's rows.
     fn restore(&self, mark: Option<MarkSlot>, placement: &mut GlmPlacement, len: usize) -> Result<(), BoxError>{
         if !self.device.layout().open_page.restores_at(len, mark.is_some()) {
-            return Err(format!("GLM BMS restore at {len} rows lies inside an open page whose staged rows no snapshot carries").into());
+            return Err(format!("GLM BMS restore at {len} rows lies inside an open page without the mark carrying its staged rows").into());
         }
         self.device.restore(mark, placement, len)
     }
@@ -422,43 +483,51 @@ impl PrefixDevice for NativePrefix<'_, '_> {
     }
 
     fn layout(&self) -> FamilyLayout {
-        FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(self.bms(), false),
+        FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(self.bms(), self.bms_marks.is_some()),
             page_rows: PAGE_ROWS,
             pages: self.engine.pages,
             page_bytes: self.page_bytes(),
             mark_bytes: self.mark_bytes(),
             draft_bytes: 0,
             draft_page_bytes: self.draft_page_bytes(),
-            // BMS pages resume only at sealed page boundaries (RFC #402 C6): GLM keeps no mark
-            // to carry an open page's staged rows, so it declares them not carried and the cache
-            // holds every hit, an exact frontier's too, to a sealed page.
-            rule: if self.partial || self.bms() { ReuseRule::paged(PAGE_ROWS) } else { ReuseRule::EXACT },
+            // Marks carry a BMS open page's staged rows, so a hit resumes at its exact frontier.
+            // Without marks (no mark slots) the rows are not carried and the cache holds every
+            // hit, an exact frontier's too, to a sealed page (RFC #402 C6).
+            rule: if self.partial || (self.bms() && self.bms_marks.is_none()) { ReuseRule::paged(PAGE_ROWS) }
+                else { ReuseRule::EXACT },
             mark_store: MarkStore::Arena,
             page_owners: if self.parity() { PageOwners::Parity } else { PageOwners::Uniform },
         }
     }
 
-    /// A mark exists only for a window-ring drafter: its windows and, when its history was the
-    /// canonical `(0, len)`, the frontier a restore resumes them at.
+    /// A mark holds a window-ring drafter's windows (and, when its history was the canonical
+    /// `(0, len)`, the frontier a restore resumes them at) and, on BMS pages, the open page's
+    /// staging.
     fn capture(&self, slot: MarkSlot, placement: &GlmPlacement, len: usize) -> Result<(), BoxError> {
-        if self.draft_marks.is_none() { return Err("GLM 5.3 snapshots have no mark".into()); }
-        let warm = match self.draft_of(placement) {
-            Some((drafter, draft_slot)) if drafter.mla_frontier(draft_slot)? == (0, len) => Some((draft_slot, len)),
-            _ => None,
-        };
-        Ok(self.write_draft_header(slot, warm)?)
+        if self.mark_bytes() == 0 { return Err("GLM 5.3 snapshots have no mark".into()); }
+        if self.draft_marks.is_some() {
+            let warm = match self.draft_of(placement) {
+                Some((drafter, draft_slot)) if drafter.mla_frontier(draft_slot)? == (0, len) => Some((draft_slot, len)),
+                _ => None,
+            };
+            self.write_draft_header(slot, warm)?;
+        }
+        if self.bms_marks.is_some() { self.move_bms_staging(slot, placement, len, true)?; }
+        Ok(())
     }
 
-    /// The target pages are the snapshot's own bytes. A window-ring drafter resumes warm from
-    /// its mark at a canonical frontier, exactly the state a fresh prefill would leave;
-    /// otherwise it starts cold at the restore point.
+    /// The target pages are the snapshot's own bytes and a BMS open page's staging is its
+    /// mark's. A window-ring drafter resumes warm from its mark at a canonical frontier, exactly
+    /// the state a fresh prefill would leave; otherwise it starts cold at the restore point.
     fn restore(&self, mark: Option<MarkSlot>, placement: &mut GlmPlacement, len: usize) -> Result<(), BoxError> {
-        if (mark.is_some() && self.draft_marks.is_none()) || len == 0
+        if (mark.is_some() && self.mark_bytes() == 0) || len == 0
             || len.div_ceil(PAGE_ROWS) > placement.pages.len() {
             return Err(format!("restore of {len} rows into {} pages", placement.pages.len()).into());
         }
+        if let (Some(mark), Some(_)) = (mark, &self.bms_marks) { self.move_bms_staging(mark, placement, len, false)?; }
         if let Some((drafter, draft_slot)) = self.draft_of(placement) {
-            let warm = match mark { Some(mark) => self.read_draft_header(mark)? == Some(len), None => false };
+            let warm = match mark.filter(|_| self.draft_marks.is_some()) {
+                Some(mark) => self.read_draft_header(mark)? == Some(len), None => false };
             if warm {
                 self.move_draft_windows(mark.unwrap(), draft_slot, false)?;
                 drafter.restore_mla_windows(draft_slot, len)?;
@@ -560,8 +629,9 @@ impl PrefixDevice for NativePrefix<'_, '_> {
     }
 
     fn mark_segments(&self, slot: MarkSlot) -> Vec<DeviceRange> {
-        self.draft_marks.as_ref().and_then(|marks| marks.mark(slot).ok())
-            .map(|mark| vec![DeviceRange { addr: mark.ptr as u64, bytes: mark.bytes }]).unwrap_or_default()
+        let draft = self.draft_marks.as_ref().and_then(|marks| marks.mark(slot).ok());
+        let bms = self.bms_marks.as_ref().and_then(|marks| marks.mark(slot).ok());
+        draft.into_iter().chain(bms).map(|mark| DeviceRange { addr: mark.ptr as u64, bytes: mark.bytes }).collect()
     }
 
     fn host_tail(&self) -> Vec<DeviceRange> {
@@ -768,7 +838,7 @@ mod ownership_tests {
         let mut args = Parse::try_parse_from(["test", "--snapshot", &env("CUTEAFD_GOLDEN_SNAPSHOT")?,
             "--native-lib", &env("CUTEAFD_NATIVE_LIB")?, "--manifest", &env("CUTEAFD_PROGRAM_MANIFEST")?,
             "--peers", &env("CUTEAFD_GOLDEN_PEERS")?, "--dspark", "--pool-tokens", "0",
-            "--max-context-tokens", "1048576", "--rtx-expert-layers", "0", "--draft-window-marks", "2"] )?.engine;
+            "--max-context-tokens", "1048576", "--rtx-expert-layers", "0", "--prefix-mark-slots", "2"] )?.engine;
         super::super::resolve_prefill(&mut args)?;
         let opened = super::super::open(&args)?;
         ensure!(opened.cfg.variant.ml4().is_some(), "native proof requires ML4");
@@ -970,6 +1040,7 @@ mod ownership_tests {
         fn page_segments(&self, _page: u32) -> Vec<DeviceRange> { Vec::new() }
         fn mark_segments(&self, _slot: MarkSlot) -> Vec<DeviceRange> { Vec::new() }
         fn host_tail(&self) -> Vec<DeviceRange> { Vec::new() }
+        fn bms(&self) -> bool { self.layout.open_page != cuteafd_core::prefix::OpenPageRows::NoBmsPages }
     }
 
     #[test]
@@ -1082,9 +1153,45 @@ mod ownership_tests {
         assert_eq!(placement.len, 0, "nothing restored");
         family.restore(None, &mut placement, 2624).unwrap();
         assert_eq!(placement.len, 2624);
-        // The production layout declares it from the launch's record (fp8: no BMS pages).
+        // The production layout declares it from the launch's record (fp8: no BMS pages) and
+        // whether marks carry the staging (none without mark slots).
         let source = include_str!("prefix.rs").split("\n#[cfg(test)]").next().unwrap();
-        assert!(source.contains("open_page: cuteafd_core::prefix::OpenPageRows::of(self.bms(), false)"));
+        assert!(source.contains("open_page: cuteafd_core::prefix::OpenPageRows::of(self.bms(), self.bms_marks.is_some())"));
+    }
+
+    /// #419: marks carry the BMS open page's staging, so an identical repeat of a prompt ending
+    /// inside an open page (70 rows: 6 past the sealed page) resumes whole at its frontier with
+    /// its mark and recomputes nothing; cold and cached runs then append through the same rows.
+    #[test]
+    fn bms_marks_resume_an_identical_repeat_whole() -> Result<()> {
+        use cuteafd_core::prefix::OpenPageRows;
+        use cuteafd_engine::prefix::{After, PrefixCache, PrefixConfig, SnapshotKind};
+        use cuteafd_hostcache::copy::StubCopyEngine;
+        let layout = FamilyLayout { open_page: OpenPageRows::of(true, true), page_rows: PAGE_ROWS, pages: 64,
+            page_bytes: 64, mark_bytes: 64, draft_bytes: 0, rule: ReuseRule::EXACT, mark_store: MarkStore::Arena,
+            page_owners: PageOwners::Uniform, draft_page_bytes: 0 };
+        assert_eq!(layout.open_page, OpenPageRows::CarriedByMark);
+        let family = Prefix { device: MockDevice { layout, frontiers: std::cell::RefCell::new([0; 3]) } };
+        let mut cache = PrefixCache::<StubCopyEngine>::new(layout, PrefixConfig {
+            entries: 4, mark_slots: 4, keep_logits: true, min_tokens: 1 }, None)?;
+        let prompt: Vec<u32> = (100..170).collect();
+        let placement = |slot: usize| move |pages: Vec<u32>| GlmPlacement { pages, len: 0, draft_slot: None, bms_slot: Some(slot) };
+        let cold = cache.admit(&family, &prompt, 160, false, placement(0))?;
+        assert_eq!(cold.resume, 0);
+        let mut cold = cold.placement;
+        cold.len = prompt.len();
+        cache.capture(&family, SnapshotKind::Prompt, &prompt, &cold, After::from_logits(&[0.0, 1.0], true))?;
+        let repeat = cache.admit(&family, &prompt, 160, false, placement(1))?;
+        assert_eq!((repeat.resume, repeat.placement.len), (prompt.len(), prompt.len()), "nothing recomputed");
+        assert!(repeat.after.is_some_and(|after| after.logits.is_some()), "the first token comes from the snapshot");
+        assert_eq!(cache.stats().hit_tokens, prompt.len() as u64);
+        // Without the mark the same restore is refused: the staging would be the slot's stale rows.
+        let mut bare = GlmPlacement { pages: (0..3).collect(), len: 0, draft_slot: None, bms_slot: Some(2) };
+        assert!(family.restore(None, &mut bare, prompt.len()).is_err());
+        family.restore(Some(MarkSlot(0)), &mut bare, prompt.len()).unwrap();
+        cache.release(&family, &cold.pages)?;
+        cache.release(&family, &repeat.placement.pages)?;
+        Ok(())
     }
 
     #[test]

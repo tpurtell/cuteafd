@@ -267,6 +267,16 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
         }).collect::<anyhow::Result<Vec<_>>>()?;
         let recipe = QwenMoe::new(&model, &shape, budgets, &expert, &core, code, opts.bf16_target_head)?
             .with_encoders(encoders.clone());
+        let recipe = match &opts.qwen4_moe_drafter_snapshot {
+            Some(draft) => {
+                let config: serde_json::Value = serde_json::from_slice(&std::fs::read(draft.join("config.json"))?)?;
+                let sequences = usize::try_from(shape.sequences)?;
+                let sms = opts.physical_sms.unwrap_or(arches[0].sms);
+                recipe.with_drafter(crate::placement::families::qwen4::moe_plan::MoeDrafter::new(
+                    cfg, &config, sequences, sequences, u64::from(sms), opts.draft_kv_cache)?)?
+            }
+            None => recipe,
+        };
         let known = recipe.forecast()?;
         let exec = recipe.execution(&known)?;
         Ok((known, exec))

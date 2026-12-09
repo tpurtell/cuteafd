@@ -29,6 +29,19 @@ pub(crate) struct MtpSeq {
     /// The last stash row's token is not known yet (the prompt's last row
     /// waits for the first sampled token).
     pub open: bool,
+    /// The external block drafter's state when one is loaded instead of the MTP.
+    pub block: BlockSeq,
+}
+
+/// A sequence's external block-drafter (DFlash2) state: the next block's anchor,
+/// whether its context is current through the frontier, the first position the
+/// context holds for this request, and the last proposal's scores.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct BlockSeq {
+    pub anchor: Option<u32>,
+    pub ready: bool,
+    pub valid_from: usize,
+    pub scores: Vec<f32>,
 }
 
 impl MtpSeq {
@@ -120,8 +133,18 @@ pub(crate) type DraftSeq<'p> = crate::shared::qwen::scheduler::DraftSeq<'p, Qwen
 pub(crate) use crate::shared::qwen::scheduler::DraftTiming;
 
 impl crate::shared::qwen::scheduler::DraftState for MtpSeq {
-    fn pending_rows(&self) -> usize { self.pending.len() }
-    fn close(&mut self, token: u32) { MtpSeq::close(self, token); }
+    fn pending_rows(&self) -> usize {
+        self.pending.len() + usize::from(self.block.ready && self.block.anchor.is_some())
+    }
+    fn close(&mut self, token: u32) {
+        MtpSeq::close(self, token);
+        self.block.anchor = Some(token);
+    }
+    /// A restored prefix has no block-drafter context: it starts cold at the frontier.
+    fn restored(&mut self, frontier: usize) {
+        self.block.ready = false;
+        self.block.valid_from = frontier;
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -465,7 +488,7 @@ mod request_state_tests {
             // accepted hidden rows remain local to the reader.
             let mut hit = MtpSeq::default();
             let mut cold = MtpSeq::default();
-            let mut probe = MtpSeq { pending: vec![(0, 77)], open: false };
+            let mut probe = MtpSeq { pending: vec![(0, 77)], open: false, ..Default::default() };
             let probe_before = probe.pending.clone();
             for position in start..start + 3 {
                 let rows = [11, 13];

@@ -1844,9 +1844,9 @@ fi
 if [[ "$family" == ergo && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=off; fi
 if [[ "$family" == inkling2_mini && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dflash2; fi
 if [[ "$family" == lfm3 && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=off; fi
-# Qwen resolves auto only after expert admission, not from configured inventory.
-if [[ "$family" == qwen4 && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=auto; fi
-if [[ "$family" == qwen4_moe && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=off; fi
+# Qwen resolves auto in the planner: dense Qwen4 after expert admission, Qwen4 MoE to
+# native MTP when the checkpoint ships MTP layers (otherwise off).
+if [[ ( "$family" == qwen4 || "$family" == qwen4_moe ) && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=auto; fi
 if [[ "$family" == hy4_flash && ( -z "$speculator" || "$speculator" == auto ) ]]; then
   speculator=off
   if python3 -c 'import json,sys; n=json.load(open(sys.argv[1])).get("dfly_num_hidden_layers"); sys.exit(type(n) is not int or n != 5)' "$snapshot/$selected_config"; then
@@ -1862,6 +1862,7 @@ fi
 default_drafter=""
 [[ "$family" != muse_spark ]] || default_drafter=nvidia/Muse-Spark-Open-816B-A42B-DFlash2
 [[ "$family" != inkling2_mini ]] || default_drafter=incoai/Inkling-2-Mini-DFlash2
+[[ "$family" != qwen4_moe ]] || default_drafter=RadixArk/Qwen4-35B-A3B-Dflash2
 
 if [[ -z "$speculator" ]]; then
   speculator=off
@@ -1905,7 +1906,7 @@ if [[ -z "$speculator" ]]; then
 fi
 case "$family:$speculator" in
   ernie55_flash:dspark|minimax_m3:dspark|inkling2:dspark|inkling2_mini:dspark|inkling2_mini:dflash2|hy4_flash:dfly2|hy4:dfly2) ;;
-  qwen4:mtp|qwen4:auto|qwen4_moe:mtp) ;;
+  qwen4:mtp|qwen4:auto|qwen4_moe:mtp|qwen4_moe:auto|qwen4_moe:dflash2) ;;
   glm5:dspark) [[ "$checkpoint_family" == mistral_large4 ]] ||
     { echo "SPECULATOR=dspark does not apply to $family" >&2; exit 2; } ;; # The MTP layer's experts stay local even with Spark backbone experts.
   *:off|qwen3_5:dspark|qwen3_5:mtp|glm5:dflash2|glm5_flash:dflash2|glm5_flash:dspark|mimo_v2:dflash2|mimo_v2:mtp|kimi_k3:dflash2|kimi_k3:dspark|step5:mtp|muse_spark:dflash2|deepseek_v4:dspark) ;;
@@ -2113,6 +2114,9 @@ case "$speculator" in
       fi
       if [[ -z "$draft_revision" && $family == muse_spark && $drafter == nvidia/Muse-Spark-Open-816B-A42B-DFlash2 ]]; then
         draft_revision=22e2669e4c60689f9bff0749a34d9d8e59ce7cd6
+      fi
+      if [[ -z "$draft_revision" && $family == qwen4_moe && $drafter == RadixArk/Qwen4-35B-A3B-Dflash2 ]]; then
+        draft_revision=162f0a55c9d0649a91eaf7d4514df15f6c5c95c8
       fi
       if [[ -z "$draft_revision" && $family:$speculator == qwen3_5:dspark && $drafter == RadixArk/Qwen3.8-27B-DSpark ]]; then
         draft_revision=85ef153be924f17ce4bf62726954eeaa4a73e854
@@ -2917,6 +2921,9 @@ audio_encoder_hash=""
     plan_draft_args+=(--drafter-snapshot "$draft_snapshot")
   fi
   if [[ "$family:$speculator" == muse_spark:dflash2 || "$family:$speculator" == inkling2_mini:dflash2 ]]; then
+    plan_draft_args+=(--drafter-snapshot "$draft_snapshot")
+  fi
+  if [[ "$family:$speculator" == qwen4_moe:dflash2 ]]; then
     plan_draft_args+=(--drafter-snapshot "$draft_snapshot")
   fi
   # Read the effective serve argv, including family modes that enable auto.

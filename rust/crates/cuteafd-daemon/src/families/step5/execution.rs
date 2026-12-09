@@ -992,7 +992,7 @@ impl<'e, 'a> Execution<'e, 'a> {
                 thresholds.sort_unstable();
                 thresholds.dedup();
                 let live = match bucketed {
-                    Some(width) => Some((width, self.main.stages.get(rank).context("Step-5 bucketed rank staging")?.live_rows_ptr())),
+                    Some(width) => Some((width, self.main.stages.get(rank).context("Step-5 bucketed rank staging")?.live_header()?)),
                     None => None,
                 };
                 self.main.graphs[rank].attach(device.library, device.id, rank, ranks, layout, self.main.rows, &thresholds, live)?;

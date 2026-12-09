@@ -338,37 +338,37 @@ impl<'a> GlmfEngine<'a> {
         let core = self.core_rank(rank)?;
         let projection = core.projections.get(&key(weights)).context("Flash K6 unbound geometry")?;
         let slot = w.core.as_ref().context("Flash K6 row slot not admitted")?;
-        let live_ptr = self.active_live_rows(rank);
-        if !live_ptr.is_null() {
+        let step_header = self.active_step_header(rank);
+        if step_header.is_some() {
             ensure!(projection.program.has_fused_live(),
                 "bucketed decode capture requires a fused *_live trellis program for {name}");
         }
         // FITQ A8 prefill: chosen by phase (the prefill program capacity), never by row count;
         // decode, verify and live graphs keep the exact route.
-        let a8 = !is_decode(cap) && live_ptr.is_null() && projection.has_a8();
+        let a8 = !is_decode(cap) && step_header.is_none() && projection.has_a8();
         self.on(rank, || {
             if weights.side == cuteafd_loader::formats::dense_trellis::TrellisSide::Input {
                 ensure!(plane < 2 && weights.shape[0] == self.cfg.hidden, "Flash K6 retained projection extent");
                 let bytes = retained_bytes(rows, self.cfg.hidden)?;
                 ensure!(bytes <= slot.retained[plane].buffer.bytes, "Flash K6 retained rows exceed slot");
-                if live_ptr.is_null() {
+                if let Some(header) = step_header {
+                    let result = projection.core_live(rows, input, weights, slot.scratch.projection.as_ref().context("Flash trellis scratch absent")?, Some(header), self.stream_of(rank))?;
+                    // SAFETY: result and retained slot are checked disjoint rank-local buffers; header is live on this stream.
+                    unsafe { self.core_rank(rank)?.narrow.launch_live(result.ptr, slot.retained[plane].buffer.ptr,
+                        rows, self.cfg.hidden, header.live_rows_ptr(), self.stream_of(rank)) }
+                } else {
                     let scratch = slot.scratch.projection.as_ref().context("Flash trellis scratch absent")?;
                     let result = if a8 { projection.core_a8(rows, input, weights, scratch, self.stream_of(rank))? }
                         else { projection.core(rows, input, weights, scratch, self.stream_of(rank))? };
                     retain_partial(&self.core_rank(rank)?.narrow, result, slot.retained[plane].buffer,
                         rows * self.cfg.hidden, self.stream_of(rank))
-                } else {
-                    let result = projection.core_live(rows, input, weights, slot.scratch.projection.as_ref().context("Flash trellis scratch absent")?, live_ptr, self.stream_of(rank))?;
-                    // SAFETY: result and retained slot are checked disjoint rank-local buffers; live_ptr is live on this stream.
-                    unsafe { self.core_rank(rank)?.narrow.launch_live(result.ptr, slot.retained[plane].buffer.ptr,
-                        rows, self.cfg.hidden, live_ptr, self.stream_of(rank)) }
                 }
-            } else if live_ptr.is_null() {
+            } else if step_header.is_none() {
                 let scratch = slot.scratch.projection.as_ref().context("Flash trellis scratch absent")?;
                 if a8 { projection.local_a8(rows, input, weights, scratch, output, self.stream_of(rank)) }
                 else { projection.local(rows, input, weights, scratch, output, self.stream_of(rank)) }
             } else {
-                projection.local_live(rows, input, weights, slot.scratch.projection.as_ref().context("Flash trellis scratch absent")?, output, live_ptr, self.stream_of(rank))
+                projection.local_live(rows, input, weights, slot.scratch.projection.as_ref().context("Flash trellis scratch absent")?, output, step_header, self.stream_of(rank))
             }
         })
     }
@@ -402,7 +402,8 @@ impl<'a> GlmfEngine<'a> {
         let peer = self.core_received(rank, at, rows)?;
         let (first, second) = rank_order(rank, local, peer);
         let core = self.core_rank(rank)?;
-        let live_ptr = self.active_live_rows(rank);
+        let step_header = self.active_step_header(rank);
+        let live_ptr = step_header.map_or(std::ptr::null(), cuteafd_ffi::DecodeStepHeaderDeviceRef::live_rows_ptr);
         if layer.attention_native.contains_key(name) {
             if !live_ptr.is_null() {
                 // SAFETY: both rank-ordered BF16 partials, output and live_ptr are live on
@@ -416,9 +417,9 @@ impl<'a> GlmfEngine<'a> {
                 rows * self.cfg.hidden, self.stream_of(rank)) });
         }
         let weights = &layer.core[name];
-        if !live_ptr.is_null() {
+        if step_header.is_some() {
             return self.on(rank, || core.projections[&key(weights)].reduced_live(&core.add, rows, first, second,
-                slot.retained[2].buffer, weights, output, live_ptr, self.stream_of(rank)));
+                slot.retained[2].buffer, weights, output, step_header, self.stream_of(rank)));
         }
         self.on(rank, || core.projections[&key(weights)].reduced(&core.add, rows, first, second,
             slot.retained[2].buffer, weights, output, self.stream_of(rank)))
@@ -631,7 +632,7 @@ mod tests {
         let linear = source.split("fn core_linear(").nth(1).unwrap().split("fn core_stage(").next().unwrap();
         // Phase (the prefill program capacity) picks A8, never the row count; decode, verify
         // and bucketed live graphs always take the exact route.
-        assert!(linear.contains("let a8 = !is_decode(cap) && live_ptr.is_null() && projection.has_a8();"));
+        assert!(linear.contains("let a8 = !is_decode(cap) && step_header.is_none() && projection.has_a8();"));
         assert!(!linear.split("let a8 =").nth(1).unwrap().lines().next().unwrap().contains("rows"));
         for call in ["projection.core_a8(", "projection.local_a8("] {
             assert_eq!(linear.matches(call).count(), 1, "{call}");

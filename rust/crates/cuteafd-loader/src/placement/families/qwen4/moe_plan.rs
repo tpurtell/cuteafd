@@ -773,6 +773,74 @@ enum GraphReserveSource {
     GoldenCensusTrial { cap_bytes: u64 },
 }
 
+/// An external DFlash2 drafter's coordinator device owners on rank 0: the shared GQA
+/// executor's packed weight arena and its real device request lists (rings, taps, context
+/// update and workspaces; linear and attention scratch). The drafter has no embedding or
+/// head of its own, and runs beside the target on its stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoeDrafter {
+    pub arena: crate::serving_capacity::WeightArenaLayout,
+    pub resident: Vec<u64>,
+    pub scratch: Vec<u64>,
+    pub context_slots: usize,
+    pub sequences: usize,
+    pub block: usize,
+}
+
+impl MoeDrafter {
+    pub const ARENA: &'static str = "qwen4/dflash2/gpu0";
+    /// FP8 body weights through the shared native FP8 linear (W8A16 rows): the Qwen4 MoE
+    /// program kit carries no drafter BF16 projection programs.
+    pub const REPRESENTATION: crate::families::glm5::draft_representation::GlmDraftRepresentation =
+        crate::families::glm5::draft_representation::GlmDraftRepresentation::Fp8Only;
+    /// `Fp8Rows::W8a16`'s native mode code.
+    pub const FP8_MODE: u8 = 0;
+
+    /// `config` is the drafter's `config.json`; `slots` its context rings (the target's state
+    /// slots), `sequences` a draft step's widest batch, `sms` the coordinator's SM count.
+    pub fn new(cfg: &Qwen4Config, config: &serde_json::Value, slots: usize, sequences: usize, sms: u64,
+        kv_cache: cuteafd_core::GqaPlaneKvLayout) -> Result<Self> {
+        use crate::families::glm5::{draft_physical::{gqa_arena_requests, GlmDflashConfig, GlmDflashPhysicalLayout},
+            draft_representation::GlmDraftCapacity};
+        let draft = GlmDflashConfig::from_value(config)?;
+        Self::check_target(&draft, cfg.hidden, cfg.vocab_size, cfg.layers)?;
+        let representation = Self::REPRESENTATION;
+        let capacity = GlmDraftCapacity::new(slots, sequences, draft.block).map_err(|error| anyhow::anyhow!("{error}"))?;
+        let layout = GlmDflashPhysicalLayout::new(&draft, representation, capacity, usize::try_from(sms)?,
+            Self::FP8_MODE, kv_cache)?;
+        let (resident, scratch) = layout.device_requests();
+        let arena = crate::serving_capacity::WeightArenaLayout::new(Self::ARENA,
+            gqa_arena_requests(&draft, representation, 0, 1)?)?;
+        Ok(Self { arena, resident, scratch, context_slots: capacity.context_slots,
+            sequences: capacity.max_batch_sequences, block: draft.block })
+    }
+
+    /// The drafter's own config against the target; admission and serving refuse the same drafters.
+    /// Every tap is a target layer with a successor, whose entry reads the tapped output.
+    pub fn check_target(draft: &crate::families::glm5::draft_physical::GlmDflashConfig, hidden: usize, vocab: usize,
+        layers: usize) -> Result<()> {
+        ensure!(draft.hidden == hidden && draft.vocab == vocab,
+            "Qwen4 DFlash2 drafter hidden {} / vocabulary {} differ from the target's {hidden} / {vocab}",
+            draft.hidden, draft.vocab);
+        ensure!((draft.mask_token as usize) < vocab, "Qwen4 DFlash2 mask token {} outside the vocabulary", draft.mask_token);
+        ensure!(!draft.taps.is_empty() && draft.taps.iter().all(|&tap| tap < layers.saturating_sub(1)),
+            "Qwen4 DFlash2 taps {:?} do not precede a target layer of {layers}", draft.taps);
+        Ok(())
+    }
+
+    /// (owner id suffix, group, the owner's device requests).
+    fn owners(&self) -> [(&'static str, &'static str, Vec<u64>); 3] {
+        [("weights", "DFlash2 weights", vec![self.arena.bytes() as u64]),
+            ("state", "DFlash2 rings, taps and workspaces", self.resident.clone()),
+            ("scratch", "DFlash2 linear and attention scratch", self.scratch.clone())]
+    }
+
+    /// Bytes the drafter's owners take on rank 0, without their allocation tails.
+    pub fn bytes(&self) -> u64 {
+        self.owners().iter().flat_map(|(_, _, requests)| requests).sum()
+    }
+}
+
 /// The Qwen4 MoE recipe over the shared planner. It states the legal attention cuts,
 /// onboarded prefixes and every typed physical owner; the pool, the cut and the prefix are
 /// the solver's decisions. Spark ranks serve routed weights only and the RTX attention
@@ -799,6 +867,8 @@ pub struct QwenMoe<'a> {
     /// Resolved unit-prefill shape validated from `shape.prefill_rows` and `shape.prefill_waves`.
     prefill_shape: UnitPrefillShape,
     allow_rotated_i4mr: bool,
+    /// External DFlash2 drafter owners on rank 0, instead of native MTP.
+    drafter: Option<MoeDrafter>,
 }
 
 impl<'a> QwenMoe<'a> {
@@ -936,7 +1006,7 @@ impl<'a> QwenMoe<'a> {
             } else if s.live_core {
                 GraphReserveSource::Census(|key, rank| Err(GraphCensusError::Uncalibrated { key, rank }))
             } else { GraphReserveSource::Default },
-            context, pool, counts, profiles, prefill_shape: resolved_prefill, allow_rotated_i4mr })
+            context, pool, counts, profiles, prefill_shape: resolved_prefill, allow_rotated_i4mr, drafter: None })
     }
 
     /// Attach shared Qwen vision encoder candidates and host media cache quota.
@@ -945,6 +1015,17 @@ impl<'a> QwenMoe<'a> {
     pub fn with_encoders(mut self, encoders: QwenEncoders) -> Self {
         self.encoders = encoders;
         self
+    }
+
+    /// Charge an external DFlash2 drafter beside the target on the one RTX coordinator.
+    pub fn with_drafter(mut self, drafter: MoeDrafter) -> Result<Self> {
+        let s = self.shape;
+        ensure!(s.rtx == 1 && !s.mtp && s.kv_format.bms_layout().is_none(),
+            "Qwen4 MoE DFlash2 needs one RTX coordinator without native MTP or BMS KV");
+        ensure!(drafter.context_slots >= s.sequences as usize && drafter.sequences >= 1,
+            "Qwen4 MoE DFlash2 context slots below the admitted sequences");
+        self.drafter = Some(drafter);
+        Ok(self)
     }
 
     fn has_active_vision_candidate(&self) -> bool {
@@ -1280,6 +1361,18 @@ impl<'a> QwenMoe<'a> {
         // per-candidate vision weights/scratch/BLAS/host-media-cache, and retained-worker `Requires`.
         self.encoders.extend(&mut c.variables, &mut c.components, s.rtx, self.blas_head, max)?;
         self.encoders.require_spark_worker(&c.variables, &mut c.requires);
+
+        if let Some(drafter) = &self.drafter {
+            let loc = Location::coordinator(0);
+            for (suffix, group, requests) in drafter.owners() {
+                let id = format!("qwen4moe.rtx0.dflash2.{suffix}");
+                add_grouped(&mut c, id.clone(), group.into(), loc, Category::Drafter, DRAFT,
+                    ByteCurve::fixed(requests.iter().sum(), max), &Activation::always())?;
+                if let Some(tail) = request_list_tail(&id, loc, DRAFT, requests, max)? {
+                    c.components.push(tail);
+                }
+            }
+        }
 
         let hop_spec = self.hop_spec();
         let host_cache = host_owners(cfg, s, table, embedding_bytes, memory, context, false)?.prefix_quota > 0;
@@ -5327,6 +5420,55 @@ pub(crate) mod tests {
                     );
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dflash2_drafter_charges_its_weights_state_and_scratch_on_the_one_coordinator() -> Result<()> {
+        let (_dir, expert, core, model) = fixture()?;
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../tests/fixtures/qwen4_dflash2_config.json"))?;
+        let mut off = text(1, 0, Some(40), false, 4096, 1, GqaRowServingLayout::Fp8);
+        off.pool_pin = Some(32_768);
+        let sequences = off.sequences as usize;
+        let drafter = MoeDrafter::new(model.geometry(), &config, sequences, sequences, 188,
+            cuteafd_core::GqaPlaneKvLayout::Fp8)?;
+        assert_eq!((drafter.block, drafter.context_slots), (8, sequences));
+        assert!(drafter.resident.iter().chain(&drafter.scratch).all(|&bytes| bytes > 0));
+        let plain = recipe(&model, &off, sampled_budgets(&off), &expert, &core)?.admit()?;
+        let drafted = recipe(&model, &off, sampled_budgets(&off), &expert, &core)?
+            .with_drafter(drafter.clone())?.admit()?;
+        let owner = |plan: &ResolvedPlan, suffix: &str| plan.facts.allocations.iter()
+            .find(|a| a.view.is_none() && a.id == format!("qwen4moe.rtx0.dflash2.{suffix}")).map(|a| (a.bytes, a.category));
+        assert_eq!(owner(&drafted, "weights"), Some((drafter.arena.bytes() as u64, Category::Drafter)));
+        assert_eq!(owner(&drafted, "state"), Some((drafter.resident.iter().sum(), Category::Drafter)));
+        assert_eq!(owner(&drafted, "scratch"), Some((drafter.scratch.iter().sum(), Category::Drafter)));
+        assert!(drafted.facts.allocation_granularity.iter().all(|g| !g.id.contains(".dflash2.") || g.lifetime == DRAFT));
+        assert!(!plain.facts.allocations.iter().any(|a| a.id.contains(".dflash2.")));
+        assert!(!plain.facts.allocation_granularity.iter().any(|g| g.id.contains(".dflash2.")));
+        // A wider ring costs the drafter, never the target.
+        let bf16 = MoeDrafter::new(model.geometry(), &config, sequences, sequences, 188,
+            cuteafd_core::GqaPlaneKvLayout::Bf16)?;
+        assert!(bf16.bytes() > drafter.bytes() && bf16.arena == drafter.arena);
+
+        // Native MTP, a second coordinator, and a drafter of another target are refused.
+        let mtp = text(1, 0, Some(40), true, 4096, 1, GqaRowServingLayout::Fp8);
+        assert!(recipe(&model, &mtp, sampled_budgets(&mtp), &expert, &core)?.with_drafter(drafter.clone()).is_err());
+        let dual = text(2, 0, Some(40), false, 4096, 1, GqaRowServingLayout::Fp8);
+        assert!(recipe(&model, &dual, sampled_budgets(&dual), &expert, &core)?.with_drafter(drafter).is_err());
+        let mut other = config.clone();
+        other["hidden_size"] = serde_json::json!(4096);
+        assert!(MoeDrafter::new(model.geometry(), &other, sequences, sequences, 188,
+            cuteafd_core::GqaPlaneKvLayout::Fp8).is_err());
+        // Taps are bounded by the target without arithmetic on the checkpoint's own numbers.
+        for taps in [serde_json::json!([]), serde_json::json!([19, 23, 27, 31, 39]),
+            serde_json::json!([19, 23, 27, 31, u64::MAX])] {
+            let mut bad = config.clone();
+            bad["dflash_config"]["target_layer_ids"] = taps.clone();
+            let refused = crate::families::glm5::draft_physical::GlmDflashConfig::from_value(&bad)
+                .and_then(|draft| MoeDrafter::check_target(&draft, 2048, 248_320, 40));
+            assert!(refused.is_err(), "taps {taps} must be refused");
         }
         Ok(())
     }

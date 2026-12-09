@@ -13,6 +13,7 @@ mod hybrid;
 mod programs;
 mod dual;
 mod mtp_golden;
+mod dflash;
 pub(crate) mod ple;
 pub(crate) mod prefix;
 pub(crate) mod serve;
@@ -165,6 +166,13 @@ pub(crate) struct EngineArgs {
     /// `qwen4_head_fp8` in 16-row spans. Default false: both share the BF16 head.
     #[arg(long, alias = "fp8-head", default_value_t = false, action = clap::ArgAction::Set)]
     pub mtp_fp8_head: bool,
+    /// External DFlash2 drafter snapshot (Qwen4 MoE on one RTX coordinator); instead of native MTP.
+    #[arg(long)]
+    pub draft: Option<PathBuf>,
+    /// The drafter's context-ring storage.
+    #[arg(long, default_value = "fp8", requires = "draft",
+        value_parser = cuteafd_core::parse_single_kv::<cuteafd_core::GqaPlaneKvLayout>)]
+    pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
     #[command(flatten)]
     pub token_io: crate::shared::token_io::TokenIoArgs,
 }
@@ -286,6 +294,15 @@ pub(crate) struct GoldenArgs {
     /// or settle only at completed cycle boundaries (`false`, refusing single-capture aggregate attribution).
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set, requires = "graph_census_trial_cap")]
     pub graph_census_isolate_captures: bool,
+}
+
+/// Every engine startup refuses an external drafter it would not load: `--draft` drafts for
+/// Qwen4 MoE on one RTX coordinator, instead of native MTP and without BMS KV pages.
+pub(super) fn check_draft_target(architecture: Qwen4Architecture, args: &EngineArgs) -> Result<()> {
+    ensure!(args.draft.is_none() || architecture == Qwen4Architecture::Moe && args.mtp == 0
+        && args.split_device.is_none() && args.kv_format.bms_layout().is_none(),
+        "--draft (DFlash2) needs Qwen4 MoE on one RTX coordinator, without --mtp or BMS KV");
+    Ok(())
 }
 
 impl EngineArgs {
@@ -640,6 +657,21 @@ mod weight_representation_tests {
     struct Command {
         #[command(flatten)]
         engine: EngineArgs,
+    }
+
+    #[test]
+    fn every_engine_startup_refuses_a_drafter_it_would_not_load() {
+        use Qwen4Architecture::{FlashNext, Moe};
+        let plain = args(&[]).unwrap();
+        assert!(check_draft_target(FlashNext, &plain).is_ok() && check_draft_target(Moe, &plain).is_ok());
+        let draft = args(&["--draft", "/drafter"]).unwrap();
+        assert!(check_draft_target(Moe, &draft).is_ok());
+        // Flash Next has no external drafter path: golden and probe commands refuse it too.
+        assert!(check_draft_target(FlashNext, &draft).unwrap_err().to_string().contains("--draft"));
+        for extra in [&["--mtp", "3"][..], &["--split-device", "1"], &["--gqa-kv-cache", "i4m"]] {
+            let refused = args(&[&["--draft", "/drafter"][..], extra].concat()).unwrap();
+            assert!(check_draft_target(Moe, &refused).is_err(), "{extra:?}");
+        }
     }
 
     fn args(extra: &[&str]) -> std::result::Result<EngineArgs, clap::Error> {
@@ -1257,6 +1289,7 @@ impl Opened {
     pub(super) fn with_engine_media<T>(&self, args: &EngineArgs,
         media: impl FnOnce() -> Result<crate::shared::experts::rtx::dense::Records>,
         body: impl FnOnce(&engine::Qwen4Engine<'_>) -> Result<T>) -> Result<T> {
+        check_draft_target(self.cfg.architecture, args)?;
         if self.cfg.architecture == Qwen4Architecture::Moe {
             return self.with_moe_engine_media(args, media, body);
         }
@@ -1745,6 +1778,17 @@ impl Opened {
         };
         let recipe = QwenMoe::new(&model, &plan.shape, budgets, &expert_programs, &core_programs, pending_code, head)?
             .with_encoders(encoders);
+        let recipe = match &args.draft {
+            Some(draft) => {
+                let config: serde_json::Value = serde_json::from_slice(&std::fs::read(draft.join("config.json"))
+                    .with_context(|| format!("read DFlash2 drafter config in {}", draft.display()))?)?;
+                let sequences = usize::try_from(plan.shape.sequences)?;
+                recipe.with_drafter(cuteafd_loader::placement::families::qwen4::moe_plan::MoeDrafter::new(
+                    &self.cfg, &config, sequences, sequences, u64::try_from(self.library.sm_count()?)?,
+                    args.draft_kv_cache)?)?
+            }
+            None => recipe,
+        };
         let recipe = if let Some(cap) = graph_census_trial_cap {
             ensure!(
                 args.core_view == cuteafd_loader::plan::checkpoint::CoreView::Original,
@@ -1860,6 +1904,10 @@ impl Opened {
         engine.admitted_host = Some(exec.host);
         engine.admit_host_memory(args)?;
         engine.prepare_prefill_units()?;
+        if let Some(snapshot) = &args.draft {
+            engine.install_dflash(dflash::Qwen4Dflash::load(&engine, snapshot, args.draft_kv_cache,
+                usize::try_from(plan.shape.sequences)?)?)?;
+        }
         crate::shared::memory_report::release_load_staging(&self.library)?;
         let result = body(&engine);
         if devices.len() == 2 {

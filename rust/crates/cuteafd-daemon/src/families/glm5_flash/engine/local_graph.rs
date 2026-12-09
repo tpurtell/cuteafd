@@ -77,7 +77,7 @@ impl<'a> GlmfEngine<'a> {
     /// `index > 0`, both Rank 0 and Rank 1 have already queued `ffn[index - 1]` pushes.
     #[allow(clippy::too_many_arguments)]
     fn local_stage_rank1_attention(&self, index: usize, w1: &Workspace<'_>, tables1: &StepTables,
-        t: usize, graph_rows: usize, rows: Scalar, cap: &str, header1: Option<*const u32>) -> Result<()> {
+        t: usize, graph_rows: usize, rows: Scalar, cap: &str, header1: Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>) -> Result<()> {
         let layer1 = self.local_rank_layer(1, index)?;
         let is_context_mla = self.context.is_some() && layer1.attention == GlmNextAttention::Mla;
         let exchange = self.exchange()?;
@@ -201,9 +201,9 @@ impl<'a> GlmfEngine<'a> {
         let head = layers.len() == self.cfg.layers && logit_rows == t;
         let gather = self.embedding.device_gather();
         let cap = decode_cap(graph_rows);
-        let header0 = if bucketed { Some(w.step_header_ptr()?) } else { None };
+        let header0 = if bucketed { Some(w.step_header_ref()?) } else { None };
         let header1 = match (bucketed, w1) {
-            (true, Some(w1)) => Some(w1.step_header_ptr()?),
+            (true, Some(w1)) => Some(w1.step_header_ref()?),
             _ => None,
         };
 

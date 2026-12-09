@@ -511,6 +511,7 @@ pub(super) fn packed_limits_for(
     packed_row_cap: Option<usize>,
     has_mtp: bool,
     max_context: usize,
+    has_block_drafter: bool,
 ) -> Option<crate::shared::prefill_packing::Limits> {
     if !packs || has_hops != (owners == 2) {
         return None;
@@ -524,7 +525,7 @@ pub(super) fn packed_limits_for(
             rows
         },
         max_context,
-        taps: None,
+        taps: has_block_drafter.then_some(crate::shared::speculation::dflash::TAP_ROWS),
     })
 }
 
@@ -597,22 +598,30 @@ mod tests {
         use cuteafd_loader::families::qwen4::packs_prefill;
         use cuteafd_loader::families::qwen4::config::Qwen4Architecture::{FlashNext, Moe};
         use cuteafd_loader::serving_capacity::PrefillShape;
+        // A block drafter keeps each call's last TAP_ROWS rows, wherever the units cut them.
+        let taps = crate::shared::speculation::dflash::TAP_ROWS;
+        assert_eq!(super::unit_tap_span(100, &(0..100)), Some((0, 100, 0)));
+        assert_eq!(super::unit_tap_span(taps + 1024, &(0..1024)), None);
+        assert_eq!(super::unit_tap_span(taps + 1024, &(512..taps + 1024)), Some((512, taps, 0)));
+        assert_eq!(super::unit_tap_span(8192, &(4096..8192)), Some((taps, taps, 0)));
+        assert_eq!(super::unit_tap_span(8192 + 100, &(4096..8192)), Some((taps + 100, taps - 100, 0)));
+        assert_eq!(super::unit_tap_span(8192 + 100, &(8192..8292)), Some((0, 100, taps - 100)));
         let wave1 = Some(PrefillShape { unit_rows: 4096, waves: 1 });
         // 1-RTX with waves == 1 unit prefill keeps full unit_rows chunking even with MTP
         // (separate mtp_prefill_workspace handles MTP prefill).
-        let limits = packed_limits_for(1, false, true, wave1, 4096, None, true, 131_072).unwrap();
+        let limits = packed_limits_for(1, false, true, wave1, 4096, None, true, 131_072, false).unwrap();
         assert_eq!((limits.rows, limits.chunk_rows, limits.max_context), (4096, 4096, 131_072));
         // Without unit prefill, MTP caps packed chunk_rows to MTP_PENDING_ROWS.
-        let monolithic = packed_limits_for(1, false, true, None, 4096, Some(2048), true, 131_072).unwrap();
+        let monolithic = packed_limits_for(1, false, true, None, 4096, Some(2048), true, 131_072, false).unwrap();
         assert_eq!((monolithic.rows, monolithic.chunk_rows), (2048, MTP_PENDING_ROWS));
         // Two MoE owners with local experts and no MTP pack across their hop link.
         assert!(packs_prefill(Moe, 2, false, false));
-        let dual = packed_limits_for(2, true, true, wave1, 4096, None, false, 131_072).unwrap();
+        let dual = packed_limits_for(2, true, true, wave1, 4096, None, false, 131_072, false).unwrap();
         assert_eq!((dual.rows, dual.chunk_rows), (4096, 4096));
         // Two owners without the hop link, one owner with one, or a refusing predicate stay unpacked.
-        assert!(packed_limits_for(2, false, true, wave1, 4096, None, false, 131_072).is_none());
-        assert!(packed_limits_for(1, true, true, wave1, 4096, None, false, 131_072).is_none());
-        assert!(packed_limits_for(2, true, false, wave1, 4096, None, false, 131_072).is_none());
+        assert!(packed_limits_for(2, false, true, wave1, 4096, None, false, 131_072, false).is_none());
+        assert!(packed_limits_for(1, true, true, wave1, 4096, None, false, 131_072, false).is_none());
+        assert!(packed_limits_for(2, true, false, wave1, 4096, None, false, 131_072, false).is_none());
         // The predicate keeps FlashNext's one-owner rule and refuses two owners with Sparks or MTP.
         assert!(packs_prefill(FlashNext, 1, true, true) && packs_prefill(Moe, 1, true, true));
         assert!(!packs_prefill(FlashNext, 2, false, false));
@@ -1711,6 +1720,14 @@ pub(crate) struct Qwen4Engine<'a> {
     /// Allocated only when native MTP weights are loaded.
     mtp_drafts: Option<Dev<'a>>,
     pub(super) attention_plan: cuteafd_core::coordinator_programs::AttentionReductionPlan,
+    /// The external DFlash2 drafter (`--draft`), installed after the target is resident.
+    dflash: std::cell::OnceCell<super::dflash::Qwen4Dflash<'a>>,
+    /// Rows of the running prefill call the drafter taps, as (first row, rows, first tap row)
+    /// relative to the rows a layer entry covers; None taps the entry's tail from tap row 0.
+    tap_spans: RefCell<Option<Vec<(usize, usize, usize)>>>,
+    /// Cleared while layer entries are issued inside graph capture: the graphed
+    /// decode taps between its segments instead.
+    tap_on_entry: Cell<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -2061,6 +2078,7 @@ impl<'a> Qwen4Engine<'a> {
             l2: None, embedding,
             decode_rows,
             mtp_drafts,
+            dflash: std::cell::OnceCell::new(), tap_spans: RefCell::new(None), tap_on_entry: Cell::new(true),
             attention_plan: cuteafd_core::coordinator_programs::AttentionReductionPlan::new(DECODE_ROWS, None, None)? })
     }
 
@@ -3588,8 +3606,21 @@ impl<'a> Qwen4Engine<'a> {
             self.packed_row_cap.get(),
             self.weights.mtp.is_some(),
             self.max_context,
+            self.dflash.get().is_some(),
         )
     }
+
+    /// Installs the external drafter once the target and its workspaces are resident.
+    pub(super) fn install_dflash(&self, draft: super::dflash::Qwen4Dflash<'a>) -> Result<()> {
+        ensure!(self.weights.mtp.is_none() && self.gdn_banks.len() == 1 && self.bms.is_none(),
+            "Qwen4 DFlash2 needs one RTX coordinator without native MTP or BMS KV");
+        ensure!(draft.tapped_layers().all(|layer| layer + 1 < self.weights.layers.len()
+            && !self.cfg.ple_layers.contains(&(layer + 1))),
+            "Qwen4 DFlash2 taps a layer whose successor is absent or adds its PLE in place");
+        self.dflash.set(draft).map_err(|_| anyhow::anyhow!("Qwen4 DFlash2 drafter installed twice"))
+    }
+
+    pub(super) fn dflash(&self) -> Option<&super::dflash::Qwen4Dflash<'a>> { self.dflash.get() }
 
     pub(super) fn packed_table_budget(&self) -> crate::shared::prefill_packing::TableBudget {
         // Admission charges decode_rows full-pool metadata rows. A sequence can
@@ -3707,7 +3738,11 @@ impl<'a> Qwen4Engine<'a> {
             let run = |transport| -> Result<usize> {
                 let mut hooks = PackedHooks { engine: self, work: &work, tables: &tables, segments: &segments,
                     views: &views, transport, cur: [0; 2], entered: false };
+                // Each member's tail keeps its planned tap rows.
+                *self.tap_spans.borrow_mut() = Some(segments.iter().filter(|s| s.tap_rows > 0)
+                    .map(|s| (s.end_row() - s.tap_rows, s.tap_rows, s.tap_offset)).collect());
                 // One queued pack is one shared unit; cross-pack lookahead belongs to the scheduler.
+                let _spans = ClearTapSpans(&self.tap_spans);
                 run_prefill_units(&mut hooks, &[unit], 1)?;
                 Ok(hooks.cur[0])
             };
@@ -3737,7 +3772,11 @@ impl<'a> Qwen4Engine<'a> {
             let outcomes = result?;
             drop(work);
             drop(workspaces);
-            super::speculate::prefill_packed(self, sequences, &segments, &views[0])?;
+            if self.dflash.get().is_some() {
+                super::dflash::prefill_packed(self, sequences, &segments)?;
+            } else {
+                super::speculate::prefill_packed(self, sequences, &segments, &views[0])?;
+            }
             Ok(outcomes)
         })
     }
@@ -4670,7 +4709,12 @@ impl<'a> Qwen4Engine<'a> {
                 // Routed experts run between segments (and outside capture).
                 Ok(())
             };
-            if index == layers.len() && (!head || key.live) { segment()?; } else { self.replay_layer(w, key, segment)?; }
+            {
+                let _entry = RestoreCell(&self.tap_on_entry, self.tap_on_entry.replace(false));
+                if index == layers.len() && (!head || key.live) { segment()?; } else { self.replay_layer(w, key, segment)?; }
+            }
+            // The segment posted layer `index - 1` into the other stream buffer.
+            if index > 0 { self.tap_layer(w, index - 1, start ^ 1, t)?; }
             cur ^= if index == 0 || index == layers.len() { 1 } else { 0 };
             if index < layers.len() {
                 self.moe_front(w, index, &layers[index], t, rows)?;
@@ -4823,17 +4867,41 @@ impl<'a> Qwen4Engine<'a> {
     fn enter(&self, w: &Workspace<'_>, cur: &mut usize, posted: Option<()>, layer: &Qwen4Layer<'_>, index: usize,
         rows: Scalar, spec: bool) -> Result<()> {
         let [norm, di, up] = Self::site(layer, "attn")?;
+        let Scalar::I32(count) = rows else { anyhow::bail!("Qwen layer entry rows are not I32") };
         if posted.is_some() {
             self.post_pre(w, *cur, layer, "attn", rows)?;
             *cur ^= 1;
+            if index > 0 && self.tap_on_entry.get() { self.tap_layer(w, index - 1, *cur, count as usize)?; }
             return Ok(());
         }
+        // The previous layer's output, before this layer's PLE adds to it in place.
+        if index > 0 && self.tap_on_entry.get() { self.tap_layer(w, index - 1, *cur, count as usize)?; }
         if self.cfg.ple_layers.contains(&index) {
             self.ple(w, &w.streams[*cur], layer, rows, spec)?;
         }
         self.run(FixedProgram::HcPre.name(self.cfg.architecture), &[("residual", w.live(&w.streams[*cur], HC * self.cfg.hidden * 2)), ("norm", norm), ("w_di", di),
             ("w_up", up), ("y", w.live(&w.x, self.cfg.hidden * 2)), ("inject", w.live(&w.inject, HC * 2)), ("scratch", w.scratch.buffer.ptr)],
             &[rows])
+    }
+
+    /// The drafter taps of `layer`'s output: the mean of the four streams in `cur`
+    /// (`rows` rows at the workspace's live offset), on the layer owner's stream.
+    fn tap_layer(&self, w: &Workspace<'_>, layer: usize, cur: usize, rows: usize) -> Result<()> {
+        let Some(draft) = self.dflash.get() else { return Ok(()) };
+        if !draft.taps(layer) { return Ok(()); }
+        ensure!(self.active_owner.get() == 0 && self.execution_stream() == self.stream,
+            "Qwen DFlash2 taps need the drafter's rank-0 stream");
+        let streams = w.live(&w.streams[cur], HC * self.cfg.hidden * 2).cast_const();
+        match self.tap_spans.borrow().as_deref() {
+            Some(spans) => spans.iter().try_for_each(|&(first, count, to)| {
+                ensure!(first + count <= rows, "Qwen DFlash2 tap span outside its {rows}-row entry");
+                draft.tap(layer, streams, first, count, to)
+            }),
+            None => {
+                let count = rows.min(crate::shared::speculation::dflash::TAP_ROWS);
+                draft.tap(layer, streams, rows - count, count, 0)
+            }
+        }
     }
 
     /// `delta` (the finished sublayer's output) into streams `cur` (written
@@ -5329,6 +5397,21 @@ impl<'a> Qwen4Engine<'a> {
     }
 }
 
+/// The part of a prefill unit's `rows` (call-relative) inside the call's last `TAP_ROWS` of
+/// `tokens`: (first row within the unit, rows, first tap row).
+fn unit_tap_span(tokens: usize, rows: &std::ops::Range<usize>) -> Option<(usize, usize, usize)> {
+    let tail = tokens - tokens.min(crate::shared::speculation::dflash::TAP_ROWS);
+    let first = rows.start.max(tail);
+    (first < rows.end).then(|| (first - rows.start, rows.end - first, first - tail))
+}
+
+/// Ends a packed unit's tap spans however the unit returns.
+struct ClearTapSpans<'s>(&'s RefCell<Option<Vec<(usize, usize, usize)>>>);
+
+impl Drop for ClearTapSpans<'_> {
+    fn drop(&mut self) { *self.0.borrow_mut() = None; }
+}
+
 /// A queued pack uses the shared executor; its immutable metadata is uploaded once.
 struct PackedHooks<'e, 'w, 't, 'a, 'r, 'n> {
     engine: &'e Qwen4Engine<'a>,
@@ -5504,6 +5587,12 @@ impl<'a, 'w> UnitHooks<'_, 'w, '_, '_, 'a, '_, '_, '_, '_> {
                 engine.finish_ple(self.workspace(owner)?)?;
             }
             let w = self.work[owner].context("Qwen unit entry workspace")?;
+            // Only an entry that reads a tapped layer's output plans tap rows: the call's tail
+            // lands in tap rows 0.., whichever unit and wave slot holds each row.
+            let _spans = (index > 0 && engine.dflash.get().is_some_and(|draft| draft.taps(index - 1))).then(|| {
+                *engine.tap_spans.borrow_mut() = Some(unit_tap_span(self.tokens.len(), &unit.rows).into_iter().collect());
+                ClearTapSpans(&engine.tap_spans)
+            });
             engine.enter(w, &mut self.current[unit.index][owner], posted.then_some(()),
                 &engine.weights.layers[index], index, Scalar::I32(unit.rows.len() as i32), false)
         })?;

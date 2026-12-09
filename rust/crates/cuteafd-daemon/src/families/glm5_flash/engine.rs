@@ -1111,11 +1111,12 @@ impl Workspace<'_> {
         Ok(self.routed.as_ref().context("the routed partial exists only with local experts")?.buffer.ptr)
     }
 
-    /// Device pointer to this decode workspace's 16-byte `DecodeStepHeader` (`&live_rows`).
-    fn step_header_ptr(&self) -> Result<*const u32> {
-        Ok(self.step_header.as_ref()
+    /// Owner-backed reference to this decode workspace's 16-byte `DecodeStepHeader`.
+    fn step_header_ref(&self) -> Result<cuteafd_ffi::DecodeStepHeaderDeviceRef> {
+        let buf = self.step_header.as_ref()
             .context("decode step header exists only on decode workspaces")?
-            .buffer.ptr.cast_const().cast())
+            .buffer;
+        cuteafd_ffi::DecodeStepHeaderDeviceRef::from_buffer(buf)
     }
 }
 
@@ -1732,8 +1733,8 @@ pub(crate) struct GlmfEngine<'a> {
     use_graphs: bool,
     decode_graph_buckets: DecodeGraphBuckets,
     decode_buckets_active: Cell<bool>,
-    /// Per-rank active `const uint32_t* live_rows_ptr` inside bucketed decode graph capture.
-    active_live_rows_ptr: [Cell<*const u32>; 2],
+    /// Per-rank owner-backed 16-byte `DecodeStepHeader` reference inside bucketed decode graph capture.
+    active_step_header: [Cell<Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>>; 2],
     graph_cycles: RefCell<Option<crate::shared::decode_graph::device::EventCycles<'a>>>,
     graphs_ready: std::cell::Cell<bool>,
     /// Opt-in matched-token/route evidence; never adds a device readback.
@@ -2005,7 +2006,7 @@ impl<'a> GlmfEngine<'a> {
             use_graphs: true,
             decode_graph_buckets: DecodeGraphBuckets::Auto,
             decode_buckets_active: Cell::new(false),
-            active_live_rows_ptr: [Cell::new(std::ptr::null()), Cell::new(std::ptr::null())],
+            active_step_header: [Cell::new(None), Cell::new(None)],
             graph_cycles: RefCell::new(None),
             graphs_ready: std::cell::Cell::new(false),
             split_audit: std::env::var("CUTEAFD_GLMF_SPLIT_AUDIT").is_ok_and(|v| v == "1"),
@@ -2147,12 +2148,16 @@ impl<'a> GlmfEngine<'a> {
         self.bms.as_ref().map(super::bms::GlmfBms::mark_segment)
     }
 
-    pub(super) fn active_live_rows(&self, rank: usize) -> *const u32 {
-        self.active_live_rows_ptr.get(rank).map_or(std::ptr::null(), Cell::get)
+    pub(super) fn active_step_header(&self, rank: usize) -> Option<cuteafd_ffi::DecodeStepHeaderDeviceRef> {
+        self.active_step_header.get(rank).and_then(Cell::get)
     }
 
-    pub(super) fn enter_live_rows(&self, rank: usize, ptr: *const u32) -> LiveRowsScope<'_, 'a> {
-        let previous = self.active_live_rows_ptr[rank].replace(ptr);
+    pub(super) fn active_live_rows(&self, rank: usize) -> *const u32 {
+        self.active_step_header(rank).map_or(std::ptr::null(), cuteafd_ffi::DecodeStepHeaderDeviceRef::live_rows_ptr)
+    }
+
+    pub(super) fn enter_live_rows(&self, rank: usize, header: cuteafd_ffi::DecodeStepHeaderDeviceRef) -> LiveRowsScope<'_, 'a> {
+        let previous = self.active_step_header[rank].replace(Some(header));
         LiveRowsScope { engine: self, rank, previous }
     }
 
@@ -5651,17 +5656,17 @@ impl Drop for GlmfEngine<'_> {
     }
 }
 
-/// RAII scope binding `GlmfEngine::active_live_rows_ptr[rank]` inside a zero-waste bucketed
-/// decode graph capture; restores the previous pointer even on error.
+/// RAII scope binding `GlmfEngine::active_step_header[rank]` inside a zero-waste bucketed
+/// decode graph capture; restores the previous value even on error.
 pub(super) struct LiveRowsScope<'b, 'a> {
     engine: &'b GlmfEngine<'a>,
     rank: usize,
-    previous: *const u32,
+    previous: Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>,
 }
 
 impl Drop for LiveRowsScope<'_, '_> {
     fn drop(&mut self) {
-        self.engine.active_live_rows_ptr[self.rank].set(self.previous);
+        self.engine.active_step_header[self.rank].set(self.previous);
     }
 }
 

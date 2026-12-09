@@ -926,7 +926,7 @@ pub(crate) struct LocalLane<'a> {
     graphs: Option<super::graphs::Graphs<'a>>,
     replay_enabled: bool,
     decode_buckets_active: bool,
-    active_live_rows_ptr: std::cell::Cell<*const u32>,
+    active_step_header: std::cell::Cell<Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>>,
     context: Option<(Rc<super::context::ContextOwner<'a>>, Rc<super::context::Programs<'a>>)>,
     context_pages: Vec<usize>,
     context_units: Vec<Option<ContextUnit>>,
@@ -994,7 +994,7 @@ impl<'a> LocalLane<'a> {
         let banks = lane.layout.metadata_banks();
         Ok(Self { lane, programs, cfg, layers, global, lane_index, rank, kda, mla, attention: None, graphs: None,
             replay_enabled: true, decode_buckets_active: false,
-            active_live_rows_ptr: std::cell::Cell::new(std::ptr::null()),
+            active_step_header: std::cell::Cell::new(None),
             context: None, context_pages: vec![0; banks], context_units: vec![None; banks],
             capture: None, dsa_dump: None, dsa_scores: None, dsa_keys: None, selection_dump: None })
     }
@@ -1045,19 +1045,20 @@ impl<'a> LocalLane<'a> {
         Ok(())
     }
     pub(crate) fn decode_buckets_active(&self) -> bool { self.decode_buckets_active }
-    fn live_rows_ptr(&self) -> *const u32 { self.active_live_rows_ptr.get() }
-    fn with_live_rows_ptr<T>(&mut self, ptr: *const u32, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        let previous = self.active_live_rows_ptr.replace(ptr);
+    fn active_step_header(&self) -> Option<cuteafd_ffi::DecodeStepHeaderDeviceRef> { self.active_step_header.get() }
+    fn live_rows_ptr(&self) -> *const u32 {
+        self.active_step_header().map_or(std::ptr::null(), cuteafd_ffi::DecodeStepHeaderDeviceRef::live_rows_ptr)
+    }
+    fn with_step_header<T>(&mut self, header: cuteafd_ffi::DecodeStepHeaderDeviceRef, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let previous = self.active_step_header.replace(Some(header));
         let result = f(self);
-        self.active_live_rows_ptr.set(previous);
+        self.active_step_header.set(previous);
         result
     }
-    fn step_header_ptr(&self) -> Result<*const u32> {
+    fn step_header(&self) -> Result<cuteafd_ffi::DecodeStepHeaderDeviceRef> {
         let header = self.lane.buffer(cuteafd_loader::families::kimi_k3::allocation::DECODE_STEP_HEADER)?;
-        ensure!(!header.ptr.is_null() && header.ptr as usize % 4 == 0
-            && header.bytes >= std::mem::size_of::<cuteafd_ffi::DecodeStepHeader>(),
-            "Kimi decode step header pointer/extent invalid");
-        Ok(header.ptr.cast_const().cast::<u32>())
+        cuteafd_ffi::DecodeStepHeaderDeviceRef::from_buffer(header)
+            .context("Kimi decode step header pointer/extent invalid")
     }
     pub(crate) fn decode_bucket_for(&self, rows: usize) -> Result<Option<usize>> {
         if !self.decode_buckets_active || self.lane.window.is_some() || rows == 0 || rows > self.decode_rows() {
@@ -1293,8 +1294,8 @@ impl<'a> LocalLane<'a> {
             Op::Ffn(layer) => { self.ffn(layer, key.rows, false)?; }
             Op::Context { layer, speculative } => {
                 if self.decode_bucket_for(key.rows)?.is_some() {
-                    let live_ptr = self.step_header_ptr()?;
-                    self.with_live_rows_ptr(live_ptr, |lane| lane.context_step(layer, key.rows, speculative))?;
+                    let header = self.step_header()?;
+                    self.with_step_header(header, |lane| lane.context_step(layer, key.rows, speculative))?;
                 } else {
                     self.context_step(layer, key.rows, speculative)?;
                 }
@@ -1337,8 +1338,8 @@ impl<'a> LocalLane<'a> {
                 self.attention = Some(AttentionShape { rows: key.rows, sequences: 1 });
                 if self.decode_bucket_for(key.rows)?.is_some() {
                     self.upload_step_header(key.rows, key.rows, key.op.speculative())?;
-                    let live_ptr = self.step_header_ptr()?;
-                    self.with_live_rows_ptr(live_ptr, |lane| {
+                    let header = self.step_header()?;
+                    self.with_step_header(header, |lane| {
                         lane.attention_body(layer, key.rows, key.op.speculative(), 1)
                     })?;
                 } else {
@@ -1620,8 +1621,8 @@ impl<'a> LocalLane<'a> {
         // Sequence layout is read from stable device slots/first tables; only
         // rows and the verify program change the recorded launch sequence.
         if let Some(bucket) = self.decode_bucket_for(rows)? {
-            let live_ptr = self.step_header_ptr()?;
-            self.with_live_rows_ptr(live_ptr, |lane| {
+            let header = self.step_header()?;
+            self.with_step_header(header, |lane| {
                 lane.graph_step(bucket, super::graphs::Op::Attention { layer, speculative }, |lane| {
                     if lane.lane.window.is_none() { lane.residual_body(MixSite::Attention(layer), bucket)?; }
                     lane.attention_body(layer, bucket, speculative, sequences)
@@ -2004,8 +2005,8 @@ impl<'a> LocalLane<'a> {
                 let splits = super::context::split_bucket_invariant(self.context_pages[0], sms)? as i32;
                 context.ranks[self.rank].upload("active splits", 0, &splits.to_le_bytes(), &stream)?;
             }
-            let live_ptr = self.step_header_ptr()?;
-            return self.with_live_rows_ptr(live_ptr, |lane| {
+            let header = self.step_header()?;
+            return self.with_step_header(header, |lane| {
                 lane.graph_step(bucket, super::graphs::Op::Context { layer, speculative },
                     |lane| lane.context_step(layer, bucket, speculative))
             });
@@ -2379,6 +2380,7 @@ impl<'a> LocalLane<'a> {
 
     fn mla_output(&self, layer: usize, batch: cuteafd_ffi::KimiMlaBatch) -> Result<()> {
         let weights = self.layer(layer)?;
+        let step_header = self.active_step_header();
         let live = self.live_rows_ptr();
         let stream = self.stream();
         stream.device.run(|| {
@@ -2397,9 +2399,9 @@ impl<'a> LocalLane<'a> {
             let weight = weights.core("mla.output")?;
             let projection = programs.projection(weight)?;
             if weights.attention == crate::shared::placement::layers::AttentionShare::Whole {
-                projection.local_live(batch.rows, normalized, weight, scratch, batch.output, live, stream.raw)
+                projection.local_live(batch.rows, normalized, weight, scratch, batch.output, step_header, stream.raw)
             } else {
-                let partial = projection.core_live(batch.rows, normalized, weight, scratch, live, stream.raw)?;
+                let partial = projection.core_live(batch.rows, normalized, weight, scratch, step_header, stream.raw)?;
                 retain_partial_live(&programs.narrow, partial, batch.output, batch.rows, 7168, live, stream.raw)
             }
         })
@@ -2466,14 +2468,14 @@ impl<'a> LocalLane<'a> {
     fn compact_projection(&self, layer: usize, name: &str, rows: usize, input: CuteafdDeviceBuffer,
         output: CuteafdDeviceBuffer) -> Result<()> {
         let weights = self.layer(layer)?;
-        let live = self.live_rows_ptr();
+        let step_header = self.active_step_header();
         if weights.native.contains_key(name) {
             return self.native_projection(layer, name, rows, input, output);
         }
         let programs = self.programs.core.as_ref().context("Kimi compact programs not resolved")?;
         let scratch = self.lane.core.as_ref().context("Kimi trellis scratch not admitted")?;
         let weight = weights.core(name)?;
-        programs.projection(weight)?.local_live(rows, input, weight, scratch, output, live, self.stream().raw)
+        programs.projection(weight)?.local_live(rows, input, weight, scratch, output, step_header, self.stream().raw)
     }
 
     fn capture_site(&self, layer: usize, kind: &str, rows: usize) -> Result<serde_json::Value> {
@@ -2496,6 +2498,7 @@ impl<'a> LocalLane<'a> {
         let input=self.plane("normalized",rows,7168)?;
         let normalized=self.lane.buffer("K6 normalized")?;
         let shape=self.attention.context("Kimi attention metadata not staged")?;
+        let step_header = self.active_step_header();
         let live = self.live_rows_ptr();
         let stream=self.stream();
         stream.device.run(|| {
@@ -2522,12 +2525,12 @@ impl<'a> LocalLane<'a> {
                     } else {
                         let scratch = self.lane.core.as_ref().context("Kimi trellis scratch not admitted")?;
                         let projected = |name| programs.projected(weights.core(name)?, scratch);
-                        // SAFETY: `live` is null or the lane's admitted persistent `DECODE_STEP_HEADER`
+                        // SAFETY: `step_header` is `None` or the lane's admitted persistent `DECODE_STEP_HEADER`
                         // on `stream.device`, disjoint from writable KDA core buffers.
                         unsafe {
                             super::core_runtime::live_kda_projected(recurrence,
                                 [projected("kda.q")?,projected("kda.k")?,projected("kda.v")?,projected("kda.gate")?],
-                                programs.grouped(weights.core("kda.q")?),core_weights,batch,live,stream.raw)?;
+                                programs.grouped(weights.core("kda.q")?),core_weights,batch,step_header,stream.raw)?;
                         }
                     }
                     "kda.output"
@@ -2564,9 +2567,9 @@ impl<'a> LocalLane<'a> {
             let weight=weights.core(output_name)?;
             let projection=programs.projection(weight)?;
             if weights.attention==crate::shared::placement::layers::AttentionShare::Whole {
-                projection.local_live(rows,normalized,weight,scratch,output,live,stream.raw)?;
+                projection.local_live(rows,normalized,weight,scratch,output,step_header,stream.raw)?;
             } else {
-                let partial=projection.core_live(rows,normalized,weight,scratch,live,stream.raw)?;
+                let partial=projection.core_live(rows,normalized,weight,scratch,step_header,stream.raw)?;
                 retain_partial_live(&programs.narrow,partial,output,rows,7168,live,stream.raw)?;
             }
             Ok(output)
@@ -2578,23 +2581,24 @@ impl<'a> LocalLane<'a> {
         let scratch=self.lane.core.as_ref().context("K6 scratch not admitted")?;
         let projected=|name|programs.projected(weights.core(name)?,scratch);
         let output=self.ffn_result(layer,rows)?;
+        let step_header = self.active_step_header();
         let live = self.live_rows_ptr();
         self.stream().device.run(|| {
             if self.kda.heads() == 96 {
-                // SAFETY: `live` is null or the lane's admitted persistent `DECODE_STEP_HEADER`
+                // SAFETY: `step_header` is `None` or the lane's admitted persistent `DECODE_STEP_HEADER`
                 // on this lane's device, disjoint from writable FFN buffers.
                 unsafe {
                     super::core_runtime::live_ffn_projected_local(projected("ffn.gate")?,projected("ffn.up")?,projected("ffn.down")?,
                         &programs.situ,&programs.copy,rows,self.plane("normalized",rows,7168)?,self.lane.buffer("K6 FFN gate")?,
-                        self.lane.buffer("K6 FFN up")?,self.lane.buffer("gate-up")?,self.lane.buffer("activated")?,output,live,self.stream().raw)?;
+                        self.lane.buffer("K6 FFN up")?,self.lane.buffer("gate-up")?,self.lane.buffer("activated")?,output,step_header,self.stream().raw)?;
                 }
             } else {
-                // SAFETY: `live` is null or the lane's admitted persistent `DECODE_STEP_HEADER`
+                // SAFETY: `step_header` is `None` or the lane's admitted persistent `DECODE_STEP_HEADER`
                 // on this lane's device, disjoint from writable FFN buffers.
                 let partial=unsafe {
                     super::core_runtime::live_ffn_projected(projected("ffn.gate")?,projected("ffn.up")?,projected("ffn.down")?,
                         &programs.situ,&programs.copy,rows,self.plane("normalized",rows,7168)?,self.lane.buffer("K6 FFN gate")?,
-                        self.lane.buffer("K6 FFN up")?,self.lane.buffer("gate-up")?,self.lane.buffer("activated")?,live,self.stream().raw)?
+                        self.lane.buffer("K6 FFN up")?,self.lane.buffer("gate-up")?,self.lane.buffer("activated")?,step_header,self.stream().raw)?
                 };
                 retain_partial_live(&programs.narrow,partial,output,rows,7168,live,self.stream().raw)?;
             }
@@ -2786,8 +2790,8 @@ impl<'a> LocalLane<'a> {
     /// partial can become the next fused residual's delta.
     pub(crate) fn ffn(&mut self, layer: usize, rows: usize, speculative: bool) -> Result<CuteafdDeviceBuffer> {
         if let Some(bucket) = self.decode_bucket_for(rows)? {
-            let live_ptr = self.step_header_ptr()?;
-            self.with_live_rows_ptr(live_ptr, |lane| {
+            let header = self.step_header()?;
+            self.with_step_header(header, |lane| {
                 lane.graph_step_mode(bucket, super::graphs::Op::Ffn(layer), speculative, |lane| {
                     if lane.cfg.dense[layer] { lane.residual_body(MixSite::Ffn(layer), bucket)?; }
                     lane.ffn_body(layer, bucket)

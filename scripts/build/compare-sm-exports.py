@@ -549,6 +549,14 @@ def opt_in_jobs(scope="all"):
     result.append(("exl3-compact-ernie55f-k45-mul1", "package_exl3_aot.py",
                    ["--geometry", "ernie55f", "--capacities", EXL3_CAPACITIES,
                     "--bits", "4,5", "--compact-companions", "--codebook", "mul1"]))
+    result.append(("ling3", "export_b12x_dsv4_aot.py",
+                   ["--geometry", "ling3", "--decode-rows", "64", "--prefill-rows", "4096",
+                    "--max-context", "1048576", "--live-rows", "ling3"]))
+    result.append(("ling32", "export_b12x_dsv4_aot.py",
+                   ["--geometry", "ling32", "--decode-rows", "64", "--prefill-rows", "4096",
+                    "--max-context", "1048576", "--live-rows", "ling3"]))
+    result.append(("ling3-census", "export_b12x_ling3_aot.py",
+                   ["--tp", "1,2", "--census-profile"]))
     return result
 
 

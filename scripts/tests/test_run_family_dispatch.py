@@ -813,6 +813,11 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
                   json.loads((ROOT / "rust/crates/cuteafd-daemon/src/families/muse_spark/fixtures"
                               "/drafters/nvidia.json").read_text()),
                   "22e2669e4c60689f9bff0749a34d9d8e59ce7cd6")
+    if model == "Qwen/Qwen4-35B-A3B-FP8" and not (hf / "hub/models--RadixArk--Qwen4-35B-A3B-Dflash2").exists():
+        _snapshot(hf, "RadixArk/Qwen4-35B-A3B-Dflash2",
+                  json.loads((ROOT / "rust/crates/cuteafd-loader/tests/fixtures"
+                              "/qwen4_dflash2_config.json").read_text()),
+                  "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8")
     if family_config.get("model_type") == "glm5_next" and (extra_env or {}).get("STUB_REAL_PLANNER"):
         # Split DFlash admission reads the draft config and tensor headers.
         cache = "models--incoai--GLM-5.3-Flash-DFlash2"
@@ -1299,7 +1304,11 @@ deployment = dict(encoder=report.get("encoder"), audio_encoder=report.get("audio
     replay_records=report.get("replay_records"), spark_roles=roles, version=1, family=family, executable=family != "qwen3_5" and placement_ready, wip_launchable=placement_ready, rtx_gpus=gpus, spark_ranks=ranks,
     topology=dict(tp=expert_world), peers=peers,
     speculator=("mtp" if config.get("text_config", config).get("mtp_num_hidden_layers", 0) > 0
-        else "off") if family == "qwen4" and value("--speculator") == "auto" else value("--speculator", "off"), prefill_unit_rows=unit, prefill_waves=waves, prefill_span_rows=span, prefill_reserve_rows=8192, decode_lanes=decode_lanes, decode_rows=decode_rows,
+        else "off") if family == "qwen4" and value("--speculator") == "auto" else
+        # Qwen4 MoE auto: one MTP layer on the qualified 1 RTX / no-Spark-expert layout (#551).
+        ("mtp" if config.get("text_config", config).get("mtp_num_hidden_layers", 0) == 1 and gpus == 1
+         and expert_world == 0 else "off") if family == "qwen4_moe" and value("--speculator") == "auto"
+        else value("--speculator", "off"), prefill_unit_rows=unit, prefill_waves=waves, prefill_span_rows=span, prefill_reserve_rows=8192, decode_lanes=decode_lanes, decode_rows=decode_rows,
     admission=dict(kv_pool_size=value("--kv-pool-size"), memory_policy={}),
     spark_admission="coordinator_authoritative",
     launch=dict(family=family, first_expert_layer=int(first), last_expert_layer=None if last == "-1" else int(last)),
@@ -1307,6 +1316,9 @@ deployment = dict(encoder=report.get("encoder"), audio_encoder=report.get("audio
     memory_layout=dict(devices=[dict(kind="rtx", index=i, items=[dict(category="weights", bytes=int(os.environ["STUB_PLAN_RTX_BYTES"])),
                                                                  dict(category="kv", bytes=64 << 30)]) for i in range(gpus)] +
                                [dict(kind="spark", index=role["rank"], capacity_bytes=spark_capacity, worker_budget_bytes=spark_capacity, items=[]) for role in roles]))
+if family == "qwen4_moe" and value("--speculator") == "auto":
+    # Qwen4 MoE resolves auto from the checkpoint; the depth follows the resolved drafter.
+    args[args.index("--speculator") + 1] = deployment["speculator"]
 deployment["resolved_settings"] = fake_resolved_settings(args, family, expert_world)
 if family == "glm5_flash":
     deployment["replay_records"] = report["replay_records"] = deployment["resolved_settings"]["replay_records"]["value"]
@@ -3117,6 +3129,39 @@ def test_qwen_bucket_mode_and_packing_reach_plan_and_serve(tmp_path, family, mod
         if family == "qwen4_moe":
             assert _kv_flag(command, "--embedding-placement") == "gpu"
 
+QWEN_MOE_1RTX_LOCAL = "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n"
+QWEN_MOE_2RTX_LOCAL = "RTX_GPUS=2\nCOORDINATOR_GPUS=0,1\nATTENTION_PLACEMENT=layers\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n"
+QWEN_MOE_1RTX_SPARKS = "RTX_GPUS=1\nSPARK_COUNT=6\nEXPERT_BACKEND=spark\nRTX_EXPERT_LAYERS=0\n"
+
+
+@pytest.mark.parametrize("layout,gpus,configured,mtp_layers,expected", [
+    (QWEN_MOE_1RTX_LOCAL, (0,), "", 1, "mtp"),
+    (QWEN_MOE_1RTX_LOCAL, (0,), "SPECULATOR=auto\n", 1, "mtp"),
+    (QWEN_MOE_1RTX_LOCAL, (0,), "", 0, "off"),
+    (QWEN_MOE_1RTX_LOCAL, (0,), "", 2, "off"),
+    (QWEN_MOE_1RTX_LOCAL, (0,), "SPECULATOR=off\n", 1, "off"),
+    (QWEN_MOE_2RTX_LOCAL, (0, 1), "", 1, "off"),
+    (QWEN_MOE_1RTX_SPARKS, (0,), "", 1, "off"),
+])
+def test_qwen_moe_auto_speculator_follows_checkpoint_mtp(tmp_path, layout, gpus, configured, mtp_layers, expected):
+    """Qwen4 MoE auto drafts with native MTP only on the qualified 1 RTX / no-Spark layout and a
+    single-MTP-layer checkpoint (#551); 2x RTX and Spark-expert layouts stay off until qualified."""
+    config = _qwen4_moe_config()
+    config["text_config"]["mtp_num_hidden_layers"] = mtp_layers
+    keys = layout + "VISION=off\n" + configured
+    result = _family_launch_result(tmp_path, config, "Qwen/Qwen4-35B-A3B-FP8", keys,
+                                   physical_gpus=gpus, root_launcher=True)
+    assert result.returncode == 0, result.stderr
+    plan = shlex.split(next(line for line in result.stderr.splitlines()
+                            if "cuteafd plan" in line and "--deployment" in line))
+    serve = shlex.split(next(line for line in result.stderr.splitlines() if "serve-qwen4 --snapshot" in line))
+    assert plan[plan.index("--speculator") + 1] == ("off" if "SPECULATOR=off" in configured else "auto"), plan
+    if expected == "mtp":
+        assert serve[serve.index("--mtp") + 1] == "3", serve
+    else:
+        assert "--mtp" not in serve, serve
+
+
 def test_qwen_moe_host_embedding_is_still_unqualified(tmp_path):
     keys = ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=off\n"
             "VISION=off\nEMBEDDING=host\n")
@@ -3124,6 +3169,24 @@ def test_qwen_moe_host_embedding_is_still_unqualified(tmp_path):
                                    keys, root_launcher=True)
     assert result.returncode != 0
     assert "Qwen4 MoE requires device token embedding" in result.stderr
+
+def test_qwen_moe_dflash2_is_an_explicit_pinned_drafter(tmp_path):
+    keys = "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nVISION=off\n"
+    result = _family_launch_result(tmp_path / "dflash2", _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
+                                   keys + "SPECULATOR=dflash2\n", root_launcher=True)
+    assert result.returncode == 0, result.stderr
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    serve = next(line for line in result.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
+    pinned = "models--RadixArk--Qwen4-35B-A3B-Dflash2/snapshots/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8"
+    assert _kv_flag(plan, "--drafter-snapshot").endswith(pinned)
+    assert _kv_flag(serve, "--draft").endswith(pinned)
+    assert _kv_flag(serve, "--mtp") in (None, "0")
+    # The automatic choice stays off, and never loads the drafter.
+    auto = _family_launch_result(tmp_path / "auto", _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
+                                 keys, root_launcher=True)
+    assert auto.returncode == 0, auto.stderr
+    assert not any("--draft " in line for line in auto.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
+
 
 def test_qwen_moe_auto_encoder_fallback_keeps_exact_graph_owner(tmp_path):
     config = _qwen4_moe_config()

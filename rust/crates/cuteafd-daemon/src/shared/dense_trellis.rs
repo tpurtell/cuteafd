@@ -729,17 +729,18 @@ impl<'a> Projection<'a> {
     }
     /// [`Self::core_into_live`] into the scratch accumulator, which it returns.
     pub(crate) fn core_live(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
-        live_rows_ptr:*const u32,stream:*mut c_void)->Result<Buffer> {
+        step_header:Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>,stream:*mut c_void)->Result<Buffer> {
         let accumulator=scratch.buffers(input,weights).accumulator;
-        self.core_into_live(rows,input,weights,scratch,accumulator,live_rows_ptr,stream)?;
+        self.core_into_live(rows,input,weights,scratch,accumulator,step_header,stream)?;
         Ok(accumulator)
     }
     /// Zero-waste [`Self::core_into`]: the F32 core written straight into a caller-owned plane at
-    /// bucket `rows`, bounded by `*live_rows_ptr` (fused K8 live, else the non-fused live chain).
-    /// A null `live_rows_ptr` is [`Self::core_into`].
+    /// bucket `rows`, bounded by `step_header` (fused K8 live, else 1-stripe `<=64` or 2-stripe
+    /// `65..=128` non-fused live chain). `None` is [`Self::core_into`]; `Some(header)` fails closed
+    /// if no live route covers `rows`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn core_into_live(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
-        accumulator:Buffer,live_rows_ptr:*const u32,stream:*mut c_void)->Result<()> {
+        accumulator:Buffer,step_header:Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>,stream:*mut c_void)->Result<()> {
         ensure!(rows>0 && rows<=scratch.rows,"trellis scratch live-row ceiling");
         let policy=self.program.policy();
         let side=match weights.side {cuteafd_loader::formats::dense_trellis::TrellisSide::Output=>1,
@@ -748,7 +749,7 @@ impl<'a> Projection<'a> {
             && codebook(weights)==policy.codebook && weights.bits==policy.bits
             && accumulator.bytes>=rows*policy.output*4,"trellis F32 core destination geometry/width/codebook");
         let b=DenseTrellisBuffers{accumulator,..scratch.buffers(input,weights)};
-        self.program.core_live(rows,b,live_rows_ptr,stream)?;Ok(())
+        self.program.core_live(rows,b,step_header,stream)?;Ok(())
     }
     /// `*_live` programs a bucketed graph launching this projection's `route` at up to `rows`
     /// lacks (empty when the fused K8 or non-fused live chain covers it).
@@ -757,7 +758,7 @@ impl<'a> Projection<'a> {
         self.program.missing_live(route,rows)
     }
     pub(crate) fn local_live(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
-        output:Buffer,live_rows_ptr:*const u32,stream:*mut c_void)->Result<()> {
+        output:Buffer,step_header:Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>,stream:*mut c_void)->Result<()> {
         ensure!(rows>0 && rows<=scratch.rows,"K6 scratch live-row ceiling");
         let policy=self.program.policy();
         let side=match weights.side {cuteafd_loader::formats::dense_trellis::TrellisSide::Output=>1,
@@ -767,7 +768,7 @@ impl<'a> Projection<'a> {
             && codebook(weights)==policy.codebook && weights.bits==policy.bits,
             "trellis projection and resident weight geometry/width/codebook differ");
         let b=scratch.buffers(input,weights);
-        self.program.local_live(rows,b,output,live_rows_ptr,stream)?;Ok(())
+        self.program.local_live(rows,b,output,step_header,stream)?;Ok(())
     }
     /// Rank-local core + `H128/svh` egress for an input-split projection whose
     /// caller sums each rank's BF16 partial through a later FFN exchange.
@@ -778,13 +779,18 @@ impl<'a> Projection<'a> {
         self.program.output(rows,core,weights.svh.buffer,output,stream)?;Ok(())
     }
     /// Zero-waste [`Self::local_partial`]: [`Self::core_live`] then the live H128/svh egress
-    /// ([`DenseTrellisDispatch::output_live`]); `rows` is the bucket, `*live_rows_ptr` the bound.
+    /// ([`DenseTrellisDispatch::output_live`]); `rows` is the bucket, `step_header` the bound.
+    /// Delegates egress preflight (configured output dtype, live output twin presence & row
+    /// capacity, operand non-aliasing, device match, and 16-byte `step_header` non-overlap)
+    /// to [`DenseTrellisDispatch::preflight_output_live`] BEFORE launching any core stripe.
     #[allow(clippy::too_many_arguments)]
     #[allow(dead_code)] // Bound by the family bucket rollouts (#300 W1/W2).
     pub(crate) fn local_partial_live(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
-        output:Buffer,live_rows_ptr:*const u32,stream:*mut c_void)->Result<()> {
-        let core=self.core_live(rows,input,weights,scratch,live_rows_ptr,stream)?;
-        self.program.output_live(rows,core,weights.svh.buffer,output,live_rows_ptr,stream)?;Ok(())
+        output:Buffer,step_header:Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>,stream:*mut c_void)->Result<()> {
+        let accumulator = scratch.buffers(input, weights).accumulator;
+        self.program.preflight_output_live(rows, accumulator, weights.svh.buffer, output, step_header)?;
+        let core=self.core_live(rows,input,weights,scratch,step_header,stream)?;
+        self.program.output_live(rows,core,weights.svh.buffer,output,step_header,stream)?;Ok(())
     }
     /// Whether any live route of this projection is bound; admission uses [`Self::live_covers`].
     #[allow(dead_code)] // Probed by the family bucket rollouts (#300 W1/W2).
@@ -804,8 +810,9 @@ impl<'a> Projection<'a> {
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn reduced_live(&self,add:&Bf16F32Add<'_>,rows:usize,rank0:Buffer,rank1:Buffer,reduced:Buffer,
-        weights:&CoreWeights<'_>,output:Buffer,live_rows_ptr:*const u32,stream:*mut c_void)->Result<()> {
-        self.program.reduce_output_live(add,rows,rank0,rank1,reduced,weights.svh.buffer,output,live_rows_ptr,stream)?;Ok(())
+        weights:&CoreWeights<'_>,output:Buffer,step_header:Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>,
+        stream:*mut c_void)->Result<()> {
+        self.program.reduce_output_live(add,rows,rank0,rank1,reduced,weights.svh.buffer,output,step_header,stream)?;Ok(())
     }
 }
 
@@ -1019,6 +1026,292 @@ mod upload_tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn local_partial_live_preflight_fails_closed_before_core_launch() -> Result<()> {
+        use cuteafd_ffi::{
+            dense_trellis::TrellisRoute,
+            native_library_lifetime_fixture::Fixture,
+            DecodeStepHeaderDeviceRef,
+        };
+        use cuteafd_loader::formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook};
+        use serde_json::json;
+
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        fixture.strict_device_free(&library, true)?;
+
+        let (k, n, cap) = (128usize, 256usize, 64usize);
+        let ptrs = |names: &[&str], live: bool| {
+            names
+                .iter()
+                .copied()
+                .chain(live.then_some("live_rows_ptr"))
+                .map(|p| json!({"name": p}))
+                .collect::<Vec<_>>()
+        };
+        let geom = |mut g: serde_json::Value, live: bool| {
+            if live {
+                g["live_rows"] = json!(true);
+            }
+            g
+        };
+
+        let device = Device { library: &library, id: 0 };
+        let input = Allocation::new(device, cap * k * 2, crate::shared::memory::TEST)?;
+        device.run(|| library.copy_h2d(input.buffer, &7u32.to_ne_bytes()))?;
+        let out_bf16 = Allocation::new(device, cap * n * 2, crate::shared::memory::TEST)?;
+        let out_f32 = Allocation::new(device, cap * n * 4, crate::shared::memory::TEST)?;
+        let hdr_alloc = Allocation::new(device, 16, crate::shared::memory::TEST)?;
+        let clear = |b: Buffer| Buffer { flags: 0, ..b };
+        let step_header = DecodeStepHeaderDeviceRef::from_buffer(clear(hdr_alloc.buffer))?;
+
+        for (out_dtype_name, dtype) in [("bf16", TrellisDType::Bf16), ("f32", TrellisDType::F32)] {
+            let mk_in = |live: bool| {
+                json!({
+                    "name": if live { "dense_trellis_k6_in_live" } else { "dense_trellis_k6_in" },
+                    "capacity_rows": 4096,
+                    "pointers": ptrs(&["input", "suh", "rotated", "input_block_scales"], live),
+                    "scalars": [{"type": "int32"}, {"type": "int32"}],
+                    "scratch_bytes_at_capacity": {},
+                    "geometry": geom(json!({"features": k, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": 4096}), live),
+                })
+            };
+            let mk_core = |live: bool, rows: usize| {
+                json!({
+                    "name": if live { "dense_trellis_k6_core_live" } else { "dense_trellis_k6_core" },
+                    "capacity_rows": rows,
+                    "pointers": ptrs(&["rotated_inputs", "payload", "input_block_scales", "partial", "output"], live),
+                    "scalars": [{"type": "int32"}, {"type": "int32"}, {"type": "int32"}],
+                    "scratch_bytes_at_capacity": {"partial": rows * n * 4},
+                    "geometry": geom(json!({
+                        "abi_version": 1, "input_features": k, "output_features": n, "bits": 6,
+                        "codebook": "mcg", "sharded_side": 2, "rotation_count": 1, "max_rows": rows,
+                        "split_k_blocks": 8, "splits": 1, "input_dtype": "bf16", "ctas_per_sm": 4,
+                        "decode_route_thresholds": [8, 16, 32, 48],
+                    }), live),
+                })
+            };
+            let mk_out = |name: &str, live: bool, rows: usize| {
+                json!({
+                    "name": name,
+                    "capacity_rows": rows,
+                    "pointers": ptrs(&["input", "svh", "output"], live),
+                    "scalars": [{"type": "int32"}, {"type": "int32"}],
+                    "scratch_bytes_at_capacity": {},
+                    "geometry": geom(json!({"features": n, "output_dtype": out_dtype_name, "max_rows": rows}), live),
+                })
+            };
+            let entries = vec![
+                mk_in(false),
+                mk_core(false, 4096),
+                mk_out("dense_trellis_k6_out", false, 4096),
+                mk_in(true),
+                mk_core(true, 64),
+                mk_out("dense_trellis_k6_out_live", true, 4096),
+                mk_out("dense_trellis_k6_out_live_narrow", true, 16),
+            ];
+            let policy = json!({
+                "shape": "fixture_partial", "input_features": k, "output_features": n,
+                "sharded_side": 2, "bits": 6, "codebook": "mcg",
+                "native_input": "in", "native_program": "core", "output_program": "out",
+            });
+            let manifest = json!({
+                "families": {"dense_trellis_k6": {"abi_version": 1, "row_policies": [policy]}},
+                "programs": entries,
+            });
+            fixture.register_programs(&library, &entries)?;
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("PROGRAMS.json");
+            std::fs::write(&path, serde_json::to_vec(&manifest)?)?;
+            let programs = library.programs()?.with_manifest(&path)?;
+
+            let mut proj_missing_out =
+                Projection::load_geometry_bits_base_only(&programs, k, n, 2, 6, "mcg", cap, dtype)?;
+            assert!(proj_missing_out.bind_live(&programs, TrellisRoute::Core, &[1, 16, 32, 64], false).is_empty());
+
+            let mut proj_narrow_out =
+                Projection::load_geometry_bits_base_only(&programs, k, n, 2, 6, "mcg", cap, dtype)?;
+            assert!(proj_narrow_out.bind_live(&programs, TrellisRoute::Core, &[1, 16, 32, 64], false).is_empty());
+            proj_narrow_out
+                .program
+                .bind_output_live_for_test(&programs, "dense_trellis_k6_out_live_narrow")?;
+
+            let mut proj_full =
+                Projection::load_geometry_bits_base_only(&programs, k, n, 2, 6, "mcg", cap, dtype)?;
+            assert!(proj_full.bind_live(&programs, TrellisRoute::Core, &[1, 16, 32, 64], true).is_empty());
+
+            let mut scratch = ProjectionLayout::new(&proj_full.program, cap)?
+                .allocate_packed(device, crate::shared::memory::TEST)?;
+            device.run(|| library.copy_h2d(scratch.buffers["accumulator"], &7u32.to_ne_bytes()))?;
+            let table_word = (scratch.buffers["rotated"].ptr as usize as u32).max(1);
+            for (idx, tag) in [b'I', b'C', b'O', b'i', b'c', b'o', b'n'].into_iter().enumerate() {
+                let ready = if tag == b'C' || tag == b'c' { table_word } else { 7 };
+                fixture.register_reply(&library, idx as u32, ready, tag)?;
+            }
+            for buf in scratch.buffers.values_mut() {
+                buf.flags = 0;
+            }
+            let mut weights = CoreWeights {
+                payload: Allocation::new(device, k * n * 6 / 8, crate::shared::memory::TEST)?,
+                suh: Allocation::new(device, k * 2, crate::shared::memory::TEST)?,
+                svh: Allocation::new(device, n * 2, crate::shared::memory::TEST)?,
+                shape: [n, k],
+                side: TrellisSide::Input,
+                bits: 6,
+                codebook: Exl3Codebook::Mcg,
+            };
+            let saved_flags = (
+                weights.payload.buffer.flags,
+                weights.suh.buffer.flags,
+                weights.svh.buffer.flags,
+            );
+            weights.payload.buffer.flags = 0;
+            weights.suh.buffer.flags = 0;
+            weights.svh.buffer.flags = 0;
+
+            let valid_out = clear(if dtype == TrellisDType::F32 { out_f32.buffer } else { out_bf16.buffer });
+            let acc_buf = scratch.buffers(clear(input.buffer), &weights).accumulator;
+
+            let assert_zero_launch_err =
+                |proj: &Projection<'_>, rows: usize, out: Buffer, hdr: Option<DecodeStepHeaderDeviceRef>, label: &str| {
+                    let before = fixture.events().unwrap().len();
+                    let err = proj.local_partial_live(
+                        rows,
+                        clear(input.buffer),
+                        &weights,
+                        &scratch,
+                        out,
+                        hdr,
+                        std::ptr::null_mut(),
+                    );
+                    assert!(err.is_err(), "{out_dtype_name} {label}: must fail closed");
+                    assert_eq!(
+                        fixture.events().unwrap().len(),
+                        before,
+                        "{out_dtype_name} {label}: invalid egress must fail BEFORE any core launch"
+                    );
+                };
+
+            // 1. Missing live output twin -> 0 launches.
+            assert_zero_launch_err(&proj_missing_out, 32, valid_out, Some(step_header), "missing_output_live");
+
+            // 2. Undersized live output twin (capacity 16 < requested 32) -> 0 launches; rows=16 succeeds.
+            assert_zero_launch_err(&proj_narrow_out, 32, valid_out, Some(step_header), "undersized_output_live");
+            let before = fixture.events()?.len();
+            proj_narrow_out.local_partial_live(
+                16,
+                clear(input.buffer),
+                &weights,
+                &scratch,
+                valid_out,
+                Some(step_header),
+                std::ptr::null_mut(),
+            )?;
+            let got: String = fixture.events()?[before..]
+                .chars()
+                .filter(|c| matches!(c, 'I' | 'C' | 'O' | 'i' | 'c' | 'o' | 'n'))
+                .collect();
+            assert_eq!(got, "icn", "{out_dtype_name} narrow_output_live_at_16");
+
+            // 3. Wrong dtype buffer size: passing a BF16-sized output buffer (`rows * n * 2`)
+            //    to an F32 projection (or any short output buffer) must fail closed before core launch.
+            let short_out = Buffer {
+                bytes: if dtype == TrellisDType::F32 { 32 * n * 2 } else { 32 * n * 2 - 16 },
+                ..valid_out
+            };
+            assert_zero_launch_err(&proj_full, 32, short_out, Some(step_header), "wrong_dtype_or_short_output");
+            assert_zero_launch_err(&proj_full, 32, short_out, None, "wrong_dtype_exact_none");
+
+            // 4. Egress operand aliasing (`output` overlapping `accumulator` or `svh`) -> 0 launches.
+            assert_zero_launch_err(
+                &proj_full,
+                32,
+                Buffer { ptr: acc_buf.ptr, ..valid_out },
+                Some(step_header),
+                "output_aliases_accumulator",
+            );
+            assert_zero_launch_err(
+                &proj_full,
+                32,
+                Buffer { ptr: weights.svh.buffer.ptr, ..valid_out },
+                Some(step_header),
+                "output_aliases_svh",
+            );
+
+            // 5. Egress overlap with 16-byte `step_header` (`output`, `svh`, `accumulator` start/tail) -> 0 launches.
+            for (label, target) in [
+                ("output", valid_out),
+                ("svh", weights.svh.buffer),
+                ("accumulator", acc_buf),
+            ] {
+                let start = target.ptr as usize;
+                let tail = start + target.bytes - 16;
+                for bad_addr in [start, tail] {
+                    let bad_hdr = DecodeStepHeaderDeviceRef::from_buffer(Buffer {
+                        ptr: bad_addr as *mut c_void,
+                        bytes: 16,
+                        device_id: 0,
+                        flags: 0,
+                    })?;
+                    assert_zero_launch_err(
+                        &proj_full,
+                        32,
+                        valid_out,
+                        Some(bad_hdr),
+                        &format!("header_overlaps_{label}_{bad_addr:#x}"),
+                    );
+                }
+            }
+
+            // 6. Egress device mismatch -> 0 launches.
+            assert_zero_launch_err(
+                &proj_full,
+                32,
+                Buffer { device_id: 1, ..valid_out },
+                Some(step_header),
+                "output_device_mismatch",
+            );
+
+            // 7. Valid live and exact calls launch `ico` and `ICO` respectively.
+            let before = fixture.events()?.len();
+            proj_full.local_partial_live(
+                32,
+                clear(input.buffer),
+                &weights,
+                &scratch,
+                valid_out,
+                Some(step_header),
+                std::ptr::null_mut(),
+            )?;
+            let got: String = fixture.events()?[before..]
+                .chars()
+                .filter(|c| matches!(c, 'I' | 'C' | 'O' | 'i' | 'c' | 'o'))
+                .collect();
+            assert_eq!(got, "ico", "{out_dtype_name} valid_live");
+
+            let before = fixture.events()?.len();
+            proj_full.local_partial_live(
+                32,
+                clear(input.buffer),
+                &weights,
+                &scratch,
+                valid_out,
+                None,
+                std::ptr::null_mut(),
+            )?;
+            let got: String = fixture.events()?[before..]
+                .chars()
+                .filter(|c| matches!(c, 'I' | 'C' | 'O' | 'i' | 'c' | 'o'))
+                .collect();
+            assert_eq!(got, "ICO", "{out_dtype_name} valid_exact");
+
+            (weights.payload.buffer.flags, weights.suh.buffer.flags, weights.svh.buffer.flags) = saved_flags;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1035,15 +1328,15 @@ mod core_into_live_tests {
         };
         let core_live = body("core_live");
         assert!(core_live.contains("let accumulator=scratch.buffers(input,weights).accumulator;"));
-        assert!(core_live.contains("self.core_into_live(rows,input,weights,scratch,accumulator,live_rows_ptr,stream)?;"));
+        assert!(core_live.contains("self.core_into_live(rows,input,weights,scratch,accumulator,step_header,stream)?;"));
         assert!(!core_live.contains("self.program."), "core_live must not launch on its own");
         let into = body("core_into_live");
         assert!(into.contains("DenseTrellisBuffers{accumulator,..scratch.buffers(input,weights)}"));
-        assert!(into.contains("self.program.core_live(rows,b,live_rows_ptr,stream)"));
+        assert!(into.contains("self.program.core_live(rows,b,step_header,stream)"));
         assert!(into.contains("accumulator.bytes>=rows*policy.output*4"));
         // The input-split partial egress is the same live core plus the live output twin.
         let partial = body("local_partial_live");
-        assert!(partial.contains("let core=self.core_live(rows,input,weights,scratch,live_rows_ptr,stream)?;"));
-        assert!(partial.contains("self.program.output_live(rows,core,weights.svh.buffer,output,live_rows_ptr,stream)"));
+        assert!(partial.contains("let core=self.core_live(rows,input,weights,scratch,step_header,stream)?;"));
+        assert!(partial.contains("self.program.output_live(rows,core,weights.svh.buffer,output,step_header,stream)"));
     }
 }

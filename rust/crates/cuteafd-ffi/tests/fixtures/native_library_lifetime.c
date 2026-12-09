@@ -128,6 +128,28 @@ static int record_program_loads;
 static uint8_t program_loaded[FIXTURE_PROGRAM_CAPACITY];
 static int program_load_fail_status[FIXTURE_PROGRAM_CAPACITY];
 static int program_load_fail_device[FIXTURE_PROGRAM_CAPACITY];
+enum { FIXTURE_LAUNCH_CAPACITY = 256, FIXTURE_LAUNCH_MAX_PTRS = 24, FIXTURE_LAUNCH_MAX_SCALARS = 8 };
+struct fixture_launch_record {
+    uint32_t index;
+    uint32_t nptrs;
+    uint32_t nscalars;
+    uint32_t _pad;
+    uint64_t ptrs[FIXTURE_LAUNCH_MAX_PTRS];
+    uint64_t scalars[FIXTURE_LAUNCH_MAX_SCALARS];
+};
+static int record_program_launches;
+static uint32_t recorded_launch_count;
+static struct fixture_launch_record recorded_launches[FIXTURE_LAUNCH_CAPACITY];
+void fixture_record_program_launches(void) {
+    record_program_launches = 1;
+    recorded_launch_count = 0;
+}
+uint32_t fixture_program_launch_count(void) { return recorded_launch_count; }
+int fixture_program_launch_record(uint32_t at, struct fixture_launch_record *out) {
+    if (at >= recorded_launch_count || !out) return 1;
+    memcpy(out, &recorded_launches[at], sizeof(*out));
+    return 0;
+}
 void fixture_record_program_loads(void) {
     record_program_loads = 1;
     memset(program_loaded, 0, sizeof(program_loaded));
@@ -187,6 +209,19 @@ int cuteafd_dsv4_program_launch(uint32_t index, void **ptrs, const uint64_t *sca
     (void)stream;
     if (index >= draft_program_count || !program_replies[index].ready || !ptrs || !ptrs[0]
             || !scalars || !scalars[0] || *(uint32_t *)ptrs[0] != program_replies[index].ready) return 1;
+    if (record_program_launches && recorded_launch_count < FIXTURE_LAUNCH_CAPACITY) {
+        struct fixture_launch_record *rec = &recorded_launches[recorded_launch_count++];
+        memset(rec, 0, sizeof(*rec));
+        rec->index = index;
+        uint32_t np = draft_programs[index].pointers;
+        if (np > FIXTURE_LAUNCH_MAX_PTRS) np = FIXTURE_LAUNCH_MAX_PTRS;
+        uint32_t ns = draft_programs[index].scalars;
+        if (ns > FIXTURE_LAUNCH_MAX_SCALARS) ns = FIXTURE_LAUNCH_MAX_SCALARS;
+        rec->nptrs = np;
+        rec->nscalars = ns;
+        for (uint32_t i = 0; i < np; ++i) rec->ptrs[i] = (uint64_t)(uintptr_t)ptrs[i];
+        for (uint32_t i = 0; i < ns; ++i) rec->scalars[i] = scalars[i];
+    }
     event(program_replies[index].event);
     return 0;
 }

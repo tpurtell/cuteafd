@@ -315,7 +315,8 @@ impl<'a> GlmEngine<'a> {
         let retained = w.core_rows.as_ref().context("GLM K6 retained core rows")?;
         let local = retained[usize::from(key == "down")].buffer;
         let peer = self.core_received(rank, slot(index, key == "down", lane), rows, 2)?;
-        let live_ptr = self.active_live_rows(rank);
+        let step_header = self.active_step_header(rank);
+        let live_ptr = step_header.map_or(std::ptr::null(), cuteafd_ffi::DecodeStepHeaderDeviceRef::live_rows_ptr);
         if layer.attention_native.contains_key(key) {
             return if !live_ptr.is_null() {
                 self.exchange()?.reduce_partial_narrow_on_live(
@@ -332,9 +333,9 @@ impl<'a> GlmEngine<'a> {
         let (first, second) = if rank == 0 { (local, peer) } else { (peer, local) };
         let weights = layer.core.get(key).context("GLM K6 split weights")?;
         self.on(rank, || {
-            if !live_ptr.is_null() {
+            if step_header.is_some() {
                 programs.projection(weights)?.reduced_live(&programs.add, rows,
-                    first, second, retained[2].buffer, weights, output, live_ptr, self.stream_of(rank))
+                    first, second, retained[2].buffer, weights, output, step_header, self.stream_of(rank))
             } else {
                 programs.projection(weights)?.reduced(&programs.add, rows,
                     first, second, retained[2].buffer, weights, output, self.stream_of(rank))
@@ -378,7 +379,8 @@ impl<'a> GlmEngine<'a> {
     /// `down` writes each rank's BF16 partial directly into `output` (`w.shared`).
     fn core_linear(&self, rank: usize, w: &Workspace<'_>, layer: &GlmLayer<'_>, key: &str,
         input: Buffer, output: Buffer, rows: usize, retained: Option<Buffer>) -> Result<()> {
-        let live_ptr = self.active_live_rows(rank);
+        let step_header = self.active_step_header(rank);
+        let live_ptr = step_header.map_or(std::ptr::null(), cuteafd_ffi::DecodeStepHeaderDeviceRef::live_rows_ptr);
         if let Some(weights) = layer.attention_native.get(key) {
             let output = if Self::core_split(layer, key) {
                 retained.context("GLM native split projection has no retained F32 storage")?
@@ -395,14 +397,14 @@ impl<'a> GlmEngine<'a> {
         self.on(rank, || {
             if Self::core_split(layer, key) {
                 let retained = retained.context("GLM K6 split core has no retained row storage")?;
-                if !live_ptr.is_null() {
-                    let core = projection.core_live(rows, input, weights, trellis_scratch, live_ptr, stream)?;
+                if let Some(header) = step_header {
+                    let core = projection.core_live(rows, input, weights, trellis_scratch, Some(header), stream)?;
                     // SAFETY: `core`, `retained`, and `stream` belong to this rank's active
-                    // device and outlive the ordered stream; `live_ptr` points to this rank's
-                    // persistent 4-byte aligned `DecodeStepHeader.live_rows`.
+                    // device and outlive the ordered stream; `header` owns this rank's
+                    // persistent 16-byte aligned `DecodeStepHeader`.
                     unsafe {
                         crate::shared::dense_trellis::retain_partial_live(
-                            &programs.narrow, core, retained, rows, weights.shape[0], live_ptr, stream,
+                            &programs.narrow, core, retained, rows, weights.shape[0], header.live_rows_ptr(), stream,
                         )
                     }
                 } else {
@@ -411,13 +413,13 @@ impl<'a> GlmEngine<'a> {
                         rows * weights.shape[0], stream)
                 }
             } else if weights.side == cuteafd_loader::formats::dense_trellis::TrellisSide::Input {
-                if !live_ptr.is_null() {
-                    projection.local_partial_live(rows, input, weights, trellis_scratch, output, live_ptr, stream)
+                if step_header.is_some() {
+                    projection.local_partial_live(rows, input, weights, trellis_scratch, output, step_header, stream)
                 } else {
                     projection.local_partial(rows, input, weights, trellis_scratch, output, stream)
                 }
-            } else if !live_ptr.is_null() {
-                projection.local_live(rows, input, weights, trellis_scratch, output, live_ptr, stream)
+            } else if step_header.is_some() {
+                projection.local_live(rows, input, weights, trellis_scratch, output, step_header, stream)
             } else {
                 projection.local(rows, input, weights, trellis_scratch, output, stream)
             }

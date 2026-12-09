@@ -1,5 +1,5 @@
 mod families;
-pub use families::{ergo, ernie55_flash, inkling2, inkling2_mini, lfm3, minimax_m3, qwen4, qwen4_moe, qwen_dense};
+pub use families::{ergo, ernie55_flash, inkling2, inkling2_mini, lfm3, ling3, minimax_m3, qwen4, qwen4_moe, qwen_dense};
 pub use families::glm5::glm_mla::MlaPrefillKernel;
 mod shared;
 pub use shared::{fir_strided, fir_replay, fir_history, recurrent_draft, audio, pcm_audio, dense_trellis, draft_projection, exlr8, pmul1x, pmul_k2, fp8_moe, glm_stage, mla_draft, native_attention, native_dense, native_dense_glue, peer_exchange, programs, projected_index, projected_kda, index_cache, remote_arena, vision};
@@ -13,8 +13,9 @@ pub use families::kimi_k3::{KimiMla, KimiMlaProjection, KimiMlaBatch, KimiMlaErr
 pub use families::kimi_k3_split::{KimiSplitError, KimiMlaSplit, KimiMlaRankBatch,
     KimiKdaCore, KimiKdaCoreWeights, KimiKdaCoreBatch};
 pub use shared::decode_step::{
-    live_program_name, validate_live_twin, validate_live_twin_with_scratch, DecodeStepHeader, LiveTwinScratch, LiveDecodeAbiRequirements, LiveDecodeAbiSymbol,
-    DECODE_STEP_FLAG_SPEC, LIVE_ROWS_POINTER,
+    live_program_name, validate_live_twin, validate_live_twin_with_scratch, DecodeStepHeader,
+    DecodeStepHeaderDeviceRef, LiveDecodeAbiRequirements, LiveDecodeAbiSymbol, LiveTwinScratch,
+    DECODE_STEP_FLAG_SPEC, DECODE_STEP_HEADER_STRIPE2_OFFSET, LIVE_ROWS_POINTER,
 };
 pub use shared::vocab_head::{VOCAB_HEAD_ROWS_MAX, VOCAB_HEAD_ROWS_PASS};
 pub use shared::packed_head::PackedHeadPlanes;

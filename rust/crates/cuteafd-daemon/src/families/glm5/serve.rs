@@ -198,7 +198,9 @@ pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
     let mut engine_args = args.engine.clone();
     resolve_serving_capacity(&mut engine_args, max_sequences);
     let mut engine_args = super::ResolvedEngineArgs::new(&engine_args)?;
-    size_draft_window_marks(&mut engine_args, &args.prefix, max_sequences)?;
+    let bms_marks = cuteafd_loader::placement::families::glm5::bms_mark_segment(&cfg.clone().with_kv_cache(record),
+        args.engine.layers.unwrap_or(cfg.layers));
+    size_prefix_marks(&mut engine_args, &args.prefix, max_sequences, bms_marks)?;
     let (worker_stats, max_sequences) = (stats.clone(), max_sequences);
     let policy = Policy { length: args.draft_length,
         decode_share: args.decode_share };
@@ -235,22 +237,28 @@ pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
     Ok(())
 }
 
-fn size_draft_window_marks(resolved: &mut super::ResolvedEngineArgs, prefix: &PrefixArgs,
-    max_sequences: usize) -> Result<()> {
+/// The prefix mark slots admission charges and the cache uses: one mark holds a window-ring
+/// drafter's (`--dspark`) draft windows and, on BMS pages, `bms`, one request slot's open-page
+/// staging (#419). No slots without retained snapshots or anything to mark.
+fn size_prefix_marks(resolved: &mut super::ResolvedEngineArgs, prefix: &PrefixArgs,
+    max_sequences: usize, bms: Option<cuteafd_core::BmsMarkSegment>) -> Result<()> {
     let args = &mut resolved.args;
+    if prefix.prefix_cache_entries == 0 { return Ok(()); }
     // Marks and engine admission consume the same concrete context, never the auto sentinel.
-    if args.dspark && prefix.prefix_cache_entries > 0 {
+    let draft = if args.dspark {
         let cache_format = cuteafd_core::MlaKvLayout::ml4_draft(Some(args.draft_kv_cache))?;
         let layout = cuteafd_loader::placement::families::glm5::ml4_draft_layout(&args.snapshot,
             args.draft_context_slots.unwrap_or(20), args.draft_sequences, args.max_context, 1, cache_format)?;
-        let mut rule = prefix.mark_rule(max_sequences);
-        let attention = cuteafd_loader::placement::attention::parse(&args.attention_placement)
-            .map_err(anyhow::Error::msg)?.unwrap_or(cuteafd_loader::placement::AttentionPlacement::Context);
-        rule.host = cuteafd_loader::families::glm5::host_prefix_enabled(
-            if args.split_device.is_some() { 2 } else { 1 }, attention, rule.host, rule.entries as u64);
-        args.draft_window_marks = rule
-            .slots(cuteafd_loader::placement::families::glm5::draft_window_mark_bytes(&layout)?);
-    }
+        cuteafd_loader::placement::families::glm5::draft_window_mark_bytes(&layout)?
+    } else { 0 };
+    let mark_bytes = draft + bms.map_or(0, |segment| segment.bytes());
+    if mark_bytes == 0 { return Ok(()); }
+    let mut rule = prefix.mark_rule(max_sequences);
+    let attention = cuteafd_loader::placement::attention::parse(&args.attention_placement)
+        .map_err(anyhow::Error::msg)?.unwrap_or(cuteafd_loader::placement::AttentionPlacement::Context);
+    rule.host = cuteafd_loader::families::glm5::host_prefix_enabled(
+        if args.split_device.is_some() { 2 } else { 1 }, attention, rule.host, rule.entries as u64);
+    args.prefix_mark_slots = rule.slots(mark_bytes);
     Ok(())
 }
 
@@ -513,7 +521,7 @@ impl Active<'_> {
 fn prefix_cache<'e, 'a>(engine: &'e GlmEngine<'a>, args: &PrefixArgs, _concurrency: usize)
     -> Result<(GlmPrefix<'e, 'a>, PrefixCache<HostCopyEngine<'a>>)> {
     let entries = args.prefix_cache_entries;
-    let family = GlmPrefix::new(engine, args.prefix_partial == Toggle::On, engine.draft_window_marks)?;
+    let family = GlmPrefix::new(engine, args.prefix_partial == Toggle::On, engine.prefix_mark_slots)?;
     // The host tier routes every page/mark through registered `Regions` on its owning GPU
     // (1 or 2 GPUs). A heads split keeps replicated pages on both GPUs and stays device-resident.
     let host = if engine.ranks() > 1 && !engine.context_kv() && !engine.layers_kv() {
@@ -529,8 +537,8 @@ fn prefix_cache<'e, 'a>(engine: &'e GlmEngine<'a>, args: &PrefixArgs, _concurren
     };
     let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
     let layout = family.layout();
-    // Arena slots only for a window-ring drafter's marks (the count admission charged).
-    let mark_slots = if layout.mark_bytes > 0 { engine.draft_window_marks } else { 0 };
+    // Arena slots only when snapshots carry a mark (the count admission charged).
+    let mark_slots = if layout.mark_bytes > 0 { engine.prefix_mark_slots } else { 0 };
     let config = PrefixConfig { entries, mark_slots, keep_logits: true, min_tokens: args.prefix_cache_min_tokens };
     let cache = PrefixCache::new(layout, config, host)?;
     tracing::info!(entries, page_bytes = layout.page_bytes, pages = layout.pages, host_bytes,
@@ -1683,20 +1691,20 @@ mod draft_tests {
             assert_eq!(args.engine.max_context, context, "CLI auto policy must remain intact");
             // Removing the manifest after resolution proves sizing does not resolve it again.
             std::fs::remove_file(&manifest)?;
-            size_draft_window_marks(&mut resolved, &args.prefix, args.max_sequences.unwrap())?;
-            assert!(resolved.args.draft_window_marks > 0);
-            census.push((resolved.args.max_context, resolved.args.draft_window_marks));
+            size_prefix_marks(&mut resolved, &args.prefix, args.max_sequences.unwrap(), None)?;
+            assert!(resolved.args.prefix_mark_slots > 0);
+            census.push((resolved.args.max_context, resolved.args.prefix_mark_slots));
             resolved.args.split_device = Some(1);
             resolved.args.attention_placement = "heads".into();
-            size_draft_window_marks(&mut resolved, &args.prefix, args.max_sequences.unwrap())?;
+            size_prefix_marks(&mut resolved, &args.prefix, args.max_sequences.unwrap(), None)?;
             let layout = cuteafd_loader::placement::families::glm5::ml4_draft_layout(&resolved.args.snapshot,
                 resolved.args.draft_context_slots.unwrap_or(20), resolved.args.draft_sequences,
                 resolved.args.max_context, 1, cuteafd_core::MlaKvLayout::Fp8)?;
             let mut rule = args.prefix.mark_rule(args.max_sequences.unwrap());
             rule.host = false;
-            assert_eq!(resolved.args.draft_window_marks, rule.slots(
+            assert_eq!(resolved.args.prefix_mark_slots, rule.slots(
                 cuteafd_loader::placement::families::glm5::draft_window_mark_bytes(&layout)?));
-            assert!(resolved.args.draft_window_marks > census.last().unwrap().1);
+            assert!(resolved.args.prefix_mark_slots > census.last().unwrap().1);
 
             let pool_context = crate::shared::context::pool_context("glm5", resolved.context, 524_288);
             if context == 0 { assert_eq!(pool_context?, 524_288); }

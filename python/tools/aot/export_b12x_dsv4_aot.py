@@ -506,6 +506,8 @@ MLA_KV_FAMILY_CACHES = {
     **dict.fromkeys(("kimik3", "kimik31", "kimi_split"), ("i8", "i8:i8", "i4", "i4:i8")),
     # BF16 and FP8 already ship for Hy4 and Hy4-flash. Hy4-flash SWA-512 rings take only i8 / i8:i8.
     **dict.fromkeys(("hy4f", "hy4f2", "hy4", "hy42"), ("i8", "i8:i8", "i4", "i4:i8")),
+    # Ling-3.2-flash (#503) exports all 8 MLA KV formats (bf16, fp8, i8, i8:i8, i4, i4:i8, i4m, i4m:i8).
+    **dict.fromkeys(("ling3", "ling32"), ("bf16", "i8", "i8:i8", "i4", "i4:i8", *MLA_BMS_KV_CACHES)),
 }
 # The GLM-family geometries whose BMS records (#419 stage 1) decode graphless: no `*_live` exports.
 GLM_BMS_GRAPHLESS = frozenset(("glm", "glm2", "glm_stage", "glm2_stage", "ml4", "ml42",
@@ -3079,6 +3081,7 @@ VALID_GEOMETRIES = frozenset((
     "qwen4moe", "qwen4moe_fp8",
     "hy4f", "hy4f2", "hy4", "hy42", "glm_stage", "glm2_stage", "glmf_stage",
     "glmf2_stage", "dense_trellis_k6", "kimi_split", "kimik3", "kimik31", "native_attention", "ernie55f", "lfm3",
+    "ling3", "ling32",
 ))
 
 
@@ -3364,6 +3367,8 @@ def build_worklist(args, props):
             continue  # append target standalone ops after existing families
         if name in ("qwen4moe", "qwen4moe_fp8"):
             continue  # append the opt-in MoE family after existing programs
+        if name in ("ling3", "ling32"):
+            continue  # append the opt-in Ling-3.2-flash family after existing programs
         if name == "native_experts":
             from spark_packages import native_spark_artifacts
             from b12x.moe._shared.kernels.v4_stream_pipeline import compile_v4_stream_segments_aot
@@ -3985,6 +3990,55 @@ def build_worklist(args, props):
         manifest["family_capacities"]["qwen4moe"] = {"max_context": min(args.max_context, 1048576)}
     if "kimik31" in geometries and not args.context_split_only and props.minor == 0:
         work += [("kimi_pmul1x_k2_shared", *item) for item in kimi_pmul_k2_shared_programs()]
+    ling_geoms = [name for name in ("ling3", "ling32") if name in geometries]
+    if ling_geoms:
+        if (props.major, props.minor) != (12, 0):
+            raise SystemExit("Ling-3.2-flash attention exports require the SM120 RTX coordinator")
+        from export_b12x_ling3_aot import (
+            MAX_SUPPORTED_CONTEXT as LING3_MAX_CONTEXT,
+            append_ling3_native_fp8_projections,
+            manifest_family_metadata as ling3_family_metadata,
+            normalize_kv_formats as ling3_kv_formats,
+            programs as ling3_programs,
+            require_ling3_kernels,
+            validate_export_capacities as validate_ling3_capacities,
+        )
+        try:
+            require_ling3_kernels()
+            extent = min(int(args.max_context), LING3_MAX_CONTEXT)
+            validate_ling3_capacities(
+                decode_rows=args.decode_rows,
+                prefill_rows=args.prefill_rows,
+                max_context=extent,
+            )
+        except (RuntimeError, ValueError) as exc:
+            raise SystemExit(str(exc)) from exc
+        ling_tps = tuple(1 if name == "ling3" else 2 for name in ling_geoms)
+        for index, (name, tp) in enumerate(zip(ling_geoms, ling_tps)):
+            ling_kv = ling3_kv_formats(kv_caches[name], include_bms=True)
+            manifest["families"][name] = ling3_family_metadata(
+                tp=tp, max_context=extent, kv_formats=ling_kv
+            )
+            manifest["family_capacities"][name] = {"max_context": extent}
+            work.extend(
+                ling3_programs(
+                    tp=tp,
+                    kv_formats=ling_kv,
+                    include_bms=True,
+                    include_bf16_state=True,
+                    include_live=False,
+                    include_shared_mla=(index == 0),
+                    include_bf16_projections=True,
+                    max_context=extent,
+                    prefill_rows=args.prefill_rows,
+                )
+            )
+        append_ling3_native_fp8_projections(
+            work,
+            tps=ling_tps,
+            compile_fp8=compile_native_attention_projection,
+            prefill_rows=args.prefill_rows,
+        )
     if not args.context_split_only:
         try:
             live_namespaces = live_programs.parse_live_rows_namespaces(getattr(args, "live_rows", ""))
@@ -4226,7 +4280,7 @@ def main() -> None:
         raise SystemExit("EXLR8 requires explicit --exlr8-family glm and/or glmf")
     if not geometries or any(name not in VALID_GEOMETRIES for name in geometries):
         raise SystemExit("--geometry takes flash, flash2, pro, pro2, glm, glm2, mimo, mimo2, mimop, mimop2, mimof, mimof2, "
-                         "glmf, glmf2, qwen4, qwen35, qwen38, step5, step52, muse, muse2, ml4, expert_partial, ergo_attention, ergo_exl3, ergo_mxfp4, ergo_tp, exlr8, exlr8_dense, minimax, inkling2, inkling2_mini, hy4f, hy4f2, hy4, hy42, glm_stage, glm2_stage, glmf_stage, glmf2_stage, dense_trellis_k6, kimi_split, kimik3, kimik31, native_attention, ernie55f, qwen4moe and/or qwen4moe_fp8")
+                         "glmf, glmf2, qwen4, qwen35, qwen38, step5, step52, muse, muse2, ml4, expert_partial, ergo_attention, ergo_exl3, ergo_mxfp4, ergo_tp, exlr8, exlr8_dense, minimax, inkling2, inkling2_mini, hy4f, hy4f2, hy4, hy42, glm_stage, glm2_stage, glmf_stage, glmf2_stage, dense_trellis_k6, kimi_split, kimik3, kimik31, native_attention, ernie55f, lfm3, ling3, ling32, qwen4moe and/or qwen4moe_fp8")
     if args.context_split_only and any(name not in ("flash", "pro", "glm", "glmf", "kimik3") for name in geometries):
         raise SystemExit("--context-split-only takes flash, pro, glm, glmf and/or kimik3")
     try:

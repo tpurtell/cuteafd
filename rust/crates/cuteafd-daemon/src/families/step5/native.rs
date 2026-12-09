@@ -48,21 +48,21 @@ impl<'a> NativeLinear<'a> {
     }
     pub(super) fn launch(&self,rows:usize,input:Buffer,output:Buffer,scratch:&ProjectionScratch<'_>,stream:*mut c_void)->Result<()> {
         ensure!(self.side()==TrellisSide::Output,"K-split native projection requires peer reduction");
-        match self {Self::Trellis {weights,projection}=>match super::live_rows::current() {
-                live if live.is_null()=>projection.local(rows,input,weights,scratch,output,stream),
-                live=>projection.local_live(rows,input,weights,scratch,output,live,stream)},
+        match self {Self::Trellis {weights,projection}=>match super::live_rows::current_header() {
+                None=>projection.local(rows,input,weights,scratch,output,stream),
+                Some(header)=>projection.local_live(rows,input,weights,scratch,output,Some(header),stream)},
             Self::Fp8 {..}=>self.fp8_launch(rows,input,output,scratch,stream)}
     }
     pub(super) fn partial(&self,rows:usize,input:Buffer,output:Buffer,scratch:&ProjectionScratch<'_>,stream:*mut c_void)->Result<()> {
         ensure!(self.side()==TrellisSide::Input && output.bytes>=rows*self.shape()[0]*4,"native split output geometry");
-        match self {Self::Trellis {weights,projection}=>match super::live_rows::current() {
-                live if live.is_null()=>projection.core_into(rows,input,weights,scratch,output,stream),
-                live=>projection.core_into_live(rows,input,weights,scratch,output,live,stream)},
+        match self {Self::Trellis {weights,projection}=>match super::live_rows::current_header() {
+                None=>projection.core_into(rows,input,weights,scratch,output,stream),
+                Some(header)=>projection.core_into_live(rows,input,weights,scratch,output,Some(header),stream)},
             Self::Fp8 {..}=>self.fp8_launch(rows,input,output,scratch,stream)}
     }
     pub(super) fn egress(&self,rows:usize,sum:Buffer,output:Buffer,stream:*mut c_void)->Result<()> {
         match self {Self::Trellis {weights,projection}=>{projection.program.output_live(rows,sum,weights.svh.buffer,output,
-                super::live_rows::current(),stream)?;Ok(())},
+                super::live_rows::current_header(),stream)?;Ok(())},
             Self::Fp8 {library,..}=>{
                 ensure!(super::live_rows::current().is_null(),"Step-5 FP8 split egress has no live route");
                 // SAFETY: caller orders reduction before narrowing disjoint retained row views.

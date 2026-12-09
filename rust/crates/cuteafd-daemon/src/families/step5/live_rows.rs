@@ -162,22 +162,29 @@ pub(super) fn header(max_rows: usize, rows: usize) -> Result<Option<cuteafd_ffi:
 
 thread_local! {
     // Set only while a bucketed section records its capture on this (engine)
-    // thread; every launch inside reads it. Null everywhere else.
-    static LIVE: Cell<*const u32> = const { Cell::new(std::ptr::null()) };
+    // thread; every launch inside reads it. `None` everywhere else.
+    static LIVE: Cell<Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>> = const { Cell::new(None) };
 }
 
-/// The `live_rows_ptr` of the bucketed capture in progress on this thread, or null.
-pub(super) fn current() -> *const u32 { LIVE.with(Cell::get) }
+/// Owner-backed 16-byte `DecodeStepHeader` reference of the bucketed capture in progress on this thread.
+pub(super) fn current_header() -> Option<cuteafd_ffi::DecodeStepHeaderDeviceRef> { LIVE.with(Cell::get) }
 
-/// Restores the previous pointer on drop, also on an early return.
-#[must_use = "the live pointer resets when the scope drops"]
-pub(super) struct Scope(*const u32);
+/// The `live_rows_ptr` of the bucketed capture in progress on this thread, or null.
+pub(super) fn current() -> *const u32 {
+    current_header().map_or(std::ptr::null(), cuteafd_ffi::DecodeStepHeaderDeviceRef::live_rows_ptr)
+}
+
+/// Restores the previous step header on drop, also on an early return.
+#[must_use = "the live header resets when the scope drops"]
+pub(super) struct Scope(Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>);
 impl Drop for Scope {
     fn drop(&mut self) { LIVE.with(|live| live.set(self.0)); }
 }
 
-/// Points every launch on this thread at `live_rows` until the scope drops.
-pub(super) fn scope(live_rows: *const u32) -> Scope { Scope(LIVE.with(|live| live.replace(live_rows))) }
+/// Points every launch on this thread at `live_header` until the scope drops.
+pub(super) fn scope(live_header: Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>) -> Scope {
+    Scope(LIVE.with(|live| live.replace(live_header)))
+}
 
 /// A section program and its zero-waste twin (`{name}_live`, the exact ABI plus
 /// a trailing `live_rows_ptr`), bound when the package exports it. Outside a
@@ -384,10 +391,18 @@ mod tests {
             device_id: 0, flags: 0 };
         let mut source_plane = source.clone();
         let src = plane(&mut source_plane);
+        let header_ref = |hdr: &cuteafd_ffi::DecodeStepHeader| {
+            cuteafd_ffi::DecodeStepHeaderDeviceRef::from_buffer(CuteafdDeviceBuffer {
+                ptr: (hdr as *const cuteafd_ffi::DecodeStepHeader).cast_mut().cast(),
+                bytes: std::mem::size_of::<cuteafd_ffi::DecodeStepHeader>(),
+                device_id: 0,
+                flags: 0,
+            }).unwrap()
+        };
         let copy = |live: u32, scoped: bool| -> Result<Vec<u8>> {
             let mut out = vec![0xee; rung * ROW];
-            let header = live;
-            let _scope = scoped.then(|| scope(&header));
+            let hdr = cuteafd_ffi::DecodeStepHeader::new(live as usize, (live as usize).max(rung), false)?;
+            let _scope = scoped.then(|| scope(Some(header_ref(&hdr))));
             // SAFETY: host-memory fixture planes outlive the synchronous fixture copy.
             unsafe { crate::shared::memory::device::copy_device_rows_ordered(&library, plane(&mut out), src,
                 ROW, rung, current(), stream) }?;
@@ -395,8 +410,8 @@ mod tests {
         };
         let zero = |live: u32| -> Result<Vec<u8>> {
             let mut out = vec![0xee; rung * ROW];
-            let header = live;
-            let _scope = scope(&header);
+            let hdr = cuteafd_ffi::DecodeStepHeader::new(live as usize, (live as usize).max(rung), false)?;
+            let _scope = scope(Some(header_ref(&hdr)));
             // SAFETY: as above.
             unsafe { library.zero_rows_live_async(plane(&mut out), ROW, rung, current(), stream) }?;
             Ok(out)
@@ -453,15 +468,23 @@ mod tests {
         assert!(header(64, 65).unwrap().is_none());
         assert!(header(64, 0).unwrap().is_none());
         assert!(current().is_null());
-        let word = 7u32;
+        let hdr = cuteafd_ffi::DecodeStepHeader::new(7, 8, false).unwrap();
+        let hdr_ref = cuteafd_ffi::DecodeStepHeaderDeviceRef::from_buffer(cuteafd_ffi::CuteafdDeviceBuffer {
+            ptr: (&hdr as *const cuteafd_ffi::DecodeStepHeader).cast_mut().cast(),
+            bytes: std::mem::size_of::<cuteafd_ffi::DecodeStepHeader>(),
+            device_id: 0,
+            flags: 0,
+        }).unwrap();
         {
-            let _scope = scope(&word);
-            assert_eq!(current(), &word as *const u32);
+            let _scope = scope(Some(hdr_ref));
+            assert_eq!(current(), hdr_ref.live_rows_ptr());
+            assert_eq!(current_header(), Some(hdr_ref));
             assert!(require_row_zero(0).is_ok());
             assert!(require_row_zero(64).is_err());
             std::thread::spawn(|| assert!(current().is_null())).join().unwrap();
         }
         assert!(current().is_null(), "the scope restores the pointer");
+        assert!(current_header().is_none(), "the scope restores the header");
         assert!(require_row_zero(64).is_ok());
     }
 }

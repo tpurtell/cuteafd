@@ -150,6 +150,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 glm5_draft_bf16: args.glm5_draft_bf16 || args.draft_fp8 == Some(false),
                 kimi_drafter_snapshot: None,
                 muse_drafter_snapshot: None,
+                qwen4_moe_drafter_snapshot: None,
                 muse_partial_bf16_max_rows: args.expert_partial_bf16_max_rows,
                 dense_qwen_drafter_snapshot: args.drafter_snapshot.clone().filter(|_| args.speculator != "off"),
                 kimi_draft_fp8: args.draft_fp8.unwrap_or(false),
@@ -1612,6 +1613,11 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
             layout.muse_drafter_snapshot = Some(resolved.drafter_snapshot
                 .context("Muse Spark DFlash2 planning requires its checkpoint")?);
         }
+        if family == "qwen4_moe" && args.speculator == "dflash2" {
+            let resolved = file_args(args.clone(), &snapshot)?;
+            layout.qwen4_moe_drafter_snapshot = Some(resolved.drafter_snapshot
+                .context("Qwen4 MoE DFlash2 planning requires its checkpoint")?);
+        }
         if family == "kimi_k3" && args.speculator != "off" {
             anyhow::ensure!(matches!(args.speculator.as_str(),"dflash2"|"dspark") && args.drafter_snapshot.is_some(),
                 "Kimi speculation requires --speculator dflash2|dspark --drafter-snapshot SNAPSHOT");
@@ -1967,6 +1973,14 @@ fn mimo_drafter_available(args: &PlanArgs, snapshot: &std::path::Path,
             .any(|key| cfg.get(*key).is_some_and(|value| !value.is_empty()))
 }
 
+/// Layouts where Qwen4 MoE native MTP passed strict lossless qualification (#333 Gate A):
+/// one RTX with no Spark experts. 2x RTX and Spark-expert layouts default to off until
+/// they pass strict lossless 10/10 plus memory reconciliation; explicit SPECULATOR=mtp
+/// still plans wherever the planner admits it.
+fn qwen4_moe_mtp_layout_qualified(args: &PlanArgs) -> bool {
+    args.rtx == 1 && !args.spark_range && args.spark_ranks.unwrap_or(args.available_sparks) == 0
+}
+
 fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &str,
     cfg: &std::collections::BTreeMap<String, String>) -> Result<()> {
     if family == "kimi_k3" {
@@ -2007,6 +2021,10 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
             .is_ok_and(|config| config.get("text_config").unwrap_or(&config)["hidden_size"] == 5120) => "dspark",
         "mimo_v2" if matches!(checkpoint_model_id(args, cfg), "XiaomiMiMo/MiMo-V2.6-Flash-MOPD" | "XiaomiMiMo/MiMo-V2.6-Pro-MOPD") => "dflash2",
         "qwen4" | "step5" if args.native_mtp_layers > 0 => "mtp",
+        // Qwen4 MoE drafts with its native MTP by default only on qualified layouts (#551), and
+        // only for the single-MTP-layer checkpoints its planner and resident loader accept.
+        "qwen4_moe" if args.native_mtp_layers > 0 && qwen4_moe_mtp_layout_qualified(args)
+            && cuteafd_loader::families::qwen4::Qwen4Config::read(snapshot)?.mtp_layers == 1 => "mtp",
         "deepseek_v4" | "deepseek_v41" if args.native_mtp_layers > 0 => "dspark",
         // The bundled 3-stage dSpark (width 7) is ERNIE's drafter; the planner charges its
         // weights, experts and context rings.
@@ -2043,20 +2061,20 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
         anyhow::ensure!(args.drafter_snapshot.is_none() && args.role.as_deref() != Some("drafter"), "--no-speculator conflicts with drafter inputs/role");
         args.speculator = "off".into();
     } else if (args.include_speculator || args.drafter_snapshot.is_some()) && args.speculator == "off" {
-        args.speculator = if matches!(family, "kimi_k3" | "muse_spark") && args.drafter_snapshot.is_some() { "dflash2".into() }
+        args.speculator = if matches!(family, "kimi_k3" | "muse_spark" | "qwen4_moe") && args.drafter_snapshot.is_some() { "dflash2".into() }
             else if matches!(family, "mimo_v2" | "qwen4_moe") && args.include_speculator { "mtp".into() }
             else { default.into() };
         anyhow::ensure!(args.speculator != "off", "this family has no default speculator");
     }
     let enabled = match (family, args.speculator.as_str()) {
         (_, "off") | ("hy4" | "hy4_flash", "dfly2") | ("qwen3_5", "dspark" | "mtp") | ("kimi_k3", "dflash2"|"dspark") | ("muse_spark" | "inkling2_mini", "dflash2") | ("glm5", "dflash2") | ("glm5_flash", "dflash2" | "dspark")
-        | ("mimo_v2", "dflash2" | "mtp") | ("qwen4", "auto") | ("qwen4" | "qwen4_moe" | "step5", "mtp")
+        | ("mimo_v2", "dflash2" | "mtp") | ("qwen4", "auto") | ("qwen4" | "qwen4_moe" | "step5", "mtp") | ("qwen4_moe", "dflash2")
         | ("deepseek_v4" | "deepseek_v41" | "mistral_large4" | "minimax_m3" | "inkling2" | "inkling2_mini" | "ernie55_flash", "dspark") => true,
         _ => false,
     };
     anyhow::ensure!(enabled, "SPECULATOR={} does not apply to {family}", args.speculator);
     if family == "qwen4_moe" {
-        if args.speculator == "off" {
+        if args.speculator == "off" || args.speculator == "dflash2" {
             args.native_mtp_layers = 0;
         } else if args.speculator == "mtp" {
             let explicit = args.explicit_settings.contains("native_mtp_layers").then_some(args.native_mtp_layers);
@@ -5652,6 +5670,68 @@ mod tests {
     }
 
     #[test]
+    fn qwen4_moe_auto_speculator_follows_checkpoint_mtp_layers_on_qualified_layouts() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
+            "/../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"))).unwrap();
+        // Two MTP layers are refused by the Qwen4 MoE planner/loader, so auto falls back to off;
+        // explicit mtp keeps the planner's existing validation (resolution alone does not refuse it).
+        for mtp_layers in [1, 0, 2] {
+            let target = tempfile::tempdir().unwrap();
+            let mut config = fixture.clone();
+            config["text_config"]["mtp_num_hidden_layers"] = mtp_layers.into();
+            std::fs::write(target.path().join("config.json"), config.to_string()).unwrap();
+            for (selected, configured, expected_with_mtp) in [
+                ("auto", None, "mtp"),
+                ("auto", Some("auto"), "mtp"),
+                ("auto", Some("off"), "off"),
+                ("off", None, "off"),
+                ("mtp", None, "mtp"),
+            ] {
+                let mut request = args(target.path(), 0, false);
+                request.rtx = 1;
+                request.speculator = selected.into();
+                let cfg = configured.map(|value| std::collections::BTreeMap::from([("SPECULATOR".into(), value.into())]))
+                    .unwrap_or_default();
+                resolve_speculator(&mut request, target.path(), "qwen4_moe", &cfg).unwrap();
+                let expected = if mtp_layers != 1 && selected == "auto" { "off" } else { expected_with_mtp };
+                assert_eq!(request.speculator, expected, "mtp_layers={mtp_layers} selected={selected} config={configured:?}");
+                assert_eq!(request.native_mtp_layers, if expected == "mtp" { 3 } else { 0 });
+            }
+        }
+    }
+
+    #[test]
+    fn qwen4_moe_auto_mtp_default_is_scoped_to_qualified_layouts() {
+        let target = tempfile::tempdir().unwrap();
+        std::fs::write(target.path().join("config.json"),
+            include_str!("../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json")).unwrap();
+        // (rtx, exact Spark ranks, available Sparks, header-only range) -> auto result.
+        // Only 1 RTX with no Spark experts is qualified (#333 Gate A); explicit mtp still plans.
+        for (rtx, ranks, available, range, expected) in [
+            (1, Some(0), 6, false, "mtp"),
+            (1, None, 0, false, "mtp"),
+            (2, Some(0), 6, false, "off"),
+            (1, Some(6), 6, false, "off"),
+            (1, Some(1), 6, false, "off"),
+            (1, None, 6, false, "off"),
+            (2, Some(6), 6, false, "off"),
+            (1, Some(0), 6, true, "off"),
+        ] {
+            let mut auto = args(target.path(), 0, false);
+            (auto.rtx, auto.spark_ranks, auto.available_sparks, auto.spark_range) = (rtx, ranks, available, range);
+            auto.speculator = "auto".into();
+            resolve_speculator(&mut auto, target.path(), "qwen4_moe", &Default::default()).unwrap();
+            assert_eq!(auto.speculator, expected, "rtx={rtx} ranks={ranks:?} available={available} range={range}");
+            assert_eq!(auto.native_mtp_layers, if expected == "mtp" { 3 } else { 0 });
+            let mut explicit = args(target.path(), 0, false);
+            (explicit.rtx, explicit.spark_ranks, explicit.available_sparks, explicit.spark_range) = (rtx, ranks, available, range);
+            explicit.speculator = "mtp".into();
+            resolve_speculator(&mut explicit, target.path(), "qwen4_moe", &Default::default()).unwrap();
+            assert_eq!(explicit.speculator, "mtp", "explicit SPECULATOR=mtp is not layout-scoped");
+        }
+    }
+
+    #[test]
     fn hy4_flash_bundled_dfly2_auto_is_independent_of_spark_layout() {
         use cuteafd_loader::plan::spec::DraftOwnership;
         let target = tempfile::tempdir().unwrap();
@@ -7027,11 +7107,20 @@ mod tests {
         }
         let cfg = std::collections::BTreeMap::new();
         let mut auto_req = args(dir.path(), 0, false);
+        auto_req.rtx = 1;
         auto_req.speculator = "auto".into();
         resolve_speculator(&mut auto_req, dir.path(), "qwen4_moe", &cfg).unwrap();
-        assert_eq!(auto_req.speculator, "off");
-        let resolved_off = resolve_settings(&mut auto_req, "qwen4_moe", &cfg).unwrap();
-        assert_eq!(auto_req.native_mtp_layers, 0);
+        // The fixture checkpoint ships MTP layers, so auto on 1 RTX/0 Sparks drafts with native MTP (#551).
+        assert_eq!(auto_req.speculator, "mtp");
+        let resolved_auto = resolve_settings(&mut auto_req, "qwen4_moe", &cfg).unwrap();
+        assert_eq!(auto_req.native_mtp_layers, 3);
+        assert_eq!(resolved_auto["native_mtp_layers"].value, serde_json::json!(3));
+
+        let mut off_req = args(dir.path(), 0, false);
+        off_req.speculator = "off".into();
+        resolve_speculator(&mut off_req, dir.path(), "qwen4_moe", &cfg).unwrap();
+        let resolved_off = resolve_settings(&mut off_req, "qwen4_moe", &cfg).unwrap();
+        assert_eq!(off_req.native_mtp_layers, 0);
         assert_eq!(resolved_off["native_mtp_layers"].value, serde_json::json!(0));
 
         let mut mtp_req = args(dir.path(), 0, false);
@@ -7042,7 +7131,16 @@ mod tests {
         assert_eq!(mtp_req.native_mtp_layers, 3);
         assert_eq!(resolved_mtp["native_mtp_layers"].value, serde_json::json!(3));
 
-        for unsupported in ["dspark", "dflash2", "dfly2"] {
+        // The external DFlash2 drafter is an explicit choice that replaces native MTP.
+        let mut draft_req = args(dir.path(), 0, false);
+        draft_req.speculator = "dflash2".into();
+        draft_req.native_mtp_layers = 3;
+        resolve_speculator(&mut draft_req, dir.path(), "qwen4_moe", &cfg).unwrap();
+        assert_eq!((draft_req.speculator.as_str(), draft_req.native_mtp_layers), ("dflash2", 0));
+        let resolved_draft = resolve_settings(&mut draft_req, "qwen4_moe", &cfg).unwrap();
+        assert_eq!(resolved_draft["native_mtp_layers"].value, serde_json::json!(0));
+
+        for unsupported in ["dspark", "dfly2"] {
             let mut bad_req = args(dir.path(), 0, false);
             bad_req.speculator = unsupported.into();
             assert!(resolve_speculator(&mut bad_req, dir.path(), "qwen4_moe", &cfg).is_err(),
@@ -7051,26 +7149,28 @@ mod tests {
     }
 
     #[test]
-    fn qwen4_moe_mtp_cli_and_config_coherence_preserves_shipping_off_default() {
+    fn qwen4_moe_mtp_cli_and_config_coherence_follows_checkpoint_mtp_default() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("config.json"),
             include_str!("../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"),
         ).unwrap();
 
-        // 1. Shipping default stays off even if SPECULATOR_DEPTH is set in config.
+        // 1. The default (auto) on the qualified 1 RTX/0 Spark layout drafts with the checkpoint's
+        //    native MTP at the configured depth.
         let mut cfg_with_depth = std::collections::BTreeMap::new();
-        cfg_with_depth.insert("SPECULATOR_DEPTH".into(), "3".into());
+        cfg_with_depth.insert("SPECULATOR_DEPTH".into(), "2".into());
         let mut auto_req = args(dir.path(), 0, false);
+        auto_req.rtx = 1;
         auto_req.speculator = "auto".into();
         resolve_speculator(&mut auto_req, dir.path(), "qwen4_moe", &cfg_with_depth).unwrap();
         let resolved = resolve_settings(&mut auto_req, "qwen4_moe", &cfg_with_depth).unwrap();
-        assert_eq!(auto_req.speculator, "off");
-        assert_eq!(auto_req.native_mtp_layers, 0);
-        assert_eq!(resolved["native_mtp_layers"].value, serde_json::json!(0));
+        assert_eq!(auto_req.speculator, "mtp");
+        assert_eq!(auto_req.native_mtp_layers, 2);
+        assert_eq!(resolved["native_mtp_layers"].value, serde_json::json!(2));
         assert_eq!(
             cuteafd_loader::plan::spec::DraftOwnership::selected("qwen4_moe", &auto_req.speculator),
-            cuteafd_loader::plan::spec::DraftOwnership::None
+            cuteafd_loader::plan::spec::DraftOwnership::NativeMtp
         );
 
         // 2. Explicit SPECULATOR=mtp + depth 0 (via config or CLI) turns MTP off coherently.

@@ -117,8 +117,10 @@ fn retained_wave_rows(rows: usize, sequences: usize) -> Result<usize> {
 }
 
 impl<'a> Staging<'a> {
-    /// The live header's `live_rows` word, stable for the lane's lifetime.
-    pub(super) fn live_rows_ptr(&self) -> *const u32 { self.live_header.buffer.ptr.cast_const().cast() }
+    /// The owner-backed 16-byte `DecodeStepHeader` device reference, stable for the lane's lifetime.
+    pub(super) fn live_header(&self) -> Result<cuteafd_ffi::DecodeStepHeaderDeviceRef> {
+        cuteafd_ffi::DecodeStepHeaderDeviceRef::from_buffer(self.live_header.buffer)
+    }
 
     /// Starts (`Some(width)`) or stops per-step header uploads.
     pub(super) fn upload_live_rows(&self, width: Option<usize>) { self.live_width.set(width); }

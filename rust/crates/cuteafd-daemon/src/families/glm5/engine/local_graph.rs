@@ -42,7 +42,7 @@ impl<'a> GlmEngine<'a> {
     #[allow(clippy::too_many_arguments)]
     fn local_stage_rank1_attention(&self, index: usize, previous: Previous, w1: &Workspace<'_>,
         ranked: &RankedTables<'_>, actual_rows: usize, graph_rows: usize,
-        header1: Option<*const u32>) -> Result<()> {
+        header1: Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>) -> Result<()> {
         let tables1 = &ranked[1];
         let layer1 = self.local_rank_layer(1, index)?;
         let exchange = self.exchange()?;
@@ -124,9 +124,9 @@ impl<'a> GlmEngine<'a> {
         let exact_cap = decode_cap(t);
         let layers = &self.weights.layers;
         let bytes = t * self.cfg.hidden * 2;
-        let header0 = if bucketed { Some(w.step_header_ptr()?) } else { None };
+        let header0 = if bucketed { Some(w.step_header_ref()?) } else { None };
         let header1 = match (bucketed, w1) {
-            (true, Some(w1)) => Some(w1.step_header_ptr()?),
+            (true, Some(w1)) => Some(w1.step_header_ref()?),
             _ => None,
         };
 
@@ -205,7 +205,7 @@ impl<'a> GlmEngine<'a> {
                                     unsafe {
                                         self.embedding.gather_live(w.ids.buffer.ptr, std::ptr::null(),
                                             graph_rows, 1, std::ptr::null(), w.h.buffer.ptr,
-                                            header0.context("bucketed gather live_rows_ptr")?,
+                                            header0.context("bucketed gather live_rows_ptr")?.live_rows_ptr(),
                                             RankDevice { device: self.device, stream: self.stream })?;
                                     }
                                 }

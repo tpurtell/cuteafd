@@ -486,8 +486,16 @@ impl<'a> Programs<'a> {
             if name.starts_with("glm_stage_") || name.starts_with("glm2_stage_") {
                 validate_glm_stage_entry(spec, entry)?;
             } else if name.starts_with("glmf_stage_kda_projected_m")
-                || name.starts_with("glmf2_stage_kda_projected_m") {
+                || name.starts_with("glmf2_stage_kda_projected_m")
+                || name.starts_with("ling3_kda_core_m")
+                || name.starts_with("ling32_kda_core_m") {
                 super::projected_kda::validate_entry(spec, entry)?;
+            } else if name.starts_with("ling3_kda_commit_m")
+                || name.starts_with("ling32_kda_commit_m") {
+                super::projected_kda::validate_commit_entry(spec, entry)?;
+            } else if name.starts_with("ling3_mla_")
+                || name.starts_with("ling3_dense_mla_") {
+                crate::ling3::validate_entry(spec, entry)?;
             } else if name.starts_with("glmf_stage_index_projected_c_m")
                 || name.starts_with("glmf2_stage_index_projected_c_m") {
                 super::projected_index::validate_entry(spec, entry)?;

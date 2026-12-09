@@ -159,6 +159,16 @@ impl<'a> GlmBms<'a> {
     /// The request slots every placement takes from and gives back to.
     pub(crate) fn slots(&self) -> &SlotPool { &self.slots }
 
+    /// The open-page segment a prefix mark carries: one request slot's staging, every owner's
+    /// `[64][512]` BF16 rows ([`cuteafd_core::BmsStaging::mark_segment`]).
+    pub(crate) fn mark_segment(&self) -> cuteafd_core::BmsMarkSegment { self.charges.staging.mark_segment() }
+
+    /// Request slot `slot`'s staging, laid out as [`Self::mark_segment`].
+    pub(crate) fn slot_staging(&self, slot: usize) -> Result<Buffer> {
+        let offset = self.charges.staging.offset(slot, 0).context("GLM BMS staging slot out of range")?;
+        crate::shared::prefix::view(self.staging.buffer, offset, self.mark_segment().bytes())
+    }
+
     /// Run `body` (one step) with its BMS operands: each row's staging slot `slots`, and a prefill
     /// launch's seals. Cleared afterwards, failed or not.
     pub(crate) fn with_step<T>(&self, slots: Vec<i32>, prefill: Option<PrefillSealer>, body: impl FnOnce() -> Result<T>)

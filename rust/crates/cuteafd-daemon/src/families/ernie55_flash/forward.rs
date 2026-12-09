@@ -156,9 +156,10 @@ impl<'w, 'a> Forward<'w, 'a> {
     /// projections, and retains the section header through graph retirement.
     pub(super) unsafe fn with_native_live<T>(&self, header: Buffer,
         work: impl FnOnce() -> Result<T>) -> Result<T> {
-        let ptr = header.ptr.cast::<u32>().cast_const();
+        let step_header = cuteafd_ffi::DecodeStepHeaderDeviceRef::from_buffer(header)?;
+        let ptr = step_header.live_rows_ptr();
         unsafe { self.native.with_live(ptr, || self.mla.with_live(ptr, ||
-            self.weights.with_live(ptr, || self.live_block.scoped(header, work)))) }
+            self.weights.with_live(step_header, || self.live_block.scoped(header, work)))) }
     }
 
     fn target_block(&self, phase: StepPhase) -> super::block::BlockOps<'_, 'a> {

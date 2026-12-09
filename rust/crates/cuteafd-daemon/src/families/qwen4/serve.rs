@@ -89,10 +89,18 @@ fn model_id(snapshot: &std::path::Path) -> Option<String> {
 }
 
 pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
-    args.draft_length.report_inactive(args.engine.mtp > 0);
+    args.draft_length.report_inactive(args.engine.mtp > 0 || args.engine.draft.is_some());
     let snapshot: PathBuf = args.engine.snapshot.clone();
     let cfg = Qwen4Config::read(&snapshot)?;
     let family = cfg.family_id();
+    let block_drafts = args.engine.draft.as_deref().map(|draft| -> Result<usize> {
+        anyhow::ensure!(cfg.architecture == Qwen4Architecture::Moe && args.engine.mtp == 0
+            && args.engine.split_device.is_none() && args.engine.kv_format.bms_layout().is_none(),
+            "{family} --draft (DFlash2) needs Qwen4 MoE on one RTX coordinator, without --mtp or BMS KV");
+        let config = crate::shared::speculation::dflash::DflashConfig::read(draft)?;
+        super::dflash::check_config(&config, cfg.hidden, cfg.vocab_size, cfg.layers)?;
+        Ok(config.block - 1)
+    }).transpose()?;
     if args.engine.kv_format.bms_layout().is_some() {
         anyhow::ensure!(args.engine.mtp == 0,
             "{family} BMS KV cache refuses native MTP (RFC #402 C2); set SPECULATOR=off");
@@ -126,7 +134,9 @@ pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
     cuteafd_bench::context::set_resolved("decode-rows", &decode_rows.to_string());
     cuteafd_bench::context::set_resolved("mtp", &engine_args.mtp.min(DECODE_ROWS - 1).to_string());
     let (worker_stats, max_sequences, decode_share) = (stats.clone(), args.max_sequences, args.decode_share);
-    let drafts = if engine_args.mtp > 0 {
+    let drafts = if let Some(depth) = block_drafts {
+        Drafts::Neural { depth }
+    } else if engine_args.mtp > 0 {
         Drafts::Neural { depth: engine_args.mtp.min(DECODE_ROWS - 1) }
     } else { Drafts::None };
     let prefix = args.prefix.clone();
@@ -176,7 +186,8 @@ fn console_layout(args: &ServeArgs, family: &'static str, model: &str, drafts: D
     layout.eos = eos.to_vec();
     layout.speculator = match drafts {
         Drafts::None => None,
-        Drafts::Neural { depth } => Some(console::Speculator { name: "MTP".into(), positions: depth,
+        Drafts::Neural { depth } => Some(console::Speculator {
+            name: if args.engine.draft.is_some() { "DFlash2" } else { "MTP" }.into(), positions: depth,
             policy: args.draft_length.label(depth) }),
     };
     layout.steps = vec![
@@ -340,6 +351,11 @@ struct Qwen4Backend<'e, 'a> {
     opened: &'e super::Opened,
 }
 
+impl Qwen4Backend<'_, '_> {
+    /// The external block drafter (DFlash2) drafts for this launch, instead of native MTP.
+    fn block(&self) -> bool { self.engine.dflash().is_some() }
+}
+
 impl scheduler::Placement for super::engine::Qwen4Placement {
     fn len(&self) -> usize { self.len }
     fn set_len(&mut self, len: usize) { self.len = len; }
@@ -359,11 +375,13 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
 
     fn restore_draft(&self, placement: &Self::Placement, frontier: usize, tokens: &[u32],
         draft: &mut Self::Draft) -> Result<()> {
+        if self.block() { return super::dflash::restore(self.engine, placement, frontier, draft); }
         super::speculate::restore_pending(self.engine, placement, frontier, tokens.get(frontier).copied(), draft)
     }
-    fn needs_snapshot_filter(&self, neural: bool) -> bool { neural }
+    // Only the MTP's canonical history is part of a snapshot; a block drafter restarts cold.
+    fn needs_snapshot_filter(&self, neural: bool) -> bool { neural && !self.block() }
     fn snapshot_compatible(&self, saved: &Self::Meta, frontier: usize, neural: bool) -> bool {
-        !neural || saved.supports_predictors(frontier)
+        !neural || self.block() || saved.supports_predictors(frontier)
     }
 
     fn geometry(&self) -> scheduler::Geometry {
@@ -440,7 +458,12 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
     }
     fn score_device(&self, sequences: &mut [(&mut Self::Placement, &[u32])],
         _pool: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<crate::shared::token_io::DeviceLogits>> {
-        self.engine.verify_device_ungraphed(sequences, false)
+        if !self.block() { return self.engine.verify_device_ungraphed(sequences, false); }
+        let appended = sequences.iter().map(|(placement, tokens)|
+            Ok((usize::try_from(placement.slot)?, placement.len, tokens.len()))).collect::<Result<Vec<_>>>()?;
+        let logits = self.engine.verify_device_ungraphed(sequences, false)?;
+        super::dflash::score_rows(self.engine, &appended)?;
+        Ok(logits)
     }
     fn verify_bucket_rows(&self, rows: usize, speculative: bool) -> usize {
         self.engine.last_verify_rows(rows, speculative)
@@ -450,14 +473,26 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
     }
     fn prefill_draft(&self, placement: &Self::Placement, start: usize, chunk: &[u32], next: Option<u32>, draft: &mut Self::Draft)
         -> Result<()> {
+        if self.block() { return super::dflash::prefill_chunk(self.engine, placement, start, chunk, next, draft); }
         super::speculate::prefill_chunk(self.engine, placement, start, chunk, next, draft)
     }
     fn draft(&self, sequences: &mut [scheduler::DraftSeq<'_, Self::Placement, Self::Draft>], timing: &mut scheduler::DraftTiming, _selector: &mut crate::shared::token_io::TokenSelector<'_>)
         -> Result<Vec<Vec<u32>>> {
+        if self.block() { return super::dflash::draft(self.engine, sequences, timing); }
         super::speculate::draft(self.engine, sequences, timing)
+    }
+    fn draft_head_kind(&self) -> cuteafd_core::HeadScore {
+        self.engine.dflash().map_or(cuteafd_core::HeadScore::None, |draft| draft.score_source())
+    }
+    fn configure_draft_scores(&self, traced: bool, scored: bool) {
+        if let Some(draft) = self.engine.dflash() { draft.set_score_readback(traced, scored); }
+    }
+    fn draft_head<'d>(&self, draft: &'d Self::Draft) -> Option<&'d [f32]> {
+        self.block().then_some(draft.block.scores.as_slice())
     }
     fn accept(&self, verified: &mut [scheduler::Verified<'_, Self::Placement, Self::Draft, Self::History>],
         speculative: bool) -> Result<()> {
+        if self.block() { return super::dflash::accept(self.engine, verified, speculative); }
         super::speculate::accept(self.engine, verified, speculative)
     }
     fn bms_sealer(&self) -> Option<&dyn crate::shared::bms_seal::BmsPageSealer> {

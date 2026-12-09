@@ -488,8 +488,7 @@ fn production_serving(options: &LayoutOptions, checkpoint: &Checkpoint, cfg: &Gl
     let slots = serving_draft_context_slots(sequences, concurrency, options.draft_context_slots.map(|n| n as usize));
     let host_enabled = crate::families::glm5::host_prefix_enabled(gpus, attention,
         options.host_cache_bytes != Some(0), options.mimo_prefix_entries);
-    let mut mark_bytes = 0;
-    let mut mark_slots = 0;
+    let mut draft_mark_bytes = 0;
     let draft = if options.glm5_drafter_disabled {
         anyhow::ensure!(!options.tp2_dflash, "TP2 DFlash requires an active DFlash2 drafter");
         DraftFacts::default()
@@ -507,12 +506,7 @@ fn production_serving(options: &LayoutOptions, checkpoint: &Checkpoint, cfg: &Gl
             let facts = DraftFacts::ml4(&layout)?;
             (facts, layout)
         };
-        mark_bytes = glm::draft_window_mark_bytes(&mark_layout)? as u64;
-        if options.mimo_prefix_entries > 0 {
-            mark_slots = options.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(
-                concurrency as u64, options.mimo_prefix_entries, mark_bytes, options.mimo_prefix_mark_bytes,
-                host_enabled));
-        }
+        draft_mark_bytes = glm::draft_window_mark_bytes(&mark_layout)? as u64;
         facts
     } else {
         let snapshot = glm5_drafter_snapshot(options)?;
@@ -528,6 +522,13 @@ fn production_serving(options: &LayoutOptions, checkpoint: &Checkpoint, cfg: &Gl
             DraftFacts::gqa(&snapshot, representation, capacity, sms, 0, options.draft_kv_cache)?
         }
     };
+    // One mark: a window-ring drafter's windows and, on BMS pages, the open page's staging (#419).
+    let bms = glm::bms_mark_segment(cfg, cfg.layers);
+    let mark_bytes = draft_mark_bytes + bms.map_or(0, |segment| segment.bytes() as u64);
+    let mark_slots = if options.mimo_prefix_entries == 0 || mark_bytes == 0 { 0 } else {
+        options.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(
+            concurrency as u64, options.mimo_prefix_entries, mark_bytes, options.mimo_prefix_mark_bytes, host_enabled))
+    };
     let host = super::recipe_host_memory(options)?;
     let cache = if let Some(ml4) = cfg.variant.ml4() {
         crate::serving_capacity::mistral_large4_cache_geometry(ml4, cfg.kv_cache, 1)?
@@ -540,9 +541,13 @@ fn production_serving(options: &LayoutOptions, checkpoint: &Checkpoint, cfg: &Gl
     let serving = ServingOwners { selector: SelectorOwners { location: Location::coordinator(0),
         capacity: decode_rows as usize, vocab: cfg.vocab_size, device_sampling: true },
         prefix: HostPrefixOwners { quota_bytes: quota, chunk_bytes: geometry.chunk_bytes().min(quota) } };
-    let owners = serving.components(maximum_pages)?;
+    let mut owners = serving.components(maximum_pages)?;
+    if let Some(owner) = glm::bms_mark_owner(bms, usize::try_from(mark_slots)?, Lifetime::TARGET)? {
+        let bytes = owner.bytes;
+        owners.push(Component::allocation(owner, ByteCurve::fixed(bytes, maximum_pages), false, maximum_pages));
+    }
     // Window marks snapshot the drafter's rings and live beside them.
-    let draft = draft.with_window_marks(mark_slots.checked_mul(mark_bytes).context("GLM draft mark extent overflow")?);
+    let draft = draft.with_window_marks(mark_slots.checked_mul(draft_mark_bytes).context("GLM draft mark extent overflow")?);
     Ok((draft, owners, quota))
 }
 
@@ -1398,6 +1403,40 @@ mod tests {
         assert_eq!(device, slots * mark);
         assert!(device > host);
 
+    }
+
+    /// #419: on BMS pages every prefix mark carries one request slot's open-page staging (64
+    /// rows x 512 BF16 channels per latent owner: 5.0 MiB per snapshot on GLM 5.3's 78 layers),
+    /// so admission charges the mark arena the server allocates; FP8 records keep no mark.
+    #[test]
+    fn bms_prefix_marks_charge_each_slot_one_staging_segment() {
+        use crate::placement::families::glm5::{bms_mark_owner, bms_mark_segment};
+        let glm = tempfile::tempdir().unwrap();
+        write_snapshot(glm.path(), &glm5_config(), &glm5_tensors(|n, r, k| fp8(n, r, k, None)), None);
+        let checkpoint = Checkpoint::coordinator(glm.path(), false, false).unwrap();
+        let options = LayoutOptions { rtx_bytes: vec![crate::placement::inventory::PRO_TOTAL_BYTES],
+            glm5_drafter_disabled: true, mimo_prefix_entries: 20, prefix_slots: Some(3),
+            host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram), ..Default::default() };
+        let marks = |record| {
+            let cfg = GlmDsaConfig::from_hf(&checkpoint.config).unwrap().with_kv_cache(record);
+            let (_, owners, _) = production_serving(&options, &checkpoint, &cfg, 1 << 20,
+                crate::placement::AttentionPlacement::Heads, 1, 32768, 64).unwrap();
+            owners.iter().filter_map(|owner| match &owner.kind {
+                crate::placement::planner::ComponentKind::Allocation { template, .. }
+                    if template.id == "glm.prefix.bms_marks" => Some(template.bytes),
+                _ => None,
+            }).sum::<u64>()
+        };
+        assert_eq!(marks(cuteafd_core::MlaKvLayout::Fp8), 0);
+        let cfg = GlmDsaConfig::from_hf(&checkpoint.config).unwrap().with_kv_cache(cuteafd_core::MlaKvLayout::I4m);
+        let segment = bms_mark_segment(&cfg, cfg.layers).unwrap();
+        assert_eq!(segment.bytes(), 2 * 64 * 512 * 2, "every latent owner's open page");
+        let owner = bms_mark_owner(Some(segment), 3, crate::placement::planner::Lifetime::TARGET).unwrap().unwrap();
+        assert!(owner.bytes >= 3 * segment.bytes() as u64);
+        assert_eq!(marks(cuteafd_core::MlaKvLayout::I4m), owner.bytes);
+        assert!(bms_mark_owner(Some(segment), 0, crate::placement::planner::Lifetime::TARGET).unwrap().is_none());
+        // GLM 5.3: 78 latent owners, 5.0 MiB a mark.
+        assert_eq!(cuteafd_core::BmsMarkSegment { layers: 78, channels: cuteafd_core::KV_BMS_MLA_CHANNELS }.bytes(), 5_111_808);
     }
 
     #[test]

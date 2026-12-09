@@ -50,9 +50,9 @@ pub(super) struct Graphs<'a> {
     first_touch_pending: Cell<bool>,
     /// Decode width when zero-waste buckets are active (`live_rows::graph_rows`).
     bucketed: Option<usize>,
-    /// This rank's step header (`DecodeStepHeader::live_rows`), uploaded per
-    /// step on the lane stream before any section replays; null unless bucketed.
-    live_rows: *const u32,
+    /// This rank's owner-backed 16-byte `DecodeStepHeader` device reference, uploaded per
+    /// step on the lane stream before any section replays; `None` unless bucketed.
+    live_rows: Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>,
 }
 
 impl<'a> Graphs<'a> {
@@ -67,7 +67,7 @@ impl<'a> Graphs<'a> {
             row_thresholds: Vec::new(),
             device: -1,
             pins: HashSet::new(), warming: Cell::new(false), first_touch_pending: Cell::new(false),
-            bucketed: None, live_rows: std::ptr::null() }
+            bucketed: None, live_rows: None }
     }
 
     /// `bucketed` carries the decode width and this rank's live header when
@@ -75,13 +75,13 @@ impl<'a> Graphs<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn attach(&mut self, library: &'a cuteafd_ffi::NativeLibrary, device: i32,
         rank: usize, ranks: usize, layout: Option<Step5GraphLayout>, max_rows: usize,
-        row_thresholds: &[usize], bucketed: Option<(usize, *const u32)>) -> Result<()> {
+        row_thresholds: &[usize], bucketed: Option<(usize, cuteafd_ffi::DecodeStepHeaderDeviceRef)>) -> Result<()> {
         if let Some((width, live_rows)) = bucketed {
-            anyhow::ensure!(width > 0 && width <= max_rows && !live_rows.is_null() && live_rows as usize % 4 == 0,
-                "Step-5 bucketed graphs need a decode width within {max_rows} rows and an aligned live header");
+            anyhow::ensure!(width > 0 && width <= max_rows && live_rows.device_id() == device,
+                "Step-5 bucketed graphs need a decode width within {max_rows} rows and a matching-device 16-byte live header");
         }
         self.bucketed = bucketed.map(|(width, _)| width);
-        self.live_rows = bucketed.map_or(std::ptr::null(), |(_, live_rows)| live_rows);
+        self.live_rows = bucketed.map(|(_, live_rows)| live_rows);
         let policy = step5_graphs::policy(layout, ranks, rank)?;
         self.pins = step5_graphs::selected_rows(layout, max_rows)?.into_iter()
             .filter_map(|(rows, pin)| pin.then_some(self.graph_rows(rows))).collect();
@@ -303,17 +303,25 @@ mod tests {
         assert!(bank.cached_launch(&Key { layer: 0, rows: 1, section: Section::Projection, prev_finish: false }).is_none());
     }
 
-    fn bucketed_graphs(header: &u32) -> Graphs<'static> {
+    fn bucketed_graphs(header: &cuteafd_ffi::DecodeStepHeader) -> Graphs<'static> {
         let mut graphs = Graphs::new();
         graphs.bucketed = Some(64);
-        graphs.live_rows = header;
+        graphs.live_rows = Some(
+            cuteafd_ffi::DecodeStepHeaderDeviceRef::from_buffer(cuteafd_ffi::CuteafdDeviceBuffer {
+                ptr: (header as *const cuteafd_ffi::DecodeStepHeader).cast_mut().cast(),
+                bytes: std::mem::size_of::<cuteafd_ffi::DecodeStepHeader>(),
+                device_id: 0,
+                flags: 0,
+            })
+            .unwrap(),
+        );
         graphs
     }
 
     #[test]
     fn bucketed_capture_and_lookup_derive_one_key() {
         use crate::shared::decode_graph::device::snapshots;
-        let header = 0u32;
+        let header = cuteafd_ffi::DecodeStepHeader::default();
         let graphs = bucketed_graphs(&header);
         let at = |rows| Key { layer: 7, rows, section: Section::Attention, prev_finish: false };
         // Live counts 2..=4 share rung 4: capture at 3, look up at 2 and 4.
@@ -362,7 +370,7 @@ mod tests {
 
     #[test]
     fn startup_warm_widths_capture_the_rung_lookup_uses() {
-        let header = 0u32;
+        let header = cuteafd_ffi::DecodeStepHeader::default();
         let graphs = bucketed_graphs(&header);
         // Trace rows 3 and 17/20 under a cap of 20: warm at admitted widths, never at 4 or 32.
         let warm = super::super::live_rows::startup_rows(|rows| graphs.graph_rows(rows),
@@ -384,7 +392,7 @@ mod tests {
 
     #[test]
     fn bucketed_pins_and_warm_gating_use_the_rung() {
-        let header = 0u32;
+        let header = cuteafd_ffi::DecodeStepHeader::new(1, 1, false).unwrap();
         let mut graphs = bucketed_graphs(&header);
         graphs.pins = [46].map(|rows| graphs.graph_rows(rows)).into_iter().collect();
         assert!(graphs.pins.contains(&48));

@@ -15,6 +15,13 @@ pub struct Fixture {
     events: PathBuf,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedProgramLaunch {
+    pub index: u32,
+    pub ptrs: Vec<usize>,
+    pub scalars: Vec<u64>,
+}
+
 impl Fixture {
     pub fn directory(&self) -> &std::path::Path {
         self.module.parent().expect("fixture module has a directory")
@@ -335,6 +342,43 @@ impl Fixture {
         };
         anyhow::ensure!(status == 0, "fixture rejected reply program {index}");
         Ok(())
+    }
+
+    /// Start (or reset) capturing program launch arguments (pointers and scalars) on the fixture.
+    pub fn record_program_launches(&self, library: &NativeLibrary) -> Result<()> {
+        // SAFETY: fixture-only export resets a static launch ring.
+        unsafe { library.lib.get::<unsafe extern "C" fn()>(b"fixture_record_program_launches")?(); }
+        Ok(())
+    }
+
+    /// Return all captured program launches since the last [`Self::record_program_launches`].
+    pub fn program_launches(&self, library: &NativeLibrary) -> Result<Vec<RecordedProgramLaunch>> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct RawRecord {
+            index: u32,
+            nptrs: u32,
+            nscalars: u32,
+            _pad: u32,
+            ptrs: [u64; 24],
+            scalars: [u64; 8],
+        }
+        // SAFETY: fixture-only exports copy bounded launch records into `RawRecord`.
+        let count = unsafe { library.lib.get::<unsafe extern "C" fn() -> u32>(b"fixture_program_launch_count")?() };
+        let fetch: Symbol<unsafe extern "C" fn(u32, *mut RawRecord) -> i32> =
+            unsafe { library.lib.get(b"fixture_program_launch_record")? };
+        let mut out = Vec::with_capacity(count as usize);
+        for at in 0..count {
+            let mut raw = RawRecord { index: 0, nptrs: 0, nscalars: 0, _pad: 0, ptrs: [0; 24], scalars: [0; 8] };
+            let rc = unsafe { fetch(at, &mut raw) };
+            anyhow::ensure!(rc == 0, "fixture rejected launch record query at {at}");
+            out.push(RecordedProgramLaunch {
+                index: raw.index,
+                ptrs: raw.ptrs[..raw.nptrs as usize].iter().map(|&p| p as usize).collect(),
+                scalars: raw.scalars[..raw.nscalars as usize].to_vec(),
+            });
+        }
+        Ok(out)
     }
 
     pub fn configure_exl3(&self, library: &NativeLibrary, words: &[u32; 16]) -> Result<()> {

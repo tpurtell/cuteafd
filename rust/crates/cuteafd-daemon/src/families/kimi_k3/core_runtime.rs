@@ -14,11 +14,11 @@ impl Projected<'_,'_> {
     fn run(&self,rows:usize,input:Buffer,output:Buffer,stream:*mut c_void)->Result<()> {
         self.projection.local(rows,input,self.weights,self.scratch,output,stream)
     }
-    fn run_live(&self,rows:usize,input:Buffer,output:Buffer,live_rows_ptr:*const u32,stream:*mut c_void)->Result<()> {
-        if live_rows_ptr.is_null() {
+    fn run_live(&self,rows:usize,input:Buffer,output:Buffer,step_header:Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>,stream:*mut c_void)->Result<()> {
+        if step_header.is_none() {
             return self.run(rows,input,output,stream);
         }
-        self.projection.local_live(rows,input,self.weights,self.scratch,output,live_rows_ptr,stream)
+        self.projection.local_live(rows,input,self.weights,self.scratch,output,step_header,stream)
     }
 }
 
@@ -70,10 +70,10 @@ pub(crate) fn kda_projected(core:&KimiKdaCore<'_>,projections:[Projected<'_,'_>;
 /// the lane-stream `DECODE_STEP_HEADER` upload does) and must not be overwritten until all reads
 /// from that launch or replay complete.
 pub(crate) unsafe fn live_kda_projected(core:&KimiKdaCore<'_>,projections:[Projected<'_,'_>;4],grouped:Option<&GroupedTrellis<'_>>,
-    weights:KimiKdaCoreWeights,batch:KimiKdaCoreBatch,live_rows_ptr:*const u32,stream:*mut c_void)->Result<()> {
-    if live_rows_ptr.is_null() {
+    weights:KimiKdaCoreWeights,batch:KimiKdaCoreBatch,step_header:Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>,stream:*mut c_void)->Result<()> {
+    let Some(header) = step_header else {
         return kda_projected(core,projections,grouped,weights,batch,stream);
-    }
+    };
     let outputs=[batch.q,batch.k,batch.v,batch.gate];
     match grouped {
         Some(grouped) if projections.iter().all(|p| p.weights.bits==grouped.bits()
@@ -89,14 +89,14 @@ pub(crate) unsafe fn live_kda_projected(core:&KimiKdaCore<'_>,projections:[Proje
             let members=std::array::from_fn(|i|GroupedMember{payload:projections[i].weights.payload.buffer,
                 suh:projections[i].weights.suh.buffer,svh:projections[i].weights.svh.buffer,output:outputs[i]});
             grouped.launch_live(batch.rows,batch.input,members,get("rotated"),get("table"),get("scales"),
-                get("partial"),get("accumulator"),live_rows_ptr,stream)?;
+                get("partial"),get("accumulator"),Some(header),stream)?;
         }
         _ => for (projection,output) in projections.iter().zip(outputs) {
-            projection.run_live(batch.rows,batch.input,output,live_rows_ptr,stream)?;
+            projection.run_live(batch.rows,batch.input,output,Some(header),stream)?;
         },
     }
-    // SAFETY: caller upholds device, alignment, non-aliasing, and replay lifetime for `live_rows_ptr`.
-    unsafe { core.launch_live(weights,batch,live_rows_ptr,stream)?; }
+    // SAFETY: caller upholds device, alignment, non-aliasing, and replay lifetime for `header`.
+    unsafe { core.launch_live(weights,batch,header.live_rows_ptr(),stream)?; }
     Ok(())
 }
 /// Stored kv_a N640 is transformed in full; the split norm consumes its N576 prefix.
@@ -143,22 +143,22 @@ pub(crate) fn ffn_projected(gate:Projected<'_,'_>,up:Projected<'_,'_>,down:Proje
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn live_ffn_projected(gate:Projected<'_,'_>,up:Projected<'_,'_>,down:Projected<'_,'_>,situ:&KimiSitu<'_>,
     copy:&V41PeerCopy<'_>,rows:usize,input:Buffer,gate_output:Buffer,up_output:Buffer,gate_up:Buffer,
-    activated:Buffer,live_rows_ptr:*const u32,stream:*mut c_void)->Result<Buffer> {
-    if live_rows_ptr.is_null() {
+    activated:Buffer,step_header:Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>,stream:*mut c_void)->Result<Buffer> {
+    let Some(header) = step_header else {
         return ffn_projected(gate,up,down,situ,copy,rows,input,gate_output,up_output,gate_up,activated,stream);
-    }
+    };
     let width=gate.projection.program.policy().output;
     ensure!(width==up.projection.program.policy().output && width==down.projection.program.policy().input,
         "K6 FFN intermediate widths differ");
-    gate.run_live(rows,input,gate_output,live_rows_ptr,stream)?;
-    up.run_live(rows,input,up_output,live_rows_ptr,stream)?;
-    // SAFETY: caller upholds device, alignment, non-aliasing, and replay lifetime for `live_rows_ptr`;
+    gate.run_live(rows,input,gate_output,Some(header),stream)?;
+    up.run_live(rows,input,up_output,Some(header),stream)?;
+    // SAFETY: caller upholds device, alignment, non-aliasing, and replay lifetime for `header`;
     // gate/up/gate_up/activated are admitted lane operands retained through stream drain / replay.
     unsafe {
-        copy.interleave_bf16_live(gate_up,gate_output,up_output,rows,width,live_rows_ptr,stream)?;
-        situ.launch_live(rows,gate_up,activated,live_rows_ptr,stream)?;
+        copy.interleave_bf16_live(gate_up,gate_output,up_output,rows,width,header.live_rows_ptr(),stream)?;
+        situ.launch_live(rows,gate_up,activated,header.live_rows_ptr(),stream)?;
     }
-    down.projection.core_live(rows,activated,down.weights,down.scratch,live_rows_ptr,stream)
+    down.projection.core_live(rows,activated,down.weights,down.scratch,Some(header),stream)
 }
 
 /// Whole-FFN (`side == 1`, 1-RTX) projection.
@@ -194,40 +194,41 @@ pub(crate) unsafe fn live_ffn_projected(gate:Projected<'_,'_>,up:Projected<'_,'_
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn live_ffn_projected_local(gate:Projected<'_,'_>,up:Projected<'_,'_>,down:Projected<'_,'_>,situ:&KimiSitu<'_>,
     copy:&V41PeerCopy<'_>,rows:usize,input:Buffer,gate_output:Buffer,up_output:Buffer,gate_up:Buffer,
-    activated:Buffer,output:Buffer,live_rows_ptr:*const u32,stream:*mut c_void)->Result<()> {
+    activated:Buffer,output:Buffer,step_header:Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>,stream:*mut c_void)->Result<()> {
     let width=gate.projection.program.policy().output;
     ensure!(width==up.projection.program.policy().output && width==down.projection.program.policy().input,
         "K6 FFN intermediate widths differ");
     ensure!(down.projection.program.policy().side == 1, "whole Kimi FFN must have native local egress");
-    if live_rows_ptr.is_null() {
+    let Some(header) = step_header else {
         gate.run(rows,input,gate_output,stream)?;
         up.run(rows,input,up_output,stream)?;
         copy.interleave_bf16(gate_up,gate_output,up_output,rows,width,stream)?;
         situ.launch(rows,gate_up,activated,stream)?;
-        return whole_ffn_down_live(&down,rows,activated,output,std::ptr::null(),stream);
-    }
-    gate.run_live(rows,input,gate_output,live_rows_ptr,stream)?;
-    up.run_live(rows,input,up_output,live_rows_ptr,stream)?;
-    // SAFETY: caller upholds device, alignment, non-aliasing, and replay lifetime for `live_rows_ptr`;
+        return whole_ffn_down_live(&down,rows,activated,output,None,stream);
+    };
+    gate.run_live(rows,input,gate_output,Some(header),stream)?;
+    up.run_live(rows,input,up_output,Some(header),stream)?;
+    // SAFETY: caller upholds device, alignment, non-aliasing, and replay lifetime for `header`;
     // gate/up/gate_up/activated are admitted lane operands retained through stream drain / replay.
     unsafe {
-        copy.interleave_bf16_live(gate_up,gate_output,up_output,rows,width,live_rows_ptr,stream)?;
-        situ.launch_live(rows,gate_up,activated,live_rows_ptr,stream)?;
+        copy.interleave_bf16_live(gate_up,gate_output,up_output,rows,width,header.live_rows_ptr(),stream)?;
+        situ.launch_live(rows,gate_up,activated,header.live_rows_ptr(),stream)?;
     }
-    whole_ffn_down_live(&down,rows,activated,output,live_rows_ptr,stream)
+    whole_ffn_down_live(&down,rows,activated,output,Some(header),stream)
 }
 
-/// Dispatches 1-RTX whole-FFN `down` (`side == 1`) uniformly through `Projection::local` on null
-/// `live_rows_ptr` and `Projection::local_live` on non-null `live_rows_ptr`, keeping K8 (`<= 129`
+/// Dispatches 1-RTX whole-FFN `down` (`side == 1`) uniformly through `Projection::local` on `None`
+/// `step_header` and `Projection::local_live` on `Some(header)`, keeping K8 (`<= 129`
 /// rows) on row-invariant fused local (`fused_local` / `fused_local_live`, avoiding unfused K8
-/// `shared_down_owned` `8/32/48` decode route edges) and K6/prefill on the matching unfused chain.
+/// `shared_down_owned` `8/32/48` decode route edges) and K6 on the matching unfused chain
+/// (1-stripe `<=64`, 2-stripe Option A2-a `65..=128`, fail-closed above `128`).
 fn whole_ffn_down_live(down:&Projected<'_,'_>,rows:usize,activated:Buffer,output:Buffer,
-    live_rows_ptr:*const u32,stream:*mut c_void)->Result<()> {
+    step_header:Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>,stream:*mut c_void)->Result<()> {
     ensure!(down.projection.program.policy().side == 1, "whole Kimi FFN must have native local egress");
-    if live_rows_ptr.is_null() {
+    if step_header.is_none() {
         return down.projection.local(rows,activated,down.weights,down.scratch,output,stream);
     }
-    down.projection.local_live(rows,activated,down.weights,down.scratch,output,live_rows_ptr,stream)
+    down.projection.local_live(rows,activated,down.weights,down.scratch,output,step_header,stream)
 }
 
 /// Resolve both possible MLA ownership geometries before placement samples CUDA.
@@ -1022,10 +1023,17 @@ mod runtime_layout_tests {
         let (k, n, live_cap, fused_cap) = (128usize, 256usize, 160usize, 129usize);
         let activated = Allocation::new(device, live_cap * k * 2, crate::shared::memory::TEST)?;
         device.run(|| library.copy_h2d(activated.buffer, &7u32.to_ne_bytes()))?;
+        // Also seed stripe-2 base (`64 * k * 2`) with ready word `7` for Option A2-a CPU fixture launches.
+        let stripe2_view = Buffer {
+            ptr: activated.buffer.ptr.wrapping_byte_add(64 * k * 2),
+            bytes: (live_cap - 64) * k * 2,
+            ..activated.buffer
+        };
+        device.run(|| library.copy_h2d(stripe2_view, &7u32.to_ne_bytes()))?;
         let output = Allocation::new(device, live_cap * n * 2, crate::shared::memory::TEST)?;
         let live_header = Allocation::new(device, 256, crate::shared::memory::TEST)?;
-        let live_ptr = live_header.buffer.ptr.cast::<u32>();
         let clear = |b: Buffer| Buffer { flags: 0, ..b };
+        let step_header = cuteafd_ffi::DecodeStepHeaderDeviceRef::from_buffer(clear(live_header.buffer))?;
 
         let ptrs = |names: &[&str], live: bool| names.iter().copied()
             .chain(live.then_some("live_rows_ptr"))
@@ -1160,30 +1168,41 @@ mod runtime_layout_tests {
             weights.svh.buffer.flags = 0;
 
             let down = Projected { projection: &projection, weights: &weights, scratch: &scratch };
-            for rows in [1usize, 8, 16, 32, 48, 64, 129, 130, 160] {
+            for rows in [1usize, 8, 16, 32, 48, 64, 96, 128, 129, 130, 160] {
                 let expected_null = if has_fused && rows <= fused_cap { "F" } else { "ICO" };
                 let before = fixture.events()?.len();
                 whole_ffn_down_live(&down, rows, clear(activated.buffer), clear(output.buffer),
-                    std::ptr::null(), std::ptr::null_mut())?;
+                    None, std::ptr::null_mut())?;
                 let got: String = fixture.events()?[before..].chars()
                     .filter(|c| matches!(c, 'I'|'C'|'O'|'F'|'L'|'i'|'c'|'o')).collect();
                 assert_eq!(got, expected_null,
-                    "bits={bits} rows={rows} null live_rows_ptr must route via Projection::local");
+                    "bits={bits} rows={rows} None step_header must route via Projection::local");
 
-                let expected_live = if has_fused {
-                    if rows <= fused_cap { "L" } else { "ICO" }
-                } else if rows <= 64 {
-                    "ico"
-                } else {
-                    "ICO"
-                };
                 let before = fixture.events()?.len();
-                whole_ffn_down_live(&down, rows, clear(activated.buffer), clear(output.buffer),
-                    live_ptr, std::ptr::null_mut())?;
-                let got: String = fixture.events()?[before..].chars()
-                    .filter(|c| matches!(c, 'I'|'C'|'O'|'F'|'L'|'i'|'c'|'o')).collect();
-                assert_eq!(got, expected_live,
-                    "bits={bits} rows={rows} non-null live_rows_ptr must route via Projection::local_live");
+                let res = whole_ffn_down_live(&down, rows, clear(activated.buffer), clear(output.buffer),
+                    Some(step_header), std::ptr::null_mut());
+                let expected_live = if has_fused {
+                    (rows <= fused_cap).then_some("L")
+                } else if rows <= 64 {
+                    Some("ico")
+                } else if rows <= 128 {
+                    Some("icico")
+                } else {
+                    None
+                };
+                if let Some(expect) = expected_live {
+                    res?;
+                    let got: String = fixture.events()?[before..].chars()
+                        .filter(|c| matches!(c, 'I'|'C'|'O'|'F'|'L'|'i'|'c'|'o')).collect();
+                    assert_eq!(got, expect,
+                        "bits={bits} rows={rows} Some(step_header) must route via Projection::local_live");
+                } else {
+                    // Strict fail-closed contract (#1567 I2): Some(step_header) above supported live
+                    // capacity must NEVER silently fall through to exact-row launch.
+                    assert!(res.is_err(), "bits={bits} rows={rows}: unsupported live request must fail closed");
+                    assert_eq!(fixture.events()?.len(), before,
+                        "bits={bits} rows={rows}: failed live request must launch zero kernels");
+                }
             }
             (weights.payload.buffer.flags, weights.suh.buffer.flags, weights.svh.buffer.flags) = saved_flags;
         }
@@ -1230,9 +1249,9 @@ mod runtime_layout_tests {
             codebook: Exl3Codebook::Mul1,
         };
         let side2_down = Projected { projection: &side2_proj, weights: &side2_weights, scratch: &side2_scratch };
-        for ptr in [std::ptr::null(), live_ptr] {
+        for header in [None, Some(step_header)] {
             let err = whole_ffn_down_live(&side2_down, 8, clear(activated.buffer), clear(output.buffer),
-                ptr, std::ptr::null_mut()).unwrap_err().to_string();
+                header, std::ptr::null_mut()).unwrap_err().to_string();
             assert!(err.contains("whole Kimi FFN must have native local egress"), "{err}");
         }
         Ok(())
@@ -1341,7 +1360,7 @@ mod runtime_layout_tests {
         let replay = synth(kda_geom.replay_bytes_for(cap));
         let kda_scratch = synth(kda_scratch_bytes);
         let live_header = Allocation::new(device, 256, crate::shared::memory::TEST)?;
-        let live_ptr = live_header.buffer.ptr.cast::<u32>();
+        let step_header = cuteafd_ffi::DecodeStepHeaderDeviceRef::from_buffer(clear(live_header.buffer))?;
 
         for (bits, codebook_str, codebook_enum) in [
             (6usize, "mcg", Exl3Codebook::Mcg),
@@ -1544,18 +1563,18 @@ mod runtime_layout_tests {
                 // SAFETY: synthetic fake-DSO fixture pointers are never dereferenced by GPU hardware.
                 unsafe {
                     live_kda_projected(&kda_core, projs(), Some(&grouped), core_weights, mk_batch(bucket),
-                        clear(live_header.buffer).ptr.cast(), std::ptr::null_mut())?;
+                        Some(step_header), std::ptr::null_mut())?;
                 }
                 let got: String = fixture.events()?[before..].chars()
                     .filter(|c| matches!(c, 'R'|'r'|'I'|'C'|'O'|'F'|'l'|'s'|'t'|'u'|'X'|'Y'|'Z'|'x'|'y'|'z')).collect();
                 assert_eq!(got, "xyzr",
                     "bits={bits} {codebook_str} bucket={bucket}: MUST uniformly launch _g4_live (xyz) + live KDA core (r)");
 
-                // Null live_rows_ptr delegates to exact _g4 (XYZ) + exact KDA core (R).
+                // None step_header delegates to exact _g4 (XYZ) + exact KDA core (R).
                 let before = fixture.events()?.len();
                 unsafe {
                     live_kda_projected(&kda_core, projs(), Some(&grouped), core_weights, mk_batch(bucket),
-                        std::ptr::null(), std::ptr::null_mut())?;
+                        None, std::ptr::null_mut())?;
                 }
                 let got: String = fixture.events()?[before..].chars()
                     .filter(|c| matches!(c, 'R'|'r'|'I'|'C'|'O'|'F'|'l'|'s'|'t'|'u'|'X'|'Y'|'Z'|'x'|'y'|'z')).collect();
@@ -1566,7 +1585,7 @@ mod runtime_layout_tests {
                 let before = fixture.events()?.len();
                 unsafe {
                     live_kda_projected(&kda_core, projs(), None, core_weights, mk_batch(bucket),
-                        live_ptr, std::ptr::null_mut())?;
+                        Some(step_header), std::ptr::null_mut())?;
                 }
                 let got: String = fixture.events()?[before..].chars()
                     .filter(|c| matches!(c, 'R'|'r'|'I'|'C'|'O'|'F'|'l'|'s'|'t'|'u'|'X'|'Y'|'Z'|'x'|'y'|'z')).collect();
@@ -1591,7 +1610,7 @@ mod runtime_layout_tests {
             // SAFETY: synthetic fake-DSO test; fails before launching because _g4_live is absent.
             let err = unsafe {
                 live_kda_projected(&kda_core, projs(), Some(&grouped_no_live), core_weights, mk_batch(8),
-                    live_ptr, std::ptr::null_mut())
+                    Some(step_header), std::ptr::null_mut())
             }.unwrap_err().to_string();
             assert!(err.contains("grouped live trellis program unavailable"), "{err}");
 
