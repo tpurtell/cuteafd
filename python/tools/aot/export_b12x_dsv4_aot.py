@@ -372,6 +372,15 @@ def draft_bf16_shapes():
     return result
 
 
+def qwen4moe_draft_bf16_shapes():
+    """(K, N) of the external Qwen4 MoE DFlash2 drafter's BF16 projections
+    (RadixArk/Qwen4-35B-A3B-Dflash2: hidden 2048, 16 query and 2 KV heads of 128,
+    MLP 6144, five taps, conv width hidden/4, selector rank 256)."""
+    h, heads, kv, d, inter, taps = 2048, 16, 2, 128, 6144, 5
+    return {(h, 2 * inter), (inter, h), (h * taps, h), (h, h // 4), (h, 256),
+            (h, (heads + 2 * kv) * d), (h, 2 * kv * d), (heads * d, h)}
+
+
 def inkling_draft_programs():
     from functools import partial
     from b12x.integration.cuteafd import inkling_drafter as draft
@@ -3982,6 +3991,13 @@ def build_worklist(args, props):
             raise SystemExit("Qwen4 MoE export exceeds the native 128/4096-row and 1M-context capacities")
         work.extend(qwen4moe_work(geometries, props.major * 10 + props.minor))
         manifest["families"]["qwen4moe"] = {"hidden": 2048, "routed_experts": 256, "top_k": 8}
+        if "qwen4moe" in geometries:
+            # The coordinator's external DFlash2 drafter body: shared DraftProjections, appended.
+            existing = {suffix for family, suffix, *_ in work if family == "draft_bf16"}
+            for k, n in sorted(qwen4moe_draft_bf16_shapes()):
+                if f"k{k}_n{n}" not in existing:
+                    work.append(("draft_bf16", f"k{k}_n{n}", "bf16_projection", {"max_rows": 2048},
+                                 lambda k=k, n=n: compile_draft_bf16_projection(k, n)))
         manifest["family_capacities"]["qwen4moe"] = {"max_context": min(args.max_context, 1048576)}
     if "kimik31" in geometries and not args.context_split_only and props.minor == 0:
         work += [("kimi_pmul1x_k2_shared", *item) for item in kimi_pmul_k2_shared_programs()]

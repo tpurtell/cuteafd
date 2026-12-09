@@ -262,6 +262,15 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
         }
         let code = arches.iter().enumerate().map(|(rank, arch)| {
             let selected = model.selected_programs(&shape, &expert, &core, rank)?;
+            let selected = match &opts.qwen4_moe_drafter_snapshot {
+                Some(draft) if rank == 0 => {
+                    use crate::placement::families::qwen4::moe_plan::MoeDrafter;
+                    let config: serde_json::Value = serde_json::from_slice(&std::fs::read(draft.join("config.json"))?)?;
+                    let names = MoeDrafter::program_names(&config)?;
+                    selected.with_names(&[MoeDrafter::PROGRAM_FAMILY], names.iter().map(String::as_str))
+                }
+                _ => selected,
+            };
             Ok(crate::placement::inventory::loaded_code_allowance("qwen4moe", "fp8", gpus == 2, rank as u8, arch,
                 Some(&selected)).bytes)
         }).collect::<anyhow::Result<Vec<_>>>()?;

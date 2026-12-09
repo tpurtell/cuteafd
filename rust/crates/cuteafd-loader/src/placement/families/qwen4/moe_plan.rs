@@ -789,12 +789,22 @@ pub struct MoeDrafter {
 
 impl MoeDrafter {
     pub const ARENA: &'static str = "qwen4/dflash2/gpu0";
-    /// FP8 body weights through the shared native FP8 linear (W8A16 rows): the Qwen4 MoE
-    /// program kit carries no drafter BF16 projection programs.
+    /// The checkpoint's own BF16 body, through the kit's `draft_bf16` projection programs.
     pub const REPRESENTATION: crate::families::glm5::draft_representation::GlmDraftRepresentation =
-        crate::families::glm5::draft_representation::GlmDraftRepresentation::Fp8Only;
-    /// `Fp8Rows::W8a16`'s native mode code.
+        crate::families::glm5::draft_representation::GlmDraftRepresentation::Bf16Only;
+    /// `Fp8Rows::W8a16`'s native mode code (the shared layout's unused FP8 row mode).
     pub const FP8_MODE: u8 = 0;
+    /// The program family of [`Self::program_names`].
+    pub const PROGRAM_FAMILY: &'static str = "draft_bf16";
+
+    /// The coordinator programs a drafter of `config` loads beside the target's own.
+    pub fn program_names(config: &serde_json::Value) -> Result<Vec<String>> {
+        let draft = crate::families::glm5::draft_physical::GlmDflashConfig::from_value(config)?;
+        let mut names = draft.projection_shapes().iter().map(|(k, n)| format!("draft_bf16_k{k}_n{n}")).collect::<Vec<_>>();
+        names.sort();
+        names.dedup();
+        Ok(names)
+    }
 
     /// `config` is the drafter's `config.json`; `slots` its context rings (the target's state
     /// slots), `sequences` a draft step's widest batch, `sms` the coordinator's SM count.

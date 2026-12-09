@@ -358,6 +358,14 @@ impl ProgramSet {
             scratch: Vec::new() }
     }
 
+    /// Adds an optional owner's programs (an external drafter's projections) to the launch's set.
+    pub fn with_names<'a>(mut self, families: &[&str], names: impl IntoIterator<Item = &'a str>) -> Self {
+        let added = Self::from_names(families, names);
+        for family in added.families { if !self.families.contains(&family) { self.families.push(family); } }
+        for name in added.names { if !self.names.contains(&name) { self.names.push(name); } }
+        self
+    }
+
     /// Programs of `families` in `manifest` (PROGRAMS.json).
     pub fn from_manifest(manifest: &Value, families: &[&str]) -> Self {
         Self::from_manifest_filtered(manifest, families, |_| true)
