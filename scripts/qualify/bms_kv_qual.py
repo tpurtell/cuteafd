@@ -12,7 +12,8 @@ RFC #402 R3 / #406) across all eligible GQA and MLA families using one unified, 
     verifying byte-identical outputs (within-arm & vs chunk-1 reference), prefix-hit telemetry,
     zero store/restore errors, and idle page conservation.
   - G10 (`g10-fidelity-memory`): Generated-row `fidelity.rs` `verdict()` ONLY (refusing all-rows
-    or context-row substitution), golden `N=1` vs `N` boundary coverage at `64/65/128/8192`, and
+    or context-row substitution), launch-matched golden `N=1` vs `N` boundary coverage at
+    `64/65/128/8192` (opt-in exact reference probes packing sensitivity instead), and
     `/v1/memory` reconciliation (`other_bytes == 0` across all devices/stages + single-counted
     named BMS owners).
   - G11 (`g11-matched-ab`): Alternating AB/BA matched performance and VRAM headroom curve
@@ -758,10 +759,10 @@ class BmsQualPlan:
     strict_zero_power_cap: bool = False
     max_host_load_ratio: float = 0.0
     memory_leak_tolerance_bytes: int = 0
-    # `exact`: the N=1 golden reference is its own cold launch (CONCURRENCY=1, no prefix cache,
-    # exact prefill packing). `matched`: it launches with the batch arm's own settings, so only
-    # the request count differs.
-    golden_reference: str = "exact"
+    # `matched`: default N=1 golden reference uses the batch arm's own settings, so only
+    # the request count differs. `exact`: opt-in packing-sensitivity probe with a separate cold
+    # launch. `command`: an external golden command replaces the HTTP reference.
+    golden_reference: str = "matched"
     golden_control_format: str | None = None
 
 
@@ -1909,17 +1910,20 @@ def build_bms_qual_plan(
         )
     if args.golden_command and "{prompt_len}" not in args.golden_command:
         raise ValueError("--golden-command template must include {prompt_len} so every boundary length is exercised")
-    golden_reference = getattr(args, "golden_reference", "exact") or "exact"
-    if golden_reference not in GOLDEN_REFERENCE_MODES:
-        raise ValueError(f"--golden-reference must be one of {list(GOLDEN_REFERENCE_MODES)}, got {golden_reference!r}")
+    explicit_reference = getattr(args, "golden_reference", None)
+    if explicit_reference is not None and explicit_reference not in GOLDEN_REFERENCE_MODES:
+        raise ValueError(f"--golden-reference must be one of {list(GOLDEN_REFERENCE_MODES)}, got {explicit_reference!r}")
+    golden_reference = explicit_reference or "matched"
     golden_control_format = resolve_golden_control_format(
         getattr(args, "golden_control_format", None), spec, bms_formats=bms_formats
     )
-    if args.golden_command and (golden_reference != "exact" or golden_control_format is not None):
-        raise ValueError(
-            "--golden-reference matched and --golden-control-format apply to the HTTP N=1 vs N check; "
-            "--golden-command replaces it"
-        )
+    if args.golden_command:
+        if explicit_reference == "matched" or golden_control_format is not None:
+            raise ValueError(
+                "--golden-reference matched and --golden-control-format apply to the HTTP N=1 vs N check; "
+                "--golden-command replaces it"
+            )
+        golden_reference = "command"
     if golden_control_format is not None and "g10-fidelity-memory" not in stages:
         raise ValueError("--golden-control-format runs in G10: add g10-fidelity-memory to --stages")
     if not (0.0 <= args.max_throttle_fraction <= 1.0):
@@ -2257,7 +2261,7 @@ def build_bms_qual_plan(
                     ]
                     if spec.supports_prefill_waves:
                         n1_pairs.append(("PREFILL_WAVES", "1"))
-                    n1_label = "G10 N=1 cold exact-prefill golden ref"
+                    n1_label = "G10 N=1 packing-sensitivity probe (separate cold launch)"
                 n1_cmd, n1_stop, n1_env, n1_fb = _make_launch_and_stop(
                     repo_root=repo_root,
                     config_path=effective_config_path,
@@ -5576,6 +5580,7 @@ def run_g10_fidelity_memory_stage(
                         else:
                             n1_mode_meta = {
                                 "mode": "n1_exact_ref",
+                                "comparison_scope": "packing_sensitivity",
                                 "arm_id": arm.arm_id,
                                 "width": 1,
                                 "concurrency": 1,
@@ -6306,14 +6311,21 @@ def render_report_md(manifest: Mapping[str, Any], results: Mapping[str, Any]) ->
                 )
             boundaries = g10.get("golden_boundaries") or []
             if boundaries:
+                # Historic receipts without a reference field predate matched mode.
+                reference = g10.get("golden_reference", "exact")
+                reference_description = {
+                    "matched": "launch-matched; only the request count differs",
+                    "exact": "packing-sensitivity probe, not like-for-like: separate cold launch, "
+                             "CONCURRENCY=1, no prefix cache, exact prefill packing when supported; "
+                             "selected checks still gate this run",
+                    "command": "external golden command replaces the HTTP reference",
+                }.get(reference, "unknown reference mode")
                 lines.extend(
                     [
                         "",
                         "### G10 Golden `N=1` vs `N` Prefill Boundaries",
                         "",
-                        f"N=1 reference: `{g10.get('golden_reference', 'exact')}` "
-                        "(`exact`: its own cold launch, CONCURRENCY=1, no prefix cache, exact prefill packing; "
-                        "`matched`: launched as the batch arm, only the request count differs). "
+                        f"N=1 reference: `{reference}` ({reference_description}). "
                         "Control rows are reported, never gated; a control's cleanup gates like every arm's.",
                         "",
                         "| BMS Format | Target Tokens | N=1 Tokens | Batch (N) Tokens | Mode | Verdict |",
@@ -6601,10 +6613,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--golden-reference",
-        default="exact",
+        default=None,
         choices=GOLDEN_REFERENCE_MODES,
-        help="G10 golden N=1 reference launch: 'exact' (default: its own cold launch with CONCURRENCY=1, no prefix "
-        "cache, exact prefill packing) or 'matched' (the batch arm's own launch settings; only the request count differs)",
+        help="G10 HTTP golden N=1 reference: 'matched' (default, batch arm's own launch settings; only the request "
+        "count differs) or 'exact' (opt-in packing-sensitivity probe: separate cold launch with CONCURRENCY=1, "
+        "no prefix cache, exact prefill packing when supported)",
     )
     parser.add_argument(
         "--golden-control-format",

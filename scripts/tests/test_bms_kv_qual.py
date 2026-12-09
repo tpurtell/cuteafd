@@ -1319,6 +1319,8 @@ def test_end_to_end_mocked_four_stage_run_with_sealed_artifacts_and_zero_api_key
         assert all(b["mode"] == "http-n1-vs-batch" for b in g10_bounds)
         assert all(b["n1_prompt_tokens"] == b["prompt_len"] for b in g10_bounds)
         assert all(b["batch_prompt_tokens"] == b["prompt_len"] for b in g10_bounds)
+        assert results["stages"]["g10-fidelity-memory"]["golden_reference"] == "matched"
+        assert all(b["n1_mode"]["mode"] == "n1_matched_ref" for b in g10_bounds)
         assert all(b["n1_mode"]["width"] == 1 and b["batch_mode"]["width"] == 4 for b in g10_bounds)
         assert all(b["n1_mode"]["arm_id"] != b["batch_mode"]["arm_id"] for b in g10_bounds)
         assert results["stages"]["g11-matched-ab"]["verdict"] == "PASS"
@@ -3411,10 +3413,11 @@ def _glmf_g10_dry_run(tmp_path: Path, *extra: str) -> dict[str, Any]:
     return json.loads(proc.stdout)
 
 
-def test_g10_matched_golden_reference_launches_exactly_as_the_batch_arm(tmp_path: Path):
-    """#419: `--golden-reference matched` launches the N=1 reference with the batch arm's own
-    command and env, so the two differ only in the request count (1 vs --golden-batch-n)."""
-    plan = _glmf_g10_dry_run(tmp_path, "--golden-reference", "matched", "--golden-batch-n", "4")
+@pytest.mark.parametrize("reference_arg", [(), ("--golden-reference", "matched")], ids=["default", "explicit"])
+def test_g10_matched_golden_reference_launches_exactly_as_the_batch_arm(tmp_path: Path, reference_arg):
+    """#535: default and explicit matched use the batch arm's command and env, so only
+    the request count differs (1 vs --golden-batch-n)."""
+    plan = _glmf_g10_dry_run(tmp_path, *reference_arg, "--golden-batch-n", "4")
     assert plan["golden_reference"] == "matched"
     arms = {a["arm_id"]: a for a in plan["g10_arms"]}
     ref, batch = arms["g10-bms-i4m-n1-ref"], arms["g10-bms-i4m"]
@@ -3431,14 +3434,21 @@ def test_g10_matched_golden_reference_launches_exactly_as_the_batch_arm(tmp_path
     assert {c["prompt_len"] for c in checks} == {64, 65, 128, 8192}
     assert all(c["mode"] == "http-n1-vs-batch" and c["batch_n"] == 4 and not c["control"] for c in checks)
 
-    # The default stays the exact cold reference.
-    (tmp_path / "exact").mkdir()
-    exact = _glmf_g10_dry_run(tmp_path / "exact")
+def test_g10_exact_golden_reference_is_an_opt_in_packing_sensitivity_probe(tmp_path: Path):
+    exact = _glmf_g10_dry_run(tmp_path, "--golden-reference", "exact")
     assert exact["golden_reference"] == "exact"
     eref = {a["arm_id"]: a for a in exact["g10_arms"]}["g10-bms-i4m-n1-ref"]
+    assert "packing-sensitivity probe" in eref["label"]
     ejoined = " ".join(eref["launch_command"])
     for present in ("CONCURRENCY=1", "PREFIX_CACHE_ENTRIES=0", "PREFILL_PACKING=exact", "PREFILL_WAVES=1"):
         assert present in ejoined
+
+
+def test_g10_external_command_without_reference_stays_supported(tmp_path: Path):
+    plan = _glmf_g10_dry_run(tmp_path, "--golden-command", "echo {prompt_len}")
+    assert plan["golden_reference"] == "command"
+    assert not any(a["role"] == "golden_n1_ref" for a in plan["g10_arms"])
+    assert all(c["mode"] == "command" for c in plan["g10_golden_checks"])
 
 
 def test_g10_golden_control_format_plans_an_ungated_non_bms_pair(tmp_path: Path):
@@ -3608,6 +3618,7 @@ def test_g10_golden_control_failures_never_gate(tmp_path: Path, monkeypatch):
     report = (tmp_path / "checks" / "out" / "REPORT.md").read_text(encoding="utf-8")
     assert "`fp8` (control)" in report and "N=1 reference: `matched`" in report
     assert "Golden control `fp8` (not gated):** boundaries `FAIL`" in report
+    assert "launch-matched; only the request count differs" in report
 
     results, _ = _run_g10_matched_with_control(tmp_path / "launch", monkeypatch, control_launch_fails=True)
     g10 = results["stages"]["g10-fidelity-memory"]
