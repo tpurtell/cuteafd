@@ -99,6 +99,9 @@ struct Call {
 pub struct GlmOutputParser {
     options: GlmParserOptions,
     mode: Mode,
+    /// Ling shares GLM XML argument syntax but has native role delimiters and
+    /// permits a tool call to end reasoning without an explicit close.
+    ling_roles: bool,
     pending: String,
     call: Option<Call>,
     calls: usize,
@@ -123,9 +126,14 @@ impl GlmOutputParser {
     pub fn with_stream_args(mut options: GlmParserOptions, stream_args: bool) -> Self {
         options.stop_sequences.retain(|sequence| !sequence.is_empty());
         let mode = if options.thinking { Mode::Reasoning } else { Mode::Content };
-        Self { options, mode, pending: String::new(), call: None, calls: 0, content_started: false,
+        Self { options, mode, ling_roles: false, pending: String::new(), call: None, calls: 0, content_started: false,
             held_whitespace: String::new(), stop: None, stream_args: ArgStream::new(stream_args),
             streamed: false }
+    }
+
+    pub(crate) fn with_ling_roles(mut self) -> Self {
+        self.ling_roles = true;
+        self
     }
 
     /// Consume generated text; returns the chunks it completes.
@@ -178,9 +186,13 @@ impl GlmOutputParser {
 
     fn markers(&self) -> Vec<(&str, Marker)> {
         let mut markers = vec![(THINK_OPEN, Marker::ThinkOpen), (THINK_CLOSE, Marker::ThinkClose)];
-        markers.extend(STOP_MARKERS.iter().map(|marker| (*marker, Marker::Stop)));
+        let stops: &[&str] = if self.ling_roles {
+            &["<|endoftext|>", "<|role_end|>", "<|startoftext|>", "<role>", "</role>",
+                "<tool_response>", "</tool_response>"]
+        } else { &STOP_MARKERS };
+        markers.extend(stops.iter().map(|marker| (*marker, Marker::Stop)));
         if self.tools_enabled() {
-            if self.mode == Mode::Content { markers.push((TOOL_CALL, Marker::Call)); }
+            if self.mode == Mode::Content || self.ling_roles { markers.push((TOOL_CALL, Marker::Call)); }
         } else {
             markers.push((TOOL_CALL, Marker::Stop));
             markers.push((TOOL_CALL_END, Marker::Stop));

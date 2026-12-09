@@ -89,7 +89,7 @@ pub(crate) fn system_placement(profile: &ModelProfile) -> SystemPlacement {
         ModelEncoding::Inkling(encoding) => encoding.render(&body, &super::inkling2::InklingPromptOptions::default()).is_err(),
         ModelEncoding::Hy4Flash(encoding) => encoding.render(&body, &super::hy4_flash::Hy4PromptOptions::default()).is_err(),
         ModelEncoding::MiniMax(encoding) => encoding.render(&body, &super::minimax::MiniMaxPromptOptions::default()).is_err(),
-        ModelEncoding::DeepseekV4 | ModelEncoding::DeepseekV41 | ModelEncoding::Kimi(_) | ModelEncoding::Ernie55Flash(_) | ModelEncoding::Qwen4Moe(_) => false,
+        ModelEncoding::DeepseekV4 | ModelEncoding::DeepseekV41 | ModelEncoding::Kimi(_) | ModelEncoding::Ernie55Flash(_) | ModelEncoding::Ling3(_) | ModelEncoding::Qwen4Moe(_) => false,
     };
     if rejects { SystemPlacement::FirstOnly } else { SystemPlacement::Anywhere }
 }

@@ -1846,3 +1846,74 @@ async fn qwen4_moe_gateway_dispatch_handles_every_effort_and_thinking_mode() {
         server.abort();
     }
 }
+
+#[tokio::test]
+async fn ling_chat_responses_messages_share_tool_and_structured_output_paths() {
+    use crate::openai::chat::ling3::tests::encoding;
+    let profile = ModelProfile::new("ling-test", ModelEncoding::Ling3(Arc::new(encoding())));
+    let schema = strict_schema();
+    for tools in [false, true] {
+        let output = if tools {
+            "<tool_call>weather\n<arg_key>city</arg_key>\n<arg_value>Taipei</arg_value>\n</tool_call><|role_end|>"
+        } else { "{\"city\":\"Taipei\"}<|role_end|>" };
+        let (app, worker) = serve(profile.clone(), None, vec![output; 3], false);
+        let mut chat = json!({"model":"ling-test","messages":[{"role":"user","content":"Report Taipei."}],
+            "thinking":{"type":"disabled"}});
+        let mut messages = json!({"model":"ling-test","messages":[{"role":"user","content":"Report Taipei."}],"max_tokens":64});
+        let mut responses = json!({"model":"ling-test","input":"Report Taipei.","reasoning":{"effort":"none"},"store":false});
+        let format = json!({"type":"json_schema","name":"weather","schema":schema,"strict":true});
+        if tools {
+            chat["tools"] = json!([{"type":"function","function":{"name":"weather","parameters":schema,"strict":true}}]);
+            chat["tool_choice"] = json!("required");
+            messages["tools"] = json!([{"name":"weather","input_schema":schema,"strict":true}]);
+            messages["tool_choice"] = json!({"type":"any"});
+            responses["tools"] = json!([{"type":"function","name":"weather","parameters":schema,"strict":true}]);
+            responses["tool_choice"] = json!("required");
+        } else {
+            chat["response_format"] = json!({"type":"json_schema","json_schema":{"name":"weather","schema":schema,"strict":true}});
+            messages["output_config"] = json!({"format":format});
+            responses["text"] = json!({"format":format});
+        }
+        for (path, body) in [("/v1/chat/completions", chat), ("/v1/messages", messages), ("/v1/responses", responses)] {
+            let (status, text) = post(&app, path, body).await;
+            assert_eq!(status, StatusCode::OK, "{path} tools={tools}: {text}");
+            let value: Value = serde_json::from_str(&text).unwrap();
+            let output = if tools {
+                let (name, args): (Value, Value) = match path {
+                    "/v1/chat/completions" => {
+                        let call = &value["choices"][0]["message"]["tool_calls"][0]["function"];
+                        (call["name"].clone(), serde_json::from_str(call["arguments"].as_str().unwrap()).unwrap())
+                    }
+                    "/v1/messages" => {
+                        let call = value["content"].as_array().unwrap().iter().find(|c| c["type"] == "tool_use").unwrap();
+                        (call["name"].clone(), call["input"].clone())
+                    }
+                    _ => {
+                        let call = value["output"].as_array().unwrap().iter().find(|c| c["type"] == "function_call").unwrap();
+                        (call["name"].clone(), serde_json::from_str(call["arguments"].as_str().unwrap()).unwrap())
+                    }
+                };
+                assert_eq!(name, "weather");
+                args
+            } else {
+                let content = match path {
+                    "/v1/chat/completions" => &value["choices"][0]["message"]["content"],
+                    "/v1/messages" => &value["content"][0]["text"],
+                    _ => &value["output"][0]["content"][0]["text"],
+                };
+                serde_json::from_str(content.as_str().unwrap()).unwrap()
+            };
+            assert_eq!(output, json!({"city":"Taipei"}), "{path} tools={tools}");
+        }
+        let constraints = worker.constraints.lock().unwrap();
+        assert_eq!(constraints.len(), 3);
+        assert!(constraints[0].is_some());
+        assert_eq!(constraints[0], constraints[1]);
+        assert_eq!(constraints[0], constraints[2]);
+        let prompts = worker.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 3);
+        for prompt in prompts.iter() {
+            assert!(prompt.ends_with("<role>ASSISTANT</role>\n<think></think>"), "{prompt}");
+        }
+    }
+}

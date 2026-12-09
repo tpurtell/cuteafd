@@ -1,0 +1,353 @@
+{
+  "snapshot": "e3042e5f03c61d012b1574a0956bb03b16f464fc",
+  "files": {
+    "chat_template.jinja": "3f0d3cb22b37ffe44b03317f1124d531386f9983a5c7ef41f127f314596d78b5",
+    "generation_config.json": "cb4256a3513dc362a0c36a454fe20f716873cf462adcd5ac394f43aec165c395",
+    "tokenizer.json": "e4089d45b9ad65634649f4d15733bd7c50cff78b8e2b42dbc150f2d60bebe050",
+    "tokenizer_config.json": "3d602f0df2c84027494469b21fbed457b9427729d2da1e2baaf170ee74a66f0b",
+    "config.json": "89928926dad988661c68cb24cf4b5e4e5090fc00ca11449d76afa6892e4d62cf"
+  },
+  "jinja2": "3.1.6",
+  "generation": {
+    "bos_token_id": 156891,
+    "eos_token_id": [
+      156892,
+      156895
+    ],
+    "pad_token_id": 156892,
+    "do_sample": true,
+    "temperature": 1.0,
+    "top_k": 20,
+    "top_p": 0.95
+  },
+  "markers": {
+    "<|startoftext|>": {
+      "id": 156891,
+      "special": true
+    },
+    "<|endoftext|>": {
+      "id": 156892,
+      "special": true
+    },
+    "<|role_end|>": {
+      "id": 156895,
+      "special": true
+    },
+    "<role>": {
+      "id": 157151,
+      "special": true
+    },
+    "</role>": {
+      "id": 157152,
+      "special": true
+    },
+    "<think>": {
+      "id": 156903,
+      "special": false
+    },
+    "</think>": {
+      "id": 156904,
+      "special": false
+    },
+    "<tool_call>": {
+      "id": 156896,
+      "special": false
+    },
+    "</tool_call>": {
+      "id": 156897,
+      "special": false
+    },
+    "<tool_response>": {
+      "id": 156898,
+      "special": false
+    },
+    "</tool_response>": {
+      "id": 156899,
+      "special": false
+    },
+    "<arg_key>": {
+      "id": 156905,
+      "special": false
+    },
+    "</arg_key>": {
+      "id": 156906,
+      "special": false
+    },
+    "<arg_value>": {
+      "id": 156907,
+      "special": false
+    },
+    "</arg_value>": {
+      "id": 156908,
+      "special": false
+    }
+  },
+  "cases": [
+    {
+      "name": "default",
+      "messages": [
+        {
+          "role": "user",
+          "content": "你好, world"
+        }
+      ],
+      "kwargs": {},
+      "tools": [],
+      "prompt": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>你好, world<|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "thinking_off",
+      "messages": [
+        {
+          "role": "user",
+          "content": "你好, world"
+        }
+      ],
+      "kwargs": {
+        "enable_thinking": false
+      },
+      "tools": [],
+      "prompt": "<role>SYSTEM</role>detailed thinking off<|role_end|><role>HUMAN</role>你好, world<|role_end|><role>ASSISTANT</role>\n<think></think>"
+    },
+    {
+      "name": "existing_instruction",
+      "messages": [
+        {
+          "role": "system",
+          "content": "Be concise. detailed thinking off"
+        },
+        {
+          "role": "user",
+          "content": "你好, world"
+        }
+      ],
+      "kwargs": {
+        "enable_thinking": false
+      },
+      "tools": [],
+      "prompt": "<role>SYSTEM</role>Be concise. detailed thinking off<|role_end|><role>HUMAN</role>你好, world<|role_end|><role>ASSISTANT</role>\n<think></think>"
+    },
+    {
+      "name": "two_systems",
+      "messages": [
+        {
+          "role": "system",
+          "content": "Initial."
+        },
+        {
+          "role": "user",
+          "content": "你好, world"
+        },
+        {
+          "role": "system",
+          "content": "New."
+        },
+        {
+          "role": "user",
+          "content": "你好, world"
+        }
+      ],
+      "kwargs": {},
+      "tools": [],
+      "prompt": "<role>SYSTEM</role>Initial.\ndetailed thinking on<|role_end|><role>HUMAN</role>你好, world<|role_end|><role>SYSTEM</role>New.<|role_end|><role>HUMAN</role>你好, world<|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "history_default",
+      "messages": [
+        {
+          "role": "user",
+          "content": "你好, world"
+        },
+        {
+          "role": "assistant",
+          "content": "First answer",
+          "reasoning_content": "First plan"
+        },
+        {
+          "role": "user",
+          "content": "Follow up"
+        }
+      ],
+      "kwargs": {},
+      "tools": [],
+      "prompt": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>你好, world<|role_end|><role>ASSISTANT</role>\n<think>First plan</think>First answer<|role_end|><role>HUMAN</role>Follow up<|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "history_drop",
+      "messages": [
+        {
+          "role": "user",
+          "content": "你好, world"
+        },
+        {
+          "role": "assistant",
+          "content": "First answer",
+          "reasoning_content": "First plan"
+        },
+        {
+          "role": "user",
+          "content": "Follow up"
+        }
+      ],
+      "kwargs": {
+        "preserve_thinking": false
+      },
+      "tools": [],
+      "prompt": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>你好, world<|role_end|><role>ASSISTANT</role>\n<think></think>First answer<|role_end|><role>HUMAN</role>Follow up<|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "history_inline",
+      "messages": [
+        {
+          "role": "user",
+          "content": "你好, world"
+        },
+        {
+          "role": "assistant",
+          "content": "<think>plan</think>answer"
+        },
+        {
+          "role": "user",
+          "content": "你好, world"
+        }
+      ],
+      "kwargs": {},
+      "tools": [],
+      "prompt": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>你好, world<|role_end|><role>ASSISTANT</role>\n<think>plan</think>answer<|role_end|><role>HUMAN</role>你好, world<|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "tools",
+      "messages": [
+        {
+          "role": "user",
+          "content": "你好, world"
+        }
+      ],
+      "kwargs": {},
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "lookup",
+            "description": "Find a location.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "query": {
+                  "type": "string"
+                },
+                "limit": {
+                  "type": "integer"
+                },
+                "exact": {
+                  "type": "boolean"
+                },
+                "tags": {
+                  "type": "array"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "prompt": "<role>SYSTEM</role># Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"lookup\", \"description\": \"Find a location.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}, \"exact\": {\"type\": \"boolean\"}, \"tags\": {\"type\": \"array\"}}}}}\n</tools>\n\nIf none of the functions can be used, point it out. If the given question lacks the parameters required by the function, also point it out.\nIf you need to use a function, for each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}\n<arg_key>{arg-key-1}</arg_key>\n<arg_value>{arg-value-1}</arg_value>\n<arg_key>{arg-key-2}</arg_key>\n<arg_value>{arg-value-2}</arg_value>\n...\n</tool_call>\ndetailed thinking on<|role_end|><role>HUMAN</role>你好, world<|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "tool_history",
+      "messages": [
+        {
+          "role": "user",
+          "content": "你好, world"
+        },
+        {
+          "role": "assistant",
+          "content": null,
+          "reasoning_content": "Find details.",
+          "tool_calls": [
+            {
+              "id": "call1",
+              "type": "function",
+              "function": {
+                "name": "lookup",
+                "arguments": {
+                  "query": "中文 \"raw\"",
+                  "limit": 2,
+                  "exact": true,
+                  "tags": [
+                    "x",
+                    "y"
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "content": "Result one",
+          "tool_call_id": "call1"
+        },
+        {
+          "role": "tool",
+          "content": "Result two",
+          "tool_call_id": "call2"
+        }
+      ],
+      "kwargs": {
+        "preserve_thinking": false
+      },
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "lookup",
+            "description": "Find a location.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "query": {
+                  "type": "string"
+                },
+                "limit": {
+                  "type": "integer"
+                },
+                "exact": {
+                  "type": "boolean"
+                },
+                "tags": {
+                  "type": "array"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "prompt": "<role>SYSTEM</role># Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"lookup\", \"description\": \"Find a location.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}, \"exact\": {\"type\": \"boolean\"}, \"tags\": {\"type\": \"array\"}}}}}\n</tools>\n\nIf none of the functions can be used, point it out. If the given question lacks the parameters required by the function, also point it out.\nIf you need to use a function, for each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}\n<arg_key>{arg-key-1}</arg_key>\n<arg_value>{arg-value-1}</arg_value>\n<arg_key>{arg-key-2}</arg_key>\n<arg_value>{arg-value-2}</arg_value>\n...\n</tool_call>\ndetailed thinking on<|role_end|><role>HUMAN</role>你好, world<|role_end|><role>ASSISTANT</role>\n<think>Find details.</think><tool_call>lookup\n<arg_key>query</arg_key>\n<arg_value>中文 \"raw\"</arg_value>\n<arg_key>limit</arg_key>\n<arg_value>2</arg_value>\n<arg_key>exact</arg_key>\n<arg_value>true</arg_value>\n<arg_key>tags</arg_key>\n<arg_value>[\"x\", \"y\"]</arg_value>\n</tool_call><|role_end|><role>OBSERVATION</role>\n<tool_response>\nResult one\n</tool_response>\n<tool_response>\nResult two\n</tool_response><|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "images",
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Compare"
+            },
+            {
+              "type": "image"
+            },
+            {
+              "type": "image"
+            }
+          ]
+        }
+      ],
+      "kwargs": {
+        "add_vision_id": true
+      },
+      "tools": [],
+      "prompt": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>ComparePicture 1: <|vision_start|><|image_pad|><|vision_end|>Picture 2: <|vision_start|><|image_pad|><|vision_end|><|role_end|><role>ASSISTANT</role>\n<think>"
+    }
+  ]
+}

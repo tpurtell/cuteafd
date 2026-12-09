@@ -11,6 +11,7 @@ pub mod mistral;
 pub mod minimax;
 pub mod inkling2;
 pub mod lfm3;
+pub mod ling3;
 pub mod qwen4;
 pub mod qwen4_moe;
 pub mod step5;

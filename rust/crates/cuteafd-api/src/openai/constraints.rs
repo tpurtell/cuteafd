@@ -47,6 +47,25 @@ pub(super) fn response_constraint(format: Option<Value>, thinking: bool, tools: 
     Ok(Some(NativeConstraint(serde_json::to_string(&json!({"type":"structural_tag", "format":format}))?)))
 }
 
+/// Ling permits a tool call to terminate reasoning implicitly. The reasoning
+/// wildcard excludes both delimiters, so an assisted call cannot hide inside
+/// unconstrained reasoning and evade its tool schema.
+pub(super) fn ling_response_constraint(format: Option<Value>, thinking: bool,
+    tools: Option<&super::tools::ToolConstraints>, think_close: u32, tool_open: u32)
+    -> Result<Option<NativeConstraint>> {
+    let Some(constraint) = response_constraint(format, false, tools, 0)? else { return Ok(None) };
+    if !thinking { return Ok(Some(constraint)); }
+    let content = serde_json::from_str::<Value>(&constraint.0)?["format"].take();
+    let close = json!({"type":"sequence","elements":[{"type":"token","token":think_close},content]});
+    let continuation = match tools.and_then(|tools| tools.format.as_ref()) {
+        Some(calls) => json!({"type":"or","elements":[close,calls]}),
+        None => close,
+    };
+    let format = json!({"type":"sequence","elements":[
+        {"type":"any_tokens","exclude_tokens":[think_close,tool_open]},continuation]});
+    Ok(Some(NativeConstraint(serde_json::to_string(&json!({"type":"structural_tag","format":format}))?)))
+}
+
 /// Mistral output: an optional `[THINK]…[/THINK]` block (token-delimited; the
 /// template never forces one), then the answer, tools or both, composed as for
 /// the other families.

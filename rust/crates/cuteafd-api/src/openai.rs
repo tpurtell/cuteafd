@@ -66,6 +66,8 @@ pub enum ModelEncoding {
     /// Hy4-flash: checkpoint chat template, `<think:opensource>` reasoning and `:opensource` XML tool calls.
     Hy4Flash(Arc<hy4_flash::Hy4Encoding>),
     Ernie55Flash(Arc<ernie55_flash::ErnieEncoding>),
+    /// Ling-3.2-flash: native role template, implicit reasoning close and GLM XML.
+    Ling3(Arc<ling3::LingEncoding>),
     Ergo(Arc<ergo::ErgoEncoding>),
 }
 
@@ -112,6 +114,7 @@ impl ModelEncoding {
             Self::Inkling(encoding) => encoding.tokens().eos.clone(),
             Self::Hy4Flash(encoding) => encoding.tokens().eos.clone(),
             Self::Ernie55Flash(encoding) => encoding.eos_token_ids(),
+            Self::Ling3(encoding) => encoding.tokens().eos.clone(),
             Self::Ergo(encoding) => encoding.tokens().eos.clone(),
         }
     }
@@ -127,6 +130,7 @@ impl ModelEncoding {
             Self::Step5(encoding) => Some(encoding.tokens().think_close),
             Self::Hy4Flash(encoding) => Some(encoding.tokens().think_close),
             Self::Ernie55Flash(encoding) => Some(encoding.think_close_token_id()),
+            Self::Ling3(encoding) => Some(encoding.tokens().think_close),
             Self::Ergo(encoding) => Some(encoding.tokens().think_close),
             Self::Muse(_) => None,
         }
@@ -285,6 +289,13 @@ impl ModelProfile {
             }
             ModelEncoding::DeepseekV4 | ModelEncoding::DeepseekV41 | ModelEncoding::Kimi(_) | ModelEncoding::Qwen4Moe(_) => self.eos_token_ids.clone(),
             ModelEncoding::Ernie55Flash(encoding) => encoding.stop_token_ids(tools_declared),
+            ModelEncoding::Ling3(encoding) => {
+                let mut ids = encoding.stop_token_ids(tools_declared);
+                ids.extend(&self.eos_token_ids);
+                ids.sort_unstable();
+                ids.dedup();
+                ids
+            }
             ModelEncoding::Ergo(encoding) => encoding.stop_token_ids(tools_declared),
         }
     }
@@ -302,7 +313,7 @@ mod admission;
 mod constraints;
 mod tools;
 pub mod chat;
-use chat::{deepseek, ergo, ernie55_flash, glm5, hy4_flash, inkling2, kimi, lfm3, muse, mistral, minimax, qwen4, qwen4_moe, step5};
+use chat::{deepseek, ergo, ernie55_flash, glm5, hy4_flash, inkling2, kimi, lfm3, ling3, muse, mistral, minimax, qwen4, qwen4_moe, step5};
 pub use constraints::NativeConstraint;
 mod images;
 pub mod media;
@@ -733,6 +744,8 @@ enum Templated {
     /// Hy4-flash: checkpoint chat template, `<think:opensource>` reasoning and `:opensource` XML tool calls.
     Hy4Flash(Arc<hy4_flash::Hy4Encoding>),
     Ernie55Flash(Arc<ernie55_flash::ErnieEncoding>),
+    /// Ling-3.2-flash: native role template, implicit reasoning close and GLM XML.
+    Ling3(Arc<ling3::LingEncoding>),
     Ergo(Arc<ergo::ErgoEncoding>),
 }
 
@@ -746,7 +759,7 @@ impl Templated {
             Self::Glm(encoding) => glm5::resolve_glm_thinking(body, encoding.thinking_off()),
             Self::Qwen4Moe(_) => qwen4_moe::Options::from_chat(body).and_then(|o| o.thinking())
                 .map(|enabled| glm5::GlmThinking { enabled, effort: None }).map_err(|e| e.to_string()),
-            Self::Qwen(_) | Self::Lfm3(_) | Self::Kimi(_) | Self::Ergo(_) => Ok(glm5::GlmThinking { enabled: glm5::resolve_thinking(body)?, effort: None }),
+            Self::Qwen(_) | Self::Lfm3(_) | Self::Ling3(_) | Self::Kimi(_) | Self::Ergo(_) => Ok(glm5::GlmThinking { enabled: glm5::resolve_thinking(body)?, effort: None }),
             Self::Step5(_) => {
                 step5::prompt::validate_thinking(body)?;
                 Ok(glm5::GlmThinking { enabled: true, effort: None })
@@ -969,6 +982,7 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
     // Families rendered from the checkpoint's own chat template.
     let glm = match &profile.encoding {
         ModelEncoding::Ernie55Flash(encoding) => Some(Templated::Ernie55Flash(encoding.clone())),
+        ModelEncoding::Ling3(encoding) => Some(Templated::Ling3(encoding.clone())),
         ModelEncoding::Ergo(encoding) => Some(Templated::Ergo(encoding.clone())),
         ModelEncoding::Glm(encoding) => Some(Templated::Glm(encoding.clone())),
         ModelEncoding::Qwen(encoding) => Some(Templated::Qwen(encoding.clone())),
@@ -1021,6 +1035,9 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
     // Keep the original format for enforcement and render it as ordinary text.
     if response_format.as_ref().and_then(|v| v.get("type")).and_then(Value::as_str) == Some("regex") {
         body["response_format"] = json!({"type":"text"});
+    }
+    if let ModelEncoding::Ling3(encoding) = &profile.encoding {
+        encoding.sampling_defaults(&mut body);
     }
     let sampling = request_target_sampling(&body).map_err(Rejection::bad)?;
     // V4.1's checkpoint encoder also takes a numeric budget (1-100), which the
@@ -1102,7 +1119,7 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
     let response_validator = constraints::response_validator(response_format.as_ref()).map_err(Rejection::bad)?;
     let tool_constraints = {
         let syntax = match &glm_request {
-            Some((Templated::Glm(_), _, _)) => tools::ToolSyntax::GlmXml,
+            Some((Templated::Glm(_) | Templated::Ling3(_), _, _)) => tools::ToolSyntax::GlmXml,
             Some((Templated::Qwen4Moe(_), _, _)) => tools::ToolSyntax::Qwen4Moe,
             Some((Templated::Qwen(_), _, _)) | Some((Templated::Lfm3(_), _, _)) | Some((Templated::Step5(_), _, _)) => tools::ToolSyntax::QwenXml,
             Some((Templated::Kimi(_), _, _)) => tools::ToolSyntax::KimiXtml,
@@ -1121,6 +1138,9 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
     };
     let constraint = match (&profile.encoding, profile.encoding.think_close_token_id()) {
         (ModelEncoding::Inkling(_), _) => constraints::inkling_response_constraint(response_format.clone(), tool_constraints.as_ref()),
+        (ModelEncoding::Ling3(encoding), _) => constraints::ling_response_constraint(response_format.clone(),
+            converted.conversation.thinking_mode, tool_constraints.as_ref(),
+            encoding.tokens().think_close, encoding.tokens().tool_call[0]),
         (ModelEncoding::Muse(_), _) if !converted.conversation.thinking_mode =>
             constraints::response_constraint(response_format.clone(), false, tool_constraints.as_ref(), 0),
         (ModelEncoding::Muse(_), _) => constraints::muse_response_constraint(response_format.clone(), tool_constraints.as_ref()),
@@ -1217,6 +1237,27 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
                     .then(|| converted.conversation.tools.clone()),
                 stop_sequences:converted.parsing_options.stop_sequences.clone() }, stream_args);
             (prompt, Vec::new(), OutputProcessor::Kimi(glm5::GlmStreamProcessor::new(generator, parser)))
+        }
+        Some((Templated::Ling3(encoding), raw, thinking)) => {
+            let offered = tools_declared && converted.conversation.tool_choice != deepseek_recipe_core::tools::ToolChoice::None;
+            let tool_choice = match (selection.name(), selection.required) {
+                (Some(name), _) => glm5::GlmToolChoice::Named(name.to_owned()),
+                (None, true) => glm5::GlmToolChoice::Required,
+                (None, false) => glm5::GlmToolChoice::Auto,
+            };
+            let options = glm5::GlmPromptOptions {
+                thinking: thinking.enabled, reasoning_effort: None, tool_choice, response_format,
+                tool_names: if offered { converted.conversation.tools.iter().map(|tool| tool.name.clone()).collect() }
+                    else { Vec::new() },
+            };
+            let prompt = if expanded_media_probe { String::new() } else {
+                encoding.render_literals(&raw, &options, &mut |text| shield.literal(text, &profile.literal_tokens))
+                    .map_err(Rejection::bad)?
+            };
+            let parser = glm5::GlmOutputParser::with_stream_args(glm5::GlmParserOptions {
+                thinking: thinking.enabled, tools: offered.then(|| converted.conversation.tools.clone()),
+                stop_sequences: stop_sequences.clone(), id: id.clone() }, stream_args).with_ling_roles();
+            (prompt, Vec::new(), OutputProcessor::Glm(glm5::GlmStreamProcessor::new(generator, parser)))
         }
         Some((Templated::Glm(encoding), raw, thinking)) => {
             let tool_choice = match (selection.name(), selection.required) {
