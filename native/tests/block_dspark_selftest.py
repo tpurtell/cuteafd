@@ -27,6 +27,10 @@ def bind(path):
         "cuteafd_block_dspark_attention_paged": ([P] * 11 + [I] * 10 + [F, P], I),
         "cuteafd_block_dspark_attention_fp8": ([P] * 10 + [I] * 9 + [F, P], I),
         "cuteafd_block_dspark_attention_paged_fp8": ([P] * 11 + [I] * 10 + [F, P], I),
+        "cuteafd_block_dspark_attention_i8": ([P] * 10 + [I] * 9 + [F, P], I),
+        "cuteafd_block_dspark_attention_paged_i8": ([P] * 11 + [I] * 10 + [F, P], I),
+        "cuteafd_block_dspark_kv_pack_fp8": ([P] * 5 + [I] * 3 + [P], I),
+        "cuteafd_block_dspark_kv_pack_i8": ([P] * 5 + [I] * 3 + [P], I),
         "cuteafd_glmf_dspark_attention_workspace": ([I] * 3, C.c_uint64),
         "cuteafd_glmf_dspark_attention": ([P] * 10 + [I] * 8 + [F, P], I),
         "cuteafd_glmf_dspark_attention_fp8": ([P] * 10 + [I] * 8 + [F, P], I),
@@ -461,22 +465,308 @@ def batch_composition_invariance_check(lib):
         print(f"batch-composition invariance heads={heads}/{kvh} block={block} batches=1,2,8,11,16,32: exact")
 
 
+# Paged { window: Some(W) } (#530 PLAN 2.5). The pinned rule is FlashAttention's
+# window_size=(W - 1, W - 1) applied when the key length is above W; its FP64 oracle,
+# the per-step page rebase and the record decoders live in draft_kv_selftest.
+WINDOWS = (96, 130, 32768)
+# (head width, query heads, KV heads): Ergo's 64 queries in two tiles at block 8, and
+# a narrow group whose skinny rows take the scalar windowed route.
+WINDOW_GEOMETRIES = ((128, 64, 8), (64, 8, 4))
+RECORD_FORMATS = ("bf16", "fp8", "i8")
+
+
+def window_frontiers(window):
+    """W - 1/W/W + 1/2W + 37, an empty context, and a page edge 64k / 64k + 1 past W."""
+    edge = ((window + 63) // 64 + 1) * 64
+    return sorted({0, window - 1, window, window + 1, 2 * window + 37, edge, edge + 1})
+
+
+class PagedContext:
+    """One context of `positions` rows in every record format, on shuffled pages.
+
+    Physical page IDs are a random permutation, so table index and physical row
+    never coincide; every format's decoded values feed the oracle."""
+
+    def __init__(self, lib, positions, kv_heads, dim, k=None, v=None):
+        from draft_kv_selftest import i8_plane_bytes, plane_bytes, unpack, unpack_i8
+        stream = torch.cuda.current_stream().cuda_stream
+        self.pages = max(1, (positions + 63) // 64)
+        self.page_ids = torch.randperm(self.pages, device="cuda", dtype=torch.int32)
+        logical = torch.arange(positions, device="cuda")
+        self.physical = (self.page_ids.long()[logical // 64] * 64 + logical % 64)
+        k = torch.randn(positions, kv_heads, dim, device="cuda").bfloat16() if k is None else k
+        v = torch.randn_like(k) if v is None else v
+        rows = self.pages * 64
+        bf16_k = torch.zeros(rows, kv_heads, dim, device="cuda", dtype=torch.bfloat16)
+        bf16_v = torch.zeros_like(bf16_k)
+        bf16_k[self.physical], bf16_v[self.physical] = k, v
+        self.planes = {"bf16": (bf16_k, bf16_v, k, v)}
+        slots = self.physical.to(torch.int32).contiguous()
+        for fmt, width, decode in (("fp8", plane_bytes(kv_heads, dim), unpack),
+                                   ("i8", i8_plane_bytes(kv_heads, dim), unpack_i8)):
+            planes = [torch.zeros(rows, width, device="cuda", dtype=torch.uint8) for _ in range(2)]
+            if positions:
+                assert getattr(lib, f"cuteafd_block_dspark_kv_pack_{fmt}")(
+                    k.data_ptr(), v.data_ptr(), slots.data_ptr(), planes[0].data_ptr(), planes[1].data_ptr(),
+                    positions, kv_heads, dim, stream) == 0
+            torch.cuda.synchronize()
+            decoded = [decode(plane, kv_heads, dim)[self.physical] for plane in planes]
+            self.planes[fmt] = (*planes, *decoded)
+
+    def table(self, frontier):
+        return self.page_ids[:(frontier + 63) // 64].tolist()
+
+
+def windowed_tables(context, frontiers, window):
+    """Host side of one Paged { window: Some(W) } draft step: each sequence's absolute
+    committed table rebased to its bounded scan (lengths, ends, [sequences, width])."""
+    from draft_kv_selftest import window_rebase
+    rebased = [window_rebase(context.table(frontier), frontier, window) for frontier in frontiers]
+    return tuple(torch.tensor(values, device="cuda", dtype=torch.int32) for values in (
+        [keys for keys, _, _ in rebased], [end for _, end, _ in rebased], [row for _, _, row in rebased]))
+
+
+def windowed_attend(lib, fmt, context, q, kb, vb, tables, window, scratch, out=None):
+    from draft_kv_selftest import window_table_width
+    lengths, ends, pages = tables
+    sequences, block, heads, dim = q.shape
+    slots = torch.zeros(sequences, device="cuda", dtype=torch.int32)
+    k_plane, v_plane = context.planes[fmt][:2]
+    out = torch.full_like(q, float("nan")) if out is None else out
+    suffix = "" if fmt == "bf16" else "_" + fmt
+    assert getattr(lib, "cuteafd_block_dspark_attention_paged" + suffix)(
+        q.data_ptr(), kb.data_ptr(), vb.data_ptr(), k_plane.data_ptr(), v_plane.data_ptr(),
+        slots.data_ptr(), lengths.data_ptr(), ends.data_ptr(), pages.data_ptr(), out.data_ptr(),
+        scratch.data_ptr(), sequences, block, heads, kb.shape[2], context.pages * 64,
+        int(lengths.max()) + block, window, 0, dim, window_table_width(window), dim ** -0.5,
+        torch.cuda.current_stream().cuda_stream) == 0
+    return out
+
+
+def windowed_launch(lib, fmt, context, q, kb, vb, frontiers, window, scratch):
+    out = windowed_attend(lib, fmt, context, q, kb, vb, windowed_tables(context, frontiers, window),
+                          window, scratch)
+    torch.cuda.synchronize()
+    return out
+
+
+def window_scratch(lib, sequences, heads, kv_heads, block, window, dim):
+    """Admitted bound: the scan never exceeds W - 1 context keys (PLAN 2.3)."""
+    size = lib.cuteafd_block_dspark_attention_workspace(sequences, heads, kv_heads, block, window - 1 + block, dim)
+    assert size > 0
+    return size, torch.full((size + 256,), 173, device="cuda", dtype=torch.uint8)
+
+
+def windowed_paged_mask_check(lib):
+    """Pinned-mask oracle at every window edge, page edge and partial page, both block
+    widths and every record format. Two probes per case:
+      boundary  zero queries (uniform scores) with V markers on each row's oldest
+                visible key and its first invisible neighbour, on the oldest context
+                key and on the block: a masked marker must not reach its row;
+      peaked    amplified random queries, so any mis-addressed page moves the output."""
+    from draft_kv_selftest import pinned_window_reference
+    for window in WINDOWS:
+        frontiers = window_frontiers(window)
+        for dim, heads, kv_heads in WINDOW_GEOMETRIES:
+            for block in (1, 8):
+                size, scratch = window_scratch(lib, 1, heads, kv_heads, block, window, dim)
+                for frontier in frontiers:
+                    # One marker contributes at least 128 / (frontier + block) to a row that sees it.
+                    leak = 32 / (frontier + block)
+                    markers = torch.zeros(frontier, kv_heads, dim, device="cuda", dtype=torch.bfloat16)
+                    invisible, seen = [], []
+                    for row in range(block):
+                        lowest = frontier + row - window + 1
+                        if frontier + block > window and 0 < lowest <= frontier:
+                            markers[lowest - 1, :, 2 * row + 1] = 256
+                            invisible.append((row, 2 * row + 1, lowest - 1))
+                        if 0 <= lowest < frontier:
+                            markers[lowest, :, 2 * row] = 256
+                            seen.append((row, 2 * row))
+                    if frontier:
+                        markers[0, :, 2 * block] += 128
+                    for probe in ("boundary", "peaked"):
+                        if probe == "boundary":
+                            context = PagedContext(lib, frontier, kv_heads, dim, torch.zeros_like(markers), markers)
+                            q = torch.zeros(1, block, heads, dim, device="cuda", dtype=torch.bfloat16)
+                            vb = torch.zeros(1, block, kv_heads, dim, device="cuda", dtype=torch.bfloat16)
+                            vb[..., 2 * block + 1] = 256
+                        else:
+                            context = PagedContext(lib, frontier, kv_heads, dim)
+                            q = (torch.randn(1, block, heads, dim, device="cuda") * 8).bfloat16()
+                            vb = torch.randn(1, block, kv_heads, dim, device="cuda").bfloat16()
+                        kb = torch.randn(1, block, kv_heads, dim, device="cuda").bfloat16()
+                        for fmt in RECORD_FORMATS:
+                            out = windowed_launch(lib, fmt, context, q, kb, vb, [frontier], window, scratch)
+                            case = (probe, window, frontier, dim, heads, kv_heads, block, fmt)
+                            assert torch.all(scratch[size:] == 173), (*case, "workspace overrun")
+                            k_context, v_context = context.planes[fmt][2:]
+                            expected, mask = pinned_window_reference(q[0], kb[0], vb[0], k_context, v_context,
+                                                                     frontier, window)
+                            delta = (out[0].double() - expected).abs().max()
+                            scale = expected.abs().max().clamp_min(1e-3)
+                            assert torch.isfinite(out).all() and (delta / scale).item() < 0.02, (*case, delta.item())
+                            if probe == "peaked":
+                                continue
+                            for row, column, key in invisible:
+                                assert not mask[row, key], (*case, row, "oracle sees the masked key")
+                                assert out[0, row, :, column].double().abs().max().item() < leak, (
+                                    *case, row, "masked key leaked")
+                            for row, column in seen:
+                                assert torch.all(out[0, row, :, column].double() > leak), (*case, row, "visible key dropped")
+                            if frontier:
+                                oldest = out[0, :, :, 2 * block].double() > leak
+                                assert torch.equal(oldest, mask[:, :1].expand_as(oldest)), (*case, "oldest key")
+                print(f"windowed paged W{window} D{dim} H{heads}/{kv_heads} block{block}: "
+                      f"pinned mask exact at frontiers {frontiers} (bf16/fp8/i8)")
+
+
+def windowed_paged_batch_check(lib):
+    """Mixed-length batches of 1, 16 and 64 sequences: every sequence equals its own
+    64-batch row bitwise (batch invariance) and the pinned-mask oracle."""
+    from draft_kv_selftest import pinned_window_reference
+    dim, heads, kv_heads, block = 128, 64, 8, 8
+    for window in WINDOWS:
+        frontiers = window_frontiers(window)
+        batch = [frontiers[i % len(frontiers)] for i in range(64)]
+        context = PagedContext(lib, max(batch), kv_heads, dim)
+        q = (torch.randn(64, block, heads, dim, device="cuda") * 4).bfloat16()
+        kb = torch.randn(64, block, kv_heads, dim, device="cuda").bfloat16()
+        vb = torch.randn_like(kb)
+        size, scratch = window_scratch(lib, 64, heads, kv_heads, block, window, dim)
+        for fmt in RECORD_FORMATS:
+            full = windowed_launch(lib, fmt, context, q, kb, vb, batch, window, scratch)
+            for members in ([5], list(range(16, 32)), list(reversed(range(64)))):
+                index = torch.tensor(members, device="cuda")
+                part = windowed_launch(lib, fmt, context, q[index].contiguous(), kb[index].contiguous(),
+                                       vb[index].contiguous(), [batch[i] for i in members], window, scratch)
+                assert torch.equal(part, full[index]), (window, fmt, len(members), "batch invariance")
+            assert torch.all(scratch[size:] == 173), (window, fmt, "workspace overrun")
+            k_context, v_context = context.planes[fmt][2:]
+            for i in range(0, 64, 9):
+                expected, _ = pinned_window_reference(q[i], kb[i], vb[i], k_context, v_context, batch[i], window)
+                delta = (full[i].double() - expected).abs().max().item()
+                assert delta < 0.025, (window, fmt, i, batch[i], delta)
+        print(f"windowed paged W{window}: batches 1/16/64 of mixed lengths are bitwise invariant (bf16/fp8/i8)")
+
+
+def legacy_controls_check(lib, baseline):
+    """Ring { W } and Paged { None } keep the pre-change library's bytes exactly."""
+    stream = torch.cuda.current_stream().cuda_stream
+    for dim, heads, kv_heads in WINDOW_GEOMETRIES:
+        for block in (1, 8):
+            for window, frontier in ((2048, 2500), (2048, 1500), (130, 300)):
+                ring = PagedContext(lib, window, kv_heads, dim)  # one slot-local ring of `window` rows
+                paged = PagedContext(lib, frontier, kv_heads, dim)
+                q = (torch.randn(1, block, heads, dim, device="cuda") * 4).bfloat16()
+                kb = torch.randn(1, block, kv_heads, dim, device="cuda").bfloat16()
+                vb = torch.randn_like(kb)
+                size = lib.cuteafd_block_dspark_attention_workspace(1, heads, kv_heads, block,
+                                                                    max(window, frontier) + block, dim)
+                scratch = torch.empty(size, device="cuda", dtype=torch.uint8)
+                for fmt in RECORD_FORMATS:
+                    suffix = "" if fmt == "bf16" else "_" + fmt
+                    outputs = []
+                    for library in (lib, baseline):
+                        out = torch.empty_like(q)
+                        # Ring { W }: physical rows are the ring itself (slot 0, capacity W).
+                        k_ring = ring.planes[fmt][0][ring.physical].contiguous()
+                        v_ring = ring.planes[fmt][1][ring.physical].contiguous()
+                        # A ring holds at most W rows: the binding scans min(frontier, W) keys.
+                        keys = min(window, frontier)
+                        tables = torch.tensor([0, keys, frontier], device="cuda", dtype=torch.int32)
+                        assert getattr(library, "cuteafd_block_dspark_attention" + suffix)(
+                            q.data_ptr(), kb.data_ptr(), vb.data_ptr(), k_ring.data_ptr(), v_ring.data_ptr(),
+                            tables.data_ptr(), tables.data_ptr() + 4, tables.data_ptr() + 8, out.data_ptr(),
+                            scratch.data_ptr(), 1, block, heads, kv_heads, window, keys + block, window, 1,
+                            dim, dim ** -0.5, stream) == 0
+                        full = torch.empty_like(q)
+                        width = (frontier + 63) // 64
+                        table = torch.tensor([paged.table(frontier)], device="cuda", dtype=torch.int32)
+                        lengths = torch.tensor([frontier, frontier], device="cuda", dtype=torch.int32)
+                        assert getattr(library, "cuteafd_block_dspark_attention_paged" + suffix)(
+                            q.data_ptr(), kb.data_ptr(), vb.data_ptr(), paged.planes[fmt][0].data_ptr(),
+                            paged.planes[fmt][1].data_ptr(), tables.data_ptr(), lengths.data_ptr(),
+                            lengths.data_ptr() + 4, table.data_ptr(), full.data_ptr(), scratch.data_ptr(),
+                            1, block, heads, kv_heads, paged.pages * 64, frontier + block, 0, 0, dim, width,
+                            dim ** -0.5, stream) == 0
+                        torch.cuda.synchronize()
+                        outputs.append((out, full))
+                    assert torch.equal(outputs[0][0], outputs[1][0]), (dim, block, window, fmt, "Ring { W } bytes")
+                    assert torch.equal(outputs[0][1], outputs[1][1]), (dim, block, frontier, fmt, "Paged { None } bytes")
+    print("legacy controls: Ring { W } and Paged { None } byte-identical to the baseline library")
+
+
+def windowed_row_curve(lib, repeats=20):
+    """Warmed kernel time per sequence x context: Paged { Some(W) } against Ring { W }
+    at equal scanned keys (tables prepared before timing, as the binding uploads them)."""
+    dim, heads, kv_heads, block, window = 128, 64, 8, 8, 32768
+    stream = torch.cuda.current_stream().cuda_stream
+    for sequences in (1, 16, 64):
+        for keys in (1024, 8192, window - 1):
+            context = PagedContext(lib, keys, kv_heads, dim)
+            ring = torch.randn(sequences * window, kv_heads, dim, device="cuda").bfloat16()
+            q = torch.randn(sequences, block, heads, dim, device="cuda").bfloat16()
+            kb = torch.randn(sequences, block, kv_heads, dim, device="cuda").bfloat16()
+            vb = torch.randn_like(kb)
+            _, scratch = window_scratch(lib, sequences, heads, kv_heads, block, window, dim)
+            tables = windowed_tables(context, [keys] * sequences, window)
+            slots = torch.arange(sequences, device="cuda", dtype=torch.int32)
+            lengths = torch.full((sequences,), keys, device="cuda", dtype=torch.int32)
+            out = torch.empty_like(q)
+
+            def ring_step():
+                assert lib.cuteafd_block_dspark_attention(q.data_ptr(), kb.data_ptr(), vb.data_ptr(),
+                    ring.data_ptr(), ring.data_ptr(), slots.data_ptr(), lengths.data_ptr(), lengths.data_ptr(),
+                    out.data_ptr(), scratch.data_ptr(), sequences, block, heads, kv_heads, window,
+                    keys + block, window, 0, dim, dim ** -0.5, stream) == 0
+
+            def paged_step():
+                windowed_attend(lib, "bf16", context, q, kb, vb, tables, window, scratch, out)
+
+            def timed(step):
+                step()
+                torch.cuda.synchronize()
+                start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                start.record()
+                for _ in range(repeats):
+                    step()
+                end.record()
+                end.synchronize()
+                return start.elapsed_time(end) / repeats
+            ring_ms, paged_ms = timed(ring_step), timed(paged_step)
+            print(f"row curve C{sequences} keys={keys}: ring={ring_ms:.4f}ms paged_window={paged_ms:.4f}ms "
+                  f"ratio={paged_ms / ring_ms:.4f}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("library")
-    parser.add_argument("--baseline", help="Old native library for Markov byte/timing comparisons")
+    parser.add_argument("--baseline", help="Old native library for Markov/legacy-attention byte and timing comparisons")
     parser.add_argument("--markov-only", action="store_true")
+    parser.add_argument("--windowed-only", action="store_true",
+                        help="only the Paged { window: Some(W) } oracle, batch and legacy-control checks")
+    parser.add_argument("--row-curve", action="store_true", help="also time Paged { Some(W) } against Ring { W }")
     args = parser.parse_args()
     torch.cuda.set_per_process_memory_fraction(0.1)
     torch.manual_seed(276)
     lib = bind(args.library)
-    markov_check(lib, bind(args.baseline) if args.baseline else None)
-    markov_check(lib, rank=512)
+    baseline = bind(args.baseline) if args.baseline else None
+    if not args.windowed_only:
+        markov_check(lib, baseline)
+        markov_check(lib, rank=512)
     if not args.markov_only:
-        rotary_check(lib, bind(args.baseline) if args.baseline else None)
-        attention_check(lib)
-        sliding_attention_check(lib)
-        batch_composition_invariance_check(lib)
+        if not args.windowed_only:
+            rotary_check(lib, baseline)
+            attention_check(lib)
+            sliding_attention_check(lib)
+            batch_composition_invariance_check(lib)
+        windowed_paged_mask_check(lib)
+        windowed_paged_batch_check(lib)
+        if baseline is not None:
+            legacy_controls_check(lib, baseline)
+        if args.row_curve:
+            windowed_row_curve(lib)
     print("block dSpark kernels: all checks passed")
 
 
