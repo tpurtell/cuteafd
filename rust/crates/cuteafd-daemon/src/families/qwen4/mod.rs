@@ -406,7 +406,7 @@ pub(super) fn validate_moe_startup_args(
 enum MoeStartupMode {
     Public,
     #[cfg(test)]
-    GraphlessEmbeddingQualification,
+    GraphlessEmbeddingQualification { require_measured_map: bool },
 }
 
 fn validate_moe_startup_args_for(
@@ -440,8 +440,9 @@ fn validate_moe_startup_args_for(
     match mode {
         MoeStartupMode::Public => moe_plan::require_qualified_embedding(embedding_home)?,
         #[cfg(test)]
-        MoeStartupMode::GraphlessEmbeddingQualification => {
+        MoeStartupMode::GraphlessEmbeddingQualification { require_measured_map } => {
             host_embedding_qualification::require_graphless(args)?;
+            host_embedding_qualification::require_map_control(args, mount_mode, require_measured_map)?;
         }
     }
     ensure!(
@@ -1734,8 +1735,8 @@ impl Opened {
         let recipe = QwenMoe::new(&model, &plan.shape, budgets, &expert_programs, &core_programs, pending_code, head)?
             .with_encoders(encoders);
         #[cfg(test)]
-        let recipe = if matches!(mode, MoeStartupMode::GraphlessEmbeddingQualification) {
-            host_embedding_qualification::apply_measured_embedding_map(recipe, &self.library, &plan)
+        let recipe = if let MoeStartupMode::GraphlessEmbeddingQualification { require_measured_map } = mode {
+            host_embedding_qualification::apply_measured_embedding_map(recipe, &self.library, &plan, require_measured_map)?
         } else { recipe };
         let recipe = if let Some(cap) = graph_census_trial_cap {
             ensure!(
@@ -1749,8 +1750,8 @@ impl Opened {
         let solved = recipe.admit()?;
         let exec = recipe.execution(&solved)?;
         #[cfg(test)]
-        if matches!(mode, MoeStartupMode::GraphlessEmbeddingQualification) {
-            host_embedding_qualification::verify_admitted(&plan, &solved, &exec)?;
+        if let MoeStartupMode::GraphlessEmbeddingQualification { require_measured_map } = mode {
+            host_embedding_qualification::verify_admitted(&plan, &solved, &exec, require_measured_map)?;
         }
         ensure!(
             exec.encoder == plan.encoder,

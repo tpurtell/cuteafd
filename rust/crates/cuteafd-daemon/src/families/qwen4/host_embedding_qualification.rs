@@ -36,6 +36,9 @@ struct Ticket {
     /// CPU forecast assumption only. Physical admission observes live identity.
     #[serde(default)]
     assume_measured_embedding_map: bool,
+    /// Physical qualification must prove this profile, not a forecast fallback.
+    #[serde(default)]
+    require_measured_embedding_map: bool,
 }
 
 pub(super) fn require_graphless(args: &EngineArgs) -> Result<()> {
@@ -52,6 +55,26 @@ pub(super) fn require_graphless(args: &EngineArgs) -> Result<()> {
         && args.prefill_units.is_some() && args.prefill_waves > 0 && args.onboard.is_some(),
         "qualification requires the same checkpoint and explicit context, pool, unit/waves and onboarding");
     Ok(())
+}
+
+/// An explicit measured request is never a GPU control or a TP2/Spark
+/// forecast. Check this before any physical devices are initialized.
+pub(super) fn require_map_control(args: &EngineArgs, mount: MountMode, required: bool) -> Result<()> {
+    if !required { return Ok(()); }
+    let result = (|| -> Result<()> {
+        ensure!(args.token_io.embed_placement == crate::shared::token_io::EmbedPlacement::Host,
+            "measured embedding map requires HostPinned");
+        ensure!(args.split_device.is_none() && args.peers.is_none() && args.local_experts,
+            "measured embedding map requires one local RTX and zero Sparks");
+        ensure!(mount == MountMode::PushGroup, "measured embedding map requires required-push");
+        Ok(())
+    })();
+    if let Err(error) = &result {
+        println!("qualification embedding map selection {}", serde_json::json!({
+            "required": true, "status": "rejected", "reason": format!("{error:#}"),
+        }));
+    }
+    result
 }
 
 fn parse(ticket: &Ticket) -> Result<GoldenArgs> {
@@ -155,40 +178,81 @@ fn measured_map_forecast_identity() -> EmbeddingMapMeasurement<'static> {
     }
 }
 
-/// Private physical path only: match the actual CUDA ordinal to the measured
-/// NVML identity, never the NVML index or a ticket's assumed CPU identity.
-/// Missing identity keeps the existing unqualified forecast.
-pub(super) fn apply_measured_embedding_map<'a>(recipe: QwenMoe<'a>,
-    library: &cuteafd_ffi::NativeLibrary, plan: &MoeStartupPlan) -> QwenMoe<'a> {
-    if plan.shape.embedding_home != EmbeddingHome::HostPinned || plan.devices.len() != 1 {
-        return recipe;
-    }
-    let id = plan.devices[0];
-    let Ok(info) = library.cuda_device_info(id) else { return recipe };
-    let Some(pci) = library.cuda_device_pci_bus_id(id) else { return recipe };
-    if !pci.eq_ignore_ascii_case("0000:E1:00.0") { return recipe; }
-    let Ok(nvml) = cuteafd_ffi::nvml::Nvml::open() else { return recipe };
-    let Ok(devices) = nvml.devices() else { return recipe };
-    let Some(gpu) = devices.iter().find(|d| d.identity.uuid == MEASURED_MAP_UUID
-        && d.identity.pci_bus_id.eq_ignore_ascii_case("00000000:E1:00.0")) else { return recipe };
-    let Ok(version) = std::fs::read_to_string("/proc/driver/nvidia/version") else { return recipe };
-    let Some(driver) = version.lines().next().and_then(|line| line.split_whitespace()
-        .skip_while(|part| *part != "x86_64").nth(1)) else { return recipe };
-    if info.cuda_available != 1 || info.integrated != 0 || info.can_map_host_memory != 1
-        || info.unified_addressing != 1 { return recipe; }
-    let text = |chars: &[std::ffi::c_char]| String::from_utf8_lossy(&chars.iter()
-        .take_while(|&&c| c != 0).map(|&c| c as u8).collect::<Vec<_>>()).into_owned();
-    let cuda_driver = text(&info.driver_version);
-    let cuda_runtime = text(&info.runtime_version);
-    let arch = format!("sm_{}{}", info.compute_capability_major, info.compute_capability_minor);
-    let module_loading = std::env::var("CUDA_MODULE_LOADING").unwrap_or_default();
-    recipe.with_embedding_map_measurement(EmbeddingMapMeasurement {
-        uuid: &gpu.identity.uuid, driver, cuda_driver: &cuda_driver,
-        cuda_runtime: &cuda_runtime, arch: &arch, module_loading: &module_loading,
-    })
+/// NVIDIA's proprietary and open kernel modules report different token order.
+/// Read only the version directly after the known x86_64 Module context, not
+/// another dotted token from a build timestamp or GCC version.
+fn nvrm_driver_version(text: &str) -> Option<&str> {
+    let tokens: Vec<_> = text.lines().next()?.strip_prefix("NVRM version: NVIDIA UNIX ")?
+        .split_whitespace().collect();
+    let version = match tokens.as_slice() {
+        ["x86_64", "Kernel", "Module", version, ..]
+        | ["Open", "Kernel", "Module", "for", "x86_64", version, ..] => *version,
+        _ => return None,
+    };
+    let fields: Vec<_> = version.split('.').collect();
+    (fields.len() == 3 && fields.iter().all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())))
+        .then_some(version)
 }
 
-pub(super) fn verify_admitted(plan: &MoeStartupPlan, solved: &ResolvedPlan, exec: &MoeExecution) -> Result<()> {
+/// Test-only physical path: bind actual CUDA ordinal to measured NVML identity,
+/// never the NVML index or an assumed ticket identity. Explicit measured
+/// request must succeed before admission; ordinary control keeps generic model.
+#[cfg(test)]
+pub(super) fn apply_measured_embedding_map<'a>(recipe: QwenMoe<'a>,
+    library: &cuteafd_ffi::NativeLibrary, plan: &MoeStartupPlan, required: bool) -> Result<QwenMoe<'a>> {
+    if !required {
+        println!("qualification embedding map selection {}", serde_json::json!({
+            "required": false, "status": "generic_or_gpu_control", "reason": "ticket did not request #8656 measured profile",
+        }));
+        return Ok(recipe);
+    }
+    let result = (|| -> Result<QwenMoe<'a>> {
+        ensure!(plan.shape.embedding_home == EmbeddingHome::HostPinned && plan.devices.len() == 1,
+            "measured embedding map requires one HostPinned coordinator");
+        let id = plan.devices[0];
+        let info = library.cuda_device_info(id).context("measured map CUDA device info")?;
+        let pci = library.cuda_device_pci_bus_id(id).context("measured map CUDA PCI identity unavailable")?;
+        ensure!(pci.eq_ignore_ascii_case("0000:E1:00.0"), "measured map CUDA PCI mismatch: {pci}");
+        let nvml = cuteafd_ffi::nvml::Nvml::open().context("measured map NVML identity")?;
+        let devices = nvml.devices().context("measured map NVML devices")?;
+        let gpu = devices.iter().find(|d| d.identity.pci_bus_id.eq_ignore_ascii_case("00000000:E1:00.0"))
+            .context("measured map NVML PCI device unavailable")?;
+        ensure!(gpu.identity.uuid == MEASURED_MAP_UUID, "measured map NVML UUID mismatch: {}", gpu.identity.uuid);
+        let version = std::fs::read_to_string("/proc/driver/nvidia/version").context("measured map NVRM driver read")?;
+        let driver = nvrm_driver_version(&version).context("measured map NVRM x86_64 module version parse failed")?;
+        ensure!(driver == "595.91.07", "measured map NVRM driver mismatch: {driver}");
+        ensure!(info.cuda_available == 1 && info.integrated == 0 && info.can_map_host_memory == 1
+            && info.unified_addressing == 1, "measured map requires discrete CUDA mapped/UVA device: {info:?}");
+        let text = |chars: &[std::ffi::c_char]| String::from_utf8_lossy(&chars.iter()
+            .take_while(|&&c| c != 0).map(|&c| c as u8).collect::<Vec<_>>()).into_owned();
+        let cuda_driver = text(&info.driver_version);
+        let cuda_runtime = text(&info.runtime_version);
+        let arch = format!("sm_{}{}", info.compute_capability_major, info.compute_capability_minor);
+        let module_loading = std::env::var("CUDA_MODULE_LOADING").context("measured map requires explicit CUDA_MODULE_LOADING=LAZY")?;
+        ensure!(cuda_driver == "13.2" && cuda_runtime == "13.2", "measured map CUDA API mismatch: driver={cuda_driver}, runtime={cuda_runtime}");
+        ensure!(arch == "sm_120", "measured map CUDA architecture mismatch: {arch}");
+        ensure!(module_loading == "LAZY", "measured map module loading mismatch: {module_loading}");
+        let selected = recipe.require_measured_embedding_map(EmbeddingMapMeasurement {
+            uuid: &gpu.identity.uuid, driver, cuda_driver: &cuda_driver,
+            cuda_runtime: &cuda_runtime, arch: &arch, module_loading: &module_loading,
+        })?;
+        println!("qualification embedding map selection {}", serde_json::json!({
+            "required": true, "status": "selected", "model": "sm120_portable_qwen_embedding970_mib",
+            "measurement": "#8656", "uuid": gpu.identity.uuid, "pci": pci, "driver": driver,
+            "cuda_driver": cuda_driver, "cuda_runtime": cuda_runtime, "arch": arch, "module_loading": module_loading,
+        }));
+        Ok(selected)
+    })();
+    if let Err(error) = &result {
+        println!("qualification embedding map selection {}", serde_json::json!({
+            "required": true, "status": "rejected", "reason": format!("{error:#}"),
+        }));
+    }
+    result
+}
+
+pub(super) fn verify_admitted(plan: &MoeStartupPlan, solved: &ResolvedPlan, exec: &MoeExecution,
+    require_measured_map: bool) -> Result<()> {
     ensure!(!plan.shape.graphs && !plan.shape.live_core
         && exec.graph_reserves.len() == plan.devices.len() && exec.graph_reserves.iter().all(|r| r.bytes == 0),
         "qualification must not charge or use a GPU-only graph reserve");
@@ -201,20 +265,23 @@ pub(super) fn verify_admitted(plan: &MoeStartupPlan, solved: &ResolvedPlan, exec
             && pinned[0].view.is_none() && pinned[0].bytes == exec.embedding_bytes
             && exec.host.host_embedding == exec.embedding_bytes && maps.len() == plan.devices.len(),
             "qualification requires exactly one pinned backing and a map on every rank");
+        let expected_model = if require_measured_map { DriverPageTableModel::Sm120PortableQwenEmbedding970Mib }
+            else { DriverPageTableModel::Sm120Portable };
         for rank in 0..plan.devices.len() {
             ensure!(maps.iter().filter(|m| m.location == Location::coordinator(rank as u8)
-                && matches!(m.model, DriverPageTableModel::Sm120Portable | DriverPageTableModel::Sm120PortableQwenEmbedding970Mib)
-                && m.mapped_bytes == exec.embedding_bytes).count() == 1,
-                "qualification missing unique portable mapping at rank {rank}");
+                && m.model == expected_model && m.mapped_bytes == exec.embedding_bytes).count() == 1,
+                "qualification required map {expected_model:?} absent at rank {rank}; actual {maps:?}");
         }
     } else {
-        ensure!(exec.embedding_home == EmbeddingHome::Device(0) && pinned.is_empty()
-            && maps.is_empty() && exec.host.host_embedding == 0, "GPU control charged host embedding");
+        ensure!(!require_measured_map && exec.embedding_home == EmbeddingHome::Device(0) && pinned.is_empty()
+            && maps.is_empty() && exec.host.host_embedding == 0, "GPU control cannot satisfy measured host embedding");
     }
     println!("qualification admitted {}", serde_json::json!({
         "home": format!("{:?}", exec.embedding_home), "embedding_bytes": exec.embedding_bytes,
         "devices": plan.devices, "pinned": pinned, "portable_maps": maps,
         "map_bytes": maps.iter().map(|m| m.bytes()).collect::<Vec<_>>(),
+        "map_sources": maps.iter().map(|m| m.source()).collect::<Vec<_>>(),
+        "require_measured_map": require_measured_map,
         "core_arenas": exec.core_arenas, "graph_reserves": exec.graph_reserves,
         "pool_tokens": solved.pool_tokens, "onboard_layers": exec.onboard_layers,
         "phases": solved.phases,
@@ -222,13 +289,13 @@ pub(super) fn verify_admitted(plan: &MoeStartupPlan, solved: &ResolvedPlan, exec
     Ok(())
 }
 
-fn prepare(args: &GoldenArgs, ticket: &Ticket) -> Result<(Model, MoeStartupPlan, cuteafd_bench::reference::Reference)> {
+fn prepare(args: &GoldenArgs, ticket: &Ticket, require_measured_map: bool) -> Result<(Model, MoeStartupPlan, cuteafd_bench::reference::Reference)> {
     let reference = verify_identity(args, ticket)?;
     let cfg = Qwen4Config::read(&args.engine.snapshot)?;
     ensure!(cfg.architecture == Qwen4Architecture::Moe, "qualification requires Qwen4 MoE");
     let mode = mount(&args.engine, &ticket.mount)?;
     let plan = validate_moe_startup_args_for(&args.engine, &cfg, mode,
-        MoeStartupMode::GraphlessEmbeddingQualification)?;
+        MoeStartupMode::GraphlessEmbeddingQualification { require_measured_map })?;
     let model = Model::open(&args.engine.snapshot)?;
     ensure!(model.geometry() == &cfg, "qualification model geometry mismatch");
     let window = &reference.windows[0];
@@ -292,7 +359,8 @@ fn verify_public_mode(args: &EngineArgs, cfg: &Qwen4Config, plan: &MoeStartupPla
 fn host_embedding_qualification_dry_run() -> Result<()> {
     let ticket = ticket()?;
     let args = parse(&ticket)?;
-    let (model, mut plan, _) = prepare(&args, &ticket)?;
+    ensure!(!ticket.require_measured_embedding_map, "require_measured_embedding_map is a physical-only ticket control");
+    let (model, mut plan, _) = prepare(&args, &ticket, ticket.assume_measured_embedding_map)?;
     let (expert, core) = verify_kit(&args.engine, &ticket, &plan, false)?;
     model.resolve_live_core(&mut plan.shape, args.engine.decode_graph_buckets.into(), true, true, &expert, &core)?;
     require_dry_budgets(&ticket.dry_budgets, plan.shape.rtx, plan.shape.sparks)?;
@@ -304,7 +372,7 @@ fn host_embedding_qualification_dry_run() -> Result<()> {
     let recipe = QwenMoe::new(&model, &plan.shape, ticket.dry_budgets, &expert, &core, code, BlasHead::TensorLt)?;
     let recipe = if ticket.assume_measured_embedding_map {
         println!("qualification assumes #8656 measured single RTX identity for CPU forecast only");
-        recipe.with_embedding_map_measurement(measured_map_forecast_identity())
+        recipe.require_measured_embedding_map(measured_map_forecast_identity())?
     } else { recipe };
     let solved = recipe.forecast()?;
     ensure!(solved.facts.driver_page_tables.iter().any(|m|
@@ -312,7 +380,7 @@ fn host_embedding_qualification_dry_run() -> Result<()> {
         == ticket.assume_measured_embedding_map,
         "qualification forecast measured embedding profile does not match the assumed identity/request");
     let exec = recipe.execution(&solved)?;
-    verify_admitted(&plan, &solved, &exec)?;
+    verify_admitted(&plan, &solved, &exec, ticket.assume_measured_embedding_map)?;
     // HostPinned is private-only; GPU0 is intentionally a legal public control.
     // Assert the same request in both arms, including the exact refusal reason.
     verify_public_mode(&args.engine, model.geometry(), &plan)?;
@@ -330,13 +398,14 @@ fn host_embedding_qualification_physical() -> Result<()> {
         && ticket.source_commit.len() == 40 && env!("CUTEAFD_BUILD_DIRTY") == "0",
         "qualification requires the ticket's exact clean built source");
     let args = parse(&ticket)?;
-    let (_, plan, reference) = prepare(&args, &ticket)?;
+    ensure!(!ticket.assume_measured_embedding_map, "assume_measured_embedding_map is a CPU-only ticket control");
+    let (_, plan, reference) = prepare(&args, &ticket, ticket.require_measured_embedding_map)?;
     verify_kit(&args.engine, &ticket, &plan, true)?;
     let _ = tracing_subscriber::fmt().with_env_filter(
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())).try_init();
     let opened = super::open(&args.engine)?;
     let result = opened.with_moe_engine_media_for(&args.engine, || Ok(Default::default()), None,
-        MoeStartupMode::GraphlessEmbeddingQualification, |engine| {
+        MoeStartupMode::GraphlessEmbeddingQualification { require_measured_map: ticket.require_measured_embedding_map }, |engine| {
             ensure!(!engine.use_graphs && !engine.bucketed, "qualification engine enabled graphs");
             engine.drain_state()?;
             println!("qualification physical {}", crate::shared::memory_report::report("qualification-loaded"));
@@ -401,25 +470,83 @@ fn host_embedding_qualification_guard_requires_explicit_controls() -> Result<()>
 }
 
 #[test]
+fn host_embedding_qualification_nvrm_driver_parser_is_strict() {
+    // Actual captured raptor open-module header, and standard proprietary
+    // layout from review #1453. Dotted tokens after the module version are not
+    // evidence of driver identity.
+    let open = "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  595.91.07  Release Build  (dvs-builder@U22-I3-B08-02-2)  Wed Jul 29 03:01:16 UTC 2026\nGCC version: gcc version 15.2.0";
+    let proprietary = "NVRM version: NVIDIA UNIX x86_64 Kernel Module  595.91.07  Release Build";
+    assert_eq!(nvrm_driver_version(open), Some("595.91.07"));
+    assert_eq!(nvrm_driver_version(proprietary), Some("595.91.07"));
+    assert_eq!(nvrm_driver_version("NVRM version: NVIDIA UNIX x86_64 Kernel Module 550.54.15"), Some("550.54.15"));
+    for invalid in [
+        "NVRM version: NVIDIA UNIX aarch64 Kernel Module 595.91.07",
+        "NVRM version: NVIDIA UNIX Open Kernel Module for aarch64 595.91.07",
+        "NVRM version: NVIDIA UNIX x86_64 Kernel 595.91.07",
+        "NVRM version: NVIDIA UNIX x86_64 Kernel Module Kernel 595.91.07",
+        "NVRM version: NVIDIA UNIX x86_64 Kernel Module 595.91.07x",
+        "NVRM version: NVIDIA UNIX x86_64 Kernel Module 595.91",
+        "NVRM version: NVIDIA UNIX x86_64 Kernel Module 595..07",
+        "NVRM version: NVIDIA UNIX x86_64 Kernel Module \nGCC version: gcc version 595.91.07",
+        "GCC version: gcc version 595.91.07",
+    ] {
+        assert_eq!(nvrm_driver_version(invalid), None, "{invalid}");
+    }
+}
+
+#[test]
+#[ignore = "CPU-only captured NVRM header receipt; requires explicit input, no live GPU query"]
+fn host_embedding_qualification_actual_nvrm_receipt() -> Result<()> {
+    let path = std::env::var_os("CUTEAFD_QWEN_NVRM_VERSION_RECEIPT").context("set captured NVRM receipt path")?;
+    let raw = std::fs::read_to_string(path)?;
+    assert_eq!(nvrm_driver_version(&raw), Some("595.91.07"));
+    println!("qualification actual captured NVRM driver {}", nvrm_driver_version(&raw).unwrap());
+    Ok(())
+}
+
+#[test]
+fn host_embedding_qualification_measured_control_requires_host_single_push() -> Result<()> {
+    use crate::shared::token_io::EmbedPlacement;
+    let mut args = valid_graphless_args()?;
+    require_map_control(&args, MountMode::PushGroup, true)?;
+    let error = require_map_control(&args, MountMode::DirectMount, true).unwrap_err().to_string();
+    assert!(error.contains("required-push"), "{error}");
+    args.split_device = Some(1);
+    let error = require_map_control(&args, MountMode::PushGroup, true).unwrap_err().to_string();
+    assert!(error.contains("one local RTX"), "{error}");
+    require_map_control(&args, MountMode::PushGroup, false)?;
+    args.split_device = None;
+    args.local_experts = false;
+    let error = require_map_control(&args, MountMode::PushGroup, true).unwrap_err().to_string();
+    assert!(error.contains("zero Sparks"), "{error}");
+    args.local_experts = true;
+    args.token_io.embed_placement = EmbedPlacement::Gpu;
+    let error = require_map_control(&args, MountMode::PushGroup, true).unwrap_err().to_string();
+    assert!(error.contains("HostPinned"), "{error}");
+    require_map_control(&args, MountMode::DirectMount, false)?;
+    Ok(())
+}
+
+#[test]
 fn host_embedding_qualification_public_and_private_modes_are_distinct() -> Result<()> {
     use crate::shared::token_io::EmbedPlacement;
     let hf = serde_json::from_str(include_str!("../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"))?;
     let cfg = Qwen4Config::from_moe_hf(&hf)?;
     let mut args = valid_graphless_args()?;
     let host = validate_moe_startup_args_for(&args, &cfg, MountMode::DirectMount,
-        MoeStartupMode::GraphlessEmbeddingQualification)?;
+        MoeStartupMode::GraphlessEmbeddingQualification { require_measured_map: false })?;
     assert_eq!(host.shape.embedding_home, EmbeddingHome::HostPinned);
     verify_public_mode(&args, &cfg, &host)?;
     args.token_io.embed_placement = EmbedPlacement::Gpu;
     let gpu = validate_moe_startup_args_for(&args, &cfg, MountMode::DirectMount,
-        MoeStartupMode::GraphlessEmbeddingQualification)?;
+        MoeStartupMode::GraphlessEmbeddingQualification { require_measured_map: false })?;
     assert_eq!(gpu.shape.embedding_home, EmbeddingHome::Device(0));
     verify_public_mode(&args, &cfg, &gpu)?;
     // Only the private qualification excludes graphful GPU0. The ordinary
     // public path must keep its existing graph-on GPU semantics.
     args.decode_graphs = true;
     let error = validate_moe_startup_args_for(&args, &cfg, MountMode::DirectMount,
-        MoeStartupMode::GraphlessEmbeddingQualification).err().context("private graphful GPU0 accepted")?;
+        MoeStartupMode::GraphlessEmbeddingQualification { require_measured_map: false }).err().context("private graphful GPU0 accepted")?;
     assert_eq!(error.to_string(), "qualification requires --decode-graphs false --decode-graph-buckets off");
     let ordinary = super::validate_moe_startup_args(&args, &cfg, MountMode::DirectMount)?;
     assert!(ordinary.shape.graphs && ordinary.shape.embedding_home == EmbeddingHome::Device(0));

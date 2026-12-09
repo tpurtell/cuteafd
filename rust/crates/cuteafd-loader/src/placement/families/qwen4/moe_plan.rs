@@ -930,6 +930,18 @@ impl<'a> QwenMoe<'a> {
         self
     }
 
+    /// Private qualification must not silently fall back if the exact receipt
+    /// was requested. Ordinary forecasts can still use the optional builder.
+    pub fn require_measured_embedding_map(self, identity: EmbeddingMapMeasurement<'_>) -> Result<Self> {
+        let selected = self.with_embedding_map_measurement(identity);
+        ensure!(selected.embedding_map_identity_matches,
+            "measured embedding map identity differs from #8656");
+        ensure!(selected.embedding_mapping_model() == DriverPageTableModel::Sm120PortableQwenEmbedding970Mib,
+            "measured embedding map shape/extent differs from #8656: shape={:?}, embedding_bytes={}, vision={}",
+            selected.shape, selected.embedding_bytes, selected.has_active_vision_candidate());
+        Ok(selected)
+    }
+
     fn embedding_mapping_model(&self) -> DriverPageTableModel {
         let s = self.shape;
         if self.embedding_map_identity_matches
@@ -3282,7 +3294,7 @@ pub(crate) mod tests {
         let baseline_recipe = recipe(&model, &s, forecast_budgets(&sampled_budgets(&s)), &expert, &core)?;
         let baseline = baseline_recipe.forecast()?;
         let measured_recipe = recipe(&model, &s, forecast_budgets(&sampled_budgets(&s)), &expert, &core)?
-            .with_embedding_map_measurement(identity);
+            .require_measured_embedding_map(identity)?;
         let measured = measured_recipe.forecast()?;
         assert_eq!(baseline.decisions, measured.decisions);
         assert_eq!(baseline.pool_tokens, measured.pool_tokens);
@@ -3337,6 +3349,8 @@ pub(crate) mod tests {
         ] {
             let r = recipe(&model,&s,sampled_budgets(&s),&expert,&core)?.with_embedding_map_measurement(bad);
             assert_eq!(r.embedding_mapping_model(),DriverPageTableModel::Sm120Portable);
+            assert!(recipe(&model,&s,sampled_budgets(&s),&expert,&core)?
+                .require_measured_embedding_map(bad).err().unwrap().to_string().contains("identity differs"));
         }
         for unqualified in [
             Shape { rtx:2, ..s.clone() },
@@ -3346,6 +3360,8 @@ pub(crate) mod tests {
             let r = recipe(&model,&unqualified,sampled_budgets(&unqualified),&expert,&core)?
                 .with_embedding_map_measurement(identity);
             assert_eq!(r.embedding_mapping_model(),DriverPageTableModel::Sm120Portable);
+            assert!(recipe(&model,&unqualified,sampled_budgets(&unqualified),&expert,&core)?
+                .require_measured_embedding_map(identity).err().unwrap().to_string().contains("shape/extent differs"));
             let result = r.admit()?;
             assert!(result.facts.driver_page_tables.iter().all(|m|
                 m.model != DriverPageTableModel::Sm120PortableQwenEmbedding970Mib));
