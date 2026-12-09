@@ -792,7 +792,10 @@ fn entry_grant_missing_and_mismatched_refuse_before_native() -> Result<()> {
 fn actual_b8_checkpoint_and_publication_preflight() -> Result<()> {
     checked(&path("CUTEAFD_MINI_A06_INPUTS")?, INPUTS_SHA)?;
     let public = canonical(&path("CUTEAFD_MINI_A06_CANONICAL")?)?;
-    let (_, _, _, precision) = check_snapshot(Path::new(SNAPSHOT))?;
+    let (_, _, cfg, precision) = check_snapshot(Path::new(SNAPSHOT))?;
+    let order = super::ordered_global_slots(&cfg)?;
+    assert_eq!(order, [5, 11, 17, 29, 35, 41, 47, 23]);
+    println!("authentic official Mini global execution order {order:?}");
     let stale: Value =
         serde_json::from_reader(File::open(path("CUTEAFD_MINI_A06_STALE_RECEIPT")?)?)?;
     assert!(

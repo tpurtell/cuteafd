@@ -18,12 +18,13 @@ use cuteafd_bench::{
 };
 use cuteafd_engine::prefix::{MarkSlot, PrefixFamily};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
+use cuteafd_loader::families::inkling2_mini::Inkling2MiniConfig;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
     io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 const MANIFEST_SHA: &str = "a7276a3e4f10653614bfe8b591acc3b32878d8f88ff1bdf5d9cf22f189ade449";
@@ -188,6 +189,7 @@ fn read_buffer(runtime: &PrivateRuntime<'_>, buffer: Buffer) -> Result<Vec<u8>> 
 
 struct Rows {
     file: BufWriter<File>,
+    path: PathBuf,
     next: usize,
 }
 
@@ -195,6 +197,7 @@ impl Rows {
     fn new(path: &Path, start: usize) -> Result<Self> {
         Ok(Self {
             file: BufWriter::new(OpenOptions::new().create_new(true).write(true).open(path)?),
+            path: path.to_owned(),
             next: start + 1,
         })
     }
@@ -254,7 +257,82 @@ fn read_tile(
     Ok(raw)
 }
 
-fn expected_prefill(placement: &Placement, end: usize) -> Result<Vec<QualificationEvent>> {
+/// The sorted GLOBAL_VISITS are storage identities, not execution order.
+/// The coda's physical slot 23 is visited after both repeated core passes.
+fn validate_global_slots(ordered: &[usize]) -> Result<()> {
+    let mut sorted = ordered.to_vec();
+    sorted.sort_unstable();
+    ensure!(
+        sorted.as_slice() == GLOBAL_VISITS.as_slice(),
+        "A06 ordered global visit slots must be the exact unique admitted set"
+    );
+    Ok(())
+}
+
+fn ordered_global_slots(cfg: &Inkling2MiniConfig) -> Result<Vec<usize>> {
+    let ordered = cfg
+        .visits()
+        .iter()
+        .filter(|v| !v.local)
+        .map(|v| v.cache_slot)
+        .collect::<Vec<_>>();
+    validate_global_slots(&ordered)?;
+    Ok(ordered)
+}
+
+fn runtime_global_slots(runtime: &PrivateRuntime<'_>) -> Result<Vec<usize>> {
+    let ordered = ordered_global_slots(&runtime.execution.cfg)?;
+    ensure!(
+        runtime
+            .execution
+            .visits
+            .iter()
+            .filter(|v| !v.local)
+            .map(|v| v.cache_slot)
+            .eq(ordered.iter().copied()),
+        "A06 actual execution visits differ from authentic config order"
+    );
+    Ok(ordered)
+}
+
+/// Retain every exact event, including sequence and full seal arguments, even
+/// when the subsequent strict comparison fails. Never overwrite an earlier arm.
+fn persist_and_compare_trace(
+    path: &Path,
+    expected: &[QualificationEvent],
+    actual: &[QualificationEvent],
+) -> Result<()> {
+    let events =
+        |values: &[QualificationEvent]| values.iter().map(|e| format!("{e:?}")).collect::<Vec<_>>();
+    let mut file = OpenOptions::new().create_new(true).write(true).open(path)?;
+    serde_json::to_writer_pretty(
+        &mut file,
+        &json!({
+            "expected":events(expected),"actual":events(actual)
+        }),
+    )?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    let first_difference = actual
+        .iter()
+        .zip(expected)
+        .position(|(a, e)| a != e)
+        .unwrap_or_else(|| actual.len().min(expected.len()));
+    ensure!(
+        actual == expected,
+        "A06 writer/seal trace differs (first difference index {first_difference}, expected {} actual {}, evidence {})",
+        expected.len(),
+        actual.len(),
+        path.display()
+    );
+    Ok(())
+}
+
+fn expected_prefill(
+    placement: &Placement,
+    end: usize,
+    ordered: &[usize],
+) -> Result<Vec<QualificationEvent>> {
     let mut expected = Vec::new();
     for burst in private_prefill_bursts(placement.len, end - placement.len, 64, 48)? {
         let burst_end = burst.last().context("empty burst")?.rows.end;
@@ -269,7 +347,7 @@ fn expected_prefill(placement: &Placement, end: usize) -> Result<Vec<Qualificati
                 0,
             )?;
             let [before, after] = sealer.lists();
-            for layer in GLOBAL_VISITS {
+            for &layer in ordered {
                 expected.push(QualificationEvent::Writer {
                     layer,
                     rows: unit.rows.len(),
@@ -298,19 +376,27 @@ fn append(
     end: usize,
     rows: &mut Rows,
 ) -> Result<()> {
-    let expected = expected_prefill(placement, end)?;
+    let start = placement.len;
+    let expected = expected_prefill(placement, end, &runtime_global_slots(runtime)?)?;
     let device = runtime.execution.requests.decode.stream.device;
     rank(runtime)?.start_qualification_trace();
-    runtime.prefill_bounded(
+    let executed = runtime.prefill_bounded(
         placement,
-        &panel.window.tokens[placement.len..end],
+        &panel.window.tokens[start..end],
         &mut |seq, pos, logits| rows.push(seq, pos, &read_tile(device, logits)?),
-    )?;
-    let actual = rank(runtime)?.qualification_trace()?;
-    ensure!(
-        actual == expected,
-        "A06 writer/seal trace differs at frontier {end}"
     );
+    let actual = rank(runtime)?.qualification_trace()?;
+    let trace = persist_and_compare_trace(
+        &rows
+            .path
+            .with_extension(format!("trace-{start}-{end}.json")),
+        &expected,
+        &actual,
+    );
+    // If execution itself refused, preserve that original cause while still
+    // retaining the partial actual trace. On success the exact trace is mandatory.
+    executed?;
+    trace.with_context(|| format!("A06 writer/seal trace differs at frontier {end}"))?;
     ensure!(
         placement.len == end && rows.next == end + 1,
         "A06 prefill frontier differs"
@@ -401,6 +487,28 @@ fn compare(a: &Path, b: &Path, first: usize, count: usize, b_first: usize) -> Re
     )
 }
 
+fn expected_decode(
+    p: &Placement,
+    start: usize,
+    end: usize,
+    ordered: &[usize],
+) -> Result<Vec<QualificationEvent>> {
+    let mut expected = ordered
+        .iter()
+        .map(|&layer| QualificationEvent::Writer {
+            layer,
+            rows: end - start,
+        })
+        .collect::<Vec<_>>();
+    if end == 1536 {
+        expected.push(QualificationEvent::Seal {
+            site: SealSite::Commit,
+            seals: super::super::inkling2::bms::commit_list(p.slot, &p.units, start, end)?,
+        });
+    }
+    Ok(expected)
+}
+
 fn decode_two(
     runtime: &mut PrivateRuntime<'_>,
     panel: &Panel,
@@ -431,29 +539,27 @@ fn decode_two(
             slot: 0,
             barrier: false,
         };
+        let expected = expected_decode(&p, start, end, &runtime_global_slots(runtime)?)?;
         rank(runtime)?.start_qualification_trace();
-        let logits = runtime.execution.decode_eager(
+        let decoded = runtime.execution.decode_eager(
             std::slice::from_mut(&mut p),
             &[&panel.window.tokens[start..end]],
             &unit,
-        )?;
+        );
+        let actual = rank(runtime)?.qualification_trace()?;
+        let trace = persist_and_compare_trace(
+            &scratch.with_extension(format!("decode-trace-{start}-{end}.json")),
+            &expected,
+            &actual,
+        );
         result.extend(read_tile(
             runtime.execution.requests.decode.stream.device,
-            logits,
+            decoded?,
         )?);
-        let mut expected = GLOBAL_VISITS
-            .iter()
-            .map(|&layer| QualificationEvent::Writer { layer, rows: width })
-            .collect::<Vec<_>>();
-        if end == 1536 {
-            expected.push(QualificationEvent::Seal {
-                site: SealSite::Commit,
-                seals: super::super::inkling2::bms::commit_list(p.slot, &p.units, start, end)?,
-            });
-        }
+        trace.context("A06 actual decode commit trace differs")?;
         ensure!(
-            rank(runtime)?.qualification_trace()? == expected && p.len == end && p.state_len == end,
-            "A06 actual decode commit trace differs"
+            p.len == end && p.state_len == end,
+            "A06 actual decode commit frontier differs"
         );
         println!("A06 decode width={width} frontier={end} events={expected:?}");
     }
@@ -654,6 +760,8 @@ fn authentic_a06_panel_and_generated_targets() -> Result<()> {
 
 #[test]
 fn exact_seal_schedule_spans_reviewed_boundaries() -> Result<()> {
+    let cfg = fixture_config()?;
+    let ordered = ordered_global_slots(&cfg)?;
     for cut in CUTS {
         let mut p = Placement {
             units: (0..32).collect(),
@@ -662,10 +770,20 @@ fn exact_seal_schedule_spans_reviewed_boundaries() -> Result<()> {
             state_len: 0,
             media: None,
         };
-        let prefix = expected_prefill(&p, cut)?;
+        let prefix = expected_prefill(&p, cut, &ordered)?;
         p.len = cut;
         p.state_len = cut;
-        let suffix = expected_prefill(&p, ROWS)?;
+        let suffix = expected_prefill(&p, ROWS, &ordered)?;
+        for trace in [&prefix, &suffix] {
+            let writers = trace
+                .iter()
+                .filter_map(|e| match e {
+                    QualificationEvent::Writer { layer, .. } => Some(*layer),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert!(writers.chunks(8).all(|chunk| chunk == ordered.as_slice()));
+        }
         for visit in GLOBAL_VISITS {
             let sealed = prefix
                 .iter()
@@ -681,6 +799,88 @@ fn exact_seal_schedule_spans_reviewed_boundaries() -> Result<()> {
                 .collect::<Vec<_>>();
             assert_eq!(sealed, (0..31).collect::<Vec<_>>());
         }
+    }
+    Ok(())
+}
+
+fn fixture_config() -> Result<Inkling2MiniConfig> {
+    let raw: Value = serde_json::from_str(include_str!(
+        "../../../../cuteafd-loader/src/families/inkling2_mini/fixtures/config.json"
+    ))?;
+    Inkling2MiniConfig::from_hf(&raw)
+}
+
+#[test]
+fn authentic_visit_order_and_exact_unique_storage_set() -> Result<()> {
+    let cfg = fixture_config()?;
+    let ordered = ordered_global_slots(&cfg)?;
+    assert_eq!(ordered, [5, 11, 17, 29, 35, 41, 47, 23]);
+    assert_ne!(ordered.as_slice(), GLOBAL_VISITS.as_slice());
+    assert!(validate_global_slots(&[5, 11, 17, 29, 35, 41, 47, 47]).is_err());
+    assert!(validate_global_slots(&ordered[..7]).is_err());
+    assert!(validate_global_slots(&[5, 11, 17, 29, 35, 41, 47, 24]).is_err());
+    Ok(())
+}
+
+#[test]
+fn trace_wrong_order_rejected_and_both_arms_persisted() -> Result<()> {
+    let ordered = ordered_global_slots(&fixture_config()?)?;
+    let p = Placement {
+        units: (0..32).collect(),
+        slot: 0,
+        len: 0,
+        state_len: 0,
+        media: None,
+    };
+    let expected = expected_prefill(&p, 64, &ordered)?;
+    // Recreate the old *oracle* from real production schedule metadata.
+    // These are not claimed physical traces; the negative test must refuse.
+    let wrong_order = expected_prefill(&p, 64, &GLOBAL_VISITS)?;
+    assert_ne!(expected, wrong_order);
+    let dir = tempfile::tempdir()?;
+    let red = dir.path().join("trace-red.json");
+    assert!(persist_and_compare_trace(&red, &expected, &wrong_order).is_err());
+    let receipt: Value = serde_json::from_reader(File::open(&red)?)?;
+    assert_eq!(
+        receipt["expected"].as_array().unwrap().len(),
+        expected.len()
+    );
+    assert_eq!(
+        receipt["actual"].as_array().unwrap().len(),
+        wrong_order.len()
+    );
+    assert_ne!(receipt["expected"], receipt["actual"]);
+    let green = dir.path().join("trace-green.json");
+    persist_and_compare_trace(&green, &expected, &expected)?;
+    let receipt: Value = serde_json::from_reader(File::open(&green)?)?;
+    assert_eq!(receipt["expected"], receipt["actual"]);
+    // Decode uses the same ordered writer visits and exact accepted commit.
+    let mut p = p;
+    p.len = 1534;
+    p.state_len = 1534;
+    for (a, b, commits) in [(1534, 1535, false), (1535, 1536, true), (1534, 1536, true)] {
+        let trace = expected_decode(&p, a, b, &ordered)?;
+        let writers = trace
+            .iter()
+            .filter_map(|e| match e {
+                QualificationEvent::Writer { layer, .. } => Some(*layer),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(writers, ordered);
+        assert_eq!(
+            trace
+                .iter()
+                .filter(|e| matches!(
+                    e,
+                    QualificationEvent::Seal {
+                        site: SealSite::Commit,
+                        ..
+                    }
+                ))
+                .count(),
+            usize::from(commits)
+        );
     }
     Ok(())
 }
