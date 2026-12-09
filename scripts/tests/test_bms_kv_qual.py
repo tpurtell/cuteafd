@@ -3479,13 +3479,24 @@ def test_g10_golden_control_format_plans_an_ungated_non_bms_pair(tmp_path: Path)
         load_module().build_parser().parse_args(["--golden-reference", "warm"])
 
 
-def test_g10_matched_reference_and_control_run_end_to_end(tmp_path: Path):
-    """Mocked G10: the matched reference relaunches after prompt calibration (so its N=1 requests
-    meet a cold prefix cache), records `n1_matched_ref`, and a failing control never gates G10."""
+def _run_g10_matched_with_control(tmp_path: Path, monkeypatch, *, control_launch_fails: bool = False,
+                                  control_stop_fails: bool = False):
+    """Mocked muse_spark G10 with `--golden-reference matched --golden-control-format fp8`.
+    Returns (results, log): log holds ("launch", label), ("chat", max_tokens) and ("fidelity", arm)
+    in order, labels being i4m, fp8-control or fp8-baseline."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
     mod = load_module()
+    log: list[tuple[str, Any]] = []
+    real_chat = mod.ServeHttpClient.chat_completion_greedy
+
+    def logged_chat(self, *, model, messages, max_tokens):
+        log.append(("chat", max_tokens))
+        return real_chat(self, model=model, messages=messages, max_tokens=max_tokens)
+
+    monkeypatch.setattr(mod.ServeHttpClient, "chat_completion_greedy", logged_chat)
     state = MockServeState(api_key="")
     srv, port = start_mock_server(state)
-    launches: list[str] = []
+    active = {"label": ""}
     try:
         cfg = write_sample_config(tmp_path, model_id="org/Muse-Spark-Test", port=port, spark_count=1, rtx_gpus=1)
 
@@ -3493,18 +3504,26 @@ def test_g10_matched_reference_and_control_run_end_to_end(tmp_path: Path):
             cmd_list = [str(x) for x in cmd]
             joined = " ".join(cmd_list)
             if cmd_list[0].endswith("run.sh"):
-                launches.append(joined)
+                label = ("i4m" if "GQA_KV_CACHE=i4m" in joined
+                         else "fp8-control" if "DECODE_ROWS=" in joined else "fp8-baseline")
+                active["label"] = label
+                log.append(("launch", label))
+                if label == "fp8-control" and control_launch_fails:
+                    return subprocess.CompletedProcess(cmd_list, 1, "", "control launch failed\n")
                 with state.lock:
-                    state.active_is_bms = "GQA_KV_CACHE=i4m" in joined
-                    # The control's batch arm sees a different prompt-token count, so its checks fail.
-                    state.force_prompt_tokens = 1 if "GQA_KV_CACHE=fp8" in joined else None
+                    state.active_is_bms = label == "i4m"
+                    # The control sees a different prompt-token count, so its checks fail.
+                    state.force_prompt_tokens = 1 if label == "fp8-control" else None
                 return subprocess.CompletedProcess(cmd_list, 0, "started\n", "")
+            if cmd_list[0].endswith("stop.sh"):
+                ok = not (control_stop_fails and active["label"] == "fp8-control")
+                return subprocess.CompletedProcess(cmd_list, 0 if ok else 1, "", "" if ok else "stop failed\n")
             if cmd_list[0] == "cuteafd" and cmd_list[1:4] == ["bench", "fidelity", "run"]:
+                arm = cmd_list[cmd_list.index("--arm") + 1]
+                log.append(("fidelity", arm))
                 out_path = Path(cmd_list[cmd_list.index("--out") + 1])
-                is_cand = "bms" in cmd_list[cmd_list.index("--arm") + 1]
-                assert "control" not in cmd_list[cmd_list.index("--arm") + 1]
                 out_path.write_text(json.dumps(make_fidelity_verdict_payload(
-                    passed=True, include_prefill=True, kv_format="i4m" if is_cand else "i8",
+                    passed=True, include_prefill=True, kv_format="i4m" if "bms" in arm else "i8",
                     model_id="org/Muse-Spark-Test", model_revision="0123456789abcdef0123456789abcdef01234567",
                     tier="standard-v2")), encoding="utf-8")
                 return subprocess.CompletedProcess(cmd_list, 0, "ok\n", "")
@@ -3521,21 +3540,73 @@ def test_g10_matched_reference_and_control_run_end_to_end(tmp_path: Path):
     finally:
         srv.shutdown()
         srv.server_close()
+    return results, log
 
+
+def _segments(log: list[tuple[str, Any]], label: str) -> list[list[tuple[str, Any]]]:
+    """The events after each launch of `label`, up to the next launch."""
+    out: list[list[tuple[str, Any]]] = []
+    for idx, ev in enumerate(log):
+        if ev == ("launch", label):
+            nxt = next((j for j in range(idx + 1, len(log)) if log[j][0] == "launch"), len(log))
+            out.append(log[idx + 1 : nxt])
+    return out
+
+
+def test_g10_matched_reference_and_batch_arm_serve_the_same_requests_from_launch(tmp_path: Path, monkeypatch):
+    """Review #1444 (1): in matched mode the N=1 reference and the batch arm each serve the golden
+    requests first on a fresh launch: the reference relaunches after prompt calibration, and the
+    batch arm runs its golden checks before fidelity. Only the request count differs."""
+    results, log = _run_g10_matched_with_control(tmp_path, monkeypatch)
     g10 = results["stages"]["g10-fidelity-memory"]
     assert g10["golden_reference"] == "matched"
-    # baseline 1 + (N=1 ref launched twice + batch arm once) for i4m and for the fp8 control.
-    assert sum("GQA_KV_CACHE=i4m" in c for c in launches) == 3
-    assert sum("GQA_KV_CACHE=fp8" in c for c in launches) == 3
+    for label in ("i4m", "fp8-control"):
+        ref_calibrate, ref_cold, batch = _segments(log, label)
+        assert ref_calibrate and all(ev == ("chat", 1) for ev in ref_calibrate)
+        # Two boundaries: one N=1 request each, nothing before them.
+        assert ref_cold == [("chat", 8), ("chat", 8)]
+        # The batch arm: golden requests (N=4 per boundary) first, then fidelity (BMS only).
+        golden = [ev for ev in batch if ev[0] == "chat"]
+        assert golden == [("chat", 8)] * 8
+        fid = [i for i, ev in enumerate(batch) if ev[0] == "fidelity"]
+        if label == "i4m":
+            assert len(fid) == 1
+            assert max(i for i, ev in enumerate(batch) if ev[0] == "chat") < fid[0]
+        else:
+            assert fid == []
     bms_rows = [b for b in g10["golden_boundaries"] if not b["control"]]
-    ctl_rows = [b for b in g10["golden_boundaries"] if b["control"]]
     assert len(bms_rows) == 2 and all(b["passed"] for b in bms_rows)
-    assert len(ctl_rows) == 2 and not any(b["passed"] for b in ctl_rows)
     assert all(b["n1_mode"]["mode"] == "n1_matched_ref" for b in bms_rows)
-    assert g10["golden_controls"] == [{"format": "fp8", "passed": False, "gated": False}]
-    assert [c["bms_format"] for c in g10["comparisons"]] == ["i4m"]
     assert g10["comparisons"][0]["golden_boundaries_ok"] is True
-    assert g10["verdict"] == "PASS"
     assert g10["arms"]["g10-control-fp8"]["fidelity"] is None
-    report = (tmp_path / "out" / "REPORT.md").read_text(encoding="utf-8")
+
+
+def test_g10_golden_control_failures_never_gate(tmp_path: Path, monkeypatch):
+    """Review #1444 (2): a control whose checks fail, whose launch fails, or whose stop fails leaves
+    G10, the overall verdict and teardown_ok as the BMS arms make them; it is reported apart."""
+    results, _ = _run_g10_matched_with_control(tmp_path / "checks", monkeypatch)
+    g10 = results["stages"]["g10-fidelity-memory"]
+    ctl_rows = [b for b in g10["golden_boundaries"] if b["control"]]
+    assert len(ctl_rows) == 2 and not any(b["passed"] for b in ctl_rows)
+    assert g10["golden_controls"] == [{"format": "fp8", "gated": False, "boundaries_ok": False, "errors": {},
+                                       "teardown_ok": True, "passed": False}]
+    assert [c["bms_format"] for c in g10["comparisons"]] == ["i4m"]
+    assert g10["verdict"] == "PASS" and results["overall_verdict"] == "PASS"
+    report = (tmp_path / "checks" / "out" / "REPORT.md").read_text(encoding="utf-8")
     assert "`fp8` (control)" in report and "N=1 reference: `matched`" in report
+    assert "Golden control `fp8` (not gated):** boundaries `FAIL`" in report
+
+    results, _ = _run_g10_matched_with_control(tmp_path / "launch", monkeypatch, control_launch_fails=True)
+    g10 = results["stages"]["g10-fidelity-memory"]
+    ctl = g10["golden_controls"][0]
+    assert set(ctl["errors"]) == {"g10-control-fp8-n1-ref", "g10-control-fp8"} and ctl["passed"] is False
+    assert g10["verdict"] == "PASS" and results["overall_verdict"] == "PASS"
+
+    results, _ = _run_g10_matched_with_control(tmp_path / "stop", monkeypatch, control_stop_fails=True)
+    g10 = results["stages"]["g10-fidelity-memory"]
+    ctl = g10["golden_controls"][0]
+    assert ctl["teardown_ok"] is False and ctl["passed"] is False
+    failed = [ev for ev in results["teardown_events"] if not ev["ok"]]
+    assert failed and all(ev["gated"] is False for ev in failed)
+    assert g10["teardown_ok"] is True and results["teardown_ok"] is True
+    assert g10["verdict"] == "PASS" and results["overall_verdict"] == "PASS"
