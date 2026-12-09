@@ -2092,6 +2092,57 @@ def test_qwen4moe_bms_pages_export_on_a_bms_pin_with_no_live_twins(exporter, mon
     assert len(defensive_work) == 84
     assert not any("i4m" in row[1] or "bms_seal" in row[1] for row in defensive_work[56:])
 
+    # #493 PR 1: S1 pin with RHT_BMS_KV_SUFFIXES exports 59 exact programs (46 base + 10 BMS + 3 i4mr),
+    # explicitly filtering out i8:i4mr, and appends still exactly 28 live twins (87 total, zero i4mr_live).
+    rht_inv = {
+        name: (64 if name.endswith("_m64") else 4096, lambda n=name: n)
+        for name in kit_mod.EXPECTED_RHT128_CORE_NAMES
+    }
+    i8_i4mr_extra = {
+        "qwen4moe_attn_post_kv_i8_i4mr": (4096, lambda: "i8_i4mr"),
+        "qwen4moe_sparse_gqa_kv_i8_i4mr_m64": (64, lambda: "i8_i4mr"),
+        "qwen4moe_sparse_gqa_kv_i8_i4mr_m4096": (4096, lambda: "i8_i4mr"),
+    }
+    core_mod.RHT_BMS_KV_SUFFIXES = {"i8:i4mr": "_kv_i8_i4mr", "i4mr": "_kv_i4mr"}
+
+    # Missing include_rht128 on an RHT pin fails loudly.
+    core_mod.program_inventory = pin_inventory
+    with pytest.raises(TypeError, match="include_rht128"):
+        exporter.qwen4moe_work(("qwen4moe",), 120)
+
+    # Incomplete RHT inventory fails closed.
+    core_mod.program_inventory = lambda *, include_bms=False, include_rht128=False: {**base_inv, **bms_inv}
+    with pytest.raises(ValueError, match="incomplete i4mr core inventory"):
+        exporter.qwen4moe_work(("qwen4moe",), 120)
+
+    def rht_pin_inventory(*, include_bms: bool = False, include_rht128: bool = False):
+        out = dict(base_inv)
+        if include_bms:
+            out.update(bms_inv)
+        if include_rht128:
+            out.update(rht_inv)
+            out.update(i8_i4mr_extra)
+        return out
+
+    core_mod.program_inventory = rht_pin_inventory
+    rht_work = exporter.qwen4moe_work(("qwen4moe",), 120)
+    assert len(rht_work) == 59
+    rht_stems = {exporter.program_stem(*row[:3]): row for row in rht_work}
+    assert set(rht_stems) == kit_mod.BMS_RHT128_CORE_SET
+    assert not any("i8_i4mr" in name for name in rht_stems)
+    for name in kit_mod.EXPECTED_RHT128_CORE_NAMES:
+        family, suffix, op, params, build = rht_stems[name]
+        expected_cap = 64 if name.endswith("_m64") else 4096
+        assert family == "qwen4moe"
+        assert suffix == op == name.removeprefix("qwen4moe_")
+        assert params == {"max_rows": expected_cap}
+        assert build() == (name, False)
+
+    live_rht_work = list(rht_work)
+    q4m_live.append_live_work(live_rht_work, ctx)
+    assert len(live_rht_work) == 87
+    assert not any("i4m" in row[1] or "bms_seal" in row[1] for row in live_rht_work[59:])
+
 
 def test_qwen4moe_program_kit_accepts_56_and_84_entry_bms_inventories(tmp_path):
     """`package-qwen4moe-program-kit.py` packages and verifies 56-entry (v2) and 84-entry (v3)
@@ -2232,6 +2283,45 @@ def test_qwen4moe_program_kit_accepts_56_and_84_entry_bms_inventories(tmp_path):
             "coordinator",
         )
 
+    # 4. #493 PR 1: 59-entry exact+BMS+i4mr kit (v2) and 87-entry live+BMS+i4mr kit (v3) package & verify;
+    #    partial RHT sets (58/86), duplicate i4mr sealers, and i4mr live twins fail closed.
+    manifest_59 = tmp_path / "PROGRAMS_59.json"
+    entries_59 = [make_core_entry(n) for n in sorted(kit_mod.BMS_RHT128_CORE_SET)]
+    manifest_59.write_text(json.dumps({"schema": 1, "programs": entries_59 + routed_entries}))
+    kit_59 = kit_mod.package_kit(
+        role="coordinator", manifest_path=manifest_59, native_lib_path=native_lib,
+        output_dir=tmp_path / "kit_59", sparkinfer_lock_path=lock_path, objects_dir=objects_dir,
+    )
+    assert kit_59["core"]["program_count"] == 59
+    kit_mod.verify_kit(role="coordinator", manifest_path=manifest_59, kit_dir=tmp_path / "kit_59",
+                       native_lib_path=native_lib, sparkinfer_lock_path=lock_path)
+
+    manifest_87 = tmp_path / "PROGRAMS_87.json"
+    entries_87 = entries_59 + [make_core_entry(f"{n}_live", live=True) for n in sorted(kit_mod.LIVE_CORE_BASES)]
+    manifest_87.write_text(json.dumps({"schema": 1, "programs": entries_87 + routed_entries}))
+    kit_87 = kit_mod.package_kit(
+        role="coordinator", manifest_path=manifest_87, native_lib_path=native_lib,
+        output_dir=tmp_path / "kit_87", sparkinfer_lock_path=lock_path, objects_dir=objects_dir,
+    )
+    assert kit_87["core"]["program_count"] == 87
+    core_doc_87 = json.loads((tmp_path / "kit_87/core/core-receipt.json").read_text())
+    assert core_doc_87["schema"] == kit_mod.LIVE_CORE_RECEIPT_SCHEMA
+    kit_mod.verify_kit(role="coordinator", manifest_path=manifest_87, kit_dir=tmp_path / "kit_87",
+                       native_lib_path=native_lib, sparkinfer_lock_path=lock_path)
+
+    for partial in (
+        [e for e in entries_59 if e["name"] != "qwen4moe_sparse_gqa_kv_i4mr_m64"],
+        [e for e in entries_87 if e["name"] != "qwen4moe_attn_post_kv_i4mr"],
+    ):
+        with pytest.raises(ValueError, match="incomplete SM120 core inventory"):
+            kit_mod.extract_manifest_qwen4moe({"programs": partial + routed_entries}, "coordinator")
+    for forbidden in (
+        make_core_entry("qwen4moe_attn_post_kv_i4mr_live", live=True),
+        make_core_entry("qwen4moe_bms_seal_kv_i4mr"),
+    ):
+        with pytest.raises(ValueError, match="unexpected Qwen4 MoE core program"):
+            kit_mod.extract_manifest_qwen4moe({"programs": entries_87 + [forbidden] + routed_entries}, "coordinator")
+
 
 def test_pinned_sparkinfer_qwen4_and_dense_qwen_bms_worklist_matches_rust_bindings():
     """CPU-only verification against the real pinned `third_party/sparkinfer` checkout: every one
@@ -2363,7 +2453,7 @@ print(json.dumps({
 """
     import subprocess
     result = subprocess.run(
-        [sys.executable, "-c", script, str(ROOT)],
+        [sys.executable, "-B", "-c", script, str(ROOT)],
         cwd=ROOT, capture_output=True, text=True,
     )
     assert result.returncode == 0, result.stderr
@@ -2371,7 +2461,7 @@ print(json.dumps({
     assert payload["cuda_initialized"] is False
     assert payload["q4_live_bms"] == []
     assert payload["q4m_live_bms"] == []
-    assert payload["q4m_total"] == 56
+    assert payload["q4m_total"] == 59
     assert payload["q4m_live_total"] == 28
     bms = payload["bms"]
     expected = {}
@@ -2395,5 +2485,18 @@ print(json.dumps({
             expected[f"{fam}_bms_seal_kv_{tag}"] = (fam, "bms_seal", 64, {"max_rows": 64, "kv_format": fmt, "mode": "staging"})
             expected[f"{fam}_bms_seal_from_kv_{tag}"] = (fam, "bms_seal_from", 4096, {"max_rows": 4096, "kv_format": fmt, "mode": "launch_rows"})
 
-    assert len(expected) == 40
+    # #493 PR 1: +12 rotated i4mr programs (qwen4 +3, qwen4moe +3, qwen35 +3, qwen38 +3),
+    # zero duplicate sealers, zero i8:i4mr.
+    expected["qwen4_attn_post_kv_i4mr"] = ("qwen4", "attn_post", 4096, {"max_rows": 4096, "kv_format": "i4mr"})
+    expected["qwen4_sparse_gqa_kv_i4mr_m64"] = ("qwen4", "sparse_gqa", 64, {"max_rows": 64, "kv_format": "i4mr", "route": "decode"})
+    expected["qwen4_sparse_gqa_kv_i4mr_m4096"] = ("qwen4", "sparse_gqa", 4096, {"max_rows": 4096, "kv_format": "i4mr", "route": "prefill"})
+    expected["qwen4moe_attn_post_kv_i4mr"] = ("qwen4moe", "attn_post_kv_i4mr", 4096, {"max_rows": 4096})
+    expected["qwen4moe_sparse_gqa_kv_i4mr_m64"] = ("qwen4moe", "sparse_gqa_kv_i4mr_m64", 64, {"max_rows": 64})
+    expected["qwen4moe_sparse_gqa_kv_i4mr_m4096"] = ("qwen4moe", "sparse_gqa_kv_i4mr_m4096", 4096, {"max_rows": 4096})
+    for fam in ("qwen35", "qwen38"):
+        expected[f"{fam}_attn_post_kv_i4mr"] = (fam, "attn_post", 4096, {"max_rows": 4096, "kv_format": "i4mr"})
+        expected[f"{fam}_full_gqa_kv_i4mr_m64"] = (fam, "full_gqa", 64, {"max_rows": 64, "max_splits": 1, "kv_format": "i4mr"})
+        expected[f"{fam}_full_gqa_kv_i4mr_m4096"] = (fam, "full_gqa", 4096, {"max_rows": 4096, "max_splits": 1, "kv_format": "i4mr"})
+
+    assert len(expected) == 52
     assert {k: (v["family"], v["op"], v["capacity"], v["params"]) for k, v in bms.items()} == expected

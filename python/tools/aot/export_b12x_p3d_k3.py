@@ -20,6 +20,9 @@ MINIMAX_FORMATS = (*INTEGER_FORMATS, "bf16")
 MINIMAX_BMS_FORMATS = ("i4m", "i8:i4m")
 # Opt-in unrotated BMS page values of Qwen4 and dense Qwen (`GQA_KV_CACHE=i4m`, `i8:i4m`).
 QWEN_BMS_FORMATS = ("i4m", "i8:i4m")
+# Private opt-in rotated BMS page values for Qwen4 and dense Qwen (#493 PR 1: `i4mr` only;
+# `i8:i4mr` stays unexported/fail-closed until its own wiring and qualification pass).
+QWEN_RHT128_BMS_FORMATS = ("i4mr",)
 FAMILIES = ("qwen4", "inkling2", "inkling2_mini", "minimax", "qwen35", "qwen38")
 
 
@@ -218,12 +221,63 @@ def _require_gqa_bms_seal():
     return seals
 
 
+def _load_qwen4_rht128():
+    """Load SparkInfer's Qwen4 RHT_128 module when present on the pin; None on pre-RHT128 pins.
+
+    A pin exposing `qwen4_rht128` without the S1 exact-row (`live_rows=False`) compilers fails
+    loudly rather than silently dropping rotated exports.
+    """
+    try:
+        rht = importlib.import_module("b12x.integration.cuteafd.qwen4_rht128")
+    except ModuleNotFoundError as exc:
+        if exc.name == "b12x.integration.cuteafd.qwen4_rht128":
+            return None
+        raise
+    post = getattr(rht, "compile_qwen4_rht128_post_aot", None)
+    reader = getattr(rht, "compile_qwen4_rht128_selected_attention_aot", None)
+    if not (callable(post) and callable(reader)):
+        raise AttributeError("b12x.integration.cuteafd.qwen4_rht128 lacks exact-row RHT compilers")
+    if (
+        "live_rows" not in inspect.signature(post).parameters
+        or "live_rows" not in inspect.signature(reader).parameters
+    ):
+        raise AttributeError("b12x.integration.cuteafd.qwen4_rht128 lacks S1 live_rows=False exact-row ABI")
+    return rht
+
+
+def _require_qwen_dense_rht128(dense):
+    """Return `(post, full_gqa)` compilers from `qwen_dense` when present on the pin, else None.
+
+    Uses `vars(dense)` so stub modules with `__getattr__` on pre-RHT pins are not misdetected as
+    RHT-capable; on an S1 pin exposing either RHT symbol, a missing companion or missing `live_rows`
+    parameter fails loudly.
+    """
+    ns = vars(dense)
+    has_post = "compile_qwen_dense_rht128_post_aot" in ns
+    has_reader = "compile_qwen_dense_rht128_full_gqa_aot" in ns
+    if not (has_post or has_reader):
+        return None
+    post = ns.get("compile_qwen_dense_rht128_post_aot")
+    reader = ns.get("compile_qwen_dense_rht128_full_gqa_aot")
+    if not (callable(post) and callable(reader)):
+        raise AttributeError("b12x.integration.cuteafd.qwen_dense has incomplete RHT_128 compilers")
+    if (
+        "live_rows" not in inspect.signature(post).parameters
+        or "live_rows" not in inspect.signature(reader).parameters
+    ):
+        raise AttributeError("b12x.integration.cuteafd.qwen_dense RHT_128 compilers lack S1 live_rows=False ABI")
+    return post, reader
+
+
 def qwen4_bms_programs(g, attention, decode_rows, prefill_rows):
-    """Opt-in Qwen4 BMS pages (#412): per unrotated BMS format (`i4m`, `i8:i4m`), the Option (a)
-    attn_post writer, decode (`m64` only: BMS caps DECODE_ROWS at 64, no `_m128`) and prefill
-    (`m4096`) sparse GQA readers, and both shared GQA BMS sealers (`bms_seal` at capacity 64,
-    `bms_seal_from` at capacity `prefill_rows`). Exact-row only (no `*_live` twins). A pin without
-    Qwen4 BMS layouts exports none; on a pin that has them a missing sealer is an export error."""
+    """Opt-in Qwen4 BMS pages (#412, #493): per unrotated BMS format (`i4m`, `i8:i4m`), the
+    Option (a) attn_post writer, decode (`m64` only: BMS caps DECODE_ROWS at 64, no `_m128`) and
+    prefill (`m4096`) sparse GQA readers, and both shared GQA BMS sealers (`bms_seal` at capacity
+    64, `bms_seal_from` at capacity `prefill_rows`). On S1 RHT-capable pins, also exports the
+    private rotated `i4mr` exact-row writer and `m64`/`m4096` readers (+3 programs, reusing the
+    base `i4m` sealer cubins with zero duplicate sealers). Exact-row only (no `*_live` twins). A
+    pin without Qwen4 BMS layouts exports none; on a pin that has them a missing sealer is an
+    export error."""
     if not _supports_qwen_bms(g):
         return []
     seals = _require_gqa_bms_seal()
@@ -252,16 +306,30 @@ def qwen4_bms_programs(g, attention, decode_rows, prefill_rows):
                      dict(max_rows=prefill_rows, kv_format=fmt, mode="launch_rows"),
                      partial(seals.compile_gqa_bms_seal_from_launch_rows_aot, kv_heads=g.kv_heads,
                              head_dim=g.head_dim, kv_format=fmt, name=f"qwen4_bms_seal_from_kv_{tag}")))
+    rht = _load_qwen4_rht128()
+    if rht is not None:
+        for fmt in QWEN_RHT128_BMS_FORMATS:
+            tag = fmt.replace(":", "_")
+            post_params = dict(max_rows=prefill_rows, kv_format=fmt)
+            work.append(("qwen4", f"attn_post_kv_{tag}", "attn_post", post_params,
+                         partial(rht.compile_qwen4_rht128_post_aot, g, live_rows=False, **post_params)))
+            for route, rows in routes:
+                reader_params = dict(max_rows=rows, kv_format=fmt, route=route)
+                work.append(("qwen4", f"sparse_gqa_kv_{tag}_m{rows}", "sparse_gqa", reader_params,
+                             partial(rht.compile_qwen4_rht128_selected_attention_aot, g, live_rows=False,
+                                     **reader_params)))
     return work
 
 
 def qwen_dense_bms_programs(family, g, dense, decode_rows, prefill_rows):
-    """Opt-in dense Qwen (`qwen35`/`qwen38`) BMS pages (#412): per unrotated BMS format (`i4m`,
-    `i8:i4m`), the Option (a) attn_post writer, single-split `full_gqa` readers (`m64` and
+    """Opt-in dense Qwen (`qwen35`/`qwen38`) BMS pages (#412, #493): per unrotated BMS format
+    (`i4m`, `i8:i4m`), the Option (a) attn_post writer, single-split `full_gqa` readers (`m64` and
     `m4096`, no `route` key, no `_m128`), and both shared GQA BMS sealers (`bms_seal` at capacity
-    64, `bms_seal_from` at capacity `prefill_rows`). Exact-row only (no `*_live` twins). A pin
-    without dense Qwen BMS layouts exports none; on a pin that has them a missing sealer is an
-    export error."""
+    64, `bms_seal_from` at capacity `prefill_rows`). On S1 RHT-capable pins, also exports the
+    private rotated `i4mr` exact-row writer and single-split (`max_splits=1`) `m64`/`m4096` readers
+    (+3 programs per family, reusing the base `i4m` sealer cubins with zero duplicate sealers).
+    Exact-row only (no `*_live` twins). A pin without dense Qwen BMS layouts exports none; on a pin
+    that has them a missing sealer is an export error."""
     if not _supports_qwen_bms(g):
         return []
     seals = _require_gqa_bms_seal()
@@ -284,4 +352,16 @@ def qwen_dense_bms_programs(family, g, dense, decode_rows, prefill_rows):
                      dict(max_rows=prefill_rows, kv_format=fmt, mode="launch_rows"),
                      partial(seals.compile_gqa_bms_seal_from_launch_rows_aot, kv_heads=g.kv_heads,
                              head_dim=g.head_dim, kv_format=fmt, name=f"{family}_bms_seal_from_kv_{tag}")))
+    rht = _require_qwen_dense_rht128(dense)
+    if rht is not None:
+        rht_post, rht_reader = rht
+        for fmt in QWEN_RHT128_BMS_FORMATS:
+            tag = fmt.replace(":", "_")
+            post_params = dict(max_rows=prefill_rows, kv_format=fmt)
+            work.append((family, f"attn_post_kv_{tag}", "attn_post", post_params,
+                         partial(rht_post, g, live_rows=False, **post_params)))
+            for rows in dict.fromkeys((bms_decode_rows, prefill_rows)):
+                reader_params = dict(max_rows=rows, max_splits=1, kv_format=fmt)
+                work.append((family, f"full_gqa_kv_{tag}_m{rows}", "full_gqa", reader_params,
+                             partial(rht_reader, g, live_rows=False, **reader_params)))
     return work

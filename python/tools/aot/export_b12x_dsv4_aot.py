@@ -3123,8 +3123,15 @@ def qwen4moe_work(geometries, capability):
         # Pre-BMS pins expose neither `BMS_KV_SUFFIXES` nor `gqa_bms_seal` on `qwen4moe_core`
         # and omit BMS entries cleanly; a BMS-capable pin must accept `include_bms=True` and
         # return every BMS core program (any missing parameter, error, or dropped entry fails).
-        if hasattr(qwen4moe_core, "BMS_KV_SUFFIXES") or hasattr(qwen4moe_core, "gqa_bms_seal"):
-            inventory = qwen4moe_core.program_inventory(include_bms=True)
+        # On S1 RHT-capable pins (`RHT_BMS_KV_SUFFIXES` exposed), request `include_rht128=True`
+        # and retain ONLY the PR 1 wired `i4mr` programs (+3; `i8:i4mr` stays unexported/fail-closed;
+        # base `i4m` sealers are reused without duplicating sealer cubins).
+        has_rht128 = hasattr(qwen4moe_core, "RHT_BMS_KV_SUFFIXES")
+        if has_rht128 or hasattr(qwen4moe_core, "BMS_KV_SUFFIXES") or hasattr(qwen4moe_core, "gqa_bms_seal"):
+            if has_rht128:
+                inventory = qwen4moe_core.program_inventory(include_bms=True, include_rht128=True)
+            else:
+                inventory = qwen4moe_core.program_inventory(include_bms=True)
             bms_suffixes = getattr(qwen4moe_core, "BMS_KV_SUFFIXES", {})
             expected_bms = [
                 f"qwen4moe_{stem}"
@@ -3143,6 +3150,30 @@ def qwen4moe_work(geometries, capability):
                     "qwen4moe BMS-capable pin returned incomplete BMS core inventory"
                     + (f": missing {missing_bms}" if missing_bms else ": empty BMS_KV_SUFFIXES")
                 )
+            if has_rht128:
+                rht_suffixes = getattr(qwen4moe_core, "RHT_BMS_KV_SUFFIXES", {})
+                if "i4mr" not in rht_suffixes:
+                    raise ValueError("qwen4moe RHT_128 pin missing 'i4mr' in RHT_BMS_KV_SUFFIXES")
+                i4mr_tag = rht_suffixes["i4mr"]
+                expected_rht = [
+                    f"qwen4moe_attn_post{i4mr_tag}",
+                    f"qwen4moe_sparse_gqa{i4mr_tag}_m64",
+                    f"qwen4moe_sparse_gqa{i4mr_tag}_m4096",
+                ]
+                missing_rht = [name for name in expected_rht if name not in inventory]
+                if missing_rht:
+                    raise ValueError(
+                        f"qwen4moe RHT_128 pin returned incomplete i4mr core inventory: missing {missing_rht}"
+                    )
+                # Exclude unpromoted rotated layouts (e.g. i8:i4mr) until wired & qualified.
+                excluded_rht_tags = tuple(
+                    tag for fmt, tag in rht_suffixes.items() if fmt != "i4mr"
+                )
+                inventory = {
+                    name: spec
+                    for name, spec in inventory.items()
+                    if not any(tag in name for tag in excluded_rht_tags)
+                }
         else:
             inventory = qwen4moe_core.program_inventory()
         for name, (capacity, _) in inventory.items():

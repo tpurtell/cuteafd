@@ -421,3 +421,104 @@ def test_qwen_bms_broken_layout_raises_instead_of_silently_skipping(modules, mon
     monkeypatch.setattr(g, "kv_page_stride_bytes", lambda fmt: (_ for _ in ()).throw(ValueError("bad stride")), raising=False)
     with pytest.raises(ValueError, match="bad stride"):
         m._supports_qwen_bms(g)
+
+
+def test_qwen4_and_dense_qwen_rht128_i4mr_pages_export_only_on_rht_pin_without_duplicate_sealers(modules, monkeypatch):
+    """#493 PR 1: on an S1-capable pin (`qwen4_rht128` + `qwen_dense` RHT builders), `qwen4`,
+    `qwen35`, and `qwen38` each append +3 exact-row `i4mr` programs (`attn_post`, `m64`, `m4096`),
+    keeping `max_splits=1` on dense, zero duplicate `bms_seal*_i4mr` cubins, zero `i8:i4mr`,
+    zero `_m128`, and zero leakage on pre-RHT pins or unrelated families."""
+    m, exporter, c, _ = modules
+    bms_supported = ("bf16", "fp8", "i8", "i8:i4", "i4", "i4m", "i8:i4m")
+    for g in (c.QWEN38_FLASH_NEXT, c.QWEN35_9B, c.QWEN38_27B):
+        monkeypatch.setattr(
+            g, "kv_record_bytes",
+            lambda fmt, _g=g: _g.kv_heads * _g.head_dim if fmt in bms_supported else (_ for _ in ()).throw(ValueError(fmt)),
+        )
+        monkeypatch.setattr(
+            g, "kv_page_stride_bytes",
+            lambda fmt, _g=g: 64 * _g.kv_heads * _g.head_dim if fmt in bms_supported else (_ for _ in ()).throw(ValueError(fmt)),
+            raising=False,
+        )
+    seal_mod = ModuleType("b12x.integration.cuteafd.gqa_bms_seal")
+    seal_mod.compile_gqa_bms_seal_aot = lambda *, kv_heads, head_dim, kv_format, name: ("seal", kv_heads, head_dim, kv_format, name)
+    seal_mod.compile_gqa_bms_seal_from_launch_rows_aot = lambda *, kv_heads, head_dim, kv_format, name: ("seal_from", kv_heads, head_dim, kv_format, name)
+    monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd.gqa_bms_seal", seal_mod)
+    monkeypatch.setattr(c, "gqa_bms_seal", seal_mod, raising=False)
+
+    # Pre-RHT BMS pin: still exactly 10 unrotated BMS programs per family, 0 i4mr.
+    for family in ("qwen4", "qwen35", "qwen38"):
+        work = m.programs((family,), 64, 4096)
+        bms = [exporter.program_stem(*r[:3]) for r in work if "i4m" in r[1] or "bms_seal" in r[1]]
+        assert len(bms) == 10 and not any("i4mr" in n for n in bms), (family, bms)
+
+    # Incomplete RHT modules fail closed rather than silently skipping.
+    broken_q4 = ModuleType("b12x.integration.cuteafd.qwen4_rht128")
+    broken_q4.compile_qwen4_rht128_post_aot = lambda *a, **kw: None
+    monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd.qwen4_rht128", broken_q4)
+    with pytest.raises(AttributeError, match="lacks exact-row RHT compilers"):
+        m.programs(("qwen4",), 64, 4096)
+
+    monkeypatch.setattr(c.qwen_dense, "compile_qwen_dense_rht128_post_aot", lambda *a, **kw: None, raising=False)
+    with pytest.raises(AttributeError, match="incomplete RHT_128 compilers"):
+        m.programs(("qwen35",), 64, 4096)
+
+    # Wire full S1 RHT-128 stubs.
+    q4_rht = ModuleType("b12x.integration.cuteafd.qwen4_rht128")
+    q4_rht.compile_qwen4_rht128_post_aot = lambda g, *, max_rows, kv_format, live_rows=False: (
+        "q4_rht_post", g.name, max_rows, kv_format, live_rows)
+    q4_rht.compile_qwen4_rht128_selected_attention_aot = lambda g, *, max_rows, kv_format, route, live_rows=False: (
+        "q4_rht_gqa", g.name, max_rows, kv_format, route, live_rows)
+    monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd.qwen4_rht128", q4_rht)
+    monkeypatch.setattr(c, "qwen4_rht128", q4_rht, raising=False)
+    monkeypatch.setattr(
+        c.qwen_dense, "compile_qwen_dense_rht128_post_aot",
+        lambda g, *, max_rows, kv_format, live_rows=False: ("dense_rht_post", g.name, max_rows, kv_format, live_rows),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        c.qwen_dense, "compile_qwen_dense_rht128_full_gqa_aot",
+        lambda g, *, max_rows, max_splits, kv_format, split_chunk=0, live_rows=False: (
+            "dense_rht_gqa", g.name, max_rows, max_splits, split_chunk, kv_format, live_rows),
+        raising=False,
+    )
+
+    for decode_rows in (64, 128):
+        q4_work = m.programs(("qwen4",), decode_rows, 4096)
+        q4_rht_rows = {exporter.program_stem(*r[:3]): r for r in q4_work if "i4mr" in r[1]}
+        assert set(q4_rht_rows) == {
+            "qwen4_attn_post_kv_i4mr",
+            "qwen4_sparse_gqa_kv_i4mr_m64",
+            "qwen4_sparse_gqa_kv_i4mr_m4096",
+        }
+        assert {k: (r[2], r[3], r[-1]()) for k, r in q4_rht_rows.items()} == {
+            "qwen4_attn_post_kv_i4mr": (
+                "attn_post", {"max_rows": 4096, "kv_format": "i4mr"}, ("q4_rht_post", "qwen4", 4096, "i4mr", False)),
+            "qwen4_sparse_gqa_kv_i4mr_m64": (
+                "sparse_gqa", {"max_rows": 64, "kv_format": "i4mr", "route": "decode"}, ("q4_rht_gqa", "qwen4", 64, "i4mr", "decode", False)),
+            "qwen4_sparse_gqa_kv_i4mr_m4096": (
+                "sparse_gqa", {"max_rows": 4096, "kv_format": "i4mr", "route": "prefill"}, ("q4_rht_gqa", "qwen4", 4096, "i4mr", "prefill", False)),
+        }
+        assert not any("bms_seal" in k and "i4mr" in k for k in q4_rht_rows)
+        assert not any("i8_i4mr" in exporter.program_stem(*r[:3]) for r in q4_work)
+
+        for family in ("qwen35", "qwen38"):
+            dense_work = m.programs((family,), decode_rows, 4096)
+            dense_rht_rows = {exporter.program_stem(*r[:3]): r for r in dense_work if "i4mr" in r[1]}
+            assert set(dense_rht_rows) == {
+                f"{family}_attn_post_kv_i4mr",
+                f"{family}_full_gqa_kv_i4mr_m64",
+                f"{family}_full_gqa_kv_i4mr_m4096",
+            }
+            assert {k: (r[2], r[3], r[-1]()) for k, r in dense_rht_rows.items()} == {
+                f"{family}_attn_post_kv_i4mr": (
+                    "attn_post", {"max_rows": 4096, "kv_format": "i4mr"}, ("dense_rht_post", family, 4096, "i4mr", False)),
+                f"{family}_full_gqa_kv_i4mr_m64": (
+                    "full_gqa", {"max_rows": 64, "max_splits": 1, "kv_format": "i4mr"}, ("dense_rht_gqa", family, 64, 1, 0, "i4mr", False)),
+                f"{family}_full_gqa_kv_i4mr_m4096": (
+                    "full_gqa", {"max_rows": 4096, "max_splits": 1, "kv_format": "i4mr"}, ("dense_rht_gqa", family, 4096, 1, 0, "i4mr", False)),
+            }
+            assert not any("i8_i4mr" in exporter.program_stem(*r[:3]) for r in dense_work)
+
+    # Zero cross-family leakage.
+    assert not any("i4mr" in r[1] for r in m.programs(("minimax",), 64, 4096))

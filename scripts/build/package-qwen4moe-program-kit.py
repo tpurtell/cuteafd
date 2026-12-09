@@ -114,6 +114,13 @@ EXPECTED_BMS_CORE_NAMES: tuple[str, ...] = (
 )
 EXPECTED_BMS_CORE_SET = frozenset(EXPECTED_BMS_CORE_NAMES)
 BMS_CORE_SET = EXPECTED_CORE_SET | EXPECTED_BMS_CORE_SET
+EXPECTED_RHT128_CORE_NAMES: tuple[str, ...] = (
+    "qwen4moe_attn_post_kv_i4mr",
+    "qwen4moe_sparse_gqa_kv_i4mr_m4096",
+    "qwen4moe_sparse_gqa_kv_i4mr_m64",
+)
+EXPECTED_RHT128_CORE_SET = frozenset(EXPECTED_RHT128_CORE_NAMES)
+BMS_RHT128_CORE_SET = BMS_CORE_SET | EXPECTED_RHT128_CORE_SET
 LIVE_KV_SUFFIXES = ("", "_kv_fp8", "_kv_i8", "_kv_i8_i4", "_kv_i4")
 LIVE_CORE_BASES = frozenset(
     f"qwen4moe_{op}" for op in (
@@ -125,9 +132,11 @@ LIVE_CORE_BASES = frozenset(
 )
 LIVE_CORE_SET = EXPECTED_CORE_SET | {f"{name}_live" for name in LIVE_CORE_BASES}
 LIVE_BMS_CORE_SET = LIVE_CORE_SET | EXPECTED_BMS_CORE_SET
-VALID_EXACT_CORE_SETS = (EXPECTED_CORE_SET, BMS_CORE_SET)
-VALID_LIVE_CORE_SETS = (LIVE_CORE_SET, LIVE_BMS_CORE_SET)
-ALL_CORE_NAMES_SET = LIVE_BMS_CORE_SET
+LIVE_BMS_RHT128_CORE_SET = LIVE_BMS_CORE_SET | EXPECTED_RHT128_CORE_SET
+VALID_EXACT_CORE_SETS = (EXPECTED_CORE_SET, BMS_CORE_SET, BMS_RHT128_CORE_SET)
+VALID_LIVE_CORE_SETS = (LIVE_CORE_SET, LIVE_BMS_CORE_SET, LIVE_BMS_RHT128_CORE_SET)
+LIVE_CORE_COUNTS = frozenset(len(s) for s in VALID_LIVE_CORE_SETS)
+ALL_CORE_NAMES_SET = LIVE_BMS_RHT128_CORE_SET
 LIVE_ROWS_OPERAND = {"name": "live_rows_ptr", "dtype": "int32", "shape": "[1]", "role": "in"}
 
 
@@ -416,7 +425,7 @@ def bind_live_core(core_by_name: dict[str, dict], entries: list[dict]) -> None:
 
 def core_receipt_rows(core: list[dict]) -> list[dict]:
     # Preserve the exact digest preimage across JSON readers' float and key-order conventions.
-    if len(core) in (len(LIVE_CORE_SET), len(LIVE_BMS_CORE_SET)):
+    if len(core) in LIVE_CORE_COUNTS:
         return [{key: row[key] for key in ("name", "record_json", "record_sha256")} for row in core]
     return core
 
@@ -601,7 +610,7 @@ def package_kit(
     if objects_dir is not None:
         verify_objects_dir(objects_dir, routed, spec["elf_machine"])
 
-    live_core = len(core) in (len(LIVE_CORE_SET), len(LIVE_BMS_CORE_SET))
+    live_core = len(core) in LIVE_CORE_COUNTS
     if live_core:
         require(lock_info is not None and objects_dir is not None,
                 "live coordinator kit requires its SparkInfer lock and compiled objects")
@@ -871,7 +880,7 @@ def verify_kit(
         require(sha256_bytes(core_bytes) == core_meta.get("receipt_sha256"),
                 f"{core_path}: core receipt_sha256 mismatch with kit.json")
         core_doc = json.loads(core_bytes.decode("utf-8"))
-        live_core = len(core) in (len(LIVE_CORE_SET), len(LIVE_BMS_CORE_SET))
+        live_core = len(core) in LIVE_CORE_COUNTS
         require(not live_core or expected_lock is not None, f"{core_path}: missing live kit SparkInfer identity")
         require(isinstance(core_doc, dict)
                 and core_doc.get("schema") == (LIVE_CORE_RECEIPT_SCHEMA if live_core else CORE_RECEIPT_SCHEMA)
