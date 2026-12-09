@@ -311,6 +311,8 @@ for phase in prefill decode; do
   key="spark_${phase}_reply_format"
   case "${!key}" in ""|bf16|fp8|nvfp4|i8) ;; *) release_die "SPARK_${phase^^}_REPLY_FORMAT must be bf16, fp8, nvfp4 or i8" ;; esac
 done
+ergo_expert_activations="$(get ERGO_EXPERT_ACTIVATIONS "")"
+case "$ergo_expert_activations" in ""|a4|a8) ;; *) release_die "ERGO_EXPERT_ACTIVATIONS must be a4 or a8" ;; esac
 attention_plan_rows="$(get ATTENTION_PLAN_ROWS auto)"
 if [[ $attention_plan_rows != auto && ! $attention_plan_rows =~ ^[1-9][0-9]*$ ]]; then
   release_die "ATTENTION_PLAN_ROWS must be auto or a positive integer"
@@ -328,6 +330,9 @@ if [[ -n $spark_decode_reply_format ]]; then
 fi
 if [[ $attention_plan_rows != auto ]]; then
   shared_env_args+=(-e "CUTEAFD_ATTENTION_PLAN_ROWS=$attention_plan_rows")
+fi
+if [[ -n $ergo_expert_activations ]]; then
+  shared_env_args+=(-e "CUTEAFD_ERGO_EXPERT_ACTIVATIONS=$ergo_expert_activations")
 fi
 if [[ -n "${CUTEAFD_PUSH_SOCKET:-}" ]]; then
   shared_env_args+=(-e "CUTEAFD_PUSH_SOCKET=$CUTEAFD_PUSH_SOCKET")
@@ -354,6 +359,10 @@ if [[ -n $spark_prefill_reply_format ]]; then
 fi
 if [[ -n $spark_decode_reply_format ]]; then
   shared_worker_env_args+=(-e "CUTEAFD_SPARK_DECODE_REPLY_FORMAT=$spark_decode_reply_format")
+fi
+# Ergo Spark expert ranks bind the coordinator's MXFP4 activation programs.
+if [[ -n $ergo_expert_activations ]]; then
+  shared_worker_env_args+=(-e "CUTEAFD_ERGO_EXPERT_ACTIVATIONS=$ergo_expert_activations")
 fi
 if [[ -n "${CUTEAFD_PUSH_SOCKET:-}" ]]; then
   shared_worker_env_args+=(-e "CUTEAFD_PUSH_SOCKET=$CUTEAFD_PUSH_SOCKET")

@@ -189,6 +189,11 @@ pub(crate) struct Cli {
     /// Spark decode and speculative verify replies (BF16 when omitted).
     #[arg(long, global = true, env = "CUTEAFD_SPARK_DECODE_REPLY_FORMAT")]
     pub(crate) spark_decode_reply_format: Option<cuteafd_core::SparkReplyFormat>,
+    /// Ergo MXFP4 expert activations (`ERGO_EXPERT_ACTIVATIONS`): `a4` (W4A4) or
+    /// `a8` (MXFP8 input and ReLU^2 intermediate). The coordinator and every
+    /// Spark worker read the same key.
+    #[arg(long, global = true, env = "CUTEAFD_ERGO_EXPERT_ACTIVATIONS")]
+    pub(crate) ergo_expert_activations: Option<cuteafd_ffi::ergo::ExpertActivations>,
     #[arg(long, global = true, env = "VISION")]
     pub(crate) vision: Option<cuteafd_loader::plan::MediaMode>,
     #[arg(long, global = true, env = "AUDIO")]

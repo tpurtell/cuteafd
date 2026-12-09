@@ -94,18 +94,17 @@ impl<'a> Mxfp4Rank<'a> {
         capacity: usize,
     ) -> Result<Self> {
         let format = reply.native_format()?;
-        let name = format!(
-            "ergo_mxfp4_{}_w{width}_partials_{}",
-            input.label(),
-            format.label()
-        );
+        // `ERGO_EXPERT_ACTIVATIONS`: the coordinator and Spark workers read the same key.
+        let activations = cuteafd_ffi::ergo::expert_activations();
+        let name = activations.program_name(input, width, format);
         let compiled_rows = programs.spec(&name)?.capacity_rows as usize;
         ensure!(
             (1..=compiled_rows).contains(&capacity),
             "Ergo admitted rank exceeds compiled capacity"
         );
-        let kernel = Mxfp4Partials::load(programs, width, input, format, compiled_rows)?;
-        let scratch_bytes = cuteafd_ffi::ergo::mxfp4_partials_scratch_bytes(width, capacity)?;
+        let kernel = Mxfp4Partials::load(programs, width, input, format, activations, compiled_rows)?;
+        let scratch_bytes =
+            cuteafd_ffi::ergo::mxfp4_partials_scratch_bytes(width, capacity, activations)?;
         Ok(Self {
             kernel,
             width,

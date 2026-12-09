@@ -872,6 +872,11 @@ fn resolve_config(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, 
         args.memory.gpu_memory_cap = get("GPU_MEMORY_CAP").map(|v| v.parse::<cuteafd_core::memory_policy::Size>().map(|v| v.0)).transpose()?;
     }
     if args.pool_tokens.is_none() { args.pool_tokens = get("POOL_TOKENS").filter(|v| *v != "auto").map(|v| v.parse().context("POOL_TOKENS")).transpose()?; }
+    if let Some(value) = get("ERGO_EXPERT_ACTIVATIONS") {
+        // The launch key the serve path receives as CUTEAFD_ERGO_EXPERT_ACTIVATIONS;
+        // an explicit --ergo-expert-activations that differs is refused.
+        cuteafd_ffi::ergo::set_expert_activations(value.parse().context("ERGO_EXPERT_ACTIVATIONS")?)?;
+    }
     if args.exlr8_manifest.is_none() { args.exlr8_manifest = get("EXLR8_MANIFEST").cloned(); }
     if args.exlr8_prefill_activations.is_none() { args.exlr8_prefill_activations = get("EXLR8_PREFILL_ACTIVATIONS").map(|v| v.parse().context("EXLR8_PREFILL_ACTIVATIONS")).transpose()?; }
     if args.chat_template_from.is_none() { args.chat_template_from = get("CHAT_TEMPLATE_FROM").cloned(); }

@@ -301,8 +301,10 @@ impl LocalPackage {
     }
 }
 
+/// Onboarded MXFP4 workspace for the process's `ERGO_EXPERT_ACTIVATIONS` selection.
 pub fn local_mxfp4_workspace(width: usize, rows: usize) -> Result<usize> {
-    Ok(cuteafd_ffi::ergo::mxfp4_partials_scratch_bytes(width,rows)? + (rows * 4).max(256))
+    let activations = cuteafd_ffi::ergo::expert_activations();
+    Ok(cuteafd_ffi::ergo::mxfp4_partials_scratch_bytes(width,rows,activations)? + (rows * 4).max(256))
 }
 
 /// Existing direct EXL3 mount uses two banks of 16 expert readers. Keep its
@@ -368,7 +370,8 @@ pub fn local_package(
         ensure!(fp8.format() == crate::formats::fp8_experts::ExpertFormat::Mxfp4,
             "Ergo local native path requires MXFP4");
         let width = shape.intermediate / gpus;
-        let name = format!("ergo_mxfp4_bf16_w{width}_partials_bf16");
+        let activations = cuteafd_ffi::ergo::expert_activations();
+        let name = activations.program_name(Mxfp4InputFormat::Bf16, width, PartialFormat::Bf16);
         let value: serde_json::Value = serde_json::from_slice(&std::fs::read(manifest)?)?;
         let mut entries = value["programs"].as_array().context("Ergo PROGRAMS.json entries")?
             .iter().filter(|e|e["name"] == name);
@@ -376,7 +379,7 @@ pub fn local_package(
         ensure!(entries.next().is_none(), "duplicate Ergo local native program {name}");
         let spec = inventory::ProgramEntry::from_manifest(entry)?.spec;
         ensure!(rows <= u64::from(spec.capacity_rows), "Ergo local native rows exceed AOT capacity");
-        Mxfp4Partials::validate_manifest(&spec,width,Mxfp4InputFormat::Bf16,PartialFormat::Bf16,spec.capacity_rows as usize)?;
+        Mxfp4Partials::validate_manifest(&spec,width,Mxfp4InputFormat::Bf16,PartialFormat::Bf16,activations,spec.capacity_rows as usize)?;
         return Ok((manifest.to_path_buf(), local_mxfp4_workspace(width,rows as usize)? as u64));
     }
 
@@ -615,7 +618,8 @@ pub fn owner_bytes(
         (rank_scratch, io_planes)
     } else {
         let widest = (geometry.intermediate as usize / 32).div_ceil(world) * 32;
-        let scratch = cuteafd_ffi::ergo::mxfp4_partials_scratch_bytes(widest, usize::try_from(capacity)?)? as u64;
+        let scratch = cuteafd_ffi::ergo::mxfp4_partials_scratch_bytes(
+            widest, usize::try_from(capacity)?, cuteafd_ffi::ergo::expert_activations())? as u64;
         // FP8 input landing (for unaligned mapped payloads), IDs, and immutable identity map:
         // the same intake the coordinator checks the worker's measured workspace against.
         let request = cuteafd_core::SparkIngress::Fp8K32.request_row_bytes(geometry.hidden as usize) as u64;

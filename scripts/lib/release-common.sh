@@ -1169,6 +1169,7 @@ release_known_key() {
     FAMILY) return 0 ;; # Optional build family when checkpoint metadata is not local.
     EXLR8_MANIFEST|EXLR8_PREFILL_ACTIVATIONS) return 0 ;; # Published native EXLR8 selection and opt-in prefill numerics.
     FITQ_PREFILL) return 0 ;; # GLM Flash FITQ dense prefill precision: int8 (default) or exact.
+    ERGO_EXPERT_ACTIVATIONS) return 0 ;; # Ergo MXFP4 expert activations: a4 (default) or a8.
     SPECULATOR|SPECULATOR_MODEL_ID|SPECULATOR_MODEL_REVISION|SPECULATOR_DEPTH|DRAFT_LENGTH|SPECULATOR_FP8|SPECULATION_TRACE|TP2_DFLASH) return 0 ;;
     DRAFT_POLICY) return 0 ;;
     CUDA_MODULE_LOADING) return 0 ;; # V4.1 and GLM Flash coordinator CUDA module loading (LAZY or EAGER).

@@ -227,6 +227,69 @@ impl PartialFormat {
     }
 }
 
+/// MXFP4 expert activation numerics (`ERGO_EXPERT_ACTIVATIONS`): `A4` re-quantizes
+/// the expert input and ReLU^2 intermediate to MXFP4 (W4A4); `A8` keeps both as
+/// MXFP8 (W4A8, the input exactly as the MXFP8 wire carries it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ExpertActivations {
+    #[default]
+    A4,
+    A8,
+}
+
+impl ExpertActivations {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::A4 => "a4",
+            Self::A8 => "a8",
+        }
+    }
+
+    /// Exported program name for one rank slice.
+    pub fn program_name(self, input: Mxfp4InputFormat, slice_width: usize, output: PartialFormat) -> String {
+        let family = match self {
+            Self::A4 => "ergo_mxfp4",
+            Self::A8 => "ergo_mxfp4_a8",
+        };
+        format!("{family}_{}_w{slice_width}_partials_{}", input.label(), output.label())
+    }
+
+    /// Packed activation bytes for `values` elements (E2M1 nibbles or E4M3 bytes).
+    const fn packed_bytes(self, values: usize) -> usize {
+        match self {
+            Self::A4 => values / 2,
+            Self::A8 => values,
+        }
+    }
+}
+
+impl std::str::FromStr for ExpertActivations {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "a4" => Ok(Self::A4),
+            "a8" => Ok(Self::A8),
+            other => anyhow::bail!("Ergo expert activations must be a4 or a8, got {other:?}"),
+        }
+    }
+}
+
+static EXPERT_ACTIVATIONS: std::sync::OnceLock<ExpertActivations> = std::sync::OnceLock::new();
+
+/// Fixes the process's Ergo expert activations; coordinator and every Spark
+/// worker read the same launch key. A second differing selection is refused.
+pub fn set_expert_activations(value: ExpertActivations) -> Result<()> {
+    let set = *EXPERT_ACTIVATIONS.get_or_init(|| value);
+    ensure!(set == value, "Ergo expert activations already fixed to {}", set.label());
+    Ok(())
+}
+
+/// The process's Ergo expert activations (`A4` unless selected).
+pub fn expert_activations() -> ExpertActivations {
+    EXPERT_ACTIVATIONS.get().copied().unwrap_or_default()
+}
+
 /// Activation wire format consumed by `ergo_mxfp4_*_partials_*`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Mxfp4InputFormat {
@@ -335,7 +398,7 @@ pub fn attention_record_bytes(heads: usize, kv: KvLayout) -> Result<(usize, usiz
 }
 
 /// Exact scratch extent required by `ergo_mxfp4_*_partials_*` for `rows` active region rows.
-pub fn mxfp4_partials_scratch_bytes(slice_width: usize, rows: usize) -> Result<usize> {
+pub fn mxfp4_partials_scratch_bytes(slice_width: usize, rows: usize, activations: ExpertActivations) -> Result<usize> {
     ensure!((32..=INTERMEDIATE).contains(&slice_width) && slice_width.is_multiple_of(32),
         "Ergo MXFP4 slice width {slice_width} must be a positive multiple of 32 within {INTERMEDIATE}");
     ensure!((1..=MAX_ROWS).contains(&rows), "Ergo MXFP4 row count {rows} must be in 1..={MAX_ROWS}");
@@ -347,9 +410,9 @@ pub fn mxfp4_partials_scratch_bytes(slice_width: usize, rows: usize) -> Result<u
         meta_words * 4,
         pairs * 4,
         pairs * 4,
-        rows * (HIDDEN / 2),
+        rows * activations.packed_bytes(HIDDEN),
         rows * (HIDDEN / 32),
-        pairs * (slice_width / 2),
+        pairs * activations.packed_bytes(slice_width),
         pairs * (slice_width / 32),
     ];
     regions.into_iter().try_fold(0usize, |acc, n| {
@@ -613,6 +676,7 @@ pub struct Mxfp4Partials<'a> {
     slice_width: usize,
     input: Mxfp4InputFormat,
     output: PartialFormat,
+    activations: ExpertActivations,
     max_rows: usize,
     scratch_at_capacity: usize,
 }
@@ -628,20 +692,20 @@ impl<'a> Mxfp4Partials<'a> {
     }
 
     pub fn load(programs: &'a Programs<'a>, slice_width: usize, input: Mxfp4InputFormat,
-        output: PartialFormat, max_rows: usize) -> Result<Self> {
+        output: PartialFormat, activations: ExpertActivations, max_rows: usize) -> Result<Self> {
         Self::require_writable(output)?;
-        let scratch_at_capacity = mxfp4_partials_scratch_bytes(slice_width, max_rows)?;
-        let name = format!("ergo_mxfp4_{}_w{slice_width}_partials_{}", input.label(), output.label());
+        let scratch_at_capacity = mxfp4_partials_scratch_bytes(slice_width, max_rows, activations)?;
+        let name = activations.program_name(input, slice_width, output);
         let program = programs.program(&name, MXFP4_PARTIALS_POINTERS)?;
-        Self::validate_manifest(program.spec(), slice_width, input, output, max_rows)?;
-        Ok(Self { program, live: None, slice_width, input, output, max_rows, scratch_at_capacity })
+        Self::validate_manifest(program.spec(), slice_width, input, output, activations, max_rows)?;
+        Ok(Self { program, live: None, slice_width, input, output, activations, max_rows, scratch_at_capacity })
     }
 
     pub fn validate_manifest(spec: &ProgramSpec, slice_width: usize, input: Mxfp4InputFormat,
-        output: PartialFormat, max_rows: usize) -> Result<()> {
+        output: PartialFormat, activations: ExpertActivations, max_rows: usize) -> Result<()> {
         Self::require_writable(output)?;
-        let scratch_bytes = mxfp4_partials_scratch_bytes(slice_width, max_rows)?;
-        let name = format!("ergo_mxfp4_{}_w{slice_width}_partials_{}", input.label(), output.label());
+        let scratch_bytes = mxfp4_partials_scratch_bytes(slice_width, max_rows, activations)?;
+        let name = activations.program_name(input, slice_width, output);
         check_program_abi(spec, &name, MXFP4_PARTIALS_POINTERS, b"ii")?;
         ensure!(spec.capacity_rows as usize == max_rows, "{name}: capacity_rows differs");
         let g = &spec.geometry;
@@ -658,7 +722,7 @@ impl<'a> Mxfp4Partials<'a> {
         }
         for (key, expected) in [
             ("weights", "mxfp4"),
-            ("activations", "a4"),
+            ("activations", activations.label()),
             ("activation", "relu2"),
             ("input_format", input.label()),
             ("partial_format", output.record()),
@@ -677,7 +741,7 @@ impl<'a> Mxfp4Partials<'a> {
         ensure!((1..=self.max_rows).contains(&b.rows) && b.region_rows <= self.max_rows && b.region_rows <= b.rows,
             "ergo_mxfp4: rows={} region_rows={} outside capacity {}", b.rows, b.region_rows, self.max_rows);
         let scratch_needed = if b.region_rows == 0 { 0 } else {
-            mxfp4_partials_scratch_bytes(self.slice_width, b.region_rows)?
+            mxfp4_partials_scratch_bytes(self.slice_width, b.region_rows, self.activations)?
         };
         let ops = [
             OperandCheck::read(b.x, b.rows * self.input.row_bytes(), 16).allow_mapped_host(),
@@ -2039,11 +2103,15 @@ pub(crate) fn validate_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> R
             let partial = g["partial_format"]
                 .as_str()
                 .with_context(|| format!("{}: missing partial_format", spec.name))?;
+            let activations = g["activations"]
+                .as_str()
+                .with_context(|| format!("{}: missing activations", spec.name))?;
             Mxfp4Partials::validate_manifest(
                 spec,
                 slice,
                 parse_mxfp4_input_format(input)?,
                 parse_partial_format(partial)?,
+                activations.parse()?,
                 cap,
             )
         }
@@ -2397,12 +2465,16 @@ mod tests {
                     + align16(rows * 256)
                     + align16(pairs * (width / 2))
                     + align16(pairs * (width / 32));
-                assert_eq!(mxfp4_partials_scratch_bytes(width, rows).unwrap(), expected);
+                assert_eq!(mxfp4_partials_scratch_bytes(width, rows, ExpertActivations::A4).unwrap(), expected);
+                // A8 keeps E4M3 bytes: the input and intermediate planes double.
+                let a8 = expected - align16(rows * 4096) - align16(pairs * (width / 2))
+                    + align16(rows * 8192) + align16(pairs * width);
+                assert_eq!(mxfp4_partials_scratch_bytes(width, rows, ExpertActivations::A8).unwrap(), a8);
             }
         }
         let width = 672usize;
         let cap = 2048usize;
-        let scratch = mxfp4_partials_scratch_bytes(width, cap).unwrap();
+        let scratch = mxfp4_partials_scratch_bytes(width, cap, ExpertActivations::A4).unwrap();
         let spec = ProgramSpec {
             name: format!("ergo_mxfp4_fp8_w{width}_partials_fp8"),
             pointers: MXFP4_PARTIALS_POINTERS.iter().map(|s| s.to_string()).collect(),
@@ -2424,15 +2496,27 @@ mod tests {
                 "row_bytes": 8448,
             }),
         };
-        Mxfp4Partials::validate_manifest(&spec, width, Mxfp4InputFormat::Fp8, PartialFormat::Fp8, cap).unwrap();
-        assert!(Mxfp4Partials::validate_manifest(&spec, 704, Mxfp4InputFormat::Fp8, PartialFormat::Fp8, cap).is_err());
+        Mxfp4Partials::validate_manifest(&spec, width, Mxfp4InputFormat::Fp8, PartialFormat::Fp8, ExpertActivations::A4, cap).unwrap();
+        assert!(Mxfp4Partials::validate_manifest(&spec, 704, Mxfp4InputFormat::Fp8, PartialFormat::Fp8, ExpertActivations::A4, cap).is_err());
         // The tiled epilogue cannot write the row-scaled NVFP4 record.
-        let refused = Mxfp4Partials::validate_manifest(&spec, width, Mxfp4InputFormat::Fp8, PartialFormat::Nvfp4, cap);
+        let refused = Mxfp4Partials::validate_manifest(&spec, width, Mxfp4InputFormat::Fp8, PartialFormat::Nvfp4, ExpertActivations::A4, cap);
         assert!(refused.unwrap_err().to_string().contains("no nvfp4 partial reply"));
-        let refused = Mxfp4Partials::validate_manifest(&spec, width, Mxfp4InputFormat::Fp8, PartialFormat::I8, cap);
+        let refused = Mxfp4Partials::validate_manifest(&spec, width, Mxfp4InputFormat::Fp8, PartialFormat::I8, ExpertActivations::A4, cap);
         assert!(refused.unwrap_err().to_string().contains("no i8 partial reply"));
         assert_eq!((PartialFormat::I8.row_bytes(), PartialFormat::I8.record()), (8576, "i8"));
         assert_eq!((PartialFormat::Nvfp4.row_bytes(), PartialFormat::Nvfp4.record()), (4624, "nvfp4r"));
+        // The A4 program never satisfies an A8 selection (name, geometry and scratch all differ).
+        assert!(Mxfp4Partials::validate_manifest(&spec, width, Mxfp4InputFormat::Fp8, PartialFormat::Fp8, ExpertActivations::A8, cap).is_err());
+        let a8_scratch = mxfp4_partials_scratch_bytes(width, cap, ExpertActivations::A8).unwrap();
+        let mut a8 = spec.clone();
+        a8.name = ExpertActivations::A8.program_name(Mxfp4InputFormat::Fp8, width, PartialFormat::Fp8);
+        assert_eq!(a8.name, "ergo_mxfp4_a8_fp8_w672_partials_fp8");
+        a8.scratch = [("scratch".into(), a8_scratch as u64)].into();
+        a8.geometry["activations"] = "a8".into();
+        Mxfp4Partials::validate_manifest(&a8, width, Mxfp4InputFormat::Fp8, PartialFormat::Fp8, ExpertActivations::A8, cap).unwrap();
+        assert!(Mxfp4Partials::validate_manifest(&a8, width, Mxfp4InputFormat::Fp8, PartialFormat::Fp8, ExpertActivations::A4, cap).is_err());
+        let refused = Mxfp4Partials::validate_manifest(&a8, width, Mxfp4InputFormat::Fp8, PartialFormat::Nvfp4, ExpertActivations::A8, cap);
+        assert!(refused.unwrap_err().to_string().contains("no nvfp4 partial reply"));
 
         // down_scale has width/32 = 21 columns (odd), so its row stride is 1-byte aligned.
         let mut cursor = 1usize << 20;
@@ -2451,7 +2535,7 @@ mod tests {
         let down_scale = next(EXPERTS * HIDDEN * (width / 32), 1);
         let row_map = next(16 * 4, 4);
         let out = next(16 * 8 * 4608, 16);
-        let scratch = next(mxfp4_partials_scratch_bytes(width, 16).unwrap(), 16);
+        let scratch = next(mxfp4_partials_scratch_bytes(width, 16, ExpertActivations::A4).unwrap(), 16);
         let batch = Mxfp4PartialsBatch {
             region_rows: 16,
             rows: 16,
@@ -2475,7 +2559,7 @@ mod tests {
             OperandCheck::read(down_scale_exact, EXPERTS * HIDDEN * (width / 32), 1),
             OperandCheck::read(batch.row_map, 16 * 4, 4),
             OperandCheck::write(batch.out, 16 * 8 * 4608, 16),
-            OperandCheck::write(batch.scratch, mxfp4_partials_scratch_bytes(width, 16).unwrap(), 16),
+            OperandCheck::write(batch.scratch, mxfp4_partials_scratch_bytes(width, 16, ExpertActivations::A4).unwrap(), 16),
         ];
         validate_operands("ergo_mxfp4_test", &ops).unwrap();
         // Missing even 1 byte on unpadded down_scale fails cleanly.

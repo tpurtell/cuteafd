@@ -168,7 +168,7 @@ fn programs_manifest() -> Result<serde_json::Value> {
                 "pointers": pointers,
                 "scalars": [{"name": "region_rows", "type": "int32"}, {"name": "rows", "type": "int32"}],
                 "scratch_bytes_at_capacity": {
-                    "scratch": cuteafd_ffi::ergo::mxfp4_partials_scratch_bytes(width, 4096)?,
+                    "scratch": cuteafd_ffi::ergo::mxfp4_partials_scratch_bytes(width, 4096, cuteafd_ffi::ergo::ExpertActivations::A4)?,
                 },
                 "capacity_rows": 4096,
             }));
