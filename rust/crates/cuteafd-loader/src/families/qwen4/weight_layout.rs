@@ -1,8 +1,9 @@
 //! Final coordinator operands, planned from headers before any device allocation.
 use super::{resident, Qwen4Attention, Qwen4Config};
-use crate::{plan::Checkpoint, serving_capacity::WeightArenaLayout};
+use crate::{plan::{checkpoint::CheckpointTensor, Checkpoint}, serving_capacity::WeightArenaLayout};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::DType;
+use std::collections::HashMap;
 
 const PREFIX: &str = "model.language_model.";
 
@@ -28,11 +29,34 @@ impl SharedGateUpLayout {
 
 pub fn rows_key(names: &[String]) -> String { names.join("+") }
 
+fn ple_scale_dtype_from(by_name: &HashMap<&str, &CheckpointTensor>, p: &str) -> Result<Option<DType>> {
+    let prefix = format!("{p}.ple.ple_embedding.ngram_embedding");
+    let shard0 = format!("{prefix}.shard_0.weight");
+    let table = by_name.get(shard0.as_str()).copied()
+        .with_context(|| format!("Qwen PLE lacks table headers under {prefix}"))?;
+    ensure!(table.meta.shape.len() == 2, "{prefix}: PLE table must be a matrix");
+    match table.meta.dtype {
+        DType::Bf16 => Ok(None),
+        DType::F8E4M3 => {
+            let name = format!("{prefix}.weight_scale");
+            let tensor = by_name.get(name.as_str()).copied()
+                .with_context(|| format!("Qwen PLE lacks table scale {name}"))?;
+            ensure!(tensor.meta.shape.iter().product::<usize>() == 1
+                && matches!(tensor.meta.dtype, DType::Bf16 | DType::F32)
+                && tensor.meta.byte_length == if tensor.meta.dtype == DType::Bf16 { 2 } else { 4 },
+                "{name}: expected one BF16 or FP32 table scale");
+            Ok(Some(tensor.meta.dtype.clone()))
+        }
+        ref dtype => anyhow::bail!("{prefix}: unsupported PLE table dtype {dtype:?}"),
+    }
+}
+
 /// Header-only scale recipe for the owning layer's 256-byte FP32 view.
 /// BF16 tables need no checkpoint scalar; E4M3 tables carry exactly one.
 pub fn ple_scale_dtype(checkpoint: &Checkpoint, p: &str) -> Result<Option<DType>> {
     let prefix = format!("{p}.ple.ple_embedding.ngram_embedding");
-    let table = checkpoint.tensors.iter().find(|t| t.meta.name == format!("{prefix}.shard_0.weight"))
+    let shard0 = format!("{prefix}.shard_0.weight");
+    let table = checkpoint.tensors.iter().find(|t| t.meta.name == shard0)
         .with_context(|| format!("Qwen PLE lacks table headers under {prefix}"))?;
     ensure!(table.meta.shape.len() == 2, "{prefix}: PLE table must be a matrix");
     match table.meta.dtype {
@@ -52,12 +76,12 @@ pub fn ple_scale_dtype(checkpoint: &Checkpoint, p: &str) -> Result<Option<DType>
 }
 
 struct Requests<'a> {
-    checkpoint: &'a Checkpoint,
+    by_name: &'a HashMap<&'a str, &'a CheckpointTensor>,
     tensors: Vec<(String, usize)>,
 }
-impl Requests<'_> {
-    fn tensor(&self, name: &str) -> Result<&crate::plan::checkpoint::CheckpointTensor> {
-        self.checkpoint.tensors.iter().find(|t| t.meta.name == name)
+impl<'a> Requests<'a> {
+    fn tensor(&self, name: &str) -> Result<&'a CheckpointTensor> {
+        self.by_name.get(name).copied()
             .with_context(|| format!("Qwen arena lacks checkpoint tensor {name}"))
     }
     fn one(&mut self, name: String, widen: bool) -> Result<()> {
@@ -133,10 +157,81 @@ impl Requests<'_> {
             self.rows(["key_proj", "value_proj"].map(|n| format!("{p}.ple.{n}.weight")).to_vec(), 0, false)?;
             for n in ["norm_key", "norm_query", "norm_conv"] { self.one(format!("{p}.ple.{n}.weight"), false)?; }
             self.one(format!("{p}.ple.conv1d.weight"), true)?;
-            ple_scale_dtype(self.checkpoint, p)?;
+            ple_scale_dtype_from(self.by_name, p)?;
             self.tensors.push((format!("{p}.ple.scale"), 256));
         }
         Ok(())
+    }
+}
+
+/// Precomputed per-layer and fixed coordinator tensor requests shared across
+/// attention-cut profiles for a single checkpoint, representation, and MTP choice.
+pub(crate) struct CoordinatorArenaPlan {
+    rank0_prefix: Vec<(String, usize)>,
+    layers: Vec<Vec<(String, usize)>>,
+    mtp: Option<WeightArenaLayout>,
+}
+
+impl CoordinatorArenaPlan {
+    pub(crate) fn new(
+        checkpoint: &Checkpoint,
+        cfg: &Qwen4Config,
+        mtp: bool,
+        selected: resident::Qwen4Representation,
+        embedding_bytes: usize,
+    ) -> Result<Self> {
+        let by_name: HashMap<&str, &CheckpointTensor> =
+            checkpoint.tensors.iter().map(|t| (t.meta.name.as_str(), t)).collect();
+        let mut prefix = Requests { by_name: &by_name, tensors: Vec::new() };
+        let head = prefix.tensor("lm_head.weight")?;
+        ensure!(head.meta.dtype == DType::Bf16 && head.meta.shape == [cfg.vocab_size, cfg.hidden],
+            "Qwen head must be BF16 [vocab, hidden]");
+        if selected.fp8_head {
+            ensure!(cfg.hidden % 128 == 0, "Qwen FP8 head needs whole 128-K blocks");
+            prefix.tensors.push(("lm_head.weight.fp8".into(), (cfg.vocab_size * cfg.hidden).max(256)));
+            prefix.tensors.push(("lm_head.weight.scales".into(), (cfg.vocab_size * (cfg.hidden / 128) * 4).max(256)));
+        } else { prefix.one("lm_head.weight".into(), false)?; }
+        prefix.hc(&format!("{PREFIX}hyper_connection_mixer"), false)?;
+        if embedding_bytes > 0 { prefix.tensors.push(("embedding.table".into(), embedding_bytes)); }
+        let mut layers = Vec::with_capacity(cfg.layers);
+        for layer in 0..cfg.layers {
+            let mut req = Requests { by_name: &by_name, tensors: Vec::new() };
+            req.layer(cfg, &format!("{PREFIX}layers.{layer}"), cfg.attention[layer],
+                cfg.ple_layers.contains(&layer), selected.fp8_projections)?;
+            layers.push(req.tensors);
+        }
+        let mtp = if mtp {
+            ensure!(cfg.mtp_layers == 1, "Qwen arena requires one MTP layer");
+            let mut req = Requests { by_name: &by_name, tensors: Vec::new() };
+            req.layer(cfg, "mtp.layers.0", Qwen4Attention::Full, false, selected.fp8_projections)?;
+            for name in ["pre_fc_norm_hidden", "pre_fc_norm_embedding", "fc_hidden", "fc_embedding"] {
+                req.one(format!("mtp.{name}.weight"), false)?;
+            }
+            req.hc("mtp.hyper_connection_mixer", false)?;
+            Some(WeightArenaLayout::new("qwen4/mtp/rank0", req.tensors)?)
+        } else { None };
+        Ok(Self { rank0_prefix: prefix.tensors, layers, mtp })
+    }
+
+    pub(crate) fn arenas_for_owners(&self, owners: &[usize], ranks: usize) -> Result<Vec<(usize, WeightArenaLayout)>> {
+        ensure!(ranks > 0 && owners.len() <= self.layers.len() && owners.iter().all(|&rank| rank < ranks),
+            "invalid Qwen arena placement");
+        let mut out = Vec::with_capacity(ranks + usize::from(self.mtp.is_some()));
+        for rank in 0..ranks {
+            let mut tensors = if rank == 0 { self.rank0_prefix.clone() } else { Vec::new() };
+            for (layer, &owner) in owners.iter().enumerate() {
+                if owner == rank {
+                    tensors.extend(self.layers[layer].iter().cloned());
+                }
+            }
+            if !tensors.is_empty() {
+                out.push((rank, WeightArenaLayout::new(format!("qwen4/target/rank{rank}"), tensors)?));
+            }
+        }
+        if let Some(mtp) = &self.mtp {
+            out.push((0, mtp.clone()));
+        }
+        Ok(out)
     }
 }
 
@@ -147,9 +242,11 @@ pub fn coordinator_arenas(checkpoint: &Checkpoint, cfg: &Qwen4Config, owners: &[
     -> Result<Vec<(usize, WeightArenaLayout)>> {
     ensure!(ranks > 0 && owners.len() <= cfg.layers && owners.iter().all(|&rank| rank < ranks),
         "invalid Qwen arena placement");
+    let by_name: HashMap<&str, &CheckpointTensor> =
+        checkpoint.tensors.iter().map(|t| (t.meta.name.as_str(), t)).collect();
     let mut out = Vec::new();
     for rank in 0..ranks {
-        let mut requests = Requests { checkpoint, tensors: Vec::new() };
+        let mut requests = Requests { by_name: &by_name, tensors: Vec::new() };
         if rank == 0 {
             let head = requests.tensor("lm_head.weight")?;
             ensure!(head.meta.dtype == DType::Bf16 && head.meta.shape == [cfg.vocab_size, cfg.hidden],
@@ -172,7 +269,7 @@ pub fn coordinator_arenas(checkpoint: &Checkpoint, cfg: &Qwen4Config, owners: &[
     }
     if mtp {
         ensure!(cfg.mtp_layers == 1, "Qwen arena requires one MTP layer");
-        let mut requests = Requests { checkpoint, tensors: Vec::new() };
+        let mut requests = Requests { by_name: &by_name, tensors: Vec::new() };
         requests.layer(cfg, "mtp.layers.0", Qwen4Attention::Full, false, selected.fp8_projections)?;
         for name in ["pre_fc_norm_hidden", "pre_fc_norm_embedding", "fc_hidden", "fc_embedding"] {
             requests.one(format!("mtp.{name}.weight"), false)?;

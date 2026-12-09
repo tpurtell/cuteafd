@@ -10,7 +10,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::DType;
 use crate::formats::{dense_trellis::TrellisSide,
     native_attention::{Fp8Role, NativeLayout},
-    trellis_core::{CoreContract, CoreSplit, CoreWeightLayout}};
+    trellis_core::{CoreContract, CoreProjection, CoreSplit, CoreWeightLayout}};
 use std::collections::BTreeMap;
 
 /// Checkpoint rectangle for a native arena view; column ranges are in bytes.
@@ -83,8 +83,16 @@ pub fn projection_prefix(stem: &str, rank: usize, ranks: usize) -> String {
 impl CoordinatorWeights {
     #[cfg(feature = "test-support")]
     pub fn head_only(checkpoint: &Checkpoint, cfg: &Inkling2Config) -> Result<Self> {
-        let mut builder = Builder { checkpoint, tensors: Vec::new(), core: BTreeMap::new(), fp8: BTreeMap::new() };
-        builder.projection(format!("{HEAD}.weight"), &[cfg.vocab_size, cfg.hidden], 0, None)?;
+        let mut expected = BTreeMap::new();
+        let mut contracts = BTreeMap::new();
+        let name = format!("{HEAD}.weight");
+        if !checkpoint.converts_to_fp8(&name) && checkpoint.contains_tensor(&format!("{HEAD}.trellis")) {
+            expected.insert(name.clone(), vec![cfg.vocab_size, cfg.hidden]);
+            contracts.insert(HEAD.to_owned(), CoreSplit::Whole);
+        }
+        let preloaded = preload_trellis_projections(checkpoint, &expected, &contracts)?;
+        let mut builder = Builder { checkpoint, preloaded: &preloaded, tensors: Vec::new(), core: BTreeMap::new(), fp8: BTreeMap::new() };
+        builder.projection(name, &[cfg.vocab_size, cfg.hidden], 0, None)?;
         Ok(Self { rank: 0, layers: vec![], core: builder.core, fp8: builder.fp8,
             arena: WeightArenaLayout::new("inkling2/recurrent-head-bench", builder.tensors)? })
     }
@@ -101,12 +109,13 @@ impl CoordinatorWeights {
         ensure!(Inkling2Config::from_hf(&checkpoint.config)? == *cfg, "Inkling 2 arena configuration differs from checkpoint");
         // The recurrent drafter owns MTP source validation and allocation.
         checkpoint.validate_fp8_roles_where("Inkling 2", |name| !name.starts_with("mtp."), fp8_role)?;
+        let preloaded = preload_plan_trellis_projections(checkpoint, cfg, modes)?;
         (0..ranks).map(|rank| {
             let layers = modes.iter().enumerate().filter_map(|(layer, mode)| match mode {
                 LayerMode::Whole { gpu, .. } => (usize::from(*gpu) == rank).then_some(layer),
                 LayerMode::HeadSplit | LayerMode::ContextSplit => Some(layer),
             }).collect::<Vec<_>>();
-            let mut builder = Builder { checkpoint, tensors: Vec::new(), core: BTreeMap::new(), fp8: BTreeMap::new() };
+            let mut builder = Builder { checkpoint, preloaded: &preloaded, tensors: Vec::new(), core: BTreeMap::new(), fp8: BTreeMap::new() };
             let (h, v) = (cfg.hidden, cfg.vocab_size);
             if rank == 0 {
                 builder.plain(format!("{TEXT}embed.weight"), DType::Bf16, &[v, h])?;
@@ -278,8 +287,67 @@ impl CoordinatorWeights {
     }
 }
 
+fn preload_trellis_projections(
+    checkpoint: &Checkpoint,
+    expected: &BTreeMap<String, Vec<usize>>,
+    contracts: &BTreeMap<String, CoreSplit>,
+) -> Result<BTreeMap<String, CoreProjection>> {
+    if expected.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    crate::formats::trellis_core::read_projections(
+        checkpoint,
+        expected,
+        |member| {
+            let (stem, _) = crate::plan::format::split_stem(member);
+            contracts.contains_key(stem)
+        },
+        |candidate| {
+            contracts.get(candidate).map(|&split| CoreContract {
+                family: "Inkling 2",
+                widths: &[6, 8],
+                split,
+                padded_outputs: candidate == HEAD,
+                view_varying: true,
+            })
+        },
+    )
+}
+
+fn preload_plan_trellis_projections(
+    checkpoint: &Checkpoint,
+    cfg: &Inkling2Config,
+    modes: &[LayerMode],
+) -> Result<BTreeMap<String, CoreProjection>> {
+    let (h, d, v) = (cfg.hidden, cfg.head_dim, cfg.vocab_size);
+    let q = cfg.heads.checked_mul(d).context("Inkling 2 query width overflow")?;
+    let kv = cfg.kv_heads.checked_mul(d).context("Inkling 2 KV width overflow")?;
+    let r = cfg.heads.checked_mul(cfg.d_rel).context("Inkling 2 relative width overflow")?;
+    let mut expected = BTreeMap::new();
+    let mut contracts = BTreeMap::new();
+    let mut register = |stem: String, shape: [usize; 2], split: CoreSplit| {
+        let name = format!("{stem}.weight");
+        if !checkpoint.converts_to_fp8(&name) && checkpoint.contains_tensor(&format!("{stem}.trellis")) {
+            expected.insert(name, shape.to_vec());
+            contracts.insert(stem, split);
+        }
+    };
+    register(HEAD.to_owned(), [v, h], CoreSplit::Whole);
+    for (layer, mode) in modes.iter().enumerate() {
+        let split_layer = !matches!(mode, LayerMode::Whole { .. });
+        let a = format!("{TEXT}layers.{layer}.attn");
+        for (name, n, k, axis) in [("wq_du", q, h, 0), ("wr_du", r, h, 0), ("wk_dv", kv, h, 0), ("wv_dv", kv, h, 0),
+            ("gate_attn", q, h, 0), ("attn_sink_proj", cfg.heads, h, 0), ("wo_ud", h, q, 1)] {
+            let split = if !split_layer { CoreSplit::Whole } else if axis == 0 { CoreSplit::Output } else { CoreSplit::Input };
+            register(format!("{a}.{name}"), [n, k], split);
+        }
+    }
+    preload_trellis_projections(checkpoint, &expected, &contracts)
+}
+
 struct Builder<'a> {
     checkpoint: &'a Checkpoint,
+    preloaded: &'a BTreeMap<String, CoreProjection>,
     tensors: Vec<(String, usize)>,
     core: BTreeMap<String, CoreWeightLayout>,
     fp8: BTreeMap<String, NativeLayout>,
@@ -315,16 +383,10 @@ impl Builder<'_> {
         if !self.checkpoint.contains_tensor(&format!("{stem}.trellis")) {
             return self.shard(name, DType::Bf16, shape, axis, split);
         }
-        let expected = BTreeMap::from([(name.clone(), shape.to_vec())]);
-        let mut projections = crate::formats::trellis_core::read_projections(self.checkpoint, &expected,
-            |member| member.strip_prefix(stem).is_some_and(|rest| rest.starts_with('.')),
-            |candidate| (candidate == stem).then_some(CoreContract { family: "Inkling 2", widths: &[6, 8],
-                split: if split.is_none() || stem == HEAD { CoreSplit::Whole } else if axis == 0 { CoreSplit::Output } else { CoreSplit::Input },
-                padded_outputs: stem == HEAD, view_varying: true }))?;
-        let projection = projections.remove(stem).context("Inkling core projection headers absent")?;
+        let projection = self.preloaded.get(stem).context("Inkling core projection headers absent")?;
         let layout = if stem == HEAD && split.is_some() {
-            CoreWeightLayout::output_shard(&projection, split.unwrap())?
-        } else { CoreWeightLayout::new(&projection,
+            CoreWeightLayout::output_shard(projection, split.unwrap())?
+        } else { CoreWeightLayout::new(projection,
             if split.is_some() && axis == 1 { TrellisSide::Input } else { TrellisSide::Output }, split.unwrap_or(0),
             if split.is_some() { 2 } else { 1 })? };
         let prefix = projection_prefix(stem, layout.rank, layout.ranks);

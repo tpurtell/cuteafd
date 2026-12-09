@@ -141,12 +141,40 @@ mod tests {
         let mut spark_rank_bytes = cuteafd_loader::serving_capacity::spark_memory::serving_bytes();
         // The two simulated ranks repeat the first measured serving host.
         spark_rank_bytes.extend([spark_rank_bytes[0]; 2]);
-        let mut tested = Vec::new();
-        for (key, _) in data["entries"].as_object().unwrap() {
+        let entries: Vec<String> = data["entries"].as_object().unwrap().keys().filter(|key| {
             let (family, format) = key.split_once(':').unwrap();
             let worlds = cuteafd_core::tp_units::spark_package_worlds(family, format);
-            if !worlds.iter().any(|n| *n >= 7) { continue; }
+            if !worlds.iter().any(|n| *n >= 7) { return false; }
             assert!(worlds.contains(&8), "{key}: add N7 contract if N8 is genuinely unavailable");
+            true
+        }).cloned().collect();
+        let workers = std::env::var("RUST_TEST_THREADS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .map(|n| n.min(8))
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get().clamp(1, 8)))
+            .min(entries.len().max(1));
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let tested = std::sync::Mutex::new(Vec::new());
+        let first_err: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers).map(|_| {
+                let entries = &entries;
+                let data = &data;
+                let source = &source;
+                let python = &python;
+                let spark_rank_bytes = &spark_rank_bytes;
+                let next = &next;
+                let tested = &tested;
+                let first_err = &first_err;
+                scope.spawn(move || loop {
+                    if first_err.lock().unwrap().is_some() { break; }
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= entries.len() { break; }
+                    let key = &entries[idx];
+                    let res: Result<()> = (|| {
+            let (family, format) = key.split_once(':').unwrap();
             eprintln!("N8 launch-chain: {key}");
             let root = tempfile::tempdir()?;
             let snapshot = root.path().join("snapshot");
@@ -231,15 +259,16 @@ mod tests {
                     decode_graphs: family != "ernie55f",
                     ..Default::default() }), ..Default::default()
             };
-            let report = testing::BudgetedPlanInput::open(&snapshot)?.plan(&options)?;
+            let plan_input = testing::BudgetedPlanInput::open(&snapshot)?;
+            let report = plan_input.plan(&options)?;
             if key == "inkling2:nvfp4" {
                 // The mixed checkpoint's MXFP8 and NVFP4 rows use incompatible TP8 ownership.
                 assert!(!report.placement_supported && !report.executable(), "{key}: TP8 must be refused");
                 assert!(report.hints.iter().any(|hint| hint.what ==
                     "mixed Spark packages inkling2:mxfp8 + inkling2:nvfp4a4 require incompatible row ownership at TP8"),
                     "{key}: wrong refusal: {:?}", report.hints);
-                tested.push(key.clone());
-                continue;
+                tested.lock().unwrap().push(key.clone());
+                return Ok(());
             }
             if key == "minimax:nvfp4" {
                 // When MiniMax becomes servable, replace this refusal witness with the
@@ -261,14 +290,14 @@ mod tests {
                 let mut seven = options.clone();
                 seven.placement = ExpertPlacement::from_spark_ranks(7);
                 seven.layout.as_mut().unwrap().spark_rank_bytes.truncate(7);
-                let report7 = testing::BudgetedPlanInput::open(&snapshot)?.plan(&seven)?;
+                let report7 = plan_input.plan(&seven)?;
                 check_ernie_serving_report(&report7, &spark_rank_bytes[..7])?;
                 check_ernie_topology_negative_controls(&report, &report7, &spark_rank_bytes);
                 // Keep the shipping two-Spark layout as a control.
                 let mut two = options.clone();
                 two.placement = ExpertPlacement::from_spark_ranks(2);
                 two.layout.as_mut().unwrap().spark_rank_bytes.truncate(2);
-                let report2 = testing::BudgetedPlanInput::open(&snapshot)?.plan(&two)?;
+                let report2 = plan_input.plan(&two)?;
                 check_ernie_native_layout(&report2, &spark_rank_bytes[..2])?;
                 assert!(report2.fits && report2.placement_supported, "{:?}", report2.hints);
                 for (projected, count) in [(&report, 8), (&report7, 7)] {
@@ -277,8 +306,8 @@ mod tests {
                         speculator: "off".into(), ..Default::default() };
                     assert!(DeploymentSpec::from_report(projected, &deployment)?.executable);
                 }
-                tested.push(key.clone());
-                continue;
+                tested.lock().unwrap().push(key.clone());
+                return Ok(());
             }
             // Coverage follows each family's own runtime status: a Planned family must
             // be refused at deployment until it serves; flipping it to Serving puts it
@@ -290,8 +319,8 @@ mod tests {
                 let deployment = DeploymentSpec::from_report(&report, &refused)?;
                 assert!(!report.executable() && !deployment.executable, "{key}: a planned family must be refused at deployment");
                 eprintln!("N8 launch-chain: {key} planned; refused at deployment");
-                tested.push(key.clone());
-                continue;
+                tested.lock().unwrap().push(key.clone());
+                return Ok(());
             }
             assert!(report.fits && report.placement_supported, "{key}: {:?}", report.hints);
             let deployment_options = DeploymentOptions { rtx_gpus: gpus,
@@ -471,8 +500,22 @@ print(json.dumps(capture_real_eight_rank_launch(*map(Path, sys.argv[2:]))))
                 assert_eq!(charged.len(), 1);
                 assert_eq!(charged[0].bytes, demand.bytes);
             }
-            tested.push(key.clone());
-        }
+            tested.lock().unwrap().push(key.clone());
+            Ok(())
+                    })();
+                    if let Err(err) = res {
+                        let mut slot = first_err.lock().unwrap();
+                        if slot.is_none() { *slot = Some(err); }
+                    }
+                })
+            }).collect();
+            for h in handles {
+                if let Err(payload) = h.join() { std::panic::resume_unwind(payload); }
+            }
+        });
+        if let Some(err) = first_err.into_inner().unwrap() { return Err(err); }
+        let mut tested = tested.into_inner().unwrap();
+        tested.sort();
         assert!(!tested.is_empty());
         eprintln!("N8 real config -> launch -> clap -> topology -> intake: {}", tested.join(", "));
         Ok(())

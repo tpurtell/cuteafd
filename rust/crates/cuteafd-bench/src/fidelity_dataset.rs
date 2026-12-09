@@ -545,18 +545,30 @@ pub fn load(root: &Path, manifest: &Value) -> Result<Reference> {
         let next = u32s(tensor(&bytes, "next_token_ids", "U32", &[n])?);
         let roles = tensor(&bytes, "roles", "U8", &[n])?;
         let ids = u32s(tensor(&bytes, "top_ids", "U32", &[n,1024])?);
-        let lps: Vec<_> = tensor(&bytes, "top_log_probs", "F16", &[n,1024])?.chunks_exact(2)
-            .map(|b| crate::fidelity_rows::half(u16::from_le_bytes(b.try_into().unwrap()))).collect();
+        let lp_raw = tensor(&bytes, "top_log_probs", "F16", &[n,1024])?;
+        let half_lut = crate::fidelity_rows::half_table();
         let tails = floats(tensor(&bytes, "tail_log_mass", "F32", &[n])?);
         let next_lps = floats(tensor(&bytes, "next_token_log_prob", "F32", &[n])?);
         ensure!(window.roles.len() == window.tokens.len(), "invalid role coverage");
+        window.positions.reserve(n);
+        let mut mass = [0.0f64; 1025];
         for i in 0..n {
             let pos = positions[i] as usize;
             ensure!(pos == window.score_from + i && next[i] == window.tokens[pos]
                 && roles[i] <= 1 && (roles[i] == 1) == (window.roles[pos] == "gen"), "tensor token/position/role differs");
-            let mut mass = lps[i*1024..(i+1)*1024].to_vec(); mass.push(tails[i]);
+            let base = i * 1024;
+            let row_bytes = &lp_raw[base * 2..(base + 1024) * 2];
+            for j in 0..1024 {
+                let bits = u16::from_le_bytes([row_bytes[j * 2], row_bytes[j * 2 + 1]]);
+                mass[j] = half_lut[bits as usize];
+            }
+            mass[1024] = tails[i];
             crate::fidelity_rows::normalize(&mut mass)?;
-            let top = ids[i*1024..(i+1)*1024].iter().zip(&mass).map(|(&id,&lp)| Top {id,lp}).collect();
+            let row_ids = &ids[base..base + 1024];
+            let mut top = Vec::with_capacity(1024);
+            for j in 0..1024 {
+                top.push(Top { id: row_ids[j], lp: mass[j] });
+            }
             window.positions.push(CompactPosition {pos,next:next[i],next_lp:next_lps[i],top,tail_lp:mass[1024]});
         }
         reference.windows.push(window);
@@ -1154,16 +1166,40 @@ mod tests {
         let mut sets = Vec::new();
         visit(&cache, &mut sets);
         sets.sort();
-        for root in sets {
-            let manifest: Value = serde_json::from_slice(&std::fs::read(root.join("manifest.json")).unwrap()).unwrap();
-            let qualification: Value = serde_json::from_slice(&std::fs::read(root.join("qualification.json")).unwrap()).unwrap();
-            let label = qualification_label(&qualification, &manifest)
-                .unwrap_or_else(|e| panic!("{}: {e}", manifest["config"]));
-            let reference = load(&root, &manifest)
-                .unwrap_or_else(|e| panic!("{}: {e}", manifest["config"]));
-            assert!(!reference.windows.is_empty());
-            eprintln!("loaded {}: {label}", manifest["config"]);
-        }
+        let workers = std::env::var("RUST_TEST_THREADS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .map(|n| n.min(8))
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get().clamp(1, 8)))
+            .min(sets.len().max(1));
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    let sets = &sets;
+                    let next = &next;
+                    scope.spawn(move || loop {
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= sets.len() { break; }
+                        let root = &sets[idx];
+                        let manifest: Value = serde_json::from_slice(&std::fs::read(root.join("manifest.json")).unwrap()).unwrap();
+                        let qualification: Value = serde_json::from_slice(&std::fs::read(root.join("qualification.json")).unwrap()).unwrap();
+                        let label = qualification_label(&qualification, &manifest)
+                            .unwrap_or_else(|e| panic!("{}: {e}", manifest["config"]));
+                        let reference = load(root, &manifest)
+                            .unwrap_or_else(|e| panic!("{}: {e}", manifest["config"]));
+                        assert!(!reference.windows.is_empty());
+                        eprintln!("loaded {}: {label}", manifest["config"]);
+                    })
+                })
+                .collect();
+            for handle in handles {
+                if let Err(payload) = handle.join() {
+                    std::panic::resume_unwind(payload);
+                }
+            }
+        });
     }
 
     #[test]

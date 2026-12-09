@@ -6,6 +6,7 @@ pub mod env;
 pub mod process;
 mod header_templates;
 pub use env::SimCluster;
+pub use header_templates::snapshot_with_source;
 
 use serde_json::{json, Value};
 use std::fs;

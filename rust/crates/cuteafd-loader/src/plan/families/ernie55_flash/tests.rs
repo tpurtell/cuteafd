@@ -25,38 +25,43 @@ pub(crate) fn concurrency_matrix_snapshot() -> (tempfile::TempDir, std::path::Pa
 
     let config = crate::families::ernie55_flash::tests::published();
     let cfg = Ernie55FlashConfig::from_hf(&config).unwrap();
-    let contract = weights::contract(&cfg);
-    let mut tensors: Vec<Tensor> = Vec::with_capacity(
-        contract.len() + (cfg.routed_layers().len() + cfg.dspark_stages()) * cfg.experts * 3 * 4,
-    );
-    for (name, entry) in &contract {
-        let dtype = match entry.storage { Storage::Bf16 => "BF16", Storage::F32 => "F32" };
-        tensors.push(t(name.clone(), dtype, &entry.shape));
-    }
-    let mut add_experts = |prefix: String| {
-        for expert in 0..cfg.experts {
-            for (proj, n, k) in [
-                ("w1", cfg.moe_intermediate, cfg.latent),
-                ("w2", cfg.latent, cfg.moe_intermediate),
-                ("w3", cfg.moe_intermediate, cfg.latent),
-            ] {
-                let stem = format!("{prefix}.block_sparse_moe.experts.{expert}.{proj}");
-                tensors.push(t(format!("{stem}.trellis"), "I16", &[k / 16, n / 16, 16 * 4]));
-                tensors.push(t(format!("{stem}.suh"), "F16", &[k]));
-                tensors.push(t(format!("{stem}.svh"), "F16", &[n]));
-                tensors.push(t(format!("{stem}.mul1"), "I32", &[]));
-            }
-        }
-    };
-    for layer in cfg.routed_layers() {
-        add_experts(format!("model.layers.{layer}"));
-    }
-    for stage in 0..cfg.dspark_stages() {
-        add_experts(format!("model.mtp.{stage}"));
-    }
-
     let dir = tempfile::tempdir().unwrap();
-    write_snapshot(dir.path(), &config, &tensors, None);
+    let mut source_hash_input = Vec::new();
+    source_hash_input.extend_from_slice(include_bytes!("tests.rs"));
+    source_hash_input.extend_from_slice(include_bytes!("../../../families/ernie55_flash/weights.rs"));
+    source_hash_input.extend_from_slice(&serde_json::to_vec(&config).unwrap());
+    testing::snapshot_with_source(dir.path(), "ernie55f-concurrency-matrix-v1", &source_hash_input, |dest| {
+        let contract = weights::contract(&cfg);
+        let mut tensors: Vec<Tensor> = Vec::with_capacity(
+            contract.len() + (cfg.routed_layers().len() + cfg.dspark_stages()) * cfg.experts * 3 * 4,
+        );
+        for (name, entry) in &contract {
+            let dtype = match entry.storage { Storage::Bf16 => "BF16", Storage::F32 => "F32" };
+            tensors.push(t(name.clone(), dtype, &entry.shape));
+        }
+        let mut add_experts = |prefix: String| {
+            for expert in 0..cfg.experts {
+                for (proj, n, k) in [
+                    ("w1", cfg.moe_intermediate, cfg.latent),
+                    ("w2", cfg.latent, cfg.moe_intermediate),
+                    ("w3", cfg.moe_intermediate, cfg.latent),
+                ] {
+                    let stem = format!("{prefix}.block_sparse_moe.experts.{expert}.{proj}");
+                    tensors.push(t(format!("{stem}.trellis"), "I16", &[k / 16, n / 16, 16 * 4]));
+                    tensors.push(t(format!("{stem}.suh"), "F16", &[k]));
+                    tensors.push(t(format!("{stem}.svh"), "F16", &[n]));
+                    tensors.push(t(format!("{stem}.mul1"), "I32", &[]));
+                }
+            }
+        };
+        for layer in cfg.routed_layers() {
+            add_experts(format!("model.layers.{layer}"));
+        }
+        for stage in 0..cfg.dspark_stages() {
+            add_experts(format!("model.mtp.{stage}"));
+        }
+        write_snapshot(dest, &config, &tensors, None);
+    });
 
     let lock: serde_json::Value = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"), "/../../../third_party/sparkinfer.lock.json"

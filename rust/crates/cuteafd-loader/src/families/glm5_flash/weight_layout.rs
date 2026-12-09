@@ -19,7 +19,9 @@ pub fn target(checkpoint: &Checkpoint, cfg: &GlmNextConfig, modes: &[LayerMode],
     embedding: Option<(usize, usize)>) -> Result<Vec<WeightArenaLayout>> {
     ensure!(matches!(ranks, 1 | 2) && modes.len() <= cfg.layers, "Flash arena rank/layer extent");
     let core = CoreInventory::from_checkpoint(cfg, checkpoint)?;
-    let tensor = |name: &str| checkpoint.tensors.iter().find(|t| t.meta.name == name)
+    let by_name: std::collections::HashMap<&str, &crate::plan::checkpoint::CheckpointTensor> =
+        checkpoint.tensors.iter().map(|t| (t.meta.name.as_str(), t)).collect();
+    let tensor = |name: &str| by_name.get(name).copied()
         .with_context(|| format!("Flash arena missing {name}"));
     let elements = |name: &str| -> Result<usize> { tensor(name)?.meta.shape.iter().try_fold(1usize,
         |n, &d| n.checked_mul(d).context("Flash arena element overflow")) };

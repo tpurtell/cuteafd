@@ -805,11 +805,35 @@ struct ManifestCache {
 }
 
 impl ManifestCache {
+    /// Immutable installed `CUTEAFD_DEPLOYMENT_TEST_PROGRAMS` manifest can be shared
+    /// read-only across `PlanInput` instances inside a test process. Temp files and
+    /// arbitrary paths stay strictly per-`PlanInput` so mutation tests observe every change.
+    fn immutable_installed_programs(path: &Path) -> bool {
+        cfg!(any(test, feature = "test-support"))
+            && std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")
+                .is_some_and(|env_path| Path::new(&env_path) == path)
+    }
+
     fn programs(&self, path: &Path) -> anyhow::Result<Arc<crate::placement::inventory::ProgramsManifest>> {
         let mut programs = self.programs.lock().expect("plan typed manifest cache poisoned");
         match programs.entry(path.to_path_buf()).or_insert_with(|| {
             #[cfg(test)]
             { *self.program_parses.lock().unwrap().entry(path.to_path_buf()).or_default() += 1; }
+            if Self::immutable_installed_programs(path) {
+                static GLOBAL_PROGRAMS: OnceLock<Mutex<BTreeMap<std::path::PathBuf, Arc<crate::placement::inventory::ProgramsManifest>>>> = OnceLock::new();
+                if let Some(cached) = GLOBAL_PROGRAMS.get_or_init(Default::default).lock().unwrap().get(path).cloned() {
+                    return Ok(cached);
+                }
+                let built = self.read(path)
+                    .and_then(|value| crate::placement::inventory::ProgramsManifest::from_manifest(&value))
+                    .map(Arc::new)
+                    .map_err(|error| format!("{}: {error:#}", path.display()));
+                if let Ok(ref parsed) = built {
+                    GLOBAL_PROGRAMS.get_or_init(Default::default).lock().unwrap()
+                        .insert(path.to_path_buf(), Arc::clone(parsed));
+                }
+                return built;
+            }
             self.read(path).and_then(|value| crate::placement::inventory::ProgramsManifest::from_manifest(&value))
                 .map(Arc::new).map_err(|error| format!("{}: {error:#}", path.display()))
         }) {
@@ -824,6 +848,22 @@ impl ManifestCache {
         match values.entry(path.to_path_buf()).or_insert_with(|| {
             #[cfg(test)]
             { *self.parses.lock().unwrap().entry(path.to_path_buf()).or_default() += 1; }
+            if Self::immutable_installed_programs(path) {
+                static GLOBAL_VALUES: OnceLock<Mutex<BTreeMap<std::path::PathBuf, Arc<serde_json::Value>>>> = OnceLock::new();
+                if let Some(cached) = GLOBAL_VALUES.get_or_init(Default::default).lock().unwrap().get(path).cloned() {
+                    return Ok(cached);
+                }
+                let built = (|| -> anyhow::Result<_> {
+                    let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+                    Ok(Arc::new(serde_json::from_slice(&bytes)
+                        .with_context(|| format!("parse {}", path.display()))?))
+                })().map_err(|error| format!("{error:#}"));
+                if let Ok(ref parsed) = built {
+                    GLOBAL_VALUES.get_or_init(Default::default).lock().unwrap()
+                        .insert(path.to_path_buf(), Arc::clone(parsed));
+                }
+                return built;
+            }
             (|| -> anyhow::Result<_> {
                 let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
                 Ok(Arc::new(serde_json::from_slice(&bytes)

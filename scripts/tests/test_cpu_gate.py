@@ -1165,8 +1165,9 @@ def test_missing_compiler_cache_is_fail_soft(tmp_path, capsys):
 def test_build_leg_notification_records_termination(tmp_path):
     helper = ROOT / 'scripts/lib/build-supervision.sh'
     ready = tmp_path / 'ready'
-    # work() runs only after build_run_leg installed its traps; signal from there.
-    process = subprocess.Popen(['bash', '-c', f'source "{helper}"; exec 8>"$1"; ready="$2"; work() {{ : >"$ready"; sleep 600; }}; build_run_leg fixture work',
+    # work() runs only after build_run_leg installed its traps; spawn sleep before
+    # signaling ready so killpg always reaches both bash and its child without a pipe hang.
+    process = subprocess.Popen(['bash', '-c', f'source "{helper}"; exec 8>"$1"; ready="$2"; work() {{ sleep 600 & : >"$ready"; wait; }}; build_run_leg fixture work',
                                 'test', str(tmp_path / 'completion'), str(ready)],
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
     try:

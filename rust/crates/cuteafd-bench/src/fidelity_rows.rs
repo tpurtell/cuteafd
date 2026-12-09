@@ -77,7 +77,7 @@ pub fn coverage(rows: &RowsManifest, windows: &[Window]) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn half(bits: u16) -> f64 {
+fn half_raw(bits: u16) -> f64 {
     let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
     let exp = (bits >> 10) & 31;
     let mantissa = bits & 1023;
@@ -86,6 +86,21 @@ pub(crate) fn half(bits: u16) -> f64 {
         31 => if mantissa == 0 { sign * f64::INFINITY } else { f64::NAN },
         _ => sign * (1.0 + f64::from(mantissa) / 1024.0) * 2.0f64.powi(i32::from(exp) - 15),
     }
+}
+
+pub(crate) fn half_table() -> &'static [f64; 65536] {
+    static TABLE: std::sync::OnceLock<Box<[f64; 65536]>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = vec![0.0f64; 65536].into_boxed_slice();
+        for bits in 0..=u16::MAX {
+            table[bits as usize] = half_raw(bits);
+        }
+        table.try_into().expect("fixed 65536-entry half lookup table")
+    })
+}
+
+pub(crate) fn half(bits: u16) -> f64 {
+    half_table()[bits as usize]
 }
 
 fn safetensors(path: &Path, tensor: &str, vocab: usize) -> Result<Vec<f64>> {
@@ -107,10 +122,17 @@ fn safetensors(path: &Path, tensor: &str, vocab: usize) -> Result<Vec<f64>> {
 
 /// Normalize rounded log-probabilities before KL; f16 rounding otherwise changes total mass.
 pub(crate) fn normalize(log_probs: &mut [f64]) -> Result<()> {
-    ensure!(log_probs.iter().all(|x| x.is_finite() || *x == f64::NEG_INFINITY), "invalid log probability");
-    let max = log_probs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let mut max = f64::NEG_INFINITY;
+    for &x in log_probs.iter() {
+        ensure!(x.is_finite() || x == f64::NEG_INFINITY, "invalid log probability");
+        if x > max { max = x; }
+    }
     ensure!(max.is_finite(), "empty probability distribution");
-    let lse = max + log_probs.iter().map(|x| (x - max).exp()).sum::<f64>().ln();
+    let mut sum = 0.0f64;
+    for &x in log_probs.iter() {
+        sum += (x - max).exp();
+    }
+    let lse = max + sum.ln();
     for lp in log_probs { *lp -= lse; }
     Ok(())
 }

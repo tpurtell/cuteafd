@@ -126,16 +126,19 @@ fn synthetic_hy4_snapshot_ext(
     compact_core_bits: Option<usize>,
     include_dfly2: bool,
 ) -> tempfile::TempDir {
-    let cfg_json = hy4_config_json(exl3);
-    let parsed = Hy4Config::from_hf(&cfg_json).unwrap();
-    let (h, v, hc) = (parsed.hidden, parsed.vocab_size, parsed.hc_mult);
-    let mut tensors: Vec<Tensor> = vec![
-        t("model.embed_tokens.weight", "BF16", &[v, h]),
-        t("model.norm.weight", "BF16", &[h]),
-        t("model.hc_head.hc_head_fn", "F32", &[hc, hc * h]),
-        t("model.hc_head.hc_head_base", "F32", &[hc]),
-        t("model.hc_head.hc_head_scale", "F32", &[1]),
-    ];
+    let dir = tempfile::tempdir().unwrap();
+    let key = format!("hy4-synth-v1-{exl3}-{compact_core_bits:?}-{include_dfly2}");
+    crate::plan::testing::snapshot_with_source(dir.path(), &key, include_bytes!("tests.rs"), |dest| {
+        let cfg_json = hy4_config_json(exl3);
+        let parsed = Hy4Config::from_hf(&cfg_json).unwrap();
+        let (h, v, hc) = (parsed.hidden, parsed.vocab_size, parsed.hc_mult);
+        let mut tensors: Vec<Tensor> = vec![
+            t("model.embed_tokens.weight", "BF16", &[v, h]),
+            t("model.norm.weight", "BF16", &[h]),
+            t("model.hc_head.hc_head_fn", "F32", &[hc, hc * h]),
+            t("model.hc_head.hc_head_base", "F32", &[hc]),
+            t("model.hc_head.hc_head_scale", "F32", &[1]),
+        ];
 
     let push_mat = |tensors: &mut Vec<Tensor>, stem: String, n: usize, k: usize, bits: Option<usize>| {
         if let Some(b) = bits {
@@ -299,45 +302,45 @@ fn synthetic_hy4_snapshot_ext(
         }
     }
 
-    let dir = tempfile::tempdir().unwrap();
-    write_snapshot(dir.path(), &cfg_json, &tensors, None);
-    if exl3 {
-        let mut tensor_storage = serde_json::Map::new();
-        for (name, _, shape) in &tensors {
-            let Some(stem) = name.strip_suffix(".trellis") else {
-                continue;
-            };
-            let k = shape[0] * 16;
-            let n = shape[1] * 16;
-            let bits = shape[2] / 16;
-            tensor_storage.insert(
-                stem.to_string(),
-                serde_json::json!({
-                    "quant_format": "exl3",
-                    "bits_per_weight": bits,
-                    "mul1_multiplier": 2212286765u64,
-                    "stored_tensors": {
-                        format!("{stem}.trellis"): {"dtype": "int16", "shape": [shape[0], shape[1], shape[2]]},
-                        format!("{stem}.suh"): {"dtype": "float16", "shape": [k]},
-                        format!("{stem}.svh"): {"dtype": "float16", "shape": [n]},
-                        format!("{stem}.mul1"): {"dtype": "int32", "shape": []},
-                    }
-                }),
-            );
+        write_snapshot(dest, &cfg_json, &tensors, None);
+        if exl3 {
+            let mut tensor_storage = serde_json::Map::new();
+            for (name, _, shape) in &tensors {
+                let Some(stem) = name.strip_suffix(".trellis") else {
+                    continue;
+                };
+                let k = shape[0] * 16;
+                let n = shape[1] * 16;
+                let bits = shape[2] / 16;
+                tensor_storage.insert(
+                    stem.to_string(),
+                    serde_json::json!({
+                        "quant_format": "exl3",
+                        "bits_per_weight": bits,
+                        "mul1_multiplier": 2212286765u64,
+                        "stored_tensors": {
+                            format!("{stem}.trellis"): {"dtype": "int16", "shape": [shape[0], shape[1], shape[2]]},
+                            format!("{stem}.suh"): {"dtype": "float16", "shape": [k]},
+                            format!("{stem}.svh"): {"dtype": "float16", "shape": [n]},
+                            format!("{stem}.mul1"): {"dtype": "int32", "shape": []},
+                        }
+                    }),
+                );
+            }
+            let mut quant_cfg = cfg_json["quantization_config"].as_object().unwrap().clone();
+            quant_cfg.insert("method".to_string(), serde_json::json!("exl3"));
+            quant_cfg.insert("out_scales".to_string(), serde_json::json!("auto"));
+            quant_cfg.insert("group_size".to_string(), serde_json::json!(-1));
+            quant_cfg.insert("desc_act".to_string(), serde_json::json!(false));
+            quant_cfg.insert("lm_head".to_string(), serde_json::json!(compact_core_bits.is_some()));
+            quant_cfg.insert("tensor_storage".to_string(), serde_json::Value::Object(tensor_storage));
+            std::fs::write(
+                dest.join("quantize_config.json"),
+                serde_json::to_vec(&serde_json::Value::Object(quant_cfg)).unwrap(),
+            )
+            .unwrap();
         }
-        let mut quant_cfg = cfg_json["quantization_config"].as_object().unwrap().clone();
-        quant_cfg.insert("method".to_string(), serde_json::json!("exl3"));
-        quant_cfg.insert("out_scales".to_string(), serde_json::json!("auto"));
-        quant_cfg.insert("group_size".to_string(), serde_json::json!(-1));
-        quant_cfg.insert("desc_act".to_string(), serde_json::json!(false));
-        quant_cfg.insert("lm_head".to_string(), serde_json::json!(compact_core_bits.is_some()));
-        quant_cfg.insert("tensor_storage".to_string(), serde_json::Value::Object(tensor_storage));
-        std::fs::write(
-            dir.path().join("quantize_config.json"),
-            serde_json::to_vec(&serde_json::Value::Object(quant_cfg)).unwrap(),
-        )
-        .unwrap();
-    }
+    });
     dir
 }
 

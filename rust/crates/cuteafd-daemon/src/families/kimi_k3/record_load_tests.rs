@@ -13,23 +13,40 @@ use cuteafd_loader::families::kimi_k3::{config::KimiK3Config, core::CoreInventor
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
-/// The names `NativePrograms::load_resolved_rows` loads for one launch, as startup calls it.
-fn loaded(manifest: &Value, cfg: &KimiK3Config, format: MlaKvLayout, ranks: usize) -> Result<BTreeSet<String>> {
-    let fixture = Fixture::build_for_tests()?;
+/// The names `NativePrograms::load_resolved_rows` loads for every launch in `launches`,
+/// registering and attaching `manifest` once per manifest set instead of once per launch.
+fn loaded_all(
+    fixture: &Fixture,
+    manifest: Value,
+    launches: &[(&'static str, &KimiK3Config, usize, MlaKvLayout)],
+) -> Result<Vec<BTreeSet<String>>> {
     let library = fixture.load()?;
-    let entries = manifest["programs"].as_array().context("program inventory")?;
-    fixture.register_programs(&library, entries)?;
-    let path = fixture.directory().join("PROGRAMS.json");
-    std::fs::write(&path, serde_json::to_vec(manifest)?)?;
-    fixture.record_program_loads(&library)?;
-    let programs = library.programs()?.with_manifest_for_sms(&path, 188)?;
+    let entries = manifest["programs"].as_array().context("program inventory")?.clone();
+    fixture.register_programs(&library, &entries)?;
+    let programs = library.programs()?.with_manifest_value_for_sms(manifest, 188)?;
     let core = CoreInventory::default();
-    let native = resolve_native_programs(&programs, &core, 4096, ranks)?;
-    for device in 0..ranks {
-        NativePrograms::load_resolved_rows(Device { library: &library, id: i32::try_from(device)? }, cfg, &programs,
-            KimiFfnMode::default(), KvFormats::new(format, DraftKv::Absent)?, &core, 4096, ranks, &native, 64)?;
+    let mut results = Vec::with_capacity(launches.len());
+    for &(model, cfg, ranks, format) in launches {
+        fixture.record_program_loads(&library)?;
+        let native = resolve_native_programs(&programs, &core, 4096, ranks)
+            .with_context(|| format!("{model} {} {ranks} GPUs", format.label()))?;
+        for device in 0..ranks {
+            NativePrograms::load_resolved_rows(
+                Device { library: &library, id: i32::try_from(device)? },
+                cfg,
+                &programs,
+                KimiFfnMode::default(),
+                KvFormats::new(format, DraftKv::Absent)?,
+                &core,
+                4096,
+                ranks,
+                &native,
+                64,
+            )?;
+        }
+        results.push(fixture.loaded_programs(&library, &entries)?);
     }
-    fixture.loaded_programs(&library, entries)
+    Ok(results)
 }
 
 /// Every program `load_resolved_rows` needs for an original-core launch, written out from the
@@ -103,23 +120,29 @@ fn installed_bf16_and_fp8_startups_load_exactly_todays_programs() -> Result<()> 
     let (baseline, full) = cuteafd_loader::plan::testing::kimi_record_manifests(&published);
     let integer = integer_record_programs();
     let records = |format: MlaKvLayout| record_programs(format).into_iter().collect::<BTreeSet<_>>();
-    for (model, cfg) in configs()? {
+    let cfgs = configs()?;
+    let mut launches = Vec::new();
+    for (model, cfg) in &cfgs {
         for ranks in [1, 2] {
             for format in [MlaKvLayout::Bf16, MlaKvLayout::Fp8] {
-                let launch = format!("{model} {} {ranks} GPUs", format.label());
-                let today = loaded(&baseline, &cfg, format, ranks).with_context(|| format!("{launch}: baseline"))?;
-                assert_eq!(today, needed(model == "K3.1", format, ranks), "{launch}: startup's programs");
-                // The launch loads its own record, so the comparison covers record programs.
-                assert!(today.intersection(&records(format)).next().is_some(), "{launch}: no program of its record");
-                let mixed = loaded(&full, &cfg, format, ranks).with_context(|| format!("{launch}: full set"))?;
-                assert_eq!(mixed, today, "{launch}: the full set changed the programs startup loads");
-                assert!(mixed.is_disjoint(&integer), "{launch}: startup loaded an integer-record program");
-                let other = if format == MlaKvLayout::Bf16 { MlaKvLayout::Fp8 } else { MlaKvLayout::Bf16 };
-                let others = records(other);
-                let stray = mixed.intersection(&others).collect::<Vec<_>>();
-                assert!(stray.is_empty(), "{launch}: startup loaded {} programs: {stray:?}", other.label());
+                launches.push((*model, cfg, ranks, format));
             }
         }
+    }
+    let fixture = Fixture::build_for_tests()?;
+    let baseline_loaded = loaded_all(&fixture, baseline, &launches).context("baseline")?;
+    let full_loaded = loaded_all(&fixture, full, &launches).context("full set")?;
+    for ((&(model, _, ranks, format), today), mixed) in launches.iter().zip(baseline_loaded).zip(full_loaded) {
+        let launch = format!("{model} {} {ranks} GPUs", format.label());
+        assert_eq!(today, needed(model == "K3.1", format, ranks), "{launch}: startup's programs");
+        // The launch loads its own record, so the comparison covers record programs.
+        assert!(today.intersection(&records(format)).next().is_some(), "{launch}: no program of its record");
+        assert_eq!(mixed, today, "{launch}: the full set changed the programs startup loads");
+        assert!(mixed.is_disjoint(&integer), "{launch}: startup loaded an integer-record program");
+        let other = if format == MlaKvLayout::Bf16 { MlaKvLayout::Fp8 } else { MlaKvLayout::Bf16 };
+        let others = records(other);
+        let stray = mixed.intersection(&others).collect::<Vec<_>>();
+        assert!(stray.is_empty(), "{launch}: startup loaded {} programs: {stray:?}", other.label());
     }
     Ok(())
 }

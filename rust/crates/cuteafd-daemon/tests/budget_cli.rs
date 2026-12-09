@@ -730,64 +730,68 @@ fn run_installed_glm_exlr8_worker_budget(hf_home: Option<std::ffi::OsString>,
     let hf_home = require_installed_hf_home(
         "installed_glm_exlr8_min_max_plans_pass_launcher_worker_budget", hf_home);
     let programs = installed_example_programs(programs_override, home);
-    let mut tested = 0;
+    let mut cases = Vec::new();
     for (name, gpus, ranks) in [("min", "1", 4), ("max", "2", 6)] {
         let example = root.join(format!("examples/configs/glm53-exlr8-{name}.config"));
         let raw = std::fs::read_to_string(&example).unwrap();
         let config = raw.lines().filter_map(|line| line.split_once('='))
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
             .collect::<std::collections::BTreeMap<_, _>>();
         let snapshot = require_installed_snapshot(
-            name, config["MODEL_ID"], Some(config["MODEL_REVISION"]), &hf_home);
+            name, &config["MODEL_ID"], Some(&config["MODEL_REVISION"]), &hf_home);
         for explicit in [None, Some("104")] {
-            let mut command = test_command("timeout");
-            command.args([HANG_GUARD_SECONDS, env!("CARGO_BIN_EXE_cuteafd"), "plan"])
-                .arg(&snapshot).args(["--deployment", "--config"]).arg(&example)
-                .args(["--rtx", gpus, "--spark-ranks", &ranks.to_string(),
-                    "--vision", config["VISION"], "--audio", "off", "--speculator", config["SPECULATOR"],
-                    "--exlr8-manifest", config["EXLR8_MANIFEST"]])
-                ;
-            command.arg("--workspace-manifest").arg(&programs);
-            if let Some(budget) = explicit { command.args(["--spark-memory-cap", &format!("{budget}GiB")]); }
-            let start = std::time::Instant::now();
-            let (output, cpu) = output_with_cpu(&mut command);
-            let elapsed = start.elapsed();
-            eprintln!("installed plan: glm53-exlr8-{name} budget={explicit:?} wall_seconds={:.3} cpu_seconds={:.3}",
-                elapsed.as_secs_f64(), cpu.as_secs_f64());
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(output.status.success(), "{name}, budget={explicit:?}: {stderr}");
-            let limit = cuteafd_loader::plan::testing::PLAN_CPU_LIMIT;
-            assert!(cpu < limit, "{name}: plan used {cpu:?} of CPU time (limit {limit:?}) in {elapsed:?}");
-            let deployment: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-            assert_eq!(deployment["spark_ranks"], ranks);
-            let devices = deployment["memory_layout"]["devices"].as_array().unwrap().iter()
-                .filter(|device| device["kind"] == "spark").collect::<Vec<_>>();
-            assert_eq!(devices.len(), ranks as usize);
-            for (rank, device) in devices.iter().enumerate() {
-                let expected = explicit.map_or_else(|| cuteafd_loader::serving_capacity::spark_memory::serving_bytes()[rank], |_| 104u64 << 30);
-                assert_eq!(device["index"], rank);
-                assert_eq!(device["worker_budget_bytes"], expected);
-                assert_eq!(device["capacity_bytes"], expected);
-                assert_eq!(device["items"][0]["bytes"],
-                    deployment["spark_requirements"]["resident_bytes_per_rank"][rank]);
-            }
-            let temporary = tempfile::tempdir().unwrap();
-            let path = temporary.path().join("deployment.json");
-            std::fs::write(&path, &output.stdout).unwrap();
-            let interpreter = std::env::var_os("CUTEAFD_TEST_PYTHON")
-                .expect("CUTEAFD_TEST_PYTHON must name the gate's venv Python for launcher checks");
-            let private = tempfile::tempdir().unwrap();
-            let python = launcher_command(interpreter, &private).args(["-I", "-c", r#"
+            cases.push((name, gpus, ranks, example.clone(), config.clone(), snapshot.clone(), explicit));
+        }
+    }
+    let tested = std::sync::atomic::AtomicUsize::new(0);
+    run_bounded_parallel(budget_cli_workers().min(4), &cases, |(name, gpus, ranks, example, config, snapshot, explicit)| {
+        let mut command = test_command("timeout");
+        command.args([HANG_GUARD_SECONDS, env!("CARGO_BIN_EXE_cuteafd"), "plan"])
+            .arg(snapshot).args(["--deployment", "--config"]).arg(example)
+            .args(["--rtx", *gpus, "--spark-ranks", &ranks.to_string(),
+                "--vision", &config["VISION"], "--audio", "off", "--speculator", &config["SPECULATOR"],
+                "--exlr8-manifest", &config["EXLR8_MANIFEST"]]);
+        command.arg("--workspace-manifest").arg(&programs);
+        if let Some(budget) = explicit { command.args(["--spark-memory-cap", &format!("{budget}GiB")]); }
+        let start = std::time::Instant::now();
+        let (output, cpu) = output_with_cpu(&mut command);
+        let elapsed = start.elapsed();
+        eprintln!("installed plan: glm53-exlr8-{name} budget={explicit:?} wall_seconds={:.3} cpu_seconds={:.3}",
+            elapsed.as_secs_f64(), cpu.as_secs_f64());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{name}, budget={explicit:?}: {stderr}");
+        let limit = cuteafd_loader::plan::testing::PLAN_CPU_LIMIT;
+        assert!(cpu < limit, "{name}: plan used {cpu:?} of CPU time (limit {limit:?}) in {elapsed:?}");
+        let deployment: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(deployment["spark_ranks"], *ranks);
+        let devices = deployment["memory_layout"]["devices"].as_array().unwrap().iter()
+            .filter(|device| device["kind"] == "spark").collect::<Vec<_>>();
+        assert_eq!(devices.len(), *ranks as usize);
+        for (rank, device) in devices.iter().enumerate() {
+            let expected = explicit.map_or_else(|| cuteafd_loader::serving_capacity::spark_memory::serving_bytes()[rank], |_| 104u64 << 30);
+            assert_eq!(device["index"], rank);
+            assert_eq!(device["worker_budget_bytes"], expected);
+            assert_eq!(device["capacity_bytes"], expected);
+            assert_eq!(device["items"][0]["bytes"],
+                deployment["spark_requirements"]["resident_bytes_per_rank"][rank]);
+        }
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("deployment.json");
+        std::fs::write(&path, &output.stdout).unwrap();
+        let interpreter = std::env::var_os("CUTEAFD_TEST_PYTHON")
+            .expect("CUTEAFD_TEST_PYTHON must name the gate's venv Python for launcher checks");
+        let private = tempfile::tempdir().unwrap();
+        let python = launcher_command(interpreter, &private).args(["-I", "-c", r#"
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(sys.argv[1]) / 'scripts/tests'))
 from test_run_family_dispatch import capture_native_exlr8_launch
 capture_native_exlr8_launch(*map(Path, sys.argv[2:]))
-"#]).arg(root).arg(&snapshot).arg(&path).arg(temporary.path()).output().unwrap();
-            assert!(python.status.success(), "{name}: {}", String::from_utf8_lossy(&python.stderr));
-            tested += 1;
-        }
-    }
-    assert_eq!(tested, 4);
+"#]).arg(root).arg(snapshot).arg(&path).arg(temporary.path()).output().unwrap();
+        assert!(python.status.success(), "{name}: {}", String::from_utf8_lossy(&python.stderr));
+        tested.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    });
+    assert_eq!(tested.load(std::sync::atomic::Ordering::Relaxed), 4);
 }
 
 #[test]
@@ -1283,18 +1287,18 @@ fn run_installed_example_deployments(hf_home: Option<std::ffi::OsString>,
     examples.sort();
     assert!(!examples.is_empty(), "no example configs found");
     let total = examples.len();
-    let mut tested = 0;
-    let mut exempt = Vec::new();
-    let mut families = std::collections::BTreeSet::new();
-    for example in examples {
-        let raw = std::fs::read_to_string(&example).unwrap();
+    let tested = std::sync::atomic::AtomicUsize::new(0);
+    let exempt = std::sync::Mutex::new(Vec::new());
+    let families = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    run_bounded_parallel(budget_cli_workers(), &examples, |example| {
+        let raw = std::fs::read_to_string(example).unwrap();
         let config = raw.lines().filter_map(|line| line.split_once('='))
             .collect::<std::collections::BTreeMap<_, _>>();
         let name = example.file_name().unwrap().to_str().unwrap();
         if let Some(reason) = draft_config_exemption(&config, &hf_home, Some(programs.as_path())) {
             eprintln!("{name}: exempt: {reason}");
-            exempt.push(name.to_owned());
-            continue;
+            exempt.lock().unwrap().push(name.to_owned());
+            return;
         }
         let revision = config.get("MODEL_REVISION").copied();
         let snapshot = require_installed_snapshot(name, config["MODEL_ID"], revision, &hf_home);
@@ -1316,10 +1320,10 @@ fn run_installed_example_deployments(hf_home: Option<std::ffi::OsString>,
               "capture_muse_real_planner_launch"),
         ].into_iter().find_map(|(names, capture)| names.contains(&name).then_some(capture));
         if let Some(capture) = capture {
-            installed_real_planner_launch(root, capture, &snapshot, &example, &programs, &hf_home);
+            installed_real_planner_launch(root, capture, &snapshot, example, &programs, &hf_home);
         }
         if name == "mimo-v26-flash-mxfp4-min.config" {
-            installed_mimo_min_onboarding_matches_smoke(root, &snapshot, &example, &programs);
+            installed_mimo_min_onboarding_matches_smoke(root, &snapshot, example, &programs);
         }
         if config.get("MODEL_ID").is_some_and(|id| id.contains("DeepSeek-V4.1")) {
             if name == "deepseek-v41-mxfp4-min.config" {
@@ -1335,7 +1339,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(sys.argv[1]) / 'scripts/tests'))
 from test_run_family_dispatch import capture_v41_real_planner_launch
 capture_v41_real_planner_launch(*map(Path, sys.argv[2:]))
-"#]).arg(root).arg(&snapshot).arg(&example).arg(env!("CARGO_BIN_EXE_cuteafd"))
+"#]).arg(root).arg(&snapshot).arg(example).arg(env!("CARGO_BIN_EXE_cuteafd"))
                 .arg(&programs).arg(&hf_home).arg(temporary.path()).output().unwrap();
             assert!(output.status.success(), "{name} real launcher: {}", String::from_utf8_lossy(&output.stderr));
         }
@@ -1350,7 +1354,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(sys.argv[1]) / 'scripts/tests'))
 from test_run_family_dispatch import capture_kimi_real_planner_launch
 capture_kimi_real_planner_launch(*map(Path, sys.argv[2:]))
-"#]).arg(root).arg(&snapshot).arg(&example).arg(env!("CARGO_BIN_EXE_cuteafd"))
+"#]).arg(root).arg(&snapshot).arg(example).arg(env!("CARGO_BIN_EXE_cuteafd"))
                 .arg(&programs).arg(&hf_home).arg(temporary.path()).output().unwrap();
             assert!(output.status.success(), "{name} real launcher: {}", String::from_utf8_lossy(&output.stderr));
         }
@@ -1369,13 +1373,13 @@ capture_qwen4_real_planner_launch(*args)
 if args[1].name == "qwen38-exl3-min.config":
     args[-1] = args[-1] / "four-sparks"
     capture_qwen4_real_spark_launch(*args)
-"#]).arg(root).arg(&snapshot).arg(&example).arg(env!("CARGO_BIN_EXE_cuteafd"))
+"#]).arg(root).arg(&snapshot).arg(example).arg(env!("CARGO_BIN_EXE_cuteafd"))
                 .arg(&programs).arg(&hf_home).arg(temporary.path()).output().unwrap();
             assert!(output.status.success(), "{name} real launcher: {}", String::from_utf8_lossy(&output.stderr));
         }
         let mut command = test_command("timeout");
         command.args([HANG_GUARD_SECONDS, env!("CARGO_BIN_EXE_cuteafd"), "plan", config["MODEL_ID"],
-            "--deployment", "--config"]).arg(&example)
+            "--deployment", "--config"]).arg(example)
             .args(["--rtx", config["RTX_GPUS"], "--vision", "off", "--audio", "off",
                 "--speculator", "off", "--hf-home"]).arg(&hf_home)
             .env("HF_HOME", &hf_home);
@@ -1408,12 +1412,16 @@ if args[1].name == "qwen38-exl3-min.config":
                     "{name}: checkpoint push staging leaked into host admission: {item}");
             }
         }
-        tested += 1;
-        families.insert(deployment["family"].as_str().unwrap().to_owned());
+        tested.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        families.lock().unwrap().insert(deployment["family"].as_str().unwrap().to_owned());
         eprintln!("{name}: {} unit_rows={} waves={} slots={} span_rows={}", deployment["family"],
             deployment["prefill_unit_rows"], deployment["prefill_waves"], deployment["prefill_slots"],
             deployment["prefill_span_rows"]);
-    }
+    });
+    let tested = tested.load(std::sync::atomic::Ordering::Relaxed);
+    let mut exempt = exempt.into_inner().unwrap();
+    exempt.sort();
+    let families = families.into_inner().unwrap();
     assert_eq!(tested + exempt.len(), total);
     eprintln!("installed example deployments: {tested} tested, {total} configs, exempt={exempt:?}, families={families:?}");
 }
@@ -1555,20 +1563,29 @@ fn run_installed_release_matrix_recipes(hf_home: Option<std::ffi::OsString>,
     let hf_home = require_installed_hf_home(
         "installed_release_matrix_recipe_ids_parse_from_checkpoint_headers", hf_home);
     let entries = live_release_entries(root, matrix);
-    let mut tested = 0;
+    // Group cells sharing the exact same checkpoint snapshot so each snapshot's headers
+    // are opened once while every (entry, ranks) cell still validates its exact recipe.
+    let mut by_snapshot = std::collections::BTreeMap::<std::path::PathBuf, Vec<(String, usize)>>::new();
     for entry in &entries {
-        let entry_name = entry["name"].as_str().unwrap();
-        let snapshot = require_installed_snapshot(entry_name, entry["model"].as_str().unwrap(),
+        let entry_name = entry["name"].as_str().unwrap().to_owned();
+        let snapshot = require_installed_snapshot(&entry_name, entry["model"].as_str().unwrap(),
             Some(entry["revision"].as_str().unwrap()), &hf_home);
         let ranks = entry["ranks"].as_u64().unwrap() as usize;
+        by_snapshot.entry(snapshot).or_default().push((entry_name, ranks));
+    }
+    let grouped: Vec<(std::path::PathBuf, Vec<(String, usize)>)> = by_snapshot.into_iter().collect();
+    let tested = std::sync::atomic::AtomicUsize::new(0);
+    run_bounded_parallel(budget_cli_workers(), &grouped, |(snapshot, cells)| {
         use cuteafd_loader::plan::{family, format, spec::Component, Checkpoint};
         // Exercise production recipe construction from real tensor headers without
         // running the unrelated memory-placement search for every matrix entry.
-        let checkpoint = Checkpoint::open(&snapshot).unwrap();
+        let checkpoint = Checkpoint::open(snapshot).unwrap();
         let family = family::detect(&checkpoint).unwrap();
         let model = family.open(&checkpoint).unwrap();
-        tested += 1;
-        let Some(moe) = model.spec().moe.as_ref() else { continue; };
+        let Some(moe) = model.spec().moe.as_ref() else {
+            tested.fetch_add(cells.len(), std::sync::atomic::Ordering::Relaxed);
+            return;
+        };
         let tensors = checkpoint.tensors.iter().filter(|tensor|
             family.classify(model.spec(), &tensor.meta.name)
                 .is_some_and(|role| role.component == Component::RoutedExpert))
@@ -1585,24 +1602,28 @@ fn run_installed_release_matrix_recipes(hf_home: Option<std::ffi::OsString>,
                 } else { packages.insert(contract.package); }
             }
         }
-        if cuteafd_loader::plan::exlr8::recognizes(&snapshot).unwrap() {
-            // EXLR8 is admitted by exlr8_native_plan, not spark_recipe.
-            assert!(packages.is_empty(), "{entry_name}: EXLR8 unexpectedly selected a generic package");
-            continue;
+        let is_exlr8 = cuteafd_loader::plan::exlr8::recognizes(snapshot).unwrap();
+        for (entry_name, ranks) in cells {
+            tested.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if is_exlr8 {
+                // EXLR8 is admitted by exlr8_native_plan, not spark_recipe.
+                assert!(packages.is_empty(), "{entry_name}: EXLR8 unexpectedly selected a generic package");
+                continue;
+            }
+            assert!(!packages.is_empty() || !local_only.is_empty(), "{entry_name}: missing routed recipe");
+            for package in &packages {
+                // Local-only coordinators need no Spark TP1 package, but their IDs
+                // must parse against a registered Spark world.
+                let world = if *ranks == 0 {
+                    *cuteafd_loader::plan::experts::spark_worlds(package, moe.intermediate).first()
+                        .unwrap_or_else(|| panic!("{entry_name}: unrecognized recipe {package}"))
+                } else { *ranks };
+                cuteafd_loader::plan::experts::spark_recipe(package, moe.intermediate, world)
+                    .unwrap_or_else(|error| panic!("{entry_name}: {package}: {error}"));
+            }
         }
-        assert!(!packages.is_empty() || !local_only.is_empty(), "{entry_name}: missing routed recipe");
-        for package in packages {
-            // Local-only coordinators need no Spark TP1 package, but their IDs
-            // must parse against a registered Spark world.
-            let world = if ranks == 0 {
-                *cuteafd_loader::plan::experts::spark_worlds(&package, moe.intermediate).first()
-                    .unwrap_or_else(|| panic!("{entry_name}: unrecognized recipe {package}"))
-            } else { ranks };
-            cuteafd_loader::plan::experts::spark_recipe(&package, moe.intermediate, world)
-                .unwrap_or_else(|error| panic!("{entry_name}: {package}: {error}"));
-        }
-    }
-    assert_eq!(tested, entries.len());
+    });
+    assert_eq!(tested.load(std::sync::atomic::Ordering::Relaxed), entries.len());
 }
 
 #[test]
@@ -1612,6 +1633,7 @@ fn installed_mc_views_cover_executable_projection_manifests() {
     let programs = installed_example_programs(
         std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").map(Into::into),
         &std::path::PathBuf::from(std::env::var_os("HOME").unwrap()));
+    let mut tasks = Vec::new();
     for (model, revision) in [
         ("Muse-Spark-Open-EXL3-K4-MC", "cc5dc2537083177e3f02ea0b2d9dfc179d40425c"),
         ("GLM-5.3-EXL3-K4-MC", "2e42b53e61f0f59f664c915fe2424ce9c9fa5f8e"),
@@ -1622,21 +1644,24 @@ fn installed_mc_views_cover_executable_projection_manifests() {
         let snapshot = require_installed_snapshot("MC projection coverage",
             &format!("wrldsuksgo2mars/{model}"), Some(revision), &hf_home);
         for view in ["original", "k6-compact", "k8-compact"] {
-            let output = test_command(env!("CARGO_BIN_EXE_cuteafd"))
-                .arg("plan").arg(&snapshot).args(["--core-view", view,
-                    "--layout", "--rtx", "2", "--spark-ranks", "6", "--concurrency", "16",
-                    "--max-context-tokens", "auto", "--no-speculator", "--vision", "off", "--audio", "off",
-                    "--json", "--workspace-manifest"]).arg(&programs)
-                .env("HF_HOME", &hf_home).output().unwrap();
-            assert!(output.status.success(), "{model}/{view}: {}", String::from_utf8_lossy(&output.stderr));
-            let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-            assert_eq!(report["placement_supported"], true, "{model}/{view}: {}", report["hints"]);
-            assert_eq!(report["runtime"], "serving", "{model}/{view}: {}", report["hints"]);
-            assert!(report["memory_layout"]["devices"].as_array().is_some_and(|owners| !owners.is_empty()),
-                "{model}/{view}: no executable projection owners");
-            assert!(!report["hints"].to_string().contains("MissingExport"), "{model}/{view}: {}", report["hints"]);
+            tasks.push((model, snapshot.clone(), view));
         }
     }
+    run_bounded_parallel(budget_cli_workers(), &tasks, |(model, snapshot, view)| {
+        let output = test_command(env!("CARGO_BIN_EXE_cuteafd"))
+            .arg("plan").arg(snapshot).args(["--core-view", *view,
+                "--layout", "--rtx", "2", "--spark-ranks", "6", "--concurrency", "16",
+                "--max-context-tokens", "auto", "--no-speculator", "--vision", "off", "--audio", "off",
+                "--json", "--workspace-manifest"]).arg(&programs)
+            .env("HF_HOME", &hf_home).output().unwrap();
+        assert!(output.status.success(), "{model}/{view}: {}", String::from_utf8_lossy(&output.stderr));
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["placement_supported"], true, "{model}/{view}: {}", report["hints"]);
+        assert_eq!(report["runtime"], "serving", "{model}/{view}: {}", report["hints"]);
+        assert!(report["memory_layout"]["devices"].as_array().is_some_and(|owners| !owners.is_empty()),
+            "{model}/{view}: no executable projection owners");
+        assert!(!report["hints"].to_string().contains("MissingExport"), "{model}/{view}: {}", report["hints"]);
+    });
 }
 
 /// The real `plan` command on K3.1's own example configs and published checkpoint, against the
@@ -1697,8 +1722,9 @@ fn installed_k31_plans_are_unchanged_by_integer_record_exports() {
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace(copy.to_str().unwrap(), "<copy>");
         (output.status.code(), text(&output.stdout), text(&output.stderr))
     };
-    let (mut differ, mut planned) = (Vec::new(), std::collections::BTreeSet::new());
-    for case in &cases {
+    let differ = std::sync::Mutex::new(Vec::new());
+    let planned = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    run_bounded_parallel(budget_cli_workers(), &cases, |case| {
         let [before, after] = [0, 1].map(|index| run(case, &copies[index]));
         let outcome = |result: &(Option<i32>, String, String)| {
             let report: serde_json::Value = serde_json::from_str(&result.1).unwrap_or_default();
@@ -1719,12 +1745,14 @@ fn installed_k31_plans_are_unchanged_by_integer_record_exports() {
         let (was, now) = (outcome(&before), outcome(&after));
         let same = before == after;
         eprintln!("K3.1 case {case:?}: published {}; mixed {}; identical {same}", was.2, now.2);
-        if !same { differ.push(format!("{case:?}: published {}; mixed {}", was.2, now.2)); }
+        if !same { differ.lock().unwrap().push(format!("{case:?}: published {}; mixed {}", was.2, now.2)); }
         if was.0 && now.0 {
             assert!(was.1 && now.1, "{case:?}: a planned GPU has no code charge");
-            planned.insert(case.4);
+            planned.lock().unwrap().insert(case.4);
         }
-    }
+    });
+    let differ = differ.into_inner().unwrap();
+    let planned = planned.into_inner().unwrap();
     assert!(differ.is_empty(), "integer records changed these K3.1 results:\n{}", differ.join("\n"));
     assert_eq!(planned, ["fp8", "bf16"].into(), "each record needs a K3.1 plan that succeeds on both manifests");
 }
@@ -1820,54 +1848,71 @@ fn plans_ignore_other_mla_records(scope: &str, keep: impl Fn(&str) -> bool) -> u
             && keep(path.file_name().unwrap().to_str().unwrap()))
         .collect::<Vec<_>>();
     examples.sort();
-    let (mut differ, mut unfit, mut planned, mut cases) = (Vec::new(), Vec::new(), std::collections::BTreeSet::new(), 0);
+    let mut work: Vec<(std::path::PathBuf, String, String, String, Option<String>, Option<String>, &'static [&'static str])> = Vec::new();
     for example in &examples {
         let name = example.file_name().unwrap().to_str().unwrap().to_owned();
         let raw = std::fs::read_to_string(example).unwrap();
         let config = raw.lines().filter(|line| !line.trim_start().starts_with('#')).filter_map(|line| line.split_once('=')).collect::<std::collections::BTreeMap<_, _>>();
         let revision = config.get("MODEL_REVISION").copied();
         require_installed_snapshot(&name, config["MODEL_ID"], revision, &hf_home);
-        let mut options: Vec<&[&str]> = vec![&["--speculator", "off"], &[]];
+        let mut options: Vec<&'static [&'static str]> = vec![&["--speculator", "off"], &[]];
         if config["RTX_GPUS"] == "2" {
-            options.extend::<[&[&str]; 3]>([&["--attention-placement", "heads"],
+            options.extend::<[&'static [&'static str]; 3]>([&["--attention-placement", "heads"],
                 &["--attention-placement", "layers"], &["--attention-placement", "context"]]);
         }
         for option in options {
-            cases += 1;
-            let run = |copy: &std::path::Path| {
-                let mut command = test_command(env!("CARGO_BIN_EXE_cuteafd"));
-                command.args(["plan", config["MODEL_ID"], "--deployment", "--config"]).arg(example)
-                    .args(["--rtx", config["RTX_GPUS"], "--vision", "off", "--audio", "off", "--hf-home"]).arg(&hf_home)
-                    .args(option).arg("--workspace-manifest").arg(copy.join("share/PROGRAMS.json"))
-                    .env("HF_HOME", &hf_home);
-                if let Some(revision) = revision { command.args(["--revision", revision]); }
-                if let Some(manifest) = config.get("EXLR8_MANIFEST") { command.args(["--exlr8-manifest", manifest]); }
-                let output = command.output().unwrap();
-                // The copies' own paths are the only expected difference.
-                let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace(copy.to_str().unwrap(), "<copy>");
-                let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
-                // Two plans that both fail without it would match, so a plan that asks for it fails here.
-                assert!(!stdout.contains("INPUTS.json") && !stderr.contains("INPUTS.json"),
-                    "{name} {option:?}: this plan needs INPUTS.json, which the copies leave out");
-                (output.status.code(), stdout, stderr)
-            };
-            let [before, after] = [0, 1].map(|index| run(&copies[index]));
-            let same = before == after;
-            let deployment: serde_json::Value = serde_json::from_str(&before.1).unwrap_or_default();
-            let fits = before.0 == Some(0) && deployment["report"]["fits"] == true
-                && deployment["report"]["placement_supported"] == true;
-            eprintln!("{name} {option:?}: exit {:?} and {:?}, {} and {} bytes, fits {fits}, identical {same}",
-                before.0, after.0, before.1.len(), after.1.len());
-            if !same { differ.push(format!("{name} {option:?}: exit {:?} and {:?}", before.0, after.0)); }
-            if fits {
-                let group = ["glm53-flash", "glm53", "mistral-large4"].into_iter()
-                    .find(|prefix| name.starts_with(prefix)).unwrap_or(&name);
-                planned.insert((group.to_owned(), config["RTX_GPUS"].to_owned()));
-            } else if name.starts_with("glm53") || name.starts_with("mistral-large4") {
-                unfit.push(format!("{name} {option:?}"));
-            }
+            work.push((
+                example.clone(),
+                name.clone(),
+                config["MODEL_ID"].to_owned(),
+                config["RTX_GPUS"].to_owned(),
+                revision.map(str::to_owned),
+                config.get("EXLR8_MANIFEST").copied().map(str::to_owned),
+                option,
+            ));
         }
     }
+    let cases = work.len();
+    let differ = std::sync::Mutex::new(Vec::new());
+    let unfit = std::sync::Mutex::new(Vec::new());
+    let planned = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    run_bounded_parallel(budget_cli_workers(), &work, |(example, name, model_id, rtx_gpus, revision, exlr8_manifest, option)| {
+        let run = |copy: &std::path::Path| {
+            let mut command = test_command(env!("CARGO_BIN_EXE_cuteafd"));
+            command.args(["plan", model_id.as_str(), "--deployment", "--config"]).arg(example)
+                .args(["--rtx", rtx_gpus.as_str(), "--vision", "off", "--audio", "off", "--hf-home"]).arg(&hf_home)
+                .args(*option).arg("--workspace-manifest").arg(copy.join("share/PROGRAMS.json"))
+                .env("HF_HOME", &hf_home);
+            if let Some(revision) = revision { command.args(["--revision", revision]); }
+            if let Some(manifest) = exlr8_manifest { command.args(["--exlr8-manifest", manifest]); }
+            let output = command.output().unwrap();
+            // The copies' own paths are the only expected difference.
+            let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace(copy.to_str().unwrap(), "<copy>");
+            let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
+            // Two plans that both fail without it would match, so a plan that asks for it fails here.
+            assert!(!stdout.contains("INPUTS.json") && !stderr.contains("INPUTS.json"),
+                "{name} {option:?}: this plan needs INPUTS.json, which the copies leave out");
+            (output.status.code(), stdout, stderr)
+        };
+        let [before, after] = [0, 1].map(|index| run(&copies[index]));
+        let same = before == after;
+        let deployment: serde_json::Value = serde_json::from_str(&before.1).unwrap_or_default();
+        let fits = before.0 == Some(0) && deployment["report"]["fits"] == true
+            && deployment["report"]["placement_supported"] == true;
+        eprintln!("{name} {option:?}: exit {:?} and {:?}, {} and {} bytes, fits {fits}, identical {same}",
+            before.0, after.0, before.1.len(), after.1.len());
+        if !same { differ.lock().unwrap().push(format!("{name} {option:?}: exit {:?} and {:?}", before.0, after.0)); }
+        if fits {
+            let group = ["glm53-flash", "glm53", "mistral-large4"].into_iter()
+                .find(|prefix| name.starts_with(prefix)).unwrap_or(name.as_str());
+            planned.lock().unwrap().insert((group.to_owned(), rtx_gpus.clone()));
+        } else if name.starts_with("glm53") || name.starts_with("mistral-large4") {
+            unfit.lock().unwrap().push(format!("{name} {option:?}"));
+        }
+    });
+    let differ = differ.into_inner().unwrap();
+    let unfit = unfit.into_inner().unwrap();
+    let planned = planned.into_inner().unwrap();
     assert!(differ.is_empty(), "other MLA records changed these plans:\n{}", differ.join("\n"));
     eprintln!("{scope}: {cases} cases in {} configs; plans that fit: {planned:?}", examples.len());
     assert!(unfit.is_empty(), "these plans don't fit, so they can't show a change:\n{}", unfit.join("\n"));

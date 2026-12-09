@@ -18,7 +18,10 @@ repack = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(repack)
 
 
-def test_repack_preserves_every_row_and_unmodified_tensor(tmp_path):
+def test_repack_preserves_every_row_and_unmodified_tensor(tmp_path, monkeypatch):
+    # Verify fsync calls without stalling on full-filesystem btrfs flushes per shard.
+    fsynced = []
+    monkeypatch.setattr(repack.os, "fsync", fsynced.append)
     rows = 200003  # Every ~66K-row part crosses the streaming chunk boundary.
     weight = np.arange(rows * 256, dtype=np.uint8).reshape(rows, 256)
     scale = np.arange(rows * 8, dtype=np.uint8).reshape(rows, 8) ^ 127
@@ -42,6 +45,7 @@ def test_repack_preserves_every_row_and_unmodified_tensor(tmp_path):
     assert repack.inventory_hash(small)[1] == hashlib.sha1(b"blob 3\0{}\n").hexdigest()
     output = tmp_path / "output.safetensors"
     result = repack.repack_shard(source, output, 1, tensors)
+    assert len(fsynced) == 4  # 3 packed parts + 1 stripped output shard
     assert result["verified_all_rows"]
     assert len(result["parts"]) == 3
     first = 0

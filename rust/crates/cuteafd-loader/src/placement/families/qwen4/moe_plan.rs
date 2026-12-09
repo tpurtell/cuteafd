@@ -1283,10 +1283,20 @@ impl<'a> QwenMoe<'a> {
         let hop_spec = self.hop_spec();
         let host_cache = host_owners(cfg, s, table, embedding_bytes, memory, context, false)?.prefix_quota > 0;
         let ple_layer = cfg.ple_layers.first().copied().filter(|&layer| layer < layers);
+        let emb = if s.embedding_home == EmbeddingHome::Device(0) {
+            usize::try_from(self.embedding_bytes)?
+        } else { 0 };
+        let arena_plan = weight_layout::CoordinatorArenaPlan::new(
+            &self.model.headers,
+            cfg,
+            s.mtp,
+            Qwen4Representation::default(),
+            emb,
+        )?;
         for (choice, owners) in self.profiles.iter().enumerate() {
             let act = Activation::choice(0, choice);
             self.model.core_profile(
-                &mut c, s, self.embedding_bytes, self.prefill_shape, owners, self.core, &act, self.allow_rotated_i4mr,
+                &mut c, s, &arena_plan, self.prefill_shape, owners, self.core, &act, self.allow_rotated_i4mr,
             )?;
             if s.graphs {
                 let key = QwenGraphShapeKey::resolve(s.rtx, s.sparks > 0);
@@ -1995,7 +2005,7 @@ impl Model {
         &self,
         c: &mut Contract,
         s: &Shape,
-        embedding_bytes: u64,
+        arena_plan: &weight_layout::CoordinatorArenaPlan,
         prefill_shape: UnitPrefillShape,
         owners: &[usize],
         core: &CorePrograms,
@@ -2004,18 +2014,7 @@ impl Model {
     ) -> Result<()> {
         let cfg = &self.model.geometry;
         let max = c.maximum_pages;
-        let emb = if s.embedding_home == EmbeddingHome::Device(0) {
-            usize::try_from(embedding_bytes)?
-        } else { 0 };
-        for (rank, arena) in weight_layout::coordinator_arenas(
-            &self.headers,
-            cfg,
-            owners,
-            s.rtx,
-            s.mtp,
-            Qwen4Representation::default(),
-            emb,
-        )? {
+        for (rank, arena) in arena_plan.arenas_for_owners(owners, s.rtx)? {
             let draft = arena.id() == "qwen4/mtp/rank0";
             let mut components = weight_arena_components(
                 &arena,

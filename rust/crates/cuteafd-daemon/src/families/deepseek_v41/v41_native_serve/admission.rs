@@ -634,7 +634,7 @@ pub(super) fn resolve_with_owners(
     let spark_engram_commit = (args.engram_placement.into_mode()
         == cuteafd_core::remote_arena::EngramPlacementMode::Spark)
         .then_some(&explicit_spark_commit);
-    resolve_with_owners_for_host(
+    resolve_with_owners_for_host_with_catalog(
         args,
         memory,
         experts,
@@ -648,11 +648,51 @@ pub(super) fn resolve_with_owners(
         preweight_context,
         host_memory,
         spark_engram_commit,
+        None,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn resolve_with_owners_for_host(
+#[cfg(test)]
+fn resolve_with_owners_with_catalog(
+    args: &crate::cli::NativeServeArgs,
+    memory: &[(usize, usize)],
+    experts: Vec<ExpertCost>,
+    workspace: u64,
+    deferred: &[u64],
+    minimum: usize,
+    owners: &[Demand],
+    weight_arenas: &[cuteafd_loader::serving_capacity::WeightArenaLayout],
+    startup: &[Demand],
+    draft: Option<&families::deepseek_v41::DraftInventory>,
+    preweight_context: &[u64],
+    catalog: &cuteafd_loader::OfficialV41Catalog,
+) -> Result<Admitted> {
+    let host_memory = (1u64 << 40, 1u64 << 40);
+    let explicit_spark_commit = cuteafd_core::remote_arena::RemoteArenaDecision::Commit;
+    let spark_engram_commit = (args.engram_placement.into_mode()
+        == cuteafd_core::remote_arena::EngramPlacementMode::Spark)
+        .then_some(&explicit_spark_commit);
+    resolve_with_owners_for_host_with_catalog(
+        args,
+        memory,
+        experts,
+        workspace,
+        deferred,
+        minimum,
+        owners,
+        weight_arenas,
+        startup,
+        draft,
+        preweight_context,
+        host_memory,
+        spark_engram_commit,
+        Some(catalog),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_with_owners_for_host_with_catalog(
     args: &crate::cli::NativeServeArgs,
     memory: &[(usize, usize)],
     experts: Vec<ExpertCost>,
@@ -666,6 +706,7 @@ fn resolve_with_owners_for_host(
     preweight_context: &[u64],
     host_memory: (u64, u64),
     spark_engram_commit: Option<&cuteafd_core::remote_arena::RemoteArenaDecision>,
+    preloaded_catalog: Option<&cuteafd_loader::OfficialV41Catalog>,
 ) -> Result<Admitted> {
     use families::deepseek_v41::admission::{
         self, live_budgets, production_request, Owner, ProductionInput,
@@ -790,7 +831,14 @@ fn resolve_with_owners_for_host(
     let sparks =
         cuteafd_loader::serving_capacity::spark_memory::runtime_bytes(&args.peers.iter().map(ToString::to_string).collect::<Vec<_>>())?;
     let engram_placement = args.engram_placement.into_mode();
-    let catalog = cuteafd_loader::read_expert_catalog(&args.snapshot)?;
+    let owned_catalog;
+    let catalog = match preloaded_catalog {
+        Some(catalog) => catalog,
+        None => {
+            owned_catalog = cuteafd_loader::read_expert_catalog(&args.snapshot)?;
+            &owned_catalog
+        }
+    };
     let headers = catalog.tensors().iter().map(|tensor| &tensor.metadata).collect::<Vec<_>>();
     let explicit_prefix = match args.prefix.host_cache_bytes {
         crate::shared::prefix::HostBudget::Auto => None,
@@ -1471,8 +1519,8 @@ mod admission_tests {
                         super::super::AdmittedPrefill::resolve(&args)?;
                         super::super::attention_plan(&args)?;
                         embedding_placement(args.embedding_placement, memory[0].1);
-                        resolve_with_owners(&args, &memory, experts.clone(), workspace,
-                            &vec![0; ranks], usize::from(ranks == 2), &fixed, &[], &[], None, &[])
+                        resolve_with_owners_with_catalog(&args, &memory, experts.clone(), workspace,
+                            &vec![0; ranks], usize::from(ranks == 2), &fixed, &[], &[], None, &[], &catalog)
                     })?;
                     assert!(admitted.placement.pool_tokens >= 262_144);
                     if let Some(pool) = pool_tokens.filter(|&n| n > 0) {
@@ -1501,13 +1549,13 @@ mod admission_tests {
                     }
                     let over = [Demand::new(0, Category::Staging, "synthetic load overflow",
                         (80 << 30) + 1, Basis::Exact)];
-                    assert!(resolve_with_owners(&args, &memory, experts.clone(), workspace,
-                        &vec![0; ranks], usize::from(ranks == 2), &fixed, &[], &over, None, &[]).is_err());
+                    assert!(resolve_with_owners_with_catalog(&args, &memory, experts.clone(), workspace,
+                        &vec![0; ranks], usize::from(ranks == 2), &fixed, &[], &over, None, &[], &catalog).is_err());
                     let mut missing_owner = fixed.clone();
                     missing_owner.push(Demand::new(0, Category::Workspace,
                         "synthetic owner overflow", 80 << 30, Basis::Exact));
-                    assert!(resolve_with_owners(&args, &memory, experts.clone(), workspace,
-                        &vec![0; ranks], usize::from(ranks == 2), &missing_owner, &[], &[], None, &[]).is_err());
+                    assert!(resolve_with_owners_with_catalog(&args, &memory, experts.clone(), workspace,
+                        &vec![0; ranks], usize::from(ranks == 2), &missing_owner, &[], &[], None, &[], &catalog).is_err());
                 }
             }
         }
@@ -2083,10 +2131,14 @@ mod admission_tests {
         // 1. 6 spacious Sparks (~121 GiB each) + explicit ENGRAM_PLACEMENT=spark -> BOTH
         //    remote-arena/kv (FIRST, floored <= quota) and remote-arena/engram (SECOND) fit!
         let mut spark6_args = args(dir.path());
+        let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
+        let resolve_cached = |a: &crate::cli::NativeServeArgs| {
+            resolve_with_owners_with_catalog(a, &memory, no_experts(), 0, &[0], 0, &[], &[], &[], None, &[], &catalog)
+        };
         spark6_args.peers = six_peers.clone();
         spark6_args.rtx_expert_layers = LocalLayers::Count(0);
         spark6_args.engram_placement = EngramPlacementArg::Spark;
-        let admitted_spark = resolve(&spark6_args, &memory, no_experts(), 0, &[0], 0, None)?;
+        let admitted_spark = resolve_cached(&spark6_args)?;
         assert_eq!(admitted_spark.host.engram_decision.resolved, ResolvedEngramPlacement::Spark);
         assert!(admitted_spark.host.spark_engram_active);
         assert_eq!(admitted_spark.host.mapped.preloaded_bytes, 0);
@@ -2113,7 +2165,7 @@ mod admission_tests {
         let mut spark1_args = args(dir.path());
         spark1_args.rtx_expert_layers = LocalLayers::Count(0);
         spark1_args.engram_placement = EngramPlacementArg::Spark;
-        let err = resolve(&spark1_args, &memory, no_experts(), 0, &[0], 0, None)
+        let err = resolve_cached(&spark1_args)
             .err()
             .expect("ENGRAM_PLACEMENT=spark on 1 Spark must fail closed");
         let msg = format!("{err:#}");
@@ -2140,7 +2192,6 @@ mod admission_tests {
                     4096,
                     REMOTE_ARENA_STRIPE_BYTES as u64,
                 )?;
-            let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
             let dummy = [128u64 << 30; 6];
             let spark_layers: Vec<usize> = (0..40).collect();
             let spark_io = spark_model(
@@ -2180,7 +2231,7 @@ mod admission_tests {
                 a
             };
             let tight_spark = make_tight_spark();
-            let err = resolve(&tight_spark, &memory, no_experts(), 0, &[0], 0, None)
+            let err = resolve_cached(&tight_spark)
                 .err()
                 .expect("tight Spark cap after 32 GiB HostCache must refuse ENGRAM_PLACEMENT=spark");
             let msg = format!("{err:#}");
@@ -2193,7 +2244,7 @@ mod admission_tests {
             // tight cap can admit BOTH 32 GiB HostCache and Remote Engram after refinement.
             let mut auto_onboard_spark = make_tight_spark();
             auto_onboard_spark.rtx_expert_layers = LocalLayers::Auto;
-            let refined = resolve(&auto_onboard_spark, &memory, no_experts(), 0, &[0], 0, None)?;
+            let refined = resolve_cached(&auto_onboard_spark)?;
             assert_eq!(refined.host.engram_decision.resolved, ResolvedEngramPlacement::Spark);
             assert!(refined.host.spark_engram_active);
             let refined_plan = refined.host.spark_remote_arena_plan.as_ref().unwrap();
@@ -2203,7 +2254,7 @@ mod admission_tests {
             // Disabling HostCache on the exact same tight cap allows Engram to succeed!
             let mut zero_kv = make_tight_spark();
             zero_kv.prefix.host_cache_bytes = HostBudget::Bytes(0);
-            let ok = resolve(&zero_kv, &memory, no_experts(), 0, &[0], 0, None)?;
+            let ok = resolve_cached(&zero_kv)?;
             assert_eq!(ok.host.engram_decision.resolved, ResolvedEngramPlacement::Spark);
             assert!(ok.host.spark_engram_active);
             let zero_plan = ok.host.spark_remote_arena_plan.as_ref().unwrap();
@@ -2215,7 +2266,7 @@ mod admission_tests {
             let mut tight_auto = tight_spark;
             tight_auto.engram_placement = EngramPlacementArg::Auto;
             let commit = RemoteArenaDecision::Commit;
-            let auto_ok = resolve_with_owners_for_host(
+            let auto_ok = resolve_with_owners_for_host_with_catalog(
                 &tight_auto,
                 &memory,
                 no_experts(),
@@ -2229,6 +2280,7 @@ mod admission_tests {
                 &[],
                 (128u64 << 30, 120u64 << 30),
                 Some(&commit),
+                Some(&catalog),
             )?;
             assert_eq!(auto_ok.host.engram_decision.resolved, ResolvedEngramPlacement::Local);
             assert!(!auto_ok.host.spark_engram_active);
@@ -2250,7 +2302,7 @@ mod admission_tests {
             duplicate_ranks: vec![],
             mismatched_ranks: vec![],
         };
-        let abort_err = resolve_with_owners_for_host(
+        let abort_err = resolve_with_owners_for_host_with_catalog(
             &spark6_args,
             &memory,
             no_experts(),
@@ -2264,6 +2316,7 @@ mod admission_tests {
             &[],
             (1u64 << 40, 1u64 << 40),
             Some(&aborted),
+            Some(&catalog),
         )
         .err()
         .expect("aborted two-phase commit must fail closed for ENGRAM_PLACEMENT=spark");
@@ -2277,7 +2330,7 @@ mod admission_tests {
         warm_args.peers = six_peers.clone();
         warm_args.engram_placement = EngramPlacementArg::Spark;
         warm_args.engram_warm = true;
-        let warm_err = resolve(&warm_args, &memory, no_experts(), 0, &[0], 0, None)
+        let warm_err = resolve_cached(&warm_args)
             .err()
             .expect("ENGRAM_PLACEMENT=spark + ENGRAM_WARM=on must fail closed");
         assert!(warm_err.to_string().contains("ENGRAM_WARM=on"), "{warm_err:#}");
@@ -2285,7 +2338,7 @@ mod admission_tests {
         // 6. Explicit Spark with 0 peers refuses with the peer requirement error.
         let mut zero_peer_args = spark6_args;
         zero_peer_args.peers.clear();
-        let peer_err = resolve(&zero_peer_args, &memory, no_experts(), 0, &[0], 0, None)
+        let peer_err = resolve_cached(&zero_peer_args)
             .err()
             .expect("ENGRAM_PLACEMENT=spark with 0 peers must fail closed");
         assert!(peer_err.to_string().contains("at least one Spark rank"), "{peer_err:#}");
@@ -2303,7 +2356,7 @@ mod admission_tests {
             ok_args.rtx_expert_layers = LocalLayers::Count(0);
             ok_args.mapped_scale_preload_gib = preload_gib;
             ok_args.engram_placement = mode;
-            let admitted = resolve(&ok_args, &memory, no_experts(), 0, &[0], 0, None)?;
+            let admitted = resolve_cached(&ok_args)?;
             assert_eq!(admitted.host.engram_decision.resolved, ResolvedEngramPlacement::Local);
             assert_eq!(
                 admitted.host.spark_engram_active,
@@ -2320,7 +2373,7 @@ mod admission_tests {
         preloaded_auto.rtx_expert_layers = LocalLayers::Count(0);
         preloaded_auto.mapped_scale_preload_gib = 256.0;
         preloaded_auto.engram_placement = EngramPlacementArg::Auto;
-        let preloaded_ok = resolve_with_owners_for_host(
+        let preloaded_ok = resolve_with_owners_for_host_with_catalog(
             &preloaded_auto,
             &memory,
             no_experts(),
@@ -2334,6 +2387,7 @@ mod admission_tests {
             &[],
             (1u64 << 40, 1u64 << 40),
             Some(&commit),
+            Some(&catalog),
         )?;
         assert_eq!(preloaded_ok.host.engram_decision.resolved, ResolvedEngramPlacement::Local);
         assert!(!preloaded_ok.host.spark_engram_active);
@@ -2346,7 +2400,7 @@ mod admission_tests {
         unpreloaded_auto.peers = six_peers;
         unpreloaded_auto.rtx_expert_layers = LocalLayers::Count(0);
         unpreloaded_auto.engram_placement = EngramPlacementArg::Auto;
-        let unpreloaded_ok = resolve_with_owners_for_host(
+        let unpreloaded_ok = resolve_with_owners_for_host_with_catalog(
             &unpreloaded_auto,
             &memory,
             no_experts(),
@@ -2360,13 +2414,13 @@ mod admission_tests {
             &[],
             (128u64 << 30, 120u64 << 30),
             Some(&commit),
+            Some(&catalog),
         )?;
         assert_eq!(unpreloaded_ok.host.engram_decision.resolved, ResolvedEngramPlacement::Spark);
         assert!(unpreloaded_ok.host.spark_engram_active);
 
         // Non-SparkNest tempdir snapshot now plans the live CoordinatorRdmaWrite fallback
         // cleanly (since ENGRAM_FILL RDMA rank targets and registered staging are wired end-to-end).
-        let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
         unpreloaded_auto.prefill_batch_tokens = 256;
         unpreloaded_auto.prefill_waves = 2;
         let planned = plan_sparks(&unpreloaded_auto, &catalog, 0, 256, true, false)?

@@ -308,9 +308,11 @@ pub fn read_projections(
         .filter_map(|name| name.strip_suffix(".trellis"))
         .filter(|stem| !loaded.contains(stem)).collect::<std::collections::BTreeSet<_>>();
     let mut shards = BTreeMap::<&str, std::collections::BTreeSet<&str>>::new();
-    for (name, shard) in &checkpoint.weight_map {
-        if missing.contains(format::split_stem(name).0) {
-            shards.entry(shard).or_default().insert(name);
+    if !missing.is_empty() {
+        for (name, shard) in &checkpoint.weight_map {
+            if missing.contains(format::split_stem(name).0) {
+                shards.entry(shard).or_default().insert(name);
+            }
         }
     }
     for (shard, mut names) in shards {

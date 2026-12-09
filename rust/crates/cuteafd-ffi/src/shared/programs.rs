@@ -349,6 +349,11 @@ impl<'a> Programs<'a> {
         self.attach(manifest, None)
     }
 
+    /// [`Self::with_manifest_for_sms`] for a raw manifest the caller has already read and checked.
+    pub fn with_manifest_value_for_sms(self, manifest: serde_json::Value, sms: usize) -> Result<Self> {
+        self.attach(manifest, Some(sms))
+    }
+
     /// Attach only an already header-admitted, exact active program inventory.
     /// The union manifest must still describe the linked native table's complete
     /// name set; unrelated metadata is not selected or interpreted. Retaining

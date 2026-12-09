@@ -6,6 +6,12 @@ use sha2::{Digest, Sha256};
 /// Templates live with the test executables, so removing the task's Cargo target
 /// also removes every cached header; no user cache or checkpoint is consulted.
 pub(super) fn snapshot(destination: &Path, key: &str, build: impl FnOnce(&Path)) {
+    snapshot_with_source(destination, key, &[], build);
+}
+
+/// Like [`snapshot`], also hashing caller-supplied source bytes (typically `include_bytes!(...)`)
+/// so changes to a family's synthetic fixture builder automatically invalidate its cached template.
+pub fn snapshot_with_source(destination: &Path, key: &str, source_bytes: &[u8], build: impl FnOnce(&Path)) {
     if !cfg!(any(test, feature = "test-support")) {
         build(destination);
         return;
@@ -25,6 +31,8 @@ pub(super) fn snapshot(destination: &Path, key: &str, build: impl FnOnce(&Path))
         source.finalize().into()
     });
     hash.update(*SOURCE_HASH);
+    hash.update(source_bytes);
+    hash.update(b"\0");
     hash.update(key.as_bytes());
     let key = format!("{:x}", hash.finalize());
     let ready = root.join(&key);

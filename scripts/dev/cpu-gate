@@ -2478,6 +2478,14 @@ def scripts(source, root, args, env):
     env['PATH'] = os.pathsep.join([str(tools), env['PATH']]) if env.get('PATH') else str(tools)
     # Launch helpers that look for a Python try this one first.
     env['CUTEAFD_TEST_PYTHON'] = str(python)
+    # Prevent BLAS/OpenMP thread oversubscription under pytest-xdist workers.
+    env.update(
+        OMP_NUM_THREADS='1',
+        OPENBLAS_NUM_THREADS='1',
+        MKL_NUM_THREADS='1',
+        VECLIB_MAXIMUM_THREADS='1',
+        NUMEXPR_NUM_THREADS='1',
+    )
     test_log = private_logs(root) / 'pytest.log'
     log(f"scripts: pytest ({python}, {getattr(args, 'pytest_jobs', 16)} workers)")
     cmd = ['nice', '-n', '19', str(python), '-m', 'pytest', '-q', '-p', 'no:cacheprovider', '--basetemp',
@@ -2804,21 +2812,26 @@ def _run_side_phase_b(side, lease):
             out.append(run_benches_tests(source, root, args, side['benches_prepared']))
         return out
 
-    def python_suites():
-        out = []
-        if args.scripts:
-            out.append(scripts(source, root, args, side['script_env']))
-        if getattr(args, 'mcq', False):
-            out.append(mcq(source, root, args, side['script_env'],
-                           legacy_base_head=side['head'] if side.get('owned', False) else None))
-        return out
-
-    with ThreadPoolExecutor(max_workers=1 if getattr(args, 'jobs', 2) == 1 else 2) as pool:
+    with ThreadPoolExecutor(max_workers=1 if getattr(args, 'jobs', 2) == 1 else 3) as pool:
         rust = pool.submit(rust_suites) if (args.cargo or args.benches) else None
-        python = pool.submit(python_suites) if (args.scripts or getattr(args, 'mcq', False)) else None
+        script_job = pool.submit(scripts, source, root, args, side['script_env']) if args.scripts else None
+        mcq_job = (
+            pool.submit(
+                mcq,
+                source,
+                root,
+                args,
+                side['script_env'],
+                legacy_base_head=side['head'] if side.get('owned', False) else None,
+            )
+            if getattr(args, 'mcq', False)
+            else None
+        )
         suites = rust.result() if rust is not None else []
-        if python is not None:
-            suites.extend(python.result())
+        if script_job is not None:
+            suites.append(script_job.result())
+        if mcq_job is not None:
+            suites.append(mcq_job.result())
     return _finalize_side(source, root, side['head'], side['run_tmp'], suites,
                           side['scrubbed_env'], held, side['placement'], lease, phase_a_failed=False,
                           owned=side.get('owned', False))

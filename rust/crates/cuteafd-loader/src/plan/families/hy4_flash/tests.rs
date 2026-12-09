@@ -140,6 +140,12 @@ fn hy4_flash_activation_clamps_routed_experts_only() {
 pub(crate) fn concurrency_matrix_snapshot() -> (tempfile::TempDir, std::path::PathBuf) {
     use crate::plan::testing::{t, write_snapshot, Tensor};
 
+    let dir = tempfile::tempdir().unwrap();
+    crate::plan::testing::snapshot_with_source(
+        dir.path(),
+        "hy4f-concurrency-matrix-v1",
+        include_bytes!("tests.rs"),
+        |dest| {
     let mut cfg: serde_json::Value = serde_json::from_str(r#"{
         "model_type": "hy_v4_flash",
         "architectures": ["HYV4FlashForConditionalGeneration"],
@@ -324,7 +330,6 @@ pub(crate) fn concurrency_matrix_snapshot() -> (tempfile::TempDir, std::path::Pa
         }
     }
 
-    let dir = tempfile::tempdir().unwrap();
     let mut non_engram = Vec::with_capacity(tensors.len());
     let mut weight_map = serde_json::Map::new();
     for tensor in tensors {
@@ -336,16 +341,16 @@ pub(crate) fn concurrency_matrix_snapshot() -> (tempfile::TempDir, std::path::Pa
                 .and_then(|s| s.parse().ok())
                 .unwrap();
             let shard = format!("engram-bf16-layer-{layer:02}.safetensors");
-            crate::plan::testing::write_safetensors(&dir.path().join(&shard), std::slice::from_ref(&tensor));
+            crate::plan::testing::write_safetensors(&dest.join(&shard), std::slice::from_ref(&tensor));
             weight_map.insert(tensor.0, serde_json::json!(shard));
         } else {
             weight_map.insert(tensor.0.clone(), serde_json::json!("model-00001-of-00001.safetensors"));
             non_engram.push(tensor);
         }
     }
-    write_snapshot(dir.path(), &cfg, &non_engram, None);
+    write_snapshot(dest, &cfg, &non_engram, None);
     let idx_bytes = serde_json::to_vec(&serde_json::json!({"weight_map": weight_map})).unwrap();
-    std::fs::write(dir.path().join("model.safetensors.index.json"), &idx_bytes).unwrap();
+    std::fs::write(dest.join("model.safetensors.index.json"), &idx_bytes).unwrap();
     let mut tensor_storage = serde_json::Map::new();
     for layer in parsed.routed_layers() {
         let base = format!("model.layers.{layer}");
@@ -377,8 +382,8 @@ pub(crate) fn concurrency_matrix_snapshot() -> (tempfile::TempDir, std::path::Pa
     quant_cfg.insert("lm_head".to_string(), serde_json::json!(false));
     quant_cfg.insert("tensor_storage".to_string(), serde_json::Value::Object(tensor_storage));
     let quant_bytes = serde_json::to_vec(&serde_json::Value::Object(quant_cfg)).unwrap();
-    std::fs::write(dir.path().join("quantize_config.json"), &quant_bytes).unwrap();
-    let cfg_bytes = std::fs::read(dir.path().join("config.json")).unwrap();
+    std::fs::write(dest.join("quantize_config.json"), &quant_bytes).unwrap();
+    let cfg_bytes = std::fs::read(dest.join("config.json")).unwrap();
     {
         use sha2::{Digest, Sha256};
         let core_tensor = "model.layers.0.self_attn.q_a_proj.weight";
@@ -408,9 +413,9 @@ pub(crate) fn concurrency_matrix_snapshot() -> (tempfile::TempDir, std::path::Pa
         let k8_idx_bytes = idx_bytes.clone();
         let k8_cfg_bytes = cfg_bytes.clone();
         let k8_quant_bytes = quant_bytes.clone();
-        std::fs::write(dir.path().join("model.k8.safetensors.index.json"), &k8_idx_bytes).unwrap();
-        std::fs::write(dir.path().join("config.k8.json"), &k8_cfg_bytes).unwrap();
-        std::fs::write(dir.path().join("quantize_config.k8.json"), &k8_quant_bytes).unwrap();
+        std::fs::write(dest.join("model.k8.safetensors.index.json"), &k8_idx_bytes).unwrap();
+        std::fs::write(dest.join("config.k8.json"), &k8_cfg_bytes).unwrap();
+        std::fs::write(dest.join("quantize_config.k8.json"), &k8_quant_bytes).unwrap();
         let mut k8_metas = std::collections::BTreeMap::new();
         k8_metas.insert("config.k8.json".to_string(), format!("{:x}", Sha256::digest(&k8_cfg_bytes)));
         k8_metas.insert(
@@ -486,11 +491,13 @@ pub(crate) fn concurrency_matrix_snapshot() -> (tempfile::TempDir, std::path::Pa
             "exl3_codebook": {"name": "mul1", "multiplier": 2212286765u64},
         });
         std::fs::write(
-            dir.path().join(crate::plan::checkpoint::mc::MC_MANIFEST),
+            dest.join(crate::plan::checkpoint::mc::MC_MANIFEST),
             serde_json::to_vec(&manifest_mc).unwrap(),
         )
         .unwrap();
     }
+        },
+    );
     let manifest = dir.path().join("share/PROGRAMS.json");
     std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
     let mut default_programs = std::collections::BTreeMap::new();

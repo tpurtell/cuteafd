@@ -13,9 +13,12 @@ use serde_json::{json, Value};
 
 const PRECISIONS: [AttentionPrecision; 2] = [AttentionPrecision::Fp8, AttentionPrecision::Bf16];
 
-fn published() -> Value {
-    let path = cuteafd_core::paths::placement_inputs_manifest().expect("published placement inputs path");
-    serde_json::from_slice(&std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))).unwrap()
+fn published() -> &'static Value {
+    static PUBLISHED: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    PUBLISHED.get_or_init(|| {
+        let path = cuteafd_core::paths::placement_inputs_manifest().expect("published placement inputs path");
+        serde_json::from_slice(&std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))).unwrap()
+    })
 }
 
 fn raw(manifest: &Value) -> RawManifest {
@@ -218,11 +221,26 @@ fn assert_same_result(new: Planned, old: Planned, marker: Option<MlaKvLayout>, c
 }
 
 /// `manifest` with `entry`'s card plans replaced by `value`.
-fn with_card_plans(manifest: &Value, entry: &str, value: &Value) -> Value {
-    let mut manifest = manifest.clone();
-    let program = manifest["programs"].as_array_mut().unwrap().iter_mut().find(|p| name(p) == entry);
-    program.unwrap_or_else(|| panic!("no program {entry}")).as_object_mut().unwrap().insert("card_plans".into(), value.clone());
-    manifest
+fn with_card_plans_mut<R>(manifest: &mut Value, entry: &str, value: Value, f: impl FnOnce(&Value) -> R) -> R {
+    let index = manifest["programs"].as_array().unwrap().iter().position(|p| name(p) == entry)
+        .unwrap_or_else(|| panic!("no program {entry}"));
+    let previous = manifest["programs"][index].as_object_mut().unwrap().insert("card_plans".into(), value);
+    let out = f(manifest);
+    let map = manifest["programs"][index].as_object_mut().unwrap();
+    match previous {
+        Some(orig) => { map.insert("card_plans".into(), orig); }
+        None => { map.shift_remove("card_plans"); }
+    }
+    out
+}
+
+fn parity_workers(items: usize) -> usize {
+    if let Ok(raw) = std::env::var("RUST_TEST_THREADS") {
+        if let Ok(n) = raw.trim().parse::<usize>() {
+            if n > 0 { return n.min(8).min(items.max(1)); }
+        }
+    }
+    std::thread::available_parallelism().map_or(4, |n| n.get().clamp(1, 8)).min(items.max(1))
 }
 
 /// The programs whose attention plan a launch of `family` selects.
@@ -482,26 +500,50 @@ fn named_bad_card_plans_give_the_results_written_here() {
         ("unrelated", "ml4_draft_producer_m64", BF16, Some("ml4_draft_producer_m64")),
         ("unrelated", "glmf_sparse_mla_decode_kvi8_m64", BF16, Some("glmf_sparse_mla_decode_kvi8_m64")),
     ];
-    let manifest = with_constructed_records(&published());
+    let manifest = with_constructed_records(published());
     let plan = AttentionReductionPlan::new(64, Some(5), None).unwrap();
-    let (mut checked, mut failures) = (0, Vec::new());
-    for (case, (group, entry, precision, expected)) in CASES.into_iter().enumerate() {
-        let value = if case % 2 == 0 { Value::Null } else { json!("not a list") };
-        let family = if entry.starts_with("ml4") { "mistral_large4" } else { "glm5_flash" };
-        let sms = if case % 2 == 0 { 170 } else { 188 };
-        let broken = with_card_plans(&manifest, entry, &value);
-        let raw = raw(&broken);
-        checked += 1;
-        if let Err(error) = check_fp8(&raw, &broken, family, precision, sms, plan, expected) {
-            failures.push(format!("{group}: {entry} = {value}, {family} FP8, {precision}, {sms} SMs: {error}"));
+    let workers = parity_workers(CASES.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let checked = std::sync::atomic::AtomicUsize::new(0);
+    let failures = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers).map(|_| {
+            let mut local = manifest.clone();
+            let next = &next;
+            let checked = &checked;
+            let failures = &failures;
+            scope.spawn(move || loop {
+                let case = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if case >= CASES.len() { break; }
+                let (group, entry, precision, expected) = CASES[case];
+                let value = if case % 2 == 0 { Value::Null } else { json!("not a list") };
+                let family = if entry.starts_with("ml4") { "mistral_large4" } else { "glm5_flash" };
+                let sms = if case % 2 == 0 { 170 } else { 188 };
+                let value_label = value.to_string();
+                let res = with_card_plans_mut(&mut local, entry, value, |broken| {
+                    let raw = raw(broken);
+                    check_fp8(&raw, broken, family, precision, sms, plan, expected)
+                });
+                checked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if let Err(error) = res {
+                    failures.lock().unwrap().push(format!("{group}: {entry} = {value_label}, {family} FP8, {precision}, {sms} SMs: {error}"));
+                }
+            })
+        }).collect();
+        for h in handles {
+            if let Err(payload) = h.join() { std::panic::resume_unwind(payload); }
         }
-    }
+    });
+    let checked = checked.load(std::sync::atomic::Ordering::Relaxed);
+    let failures = failures.into_inner().unwrap();
     assert_eq!(checked, CASES.len());
     assert!(failures.is_empty(), "{} of {checked} cases failed:\n{}", failures.len(), failures.join("\n"));
+    let mut manifest = manifest;
     let entry = "ml4_sparse_mla_decode_m64";
     for (value, sms) in [(Value::Null, 188), (json!("not a list"), 170)] {
-        let broken = with_card_plans(&manifest, entry, &value);
-        check_fp8(&raw(&broken), &broken, "mistral_large4", FP8, sms, plan, Some(entry)).unwrap();
+        with_card_plans_mut(&mut manifest, entry, value, |broken| {
+            check_fp8(&raw(broken), broken, "mistral_large4", FP8, sms, plan, Some(entry)).unwrap();
+        });
     }
 }
 
@@ -516,24 +558,25 @@ fn a_bad_attention_recipe_stops_only_its_own_family() {
         ("glm_sparse_mla_decode_m64", [("glm5_flash", None), ("glm5", BAD), ("mistral_large4", None)]),
         ("ml4_sparse_mla_decode_m64", [("glm5_flash", None), ("glm5", None), ("mistral_large4", BAD)]),
     ];
-    let published = published();
+    let mut manifest = published().clone();
     let plan = AttentionReductionPlan::new(64, Some(5), None).unwrap();
     let mut failures = Vec::new();
     for (entry, families) in CASES {
-        let program = published["programs"].as_array().unwrap().iter().find(|p| name(p) == entry).unwrap();
+        let program = manifest["programs"].as_array().unwrap().iter().find(|p| name(p) == entry).unwrap();
         let mut plans = program["card_plans"].clone();
         for card in plans.as_array_mut().unwrap() { card["geometry"]["attention_plan_scratch"] = json!("broken"); }
-        let broken = with_card_plans(&published, entry, &plans);
-        let raw = raw(&broken);
-        for (family, expected) in families {
-            for sms in [170, 188] {
-                let selected = launch_manifest(&raw, LaunchPrograms { family, record: Fp8, precision: AttentionPrecision::Fp8 }).unwrap();
-                let keep = |name: &str| family_keeps(family, name);
-                let found = same_result(new_calls(&selected, sms, plan, keep),
-                    old_calls(&broken, AttentionPrecision::Fp8, sms, plan, keep), (family == "glm5_flash").then_some(Fp8));
-                if found != Ok(expected.map(str::to_owned)) { failures.push(format!("{entry}, {family}, {sms} SMs: {found:?}")); }
+        with_card_plans_mut(&mut manifest, entry, plans, |broken| {
+            let raw = raw(broken);
+            for (family, expected) in families {
+                for sms in [170, 188] {
+                    let selected = launch_manifest(&raw, LaunchPrograms { family, record: Fp8, precision: AttentionPrecision::Fp8 }).unwrap();
+                    let keep = |name: &str| family_keeps(family, name);
+                    let found = same_result(new_calls(&selected, sms, plan, keep),
+                        old_calls(broken, AttentionPrecision::Fp8, sms, plan, keep), (family == "glm5_flash").then_some(Fp8));
+                    if found != Ok(expected.map(str::to_owned)) { failures.push(format!("{entry}, {family}, {sms} SMs: {found:?}")); }
+                }
             }
-        }
+        });
     }
     assert!(failures.is_empty(), "{} wrong results:\n{}", failures.len(), failures.join("\n"));
 }
@@ -542,23 +585,24 @@ fn a_bad_attention_recipe_stops_only_its_own_family() {
 /// so only reading that plan's scratch can refuse it, even when a launch uses the other card.
 #[test]
 fn bad_scratch_on_either_card_is_refused_on_both() {
-    let manifest = with_constructed_records(&published());
+    let mut manifest = with_constructed_records(published());
     let plan = AttentionReductionPlan::new(64, Some(5), None).unwrap();
     let (mut checked, mut failures) = (0, Vec::new());
     for (entry, family) in [("glmf_sparse_mla_decode_m64", "glm5_flash"), ("ml4_sparse_mla_decode_m64", "mistral_large4")] {
-        let program = manifest["programs"].as_array().unwrap().iter().find(|p| name(p) == entry).unwrap();
+        let base_plans = manifest["programs"].as_array().unwrap().iter().find(|p| name(p) == entry).unwrap()["card_plans"].clone();
         for bad in [170, 188] {
-            let mut plans = program["card_plans"].clone();
+            let mut plans = base_plans.clone();
             let card = plans.as_array_mut().unwrap().iter_mut().find(|plan| plan["sm_count"] == bad).unwrap();
             card["scratch_bytes_at_capacity"]["scratch"] = json!(-1);
-            let broken = with_card_plans(&manifest, entry, &plans);
-            let raw = raw(&broken);
-            for sms in [170, 188] {
-                checked += 1;
-                if let Err(error) = check_fp8(&raw, &broken, family, AttentionPrecision::Fp8, sms, plan, Some(entry)) {
-                    failures.push(format!("{entry}, bad {bad}-SM plan, {sms}-SM launch: {error}"));
+            with_card_plans_mut(&mut manifest, entry, plans, |broken| {
+                let raw = raw(broken);
+                for sms in [170, 188] {
+                    checked += 1;
+                    if let Err(error) = check_fp8(&raw, broken, family, AttentionPrecision::Fp8, sms, plan, Some(entry)) {
+                        failures.push(format!("{entry}, bad {bad}-SM plan, {sms}-SM launch: {error}"));
+                    }
                 }
-            }
+            });
         }
     }
     assert_eq!(checked, 2 * 2 * 2);

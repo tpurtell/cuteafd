@@ -371,26 +371,29 @@ mod tests {
     fn cold_mc_views_charge_selected_core_backing_once() -> Result<()> {
         use cuteafd_loader::plan::{testing, checkpoint::{CheckpointView, CoreView},
             families::step5::{Config, exl3}};
-        let root = tempfile::tempdir()?;
-        testing::write_step5_exl3_snapshot(root.path());
-        let source = Checkpoint::open(root.path())?;
-        let cfg = Config::parse(&source)?;
-        let tensors = source.tensors.iter().map(|t| (t.meta.name.clone(),
-            match t.meta.dtype {
-                cuteafd_core::DType::Bf16 => "BF16", cuteafd_core::DType::F16 => "F16",
-                cuteafd_core::DType::F32 => "F32", cuteafd_core::DType::I16 => "I16",
-                cuteafd_core::DType::I32 => "I32", cuteafd_core::DType::U8 => "U8",
-                _ => panic!("fixture dtype"),
-            }, t.meta.shape.clone())).collect::<Vec<_>>();
-        let target = exl3::expected(&cfg).into_iter().filter(|(name, _)|
-            name == "lm_head.weight" || name.strip_prefix("model.layers.")
-                .and_then(|s| s.split('.').next()).and_then(|s| s.parse::<usize>().ok())
-                .is_some_and(|layer| layer < cfg.layers)).collect();
         let mc = tempfile::tempdir()?;
-        testing::write_mc_snapshot(mc.path(), &source.config, &tensors, &target);
+        testing::snapshot_with_source(mc.path(), "step5-chain-mc-v1", include_bytes!("chain.rs"), |dest| {
+            let root = tempfile::tempdir().unwrap();
+            testing::write_step5_exl3_snapshot(root.path());
+            let source = Checkpoint::open(root.path()).unwrap();
+            let cfg = Config::parse(&source).unwrap();
+            let tensors = source.tensors.iter().map(|t| (t.meta.name.clone(),
+                match t.meta.dtype {
+                    cuteafd_core::DType::Bf16 => "BF16", cuteafd_core::DType::F16 => "F16",
+                    cuteafd_core::DType::F32 => "F32", cuteafd_core::DType::I16 => "I16",
+                    cuteafd_core::DType::I32 => "I32", cuteafd_core::DType::U8 => "U8",
+                    _ => panic!("fixture dtype"),
+                }, t.meta.shape.clone())).collect::<Vec<_>>();
+            let target = exl3::expected(&cfg).into_iter().filter(|(name, _)|
+                name == "lm_head.weight" || name.strip_prefix("model.layers.")
+                    .and_then(|s| s.split('.').next()).and_then(|s| s.parse::<usize>().ok())
+                    .is_some_and(|layer| layer < cfg.layers)).collect();
+            testing::write_mc_snapshot(dest, &source.config, &tensors, &target);
+        });
         let mut charges = Vec::new();
         for view in [CoreView::Original, CoreView::K8Compact] {
             let checkpoint = Checkpoint::open_view(&CheckpointView::select(mc.path(), view)?)?;
+            let cfg = Config::parse(&checkpoint)?;
             let contract = CoordinatorContract::from_checkpoint(&checkpoint)?;
             let layout = RankWeightLayout::from_checkpoint(&checkpoint, 0, 1)?;
             let arena = weight_layout(&layout, &contract.rope_tables, 0, cfg.layers, true)?;

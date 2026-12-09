@@ -570,8 +570,22 @@ mod tests {
     /// One row of integer test data, different for each case, rank, page, segment (layer and part) and row.
     fn integer_row(case: &str, rank: usize, page: usize, segment: usize, row: usize, bytes: usize) -> Vec<u8> {
         use sha2::{Digest, Sha256};
-        (0..bytes.div_ceil(32)).flat_map(|block| Sha256::digest(
-            format!("{case}/{rank}/{page}/{segment}/{row}/{block}").as_bytes()).to_vec()).take(bytes).collect()
+        use std::fmt::Write;
+        let mut base = Sha256::new();
+        let prefix = format!("{case}/{rank}/{page}/{segment}/{row}/");
+        base.update(prefix.as_bytes());
+        let mut out = Vec::with_capacity(bytes);
+        let mut block_str = String::with_capacity(12);
+        for block in 0..bytes.div_ceil(32) {
+            block_str.clear();
+            let _ = write!(&mut block_str, "{block}");
+            let mut hasher = base.clone();
+            hasher.update(block_str.as_bytes());
+            let digest = hasher.finalize();
+            let take = (bytes - out.len()).min(digest.len());
+            out.extend_from_slice(&digest[..take]);
+        }
+        out
     }
 
     fn host_spill_roundtrip(indexer: bool) -> Result<()> {
@@ -582,6 +596,8 @@ mod tests {
         use cuteafd_core::{KvRecords, KvSplit, MlaKvLayout, PrefixIdentity};
 
         const INTEGER: [MlaKvLayout; 4] = [MlaKvLayout::I8, MlaKvLayout::I8RopeI8, MlaKvLayout::I4, MlaKvLayout::I4RopeI8];
+        let fixture = Fixture::build_for_tests()?;
+        let base_cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
         // The first 128 bytes of every integer record and index key row, over all cases.
         let mut all_rows = std::collections::BTreeSet::<Vec<u8>>::new();
         for (ranks, attention, context, cache_format) in [
@@ -603,10 +619,9 @@ mod tests {
             };
             let sizes = record.map(|record| if indexer { vec![record, 128, 4] } else { vec![record] });
             let case = format!("{cache_format}/{indexer}/{ranks}/{attention:?}");
-            let fixture = Fixture::build_for_tests()?;
             let library = fixture.load()?;
             fixture.immediate_copies(&library)?;
-            let mut cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+            let mut cfg = base_cfg.clone();
             cfg.layers = 4;
             cfg.attention = vec![KimiAttention::Kda, KimiAttention::Mla, KimiAttention::Mla, KimiAttention::Mla];
             cfg.dense.truncate(4);
@@ -621,7 +636,7 @@ mod tests {
             for layouts in &mut inputs.lane_layouts {
                 for layout in layouts {
                     *layout = super::super::device::LaneLayout::new(
-                        &KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?, inputs.rows, unit, context,
+                        &base_cfg, inputs.rows, unit, context,
                         super::super::device::NativeScratch { kda: 1024, mla: [512, 0, 1024] })?;
                 }
             }
@@ -712,7 +727,12 @@ mod tests {
                 Ok(bytes)
             };
             let fill = |buffer: CuteafdDeviceBuffer, seed: usize| -> Result<Vec<u8>> {
-                let bytes = (0..buffer.bytes).map(|i| (i.wrapping_mul(31) + seed) as u8).collect::<Vec<_>>();
+                let mut bytes = vec![0u8; buffer.bytes];
+                let mut value = seed as u8;
+                for byte in &mut bytes {
+                    *byte = value;
+                    value = value.wrapping_add(31);
+                }
                 library.copy_h2d(buffer, &bytes)?;
                 Ok(bytes)
             };
@@ -941,7 +961,12 @@ mod tests {
                 Ok(bytes)
             };
             let fill = |buffer: CuteafdDeviceBuffer, seed: usize| -> Result<Vec<u8>> {
-                let bytes = (0..buffer.bytes).map(|i| (i.wrapping_mul(31) + seed) as u8).collect::<Vec<_>>();
+                let mut bytes = vec![0u8; buffer.bytes];
+                let mut value = seed as u8;
+                for byte in &mut bytes {
+                    *byte = value;
+                    value = value.wrapping_add(31);
+                }
                 library.copy_h2d(buffer, &bytes)?;
                 Ok(bytes)
             };

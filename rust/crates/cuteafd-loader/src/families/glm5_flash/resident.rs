@@ -132,7 +132,9 @@ pub fn resident_weights_placed(checkpoint: &Checkpoint, cfg: &GlmNextConfig, lay
     }
     let owned = attention == AttentionPlacement::Layers;
     let core = super::core::CoreInventory::from_checkpoint(cfg, checkpoint).map_err(|e| e.to_string())?;
-    let tensor = |name: &str| checkpoint.tensors.iter().find(|t| t.meta.name == name)
+    let by_name: std::collections::HashMap<&str, &crate::plan::checkpoint::CheckpointTensor> =
+        checkpoint.tensors.iter().map(|t| (t.meta.name.as_str(), t)).collect();
+    let tensor = |name: &str| by_name.get(name).copied()
         .ok_or_else(|| format!("GLM Flash resident operand missing: {name}"));
     let elements = |name: &str| -> Result<u64, String> {
         tensor(name)?.meta.shape.iter().try_fold(1u64, |n, &d| n.checked_mul(d as u64)
@@ -275,13 +277,15 @@ pub fn resident_weights_placed(checkpoint: &Checkpoint, cfg: &GlmNextConfig, lay
 
 /// Router operands newly replicated on GPU1 by the TP2 executor, counted before loading.
 pub fn router_replica_bytes(checkpoint: &Checkpoint, cfg: &GlmNextConfig, layers: usize) -> Result<u64, String> {
+    let by_name: std::collections::HashMap<&str, &crate::plan::checkpoint::CheckpointTensor> =
+        checkpoint.tensors.iter().map(|t| (t.meta.name.as_str(), t)).collect();
     let mut bytes = 0u64;
     for layer in 0..layers.min(cfg.layers) {
         if cfg.dense[layer] { continue; }
         let prefix = format!("model.language_model.layers.{layer}.mlp.gate");
         for (suffix, f32) in [("weight", false), ("e_score_correction_bias", true)] {
             let name = format!("{prefix}.{suffix}");
-            let tensor = checkpoint.tensors.iter().find(|t| t.meta.name == name)
+            let tensor = by_name.get(name.as_str()).copied()
                 .ok_or_else(|| format!("GLM Flash router operand missing: {name}"))?;
             let resident = if f32 { tensor.meta.shape.iter().product::<usize>() as u64 * 4 }
                 else { tensor.meta.byte_length };

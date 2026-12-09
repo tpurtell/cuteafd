@@ -410,7 +410,7 @@ fn installed_local_physical_equals_serving(native: bool, manifest: PathBuf,
     let metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)
         .with_context(|| format!("required installed PROGRAMS.json missing: {}", manifest.display()))?)?;
     fixture.register_programs(&library, metadata["programs"].as_array().context("installed programs missing")?)?;
-    let programs = library.programs()?.with_manifest(&manifest)?;
+    let programs = library.programs()?.with_manifest_value(metadata)?;
     let snapshot = installed_snapshot(repo)?;
     let cfg = GlmDsaConfig::read(&snapshot)?;
     let input = plan::PlanInput::open(&snapshot)?;
