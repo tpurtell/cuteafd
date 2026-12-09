@@ -1188,6 +1188,163 @@ mod tests {
         assert!(crate::shared::decode_graph::check_bucket_thresholds(buckets, &drifted).is_err());
         Ok(())
     }
+
+    #[test]
+    fn wide_128_non_fused_k6_and_fitq_core_admits_on_and_fails_closed_on_narrow_or_malformed_twins() -> Result<()> {
+        use crate::shared::decode_graph::{
+            check_bucket_thresholds, resolve_decode_graph_buckets, zero_waste_row_buckets, DecodeGraphBuckets,
+        };
+        use cuteafd_ffi::draft_projection::{DraftProjections, ProjectionOutput};
+        use cuteafd_ffi::native_attention::Fp8Projections;
+        use serde_json::json;
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let wide_rows = super::super::engine::WIDE_DECODE_ROWS;
+        let buckets = zero_waste_row_buckets(wide_rows);
+        assert_eq!(buckets, &[1, 4, 8, 16, 32, 48, 64, 96, 128]);
+        let (k, n) = (256usize, 256usize);
+        let splits = k.div_ceil(1024);
+
+        let mk_input = |live: bool| {
+            let mut ptrs = vec!["input", "suh", "rotated", "input_block_scales"];
+            if live { ptrs.push("live_rows_ptr"); }
+            let mut geom = json!({"features": k, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": 4096});
+            if live { geom["live_rows"] = json!(true); }
+            json!({"name": if live { "dense_trellis_k6_in_live" } else { "dense_trellis_k6_in" },
+                "capacity_rows": 4096,
+                "pointers": ptrs.iter().map(|p| json!({"name": p})).collect::<Vec<_>>(),
+                "scalars": [{"type": "int32"}, {"type": "int32"}], "scratch_bytes_at_capacity": {},
+                "geometry": geom})
+        };
+        let mk_core = |stem: &str, side: usize, bits: usize, codebook: &str, live: bool, cap: usize| {
+            let mut ptrs = vec!["rotated_inputs", "payload", "input_block_scales", "partial", "output"];
+            if live { ptrs.push("live_rows_ptr"); }
+            let mut geom = json!({"abi_version": 1, "input_features": k, "output_features": n,
+                "bits": bits, "codebook": codebook, "sharded_side": side, "rotation_count": 1,
+                "max_rows": cap, "split_k_blocks": 8, "splits": splits, "input_dtype": "bf16",
+                "ctas_per_sm": 4, "decode_route_thresholds": [8, 16, 32, 48]});
+            if live { geom["live_rows"] = json!(true); }
+            json!({"name": format!("dense_trellis_k6_{stem}{}", if live { "_live" } else { "" }),
+                "capacity_rows": cap,
+                "pointers": ptrs.iter().map(|p| json!({"name": p})).collect::<Vec<_>>(),
+                "scalars": [{"type": "int32"}, {"type": "int32"}, {"type": "int32"}],
+                "scratch_bytes_at_capacity": {"partial": cap * splits * n * 4},
+                "geometry": geom})
+        };
+        let mk_output = |live: bool| {
+            let mut ptrs = vec!["input", "svh", "output"];
+            if live { ptrs.push("live_rows_ptr"); }
+            let mut geom = json!({"features": n, "output_dtype": "bf16", "max_rows": 4096});
+            if live { geom["live_rows"] = json!(true); }
+            json!({"name": if live { "dense_trellis_k6_out_live" } else { "dense_trellis_k6_out" },
+                "capacity_rows": 4096,
+                "pointers": ptrs.iter().map(|p| json!({"name": p})).collect::<Vec<_>>(),
+                "scalars": [{"type": "int32"}, {"type": "int32"}], "scratch_bytes_at_capacity": {},
+                "geometry": geom})
+        };
+
+        for (codebook, bits, side) in [("mcg", 6usize, 1usize), ("mul1", 6, 2), ("fitq_t6", 6, 1), ("fitq_t6", 6, 2)] {
+            let stem = format!("wide_{codebook}_s{side}");
+            let policy = json!({
+                "shape": stem, "input_features": k, "output_features": n, "sharded_side": side,
+                "bits": bits, "codebook": codebook, "native_input": "in", "native_program": stem,
+                "output_program": "out",
+            });
+            let full_entries = vec![
+                mk_input(false), mk_core(&stem, side, bits, codebook, false, 4096), mk_output(false),
+                mk_input(true), mk_core(&stem, side, bits, codebook, true, 64), mk_output(true),
+            ];
+            fixture.register_programs(&library, &full_entries)?;
+            let programs = library.programs()?.with_manifest_value(json!({
+                "families": {"dense_trellis_k6": {"abi_version": 1, "row_policies": [policy.clone()]}},
+                "programs": full_entries,
+            }))?;
+
+            let mut projections = BTreeMap::from([(
+                (k, n, side, codebook, bits),
+                Projection::load_geometry_bits_base_only(&programs, k, n, side, bits, codebook, wide_rows, TrellisDType::Bf16)?,
+            )]);
+            // Exact planner/runtime scratch parity at wide 128 rows (zero unexplained bytes).
+            let loaded_layout = ProjectionLayout::new(&projections.values().next().unwrap().program, wide_rows)?;
+            let planned_layout = cuteafd_loader::formats::trellis_core::ProjectionScratchLayout::for_exact_core(
+                k, n, wide_rows, false, codebook, bits,
+            )?;
+            assert_eq!(loaded_layout.extents, planned_layout.extents);
+            assert_eq!(loaded_layout.bytes()?, planned_layout.bytes()?);
+
+            let mut native_fp8 = [Fp8Projections::load_base_only(&programs, &[], wide_rows, ProjectionOutput::Bf16)?];
+            let mut native_bf16 = [DraftProjections::load_with_output_base_only(&programs, &[], wide_rows, ProjectionOutput::Bf16)?];
+            let thresholds = core_projections_thresholds(&projections, &native_bf16, wide_rows)?;
+            assert!(
+                thresholds.iter().any(|t| t.name == "dense_trellis" && t.skinny_rows == 64),
+                "{codebook} s{side}: wide 128 thresholds must emit 64, got {thresholds:?}"
+            );
+            // Wide ladder without 64 fails closed; canonical WIDE_ZERO_WASTE_ROW_BUCKETS passes.
+            assert!(check_bucket_thresholds(&[1, 4, 8, 16, 32, 48, 96, 128], &thresholds).is_err());
+
+            let active = resolve_decode_graph_buckets(
+                "glm5",
+                DecodeGraphBuckets::On,
+                true,
+                buckets,
+                || bind_core_live_decode(&mut projections, &mut native_fp8, &mut native_bf16, &programs, 0, wide_rows),
+                |b| {
+                    let mut all = glm_projection_thresholds();
+                    all.extend(thresholds.clone());
+                    check_bucket_thresholds(b, &all)
+                },
+            )?;
+            assert!(active, "{codebook} s{side}: DECODE_ROWS=128 + DECODE_GRAPH_BUCKETS=on must admit cleanly");
+
+            // Fail closed on narrow 32-row twin, malformed 128-row twin, and missing core_live / out_live.
+            for (label, bad_entries, needle) in [
+                ("narrow_32", vec![
+                    mk_input(false), mk_core(&stem, side, bits, codebook, false, 4096), mk_output(false),
+                    mk_input(true), mk_core(&stem, side, bits, codebook, true, 32), mk_output(true),
+                ], "32 below required bucket 128"),
+                ("malformed_128", vec![
+                    mk_input(false), mk_core(&stem, side, bits, codebook, false, 4096), mk_output(false),
+                    mk_input(true), mk_core(&stem, side, bits, codebook, true, 128), mk_output(true),
+                ], "ABI mismatch"),
+                ("missing_core_live", vec![
+                    mk_input(false), mk_core(&stem, side, bits, codebook, false, 4096), mk_output(false),
+                    mk_input(true), mk_output(true),
+                ], &format!("dense_trellis_k6_{stem}_live")),
+                ("missing_out_live", vec![
+                    mk_input(false), mk_core(&stem, side, bits, codebook, false, 4096), mk_output(false),
+                    mk_input(true), mk_core(&stem, side, bits, codebook, true, 64),
+                ], "dense_trellis_k6_out_live"),
+            ] {
+                fixture.register_programs(&library, &bad_entries)?;
+                let bad_progs = library.programs()?.with_manifest_value(json!({
+                    "families": {"dense_trellis_k6": {"abi_version": 1, "row_policies": [policy.clone()]}},
+                    "programs": bad_entries,
+                }))?;
+                let mut bad_proj = BTreeMap::from([(
+                    (k, n, side, codebook, bits),
+                    Projection::load_geometry_bits_base_only(&bad_progs, k, n, side, bits, codebook, wide_rows, TrellisDType::Bf16)?,
+                )]);
+                let mut bad_fp8 = [Fp8Projections::load_base_only(&bad_progs, &[], wide_rows, ProjectionOutput::Bf16)?];
+                let mut bad_bf16 = [DraftProjections::load_with_output_base_only(&bad_progs, &[], wide_rows, ProjectionOutput::Bf16)?];
+                let err = resolve_decode_graph_buckets(
+                    "glm5",
+                    DecodeGraphBuckets::On,
+                    true,
+                    buckets,
+                    || bind_core_live_decode(&mut bad_proj, &mut bad_fp8, &mut bad_bf16, &bad_progs, 0, wide_rows),
+                    |b| {
+                        let mut all = glm_projection_thresholds();
+                        all.extend(thresholds.clone());
+                        check_bucket_thresholds(b, &all)
+                    },
+                ).unwrap_err();
+                let msg = format!("{err:#}");
+                assert!(msg.contains(needle), "{codebook} s{side} {label}: expected {needle:?} in {msg}");
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn book(weights: &CoreWeights<'_>) -> &'static str {

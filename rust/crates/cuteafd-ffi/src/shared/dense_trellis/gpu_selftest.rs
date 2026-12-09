@@ -477,13 +477,13 @@ fn run_standalone_case(
     } else {
         TrellisRoute::Core
     };
-    // Note: `bind_live_striped` automatically requires `output_live` whenever an unfused
-    // `TrellisRoute::Local` core is bound. Only pass `require_output_live = true` for
-    // `side == 2` shapes whose manifest includes a `trellis_output_*_live` twin (so we
-    // also exercise `output_live` / `reduce_output_live`), never for fused-only `side == 1`
-    // shapes (`glmf` `fitq_plain8` fused K8 applies `svh` inside the fused kernel).
+    // Phase 2 public admission: `bind_live` admits wide 65..=128 via Option A2-a two-stripe 64+64.
+    // `bind_live` automatically requires `output_live` whenever an unfused `TrellisRoute::Local`
+    // core is bound. Only pass `require_output_live = true` for `side == 2` shapes whose manifest
+    // includes a `trellis_output_*_live` twin (so we also exercise `output_live` / `reduce_output_live`),
+    // never for fused-only `side == 1` shapes (`glmf` `fitq_plain8` fused K8 applies `svh` inside the fused kernel).
     let has_output_live_twin = programs.contains(&format!("{}_live", policy.output_program));
-    let bind_issues = dispatch.bind_live_striped(
+    let bind_issues = dispatch.bind_live(
         programs,
         route,
         &[64, 96, 128],
@@ -491,31 +491,26 @@ fn run_standalone_case(
     );
     ensure!(
         bind_issues.is_empty(),
-        "{shape_label}: bind_live_striped failed with issues: {bind_issues:?}"
+        "{shape_label}: public bind_live failed with issues: {bind_issues:?}"
     );
     let fused_only = dispatch.has_fused_live() && !dispatch.has_unfused_live();
 
-    // Verify Phase 1 public wide-on gate stays fail-closed for non-fused while striped covers 128.
     ensure!(
-        !TRELLIS_LIVE_WIDE_ADMITTED,
-        "Phase 1 requires TRELLIS_LIVE_WIDE_ADMITTED == false"
+        TRELLIS_LIVE_WIDE_ADMITTED,
+        "Phase 2 requires TRELLIS_LIVE_WIDE_ADMITTED == true"
     );
     if !fused_only {
         ensure!(
-            !dispatch.live_covers(route, 128),
-            "{shape_label}: public live_covers(128) must stay false in Phase 1"
+            dispatch.live_covers(route, 96) && dispatch.live_covers(route, 128),
+            "{shape_label}: public live_covers(96/128) must be true in Phase 2"
         );
         ensure!(
-            dispatch.live_covers_striped(route, 128),
-            "{shape_label}: live_covers_striped(128) must be true"
+            !dispatch.live_covers(route, 129),
+            "{shape_label}: public live_covers(129) must fail closed"
         );
         ensure!(
-            dispatch.live_covers_striped(route, 96),
-            "{shape_label}: live_covers_striped(96) must be true"
-        );
-        ensure!(
-            !dispatch.live_covers_striped(route, 129),
-            "{shape_label}: live_covers_striped(129) must fail closed"
+            dispatch.live_covers_striped(route, 128) && !dispatch.live_covers_striped(route, 129),
+            "{shape_label}: live_covers_striped(128/129) contract violated"
         );
     } else {
         ensure!(
@@ -1262,20 +1257,20 @@ fn run_grouped_case(
     let max_rows = TRELLIS_LIVE_STRIPED_MAX_ROWS;
 
     ensure!(
-        !TRELLIS_LIVE_WIDE_ADMITTED,
-        "Phase 1 requires TRELLIS_LIVE_WIDE_ADMITTED == false"
+        TRELLIS_LIVE_WIDE_ADMITTED,
+        "Phase 2 requires TRELLIS_LIVE_WIDE_ADMITTED == true"
     );
     ensure!(
-        !grouped.live_covers(128),
-        "{shape_label}: public grouped.live_covers(128) must stay false in Phase 1"
+        grouped.live_covers(96) && grouped.live_covers(128),
+        "{shape_label}: public grouped.live_covers(96/128) must be true in Phase 2"
     );
     ensure!(
-        grouped.live_covers_striped(128),
-        "{shape_label}: grouped.live_covers_striped(128) must be true"
+        !grouped.live_covers(129),
+        "{shape_label}: public grouped.live_covers(129) must fail closed"
     );
     ensure!(
-        !grouped.live_covers_striped(129),
-        "{shape_label}: grouped.live_covers_striped(129) must fail closed"
+        grouped.live_covers_striped(128) && !grouped.live_covers_striped(129),
+        "{shape_label}: grouped.live_covers_striped(128/129) contract violated"
     );
     let thresholds = grouped.decode_route_thresholds(max_rows)?;
     ensure!(

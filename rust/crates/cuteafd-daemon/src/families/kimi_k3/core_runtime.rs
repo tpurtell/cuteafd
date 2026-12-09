@@ -54,7 +54,8 @@ pub(crate) fn kda_projected(core:&KimiKdaCore<'_>,projections:[Projected<'_,'_>;
 
 /// Zero-waste `*live_rows_ptr` variant of [`kda_projected`].
 ///
-/// Dispatches `GroupedTrellis::launch_live` (`_g4_live`) **uniformly across all buckets `1..=64`**
+/// Dispatches `GroupedTrellis::launch_live` (`_g4_live`) **uniformly across all buckets `1..=128`**
+/// (`1..=64` single-stripe, `65..=128` Option A2-a two-stripe `64+64` over the existing 64-row twin)
 /// whenever a matching grouped program is bound (both K6 and K8, `mcg` and `mul1`), with zero
 /// bucket-size route switching so `spec == decode` remains strictly bitwise-invariant across
 /// every decode/verify width. Falls through to the four standalone `local_live` projections only
@@ -433,8 +434,8 @@ impl<'a> CorePrograms<'a> {
     /// Probes zero-waste `*d_live_rows` readiness for Kimi's split/compact core.
     ///
     /// Returns `(ineligible_reasons, missing_programs, required_native_live_abi)`.
-    /// Covers fused K8, non-fused K6/K8 trellis (up to `TRELLIS_LIVE_MAX_ROWS`),
-    /// 1-RTX whole trellis FFN, and native BF16/FP8 body projections via `#309`.
+    /// Covers fused K8, non-fused K6/K8 trellis (up to `TRELLIS_LIVE_STRIPED_MAX_ROWS` via Option A2-a
+    /// two-stripe `64+64`), 1-RTX whole trellis FFN, and native BF16/FP8 body projections via `#309`.
     pub(crate) fn live_decode_requirements(&self, ranks: usize, decode_rows: usize, max_bucket_rows: usize)
         -> (Vec<String>, Vec<String>, cuteafd_ffi::LiveDecodeAbiRequirements) {
         use cuteafd_ffi::dense_trellis::TrellisRoute;
@@ -710,14 +711,19 @@ fn probe_trellis_live_buckets(
     ineligible: &mut Vec<String>,
     missing: &mut Vec<String>,
 ) {
-    use cuteafd_ffi::dense_trellis::TRELLIS_LIVE_MAX_ROWS;
+    use cuteafd_ffi::dense_trellis::{
+        TRELLIS_LIVE_MAX_ROWS, TRELLIS_LIVE_STRIPED_MAX_ROWS, TRELLIS_LIVE_WIDE_ADMITTED,
+    };
+    let max_supported = if TRELLIS_LIVE_WIDE_ADMITTED {
+        TRELLIS_LIVE_STRIPED_MAX_ROWS
+    } else {
+        TRELLIS_LIVE_MAX_ROWS
+    };
     for bucket in crate::shared::decode_graph::effective_zero_waste_row_buckets(max_bucket_rows) {
         if !projection.live_covers(route, bucket) {
-            if bucket > TRELLIS_LIVE_MAX_ROWS
-                && projection.live_covers(route, TRELLIS_LIVE_MAX_ROWS)
-            {
+            if bucket > max_supported && projection.live_covers(route, max_supported) {
                 ineligible.push(format!(
-                    "Kimi non-fused trellis live decode supports at most {TRELLIS_LIVE_MAX_ROWS} rows (requested {max_bucket_rows})"
+                    "Kimi non-fused trellis live decode supports at most {max_supported} rows (requested {max_bucket_rows})"
                 ));
             } else {
                 missing.extend(projection.missing_live(route, bucket));
@@ -732,12 +738,19 @@ fn probe_grouped_trellis_live_buckets(
     ineligible: &mut Vec<String>,
     missing: &mut Vec<String>,
 ) {
-    use cuteafd_ffi::dense_trellis::TRELLIS_LIVE_MAX_ROWS;
+    use cuteafd_ffi::dense_trellis::{
+        TRELLIS_LIVE_MAX_ROWS, TRELLIS_LIVE_STRIPED_MAX_ROWS, TRELLIS_LIVE_WIDE_ADMITTED,
+    };
+    let max_supported = if TRELLIS_LIVE_WIDE_ADMITTED {
+        TRELLIS_LIVE_STRIPED_MAX_ROWS
+    } else {
+        TRELLIS_LIVE_MAX_ROWS
+    };
     for bucket in crate::shared::decode_graph::effective_zero_waste_row_buckets(max_bucket_rows) {
         if !grouped.live_covers(bucket) {
-            if bucket > TRELLIS_LIVE_MAX_ROWS && grouped.live_covers(TRELLIS_LIVE_MAX_ROWS) {
+            if bucket > max_supported && grouped.live_covers(max_supported) {
                 ineligible.push(format!(
-                    "Kimi grouped trellis live decode supports at most {TRELLIS_LIVE_MAX_ROWS} rows (requested {max_bucket_rows})"
+                    "Kimi grouped trellis live decode supports at most {max_supported} rows (requested {max_bucket_rows})"
                 ));
             } else {
                 missing.extend(grouped.missing_live(bucket));
@@ -1271,7 +1284,7 @@ mod runtime_layout_tests {
         fixture.strict_device_free(&library, true)?;
 
         let device = Device { library: &library, id: 0 };
-        let (k, n, heads, cap) = (7168usize, 6144usize, 48usize, 64usize);
+        let (k, n, heads, cap) = (7168usize, 6144usize, 48usize, 128usize);
         let splits = k.div_ceil(1024);
         let kda_geom = cuteafd_ffi::KimiKdaGeometry::new(heads)?;
         let align1024 = |v: usize| v.div_ceil(1024) * 1024;
@@ -1301,7 +1314,7 @@ mod runtime_layout_tests {
             "v_svh", "g_svh", "q_output", "k_output", "v_output", "g_output"];
 
         let mk_kda = |live: bool| json!({
-            "name": if live { "kda_core_h48_m64_live" } else { "kda_core_h48_m64" },
+            "name": if live { "kda_core_h48_m128_live" } else { "kda_core_h48_m128" },
             "capacity_rows": cap,
             "pointers": ptrs(kda_ptrs, live),
             "scalars": [{"type": "int32"}, {"type": "int32"}],
@@ -1310,7 +1323,7 @@ mod runtime_layout_tests {
                 "hidden": k, "kda_heads": heads, "kda_head_dim": 128, "conv_kernel": 4,
                 "gate_lower_bound": -5.0, "norm_eps": 1e-5, "output_gate": "full_rank",
                 "o_norm_dtype": "float32", "output_kind": "norm", "decode": true,
-                "max_rows": cap, "fab_offset": fab_off,
+                "max_rows": cap, "replay_rows": cap, "fab_offset": fab_off,
             }), live),
         });
 
@@ -1320,10 +1333,13 @@ mod runtime_layout_tests {
         // 16B-aligned allocations initialized with `7`, and use high synthetic non-overlapping
         // device addresses for the large read/write operands the fixture never dereferences.
         let mut backing: Vec<Vec<u128>> = Vec::new();
-        let mut real_buf = |bytes: usize| -> Buffer {
+        let mut real_buf = |bytes: usize, extra_ready_byte: Option<usize>| -> Buffer {
             let words = bytes.div_ceil(16).max(1);
             let mut v = vec![0u128; words];
             v[0] = 7u128;
+            if let Some(off) = extra_ready_byte {
+                v[off / 16] = 7u128;
+            }
             if (words * 16) % (GROUPS * 16) == 0 {
                 let q_words = words / GROUPS;
                 for q in 0..GROUPS { v[q * q_words] = 7u128; }
@@ -1339,7 +1355,8 @@ mod runtime_layout_tests {
             cursor += aligned;
             Buffer { ptr, bytes: aligned, device_id: 0, flags: 0 }
         };
-        let batch_input = real_buf(cap * k * 2);
+        // Seed stripe-2 input base (`64 * k * 2`) with ready word `7` for Option A2-a fixture checks.
+        let batch_input = real_buf(cap * k * 2, Some(64 * k * 2));
         let q_out = synth(cap * n * 2);
         let k_out = synth(cap * n * 2);
         let v_out = synth(cap * n * 2);
@@ -1504,15 +1521,32 @@ mod runtime_layout_tests {
             let projection = Projection::load_geometry_bits(&programs, k, n, 1, bits, codebook_str, cap, TrellisDType::Bf16)?;
             let grouped_policy = GroupedPolicy::from_package_geometry_bits(&programs, k, n, 1, bits, codebook_str)?.unwrap();
             let grouped = GroupedTrellis::load(&programs, projection.program.policy(), &grouped_policy)?;
-            let kda_core = KimiKdaCore::load(&programs, "kda_core_h48_m64", cap, true)?;
+            let kda_core = KimiKdaCore::load(&programs, "kda_core_h48_m128", cap, true)?;
 
-            // Admission probe admits 1..=64 and marks 128 ineligible; thresholds equal [16, 32, 48].
+            // Phase 2 admission probe admits 1..=64 and 1..=128 via Option A2-a two-stripe 64+64,
+            // marks >128 ineligible, and emits edge 64 in decode_route_thresholds(128).
             let (mut inel, mut miss) = (Vec::new(), Vec::new());
             probe_grouped_trellis_live_buckets(&grouped, 64, &mut inel, &mut miss);
             assert!(inel.is_empty() && miss.is_empty(), "{inel:?} {miss:?}");
             probe_grouped_trellis_live_buckets(&grouped, 128, &mut inel, &mut miss);
-            assert!(!inel.is_empty() && miss.is_empty(), "{inel:?} {miss:?}");
+            assert!(inel.is_empty() && miss.is_empty(), "wide 128 grouped must admit cleanly: {inel:?} {miss:?}");
+            probe_grouped_trellis_live_buckets(&grouped, 129, &mut inel, &mut miss);
+            assert!(inel.iter().any(|s| s.contains("at most 128 rows")) && miss.is_empty(), "{inel:?} {miss:?}");
             assert_eq!(grouped.decode_route_thresholds(64)?, vec![16, 32, 48]);
+            assert_eq!(grouped.decode_route_thresholds(128)?, vec![16, 32, 48, 64]);
+
+            // Standalone non-fused K6 (and fused K8) probe admits 1..=128 and rejects >128.
+            let (mut st_inel, mut st_miss) = (Vec::new(), Vec::new());
+            probe_trellis_live_buckets(&projection, cuteafd_ffi::dense_trellis::TrellisRoute::Local, 128, &mut st_inel, &mut st_miss);
+            assert!(st_inel.is_empty() && st_miss.is_empty(), "bits={bits} {codebook_str}: {st_inel:?} {st_miss:?}");
+            if bits == 6 {
+                assert_eq!(
+                    projection.program.decode_route_thresholds(cuteafd_ffi::dense_trellis::TrellisRoute::Local, 128)?,
+                    vec![8, 32, 48, 64]
+                );
+                probe_trellis_live_buckets(&projection, cuteafd_ffi::dense_trellis::TrellisRoute::Local, 129, &mut st_inel, &mut st_miss);
+                assert!(st_inel.iter().any(|s| s.contains("at most 128 rows")) && st_miss.is_empty(), "{st_inel:?} {st_miss:?}");
+            }
 
             // Grouped scratch matching `ProjectionScratchLayout::grouped` + `fused` for K8.
             // `table` and `accumulator` are real 16B-aligned buffers (ready word `7` at offset 0).
@@ -1520,10 +1554,10 @@ mod runtime_layout_tests {
             let align_group = |bytes: usize| bytes.div_ceil(GROUPS * 16) * (GROUPS * 16);
             let mut scratch_bufs = BTreeMap::from([
                 ("rotated", synth(align_group(gw.rotated))),
-                ("table", real_buf(gw.pointer_table)),
+                ("table", real_buf(gw.pointer_table, None)),
                 ("scales", synth(align_group(gw.block_scales))),
                 ("partial", synth(gw.partial)),
-                ("accumulator", real_buf(align_group(gw.accumulator))),
+                ("accumulator", real_buf(align_group(gw.accumulator), None)),
             ]);
             if bits == 8 {
                 scratch_bufs.insert("fused", synth(fused_scratch_bytes(cap, k, n)?));
@@ -1557,8 +1591,10 @@ mod runtime_layout_tests {
                 std::array::from_fn(|i| Projected { projection: &projection, weights: &weights_vec[i], scratch: &scratch })
             };
 
-            // 1. UNIFORM _g4_live dispatch across ALL buckets [1, 4, 8, 16, 32, 48, 64] (no bucket switch!).
-            for bucket in [1usize, 4, 8, 16, 32, 48, 64] {
+            // 1. UNIFORM _g4_live dispatch across ALL buckets [1..=64] (single-stripe xyzr) AND
+            //    wide buckets [65, 80, 96, 128] (Option A2-a two-stripe xyxyzr).
+            for bucket in [1usize, 4, 8, 16, 32, 48, 64, 65, 80, 96, 128] {
+                let expected_grouped = if bucket <= 64 { "xyzr" } else { "xyxyzr" };
                 let before = fixture.events()?.len();
                 // SAFETY: synthetic fake-DSO fixture pointers are never dereferenced by GPU hardware.
                 unsafe {
@@ -1567,8 +1603,8 @@ mod runtime_layout_tests {
                 }
                 let got: String = fixture.events()?[before..].chars()
                     .filter(|c| matches!(c, 'R'|'r'|'I'|'C'|'O'|'F'|'l'|'s'|'t'|'u'|'X'|'Y'|'Z'|'x'|'y'|'z')).collect();
-                assert_eq!(got, "xyzr",
-                    "bits={bits} {codebook_str} bucket={bucket}: MUST uniformly launch _g4_live (xyz) + live KDA core (r)");
+                assert_eq!(got, expected_grouped,
+                    "bits={bits} {codebook_str} bucket={bucket}: MUST uniformly launch _g4_live ({expected_grouped})");
 
                 // None step_header delegates to exact _g4 (XYZ) + exact KDA core (R).
                 let before = fixture.events()?.len();
@@ -1581,7 +1617,13 @@ mod runtime_layout_tests {
                 assert_eq!(got, "XYZR", "bits={bits} {codebook_str} bucket={bucket} null");
 
                 // grouped=None (diagnostic set_grouped(false)) uses 4x standalone local_live + live KDA core.
-                let expected_standalone = if bits == 8 { "llllr" } else { "stustustustur" };
+                let expected_standalone = if bits == 8 {
+                    "llllr"
+                } else if bucket <= 64 {
+                    "stustustustur"
+                } else {
+                    "ststuststuststuststur"
+                };
                 let before = fixture.events()?.len();
                 unsafe {
                     live_kda_projected(&kda_core, projs(), None, core_weights, mk_batch(bucket),
