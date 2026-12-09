@@ -1934,10 +1934,11 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
         resolve_kimi_draft_kv(args, cfg, K2Serving::BUILD.kimi)?;
         args.kimi_content_qualified = resolve_kimi_content(args, snapshot, cfg)?;
         args.kimi_k3_target = !kimi_target_matches(snapshot)?;
-        let selection = cuteafd_core::launch_settings::kimi_speculator(
-            (args.speculator != "auto").then_some(args.speculator.as_str()),cfg.get("SPECULATOR").map(String::as_str), kimi_qualification(&args, &cfg))?;
-        // The opt-outs apply to the selection and the drafter check, never to the target class.
+        // The opt-outs apply to the selection and the drafter check, never to the target class;
+        // --no-speculator skips the selection entirely, so even an invalid SPECULATOR cannot fail it.
         if args.no_speculator { args.speculator = "off".into(); } else {
+            let selection = cuteafd_core::launch_settings::kimi_speculator(
+                (args.speculator != "auto").then_some(args.speculator.as_str()),cfg.get("SPECULATOR").map(String::as_str), kimi_qualification(&args, &cfg))?;
             if args.kimi_k3_target && selection.value == "dflash2" && selection.provenance.starts_with("auto:") {
                 require_default_drafter(args, cfg, cuteafd_core::launch_settings::KIMI_K3_DFLASH2,
                     Some(cuteafd_core::launch_settings::KIMI_K3_DFLASH2_REVISION))?;
@@ -2873,6 +2874,31 @@ mod tests {
                 assert_eq!(output["default_drafter_revision"], revision, "{label}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn kimi_no_speculator_skips_selection_even_with_an_invalid_configured_speculator() -> Result<()> {
+        use clap::Parser;
+        let root = tempfile::tempdir()?;
+        let target = root.path().join("k3");
+        std::fs::create_dir_all(&target)?;
+        std::fs::write(target.join("config.json"), r#"{"model_type":"kimi_k3"}"#)?;
+        let cfg: std::collections::BTreeMap<String, String> = [("SPECULATOR".into(), "bogus".into())].into();
+        let crate::cli::Commands::Plan(mut request) = crate::cli::Cli::try_parse_from([
+            "cuteafd", "plan", target.to_str().unwrap(), "--rtx", "2", "--resolve-settings-only", "--no-speculator"])?.command
+            else { panic!("plan") };
+        request.hf_home = Some(root.path().join("hf"));
+        resolve_speculator(&mut request, &target, "kimi_k3", &cfg)?;
+        let resolved = resolve_settings(&mut request, "kimi_k3", &cfg)?;
+        let output = settings_only_output("kimi_k3", &request, resolved, &cfg, None);
+        assert_eq!(output["speculator"], "off", "{output}");
+        assert_eq!(output["default_drafter"], cuteafd_core::launch_settings::KIMI_K3_DFLASH2, "{output}");
+        assert_eq!(output["default_drafter_revision"], cuteafd_core::launch_settings::KIMI_K3_DFLASH2_REVISION, "{output}");
+        // Without the opt-out the invalid value is still refused.
+        let mut refused = request.clone();
+        refused.no_speculator = false;
+        assert!(resolve_speculator(&mut refused, &target, "kimi_k3", &cfg).is_err());
         Ok(())
     }
 
