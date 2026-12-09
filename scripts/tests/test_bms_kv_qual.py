@@ -3480,10 +3480,13 @@ def test_g10_golden_control_format_plans_an_ungated_non_bms_pair(tmp_path: Path)
 
 
 def _run_g10_matched_with_control(tmp_path: Path, monkeypatch, *, control_launch_fails: bool = False,
-                                  control_stop_fails: bool = False):
+                                  control_stop_fails: bool = False, control_port_stays_bound: bool = False,
+                                  stages: str = "g10-fidelity-memory"):
     """Mocked muse_spark G10 with `--golden-reference matched --golden-control-format fp8`.
     Returns (results, log): log holds ("launch", label), ("chat", max_tokens) and ("fidelity", arm)
-    in order, labels being i4m, fp8-control or fp8-baseline."""
+    in order, labels being i4m, fp8-control or fp8-baseline, plus ("stop", ok) and ("docker-ps",).
+    The mock HTTP server always listens, so the server-gone port check follows a simulated server:
+    up from launch until a stop that works."""
     tmp_path.mkdir(parents=True, exist_ok=True)
     mod = load_module()
     log: list[tuple[str, Any]] = []
@@ -3496,7 +3499,8 @@ def _run_g10_matched_with_control(tmp_path: Path, monkeypatch, *, control_launch
     monkeypatch.setattr(mod.ServeHttpClient, "chat_completion_greedy", logged_chat)
     state = MockServeState(api_key="")
     srv, port = start_mock_server(state)
-    active = {"label": ""}
+    active = {"label": "", "alive": False}
+    monkeypatch.setattr(mod, "endpoint_listening", lambda base_url, **_: active["alive"])
     try:
         cfg = write_sample_config(tmp_path, model_id="org/Muse-Spark-Test", port=port, spark_count=1, rtx_gpus=1)
 
@@ -3507,6 +3511,7 @@ def _run_g10_matched_with_control(tmp_path: Path, monkeypatch, *, control_launch
                 label = ("i4m" if "GQA_KV_CACHE=i4m" in joined
                          else "fp8-control" if "DECODE_ROWS=" in joined else "fp8-baseline")
                 active["label"] = label
+                active["alive"] = True
                 log.append(("launch", label))
                 if label == "fp8-control" and control_launch_fails:
                     return subprocess.CompletedProcess(cmd_list, 1, "", "control launch failed\n")
@@ -3517,7 +3522,13 @@ def _run_g10_matched_with_control(tmp_path: Path, monkeypatch, *, control_launch
                 return subprocess.CompletedProcess(cmd_list, 0, "started\n", "")
             if cmd_list[0].endswith("stop.sh"):
                 ok = not (control_stop_fails and active["label"] == "fp8-control")
+                if ok and not (control_port_stays_bound and active["label"] == "fp8-control"):
+                    active["alive"] = False
+                log.append(("stop", ok))
                 return subprocess.CompletedProcess(cmd_list, 0 if ok else 1, "", "" if ok else "stop failed\n")
+            if cmd_list[:2] == ["docker", "ps"]:
+                log.append(("docker-ps",))
+                return subprocess.CompletedProcess(cmd_list, 0, "", "")
             if cmd_list[0] == "cuteafd" and cmd_list[1:4] == ["bench", "fidelity", "run"]:
                 arm = cmd_list[cmd_list.index("--arm") + 1]
                 log.append(("fidelity", arm))
@@ -3531,7 +3542,7 @@ def _run_g10_matched_with_control(tmp_path: Path, monkeypatch, *, control_launch
 
         args = mod.build_parser().parse_args([
             "--family", "muse_spark", "--config", str(cfg), "--wip", "slot-419", "--cuteafd-bin", "cuteafd",
-            "--stages", "g10-fidelity-memory", "--golden-prompt-lens", "64,128", "--max-tokens", "8",
+            "--stages", stages, "--golden-prompt-lens", "64,128", "--max-tokens", "8",
             "--golden-reference", "matched", "--golden-control-format", "fp8",
             "--nonce-seed", "g10-419", "--output-dir", str(tmp_path / "out")])
         plan = mod.build_bms_qual_plan(args, session_id="g10-419", env={"CUTEAFD_CACHE_ROOT": str(tmp_path / "c")},
@@ -3544,12 +3555,12 @@ def _run_g10_matched_with_control(tmp_path: Path, monkeypatch, *, control_launch
 
 
 def _segments(log: list[tuple[str, Any]], label: str) -> list[list[tuple[str, Any]]]:
-    """The events after each launch of `label`, up to the next launch."""
+    """The requests (chat, fidelity) after each launch of `label`, up to the next launch."""
     out: list[list[tuple[str, Any]]] = []
     for idx, ev in enumerate(log):
         if ev == ("launch", label):
             nxt = next((j for j in range(idx + 1, len(log)) if log[j][0] == "launch"), len(log))
-            out.append(log[idx + 1 : nxt])
+            out.append([e for e in log[idx + 1 : nxt] if e[0] in ("chat", "fidelity")])
     return out
 
 
@@ -3602,11 +3613,32 @@ def test_g10_golden_control_failures_never_gate(tmp_path: Path, monkeypatch):
     assert set(ctl["errors"]) == {"g10-control-fp8-n1-ref", "g10-control-fp8"} and ctl["passed"] is False
     assert g10["verdict"] == "PASS" and results["overall_verdict"] == "PASS"
 
-    results, _ = _run_g10_matched_with_control(tmp_path / "stop", monkeypatch, control_stop_fails=True)
+    # The control's cleanup is checked after each control arm: docker ps and the port.
+    results, log = _run_g10_matched_with_control(tmp_path / "clean", monkeypatch)
+    assert sum(ev == ("docker-ps",) for ev in log) == 2
+    assert results["teardown_ok"] is True and results["endpoint_unclean"] is False
+
+
+@pytest.mark.parametrize("failure", ["stop_fails", "port_stays_bound"])
+def test_g10_control_server_left_behind_stops_the_run(tmp_path: Path, monkeypatch, failure: str):
+    """Review #1447: the control's verdict never gates, but its cleanup does. A control server
+    that outlives its stop (stop.sh fails, or its port stays bound) keeps its stop queued for
+    retry and stops the run before any later arm or stage launches on that endpoint."""
+    results, log = _run_g10_matched_with_control(
+        tmp_path, monkeypatch, stages="g10-fidelity-memory,g11-matched-ab",
+        control_stop_fails=failure == "stop_fails", control_port_stays_bound=failure == "port_stays_bound")
+    launches = [ev[1] for ev in log if ev[0] == "launch"]
+    # Only the control's N=1 reference launched, twice (calibration, then cold); its batch arm and
+    # G11 never launched on the endpoint it still holds.
+    assert launches[-2:] == ["fp8-control", "fp8-control"] and launches.count("fp8-control") == 2
+    assert "g11-matched-ab" not in results["stages"]
     g10 = results["stages"]["g10-fidelity-memory"]
-    ctl = g10["golden_controls"][0]
-    assert ctl["teardown_ok"] is False and ctl["passed"] is False
-    failed = [ev for ev in results["teardown_events"] if not ev["ok"]]
-    assert failed and all(ev["gated"] is False for ev in failed)
-    assert g10["teardown_ok"] is True and results["teardown_ok"] is True
-    assert g10["verdict"] == "PASS" and results["overall_verdict"] == "PASS"
+    assert g10["verdict"] == "FAIL" and "left its server behind" in json.dumps(g10)
+    assert results["endpoint_unclean"] is True and results["overall_verdict"] == "FAIL"
+    # The stop was retried after the failure (queued again), not dropped.
+    labels = [ev["label"] for ev in results["teardown_events"]]
+    assert any(lbl.startswith("retry-stop:g10-control-fp8-n1-ref") for lbl in labels)
+    if failure == "stop_fails":
+        assert results["teardown_ok"] is False
+    report = (tmp_path / "out" / "REPORT.md").read_text(encoding="utf-8")
+    assert "Endpoint Left Unclean (run stopped):** `True`" in report
