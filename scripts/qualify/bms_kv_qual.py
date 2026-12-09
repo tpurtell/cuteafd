@@ -2720,9 +2720,15 @@ def calibrate_boundary_prompt(
     return last_bp, False, last_pt, attempts
 
 
-# Slack above the measured template floor: boundary prompts differ from the floor probe only in
-# their header's length digits, a few tokens at most.
+# Slack above the measured template floor. A boundary prompt's header differs from the floor
+# probe's in its length digits and in its nonce, which also hashes the prompt length, so its token
+# count can differ by a few. A heuristic: the two-arm checks still require the exact length, so a
+# miss fails the check, never passes it.
 GOLDEN_FLOOR_SLACK_TOKENS = 8
+
+
+class GoldenBoundaryUnreachable(ValueError):
+    """A requested golden length outside the short classes sits below the template's floor."""
 
 
 def measure_boundary_prompt_floor(client: ServeHttpClient, served_model: str, seed: str, prompt_len: int) -> int:
@@ -2742,22 +2748,28 @@ def template_aware_boundaries(
     page_rows: int = KV_BMS_SEAL_ROWS,
     slack: int = GOLDEN_FLOOR_SLACK_TOKENS,
 ) -> dict[int, int]:
-    """Maps each requested golden prompt length to one the served chat template can reach.
+    """Maps each requested golden prompt length to the one the check runs at.
 
-    A template's fixed prefix can put even the shortest prompt past the requested short lengths
-    (MiniMax renders 206+ tokens, #416). The short boundary classes, the smallest requested length
-    and every length within one page above it (page end, page end + 1, the next page end), then
-    move together by whole pages to the first page boundary at or above `floor_tokens + slack`;
-    longer lengths stay unless they are unreachable too. A family whose minimum allows the
-    requested lengths keeps them all."""
-    if not requested:
-        return {}
+    A template's fixed prefix can put even the shortest prompt past the short boundary classes
+    (MiniMax renders 206+ tokens, #416). The short classes are the requested lengths of at most
+    two pages (page end, page end + 1, the next page end: 64/65/128); when the smallest of them is
+    below `floor_tokens + slack` they move together by whole pages to the first page boundary at
+    or above it. Longer lengths are explicit context targets and never move: one below that
+    minimum fails closed (`GoldenBoundaryUnreachable`), never runs as other coverage. A family
+    whose minimum allows the short lengths keeps them."""
+    chosen = {n: n for n in requested}
+    short = [n for n in requested if n <= 2 * page_rows]
     need = floor_tokens + slack
-    low = min(requested)
-    if low >= need:
-        return {n: n for n in requested}
-    shift = -(-(need - low) // page_rows) * page_rows
-    chosen = {n: (n + shift if n - low <= page_rows or n < need else n) for n in requested}
+    unreachable = sorted(n for n in requested if n > 2 * page_rows and n < need)
+    if unreachable:
+        raise GoldenBoundaryUnreachable(
+            f"golden prompt length(s) {unreachable} unreachable under this template: its shortest "
+            f"rendered prompt is {floor_tokens} tokens (+{slack} slack), and only the short boundary "
+            f"classes (<= {2 * page_rows} tokens) move above it"
+        )
+    if short and min(short) < need:
+        shift = -(-(need - min(short)) // page_rows) * page_rows
+        chosen.update({n: n + shift for n in short})
     if len(set(chosen.values())) != len(chosen):
         raise ValueError(f"template-aware golden lengths collide: {chosen} (floor {floor_tokens})")
     return chosen
