@@ -49,6 +49,7 @@ import secrets
 import shutil
 import shlex
 import signal
+import socket
 import threading
 import unicodedata
 import statistics
@@ -676,7 +677,8 @@ class ArmSpec:
     launch_env: dict[str, str]
     expected_bms_owners: list[str] = field(default_factory=list)
     fallback_cleanup_commands: list[list[str]] = field(default_factory=list)
-    # A G10 `--golden-control-format` arm: its failures and teardown are reported, never gated.
+    # A G10 `--golden-control-format` arm: its verdict and errors are reported, never gated; its
+    # cleanup gates like every arm's, and the run stops if its server outlives its stop.
     golden_control: bool = False
 
 
@@ -4561,10 +4563,57 @@ def g9_comparison_verdict(
     return (G9_PASS_HOST_NOT_MEASURED if exercised is None else "PASS"), host_ok, status
 
 
-def gated_teardown_ok(events: Sequence[Mapping[str, Any]]) -> bool:
-    """Every gated teardown event succeeded; a G10 golden control's events carry `gated: False`
-    and are reported with the control instead."""
-    return all(ev.get("ok", False) for ev in events if ev.get("gated", True))
+class EndpointNotCleanError(RuntimeError):
+    """A stopped server is still there (its container runs or its port is bound): no later arm or
+    stage may launch on that endpoint, so the run stops."""
+
+
+def endpoint_listening(base_url: str, *, timeout_s: float = 2.0) -> bool:
+    """Whether anything accepts TCP connections at the server's address."""
+    parsed = urllib.parse.urlsplit(base_url)
+    host = parsed.hostname or "127.0.0.1"
+    if host in ("0.0.0.0", "::"):
+        host = "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        with socket.create_connection((host, port), timeout=timeout_s):
+            return True
+    except OSError:
+        return False
+
+
+def coordinator_container_name(instance: str) -> str:
+    """stop.sh/run.sh: cuteafd-coordinator-INSTANCE, else the shared cuteafd-coordinator."""
+    return f"cuteafd-coordinator-{instance}" if instance else "cuteafd-coordinator"
+
+
+def server_gone_violations(
+    plan: BmsQualPlan,
+    *,
+    run_subprocess: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> list[str]:
+    """Why the arm's server is not provably gone: its coordinator container still listed by
+    `docker ps` (or docker unanswerable), or its address still accepting connections."""
+    violations: list[str] = []
+    name = coordinator_container_name(plan.topology.instance)
+    try:
+        proc = run_subprocess(
+            ["docker", "ps", "-q", "--filter", f"name=^{name}$"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        if proc.returncode != 0:
+            violations.append(f"docker ps for {name} failed (rc={proc.returncode})")
+        elif (proc.stdout or "").strip():
+            violations.append(f"container {name} is still running")
+    except (OSError, subprocess.SubprocessError) as exc:
+        violations.append(f"docker ps for {name} failed: {type(exc).__name__}: {exc}")
+    if endpoint_listening(plan.topology.base_url):
+        violations.append(f"{plan.topology.base_url} still accepts connections")
+    return violations
 
 
 def g9_stage_verdict(verdicts: Sequence[str], *, teardown_ok: bool) -> str:
@@ -5666,7 +5715,22 @@ def run_g10_fidelity_memory_stage(
                 tracker.teardown_all()
                 if arm.golden_control:
                     for event in tracker.events[events_start:]:
-                        event["gated"] = False
+                        event["golden_control"] = True
+                    # Its cleanup gates: a control server that outlived its stop could answer the
+                    # next arm or stage on this endpoint. Keep the stop queued for retry and stop
+                    # the run. (An exception already propagating, e.g. an interrupt, wins.)
+                    if sys.exc_info()[1] is None:
+                        stops_ok = all(ev.get("ok", False) for ev in tracker.events[events_start:])
+                        gone = server_gone_violations(plan, run_subprocess=run_subprocess)
+                        if not stops_ok or gone:
+                            tracker.register_stop(f"retry-stop:{arm.arm_id}", arm.stop_command)
+                            for idx, fb_cmd in enumerate(arm.fallback_cleanup_commands):
+                                tracker.register_stop(f"retry-fallback-cleanup:{arm.arm_id}:{idx}", fb_cmd)
+                            raise EndpointNotCleanError(
+                                f"golden control arm {arm.arm_id} left its server behind "
+                                f"(stop ok={stops_ok}; {'; '.join(gone) or 'stop command failed'}); "
+                                "stopping the run before another arm reuses the endpoint"
+                            )
     finally:
         tracker.teardown_all()
 
@@ -5711,7 +5775,7 @@ def run_g10_fidelity_memory_stage(
     if plan.golden_control_format:
         rows = [g for g in golden_results if g.get("control")]
         errors = {a.arm_id: control_errors[a.arm_id] for a in plan.g10_arms if a.arm_id in control_errors}
-        control_teardown = [ev for ev in stage_teardown if ev.get("gated") is False]
+        control_teardown = [ev for ev in stage_teardown if ev.get("golden_control")]
         golden_controls.append(
             {
                 "format": plan.golden_control_format,
@@ -5723,7 +5787,7 @@ def run_g10_fidelity_memory_stage(
                 and all(ev.get("ok", False) for ev in control_teardown),
             }
         )
-    teardown_ok = gated_teardown_ok(stage_teardown)
+    teardown_ok = all(ev.get("ok", False) for ev in stage_teardown)
     all_pass = bool(comparisons) and all(c["verdict"] == "PASS" for c in comparisons)
     stage_verdict = "PASS" if (all_pass and teardown_ok) else "FAIL"
 
@@ -6040,6 +6104,7 @@ def render_report_md(manifest: Mapping[str, Any], results: Mapping[str, Any]) ->
         f"- **Overall Verdict:** `{results['overall_verdict']}`",
         f"- **Teardown Hygiene (`teardown_ok`):** `{'PASS' if results.get('teardown_ok') else 'FAIL'}`",
         f"- **Interrupted:** `{bool(results.get('interrupted', False))}`",
+        f"- **Endpoint Left Unclean (run stopped):** `{bool(results.get('endpoint_unclean', False))}`",
         f"- **Session ID:** `{manifest['session_id']}`",
         f"- **Timestamp (UTC):** `{results['completed_utc']}`",
         f"- **Git SHA:** `{manifest['git_sha']}` (dirty=`{manifest['git_dirty']}`)",
@@ -6197,7 +6262,7 @@ def render_report_md(manifest: Mapping[str, Any], results: Mapping[str, Any]) ->
                         f"N=1 reference: `{g10.get('golden_reference', 'exact')}` "
                         "(`exact`: its own cold launch, CONCURRENCY=1, no prefix cache, exact prefill packing; "
                         "`matched`: launched as the batch arm, only the request count differs). "
-                        "Control rows are reported, never gated.",
+                        "Control rows are reported, never gated; a control's cleanup gates like every arm's.",
                         "",
                         "| BMS Format | Target Tokens | N=1 Tokens | Batch (N) Tokens | Mode | Verdict |",
                         "|---|---:|---:|---:|---|---|",
@@ -6296,6 +6361,7 @@ def run_qualification(
     tracker = teardown_tracker if teardown_tracker is not None else TeardownTracker(run_subprocess=run_subprocess)
     stage_results: dict[str, Any] = {}
     interrupted = False
+    endpoint_unclean = False
 
     try:
         for stage in plan.stages:
@@ -6315,6 +6381,11 @@ def run_qualification(
                     res = run_g11_matched_ab_stage(plan, client, tracker, run_subprocess=run_subprocess)
                 else:
                     raise ValueError(f"unsupported stage {stage!r}")
+            except EndpointNotCleanError as exc:
+                # No later stage may launch on an endpoint a server still holds.
+                tracker.teardown_all()
+                res = _format_stage_exception(stage, exc, interrupted=False)
+                endpoint_unclean = True
             except Exception as exc:
                 tracker.teardown_all()
                 res = _format_stage_exception(stage, exc, interrupted=False)
@@ -6325,12 +6396,12 @@ def run_qualification(
             stage_results[stage] = res
             _atomic_write_text(output_dir / stage_filename, json.dumps(res, indent=2, sort_keys=True) + "\n")
             written_files.append(stage_filename)
-            if interrupted:
+            if interrupted or endpoint_unclean:
                 break
     finally:
         tracker.teardown_all()
         all_teardown = list(tracker.events)
-        teardown_ok = gated_teardown_ok(all_teardown)
+        teardown_ok = all(ev.get("ok", False) for ev in all_teardown)
         overall_verdict = overall_verdict_of(
             [res["verdict"] for res in stage_results.values()], interrupted=interrupted, teardown_ok=teardown_ok
         )
@@ -6343,6 +6414,7 @@ def run_qualification(
             "completed_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
             "overall_verdict": overall_verdict,
             "interrupted": interrupted,
+            "endpoint_unclean": endpoint_unclean,
             "teardown_ok": teardown_ok,
             "stages": stage_results,
             "teardown_events": all_teardown,
