@@ -818,7 +818,7 @@ pub fn dual_expert_workspace(catalog: &crate::OfficialV41Catalog,
 /// conversion needs more. Kept as a steady-state reserve until load lifetimes
 /// are modeled; the paired group does not bias the owner-boundary objective.
 pub fn dual_projection_load_staging(selected: crate::families::qwen4::resident::Qwen4Representation) -> Vec<Demand> {
-    if !selected.fp8_projections { return Vec::new(); }
+    if !selected.fp8_projections.any() { return Vec::new(); }
     (0..2).map(|gpu| Demand::new(gpu, Category::Staging, "FP8 projection load staging",
         crate::shared::dense_read::STEP_BYTES as u64, Basis::Exact)).collect()
 }
@@ -1760,11 +1760,11 @@ mod tests {
     }
     #[test]
     fn qwen_dual_projection_staging_preserves_bf16_and_host_head_defaults() {
-        use crate::families::qwen4::resident::Qwen4Representation;
+        use crate::families::qwen4::resident::{Fp8Projections, Qwen4Representation};
         use crate::shared::dense_read::STEP_BYTES;
         for fp8_head in [false, true] {
-            assert!(dual_projection_load_staging(Qwen4Representation { fp8_projections: false, fp8_head }).is_empty());
-            let demands = dual_projection_load_staging(Qwen4Representation { fp8_projections: true, fp8_head });
+            assert!(dual_projection_load_staging(Qwen4Representation { fp8_projections: Fp8Projections::NONE, fp8_head }).is_empty());
+            let demands = dual_projection_load_staging(Qwen4Representation { fp8_projections: Fp8Projections::ALL, fp8_head });
             assert_eq!(demands.len(), 2);
             for (gpu, demand) in demands.iter().enumerate() {
                 // The one STEP_BYTES device scratch each GPU allocates for RowQuant.
@@ -1777,7 +1777,7 @@ mod tests {
         // projection row window never needs more than that scratch.
         let cfg = Qwen4Config::from_hf(&crate::plan::testing::qwen4_config(48)).unwrap();
         let rows = crate::families::qwen4::resident::resident_bytes(&cfg, 48, true,
-            Qwen4Representation { fp8_projections: true, fp8_head: true }).max_device_staging;
+            Qwen4Representation { fp8_projections: Fp8Projections::ALL, fp8_head: true }).max_device_staging;
         assert!(rows > STEP_BYTES, "fixture projection exceeds one step and must be windowed");
     }
 

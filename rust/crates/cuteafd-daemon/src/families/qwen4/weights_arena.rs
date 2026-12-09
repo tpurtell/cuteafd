@@ -34,7 +34,7 @@ impl<'a> Qwen4Loader<'a> {
         } else { 0 };
         let layouts = cuteafd_loader::families::qwen4::weight_layout::coordinator_arenas(
             self.checkpoint, cfg, owners, ranks.len(), mtp,
-            resident::Qwen4Representation { fp8_projections: self.fp8_decode, fp8_head }, embedding_bytes)?;
+            resident::Qwen4Representation { fp8_projections: self.fp8_projections, fp8_head }, embedding_bytes)?;
         // Sample every rank and admit all simultaneously live owners before the
         // first backing allocates. Widening/head jobs use mapped host staging;
         // projection RowQuant alone retains a STEP_BYTES device scratch.
@@ -47,7 +47,7 @@ impl<'a> Qwen4Loader<'a> {
             available.push(free);
             sm120.push(info.compute_capability_major == 12 && info.compute_capability_minor == 0
                 && info.integrated == 0);
-            if self.fp8_decode && (owners.contains(&rank) || rank == 0 && mtp) {
+            if self.fp8_projections.any() && (owners.contains(&rank) || rank == 0 && mtp) {
                 staging[rank] = cuteafd_loader::shared::dense_read::STEP_BYTES;
             }
         }

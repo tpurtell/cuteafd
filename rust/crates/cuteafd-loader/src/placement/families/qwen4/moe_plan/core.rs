@@ -2,6 +2,7 @@
 //! sidecar (`core/core-receipt.json` bound to `PROGRAMS.json`). Physical module residency is
 //! measured separately.
 use anyhow::{ensure, Context, Result};
+use crate::families::qwen4::resident::{Fp8Projections, Qwen4Representation};
 use cuteafd_core::{GqaRowServingLayout, PhysicalKvLayout};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -90,14 +91,48 @@ pub(crate) const EXPECTED_CORE_NAMES: [&str; EXPECTED_CORE_PROGRAMS] = [
     "qwen4moe_sparse_gqa_m64",
 ];
 
+/// The opt-in FP8 group: FP8-only projection programs (`Fp8Projections::program_stem`) at every
+/// capacity and the FP8 head, made from the checkpoint's BF16 weights at load. A kit carries
+/// all of them or none; live kits add the decode-capacity twins.
+pub(crate) const FP8_PROJECTION_STEMS: [&str; 5] = ["gdn_w8", "gdn_w8in", "gdn_w8out", "attn_projection_w8", "attn_o_w8"];
+pub(crate) const EXPECTED_FP8_CORE_PROGRAMS: usize = 1 + FP8_PROJECTION_STEMS.len() * 3;
+pub(crate) const LIVE_FP8_CORE_PROGRAMS: usize = FP8_PROJECTION_STEMS.len() * 2;
+
+fn fp8_core_names(live: bool) -> BTreeSet<String> {
+    let mut names: BTreeSet<String> = FP8_PROJECTION_STEMS.iter()
+        .flat_map(|stem| [64, 128, 4096].map(|cap| format!("qwen4moe_{stem}_m{cap}"))).collect();
+    names.insert("qwen4moe_head_fp8".into());
+    if live {
+        names.extend(FP8_PROJECTION_STEMS.iter()
+            .flat_map(|stem| [64, 128].map(|cap| format!("qwen4moe_{stem}_m{cap}_live"))));
+    }
+    names
+}
+
+/// Whether the core program `op` (no `qwen4moe_` prefix, no `_live`) serves `representation`:
+/// exactly one variant of each layer projection program and the head the shape holds.
+pub(crate) fn representation_selects(op: &str, representation: Qwen4Representation) -> bool {
+    if op == "head_fp8" {
+        return representation.fp8_head;
+    }
+    match op.rsplit_once("_m") {
+        Some((stem, cap)) if cap.parse::<usize>().is_ok() => match Fp8Projections::stem_base(stem) {
+            Some(base) => representation.fp8_projections.program_stem(base) == Some(stem),
+            None => true,
+        },
+        _ => true,
+    }
+}
+
 const LIVE_CORE_SCHEMA: &str = "qwen4moe.union-core-receipt.v3";
 
-fn live_names(layout: GqaRowServingLayout, capacity: usize) -> BTreeSet<String> {
+fn live_names(layout: GqaRowServingLayout, capacity: usize, fp8: Fp8Projections) -> BTreeSet<String> {
     let suffix = layout.program_suffix();
+    let stem = |base: &str| fp8.program_stem(base).expect("projection program stem");
     ["hc_pre".to_owned(), "hc_post_pre".into(), "hc_post".into(), "ple_fp8".into(), "index_expand".into(),
         format!("attn_post{suffix}"), format!("sparse_gqa{suffix}_m{capacity}"),
-        format!("gdn_m{capacity}"), format!("attn_projection_m{capacity}"),
-        format!("index_topk_m{capacity}"), format!("attn_o_m{capacity}")]
+        format!("{}_m{capacity}", stem("gdn")), format!("{}_m{capacity}", stem("attn_projection")),
+        format!("index_topk_m{capacity}"), format!("{}_m{capacity}", stem("attn_o"))]
         .into_iter().map(|op| format!("qwen4moe_{op}_live")).collect()
 }
 
@@ -156,9 +191,15 @@ impl CorePrograms {
     pub fn selected_names(&self, shape: &super::Shape) -> Result<BTreeSet<&str>> {
         ensure!(!shape.live_core || shape.graphs && self.live,
             "Qwen4 MoE live decode requires decode graphs and a sealed 74-entry (or 84/87-entry BMS) v3 coordinator core");
+        let representation = shape.representation;
+        if !representation.is_checkpoint() {
+            ensure!(self.programs.contains_key("qwen4moe_head_fp8"),
+                "Qwen4 MoE FP8 projections/head ({}, head {}) need a coordinator kit with the FP8 core programs",
+                representation.fp8_projections, if representation.fp8_head { "fp8" } else { "bf16" });
+        }
         let live = if shape.live_core {
             let capacity = crate::families::qwen4::decode_capacity(shape.decode_rows);
-            let names = live_names(shape.kv_format, capacity);
+            let names = live_names(shape.kv_format, capacity, representation.fp8_projections);
             for name in &names {
                 ensure!(self.programs.contains_key(name),
                     "missing required coordinator program {name} for capacity {capacity}, KV {:?}", shape.kv_format);
@@ -169,6 +210,7 @@ impl CorePrograms {
             if name.ends_with("_live") { return live.contains(*name); }
             let op = name.trim_start_matches("qwen4moe_");
             crate::families::qwen4::kv_record_operation_matches(op, shape.kv_format)
+                && representation_selects(op, representation)
         }).collect())
     }
 
@@ -217,7 +259,7 @@ impl CorePrograms {
         let mut out = self.with_bms_exports();
         for layout in GqaRowServingLayout::ALL.iter().copied().filter(|layout| layout.bms_layout().is_none()) {
             for rows in [64usize, 128] {
-                for name in live_names(layout, rows) {
+                for name in live_names(layout, rows, Fp8Projections::NONE) {
                     let base = name.strip_suffix("_live").unwrap();
                     let entry = out.programs.get(base).copied().unwrap_or((rows as u64, 0));
                     out.programs.entry(name).or_insert(entry);
@@ -270,14 +312,21 @@ impl CorePrograms {
     ) -> Result<Self> {
         let core_meta = kit["core"].as_object().context("coordinator kit missing core receipt metadata")?;
         let count = usize::try_from(core_meta.get("program_count").and_then(Value::as_u64).context("core program count")?)?;
-        let live = matches!(count, LIVE_CORE_PROGRAMS | LIVE_BMS_CORE_PROGRAMS | LIVE_BMS_RHT128_CORE_PROGRAMS);
-        let has_rht128 = matches!(count, EXPECTED_BMS_RHT128_CORE_PROGRAMS | LIVE_BMS_RHT128_CORE_PROGRAMS);
+        // The opt-in FP8 group rides on any base inventory; its presence is named by the FP8 head.
+        let has_fp8 = manifest_value["programs"].as_array().is_some_and(|rows| rows.iter()
+            .any(|row| row["family"] == "qwen4moe" && row["name"] == "qwen4moe_head_fp8"));
+        let base_count = |live: bool| count.checked_sub(if !has_fp8 { 0 }
+            else if live { EXPECTED_FP8_CORE_PROGRAMS + LIVE_FP8_CORE_PROGRAMS } else { EXPECTED_FP8_CORE_PROGRAMS });
+        let live = base_count(true).is_some_and(|base|
+            matches!(base, LIVE_CORE_PROGRAMS | LIVE_BMS_CORE_PROGRAMS | LIVE_BMS_RHT128_CORE_PROGRAMS));
+        let base = base_count(live).context("core program count below the FP8 group")?;
+        let has_rht128 = matches!(base, EXPECTED_BMS_RHT128_CORE_PROGRAMS | LIVE_BMS_RHT128_CORE_PROGRAMS);
         let has_bms = has_rht128
-            || count == EXPECTED_CORE_PROGRAMS + EXPECTED_BMS_CORE_PROGRAMS
-            || count == LIVE_BMS_CORE_PROGRAMS;
+            || base == EXPECTED_CORE_PROGRAMS + EXPECTED_BMS_CORE_PROGRAMS
+            || base == LIVE_BMS_CORE_PROGRAMS;
         ensure!(
             core_meta.get("receipt").and_then(Value::as_str) == Some("core/core-receipt.json")
-                && (count == EXPECTED_CORE_PROGRAMS || has_bms || live),
+                && (base == EXPECTED_CORE_PROGRAMS || has_bms || live),
             "invalid coordinator core receipt metadata in kit.json"
         );
         let core_bytes =
@@ -339,8 +388,11 @@ impl CorePrograms {
         }
         if live {
             for layout in GqaRowServingLayout::ALL.iter().copied().filter(|layout| layout.bms_layout().is_none()) {
-                for rows in [64, 128] { expected_names.extend(live_names(layout, rows)); }
+                for rows in [64, 128] { expected_names.extend(live_names(layout, rows, Fp8Projections::NONE)); }
             }
+        }
+        if has_fp8 {
+            expected_names.extend(fp8_core_names(live));
         }
         let rows = doc["programs"].as_array().context("core receipt programs array")?;
         ensure!(rows.len() == count, "incomplete union core receipt");
@@ -395,7 +447,9 @@ impl CorePrograms {
         mtp: bool,
         kv_format: cuteafd_core::GqaRowServingLayout,
         prefill: bool,
+        fp8: Fp8Projections,
     ) -> Result<(u64, u64)> {
+        let stem = |base: &str| fp8.program_stem(base).expect("projection program stem");
         // workspace_rows() retains the m4096 program scratch for every prefill
         // slot, even when the admitted unit is only 64 or 128 logical rows.
         let program_rows = if prefill { 4096 } else { rows };
@@ -418,13 +472,13 @@ impl CorePrograms {
             names.extend([
                 format!("attn_post{suffix}"),
                 "index_expand".into(),
-                format!("attn_projection_m{program_rows}"),
-                format!("attn_o_m{program_rows}"),
+                format!("{}_m{program_rows}", stem("attn_projection")),
+                format!("{}_m{program_rows}", stem("attn_o")),
                 format!("sparse_gqa{suffix}_m{program_rows}"),
             ]);
         }
         if gdn {
-            names.push(format!("gdn_m{program_rows}"));
+            names.push(format!("{}_m{program_rows}", stem("gdn")));
         }
         if ple {
             names.push("ple_fp8".into());
@@ -761,7 +815,7 @@ mod tests {
         let mut records_84 = records_56.clone();
         let mut live_set = BTreeSet::new();
         for layout in GqaRowServingLayout::ALL.iter().copied().filter(|l| l.bms_layout().is_none()) {
-            for rows in [64, 128] { live_set.extend(live_names(layout, rows)); }
+            for rows in [64, 128] { live_set.extend(live_names(layout, rows, Fp8Projections::NONE)); }
         }
         assert_eq!(live_set.len(), 28);
         for live_name in live_set {

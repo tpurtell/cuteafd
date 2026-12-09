@@ -82,7 +82,9 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 mla_kv: args.kv.mla,
                 ernie_mla_kv: args.kv.ernie_mla,
                 qwen_representation: cuteafd_loader::families::qwen4::resident::Qwen4Representation {
-                    fp8_projections: args.fp8_decode, fp8_head: args.mtp_fp8_head },
+                    fp8_projections: args.fp8_projections.unwrap_or(
+                        cuteafd_loader::families::qwen4::resident::Fp8Projections::uniform(args.fp8_decode)),
+                    fp8_head: args.mtp_fp8_head },
                 qwen_attention_plan_rows: args.attention_plan_rows,
                 vision_replicas: args.vision_replicas as usize,
                 host_embedding: args.embedding_placement == Some(crate::shared::token_io::EmbedPlacement::Host),
@@ -5372,7 +5374,7 @@ mod tests {
             gqa_kv_cache: None,
             swa_kv_cache: None,
             kv: Default::default(),
-            fp8_decode: false, mtp_fp8_head: true, attention_plan_rows: None,
+            fp8_decode: false, fp8_projections: None, mtp_fp8_head: true, attention_plan_rows: None,
             kda_fp8: crate::families::glm5_flash::fp8::KdaFp8::Row128,
             kda_state: crate::families::glm5_flash::engine::KdaState::F32,
             head_format: crate::families::glm5_flash::head::GlmfHeadFormat::Fp8, target_head: None,

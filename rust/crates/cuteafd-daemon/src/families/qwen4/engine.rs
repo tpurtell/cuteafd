@@ -36,6 +36,7 @@ use cuteafd_ffi::programs::{Programs, Scalar, VocabularyHead, VOCABULARY_HEAD_WO
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader::formats::fp8_experts::Fp8ExpertTensors;
 use cuteafd_loader::families::qwen4::{NgramHistory, Qwen4Attention, Qwen4Config};
+use cuteafd_loader::families::qwen4::resident::Fp8Projections;
 use crate::shared::spark_intake::SparkLink;
 use cuteafd_transport::expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
 use cuteafd_transport::{
@@ -770,7 +771,8 @@ mod tests {
         assert!(live);
         let required = required_live_programs(cfg.architecture, args.kv_format, decode_cap_for(rows),
             cfg.attention.iter().enumerate().map(|(index, &attention)| LiveLayer {
-                owner: 0, attention, w8: args.fp8_decode, ple_fp8: cfg.ple_layers.contains(&index).then_some(true),
+                owner: 0, attention, fp8: Fp8Projections::uniform(args.fp8_decode),
+                ple_fp8: cfg.ple_layers.contains(&index).then_some(true),
             }));
         assert_eq!(observed.into_inner(), required);
         let selected = |name: &str| cuteafd_loader::families::qwen4::selected_program(name, args.kv_format, live);
@@ -804,7 +806,7 @@ mod tests {
         let required = |layout, cap| {
             let layers = (0..2).flat_map(|owner| [false,true].into_iter().flat_map(move |w8|
                 [Qwen4Attention::Full, Qwen4Attention::Gdn].into_iter().map(move |attention|
-                    LiveLayer { owner, attention, w8, ple_fp8: Some(w8) })));
+                    LiveLayer { owner, attention, fp8: Fp8Projections::uniform(w8), ple_fp8: Some(w8) })));
             required_live_programs(Qwen4Architecture::FlashNext, layout, cap, layers)
         };
         let both_ranks: BTreeSet<_> = [Bf16, Fp8].into_iter().flat_map(|layout|
@@ -1312,6 +1314,7 @@ fn workspace_scratch_programs(
     kv_format: cuteafd_core::GqaRowServingLayout,
     ple: Option<WorkspacePle>,
     mtp_only: bool,
+    fp8: Fp8Projections,
 ) -> Result<(Vec<String>, Option<&'static str>)> {
     let cap = if !decode { "m4096" } else { decode_cap_for(decode_rows) };
     let namespace = prefix(arch);
@@ -1328,9 +1331,12 @@ fn workspace_scratch_programs(
     };
     if let Some(name) = ple_program { names.push(name.to_owned()); }
     for stem in ["gdn", "attn_projection", "attn_o"] {
-        names.push(format!("{namespace}{stem}_{cap}"));
         if arch == Qwen4Architecture::FlashNext {
+            names.push(format!("{namespace}{stem}_{cap}"));
             names.push(format!("{namespace}{stem}_w8_{cap}"));
+        } else {
+            // Qwen4 MoE loads exactly the projection variant its representation selects.
+            names.push(layer_program_name(arch, fp8, stem, cap));
         }
     }
     names.push(format!("{namespace}sparse_gqa{}_{cap}", kv_format.program_suffix()));
@@ -1351,6 +1357,7 @@ struct WorkspaceFactory<'a, 'b> {
     unit_prefill: bool,
     host: HostUploadFlags,
     bf16_lead_head: bool,
+    fp8: Fp8Projections,
 }
 
 /// The inputs of every engine workspace's retained host upload owner.
@@ -1402,7 +1409,7 @@ impl<'a> WorkspaceFactory<'a, '_> {
         let cap = if !decode { "m4096" } else { decode_cap_for(self.decode_rows) };
         let arch = self.cfg.architecture;
         let namespace = prefix(arch);
-        let (names, ple_program) = workspace_scratch_programs(arch, decode, self.decode_rows, self.kv_format, self.ple, self.mtp_only)?;
+        let (names, ple_program) = workspace_scratch_programs(arch, decode, self.decode_rows, self.kv_format, self.ple, self.mtp_only, self.fp8)?;
         let mut scratch = 0;
         for name in names {
             // Flash Next also probes optional FP8 exports across its supported weight modes.
@@ -1781,7 +1788,7 @@ type CheckedForced<'h> = Option<&'h dyn Fn(usize) -> Result<Option<Vec<u8>>>>;
 struct LiveLayer {
     owner: usize,
     attention: Qwen4Attention,
-    w8: bool,
+    fp8: Fp8Projections,
     ple_fp8: Option<bool>,
 }
 
@@ -1796,14 +1803,14 @@ fn required_live_programs(arch: Qwen4Architecture, layout: cuteafd_core::GqaRowS
                 else { FixedProgram::PleFp8.name(arch) });
         }
         match layer.attention {
-            Qwen4Attention::Gdn => add(&layer_program_name(arch, layer.w8, "gdn", cap)),
+            Qwen4Attention::Gdn => add(&layer_program_name(arch, layer.fp8, "gdn", cap)),
             Qwen4Attention::Full => {
-                add(&layer_program_name(arch, layer.w8, "attn_projection", cap));
+                add(&layer_program_name(arch, layer.fp8, "attn_projection", cap));
                 add(&kv_program_name(arch, layout, "attn_post"));
                 add(&format!("{}index_topk_{cap}", prefix(arch)));
                 add(FixedProgram::IndexExpand.name(arch));
                 add(&format!("{}_{cap}", kv_program_name(arch, layout, "sparse_gqa")));
-                add(&layer_program_name(arch, layer.w8, "attn_o", cap));
+                add(&layer_program_name(arch, layer.fp8, "attn_o", cap));
             }
         }
     }
@@ -1855,7 +1862,7 @@ impl<'a> Qwen4Engine<'a> {
             cuteafd_loader::families::qwen4::decode_graph_buckets(self.decode_rows), ple, selected,
             || required_live_programs(self.cfg.architecture, self.kv_format, self.decode_cap(),
                 self.weights.layers.iter().enumerate().map(|(index, layer)| LiveLayer {
-                    owner: self.state_map.layers[index].owner, attention: layer.attention, w8: Self::w8(layer),
+                    owner: self.state_map.layers[index].owner, attention: layer.attention, fp8: layer.fp8_projections(),
                     ple_fp8: self.cfg.ple_layers.contains(&index).then(|| self.ple.as_ref().is_some_and(|p| p.fp8)),
                 })), |rank, name| self.gdn_banks[rank].programs.contains(name))?;
         Ok(())
@@ -1983,8 +1990,7 @@ impl<'a> Qwen4Engine<'a> {
                     .chain(weights.mtp.iter().filter(|_| owner == 0).map(|m| &m.layer))
                     .filter(|layer| layer.attention == Qwen4Attention::Full) {
                     owner_programs.spec(&format!("{namespace}sparse_gqa{kv_suffix}_{cap}"))?;
-                    let stem = if Self::w8(layer) { "attn_projection_w8" } else { "attn_projection" };
-                    owner_programs.spec(&format!("{namespace}{stem}_{cap}"))?;
+                    owner_programs.spec(&layer_program_name(cfg.architecture, layer.fp8_projections(), "attn_projection", cap))?;
                     owner_programs.spec(&format!("{namespace}attn_post{kv_suffix}"))?;
                 }
             }
@@ -3018,6 +3024,7 @@ impl<'a> Qwen4Engine<'a> {
             mtp_only,
             unit_prefill: self.prefill_shape.is_some(), host: self.host_upload_flags(),
             bf16_lead_head: owner == 0 && matches!(self.weights.head, Qwen4Head::Bf16(_)),
+            fp8: self.weights.fp8_projections(),
         }.create(t, decode, logit_rows, span, terminal_rows, units)
     }
 
@@ -4591,7 +4598,7 @@ impl<'a> Qwen4Engine<'a> {
 
     /// FP32 logits of `rows` BF16 head inputs at `x` (rows of `[*, H]`) into the
     /// workspace's logits rows, through the one resident LM head: the BF16 head
-    /// GEMM, or the E4M3 `qwen4_head_fp8` in spans of 16 rows.
+    /// GEMM, or the E4M3 `{prefix}head_fp8` in spans of up to 64 rows.
     fn logits(&self, w: &Workspace<'_>, x: *mut c_void, rows: usize) -> Result<()> {
         let (h, vocab) = (self.cfg.hidden, self.cfg.vocab_size);
         ensure!(
@@ -4611,11 +4618,11 @@ impl<'a> Qwen4Engine<'a> {
                     x.cast_const(), head.buffer.ptr.cast_const(), Self::region(&w.logits, w.logit_offset.get() * vocab * 4, rows * vocab * 4).ptr.cast(), rows, self.execution_stream())
             },
             Qwen4Head::Fp8 { values, scales } => {
-                ensure!(self.cfg.architecture == Qwen4Architecture::FlashNext, "Qwen4 MoE needs its checkpoint BF16 vocabulary head");
+                let program = format!("{}head_fp8", prefix(self.cfg.architecture));
                 for (first, n) in fp8_head_spans(rows) {
                     let input = x.cast::<u8>().wrapping_add(first * h * 2).cast();
                     let out = Self::region(&w.logits, (w.logit_offset.get() + first) * vocab * 4, n * vocab * 4).ptr;
-                    self.run("qwen4_head_fp8", &[("x", input), ("w_fp8", values.buffer.ptr),
+                    self.run(&program, &[("x", input), ("w_fp8", values.buffer.ptr),
                         ("scale", scales.buffer.ptr), ("logits", out)], &[Scalar::I32(n as i32)])?;
                 }
                 Ok(())
@@ -4960,26 +4967,29 @@ impl<'a> Qwen4Engine<'a> {
         unsafe { table.mapped().consumed(self.execution_stream()) }
     }
 
-    /// Layers whose projections are held FP8-only (`--fp8-decode`) take the
-    /// `_w8` programs in every step shape; the prefill programs then add the
-    /// W8A8 switch (`fp8_rows`).
-    fn w8(layer: &Qwen4Layer<'_>) -> bool {
-        layer.has("w_in_fp8")
+    /// Whether `stem`'s program over `layer` reads an E4M3 projection: layers
+    /// whose projections are held FP8-only (`--fp8-decode`, or the Qwen4 MoE
+    /// `--fp8-projections` groups) take the `_w8*` programs in every step
+    /// shape; their prefill programs then add the W8A8 switch (`fp8_rows`).
+    fn w8(layer: &Qwen4Layer<'_>, stem: &str) -> bool {
+        let fp8 = layer.fp8_projections();
+        fp8.program_stem(stem) != Fp8Projections::NONE.program_stem(stem)
     }
 
-    /// The step scalars of a program over `layer`'s projections: `rows`,
+    /// The step scalars of `stem`'s program over `layer`'s projections: `rows`,
     /// plus `fp8_rows` for FP8-only prefill programs.
-    fn w8_scalars(&self, layer: &Qwen4Layer<'_>, rows: Scalar, cap: &str) -> Vec<Scalar> {
+    fn w8_scalars(&self, layer: &Qwen4Layer<'_>, stem: &str, rows: Scalar, cap: &str) -> Vec<Scalar> {
         let mut scalars = vec![rows];
-        if Self::w8(layer) && !Self::is_decode_cap(cap) {
+        if Self::w8(layer, stem) && !Self::is_decode_cap(cap) {
             scalars.push(Scalar::I32(i32::from(self.w8a8_prefill)));
         }
         scalars
     }
 
-    /// `name`'s BF16 operand, or with FP8-only projections its E4M3 values and scales.
+    /// `name`'s BF16 operand, or when the layer holds it FP8-only its E4M3 values and scales.
     fn projection(layer: &Qwen4Layer<'_>, name: &'static str) -> Result<Vec<(&'static str, *mut c_void)>> {
-        if Self::w8(layer) {
+        let (q, _) = cuteafd_loader::families::qwen4::resident::fp8_operands(name).context("projection")?;
+        if layer.has(q) {
             let (q, s) = cuteafd_loader::families::qwen4::resident::fp8_operands(name).context("projection")?;
             Ok(vec![(q, layer.ptr(q)?), (s, layer.ptr(s)?)])
         } else {
@@ -4992,7 +5002,7 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     fn program(&self, layer: &Qwen4Layer<'_>, stem: &str, cap: &str) -> String {
-        layer_program_name(self.cfg.architecture, Self::w8(layer), stem, cap)
+        layer_program_name(self.cfg.architecture, layer.fp8_projections(), stem, cap)
     }
 
     fn gdn(&self, w: &Workspace<'_>, index: usize, layer: &Qwen4Layer<'_>, rows: Scalar, cap: &str, spec: bool)
@@ -5016,7 +5026,7 @@ impl<'a> Qwen4Engine<'a> {
             self.run(&name, &pointers, &[rows, Scalar::I32(i32::from(spec))])
         } else {
             ensure!(!spec, "speculative steps take the decode programs");
-            self.run(&name, &pointers, &self.w8_scalars(layer, rows, cap))
+            self.run(&name, &pointers, &self.w8_scalars(layer, "gdn", rows, cap))
         }
     }
 
@@ -5043,7 +5053,8 @@ impl<'a> Qwen4Engine<'a> {
         let mut pointers = vec![("x", w.live(&w.x, self.cfg.hidden * 2))];
         pointers.extend(Self::projection(layer, "w_in")?);
         pointers.push(("scratch", w.scratch.buffer.ptr));
-        self.run(&self.program(layer, "attn_projection", cap), &pointers, &self.w8_scalars(layer, rows, cap))?;
+        self.run(&self.program(layer, "attn_projection", cap), &pointers,
+            &self.w8_scalars(layer, "attn_projection", rows, cap))?;
         // The BF16 projection is the prefix of the same scratch allocation used by the fused producer.
         let mut post_pointers = vec![("proj", w.scratch.buffer.ptr), ("q_norm", layer.ptr("q_norm")?), ("k_norm", layer.ptr("k_norm")?),
             ("iq_norm", layer.ptr("iq_norm")?), ("ik_norm", layer.ptr("ik_norm")?),
@@ -5116,7 +5127,7 @@ impl<'a> Qwen4Engine<'a> {
         let mut pointers = vec![("attn", w.attn.buffer.ptr), ("gate", w.gate.buffer.ptr)];
         pointers.extend(Self::projection(layer, "w_o")?);
         pointers.extend([("out", w.live(&w.delta, self.cfg.hidden * 2)), ("scratch", w.scratch.buffer.ptr)]);
-        self.run(&self.program(layer, "attn_o", cap), &pointers, &self.w8_scalars(layer, rows, cap))
+        self.run(&self.program(layer, "attn_o", cap), &pointers, &self.w8_scalars(layer, "attn_o", rows, cap))
     }
 
     /// Router, shared expert and routed experts; leaves `bf16(routed + shared)` in `delta`.
@@ -5853,13 +5864,12 @@ pub(super) fn kv_program_name(
     format!("{}{stem}{}", prefix(arch), kv_format.program_suffix())
 }
 
-pub(super) fn layer_program_name(arch: Qwen4Architecture, w8: bool, stem: &str, cap: &str) -> String {
-    let namespace = prefix(arch);
-    if w8 {
-        format!("{namespace}{stem}_w8_{cap}")
-    } else {
-        format!("{namespace}{stem}_{cap}")
-    }
+/// The program of a layer's projection program `stem` (`gdn`, `attn_projection`,
+/// `attn_o`) when the layer holds the `fp8` groups as E4M3: the BF16 program, the
+/// FP8-only `_w8` program, or (GDN with one FP8 projection) `gdn_w8in` / `gdn_w8out`.
+pub(super) fn layer_program_name(arch: Qwen4Architecture, fp8: Fp8Projections, stem: &str, cap: &str) -> String {
+    let variant = fp8.program_stem(stem).unwrap_or_else(|| panic!("{stem} is not a projection program"));
+    format!("{}{variant}_{cap}", prefix(arch))
 }
 
 /// Largest live verify batch width whose forward math is guaranteed bitwise identical
@@ -6430,10 +6440,10 @@ mod prefill_unit_tests {
         // rank 1 omits it and drops back to `qwen4moe_hc_pre` (138,444,800 B), zero PLE inflation.
         for decode_rows in [64usize, 128] {
             let (r0_names, _) = workspace_scratch_programs(
-                Qwen4Architecture::Moe, true, decode_rows, GqaRowServingLayout::Fp8, r0_ple, false,
+                Qwen4Architecture::Moe, true, decode_rows, GqaRowServingLayout::Fp8, r0_ple, false, Fp8Projections::NONE,
             )?;
             let (r1_names, _) = workspace_scratch_programs(
-                Qwen4Architecture::Moe, true, decode_rows, GqaRowServingLayout::Fp8, r1_ple, false,
+                Qwen4Architecture::Moe, true, decode_rows, GqaRowServingLayout::Fp8, r1_ple, false, Fp8Projections::NONE,
             )?;
             assert!(r0_names.iter().any(|n| n == "qwen4moe_ple_fp8"));
             assert!(!r1_names.iter().any(|n| n == "qwen4moe_ple_fp8"));
@@ -6458,15 +6468,15 @@ mod prefill_unit_tests {
         // Prefill workspace: rank 1 omits `qwen4moe_ple_fp8`, `ple_rows`, and `local` PLE IDs;
         // MTP-only prefill also omits PLE and fails closed if handed `ple: Some(...)`.
         let (prefill_r1_names, _) = workspace_scratch_programs(
-            Qwen4Architecture::Moe, false, 64, GqaRowServingLayout::Fp8, r1_ple, false,
+            Qwen4Architecture::Moe, false, 64, GqaRowServingLayout::Fp8, r1_ple, false, Fp8Projections::NONE,
         )?;
         assert!(!prefill_r1_names.iter().any(|n| n == "qwen4moe_ple_fp8"));
         let (mtp_names, _) = workspace_scratch_programs(
-            Qwen4Architecture::Moe, false, 64, GqaRowServingLayout::Fp8, None, true,
+            Qwen4Architecture::Moe, false, 64, GqaRowServingLayout::Fp8, None, true, Fp8Projections::NONE,
         )?;
         assert!(!mtp_names.iter().any(|n| n == "qwen4moe_ple_fp8"));
         assert!(workspace_scratch_programs(
-            Qwen4Architecture::Moe, false, 64, GqaRowServingLayout::Fp8, engine_ple, true,
+            Qwen4Architecture::Moe, false, 64, GqaRowServingLayout::Fp8, engine_ple, true, Fp8Projections::NONE,
         ).is_err());
 
         let prefill_r0_req = qwen_step_workspace_requests(
@@ -6492,14 +6502,14 @@ mod prefill_unit_tests {
         // FlashNext non-PLE rank omits both `qwen4_ple_fp8` and `qwen4_ple_bf16` scratch.
         let (flash_r0_fp8, _) = workspace_scratch_programs(
             Qwen4Architecture::FlashNext, true, 64, GqaRowServingLayout::Fp8,
-            Some(WorkspacePle { fp8: true, row_bytes: 160 }), false,
+            Some(WorkspacePle { fp8: true, row_bytes: 160 }), false, Fp8Projections::NONE,
         )?;
         let (flash_r0_bf16, _) = workspace_scratch_programs(
             Qwen4Architecture::FlashNext, true, 64, GqaRowServingLayout::Fp8,
-            Some(WorkspacePle { fp8: false, row_bytes: 320 }), false,
+            Some(WorkspacePle { fp8: false, row_bytes: 320 }), false, Fp8Projections::NONE,
         )?;
         let (flash_r1_none, _) = workspace_scratch_programs(
-            Qwen4Architecture::FlashNext, true, 64, GqaRowServingLayout::Fp8, None, false,
+            Qwen4Architecture::FlashNext, true, 64, GqaRowServingLayout::Fp8, None, false, Fp8Projections::NONE,
         )?;
         let ple_names = |names: Vec<String>| names.into_iter().filter(|n| n.starts_with("qwen4_ple_")).collect::<Vec<_>>();
         assert_eq!(ple_names(flash_r0_fp8), ["qwen4_ple_fp8_decode"]);
@@ -6996,12 +7006,12 @@ mod verify_invariance_tests {
             index_expand: FixedProgram::IndexExpand.name(arch),
             add: FixedProgram::Add.name(arch),
             ple,
-            gdn: layer_program_name(arch, w8, "gdn", cap),
-            attn_projection: layer_program_name(arch, w8, "attn_projection", cap),
+            gdn: layer_program_name(arch, Fp8Projections::uniform(w8), "gdn", cap),
+            attn_projection: layer_program_name(arch, Fp8Projections::uniform(w8), "attn_projection", cap),
             attn_post: kv_program_name(arch, kv_format, "attn_post"),
             index_topk: format!("{}index_topk_{cap}", prefix(arch)),
             sparse_gqa: format!("{}_{cap}", kv_program_name(arch, kv_format, "sparse_gqa")),
-            attn_o: layer_program_name(arch, w8, "attn_o", cap),
+            attn_o: layer_program_name(arch, Fp8Projections::uniform(w8), "attn_o", cap),
             attention_plan_rows: attention_plan.rows(),
             fp8_head_span_count: fp8_head_spans(live_rows).count(),
         })

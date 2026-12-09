@@ -13,7 +13,7 @@ pub(super) fn single_weights(args: &EngineArgs, checkpoint: &cuteafd_loader::pla
     use cuteafd_loader::families::qwen4::resident::Qwen4Representation;
     use cuteafd_loader::plan::encoder::EncoderKind;
     let mut weights = qwen4::single_owner_weights(checkpoint, cfg, layers, mtp,
-        Qwen4Representation { fp8_projections: args.fp8_decode, fp8_head: args.mtp_fp8_head },
+        Qwen4Representation { fp8_projections: cuteafd_loader::families::qwen4::resident::Fp8Projections::uniform(args.fp8_decode), fp8_head: args.mtp_fp8_head },
         args.token_io.embed_placement == crate::shared::token_io::EmbedPlacement::Host)?;
     if let Some(encoder) = &args.serving_encoder {
         if matches!(encoder.kind, EncoderKind::Rtx { gpu: 0 }) {
@@ -155,7 +155,7 @@ pub(super) fn preallocate(library: &NativeLibrary, args: &EngineArgs,
     let sparks = args.peers.as_ref().map_or(0, |peers| peers.split(',').count());
     let mut experts = if args.shared_only || catalog.is_none() { None }
         else { Some(qwen4::QwenExperts::read(catalog.unwrap(), &args.native_lib, layers, 1, rows as u64)?) };
-    let selected = Qwen4Representation { fp8_projections: args.fp8_decode, fp8_head: args.mtp_fp8_head };
+    let selected = Qwen4Representation { fp8_projections: cuteafd_loader::families::qwen4::resident::Fp8Projections::uniform(args.fp8_decode), fp8_head: args.mtp_fp8_head };
     let embedding = if args.token_io.embed_placement == crate::shared::token_io::EmbedPlacement::Gpu {
         weight_layout::embedding_table_bytes(checkpoint)? } else { 0 };
     let arenas = weight_layout::coordinator_arenas(checkpoint, cfg, &vec![0; layers], 1,
@@ -568,7 +568,7 @@ pub(super) fn dual_weights(args: &EngineArgs, checkpoint: &cuteafd_loader::plan:
     cfg: &Qwen4Config, layers: usize, mtp: bool) -> Result<DualWeightPlan> {
     use cuteafd_loader::families::qwen4::{resident::{checkpoint_resident_bytes, Qwen4Representation},
         weight_layout::{dual_arenas, embedding_table_bytes}};
-    let selected = Qwen4Representation { fp8_projections: args.fp8_decode, fp8_head: args.mtp_fp8_head };
+    let selected = Qwen4Representation { fp8_projections: cuteafd_loader::families::qwen4::resident::Fp8Projections::uniform(args.fp8_decode), fp8_head: args.mtp_fp8_head };
     let resident = checkpoint_resident_bytes(checkpoint, cfg, layers, mtp, selected)?;
     let embedding = if args.token_io.embed_placement == crate::shared::token_io::EmbedPlacement::Gpu {
         embedding_table_bytes(checkpoint)? } else { 0 };
@@ -1526,7 +1526,8 @@ mod tests {
                     context_tokens: 131072, prefill_rows: 64, concurrency: 8, state_slots: Some(8),
                     prefix_slots: Some(0), native_mtp_layers: args.mtp, host_embedding: host,
                     qwen_attention_plan_rows: attention_rows,
-                    qwen_representation: cuteafd_loader::families::qwen4::resident::Qwen4Representation { fp8_projections, fp8_head },
+                    qwen_representation: cuteafd_loader::families::qwen4::resident::Qwen4Representation {
+                        fp8_projections: cuteafd_loader::families::qwen4::resident::Fp8Projections::uniform(fp8_projections), fp8_head },
                     workspace_manifest: Some(manifest_path.clone()), ..Default::default() }), ..Default::default() })?;
             assert!(report.placement_supported, "{:?}", report.hints);
             assert_eq!(report.attention_placement, cuteafd_loader::placement::AttentionPlacement::Layers);
@@ -1851,7 +1852,8 @@ mod dual_push_tests {
         let mut arms = 0;
         for (fp8_decode, fp8_head) in [(false, false), (true, false), (false, true), (true, true)] {
             let load = std::rc::Rc::new(DenseLoad::push(&library));
-            let loader = super::super::weights::Qwen4Loader { library: &library, checkpoint: &checkpoint, fp8_decode,
+            let loader = super::super::weights::Qwen4Loader { library: &library, checkpoint: &checkpoint,
+                fp8_projections: cuteafd_loader::families::qwen4::resident::Fp8Projections::uniform(fp8_decode),
                 fp8_scales: crate::shared::fp8_linear::Fp8Scales::Amax, stream: std::ptr::null_mut(), dense: load.clone(), arenas: None };
             let ranks: Vec<_> = (0..2).map(|id| (Device { library: &library, id }, std::ptr::null_mut())).collect();
             let model = loader.model_placed(&cfg, &owners, &ranks, true, fp8_head)?;

@@ -89,12 +89,13 @@ pub(super) fn packed_inventory<'a>(arch: Qwen4Architecture, required: impl IntoI
         let role = match op {
             "hc_pre" | "hc_post_pre" | "hc_post" | "router_scores" | "shared" | "add" | "ple_fp8" => PackedRows,
             "ple_bf16" | "expert_input_quant" if arch == Qwen4Architecture::FlashNext => PackedRows,
-            "head_fp8" | "ple_fp8_decode" | "ple_bf16_decode" if arch == Qwen4Architecture::FlashNext => SequenceLocal,
+            "ple_fp8_decode" | "ple_bf16_decode" if arch == Qwen4Architecture::FlashNext => SequenceLocal,
+            "head_fp8" => SequenceLocal,
             "head" | "mtp_feedback" | "gdn_commit" | "gdn_commit_m128"
                 | "ple_commit" | "ple_commit_m128" | "index_expand" => SequenceLocal,
             _ if kv_record_operation(op).is_some() => SequenceLocal,
             _ if arch == Qwen4Architecture::Moe && op.rsplit_once("_m").is_some_and(|(stem, rows)|
-                matches!(stem, "gdn" | "attn_projection" | "index_topk" | "attn_o")
+                (matches!(stem, "index_topk") || cuteafd_loader::families::qwen4::resident::Fp8Projections::stem_base(stem).is_some())
                     && matches!(rows, "64" | "128" | "4096")) => SequenceLocal,
             _ if arch == Qwen4Architecture::FlashNext && ["gdn_", "attn_projection_", "index_topk_", "attn_o_"]
                 .iter().any(|stem| op.starts_with(stem)) => SequenceLocal,
@@ -119,7 +120,11 @@ fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
     };
     let record = kv_record_operation(op);
     let stem = if let Some(layout) = record { stem.strip_suffix(layout.program_suffix()).expect("record name") } else { stem };
+    // FP8-only projection programs: both projections (`_w8`), or for a Qwen4 MoE GDN layer
+    // only its in-projection (`_w8in`) or out-projection (`_w8out`).
     let (stem, weights) = if let Some(stem) = stem.strip_suffix("_w8") { (stem, json!("only")) }
+        else if let Some(stem) = stem.strip_suffix("_w8in").filter(|&s| s == "gdn") { (stem, json!("in")) }
+        else if let Some(stem) = stem.strip_suffix("_w8out").filter(|&s| s == "gdn") { (stem, json!("out")) }
         else if let Some(stem) = stem.strip_suffix("_fp8").filter(|_| rows.is_some()) { (stem, json!(true)) }
         else { (stem, json!(false)) };
     let decode_ple = cfg.architecture == Qwen4Architecture::FlashNext && matches!(stem, "ple_fp8_decode" | "ple_bf16_decode");
@@ -209,7 +214,7 @@ fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
             }
             geometry["max_rows"] = json!(rows);
             let is_decode = rows <= 128;
-            if weights == "only" || stem == "sparse_gqa" {
+            if matches!(weights.as_str(), Some("only" | "in" | "out")) || stem == "sparse_gqa" {
                 geometry[if stem == "sparse_gqa" { "route" } else { "mode" }] = json!(if is_decode { "decode" } else { "prefill" });
             }
             if stem == "gdn" {

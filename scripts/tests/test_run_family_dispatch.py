@@ -3122,6 +3122,34 @@ def test_qwen_bucket_mode_and_packing_reach_plan_and_serve(tmp_path, family, mod
         if family == "qwen4_moe":
             assert _kv_flag(command, "--embedding-placement") == "gpu"
 
+@pytest.mark.parametrize("setting,projections,head", [
+    ("", None, None),
+    ("QWEN_FP8_DECODE=on\n", "all", None),
+    ("QWEN_FP8_DECODE=off\nQWEN_FP8_HEAD=off\n", "none", "false"),
+    ("QWEN_FP8_DECODE=gdn-in,attn-o\nQWEN_FP8_HEAD=on\n", "gdn-in,attn-o", "true"),
+    ("QWEN_FP8_HEAD=on\n", None, "true"),
+])
+def test_qwen_moe_fp8_groups_reach_plan_and_serve(tmp_path, setting, projections, head):
+    """Qwen4 MoE FP8-at-load is opt-in per projection group and for the head, in plan and serve alike."""
+    keys = "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=off\nVISION=off\n" + setting
+    result = _family_launch_result(tmp_path, _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8", keys, root_launcher=True)
+    assert result.returncode == 0, result.stderr
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    serve = next(line for line in result.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
+    for command in (plan, serve):
+        assert _kv_flag(command, "--fp8-projections") == projections
+        assert _kv_flag(command, "--mtp-fp8-head") == head
+        assert _kv_flag(command, "--fp8-decode") is None
+
+
+@pytest.mark.parametrize("setting", ["QWEN_FP8_DECODE=gdn\n", "QWEN_FP8_DECODE=gdn-in,\n", "QWEN_FP8_HEAD=auto\n"])
+def test_qwen_moe_fp8_groups_refuse_unknown_values(tmp_path, setting):
+    keys = "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=off\nVISION=off\n" + setting
+    result = _family_launch_result(tmp_path, _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8", keys, root_launcher=True)
+    assert result.returncode != 0
+    assert "QWEN_FP8_" in result.stderr
+    assert "docker " not in result.stderr
+
 def test_qwen_moe_host_embedding_is_still_unqualified(tmp_path):
     keys = ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=off\n"
             "VISION=off\nEMBEDDING=host\n")

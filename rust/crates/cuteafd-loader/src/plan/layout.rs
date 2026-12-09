@@ -447,8 +447,7 @@ impl Default for LayoutOptions {
             inkling_swa_kv: crate::families::inkling2::DEFAULT_SWA_KV,
             inkling_kv: crate::families::inkling2::DEFAULT_KV,
             qwen_exact_packing: false,
-            qwen_representation: crate::families::qwen4::resident::Qwen4Representation {
-                fp8_projections: false, fp8_head: false },
+            qwen_representation: crate::families::qwen4::resident::Qwen4Representation::default(),
             qwen_attention_plan_rows: None,
             onboard: None,
             exchange_f32: false,

@@ -55,6 +55,27 @@ pub(super) fn validate_abi(op: &str, spec: &ProgramSpec) -> Result<()> {
     let stem = record.and_then(|layout| stem.strip_suffix(layout.program_suffix())).unwrap_or(stem);
     let is_bms = record.is_some_and(|layout| layout.bms_layout().is_some());
     let is_rotated_i4mr = record == Some(cuteafd_core::GqaRowServingLayout::I4mr);
+    // FP8-only projection programs (`--fp8-projections`): the BF16 program's ABI with each
+    // E4M3 operand as its values and scales, plus `fp8_rows` (the W8A8 switch) in prefill.
+    if let Some(base) = cuteafd_loader::families::qwen4::resident::Fp8Projections::stem_base(stem).filter(|&base| base != stem) {
+        let cap = cap.ok_or_else(|| anyhow::anyhow!("{}: FP8 projection program without a row capacity", spec.name))?;
+        let fp8 = |operand: &str| match stem {
+            "gdn_w8" => matches!(operand, "w_in" | "w_out"),
+            "gdn_w8in" => operand == "w_in",
+            "gdn_w8out" => operand == "w_out",
+            _ => matches!(operand, "w_in" | "w_o"),
+        };
+        let pointers = match (base, cap) {
+            ("gdn", 64 | 128) => "x w_in conv_w a_log dt_bias norm_w w_out conv_state state slots seq_first out replay scratch",
+            ("gdn", _) => "x w_in conv_w a_log dt_bias norm_w w_out conv_state state slots seq_first out scratch",
+            ("attn_projection", _) => "x w_in scratch",
+            _ => "attn gate w_o out scratch",
+        }.split_ascii_whitespace().flat_map(|p| if fp8(p) { vec![format!("{p}_fp8"), format!("{p}_scale")] }
+            else { vec![p.to_owned()] }).collect::<Vec<_>>().join(" ");
+        let decode = cap <= 128;
+        let scalars: &[u8] = match (base, decode) { ("gdn", _) | (_, false) => b"ii", _ => b"i" };
+        return check_abi(spec, &pointers, scalars, cap, false, stem);
+    }
     let (pointers, scalars, capacity): (&str, &[u8], u32) = match (stem, cap) {
         ("hc_pre", None) => ("residual norm w_di w_up y inject scratch", b"i", 4096),
         ("hc_post_pre", None) => ("x residual inject norm w_di w_up residual_out y scratch", b"i", 4096),
@@ -64,6 +85,7 @@ pub(super) fn validate_abi(op: &str, spec: &ProgramSpec) -> Result<()> {
         ("shared", None) => ("x w_gate_up w_down out scratch", b"i", 4096),
         ("router_scores", None) => ("x w logits", b"i", 4096),
         ("add", None) => ("a b out", b"i", 4096),
+        ("head_fp8", None) => ("x w_fp8 scale logits", b"i", 64),
         ("ple_fp8", None) => ("streams ids table scale w_kv norm_key norm_query norm_conv conv_w conv_state slots seq_first replay scratch", b"ii", 4096),
         ("ple_commit", None | Some(128)) => ("conv_state replay tables", b"i", cap.unwrap_or(64)),
         ("gdn_commit", None | Some(128)) => ("state conv_state replay tables", b"iii", cap.unwrap_or(64)),
@@ -91,6 +113,10 @@ pub(super) fn validate_abi(op: &str, spec: &ProgramSpec) -> Result<()> {
         ("bms_seal_from", None) if is_bms => ("launch_rows kv_cache token_starts page_ids", b"li", 4096),
         _ => bail!("{}: no supported Qwen4 MoE nonexpert program", spec.name),
     };
+    check_abi(spec, pointers, scalars, capacity, is_bms, stem)
+}
+
+fn check_abi(spec: &ProgramSpec, pointers: &str, scalars: &[u8], capacity: u32, is_bms: bool, stem: &str) -> Result<()> {
     let is_live = spec.name.ends_with("_live");
     ensure!(
         !is_live || (!is_bms && !matches!(stem, "ple_commit" | "gdn_commit" | "bms_seal" | "bms_seal_from")),
@@ -136,6 +162,62 @@ mod tests {
         Ok(rows.into_iter().map(|row| (row.name.clone(), ProgramSpec { name: row.name, pointers: row.pointers,
             scalar_kinds: row.scalar_kinds.into_bytes(), capacity_rows: row.capacity_rows,
             geometry: row.geometry, scratch: row.scratch })).collect())
+    }
+
+    // The opt-in FP8 group (`--fp8-projections`, `--mtp-fp8-head`) exported at fork f8fed767.
+    fn exported_fp8() -> Result<BTreeMap<String, ProgramSpec>> {
+        #[derive(serde::Deserialize)]
+        struct Export {
+            name: String, pointers: Vec<String>, scalar_kinds: String, capacity_rows: u32,
+            scratch: std::collections::HashMap<String, u64>, geometry: serde_json::Value,
+        }
+        let rows: Vec<Export> = serde_json::from_str(include_str!("../../../../tests/fixtures/qwen4_moe_fp8_core_programs.json"))?;
+        Ok(rows.into_iter().map(|row| (row.name.clone(), ProgramSpec { name: row.name, pointers: row.pointers,
+            scalar_kinds: row.scalar_kinds.into_bytes(), capacity_rows: row.capacity_rows,
+            geometry: row.geometry, scratch: row.scratch })).collect())
+    }
+
+    #[test]
+    fn fp8_projection_and_head_exports_bind_their_bf16_abi_with_e4m3_operands() -> Result<()> {
+        use cuteafd_loader::families::qwen4::resident::Fp8Projections;
+        let cfg = config()?;
+        let base = exported()?;
+        let fp8 = exported_fp8()?;
+        assert_eq!(fp8.len(), 16);
+        for (name, spec) in &fp8 {
+            validate(&cfg, 1_048_576, spec)?;
+            let op = name.strip_prefix("qwen4moe_").unwrap();
+            if op == "head_fp8" {
+                assert_eq!(spec.pointers, ["x", "w_fp8", "scale", "logits"]);
+                continue;
+            }
+            // Each E4M3 operand replaces its BF16 operand in place; prefill adds `fp8_rows`.
+            let (stem, cap) = op.rsplit_once("_m").unwrap();
+            let bf16 = &base[&format!("qwen4moe_{}_m{cap}", Fp8Projections::stem_base(stem).unwrap())];
+            let widened: Vec<_> = bf16.pointers.iter().flat_map(|p| {
+                let fp8_name = format!("{p}_fp8");
+                if spec.pointers.contains(&fp8_name) { vec![fp8_name, format!("{p}_scale")] } else { vec![p.clone()] }
+            }).collect();
+            assert_eq!(spec.pointers, widened, "{name}");
+            let prefill = cap == "4096" && spec.scalar_kinds.len() == bf16.scalar_kinds.len() + 1;
+            assert!(prefill || spec.scalar_kinds == bf16.scalar_kinds, "{name}");
+            assert_eq!(spec.capacity_rows, bf16.capacity_rows, "{name}");
+            // A wrong FP8 variant name, operand order or scalar list is refused.
+            let mut wrong = spec.clone();
+            wrong.pointers.swap(1, 2);
+            assert!(validate(&cfg, 1_048_576, &wrong).is_err(), "{name} pointer order");
+            let mut wrong = spec.clone();
+            wrong.scalar_kinds.push(b'i');
+            assert!(validate(&cfg, 1_048_576, &wrong).is_err(), "{name} scalars");
+        }
+        for (name, weights) in [("qwen4moe_gdn_w8_m64", "only"), ("qwen4moe_gdn_w8in_m128", "in"),
+            ("qwen4moe_gdn_w8out_m4096", "out"), ("qwen4moe_attn_o_w8_m4096", "only")] {
+            assert_eq!(fp8[name].geometry["fp8_weights"], weights);
+            let mut wrong = fp8[name].clone();
+            wrong.geometry["fp8_weights"] = "both".into();
+            assert!(validate(&cfg, 1_048_576, &wrong).is_err(), "{name} fp8_weights");
+        }
+        Ok(())
     }
 
     fn bind(cfg: &Qwen4Config, layout: GqaRowServingLayout, specs: &BTreeMap<String, ProgramSpec>) -> Result<()> {
@@ -276,8 +358,8 @@ mod tests {
             spec.geometry.as_object_mut().unwrap().remove(field);
             assert!(validate(&cfg, 1_048_576, spec).is_err(), "{name}.{field}");
         }
-        for unsupported in ["qwen4moe_ple_bf16", "qwen4moe_head_fp8", "qwen4moe_gdn_w8_m64",
-            "qwen4moe_hc_pre_m4096", "qwen4moe_gdn_commit_m64", "qwen4moe_expert_input_quant"] {
+        for unsupported in ["qwen4moe_ple_bf16", "qwen4moe_attn_post_w8", "qwen4moe_attn_o_w8in_m64",
+            "qwen4moe_gdn_w8_m256", "qwen4moe_hc_pre_m4096", "qwen4moe_gdn_commit_m64", "qwen4moe_expert_input_quant"] {
             let mut spec = specs.remove("qwen4moe_add").unwrap();
             spec.name = unsupported.to_owned();
             assert!(validate(&cfg, 1, &spec).is_err(), "{unsupported}");
