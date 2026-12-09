@@ -1197,6 +1197,9 @@ impl Allocator {
 struct Workspace<'a> {
     ple_program: Option<&'static str>,
     rows: usize,
+    /// Decode/verify (fixed `decode_rows` extent) rather than prefill: the
+    /// phase picks per-step kernels, never the live row count.
+    decode: bool,
     slot_rows: usize,
     row_offset: Cell<usize>,
     position: Cell<usize>,
@@ -1426,7 +1429,7 @@ impl<'a> WorkspaceFactory<'a, '_> {
         let head_workspace = self.alloc(VOCABULARY_HEAD_WORKSPACE)?;
         let (topk, heads, hd) = (self.cfg.topk, self.cfg.heads, self.cfg.head_dim);
         Ok(Workspace {
-            ple_program, rows: t, slot_rows: span, row_offset: Cell::new(0), position: Cell::new(0), units: Cell::new(false),
+            ple_program, rows: t, decode, slot_rows: span, row_offset: Cell::new(0), position: Cell::new(0), units: Cell::new(false),
             streams: [self.alloc(span * HC * h * 2)?, self.alloc(span * HC * h * 2)?],
             inject: self.alloc(span * HC * 2)?,
             x: self.alloc(span * h * 2)?,
@@ -5169,8 +5172,9 @@ impl<'a> Qwen4Engine<'a> {
         self.run(FixedProgram::Scores.name(self.cfg.architecture), scores, &[rows])?;
         // SAFETY: logits and route outputs are live buffers of `t` rows.
         unsafe {
-            if self.cfg.architecture == Qwen4Architecture::Moe && t <= DECODE_ROWS {
-                // The same ids and weights from one warp per row (decode latency).
+            // Decode/verify workspaces (64- or 128-row extents) select with one warp
+            // per row; prefill keeps the block kernel. Chosen by phase, never by rows.
+            if self.cfg.architecture == Qwen4Architecture::Moe && w.decode {
                 self.library.router_select_softmax_warp(w.router_logits.buffer.ptr, w.route_ids.buffer.ptr,
                     w.route_weights.buffer.ptr, t, self.cfg.experts, self.cfg.topk, 1.0, true, self.execution_stream())?;
             } else {
@@ -7166,6 +7170,16 @@ mod verify_invariance_tests {
         assert!(decode_graphed.contains("let moe_inside = index < layers.len() && !key.live && self.moe_capturable(index);"));
         assert_eq!(decode_graphed.matches("self.moe_experts(w, index, t, rows, true)?;").count(), 2);
         assert!(decode_graphed.contains("if moe_inside {") && decode_graphed.contains("if !moe_inside {"));
+        // The router select kernel follows the workspace phase, not the batch row count.
+        let front = body.split_once("    fn moe_front(").unwrap().1
+            .split_once("    fn shared(").unwrap().0;
+        assert!(front.contains("if self.cfg.architecture == Qwen4Architecture::Moe && w.decode {"));
+        assert_eq!(front.matches("router_select_softmax_warp(").count(), 1);
+        assert_eq!(front.matches("router_select_softmax(").count(), 1);
+        for rows_branch in ["t <=", "t <", "t >", "rows <", "rows >", "DECODE_ROWS", "decode_rows"] {
+            assert!(!front.contains(rows_branch), "moe_front must not branch on row count: {rows_branch}");
+        }
+        assert!(body.contains("ple_program, rows: t, decode, slot_rows: span,"));
         let capturable = body.split_once("    fn moe_capturable(").unwrap().1
             .split_once("    /// A decode step as captured segments").unwrap().0;
         assert!(capturable.contains("emulated_exchange_us() == 0") && capturable.contains("LocalRouted::Whole(_)"));
