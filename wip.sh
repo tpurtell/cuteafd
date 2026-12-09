@@ -215,8 +215,8 @@ if [[ "${CUTEAFD_WIP_EXLR8_AOT:-OFF}" == ON ]]; then
   [[ -n "${CUTEAFD_WIP_EXLR8_FAMILIES:-}" ]] || release_die "EXLR8 enabled without explicit family scope"
   wip_exlr8_env=(-e CUTEAFD_WIP_EXLR8_AOT=ON -e "CUTEAFD_WIP_EXLR8_FAMILIES=$CUTEAFD_WIP_EXLR8_FAMILIES")
 fi
-# Private #524 build-only candidate role. Both families must be explicit in
-# the resolved union; a borrowed role is not a qualified candidate. OFF
+# Private #524 build-only candidate role. The exact family selection must
+# match the mode; a borrowed role is not a qualified candidate. OFF
 # preserves the existing forwarding and slot-key behavior.
 private_inkling_swa_fp8_aot="${CUTEAFD_WIP_PRIVATE_INKLING_SWA_FP8_AOT:-OFF}"
 case "$private_inkling_swa_fp8_aot" in ON|OFF|MINI) ;; *) release_die "CUTEAFD_WIP_PRIVATE_INKLING_SWA_FP8_AOT must be ON, OFF or MINI" ;; esac
@@ -228,7 +228,8 @@ if [[ "$private_inkling_swa_fp8_aot" != OFF ]]; then
     release_die "Private Inkling FP8 SWA requires the exact selected coordinator AOT scopes"
   [[ "$role" != expert ]] || release_die "Private Inkling FP8 SWA requires the coordinator role"
   [[ -z "$from_slot" ]] || release_die "Private Inkling FP8 SWA requires a freshly selected role, not --from-slot"
-  wip_private_inkling_swa_fp8_env=(-e "CUTEAFD_WIP_PRIVATE_INKLING_SWA_FP8_AOT=$private_inkling_swa_fp8_aot")
+  wip_private_inkling_swa_fp8_env=(-e "CUTEAFD_WIP_PRIVATE_INKLING_SWA_FP8_AOT=$private_inkling_swa_fp8_aot"
+    -e CUTEAFD_WIP_NATIVE_STORE=/wip/cache/native-store)
 fi
 # Live-row namespaces (*_live decode programs, #300): forwarded to the coordinator
 # leg only when set, so an unset build's environment, slot key and native key
@@ -1412,6 +1413,11 @@ sync_seed_source() {
 # native_store_sync HOST ROOT ARCH KEYFILE import|publish (HOST "" = local)
 native_store_sync() {
   local host="$1" root="$2" arch="$3" output="$4" direction="$5"
+  # A private coordinator union must never be imported from or published
+  # to the host-wide native store. Its namespaced WIP slot owns the DSO.
+  if [[ "$output" == coordinator && "$private_inkling_swa_fp8_aot" != OFF ]]; then
+    return 0
+  fi
   local script='
 set -euo pipefail
 root="$1"; arch="$2"; output="$3"; direction="$4"; cache_root="${5:?missing cache root}"
