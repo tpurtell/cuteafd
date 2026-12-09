@@ -86,7 +86,7 @@ class CachedGreedy:
     """Native text-only vendor cache path over original F32 promoted weights.
 
     Instantiate the meta model once, populate exactly verified text layers,
-    retaining BF16 expert mmap slices and lazy PLE rows. No vision/MTP or
+    using demand-only BF16 expert slabs and lazy PLE rows. No vision/MTP or
     native lower-precision kernels, no full expanded resident expert table.
     """
     def __init__(self, family):
@@ -103,6 +103,7 @@ class CachedGreedy:
             family.checkpoint.close()
         with family.trace.span("greedy_head_load"):
             family.load_final()
+            family.checkpoint.close()
         text.hyper_connection_mixer, self.head = family.outer
         family.outer = None
         text.rotary_emb = family.rotary

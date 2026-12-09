@@ -167,7 +167,7 @@ class Family:
                 parent, _, leaf = name.rpartition(".")
                 owner = layer.get_submodule(parent)
                 del owner._parameters[leaf]
-                object.__setattr__(owner, leaf, model.LazyExperts(self._mmap(prefix + name), self.device, self.checkpoint))
+                object.__setattr__(owner, leaf, model.LazyExperts(self.checkpoint, prefix + name, self.device))
             else:
                 stored = self.checkpoint.get(prefix + name, self.device)
                 self._fill(layer, name, stored.float() if stored.is_floating_point() else stored)

@@ -60,20 +60,39 @@ def ordered_experts(experts, hidden_states, top_k_index, top_k_weights):
 
 
 class LazyExperts:
-    """Use Muse's per-expert promotion, with an mmap stack instead of F32 resident weights."""
+    """Read one routed BF16 slab; own only its promoted F32 result.
 
-    def __init__(self, stored, device, checkpoint):
-        import torch
-        from families.muse_spark.model import LazyExperts as MuseLazyExperts
-        self.stack = MuseLazyExperts(stored, torch.float32)
-        self.device, self.checkpoint = device, checkpoint
-        self.shape = stored.shape
+    Keep no full-stack tensor or mmap handle across expert calls. Closing a
+    mapping releases our ownership, not the shared backing inode's page cache.
+    """
+
+    def __init__(self, checkpoint, name, device):
+        shard, descriptor = checkpoint.descriptor(name)
+        self.shape = tuple(descriptor["shape"])
+        if len(self.shape) != 3 or descriptor["dtype"] != "BF16":
+            raise ValueError("expected original BF16 expert stack")
+        self.path = checkpoint.snapshot / shard
+        self.name, self.device, self.checkpoint = name, device, checkpoint
 
     def __getitem__(self, index):
         import time
+        import torch
+        from safetensors import safe_open
+        if type(index) is not int or not 0 <= index < self.shape[0]:
+            raise IndexError("expert index out of range")
         start = time.monotonic()
-        value = self.stack[index].to(self.device)
-        self.checkpoint.read_bytes += self.stack.stored[index].numel() * self.stack.stored.element_size()
+        with safe_open(str(self.path), framework="pt", device="cpu") as handle:
+            view = handle.get_slice(self.name)
+            stored = view[index:index + 1]
+            if stored.dtype != torch.bfloat16 or tuple(stored.shape) != (1, *self.shape[1:]):
+                raise ValueError("original BF16 routed slab differs")
+            read_bytes = stored.numel() * stored.element_size()
+            # Same CPU BF16 -> F32 promotion then device transfer as prior
+            # MuseLazyExperts. No precision or reduction-order change.
+            value = stored[0].to(torch.float32)
+            del stored, view
+        value = value.to(self.device)
+        self.checkpoint.read_bytes += read_bytes
         self.checkpoint.read_seconds += time.monotonic() - start
         return value
 
@@ -112,6 +131,7 @@ def lazy_ple(checkpoint, prefix, rows, dim, device):
                         out[j] = value[0].float()
                         checkpoint.read_bytes += value.numel() * value.element_size()
                         checkpoint.read_seconds += time.monotonic() - started
+                    del value, view
             return out[inverse].reshape(*ids.shape, dim).to(ids.device)
 
     return Table()

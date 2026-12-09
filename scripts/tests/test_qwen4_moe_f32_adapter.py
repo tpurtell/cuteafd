@@ -39,6 +39,85 @@ except ImportError:
     torch = None
 
 
+@unittest.skipIf(torch is None or not os.environ.get("QWEN4_MOE_TEST_SNAPSHOT"),
+                 "actual official snapshot and CPU Torch required")
+class RealDemandReadContract(unittest.TestCase):
+    def setUp(self):
+        from families.muse_spark.model import Checkpoint
+        self.snapshot = Path(os.environ["QWEN4_MOE_TEST_SNAPSHOT"])
+        sources.verify_metadata(self.snapshot)
+        self.checkpoint = Checkpoint(self.snapshot)
+
+    def test_actual_expert_slices_are_bit_exact_and_not_retained(self):
+        from safetensors import safe_open
+        from families.muse_spark.model import LazyExperts as PriorPromotion
+        cp = self.checkpoint
+        prefix = model.PREFIX + "layers.0."
+        readers = [model.LazyExperts(cp, prefix + n, "cpu") for n in model.EXPERTS]
+        ref = []
+        expected_bytes = 0
+        # Compare actual original expert slabs against prior mmap-stack slice promotion.
+        for reader in readers:
+            old = []
+            with safe_open(str(reader.path), framework="pt", device="cpu") as handle:
+                stack = handle.get_tensor(reader.name)
+                prior = PriorPromotion(stack, torch.float32)
+                for index in (0, reader.shape[0]-1):
+                    expected = prior[index]
+                    actual = reader[index]
+                    self.assertTrue(torch.equal(actual.view(torch.int32), expected.view(torch.int32)))
+                    self.assertEqual(tuple(actual.shape), reader.shape[1:])
+                    expected_bytes += actual.numel()*2
+                    old.append(expected)
+                del prior, stack
+            ref.append(old)
+        self.assertEqual(cp.read_bytes, expected_bytes)
+        self.assertEqual(cp.files,{})
+        for reader in readers:
+            self.assertFalse(any(isinstance(v,torch.Tensor) for v in vars(reader).values()))
+            with self.assertRaises(IndexError):
+                reader[-1]
+
+        # Real checkpoint embedding row as F32 component input; two chosen
+        # expert routes are mathematical fixture inputs, not a model generation.
+        embed_name = model.PREFIX + "embed_tokens.weight"
+        shard,_ = cp.descriptor(embed_name)
+        config=json.loads((self.snapshot/"tokenizer_config.json").read_text())
+        row=next(int(k) for k,v in config["added_tokens_decoder"].items()
+                 if v["content"]=="<|im_start|>")
+        with safe_open(str(self.snapshot/shard),framework="pt",device="cpu") as handle:
+            x=handle.get_slice(embed_name)[row:row+1].float()
+        ids=torch.tensor([[1,0]],dtype=torch.int64)
+        weights=torch.tensor([[.625,.375]],dtype=torch.float32)
+        class Chosen:
+            def __init__(self, reader):self.reader=reader
+            def __getitem__(self, k):return self.reader[(0,self.reader.shape[0]-1)[k]]
+        old=SimpleNamespace(num_experts=2,act_fn=F.silu,gate_up_proj=ref[0],down_proj=ref[1])
+        new=SimpleNamespace(num_experts=2,act_fn=F.silu,
+                            gate_up_proj=Chosen(readers[0]),down_proj=Chosen(readers[1]))
+        a=model.ordered_experts(old,x,ids,weights)
+        b=model.ordered_experts(new,x,ids,weights)
+        self.assertTrue(torch.equal(a.view(torch.int32),b.view(torch.int32)))
+
+    def test_actual_ple_demand_rows_are_bit_exact(self):
+        from safetensors import safe_open
+        cp=self.checkpoint
+        # The official table lives in layer id2 (config).
+        prefix=model.PREFIX+"layers.2."+model.PLE
+        rows,dim=128*model.SHARD_ROWS,128
+        selected=[0,model.SHARD_ROWS+1,0]
+        expected=[]
+        for i in selected:
+            name=f"{prefix}shard_{i//model.SHARD_ROWS}.weight"
+            shard,_=cp.descriptor(name)
+            with safe_open(str(self.snapshot/shard),framework="pt",device="cpu") as h:
+                expected.append(h.get_slice(name)[i%model.SHARD_ROWS:i%model.SHARD_ROWS+1][0].float())
+        result=model.lazy_ple(cp,prefix,rows,dim,"cpu")(torch.tensor(selected,dtype=torch.int64))
+        self.assertTrue(torch.equal(result.view(torch.int32),torch.stack(expected).view(torch.int32)))
+        self.assertEqual(cp.read_bytes,2*dim*2)
+        self.assertEqual(cp.files,{})
+
+
 @unittest.skipIf(torch is None, "CPU Torch unavailable")
 class ComponentContract(unittest.TestCase):
     def test_determinism(self):
