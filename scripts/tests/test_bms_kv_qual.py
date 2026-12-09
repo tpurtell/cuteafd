@@ -3493,8 +3493,8 @@ def test_g10_golden_control_format_plans_an_ungated_non_bms_pair(tmp_path: Path)
 
 def _run_g10_matched_with_control(tmp_path: Path, monkeypatch, *, control_launch_fails: bool = False,
                                   control_stop_fails: bool = False, control_port_stays_bound: bool = False,
-                                  stages: str = "g10-fidelity-memory"):
-    """Mocked muse_spark G10 with `--golden-reference matched --golden-control-format fp8`.
+                                  stages: str = "g10-fidelity-memory", reference: str = "matched"):
+    """Mocked muse_spark G10 with a reference and `--golden-control-format fp8`.
     Returns (results, log): log holds ("launch", label), ("chat", max_tokens) and ("fidelity", arm)
     in order, labels being i4m, fp8-control or fp8-baseline, plus ("stop", ok) and ("docker-ps",).
     The mock HTTP server always listens, so the server-gone port check follows a simulated server:
@@ -3555,7 +3555,7 @@ def _run_g10_matched_with_control(tmp_path: Path, monkeypatch, *, control_launch
         args = mod.build_parser().parse_args([
             "--family", "muse_spark", "--config", str(cfg), "--wip", "slot-419", "--cuteafd-bin", "cuteafd",
             "--stages", stages, "--golden-prompt-lens", "64,128", "--max-tokens", "8",
-            "--golden-reference", "matched", "--golden-control-format", "fp8",
+            "--golden-reference", reference, "--golden-control-format", "fp8",
             "--nonce-seed", "g10-419", "--output-dir", str(tmp_path / "out")])
         plan = mod.build_bms_qual_plan(args, session_id="g10-419", env={"CUTEAFD_CACHE_ROOT": str(tmp_path / "c")},
                                        repo_root=ROOT)
@@ -3602,6 +3602,20 @@ def test_g10_matched_reference_and_batch_arm_serve_the_same_requests_from_launch
     assert all(b["n1_mode"]["mode"] == "n1_matched_ref" for b in bms_rows)
     assert g10["comparisons"][0]["golden_boundaries_ok"] is True
     assert g10["arms"]["g10-control-fp8"]["fidelity"] is None
+
+
+def test_g10_exact_probe_results_and_legacy_report_keep_exact_provenance(tmp_path: Path, monkeypatch):
+    results, _ = _run_g10_matched_with_control(tmp_path, monkeypatch, reference="exact")
+    mod = load_module()
+    g10 = results["stages"]["g10-fidelity-memory"]
+    assert g10["golden_reference"] == "exact"
+    assert all(row["n1_mode"]["comparison_scope"] == "packing_sensitivity" for row in g10["golden_boundaries"])
+    report = (tmp_path / "out" / "REPORT.md").read_text(encoding="utf-8")
+    assert "N=1 reference: `exact` (packing-sensitivity probe, not like-for-like" in report
+    # Reports from before the reference-mode field was introduced are still exact receipts.
+    del g10["golden_reference"]
+    manifest = json.loads((tmp_path / "out" / "manifest.json").read_text(encoding="utf-8"))
+    assert "N=1 reference: `exact` (packing-sensitivity probe, not like-for-like" in mod.render_report_md(manifest, results)
 
 
 def test_g10_golden_control_failures_never_gate(tmp_path: Path, monkeypatch):
