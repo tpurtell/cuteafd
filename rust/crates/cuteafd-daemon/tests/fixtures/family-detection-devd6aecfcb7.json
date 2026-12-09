@@ -218,6 +218,11 @@
       "family": "ergo"
     },
     {
+      "model": "wrldsuksgo2mars/Ergo-EXL3-K4-MC",
+      "revision": "2f920e7ecf3759b894cce2a074237237c92552d8",
+      "family": "ergo"
+    },
+    {
       "model": "Amazon-FMR/Ergo",
       "revision": "746d7568105afa62f08e88f7632cef007897e1be",
       "family": "ergo"

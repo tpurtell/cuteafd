@@ -27,7 +27,8 @@ pub fn compiled_c128_width(manifest: &Value, family: &str) -> Result<u64, CacheG
     let programs = manifest["programs"].as_array().ok_or_else(unsupported)?;
     let mut width = None;
     for program in programs.iter().filter(|p| p["family"].as_str() == Some(family)
-        && p["name"].as_str().is_some_and(|n| n.contains("_c128_m"))) {
+        && p["name"].as_str().and_then(|n| n.strip_prefix(family)).is_some_and(|n|
+            n.starts_with("_sparse_mla_decode_c128_m") || n.starts_with("_sparse_mla_prefill_c128_m"))) {
         let value = program["params"]["indexed_width"].as_u64().ok_or_else(unsupported)?;
         if value == 0 || value % 64 != 0 || width.is_some_and(|w| w != value) {
             return Err(unsupported());
@@ -387,6 +388,39 @@ mod tests {
             0,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn compiled_c128_width_uses_sparse_mla_not_compressor() {
+        // Name/role/stride excerpts from the published V4 placement manifests
+        // (flash-2-131072 and flash-2-1048576). Compressor records carry the C128
+        // ratio but no index stride; BF16 and live decode share the MLA stride.
+        for width in [1024, 8192] {
+            let manifest = serde_json::json!({"programs": [
+                {"family": "dsv4f", "name": "dsv4f_sparse_mla_decode_c128_m64",
+                 "op": "sparse_mla", "params": {"indexed_width": width}},
+                {"family": "dsv4f", "name": "dsv4f_sparse_mla_prefill_c128_m4096",
+                 "op": "sparse_mla", "params": {"indexed_width": width}},
+                {"family": "dsv4f", "name": "dsv4f_sparse_mla_decode_c128_m128_bf16",
+                 "op": "sparse_mla", "params": {"indexed_width": width}},
+                {"family": "dsv4f", "name": "dsv4f_compressor_decode_c128_m128",
+                 "op": "compressor_decode", "params": {"ratio": 128, "max_rows": 128}},
+                {"family": "dsv4f", "name": "dsv4f_compressor_continuation_c128_m128",
+                 "op": "compressor_continuation", "params": {"ratio": 128, "max_rows": 128}},
+                {"family": "dsv4p", "name": "dsv4p_compressor_decode_c128_m128",
+                 "op": "compressor_decode", "params": {"ratio": 128, "max_rows": 128}}
+            ]});
+            assert_eq!(compiled_c128_width(&manifest, "dsv4f").unwrap(), width);
+            // Compressor-only or absent families must not provide an index stride.
+            assert!(compiled_c128_width(&manifest, "dsv4p").is_err());
+            assert!(compiled_c128_width(&manifest, "dsv4f2").is_err());
+            // Missing, zero, unaligned and disagreeing sparse-MLA strides stay fatal.
+            for bad_width in [Value::Null, 0.into(), 63.into(), (width + 64).into()] {
+                let mut bad = manifest.clone();
+                bad["programs"][1]["params"]["indexed_width"] = bad_width;
+                assert!(compiled_c128_width(&bad, "dsv4f").is_err());
+            }
+        }
     }
 
     #[test]
