@@ -263,6 +263,8 @@ class PinnedVendorComponents(unittest.TestCase):
         mod=ast.Module(body=[ast.parse("from __future__ import annotations").body[0],*selected],type_ignores=[])
         exec(compile(ast.fix_missing_locations(mod),str(src),"exec"),ns)
         family=object.__new__(Family)
+        from families.qwen4_moe.phase_trace import PhaseTrace
+        family.trace=PhaseTrace()
         family.reference=SimpleNamespace(**ns)
         cfg=inventory["config"]["text_config"]
         # These constructor-only defaults affect no parameter shape; persisted ngram buffers are loaded from checkpoint at runtime.
