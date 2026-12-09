@@ -4331,25 +4331,30 @@ impl<'a> Qwen4Engine<'a> {
         tables: &StepTables,
         bms_prefill: Option<(&std::ops::Range<usize>, usize)>,
     ) -> Result<()> {
-        self.stage_table(w, &w.positions, &tables.positions)?;
-        self.stage_table(w, &w.rope_positions, &tables.rope_positions)?;
-        self.stage_table(w, &w.block_rope_positions, &tables.block_rope_positions)?;
-        self.stage_table(w, &w.kv_slots, &tables.kv_slots)?;
-        self.stage_table(w, &w.slots, &tables.slots)?;
-        self.stage_table(w, &w.seq_first, &tables.seq_first)?;
-        self.stage_table(w, &w.pool_slots, &tables.pool_slots)?;
+        let mut planes: Vec<(cuteafd_ffi::CuteafdDeviceBuffer, &[u8])> = vec![
+            (w.positions.buffer, bytes_of(&tables.positions)),
+            (w.rope_positions.buffer, bytes_of(&tables.rope_positions)),
+            (w.block_rope_positions.buffer, bytes_of(&tables.block_rope_positions)),
+            (w.kv_slots.buffer, bytes_of(&tables.kv_slots)),
+            (w.slots.buffer, bytes_of(&tables.slots)),
+            (w.seq_first.buffer, bytes_of(&tables.seq_first)),
+            (w.pool_slots.buffer, bytes_of(&tables.pool_slots)),
+        ];
         if let Some(header) = &tables.header {
             // Index top-k derives lengths from positions. In a decode workspace its
             // otherwise unused cache-length plane can hold the stream-ordered header.
-            self.stage(w, w.index_metadata.buffer, header.as_bytes())?;
+            planes.push((w.index_metadata.buffer, &header.as_bytes()[..]));
         } else if !tables.decode {
-            self.stage_table(w, &w.index_metadata, &tables.cache_lengths)?;
+            planes.push((w.index_metadata.buffer, bytes_of(&tables.cache_lengths)));
         }
-        self.stage_table(w, &w.page_table, &tables.page_table)?;
-        self.stage_table(w, &w.pool_table, &tables.pool_table)?;
+        planes.push((w.page_table.buffer, bytes_of(&tables.page_table)));
+        planes.push((w.pool_table.buffer, bytes_of(&tables.pool_table)));
         if self.ple.as_ref().map(|p| p.mapped()).is_none() {
-            self.stage_table(w, &w.ple_ids, &tables.ple_ids)?;
+            planes.push((w.ple_ids.buffer, bytes_of(&tables.ple_ids)));
         }
+        // SAFETY: this workspace and all table readers share the execution
+        // stream; the arena retains the immutable source range through its read.
+        unsafe { w.staging.borrow_mut().upload_batch(&planes, self.execution_stream())? };
         self.stage_bms_slots(self.active_owner.get(), tables, bms_prefill)?;
         Ok(())
     }

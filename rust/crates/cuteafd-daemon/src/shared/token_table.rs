@@ -72,6 +72,81 @@ impl<'a> RetainedUploads<'a> {
             std::mem::size_of_val(&self.previous_reader) as u64)
     }
 
+    /// Several small tables as one source range, one device-ordered SM copy and
+    /// one fence (a decode step's metadata in one launch instead of one per plane).
+    /// Each plane keeps its own 16-byte aligned slot, so the bytes match
+    /// [`UploadShape::append`] of the same planes. Anything the single copy cannot
+    /// carry (a plane over [`METADATA_SM_COPY_BYTES`], more planes than one copy
+    /// takes, or no contiguous range) uploads plane by plane.
+    ///
+    /// # Safety
+    /// As [`Self::upload`], for every destination.
+    pub unsafe fn upload_batch(&mut self, planes: &[(CuteafdDeviceBuffer, &[u8])], stream: *mut c_void) -> Result<()> {
+        let planes: Vec<_> = planes.iter().filter(|(_, bytes)| !bytes.is_empty()).collect();
+        let aligned = |n: usize| n.div_ceil(16) * 16;
+        let total: usize = planes.iter().map(|(_, bytes)| aligned(bytes.len())).sum();
+        let batchable = planes.len() > 1 && planes.len() <= cuteafd_ffi::peer_exchange::SM_COPY_MAX_REGIONS
+            && planes.iter().all(|(_, bytes)| bytes.len() <= METADATA_SM_COPY_BYTES);
+        if !batchable {
+            for (destination, bytes) in planes {
+                // SAFETY: forwarded caller obligations.
+                unsafe { self.upload(*destination, bytes, stream)?; }
+            }
+            return Ok(());
+        }
+        ensure!(!self.failed && !stream.is_null() && (self.stream.is_null() || self.stream == stream),
+            "retained upload source is failed or changed consumer stream");
+        for (destination, bytes) in &planes {
+            ensure!(bytes.len() <= destination.bytes && destination.device_id == self.upload.device.id,
+                "retained metadata exceeds destination admission");
+        }
+        self.stream = stream;
+        let library = self.storage.library;
+        let reserved = loop {
+            match self.cursor.reserve(total) {
+                Ok(Some(reserved)) => break Some(reserved),
+                // Larger than the arena admits as one range: keep the per-plane schedule.
+                Err(_) => break None,
+                Ok(None) => {}
+            }
+            let Some(oldest) = self.cursor.oldest() else { break None };
+            let event = &self.events[oldest];
+            // SAFETY: every live source owns a successfully recorded event.
+            if !event.device.run(|| unsafe { library.cuda_event_query(event.raw) })? { break None; }
+            self.cursor.retire(oldest)?;
+        };
+        let Some((fence, range)) = reserved else {
+            for (destination, bytes) in planes {
+                // SAFETY: forwarded caller obligations.
+                unsafe { self.upload(*destination, bytes, stream)?; }
+            }
+            return Ok(());
+        };
+        let mut regions = Vec::with_capacity(planes.len());
+        let mut at = range.start;
+        for (destination, bytes) in &planes {
+            // SAFETY: UploadCursor proved `range` disjoint from every live GPU read;
+            // each plane writes its own aligned sub-range of it.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.storage.buffer.ptr.cast::<u8>().add(at), bytes.len()); }
+            regions.push((destination.ptr, self.alias.ptr.cast::<u8>().wrapping_add(at).cast_const().cast(), bytes.len() as u64));
+            at += aligned(bytes.len());
+        }
+        // SAFETY: admitted destinations and an immutable source range until the fence.
+        let copied = unsafe { library.sm_copy_regions(&regions, stream) };
+        let event = &self.events[fence];
+        let recorded = event.device.run(|| unsafe { library.cuda_event_record(event.raw, stream) });
+        if recorded.is_err() {
+            self.failed = true;
+            // SAFETY: an unproved record must drain or quarantine the source.
+            if unsafe { library.cuda_stream_synchronize(stream) }.is_err() {
+                library.quarantine_module_after_failed_drain();
+            }
+        }
+        copied?;
+        recorded?;
+        Ok(())
+    }
+
     /// # Safety
     /// Destination and stream remain live through the queued read and every
     /// destination consumer/rewrite runs in this stream's order. Large uploads
@@ -144,6 +219,36 @@ mod retained_inventory_tests {
     use cuteafd_core::memory_layout::Category;
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
     use cuteafd_loader::placement::planner::{CoordinatorDevices, Lifetime, Location};
+
+    #[test]
+    fn batched_upload_lands_every_plane_with_one_copy_and_one_fence() -> Result<()> {
+        use super::super::memory::device::Allocation;
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let planes: [&[u8]; 3] = [&[1; 24], &[2; 4], &[3; 17]];
+        let mut shape = UploadShape::default();
+        shape.append(&planes.map(<[u8]>::len), 2)?;
+        let mut owner = RetainedUploads::new(device, shape)?;
+        let targets = planes.iter().map(|_| Allocation::new(device, 64, crate::shared::memory::TEST))
+            .collect::<Result<Vec<_>>>()?;
+        let stream = Stream::new_named(device, "test/batched-upload")?;
+        for round in 0..3 {
+            let before = fixture.events()?;
+            let batch: Vec<_> = targets.iter().zip(planes).map(|(t, bytes)| (t.buffer, bytes)).collect();
+            // SAFETY: fixture copies complete immediately into the live allocations.
+            unsafe { owner.upload_batch(&batch, stream.raw)? };
+            let issued = &fixture.events()?[before.len()..];
+            assert_eq!((issued.matches('C').count(), issued.matches('R').count()), (1, 1), "round {round}: {issued}");
+            for (target, bytes) in targets.iter().zip(planes) {
+                let mut landed = vec![0; bytes.len()];
+                library.copy_d2h_quiescent(&mut landed, target.buffer)?;
+                assert_eq!(landed, bytes);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn retained_upload_receipts_match_planned_pinned_bytes_without_native_work() -> Result<()> {
