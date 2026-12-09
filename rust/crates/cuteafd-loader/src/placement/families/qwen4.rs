@@ -1228,7 +1228,7 @@ impl Recipe for QwenDual<'_> {
                 let launch_rows = bms.launch_rows_bytes().map_err(|e| Refusal::InvalidFact(e.to_string()))?;
                 let seal_list = bms.seal_list_bytes().map_err(|e| Refusal::InvalidFact(e.to_string()))?;
                 let staging_slots = bms.staging_slots_bytes();
-                    for (suffix, group, cat, bytes) in [
+                for (suffix, group, cat, bytes) in [
                     ("staging", cuteafd_core::KV_BMS_STAGING_OWNER, Category::Kv, staging),
                     ("launch-rows", cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER, Category::Workspace, launch_rows),
                     ("seal-list", cuteafd_core::KV_BMS_SEAL_LIST_OWNER, Category::Workspace, seal_list),

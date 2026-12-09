@@ -2798,6 +2798,11 @@ impl<'a> Qwen4Engine<'a> {
 
     /// Zeroes a sequence's state (before its first step).
     pub fn reset_slot(&self, slot: i32) -> Result<()> {
+        if let Some(bms) = &self.bms { bms.require_idle()?; }
+        self.reset_slot_body(slot)
+    }
+
+    fn reset_slot_body(&self, slot: i32) -> Result<()> {
         let slot = usize::try_from(slot)?;
         ensure!(slot < self.slots, "state slot {slot} out of range");
         for region in self.slot_regions(slot) {
@@ -3188,6 +3193,8 @@ impl<'a> Qwen4Engine<'a> {
         scoring: Option<crate::shared::probe::ScoringRows<'_>>,
         prepared: Option<&PreparedExecution<'_, '_, 'a>>,
     ) -> Result<Option<DeviceLogits>> {
+        ensure!(self.bms.as_ref().is_some_and(|bms| bms.prepared()) == prepared.is_some(),
+            "Qwen BMS split dispatch lacks its prepared execution");
         let t = tokens.len();
         let stream_row = HC * self.cfg.hidden * 2;
         let requested_logits = if scoring.is_some() { logit_rows } else { logit_rows.clamp(1, t) };
@@ -3289,13 +3296,16 @@ impl<'a> Qwen4Engine<'a> {
     fn prefill_device_chunk(&self, placement: &mut Qwen4Placement, tokens: &[u32], call_end: usize,
         on_layer: &mut LayerHook<'_>, forced: CheckedForced<'_>, logit_rows: usize,
         visit: Option<&super::bms::PreparedVisit<'_, '_, 'a>>) -> Result<Option<DeviceLogits>> {
+        ensure!(self.bms.as_ref().is_some_and(|bms| bms.prepared()) == visit.is_some(),
+            "Qwen BMS direct chunk lacks its prepared visit");
         let (t, start) = (tokens.len(), placement.len);
         if let Some(visit) = visit {
             ensure!(visit.active.unit == (start..start + t) && visit.active.call_end == call_end,
                 "Qwen prepared direct member differs from immutable plan");
         }
         if start == 0 {
-            self.start(placement)?;
+            if visit.is_some() { self.reset_slot_body(placement.slot)?; }
+            else { self.start(placement)?; }
         }
         let mut tables = StepTables { page_table: placement.pages.clone(), pool_table: placement.pool_pages.clone(),
             page_stride: 0, pool_stride: 0, page_width: placement.pages.len(), ..Default::default() };
@@ -3386,12 +3396,17 @@ impl<'a> Qwen4Engine<'a> {
         scoring: Option<crate::shared::probe::ScoringRows<'_>>,
         prepared: Option<&PreparedExecution<'_, '_, 'a>>) -> Result<Option<DeviceLogits>> {
         use crate::shared::prefill_pipeline::{run_prefill_units, sequence_units};
+        ensure!(self.bms.as_ref().is_some_and(|bms| bms.prepared()) == prepared.is_some(),
+            "Qwen BMS units dispatch lacks its prepared execution");
         let shape = self.prefill_shape.context("Qwen prefill unit shape")?.validate()?;
         ensure!(self.experts.is_some(), "Qwen prefill units need admitted experts");
         let (t, start) = (tokens.len(), placement.len);
         validate_prefill_span(t, start, self.prefill_rows, self.max_context)?;
         let logit_rows = logit_rows.clamp(1, t);
-        if start == 0 { self.start(placement)?; }
+        if start == 0 {
+            if prepared.is_some() { self.reset_slot_body(placement.slot)?; }
+            else { self.start(placement)?; }
+        }
         let mut tables = StepTables { page_table: placement.pages.clone(), pool_table: placement.pool_pages.clone(),
             page_width: placement.pages.len(), ..Default::default() };
         self.rows(placement, tokens, 0, &mut tables)?;
@@ -3407,7 +3422,7 @@ impl<'a> Qwen4Engine<'a> {
         } else {
             sequence_units(t, shape.unit_rows as usize, 1, self.weights.layers.len())?
         };
-        for unit in &mut units { unit.slot = unit.index % waves; }
+        if prepared.is_none() { for unit in &mut units { unit.slot = unit.index % waves; } }
         let bms_prefill = if prepared.is_none() && self.bms.is_some() {
             let seals = units.iter().map(|unit| {
                 super::bms::unit_sealer(
@@ -3537,6 +3552,7 @@ impl<'a> Qwen4Engine<'a> {
         ensure!(sequences.iter().enumerate().all(|(i, s)| s.start == s.placement.len
             && !sequences[..i].iter().any(|p| p.placement.slot == s.placement.slot)),
             "Qwen packed frontier or state-slot alias");
+        if let Some(bms) = &self.bms { bms.require_idle()?; }
         crate::shared::experts::rtx::pair::submit_recoverable(|| self.require_live(), |kind| self.cancel_submission(kind), || self.shutdown_submission(), |_| {
             ensure!(self.bms.is_none(), "Qwen4 packed prefill is unsupported with BMS KV cache");
             ensure!(self.execution_stream() == self.gdn_banks[0].stream,
@@ -3682,6 +3698,7 @@ impl<'a> Qwen4Engine<'a> {
 
     fn verify_step(&self, sequences: &mut [(&mut Qwen4Placement, &[u32])], on_layer: LayerHook<'_>,
         spec: bool, graphs: bool) -> Result<Option<DeviceLogits>> {
+        if let Some(bms) = &self.bms { bms.require_idle()?; }
         let rows: usize = sequences.iter().map(|(_, t)| t.len()).sum();
         self.last_verify.clear();
         // A packed head callback cannot re-enter decode before the pack's MTP
@@ -3732,6 +3749,7 @@ impl<'a> Qwen4Engine<'a> {
     /// Applies each sequence's accepted rows of the last speculative step to
     /// the GDN and PLE state: `(state slot, first step row, accepted rows)`.
     pub fn commit(&self, accepted: &[(i32, usize, usize)]) -> Result<()> {
+        if let Some(bms) = &self.bms { bms.require_idle()?; }
         let n = accepted.len();
         if n == 0 {
             return Ok(());
@@ -3768,6 +3786,7 @@ impl<'a> Qwen4Engine<'a> {
     /// the kept rows to the state ([`Self::commit`]) with this rewind.
     pub fn rewind(&self, placement: &mut Qwen4Placement, start: usize, history: NgramHistory, kept: &[u32])
         -> Result<()> {
+        if let Some(bms) = &self.bms { bms.require_idle()?; }
         placement.len = start + kept.len();
         placement.state_len = placement.len;
         placement.history = history;
@@ -5311,6 +5330,8 @@ impl<'a, 'w> UnitHooks<'_, 'w, '_, '_, 'a, '_, '_, '_, '_> {
         w.position.set(self.tables[unit.index].positions[0] as usize);
         let visit = self.prepared.map(|prepared| prepared.visit(unit.index)).transpose()?;
         let prefill = if let Some(visit) = &visit {
+            ensure!(visit.active.unit.start == self.tables[unit.index].positions[0] as usize
+                && visit.active.unit.len() == unit.rows.len(), "Qwen prepared unit differs from immutable member");
             Some((visit.active.unit.clone(), visit.active.call_end))
         } else {
             self.bms_prefill.as_ref().map(|&(start, call_end, _)| {
@@ -5657,7 +5678,14 @@ mod gather_recovery_tests {
         let body = source.split("\n#[cfg(test)]\nmod gather_recovery_tests").next().unwrap();
         assert!(!body.contains("pair::submit(") && !body.contains("pair::submit_scoped("));
         assert_eq!(body.matches("pair::submit_recoverable(|| self.require_live(), |kind| self.cancel_submission(kind), || self.shutdown_submission(),").count(), 4);
-        assert_eq!(body.matches("pair::submit_recoverable(|| self.require_live(), |kind| {").count(), 2);
+        assert_eq!(body.matches("pair::submit_recoverable(|| self.require_live(), |kind| {").count(), 1);
+        let commit = source.split_once("impl crate::shared::bms_seal::BmsPageSealer for Qwen4Engine").unwrap().1
+            .split_once("impl Drop for Qwen4Engine").unwrap().0;
+        assert_eq!(commit.matches("pair::submit_recoverable(|| self.require_live(), |kind| {").count(), 1);
+        assert!(commit.find("validate_prepared_commit").unwrap() < commit.find("plan_commit(seals)").unwrap());
+        assert!(commit.find("plan_commit(seals)").unwrap() < commit.find("pair::submit_recoverable").unwrap());
+        assert!(commit.find("issued.set(true)").unwrap() < commit.find("sealer.issue(plan)").unwrap());
+        assert!(commit.contains("scope.seal_commit()?"));
         let prepared = body.split_once("    fn prefill_prepared(").unwrap().1.split_once("    /// Ensure the prefill workspace").unwrap().0;
         assert!(prepared.find("plan_prepared_prefill").unwrap() < prepared.find("plan_prefill(&refs)").unwrap());
         assert!(prepared.find("plan_prefill(&refs)").unwrap() < prepared.find("pair::submit_recoverable").unwrap());
