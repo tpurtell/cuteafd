@@ -24,7 +24,7 @@ import torch
 import torch.nn.functional as F
 
 from . import kda
-from .calibrate import group_eligibility
+from .grouped import group_eligibility
 
 FP8_BLOCK = 128
 GROUP_TOP = 2           # the router scores a group by the sum of its two best experts
@@ -174,6 +174,35 @@ def linear(x, weight):
     return x @ weight.T
 
 
+def lower_bound_decay(raw, dt_bias, a_log, lower_bound):
+    """The log decay per key channel of the lower-bound KDA gate, in ``[lower_bound, 0)``:
+    ``lower_bound * sigmoid(exp(A_log[h]) * (raw + dt_bias))``. ``raw`` is the full-rank gate
+    projection ``[..., heads, dim]`` (no decay LoRA), ``dt_bias`` ``[heads, dim]``, ``a_log`` ``[heads]``."""
+    return float(lower_bound) * torch.sigmoid(a_log.float().exp()[:, None] * (raw.float() + dt_bias.float()))
+
+
+def softplus_decay(raw, dt_bias, a_log):
+    """FLA's unbounded gate, ``-exp(A_log[h]) * softplus(raw + dt_bias)``, in the same layout."""
+    return -a_log.float().exp()[:, None] * F.softplus(raw.float() + dt_bias.float())
+
+
+def l2_normalize(x, eps=1e-6):
+    """FLA's in-kernel query/key norm: ``x * rsqrt(sum(x^2) + eps)`` over the last axis."""
+    return x * torch.rsqrt(x.square().sum(dim=-1, keepdim=True) + float(eps))
+
+
+def short_conv(x, weight):
+    """SiLU of a causal depthwise convolution over ``x [T, C]`` from a zero history; ``weight`` is
+    ``[C, 1, K]`` and its last tap multiplies the current token. Taps are added oldest first."""
+    channels, _, taps = weight.shape
+    padded = torch.cat((x.new_zeros(taps - 1, channels), x))
+    kernel = weight.reshape(channels, taps).to(x.dtype)
+    y = padded[:len(x)] * kernel[:, 0]
+    for tap in range(1, taps):
+        y = y + padded[tap:tap + len(x)] * kernel[:, tap]
+    return F.silu(y)
+
+
 def rms_norm(x, weight, eps):
     return (x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps)) * weight
 
@@ -196,16 +225,16 @@ def mlp(x, w, prefix, limit=None):
 
 def kda_attention(x, w, c, numerics):
     """One KDA block from a zero state: projections, short convolutions, the gated delta rule in
-    64-token chunks (``kda.chunk_kda``), the gated output RMSNorm and ``o_proj``."""
+    64-token chunks (the shared ``kda.chunk_kda``, unchanged), the gated output RMSNorm and ``o_proj``."""
     p, tokens, heads, dim = "attention.", len(x), c.num_attention_heads, c.head_dim
-    q, k, v = (_round(kda.short_conv(linear(x, w[f"{p}{name}_proj.weight"]), w[f"{p}{name}_conv1d.weight"]),
+    q, k, v = (_round(short_conv(linear(x, w[f"{p}{name}_proj.weight"]), w[f"{p}{name}_conv1d.weight"]),
                       numerics.kda_conv_round).reshape(tokens, heads, dim) for name in "qkv")
     raw = linear(x, w[p + "f_proj.weight"]).reshape(tokens, heads, dim)
     dt_bias = w[p + "dt_bias"].reshape(heads, dim)
-    g = (kda.lower_bound_decay(raw, dt_bias, w[p + "A_log"], c.kda_lower_bound)
-         if numerics.kda_gate == "lower_bound" else kda.softplus_decay(raw, dt_bias, w[p + "A_log"]))
+    g = (lower_bound_decay(raw, dt_bias, w[p + "A_log"], c.kda_lower_bound)
+         if numerics.kda_gate == "lower_bound" else softplus_decay(raw, dt_bias, w[p + "A_log"]))
     beta = _round(linear(x, w[p + "b_proj.weight"]).sigmoid(), numerics.kda_beta)
-    q, k = kda.l2_normalize(q, numerics.kda_l2_eps), kda.l2_normalize(k, numerics.kda_l2_eps)
+    q, k = l2_normalize(q, numerics.kda_l2_eps), l2_normalize(k, numerics.kda_l2_eps)
     # The chunk kernel scales the query by head_dim^-0.5 itself; the norm above replaces its own.
     o, _ = kda.chunk_kda(q[None], k[None], v[None], g[None], beta[None], use_qk_l2norm_in_kernel=False)
     eps = c.rms_norm_eps if numerics.kda_onorm_eps == "config" else numerics.kda_onorm_eps

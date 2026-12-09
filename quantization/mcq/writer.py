@@ -324,6 +324,11 @@ class Writer:
             if not module.expert:
                 raise ValueError(f"{name} is not a routed expert")
             self._packed(unit, "shared", name, module.bits[0], tensors)
+        # An adapter that picks its recovery candidates under its own contract names it; the
+        # pass's default label is the ungrouped ``calibrate.candidate_routes``.
+        contract = getattr(self.adapter, "candidate_gamma_contract", None)
+        if contract is not None:
+            metrics = [dict(row, candidate_gamma_contract=contract) for row in metrics]
         self._rows.setdefault(unit, []).extend(metrics)
 
     def seal(self, unit):

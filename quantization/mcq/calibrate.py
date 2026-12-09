@@ -24,8 +24,6 @@ K128 = "fp32-products-k128-fp64-sum-fp32-storage-v1"
 ROW_ORDER = "natural-corpus-then-rank-major-candidates-v1"
 SUM_ORDER = "expert-ascending-index-add-fp32-v1"
 CANDIDATE_GAMMA_CONTRACT = "native-last-ranked-topk-substitution-renormalized-v1"
-GROUPED_CANDIDATE_GAMMA_CONTRACT = "group-eligible-last-ranked-topk-substitution-renormalized-v1"
-CANDIDATE_GAMMA_CONTRACTS = (CANDIDATE_GAMMA_CONTRACT, GROUPED_CANDIDATE_GAMMA_CONTRACT)
 IDENTITY_CONTRACT = "raw-XTX-missing-times-I-equivalent-to-normalized-2I"
 
 
@@ -151,48 +149,6 @@ def candidate_routes(scores, choice, ids, *, groups=1, topk_group=1, norm_topk_p
     return near.to(torch.int32), candidate_scores * scale
 
 
-def group_eligibility(choice, *, groups, topk_group, group_top):
-    """``[tokens, experts]`` mask of the experts a group-limited router may select for each token.
-
-    Experts form ``groups`` equal consecutive groups. A group's score is the sum of its
-    ``group_top`` largest ranking scores (``choice``, with any correction bias); the token keeps
-    its ``topk_group`` best groups.
-    """
-    tokens, experts = choice.shape
-    if (groups <= 0 or experts % groups or not 0 < topk_group <= groups
-            or not 0 < group_top <= experts // groups):
-        raise ValueError("invalid router group geometry")
-    group_scores = choice.reshape(tokens, groups, -1).topk(group_top, dim=-1).values.sum(dim=-1)
-    kept = group_scores.topk(topk_group, dim=-1, sorted=False).indices
-    valid = torch.zeros_like(group_scores, dtype=torch.bool).scatter_(1, kept, True)
-    return valid.repeat_interleave(experts // groups, dim=1)
-
-
-def grouped_candidate_routes(scores, choice, ids, *, groups, topk_group, group_top, norm_topk_prob, scale):
-    """``candidate_routes`` for a group-limited router (``GROUPED_CANDIDATE_GAMMA_CONTRACT``).
-
-    A candidate is admitted only from the token's own eligible groups (``group_eligibility``):
-    the next k experts by ranking score among them, each substituted at native rank k. Such a
-    route is one the router itself emits when only the candidate's score rises: its group is
-    already kept, and a higher score in a kept group never evicts a group. An expert of any other
-    group is never a candidate, however high its score. The coefficient is the router's own: the
-    candidate's uncorrected score over the sum of the k-1 kept native scores and itself, times
-    ``scale`` (the routed scaling factor), so every hypothetical route sums to ``scale`` like a
-    native one. A shared expert is outside the routed sum: it is neither a candidate nor part of
-    the normalization or the scaling.
-
-    Fails closed on a native route outside its token's eligible groups and on a geometry whose
-    eligible groups hold fewer than 2k experts (no documented rule fills the missing ranks).
-    """
-    eligible = group_eligibility(choice, groups=groups, topk_group=topk_group, group_top=group_top)
-    if not bool(eligible.gather(1, ids.long()).all()):
-        raise ValueError("a native route lies outside its token's eligible router groups")
-    if scores.shape[1] // groups * topk_group < 2 * ids.shape[1]:
-        raise ValueError("the eligible router groups hold fewer than 2k experts")
-    return candidate_routes(scores, choice.masked_fill(~eligible, -torch.inf), ids, groups=groups,
-                            topk_group=topk_group, norm_topk_prob=norm_topk_prob, scale=scale)
-
-
 @dataclass
 class _Grouped:
     rows: torch.Tensor
@@ -231,18 +187,13 @@ class ExpertBank:
     Low-row recovery is generic in ``top_k``: natural routes in corpus order,
     then candidates of rank k+1..2k (rank-major, then corpus row) up to the
     deficit, then identity rows up to ``minimum`` effective rows.
-    ``candidate_contract`` names how the adapter chose the candidates and
-    their coefficients; it is recorded with every expert's selection.
     """
 
     @torch.inference_mode()
     def __init__(self, batches, *, tokens, width, experts, top_k, device, input_dtype=torch.float32,
-                 minimum=MINIMUM_EXPERT_ROWS, candidate_contract=CANDIDATE_GAMMA_CONTRACT):
+                 minimum=MINIMUM_EXPERT_ROWS):
         if tokens <= 0 or width <= 0 or top_k <= 0 or experts < 2 * top_k:
             raise ValueError("invalid expert bank dimensions")
-        if candidate_contract not in CANDIDATE_GAMMA_CONTRACTS:
-            raise ValueError(f"unknown candidate gamma contract {candidate_contract!r}")
-        self.candidate_contract = candidate_contract
         if input_dtype not in (torch.bfloat16, torch.float32):
             raise ValueError("expert input bank must use FP32 or native BF16")
         self.inputs = torch.empty((tokens, width), dtype=input_dtype, device=device)
@@ -342,7 +293,7 @@ class ExpertBank:
                        candidate_rank_first=first_rank, augmented_rank_counts=[
                            int((fields[4] == rank).sum()) for rank in range(first_rank, first_rank + self.top_k)],
                        selection_xxh3_128=digest.hexdigest(), selection_policy="rank-major-then-corpus-row",
-                       candidate_gamma_contract=self.candidate_contract, identity_contract=IDENTITY_CONTRACT)
+                       candidate_gamma_contract=CANDIDATE_GAMMA_CONTRACT, identity_contract=IDENTITY_CONTRACT)
 
     def reducer(self, weighted_buffer=None):
         return _Reducer(self, weighted_buffer)
@@ -432,7 +383,6 @@ class ExpertSpec:
     bits: int = 4
     input_dtype: torch.dtype = torch.float32
     chunk_rows: int = 2048
-    candidate_contract: str = CANDIDATE_GAMMA_CONTRACT
 
 
 class ExpertMath(Protocol):
@@ -543,8 +493,7 @@ class CausalPass:
             journal.progress(phase="routes")
             bank = ExpertBank(adapter.routes(module, context), tokens=adapter.tokens(unit), width=spec.width,
                               experts=spec.count, top_k=spec.top_k, device=self.device,
-                              input_dtype=spec.input_dtype, minimum=self.contract.min_expert_rows,
-                              candidate_contract=spec.candidate_contract)
+                              input_dtype=spec.input_dtype, minimum=self.contract.min_expert_rows)
             receipts = list(bank.receipts())
             evidence["routes"] = xxhash.xxh3_128_hexdigest(
                 "".join(row["selection_xxh3_128"] for row in receipts).encode())
