@@ -276,7 +276,10 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
             Ok(crate::placement::inventory::loaded_code_allowance("qwen4moe", "fp8", gpus == 2, rank as u8, arch,
                 Some(&selected)).bytes)
         }).collect::<anyhow::Result<Vec<_>>>()?;
-        let recipe = QwenMoe::new(&model, &shape, budgets, &expert, &core, code, opts.bf16_target_head)?
+        // The FP8 head runs its own program; only the BF16 head takes the BLAS head.
+        let head = if shape.representation.fp8_head { crate::placement::planner::serving::BlasHead::Native }
+            else { opts.bf16_target_head };
+        let recipe = QwenMoe::new(&model, &shape, budgets, &expert, &core, code, head)?
             .with_encoders(encoders.clone());
         let recipe = match &drafter_config {
             Some(config) => {
