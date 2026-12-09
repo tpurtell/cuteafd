@@ -204,6 +204,9 @@ impl BudgetedPlanInput {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn raw(&self) -> &super::PlanInput { &self.input }
+
     pub fn checkpoint(&self) -> &super::Checkpoint { self.input.checkpoint() }
 
     pub fn expert_catalog(&self) -> anyhow::Result<&crate::OfficialV41Catalog> { self.input.expert_catalog() }

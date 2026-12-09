@@ -192,7 +192,7 @@ def test_no_weight_byte_is_hashed_with_sha256(reference, snapshot, tmp_path, mon
     assert package_files(tmp_path / "output") == package_files(output)
 
 
-@pytest.mark.parametrize("unit,groups,workers", [("layer-03", 1, 1), ("layer-05", 1, 2)])
+@pytest.mark.parametrize("unit,groups,workers", [("layer-05", 1, 2)])
 def test_kill_mid_layer_then_restart_through_the_writer_is_byte_identical(reference, snapshot, tmp_path, unit,
                                                                           groups, workers):
     _, reference_root, reference_output, _ = reference

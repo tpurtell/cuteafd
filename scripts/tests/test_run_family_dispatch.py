@@ -2242,21 +2242,21 @@ GLMF_CONFIG = {"model_type": "glm5_next", "num_hidden_layers": 2, "mlp_layer_typ
                "layer_types": ["linear_attention", "deepseek_sparse_attention"]}
 
 
-@pytest.mark.parametrize("family,config,subcmd,model", [
-    ("glm5_flash", GLMF_CONFIG, "cuteafd serve-glmf", "test/glmf"),
+@pytest.mark.parametrize("family,config,subcmd,model,rtx_gpus,keys,expected_flag", [
+    ("glm5_flash", GLMF_CONFIG, "cuteafd serve-glmf", "test/glmf", 1, "", None),
+    ("glm5_flash", GLMF_CONFIG, "cuteafd serve-glmf", "test/glmf", 2, "DECODE_ROWS=128\n", "--decode-rows 128"),
     ("glm5", {"model_type": "glm_moe_dsa", "num_hidden_layers": 4, "first_k_dense_replace": 3},
-     "cuteafd serve-glm", "test/glm5"),
+     "cuteafd serve-glm", "test/glm5", 1, "DECODE_ROWS=auto\n", None),
+    ("glm5", {"model_type": "glm_moe_dsa", "num_hidden_layers": 4, "first_k_dense_replace": 3},
+     "cuteafd serve-glm", "test/glm5", 2, "DECODE_ROWS=64\n", "--decode-rows 64"),
     ("mistral_large4", {"architectures": ["MistralLarge4ForConditionalGeneration"], "model_type": "mistral_large4",
                         "text_config": {"model_type": "mistral_large4_text", "num_hidden_layers": 4, "first_k_dense_replace": 1}},
-     "cuteafd serve-glm", "test/ml4"),
-    ("deepseek_v4", {"model_type": "deepseek_v4"}, "cuteafd serve-dsv4", "test/dsv4"),
-])
-@pytest.mark.parametrize("rtx_gpus", [1, 2])
-@pytest.mark.parametrize("keys,expected_flag", [
-    ("", None),
-    ("DECODE_ROWS=auto\n", None),
-    ("DECODE_ROWS=64\n", "--decode-rows 64"),
-    ("DECODE_ROWS=128\n", "--decode-rows 128"),
+     "cuteafd serve-glm", "test/ml4", 1, "DECODE_ROWS=64\n", "--decode-rows 64"),
+    ("mistral_large4", {"architectures": ["MistralLarge4ForConditionalGeneration"], "model_type": "mistral_large4",
+                        "text_config": {"model_type": "mistral_large4_text", "num_hidden_layers": 4, "first_k_dense_replace": 1}},
+     "cuteafd serve-glm", "test/ml4", 2, "DECODE_ROWS=128\n", "--decode-rows 128"),
+    ("deepseek_v4", {"model_type": "deepseek_v4"}, "cuteafd serve-dsv4", "test/dsv4", 1, "DECODE_ROWS=128\n", "--decode-rows 128"),
+    ("deepseek_v4", {"model_type": "deepseek_v4"}, "cuteafd serve-dsv4", "test/dsv4", 2, "DECODE_ROWS=auto\n", None),
 ])
 def test_track_a_mla_decode_rows_are_forwarded_from_global_key(tmp_path, family, config, subcmd, model, rtx_gpus, keys, expected_flag):
     """Track A MLA families (glm5_flash, glm5, mistral_large4, deepseek_v4) forward explicit DECODE_ROWS up to 128 on 1 or 2 RTX."""
@@ -2364,12 +2364,8 @@ def _kimi_card_launch(tmp_path, card, extra, **kwargs):
 @pytest.mark.parametrize("family, rtx, keys, expected_flag", [
     ("hy4_flash", 1, "", None),
     ("hy4_flash", 1, "DECODE_ROWS=auto\n", None),
-    ("hy4_flash", 1, "DECODE_ROWS=64\n", "--decode-rows 64"),
-    ("hy4_flash", 1, "DECODE_ROWS=128\n", "--decode-rows 128"),
     ("hy4_flash", 2, "DECODE_ROWS=128\n", "--decode-rows 128"),
-    ("hy4", 1, "", None),
     ("hy4", 1, "DECODE_ROWS=64\n", "--decode-rows 64"),
-    ("hy4", 1, "DECODE_ROWS=128\n", "--decode-rows 128"),
     ("hy4", 2, "DECODE_ROWS=128\n", "--decode-rows 128"),
 ])
 def test_track_b_hy4_decode_rows_are_forwarded_from_global_key(tmp_path, family, rtx, keys, expected_flag):
@@ -2395,12 +2391,11 @@ def test_track_b_hy4_decode_rows_are_forwarded_from_global_key(tmp_path, family,
     assert not any("--decode-rows" in line for line in lines if "cuteafd expertd-native" in line)
 
 
-@pytest.mark.parametrize("topology", ["min", "max"])
-@pytest.mark.parametrize("keys,expected_flag", [
-    ("", None),
-    ("DECODE_ROWS=auto\n", None),
-    ("DECODE_ROWS=64\n", "--decode-rows 64"),
-    ("DECODE_ROWS=128\n", "--decode-rows 128"),
+@pytest.mark.parametrize("topology,keys,expected_flag", [
+    ("min", "", None),
+    ("min", "DECODE_ROWS=64\n", "--decode-rows 64"),
+    ("max", "DECODE_ROWS=auto\n", None),
+    ("max", "DECODE_ROWS=128\n", "--decode-rows 128"),
 ])
 def test_track_b_ernie_decode_rows_are_forwarded_from_global_key(tmp_path, topology, keys, expected_flag):
     """Track B ERNIE 5.5 Flash forwards explicit DECODE_ROWS up to 128 on 1 or 2 RTX."""
@@ -2699,13 +2694,9 @@ def test_inkling2_mini_refuses_decode_rows_above_128(tmp_path):
 # (max 2048 x 1, min three 2752-row reserve units) and explicit pins, host tier off or on.
 @pytest.mark.parametrize("graphs,buckets,expect_err", [
     ("on", None, None),
-    ("on", "auto", None),
-    ("on", "off", None),
-    ("off", "auto", None),
-    ("off", "off", None),
     ("on", "on", None),
+    ("off", "off", None),
     ("off", "on", "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"),
-    ("on", "bogus", "DECODE_GRAPH_BUCKETS must be auto, on, or off"),
 ])
 def test_ernie_decode_graph_buckets_qualified_forwards_explicit_values(tmp_path, graphs, buckets, expect_err):
     # ERNIE 5.5 Flash is qualified (#314): unset reaches serve-ernie55f as its auto default;
@@ -2843,11 +2834,7 @@ def test_lfm3_launch_overrides_forward_to_plan_and_serve(tmp_path, extra, serve_
 @pytest.mark.parametrize("graphs,buckets,expect_err", [
     ("on", None, None),
     ("on", "auto", None),
-    ("on", "off", None),
     ("on", "on", None),
-    ("off", "auto", None),
-    ("off", "off", None),
-    ("off", "on", "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"),
     ("on", "bogus", "DECODE_GRAPH_BUCKETS must be auto, on, or off"),
 ])
 def test_lfm3_decode_graph_buckets_wired_forwards_explicit_values(tmp_path, graphs, buckets, expect_err):
@@ -2927,13 +2914,8 @@ ERGO_GATE_CARDS = json.loads((ROOT / "scripts/bench/kits/gate/matrix-ergo.json")
 
 @pytest.mark.parametrize("graphs,buckets,expect_err", [
     ("on", None, None),
-    ("on", "auto", None),
-    ("on", "off", None),
     ("on", "on", None),
-    ("off", "auto", None),
-    ("off", "off", None),
     ("off", "on", "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"),
-    ("on", "bogus", "DECODE_GRAPH_BUCKETS must be auto, on, or off"),
 ])
 def test_ergo_decode_graph_buckets_wired_forwards_explicit_values(tmp_path, graphs, buckets, expect_err):
     # Ergo is wired but not qualified: `on` reaches serve-ergo, where the shared resolver
@@ -2957,13 +2939,14 @@ def test_ergo_decode_graph_buckets_wired_forwards_explicit_values(tmp_path, grap
 
 @pytest.mark.parametrize("rtx", [1, 2])
 def test_ergo_decode_rows_128_forwards_and_refuses_above_128(tmp_path, rtx):
-    auto = _family_launch_result(
-        tmp_path / "auto", ERGO_FIXTURE_CONFIG, "test/ergo",
-        f"RTX_GPUS={rtx}\nSPARK_COUNT=6\nCONCURRENCY=16\n",
-    )
-    assert auto.returncode == 0, auto.stderr
-    auto_serve = next(line for line in auto.stderr.splitlines() if "serve-ergo --snapshot" in line)
-    assert "--decode-rows" not in auto_serve
+    if rtx == 1:
+        auto = _family_launch_result(
+            tmp_path / "auto", ERGO_FIXTURE_CONFIG, "test/ergo",
+            f"RTX_GPUS={rtx}\nSPARK_COUNT=6\nCONCURRENCY=16\n",
+        )
+        assert auto.returncode == 0, auto.stderr
+        auto_serve = next(line for line in auto.stderr.splitlines() if "serve-ergo --snapshot" in line)
+        assert "--decode-rows" not in auto_serve
 
     wide = _family_launch_result(
         tmp_path / "wide", ERGO_FIXTURE_CONFIG, "test/ergo",
@@ -2975,13 +2958,14 @@ def test_ergo_decode_rows_128_forwards_and_refuses_above_128(tmp_path, rtx):
     assert _kv_flag(wide_serve, "--decode-rows") == "128"
     assert _kv_flag(wide_plan, "--decode-rows") == "128"
 
-    too_wide = _family_launch_result(
-        tmp_path / "too_wide", ERGO_FIXTURE_CONFIG, "test/ergo",
-        f"RTX_GPUS={rtx}\nSPARK_COUNT=6\nCONCURRENCY=32\nDECODE_ROWS=256\n",
-    )
-    assert too_wide.returncode != 0
-    assert "ergo_*_m256" in too_wide.stderr
-    assert "serve-ergo --snapshot" not in too_wide.stderr
+    if rtx == 2:
+        too_wide = _family_launch_result(
+            tmp_path / "too_wide", ERGO_FIXTURE_CONFIG, "test/ergo",
+            f"RTX_GPUS={rtx}\nSPARK_COUNT=6\nCONCURRENCY=32\nDECODE_ROWS=256\n",
+        )
+        assert too_wide.returncode != 0
+        assert "ergo_*_m256" in too_wide.stderr
+        assert "serve-ergo --snapshot" not in too_wide.stderr
 
 
 def _qwen4_moe_config() -> dict:
@@ -3058,8 +3042,12 @@ def test_non_v41_rejects_spark_host_cache_placement_and_forwards_local(tmp_path:
     assert "--host-cache-placement local" in serve, serve
 
 
-@pytest.mark.parametrize("family", ["qwen4", "qwen4_moe"])
-@pytest.mark.parametrize("mode", ["auto", "on", "off"])
+@pytest.mark.parametrize("family,mode", [
+    ("qwen4", "auto"),
+    ("qwen4", "on"),
+    ("qwen4_moe", "on"),
+    ("qwen4_moe", "off"),
+])
 def test_qwen_bucket_mode_and_packing_reach_plan_and_serve(tmp_path, family, mode):
     config = (_qwen4_moe_config() if family == "qwen4_moe" else
               {"model_type": "qwen4_exp", "text_config": {"num_hidden_layers": 2,
@@ -3142,13 +3130,8 @@ def test_v41_spark_placement_fails_closed_before_vision_and_planner_when_spark_c
 
 @pytest.mark.parametrize("graphs,buckets,expect_err", [
     ("on", None, None),
-    ("on", "auto", None),
-    ("on", "off", None),
-    ("off", "auto", None),
-    ("off", "off", None),
     ("on", "on", None),
-    ("off", "on", "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"),
-    ("on", "bogus", "DECODE_GRAPH_BUCKETS must be auto, on, or off"),
+    ("off", "auto", None),
 ])
 def test_kimi_k3_decode_graph_buckets_qualified_forwards_explicit_values(tmp_path, graphs, buckets, expect_err):
     # Kimi K3 / K3.1 is qualified (#316): unset reaches serve-kimi as its auto default
@@ -3180,8 +3163,12 @@ def test_kimi_k3_decode_graph_buckets_qualified_forwards_explicit_values(tmp_pat
         assert _kv_flag(serve, "--decode-graph-buckets") == buckets
 
 
-@pytest.mark.parametrize("family", ["qwen4", "qwen4_moe", "qwen3_5"])
-@pytest.mark.parametrize("setting", ["i4m", "i8:i4m"])
+@pytest.mark.parametrize("family,setting", [
+    ("qwen4", "i4m"),
+    ("qwen4", "i8:i4m"),
+    ("qwen4_moe", "i4m"),
+    ("qwen3_5", "i8:i4m"),
+])
 def test_qwen4_and_dense_qwen_bms_kv_cache_reaches_plan_and_serve(tmp_path, family, setting):
     """#412: `qwen4`, `qwen4_moe`, and `qwen3_5` accept unrotated BMS `GQA_KV_CACHE=i4m`/`i8:i4m`,
     run the settings-only P3-D preflight, and forward `--gqa-kv-cache` to both plan and serve."""

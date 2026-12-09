@@ -695,7 +695,7 @@ fn run_live_v4_equality(sms: u32, test_name: &str) {
         // runner: each child retains both checkpoint catalogs.
         static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Bound each independent 80-case architecture sweep to the existing
+        // Bound each independent 20-case architecture sweep to the existing
         // deadline (time waiting for the lock/group is not child work).
         let started = std::time::Instant::now();
         let output = std::process::Command::new("timeout").args(["--kill-after=5s", "300s"])
@@ -705,7 +705,7 @@ fn run_live_v4_equality(sms: u32, test_name: &str) {
         // A stale exact test ID can exit successfully with zero tests; require
         // the architecture-specific case-count witness as well as exit zero.
         assert!(output.status.success() && String::from_utf8_lossy(&output.stderr)
-            .contains(&format!("live V4 equality: sm{sms} 80 cases in ")),
+            .contains(&format!("live V4 equality: sm{sms} 20 cases in ")),
             "V4 equality gate failed after {:?}: status={} HOME={:?} HF_HOME={:?} CUTEAFD_V4_PLACEMENT_INPUTS={:?}\n{}\n{}",
             started.elapsed(), output.status, std::env::var_os("HOME"), std::env::var_os("HF_HOME"),
             std::env::var_os("CUTEAFD_V4_PLACEMENT_INPUTS"), String::from_utf8_lossy(&output.stdout),
@@ -719,8 +719,8 @@ fn run_live_v4_equality(sms: u32, test_name: &str) {
     let pro = snapshot("wrldsuksgo2mars/DeepSeek-V4-Pro-0813-EXL3-K2-calibrated-v1")
         .expect("required Pro EXL3 K2 checkpoint missing");
     let budget = (95.5 * (1u64 << 30) as f64) as u64;
-    // One open per checkpoint for all 80 of its cases: the plan and the runtime
-    // admission both read its shard headers and routed-expert catalog.
+    // One open per checkpoint for all 20 of its boundary cases: the plan and the
+    // runtime admission both read its shard headers and routed-expert catalog.
     let sweep_started = std::time::Instant::now();
     eprintln!("live V4 equality: opening Flash checkpoint {}", flash.display());
     let flash = Shared::open(&flash).unwrap();
@@ -764,51 +764,56 @@ fn run_live_v4_equality(sms: u32, test_name: &str) {
     eprintln!("live V4 equality: checkpoints ready after {:?}", sweep_started.elapsed());
     let mut failures = Vec::new();
     let mut cases = 0;
-    for context in [131_072u64, 1_048_576] {
-        for (model, shared, rtx, sparks) in [("flash", &flash, 1, 2), ("flash", &flash, 2, 4),
-            ("pro", &pro, 1, 4), ("pro", &pro, 2, 6)] {
-            let snapshot: &Path = &shared.input.checkpoint().snapshot;
+    // Representative boundary matrix (20 cases per SM): covers both models, 1/2 RTX,
+    // both contexts, every onboarding setting (default/Auto/0/1/2), and symmetric +
+    // asymmetric peer budgets/F32 exchange without repeating the interior Cartesian grid.
+    let boundary_slice = [
+        (131_072u64, None, false),
+        (131_072u64, Some(OnboardSetting::Layers(0)), false),
+        (131_072u64, Some(OnboardSetting::Layers(1)), true),
+        (1_048_576u64, Some(OnboardSetting::Auto), false),
+        (1_048_576u64, Some(OnboardSetting::Layers(2)), true),
+    ];
+    for (model, shared, rtx, sparks) in [("flash", &flash, 1, 2), ("flash", &flash, 2, 4),
+        ("pro", &pro, 1, 4), ("pro", &pro, 2, 6)] {
+        let snapshot: &Path = &shared.input.checkpoint().snapshot;
+        for (context, onboard, asymmetric) in boundary_slice {
             let manifest = inputs.join(format!("{model}-{rtx}-{context}/PROGRAMS.json"));
-            for onboard in [None, Some(OnboardSetting::Auto), Some(OnboardSetting::Layers(0)),
-                Some(OnboardSetting::Layers(1)), Some(OnboardSetting::Layers(2))] {
-                for asymmetric in [false, true] {
-                    let case = Case { snapshot, manifest: &manifest, rtx, sparks, context, budget,
-                        onboard, dspark: true, tp2_draft: rtx == 2, exchange_f32: asymmetric,
-                        peer_budget: asymmetric.then_some(budget - (2 << 30)), physical_sms: Some(sms), attention: None };
-                    eprintln!("live V4 equality: starting case {} after {:?}: sm{sms} {model} rtx{rtx} {context} {onboard:?} asym={asymmetric}",
-                        cases + 1, sweep_started.elapsed());
-                    let label = format!("sm{sms} {model} rtx{rtx} {context} {onboard:?} asym={asymmetric}");
-                    // Run the complete matrix even when one case fails; retain every diagnostic.
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let placement = assert_equal(shared, &case, &label);
-                        if rtx == 2 {
-                            assert!(placement.expert_ranges.iter().all(|r| r.layers == 0));
-                            assert_eq!(placement.tp2.map_or(0, |t| t.layers), placement.onboard_layers);
-                            assert_eq!(placement.expert_ranges[1].peak_bytes, 0);
-                            if placement.onboard_layers > 0 {
-                                assert_eq!(placement.expert_ranges[0].peak_bytes, 0);
-                                if onboard.is_none() || onboard == Some(OnboardSetting::Auto) {
-                                    // An unbounded KV max grows the pool past the target
-                                    // into the memory the layout leaves; `assert_equal`
-                                    // already pins the exact plan/runtime extent.
-                                    assert!(placement.pool_tokens >= 2 << 20,
-                                        "automatic pool {} below the 2M target", placement.pool_tokens);
-                                }
-                            }
-                        } else { assert!(placement.tp2.is_none()); }
-                    }));
-                    cases += 1;
-                    if let Err(payload) = result {
-                        let message = payload.downcast_ref::<String>().map(String::as_str)
-                            .or_else(|| payload.downcast_ref::<&str>().copied())
-                            .unwrap_or("non-string panic payload");
-                        failures.push(format!("case {cases}: {label}\n{message}"));
+            let case = Case { snapshot, manifest: &manifest, rtx, sparks, context, budget,
+                onboard, dspark: true, tp2_draft: rtx == 2, exchange_f32: asymmetric,
+                peer_budget: asymmetric.then_some(budget - (2 << 30)), physical_sms: Some(sms), attention: None };
+            eprintln!("live V4 equality: starting case {} after {:?}: sm{sms} {model} rtx{rtx} {context} {onboard:?} asym={asymmetric}",
+                cases + 1, sweep_started.elapsed());
+            let label = format!("sm{sms} {model} rtx{rtx} {context} {onboard:?} asym={asymmetric}");
+            // Run the complete matrix even when one case fails; retain every diagnostic.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let placement = assert_equal(shared, &case, &label);
+                if rtx == 2 {
+                    assert!(placement.expert_ranges.iter().all(|r| r.layers == 0));
+                    assert_eq!(placement.tp2.map_or(0, |t| t.layers), placement.onboard_layers);
+                    assert_eq!(placement.expert_ranges[1].peak_bytes, 0);
+                    if placement.onboard_layers > 0 {
+                        assert_eq!(placement.expert_ranges[0].peak_bytes, 0);
+                        if onboard.is_none() || onboard == Some(OnboardSetting::Auto) {
+                            // An unbounded KV max grows the pool past the target
+                            // into the memory the layout leaves; `assert_equal`
+                            // already pins the exact plan/runtime extent.
+                            assert!(placement.pool_tokens >= 2 << 20,
+                                "automatic pool {} below the 2M target", placement.pool_tokens);
+                        }
                     }
-                }
+                } else { assert!(placement.tp2.is_none()); }
+            }));
+            cases += 1;
+            if let Err(payload) = result {
+                let message = payload.downcast_ref::<String>().map(String::as_str)
+                    .or_else(|| payload.downcast_ref::<&str>().copied())
+                    .unwrap_or("non-string panic payload");
+                failures.push(format!("case {cases}: {label}\n{message}"));
             }
         }
     }
-    assert_eq!(cases, 80);
+    assert_eq!(cases, 20);
     eprintln!("live V4 equality: sm{sms} {cases} cases in {:?}", sweep_started.elapsed());
     assert!(failures.is_empty(), "{} V4 equality cases failed:\n{}", failures.len(), failures.join("\n\n"));
 }

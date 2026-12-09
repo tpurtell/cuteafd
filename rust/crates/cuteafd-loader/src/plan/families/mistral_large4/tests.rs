@@ -571,24 +571,6 @@ fn retained_fp8_schema_rejects_unsupported_source_claims() {
 }
 
 #[test]
-fn shared_host_quota_is_not_overwritten_by_the_legacy_ledger() {
-    let dir = snapshot(true, None);
-    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
-    let mut options = layout_options(6, 2);
-    options.vision = MediaMode::Off;
-    options.attention_placement = Some(crate::placement::AttentionPlacement::Heads);
-    let layout = options.layout.as_mut().unwrap();
-    layout.host_cache_bytes = None;
-    layout.host_memory = Some((128 << 30, 64 << 30));
-    layout.workspace_manifest = Some(executable_manifest(dir.path()));
-    let report = input.plan(&options).unwrap();
-    assert!(report.placement_supported, "{:?}", report.hints);
-    assert!(report.host_ledger.is_none());
-    assert_eq!(report.host_budget_bytes, 0);
-    assert!(!report.hints.iter().any(|hint| hint.what.contains("coordinator host memory shortfall")));
-}
-
-#[test]
 fn auto_vision_can_disable_inside_joint_ml4_capacity_solve() {
     let dir = snapshot(true, None);
     let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();

@@ -22,6 +22,7 @@ TARGET = "wrldsuksgo2mars/DeepSeek-V4.1-Flash-1017-StridedPLE"
 LAYOUT = {"layout": "fp8_row_interleaved_v1", "weight_bytes": 256,
           "scale_bytes": 8, "tensor_suffix": "strided"}
 CHUNK = 16 * 1024 * 1024
+ROWS_CHUNK = 65536
 
 
 def header(path):
@@ -94,8 +95,8 @@ def repack_shard(source, output, layer, expected, part_rows=None):
         encoded += b" " * (-len(encoded) % 8)
         with temporary.open("wb") as file:
             file.write(struct.pack("<Q", len(encoded)) + encoded)
-            for first in range(start, start + count, 65536):
-                stop = min(first + 65536, start + count)
+            for first in range(start, start + count, ROWS_CHUNK):
+                stop = min(first + ROWS_CHUNK, start + count)
                 packed = np.empty((stop - first, 264), dtype=np.uint8)
                 packed[:, :256], packed[:, 256:] = weights[first:stop], scales[first:stop]
                 file.write(packed.tobytes())

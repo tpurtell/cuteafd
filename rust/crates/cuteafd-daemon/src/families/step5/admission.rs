@@ -87,6 +87,18 @@ fn checkpoint_admission(
     cuteafd_loader::placement::reserve::log_plan(&admitted.solved, "step5");
     Ok(admitted)
 }
+
+#[cfg(test)]
+fn checkpoint_admission_with_contract(
+    checkpoint: &Checkpoint,
+    inputs: &RuntimeInputs,
+    contract: &cuteafd_loader::plan::families::step5::coordinator::CoordinatorContract,
+) -> Result<admission::Admission> {
+    measured(inputs)?;
+    let admitted = admission::admit_mtp_with_contract(checkpoint, inputs, 0, contract)?;
+    cuteafd_loader::placement::reserve::log_plan(&admitted.solved, "step5");
+    Ok(admitted)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,22 +238,82 @@ mod tests {
         // context instead of clamping the pool and serving a smaller one.
         let full_context_fits = !nvfp4;
         let plan_input = testing::BudgetedPlanInput::open(dir.path())?;
-        for ((context, pool, launchable, host, entries), kv_format) in [
-            (262_144, Some(262_144), true, None, 20),
-            (1_048_576, None, full_context_fits, None, 20),
-            (1_048_576, Some(262_144), false, None, 20),
-            (1_048_576, None, full_context_fits, Some(0), 20),
-            (1_048_576, None, full_context_fits, None, 0),
-        ].into_iter().flat_map(|case| [cuteafd_core::GqaPlaneKvLayout::Bf16,
-            cuteafd_core::GqaPlaneKvLayout::Fp8]
-            .into_iter().map(move |format| (case, format))) {
+        let descriptor = cuteafd_loader::plan::Family::prefill_limits(
+            &cuteafd_loader::plan::families::step5::STEP5);
+        let daemon = cuteafd_loader::serving_capacity::prefill_waves::prefill_shape(
+            sparks, descriptor, Default::default())?;
+        let (waves, rows, unit) = (daemon.waves as usize, daemon.span_rows as usize, daemon.unit_rows as usize);
+        let rtx_bytes = vec![cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES; ranks];
+        let mut base_code = Vec::new();
+        let base_gpus: Vec<GpuBudget> = rtx_bytes
+            .iter()
+            .enumerate()
+            .map(|(rank, &capacity_bytes)| {
+                let arch = ArchContext::coordinator(capacity_bytes, None);
+                base_code.push(
+                    inventory::loaded_code_allowance(
+                        "step5",
+                        package,
+                        ranks == 2,
+                        rank as u8,
+                        &arch,
+                        Some(&programs),
+                    )
+                    .bytes,
+                );
+                GpuBudget {
+                    capacity_bytes,
+                    reserve_bytes: cuteafd_loader::placement::reserve::gpu("step5"),
+                    baseline: Baseline::Measured {
+                        free_bytes: capacity_bytes - arch.context_bytes,
+                    },
+                }
+            })
+            .collect();
+        let contract = cuteafd_loader::plan::families::step5::coordinator::CoordinatorContract::from_checkpoint(&checkpoint)?;
+        let base_onboard = cuteafd_loader::plan::families::step5::admission::OnboardInputs::new(
+            &catalog, Some(&path), unit, ranks, waves, cuteafd_loader::placement::Onboard::Auto)?;
+        let base_spark_owners = {
+            let probe = RuntimeInputs {
+                vision: None, spark_owners: Vec::new(),
+                spark_bytes: cuteafd_loader::plan::testing::SimulatedHost::raptor().layout().spark_capacities(8),
+                graph_layout: None, decode_graphs: true, bf16_target_head: LayoutOptions::default().bf16_target_head,
+                host: admission::HostInputs::from_contract(
+                    &contract, ranks, cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram, None, 8 << 30)?,
+                resident_weight_limit: Some(crate::shared::memory::budget::resident_weight_limit()),
+                spark_reply_formats: Default::default(),
+                full_format: cuteafd_core::GqaPlaneKvLayout::Fp8.into(),
+                kv_format: cuteafd_core::GqaPlaneKvLayout::Fp8.into(),
+                inventory: Inventory { gpus: base_gpus.clone(), spark_ranks: sparks, peer_access: ranks == 2 },
+                rows, waves, unit, sequences: 16,
+                context: 262_144, serving_context: cuteafd_loader::placement::planner::Context::pinned(262_144),
+                requested_pool: Some(262_144), target_pool: None,
+                marks: prefix_marks(&<PrefixCli as clap::Parser>::parse_from(["step5"]).prefix, 16),
+                peer_diagnostics: false, pending_code: base_code.clone(), onboard: base_onboard.clone(),
+            };
+            admission::spark_owners(&catalog, &probe)?
+        };
+        let mut checked_planned_refusal = false;
+        // Boundary matrix: both Bf16 and Fp8 on 262k fit and 1M auto-pool
+        // (covering nvfp4 1M Bf16 refusal vs Fp8 fit), plus Fp8 on explicit
+        // pool < context, host=0 retention pressure, and entries=0.
+        let cases = [
+            ((262_144, Some(262_144), true, None, 20), cuteafd_core::GqaPlaneKvLayout::Bf16),
+            ((262_144, Some(262_144), true, None, 20), cuteafd_core::GqaPlaneKvLayout::Fp8),
+            ((1_048_576, None, full_context_fits, None, 20), cuteafd_core::GqaPlaneKvLayout::Bf16),
+            ((1_048_576, None, full_context_fits, None, 20), cuteafd_core::GqaPlaneKvLayout::Fp8),
+            ((1_048_576, Some(262_144), false, None, 20), cuteafd_core::GqaPlaneKvLayout::Fp8),
+            ((1_048_576, None, full_context_fits, Some(0), 20), cuteafd_core::GqaPlaneKvLayout::Fp8),
+            ((1_048_576, None, full_context_fits, None, 0), cuteafd_core::GqaPlaneKvLayout::Fp8),
+        ];
+        for ((context, pool, launchable, host, entries), kv_format) in cases {
             if std::env::var_os("CUTEAFD_TEST_STEP5_RECONCILIATION").is_some()
                 && !(context == 262_144 && matches!(kv_format, cuteafd_core::GqaPlaneKvLayout::Fp8)) {
                 continue;
             }
             let opts = LayoutOptions { host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram),
                 step5_kv: kv_format.into(),
-                rtx_bytes: vec![cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES; ranks],
+                rtx_bytes: rtx_bytes.clone(),
                 pool_tokens: pool,
                 context_tokens: context,
                 workspace_manifest: Some(path.clone()),
@@ -267,51 +339,18 @@ mod tests {
             assert_eq!(report.executable(), report.wip_launchable());
             // A rejected allocation still reports the selected topology shape;
             // capacity admission never retries a smaller unit or fewer waves.
-            let descriptor = cuteafd_loader::plan::Family::prefill_limits(
-                &cuteafd_loader::plan::families::step5::STEP5);
-            let daemon = cuteafd_loader::serving_capacity::prefill_waves::prefill_shape(
-                sparks, descriptor, Default::default())?;
-            let (waves, rows, unit) = (daemon.waves as usize, daemon.span_rows as usize, daemon.unit_rows as usize);
             assert_eq!(report.prefill_unit_rows, Some(daemon.unit_rows));
             assert_eq!(report.prefill_waves, Some(daemon.waves));
             assert_eq!(report.prefill_span_rows, Some(daemon.span_rows));
-            let mut code = Vec::new();
-            let gpus = opts
-                .rtx_bytes
-                .iter()
-                .enumerate()
-                .map(|(rank, &capacity_bytes)| {
-                    let arch = ArchContext::coordinator(capacity_bytes, None);
-                    code.push(
-                        inventory::loaded_code_allowance(
-                            "step5",
-                            package,
-                            ranks == 2,
-                            rank as u8,
-                            &arch,
-                            Some(&programs),
-                        )
-                        .bytes,
-                    );
-                    GpuBudget {
-                        capacity_bytes,
-                        reserve_bytes: cuteafd_loader::placement::reserve::gpu("step5"),
-                        baseline: Baseline::Measured {
-                            free_bytes: capacity_bytes - arch.context_bytes,
-                        },
-                    }
-                })
-                .collect();
-            let contract = cuteafd_loader::plan::families::step5::coordinator::CoordinatorContract::from_checkpoint(&checkpoint)?;
-            let cfg = cuteafd_loader::plan::families::step5::Config::parse(&checkpoint)?;
-            let mut inputs = RuntimeInputs { vision: None, spark_owners: Vec::new(), spark_bytes: cuteafd_loader::plan::testing::SimulatedHost::raptor().layout().spark_capacities(8), graph_layout: None, decode_graphs: opts.decode_graphs,
+            let mut inputs = RuntimeInputs { vision: None, spark_owners: base_spark_owners.clone(),
+                spark_bytes: cuteafd_loader::plan::testing::SimulatedHost::raptor().layout().spark_capacities(8), graph_layout: None, decode_graphs: opts.decode_graphs,
                 bf16_target_head: opts.bf16_target_head,
                 host: admission::HostInputs::from_contract(&contract, ranks,
                     opts.host_memory.unwrap(), host, 8 << 30)?, resident_weight_limit: Some(crate::shared::memory::budget::resident_weight_limit()),
                 spark_reply_formats: Default::default(),
                 full_format: kv_format.into(), kv_format: kv_format.into(),
                 inventory: Inventory {
-                    gpus,
+                    gpus: base_gpus.clone(),
                     spark_ranks: sparks,
                     peer_access: ranks == 2,
                 },
@@ -327,12 +366,11 @@ mod tests {
                     "--prefix-cache-mark-mib", &(opts.mimo_prefix_mark_bytes >> 20).to_string(),
                 ]).prefix, 16),
                 peer_diagnostics: false,
-                pending_code: code,
+                pending_code: base_code.clone(),
                 // As serve-step5 builds them: pool-first RTX onboarding.
-                onboard: cuteafd_loader::plan::families::step5::admission::OnboardInputs::new(&catalog,
-                    Some(&path), unit, ranks, waves, cuteafd_loader::placement::Onboard::Auto)?,
+                onboard: base_onboard.clone(),
             };
-            let live = checkpoint_admission(&checkpoint, &inputs);
+            let live = checkpoint_admission_with_contract(&checkpoint, &inputs, &contract);
             if let (Some(ledger), Ok(admitted)) = (&report.phase_ledger, &live) {
                 assert_eq!(ledger.pool_policy, admitted.solved.pool_policy,
                     "Step-5 public plan and serve must carry identical resolved policy");
@@ -434,14 +472,17 @@ mod tests {
                     live.cache.ranks[rank].mark_bytes * live.marks as u64
                 );
             }
-            inputs.inventory.gpus[0].baseline = Baseline::Planned {
-                context_bytes: 0,
-                loaded_bytes: 0,
-            };
-            let error = checkpoint_admission(&checkpoint, &inputs)
-                .err()
-                .expect("live requires measured baseline");
-            assert!(error.to_string().contains("measured baseline"));
+            if !checked_planned_refusal {
+                inputs.inventory.gpus[0].baseline = Baseline::Planned {
+                    context_bytes: 0,
+                    loaded_bytes: 0,
+                };
+                let error = checkpoint_admission(&checkpoint, &inputs)
+                    .err()
+                    .expect("live requires measured baseline");
+                assert!(error.to_string().contains("measured baseline"));
+                checked_planned_refusal = true;
+            }
         }
         Ok(())
     }

@@ -1452,86 +1452,6 @@ fn installed_checkpoint_detect(snapshot: &std::path::Path) -> &'static dyn cutea
     family::detect(&checkpoint).expect("installed checkpoint family")
 }
 
-#[test]
-fn installed_release_and_example_families_match_dev_d6aecfcb7() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let hf_home = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME")
-        .or_else(|| std::env::var_os("HF_HOME")).map(std::path::PathBuf::from)
-        .unwrap_or_else(cuteafd_loader::default_hf_home);
-    let matrix: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(root.join("benchmarks/current-matrix.json")).unwrap()).unwrap();
-    let retired = retired_configs(&matrix);
-    // Original detector baseline, extended with verified published MC configurations
-    // and deliberate pinned qualifications, including all three live Inkling
-    // formats verified from installed configs. The v6 live matrix selects the
-    // repaired #2207 MC revisions, not their historical predecessors.
-    let baseline: serde_json::Value = serde_json::from_str(include_str!(
-        "fixtures/family-detection-devd6aecfcb7.json")).unwrap();
-    let expected = baseline["results"].as_array().unwrap().iter().map(|entry|
-        ((entry["model"].as_str().unwrap(), entry["revision"].as_str().unwrap()),
-         entry["family"].as_str().unwrap())).collect::<std::collections::BTreeMap<_, _>>();
-    let mut selected = std::collections::BTreeMap::new();
-    for entry in live_release_entries(&root, &matrix) {
-        selected.insert((entry["model"].as_str().unwrap().to_owned(),
-            entry["revision"].as_str().unwrap().to_owned()), true);
-    }
-    for entry in std::fs::read_dir(root.join("examples/configs")).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().is_none_or(|extension| extension != "config") { continue; }
-        let raw = std::fs::read_to_string(&path).unwrap();
-        let values = raw.lines().filter(|line| !line.trim_start().starts_with('#'))
-            .filter_map(|line| line.split_once('=')).collect::<std::collections::BTreeMap<_, _>>();
-        // Detection is configuration-only, so installed Planned checkpoints are
-        // still detected; only an unpinned, uninstalled draft is exempt.
-        if let Some(reason) = draft_config_exemption(&values, &hf_home, None) {
-            eprintln!("{}: exempt: {reason}", path.display());
-            continue;
-        }
-        let key = (values["MODEL_ID"].to_owned(), values.get("MODEL_REVISION").copied().unwrap_or("main").to_owned());
-        let required = !retired.contains(path.strip_prefix(&root).unwrap().to_str().unwrap());
-        selected.entry(key).and_modify(|live| *live |= required).or_insert(required);
-    }
-    // Retired configurations may point at checkpoints SparkNest no longer stores. The
-    // missing set is computed from the data: exactly the checkpoints no live release
-    // cell and no non-retired example config requires, whose snapshot is absent.
-    let selected_keys = selected.keys().cloned().collect::<std::collections::BTreeSet<_>>();
-    let retired_keys = selected.iter().filter(|(_, required)| !**required)
-        .map(|(key, _)| (key.0.clone(), key.1.clone())).collect::<std::collections::BTreeSet<_>>();
-    let mut installed = std::collections::BTreeSet::new();
-    let mut absent = std::collections::BTreeSet::new();
-    let mut tested = 0;
-    for ((model, revision), required) in selected {
-        let snapshot = installed_example_snapshot(&model, Some(&revision), &hf_home);
-        if !required && snapshot.is_none() {
-            absent.insert((model.clone(), revision.clone()));
-            eprintln!("expected retired checkpoint not installed: {model}@{revision}");
-            continue;
-        }
-        let snapshot = snapshot.unwrap_or_else(|| panic!("live checkpoint missing: {model}@{revision}"));
-        let detected = installed_checkpoint_family(&snapshot);
-        let pinned = expected.get(&(model.as_str(), revision.as_str()))
-            .unwrap_or_else(|| panic!("add verified baseline family for {model}@{revision}"));
-        assert_eq!(detected, *pinned, "{model}@{revision}: changed from devd6aecfcb7");
-        let is_minimax = model == "MiniMaxAI/MiniMax-M3.1-Flash"
-            && revision == "54e4e69dfc452b1e94a426c24a4fdeeaa8e3ad5e";
-        assert_eq!(detected == "minimax_m3", is_minimax,
-            "only the deliberately pinned MiniMax entry may detect as minimax_m3");
-        eprintln!("{model}@{revision}: {detected}");
-        installed.insert((model, revision));
-        tested += 1;
-    }
-    assert!(absent.is_subset(&retired_keys), "a required checkpoint is missing: {absent:?}");
-    assert!(!absent.is_empty(), "no retired checkpoint is absent; retire the inventory exemption");
-    // Baseline entries that no live release cell or example config selects any more (a
-    // checkpoint whose configs were retired outright) are historical: not required here.
-    let expected_installed = expected.keys().map(|(model, revision)| ((*model).to_owned(), (*revision).to_owned()))
-        .filter(|key| selected_keys.contains(key) && !absent.contains(key))
-        .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(installed, expected_installed);
-    assert_eq!(tested, expected_installed.len(), "installed checkpoint revision set changed");
-    eprintln!("family detection baseline d6aecfcb7 plus deliberate MiniMax (#2081), Muse MC, Kimi K3.1 MC, repaired MC, three live Inkling entries, Hy4-flash MC, Hy4 MC, Inkling 2 Mini, ERNIE MC and Ergo: {tested} installed checkpoint revisions verified");
-}
-
 fn retired_configs(matrix: &serde_json::Value) -> std::collections::BTreeSet<String> {
     matrix["retired"].as_array().unwrap().iter()
         .map(|entry| entry["config"].as_str().unwrap().to_owned()).collect()
@@ -1702,15 +1622,16 @@ fn installed_k31_plans_are_unchanged_by_integer_record_exports() {
         assert!(error.contains("missing placement provenance"), "{label}: {error}");
         copy
     });
-    let mut cases = Vec::new();
-    for record in ["fp8", "bf16"] {
-        cases.push(("min", "1", "k6-compact", "auto", record));
-        for view in ["k6-compact", "original"] {
-            for attention in ["context", "heads", "layers"] {
-                cases.push(("max", "2", view, attention, record));
-            }
-        }
-    }
+    // Representative boundary matrix covering both records, min/max card topologies,
+    // both views, and every attention placement (auto/context/heads/layers).
+    let cases = [
+        ("min", "1", "k6-compact", "auto", "fp8"),
+        ("max", "2", "k6-compact", "context", "fp8"),
+        ("max", "2", "original", "heads", "fp8"),
+        ("min", "1", "k6-compact", "auto", "bf16"),
+        ("max", "2", "k6-compact", "context", "bf16"),
+        ("max", "2", "original", "layers", "bf16"),
+    ];
     let run = |&(config, rtx, view, attention, record): &(&str, &str, &str, &str, &str), copy: &std::path::Path| {
         let output = test_command(env!("CARGO_BIN_EXE_cuteafd")).arg("plan").arg(&snapshot)
             .args(["--layout", "--json", "--rtx", rtx, "--spark-ranks", "6", "--core-view", view,

@@ -933,7 +933,7 @@ mod draft_prefix_tests {
 
     #[test]
     fn kimi_host_snapshots_use_serve_context_and_selected_draft_record() -> anyhow::Result<()> {
-        use crate::plan::{self, testing, ExpertPlacement, PlanOptions};
+        use crate::plan::{testing, ExpertPlacement, PlanOptions};
         let target = tempfile::tempdir()?;
         testing::write_kimi_snapshot(target.path(), true);
         let input = super::super::PlanInput::open(target.path())?;
@@ -963,7 +963,7 @@ mod draft_prefix_tests {
             let mut options = LayoutOptions { host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram), rtx_bytes: vec![crate::placement::inventory::PRO_TOTAL_BYTES; 2], concurrency: 2,
                 mla_kv: format, kimi_mla_draft_kv: draft_format, prefix_slots: Some(2), host_cache_bytes: Some(0),
                 onboard: Some(crate::placement::OnboardSetting::Layers(5)), ..Default::default() };
-            let mut report = plan::plan(target.path(), &PlanOptions {
+            let mut report = input.plan(&PlanOptions {
                 placement: ExpertPlacement::Sparks { ranks: 6 }, layout: Some(options.clone()),
                 // This record-geometry fixture does not require Context's native programs.
                 attention_placement: Some(crate::placement::AttentionPlacement::Layers),

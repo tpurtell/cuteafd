@@ -639,7 +639,7 @@ fn an_integer_plan_refuses_a_repeated_program_it_does_not_use(input: &testing::B
 fn kimi_integer_kv_plan_enforces_all_four_refusals_and_preserves_float_kv(
     bf16_input: &testing::BudgetedPlanInput, k6_input: &testing::BudgetedPlanInput) {
     use crate::placement::AttentionPlacement::{Context, Heads, Layers};
-    use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I4, I4RopeI8, I8, I8RopeI8};
+    use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I4RopeI8, I8};
 
     let package = tempfile::tempdir().unwrap();
     let installed = installed_inventory(package.path(), false);
@@ -687,19 +687,16 @@ fn kimi_integer_kv_plan_enforces_all_four_refusals_and_preserves_float_kv(
     };
 
     // Each integer format uses the shared refusal wording before checking an explicit
-    // missing manifest; exercise each of the four setup axes at the public planner.
-    let integer_cases: [(cuteafd_core::MlaKvLayout, cuteafd_core::MlaKvLayout, Option<&std::path::Path>, &str); 5] = [
+    // missing manifest; exercise all four setup axes across representative target
+    // (byte + sub-byte) and active draft integer witnesses (the direct record
+    // validator already covers every format x setup).
+    let integer_cases: [(cuteafd_core::MlaKvLayout, cuteafd_core::MlaKvLayout, Option<&std::path::Path>, &str); 3] = [
         (I8, Fp8, None, "MLA_KV_CACHE=i8"),
-        (I8RopeI8, Fp8, None, "MLA_KV_CACHE=i8:i8"),
-        (I4, Fp8, None, "MLA_KV_CACHE=i4"),
         (I4RopeI8, Fp8, None, "MLA_KV_CACHE=i4:i8"),
         (Fp8, I8, Some(dflash_dir.path()), "DRAFT_KV_CACHE=i8"),
     ];
-    // The direct record validator exercises every format x setup. Here, keep
-    // all four planner refusals for the target and active draft witnesses,
-    // plus each remaining integer format's distinct label.
     for (case, (mla_kv, draft_kv, drafter, kv_marker)) in integer_cases.into_iter().enumerate() {
-        if matches!(case, 0 | 1 | 4) {
+        if matches!(case, 0 | 2) {
             // 1. DECODE_ROWS > 64 (even with auto attention on qualified K3 compact core and missing manifest).
             let report = plan_with(k6_input, 2, None, 128, mla_kv, draft_kv, drafter, &missing_manifest);
             assert!(!report.placement_supported, "{kv_marker} decode_rows=128");
@@ -708,7 +705,7 @@ fn kimi_integer_kv_plan_enforces_all_four_refusals_and_preserves_float_kv(
                 && text.contains(kv_marker) && !text.contains("missing"), "{text}");
         }
 
-        if matches!(case, 0 | 2 | 4) {
+        if matches!(case, 0 | 2) {
             // 2. 2-RTX heads and layers.
             for (att, marker) in [(Heads, "ATTENTION_PLACEMENT=heads"), (Layers, "ATTENTION_PLACEMENT=layers")] {
                 let report = plan_with(k6_input, 2, Some(att), 64, mla_kv, draft_kv, drafter, &installed);
@@ -719,17 +716,15 @@ fn kimi_integer_kv_plan_enforces_all_four_refusals_and_preserves_float_kv(
             }
         }
 
-        if matches!(case, 0 | 3 | 4) {
-            // 3. 1-RTX K3 dense.
-            let report = plan_with(k6_input, 1, None, 64, mla_kv, draft_kv, drafter, &installed);
-            assert!(!report.placement_supported, "{kv_marker} 1-rtx k3");
-            let text = report.hints.iter().map(|h| h.what.as_str()).collect::<Vec<_>>().join(" | ");
-            assert!(text.contains("has not been tested") && text.contains("RTX_GPUS=1")
-                && text.contains(kv_marker) && !text.contains("missing"), "{text}");
-        }
+        // 3. 1-RTX K3 dense (covers I8, sub-byte I4:I8, and active draft I8).
+        let report = plan_with(k6_input, 1, None, 64, mla_kv, draft_kv, drafter, &installed);
+        assert!(!report.placement_supported, "{kv_marker} 1-rtx k3");
+        let text = report.hints.iter().map(|h| h.what.as_str()).collect::<Vec<_>>().join(" | ");
+        assert!(text.contains("has not been tested") && text.contains("RTX_GPUS=1")
+            && text.contains(kv_marker) && !text.contains("missing"), "{text}");
 
         // 4. K3 original BF16 core (2-RTX Context / auto).
-        if matches!(case, 0 | 4) {
+        if matches!(case, 0 | 2) {
             let att = if case == 0 { None } else { Some(Context) };
             let report = plan_with(bf16_input, 2, att, 64, mla_kv, draft_kv, drafter, &installed);
             assert!(!report.placement_supported, "{kv_marker} k3 original bf16 core");
@@ -750,12 +745,10 @@ fn kimi_integer_kv_plan_enforces_all_four_refusals_and_preserves_float_kv(
     assert!(!report.hints.iter().any(|h| h.what.contains("has not been tested")),
         "inactive DRAFT_KV_CACHE=i8 must be ignored when drafter is off: {:?}", report.hints);
 
-    // Float formats (FP8 and BF16) are never refused by the integer-KV setup contract on any of the 4 setups.
+    // Float formats (FP8 and BF16) are never refused by the integer-KV setup contract across the 4 setups.
     for (float_kv, input, gpus, att, rows) in [
-        (Fp8, k6_input, 2, Some(Layers), 64),
-        (Bf16, k6_input, 2, Some(Heads), 64),
-        (Bf16, k6_input, 2, Some(Layers), 128),
         (Fp8, k6_input, 1, None, 64),
+        (Bf16, k6_input, 2, Some(Heads), 128),
         (Bf16, bf16_input, 2, Some(Layers), 64),
     ] {
         let report = plan_with(input, gpus, att, rows, float_kv, Fp8, None, &installed);

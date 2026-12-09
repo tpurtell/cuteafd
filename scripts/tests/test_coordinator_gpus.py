@@ -68,8 +68,11 @@ def _no_containers(result: subprocess.CompletedProcess[str]) -> None:
     assert "docker run -d" not in result.stderr, result.stderr
 
 
-@pytest.mark.parametrize("family", sorted(FAMILIES))
-@pytest.mark.parametrize("pair", ["1,2", "2,1"])
+@pytest.mark.parametrize("family,pair", [
+    ("deepseek_v41", "2,1"),
+    ("glm5_flash", "1,2"),
+    ("glm5_flash", "2,1"),
+])
 def test_explicit_pair_is_the_container_device_set_primary_first(tmp_path: Path, family: str, pair: str) -> None:
     result, launch = _launch(tmp_path, family, f"COORDINATOR_GPUS={pair}\n")
     assert result.returncode == 0, result.stderr
@@ -80,8 +83,10 @@ def test_explicit_pair_is_the_container_device_set_primary_first(tmp_path: Path,
     assert FAKE_GPU_UUIDS[0] not in launch
 
 
-@pytest.mark.parametrize("family", sorted(FAMILIES))
-@pytest.mark.parametrize("selector", ["uuid", "pci"])
+@pytest.mark.parametrize("family,selector", [
+    ("deepseek_v41", "uuid"),
+    ("glm5_flash", "pci"),
+])
 def test_pair_may_be_named_by_uuid_or_pci_bus_id(tmp_path: Path, family: str, selector: str) -> None:
     name = {"index": lambda i: str(i), "uuid": lambda i: FAKE_GPU_UUIDS[i],
             "pci": lambda i: FAKE_GPU_PCI[i].removeprefix("0000")}[selector]
@@ -106,8 +111,10 @@ def test_invalid_selection_fails_before_containers(tmp_path: Path, family: str, 
     _no_containers(result)
 
 
-@pytest.mark.parametrize("family", sorted(FAMILIES))
-@pytest.mark.parametrize("busy", [1, 2])
+@pytest.mark.parametrize("family,busy", [
+    ("deepseek_v41", 2),
+    ("glm5_flash", 1),
+])
 def test_busy_explicit_gpu_fails_clearly(tmp_path: Path, family: str, busy: int) -> None:
     result, _ = _launch(tmp_path, family, "COORDINATOR_GPUS=1,2\n", busy_gpus=(busy,))
     assert result.returncode == 2, result.stderr

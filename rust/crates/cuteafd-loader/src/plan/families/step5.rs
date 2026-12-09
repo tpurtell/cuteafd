@@ -713,9 +713,16 @@ pub fn spark_world_admitted(snapshot: &std::path::Path, programs: &std::path::Pa
 /// Golden admission uses the same immutable bundle as its weight/catalog loads.
 pub fn spark_world_admitted_view(view: &crate::plan::checkpoint::CheckpointView,
     programs: &std::path::Path, ranks: usize) -> anyhow::Result<()> {
+    anyhow::ensure!(ranks > 0, "Step-5 golden needs real Spark experts");
+    let input = crate::plan::PlanInput::open_view(view)?;
+    spark_world_admitted_input(&input, programs, ranks)
+}
+
+pub(crate) fn spark_world_admitted_input(input: &crate::plan::PlanInput,
+    programs: &std::path::Path, ranks: usize) -> anyhow::Result<()> {
     use cuteafd_core::memory_layout::DeviceKind;
     anyhow::ensure!(ranks > 0, "Step-5 golden needs real Spark experts");
-    let report = crate::plan::PlanInput::open_view(view)?.plan(&crate::plan::PlanOptions {
+    let report = input.plan(&crate::plan::PlanOptions {
         placement: crate::plan::ExpertPlacement::from_spark_ranks(ranks),
         draft_ownership: Some(crate::plan::spec::DraftOwnership::None),
         layout: Some(crate::plan::layout::LayoutOptions { host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram),

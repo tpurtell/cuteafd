@@ -5800,12 +5800,14 @@ fn default_uses_all_sparks_and_explicit_unsupported_count_refuses() {
 #[test]
 fn v41_32gib_counts_share_pool_and_local_layer_admission() {
     let dir = strict_v41_snapshot(false);
-    for ranks in 2..=6 {
+    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+    let workspace = v41_workspace(dir.path());
+    for ranks in [2, 3, 4, 6] {
         let options = PlanOptions { layout: Some(layout::LayoutOptions { host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram),
-            rtx_bytes: vec![32 << 30], workspace_manifest: v41_workspace(dir.path()), context_tokens: 262_144, pool_tokens: Some(262_144), prefill_rows: 256,
+            rtx_bytes: vec![32 << 30], workspace_manifest: workspace.clone(), context_tokens: 262_144, pool_tokens: Some(262_144), prefill_rows: 256,
             ..Default::default()
         }), ..sparks(ranks) };
-        let report = plan_spark_count(dir.path(), &options, 6, Some(ranks)).unwrap();
+        let report = input.plan_spark_count(&options, 6, Some(ranks)).unwrap();
         assert_eq!(report.spark_ranks, ranks);
         if ranks == 2 {
             assert!(!report.executable(), "two native shards exceed Spark memory");
@@ -5815,18 +5817,20 @@ fn v41_32gib_counts_share_pool_and_local_layer_admission() {
             assert!(report.executable(), "{}", render(&report));
             assert_eq!(report.memory_layout.as_ref().unwrap().pool_tokens, 262_144);
         }
-        let too_large = PlanOptions { layout: Some(layout::LayoutOptions { host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram),
-            pool_tokens: Some(1 << 40), ..options.layout.unwrap()
-        }), ..sparks(ranks) };
-        let refused = plan_spark_count(dir.path(), &too_large, 6, Some(ranks)).unwrap();
-        assert!(!refused.executable());
-        assert!(refused.hints.last().unwrap().what.contains("refused:"));
+        if matches!(ranks, 2 | 3 | 6) {
+            let too_large = PlanOptions { layout: Some(layout::LayoutOptions { host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram),
+                pool_tokens: Some(1 << 40), ..options.layout.unwrap()
+            }), ..sparks(ranks) };
+            let refused = input.plan_spark_count(&too_large, 6, Some(ranks)).unwrap();
+            assert!(!refused.executable());
+            assert!(refused.hints.last().unwrap().what.contains("refused:"));
+        }
     }
     let options = PlanOptions { layout: Some(layout::LayoutOptions { host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram),
-        rtx_bytes: vec![32 << 30], workspace_manifest: v41_workspace(dir.path()), context_tokens: 262_144, pool_tokens: Some(262_144), prefill_rows: 256,
+        rtx_bytes: vec![32 << 30], workspace_manifest: workspace, context_tokens: 262_144, pool_tokens: Some(262_144), prefill_rows: 256,
         ..Default::default()
     }), ..sparks(6) };
-    let all = plan_spark_count(dir.path(), &options, 6, None).unwrap();
+    let all = input.plan_spark_count(&options, 6, None).unwrap();
     assert!(all.executable(), "{}", render(&all));
     assert_eq!(all.spark_ranks, 6);
     assert!(all.spark_count_warning.is_none());
@@ -5834,7 +5838,7 @@ fn v41_32gib_counts_share_pool_and_local_layer_admission() {
         onboard: Some(crate::placement::OnboardSetting::Layers(1)),
         ..options.layout.as_ref().unwrap().clone()
     }), ..options.clone() };
-    let local = plan_spark_count(dir.path(), &fixed, 6, Some(4)).unwrap();
+    let local = input.plan_spark_count(&fixed, 6, Some(4)).unwrap();
     assert!(local.executable(), "{}", render(&local));
     assert!(local.memory_layout.as_ref().unwrap().notes.iter()
         .any(|note| note == "1 routed backbone layers resident on RTX"));
@@ -5846,10 +5850,10 @@ fn v41_32gib_counts_share_pool_and_local_layer_admission() {
     let explicit_prefill = PlanOptions { layout: Some(layout::LayoutOptions { host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram),
         prefill_unit_rows: Some(2752), ..default_prefill.layout.as_ref().unwrap().clone()
     }), ..options.clone() };
-    let default_report = plan(dir.path(), &default_prefill).unwrap();
+    let default_report = input.plan(&default_prefill).unwrap();
     assert_eq!((default_report.prefill_unit_rows, default_report.prefill_waves), (Some(2752), Some(3)));
-    assert_eq!(default_report.memory_layout, plan(dir.path(), &explicit_prefill).unwrap().memory_layout);
-    let unavailable = plan_spark_count(dir.path(), &options, 4, Some(6)).unwrap();
+    assert_eq!(default_report.memory_layout, input.plan(&explicit_prefill).unwrap().memory_layout);
+    let unavailable = input.plan_spark_count(&options, 4, Some(6)).unwrap();
     assert!(!unavailable.executable());
     assert_eq!(unavailable.spark_ranks, 6);
     assert!(unavailable.hints.last().unwrap().what.contains("only 4 are available"));

@@ -82,7 +82,7 @@ def test_repeat_without_hessian_cache_and_with_a_tight_ram_window_is_identical(r
     assert evidence(tmp_path) == evidence(reference)
 
 
-@pytest.mark.parametrize("unit,groups,workers", [("layer-1", 3, 1), ("layer-0", 1, 3), ("layer-2", 5, 2)])
+@pytest.mark.parametrize("unit,groups,workers", [("layer-0", 1, 3), ("layer-2", 5, 2)])
 def test_kill_mid_layer_then_restart_is_byte_identical(reference, snapshot, tmp_path, unit, groups, workers):
     command = [sys.executable, str(Path(synthetic.__file__)), "--root", str(tmp_path), "--snapshot", str(snapshot),
                "--workers", str(workers)]

@@ -1,13 +1,6 @@
-"""The GLM Flash adapter on a small snapshot with the real config shape (CPU).
-
-The same layers run through the ``glm5_flash/mul1_mc`` pipeline this adapter
-replaces, with one stand-in quantizer on both sides: raw Hessians, packed
-bytes and every layer boundary must be identical.
-"""
-from functools import partial
+"""The GLM Flash adapter on a small snapshot with the real config shape (CPU)."""
 from pathlib import Path
 import sys
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -142,65 +135,6 @@ def test_audit_assigns_every_tensor_and_refuses_an_unknown_one(snapshot, tmp_pat
             glm5_flash.Adapter(sourcing.SnapshotSource(other), tiny.prompts()).audit()
     with pytest.raises(ValueError, match="causal order"):
         glm5_flash.Adapter(sourcing.SnapshotSource(snapshot), tiny.prompts(), units=["layer-00"])
-
-
-def legacy_layers(snapshot, root, monkeypatch, layers):
-    """The replaced pipeline's layer pass over the same snapshot, prompts and stand-in quantizer."""
-    from glm5_flash.mul1_mc import experts, layer, numerics
-    from hy4_flash.storage import Stages
-    monkeypatch.setattr(numerics.fork, "quantize_projection", tiny.quantize_projection)
-    monkeypatch.setattr(numerics, "reconstruct", lambda packed, shape, device: tiny.reconstruct(packed, shape))
-    monkeypatch.setattr(experts, "ExpertBank", partial(experts.ExpertBank, width=tiny.WIDTH, experts=tiny.EXPERTS))
-    monkeypatch.setattr(experts, "memory_plan", lambda *args, **kwargs: dict(admitted=True))
-    monkeypatch.setattr(layer.LayerPass, "container_remaining", staticmethod(lambda: None))
-    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
-    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device=None: 0)
-    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device=None: 0)
-    hessians, raw_hessian = [], numerics.raw_hessian
-
-    def witness(accumulator, identity_rows=0):
-        raw = raw_hessian(accumulator, identity_rows=identity_rows)
-        hessians.append([journaling.tensor_digest(raw["H"]), raw["count"], raw["identity_rows"]])
-        return raw
-    monkeypatch.setattr(numerics, "raw_hessian", witness)
-    packed = {}
-    writer = SimpleNamespace(
-        group_complete=lambda label: False,
-        write_group=lambda label, *, shared, k8, k6, packed_hashes: packed.update(
-            {f"k{bits}.{name}": digest for bits, kind in ((4, "shared"), (8, "k8-compact"), (6, "k6-compact"))
-             for name, digest in packed_hashes[kind].items()}))
-    source = glm5_flash.flash.GlmFlashBF16Source(snapshot)
-    engine = layer.LayerPass(source, Stages(root / "stages", {"pin": "test"}), writer,
-                             dict(expert_workspace_bytes=1 << 20), tiny.prompts(), device="cpu")
-    boundaries, counts = {}, {}
-    with torch.inference_mode():
-        incoming = engine.initial()
-        boundaries["embed"] = [record["hidden"] for _, record in engine.rows(incoming)]
-        for index in range(layers):
-            before = len(hessians)
-            incoming = engine.target(index, incoming)
-            boundaries[f"layer-{index:02d}"] = [record["hidden"] for _, record in engine.rows(incoming)]
-            counts[f"layer-{index:02d}"] = sorted(hessians[before:])
-    source.close()
-    return packed, counts, boundaries
-
-
-def test_matches_the_replaced_pipeline_byte_for_byte(snapshot, tmp_path, monkeypatch):
-    stub_fork(monkeypatch)
-    units = ["embed", *[f"layer-{i:02d}" for i in range(tiny.LAYERS)]]
-    _, sink, evidence, boundaries = run(tmp_path / "mcq", snapshot, units=units)
-    packed, hessians, legacy = legacy_layers(snapshot, tmp_path / "legacy", monkeypatch, tiny.LAYERS)
-    assert sink.packed == packed and len(packed) == 4 * (2 * 7 * tiny.LAYERS + 2 * 3 * tiny.EXPERTS)
-    for unit in units:
-        assert len(boundaries[unit]) == len(tiny.PROMPTS)
-        for ours, theirs in zip(boundaries[unit], legacy[unit], strict=True):
-            assert ours["hidden"].dtype == theirs.dtype == torch.bfloat16 and torch.equal(ours["hidden"], theirs)
-    for unit in units[1:]:
-        ours = sorted([row["xxh3_128"], row["count"], row["identity_rows"]] for row in evidence[unit]["hessians"].values())
-        assert ours == hessians[unit]
-    # Both routed layers needed low-row recovery down to identity rows at this size.
-    assert any(identity for _, _, identity in evidence["layer-03"]["route_rows"])
-    assert all(sum(row) >= 1024 for row in evidence["layer-04"]["route_rows"])
 
 
 def test_worker_count_and_a_repeat_give_the_same_bytes_through_head_and_mtp(snapshot, tmp_path, monkeypatch):

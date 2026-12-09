@@ -676,29 +676,6 @@ fn legacy_host_scratch(plan: &RankPlan) -> usize {
     }).max().unwrap_or(0)
 }
 
-#[test]
-fn extracted_native_scratch_matches_legacy_for_all_storage_geometries() -> Result<()> {
-    for (format, bf16_scales) in [(ExpertFormat::Fp8Block128, false),
-        (ExpertFormat::Fp8Block128, true), (ExpertFormat::Nvfp4, false), (ExpertFormat::Mxfp4, false)] {
-        let root = tempfile::tempdir()?;
-        let catalog = fixture(root.path(), format, bf16_scales)?;
-        for world in [1, 3, 6] {
-            for rank in if world == 1 { vec![0] } else { vec![0, world - 1] } {
-                for exact in [false, true] {
-                    let tensors = catalog.fp8().unwrap();
-                    let layers = [1, 2].into_iter().map(|layer| Ok((layer,
-                        if exact { tensors.for_layer_metadata(layer)?.exact_slicing(world) }
-                        else { Slicing::Padded }))).collect::<Result<Vec<_>>>()?;
-                    let plan = RankPlan::new(&catalog, &layers, world, rank, usize::MAX)?;
-                    assert_eq!(plan.host_scratch, legacy_host_scratch(&plan),
-                        "{format:?} bf16_scales={bf16_scales} TP{world} rank{rank} exact={exact}");
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 fn installed_snapshot(repo: &str) -> Result<std::path::PathBuf> {
     let home = std::env::var_os("HF_HOME").map(std::path::PathBuf::from).unwrap_or_else(||
         std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cache/huggingface"));

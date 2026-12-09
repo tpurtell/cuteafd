@@ -19,10 +19,13 @@ SPEC.loader.exec_module(repack)
 
 
 def test_repack_preserves_every_row_and_unmodified_tensor(tmp_path, monkeypatch):
-    # Verify fsync calls without stalling on full-filesystem btrfs flushes per shard.
+    # Verify fsync calls without stalling on full-filesystem btrfs flushes per shard,
+    # and scale the streaming chunk constants so 3 parts still cross both row and byte boundaries.
     fsynced = []
     monkeypatch.setattr(repack.os, "fsync", fsynced.append)
-    rows = 200003  # Every ~66K-row part crosses the streaming chunk boundary.
+    monkeypatch.setattr(repack, "ROWS_CHUNK", 4096)
+    monkeypatch.setattr(repack, "CHUNK", 1024 * 1024)
+    rows = 15003  # 3 parts of 5001 rows each: crosses ROWS_CHUNK (4096) and CHUNK (1 MiB).
     weight = np.arange(rows * 256, dtype=np.uint8).reshape(rows, 256)
     scale = np.arange(rows * 8, dtype=np.uint8).reshape(rows, 8) ^ 127
     extra = b"unchanged projection bytes"

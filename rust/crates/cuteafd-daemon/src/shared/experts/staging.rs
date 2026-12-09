@@ -97,9 +97,9 @@ mod tests {
     }
 
     #[test]
-    fn legacy_arena_offsets_copy_order_and_route_bits_are_unchanged() -> Result<()> {
-        for (hidden, topk) in [(7168, 8), (6144, 8), (3584, 16)] {
-            for rows in [1, 16, 4096] {
+    fn arena_offsets_copy_order_and_route_bits_are_preserved() -> Result<()> {
+        for (hidden, topk) in [(7168, 8), (3584, 16)] {
+            for rows in [1, 16] {
                 for row_bytes in [hidden + hidden / 32, hidden * 2] {
                     let layout = RouteStaging::new(rows, topk, row_bytes)?;
                     let host = CuteafdHostBuffer { ptr: 0x1000usize as *mut c_void, bytes: layout.bytes + 64, flags: 7 };

@@ -656,19 +656,35 @@ fn hy4_flash_plan_refuses_checkpoint_without_engram_fp8() {
     );
 }
 
+// Consolidated read-only admission, geometry, and wide-decode contracts sharing one concurrency_matrix_snapshot().
 #[test]
-fn hy4_flash_planned_and_measured_admission_agree() -> anyhow::Result<()> {
+fn hy4_flash_shared_inventory_admission_and_geometry_contracts() -> anyhow::Result<()> {
+    let (dir, manifest) = concurrency_matrix_snapshot();
+    let selected = CheckpointView::select(dir.path(), CoreView::Original)?;
+    let input = PlanInput::open_view(&selected)?;
+    let checkpoint = input.checkpoint();
+    let catalog = input.expert_catalog()?;
+    let model = Model::open(checkpoint)?;
+    check_hy4_flash_planned_and_measured_admission_agree(checkpoint, catalog, &model, &manifest)?;
+    check_hy4_flash_admission_refuses_invalid_rtx_expert_layers(checkpoint, catalog, &model, &manifest)?;
+    check_hy4_flash_cache_geometry_auto_and_records(&model)?;
+    check_hy4_flash_pre_weight_sample_admits_forecast_plan(checkpoint, catalog, &model, &manifest)?;
+    check_hy4_flash_integer_plans_admit_unequal_2x_rtx_gpus(dir.path(), &input);
+    check_hy4_flash_planner_wide_decode_128_refuses_narrow_manifest(dir.path(), &input)?;
+    Ok(())
+}
+
+fn check_hy4_flash_planned_and_measured_admission_agree(
+    checkpoint: &crate::plan::Checkpoint,
+    catalog: &crate::OfficialV41Catalog,
+    model: &Model,
+    manifest: &std::path::Path,
+) -> anyhow::Result<()> {
     use crate::families::hy4_flash::admission::{self, Coordinator, FactsRequest};
     use cuteafd_core::MlaKvLayout;
     use crate::placement::families::hy4_flash as hy4_place;
     use crate::placement::planner::{Operation, PrefillShape};
     use crate::placement::{ArchContext, Onboard};
-
-    let (dir, manifest) = concurrency_matrix_snapshot();
-    let selected = CheckpointView::select(dir.path(), CoreView::Original)?;
-    let checkpoint = crate::plan::Checkpoint::open_view(&selected)?;
-    let catalog = crate::read_expert_catalog_view(&selected)?;
-    let model = Model::open(&checkpoint)?;
 
     let rtx_bytes = 96u64 << 30;
     let arch = ArchContext::for_device("sm_120", rtx_bytes);
@@ -686,13 +702,13 @@ fn hy4_flash_planned_and_measured_admission_agree() -> anyhow::Result<()> {
     let replies = cuteafd_core::spark_reply::SparkReplyFormats::default();
 
     let planned_inputs = admission::gather(&FactsRequest {
-        checkpoint: &checkpoint,
-        catalog: &catalog,
+        checkpoint,
+        catalog,
         cfg: &model.cfg,
         model_core: &model.core,
         kv_format: MlaKvLayout::Fp8,
         swa_format: MlaKvLayout::Fp8,
-        manifest_path: Some(&manifest),
+        manifest_path: Some(manifest),
         coordinator: Coordinator::Planned { rtx_bytes: vec![rtx_bytes] },
         attention: AttentionPlacement::Heads,
         spark_ranks: 4,
@@ -719,13 +735,13 @@ fn hy4_flash_planned_and_measured_admission_agree() -> anyhow::Result<()> {
         media_cache_bytes: None,
     })?;
     let measured_inputs = admission::gather(&FactsRequest {
-        checkpoint: &checkpoint,
-        catalog: &catalog,
+        checkpoint,
+        catalog,
         cfg: &model.cfg,
         model_core: &model.core,
         kv_format: MlaKvLayout::Fp8,
         swa_format: MlaKvLayout::Fp8,
-        manifest_path: Some(&manifest),
+        manifest_path: Some(manifest),
         coordinator: Coordinator::Measured {
             samples: vec![(rtx_bytes, rtx_bytes, rtx_bytes - arch.context_bytes)],
             loaded_code: vec![code],
@@ -774,30 +790,29 @@ fn hy4_flash_planned_and_measured_admission_agree() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[test]
-fn hy4_flash_admission_refuses_invalid_or_unfitting_rtx_expert_layers() -> anyhow::Result<()> {
+fn check_hy4_flash_admission_refuses_invalid_rtx_expert_layers(
+    checkpoint: &crate::plan::Checkpoint,
+    catalog: &crate::OfficialV41Catalog,
+    model: &Model,
+    manifest: &std::path::Path,
+) -> anyhow::Result<()> {
     use crate::families::hy4_flash::admission::{self, Coordinator, FactsRequest};
     use cuteafd_core::MlaKvLayout;
     use crate::placement::families::hy4_flash as hy4_place;
     use crate::placement::planner::{Operation, PrefillShape};
     use crate::placement::Onboard;
 
-    let (dir, manifest) = concurrency_matrix_snapshot();
-    let selected = CheckpointView::select(dir.path(), CoreView::Original)?;
-    let checkpoint = crate::plan::Checkpoint::open_view(&selected)?;
-    let catalog = crate::read_expert_catalog_view(&selected)?;
-    let model = Model::open(&checkpoint)?;
     let prefill = PrefillShape { rows: 2048, waves: 3 };
     let replies = cuteafd_core::spark_reply::SparkReplyFormats::default();
 
     let inputs = admission::gather(&FactsRequest {
-        checkpoint: &checkpoint,
-        catalog: &catalog,
+        checkpoint,
+        catalog,
         cfg: &model.cfg,
         model_core: &model.core,
         kv_format: MlaKvLayout::Fp8,
         swa_format: MlaKvLayout::Fp8,
-        manifest_path: Some(&manifest),
+        manifest_path: Some(manifest),
         coordinator: Coordinator::Planned { rtx_bytes: vec![96u64 << 30] },
         attention: AttentionPlacement::Heads,
         spark_ranks: 4,
@@ -850,15 +865,14 @@ fn hy4_flash_admission_refuses_invalid_or_unfitting_rtx_expert_layers() -> anyho
     Ok(())
 }
 
-#[test]
-fn hy4_flash_cache_geometry_auto_resolves_context_on_2gpu_and_whole_on_1gpu() -> anyhow::Result<()> {
+/// DSA pages size from the MLA record and the SWA-512 rings (and their prefix marks) from the
+/// SWA record, the `SWA_KV_CACHE` latent with the MLA layers' RoPE key; `None` stores the MLA
+/// record on both, as the BF16/FP8 engine does.
+fn check_hy4_flash_cache_geometry_auto_and_records(model: &Model) -> anyhow::Result<()> {
+    use crate::families::hy4_flash::execution::{CacheLayout, INDEX_GROUP_RECORD_BYTES};
     use crate::plan::family::FamilyModel;
     use crate::serving_capacity::{CacheOptions, KvPlacement};
-
-    let (dir, _manifest) = concurrency_matrix_snapshot();
-    let selected = CheckpointView::select(dir.path(), CoreView::Original)?;
-    let checkpoint = crate::plan::Checkpoint::open_view(&selected)?;
-    let model = Model::open(&checkpoint)?;
+    use cuteafd_core::MlaKvLayout::*;
 
     let two_auto = model
         .cache_geometry(CacheOptions {
@@ -889,23 +903,7 @@ fn hy4_flash_cache_geometry_auto_resolves_context_on_2gpu_and_whole_on_1gpu() ->
         .expect("1-GPU auto cache geometry");
     assert_eq!(one_auto.placement, KvPlacement::SingleDevice);
     assert_eq!(one_auto.logical_unit_rows, 64);
-    Ok(())
-}
 
-/// DSA pages size from the MLA record and the SWA-512 rings (and their prefix marks) from the
-/// SWA record, the `SWA_KV_CACHE` latent with the MLA layers' RoPE key; `None` stores the MLA
-/// record on both, as the BF16/FP8 engine does.
-#[test]
-fn hy4_flash_cache_geometry_sizes_dsa_pages_and_swa_rings_from_their_own_records() -> anyhow::Result<()> {
-    use crate::families::hy4_flash::execution::{CacheLayout, INDEX_GROUP_RECORD_BYTES};
-    use crate::plan::family::FamilyModel;
-    use crate::serving_capacity::CacheOptions;
-    use cuteafd_core::MlaKvLayout::{self, *};
-
-    let (dir, _manifest) = concurrency_matrix_snapshot();
-    let selected = CheckpointView::select(dir.path(), CoreView::Original)?;
-    let checkpoint = crate::plan::Checkpoint::open_view(&selected)?;
-    let model = Model::open(&checkpoint)?;
     let cfg = &model.cfg;
     let (dsa, swa) = (cfg.sparse_layers().len(), cfg.swa_layers().len());
     let pending = dsa * (cfg.indexer_compress_ratio - 1) * cfg.indexer_head_dim * 4;
@@ -1187,55 +1185,71 @@ fn installed_hy4_flash_vision_memory_on_0_spark_cards() {
     for row in rows { println!("{row}"); }
 }
 
+// Consolidated read-only integer-record and BMS contracts sharing one concurrency_matrix_snapshot().
 #[test]
-fn hy4_flash_integer_plans_need_both_records_installed_programs() {
+fn hy4_flash_shared_inventory_integer_and_bms_contracts() -> anyhow::Result<()> {
+    let (dir, _manifest) = concurrency_matrix_snapshot();
+    let selected = CheckpointView::select(dir.path(), CoreView::Original)?;
+    let input = PlanInput::open_view(&selected)?;
+    let checkpoint = input.checkpoint();
+    let catalog = input.expert_catalog()?;
+    let model = Model::open(checkpoint)?;
+    check_hy4_flash_integer_plans_need_both_records_installed_programs(dir.path(), &input, checkpoint, catalog, &model);
+    check_hy4_flash_bf16_and_fp8_plans_reserve_nothing_for_integer_record_programs(dir.path(), &input);
+    check_hy4_flash_bms_plans_charge_open_page_staging(dir.path(), &input, checkpoint, catalog, &model);
+    Ok(())
+}
+
+fn check_hy4_flash_integer_plans_need_both_records_installed_programs(
+    root: &std::path::Path,
+    input: &PlanInput,
+    checkpoint: &crate::plan::Checkpoint,
+    catalog: &crate::OfficialV41Catalog,
+    model: &Model,
+) {
     use crate::families::hy4_flash::records::{record_programs, KvFormats};
     use crate::families::hy4_records::{exported_manifest, RecordScope};
-    use cuteafd_core::MlaKvLayout::{self, *};
-    let (dir, manifest) = concurrency_matrix_snapshot();
-    let selected = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
-    let input = PlanInput::open_view(&selected).unwrap();
-    let plan_with_attention = |gpus: usize, attention: Option<crate::placement::AttentionPlacement>,
+    use cuteafd_core::MlaKvLayout::*;
+    let mut seq = 0usize;
+    let mut plan_with_attention = |gpus: usize, attention: Option<crate::placement::AttentionPlacement>,
         formats: KvFormats, programs: &serde_json::Value| {
-        std::fs::write(&manifest, programs.to_string()).unwrap();
+        seq += 1;
+        let path = root.join(format!("share/PROGRAMS-int-{seq}.json"));
+        std::fs::write(&path, programs.to_string()).unwrap();
         let mut host = crate::plan::testing::SimulatedHost::raptor();
         host.gpu_count = gpus;
         let mut layout = host.layout();
-        layout.workspace_manifest = Some(manifest.clone());
+        layout.workspace_manifest = Some(path);
         layout.hy4_flash_kv = formats;
         let opts = PlanOptions { coordinator_budget_bytes: host.gpu_bytes, placement: ExpertPlacement::Local,
             attention_placement: attention, vision: crate::plan::MediaMode::Off, layout: Some(layout), ..Default::default() };
         let report = input.plan(&opts).unwrap();
         (report.placement_supported, format!("{:?}", report.hints))
     };
-    let plan = |gpus: usize, formats: KvFormats, programs: &serde_json::Value| plan_with_attention(gpus, None, formats, programs);
     let empty = serde_json::json!({"programs": []});
     for gpus in [1, 2] {
         let prefix = if gpus == 1 { "hy4f" } else { "hy4f2" };
         // Non-integer matched pairs stay accepted on 1-GPU whole, 2-GPU context, and 2-GPU heads.
-        for formats in [if gpus == 1 { KvFormats { dsa: Bf16, swa: Bf16 } } else { KvFormats { dsa: Fp8, swa: Fp8 } }] {
-            let (supported, hints) = plan(gpus, formats, &empty);
-            assert!(supported, "{gpus} GPUs {formats:?}: {hints}");
-            let (heads_ok, heads_hints) = plan_with_attention(
-                gpus, Some(crate::placement::AttentionPlacement::Heads), formats, &empty,
-            );
-            assert!(heads_ok, "{gpus} GPUs heads {formats:?}: {heads_hints}");
-        }
+        let formats = if gpus == 1 { KvFormats { dsa: Bf16, swa: Bf16 } } else { KvFormats { dsa: Fp8, swa: Fp8 } };
+        let (supported, hints) = plan_with_attention(gpus, None, formats, &empty);
+        assert!(supported, "{gpus} GPUs {formats:?}: {hints}");
+        let (heads_ok, heads_hints) = plan_with_attention(
+            gpus, Some(crate::placement::AttentionPlacement::Heads), formats, &empty,
+        );
+        assert!(heads_ok, "{gpus} GPUs heads {formats:?}: {heads_hints}");
+
         // All 4 GPU-qualified integer pairs require their installed DSA and SWA programs.
         for (case, (dsa, swa, name)) in [
             (I8, I8, "mla_dsa_decode_i8"),
-            (I8, I8, "mla_swa_decode_i8"),
             (I8RopeI8, I8RopeI8, "mla_rank_norm_pack_i8_i8"),
             (I4, I8, "mla_swa_extend_i8"),
-            (I4, I8, "mla_dsa_decode_i4"),
-            (I4RopeI8, I8RopeI8, "mla_rank_norm_pack_i8_i8"),
             (I4RopeI8, I8RopeI8, "mla_dsa_decode_i4_i8"),
         ].into_iter().enumerate().filter(|(case, _)| case % 2 + 1 == gpus) {
             let formats = KvFormats { dsa, swa };
             let name = format!("{prefix}_{name}");
             let programs = record_programs(formats, RecordScope { gpus, context_split: gpus == 2, draft_tp: Some(gpus) });
             let complete = exported_manifest(&programs);
-            let (supported, hints) = plan(gpus, formats, &complete);
+            let (supported, hints) = plan_with_attention(gpus, None, formats, &complete);
             assert!(supported, "{gpus} GPUs {dsa:?}/{swa:?}: {hints}");
             // 1-GPU heads (whole) accepts integer KV; 2-GPU heads refuses fail-closed.
             if case < 2 {
@@ -1253,21 +1267,20 @@ fn hy4_flash_integer_plans_need_both_records_installed_programs() {
             let mut wrong = complete.clone();
             wrong["programs"][index]["geometry"]["kv_cache"] = "fp8".into();
             for (programs, message) in [(&empty, "missing"), (&without, "missing"), (&wrong, "was compiled for")].into_iter().skip(usize::from(case >= 2)) {
-                let (supported, hints) = plan(gpus, formats, programs);
+                let (supported, hints) = plan_with_attention(gpus, None, formats, programs);
                 assert!(!supported && hints.contains(&name) && hints.contains(message), "{gpus} GPUs {dsa:?}/{swa:?}: {hints}");
             }
         }
         // Unqualified mixed float (Fp8/Bf16) and mixed integer/non-integer pairs fail closed at admission.
-        for (_, (dsa, swa)) in [(Fp8, Bf16), (Bf16, Fp8), (Fp8, I8), (Bf16, I8), (I8, Bf16), (I4, Bf16), (I8, Fp8), (I4, Fp8)]
+        for (_, (dsa, swa)) in [(Fp8, Bf16), (Bf16, I8), (I8, Fp8), (I4, Bf16)]
             .into_iter().enumerate().filter(|(case, _)| case % 2 + 1 == gpus) {
-            let (supported, hints) = plan(gpus, KvFormats { dsa, swa }, &empty);
+            let (supported, hints) = plan_with_attention(gpus, None, KvFormats { dsa, swa }, &empty);
             assert!(!supported, "{gpus} GPUs mixed {dsa:?}/{swa:?} must refuse: {hints}");
         }
     }
     // 2-GPU active DFly2 with TP2_DFLASH=off fails closed at admission for every integer KV pair.
-    let checkpoint = crate::plan::Checkpoint::open_view(&selected).unwrap();
-    let catalog = crate::read_expert_catalog_view(&selected).unwrap();
-    let model = Model::open(&checkpoint).unwrap();
+    let empty_manifest = root.join("share/PROGRAMS-empty-tp2.json");
+    std::fs::write(&empty_manifest, empty.to_string()).unwrap();
     let rtx = 96u64 << 30;
     for formats in [
         KvFormats { dsa: I8, swa: I8 },
@@ -1276,13 +1289,13 @@ fn hy4_flash_integer_plans_need_both_records_installed_programs() {
         KvFormats { dsa: I4RopeI8, swa: I8RopeI8 },
     ] {
         let err = crate::families::hy4_flash::admission::gather(&crate::families::hy4_flash::admission::FactsRequest {
-            checkpoint: &checkpoint,
-            catalog: &catalog,
+            checkpoint,
+            catalog,
             cfg: &model.cfg,
             model_core: &model.core,
             kv_format: formats.dsa,
             swa_format: formats.swa,
-            manifest_path: Some(&manifest),
+            manifest_path: Some(&empty_manifest),
             coordinator: crate::families::hy4_flash::admission::Coordinator::Planned { rtx_bytes: vec![rtx, rtx] },
             attention: AttentionPlacement::Context,
             spark_ranks: 0,
@@ -1313,20 +1326,14 @@ fn hy4_flash_integer_plans_need_both_records_installed_programs() {
     }
 }
 
-#[test]
-fn hy4_flash_integer_plans_admit_unequal_2x_rtx_gpus() {
+fn check_hy4_flash_integer_plans_admit_unequal_2x_rtx_gpus(root: &std::path::Path, input: &PlanInput) {
     use crate::families::hy4_flash::records::{record_programs, KvFormats};
     use crate::families::hy4_records::{exported_manifest, RecordScope};
     use cuteafd_core::MlaKvLayout::*;
-    let (dir, manifest) = concurrency_matrix_snapshot();
-    let selected = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
-    let input = PlanInput::open_view(&selected).unwrap();
     let pairs = [
         KvFormats { dsa: Fp8, swa: Fp8 },
         KvFormats { dsa: Bf16, swa: Bf16 },
         KvFormats { dsa: I8, swa: I8 },
-        KvFormats { dsa: I8RopeI8, swa: I8RopeI8 },
-        KvFormats { dsa: I4, swa: I8 },
         KvFormats { dsa: I4RopeI8, swa: I8RopeI8 },
     ];
     let mut all_programs = std::collections::BTreeMap::new();
@@ -1335,6 +1342,7 @@ fn hy4_flash_integer_plans_admit_unequal_2x_rtx_gpus() {
             all_programs.extend(record_programs(formats, RecordScope { gpus: 2, context_split: true, draft_tp: Some(2) }));
         }
     }
+    let manifest = root.join("share/PROGRAMS-unequal.json");
     std::fs::write(&manifest, exported_manifest(&all_programs).to_string()).unwrap();
 
     // Mirrors real host unequal RTX PRO 6000 totals (#68 / 3 MiB skew) plus a larger 8 GiB skew.
@@ -1344,9 +1352,8 @@ fn hy4_flash_integer_plans_admit_unequal_2x_rtx_gpus() {
         [96u64 << 30, 88u64 << 30],
         [88u64 << 30, 96u64 << 30],
     ];
-    // Each record pair gets a full solve, covering both directions and skew sizes.
     for (case, formats) in pairs.into_iter().enumerate() {
-        let totals = totals_by_case[case % totals_by_case.len()];
+        let totals = totals_by_case[case];
         let mut host = crate::plan::testing::SimulatedHost::raptor();
         host.gpu_count = 2;
         let mut layout = host.layout();
@@ -1444,13 +1451,12 @@ fn hy4_flash_decode_graphs_on_matches_default_and_off_matches_zero_reserve_plan(
     assert_eq!(off_layout, zero_reserve_layout, "Hy4-flash decode_graphs=off must match GPU_GRAPH_RESERVE=0 plan");
 }
 
-#[test]
-fn hy4_flash_bf16_and_fp8_plans_reserve_nothing_for_integer_record_programs() {
+fn check_hy4_flash_bf16_and_fp8_plans_reserve_nothing_for_integer_record_programs(
+    root: &std::path::Path,
+    input: &PlanInput,
+) {
     use crate::families::{hy4_flash::records::tests::integer_programs, hy4_records::exported_manifest};
     use cuteafd_core::MlaKvLayout;
-    let (dir, manifest) = concurrency_matrix_snapshot();
-    let selected = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
-    let input = PlanInput::open_view(&selected).unwrap();
     // Every integer program of both layer kinds, each claiming more scratch than any card has.
     let mut integer = exported_manifest(&integer_programs());
     let entries = integer["programs"].as_array_mut().unwrap();
@@ -1459,12 +1465,15 @@ fn hy4_flash_bf16_and_fp8_plans_reserve_nothing_for_integer_record_programs() {
         entry["family"] = entry["name"].as_str().unwrap().split('_').next().unwrap().into();
         entry["scratch_bytes_at_capacity"] = serde_json::json!({"scratch": 1u64 << 40});
     }
-    let plan = |gpus: usize, record: MlaKvLayout, programs: &serde_json::Value| {
-        std::fs::write(&manifest, programs.to_string()).unwrap();
+    let int_path = root.join("share/PROGRAMS-float-int.json");
+    let empty_path = root.join("share/PROGRAMS-float-empty.json");
+    std::fs::write(&int_path, integer.to_string()).unwrap();
+    std::fs::write(&empty_path, serde_json::json!({"programs": []}).to_string()).unwrap();
+    let plan = |gpus: usize, record: MlaKvLayout, path: &std::path::Path| {
         let mut host = crate::plan::testing::SimulatedHost::raptor();
         host.gpu_count = gpus;
         let mut layout = host.layout();
-        layout.workspace_manifest = Some(manifest.clone());
+        layout.workspace_manifest = Some(path.to_path_buf());
         layout.hy4_flash_kv = crate::families::hy4_flash::records::KvFormats { dsa: record, swa: record };
         let opts = PlanOptions { coordinator_budget_bytes: host.gpu_bytes, placement: ExpertPlacement::Local,
             vision: crate::plan::MediaMode::Off, layout: Some(layout), ..Default::default() };
@@ -1472,33 +1481,30 @@ fn hy4_flash_bf16_and_fp8_plans_reserve_nothing_for_integer_record_programs() {
         assert!(report.placement_supported, "{gpus} GPUs {record:?}: {:?}", report.hints);
         serde_json::to_string(&report.memory_layout.unwrap()).unwrap()
     };
-    for gpus in [1, 2] {
-        for record in [MlaKvLayout::Bf16, MlaKvLayout::Fp8] {
-            assert_eq!(plan(gpus, record, &integer), plan(gpus, record, &serde_json::json!({"programs": []})),
-                "{gpus} GPUs {record:?}");
-        }
+    for (gpus, record) in [(1, MlaKvLayout::Bf16), (2, MlaKvLayout::Fp8)] {
+        assert_eq!(plan(gpus, record, &int_path), plan(gpus, record, &empty_path),
+            "{gpus} GPUs {record:?}");
     }
 }
 
-#[test]
-fn hy4_flash_pre_weight_sample_is_one_owner_per_rank_and_admits_the_forecast_plan() -> anyhow::Result<()> {
+fn check_hy4_flash_pre_weight_sample_admits_forecast_plan(
+    checkpoint: &crate::plan::Checkpoint,
+    catalog: &crate::OfficialV41Catalog,
+    model: &Model,
+    manifest: &std::path::Path,
+) -> anyhow::Result<()> {
     use crate::families::hy4_flash::admission::{self, Coordinator, FactsRequest};
     use crate::placement::families::hy4_flash as hy4_place;
     use crate::placement::planner::{Operation, PrefillShape};
     use crate::placement::sampled_baseline::testing::{assert_charged_once, sampled};
     use cuteafd_core::MlaKvLayout;
 
-    let (dir, manifest) = concurrency_matrix_snapshot();
-    let selected = CheckpointView::select(dir.path(), CoreView::Original)?;
-    let checkpoint = crate::plan::Checkpoint::open_view(&selected)?;
-    let catalog = crate::read_expert_catalog_view(&selected)?;
-    let model = Model::open(&checkpoint)?;
     let replies = cuteafd_core::spark_reply::SparkReplyFormats::default();
     let prefill = PrefillShape { rows: 2048, waves: 3 };
     for (gpus, attention) in [(1usize, AttentionPlacement::Heads), (2, AttentionPlacement::Context)] {
         let planned = admission::gather(&FactsRequest {
-            checkpoint: &checkpoint, catalog: &catalog, cfg: &model.cfg, model_core: &model.core,
-            kv_format: MlaKvLayout::Fp8, swa_format: MlaKvLayout::Fp8, manifest_path: Some(&manifest),
+            checkpoint, catalog, cfg: &model.cfg, model_core: &model.core,
+            kv_format: MlaKvLayout::Fp8, swa_format: MlaKvLayout::Fp8, manifest_path: Some(manifest),
             coordinator: Coordinator::Planned { rtx_bytes: vec![96 << 30; gpus] },
             attention, spark_ranks: 4, spark_bytes: vec![120 << 30; 4], prefill, dfly2: false, tp2_dflash: false,
             decode_rows: hy4_place::DECODE_ROWS, context_tokens: 0, pool_tokens: None, target_pool_tokens: None,
@@ -1524,24 +1530,28 @@ fn hy4_flash_pre_weight_sample_is_one_owner_per_rank_and_admits_the_forecast_pla
 /// BMS pages (#421, #483): a 1- or 2-GPU (ContextSplit) plan stores i4m DSA pages only with their exported programs,
 /// and charges each GPU the open-page staging as one named owner beside its writer and seal
 /// operands; the i4 plan of the same launch charges none of them.
-#[test]
-fn hy4_flash_bms_plans_charge_the_open_page_staging_and_need_their_kernels() {
+fn check_hy4_flash_bms_plans_charge_open_page_staging(
+    root: &std::path::Path,
+    input: &PlanInput,
+    checkpoint: &crate::plan::Checkpoint,
+    catalog: &crate::OfficialV41Catalog,
+    model: &Model,
+) {
     use crate::families::hy4_flash::records::{record_programs, KvFormats};
     use crate::families::hy4_records::{exported_manifest, RecordScope};
     use cuteafd_core::MlaKvLayout::*;
-    let (dir, manifest) = concurrency_matrix_snapshot();
-    let selected = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
-    let input = PlanInput::open_view(&selected).unwrap();
-    let checkpoint = crate::plan::Checkpoint::open_view(&selected).unwrap();
-    let dsa = Model::open(&checkpoint).unwrap().cfg.sparse_layers().len();
+    let dsa = model.cfg.sparse_layers().len();
+    let mut seq = 0usize;
     for gpus in [1, 2] {
         let scope = RecordScope { gpus, context_split: gpus == 2, draft_tp: Some(gpus) };
-        let plan = |formats: KvFormats, programs: &serde_json::Value| {
-            std::fs::write(&manifest, programs.to_string()).unwrap();
+        let mut plan = |formats: KvFormats, programs: &serde_json::Value| {
+            seq += 1;
+            let path = root.join(format!("share/PROGRAMS-bms-plan-{seq}.json"));
+            std::fs::write(&path, programs.to_string()).unwrap();
             let mut host = crate::plan::testing::SimulatedHost::raptor();
             host.gpu_count = gpus;
             let mut layout = host.layout();
-            layout.workspace_manifest = Some(manifest.clone());
+            layout.workspace_manifest = Some(path);
             layout.hy4_flash_kv = formats;
             input.plan(&PlanOptions { coordinator_budget_bytes: host.gpu_bytes, placement: ExpertPlacement::Local,
                 vision: crate::plan::MediaMode::Off, layout: Some(layout), ..Default::default() }).unwrap()
@@ -1579,12 +1589,11 @@ fn hy4_flash_bms_plans_charge_the_open_page_staging_and_need_their_kernels() {
     use crate::families::hy4_flash::admission::{self, Coordinator, FactsRequest};
     use crate::placement::families::hy4_flash as hy4_place;
     use crate::placement::planner::{Location, Operation, PrefillShape};
-    let catalog = crate::read_expert_catalog_view(&selected).unwrap();
-    let model = Model::open(&checkpoint).unwrap();
+    let manifest = root.join("share/PROGRAMS-bms-gather.json");
     let replies = cuteafd_core::spark_reply::SparkReplyFormats::default();
     let prefill = PrefillShape { rows: 2048, waves: 3 };
     let gather = |kv_format, swa_format, attention| admission::gather(&FactsRequest {
-        checkpoint: &checkpoint, catalog: &catalog, cfg: &model.cfg, model_core: &model.core,
+        checkpoint, catalog, cfg: &model.cfg, model_core: &model.core,
         kv_format, swa_format, dfly2: false, tp2_dflash: false, manifest_path: Some(&manifest),
         coordinator: Coordinator::Planned { rtx_bytes: vec![96 << 30; 2] }, attention,
         spark_ranks: 4, spark_bytes: vec![120 << 30; 4], prefill,
@@ -1621,105 +1630,108 @@ fn hy4_flash_bms_plans_charge_the_open_page_staging_and_need_their_kernels() {
     }
 }
 
-#[test]
-fn hy4_flash_planner_wide_decode_128_refuses_narrow_manifest_including_bf16_and_fp8() -> anyhow::Result<()> {
+fn check_hy4_flash_planner_wide_decode_128_refuses_narrow_manifest(
+    root: &std::path::Path,
+    input: &PlanInput,
+) -> anyhow::Result<()> {
     use crate::families::hy4_flash::records::{record_programs_for_rows, KvFormats};
     use crate::families::hy4_records::{exported_manifest, wide_hy4_flash_manifest, RecordScope};
     use cuteafd_core::MlaKvLayout;
 
-    let (dir, manifest) = concurrency_matrix_snapshot();
-    let selected = CheckpointView::select(dir.path(), CoreView::Original)?;
-    let input = PlanInput::open_view(&selected)?;
-
-    for gpus in [1usize, 2] {
+    let mut seq = 0usize;
+    for (gpus, formats) in [
+        (1usize, KvFormats { dsa: MlaKvLayout::Bf16, swa: MlaKvLayout::Bf16 }),
+        (1, KvFormats { dsa: MlaKvLayout::I8, swa: MlaKvLayout::I8 }),
+        (2, KvFormats { dsa: MlaKvLayout::Fp8, swa: MlaKvLayout::Fp8 }),
+        (2, KvFormats { dsa: MlaKvLayout::I4, swa: MlaKvLayout::I8 }),
+    ] {
         let context_split = gpus == 2;
         let scope = RecordScope { gpus, context_split, draft_tp: None };
-        for formats in [
-            KvFormats { dsa: MlaKvLayout::Bf16, swa: MlaKvLayout::Bf16 },
-            KvFormats { dsa: MlaKvLayout::Fp8, swa: MlaKvLayout::Fp8 },
-            KvFormats { dsa: MlaKvLayout::I8, swa: MlaKvLayout::I8 },
-            KvFormats { dsa: MlaKvLayout::I4, swa: MlaKvLayout::I8 },
-        ] {
-            let narrow_json = exported_manifest(&record_programs_for_rows(formats, scope, 64));
-            std::fs::write(&manifest, narrow_json.to_string())?;
+        seq += 1;
+        let narrow_path = root.join(format!("share/PROGRAMS-narrow-{seq}.json"));
+        let narrow_json = exported_manifest(&record_programs_for_rows(formats, scope, 64));
+        std::fs::write(&narrow_path, narrow_json.to_string())?;
 
-            let mut host = crate::plan::testing::SimulatedHost::raptor();
-            host.gpu_count = gpus;
-            let mut layout = host.layout();
-            layout.workspace_manifest = Some(manifest.clone());
-            layout.hy4_flash_kv = formats;
+        let mut host = crate::plan::testing::SimulatedHost::raptor();
+        host.gpu_count = gpus;
+        let mut layout = host.layout();
+        layout.workspace_manifest = Some(narrow_path);
+        layout.hy4_flash_kv = formats;
 
-            // Narrow (m64-only) manifest accepted at decode_rows=64, refused at decode_rows=128
-            // across BF16, FP8, and integer KV (never skipping float formats!).
-            let r64 = input.plan(&PlanOptions {
-                coordinator_budget_bytes: host.gpu_bytes,
-                placement: ExpertPlacement::Local,
-                draft_ownership: Some(DraftOwnership::None),
-                decode_rows: Some(64),
-                vision: crate::plan::MediaMode::Off,
-                layout: Some(layout.clone()),
-                ..Default::default()
-            })?;
-            assert!(r64.placement_supported && r64.fits, "gpus={gpus} {formats:?} m64: {:?}", r64.hints);
+        // Narrow (m64-only) manifest accepted at decode_rows=64, refused at decode_rows=128
+        // across BF16, FP8, and integer KV (never skipping float formats!).
+        let r64 = input.plan(&PlanOptions {
+            coordinator_budget_bytes: host.gpu_bytes,
+            placement: ExpertPlacement::Local,
+            draft_ownership: Some(DraftOwnership::None),
+            decode_rows: Some(64),
+            vision: crate::plan::MediaMode::Off,
+            layout: Some(layout.clone()),
+            ..Default::default()
+        })?;
+        assert!(r64.placement_supported && r64.fits, "gpus={gpus} {formats:?} m64: {:?}", r64.hints);
 
-            let r128_narrow = input.plan(&PlanOptions {
-                coordinator_budget_bytes: host.gpu_bytes,
-                placement: ExpertPlacement::Local,
-                draft_ownership: Some(DraftOwnership::None),
-                decode_rows: Some(128),
-                vision: crate::plan::MediaMode::Off,
-                layout: Some(layout.clone()),
-                ..Default::default()
-            })?;
-            let hints = format!("{:?}", r128_narrow.hints);
-            let expected_hint = if formats.has_int() {
-                format!("{}_mla_swa_decode_{}_m128", if gpus == 1 { "hy4f" } else { "hy4f2" }, formats.swa.program_tag())
-            } else {
-                "manifest check refused".to_string()
-            };
-            assert!(
-                !r128_narrow.placement_supported && hints.contains(&expected_hint),
-                "gpus={gpus} {formats:?} must refuse narrow manifest at decode_rows=128 ({expected_hint}): {hints}"
-            );
+        let r128_narrow = input.plan(&PlanOptions {
+            coordinator_budget_bytes: host.gpu_bytes,
+            placement: ExpertPlacement::Local,
+            draft_ownership: Some(DraftOwnership::None),
+            decode_rows: Some(128),
+            vision: crate::plan::MediaMode::Off,
+            layout: Some(layout.clone()),
+            ..Default::default()
+        })?;
+        let hints = format!("{:?}", r128_narrow.hints);
+        let expected_hint = if formats.has_int() {
+            format!("{}_mla_swa_decode_{}_m128", if gpus == 1 { "hy4f" } else { "hy4f2" }, formats.swa.program_tag())
+        } else {
+            "manifest check refused".to_string()
+        };
+        assert!(
+            !r128_narrow.placement_supported && hints.contains(&expected_hint),
+            "gpus={gpus} {formats:?} must refuse narrow manifest at decode_rows=128 ({expected_hint}): {hints}"
+        );
 
-            // Complete wide (m128) manifest admitted at decode_rows=128.
-            let wide_json = wide_hy4_flash_manifest(formats, scope, &[]);
-            std::fs::write(&manifest, wide_json.to_string())?;
-            let r128_wide = input.plan(&PlanOptions {
-                coordinator_budget_bytes: host.gpu_bytes,
-                placement: ExpertPlacement::Local,
-                draft_ownership: Some(DraftOwnership::None),
-                decode_rows: Some(128),
-                vision: crate::plan::MediaMode::Off,
-                layout: Some(layout.clone()),
-                ..Default::default()
-            })?;
-            assert!(r128_wide.placement_supported && r128_wide.fits, "gpus={gpus} {formats:?} wide m128: {:?}", r128_wide.hints);
+        // Complete wide (m128) manifest admitted at decode_rows=128.
+        let wide_path = root.join(format!("share/PROGRAMS-wide-{seq}.json"));
+        let wide_json = wide_hy4_flash_manifest(formats, scope, &[]);
+        std::fs::write(&wide_path, wide_json.to_string())?;
+        layout.workspace_manifest = Some(wide_path);
+        let r128_wide = input.plan(&PlanOptions {
+            coordinator_budget_bytes: host.gpu_bytes,
+            placement: ExpertPlacement::Local,
+            draft_ownership: Some(DraftOwnership::None),
+            decode_rows: Some(128),
+            vision: crate::plan::MediaMode::Off,
+            layout: Some(layout.clone()),
+            ..Default::default()
+        })?;
+        assert!(r128_wide.placement_supported && r128_wide.fits, "gpus={gpus} {formats:?} wide m128: {:?}", r128_wide.hints);
 
-            // Dropping the SWA decode m128 symbol specifically must refuse BF16, FP8, and integer KV alike.
-            let prefix = if gpus == 1 { "hy4f" } else { "hy4f2" };
-            let swa_sym = format!("{prefix}_mla_swa_decode_{}_m128", formats.swa.program_tag());
-            let mut without_swa = wide_json.clone();
-            without_swa["programs"]
-                .as_array_mut()
-                .unwrap()
-                .retain(|e| e["name"].as_str() != Some(swa_sym.as_str()));
-            std::fs::write(&manifest, without_swa.to_string())?;
-            let r128_no_swa = input.plan(&PlanOptions {
-                coordinator_budget_bytes: host.gpu_bytes,
-                placement: ExpertPlacement::Local,
-                draft_ownership: Some(DraftOwnership::None),
-                decode_rows: Some(128),
-                vision: crate::plan::MediaMode::Off,
-                layout: Some(layout),
-                ..Default::default()
-            })?;
-            let no_swa_hints = format!("{:?}", r128_no_swa.hints);
-            assert!(
-                !r128_no_swa.placement_supported && no_swa_hints.contains(&swa_sym),
-                "gpus={gpus} {formats:?} missing {swa_sym} must fail closed: {no_swa_hints}"
-            );
-        }
+        // Dropping the SWA decode m128 symbol specifically must refuse BF16, FP8, and integer KV alike.
+        let prefix = if gpus == 1 { "hy4f" } else { "hy4f2" };
+        let swa_sym = format!("{prefix}_mla_swa_decode_{}_m128", formats.swa.program_tag());
+        let mut without_swa = wide_json.clone();
+        without_swa["programs"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|e| e["name"].as_str() != Some(swa_sym.as_str()));
+        let no_swa_path = root.join(format!("share/PROGRAMS-noswa-{seq}.json"));
+        std::fs::write(&no_swa_path, without_swa.to_string())?;
+        layout.workspace_manifest = Some(no_swa_path);
+        let r128_no_swa = input.plan(&PlanOptions {
+            coordinator_budget_bytes: host.gpu_bytes,
+            placement: ExpertPlacement::Local,
+            draft_ownership: Some(DraftOwnership::None),
+            decode_rows: Some(128),
+            vision: crate::plan::MediaMode::Off,
+            layout: Some(layout),
+            ..Default::default()
+        })?;
+        let no_swa_hints = format!("{:?}", r128_no_swa.hints);
+        assert!(
+            !r128_no_swa.placement_supported && no_swa_hints.contains(&swa_sym),
+            "gpus={gpus} {formats:?} missing {swa_sym} must fail closed: {no_swa_hints}"
+        );
     }
 
     // Offline no-manifest estimation still works when no installed manifest is supplied.

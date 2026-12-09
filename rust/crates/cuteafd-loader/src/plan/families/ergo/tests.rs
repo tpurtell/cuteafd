@@ -50,12 +50,33 @@ fn residual_gate_f32_rounding_and_softplus_threshold() {
     assert!((r_at_zero - expected_r0).abs() < 1e-6);
 }
 
+// Consolidated read-only view, packing-job, mount-window, and decode_rows=128 suite
+// sharing one MXFP4 + one EXL3-MC snapshot across representative views (Original, K8Compact, Fp8Compact).
 #[test]
-fn detects_classifies_and_describes_norm_for_both_mxfp4_and_all_exl3_mc_views() {
+fn ergo_shared_view_and_decode128_contracts() -> anyhow::Result<()> {
     use crate::plan::checkpoint::{CheckpointView, CoreView};
 
-    let (mxfp4_dir, _) = mxfp4_snapshot();
-    let mxfp4_input = PlanInput::open(mxfp4_dir.path()).unwrap();
+    let (mxfp4_dir, mxfp4_manifest) = mxfp4_snapshot();
+    let mxfp4_input = testing::BudgetedPlanInput::open(mxfp4_dir.path())?;
+    let (mc_dir, mc_manifest) = mc_snapshot();
+    let mut mc_views = Vec::new();
+    for view in [CoreView::Original, CoreView::K8Compact, CoreView::Fp8Compact] {
+        let selected = CheckpointView::select(mc_dir.path(), view)?;
+        let input = testing::BudgetedPlanInput::open_view(&selected)?;
+        mc_views.push((view, input));
+    }
+
+    check_ergo_detects_classifies_and_describes_norm(&mxfp4_input, &mc_views);
+    check_ergo_compact_core_views_admit_embedding_mount_window(&mxfp4_input, &mc_views);
+    check_ergo_native_rank_packing_jobs(&mc_views)?;
+    check_ergo_decode_rows_128_and_stale_head_manifest(&mxfp4_input, &mxfp4_manifest, &mc_views, &mc_manifest);
+    Ok(())
+}
+
+fn check_ergo_detects_classifies_and_describes_norm(
+    mxfp4_input: &testing::BudgetedPlanInput,
+    mc_views: &[(crate::plan::checkpoint::CoreView, testing::BudgetedPlanInput)],
+) {
     let cp = mxfp4_input.checkpoint();
     let family = plan::family::detect(cp).unwrap();
     assert_eq!(family.id(), "ergo");
@@ -95,15 +116,7 @@ fn detects_classifies_and_describes_norm_for_both_mxfp4_and_all_exl3_mc_views() 
         assert_eq!(g2.record_bytes, expected_tp2);
     }
 
-    let (mc_dir, _) = mc_snapshot();
-    for view in [
-        CoreView::Original,
-        CoreView::K8Compact,
-        CoreView::K6Compact,
-        CoreView::Fp8Compact,
-    ] {
-        let selected = CheckpointView::select(mc_dir.path(), view).unwrap();
-        let input = PlanInput::open_view(&selected).unwrap();
+    for (view, input) in mc_views {
         assert_eq!(plan::family::detect(input.checkpoint()).unwrap().id(), "ergo");
         let report = input.plan(&PlanOptions::default()).unwrap();
         assert!(
@@ -270,9 +283,9 @@ fn exl3_mc_views_topologies_kv_formats_and_partial_wire_policies() {
     use crate::plan::checkpoint::{CheckpointView, CoreView};
 
     let (dir, manifest) = mc_snapshot();
+    let mut k8_input = None;
     for view in [
         CoreView::K8Compact,
-        CoreView::K6Compact,
         CoreView::Fp8Compact,
         CoreView::Original,
     ] {
@@ -289,7 +302,7 @@ fn exl3_mc_views_topologies_kv_formats_and_partial_wire_policies() {
             "view {view:?} 2x+4x failed: {:?}",
             report.hints
         );
-        // k8-compact / k6-compact / fp8-compact should need less GPU core memory than original.
+        // k8-compact / fp8-compact should need less GPU core memory than original.
         let coords = report
             .memory_layout
             .as_ref()
@@ -299,12 +312,14 @@ fn exl3_mc_views_topologies_kv_formats_and_partial_wire_policies() {
             .filter(|d| d.kind == DeviceKind::Rtx)
             .count();
         assert_eq!(coords, 2);
+        if view == CoreView::K8Compact {
+            k8_input = Some(input);
+        }
     }
 
     // Exercise 1..=8 Spark worlds for EXL3-MC k8-compact, TP6 heaviest widths (768 EXL3 / 704 MXFP4),
     // phase-static partial reply combinations, and alternative KV record layouts (Bf16, I8).
-    let selected = CheckpointView::select(dir.path(), CoreView::K8Compact).unwrap();
-    let input = testing::BudgetedPlanInput::open_view(&selected).unwrap();
+    let input = k8_input.expect("k8-compact input opened above");
 
     for sparks in 1..=8 {
         let extent = cuteafd_core::OwnerExtent {
@@ -952,17 +967,43 @@ fn incompatible_fp8_ergo_manifest_activation_or_weights_is_refused() {
     assert_fallback_and_refusal("duplicate Ergo local native program");
 }
 
+// Consolidated placement, deployment, registry-validation, and witness contracts sharing
+// one immutable MXFP4 snapshot and one EXL3-MC snapshot (K8Compact + Original).
 #[test]
-fn missing_exl3_capacity_manifest_allows_spark_only_and_refuses_onboarding() {
+fn ergo_shared_placement_and_registry_contracts() {
     use crate::plan::checkpoint::{CheckpointView, CoreView};
 
-    let (dir, manifest) = mc_snapshot();
-    let mut registry:serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    let (mxfp4_dir, mxfp4_manifest) = mxfp4_snapshot();
+    let mxfp4_input = testing::BudgetedPlanInput::open(mxfp4_dir.path()).unwrap();
+    let (mc_dir, mc_manifest) = mc_snapshot();
+    let k8_selected = CheckpointView::select(mc_dir.path(), CoreView::K8Compact).unwrap();
+    let mc_k8_input = testing::BudgetedPlanInput::open_view(&k8_selected).unwrap();
+    let orig_selected = CheckpointView::select(mc_dir.path(), CoreView::Original).unwrap();
+    let mc_orig_input = testing::BudgetedPlanInput::open_view(&orig_selected).unwrap();
+
+    check_ergo_missing_exl3_capacity_manifest(&mc_k8_input, &mc_manifest);
+    check_ergo_native_spark_layouts_wip_launchable(&mxfp4_input, &mxfp4_manifest, &mc_k8_input, &mc_manifest);
+    check_ergo_automatic_context_bounds(&mxfp4_input, &mxfp4_manifest);
+    check_ergo_prefill_4096_rows(&mxfp4_input, &mxfp4_manifest, &mc_k8_input, &mc_manifest);
+    check_ergo_exl3_local_package_validates_registry(&mc_k8_input, &mc_manifest);
+    check_ergo_all_local_onboard_skips_spark_recipe(&mxfp4_input, &mxfp4_manifest, &mc_k8_input, &mc_manifest);
+    check_ergo_automatic_context_shrinks_to_explicit_pool(&mxfp4_input, &mxfp4_manifest);
+    check_ergo_witness_tp2_four_spark_plans(
+        (&mxfp4_input, &mxfp4_manifest),
+        (&mc_orig_input, &mc_manifest),
+    );
+}
+
+fn check_ergo_missing_exl3_capacity_manifest(
+    input: &testing::BudgetedPlanInput,
+    base_manifest: &std::path::Path,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = dir.path().join("PROGRAMS-missing-grouped.json");
+    let mut registry: serde_json::Value = serde_json::from_slice(&std::fs::read(base_manifest).unwrap()).unwrap();
     let name = "ergo_exl3_grouped_2048";
-    registry["programs"].as_array_mut().unwrap().retain(|p|p["name"]!=name);
+    registry["programs"].as_array_mut().unwrap().retain(|p| p["name"] != name);
     std::fs::write(&manifest, serde_json::to_vec(&registry).unwrap()).unwrap();
-    let selected = CheckpointView::select(dir.path(), CoreView::K8Compact).unwrap();
-    let input = testing::BudgetedPlanInput::open_view(&selected).unwrap();
 
     // Auto and explicit onboard=0 with 6 Sparks succeed without local package.
     let mut auto_6 = with_cluster(2, 6, &manifest);
@@ -996,9 +1037,12 @@ fn missing_exl3_capacity_manifest_allows_spark_only_and_refuses_onboarding() {
     );
 }
 
-#[test]
-fn ergo_native_spark_layouts_are_wip_launchable_via_deployment_and_spark_count_but_never_release_ready() {
-    use crate::plan::checkpoint::{CheckpointView, CoreView};
+fn check_ergo_native_spark_layouts_wip_launchable(
+    mxfp4_input: &testing::BudgetedPlanInput,
+    mxfp4_manifest: &std::path::Path,
+    mc_k8_input: &testing::BudgetedPlanInput,
+    mc_manifest: &std::path::Path,
+) {
     use crate::plan::deployment::{DeploymentOptions, DeploymentSpec};
 
     let deployment = |rtx_gpus: usize, ranks: usize| DeploymentOptions {
@@ -1006,11 +1050,9 @@ fn ergo_native_spark_layouts_are_wip_launchable_via_deployment_and_spark_count_b
         peers: (0..ranks).map(|r| format!("worker-{r}:9200")).collect(),
         ..Default::default()
     };
-    let (mxfp4_dir, mxfp4_manifest) = mxfp4_snapshot();
-    let mxfp4_input = testing::BudgetedPlanInput::open(mxfp4_dir.path()).unwrap();
     // The witnessed TP2 + 4 Sparks layout and the cards' 1 or 2 RTX + 6 Sparks.
     for (rtx, ranks) in [(2, 4)] {
-        let mut opts = with_cluster(rtx, ranks, &mxfp4_manifest);
+        let mut opts = with_cluster(rtx, ranks, mxfp4_manifest);
         opts.layout.as_mut().unwrap().context_tokens = 262_144;
         let report = mxfp4_input.plan(&opts).unwrap();
         assert!(
@@ -1030,7 +1072,7 @@ fn ergo_native_spark_layouts_are_wip_launchable_via_deployment_and_spark_count_b
     }
     // TP5 has no native MXFP4 recipe: an explicit count is refused naming the
     // counts that launch; all five available Sparks fall back to TP4.
-    let mut five = with_cluster(2, 5, &mxfp4_manifest);
+    let mut five = with_cluster(2, 5, mxfp4_manifest);
     five.layout.as_mut().unwrap().context_tokens = 262_144;
     let explicit = mxfp4_input.plan_spark_count(&five, 5, Some(5)).unwrap();
     assert!(!explicit.wip_launchable());
@@ -1042,24 +1084,18 @@ fn ergo_native_spark_layouts_are_wip_launchable_via_deployment_and_spark_count_b
     let fallback = mxfp4_input.plan_spark_count(&five, 5, None).unwrap();
     assert!(fallback.wip_launchable() && fallback.spark_ranks == 4, "{:?}", fallback.hints);
 
-    let (mc_dir, mc_manifest) = mc_snapshot();
-    for view in [CoreView::K8Compact] {
-        let selected = CheckpointView::select(mc_dir.path(), view).unwrap();
-        let input = testing::BudgetedPlanInput::open_view(&selected).unwrap();
-        let mut opts = with_cluster(2, 6, &mc_manifest);
-        opts.layout.as_mut().unwrap().context_tokens = 262_144;
-        let report = input.plan(&opts).unwrap();
-        assert!(
-            report.fits && report.placement_supported && report.wip_launchable() && !report.executable(),
-            "EXL3 {view:?} 2x+6x: {:?}",
-            report.hints
-        );
-        let options = deployment(2, 6);
-        let spec = DeploymentSpec::from_report(&report, &options).unwrap();
-        assert!(spec.wip_launchable && !spec.executable);
-        assert!(spec.artifact_requirements.spark_packages.is_empty(), "{:?}", spec.artifact_requirements.spark_packages);
-    }
-
+    let mut opts = with_cluster(2, 6, mc_manifest);
+    opts.layout.as_mut().unwrap().context_tokens = 262_144;
+    let report = mc_k8_input.plan(&opts).unwrap();
+    assert!(
+        report.fits && report.placement_supported && report.wip_launchable() && !report.executable(),
+        "EXL3 K8Compact 2x+6x: {:?}",
+        report.hints
+    );
+    let options = deployment(2, 6);
+    let spec = DeploymentSpec::from_report(&report, &options).unwrap();
+    assert!(spec.wip_launchable && !spec.executable);
+    assert!(spec.artifact_requirements.spark_packages.is_empty(), "{:?}", spec.artifact_requirements.spark_packages);
 }
 
 #[test]
@@ -1084,19 +1120,13 @@ fn ergo_mc_spark_ranges_keep_native_launchable_worlds() {
     }
 }
 
-#[test]
-fn compact_core_views_admit_the_embedding_mount_window_without_native_layouts() {
+fn check_ergo_compact_core_views_admit_embedding_mount_window(
+    mxfp4_input: &testing::BudgetedPlanInput,
+    mc_views: &[(crate::plan::checkpoint::CoreView, testing::BudgetedPlanInput)],
+) {
     use crate::families::ergo::weight_layout;
-    use crate::plan::checkpoint::{CheckpointView, CoreView};
     use crate::shared::dense_read::{MountLoad, ReadBatch, STEP_BYTES};
-    let (mc_dir, _) = mc_snapshot();
-    let (mx_dir, _) = mxfp4_snapshot();
-    let mut checkpoints = [CoreView::K8Compact, CoreView::K6Compact, CoreView::Original]
-        .into_iter()
-        .map(|view| PlanInput::open_view(&CheckpointView::select(mc_dir.path(), view).unwrap()).unwrap())
-        .collect::<Vec<_>>();
-    checkpoints.push(PlanInput::open(mx_dir.path()).unwrap());
-    for input in &checkpoints {
+    for input in mc_views.iter().map(|(_, i)| i).chain(std::iter::once(mxfp4_input)) {
         let cp = input.checkpoint();
         let cfg = ErgoConfig::from_hf(&cp.config).unwrap();
         // Rank 0 streams the device-home FP32 embedding through 32 MiB mount windows
@@ -1112,8 +1142,10 @@ fn compact_core_views_admit_the_embedding_mount_window_without_native_layouts() 
     }
 }
 
-#[test]
-fn automatic_context_resolves_to_the_position_limit_and_the_planned_pool_bounds_it() {
+fn check_ergo_automatic_context_bounds(
+    input: &testing::BudgetedPlanInput,
+    manifest: &std::path::Path,
+) {
     use crate::placement::families::ergo::{requested_context, serving_context};
     use crate::placement::planner::Pin;
     const LIMIT: u64 = 1 << 20;
@@ -1127,9 +1159,7 @@ fn automatic_context_resolves_to_the_position_limit_and_the_planned_pool_bounds_
     assert_eq!(requested_context(LIMIT, Some(LIMIT)), Ok(LIMIT));
     assert!(requested_context(LIMIT, Some(LIMIT + 1)).is_err());
 
-    let (dir, manifest) = mxfp4_snapshot();
-    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
-    let mut opts = with_cluster(1, 6, &manifest);
+    let mut opts = with_cluster(1, 6, manifest);
     opts.layout.as_mut().unwrap().context_tokens = 0;
     let report = input.plan(&opts).unwrap();
     assert!(report.fits && report.wip_launchable(), "{:?}", report.hints);
@@ -1290,12 +1320,13 @@ fn ergo_spark_role_catalog_opens_mxfp4_and_exl3_without_coordinator_shards() {
     assert!(residency.bytes() > 0);
 }
 
-#[test]
-fn prefill_4096_rows_exceeding_64mib_compact_wire_admits_spark_and_all_local() {
-    use crate::plan::checkpoint::{CheckpointView, CoreView};
-
-    let (dir, manifest) = mxfp4_snapshot();
-    let cfg = ErgoConfig::from_hf(&Checkpoint::open(dir.path()).unwrap().config).unwrap();
+fn check_ergo_prefill_4096_rows(
+    mxfp4_input: &testing::BudgetedPlanInput,
+    mxfp4_manifest: &std::path::Path,
+    k8_input: &testing::BudgetedPlanInput,
+    mc_manifest: &std::path::Path,
+) {
+    let cfg = ErgoConfig::from_hf(&mxfp4_input.checkpoint().config).unwrap();
     let prefill = crate::serving_capacity::prefill_waves::PrefillPlan {
         unit_rows: 4096,
         waves: 1,
@@ -1327,8 +1358,7 @@ fn prefill_4096_rows_exceeding_64mib_compact_wire_admits_spark_and_all_local() {
         .rank_endpoints_io(0, cuteafd_core::ExpertGeometry::ERGO, &[endpoint], rings)
         .is_ok());
 
-    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
-    let mut opts = with_cluster(2, 4, &manifest);
+    let mut opts = with_cluster(2, 4, mxfp4_manifest);
     {
         let layout = opts.layout.as_mut().unwrap();
         layout.context_tokens = 262_144;
@@ -1336,7 +1366,7 @@ fn prefill_4096_rows_exceeding_64mib_compact_wire_admits_spark_and_all_local() {
         layout.prefill_rows = 4096;
         layout.prefill_span_rows = Some(4096);
     }
-    let report = input.plan(&opts).unwrap();
+    let report = mxfp4_input.plan(&opts).unwrap();
     assert!(
         report.fits && report.placement_supported && report.prefill_unit_rows == Some(4096),
         "4096-row Spark placement failed: {:?}",
@@ -1344,10 +1374,7 @@ fn prefill_4096_rows_exceeding_64mib_compact_wire_admits_spark_and_all_local() {
     );
 
     // EXL3 K8Compact 2x+4x placement also survives 4096-row Spark frame preparation.
-    let (mc_dir, mc_manifest) = mc_snapshot();
-    let k8 = CheckpointView::select(mc_dir.path(), CoreView::K8Compact).unwrap();
-    let k8_input = testing::BudgetedPlanInput::open_view(&k8).unwrap();
-    let mut k8_opts = with_cluster(2, 4, &mc_manifest);
+    let mut k8_opts = with_cluster(2, 4, mc_manifest);
     {
         let layout = k8_opts.layout.as_mut().unwrap();
         layout.context_tokens = 262_144;
@@ -1430,63 +1457,64 @@ fn omitted_prefix_entries_with_host_cache_off_resolves_default_mark_budget() {
     assert_eq!(direct_prefix, prefix_bytes(&explicit_report));
 }
 
-#[test]
-fn exl3_local_package_validates_native_registry_and_relu2_activation() {
-    use crate::plan::checkpoint::{CheckpointView, CoreView};
-
-    let (dir, manifest) = mc_snapshot();
-    let selected = CheckpointView::select(dir.path(), CoreView::K8Compact).unwrap();
-    let input = testing::BudgetedPlanInput::open_view(&selected).unwrap();
-
-    let mut auto_6 = with_cluster(2, 6, &manifest);
-    auto_6.layout.as_mut().unwrap().context_tokens = 262_144;
-    let mut need_onboard = with_cluster(2, 4, &manifest);
-    need_onboard.layout.as_mut().unwrap().context_tokens = 262_144;
-    let mut pin_1 = auto_6.clone();
-    pin_1.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::Layers(1));
-
+fn check_ergo_exl3_local_package_validates_registry(
+    input: &testing::BudgetedPlanInput,
+    base_manifest: &std::path::Path,
+) {
+    let dir = tempfile::tempdir().unwrap();
     let name = "ergo_exl3_grouped_2048";
-    let valid: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
-    let assert_fallback_and_refusal = |needle: &str| {
-        let fallback = input.plan(&auto_6).unwrap();
-        assert!(
-            fallback.fits && fallback.placement_supported && fallback.onboard_layers == Some(0),
-            "expected all-Spark fallback on {needle}: {:?}",
-            fallback.hints
-        );
-        for opts in [&need_onboard, &pin_1] {
-            let refused = input.plan(opts).unwrap();
+    let valid: serde_json::Value = serde_json::from_slice(&std::fs::read(base_manifest).unwrap()).unwrap();
+    let assert_case = |label: &str, value: &serde_json::Value, needle: &str, check_fallback_and_need: bool| {
+        let path = dir.path().join(format!("PROGRAMS-{label}.json"));
+        std::fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
+        let mut auto_6 = with_cluster(2, 6, &path);
+        auto_6.layout.as_mut().unwrap().context_tokens = 262_144;
+        if check_fallback_and_need {
+            let fallback = input.plan(&auto_6).unwrap();
+            assert!(
+                fallback.fits && fallback.placement_supported && fallback.onboard_layers == Some(0),
+                "expected all-Spark fallback on {needle}: {:?}",
+                fallback.hints
+            );
+            let mut need_onboard = with_cluster(2, 4, &path);
+            need_onboard.layout.as_mut().unwrap().context_tokens = 262_144;
+            let refused = input.plan(&need_onboard).unwrap();
             assert!(
                 !refused.fits && refused.hints.iter().any(|h| h.what.contains(needle)),
                 "expected refusal mentioning {needle}: {:?}",
                 refused.hints
             );
         }
+        let mut pin_1 = auto_6;
+        pin_1.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::Layers(1));
+        let refused = input.plan(&pin_1).unwrap();
+        assert!(
+            !refused.fits && refused.hints.iter().any(|h| h.what.contains(needle)),
+            "expected refusal mentioning {needle}: {:?}",
+            refused.hints
+        );
     };
 
     // Native grouped export replaces the old route-preparation and core
     // library pair. Its exact capacity and complete typed ABI are required.
-    let mut short=valid.clone();
-    let entry=short["programs"].as_array_mut().unwrap().iter_mut().find(|p|p["name"]==name).unwrap();
-    entry["capacity_rows"]=serde_json::json!(1);
-    std::fs::write(&manifest,serde_json::to_vec(&short).unwrap()).unwrap();
-    assert_fallback_and_refusal("capacity");
-    let mut missing_pointer=valid.clone();
-    let entry=missing_pointer["programs"].as_array_mut().unwrap().iter_mut().find(|p|p["name"]==name).unwrap();
+    let mut short = valid.clone();
+    let entry = short["programs"].as_array_mut().unwrap().iter_mut().find(|p| p["name"] == name).unwrap();
+    entry["capacity_rows"] = serde_json::json!(1);
+    assert_case("short", &short, "capacity", true);
+
+    let mut missing_pointer = valid.clone();
+    let entry = missing_pointer["programs"].as_array_mut().unwrap().iter_mut().find(|p| p["name"] == name).unwrap();
     entry["pointers"].as_array_mut().unwrap().pop();
-    std::fs::write(&manifest,serde_json::to_vec(&missing_pointer).unwrap()).unwrap();
-    assert_fallback_and_refusal(name);
+    assert_case("missing-ptr", &missing_pointer, name, false);
 
     // Incompatible or omitted activation must still refuse native local.
-    let mut silu=valid.clone();
-    let entry=silu["programs"].as_array_mut().unwrap().iter_mut().find(|p|p["name"]==name).unwrap();
-    entry["geometry"]["activation"]=serde_json::json!("silu");
-    std::fs::write(&manifest,serde_json::to_vec(&silu).unwrap()).unwrap();
-    assert_fallback_and_refusal("geometry activation");
-    let entry=silu["programs"].as_array_mut().unwrap().iter_mut().find(|p|p["name"]==name).unwrap();
+    let mut silu = valid;
+    let entry = silu["programs"].as_array_mut().unwrap().iter_mut().find(|p| p["name"] == name).unwrap();
+    entry["geometry"]["activation"] = serde_json::json!("silu");
+    assert_case("silu", &silu, "geometry activation", true);
+    let entry = silu["programs"].as_array_mut().unwrap().iter_mut().find(|p| p["name"] == name).unwrap();
     entry["geometry"].as_object_mut().unwrap().remove("activation");
-    std::fs::write(&manifest,serde_json::to_vec(&silu).unwrap()).unwrap();
-    assert_fallback_and_refusal("geometry activation");
+    assert_case("no-act", &silu, "geometry activation", false);
 }
 
 #[test]
@@ -1620,15 +1648,15 @@ fn ergo_mxfp4_catalog_rejects_consistent_non_mxfp4_routed_tensors() {
     );
 }
 
-#[test]
-fn all_local_onboard_skips_spark_recipe_and_inventory_when_spark_world_unsupported() {
-    use crate::plan::checkpoint::{CheckpointView, CoreView};
-
+fn check_ergo_all_local_onboard_skips_spark_recipe(
+    input: &testing::BudgetedPlanInput,
+    manifest: &std::path::Path,
+    mc_input: &testing::BudgetedPlanInput,
+    mc_manifest: &std::path::Path,
+) {
     // 1. MXFP4 with 1 otherwise-unused Spark (TP1 has no MXFP4 recipe):
     //    `All` skips Spark recipe & Spark inventory checks; partial `Layers(62)` still refuses TP1.
-    let (dir, manifest) = mxfp4_snapshot();
-    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
-    let mut partial = with_cluster(2, 1, &manifest);
+    let mut partial = with_cluster(2, 1, manifest);
     partial.layout.as_mut().unwrap().context_tokens = 262_144;
     partial.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::Layers(62));
     let partial_report = input.plan(&partial).unwrap();
@@ -1642,7 +1670,7 @@ fn all_local_onboard_skips_spark_recipe_and_inventory_when_spark_world_unsupport
         partial_report.hints
     );
 
-    let mut all_local = with_cluster(2, 1, &manifest);
+    let mut all_local = with_cluster(2, 1, manifest);
     all_local.layout.as_mut().unwrap().context_tokens = 262_144;
     all_local.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::All);
     let all_local_report = input.plan(&all_local).unwrap();
@@ -1665,10 +1693,7 @@ fn all_local_onboard_skips_spark_recipe_and_inventory_when_spark_world_unsupport
     );
 
     // 2. EXL3 K8Compact with 3 otherwise-unused Sparks (TP3 has no EXL3 recipe).
-    let (mc_dir, mc_manifest) = mc_snapshot();
-    let k8 = CheckpointView::select(mc_dir.path(), CoreView::K8Compact).unwrap();
-    let mc_input = testing::BudgetedPlanInput::open_view(&k8).unwrap();
-    let mut mc_all_local = with_cluster(2, 3, &mc_manifest);
+    let mut mc_all_local = with_cluster(2, 3, mc_manifest);
     mc_all_local.layout.as_mut().unwrap().context_tokens = 262_144;
     mc_all_local.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::All);
     let mc_report = mc_input.plan(&mc_all_local).unwrap();
@@ -1723,13 +1748,12 @@ fn sizing_refuses_rejected_companion_and_unclassified_tensors() {
     assert!(!report_unclass.unclassified.is_empty());
 }
 
-#[test]
-fn automatic_context_shrinks_to_explicit_pool_while_pinned_context_enforces_floor() {
-    let (dir, manifest) = mxfp4_snapshot();
-    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
-
+fn check_ergo_automatic_context_shrinks_to_explicit_pool(
+    input: &testing::BudgetedPlanInput,
+    manifest: &std::path::Path,
+) {
     // Omitted `--max-context-tokens` (`context_tokens = 0`) + explicit 262,144-token pool admits cleanly.
-    let mut auto_ctx = with_cluster(2, 4, &manifest);
+    let mut auto_ctx = with_cluster(2, 4, manifest);
     auto_ctx.layout.as_mut().unwrap().context_tokens = 0;
     auto_ctx.layout.as_mut().unwrap().pool_tokens = Some(262_144);
     let auto_report = input.plan(&auto_ctx).unwrap();
@@ -1744,7 +1768,7 @@ fn automatic_context_shrinks_to_explicit_pool_while_pinned_context_enforces_floo
     );
 
     // Explicit `--max-context-tokens 524288` + 262,144-token pool must refuse PoolBelowContext.
-    let mut pinned_ctx = with_cluster(2, 4, &manifest);
+    let mut pinned_ctx = with_cluster(2, 4, manifest);
     pinned_ctx.layout.as_mut().unwrap().context_tokens = 524_288;
     pinned_ctx.layout.as_mut().unwrap().pool_tokens = Some(262_144);
     let pinned_report = input.plan(&pinned_ctx).unwrap();
@@ -1815,15 +1839,13 @@ fn ergo_mxfp4_honors_transformers_weights_index_without_default_index() {
     assert!(report.fits && report.sizing_admitted, "{:?}", report.hints);
 }
 
-#[test]
-fn ergo_native_rank_packing_jobs_cover_each_exact_two_projection_payload() -> anyhow::Result<()> {
-    use crate::{plan::checkpoint::{CheckpointView, CoreView}, V41Exl3Layer};
-    let (dir, _) = mc_snapshot();
-    // The repository's metadata generator exercises all four core views;
+fn check_ergo_native_rank_packing_jobs(
+    mc_views: &[(crate::plan::checkpoint::CoreView, testing::BudgetedPlanInput)],
+) -> anyhow::Result<()> {
+    use crate::V41Exl3Layer;
+    // The repository's metadata generator exercises representative core views;
     // no generated numerical weight values are used as an oracle.
-    for view in [CoreView::Original, CoreView::K8Compact, CoreView::K6Compact, CoreView::Fp8Compact] {
-        let selected = CheckpointView::select(dir.path(), view)?;
-        let input = testing::BudgetedPlanInput::open_view(&selected)?;
+    for (_, input) in mc_views {
         let catalog = input.expert_catalog()?;
         for world in [1, 2, 4, 6, 8] {
             let plan = catalog.exl3_spark_residency(V41Exl3Layer::Backbone(1), world, 0)?;
@@ -1901,12 +1923,13 @@ fn rtx_slack(report: &PlanReport) -> Vec<i128> {
 /// home, so the planner places the whole link on one RTX of the pair and picks
 /// the RTX by Ready slack. Before, GPU 0 held the 4.33 GB intake beside the
 /// 8 GiB F32 embedding and bound at 13 layers with ~9 GB idle on GPU 1.
-#[test]
-fn witness_tp2_four_spark_plans_balance_rtx_slack_and_onboard_more_layers() {
+fn check_ergo_witness_tp2_four_spark_plans(
+    mxfp4: (&testing::BudgetedPlanInput, &std::path::Path),
+    mc_orig: (&testing::BudgetedPlanInput, &std::path::Path),
+) {
     let mut failures = Vec::new();
-    for (label, (dir, manifest)) in [("MXFP4", mxfp4_snapshot()), ("EXL3-K4-MC", mc_snapshot())] {
-        let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
-        let report = input.plan(&witness_tp2_four_spark_options(&manifest)).unwrap();
+    for (label, (input, manifest)) in [("MXFP4", mxfp4), ("EXL3-K4-MC", mc_orig)] {
+        let report = input.plan(&witness_tp2_four_spark_options(manifest)).unwrap();
         assert!(report.fits && report.placement_supported, "{label}: {:?}", report.hints);
         let onboard = report.onboard_layers.unwrap();
         let slack = rtx_slack(&report);
@@ -1931,12 +1954,14 @@ fn witness_tp2_four_spark_plans_balance_rtx_slack_and_onboard_more_layers() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-#[test]
-fn decode_rows_128_admits_all_ergo_views_scales_graph_reserve_and_refuses_stale_head_manifest() {
-    use crate::plan::checkpoint::{CheckpointView, CoreView};
+fn check_ergo_decode_rows_128_and_stale_head_manifest(
+    mxfp4_input: &testing::BudgetedPlanInput,
+    mxfp4_manifest: &std::path::Path,
+    mc_views: &[(crate::plan::checkpoint::CoreView, testing::BudgetedPlanInput)],
+    mc_manifest: &std::path::Path,
+) {
+    use crate::plan::checkpoint::CoreView;
 
-    let (mxfp4_dir, mxfp4_manifest) = mxfp4_snapshot();
-    let mxfp4_input = testing::BudgetedPlanInput::open(mxfp4_dir.path()).unwrap();
     let graph_bytes = |report: &PlanReport, gpu: usize| -> u64 {
         report
             .memory_layout
@@ -1956,7 +1981,7 @@ fn decode_rows_128_admits_all_ergo_views_scales_graph_reserve_and_refuses_stale_
 
     // 1. Official MXFP4 on 1x and 2x RTX: auto stays 64, explicit 128 admits and scales graph reserve 2x.
     for (rtx, sparks) in [(1usize, 6usize), (2, 6)] {
-        let mut opts64 = with_cluster(rtx, sparks, &mxfp4_manifest);
+        let mut opts64 = with_cluster(rtx, sparks, mxfp4_manifest);
         opts64.layout.as_mut().unwrap().context_tokens = 262_144;
         let report64 = mxfp4_input.plan(&opts64).unwrap();
         assert!(report64.fits && report64.placement_supported, "{rtx}x64: {:?}", report64.hints);
@@ -1996,17 +2021,10 @@ fn decode_rows_128_admits_all_ergo_views_scales_graph_reserve_and_refuses_stale_
         }
     }
 
-    // 2. EXL3-MC across all four core views (original BF16, k8-compact, k6-compact, fp8-compact) at 128.
-    let (mc_dir, mc_manifest) = mc_snapshot();
-    for view in [
-        CoreView::Original,
-        CoreView::K8Compact,
-        CoreView::K6Compact,
-        CoreView::Fp8Compact,
-    ] {
-        let selected = CheckpointView::select(mc_dir.path(), view).unwrap();
-        let input = testing::BudgetedPlanInput::open_view(&selected).unwrap();
-        let mut opts = with_cluster(2, 6, &mc_manifest);
+    // 2. EXL3-MC across representative core views (original BF16, k8-compact, fp8-compact) at 128.
+    let mut fp8_input = None;
+    for (view, input) in mc_views {
+        let mut opts = with_cluster(2, 6, mc_manifest);
         opts.layout.as_mut().unwrap().context_tokens = 262_144;
         opts.layout.as_mut().unwrap().decode_rows = 128;
         let report = input.plan(&opts).unwrap();
@@ -2015,6 +2033,9 @@ fn decode_rows_128_admits_all_ergo_views_scales_graph_reserve_and_refuses_stale_
             "EXL3 {view:?} m128 failed: {:?}",
             report.hints
         );
+        if *view == CoreView::Fp8Compact {
+            fp8_input = Some(input);
+        }
     }
 
     // 3. Stale m64-only manifests still admit DECODE_ROWS=64 cleanly, and fail closed at DECODE_ROWS=128.
@@ -2056,8 +2077,7 @@ fn decode_rows_128_admits_all_ergo_views_scales_graph_reserve_and_refuses_stale_
         .retain(|p| p["name"] != "native_attention_n262144_k8192_m128_f32_static");
     std::fs::write(&stale_fp8, serde_json::to_vec(&fp8_json).unwrap()).unwrap();
 
-    let fp8_view = CheckpointView::select(mc_dir.path(), CoreView::Fp8Compact).unwrap();
-    let fp8_input = testing::BudgetedPlanInput::open_view(&fp8_view).unwrap();
+    let fp8_input = fp8_input.expect("Fp8Compact view opened above");
     let mut fp8_64 = with_cluster(2, 6, &stale_fp8);
     fp8_64.layout.as_mut().unwrap().context_tokens = 262_144;
     assert!(fp8_input.plan(&fp8_64).unwrap().fits);

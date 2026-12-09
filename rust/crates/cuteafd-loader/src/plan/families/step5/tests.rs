@@ -1129,9 +1129,15 @@ fn planner_rejects_all_whole_swa_before_serving_admission() {
     }
 }
 
+// Consolidated native routed-catalog and worker-assignment contracts sharing one
+// snapshot + catalog open per format (fp8, nvfp4, bf16).
 #[test]
-fn routed_catalog_preserves_native_formats_activation_and_target_bounds() {
-    use crate::formats::fp8_experts::{ExpertFormat, Fp8Projection};
+fn native_routed_catalog_and_worker_assignments_preserve_formats_and_units() {
+    use crate::formats::fp8_experts::{ExpertFormat, Fp8Projection, Slicing};
+    use crate::placement::{SparkAssignment, SparkResidentLayout, SparkWorkingSet};
+    use cuteafd_core::{SparkEndpoint, SparkIngress, SparkRings};
+    let endpoints = [SparkEndpoint { ring_depth: None, capacity: 64, ingress: SparkIngress::Bf16, partial_reply_bytes: None }];
+    let rings = SparkRings { max_frame_bytes: 64 << 20, depth: 8, slot_bytes: 8 << 20, alignment: 4096 };
     for kind in ["fp8", "nvfp4", "bf16"] {
         let dir = snapshot(kind);
         let mut catalog = crate::read_expert_catalog(dir.path()).unwrap();
@@ -1142,11 +1148,39 @@ fn routed_catalog_preserves_native_formats_activation_and_target_bounds() {
         assert!(!tensors.has_layer(91) && !tensors.has_layer(92));
         assert_eq!(tensors.layer_format(3).unwrap(), match kind {
             "fp8" => ExpertFormat::Fp8Block128, "nvfp4" => ExpertFormat::Nvfp4, _ => ExpertFormat::Bf16 });
-        for layer in [88,89,90] {
+        for layer in [88, 89, 90] {
             let tail = tensors.for_layer(layer).unwrap();
             assert_eq!(tail.format(), ExpertFormat::Bf16);
-            assert_eq!(tail.slice_bytes(Fp8Projection::Gate,6).unwrap(), (256*4096*2,0));
+            assert_eq!(tail.slice_bytes(Fp8Projection::Gate, 6).unwrap(), (256 * 4096 * 2, 0));
             assert_eq!(tail.activation(layer), Some(FfnActivation::SiluPostClampFp32Product { limit: 7.0 }));
+        }
+        for world in [4, 6] {
+            let working = SparkWorkingSet { spark_layers: vec![3, 88, 89, 90],
+                spark_ranks: world, prefill_lanes: 1, ..Default::default() };
+            // Exercise either exact unit chosen from a mixed checkpoint's headers.
+            for block in [16, 128] {
+                for rank in 0..world {
+                    let assignment = SparkAssignment::from_catalog(&catalog, &working, rank,
+                        SparkResidentLayout::Fp8 { world, rank, slicing: Slicing::Blocks(block) },
+                        &endpoints, rings).unwrap();
+                    let mut resident = 0u64;
+                    for slice in &assignment.slices {
+                        let slice = slice.legacy().unwrap();
+                        let view = tensors.for_layer(slice.layer as usize).unwrap();
+                        let slicing = view.slicing_for_directory(std::path::Path::new(&format!("tp{world}")), world);
+                        assert_eq!(slicing, Slicing::Blocks(view.block()));
+                        let map = view.unit_map(world, rank, slicing).unwrap();
+                        assert_eq!(slice.unit_map, Some(map.fingerprint()),
+                            "{kind} TP{world} rank{rank} layer{} inputK{block}", slice.layer);
+                        let (first, width) = view.rank_range_with(world, rank, slicing).unwrap();
+                        assert_eq!((slice.first as usize, slice.width as usize, slice.stored_width as usize),
+                            (first, width, view.rank_width(world, rank, slicing).unwrap()));
+                        resident += (view.weight_read_bytes_with(world, rank, slicing).unwrap()
+                            * view.shape().experts) as u64;
+                    }
+                    assert_eq!(assignment.resident_bytes, resident);
+                }
+            }
         }
         catalog.select_draft(crate::plan::spec::DraftOwnership::None).unwrap();
     }
@@ -1183,48 +1217,6 @@ fn mixed_native_onboarding_prices_actual_formats_and_excludes_other_packages() -
     check(snapshot("fp8").path())?;
     if let Some(path) = std::env::var_os("CUTEAFD_STEP5_HEADER_SNAPSHOT") { check(std::path::Path::new(&path))?; }
     Ok(())
-}
-
-#[test]
-fn mixed_native_assignment_matches_each_worker_groups_exact_units() {
-    use crate::formats::fp8_experts::Slicing;
-    use crate::placement::{SparkAssignment, SparkResidentLayout, SparkWorkingSet};
-    use cuteafd_core::{SparkEndpoint, SparkIngress, SparkRings};
-    let endpoints = [SparkEndpoint { ring_depth: None, capacity: 64, ingress: SparkIngress::Bf16, partial_reply_bytes: None }];
-    let rings = SparkRings { max_frame_bytes: 64 << 20, depth: 8, slot_bytes: 8 << 20, alignment: 4096 };
-    for kind in ["fp8", "nvfp4", "bf16"] {
-        let dir = snapshot(kind);
-        let catalog = crate::read_expert_catalog(dir.path()).unwrap();
-        let tensors = catalog.fp8().unwrap();
-        for world in [4, 6] {
-            let working = SparkWorkingSet { spark_layers: vec![3, 88, 89, 90],
-                spark_ranks: world, prefill_lanes: 1, ..Default::default() };
-            // Exercise either exact unit chosen from a mixed checkpoint's headers.
-            for block in [16, 128] {
-                for rank in 0..world {
-                    let assignment = SparkAssignment::from_catalog(&catalog, &working, rank,
-                        SparkResidentLayout::Fp8 { world, rank, slicing: Slicing::Blocks(block) },
-                        &endpoints, rings).unwrap();
-                    let mut resident = 0u64;
-                    for slice in &assignment.slices {
-                        let slice = slice.legacy().unwrap();
-                        let view = tensors.for_layer(slice.layer as usize).unwrap();
-                        let slicing = view.slicing_for_directory(std::path::Path::new(&format!("tp{world}")), world);
-                        assert_eq!(slicing, Slicing::Blocks(view.block()));
-                        let map = view.unit_map(world, rank, slicing).unwrap();
-                        assert_eq!(slice.unit_map, Some(map.fingerprint()),
-                            "{kind} TP{world} rank{rank} layer{} inputK{block}", slice.layer);
-                        let (first, width) = view.rank_range_with(world, rank, slicing).unwrap();
-                        assert_eq!((slice.first as usize, slice.width as usize, slice.stored_width as usize),
-                            (first, width, view.rank_width(world, rank, slicing).unwrap()));
-                        resident += (view.weight_read_bytes_with(world, rank, slicing).unwrap()
-                            * view.shape().experts) as u64;
-                    }
-                    assert_eq!(assignment.resident_bytes, resident);
-                }
-            }
-        }
-    }
 }
 
 #[test]
@@ -1533,42 +1525,6 @@ fn step_runs_the_fixed_three_units_and_preserves_explicit_shapes() {
     }
 }
 
-#[test]
-fn prefill_selection_preserves_overrides_and_never_retries_on_capacity() {
-    for (kind, gpus, sparks) in [("nvfp4", 1, 4)] {
-        let snapshot = snapshot(kind);
-        let manifest = native_manifest(snapshot.path());
-        let input = testing::BudgetedPlanInput::open(snapshot.path()).unwrap();
-        for (unit, waves) in [(0, 0), (1024, 2)] {
-            let shape = crate::serving_capacity::prefill_waves::prefill_shape(sparks,
-                crate::plan::Family::prefill_limits(&super::STEP5),
-                crate::serving_capacity::prefill_waves::PrefillOverrides {
-                    unit_rows: (unit != 0).then_some(unit), waves: (waves != 0).then_some(waves), span_rows: None,
-                    reserve_rows: None,
-                }).unwrap();
-            let (expected_unit, expected_waves, expected_span) = (shape.unit_rows, shape.waves, shape.span_rows);
-            let report = input.plan(&PlanOptions {
-                placement: ExpertPlacement::from_spark_ranks(sparks),
-                draft_ownership: Some(spec::DraftOwnership::None),
-                layout: Some(layout::LayoutOptions {
-                    // The fixed shape must remain visible even when memory cannot admit it.
-                    rtx_bytes: vec![33 << 30; gpus], pool_tokens: Some(64 << 20),
-                    prefill_rows: unit, prefill_lanes: waves,
-                    host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram),
-                    workspace_manifest: Some(manifest.clone()),
-                    ..Default::default()
-                }), ..Default::default()
-            }).unwrap();
-            assert!(!report.wip_launchable(), "a 33 GiB coordinator cannot hold an explicit 64M-token pool");
-            assert!(!report.hints.iter().any(|hint| hint.what.contains("5090")
-                || hint.what.contains("unqualified") || hint.what.contains("coordinator/Spark count")), "{:?}", report.hints);
-            assert_eq!(report.prefill_unit_rows, Some(expected_unit));
-            assert_eq!(report.prefill_waves, Some(expected_waves));
-            assert_eq!(report.prefill_span_rows, Some(expected_span));
-        }
-    }
-}
-
 /// The published K4 + Core-K6 recipe as a header-only snapshot
 /// (`quantization/step5/core_k6/recipe.py`): target attention/FFN/lm_head K6,
 /// routed experts per expert K4 (3-87) and K6 (88-90), MTP dense and stage
@@ -1585,13 +1541,25 @@ fn exl3_core_snapshot() -> tempfile::TempDir {
     dir
 }
 
+// Consolidated read-only EXL3 Step-5 contracts sharing one immutable 372k-tensor exl3_snapshot().
 #[test]
-fn exl3_recipe_headers_classify_core_routed_mtp_and_kept_tensors() -> anyhow::Result<()> {
+fn exl3_shared_inventory_planner_contracts() -> anyhow::Result<()> {
     let fixture = exl3_snapshot();
-    let check = |path: &std::path::Path| -> anyhow::Result<()> {
+    let input = testing::BudgetedPlanInput::open(fixture.path())?;
+    let manifest = native_manifest(fixture.path());
+    install_exl3_rtx_package(&manifest);
+    check_exl3_recipe_headers_classify(fixture.path(), input.checkpoint())?;
+    check_exl3_spark_world_admission(&input, fixture.path(), &manifest);
+    check_exl3_plan_reports_ready_and_k46_spark_recipe(&input);
+    check_exl3_two_rtx_onboards_tp2_halves(&input, &manifest);
+    check_exl3_zero_spark_refuses_partial_ownership(&input, &manifest);
+    Ok(())
+}
+
+fn check_exl3_recipe_headers_classify(_path: &std::path::Path, cp: &Checkpoint) -> anyhow::Result<()> {
+    let check_cp = |cp: &Checkpoint| -> anyhow::Result<()> {
         let started = std::time::Instant::now();
-        let cp = Checkpoint::inventory(path)?;
-        let model = Model::open(&cp)?;
+        let model = Model::open(cp)?;
         assert!(model.is_exl3());
         // 92 target layers x 7 + lm_head = 645 K6; 3 stages x (7 + eh + head) = 27 K4.
         let (k6, k4): (Vec<_>, Vec<_>) = model.core.projections.values().partition(|p| p.bits == 6);
@@ -1616,29 +1584,27 @@ fn exl3_recipe_headers_classify_core_routed_mtp_and_kept_tensors() -> anyhow::Re
         eprintln!("Step-5 EXL3 inventory: {} ms", started.elapsed().as_millis());
         Ok(())
     };
-    check(fixture.path())?;
+    check_cp(cp)?;
     if let Some(snapshot) = std::env::var_os("CUTEAFD_STEP5_EXL3_SNAPSHOT") {
-        check(std::path::Path::new(&snapshot))?;
+        let live = Checkpoint::inventory(std::path::Path::new(&snapshot))?;
+        check_cp(&live)?;
     }
     Ok(())
 }
 
-#[test]
-fn exl3_spark_world_admission_follows_planner_fit() {
-    let fixture = exl3_snapshot();
-    let manifest = native_manifest(fixture.path());
-    install_exl3_rtx_package(&manifest);
-    let refused = super::spark_world_admitted(fixture.path(), &manifest, 2).unwrap_err().to_string();
+fn check_exl3_spark_world_admission(
+    input: &testing::BudgetedPlanInput,
+    snapshot: &std::path::Path,
+    manifest: &std::path::Path,
+) {
+    let refused = super::spark_world_admitted_input(input.raw(), manifest, 2).unwrap_err().to_string();
     assert!(refused.contains("does not admit 2 Spark ranks"), "{refused}");
     // 4 and 6 are the card columns (exl3_card_columns_fit_from_headers).
-    super::spark_world_admitted(fixture.path(), &manifest, 3).unwrap();
-    assert!(super::spark_world_admitted(fixture.path(), &manifest, 0).is_err());
+    super::spark_world_admitted_input(input.raw(), manifest, 3).unwrap();
+    assert!(super::spark_world_admitted(snapshot, manifest, 0).is_err());
 }
 
-#[test]
-fn exl3_plan_reports_every_component_ready_and_k46_spark_recipe() {
-    let fixture = exl3_snapshot();
-    let input = testing::BudgetedPlanInput::open(fixture.path()).unwrap();
+fn check_exl3_plan_reports_ready_and_k46_spark_recipe(input: &testing::BudgetedPlanInput) {
     let report = input.plan(&PlanOptions {
         placement: ExpertPlacement::from_spark_ranks(4), ..Default::default() }).unwrap();
     for component in &report.components {
@@ -1740,16 +1706,12 @@ fn exl3_rank_layouts_own_native_core_with_head_split_sides() -> anyhow::Result<(
 /// The installed `exl3-step5-k46/rtx-tp1` package metadata beside PROGRAMS.json.
 fn install_exl3_rtx_package(manifest: &std::path::Path) { testing::install_step5_exl3_rtx_package(manifest); }
 
-#[test]
-fn exl3_two_rtx_onboards_tp2_halves_and_sparks_keep_the_rest() {
+fn check_exl3_two_rtx_onboards_tp2_halves(input: &testing::BudgetedPlanInput, manifest: &std::path::Path) {
     use crate::placement::{ExpertHome, OnboardSetting};
-    let fixture = exl3_snapshot();
-    let input = testing::BudgetedPlanInput::open(fixture.path()).unwrap();
-    let manifest = native_manifest(fixture.path());
     let plan_with = |onboard: Option<OnboardSetting>| input.plan(&PlanOptions {
         placement: ExpertPlacement::from_spark_ranks(6), draft_ownership: Some(spec::DraftOwnership::None),
         layout: Some(layout::LayoutOptions { host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram), rtx_bytes: vec![crate::placement::inventory::PRO_TOTAL_BYTES; 2],
-            workspace_manifest: Some(manifest.clone()), onboard, ..Default::default() }),
+            workspace_manifest: Some(manifest.to_path_buf()), onboard, ..Default::default() }),
         ..Default::default() }).unwrap();
     let auto = plan_with(None);
     assert!(auto.solver_placement.is_some(), "{:#?}", auto.hints);
@@ -1795,14 +1757,11 @@ fn exl3_fixed_onboard_counts_match_real_tp2_and_spark_homes() {
     assert_eq!((fixed.tp2.as_ref().unwrap().first, fixed.tp2.as_ref().unwrap().layers), (3, 2));
 }
 
-#[test]
-fn exl3_zero_spark_refuses_partial_ownership_in_the_joint_planner() {
-    let fixture = exl3_snapshot();
-    let manifest = native_manifest(fixture.path());
-    let report = plan::plan(fixture.path(), &PlanOptions {
+fn check_exl3_zero_spark_refuses_partial_ownership(input: &testing::BudgetedPlanInput, manifest: &std::path::Path) {
+    let report = input.plan(&PlanOptions {
         placement: ExpertPlacement::from_spark_ranks(0), draft_ownership: Some(spec::DraftOwnership::None),
         layout: Some(layout::LayoutOptions { host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram),
-            rtx_bytes: vec![crate::placement::inventory::PRO_TOTAL_BYTES; 2], workspace_manifest: Some(manifest),
+            rtx_bytes: vec![crate::placement::inventory::PRO_TOTAL_BYTES; 2], workspace_manifest: Some(manifest.to_path_buf()),
             onboard: Some(crate::placement::OnboardSetting::Layers(0)), ..Default::default() }),
         ..Default::default()
     }).unwrap();
@@ -1812,7 +1771,8 @@ fn exl3_zero_spark_refuses_partial_ownership_in_the_joint_planner() {
 }
 
 /// Single-GPU native expert execution is unimplemented: auto onboards nothing,
-/// an explicit layer count is refused.
+/// an explicit layer count is refused, TP2 onboards cleanly, and prefill overrides
+/// stay visible without retrying on capacity failure (all sharing one NVFP4 snapshot).
 #[test]
 fn nvfp4_whole_onboarding_is_refused_with_its_missing_executor() {
     let dir = snapshot("nvfp4");
@@ -1842,6 +1802,32 @@ fn nvfp4_whole_onboarding_is_refused_with_its_missing_executor() {
     assert_eq!(two.solver_placement.as_ref().unwrap().layers.iter()
         .filter(|layer| layer.experts == crate::placement::ExpertHome::RtxTp2).count(), 2);
     assert!(!two.hints.iter().any(|hint| hint.what.contains("deprecated")));
+    for (unit, waves) in [(0, 0), (1024, 2)] {
+        let shape = crate::serving_capacity::prefill_waves::prefill_shape(4,
+            crate::plan::Family::prefill_limits(&super::STEP5),
+            crate::serving_capacity::prefill_waves::PrefillOverrides {
+                unit_rows: (unit != 0).then_some(unit), waves: (waves != 0).then_some(waves), span_rows: None,
+                reserve_rows: None,
+            }).unwrap();
+        let report = input.plan(&PlanOptions {
+            placement: ExpertPlacement::from_spark_ranks(4),
+            draft_ownership: Some(spec::DraftOwnership::None),
+            layout: Some(layout::LayoutOptions {
+                // The fixed shape must remain visible even when memory cannot admit it.
+                rtx_bytes: vec![33 << 30], pool_tokens: Some(64 << 20),
+                prefill_rows: unit, prefill_lanes: waves,
+                host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram),
+                workspace_manifest: Some(manifest.clone()),
+                ..Default::default()
+            }), ..Default::default()
+        }).unwrap();
+        assert!(!report.wip_launchable(), "a 33 GiB coordinator cannot hold an explicit 64M-token pool");
+        assert!(!report.hints.iter().any(|hint| hint.what.contains("5090")
+            || hint.what.contains("unqualified") || hint.what.contains("coordinator/Spark count")), "{:?}", report.hints);
+        assert_eq!(report.prefill_unit_rows, Some(shape.unit_rows));
+        assert_eq!(report.prefill_waves, Some(shape.waves));
+        assert_eq!(report.prefill_span_rows, Some(shape.span_rows));
+    }
 }
 
 #[test]
@@ -2049,34 +2035,40 @@ fn tp2_onboarded_layers_skip_replication_and_validate_their_exchange() {
     assert!(tp2_exchange_bytes(0, 1, Tp2Exchange::Exl3).is_err() && tp2_exchange_bytes(64, 5, Tp2Exchange::Exl3).is_err());
 }
 
-/// FP8 Step onboards TP2 on its qualified two-RTX card (fp8moe halves, BF16
-/// exchange); one RTX keeps it on the Sparks with a named reason.
+/// FP8 Step shared-snapshot contracts: TP2 onboarding with BF16 exchange, TP5 width recipe
+/// memory admission, and single-GPU joint admission with default bundled vision.
 #[test]
-fn fp8_two_rtx_onboards_tp2_halves_with_the_bf16_exchange() {
+fn fp8_shared_snapshot_onboarding_tp5_and_vision_contracts() -> anyhow::Result<()> {
     use crate::placement::ExpertHome;
     use super::admission::{tp2_exchange_bytes, Tp2Exchange, NATIVE_ONBOARDING_TWO_RTX};
     let dir = snapshot("fp8");
-    let report = report(dir.path(), 2, 96, 6, None);
-    assert!(report.wip_launchable(), "{:#?}", report.hints);
-    let solved = report.solver_placement.as_ref().unwrap();
+    let manifest = native_manifest(dir.path());
+    let input = testing::BudgetedPlanInput::open(dir.path())?;
+
+    // 1. Two-RTX TP2 onboarding with BF16 exchange; one RTX keeps experts on Sparks.
+    let tp2_report = input.plan(&PlanOptions {
+        placement: ExpertPlacement::from_spark_ranks(6),
+        draft_ownership: Some(spec::DraftOwnership::None),
+        layout: Some(layout::LayoutOptions {
+            host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram),
+            rtx_bytes: vec![crate::placement::inventory::PRO_TOTAL_BYTES; 2],
+            workspace_manifest: Some(manifest.clone()), ..Default::default()
+        }), ..Default::default()
+    })?;
+    assert!(tp2_report.wip_launchable(), "{:#?}", tp2_report.hints);
+    let solved = tp2_report.solver_placement.as_ref().unwrap();
     let onboarded = solved.layers.iter().filter(|l| l.experts == ExpertHome::RtxTp2).count();
     assert!(onboarded > 0 && solved.layers.iter().all(|l| !matches!(l.experts, ExpertHome::RtxWhole { .. })));
-    let exchange = tp2_exchange_bytes(report.prefill_unit_rows.unwrap() as usize,
-        report.prefill_waves.unwrap() as usize, Tp2Exchange::Fp8).unwrap();
+    let exchange = tp2_exchange_bytes(tp2_report.prefill_unit_rows.unwrap() as usize,
+        tp2_report.prefill_waves.unwrap() as usize, Tp2Exchange::Fp8).unwrap();
     assert!(solved.tp2.as_ref().unwrap().peak_bytes.iter().all(|&peak| peak > exchange));
     eprintln!("Step-5 FP8 2 RTX + 6 Sparks: onboard {onboarded} layers TP2, pool {}", solved.pool_tokens);
-    let one = Checkpoint::open(dir.path()).unwrap();
-    let catalog = crate::read_expert_catalog(&one.snapshot).unwrap();
-    assert_eq!(super::admission::onboarding_unavailable(&catalog, 1), Some(NATIVE_ONBOARDING_TWO_RTX));
-    assert_eq!(super::admission::onboarding_unavailable(&catalog, 2), None);
-}
+    let catalog = input.expert_catalog()?;
+    assert_eq!(super::admission::onboarding_unavailable(catalog, 1), Some(NATIVE_ONBOARDING_TWO_RTX));
+    assert_eq!(super::admission::onboarding_unavailable(catalog, 2), None);
 
-#[test]
-fn fp8_tp5_uses_width_recipe_but_still_requires_memory() {
-    let dir = snapshot("fp8");
-    let manifest = native_manifest(dir.path());
-    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
-    let options = |budget| PlanOptions {
+    // 2. TP5 uses width recipe but still requires memory.
+    let tp5_options = |budget| PlanOptions {
         placement: ExpertPlacement::from_spark_ranks(5),
         spark_budget_bytes: Some(budget),
         draft_ownership: Some(spec::DraftOwnership::None),
@@ -2087,13 +2079,38 @@ fn fp8_tp5_uses_width_recipe_but_still_requires_memory() {
             workspace_manifest: Some(manifest.clone()), ..Default::default()
         }), ..Default::default()
     };
-    let fit = input.plan(&options(192 << 30)).unwrap();
+    let fit = input.plan(&tp5_options(192 << 30))?;
     assert!(fit.fits && fit.placement_supported, "{:?}", fit.hints);
-    let small = input.plan(&options(64 << 30)).unwrap();
+    let small = input.plan(&tp5_options(64 << 30))?;
     assert!(!small.fits, "{:?}", small.hints);
     assert!(small.hints.iter().any(|hint| hint.what.contains("budget") || hint.what.contains("memory")), "{:?}", small.hints);
-    assert!(matches!(crate::plan::experts::spark_recipe("step5:nvfp4",1536,5),
+    assert!(matches!(crate::plan::experts::spark_recipe("step5:nvfp4", 1536, 5),
         Err(crate::plan::experts::SparkRecipeRefusal::MissingPackage { .. })));
+
+    // 3. Default bundled vision and native FP8 single-GPU joint admission.
+    let single_vision = input.plan(&PlanOptions {
+        placement: ExpertPlacement::from_spark_ranks(6),
+        draft_ownership: Some(spec::DraftOwnership::NativeMtp),
+        vision: MediaMode::Auto,
+        layout: Some(layout::LayoutOptions {
+            host_memory: Some(testing::SimulatedHost::raptor().host_ram),
+            rtx_bytes: vec![crate::placement::inventory::PRO_TOTAL_BYTES],
+            workspace_manifest: Some(manifest),
+            native_mtp_layers: 3,
+            step5_kv: cuteafd_core::GqaPlaneKvLayout::Fp8.into(),
+            ..Default::default()
+        }), ..Default::default()
+    })?;
+    assert!(single_vision.wip_launchable(), "fp8 1+6: {:?}", single_vision.hints);
+    let encoder = single_vision.encoder.as_ref().expect("default bundled PE encoder");
+    assert!(!matches!(encoder.kind, crate::plan::encoder::EncoderKind::Off));
+    assert!(encoder.weights > 0 && encoder.scratch > 0);
+    assert!(single_vision.memory_layout.as_ref().unwrap().devices.iter()
+        .all(|device| device.used_bytes() <= device.capacity_bytes));
+    assert_eq!(single_vision.onboard_layers, Some(0));
+    assert!(single_vision.memory_layout.as_ref().unwrap().notes.iter()
+        .any(|note| note.contains("unimplemented (#2429)")));
+    Ok(())
 }
 
 fn native_outputs_snapshot() -> tempfile::TempDir {
@@ -2281,8 +2298,10 @@ fn mc_target_views_preserve_fixed_k4_mtp_contract() -> anyhow::Result<()> {
     Ok(())
 }
 
+// Consolidated MC-with-MTP views test: reuses one generated MC snapshot for both
+// original-BF16/K8-compact MTP arena accounting and whole-FP8 core selection.
 #[test]
-fn repaired_mc_original_mtp_has_one_native_bf16_arena_charge() -> anyhow::Result<()> {
+fn mc_with_mtp_views_charge_original_bf16_and_whole_fp8_core() -> anyhow::Result<()> {
     use crate::plan::checkpoint::{CheckpointView, CoreView};
     let source = exl3_snapshot();
     let cp = Checkpoint::open(source.path())?;
@@ -2296,6 +2315,8 @@ fn repaired_mc_original_mtp_has_one_native_bf16_arena_charge() -> anyhow::Result
             .and_then(|layer| layer.parse::<usize>().ok()).is_some_and(|layer| layer >= cfg.layers));
     let dir = tempfile::tempdir()?;
     testing::write_mc_snapshot_with_mtp(dir.path(), &cp.config, &tensors, &target, &mtp);
+
+    // 1. Repaired MC original MTP has one native BF16 arena charge; expert headers stay identical across views.
     let mut original_charge = 0;
     let mut compact_charge = 0;
     let mut experts = None;
@@ -2334,92 +2355,38 @@ fn repaired_mc_original_mtp_has_one_native_bf16_arena_charge() -> anyhow::Result
     }
     assert!(original_charge > compact_charge);
     eprintln!("Step-5 MTP physical charge: K4={compact_charge}, original BF16={original_charge}, delta={}", original_charge - compact_charge);
-    Ok(())
-}
 
-#[test]
-fn mc_whole_fp8_core_selects_target_and_mtp_without_expert_conversion() -> anyhow::Result<()> {
-    use crate::plan::checkpoint::{CheckpointView,CoreView};
-    let source=exl3_snapshot();
-    let cp=Checkpoint::open(source.path())?;
-    let cfg=Config::parse(&cp)?;
-    let tensors=cp.tensors.iter().map(|t|(t.meta.name.clone(),match t.meta.dtype {
-        DType::Bf16=>"BF16",DType::F16=>"F16",DType::F32=>"F32",DType::I16=>"I16",DType::I32=>"I32",
-        _=>panic!("fixture dtype")},t.meta.shape.clone())).collect::<Vec<_>>();
-    let (mtp,target)=exl3::expected(&cfg).into_iter().partition(|(name,_)|
-        name.strip_prefix("model.layers.").and_then(|s|s.split('.').next())
-            .and_then(|s|s.parse::<usize>().ok()).is_some_and(|layer|layer>=cfg.layers));
-    let dir=tempfile::tempdir()?;
-    testing::write_mc_snapshot_with_mtp(dir.path(),&cp.config,&tensors,&target,&mtp);
-    let checkpoint=Checkpoint::open_view(&CheckpointView::select(dir.path(),CoreView::Fp8Compact)?)?;
-    let contract=coordinator::CoordinatorContract::from_checkpoint(&checkpoint)?;
-    let selected=native::NativeSelection::resolve(&contract,&cfg,2,3,2048,None)?;
-    assert!(selected.resolved.programs.iter().any(|name|name=="native_attention_n128896_k4096_m64_f32"));
-    assert!(!selected.resolved.programs.iter().any(|name|name=="native_attention_n128896_k4096_m4096_f32"));
-    let modes=(0..cfg.layers).map(|layer|if cfg.full[layer] {
-        crate::placement::LayerMode::Whole {gpu:0,ffn:crate::placement::FfnMode::Owner}
-    } else {crate::placement::LayerMode::HeadSplit}).collect::<Vec<_>>();
-    let ownership=ownership::ExecutionOwnership::new(&cfg,2,ownership::plan(&modes,0,0))?;
+    // 2. Whole FP8 core selects target and MTP without expert conversion.
+    let checkpoint = Checkpoint::open_view(&CheckpointView::select(dir.path(), CoreView::Fp8Compact)?)?;
+    let contract = coordinator::CoordinatorContract::from_checkpoint(&checkpoint)?;
+    let selected = native::NativeSelection::resolve(&contract, &cfg, 2, 3, 2048, None)?;
+    assert!(selected.resolved.programs.iter().any(|name| name == "native_attention_n128896_k4096_m64_f32"));
+    assert!(!selected.resolved.programs.iter().any(|name| name == "native_attention_n128896_k4096_m4096_f32"));
+    let modes = (0..cfg.layers).map(|layer| if cfg.full[layer] {
+        crate::placement::LayerMode::Whole { gpu: 0, ffn: crate::placement::FfnMode::Owner }
+    } else { crate::placement::LayerMode::HeadSplit }).collect::<Vec<_>>();
+    let ownership = ownership::ExecutionOwnership::new(&cfg, 2, ownership::plan(&modes, 0, 0))?;
     for rank in 0..2 {
-        let layout=coordinator::RankWeightLayout::from_contract(&contract,&cfg,rank,2,Some(&ownership))?;
-        selected.validate_layout(&layout,2048)?;
+        let layout = coordinator::RankWeightLayout::from_contract(&contract, &cfg, rank, 2, Some(&ownership))?;
+        selected.validate_layout(&layout, 2048)?;
         assert!(layout.core.is_empty());
-        assert!(!layout.operands.iter().any(|owner|owner.name.ends_with(".gate_up_proj.weight")));
+        assert!(!layout.operands.iter().any(|owner| owner.name.ends_with(".gate_up_proj.weight")));
         for owner in &layout.operands {
-            let converted=contract.fp8_tensors.contains(&owner.name);
-            assert_eq!(owner.fp8(),converted,"{}",owner.name);
-            if converted {assert_eq!(owner.allocation_bytes,owner.native_layout(rank,2)?.bytes()?);}
+            let converted = contract.fp8_tensors.contains(&owner.name);
+            assert_eq!(owner.fp8(), converted, "{}", owner.name);
+            if converted { assert_eq!(owner.allocation_bytes, owner.native_layout(rank, 2)?.bytes()?); }
         }
-        let scratch=native::projection_scratch_layout(&layout,2048,|name|!coordinator::is_vocabulary_head(name))?.unwrap();
-        assert_eq!(scratch.extents,std::collections::BTreeMap::from([("fp8",256)]));
-        assert_eq!(scratch.packed_bytes()?,256);
+        let scratch = native::projection_scratch_layout(&layout, 2048, |name| !coordinator::is_vocabulary_head(name))?.unwrap();
+        assert_eq!(scratch.extents, std::collections::BTreeMap::from([("fp8", 256)]));
+        assert_eq!(scratch.packed_bytes()?, 256);
     }
-    let predictor=coordinator::RankWeightLayout::mtp_from_contract(&checkpoint,&contract,3)?;
-    selected.validate_layout(&predictor,2048)?;
-    assert_eq!(predictor.operands.iter().filter(|owner|owner.fp8()).count(),27);
-    let requests=native::mtp_native_scratch_requests(&checkpoint,&contract,3,2048)?;
-    assert_eq!(requests,vec![256;12]);
-    assert!(checkpoint.tensors.iter().filter(|tensor|tensor.meta.name.contains(".moe.experts.")).all(|tensor|
+    let predictor = coordinator::RankWeightLayout::mtp_from_contract(&checkpoint, &contract, 3)?;
+    selected.validate_layout(&predictor, 2048)?;
+    assert_eq!(predictor.operands.iter().filter(|owner| owner.fp8()).count(), 27);
+    let requests = native::mtp_native_scratch_requests(&checkpoint, &contract, 3, 2048)?;
+    assert_eq!(requests, vec![256; 12]);
+    assert!(checkpoint.tensors.iter().filter(|tensor| tensor.meta.name.contains(".moe.experts.")).all(|tensor|
         !checkpoint.converts_to_fp8(&tensor.meta.name)));
-    Ok(())
-}
-
-#[test]
-fn default_vision_and_native_fp8_single_gpu_use_joint_admission() -> anyhow::Result<()> {
-    let emit = |name: &str, input: &testing::BudgetedPlanInput, manifest: &std::path::Path,
-        gpus: usize, sparks: usize| -> anyhow::Result<()> {
-        let report = input.plan(&PlanOptions {
-            placement: ExpertPlacement::from_spark_ranks(sparks),
-            draft_ownership: Some(spec::DraftOwnership::NativeMtp),
-            vision: MediaMode::Auto,
-            layout: Some(layout::LayoutOptions {
-                host_memory: Some(testing::SimulatedHost::raptor().host_ram),
-                rtx_bytes: vec![crate::placement::inventory::PRO_TOTAL_BYTES; gpus],
-                workspace_manifest: Some(manifest.to_path_buf()),
-                native_mtp_layers: 3,
-                step5_kv: cuteafd_core::GqaPlaneKvLayout::Fp8.into(),
-                ..Default::default()
-            }), ..Default::default()
-        })?;
-        assert!(report.wip_launchable(), "{name} {gpus}+{sparks}: {:?}", report.hints);
-        let encoder = report.encoder.as_ref().expect("default bundled PE encoder");
-        assert!(!matches!(encoder.kind, crate::plan::encoder::EncoderKind::Off));
-        assert!(encoder.weights > 0 && encoder.scratch > 0);
-        assert!(report.memory_layout.as_ref().unwrap().devices.iter()
-            .all(|device| device.used_bytes() <= device.capacity_bytes));
-        if name == "fp8" && gpus == 1 {
-            assert_eq!(report.onboard_layers, Some(0));
-            assert!(report.memory_layout.as_ref().unwrap().notes.iter()
-                .any(|note| note.contains("unimplemented (#2429)")));
-        }
-        Ok(())
-    };
-    for (kind, gpus, sparks) in [("fp8",1,6)] {
-        let dir = snapshot(kind);
-        let manifest = native_manifest(dir.path());
-        let input = testing::BudgetedPlanInput::open(dir.path())?;
-        emit(kind, &input, &manifest, gpus, sparks)?;
-    }
     Ok(())
 }
 
