@@ -98,6 +98,15 @@ pub(crate) struct ServeArgs {
     pub gqa_kv_cache: cuteafd_core::GqaKvFormat,
     #[arg(long, default_value = "fp8")]
     pub swa_kv_cache: cuteafd_core::KvPrecision,
+    /// dSpark drafter snapshot (Amazon-FMR/Ergo-dspark); absent serves without speculation.
+    #[arg(long)]
+    pub draft: Option<PathBuf>,
+    /// The drafter's paged K/V planes: `fp8` (default), `bf16` or `i8`.
+    #[arg(long, default_value = "fp8")]
+    pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
+    /// `SPECULATOR_FP8=on`: FP8 drafter body projections (fc, Markov and norms stay BF16).
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+    pub draft_fp8: bool,
     #[arg(long,action=clap::ArgAction::Set)]
     pub decode_graphs: Option<bool>,
     /// Zero-waste `*d_live_rows` decode/verify graph buckets (`auto`, `on`, `off`).
@@ -226,12 +235,17 @@ impl ServeArgs {
         }
         ensure!(
             self.prefix.prefix_partial == Toggle::Off && !self.prefix.mimo_prefix_draft,
-            "Ergo requires exact prefix without neural draft state"
+            "Ergo requires exact prefix frontiers (draft pages attach through the drafter)"
         );
         ensure!(
             self.draft_length.draft_context_window == 0,
-            "Ergo has no speculator draft context window"
+            "Ergo's dSpark drafter keeps its checkpoint window; DRAFT_CONTEXT_WINDOW does not apply"
         );
+        ensure!(
+            self.draft.is_some() || (self.draft_kv_cache == cuteafd_core::GqaPlaneKvLayout::Fp8 && !self.draft_fp8),
+            "--draft-kv-cache and --draft-fp8 need a --draft drafter"
+        );
+        self.draft_length.report_inactive(self.draft.is_some());
         ensure!(
             self.token_select == SelectPlacement::Device,
             "Ergo device selector required"
@@ -396,6 +410,7 @@ pub(super) struct RuntimeRequest<'a> {
     pub embed_placement: Option<EmbedPlacement>,
     pub mark_slots: Option<usize>,
     pub device_sampling: bool,
+    pub draft: Option<super::draft::DraftArgs<'a>>,
 }
 
 #[derive(Clone, Copy)]
@@ -443,6 +458,11 @@ fn start(
         embed_placement: args.embed_placement,
         mark_slots: None,
         device_sampling: true,
+        draft: args.draft.as_deref().map(|snapshot| super::draft::DraftArgs {
+            snapshot,
+            kv_cache: args.draft_kv_cache,
+            fp8: args.draft_fp8,
+        }),
     };
     with_runtime(
         input,
@@ -483,6 +503,7 @@ fn start(
                 policies,
                 graphs,
                 kv,
+                args.draft.is_some().then_some((args.draft_kv_cache, args.draft_fp8)),
             );
             let last = devices.last().copied().context("Ergo scheduler device")?;
             last.run(|| {
@@ -494,6 +515,7 @@ fn start(
                     args.max_sequences,
                     eos,
                     &prefix,
+                    args.draft_length,
                     args.decode_share,
                     args.loop_abort.config(),
                     args.token_select,
@@ -719,15 +741,31 @@ pub(super) fn with_runtime<T>(
     );
     let cache = ErgoCacheLayout::with_formats(&cfg, gpus, kv.full, kv.sliding)?;
     let ctx = fit::serving_context(cfg.max_position as u64, req.max_context.map(|n| n as u64));
+    // The drafter's exact owners, charged once on the head rank before any allocation.
+    let draft_owners = req
+        .draft
+        .map(|draft| {
+            fit::draft::DraftOwners::from_snapshot(draft.snapshot, &cfg, fit::draft::DraftRequest {
+                gpus,
+                slots: req.max_sequences,
+                sms: inventory.gpus[gpus - 1].sms as usize,
+                context,
+                unit_rows: unit,
+                waves,
+                decode_rows: decode as usize,
+                kv_cache: draft.kv_cache,
+                fp8: draft.fp8,
+            })
+            .context("Ergo dSpark drafter refused (SPECULATOR=off serves without it)")
+        })
+        .transpose()?;
     let mut facts = PoolFacts::new(ctx, req.pool_tokens, fit::PAGE_ROWS);
-    facts.memory = cache
-        .geometry
-        .ranks
-        .iter()
+    facts.memory = fit::draft::pool_unit_bytes(&cache, draft_owners.as_ref())
+        .into_iter()
         .zip(&card_bytes)
-        .map(|(rank, &available_bytes)| PoolMemory {
+        .map(|(bytes_per_unit, &available_bytes)| PoolMemory {
             available_bytes,
-            bytes_per_unit: rank.persistent_unit_bytes,
+            bytes_per_unit,
         })
         .collect();
     let pool = placement::prepare_pool(facts)?;
@@ -785,7 +823,7 @@ pub(super) fn with_runtime<T>(
         graph_programs: graph_programs.as_deref(),
         graph_physical_sms: Some(graph_physical_sms),
         target_mount,
-        draft: None,
+        draft: draft_owners.clone(),
     }
     .prepare()?;
     let admitted = prepared.admit(fit::production_request(
@@ -969,6 +1007,30 @@ pub(super) fn with_runtime<T>(
         .filter(|a| a.id.starts_with("selector."))
         .cloned()
         .collect::<Vec<_>>();
+    let (drafter, mounted_draft) = match (req.draft, &draft_owners) {
+        (Some(args), Some(owners)) => {
+            let home = devices[gpus - 1];
+            let embedding = &ranks[0];
+            let config = cuteafd_loader::formats::block_dspark::BlockDsparkConfig::read(args.snapshot)?;
+            let table = embedding.weights.embedding.as_ref().context("Ergo embedding owner absent")?.buffer();
+            let row_bytes = cfg.hidden * 4;
+            let mut row = vec![0u8; row_bytes];
+            embedding.stream.copy_d2h(&mut row, crate::shared::prefix::view(table,
+                config.mask_token as usize * row_bytes, row_bytes)?)?;
+            let stream = ranks[gpus - 1].stream.raw;
+            let drafter = super::draft::load(&library, &programs[gpus - 1], home, stream, args, owners,
+                req.max_sequences, context, usize::try_from(admitted.placement.pool_tokens)?,
+                super::draft::mask_row(&row)?)?;
+            let draft_rows = super::draft::draft_batch(req.max_sequences) * config.block;
+            let mounted = super::draft::MountedDraft {
+                taps: super::draft::TapOwners::allocate(home, stream, cfg.hidden, unit, waves, decode as usize)?,
+                input: super::draft::InputOwners::allocate(devices[0], home, draft_rows, cfg.hidden)?,
+            };
+            (Some(std::rc::Rc::new(drafter)), Some(mounted))
+        }
+        (None, None) => (None, None),
+        _ => anyhow::bail!("Ergo drafter request and admitted owners differ"),
+    };
     let mut executor = Mounted::mount(
         &programs,
         &cfg,
@@ -985,6 +1047,7 @@ pub(super) fn with_runtime<T>(
         graphs.then(|| policies.clone()),
         selector_owners,
         is_exl3,
+        mounted_draft,
     )?;
     executor.resolve_live_rows(req.decode_graph_buckets, is_exl3)?;
     executor.prewarm_graphs()?;
@@ -1006,7 +1069,9 @@ pub(super) fn with_runtime<T>(
             "prefill_span_rows": prefill.span_rows,
         }))?;
     }
-    let adapter = scheduler::Adapter::new(&cfg, &caches, readers, executor, shape, req.packing)?;
+    let adapter = scheduler::Adapter::new(&cfg, &caches, readers, executor, shape, req.packing,
+        drafter.map(|drafter| (drafter.clone() as std::rc::Rc<dyn super::draft::Drafter + '_>,
+            super::prefix::PrefixDrafter::dspark(&drafter))))?;
     let _ = req.snapshot;
     body(
         &cfg,
@@ -1048,6 +1113,7 @@ fn publish_resolved_settings(
     policies: &[cuteafd_loader::placement::graph_reserve::Resolved],
     graphs: bool,
     kv: ErgoKvFormats,
+    draft: Option<(cuteafd_core::GqaPlaneKvLayout, bool)>,
 ) {
     let graph_reserve = if !graphs || policies.is_empty() {
         "0".to_string()
@@ -1069,7 +1135,9 @@ fn publish_resolved_settings(
         .value("max-sequences", shape.slots)
         .value("gqa-kv-cache", kv.full.label())
         .value("swa-kv-cache", kv.sliding.label())
-        .value("draft-mode", "no speculation")
+        .value("draft-mode", if draft.is_some() { "dspark" } else { "no speculation" })
+        .value("draft-kv-cache", draft.map_or("off", |(kv, _)| kv.label()))
+        .value("draft-fp8", draft.is_some_and(|(_, fp8)| fp8))
         .publish();
 }
 
@@ -1386,6 +1454,30 @@ mod tests {
         Ok(())
     }
 
+    /// The launcher's dSpark flags (SPECULATOR=dspark, DRAFT_KV_CACHE, SPECULATOR_FP8)
+    /// parse and validate; drafter options without a drafter refuse.
+    #[test]
+    fn drafter_flags_parse_and_refuse_without_a_drafter() -> Result<()> {
+        use clap::Parser;
+        let base = ["serve-ergo", "--snapshot", "/fixture", "--native-lib", "/native"];
+        let parse = |extra: &[&str]| Cmd::try_parse_from(base.iter().chain(extra).copied()).map(|cmd| cmd.args);
+        let off = parse(&[])?;
+        assert_eq!((off.draft.as_deref(), off.draft_kv_cache, off.draft_fp8),
+            (None, cuteafd_core::GqaPlaneKvLayout::Fp8, false));
+        off.validate()?;
+        for kv in ["fp8", "bf16", "i8"] {
+            let on = parse(&["--draft", "/draft", "--draft-kv-cache", kv, "--draft-fp8", "true",
+                "--draft-policy", "history"])?;
+            assert_eq!(on.draft.as_deref(), Some(Path::new("/draft")));
+            assert!(on.draft_fp8);
+            on.validate()?;
+        }
+        assert!(parse(&["--draft-kv-cache", "bf16"])?.validate().is_err());
+        assert!(parse(&["--draft-fp8", "true"])?.validate().is_err());
+        assert!(parse(&["--draft", "/draft", "--draft-kv-cache", "i4"]).is_err());
+        Ok(())
+    }
+
     #[test]
     fn startup_seam_publishes_all_resolved_settings() -> Result<()> {
         use clap::Parser;
@@ -1438,6 +1530,7 @@ mod tests {
                 &policies,
                 args.decode_graphs(),
                 kv,
+                None,
             );
             Ok(())
         })?;

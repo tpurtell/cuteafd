@@ -2,13 +2,20 @@
 //! admitted depth-three prefill pipeline. Native rank owners supply execution
 //! hooks; the scheduler never chooses placements or duplicates request logic.
 pub(crate) use super::prefix::Placement;
-use super::prefix::{ErgoPrefix, RankCache};
+use super::{
+    draft::{Drafter, TapPlane, draft_batch},
+    prefix::{ErgoPrefix, RankCache},
+};
 use crate::shared::{
     prefill_packing::{self, Limits, MemberOutcome, PackingMode},
     prefill_pipeline::{self, FfnRoute, PrefillHooks, Unit},
     prefix::{HostCopyEngine, PrefixArgs, Reader},
     probe,
     qwen::{Encoder, scheduler as common},
+    speculation::{
+        dflash::{ContextRow, DraftSeq, TargetHead},
+        target::HiddenTap,
+    },
     token_io::{DeviceLogits, SelectPlacement, TokenSelector},
 };
 use anyhow::{Context, Result, ensure};
@@ -24,8 +31,10 @@ use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader::families::ergo::{ErgoConfig, cache::SWA_RING_STEP, lane::MAX_DECODE_ROWS};
 use std::{
     cell::RefCell,
+    ffi::c_void,
     ops::Range,
     path::Path,
+    rc::Rc,
     sync::{Arc, Mutex},
 };
 
@@ -78,7 +87,7 @@ pub(crate) trait Execution<'a> {
     fn packed_limits(&self) -> Limits;
     fn prefill_packed(
         &mut self,
-        sequences: &mut [common::PrefillSeq<'_, Placement, NoDraft>],
+        sequences: &mut [common::PrefillSeq<'_, Placement, DraftState>],
         on_logits: &mut dyn FnMut(usize, DeviceLogits) -> MemberOutcome,
     ) -> Result<Vec<Result<()>>>;
     fn verify(
@@ -88,16 +97,50 @@ pub(crate) trait Execution<'a> {
     ) -> Result<DeviceLogits>;
     /// Verify writes future rows into admitted rollback storage. The committed
     /// frontier advances only after the shared LaneCommit accepts kept rows.
-    fn accept(&mut self, verified: &[common::Verified<'_, Placement, NoDraft, ()>]) -> Result<()>;
+    fn accept(&mut self, verified: &[common::Verified<'_, Placement, DraftState, ()>]) -> Result<()>;
     fn complete(&mut self) -> Result<()>;
+    /// The `LayerExit` taps `plane`'s last pass wrote, on the drafter's stream.
+    fn draft_taps(&self, plane: TapPlane) -> Result<Vec<HiddenTap>>;
+    /// Embed draft input `ids` into BF16 rows `dst` on the drafter's `stream`.
+    fn draft_input(&self, ids: &[u32], dst: cuteafd_ffi::CuteafdDeviceBuffer, stream: *mut c_void) -> Result<()>;
+    /// Ergo's own vocabulary head over BF16 draft rows, in admitted head spans.
+    fn draft_head(&self, hidden: *const c_void, logits: *mut f32, rows: usize, stream: *mut c_void) -> Result<()>;
 }
+/// A request's draft continuation: the next anchor and the confidence head's
+/// scores of its current proposal. Without a drafter the anchor stays unset.
 #[derive(Default)]
-pub(crate) struct NoDraft;
-impl common::DraftState for NoDraft {
+pub(crate) struct DraftState {
+    anchor: Option<u32>,
+    confidence: Vec<f32>,
+}
+impl common::DraftState for DraftState {
     fn pending_rows(&self) -> usize {
-        0
+        usize::from(self.anchor.is_some())
     }
-    fn close(&mut self, _: u32) {}
+    fn close(&mut self, token: u32) {
+        self.anchor = Some(token);
+    }
+    /// A restored frontier has no continuation until its next prefill or step.
+    fn restored(&mut self, _: usize) {
+        self.anchor = None;
+        self.confidence.clear();
+    }
+}
+
+/// Committed rows `[0, n)` of each verified sequence, `n` its kept count:
+/// rejected rows' taps are dropped.
+fn kept_rows(verified: &[common::Verified<'_, Placement, DraftState, ()>]) -> Vec<ContextRow> {
+    verified
+        .iter()
+        .flat_map(|v| {
+            let kept = v.kept.map_or(0, |(n, _)| n);
+            (0..kept).map(move |offset| ContextRow {
+                tap_row: v.first_row + offset,
+                slot: v.placement.slot,
+                position: v.start + offset,
+            })
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -172,10 +215,11 @@ fn validate_append(pool: &RefPagePool, p: &Placement, rows: usize) -> Result<()>
 }
 
 fn validate_packed_sequences(
-    sequences: &[common::PrefillSeq<'_, Placement, NoDraft>],
+    sequences: &[common::PrefillSeq<'_, Placement, DraftState>],
     pool: &RefPagePool,
     slots: usize,
     limits: &Limits,
+    drafted: bool,
 ) -> Result<Vec<prefill_packing::Segment>> {
     ensure!(
         !sequences.is_empty() && sequences.len() <= slots,
@@ -185,7 +229,7 @@ fn validate_packed_sequences(
     let mut chunks = Vec::with_capacity(sequences.len());
     for s in sequences {
         ensure!(
-            !s.neural && s.start == s.placement.len,
+            (drafted || !s.neural) && s.start == s.placement.len,
             "Ergo packed submission frontier or neural state invalid"
         );
         ensure!(
@@ -206,6 +250,7 @@ enum PrefillSink<'s> {
 
 struct Hooks<'a, 'e, 'p, 's, E: Execution<'a>> {
     execution: &'e mut E,
+    drafter: Option<&'p (dyn Drafter + 'a)>,
     placement: &'p Placement,
     tokens: &'p [u32],
     logit_rows: usize,
@@ -237,6 +282,20 @@ impl<'a, E: Execution<'a>> PrefillHooks for Hooks<'a, '_, '_, '_, E> {
     }
     fn end_unit(&mut self, unit: &Unit) -> Result<()> {
         self.execution.end_unit(unit)?;
+        // The unit's taps follow its last tapped layer on the drafter's stream;
+        // its wave's next unit is enqueued after this append (stream order).
+        if let Some(drafter) = self.drafter {
+            let taps = self.execution.draft_taps(TapPlane::Prefill(unit.slot))?;
+            let start = self.placement.len + unit.rows.start;
+            let rows: Vec<_> = (0..unit.rows.len())
+                .map(|tap_row| ContextRow {
+                    tap_row,
+                    slot: self.placement.slot,
+                    position: start + tap_row,
+                })
+                .collect();
+            drafter.append(&taps, &rows)?;
+        }
         // Score the requested suffix (not all context rows) while this unit's
         // hidden span is still live. The native head handles at most `decode_rows` rows.
         let first = (self.tokens.len() - self.logit_rows).max(unit.rows.start);
@@ -297,6 +356,9 @@ fn exact_packed_cap(mode: PackingMode) -> Option<usize> {
 }
 
 pub(crate) struct Adapter<'r, 'a, E: Execution<'a>> {
+    /// Dropped before the execution: the drafter drains on the head rank's stream.
+    drafter: Option<Rc<dyn Drafter + 'a>>,
+    prefix_drafter: Option<super::prefix::PrefixDrafter<'a>>,
     cfg: &'r ErgoConfig,
     caches: &'r [RankCache<'a>],
     readers: Vec<Vec<Reader>>,
@@ -318,8 +380,10 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
         execution: E,
         shape: Shape,
         packing: PackingMode,
+        drafter: Option<(Rc<dyn Drafter + 'a>, super::prefix::PrefixDrafter<'a>)>,
     ) -> Result<Self> {
         shape.validate()?;
+        let (drafter, prefix_drafter) = drafter.unzip();
         ensure!(
             (1..=2).contains(&caches.len()) && readers.len() == caches.len(),
             "Ergo adapter rank/stream owner geometry"
@@ -329,6 +393,8 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
             exact_packed_cap(packing).unwrap_or(shape.unit_rows),
         );
         Ok(Self {
+            drafter,
+            prefix_drafter,
             cfg,
             caches,
             readers,
@@ -395,6 +461,7 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
         let logits = self.submit(|execution| {
             let mut hooks = Hooks {
                 execution,
+                drafter: self.drafter.as_deref(),
                 placement: p,
                 tokens,
                 logit_rows,
@@ -453,6 +520,18 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
                 "Ergo verify exceeds sequence rollback/pages/context"
             );
         }
+        // An eager append commits every row with no accept after it.
+        let mut committed = Vec::new();
+        if eager && self.drafter.is_some() {
+            for (p, tokens) in sequences.iter() {
+                let first = committed.len();
+                committed.extend((0..tokens.len()).map(|offset| ContextRow {
+                    tap_row: first + offset,
+                    slot: p.slot,
+                    position: p.len + offset,
+                }));
+            }
+        }
         let logits = self.submit(|e| {
             let mode = if eager {
                 VerifyMode::Score
@@ -466,6 +545,9 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
             if !speculative {
                 e.complete()?;
             }
+            if let Some(drafter) = self.drafter.as_deref().filter(|_| !committed.is_empty()) {
+                drafter.append(&e.draft_taps(TapPlane::Decode)?, &committed)?;
+            }
             Ok(out)
         })?;
         if !speculative {
@@ -476,9 +558,67 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
         Ok(Some(logits))
     }
 }
+impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
+    /// Draft steps chunked at the admitted draft batch `min(CONCURRENCY, 16)`,
+    /// each over Ergo's embedding input and its own vocabulary head.
+    fn draft_steps(
+        &self,
+        sequences: &mut [common::DraftSeq<'_, Placement, DraftState>],
+        timing: &mut common::DraftTiming,
+    ) -> Result<Vec<Vec<u32>>> {
+        let drafter = self.drafter.as_deref().context("Ergo serves no drafter")?;
+        let mut proposed = vec![Vec::new(); sequences.len()];
+        for sequence in sequences.iter_mut() {
+            sequence.seq.confidence.clear();
+        }
+        let selected: Vec<(usize, usize)> = sequences
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.depth > 0)
+            .map(|(index, s)| (index, s.depth))
+            .collect();
+        if selected.is_empty() {
+            return Ok(proposed);
+        }
+        let started = std::time::Instant::now();
+        for chunk in selected.chunks(draft_batch(self.shape.slots)) {
+            let rows = chunk
+                .iter()
+                .map(|&(index, _)| {
+                    let s = &sequences[index];
+                    Ok(DraftSeq {
+                        slot: s.placement.slot,
+                        anchor: s.seq.anchor.context("Ergo draft has no anchor")?,
+                        position: s.placement.len,
+                        valid_from: 0,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let drafts = self.submit(|e| {
+                let e = &*e;
+                drafter.draft(
+                    &rows,
+                    &|ids, dst, stream| e.draft_input(ids, dst, stream),
+                    TargetHead::Launch(Box::new(|hidden, logits, rows, stream| {
+                        e.draft_head(hidden, logits, rows, stream)
+                    })),
+                )
+            })?;
+            ensure!(drafts.len() == chunk.len(), "Ergo draft step returned {} of {} sequences",
+                drafts.len(), chunk.len());
+            for (&(index, depth), draft) in chunk.iter().zip(drafts) {
+                proposed[index] = draft.tokens.into_iter().take(depth).collect();
+                sequences[index].seq.confidence = draft.confidence;
+            }
+        }
+        timing.steps += 1;
+        timing.seconds += started.elapsed().as_secs_f64();
+        Ok(proposed)
+    }
+}
 impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
     type Placement = Placement;
-    type Draft = NoDraft;
+    type Draft = DraftState;
     type History = ();
     type Coordinates = ();
     type Encoder = Encoder;
@@ -525,6 +665,7 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
             lanes,
             self.shape.context,
             self.shape.host_prefix_bytes,
+            self.prefix_drafter.clone(),
         )
     }
     fn prepare(
@@ -646,8 +787,36 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
         let limits = self
             .checked_packed_limits()?
             .context("Ergo packed limits missing")?;
-        validate_packed_sequences(sequences, pool, self.shape.slots, &limits)?;
-        self.submit(|e| e.prefill_packed(sequences, on_logits))
+        let segments = validate_packed_sequences(
+            sequences,
+            pool,
+            self.shape.slots,
+            &limits,
+            self.drafter.is_some(),
+        )?;
+        let outcomes = self.submit(|e| {
+            let outcomes = e.prefill_packed(sequences, on_logits)?;
+            if let Some(drafter) = self.drafter.as_deref() {
+                // Each member's own rows and positions, from its packed segment.
+                let rows: Vec<_> = sequences
+                    .iter()
+                    .zip(&segments)
+                    .flat_map(|(s, segment)| {
+                        (0..segment.rows).map(move |offset| ContextRow {
+                            tap_row: segment.first + offset,
+                            slot: s.placement.slot,
+                            position: s.start + offset,
+                        })
+                    })
+                    .collect();
+                drafter.append(&e.draft_taps(TapPlane::Prefill(0))?, &rows)?;
+            }
+            Ok(outcomes)
+        })?;
+        for s in sequences.iter_mut().filter(|s| s.neural) {
+            s.draft.anchor = s.next;
+        }
+        Ok(outcomes)
     }
     fn verify_device(
         &self,
@@ -686,38 +855,67 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
             move || serde_json::json!({"kind":"ergo_gqa_swa512_full","rows":rows,"contexts":contexts}),
         )
     }
-    // No neural Ergo drafter is in the checkpoint contract. Refuse an
-    // accidental neural scheduler call; this is not a silent draft fallback.
+    fn restore_draft(
+        &self,
+        p: &Placement,
+        frontier: usize,
+        _: &[u32],
+        draft: &mut DraftState,
+    ) -> Result<()> {
+        ensure!(p.len == frontier, "Ergo draft restore frontier differs from the placement");
+        common::DraftState::restored(draft, frontier);
+        Ok(())
+    }
     fn prefill_draft(
         &self,
         _: &Placement,
         _: usize,
         _: &[u32],
-        _: Option<u32>,
-        _: &mut NoDraft,
+        next: Option<u32>,
+        draft: &mut DraftState,
     ) -> Result<()> {
-        anyhow::bail!("Ergo has no admitted neural drafter")
+        ensure!(self.drafter.is_some(), "Ergo serves no drafter");
+        draft.anchor = next;
+        Ok(())
     }
     fn draft(
         &self,
-        _: &mut [common::DraftSeq<'_, Placement, NoDraft>],
-        _: &mut common::DraftTiming,
+        sequences: &mut [common::DraftSeq<'_, Placement, DraftState>],
+        timing: &mut common::DraftTiming,
         _: &mut TokenSelector<'_>,
     ) -> Result<Vec<Vec<u32>>> {
-        anyhow::bail!("Ergo has no admitted neural drafter")
+        self.draft_steps(sequences, timing)
+    }
+    /// dSpark's trained confidence head (one sigmoid per drafted position).
+    fn draft_head_kind(&self) -> cuteafd_core::HeadScore {
+        if self.drafter.is_some() {
+            cuteafd_core::HeadScore::Probability
+        } else {
+            cuteafd_core::HeadScore::None
+        }
+    }
+    fn draft_head<'d>(&self, draft: &'d DraftState) -> Option<&'d [f32]> {
+        self.drafter.as_ref().map(|_| draft.confidence.as_slice())
     }
     fn accept(
         &self,
-        verified: &mut [common::Verified<'_, Placement, NoDraft, ()>],
+        verified: &mut [common::Verified<'_, Placement, DraftState, ()>],
         spec: bool,
     ) -> Result<()> {
-        if spec {
-            for v in verified.iter() {
-                ensure!(
-                    v.kept.is_none_or(|(n, _)| n <= v.rows.len()),
-                    "Ergo keep extent differs from verify"
-                );
+        for v in verified.iter() {
+            ensure!(
+                v.kept.is_none_or(|(n, _)| n <= v.rows.len()),
+                "Ergo keep extent differs from verify"
+            );
+        }
+        // The kept rows reach the draft context first, then the rollback accept.
+        if let Some(drafter) = self.drafter.as_deref() {
+            let rows = kept_rows(verified);
+            if !rows.is_empty() {
+                self.submit(|e| drafter.append(&e.draft_taps(TapPlane::Decode)?, &rows))?;
             }
+        }
+        if spec {
             self.submit(|e| {
                 e.accept(verified)?;
                 e.complete()
@@ -725,11 +923,20 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
         }
         for v in verified.iter_mut() {
             v.placement.len = v.start + v.kept.map_or(0, |(n, _)| n);
+            if self.drafter.is_some() {
+                if let Some((_, token)) = v.kept {
+                    v.seq.anchor = Some(token);
+                }
+            }
         }
         Ok(())
     }
     fn cancel(&self, p: &Placement) -> Result<()> {
-        self.submit(|e| e.cancel(p))
+        self.submit(|e| e.cancel(p))?;
+        if let Some(drafter) = self.drafter.as_deref() {
+            drafter.discard(p.slot)?;
+        }
+        Ok(())
     }
 }
 
@@ -770,6 +977,7 @@ pub(crate) fn schedule<'a, E: Execution<'a>>(
     max_sequences: usize,
     eos: Vec<u32>,
     prefix: &PrefixArgs,
+    draft_length: crate::shared::draft::length::DraftLength,
     decode_share: crate::shared::prefill_share::DecodeShareArgs,
     loop_abort: crate::shared::loop_abort::LoopAbortConfig,
     select: SelectPlacement,
@@ -784,8 +992,11 @@ pub(crate) fn schedule<'a, E: Execution<'a>>(
         receive,
         stats,
         max_sequences,
-        common::Drafts::None,
-        crate::shared::draft::length::DraftLength::default(),
+        match adapter.drafter.as_deref() {
+            Some(drafter) => common::Drafts::Neural { depth: drafter.depth() },
+            None => common::Drafts::None,
+        },
+        draft_length,
         eos,
         decode_share,
         prefix,
@@ -873,8 +1084,8 @@ mod tests {
             max_context: 1024,
             taps: None,
         };
-        let mut d0 = NoDraft;
-        let mut d1 = NoDraft;
+        let mut d0 = DraftState::default();
+        let mut d1 = DraftState::default();
         let t_a = vec![1u32; 40];
         let t_b = vec![2u32; 50];
         let mut seqs = [
@@ -895,25 +1106,27 @@ mod tests {
                 neural: false,
             },
         ];
-        let segs = validate_packed_sequences(&seqs, &pool, 4, &limits)?;
+        let segs = validate_packed_sequences(&seqs, &pool, 4, &limits, false)?;
         assert_eq!(segs.len(), 2);
         assert_eq!((segs[0].first, segs[0].rows), (0, 40));
         assert_eq!((segs[1].first, segs[1].rows), (40, 50));
 
         // Reject empty, aliased slots, frontier mismatch, neural drafter, or exceeded row budget.
-        assert!(validate_packed_sequences(&[], &pool, 4, &limits).is_err());
+        assert!(validate_packed_sequences(&[], &pool, 4, &limits, false).is_err());
         seqs[1].placement.slot = 0;
-        assert!(validate_packed_sequences(&seqs, &pool, 4, &limits).is_err());
+        assert!(validate_packed_sequences(&seqs, &pool, 4, &limits, false).is_err());
         seqs[1].placement.slot = 1;
         seqs[1].start = 11;
-        assert!(validate_packed_sequences(&seqs, &pool, 4, &limits).is_err());
+        assert!(validate_packed_sequences(&seqs, &pool, 4, &limits, false).is_err());
         seqs[1].start = 10;
         seqs[1].neural = true;
-        assert!(validate_packed_sequences(&seqs, &pool, 4, &limits).is_err());
+        assert!(validate_packed_sequences(&seqs, &pool, 4, &limits, false).is_err());
+        // A drafted launch packs neural members; each keeps its own rows.
+        assert_eq!(validate_packed_sequences(&seqs, &pool, 4, &limits, true)?.len(), 2);
         seqs[1].neural = false;
         let huge = vec![3u32; 90];
         seqs[1].tokens = &huge;
-        assert!(validate_packed_sequences(&seqs, &pool, 4, &limits).is_err());
+        assert!(validate_packed_sequences(&seqs, &pool, 4, &limits, false).is_err());
         Ok(())
     }
 
@@ -991,7 +1204,7 @@ mod tests {
             pages: pool.alloc(2)?,
             len: 0,
         };
-        let (mut d0, mut d1) = (NoDraft, NoDraft);
+        let (mut d0, mut d1) = (DraftState::default(), DraftState::default());
         let (t_a, t_b) = (vec![1u32; 40], vec![2u32; 50]);
         let seqs = [
             common::PrefillSeq {
@@ -1018,15 +1231,15 @@ mod tests {
             taps: None,
         };
         assert_eq!(
-            validate_packed_sequences(&seqs, &pool, 4, &admitted)?.len(),
+            validate_packed_sequences(&seqs, &pool, 4, &admitted, false)?.len(),
             2
         );
         let exact = Limits {
             rows: exact_packed_cap(PackingMode::Exact).unwrap(),
             ..admitted
         };
-        assert!(validate_packed_sequences(&seqs, &pool, 4, &exact).is_err());
-        assert!(validate_packed_sequences(&seqs[..1], &pool, 4, &exact).is_err());
+        assert!(validate_packed_sequences(&seqs, &pool, 4, &exact, false).is_err());
+        assert!(validate_packed_sequences(&seqs[..1], &pool, 4, &exact, false).is_err());
         Ok(())
     }
 
@@ -1102,7 +1315,7 @@ mod tests {
         }
         fn prefill_packed(
             &mut self,
-            sequences: &mut [common::PrefillSeq<'_, Placement, NoDraft>],
+            sequences: &mut [common::PrefillSeq<'_, Placement, DraftState>],
             on_logits: &mut dyn FnMut(usize, DeviceLogits) -> MemberOutcome,
         ) -> Result<Vec<Result<()>>> {
             (0..sequences.len())
@@ -1129,11 +1342,20 @@ mod tests {
         ) -> Result<DeviceLogits> {
             unreachable!()
         }
-        fn accept(&mut self, _: &[common::Verified<'_, Placement, NoDraft, ()>]) -> Result<()> {
+        fn accept(&mut self, _: &[common::Verified<'_, Placement, DraftState, ()>]) -> Result<()> {
             unreachable!()
         }
         fn complete(&mut self) -> Result<()> {
             Ok(())
+        }
+        fn draft_taps(&self, _: TapPlane) -> Result<Vec<HiddenTap>> {
+            unreachable!()
+        }
+        fn draft_input(&self, _: &[u32], _: cuteafd_ffi::CuteafdDeviceBuffer, _: *mut c_void) -> Result<()> {
+            unreachable!()
+        }
+        fn draft_head(&self, _: *const c_void, _: *mut f32, _: usize, _: *mut c_void) -> Result<()> {
+            unreachable!()
         }
     }
 
@@ -1156,6 +1378,8 @@ mod tests {
         };
         shape.validate()?;
         let adapter = Adapter {
+            drafter: None,
+            prefix_drafter: None,
             cfg: &cfg,
             caches: &[],
             readers: vec![],
@@ -1179,7 +1403,7 @@ mod tests {
             pages: pool.alloc(1)?,
             len: 0,
         };
-        let (mut d0, mut d1) = (NoDraft, NoDraft);
+        let (mut d0, mut d1) = (DraftState::default(), DraftState::default());
         let (t_a, t_b) = (vec![1u32; 40], vec![2u32; 50]);
         let mut seqs = [
             common::PrefillSeq {
@@ -1210,4 +1434,226 @@ mod tests {
         assert_eq!((read, adapter.execution.borrow().heads), (2, 2));
         Ok(())
     }
+
+    /// The drafter seen by the hooks: what it appended, from which tap owner.
+    #[derive(Default)]
+    struct Log {
+        calls: RefCell<Vec<String>>,
+        appended: RefCell<Vec<(usize, Vec<(usize, usize, usize)>)>>,
+        drafted: RefCell<Vec<Vec<(usize, u32, usize)>>>,
+    }
+    struct Recorder(Rc<Log>);
+    impl Drafter for Recorder {
+        fn append(&self, taps: &[HiddenTap], rows: &[ContextRow]) -> Result<()> {
+            self.0.calls.borrow_mut().push("append".into());
+            self.0.appended.borrow_mut().push((taps[0].ptr as usize,
+                rows.iter().map(|r| (r.tap_row, r.slot, r.position)).collect()));
+            Ok(())
+        }
+        fn draft(&self, sequences: &[DraftSeq], _: &crate::shared::speculation::dflash::InputLaunch<'_>,
+            _: TargetHead<'_>) -> Result<Vec<crate::shared::speculation::dflash::Draft>> {
+            self.0.drafted.borrow_mut().push(sequences.iter().map(|s| (s.slot, s.anchor, s.position)).collect());
+            Ok(sequences.iter().map(|s| crate::shared::speculation::dflash::Draft {
+                tokens: (0..8).map(|i| s.anchor + i).collect(), features: Vec::new(), confidence: vec![0.5; 8] })
+                .collect())
+        }
+        fn discard(&self, slot: usize) -> Result<()> {
+            self.0.calls.borrow_mut().push(format!("discard {slot}"));
+            Ok(())
+        }
+        fn depth(&self) -> usize {
+            8
+        }
+    }
+    /// Tap owners are told apart by pointer: 1 is decode, 100 + w prefill wave w.
+    struct Drafted<'a> {
+        library: &'a NativeLibrary,
+        log: Rc<Log>,
+    }
+    impl<'a> Execution<'a> for Drafted<'a> {
+        type Ticket = ();
+        fn library(&self) -> &'a NativeLibrary { self.library }
+        fn require_live(&self) -> Result<()> { Ok(()) }
+        fn shutdown(&mut self) -> Result<()> { Ok(()) }
+        fn cancel(&mut self, _: &Placement) -> Result<()> {
+            self.log.calls.borrow_mut().push("cancel".into());
+            Ok(())
+        }
+        fn selector_ready(&mut self, _: &mut TokenSelector<'a>) -> Result<()> { unreachable!() }
+        fn route(&self, _: usize) -> FfnRoute { unreachable!() }
+        fn verify_bucket_rows(&self, rows: usize) -> usize { rows }
+        fn verify_explore_bucket(&self, _: usize) -> Option<usize> { None }
+        fn coverage(&self) -> Option<std::rc::Rc<crate::shared::decode_graph::census::LaunchCoverage>> { None }
+        fn begin_prefill_unit(&mut self, _: &Unit, _: &Placement, _: &[u32]) -> Result<()> { unreachable!() }
+        fn attention(&mut self, _: usize, _: &Unit) -> Result<()> { unreachable!() }
+        fn local_ffn(&mut self, _: usize, _: &Unit) -> Result<()> { unreachable!() }
+        fn send_experts(&mut self, _: usize, _: &Unit) -> Result<()> { unreachable!() }
+        fn land_experts(&mut self, _: usize, _: &Unit, _: ()) -> Result<()> { unreachable!() }
+        fn end_unit(&mut self, _: &Unit) -> Result<()> { unreachable!() }
+        fn head(&mut self, _: &Unit, _: Range<usize>) -> Result<DeviceLogits> { unreachable!() }
+        fn commit_unit(&mut self, _: &Unit) -> Result<()> { unreachable!() }
+        fn packed_limits(&self) -> Limits {
+            Limits { rows: 128, chunk_rows: 128, max_context: 1024, taps: None }
+        }
+        fn prefill_packed(
+            &mut self,
+            sequences: &mut [common::PrefillSeq<'_, Placement, DraftState>],
+            _: &mut dyn FnMut(usize, DeviceLogits) -> MemberOutcome,
+        ) -> Result<Vec<Result<()>>> {
+            self.log.calls.borrow_mut().push("packed".into());
+            for s in sequences.iter_mut() {
+                s.placement.len = s.start + s.tokens.len();
+            }
+            Ok(sequences.iter().map(|_| Ok(())).collect())
+        }
+        fn verify(&mut self, _: &[(&mut Placement, &[u32])], _: VerifyMode) -> Result<DeviceLogits> { unreachable!() }
+        fn accept(&mut self, _: &[common::Verified<'_, Placement, DraftState, ()>]) -> Result<()> {
+            self.log.calls.borrow_mut().push("accept".into());
+            Ok(())
+        }
+        fn complete(&mut self) -> Result<()> {
+            self.log.calls.borrow_mut().push("complete".into());
+            Ok(())
+        }
+        fn draft_taps(&self, plane: TapPlane) -> Result<Vec<HiddenTap>> {
+            let ptr = match plane { TapPlane::Decode => 1, TapPlane::Prefill(wave) => 100 + wave };
+            Ok(super::super::draft::TAP_LAYERS.iter().map(|&layer| HiddenTap {
+                site: cuteafd_core::TapSite::LayerExit(layer), ptr: ptr as *const c_void, rows: 128,
+                hidden: 8192, stride: 8192, stream: std::ptr::null_mut() }).collect())
+        }
+        fn draft_input(&self, _: &[u32], _: cuteafd_ffi::CuteafdDeviceBuffer, _: *mut c_void) -> Result<()> { unreachable!() }
+        fn draft_head(&self, _: *const c_void, _: *mut f32, _: usize, _: *mut c_void) -> Result<()> { unreachable!() }
+    }
+
+    fn with_drafted<T>(slots: usize, run: impl for<'l> FnOnce(&Adapter<'_, 'l, Drafted<'l>>, &Log) -> Result<T>)
+        -> Result<T> {
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let cfg = ErgoConfig::from_hf(&cuteafd_loader::plan::testing::ergo_config())?;
+        let shape = Shape { unit_rows: 128, waves: 3, context: 1024, slots, decode_rows: 64, host_prefix_bytes: 0 };
+        let log = Rc::new(Log::default());
+        let adapter = Adapter {
+            drafter: Some(Rc::new(Recorder(log.clone()))),
+            prefix_drafter: None,
+            cfg: &cfg,
+            caches: &[],
+            readers: vec![],
+            execution: RefCell::new(Drafted { library: &library, log: log.clone() }),
+            library: &library,
+            shape,
+            packing: PackingMode::Unrestricted,
+            profile: RefCell::new([0.; 2]),
+        };
+        run(&adapter, &log)
+    }
+
+    fn verified<'p>(p: &'p mut Placement, d: &'p mut DraftState, rows: &'p [u32], first_row: usize,
+        kept: Option<(usize, u32)>) -> common::Verified<'p, Placement, DraftState, ()> {
+        let start = p.len;
+        common::Verified { placement: p, seq: d, start, history: (), rows, first_row, kept, finished: false,
+            neural: true }
+    }
+
+    /// Accept appends exactly the kept rows (anchor plus 0..8 accepted drafts)
+    /// from the decode taps, before the rollback accept, and moves the anchor.
+    #[test]
+    fn accept_appends_kept_rows_then_runs_the_rollback_accept() -> Result<()> {
+        with_drafted(4, |adapter, log| {
+            let rows = [11u32, 12, 13, 14, 15, 16, 17, 18, 19];
+            for accepted in 0..=8 {
+                log.calls.borrow_mut().clear();
+                log.appended.borrow_mut().clear();
+                let mut p = Placement { slot: 3, pages: vec![0], len: 40 };
+                let mut d = DraftState { anchor: Some(7), confidence: vec![0.9; 8] };
+                let kept = accepted + 1;
+                let mut v = [verified(&mut p, &mut d, &rows, 5, Some((kept, 99)))];
+                common::Backend::accept(adapter, &mut v, true)?;
+                assert_eq!(*log.calls.borrow(), ["append", "accept", "complete"]);
+                let expected: Vec<_> = (0..kept).map(|i| (5 + i, 3, 40 + i)).collect();
+                assert_eq!(*log.appended.borrow(), [(1, expected)]);
+                assert_eq!((p.len, d.anchor), (40 + kept, Some(99)));
+            }
+            Ok(())
+        })
+    }
+
+    /// A rejected (poisoned) member keeps nothing: no rows reach the draft
+    /// context and the draft frontier stays at the committed position.
+    #[test]
+    fn rejected_rows_never_reach_the_draft_context() -> Result<()> {
+        with_drafted(4, |adapter, log| {
+            let rows = [11u32, 12, 13];
+            let (mut p, mut d) = (Placement { slot: 1, pages: vec![0], len: 64 }, DraftState::default());
+            let (mut q, mut e) = (Placement { slot: 2, pages: vec![1], len: 10 }, DraftState::default());
+            let mut v = [verified(&mut p, &mut d, &rows, 0, None), verified(&mut q, &mut e, &rows, 3, Some((2, 5)))];
+            common::Backend::accept(adapter, &mut v, true)?;
+            assert_eq!(*log.appended.borrow(), [(1, vec![(3, 2, 10), (4, 2, 11)])]);
+            assert_eq!((p.len, d.anchor, q.len, e.anchor), (64, None, 12, Some(5)));
+            // A plain (non-speculative) step appends its committed row without a rollback accept.
+            log.calls.borrow_mut().clear();
+            let mut v = [verified(&mut q, &mut e, &rows[..1], 0, Some((1, 6)))];
+            common::Backend::accept(adapter, &mut v, false)?;
+            assert_eq!(*log.calls.borrow(), ["append"]);
+            assert_eq!((q.len, e.anchor), (13, Some(6)));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn cancel_discards_the_draft_context_after_the_target() -> Result<()> {
+        with_drafted(4, |adapter, log| {
+            common::Backend::cancel(adapter, &Placement { slot: 2, pages: vec![], len: 9 })?;
+            assert_eq!(*log.calls.borrow(), ["cancel", "discard 2"]);
+            Ok(())
+        })
+    }
+
+    /// Packed prefill appends each member's own rows and positions from the
+    /// wave-0 prefill taps; neural members anchor on their next token.
+    #[test]
+    fn packed_members_append_their_own_rows() -> Result<()> {
+        with_drafted(4, |adapter, log| {
+            let mut pool = RefPagePool::new(32, 64);
+            let mut p_a = Placement { slot: 0, pages: pool.alloc(2)?, len: 64 };
+            let mut p_b = Placement { slot: 1, pages: pool.alloc(1)?, len: 0 };
+            let (mut d0, mut d1) = (DraftState::default(), DraftState::default());
+            let (t_a, t_b) = (vec![1u32; 3], vec![2u32; 2]);
+            let mut seqs = [
+                common::PrefillSeq { placement: &mut p_a, tokens: &t_a, start: 64, next: Some(9), draft: &mut d0, neural: true },
+                common::PrefillSeq { placement: &mut p_b, tokens: &t_b, start: 0, next: None, draft: &mut d1, neural: false },
+            ];
+            let outcomes = common::Backend::prefill_packed(adapter, &mut seqs, &pool, &mut |_, _| Ok(Ok(())))?;
+            assert_eq!(outcomes.len(), 2);
+            assert_eq!(*log.calls.borrow(), ["packed", "append"]);
+            assert_eq!(*log.appended.borrow(),
+                [(100, vec![(0, 0, 64), (1, 0, 65), (2, 0, 66), (3, 1, 0), (4, 1, 1)])]);
+            assert_eq!((d0.anchor, d1.anchor), (Some(9), None));
+            Ok(())
+        })
+    }
+
+    /// Draft steps chunk at `min(CONCURRENCY, 16)`, skip depth 0, and keep the
+    /// proposal at the planned depth with its confidence head scores.
+    #[test]
+    fn draft_steps_chunk_at_the_admitted_batch() -> Result<()> {
+        with_drafted(64, |adapter, log| {
+            let mut placements: Vec<_> = (0..20).map(|slot| Placement { slot, pages: vec![], len: 100 + slot }).collect();
+            let mut states: Vec<_> = (0..20).map(|slot| DraftState { anchor: Some(1000 + slot as u32), confidence: vec![] })
+                .collect();
+            let mut seqs: Vec<_> = placements.iter_mut().zip(states.iter_mut()).enumerate()
+                .map(|(i, (p, d))| common::DraftSeq { placement: &*p, seq: d, depth: if i == 3 { 0 } else { 1 + i % 8 } })
+                .collect();
+            let mut timing = common::DraftTiming::default();
+            let proposed = adapter.draft_steps(&mut seqs, &mut timing)?;
+            let batches: Vec<_> = log.drafted.borrow().iter().map(Vec::len).collect();
+            assert_eq!(batches, [16, 3]);
+            assert_eq!(log.drafted.borrow()[0][0], (0, 1000, 100));
+            assert!(proposed[3].is_empty() && seqs[3].seq.confidence.is_empty());
+            assert_eq!(proposed[10], [1010, 1011, 1012]);
+            assert_eq!(seqs[10].seq.confidence.len(), 8);
+            assert_eq!(timing.steps, 1);
+            Ok(())
+        })
+    }
+
 }

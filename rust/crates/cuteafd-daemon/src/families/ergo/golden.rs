@@ -855,6 +855,7 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
         embed_placement: args.embed_placement,
         mark_slots: Some(if args.resume_at.is_empty() { 0 } else { 4 }),
         device_sampling: false,
+        draft: None,
     };
 
     with_runtime(
