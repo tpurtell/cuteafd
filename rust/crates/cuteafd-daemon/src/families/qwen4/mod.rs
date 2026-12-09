@@ -747,15 +747,24 @@ mod weight_representation_tests {
                 let pool_pages = 32_768usize / engine::UNIT_ROWS;
                 let pages = pool_pages * engine::UNIT_PAGES;
                 let mut tables = Vec::new();
+                // The flags and formula WorkspaceFactory::create allocates every arena from, so
+                // validate_admitted_host below proves actual capacity == census == admission.
+                let flags = engine::HostUploadFlags::new(cfg.architecture, rtx, sparks > 0, mtp, false);
                 for owner in 0..rtx {
                     for decode in [false, true] {
                         let rows = if decode { engine::DECODE_ROWS } else { prefill_rows };
                         let logits = if decode { engine::DECODE_ROWS } else { 1 };
-                        let ws = admission::HostWorkspaceBytes::new(
-                            &cfg, rows, decode, pages, pool_pages,
-                            if decode { 0 } else { prefill_waves }, sparks > 0, mtp, false, logits,
-                            cuteafd_loader::families::qwen4::packs_prefill(cfg.architecture, rtx, sparks > 0, mtp),
-                        )?;
+                        let ws = flags.workspace(&cfg, rows, decode, pages, pool_pages,
+                            if decode { 0 } else { prefill_waves }, logits)?;
+                        if decode && rtx == 2 && sparks == 0 && !mtp {
+                            // A two-owner pack refills each owner's decode page/pool tables (#340 D).
+                            let packed = admission::HostWorkspaceBytes::new(&cfg, rows, true, pages, pool_pages,
+                                0, false, false, false, logits, true)?;
+                            let unpacked = admission::HostWorkspaceBytes::new(&cfg, rows, true, pages, pool_pages,
+                                0, false, false, false, logits, false)?;
+                            assert_eq!(ws.uploads, packed.uploads, "two-owner decode arena must hold one packed table refill");
+                            assert!(ws.staging > unpacked.staging);
+                        }
                         let kind = if decode { "decode" } else { "prefill" };
                         tables.push((format!("qwen4/owner-{owner}/{kind}/staging"), ws.staging));
                         tables.push((format!("qwen4/owner-{owner}/{kind}/pinned-logits"), ws.logits));

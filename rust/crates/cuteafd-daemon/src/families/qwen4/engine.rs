@@ -1300,14 +1300,38 @@ struct WorkspaceFactory<'a, 'b> {
     decode_rows: usize,
     kv_format: cuteafd_core::GqaRowServingLayout,
     ple: Option<WorkspacePle>,
-    /// Stage raw `ple_ids` only when the engine has no mapped PLE table.
-    stage_ple_ids: bool,
     mtp_only: bool,
     unit_prefill: bool,
-    has_sparks: bool,
-    mtp: bool,
-    single_owner: bool,
+    host: HostUploadFlags,
     bf16_lead_head: bool,
+}
+
+/// The inputs of every engine workspace's retained host upload owner.
+/// `WorkspaceFactory::create` allocates from this value and
+/// `future_host_workspaces` admits from it, so each arena's capacity is the
+/// census estimate by construction (#340 D: every owner of a two-owner pack
+/// refills its decode page/pool tables).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HostUploadFlags {
+    spark: bool,
+    mtp: bool,
+    /// Stage raw `ple_ids` only when the engine has no mapped PLE table.
+    ple_ids: bool,
+    /// The shared `qwen4::packs_prefill` predicate over the admitted topology.
+    packs: bool,
+}
+
+impl HostUploadFlags {
+    pub(super) fn new(architecture: Qwen4Architecture, owners: usize, spark: bool, mtp: bool, ple_ids: bool) -> Self {
+        Self { spark, mtp, ple_ids, packs: cuteafd_loader::families::qwen4::packs_prefill(architecture, owners, spark, mtp) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn workspace(self, cfg: &Qwen4Config, rows: usize, decode: bool, pages: usize, pool_pages: usize,
+        units: usize, logits: usize) -> Result<super::admission::HostWorkspaceBytes> {
+        super::admission::HostWorkspaceBytes::new(cfg, rows, decode, pages, pool_pages, units,
+            self.spark, self.mtp, self.ple_ids, logits, self.packs)
+    }
 }
 
 impl<'a> WorkspaceFactory<'a, '_> {
@@ -1349,9 +1373,7 @@ impl<'a> WorkspaceFactory<'a, '_> {
         let host = if !decode && self.unit_prefill && units == 0 {
             super::admission::HostWorkspaceBytes::mtp(&self.cfg, t, self.pages, self.pool_pages, self.prefill_rows.div_ceil(t))?
         } else {
-            super::admission::HostWorkspaceBytes::new(&self.cfg, t, decode, self.pages, self.pool_pages,
-                units, self.has_sparks, self.mtp,
-                self.stage_ple_ids, logit_rows, self.single_owner)?
+            self.host.workspace(self.cfg, t, decode, self.pages, self.pool_pages, units, logit_rows)?
         };
         let head_workspace = self.alloc(VOCABULARY_HEAD_WORKSPACE)?;
         let (topk, heads, hd) = (self.cfg.topk, self.cfg.heads, self.cfg.head_dim);
@@ -2260,8 +2282,13 @@ impl<'a> Qwen4Engine<'a> {
 
     /// The shared packed-prefill predicate over this engine's admitted topology (#340 D).
     pub(crate) fn packs_prefill(&self) -> bool {
-        cuteafd_loader::families::qwen4::packs_prefill(self.cfg.architecture, self.gdn_banks.len(),
-            self.has_sparks(), self.weights.mtp.is_some())
+        self.host_upload_flags().packs
+    }
+
+    /// Host upload inputs shared by workspace allocation and the host census.
+    fn host_upload_flags(&self) -> HostUploadFlags {
+        HostUploadFlags::new(self.cfg.architecture, self.gdn_banks.len(), self.has_sparks(),
+            self.weights.mtp.is_some(), self.ple.is_none())
     }
 
     pub(crate) fn has_sparks(&self) -> bool {
@@ -2323,16 +2350,16 @@ impl<'a> Qwen4Engine<'a> {
             demands.push(("staging/mapped-table-worker".to_owned(), ple.mapped().host_workspace_bytes() as u64));
             demands.push(("mapped-table/row-cache".to_owned(), ple.mapped().cache_bytes() as u64));
         }
-        let ple_ids = self.ple.as_ref().map(|ple| ple.mapped()).is_none();
+        let flags = self.host_upload_flags();
         for owner in 0..self.gdn_banks.len() {
             for decode in [false, true] {
                 if self.workspace_slot(owner, decode)?.borrow().is_some() { continue; }
                 let rows = if decode { self.decode_rows } else { self.prefill_shape
                     .map_or(self.prefill_rows, |shape| shape.unit_rows as usize) };
                 let logits = if decode { self.decode_rows } else { 1 };
-                let host = HostWorkspaceBytes::new(&self.cfg, rows, decode, self.pages, self.pool_pages,
-                    if decode { 0 } else { self.prefill_shape.map_or(0, |shape| shape.waves as usize) },
-                    self.has_sparks(), self.weights.mtp.is_some(), ple_ids, logits, self.packs_prefill())?;
+                // The same flags and formula WorkspaceFactory::create allocates from.
+                let host = flags.workspace(&self.cfg, rows, decode, self.pages, self.pool_pages,
+                    if decode { 0 } else { self.prefill_shape.map_or(0, |shape| shape.waves as usize) }, logits)?;
                 let label = format!("qwen4/owner-{owner}/{}", if decode { "decode" } else { "prefill" });
                 for (kind, bytes) in [("staging", host.staging), ("pinned-logits", host.logits)] {
                     if bytes > 0 { demands.push((format!("{label}/{kind}"), bytes)); }
@@ -2940,10 +2967,8 @@ impl<'a> Qwen4Engine<'a> {
             pages: self.pages, pool_pages: self.pool_pages, prefill_rows: self.prefill_rows,
             decode_rows: self.decode_rows, kv_format: self.kv_format,
             ple: workspace_ple_for_owner(&self.cfg.ple_layers, &self.state_map, owner, engine_ple, mtp_only),
-            stage_ple_ids: self.ple.is_none(),
             mtp_only,
-            unit_prefill: self.prefill_shape.is_some(), has_sparks: self.has_sparks(),
-            mtp: self.weights.mtp.is_some(), single_owner: self.gdn_banks.len() == 1,
+            unit_prefill: self.prefill_shape.is_some(), host: self.host_upload_flags(),
             bf16_lead_head: owner == 0 && matches!(self.weights.head, Qwen4Head::Bf16(_)),
         }.create(t, decode, logit_rows, span, terminal_rows, units)
     }
