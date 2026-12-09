@@ -80,6 +80,8 @@ pub enum Fp8MoeActivation {
     Situ = 4,
     /// Ungated two-projection squared ReLU (`relu(up)^2`).
     Relu2 = 5,
+    /// Unclamped FP32 SiLU/product; one final BF16 rounding (Ling native FP8).
+    SiluFp32Once = 6,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,7 +122,8 @@ impl Fp8MoeInfo {
         ensure!(version == FP8_MOE_ABI,
             "unsupported FP8 expert package ABI {version}; expected ABI{FP8_MOE_ABI} (re-export package)");
         ensure!(matches!(format, 1 | 2 | 4 | 5 | 6 | 7 | 8)
-            && matches!(activation, 1 | 2 | 3 | 4 | 5)
+            && matches!(activation, 1 | 2 | 3 | 4 | 5 | 6)
+            && (activation != 6 || (format == 1 && words[8] == 0))
             && !(format == 2 && !matches!(activation, 1 | 5))
             && (activation != 3 || matches!(format, 4 | 8))
             && (matches!(format, 6 | 7) == (activation == 4)) && projection == 1
@@ -143,7 +146,9 @@ impl Fp8MoeInfo {
                 2 => Fp8MoeActivation::SiluPostClampFp32Product,
                 3 => Fp8MoeActivation::SwigluOai,
                 4 => Fp8MoeActivation::Situ,
-                _ => Fp8MoeActivation::Relu2,
+                5 => Fp8MoeActivation::Relu2,
+                6 => Fp8MoeActivation::SiluFp32Once,
+                _ => anyhow::bail!("unsupported FP8 expert activation {activation}"),
             },
             projection: Fp8MoeProjection::Bf16,
             capacities: words[10..10 + count].iter().map(|&c| c as usize).collect(),
@@ -207,7 +212,7 @@ impl Fp8MoeInfo {
                 (Fp8MoeActivation::SiluBf16Product, limit.unwrap_or(0.0), 1.0, 0.0),
             FfnActivation::SiluPostClampFp32Product { limit } =>
                 (Fp8MoeActivation::SiluPostClampFp32Product, limit, 1.0, 0.0),
-            FfnActivation::SiluFp32Once => anyhow::bail!("unclamped FP32-once FP8 expert package is not yet installed"),
+            FfnActivation::SiluFp32Once => (Fp8MoeActivation::SiluFp32Once, 0.0, 1.0, 0.0),
             FfnActivation::SwigluOai { alpha, beta, limit } =>
                 (Fp8MoeActivation::SwigluOai, limit, alpha, beta),
             FfnActivation::Situ { beta: 4.0, linear_beta: Some(25.0) } =>
@@ -241,6 +246,13 @@ impl Fp8MoeInfo {
     /// Smallest compiled capacity that holds `rows`.
     pub fn capacity_for(&self, rows: usize) -> Option<usize> {
         self.capacities.iter().copied().find(|&c| c >= rows)
+    }
+
+    /// Validate an explicitly selected physical artifact (not nearest).
+    pub fn validate_launch_capacity(&self, capacity: usize, rows: usize) -> Result<()> {
+        ensure!(rows > 0 && rows <= capacity && self.capacities.contains(&capacity),
+            "FP8 explicit capacity {capacity} does not hold {rows} rows or was not installed");
+        Ok(())
     }
 }
 
@@ -668,6 +680,8 @@ impl Fp8MoeModule {
             // SAFETY: caller retains every operand through the consuming epilogue.
             unsafe { (self.launch_segments_core)(self.context.as_ptr(), pointers.as_ptr(), rows.try_into()?, stream) }
         } else {
+            ensure!(self.info.activation != Fp8MoeActivation::SiluFp32Once,
+                "FP32-once FP8 core requires an explicit qualified capacity");
             let capacity = self.info.capacity_for(rows).context("FP8 core rows exceed capacity")?;
             ensure!(rows > 0, "FP8 core rows must be positive");
             // SAFETY: same retained operands and capacity contract as the ordinary launch.
@@ -685,11 +699,28 @@ impl Fp8MoeModule {
     /// the loading device and is drained before any of it is released.
     pub unsafe fn launch(&self, pointers: &[*mut c_void; FP8_MOE_POINTERS], rows: usize, stream: *mut c_void)
         -> Result<()> {
+        ensure!(self.info.activation != Fp8MoeActivation::SiluFp32Once,
+            "FP32-once FP8 requires an explicit qualified capacity (no nearest dispatch)");
         let capacity = self.info.capacity_for(rows)
             .with_context(|| format!("{rows} rows exceed the FP8 expert package capacities"))?;
         let status = (self.launch)(self.context.as_ptr(), capacity as u32, pointers.as_ptr(), i32::try_from(rows)?,
             stream);
         ensure!(status == 0, "FP8 expert launch ({rows} rows, capacity {capacity}) failed with {status}");
+        Ok(())
+    }
+
+    /// Launch the caller's preselected physical capacity, independent of live rows.
+    ///
+    /// # Safety
+    /// Same lifetime/stream/device requirements as `launch`; scratch must be
+    /// sized for exactly `capacity`, not the nearest capacity for `rows`.
+    pub unsafe fn launch_capacity(&self, pointers: &[*mut c_void; FP8_MOE_POINTERS],
+        capacity: usize, rows: usize, stream: *mut c_void) -> Result<()> {
+        self.info.validate_launch_capacity(capacity, rows)?;
+        // SAFETY: checked installed capacity and caller's retained device operands.
+        let status = unsafe { (self.launch)(self.context.as_ptr(), capacity.try_into()?, pointers.as_ptr(),
+            rows.try_into()?, stream) };
+        ensure!(status == 0, "FP8 expert launch ({rows} rows, explicit capacity {capacity}) failed with {status}");
         Ok(())
     }
 }
@@ -796,11 +827,36 @@ mod metadata_tests {
 
     #[test]
     fn logical_once_activation_does_not_alias_an_installed_fp8_package() {
+        use cuteafd_core::FfnActivation;
         let mut w = words();
-        w[8] = 0.0f32.to_bits();
+        w[0] = u32::from(FP8_MOE_ABI) | 1 << 8 | 6 << 16 | 1 << 24;
+        w[1..8].copy_from_slice(&[4096, 640, 512, 8, 1280, 2, 1]);
+        w[8] = 0;
+        w[10] = 1;
+        w[11] = 64;
         let info = Fp8MoeInfo::from_words(w).unwrap();
-        assert!(info.validate_activation(cuteafd_core::FfnActivation::SiluFp32Once,
-            Fp8MoeProjection::Bf16).is_err());
+        assert_eq!(info.activation, Fp8MoeActivation::SiluFp32Once);
+        info.validate_activation(FfnActivation::SiluFp32Once, Fp8MoeProjection::Bf16).unwrap();
+        assert!(info.validate_activation(FfnActivation::SiluBf16Product { limit: None }, Fp8MoeProjection::Bf16).is_err());
+        assert!(info.validate_activation(FfnActivation::SiluPostClampFp32Product { limit: 10.0 }, Fp8MoeProjection::Bf16).is_err());
+        for rows in 1..=64 { info.validate_launch_capacity(64, rows).unwrap(); }
+        for (cap, rows) in [(64, 0), (64, 65), (80, 1), (128, 128)] {
+            assert!(info.validate_launch_capacity(cap, rows).is_err());
+        }
+        for limit in [-0.0f32, 10.0, f32::NAN] {
+            let mut bad = w;
+            bad[8] = limit.to_bits();
+            assert!(Fp8MoeInfo::from_words(bad).is_err());
+        }
+        for (storage, activation) in [(2, 6), (5, 6), (4, 6), (1, 7)] {
+            let mut bad = w;
+            bad[0] = u32::from(FP8_MOE_ABI) | storage << 8 | activation << 16 | 1 << 24;
+            assert!(Fp8MoeInfo::from_words(bad).is_err());
+        }
+        // Legacy ABI7 post-clamp byte 2 with zero is not the new typed class.
+        w[0] = u32::from(FP8_MOE_ABI) | 1 << 8 | 2 << 16 | 1 << 24;
+        let legacy = Fp8MoeInfo::from_words(w).unwrap();
+        assert!(legacy.validate_activation(FfnActivation::SiluFp32Once, Fp8MoeProjection::Bf16).is_err());
     }
 
     #[test]

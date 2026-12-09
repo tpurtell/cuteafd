@@ -19,7 +19,9 @@ extern "C" {
 //   bits 16..23: activation 1=pre-SiLU clamp + BF16 SiLU/product rounding,
 //                          2=post-SiLU clamp + FP32 product/final BF16 rounding,
 //                          3=SwiGLU-OAI FP32 gate*sigmoid(alpha*gate)*(up+beta),
-//                          4=SiTU (storage 6 and 7 only; route weight before FC2)
+//                          4=SiTU (storage 6 and 7 only; route weight before FC2),
+//                          5=ReLU squared, 6=unclamped FP32-once SiLU/product
+//                          (storage 1 only, raw limit word must be +0.0)
 //   bits 24..31: projection 1=BF16 gate/up and down outputs
 // Both activations clamp up to [-limit, limit]; limit zero disables clamping.
 // [1] hidden, [2] slice, [3] experts, [4] top-k,
