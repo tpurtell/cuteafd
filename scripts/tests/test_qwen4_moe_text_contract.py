@@ -28,6 +28,67 @@ class SchemaReject(unittest.TestCase):
             legacy.validate_legacy_manifest({"schema":"cuteafd.fidelity.set/1"})
 
 
+try:
+    import torch
+except ImportError:
+    torch = None
+
+
+@unittest.skipIf(torch is None, "CPU Torch unavailable")
+class DiagnosticParityContract(unittest.TestCase):
+    def test_persist_actual_step_and_strict_failure_branches(self):
+        import tempfile
+        from families.qwen4_moe.phase_trace import PhaseTrace
+        # Small mathematical logit inputs, not model output or reference data.
+        tests=[
+            ("pass",[1.,2.],[1.,2.],True),
+            ("top1",[10000.001,10000.],[10000.,10000.001],False),
+            ("l2",[1.01,2.01],[1.,2.],False),
+            ("kl",[10000.,10002.05],[10000.,10002.],False),
+            ("cached_nonfinite",[float("nan"),2.],None,False),
+            ("replay_nonfinite",[1.,2.],[1.,float("inf")],False),
+        ]
+        prompt=[10,11]
+        prior=[1]  # component accepted prefix only
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/"steps.jsonl"
+            trace=PhaseTrace(path)
+            for kind,cached,replay,ok in tests:
+                with self.subTest(kind=kind):
+                    c=torch.tensor(cached,dtype=torch.float32)
+                    r=torch.tensor(replay,dtype=torch.float32) if replay is not None else None
+                    if ok:
+                        text.parity_step(trace,prompt,prior,c,r)
+                    else:
+                        with self.assertRaisesRegex(ValueError,"parity failed"):
+                            text.parity_step(trace,prompt,prior,c,r)
+                    row=json.loads(path.read_text().splitlines()[-1])
+                    self.assertEqual(row["phase"],"parity_step")
+                    self.assertTrue(row["diagnostic_only"])
+                    self.assertEqual(row["passed"],ok)
+                    self.assertEqual(row["cached_argmax"],int(c.argmax()))
+                    self.assertEqual(row["replay_argmax"],int(r.argmax()) if r is not None else None)
+                    self.assertEqual(row["generated_ids"],prior+[int(c.argmax())] if ok else prior)
+                    self.assertEqual(row["cached_logits_finite"],bool(torch.isfinite(c).all()))
+                    self.assertEqual(row["replay_logits_finite"],bool(torch.isfinite(r).all()) if r is not None else None)
+                    if kind=="top1":
+                        self.assertNotEqual(row["cached_argmax"],row["replay_argmax"])
+                        self.assertLessEqual(row["relative_logit_l2"],1e-4)
+                        self.assertLessEqual(row["kl"],1e-6)
+                    elif kind=="l2":
+                        self.assertEqual(row["cached_argmax"],row["replay_argmax"])
+                        self.assertGreater(row["relative_logit_l2"],1e-4)
+                        self.assertLessEqual(row["kl"],1e-6)
+                    elif kind=="kl":
+                        self.assertEqual(row["cached_argmax"],row["replay_argmax"])
+                        self.assertLessEqual(row["relative_logit_l2"],1e-4)
+                        self.assertGreater(row["kl"],1e-6)
+                    elif "nonfinite" in kind:
+                        self.assertIsNone(row["relative_logit_l2"])
+                        self.assertIsNone(row["kl"])
+            self.assertEqual(len(path.read_text().splitlines()),len(tests))
+
+
 @unittest.skipUnless(SNAP, "exact native metadata snapshot optional")
 class NativeProtocol(unittest.TestCase):
     @classmethod

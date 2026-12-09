@@ -82,6 +82,46 @@ def runtime_binding(family, device):
             "harness_sha256": sources.sha256(f32_golden.__file__)}
 
 
+def parity_step(trace, prompt, generated, cached, replay=None):
+    """Record actual diagnostic comparison before any strict parity failure.
+
+    Accepted IDs alone extend the successful prefix. Candidate IDs on failure
+    are explicitly separate. No diagnostic row is a qualified reference.
+    """
+    import torch
+    cached_finite = bool(torch.isfinite(cached).all())
+    replay_finite = bool(torch.isfinite(replay).all()) if replay is not None else None
+    cached_id = int(cached.argmax())
+    replay_id = int(replay.argmax()) if replay is not None else None
+    l2 = kl = None
+    sum_finite = None
+    if cached_finite and replay_finite:
+        left, right = replay.double(), cached.double()
+        l2 = float((left-right).norm() / left.norm().clamp_min(1e-30))
+        lp, rp = left.log_softmax(-1), right.log_softmax(-1)
+        kl = float((lp.exp() * (lp-rp)).sum())
+        sum_finite = math.isfinite(l2+kl)
+    l2_finite = math.isfinite(l2) if l2 is not None else None
+    kl_finite = math.isfinite(kl) if kl is not None else None
+    passed = bool(cached_finite and replay_finite and cached_id == replay_id
+                  and l2_finite and kl_finite and sum_finite
+                  and l2 <= 1e-4 and kl <= 1e-6)
+    trace.emit("record", "parity_step", trace.next_id,
+               diagnostic_only=True, step=len(generated),
+               prompt_sha256=hashlib.sha256(canonical(prompt)).hexdigest(),
+               prefix_sha256=hashlib.sha256(canonical(prompt+generated)).hexdigest(),
+               cached_argmax=cached_id, replay_argmax=replay_id,
+               cached_logits_finite=cached_finite, replay_logits_finite=replay_finite,
+               relative_logit_l2=l2 if l2_finite else None, kl=kl if kl_finite else None,
+               l2_finite=l2_finite, kl_finite=kl_finite, sum_finite=sum_finite,
+               generated_ids=generated+[cached_id] if passed else list(generated),
+               passed=passed)
+    trace.next_id += 1
+    if not passed:
+        raise ValueError("cached/replay F32 generated-token parity failed")
+    return cached_id, l2, kl
+
+
 class CachedGreedy:
     """Native text-only vendor cache path over original F32 promoted weights.
 
@@ -112,7 +152,7 @@ class CachedGreedy:
             raise ValueError("incomplete or non-F32 text generation model")
         self.text = text.eval()
 
-    def row(self, ids, *, cache=None, cached=True):
+    def row(self, ids, *, cache=None, cached=True, require_finite=True):
         import torch
         import torch.nn.functional as F
         if not ids or not all(type(x) is int and 0 <= x < 248320 for x in ids):
@@ -126,12 +166,14 @@ class CachedGreedy:
             if output.last_hidden_state.dtype != torch.float32 or (output.cache is None) == cached:
                 raise ValueError("vendor text hidden/cache contract differs")
             logits = F.linear(output.last_hidden_state[:, -1], self.head)[0]
-        if logits.dtype != torch.float32 or tuple(logits.shape) != (248320,) or not torch.isfinite(logits).all():
+        if (logits.dtype != torch.float32 or tuple(logits.shape) != (248320,)
+                or (require_finite and not torch.isfinite(logits).all())):
             raise ValueError("invalid F32 generation row")
         return logits, output.cache
 
     def generate(self, prompt, limit, *, parity=False, deadline=None):
         import time
+        import torch
         if not 1 <= limit <= 1024 or len(prompt) + limit > MAX_TOKENS:
             raise ValueError("generation exceeds fixed recipe extent")
         generated, relative_l2, kl = [], 0.0, 0.0
@@ -143,19 +185,18 @@ class CachedGreedy:
             phase = "cached_prefill" if not generated else "cached_decode"
             with self.family.trace.span(phase, step=len(generated), prompt_tokens=len(prompt)):
                 start = time.monotonic()
-                row, cache = self.row(prompt if not generated else generated[-1:], cache=cache)
+                row, cache = self.row(prompt if not generated else generated[-1:], cache=cache,
+                                      require_finite=not parity)
                 next_id = int(row.argmax())
+                if parity and not torch.isfinite(row).all():
+                    # Stop immediately, without computing a second model row.
+                    parity_step(self.family.trace, prompt, generated, row)
                 cache_seconds += time.monotonic() - start
             if parity:
                 with self.family.trace.span("replay", step=len(generated), prompt_tokens=len(prompt)):
                     start = time.monotonic()
-                    replay, _ = self.row(prompt + generated, cached=False)
-                    left, right = replay.double(), row.double()
-                    l2 = float((left-right).norm() / left.norm().clamp_min(1e-30))
-                    lp, rp = left.log_softmax(-1), right.log_softmax(-1)
-                    error = float((lp.exp() * (lp-rp)).sum())
-                    if next_id != int(replay.argmax()) or l2 > 1e-4 or error > 1e-6 or not math.isfinite(l2+error):
-                        raise ValueError("cached/replay F32 generated-token parity failed")
+                    replay, _ = self.row(prompt + generated, cached=False, require_finite=False)
+                    next_id, l2, error = parity_step(self.family.trace, prompt, generated, row, replay)
                     relative_l2, kl = max(relative_l2, l2), max(kl, error)
                     replay_seconds += time.monotonic() - start
             generated.append(next_id)
