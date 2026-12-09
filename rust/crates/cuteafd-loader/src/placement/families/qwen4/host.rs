@@ -391,7 +391,8 @@ impl QwenHost {
     /// device-only admission fixtures (tests and diagnostics).
     pub fn ample(cfg: &Qwen4Config, owners: usize, prefill_rows: usize) -> Result<Self, Refusal> {
         let (bounds, _) = UploadInputs { prefill_rows: prefill_rows.max(64), waves: 1, spark: false,
-            mtp: false, ple_ids: cfg.ple_layers.is_empty(), packed_decode_tables: owners == 1 }.bounds(cfg)?;
+            mtp: false, ple_ids: cfg.ple_layers.is_empty(),
+            packed_decode_tables: crate::families::qwen4::packs_prefill(cfg.architecture, owners, false, false) }.bounds(cfg)?;
         Ok(Self { memory: HostMemory { total: 1 << 40, available: 1 << 40 }, ple: None,
             uploads: vec![bounds; owners], mtp_upload: None, pinned_logits: 0, mtp_pinned_logits: 0, scoring_logits: 0,
             prefix_quota: 0, prefix_chunk: 0, loaded_media_cache: 0, host_embedding: 0, table_reactor: 0,

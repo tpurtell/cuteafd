@@ -496,20 +496,23 @@ fn ngram_history(eos: u32, ngram_size: usize, tokens: &[u32]) -> NgramHistory {
     NgramHistory(history.split_off(history.len() - context))
 }
 
-/// Single-owner packed prefill limits. Two-RTX whole-layer attention keeps
-/// `packed_decode_tables = false` and runs prompts through `UnitHooks` /
-/// `run_prefill_units` (matching `glm5_flash::packs_prefill` until 2-RTX peer
-/// packed hooks and per-owner decode page tables are qualified).
+/// Packed prefill limits. `packs` is the shared `qwen4::packs_prefill`
+/// predicate (host pricing and admission use the same one). One owner packs
+/// without residual hops; two MoE owners pack across their admitted hop link
+/// (`PackedHooks` leases both owners' decode page tables). Anything else runs
+/// prompts singly through `UnitHooks` / `run_prefill_units`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn packed_limits_for(
     owners: usize,
     has_hops: bool,
+    packs: bool,
     prefill_shape: Option<cuteafd_loader::serving_capacity::PrefillShape>,
     prefill_rows: usize,
     packed_row_cap: Option<usize>,
     has_mtp: bool,
     max_context: usize,
 ) -> Option<crate::shared::prefill_packing::Limits> {
-    if owners != 1 || has_hops {
+    if !packs || has_hops != (owners == 2) {
         return None;
     }
     let rows = prefill_shape.map_or(prefill_rows, |s| s.unit_rows as usize);
@@ -589,21 +592,32 @@ mod tests {
     }
 
     #[test]
-    fn packed_limits_for_enables_1rtx_unit_prefill_and_defers_2rtx_to_unit_hooks() {
+    fn packed_limits_follow_the_shared_predicate_on_one_and_two_owners() {
         use super::{packed_limits_for, MTP_PENDING_ROWS};
+        use cuteafd_loader::families::qwen4::packs_prefill;
+        use cuteafd_loader::families::qwen4::config::Qwen4Architecture::{FlashNext, Moe};
         use cuteafd_loader::serving_capacity::PrefillShape;
         let wave1 = Some(PrefillShape { unit_rows: 4096, waves: 1 });
         // 1-RTX with waves == 1 unit prefill keeps full unit_rows chunking even with MTP
         // (separate mtp_prefill_workspace handles MTP prefill).
-        let limits = packed_limits_for(1, false, wave1, 4096, None, true, 131_072).unwrap();
+        let limits = packed_limits_for(1, false, true, wave1, 4096, None, true, 131_072).unwrap();
         assert_eq!((limits.rows, limits.chunk_rows, limits.max_context), (4096, 4096, 131_072));
         // Without unit prefill, MTP caps packed chunk_rows to MTP_PENDING_ROWS.
-        let monolithic = packed_limits_for(1, false, None, 4096, Some(2048), true, 131_072).unwrap();
+        let monolithic = packed_limits_for(1, false, true, None, 4096, Some(2048), true, 131_072).unwrap();
         assert_eq!((monolithic.rows, monolithic.chunk_rows), (2048, MTP_PENDING_ROWS));
-        // 2-RTX whole-layer attention returns None so scheduler routes through UnitHooks.
-        assert!(packed_limits_for(2, true, wave1, 4096, None, false, 131_072).is_none());
-        assert!(packed_limits_for(2, false, wave1, 4096, None, false, 131_072).is_none());
-        assert!(packed_limits_for(1, true, wave1, 4096, None, false, 131_072).is_none());
+        // Two MoE owners with local experts and no MTP pack across their hop link.
+        assert!(packs_prefill(Moe, 2, false, false));
+        let dual = packed_limits_for(2, true, true, wave1, 4096, None, false, 131_072).unwrap();
+        assert_eq!((dual.rows, dual.chunk_rows), (4096, 4096));
+        // Two owners without the hop link, one owner with one, or a refusing predicate stay unpacked.
+        assert!(packed_limits_for(2, false, true, wave1, 4096, None, false, 131_072).is_none());
+        assert!(packed_limits_for(1, true, true, wave1, 4096, None, false, 131_072).is_none());
+        assert!(packed_limits_for(2, true, false, wave1, 4096, None, false, 131_072).is_none());
+        // The predicate keeps FlashNext's one-owner rule and refuses two owners with Sparks or MTP.
+        assert!(packs_prefill(FlashNext, 1, true, true) && packs_prefill(Moe, 1, true, true));
+        assert!(!packs_prefill(FlashNext, 2, false, false));
+        assert!(!packs_prefill(Moe, 2, true, false) && !packs_prefill(Moe, 2, false, true));
+        assert!(!packs_prefill(Moe, 3, false, false));
     }
 
     #[test]
@@ -2244,6 +2258,12 @@ impl<'a> Qwen4Engine<'a> {
         Ok(())
     }
 
+    /// The shared packed-prefill predicate over this engine's admitted topology (#340 D).
+    pub(crate) fn packs_prefill(&self) -> bool {
+        cuteafd_loader::families::qwen4::packs_prefill(self.cfg.architecture, self.gdn_banks.len(),
+            self.has_sparks(), self.weights.mtp.is_some())
+    }
+
     pub(crate) fn has_sparks(&self) -> bool {
         matches!(&self.experts, Some(Experts::Hybrid(experts)) if !experts.transport.is_empty())
     }
@@ -2312,7 +2332,7 @@ impl<'a> Qwen4Engine<'a> {
                 let logits = if decode { self.decode_rows } else { 1 };
                 let host = HostWorkspaceBytes::new(&self.cfg, rows, decode, self.pages, self.pool_pages,
                     if decode { 0 } else { self.prefill_shape.map_or(0, |shape| shape.waves as usize) },
-                    self.has_sparks(), self.weights.mtp.is_some(), ple_ids, logits, self.gdn_banks.len() == 1)?;
+                    self.has_sparks(), self.weights.mtp.is_some(), ple_ids, logits, self.packs_prefill())?;
                 let label = format!("qwen4/owner-{owner}/{}", if decode { "decode" } else { "prefill" });
                 for (kind, bytes) in [("staging", host.staging), ("pinned-logits", host.logits)] {
                     if bytes > 0 { demands.push((format!("{label}/{kind}"), bytes)); }
@@ -3564,6 +3584,7 @@ impl<'a> Qwen4Engine<'a> {
         packed_limits_for(
             self.gdn_banks.len(),
             self.hops.is_some(),
+            self.packs_prefill(),
             self.prefill_shape,
             self.prefill_rows,
             self.packed_row_cap.get(),
@@ -3585,7 +3606,8 @@ impl<'a> Qwen4Engine<'a> {
         // Capacity refusal is request-local. The scheduler applies these bounds
         // before forming the group; direct callers must also check before any
         // mutation, CUDA submission, or terminal guard.
-        let limits = self.packed_limits().context("Qwen packing requires one attention owner")?;
+        let limits = self.packed_limits().context("Qwen packing requires an admitted packing topology")?;
+        let owners = self.gdn_banks.len();
         let segments = crate::shared::prefill_packing::plan(&sequences.iter()
             .map(|s| (s.start, s.tokens.len())).collect::<Vec<_>>(), &limits)?;
         let offsets = self.packed_table_budget().offsets(sequences.iter().map(|s| s.placement.packed_table_entries()))?;
@@ -3597,23 +3619,34 @@ impl<'a> Qwen4Engine<'a> {
             ensure!(self.bms.is_none(), "Qwen4 packed prefill is unsupported with BMS KV cache");
             ensure!(self.execution_stream() == self.gdn_banks[0].stream,
                 "Qwen packed tables must share the decode execution stream");
-            // A sole lane issues all readers and writers in this stream's order.
-            // Exclusively borrow the decode owner through target + MTP submission;
-            // verify cannot submit reentrantly from a head callback. Captured
-            // pointers stay fixed and step_inner rewrites both planes before replay.
-            let mut decode = self.decode_workspace.try_borrow_mut()?;
-            if decode.is_none() { *decode = Some(self.workspace(self.decode_rows, true, self.decode_rows)?); }
-            let decode = decode.as_ref().context("Qwen packed decode metadata owner")?;
+            // A sole lane issues all readers and writers in each owner stream's order.
+            // Exclusively borrow every attention owner's decode tables through target
+            // + MTP submission; verify cannot submit reentrantly from a head callback.
+            // Captured pointers stay fixed and step_inner rewrites both planes before replay.
+            let mut leases = Vec::with_capacity(owners);
+            for owner in 0..owners {
+                let mut lease = self.workspace_slot(owner, true)?.try_borrow_mut()?;
+                if lease.is_none() {
+                    *lease = Some(self.on_owner(owner, || self.workspace(self.decode_rows, true, self.decode_rows))?);
+                }
+                leases.push(lease);
+            }
+            let decodes = leases.iter().map(|lease| lease.as_ref().context("Qwen packed decode metadata owner"))
+                .collect::<Result<Vec<_>>>()?;
             let (mut pages, mut pools) = (Vec::new(), Vec::new());
             for s in sequences.iter() {
                 pages.extend_from_slice(&s.placement.pages);
                 pools.extend_from_slice(&s.placement.pool_pages);
             }
-            // Only the borrowed owner stages the page IDs. If the previous
+            // Only the borrowed owners stage the page IDs. If the previous
             // sources have not retired, fail this pack before touching state,
             // PLE or Spark. A first successful upload can still be in flight.
-            self.stage_table(decode, &decode.page_table, &pages).map_err(packed_upload_error)?;
-            self.stage_table(decode, &decode.pool_table, &pools).map_err(packed_upload_error)?;
+            for (owner, decode) in decodes.iter().enumerate() {
+                self.on_owner(owner, || {
+                    self.stage_table(decode, &decode.page_table, &pages)?;
+                    self.stage_table(decode, &decode.pool_table, &pools)
+                }).map_err(packed_upload_error)?;
+            }
             let mut tables: Vec<StepTables> = Vec::with_capacity(sequences.len());
             for (i, s) in sequences.iter_mut().enumerate() {
                 if s.start == 0 { self.start(s.placement)?; }
@@ -3624,15 +3657,26 @@ impl<'a> Qwen4Engine<'a> {
             }
             let tokens = sequences.iter().flat_map(|s| s.tokens.iter().copied()).collect::<Vec<_>>();
             if self.prefill_shape.is_some() { self.prepare_prefill_units()?; }
-            if self.workspace.borrow().is_none() { *self.workspace.borrow_mut() = Some(self.workspace(self.prefill_rows, false, 1)?); }
-            let workspace = self.workspace.borrow();
-            let w = workspace.as_ref().context("Qwen packed workspace")?;
-            ensure!(tokens.len() <= w.rows, "Qwen pack exceeds admitted unit");
-            w.row_offset.set(0); w.logit_offset.set(0); w.units.set(false); w.terminal_valid.set(false);
+            for owner in 0..owners {
+                let slot = self.workspace_slot(owner, false)?;
+                if slot.borrow().is_none() {
+                    *slot.borrow_mut() = Some(self.on_owner(owner, || self.workspace(self.prefill_rows, false, 1))?);
+                }
+            }
+            let workspaces = (0..owners).map(|owner| Ok(self.workspace_slot(owner, false)?.borrow()))
+                .collect::<Result<Vec<_>>>()?;
+            let work = workspaces.iter().map(|w| w.as_ref().context("Qwen packed workspace"))
+                .collect::<Result<Vec<_>>>()?;
+            let w = work[0];
+            for w in &work {
+                ensure!(tokens.len() <= w.rows, "Qwen pack exceeds admitted unit");
+                w.row_offset.set(0); w.logit_offset.set(0); w.units.set(false); w.terminal_valid.set(false);
+            }
             self.last_stream_offset.set(0);
             let mut all = StepTables::default();
-            let views = offsets.into_iter().zip(&tables).map(|(offsets, table)|
-                decode.attention_tables(offsets, table.page_width)).collect::<Vec<_>>();
+            // Each owner's Full layers read the members' pages from that owner's leased tables.
+            let views = decodes.iter().map(|decode| offsets.iter().zip(&tables).map(|(&offsets, table)|
+                decode.attention_tables(offsets, table.page_width)).collect::<Vec<_>>()).collect::<Vec<_>>();
             for (s, t) in segments.iter().zip(&tables) {
                 all.positions.extend_from_slice(&t.positions);
                 all.rope_positions.extend_from_slice(&t.rope_positions);
@@ -3644,9 +3688,11 @@ impl<'a> Qwen4Engine<'a> {
                 all.cache_lengths.extend_from_slice(&t.cache_lengths);
                 all.ple_ids.extend_from_slice(&t.ple_ids);
             }
-            w.table_view.set(None);
             let all = Arc::new(all);
-            self.stage_step_tables(w, &all)?;
+            for (owner, w) in work.iter().enumerate() {
+                w.table_view.set(None);
+                self.on_owner(owner, || self.stage_step_tables(w, &all))?;
+            }
             if let Some(mapped) = self.ple.as_ref().map(|p| p.mapped()) {
                 drop(self.ple_pending.borrow_mut().take());
                 *self.ple_pending.borrow_mut() = Some(mapped.begin(Arc::clone(&all)
@@ -3661,11 +3707,11 @@ impl<'a> Qwen4Engine<'a> {
                     prompt_end: sequences[i].next.is_none(), snapshot: false, head: true,
                 }).collect() };
             let run = |transport| -> Result<usize> {
-                let mut hooks = PackedHooks { engine: self, w, tables: &tables, segments: &segments,
-                    views: &views, transport, cur: 0, entered: false };
+                let mut hooks = PackedHooks { engine: self, work: &work, tables: &tables, segments: &segments,
+                    views: &views, transport, cur: [0; 2], entered: false };
                 // One queued pack is one shared unit; cross-pack lookahead belongs to the scheduler.
                 run_prefill_units(&mut hooks, &[unit], 1)?;
-                Ok(hooks.cur)
+                Ok(hooks.cur[0])
             };
             let cur = match self.spark_link(0) {
                 Some(transport) => {
@@ -3674,7 +3720,7 @@ impl<'a> Qwen4Engine<'a> {
                 }
                 _ => run(None)?,
             };
-            w.table_view.set(None);
+            for w in &work { w.table_view.set(None); }
             self.last_streams.set((false, cur)); self.last_stream_offset.set(0);
             if let Some(terminal) = &w.terminal_streams {
                 // SAFETY: packed rows fit the existing terminal span and share its producer stream.
@@ -3691,8 +3737,9 @@ impl<'a> Qwen4Engine<'a> {
             }, on_logits);
             w.row_offset.set(0);
             let outcomes = result?;
-            drop(workspace);
-            super::speculate::prefill_packed(self, sequences, &segments, &views)?;
+            drop(work);
+            drop(workspaces);
+            super::speculate::prefill_packed(self, sequences, &segments, &views[0])?;
             Ok(outcomes)
         })
     }
@@ -5287,31 +5334,69 @@ impl<'a> Qwen4Engine<'a> {
 /// A queued pack uses the shared executor; its immutable metadata is uploaded once.
 struct PackedHooks<'e, 'w, 't, 'a, 'r, 'n> {
     engine: &'e Qwen4Engine<'a>,
-    w: &'w Workspace<'a>,
+    /// One packed workspace per attention owner (owner 0 holds embedding and head).
+    work: &'w [&'w Workspace<'a>],
     tables: &'t [StepTables],
     segments: &'t [crate::shared::prefill_packing::Segment],
-    views: &'t [AttentionTables],
+    /// Per owner, each member's view into that owner's leased decode page tables.
+    views: &'t [Vec<AttentionTables>],
     transport: Option<&'r mut crate::shared::spark_waves::Waves<'n>>,
-    cur: usize,
+    cur: [usize; 2],
     entered: bool,
 }
 
 impl PackedHooks<'_, '_, '_, '_, '_, '_> {
+    fn owner(&self, layer: usize) -> usize { self.engine.state_map.layers[layer].owner }
     fn aggregate(&self) {
-        self.w.row_offset.set(0);
-        self.w.table_view.set(None);
-        self.w.position.set(0);
+        for w in self.work {
+            w.row_offset.set(0);
+            w.table_view.set(None);
+            w.position.set(0);
+        }
     }
-    fn finish(&mut self, layer: usize, rows: Scalar) -> Result<()> {
+    /// The pack's residual crosses owners exactly like an eager placed step:
+    /// the sender's materialized streams land in the receiver's current plane.
+    fn hop(&mut self, ordinal: usize, from: usize, to: usize, rows: usize) -> Result<()> {
+        let engine = self.engine;
+        let hops = engine.hops.as_ref().context("Qwen packed residual hops")?;
+        let ticket = hops.send(ordinal, 0, self.work[from].streams[self.cur[from]].buffer.ptr, rows)?;
+        let landed = hops.land(ticket)?;
+        let dst = self.work[to].streams[self.cur[to]].buffer;
+        engine.on_owner(to, || {
+            let src = cuteafd_ffi::CuteafdDeviceBuffer { ptr: landed, ..dst };
+            // SAFETY: the hop wait precedes this same-owner copy into the owner's persistent streams.
+            unsafe { crate::shared::memory::device::copy_device_ordered(engine.library, dst, src,
+                rows * HC * engine.cfg.hidden * 2, engine.execution_stream()) }
+        })
+    }
+    fn finish(&mut self, layer: usize, rows: usize) -> Result<()> {
         self.aggregate();
-        if let Some(next) = self.engine.weights.layers.get(layer + 1) {
-            let ple = self.engine.cfg.ple_layers.contains(&(layer + 1));
+        let engine = self.engine;
+        let n = Scalar::I32(rows as i32);
+        let owner = self.owner(layer);
+        let Some(next) = engine.weights.layers.get(layer + 1) else {
+            engine.on_owner(owner, || engine.post(self.work[owner], &mut self.cur[owner], n))?;
+            return if owner != 0 { self.hop(1, owner, 0, rows) } else { Ok(()) };
+        };
+        let ple = engine.cfg.ple_layers.contains(&(layer + 1));
+        let next_owner = self.owner(layer + 1);
+        if next_owner != owner {
+            engine.on_owner(owner, || engine.post(self.work[owner], &mut self.cur[owner], n))?;
+            self.hop(0, owner, next_owner, rows)?;
+        }
+        let posted = next_owner == owner && !ple;
+        engine.on_owner(next_owner, || {
+            let w = self.work[next_owner];
             if ple {
-                self.engine.post(self.w, &mut self.cur, rows)?;
-                self.engine.finish_ple(self.w)?;
+                if next_owner == owner { engine.post(w, &mut self.cur[owner], n)?; }
+                engine.finish_ple(w)?;
             }
-            self.engine.enter(self.w, &mut self.cur, (!ple).then_some(()), next, layer + 1, rows, false)
-        } else { self.engine.post(self.w, &mut self.cur, rows) }
+            engine.enter(w, &mut self.cur[next_owner], posted.then_some(()), next, layer + 1, n, false)
+        })
+    }
+    fn local_owner(&self, layer: usize, hook: &str) -> Result<()> {
+        ensure!(self.work.len() == 1 && self.owner(layer) == 0, "Qwen packed {hook} needs one attention owner");
+        Ok(())
     }
 }
 
@@ -5323,40 +5408,50 @@ impl crate::shared::prefill_pipeline::PrefillHooks for PackedHooks<'_, '_, '_, '
     }
     fn begin_unit(&mut self, _: &crate::shared::prefill_pipeline::Unit) -> Result<()> { Ok(()) }
     fn attention(&mut self, index: usize, unit: &crate::shared::prefill_pipeline::Unit) -> Result<()> {
+        let engine = self.engine;
         let rows = Scalar::I32(unit.rows.len() as i32);
-        if !self.entered {
-            if self.engine.cfg.ple_layers.contains(&0) { self.engine.finish_ple(self.w)?; }
-            self.engine.enter(self.w, &mut self.cur, None, &self.engine.weights.layers[0], 0, rows, false)?;
-            self.entered = true;
-        }
-        let layer = &self.engine.weights.layers[index];
-        for ((s, table), &view) in self.segments.iter().zip(self.tables).zip(self.views) {
-            self.w.row_offset.set(s.first); self.w.position.set(s.start); self.w.table_view.set(Some(s.first));
-            let n = Scalar::I32(s.rows as i32);
-            match layer.attention {
-                Qwen4Attention::Gdn => self.engine.gdn(self.w, index, layer, n, "m4096", false)?,
-                Qwen4Attention::Full => self.engine.packed_full(self.w, index, layer, n, table, view)?,
+        let owner = self.owner(index);
+        let w = self.work[owner];
+        engine.on_owner(owner, || {
+            if !self.entered {
+                ensure!(index == 0 && owner == 0, "Qwen packed entry must start on the embedding owner");
+                if engine.cfg.ple_layers.contains(&0) { engine.finish_ple(w)?; }
+                engine.enter(w, &mut self.cur[0], None, &engine.weights.layers[0], 0, rows, false)?;
+                self.entered = true;
             }
-        }
-        self.aggregate();
-        self.engine.post_pre(self.w, self.cur, layer, "mlp", rows)?;
-        self.cur ^= 1;
-        Ok(())
+            let layer = &engine.weights.layers[index];
+            for ((s, table), &view) in self.segments.iter().zip(self.tables).zip(&self.views[owner]) {
+                w.row_offset.set(s.first); w.position.set(s.start); w.table_view.set(Some(s.first));
+                let n = Scalar::I32(s.rows as i32);
+                match layer.attention {
+                    Qwen4Attention::Gdn => engine.gdn(w, index, layer, n, "m4096", false)?,
+                    Qwen4Attention::Full => engine.packed_full(w, index, layer, n, table, view)?,
+                }
+            }
+            w.row_offset.set(0); w.table_view.set(None); w.position.set(0);
+            engine.post_pre(w, self.cur[owner], layer, "mlp", rows)?;
+            self.cur[owner] ^= 1;
+            Ok(())
+        })
     }
     fn local_ffn(&mut self, index: usize, unit: &crate::shared::prefill_pipeline::Unit) -> Result<()> {
+        let engine = self.engine;
+        let owner = self.owner(index);
         let rows = Scalar::I32(unit.rows.len() as i32);
-        self.engine.moe(self.w, index, &self.engine.weights.layers[index], unit.rows.len(), rows, false)?;
-        self.finish(index, rows)
+        engine.on_owner(owner, || engine.moe(self.work[owner], index, &engine.weights.layers[index], unit.rows.len(), rows, false))?;
+        self.finish(index, unit.rows.len())
     }
     fn send_experts(&mut self, index: usize, unit: &crate::shared::prefill_pipeline::Unit) -> Result<Self::Ticket> {
+        self.local_owner(index, "Spark send")?;
         let rows = Scalar::I32(unit.rows.len() as i32);
-        self.engine.moe_front(self.w, index, &self.engine.weights.layers[index], unit.rows.len(), rows)?;
-        self.engine.wave_send(self.w, index, unit.rows.len(), rows, false,
+        self.engine.moe_front(self.work[0], index, &self.engine.weights.layers[index], unit.rows.len(), rows)?;
+        self.engine.wave_send(self.work[0], index, unit.rows.len(), rows, false,
             self.transport.as_mut().context("packed Spark exchange")?, unit.reply_origins()?)
     }
     fn land_experts(&mut self, index: usize, unit: &crate::shared::prefill_pipeline::Unit, ticket: Self::Ticket) -> Result<()> {
-        self.engine.wave_land(self.w, index, unit.rows.len(), ticket, self.transport.as_mut().context("packed Spark exchange")?)?;
-        self.finish(index, Scalar::I32(unit.rows.len() as i32))
+        self.local_owner(index, "Spark land")?;
+        self.engine.wave_land(self.work[0], index, unit.rows.len(), ticket, self.transport.as_mut().context("packed Spark exchange")?)?;
+        self.finish(index, unit.rows.len())
     }
     fn end_unit(&mut self, _: &crate::shared::prefill_pipeline::Unit) -> Result<()> { self.aggregate(); Ok(()) }
     fn commit_unit(&mut self, _: &crate::shared::prefill_pipeline::Unit) -> Result<()> { Ok(()) }

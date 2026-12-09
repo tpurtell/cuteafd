@@ -634,7 +634,7 @@ pub fn host_owners(
         spark: remote,
         mtp: s.mtp && cfg.mtp_layers > 0,
         ple_ids: false,
-        packed_decode_tables: s.rtx == 1,
+        packed_decode_tables: crate::families::qwen4::packs_prefill(cfg.architecture, s.rtx, remote, s.mtp && cfg.mtp_layers > 0),
     };
     let (bounds, mtp_upload) = uploads.bounds_for_unit_prefill(cfg, s.decode_rows, true)?;
     let (prefix_quota, prefix_chunk) = if s.host_cache_bytes == Some(0) {

@@ -753,7 +753,8 @@ mod weight_representation_tests {
                         let logits = if decode { engine::DECODE_ROWS } else { 1 };
                         let ws = admission::HostWorkspaceBytes::new(
                             &cfg, rows, decode, pages, pool_pages,
-                            if decode { 0 } else { prefill_waves }, sparks > 0, mtp, false, logits, rtx == 1,
+                            if decode { 0 } else { prefill_waves }, sparks > 0, mtp, false, logits,
+                            cuteafd_loader::families::qwen4::packs_prefill(cfg.architecture, rtx, sparks > 0, mtp),
                         )?;
                         let kind = if decode { "decode" } else { "prefill" };
                         tables.push((format!("qwen4/owner-{owner}/{kind}/staging"), ws.staging));
@@ -2188,7 +2189,7 @@ fn golden(mut args: GoldenArgs) -> Result<()> {
                 let placements = selected.iter().map(|w| allocator.admit(w.tokens.len())).collect::<Result<Vec<_>>>()?;
                 let controls = selected.iter().map(|w| allocator.admit(w.tokens.len())).collect::<Result<Vec<_>>>()?;
                 crate::shared::qwen::packed_check::reference::<_, speculate::MtpSeq>(engine.library, &selected, placements, controls,
-                    engine.packed_limits().context("packed Qwen requires one attention owner")?, engine.weights.mtp.is_some(), &precision,
+                    engine.packed_limits().context("packed Qwen requires an admitted packing topology")?, engine.weights.mtp.is_some(), &precision,
                     |s| {
                         let head = engine.prefill_device(s.placement, s.tokens, None, None, 1)?.context("reference check needs head")?;
                         let logits = head.row_host(engine.library, 0)?;
@@ -2225,7 +2226,7 @@ fn packed_check(engine: &engine::Qwen4Engine<'_>, tokens: &[u32], members: usize
     let mut admit = || prompts.iter().map(|p| allocator.admit(p.len() + 1)).collect::<Result<Vec<_>>>();
     let packed = admit()?;
     let alone = admit()?;
-    let limits = engine.packed_limits().context("packed Qwen requires one attention owner")?;
+    let limits = engine.packed_limits().context("packed Qwen requires an admitted packing topology")?;
     crate::shared::qwen::packed_check::check::<_, speculate::MtpSeq>(engine.library, &prompts, packed, alone,
         limits, engine.weights.mtp.is_some(), mode == crate::shared::prefill_packing::PackingMode::Exact, |s| {
             let head = engine.prefill_device(s.placement, s.tokens, None, None, 1)?.context("packed check needs full model head")?;
