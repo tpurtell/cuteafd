@@ -27,8 +27,23 @@ vocabulary head program), 1,048,576-token maximum context:
 - **Spark experts:** tensor-parallel intermediate slices with per-expert
   partial replies (BF16) combined on the coordinator. MXFP4 supports Spark
   TP4 and TP6; EXL3 supports TP1, 2, 4, 6, 7 and 8.
-- No speculator and no media towers (`SPECULATOR=off`, `VISION=off`,
-  `AUDIO=off`).
+- No media towers (`VISION=off`, `AUDIO=off`).
+
+## Speculation
+
+`SPECULATOR=dspark` (opt-in; the default stays `off` until hardware
+qualification) drafts with the external `Amazon-FMR/Ergo-dspark` block
+drafter (pinned revision `dd6ea892381880c614a3b6167efb37ebd6dc781f`): five
+layers, eight-token blocks with a confidence head, reading the target's
+joined residual after layers 1, 16, 31, 46 and 61. The whole drafter runs on
+the RTX that holds the vocabulary head (the TP1 RTX, or GPU1 of a TP2 pair),
+borrowing the target's own vocabulary head for draft logits. Draft K/V lives
+in pages of the shared KV pool at absolute positions, attended through the
+checkpoint's 32,768-token window; the exact prefix cache captures and restores
+those pages with each target snapshot. `DRAFT_KV_CACHE` picks the page format
+(`fp8` default, `bf16`, `i8`) and `SPECULATOR_FP8=on` selects FP8 drafter body
+projections (`auto`/`off`: checkpoint BF16). Launches refuse a layout whose
+drafter owners do not fit rather than serve without it.
 
 ## Layouts and cards
 
