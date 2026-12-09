@@ -1,0 +1,540 @@
+//! Ling-3.2-flash physical owners for the shared contract planner (#502 L6).
+//!
+//! One recipe charges every owner rankwise and separately, by name:
+//!
+//! | Owner | Where | Sized by |
+//! |---|---|---|
+//! | `ling3.r{g}.weights` | each GPU | header-exact target arena (KDA heads, dense and shared FFN split on a pair; MLA whole-owned) |
+//! | `ling3.r{g}.kda.state` / `.kda.conv` | each GPU | `CONCURRENCY` state slots |
+//! | `ling3.r{g}.kda.marks` | each GPU | retained prefix marks (shared mark policy or `PREFIX_SLOTS`) |
+//! | `ling3.r{g}.kda.replay` | each GPU | `DECODE_ROWS` verify replay records, with the MTP drafter on |
+//! | `ling3.r{g}.kda.scratch`, `.decode`, `.unit.{w}` | each GPU | step rows (provisional formulas, #503/#506) |
+//! | `ling3.r{g}.mla.pages` | each GPU owning MLA layers | pool pages, one backing per owned layer |
+//! | `ling3.r{g}.bms.*` | each GPU owning MLA layers | opt-in BMS records (`DECODE_ROWS` <= 64) |
+//! | `ling3.r{g}.peer.*` | each GPU of a pair | TP2 reduce exchange |
+//! | `ling3.head.logits`, `selector.*` | head GPU | vocabulary at `DECODE_ROWS` |
+//! | `ling3.mtp.*` | head GPU (+ Sparks) | NextN arena, its own MLA pages, scratch, its routed experts |
+//! | `ling3.r{g}.experts.{n}` | onboarding GPUs | header-exact routed layers `[..n]` (whole, or TP2 halves) |
+//! | `ling3.spark{r}.experts.{n}` | Spark ranks | header-exact LayerShard slices of layers `[n..]` |
+//! | `ling3.spark{r}.execution`, `.runtime` | Spark ranks | provisional execution owners, shared worker residual |
+//! | `ling3.vision.*` | Spark rank 0, else GPU 0 | header-exact tower + projector arena and scratch |
+//! | graph envelope | each GPU | provisional assumed allowance until the W1 census |
+use crate::{
+    families::ling3::{cache::{self, KdaLayout, KdaState, MlaPages}, weights::{head_rank, RoutedLayer},
+        workspace::{self, RankStep}, Ling3Config},
+    placement::{self, planner::{self as p, Activation, Allocation, ByteCurve, Component, ComponentKind, Device,
+        Domain, Lifetime, Location, Phase, Refusal, Variable}, FfnMode, LayerMode},
+    serving_capacity::WeightArenaLayout,
+};
+use cuteafd_core::memory_layout::{Category, DriverPageTableModel, MemoryKind};
+
+pub const WHOLE: LayerMode = LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner };
+
+/// One GPU owns every layer; a pair splits KDA heads and alternates whole MLA
+/// owners with split dense/shared FFN neurons.
+pub const EXECUTOR: placement::ExecutorModes = placement::ExecutorModes {
+    family: "ling3",
+    modes: &[WHOLE, LayerMode::HeadSplit,
+        LayerMode::Whole { gpu: 0, ffn: FfnMode::Split }, LayerMode::Whole { gpu: 1, ffn: FfnMode::Split }],
+    draft_experts: &[],
+    hops: true,
+    attention: placement::AttentionPlacement::Layers,
+};
+
+/// Provisional pre-census decode-graph envelopes (Ergo's conservative 2 MiB-aligned
+/// planning values), assumed until the ling3 W1 graph census (#506).
+pub const PROVISIONAL_GRAPHS: [u64; 2] = [1536 << 20, 1792 << 20];
+const GRAPH_SOURCE: &str = "ling3 provisional pre-census decode graphs (#506)";
+const SPARK_EXECUTION: &str = "ling3 provisional Spark execution owners (#505 census)";
+
+/// Header-exact inventories the recipe places.
+#[derive(Debug, Clone)]
+pub struct Inventory {
+    pub gpus: usize,
+    pub sparks: usize,
+    /// Target arena per coordinator GPU.
+    pub targets: Vec<WeightArenaLayout>,
+    /// Routed layers in onboarding order (`layers[..n]` onboard).
+    pub routed: Vec<RoutedLayer>,
+    /// The NextN drafter's arena (head GPU) and its routed experts.
+    pub mtp: Option<(WeightArenaLayout, RoutedLayer)>,
+    /// Vision tower + projector arena.
+    pub vision: Option<WeightArenaLayout>,
+}
+
+/// One admission request's settings.
+#[derive(Debug, Clone)]
+pub struct Settings {
+    pub context: p::Context,
+    pub pool: Option<u64>,
+    pub target: Option<u64>,
+    /// KDA state slots (`CONCURRENCY`).
+    pub slots: u64,
+    /// Device-resident retained marks.
+    pub marks: u64,
+    pub decode_rows: u64,
+    pub prefill: p::PrefillShape,
+    pub record: cuteafd_core::MlaKvLayout,
+    pub state: KdaState,
+    pub onboard: p::Pin<u64>,
+    /// Native NextN drafting (and with it KDA replay records).
+    pub mtp: bool,
+    pub vision: bool,
+    pub graphs: bool,
+    /// Host-tier prefix quota and chunk.
+    pub host_prefix: Option<(u64, u64)>,
+    pub replies: cuteafd_core::spark_reply::SparkReplyFormats,
+    pub weight_limit: Option<placement::ResidentWeights>,
+    pub peer_diagnostics: bool,
+}
+
+fn invalid(what: impl Into<String>) -> Refusal { Refusal::InvalidFact(what.into()) }
+
+fn refusal(error: anyhow::Error) -> Refusal { invalid(format!("ling3: {error:#}")) }
+
+fn fixed(id: impl Into<String>, location: Location, bytes: u64, lifetime: Lifetime, category: Category,
+    group: &str, maximum: u64) -> Option<Component> {
+    (bytes > 0).then(|| Component::allocation(Allocation::buffer(id, location, bytes, lifetime, category, group),
+        ByteCurve::fixed(bytes, maximum), false, maximum))
+}
+
+fn when(mut components: Vec<Component>, activation: &Activation) -> Vec<Component> {
+    for component in &mut components { component.activation = activation.clone(); }
+    components
+}
+
+/// The ordered onboarding counts: every prefix of the routed layers.
+pub fn counts(inv: &Inventory) -> Vec<usize> { (0..=inv.routed.len()).collect() }
+
+/// MLA page curve over a rank's `page_bytes` (every owned layer's page): one
+/// backing per owned layer, each rounding its own request.
+pub fn mla_curve(page_bytes: u64, backings: u64, maximum: u64) -> ByteCurve {
+    ByteCurve::paged(page_bytes, page_bytes, p::SM120_ALLOCATION_GRANULARITY_BYTES, backings, maximum)
+}
+
+/// Pool bytes per page on `gpu`: its target MLA layers plus the MTP layer on the head.
+pub fn page_bytes(cfg: &Ling3Config, s: &Settings, gpu: usize, gpus: usize) -> u64 {
+    let mla = MlaPages::new(cfg, gpu, gpus, s.record);
+    let mtp = if s.mtp && gpu == head_rank(gpus) { mla.layer_page_bytes() } else { 0 };
+    mla.page_bytes() + mtp
+}
+
+/// Coordinator and Spark components, variables and requirements of one request.
+pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) -> Result<p::Contract, Refusal> {
+    let gpus = inv.gpus;
+    if !matches!(gpus, 1 | 2) || inv.targets.len() != gpus || s.slots == 0 || maximum == 0 {
+        return Err(invalid("ling3 runs on one or two coordinator GPUs with positive state slots and pool"));
+    }
+    cache::check_record(s.record, s.decode_rows).map_err(refusal)?;
+    let head = head_rank(gpus);
+    let page_rows = cache::PAGE_ROWS;
+    let rows = s.prefill.rows;
+    let mut components = Vec::new();
+    let mut allowances = Vec::new();
+    let live = Lifetime::TARGET;
+    for gpu in 0..gpus {
+        let location = Location::coordinator(gpu as u8);
+        let at = |name: &str| format!("ling3.r{gpu}.{name}");
+        components.extend(p::weight_arena_components(&inv.targets[gpu], location, Lifetime::RESIDENT, maximum,
+            MemoryKind::Weights)?);
+        let kda = KdaLayout::new(cfg, gpus, s.state).map_err(refusal)?;
+        let mla = MlaPages::new(cfg, gpu, gpus, s.record);
+        let step = RankStep { cfg, kda, ranks: gpus as u64, mla: mla.layers > 0 };
+        let slot = kda.slot_bytes().map_err(refusal)?;
+        let mul = |a: u64, b: u64, what| a.checked_mul(b).ok_or(Refusal::Overflow(what));
+        let mut owners = vec![
+            (at("kda.state"), mul(s.slots, kda.recurrent_slot_bytes().map_err(refusal)?, "KDA state")?, Category::Kv,
+                "KDA recurrent state (CONCURRENCY slots)"),
+            (at("kda.conv"), mul(s.slots, kda.conv_slot_bytes().map_err(refusal)?, "KDA conv")?, Category::Kv,
+                "KDA short-conv state (CONCURRENCY slots)"),
+            (at("kda.marks"), mul(s.marks, slot, "KDA marks")?, Category::Prefix, "KDA retained prefix marks"),
+            (at("kda.scratch"), kda.decode_scratch_bytes(s.decode_rows).map_err(refusal)?, Category::Workspace,
+                "KDA decode scratch (provisional #503)"),
+            (at("decode"), step.decode_bytes(s.decode_rows).map_err(refusal)?
+                - kda.decode_scratch_bytes(s.decode_rows).map_err(refusal)?, Category::Workspace,
+                "MLA and FFN decode workspace (provisional #506)"),
+        ];
+        if s.mtp {
+            owners.push((at("kda.replay"), kda.replay_bytes(s.decode_rows).map_err(refusal)?, Category::Kv,
+                "KDA verify replay records (DECODE_ROWS)"));
+        }
+        for wave in 0..s.prefill.waves {
+            owners.push((at(&format!("unit.{wave}")), step.unit_bytes(rows).map_err(refusal)?, Category::Workspace,
+                "prefill unit workspace (provisional #506)"));
+        }
+        if mla.layers > 0 && s.record.is_bms() {
+            let bms = crate::placement::families::glm5_flash::GlmfBmsCharges::new(mla.layers, s.slots,
+                s.decode_rows, rows).map_err(|error| invalid(format!("ling3 BMS owners: {error}")))?;
+            for (name, bytes) in bms.owners().map_err(|error| invalid(format!("ling3 BMS owners: {error}")))? {
+                owners.push((at(&format!("bms.{name}")), bytes, Category::Kv, "BMS staging and seal owners"));
+            }
+        }
+        if gpus == 2 {
+            // One TP2 reduce of F32 hidden rows per KDA/FFN stage, double-buffered.
+            let receive = usize::try_from(rows.max(s.decode_rows) * cfg.hidden as u64 * 4)
+                .map_err(|_| Refusal::Overflow("ling3 peer exchange"))?;
+            let peer = crate::serving_capacity::PeerStorageLayout::new(2, receive, s.peer_diagnostics)
+                .map_err(refusal)?;
+            for (name, bytes) in [("peer.recv", peer.receive_bytes * 2), ("peer.control", peer.control_bytes),
+                ("peer.progress", peer.progress_bytes)] {
+                owners.push((at(name), bytes as u64, Category::Transport, "TP2 peer exchange"));
+            }
+        }
+        if gpu == head {
+            owners.push(("ling3.head.logits".into(), s.decode_rows * cfg.vocab as u64 * 4, Category::Workspace,
+                "target vocabulary logits"));
+        }
+        for (id, bytes, category, group) in owners {
+            components.extend(fixed(id, location, bytes, live, category, group, maximum));
+        }
+        if mla.layers > 0 {
+            let id = at("mla.pages");
+            let bytes = mla.page_bytes();
+            components.push(Component::allocation(Allocation::buffer(&id, location, bytes, live, Category::Kv,
+                "MLA records"), mla_curve(bytes, mla.layers, maximum), false, maximum));
+        }
+        if s.graphs {
+            allowances.push(p::Allowance { location, bytes: PROVISIONAL_GRAPHS[gpus - 1],
+                lifetime: Lifetime { first: Phase::Warmup, last: Phase::Growth },
+                source: placement::graph_reserve::source(&format!("ling3.graphs.{gpu}; {GRAPH_SOURCE}")),
+                assumed: true });
+        }
+    }
+    // Residual hops the layer modes imply (whole-owned MLA on a pair), one receive slot set per GPU.
+    let spec = hop_spec(cfg, s, gpus);
+    let hops = placement::plan_hops(&modes(cfg, gpus), &spec).map_err(|error| invalid(format!("ling3 hops: {error}")))?;
+    let hop_bytes = placement::hop_buffer_bytes(&hops, &spec, gpus).ok_or(Refusal::Overflow("ling3 residual hops"))?;
+    for (gpu, bytes) in hop_bytes.into_iter().enumerate() {
+        components.extend(fixed(format!("ling3.r{gpu}.hops"), Location::coordinator(gpu as u8), bytes, live,
+            Category::Transport, "residual hops", maximum));
+    }
+    components.extend(p::serving::SelectorOwners { location: Location::coordinator(head as u8),
+        capacity: usize::try_from(s.decode_rows).map_err(|_| Refusal::Overflow("ling3 selector"))?,
+        vocab: cfg.vocab, device_sampling: true }
+        .allocations("selector", p::serving::ServingOwners::LIFETIME)?.into_iter()
+        .map(|owner| { let bytes = owner.bytes; Component::allocation(owner, ByteCurve::fixed(bytes, maximum), false, maximum) }));
+    if let Some((quota, chunk)) = s.host_prefix {
+        components.extend(p::serving::HostPrefixOwners { quota_bytes: quota, chunk_bytes: chunk }
+            .allocations("ling3.host-prefix", p::serving::ServingOwners::LIFETIME)?.into_iter()
+            .map(|owner| { let bytes = owner.bytes; Component::allocation(owner, ByteCurve::fixed(bytes, maximum), false, maximum) }));
+    }
+    for allowance in allowances {
+        let bytes = allowance.bytes;
+        components.push(Component { activation: Activation::always(), bytes: ByteCurve::fixed(bytes, maximum),
+            kind: ComponentKind::Allowance(allowance) });
+    }
+
+    let mut variables = vec![
+        Variable::AttentionProfiles { layers: (0..cfg.layers).collect(), values: vec![modes(cfg, gpus)] },
+        Variable::Prefill(vec![s.prefill]),
+        Variable::Lanes(vec![1]),
+    ];
+    let spark = |rank: usize| Location { device: Device::Spark(rank as u8), domain: Domain::Managed };
+    // Native NextN drafter: its own arena, MLA pages and scratch on the head GPU;
+    // its 512 routed experts as Spark slices, or whole on the head GPU without Sparks.
+    if let Some((arena, experts)) = inv.mtp.as_ref().filter(|_| s.mtp) {
+        variables.push(Variable::DraftHome(vec![head as u8]));
+        let location = Location::coordinator(head as u8);
+        let draft = Lifetime { first: Phase::DraftLoad, last: Phase::Growth };
+        components.extend(p::weight_arena_components(arena, location, draft, maximum, MemoryKind::DrafterWeights)?);
+        let layer_page = MlaPages::new(cfg, 0, 1, s.record).layer_page_bytes();
+        components.push(Component::allocation(Allocation::buffer("ling3.mtp.pages", location, layer_page, draft,
+            Category::Drafter, "MTP MLA records"), mla_curve(layer_page, 1, maximum), false, maximum));
+        components.extend(fixed("ling3.mtp.scratch", location, workspace::mtp_bytes(cfg, s.decode_rows.max(rows)),
+            draft, Category::Drafter, "MTP step workspace (provisional #508)", maximum));
+        if inv.sparks == 0 {
+            components.extend(p::weight_arena_extent_components("ling3.mtp.experts", experts.whole.bytes(), location,
+                draft, maximum, MemoryKind::DrafterWeights)?);
+        } else {
+            for (rank, slice) in experts.spark.iter().enumerate() {
+                let bytes = WeightArenaLayout::spark_backing_bytes(slice.bytes()).map_err(refusal)?;
+                components.extend(fixed(format!("ling3.spark{rank}.mtp.experts"), spark(rank), bytes, draft,
+                    Category::Experts, "MTP routed expert slices", maximum));
+                components.push(Component { activation: Activation::always(), bytes: ByteCurve::fixed(bytes, maximum),
+                    kind: ComponentKind::DriverPageTables { model: DriverPageTableModel::Sm121Arena,
+                        location: spark(rank), lifetime: draft, backing: format!("ling3.spark{rank}.mtp.experts") } });
+            }
+        }
+    }
+    if let Some(arena) = inv.vision.as_ref().filter(|_| s.vision) {
+        let location = if inv.sparks > 0 { spark(0) } else { Location::coordinator(0) };
+        let bytes = arena.bytes() as u64;
+        let scratch = crate::placement::families::qwen4::encoder::qwen_vision_scratch_bytes(
+            crate::media::QWEN_MAX_IMAGE_TOKENS as u64, cfg.hidden);
+        if inv.sparks > 0 {
+            components.extend(fixed("ling3.vision.weights", location, bytes, Lifetime::RESIDENT, Category::Weights,
+                "vision tower and projector", maximum));
+        } else {
+            components.extend(p::weight_arena_components(arena, location, Lifetime::RESIDENT, maximum,
+                MemoryKind::Weights)?);
+        }
+        components.extend(fixed("ling3.vision.scratch", location, scratch, live, Category::Workspace,
+            "vision encoder scratch (Qwen3-VL tower, provisional #510)", maximum));
+    }
+
+    // Onboarding: one ordered prefix profile; the rest stay on the Spark ranks.
+    let counts = counts(inv);
+    let onboard = variables.len();
+    variables.push(Variable::Onboard { layers: inv.routed.iter().map(|l| l.layer).collect(),
+        destination: (0..gpus as u8).collect(), counts: counts.clone() });
+    if inv.sparks > 0 {
+        variables.push(Variable::ExpertHome { layers: inv.routed.iter().map(|l| l.layer).collect(),
+            rank_sets: vec![(0..inv.sparks as u8).collect()] });
+    }
+    let mut requires = Vec::new();
+    let width = |layer: usize, rank: usize| cuteafd_core::tp_units::LayerShard::new(cfg.moe_intermediate,
+        crate::families::ling3::weights::BLOCK, layer, inv.sparks, rank).map(|shard| shard.width as u64)
+        .map_err(|error| invalid(format!("ling3 Spark slice: {error:?}")));
+    for (option, &count) in counts.iter().enumerate() {
+        let activation = Activation::choice(onboard, option);
+        let remote = count < inv.routed.len();
+        // Every Spark rank serves at least one layer; without Sparks every layer onboards.
+        if remote != (inv.sparks > 0) {
+            requires.push(p::Requires { when: p::Choice { variable: onboard, option }, any_of: vec![] });
+            continue;
+        }
+        if count > 0 {
+            for gpu in 0..gpus {
+                let mut packed = crate::families::ling3::weights::Packed::default();
+                for layer in &inv.routed[..count] { packed.extend(if gpus == 1 { layer.whole } else { layer.halves }); }
+                let location = Location::coordinator(gpu as u8);
+                components.extend(when(p::weight_arena_extent_components(&format!("ling3.r{gpu}.experts.{count}"),
+                    packed.bytes(), location, Lifetime::RESIDENT, maximum, MemoryKind::Experts)?, &activation));
+                let expert_width = (cfg.moe_intermediate / gpus) as u64;
+                components.extend(when(fixed(format!("ling3.r{gpu}.experts.{count}.workspace"), location,
+                    workspace::rtx_expert_bytes(cfg, rows.max(s.decode_rows), expert_width), live,
+                    Category::Workspace, "onboarded expert workspace (provisional #505)", maximum)
+                    .into_iter().collect(), &activation));
+            }
+        }
+        if remote {
+            for rank in 0..inv.sparks {
+                let mut packed = crate::families::ling3::weights::Packed::default();
+                for layer in &inv.routed[count..] { packed.extend(layer.spark[rank]); }
+                let bytes = WeightArenaLayout::spark_backing_bytes(packed.bytes()).map_err(refusal)?;
+                let id = format!("ling3.spark{rank}.experts.{count}");
+                components.extend(when(fixed(&id, spark(rank), bytes, Lifetime::RESIDENT, Category::Experts,
+                    "routed experts (LayerShard intermediate slices)", maximum).into_iter().collect(), &activation));
+                components.push(Component { activation: activation.clone(), bytes: ByteCurve::fixed(bytes, maximum),
+                    kind: ComponentKind::DriverPageTables { model: DriverPageTableModel::Sm121Arena,
+                        location: spark(rank), lifetime: Lifetime::RESIDENT, backing: id } });
+            }
+        }
+    }
+    if inv.sparks > 0 {
+        let runtime = cuteafd_core::memory_layout::spark_runtime_reserve_bytes(0)
+            .ok_or(Refusal::Overflow("Spark runtime residual"))?;
+        for rank in 0..inv.sparks {
+            let widest = inv.routed.iter().map(|layer| width(layer.layer, rank)).collect::<Result<Vec<_>, _>>()?
+                .into_iter().max().unwrap_or(0);
+            components.push(Component { activation: Activation::always(), bytes: ByteCurve::fixed(0, maximum),
+                kind: ComponentKind::Allowance(p::Allowance { location: spark(rank),
+                    bytes: workspace::spark_execution_bytes(cfg, rows, s.prefill.waves, s.decode_rows, widest),
+                    lifetime: live, source: format!("{SPARK_EXECUTION}: ling3.spark{rank}.execution"), assumed: true }) });
+            components.extend(fixed(format!("ling3.spark{rank}.runtime"), spark(rank), runtime, Lifetime::RESIDENT,
+                Category::Runtime, cuteafd_core::memory_layout::spark_runtime_reserve_group(), maximum));
+        }
+        for link in spark_link(cfg, inv.sparks, s)? {
+            components.extend(link.components(maximum)?);
+        }
+    }
+    // Allowance curves carry their own bytes.
+    for component in &mut components {
+        if let ComponentKind::Allowance(allowance) = &component.kind {
+            component.bytes = ByteCurve::fixed(allowance.bytes, maximum);
+        }
+    }
+    p::fixed_request_tails(&mut components, maximum, &["weight arena", "MLA records", "MTP MLA records"])?;
+    let mut contract = p::Contract {
+        phase_order: p::PhaseOrder::TARGET_THEN_DRAFT,
+        spark_reply_formats: (inv.sparks > 0).then(|| cuteafd_core::spark_reply::SparkReplyFormats {
+            prefill: Some(s.replies.prefill(false)), decode: Some(s.replies.decode()) }),
+        resident_weight_limit: s.weight_limit,
+        page_rows,
+        pool_page_multiple: 1,
+        maximum_pages: maximum,
+        gpus,
+        variables,
+        requires,
+        components,
+    };
+    contract.add_driver_page_tables();
+    Ok(contract)
+}
+
+/// Layer modes: everything on one GPU; on a pair KDA heads split and each MLA
+/// layer is whole on its alternating owner with split FFN neurons.
+pub fn modes(cfg: &Ling3Config, gpus: usize) -> Vec<LayerMode> {
+    (0..cfg.layers).map(|layer| match (gpus, cfg.attention[layer]) {
+        (1, _) => WHOLE,
+        (_, crate::families::ling3::Ling3Attention::Kda) => LayerMode::HeadSplit,
+        (_, crate::families::ling3::Ling3Attention::Mla) => LayerMode::Whole {
+            gpu: cache::mla_owner(cfg, layer, gpus).unwrap_or(0) as u8, ffn: FfnMode::Split },
+    }).collect()
+}
+
+/// Residual hops: F32 hidden rows (provisional until the L8 engine fixes the
+/// residual dtype), from GPU 0's embedding to the head GPU.
+pub fn hop_spec(cfg: &Ling3Config, s: &Settings, gpus: usize) -> placement::HopSpec {
+    placement::HopSpec { storage: placement::HopStorage::ReceiveSlots, row_bytes: cfg.hidden as u64 * 4,
+        rows: s.prefill.rows.max(s.decode_rows), lanes: s.prefill.waves, entry_gpu: 0, head_gpu: head_rank(gpus) as u8,
+        terminal: if gpus == 1 { placement::TerminalHome::AttentionOwner } else { placement::TerminalHome::Head } }
+}
+
+/// The executable placement a solve resolved: layer modes, expert homes
+/// (ordered onboarding prefix, whole on one GPU or TP2 halves on a pair),
+/// residual homes and hops, and every charged item per GPU.
+pub fn execution(cfg: &Ling3Config, inv: &Inventory, s: &Settings, solved: &p::ResolvedPlan)
+    -> Result<placement::Placement, Refusal> {
+    use placement::{AttentionClass, AttentionPlacement, ExpertHome, ExpertRange, LayerAssignment};
+    let gpus = inv.gpus;
+    let modes = modes(cfg, gpus);
+    if solved.decisions.attention != modes || solved.decisions.prefill != s.prefill || solved.decisions.lanes != 1 {
+        return Err(invalid("ling3 resolved execution differs from the prepared contract"));
+    }
+    let local: Vec<usize> = solved.decisions.onboard_layers.iter().flatten().copied()
+        .collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+    let count = local.len();
+    if local.iter().ne(inv.routed[..count].iter().map(|l| &l.layer)) {
+        return Err(invalid("ling3 resolved onboarding is not the declared ordered prefix"));
+    }
+    let pair = gpus == 2;
+    let mut packed = crate::families::ling3::weights::Packed::default();
+    for layer in &inv.routed[..count] { packed.extend(if pair { layer.halves } else { layer.whole }); }
+    let layers = modes.iter().enumerate().map(|(layer, &mode)| LayerAssignment { mode,
+        experts: if !cfg.is_moe(layer) { ExpertHome::Dense }
+            else if local.contains(&layer) { if pair { ExpertHome::RtxTp2 } else { ExpertHome::RtxWhole { gpu: 0 } } }
+            else { ExpertHome::Spark } }).collect();
+    let spec = hop_spec(cfg, s, gpus);
+    let attention = if pair { AttentionPlacement::Layers } else { AttentionPlacement::Heads };
+    let placement = placement::Placement {
+        pool_tokens: solved.pool_tokens,
+        pool_limits: placement::PoolLimits(vec![]),
+        attention_placement: attention,
+        attention_by_kind: vec![(AttentionClass::Kda, if pair { AttentionPlacement::Heads } else { attention }),
+            (AttentionClass::Mla, attention)],
+        peer_row_bytes: 0,
+        onboard_layers: count,
+        max_pool_tokens_no_onboard: None,
+        layers,
+        movables: Vec::new(),
+        expert_ranges: (0..gpus).map(|_| if pair || count == 0 { ExpertRange { first: 0, layers: 0, peak_bytes: 0 } }
+            else { ExpertRange { first: local[0], layers: count, peak_bytes: packed.bytes() } }).collect(),
+        residual: placement::residual_homes(&modes, &spec).map_err(|error| invalid(format!("ling3 hops: {error}")))?,
+        hops: placement::plan_hops(&modes, &spec).map_err(|error| invalid(format!("ling3 hops: {error}")))?,
+        tp2: (pair && count > 0).then(|| placement::Tp2Range { first: local[0], layers: count,
+            peak_bytes: [packed.bytes(); 2] }),
+        draft_experts: None,
+        items: (0..gpus).map(|gpu| solved.items(Location::coordinator(gpu as u8))).collect::<Result<_, _>>()?,
+    };
+    EXECUTOR.check(&placement).map_err(|error| invalid(format!("ling3 executor: {error}")))?;
+    Ok(placement)
+}
+
+/// The Spark endpoint on GPU 0 at the admitted unit (BF16 ingress). The wire
+/// geometry is Ling's own (no shared `ExpertGeometry` constant until L7c).
+pub fn spark_link(cfg: &Ling3Config, ranks: usize, s: &Settings) -> Result<Vec<placement::PreparedSparkLink>, Refusal> {
+    use placement::{PreparedSparkLink, SparkEndpointOwners, SparkIntakeCandidates};
+    let geometry = cuteafd_core::ExpertGeometry { hidden: cfg.hidden as u32, experts: cfg.experts as u32,
+        topk: cfg.topk as u32, intermediate: cfg.moe_intermediate as u32, layers: cfg.layers as u32,
+        activation: cuteafd_core::ExpertActivation::SiluUnclamped };
+    let rings = crate::plan::layout::spark_ring_geometry(1);
+    Ok(vec![PreparedSparkLink::endpoint("ling3.spark", 0, SparkEndpointOwners { ranks, geometry,
+        endpoint: cuteafd_core::SparkEndpoint { ring_depth: None,
+            capacity: u32::try_from(s.prefill.rows).map_err(|_| Refusal::Overflow("ling3 transport rows"))?,
+            ingress: cuteafd_core::SparkIngress::Bf16, partial_reply_bytes: None },
+        rings: cuteafd_core::SparkRings { max_frame_bytes: rings.max_frame_bytes, depth: rings.depth,
+            slot_bytes: rings.slot_bytes, alignment: rings.alignment } },
+        usize::try_from(s.prefill.waves).map_err(|_| Refusal::Overflow("ling3 transport waves"))?,
+        true, true, SparkIntakeCandidates::Probed, s.replies.prefill(false), Lifetime::TARGET)?])
+}
+
+struct Prepared(p::Contract);
+impl p::Recipe for Prepared {
+    fn prepare(&self, _: &p::Request) -> Result<p::Contract, Refusal> { Ok(self.0.clone()) }
+}
+
+/// One joint solve: memory-bounded pool, then the contract at that domain.
+pub fn solve(cfg: &Ling3Config, inv: &Inventory, s: &Settings, mut budgets: Vec<p::Budget>)
+    -> Result<p::ResolvedPlan, Refusal> {
+    let mut facts = placement::PoolFacts::new(s.context, s.pool.filter(|&n| n > 0), cache::PAGE_ROWS);
+    facts.encoding_limit = Some(u32::MAX as u64);
+    facts.target = s.target;
+    for gpu in 0..inv.gpus {
+        let budget = budgets.iter().find(|b| b.locations == [Location::coordinator(gpu as u8)])
+            .ok_or_else(|| invalid(format!("ling3 has no rtx{gpu} budget")))?;
+        facts.memory.push(placement::PoolMemory { available_bytes: budget.available()?,
+            bytes_per_unit: page_bytes(cfg, s, gpu, inv.gpus) });
+    }
+    let pool = placement::prepare_pool(facts).map_err(|error| invalid(format!("ling3 pool: {error}")))?;
+    let maximum = (pool.maximum_tokens() / cache::PAGE_ROWS).max(1);
+    let mut contract = contract(cfg, inv, s, maximum)?;
+    placement::sampled_baseline::charge_once(&mut budgets, &mut contract, "ling3")?;
+    let request = p::Request {
+        context: s.context,
+        pool: s.pool.filter(|&n| n > 0).map_or(p::Pin::Auto, p::Pin::Exact),
+        onboard: s.onboard,
+        prefill: p::Pin::Exact(s.prefill),
+        operation: p::Operation::Serving,
+        resident_weight_limit: s.weight_limit,
+        spark_reply_formats: s.replies,
+    };
+    let named = owner_names(&contract);
+    p::solve_prepared(request, budgets.clone(), &Prepared(contract), &pool)
+        .map_err(|refusal| with_owners(refusal, &budgets, &named))
+}
+
+/// Every owner the contract charges, by location: allocation ids, allowance
+/// sources and page-table backings, with the onboarding count of a
+/// count-indexed owner written as `{n}`.
+fn owner_names(contract: &p::Contract) -> Vec<(Location, String)> {
+    let generic = |id: &str| match id.split_once(".experts.") {
+        Some((head, tail)) if tail.split('.').next().is_some_and(|n| n.parse::<usize>().is_ok()) =>
+            format!("{head}.experts.{{n}}{}", tail.split_once('.').map_or(String::new(), |(_, rest)| format!(".{rest}"))),
+        _ => id.to_owned(),
+    };
+    let mut out = std::collections::BTreeSet::new();
+    for component in &contract.components {
+        let (location, name) = match &component.kind {
+            ComponentKind::Allocation { template, .. } => (template.location, generic(&template.id)),
+            ComponentKind::Allowance(a) | ComponentKind::PhysicalAllowance(a) => (a.location, a.source.clone()),
+            ComponentKind::DriverPageTables { location, backing, .. } =>
+                (*location, format!("{} page tables", generic(backing))),
+            _ => continue,
+        };
+        out.insert((location, name));
+    }
+    out.into_iter().collect()
+}
+
+/// The shared search reports a capacity witness by budget; name the Ling
+/// owners that budget holds so a refusal says which owner does not fit.
+fn with_owners(refusal: Refusal, budgets: &[p::Budget], named: &[(Location, String)]) -> Refusal {
+    match refusal {
+        Refusal::Capacity { budget, phase, required, available, owners } if owners.is_empty() => {
+            let locations = budgets.iter().find(|b| b.id == budget).map(|b| b.locations.clone()).unwrap_or_default();
+            let owners = named.iter().filter(|(location, _)| locations.contains(location))
+                .map(|(_, name)| name.clone()).collect();
+            Refusal::Capacity { budget, phase, required, available, owners }
+        }
+        Refusal::FullContextShortfall { context, requirement, tokens, limiting } => Refusal::FullContextShortfall {
+            context, requirement, tokens, limiting: Box::new(with_owners(*limiting, budgets, named)) },
+        other => other,
+    }
+}
+
+/// Coordinator budget with a forecast CUDA context (no ling3 modules exist yet).
+pub fn planned_budget(gpu: u8, bytes: u64) -> p::Budget {
+    let context = placement::ArchContext::coordinator(bytes, None).context_bytes;
+    p::Budget { id: format!("rtx{gpu}"), locations: vec![Location::coordinator(gpu)], physical_bytes: bytes,
+        logical_bytes: bytes, headroom: placement::reserve::gpu("ling3"),
+        baseline: p::Baseline::Forecast { occupied: context,
+            source: "SM120 CUDA context forecast; ling3 native modules are not built yet (#503)".into(), assumed: true } }
+}
+
+pub fn spark_budget(rank: u8, bytes: u64) -> p::Budget {
+    p::Budget { id: format!("spark{rank}"), locations: vec![Location { device: Device::Spark(rank), domain: Domain::Managed }],
+        physical_bytes: bytes, logical_bytes: bytes, headroom: placement::reserve::spark(),
+        baseline: p::Baseline::Forecast { occupied: 0, source: "Spark worker arena owned by the serving process".into(),
+            assumed: false } }
+}

@@ -1,0 +1,188 @@
+//! Ling-3.2-flash `cuteafd plan --layout` over the shared contract planner
+//! (#502 L6). Header-exact inventories in, one joint solve out; every owner
+//! is named in [`crate::placement::families::ling3`]. Sizing only: the family
+//! stays Planned until the kernels and engine land, so `--require-ready` refuses.
+use anyhow::{ensure, Context, Result};
+use cuteafd_core::memory_layout::{Basis, Category, DeviceKind, DeviceLayout, HostLayout, Item, ItemLifetime, MemoryLayout};
+
+use super::Model;
+use crate::families::ling3::{cache::{self, KdaLayout, KdaState}, weights};
+use crate::placement::{self, families::ling3 as recipe, planner as p, AttentionPlacement};
+use crate::plan::{layout::LayoutOptions, ExpertPlacement, PlanInput, PlanReport, SolvedPhaseLedger};
+use crate::serving_capacity::WeightArenaLayout;
+
+const GIB: f64 = (1u64 << 30) as f64;
+
+fn empty(notes: Vec<String>) -> MemoryLayout {
+    MemoryLayout { devices: Vec::new(), pool_tokens: 0, waste: Vec::new(), notes }
+}
+
+/// The header-exact inventories for `gpus` coordinator GPUs and `sparks` Spark ranks.
+pub(super) fn inventory(model: &Model, input: &PlanInput, gpus: usize, sparks: usize) -> Result<recipe::Inventory> {
+    let checkpoint = input.checkpoint();
+    ensure!(checkpoint.missing_shards.is_empty(),
+        "Ling owners are header-exact: {} shards are not readable (first {})", checkpoint.missing_shards.len(),
+        checkpoint.missing_shards[0]);
+    let cfg = model.cfg();
+    let tensors: Vec<(String, Vec<usize>, u64)> = checkpoint.tensors.iter()
+        .map(|t| (t.meta.name.clone(), t.meta.shape.clone(), t.meta.byte_length)).collect();
+    let targets = (0..gpus).map(|gpu| WeightArenaLayout::new(format!("ling3.r{gpu}.weights"),
+        weights::coordinator_tensors(cfg, &tensors, gpu, gpus, weights::target)?)).collect::<Result<Vec<_>>>()?;
+    let (routed, next) = weights::routed_layers(cfg, &tensors, sparks, model.has_mtp())?;
+    let mtp = match next {
+        Some(experts) => {
+            let head = weights::head_rank(gpus);
+            let names = weights::coordinator_tensors(cfg, &tensors, head, gpus, |part| part == weights::Part::Mtp)?;
+            Some((WeightArenaLayout::new("ling3.mtp.weights", names)?, experts))
+        }
+        None => None,
+    };
+    let vision: Vec<(String, usize)> = tensors.iter()
+        .filter(|(name, _, _)| weights::part(cfg, name) == Some(weights::Part::Vision))
+        .map(|(name, _, bytes)| Ok((name.clone(), usize::try_from(*bytes)?))).collect::<Result<_>>()?;
+    let vision = (!vision.is_empty()).then(|| WeightArenaLayout::new("ling3.vision.weights", vision)).transpose()?;
+    Ok(recipe::Inventory { gpus, sparks, targets, routed, mtp, vision })
+}
+
+pub(super) fn layout(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut LayoutOptions,
+    requested: ExpertPlacement) -> MemoryLayout {
+    match solve(model, input, report, opts, requested) {
+        Ok(memory) => memory,
+        Err(error) => {
+            report.refuse_placement(format!("Ling-3.2-flash placement refused: {error:#}"),
+                "Use more Spark ranks, automatic RTX onboarding, a supported DECODE_ROWS/MLA_KV_CACHE pair, \
+                fewer PREFIX_SLOTS or a larger --spark-memory-cap.");
+            empty(vec![format!("{error:#}")])
+        }
+    }
+}
+
+fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut LayoutOptions,
+    requested: ExpertPlacement) -> Result<MemoryLayout> {
+    let cfg = model.cfg();
+    let gpus = opts.rtx_bytes.len();
+    let sparks = requested.spark_ranks();
+    report.bytes_by_owner.clear();
+    ensure!(matches!(gpus, 1 | 2), "Ling-3.2-flash runs on one or two RTX coordinators, not {gpus}");
+    ensure!(sparks <= cfg.moe_intermediate / weights::BLOCK,
+        "{sparks} Spark ranks exceed the ten 128-row blocks of a routed expert");
+    ensure!(!opts.host_embedding, "Ling-3.2-flash keeps its BF16 embedding on the device (host placement is L8, #506)");
+    let attention = report.requested_attention;
+    ensure!(attention.is_none_or(|a| a != AttentionPlacement::Context),
+        "Ling-3.2-flash has no context-split MLA executor (two RTX split KDA heads and alternate whole MLA owners)");
+    report.attention_placement = if gpus == 1 { AttentionPlacement::Heads } else { AttentionPlacement::Layers };
+    if opts.inventory {
+        return Ok(empty(vec!["Ling-3.2-flash inventory: run --layout for the joint owner solve".into()]));
+    }
+    let limits = crate::plan::Family::prefill_limits(&super::LING3);
+    let prefill = crate::plan::layout::resolve_prefill(input, report, opts, sparks, limits)?;
+    report.prefill_reserve_rows = Some(prefill.span_rows);
+    let shape = p::PrefillShape { rows: prefill.unit_rows, waves: prefill.waves };
+    let decode_rows = u64::from(opts.decode_rows.max(1));
+    cache::check_record(opts.mla_kv, decode_rows)?;
+    let slots = opts.resolved_concurrency("ling3");
+    cuteafd_core::concurrency::validate("ling3", slots)?;
+    ensure!(opts.state_slots.is_none_or(|n| n == slots), "Ling KDA state slots follow CONCURRENCY ({slots})");
+    let state = if opts.glmf_kda_state.bytes() == 2 { KdaState::Bf16 } else { KdaState::F32 };
+    let mtp = opts.native_mtp_layers > 0 && model.has_mtp();
+    let inv = inventory(model, input, gpus, sparks)?;
+
+    // Context, retained marks and the host prefix tier.
+    let ceiling = cfg.max_position;
+    ensure!(opts.context_tokens <= ceiling, "requested context {} exceeds Ling's {ceiling}", opts.context_tokens);
+    let context = if opts.context_tokens == 0 { ceiling } else { opts.context_tokens };
+    let kda = KdaLayout::new(cfg, gpus, state)?;
+    let slot_bytes = kda.slot_bytes()? * gpus as u64;
+    let host_geom = cuteafd_core::prefix::HostCacheGeometry { unit_rows: cache::PAGE_ROWS,
+        page_bytes: (0..gpus).map(|gpu| cache::MlaPages::new(cfg, gpu, gpus, opts.mla_kv).page_bytes()).sum(),
+        mark_bytes: slot_bytes, draft_bytes: 0,
+        draft_page_bytes: if mtp { cache::MlaPages::new(cfg, 0, 1, opts.mla_kv).layer_page_bytes() } else { 0 } };
+    let (total, free) = crate::plan::layout::recipe_host_memory(opts)?;
+    let entries = opts.prefix_entries("ling3");
+    let host_tier = opts.host_cache_bytes != Some(0);
+    let marks = opts.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(slots, entries,
+        slot_bytes, opts.mimo_prefix_mark_bytes, host_tier));
+    let host_prefix = if entries == 0 || !host_tier { None } else {
+        let chunk = host_geom.chunk_bytes();
+        let quota = host_geom.resolve(opts.host_cache_bytes, context, slots, total, chunk)
+            .context("Ling host prefix quota overflows")?;
+        ensure!(quota > 0, "Ling host prefix quota resolves to zero");
+        Some((quota, chunk.min(quota)))
+    };
+
+    let mut budgets: Vec<p::Budget> = opts.rtx_bytes.iter().enumerate()
+        .map(|(gpu, &bytes)| recipe::planned_budget(gpu as u8, bytes)).collect();
+    budgets.extend((0..sparks).map(|rank| recipe::spark_budget(rank as u8, opts.spark_capacity(rank))));
+    let host_headroom = placement::reserve::host(total, placement::reserve::DEFAULT_HOST_FLOOR);
+    budgets.push(p::Budget { id: "host".into(), locations: vec![p::Location::HOST, p::Location::PINNED],
+        physical_bytes: total, logical_bytes: total, headroom: host_headroom,
+        baseline: p::Baseline::Sampled { free, phase: p::Phase::Load, source: "host/cgroup MemAvailable".into() } });
+    let onboard = match opts.resolve_onboard(inv.routed.len()) {
+        Some(placement::Onboard::Layers(count)) => p::Pin::Exact(count as u64),
+        _ => p::Pin::Auto,
+    };
+    let settings = recipe::Settings {
+        context: p::Context::resolve(context, (opts.context_tokens > 0).then_some(context)),
+        pool: opts.pool_tokens, target: opts.target_pool_tokens, slots, marks, decode_rows, prefill: shape,
+        record: opts.mla_kv, state, onboard, mtp, vision: report.vision != crate::plan::MediaMode::Off,
+        graphs: opts.decode_graphs, host_prefix, replies: opts.spark_reply_formats,
+        weight_limit: (opts.weight_budget_bytes > 0).then_some(placement::ResidentWeights(opts.weight_budget_bytes)),
+        peer_diagnostics: crate::serving_capacity::peer_wait_diagnostics(),
+    };
+    let plan = recipe::solve(cfg, &inv, &settings, budgets).map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
+
+    // Render: the solved owners per device, the host ledger and the report.
+    let onboarded = plan.decisions.onboard_layers.iter().flatten().collect::<std::collections::BTreeSet<_>>().len();
+    let mut devices = Vec::new();
+    for gpu in 0..gpus {
+        let mut items = plan.items(p::Location::coordinator(gpu as u8))?;
+        items.push(Item::new(Category::Runtime, "CUDA context", "sm_120",
+            placement::ArchContext::coordinator(opts.rtx_bytes[gpu], None).context_bytes, Basis::Estimated));
+        items.extend(placement::reserve::gpu_item("ling3"));
+        devices.push(DeviceLayout { kind: DeviceKind::Rtx, index: gpu as u32, capacity_bytes: opts.rtx_bytes[gpu],
+            worker_budget_bytes: 0, kv_tokens: plan.pool_tokens, items });
+    }
+    let mut widest = 0u64;
+    for rank in 0..sparks {
+        let location = p::Location { device: p::Device::Spark(rank as u8), domain: p::Domain::Managed };
+        let items = plan.items(location)?;
+        widest = widest.max(items.iter().filter(|i| i.category == Category::Experts).map(|i| i.bytes).sum());
+        devices.push(DeviceLayout { kind: DeviceKind::Spark, index: rank as u32, capacity_bytes: opts.spark_capacity(rank),
+            worker_budget_bytes: opts.spark_capacity(rank), kv_tokens: 0, items });
+    }
+    let mut host_items = Vec::new();
+    for location in [p::Location::HOST, p::Location::PINNED] {
+        host_items.extend(plan.items(location)?.into_iter().filter(|i| i.category != Category::Prefix)
+            .map(|item| item.with_lifetime(ItemLifetime::PostReadyReserve)));
+    }
+    let quota = host_prefix.map_or(0, |(quota, _)| quota);
+    report.host_budget_bytes = quota;
+    report.host_ledger = Some(HostLayout::new(total, free, host_headroom, quota, host_items)
+        .context("Ling host ledger overflow")?);
+    report.phase_ledger = Some(SolvedPhaseLedger::from(&plan));
+    report.onboard_layers = Some(onboarded);
+    report.solver_placement = Some(recipe::execution(cfg, &inv, &settings, &plan)
+        .map_err(|refusal| anyhow::anyhow!("{refusal}"))?);
+    let routed_bytes: u64 = inv.routed.iter().map(|l| l.whole.bytes()).sum();
+    report.bytes_by_owner.insert("coordinator target arenas".into(), inv.targets.iter().map(|t| t.bytes() as u64).sum());
+    report.bytes_by_owner.insert("routed expert weights".into(), routed_bytes);
+    report.spark_rank_share = if routed_bytes == 0 { 0.0 } else { widest as f64 / routed_bytes as f64 };
+    report.solved_spark_expert_layers = Some(inv.routed[onboarded..].iter().map(|l| l.layer as u32)
+        .filter(|_| sparks > 0).collect());
+    // Sizing only: a fit is a memory result; the descriptor stays Planned.
+    report.sizing_admitted = report.fits && report.placement_supported;
+    let notes = vec![
+        format!("Ling-3.2-flash shared contract (#502 L6): {gpus} RTX ({}), {sparks} Spark ranks; pool {} tokens; \
+            C{slots} KDA slots + {marks} device marks ({} each); DECODE_ROWS {decode_rows}; MLA_KV_CACHE {}; \
+            {onboarded} of {} routed layers onboarded ({})", if gpus == 1 { "every layer on rtx0" }
+            else { "KDA heads split, MLA layers alternate whole owners, dense/shared FFN TP2" },
+            plan.pool_tokens, slot_bytes, opts.mla_kv.label(), inv.routed.len(),
+            if gpus == 1 { "whole layers" } else { "TP2 halves" }),
+        format!("Spark: LayerShard slices of routed layers {}..={}; widest rank {:.1} GiB",
+            inv.routed.get(onboarded).map_or(cfg.layers, |l| l.layer), cfg.layers - 1, widest as f64 / GIB),
+        "Provisional owners (labelled, estimated): KDA/MLA/FFN/MTP step workspaces, decode graphs, Spark execution and \
+            vision scratch, until the ling3 programs publish their census (#503/#505/#506/#508/#510).".into(),
+        "Sizing only: Ling-3.2-flash is Planned until its kernels (#503-#505) and engine (#506) land.".into(),
+    ];
+    Ok(MemoryLayout { devices, pool_tokens: plan.pool_tokens, waste: Vec::new(), notes })
+}

@@ -280,6 +280,9 @@ MERGE_INSTALLED_PLANNERS = (
     'families::kimi_k3::startup::tests::installed_launches_are_charged_for_no_integer_record_program',
     'families::kimi_k3::startup::tests::single_gpu_k31_startup_resolves_whole_kda_and_binds_state_owners',
     'shared::experts::rtx::local_physical_tests::installed_glm_local_physical_equals_serving',
+    # Ling-3.2-flash official release headers (and the plain K4 package synthesized from them).
+    'plan::families::ling3::tests::installed_ling3_min_and_max_layouts_from_bound_owners',
+    'plan::families::ling3::tests::installed_ling3_k4_package_min_and_max_layouts',
 )
 INSTALLED_INPUT_TESTS = (
     *MERGE_INSTALLED_PLANNERS,
