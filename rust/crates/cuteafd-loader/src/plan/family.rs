@@ -71,6 +71,12 @@ pub trait FamilyModel: Send + Sync {
     /// `--mapped-table-preload-gib` admits them; the plan admits it only then.
     fn mapped_table_preload(&self) -> bool { false }
 
+    /// A mapped-only table contract with verified family-specific headers.
+    /// When present, replaces the generic shard census and preload policy;
+    /// incomplete/invalid headers may report zero verified tables and a reason.
+    fn mapped_only_table_placement(&self, _checkpoint: &Checkpoint)
+        -> Option<crate::formats::mapped_preload::MappedPlacement> { None }
+
     /// Resolve automatic vision to the mode this executor can actually admit.
     fn vision_mode(&self, mode: super::MediaMode) -> super::MediaMode { mode }
 

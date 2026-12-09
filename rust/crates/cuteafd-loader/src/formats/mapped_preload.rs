@@ -18,7 +18,7 @@ pub struct MappedPlacement {
     pub preloaded_bytes: u64,
     pub cap_bytes: u64,
     /// Every table's bytes, rows and scales, where the runtime can preload
-    /// them all ([`Self::admit_tables`]); 0 otherwise.
+    /// them all ([`Self::admit_tables`]) or reports a mapped-only payload; 0 otherwise.
     #[serde(default)]
     pub table_bytes: u64,
     pub host_budget_bytes: u64,

@@ -455,7 +455,8 @@ fn host_owners_with_memory(args: &EngineArgs, cfg: &Qwen4Config, layers: usize, 
         (false, _) => None,
     };
     let (bounds, mtp_upload) = UploadInputs { prefill_rows: usize::try_from(unit_rows)?,
-        waves: usize::try_from(waves)?, spark: spark_ranks > 0, mtp: mtp && cfg.mtp_layers > 0, ple_ids: !mapped, packed_decode_tables: owners == 1 }
+        waves: usize::try_from(waves)?, spark: spark_ranks > 0, mtp: mtp && cfg.mtp_layers > 0, ple_ids: !mapped,
+        packed_decode_tables: cuteafd_loader::families::qwen4::packs_prefill(cfg.architecture, owners, spark_ranks > 0, mtp && cfg.mtp_layers > 0) }
         .bounds_with_decode_rows(cfg, decode_rows)?;
     let (prefix_quota, prefix_chunk) = match &args.planner_host_prefix {
         Some((prefix, concurrency)) if prefix.prefix_cache_entries != 0 && prefix.host_cache_bytes.enabled() =>

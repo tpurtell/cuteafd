@@ -232,6 +232,7 @@ pub struct MoeExecution {
     pub onboard_layers: Vec<usize>,
     pub experts: AdmittedMoeExperts,
     pub host: QwenHost,
+    pub mapped_placement: crate::formats::mapped_preload::MappedPlacement,
     pub embedding_home: EmbeddingHome,
     pub embedding_bytes: u64,
     pub core_arenas: Vec<Allocation>,
@@ -570,10 +571,9 @@ impl Model {
         Ok(bytes)
     }
 
-    /// Exact byte size of the checkpoint's mapped PLE n-gram table.
-    pub fn ple_table_bytes(&self) -> u64 {
-        let cfg = &self.model.geometry;
-        (self.model.ple_table_rows as u64) * (cfg.ple_dim / cfg.ple_rows()) as u64
+    /// Resolved mapped placement from the checked checkpoint PLE inventory.
+    pub fn mapped_placement(&self) -> crate::formats::mapped_preload::MappedPlacement {
+        self.model.mapped_placement()
     }
 
     /// The programs coordinator `rank` loads: the shape's core set (startup loads the same
@@ -604,13 +604,13 @@ impl Model {
 }
 
 /// The shared Qwen coordinator host owners, by the formulas the live Qwen engine admits:
-/// the preloaded PLE table with its mapped-row owners, every attention owner's retained
+/// the mapped PLE table with its mapped-row owners, every attention owner's retained
 /// step uploads, pinned and scoring logits, host prefix tier, Spark transport rings/egress/intake
 /// when remote routing is active, and the host media embedding cache when vision is active.
 pub fn host_owners(
     cfg: &Qwen4Config,
     s: &Shape,
-    table: u64,
+    table: &crate::formats::mapped_preload::MappedPlacement,
     embedding_bytes: u64,
     memory: HostMemory,
     context: u64,
@@ -618,7 +618,8 @@ pub fn host_owners(
 ) -> Result<QwenHost> {
     let vocab = cfg.vocab_size as u64;
     let mapped = cfg.ple_layers.first().is_some_and(|&layer| layer < cfg.layers);
-    ensure!(mapped, "Qwen4 MoE requires its checkpoint PLE table");
+    ensure!(mapped && table.mapped == 1 && table.table_bytes > 0 && table.preloaded == 0 && table.preloaded_bytes == 0,
+        "Qwen4 MoE requires its mapped checkpoint PLE table");
     let waves = s.prefill_waves.max(1);
     let span_rows = (s.prefill_rows * waves) as u64;
     let ple = PleHost::new_with_decode_rows(
@@ -634,7 +635,7 @@ pub fn host_owners(
         spark: remote,
         mtp: s.mtp && cfg.mtp_layers > 0,
         ple_ids: false,
-        packed_decode_tables: s.rtx == 1,
+        packed_decode_tables: crate::families::qwen4::packs_prefill(cfg.architecture, s.rtx, remote, s.mtp && cfg.mtp_layers > 0),
     };
     let (bounds, mtp_upload) = uploads.bounds_for_unit_prefill(cfg, s.decode_rows, true)?;
     let (prefix_quota, prefix_chunk) = if s.host_cache_bytes == Some(0) {
@@ -687,9 +688,8 @@ pub fn host_owners(
             }
             _ => anyhow::bail!("Qwen4 MoE embedding cannot live on a nonzero RTX rank"),
         },
-        // A fully preloaded table never starts the process table reactor.
-        table_reactor: 0,
-        preloaded_tables: table,
+        table_reactor: crate::formats::mapped_table::table_reactor_workspace_bytes(table.mapped) as u64,
+        preloaded_tables: table.preloaded_bytes,
         spark,
     })
 }
@@ -781,6 +781,7 @@ pub struct QwenMoe<'a> {
     model: &'a Model,
     shape: &'a Shape,
     embedding_bytes: u64,
+    mapped_placement: crate::formats::mapped_preload::MappedPlacement,
     expert: &'a ExpertPrograms,
     core: &'a CorePrograms,
     budgets: Vec<Budget>,
@@ -928,7 +929,7 @@ impl<'a> QwenMoe<'a> {
             .push(PoolMemory { available_bytes: capacity, bytes_per_unit: cache.ranks[0].persistent_unit_bytes });
         let pool = prepare_pool(facts)?;
         ensure!(pool.ceiling() / UNIT > 0, "no complete QSA allocation unit fits the physical budgets");
-        Ok(Self { model, shape, embedding_bytes, expert, core, budgets, pending_code, blas_head,
+        Ok(Self { model, shape, embedding_bytes, mapped_placement: model.mapped_placement(), expert, core, budgets, pending_code, blas_head,
             encoders: QwenEncoders::default(),
             graph_census: if s.live_core && model.measured_live_owner(s, expert, core)? {
                 GraphReserveSource::Census(crate::serving_capacity::qwen_graphs::qwen4_moe_live_resolve_reserve)
@@ -1228,10 +1229,10 @@ impl<'a> QwenMoe<'a> {
                 rank_sets: vec![(0..s.sparks as u8).collect()],
             });
         }
-        let table = self.model.ple_table_bytes();
+        let table = &self.mapped_placement;
         let embedding_bytes = self.embedding_bytes;
         ensure!(
-            table.checked_add(2) == Some(self.model.model.source_bytes.ple_table_and_scale),
+            table.table_bytes.checked_add(2) == Some(self.model.model.source_bytes.ple_table_and_scale),
             "unexpected PLE table scale"
         );
         let host = self.budgets.iter().find(|b| b.locations.contains(&Location::HOST)).context("host budget")?;
@@ -1923,7 +1924,7 @@ impl<'a> QwenMoe<'a> {
         let s = self.shape;
         let MoeLoadGeometry { placement, owners, onboard_layers: local, experts } = self.load_geometry(solved)?;
         let cfg = &self.model.model.geometry;
-        let table = self.model.ple_table_bytes();
+        let table = &self.mapped_placement;
         let embedding_bytes = self.embedding_bytes;
         let host_budget = self.budgets.iter().find(|b| b.locations.contains(&Location::HOST)).context("host budget")?;
         let memory = HostMemory { total: host_budget.physical_bytes, available: host_budget.available()? };
@@ -1979,6 +1980,7 @@ impl<'a> QwenMoe<'a> {
             onboard_layers: local,
             experts,
             host,
+            mapped_placement: table.clone(),
             embedding_home: s.embedding_home,
             embedding_bytes,
             core_arenas,
@@ -2927,9 +2929,9 @@ pub(crate) mod tests {
             "../../../../tests/fixtures/qwen4_moe_text_config.json"
         ))?)?;
         let memory = HostMemory { total: 128 << 30, available: 120 << 30 };
-        let table = 1 << 30;
+        let table = Qwen4MoeFp8::mapped_ple_headers(&synthetic_qwen4_moe_checkpoint()?, &cfg)?;
         let owners = |s: &Shape, remote: bool| -> Result<Vec<Component>> {
-            Ok(host_owners(&cfg, s, table, 0, memory, 262_144, remote)?.components(4096)?)
+            Ok(host_owners(&cfg, s, &table, 0, memory, 262_144, remote)?.components(4096)?)
         };
         let allocation = |components: &[Component], id: &str| {
             components.iter().find_map(|c| match &c.kind {
@@ -2943,7 +2945,11 @@ pub(crate) mod tests {
         let auto = owners(&s, true)?;
         assert_eq!(
             allocation(&auto, "qwen.host.tables.preloaded"),
-            Some((Location::HOST, Category::Tables, table))
+            None
+        );
+        assert_eq!(
+            allocation(&auto, "qwen.host.table_reactor"),
+            Some((Location::HOST, Category::Workspace, 18 << 20))
         );
         for id in ["qwen.host.ple.staging", "qwen.host.ple.worker", "qwen.host.ple.row_cache"] {
             assert!(allocation(&auto, id).is_some(), "missing {id}");
@@ -3532,6 +3538,105 @@ pub(crate) mod tests {
             // facts, decisions and pool, with each coordinator sample charged once.
             let planned = recipe_forecast(&model, s, forecast_budgets(&budgets), &expert, &core)?;
             crate::placement::sampled_baseline::testing::assert_charged_once(&planned, &solved, &samples(&budgets));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mapped_ple_host_admission_and_census() -> Result<()> {
+        let (_dir, expert, core, model) = fixture()?;
+        let expected = model.mapped_placement();
+        assert_eq!(expected.table_bytes, 20_480_458_752);
+        assert_eq!((expected.mapped, expected.preloaded, expected.preloaded_bytes), (1, 0, 0));
+        for cap in [0, expected.table_bytes] {
+            let report = crate::plan::PlanInput::from_checkpoint(synthetic_qwen4_moe_checkpoint()?)
+                .plan(&crate::plan::PlanOptions {
+                    placement: crate::plan::ExpertPlacement::from_spark_ranks(0),
+                    mapped_scale_preload_bytes: cap,
+                    mapped_scale_host_budget_bytes: Some(expected.table_bytes),
+                    ..Default::default()
+                })?;
+            assert_eq!(report.mapped_placement, expected);
+            assert!(!report.bytes_by_owner.contains_key("host-preloaded"));
+        }
+        for rtx in [1, 2] {
+            for mount in [MountMode::DirectMount, MountMode::PushGroup] {
+                let mut s = text(rtx, 0, Some(40), false, 128, 1, GqaRowServingLayout::Fp8);
+                s.mount_mode = mount;
+                let budgets = sampled_budgets(&s);
+                let runtime = recipe(&model, &s, budgets.clone(), &expert, &core)?;
+                let solved = runtime.admit()?;
+                let exec = runtime.execution(&solved)?;
+                assert_eq!(exec.mapped_placement, expected);
+                assert_eq!((exec.host.table_reactor, exec.host.preloaded_tables), (18 << 20, 0));
+                let forecast = recipe_forecast(&model, &s, forecast_budgets(&budgets), &expert, &core)?;
+                crate::placement::sampled_baseline::testing::assert_charged_once(&forecast, &solved, &samples(&budgets));
+                for admitted in [&solved, &forecast] {
+                    let reactor: Vec<_> = admitted.facts.allocations.iter()
+                        .filter(|a| a.id == "qwen.host.table_reactor").collect();
+                    assert_eq!(reactor.len(), 1);
+                    assert_eq!((reactor[0].location, reactor[0].bytes), (Location::HOST, 18 << 20));
+                    assert!(!admitted.facts.allocations.iter().any(|a| a.id == "qwen.host.tables.preloaded"));
+                }
+                let peak = solved.phases.iter().filter(|p| p.budget == "host")
+                    .map(|p| p.owned + p.opaque).max().unwrap();
+                assert!(peak < expected.table_bytes, "mapped table must not commit its entire payload");
+                let mut tight = solved.budgets.clone();
+                let budget = tight.iter_mut().find(|b| b.id == "host").unwrap();
+                budget.headroom += budget.available()? - peak;
+                evaluate(&solved.facts, &tight)?;
+                tight.iter_mut().find(|b| b.id == "host").unwrap().headroom += 1;
+                assert!(matches!(evaluate(&solved.facts, &tight),
+                    Err(Refusal::Capacity { budget, .. }) if budget == "host"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mapped_ple_header_contract_refuses_bad_count_or_extent() -> Result<()> {
+        let prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding";
+        let scale = format!("{prefix}.weight_scale");
+        let shard = format!("{prefix}.shard_0.weight");
+        for case in ["scale-rows", "payload-extent", "missing-shard", "extra-shard", "duplicate-shard"] {
+            let mut checkpoint = synthetic_qwen4_moe_checkpoint()?;
+            let cfg = Qwen4MoeFp8::configuration(&checkpoint.config)?;
+            let lookup = |name: &str| checkpoint.tensors.binary_search_by(|t| t.meta.name.as_str().cmp(name)).unwrap();
+            let scale_at = lookup(&scale);
+            let shard_at = lookup(&shard);
+            match case {
+                "scale-rows" => {
+                    checkpoint.tensors[scale_at].meta.shape = vec![2, 1];
+                    checkpoint.tensors[scale_at].meta.byte_length = 4;
+                }
+                "payload-extent" => checkpoint.tensors[shard_at].meta.byte_length -= 1,
+                "missing-shard" => { checkpoint.tensors.remove(shard_at); }
+                "extra-shard" => {
+                    let mut extra = checkpoint.tensors[shard_at].clone();
+                    extra.meta.name = format!("{prefix}.shard_128.weight");
+                    let at = checkpoint.tensors.binary_search_by(|t| t.meta.name.cmp(&extra.meta.name)).unwrap_err();
+                    if !checkpoint.weight_map.is_empty() {
+                        checkpoint.weight_map.insert(extra.meta.name.clone(), extra.shard.clone());
+                    }
+                    checkpoint.tensors.insert(at, extra);
+                }
+                "duplicate-shard" => {
+                    let duplicate = checkpoint.tensors[shard_at].clone();
+                    checkpoint.tensors.insert(shard_at, duplicate);
+                }
+                _ => unreachable!(),
+            }
+            let error = Qwen4MoeFp8::mapped_ple_headers(&checkpoint, &cfg).unwrap_err();
+            assert!(Qwen4MoeFp8::from_checkpoint(&checkpoint).is_err(), "{case}: admission must reject");
+            let report = crate::plan::PlanInput::from_checkpoint(checkpoint).plan(&crate::plan::PlanOptions {
+                placement: crate::plan::ExpertPlacement::from_spark_ranks(0),
+                mapped_scale_preload_bytes: 64 << 30,
+                mapped_scale_host_budget_bytes: Some(64 << 30),
+                ..Default::default()
+            })?;
+            assert_eq!((report.mapped_placement.mapped, report.mapped_placement.preloaded,
+                report.mapped_placement.table_bytes, report.mapped_placement.preloaded_bytes), (0, 0, 0, 0), "{case}");
+            assert!(report.mapped_placement.reason.contains(&error.to_string()), "{case}: {}", report.mapped_placement.reason);
         }
         Ok(())
     }

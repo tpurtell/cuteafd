@@ -492,17 +492,18 @@ extern "C" uint64_t cuteafd_glm_dflash_attention_workspace(int32_t sequences, in
 // sequence's context entries (ring slots seq_slots[s] * ring + position % ring
 // for positions ctx_ends[s] - ctx_lengths[s] .. ctx_ends[s] - 1; with window > 0
 // only those within `window` of the block row's position ctx_ends[s] + row) and
-// its block rows (k_block/v_block [rows, kv_heads, 128]). heads / kv_heads *
-// block_rows must be at most 64; max_keys bounds ctx_lengths + block_rows.
+// its block rows (k_block/v_block [rows, kv_heads, 128]; all of them, or with
+// `causal` != 0 only rows 0..=row). heads / kv_heads * block_rows must be at most
+// 64; max_keys bounds ctx_lengths + block_rows.
 extern "C" int32_t cuteafd_glm_dflash_attention(const void* q, const void* k_block, const void* v_block,
                                                 const void* k_ring, const void* v_ring, const void* seq_slots,
                                                 const void* ctx_lengths, const void* ctx_ends, void* out,
                                                 void* workspace, int32_t sequences, int32_t block_rows,
                                                 int32_t heads, int32_t kv_heads, int32_t ring, int32_t max_keys,
-                                                int32_t window, float scale, void* stream) {
+                                                int32_t window, int32_t causal, float scale, void* stream) {
   return cuteafd::draft_attention::launch(q, k_block, v_block, k_ring, v_ring, seq_slots,
       ctx_lengths, ctx_ends, nullptr, out, workspace, sequences, block_rows, heads, kv_heads,
-      ring, max_keys, window, false, kHeadDim, 2, cuteafd::draft_attention::RingFormat::Bf16, scale, static_cast<cudaStream_t>(stream));
+      ring, max_keys, window, causal != 0, kHeadDim, 2, cuteafd::draft_attention::RingFormat::Bf16, scale, static_cast<cudaStream_t>(stream));
 }
 
 extern "C" int32_t cuteafd_glm_dflash_silu_mul(const void* gate_up, void* out, int32_t rows, int32_t inter,
@@ -699,10 +700,10 @@ extern "C" int32_t cuteafd_glm_dflash_attention_fp8(const void* q, const void* k
                                                 const void* ctx_lengths, const void* ctx_ends, void* out,
                                                 void* workspace, int32_t sequences, int32_t block_rows,
                                                 int32_t heads, int32_t kv_heads, int32_t ring, int32_t max_keys,
-                                                int32_t window, float scale, void* stream) {
+                                                int32_t window, int32_t causal, float scale, void* stream) {
   return cuteafd::draft_attention::launch(q, k_block, v_block, k_ring, v_ring, seq_slots,
       ctx_lengths, ctx_ends, nullptr, out, workspace, sequences, block_rows, heads, kv_heads,
-      ring, max_keys, window, false, kHeadDim, 2, cuteafd::draft_attention::RingFormat::Fp8, scale, static_cast<cudaStream_t>(stream));
+      ring, max_keys, window, causal != 0, kHeadDim, 2, cuteafd::draft_attention::RingFormat::Fp8, scale, static_cast<cudaStream_t>(stream));
 }
 
 extern "C" int32_t cuteafd_glm_dflash_attention_i8(const void* q, const void* k_block, const void* v_block,
@@ -710,10 +711,10 @@ extern "C" int32_t cuteafd_glm_dflash_attention_i8(const void* q, const void* k_
                                                 const void* ctx_lengths, const void* ctx_ends, void* out,
                                                 void* workspace, int32_t sequences, int32_t block_rows,
                                                 int32_t heads, int32_t kv_heads, int32_t ring, int32_t max_keys,
-                                                int32_t window, float scale, void* stream) {
+                                                int32_t window, int32_t causal, float scale, void* stream) {
   return cuteafd::draft_attention::launch(q, k_block, v_block, k_ring, v_ring, seq_slots,
       ctx_lengths, ctx_ends, nullptr, out, workspace, sequences, block_rows, heads, kv_heads,
-      ring, max_keys, window, false, kHeadDim, 2, cuteafd::draft_attention::RingFormat::I8, scale, static_cast<cudaStream_t>(stream));
+      ring, max_keys, window, causal != 0, kHeadDim, 2, cuteafd::draft_attention::RingFormat::I8, scale, static_cast<cudaStream_t>(stream));
 }
 
 // ABI-isomorphic d64 variants: norm weights have 64 elements, RoPE pairs the
@@ -762,10 +763,10 @@ extern "C" int32_t cuteafd_glm_dflash_attention_d64(const void* q, const void* k
                                                 const void* ctx_lengths, const void* ctx_ends, void* out,
                                                 void* workspace, int32_t sequences, int32_t block_rows,
                                                 int32_t heads, int32_t kv_heads, int32_t ring, int32_t max_keys,
-                                                int32_t window, float scale, void* stream) {
+                                                int32_t window, int32_t causal, float scale, void* stream) {
   return cuteafd::draft_attention::launch(q, k_block, v_block, k_ring, v_ring, seq_slots,
       ctx_lengths, ctx_ends, nullptr, out, workspace, sequences, block_rows, heads, kv_heads,
-      ring, max_keys, window, false, 64, 2, cuteafd::draft_attention::RingFormat::Bf16, scale, static_cast<cudaStream_t>(stream));
+      ring, max_keys, window, causal != 0, 64, 2, cuteafd::draft_attention::RingFormat::Bf16, scale, static_cast<cudaStream_t>(stream));
 }
 
 extern "C" int32_t cuteafd_glm_dflash_attention_d64_fp8(const void* q, const void* k_block, const void* v_block,
@@ -773,10 +774,10 @@ extern "C" int32_t cuteafd_glm_dflash_attention_d64_fp8(const void* q, const voi
                                                 const void* ctx_lengths, const void* ctx_ends, void* out,
                                                 void* workspace, int32_t sequences, int32_t block_rows,
                                                 int32_t heads, int32_t kv_heads, int32_t ring, int32_t max_keys,
-                                                int32_t window, float scale, void* stream) {
+                                                int32_t window, int32_t causal, float scale, void* stream) {
   return cuteafd::draft_attention::launch(q, k_block, v_block, k_ring, v_ring, seq_slots,
       ctx_lengths, ctx_ends, nullptr, out, workspace, sequences, block_rows, heads, kv_heads,
-      ring, max_keys, window, false, 64, 2, cuteafd::draft_attention::RingFormat::Fp8, scale, static_cast<cudaStream_t>(stream));
+      ring, max_keys, window, causal != 0, 64, 2, cuteafd::draft_attention::RingFormat::Fp8, scale, static_cast<cudaStream_t>(stream));
 }
 
 extern "C" int32_t cuteafd_glm_dflash_attention_d64_i8(const void* q, const void* k_block, const void* v_block,
@@ -784,10 +785,10 @@ extern "C" int32_t cuteafd_glm_dflash_attention_d64_i8(const void* q, const void
                                                 const void* ctx_lengths, const void* ctx_ends, void* out,
                                                 void* workspace, int32_t sequences, int32_t block_rows,
                                                 int32_t heads, int32_t kv_heads, int32_t ring, int32_t max_keys,
-                                                int32_t window, float scale, void* stream) {
+                                                int32_t window, int32_t causal, float scale, void* stream) {
   return cuteafd::draft_attention::launch(q, k_block, v_block, k_ring, v_ring, seq_slots,
       ctx_lengths, ctx_ends, nullptr, out, workspace, sequences, block_rows, heads, kv_heads,
-      ring, max_keys, window, false, 64, 2, cuteafd::draft_attention::RingFormat::I8, scale, static_cast<cudaStream_t>(stream));
+      ring, max_keys, window, causal != 0, 64, 2, cuteafd::draft_attention::RingFormat::I8, scale, static_cast<cudaStream_t>(stream));
 }
 
 extern "C" uint64_t cuteafd_glm_dflash_attention_workspace_d64(int32_t sequences, int32_t kv_heads, int32_t max_keys) {

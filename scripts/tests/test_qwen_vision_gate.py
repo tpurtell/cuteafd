@@ -289,15 +289,23 @@ def test_packed_qwen_metadata_is_uploaded_once_and_only_viewed_inside_layers():
     root = ROOT / "rust/crates/cuteafd-daemon/src/families"
     moe = (root / "qwen4/engine.rs").read_text()
     packed = moe[moe.index("    pub(crate) fn prefill_packed("):moe.index("    pub(crate) fn mtp_prefill_rows(")]
-    assert packed.count("self.stage_step_tables(w, &all)?;") == 1
-    assert packed.count("self.stage_table(decode, &decode.page_table, &pages).map_err(packed_upload_error)?;") == 1
-    assert packed.count("self.stage_table(decode, &decode.pool_table, &pools).map_err(packed_upload_error)?;") == 1
-    assert "run_prefill_units(&mut hooks, &[unit], 1)?" in packed
+    # Each attention owner (one, or two for a 2-RTX MoE pack, #340 D) uploads the pack's
+    # step tables and its leased decode page/pool tables exactly once, before the units run.
+    run = packed.index("run_prefill_units(&mut hooks, &[unit], 1)?")
+    step = packed.index("for (owner, w) in work.iter().enumerate() {")
+    assert packed.count("self.on_owner(owner, || self.stage_step_tables(w, &all))?;") == 1
+    assert packed.count("stage_step_tables") == 1
+    assert step < packed.index("self.on_owner(owner, || self.stage_step_tables(w, &all))?;") < run
+    pages = packed.index("for (owner, decode) in decodes.iter().enumerate() {")
+    assert packed.count("self.stage_table(decode, &decode.page_table, &pages)?;") == 1
+    assert packed.count("self.stage_table(decode, &decode.pool_table, &pools)") == 1
+    assert packed.count("stage_table(") == 2
+    assert pages < packed.index("}).map_err(packed_upload_error)?;") < run
     hooks = moe[moe.index("struct PackedHooks"):moe.index("struct UnitHooks")]
     assert "stage_step_tables" not in hooks and "stage_table(" not in hooks
-    assert "self.w.table_view.set(Some(s.first))" in hooks
-    assert "self.engine.packed_full(self.w, index, layer, n, table, view)?" in hooks
-    assert "self.w.table_view.set(None)" in hooks
+    assert "w.table_view.set(Some(s.first))" in hooks
+    assert "engine.packed_full(w, index, layer, n, table, view)?" in hooks
+    assert "w.table_view.set(None)" in hooks
     assert "local_seq_first" in moe and "seq_first\", w.first_table()" in moe
     dense = (root / "qwen3_5/engine.rs").read_text()
     packed = dense[dense.index("    pub(crate) fn prefill_packed("):dense.index("    pub(crate) fn packed_head(")]

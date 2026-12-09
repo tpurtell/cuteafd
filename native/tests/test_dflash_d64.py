@@ -29,7 +29,7 @@ def native():
         fn = getattr(lib, "cuteafd_glm_dflash_qk_rope_d64" + suffix)
         fn.argtypes, fn.restype = [P] * 8 + [I] * 3 + [S] * 2 + [P], I
         fn = getattr(lib, "cuteafd_glm_dflash_attention_d64" + suffix)
-        fn.argtypes, fn.restype = [P] * 10 + [I] * 7 + [S, P], I
+        fn.argtypes, fn.restype = [P] * 10 + [I] * 8 + [S, P], I
     fn = lib.cuteafd_glm_dflash_attention_workspace_d64
     fn.argtypes, fn.restype = [I] * 3, C.c_uint64
     return lib
@@ -131,7 +131,7 @@ def test_attention_reference_and_row_invariance(native, context, window, amplitu
             query.data_ptr(), key.data_ptr(), value.data_ptr(),
             (ck if fp8 else kr).data_ptr(), (cv if fp8 else vr).data_ptr(),
             ss.data_ptr(), ll.data_ptr(), ee.data_ptr(), out.data_ptr(), scratch.data_ptr(),
-            count, block, heads, kvh, ring, max_keys, window, dim**-.5, stream()) == 0
+            count, block, heads, kvh, ring, max_keys, window, 0, dim**-.5, stream()) == 0
 
     out, compact = torch.empty_like(q), torch.empty_like(q)
     launch(q, kb, vb, slots, lengths, ends, out, sequences, False)

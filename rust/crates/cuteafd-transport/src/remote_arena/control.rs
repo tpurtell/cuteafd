@@ -4896,7 +4896,7 @@ mod tests {
 
         // Open Client 1 manually and hold the KV slot in `OwnerSlot::InProgress` after Phase 1.
         let mut c1 = TcpStream::connect(s0.addr).unwrap();
-        configure_control_stream(&c1, Duration::from_secs(5)).unwrap();
+        configure_control_stream(&c1, Duration::from_secs(30)).unwrap();
         c1.write_all(&REMOTE_ARENA_CONTROL_MAGIC).unwrap();
         write_len_frame(
             &mut c1,

@@ -309,6 +309,10 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     if row_addresses:
         layouts, segment_regions, segment_bytes = segment_buffer_layouts(segment_geometry)
     for field in (() if row_addresses else fields(buffers)):
+        # ws_a8_contract is host-only FITQ WS A8 metadata, not a device tensor;
+        # keep every other field strict so an unexpected None still fails closed.
+        if field.name == "ws_a8_contract":
+            continue
         value = getattr(buffers, field.name)
         address = id(value)
         owner = owners.setdefault(address, field.name)

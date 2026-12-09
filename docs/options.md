@@ -1301,7 +1301,7 @@ when the server has no drafter or its effective draft policy is `off`.
 
 | Key | Default | Values | Notes |
 | --- | --- | --- | --- |
-| `PREFILL_PACKING` | engine default | `unrestricted`, `exact` | Pack short prompts directly; `exact` preserves expert arithmetic routes. GLM Flash uses this option alone (default `unrestricted`), currently on one RTX only; TP2 packing is tracked in #1865. |
+| `PREFILL_PACKING` | engine default | `unrestricted`, `exact` | Pack short prompts directly; `exact` preserves expert arithmetic routes. GLM Flash uses this option alone (default `unrestricted`), currently on one RTX only; TP2 packing is tracked in #1865. Qwen4 MoE packs on one RTX and, with local experts, no Sparks and no MTP, across a 2-RTX whole-layer split: both attention owners lease their decode page tables and each pack crosses the cut through the admitted residual hop. With local RTX experts `exact` packs nothing (the RTX expert trait publishes no route-boundary metadata), so each request prefills alone. |
 | `PREFILL_BATCH_TOKENS` | `2048` | 80–4096 | Prefill chunk size. GLM 5.3 / ML4 use `PREFILL_ROWS` for per-unit rows. |
 | `PREFILL_ROWS` | planner | multiple of 64, ≤4096 | Per-unit rows override. |
 | `PREFILL_WAVES` | planner | 0–4 | Units in flight. |

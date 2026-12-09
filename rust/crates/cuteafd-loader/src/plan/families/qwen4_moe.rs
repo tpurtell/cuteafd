@@ -135,7 +135,7 @@ impl Family for Qwen4Moe {
             ),
             Component::MappedTable | Component::TableProjection => (
                 "PLE n-gram table outside unscaled E4M3 shards with one BF16 scale".to_string(),
-                "qwen4moe_ple_fp8 gathers 16 rows of 128 per token from the preloaded host table.".to_string(),
+                "qwen4moe_ple_fp8 gathers 16 rows of 128 per token from the mapped host table.".to_string(),
             ),
             _ => (
                 format!("{} tensors in a format other than BF16", component.label()),
@@ -159,6 +159,16 @@ impl FamilyModel for Model {
 
     fn spec(&self) -> &ModelSpec {
         &self.spec
+    }
+
+    fn mapped_only_table_placement(&self, checkpoint: &Checkpoint)
+        -> Option<crate::formats::mapped_preload::MappedPlacement> {
+        Some(Qwen4MoeFp8::mapped_ple_headers(checkpoint, &self.cfg).unwrap_or_else(|error| {
+            crate::formats::mapped_preload::MappedPlacement {
+                reason: format!("Qwen4 MoE PLE headers unverified: {error}"),
+                ..Default::default()
+            }
+        }))
     }
 
     fn placement(&self, input: &crate::plan::PlanInput, report: &mut crate::plan::PlanReport,

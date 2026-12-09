@@ -17,6 +17,40 @@ pub fn validate_topk_vocab(vocab: u64) -> std::result::Result<(), DflashTopkVoca
     Ok(())
 }
 
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum DflashCausalityError {
+    #[error("DFlash2 {key} must be a boolean")]
+    NotBoolean { key: &'static str },
+    #[error("DFlash2 layers mix causal sliding and non-causal full attention; the block kernels take one causality per drafter")]
+    MixedLayers,
+}
+
+/// Whether a GQA DFlash2 drafter's block rows attend causally to each other (row r sees block
+/// rows 0..=r; context is always fully visible). Resolved as vLLM's DFlash drafters do: the
+/// top-level `is_causal`, then `dflash_config.causal`, then causal exactly for sliding-window
+/// `layer_types`; no declaration at all is non-causal.
+pub fn block_causal(config: &serde_json::Value) -> std::result::Result<bool, DflashCausalityError> {
+    let flag = |value: Option<&serde_json::Value>, key| match value {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Bool(flag)) => Ok(Some(*flag)),
+        Some(_) => Err(DflashCausalityError::NotBoolean { key }),
+    };
+    if let Some(causal) = flag(config.get("is_causal"), "is_causal")? {
+        return Ok(causal);
+    }
+    if let Some(causal) = flag(config.get("dflash_config").and_then(|d| d.get("causal")), "dflash_config.causal")? {
+        return Ok(causal);
+    }
+    let Some(layers) = config.get("layer_types").and_then(serde_json::Value::as_array).filter(|l| !l.is_empty())
+    else { return Ok(false) };
+    let sliding = layers.iter().filter(|layer| layer.as_str() == Some("sliding_attention")).count();
+    match sliding {
+        0 => Ok(false),
+        n if n == layers.len() => Ok(true),
+        _ => Err(DflashCausalityError::MixedLayers),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct MlaDflashConfig {
     pub hidden_stream: crate::families::kimi_k3::draft::DraftHiddenStream,
@@ -1659,6 +1693,29 @@ impl MlaDflashConfig {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn block_causality_follows_explicit_flags_then_sliding_layers() {
+        let sliding = json!(["sliding_attention", "sliding_attention"]);
+        // RadixArk/Qwen4-35B-A3B-Dflash2 @ 162f0a55: top-level is_causal wins.
+        assert_eq!(block_causal(&json!({"is_causal": true, "layer_types": sliding})), Ok(true));
+        // incoai and nvidia DFlash2: explicit non-causal sliding layers.
+        assert_eq!(block_causal(&json!({"is_causal": false, "layer_types": sliding,
+            "dflash_config": {"causal": true}})), Ok(false));
+        assert_eq!(block_causal(&json!({"dflash_config": {"causal": true}})), Ok(true));
+        assert_eq!(block_causal(&json!({"is_causal": null, "dflash_config": {"causal": false},
+            "layer_types": sliding})), Ok(false));
+        // Undeclared: causal exactly for sliding layers; no layer types is non-causal.
+        assert_eq!(block_causal(&json!({"layer_types": sliding})), Ok(true));
+        assert_eq!(block_causal(&json!({"layer_types": ["full_attention"]})), Ok(false));
+        assert_eq!(block_causal(&json!({})), Ok(false));
+        assert_eq!(block_causal(&json!({"layer_types": ["sliding_attention", "full_attention"]})),
+            Err(DflashCausalityError::MixedLayers));
+        assert_eq!(block_causal(&json!({"is_causal": false,
+            "layer_types": ["sliding_attention", "full_attention"]})), Ok(false));
+        assert_eq!(block_causal(&json!({"is_causal": "yes"})),
+            Err(DflashCausalityError::NotBoolean { key: "is_causal" }));
+    }
 
     #[test]
     fn topk_vocab_checks_only_native_index_and_output_limits() {

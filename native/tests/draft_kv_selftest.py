@@ -16,7 +16,7 @@ def bind(path):
         "glm_dflash_qk_rope": ([P] * 8 + [I] * 3 + [F] * 2 + [P], I),
         "mimo_dflash_qk_rope": ([P] * 8 + [I] * 4 + [F] * 3 + [P], I),
         "block_dspark_qk_rope": ([P] * 9 + [I] * 4 + [F] * 3 + [P], I),
-        "glm_dflash_attention": ([P] * 10 + [I] * 7 + [F, P], I),
+        "glm_dflash_attention": ([P] * 10 + [I] * 8 + [F, P], I),
         "mimo_dflash_attention": ([P] * 11 + [I] * 7 + [F, P], I),
         "block_dspark_attention": ([P] * 10 + [I] * 9 + [F, P], I),
     }
@@ -163,7 +163,8 @@ def attention_check(lib):
                         common = [q.data_ptr(), kb.data_ptr(), vb.data_ptr()]
                         tables = [slots.data_ptr(), lengths.data_ptr(), ends.data_ptr()]
                         dims = [sequences, block, heads, kvh, ring, context + block]
-                        dims += [0, masking, dim] if family == "dspark" else [128 * masking]
+                        dims += ([0, masking, dim] if family == "dspark"
+                                 else [128 * masking, masking] if family == "glm" else [128 * masking])
                         def launch(suffix, kr, vr, out):
                             pointers = common + [kr.data_ptr(), vr.data_ptr()] + tables
                             if family == "mimo":

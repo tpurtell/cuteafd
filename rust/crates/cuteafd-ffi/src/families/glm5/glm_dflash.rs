@@ -113,8 +113,9 @@ impl NativeLibrary {
         Ok(usize::try_from(unsafe { f(i(sequences)?, i(kv_heads)?, i(max_keys)?) })?)
     }
 
-    /// Non-causal block attention over each sequence's ring context and block;
-    /// `window` > 0 limits each block row to context positions within it.
+    /// Block attention over each sequence's ring context and block; `window` > 0
+    /// limits each block row to context positions within it, and `causal`
+    /// limits block row r to block rows 0..=r (non-causal: every block row).
     ///
     /// # Safety
     /// As [`Self::linear_bf16`]; the I32 tables hold one entry per sequence.
@@ -123,9 +124,9 @@ impl NativeLibrary {
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn glm_dflash_attention(&self, q: P, k_block: P, v_block: P, k_ring: P, v_ring: P, seq_slots: P,
         ctx_lengths: P, ctx_ends: P, out: M, workspace: M, sequences: usize, block_rows: usize, heads: usize,
-        kv_heads: usize, ring: usize, max_keys: usize, window: usize, scale: f32, format: WindowedPlaneKvLayout, head_dim: usize,
-        stream: M) -> Result<()> {
-        type F = unsafe extern "C" fn(P, P, P, P, P, P, P, P, M, M, i32, i32, i32, i32, i32, i32, i32, f32, M) -> i32;
+        kv_heads: usize, ring: usize, max_keys: usize, window: usize, causal: bool, scale: f32, format: WindowedPlaneKvLayout,
+        head_dim: usize, stream: M) -> Result<()> {
+        type F = unsafe extern "C" fn(P, P, P, P, P, P, P, P, M, M, i32, i32, i32, i32, i32, i32, i32, i32, f32, M) -> i32;
         let symbol: &[u8] = match (head_dim, format) {
             (128, WindowedPlaneKvLayout::I8) => b"cuteafd_glm_dflash_attention_i8",
             (128, WindowedPlaneKvLayout::Fp8) => b"cuteafd_glm_dflash_attention_fp8",
@@ -139,7 +140,7 @@ impl NativeLibrary {
         let f = *unsafe { self.lib.get::<F>(symbol) }?;
         check(unsafe {
             f(q, k_block, v_block, k_ring, v_ring, seq_slots, ctx_lengths, ctx_ends, out, workspace, i(sequences)?,
-                i(block_rows)?, i(heads)?, i(kv_heads)?, i(ring)?, i(max_keys)?, i(window)?, scale, stream)
+                i(block_rows)?, i(heads)?, i(kv_heads)?, i(ring)?, i(max_keys)?, i(window)?, i32::from(causal), scale, stream)
         }, "attention")
     }
 

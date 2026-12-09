@@ -342,7 +342,9 @@ fn host_owners(report: &mut PlanReport, options: &LayoutOptions, input: &super::
         Some(PleHost::new_with_decode_rows(cfg, unit_rows, waves, tensor.meta.byte_length / tensor.meta.shape[0] as u64, decode_rows)?)
     } else { None };
     let uploads = UploadInputs { prefill_rows: usize::try_from(unit_rows)?, waves: usize::try_from(waves)?,
-        spark: ranks > 0, mtp: mtp && cfg.mtp_layers > 0 && options.native_mtp_layers > 0, ple_ids: !mapped, packed_decode_tables: owners == 1 };
+        spark: ranks > 0, mtp: mtp && cfg.mtp_layers > 0 && options.native_mtp_layers > 0, ple_ids: !mapped,
+        packed_decode_tables: crate::families::qwen4::packs_prefill(cfg.architecture, owners, ranks > 0,
+            mtp && cfg.mtp_layers > 0 && options.native_mtp_layers > 0) };
     let (bounds, mtp_upload) = uploads.bounds_with_decode_rows(cfg, decode_rows)?;
     let spark = if ranks > 0 {
         let intake_rows = if waves == 1 { unit_rows } else {

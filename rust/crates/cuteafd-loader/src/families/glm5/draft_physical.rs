@@ -74,6 +74,8 @@ pub struct GlmDflashConfig {
     pub sample_from_anchor: bool,
     /// The selector applies this cap to the corrected score, not the unary logit.
     pub post_selector_softcap: Option<f32>,
+    /// Block row r attends to block rows 0..=r only ([`crate::formats::dflash::block_causal`]).
+    pub causal: bool,
 }
 
 impl GlmDflashConfig {
@@ -94,6 +96,7 @@ impl GlmDflashConfig {
         let raw: RawConfig = serde_json::from_value(value.clone())
             .context("parsing the DFlash2 config.json")?;
         let d = &raw.dflash_config;
+        let causal = crate::formats::dflash::block_causal(value)?;
         ensure!(matches!(raw.head_dim, 128 | 64) && raw.num_key_value_heads > 0
             && raw.num_attention_heads % raw.num_key_value_heads == 0
             && (raw.num_attention_heads / raw.num_key_value_heads).checked_mul(d.block_size).is_some_and(|rows| rows <= 64),
@@ -129,6 +132,7 @@ impl GlmDflashConfig {
             row_window: false,
             sample_from_anchor: false,
             post_selector_softcap,
+            causal,
         })
     }
 
@@ -137,7 +141,8 @@ impl GlmDflashConfig {
             heads: cfg.mla.heads, kv_heads: cfg.mla.heads, head_dim: cfg.mla.nope + cfg.mla.rope,
             eps: cfg.eps as f32, theta: 0.0, block: cfg.block, group: cfg.group,
             mask_token: cfg.mask_token, rank: cfg.selector_rank, taps: cfg.taps.clone(), vocab: cfg.vocab,
-            window: 0, row_window: false, sample_from_anchor: cfg.drafts() == cfg.block, post_selector_softcap: None }
+            window: 0, row_window: false, sample_from_anchor: cfg.drafts() == cfg.block, post_selector_softcap: None,
+            causal: cfg.kind == cuteafd_core::coordinator_programs::MlaDraftKind::CausalDflash2 }
     }
 
     /// Native BF16 body projections used by the shared GQA executor.
@@ -537,7 +542,7 @@ mod arena_tests {
         use crate::families::glm5::draft_representation::{draft_weight_role, DraftWeightRole};
         let cfg = GlmDflashConfig { hidden:256,intermediate:256,layers:2,heads:2,kv_heads:1,head_dim:128,
             eps:1e-6,theta:10000.,block:8,group:16,mask_token:0,rank:256,taps:vec![0,1],vocab:32,
-            window:2048,row_window:true,sample_from_anchor:false, post_selector_softcap: None };
+            window:2048,row_window:true,sample_from_anchor:false, post_selector_softcap: None, causal: false };
         let native = gqa_arena_requests(&cfg,GlmDraftRepresentation::Bf16Only,0,1)?
             .into_iter().collect::<std::collections::BTreeMap<_,_>>();
         let fp8 = gqa_arena_requests(&cfg,GlmDraftRepresentation::Fp8Only,0,1)?
@@ -571,6 +576,13 @@ mod arena_tests {
                 "target_layer_ids":[0]}});
         let cfg = GlmDflashConfig::from_value(&value)?;
         assert_eq!(cfg.post_selector_softcap, None);
+        assert!(!cfg.causal);
+        let mut causal = value.clone();
+        causal["is_causal"] = true.into();
+        assert!(GlmDflashConfig::from_value(&causal)?.causal);
+        causal["is_causal"] = serde_json::Value::Null;
+        causal["layer_types"] = serde_json::json!(["sliding_attention", "full_attention"]);
+        assert!(GlmDflashConfig::from_value(&causal).is_err());
         let mut post = value.clone();
         post["dflash_config"]["selector_softcap_mode"] = "after_correction".into();
         assert!(GlmDflashConfig::from_value(&post).is_err());

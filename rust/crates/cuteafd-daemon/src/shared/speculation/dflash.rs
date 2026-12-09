@@ -11,7 +11,7 @@
 //! the sequence's last 2048 positions. [`DflashDrafter::draft`] then runs the
 //! Qwen3-style layers (two-tap dynamic convolutions around attention and
 //! MLP) over the block `[anchor, mask x 7]` at the anchor's position,
-//! non-causally against the ring, takes the top 16 of the target head's
+//! against the ring (block rows see each other unless the checkpoint is causal), takes the top 16 of the target head's
 //! logits per drafted row and walks the candidate selector greedily, all on
 //! the device. Drafts only steer speculation; the verify step keeps output
 //! identical to plain greedy decoding.
@@ -2543,7 +2543,7 @@ impl<'a> DflashDrafter<'a> {
                 a.k_ring.buffer.ptr, a.v_ring.buffer.ptr, attention.tables.buffer.ptr,
                 at(&attention.tables, sequences * 4), at(&attention.tables, sequences * 8),
                 attention.attn.buffer.ptr, attention.scratch.buffer.ptr, sequences, c.block, c.heads, c.kv_heads,
-                RING, max_keys, if c.row_window { c.window } else { 0 }, 1.0 / (c.head_dim as f32).sqrt(),
+                RING, max_keys, if c.row_window { c.window } else { 0 }, c.causal, 1.0 / (c.head_dim as f32).sqrt(),
                 gqa.kv_cache, c.head_dim, self.stream)?;
             self.linear(attention.attn.buffer.ptr, &a.o, 0, w.delta.buffer.ptr, rows, c.heads * c.head_dim, c.hidden)
         }
@@ -3099,7 +3099,7 @@ impl<'a> DflashDrafter<'a> {
                             a.k_ring.buffer.ptr, a.v_ring.buffer.ptr, attention.tables.buffer.ptr,
                             at(&attention.tables, s_count * 4), at(&attention.tables, 2 * s_count * 4),
                             attention.attn.buffer.ptr, attention.scratch.buffer.ptr, s_count, block, c.heads, c.kv_heads, RING,
-                            max_keys, if c.row_window { c.window } else { 0 }, 1.0 / (c.head_dim as f32).sqrt(), gqa.kv_cache, c.head_dim, s)?;
+                            max_keys, if c.row_window { c.window } else { 0 }, c.causal, 1.0 / (c.head_dim as f32).sqrt(), gqa.kv_cache, c.head_dim, s)?;
                         self.linear(attention.attn.buffer.ptr, &a.o, 0, w.delta.buffer.ptr, rows, attention_width, h)?;
                     }
                     (DraftAttention::Mla(a), AttentionWorkspace::Mla(attention), DraftContext::Mla(context)) => {
@@ -4289,7 +4289,7 @@ mod checkpoint_header_tests {
     fn small_config() -> DflashConfig {
         DflashConfig { hidden: 128, intermediate: 128, layers: 2, heads: 1, kv_heads: 1, head_dim: 128,
             eps: 1e-6, theta: 10000., block: 8, group: 16, mask_token: 0, rank: 256,
-            taps: vec![0], vocab: 16, window: RING, row_window: false, sample_from_anchor: false, post_selector_softcap: None }
+            taps: vec![0], vocab: 16, window: RING, row_window: false, sample_from_anchor: false, post_selector_softcap: None, causal: false }
     }
 
     fn complete_headers(cfg: &DflashConfig) -> (HashMap<String, SafetensorsTensorMetadata>, u64) {

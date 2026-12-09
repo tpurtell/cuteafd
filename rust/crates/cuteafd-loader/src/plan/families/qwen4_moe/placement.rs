@@ -253,11 +253,11 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
             opts.host_cache_bytes != Some(0)));
         shape.retained_marks = u32::try_from(marks)?;
         if entries == 0 { shape.host_cache_bytes = Some(0); }
-        let table = model.ple_table_bytes();
+        let table = model.mapped_placement();
         if let Ok(avail) = budgets[0].available() {
             let mem = crate::placement::families::qwen4::host::HostMemory { total, available: avail };
             host_for_refusal = crate::placement::families::qwen4::moe_plan::host_owners(
-                cfg, &shape, table, model.embedding_bytes(shape.embedding_home)?, mem, context_for_refusal, ranks > 0,
+                cfg, &shape, &table, model.embedding_bytes(shape.embedding_home)?, mem, context_for_refusal, ranks > 0,
             ).ok();
         }
         let code = arches.iter().enumerate().map(|(rank, arch)| {
@@ -297,6 +297,7 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
                 kv_tokens: if kind == DeviceKind::Rtx { known.pool_tokens } else { 0 } });
         }
     }
+    report.mapped_placement = exec.mapped_placement.clone();
     let onboarded = exec.onboard_layers.len();
     report.onboard_layers = Some(onboarded);
     let mut notes = vec![format!("Qwen4 MoE QwenMoe recipe over {}: pool {} tokens; {onboarded} of {} routed layers \

@@ -906,6 +906,7 @@ struct ReportCensus {
     components: BTreeMap<Component, ComponentCensus>,
     unclassified: Vec<String>,
     mapped_names: usize,
+    mapped_only: Option<crate::formats::mapped_preload::MappedPlacement>,
     scales: usize,
     scale_bytes: u64,
     table_bytes: u64,
@@ -1271,7 +1272,10 @@ fn report_census(checkpoint: &Checkpoint, family: &dyn Family, model: &dyn Famil
         }
     }
     // Count logical random-read tensors, not storage shards or global scalars.
-    let mapped = by_component.get(&Component::MappedTable).map(Vec::as_slice).unwrap_or(&[]);
+    let mapped_only = model.mapped_only_table_placement(checkpoint);
+    let mapped = if mapped_only.is_some() { &[] } else {
+        by_component.get(&Component::MappedTable).map(Vec::as_slice).unwrap_or(&[])
+    };
     let mut names = BTreeSet::new();
     let mut scales = 0;
     let mut scale_bytes = 0;
@@ -1365,7 +1369,7 @@ fn report_census(checkpoint: &Checkpoint, family: &dyn Family, model: &dyn Famil
             formats, rejected, rejections,
         });
     }
-    ReportCensus { components, unclassified, mapped_names: names.len(), scales,
+    ReportCensus { components, unclassified, mapped_names: names.len(), mapped_only, scales,
         scale_bytes, table_bytes, routed_operands }
 }
 
@@ -1553,18 +1557,22 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
 
     let census = input.census.get_or_init(|| report_census(checkpoint, family, model, modelopt));
     report.unclassified = census.unclassified.clone();
-    let ReportCensus { mapped_names, scales, scale_bytes, table_bytes, .. } = *census;
-    let host_budget = if scales == 0 && table_bytes == 0 { 0 } else {
-        options.mapped_scale_host_budget_bytes.unwrap_or_else(|| {
-            let defaults = options.inventory_layout();
-            layout::planner_host_memory(options.layout.as_ref().unwrap_or(&defaults).host_memory,
-                layout::HostMemorySample::Raw)
-                .map_or(0, |(total, available)| available.saturating_sub(total / 10))
-        })
+    let ReportCensus { mapped_names, ref mapped_only, scales, scale_bytes, table_bytes, .. } = *census;
+    report.mapped_placement = if let Some(mapped) = mapped_only {
+        mapped.clone()
+    } else {
+        let host_budget = if scales == 0 && table_bytes == 0 { 0 } else {
+            options.mapped_scale_host_budget_bytes.unwrap_or_else(|| {
+                let defaults = options.inventory_layout();
+                layout::planner_host_memory(options.layout.as_ref().unwrap_or(&defaults).host_memory,
+                    layout::HostMemorySample::Raw)
+                    .map_or(0, |(total, available)| available.saturating_sub(total / 10))
+            })
+        };
+        crate::formats::mapped_preload::MappedPlacement::resolve(
+            mapped_names, scales, scale_bytes, options.mapped_scale_preload_bytes, host_budget)
+            .admit_tables(table_bytes)
     };
-    report.mapped_placement = crate::formats::mapped_preload::MappedPlacement::resolve(
-        mapped_names, scales, scale_bytes, options.mapped_scale_preload_bytes, host_budget)
-        .admit_tables(table_bytes);
     if report.mapped_placement.preloaded_bytes > 0 {
         report.bytes_by_owner.insert("host-preloaded".into(), report.mapped_placement.preloaded_bytes);
     }

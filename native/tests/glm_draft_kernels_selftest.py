@@ -884,7 +884,7 @@ def attention_check(lib, args):
         "cuteafd_mimo_dflash_attention_workspace": ([C.c_int32] * 5, C.c_uint64),
         "cuteafd_mimo_dflash_attention": ([P] * 11 + [C.c_int32] * 7 + [C.c_float, P], C.c_int32),
         "cuteafd_glm_dflash_attention_workspace": ([C.c_int32] * 3, C.c_uint64),
-        "cuteafd_glm_dflash_attention": ([P] * 10 + [C.c_int32] * 7 + [C.c_float, P], C.c_int32),
+        "cuteafd_glm_dflash_attention": ([P] * 10 + [C.c_int32] * 8 + [C.c_float, P], C.c_int32),
         "cuteafd_glmf_dspark_attention_workspace": ([C.c_int32] * 3, C.c_uint64),
         "cuteafd_glmf_dspark_attention": ([P] * 10 + [C.c_int32] * 8 + [C.c_float, P], C.c_int32),
     }
@@ -905,6 +905,10 @@ def attention_check(lib, args):
         ("glm", 128, 8, 4, 8, 24, 0, False, False),
         ("glm", 128, 8, 4, 8, 31, 0, False, False),
         ("glm", 128, 32, 4, 8, 33, 5, False, False),
+        # Causal DFlash2 block (RadixArk/Qwen4-35B-A3B-Dflash2: 16 heads over 2, block 8).
+        ("glm", 128, 16, 2, 8, 0, 0, True, False),
+        ("glm", 128, 16, 2, 8, 33, 0, True, False),
+        ("glm", 128, 8, 4, 8, 31, 5, True, False),
         ("glmf", 64, 8, 4, 8, 1, 0, True, False),
         ("glmf", 64, 64, 64, 8, 1, 0, True, False),
         ("glmf", 64, 64, 64, 8, 24, 0, True, False),
@@ -912,6 +916,7 @@ def attention_check(lib, args):
         ("glmf", 64, 16, 4, 8, 129, 0, False, False),
         ("mimo", 128, 64, 8, 8, 1024, 1024, False, True),
         ("glm", 128, 32, 8, 8, 1024, 1024, False, False),
+        ("glm", 128, 16, 2, 8, 1024, 0, True, False),
         ("glmf", 64, 64, 64, 8, 1024, 0, True, False),
     ]
     for family, dim, heads, kvh, block, context, window, causal, sink in cases:
@@ -952,7 +957,7 @@ def attention_check(lib, args):
                     pointers.append(sinks.data_ptr() if sinks is not None else None)
                 return getattr(native, prefix + "_attention")(*pointers, output.data_ptr(),
                     workspace.data_ptr(), sequences, block, heads, kvh, ring, max_keys,
-                    *([window, int(causal)] if family == "glmf" else [window]), dim ** -0.5, stream)
+                    *([window, int(causal)] if family in ("glm", "glmf") else [window]), dim ** -0.5, stream)
 
             assert launch(lib, out, scratch) == 0
             torch.cuda.synchronize()
@@ -1013,7 +1018,7 @@ def partition_profile(args):
         for dim in (64, 128):
             suffix = "_d64" if dim == 64 else ""
             fn = getattr(lib, "cuteafd_glm_dflash_attention" + suffix + "_fp8")
-            fn.argtypes, fn.restype = [P] * 10 + [C.c_int32] * 7 + [C.c_float, P], C.c_int32
+            fn.argtypes, fn.restype = [P] * 10 + [C.c_int32] * 8 + [C.c_float, P], C.c_int32
             ws = getattr(lib, "cuteafd_glm_dflash_attention_workspace" + suffix)
             ws.argtypes, ws.restype = [C.c_int32] * 3, C.c_uint64
         libraries.append((label, lib))
@@ -1042,7 +1047,7 @@ def partition_profile(args):
                     def launch(fn=fn, out=out, scratch=scratch, label=label):
                         status = fn(q.data_ptr(), k.data_ptr(), v.data_ptr(), kr.data_ptr(), vr.data_ptr(),
                             slots.data_ptr(), lengths.data_ptr(), ends.data_ptr(), out.data_ptr(), scratch.data_ptr(),
-                            sequences, block, heads, kvh, ring, context + block, 2048, dim ** -.5,
+                            sequences, block, heads, kvh, ring, context + block, 2048, 0, dim ** -.5,
                             native_stream)
                         assert status == 0, (label, status)
                     launch()

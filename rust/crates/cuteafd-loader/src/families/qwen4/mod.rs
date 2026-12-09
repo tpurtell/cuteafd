@@ -489,6 +489,15 @@ pub const fn decode_capacity(decode_rows: usize) -> usize {
     if decode_rows <= VERIFY_ROWS { VERIFY_ROWS } else { MAX_DECODE_ROWS }
 }
 
+/// The one predicate for packed prefill (#340 D), shared by host pricing, the
+/// offline plan, runtime admission and the engine's packing limits: whether
+/// every attention owner leases its decode page/pool tables for packs. One
+/// owner always packs. Two owners pack only for MoE with local experts (no
+/// Spark ranks) and no MTP; FlashNext keeps its one-owner rule.
+pub fn packs_prefill(architecture: config::Qwen4Architecture, owners: usize, spark: bool, mtp: bool) -> bool {
+    owners == 1 || (owners == 2 && architecture == config::Qwen4Architecture::Moe && !spark && !mtp)
+}
+
 /// Worst-case source ownership with no assumed GPU progress. Unit hooks still
 /// restage metadata (Q4); every such group needs its own source until read.
 #[allow(clippy::too_many_arguments)]

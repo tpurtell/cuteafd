@@ -48,9 +48,34 @@ pub struct Qwen4MoeFp8 {
     pub routed_numerics: ModuleNumerics,
     pub source_bytes: SourceBytes,
     pub ple_table_rows: usize,
+    /// Header-validated stored rows, excluding the layer-owned BF16 scale.
+    pub ple_table_bytes: u64,
+}
+
+/// The current MoE executor only maps PLE. Keep the file payload visible in
+/// reports without enabling anonymous preload or counting it as resident RAM.
+fn mapped_ple_placement(bytes: u64) -> crate::formats::mapped_preload::MappedPlacement {
+    let mut placement = crate::formats::mapped_preload::MappedPlacement::resolve(1, 0, 0, 0, 0)
+        .admit_tables(bytes);
+    placement.reason = "Qwen4 MoE PLE is mapped".into();
+    placement
 }
 
 impl Qwen4MoeFp8 {
+    pub fn mapped_placement(&self) -> crate::formats::mapped_preload::MappedPlacement {
+        // This publication's checked inventory has exactly one logical table.
+        mapped_ple_placement(self.ple_table_bytes)
+    }
+
+    /// The checkpoint-only report uses the same strict PLE header contract as
+    /// admission, even when the other (non-PLE) headers have not been opened.
+    pub(crate) fn mapped_ple_headers(checkpoint: &Checkpoint, cfg: &Qwen4Config)
+        -> Result<crate::formats::mapped_preload::MappedPlacement, InventoryError> {
+        let mut headers = Headers { checkpoint, consumed: BTreeSet::new(), excluded: BTreeSet::new() };
+        let (_, payload, _) = headers.ple_table(cfg)?;
+        Ok(mapped_ple_placement(payload))
+    }
+
     pub fn inspect(snapshot: &std::path::Path) -> Result<Self, InventoryError> {
         Self::from_checkpoint(&Checkpoint::open_complete_headers(snapshot)?)
     }
@@ -213,27 +238,8 @@ impl Qwen4MoeFp8 {
         ] {
             bytes.target += headers.check(&format!("{emb}.{name}"), DType::I64, &[size])?;
         }
-        // This publication has exactly one PLE layer, so its ordinal among PLE layers is zero.
-        let logical_rows = NgramHasher::from_config(
-            cfg.vocab_size,
-            PLE_VOCAB_BASE,
-            cfg.ngram_size,
-            cfg.heads_per_ngram,
-            0,
-            PLE_SEED,
-            cfg.eos,
-        )
-        .rows();
-        let ple_table_rows = (logical_rows as usize).next_multiple_of(512);
-        let table = format!("{emb}.ngram_embedding");
-        for shard in 0..128 {
-            bytes.ple_table_and_scale += headers.check(
-                &format!("{table}.shard_{shard}.weight"),
-                DType::F8E4M3,
-                &[ple_table_rows / 128, cfg.ple_dim / cfg.ple_rows()],
-            )?;
-        }
-        bytes.ple_table_and_scale += headers.check(&format!("{table}.weight_scale"), DType::Bf16, &[1])?;
+        let (ple_table_rows, ple_table_bytes, ple_scale_bytes) = headers.ple_table(&cfg)?;
+        bytes.ple_table_and_scale = ple_table_bytes + ple_scale_bytes;
         bytes.vision = headers.vision(h)?;
         let names = checkpoint.weight_map.keys().chain(checkpoint.tensors.iter().map(|t| &t.meta.name));
         for name in names {
@@ -248,7 +254,7 @@ impl Qwen4MoeFp8 {
         if let Some(module) = headers.excluded.first() {
             return Err(Config(format!("modules_to_not_convert names an unexpected module {module}")));
         }
-        Ok(Self { geometry: cfg, routed_numerics: ModuleNumerics::W8A8, source_bytes: bytes, ple_table_rows })
+        Ok(Self { geometry: cfg, routed_numerics: ModuleNumerics::W8A8, source_bytes: bytes, ple_table_rows, ple_table_bytes })
     }
 }
 
@@ -259,6 +265,52 @@ struct Headers<'a> {
 }
 
 impl Headers<'_> {
+    /// Check the one logical PLE table, including padding and its exact scalar
+    /// geometry. Reject extra/duplicate operands instead of introducing a
+    /// second logical table in the generic shard/suffix census.
+    fn ple_table(&mut self, cfg: &Qwen4Config) -> Result<(usize, u64, u64), InventoryError> {
+        if cfg.ple_layers != [1] {
+            return Err(InventoryError::Config("expected one PLE table on layer 1".into()));
+        }
+        let logical_rows = NgramHasher::from_config(
+            cfg.vocab_size, PLE_VOCAB_BASE, cfg.ngram_size, cfg.heads_per_ngram, 0, PLE_SEED, cfg.eos,
+        ).rows();
+        let rows = (logical_rows as usize).next_multiple_of(512);
+        let width = cfg.ple_dim / cfg.ple_rows();
+        let table = format!("model.language_model.layers.{}.ple.ple_embedding.ngram_embedding", cfg.ple_layers[0]);
+        let mut expected = BTreeSet::new();
+        let mut payload = 0u64;
+        for shard in 0..128 {
+            let name = format!("{table}.shard_{shard}.weight");
+            payload += self.check(&name, DType::F8E4M3, &[rows / 128, width])?;
+            expected.insert(name);
+        }
+        let name = format!("{table}.weight_scale");
+        let scale = self.check(&name, DType::Bf16, &[1])?;
+        expected.insert(name);
+        let extent = (rows as u64).checked_mul(width as u64)
+            .ok_or_else(|| InventoryError::Config("PLE payload extent overflow".into()))?;
+        if payload != extent {
+            return Err(InventoryError::Extent { name: table, expected: extent, actual: payload });
+        }
+        let ple_operand = |name: &str| name.contains(".ple.ple_embedding.ngram_embedding.");
+        let mut seen = BTreeSet::new();
+        for tensor in &self.checkpoint.tensors {
+            let name = &tensor.meta.name;
+            if ple_operand(name) && (!expected.contains(name) || !seen.insert(name)
+                || (!self.checkpoint.weight_map.is_empty()
+                    && self.checkpoint.weight_map.get(name) != Some(&tensor.shard))) {
+                return Err(InventoryError::Unexpected(name.clone()));
+            }
+        }
+        for name in self.checkpoint.weight_map.keys().filter(|name| ple_operand(name)) {
+            if !expected.contains(name) {
+                return Err(InventoryError::Unexpected(name.clone()));
+            }
+        }
+        Ok((rows, payload, scale))
+    }
+
     fn check(&mut self, name: &str, dtype: DType, shape: &[usize]) -> Result<u64, InventoryError> {
         let t = self.checkpoint.header(name).ok_or_else(|| InventoryError::Missing(name.to_owned()))?;
         if t.dtype != dtype || t.shape != shape {
