@@ -184,8 +184,12 @@ def export_fp8_decode(identity: LingDecodeIdentity, output: Path):
             raise RuntimeError("Ling FP8 offline export initialized CUDA")
         validate_export_descriptor(identity, manifest)
         return manifest
-    except BaseException:
-        shutil.rmtree(output)
+    except BaseException as original:
+        try:
+            shutil.rmtree(output)
+        except BaseException as cleanup:
+            # Cleanup is best-effort: preserve the compiler/export traceback.
+            original.add_note(f"Ling FP8 output cleanup failed for {output}: {cleanup!r}")
         raise
 
 

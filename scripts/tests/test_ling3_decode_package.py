@@ -149,3 +149,65 @@ def test_fp8_export_target_uses_offline_descriptor_without_cuda_device_query():
     assert "describe_target" in calls
     assert "torch.cuda.get_device_properties" not in calls
     assert "torch.cuda.is_initialized" in calls
+
+
+@pytest.mark.parametrize("arch,compute,sms", [("sm120", (12, 0), 188), ("sm121", (12, 1), 48)])
+def test_pinned_offline_target_attributes_and_export_exception_preservation(tmp_path, monkeypatch, arch, compute, sms):
+    """Use actual pinned descriptor class/constants; never import native target machinery."""
+    import contextlib
+    import dataclasses
+    import types
+    pinned = ROOT / "third_party/sparkinfer/b12x/_lib/aot_target.py"
+    tree = ast.parse(pinned.read_text())
+    target_class = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "AotTarget")
+    targets = next(n for n in tree.body if isinstance(n, ast.AnnAssign)
+                   and isinstance(n.target, ast.Name) and n.target.id == "TARGETS")
+    describe = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "describe_target")
+    assert ast.unparse(describe.returns) == "AotTarget"
+    # Execute only pure dataclass declaration and measured constants; no torch,
+    # compiler, ctypes, target configuration, or device query is imported.
+    descriptor_module = types.ModuleType("ling_pinned_descriptor_fixture")
+    descriptor_module.dataclass = dataclasses.dataclass
+    monkeypatch.setitem(sys.modules, descriptor_module.__name__, descriptor_module)
+    exec(compile(ast.Module(body=[target_class, targets], type_ignores=[]), str(pinned), "exec"),
+         descriptor_module.__dict__)
+    props = descriptor_module.TARGETS[arch]
+    assert (props.major, props.minor) == compute
+    assert props.multi_processor_count == sms
+    assert props.shared_memory_per_block_optin == 101376
+
+    # Exercise the real Python exporter up to its compilation boundary. The
+    # sentinel exception is raised before any native compilation or export.
+    def offline_target(request):
+        assert request == compute
+        return props
+
+    original = RuntimeError("fixture exporter stopped before compile")
+    def stop_before_compile(identity):
+        raise original
+
+    def cleanup_failure(path):
+        assert path == tmp_path / "export"
+        raise OSError("fixture cleanup failed")
+
+    def never_query_device(*args):
+        pytest.fail("live CUDA device query forbidden in offline exporter")
+
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    for name, module in {
+        "_pinned_sparkinfer": types.SimpleNamespace(REVISION="fixture"),
+        "b12x._lib.aot_target": types.SimpleNamespace(describe_target=offline_target),
+        "b12x.integration.cuteafd": types.SimpleNamespace(
+            exportable_compilation=contextlib.nullcontext, validate_exported_header=None),
+        "package_fp8_moe_aot": types.SimpleNamespace(bridge_source=None, POINTERS=11),
+        "torch": types.SimpleNamespace(cuda=types.SimpleNamespace(
+            is_initialized=lambda: False, get_device_properties=never_query_device)),
+    }.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(ling, "compile_fp8_decode", stop_before_compile)
+    monkeypatch.setattr(ling.shutil, "rmtree", cleanup_failure)
+    identity = ling.LingDecodeIdentity("fp8", "spark" if compute[1] else "rtx", 1, 1280, "once0-v1")
+    with pytest.raises(RuntimeError) as caught:
+        ling.export_fp8_decode(identity, tmp_path / "export")
+    assert caught.value is original
+    assert any("fixture cleanup failed" in note for note in original.__notes__)
