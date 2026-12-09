@@ -200,7 +200,7 @@ impl<'e, 'a> NativePrefix<'e, 'a> {
                 let bytes = segment.checked_bytes().and_then(|bytes| bytes.checked_mul(mark_slots))
                     .ok_or_else(|| anyhow::anyhow!("BMS prefix marks overflow"))?;
                 Some(engine.on(0, || Ok(BmsMarks { segment, slots: mark_slots,
-                    storage: DeviceAllocation::dmabuf_exportable(engine.library, bytes, Tag::prefix("glm/prefix-bms-marks"))? }))?)
+                    storage: DeviceAllocation::dmabuf_exportable(engine.library, bytes, Tag::prefix("glm/prefix-staging-marks"))? }))?)
             }
             _ => None,
         };
