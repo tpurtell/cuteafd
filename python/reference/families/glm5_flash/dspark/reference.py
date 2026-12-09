@@ -76,17 +76,32 @@ def rope(x: torch.Tensor, positions: torch.Tensor, theta: float) -> torch.Tensor
     return x * cos + rotated * sin
 
 
-def target_tensor(snapshot: Path, suffix: str, device: str) -> torch.Tensor:
-    """Read only a borrowed, native BF16 embedding/head from a target shard."""
+def target_tensor(snapshot: Path, suffix: str, device: str, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+    """Read only a borrowed embedding/head from a target shard, refusing any dtype but `dtype`."""
     index = json.loads((snapshot / "model.safetensors.index.json").read_text())["weight_map"]
     names = [name for name in index if name == suffix or name.endswith("." + suffix)]
     if len(names) != 1:
         raise ValueError(f"expected one target {suffix}, got {names}")
     with safe_open(str(snapshot / index[names[0]]), framework="pt", device=device) as weights:
         tensor = weights.get_tensor(names[0])
-    if tensor.dtype != torch.bfloat16:
-        raise ValueError(f"target {suffix} must be native BF16")
+    if tensor.dtype != dtype:
+        raise ValueError(f"target {suffix} must be native {dtype}, got {tensor.dtype}")
     return tensor
+
+
+# HF names, native BF16 (GLM, Qwen, Kimi): (embedding, head, embedding dtype).
+HF_TARGET = ("embed_tokens.weight", "lm_head.weight", torch.bfloat16)
+
+
+def target_operands(target: Path, target_names: tuple, device: str) -> tuple[torch.Tensor, torch.Tensor]:
+    """(BF16 embedding on the CPU, F32 head on `device`) from the target snapshot. The head is
+    always native BF16; an F32 embedding (Ergo's tok_embeddings) is cast to BF16 round to
+    nearest even, as the engine casts its gathered draft input rows."""
+    embed_name, head_name, embed_dtype = target_names
+    if embed_dtype not in (torch.bfloat16, torch.float32):
+        raise ValueError(f"unsupported target embedding dtype {embed_dtype}")
+    embed = target_tensor(target, embed_name, "cpu", embed_dtype).to(torch.bfloat16)
+    return embed, target_tensor(target, head_name, device).float()
 
 
 def dialect_causal(cfg: dict) -> bool:
@@ -106,7 +121,8 @@ def dialect_causal(cfg: dict) -> bool:
 
 class Drafter:
     def __init__(self, draft: Path, device: str, tap_shift: int = 1, causal: bool | None = None,
-                 target: Path | None = None):
+                 target: Path | None = None, target_names: tuple = HF_TARGET):
+        """`target_names` = (embedding, head, embedding dtype) in `target` ([`target_operands`])."""
         self.cfg = json.loads((draft / "config.json").read_text())
         speculators = self.cfg.get("speculators_model_type") == "dspark"
         declared_causal = dialect_causal(self.cfg)
@@ -135,8 +151,7 @@ class Drafter:
             self.embed = f.get_tensor("embed_tokens.weight").cpu() if device != "cpu" else f.get_tensor("embed_tokens.weight")
             self.head = self.w["lm_head.weight"].float()
         else:
-            self.embed = target_tensor(target, "embed_tokens.weight", "cpu")
-            self.head = target_tensor(target, "lm_head.weight", device).float()
+            self.embed, self.head = target_operands(target, target_names, device)
         if self.embed.shape != (t["vocab_size"], self.hidden) or self.head.shape != self.embed.shape:
             raise ValueError("target embedding/head geometry differs from drafter")
         self.w2 = self.w["markov_head.markov_w2.weight"].float()
@@ -500,6 +515,13 @@ def main() -> None:
             values = (torch.randn(args.fixture_rows,drafter.hidden,generator=generator)*0.1).bfloat16()
             values.view(torch.int16).numpy().tofile(args.golden / f"layer{layer:02}.bin")
         (torch.arange(args.fixture_rows,dtype=torch.int32)%1024+32).numpy().tofile(args.golden / "tokens.bin")
+    replay(drafter, args)
+
+
+def replay(drafter: Drafter, args) -> None:
+    """Golden replay on `args.golden` (tokens.bin + layerNN.bin taps): `args.score` scores
+    against greedy picks, `args.positions` writes drafts/confidence/hidden/meta to `args.out`.
+    `args` needs golden, streams, device, kv_cache, score, positions and out."""
     tokens = torch.frombuffer(bytearray((args.golden / "tokens.bin").read_bytes()), dtype=torch.int32)
     taps = golden_taps(args.golden, drafter.taps, drafter.hidden, args.device, args.streams)
     if taps.shape[0] != len(tokens):

@@ -130,38 +130,36 @@ def tap_rows(residuals):
     return torch.cat([r.to(torch.bfloat16) for r in residuals], -1)
 
 
+def target_names():
+    """Ergo's native target tensors: the F32 `tok_embeddings` (cast to BF16 round to nearest
+    even, as the engine casts its gathered draft input) and the BF16 `output` head."""
+    import torch
+
+    return ("tok_embeddings.weight", "output.weight", torch.float32)
+
+
 def load_drafter(snapshot: Path, device: str, target: Path):
     """The shared oracle bound to the pin, with window and causality set explicitly."""
     check_snapshot(snapshot)
     from families.glm5_flash.dspark import reference as oracle
 
-    drafter = oracle.Drafter(Path(snapshot), device, causal=CAUSAL, target=Path(target))
+    drafter = oracle.Drafter(Path(snapshot), device, causal=CAUSAL, target=Path(target),
+                             target_names=target_names())
     drafter.window, drafter.causal = WINDOW, CAUSAL
     if (tuple(drafter.taps), drafter.block, drafter.mask) != (TAPS, BLOCK, MASK_TOKEN):
         raise ValueError("shared oracle disagrees with the pinned taps, block or mask token")
     return drafter
 
 
-def oracle_argv(snapshot, taps, target, positions, out, kv_cache="bf16", device="cuda"):
-    """The shared oracle's golden-replay arguments with every semantic parameter pinned
-    (#530 drafter oracle): dense taps (`--streams 1`), non-causal, window W. The shared
-    replay limits context to the last W keys (`p - W`); the pinned per-row rule differs
-    only past W keys, so oracle windows stay below W tokens."""
-    return ["--draft", str(snapshot), "--golden", str(taps), "--target", str(target), "--streams", "1",
-            "--causal", str(int(CAUSAL)), "--context-window", str(WINDOW), "--positions", str(positions),
-            "--out", str(out), "--kv-cache", kv_cache, "--device", device]
-
-
 def main(argv=None):
     """Drafter oracle on engine taps (`ergo-golden --dump-taps` output, layerNN.bin + tokens.bin):
     writes drafts.bin, confidence.bin, hidden.bin and meta.json for `ergo-golden --draft-oracle`."""
     import argparse
-    import sys
 
     parser = argparse.ArgumentParser(description=main.__doc__)
     parser.add_argument("--draft", type=Path, required=True, help=f"{REPO}@{REVISION} snapshot")
     parser.add_argument("--taps", type=Path, required=True, help="ergo-golden --dump-taps directory")
-    parser.add_argument("--target", type=Path, required=True, help="Ergo snapshot with the BF16 embedding and head")
+    parser.add_argument("--target", type=Path, required=True, help="Ergo snapshot (native tok_embeddings and output)")
     parser.add_argument("--positions", required=True, help="anchor positions, e.g. 64:2000:16")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--kv-cache", choices=("bf16", "fp8"), default="bf16")
@@ -171,15 +169,20 @@ def main(argv=None):
     tokens = (args.taps / "tokens.bin").stat().st_size // 4
     if tokens >= WINDOW:
         parser.error(f"oracle windows stay below the {WINDOW}-key window")
+    drafter = load_drafter(args.draft, args.device, args.target)
     from families.glm5_flash.dspark import reference as oracle
 
-    saved = sys.argv
-    sys.argv = ["reference.py", *oracle_argv(args.draft, args.taps, args.target, args.positions, args.out,
-                                             args.kv_cache, args.device)]
-    try:
-        oracle.main()
-    finally:
-        sys.argv = saved
+    oracle.replay(drafter, replay_args(args))
+
+
+def replay_args(args):
+    """The shared replay's arguments for engine taps: dense (one stream), positions only.
+    The shared replay limits context to the last W keys (`p - W`); the pinned per-row rule
+    differs only past W keys, so oracle windows stay below W tokens."""
+    from types import SimpleNamespace
+
+    return SimpleNamespace(golden=args.taps, streams=1, device=args.device, kv_cache=args.kv_cache,
+                           score=None, positions=args.positions, out=args.out)
 
 
 if __name__ == "__main__":

@@ -150,15 +150,41 @@ def test_tap_rows_round_to_nearest_even_in_projector_order(ergo):
         ergo.tap_rows([r.bfloat16() for r in residuals])
 
 
-def test_oracle_argv_pins_dense_noncausal_window():
-    """#530 drafter oracle: the shared replay runs with every Ergo parameter explicit."""
-    argv = dspark.oracle_argv("/d", "/t", "/target", "64:512:16", "/o")
-    named = dict(zip(argv[::2], argv[1::2]))
-    assert named == {"--draft": "/d", "--golden": "/t", "--target": "/target", "--streams": "1", "--causal": "0",
-                     "--context-window": "32768", "--positions": "64:512:16", "--out": "/o",
-                     "--kv-cache": "bf16", "--device": "cuda"}
-    assert dspark.oracle_argv("/d", "/t", "/target", "1", "/o", "fp8", "cpu")[-4:] == ["--kv-cache", "fp8",
-                                                                                          "--device", "cpu"]
+def test_oracle_replay_args_are_dense_positions_only():
+    """#530 drafter oracle: engine taps are one stream; no greedy scoring."""
+    from types import SimpleNamespace
+
+    cli = SimpleNamespace(taps="/t", device="cuda", kv_cache="bf16", positions="64:512:16", out="/o")
+    replay = vars(dspark.replay_args(cli))
+    assert replay == {"golden": "/t", "streams": 1, "device": "cuda", "kv_cache": "bf16", "score": None,
+                      "positions": "64:512:16", "out": "/o"}
+
+
+@pytest.mark.container_torch
+def test_ergo_target_operands_cast_the_native_f32_embedding_and_keep_the_bf16_head(tmp_path):
+    """Review #1482 B1: Ergo's target is tok_embeddings F32 and output BF16, not HF names."""
+    torch = pytest.importorskip("torch")
+    safetensors = pytest.importorskip("safetensors.torch")
+    from families.glm5_flash.dspark import reference as oracle
+
+    embed = torch.tensor([[1.00390625, -2.5], [1.01171875, 3.0], [7.0, 0.5]], dtype=torch.float32)
+    head = torch.tensor([[0.5, 1.0], [2.0, -1.0], [0.25, 4.0]], dtype=torch.bfloat16)
+    safetensors.save_file({"tok_embeddings.weight": embed, "output.weight": head,
+                           "layers.0.attention.wo.weight": head.clone()}, str(tmp_path / "model-00001.safetensors"))
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {
+        name: "model-00001.safetensors" for name in ("tok_embeddings.weight", "output.weight",
+                                                     "layers.0.attention.wo.weight")}}))
+    names = dspark.target_names()
+    assert names[:2] == ("tok_embeddings.weight", "output.weight") and names[2] == torch.float32
+    got_embed, got_head = oracle.target_operands(tmp_path, names, "cpu")
+    assert got_embed.dtype == torch.bfloat16 and torch.equal(got_embed, embed.to(torch.bfloat16))
+    assert got_embed[0, 0].item() == 1.0  # halfway rounds to even, as the engine's cast
+    assert got_head.dtype == torch.float32 and torch.equal(got_head, head.float())
+    # The HF names are absent, and a native F32 embedding never passes as BF16.
+    with pytest.raises(ValueError, match="expected one target embed_tokens.weight"):
+        oracle.target_operands(tmp_path, oracle.HF_TARGET, "cpu")
+    with pytest.raises(ValueError, match="must be native torch.bfloat16"):
+        oracle.target_operands(tmp_path, ("tok_embeddings.weight", "output.weight", torch.bfloat16), "cpu")
 
 
 def test_oracle_cli_refuses_an_unpinned_drafter(tmp_path):
