@@ -137,10 +137,14 @@ def expected_base_source(lfs, runtime, digests):
     payload = sources.locked_payload_inventory(lfs)
     files = runtime.get("transformers_files", {})
     packages, records = runtime.get("packages", {}), runtime.get("package_records_sha256", {})
+    versions=runtime.get("runtime_versions",{})
     if (runtime.get("schema") != "cuteafd.qwen4_moe.f32-runtime/1"
             or runtime.get("transformers_revision") != sources.TRANSFORMERS_REVISION
             or runtime.get("transformers_version") != sources.TRANSFORMERS_VERSION
             or packages.get("transformers") != sources.TRANSFORMERS_VERSION
+            or versions.get("transformers") != sources.TRANSFORMERS_VERSION
+            or set(versions) != {"torch","cuda","transformers","tokenizers"}
+            or any(not isinstance(v,str) or not v for v in versions.values())
             or not {"torch","transformers","tokenizers","safetensors","tiktoken","accelerate"} <= set(packages)
             or set(packages) != set(records) or not all(sources.digest_is_sha256(v) for v in records.values())
             or any(files.get(k) != v for k,v in sources.FP8_LOCK["transformers_files"].items())
@@ -167,6 +171,13 @@ def expected_base_source(lfs, runtime, digests):
             "cast_ledger_sha256": sources.sha256(directory / "f32-cast-ledger.json")}
 
 
+def valid_probe_runtime(receipt):
+    capability=receipt.get("compute_capability")
+    return (receipt.get("device")=="cuda" and isinstance(capability,list) and len(capability)==2
+            and all(type(x) is int and x>=0 for x in capability)
+            and receipt.get("probe_source_sha256")==sources.sha256(Path(__file__).with_name("stage2_probes.py")))
+
+
 def validate_sparse(receipt, panel, base, *, directory, inventory=None, root=None):
     """Recompute actual active-indexer/attention metrics from sealed raw arrays.
 
@@ -177,7 +188,7 @@ def validate_sparse(receipt, panel, base, *, directory, inventory=None, root=Non
     """
     import numpy as np
     if (receipt.get("schema") != "cuteafd.qwen4_moe.sparse-qsa/1" or receipt.get("binding") != base
-            or receipt.get("set_sha256") != panel["set_sha256"]):
+            or receipt.get("set_sha256") != panel["set_sha256"] or not valid_probe_runtime(receipt)):
         raise ValueError("sparse QSA source binding differs")
     cases = receipt.get("cases", [])
     if [c.get("tokens") for c in cases] != [2560,4096]:
@@ -252,7 +263,7 @@ def validate_cast(receipt, base, panel):
             or receipt.get("set_sha256") != panel["set_sha256"]
             or receipt.get("cast_ledger_sha256") != base["cast_ledger_sha256"]
             or receipt.get("helper_source_sha256") != base["masking_utils_sha256"]
-            or [row.get("layer") for row in layers] != list(range(40))):
+            or [row.get("layer") for row in layers] != list(range(40)) or not valid_probe_runtime(receipt)):
         raise ValueError("incomplete live F32 cast trace")
     for row in layers:
         outputs = row.get("observations", [])
@@ -317,10 +328,14 @@ def stage2_evidence(root, panel, inventory=None, *, reviewed_bundle_sha=None):
     validate_pilot(pilot,binding)
     sparse = validate_sparse(docs["sparse_receipt_sha256"],panel,base,directory=directory,inventory=inventory,root=root)
     cast = validate_cast(docs["cast_trace_sha256"],base,panel)
+    capability=docs["sparse_receipt_sha256"]["compute_capability"]
+    if docs["cast_trace_sha256"]["compute_capability"] != capability:
+        raise ValueError("sparse/cast probe runtime differs")
     expected = {**base, **digests, "evidence_manifest_sha256":bundle_sha,
                 "qualification_source_sha256": sources.sha256(__file__)}
     gates = {"arithmetic": {"dtype":"float32", **DETERMINISM}, "payload_verified":True, "payload_shards":33,
-             "sparse_qsa":sparse, "cast_trace":cast, "greedy_pilot_sha256":digests["greedy_pilot_sha256"],
+             "sparse_qsa":sparse, "cast_trace":cast, "probe_compute_capability":capability,
+             "greedy_pilot_sha256":digests["greedy_pilot_sha256"],
              "generated_per_half":counts}
     return expected, gates, docs["runtime_lock_sha256"]
 
@@ -357,8 +372,9 @@ def expected_source_identity(root, meta, panel, inventory=None):
             or platform.get("image") != runtime_lock["image"]
             or platform.get("image_sha256") != runtime_lock["image_sha256"]
             or platform.get("compute_capability") != meta["platform"].get("capability")
+            or platform.get("compute_capability") != gates["probe_compute_capability"]
             or platform.get("tokenizers_record_sha256") != runtime_lock["package_records_sha256"]["tokenizers"]
-            or meta.get("torch") != runtime_lock["packages"]["torch"]
-            or meta.get("tokenizers") != runtime_lock["packages"]["tokenizers"]):
+            or meta.get("torch") != runtime_lock["runtime_versions"]["torch"]
+            or meta.get("tokenizers") != runtime_lock["runtime_versions"]["tokenizers"]):
         raise ValueError("actual GPU platform differs from reviewed runtime")
     return expected

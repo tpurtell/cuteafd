@@ -113,7 +113,8 @@ class PinnedVendorComponents(unittest.TestCase):
             raise ValueError("component fixture must be the exact pinned vendor source")
         names = {"Qwen4MoeTextRMSNorm", "Qwen4MoeTextQSAIndexer", "rotate_half",
                  "apply_rotary_pos_emb", "prepare_compression_groups", "select_compression_indices",
-                 "select_topk_indices", "l2norm", "torch_chunk_gated_delta_rule"}
+                 "select_topk_indices", "l2norm", "torch_chunk_gated_delta_rule",
+                 "repeat_kv", "eager_attention_forward"}
         parsed = ast.parse(path.read_text())
         selected = []
         for node in parsed.body:

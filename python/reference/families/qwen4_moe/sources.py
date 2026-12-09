@@ -176,6 +176,14 @@ def verify_vendor(runtime_lock, runtime_sha):
         if (version(name) != expected or record is None
                 or hashlib.sha256(record.encode()).hexdigest() != lock["package_records_sha256"][name]):
             raise ValueError(f"runtime package record differs: {name}")
+    # Exact source bytes and installed records were checked before importing.
+    import torch
+    import transformers
+    import tokenizers
+    actual={"torch":str(torch.__version__),"cuda":str(torch.version.cuda),
+            "transformers":transformers.__version__,"tokenizers":tokenizers.__version__}
+    if lock.get("runtime_versions") != actual:
+        raise ValueError("actual runtime versions differ from reviewed lock")
     return {"transformers": TRANSFORMERS_VERSION, "transformers_revision": TRANSFORMERS_REVISION,
             "runtime_lock_sha256": runtime_sha,
             "modeling_qwen4_moe_sha256": files["models/qwen4_moe/modeling_qwen4_moe.py"],

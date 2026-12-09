@@ -1,0 +1,137 @@
+"""CPU lock/probe component contracts. Never creates passing model qualification."""
+import importlib.metadata
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+
+ROOT=Path(__file__).resolve().parents[2]
+sys.path.insert(0,str(ROOT/"python/reference"))
+from families.qwen4_moe import sources, stage2_locks, stage2_probes, model
+
+
+class Locks(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("QWEN4_MOE_TEST_SNAPSHOT") and os.environ.get("QWEN4_MOE_TEST_HF_METADATA"),
+                         "actual official metadata and snapshot required")
+    def test_real_official_lfs_lock_derivation(self):
+        raw=json.loads(Path(os.environ["QWEN4_MOE_TEST_HF_METADATA"]).read_text())
+        snapshot=Path(os.environ["QWEN4_MOE_TEST_SNAPSHOT"])
+        lock,_=stage2_locks.lock_from_hf_metadata(raw,snapshot)
+        self.assertEqual(len(lock["shards"]),33)
+        self.assertEqual(sum(v["bytes"] for v in lock["shards"].values()),113646722552)
+        expected=json.loads(Path(os.environ["QWEN4_MOE_TEST_LFS_LOCK"]).read_text())
+        self.assertEqual(lock,expected)
+        with self.assertRaisesRegex(ValueError,"exact public"):
+            stage2_locks.lock_from_hf_metadata({**raw,"sha":sources.FP8_LOCK["snapshot_revision"]},snapshot)
+
+    def test_actual_installed_record(self):
+        try:
+            dist=importlib.metadata.distribution("tokenizers")
+        except importlib.metadata.PackageNotFoundError:
+            self.skipTest("tokenizers package absent")
+        digest=stage2_locks.verify_installed_record(dist)
+        self.assertTrue(sources.digest_is_sha256(digest))
+
+    def test_vendor_runtime_lock_rejects_non_manifest(self):
+        path=Path(sources.__file__).with_name("reference-lock.json")
+        with self.assertRaisesRegex(ValueError,"vendor-source manifest"):
+            stage2_locks.runtime_lock_from_installed(path,manifest_sha=sources.sha256(path),
+                 image="",image_sha="")
+
+
+try:
+    import torch
+    import torch.nn.functional as F
+except ImportError:
+    torch=None
+
+
+@unittest.skipIf(torch is None,"CPU Torch unavailable")
+class CastComponent(unittest.TestCase):
+    def test_actual_forward_observations(self):
+        trace=stage2_probes.CastTrace()
+        module=torch.nn.Sequential(torch.nn.Linear(2,3),torch.nn.SiLU())
+        with trace.observe(module,3):
+            module(torch.tensor([[1.,2.]]))
+        names={row["name"]:row["count"] for row in trace.receipt_layers()[0]["observations"]}
+        self.assertEqual(names,{"0":1,"1":1,"decoder":1})
+        bad=torch.nn.Identity()
+        with self.assertRaisesRegex(ValueError,"non-F32 module"):
+            with trace.observe(bad,4):
+                bad(torch.tensor([1.],dtype=torch.bfloat16))
+
+@unittest.skipIf(torch is None or not os.environ.get("QWEN4_MOE_TEST_VENDOR_SOURCE"),
+                 "exact vendor source and CPU Torch optional")
+class SparseComponent(unittest.TestCase):
+    def test_real_vendor_component_capture_2560(self):
+        self.capture_component(2560)
+
+    def test_real_vendor_component_capture_4096(self):
+        self.capture_component(4096)
+
+    def capture_component(self,length):
+        # Actual pinned vendor functions on a small math component fixture,
+        # not actual checkpoint activation tensors, no qualification emitted.
+        from test_qwen4_moe_f32_adapter import PinnedVendorComponents
+        from shape_invariant import fixed_index_topk,linear
+        import numpy as np
+        PinnedVendorComponents.setUpClass()
+        ns=PinnedVendorComponents.ns
+        class Ref:
+            def __getattr__(self,name): return ns[name]
+            def __setattr__(self,name,value): ns[name]=value
+        ref=Ref()
+        cfg=SimpleNamespace(indexer_n_heads=4,indexer_kv_heads=1,indexer_head_dim=8,
+            indexer_budget=2048,indexer_compress_ratio=4,hidden_size=16,rms_norm_eps=1e-6)
+        torch.manual_seed(47)
+        indexer=ref.Qwen4MoeTextQSAIndexer(cfg,3).eval()
+        features=torch.randn(1,length,16)
+        angle=torch.arange(length).float().view(1,-1,1)*torch.tensor([.013,.033])
+        cos=torch.cat((angle.cos(),angle.cos()),-1)
+        sin=torch.cat((angle.sin(),angle.sin()),-1)
+        # Exact vendor eager attention function with a trivial one-key math
+        # fixture for its real output shape, testing the trace writer only.
+        query=torch.arange(length*16*256,dtype=torch.float32).reshape(1,16,length,256)/1024
+        key=query[:,:,:1,:]
+        value=key.clone()
+        attention=SimpleNamespace(num_key_value_groups=1,training=False)
+        vendor_select=ref.select_topk_indices
+        original_linear=F.linear
+        with tempfile.TemporaryDirectory() as d, torch.inference_mode():
+            try:
+                ref.select_topk_indices=lambda scores,budget:vendor_select(scores,budget,deterministic=True)
+                a=stage2_probes.SparseCapture(d,tokens=length,layer=3,arm="official")
+                with a.installed(ref):
+                    oi=indexer(features,(cos,sin),torch.arange(length+1))
+                    out,_=ref.eager_attention_forward(attention,query,key,value,None,1.0)
+                first=a.finalize()
+                def fixed(scores,budget):
+                    result=fixed_index_topk(scores,budget)
+                    return result.indices.masked_fill(result.values==-float("inf"),-1)
+                ref.select_topk_indices=fixed
+                F.linear=linear
+                b=stage2_probes.SparseCapture(d,tokens=length,layer=3,arm="adapted")
+                with b.installed(ref):
+                    ti=model.fixed_qsa(ref)(indexer,features,(cos,sin),torch.arange(length+1))
+                    ref.eager_attention_forward(attention,query,key,value,None,1.0)
+                second=b.finalize()
+                self.assertTrue(torch.equal(oi.sort(-1).values,ti.sort(-1).values))
+                for key,entry in {**first,**second}.items():
+                    self.assertEqual(sources.sha256(Path(d)/entry["path"]),entry["sha256"])
+                    dtype="<i4" if key.endswith("indices") else "<f4"
+                    arr=np.memmap(Path(d)/entry["path"],dtype=dtype,mode="r",shape=tuple(entry["shape"]))
+                    if key.endswith("indices"):
+                        expected=(oi if key.startswith("official") else ti)[0,2051:].cpu().numpy()
+                        self.assertTrue(np.array_equal(arr,expected))
+                    if key.endswith("attention"):
+                        self.assertTrue(np.array_equal(arr,out[0,2051:].cpu().numpy()))
+            finally:
+                ref.select_topk_indices=vendor_select
+                F.linear=original_linear
+
+
+if __name__=="__main__":
+    unittest.main()

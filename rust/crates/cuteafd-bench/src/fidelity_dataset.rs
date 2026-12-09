@@ -960,6 +960,7 @@ fn qwen4_moe_reference_sources(provenance: &Value, manifest: &Value, qualificati
         && provenance["runtime"]["schema"] == "cuteafd.fidelity.platform/1"
         && sha256(&provenance["runtime"]["image_sha256"])
         && provenance["runtime"]["compute_capability"] == provenance["platform"]["capability"]
+        && gates["probe_compute_capability"] == provenance["runtime"]["compute_capability"]
         && gates["payload_verified"] == true && gates["payload_shards"] == 33
         && gates["greedy_pilot_sha256"] == source["greedy_pilot_sha256"]
         && gates["cast_trace"]["layers"] == 40 && gates["cast_trace"]["all_floating_dtype"] == "float32"
