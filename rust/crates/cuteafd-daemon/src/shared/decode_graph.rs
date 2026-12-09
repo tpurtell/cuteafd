@@ -333,21 +333,28 @@ pub(crate) fn bucket_resolution() -> Option<&'static BucketResolution> { BUCKET_
 /// Repeated identical resolution is harmless. A different decision for a second
 /// owner is a startup error, rather than silently advertising the wrong mode.
 fn publish_bucket_resolution(decision: BucketResolution) -> anyhow::Result<()> {
-    if decision.requested == "auto" && !decision.active() {
-        tracing::warn!(family = %decision.family, requested = decision.requested, effective = decision.effective,
-            reason = ?decision.reason, detail = decision.detail, diagnostic = ?decision.diagnostic,
-            "decode graph buckets: Auto fallback");
-    } else {
-        tracing::info!(family = %decision.family, requested = decision.requested, effective = decision.effective,
-            reason = ?decision.reason, detail = decision.detail, "decode graph buckets");
+    fn log(decision: &BucketResolution) {
+        if decision.requested == "auto" && !decision.active() {
+            tracing::warn!(family = %decision.family, requested = decision.requested, effective = decision.effective,
+                reason = ?decision.reason, detail = decision.detail, diagnostic = ?decision.diagnostic,
+                "decode graph buckets: Auto fallback");
+        } else {
+            tracing::info!(family = %decision.family, requested = decision.requested, effective = decision.effective,
+                reason = ?decision.reason, detail = decision.detail, "decode graph buckets");
+        }
     }
     // Unit tests exercise independent startup decisions in one process; never
     // let them populate the production once-lock or interfere across threads.
     #[cfg(not(test))]
     {
-        let published = BUCKET_RESOLUTION.get_or_init(|| decision.clone());
+        let published = BUCKET_RESOLUTION.get_or_init(|| {
+            log(&decision);
+            decision.clone()
+        });
         anyhow::ensure!(*published == decision, "conflicting decode graph bucket startup resolutions");
     }
+    #[cfg(test)]
+    log(&decision);
     Ok(())
 }
 

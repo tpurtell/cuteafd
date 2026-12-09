@@ -424,7 +424,7 @@ mod media_defaults_tests {
         let mut command = media_command("serve-qwen4", text.path());
         assert_eq!(super::resolve_serve_media(&mut command, MediaMode::Auto, MediaMode::Off)?,
             (MediaMode::Off, MediaMode::Off));
-        let Commands::ServeQwen4(args) = command else { unreachable!() };
+        let super::cli::Commands::ServeQwen4(args) = command else { unreachable!() };
         assert_eq!(args.vision, MediaMode::Off);
         assert_eq!(args.requested_vision, Some(MediaMode::Auto));
         assert!(!super::families::qwen4::serve::requested_vision_off(args.vision, args.requested_vision)?);
