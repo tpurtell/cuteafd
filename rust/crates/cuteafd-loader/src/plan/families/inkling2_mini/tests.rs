@@ -288,7 +288,7 @@ fn fp8_swa_private_reconciliation_captures_mini_physical_contract() -> anyhow::R
     let request=FactsRequest {
         vision:crate::plan::MediaMode::Off,vision_replicas:1,media_cache_bytes:None,
         checkpoint:&checkpoint,catalog:input.expert_catalog()?,cfg:&cfg,kv_format:L::I8,swa_format:L::Fp8,
-        drafter:None,dflash:None,manifest_path:None,manifest:Some(manifest.clone()),
+        drafter:None,dflash:None,manifest_path:None,manifest:Some(manifest.clone().into()),
         coordinator:Coordinator::Planned {card:crate::placement::CoordinatorCard::planned(96<<30,None)},
         prefill:shape,decode_graphs:false,decode_rows:64,context_tokens:4096,pool_tokens:Some(8192),target_pool_tokens:None,
         sequences:4,host:(512<<30,480<<30),host_cache_bytes:Some(512<<20),prefix_entries:8,prefix_mark_budget:2<<30,

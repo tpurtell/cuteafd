@@ -1122,7 +1122,7 @@ fn fp8_swa_private_reconciliation_captures_small_tp1_tp2_physical_contract() -> 
         let request=FactsRequest {
             vision:plan::MediaMode::Off,vision_replicas:1,media_cache_bytes:None,
             checkpoint:&checkpoint,catalog:&catalog,cfg:&cfg,kv_format:L::I8,swa_format:L::Fp8,drafter:None,
-            manifest_path:None,manifest:Some(manifest.clone()),
+            manifest_path:None,manifest:Some(manifest.clone().into()),
             coordinator:Coordinator::Planned {cards:vec![crate::placement::CoordinatorCard::planned(96<<30,None);gpus]},
             attention:AttentionPlacement::Heads,spark_ranks:2,spark_bytes:1<<40,
             prefill:shape,decode_graphs:false,decode_rows:64,context_tokens:4096,pool_tokens:Some(8192),target_pool_tokens:None,
