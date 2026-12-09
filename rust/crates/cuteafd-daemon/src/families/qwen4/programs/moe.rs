@@ -62,7 +62,8 @@ pub(super) fn validate_abi(op: &str, spec: &ProgramSpec) -> Result<()> {
         ("head", None) => ("streams norm w_down w_up out scratch", b"i", 4096),
         ("mtp_feedback", None) => ("hidden hidden_rows embed norm_hidden norm_embed fc_hidden fc_embed streams delta inject scratch", b"i", 4096),
         ("shared", None) => ("x w_gate_up w_down out scratch", b"i", 4096),
-        ("router_scores", None) => ("x w logits", b"i", 4096),
+        // Fixed split-K router: FP32 partials in the step scratch (#552 stage 2).
+        ("router_scores", None) => ("x w logits scratch", b"i", 4096),
         ("add", None) => ("a b out", b"i", 4096),
         ("ple_fp8", None) => ("streams ids table scale w_kv norm_key norm_query norm_conv conv_w conv_state slots seq_first replay scratch", b"ii", 4096),
         ("ple_commit", None | Some(128)) => ("conv_state replay tables", b"i", cap.unwrap_or(64)),

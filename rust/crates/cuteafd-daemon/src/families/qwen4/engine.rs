@@ -1317,6 +1317,7 @@ fn workspace_scratch_programs(
     let namespace = prefix(arch);
     let mut names: Vec<_> = [FixedProgram::HcPre, FixedProgram::HcPostPre, FixedProgram::Head,
         FixedProgram::Shared, FixedProgram::Feedback].into_iter().map(|program| program.name(arch).to_owned()).collect();
+    if arch == Qwen4Architecture::Moe { names.push(FixedProgram::Scores.name(arch).to_owned()); }
     ensure!(!mtp_only || ple.is_none(), "MTP-only prefill workspace must omit PLE gather storage");
     let ple_program = match (arch, ple) {
         (Qwen4Architecture::FlashNext, Some(ple)) => Some(cuteafd_loader::families::qwen4::flash_ple_program(ple.fp8, decode)),
@@ -5133,8 +5134,11 @@ impl<'a> Qwen4Engine<'a> {
         let h = self.cfg.hidden;
         let experts = self.experts.as_ref().with_context(|| format!(
             "layer {index} needs routed experts: pass --local-experts, Spark --peers or --shared-only"))?;
-        self.run(FixedProgram::Scores.name(self.cfg.architecture), &[("x", w.live(&w.x, self.cfg.hidden * 2)), ("w", layer.ptr("gate")?),
-            ("logits", w.router_logits.buffer.ptr)], &[rows])?;
+        let scores = [("x", w.live(&w.x, self.cfg.hidden * 2)), ("w", layer.ptr("gate")?),
+            ("logits", w.router_logits.buffer.ptr), ("scratch", w.scratch.buffer.ptr)];
+        // Qwen4 MoE's split-K router folds FP32 partials from the step scratch; Flash Next's takes none.
+        let scores = if self.cfg.architecture == Qwen4Architecture::Moe { &scores[..] } else { &scores[..3] };
+        self.run(FixedProgram::Scores.name(self.cfg.architecture), scores, &[rows])?;
         // SAFETY: logits and route outputs are live buffers of `t` rows.
         unsafe {
             self.library.router_select_softmax(w.router_logits.buffer.ptr, w.route_ids.buffer.ptr,
