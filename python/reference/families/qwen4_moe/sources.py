@@ -90,7 +90,7 @@ def locked_payload_inventory(lock):
     return canonical_digest(shards)
 
 
-def verify_snapshot(snapshot, lock_path, lock_sha):
+def verify_snapshot(snapshot, lock_path, lock_sha, *, trace=None):
     """Verify every actual BF16 shard payload before any model is loaded."""
     snapshot = Path(snapshot)
     lock = sealed_json(lock_path, lock_sha)
@@ -126,8 +126,11 @@ def verify_snapshot(snapshot, lock_path, lock_sha):
                 raise ValueError(f"invalid tensor extent/dtype: {tensor}")
             found[tensor] = name
             last = end
-        if 8 + length + last != size or sha256(path) != item["sha256"]:
-            raise ValueError(f"BF16 LFS payload differs: {name}")
+        from contextlib import nullcontext
+        with (trace.span("payload_shard_hash", shard=name, stored_bytes=size)
+              if trace is not None else nullcontext()):
+            if 8 + length + last != size or sha256(path) != item["sha256"]:
+                raise ValueError(f"BF16 LFS payload differs: {name}")
     if combined.hexdigest() != HEADERS_SHA256 or found != index or len(found) != 1466:
         raise ValueError("BF16 header or target inventory differs")
     return {"checkpoint": CHECKPOINT, "revision": REVISION, "lfs_lock_sha256": lock_sha,

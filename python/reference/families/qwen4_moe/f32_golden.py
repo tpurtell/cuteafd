@@ -16,6 +16,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import layer_major
 from families.qwen4_moe import model, sources
+from families.qwen4_moe.phase_trace import PhaseTrace
 from families.muse_spark.model import Checkpoint
 
 
@@ -23,11 +24,14 @@ class Family:
     name = "qwen4_moe"
     compare_official_head = True
 
-    def __init__(self, snapshot, *, device, lfs_lock, lfs_sha, runtime_lock, runtime_sha):
+    def __init__(self, snapshot, *, device, lfs_lock, lfs_sha, runtime_lock, runtime_sha, trace=None):
         self.snapshot = Path(snapshot)
         self.device = device
-        self.source = {**sources.verify_snapshot(self.snapshot, lfs_lock, lfs_sha),
-                       **sources.verify_vendor(runtime_lock, runtime_sha)}
+        self.trace = trace if trace is not None else PhaseTrace()
+        with self.trace.span("payload_verify"):
+            actual = sources.verify_snapshot(self.snapshot, lfs_lock, lfs_sha, trace=self.trace)
+        with self.trace.span("runtime_verify"):
+            self.source = {**actual, **sources.verify_vendor(runtime_lock, runtime_sha)}
         ledger = json.loads(Path(__file__).with_name("f32-cast-ledger.json").read_bytes())
         if (ledger["modeling_sha256"] != self.source["modeling_qwen4_moe_sha256"]
                 or not ledger["casts"] or any(row["output"] == "review required" for row in ledger["casts"])):
@@ -47,11 +51,13 @@ class Family:
                 self.config.ple_layer_ids) != (40, 2048, 4, 248320, 256, 8, 2048, [2]):
             raise ValueError("official text topology differs")
         self.checkpoint = Checkpoint(self.snapshot)
+        self.trace.checkpoint = self.checkpoint
         self.outer = None
         self.qualified_source, self.gates = None, None
         with torch.device(device):
             self.rotary = reference.Qwen4MoeTextRotaryEmbedding(self.config)
-        self.check_all()
+        with self.trace.span("layer_plan_all"):
+            self.check_all()
 
     configure = staticmethod(model.configure_f32)
 
@@ -101,7 +107,8 @@ class Family:
         return layer, expected
 
     def check_layer(self, index):
-        self._layer_plan(index)
+        with self.trace.span("layer_plan", layer=index):
+            self._layer_plan(index)
 
     def _mixer(self):
         import torch
@@ -145,6 +152,10 @@ class Family:
             owner._buffers[leaf] = value
 
     def load_layer(self, index):
+        with self.trace.span("layer_load", layer=index):
+            return self._load_layer(index)
+
+    def _load_layer(self, index):
         import torch
         layer, _ = self._layer_plan(index)
         prefix = f"{model.PREFIX}layers.{index}."

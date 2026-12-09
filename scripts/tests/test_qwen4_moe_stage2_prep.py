@@ -77,6 +77,31 @@ class Locks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"invalid declared base provenance"):
             stage2_locks.verify_installed_record(dist,base_provenance=bad)
 
+    def test_phase_trace_survives_error_and_records_boundaries(self):
+        from families.qwen4_moe.phase_trace import PhaseTrace
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/"trace.jsonl"
+            trace=PhaseTrace(p)
+            trace.checkpoint=SimpleNamespace(read_bytes=12,read_seconds=.25)
+            with self.assertRaisesRegex(ValueError,"stop"):
+                with trace.span("outer"):
+                    with trace.span("layer",layer=7):
+                        pass
+                    raise ValueError("stop")
+            rows=[json.loads(line) for line in p.read_text().splitlines()]
+            self.assertEqual([(r["event"],r["phase"],r["span_id"]) for r in rows],
+                [("begin","outer",0),("begin","layer",1),("end","layer",1),("error","outer",0)])
+            self.assertEqual(rows[-1]["error_type"],"ValueError")
+            for row in rows:
+                self.assertGreater(row["rss_bytes"],0)
+                self.assertGreater(row["mem_available_bytes"],0)
+                self.assertGreaterEqual(row["memory_psi"]["some"]["avg10"],0)
+                self.assertGreaterEqual(row["major_faults"],0)
+                self.assertGreaterEqual(row["process_rchar"],0)
+                self.assertEqual(row["checkpoint_read_bytes"],12)
+            with self.assertRaises(FileExistsError):
+                PhaseTrace(p)
+
     def test_wheel_inventory_rejects_aliases_at_boundary(self):
         canonical = {"huggingface-hub": {"version": "2.4.0"}, "tokenizers": {"version": "0.23.3"}}
         self.assertIs(stage2_locks.require_canonical_wheel_names(canonical), canonical)

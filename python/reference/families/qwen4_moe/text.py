@@ -10,6 +10,7 @@ import hashlib
 import importlib
 import json
 import math
+import os
 from pathlib import Path
 
 from fidelity_generation import TextGenerator, qwen4_native
@@ -91,15 +92,17 @@ class CachedGreedy:
     def __init__(self, family):
         import torch
         self.family = family
-        with torch.device("meta"):
+        with family.trace.span("greedy_meta_model"), torch.device("meta"):
             text = family.reference.Qwen4MoeTextModel(family.config)
         # Avoid double materialization of each original meta parameter.
-        family._fill(text.embed_tokens, "weight", family.checkpoint.get(
-            model.PREFIX + "embed_tokens.weight", family.device).float())
+        with family.trace.span("greedy_embed_load"):
+            family._fill(text.embed_tokens, "weight", family.checkpoint.get(
+                model.PREFIX + "embed_tokens.weight", family.device).float())
         for i in range(family.layers):
             text.layers[i] = family.load_layer(i)
             family.checkpoint.close()
-        family.load_final()
+        with family.trace.span("greedy_head_load"):
+            family.load_final()
         text.hyper_connection_mixer, self.head = family.outer
         family.outer = None
         text.rotary_emb = family.rotary
@@ -136,21 +139,24 @@ class CachedGreedy:
         for _ in range(limit):
             if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError("approved greedy diagnostic/recipe wall time expired")
-            start = time.monotonic()
-            row, cache = self.row(prompt if not generated else generated[-1:], cache=cache)
-            next_id = int(row.argmax())
-            cache_seconds += time.monotonic() - start
-            if parity:
+            phase = "cached_prefill" if not generated else "cached_decode"
+            with self.family.trace.span(phase, step=len(generated), prompt_tokens=len(prompt)):
                 start = time.monotonic()
-                replay, _ = self.row(prompt + generated, cached=False)
-                left, right = replay.double(), row.double()
-                l2 = float((left-right).norm() / left.norm().clamp_min(1e-30))
-                lp, rp = left.log_softmax(-1), right.log_softmax(-1)
-                error = float((lp.exp() * (lp-rp)).sum())
-                if next_id != int(replay.argmax()) or l2 > 1e-4 or error > 1e-6 or not math.isfinite(l2+error):
-                    raise ValueError("cached/replay F32 generated-token parity failed")
-                relative_l2, kl = max(relative_l2, l2), max(kl, error)
-                replay_seconds += time.monotonic() - start
+                row, cache = self.row(prompt if not generated else generated[-1:], cache=cache)
+                next_id = int(row.argmax())
+                cache_seconds += time.monotonic() - start
+            if parity:
+                with self.family.trace.span("replay", step=len(generated), prompt_tokens=len(prompt)):
+                    start = time.monotonic()
+                    replay, _ = self.row(prompt + generated, cached=False)
+                    left, right = replay.double(), row.double()
+                    l2 = float((left-right).norm() / left.norm().clamp_min(1e-30))
+                    lp, rp = left.log_softmax(-1), right.log_softmax(-1)
+                    error = float((lp.exp() * (lp-rp)).sum())
+                    if next_id != int(replay.argmax()) or l2 > 1e-4 or error > 1e-6 or not math.isfinite(l2+error):
+                        raise ValueError("cached/replay F32 generated-token parity failed")
+                    relative_l2, kl = max(relative_l2, l2), max(kl, error)
+                    replay_seconds += time.monotonic() - start
             generated.append(next_id)
             if next_id in STOP_IDS:
                 break
@@ -276,6 +282,7 @@ def main(argv=None):
     from checkpoint_tokenizer import load_tokenizer
     from fidelity_generation import ChatRenderer
     from .f32_golden import Family
+    from .phase_trace import PhaseTrace
     p = argparse.ArgumentParser(description=main.__doc__)
     for name in ("snapshot", "lfs-lock", "runtime-lock", "prompts", "out"):
         p.add_argument("--" + name, required=True, type=Path)
@@ -294,12 +301,16 @@ def main(argv=None):
     if (cases.get("schema") != "cuteafd.qwen4_moe.pilot-prompts/1"
             or not isinstance(cases.get("cases"), list) or not cases["cases"]):
         p.error("requires pinned Stage-2 prompt fixture manifest")
-    sources.verify_metadata(a.snapshot)
-    renderer = ChatRenderer(load_tokenizer(a.snapshot, chat=True))
-    family = Family(a.snapshot, device=a.device, lfs_lock=a.lfs_lock, lfs_sha=a.lfs_sha,
-                    runtime_lock=a.runtime_lock, runtime_sha=a.runtime_sha)
+    trace = PhaseTrace(a.out.with_suffix(a.out.suffix + ".phases.jsonl"))
+    with trace.span("native_tokenizer"):
+        sources.verify_metadata(a.snapshot)
+        renderer = ChatRenderer(load_tokenizer(a.snapshot, chat=True))
+    with trace.span("family_init"):
+        family = Family(a.snapshot, device=a.device, lfs_lock=a.lfs_lock, lfs_sha=a.lfs_sha,
+                        runtime_lock=a.runtime_lock, runtime_sha=a.runtime_sha, trace=trace)
     deadline = time.monotonic() + a.wall_seconds
-    driver = CachedGreedy(family)
+    with trace.span("greedy_init"):
+        driver = CachedGreedy(family)
     measurements = []
     import torch
     for case in cases["cases"]:
@@ -309,7 +320,8 @@ def main(argv=None):
             raise ValueError("invalid own-text pilot recipe")
         prompt = renderer.prompt(body)
         start = time.monotonic()
-        ids, metrics = driver.generate(prompt, limit, parity=True, deadline=deadline)
+        with trace.span("case", block=case["block"], prompt_tokens=len(prompt), requested_limit=limit):
+            ids, metrics = driver.generate(prompt, limit, parity=True, deadline=deadline)
         elapsed = time.monotonic() - start
         measurements.append({"block": case["block"], "requested_limit": limit, "prompt_tokens": len(prompt), "prompt_sha256": hashlib.sha256(canonical(prompt)).hexdigest(),
               "generated_ids": ids, "greedy_ids_equal": True, "tool_turn": bool(body.get("tools")),
@@ -319,9 +331,16 @@ def main(argv=None):
         partial = a.out.with_suffix(a.out.suffix + ".partial")
         partial.parent.mkdir(parents=True, exist_ok=True)
         staging = partial.with_suffix(partial.suffix+".pending")
-        staging.write_bytes(canonical({"schema":"cuteafd.qwen4_moe.greedy-pilot-partial/1",
-            "prompts_sha256":a.prompts_sha, "cases":measurements, "passed":False})+b"\n")
+        with staging.open("wb") as f:
+            f.write(canonical({"schema":"cuteafd.qwen4_moe.greedy-pilot-partial/1",
+                "prompts_sha256":a.prompts_sha, "cases":measurements, "passed":False})+b"\n")
+            f.flush()
+            os.fsync(f.fileno())
         staging.replace(partial)
+        trace.emit("complete", "case_receipt", trace.next_id, block=case["block"],
+                   emitted_tokens=len(ids), case_seconds=elapsed,
+                   partial_sha256=sources.sha256(partial))
+        trace.next_id += 1
     # Report parity overhead separately from future cached generation estimate.
     forecast = max(r["cache_seconds"] / len(r["generated_ids"]) for r in measurements) * a.forecast_tokens
     receipt = {"schema": "cuteafd.qwen4_moe.greedy-pilot/1", "binding": runtime_binding(family, a.device),
