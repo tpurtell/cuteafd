@@ -884,3 +884,134 @@ fn identity_digest_and_from_plan_fail_closed_on_invalid_worlds_layers_and_owners
     )
     .is_err());
 }
+
+#[test]
+fn identity_rejects_oversized_declared_counts_without_capacity_overflow() {
+    let empty_plan = Rht128TablePlan::new(&[]).unwrap();
+
+    // Oversized `num_hidden_layers = usize::MAX` with empty layer list in both public entry points.
+    assert_eq!(
+        Rht128ArenaIdentity::from_plan(0, 1, usize::MAX, Vec::new(), &empty_plan),
+        Err(Rht128Error::MissingLayer {
+            rank: 0,
+            layer_index: 0,
+            num_hidden_layers: usize::MAX,
+        })
+    );
+    let oversized_layers_empty = Rht128ArenaIdentity {
+        rank: 0,
+        world_size: 1,
+        num_hidden_layers: usize::MAX,
+        rht_layout_version: RHT_LAYOUT_VERSION,
+        layers: Vec::new(),
+        sign_table_sha256: None,
+    };
+    assert_eq!(
+        rht128_identity_digest(&[oversized_layers_empty]),
+        Err(Rht128Error::MissingLayer {
+            rank: 0,
+            layer_index: 0,
+            num_hidden_layers: usize::MAX,
+        })
+    );
+
+    // Oversized `num_hidden_layers = usize::MAX` with partial or sparse layers reports exact
+    // smallest missing layer index without allocating `num_hidden_layers` slots.
+    assert_eq!(
+        Rht128ArenaIdentity::from_plan(
+            0,
+            1,
+            usize::MAX,
+            vec![
+                Rht128LayerIdentity::owned_unrotated(0),
+                Rht128LayerIdentity::owned_unrotated(1),
+            ],
+            &empty_plan,
+        ),
+        Err(Rht128Error::MissingLayer {
+            rank: 0,
+            layer_index: 2,
+            num_hidden_layers: usize::MAX,
+        })
+    );
+    let oversized_layers_sparse = Rht128ArenaIdentity {
+        rank: 0,
+        world_size: 1,
+        num_hidden_layers: usize::MAX,
+        rht_layout_version: RHT_LAYOUT_VERSION,
+        layers: vec![
+            Rht128LayerIdentity::owned_unrotated(0),
+            Rht128LayerIdentity::owned_unrotated(usize::MAX - 1),
+        ],
+        sign_table_sha256: None,
+    };
+    assert_eq!(
+        rht128_identity_digest(&[oversized_layers_sparse]),
+        Err(Rht128Error::MissingLayer {
+            rank: 0,
+            layer_index: 1,
+            num_hidden_layers: usize::MAX,
+        })
+    );
+
+    // Oversized `world_size = usize::MAX` with 1 supplied arena fails closed before allocating.
+    let oversized_world = Rht128ArenaIdentity {
+        rank: 0,
+        world_size: usize::MAX,
+        num_hidden_layers: 1,
+        rht_layout_version: RHT_LAYOUT_VERSION,
+        layers: vec![Rht128LayerIdentity::owned_unrotated(0)],
+        sign_table_sha256: None,
+    };
+    assert_eq!(
+        rht128_identity_digest(&[oversized_world]),
+        Err(Rht128Error::InvalidWorldSize {
+            world_size: usize::MAX,
+            provided: 1,
+        })
+    );
+    assert_eq!(
+        Rht128ArenaIdentity::from_plan(0, usize::MAX, usize::MAX, Vec::new(), &empty_plan),
+        Err(Rht128Error::MissingLayer {
+            rank: 0,
+            layer_index: 0,
+            num_hidden_layers: usize::MAX,
+        })
+    );
+
+    // Extra descriptors beyond `num_hidden_layers` fail closed with exact out-of-range/duplicate.
+    let extra_oob = Rht128ArenaIdentity {
+        rank: 0,
+        world_size: 1,
+        num_hidden_layers: 1,
+        rht_layout_version: RHT_LAYOUT_VERSION,
+        layers: vec![
+            Rht128LayerIdentity::owned_unrotated(0),
+            Rht128LayerIdentity::owned_unrotated(1),
+        ],
+        sign_table_sha256: None,
+    };
+    assert_eq!(
+        rht128_identity_digest(&[extra_oob]),
+        Err(Rht128Error::LayerOutOfRange {
+            rank: 0,
+            layer_index: 1,
+            num_hidden_layers: 1,
+        })
+    );
+    let extra_dup = Rht128ArenaIdentity {
+        rank: 0,
+        world_size: 1,
+        num_hidden_layers: 1,
+        rht_layout_version: RHT_LAYOUT_VERSION,
+        layers: vec![
+            Rht128LayerIdentity::owned_unrotated(0),
+            Rht128LayerIdentity::owned_unrotated(0),
+        ],
+        sign_table_sha256: None,
+    };
+    assert_eq!(
+        rht128_identity_digest(&[extra_dup]),
+        Err(Rht128Error::DuplicateLayer { layer_index: 0 })
+    );
+}
