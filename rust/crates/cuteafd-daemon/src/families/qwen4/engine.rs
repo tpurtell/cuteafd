@@ -5679,7 +5679,7 @@ mod gather_recovery_tests {
         assert!(!body.contains("pair::submit(") && !body.contains("pair::submit_scoped("));
         assert_eq!(body.matches("pair::submit_recoverable(|| self.require_live(), |kind| self.cancel_submission(kind), || self.shutdown_submission(),").count(), 4);
         assert_eq!(body.matches("pair::submit_recoverable(|| self.require_live(), |kind| {").count(), 1);
-        let commit = source.split_once("impl crate::shared::bms_seal::BmsPageSealer for Qwen4Engine").unwrap().1
+        let commit = source.split_once("\nimpl crate::shared::bms_seal::BmsPageSealer for Qwen4Engine").unwrap().1
             .split_once("impl Drop for Qwen4Engine").unwrap().0;
         assert_eq!(commit.matches("pair::submit_recoverable(|| self.require_live(), |kind| {").count(), 1);
         assert!(commit.find("validate_prepared_commit").unwrap() < commit.find("plan_commit(seals)").unwrap());

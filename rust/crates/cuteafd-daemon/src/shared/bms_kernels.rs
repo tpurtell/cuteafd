@@ -636,6 +636,20 @@ unsafe fn launch_seal_planes(
     Ok(())
 }
 
+/// Reserve the existing BMS staging-slot table's pinned upload separately
+/// from prepared seal-list mirrors. The device allocation remains governed by
+/// `Allocation::bms`; the retained pinned mirror has its admitted host owner.
+///
+/// # Safety
+/// The table belongs to `device`, the stream is its owner stream and both
+/// outlive ordered copies until the engine drains and retires the allocation.
+pub(crate) unsafe fn reserve_staging_slot_upload(device: Device<'_>, table: Buffer, stream: *mut c_void) -> Result<()> {
+    ensure!(table.device_id == device.id && !stream.is_null(), "BMS staging-slot table owner mismatch");
+    let _owner = cuteafd_ffi::memory_ledger::owner("staging/bms-uploads");
+    // SAFETY: forwarded caller contract; reservation only, no upload.
+    device.run(|| unsafe { device.library.reserve_h2d_ordered(table, stream) })
+}
+
 /// Two independent ordered buffers for a rank's prepared GQA seals. They are subviews
 /// of already admitted device storage, not the mutable legacy seal list. This pilot
 /// only constructs Whole page maps (MiMo); changing the map or introducing parity

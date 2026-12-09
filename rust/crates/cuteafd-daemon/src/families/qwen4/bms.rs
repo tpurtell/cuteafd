@@ -232,6 +232,7 @@ fn seal_views(buffer: CuteafdDeviceBuffer, banks: cuteafd_core::BmsPreparedSealB
     let prefill = usize::try_from(banks.prefill_bytes)?;
     let commit = usize::try_from(banks.commit_bytes)?;
     ensure!(prefill.checked_add(commit) == Some(buffer.bytes), "Qwen BMS combined seal bank differs from admission");
+    (buffer.ptr as usize).checked_add(buffer.bytes).context("Qwen BMS bank address overflow")?;
     let view = crate::shared::prefix::view;
     let views = [view(buffer, 0, prefill)?, view(buffer, prefill, commit)?];
     ensure!(views.iter().all(|v| !v.ptr.is_null() && v.ptr as usize % std::mem::align_of::<i32>() == 0),
@@ -354,8 +355,9 @@ impl<'a> Qwen4Bms<'a> {
             let staging_slots = zeroed(BmsOwner::StagingSlots, usize::try_from(plan.staging_slots_bytes())?, Tag::workspace("qwen4/bms-staging-slots"))?;
             // SAFETY: `staging_slots` and `stream.raw` belong to `device` and live inside `Qwen4Bms`.
             if moe {
-                let _owner = cuteafd_ffi::memory_ledger::owner("staging/bms-uploads");
-                unsafe { device.library.reserve_h2d_ordered(staging_slots.buffer, stream.raw)? };
+                // SAFETY: same startup-retained table/stream contract as legacy;
+                // shared helper names its independent pinned host owner.
+                unsafe { crate::shared::bms_kernels::reserve_staging_slot_upload(device, staging_slots.buffer, stream.raw)? };
             } else {
                 unsafe { device.library.reserve_h2d_ordered(staging_slots.buffer, stream.raw)? };
             }
@@ -423,9 +425,12 @@ impl<'a> Qwen4Bms<'a> {
                 for rank in rank_storages.iter().flatten() {
                     use cuteafd_ffi::memory_ledger::Space;
                     let Qwen4SealStorage::Prepared(banks) = rank.plan.seal_list else { anyhow::bail!("Qwen prepared rank layout"); };
-                    for (allocation, owner) in [(&rank.staging, BmsOwner::OpenPages), (&rank.launch_rows, BmsOwner::LaunchRows),
-                        (&rank._seal_list, BmsOwner::SealList), (&rank.staging_slots, BmsOwner::StagingSlots)] {
-                        check_backing(&live, allocation.buffer.ptr as usize, allocation.buffer.bytes,
+                    for (allocation, owner, admitted) in [(&rank.staging, BmsOwner::OpenPages, rank.plan.staging_bytes()?),
+                        (&rank.launch_rows, BmsOwner::LaunchRows, rank.plan.launch_rows_bytes()?),
+                        (&rank._seal_list, BmsOwner::SealList, rank.plan.seal_list_bytes()?),
+                        (&rank.staging_slots, BmsOwner::StagingSlots, rank.plan.staging_slots_bytes())] {
+                        ensure!(u64::try_from(allocation.buffer.bytes)? == admitted, "Qwen BMS device backing bytes differ from plan");
+                        check_backing(&live, allocation.buffer.ptr as usize, usize::try_from(admitted)?,
                             Space::Device, rank.device.id, owner.name())?;
                     }
                     let [prefill, commit] = seal_views(rank._seal_list.buffer, banks)?;
@@ -517,6 +522,29 @@ impl<'a> Qwen4Bms<'a> {
 mod tests {
     use super::*;
     use cuteafd_core::{GqaBmsKvLayout, PhysicalKvLayout};
+
+    #[test]
+    fn qwen4_moe_prepared_bms_backing_receipts_bind_exact_owner_and_bytes() -> Result<()> {
+        use cuteafd_ffi::memory_ledger::{AllocationRecord, Key, Space};
+        let bank = cuteafd_core::BmsPreparedSealBanks::new(8, 8256)?;
+        // These are CPU receipt metadata; never interpreted as device memory.
+        let base = CuteafdDeviceBuffer { ptr: 0x10000usize as *mut c_void, bytes: 1160, device_id: 2, flags: 0 };
+        let [prefill, commit] = seal_views(base, bank)?;
+        assert_eq!((prefill.ptr as usize, prefill.bytes, commit.ptr as usize, commit.bytes),
+            (0x10000, 1096, 0x10000 + 1096, 64));
+        assert!(seal_views(CuteafdDeviceBuffer { bytes: 1164, ..base }, bank).is_err());
+        let receipt = |address, bytes, space, device, owner| AllocationRecord { address, bytes, endpoint: None,
+            key: Key { space, device, tag: Tag::workspace("qwen-receipt-test"), scope: "test", owner: Some(owner),
+                tensor: None, format: None } };
+        let r = receipt(0x20000, 1096, Space::Pinned, -1, cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER);
+        let unrelated = receipt(0x30000, 42, Space::Pinned, -1, cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER);
+        check_backing(&[r, unrelated], r.address, 1096, Space::Pinned, -1, cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER)?;
+        assert!(check_backing(&[r], r.address, 64, Space::Pinned, -1, cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER).is_err());
+        assert!(check_backing(&[r], r.address, 1096, Space::Device, 2, cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER).is_err());
+        assert!(check_backing(&[r], r.address, 1096, Space::Pinned, -1, "staging/bms-uploads").is_err());
+        assert!(check_backing(&[r, r], r.address, 1096, Space::Pinned, -1, cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER).is_err());
+        Ok(())
+    }
 
     #[test]
     fn qwen4_moe_prepared_rank_map_and_exact_admitted_banks() -> Result<()> {
