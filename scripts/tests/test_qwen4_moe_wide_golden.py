@@ -29,4 +29,5 @@ def test_qwen4_moe_wide_hidden_flags_match_golden_cli():
                                   "--moe-wide-eager-independent"])
         assert args.moe_wide_eager_rows == "1,64" and args.moe_wide_eager_independent
     with pytest.raises(ValueError, match="unrecognized arguments"):
-        parser.parse_args(["--moe-wide-eager-independent", "false"])
+        parser.parse_args(["--decode-rows", "64", "--moe-wide-eager-rows", "1",
+                           "--moe-wide-eager-independent", "false"])
