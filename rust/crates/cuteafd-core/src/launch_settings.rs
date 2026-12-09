@@ -54,11 +54,16 @@ pub struct KimiSpeculatorError(String);
 pub const KIMI_K31_DSPARK: &str = "Inferact/Kimi-K3.1-Pro-DSpark";
 pub const KIMI_K31_DSPARK_REVISION: &str = "c197a09072916cf63172df2d9d4baef0b77ed83a";
 
+pub const KIMI_K3_DFLASH2: &str = "lightseekorg/kimi-k3-dflash2";
+pub const KIMI_K3_DFLASH2_REVISION: &str = "e77935fb4804e17eb55085bffd045eae1d779769";
+
 pub const KIMI_K31_MC: &str = "wrldsuksgo2mars/Kimi-K3.1-Pro-EXL3-K2-MC";
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct KimiDraftQualification<'a> {
     pub content_qualified: bool,
+    /// The target is a K3 (non-K3.1) checkpoint, which defaults to its DFlash2 drafter.
+    pub k3_target: bool,
     pub core_view: &'a str,
     pub rtx: usize,
     pub target_kv: &'a str,
@@ -75,8 +80,8 @@ pub fn kimi_speculator(explicit:Option<&str>,configured:Option<&str>, qualificat
     -> Result<Resolved<String>,KimiSpeculatorError> {
     let resolved=selected(explicit.filter(|v|!v.is_empty() && *v!="auto").map(str::to_owned),
         configured.filter(|_|explicit.is_none()).filter(|v|!v.is_empty() && *v!="auto").map(str::to_owned),
-        if qualification.qualified() { "dspark" } else { "off" }.into(),
-        "DSpark for paired K3.1 target/drafter content in every view and layout; off otherwise");
+        if qualification.qualified() { "dspark" } else if qualification.k3_target { "dflash2" } else { "off" }.into(),
+        "DSpark for paired K3.1 target/drafter content in every view and layout; DFlash2 for K3 (non-K3.1) targets; off otherwise");
     if !matches!(resolved.value.as_str(),"off"|"dflash2"|"dspark") {
         return Err(KimiSpeculatorError(resolved.value));
     }
@@ -118,6 +123,22 @@ mod tests {
             assert_eq!(kimi_speculator(None, None, other).unwrap().value, "off");
             assert_eq!(kimi_speculator(Some("dspark"), None, other).unwrap().value, "dspark");
         }
+    }
+
+    #[test]
+    fn kimi_k3_non_k31_targets_default_to_dflash2() {
+        let k3 = KimiDraftQualification { k3_target: true, core_view: "k6-compact", rtx: 2,
+            target_kv: "fp8", draft_kv: "bf16", ..Default::default() };
+        let auto = kimi_speculator(None, None, k3).unwrap();
+        assert_eq!((auto.value.as_str(), auto.provenance.starts_with("auto:")), ("dflash2", true));
+        assert_eq!(kimi_speculator(Some("auto"), Some("auto"), k3).unwrap().value, "dflash2");
+        assert_eq!(kimi_speculator(None, Some("off"), k3).unwrap().value, "off");
+        assert_eq!(kimi_speculator(Some("off"), Some("dflash2"), k3).unwrap().value, "off");
+        assert_eq!(kimi_speculator(None, Some("dflash2"), k3).unwrap().provenance, "config");
+        // K3.1 content keeps DSpark; an unpaired K3.1 target stays off.
+        assert_eq!(kimi_speculator(None, None, KimiDraftQualification { content_qualified: true, ..k3 }).unwrap().value, "dspark");
+        assert_eq!(kimi_speculator(None, None, KimiDraftQualification { k3_target: false, ..k3 }).unwrap().value, "off");
+        assert_eq!(KIMI_K3_DFLASH2_REVISION.len(), 40);
     }
 
     #[test]

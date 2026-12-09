@@ -573,6 +573,19 @@ def test_decode_graph_buckets_defaults_to_auto_and_gates_qualification():
         assert "DECODE_GRAPH_BUCKETS must be auto, on, or off" in fail_bad.stderr
 
 
+def test_kimi_speculator_table_defaults_k3_to_dflash2_and_k31_to_dspark():
+    rows = {m.group(1): m.group(0).split(" | ") for m in re.finditer(
+        r"^\| `(off|dflash2|dspark)` \|.*$", DOC.read_text(), re.M)}
+    header = next(line for line in DOC.read_text().splitlines()
+                  if line.startswith("| Value |") and "Kimi K3" in line and "MiniMax" in line)
+    column = [c.strip() for c in header.strip("|").split("|")].index("Kimi K3")
+    assert "default" not in rows["off"][column]
+    assert "default" in rows["dflash2"][column] and "K3" in rows["dflash2"][column]
+    assert "K3.1 only; default" in rows["dspark"][column]
+    text = DOC.read_text()
+    assert "lightseekorg/kimi-k3-dflash2" in text and "e77935fb4804e17eb55085bffd045eae1d779769" in text
+
+
 def test_minimax_bundled_dspark_is_a_family_default_not_an_optional_lever():
     assert all("MiniMax" not in lever["families"] for lever in LEVERS if "SPECULATOR" in lever["keys"])
     assert "SPECULATOR" in family_keys("minimax_m3")

@@ -719,12 +719,16 @@ fn settings_only_output(
 ) -> serde_json::Value {
     let mut output = resolved_output(serde_json::json!({"family": family}), args, settings, cfg, replay_explicit);
     output["speculator"] = serde_json::json!(args.speculator);
-    output["default_drafter"] = serde_json::json!(if family == "kimi_k3" { cuteafd_core::launch_settings::KIMI_K31_DSPARK } else { GLMF_DEFAULT_DRAFTER });
+    output["default_drafter"] = serde_json::json!(match (family, args.kimi_k3_target) {
+        ("kimi_k3", true) => cuteafd_core::launch_settings::KIMI_K3_DFLASH2,
+        ("kimi_k3", false) => cuteafd_core::launch_settings::KIMI_K31_DSPARK,
+        _ => GLMF_DEFAULT_DRAFTER });
     if family == "kimi_k3" {
         if args.speculator != "off" {
             output["draft_kv_cache"] = serde_json::json!(kimi_qualification(args, cfg).draft_kv);
         }
-        output["default_drafter_revision"] = serde_json::json!(cuteafd_core::launch_settings::KIMI_K31_DSPARK_REVISION);
+        output["default_drafter_revision"] = serde_json::json!(if args.kimi_k3_target {
+            cuteafd_core::launch_settings::KIMI_K3_DFLASH2_REVISION } else { cuteafd_core::launch_settings::KIMI_K31_DSPARK_REVISION });
     }
     output
 }
@@ -1903,6 +1907,7 @@ fn kimi_qualification<'a>(args: &'a PlanArgs, _cfg: &'a std::collections::BTreeM
     use cuteafd_loader::plan::checkpoint::CoreView;
     cuteafd_core::launch_settings::KimiDraftQualification {
         content_qualified: args.kimi_content_qualified,
+        k3_target: args.kimi_k3_target,
         core_view: match args.attention.core_view { CoreView::Original => "original", CoreView::K6Compact => "k6-compact", _ => "unqualified" },
         rtx: args.rtx,
         // Only launch values the Kimi qualification table knows; anything else is unqualified.
@@ -1928,8 +1933,14 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
     if family == "kimi_k3" {
         resolve_kimi_draft_kv(args, cfg, K2Serving::BUILD.kimi)?;
         args.kimi_content_qualified = resolve_kimi_content(args, snapshot, cfg)?;
-        args.speculator=cuteafd_core::launch_settings::kimi_speculator(
-            (args.speculator != "auto").then_some(args.speculator.as_str()),cfg.get("SPECULATOR").map(String::as_str), kimi_qualification(&args, &cfg))?.value;
+        args.kimi_k3_target = !args.no_speculator && args.speculator != "off" && !kimi_target_matches(snapshot)?;
+        let selection = cuteafd_core::launch_settings::kimi_speculator(
+            (args.speculator != "auto").then_some(args.speculator.as_str()),cfg.get("SPECULATOR").map(String::as_str), kimi_qualification(&args, &cfg))?;
+        if args.kimi_k3_target && selection.value == "dflash2" && selection.provenance.starts_with("auto:") {
+            require_default_drafter(args, cfg, cuteafd_core::launch_settings::KIMI_K3_DFLASH2,
+                Some(cuteafd_core::launch_settings::KIMI_K3_DFLASH2_REVISION))?;
+        }
+        args.speculator = selection.value;
     }
     let default = match family {
         "minimax_m3" | "inkling2" => "dspark",
@@ -2082,6 +2093,7 @@ fn file_args(mut args: PlanArgs, snapshot: &std::path::Path) -> Result<PlanArgs>
             .filter(|v| !v.is_empty()).map(String::as_str).or(match (family, args.speculator.as_str()) {
                 ("qwen3_5", "dspark") => Some("RadixArk/Qwen3.8-27B-DSpark"),
                 ("kimi_k3", "dspark") => Some(cuteafd_core::launch_settings::KIMI_K31_DSPARK),
+                ("kimi_k3", "dflash2") if args.kimi_k3_target => Some(cuteafd_core::launch_settings::KIMI_K3_DFLASH2),
                 ("glm5", "dflash2") => Some("incoai/GLM-5.3-DFlash2"),
                 ("muse_spark", "dflash2") => Some("nvidia/Muse-Spark-Open-816B-A42B-DFlash2"),
                 ("inkling2_mini", "dflash2") => Some(cuteafd_loader::families::inkling2_mini::dflash::MODEL),
@@ -2095,6 +2107,9 @@ fn file_args(mut args: PlanArgs, snapshot: &std::path::Path) -> Result<PlanArgs>
                 .filter(|v| !v.is_empty()).map(String::as_str).or_else(|| {
                     if family == "kimi_k3" && model == cuteafd_core::launch_settings::KIMI_K31_DSPARK {
                         return Some(cuteafd_core::launch_settings::KIMI_K31_DSPARK_REVISION);
+                    }
+                    if family == "kimi_k3" && model == cuteafd_core::launch_settings::KIMI_K3_DFLASH2 {
+                        return Some(cuteafd_core::launch_settings::KIMI_K3_DFLASH2_REVISION);
                     }
                     if family == "inkling2_mini" && model == cuteafd_loader::families::inkling2_mini::dflash::MODEL {
                         return Some(cuteafd_loader::families::inkling2_mini::dflash::REVISION);
@@ -2785,6 +2800,39 @@ mod tests {
             resolve_speculator(&mut request, &target, family, &Default::default())?;
             assert_eq!(request.speculator, "off");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn kimi_k3_non_k31_target_defaults_to_its_pinned_dflash2_drafter() -> Result<()> {
+        use clap::Parser;
+        let root = tempfile::tempdir()?;
+        let target = root.path().join("k3");
+        let draft = root.path().join("draft");
+        std::fs::create_dir_all(&target)?;
+        std::fs::create_dir_all(&draft)?;
+        std::fs::write(target.join("config.json"), r#"{"model_type":"kimi_k3","architectures":["KimiK3ForConditionalGeneration"]}"#)?;
+        let request = || -> Result<PlanArgs> {
+            let crate::cli::Commands::Plan(request) = crate::cli::Cli::try_parse_from([
+                "cuteafd", "plan", target.to_str().unwrap(), "--rtx", "2"])?.command else { panic!("plan") };
+            Ok(PlanArgs { hf_home: Some(root.path().join("hf")), ..request })
+        };
+        // The automatic drafter must be installed; the refusal names the pinned DFlash2 repo and revision.
+        let mut missing = request()?;
+        let error = resolve_speculator(&mut missing, &target, "kimi_k3", &Default::default()).unwrap_err().to_string();
+        assert!(error.contains(cuteafd_core::launch_settings::KIMI_K3_DFLASH2)
+            && error.contains(cuteafd_core::launch_settings::KIMI_K3_DFLASH2_REVISION), "{error}");
+        std::fs::write(draft.join("config.json"), "{}")?;
+        let mut installed = PlanArgs { drafter_snapshot: Some(draft.clone()), ..request()? };
+        resolve_speculator(&mut installed, &target, "kimi_k3", &Default::default())?;
+        assert_eq!(installed.speculator, "dflash2");
+        let off: std::collections::BTreeMap<String, String> = [("SPECULATOR".into(), "off".into())].into();
+        let mut configured_off = request()?;
+        resolve_speculator(&mut configured_off, &target, "kimi_k3", &off)?;
+        assert_eq!(configured_off.speculator, "off");
+        let mut no_speculator = PlanArgs { no_speculator: true, ..request()? };
+        resolve_speculator(&mut no_speculator, &target, "kimi_k3", &Default::default())?;
+        assert_eq!(no_speculator.speculator, "off");
         Ok(())
     }
 
@@ -5165,6 +5213,7 @@ mod tests {
     fn args(model: &std::path::Path, spark_ranks: usize, require_ready: bool) -> PlanArgs {
         PlanArgs {
             kimi_content_qualified: false,
+            kimi_k3_target: false,
             explicit_settings: Default::default(),
 
             test_host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram),

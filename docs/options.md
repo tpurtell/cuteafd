@@ -1240,7 +1240,7 @@ The old `-HQA` checkpoints were withdrawn from Hugging Face. Historical results 
 
 | Key | Default | Values | Notes |
 | --- | --- | --- | --- |
-| `SPECULATOR` | family default | `auto` (Qwen4/Kimi), `off`, `dflash2`, `dspark`, `mtp`, `dfly2` | An eligible Kimi/GLM Flash automatic external drafter must be installed, including its config; a missing checkpoint fails with a `nest hf download` command rather than silently serving without speculation. Explicit `off` and unsupported automatic targets remain off. K3.1 pairing reads verifier model/architecture declarations and target hidden/vocabulary/tap/mask dimensions from checkpoint metadata, including MC source identity; no checkpoint revision or core-view allowlist is used. Pairing mismatches name the field and refuse launch. |
+| `SPECULATOR` | family default | `auto` (Qwen4/Kimi), `off`, `dflash2`, `dspark`, `mtp`, `dfly2` | An eligible Kimi/GLM Flash automatic external drafter must be installed, including its config; a missing checkpoint fails with a `nest hf download` command rather than silently serving without speculation. Explicit `off` and unsupported automatic targets remain off. A Kimi K3 (non-K3.1) target defaults to `dflash2` with `lightseekorg/kimi-k3-dflash2` pinned at `e77935fb4804e17eb55085bffd045eae1d779769` (the revision the K3 cards run; `SPECULATOR_MODEL_ID` / `SPECULATOR_MODEL_REVISION` override it); K3.1 targets default to `dspark`. K3.1 pairing reads verifier model/architecture declarations and target hidden/vocabulary/tap/mask dimensions from checkpoint metadata, including MC source identity; no checkpoint revision or core-view allowlist is used. Pairing mismatches name the field and refuse launch. |
 | `SPECULATOR_MODEL_ID` | family default | HF repo id | External drafter checkpoint. |
 | `SPECULATOR_MODEL_REVISION` | empty | 40–64 lowercase hex | Drafter revision. |
 | `SPECULATOR_DEPTH` | 3 for local Qwen/Step-5, else 1 | positive int | Native MTP draft depth. |
@@ -1605,8 +1605,8 @@ Speculator (`SPECULATOR`):
 
 | Value | V4.1 | V4 | GLM 5.3 / ML4 | GLM Flash | MiMo | Qwen4 | Qwen dense | Kimi K3 | Step-5 | Muse | Inkling | Inkling Mini | Hy4-flash | Hy4 | MiniMax | ERNIE | Ergo | LFM3 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `off` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ (default unless hidden is 5120) | ✓ (default unless the target is K3.1) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ (default) | ✓ (default) |
-| `dflash2` | ✗ | ✗ | ✓ (GLM 5.3 only; default) | ✓ (default) | ✓ (launcher default with a bundled drafter) | ✗ | ✗ | ✓ | ✗ | ✓ (default) | ✗ | ✓ (default) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| `off` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ (default unless hidden is 5120) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ (default) | ✓ (default) |
+| `dflash2` | ✗ | ✗ | ✓ (GLM 5.3 only; default) | ✓ (default) | ✓ (launcher default with a bundled drafter) | ✗ | ✗ | ✓ (K3 non-K3.1 targets: default, `lightseekorg/kimi-k3-dflash2`) | ✗ | ✓ (default) | ✗ | ✓ (default) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `dspark` | ✓ (default) | ✓ (default) | ✓ (Mistral Large 4 only; default) | ✓ | ✗ | ✗ | ✓ (default when hidden is 5120) | ✓ (K3.1 only; default) | ✗ | ✗ | ✓ (default) | ✓ | ✗ | ✗ | ✓ (default) | ✓ (default) | ✗ | ✗ |
 | `mtp` | ✗ | ✗ | ✗ | ✗ | ✓ | ✓ (default) | ✓ | ✗ | ✓ (default) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `dfly2` | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ (default) | ✓ (default) | ✗ | ✗ | ✗ | ✗ |

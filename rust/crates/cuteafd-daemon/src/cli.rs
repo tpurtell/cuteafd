@@ -462,6 +462,8 @@ pub(crate) struct PlanArgs {
     #[arg(skip)]
     pub(crate) kimi_content_qualified: bool,
     #[arg(skip)]
+    pub(crate) kimi_k3_target: bool,
+    #[arg(skip)]
     pub(crate) explicit_settings: std::collections::BTreeSet<String>,
     /// The family's physical KV layouts, resolved from the four KV cache keys once the
     /// checkpoint names the family (`commands::plan::resolve_kv_config`).
