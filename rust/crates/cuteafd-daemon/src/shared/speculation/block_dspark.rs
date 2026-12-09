@@ -296,6 +296,25 @@ impl DsparkConfig {
     }
 }
 
+/// Rows every linked BF16 projection serves: context updates, draft blocks and verify.
+fn projection_rows(block: usize, max_sequences: usize, programs: &cuteafd_ffi::programs::Programs<'_>) -> usize {
+    cuteafd_ffi::draft_projection::batch_rows(TAP_ROWS, block, max_sequences, programs.capacities().decode_rows.unwrap_or(0))
+}
+
+/// Loads, on the current device, exactly the BF16 projection programs a single-rank
+/// Qwen3 drafter of `snapshot` links under `matrices`, as its load links them. A
+/// binding calls this inside its pre-weight sample so their module memory is measured
+/// before admission and a missing or mismatched program fails before any mount.
+pub(crate) fn preload_projections(programs: &cuteafd_ffi::programs::Programs<'_>, snapshot: &Path,
+    matrices: DsparkMatrixPolicy, max_sequences: usize) -> Result<()> {
+    let cfg = DsparkConfig::read(snapshot)?;
+    ensure!(cfg.backbone.is_qwen3(cfg.head_dim), "dSpark projection preload takes the shared Qwen3 backbone");
+    let linked = matrices.select(&cfg.projection_shapes(), GlmDraftRepresentation::Bf16Only);
+    cuteafd_ffi::draft_projection::DraftProjections::load(programs, &linked,
+        projection_rows(cfg.block, max_sequences, programs))?;
+    Ok(())
+}
+
 fn validate_target_taps(taps: &[super::target::HiddenTap], layers: &[usize], hidden: usize,
     stream: *mut c_void, end: usize, n: usize) -> Result<()> {
     ensure!(taps.len() == layers.len(), "target tap count differs from draft checkpoint");
@@ -855,8 +874,7 @@ impl<'a> DsparkDrafter<'a> {
         let linked = if native_rope.is_some() { native_bf16.to_vec() }
             else { matrices.select(&shapes, GlmDraftRepresentation::Bf16Only) };
         let projections = cuteafd_ffi::draft_projection::DraftProjections::load(programs, &linked,
-            cuteafd_ffi::draft_projection::batch_rows(TAP_ROWS, cfg.block, max_sequences,
-                programs.capacities().decode_rows.unwrap_or(0)))?;
+            projection_rows(cfg.block, max_sequences, programs))?;
         ensure!(context_capacity > 0 && slots > 0 && max_sequences <= slots,
             "dSpark requires nonzero admitted context slots and capacity");
         ensure!(slots.checked_mul(context_capacity).is_some_and(|rows| rows <= i32::MAX as usize),
@@ -2449,6 +2467,91 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Review #1482 I2/I3: Ergo's policy (`SPECULATOR_FP8` body, BF16 fc) loads fc as one
+    /// BF16 matrix and every body projection as FP8 from exactly the loader's arena
+    /// requests, with FP8 scratch for the body; the head-rank preload links the fc
+    /// program alone, and the load links nothing the preload did not.
+    #[test]
+    fn bf16_fc_policy_loads_fc_bf16_and_body_fp8_from_preloaded_programs() -> Result<()> {
+        use crate::shared::memory::{device::Device, weight_arena::DeviceWeightArena};
+        use cuteafd_loader::{plan::testing::{t, write_safetensors}, serving_capacity::WeightArenaLayout};
+        use std::os::unix::fs::FileExt;
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 1, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        fixture.quiet_events(&library, true)?;
+        let device = Device { library: &library, id: 1 };
+        let root = tempfile::tempdir_in(fixture.directory())?;
+        let snapshot = root.path().join("draft");
+        std::fs::create_dir_all(&snapshot)?;
+        let config = serde_json::json!({"architectures":["DSparkDraftModel"], "speculators_model_type":"dspark",
+            "aux_hidden_state_layer_ids":[1], "block_size":2, "confidence_head_with_markov":true,
+            "draft_vocab_size":16, "enable_confidence_head":true, "markov_head_type":"vanilla", "markov_rank":256,
+            "mask_token_id":0, "sample_from_anchor":true, "sliding_window_non_causal":true,
+            "transformer_layer_config":{"attention_bias":false, "head_dim":128, "hidden_act":"silu",
+                "hidden_size":256, "intermediate_size":256, "layer_types":["sliding_attention"],
+                "max_position_embeddings":64, "model_type":"qwen3", "num_attention_heads":2, "num_hidden_layers":1,
+                "num_key_value_heads":2, "rms_norm_eps":1e-5, "rope_parameters":{"rope_theta":10000.0,"rope_type":"default"},
+                "sliding_window":8, "vocab_size":16}});
+        std::fs::write(snapshot.join("config.json"), serde_json::to_vec(&config)?)?;
+        let shapes = RefCell::new(Vec::new());
+        weight_recipe(&snapshot, |name, shape| { shapes.borrow_mut().push(t(name,"BF16",shape)); Ok(()) },
+            |parts,cols| { for (name,rows) in parts { shapes.borrow_mut().push(t(*name,"BF16",&[*rows,cols])); } Ok(()) })?;
+        let path = snapshot.join("model.safetensors");
+        write_safetensors(&path, &shapes.into_inner());
+        let file = std::fs::OpenOptions::new().write(true).open(&path)?;
+        for tensor in read_safetensors_metadata(&path)? {
+            let bytes = (0..tensor.byte_length/2).flat_map(|i| {
+                let value = (i % 127) as f32 * 0.015625 - 0.75;
+                ((value.to_bits() >> 16) as u16).to_le_bytes()
+            }).collect::<Vec<_>>();
+            file.write_all_at(&bytes, tensor.byte_offset)?;
+        }
+        let cfg = DsparkConfig::read(&snapshot)?;
+        let entries = cfg.projection_shapes().into_iter().collect::<std::collections::BTreeSet<_>>().into_iter()
+            .map(|(k,n)| serde_json::json!({"name":format!("draft_bf16_k{k}_n{n}"),
+                "pointers":[{"name":"x"},{"name":"w"},{"name":"out"}], "scalars":[{"type":"int32"}],
+                "capacity_rows":TAP_ROWS, "scratch_bytes_at_capacity":{}, "geometry":{"width":k,"outputs":n,
+                    "output_dtype":"torch.bfloat16", "reduction":"ordered_k16", "tiles_by_rows":[[16,1,4,16,64,6]]}}))
+            .collect::<Vec<_>>();
+        fixture.register_programs(&library, &entries)?;
+        let manifest = snapshot.join("programs.json");
+        std::fs::write(&manifest, serde_json::to_vec(&serde_json::json!({"programs":entries}))?)?;
+        let programs = library.programs()?.with_manifest(&manifest)?;
+        let matrices = DsparkMatrixPolicy::bf16_fc(GlmDraftRepresentation::Fp8Only);
+        let fc = format!("draft_bf16_k{}_n{}", 256, 256);
+        fixture.record_program_loads(&library)?;
+        device.run(|| preload_projections(&programs, &snapshot, matrices, 1))?;
+        assert_eq!(fixture.loaded_programs(&library, &entries)?, std::collections::BTreeSet::from([fc.clone()]),
+            "the preload links fc alone");
+        let expected = DsparkDrafter::arena_requests(&snapshot, matrices, device.id)?.remove(&device.id).unwrap();
+        let arena = DeviceWeightArena::new(device, WeightArenaLayout::new("test/ergo", expected.clone())?,
+            crate::shared::memory::TEST_ARENA)?;
+        let requested = RefCell::new(Vec::new());
+        fixture.record_program_loads(&library)?;
+        let drafter = device.run(|| {
+            let tensors = prefetch(&snapshot).join().map_err(|_| anyhow::anyhow!("prefetch panic"))??;
+            DsparkDrafter::load_storage_with(&library, &programs, crate::shared::speculation::dflash::TargetProjection::Native,
+                &snapshot, tensors, std::ptr::null_mut(), 1, 1, vec![0; 512], matrices, fp8_linear::Fp8Scales::Amax,
+                fp8_linear::Fp8Rows::W8a16, 64, GqaPlaneKvLayout::Bf16,
+                DraftStorage::Paged { context_limit: 64, window: Some(8) },
+                |id, name, bytes| { assert_eq!(id, device.id); requested.borrow_mut().push((name.to_owned(), bytes));
+                    arena.view(name, bytes) })
+        })?;
+        assert!(fixture.loaded_programs(&library, &entries)?.is_subset(&std::collections::BTreeSet::from([fc])),
+            "the load links nothing the preload did not");
+        assert_eq!(requested.into_inner(), expected, "runtime owners are the admitted requests");
+        assert!(matches!(drafter.fc, Matrix::Legacy(Weight::Bf16(_))), "fc stays BF16");
+        for layer in &drafter.layers {
+            for matrix in [&layer.qkv, &layer.o, &layer.gate_up, &layer.down] {
+                assert!(matches!(matrix, Matrix::Legacy(Weight::Fp8(_))), "body projections are FP8");
+            }
+        }
+        assert!(drafter.fp8_workspace.is_some() && drafter.representation == GlmDraftRepresentation::Fp8Only);
         Ok(())
     }
 

@@ -613,6 +613,12 @@ pub(super) fn with_runtime<T>(
         "Ergo private native head requires exact stored vocabulary width"
     );
     let manifest = input.programs_manifest(req.manifest)?;
+    // The drafter's linked BF16 projections, resolved by role against the installed
+    // inventory before any sample, admission or mount.
+    req.draft
+        .map(|draft| fit::draft::DraftPrograms::resolve(draft.snapshot, req.max_sequences, draft.fp8, &manifest))
+        .transpose()
+        .context("Ergo dSpark drafter refused (SPECULATOR=off serves without it)")?;
     let projections = weight_layout::projections_with_manifest_for_decode_rows(
         &cfg,
         &core,
@@ -699,6 +705,13 @@ pub(super) fn with_runtime<T>(
                 if rank == 0 {
                     CoordinatorCombine::load(&programs[rank], Reply::LOCAL)?;
                 }
+            }
+            // The drafter's home (the head rank) links its exact projection programs
+            // here, so their modules are measured and a missing one fails before any mount.
+            if let Some(draft) = req.draft.filter(|_| rank + 1 == gpus) {
+                devices[rank].run(|| crate::shared::speculation::block_dspark::preload_projections(
+                    &programs[rank], draft.snapshot, super::draft::matrices(draft.fp8),
+                    super::draft::draft_batch(req.max_sequences)))?;
             }
             Ok(())
         })?;
@@ -1257,6 +1270,26 @@ mod tests {
     struct Cmd {
         #[command(flatten)]
         args: ServeArgs,
+    }
+
+    /// Review #1482 I3: the drafter's projections resolve against the inventory before
+    /// the sample, and link on the head rank inside the PreWeight sample, before
+    /// admission and before any target, expert, Spark or drafter mount.
+    #[test]
+    fn drafter_projections_link_in_the_preweight_sample_before_any_mount() {
+        let source = include_str!("serve.rs");
+        let body = source.split("pub(super) fn with_runtime<T>(").nth(1).unwrap()
+            .split("\nfn refuse_target_head").next().unwrap();
+        let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("with_runtime lacks {needle}"));
+        let sample = &body[at("InventoryPhase::PreWeight")..at("let mem = ")];
+        assert!(sample.contains("block_dspark::preload_projections("), "preload sits inside the sample");
+        assert!(sample.contains("req.draft.filter(|_| rank + 1 == gpus)"), "only the head rank links, only with a drafter");
+        assert!(at("DraftPrograms::resolve(") < at("InventoryPhase::PreWeight"));
+        let preload = at("block_dspark::preload_projections(");
+        for later in ["DraftOwners::from_snapshot(", ".prepare()?", "prepared.admit(", "RankCache::allocate(",
+            "DeviceWeightArena::new(", "RankWeights::load(", "LocalRank::mount", "open_spark(", "super::draft::load("] {
+            assert!(preload < at(later), "the drafter links before {later}");
+        }
     }
     #[test]
     fn target_head_matches_the_native_runtime_head_and_refuses_exact() {

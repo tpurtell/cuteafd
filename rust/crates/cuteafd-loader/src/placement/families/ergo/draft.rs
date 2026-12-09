@@ -9,10 +9,42 @@ use crate::families::ergo::ErgoConfig;
 use anyhow::{ensure, Context, Result};
 use std::path::Path;
 
+/// Rows of the drafter's context-update staging (`TAP_ROWS`).
+const TAP_ROWS: usize = 2048;
+
 /// Ergo's projection storage: `SPECULATOR_FP8` converts the body projections;
 /// fc, like the Markov head and the norms, stays BF16.
 pub fn matrices(fp8: bool) -> DsparkMatrixPolicy {
     DsparkMatrixPolicy::bf16_fc(if fp8 { GlmDraftRepresentation::Fp8Only } else { GlmDraftRepresentation::Bf16Only })
+}
+
+/// The BF16 projection programs the drafter links on its home rank, by role,
+/// resolved against the installed inventory before any sample, solve or mount.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftPrograms {
+    /// `(role, k, n, program)` in load order.
+    pub linked: Vec<(&'static str, usize, usize, String)>,
+    /// Rows every linked program serves (context updates and draft blocks).
+    pub rows: usize,
+}
+
+impl DraftPrograms {
+    /// Refuses a role whose program is absent or does not fit its geometry and rows.
+    pub fn resolve(snapshot: &Path, slots: usize, fp8: bool,
+        manifest: &crate::placement::inventory::ProgramsManifest) -> Result<Self> {
+        use cuteafd_ffi::draft_projection::{batch_rows, validate_spec, ProjectionOutput};
+        let config = BlockDsparkConfig::read(snapshot)?;
+        let rows = batch_rows(TAP_ROWS, config.block, draft_batch(slots), 0);
+        let linked = config.linked_projections(matrices(fp8)).into_iter().map(|(role, k, n)| {
+            let name = ProjectionOutput::Bf16.program_name(k, n);
+            let entry = manifest.get(&name)
+                .with_context(|| format!("Ergo dSpark {role} projection {name} is missing from PROGRAMS.json"))?;
+            validate_spec(&entry.spec, k, n, rows, ProjectionOutput::Bf16)
+                .with_context(|| format!("Ergo dSpark {role} projection {name} does not fit [{rows}, {k}] -> {n}"))?;
+            Ok((role, k, n, name))
+        }).collect::<Result<_>>()?;
+        Ok(Self { linked, rows })
+    }
 }
 
 /// Draft steps run at most this many sequences; larger batches chunk.
@@ -117,10 +149,10 @@ impl DraftOwners {
         let tap = |rows: usize| rows.checked_mul(row).map(|n| n as u64).context("Ergo tap owner overflow");
         let batch = draft_batch(request.slots);
         let rows = batch.checked_mul(config.block).context("Ergo draft rows overflow")?;
-        const TAP_ROWS: u64 = 2048;
+        let tap_rows = TAP_ROWS as u64;
         let staging = [("page-table", page_tables), ("positions", rows as u64 * 8),
             ("tables", batch as u64 * 12), ("anchors", batch as u64 * 4),
-            ("context-positions", TAP_ROWS * 8), ("context-slots", TAP_ROWS * 4)]
+            ("context-positions", tap_rows * 8), ("context-slots", tap_rows * 4)]
             .map(|(name, bytes)| (name.to_owned(), bytes.max(256))).to_vec();
         let hidden = config.hidden;
         let mut input = vec![
@@ -240,4 +272,48 @@ mod tests {
         Ok(())
     }
 
+    fn projection(k: usize, n: usize, rows: usize) -> serde_json::Value {
+        serde_json::json!({"name": format!("draft_bf16_k{k}_n{n}"), "pointers": [{"name":"x"},{"name":"w"},{"name":"out"}],
+            "scalars": [{"type":"int32"}], "capacity_rows": rows, "scratch_bytes_at_capacity": {},
+            "geometry": {"width": k, "outputs": n, "output_dtype": "torch.bfloat16", "reduction": "ordered_k16",
+                "tiles_by_rows": [[16, 1, 4, 16, 64, 6]]}})
+    }
+
+    /// Review #1482 I3: the drafter's linked BF16 programs resolve by role from the raw
+    /// inventory, representation-specific (FP8 links fc only), and a missing role or
+    /// one whose geometry or rows do not fit refuses before any sample or solve.
+    #[test]
+    fn drafter_programs_resolve_by_role_and_refuse_missing_or_mismatched_geometry() -> Result<()> {
+        use crate::formats::block_dspark::PROJECTION_ROLES;
+        use crate::placement::inventory::ProgramsManifest;
+        let root = ergo_snapshot()?;
+        let raw = |entries: Vec<serde_json::Value>| ProgramsManifest::from_manifest(&serde_json::json!({"programs": entries}));
+        let shapes = [(40960, 8192), (8192, 10240), (8192, 2048), (8192, 8192), (8192, 32768), (16384, 8192)];
+        let full = raw(shapes.iter().map(|&(k, n)| projection(k, n, 2048)).collect())?;
+        let bf16 = DraftPrograms::resolve(root.path(), 16, false, &full)?;
+        assert_eq!(bf16.linked.iter().map(|(role, ..)| *role).collect::<Vec<_>>(), PROJECTION_ROLES);
+        assert_eq!(bf16.linked.iter().map(|&(_, k, n, _)| (k, n)).collect::<Vec<_>>(), shapes);
+        assert_eq!(bf16.rows, 2048);
+        let fp8 = DraftPrograms::resolve(root.path(), 64, true, &full)?;
+        assert_eq!(fp8.linked, [("fc", 40960, 8192, "draft_bf16_k40960_n8192".to_owned())]);
+        // The raw inventory lacks the fc role: both representations refuse.
+        let missing = raw(shapes[1..].iter().map(|&(k, n)| projection(k, n, 2048)).collect())?;
+        for fp8 in [false, true] {
+            let refused = format!("{:#}", DraftPrograms::resolve(root.path(), 16, fp8, &missing).unwrap_err());
+            assert!(refused.contains("fc projection draft_bf16_k40960_n8192 is missing"), "{refused}");
+        }
+        // Body roles are linked only in BF16.
+        let fc_only = raw(vec![projection(40960, 8192, 2048)])?;
+        assert!(DraftPrograms::resolve(root.path(), 16, true, &fc_only).is_ok());
+        let refused = format!("{:#}", DraftPrograms::resolve(root.path(), 16, false, &fc_only).unwrap_err());
+        assert!(refused.contains("qkv projection draft_bf16_k8192_n10240 is missing"), "{refused}");
+        // Wrong geometry under the right name, or too few rows, refuses.
+        let mut wide = projection(40960, 8192, 2048);
+        wide["geometry"]["width"] = serde_json::json!(8192);
+        for wrong in [wide, projection(40960, 8192, 1024)] {
+            let refused = format!("{:#}", DraftPrograms::resolve(root.path(), 16, true, &raw(vec![wrong])?).unwrap_err());
+            assert!(refused.contains("fc projection draft_bf16_k40960_n8192 does not fit"), "{refused}");
+        }
+        Ok(())
+    }
 }

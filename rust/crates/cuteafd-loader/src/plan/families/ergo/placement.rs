@@ -4,6 +4,7 @@
 //! placement, paged full-layer KV (`2^21` target pool) + per-sequence SWA-512
 //! rings, `TP2`/`Contiguous` RTX expert onboarding, and Spark TP intermediate
 //! slices with phase-static partial replies.
+use anyhow::Context as _;
 use super::Model;
 use crate::families::ergo::replies::ErgoPartialPolicy;
 use crate::placement::families::ergo as shared;
@@ -294,6 +295,10 @@ pub(super) fn layout(
         (opts.context_tokens > 0).then_some(opts.context_tokens),
     );
     let draft = match opts.ergo_drafter_snapshot.as_deref().map(|snapshot| {
+        // Its linked projection programs, by role, before the pool or solver sees it.
+        let manifest = input.programs_manifest(manifest_path
+            .context("Ergo dSpark requires the installed projection inventory (PROGRAMS.json)")?)?;
+        shared::draft::DraftPrograms::resolve(snapshot, slots as usize, opts.ergo_draft_fp8, &manifest)?;
         shared::draft::DraftOwners::from_snapshot(snapshot, cfg, shared::draft::DraftRequest {
             gpus,
             slots: slots as usize,
