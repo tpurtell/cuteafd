@@ -892,6 +892,89 @@ fn ergo_independent_qualification(qualification: &Value, manifest: &Value) -> Re
     Ok(())
 }
 
+pub(crate) const QWEN4_MOE_ROOT: &str = "Qwen/Qwen4-35B-A3B";
+const QWEN4_MOE_ROOT_REVISION: &str = "c06f0c19d9411aba77f8d5948f69ae825c7161cb";
+
+/// Dormant original BF16/F32 reference contract. No publication pin is
+/// registered until a real, independently reviewed immutable package exists.
+fn qwen4_moe_reference_sources(provenance: &Value, manifest: &Value, qualification: &Value) -> bool {
+    let source = &provenance["source_pin"];
+    let identity = &provenance["snapshot_identity"];
+    let gates = &provenance["gates"];
+    let sha256 = |v: &Value| v.as_str().is_some_and(|s| s.len() == 64
+        && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    let bounded = |v: &Value, max: f64| v.as_f64().is_some_and(|x| x.is_finite() && x >= 0.0 && x <= max);
+    let sparse = gates["sparse_qsa"].as_array().is_some_and(|cases| {
+        cases.len() == 2 && cases.iter().zip([2560u64, 4096]).all(|(case, tokens)| {
+            case["tokens"] == tokens && sha256(&case["tokens_sha256"])
+                && case["window"].as_str().is_some_and(|w| !w.is_empty())
+                && case["layers"].as_array().is_some_and(|layers| {
+                    layers.len() == 10 && layers.iter().zip((3..40).step_by(4)).all(|(layer, i)| {
+                        layer["layer"] == i && layer["active_rows"] == tokens - 2051
+                            && layer["selected_ids_equal"] == true && layer["causal_mask_equal"] == true
+                            && bounded(&layer["score_relative_l2"], 1e-4)
+                            && bounded(&layer["attention_relative_l2"], 1e-4)
+                    })
+                })
+        })
+    });
+    let generated = &qualification["standard_generated_rows"];
+    let generated_valid = ["decode", "prefill"].iter().all(|half| {
+        let count = &generated[format!("{half}_generated_positions")];
+        count.as_u64().is_some_and(|n| n >= 10_000) && gates["generated_per_half"][*half] == *count
+    });
+    let official = &provenance["official_forward"];
+    let arithmetic = &gates["arithmetic"];
+    manifest["family"] == "qwen4_moe" && manifest["checkpoint"] == QWEN4_MOE_ROOT
+        && manifest["text_checkpoint"] == QWEN4_MOE_ROOT
+        && manifest["root_checkpoint"]["id"] == QWEN4_MOE_ROOT
+        && manifest["root_checkpoint"]["revision"] == QWEN4_MOE_ROOT_REVISION
+        && manifest["vocab"] == 248320
+        && identity["checkpoint"] == QWEN4_MOE_ROOT
+        && identity["snapshot_revision"] == QWEN4_MOE_ROOT_REVISION
+        && identity["config_sha256"] == "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba"
+        && identity["tokenizer_sha256"] == "6f83268fdc3ada3a0d708a1a9547e803aa75ce1c35b1c4736a49f6078f2cf927"
+        && identity["tokenizer_kind"] == "checkpoint_python"
+        && identity["tokenizer_files"] == json!({
+            "encoding_qwen4.py":"65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+            "tokenization_qwen4.py":"ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+            "tokenizer_config.json":"905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15",
+            "tiktoken.model":"0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315"})
+        && source["checkpoint"] == QWEN4_MOE_ROOT && source["revision"] == QWEN4_MOE_ROOT_REVISION
+        && source["config_sha256"] == identity["config_sha256"]
+        && source["headers_sha256"] == "57f173b1d8b84152dc203e0c9b86f095f777a1777fec0c786e1138d1dcba8fbf"
+        && source["transformers"] == "5.26.0" && provenance["transformers"] == "5.26.0"
+        && source["transformers_revision"] == "29794f6f32e02c53c7ef47e0435fe51e5dd569cb"
+        && source["modeling_qwen4_moe_sha256"] == "c9631783e2a1ed9719a325a7a681f19b4e53b3763eaf943bc18d40e5ee0ed164"
+        && source["configuration_qwen4_moe_sha256"] == "5d714f2a1eed524da9b0d74daf425641733fb5028efb2868760b60660fd7334a"
+        && ["lfs_lock_sha256","runtime_lock_sha256","payload_inventory_sha256","payload_receipt_sha256",
+            "greedy_pilot_sha256","sparse_receipt_sha256","cast_trace_sha256","evidence_manifest_sha256","legacy_reference_sha256",
+            "qualification_source_sha256","masking_utils_sha256","reference_adapter_sha256","layer_major_sha256",
+            "golden_sha256","sources_sha256","shape_invariant_sha256","cast_ledger_sha256"]
+            .iter().all(|key| sha256(&source[*key]))
+        && provenance["source_identity_provider"] == "families.qwen4_moe.qualification"
+        && provenance["reference_precision"] == "BF16 checkpoint (F32 computation)"
+        && provenance["root_arithmetic"]["checkpoint_dtype"] == "bfloat16"
+        && provenance["root_arithmetic"]["compute_dtype"] == "float32"
+        && provenance["root_arithmetic"]["geometry"] == "tiled"
+        && provenance["runtime"]["schema"] == "cuteafd.fidelity.platform/1"
+        && sha256(&provenance["runtime"]["image_sha256"])
+        && provenance["runtime"]["compute_capability"] == provenance["platform"]["capability"]
+        && gates["payload_verified"] == true && gates["payload_shards"] == 33
+        && gates["greedy_pilot_sha256"] == source["greedy_pilot_sha256"]
+        && gates["cast_trace"]["layers"] == 40 && gates["cast_trace"]["all_floating_dtype"] == "float32"
+        && gates["cast_trace"]["observations"].as_u64().is_some_and(|n| n > 0)
+        && *arithmetic == json!({"dtype":"float32","matmul_precision":"highest","torch_matmul_tf32":false,
+            "cudnn_tf32":false,"deterministic_algorithms":true,"cudnn_deterministic":true,
+            "cudnn_benchmark":false,"cublas_workspace_config":":4096:8"})
+        && sparse && generated_valid
+        && official["schema"] == "cuteafd.layer-major.official-forward/1" && official["passed"] == true
+        && official["top1"].as_f64().is_some_and(|x| (0.99..=1.0).contains(&x))
+        && bounded(&official["kl"], 1e-4) && bounded(&official["relative_logit_l2"], 0.01)
+        && official["layers"].as_array().is_some_and(|layers| layers.len() == 40
+            && layers.iter().enumerate().all(|(i, l)| l["layer"] == i))
+}
+
 fn qualification_label(qualification: &Value, manifest: &Value) -> Result<&'static str> {
     ensure!(qualification["set_sha256"] == manifest["set_sha256"] && qualification["qualifies"] == true,
         "unqualified or mismatched dataset set");
@@ -912,6 +995,13 @@ fn qualification_label(qualification: &Value, manifest: &Value) -> Result<&'stat
             "invalid LFM3 official-full validation");
         lfm3_official_full_qualification(qualification, manifest)?;
         return Ok("reference");
+    }
+    if manifest["family"] == "qwen4_moe"
+        || [QWEN4_MOE_ROOT, "Qwen/Qwen4-35B-A3B-FP8"].iter().any(|m| manifest["checkpoint"] == *m
+            || manifest["root_checkpoint"]["id"] == *m) {
+        ensure!(manifest["family"] == "qwen4_moe" && manifest["checkpoint"] == QWEN4_MOE_ROOT
+            && manifest["root_checkpoint"]["id"] == QWEN4_MOE_ROOT && qualification["kind"] == "reference",
+            "Qwen4 MoE requires genuine original-root reference qualification");
     }
     if matches!(qualification["kind"].as_str(), Some("reference" | "reference_only")) {
         let proof = &qualification["prefix_qualification"];
@@ -939,6 +1029,8 @@ fn qualification_label(qualification: &Value, manifest: &Value) -> Result<&'stat
                 && launch["official_launch_configuration"] == false && launch["num_stages"] == 1
                 && launch["block_regions"] == 16 && launch["kernel"] == "_sparse_attn_prefill_kernel"
                 && manifest["reference_execution"]["sparse_attention_launch"] == *launch
+        } else if manifest["family"] == "qwen4_moe" {
+            qwen4_moe_reference_sources(provenance, manifest, qualification)
         } else if manifest["family"] == "hy4_flash" {
             hy4_reference_sources(provenance, manifest)
         } else if manifest["family"] == "hy4" {
@@ -1056,6 +1148,16 @@ fn qualification_label(qualification: &Value, manifest: &Value) -> Result<&'stat
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn qwen4_moe_refuses_missing_or_paired_qualification() {
+        // Schema rejection only, no fabricated passing oracle or publication.
+        let manifest = serde_json::json!({"family":"qwen4_moe","checkpoint":super::QWEN4_MOE_ROOT,
+            "root_checkpoint":{"id":super::QWEN4_MOE_ROOT}});
+        assert!(!super::qwen4_moe_reference_sources(&serde_json::Value::Null,&manifest,&serde_json::Value::Null));
+        let qualification = serde_json::json!({"qualifies":true,"kind":"paired"});
+        assert!(super::qualification_label(&qualification,&manifest).is_err());
+    }
+
     #[test]
     fn qwen4_rejects_index_matching_corrupt_manifest_in_both_loaders() {
         let cache = tempfile::tempdir().unwrap();

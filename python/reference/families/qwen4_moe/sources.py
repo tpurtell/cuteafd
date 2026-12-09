@@ -16,6 +16,8 @@ FP8_LOCK = json.loads(Path(__file__).with_name("reference-lock.json").read_text(
 TRANSFORMERS_VERSION = FP8_LOCK["transformers_version"]
 TRANSFORMERS_REVISION = FP8_LOCK["transformers_revision"]
 ROOT_ARITHMETIC = {
+    "source": "Pinned Transformers 5.26.0 Qwen4 MoE text source, deterministic layer-major adapter",
+    "arithmetic": "Official BF16 values promoted to IEEE F32; fixed M128 causal tiles, ordered expert accumulation, native PLE rows, TF32/cache/MTP off.",
     "checkpoint_dtype": "bfloat16", "compute_dtype": "float32",
     "expert_arithmetic": "ordered_f32", "ple_arithmetic": "exact_bf16_to_f32",
     "geometry": "tiled",
@@ -64,14 +66,36 @@ def verify_metadata(snapshot):
             "config_sha256": METADATA["config.json"]}
 
 
+def canonical_digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                                     allow_nan=False).encode()).hexdigest()
+
+
+def digest_is_sha256(value):
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def locked_payload_inventory(lock):
+    """Validate an independently reviewed exact BF16 LFS lock, not a local alias."""
+    if (lock.get("schema") != "cuteafd.qwen4_moe.bf16-lfs/1"
+            or lock.get("checkpoint") != CHECKPOINT or lock.get("revision") != REVISION
+            or lock.get("metadata") != METADATA
+            or set(lock.get("shards", {})) != set(SHARDS)):
+        raise ValueError("BF16 root or independently reviewed LFS inventory differs")
+    shards = lock["shards"]
+    if (any(not isinstance(row, dict) or set(row) != {"sha256", "bytes"}
+            or not digest_is_sha256(row["sha256"]) or type(row["bytes"]) is not int or row["bytes"] <= 8
+            for row in shards.values()) or sum(row["bytes"] for row in shards.values()) != 113_646_722_552):
+        raise ValueError("invalid BF16 LFS payload inventory")
+    return canonical_digest(shards)
+
+
 def verify_snapshot(snapshot, lock_path, lock_sha):
     """Verify every actual BF16 shard payload before any model is loaded."""
     snapshot = Path(snapshot)
     lock = sealed_json(lock_path, lock_sha)
-    if (lock.get("schema") != "cuteafd.qwen4_moe.bf16-lfs/1"
-            or lock.get("checkpoint") != CHECKPOINT or lock.get("revision") != REVISION
-            or snapshot.name != REVISION or lock.get("metadata") != METADATA
-            or set(lock.get("shards", {})) != set(SHARDS)):
+    inventory = locked_payload_inventory(lock)
+    if snapshot.name != REVISION:
         raise ValueError("BF16 root or independently reviewed LFS inventory differs")
     if {p.name for p in snapshot.glob("*.safetensors")} != set(SHARDS):
         raise ValueError("snapshot shard inventory differs")
@@ -107,7 +131,8 @@ def verify_snapshot(snapshot, lock_path, lock_sha):
     if combined.hexdigest() != HEADERS_SHA256 or found != index or len(found) != 1466:
         raise ValueError("BF16 header or target inventory differs")
     return {"checkpoint": CHECKPOINT, "revision": REVISION, "lfs_lock_sha256": lock_sha,
-            "headers_sha256": HEADERS_SHA256, "config_sha256": METADATA["config.json"]}
+            "headers_sha256": HEADERS_SHA256, "config_sha256": METADATA["config.json"],
+            "payload_inventory_sha256": inventory}
 
 
 def verify_vendor(runtime_lock, runtime_sha):

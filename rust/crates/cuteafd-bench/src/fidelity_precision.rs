@@ -884,6 +884,18 @@ mod tests {
     }
 
     #[test]
+    fn qwen4_moe_original_and_fp8_sibling_precision_bars() {
+        // Numeric config policy unit test, not a reference or publication.
+        let original = config_precision(&json!({"model_type":"qwen4_moe"})).unwrap();
+        let fp8 = config_precision(&json!({"model_type":"qwen4_moe",
+            "quantization_config":{"quant_method":"fp8","weight_block_size":[128,128]}})).unwrap();
+        assert_eq!(original.expert_bpw, 16.0);
+        assert_eq!(fp8.expert_bpw, 8.0);
+        assert_eq!(original.tier, Tier::Strict);
+        assert_eq!(fp8.tier, Tier::Strict);
+    }
+
+    #[test]
     fn reference_root_is_strict_at_honest_four_bpw_but_requantization_is_not() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(

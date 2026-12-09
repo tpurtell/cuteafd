@@ -50,6 +50,7 @@ pub const PUBLICATIONS: &[Publication] = &[
 pub const OFFICIAL_ROOTS: &[(&str, &[&str])] = &[
     ("stepfun-ai/Step-5-Preview-BF16", &["stepfun-ai/Step-5-Preview-BF16", "stepfun-ai/Step-5-Preview", "stepfun-ai/Step-5-Preview-NVFP4"]),
     ("Qwen/Qwen3.5-9B", &["Qwen/Qwen3.5-9B"]),
+    (dataset::QWEN4_MOE_ROOT, &[dataset::QWEN4_MOE_ROOT, "Qwen/Qwen4-35B-A3B-FP8"]),
     ("Qwen/Qwen3.8-27B", &["Qwen/Qwen3.8-27B", "Qwen/Qwen3.8-27B-FP8"]),
     ("meta-models/Muse-Spark-Open-816B-A42B", &["meta-models/Muse-Spark-Open-816B-A42B"]),
     ("mistralai/Mistral-Large-4-1T-A52B", &["mistralai/Mistral-Large-4-1T-A52B"]),
@@ -385,6 +386,17 @@ mod tests {
         }
         assert_eq!(official_root("Qwen/Qwen3.8-27B-FP8"), Some("Qwen/Qwen3.8-27B"));
         assert_eq!(official_root("Qwen/Qwen3.5-9B-FP8"), None);
+    }
+
+    #[test]
+    fn qwen4_moe_root_is_known_but_not_published() {
+        let tmp = tempfile::tempdir().unwrap();
+        for model in [dataset::QWEN4_MOE_ROOT, "Qwen/Qwen4-35B-A3B-FP8"] {
+            assert_eq!(official_root(model), Some(dataset::QWEN4_MOE_ROOT));
+            assert!(official(model).is_none());
+            let error = resolve_in(model, None, tmp.path()).unwrap_err().to_string();
+            assert!(error.contains("no published fidelity dataset"), "{error}");
+        }
     }
 
     #[test]

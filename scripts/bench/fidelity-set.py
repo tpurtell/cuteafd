@@ -250,6 +250,14 @@ def build_set(*, family: str, model: str, checkpoint: str, version: str, arm: di
             for turn in session["turns"]:
                 snapshots.append((session["messages"][:turn["messages"]], recording.get("tools", agentic.TOOLS)))
 
+    def turn_record(chat):
+        prompt, generated = chat["probe"]["prompt_ids"], chat["probe"]["generated"]
+        record = {"generated_tokens": len(generated), "prompt_tokens": len(prompt)}
+        if family == "qwen4_moe":
+            from families.qwen4_moe.qualification import turn_evidence
+            record.update(turn_evidence(prompt, generated, chat["generation_provenance"]))
+        return record
+
     def generate(name, block, messages, target, tools=None, extra=None, executor=None, history=None):
         # Size by rendered IDs, never truncate a chat template or original history.
         base = copy.deepcopy(messages)
@@ -311,7 +319,7 @@ def build_set(*, family: str, model: str, checkpoint: str, version: str, arm: di
             raise ContextCap(f"{name}: reconstructed assistant span exceeds 16K cap")
         tokens = prompt + generated
         roles = ["ctx"] * len(prompt) + ["gen"] * len(generated)
-        turns = [{"generated_tokens": len(generated), "prompt_tokens": len(prompt)}]
+        turns = [turn_record(chat)]
         continuation, final_chat = {}, None
         if recipe == "v2":
             limit = {"A": 2048 if target < 2048 else 8192 if target < 8192 else MAX_TOKENS - 1,
@@ -416,7 +424,7 @@ def build_set(*, family: str, model: str, checkpoint: str, version: str, arm: di
             if history is not None:
                 history += [assistant, *results]
             body, chat = following, next_chat
-            turns.append({"generated_tokens": len(generated), "prompt_tokens": len(prompt)})
+            turns.append(turn_record(chat))
             snapshots.append((tokens, roles, chat, body, len(turns)))
         info["ended_with_tool_calls"] = bool(chat.get("tool_calls"))
         # The window ends at the assistant-turn end whose last 512 positions hold the

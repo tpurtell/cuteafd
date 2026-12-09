@@ -48,6 +48,7 @@ class Family:
             raise ValueError("official text topology differs")
         self.checkpoint = Checkpoint(self.snapshot)
         self.outer = None
+        self.qualified_source, self.gates = None, None
         with torch.device(device):
             self.rotary = reference.Qwen4MoeTextRotaryEmbedding(self.config)
         self.check_all()
@@ -55,6 +56,8 @@ class Family:
     configure = staticmethod(model.configure_f32)
 
     def provenance(self):
+        if self.qualified_source is not None:
+            return self.qualified_source
         return {**self.source, "reference_adapter_sha256": sources.sha256(model.__file__),
                 "layer_major_sha256": sources.sha256(layer_major.__file__),
                 "golden_sha256": sources.sha256(__file__),
@@ -268,10 +271,20 @@ class Family:
     def release_final(self):
         self.release_outer()
 
+    def payload_verification_receipt(self):
+        # Constructor has fully hashed every stored shard against the reviewed
+        # independent LFS manifest before this receipt can exist.
+        if self.qualified_source is not None:
+            raise ValueError("payload receipt belongs to pre-qualification base binding")
+        return {"schema":"cuteafd.qwen4_moe.payload-verification/1","binding":self.provenance(),
+                "all_shards_verified":True,"shards":33,"bytes":113_646_722_552}
+
     def golden_meta(self):
         return {"reference": "pinned Qwen4 MoE BF16 checkpoint, F32 text adapter",
                 "root_arithmetic": sources.ROOT_ARITHMETIC,
-                "diagnostic_only": True}
+                "diagnostic_only": self.qualified_source is None,
+                **({"source_identity_provider":"families.qwen4_moe.qualification",
+                    "gates":self.gates} if self.qualified_source is not None else {})}
 
 
 def main():
@@ -285,8 +298,16 @@ def main():
     mode.add_argument("--pilot-layers", type=int, choices=range(1, 40))
     mode.add_argument("--prefix-only", action="store_true")
     mode.add_argument("--legacy-only", action="store_true", help="score only genuine first-party context anchor")
+    mode.add_argument("--full-panel", action="store_true", help="future approved full scorer; actual Stage2 evidence mandatory")
+    a.add_argument("--qualification-sha256", help="independently reviewed Stage2 evidence-manifest sha256")
     args = a.parse_args()
-    # Full panel/publishing deliberately held until sparse and own-text contracts.
+    if args.full_panel:
+        if args.device != "cuda" or args.out.name != "golden" or not sources.digest_is_sha256(args.qualification_sha256):
+            raise ValueError("full scorer needs approved GPU venue and reviewed actual Stage2 evidence")
+    elif args.qualification_sha256:
+        raise ValueError("Stage2 qualification only binds the full scorer")
+    # No hardware grant is implied by any mode; full scorer requires real sealed
+    # sparse/cast/greedy/payload receipts and repeats full payload verification.
     layer_major.DEVICE = args.device
     manifest = layer_major.load_set(args.windows)
     if manifest["family"] != "qwen4_moe" or manifest["checkpoint"] != sources.CHECKPOINT:
@@ -300,8 +321,16 @@ def main():
         validate_legacy_manifest(manifest)
     if any(w.get("media") for w in manifest["windows"]):
         raise ValueError("text only")
+    if args.full_panel:
+        from families.qwen4_moe.qualification import stage2_evidence
+        approved, gates, _ = stage2_evidence(args.out.parent, manifest,
+                                            reviewed_bundle_sha=args.qualification_sha256)
     family = Family(args.snapshot, device=args.device, lfs_lock=args.lfs_lock,
                     lfs_sha=args.lfs_sha, runtime_lock=args.runtime_lock, runtime_sha=args.runtime_sha)
+    if args.full_panel:
+        if any(approved.get(k) != v for k,v in family.provenance().items()):
+            raise ValueError("live source differs from independently reviewed Stage2 evidence")
+        family.qualified_source, family.gates = approved, gates
     layer_major.run(args, family)
 
 

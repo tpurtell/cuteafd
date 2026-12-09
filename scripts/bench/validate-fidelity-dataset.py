@@ -66,11 +66,16 @@ def validate_reference_only(root, *, seal=False):
     root = root.resolve()
     golden = root / 'golden'
     manifest = load_set(golden / 'windows.json')
+    if manifest.get("checkpoint") in ("Qwen/Qwen4-35B-A3B","Qwen/Qwen4-35B-A3B-FP8") and manifest.get("family") != "qwen4_moe":
+        raise ValueError("Qwen4 MoE root cannot use another family validator")
     validate_text_source(manifest)
     meta = json.loads((golden / 'meta.json').read_text())
     for key in ('family', 'checkpoint', 'set_sha256'):
         if meta.get(key) != manifest[key]:
             raise ValueError(f'golden/set {key} mismatch')
+    if manifest["family"] == "qwen4_moe":
+        from families.qwen4_moe.qualification import expected_source_identity
+        expected_source_identity(root, meta, manifest)
     identity = meta['snapshot_identity']
     snapshot = manifest.get('reference_snapshot', {
         key: manifest['generation_arm'][key] for key in
