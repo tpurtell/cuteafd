@@ -337,45 +337,65 @@ impl OpenPageRows {
             (true, false) => Self::NotCarried,
         }
     }
-    /// Whether a snapshot may end, or a restore resume, at `len`: anywhere unless the staged rows
-    /// are not carried, then only on a sealed page boundary, where the open page is empty.
-    pub const fn resumes_at(self, len: usize) -> bool {
-        !matches!(self, Self::NotCarried) || len % crate::KV_BMS_SEAL_ROWS == 0
-    }
-    /// The reuse rule the cache applies for a family declaring `rule`: unchanged, or (staged rows
-    /// not carried) every resume, exact ancestors included, held to a sealed page boundary.
-    pub const fn rule(self, rule: ReuseRule) -> ReuseRule {
+    /// Whether a snapshot may end, or a restore resume, at `len`, restoring (`mark`) or not
+    /// restoring the snapshot's positional mark: anywhere without BMS pages; with them, inside an
+    /// open page only when a restored mark carries its staged rows, else on a sealed page
+    /// boundary, where the open page is empty.
+    pub const fn restores_at(self, len: usize, mark: bool) -> bool {
         match self {
-            Self::NotCarried => rule.sealed(crate::KV_BMS_SEAL_ROWS),
-            Self::NoBmsPages | Self::CarriedByMark => rule,
+            Self::NoBmsPages => true,
+            Self::CarriedByMark => mark || len % crate::KV_BMS_SEAL_ROWS == 0,
+            Self::NotCarried => len % crate::KV_BMS_SEAL_ROWS == 0,
         }
     }
+    /// The reuse rule the cache applies for a family declaring `rule`: without BMS pages
+    /// unchanged; with them, every markless (partial) resume held to a sealed page boundary, and
+    /// exact ancestors too when no mark carries the staged rows.
+    pub const fn rule(self, rule: ReuseRule) -> ReuseRule {
+        match self {
+            Self::NoBmsPages => rule,
+            Self::CarriedByMark => rule.sealed(Seal::Partial(crate::KV_BMS_SEAL_ROWS)),
+            Self::NotCarried => rule.sealed(Seal::All(crate::KV_BMS_SEAL_ROWS)),
+        }
+    }
+}
+
+/// Which resumes a reuse rule holds to a multiple of a seal's rows ([`OpenPageRows::rule`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Seal {
+    /// No BMS pages: a resume may land on any row.
+    Off,
+    /// Markless (partial) resumes only: an exact ancestor's mark carries the open page.
+    Partial(usize),
+    /// Every resume, exact ancestors included: no mark carries the open page.
+    All(usize),
 }
 
 /// How much computation a retained frontier saves for a query that shares `common` tokens with
 /// it. An exact ancestor (`common == frontier`) always saves `common`. A partial match resumes at
 /// `common` rounded down to `align`, minus `replay` tokens replayed before it; `align == 0`
 /// disables partial reuse (a family whose snapshot holds positional state, such as sliding-window
-/// rings, cannot resume byte-identically anywhere but at the frontier it captured). `seal > 0`
-/// holds every resume, an exact ancestor's too, to a multiple of `seal` ([`OpenPageRows::NotCarried`]).
+/// rings, cannot resume byte-identically anywhere but at the frontier it captured). `seal` holds
+/// partial resumes, and with [`Seal::All`] exact ancestors too, to sealed page boundaries
+/// ([`ReuseRule::hold`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReuseRule {
     pub align: usize,
     pub replay: Option<usize>,
-    pub seal: usize,
+    pub seal: Seal,
 }
 impl ReuseRule {
     /// V4.1: even-aligned, with a 128-token approximate encoder replay window.
-    pub const V41: Self = Self { align: 2, replay: Some(128), seal: 0 };
+    pub const V41: Self = Self { align: 2, replay: Some(128), seal: Seal::Off };
     /// Exact frontiers only.
-    pub const EXACT: Self = Self { align: 0, replay: None, seal: 0 };
+    pub const EXACT: Self = Self { align: 0, replay: None, seal: Seal::Off };
     /// A family whose whole state lives in pages of `page_rows` rows: resume at the page boundary.
     pub const fn paged(page_rows: usize) -> Self {
-        Self { align: page_rows, replay: None, seal: 0 }
+        Self { align: page_rows, replay: None, seal: Seal::Off }
     }
-    /// This rule with every resume held to a multiple of `rows`.
-    pub const fn sealed(self, rows: usize) -> Self {
-        Self { seal: rows, ..self }
+    /// This rule under `seal`.
+    pub const fn sealed(self, seal: Seal) -> Self {
+        Self { seal, ..self }
     }
     /// Whether a partial match can be reused at all.
     pub const fn partial(self) -> bool {
@@ -388,15 +408,34 @@ impl ReuseRule {
     }
 
     /// Rank a usable match by the rows it saves (`resume`, after any media rounding and replay):
-    /// the fewest rows left to compute wins, and an exact ancestor (zero replay) wins a tie.
+    /// the fewest rows left to compute wins, and an exact ancestor (resumed at its own frontier,
+    /// restoring its mark) wins a tie. An ancestor held short of its frontier is a partial match.
     pub fn rank(self, common: usize, frontier: usize, resume: usize) -> (usize, bool) {
         let _ = self;
-        (resume, common == frontier && resume > 0)
+        (resume, common == frontier && resume == frontier && resume > 0)
     }
 
-    /// Tokens a match of `common` against a frontier at `frontier` saves. Under `seal`, a resume
-    /// off a seal boundary rounds down to one where the rule resumes partial matches exactly
-    /// (`align > 0`, no replay), and is no reuse otherwise.
+    /// Where a match may resume at most `at` rows into a snapshot ending at `frontier`
+    /// (`at <= frontier`): at the frontier itself (an exact ancestor, unless [`Seal::All`]), or
+    /// as a partial match, which needs partial reuse (`align > 0`) and, under a seal, a sealed
+    /// boundary: rounded down where the rule resumes partial matches exactly (no replay), and no
+    /// reuse otherwise. Never more than `at`.
+    pub const fn hold(self, at: usize, frontier: usize) -> usize {
+        let rows = match self.seal {
+            Seal::Partial(_) | Seal::Off if at == frontier => return at,
+            Seal::Off => return if self.align > 0 { at } else { 0 },
+            Seal::Partial(rows) | Seal::All(rows) => rows,
+        };
+        if at % rows == 0 {
+            if at == frontier || self.align > 0 { at } else { 0 }
+        } else if self.align > 0 && self.replay.is_none() {
+            at - at % rows
+        } else {
+            0
+        }
+    }
+
+    /// Tokens a match of `common` against a frontier at `frontier` saves ([`Self::hold`]).
     pub fn skipped(self, common: usize, frontier: usize) -> usize {
         let saved = if common == frontier {
             common
@@ -405,13 +444,7 @@ impl ReuseRule {
         } else {
             (common / self.align * self.align).saturating_sub(self.replay.unwrap_or(0))
         };
-        if self.seal == 0 || saved % self.seal == 0 {
-            saved
-        } else if self.align > 0 && self.replay.is_none() {
-            saved - saved % self.seal
-        } else {
-            0
-        }
+        self.hold(saved, frontier)
     }
 }
 
@@ -815,7 +848,7 @@ mod tests {
     /// formula the engine shipped with (`(common / 2 * 2) - 128` for partial matches).
     #[test]
     fn v41_reuse_rule_is_pinned() {
-        assert_eq!(ReuseRule::V41, ReuseRule { align: 2, replay: Some(128), seal: 0 });
+        assert_eq!(ReuseRule::V41, ReuseRule { align: 2, replay: Some(128), seal: Seal::Off });
         assert_eq!(Radix::<u8>::new(4).rule(), ReuseRule::V41);
         assert_eq!(Retention::<u8>::new(4).rule(), ReuseRule::V41);
         for frontier in [1usize, 2, 127, 128, 129, 130, 255, 256, 4096, 4243] {
@@ -983,6 +1016,52 @@ mod tests {
         assert_eq!(paged.lookup_reusable(&query).map(|f| *f.2), Some(1000));
         assert!(!ReuseRule::EXACT.approximate_partial() && !ReuseRule::paged(64).approximate_partial());
         assert!(ReuseRule::V41.approximate_partial());
+    }
+
+    /// #1484 I2: under a seal that holds exact ancestors (a BMS open page no mark carries), a
+    /// 100-row Turn is held to 64 rows and is a partial match there: it restores no mark. The
+    /// sealed 64-row Prompt resumes at its own frontier with its mark, so it wins the tie.
+    #[test]
+    fn a_held_short_ancestor_ranks_as_partial_and_loses_the_tie_to_a_sealed_exact_one() {
+        let tokens: Vec<u32> = (1..=100).collect();
+        let rule = OpenPageRows::NotCarried.rule(ReuseRule::paged(4));
+        assert_eq!(rule.skipped(100, 100), 64);
+        assert_eq!(rule.rank(100, 100, 64), (64, false));
+        assert_eq!(rule.rank(64, 64, 64), (64, true));
+        let mut retained = Retention::with_rule(4, rule);
+        retained.bank_mut(SnapshotKind::Prompt).insert(&tokens[..64], "sealed prompt");
+        retained.bank_mut(SnapshotKind::Turn).insert(&tokens, "held-short turn");
+        assert_eq!(retained.peek_reusable(&tokens).map(|f| *f.2), Some("sealed prompt"));
+        assert_eq!(retained.lookup_reusable(&tokens).map(|f| *f.2), Some("sealed prompt"));
+        // Carried by the mark, the Turn is exact at 100 and saves more.
+        let mut carried = Retention::with_rule(4, OpenPageRows::CarriedByMark.rule(ReuseRule::paged(4)));
+        carried.bank_mut(SnapshotKind::Prompt).insert(&tokens[..64], "sealed prompt");
+        carried.bank_mut(SnapshotKind::Turn).insert(&tokens, "turn");
+        assert_eq!(carried.lookup_reusable(&tokens).map(|f| *f.2), Some("turn"));
+    }
+
+    /// Seals hold resumes: every one under `All`, markless (partial) ones under `Partial`; a
+    /// rule without partial reuse, or with a replay window, does not round down to the seal.
+    #[test]
+    fn seals_hold_resumes_to_sealed_boundaries() {
+        let paged = ReuseRule::paged(4);
+        let all = paged.sealed(Seal::All(64));
+        let partial = paged.sealed(Seal::Partial(64));
+        assert_eq!((all.hold(100, 100), all.hold(150, 200), all.hold(128, 200)), (64, 128, 128));
+        assert_eq!((partial.hold(100, 100), partial.hold(150, 200), partial.hold(64, 200)), (100, 128, 64));
+        assert_eq!((paged.hold(150, 200), paged.hold(200, 200)), (150, 200));
+        let exact = ReuseRule::EXACT;
+        assert_eq!((exact.hold(150, 200), exact.hold(200, 200)), (0, 200));
+        assert_eq!((exact.sealed(Seal::All(64)).hold(200, 200), exact.sealed(Seal::All(64)).hold(192, 192)), (0, 192));
+        assert_eq!(exact.sealed(Seal::Partial(64)).hold(200, 200), 200);
+        let replay = ReuseRule { align: 64, replay: Some(100), seal: Seal::Partial(64) };
+        assert_eq!((replay.hold(150, 200), replay.hold(128, 200), replay.skipped(300, 400)), (0, 128, 0));
+        for at in 0..=300 {
+            for rule in [all, partial, exact.sealed(Seal::All(64)), replay] {
+                let held = rule.hold(at, 300);
+                assert!(held <= at && (held == 300 && rule.seal != Seal::All(64) || held % 64 == 0), "{rule:?} {at}");
+            }
+        }
     }
 
     #[test]

@@ -365,7 +365,7 @@ impl PrefixFamily for MimoPrefix<'_, '_> {
             mark_bytes: self.mark_bytes,
             draft_bytes: 0,
             rule: if self.partial {
-                ReuseRule { align: PAGE_ROWS, replay: Some(self.engine.cfg.window), seal: 0 }
+                ReuseRule { align: PAGE_ROWS, replay: Some(self.engine.cfg.window), seal: cuteafd_core::prefix::Seal::Off }
             } else {
                 ReuseRule::EXACT
             },
@@ -439,6 +439,11 @@ impl PrefixFamily for MimoPrefix<'_, '_> {
     fn restore(&self, mark: Option<MarkSlot>, placement: &mut MimoPlacement, len: usize) -> Result<(), BoxError> {
         if len.div_ceil(PAGE_ROWS) > placement.pages.len() {
             return Err(format!("restore of {len} rows into {} pages", placement.pages.len()).into());
+        }
+        // A markless (partial) restore inside a BMS open page would read the ring's stale
+        // staging: only the mark carries the open page's rows (#1484 I3).
+        if !self.layout().open_page.restores_at(len, mark.is_some()) {
+            return Err(format!("MiMo BMS restore at {len} rows lies inside an open page without its mark").into());
         }
         match mark {
             Some(slot) => self.move_mark(slot, placement.ring as usize, len, false)?,

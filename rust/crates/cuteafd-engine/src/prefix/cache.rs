@@ -753,9 +753,12 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             .and_then(|()| if plan.restores_mark() != exact_ancestor
                 || (!plan.restores_mark() && self.layout.reuse().replay.is_some() && plan.exact())
                 || hit.common < plan.lag.source_end
+                // A BMS open page is whole only under a restored mark that carries its staging.
+                || !self.layout.open_page.restores_at(plan.lag.source_end, plan.restores_mark())
+                || !self.layout.open_page.restores_at(plan.resume(), plan.restores_mark())
                 || !media_safe(plan.lag.source_end) || !media_safe(plan.lag.replay_start)
                 || !verify_media(plan.lag.source_end, &self.entries[&hit.id].media, context.media) {
-                Err(PrefixError::Family { what: "plan", source: "restore plan crosses a media span or claims exactness \
+                Err(PrefixError::Family { what: "plan", source: "restore plan crosses a media span, resumes inside an open BMS page no restored mark carries, or claims exactness \
                     for a partial match".into() })
             } else { Ok(()) });
         checked?;
@@ -2019,8 +2022,14 @@ fn media_resume(rule: cuteafd_core::prefix::ReuseRule, tokens: &[u32], media: &[
         resume = plan.resume();
         plan.lag.source_end
     } else {
-        resume = hit.media_safe(resume);
-        resume
+        // Image atomicity and the rule's hold (a BMS seal) both round down; alternate them to a
+        // fixed point, so a resume that rounds out of one image into a seal off-boundary, or into
+        // an earlier image, settles where both hold (#1484 B1).
+        loop {
+            let held = rule.hold(hit.media_safe(resume), saved_tokens.len());
+            if held == resume { break resume; }
+            resume = held;
+        }
     };
     if !verify_media(verified, saved_media, media) { return (0, common, true); }
     (resume, common, false)

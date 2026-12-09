@@ -750,8 +750,46 @@ fn bms_hits_without_carried_staging_resume_at_the_last_sealed_page() {
         assert_eq!(open_page.rule(ReuseRule::EXACT).skipped(2 * seal, 2 * seal), 2 * seal);
         assert_eq!(open_page.rule(ReuseRule::paged(seal)).skipped(2 * seal + 36, 2 * seal + 36),
             if open_page == OpenPageRows::NotCarried { 2 * seal } else { 2 * seal + 36 });
-        assert_eq!(open_page.resumes_at(2 * seal + 36), open_page != OpenPageRows::NotCarried);
-        assert!(open_page.resumes_at(2 * seal));
+        assert_eq!(open_page.restores_at(2 * seal + 36, true), open_page != OpenPageRows::NotCarried);
+        assert_eq!(open_page.restores_at(2 * seal + 36, false), open_page == OpenPageRows::NoBmsPages);
+        assert!(open_page.restores_at(2 * seal, false));
+    }
+}
+
+/// #1484 N4: a snapshot evicted to the host tier and promoted back is held to the sealed page
+/// under `NotCarried` exactly as on the device (64 of 100 rows, the tail recomputed), and whole
+/// when the mark carries the open page.
+#[test]
+fn bms_host_promotions_without_carried_staging_resume_at_the_last_sealed_page() {
+    let seal = cuteafd_core::KV_BMS_SEAL_ROWS;
+    let prompt = seq(100, seal + 36);
+    for (open_page, want) in [(OpenPageRows::NotCarried, seal), (OpenPageRows::CarriedByMark, prompt.len())] {
+        let mut fake = Fake::new(96, 4, 8);
+        fake.rule = ReuseRule::paged(ROWS);
+        fake.open_page = open_page;
+        let mut cache = cache(&fake, 8, 1 << 20);
+        let (resume, _, p) = serve(&mut cache, &fake, 0, &prompt, &[], 160);
+        assert_eq!(resume, 0);
+        fake.mem.borrow_mut().advance(10_000_000);
+        cache.tick();
+        cache.release(&fake, &p.pages).unwrap();
+        assert_eq!(cache.stats().host.unwrap().stores_completed, 1);
+        cache.clear(&fake).unwrap();
+        assert_eq!(cache.pool().free(), 96);
+        let mut next = prompt.clone();
+        next.extend(seq(3000, 5));
+        assert_eq!(cache.peek(&next, false), want, "{open_page:?}");
+        let (resume, _, mut q) = serve(&mut cache, &fake, 1, &next, &[], 160);
+        assert_eq!(resume, want, "{open_page:?}");
+        let stats = cache.stats();
+        assert_eq!((stats.host_promotions, stats.host.unwrap().restores, stats.restore_failures), (1, 1, 0), "{open_page:?}");
+        assert_eq!(stats.hit_tokens, want as u64);
+        let mut longer = next.clone();
+        longer.push(7);
+        fake.forward(&mut q, &longer).unwrap();
+        cache.release(&fake, &q.pages).unwrap();
+        cache.clear(&fake).unwrap();
+        assert_eq!(cache.pool().free(), 96);
     }
 }
 
@@ -1703,7 +1741,7 @@ fn rewritten_assistant_turn_restores_the_stable_message_boundary() {
 #[test]
 fn opt_in_partial_reuse_replays_the_window_without_touching_shared_pages() {
     let mut fake = Fake::new(64, 4, 8);
-    fake.rule = ReuseRule { align: ROWS, replay: Some(WINDOW), seal: 0 };
+    fake.rule = ReuseRule { align: ROWS, replay: Some(WINDOW), seal: cuteafd_core::prefix::Seal::Off };
     let mut cache = cache(&fake, 4, 0);
     let prompt = seq(100, 30);
     let (_, _, a) = serve(&mut cache, &fake, 0, &prompt, &[], 30);

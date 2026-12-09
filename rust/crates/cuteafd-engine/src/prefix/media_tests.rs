@@ -238,7 +238,7 @@ fn image_frontiers_round_down_for_capture_park_and_partial_resume() {
     fake.rule = ReuseRule {
         align: 1,
         replay: None,
-        seal: 0,
+        seal: cuteafd_core::prefix::Seal::Off,
     };
     let mut cache = cache(&fake, 8, 0);
     let a = media_keys(ImageKey([1; 32]), 8);
@@ -390,4 +390,55 @@ fn peek_is_read_only_on_text_and_does_not_refresh_device_lru() {
     assert_eq!(cache.peek(&seq(10, 8), false), 0);
     assert_eq!(cache.peek(&seq(20, 8), false), 8);
     cache.clear(&fake).unwrap();
+}
+
+/// #1484 B1/I3: image atomicity and a BMS seal both round a resume down; they settle together.
+/// Prompt: 200 rows, images A and B. B [150, 198) straddles the 192-row seal, so an exact repeat
+/// under `NotCarried` goes 192 -> 150 (B's start) -> 128 (seal); chained with A [70, 140) it
+/// goes on 128 -> 70 -> 64. A rule without partial reuse cannot resume short of the frontier.
+/// Under `CarriedByMark` an exact ancestor restores its mark whole, but a markless partial
+/// match (diverging at row 199) is held to the seal as well: 196 -> 192 -> 150 -> 128.
+#[test]
+fn bms_seals_and_image_atomicity_round_resumes_to_a_common_fixed_point() {
+    let image = |start: usize, len: usize, key: u8| MediaSpan { start, len, key: ImageKey([key; 32]).into() };
+    let single = vec![image(10, 110, 1), image(150, 48, 2)];
+    let chained = vec![image(70, 70, 1), image(150, 48, 2)];
+    let native = seq(10, 200);
+    let mut repeat = native.clone();
+    repeat.extend(seq(700, 10));
+    let mut diverged = native[..199].to_vec();
+    diverged.push(950);
+    diverged.extend(seq(700, 10));
+    for (open_page, rule, spans, query, want) in [
+        (OpenPageRows::NotCarried, ReuseRule::paged(ROWS), &single, &repeat, 128),
+        (OpenPageRows::NotCarried, ReuseRule::paged(ROWS), &chained, &repeat, 64),
+        (OpenPageRows::NotCarried, ReuseRule::EXACT, &single, &repeat, 0),
+        (OpenPageRows::NotCarried, ReuseRule::EXACT, &chained, &repeat, 0),
+        (OpenPageRows::CarriedByMark, ReuseRule::paged(ROWS), &single, &repeat, 200),
+        (OpenPageRows::CarriedByMark, ReuseRule::paged(ROWS), &single, &diverged, 128),
+        (OpenPageRows::CarriedByMark, ReuseRule::paged(ROWS), &chained, &diverged, 64),
+        (OpenPageRows::NoBmsPages, ReuseRule::paged(ROWS), &single, &diverged, 150),
+    ] {
+        let label = format!("{open_page:?} {rule:?} {spans:?} {}", query.len());
+        let mut fake = Fake::new(256, 3, 8);
+        fake.rule = rule;
+        fake.open_page = open_page;
+        let mut cache = cache(&fake, 4, 0);
+        let saved = MediaKeys::new(&native, 1000, spans).unwrap();
+        let p = media_capture(&mut cache, &fake, &saved, saved.tokens(), 0);
+        cache.release(&fake, &p.pages).unwrap();
+        let keys = MediaKeys::new(query, 1000, spans).unwrap();
+        assert_eq!(cache.peek_media(keys.tokens(), keys.spans(), false), want, "{label}");
+        let r = cache.admit_media(&fake, keys.tokens(), keys.spans(), query.len(), false, |pages| media_place(pages, 1))
+            .unwrap();
+        assert_eq!(r.resume, want, "{label}");
+        let exact = want == native.len();
+        assert!(open_page.restores_at(want, exact), "{label}");
+        assert_eq!(cache.stats().restore_failures, 0, "{label}: lookup and restore agree");
+        let mut q = r.placement;
+        fake.forward(&mut q, keys.tokens()).unwrap();
+        cache.release(&fake, &q.pages).unwrap();
+        cache.clear(&fake).unwrap();
+        assert_eq!(cache.pool().free(), 256);
+    }
 }

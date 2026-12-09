@@ -12,7 +12,7 @@ const WINDOW: usize = 128;
 pub(crate) fn prefix_layout(ranks: &[TargetCacheGeometry]) -> Result<FamilyLayout> {
     let first = ranks.first().context("ERNIE prefix needs a coordinator")?;
     let host = TargetCacheGeometry::host_geometry_for_ranks(ranks)?;
-    Ok(FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(first.kv.bms_mark_segment().is_some(), true),
+    Ok(FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(first.kv.formats.mla.is_bms(), true),
         page_rows: usize::try_from(host.unit_rows)?, pages: first.pages,
         page_bytes: usize::try_from(host.page_bytes)?,
         mark_bytes: usize::try_from(host.mark_bytes)?,

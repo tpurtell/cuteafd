@@ -369,7 +369,7 @@ pub trait PrefixFamily<M: Clone + Default = ()> {
     /// ancestor differently (V4.1 continues its encoder past a long suffix) and the engine
     /// propagates saved approximation independently of the operation.
     fn plan_restore(&self, hit: RestoreCandidate<'_>) -> RestorePlan {
-        RestorePlan::under(self.layout().rule, hit)
+        RestorePlan::under(self.layout().reuse(), hit)
     }
     /// Which snapshot page pressure evicts first.
     fn eviction(&self) -> Eviction {

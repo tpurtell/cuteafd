@@ -369,7 +369,7 @@ impl<D: PrefixDevice> PrefixFamily for Prefix<D> {
     /// [`cuteafd_core::prefix::OpenPageRows::NotCarried`]), so the cache resumes them on sealed pages; a restore inside
     /// an open page would read the slot's stale staging in place of the snapshot's rows.
     fn restore(&self, mark: Option<MarkSlot>, placement: &mut GlmPlacement, len: usize) -> Result<(), BoxError>{
-        if !self.device.layout().open_page.resumes_at(len) {
+        if !self.device.layout().open_page.restores_at(len, mark.is_some()) {
             return Err(format!("GLM BMS restore at {len} rows lies inside an open page whose staged rows no snapshot carries").into());
         }
         self.device.restore(mark, placement, len)
