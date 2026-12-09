@@ -105,6 +105,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
             draft_length: args.draft_length.draft_length.map(|n| n as u32),
         },
     )?;
+    super::startup::refuse_public_bms(&args.manifest, decode_rows as usize, args.kv_format, args.swa_format)?;
     args.prefill_packing.require_unrestricted("Inkling 2 Mini")?;
     ensure!(
         args.token_io.embed_placement == crate::shared::token_io::EmbedPlacement::Gpu

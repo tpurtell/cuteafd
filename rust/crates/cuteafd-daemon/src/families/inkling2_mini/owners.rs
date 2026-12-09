@@ -241,7 +241,7 @@ impl<'a> UnitOwner<'a> {
         ensure!(rows <= self.layout.rows, "Mini packed metadata extent differs");
         let meta = &self.layout.metadata;
         let width = meta.page_table_width;
-        let upload_bytes = meta
+        let used_page_end = meta
             .page_table
             .start
             .checked_add(
@@ -252,7 +252,20 @@ impl<'a> UnitOwner<'a> {
                     .context("Mini packed page table byte extent overflow")?,
             )
             .context("Mini packed metadata byte extent overflow")?;
-        ensure!(upload_bytes <= meta.bytes, "Mini packed metadata exceeds contiguous owner");
+        ensure!(used_page_end <= meta.page_table.end && used_page_end <= meta.bytes,
+            "Mini packed metadata exceeds contiguous owner");
+        // The private BMS slot table follows the complete admitted page-table
+        // plane. Even one member must upload that whole backing, not only the
+        // prefix containing the used page-table rows.
+        let upload_bytes = if let Some((plan, _)) = &self.bms_unit {
+            ensure!(!self.bms_ready.get(), "Mini BMS metadata already issued");
+            ensure!(meta.bytes == plan.backing_bytes && self.buffer("metadata")?.bytes == meta.bytes
+                && meta.bms_staging_slots.as_ref() == Some(&plan.slots)
+                && plan.slots.start >= meta.page_table.end
+                && plan.slots.end <= meta.bytes && plan.slots.start % 16 == 0,
+                "Mini BMS metadata backing or staging suffix differs");
+            meta.bytes
+        } else { used_page_end };
 
         let mut packed = vec![0u8; upload_bytes];
         let write_i64 = |buf: &mut [u8], span: &std::ops::Range<usize>, row: usize, value: i64| {
@@ -371,7 +384,8 @@ impl<'a> UnitOwner<'a> {
         self.bms_unit.as_ref().context("inkling2_mini unit was not admitted as BMS candidate")?;
         ensure!(launch.decode()==self.decode_attention && launch.slots().len()<=self.layout.rows,
             "inkling2_mini BMS prepared mode/rows differ");
-        self.bms_ready.set(false);
+        ensure!(!self.bms_ready.get() && self.bms_launch.borrow().is_none(),
+            "inkling2_mini BMS unit already has a prepared launch");
         self.bms_launch.replace(Some(launch));
         Ok(())
     }
@@ -715,4 +729,93 @@ mod packed_tests {
         assert_eq!(i32s(&unit, "tile_rows")?, [0, 1, 2, 3]);
         Ok(())
     }
+
+    #[test]
+    fn bms_metadata_uploads_the_full_admitted_backing_for_one_and_all_members() -> Result<()> {
+        use cuteafd_core::GqaBmsKvLayout;
+        use cuteafd_loader::families::inkling2::bms_admission::{CandidateAdmission, RequestShape};
+        use super::super::super::inkling2::bms::{LaunchMember, PreparedLaunch};
+
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        fixture.configure_device_flags(&library, 0)?;
+        let device = crate::shared::memory::device::Device { library: &library, id: 0 };
+        let stream = Rc::new(Stream::new(device)?);
+        let cfg = test_mini_config()?;
+        let shape = RequestShape { sequences: 4, pool_pages: 128, mark_slots: 0,
+            context: 2048, decode_rows: 64, prefill_rows: 64, prefill_waves: 1 };
+        let candidate = CandidateAdmission::mini(&cfg, GqaBmsKvLayout::I4m, GqaRowServingLayout::I8, shape)?;
+        let rank = &candidate.ranks[0];
+        // Only metadata is exercised here: the ordinary bank has the same
+        // admitted sequence, page-table and SWA geometry, and no native
+        // BMS program launch is required of this CPU lifetime fixture.
+        let cache = super::super::cache::CacheBank::new(vec![stream.clone()],
+            MiniCacheLayout::with_formats(&cfg, shape.sequences, shape.pool_pages,
+                GqaRowServingLayout::I4, GqaRowServingLayout::I8)?, 0)?;
+        let count_copies = || -> Result<usize> { Ok(fixture.events()?.chars().filter(|&c| c == 'C').count()) };
+
+        for decode in [false, true] {
+            for count in [1, shape.sequences] {
+                let unit = UnitOwner::new_bms_candidate(stream.clone(), &cfg, rank, decode)?;
+                let mut uploads = unit.uploads(&cfg, shape.sequences)?;
+                assert_eq!(unit.layout.metadata.bytes, 4096);
+                let members = (0..count).map(|sequence| Ok(PackedMember {
+                    sequence, rows: sequence * 2..sequence * 2 + 2,
+                    metadata: UnitMetadata::new(&cfg.text, 5..7, &[sequence as u32 + 1], shape.pool_pages)?,
+                })).collect::<Result<Vec<_>>>()?;
+                let prepare = || {
+                    let inputs = members.iter().map(|m| LaunchMember {
+                        sequence: m.sequence, rows: m.rows.clone(), metadata: &m.metadata,
+                        call_end: (!decode).then_some(7),
+                    }).collect::<Vec<_>>();
+                    PreparedLaunch::new(&inputs, shape.sequences, unit.layout.rows, shape.pool_pages, decode)
+                };
+                let before = count_copies()?;
+                assert!(unit.packed_metadata(&cache, &members, &mut uploads).is_err());
+                assert_eq!(count_copies()?, before, "unprepared BMS metadata must not issue");
+                unit.prepare_bms_launch(prepare()?)?;
+                assert!(unit.prepare_bms_launch(prepare()?).is_err(), "live launch cannot be replaced");
+                // Different metadata than the prepared witness is refused before copy.
+                let bad = vec![PackedMember { sequence: 0, rows: 0..2,
+                    metadata: UnitMetadata::new(&cfg.text, 5..7, &[7], shape.pool_pages)? }];
+                assert!(unit.packed_metadata(&cache, &bad, &mut uploads).is_err());
+                assert_eq!(count_copies()?, before);
+                unit.packed_metadata(&cache, &members, &mut uploads)?;
+                assert!(unit.bms_ready.get());
+                assert!(unit.packed_metadata(&cache, &members, &mut uploads).is_err());
+                stream.drain()?;
+                assert_eq!(count_copies()? - before, 1, "one full metadata upload per BMS unit");
+                let mut bytes = vec![0u8; unit.layout.metadata.bytes];
+                library.copy_d2h_quiescent(&mut bytes, unit.buffer("metadata")?)?;
+                let i32s = |span: &std::ops::Range<usize>| -> Vec<i32> {
+                    bytes[span.clone()].chunks_exact(4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).collect()
+                };
+                let i64s = |span: &std::ops::Range<usize>| -> Vec<i64> {
+                    bytes[span.clone()].chunks_exact(8).map(|b| i64::from_le_bytes(b.try_into().unwrap())).collect()
+                };
+                let meta = &unit.layout.metadata;
+                let mut slots = vec![-1; 64];
+                let mut tables = vec![0; 4 * meta.page_table_width];
+                let mut positions = vec![0; 64];
+                let mut global = vec![0; 64];
+                for sequence in 0..count {
+                    slots[sequence * 2..sequence * 2 + 2].fill(sequence as i32);
+                    tables[sequence * meta.page_table_width] = sequence as i32 + 1;
+                    positions[sequence * 2..sequence * 2 + 2].copy_from_slice(&[5, 6]);
+                    global[sequence * 2..sequence * 2 + 2].copy_from_slice(&[
+                        ((sequence + 1) * 64 + 5) as i64, ((sequence + 1) * 64 + 6) as i64,
+                    ]);
+                }
+                assert_eq!(i32s(meta.bms_staging_slots.as_ref().unwrap()), slots);
+                assert_eq!(i32s(&meta.page_table), tables, "unused page-table capacity remains zero padded");
+                assert_eq!(i64s(&meta.positions), positions);
+                assert_eq!(i64s(&meta.global_slots), global);
+                unit.finish_bms_launch();
+                assert!(!unit.bms_ready.get() && unit.bms_launch.borrow().is_none());
+            }
+        }
+        Ok(())
+    }
+
 }

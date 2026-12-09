@@ -453,6 +453,10 @@ impl<'a> Execution<'a> {
             self.requests.cache.drain()
         })();
         crate::shared::decode_graph::fatal_drain(drained, "Inkling 2 Mini executor retirement");
+        self.requests.decode.finish_bms_launch();
+        for owner in &self.requests.prefill {
+            owner.finish_bms_launch();
+        }
         if let Some(graphs) = &mut self.graphs {
             graphs.clear_drained();
         }
