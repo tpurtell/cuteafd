@@ -4331,25 +4331,32 @@ impl<'a> Qwen4Engine<'a> {
         tables: &StepTables,
         bms_prefill: Option<(&std::ops::Range<usize>, usize)>,
     ) -> Result<()> {
-        self.stage_table(w, &w.positions, &tables.positions)?;
-        self.stage_table(w, &w.rope_positions, &tables.rope_positions)?;
-        self.stage_table(w, &w.block_rope_positions, &tables.block_rope_positions)?;
-        self.stage_table(w, &w.kv_slots, &tables.kv_slots)?;
-        self.stage_table(w, &w.slots, &tables.slots)?;
-        self.stage_table(w, &w.seq_first, &tables.seq_first)?;
-        self.stage_table(w, &w.pool_slots, &tables.pool_slots)?;
+        let mut planes: Vec<(cuteafd_ffi::CuteafdDeviceBuffer, &[u8])> = vec![
+            (w.positions.buffer, bytes_of(&tables.positions)),
+            (w.rope_positions.buffer, bytes_of(&tables.rope_positions)),
+            (w.block_rope_positions.buffer, bytes_of(&tables.block_rope_positions)),
+            (w.kv_slots.buffer, bytes_of(&tables.kv_slots)),
+            (w.slots.buffer, bytes_of(&tables.slots)),
+            (w.seq_first.buffer, bytes_of(&tables.seq_first)),
+            (w.pool_slots.buffer, bytes_of(&tables.pool_slots)),
+        ];
         if let Some(header) = &tables.header {
             // Index top-k derives lengths from positions. In a decode workspace its
             // otherwise unused cache-length plane can hold the stream-ordered header.
-            self.stage(w, w.index_metadata.buffer, header.as_bytes())?;
+            planes.push((w.index_metadata.buffer, &header.as_bytes()[..]));
         } else if !tables.decode {
-            self.stage_table(w, &w.index_metadata, &tables.cache_lengths)?;
+            planes.push((w.index_metadata.buffer, bytes_of(&tables.cache_lengths)));
         }
-        self.stage_table(w, &w.page_table, &tables.page_table)?;
-        self.stage_table(w, &w.pool_table, &tables.pool_table)?;
+        planes.push((w.page_table.buffer, bytes_of(&tables.page_table)));
+        planes.push((w.pool_table.buffer, bytes_of(&tables.pool_table)));
         if self.ple.as_ref().map(|p| p.mapped()).is_none() {
-            self.stage_table(w, &w.ple_ids, &tables.ple_ids)?;
+            planes.push((w.ple_ids.buffer, bytes_of(&tables.ple_ids)));
         }
+        // SAFETY: this workspace and all table readers share the execution
+        // stream; the arena retains the immutable source range through its read.
+        // Every plane is its own workspace allocation, so the batch's
+        // destinations are disjoint as upload_batch requires.
+        unsafe { w.staging.borrow_mut().upload_batch(&planes, self.execution_stream())? };
         self.stage_bms_slots(self.active_owner.get(), tables, bms_prefill)?;
         Ok(())
     }
@@ -4656,9 +4663,22 @@ impl<'a> Qwen4Engine<'a> {
         }
     }
 
+    /// Whether layer `index`'s MoE block (router, shared expert, routed experts) is
+    /// capture-safe: Qwen4 MoE with the layer's experts resident whole on this
+    /// device (no Spark exchange, no TP2 pair), BF16 expert input, and no emulated
+    /// exchange window (its host wait cannot run inside a capture).
+    fn moe_capturable(&self, index: usize) -> bool {
+        self.cfg.architecture == Qwen4Architecture::Moe
+            && crate::shared::l2_prefetch::emulated_exchange_us() == 0
+            && matches!(self.experts.as_ref(), Some(Experts::Hybrid(experts)) if index < self.cfg.layers
+                && experts.local_layer(index)
+                && matches!(experts.local.as_ref(), Some(local @ LocalRouted::Whole(_)) if !local.wire()))
+    }
+
     /// A decode step as captured segments: segment `i` finishes layer `i - 1`
     /// (its MoE output into the streams) and runs layer `i` up to its routed
-    /// experts, which run (local or on the Sparks) between segments. Every
+    /// experts, which run (on the Sparks or a TP2 pair) between segments; resident
+    /// whole-expert layers capture their MoE block in the segment. Every
     /// post flips the stream buffer: segment 0 flips once (the MLP site),
     /// later layers twice (their attention entry, then the MLP site), and the
     /// final segment once; the parity is the same every step, so replays
@@ -4676,6 +4696,8 @@ impl<'a> Qwen4Engine<'a> {
             if self.cfg.ple_layers.contains(&index) {
                 self.finish_ple(w)?;
             }
+            // Fixed-row segments of resident whole-expert layers capture their MoE block too.
+            let moe_inside = index < layers.len() && !key.live && self.moe_capturable(index);
             let segment = || -> Result<()> {
                 let rows = if index == layers.len() && (!head || key.live) { rows } else { Scalar::I32(key.rows as i32) };
                 let mut c = start;
@@ -4707,14 +4729,20 @@ impl<'a> Qwen4Engine<'a> {
                     Qwen4Attention::Full => self.full(w, index, layer, rows, self.decode_cap(), tables, None)?,
                 }
                 self.post_pre(w, c, layer, "mlp", rows)?;
-                // Routed experts run between segments (and outside capture).
+                if moe_inside {
+                    self.moe_front(w, index, layer, t, rows)?;
+                    self.moe_experts(w, index, t, rows, true)?;
+                }
+                // Otherwise the routed experts run between segments (and outside capture).
                 Ok(())
             };
             if index == layers.len() && (!head || key.live) { segment()?; } else { self.replay_layer(w, key, segment)?; }
             cur ^= if index == 0 || index == layers.len() { 1 } else { 0 };
             if index < layers.len() {
-                self.moe_front(w, index, &layers[index], t, rows)?;
-                self.moe_experts(w, index, t, rows, true)?;
+                if !moe_inside {
+                    self.moe_front(w, index, &layers[index], t, rows)?;
+                    self.moe_experts(w, index, t, rows, true)?;
+                }
                 crate::shared::console::layer_mark(index);
             }
         }
@@ -7123,6 +7151,13 @@ mod verify_invariance_tests {
             .split_once("    fn replay(").unwrap().0;
         assert!(decode_graphed.contains("self.gdn(w, index, layer, rows, self.decode_cap(), spec)?"));
         assert!(decode_graphed.contains("self.full(w, index, layer, rows, self.decode_cap(), tables, None)?"));
+        // Resident whole-expert MoE blocks run inside fixed-row segments, exactly once per layer.
+        assert!(decode_graphed.contains("let moe_inside = index < layers.len() && !key.live && self.moe_capturable(index);"));
+        assert_eq!(decode_graphed.matches("self.moe_experts(w, index, t, rows, true)?;").count(), 2);
+        assert!(decode_graphed.contains("if moe_inside {") && decode_graphed.contains("if !moe_inside {"));
+        let capturable = body.split_once("    fn moe_capturable(").unwrap().1
+            .split_once("    /// A decode step as captured segments").unwrap().0;
+        assert!(capturable.contains("emulated_exchange_us() == 0") && capturable.contains("LocalRouted::Whole(_)"));
 
         let gdn = body.split_once("    fn gdn(").unwrap().1
             .split_once("    fn full(").unwrap().0;

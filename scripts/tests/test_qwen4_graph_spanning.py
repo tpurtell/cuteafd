@@ -47,9 +47,17 @@ def test_qwen4_peer_operations_stay_outside_replay():
 def test_only_bucketed_decode_writes_the_rank_header():
     engine = (FAMILY / "engine.rs").read_text()
     stage = engine.split("fn stage_step_tables(", 1)[1].split("fn step_placed(", 1)[0]
-    assert "if let Some(header) = &tables.header" in stage
-    assert "self.stage(w, w.index_metadata.buffer, header.as_bytes())?" in stage
-    assert "else if !tables.decode" in stage
+    # The step's tables land as one batched upload; the rank header is the
+    # index_metadata plane only when the bucketed decode built one, and the
+    # cache-length plane takes that buffer only for prefill.
+    header_arm = stage.split("if let Some(header) = &tables.header {", 1)[1].split("} else if !tables.decode {", 1)[0]
+    prefill_arm = stage.split("} else if !tables.decode {", 1)[1].split("}", 1)[0]
+    assert [line.strip() for line in header_arm.splitlines() if "planes.push(" in line] == [
+        "planes.push((w.index_metadata.buffer, &header.as_bytes()[..]));"]
+    assert prefill_arm.strip() == "planes.push((w.index_metadata.buffer, bytes_of(&tables.cache_lengths)));"
+    assert stage.count("w.index_metadata") == 2 and engine.count("header.as_bytes()") == 1
+    assert stage.index("} else if !tables.decode {") < stage.index("upload_batch(&planes,")
+    assert "self.stage(" not in stage and "self.stage_table(" not in stage
     mtp = engine.split("fn mtp_step_with_tables(", 1)[1].split("fn inject_media(", 1)[0]
     assert "if !decode { self.stage_table(w, &w.index_metadata," in mtp
     refs = [line for line in engine.splitlines() if "w.index_metadata" in line]
