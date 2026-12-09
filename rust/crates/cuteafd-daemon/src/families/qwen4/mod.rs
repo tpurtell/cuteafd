@@ -1028,7 +1028,18 @@ mod weight_representation_tests {
             let p = validate_moe_startup_args_for(&a, &cfg, MountMode::DirectMount, MoeStartupMode::GraphlessEagerQualification)?;
             assert_eq!((p.decode_rows, p.shape.decode_rows, p.shape.sequences), (cap as usize, cap as usize, 128));
             assert!(!p.shape.live_core && !p.shape.graphs);
-            assert_eq!(validate_moe_startup_args(&a, &cfg, MountMode::DirectMount).is_ok(), cap == 64);
+            // Public explicit m64 cannot admit 128 active members in one lane;
+            // public m128 is unqualified. The private m64 arm holds 128 slots
+            // for comparison while verifying at most 64 rows in each call.
+            let public = validate_moe_startup_args(&a, &cfg, MountMode::DirectMount).err()
+                .context("public explicit rows must refuse this 128-slot shape")?;
+            if cap == 64 {
+                assert!(public.to_string().contains("smaller than lane member count"), "{public:#}");
+            }
+            let mut ordinary = a.clone();
+            ordinary.slots = 64;
+            ordinary.decode_rows = DecodeRowsSetting::explicit(64);
+            assert_eq!(validate_moe_startup_args(&ordinary, &cfg, MountMode::DirectMount)?.decode_rows, 64);
             let mut graphs = a.clone();
             graphs.decode_graphs = true;
             assert!(validate_moe_startup_args_for(&graphs, &cfg, MountMode::DirectMount, MoeStartupMode::GraphlessEagerQualification).is_err());
@@ -1036,6 +1047,7 @@ mod weight_representation_tests {
             buckets.decode_graph_buckets = crate::shared::decode_graph::DecodeGraphBuckets::Auto;
             assert!(validate_moe_startup_args_for(&buckets, &cfg, MountMode::DirectMount, MoeStartupMode::GraphlessEagerQualification).is_err());
         }
+        a.slots = 32;
         a.decode_rows = DecodeRowsSetting::AUTO;
         assert!(validate_moe_startup_args_for(&a, &cfg, MountMode::DirectMount, MoeStartupMode::GraphlessEagerQualification).is_err());
         assert_eq!(validate_moe_startup_args(&a, &cfg, MountMode::DirectMount)?.decode_rows, 64);
