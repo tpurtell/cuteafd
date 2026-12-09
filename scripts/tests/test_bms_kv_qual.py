@@ -3100,6 +3100,50 @@ def test_g9_fillers_run_until_eviction_bounded_by_the_admitted_pool(
         srv.server_close()
 
 
+@pytest.mark.parametrize("ref_onboard, ok", [(11, True), (0, False)])
+def test_g9_chunk1_reference_compares_only_the_same_expert_placement(tmp_path: Path, ref_onboard, ok):
+    """#421 Hy4: the pool cap decides how many expert layers are onboarded onto the RTX. The
+    chunk-1 reference keeps the cache arm's caps, and a reference whose plan onboards a different
+    count is a different computation: G9 fails it by name instead of comparing the text."""
+    mod = load_module(launch_report=None)
+
+    def fake_launch_report(arm, *, run_subprocess=None):
+        onboard = ref_onboard if arm.role == "chunk1_ref" else 11
+        return mod.LaunchReport(concurrency=16, pool_tokens=300, onboard_layers=onboard)
+
+    mod.read_launch_report = fake_launch_report
+    state = MockServeState(api_key="")
+    state.evict_after_fillers = 2
+    srv, port = start_mock_server(state)
+    try:
+        cfg = write_sample_config(tmp_path, model_id="org/Muse-Spark-Test", port=port, spark_count=1, rtx_gpus=1)
+
+        def fake_run(cmd, **kwargs):
+            cmd_list = [str(x) for x in cmd]
+            if cmd_list[0].endswith("run.sh"):
+                with state.lock:
+                    state.active_is_bms = True
+            return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+        args = mod.build_parser().parse_args([
+            "--family", "muse_spark", "--config", str(cfg), "--wip", "g9-place", "--stages", "g9-prefix-host",
+            "--g9-prefix-chars", "512", "--g9-filler-chars", "512", "--g9-eviction-fillers", "1",
+            "--max-tokens", "8", "--nonce-seed", "g9-place", "--output-dir", str(tmp_path / "out"),
+        ])
+        plan = mod.build_bms_qual_plan(args, session_id="g9-place", env={}, repo_root=ROOT)
+        g9 = mod.run_qualification(plan, repo_root=ROOT, run_subprocess=fake_run)["stages"]["g9-prefix-host"]
+        comparison = g9["comparisons"][0]
+        assert comparison["chunk1_ref_ok"] is ok
+        assert g9["arms"]["g9-i4m-chunk1-ref"]["onboard_layers"] == ref_onboard
+        if not ok:
+            assert comparison["vs_chunk1_ref_exact"]["confound_reason"] == (
+                "placement differs: onboard_layers reference=0 cache arm=11")
+            assert g9["verdict"] == "FAIL"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 def test_g9_eviction_fillers_above_the_cap_are_refused(tmp_path: Path):
     mod = load_module(launch_report=None)
     args = mod.build_parser().parse_args([
@@ -4207,12 +4251,22 @@ def test_g9_pool_tokens_also_caps_the_context_the_launch_admits(tmp_path: Path, 
         return [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "--set"]
 
     capped = plan("--g9-pool-tokens", "262144")
-    host = [a for a in capped.g9_arms if a.arm_id.endswith("-hostcache")]
-    assert host and all({"POOL_TOKENS=262144", "MAX_CONTEXT_TOKENS=262144"} <= set(sets(a)) for a in host)
+    # The chunk-1 reference keeps the cache arm's caps (#421: the pool decides expert onboarding).
+    host = [a for a in capped.g9_arms if a.arm_id.endswith(("-hostcache", "-chunk1-ref"))]
+    assert len(host) == 2 * len(capped.bms_formats)
+    assert all({"POOL_TOKENS=262144", "MAX_CONTEXT_TOKENS=262144"} <= set(sets(a)) for a in host)
     others = [a for a in (*capped.g8_arms, *capped.g9_arms, *capped.g10_arms) if a not in host]
     assert others and not any(s.startswith(("POOL_TOKENS=", "MAX_CONTEXT_TOKENS=")) for a in others for s in sets(a))
     uncapped = plan()
     assert not any(s.startswith("MAX_CONTEXT_TOKENS=") for a in uncapped.g9_arms for s in sets(a))
+
+
+def test_launch_report_reads_onboard_layers():
+    """#421: the plan's onboarded expert layers are part of an arm's placement."""
+    mod = load_module(launch_report=None)
+    body = lambda extra: '{\n"report": {"cache_requirements": {"concurrency": 16}, "memory_layout": {"pool_tokens": 262144}' + extra + '}}\n'
+    assert mod.parse_launch_report(body(', "onboard_layers": 11')).onboard_layers == 11
+    assert mod.parse_launch_report(body('')).onboard_layers is None
 
 
 def test_launch_errors_keep_stderr_tail_apart_from_stdout_provenance():

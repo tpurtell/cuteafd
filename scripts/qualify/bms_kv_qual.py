@@ -2207,6 +2207,12 @@ def build_bms_qual_plan(
                 ]
                 if spec.supports_prefill_waves:
                     ref_pairs.append(("PREFILL_WAVES", "1"))
+                # The reference keeps the cache arm's pool and context caps: the pool size decides
+                # how many expert layers the plan onboards onto the RTX (#421 Hy4: 0 uncapped vs
+                # 11 at 262144), and that placement changes the expert numerics.
+                if args.g9_pool_tokens is not None:
+                    ref_pairs.append(("POOL_TOKENS", str(args.g9_pool_tokens)))
+                    ref_pairs.append(("MAX_CONTEXT_TOKENS", str(g9_context_tokens(config, args.g9_pool_tokens))))
                 ref_cmd, ref_stop, ref_env, ref_fb = _make_launch_and_stop(
                     repo_root=repo_root,
                     config_path=effective_config_path,
@@ -4939,6 +4945,9 @@ class LaunchReport:
 
     concurrency: int
     pool_tokens: int
+    # Routed-expert layers the plan onboards onto the RTX (`report.onboard_layers`; None when the
+    # family's plan has no onboarding). It moves those layers' expert math between devices.
+    onboard_layers: int | None = None
 
 
 def parse_launch_report(text: str) -> LaunchReport:
@@ -4957,7 +4966,9 @@ def parse_launch_report(text: str) -> LaunchReport:
         raise ValueError(f"launch report has no admitted concurrency (report.cache_requirements.concurrency={concurrency!r})")
     if not _is_nonneg_int(pool_tokens) or int(pool_tokens) < 1:
         raise ValueError(f"launch report has no admitted pool (report.memory_layout.pool_tokens={pool_tokens!r})")
-    return LaunchReport(concurrency=int(concurrency), pool_tokens=int(pool_tokens))
+    onboard = report.get("onboard_layers") if isinstance(report, Mapping) else None
+    return LaunchReport(concurrency=int(concurrency), pool_tokens=int(pool_tokens),
+                        onboard_layers=int(onboard) if _is_nonneg_int(onboard) else None)
 
 
 def read_launch_report(
@@ -5394,9 +5405,8 @@ def run_g9_prefix_host_stage(
     try:
         for arm in plan.g9_arms:
             try:
-                pool_tokens: int | None = None
-                if arm.role != "chunk1_ref":
-                    pool_tokens = read_launch_report(arm, run_subprocess=run_subprocess).pool_tokens
+                launch_report = read_launch_report(arm, run_subprocess=run_subprocess)
+                pool_tokens: int | None = None if arm.role == "chunk1_ref" else launch_report.pool_tokens
                 ready_s = _launch_arm(
                     arm,
                     tracker,
@@ -5433,6 +5443,7 @@ def run_g9_prefix_host_stage(
                         "served_model": served_model,
                         "ready_s": ready_s,
                         "reference": ref_record,
+                        "onboard_layers": launch_report.onboard_layers,
                         "memory_before": mem_before,
                         "memory_after": mem_after,
                         "memory_leak": leak_audit,
@@ -5550,6 +5561,7 @@ def run_g9_prefix_host_stage(
                     "arm": asdict(arm),
                     "served_model": served_model,
                     "ready_s": ready_s,
+                    "onboard_layers": launch_report.onboard_layers,
                     "eviction": {
                         "admitted_pool_tokens": pool_tokens,
                         "target_tokens": eviction_target,
@@ -5586,7 +5598,16 @@ def run_g9_prefix_host_stage(
         ref_rec = arm_receipts.get(ref_id)
         vs_chunk1_exact: dict[str, Any] | None = None
         chunk1_ok = True
-        if ref_rec is not None:
+        if ref_rec is not None and ref_rec.get("onboard_layers") != hc_rec.get("onboard_layers"):
+            # A different expert placement is a different computation: never compare the text.
+            vs_chunk1_exact = {
+                "text_exact": False, "confounded": True, "like_for_like": False,
+                "confound_reason": (f"placement differs: onboard_layers reference={ref_rec.get('onboard_layers')!r} "
+                                    f"cache arm={hc_rec.get('onboard_layers')!r}"),
+                "output_mismatches": [], "prompt_mismatches": [], "prompts_checked": 0, "prompts_matched": False,
+            }
+            chunk1_ok = False
+        elif ref_rec is not None:
             vs_chunk1_exact = compare_greedy_outputs([ref_rec["reference"]], [hc_rec["restore"]])
             chunk1_ok = bool(vs_chunk1_exact["text_exact"]) and bool(ref_rec["memory_leak"]["ok"])
 
