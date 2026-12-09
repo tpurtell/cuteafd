@@ -695,6 +695,8 @@ class GoldenBoundarySpec:
     command: list[str] | None
     mode: str  # "command" or "http-n1-vs-batch"
     batch_n: int = 4
+    # A `--golden-control-format` check: reported beside the BMS checks, never gated.
+    control: bool = False
 
 
 @dataclass(frozen=True)
@@ -752,6 +754,14 @@ class BmsQualPlan:
     strict_zero_power_cap: bool = False
     max_host_load_ratio: float = 0.0
     memory_leak_tolerance_bytes: int = 0
+    # `exact`: the N=1 golden reference is its own cold launch (CONCURRENCY=1, no prefix cache,
+    # exact prefill packing). `matched`: it launches with the batch arm's own settings, so only
+    # the request count differs.
+    golden_reference: str = "exact"
+    golden_control_format: str | None = None
+
+
+GOLDEN_REFERENCE_MODES: tuple[str, ...] = ("exact", "matched")
 
 
 # ---------------------------------------------------------------------------
@@ -838,6 +848,24 @@ def resolve_baseline_format(raw_baseline: str | None, spec: FamilyKvSpec) -> str
         raise ValueError(
             f"baseline format {val!r} is unsupported for {spec.family} ({spec.kv_key}); "
             f"allowed baselines: {list(spec.allowed_baselines)}"
+        )
+    return val
+
+
+def resolve_golden_control_format(
+    raw: str | None, spec: FamilyKvSpec, *, bms_formats: Sequence[str]
+) -> str | None:
+    """`--golden-control-format`: a non-BMS record of the family (one of its baselines) whose
+    golden N=1 vs N check runs as an ungated control beside the BMS formats'."""
+    if raw is None or not raw.strip():
+        return None
+    val = raw.strip()
+    if val in bms_formats or val in spec.supported_bms:
+        raise ValueError(f"--golden-control-format {val!r} is a BMS format; the control is a non-BMS record")
+    if val not in spec.allowed_baselines:
+        raise ValueError(
+            f"--golden-control-format {val!r} is unsupported for {spec.family} ({spec.kv_key}); "
+            f"allowed: {list(spec.allowed_baselines)}"
         )
     return val
 
@@ -1877,6 +1905,19 @@ def build_bms_qual_plan(
         )
     if args.golden_command and "{prompt_len}" not in args.golden_command:
         raise ValueError("--golden-command template must include {prompt_len} so every boundary length is exercised")
+    golden_reference = getattr(args, "golden_reference", "exact") or "exact"
+    if golden_reference not in GOLDEN_REFERENCE_MODES:
+        raise ValueError(f"--golden-reference must be one of {list(GOLDEN_REFERENCE_MODES)}, got {golden_reference!r}")
+    golden_control_format = resolve_golden_control_format(
+        getattr(args, "golden_control_format", None), spec, bms_formats=bms_formats
+    )
+    if args.golden_command and (golden_reference != "exact" or golden_control_format is not None):
+        raise ValueError(
+            "--golden-reference matched and --golden-control-format apply to the HTTP N=1 vs N check; "
+            "--golden-command replaces it"
+        )
+    if golden_control_format is not None and "g10-fidelity-memory" not in stages:
+        raise ValueError("--golden-control-format runs in G10: add g10-fidelity-memory to --stages")
     if not (0.0 <= args.max_throttle_fraction <= 1.0):
         raise ValueError(f"--max-throttle-fraction must be in [0.0, 1.0], got {args.max_throttle_fraction}")
     if args.memory_leak_tolerance_bytes < 0:
@@ -2181,19 +2222,38 @@ def build_bms_qual_plan(
                 fallback_cleanup_commands=b_fb,
             )
         )
-        for bms_fmt in bms_formats:
-            safe_fmt = bms_fmt.replace(":", "_")
+        # One N=1 reference and one batch arm per golden format: every BMS format (gated), then
+        # the optional non-BMS `--golden-control-format` (golden check only, never gated).
+        golden_formats = [(fmt, False) for fmt in bms_formats]
+        if golden_control_format is not None:
+            golden_formats.append((golden_control_format, True))
+        for golden_fmt, control in golden_formats:
+            safe_fmt = golden_fmt.replace(":", "_")
+            arm_id = f"g10-control-{safe_fmt}" if control else f"g10-bms-{safe_fmt}"
+            owners = [] if control else [KV_BMS_STAGING_OWNER]
+            batch_pairs = [
+                *_kv_launch_pairs(spec, golden_fmt),
+                ("SPECULATOR", "off"),
+                ("DECODE_ROWS", str(KV_BMS_SEAL_ROWS)),
+                g10_dump_pair,
+            ]
             if not args.golden_command:
-                n1_pairs: list[tuple[str, str]] = [
-                    *_kv_launch_pairs(spec, bms_fmt),
-                    ("SPECULATOR", "off"),
-                    ("DECODE_ROWS", str(KV_BMS_SEAL_ROWS)),
-                    ("CONCURRENCY", "1"),
-                    ("PREFIX_CACHE_ENTRIES", "0"),
-                    ("PREFILL_PACKING", "exact" if spec.supports_exact_prefill_packing else "unrestricted"),
-                ]
-                if spec.supports_prefill_waves:
-                    n1_pairs.append(("PREFILL_WAVES", "1"))
+                if golden_reference == "matched":
+                    # The batch arm's own launch, so only the request count differs.
+                    n1_pairs = list(batch_pairs)
+                    n1_label = "G10 N=1 golden ref, launched as the batch arm"
+                else:
+                    n1_pairs = [
+                        *_kv_launch_pairs(spec, golden_fmt),
+                        ("SPECULATOR", "off"),
+                        ("DECODE_ROWS", str(KV_BMS_SEAL_ROWS)),
+                        ("CONCURRENCY", "1"),
+                        ("PREFIX_CACHE_ENTRIES", "0"),
+                        ("PREFILL_PACKING", "exact" if spec.supports_exact_prefill_packing else "unrestricted"),
+                    ]
+                    if spec.supports_prefill_waves:
+                        n1_pairs.append(("PREFILL_WAVES", "1"))
+                    n1_label = "G10 N=1 cold exact-prefill golden ref"
                 n1_cmd, n1_stop, n1_env, n1_fb = _make_launch_and_stop(
                     repo_root=repo_root,
                     config_path=effective_config_path,
@@ -2207,12 +2267,12 @@ def build_bms_qual_plan(
                     ArmSpec(
                         stage="g10-fidelity-memory",
                         pair_index=0,
-                        arm_id=f"g10-bms-{safe_fmt}-n1-ref",
+                        arm_id=f"{arm_id}-n1-ref",
                         role="golden_n1_ref",
-                        label=f"{spec.kv_key}={bms_fmt} (G10 N=1 cold exact-prefill golden ref)",
+                        label=f"{spec.kv_key}={golden_fmt} ({n1_label}{', control' if control else ''})",
                         kv_key=spec.kv_key,
-                        kv_format=bms_fmt,
-                        is_bms=True,
+                        kv_format=golden_fmt,
+                        is_bms=not control,
                         speculator="off",
                         decode_rows=KV_BMS_SEAL_ROWS,
                         host_cache_bytes=None,
@@ -2221,22 +2281,16 @@ def build_bms_qual_plan(
                         launch_command=n1_cmd,
                         stop_command=n1_stop,
                         launch_env=n1_env,
-                        expected_bms_owners=[KV_BMS_STAGING_OWNER],
+                        expected_bms_owners=list(owners),
                         fallback_cleanup_commands=n1_fb,
                     )
                 )
-            cand_pairs = [
-                *_kv_launch_pairs(spec, bms_fmt),
-                ("SPECULATOR", "off"),
-                ("DECODE_ROWS", str(KV_BMS_SEAL_ROWS)),
-                g10_dump_pair,
-            ]
             c_cmd, c_stop, c_env, c_fb = _make_launch_and_stop(
                 repo_root=repo_root,
                 config_path=effective_config_path,
                 wip_slot=args.wip,
                 topology=topology,
-                set_pairs=cand_pairs,
+                set_pairs=batch_pairs,
                 extra_env={"CUTEAFD_BENCH_NONCE_SEED": g10_seed},
                 ready_timeout_s=args.ready_timeout_s,
             )
@@ -2244,12 +2298,16 @@ def build_bms_qual_plan(
                 ArmSpec(
                     stage="g10-fidelity-memory",
                     pair_index=0,
-                    arm_id=f"g10-bms-{safe_fmt}",
-                    role="candidate",
-                    label=f"{spec.kv_key}={bms_fmt} (BMS fidelity + memory + N={golden_batch_n} batch golden)",
+                    arm_id=arm_id,
+                    role="golden_control" if control else "candidate",
+                    label=(
+                        f"{spec.kv_key}={golden_fmt} (N={golden_batch_n} batch golden control, not gated)"
+                        if control
+                        else f"{spec.kv_key}={golden_fmt} (BMS fidelity + memory + N={golden_batch_n} batch golden)"
+                    ),
                     kv_key=spec.kv_key,
-                    kv_format=bms_fmt,
-                    is_bms=True,
+                    kv_format=golden_fmt,
+                    is_bms=not control,
                     speculator="off",
                     decode_rows=KV_BMS_SEAL_ROWS,
                     host_cache_bytes=None,
@@ -2258,7 +2316,7 @@ def build_bms_qual_plan(
                     launch_command=c_cmd,
                     stop_command=c_stop,
                     launch_env=c_env,
-                    expected_bms_owners=[KV_BMS_STAGING_OWNER],
+                    expected_bms_owners=list(owners),
                     fallback_cleanup_commands=c_fb,
                 )
             )
@@ -2267,7 +2325,7 @@ def build_bms_qual_plan(
                     rendered = shlex.split(
                         args.golden_command.format(
                             prompt_len=plen,
-                            bms_format=bms_fmt,
+                            bms_format=golden_fmt,
                             kv_flag=spec.golden_kv_flag,
                             family=spec.golden_family or spec.canonical_family,
                             wip_slot=args.wip,
@@ -2277,7 +2335,7 @@ def build_bms_qual_plan(
                     g10_golden_checks.append(
                         GoldenBoundarySpec(
                             prompt_len=plen,
-                            bms_format=bms_fmt,
+                            bms_format=golden_fmt,
                             command=rendered,
                             mode="command",
                             batch_n=golden_batch_n,
@@ -2287,10 +2345,11 @@ def build_bms_qual_plan(
                     g10_golden_checks.append(
                         GoldenBoundarySpec(
                             prompt_len=plen,
-                            bms_format=bms_fmt,
+                            bms_format=golden_fmt,
                             command=None,
                             mode="http-n1-vs-batch",
                             batch_n=golden_batch_n,
+                            control=control,
                         )
                     )
 
@@ -2461,6 +2520,8 @@ def build_bms_qual_plan(
         strict_zero_power_cap=bool(args.strict_zero_power_cap),
         max_host_load_ratio=args.max_host_load_ratio,
         memory_leak_tolerance_bytes=args.memory_leak_tolerance_bytes,
+        golden_reference=golden_reference,
+        golden_control_format=golden_control_format,
     )
 
 
@@ -5390,25 +5451,52 @@ def run_g10_fidelity_memory_stage(
 
                 if arm.role == "golden_n1_ref":
                     fmt_map = n1_boundaries.setdefault(arm.kv_format, {})
-                    n1_mode_meta = {
-                        "mode": "n1_exact_ref",
-                        "arm_id": arm.arm_id,
-                        "width": 1,
-                        "concurrency": 1,
-                        "prefix_cache_entries": 0,
-                        "prefill_packing": (
-                            "exact" if plan.family_spec.supports_exact_prefill_packing else "unrestricted"
-                        ),
+                    if plan.golden_reference == "matched":
+                        n1_mode_meta = {
+                            "mode": "n1_matched_ref",
+                            "arm_id": arm.arm_id,
+                            "width": 1,
+                            "launch": "batch_arm",
+                            "prefill_packing": "default",
+                        }
+                    else:
+                        n1_mode_meta = {
+                            "mode": "n1_exact_ref",
+                            "arm_id": arm.arm_id,
+                            "width": 1,
+                            "concurrency": 1,
+                            "prefix_cache_entries": 0,
+                            "prefill_packing": (
+                                "exact" if plan.family_spec.supports_exact_prefill_packing else "unrestricted"
+                            ),
+                        }
+                    n1_checks = [
+                        chk
+                        for chk in plan.g10_golden_checks
+                        if chk.bms_format == arm.kv_format and chk.mode == "http-n1-vs-batch"
+                    ]
+                    calibrated = {
+                        chk.prompt_len: calibrate_boundary_prompt(client, served_model, g10_seed, chk.prompt_len)
+                        for chk in n1_checks
                     }
-                    for chk in plan.g10_golden_checks:
-                        if chk.bms_format != arm.kv_format or chk.mode != "http-n1-vs-batch":
-                            continue
-                        bp, cal_matched, cal_pt, cal_attempts = calibrate_boundary_prompt(
+                    if plan.golden_reference == "matched":
+                        # Calibration sent each boundary prompt, and a matched launch keeps the prefix
+                        # cache on: relaunch so every N=1 request meets the cold cache the batch arm's
+                        # requests meet.
+                        ready_s = _launch_arm(
+                            arm,
+                            tracker,
                             client,
-                            served_model,
-                            g10_seed,
-                            chk.prompt_len,
+                            ready_timeout_s=plan.ready_timeout_s,
+                            run_subprocess=run_subprocess,
                         )
+                        served_model = client.get_model_id()
+                        mem_before = audit_bms_memory_ledger(
+                            client.get_memory_snapshot(),
+                            require_bms_owners=arm.expected_bms_owners,
+                        )
+                    for chk in n1_checks:
+                        bp, cal_matched, cal_pt, cal_attempts = calibrated[chk.prompt_len]
                         r_n1 = client.chat_completion_greedy(
                             model=served_model,
                             messages=[{"role": "user", "content": bp["prompt"]}],
@@ -5454,12 +5542,16 @@ def run_g10_fidelity_memory_stage(
                     }
                     continue
 
-                fidelity_res = _invoke_fidelity_for_arm(
-                    plan, arm, output_dir=output_dir, run_subprocess=run_subprocess
+                # A golden control arm runs only its N=1 vs N boundaries; fidelity is the BMS arms'.
+                fidelity_res = (
+                    None
+                    if arm.role == "golden_control"
+                    else _invoke_fidelity_for_arm(plan, arm, output_dir=output_dir, run_subprocess=run_subprocess)
                 )
 
-                # For candidate BMS arms, also run configured boundary checks (64/65/128/8192).
-                if arm.is_bms:
+                # For candidate BMS arms (and a golden control), also run the configured boundary
+                # checks (64/65/128/8192).
+                if arm.is_bms or arm.role == "golden_control":
                     for chk in plan.g10_golden_checks:
                         if chk.bms_format != arm.kv_format:
                             continue
@@ -5495,6 +5587,7 @@ def run_g10_fidelity_memory_stage(
                                         "bms_format": chk.bms_format,
                                         "prompt_len": chk.prompt_len,
                                         "mode": "http-n1-vs-batch",
+                                        "control": chk.control,
                                         "violations": ["missing_n1_golden_reference_arm"],
                                         "passed": False,
                                     }
@@ -5528,6 +5621,7 @@ def run_g10_fidelity_memory_stage(
                                     "bms_format": chk.bms_format,
                                     "prompt_len": chk.prompt_len,
                                     "mode": "http-n1-vs-batch",
+                                    "control": chk.control,
                                     "calibration_matched": n1_entry["calibration_matched"],
                                     "calibration_attempts": n1_entry["calibration_attempts"],
                                     **eval_res,
@@ -5568,7 +5662,7 @@ def run_g10_fidelity_memory_stage(
             base_rec["fidelity"]["parsed"],
             cand_rec["fidelity"]["parsed"],
         )
-        fmt_golden = [g for g in golden_results if g["bms_format"] == bms_fmt]
+        fmt_golden = [g for g in golden_results if g["bms_format"] == bms_fmt and not g.get("control")]
         golden_ok = bool(fmt_golden) and all(g["passed"] for g in fmt_golden)
         mem_ok = bool(
             base_rec["memory_leak"]["ok"]
@@ -5590,6 +5684,17 @@ def run_g10_fidelity_memory_stage(
             }
         )
 
+    # The control's checks are reported, never gated.
+    golden_controls = [
+        {
+            "format": fmt,
+            "passed": bool(rows) and all(g["passed"] for g in rows),
+            "gated": False,
+        }
+        for fmt in ([plan.golden_control_format] if plan.golden_control_format else [])
+        for rows in [[g for g in golden_results if g.get("control") and g["bms_format"] == fmt]]
+    ]
+
     stage_teardown = list(tracker.events[td_start:])
     teardown_ok = all(ev.get("ok", False) for ev in stage_teardown)
     all_pass = bool(comparisons) and all(c["verdict"] == "PASS" for c in comparisons)
@@ -5599,6 +5704,8 @@ def run_g10_fidelity_memory_stage(
         "stage": "g10-fidelity-memory",
         "verdict": stage_verdict,
         "gated_rows": "generated_only",
+        "golden_reference": plan.golden_reference,
+        "golden_controls": golden_controls,
         "golden_prompt_lens": list(plan.golden_prompt_lens),
         "teardown_ok": teardown_ok,
         "teardown_events": stage_teardown,
@@ -6060,13 +6167,19 @@ def render_report_md(manifest: Mapping[str, Any], results: Mapping[str, Any]) ->
                         "",
                         "### G10 Golden `N=1` vs `N` Prefill Boundaries",
                         "",
+                        f"N=1 reference: `{g10.get('golden_reference', 'exact')}` "
+                        "(`exact`: its own cold launch, CONCURRENCY=1, no prefix cache, exact prefill packing; "
+                        "`matched`: launched as the batch arm, only the request count differs). "
+                        "Control rows are reported, never gated.",
+                        "",
                         "| BMS Format | Target Tokens | N=1 Tokens | Batch (N) Tokens | Mode | Verdict |",
                         "|---|---:|---:|---:|---|---|",
                     ]
                 )
                 for bchk in boundaries:
+                    fmt_cell = f"`{bchk['bms_format']}` (control)" if bchk.get("control") else f"`{bchk['bms_format']}`"
                     lines.append(
-                        f"| `{bchk['bms_format']}` | {bchk['prompt_len']} | "
+                        f"| {fmt_cell} | {bchk['prompt_len']} | "
                         f"{_fmt(bchk.get('n1_prompt_tokens'))} | "
                         f"{_fmt(bchk.get('batch_prompt_tokens'))} | "
                         f"`{bchk['mode']}` | {'PASS' if bchk['passed'] else 'FAIL'} |"
@@ -6326,6 +6439,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--golden-command",
         default=None,
         help="Optional shell command template for G10 golden N=1 vs N boundary checks ({prompt_len}, {bms_format}, {kv_flag}, {family}, {wip_slot}, {config_path})",
+    )
+    parser.add_argument(
+        "--golden-reference",
+        default="exact",
+        choices=GOLDEN_REFERENCE_MODES,
+        help="G10 golden N=1 reference launch: 'exact' (default: its own cold launch with CONCURRENCY=1, no prefix "
+        "cache, exact prefill packing) or 'matched' (the batch arm's own launch settings; only the request count differs)",
+    )
+    parser.add_argument(
+        "--golden-control-format",
+        default=None,
+        help="Optional non-BMS KV format (one of the family's baselines, e.g. fp8) whose G10 golden N=1 vs N check "
+        "runs as an ungated control beside the BMS formats'",
     )
     parser.add_argument(
         "--fidelity-tier",

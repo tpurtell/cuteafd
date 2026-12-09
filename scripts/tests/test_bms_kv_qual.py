@@ -2712,6 +2712,8 @@ def test_r2_lease_command_preserves_every_non_dry_run_parser_option(tmp_path: Pa
         "golden_prompt_lens": ["--golden-prompt-lens", "64,65,256"],
         "golden_batch_n": ["--golden-batch-n", "6"],
         "golden_command": ["--golden-command", "echo {prompt_len} {bms_format}"],
+        "golden_reference": ["--golden-reference", "exact"],
+        "golden_control_format": ["--golden-control-format", "fp8"],
         "fidelity_tier": ["--fidelity-tier", "full"],
         "cuteafd_bin": ["--cuteafd-bin", "/usr/local/bin/cuteafd-custom"],
         "g9_filler_chars": ["--g9-filler-chars", "4096"],
@@ -2759,8 +2761,11 @@ def test_r2_lease_command_preserves_every_non_dry_run_parser_option(tmp_path: Pa
         f"extra={sorted(set(cli_values.keys()) - parser_dests)}"
     )
 
-    # Pass 1: every non-excluded option except mutually exclusive --dry-run-fail-closed / --fidelity-json.
-    pass1_dests = sorted(d for d in cli_values if d not in {"dry_run_fail_closed", "fidelity_json"})
+    # Pass 1: every non-excluded option except mutually exclusive --dry-run-fail-closed / --fidelity-json
+    # (and --golden-control-format, which --golden-command replaces).
+    pass1_dests = sorted(
+        d for d in cli_values if d not in {"dry_run_fail_closed", "fidelity_json", "golden_control_format"}
+    )
     raw_argv = [tok for dest in pass1_dests for tok in cli_values[dest]] + [
         "--dry-run",
         "--allow-unleased",
@@ -2808,6 +2813,10 @@ def test_r2_lease_command_preserves_every_non_dry_run_parser_option(tmp_path: Pa
         "0.0",
         "--memory-leak-tolerance-bytes",
         "0",
+        "--golden-reference",
+        "matched",
+        "--golden-control-format",
+        "fp8",
         "--output-dir",
         str(out_dir),
         "--dry-run",
@@ -2821,6 +2830,8 @@ def test_r2_lease_command_preserves_every_non_dry_run_parser_option(tmp_path: Pa
     assert reparsed2.fidelity_json == [f"i4m={fid_i4m}", f"i8:i4m={fid_i8i4m}"]
     assert reparsed2.max_throttle_fraction == 0.0
     assert reparsed2.memory_leak_tolerance_bytes == 0
+    assert reparsed2.golden_reference == "matched"
+    assert reparsed2.golden_control_format == "fp8"
     assert mod.asdict(
         mod.build_bms_qual_plan(reparsed2, session_id="lease-rt-sess2", env={}, repo_root=ROOT)
     ) == mod.asdict(plan2)
@@ -3379,3 +3390,152 @@ def test_g9_report_shows_host_not_measured_with_its_reason():
     assert "- **Overall Verdict:** `INCOMPLETE`" in md
     assert "| `i4m` | PASS | PASS | NOT_MEASURED | PASS | `PASS_HOST_NOT_MEASURED` |" in md
     assert f"- `i4m` host tier NOT_MEASURED: {reason}" in md
+
+
+# ---------------------------------------------------------------------------
+# G10 golden reference modes and the non-BMS golden control (#419)
+# ---------------------------------------------------------------------------
+
+
+def _glmf_g10_dry_run(tmp_path: Path, *extra: str) -> dict[str, Any]:
+    cfg = write_sample_config(tmp_path, model_id="org/GLM-5.3-Flash-Test", spark_count=2, rtx_gpus=1)
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPT), "--family", "glm5_flash", "--config", str(cfg), "--wip", "slot-419",
+         "--stages", "g10-fidelity-memory", "--nonce-seed", "s-419", "--output-dir", str(tmp_path / "out"),
+         *extra, "--dry-run"],
+        capture_output=True, text=True, check=False, timeout=20,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(proc.stdout)
+
+
+def test_g10_matched_golden_reference_launches_exactly_as_the_batch_arm(tmp_path: Path):
+    """#419: `--golden-reference matched` launches the N=1 reference with the batch arm's own
+    command and env, so the two differ only in the request count (1 vs --golden-batch-n)."""
+    plan = _glmf_g10_dry_run(tmp_path, "--golden-reference", "matched", "--golden-batch-n", "4")
+    assert plan["golden_reference"] == "matched"
+    arms = {a["arm_id"]: a for a in plan["g10_arms"]}
+    ref, batch = arms["g10-bms-i4m-n1-ref"], arms["g10-bms-i4m"]
+    assert ref["role"] == "golden_n1_ref" and batch["role"] == "candidate"
+    assert ref["launch_command"] == batch["launch_command"]
+    assert ref["launch_env"] == batch["launch_env"]
+    assert ref["stop_command"] == batch["stop_command"]
+    joined = " ".join(ref["launch_command"])
+    for absent in ("CONCURRENCY=1", "PREFIX_CACHE_ENTRIES=0", "PREFILL_PACKING=exact"):
+        assert absent not in joined
+    assert "MLA_KV_CACHE=i4m" in joined
+    # The request count is the one difference: each N=1 check sends one request, its batch N.
+    checks = plan["g10_golden_checks"]
+    assert {c["prompt_len"] for c in checks} == {64, 65, 128, 8192}
+    assert all(c["mode"] == "http-n1-vs-batch" and c["batch_n"] == 4 and not c["control"] for c in checks)
+
+    # The default stays the exact cold reference.
+    (tmp_path / "exact").mkdir()
+    exact = _glmf_g10_dry_run(tmp_path / "exact")
+    assert exact["golden_reference"] == "exact"
+    eref = {a["arm_id"]: a for a in exact["g10_arms"]}["g10-bms-i4m-n1-ref"]
+    ejoined = " ".join(eref["launch_command"])
+    for present in ("CONCURRENCY=1", "PREFIX_CACHE_ENTRIES=0", "PREFILL_PACKING=exact", "PREFILL_WAVES=1"):
+        assert present in ejoined
+
+
+def test_g10_golden_control_format_plans_an_ungated_non_bms_pair(tmp_path: Path):
+    """#419: `--golden-control-format fp8` adds an N=1 reference and a batch arm on fp8, whose
+    boundary checks are marked control; no fidelity arm and no BMS owners are expected."""
+    plan = _glmf_g10_dry_run(tmp_path, "--golden-control-format", "fp8", "--golden-reference", "matched")
+    assert plan["golden_control_format"] == "fp8"
+    arms = {a["arm_id"]: a for a in plan["g10_arms"]}
+    ref, ctl = arms["g10-control-fp8-n1-ref"], arms["g10-control-fp8"]
+    assert ctl["role"] == "golden_control" and ref["role"] == "golden_n1_ref"
+    assert not ctl["is_bms"] and not ref["is_bms"]
+    assert ctl["expected_bms_owners"] == [] and ref["expected_bms_owners"] == []
+    assert ref["launch_command"] == ctl["launch_command"] and ref["launch_env"] == ctl["launch_env"]
+    assert "MLA_KV_CACHE=fp8" in " ".join(ctl["launch_command"])
+    # The control mirrors the BMS arm's launch except for the KV record.
+    bms = arms["g10-bms-i4m"]
+    assert [p.replace("MLA_KV_CACHE=i4m", "MLA_KV_CACHE=fp8") for p in bms["launch_command"]] == ctl["launch_command"]
+    ctl_checks = [c for c in plan["g10_golden_checks"] if c["control"]]
+    assert {c["bms_format"] for c in ctl_checks} == {"fp8"} and len(ctl_checks) == 4
+
+    def refused(*extra: str, match: str) -> None:
+        mod = load_module()
+        cfg = write_sample_config(tmp_path / "r", model_id="org/GLM-5.3-Flash-Test") if not (tmp_path / "r").exists() \
+            else tmp_path / "r" / "test-bms.config"
+        args = mod.build_parser().parse_args([
+            "--family", "glm5_flash", "--config", str(cfg), "--wip", "slot", "--nonce-seed", "s",
+            "--output-dir", str(tmp_path / "out-r"), *extra])
+        with pytest.raises(ValueError, match=match):
+            mod.build_bms_qual_plan(args, session_id="r", env={}, repo_root=ROOT)
+
+    (tmp_path / "r").mkdir()
+    refused("--stages", "g10-fidelity-memory", "--golden-control-format", "i4m", match="is a BMS format")
+    refused("--stages", "g10-fidelity-memory", "--golden-control-format", "i8:i4", match="unsupported for glm5_flash")
+    refused("--stages", "g8-invariance", "--golden-control-format", "fp8", match="add g10-fidelity-memory")
+    refused("--stages", "g10-fidelity-memory", "--golden-control-format", "fp8",
+            "--golden-command", "echo {prompt_len}", match="--golden-command replaces it")
+    refused("--stages", "g10-fidelity-memory", "--golden-reference", "matched",
+            "--golden-command", "echo {prompt_len}", match="--golden-command replaces it")
+    with pytest.raises(SystemExit):
+        load_module().build_parser().parse_args(["--golden-reference", "warm"])
+
+
+def test_g10_matched_reference_and_control_run_end_to_end(tmp_path: Path):
+    """Mocked G10: the matched reference relaunches after prompt calibration (so its N=1 requests
+    meet a cold prefix cache), records `n1_matched_ref`, and a failing control never gates G10."""
+    mod = load_module()
+    state = MockServeState(api_key="")
+    srv, port = start_mock_server(state)
+    launches: list[str] = []
+    try:
+        cfg = write_sample_config(tmp_path, model_id="org/Muse-Spark-Test", port=port, spark_count=1, rtx_gpus=1)
+
+        def fake_run(cmd, **kwargs):
+            cmd_list = [str(x) for x in cmd]
+            joined = " ".join(cmd_list)
+            if cmd_list[0].endswith("run.sh"):
+                launches.append(joined)
+                with state.lock:
+                    state.active_is_bms = "GQA_KV_CACHE=i4m" in joined
+                    # The control's batch arm sees a different prompt-token count, so its checks fail.
+                    state.force_prompt_tokens = 1 if "GQA_KV_CACHE=fp8" in joined else None
+                return subprocess.CompletedProcess(cmd_list, 0, "started\n", "")
+            if cmd_list[0] == "cuteafd" and cmd_list[1:4] == ["bench", "fidelity", "run"]:
+                out_path = Path(cmd_list[cmd_list.index("--out") + 1])
+                is_cand = "bms" in cmd_list[cmd_list.index("--arm") + 1]
+                assert "control" not in cmd_list[cmd_list.index("--arm") + 1]
+                out_path.write_text(json.dumps(make_fidelity_verdict_payload(
+                    passed=True, include_prefill=True, kv_format="i4m" if is_cand else "i8",
+                    model_id="org/Muse-Spark-Test", model_revision="0123456789abcdef0123456789abcdef01234567",
+                    tier="standard-v2")), encoding="utf-8")
+                return subprocess.CompletedProcess(cmd_list, 0, "ok\n", "")
+            return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+        args = mod.build_parser().parse_args([
+            "--family", "muse_spark", "--config", str(cfg), "--wip", "slot-419", "--cuteafd-bin", "cuteafd",
+            "--stages", "g10-fidelity-memory", "--golden-prompt-lens", "64,128", "--max-tokens", "8",
+            "--golden-reference", "matched", "--golden-control-format", "fp8",
+            "--nonce-seed", "g10-419", "--output-dir", str(tmp_path / "out")])
+        plan = mod.build_bms_qual_plan(args, session_id="g10-419", env={"CUTEAFD_CACHE_ROOT": str(tmp_path / "c")},
+                                       repo_root=ROOT)
+        results = mod.run_qualification(plan, repo_root=ROOT, run_subprocess=fake_run)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    g10 = results["stages"]["g10-fidelity-memory"]
+    assert g10["golden_reference"] == "matched"
+    # baseline 1 + (N=1 ref launched twice + batch arm once) for i4m and for the fp8 control.
+    assert sum("GQA_KV_CACHE=i4m" in c for c in launches) == 3
+    assert sum("GQA_KV_CACHE=fp8" in c for c in launches) == 3
+    bms_rows = [b for b in g10["golden_boundaries"] if not b["control"]]
+    ctl_rows = [b for b in g10["golden_boundaries"] if b["control"]]
+    assert len(bms_rows) == 2 and all(b["passed"] for b in bms_rows)
+    assert len(ctl_rows) == 2 and not any(b["passed"] for b in ctl_rows)
+    assert all(b["n1_mode"]["mode"] == "n1_matched_ref" for b in bms_rows)
+    assert g10["golden_controls"] == [{"format": "fp8", "passed": False, "gated": False}]
+    assert [c["bms_format"] for c in g10["comparisons"]] == ["i4m"]
+    assert g10["comparisons"][0]["golden_boundaries_ok"] is True
+    assert g10["verdict"] == "PASS"
+    assert g10["arms"]["g10-control-fp8"]["fidelity"] is None
+    report = (tmp_path / "out" / "REPORT.md").read_text(encoding="utf-8")
+    assert "`fp8` (control)" in report and "N=1 reference: `matched`" in report
