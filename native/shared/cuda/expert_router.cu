@@ -379,8 +379,12 @@ extern "C" int32_t cuteafd_router_select_softmax(const float* logits,uint32_t* i
 // block kernel's per-warp shuffle trees (experts 32k..32k+31 as warp k) and its
 // sequential sum over the 16 warp sums; the weights use the same expressions.
 constexpr int kWarpSelectRowsPerBlock=4;
+// Splits > 0: `logits` holds Splits FP32 partial planes [Splits, part_stride] (Qwen4 MoE split-K
+// router, #552 stage 3); each logit is FoldScores' value, the parts summed in increasing order in
+// FP32 and rounded once to BF16, so the result equals FoldScores followed by the Splits == 0 path.
+template<int Splits>
 __global__ void __launch_bounds__(32*kWarpSelectRowsPerBlock) softmax_select_warp_kernel(const float* logits,
-    uint32_t* ids,float* routing,int rows,int experts,int topk,float scale,int round_bf16) {
+    int64_t part_stride,uint32_t* ids,float* routing,int rows,int experts,int topk,float scale,int round_bf16) {
   const int lane=threadIdx.x&31;
   const int64_t row=int64_t(blockIdx.x)*kWarpSelectRowsPerBlock+(threadIdx.x>>5);
   if(row>=rows) return;
@@ -390,8 +394,15 @@ __global__ void __launch_bounds__(32*kWarpSelectRowsPerBlock) softmax_select_war
     const int e=lane+32*k;
     logit[k]=-CUDART_INF_F;
     if(e<experts) {
-      logit[k]=logits[row*experts+e];
-      if(round_bf16) logit[k]=__bfloat162float(__float2bfloat16_rn(logit[k]));
+      if(Splits==0) {
+        logit[k]=logits[row*experts+e];
+        if(round_bf16) logit[k]=__bfloat162float(__float2bfloat16_rn(logit[k]));
+      } else {
+        float acc=logits[row*experts+e];
+        #pragma unroll
+        for(int part=1;part<Splits;++part) acc=__fadd_rn(acc,logits[int64_t(part)*part_stride+row*experts+e]);
+        logit[k]=__bfloat162float(__float2bfloat16_rn(acc));
+      }
     }
     candidate[k]=logit[k];
   }
@@ -441,8 +452,25 @@ extern "C" int32_t cuteafd_router_select_softmax_warp(const float* logits,uint32
   for(int i=0;i<3;++i) if(!span(p[i],n[i],4)) return cudaErrorInvalidValue;
   for(int i=1;i<3;++i) for(int j=0;j<i;++j) if(!disjoint(p[i],n[i],p[j],n[j])) return cudaErrorInvalidValue;
   const int blocks=(rows+kWarpSelectRowsPerBlock-1)/kWarpSelectRowsPerBlock;
-  softmax_select_warp_kernel<<<blocks,32*kWarpSelectRowsPerBlock,0,reinterpret_cast<cudaStream_t>(stream)>>>(
-      logits,ids,routing,rows,experts,topk,route_scale,round_bf16);
+  softmax_select_warp_kernel<0><<<blocks,32*kWarpSelectRowsPerBlock,0,reinterpret_cast<cudaStream_t>(stream)>>>(
+      logits,0,ids,routing,rows,experts,topk,route_scale,round_bf16);
+  return cudaGetLastError();
+}
+// Qwen4 MoE decode (#552 stage 3): FoldScores of the split-K router partials ([splits, part_rows,
+// experts] FP32, part stride part_rows rows) fused into the warp select. Bit-identical to FoldScores
+// then cuteafd_router_select_softmax_warp with round_bf16 = 1.
+extern "C" int32_t cuteafd_router_fold_select_softmax_warp(const float* partials,int32_t splits,int32_t part_rows,
+    uint32_t* ids,float* routing,int32_t rows,int32_t experts,int32_t topk,float route_scale,void* stream) {
+  if(splits!=4 || rows<1 || rows>65536 || part_rows<rows || experts<1 || experts>512 || topk<1
+      || topk>kSoftmaxTopkMax || topk>experts)
+    return cudaErrorInvalidValue;
+  const void* p[]={partials,ids,routing};
+  const uint64_t n[]={uint64_t(splits)*uint64_t(part_rows)*experts*4,uint64_t(rows)*topk*4,uint64_t(rows)*topk*4};
+  for(int i=0;i<3;++i) if(!span(p[i],n[i],4)) return cudaErrorInvalidValue;
+  for(int i=1;i<3;++i) for(int j=0;j<i;++j) if(!disjoint(p[i],n[i],p[j],n[j])) return cudaErrorInvalidValue;
+  const int blocks=(rows+kWarpSelectRowsPerBlock-1)/kWarpSelectRowsPerBlock;
+  softmax_select_warp_kernel<4><<<blocks,32*kWarpSelectRowsPerBlock,0,reinterpret_cast<cudaStream_t>(stream)>>>(
+      partials,int64_t(part_rows)*experts,ids,routing,rows,experts,topk,route_scale,1);
   return cudaGetLastError();
 }
 namespace {

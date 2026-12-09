@@ -298,7 +298,7 @@ impl ProgramKit {
             let share_lib = parent.parent()?.join("lib/libcuteafd_native.so");
             share_lib.is_file().then_some(share_lib)
         });
-        ensure!(kit["core"]["program_count"] != 74 || discovered_lib.is_some(),
+        ensure!(kit["core"]["program_count"] != crate::placement::families::qwen4::moe_plan::core::LIVE_CORE_PROGRAMS as u64 || discovered_lib.is_some(),
             "live Qwen4 MoE coordinator kit requires the sealed native library");
         let expert = ExpertPrograms::open_union(
             &self.root,
@@ -2840,7 +2840,7 @@ pub(crate) mod fixture {
             "library_sha256": coord_lib_sha,
             "sparkinfer_revision": rev,
             "sparkinfer_source_tree_sha256": tree,
-            "expected_core_programs": 46,
+            "expected_core_programs": crate::placement::families::qwen4::moe_plan::core::EXPECTED_CORE_PROGRAMS,
             "programs": core_bindings,
         }))?;
         fs::write(kit_dir.join("core/core-receipt.json"), &core_receipt_bytes)?;
@@ -2907,7 +2907,7 @@ pub(crate) mod fixture {
             "core": {
                 "receipt": "core/core-receipt.json",
                 "receipt_sha256": core_receipt_sha,
-                "program_count": 46,
+                "program_count": crate::placement::families::qwen4::moe_plan::core::EXPECTED_CORE_PROGRAMS,
             }
         });
         fs::write(kit_dir.join("kit.json"), serde_json::to_vec_pretty(&kit_doc)?)?;
@@ -3450,7 +3450,7 @@ pub(crate) mod tests {
         let exact = model.selected_programs(&s, &expert, &core, 0)?;
         assert!(exact.names.iter().all(|name| !name.ends_with("_live")));
         s.live_core = true;
-        assert!(model.selected_programs(&s, &expert, &core, 0).unwrap_err().to_string().contains("74-entry"));
+        assert!(model.selected_programs(&s, &expert, &core, 0).unwrap_err().to_string().contains("78-entry"));
         Ok(())
     }
 
@@ -5609,9 +5609,9 @@ pub(crate) mod tests {
         for layout in [GqaRowServingLayout::I4m, GqaRowServingLayout::I8I4m] {
             let want_programs = crate::families::qwen4::bms_programs("qwen4moe", layout);
             let s = text(1, 0, Some(40), false, 4096, 1, layout);
-            // 46-program kit: absent exports are named fail-closed via BmsKernelsNotExported.
+            // 49-program kit: absent exports are named fail-closed via BmsKernelsNotExported.
             let missing_err = recipe(&model, &s, sampled_budgets(&s), &expert, &core).err()
-                .expect("46-program kit must refuse BMS");
+                .expect("49-program kit must refuse BMS");
             let missing_all = missing_err.downcast_ref::<cuteafd_core::BmsKernelsNotExported>()
                 .unwrap_or_else(|| panic!("{layout}: expected BmsKernelsNotExported, got {missing_err:#}"));
             assert_eq!(
@@ -5623,10 +5623,10 @@ pub(crate) mod tests {
             let mtp_err = recipe(&model, &mtp_s, sampled_budgets(&mtp_s), &expert, &core_56).err()
                 .expect("BMS + native MTP must refuse");
             assert!(mtp_err.to_string().contains("refuses native MTP"), "{mtp_err:#}");
-            // 56-program (exact+BMS) and 84-program (live+BMS) kits both admit BMS cleanly and
+            // 59-program (exact+BMS) and 88-program (live+BMS) kits both admit BMS cleanly and
             // charge all four named BMS device owners plus pinned uploads; dropping ANY single BMS
             // export from either kit still refuses fail-closed via BmsKernelsNotExported.
-            for (label, kit_core) in [("56-exact", &core_56), ("84-live", &core_84)] {
+            for (label, kit_core) in [("59-exact", &core_56), ("88-live", &core_84)] {
                 for missing_name in &want_programs {
                     let partial = kit_core.without_export(missing_name);
                     let err = recipe(&model, &s, sampled_budgets(&s), &expert, &partial).err()
@@ -5640,7 +5640,7 @@ pub(crate) mod tests {
                 }
 
                 let mut resolved_shape = s.clone();
-                // DECODE_GRAPH_BUCKETS=auto keeps BMS exact-row even on an 84-program live kit;
+                // DECODE_GRAPH_BUCKETS=auto keeps BMS exact-row even on an 88-program live kit;
                 // explicit DECODE_GRAPH_BUCKETS=on refuses BMS fail-closed.
                 model.resolve_live_core(&mut resolved_shape, BucketsMode::Auto, true, true, &expert, kit_core)?;
                 assert!(!resolved_shape.live_core, "{label} {layout}: auto must keep BMS exact-row");
@@ -5683,7 +5683,7 @@ pub(crate) mod tests {
                 }
             }
         }
-        // Non-BMS layouts still plan cleanly on 56-program and 84-program kits without selecting BMS programs.
+        // Non-BMS layouts still plan cleanly on 59-program and 88-program kits without selecting BMS programs.
         let fp8 = text(1, 0, Some(40), false, 4096, 1, GqaRowServingLayout::Fp8);
         for kit_core in [&core_56, &core_84] {
             assert!(recipe(&model, &fp8, sampled_budgets(&fp8), &expert, kit_core)?.admit().is_ok());
@@ -5700,7 +5700,7 @@ pub(crate) mod tests {
         let core_59 = core.with_bms_rht128_exports();
         let core_87 = core.with_live_and_bms_rht128_exports();
 
-        // 1. Public QwenMoe::new MUST stay fail-closed (NeedsBmsRollout) on i4mr and i8:i4mr even on 59/87 kits.
+        // 1. Public QwenMoe::new MUST stay fail-closed (NeedsBmsRollout) on i4mr and i8:i4mr even on 62/91 kits.
         for rotated in [GqaRowServingLayout::I4mr, GqaRowServingLayout::I8I4mr] {
             let s = text(1, 0, Some(40), false, 4096, 1, rotated);
             let err = recipe(&model, &s, sampled_budgets(&s), &expert, &core_59).err()
@@ -5737,7 +5737,7 @@ pub(crate) mod tests {
             .unwrap_or_else(|| panic!("expected BmsKernelsNotExported, got {missing_err:#}"));
         assert_eq!((missing.family, missing.key, missing.choice), ("qwen4_moe", "GQA_KV_CACHE", "i4mr"));
 
-        // 3. 59-program and 87-program kits admit i4mr privately with exact 5,120 B RHT-128 sign tables,
+        // 3. 62-program and 91-program kits admit i4mr privately with exact 5,120 B RHT-128 sign tables,
         //    other_bytes == 0, load-only pinned staging, and reused base i4m sealers.
         let want_i4mr = crate::families::qwen4::bms_programs("qwen4moe", GqaRowServingLayout::I4mr);
         assert_eq!(want_i4mr, vec![
@@ -5789,7 +5789,7 @@ pub(crate) mod tests {
         }
         assert_eq!(total_signs, 5_120);
 
-        // 5. FP8 on 59/87 kits selects zero i4mr or bms programs and charges 0 B RHT-128.
+        // 5. FP8 on 62/91 kits selects zero i4mr or bms programs and charges 0 B RHT-128.
         let fp8 = text(1, 0, Some(40), false, 4096, 1, GqaRowServingLayout::Fp8);
         for kit_core in [&core_59, &core_87] {
             let solved_fp8 = recipe(&model, &fp8, sampled_budgets(&fp8), &expert, kit_core)?.admit()?;

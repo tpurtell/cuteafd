@@ -383,6 +383,28 @@ impl<'a> Whole<'a> {
         }
     }
 
+    /// Whether the backend leaves BF16 routed sums that [`Self::enqueue`] adds to the
+    /// shared output with one `bf16(routed + shared)` launch, so a caller may fuse that add.
+    pub(crate) fn routed_bf16(&self) -> bool { matches!(self.add, WholeCombine::Bf16(_)) }
+
+    /// [`Self::enqueue`] without the shared add: the backend's BF16 routed sums of
+    /// `rows` rows, which the caller adds as `bf16(routed + shared)` (#552 stage 3).
+    /// # Safety
+    /// As [`Self::enqueue`]; the returned rows stay valid on `stream` until the next
+    /// enqueue on this owner, and the caller consumes them before then.
+    pub(crate) unsafe fn enqueue_routed(&self, layer: usize, rows: usize, input: ExpertInput,
+        routes: Routes, stream: *mut c_void, abort: &mut dyn FnMut()) -> Result<CuteafdDeviceBuffer> {
+        ensure!(rows > 0 && rows <= self.max_rows && self.layers.binary_search(&layer).is_ok(),
+            "whole routed submission outside admitted extent");
+        ensure!(self.routed_bf16(), "whole routed sums are not BF16; use enqueue");
+        let bytes = rows.checked_mul(self.hidden).and_then(|count| count.checked_mul(2))
+            .context("whole routed output extent")?;
+        let mut backend = self.backend.try_borrow_mut()?;
+        // SAFETY: forwarded caller obligations; the caller's add consumes the output in stream order.
+        unsafe { backend.enqueue(layer, rows, input, routes, stream, abort)?; }
+        Ok(CuteafdDeviceBuffer { ptr: backend.output(), bytes, device_id: self.device, flags: 0 })
+    }
+
     /// # Safety
     /// Input, routes, shared and output are live on this device's serialized stream.
     /// Shared/output are disjoint from backend storage and retained through completion.

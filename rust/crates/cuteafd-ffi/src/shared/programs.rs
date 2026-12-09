@@ -3490,6 +3490,28 @@ impl NativeLibrary {
         Ok(())
     }
 
+    /// [`Self::router_select_softmax_warp`] (`round_bf16`) of FoldScores' logits, folded from the Qwen4
+    /// MoE split-K router partials (`[splits, part_rows, experts]` FP32) inside the same launch
+    /// (`cuteafd_router_fold_select_softmax_warp`, #552 stage 3).
+    ///
+    /// # Safety
+    /// `partials` holds `splits * part_rows * experts` FP32 values; otherwise as
+    /// [`Self::router_select_softmax`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn router_fold_select_softmax_warp(&self, partials: *const c_void, splits: usize, part_rows: usize,
+        ids: *mut c_void, routing: *mut c_void, rows: usize, experts: usize, topk: usize, route_scale: f32,
+        stream: *mut c_void) -> Result<()> {
+        type Select = unsafe extern "C" fn(*const c_void, i32, i32, *mut c_void, *mut c_void, i32, i32, i32, f32,
+            *mut c_void) -> i32;
+        let select = *unsafe { self.lib.get::<Select>(b"cuteafd_router_fold_select_softmax_warp") }?;
+        let status = unsafe {
+            select(partials, i32::try_from(splits)?, i32::try_from(part_rows)?, ids, routing, i32::try_from(rows)?,
+                i32::try_from(experts)?, i32::try_from(topk)?, route_scale, stream)
+        };
+        if status != 0 { return Err(crate::memory_ledger::capture_failure(anyhow::anyhow!("fused fold softmax router select failed with {status}"))); }
+        Ok(())
+    }
+
     /// Zero-waste `*live_rows_ptr` variant of [`Self::router_select_softmax`].
     ///
     /// # Safety
