@@ -1844,9 +1844,19 @@ fi
 if [[ "$family" == ergo && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=off; fi
 if [[ "$family" == inkling2_mini && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dflash2; fi
 if [[ "$family" == lfm3 && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=off; fi
-# Qwen resolves auto only after expert admission, not from configured inventory.
-if [[ "$family" == qwen4 && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=auto; fi
-if [[ "$family" == qwen4_moe && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=off; fi
+# Qwen resolves auto in the planner: dense Qwen4 after expert admission, Qwen4 MoE to
+# native MTP when the checkpoint ships MTP layers (otherwise off).
+if [[ ( "$family" == qwen4 || "$family" == qwen4_moe ) && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=auto; fi
+# Qwen4 MoE's qualified layout (one RTX coordinator, no Spark experts) defaults to its fastest
+# drafter by delivered tokens, the external DFlash2 (#551). It takes neither BMS KV pages nor a
+# second coordinator, so those layouts keep the planner's automatic choice.
+if [[ "$family" == qwen4_moe && "$speculator" == auto && ${#RELEASE_COORDINATOR_GPU_INDICES[@]} == 1 &&
+      "$ranks" == 0 && "$kv_cache" != *i4m* ]]; then
+  speculator=dflash2
+  echo "note: Qwen4 MoE on 1 RTX with no Spark experts drafts with DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2); SPECULATOR=mtp or off overrides it" >&2
+fi
+[[ "$family:$speculator" != qwen4_moe:dflash2 || ( ${#RELEASE_COORDINATOR_GPU_INDICES[@]} == 1 && "$kv_cache" != *i4m* ) ]] ||
+  release_die "SPECULATOR=dflash2 needs Qwen4 MoE on 1 RTX without BMS GQA_KV_CACHE; use SPECULATOR=mtp or off"
 if [[ "$family" == hy4_flash && ( -z "$speculator" || "$speculator" == auto ) ]]; then
   speculator=off
   if python3 -c 'import json,sys; n=json.load(open(sys.argv[1])).get("dfly_num_hidden_layers"); sys.exit(type(n) is not int or n != 5)' "$snapshot/$selected_config"; then
@@ -1906,7 +1916,7 @@ if [[ -z "$speculator" ]]; then
 fi
 case "$family:$speculator" in
   ernie55_flash:dspark|minimax_m3:dspark|inkling2:dspark|inkling2_mini:dspark|inkling2_mini:dflash2|hy4_flash:dfly2|hy4:dfly2) ;;
-  qwen4:mtp|qwen4:auto|qwen4_moe:mtp|qwen4_moe:dflash2) ;;
+  qwen4:mtp|qwen4:auto|qwen4_moe:mtp|qwen4_moe:auto|qwen4_moe:dflash2) ;;
   glm5:dspark) [[ "$checkpoint_family" == mistral_large4 ]] ||
     { echo "SPECULATOR=dspark does not apply to $family" >&2; exit 2; } ;; # The MTP layer's experts stay local even with Spark backbone experts.
   *:off|qwen3_5:dspark|qwen3_5:mtp|glm5:dflash2|glm5_flash:dflash2|glm5_flash:dspark|mimo_v2:dflash2|mimo_v2:mtp|kimi_k3:dflash2|kimi_k3:dspark|step5:mtp|muse_spark:dflash2|deepseek_v4:dspark) ;;

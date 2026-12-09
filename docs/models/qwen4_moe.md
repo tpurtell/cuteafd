@@ -57,8 +57,9 @@ recipe is a separate wide-TP experiment, not a v9 card target. No
 configuration here bypasses the Planned runtime status or the normal
 readiness/placement checks.
 
-**External DFlash2 drafter (#551, opt-in):** `SPECULATOR=dflash2` on
-1× RTX serves `RadixArk/Qwen4-35B-A3B-Dflash2` (pinned revision
+**External DFlash2 drafter (#551, the default on 1× RTX with no Spark
+experts):** unset or `SPECULATOR=auto` on that layout, or an explicit
+`SPECULATOR=dflash2`, serves `RadixArk/Qwen4-35B-A3B-Dflash2` (pinned revision
 `162f0a55c9d0649a91eaf7d4514df15f6c5c95c8`) beside the target instead of
 native MTP. Its body runs in the checkpoint's BF16 through seven
 `draft_bf16` projection programs in the Qwen4 MoE coordinator program kit; a
@@ -72,7 +73,12 @@ FP8 context ring per sequence, and proposes seven tokens a block through
 the target's embedding and BF16 head; the target verifies every token. A
 restored prefix starts the drafter's context empty at the restored
 frontier. It is refused with 2× RTX, BMS KV, or native MTP in the same
-launch. `SPECULATOR=auto` does not select it. With exact-row decode
+launch; `SPECULATOR=mtp` or `off` overrides the default, and 2× RTX,
+Spark-expert and BMS KV launches keep the planner's automatic choice.
+Measured on 1× RTX PRO 6000 (three interleaved rounds, 2026-12-10, not a
+quiet-window qualification): 299.2 tok/s at C1 and 1204 at C8, against
+168.2 and 832.5 for native MTP and 94.3 and 557.6 with speculation off.
+With exact-row decode
 graphs, a speculative step keeps every row count up to eight and only
 multiples of four above, dropping the deepest draft rows, so concurrent
 blocks reuse a bounded set of captured graphs.
