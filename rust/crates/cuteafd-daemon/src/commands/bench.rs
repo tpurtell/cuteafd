@@ -533,6 +533,30 @@ mod tests {
         }
     }
 
+    /// Review #1463: MiniMax's resolved non-default `gqa-kv-cache` (the BMS pages) replaces the
+    /// captured CLI record, keeping its default, while an unrelated captured setting and its
+    /// default are untouched.
+    #[test]
+    fn minimax_publishes_resolved_bms_kv_and_keeps_unrelated_settings() {
+        for kv in ["i4m", "i8:i4m"] {
+            let argv = ["cuteafd", "serve-minimax", "--snapshot", "/s", "--native-lib", "/l", "--gqa-kv-cache", kv];
+            let matches = crate::cli::Cli::command().try_get_matches_from(argv).unwrap();
+            let mut context = serve_context(&matches, None).unwrap().unwrap();
+            let before = context.settings.iter().find(|s| s.name == "decode-graph-buckets").cloned().unwrap();
+            assert_eq!((before.default.as_deref(), before.source.as_str()), (Some("auto"), "default"));
+            let crate::cli::Commands::ServeMinimax(args) = <crate::cli::Cli as clap::Parser>::try_parse_from(argv).unwrap().command
+                else { unreachable!() };
+            crate::families::minimax_m3::serve::resolved_settings(&args, 64).apply(&mut context);
+            let kv_settings = context.settings.iter().filter(|s| s.name == "gqa-kv-cache").collect::<Vec<_>>();
+            assert_eq!(kv_settings.len(), 1, "{kv}: one gqa-kv-cache record");
+            assert_eq!((kv_settings[0].value.as_deref(), kv_settings[0].default.as_deref(), kv_settings[0].source.as_str()),
+                (Some(kv), Some("fp8"), "resolved"), "{kv}");
+            let after = context.settings.iter().find(|s| s.name == "decode-graph-buckets").unwrap();
+            assert_eq!((after.value.as_deref(), after.default.as_deref(), after.source.as_str()),
+                (before.value.as_deref(), Some("auto"), "default"));
+        }
+    }
+
     #[test]
     fn derived_cli_requests_are_not_effective_runtime_values() {
         let matches = crate::cli::Cli::command().try_get_matches_from([

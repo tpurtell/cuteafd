@@ -88,6 +88,17 @@ impl ServeArgs {
     }
 }
 
+/// The settings MiniMax serve resolves at startup, among them its effective `gqa-kv-cache`; they
+/// amend the serve context `commands::bench::capture` recorded.
+pub(crate) fn resolved_settings(args: &ServeArgs, decode_rows: impl ToString) -> cuteafd_bench::context::ResolvedSettings {
+    cuteafd_bench::context::ResolvedSettings::default().value("max-sequences", args.max_sequences)
+        .value("decode-rows", decode_rows)
+        .value("prefill-packing", format!("{:?}", args.prefill_packing).to_lowercase())
+        .value("draft-mode", if args.dspark { "adaptive" } else { "no speculation" })
+        .value("dspark", args.dspark).value("expert-usage", args.expert_usage)
+        .value("gqa-kv-cache", args.kv_layout.format())
+}
+
 pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
     args.kv_layout.require_serving()?;
     use crate::shared::qwen::scheduler::{self, Backend};
@@ -111,12 +122,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
     // option with its source, among them `gqa-kv-cache`), never replace it.
     cuteafd_bench::context::set_family("minimax_m3");
     cuteafd_bench::context::set_thinking_off(false);
-    cuteafd_bench::context::ResolvedSettings::default().value("max-sequences", args.max_sequences)
-        .value("decode-rows", decode_rows)
-        .value("prefill-packing", format!("{:?}", args.prefill_packing).to_lowercase())
-        .value("draft-mode", if args.dspark { "adaptive" } else { "no speculation" })
-        .value("dspark",args.dspark).value("expert-usage", args.expert_usage)
-        .value("gqa-kv-cache", args.kv_layout.format()).publish();
+    resolved_settings(&args, decode_rows).publish();
     args.prefix.resolve_entries(usize::from(args.max_sequences));
     let prefill = args.prefill()?;
     let api = args.api.load()?;
