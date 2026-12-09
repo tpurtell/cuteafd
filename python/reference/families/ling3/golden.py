@@ -16,7 +16,7 @@ from families import hy4_common
 from families.ling3 import model, sources, vision
 
 
-def expected_source_identity(swiglu_mode=sources.DEFAULT_SWIGLU_LIMIT_MODE):
+def expected_source_identity(numerics=sources.Numerics()):
     return {
         "checkpoint": sources.CHECKPOINT,
         "revision": sources.REVISION,
@@ -27,7 +27,7 @@ def expected_source_identity(swiglu_mode=sources.DEFAULT_SWIGLU_LIMIT_MODE):
         "vllm_files": sources.VLLM_FILES,
         "sglang_revision": sources.SGLANG_REVISION,
         "sglang_files": sources.SGLANG_FILES,
-        "swiglu_limit_mode": swiglu_mode,
+        "numerics": numerics.as_dict(),
         "common_sha256": layer_major.digest(hy4_common.__file__),
         "model_sha256": layer_major.digest(model.__file__),
         "golden_sha256": layer_major.digest(__file__),
@@ -49,26 +49,24 @@ class Family:
     name = "ling3"
     compare_official_head = True
 
-    def __init__(self, snapshot, device, *, swiglu_mode=sources.DEFAULT_SWIGLU_LIMIT_MODE):
+    def __init__(self, snapshot, device, *, numerics=sources.Numerics()):
         snapshot = Path(snapshot)
         if (snapshot.name != sources.REVISION
                 or layer_major.digest(snapshot / "config.json") != sources.CONFIG_SHA256
                 or layer_major.digest(snapshot / "model.safetensors.index.json") != sources.INDEX_SHA256):
             raise ValueError("Ling-3.2-flash oracle requires the pinned official FP8 snapshot")
-        if swiglu_mode not in sources.SWIGLU_LIMIT_MODES:
-            raise ValueError(f"unknown SwiGLU limit mode {swiglu_mode!r}")
         self.config = model.load_config(snapshot)
         self.layers = self.config.num_hidden_layers
         self.checkpoint = model.Checkpoint(snapshot, device)
         self.device = self.checkpoint.device
-        self.swiglu_mode = swiglu_mode
+        self.numerics = numerics
         self.outer = None
 
     configure = staticmethod(model.configure_f32)
     observe = staticmethod(layer_major.no_observation)
 
     def provenance(self):
-        return expected_source_identity(self.swiglu_mode)
+        return expected_source_identity(self.numerics)
 
     def tensors(self, index):
         return model.tensor_contract(self.config, index)
@@ -149,7 +147,7 @@ class Family:
 
     def forward(self, module, index, hidden, carry):
         result = model.layer_forward(hidden[0], module["weights"], self.config, index,
-                                     swiglu_mode=self.swiglu_mode).unsqueeze(0)
+                                     numerics=self.numerics).unsqueeze(0)
         return result, carry, tuple(carry)
 
     def load_final(self):
@@ -171,7 +169,7 @@ class Family:
             "reference": "Independent Ling-3.2-flash layer-major IEEE F32 text reference",
             "source_identity_provider": "families.ling3.golden",
             "root_arithmetic": sources.ROOT_ARITHMETIC,
-            "open_decisions": {"swiglu_limit_mode": self.swiglu_mode,
+            "open_decisions": {"numerics": self.numerics.as_dict(),
                                "frozen_by": "L1b #514 authentic tensor comparison"},
         }
 
@@ -182,15 +180,15 @@ def main():
     parser.add_argument("--windows", type=Path)
     parser.add_argument("--out", type=Path)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
-    parser.add_argument("--swiglu-limit", choices=sources.SWIGLU_LIMIT_MODES, default=sources.DEFAULT_SWIGLU_LIMIT_MODE,
-                        help="D2 switch: 'vllm' clamps layers 64-71 as vLLM/SGLang do; 'none' as the HF remote code")
+    parser.add_argument("--numerics", action="append", default=[], metavar="KEY=VALUE",
+                        help="override one sources.Numerics switch (repeatable), e.g. swiglu_limit=none, kda_beta=bf16")
     parser.add_argument("--wait-shards", type=int, default=0, help="seconds to wait for a layer's shards")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check-only", action="store_true")
     mode.add_argument("--pilot-layers", type=int, choices=(2,))
     a = parser.parse_args()
 
-    family = Family(a.snapshot, "cpu" if a.check_only else a.device, swiglu_mode=a.swiglu_limit)
+    family = Family(a.snapshot, "cpu" if a.check_only else a.device, numerics=sources.Numerics.parse(a.numerics))
     if a.check_only:
         print(f"Native Ling-3.2-flash headers: {family.check_all()} indexed tensors", flush=True)
         return

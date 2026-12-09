@@ -2,8 +2,9 @@
 
 Zero engine imports, no upstream code imported or run. Arithmetic and line references are in
 ``sources.SEMANTICS``; the two open numerical questions are explicit switches:
-``swiglu_mode`` (D2, ``sources.SWIGLU_LIMIT_MODES``) and the media position ``mode`` (D3,
-``sources.POSITION_MODES``), both frozen later by L1b (#514).
+``numerics`` (``sources.Numerics``: D2 and the L1b-1..L1b-10 questions of the attention audit, each
+defaulting to the upstream modeling code with a file:line citation) and the media position ``mode``
+(D3, ``sources.POSITION_MODES``), all frozen later by L1b (#514).
 
 Weights: FP8 E4M3 tensors carry 128x128 FP32 ``weight_scale_inv`` blocks and are dequantized to
 F32 here; BF16 and F32 tensors are used as stored. Which form a tensor has is read from the
@@ -30,13 +31,17 @@ from families.hy4_common import (
     Checkpoint as _BaseCheckpoint,
     configure_f32,
     native_routes,
+    inverse_rms,
     norm,
     rotate,
+    rotate_split_half,
     rotate_tail,
     routing_scores,
     tiled_sink_attention,
 )
-from families.ling3.sources import DEFAULT_SWIGLU_LIMIT_MODE, POSITION_MODES, SWIGLU_LIMIT_MODES
+from families.ling3.sources import NUMERICS_DOC, POSITION_MODES, Numerics
+
+DEFAULT_NUMERICS = Numerics()
 
 OUTER_NAMES = ("model.word_embeddings.weight", "model.norm.weight", "lm_head.weight")
 MTP_NAMES = ("enorm.weight", "hnorm.weight", "eh_proj.weight", "final_layernorm.weight")
@@ -116,8 +121,9 @@ class Config:
 
     def swiglu_limits(self, index: int, mode: str) -> tuple[float | None, float | None]:
         """(routed, shared) limits for one layer; vLLM's rule: 0, None or out of range means no clamp."""
-        if mode not in SWIGLU_LIMIT_MODES:
-            raise ValueError(f"unknown SwiGLU limit mode {mode!r}; expected one of {SWIGLU_LIMIT_MODES}")
+        modes = NUMERICS_DOC["swiglu_limit"][1]
+        if mode not in modes:
+            raise ValueError(f"unknown SwiGLU limit mode {mode!r}; expected one of {modes}")
         if mode == "none":
             return None, None
 
@@ -415,9 +421,11 @@ def mrope_positions(mode: str, token_types, image_grids=(), video_grids=(), merg
     return function(token_types, image_grids, video_grids, merge)
 
 
-def mrope_axes(c: Config) -> list[int]:
-    """Position axis (0 T, 1 H, 2 W) of each frequency slot in the video_rope layout."""
+def mrope_axes(c: Config, layout: str = DEFAULT_NUMERICS.mrope_layout) -> list[int]:
+    """Position axis (0 T, 1 H, 2 W) of each frequency slot (``Numerics.mrope_layout``)."""
     t, hgt, wid = c.mrope_section
+    if layout == "sections":
+        return [0] * t + [1] * hgt + [2] * wid
     return [1 if k % 2 == 0 else 2 for k in range(hgt + wid)] + [0] * t
 
 
@@ -427,13 +435,25 @@ def inv_freq(c: Config) -> torch.Tensor:
     return 1.0 / (float(c.rope_theta) ** (torch.arange(0, dim, 2, dtype=torch.int64).float() / dim))
 
 
-def mrope_phase(positions: torch.Tensor, c: Config) -> tuple[torch.Tensor, torch.Tensor]:
-    """Interleaved (GPT-J) cos/sin ``[T, 1, 64]``: pair (2k, 2k+1) rotates by slot k's axis position."""
+def mrope_phase(positions: torch.Tensor, c: Config, numerics: Numerics = DEFAULT_NUMERICS):
+    """cos/sin ``[T, 1, 64]``. Interleaved (GPT-J): pair (2k, 2k+1) rotates by slot k's axis position;
+    ``rope_pairing="half"``: pair (k, k + 32)."""
     if positions.ndim == 1:
         positions = positions.expand(3, -1)
-    axes = torch.tensor(mrope_axes(c), device=positions.device)
+    axes = torch.tensor(mrope_axes(c, numerics.mrope_layout), device=positions.device)
     freq = positions[axes].transpose(0, 1).float() * inv_freq(c).to(positions.device)
+    if numerics.rope_pairing == "half":
+        return tuple(f(freq).repeat(1, 2).unsqueeze(1) for f in (torch.cos, torch.sin))
     return tuple(f(freq).repeat_interleave(2, dim=-1).unsqueeze(1) for f in (torch.cos, torch.sin))
+
+
+def bf16(x: torch.Tensor) -> torch.Tensor:
+    """Round an F32 value to BF16 and back (one explicit rounding point)."""
+    return x.to(torch.bfloat16).float()
+
+
+def _round(x: torch.Tensor, choice: str) -> torch.Tensor:
+    return bf16(x) if choice == "bf16" else x
 
 
 # --- operators ------------------------------------------------------------------------------------
@@ -510,53 +530,86 @@ def kda_chunked(q, k, v, g, beta, state=None, chunk: int = KDA_CHUNK):
     return o, s
 
 
-def kda_inputs(x, w, c, state=None):
+def kda_decay(raw_g, dt_bias, a_log, c, numerics: Numerics = DEFAULT_NUMERICS):
+    """Per-channel log decay ``[T, H, D]`` (``Numerics.kda_gate``)."""
+    if numerics.kda_gate == "lower_bound":
+        return kda_log_decay(raw_g, dt_bias, a_log, c.kda_lower_bound)
+    return -a_log.float().exp()[:, None] * F.softplus(raw_g + dt_bias)
+
+
+def kda_inputs(x, w, c, state=None, numerics: Numerics = DEFAULT_NUMERICS):
     """KDA operator inputs: (q, k, v, g, beta, conv tails); q is L2-normalized and scaled."""
     p, heads, dim = "attention.", c.num_attention_heads, c.head_dim
     tails = state["conv"] if state else (None, None, None)
     q, tq = short_conv(linear(x, w[p + "q_proj.weight"]), w[p + "q_conv1d.weight"], tails[0])
     k, tk = short_conv(linear(x, w[p + "k_proj.weight"]), w[p + "k_conv1d.weight"], tails[1])
     v, tv = short_conv(linear(x, w[p + "v_proj.weight"]), w[p + "v_conv1d.weight"], tails[2])
-    q, k, v = (t.reshape(len(x), heads, dim) for t in (q, k, v))
+    q, k, v = (_round(t, numerics.kda_conv_round).reshape(len(x), heads, dim) for t in (q, k, v))
     raw_g = linear(x, w[p + "f_proj.weight"]).reshape(len(x), heads, dim)
-    g = kda_log_decay(raw_g, w[p + "dt_bias"].reshape(heads, dim), w[p + "A_log"], c.kda_lower_bound)
-    beta = kda_beta(linear(x, w[p + "b_proj.weight"]))
-    q = l2_normalize(q) * dim ** -0.5
-    return q, l2_normalize(k), v, g, beta, (tq, tk, tv)
+    g = kda_decay(raw_g, w[p + "dt_bias"].reshape(heads, dim), w[p + "A_log"], c, numerics)
+    beta = _round(kda_beta(linear(x, w[p + "b_proj.weight"])), numerics.kda_beta)
+    q = l2_normalize(q, numerics.kda_l2_eps) * dim ** -0.5
+    return q, l2_normalize(k, numerics.kda_l2_eps), v, g, beta, (tq, tk, tv)
 
 
-def kda_attention(x, w, c, state=None, *, recurrent=False):
-    """One KDA block: returns (output ``[T, hidden]``, state {"recurrent": [H, K, V], "conv": tails})."""
+def kda_output(o, x, w, c, numerics: Numerics = DEFAULT_NUMERICS):
+    """FusedRMSNormGated(o_norm) with the full-rank output gate, then o_proj."""
     p, heads, dim = "attention.", c.num_attention_heads, c.head_dim
-    q, k, v, g, beta, tails = kda_inputs(x, w, c, state)
+    eps = c.rms_norm_eps if numerics.kda_onorm_eps == "config" else numerics.kda_onorm_eps
+    gate = linear(x, w[p + "g_proj.weight"]).reshape(len(x), heads, dim)
+    gate = gate.sigmoid() if numerics.kda_onorm_gate == "sigmoid" else F.silu(gate)
+    o = norm(o, w[p + "o_norm.weight"], eps) * gate
+    return linear(o.reshape(len(x), heads * dim), w[p + "o_proj.weight"])
+
+
+def kda_attention(x, w, c, state=None, *, recurrent=False, numerics: Numerics = DEFAULT_NUMERICS):
+    """One KDA block: returns (output ``[T, hidden]``, state {"recurrent": [H, K, V], "conv": tails})."""
+    q, k, v, g, beta, tails = kda_inputs(x, w, c, state, numerics)
     kernel = kda_recurrent if recurrent else kda_chunked
     o, s = kernel(q, k, v, g, beta, state["recurrent"] if state else None)
-    gate = linear(x, w[p + "g_proj.weight"]).reshape(len(x), heads, dim)
-    o = norm(o, w[p + "o_norm.weight"], c.rms_norm_eps) * gate.sigmoid()
-    return linear(o.reshape(len(x), heads * dim), w[p + "o_proj.weight"]), {"recurrent": s, "conv": tails}
+    return kda_output(o, x, w, c, numerics), {"recurrent": s, "conv": tails}
 
 
-def mla_qkv(x, w, c, cos, sin):
-    """Gated MLA q, k, v ``[T, H, *]`` after interleaved M-RoPE, and the head gate ``[T, H, 1]``.
+def latent_norm(x, weight, eps, numerics: Numerics = DEFAULT_NUMERICS):
+    """q_a/kv_a RMSNorm; ``mla_norm_round="bf16"`` rounds the normalized value before the weight (HF L175)."""
+    if numerics.mla_norm_round == "bf16":
+        return weight * bf16(x * inverse_rms(x, eps))
+    return norm(x, weight, eps)
 
-    RoPE pairs stay interleaved (HF de-interleaves both q and k first; scores are identical)."""
+
+def mla_qkv(x, w, c, cos, sin, gate_input=None, numerics: Numerics = DEFAULT_NUMERICS):
+    """Gated MLA q, k, v ``[T, H, *]`` after M-RoPE, and the head gate ``[T, H, 1]``.
+
+    Interleaved pairs stay interleaved (HF de-interleaves both q and k first; scores are identical).
+    ``gate_input`` defaults to ``x`` (``Numerics.mla_gate_input``)."""
     p, heads, eps = "attention.", c.num_attention_heads, c.rms_norm_eps
-    q = linear(norm(linear(x, w[p + "q_a_proj.weight"]), w[p + "q_a_layernorm.weight"], eps), w[p + "q_b_proj.weight"])
-    q = rotate_tail(q.reshape(len(x), heads, c.qk_head_dim), cos, sin)
+    turn = rotate if numerics.rope_pairing == "interleaved" else rotate_split_half
+    q = linear(latent_norm(linear(x, w[p + "q_a_proj.weight"]), w[p + "q_a_layernorm.weight"], eps, numerics),
+               w[p + "q_b_proj.weight"])
+    q = rotate_tail(q.reshape(len(x), heads, c.qk_head_dim), cos, sin, rotate_fn=turn)
     latent, k_rope = linear(x, w[p + "kv_a_proj_with_mqa.weight"]).split([c.kv_lora_rank, c.qk_rope_head_dim], -1)
-    kv = linear(norm(latent, w[p + "kv_a_layernorm.weight"], eps), w[p + "kv_b_proj.weight"])
+    kv = linear(latent_norm(latent, w[p + "kv_a_layernorm.weight"], eps, numerics), w[p + "kv_b_proj.weight"])
     k_nope, v = kv.reshape(len(x), heads, c.qk_nope_head_dim + c.v_head_dim).split(
         [c.qk_nope_head_dim, c.v_head_dim], -1)
-    k = torch.cat((k_nope, rotate(k_rope[:, None], cos, sin).expand(-1, heads, -1)), dim=-1)
-    gate = linear(x, w[p + "g_proj.weight"]).sigmoid()[:, :, None]
-    return q, k, v, gate
+    k = torch.cat((k_nope, turn(k_rope[:, None], cos, sin).expand(-1, heads, -1)), dim=-1)
+    gate = linear(x if gate_input is None else gate_input, w[p + "g_proj.weight"]).sigmoid()
+    return q, k, v, _round(gate, numerics.mla_gate_round)[:, :, None]
 
 
-def mla_attention(x, w, c, positions):
-    q, k, v, gate = mla_qkv(x, w, c, *mrope_phase(positions, c))
+def mla_softmax_scale(c, numerics: Numerics = DEFAULT_NUMERICS) -> float:
+    if numerics.mla_softmax_scale == "qk_head_dim":
+        return c.qk_head_dim ** -0.5
+    return float(numerics.mla_softmax_scale)
+
+
+def mla_attention(x, w, c, positions, residual=None, numerics: Numerics = DEFAULT_NUMERICS):
+    """Gated MLA block output; ``residual`` (the pre-norm hidden) feeds the gate only when
+    ``Numerics.mla_gate_input == "residual"``."""
+    gate_input = residual if numerics.mla_gate_input == "residual" else x
+    q, k, v, gate = mla_qkv(x, w, c, *mrope_phase(positions, c, numerics), gate_input, numerics)
     # No attention sink: a -inf sink column is an exact zero in the shared tiled softmax.
     sink = torch.full((c.num_attention_heads, 1, 1), float("-inf"), device=x.device)
-    out = tiled_sink_attention(q, k, v, gate, sink, c.qk_head_dim ** -0.5)
+    out = tiled_sink_attention(q, k, v, gate, sink, mla_softmax_scale(c, numerics))
     return linear(out, w["attention.dense.weight"])
 
 
@@ -586,34 +639,34 @@ def routed_experts(x, ids, probs, experts, c, limit):
     return routed
 
 
-def moe(x, w, c, index, swiglu_mode=DEFAULT_SWIGLU_LIMIT_MODE):
-    routed_limit, shared_limit = c.swiglu_limits(index, swiglu_mode)
+def moe(x, w, c, index, numerics: Numerics = DEFAULT_NUMERICS):
+    routed_limit, shared_limit = c.swiglu_limits(index, numerics.swiglu_limit)
     ids, probs = route(x, w, c)
     return routed_experts(x, ids, probs, w["experts"], c, routed_limit) + mlp(x, w, "mlp.shared_experts.", shared_limit)
 
 
-def block_forward(hidden, w, c, index, positions=None, *, swiglu_mode=DEFAULT_SWIGLU_LIMIT_MODE, kda_state=None):
+def block_forward(hidden, w, c, index, positions=None, *, numerics: Numerics = DEFAULT_NUMERICS, kda_state=None):
     """Pre-norm residual block (decoder layer body; also the MTP layer's body). Returns (hidden, KDA state)."""
     if positions is None:
         positions = text_positions(len(hidden), device=hidden.device)
     x = norm(hidden, w["input_layernorm.weight"], c.rms_norm_eps)
     state = None
     if c.is_mla(index):
-        attended = mla_attention(x, w, c, positions)
+        attended = mla_attention(x, w, c, positions, hidden, numerics)
     else:
-        attended, state = kda_attention(x, w, c, kda_state)
+        attended, state = kda_attention(x, w, c, kda_state, numerics=numerics)
     hidden = hidden + attended
     x = norm(hidden, w["post_attention_layernorm.weight"], c.rms_norm_eps)
     if c.is_moe(index):
-        return hidden + moe(x, w, c, index, swiglu_mode), state
+        return hidden + moe(x, w, c, index, numerics), state
     return hidden + mlp(x, w, "mlp."), state
 
 
-def layer_forward(hidden, w, c, index, positions=None, *, swiglu_mode=DEFAULT_SWIGLU_LIMIT_MODE):
+def layer_forward(hidden, w, c, index, positions=None, *, numerics: Numerics = DEFAULT_NUMERICS):
     """One decoder layer ``[T, hidden] -> [T, hidden]`` from a zero KDA state."""
     if index >= c.num_hidden_layers:
         raise ValueError("layer_forward runs decoder layers; use mtp_forward for the MTP layer")
-    return block_forward(hidden, w, c, index, positions, swiglu_mode=swiglu_mode)[0]
+    return block_forward(hidden, w, c, index, positions, numerics=numerics)[0]
 
 
 def final_hidden(hidden, outer, c):
@@ -627,16 +680,18 @@ def lm_head_logits(features, outer, *, to_cpu=False):
     return torch.cat([chunk.cpu() for chunk in chunks] if to_cpu else chunks, dim=0)
 
 
-def mtp_forward(main_features, next_tokens, w, outer, c, positions=None, *,
-                swiglu_mode=DEFAULT_SWIGLU_LIMIT_MODE):
-    """NextN layer 72 for a teacher-forced sequence: row t sees ``model.norm`` output t and token t + 1.
+def mtp_forward(main_hidden, next_tokens, w, outer, c, positions=None, *, numerics: Numerics = DEFAULT_NUMERICS):
+    """NextN layer 72 for a teacher-forced sequence: row t sees the target's hidden t and token t + 1.
 
-    Returns (features after ``final_layernorm`` ``[T, hidden]``, logits ``[T, vocab]``)."""
+    ``main_hidden`` is the last decoder layer's output; ``Numerics.mtp_main_hidden`` selects whether
+    ``model.norm`` is applied first. Returns (features after ``final_layernorm``, logits)."""
     eps = c.rms_norm_eps
-    embedded = F.embedding(torch.as_tensor(next_tokens, device=main_features.device), outer[OUTER_NAMES[0]])
-    mixed = torch.cat((norm(embedded, w["enorm.weight"], eps), norm(main_features, w["hnorm.weight"], eps)), -1)
-    hidden, _ = block_forward(linear(mixed, w["eh_proj.weight"]), w, c, c.mtp_index, positions,
-                              swiglu_mode=swiglu_mode)
+    if numerics.mtp_main_hidden == "final_norm":
+        main_hidden = final_hidden(main_hidden, outer, c)
+    embedded = F.embedding(torch.as_tensor(next_tokens, device=main_hidden.device), outer[OUTER_NAMES[0]])
+    parts = (norm(embedded, w["enorm.weight"], eps), norm(main_hidden, w["hnorm.weight"], eps))
+    mixed = torch.cat(parts if numerics.mtp_concat == "embed_first" else parts[::-1], -1)
+    hidden, _ = block_forward(linear(mixed, w["eh_proj.weight"]), w, c, c.mtp_index, positions, numerics=numerics)
     features = norm(hidden, w["final_layernorm.weight"], eps)
     return features, lm_head_logits(features, outer)
 
@@ -647,9 +702,9 @@ def load_config(snapshot) -> Config:
 
 
 __all__ = [
-    "BLOCK", "Checkpoint", "Config", "DictExpertStore", "FP8ExpertStore", "KDA_CHUNK", "MTP_NAMES", "OUTER_NAMES",
+    "BLOCK", "Checkpoint", "Config", "DEFAULT_NUMERICS", "DictExpertStore", "FP8ExpertStore", "KDA_CHUNK", "MTP_NAMES", "OUTER_NAMES",
     "ROWS", "block_forward", "configure_f32", "contract_bytes", "dequant_fp8", "final_hidden", "hf_mrope_positions",
-    "inv_freq", "kda_attention", "kda_chunked", "kda_inputs", "kda_recurrent", "layer_forward", "linear",
+    "inv_freq", "kda_attention", "kda_decay", "kda_output", "latent_norm", "mla_softmax_scale", "kda_chunked", "kda_inputs", "kda_recurrent", "layer_forward", "linear",
     "lm_head_logits", "load_config", "mla_attention", "mla_qkv", "mlp", "moe", "mrope_axes", "mrope_phase",
     "mrope_positions", "mtp_forward", "route", "routed_experts", "short_conv", "swiglu", "tensor_contract",
     "text_positions", "vllm_mrope_positions",
