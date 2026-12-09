@@ -62,6 +62,9 @@ pub fn validate_integer_target_records(manifest: Option<&serde_json::Value>, min
     parts: usize, decode_rows: usize, global: cuteafd_core::GqaRowServingLayout,
     swa: cuteafd_core::GqaRowServingLayout) -> anyhow::Result<()> {
     execution::validate_swa_format(swa)?;
+    if swa == cuteafd_core::GqaRowServingLayout::Fp8 {
+        validate_fp8_swa_target_records(manifest, mini, parts, decode_rows)?;
+    }
     if let Some(layout) = global.bms_layout() {
         // Native records may be present before page owners/commit/prefix wiring
         // lands. Diagnose the exact absent/corrupt records first, but never
@@ -103,6 +106,62 @@ pub fn validate_integer_target_records(manifest: Option<&serde_json::Value>, min
     }
     for name in required {
         anyhow::ensure!(seen.contains(name.as_str()), "{family}: missing selected integer target export {name}");
+    }
+    Ok(())
+}
+
+/// The private FP8 ring has independently selected readers and shares only
+/// the existing FP8 packers with global pages. Mini binds both decode caps.
+pub fn fp8_swa_target_names(mini: bool, parts: usize, decode_rows: usize) -> anyhow::Result<Vec<String>> {
+    anyhow::ensure!(parts == 1 || (!mini && parts == 2), "Inkling FP8 SWA supports Small TP1/TP2 and Mini TP1");
+    anyhow::ensure!((1..=128).contains(&decode_rows), "Inkling FP8 SWA decode capacity outside native range");
+    let family = if mini { "inkling2_mini" } else { "inkling2" };
+    let suffix = if parts == 2 { "_tp2" } else { "" };
+    let cap = execution::replay_capacity(decode_rows);
+    let mut names = vec![
+        format!("{family}_kv_pack_fp8_bf16_v2{suffix}"),
+        format!("{family}_kv_pack_fp8_f32_v2{suffix}"),
+        format!("{family}_local_attention_prefill_fp8_v2_m4096{suffix}"),
+        format!("{family}_local_attention_decode_fp8_v2_m{cap}{suffix}"),
+    ];
+    if mini && cap == 128 { names.push(format!("{family}_local_attention_decode_fp8_v2_m64")); }
+    Ok(names)
+}
+
+pub fn validate_fp8_swa_target_records(manifest: Option<&serde_json::Value>, mini: bool,
+    parts: usize, decode_rows: usize) -> anyhow::Result<()> {
+    let names = fp8_swa_target_names(mini, parts, decode_rows)?;
+    let entries = manifest.and_then(|m|m["programs"].as_array())
+        .ok_or_else(||anyhow::anyhow!("Inkling FP8 SWA qualification requires a native program manifest"))?;
+    for name in &names {
+        let mut candidates = entries.iter().filter(|entry|entry["name"] == name.as_str());
+        let entry = candidates.next().ok_or_else(||anyhow::anyhow!("missing selected FP8 SWA export {name}"))?;
+        anyhow::ensure!(candidates.next().is_none(), "duplicate selected FP8 SWA export {name}");
+        cuteafd_ffi::inkling2::records::validate_fp8_swa_entry(name, entry)?;
+    }
+    Ok(())
+}
+
+/// Check the manifest against the actually attached native program table
+/// before any candidate owners are allocated. The raw check also covers the
+/// shared FP8 packer ABI (legacy global packers do not require this extra check).
+pub fn require_fp8_swa_linked_programs(manifest: &serde_json::Value,
+    programs: &cuteafd_ffi::programs::Programs<'_>, mini: bool, parts: usize, decode_rows: usize) -> anyhow::Result<()> {
+    validate_fp8_swa_target_records(Some(manifest), mini, parts, decode_rows)?;
+    let entries = manifest["programs"].as_array().expect("validated manifest");
+    for name in fp8_swa_target_names(mini, parts, decode_rows)? {
+        let entry = entries.iter().find(|entry|entry["name"] == name.as_str()).expect("validated entry");
+        let spec = programs.spec(&name)?;
+        let pointers = entry["pointers"].as_array().expect("validated pointers");
+        let scalars = entry["scalars"].as_array().expect("validated scalars");
+        let scratch = entry["scratch_bytes_at_capacity"].as_object().expect("validated scratch");
+        anyhow::ensure!(spec.name == name && spec.geometry == entry["geometry"]
+            && entry["capacity_rows"].as_u64() == Some(u64::from(spec.capacity_rows))
+            && spec.pointers.iter().map(String::as_str).eq(pointers.iter().map(|p|p["name"].as_str().expect("validated name")))
+            && spec.scalar_kinds.len() == scalars.len() && spec.scalar_kinds.iter().all(|&kind|kind == b'i')
+            && spec.scratch.len() == scratch.len()
+            && spec.scratch.iter().all(|(key,&bytes)|scratch.get(key).and_then(serde_json::Value::as_u64)==Some(bytes)),
+            "Inkling FP8 SWA selected native role differs for {name}");
     }
     Ok(())
 }
@@ -166,6 +225,63 @@ pub fn selected_draft_program(name: &str, recurrent: Option<(cuteafd_core::GqaPl
 mod program_selection_tests {
     use super::*;
     use cuteafd_core::{GqaPlaneKvLayout, GqaRowServingLayout as Layout, PhysicalKvLayout};
+
+    #[test]
+    fn fp8_swa_candidate_compiler_records_fail_closed_and_preserve_global_i8() -> anyhow::Result<()> {
+        // 9 readers from #524 CPU AOT SM120, 6 FP8 packers + 15 unchanged
+        // i8 global controls from the actual installed B6 manifest (same pin as Wave4 source).
+        let manifest: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/inkling2_fp8_swa_records.json"))?;
+        let records = manifest["programs"].as_array().unwrap();
+        assert_eq!(records.len(), 30);
+        assert_eq!((DEFAULT_KV,DEFAULT_SWA_KV),(Layout::I8,Layout::I8));
+        for (mini,parts) in [(false,1),(false,2),(true,1)] {
+            for rows in [64,128] {
+                let names = fp8_swa_target_names(mini,parts,rows)?;
+                assert_eq!(names.len(), if mini && rows == 128 { 5 } else { 4 });
+                validate_fp8_swa_target_records(Some(&manifest),mini,parts,rows)?;
+                // FP8 legacy global cannot hide missing local entries, and the
+                // shipping i8 global records remain independently selected.
+                validate_integer_target_records(Some(&manifest),mini,parts,rows,Layout::Fp8,Layout::Fp8)?;
+                validate_integer_target_records(Some(&manifest),mini,parts,rows,Layout::I8,Layout::Fp8)?;
+                assert!(validate_integer_target_records(None,mini,parts,rows,Layout::Fp8,Layout::Fp8).is_err());
+                for (idx, entry) in records.iter().enumerate() {
+                    let name = entry["name"].as_str().unwrap();
+                    let selected = names.iter().any(|n|n==name);
+                    let candidate = name.contains("_fp8_");
+                    if candidate {
+                        assert_eq!(selected_target_program(name,mini,parts,rows,Layout::I8,Layout::Fp8),selected);
+                        assert!(!selected_target_program(name,mini,parts,rows,Layout::I8,Layout::I8));
+                    }
+                    let mut missing = manifest.clone();
+                    missing["programs"].as_array_mut().unwrap().remove(idx);
+                    assert_eq!(validate_fp8_swa_target_records(Some(&missing),mini,parts,rows).is_err(),selected);
+                    if selected {
+                        let mut duplicate=manifest.clone();
+                        duplicate["programs"].as_array_mut().unwrap().push(entry.clone());
+                        assert!(validate_fp8_swa_target_records(Some(&duplicate),mini,parts,rows).is_err());
+                        for field in ["cache_abi","kv_format","record_bytes","scale_offset","max_rows","heads"] {
+                            let mut bad=entry.clone();bad["geometry"][field]="corrupt".into();
+                            assert!(cuteafd_ffi::inkling2::records::validate_fp8_swa_entry(name,&bad).is_err(),"{name} {field}");
+                        }
+                        for field in ["name","shape","role","dtype"] {
+                            let mut bad=entry.clone();bad["pointers"][1][field]="corrupt".into();
+                            assert!(cuteafd_ffi::inkling2::records::validate_fp8_swa_entry(name,&bad).is_err(),"{name} {field}");
+                        }
+                        let mut bad=entry.clone();bad["scalars"][0]["type"]="int64".into();
+                        assert!(cuteafd_ffi::inkling2::records::validate_fp8_swa_entry(name,&bad).is_err());
+                        let mut bad=entry.clone();bad["scratch_bytes_at_capacity"]["scratch"]=2048.into();
+                        assert!(cuteafd_ffi::inkling2::records::validate_fp8_swa_entry(name,&bad).is_err());
+                    }
+                }
+                assert!(cuteafd_core::require_p3d_row_serving(
+                    if mini { "inkling2_mini" } else { "inkling2" },Layout::I8,Some(Layout::Fp8)).is_err());
+            }
+        }
+        assert!(fp8_swa_target_names(true,2,64).is_err());
+        assert!(fp8_swa_target_names(false,1,129).is_err());
+        Ok(())
+    }
 
     #[test]
     fn bms_targets_are_not_admitted_by_existing_k1_exports() -> anyhow::Result<()> {

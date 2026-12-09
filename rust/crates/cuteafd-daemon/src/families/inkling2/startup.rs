@@ -24,6 +24,7 @@ pub(crate) struct Options<'a> {
     pub pool_tokens: Option<u64>,
     pub kv_format: cuteafd_core::GqaRowServingLayout,
     pub swa_format: cuteafd_core::GqaRowServingLayout,
+    pub(crate) qualify_fp8_swa: bool,
     pub drafter:Option<cuteafd_core::GqaPlaneKvLayout>,
     pub onboard: Onboard,
     pub prefix: &'a PrefixArgs,
@@ -49,7 +50,7 @@ pub(crate) struct Prepared<'a> {
 }
 
 fn validate(options: &Options<'_>, cfg: &Inkling2Config) -> Result<()> {
-    cuteafd_core::require_p3d_row_serving("inkling2", options.kv_format, Some(options.swa_format))?;
+    crate::families::inkling2::validate_startup_swa("inkling2", options.kv_format, options.swa_format, options.qualify_fp8_swa)?;
     ensure!(options.device >= 0 && (2..=8).contains(&options.peers.len()),
         "Inkling distributed startup requires 2..8 Spark endpoints");
     ensure!(options.peers.iter().collect::<std::collections::BTreeSet<_>>().len() == options.peers.len(),
@@ -112,6 +113,7 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
     let bms_layout=bms_revision.map(|_|bms_plan::guard(options.kv_format,options.decode_graphs,
         options.drafter.is_some(),options.vision.vision)).transpose()?;
     if let Some(layout)=bms_layout {
+        ensure!(!options.qualify_fp8_swa, "FP8 SWA qualification is independent of BMS");
         ensure!(std::ptr::eq(library,programs.library()),"Inkling BMS library/program role mismatch");
         validate(&Options{kv_format:bms_plan::base_format(layout)?,..options},cfg)?;
     } else {validate(&options,cfg)?;}
@@ -134,6 +136,10 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
     }).transpose()?;
     let devices = std::iter::once(options.device).chain(peers).collect::<Vec<_>>();
     let gpus = devices.len();
+    if options.qualify_fp8_swa {
+        ensure!(std::ptr::eq(library,programs.library()), "Small FP8 SWA library/program role mismatch");
+        cuteafd_loader::families::inkling2::require_fp8_swa_linked_programs(&manifest, programs, false, gpus, options.decode_rows as usize)?;
+    }
     let bms_prototype=bms_layout.map(|layout|CandidateAdmission::small(cfg,gpus,layout,options.swa_format,
         bms_plan::shape(options.sequences,if options.context_tokens==0 {cfg.max_position as u64} else {options.context_tokens},
             options.decode_rows,options.prefill,0,1)?)).transpose()?;
@@ -202,7 +208,7 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
     let request = FactsRequest { target_pool_tokens: None, vision: options.vision.vision,
         vision_replicas: options.vision.vision_replicas,
         media_cache_bytes: options.vision.media_cache_bytes, kv_format: options.kv_format, swa_format: options.swa_format, drafter: options.drafter.map(|kv_cache|cuteafd_loader::families::inkling2::draft::Selection{
-        kv_cache,sms:library.sm_count().unwrap_or(1) as usize}), checkpoint, catalog: &catalog, cfg, manifest_path: Some(options.manifest), manifest: Some(manifest),
+        kv_cache,sms:library.sm_count().unwrap_or(1) as usize}), checkpoint, catalog: &catalog, cfg, manifest_path: Some(options.manifest), manifest: Some(manifest.clone()),
         coordinator: Coordinator::Measured { samples, loaded_code: vec![0; gpus] }, attention: AttentionPlacement::Heads,
         spark_ranks: options.peers.len(), spark_bytes: cuteafd_loader::serving_capacity::spark_memory::runtime_bytes(&options.peers.iter().map(ToString::to_string).collect::<Vec<_>>())?.into_iter().max().unwrap_or(0),
         prefill: options.prefill, decode_graphs: options.decode_graphs, decode_rows: options.decode_rows, context_tokens: options.context_tokens, pool_tokens: options.pool_tokens,
@@ -225,9 +231,12 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
     } else {
         let mut inputs = gather_with_weights(&request, selected_weights)?;
         cuteafd_loader::serving_capacity::spark_memory::apply_rank_budgets(&mut inputs.budgets,&spark_bytes)?;
-        let admitted = inputs.admit(inkling2::request(inputs.context, options.pool_tokens, options.onboard,
+        let placement_request = inkling2::request(inputs.context, options.pool_tokens, options.onboard,
             options.prefill, cuteafd_loader::placement::planner::Operation::Serving,
-            inputs.resident_weight_limit, request.replies))?;
+            inputs.resident_weight_limit, request.replies);
+        let admitted = if options.qualify_fp8_swa {
+            inputs.admit_fp8_swa_candidate(placement_request, &manifest, programs)?
+        } else { inputs.admit(placement_request)? };
         (inputs,admitted,None)
     };
     let sampled_free = runtime.gpus.iter().map(|gpu| gpu.free_bytes).collect::<Vec<_>>();
@@ -462,7 +471,13 @@ mod tests {
         assert!(source.contains("gather_with_weights(&request, selected_weights)"));
         assert!(source.find("programs.load_matching(|name| names.contains(name))").unwrap()
             < source.find("Coordinator::Measured { samples").unwrap());
-        assert!(source.contains("inputs.admit(inkling2::request("));
+        assert!(source.contains("let placement_request = inkling2::request("));
+        assert!(source.contains("inputs.admit(placement_request)?"));
+        assert!(source.contains("inputs.admit_fp8_swa_candidate(placement_request, &manifest, programs)?"));
+        // Qualification is separate from ordinary admission and its selected
+        // native role is checked before PreWeight profiling or allocations.
+        assert!(source.find("require_fp8_swa_linked_programs(&manifest, programs").unwrap()
+            < source.find("RuntimeInventory::measure(").unwrap());
         assert!(!source.contains("ready_tx"));
         assert!(!source.contains("TargetWeights::load"));
         assert!(source.contains("SparkAdmission::plan_view("));
