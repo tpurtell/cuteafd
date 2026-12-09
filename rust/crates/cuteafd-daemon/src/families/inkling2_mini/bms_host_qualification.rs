@@ -33,13 +33,13 @@ pub(super) enum Observation {
     HostRestored(Vec<PageBytes>),
 }
 
-fn semantic_bytes(cut: usize, logical: usize) -> Result<usize> {
+pub(super) fn semantic_bytes(cut: usize, logical: usize) -> Result<usize> {
     ensure!(cut > 0 && cut <= CONTEXT && logical < cut.div_ceil(PAGE_ROWS),
         "G9 logical page outside committed prefix");
     Ok(if logical < cut / PAGE_ROWS { PLANE_BYTES } else { cut % PAGE_ROWS * K1_ROW_BYTES })
 }
 
-fn geometry(layout: FamilyLayout) -> Result<()> {
+pub(super) fn geometry(layout: FamilyLayout) -> Result<()> {
     ensure!(layout.pages == POOL_PAGES && layout.page_rows == PAGE_ROWS
         && layout.page_bytes == PLANES * PLANE_BYTES && layout.mark_bytes == MARK_BYTES
         && layout.draft_bytes == 0 && layout.draft_page_bytes == 0
@@ -151,7 +151,7 @@ pub(super) fn mapping_retired(before: &Snapshot, after_drop: &Snapshot, device: 
     Ok(())
 }
 
-fn clean_host_delta(before: &PrefixStats, after: &PrefixStats) -> Result<()> {
+pub(super) fn clean_host_delta(before: &PrefixStats, after: &PrefixStats) -> Result<()> {
     let a = before.host.context("G9 host metrics missing before")?;
     let b = after.host.context("G9 host metrics missing after")?;
     ensure!(after.marks_lost == 0 && after.host_store_skips == before.host_store_skips
