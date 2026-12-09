@@ -101,10 +101,11 @@ impl Panel {
         path: &Path,
         arm: &str,
     ) -> Result<Value> {
-        ensure!(
-            precision.tier.bars() == (self.reference.expect.top1_min, self.reference.expect.kl_max),
-            "A06 checkpoint precision differs from reviewed tier"
-        );
+        // Keep genuine checkpoint precision (including the reference-root
+        // strict override). The sealed manifest's calibrated floors are an
+        // independent gate, not permission to relabel the actual checkpoint.
+        precision.validate()?;
+
         let mut file = File::open(path)?;
         let mut rows = Vec::new();
         for p in &self.generated.positions {
@@ -128,7 +129,7 @@ impl Panel {
             "A06 generated evidence incomplete"
         );
         let run = Run {
-            schema: "cuteafd.fidelity.run/1".into(),
+            schema: "cuteafd.fidelity.run/2".into(),
             arm: arm.into(),
             checkpoint: checkpoint.into(),
             family: Some("inkling2_mini".into()),
@@ -150,7 +151,24 @@ impl Panel {
             precision: Some(precision.clone()),
             tripwire_expect: self.reference.expect.tripwires.clone(),
         };
-        Ok(json!({"verdict":verdict(&run), "generated_rows":run.score.records}))
+        let canonical = verdict(&run);
+        let expect = &self.reference.expect;
+        let trip = expect.tripwires.as_ref().context("A06 tripwires absent")?;
+        let generated = &run.score;
+        let manifest_pass = generated.top1 + 1e-12 >= expect.top1_min
+            && generated.kl.is_finite()
+            && generated.kl <= expect.kl_max
+            && generated
+                .confident_top1
+                .is_none_or(|v| v + 1e-12 >= trip.confident_top1_min)
+            && generated.top3_contained + 1e-12 >= trip.top3_min
+            && generated
+                .groups("window")
+                .values()
+                .all(|w| w.top1 + 1e-12 >= 0.80);
+        Ok(json!({"verdict":canonical, "precision":precision,
+            "manifest_verdict":{"pass":manifest_pass,"expect":expect,"per_window_top1_floor":0.80},
+            "generated_rows":run.score.records}))
     }
 }
 
@@ -345,6 +363,21 @@ fn sealed_pages(runtime: &PrivateRuntime<'_>, p: &Placement) -> Result<Vec<Vec<u
         .collect()
 }
 
+fn compare_row(left: &[u8], right: &[u8]) -> Result<(bool, f64)> {
+    ensure!(
+        !left.is_empty() && left.len() == right.len() && left.len() % 4 == 0,
+        "A06 comparison extent differs"
+    );
+    let mut max_abs = 0f64;
+    for (l, r) in left.chunks_exact(4).zip(right.chunks_exact(4)) {
+        let l = f32::from_le_bytes(l.try_into().unwrap());
+        let r = f32::from_le_bytes(r.try_into().unwrap());
+        ensure!(l.is_finite() && r.is_finite(), "A06 comparison nonfinite");
+        max_abs = max_abs.max((f64::from(l) - f64::from(r)).abs());
+    }
+    Ok((left == right, max_abs))
+}
+
 fn compare(a: &Path, b: &Path, first: usize, count: usize, b_first: usize) -> Result<Value> {
     let mut a = BufReader::new(File::open(a)?);
     let mut b = BufReader::new(File::open(b)?);
@@ -357,15 +390,11 @@ fn compare(a: &Path, b: &Path, first: usize, count: usize, b_first: usize) -> Re
     for _ in 0..count {
         a.read_exact(&mut left)?;
         b.read_exact(&mut right)?;
-        if left != right {
+        let (equal, numerical) = compare_row(&left, &right)?;
+        if !equal {
             changed += 1;
         }
-        for (l, r) in left.chunks_exact(4).zip(right.chunks_exact(4)) {
-            let l = f32::from_le_bytes(l.try_into().unwrap());
-            let r = f32::from_le_bytes(r.try_into().unwrap());
-            ensure!(l.is_finite() && r.is_finite(), "A06 comparison nonfinite");
-            max_abs = max_abs.max((f64::from(l) - f64::from(r)).abs());
-        }
+        max_abs = max_abs.max(numerical);
     }
     Ok(
         json!({"byte_equal":changed==0,"rows":count,"different_rows":changed,"max_absolute_logit_difference":max_abs}),
@@ -481,13 +510,14 @@ fn qualify(
         append(&mut runtime, panel, &mut p, ROWS, &mut rows)?;
         rows.file.flush()?;
         drop(rows);
-        let official = panel.verdict(precision, checkpoint, &unsplit, "unsplit")?;
+        let unsplit_official = panel.verdict(precision, checkpoint, &unsplit, "unsplit")?;
         std::fs::write(
             output.join("unsplit.json"),
-            serde_json::to_vec_pretty(&official)?,
+            serde_json::to_vec_pretty(&unsplit_official)?,
         )?;
         ensure!(
-            official["verdict"]["pass"] == true,
+            unsplit_official["verdict"]["pass"] == true
+                && unsplit_official["manifest_verdict"]["pass"] == true,
             "A06 official generated verdict failed"
         );
         let mut hold = false;
@@ -535,7 +565,16 @@ fn qualify(
             let matched = compare(&cold, &restored, cut, ROWS - cut, 0)?;
             let cross = compare(&unsplit, &cold, 0, ROWS, 0)?;
             let official = panel.verdict(precision, checkpoint, &cold, "matched-cold")?;
+            let delta = |metric: &str| -> Result<f64> {
+                Ok(official["verdict"]["generated"][metric]
+                    .as_f64()
+                    .context("cold generated metric")?
+                    - unsplit_official["verdict"]["generated"][metric]
+                        .as_f64()
+                        .context("unsplit generated metric")?)
+            };
             let report = json!({"cut":cut,"matched_restore":matched,"cross_shape_unsplit":cross,
+                "cross_shape_official_reference_delta":{"generated_top1":delta("top1")?,"generated_compact_kl":delta("kl")?},
                 "official_generated":official,"mark_bytes":mark.len(),"sealed_plane_pages":pages.len(),
                 "stage_bytes":stage.len(),"exact_mark_pages_and_stage":true,"exact_final_mark_and_pages":true});
             std::fs::write(
@@ -543,7 +582,9 @@ fn qualify(
                 serde_json::to_vec_pretty(&report)?,
             )?;
             ensure!(
-                matched["byte_equal"] == true && official["verdict"]["pass"] == true,
+                matched["byte_equal"] == true
+                    && official["verdict"]["pass"] == true
+                    && official["manifest_verdict"]["pass"] == true,
                 "A06 strict matched restore or official generated verdict failed"
             );
             if cut == 1536 {
@@ -641,5 +682,25 @@ fn exact_seal_schedule_spans_reviewed_boundaries() -> Result<()> {
             assert_eq!(sealed, (0..31).collect::<Vec<_>>());
         }
     }
+    Ok(())
+}
+
+// Byte-comparator unit test, not a numerical model/reference fixture.
+#[test]
+fn byte_comparison_never_substitutes_numerical_equality() -> Result<()> {
+    assert_eq!(
+        compare_row(&1f32.to_le_bytes(), &1f32.to_le_bytes())?,
+        (true, 0.)
+    );
+    assert_eq!(
+        compare_row(&0f32.to_le_bytes(), &(-0f32).to_le_bytes())?,
+        (false, 0.)
+    );
+    assert_eq!(
+        compare_row(&1f32.to_le_bytes(), &2f32.to_le_bytes())?,
+        (false, 1.)
+    );
+    assert!(compare_row(&f32::NAN.to_le_bytes(), &1f32.to_le_bytes()).is_err());
+    assert!(compare_row(&1f32.to_le_bytes(), &[1, 2]).is_err());
     Ok(())
 }
