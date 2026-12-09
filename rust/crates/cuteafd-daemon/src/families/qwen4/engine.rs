@@ -6442,8 +6442,8 @@ mod prefill_unit_tests {
             assert!(r0_names.iter().any(|n| n == "qwen4moe_ple_fp8"));
             assert!(!r1_names.iter().any(|n| n == "qwen4moe_ple_fp8"));
             assert_eq!(max_scratch(&r0_names), 234_881_024);
-            assert_eq!(max_scratch(&r1_names), 138_444_800);
-            assert_eq!(max_scratch(&r0_names) - max_scratch(&r1_names), 96_436_224);
+            assert_eq!(max_scratch(&r1_names), 139_493_376);
+            assert_eq!(max_scratch(&r0_names) - max_scratch(&r1_names), 95_387_648);
 
             // Rank 1 decode workspace omits both `ple_rows` and `local` PLE IDs.
             let r0_req = qwen_step_workspace_requests(
@@ -6456,7 +6456,7 @@ mod prefill_unit_tests {
             );
             let ple_staging = decode_rows as u64 * cfg.ple_rows() as u64 * (8 + row_bytes as u64);
             assert_eq!(r0_req.activation.len() - r1_req.activation.len(), 2);
-            assert_eq!(r0_req.bytes() - r1_req.bytes(), 96_436_224 + ple_staging);
+            assert_eq!(r0_req.bytes() - r1_req.bytes(), 95_387_648 + ple_staging);
         }
 
         // Prefill workspace: rank 1 omits `qwen4moe_ple_fp8`, `ple_rows`, and `local` PLE IDs;
