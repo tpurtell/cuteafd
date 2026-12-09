@@ -559,6 +559,29 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
     }
 }
 impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
+    /// The serving drafter (`ergo-golden --draft-oracle` drives it directly).
+    pub(super) fn drafter(&self) -> Option<&(dyn Drafter + 'a)> {
+        self.drafter.as_deref()
+    }
+
+    /// One draft step of at most the admitted draft batch over Ergo's
+    /// embedding input and its own vocabulary head.
+    pub(super) fn draft_once(&self, drafter: &(dyn Drafter + 'a), rows: &[DraftSeq])
+        -> Result<Vec<crate::shared::speculation::dflash::Draft>> {
+        ensure!(rows.len() <= draft_batch(self.shape.slots), "Ergo draft step of {} sequences exceeds the admitted \
+            draft batch {}", rows.len(), draft_batch(self.shape.slots));
+        self.submit(|e| {
+            let e = &*e;
+            drafter.draft(
+                rows,
+                &|ids, dst, stream| e.draft_input(ids, dst, stream),
+                TargetHead::Launch(Box::new(|hidden, logits, rows, stream| {
+                    e.draft_head(hidden, logits, rows, stream)
+                })),
+            )
+        })
+    }
+
     /// Draft steps chunked at the admitted draft batch `min(CONCURRENCY, 16)`,
     /// each over Ergo's embedding input and its own vocabulary head.
     fn draft_steps(
@@ -594,16 +617,7 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let drafts = self.submit(|e| {
-                let e = &*e;
-                drafter.draft(
-                    &rows,
-                    &|ids, dst, stream| e.draft_input(ids, dst, stream),
-                    TargetHead::Launch(Box::new(|hidden, logits, rows, stream| {
-                        e.draft_head(hidden, logits, rows, stream)
-                    })),
-                )
-            })?;
+            let drafts = self.draft_once(drafter, &rows)?;
             ensure!(drafts.len() == chunk.len(), "Ergo draft step returned {} of {} sequences",
                 drafts.len(), chunk.len());
             for (&(index, depth), draft) in chunk.iter().zip(drafts) {
@@ -1464,6 +1478,14 @@ mod tests {
         fn depth(&self) -> usize {
             8
         }
+        fn append_host(&self, taps: &[u8], rows: &[ContextRow]) -> Result<()> {
+            self.0.calls.borrow_mut().push(format!("append_host {}", taps.len()));
+            self.0.appended.borrow_mut().push((0, rows.iter().map(|r| (r.tap_row, r.slot, r.position)).collect()));
+            Ok(())
+        }
+        fn last_hidden(&self, sequences: usize) -> Result<Vec<u8>> {
+            Ok(vec![0; sequences * 8 * 2])
+        }
     }
     /// Tap owners are told apart by pointer: 1 is decode, 100 + w prefill wave w.
     struct Drafted<'a> {
@@ -1656,4 +1678,20 @@ mod tests {
         })
     }
 
+    /// `ergo-golden --draft-oracle` drives the serving drafter through `draft_once`,
+    /// which refuses more sequences than the admitted draft batch.
+    #[test]
+    fn draft_once_is_the_serving_step_and_keeps_the_admitted_batch() -> Result<()> {
+        with_drafted(4, |adapter, log| {
+            let drafter = adapter.drafter().context("drafted adapter")?;
+            let seq = |slot| DraftSeq { slot, anchor: 7, position: 9, valid_from: 0 };
+            let drafts = adapter.draft_once(drafter, &[seq(0), seq(1), seq(2), seq(3)])?;
+            assert_eq!(drafts.len(), 4);
+            assert_eq!(log.drafted.borrow().as_slice(), [vec![(0, 7, 9), (1, 7, 9), (2, 7, 9), (3, 7, 9)]]);
+            assert!(adapter.draft_once(drafter, &[seq(0), seq(1), seq(2), seq(3), seq(4)]).is_err());
+            drafter.append_host(&[0; 4], &[ContextRow { tap_row: 0, slot: 0, position: 0 }])?;
+            assert_eq!(log.calls.borrow().last().map(String::as_str), Some("append_host 4"));
+            Ok(())
+        })
+    }
 }

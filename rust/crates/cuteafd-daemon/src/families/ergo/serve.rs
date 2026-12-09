@@ -411,6 +411,8 @@ pub(super) struct RuntimeRequest<'a> {
     pub mark_slots: Option<usize>,
     pub device_sampling: bool,
     pub draft: Option<super::draft::DraftArgs<'a>>,
+    /// `ergo-golden --dump-taps`: also capture every tap row the drafter appends.
+    pub tap_record: Option<std::rc::Rc<super::draft::TapRecord>>,
 }
 
 #[derive(Clone, Copy)]
@@ -463,6 +465,7 @@ fn start(
             kv_cache: args.draft_kv_cache,
             fp8: args.draft_fp8,
         }),
+        tap_record: None,
     };
     with_runtime(
         input,
@@ -1070,8 +1073,18 @@ pub(super) fn with_runtime<T>(
         }))?;
     }
     let adapter = scheduler::Adapter::new(&cfg, &caches, readers, executor, shape, req.packing,
-        drafter.map(|drafter| (drafter.clone() as std::rc::Rc<dyn super::draft::Drafter + '_>,
-            super::prefix::PrefixDrafter::dspark(&drafter))))?;
+        drafter.map(|drafter| {
+            let serving = drafter.clone() as std::rc::Rc<dyn super::draft::Drafter + '_>;
+            let serving = match &req.tap_record {
+                Some(record) => std::rc::Rc::new(super::draft::Recording {
+                    inner: serving,
+                    record: record.clone(),
+                    library: &library,
+                }) as std::rc::Rc<dyn super::draft::Drafter + '_>,
+                None => serving,
+            };
+            (serving, super::prefix::PrefixDrafter::dspark(&drafter))
+        }))?;
     let _ = req.snapshot;
     body(
         &cfg,

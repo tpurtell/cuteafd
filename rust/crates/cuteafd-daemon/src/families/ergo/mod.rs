@@ -5,6 +5,7 @@ pub(crate) mod storage;
 pub(crate) mod exchange;
 pub(crate) mod scheduler;
 pub(crate) mod draft;
+pub(crate) mod tap_check;
 pub(crate) mod graphs;
 pub(crate) mod live_rows;
 pub(crate) mod ready;

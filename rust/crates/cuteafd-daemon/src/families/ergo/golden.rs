@@ -126,6 +126,30 @@ pub(crate) struct GoldenArgs {
     /// Optional output directory to save `logits.bin` and/or `fidelity.json`.
     #[arg(long, hide = true)]
     pub(crate) save_logits: Option<PathBuf>,
+    /// dSpark drafter snapshot (Amazon-FMR/Ergo-dspark) for `--dump-taps` or `--draft-oracle`.
+    #[arg(long)]
+    pub(crate) draft: Option<PathBuf>,
+    /// The drafter's paged K/V planes (`bf16`, `fp8`, `i8`); BF16 matches the reference oracle.
+    #[arg(long, default_value = "bf16", requires = "draft")]
+    pub(crate) draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
+    /// FP8 drafter body projections, as `serve-ergo --draft-fp8`.
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set, requires = "draft")]
+    pub(crate) draft_fp8: bool,
+    /// Prefill the golden window with the drafter on and write the `LayerExit` tap rows
+    /// it appended (`layerNN.bin` `[T, hidden]` BF16, `tokens.bin` i32) into DIR.
+    #[arg(long, value_name = "DIR", requires = "draft",
+        conflicts_with_all = ["resume_at", "nll", "decode", "save_logits", "draft_oracle"])]
+    pub(crate) dump_taps: Option<PathBuf>,
+    /// With `--dump-taps`: judge each tap against reference exits `layerNN.bin` of the
+    /// same tokens at the tap layer and both neighbours (`tap_check` rules); fails the run.
+    #[arg(long, value_name = "DIR", requires = "dump_taps")]
+    pub(crate) tap_reference: Option<PathBuf>,
+    /// Run the drafter alone on `--golden`'s tap rows at the pinned reference's anchors
+    /// (`drafts.bin`, `confidence.bin`, `hidden.bin`, `meta.json` in DIR); fails the run
+    /// outside the `tap_check` oracle bounds.
+    #[arg(long, value_name = "DIR", requires = "draft",
+        conflicts_with_all = ["resume_at", "nll", "decode", "save_logits"])]
+    pub(crate) draft_oracle: Option<PathBuf>,
 }
 
 impl GoldenArgs {
@@ -153,6 +177,15 @@ impl GoldenArgs {
             (self.decode || !self.resume_at.is_empty())
                 && fit::default_decode_graphs(self.devices().len(), self.peers.len())
         })
+    }
+
+    /// `--draft` loads the drafter only for `--dump-taps` or `--draft-oracle`.
+    fn validate_draft_modes(&self) -> Result<()> {
+        ensure!(
+            self.draft.is_none() || self.dump_taps.is_some() || self.draft_oracle.is_some(),
+            "ergo-golden --draft runs --dump-taps or --draft-oracle"
+        );
+        Ok(())
     }
 
     fn kv_formats(&self) -> Result<ErgoKvFormats> {
@@ -791,11 +824,149 @@ fn run_resume_check<'r, 'a>(
     Ok(())
 }
 
+/// The one golden window the drafter checks run on: a raw `tokens.bin` window,
+/// or exactly one selected published window.
+fn draft_window_tokens(source: &ReferenceSource) -> Result<&[u32]> {
+    match source {
+        ReferenceSource::Raw { tokens, .. } => Ok(tokens),
+        ReferenceSource::Published { windows, .. } => {
+            ensure!(windows.len() == 1, "drafter checks run on one window: pass --window <id>");
+            Ok(&windows[0].tokens)
+        }
+    }
+}
+
+fn read_bytes(path: &Path, bytes: usize) -> Result<Vec<u8>> {
+    let data = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    ensure!(data.len() == bytes, "{} holds {} bytes, expected {bytes}", path.display(), data.len());
+    Ok(data)
+}
+
+/// `--dump-taps`: prefill the window with the drafter on, write the tap rows it
+/// appended, and with `--tap-reference` judge them against reference exits.
+fn run_dump_taps<'r, 'a>(
+    args: &GoldenArgs,
+    cfg: &ErgoConfig,
+    adapter: &Adapter<'r, 'a, Mounted<'r, 'a>>,
+    tokens: &[u32],
+    record: &super::draft::TapRecord,
+    dir: &Path,
+) -> Result<()> {
+    let (family, mut cache) = adapter.prefix_cache(&default_prefix_args(0), 1)?;
+    let mut placement = cache
+        .admit_cold(&family, tokens.len(), tokens.len(), |pages| Placement { slot: 0, pages, len: 0 })?
+        .placement;
+    let result = adapter.prefill_slices(&mut placement, tokens, 1, cache.pool(), &mut |_, _| Ok(()));
+    let _ = adapter.cancel(&placement);
+    cache.release(&family, &placement.pages)?;
+    result?;
+    record.write(dir)?;
+    std::fs::write(dir.join("tokens.bin"), tokens.iter().flat_map(|t| t.to_le_bytes()).collect::<Vec<_>>())?;
+    println!("ergo-golden --dump-taps: {} rows x LayerExit {:?} -> {}", tokens.len(),
+        super::draft::TAP_LAYERS, dir.display());
+    let Some(reference) = &args.tap_reference else { return Ok(()) };
+    let bytes = tokens.len() * cfg.hidden * 2;
+    let ref_tokens = read_u32_bin(&reference.join("tokens.bin"))?;
+    ensure!(ref_tokens == tokens, "reference exits are not of the dumped window's tokens");
+    let exit = |layer: usize| read_bytes(&reference.join(format!("layer{layer:02}.bin")), bytes);
+    let mut failed = Vec::new();
+    for (index, &layer) in super::draft::TAP_LAYERS.iter().enumerate() {
+        let v = super::tap_check::judge_tap(layer, &record.layer(index)?, &exit(layer - 1)?, &exit(layer)?,
+            &exit(layer + 1)?)?;
+        println!("tap LayerExit({layer:2}): rel_l2 {:.4e} vs layer step {:.4e} (bound {:.4e}), cosine {:.6}: {}",
+            v.error, v.step, super::tap_check::TAP_SITE_MARGIN * v.step, v.cosine,
+            if v.pass { "PASS" } else { "FAIL" });
+        if !v.pass {
+            failed.push(layer);
+        }
+    }
+    ensure!(failed.is_empty(), "ergo-golden tap check FAIL at LayerExit {failed:?}");
+    println!("ergo-golden tap check PASS");
+    Ok(())
+}
+
+/// `--draft-oracle`: the serving drafter alone on the golden window's tap rows
+/// (rows `0..p` as context, anchor `tokens[p]`) at the reference's anchors.
+fn run_draft_oracle<'r, 'a>(
+    cfg: &ErgoConfig,
+    adapter: &Adapter<'r, 'a, Mounted<'r, 'a>>,
+    golden: &Path,
+    tokens: &[u32],
+    oracle: &Path,
+) -> Result<()> {
+    use crate::shared::speculation::dflash::{ContextRow, DraftSeq, TAP_ROWS};
+    use super::{draft::TAP_LAYERS, tap_check::{OracleScore, bf16s}};
+    let drafter = adapter.drafter().context("--draft-oracle needs --draft")?;
+    let (hidden, depth) = (cfg.hidden, drafter.depth());
+    let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(oracle.join("meta.json"))?)?;
+    let positions: Vec<usize> = meta["positions"].as_array().context("oracle meta positions")?.iter()
+        .map(|p| p.as_u64().map(|p| p as usize).context("oracle position")).collect::<Result<_>>()?;
+    ensure!(!positions.is_empty() && positions.windows(2).all(|w| w[0] < w[1])
+        && positions.last().is_some_and(|&p| p < tokens.len()), "oracle anchors must ascend inside the window");
+    let n = positions.len();
+    let words = |name: &str, count: usize| -> Result<Vec<u32>> {
+        Ok(read_bytes(&oracle.join(name), count * 4)?.chunks_exact(4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
+    };
+    let ref_drafts = words("drafts.bin", n * depth)?;
+    let ref_confidence: Vec<f32> = words("confidence.bin", n * depth)?.into_iter().map(f32::from_bits).collect();
+    let ref_hidden = bf16s(&read_bytes(&oracle.join("hidden.bin"), n * depth * hidden * 2)?);
+    let row = hidden * 2;
+    let layers = TAP_LAYERS.iter()
+        .map(|l| read_bytes(&golden.join(format!("layer{l:02}.bin")), tokens.len() * row))
+        .collect::<Result<Vec<_>>>()?;
+    let (family, mut cache) = adapter.prefix_cache(&default_prefix_args(0), 1)?;
+    let placement = cache
+        .admit_cold(&family, tokens.len(), tokens.len(), |pages| Placement { slot: 0, pages, len: 0 })?
+        .placement;
+    let mut score = OracleScore::new();
+    let result = (|| -> Result<()> {
+        let mut done = 0;
+        for (index, &position) in positions.iter().enumerate() {
+            while done < position {
+                let count = (position - done).min(TAP_ROWS);
+                let mut taps = Vec::with_capacity(count * layers.len() * row);
+                for r in done..done + count {
+                    for layer in &layers {
+                        taps.extend_from_slice(&layer[r * row..][..row]);
+                    }
+                }
+                let rows: Vec<_> = (0..count).map(|r| ContextRow { tap_row: r, slot: 0, position: done + r }).collect();
+                drafter.append_host(&taps, &rows)?;
+                done += count;
+            }
+            let seq = DraftSeq { slot: 0, anchor: tokens[position], position, valid_from: 0 };
+            let draft = adapter.draft_once(drafter, &[seq])?.remove(0);
+            let ours = bf16s(&drafter.last_hidden(1)?);
+            let span = index * depth..(index + 1) * depth;
+            let theirs = &ref_drafts[span.clone()];
+            score.record(&draft.tokens, theirs, &draft.confidence, &ref_confidence[span],
+                &ours, &ref_hidden[index * depth * hidden..][..depth * hidden]);
+            if draft.tokens != theirs {
+                println!("anchor {position}: engine {:?} reference {theirs:?}", draft.tokens);
+            }
+        }
+        Ok(())
+    })();
+    let _ = adapter.cancel(&placement);
+    cache.release(&family, &placement.pages)?;
+    result?;
+    println!("draft oracle: {n} anchors, identical drafts {}/{n}, first draft {}/{n} (min {}%), worst final-norm \
+        cosine {:.6} (min {}), confidence max error {:.4} (max {})", score.identical, score.first,
+        super::tap_check::ORACLE_FIRST_DRAFT_MIN_PERCENT, score.worst_cosine,
+        super::tap_check::ORACLE_HIDDEN_COSINE_MIN, score.confidence_error,
+        super::tap_check::ORACLE_CONFIDENCE_MAX_ERROR);
+    ensure!(score.pass(), "ergo-golden draft oracle FAIL");
+    println!("ergo-golden draft oracle PASS");
+    Ok(())
+}
+
 pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
     tokio::task::spawn_blocking(move || run_blocking(args)).await?
 }
 
 fn run_blocking(args: GoldenArgs) -> Result<()> {
+    args.validate_draft_modes()?;
     if args.check_headers {
         return check_headers_only(&args);
     }
@@ -828,6 +999,14 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
         .context("ergo-golden requires --golden <DIR> (unless --check-headers)")?;
     let source = open_reference(golden_dir, args.window.as_deref(), cfg.vocab_size)?;
 
+    let tap_record = match &args.dump_taps {
+        Some(_) => Some(std::rc::Rc::new(super::draft::TapRecord::new(
+            draft_window_tokens(&source)?.len(),
+            cfg.hidden,
+            *physical.last().context("Ergo golden has no device")?,
+        ))),
+        None => None,
+    };
     let prefill = args.prefill()?;
     let max_sequences = if args.resume_at.is_empty() { 1 } else { 2 };
     let mut prefix = default_prefix_args(if args.resume_at.is_empty() { 0 } else { 4 });
@@ -855,7 +1034,12 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
         embed_placement: args.embed_placement,
         mark_slots: Some(if args.resume_at.is_empty() { 0 } else { 4 }),
         device_sampling: false,
-        draft: None,
+        draft: args.draft.as_deref().map(|snapshot| super::draft::DraftArgs {
+            snapshot,
+            kv_cache: args.draft_kv_cache,
+            fp8: args.draft_fp8,
+        }),
+        tap_record: tap_record.clone(),
     };
 
     with_runtime(
@@ -863,6 +1047,12 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
         &req,
         |_, _, _, _, _, _, _| Ok(()),
         |cfg, adapter, library, meta, _, _, _| {
+            if let (Some(dir), Some(record)) = (&args.dump_taps, &tap_record) {
+                return run_dump_taps(&args, cfg, adapter, draft_window_tokens(&source)?, record, dir);
+            }
+            if let Some(oracle) = &args.draft_oracle {
+                return run_draft_oracle(cfg, adapter, golden_dir, draft_window_tokens(&source)?, oracle);
+            }
             if !args.resume_at.is_empty() {
                 let mut tokens = match &source {
                     ReferenceSource::Published { windows, .. } => {
@@ -952,6 +1142,38 @@ mod tests {
             ])?
             .args;
             check_headers_only(&args)?;
+        }
+        Ok(())
+    }
+
+    /// #530 §9.2a: the drafter checks' flags parse only in their own combinations.
+    #[test]
+    fn drafter_check_flags_need_a_drafter_and_exclude_scoring_modes() -> Result<()> {
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["ergo-golden", "--snapshot", "/s", "--golden", "/g"];
+            argv.extend_from_slice(extra);
+            Cmd::try_parse_from(argv).map(|cmd| cmd.args)
+        };
+        let dump = parse(&["--draft", "/d", "--dump-taps", "/t", "--tap-reference", "/r"])?;
+        assert_eq!(dump.draft_kv_cache, cuteafd_core::GqaPlaneKvLayout::Bf16);
+        assert!(!dump.draft_fp8 && dump.validate_draft_modes().is_ok());
+        let oracle = parse(&["--draft", "/d", "--draft-oracle", "/o", "--draft-kv-cache", "fp8"])?;
+        assert_eq!(oracle.draft_kv_cache, cuteafd_core::GqaPlaneKvLayout::Fp8);
+        assert!(oracle.validate_draft_modes().is_ok());
+        // A drafter alone has nothing to run.
+        assert!(parse(&["--draft", "/d"])?.validate_draft_modes().is_err());
+        assert!(parse(&[])?.validate_draft_modes().is_ok());
+        for refused in [
+            &["--dump-taps", "/t"][..],
+            &["--draft-oracle", "/o"],
+            &["--draft", "/d", "--tap-reference", "/r"],
+            &["--draft-kv-cache", "fp8"],
+            &["--draft", "/d", "--dump-taps", "/t", "--draft-oracle", "/o"],
+            &["--draft", "/d", "--dump-taps", "/t", "--nll"],
+            &["--draft", "/d", "--draft-oracle", "/o", "--resume-at", "64"],
+            &["--draft", "/d", "--draft-oracle", "/o", "--decode"],
+        ] {
+            assert!(parse(refused).is_err(), "{refused:?} must refuse");
         }
         Ok(())
     }

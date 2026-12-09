@@ -170,6 +170,11 @@ pub(crate) trait Drafter {
     fn discard(&self, slot: usize) -> Result<()>;
     /// Drafted tokens per step (every block row predicts one).
     fn depth(&self) -> usize;
+    /// Diagnostic (`ergo-golden --draft-oracle`): append host BF16 tap rows,
+    /// `[n, taps * hidden]` in checkpoint order, at `rows` (`tap_row < n`).
+    fn append_host(&self, taps: &[u8], rows: &[ContextRow]) -> Result<()>;
+    /// Diagnostic: the last draft step's final-norm rows, `[sequences * block, hidden]` BF16.
+    fn last_hidden(&self, sequences: usize) -> Result<Vec<u8>>;
 }
 
 impl Drafter for DsparkDrafter<'_> {
@@ -190,6 +195,121 @@ impl Drafter for DsparkDrafter<'_> {
     }
     fn depth(&self) -> usize {
         self.cfg.drafts()
+    }
+    fn append_host(&self, taps: &[u8], rows: &[ContextRow]) -> Result<()> {
+        let pitch = TAP_LAYERS.len() * self.cfg.hidden * 2;
+        let n = taps.len() / pitch;
+        ensure!(taps.len() == n * pitch && (1..=TAP_ROWS).contains(&n), "Ergo host taps are not [1..={TAP_ROWS}] rows");
+        ensure!(rows.iter().all(|row| row.tap_row < n), "Ergo host tap rows outside the supplied taps");
+        self.put_taps(taps)?;
+        self.update(rows)
+    }
+    fn last_hidden(&self, sequences: usize) -> Result<Vec<u8>> {
+        DsparkDrafter::last_hidden(self, sequences)
+    }
+}
+
+/// `ergo-golden --dump-taps`: every `LayerExit` tap row the drafter appends,
+/// by absolute position, read back on the tap stream before the append
+/// consumes it.
+pub(crate) struct TapRecord {
+    hidden: usize,
+    device_id: i32,
+    /// Per checkpoint tap, `[positions, hidden]` BF16.
+    layers: std::cell::RefCell<Vec<Vec<u8>>>,
+    filled: std::cell::RefCell<Vec<bool>>,
+}
+
+impl TapRecord {
+    pub(crate) fn new(positions: usize, hidden: usize, device_id: i32) -> Self {
+        Self {
+            hidden,
+            device_id,
+            layers: std::cell::RefCell::new(vec![vec![0; positions * hidden * 2]; TAP_LAYERS.len()]),
+            filled: std::cell::RefCell::new(vec![false; positions]),
+        }
+    }
+
+    /// Copy `rows` of `taps` (one tap per checkpoint layer) into the record.
+    fn capture(&self, library: &NativeLibrary, taps: &[HiddenTap], rows: &[ContextRow]) -> Result<()> {
+        ensure!(taps.len() == TAP_LAYERS.len(), "Ergo tap record takes the checkpoint's {} taps", TAP_LAYERS.len());
+        let (Some(first), Some(last)) = (rows.iter().map(|r| r.tap_row).min(), rows.iter().map(|r| r.tap_row).max())
+        else { return Ok(()) };
+        let row_bytes = self.hidden * 2;
+        let mut layers = self.layers.borrow_mut();
+        let mut filled = self.filled.borrow_mut();
+        for row in rows {
+            ensure!(row.position < filled.len(), "Ergo tap record position {} outside {}", row.position, filled.len());
+        }
+        for (tap, layer) in taps.iter().zip(layers.iter_mut()) {
+            ensure!(tap.hidden == self.hidden && tap.stride >= tap.hidden && last < tap.rows,
+                "Ergo tap record row {last} outside tap {:?} of {} rows", tap.site, tap.rows);
+            let pitch = tap.stride * 2;
+            let bytes = (last - first) * pitch + row_bytes;
+            let mut host = vec![0u8; bytes];
+            let src = Buffer {
+                ptr: tap.ptr.cast_mut().cast::<u8>().wrapping_add(first * pitch).cast(),
+                bytes,
+                device_id: self.device_id,
+                ..Buffer::default()
+            };
+            // SAFETY: the tap is a retained admitted owner whose rows were produced on
+            // `tap.stream`; the span lies inside its `rows * stride` extent.
+            unsafe { library.copy_d2h(&mut host, src, tap.stream)? };
+            for row in rows {
+                layer[row.position * row_bytes..][..row_bytes]
+                    .copy_from_slice(&host[(row.tap_row - first) * pitch..][..row_bytes]);
+            }
+        }
+        for row in rows {
+            filled[row.position] = true;
+        }
+        Ok(())
+    }
+
+    /// Tap `index`'s rows `[positions, hidden]` BF16, refusing a gap.
+    pub(crate) fn layer(&self, index: usize) -> Result<Vec<u8>> {
+        let missing = self.filled.borrow().iter().position(|filled| !filled);
+        ensure!(missing.is_none(), "Ergo tap record has no row at position {}", missing.unwrap_or(0));
+        self.layers.borrow().get(index).cloned().context("Ergo tap record index outside the checkpoint taps")
+    }
+
+    /// Writes `layerNN.bin` for each checkpoint tap (glmf-golden's tap file layout).
+    pub(crate) fn write(&self, dir: &std::path::Path) -> Result<()> {
+        std::fs::create_dir_all(dir)?;
+        for (index, layer) in TAP_LAYERS.iter().enumerate() {
+            std::fs::write(dir.join(format!("layer{layer:02}.bin")), self.layer(index)?)?;
+        }
+        Ok(())
+    }
+}
+
+/// The serving drafter with every appended tap row also captured in a [`TapRecord`].
+pub(crate) struct Recording<'d> {
+    pub inner: std::rc::Rc<dyn Drafter + 'd>,
+    pub record: std::rc::Rc<TapRecord>,
+    pub library: &'d NativeLibrary,
+}
+
+impl Drafter for Recording<'_> {
+    fn append(&self, taps: &[HiddenTap], rows: &[ContextRow]) -> Result<()> {
+        self.record.capture(self.library, taps, rows)?;
+        self.inner.append(taps, rows)
+    }
+    fn draft(&self, sequences: &[DraftSeq], input: &InputLaunch<'_>, head: TargetHead<'_>) -> Result<Vec<Draft>> {
+        self.inner.draft(sequences, input, head)
+    }
+    fn discard(&self, slot: usize) -> Result<()> {
+        self.inner.discard(slot)
+    }
+    fn depth(&self) -> usize {
+        self.inner.depth()
+    }
+    fn append_host(&self, taps: &[u8], rows: &[ContextRow]) -> Result<()> {
+        self.inner.append_host(taps, rows)
+    }
+    fn last_hidden(&self, sequences: usize) -> Result<Vec<u8>> {
+        self.inner.last_hidden(sequences)
     }
 }
 
@@ -285,6 +405,24 @@ mod tests {
         let row = mask_row(&[1.0f32, -0.0].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
         assert_eq!(row, [0x80, 0x3f, 0x00, 0x80]);
         assert!(mask_row(&[0; 3]).is_err());
+    }
+
+    #[test]
+    fn tap_record_refuses_gaps_and_writes_each_tap_layer() -> Result<()> {
+        let record = TapRecord::new(4, 8, 0);
+        assert!(record.layer(0).is_err(), "an unfilled record has gaps");
+        assert!(record.write(tempfile::tempdir()?.path()).is_err());
+        record.filled.borrow_mut()[..3].iter_mut().for_each(|f| *f = true);
+        assert!(record.layer(0).is_err(), "one missing position still refuses");
+        record.filled.borrow_mut()[3] = true;
+        assert!(record.layer(TAP_LAYERS.len()).is_err(), "index past the checkpoint taps");
+        assert_eq!(record.layer(0)?.len(), 4 * 8 * 2);
+        let dir = tempfile::tempdir()?;
+        record.write(dir.path())?;
+        for layer in TAP_LAYERS {
+            assert_eq!(std::fs::read(dir.path().join(format!("layer{layer:02}.bin")))?.len(), 64);
+        }
+        Ok(())
     }
 
     #[test]
