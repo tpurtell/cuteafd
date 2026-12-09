@@ -268,6 +268,17 @@ def test_fp8_arithmetic_helpers():
     fast = fp8.experts(store).get(1, "cpu")
     slow = tuple(uc.requantize_pow2(w) for w in store.get(1, "cpu"))
     assert all(torch.equal(a, b) for a, b in zip(fast, slow)) and not torch.equal(fast[0], store.get(1, "cpu")[0])
+    # the re-quantized copy (about 8 GB a layer on the real model) dies with its wrapper, without the collector
+    import gc
+    import weakref
+    wrapped = fp8.experts(store)
+    alive = weakref.ref(wrapped.packed)
+    gc.disable()
+    try:
+        del wrapped
+        assert alive() is None
+    finally:
+        gc.enable()
 
 
 @container

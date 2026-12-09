@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import replace
+import gc
 import json
 from pathlib import Path
 import sys
@@ -158,9 +159,19 @@ class UpstreamFp8:
         return F.linear(fp8_activations(x), requantized, bias)
 
     def experts(self, store):
-        """The layer's routed experts with re-quantized weights. A packed FP8 store is re-quantized once
-        (kept in FP8 with its new scales); other stores are re-quantized per call."""
-        emulation = self
+        """The layer's routed experts with re-quantized weights."""
+        return RequantizedExperts(store)
+
+
+class RequantizedExperts:
+    """Expert store whose matrices are re-quantized the upstream way and marked for ``UpstreamFp8``.
+
+    A packed FP8 store is re-quantized once and kept in FP8 with its new scales (about 8 GB a layer);
+    other stores are re-quantized per call. A module-level class on purpose: a class defined per call
+    is cyclic garbage that would keep both stores alive until the collector happens to run."""
+
+    def __init__(self, store):
+        self.store, self.packed = store, None
         if hasattr(store, "parts"):
             import torch
             parts = []
@@ -170,16 +181,32 @@ class UpstreamFp8:
                     new_weights[expert], new_scales[expert] = requantize_pow2_parts(
                         model.dequant_fp8(weights[expert], scales[expert]))
                 parts += [new_weights, new_scales]
-            packed = model.FP8ExpertStore(parts[0], parts[2], parts[4], parts[1], parts[3], parts[5])
+            self.packed = model.FP8ExpertStore(parts[0], parts[2], parts[4], parts[1], parts[3], parts[5])
 
-        class Store:
-            def get(self, expert, device):
-                if hasattr(store, "parts"):
-                    matrices = packed.get(expert, device)
-                else:
-                    matrices = tuple(requantize_pow2(w) for w in store.get(expert, device))
-                return tuple(emulation.register(w, already=True) for w in matrices)
-        return Store()
+    def get(self, expert, device):
+        if self.packed is not None:
+            matrices = self.packed.get(expert, device)
+        else:
+            matrices = tuple(requantize_pow2(w) for w in self.store.get(expert, device))
+        return tuple(UpstreamFp8.register(w, already=True) for w in matrices)
+
+
+class Arm:
+    """Context for one replay arm: the layer weights, with ``model.linear`` switched to upstream's FP8
+    arithmetic for the ``upstream_fp8`` arm."""
+
+    def __init__(self, runner, emulate: bool):
+        self.runner, self.emulate = runner, emulate
+
+    def __enter__(self):
+        self.previous = model.linear
+        if self.emulate:
+            model.linear = self.runner.emulation
+        return self.runner.emulated_weights if self.emulate else self.runner.weights
+
+    def __exit__(self, *exc):
+        model.linear = self.previous
+        return False
 
 
 def rotate_bf16_products(x, cos, sin):
@@ -315,21 +342,8 @@ class Runner:
         if "experts" in w:
             self.emulated_weights["experts"] = self.emulation.experts(w["experts"])
 
-    def arm(self, emulate: bool):
-        """Context for one replay arm: (weights, linear) switched to upstream's FP8 arithmetic or not."""
-        runner = self
-
-        class Arm:
-            def __enter__(self):
-                self.previous = model.linear
-                if emulate:
-                    model.linear = runner.emulation
-                return runner.emulated_weights if emulate else runner.weights
-
-            def __exit__(self, *exc):
-                model.linear = self.previous
-                return False
-        return Arm()
+    def arm(self, emulate: bool) -> Arm:
+        return Arm(self, emulate)
 
     def add(self, tap, probe, layer, variant, reference, upstream):
         return self.report.add(tap=tap, probe=probe, layer=layer, variant=variant,
@@ -783,6 +797,7 @@ def run(a) -> dict:
         runner.weights = runner.emulated_weights = runner.emulation = None
         weights.clear()
         del weights
+        gc.collect()        # a layer's expert stores are tens of GiB: never wait for the collector
         peak = ""
         if device.type == "cuda":
             torch.cuda.empty_cache()
@@ -818,6 +833,7 @@ def run(a) -> dict:
         print(f"mtp layer {layer}: {len(runner.report.rows)} rows", flush=True)
         runner.weights = runner.emulated_weights = runner.emulation = None
         del weights, outer
+        gc.collect()
 
     if a.vision and media:
         vision_weights = {name: checkpoint.weight(name) for name in vision.contract(config.vision, config.hidden_size)}
