@@ -246,6 +246,9 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         raise ValueError("a decode schedule applies to cooperative exports only")
     # Disk-loaded B12x executors omit the compiler IR required by export_to_c.
     os.environ["B12X_COMPILE_DISK_CACHE"] = "0"
+    if ling_identity is not None:
+        from b12x._lib.aot_target import describe_target
+        props = describe_target(tuple(ling_identity.compute))
     import torch
     from b12x.moe._shared.kernels.w4a16.host import route_pack_capacity
     from b12x.moe._shared.kernels.w4a16.mixed_trellis import (
@@ -266,7 +269,11 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     # Whole H128 rotation blocks on both projection axes.
     if hidden < 128 or hidden % 128 or intermediate < 128 or intermediate % 128:
         raise ValueError("EXL3 hidden and intermediate must be positive multiples of 128")
-    props = torch.cuda.get_device_properties(0)
+    if ling_identity is None:
+        props = torch.cuda.get_device_properties(0)
+    elif torch.cuda.is_initialized():
+        # The opt-in target is already configured before native imports.
+        raise RuntimeError("Ling EXL3 offline target has initialized CUDA")
     if (props.major, props.minor) not in ((12, 0), (12, 1)):
         raise ValueError("V4.1 export requires native SM120 or SM121")
     if ling_identity is not None and [props.major, props.minor] != ling_identity.compute:

@@ -9,10 +9,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import shutil
+import tempfile
 
 SCHEMA = "cuteafd.ling3-decode-class.v1"
+RECEIPT_DIR = "LING-RECEIPT"
 RECEIPT = "LING-CLASS.json"
 CLASSES = ("once0-v1", "post10-v1")
 FORMATS = ("exl3-k45-mul1", "fp8")
@@ -142,38 +146,47 @@ def export_fp8_decode(identity: LingDecodeIdentity, output: Path):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
     import _pinned_sparkinfer
     from b12x._lib.aot_target import describe_target
+    props = describe_target(tuple(identity.compute))
     from b12x.integration.cuteafd import exportable_compilation, validate_exported_header
     from package_fp8_moe_aot import bridge_source, POINTERS
-    describe_target(tuple(identity.compute))
     import torch
-    props = torch.cuda.get_device_properties(0)
     if [props.major, props.minor] != identity.compute:
         raise ValueError("Ling FP8 target does not match package role")
-    output.mkdir(parents=True, exist_ok=False)
-    stem = "fp8moe_ling3_decode"
-    with exportable_compilation():
-        program, scratch, words = compile_fp8_decode(identity)
-    program.export_to_c(str(output), stem, "cuteafd_" + stem)
-    checked = validate_exported_header(program, output / f"{stem}.h", "cuteafd_" + stem)
-    if checked["argument_count"] != POINTERS + 2:
-        raise ValueError("Ling FP8 unexpected exported header arity")
-    if (program.geometry["arithmetic_routes"] != [{"end_rows": 64, "route_id": 1}]
-            or program.geometry["weight_read_grouping"] != {"contract": "exact_grouping",
-                "segments": [{"end_rows": 64, "group_rows": 64}]}):
-        raise ValueError("Ling FP8 compile did not emit the static decode grouping")
-    programs = [dict(stem=stem, capacity=64, entry=checked["symbol"], form="auto",
-                     scratch=scratch, segmented=False, core_only=False,
-                     weight_read_grouping=program.geometry["weight_read_grouping"],
-                     arithmetic_routes=program.geometry["arithmetic_routes"])]
-    (output / "fp8moe_bridge.cc").write_text(bridge_source(programs, words))
-    manifest = dict(ling_class=identity.identity(), sparkinfer_revision=_pinned_sparkinfer.REVISION,
-                    objects=[dict(label=stem, object_sha256=digest(output / f"{stem}.o"))],
-                    native_words=words, arithmetic_routes=program.geometry["arithmetic_routes"],
-                    weight_read_grouping=program.geometry["weight_read_grouping"])
-    (output / "ling-fp8-export.json").write_text(json.dumps(manifest, indent=2) + "\n")
     if torch.cuda.is_initialized():
-        raise RuntimeError("Ling FP8 offline export initialized CUDA")
-    return manifest
+        raise RuntimeError("Ling FP8 offline target has initialized CUDA")
+    output.mkdir(parents=True, exist_ok=False)
+    try:
+        # The recorder sees final artifact paths. This directory is owned by
+        # this invocation only; failure removes only this newly created output.
+        stage = output
+        stem = "fp8moe_ling3_decode"
+        with exportable_compilation():
+            program, scratch, words = compile_fp8_decode(identity)
+        program.export_to_c(str(stage), stem, "cuteafd_" + stem)
+        checked = validate_exported_header(program, stage / f"{stem}.h", "cuteafd_" + stem)
+        if checked["argument_count"] != POINTERS + 2:
+            raise ValueError("Ling FP8 unexpected exported header arity")
+        if (program.geometry["arithmetic_routes"] != [{"end_rows": 64, "route_id": 1}]
+                or program.geometry["weight_read_grouping"] != {"contract": "exact_grouping",
+                    "segments": [{"end_rows": 64, "group_rows": 64}]}):
+            raise ValueError("Ling FP8 compile did not emit the static decode grouping")
+        programs = [dict(stem=stem, capacity=64, entry=checked["symbol"], form="auto",
+                         scratch=scratch, segmented=False, core_only=False,
+                         weight_read_grouping=program.geometry["weight_read_grouping"],
+                         arithmetic_routes=program.geometry["arithmetic_routes"])]
+        (stage / "fp8moe_bridge.cc").write_text(bridge_source(programs, words))
+        manifest = dict(ling_class=identity.identity(), sparkinfer_revision=_pinned_sparkinfer.REVISION,
+                        objects=[dict(label=stem, object_sha256=digest(stage / f"{stem}.o"))],
+                        native_words=words, arithmetic_routes=program.geometry["arithmetic_routes"],
+                        weight_read_grouping=program.geometry["weight_read_grouping"])
+        (stage / "ling-fp8-export.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        if torch.cuda.is_initialized():
+            raise RuntimeError("Ling FP8 offline export initialized CUDA")
+        validate_export_descriptor(identity, manifest)
+        return manifest
+    except BaseException:
+        shutil.rmtree(output)
+        raise
 
 
 def validate_export_descriptor(identity: LingDecodeIdentity, manifest: dict):
@@ -214,13 +227,15 @@ def seal_receipt(identity: LingDecodeIdentity, directory: Path, *, fork_revision
     adapter, the actual kernel-records capture, and the installed library.
     The trusted external receipt digest is published only after qualification.
     """
-    emitted = json.loads(export_manifest.read_bytes())
+    export_bytes = export_manifest.read_bytes()
+    emitted = json.loads(export_bytes)
     validate_export_descriptor(identity, emitted)
     if emitted.get("sparkinfer_revision") != fork_revision:
         raise ValueError("Ling exported revision differs from requested identity")
     if not re.fullmatch(r"[0-9a-f]{40}", fork_revision):
         raise ValueError("missing exact fork revision")
-    records = json.loads(program_records.read_bytes())
+    records_bytes = program_records.read_bytes()
+    records = json.loads(records_bytes)
     record = records[record_key]
     object_hash = digest(core_object)
     label = "v41_exl3_core" if identity.format == FORMATS[0] else "fp8moe_ling3_decode"
@@ -240,18 +255,26 @@ def seal_receipt(identity: LingDecodeIdentity, directory: Path, *, fork_revision
             or digest(core_object.with_suffix(".h")) != record["abi_sha256"]):
         raise ValueError("Ling kernel-records receipt does not attest actual core object")
     library = directory / identity.library
-    if not library.is_file() or library.stat().st_size <= 0:
+    library_bytes = library.read_bytes()
+    if not library_bytes:
         raise ValueError("missing linked Ling library")
     receipt = dict(schema=SCHEMA, identity=identity.identity(), fork_revision=fork_revision,
                    native_words=identity.native_words(), library=identity.library,
-                   library_sha256=digest(library), records_sha256=digest(program_records),
-                   export_manifest_sha256=digest(export_manifest), record_key=record_key, object_sha256=object_hash, cubin_sha256=cubins,
+                   library_sha256=hashlib.sha256(library_bytes).hexdigest(),
+                   records_sha256=hashlib.sha256(records_bytes).hexdigest(),
+                   export_manifest_sha256=hashlib.sha256(export_bytes).hexdigest(), record_key=record_key, object_sha256=object_hash, cubin_sha256=cubins,
                    compile_key=record["compile_key"], abi_sha256=record["abi_sha256"])
-    # Bind the actual export and kernel-records documents, not only strings
-    # copied out of them. Exclusive writes; absent final receipt fails closed.
-    for name, source in (("LING-EXPORT.json", export_manifest), ("LING-PROGRAMS.json", program_records)):
-        with (directory / name).open("xb") as output:
-            output.write(source.read_bytes())
-    with (directory / RECEIPT).open("x") as output:
-        output.write(json.dumps(receipt, sort_keys=True, indent=2) + "\n")
+    # Publish one complete envelope. The existing linked library remains
+    # outside this directory; its exact digest is verified before any query.
+    # Nonempty committed envelopes cannot be overwritten by directory rename.
+    target = directory / RECEIPT_DIR
+    if target.exists():
+        raise FileExistsError(target)
+    with tempfile.TemporaryDirectory(prefix=".ling-receipt-", dir=directory) as temporary:
+        stage = Path(temporary) / RECEIPT_DIR
+        stage.mkdir()
+        (stage / "LING-EXPORT.json").write_bytes(export_bytes)
+        (stage / "LING-PROGRAMS.json").write_bytes(records_bytes)
+        (stage / RECEIPT).write_text(json.dumps(receipt, sort_keys=True, indent=2) + "\n")
+        os.rename(stage, target)
     return receipt
