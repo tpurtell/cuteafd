@@ -7599,6 +7599,127 @@ def test_fix3_g5a_log_capture_before_teardown_health_503_body_and_internal_drain
     assert any("exceeds budget <= 500.000 ms" in v for v in sub_slow["evaluation"]["violations"])
 
 
+def test_g5a_parses_exact_fail_and_drain_tracing_output_end_to_end(tmp_path: Path):
+    """Item #570: Exact `tracing_subscriber::fmt()` output from `RemoteArenaEngine::fail_and_drain`
+    parses cleanly as `coordinator_log_metric` with exact float `drain_ms` and `terminal_health_recorded=True`."""
+    mod = load_module()
+
+    # Exact plain `tracing_subscriber::fmt().with_ansi(false)` output from `RemoteArenaEngine::fail_and_drain`.
+    exact_plain_line = (
+        "2026-12-10T15:55:22.436030Z ERROR cuteafd_transport::remote_arena::engine: "
+        "RemoteArena terminal failure drain complete drain_ms=12.345 quiescent=true "
+        "failed_drain_qps=0 unflushed_markers=0 reason=peer rank died mid-burst\n"
+    )
+    parsed_plain = mod.parse_g5a_coordinator_logs(exact_plain_line)
+    assert parsed_plain["log_drain_ms"] == 12.345
+    assert parsed_plain["terminal_health_recorded"] is True
+    assert parsed_plain["fault_log_lines_count"] == 1
+    assert parsed_plain["local_failover_observed"] is False
+
+    # Exact ANSI `tracing_subscriber::fmt().with_ansi(true)` output (unproven-quiescence timeout path).
+    exact_ansi_line = (
+        "\x1b[2m2026-12-10T15:55:22.456219Z\x1b[0m \x1b[31mERROR\x1b[0m "
+        "\x1b[2mcuteafd_transport::remote_arena::engine\x1b[0m\x1b[2m:\x1b[0m "
+        "RemoteArena terminal failure drain complete "
+        "\x1b[3mdrain_ms\x1b[0m\x1b[2m=\x1b[0m20.032 "
+        "\x1b[3mquiescent\x1b[0m\x1b[2m=\x1b[0mfalse "
+        "\x1b[3mfailed_drain_qps\x1b[0m\x1b[2m=\x1b[0m0 "
+        "\x1b[3munflushed_markers\x1b[0m\x1b[2m=\x1b[0m1 "
+        "\x1b[3mreason\x1b[0m\x1b[2m=\x1b[0msimulated unresponsive HCA "
+        "[drain: drain timeout with 1 unflushed markers and 0 residual WRs]\n"
+    )
+    parsed_ansi = mod.parse_g5a_coordinator_logs(exact_ansi_line)
+    assert parsed_ansi["log_drain_ms"] == 20.032
+    assert parsed_ansi["terminal_health_recorded"] is True
+    assert parsed_ansi["fault_log_lines_count"] == 1
+
+    # Zero-ms sub-microsecond drain formatted as `0.000` still parses as valid numeric 0.0.
+    exact_zero_line = (
+        "2026-12-10T15:55:22.436030Z ERROR cuteafd_transport::remote_arena::engine: "
+        "RemoteArena terminal failure drain complete drain_ms=0.000 quiescent=true "
+        "failed_drain_qps=0 unflushed_markers=0 reason=immediate marker flush\n"
+    )
+    parsed_zero = mod.parse_g5a_coordinator_logs(exact_zero_line)
+    assert parsed_zero["log_drain_ms"] == 0.0
+    assert parsed_zero["terminal_health_recorded"] is True
+
+    # End-to-end `run_g5_fault_stage` using REAL `engram_staging` failover line (NO `drain_ms` on
+    # failover line) paired with the exact `fail_and_drain` line -> PASS with `coordinator_log_metric`.
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+    cfg = _write_topology_config(tmp_path, name="v41-g5a-570.config", rtx_gpus=1, spark_count=4)
+    args = mod.build_parser().parse_args(
+        [
+            "--config",
+            str(cfg),
+            "--wip",
+            "agy-570-drain-metric",
+            "--stages",
+            "g5-fault",
+            "--g5-subtests",
+            "kill",
+            "--g2-prompts",
+            "2",
+            "--instance",
+            "inst-570-drain",
+            "--nonce-seed",
+            "seed-g5a-570",
+            "--output-dir",
+            str(tmp_path / "g5a-570"),
+        ]
+    )
+    plan = mod.build_qual_plan(args, session_id="sess-g5a-570", env={}, repo_root=fake_repo)
+    combined_logs = (
+        "2026-12-10T15:55:22.420000Z  WARN cuteafd_loader::families::deepseek_v41::engram_staging: "
+        "Spark RemoteArena Engram read failed mid-burst; failing over explicitly to local MappedTable\n"
+        + exact_plain_line
+    )
+
+    class _ExactClient:
+        def wait_ready(self, timeout_s: float = 10.0) -> None:
+            return None
+
+        def get_model_id(self) -> str:
+            return "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+
+        def chat_completion_greedy(self, *, model: str, messages: Any, max_tokens: int) -> dict[str, Any]:
+            return {
+                "content": "exact-reply",
+                "reasoning_content": "",
+                "ttft_s": 0.01,
+                "decode_s": 0.01,
+                "completion_tokens": 4,
+            }
+
+        def check_health(self, *, timeout: float = 5.0) -> tuple[int | None, str]:
+            return (
+                503,
+                json.dumps(
+                    {
+                        "status": "unavailable",
+                        "reason": "RemoteArena terminal failure: peer rank died mid-burst",
+                    }
+                ),
+            )
+
+    def _subproc(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        if cmd_list[:2] == ["docker", "logs"]:
+            return subprocess.CompletedProcess(cmd_list, 0, combined_logs, "")
+        return subprocess.CompletedProcess(cmd_list, 0, "ok\n", "")
+
+    tracker = mod.TeardownTracker(run_subprocess=_subproc)
+    res = mod.run_g5_fault_stage(plan, _ExactClient(), tracker, run_subprocess=_subproc)
+    sub = res["subtests"]["g5a_mid_burst_kill"]
+    assert res["verdict"] == "PASS"
+    assert sub["evaluation"]["verdict"] == "PASS"
+    assert sub["receipt"]["drain_ms"] == 12.345
+    assert sub["receipt"]["drain_ms_source"] == "coordinator_log_metric"
+    assert sub["receipt"]["log_drain_ms"] == 12.345
+    assert sub["receipt"]["terminal_health_recorded"] is True
+    assert sub["receipt"]["terminal_health_source"] == "both"
+    assert sub["receipt"]["local_failover_observed"] is True
+
+
 def test_harness_has_no_private_hostnames_or_legacy_cache_paths():
     """Committed harness and tests must avoid internal hostnames, private IPs, and legacy cache paths outside the persistent allowlist."""
     mod = load_module()

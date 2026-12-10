@@ -778,6 +778,8 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
             };
         }
 
+        let drain_started = Instant::now();
+
         // Step 1: Close the gate immediately and drop unposted pending ops.
         self.state = EngineState::Terminal {
             reason: reason.clone(),
@@ -882,6 +884,16 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
         } else {
             TerminalState::Unproven
         });
+
+        let drain_ms = drain_started.elapsed().as_secs_f64() * 1000.0;
+        tracing::error!(
+            drain_ms = format_args!("{drain_ms:.3}"),
+            quiescent,
+            failed_drain_qps,
+            unflushed_markers,
+            reason = %full_reason,
+            "RemoteArena terminal failure drain complete"
+        );
 
         // Step 6: Record process-terminal failure (`health::record_failure`).
         (self.failure_sink)(&full_reason);

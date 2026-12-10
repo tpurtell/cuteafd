@@ -1813,4 +1813,291 @@ VmFlags: rd wr mr mw me ac sd hg\n",
             Err(RemoteArenaError::Terminal { .. })
         ));
     }
+
+    #[test]
+    fn fail_and_drain_emits_structured_drain_ms_telemetry_and_preserves_408_ordering() {
+        struct CaptureWriter {
+            buf: Arc<Mutex<Vec<u8>>>,
+            trace: Option<Arc<Mutex<Vec<String>>>>,
+        }
+        impl std::io::Write for CaptureWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.buf.lock().unwrap().extend_from_slice(bytes);
+                if let Some(trace) = &self.trace {
+                    if let Ok(text) = std::str::from_utf8(bytes) {
+                        if text.contains("RemoteArena terminal failure drain complete") {
+                            trace.lock().unwrap().push("drain_log_emitted".into());
+                        }
+                    }
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        fn strip_ansi(input: &str) -> String {
+            let mut out = String::with_capacity(input.len());
+            let mut chars = input.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c == '\x1b' && chars.peek() == Some(&'[') {
+                    let _ = chars.next();
+                    for esc in chars.by_ref() {
+                        if esc.is_ascii_alphabetic() {
+                            break;
+                        }
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+            out
+        }
+
+        fn extract_drain_ms(line: &str) -> f64 {
+            let start = line
+                .find("drain_ms=")
+                .expect("line must contain drain_ms= field")
+                + "drain_ms=".len();
+            let raw = line[start..]
+                .split_whitespace()
+                .next()
+                .expect("drain_ms value missing");
+            let parts: Vec<&str> = raw.split('.').collect();
+            assert_eq!(
+                parts.len(),
+                2,
+                "drain_ms must be fixed-point decimal (no scientific notation/quotes): raw={raw:?} line={line:?}"
+            );
+            assert!(
+                !parts[0].is_empty() && parts[0].bytes().all(|b| b.is_ascii_digit()),
+                "invalid integer part in drain_ms={raw:?}"
+            );
+            assert_eq!(
+                parts[1].len(),
+                3,
+                "drain_ms must have 3 fractional digits (sub-ms precision): raw={raw:?}"
+            );
+            assert!(
+                parts[1].bytes().all(|b| b.is_ascii_digit()),
+                "invalid fractional part in drain_ms={raw:?}"
+            );
+            let parsed: f64 = raw.parse().expect("drain_ms must parse as f64");
+            assert!(
+                parsed.is_finite() && parsed >= 0.0,
+                "drain_ms must be finite and >= 0.0, got {parsed}"
+            );
+            parsed
+        }
+
+        // 1. Clean quiescent drain: verify #408 ordering (destroy_set < hold release < drain log < failure_sink),
+        //    exact tracing_subscriber::fmt() fields, and idempotency on second fail_and_drain call.
+        {
+            let mut backend = MockRemoteArenaBackend::new(4, 16, 16 * 1024, 16 * 1024);
+            backend.auto_execute_on_post = false;
+            let rkey = backend.remote_rkey();
+            let trace = Arc::clone(&backend.trace);
+            let mut engine = RemoteArenaEngine::with_failure_sink(
+                backend,
+                EngineConfig::default(),
+                test_sink(Arc::clone(&trace)),
+            )
+            .unwrap();
+
+            let hold: TransferHold = Box::new(DropRecorder {
+                label: "cancelled_hold_released".into(),
+                trace: Arc::clone(&trace),
+            });
+            let _tid = engine
+                .submit(
+                    RemoteArenaOpcode::Read,
+                    vec![TransferOp {
+                        local_region: 0,
+                        local_offset: 0,
+                        remote_offset: 0,
+                        rkey,
+                        bytes: 256,
+                    }],
+                    Some(hold),
+                )
+                .unwrap();
+
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let buf_for_writer = Arc::clone(&captured);
+            let trace_for_writer = Arc::clone(&trace);
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || CaptureWriter {
+                    buf: Arc::clone(&buf_for_writer),
+                    trace: Some(Arc::clone(&trace_for_writer)),
+                })
+                .finish();
+
+            let (err1, err2) = tracing::subscriber::with_default(subscriber, || {
+                let first = engine.fail_and_drain("peer rank died mid-burst");
+                let second = engine.fail_and_drain("duplicate call must not re-emit drain log");
+                (first, second)
+            });
+            assert!(matches!(err1, RemoteArenaError::Terminal { .. }));
+            assert!(matches!(err2, RemoteArenaError::Terminal { .. }));
+            assert_eq!(engine.terminal_state(), Some(TerminalState::Quiescent));
+
+            let events = trace.lock().unwrap().clone();
+            let destroy_pos = events.iter().position(|e| e == "destroy_set").unwrap();
+            let hold_pos = events
+                .iter()
+                .position(|e| e == "cancelled_hold_released")
+                .unwrap();
+            let log_pos = events.iter().position(|e| e == "drain_log_emitted").unwrap();
+            let sink_pos = events
+                .iter()
+                .position(|e| e.starts_with("health_record_failure:"))
+                .unwrap();
+            assert!(
+                destroy_pos < hold_pos && hold_pos < log_pos && log_pos < sink_pos,
+                "unexpected #408 event order: {events:?}"
+            );
+
+            let output = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+            let drain_lines: Vec<&str> = output
+                .lines()
+                .filter(|line| line.contains("RemoteArena terminal failure drain complete"))
+                .collect();
+            assert_eq!(
+                drain_lines.len(),
+                1,
+                "expected exactly one drain complete line (no duplicate on second call): {output:?}"
+            );
+            let line = drain_lines[0];
+            assert!(line.contains(" ERROR "), "expected ERROR level: {line:?}");
+            let drain_ms = extract_drain_ms(line);
+            assert!(drain_ms >= 0.0, "unexpected drain_ms={drain_ms}");
+            for token in [
+                "quiescent=true",
+                "failed_drain_qps=0",
+                "unflushed_markers=0",
+                "reason=peer rank died mid-burst",
+            ] {
+                assert!(line.contains(token), "missing {token:?} in {line:?}");
+            }
+            assert!(
+                line.find("drain_ms=").unwrap() < line.find("reason=").unwrap(),
+                "drain_ms must precede reason on log line: {line:?}"
+            );
+        }
+
+        // 2. Unproven-quiescence timeout drain: real elapsed drain_ms (>= 15 ms), quiescent=false,
+        //    unflushed_markers=1, failed_drain_qps=0, and ANSI-formatted output survives ANSI stripping.
+        {
+            let mut backend = MockRemoteArenaBackend::new(2, 16, 4096, 4096);
+            backend.auto_execute_on_post = false;
+            backend.push_fault(MockFault::DropMarkerFlush { qp_idx: 0 });
+            let trace = Arc::clone(&backend.trace);
+            let mut engine = RemoteArenaEngine::with_failure_sink(
+                backend,
+                EngineConfig {
+                    drain_timeout: Duration::from_millis(20),
+                    max_inflight_write_bytes: None,
+                },
+                test_sink(trace),
+            )
+            .unwrap();
+
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let buf_for_writer = Arc::clone(&captured);
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(true)
+                .with_writer(move || CaptureWriter {
+                    buf: Arc::clone(&buf_for_writer),
+                    trace: None,
+                })
+                .finish();
+
+            let err = tracing::subscriber::with_default(subscriber, || {
+                engine.fail_and_drain("simulated unresponsive HCA")
+            });
+            assert!(matches!(
+                err,
+                RemoteArenaError::DrainIncomplete {
+                    pending_markers: 1,
+                    failed_drain_qps: 0,
+                    ..
+                }
+            ));
+            assert_eq!(engine.terminal_state(), Some(TerminalState::Unproven));
+
+            let raw_output = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+            let clean = strip_ansi(&raw_output);
+            let line = clean
+                .lines()
+                .find(|l| l.contains("RemoteArena terminal failure drain complete"))
+                .expect("missing drain complete line after ANSI strip");
+            let drain_ms = extract_drain_ms(line);
+            assert!(
+                drain_ms >= 15.0,
+                "expected timeout drain_ms >= 15.0 ms, got {drain_ms} in {line:?}"
+            );
+            for token in [
+                "quiescent=false",
+                "failed_drain_qps=0",
+                "unflushed_markers=1",
+                "reason=simulated unresponsive HCA",
+            ] {
+                assert!(line.contains(token), "missing {token:?} in {line:?}");
+            }
+        }
+
+        // 3. Failed drain_qp: quiescent=false, failed_drain_qps=1, unflushed_markers=0.
+        {
+            let mut backend = MockRemoteArenaBackend::new(2, 16, 4096, 4096);
+            backend.auto_execute_on_post = false;
+            backend.push_fault(MockFault::FailDrainQp { qp_idx: 1 });
+            let trace = Arc::clone(&backend.trace);
+            let mut engine = RemoteArenaEngine::with_failure_sink(
+                backend,
+                EngineConfig::default(),
+                test_sink(trace),
+            )
+            .unwrap();
+
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let buf_for_writer = Arc::clone(&captured);
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || CaptureWriter {
+                    buf: Arc::clone(&buf_for_writer),
+                    trace: None,
+                })
+                .finish();
+
+            let err = tracing::subscriber::with_default(subscriber, || {
+                engine.fail_and_drain("drain_qp failure")
+            });
+            assert!(matches!(
+                err,
+                RemoteArenaError::DrainIncomplete {
+                    pending_markers: 0,
+                    failed_drain_qps: 1,
+                    ..
+                }
+            ));
+            assert_eq!(engine.terminal_state(), Some(TerminalState::Unproven));
+
+            let output = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+            let line = output
+                .lines()
+                .find(|l| l.contains("RemoteArena terminal failure drain complete"))
+                .expect("missing drain complete line for FailDrainQp");
+            let _ = extract_drain_ms(line);
+            for token in [
+                "quiescent=false",
+                "failed_drain_qps=1",
+                "unflushed_markers=0",
+                "reason=drain_qp failure",
+            ] {
+                assert!(line.contains(token), "missing {token:?} in {line:?}");
+            }
+        }
+    }
 }
