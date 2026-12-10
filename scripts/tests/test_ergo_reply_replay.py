@@ -45,17 +45,24 @@ spec.loader.exec_module(runner)
 class ErgoReplyReplayRunnerTests(unittest.TestCase):
     def test_required_hardware_locks_canonical_order(self) -> None:
         self.assertEqual(
-            runner.required_hardware_locks(("moa", "ostrich", "rhea", "dodo", "emu", "kiwi"), 0),
+            runner.required_hardware_locks(("moa", "ostrich", "rhea", "dodo", "emu", "kiwi"), [0]),
             ["sparks", "gpu0", "rhea", "moa"],
         )
         self.assertEqual(
-            runner.required_hardware_locks(("ostrich", "dodo", "emu", "kiwi", "rhea", "moa"), 1),
+            runner.required_hardware_locks(("ostrich", "dodo", "emu", "kiwi", "rhea", "moa"), [1]),
             ["sparks", "gpu1", "rhea", "moa"],
         )
+        # Split landing holds both GPUs, still in canonical order.
+        self.assertEqual(
+            runner.required_hardware_locks(("ostrich", "dodo", "emu", "kiwi", "rhea", "moa"), [1, 0]),
+            ["sparks", "gpu0", "gpu1", "rhea", "moa"],
+        )
         with self.assertRaises(ValueError):
-            runner.required_hardware_locks(("unknown-spark",), 0)
+            runner.required_hardware_locks(("unknown-spark",), [0])
         with self.assertRaises(ValueError):
-            runner.required_hardware_locks(("ostrich",), 2)
+            runner.required_hardware_locks(("ostrich",), [2])
+        with self.assertRaises(ValueError):
+            runner.required_hardware_locks(("ostrich",), [])
 
     def test_enclosing_lease_check_fails_closed(self) -> None:
         required = ["sparks", "gpu0", "rhea", "moa"]
@@ -287,6 +294,8 @@ class ErgoReplyReplayRunnerTests(unittest.TestCase):
         extra_args: list[str] | None = None,
         timeout_cleanup_host: str | None = None,
         nonzero_cleanup_hosts: dict[str, tuple[int, str]] | None = None,
+        locks_held: str = "sparks,gpu0",
+        hosts: str = "ostrich,dodo",
     ) -> tuple[int, list[str], list[tuple[list[str], int | None]], str]:
         executed_intakes: list[str] = []
         cleanup_calls: list[tuple[list[str], int | None]] = []
@@ -325,8 +334,9 @@ class ErgoReplyReplayRunnerTests(unittest.TestCase):
                         if host in cmd:
                             return subprocess.CompletedProcess(cmd, rc, stdout="", stderr=err_text)
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-            intake = cmd[cmd.index("--intake") + 1]
             json_out = Path(cmd[cmd.index("--json-out") + 1])
+            slug = json_out.name[len("replay-") : -len(".json")]
+            intake = next(label for label in intake_payloads if runner.arm_slug(label) == slug)
             executed_intakes.append(intake)
             payload = intake_payloads[intake]
             if isinstance(payload, Exception):
@@ -341,7 +351,7 @@ class ErgoReplyReplayRunnerTests(unittest.TestCase):
 
         argv = [
             "--hosts",
-            "ostrich,dodo",
+            hosts,
             "--intakes",
             ",".join(intake_payloads.keys()),
             "--coordinator-bin",
@@ -359,7 +369,7 @@ class ErgoReplyReplayRunnerTests(unittest.TestCase):
         stderr_buf = io.StringIO()
         stdout_buf = io.StringIO()
         with (
-            mock.patch.dict(runner.os.environ, {"PEERSWARM_LOCKS_HELD": "sparks,gpu0"}),
+            mock.patch.dict(runner.os.environ, {"PEERSWARM_LOCKS_HELD": locks_held}),
             mock.patch.object(runner.subprocess, "Popen", side_effect=fake_popen),
             mock.patch.object(runner, "wait_for_spark_listener", return_value=None),
             mock.patch.object(runner.subprocess, "run", side_effect=fake_run),
@@ -391,6 +401,256 @@ class ErgoReplyReplayRunnerTests(unittest.TestCase):
         if gate_eligible is not None:
             rep["gate_eligible"] = gate_eligible
         return rep
+
+    def test_parse_arms_devices_and_split_rules(self) -> None:
+        arms = runner.parse_arms("gpu@0,gpu@1,gpu@0+1,pinned-h2d,host", default_device=0, world=6)
+        self.assertEqual(
+            [(a.label, a.intake, a.devices) for a in arms],
+            [
+                ("gpu@0", "gpu", (0,)),
+                ("gpu@1", "gpu", (1,)),
+                ("gpu@0+1", "gpu", (0, 1)),
+                ("pinned-h2d", "pinned-h2d", (0,)),
+                ("host", "host", (0,)),
+            ],
+        )
+        self.assertEqual(arms[2].slug, "gpu-dev0+1")
+        self.assertEqual(runner.arm_slug("gpu"), "gpu")
+        # Bare intakes follow --device; duplicates collapse; case-insensitive.
+        arms = runner.parse_arms("GPU,gpu, host", default_device=1, world=6)
+        self.assertEqual([(a.label, a.devices) for a in arms], [("gpu", (1,)), ("host", (1,))])
+        self.assertEqual(runner.parse_intakes("gpu@0,gpu@0+1,host"), ["gpu", "host"])
+        for bad in (
+            "",
+            "gpu@",
+            "gpu@0+",
+            "gpu@a",
+            "gpu@2",
+            "gpu@0+0",
+            "gpu@-1",
+            "host@0+1",
+            "pinned-h2d@0+1",
+            "dma@0",
+        ):
+            with self.assertRaises(ValueError, msg=f"expected rejection for `{bad}`"):
+                runner.parse_arms(bad, default_device=0, world=6)
+        with self.assertRaises(ValueError):
+            runner.parse_arms("gpu@0+1", default_device=0, world=3)
+        with self.assertRaises(ValueError):
+            runner.parse_arms("gpu", default_device=2, world=6)
+
+    def test_dry_run_dual_gpu_plan_splits_ranks_and_holds_both_gpus(self) -> None:
+        argv = [
+            "--intakes",
+            "gpu@0,gpu@1,gpu@0+1,pinned-h2d",
+            "--repeats",
+            "3",
+            "--max-run-seconds",
+            "300",
+            "--coordinator-bin",
+            "/opt/test/x86/ergo-reply-replay",
+            "--coordinator-native-lib",
+            "/opt/test/x86/libcuteafd_native.so",
+            "--spark-bin",
+            "/opt/test/arm64/ergo-reply-replay",
+            "--spark-native-lib",
+            "/opt/test/arm64/libcuteafd_native.so",
+            "--output-dir",
+            "/tmp/ergo-dual",
+        ]
+        args = runner.build_parser().parse_args(argv)
+        plan = runner.build_fleet_plan(args, "dual-sess")
+        self.assertEqual(plan.required_locks, ["sparks", "gpu0", "gpu1", "rhea", "moa"])
+        self.assertEqual(plan.intakes, ["gpu@0", "gpu@1", "gpu@0+1", "pinned-h2d"])
+        self.assertEqual(
+            plan.arm_devices,
+            {"gpu@0": [0], "gpu@1": [1], "gpu@0+1": [0, 1], "pinned-h2d": [0]},
+        )
+        # Step 0B plan/wave/ring/warm-up settings stay the defaults on every arm.
+        for label, cmd in plan.coordinator_commands.items():
+            for flag, value in (
+                ("--layers", "63"),
+                ("--tokens", "8192"),
+                ("--unit-rows", "2752"),
+                ("--waves-in-flight", "3"),
+                ("--ring-depth", "4"),
+                ("--warmup-waves", "6"),
+                ("--repeats", "3"),
+                ("--format", "i8"),
+            ):
+                self.assertEqual(cmd[cmd.index(flag) + 1], value, (label, flag))
+        split = plan.coordinator_commands["gpu@0+1"]
+        self.assertEqual(split[split.index("--intake") + 1], "gpu")
+        self.assertEqual(split[split.index("--devices") + 1], "0,1")
+        self.assertNotIn("--device", split)
+        self.assertEqual(split[split.index("--json-out") + 1], "/tmp/ergo-dual/replay-gpu-dev0+1.json")
+        gpu1 = plan.coordinator_commands["gpu@1"]
+        self.assertEqual(gpu1[gpu1.index("--device") + 1], "1")
+        self.assertNotIn("--devices", gpu1)
+        pinned = plan.coordinator_commands["pinned-h2d"]
+        self.assertEqual(pinned[pinned.index("--device") + 1], "0")
+        # The lease wrapper names both GPUs and forwards the arms verbatim.
+        sep = plan.lease_command.index("--")
+        self.assertEqual(plan.lease_command[4], "sparks,gpu0,gpu1,rhea,moa")
+        reparsed = runner.build_parser().parse_args(plan.lease_command[sep + 3 :])
+        self.assertEqual(reparsed.intakes, "gpu@0,gpu@1,gpu@0+1,pinned-h2d")
+        self.assertEqual(runner.build_fleet_plan(reparsed, "dual-sess"), plan)
+        # A split needs an even rank count.
+        odd = runner.build_parser().parse_args([*argv, "--hosts", "ostrich,dodo,emu"])
+        with self.assertRaises(ValueError):
+            runner.build_fleet_plan(odd, "dual-sess")
+
+    def _make_split_report(self, total_gb_s: float, per_device_gb_s: tuple[float, float]) -> dict:
+        rep = self._make_intake_report(
+            total_gb_s, runner.VERDICT_PASS, byte_accounting="plan_derived_landed_mask"
+        )
+        rep["cuda_devices"] = [0, 1]
+        rep["rank_landing_devices"] = [0, 0, 0, 1, 1, 1]
+        rep["passes"] = [
+            {
+                "per_device": [
+                    {
+                        "device": 0,
+                        "ranks": [0, 1, 2],
+                        "reply_ingest_gb_s": per_device_gb_s[0],
+                        "wave_landed_p50_ms": 60.0 + i,
+                    },
+                    {
+                        "device": 1,
+                        "ranks": [3, 4, 5],
+                        "reply_ingest_gb_s": per_device_gb_s[1],
+                        "wave_landed_p50_ms": 61.0 + i,
+                    },
+                ]
+            }
+            for i in range(3)
+        ]
+        return rep
+
+    def test_dual_gpu_sweep_reports_per_gpu_and_reading(self) -> None:
+        def payloads(split_total: float) -> dict:
+            return {
+                "gpu@0": self._make_intake_report(
+                    28.88, runner.VERDICT_PASS, byte_accounting="plan_derived_landed_mask"
+                ),
+                "gpu@1": self._make_intake_report(
+                    28.10, runner.VERDICT_PASS, byte_accounting="plan_derived_landed_mask"
+                ),
+                "gpu@0+1": self._make_split_report(split_total, (split_total / 2, split_total / 2)),
+                "pinned-h2d": self._make_intake_report(47.02, runner.VERDICT_PASS),
+            }
+
+        cases = ((46.5, "SCALES"), (29.4, "SHARED_CAP"), (38.0, "PARTIAL"))
+        for split_total, reading in cases:
+            with self.subTest(reading=reading), tempfile.TemporaryDirectory() as tmp:
+                rc, executed, _cleanups, _stderr = self._run_mocked_sweep(
+                    tmp,
+                    payloads(split_total),
+                    extra_args=["--repeats", "3"],
+                    locks_held="sparks,gpu0,gpu1,rhea,moa",
+                    hosts="ostrich,dodo,emu,kiwi,rhea,moa",
+                )
+                self.assertEqual(rc, 0)
+                self.assertEqual(executed, ["gpu@0", "gpu@1", "gpu@0+1", "pinned-h2d"])
+                results = json.loads((Path(tmp) / "results.json").read_text(encoding="utf-8"))
+                scaling = results["dual_gpu_scaling"]
+                self.assertEqual(scaling["reading"], reading)
+                self.assertEqual(scaling["split_arm"], "gpu@0+1")
+                self.assertEqual(scaling["split_devices"], [0, 1])
+                self.assertEqual(scaling["best_single_gpu_arm"], "gpu@0")
+                self.assertEqual(scaling["control_arm"], "pinned-h2d")
+                self.assertAlmostEqual(scaling["split_vs_single"], split_total / 28.88)
+                self.assertEqual(
+                    [(d["device"], d["ranks"]) for d in scaling["split_per_device"]],
+                    [(0, [0, 1, 2]), (1, [3, 4, 5])],
+                )
+                self.assertAlmostEqual(scaling["split_per_device"][1]["wave_landed_p50_ms"], 62.0)
+                self.assertEqual(
+                    results["plan"]["required_locks"], ["sparks", "gpu0", "gpu1", "rhea", "moa"]
+                )
+                report_md = (Path(tmp) / "REPORT.md").read_text(encoding="utf-8")
+                self.assertIn("## Dual-GPU Split Landing (#574)", report_md)
+                self.assertIn(f"`{reading}`", report_md)
+                self.assertIn("| `gpu@0+1` | 0+1 |", report_md)
+                self.assertIn("per GPU: GPU0 (ranks [0, 1, 2])", report_md)
+                sums = (Path(tmp) / "SHA256SUMS").read_text(encoding="utf-8")
+                self.assertIn("coordinator-gpu-dev0+1.log", sums)
+
+        # Split arm without the single-GPU and control arms cannot be read.
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, _executed, _cleanups, _stderr = self._run_mocked_sweep(
+                tmp,
+                {"gpu@0+1": self._make_split_report(40.0, (20.0, 20.0))},
+                locks_held="sparks,gpu0,gpu1",
+            )
+            self.assertEqual(rc, 0)
+            results = json.loads((Path(tmp) / "results.json").read_text(encoding="utf-8"))
+            self.assertEqual(results["dual_gpu_scaling"]["reading"], "INCOMPLETE")
+
+        # Missing gpu1 lease fails closed before any Spark starts.
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaises(RuntimeError):
+            self._run_mocked_sweep(tmp, {"gpu@0+1": self._make_split_report(40.0, (20.0, 20.0))})
+
+    def test_dual_gpu_reading_absent_without_split_or_when_split_failed(self) -> None:
+        args = runner.build_parser().parse_args(
+            [
+                "--intakes",
+                "gpu@0,gpu@0+1",
+                "--coordinator-bin",
+                "/x/bin",
+                "--coordinator-native-lib",
+                "/x/lib.so",
+                "--spark-bin",
+                "/a/bin",
+                "--spark-native-lib",
+                "/a/lib.so",
+                "--output-dir",
+                "/tmp/unused",
+            ]
+        )
+        plan = runner.build_fleet_plan(args, "s")
+        single = self._make_intake_report(28.88, runner.VERDICT_PASS)
+        self.assertIsNone(runner.evaluate_dual_gpu_scaling(plan, {"gpu@0": single}))
+        failed = runner.make_failed_intake_report("gpu@0+1", 1, "", "exit code 1", 26.0)
+        self.assertIsNone(
+            runner.evaluate_dual_gpu_scaling(plan, {"gpu@0": single, "gpu@0+1": failed})
+        )
+        md = runner.render_markdown_report(plan, {"gpu@0": single, "gpu@0+1": failed})
+        self.assertIn("| `gpu@0+1` | 0+1 | — | **FAILED** |", md)
+        self.assertNotIn("Dual-GPU Split Landing", md)
+
+    def test_rust_binary_dry_run_reports_split_landing(self) -> None:
+        bin_path = _find_rust_replay_binary()
+        if bin_path is None:
+            self.skipTest(
+                "ergo-reply-replay Rust binary not built; set ERGO_REPLY_REPLAY_BIN or CARGO_TARGET_DIR"
+            )
+        proc = subprocess.run(
+            [str(bin_path), "dry-run", "--devices", "0,1"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        split = json.loads(proc.stdout)["split_landing"]
+        self.assertEqual(split["rank_landing_devices"], [0, 0, 0, 1, 1, 1])
+        self.assertEqual([d["ranks"] for d in split["per_device"]], [[0, 1, 2], [3, 4, 5]])
+        bad = subprocess.run(
+            [
+                str(bin_path),
+                "client",
+                "--peers",
+                "127.0.0.1:1,127.0.0.1:2",
+                "--intake",
+                "host",
+                "--devices",
+                "0,1",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("--intake gpu", bad.stderr)
 
     def test_verdict_constants_and_legacy_typo_rejected(self) -> None:
         self.assertEqual(runner.VERDICT_PASS, "PASS_PROCEED_PHASE1A")

@@ -1135,6 +1135,8 @@ struct RankMetrics {
     reply_ingest_gb_s: f64,
     total_wire_gb_s: f64,
     gpu_landed_waves: usize,
+    /// CUDA device this rank's replies land in (`None` for host landing).
+    landing_device: Option<i32>,
     wave_arrival_p50_ms: Option<f64>,
     wave_arrival_p95_ms: Option<f64>,
 }
@@ -1157,6 +1159,8 @@ struct PassReport {
     wave_ms_p95: f64,
     wave_ms_p99: f64,
     per_rank: Vec<RankMetrics>,
+    /// Per landing GPU (empty for host landing); one entry per `--devices` GPU.
+    per_device: Vec<DeviceMetrics>,
     nic_deltas: Vec<PortCounterDelta>,
     host_load: HostLoadWindow,
     verdict: GateVerdict,
@@ -1167,7 +1171,10 @@ struct ReplayReport {
     tool: &'static str,
     transport: TransportKind,
     intake: IntakeMode,
-    cuda_device: Option<i32>,
+    /// `[primary]` or the `--devices` split list; empty for TCP.
+    cuda_devices: Vec<i32>,
+    /// Landing CUDA device per Spark rank (empty for host landing).
+    rank_landing_devices: Vec<i32>,
     registered_egress: bool,
     verify_pattern: bool,
     gate_eligible: bool,
@@ -1177,7 +1184,8 @@ struct ReplayReport {
     byte_accounting_note: &'static str,
     warmup_waves: usize,
     plan: WorkloadPlan,
-    gpu_landing_probe: Option<GpuLandingProbe>,
+    /// One dma-buf landing probe per distinct CUDA device (same NIC route).
+    gpu_landing_probes: Vec<GpuLandingProbe>,
     passes: Vec<PassReport>,
     observed_reply_payload_bytes: u64,
     observed_reply_wire_bytes: u64,
@@ -1209,10 +1217,119 @@ impl Drop for DeviceAllocGuard {
                 let _ = self.library.cuda_stream_destroy(stream);
             }
         }
+        // Split landing allocates on several devices: free each on its own device,
+        // then hand the thread back to the device it held before.
+        let previous = self.library.cuda_get_device().ok();
         for buf in &mut self.buffers {
+            if buf.device_id >= 0 {
+                let _ = self.library.cuda_set_device(buf.device_id);
+            }
             let _ = self.library.free_device_buffer(buf);
         }
+        if let Some(device) = previous {
+            let _ = self.library.cuda_set_device(device);
+        }
     }
+}
+
+/// Parses `--devices` (`0,1`): a non-empty list of distinct, non-negative CUDA ordinals.
+fn parse_device_list(raw: &str) -> Result<Vec<i32>> {
+    let mut devices = Vec::new();
+    for tok in raw.split(',') {
+        let tok = tok.trim();
+        ensure!(!tok.is_empty(), "--devices `{raw}` has an empty entry");
+        let device: i32 = tok
+            .parse()
+            .with_context(|| format!("invalid CUDA device `{tok}` in --devices `{raw}`"))?;
+        ensure!(device >= 0, "CUDA device must be >= 0, got {device}");
+        ensure!(!devices.contains(&device), "duplicate CUDA device {device} in --devices `{raw}`");
+        devices.push(device);
+    }
+    ensure!(!devices.is_empty(), "--devices needs at least one CUDA device");
+    Ok(devices)
+}
+
+/// Split landing: Spark ranks are cut into `devices.len()` contiguous equal blocks and
+/// block `i` lands in `devices[i]` (6 ranks on `0,1`: ranks 0-2 -> GPU0, 3-5 -> GPU1).
+/// Unequal splits fail closed so every GPU lands the same reply bytes per wave.
+fn rank_landing_devices(world: usize, devices: &[i32]) -> Result<Vec<i32>> {
+    ensure!(!devices.is_empty(), "split landing needs at least one CUDA device");
+    ensure!(world > 0, "split landing needs at least one Spark rank");
+    ensure!(
+        world % devices.len() == 0,
+        "{world} Spark ranks do not split evenly across {} CUDA devices {devices:?}",
+        devices.len()
+    );
+    let per_device = world / devices.len();
+    Ok((0..world).map(|rank| devices[rank / per_device]).collect())
+}
+
+/// Landing devices in first-use order, each with the ranks that land in it.
+fn device_groups(rank_devices: &[i32]) -> Vec<(i32, Vec<usize>)> {
+    let mut groups: Vec<(i32, Vec<usize>)> = Vec::new();
+    for (rank, &device) in rank_devices.iter().enumerate() {
+        match groups.iter_mut().find(|(d, _)| *d == device) {
+            Some((_, ranks)) => ranks.push(rank),
+            None => groups.push((device, vec![rank])),
+        }
+    }
+    groups
+}
+
+/// Per landing GPU totals for one timed pass.
+#[derive(Debug, Clone, Serialize)]
+struct DeviceMetrics {
+    device: i32,
+    ranks: Vec<usize>,
+    reply_wire_bytes: u64,
+    /// This GPU's landed reply bytes over the whole pass wall time.
+    reply_ingest_gb_s: f64,
+    /// Per wave: dispatch -> the last of this GPU's ranks observed landed (`gpu` intake only;
+    /// observed while that wave is being drained, so later waves include queueing).
+    wave_landed_p50_ms: Option<f64>,
+    wave_landed_p95_ms: Option<f64>,
+}
+
+fn summarize_devices(
+    rank_devices: &[i32],
+    rank_reply_wire: &[u64],
+    device_wave_landed_ms: &[Vec<f64>],
+    wall_seconds: f64,
+) -> Result<Vec<DeviceMetrics>> {
+    ensure!(
+        rank_devices.len() == rank_reply_wire.len(),
+        "rank device map ({}) != rank byte counts ({})",
+        rank_devices.len(),
+        rank_reply_wire.len()
+    );
+    ensure!(
+        wall_seconds.is_finite() && wall_seconds > 0.0,
+        "wall_seconds must be positive and finite, got {wall_seconds}"
+    );
+    let groups = device_groups(rank_devices);
+    ensure!(
+        device_wave_landed_ms.is_empty() || device_wave_landed_ms.len() == groups.len(),
+        "per-device landing samples ({}) != landing devices ({})",
+        device_wave_landed_ms.len(),
+        groups.len()
+    );
+    Ok(groups
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (device, ranks))| {
+            let reply_wire_bytes: u64 = ranks.iter().map(|&r| rank_reply_wire[r]).sum();
+            let mut landed = device_wave_landed_ms.get(idx).cloned().unwrap_or_default();
+            landed.sort_by(f64::total_cmp);
+            DeviceMetrics {
+                device,
+                ranks,
+                reply_wire_bytes,
+                reply_ingest_gb_s: reply_wire_bytes as f64 / 1e9 / wall_seconds,
+                wave_landed_p50_ms: (!landed.is_empty()).then(|| percentile(&landed, 0.50)),
+                wave_landed_p95_ms: (!landed.is_empty()).then(|| percentile(&landed, 0.95)),
+            }
+        })
+        .collect())
 }
 
 #[derive(Clone)]
@@ -1220,7 +1337,9 @@ struct ClientConfig {
     peers: Vec<SocketAddr>,
     transport: TransportKind,
     intake: IntakeMode,
-    device: i32,
+    /// CUDA devices: `[primary]`, or with `--devices` the split-landing list (`gpu` intake).
+    /// `devices[0]` owns the transport thread's CUDA context, probes and pinned-h2d copies.
+    devices: Vec<i32>,
     native_lib: Option<PathBuf>,
     layers: usize,
     tokens: usize,
@@ -1245,7 +1364,7 @@ impl Default for ClientConfig {
             peers: Vec::new(),
             transport: TransportKind::Roce,
             intake: IntakeMode::Host,
-            device: 0,
+            devices: vec![0],
             native_lib: None,
             layers: ERGO_ROUTED_LAYERS,
             tokens: ERGO_DEFAULT_TOKENS,
@@ -1266,6 +1385,33 @@ impl Default for ClientConfig {
     }
 }
 
+impl ClientConfig {
+    fn primary_device(&self) -> i32 {
+        self.devices[0]
+    }
+
+    /// Landing device per Spark rank: `gpu` intake splits ranks across `devices`;
+    /// `pinned-h2d` copies every rank onto the primary device; `host` and TCP land
+    /// in host memory (empty). More than one device is accepted only for RoCE `gpu`.
+    fn rank_landing_devices(&self, world: usize) -> Result<Vec<i32>> {
+        ensure!(!self.devices.is_empty(), "at least one CUDA device is required");
+        if self.devices.len() > 1 {
+            ensure!(
+                self.transport == TransportKind::Roce && self.intake == IntakeMode::Gpu,
+                "--devices {:?} splits dma-buf landing and needs --transport roce --intake gpu (got {:?}, {})",
+                self.devices,
+                self.transport,
+                self.intake.label()
+            );
+        }
+        match (self.transport, self.intake) {
+            (TransportKind::Roce, IntakeMode::Gpu) => rank_landing_devices(world, &self.devices),
+            (TransportKind::Roce, IntakeMode::PinnedH2d) => Ok(vec![self.primary_device(); world]),
+            _ => Ok(Vec::new()),
+        }
+    }
+}
+
 fn ensure_ergo_geometry() -> Result<()> {
     cuteafd_core::set_expert_geometry(ExpertGeometry::ERGO)
         .map_err(|old| anyhow!("process expert geometry already set to {old:?}, expected ERGO"))
@@ -1281,10 +1427,13 @@ fn run_roce_client(cfg: &ClientConfig, plan: &WorkloadPlan) -> Result<ReplayRepo
         env::set_var("CUTEAFD_VERBS_HOST_RING_DEPTH", plan.ring_depth.to_string());
     }
 
+    let rank_devices = cfg.rank_landing_devices(plan.world)?;
+    let groups = device_groups(&rank_devices);
+    let primary = cfg.primary_device();
     let library = load_verbs_host_native_library()?;
     library
-        .cuda_set_device(cfg.device)
-        .with_context(|| format!("selecting CUDA device {}", cfg.device))?;
+        .cuda_set_device(primary)
+        .with_context(|| format!("selecting CUDA device {primary}"))?;
 
     let world = SparkWorld::canonical(plan.world)?;
     let executors = world.topology().executor_ids();
@@ -1307,12 +1456,19 @@ fn run_roce_client(cfg: &ClientConfig, plan: &WorkloadPlan) -> Result<ReplayRepo
     let mut tp = SparkExperts::new_world(world, &cfg.peers, plan.unit_rows, transport_cfg, 0)?;
     tp.set_max_waves(plan.waves_in_flight)?;
 
-    let mut landing_probe: Option<GpuLandingProbe> = None;
+    // One loopback dma-buf probe per landing device, all on the transport's NIC route.
+    let mut landing_probes: Vec<GpuLandingProbe> = Vec::new();
     if cfg.intake != IntakeMode::Host {
         if let Ok(rdma) = tp.rdma_route() {
-            if let Ok(probe) = gpu_landing_probe(&library, &rdma, 64 << 20, 4) {
-                landing_probe = Some(probe);
+            for &(device, _) in &groups {
+                library
+                    .cuda_set_device(device)
+                    .with_context(|| format!("selecting CUDA device {device} for its landing probe"))?;
+                if let Ok(probe) = gpu_landing_probe(&library, &rdma, 64 << 20, 4) {
+                    landing_probes.push(probe);
+                }
             }
+            library.cuda_set_device(primary)?;
         }
     }
 
@@ -1330,7 +1486,12 @@ fn run_roce_client(cfg: &ClientConfig, plan: &WorkloadPlan) -> Result<ReplayRepo
                 .checked_add(LANDING_ALIGNMENT)
                 .context("GPU landing allocation bytes overflow")?;
             let mut planes = Vec::with_capacity(plan.world);
-            for _ in 0..plan.world {
+            for &device in &rank_devices {
+                // Each rank's plane lives on its own landing GPU; dma-buf registration
+                // (`register_device_dmabuf`) selects the owning device per range.
+                library
+                    .cuda_set_device(device)
+                    .with_context(|| format!("selecting CUDA device {device} for GPU landing"))?;
                 let raw = library.alloc_device_buffer(
                     alloc_bytes,
                     Tag::new(MemoryKind::Transport, "ergo-reply-replay/gpu-landing"),
@@ -1344,9 +1505,10 @@ fn run_roce_client(cfg: &ClientConfig, plan: &WorkloadPlan) -> Result<ReplayRepo
                     device_id: raw.device_id,
                     flags: raw.flags,
                 };
-                planes.push(DeviceLanding::placed(view)?);
                 device_guard.buffers.push(raw);
+                planes.push(DeviceLanding::placed(view)?);
             }
+            library.cuda_set_device(primary)?;
             // SAFETY: `device_guard` is declared before `tp`, so `tp` drops and deregisters
             // dma-buf MRs strictly before `device_guard` frees device buffers.
             unsafe { tp.set_gpu_landing(Some(planes))? };
@@ -1453,6 +1615,14 @@ fn run_roce_client(cfg: &ClientConfig, plan: &WorkloadPlan) -> Result<ReplayRepo
         let mut rank_arrivals_ms: Vec<Vec<f64>> = (0..plan.world)
             .map(|_| Vec::with_capacity(if timed { wave_specs.len() } else { 0 }))
             .collect();
+        let mut device_wave_landed_ms: Vec<Vec<f64>> = if cfg.intake == IntakeMode::Gpu {
+            groups
+                .iter()
+                .map(|_| Vec::with_capacity(if timed { wave_specs.len() } else { 0 }))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut wave_latencies_ms = Vec::with_capacity(if timed { wave_specs.len() } else { 0 });
 
         struct InFlightWave {
@@ -1477,8 +1647,13 @@ fn run_roce_client(cfg: &ClientConfig, plan: &WorkloadPlan) -> Result<ReplayRepo
                          rank_reply_payload: &mut [u64],
                          rank_reply_wire: &mut [u64],
                          rank_gpu_landed: &mut [usize],
-                         rank_arrivals_ms: &mut [Vec<f64>]|
+                         rank_arrivals_ms: &mut [Vec<f64>],
+                         device_wave_landed_ms: &mut [Vec<f64>]|
          -> Result<()> {
+            // GPU landing never calls the sink: time each rank from the first poll that
+            // shows its `WaveReceipt::landed` bit.
+            let mut seen_landed = 0u8;
+            let mut wave_rank_landed_ms = [0f64; cuteafd_core::MAX_SPARK_WORLD];
             loop {
                 let done = tp.poll_wave(&mut item.wave, &mut item.receipt, |rank, start, payload| {
                     ensure!(start == 0, "Ergo partial reply must start at row 0, got {start}");
@@ -1531,10 +1706,30 @@ fn run_roce_client(cfg: &ClientConfig, plan: &WorkloadPlan) -> Result<ReplayRepo
                         (payload_len + EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN) as u64;
                     Ok(())
                 })?;
+                if timed && cfg.intake == IntakeMode::Gpu {
+                    let newly = item.receipt.landed & !seen_landed;
+                    if newly != 0 {
+                        let ms = item.dispatched_at.elapsed().as_secs_f64() * 1e3;
+                        for rank in (0..plan.world).filter(|r| newly & (1u8 << r) != 0) {
+                            rank_arrivals_ms[rank].push(ms);
+                            wave_rank_landed_ms[rank] = ms;
+                        }
+                        seen_landed |= newly;
+                    }
+                }
                 if done {
                     break;
                 }
                 std::hint::spin_loop();
+            }
+            if timed && cfg.intake == IntakeMode::Gpu {
+                for (idx, (_, ranks)) in groups.iter().enumerate() {
+                    let last = ranks
+                        .iter()
+                        .map(|&r| wave_rank_landed_ms[r])
+                        .fold(0f64, f64::max);
+                    device_wave_landed_ms[idx].push(last);
+                }
             }
             if cfg.intake == IntakeMode::PinnedH2d {
                 let stream = device_guard.stream.context("missing copy stream")?;
@@ -1608,6 +1803,7 @@ fn run_roce_client(cfg: &ClientConfig, plan: &WorkloadPlan) -> Result<ReplayRepo
                     &mut rank_reply_wire,
                     &mut rank_gpu_landed,
                     &mut rank_arrivals_ms,
+                    &mut device_wave_landed_ms,
                 )?;
                 for r in &mut rank_req_wire {
                     *r += oldest.request_wire_bytes as u64;
@@ -1674,10 +1870,16 @@ fn run_roce_client(cfg: &ClientConfig, plan: &WorkloadPlan) -> Result<ReplayRepo
                 reply_ingest_gb_s: rank_reply_wire[rank] as f64 / 1e9 / wall_seconds,
                 total_wire_gb_s: r_total as f64 / 1e9 / wall_seconds,
                 gpu_landed_waves: rank_gpu_landed[rank],
+                landing_device: rank_devices.get(rank).copied(),
                 wave_arrival_p50_ms: (!r_sorted.is_empty()).then(|| percentile(&r_sorted, 0.50)),
                 wave_arrival_p95_ms: (!r_sorted.is_empty()).then(|| percentile(&r_sorted, 0.95)),
             });
         }
+        let per_device = if rank_devices.is_empty() {
+            Vec::new()
+        } else {
+            summarize_devices(&rank_devices, &rank_reply_wire, &device_wave_landed_ms, wall_seconds)?
+        };
 
         Ok(Some(PassReport {
             repeat,
@@ -1696,6 +1898,7 @@ fn run_roce_client(cfg: &ClientConfig, plan: &WorkloadPlan) -> Result<ReplayRepo
             wave_ms_p95: percentile(&sorted_waves, 0.95),
             wave_ms_p99: percentile(&sorted_waves, 0.99),
             per_rank,
+            per_device,
             nic_deltas,
             host_load,
             verdict,
@@ -1739,7 +1942,7 @@ fn run_roce_client(cfg: &ClientConfig, plan: &WorkloadPlan) -> Result<ReplayRepo
         TransportKind::Roce,
         cfg,
         plan.clone(),
-        landing_probe,
+        landing_probes,
         passes,
     )
 }
@@ -1881,6 +2084,7 @@ async fn run_tcp_client(cfg: &ClientConfig, plan: &WorkloadPlan) -> Result<Repla
                 reply_ingest_gb_s: rank_reply_wire[rank] as f64 / 1e9 / wall_seconds,
                 total_wire_gb_s: r_total as f64 / 1e9 / wall_seconds,
                 gpu_landed_waves: 0,
+                landing_device: None,
                 wave_arrival_p50_ms: (!r_sorted.is_empty()).then(|| percentile(&r_sorted, 0.50)),
                 wave_arrival_p95_ms: (!r_sorted.is_empty()).then(|| percentile(&r_sorted, 0.95)),
             });
@@ -1902,13 +2106,14 @@ async fn run_tcp_client(cfg: &ClientConfig, plan: &WorkloadPlan) -> Result<Repla
             wave_ms_p95: percentile(&sorted_waves, 0.95),
             wave_ms_p99: percentile(&sorted_waves, 0.99),
             per_rank,
+            per_device: Vec::new(),
             nic_deltas: Vec::new(),
             host_load,
             verdict,
         });
     }
 
-    summarize_report(TransportKind::Tcp, cfg, plan.clone(), None, passes)
+    summarize_report(TransportKind::Tcp, cfg, plan.clone(), Vec::new(), passes)
 }
 
 fn verify_pass_totals_against_plan(
@@ -2035,18 +2240,28 @@ fn summarize_observed_gate(
 /// plan-derived tautology or unrelated NIC traffic.
 fn verify_gpu_nic_corroboration(
     plan: &WorkloadPlan,
-    gpu_landing_probe: Option<&GpuLandingProbe>,
+    gpu_landing_probes: &[GpuLandingProbe],
     passes: &[PassReport],
 ) -> std::result::Result<(), String> {
-    let preferred_device = match gpu_landing_probe.map(|p| p.rdma_device.trim()) {
-        Some(dev) if dev.is_empty() => {
+    // Split landing probes every GPU over the same NIC route: they must all name it.
+    let mut preferred_device: Option<&str> = None;
+    for probe in gpu_landing_probes {
+        let dev = probe.rdma_device.trim();
+        if dev.is_empty() {
             return Err(
                 "GPU intake (plan_derived_landed_mask) NIC corroboration failed: probe rdma_device is empty"
                     .to_owned(),
             );
         }
-        other => other,
-    };
+        match preferred_device {
+            Some(prev) if prev != dev => {
+                return Err(format!(
+                    "GPU intake (plan_derived_landed_mask) NIC corroboration failed: landing probes disagree on rdma_device ({prev} vs {dev})"
+                ));
+            }
+            _ => preferred_device = Some(dev),
+        }
+    }
     for pass in passes {
         if pass.nic_deltas.is_empty() {
             return Err(format!(
@@ -2116,7 +2331,7 @@ fn summarize_report(
     transport: TransportKind,
     cfg: &ClientConfig,
     plan: WorkloadPlan,
-    gpu_landing_probe: Option<GpuLandingProbe>,
+    gpu_landing_probes: Vec<GpuLandingProbe>,
     passes: Vec<PassReport>,
 ) -> Result<ReplayReport> {
     ensure!(!passes.is_empty(), "at least one timed pass is required");
@@ -2157,18 +2372,24 @@ fn summarize_report(
         );
     }
     if byte_accounting == ByteAccounting::PlanDerivedLandedMask {
-        if let Err(reason) = verify_gpu_nic_corroboration(&plan, gpu_landing_probe.as_ref(), &passes)
+        if let Err(reason) = verify_gpu_nic_corroboration(&plan, &gpu_landing_probes, &passes)
         {
             ineligible_reasons.push(reason);
         }
     }
     let gate_eligible = ineligible_reasons.is_empty();
     let gate_ineligible_reason = (!ineligible_reasons.is_empty()).then(|| ineligible_reasons.join("; "));
+    let (cuda_devices, rank_landing_devices) = if transport == TransportKind::Roce {
+        (cfg.devices.clone(), cfg.rank_landing_devices(plan.world)?)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     Ok(ReplayReport {
         tool: "ergo-reply-replay",
         transport,
         intake: cfg.intake,
-        cuda_device: (transport == TransportKind::Roce).then_some(cfg.device),
+        cuda_devices,
+        rank_landing_devices,
         registered_egress: cfg.registered_egress && transport == TransportKind::Roce,
         verify_pattern: cfg.verify_pattern,
         gate_eligible,
@@ -2177,7 +2398,7 @@ fn summarize_report(
         byte_accounting_note: byte_accounting.note(),
         warmup_waves: cfg.warmup_waves,
         plan,
-        gpu_landing_probe,
+        gpu_landing_probes,
         passes,
         observed_reply_payload_bytes,
         observed_reply_wire_bytes,
@@ -2256,6 +2477,12 @@ fn print_report_banner(report: &ReplayReport) {
     if let Some(reason) = &report.gate_ineligible_reason {
         eprintln!("  [DIAGNOSTIC ONLY — NOT GATE-ELIGIBLE]: {reason}");
     }
+    if !report.cuda_devices.is_empty() {
+        eprintln!(
+            "  cuda_devices={:?}  rank_landing_devices={:?}",
+            report.cuda_devices, report.rank_landing_devices
+        );
+    }
     eprintln!(
         "  observed bytes/pass: reply={:.3} GB ({} B) + request={:.3} GB ({} B) = total_wire={:.3} GB ({} B)",
         report.observed_reply_wire_bytes as f64 / 1e9,
@@ -2275,6 +2502,17 @@ fn print_report_banner(report: &ReplayReport) {
             eprintln!(
                 "  rank {} ({}): reply_ingest={:.2} GB/s  total_wire={:.2} GB/s  landed_waves={}",
                 r.rank, r.peer, r.reply_ingest_gb_s, r.total_wire_gb_s, r.gpu_landed_waves
+            );
+        }
+        for d in &last.per_device {
+            let fmt_ms = |v: Option<f64>| v.map_or_else(|| "-".to_owned(), |ms| format!("{ms:.1}"));
+            eprintln!(
+                "  device {} (ranks {:?}): reply_ingest={:.2} GB/s  wave_landed p50={} ms p95={} ms",
+                d.device,
+                d.ranks,
+                d.reply_ingest_gb_s,
+                fmt_ms(d.wave_landed_p50_ms),
+                fmt_ms(d.wave_landed_p95_ms)
             );
         }
     }
@@ -2300,9 +2538,27 @@ fn parse_client_args(args: &[String], loopback_defaults: bool) -> Result<ClientC
         cfg.registered_egress = false;
         cfg.verify_pattern = true;
     }
+    let mut device_flag: Option<&'static str> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            flag @ ("--device" | "--devices") => {
+                if let Some(prev) = device_flag {
+                    bail!("pass one of --device or --devices once (got {prev} and {flag})");
+                }
+                let raw = parse_flag_value(args, &mut i, flag)?;
+                cfg.devices = if flag == "--device" {
+                    let device: i32 = raw
+                        .trim()
+                        .parse()
+                        .with_context(|| format!("invalid CUDA device `{raw}` for --device"))?;
+                    ensure!(device >= 0, "CUDA device must be >= 0, got {device}");
+                    vec![device]
+                } else {
+                    parse_device_list(&raw)?
+                };
+                device_flag = Some(if flag == "--device" { "--device" } else { "--devices" });
+            }
             "--peers" => {
                 let raw = parse_flag_value(args, &mut i, "--peers")?;
                 cfg.peers = raw
@@ -2320,9 +2576,6 @@ fn parse_client_args(args: &[String], loopback_defaults: bool) -> Result<ClientC
             }
             "--intake" => {
                 cfg.intake = IntakeMode::parse(&parse_flag_value(args, &mut i, "--intake")?)?;
-            }
-            "--device" => {
-                cfg.device = parse_flag_value(args, &mut i, "--device")?.parse()?;
             }
             "--native-lib" => {
                 cfg.native_lib = Some(PathBuf::from(parse_flag_value(args, &mut i, "--native-lib")?));
@@ -2373,6 +2626,13 @@ fn parse_client_args(args: &[String], loopback_defaults: bool) -> Result<ClientC
         !(cfg.verify_pattern && cfg.fail_on_stop),
         "--verify-pattern is diagnostic-only (gate_eligible=false) and cannot be combined with --fail-on-stop"
     );
+    // Fail before any hardware is touched: split landing is RoCE `gpu` only and must
+    // divide the Spark ranks evenly.
+    if !cfg.peers.is_empty() {
+        cfg.rank_landing_devices(cfg.peers.len())?;
+    } else if cfg.devices.len() > 1 {
+        cfg.rank_landing_devices(cfg.devices.len())?;
+    }
     Ok(cfg)
 }
 
@@ -2455,9 +2715,9 @@ fn parse_server_args(args: &[String]) -> Result<ServerConfig> {
 
 fn usage() -> &'static str {
     "Usage:\n  \
-     ergo-reply-replay dry-run [--world 6] [--layers 63] [--tokens 8192] [--unit-rows 2752] [--uniform-unit-rows] [--format i8]\n  \
+     ergo-reply-replay dry-run [--world 6] [--layers 63] [--tokens 8192] [--unit-rows 2752] [--uniform-unit-rows] [--format i8] [--devices 0,1]\n  \
      ergo-reply-replay server --rank <0..world-1> --bind <ip:port> [--world 6] [--transport roce|tcp] [--format i8] [--max-rows 2752] [--server-mode zero-copy|host-copy] [--verify-pattern] [--native-lib PATH]\n  \
-     ergo-reply-replay client --peers <ip:port,...> [--transport roce|tcp] [--intake host|gpu|pinned-h2d] [--device 0] [--layers 63] [--tokens 8192] [--unit-rows 2752] [--uniform-unit-rows] [--waves-in-flight 3] [--ring-depth 4] [--warmup-waves 6] [--repeats 1] [--format i8] [--threshold-gb-s 26.0] [--no-egress] [--verify-pattern] [--native-lib PATH] [--json-out PATH] [--fail-on-stop]\n  \
+     ergo-reply-replay client --peers <ip:port,...> [--transport roce|tcp] [--intake host|gpu|pinned-h2d] [--device 0 | --devices 0,1 (gpu intake: ranks split evenly, block i lands in devices[i])] [--layers 63] [--tokens 8192] [--unit-rows 2752] [--uniform-unit-rows] [--waves-in-flight 3] [--ring-depth 4] [--warmup-waves 6] [--repeats 1] [--format i8] [--threshold-gb-s 26.0] [--no-egress] [--verify-pattern] [--native-lib PATH] [--json-out PATH] [--fail-on-stop]\n  \
      ergo-reply-replay loopback-test [--layers 3] [--tokens 48] [--unit-rows 16] [--format i8] [--json-out PATH]"
 }
 
@@ -2519,10 +2779,12 @@ fn run_dry_run_cli(args: &[String]) -> Result<()> {
     let mut waves_in_flight = ERGO_DEFAULT_WAVES_IN_FLIGHT;
     let mut ring_depth = ERGO_DEFAULT_RING_DEPTH;
     let mut threshold_gb_s = DEFAULT_STOP_THRESHOLD_GB_S;
+    let mut devices: Option<Vec<i32>> = None;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--devices" => devices = Some(parse_device_list(&parse_flag_value(args, &mut i, "--devices")?)?),
             "--world" => world = parse_flag_value(args, &mut i, "--world")?.parse()?,
             "--layers" => layers = parse_flag_value(args, &mut i, "--layers")?.parse()?,
             "--tokens" => tokens = parse_flag_value(args, &mut i, "--tokens")?.parse()?,
@@ -2551,12 +2813,16 @@ fn run_dry_run_cli(args: &[String]) -> Result<()> {
         waves_in_flight,
         ring_depth,
     )?;
+    let split_landing = devices
+        .map(|devices| dry_run_split_landing(&plan, &devices))
+        .transpose()?;
     let fabric_report = fabric::discover().ok();
     let max_wall_for_reply_gate_s = plan.pass_reply_gb / threshold_gb_s;
     let max_wall_for_total_wire_gate_s = plan.pass_total_wire_gb / threshold_gb_s;
     let out = serde_json::json!({
         "mode": "dry-run",
         "plan": plan,
+        "split_landing": split_landing,
         "gate": {
             "threshold_gb_s": threshold_gb_s,
             "max_wall_seconds_reply_ingest_gate": max_wall_for_reply_gate_s,
@@ -2570,6 +2836,29 @@ fn run_dry_run_cli(args: &[String]) -> Result<()> {
     });
     println!("{}", serde_json::to_string_pretty(&out)?);
     Ok(())
+}
+
+/// CPU-only view of a `--devices` split: which ranks land where and each GPU's planned
+/// reply bytes per pass (the GB/s each GPU needs for a given pass wall time).
+fn dry_run_split_landing(plan: &WorkloadPlan, devices: &[i32]) -> Result<serde_json::Value> {
+    let rank_devices = rank_landing_devices(plan.world, devices)?;
+    let per_device: Vec<serde_json::Value> = device_groups(&rank_devices)
+        .into_iter()
+        .map(|(device, ranks)| {
+            let reply_wire_bytes = plan.pass_reply_wire_bytes_per_rank * ranks.len() as u64;
+            serde_json::json!({
+                "device": device,
+                "ranks": ranks,
+                "pass_reply_wire_bytes": reply_wire_bytes,
+                "pass_reply_gb": reply_wire_bytes as f64 / 1e9,
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "devices": devices,
+        "rank_landing_devices": rank_devices,
+        "per_device": per_device,
+    }))
 }
 
 fn emit_report(report: &ReplayReport, json_out: Option<&Path>, fail_on_stop: bool) -> Result<()> {
@@ -2954,7 +3243,7 @@ mod tests {
         )?;
         assert_eq!(parsed.peers.len(), 2);
         assert_eq!(parsed.intake, IntakeMode::Gpu);
-        assert_eq!(parsed.device, 1);
+        assert_eq!(parsed.devices, vec![1]);
         assert!(parsed.uniform_unit_rows);
         assert!(parsed.fail_on_stop);
         assert!(parse_client_args(&["--unknown-flag".into()], false).is_err());
@@ -3072,6 +3361,7 @@ mod tests {
                     reply_ingest_gb_s: (reply_wire / plan.world as u64) as f64 / 1e9 / wall,
                     total_wire_gb_s: ((reply_wire + req_wire) / plan.world as u64) as f64 / 1e9 / wall,
                     gpu_landed_waves: 0,
+                    landing_device: None,
                     wave_arrival_p50_ms: None,
                     wave_arrival_p95_ms: None,
                 })
@@ -3093,6 +3383,7 @@ mod tests {
                 wave_ms_p95: 0.0,
                 wave_ms_p99: 0.0,
                 per_rank,
+                per_device: Vec::new(),
                 nic_deltas: Vec::new(),
                 host_load: HostLoadWindow::from_samples(HostLoad::default(), HostLoad::default()),
                 verdict,
@@ -3122,7 +3413,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            summarize_report(TransportKind::Roce, &cfg_gpu, plan.clone(), None, vec![halved])
+            summarize_report(TransportKind::Roce, &cfg_gpu, plan.clone(), Vec::new(), vec![halved])
                 .is_err()
         );
 
@@ -3137,7 +3428,7 @@ mod tests {
             plan.pass_request_wire_bytes_total,
         )?;
         let gpu_no_nic =
-            summarize_report(TransportKind::Roce, &cfg_gpu, plan.clone(), None, vec![full.clone()])?;
+            summarize_report(TransportKind::Roce, &cfg_gpu, plan.clone(), Vec::new(), vec![full.clone()])?;
         assert_eq!(gpu_no_nic.byte_accounting, ByteAccounting::PlanDerivedLandedMask);
         assert_eq!(
             serde_json::to_value(gpu_no_nic.byte_accounting)?,
@@ -3186,7 +3477,7 @@ mod tests {
             TransportKind::Roce,
             &cfg_gpu,
             plan.clone(),
-            None,
+            Vec::new(),
             vec![full_clean_nic.clone()],
         )?;
         assert!(gpu_clean.gate_eligible);
@@ -3204,7 +3495,7 @@ mod tests {
             TransportKind::Roce,
             &cfg_gpu,
             plan.clone(),
-            None,
+            Vec::new(),
             vec![full_short_nic.clone()],
         )?;
         assert!(!gpu_short.gate_eligible);
@@ -3226,7 +3517,7 @@ mod tests {
             TransportKind::Roce,
             &cfg_gpu,
             plan.clone(),
-            None,
+            Vec::new(),
             vec![full_reset_nic],
         )?;
         assert!(!gpu_reset.gate_eligible);
@@ -3250,7 +3541,7 @@ mod tests {
             TransportKind::Roce,
             &cfg_gpu,
             plan.clone(),
-            None,
+            Vec::new(),
             vec![full_err_nic],
         )?;
         assert!(!gpu_err.gate_eligible);
@@ -3293,7 +3584,7 @@ mod tests {
             TransportKind::Roce,
             &cfg_gpu,
             plan.clone(),
-            Some(probe_mlx5_0),
+            vec![probe_mlx5_0],
             vec![mixed_nics],
         )?;
         assert!(!gpu_mixed.gate_eligible);
@@ -3303,7 +3594,7 @@ mod tests {
             ..Default::default()
         };
         let host_report =
-            summarize_report(TransportKind::Roce, &cfg_host, plan, None, vec![full])?;
+            summarize_report(TransportKind::Roce, &cfg_host, plan, Vec::new(), vec![full])?;
         assert_eq!(host_report.byte_accounting, ByteAccounting::ObservedPayloadLen);
         assert_eq!(
             serde_json::to_value(host_report.byte_accounting)?,
@@ -3337,6 +3628,7 @@ mod tests {
                     / 1e9
                     / wall_seconds,
                 gpu_landed_waves: 0,
+                landing_device: None,
                 wave_arrival_p50_ms: None,
                 wave_arrival_p95_ms: None,
             })
@@ -3366,6 +3658,7 @@ mod tests {
             wave_ms_p95: 1.1,
             wave_ms_p99: 1.2,
             per_rank,
+            per_device: Vec::new(),
             nic_deltas: vec![PortCounterDelta {
                 device: "mlx5_1".to_owned(),
                 port: 1,
@@ -3407,7 +3700,7 @@ mod tests {
             TransportKind::Roce,
             &cfg_gpu,
             plan,
-            Some(probe_mlx5_0),
+            vec![probe_mlx5_0],
             vec![pass],
         )?;
         assert!(
@@ -3449,6 +3742,7 @@ mod tests {
                     / 1e9
                     / wall_seconds,
                 gpu_landed_waves: 0,
+                landing_device: None,
                 wave_arrival_p50_ms: None,
                 wave_arrival_p95_ms: None,
             })
@@ -3478,6 +3772,7 @@ mod tests {
             wave_ms_p95: 1.1,
             wave_ms_p99: 1.2,
             per_rank,
+            per_device: Vec::new(),
             nic_deltas: vec![PortCounterDelta {
                 device: "mlx5_0".to_owned(),
                 port: 1,
@@ -3521,7 +3816,7 @@ mod tests {
                 TransportKind::Roce,
                 &cfg_gpu,
                 plan.clone(),
-                Some(probe),
+                vec![probe],
                 vec![pass.clone()],
             )?;
             assert!(
@@ -3535,10 +3830,248 @@ mod tests {
             );
         }
 
-        // Only when `gpu_landing_probe` is `None` may corroboration sum `nic_deltas`.
+        // Only with no landing probes may corroboration sum `nic_deltas`.
         let no_probe_report =
-            summarize_report(TransportKind::Roce, &cfg_gpu, plan, None, vec![pass])?;
+            summarize_report(TransportKind::Roce, &cfg_gpu, plan, Vec::new(), vec![pass])?;
         assert!(no_probe_report.gate_eligible);
+        Ok(())
+    }
+
+    fn args(raw: &[&str]) -> Vec<String> {
+        raw.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    const SIX_PEERS: &str = "10.55.0.1:19891,10.55.0.2:19892,10.55.0.3:19893,10.55.0.4:19894,10.55.0.5:19895,10.55.0.6:19896";
+
+    /// #574 dual-GPU probe: `--devices 0,1` puts Spark ranks 0-2 on GPU0 and 3-5 on GPU1.
+    #[test]
+    fn devices_flag_splits_six_ranks_three_per_gpu() -> Result<()> {
+        let cfg = parse_client_args(
+            &args(&["--peers", SIX_PEERS, "--intake", "gpu", "--devices", "0,1"]),
+            false,
+        )?;
+        assert_eq!(cfg.devices, vec![0, 1]);
+        assert_eq!(cfg.primary_device(), 0);
+        assert_eq!(cfg.rank_landing_devices(6)?, vec![0, 0, 0, 1, 1, 1]);
+
+        // Order is the block order: `1,0` lands ranks 0-2 on GPU1.
+        assert_eq!(rank_landing_devices(6, &[1, 0])?, vec![1, 1, 1, 0, 0, 0]);
+        assert_eq!(rank_landing_devices(6, &[0])?, vec![0; 6]);
+        assert_eq!(rank_landing_devices(6, &[0, 1, 2])?, vec![0, 0, 1, 1, 2, 2]);
+        assert!(rank_landing_devices(5, &[0, 1]).is_err(), "uneven split must fail closed");
+        assert!(rank_landing_devices(4, &[0, 1, 2]).is_err());
+        assert!(rank_landing_devices(0, &[0]).is_err());
+        assert!(rank_landing_devices(6, &[]).is_err());
+
+        assert_eq!(
+            device_groups(&[0, 0, 0, 1, 1, 1]),
+            vec![(0, vec![0, 1, 2]), (1, vec![3, 4, 5])]
+        );
+        assert_eq!(device_groups(&[1, 1, 0, 0]), vec![(1, vec![0, 1]), (0, vec![2, 3])]);
+
+        // `--device N` stays the single-GPU form; gpu intake lands every rank there.
+        let single = parse_client_args(&args(&["--peers", SIX_PEERS, "--intake", "gpu", "--device", "1"]), false)?;
+        assert_eq!(single.devices, vec![1]);
+        assert_eq!(single.rank_landing_devices(6)?, vec![1; 6]);
+        let pinned = parse_client_args(&args(&["--peers", SIX_PEERS, "--intake", "pinned-h2d"]), false)?;
+        assert_eq!(pinned.rank_landing_devices(6)?, vec![0; 6]);
+        let host = parse_client_args(&args(&["--peers", SIX_PEERS]), false)?;
+        assert!(host.rank_landing_devices(6)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn devices_flag_rejects_bad_lists_and_non_gpu_intakes() {
+        for bad in ["", "0,", ",1", "0,0", "-1", "0,-1", "a", "0;1", "1.5"] {
+            assert!(parse_device_list(bad).is_err(), "--devices `{bad}` must be rejected");
+        }
+        assert_eq!(parse_device_list(" 0 , 1 ").unwrap(), vec![0, 1]);
+
+        let reject = |raw: &[&str], why: &str| {
+            assert!(parse_client_args(&args(raw), false).is_err(), "{why}");
+        };
+        reject(&["--peers", SIX_PEERS, "--intake", "host", "--devices", "0,1"], "host intake cannot split");
+        reject(&["--peers", SIX_PEERS, "--intake", "pinned-h2d", "--devices", "0,1"], "pinned-h2d cannot split");
+        reject(
+            &["--peers", SIX_PEERS, "--transport", "tcp", "--intake", "gpu", "--devices", "0,1"],
+            "tcp cannot split",
+        );
+        reject(
+            &["--peers", "10.55.0.1:19891,10.55.0.2:19892,10.55.0.3:19893", "--intake", "gpu", "--devices", "0,1"],
+            "3 ranks do not split over 2 GPUs",
+        );
+        reject(&["--peers", SIX_PEERS, "--intake", "gpu", "--device", "0", "--devices", "0,1"], "both flags");
+        reject(&["--peers", SIX_PEERS, "--intake", "gpu", "--devices", "0,1", "--devices", "0,1"], "flag twice");
+        reject(&["--peers", SIX_PEERS, "--intake", "gpu", "--device", "-1"], "negative device");
+        reject(&["--intake", "host", "--devices", "0,1"], "no peers still validates the intake");
+        // Loopback self-test is TCP + host: no split.
+        assert!(parse_client_args(&args(&["--devices", "0,1"]), true).is_err());
+    }
+
+    /// Per-GPU totals: each GPU's bytes are its own ranks' bytes and its landing time is the
+    /// last of its ranks per wave; total equals the sum over GPUs.
+    #[test]
+    fn per_device_metrics_split_bytes_and_landing_times() -> Result<()> {
+        let rank_devices = [0, 0, 0, 1, 1, 1];
+        let rank_bytes = [10_000_000_000u64, 10_000_000_000, 10_000_000_000, 5_000_000_000, 5_000_000_000, 5_000_000_000];
+        let landed = vec![vec![30.0, 10.0, 20.0], vec![50.0, 40.0, 60.0]];
+        let devices = summarize_devices(&rank_devices, &rank_bytes, &landed, 2.0)?;
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0].device, 0);
+        assert_eq!(devices[0].ranks, vec![0, 1, 2]);
+        assert_eq!(devices[0].reply_wire_bytes, 30_000_000_000);
+        assert!((devices[0].reply_ingest_gb_s - 15.0).abs() < 1e-9);
+        assert_eq!(devices[0].wave_landed_p50_ms, Some(20.0));
+        assert_eq!(devices[1].device, 1);
+        assert_eq!(devices[1].ranks, vec![3, 4, 5]);
+        assert!((devices[1].reply_ingest_gb_s - 7.5).abs() < 1e-9);
+        assert_eq!(devices[1].wave_landed_p95_ms, Some(60.0));
+        let total: f64 = devices.iter().map(|d| d.reply_ingest_gb_s).sum();
+        assert!((total - 22.5).abs() < 1e-9);
+
+        // pinned-h2d: one device, no landing samples.
+        let one = summarize_devices(&[0; 6], &rank_bytes, &[], 2.0)?;
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].ranks, vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(one[0].wave_landed_p50_ms, None);
+
+        assert!(summarize_devices(&[0, 1], &rank_bytes, &[], 2.0).is_err(), "rank count mismatch");
+        assert!(summarize_devices(&rank_devices, &rank_bytes, &[vec![1.0]], 2.0).is_err(), "sample groups mismatch");
+        assert!(summarize_devices(&rank_devices, &rank_bytes, &landed, 0.0).is_err(), "zero wall");
+        Ok(())
+    }
+
+    /// CPU dry run of the split: per-GPU planned bytes sum to the 6-rank pass total.
+    #[test]
+    fn dry_run_split_landing_reports_per_gpu_plan_bytes() -> Result<()> {
+        let plan = WorkloadPlan::build(6, 63, 8192, 2752, false, WireFormat::I8, 3, 4)?;
+        let split = dry_run_split_landing(&plan, &[0, 1])?;
+        assert_eq!(split["rank_landing_devices"], serde_json::json!([0, 0, 0, 1, 1, 1]));
+        let per_device = split["per_device"].as_array().context("per_device array")?;
+        assert_eq!(per_device.len(), 2);
+        let sum: u64 = per_device
+            .iter()
+            .map(|d| d["pass_reply_wire_bytes"].as_u64().unwrap())
+            .sum();
+        assert_eq!(sum, plan.pass_reply_wire_bytes_total);
+        assert_eq!(per_device[0]["pass_reply_wire_bytes"].as_u64(), Some(3 * plan.pass_reply_wire_bytes_per_rank));
+        assert_eq!(per_device[1]["ranks"], serde_json::json!([3, 4, 5]));
+        assert!(dry_run_split_landing(&plan, &[0, 1, 2, 3]).is_err());
+        Ok(())
+    }
+
+    /// Split-landing reports carry the device split, and every per-GPU probe must name the
+    /// same NIC for GPU-intake NIC corroboration (fail closed otherwise).
+    #[test]
+    fn split_landing_report_lists_devices_and_requires_one_nic() -> Result<()> {
+        let plan = WorkloadPlan::build(6, 63, 8192, 2752, false, WireFormat::I8, 3, 4)?;
+        let wall = 4.5;
+        let reply_wire = plan.pass_reply_wire_bytes_total;
+        let req_wire = plan.pass_request_wire_bytes_total;
+        let verdict = evaluate_gate(plan.pass_reply_payload_bytes_total, reply_wire, req_wire, plan.tokens_per_layer, wall, 26.0)?;
+        let rank_devices = [0, 0, 0, 1, 1, 1];
+        let per_rank: Vec<RankMetrics> = (0..plan.world)
+            .map(|rank| RankMetrics {
+                rank,
+                peer: format!("10.55.0.{}:1989{}", rank + 1, rank + 1),
+                executor_id: 27 + rank as u64,
+                reply_payload_bytes: plan.pass_reply_payload_bytes_per_rank,
+                reply_wire_bytes: plan.pass_reply_wire_bytes_per_rank,
+                request_wire_bytes: plan.pass_request_wire_bytes_per_rank,
+                total_wire_bytes: plan.pass_total_wire_bytes_per_rank,
+                reply_ingest_gb_s: plan.pass_reply_wire_bytes_per_rank as f64 / 1e9 / wall,
+                total_wire_gb_s: plan.pass_total_wire_bytes_per_rank as f64 / 1e9 / wall,
+                gpu_landed_waves: plan.total_waves,
+                landing_device: Some(rank_devices[rank]),
+                wave_arrival_p50_ms: Some(10.0),
+                wave_arrival_p95_ms: Some(12.0),
+            })
+            .collect();
+        let rank_reply_wire = vec![plan.pass_reply_wire_bytes_per_rank; plan.world];
+        let pass = PassReport {
+            repeat: 1,
+            wall_seconds: wall,
+            waves_completed: plan.total_waves,
+            reply_payload_bytes: plan.pass_reply_payload_bytes_total,
+            reply_wire_bytes: reply_wire,
+            request_wire_bytes: req_wire,
+            total_wire_bytes: reply_wire + req_wire,
+            reply_ingest_gb_s: verdict.reply_ingest_gb_s,
+            request_egress_gb_s: verdict.request_egress_gb_s,
+            total_wire_gb_s: verdict.total_wire_gb_s,
+            implied_wire_ceiling_tok_s: verdict.implied_wire_ceiling_tok_s,
+            wave_ms_mean: 1.0,
+            wave_ms_p50: 1.0,
+            wave_ms_p95: 1.1,
+            wave_ms_p99: 1.2,
+            per_rank,
+            per_device: summarize_devices(&rank_devices, &rank_reply_wire, &[], wall)?,
+            nic_deltas: vec![PortCounterDelta {
+                device: "mlx5_0".to_owned(),
+                port: 1,
+                link_gbps: Some(400.0),
+                mtu: Some(9000),
+                rx_bytes: Some(reply_wire + 1_000_000),
+                tx_bytes: Some(req_wire + 4096),
+                rx_gb_s: Some((reply_wire + 1_000_000) as f64 / 1e9 / wall),
+                tx_gb_s: Some((req_wire + 4096) as f64 / 1e9 / wall),
+                total_gb_s: Some((reply_wire + req_wire) as f64 / 1e9 / wall),
+                hw_error_deltas: BTreeMap::new(),
+                counter_reset_detected: false,
+            }],
+            host_load: HostLoadWindow::from_samples(HostLoad::default(), HostLoad::default()),
+            verdict,
+        };
+        let probe = |cuda_device: i32, rdma: &str, gpu_root: &str| GpuLandingProbe {
+            rdma_device: rdma.to_owned(),
+            cuda_device,
+            dma_buf: true,
+            gpudirect_rdma: true,
+            writes_ordering: 100,
+            can_flush_remote_writes: false,
+            flush_writes_options: 1,
+            same_root_complex: false,
+            rdma_root_bus: "pci0000:00".to_owned(),
+            gpu_root_bus: gpu_root.to_owned(),
+            registered: true,
+            gpu_gbps: 20.0,
+            host_gbps: 50.0,
+            status: "ok".to_owned(),
+            error: None,
+        };
+        let cfg_split = parse_client_args(
+            &args(&["--peers", SIX_PEERS, "--intake", "gpu", "--devices", "0,1"]),
+            false,
+        )?;
+        let report = summarize_report(
+            TransportKind::Roce,
+            &cfg_split,
+            plan.clone(),
+            vec![probe(0, "mlx5_0", "pci0000:10"), probe(1, "mlx5_0", "pci0000:e0")],
+            vec![pass.clone()],
+        )?;
+        assert!(report.gate_eligible, "{:?}", report.gate_ineligible_reason);
+        assert_eq!(report.cuda_devices, vec![0, 1]);
+        assert_eq!(report.rank_landing_devices, vec![0, 0, 0, 1, 1, 1]);
+        let json = serde_json::to_value(&report)?;
+        assert_eq!(json["cuda_devices"], serde_json::json!([0, 1]));
+        assert_eq!(json["gpu_landing_probes"][1]["gpu_root_bus"], "pci0000:e0");
+        assert_eq!(json["passes"][0]["per_device"][1]["ranks"], serde_json::json!([3, 4, 5]));
+        assert_eq!(json["passes"][0]["per_rank"][4]["landing_device"], 1);
+
+        let disagree = summarize_report(
+            TransportKind::Roce,
+            &cfg_split,
+            plan,
+            vec![probe(0, "mlx5_0", "pci0000:10"), probe(1, "mlx5_1", "pci0000:e0")],
+            vec![pass],
+        )?;
+        assert!(!disagree.gate_eligible);
+        assert!(disagree
+            .gate_ineligible_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("disagree on rdma_device"));
         Ok(())
     }
 

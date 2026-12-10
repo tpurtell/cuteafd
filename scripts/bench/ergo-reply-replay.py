@@ -19,6 +19,11 @@ Hardware leases are NEVER auto-acquired by this script; wrap live runs inside:
 
 Use `--dry-run` to inspect the exact lease, SSH, and coordinator commands without side effects,
 or `--mock-loopback` to run a CPU-only 6-rank loopback self-test with zero hardware locks.
+
+Arms (#574 dual-GPU probe): each `--intakes` entry is `INTAKE[@DEVICES]`, where DEVICES is
+one CUDA ordinal or `+`-joined ordinals (`gpu@0`, `gpu@1`, `gpu@0+1`). A bare intake uses
+`--device`. `gpu@0+1` passes `--devices 0,1` to the client: Spark ranks 0-2 land in GPU0's
+dma-buf ring and 3-5 in GPU1's. Only `gpu` arms may split; required locks cover every GPU used.
 """
 
 from __future__ import annotations
@@ -64,6 +69,14 @@ CANONICAL_LOCK_ORDER: tuple[str, ...] = (
     "cassowary",
 )
 VALID_INTAKES: tuple[str, ...] = ("host", "gpu", "pinned-h2d")
+VALID_DEVICES: tuple[int, ...] = (0, 1)
+GPU_LOCKS: dict[int, str] = {0: "gpu0", 1: "gpu1"}
+# Dual-GPU reading bands (#574, ask #211), stated before the run: a split arm at or above
+# SCALES_FRACTION of the pinned-h2d line-rate control means the ~28.9 GB/s single-GPU cap
+# is per target root complex; at or below SHARED_FRACTION of the best single-GPU arm means
+# the cap is the NIC's own cross-RC egress, shared by both GPUs.
+DUAL_GPU_SCALES_FRACTION = 0.90
+DUAL_GPU_SHARED_FRACTION = 1.10
 VALID_FORMATS: tuple[str, ...] = ("i8", "fp8", "nvfp4", "bf16")
 VERDICT_PASS = "PASS_PROCEED_PHASE1A"
 VERDICT_STOP = "STOP_REPLAN_WIRE_CODECS"
@@ -84,6 +97,24 @@ class SparkTarget:
 
 
 @dataclass(frozen=True)
+class Arm:
+    """One coordinator run: an intake mode landing on one or more CUDA devices."""
+
+    label: str
+    intake: str
+    devices: tuple[int, ...]
+
+    @property
+    def slug(self) -> str:
+        return arm_slug(self.label)
+
+
+def arm_slug(label: str) -> str:
+    """File-name form of an arm label (`gpu@0+1` -> `gpu-dev0+1`)."""
+    return label.replace("@", "-dev")
+
+
+@dataclass(frozen=True)
 class FleetPlan:
     mode: str
     session_id: str
@@ -91,6 +122,7 @@ class FleetPlan:
     lease_command: list[str]
     cuda_device: int
     intakes: list[str]
+    arm_devices: dict[str, list[int]]
     wire_format: str
     layers: int
     tokens: int
@@ -112,7 +144,7 @@ class FleetPlan:
     output_dir: str
 
 
-def required_hardware_locks(hosts: Sequence[str], cuda_device: int) -> list[str]:
+def required_hardware_locks(hosts: Sequence[str], cuda_devices: Sequence[int]) -> list[str]:
     """Returns required PeerSwarm hardware locks in canonical lock acquisition order."""
     locks: set[str] = set()
     for host in hosts:
@@ -121,12 +153,12 @@ def required_hardware_locks(hosts: Sequence[str], cuda_device: int) -> list[str]
                 f"unknown Spark host `{host}`; expected one of {', '.join(DEFAULT_SPARK_HOSTS)}"
             )
         locks.add(HOST_LOCK_MAP[host])
-    if cuda_device == 0:
-        locks.add("gpu0")
-    elif cuda_device == 1:
-        locks.add("gpu1")
-    else:
-        raise ValueError(f"--device must be 0 (gpu0) or 1 (gpu1), got {cuda_device}")
+    if not cuda_devices:
+        raise ValueError("at least one coordinator CUDA device is required")
+    for device in cuda_devices:
+        if device not in GPU_LOCKS:
+            raise ValueError(f"--device must be 0 (gpu0) or 1 (gpu1), got {device}")
+        locks.add(GPU_LOCKS[device])
     return [lock for lock in CANONICAL_LOCK_ORDER if lock in locks]
 
 
@@ -146,16 +178,54 @@ def check_enclosing_lease(required_locks: Sequence[str], env: dict[str, str] | N
 
 
 def parse_intakes(raw: str) -> list[str]:
+    """Returns the intake mode of every arm in `--intakes` (deduplicated, in order)."""
+    deduped: list[str] = []
+    for arm in parse_arms(raw, default_device=0, world=None):
+        if arm.intake not in deduped:
+            deduped.append(arm.intake)
+    return deduped
+
+
+def parse_arms(raw: str, default_device: int, world: int | None) -> list[Arm]:
+    """Parses `--intakes` arms `INTAKE[@D[+D...]]` (labels unique, order kept).
+
+    A bare intake lands on `default_device`. Multi-device arms are `gpu` only and need
+    `world` (Spark ranks) to split evenly across their devices.
+    """
     items = [tok.strip().lower() for tok in raw.split(",") if tok.strip()]
     if not items:
         raise ValueError("--intakes must select at least one intake mode (host, gpu, pinned-h2d)")
-    deduped: list[str] = []
+    if default_device not in VALID_DEVICES:
+        raise ValueError(f"--device must be 0 (gpu0) or 1 (gpu1), got {default_device}")
+    arms: list[Arm] = []
     for item in items:
-        if item not in VALID_INTAKES:
-            raise ValueError(f"invalid intake `{item}`; expected subset of {', '.join(VALID_INTAKES)}")
-        if item not in deduped:
-            deduped.append(item)
-    return deduped
+        intake, sep, dev_part = item.partition("@")
+        if intake not in VALID_INTAKES:
+            raise ValueError(f"invalid intake `{intake}` in `{item}`; expected subset of {', '.join(VALID_INTAKES)}")
+        if sep:
+            tokens = dev_part.split("+")
+            if not dev_part or any(not tok.isdigit() for tok in tokens):
+                raise ValueError(f"invalid device list in arm `{item}`; expected e.g. gpu@0 or gpu@0+1")
+            devices = tuple(int(tok) for tok in tokens)
+        else:
+            devices = (default_device,)
+        for device in devices:
+            if device not in VALID_DEVICES:
+                raise ValueError(f"arm `{item}` names CUDA device {device}; expected 0 (gpu0) or 1 (gpu1)")
+        if len(set(devices)) != len(devices):
+            raise ValueError(f"arm `{item}` repeats a CUDA device")
+        if len(devices) > 1:
+            if intake != "gpu":
+                raise ValueError(f"arm `{item}`: only gpu (dma-buf) intake can split landing across GPUs")
+            if world is not None and world % len(devices) != 0:
+                raise ValueError(
+                    f"arm `{item}`: {world} Spark ranks do not split evenly across {len(devices)} GPUs"
+                )
+        label = item if sep else intake
+        if any(arm.label == label for arm in arms):
+            continue
+        arms.append(Arm(label=label, intake=intake, devices=devices))
+    return arms
 
 
 def resolve_targets(
@@ -339,9 +409,13 @@ def build_coordinator_command(
     coordinator_bin: str,
     coordinator_native_lib: str,
     targets: Sequence[SparkTarget],
-    intake: str,
+    arm: Arm,
     json_out: Path,
 ) -> list[str]:
+    if len(arm.devices) > 1:
+        device_args = ["--devices", ",".join(str(d) for d in arm.devices)]
+    else:
+        device_args = ["--device", str(arm.devices[0])]
     cmd = [
         coordinator_bin,
         "client",
@@ -350,9 +424,8 @@ def build_coordinator_command(
         "--transport",
         "roce",
         "--intake",
-        intake,
-        "--device",
-        str(args.device),
+        arm.intake,
+        *device_args,
         "--native-lib",
         coordinator_native_lib,
         "--layers",
@@ -393,7 +466,6 @@ def build_coordinator_command(
 def build_fleet_plan(args: argparse.Namespace, session_id: str) -> FleetPlan:
     if args.format not in VALID_FORMATS:
         raise ValueError(f"invalid --format `{args.format}`; expected one of {', '.join(VALID_FORMATS)}")
-    intakes = parse_intakes(args.intakes)
     out_dir = Path(args.output_dir)
 
     if args.mock_loopback:
@@ -421,6 +493,7 @@ def build_fleet_plan(args: argparse.Namespace, session_id: str) -> FleetPlan:
             lease_command=[],
             cuda_device=args.device,
             intakes=["host"],
+            arm_devices={},
             wire_format=args.format,
             layers=args.mock_layers,
             tokens=args.mock_tokens,
@@ -453,7 +526,9 @@ def build_fleet_plan(args: argparse.Namespace, session_id: str) -> FleetPlan:
         )
 
     targets = resolve_targets(args.hosts, args.peer_ips, args.base_port, session_id)
-    locks = required_hardware_locks([t.host for t in targets], args.device)
+    arms = parse_arms(args.intakes, default_device=args.device, world=len(targets))
+    used_devices = sorted({d for arm in arms for d in arm.devices})
+    locks = required_hardware_locks([t.host for t in targets], used_devices)
     spark_cmds: dict[str, list[str]] = {}
     spark_cleanups: dict[str, list[str]] = {}
     for target in targets:
@@ -472,15 +547,15 @@ def build_fleet_plan(args: argparse.Namespace, session_id: str) -> FleetPlan:
         spark_cleanups[target.host] = cleanup
 
     coord_cmds = {
-        intake: build_coordinator_command(
+        arm.label: build_coordinator_command(
             args,
             c_bin,
             c_lib,
             targets,
-            intake,
-            out_dir / f"replay-{intake}.json",
+            arm,
+            out_dir / f"replay-{arm.slug}.json",
         )
-        for intake in intakes
+        for arm in arms
     }
 
     lease_cmd = [
@@ -501,7 +576,7 @@ def build_fleet_plan(args: argparse.Namespace, session_id: str) -> FleetPlan:
         "--device",
         str(args.device),
         "--intakes",
-        ",".join(intakes),
+        ",".join(arm.label for arm in arms),
         "--format",
         args.format,
         "--layers",
@@ -552,7 +627,8 @@ def build_fleet_plan(args: argparse.Namespace, session_id: str) -> FleetPlan:
         required_locks=locks,
         lease_command=lease_cmd,
         cuda_device=args.device,
-        intakes=intakes,
+        intakes=[arm.label for arm in arms],
+        arm_devices={arm.label: list(arm.devices) for arm in arms},
         wire_format=args.format,
         layers=args.layers,
         tokens=args.tokens,
@@ -850,6 +926,111 @@ def evaluate_overall_verdict(plan: FleetPlan, intake_reports: dict[str, dict]) -
     }
 
 
+def _arm_intake(label: str) -> str:
+    return label.partition("@")[0]
+
+
+def _median(values: Sequence[float]) -> float:
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    return ordered[mid] if len(ordered) % 2 else 0.5 * (ordered[mid - 1] + ordered[mid])
+
+
+def per_device_ingest(rep: dict) -> list[dict]:
+    """Median per-GPU reply ingest across a report's timed passes (empty if none recorded)."""
+    by_device: dict[int, dict] = {}
+    for pass_rep in rep.get("passes") or []:
+        for dev in pass_rep.get("per_device") or []:
+            entry = by_device.setdefault(
+                int(dev["device"]),
+                {"device": int(dev["device"]), "ranks": list(dev.get("ranks") or []), "gb_s": [], "p50_ms": []},
+            )
+            entry["gb_s"].append(float(dev["reply_ingest_gb_s"]))
+            if dev.get("wave_landed_p50_ms") is not None:
+                entry["p50_ms"].append(float(dev["wave_landed_p50_ms"]))
+    out = []
+    for entry in by_device.values():
+        out.append(
+            {
+                "device": entry["device"],
+                "ranks": entry["ranks"],
+                "reply_ingest_gb_s": _median(entry["gb_s"]),
+                "wave_landed_p50_ms": _median(entry["p50_ms"]) if entry["p50_ms"] else None,
+            }
+        )
+    return out
+
+
+def evaluate_dual_gpu_scaling(plan: FleetPlan, intake_reports: dict[str, dict]) -> dict | None:
+    """Reads the #574 dual-GPU question from a sweep that has a split `gpu` arm.
+
+    Compares the best split arm's total reply ingest against the best single-GPU `gpu`
+    arm (the ~28.9 GB/s cross-RC cap) and the best host-landing control (pinned-h2d/host,
+    NIC line rate), using the DUAL_GPU_* bands fixed before the run.
+    """
+
+    def ingest(label: str) -> float:
+        return float(intake_reports[label]["summary_verdict"]["reply_ingest_gb_s"])
+
+    completed = [
+        label
+        for label, rep in intake_reports.items()
+        if not _is_failed_intake(rep) and label in plan.arm_devices
+    ]
+    split = [l for l in completed if _arm_intake(l) == "gpu" and len(plan.arm_devices[l]) > 1]
+    if not split:
+        return None
+    single = [l for l in completed if _arm_intake(l) == "gpu" and len(plan.arm_devices[l]) == 1]
+    control = [l for l in completed if _arm_intake(l) in ("pinned-h2d", "host")]
+    best_split = max(split, key=ingest)
+    split_gb_s = ingest(best_split)
+    best_single = max(single, key=ingest) if single else None
+    best_control = max(control, key=ingest) if control else None
+    single_gb_s = ingest(best_single) if best_single else None
+    control_gb_s = ingest(best_control) if best_control else None
+    vs_single = split_gb_s / single_gb_s if single_gb_s else None
+    vs_control = split_gb_s / control_gb_s if control_gb_s else None
+    if vs_control is not None and vs_control >= DUAL_GPU_SCALES_FRACTION:
+        reading = "SCALES"
+        reason = (
+            f"split landing reached {split_gb_s:.2f} GB/s, >= {DUAL_GPU_SCALES_FRACTION:.0%} of the "
+            f"host-landing control ({control_gb_s:.2f} GB/s): the single-GPU cap is per target root complex"
+        )
+    elif vs_single is not None and vs_single <= DUAL_GPU_SHARED_FRACTION:
+        reading = "SHARED_CAP"
+        reason = (
+            f"split landing stayed at {split_gb_s:.2f} GB/s, <= {DUAL_GPU_SHARED_FRACTION:.2f}x the best "
+            f"single-GPU arm ({single_gb_s:.2f} GB/s): the cap is the NIC's cross-RC egress, shared by both GPUs"
+        )
+    elif vs_single is None or vs_control is None:
+        reading = "INCOMPLETE"
+        reason = "need a completed single-GPU gpu arm and a pinned-h2d/host control to read the split"
+    else:
+        reading = "PARTIAL"
+        reason = (
+            f"split landing {split_gb_s:.2f} GB/s is {vs_single:.2f}x the best single-GPU arm and "
+            f"{vs_control:.0%} of the host-landing control"
+        )
+    return {
+        "reading": reading,
+        "reason": reason,
+        "split_arm": best_split,
+        "split_devices": plan.arm_devices[best_split],
+        "split_reply_ingest_gb_s": split_gb_s,
+        "split_per_device": per_device_ingest(intake_reports[best_split]),
+        "best_single_gpu_arm": best_single,
+        "best_single_gpu_reply_ingest_gb_s": single_gb_s,
+        "control_arm": best_control,
+        "control_reply_ingest_gb_s": control_gb_s,
+        "split_vs_single": vs_single,
+        "split_vs_control": vs_control,
+        "bands": {
+            "scales_fraction_of_control": DUAL_GPU_SCALES_FRACTION,
+            "shared_max_ratio_to_single": DUAL_GPU_SHARED_FRACTION,
+        },
+    }
+
+
 def render_markdown_report(
     plan: FleetPlan,
     intake_reports: dict[str, dict],
@@ -877,16 +1058,22 @@ def render_markdown_report(
     lines.extend(
         [
             "",
-            "| Intake | Median Wall (s) | Reply Ingest (GB/s) | Total TX+RX Wire (GB/s) | Wire Ceiling (tok/s) | Byte Accounting | Verdict |",
-            "|---|---:|---:|---:|---:|---|---|",
+            "| Intake | GPUs | Median Wall (s) | Reply Ingest (GB/s) | Total TX+RX Wire (GB/s) | Wire Ceiling (tok/s) | Byte Accounting | Verdict |",
+            "|---|---|---:|---:|---:|---:|---|---|",
         ]
     )
+    def gpus_label(intake: str) -> str:
+        devices = plan.arm_devices.get(intake)
+        if not devices or _arm_intake(intake) == "host":
+            return "host"
+        return "+".join(str(d) for d in devices)
+
     for intake, rep in intake_reports.items():
         if _is_failed_intake(rep):
             rc = rep.get("returncode")
             rc_label = f"rc={rc}" if rc is not None else "error"
             lines.append(
-                f"| `{intake}` | — | **FAILED** | — | — | `failed` | `FAILED ({rc_label})` |"
+                f"| `{intake}` | {gpus_label(intake)} | — | **FAILED** | — | — | `failed` | `FAILED ({rc_label})` |"
             )
             continue
         v = rep["summary_verdict"]
@@ -898,7 +1085,7 @@ def render_markdown_report(
             else:
                 verdict_label = f"{verdict_label} (diagnostic-only)"
         lines.append(
-            f"| `{intake}` | {v['wall_seconds']:.3f} | **{v['reply_ingest_gb_s']:.2f}** | "
+            f"| `{intake}` | {gpus_label(intake)} | {v['wall_seconds']:.3f} | **{v['reply_ingest_gb_s']:.2f}** | "
             f"{v['total_wire_gb_s']:.2f} | {v['implied_wire_ceiling_tok_s']:.0f} | "
             f"`{accounting}` | `{verdict_label}` |"
         )
@@ -930,6 +1117,41 @@ def render_markdown_report(
             extra_notes.append(f"gate_eligible=false: {reason}")
         suffix = f" ({'; '.join(extra_notes)})" if extra_notes else ""
         lines.append(f"- **`{intake}`**: {v['reason']}{suffix}")
+        devices = per_device_ingest(rep)
+        if len(devices) > 1:
+            parts = []
+            for dev in devices:
+                p50 = dev["wave_landed_p50_ms"]
+                p50_label = f", wave landed p50 {p50:.1f} ms" if p50 is not None else ""
+                parts.append(
+                    f"GPU{dev['device']} (ranks {dev['ranks']}): {dev['reply_ingest_gb_s']:.2f} GB/s{p50_label}"
+                )
+            lines.append(f"  - per GPU: {'; '.join(parts)}")
+    scaling = evaluate_dual_gpu_scaling(plan, intake_reports)
+    if scaling is not None:
+        lines.append("")
+        lines.append("## Dual-GPU Split Landing (#574)")
+        lines.append("")
+        lines.append(f"- **Reading**: `{scaling['reading']}` — {scaling['reason']}")
+        lines.append(
+            f"- Split `{scaling['split_arm']}`: {scaling['split_reply_ingest_gb_s']:.2f} GB/s total; "
+            f"best single-GPU `{scaling['best_single_gpu_arm']}`: "
+            + (
+                f"{scaling['best_single_gpu_reply_ingest_gb_s']:.2f} GB/s"
+                if scaling["best_single_gpu_reply_ingest_gb_s"] is not None
+                else "n/a"
+            )
+            + f"; control `{scaling['control_arm']}`: "
+            + (
+                f"{scaling['control_reply_ingest_gb_s']:.2f} GB/s"
+                if scaling["control_reply_ingest_gb_s"] is not None
+                else "n/a"
+            )
+        )
+        lines.append(
+            f"- Bands (fixed before the run): SCALES if split >= {DUAL_GPU_SCALES_FRACTION:.0%} of control; "
+            f"SHARED_CAP if split <= {DUAL_GPU_SHARED_FRACTION:.2f}x best single-GPU; else PARTIAL"
+        )
     if cleanup_failures:
         lines.append("")
         lines.append("## Remote Cleanup Warnings")
@@ -957,7 +1179,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--peer-ips", default=None, help="Optional explicit comma-separated fabric IPs matching --hosts")
     ap.add_argument("--base-port", type=int, default=19891)
     ap.add_argument("--device", type=int, default=0, help="Coordinator CUDA device (0=gpu0, 1=gpu1)")
-    ap.add_argument("--intakes", default="host,gpu,pinned-h2d", help="Comma-separated intake modes: host,gpu,pinned-h2d")
+    ap.add_argument(
+        "--intakes",
+        default="host,gpu,pinned-h2d",
+        help="Comma-separated arms INTAKE[@D[+D]] with INTAKE in host,gpu,pinned-h2d; "
+        "e.g. gpu@0,gpu@1,gpu@0+1,pinned-h2d (gpu@0+1 splits ranks 0-2 -> GPU0, 3-5 -> GPU1)",
+    )
     ap.add_argument("--format", default="i8", choices=VALID_FORMATS)
     ap.add_argument("--layers", type=int, default=63)
     ap.add_argument("--tokens", type=int, default=8192)
@@ -1114,8 +1341,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if startup_error is None:
             for intake in plan.intakes:
                 cmd = plan.coordinator_commands[intake]
-                json_path = out_dir / f"replay-{intake}.json"
-                coord_log = out_dir / f"coordinator-{intake}.log"
+                json_path = out_dir / f"replay-{arm_slug(intake)}.json"
+                coord_log = out_dir / f"coordinator-{arm_slug(intake)}.log"
                 json_path.unlink(missing_ok=True)
                 produced_files.extend([json_path, coord_log])
                 try:
@@ -1233,6 +1460,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     summary: dict[str, object] = {
         "plan": asdict(plan),
         "overall_verdict": overall,
+        "dual_gpu_scaling": evaluate_dual_gpu_scaling(plan, intake_reports),
         "intakes": intake_reports,
         "cleanup_failures": cleanup_failures,
     }
