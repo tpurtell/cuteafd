@@ -706,9 +706,13 @@ const MAX_POOLED_PATTERN_SLABS: usize = 4;
 ///
 /// The mutex is held ONLY for `Vec::pop()` on checkout and `Vec::push()` on drop —
 /// never during slab `.fill()`, `native.response(...)`, or streaming `emit(...)`
-/// callbacks. Sequential requests reuse the pre-allocated slab with zero heap
-/// allocations, while concurrent requests/connections check out independent slabs
-/// without serializing or risking mutex poisoning across I/O.
+/// callbacks. Only sequential reuse (and concurrent checkouts within the currently
+/// pooled count) is allocation-free; concurrent or re-entrant checkouts exceeding
+/// the pool allocate transiently on demand (peak memory up to
+/// `concurrency * slab_bytes`), and on drop at most `MAX_POOLED_PATTERN_SLABS`
+/// slabs are retained while any excess slabs are freed. `--verify-pattern` is
+/// diagnostic-only (`gate_eligible = false`), so transient concurrent allocations
+/// never affect gate-eligible timing.
 struct PatternSlabPool {
     slab_bytes: usize,
     slabs: Mutex<Vec<Vec<u8>>>,
@@ -732,6 +736,8 @@ impl PatternSlabPool {
             let mut pool = self.slabs.lock().unwrap_or_else(|e| e.into_inner());
             pool.pop()
         }
+        // Transient allocation when concurrent checkouts exceed pooled slabs
+        // (peak = concurrency * slab_bytes; at most MAX_POOLED_PATTERN_SLABS retained).
         .unwrap_or_else(|| vec![0u8; self.slab_bytes]);
         PatternSlabGuard {
             pool: self,
@@ -777,7 +783,8 @@ impl Drop for PatternSlabGuard<'_> {
 /// - In `ServerMode::HostCopy` (or TCP loopback where `response_slot` is absent), emits
 ///   a pre-allocated synthetic slab (or checks out a reusable slab from `pattern_pool`
 ///   outside any lock when `pattern_fill` is enabled, performing zero per-request heap
-///   allocations on sequential calls and never holding a mutex across `emit`).
+///   allocations on sequential reuse while allocating transiently for concurrent
+///   checkouts exceeding the pool, and never holding a mutex across `emit`).
 struct ErgoReplayExecutor {
     executor_id: u64,
     max_rows: u32,
@@ -2023,14 +2030,17 @@ fn summarize_observed_gate(
 /// is corroborated by clean hardware NIC `port_rcv_data` deltas (`rx_bytes >=
 /// plan.pass_reply_wire_bytes_total`, `counter_reset_detected == false`, and empty
 /// `hw_error_deltas`). Fails closed (`Err(reason)`) when hardware counters are absent,
-/// reset, errored, or short so GPU intake cannot claim `gate_eligible = true` on a
-/// plan-derived tautology.
+/// when a probed `rdma_device` is absent from `nic_deltas`, or when counters are reset,
+/// errored, or short so GPU intake cannot claim `gate_eligible = true` on a
+/// plan-derived tautology or unrelated NIC traffic.
 fn verify_gpu_nic_corroboration(
     plan: &WorkloadPlan,
     gpu_landing_probe: Option<&GpuLandingProbe>,
     passes: &[PassReport],
 ) -> std::result::Result<(), String> {
-    let preferred_device = gpu_landing_probe.map(|p| p.rdma_device.as_str());
+    let preferred_device = gpu_landing_probe
+        .map(|p| p.rdma_device.trim())
+        .filter(|dev| !dev.is_empty());
     for pass in passes {
         if pass.nic_deltas.is_empty() {
             return Err(format!(
@@ -2043,10 +2053,12 @@ fn verify_gpu_nic_corroboration(
                 let exact: Vec<&PortCounterDelta> =
                     pass.nic_deltas.iter().filter(|d| d.device == dev).collect();
                 if exact.is_empty() {
-                    pass.nic_deltas.iter().collect()
-                } else {
-                    exact
+                    return Err(format!(
+                        "GPU intake (plan_derived_landed_mask) NIC corroboration failed on pass {}: probe device {dev} absent from hardware nic_deltas",
+                        pass.repeat
+                    ));
                 }
+                exact
             }
             None => pass.nic_deltas.iter().collect(),
         };
@@ -3292,6 +3304,118 @@ mod tests {
             serde_json::json!("observed_payload_len")
         );
         assert!(host_report.gate_eligible);
+        Ok(())
+    }
+
+    /// Review #1848 [I3]: when `gpu_landing_probe.rdma_device` is set and absent from
+    /// `nic_deltas`, GPU intake MUST fail closed (`gate_eligible = false`) instead of
+    /// falling back to summing unrelated NICs.
+    #[test]
+    fn gpu_intake_missing_probe_rdma_device_fails_closed() -> Result<()> {
+        let plan = WorkloadPlan::build(6, 63, 8192, 2752, false, WireFormat::I8, 3, 4)?;
+        let wall_seconds = 5.0;
+        let reply_payload = plan.pass_reply_payload_bytes_total;
+        let reply_wire = plan.pass_reply_wire_bytes_total;
+        let req_wire = plan.pass_request_wire_bytes_total;
+        let per_rank: Vec<RankMetrics> = (0..plan.world)
+            .map(|rank| RankMetrics {
+                rank,
+                peer: format!("10.55.0.{}:1989{}", rank + 1, rank + 1),
+                executor_id: 27 + rank as u64,
+                reply_payload_bytes: reply_payload / plan.world as u64,
+                reply_wire_bytes: reply_wire / plan.world as u64,
+                request_wire_bytes: req_wire / plan.world as u64,
+                total_wire_bytes: (reply_wire + req_wire) / plan.world as u64,
+                reply_ingest_gb_s: (reply_wire / plan.world as u64) as f64 / 1e9 / wall_seconds,
+                total_wire_gb_s: ((reply_wire + req_wire) / plan.world as u64) as f64
+                    / 1e9
+                    / wall_seconds,
+                gpu_landed_waves: 0,
+                wave_arrival_p50_ms: None,
+                wave_arrival_p95_ms: None,
+            })
+            .collect();
+        let verdict = evaluate_gate(
+            reply_payload,
+            reply_wire,
+            req_wire,
+            plan.tokens_per_layer,
+            wall_seconds,
+            26.0,
+        )?;
+        let pass = PassReport {
+            repeat: 1,
+            wall_seconds,
+            waves_completed: plan.total_waves,
+            reply_payload_bytes: reply_payload,
+            reply_wire_bytes: reply_wire,
+            request_wire_bytes: req_wire,
+            total_wire_bytes: reply_wire + req_wire,
+            reply_ingest_gb_s: verdict.reply_ingest_gb_s,
+            request_egress_gb_s: verdict.request_egress_gb_s,
+            total_wire_gb_s: verdict.total_wire_gb_s,
+            implied_wire_ceiling_tok_s: verdict.implied_wire_ceiling_tok_s,
+            wave_ms_mean: 1.0,
+            wave_ms_p50: 1.0,
+            wave_ms_p95: 1.1,
+            wave_ms_p99: 1.2,
+            per_rank,
+            nic_deltas: vec![PortCounterDelta {
+                device: "mlx5_1".to_owned(),
+                port: 1,
+                link_gbps: Some(400.0),
+                mtu: Some(9000),
+                rx_bytes: Some(reply_wire * 2),
+                tx_bytes: Some(req_wire + 4096),
+                rx_gb_s: Some((reply_wire * 2) as f64 / 1e9 / wall_seconds),
+                tx_gb_s: Some((req_wire + 4096) as f64 / 1e9 / wall_seconds),
+                total_gb_s: Some((reply_wire * 2 + req_wire + 4096) as f64 / 1e9 / wall_seconds),
+                hw_error_deltas: BTreeMap::new(),
+                counter_reset_detected: false,
+            }],
+            host_load: HostLoadWindow::from_samples(HostLoad::default(), HostLoad::default()),
+            verdict,
+        };
+        let probe_mlx5_0 = GpuLandingProbe {
+            rdma_device: "mlx5_0".to_owned(),
+            cuda_device: 0,
+            dma_buf: true,
+            gpudirect_rdma: true,
+            writes_ordering: 100,
+            can_flush_remote_writes: false,
+            flush_writes_options: 1,
+            same_root_complex: false,
+            rdma_root_bus: "pci0000:00".to_owned(),
+            gpu_root_bus: "pci0000:10".to_owned(),
+            registered: true,
+            gpu_gbps: 20.0,
+            host_gbps: 50.0,
+            status: "ok".to_owned(),
+            error: None,
+        };
+        let cfg_gpu = ClientConfig {
+            intake: IntakeMode::Gpu,
+            ..Default::default()
+        };
+        let report = summarize_report(
+            TransportKind::Roce,
+            &cfg_gpu,
+            plan,
+            Some(probe_mlx5_0),
+            vec![pass],
+        )?;
+        assert!(
+            !report.gate_eligible,
+            "missing preferred rdma_device must fail closed even when another NIC has high rx_bytes"
+        );
+        let reason = report
+            .gate_ineligible_reason
+            .as_deref()
+            .unwrap_or("");
+        assert!(
+            reason.contains("probe device mlx5_0 absent from hardware nic_deltas"),
+            "unexpected gate_ineligible_reason: {reason:?}"
+        );
         Ok(())
     }
 

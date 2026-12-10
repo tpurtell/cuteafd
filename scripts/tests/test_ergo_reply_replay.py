@@ -766,6 +766,310 @@ class ErgoReplyReplayRunnerTests(unittest.TestCase):
             self.assertIn("dodo", report_md)
             self.assertIn("Connection refused", report_md)
 
+    def test_local_ssh_kill_wait_timeout_records_warning_and_cleans_remaining_hosts(self) -> None:
+        # Review #1848 [I1]: surviving launcher after kill()+wait(5) must warn, record failure,
+        # clean up all remaining hosts, and never mask an original exception.
+        class CustomProc:
+            def __init__(self, host: str, mode: str) -> None:
+                self.host = host
+                self.mode = mode
+                self.returncode: int | None = None
+                self.wait_calls: list[int | None] = []
+                self.killed = False
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                self.wait_calls.append(timeout)
+                if self.mode == "survives_kill":
+                    raise subprocess.TimeoutExpired(cmd=["ssh", self.host], timeout=timeout or 0)
+                if self.mode == "dies_on_kill":
+                    if not self.killed:
+                        raise subprocess.TimeoutExpired(cmd=["ssh", self.host], timeout=timeout or 0)
+                    self.returncode = -9
+                    return -9
+                self.returncode = 0
+                return 0
+
+            def kill(self):
+                self.killed = True
+                if self.mode == "dies_on_kill":
+                    self.returncode = -9
+
+        def run_case(tmp: str, wait_side_effect=None):
+            modes = {
+                "ostrich": "survives_kill",
+                "dodo": "dies_on_kill",
+                "emu": "clean",
+            }
+            procs_by_host: dict[str, CustomProc] = {}
+            payload = self._make_intake_report(42.0, runner.VERDICT_PASS)
+
+            def fake_popen(cmd, *_args, **_kwargs):
+                for host in modes:
+                    if host in cmd:
+                        proc = CustomProc(host, modes[host])
+                        procs_by_host[host] = proc
+                        return proc
+                raise AssertionError(f"unexpected popen cmd: {cmd}")
+
+            def fake_run(cmd, *_args, **_kwargs):
+                if cmd and cmd[0] == "ssh":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                json_out = Path(cmd[cmd.index("--json-out") + 1])
+                json_out.write_text(json.dumps(payload), encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0)
+
+            argv = [
+                "--hosts",
+                "ostrich,dodo,emu",
+                "--intakes",
+                "host",
+                "--coordinator-bin",
+                "/opt/test/x86/ergo-reply-replay",
+                "--coordinator-native-lib",
+                "/opt/test/x86/libcuteafd_native.so",
+                "--spark-bin",
+                "/opt/test/arm64/ergo-reply-replay",
+                "--spark-native-lib",
+                "/opt/test/arm64/libcuteafd_native.so",
+                "--output-dir",
+                tmp,
+            ]
+            stderr_buf = io.StringIO()
+            stdout_buf = io.StringIO()
+            with (
+                mock.patch.dict(runner.os.environ, {"PEERSWARM_LOCKS_HELD": "sparks,gpu0"}),
+                mock.patch.object(runner.subprocess, "Popen", side_effect=fake_popen),
+                mock.patch.object(
+                    runner,
+                    "wait_for_spark_listener",
+                    side_effect=wait_side_effect,
+                    return_value=None,
+                ),
+                mock.patch.object(runner.subprocess, "run", side_effect=fake_run),
+                mock.patch.object(sys, "stderr", stderr_buf),
+                mock.patch.object(sys, "stdout", stdout_buf),
+            ):
+                rc = runner.main(argv)
+            return rc, procs_by_host, stderr_buf.getvalue()
+
+        # Case A: normal run completes, records ostrich kill-timeout & dodo kill, cleans up emu.
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, procs, stderr = run_case(tmp)
+            self.assertEqual(rc, 0)
+            self.assertTrue(procs["ostrich"].killed)
+            self.assertEqual(procs["ostrich"].wait_calls, [10, 5])
+            self.assertTrue(procs["dodo"].killed)
+            self.assertEqual(procs["dodo"].wait_calls, [10, 5])
+            self.assertFalse(procs["emu"].killed)
+            self.assertEqual(procs["emu"].wait_calls, [10])
+            self.assertIn("ostrich", stderr)
+            self.assertIn("still alive 5s after kill", stderr)
+            self.assertIn("dodo", stderr)
+            results = json.loads((Path(tmp) / "results.json").read_text(encoding="utf-8"))
+            failures = {f["host"]: f for f in results["cleanup_failures"]}
+            self.assertEqual(set(failures.keys()), {"ostrich", "dodo"})
+            self.assertEqual(failures["ostrich"]["kind"], "local_ssh_kill_timeout")
+            self.assertIsNone(failures["ostrich"]["returncode"])
+            self.assertEqual(failures["dodo"]["kind"], "local_ssh_kill")
+            self.assertEqual(failures["dodo"]["returncode"], -9)
+            report_md = (Path(tmp) / "REPORT.md").read_text(encoding="utf-8")
+            self.assertIn("## Remote Cleanup Warnings", report_md)
+            self.assertIn("local_ssh_kill_timeout", report_md)
+            self.assertIn("local_ssh_kill", report_md)
+            self.assertTrue((Path(tmp) / "SHA256SUMS").is_file())
+
+        # Case B: original BaseException (KeyboardInterrupt) is NOT masked by ostrich wait(5)
+        # timeout, and remaining hosts (dodo, emu) are still cleaned up in finally.
+        with tempfile.TemporaryDirectory() as tmp:
+            procs_seen: dict[str, CustomProc] = {}
+            stderr_buf = io.StringIO()
+
+            def fake_popen_b(cmd, *_args, **_kwargs):
+                for host, mode in (
+                    ("ostrich", "survives_kill"),
+                    ("dodo", "dies_on_kill"),
+                    ("emu", "clean"),
+                ):
+                    if host in cmd:
+                        proc = CustomProc(host, mode)
+                        procs_seen[host] = proc
+                        return proc
+                raise AssertionError(f"unexpected popen cmd: {cmd}")
+
+            argv = [
+                "--hosts",
+                "ostrich,dodo,emu",
+                "--intakes",
+                "host",
+                "--coordinator-bin",
+                "/opt/test/x86/ergo-reply-replay",
+                "--coordinator-native-lib",
+                "/opt/test/x86/libcuteafd_native.so",
+                "--spark-bin",
+                "/opt/test/arm64/ergo-reply-replay",
+                "--spark-native-lib",
+                "/opt/test/arm64/libcuteafd_native.so",
+                "--output-dir",
+                tmp,
+            ]
+            with (
+                mock.patch.dict(runner.os.environ, {"PEERSWARM_LOCKS_HELD": "sparks,gpu0"}),
+                mock.patch.object(runner.subprocess, "Popen", side_effect=fake_popen_b),
+                mock.patch.object(
+                    runner,
+                    "wait_for_spark_listener",
+                    side_effect=KeyboardInterrupt("operator abort"),
+                ),
+                mock.patch.object(
+                    runner.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(["ssh"], 0, stdout="", stderr=""),
+                ),
+                mock.patch.object(sys, "stderr", stderr_buf),
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    runner.main(argv)
+            self.assertEqual(procs_seen["ostrich"].wait_calls, [10, 5])
+            self.assertTrue(procs_seen["dodo"].killed)
+            self.assertEqual(procs_seen["dodo"].wait_calls, [10, 5])
+            self.assertEqual(procs_seen["emu"].wait_calls, [10])
+            self.assertIn("still alive 5s after kill", stderr_buf.getvalue())
+
+    def test_wait_for_spark_listener_failure_persists_failed_artifacts_and_cleanup_failures(
+        self,
+    ) -> None:
+        # Review #1848 [I2]: RuntimeError from wait_for_spark_listener must NOT bypass
+        # results.json / REPORT.md / SHA256SUMS persistence or drop cleanup_failures.
+        for extra_args in ([], ["--allow-stop-exit-0"]):
+            with tempfile.TemporaryDirectory() as tmp:
+                executed_intakes: list[str] = []
+                cleanup_hosts: list[str] = []
+
+                class FakeProc:
+                    def __init__(self) -> None:
+                        self.returncode: int | None = None
+                        self.waited = False
+
+                    def poll(self):
+                        return self.returncode
+
+                    def wait(self, timeout=None):
+                        self.waited = True
+                        self.returncode = 0
+                        return 0
+
+                    def kill(self):
+                        self.returncode = -9
+
+                fake_procs: list[FakeProc] = []
+
+                def fake_popen(*_args, **_kwargs):
+                    p = FakeProc()
+                    fake_procs.append(p)
+                    return p
+
+                def fake_wait(target, proc=None, log_path=None, timeout_secs=30.0):
+                    if target.host == "dodo":
+                        if log_path is not None:
+                            log_path.write_text(
+                                "bind failed: Cannot assign requested address\n",
+                                encoding="utf-8",
+                            )
+                        raise RuntimeError(
+                            f"Spark responder on {target.host} ({target.endpoint}) "
+                            f"did not listen within {timeout_secs}s; last probe error: probe rc=1"
+                        )
+
+                def fake_run(cmd, *_args, **kwargs):
+                    if cmd and cmd[0] == "ssh":
+                        for host in ("ostrich", "dodo"):
+                            if host in cmd:
+                                cleanup_hosts.append(host)
+                        if "ostrich" in cmd:
+                            raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs.get("timeout", 30))
+                        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                    executed_intakes.append(cmd[cmd.index("--intake") + 1])
+                    raise AssertionError("coordinator must not run after Spark listener startup failure")
+
+                argv = [
+                    "--hosts",
+                    "ostrich,dodo",
+                    "--intakes",
+                    "gpu,host",
+                    "--coordinator-bin",
+                    "/opt/test/x86/ergo-reply-replay",
+                    "--coordinator-native-lib",
+                    "/opt/test/x86/libcuteafd_native.so",
+                    "--spark-bin",
+                    "/opt/test/arm64/ergo-reply-replay",
+                    "--spark-native-lib",
+                    "/opt/test/arm64/libcuteafd_native.so",
+                    "--output-dir",
+                    tmp,
+                    *extra_args,
+                ]
+                stderr_buf = io.StringIO()
+                stdout_buf = io.StringIO()
+                with (
+                    mock.patch.dict(runner.os.environ, {"PEERSWARM_LOCKS_HELD": "sparks,gpu0"}),
+                    mock.patch.object(runner.subprocess, "Popen", side_effect=fake_popen),
+                    mock.patch.object(runner, "wait_for_spark_listener", side_effect=fake_wait),
+                    mock.patch.object(runner.subprocess, "run", side_effect=fake_run),
+                    mock.patch.object(sys, "stderr", stderr_buf),
+                    mock.patch.object(sys, "stdout", stdout_buf),
+                ):
+                    rc = runner.main(argv)
+
+                self.assertEqual(rc, 3, f"expected exit 3 for extra_args={extra_args}")
+                self.assertEqual(executed_intakes, [])
+                self.assertEqual(cleanup_hosts, ["ostrich", "dodo"])
+                self.assertTrue(all(p.waited for p in fake_procs))
+
+                out_dir = Path(tmp)
+                results_path = out_dir / "results.json"
+                report_path = out_dir / "REPORT.md"
+                sums_path = out_dir / "SHA256SUMS"
+                self.assertTrue(results_path.is_file())
+                self.assertTrue(report_path.is_file())
+                self.assertTrue(sums_path.is_file())
+
+                results = json.loads(results_path.read_text(encoding="utf-8"))
+                self.assertEqual(results["status"], "failed")
+                self.assertFalse(results["gate_eligible"])
+                self.assertIn("did not listen within 30.0s", results["error"])
+                self.assertEqual(results["overall_verdict"]["verdict"], runner.VERDICT_STOP)
+                self.assertIsNone(results["overall_verdict"]["best_intake"])
+                self.assertEqual(results["overall_verdict"]["errored_intakes"], ["gpu", "host"])
+                for intake in ("gpu", "host"):
+                    rep = results["intakes"][intake]
+                    self.assertEqual(rep["status"], "failed")
+                    self.assertFalse(rep["gate_eligible"])
+                    self.assertIn("did not listen within 30.0s", rep["error"])
+                    self.assertIn("Cannot assign requested address", rep["stderr_tail"])
+                self.assertEqual(len(results["cleanup_failures"]), 1)
+                self.assertEqual(results["cleanup_failures"][0]["host"], "ostrich")
+                self.assertEqual(results["cleanup_failures"][0]["kind"], "timeout")
+
+                report_md = report_path.read_text(encoding="utf-8")
+                self.assertIn("Startup Error", report_md)
+                self.assertIn("did not listen within 30.0s", report_md)
+                self.assertIn("Cannot assign requested address", report_md)
+                self.assertIn("## Remote Cleanup Warnings", report_md)
+                self.assertIn("ostrich", report_md)
+
+                sums_text = sums_path.read_text(encoding="utf-8")
+                for fname in (
+                    "fleet-plan.json",
+                    "results.json",
+                    "REPORT.md",
+                    "spark-rank0-ostrich.log",
+                    "spark-rank1-dodo.log",
+                ):
+                    self.assertIn(f"  {fname}", sums_text)
+
 
 if __name__ == "__main__":
     unittest.main()
