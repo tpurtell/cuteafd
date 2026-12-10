@@ -3029,6 +3029,30 @@ def test_spark_reply_formats_reach_the_coordinator_and_every_spark_worker(tmp_pa
         assert [word for word in launch.replace("\\", "").split() if "_REPLY_FORMAT=" in word] == expected, launch
 
 
+@pytest.mark.parametrize("transform", [None, "off"])
+def test_spark_reply_transform_reaches_the_coordinator_and_every_spark_worker(tmp_path, transform):
+    keys = "RTX_GPUS=1\nSPARK_COUNT=6\n" + (f"SPARK_REPLY_TRANSFORM={transform}\n" if transform else "")
+    result = _family_launch_result(tmp_path, ERGO_FIXTURE_CONFIG, "test/ergo", keys)
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    workers = [line for line in lines if "cuteafd expertd-native" in line]
+    serve = next(line for line in lines if "serve-ergo --snapshot" in line)
+    assert len(workers) == 6
+    expected = [f"CUTEAFD_SPARK_REPLY_TRANSFORM={transform}"] if transform else []
+    for launch in [serve, *workers]:
+        assert [word for word in launch.replace("\\", "").split() if "_REPLY_TRANSFORM=" in word] == expected, launch
+
+
+@pytest.mark.parametrize("transform", ["mean", "svd", "on"])
+def test_spark_reply_transform_refuses_everything_but_off_before_launch(tmp_path, transform):
+    result = _family_launch_result(
+        tmp_path, ERGO_FIXTURE_CONFIG, "test/ergo", f"RTX_GPUS=1\nSPARK_COUNT=6\nSPARK_REPLY_TRANSFORM={transform}\n")
+    assert result.returncode == 2, result.stderr
+    message = "must be off, mean or svd" if transform == "on" else "reply-transform kernels are not bound"
+    assert message in result.stderr, result.stderr
+    assert "docker run" not in result.stderr
+
+
 @pytest.mark.parametrize("rtx", [1, 2])
 def test_ergo_decode_rows_128_forwards_and_refuses_above_128(tmp_path, rtx):
     if rtx == 1:

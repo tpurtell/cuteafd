@@ -1131,6 +1131,7 @@ these are not `KEY=VALUE` launch-config keys.
 | `SPARK_INTAKE` | `auto` | `auto`, `gpu`, `pinned`, `host` | How routed partials reach the coordinator GPU. |
 | `SPARK_PREFILL_REPLY_FORMAT` | unset (BF16; Ergo EXL3 experts `i8`) | `bf16`, `fp8`, `nvfp4`; Ergo also `i8` | Spark prefill replies; FP8/NVFP4 exported only in release builds (Ergo exports every format). `i8` is refused outside Ergo. |
 | `SPARK_DECODE_REPLY_FORMAT` | unset (BF16) | `bf16`, `fp8`, `nvfp4`; Ergo also `i8` | Same for decode replies. |
+| `SPARK_REPLY_TRANSFORM` | `off` | `off` (`mean`, `svd` refused until the referenced reply kernels are bound) | Reference transform on compressed Spark partial replies: each record is sent against its rank's unit direction with an exact F32 gain, and the coordinator adds the gain back (`cuteafd_core::reply_ref`). With it, `fp8` and `i8` records grow by a 16-byte gain trailer (8,448 to 8,464 and 8,576 to 8,592 bytes at width 8192); row-scaled `nvfp4` (4,624) and the `i6` wire record (6,416 bytes, row-scaled signed 6-bit codes with an E5M3 scale per 32; not yet a selectable reply format) keep their size. BF16 replies never carry it. |
 | `MIMO_WEIGHT_POLICY` | `auto` | `auto`, `checkpoint` | MiMo weight precision policy. |
 | `MIMO_PREFIX_DRAFT` | `off` | `on`, `off` | MiMo draft on the prefix path. |
 | `QWEN4_MOE_PREFIX_DRAFT` | `off` | `on`, `off` | Qwen4 MoE only: experimental exact external DFlash2 ring marks; see Qwen4 MoE admission. |
@@ -2085,6 +2086,7 @@ original core is already FP8, not an MC publication.
 | `SPARK_EXPERT_DOCKER_DEV` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ |
 | `SPARK_PREFILL_REPLY_FORMAT` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ |
 | `SPARK_DECODE_REPLY_FORMAT` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ |
+| `SPARK_REPLY_TRANSFORM` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ |
 | **Profiling** |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |
 | `PROFILE` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `PROFILE_DIR` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |

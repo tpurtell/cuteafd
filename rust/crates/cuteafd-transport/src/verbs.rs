@@ -4639,7 +4639,7 @@ pub(crate) fn verbs_host_expected_response_wire_bytes(request: &ExpertProtocolV2
         let topk = request.header.route_count as usize / rows;
         let header = if request.debug_checksum_enabled() { EXPERT_PROTOCOL_V2_RESPONSE_DEBUG_HEADER_LEN }
             else { EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN };
-        return header.checked_add(plan.payload(topk, request.header.hidden_dim as usize)?.3)
+        return header.checked_add(plan.layout_with(topk, request.header.hidden_dim as usize, request.partial_reference())?.total)
             .context("verbs-host partial reply wire byte count overflow");
     }
     let hidden_dim = request.header.hidden_dim as usize;

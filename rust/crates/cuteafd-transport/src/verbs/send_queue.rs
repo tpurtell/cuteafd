@@ -140,8 +140,8 @@ fn landed_payload_bytes(request: &ExpertProtocolV2Request) -> Result<usize> {
     if let Some(plan) = &request.partial {
         anyhow::ensure!(rows > 0 && request.header.route_count as usize % rows == 0,
             "GPU-landed partial reply needs a uniform top-k per row");
-        return Ok(plan.payload(request.header.route_count as usize / rows,
-            request.header.hidden_dim as usize)?.3);
+        return Ok(plan.layout_with(request.header.route_count as usize / rows,
+            request.header.hidden_dim as usize, request.partial_reference())?.total);
     }
     let hidden = request.header.hidden_dim as usize;
     let row_bytes = if cuteafd_core::expert_geometry().fp32_combined_reply() {

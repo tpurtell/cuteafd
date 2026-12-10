@@ -221,11 +221,20 @@ pub(crate) fn capture(matches: &ArgMatches, memory: crate::cli::MemoryArgs, grap
         }
         let formats = cuteafd_core::spark_reply::requested();
         let (prefill, decode) = reply_settings(&mut context, formats);
+        transform_setting(&mut context, cuteafd_core::spark_reply::requested_transform());
         tracing::info!(%prefill, %decode, prefill_explicit = formats.prefill.is_some(),
             decode_explicit = formats.decode.is_some(), "resolved Spark reply phase formats");
         cuteafd_bench::context::set(context);
     }
     Ok(())
+}
+
+/// The reply transform rides every record beside the reply formats (`off` by default).
+fn transform_setting(context: &mut cuteafd_bench::context::ServerContext,
+    transform: cuteafd_core::spark_reply::SparkReplyTransform) {
+    context.settings.retain(|setting| setting.name != "spark-reply-transform");
+    context.settings.push(Setting { name: "spark-reply-transform".into(), value: Some(transform.to_string()),
+        default: Some("off".into()), source: "resolved".into() });
 }
 
 fn reply_settings(context: &mut cuteafd_bench::context::ServerContext,
@@ -591,6 +600,10 @@ mod tests {
             assert_eq!(context.settings[1].value.as_deref(), Some("fp8"));
             assert!(context.settings[2..].iter().all(|setting| setting.value.as_deref() == Some("true")));
             assert!(context.settings.iter().all(|setting| setting.source == "resolved"));
+            transform_setting(&mut context, Default::default());
+            transform_setting(&mut context, Default::default());
+            assert_eq!(context.settings.len(), 5, "one transform record");
+            assert_eq!((context.settings[4].value.as_deref(), context.settings[4].default.as_deref()), (Some("off"), Some("off")));
         }
     }
 
