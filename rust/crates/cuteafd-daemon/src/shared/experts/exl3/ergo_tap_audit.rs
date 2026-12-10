@@ -7,21 +7,30 @@
 //! `down_svh`) — zero new AOT kernels, zero extra GPU allocations, and zero hot-path
 //! cost when `CUTEAFD_ERGO_TAP_AUDIT` is unset.
 //!
-//! Every `copy_d2h` call is stream-ordered against the worker's non-blocking stream.
-//! Heavy CPU reduction runs on a bounded background thread pool and flushes atomic JSON
-//! snapshots to `$CUTEAFD_PROFILE_DIR/ergo-tap-audit-<host>-rank<r>-<owner>.json`.
+//! Every `copy_d2h` call is a stream-ordered synchronous D2H copy
+//! (`cudaMemcpyAsync(..., stream)` + `cudaStreamSynchronize(stream)` on the owner stream
+//! only) executed immediately after each expert kernel launch, guaranteeing the reused
+//! scratch buffers are completely snapshotted before the next expert or wave launches.
+//! Heavy CPU reduction runs on a bounded (slab-count and byte-budget) background thread
+//! pool and flushes monotonic atomic JSON snapshots under a dedicated flush lock to
+//! `$CUTEAFD_PROFILE_DIR/ergo-tap-audit-<host>-rank<r>-<owner>.json`.
 
 use anyhow::{Context, Result, bail, ensure};
 use cuteafd_core::ExecutionOwner;
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, NativeLibrary, ergo::HIDDEN};
 use cuteafd_transport::ExpertV2SourceKind;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
-use std::ffi::c_void;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::{OsString, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Ergo backbone routed MoE layer count (`1..=63`, matching `Config::routed_layers()`).
+/// Used only as a fallback when no resident layer list is supplied.
+pub(crate) const ERGO_ROUTED_LAYERS: usize = 63;
 
 /// Exact FP16 maximum finite value (`0x7BFF`).
 pub(crate) const FP16_MAX: f64 = 65_504.0;
@@ -307,9 +316,10 @@ pub(crate) fn had128_row(src: &[f32], dst: &mut [f32]) {
     debug_assert_eq!(src.len(), dst.len());
     debug_assert_eq!(src.len() % 128, 0);
     for (s_chunk, d_chunk) in src.chunks_exact(128).zip(dst.chunks_exact_mut(128)) {
-        let arr: &mut [f32; 128] = d_chunk.try_into().expect("128-element chunk");
-        arr.copy_from_slice(s_chunk);
-        had128_block_inplace(arr);
+        d_chunk.copy_from_slice(s_chunk);
+        if let Ok(arr) = <&mut [f32; 128]>::try_from(d_chunk) {
+            had128_block_inplace(arr);
+        }
     }
 }
 
@@ -1450,6 +1460,36 @@ pub(crate) struct ExpertTapSlab {
     pub(crate) wire_stride: usize,
 }
 
+impl ExpertTapSlab {
+    /// Exact dynamic host payload footprint (in bytes) of this slab's owned buffers
+    /// (excluding the `Arc`-shared `CachedExpertScales` resident in `scale_cache`).
+    pub(crate) fn payload_bytes(&self) -> usize {
+        self.row_metas
+            .len()
+            .saturating_mul(std::mem::size_of::<RowMeta>())
+            .saturating_add(
+                self.up_accum
+                    .len()
+                    .saturating_mul(std::mem::size_of::<f32>()),
+            )
+            .saturating_add(
+                self.activation
+                    .len()
+                    .saturating_mul(std::mem::size_of::<u16>()),
+            )
+            .saturating_add(
+                self.down_rotated
+                    .len()
+                    .saturating_mul(std::mem::size_of::<u16>()),
+            )
+            .saturating_add(
+                self.down_accum
+                    .len()
+                    .saturating_mul(std::mem::size_of::<f32>()),
+            )
+    }
+}
+
 /// Per-slab accumulated deltas merged into `AuditAccumulator` under lock.
 #[derive(Default)]
 struct SlabDelta {
@@ -1871,7 +1911,9 @@ struct AuditAccumulator {
     waves_audited: u64,
     buckets: [FiveTapBundle; 5],
     per_layer: BTreeMap<usize, FiveTapBundle>,
+    layers_since_flush: BTreeSet<usize>,
     dirty: bool,
+    flushes_completed: u64,
     last_flush: Instant,
 }
 
@@ -1881,7 +1923,9 @@ impl AuditAccumulator {
             waves_audited: 0,
             buckets: std::array::from_fn(|_| FiveTapBundle::default()),
             per_layer: BTreeMap::new(),
+            layers_since_flush: BTreeSet::new(),
             dirty: false,
+            flushes_completed: 0,
             last_flush: Instant::now(),
         }
     }
@@ -1896,6 +1940,7 @@ impl AuditAccumulator {
                 dst.merge(src);
             }
         }
+        self.layers_since_flush.insert(delta.layer);
         self.dirty = true;
     }
 
@@ -1940,15 +1985,94 @@ struct ReportMeta {
     owner: String,
     output_path: PathBuf,
     wire_stride: usize,
+    expected_layer_count: usize,
+    expected_last_layer: Option<usize>,
+    flush_interval: Duration,
 }
 
 struct QueueState {
-    queue: VecDeque<ExpertTapSlab>,
+    queue: VecDeque<(ExpertTapSlab, usize)>,
+    queued_bytes: usize,
     in_flight: usize,
     closed: bool,
+    max_queued_slabs: usize,
+    max_queued_bytes: usize,
 }
 
 const MAX_QUEUED_SLABS: usize = 128;
+const MAX_QUEUED_BYTES: usize = 256 * 1024 * 1024;
+const PERIODIC_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
+const IDLE_FLUSH_INTERVAL: Duration = Duration::from_millis(500);
+
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlushTrigger {
+    Periodic,
+    FullLayerCoverage,
+    IdleCompletion,
+    Force,
+}
+
+fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| {
+        tracing::warn!("recovering poisoned Ergo tap audit mutex");
+        poisoned.into_inner()
+    })
+}
+
+fn wait_or_recover<'a, T>(cvar: &Condvar, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
+    cvar.wait(guard).unwrap_or_else(|poisoned| {
+        tracing::warn!("recovering poisoned Ergo tap audit condvar wait");
+        poisoned.into_inner()
+    })
+}
+
+fn expected_layer_coverage(resident_layers: &[usize]) -> (usize, Option<usize>) {
+    if resident_layers.is_empty() {
+        (ERGO_ROUTED_LAYERS, Some(ERGO_ROUTED_LAYERS))
+    } else {
+        let unique: BTreeSet<usize> = resident_layers.iter().copied().collect();
+        (unique.len(), unique.iter().next_back().copied())
+    }
+}
+
+fn enqueue_slab_into(queue_state: &(Mutex<QueueState>, Condvar, Condvar), slab: ExpertTapSlab) {
+    let slab_bytes = slab.payload_bytes();
+    let (lock, not_empty, not_full) = queue_state;
+    let mut st = lock_or_recover(lock);
+    // Bound both slab count and queued host bytes. Always admit a single slab when
+    // `queued_slabs == 0` so an oversized prefill wave can never deadlock.
+    while !st.closed
+        && (st.queue.len() >= st.max_queued_slabs
+            || (!st.queue.is_empty()
+                && st.queued_bytes.saturating_add(slab_bytes) > st.max_queued_bytes))
+    {
+        st = wait_or_recover(not_full, st);
+    }
+    if !st.closed {
+        st.in_flight += 1;
+        st.queued_bytes = st.queued_bytes.saturating_add(slab_bytes);
+        st.queue.push_back((slab, slab_bytes));
+        not_empty.notify_one();
+    }
+}
+
+fn pop_slab_from(queue_state: &(Mutex<QueueState>, Condvar, Condvar)) -> Option<ExpertTapSlab> {
+    let (lock, not_empty, not_full) = queue_state;
+    let mut st = lock_or_recover(lock);
+    while st.queue.is_empty() && !st.closed {
+        st = wait_or_recover(not_empty, st);
+    }
+    match st.queue.pop_front() {
+        Some((slab, slab_bytes)) => {
+            st.queued_bytes = st.queued_bytes.saturating_sub(slab_bytes);
+            not_full.notify_all();
+            Some(slab)
+        }
+        None => None,
+    }
+}
 
 fn safe_name(raw: &str) -> String {
     let cleaned: String = raw
@@ -1975,23 +2099,92 @@ fn owner_slug(owner: ExecutionOwner) -> String {
     }
 }
 
+fn unique_temp_path(path: &Path) -> PathBuf {
+    let pid = std::process::id();
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_name = path
+        .file_name()
+        .map(OsString::from)
+        .unwrap_or_else(|| OsString::from("ergo-tap-audit.json"));
+    tmp_name.push(format!(".{pid}.{seq}.tmp"));
+    path.with_file_name(tmp_name)
+}
+
 fn write_report_atomic(path: &Path, report: &RankTapAuditReport) -> Result<()> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating tap audit dir {}", parent.display()))?;
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating tap audit dir {}", parent.display()))?;
+        }
     }
-    let tmp = path.with_extension("json.tmp");
+    let tmp = unique_temp_path(path);
     let bytes = serde_json::to_vec_pretty(report).context("serializing Ergo tap audit report")?;
-    std::fs::write(&tmp, &bytes)
-        .with_context(|| format!("writing temp tap audit report {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| {
-        format!(
-            "atomically publishing tap audit report {} -> {}",
-            tmp.display(),
-            path.display()
-        )
-    })?;
+    if let Err(err) = std::fs::write(&tmp, &bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err)
+            .with_context(|| format!("writing temp tap audit report {}", tmp.display()));
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| {
+            format!(
+                "atomically publishing tap audit report {} -> {}",
+                tmp.display(),
+                path.display()
+            )
+        });
+    }
     Ok(())
+}
+
+/// Serialize snapshotting and atomic publication under `flush_lock` (lock order:
+/// `flush_lock -> acc -> queue_state`) so concurrent flushes never race on disk and
+/// older snapshots can never overwrite newer ones.
+fn flush_report(
+    flush_lock: &Mutex<()>,
+    acc: &Mutex<AuditAccumulator>,
+    meta: &ReportMeta,
+    trigger: FlushTrigger,
+) -> Result<bool> {
+    let _flush_guard = lock_or_recover(flush_lock);
+    let report = {
+        let mut acc_guard = lock_or_recover(acc);
+        let should_write = match trigger {
+            FlushTrigger::Force => {
+                acc_guard.dirty || (acc_guard.waves_audited > 0 && acc_guard.flushes_completed == 0)
+            }
+            FlushTrigger::IdleCompletion => acc_guard.dirty,
+            FlushTrigger::FullLayerCoverage => {
+                acc_guard.dirty
+                    && meta.expected_layer_count > 0
+                    && acc_guard.layers_since_flush.len() >= meta.expected_layer_count
+            }
+            FlushTrigger::Periodic => {
+                acc_guard.dirty && acc_guard.last_flush.elapsed() >= meta.flush_interval
+            }
+        };
+        if !should_write {
+            return Ok(false);
+        }
+        let snapshot = acc_guard.snapshot(meta);
+        acc_guard.dirty = false;
+        acc_guard.last_flush = Instant::now();
+        acc_guard.layers_since_flush.clear();
+        snapshot
+    };
+
+    match write_report_atomic(&meta.output_path, &report) {
+        Ok(()) => {
+            let mut acc_guard = lock_or_recover(acc);
+            acc_guard.flushes_completed = acc_guard.flushes_completed.saturating_add(1);
+            Ok(true)
+        }
+        Err(err) => {
+            let mut acc_guard = lock_or_recover(acc);
+            acc_guard.dirty = true;
+            Err(err)
+        }
+    }
 }
 
 /// Opt-in Spark-side Step 0A tap auditor owned by `ergo::SparkWorker`.
@@ -1999,6 +2192,7 @@ pub(crate) struct ErgoTapAudit {
     meta: ReportMeta,
     queue_state: Arc<(Mutex<QueueState>, Condvar, Condvar)>,
     acc: Arc<Mutex<AuditAccumulator>>,
+    flush_lock: Arc<Mutex<()>>,
     workers: Vec<JoinHandle<()>>,
     /// Immutable resident checkpoint rotation scales cached per `(layer, expert)`.
     scale_cache: BTreeMap<(usize, usize), Arc<CachedExpertScales>>,
@@ -2006,10 +2200,15 @@ pub(crate) struct ErgoTapAudit {
 
 impl ErgoTapAudit {
     /// Returns `Ok(None)` unless `CUTEAFD_ERGO_TAP_AUDIT=1` (exact).
-    /// Fails closed if enabled without `CUTEAFD_PROFILE_DIR`.
-    pub(crate) fn from_env(rank: usize, world: usize, owner: ExecutionOwner) -> Result<Option<Self>> {
+    /// Fails closed if enabled without `CUTEAFD_PROFILE_DIR` or if worker thread spawn fails.
+    pub(crate) fn from_env(
+        rank: usize,
+        world: usize,
+        owner: ExecutionOwner,
+        resident_layers: &[usize],
+    ) -> Result<Option<Self>> {
         let Some((meta, threads)) =
-            Self::parse_env(rank, world, owner, |k| std::env::var(k).ok())?
+            Self::parse_env(rank, world, owner, resident_layers, |k| std::env::var(k).ok())?
         else {
             return Ok(None);
         };
@@ -2020,16 +2219,22 @@ impl ErgoTapAudit {
             owner = %meta.owner,
             threads,
             wire_stride = meta.wire_stride,
+            expected_layers = meta.expected_layer_count,
+            expected_last_layer = ?meta.expected_last_layer,
+            flush_interval_ms = meta.flush_interval.as_millis() as u64,
+            max_queued_slabs = MAX_QUEUED_SLABS,
+            max_queued_bytes = MAX_QUEUED_BYTES,
             path = %meta.output_path.display(),
             "Ergo Step 0A 5-tap headroom audit enabled"
         );
-        Ok(Some(Self::new(meta, threads)))
+        Ok(Some(Self::new(meta, threads)?))
     }
 
     fn parse_env(
         rank: usize,
         world: usize,
         owner: ExecutionOwner,
+        resident_layers: &[usize],
         get: impl Fn(&str) -> Option<String>,
     ) -> Result<Option<(ReportMeta, usize)>> {
         if get("CUTEAFD_ERGO_TAP_AUDIT").as_deref() != Some("1") {
@@ -2072,6 +2277,7 @@ impl ErgoTapAudit {
             }
             _ => default_threads,
         };
+        let (expected_layer_count, expected_last_layer) = expected_layer_coverage(resident_layers);
 
         Ok(Some((
             ReportMeta {
@@ -2081,74 +2287,90 @@ impl ErgoTapAudit {
                 owner: owner_name,
                 output_path,
                 wire_stride,
+                expected_layer_count,
+                expected_last_layer,
+                flush_interval: PERIODIC_FLUSH_INTERVAL,
             },
             threads,
         )))
     }
 
-    fn new(meta: ReportMeta, threads: usize) -> Self {
+    fn new(meta: ReportMeta, threads: usize) -> Result<Self> {
+        Self::new_with_limits(meta, threads, MAX_QUEUED_SLABS, MAX_QUEUED_BYTES)
+    }
+
+    fn new_with_limits(
+        meta: ReportMeta,
+        threads: usize,
+        max_queued_slabs: usize,
+        max_queued_bytes: usize,
+    ) -> Result<Self> {
+        ensure!(threads >= 1, "Ergo tap audit requires at least one worker thread");
+        let max_queued_slabs = max_queued_slabs.max(1);
         let queue_state = Arc::new((
             Mutex::new(QueueState {
-                queue: VecDeque::with_capacity(MAX_QUEUED_SLABS),
+                queue: VecDeque::with_capacity(max_queued_slabs.min(MAX_QUEUED_SLABS)),
+                queued_bytes: 0,
                 in_flight: 0,
                 closed: false,
+                max_queued_slabs,
+                max_queued_bytes,
             }),
             Condvar::new(), // not_empty
             Condvar::new(), // not_full
         ));
         let acc = Arc::new(Mutex::new(AuditAccumulator::new()));
+        let flush_lock = Arc::new(Mutex::new(()));
         let mut workers = Vec::with_capacity(threads);
 
         for idx in 0..threads {
             let q = Arc::clone(&queue_state);
             let a = Arc::clone(&acc);
+            let f = Arc::clone(&flush_lock);
             let m = meta.clone();
-            let handle = std::thread::Builder::new()
+            let spawn_res = std::thread::Builder::new()
                 .name(format!("ergo-tap-audit-{idx}"))
                 .spawn(move || {
                     let mut scratch = WorkerScratch::default();
-                    loop {
-                        let slab = {
-                            let (lock, not_empty, not_full) = &*q;
-                            let mut st = lock.lock().expect("tap audit queue lock poisoned");
-                            while st.queue.is_empty() && !st.closed {
-                                st = not_empty.wait(st).expect("tap audit wait poisoned");
-                            }
-                            match st.queue.pop_front() {
-                                Some(slab) => {
-                                    not_full.notify_one();
-                                    slab
-                                }
-                                None => break,
-                            }
-                        };
-
+                    while let Some(slab) = pop_slab_from(&q) {
                         let delta = process_slab(&slab, &mut scratch);
 
-                        let maybe_snapshot = {
-                            let mut acc_guard = a.lock().expect("tap audit acc lock poisoned");
+                        let flush_trigger = {
+                            let mut acc_guard = lock_or_recover(&a);
                             acc_guard.merge_delta(&delta);
                             let remaining = {
                                 let (lock, _, _) = &*q;
-                                let mut st = lock.lock().expect("tap audit queue lock poisoned");
+                                let mut st = lock_or_recover(lock);
                                 st.in_flight = st.in_flight.saturating_sub(1);
                                 st.in_flight
                             };
-                            if remaining == 0
-                                && acc_guard.dirty
-                                && (delta.layer == 63
-                                    || acc_guard.last_flush.elapsed() >= Duration::from_millis(500))
-                            {
-                                acc_guard.dirty = false;
-                                acc_guard.last_flush = Instant::now();
-                                Some(acc_guard.snapshot(&m))
-                            } else {
+                            if !acc_guard.dirty {
                                 None
+                            } else {
+                                let periodic_due =
+                                    acc_guard.last_flush.elapsed() >= m.flush_interval;
+                                let full_coverage = m.expected_layer_count > 0
+                                    && acc_guard.layers_since_flush.len()
+                                        >= m.expected_layer_count;
+                                let at_last_layer = m.expected_last_layer == Some(delta.layer);
+                                let idle_completion = remaining == 0
+                                    && (at_last_layer
+                                        || acc_guard.flushes_completed == 0
+                                        || acc_guard.last_flush.elapsed() >= IDLE_FLUSH_INTERVAL);
+                                if idle_completion {
+                                    Some(FlushTrigger::IdleCompletion)
+                                } else if full_coverage {
+                                    Some(FlushTrigger::FullLayerCoverage)
+                                } else if periodic_due {
+                                    Some(FlushTrigger::Periodic)
+                                } else {
+                                    None
+                                }
                             }
                         };
 
-                        if let Some(report) = maybe_snapshot {
-                            if let Err(err) = write_report_atomic(&m.output_path, &report) {
+                        if let Some(trigger) = flush_trigger {
+                            if let Err(err) = flush_report(&f, &a, &m, trigger) {
                                 tracing::warn!(
                                     error = %err,
                                     path = %m.output_path.display(),
@@ -2157,31 +2379,62 @@ impl ErgoTapAudit {
                             }
                         }
                     }
-                })
-                .expect("spawning ergo tap audit worker thread");
-            workers.push(handle);
+                });
+            match spawn_res {
+                Ok(handle) => workers.push(handle),
+                Err(err) => {
+                    // Shut down and join any workers already started before returning Err.
+                    {
+                        let (lock, not_empty, not_full) = &*queue_state;
+                        let mut st = lock_or_recover(lock);
+                        st.closed = true;
+                        not_empty.notify_all();
+                        not_full.notify_all();
+                    }
+                    for handle in workers.drain(..) {
+                        let _ = handle.join();
+                    }
+                    return Err(err)
+                        .with_context(|| format!("spawning Ergo tap audit worker thread {idx}"));
+                }
+            }
         }
 
-        Self {
+        Ok(Self {
             meta,
             queue_state,
             acc,
+            flush_lock,
             workers,
             scale_cache: BTreeMap::new(),
-        }
+        })
     }
 
     pub(crate) fn note_wave(&mut self) {
-        if let Ok(mut guard) = self.acc.lock() {
-            guard.waves_audited += 1;
-        }
+        let mut guard = lock_or_recover(&self.acc);
+        guard.waves_audited += 1;
+    }
+
+    /// Force a serialized, monotonic atomic flush to disk if dirty (or on first wave).
+    pub(crate) fn flush(&self) -> Result<bool> {
+        flush_report(&self.flush_lock, &self.acc, &self.meta, FlushTrigger::Force)
     }
 
     /// Copy the 4 existing shipping scratch buffers (and lazily cache immutable
     /// resident rotation scales) on `stream`, then enqueue for parallel reduction.
     ///
+    /// Called ONLY when opt-in diagnostic mode (`PROFILE=ergo-tap-audit`,
+    /// `CUTEAFD_ERGO_TAP_AUDIT=1`) is enabled; normal serving (`tap_audit.is_none()`)
+    /// never calls this path and incurs zero host waits.
+    ///
     /// # Safety
-    /// All device buffers must be valid live allocations written on `stream`.
+    /// All device buffers must be valid live allocations written on the non-null,
+    /// non-capturing `stream`. Each read uses `NativeLibrary::copy_d2h`
+    /// (`cuteafd_copy_d2h`: `cudaMemcpyAsync(..., stream)` followed by
+    /// `cudaStreamSynchronize(stream)` on `stream` only, never device-wide), so every
+    /// host `Vec` is completely populated and every reused scratch buffer is completely
+    /// read before `capture_expert` returns and before the next expert kernel or
+    /// subsequent wave launches on `stream`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn capture_expert(
         &mut self,
@@ -2245,31 +2498,22 @@ impl ErgoTapAudit {
     }
 
     fn enqueue_slab(&self, slab: ExpertTapSlab) {
-        let (lock, not_empty, not_full) = &*self.queue_state;
-        let mut st = lock.lock().expect("tap audit queue lock poisoned");
-        while st.queue.len() >= MAX_QUEUED_SLABS && !st.closed {
-            st = not_full.wait(st).expect("tap audit backpressure wait poisoned");
-        }
-        if !st.closed {
-            st.in_flight += 1;
-            st.queue.push_back(slab);
-            not_empty.notify_one();
-        }
+        enqueue_slab_into(&self.queue_state, slab);
     }
 
-    /// Flush the current report to disk after waiting for all queued slabs to drain.
+    /// Snapshot the current report after waiting for all queued slabs to drain.
     #[cfg(test)]
     fn drain_and_snapshot(&self) -> RankTapAuditReport {
         loop {
             let (lock, _, _) = &*self.queue_state;
-            let st = lock.lock().expect("tap audit queue lock poisoned");
+            let st = lock_or_recover(lock);
             if st.in_flight == 0 {
                 break;
             }
             drop(st);
             std::thread::sleep(Duration::from_millis(2));
         }
-        let guard = self.acc.lock().expect("tap audit acc lock poisoned");
+        let guard = lock_or_recover(&self.acc);
         guard.snapshot(&self.meta)
     }
 }
@@ -2278,7 +2522,7 @@ impl Drop for ErgoTapAudit {
     fn drop(&mut self) {
         {
             let (lock, not_empty, not_full) = &*self.queue_state;
-            let mut st = lock.lock().expect("tap audit queue lock poisoned");
+            let mut st = lock_or_recover(lock);
             st.closed = true;
             not_empty.notify_all();
             not_full.notify_all();
@@ -2286,17 +2530,12 @@ impl Drop for ErgoTapAudit {
         for handle in self.workers.drain(..) {
             let _ = handle.join();
         }
-        if let Ok(guard) = self.acc.lock() {
-            if guard.dirty || guard.waves_audited > 0 {
-                let report = guard.snapshot(&self.meta);
-                if let Err(err) = write_report_atomic(&self.meta.output_path, &report) {
-                    tracing::warn!(
-                        error = %err,
-                        path = %self.meta.output_path.display(),
-                        "failed final Ergo tap audit flush on drop"
-                    );
-                }
-            }
+        if let Err(err) = self.flush() {
+            tracing::warn!(
+                error = %err,
+                path = %self.meta.output_path.display(),
+                "failed final Ergo tap audit flush on drop"
+            );
         }
     }
 }
@@ -2351,7 +2590,10 @@ unsafe fn copy_bytes(
     }
     let mut dst = vec![0u8; bytes];
     let view = Buffer { bytes, ..src };
-    // SAFETY: stream-ordered D2H copy against the non-blocking producing stream.
+    // SAFETY: `NativeLibrary::copy_d2h` (`cuteafd_copy_d2h`) queues `cudaMemcpyAsync`
+    // on `stream` and executes `cudaStreamSynchronize(stream)` before returning, so
+    // `dst` is completely written and `src` is completely read before subsequent kernels
+    // launch on `stream`.
     unsafe { library.copy_d2h(&mut dst, view, stream)? };
     Ok(dst)
 }
@@ -2712,9 +2954,12 @@ mod tests {
                 owner: "prefill".into(),
                 output_path: out_path.clone(),
                 wire_stride: 1,
+                expected_layer_count: ERGO_ROUTED_LAYERS,
+                expected_last_layer: Some(ERGO_ROUTED_LAYERS),
+                flush_interval: PERIODIC_FLUSH_INTERVAL,
             },
             2,
-        );
+        )?;
 
         let w = 640usize;
         let rows = 4usize;
@@ -2860,13 +3105,18 @@ mod tests {
                 .collect();
             move |k: &str| map.get(k).cloned()
         };
+        let full_layers: Vec<usize> = (1..=ERGO_ROUTED_LAYERS).collect();
         // Default off -> Ok(None)
-        assert!(ErgoTapAudit::parse_env(0, 6, ExecutionOwner::Prefill, vars(&[]))?.is_none());
+        assert!(
+            ErgoTapAudit::parse_env(0, 6, ExecutionOwner::Prefill, &full_layers, vars(&[]))?
+                .is_none()
+        );
         assert!(
             ErgoTapAudit::parse_env(
                 0,
                 6,
                 ExecutionOwner::Prefill,
+                &full_layers,
                 vars(&[("CUTEAFD_ERGO_TAP_AUDIT", "0")])
             )?
             .is_none()
@@ -2877,6 +3127,7 @@ mod tests {
                 0,
                 6,
                 ExecutionOwner::Prefill,
+                &full_layers,
                 vars(&[("CUTEAFD_ERGO_TAP_AUDIT", "1")])
             )
             .is_err()
@@ -2887,6 +3138,7 @@ mod tests {
                 0,
                 6,
                 ExecutionOwner::Prefill,
+                &full_layers,
                 vars(&[
                     ("CUTEAFD_ERGO_TAP_AUDIT", "1"),
                     ("CUTEAFD_PROFILE_DIR", "/tmp/p"),
@@ -2900,6 +3152,7 @@ mod tests {
                 0,
                 6,
                 ExecutionOwner::Prefill,
+                &full_layers,
                 vars(&[
                     ("CUTEAFD_ERGO_TAP_AUDIT", "1"),
                     ("CUTEAFD_PROFILE_DIR", "/tmp/p"),
@@ -2909,10 +3162,13 @@ mod tests {
             .is_err()
         );
         // Valid decode0 & prefill configurations produce disjoint per-rank/owner filenames
+        // and derive expected layer coverage from resident layers.
+        let subset_layers = [2usize, 5, 9, 12];
         let (meta_p, thr_p) = ErgoTapAudit::parse_env(
             2,
             6,
             ExecutionOwner::Prefill,
+            &subset_layers,
             vars(&[
                 ("CUTEAFD_ERGO_TAP_AUDIT", "1"),
                 ("CUTEAFD_PROFILE_DIR", "/var/log/audit"),
@@ -2924,6 +3180,8 @@ mod tests {
         .expect("enabled");
         assert_eq!(thr_p, 8);
         assert_eq!(meta_p.wire_stride, 2);
+        assert_eq!(meta_p.expected_layer_count, 4);
+        assert_eq!(meta_p.expected_last_layer, Some(12));
         assert_eq!(
             meta_p.output_path,
             PathBuf::from("/var/log/audit/ergo-tap-audit-emu-rank2-prefill.json")
@@ -2932,6 +3190,7 @@ mod tests {
             2,
             6,
             ExecutionOwner::Decode(0),
+            &[],
             vars(&[
                 ("CUTEAFD_ERGO_TAP_AUDIT", "1"),
                 ("CUTEAFD_PROFILE_DIR", "/var/log/audit"),
@@ -2939,11 +3198,474 @@ mod tests {
             ]),
         )?
         .expect("enabled");
+        assert_eq!(meta_d.expected_layer_count, ERGO_ROUTED_LAYERS);
+        assert_eq!(meta_d.expected_last_layer, Some(ERGO_ROUTED_LAYERS));
         assert_eq!(
             meta_d.output_path,
             PathBuf::from("/var/log/audit/ergo-tap-audit-emu-rank2-decode0.json")
         );
         assert_ne!(meta_p.output_path, meta_d.output_path);
+        Ok(())
+    }
+
+    fn make_synthetic_slab(layer: usize, rows: usize, width: usize) -> ExpertTapSlab {
+        let up_svh = vec![1.0f32; width];
+        let down_suh = vec![1.0f32; width];
+        let down_svh = vec![1.0f32; HIDDEN];
+        let up_accum = vec![0.5f32; rows * width];
+        let activation = vec![f32_to_bf16_bits(0.25); rows * width];
+        let down_rotated = vec![f32_to_f16_bits(0.25); rows * width];
+        let down_accum = vec![0.5f32; rows * HIDDEN];
+        let row_metas = vec![
+            RowMeta {
+                source_kind: ExpertV2SourceKind::Prefill,
+                token_position: 42,
+            };
+            rows
+        ];
+        ExpertTapSlab {
+            layer,
+            width,
+            rows,
+            row_metas,
+            scales: Arc::new(CachedExpertScales {
+                up_svh,
+                down_suh,
+                down_svh,
+            }),
+            up_accum,
+            activation,
+            down_rotated,
+            down_accum,
+            wire_stride: 1,
+        }
+    }
+
+    #[test]
+    fn byte_budget_backpressure_blocks_above_budget_and_admits_single_oversized_slab() -> Result<()>
+    {
+        let slab_a = make_synthetic_slab(1, 2, 640);
+        let slab_a_bytes = slab_a.payload_bytes();
+        assert!(slab_a_bytes > 60_000, "unexpected slab size: {slab_a_bytes}");
+        // Budget fits 1 slab comfortably, but NOT 2 slabs (even though slab cap is 128).
+        let budget = slab_a_bytes + (slab_a_bytes / 2);
+
+        let queue_state = Arc::new((
+            Mutex::new(QueueState {
+                queue: VecDeque::new(),
+                queued_bytes: 0,
+                in_flight: 0,
+                closed: false,
+                max_queued_slabs: MAX_QUEUED_SLABS,
+                max_queued_bytes: budget,
+            }),
+            Condvar::new(),
+            Condvar::new(),
+        ));
+
+        // 1. Slab A fits within byte budget -> enqueues immediately.
+        enqueue_slab_into(&queue_state, slab_a);
+        {
+            let st = lock_or_recover(&queue_state.0);
+            assert_eq!(st.queue.len(), 1);
+            assert_eq!(st.queued_bytes, slab_a_bytes);
+        }
+
+        // 2. Slab B would push queued_bytes to 2 * slab_a_bytes > budget -> blocks despite len=1 < 128.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let q_prod = Arc::clone(&queue_state);
+        let slab_b = make_synthetic_slab(2, 2, 640);
+        let prod = std::thread::spawn(move || {
+            enqueue_slab_into(&q_prod, slab_b);
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(60)).is_err(),
+            "enqueue_slab must block when byte budget would be exceeded"
+        );
+        {
+            let st = lock_or_recover(&queue_state.0);
+            assert_eq!(st.queue.len(), 1);
+            assert_eq!(st.queued_bytes, slab_a_bytes);
+        }
+
+        // Popping Slab A frees byte budget and unblocks Slab B immediately.
+        let popped_a = pop_slab_from(&queue_state).expect("slab A");
+        assert_eq!(popped_a.layer, 1);
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("producer must unblock after pop frees byte budget");
+        prod.join().expect("producer join");
+        let popped_b = pop_slab_from(&queue_state).expect("slab B");
+        assert_eq!(popped_b.layer, 2);
+        {
+            let st = lock_or_recover(&queue_state.0);
+            assert_eq!(st.queue.len(), 0);
+            assert_eq!(st.queued_bytes, 0);
+        }
+
+        // 3. Single oversized slab (> budget) MUST be admitted when queue is empty (no deadlock!).
+        let oversized = make_synthetic_slab(3, 6, 640);
+        let oversized_bytes = oversized.payload_bytes();
+        assert!(oversized_bytes > budget);
+        enqueue_slab_into(&queue_state, oversized);
+        {
+            let st = lock_or_recover(&queue_state.0);
+            assert_eq!(st.queue.len(), 1);
+            assert_eq!(st.queued_bytes, oversized_bytes);
+        }
+
+        // 4. Another slab arriving while the oversized slab occupies the queue MUST block until popped.
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let q_prod2 = Arc::clone(&queue_state);
+        let small = make_synthetic_slab(4, 1, 640);
+        let small_bytes = small.payload_bytes();
+        let prod2 = std::thread::spawn(move || {
+            enqueue_slab_into(&q_prod2, small);
+            let _ = tx2.send(());
+        });
+        assert!(
+            rx2.recv_timeout(Duration::from_millis(60)).is_err(),
+            "subsequent slab must wait while oversized slab is queued"
+        );
+        let popped_ov = pop_slab_from(&queue_state).expect("oversized slab");
+        assert_eq!(popped_ov.layer, 3);
+        rx2.recv_timeout(Duration::from_secs(2))
+            .expect("small slab must unblock once oversized slab is popped");
+        prod2.join().expect("producer2 join");
+        {
+            let st = lock_or_recover(&queue_state.0);
+            assert_eq!(st.queue.len(), 1);
+            assert_eq!(st.queued_bytes, small_bytes);
+        }
+        let popped_small = pop_slab_from(&queue_state).expect("small slab");
+        assert_eq!(popped_small.layer, 4);
+        assert_eq!(lock_or_recover(&queue_state.0).queued_bytes, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_slabs_drain_end_to_end_without_deadlock() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let out_path = dir.path().join("ergo-tap-audit-oversized-rank0-prefill.json");
+        // Budget of 1 byte forces every single slab to exercise the oversized-slab path!
+        let audit = ErgoTapAudit::new_with_limits(
+            ReportMeta {
+                host: "test".into(),
+                rank: 0,
+                world: 6,
+                owner: "prefill".into(),
+                output_path: out_path.clone(),
+                wire_stride: 1,
+                expected_layer_count: 4,
+                expected_last_layer: Some(4),
+                flush_interval: PERIODIC_FLUSH_INTERVAL,
+            },
+            2,
+            MAX_QUEUED_SLABS,
+            1,
+        )?;
+        for layer in 1..=4usize {
+            audit.enqueue_slab(make_synthetic_slab(layer, 2, 640));
+            audit.enqueue_slab(make_synthetic_slab(layer, 1, 640));
+        }
+        let report = audit.drain_and_snapshot();
+        assert_eq!(report.global.routed_rows, 12);
+        assert_eq!(report.layers_present, vec![1, 2, 3, 4]);
+        drop(audit);
+        assert!(out_path.is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn periodic_and_layer_coverage_flushes_fire_while_queue_remains_busy() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+
+        // Part A: Time-based periodic flush fires even when `remaining > 0` continuously.
+        let periodic_path = dir.path().join("ergo-tap-audit-periodic-rank0-prefill.json");
+        let audit_periodic = ErgoTapAudit::new(
+            ReportMeta {
+                host: "test".into(),
+                rank: 0,
+                world: 6,
+                owner: "prefill".into(),
+                output_path: periodic_path.clone(),
+                wire_stride: 1,
+                expected_layer_count: 8,
+                expected_last_layer: Some(8),
+                flush_interval: Duration::from_millis(25),
+            },
+            2,
+        )?;
+        // Hold a synthetic in_flight count so `remaining` stays >= 1 during processing.
+        {
+            let mut st = lock_or_recover(&audit_periodic.queue_state.0);
+            st.in_flight += 1;
+        }
+        std::thread::sleep(Duration::from_millis(35));
+        audit_periodic.enqueue_slab(make_synthetic_slab(1, 1, 640));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !periodic_path.is_file() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            periodic_path.is_file(),
+            "time-based periodic flush must publish even when remaining > 0"
+        );
+        let parsed: RankTapAuditReport = serde_json::from_slice(&std::fs::read(&periodic_path)?)?;
+        assert_eq!(parsed.layers_present, vec![1]);
+        {
+            let mut st = lock_or_recover(&audit_periodic.queue_state.0);
+            st.in_flight = st.in_flight.saturating_sub(1);
+        }
+        drop(audit_periodic);
+
+        // Part B: Full layer coverage flush fires without any magic layer 63 and while remaining > 0.
+        let cov_path = dir.path().join("ergo-tap-audit-coverage-rank0-prefill.json");
+        let audit_cov = ErgoTapAudit::new(
+            ReportMeta {
+                host: "test".into(),
+                rank: 0,
+                world: 6,
+                owner: "prefill".into(),
+                output_path: cov_path.clone(),
+                wire_stride: 1,
+                expected_layer_count: 3,
+                expected_last_layer: Some(12),
+                flush_interval: Duration::from_secs(3600),
+            },
+            2,
+        )?;
+        {
+            let mut st = lock_or_recover(&audit_cov.queue_state.0);
+            st.in_flight += 1;
+        }
+        for layer in [10usize, 11, 12] {
+            audit_cov.enqueue_slab(make_synthetic_slab(layer, 1, 640));
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !cov_path.is_file() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            cov_path.is_file(),
+            "full layer coverage must trigger flush without magic layer 63 even when remaining > 0"
+        );
+        let parsed_cov: RankTapAuditReport = serde_json::from_slice(&std::fs::read(&cov_path)?)?;
+        assert_eq!(parsed_cov.layers_present, vec![10, 11, 12]);
+        {
+            let mut st = lock_or_recover(&audit_cov.queue_state.0);
+            st.in_flight = st.in_flight.saturating_sub(1);
+        }
+        drop(audit_cov);
+
+        // Part C: `expected_last_layer` completion flush fires when `remaining == 0`
+        // without waiting for `flush_interval` or full-layer coverage.
+        let last_path = dir.path().join("ergo-tap-audit-lastlayer-rank0-prefill.json");
+        let audit_last = ErgoTapAudit::new(
+            ReportMeta {
+                host: "test".into(),
+                rank: 0,
+                world: 6,
+                owner: "prefill".into(),
+                output_path: last_path.clone(),
+                wire_stride: 1,
+                expected_layer_count: 8,
+                expected_last_layer: Some(12),
+                flush_interval: Duration::from_secs(3600),
+            },
+            1,
+        )?;
+        audit_last.enqueue_slab(make_synthetic_slab(5, 1, 640));
+        let _ = audit_last.drain_and_snapshot();
+        // Wait for initial idle flush (`flushes_completed == 0`) to finish.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while lock_or_recover(&audit_last.acc).flushes_completed < 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(lock_or_recover(&audit_last.acc).flushes_completed, 1);
+        // Immediately enqueue `expected_last_layer = 12` (< 500ms elapsed, only 2/8 layers seen).
+        audit_last.enqueue_slab(make_synthetic_slab(12, 1, 640));
+        let _ = audit_last.drain_and_snapshot();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while lock_or_recover(&audit_last.acc).flushes_completed < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(lock_or_recover(&audit_last.acc).flushes_completed >= 2);
+        let parsed_last: RankTapAuditReport = serde_json::from_slice(&std::fs::read(&last_path)?)?;
+        assert_eq!(parsed_last.layers_present, vec![5, 12]);
+        drop(audit_last);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_flushes_are_serialized_monotonic_and_clean_up_temp_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let out_path = dir.path().join("ergo-tap-audit-concurrent-rank0-prefill.json");
+        let audit = Arc::new(ErgoTapAudit::new(
+            ReportMeta {
+                host: "test".into(),
+                rank: 0,
+                world: 6,
+                owner: "prefill".into(),
+                output_path: out_path.clone(),
+                wire_stride: 1,
+                expected_layer_count: 4,
+                expected_last_layer: Some(4),
+                flush_interval: Duration::from_millis(1),
+            },
+            4,
+        )?);
+
+        let stop_reader = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader_stop = Arc::clone(&stop_reader);
+        let reader_path = out_path.clone();
+        let reader = std::thread::spawn(move || -> Result<usize> {
+            let mut last_waves = 0u64;
+            let mut reads = 0usize;
+            while !reader_stop.load(Ordering::Relaxed) {
+                if let Ok(bytes) = std::fs::read(&reader_path) {
+                    let rep: RankTapAuditReport = serde_json::from_slice(&bytes)
+                        .context("concurrent reader saw torn/invalid JSON")?;
+                    assert!(
+                        rep.waves_audited >= last_waves,
+                        "non-monotonic flush detected: saw waves={} after {}",
+                        rep.waves_audited,
+                        last_waves
+                    );
+                    last_waves = rep.waves_audited;
+                    reads += 1;
+                }
+                std::thread::yield_now();
+            }
+            Ok(reads)
+        });
+
+        let threads = 8usize;
+        let iters = 24usize;
+        let mut handles = Vec::with_capacity(threads);
+        for t in 0..threads {
+            let a = Arc::clone(&audit);
+            handles.push(std::thread::spawn(move || -> Result<()> {
+                for i in 0..iters {
+                    {
+                        let mut g = lock_or_recover(&a.acc);
+                        g.waves_audited += 1;
+                        g.dirty = true;
+                    }
+                    if i % 6 == 0 {
+                        a.enqueue_slab(make_synthetic_slab((t % 4) + 1, 1, 640));
+                    }
+                    a.flush()?;
+                }
+                Ok(())
+            }));
+        }
+        for h in handles {
+            h.join().expect("flusher thread panicked")?;
+        }
+        let _ = audit.drain_and_snapshot();
+        audit.flush()?;
+        stop_reader.store(true, Ordering::Relaxed);
+        let _reads = reader.join().expect("reader thread panicked")?;
+
+        let final_rep: RankTapAuditReport = serde_json::from_slice(&std::fs::read(&out_path)?)?;
+        assert_eq!(final_rep.waves_audited, (threads * iters) as u64);
+        assert_eq!(final_rep.global.routed_rows, (threads * (iters / 6)) as u64);
+
+        // Verify zero leftover `.tmp` files in the directory.
+        let leftover_tmps: Vec<_> = std::fs::read_dir(dir.path())?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("tmp"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "leftover temp files found after concurrent flushes: {leftover_tmps:?}"
+        );
+
+        // Direct concurrent `write_report_atomic` calls also use unique temp paths with no ENOENT.
+        let direct_path = dir.path().join("ergo-tap-audit-direct-rank0-prefill.json");
+        let rep_arc = Arc::new(final_rep);
+        let mut direct_handles = Vec::new();
+        for _ in 0..8 {
+            let p = direct_path.clone();
+            let r = Arc::clone(&rep_arc);
+            direct_handles.push(std::thread::spawn(move || -> Result<()> {
+                for _ in 0..16 {
+                    write_report_atomic(&p, &r)?;
+                }
+                Ok(())
+            }));
+        }
+        for h in direct_handles {
+            h.join().expect("direct writer panicked")?;
+        }
+        let parsed_direct: RankTapAuditReport =
+            serde_json::from_slice(&std::fs::read(&direct_path)?)?;
+        assert_eq!(parsed_direct.waves_audited, rep_arc.waves_audited);
+
+        // Error path cleans up unique temp file when rename fails (target is a directory).
+        let dir_target = dir.path().join("not-a-file.json");
+        std::fs::create_dir(&dir_target)?;
+        assert!(write_report_atomic(&dir_target, &rep_arc).is_err());
+        let leftover_after_err: Vec<_> = std::fs::read_dir(dir.path())?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("tmp"))
+            .collect();
+        assert!(
+            leftover_after_err.is_empty(),
+            "temp file leaked after rename error: {leftover_after_err:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mutex_poison_recovery_never_panics_and_flushes_cleanly() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let out_path = dir.path().join("ergo-tap-audit-poison-rank0-prefill.json");
+        let mut audit = ErgoTapAudit::new(
+            ReportMeta {
+                host: "test".into(),
+                rank: 0,
+                world: 6,
+                owner: "prefill".into(),
+                output_path: out_path.clone(),
+                wire_stride: 1,
+                expected_layer_count: 1,
+                expected_last_layer: Some(1),
+                flush_interval: PERIODIC_FLUSH_INTERVAL,
+            },
+            1,
+        )?;
+
+        // Deliberately poison both `acc` and `flush_lock`.
+        let acc_clone = Arc::clone(&audit.acc);
+        let _ = std::thread::spawn(move || {
+            let _g = acc_clone.lock().unwrap();
+            panic!("simulated poison on acc");
+        })
+        .join();
+        let flush_clone = Arc::clone(&audit.flush_lock);
+        let _ = std::thread::spawn(move || {
+            let _g = flush_clone.lock().unwrap();
+            panic!("simulated poison on flush_lock");
+        })
+        .join();
+
+        assert!(audit.acc.is_poisoned());
+        assert!(audit.flush_lock.is_poisoned());
+
+        // Diagnostic auditor must recover safely without panicking or aborting the daemon.
+        audit.note_wave();
+        audit.enqueue_slab(make_synthetic_slab(1, 1, 640));
+        let snap = audit.drain_and_snapshot();
+        assert_eq!(snap.waves_audited, 1);
+        assert_eq!(snap.global.routed_rows, 1);
+        audit.flush()?;
+        drop(audit);
+
+        let parsed: RankTapAuditReport = serde_json::from_slice(&std::fs::read(&out_path)?)?;
+        assert_eq!(parsed.waves_audited, 1);
+        assert_eq!(parsed.global.routed_rows, 1);
         Ok(())
     }
 }

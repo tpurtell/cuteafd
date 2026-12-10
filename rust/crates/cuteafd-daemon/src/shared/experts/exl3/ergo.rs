@@ -541,8 +541,22 @@ impl<'a> ErgoRank<'a> {
     ///
     /// # Safety
     /// The program, packed weights, slot-pinned staging and both input/output
-    /// views remain live until the unit fence. All scratch consumers are
-    /// ordered on this stream; no host wait or device allocation occurs here.
+    /// views remain live until the unit fence.
+    ///
+    /// In normal serving (`audit.is_none()`, i.e. `SparkWorker::tap_audit.is_none()`),
+    /// all scratch consumers are ordered on `stream` with zero host waits and zero
+    /// device allocations.
+    ///
+    /// In opt-in diagnostic mode (`PROFILE=ergo-tap-audit`, `CUTEAFD_ERGO_TAP_AUDIT=1`,
+    /// `audit.is_some()`), `ErgoTapAudit::capture_expert` intentionally issues
+    /// stream-ordered synchronous `NativeLibrary::copy_d2h` (`cudaMemcpyAsync(..., stream)`
+    /// followed by `cudaStreamSynchronize(stream)` on the owner stream only, never
+    /// device-wide) immediately after each expert launch. That guarantees the reused
+    /// scratch buffers (`up_accum`, `activation`, `down_rotated`, `down_accum`) are
+    /// completely copied into host `Vec`s before `copy_d2h` returns and before the next
+    /// expert iteration or any subsequent wave launches on `stream` (zero extra GPU
+    /// allocations, zero scratch overwrite race).
+    ///
     /// Host-known routes only (e.g. Spark wire requests or explicit device
     /// qualification panels), not a captured local router.
     pub(crate) unsafe fn enqueue(
@@ -675,6 +689,12 @@ impl<'a> ErgoRank<'a> {
                     },
                     stream,
                 )?;
+                // Opt-in diagnostic capture (`PROFILE=ergo-tap-audit`, `tap_audit.is_some()`):
+                // skipped completely in normal serving (`audit.is_none()` -> zero host waits).
+                // `capture_expert` uses stream-ordered synchronous `NativeLibrary::copy_d2h`
+                // (`cudaMemcpyAsync` + `cudaStreamSynchronize(stream)`), so the reused scratch
+                // buffers are fully snapshotted before the next expert kernel or wave launches
+                // on `stream`.
                 if let Some(ctx) = audit.as_deref_mut() {
                     let row_metas = groups.slots[group.clone()]
                         .iter()
@@ -787,10 +807,18 @@ impl<'w, 'a> SparkWorker<'w, 'a> {
             library,
             raw: library.cuda_stream_create()?,
         };
+        let resident_layers: Vec<usize> = weights
+            .iter()
+            .filter_map(|w| match w.layout.layer {
+                cuteafd_loader::V41Exl3Layer::Backbone(layer) => Some(layer),
+                cuteafd_loader::V41Exl3Layer::Dspark(_) => None,
+            })
+            .collect();
         let tap_audit = super::ergo_tap_audit::ErgoTapAudit::from_env(
             weights[0].layout.rank,
             world,
             extent.owner,
+            &resident_layers,
         )?;
         Ok(Self {
             stream,
@@ -891,7 +919,9 @@ impl<'w, 'a> SparkWorker<'w, 'a> {
         };
         // SAFETY: the shared service retains input, response slot and pinned
         // staging through the pending-unit event. Every scratch consumer is
-        // ordered on the same owner stream.
+        // ordered on the same owner stream (zero host wait when `tap_audit` is
+        // `None`; stream-ordered synchronous `copy_d2h` on `self.stream.raw`
+        // only when opt-in `PROFILE=ergo-tap-audit` is enabled).
         let submitted = unsafe {
             self.pending
                 .arrive(self.stream.raw)
