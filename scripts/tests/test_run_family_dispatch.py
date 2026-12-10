@@ -3133,7 +3133,8 @@ def test_ergo_missing_default_drafter_refuses_before_launch(tmp_path, keys):
     serving without speculation. SPECULATOR=off still launches without it."""
     result = _ergo_launch(tmp_path, f"RTX_GPUS=1\nSPARK_COUNT=6\n{keys}", drafter=False)
     assert result.returncode != 0, result.stderr
-    assert "hf download Amazon-FMR/Ergo-dspark" in result.stderr, result.stderr
+    assert ("hf download Amazon-FMR/Ergo-dspark --revision dd6ea892381880c614a3b6167efb37ebd6dc781f"
+            in result.stderr), result.stderr
     assert "serve-ergo --snapshot" not in result.stderr
     off = _ergo_launch(tmp_path / "off", "RTX_GPUS=1\nSPARK_COUNT=6\nSPECULATOR=off\n", drafter=False)
     assert off.returncode == 0, off.stderr
