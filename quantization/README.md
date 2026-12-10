@@ -105,7 +105,7 @@ MCQ puts the fork pin into the numeric identity by reading `third_party/gptqmode
 
 ```bash
 set -euo pipefail
-test -z "${MCQ_GPTQMODEL_ROOT:-}"                                   # no override
+test -z "${MCQ_GPTQMODEL_ROOT+x}"                                   # override truly unset (an empty value still redirects)
 F=third_party/gptqmodel
 test -z "$(git -C $F status --porcelain --untracked-files=all)"     # clean fork
 REV=$(git -C $F rev-parse HEAD)
@@ -122,7 +122,7 @@ print("gptqmodel source lock ok", lock["revision"], lock["source_tree_sha256"])
 PY
 ```
 
-Once per brief, on a host with network: the revision is on the pinned origin's main (`git ls-remote https://github.com/tpurtell/GPTQModel.git refs/heads/main` equals it, or `git -C third_party/gptqmodel merge-base --is-ancestor $REV origin/main` after a fetch). The adapter's own vendor pins are checked by the adapter (`pins()`).
+Once per brief, on a host with network: the revision is on the pinned origin's main. Fetch from the pinned URL itself, never from whatever `origin` points at: `git -C third_party/gptqmodel fetch https://github.com/tpurtell/GPTQModel.git main && git -C third_party/gptqmodel merge-base --is-ancestor $REV FETCH_HEAD`. The adapter's own vendor pins are checked by the adapter (`pins()`).
 
 ## Environment
 
