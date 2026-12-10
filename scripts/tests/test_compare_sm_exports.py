@@ -1670,13 +1670,23 @@ def test_placement_worker_setup_resolves_real_worktree_submodule(tmp_path, monke
     publisher = compare_sm.load_file("placement_alias", tree.alias / "scripts/build/export-placement-inputs.py")
     assert publisher.ROOT == publisher.compare.ROOT == tree.real
     calls = placement_probe(publisher, tree.real, tree.source, lock_path, monkeypatch)
+    # Record which executor launches each child: catalog and SM170 must consume
+    # a pool slot too, even while package/shard workers are pending.
+    import threading
+    worker_threads = []
+    probe_run = publisher.subprocess.run
+    def track_run(command, **kwargs):
+        if "--worker-request" in command:
+            worker_threads.append(threading.current_thread().name)
+        return probe_run(command, **kwargs)
+    monkeypatch.setattr(publisher.subprocess, "run", track_run)
     job = ("programs", "export_b12x_dsv4_aot.py", [])
     serial = publisher.compile_job(job, tmp_path / "serial", None, tree.lock, 10)
     assert serial["sparkinfer_revision"] == tree.lock["revision"]
     assert serial["execution_stats"]["sm170_programs"] == 2
     assert [p["sms"] for p in calls] == [188, 170]
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="admitted-placement") as pool:
         sharded = publisher.compile_job(job, tmp_path / "sharded", None, tree.lock, 10,
                                         program_pool=pool, workers=2)
     assert sharded["execution_stats"]["shards"] == 2
@@ -1684,6 +1694,9 @@ def test_placement_worker_setup_resolves_real_worktree_submodule(tmp_path, monke
     assert calls[2]["catalog_only"]
     assert {tuple(p["selected_objects"]) for p in calls[3:5]} == {("a",), ("b",)}
     assert calls[5]["sms"] == 170
+    assert worker_threads[:2] == [threading.current_thread().name] * 2
+    assert len(worker_threads[2:]) == 4
+    assert all(thread.startswith("admitted-placement") for thread in worker_threads[2:])
     for path in (tmp_path / "serial", tmp_path / "sharded"):
         records = json.loads((path / "programs/program-records.json").read_text())
         assert set(records) == {"a.o", "b.o"}
@@ -1729,7 +1742,7 @@ def test_placement_ernie_target_from_alias_uses_verified_separate_candidate(tmp_
     calls = placement_probe(publisher, tree.real, tree.foreign, tree.candidate_lock, monkeypatch)
     # Avoid live hardware/host admission checks; candidate verification and
     # worker/env paths remain the real code, with no compile or publication.
-    monkeypatch.setattr(publisher, "default_workers", lambda: 1)
+    monkeypatch.setattr(publisher, "admit_placement_workers", lambda requested: 1)
     load_file = publisher.compare.load_file
     monkeypatch.setattr(publisher.compare, "load_file", lambda name, path:
                         SimpleNamespace(check_path=lambda path: None) if name == "placement_filesystem"

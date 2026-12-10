@@ -755,6 +755,7 @@ def test_publisher_writes_sm170_report_before_failing(tmp_path, monkeypatch):
     spec = importlib.util.spec_from_file_location("mismatch_publisher", ROOT / "scripts/build/export-placement-inputs.py")
     publisher = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(publisher)
+    monkeypatch.setattr(publisher, "admit_placement_workers", lambda requested: 1)
     job = ("programs", "export_b12x_dsv4_aot.py", [])
     monkeypatch.setattr(publisher, "export_jobs", lambda: [job])
     monkeypatch.setattr(publisher, "source_hashes", lambda kind="all": {"engine_sources_sha256": {},

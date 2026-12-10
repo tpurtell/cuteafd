@@ -167,6 +167,7 @@ def test_ernie55f_target_requires_separate_verified_source_and_lock(tmp_path, mo
 @pytest.mark.parametrize('wrong_provenance', [False, True])
 def test_ernie55f_target_staging_uses_candidate_provenance_not_publication(tmp_path, monkeypatch, wrong_provenance):
     publisher = _publisher()
+    monkeypatch.setattr(publisher, 'admit_placement_workers', lambda requested: 1)
     source, lock_path = tmp_path / 'source', tmp_path / 'candidate-lock.json'
     lock = {'revision': 'a' * 40, 'source_tree_sha256': 'b' * 64}
     monkeypatch.setattr(publisher, 'target_candidate_source', lambda: (source, lock_path, lock))
@@ -267,6 +268,128 @@ def _publisher():
     return module
 
 
+@pytest.mark.parametrize('requested,available,host_limit,local_limit,expected', [
+    (16, 95, '16', None, 3),              # memory caps an oversized explicit request
+    (2, 150, '16', None, 2),              # tighter explicit CLI request wins
+    (16, 150, '2', None, 2),              # tighter host limit wins
+    (16, 150, '16', '1', 1),              # tighter package env limit wins
+    (None, 60, '16', '12', 2),            # same cap for the default
+    (None, 30, '16', '12', 1),            # exact minimum, no rounding up
+])
+def test_placement_worker_admission_respects_memory_and_operator_caps(
+        monkeypatch, requested, available, host_limit, local_limit, expected):
+    publisher = _publisher()
+    monkeypatch.setattr(publisher, 'placement_memory_available', lambda: available * 1024**3)
+    monkeypatch.setenv('CUTEAFD_EXPORT_HOST_WORKERS', host_limit)
+    if local_limit is None:
+        monkeypatch.delenv('CUTEAFD_EXPORT_JOBS', raising=False)
+    else:
+        monkeypatch.setenv('CUTEAFD_EXPORT_JOBS', local_limit)
+    assert publisher.admit_placement_workers(requested) == expected
+
+
+@pytest.mark.parametrize('requested', [None, 1, 128])
+def test_placement_worker_admission_refuses_subminimum_budget(monkeypatch, requested):
+    publisher = _publisher()
+    monkeypatch.setattr(publisher, 'placement_memory_available', lambda: 30 * 1024**3 - 1)
+    with pytest.raises(ValueError, match='at least 30 GiB'):
+        publisher.admit_placement_workers(requested)
+
+
+@pytest.mark.parametrize('requested', [0, -1])
+def test_placement_worker_admission_rejects_invalid_requested_count(monkeypatch, requested):
+    publisher = _publisher()
+    monkeypatch.setattr(publisher, 'placement_memory_available',
+                        lambda: pytest.fail('invalid request must not sample memory'))
+    with pytest.raises(ValueError, match='--workers must be positive'):
+        publisher.admit_placement_workers(requested)
+
+
+@pytest.mark.parametrize('error', [OSError('unreadable meminfo'), ValueError('malformed MemAvailable')])
+def test_placement_worker_admission_fails_closed_on_invalid_memory(monkeypatch, error):
+    publisher = _publisher()
+    def read_failure():
+        raise error
+    monkeypatch.setattr(publisher, 'placement_memory_available', read_failure)
+    with pytest.raises(ValueError, match='requires valid MemAvailable/cgroup headroom'):
+        publisher.admit_placement_workers(8)
+
+
+def test_placement_worker_admission_refuses_all_compile_entrypoints_before_staging(tmp_path, monkeypatch):
+    publisher = _publisher()
+    monkeypatch.setattr(publisher, 'placement_memory_available', lambda: 0)
+    monkeypatch.setattr(publisher.compare, 'load_file', lambda *args: publisher)
+    dest, stage = tmp_path / 'output', tmp_path / 'staging'
+    for action in (
+        lambda: publisher.publish(dest, stage, 30, 8),
+        lambda: publisher.stage_target_candidate(stage, 30, 8),
+        lambda: publisher.compare.v4_placement_inputs(dest, stage, 30, 8),
+    ):
+        with pytest.raises(ValueError, match='at least 30 GiB'):
+            action()
+        assert not dest.exists() and not stage.exists()
+
+
+@pytest.mark.parametrize('mode,expected_workers', [('all', 3), ('v4', 3), ('target', 2)])
+def test_placement_compile_entrypoint_uses_admitted_pool(tmp_path, monkeypatch, mode, expected_workers):
+    from types import SimpleNamespace
+
+    publisher = _publisher()
+    monkeypatch.setattr(publisher, 'placement_memory_available', lambda: 95 * 1024**3)
+    monkeypatch.setenv('CUTEAFD_EXPORT_HOST_WORKERS', '16')
+    monkeypatch.delenv('CUTEAFD_EXPORT_JOBS', raising=False)
+    monkeypatch.setattr(publisher, 'source_hashes', lambda kind: {})
+    monkeypatch.setattr(publisher, 'require_job_specs', lambda: None)
+    monkeypatch.setattr(publisher, 'pmul_inputs', lambda: {})
+    monkeypatch.setattr(publisher, 'target_candidate_source', lambda: (tmp_path / 'source',
+                        tmp_path / 'lock', {'revision': 'pinned', 'source_tree_sha256': 'pinned-tree'}))
+    monkeypatch.setattr(publisher.compare, 'load_file', lambda name, path:
+                        publisher if name == 'v4_publication_records' else SimpleNamespace(check_path=lambda p: None))
+    if mode == 'all':
+        monkeypatch.setattr(publisher, 'export_jobs', lambda: [('programs', 'exporter', ['--geometry', 'test'])])
+
+    class PoolObserved(Exception):
+        pass
+
+    def pool_probe(*, max_workers):
+        assert max_workers == expected_workers
+        raise PoolObserved
+
+    # Stop at actual pool construction. No exporter, compiler, or worker is
+    # invoked: each publication path must use the independently measured cap.
+    monkeypatch.setattr(publisher, 'ThreadPoolExecutor', pool_probe)
+    monkeypatch.setattr(publisher.compare, 'ThreadPoolExecutor', pool_probe)
+    dest, stage = tmp_path / 'output', tmp_path / 'staging'
+    with pytest.raises(PoolObserved):
+        if mode == 'all':
+            publisher.publish(dest, stage, 30, 8)
+        elif mode == 'v4':
+            publisher.compare.v4_placement_inputs(dest, stage, 30, 8)
+        else:
+            publisher.stage_target_candidate(stage, 30, 8)
+    assert not (dest / 'INPUTS.json').exists()
+    assert not (stage / 'CANDIDATE_INPUTS.json').exists()
+
+
+def test_placement_metadata_only_commands_need_no_memory_admission(tmp_path, monkeypatch):
+    publisher = _publisher()
+    def no_compilation():
+        pytest.fail('metadata-only invocation unexpectedly measured compiler memory')
+    monkeypatch.setattr(publisher, 'placement_memory_available', no_compilation)
+    jobs = tmp_path / 'placement-jobs.json'
+    monkeypatch.setattr(publisher, 'JOBS', jobs)
+    monkeypatch.setattr(publisher, 'derived_jobs', lambda: {'all': []})
+    monkeypatch.setattr(publisher.sys, 'argv', ['export-placement-inputs.py', '--write-jobs'])
+    publisher.main()
+    assert json.loads(jobs.read_text()) == {'all': []}
+    reattest_calls = []
+    monkeypatch.setattr(publisher, 'reattest', lambda *args: reattest_calls.append(args))
+    monkeypatch.setattr(publisher.sys, 'argv', ['export-placement-inputs.py', '--output', str(tmp_path / 'new'),
+                                               '--reattest-from', str(tmp_path / 'old')])
+    publisher.main()
+    assert reattest_calls == [(tmp_path / 'new', tmp_path / 'old', 'all')]
+
+
 def _source_publication(publisher, path, fingerprint):
     (path / 'share').mkdir(parents=True)
     (path / 'share/PROGRAMS.json').write_text('{"schema": 1, "programs": []}')
@@ -314,12 +437,18 @@ def test_placement_worker_large_selection_survives_exec_and_cache_keys(tmp_path,
     publisher = _publisher()
     labels = [f"geometry_{row:05d}_retained_native_program" for row in range(5000)]
     monkeypatch.setenv("CUTEAFD_EXPORT_CACHE", "off")
+    monkeypatch.setenv("CUTEAFD_EXPORT_HOST_WORKERS", "1")
+    monkeypatch.setenv("CUTEAFD_EXPORT_JOBS", "1")
+    monkeypatch.setenv("CUTEAFD_EXPORT_SLOT_DIR", str(tmp_path / 'slots'))
+    monkeypatch.setenv("CUTEAFD_EXPORT_HOST_SLOT_DIR", str(tmp_path / 'slots'))
     command = publisher.worker_command({"output": str(tmp_path), "selected_objects": labels}, tmp_path)
     assert max(map(len, command)) < 4096
     request = Path(command[-1])
     assert len(request.read_bytes()) > 131072
     observed = []
     monkeypatch.setattr(publisher.compare, "worker", observed.append)
+    monkeypatch.setattr(publisher, 'placement_memory_available',
+                        lambda: pytest.fail('child worker must use its parent admission'))
     monkeypatch.setattr(sys, "argv", command[1:])
     publisher.main()
     assert observed == [{"output": str(tmp_path), "selected_objects": labels}]

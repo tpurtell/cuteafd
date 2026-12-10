@@ -1377,6 +1377,7 @@ def v4_placement_inputs(destination, staging, timeout, workers, previous=None, b
     """Publish compiler-produced planner metadata, never inferred scratch sizes."""
     publisher = load_file("v4_publication_records", ROOT / "scripts/build/export-placement-inputs.py")
     publisher.refuse_current(destination, staging)  # only scripts/dev/land-pr flips current
+    workers = publisher.admit_placement_workers(workers)
     filesystem = load_file("cuteafd_build_filesystem", ROOT / "scripts/build/assert-build-filesystem.py")
     for path in (destination, staging):
         filesystem.check_path(str(path))

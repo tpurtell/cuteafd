@@ -232,10 +232,52 @@ def worker_command(payload, staging):
     return [sys.executable, str(ROOT / "scripts/build/export-cache.py"), "run", "--build-dir", str(staging), "--", *worker]
 
 
+# Placement workers keep much larger compiler/IR inventories resident than
+# the general independent AOT variant workers (observed ~30 GiB per process).
+PLACEMENT_WORKER_RAM_BYTES = 30 * 1024 ** 3
+
+
 def default_workers():
     sys.path.insert(0, str(ROOT / "python/tools/lib"))
     from _export_jobs import export_jobs as admitted_jobs, host_worker_cap
     return max(1, min(admitted_jobs(), host_worker_cap()))
+
+
+def placement_memory_available():
+    memory = load("placement_memory", ROOT / "python/tools/lib/allocatable_memory.py")
+    # MemAvailable already counts reclaimable file cache; also bound by cgroups.
+    return memory.host_allocatable_memory()
+
+
+def admit_placement_workers(requested):
+    """Bound the actual placement worker pool, including an explicit --workers.
+
+    Do not run this in child-worker or metadata-only modes: the parent owns the
+    pool's memory budget, and reattestation never compiles anything.
+    """
+    if requested is not None and requested < 1:
+        raise ValueError("--workers must be positive")
+    try:
+        available = placement_memory_available()
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"placement export requires valid MemAvailable/cgroup headroom: {exc}") from exc
+    memory_cap = available // PLACEMENT_WORKER_RAM_BYTES
+    if memory_cap < 1:
+        raise ValueError(f"placement export requires at least 30 GiB available memory for one worker; "
+                         f"only {available / 1024**3:.2f} GiB available")
+
+    sys.path.insert(0, str(ROOT / "python/tools/lib"))
+    from _export_jobs import export_jobs as admitted_jobs, host_worker_cap
+    if requested is None:
+        requested = default_workers()
+    # Explicit CLI requests override the default CPU heuristic, not hard host,
+    # package or placement memory bounds. Keep tighter existing operator limits.
+    workers = min(requested, host_worker_cap(), memory_cap)
+    if os.environ.get("CUTEAFD_EXPORT_JOBS"):
+        workers = min(workers, admitted_jobs())
+    print(f"Placement worker admission: requested={requested}, "
+          f"available={available / 1024**3:.2f} GiB, memory_cap={memory_cap}, admitted={workers}", flush=True)
+    return workers
 
 
 def program_shards(catalog, workers):
@@ -326,11 +368,17 @@ def compile_program_shards(job, staging, previous, lock, timeout, backend_cache,
         payload["backend_cache"] = str(backend_cache)
     env = pinned_worker_env()
     started = time.monotonic()
-    with (catalog_dir / "export.log").open("w") as log:
-        subprocess.run(worker_command({**payload, "output": str(catalog_dir), "catalog_only": True}, staging),
-                       env=env, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=timeout)
+    def compile_catalog():
+        catalog_started = time.monotonic()
+        with (catalog_dir / "export.log").open("w") as log:
+            subprocess.run(worker_command({**payload, "output": str(catalog_dir), "catalog_only": True}, staging),
+                           env=env, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=timeout)
+        return time.monotonic() - catalog_started
+
+    # The catalog worker retains compiler state too. Use the same pool as
+    # package and shard workers instead of running a (workers + 1)th process.
+    setup = pool.submit(compile_catalog).result()
     catalog = json.loads((catalog_dir / "program-catalog.json").read_text())
-    setup = time.monotonic() - started
     shards = program_shards(catalog, workers)
 
     def compile_shard(item):
@@ -344,7 +392,8 @@ def compile_program_shards(job, staging, previous, lock, timeout, backend_cache,
 
     directories = list(pool.map(compile_shard, enumerate(shards)))
     summary = merge_program_shards(catalog, directories, output)
-    sm170 = check_job_sm170(job, staging, previous, timeout, env, verify_all=verify_skips)
+    sm170 = pool.submit(check_job_sm170, job, staging, previous, timeout, env,
+                        verify_all=verify_skips).result()
     summary["execution_stats"] = {"stage0_skipped": False, "verified_skip": False,
                                   "catalog_seconds": setup, "shards": len(shards),
                                   "wall_seconds": time.monotonic() - started, **sm170}
@@ -581,6 +630,7 @@ def publish_pmul(staging, share, records):
 def publish(destination, staging, timeout, workers, previous=None, expect=None,
             backend_cache=None, verify_skips=False):
     refuse_current(destination, staging)
+    workers = admit_placement_workers(workers)
     filesystem = compare.load_file("placement_filesystem", ROOT / "scripts/build/assert-build-filesystem.py")
     if backend_cache:
         filesystem.check_path(str(backend_cache))
@@ -731,6 +781,7 @@ def stage_target_candidate(staging, timeout, workers):
     serialized pin. No previous-publication replay or promotion of these files.
     """
     refuse_current(staging)
+    workers = admit_placement_workers(workers)
     filesystem = compare.load_file("placement_filesystem", ROOT / "scripts/build/assert-build-filesystem.py")
     filesystem.check_path(str(staging))
     source, lock_path, lock = target_candidate_source()
@@ -928,8 +979,9 @@ def main():
                         help="stage only ERNIE target placement jobs using separate source/lock overrides; "
                              "requires --staging, never writes a publishable INPUTS.json")
     parser.add_argument("--timeout", type=int, default=7200)
-    parser.add_argument("--workers", type=int, default=default_workers(),
-                        help="CPU export workers (default: host-admitted export jobs)")
+    parser.add_argument("--workers", type=int,
+                        help="CPU export worker upper limit (default: host-admitted export jobs; "
+                        "always capped by 30 GiB available memory per placement worker)")
     parser.add_argument("--previous", type=Path, help="previous publication to compare; writes CHANGES.json and CHANGES.md")
     parser.add_argument("--expect", type=Path, help="JSON list of export job groups expected to change")
     parser.add_argument("--backend-cache", type=Path, help="content-addressed lowered-MLIR cache on NVMe")
@@ -951,7 +1003,7 @@ def main():
         if (args.staging is None or args.output or args.reattest_from or args.v4 or args.previous
                 or args.expect or args.backend_cache or args.verify_skips):
             parser.error("--ernie55f-target requires --staging only, not publication/replay options")
-        if args.workers < 1 or args.timeout < 1:
+        if (args.workers is not None and args.workers < 1) or args.timeout < 1:
             parser.error("--workers and --timeout must be positive")
         try:
             refuse_current(args.staging.expanduser().absolute())
@@ -973,7 +1025,7 @@ def main():
         parser.error("--staging is required")
     if args.expect and not args.previous:
         parser.error("--expect requires --previous")
-    if args.workers < 1 or args.timeout < 1:
+    if (args.workers is not None and args.workers < 1) or args.timeout < 1:
         parser.error("--workers and --timeout must be positive")
     try:
         refuse_current(args.output.expanduser().absolute(), args.staging.expanduser().absolute())
