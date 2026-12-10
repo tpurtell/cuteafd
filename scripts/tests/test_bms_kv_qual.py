@@ -5115,6 +5115,8 @@ def test_mini_g9_before_prompt_failure_seals_and_tears_down(tmp_path, monkeypatc
         return 0.0
     monkeypatch.setattr(mod, "_launch_arm", launch)
     class Client:
+        def preflight_mini_g9_console_secret(self):
+            pass  # injected protocol client, no local credential access
         def get_stats(self, timeout=30.0):
             # Authentic old READY is not the bounded new G9 arm; must stop before prompt.
             return fixture["ready"]
@@ -5254,7 +5256,8 @@ def test_mini_g9_named_memory_and_first_request_invariants(tmp_path):
 
 
 @pytest.mark.parametrize("failure", [None, "model", "memory", "ready-owners", "device-miss",
-    "host-mark-only", "host-counter-absent", "count-mismatch", "no-eviction", "cold-mismatch", "pinned-growth"])
+    "host-mark-only", "host-counter-absent", "count-mismatch", "no-eviction", "cold-mismatch", "pinned-growth",
+    "partial-host-hit", "restore-miss", "device-mismatch", "filler-hit"])
 def test_mini_g9_mock_only_two_arm_wiring_and_sealing(tmp_path, monkeypatch, failure):
     """Pure mocked client/launch; no socket/server, model, or reference data."""
     from copy import deepcopy
@@ -5275,6 +5278,8 @@ def test_mini_g9_mock_only_two_arm_wiring_and_sealing(tmp_path, monkeypatch, fai
     monkeypatch.setattr(mod, "_launch_arm", launch)
 
     class Client:
+        def preflight_mini_g9_console_secret(self):
+            pass  # injected protocol client, no local credential access
         def snapshot(self):
             arm, n = state["arm"], state["requests"]
             stats = mini_g9_typed_after(fixture, arm, n) if n else mini_g9_typed_ready(fixture, arm)
@@ -5289,7 +5294,7 @@ def test_mini_g9_mock_only_two_arm_wiring_and_sealing(tmp_path, monkeypatch, fai
                     pc.update(hits=1, hit_tokens=64, device_hits=1)
                 if state["restored"]:
                     hc.update(restores=1, host_hits=1, restore_bytes=128)
-                    pc.update(hits=2, hit_tokens=128, host_hits=1,
+                    pc.update(hits=2, hit_tokens=96 if failure == "partial-host-hit" else 128, host_hits=1,
                               promotions=0 if failure == "host-mark-only" else 1,
                               mark_promotions=1 if failure == "host-mark-only" else 0)
                     if failure == "host-counter-absent":
@@ -5343,9 +5348,15 @@ def test_mini_g9_mock_only_two_arm_wiring_and_sealing(tmp_path, monkeypatch, fai
                 state["restored"] = True
             seen.append(("prompt", state["arm"].arm_id, filler))
             hit = 64 if not filler and state["requests"] > 1 and failure != "device-miss" else 0
+            if state["restored"]:
+                hit = 32 if failure == "partial-host-hit" else 0 if failure == "restore-miss" else hit
+            if filler and failure == "filler-hit":
+                hit = 64
             usage = {"prompt_tokens": count, "completion_tokens": 1, "prompt_cache_hit_tokens": hit}
-            content = ("mock-only different" if failure == "cold-mismatch" and state["arm"].role == "candidate"
-                       else "mock-only constant")
+            different = (failure == "cold-mismatch" and state["arm"].role == "candidate"
+                         or failure == "device-mismatch" and state["arm"].role == "candidate"
+                         and state["requests"] == 2)
+            content = "mock-only different" if different else "mock-only constant"
             return {"content": content, "reasoning_content": "", "finish_reason":"stop", **usage,
                     "raw_usage": usage}
     if failure == "ready-owners":
@@ -5380,6 +5391,27 @@ def test_mini_g9_mock_only_two_arm_wiring_and_sealing(tmp_path, monkeypatch, fai
             assert len(prompts) == 6 and state["restored"]
         elif failure == "pinned-growth":
             assert prompts
+        elif failure in {"partial-host-hit", "restore-miss"}:
+            assert len(prompts) == 6 and state["restored"]
+            expected_error = ("full device-repeat hit" if failure == "partial-host-hit" else "unexpected zero/positive")
+            assert expected_error in result["stages"]["g9-prefix-host"]["error"]["message"]
+            # Both independent raw hit witnesses survive the failed equality gate.
+            c = plan.g9_arms[1].arm_id
+            device = json.loads((out / f"mini-g9-evidence-{c}-device-repeat-reply.json").read_text())
+            restore = json.loads((out / f"mini-g9-evidence-{c}-restore-reply.json").read_text())
+            assert device["raw_usage"]["prompt_cache_hit_tokens"] == 64
+            assert restore["raw_usage"]["prompt_cache_hit_tokens"] == (32 if failure == "partial-host-hit" else 0)
+            if failure == "partial-host-hit":
+                after = json.loads((out / f"mini-g9-evidence-{c}-after.json").read_text())
+                post_evict = json.loads((out / f"mini-g9-evidence-{c}-post-evict.json").read_text())
+                assert after["prefix_cache"]["hit_tokens"] - post_evict["prefix_cache"]["hit_tokens"] == 32
+                assert after["host_cache"]["restores"] - post_evict["host_cache"]["restores"] == 1
+        elif failure == "device-mismatch":
+            assert len(prompts) == 3 and not any(x[2] for x in prompts)
+            assert "immediate device repeat differs" in result["stages"]["g9-prefix-host"]["error"]["message"]
+        elif failure == "filler-hit":
+            assert len(prompts) == 4 and sum(x[2] for x in prompts) == 1
+            assert "unexpected zero/positive" in result["stages"]["g9-prefix-host"]["error"]["message"]
         assert f"mini-g9-evidence-{plan.g9_arms[0].arm_id}-ready.json" in sums
         return
     assert result["overall_verdict"] == "PASS"
@@ -5425,6 +5457,8 @@ def test_mini_g9_mock_timeout_seals_last_publication_before_cleanup(tmp_path, mo
     monkeypatch.setattr(mod, "wait_mini_g9_snapshot", bounded)
 
     class Client:
+        def preflight_mini_g9_console_secret(self):
+            pass  # injected protocol client, no local credential access
         def get_stats(self, timeout=30.0):
             if phase == "ready":
                 return None
@@ -5566,3 +5600,87 @@ def test_mini_g9_pinned_inventory_requires_two_fresh_distinct_publications():
         mod.wait_mini_g9_pinned_inventory(lambda timeout: sample(101, True), records.append,
             not_before=100, timeout_s=1, clock=lambda: now[0], wall=lambda: 102,
             sleep=lambda dt: now.__setitem__(0, now[0] + dt))
+
+
+@pytest.mark.parametrize("failure", ["negative-delta", "request-jump"])
+def test_mini_g9_transition_rejects_reset_or_concurrent_request(tmp_path, failure):
+    mod = load_module(launch_report=None)
+    plan, fixture = mini_g9_contract(tmp_path, mod)
+    arm = plan.g9_arms[0]
+    before = mini_g9_typed_after(fixture, arm, 1)
+    after = mini_g9_typed_after(fixture, arm, 3 if failure == "request-jump" else 2)
+    if failure == "negative-delta":
+        before["prefix_cache"].update(hits=1, hit_tokens=64, device_hits=1)
+    with pytest.raises(ValueError, match="stale/reset counters or unexpected request transition"):
+        mod._mini_g9_transition(before, after, host=False, hit_tokens=0, source="cold")
+
+
+def test_mini_g9_snapshot_rejects_request_overshoot(tmp_path):
+    mod = load_module(launch_report=None)
+    plan, fixture = mini_g9_contract(tmp_path, mod)
+    raw = mini_g9_typed_after(fixture, plan.g9_arms[0], 2)
+    records = []
+    with pytest.raises(mod.UnsettledStatsError, match="unexpected concurrent retired requests"):
+        mod.wait_mini_g9_snapshot(lambda timeout: raw, records.append,
+                                  after_request=True, expected_requests=1)
+    assert records == [raw]
+
+
+@pytest.mark.parametrize("traffic", ["generated", "prefix", "host"])
+def test_mini_g9_quiet_recheck_rejects_intervening_traffic(tmp_path, monkeypatch, traffic):
+    from copy import deepcopy
+    mod = load_module(launch_report=None)
+    plan, fixture = mini_g9_contract(tmp_path, mod)
+    arm = plan.g9_arms[1]
+    before = mini_g9_typed_after(fixture, arm)
+    after = deepcopy(before)
+    if traffic == "generated":
+        after["generated_tokens"] += 1
+    elif traffic == "prefix":
+        after["prefix_cache"].update(hits=1, hit_tokens=64, device_hits=1)
+    else:
+        after["host_cache"].update(host_hits=1, restores=1, restore_bytes=128)
+        after["prefix_cache"]["host"] = deepcopy(after["host_cache"])
+
+    def publish(*args, **kwargs):
+        assert kwargs == {"after_request": True, "expected_requests": 1}
+        return after
+    monkeypatch.setattr(mod, "_wait_mini_g9_evidence", publish)
+    with pytest.raises(ValueError, match="unexpected traffic/reset"):
+        mod._mini_g9_quiet_recheck(plan, arm, object(), mod.read_mini_g9_role(plan), before, host=True)
+
+
+@pytest.mark.parametrize("kind", ["missing-option", "missing-file", "blank", "invalid-utf8"])
+def test_mini_g9_secret_preflight_stops_before_plan_or_launch(tmp_path, monkeypatch, kind):
+    """Real client auth preflight, mock local credentials only; never a socket or real secret."""
+    mod = load_module(launch_report=None)
+    plan, _ = mini_g9_contract(tmp_path, mod)
+    secret = tmp_path / "mock-console-secret"
+    if kind == "blank":
+        secret.write_text(" \n")
+    elif kind == "invalid-utf8":
+        secret.write_bytes(b"\xff")
+    client = mod.ServeHttpClient("http://unused.invalid",
+        console_secret_file=None if kind == "missing-option" else str(secret))
+    monkeypatch.setattr(mod, "query_gpu_inventory", lambda **kw: [])
+    monkeypatch.setattr(mod, "_read_launch_report_text", lambda *a, **kw: pytest.fail("plan before console preflight"))
+    monkeypatch.setattr(mod, "_launch_arm", lambda *a, **kw: pytest.fail("launch before console preflight"))
+    monkeypatch.setattr(mod.urllib.request, "urlopen", lambda *a, **kw: pytest.fail("unexpected network access"))
+    result = mod.run_qualification(plan, http_client=client)
+    stage = result["stages"]["g9-prefix-host"]
+    assert result["overall_verdict"] == "FAIL"
+    assert stage["error"]["message"] == "Mini G9 requires a readable nonempty configured console secret"
+    assert str(secret) not in stage["error"]["traceback_tail"]
+
+
+def test_mini_g9_console_preflight_is_local_and_pinned_read_requires_auth(tmp_path, monkeypatch):
+    mod = load_module(launch_report=None)
+    monkeypatch.setattr(mod.urllib.request, "urlopen", lambda *a, **kw: pytest.fail("unexpected network access"))
+    client = mod.ServeHttpClient("http://unused.invalid")
+    with pytest.raises(RuntimeError, match="requires configured console authentication"):
+        client.get_mini_g9_pinned_inventory()
+    secret = tmp_path / "mock-console-secret"
+    secret.write_text("unit-test-only-not-a-real-secret")
+    client = mod.ServeHttpClient("http://unused.invalid", console_secret_file=str(secret))
+    assert client.preflight_mini_g9_console_secret() is None
+    assert client._console_cookie is None
