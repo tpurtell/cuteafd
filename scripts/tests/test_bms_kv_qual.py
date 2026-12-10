@@ -4910,3 +4910,164 @@ def test_every_family_default_g8_speculator_is_accepted_by_run_family_sh(tmp_pat
         assert "SPECULATOR=dflash2" in joined and "SPECULATOR=auto" not in joined
 
 
+
+
+def mini_g9_contract(tmp_path, mod):
+    """Role/launch contract only. No G9 reference or live response is fabricated."""
+    from dataclasses import replace
+
+    fixture = json.loads((ROOT / "scripts/tests/fixtures/mini-g8-9956-null-plan-ready.json").read_text())
+    identity = fixture["expected_role"]
+    config = tmp_path / "mini-g9.config"
+    config.write_text((ROOT / "examples/configs/inkling2-mini-bms-qual.config").read_text()
+                      + "\nCONCURRENCY=4\nPREFILL_PACKING=exact\nGRAPH_PREWARM=off\n"
+                        "MAX_CONTEXT_TOKENS=4096\nPOOL_TOKENS=8192\n"
+                      + f"WIP_INSTANCE={identity['wip_instance']}\nINSTANCE=test-mini-g9\n")
+    receipt = tmp_path / "role.json"
+    receipt.write_text(json.dumps({
+        "ordinary_feature": "none", "source_commit": identity["source_commit"],
+        "ordinary_executable_sha256": identity["ordinary_sha256"],
+        "dso_sha256": identity["native_sha256"], "program_manifest_sha256": identity["programs_sha256"],
+        "slot": identity["slot"], "wip_instance": identity["wip_instance"],
+    }))
+    args = mod.build_parser().parse_args([
+        "--family", "inkling2_mini", "--config", str(config), "--wip", identity["slot"],
+        "--stages", "g9-prefix-host", "--bms-format", "i4m", "--nonce-seed", "contract-only",
+        "--mini-g9-role-receipt", str(receipt), "--output-dir", str(tmp_path / "out"),
+        "--g9-pool-tokens", "8192", "--g9-prefix-entries", "4",
+        "--g9-prefix-chars", "4096", "--g9-filler-chars", "8192",
+    ])
+    plan = mod.build_bms_qual_plan(args, session_id="contract-only", repo_root=ROOT, env={})
+    # Bind the historical role only to exercise the reader's contract, not evidence of current B12.
+    plan = replace(plan, git_sha=identity["source_commit"], git_dirty=False)
+    mod.ensure_effective_config_written(plan)
+    return plan, fixture
+
+
+def test_mini_g9_real_g8_fixture_not_a_g9_admission(tmp_path):
+    mod = load_module(launch_report=None)
+    plan, receipt = mini_g9_contract(tmp_path, mod)
+    role = mod.read_mini_g9_role(plan)
+    arm = plan.g9_arms[0]
+    raw = json.dumps(receipt["plan"], indent=2)
+    with pytest.raises(ValueError, match="cache_requirements.concurrency=None"):
+        mod.parse_launch_report(raw)
+    g8 = mod.parse_mini_g8_plan(raw, plan.topology, arm)
+    assert g8["pool_tokens"] == 7854400 and "concurrency" not in g8
+    assert mod.parse_mini_g8_ready(receipt["ready"], role, arm)["concurrency"] == 64
+    mod._validate_mini_g9_memory_row(receipt["ready"]["memory_reconciliation"]["ready"]["devices"][0])
+    with pytest.raises(ValueError, match="fixed pool"):
+        mod.parse_mini_g9_plan(raw, plan.topology, arm)
+    with pytest.raises(ValueError, match="sequences"):
+        mod.parse_mini_g9_ready(receipt["ready"], role, arm, {"pool_tokens": 8192})
+
+
+def test_mini_g9_role_and_arm_scope_fail_closed(tmp_path):
+    from dataclasses import replace
+
+    mod = load_module(launch_report=None)
+    plan, _ = mini_g9_contract(tmp_path, mod)
+    mod.read_mini_g9_role(plan)
+    assert "--mini-g9-role-receipt" in plan.lease_command
+    assert plan.lease_command[plan.lease_command.index("--mini-g9-role-receipt") + 1] == plan.mini_g9_role_receipt
+    for bad in (
+        replace(plan, mini_g9_role_receipt=None),
+        replace(plan, git_sha="0" * 40),
+        replace(plan, git_dirty=True),
+        replace(plan, g9_pool_tokens=4096),
+        replace(plan, g9_use_chunk1_ref=False),
+        replace(plan, bms_formats=["i8:i4m"]),
+        replace(plan, stages=["g9-prefix-host", "g10-fidelity-memory"]),
+        replace(plan, g9_arms=[plan.g9_arms[0], replace(plan.g9_arms[1], host_cache_bytes="0")]),
+        replace(plan, g9_arms=[plan.g9_arms[0], replace(plan.g9_arms[1],
+                launch_command=plan.g9_arms[1].launch_command+["--set", "PREFILL_WAVES=2"])]),
+    ):
+        with pytest.raises(ValueError, match="Mini G9"):
+            mod.read_mini_g9_role(bad)
+
+
+def mini_g9_typed_plan(fixture, arm):
+    """Typed unit-test projection for the new guard, not a real G9 plan or reference."""
+    from copy import deepcopy
+    obj = deepcopy(fixture["plan"])
+    obj["memory_layout"]["pool_tokens"] = 8192
+    obj["memory_layout"]["devices"][0]["kv_tokens"] = 8192
+    obj["report"]["memory_layout"] = deepcopy(obj["memory_layout"])
+    obj["report"]["host_budget_bytes"] = 0 if arm.role == "chunk1_ref" else 4 << 30
+    return json.dumps(obj, indent=2)
+
+
+def mini_g9_typed_ready(fixture, arm):
+    """Typed guard-only values, deliberately not G9 rollout/quality/admission evidence."""
+    from copy import deepcopy
+    stats = deepcopy(fixture["ready"])
+    row = stats["memory_reconciliation"]["ready"]["devices"][0]
+    quota = 0 if arm.role == "chunk1_ref" else 4 << 30
+    row["provenance"].update(sequences=4, pool_tokens=8192, context_tokens=4096, host_cache_bytes=quota)
+    stats["kv_geometry"].update(capacity_tokens=8192, pages=128)
+    if quota:
+        stats["host_cache"] = {}
+        stats["host_cache_config"] = {"bytes": quota, "chunk_bytes": 256 << 20}
+    return stats
+
+
+@pytest.mark.parametrize("arm_index", [0, 1])
+def test_mini_g9_bounded_typed_contract_negatives(tmp_path, arm_index):
+    from copy import deepcopy
+
+    mod = load_module(launch_report=None)
+    plan, fixture = mini_g9_contract(tmp_path, mod)
+    role, arm = mod.read_mini_g9_role(plan), plan.g9_arms[arm_index]
+    fitted = mod.parse_mini_g9_plan(mini_g9_typed_plan(fixture, arm), plan.topology, arm)
+    assert fitted["pool_tokens"] == 8192 and "concurrency" not in fitted
+    good = mini_g9_typed_ready(fixture, arm)
+    assert mod.parse_mini_g9_ready(good, role, arm, fitted) == {"pool_tokens": 8192, "concurrency": 4}
+    for key, value in (("source_commit", "0" * 40), ("sequences", 64), ("context_tokens", 8192),
+                       ("host_cache_bytes", 1), ("gqa_kv_cache", "i8"), ("decode_graphs", True)):
+        bad = deepcopy(good)
+        bad["memory_reconciliation"]["ready"]["devices"][0]["provenance"][key] = value
+        with pytest.raises(ValueError, match="Mini G9"):
+            mod.parse_mini_g9_ready(bad, role, arm, fitted)
+    for key, value in (("beyond_half_padding", True), ("delta_vs_measured", 0), ("allocations", [])):
+        bad = deepcopy(good)
+        bad["memory_reconciliation"]["ready"]["devices"][0][key] = value
+        with pytest.raises(ValueError, match="Mini G9"):
+            mod.parse_mini_g9_ready(bad, role, arm, fitted)
+    bad = deepcopy(good)
+    bad["requests"] = 1
+    with pytest.raises(ValueError, match="fresh/idle"):
+        mod.parse_mini_g9_ready(bad, role, arm, fitted)
+    bad = deepcopy(good)
+    bad["host_cache_config"] = None if arm_index else {"bytes": 1}
+    with pytest.raises(ValueError, match="host tier"):
+        mod.parse_mini_g9_ready(bad, role, arm, fitted)
+    with pytest.raises(ValueError, match="first_request"):
+        mod._validate_mini_g9_after(good, good)
+
+
+def test_mini_g9_before_prompt_failure_seals_and_tears_down(tmp_path, monkeypatch):
+    mod = load_module(launch_report=None)
+    plan, fixture = mini_g9_contract(tmp_path, mod)
+    seen = []
+    monkeypatch.setattr(mod, "_read_launch_report_text", lambda arm, **kw: mini_g9_typed_plan(fixture, arm))
+    monkeypatch.setattr(mod, "_verify_mini_container", lambda *args: {"unit-test": True})
+    monkeypatch.setattr(mod, "query_gpu_inventory", lambda **kw: [])
+    def launch(arm, tracker, client, **kw):
+        seen.append(arm.arm_id)
+        tracker.register_stop("test", arm.stop_command)
+        return 0.0
+    monkeypatch.setattr(mod, "_launch_arm", launch)
+    class Client:
+        def get_settled_stats(self):
+            # Authentic old READY is not the bounded new G9 arm; must stop before prompt.
+            return fixture["ready"]
+        def chat_completion_greedy(self, **kw):
+            pytest.fail("no request before strict Mini G9 READY")
+    def stop(cmd, **kw):
+        seen.append("stop")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+    result = mod.run_qualification(plan, http_client=Client(), run_subprocess=stop)
+    assert result["overall_verdict"] == "FAIL"
+    assert seen == [plan.g9_arms[0].arm_id, "stop"]
+    evidence = Path(plan.output_dir) / f"mini-g9-evidence-{plan.g9_arms[0].arm_id}-ready.json"
+    assert evidence.exists() and evidence.name in (Path(plan.output_dir) / "SHA256SUMS").read_text()

@@ -1,0 +1,228 @@
+{
+  "description": "Read-only field projection of actual #9956 Mini G8 i4m spec-off dry-run and READY; no values synthesized. G9 never treats this old G8 receipt as a positive actual G9 witness.",
+  "job_id": 9956,
+  "terminal_manifest_sha256": "f844128d555069f1611ab2515ccdd0c91fcfb73591547fcaf165804aff3dc21c",
+  "files": {
+    "mini-g8-evidence-g8-i4m-decode-plan.json": "12083633bf7bf47e21659c5e2a8113c07b3dcfdb07a586c6eb08d2f6c7018ebd",
+    "mini-g8-evidence-g8-i4m-decode-ready.json": "ca3b64b52b34dc68771912b278a4542d44befcd62764d26e3af9c9976bcae59f"
+  },
+  "plan": {
+    "family": "inkling2_mini",
+    "snapshot": "/mnt/sparknest/hf-home/hub/models--thinkingmachines--Inkling-2-Mini/snapshots/7a67ae2314b44ef05c87fd1d4d311c58aaeb18f6",
+    "executable": true,
+    "wip_launchable": true,
+    "rtx_gpus": 1,
+    "spark_ranks": 0,
+    "spark_expert_world": 0,
+    "peers": [],
+    "spark_roles": [],
+    "prefill_unit_rows": 64,
+    "prefill_waves": 1,
+    "decode_rows": 64,
+    "speculator": "off",
+    "memory_layout": {
+      "pool_tokens": 7854400,
+      "devices": [
+        {
+          "kind": "rtx",
+          "index": 0,
+          "kv_tokens": 7854400
+        }
+      ]
+    },
+    "report": {
+      "snapshot": "/mnt/sparknest/hf-home/hub/models--thinkingmachines--Inkling-2-Mini/snapshots/7a67ae2314b44ef05c87fd1d4d311c58aaeb18f6",
+      "fits": true,
+      "config_error": null,
+      "missing_shards": [],
+      "unclassified": [],
+      "placement": {
+        "kind": "local"
+      },
+      "onboard_layers": 24,
+      "vision": "off",
+      "audio": "off",
+      "host_budget_bytes": 0,
+      "cache_requirements": null,
+      "memory_layout": {
+        "pool_tokens": 7854400,
+        "devices": [
+          {
+            "kind": "rtx",
+            "index": 0,
+            "kv_tokens": 7854400
+          }
+        ]
+      }
+    }
+  },
+  "ready": {
+    "active": 0,
+    "prefilling": 0,
+    "requests": 0,
+    "generated_tokens": 0,
+    "memory_reconciliation": {
+      "first_request": null,
+      "qualification": null,
+      "ready": {
+        "devices": [
+          {
+            "allocations": [
+              {
+                "allocations": 1,
+                "bytes": 262144,
+                "owner": "kv bms launch rows"
+              },
+              {
+                "allocations": 1,
+                "bytes": 134217728,
+                "owner": "kv bms open pages"
+              },
+              {
+                "allocations": 1,
+                "bytes": 1040,
+                "owner": "kv bms seal list"
+              }
+            ],
+            "beyond_half_padding": false,
+            "charge_basis": "admitted named owners excluding release padding",
+            "charged_bytes": 101868134562,
+            "delta_vs_admitted": -3956898,
+            "delta_vs_measured": -3956898,
+            "device": "rtx0",
+            "drift_flag_eligible": true,
+            "drift_flag_unavailable_reason": null,
+            "graph_arena_bytes": 0,
+            "graph_arena_high_water_bytes": 0,
+            "graph_measurement_unavailable_reason": null,
+            "graph_reserve_bytes": 0,
+            "graph_reserve_slack": 0,
+            "measured_bytes": 101864177664,
+            "measurement_method": "active-context CUDA physical total minus free, excluding independently measured observer context",
+            "observer_bytes": 0,
+            "observer_provenance": {
+              "method": "same observer_context::exclude helper as cuda_allocatable_memory_info; excluded exactly once",
+              "present": false,
+              "source": "CUTEAFD_OBSERVER_CONTEXT_FILE; measured sampler context per logical CUDA device"
+            },
+            "owners": {
+              "cap_bytes": 101973491712,
+              "device": "rtx0",
+              "kv_bytes": 81986798608,
+              "other_bytes": 0,
+              "reserve": [
+                {
+                  "bytes": 2097152,
+                  "name": "BLAS device initialization"
+                },
+                {
+                  "bytes": 27776512,
+                  "name": "allocation granularity"
+                },
+                {
+                  "bytes": 85138,
+                  "name": "driver page tables"
+                },
+                {
+                  "bytes": 2097152,
+                  "name": "inkling2_mini/driver-stream-slabs/gpu0"
+                },
+                {
+                  "bytes": 676593664,
+                  "name": "sampled baseline"
+                },
+                {
+                  "bytes": 0,
+                  "name": "family reserve"
+                },
+                {
+                  "bytes": 104857600,
+                  "name": "release padding"
+                }
+              ],
+              "reserve_overridden": false,
+              "weights_bytes": 18895339520,
+              "workspace_bytes": 277346816
+            },
+            "padding_bytes": 104857600,
+            "provenance": {
+              "context_tokens": 1048576,
+              "decode_graphs": false,
+              "decode_rows": 64,
+              "device_sample": {
+                "arch": "sm_120",
+                "context_bytes": 676593664,
+                "device": 0,
+                "driver": "13.2",
+                "free_bytes": 101296898048,
+                "module_bytes": 90177536,
+                "sms": 188,
+                "total_bytes": 101973491712
+              },
+              "device_sample_phase": "after native preload before weight allocation",
+              "devices": [
+                {
+                  "arch": "sm_120",
+                  "context_bytes": 676593664,
+                  "device": 0,
+                  "driver": "13.2",
+                  "free_bytes": 101296898048,
+                  "module_bytes": 90177536,
+                  "sms": 188,
+                  "total_bytes": 101973491712
+                }
+              ],
+              "family": "inkling2_mini",
+              "gqa_kv_cache": "i4m",
+              "graph_basis": "admitted soft-cap lazy graph reserve",
+              "graph_reserve": 0,
+              "host_cache_bytes": 0,
+              "layout": "original; 1 RTX + 0 Sparks",
+              "native_sha256": "5866989c48c66cb6b8bdb174c23b7f90d1c23067c5a964e91fef9ddc3652d167",
+              "pool_tokens": 7857984,
+              "prefill": {
+                "unit_rows": 64,
+                "waves": 1
+              },
+              "programs_sha256": "273e1ffad2e641194303b587535da74b422bbad6b063594871d3f02edf16dd45",
+              "schema_version": 1,
+              "sequences": 64,
+              "source_commit": "df8ade49adba3471e39aef4a3039bdea5d182a70",
+              "source_dirty": "0",
+              "spark_world": 0,
+              "swa_kv_cache": "i8",
+              "toolchain": "rustc 1.98.1 (48a229cea 2026-09-01); binary: rustc; commit-hash: 48a229ceaefd4985c50990b14116b6d856af0985; commit-date: 2026-09-01; host: x86_64-unknown-linux-gnu; release: 1.98.1; LLVM version: 22.1.8"
+            },
+            "raw_used_bytes": 101864177664,
+            "unavailable_reason": null
+          }
+        ],
+        "stage": "ready"
+      },
+      "schema_version": 1
+    },
+    "kv_geometry": {
+      "capacity_tokens": 7857984,
+      "pages": 122781,
+      "status": "admitted planner geometry; live pool occupancy not captured",
+      "tokens_per_page": 64
+    },
+    "drafter": {
+      "arena_bytes": [],
+      "kind": "none",
+      "lead": null,
+      "placement": null,
+      "ranks": []
+    },
+    "host_cache": null,
+    "host_cache_config": null
+  },
+  "expected_role": {
+    "native_sha256": "5866989c48c66cb6b8bdb174c23b7f90d1c23067c5a964e91fef9ddc3652d167",
+    "ordinary_sha256": "a25cb4c18d28c09f29a02d8dc2938cdd6cad6f1962e999a1dab1799d7ce6c526",
+    "programs_sha256": "273e1ffad2e641194303b587535da74b422bbad6b063594871d3f02edf16dd45",
+    "slot": "codex-inkling-mini-b11-shared",
+    "source_commit": "df8ade49adba3471e39aef4a3039bdea5d182a70",
+    "wip_instance": "codex-inkling-mini-b11-shared"
+  }
+}
