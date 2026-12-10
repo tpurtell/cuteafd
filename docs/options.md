@@ -9,7 +9,7 @@ by `scripts/build/release-scope.py default-matrix`. `CUTEAFD_RELEASE_MATRIX`
 overrides that default; `--scope` selects families or cards for development builds,
 while publication requires `all` and complete image inventories.
 
-`CUTEAFD_EXPORT_MEMORY` (unset by default; no behavior change when unset) is an
+`CUTEAFD_EXPORT_MEMORY` (unset by default; no behavior change when unset outside managed durable jobs) is an
 opt-in coordinator-only hard memory cap for `./build.sh`'s CPU-only AOT export
 container (`--memory` and `--memory-swap` set to canonical integer bytes, no
 additional swap; Spark legs are unchanged). It accepts a positive Docker byte
@@ -27,6 +27,17 @@ per-build `CUTEAFD_EXPORT_SLOT_DIR`, and retaining host-wide `/export-slots`
 admission). It is a hard container ceiling and heuristic throttle, not a host RAM
 reservation or OOM guarantee for unrelated host workloads; cooperating release
 builds already serialize via the `peerswarm` `build` lock.
+
+Under a newly generated PeerSwarm durable job, the coordinator export and
+canonical ephemeral dev/suite containers carry exact job-generation labels and
+use the job host's local Docker socket. `CUTEAFD_EXPORT_MEMORY` (coordinator
+export) and `CUTEAFD_DEV_MEMORY` (dev/suite) retain explicitly requested tighter
+caps; otherwise the managed container cap is the measured launch-time
+`MemAvailable`, with no extra swap. A malformed cap or an explicit cap larger
+than measured headroom refuses managed launch. This is one container's hard
+limit, not a host reservation or aggregate OOM guarantee. Existing jobs without
+a generation, nested SSH export legs and persistent WIP/serving are unchanged.
+Best-effort bounded owned-container cleanup does not assert lease release.
 
 LFM3 AOT is included in complete release builds (`CUTEAFD_RELEASE_LFM3_AOT=ON`);
 scoped builds derive it only when they select LFM3, and WIP builds keep

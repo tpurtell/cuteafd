@@ -36,6 +36,8 @@
 # holding one for the full run.
 set -euo pipefail
 repo_root=$(cd "$(dirname "$0")/../.." && pwd -P)
+source "$repo_root/scripts/lib/peerswarm-ephemeral.sh"
+peerswarm_ephemeral_prepare || exit 2
 source="$repo_root/third_party/sparkinfer"; out=""; workers=8; timeout_s=1200; gpu=all
 image=""; files=""; hf_home="${HF_HOME:-}"; fresh=0; extra_env=(FIR_BASELINE_SOURCE)
 while [[ $# -gt 0 ]]; do
@@ -134,6 +136,10 @@ while IFS='=' read -r name value; do
   args+=(-e "$name=$value")
   [[ "$value" == /* && -e "$value" ]] && args+=(-v "$value:$value:ro")
 done < <(env)
+if [[ -n "${PEERSWARM_JOB_GEN:-}" ]]; then
+  suite_memory_cap="$(peerswarm_ephemeral_memory_cap "$repo_root" "${CUTEAFD_DEV_MEMORY:-}")" || exit 2
+  args+=("${PEERSWARM_EPHEMERAL_ARGS[@]}" --memory "$suite_memory_cap" --memory-swap "$suite_memory_cap")
+fi
 status=0
 docker run "${args[@]}" "$image" bash /out/state/runner.sh /out/state/files.txt "$workers" "$timeout_s" || status=$?
 # Do not trust the container's word alone: a killed container or a lost lease

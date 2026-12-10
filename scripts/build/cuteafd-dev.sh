@@ -28,12 +28,15 @@ esac
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 hf_home="${HF_HOME:-$HOME/.cache/huggingface}"
 source "$repo_root/scripts/lib/release-common.sh"
+source "$repo_root/scripts/lib/peerswarm-ephemeral.sh"
+peerswarm_ephemeral_prepare || exit 2
 release_ensure_dev_image "$image"
 python3 "$repo_root/scripts/build/verify-sparkinfer-source.py" \
   --source "$repo_root/third_party/sparkinfer" --lock "$repo_root/third_party/sparkinfer.lock.json"
 
 docker_args=(
   run --rm --init
+  "${PEERSWARM_EPHEMERAL_ARGS[@]}"
   -v "$repo_root:/workspace/cuteafd"
   -v "$hf_home:$hf_home:ro"
   -v "$hf_home:/root/.cache/huggingface:ro"
@@ -151,7 +154,10 @@ if [[ -n "${CUTEAFD_DEV_BASELINE_SOURCE:-}" ]]; then
 fi
 # Memory cap for the whole container (e.g. 16g), so a test on a shared Spark's
 # unified memory cannot crowd out the host's services; swap is capped equally.
-if [[ -n "${CUTEAFD_DEV_MEMORY:-}" ]]; then
+if [[ -n "${PEERSWARM_JOB_GEN:-}" ]]; then
+  dev_memory_cap="$(peerswarm_ephemeral_memory_cap "$repo_root" "${CUTEAFD_DEV_MEMORY:-}")" || exit 2
+  docker_args+=(--memory "$dev_memory_cap" --memory-swap "$dev_memory_cap")
+elif [[ -n "${CUTEAFD_DEV_MEMORY:-}" ]]; then
   [[ "$CUTEAFD_DEV_MEMORY" =~ ^[0-9]+[kmg]?$ ]] || { echo "CUTEAFD_DEV_MEMORY must be a docker size such as 16g: $CUTEAFD_DEV_MEMORY" >&2; exit 2; }
   docker_args+=(--memory "$CUTEAFD_DEV_MEMORY" --memory-swap "$CUTEAFD_DEV_MEMORY")
 fi
