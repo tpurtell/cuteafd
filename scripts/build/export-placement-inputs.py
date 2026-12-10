@@ -241,7 +241,7 @@ def default_workers():
     return max(1, min(admitted_jobs(), host_worker_cap()))
 
 
-TARGET_PLACEMENT_WORKER_RAM_BYTES = 30 * 1024 ** 3
+NON_FULL_PLACEMENT_WORKER_RAM_BYTES = 30 * 1024 ** 3
 
 
 def placement_memory_available():
@@ -251,7 +251,7 @@ def placement_memory_available():
 
 
 def admit_placement_workers(requested):
-    """Bound ERNIE target-only staging (the #320 policy, not a publishable export).
+    """Retain #320 admission for the V4 publisher and ERNIE target-only staging.
 
     Do not run this in child-worker or metadata-only modes: the parent owns the
     pool's memory budget, and reattestation never compiles anything.
@@ -262,7 +262,7 @@ def admit_placement_workers(requested):
         available = placement_memory_available()
     except (OSError, ValueError) as exc:
         raise ValueError(f"placement export requires valid MemAvailable/cgroup headroom: {exc}") from exc
-    memory_cap = available // TARGET_PLACEMENT_WORKER_RAM_BYTES
+    memory_cap = available // NON_FULL_PLACEMENT_WORKER_RAM_BYTES
     if memory_cap < 1:
         raise ValueError(f"placement export requires at least 30 GiB available memory for one worker; "
                          f"only {available / 1024**3:.2f} GiB available")
@@ -1280,7 +1280,7 @@ def main():
     parser.add_argument("--timeout", type=int, default=7200)
     parser.add_argument("--workers", type=int, default=None,
                         help="CPU export worker upper limit (full publications use admitted 1–2 worker cap; "
-                        "ERNIE target-only staging retains 30 GiB per-worker admission)")
+                        "V4 and ERNIE target-only retain 30 GiB per-worker admission)")
     parser.add_argument("--previous", type=Path, help="previous publication to compare; writes CHANGES.json and CHANGES.md")
     parser.add_argument("--expect", type=Path, help="JSON list of export job groups expected to change")
     parser.add_argument("--backend-cache", type=Path, help="content-addressed lowered-MLIR cache on NVMe")
