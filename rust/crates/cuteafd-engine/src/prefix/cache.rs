@@ -483,8 +483,10 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             let rule = self.layout.reuse();
             let device_rank = hit.as_ref().map_or((0, false), |h| rule.rank(h.common, h.frontier, h.resume));
             // A host snapshot that ranks strictly above the device hit under the same rule (more
-            // rows saved, or an exact ancestor breaking a tie) is promoted on every rule.
+            // rows saved, or an exact ancestor breaking a tie) is promoted on every rule. Skip
+            // the host probe when the device already holds a full exact hit (maximum possible rank).
             let host_better = hit.is_some()
+                && device_rank < (tokens.len(), true)
                 && self.host_verified_hit(tokens, media, sampled, compatible, Some(&identity))
                     .is_some_and(|(host, resume)| rule.rank(host.common, host.frontier, resume) > device_rank);
             if hit.is_none() || host_better {
