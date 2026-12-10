@@ -236,8 +236,13 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
             options.prefill, cuteafd_loader::placement::planner::Operation::Serving,
             inputs.resident_weight_limit, request.replies);
         let (admitted,contract) = if options.qualify_fp8_swa {
-            let (admitted,contract) = inputs.admit_fp8_swa_candidate(placement_request, &manifest, programs)?;
-            (admitted,Some(contract))
+            #[cfg(feature = "dev-inkling-fp8-swa-qual")]
+            {
+                let (admitted,contract) = inputs.admit_fp8_swa_candidate(placement_request, &manifest, programs)?;
+                (admitted,Some(contract))
+            }
+            #[cfg(not(feature = "dev-inkling-fp8-swa-qual"))]
+            { anyhow::bail!("private FP8 SWA qualification feature is disabled") }
         } else { (inputs.admit(placement_request)?,None) };
         (inputs,admitted,None,contract)
     };

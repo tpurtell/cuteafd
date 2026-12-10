@@ -276,6 +276,7 @@ impl MiniInputs {
     /// Diagnostic golden only. The public Recipe continues to refuse FP8 SWA.
     /// Require the selected raw + attached native role before using the same
     /// physical recipe/solver with only the candidate-format gate relaxed.
+    #[cfg(feature = "dev-inkling-fp8-swa-qual")]
     pub fn admit_fp8_swa_candidate(&self, request: Request, manifest: &serde_json::Value,
         programs: &cuteafd_ffi::programs::Programs<'_>) -> Result<(AdmittedMini, Contract), Refusal> {
         if self.swa_format != cuteafd_core::GqaRowServingLayout::Fp8 || self.kv_format.bms_layout().is_some() {
@@ -290,6 +291,7 @@ impl MiniInputs {
     /// Capture the exact raw contract the guarded recipe returned to the
     /// sampled-baseline solver. Late physical reconciliation must not
     /// reconstruct it through the ordinary public recipe.
+    #[cfg(any(test, feature = "dev-inkling-fp8-swa-qual"))]
     fn admit_fp8_swa_contract(&self, request: Request) -> Result<(AdmittedMini, Contract), Refusal> {
         let recipe = super::inkling2::CapturedSwaRecipe::new(|request: &Request| self.prepare_target_impl(request, None, true));
         let admitted = self.admit_with_recipe(request, &recipe)?;

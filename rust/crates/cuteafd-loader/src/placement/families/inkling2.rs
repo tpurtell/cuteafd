@@ -293,10 +293,12 @@ fn with(mut components: Vec<Component>, activation: &Activation) -> Vec<Componen
 /// prepared with the solver's normalized request, before sampled baseline
 /// accounting adds named occupancy. No reprepare or format substitution occurs
 /// at the later owner reconciliation boundary.
+#[cfg(any(test, feature = "dev-inkling-fp8-swa-qual"))]
 pub(super) struct CapturedSwaRecipe<F> {
     prepare: F,
     contract: std::cell::OnceCell<Contract>,
 }
+#[cfg(any(test, feature = "dev-inkling-fp8-swa-qual"))]
 impl<F> CapturedSwaRecipe<F> {
     pub(super) fn new(prepare: F) -> Self {
         Self { prepare, contract: std::cell::OnceCell::new() }
@@ -305,6 +307,7 @@ impl<F> CapturedSwaRecipe<F> {
         self.contract.into_inner().ok_or_else(|| invalid("private FP8 SWA contract was not prepared"))
     }
 }
+#[cfg(any(test, feature = "dev-inkling-fp8-swa-qual"))]
 impl<F: Fn(&Request) -> Result<Contract, Refusal>> Recipe for CapturedSwaRecipe<F> {
     fn prepare(&self, request: &Request) -> Result<Contract, Refusal> {
         let contract = (self.prepare)(request)?;
@@ -399,6 +402,7 @@ impl InklingInputs {
     /// Diagnostic golden only. The public Recipe continues to refuse FP8 SWA.
     /// Require the selected raw + attached native role before using the same
     /// physical recipe/solver with only the candidate-format gate relaxed.
+    #[cfg(feature = "dev-inkling-fp8-swa-qual")]
     pub fn admit_fp8_swa_candidate(&self, request: Request, manifest: &serde_json::Value,
         programs: &cuteafd_ffi::programs::Programs<'_>) -> Result<(AdmittedInkling, Contract), Refusal> {
         if self.swa_format != cuteafd_core::GqaRowServingLayout::Fp8 || self.kv_format.bms_layout().is_some() {
@@ -416,6 +420,7 @@ impl InklingInputs {
     /// Capture the exact raw contract the guarded recipe returned to the
     /// sampled-baseline solver. Late physical reconciliation must not
     /// reconstruct it through the ordinary public recipe.
+    #[cfg(any(test, feature = "dev-inkling-fp8-swa-qual"))]
     fn admit_fp8_swa_contract(&self, request: Request) -> Result<(AdmittedInkling, Contract), Refusal> {
         let recipe = CapturedSwaRecipe::new(|request: &Request| self.prepare_target_impl(request, None, true));
         let admitted = self.admit_with_recipe(request, &recipe)?;

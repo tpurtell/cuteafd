@@ -127,8 +127,8 @@ pub(crate) fn resolve_worker_args(args: &mut ServeArgs) -> Result<(u32,
 }
 
 /// The HTTP wrapper and the private ignored test use this exact worker.
-/// A private qualification mode is not a CLI option; only the test build
-/// can construct it. The public worker still runs the public SWA gate.
+/// The private qualification mode is not a serving CLI option; only feature-
+/// enabled tests construct it. All serving binaries use the public SWA gate.
 pub(crate) fn worker(mut worker_args: ServeArgs, decode_rows: u32,
     prefill: cuteafd_loader::serving_capacity::prefill_waves::PrefillPlan,
     eos: Vec<u32>, mut receive: tokio::sync::mpsc::Receiver<cuteafd_api::openai::NativeRequest>,

@@ -19,8 +19,9 @@ pub(crate) struct GoldenArgs {
     /// Local sliding-window target record (`SWA_KV_CACHE`, default `i8`).
     #[arg(long = "swa-kv-cache", default_value = "i8", value_parser = |value: &str| crate::families::inkling2::parse_swa_kv("inkling2", value))]
     pub swa_format: cuteafd_core::GqaRowServingLayout,
-    /// Private candidate only: exact FP8 SWA readers must be present before allocation.
-    #[arg(long, hide = true)]
+    /// Private feature-enabled golden only: exact FP8 SWA readers required before allocation.
+    #[cfg_attr(feature = "dev-inkling-fp8-swa-qual", arg(long, hide = true))]
+    #[cfg_attr(not(feature = "dev-inkling-fp8-swa-qual"), arg(skip))]
     pub(crate) qualify_fp8_swa: bool,
     /// JSON array of token ids; no tokenizer or prompt preprocessing in golden.
     #[arg(long)] pub tokens: PathBuf,

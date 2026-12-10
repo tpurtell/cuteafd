@@ -6,6 +6,8 @@ license.workspace = true
 repository.workspace = true
 
 [features]
+# Private FP8 SWA diagnostics only; disabled in ordinary and release builds.
+dev-inkling-fp8-swa-qual = []
 test-support = []
 # Private opt-in cross-crate RHT-128 (`i4mr`) candidate admission hooks for
 # daemon qualification (#493); disabled unless explicitly requested.

@@ -228,9 +228,9 @@ fn run(mut args: GoldenArgs) -> Result<()> {
     let draft = execution.draft.iter().flat_map(|binding| binding.golden_owners()).collect();
     let kv_records = crate::shared::golden_kv::records(target, swa, draft);
     crate::shared::golden_kv::emit(&kv_records, cfg.text.unpadded_vocab_size)?;
-    #[cfg(not(test))]
+    #[cfg(not(all(test, feature = "dev-inkling-fp8-swa-qual")))]
     let _ = &inputs;
-    #[cfg(test)]
+    #[cfg(all(test, feature = "dev-inkling-fp8-swa-qual"))]
     if args.private_swa_checks {
         return private_qualification::check(&args, &tokens, &library, &mut execution, inputs.host_prefix.quota_bytes, admitted.solved.served_context() as usize);
     }
@@ -771,6 +771,6 @@ mod kv_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "dev-inkling-fp8-swa-qual"))]
 #[path = "golden_private_qualification.rs"]
 mod private_qualification;

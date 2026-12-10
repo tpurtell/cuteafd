@@ -184,6 +184,22 @@ fn decide_case(family:&str,case:&Case,on:&Arm,off:&Arm)->Verdict {
 type Ready = super::serve::Ready;
 type Stats = Arc<Mutex<Value>>;
 
+/// Runtime's PrefixCache identity is published by the actual backend, not
+/// the CLI's ordinary i8 placeholder. Both families use model-wide K8/D128
+/// records even when Small distributes the heads across ranks.
+fn effective_kv(identity: Option<&str>) -> Result<(&'static str,&'static str)> {
+    use cuteafd_core::{GqaRowServingLayout::{I8,Fp8}, KvRecords};
+    let identity = identity.context("actual PrefixCache record identity absent")?;
+    let mut kv = identity.split('/').filter_map(|part| part.strip_prefix("kv="));
+    let mut swa = identity.split('/').filter_map(|part| part.strip_prefix("swa="));
+    let global = KvRecords::gqa_serving_rows(I8,8,128).to_string();
+    let local = KvRecords::gqa_serving_rows(Fp8,8,128).to_string();
+    ensure!(kv.next() == Some(global.as_str()) && kv.next().is_none()
+        && swa.next() == Some(local.as_str()) && swa.next().is_none(),
+        "actual Inkling qualification prefix format differs: {identity}");
+    Ok(("i8","fp8"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_cases(family:&str,speculator:&str,encoding:ModelEncoding,eos:Vec<u32>,max_sequences:usize,
     provenance:Value,mut receipt:File,
@@ -210,10 +226,14 @@ fn run_cases(family:&str,speculator:&str,encoding:ModelEncoding,eos:Vec<u32>,max
     });
     let mut captured=Captured::default();
     let mut context=None;
+    let mut observed_prefix_identity=None;
+    let mut observed_formats=None;
     let requests=(||->Result<()> {
         let (served,preparer)=ready_rx.blocking_recv().context("private scheduler exited before readiness")??;
         ensure!(preparer.is_none(),"text-only qualification unexpectedly loaded vision");
         context=Some(served);
+        observed_prefix_identity=cuteafd_bench::context::kv().and_then(|kv|kv.format);
+        observed_formats=Some(effective_kv(observed_prefix_identity.as_deref())?);
         for case in &set.cases {
             let on=submit(&queue,&encoding,&eos,case,false,&completions)
                 .with_context(||format!("{} drafts on",case.id))?;
@@ -238,7 +258,8 @@ fn run_cases(family:&str,speculator:&str,encoding:ModelEncoding,eos:Vec<u32>,max
     let pass=result.is_ok() && all_arms && report["gate"]=="pass";
     let out=json!({"schema":"cuteafd.inkling.fp8-swa.private-case-set/1","status":if pass {"pass"}else{"fail"},
         "family":family,"mode":"native_scheduler_in_process_no_http","case_set":set,
-        "public_swa_fp8":false,"gqa_kv_cache":"i8","candidate_swa_kv_cache":"fp8",
+        "public_swa_fp8":false,"gqa_kv_cache":observed_formats.map(|f|f.0),
+        "candidate_swa_kv_cache":observed_formats.map(|f|f.1),"observed_prefix_identity":observed_prefix_identity,
         "served_context":context,"provenance":provenance,"completion_events":*observed,
         "served_stats":*stats,"all_arms_retired":all_arms,
         "error":result.as_ref().err().map(|e|format!("{e:#}")),"lossless":report});
@@ -408,3 +429,19 @@ fn private_case_mode_is_not_a_public_server_argument() {
 
 #[path = "fp8_swa_private_panel.rs"]
 mod private_panel;
+
+#[test]
+fn effective_kv_reports_only_observed_qualification_records() -> Result<()> {
+    use cuteafd_core::{GqaRowServingLayout::{I8,Fp8}, KvRecords, PrefixIdentity, KvSplit};
+    let prefix = PrefixIdentity::new("inkling-test",KvRecords::gqa_serving_rows(I8,8,128));
+    for split in [KvSplit::Whole,KvSplit::Heads{ranks:2}] {
+        let actual = prefix.with_swa(KvRecords::gqa_serving_rows(Fp8,8,128)).with_split(split).to_string();
+        assert_eq!(effective_kv(Some(&actual))?,("i8","fp8"));
+    }
+    assert!(effective_kv(None).is_err());
+    assert!(effective_kv(Some(&prefix.to_string())).is_err());
+    assert!(effective_kv(Some(&prefix.with_swa(KvRecords::gqa_serving_rows(I8,8,128)).to_string())).is_err());
+    assert!(effective_kv(Some(&PrefixIdentity::new("inkling-test",KvRecords::gqa_serving_rows(Fp8,8,128))
+        .with_swa(KvRecords::gqa_serving_rows(Fp8,8,128)).to_string())).is_err());
+    Ok(())
+}
