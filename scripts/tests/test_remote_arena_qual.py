@@ -8256,10 +8256,8 @@ def test_ocr1855_g5a_fail_closed_zero_completions_and_pre_kill_ssh_latency(
         cmd_list = [str(x) for x in cmd]
         if cmd_list[0] == "ssh" and "docker kill" in cmd_list[-1]:
             ssh_in_flight.set()
-            # Keep SSH in flight until BOTH pre-kill errors have been raised and `/health` observed 200 OK
-            # (with enough gap past `G5A_HEALTH_PROBE_MIN_INTERVAL_S` before post-kill 503s arrive).
+            # Keep SSH in flight until BOTH pre-kill errors have been raised and `/health` observed 200 OK.
             assert prekill_probes_done.wait(timeout=2.0)
-            time.sleep(mod.G5A_HEALTH_PROBE_MIN_INTERVAL_S + 0.02)
             killed_ssh.set()
             time.sleep(0.02)
             return subprocess.CompletedProcess(cmd_list, 0, "killed\n", "")
