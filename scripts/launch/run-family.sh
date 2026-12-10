@@ -158,7 +158,10 @@ case "$fp8_prefill" in
 esac
 export CUTEAFD_FP8_PREFILL="$fp8_prefill"
 # FITQ_PREFILL (GLM Flash FITQ checkpoints): int8 (default) runs FITQ dense core prefill on the
-# A8 IMMA route; exact keeps A16. Decode stays exact; other codebooks ignore it.
+# A8 IMMA route and the routed experts' prefill units above 128 rows on the FITQ WS A8 exports,
+# on the RTX lanes (2-RTX TP2 and the 1-RTX whole layer) and on the Spark workers, which read
+# the same CUTEAFD_FITQ_PREFILL from the shared environment; exact keeps A16 everywhere.
+# Decode stays exact; other codebooks ignore it.
 fitq_prefill="$(get FITQ_PREFILL int8)"
 case "$fitq_prefill" in int8|exact) ;; *) release_die "FITQ_PREFILL must be int8 or exact" ;; esac
 # Refused before anything starts: a release never serves pages from a checkout.

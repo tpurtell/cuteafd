@@ -144,7 +144,7 @@ mod selection_tests {
         let identity = WorkerIdentity::from_snapshot(dir.path(), geometry, cuteafd_transport::expert::SparkWorld::canonical(6).unwrap()).unwrap();
         // Every backend consumes the same exact selected IDs within checkpoint bounds.
         let mut config = NativeExpertServiceConfig { attention: Default::default(), encoder: None, audio_encoder: None,
-            library: "/native.so".into(), exl3_aot_dir: None, exl3_schedule: Default::default(), fp8_package: None,
+            library: "/native.so".into(), exl3_aot_dir: None, exl3_schedule: Default::default(), fitq_prefill: Default::default(), fp8_package: None,
             snapshot: dir.path().into(), exlr8_manifest: None, exlr8_prefill_activations: Default::default(), rank: 0, world: 6, model_admission: None, selected_layers: None, capacity: 4096, device_budget: 121 << 30, max_frame_bytes: 64 << 20,
             rdma_endpoints: 3, declared_world: cuteafd_transport::expert::SparkWorld::canonical(6).unwrap(), native_spark_roles: super::NativeSparkRoles::None, bf16_ingress: false };
         let model = cuteafd_transport::worker_selection::ModelAdmission {
@@ -262,7 +262,7 @@ mod selection_tests {
         let config = NativeExpertServiceConfig {
             attention: Default::default(), encoder: None, audio_encoder: None,
             library: fixture.module_path().to_path_buf(), exl3_aot_dir: None,
-            exl3_schedule: Default::default(), fp8_package: None, snapshot: "/tmp".into(),
+            exl3_schedule: Default::default(), fitq_prefill: Default::default(), fp8_package: None, snapshot: "/tmp".into(),
             exlr8_manifest: None, exlr8_prefill_activations: Default::default(),
             rank: 0, world: 4, model_admission: None, selected_layers: None,
             capacity: 4096, device_budget: 120 << 30, max_frame_bytes: 64 << 20,

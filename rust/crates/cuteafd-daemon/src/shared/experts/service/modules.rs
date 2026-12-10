@@ -192,13 +192,14 @@ impl<'a> WarmModules<'a> {
         }
         if catalog.exl3().is_some() {
             let directory = config.exl3_directory(catalog)?;
-            Exl3Worker::validate_exports(&directory, config.capacity, config.rank, config.exl3_schedule)?;
+            let exports = config.exl3_exports(catalog.exl3().context("EXL3 worker needs its catalog")?.codebook());
+            Exl3Worker::validate_exports(&directory, config.capacity, config.rank, exports)?;
             config.validate_exl3_residency(catalog, &directory)?;
             let modules = cuteafd_core::Exl3RowPolicy::active().capacities(config.capacity as usize)?
                 .into_iter().map(|capacity| {
                     // SAFETY: exports were validated above; no arenas or weights are allocated.
                     unsafe { Exl3Modules::load(library,
-                        &config.exl3_schedule.directory(&directory, capacity), Exl3Worker::input_format(config.model_admission.as_ref())?) }
+                        &exports.directory(&directory, capacity), Exl3Worker::input_format(config.model_admission.as_ref())?) }
                 }).collect::<Result<Vec<_>>>()?;
             return Ok(Self::Exl3(Some(modules)));
         }
@@ -365,6 +366,7 @@ mod tests {
             library: lib_dir.join("libnative.so"),
             exl3_aot_dir: None,
             exl3_schedule: Default::default(),
+            fitq_prefill: Default::default(),
             fp8_package: None,
             snapshot,
             exlr8_manifest: None,

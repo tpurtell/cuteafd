@@ -10,7 +10,7 @@
 mod shared_tp2_tests;
 use crate::shared::experts::exl3::{
     aot_layout_directory_for,
-    execution::{Exl3Epilogue, Exl3Execution, Exl3InputFormat, Exl3ReductionPlan, Exl3RowPolicy, Exl3Workspace},
+    execution::{Exl3Epilogue, Exl3Execution, Exl3InputFormat, Exl3Prefill, Exl3ReductionPlan, Exl3RowPolicy, Exl3Workspace},
     Exl3Weights,
 };
 use crate::shared::experts::layer::{ExpertLayer, ExpertWeights};
@@ -215,7 +215,7 @@ impl<'a> LocalExperts<'a> {
         use crate::shared::experts::rtx::{dense::DenseArena, push::{CoordinatorExperts, CoordinatorPush, PushPolicy, WholeOwner}};
         let policy = PushPolicy::for_snapshot(snapshot)?;
         if policy == PushPolicy::Mount {
-            return Self::load(device.library, native_lib, catalog, draft_stages, backbone, max_rows, budget, stream);
+            return Self::load(device.library, native_lib, catalog, draft_stages, backbone, max_rows, budget, stream, Exl3Prefill::A16);
         }
         if backbone.is_empty() && draft_stages == 0 { return Ok(None); }
         let (selections, push) = policy.plan(|| {
@@ -235,7 +235,7 @@ impl<'a> LocalExperts<'a> {
         let mut pushed = policy.committed(pushed)?.context("local expert group not committed")?;
         ensure!(pushed.len() == 1, "local expert push rank count differs");
         device.run(|| if catalog.exl3().is_some() {
-            Self::from_exl3_weights(device.library, native_lib, catalog, &selections, pushed.remove(0).exl3()?, max_rows)
+            Self::from_exl3_weights(device.library, native_lib, catalog, &selections, pushed.remove(0).exl3()?, max_rows, Exl3Prefill::A16)
         } else {
             Self::from_native_weights(device.library, catalog, draft_stages, backbone, pushed.remove(0).native()?,
                 max_rows, budget, stream)
@@ -254,12 +254,13 @@ impl<'a> LocalExperts<'a> {
         max_rows: usize,
         budget: usize,
         stream: *mut c_void,
+        prefill: Exl3Prefill,
     ) -> Result<Option<Self>> {
         let shape = *catalog.routed_experts();
         validate_backbone(backbone, shape.first_layer, shape.layers)?;
         if backbone.is_empty() && draft_stages == 0 { return Ok(None); }
         if catalog.exl3().is_some() {
-            return Self::load_exl3(library, native_lib, catalog, draft_stages, backbone, max_rows, budget);
+            return Self::load_exl3(library, native_lib, catalog, draft_stages, backbone, max_rows, budget, prefill);
         }
         Self::native(library, catalog, draft_stages, backbone, max_rows, budget, stream, None)
     }
@@ -393,14 +394,25 @@ impl<'a> LocalExperts<'a> {
     }
 
     /// The coordinator EXL3 package's directories and capacities for `max_rows`,
-    /// or None when this image has no package for the checkpoint's tiers.
-    fn exl3_package(native_lib: &Path, catalog: &OfficialV41Catalog, max_rows: usize)
+    /// or None when this image has no package for the checkpoint's tiers. `prefill`
+    /// selects the FITQ WS A8 siblings of the prefill capacities (`FITQ_PREFILL=int8`).
+    fn exl3_package(native_lib: &Path, catalog: &OfficialV41Catalog, max_rows: usize, prefill: Exl3Prefill)
         -> Result<Option<(Vec<std::path::PathBuf>, Vec<u32>, Exl3RowPolicy)>> {
         let manifest = catalog.exl3().context("EXL3 local experts need an EXL3 checkpoint")?;
         let directory = aot_layout_directory_for(native_lib, manifest.decoder_tiers(), manifest.codebook(), "rtx-tp1");
         let row_policy = Exl3RowPolicy::active();
         let capacities = row_policy.capacities(max_rows)?;
-        let directories: Vec<_> = capacities.iter().map(|c| directory.join(format!("m{c}"))).collect();
+        let directories: Vec<_> = capacities.iter().map(|&c| prefill.directory(&directory, c)).collect();
+        // A package without the A16 exports is absent; one that only lacks the FITQ WS A8
+        // siblings fails closed instead of silently running another precision.
+        if prefill == Exl3Prefill::A8 && capacities.iter().all(|c| directory.join(format!("m{c}/v41_exl3.json")).is_file()) {
+            for (directory, &capacity) in directories.iter().zip(&capacities) {
+                let path = directory.join("v41_exl3.json");
+                let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).with_context(|| format!(
+                    "FITQ_PREFILL=int8 needs the FITQ WS A8 export {}; FITQ_PREFILL=exact keeps A16 prefill", path.display()))?)?;
+                prefill.check_export(capacity, &meta).with_context(|| path.display().to_string())?;
+            }
+        }
         if let Some(missing) = directories.iter().find(|d| !d.join("v41_exl3.json").is_file()) {
             tracing::warn!(package = %missing.display(), "no coordinator EXL3 package for this geometry; \
                 build with CUTEAFD_*_EXPERT_FAMILIES=<family>:exl3-k<tiers> to keep layers local");
@@ -415,10 +427,11 @@ impl<'a> LocalExperts<'a> {
     /// None when no coordinator package exists for this checkpoint.
     /// Also returns the budget left for weights after the shared workspace.
     pub fn exl3_selections(native_lib: &Path, catalog: &OfficialV41Catalog, draft_stages: usize,
-        backbone: &[usize], max_rows: usize, budget: usize) -> Result<Option<(Vec<ExpertLayer>, usize)>> {
+        backbone: &[usize], max_rows: usize, budget: usize, prefill: Exl3Prefill)
+        -> Result<Option<(Vec<ExpertLayer>, usize)>> {
         let shape = *catalog.routed_experts();
         validate_backbone(backbone, shape.first_layer, shape.layers)?;
-        let Some((directories, _, _)) = Self::exl3_package(native_lib, catalog, max_rows)? else { return Ok(None) };
+        let Some((directories, _, _)) = Self::exl3_package(native_lib, catalog, max_rows, prefill)? else { return Ok(None) };
         let workspace = Exl3Workspace::plan(&directories, Exl3InputFormat::Fp8K32, Exl3Epilogue::Sum)?
             .checked_add(max_rows * shape.hidden * 2).context("local EXL3 workspace overflow")?;
         ensure!(budget > workspace, "local EXL3 experts need {workspace} workspace bytes, budget is {budget}");
@@ -446,10 +459,11 @@ impl<'a> LocalExperts<'a> {
     /// or pushed), in [`Self::exl3_selections`] order: the draft stages, then
     /// the backbone layers.
     pub fn from_exl3_weights(library: &'a NativeLibrary, native_lib: &Path, catalog: &OfficialV41Catalog,
-        selections: &[ExpertLayer], weights: Vec<Exl3Weights<'a>>, max_rows: usize) -> Result<Option<Self>> {
+        selections: &[ExpertLayer], weights: Vec<Exl3Weights<'a>>, max_rows: usize, prefill: Exl3Prefill)
+        -> Result<Option<Self>> {
         ensure!(selections.len() == weights.len(), "local EXL3 weights differ from their selections");
         if weights.is_empty() { return Ok(None); }
-        let Some((directories, capacities, row_policy)) = Self::exl3_package(native_lib, catalog, max_rows)?
+        let Some((directories, capacities, row_policy)) = Self::exl3_package(native_lib, catalog, max_rows, prefill)?
             else { anyhow::bail!("local EXL3 weights without a coordinator package") };
         let shape = *catalog.routed_experts();
         let stages = selections.iter().filter(|s| matches!(s, ExpertLayer::Dspark { .. })).count();
@@ -491,10 +505,10 @@ impl<'a> LocalExperts<'a> {
     /// EXL3 residency: whole-intermediate (world 1) layers bound to the
     /// coordinator package's capacities, which share one scratch arena.
     fn load_exl3(library: &'a NativeLibrary, native_lib: &Path, catalog: &OfficialV41Catalog, draft_stages: usize,
-        backbone: &[usize], max_rows: usize, budget: usize) -> Result<Option<Self>> {
+        backbone: &[usize], max_rows: usize, budget: usize, prefill: Exl3Prefill) -> Result<Option<Self>> {
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("local-experts");
         let Some((selections, weights_budget)) = Self::exl3_selections(native_lib, catalog, draft_stages, backbone,
-            max_rows, budget)? else { return Ok(None) };
+            max_rows, budget, prefill)? else { return Ok(None) };
         let directory = catalog.exl3().map(|m| aot_layout_directory_for(native_lib, m.decoder_tiers(), m.codebook(), "rtx-tp1"));
         tracing::info!(budget, package = ?directory, layers = selections.len(), "loading coordinator EXL3 expert layers");
         if selections.is_empty() { return Ok(None); }
@@ -514,7 +528,7 @@ impl<'a> LocalExperts<'a> {
             tracing::debug!(?selection, resident = weight.budget.resident_bytes, remaining, "coordinator EXL3 layer resident");
             weights.push(weight);
         }
-        Self::from_exl3_weights(library, native_lib, catalog, &selections, weights, max_rows)
+        Self::from_exl3_weights(library, native_lib, catalog, &selections, weights, max_rows, prefill)
     }
 
     pub fn group_rows(&self, rows: usize) -> Result<usize> {
