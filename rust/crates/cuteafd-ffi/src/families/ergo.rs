@@ -229,11 +229,12 @@ impl PartialFormat {
 
 /// MXFP4 expert activation numerics (`ERGO_EXPERT_ACTIVATIONS`): `A4` re-quantizes
 /// the expert input and ReLU^2 intermediate to MXFP4 (W4A4); `A8` keeps both as
-/// MXFP8 (W4A8, the input exactly as the MXFP8 wire carries it).
+/// MXFP8 (W4A8, the input exactly as the MXFP8 wire carries it). `A8` is the default
+/// (TJ ask #200); `A4` is the opt-in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ExpertActivations {
-    #[default]
     A4,
+    #[default]
     A8,
 }
 
@@ -285,7 +286,7 @@ pub fn set_expert_activations(value: ExpertActivations) -> Result<()> {
     Ok(())
 }
 
-/// The process's Ergo expert activations (`A4` unless selected).
+/// The process's Ergo expert activations (`A8` unless selected).
 pub fn expert_activations() -> ExpertActivations {
     EXPERT_ACTIVATIONS.get().copied().unwrap_or_default()
 }
@@ -2226,6 +2227,14 @@ pub(crate) fn validate_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expert_activations_default_to_a8_with_a4_opt_in() {
+        assert_eq!(ExpertActivations::default(), ExpertActivations::A8);
+        assert_eq!("a4".parse::<ExpertActivations>().unwrap(), ExpertActivations::A4);
+        assert_eq!("a8".parse::<ExpertActivations>().unwrap(), ExpertActivations::A8);
+        assert!("a16".parse::<ExpertActivations>().is_err());
+    }
 
     /// The zero-waste twin of `base` as the exporter writes it: the exact ABI
     /// plus a trailing `live_rows_ptr`, the same scalars, capacity and scratch,

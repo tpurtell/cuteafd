@@ -512,7 +512,7 @@ mod tests {
             let widest = *widths(world).unwrap().last().unwrap();
             assert_eq!(
                 bytes.scratch,
-                cuteafd_ffi::ergo::mxfp4_partials_scratch_bytes(widest, 512, cuteafd_ffi::ergo::ExpertActivations::A4).unwrap() as u64
+                cuteafd_ffi::ergo::mxfp4_partials_scratch_bytes(widest, 512, cuteafd_ffi::ergo::expert_activations()).unwrap() as u64
             );
             assert_eq!(bytes.io, 512 * (HIDDEN * 33 / 32 + (TOPK + 1) * 4) as u64);
             assert_eq!(bytes.pinned_staging, 256 * TOPK as u64 * 4);

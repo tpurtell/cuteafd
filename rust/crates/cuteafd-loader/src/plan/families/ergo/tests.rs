@@ -920,7 +920,8 @@ fn incompatible_fp8_ergo_manifest_activation_or_weights_is_refused() {
     let (dir, manifest) = mxfp4_snapshot();
     let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
     let valid: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
-    let name = "ergo_mxfp4_bf16_w2048_partials_bf16";
+    let name = cuteafd_ffi::ergo::expert_activations().program_name(
+        cuteafd_ffi::ergo::Mxfp4InputFormat::Bf16, 2048, cuteafd_ffi::ergo::PartialFormat::Bf16);
     let mut opts = with_cluster(2, 4, &manifest);
     opts.layout.as_mut().unwrap().context_tokens = 262_144;
     let mut auto_6 = with_cluster(2, 6, &manifest);

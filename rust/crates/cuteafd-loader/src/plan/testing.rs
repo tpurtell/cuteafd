@@ -2504,8 +2504,27 @@ pub fn write_ergo_installed_inventory(dir: &Path) -> std::path::PathBuf {
         include_str!("fixtures/ergo-sm120-static-fp8.json")).unwrap());
     // Exact E2 CPU SM120 W4A4 BF16 local partial declarations from
     // combined descriptor receipt at ec101ea80e69d9.
-    programs.extend(serde_json::from_str::<Vec<serde_json::Value>>(
-        include_str!("fixtures/ergo-sm120-mxfp4-partials.json")).unwrap());
+    let partials: Vec<serde_json::Value> = serde_json::from_str(
+        include_str!("fixtures/ergo-sm120-mxfp4-partials.json")).unwrap();
+    // The exporter writes an `ergo_mxfp4_a8_*` twin of each W4A4 record for
+    // ERGO_EXPERT_ACTIVATIONS (default a8): the same ABI and geometry with
+    // `activations: a8` and the A8 scratch.
+    let a8: Vec<serde_json::Value> = partials.iter().map(|record| {
+        let mut twin = record.clone();
+        let slice = record["geometry"]["slice"].as_u64().unwrap() as usize;
+        let capacity = record["capacity_rows"].as_u64().unwrap() as usize;
+        twin["name"] = json!(record["name"].as_str().unwrap().replacen("ergo_mxfp4_", "ergo_mxfp4_a8_", 1));
+        twin["geometry"]["activations"] = json!("a8");
+        twin["params"]["activations"] = json!("a8");
+        twin["scratch_bytes_at_capacity"]["scratch"] = json!(cuteafd_ffi::ergo::mxfp4_partials_scratch_bytes(
+            slice, capacity, cuteafd_ffi::ergo::ExpertActivations::A8).unwrap());
+        for receipt in ["prior_header_sha256", "prior_object_sha256", "prior_capacity"] {
+            twin.as_object_mut().unwrap().remove(receipt);
+        }
+        twin
+    }).collect();
+    programs.extend(partials);
+    programs.extend(a8);
     // Actual #4752 SM120 grouped K4 MUL1 AOT receipt, not legacy package claims.
     programs.extend(serde_json::from_str::<Vec<serde_json::Value>>(
         include_str!("fixtures/ergo-sm120-exl3-grouped.json")).unwrap());

@@ -152,23 +152,25 @@ fn exl3_programs_manifest() -> Result<serde_json::Value> {
 /// FP8 input, BF16 and FP8 partials (the epilogue cannot write row-scaled NVFP4), at the
 /// exact K32 widths of TP4 and TP6.
 fn programs_manifest() -> Result<serde_json::Value> {
+    // The ranks load the process's ERGO_EXPERT_ACTIVATIONS set (default a8).
+    let activations = cuteafd_ffi::ergo::expert_activations();
     let mut programs = Vec::new();
     for width in [672usize, 704, 1024] {
         for format in [PartialFormat::Bf16, PartialFormat::Fp8] {
-            let name = format!("ergo_mxfp4_fp8_w{width}_partials_{}", format.label());
+            let name = activations.program_name(cuteafd_ffi::ergo::Mxfp4InputFormat::Fp8, width, format);
             let pointers = ["x", "ids", "up", "up_scale", "down", "down_scale", "row_map", "out", "scratch"]
                 .map(|name| serde_json::json!({"name": name}));
             programs.push(serde_json::json!({
                 "name": name, "family": "ergo_mxfp4", "op": "ergo_mxfp4_partials",
                 "geometry": {
                     "hidden": 8192, "intermediate": 4096, "slice": width, "experts": 256, "top_k": 8,
-                    "max_rows": 4096, "weights": "mxfp4", "activations": "a4", "activation": "relu2",
+                    "max_rows": 4096, "weights": "mxfp4", "activations": activations.label(), "activation": "relu2",
                     "input_format": "fp8", "partial_format": format.label(), "row_bytes": format.row_bytes(),
                 },
                 "pointers": pointers,
                 "scalars": [{"name": "region_rows", "type": "int32"}, {"name": "rows", "type": "int32"}],
                 "scratch_bytes_at_capacity": {
-                    "scratch": cuteafd_ffi::ergo::mxfp4_partials_scratch_bytes(width, 4096, cuteafd_ffi::ergo::ExpertActivations::A4)?,
+                    "scratch": cuteafd_ffi::ergo::mxfp4_partials_scratch_bytes(width, 4096, activations)?,
                 },
                 "capacity_rows": 4096,
             }));
