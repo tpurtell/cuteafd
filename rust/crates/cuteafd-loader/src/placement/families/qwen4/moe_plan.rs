@@ -1509,7 +1509,7 @@ impl<'a> QwenMoe<'a> {
 
         // Shared Qwen encoder choice (`Variable::Encoder`), coordinator owner0 BF16 head BLAS,
         // per-candidate vision weights/scratch/BLAS/host-media-cache, and retained-worker `Requires`.
-        self.encoders.extend(&mut c.variables, &mut c.components, s.rtx, self.blas_head, max)?;
+        self.encoders.extend(&mut c.variables, &mut c.components, s.rtx, self.blas_head, self.drafter.is_some(), max)?;
         self.encoders.require_spark_worker(&c.variables, &mut c.requires);
 
         if let Some(drafter) = &self.drafter {
@@ -5762,6 +5762,40 @@ pub(crate) mod tests {
                 assert!(recipe(&model, &s, sampled_budgets(&s), &expert, &core)?.with_drafter(invalid).is_err());
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn dflash2_gemm_borrower_full_solver() -> Result<()> {
+        use crate::placement::planner::serving::{BLAS_INITIALIZATION_OWNER, CUBLAS_HANDLE_OWNER};
+        let (_dir, expert, core, model) = fixture()?;
+        let parsed = crate::families::qwen4::draft_prefix::ParsedDrafter::from_value(
+            &serde_json::from_str(include_str!("../../../../tests/fixtures/qwen4_dflash2_config.json"))?)?;
+        let mut shape = text(1, 0, Some(40), false, 4096, 1, GqaRowServingLayout::Fp8);
+        shape.pool_pin = Some(32_768);
+        let sequences = shape.sequences as usize;
+        let drafter = MoeDrafter::new(model.geometry(), &parsed, sequences, sequences, 188,
+            cuteafd_core::GqaPlaneKvLayout::Fp8)?;
+        for (head, draft) in [(BlasHead::TensorLt, false), (BlasHead::TensorLt, true),
+            (BlasHead::Gemm, false), (BlasHead::Gemm, true)] {
+            let recipe = QwenMoe::new(&model, &shape, sampled_budgets(&shape), &expert, &core, code(&shape), head)?;
+            let solved = if draft { recipe.with_drafter(drafter.clone())? } else { recipe }.admit()?;
+            assert_eq!(solved.pool_tokens, 32_768);
+            for &phase in PhaseOrder::TARGET_THEN_DRAFT.phases() {
+                let items = solved.items_at(Location::coordinator(0), phase)?;
+                let owner_bytes = |prefix: &str| items.iter().filter(|i| i.group.starts_with(prefix))
+                    .map(|i| i.bytes).collect::<Vec<_>>();
+                let target_live = PhaseOrder::TARGET_THEN_DRAFT.at_or_before(Phase::Warmup, phase);
+                let draft_live = draft && PhaseOrder::TARGET_THEN_DRAFT.at_or_before(Phase::DraftLoad, phase);
+                assert_eq!(owner_bytes(BLAS_INITIALIZATION_OWNER), if target_live || draft_live { vec![2 << 20] } else { vec![] });
+                assert_eq!(owner_bytes(CUBLAS_HANDLE_OWNER), if (head.gemm() && target_live) || draft_live { vec![64 << 20] } else { vec![] });
+            }
+        }
+        // TP2 and native MTP are already unsupported external-DFlash routes.
+        let dual = text(2, 0, Some(40), false, 4096, 1, GqaRowServingLayout::Fp8);
+        assert!(recipe(&model, &dual, sampled_budgets(&dual), &expert, &core)?.with_drafter(drafter.clone()).is_err());
+        let mtp = text(1, 0, Some(40), true, 4096, 1, GqaRowServingLayout::Fp8);
+        assert!(recipe(&model, &mtp, sampled_budgets(&mtp), &expert, &core)?.with_drafter(drafter).is_err());
         Ok(())
     }
 

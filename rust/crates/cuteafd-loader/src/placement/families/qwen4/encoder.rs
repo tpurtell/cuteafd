@@ -136,7 +136,7 @@ pub fn spark_planned_vision(placement: &EncoderPlacement, rank: usize) -> Result
     let mut variables = Vec::new();
     let mut components = Vec::new();
     encoders
-        .extend(&mut variables, &mut components, 0, BlasHead::Native, 1)
+        .extend(&mut variables, &mut components, 0, BlasHead::Native, false, 1)
         .map_err(|e| anyhow::anyhow!("QwenEncoders::extend failed for Spark rank {rank}: {e}"))?;
     let mut weights_bytes = 0u64;
     let mut scratch_bytes = 0u64;
@@ -247,14 +247,25 @@ impl QwenEncoders {
     /// Append the encoder variable and its candidates' owners. Spark towers
     /// load on their Spark worker; only RTX towers own coordinator bytes.
     pub fn extend(&self, variables: &mut Vec<Variable>, components: &mut Vec<Component>, gpus: usize,
-        head: crate::placement::planner::serving::BlasHead, maximum_pages: u64) -> Result<(), Refusal> {
+        head: crate::placement::planner::serving::BlasHead, external_dflash: bool, maximum_pages: u64) -> Result<(), Refusal> {
         use crate::placement::planner::{Phase, PhaseOrder, serving::{blas_components, BlasOwners}};
+        if external_dflash && (gpus != 1 || !head.bf16()) {
+            return Err(Refusal::InvalidFact("Qwen4 external DFlash2 needs one RTX BF16 vocabulary owner".into()));
+        }
         let mut blas = Vec::new();
         if head.bf16() {
-            blas.push(BlasOwners { name: "Qwen owner0 target and MTP projections".into(),
+            let target = BlasOwners { name: "Qwen owner0 target and MTP projections".into(),
                 process: "coordinator".into(), thread: "qwen4/blas/serve".into(),
                 location: Location::coordinator(0), gemm: head.gemm(), lt: head.lt(),
-                lifetime: Lifetime { first: Phase::Warmup, last: Phase::Growth }, activation: Activation::always() });
+                lifetime: Lifetime { first: Phase::Warmup, last: Phase::Growth }, activation: Activation::always() };
+            blas.push(target.clone());
+            // External BF16 DFlash2 primes a retained GEMM vocabulary handle
+            // on the same owner0 serving thread, even for a TensorLt target.
+            if external_dflash {
+                blas.push(BlasOwners { name: "Qwen4 MoE external DFlash2 vocabulary".into(),
+                    gemm: true, lt: false, lifetime: Lifetime { first: Phase::DraftLoad, last: Phase::Growth },
+                    ..target });
+            }
         }
         let variable = variables.len();
         if !self.candidates.is_empty() {
@@ -357,7 +368,7 @@ mod tests {
                     weights: 1024, scratch: 4096, replicas: vec![], reason: "test".into(), shortfall: 0 }],
                     media_cache: 0, ..Default::default() };
                 let mut components = Vec::new();
-                encoders.extend(&mut vec![], &mut components, 2, head, 16).unwrap();
+                encoders.extend(&mut vec![], &mut components, 2, head, false, 16).unwrap();
                 let packed = components.iter().filter_map(|component| match &component.kind {
                     ComponentKind::Allocation { template, .. } if template.category == Category::Weights => Some(template),
                     _ => None,
@@ -383,6 +394,47 @@ mod tests {
                     u64::from(encoder == EncoderKind::Spark { rank: 2 }) * 67_508_224);
             }
         }
+    }
+
+    #[test]
+    fn external_dflash_blas_is_one_owner0_handle_from_draft_load() -> Result<(), Refusal> {
+        use crate::placement::planner::serving::{BLAS_INITIALIZATION_OWNER, CUBLAS_HANDLE_OWNER};
+        let order = PhaseOrder::TARGET_THEN_DRAFT;
+        for (head, draft) in [(BlasHead::TensorLt, false), (BlasHead::Gemm, false),
+            (BlasHead::TensorLt, true), (BlasHead::Gemm, true)] {
+            for encoder in [EncoderKind::Off, EncoderKind::Rtx { gpu: 0 }, EncoderKind::Spark { rank: 2 }] {
+                let encoders = QwenEncoders { candidates: vec![EncoderPlacement { kind: encoder.clone(),
+                    weights: 1024, scratch: 4096, replicas: vec![], reason: "test".into(), shortfall: 0 }],
+                    media_cache: 0, ..Default::default() };
+                let mut components = Vec::new();
+                encoders.extend(&mut vec![], &mut components, 1, head, draft, 16)?;
+                for &phase in order.phases() {
+                    let matching = |location, prefix: &str| components.iter().filter_map(|component| match &component.kind {
+                        ComponentKind::Allowance(owner) if owner.location == location
+                            && owner.source.starts_with(prefix) && owner.lifetime.contains(phase, order) => Some(owner.bytes),
+                        _ => None,
+                    }).collect::<Vec<_>>();
+                    let target_live = order.at_or_before(Phase::Warmup, phase);
+                    let draft_live = draft && order.at_or_before(Phase::DraftLoad, phase);
+                    let media_rtx = encoder == (EncoderKind::Rtx { gpu: 0 });
+                    let serving_handle = (head.gemm() && target_live) || draft_live;
+                    let handles = matching(Location::coordinator(0), CUBLAS_HANDLE_OWNER);
+                    assert_eq!(handles, vec![64 << 20; usize::from(serving_handle) + usize::from(media_rtx)],
+                        "{head:?} {draft} {encoder:?} {phase:?}");
+                    assert_eq!(matching(Location::coordinator(0), BLAS_INITIALIZATION_OWNER),
+                        if target_live || draft_live || media_rtx { vec![2 << 20] } else { vec![] });
+                    assert!(matching(Location::coordinator(1), CUBLAS_HANDLE_OWNER).is_empty());
+                    let spark = Location { device: crate::placement::planner::Device::Spark(2),
+                        domain: crate::placement::planner::Domain::Managed };
+                    assert_eq!(matching(spark, CUBLAS_HANDLE_OWNER),
+                        if encoder == (EncoderKind::Spark { rank: 2 }) { vec![67_508_224] } else { vec![] });
+                }
+            }
+        }
+        let encoders = QwenEncoders::default();
+        assert!(encoders.extend(&mut vec![], &mut vec![], 2, BlasHead::TensorLt, true, 16).is_err());
+        assert!(encoders.extend(&mut vec![], &mut vec![], 1, BlasHead::Native, true, 16).is_err());
+        Ok(())
     }
 
     #[test]
