@@ -2596,7 +2596,7 @@ print(json.dumps({
     assert payload["cuda_initialized"] is False
     assert payload["q4_live_bms"] == []
     assert payload["q4m_live_bms"] == []
-    assert payload["q4m_total"] == 59
+    assert payload["q4m_total"] == 62  # + add_post_norm and hc_normed (sparkinfer c50f5548)
     assert payload["q4m_live_total"] == 28
     bms = payload["bms"]
     expected = {}
