@@ -638,7 +638,9 @@ pub(super) fn with_runtime<T>(
         local
     };
     let reply_formats = cuteafd_core::spark_reply::requested();
-    let policy = ErgoPartialPolicy::from_formats(reply_formats);
+    let policy = ErgoPartialPolicy::from_formats(reply_formats, native);
+    // The omitted prefill format depends on the experts, which the bench capture cannot see.
+    cuteafd_bench::context::set_resolved("spark-prefill-reply-format", &policy.prefill_format_core().to_string());
 
     if let Err(old) = cuteafd_core::set_expert_geometry(ExpertGeometry::ERGO) {
         ensure!(
@@ -1084,6 +1086,7 @@ pub(super) fn with_runtime<T>(
             "served_context": shape.context, "prefill_rows": prefill.unit_rows,
             "prefill_waves": prefill.waves, "intake_home": admitted.intake_home,
             "reply_formats": reply_formats,
+            "reply_prefill": policy.prefill_format_core(), "reply_decode": policy.decode_format_core(),
             "embedding_home": format!("{:?}", admitted.embedding),
             "prefill_span_rows": prefill.span_rows,
         }))?;

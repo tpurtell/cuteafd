@@ -899,7 +899,7 @@ impl<'a> ProductionInput<'a> {
         )
         .map_err(anyhow_refusal)?;
 
-        let partial_policy = ErgoPartialPolicy::from_formats(partial_reply_formats);
+        let partial_policy = ErgoPartialPolicy::from_formats(partial_reply_formats, native);
         let transports = if spark_ranks > 0 {
             intake_homes.iter().map(|&home| super::prepared_spark_link(cfg, prefill, partial_policy,
                 decode_rows_usize, spark_ranks, home).map(|link| (home, link)))

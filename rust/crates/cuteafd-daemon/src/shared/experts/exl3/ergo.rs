@@ -729,6 +729,7 @@ impl<'w, 'a> SparkWorker<'w, 'a> {
         );
         let policy = cuteafd_loader::families::ergo::replies::ErgoPartialPolicy::from_formats(
             cuteafd_core::spark_reply::requested(),
+            cuteafd_loader::families::ergo::NativeSparkFormat::Exl3,
         );
         let prefill = matches!(extent.owner, cuteafd_core::ExecutionOwner::Prefill);
         let reply = crate::families::ergo::operators::Reply::spark(policy, prefill);

@@ -129,7 +129,7 @@ impl<'a> WarmModules<'a> {
             && catalog.routed_experts().geometry()?.family() == Some("ergo") {
             let programs = programs.context("Ergo requires its source-locked PROGRAMS.json")?;
             let policy = cuteafd_loader::families::ergo::replies::ErgoPartialPolicy::from_formats(
-                cuteafd_core::spark_reply::requested());
+                cuteafd_core::spark_reply::requested(), cuteafd_loader::families::ergo::NativeSparkFormat::Exl3);
             let formats = [policy.prefill, policy.decode].map(|f|
                 cuteafd_ffi::ergo::PartialFormat::from_reply_format(f.into()))
                 .into_iter().collect::<Result<Vec<_>>>()?;

@@ -640,7 +640,7 @@ mod runtime_geometry_tests {
         for prefill_format in [SparkReplyFormat::Bf16,SparkReplyFormat::Nvfp4,SparkReplyFormat::Fp8] {
             for decode_format in [SparkReplyFormat::Bf16,SparkReplyFormat::Nvfp4,SparkReplyFormat::Fp8] {
                 let policy=ErgoPartialPolicy::from_formats(SparkReplyFormats{
-                    prefill:Some(prefill_format),decode:Some(decode_format)});
+                    prefill:Some(prefill_format),decode:Some(decode_format)},crate::families::ergo::NativeSparkFormat::Exl3);
                 let prefill=PrefillPlan {unit_rows:2752,waves:3,span_rows:8256};
                 let prepared=prepared_spark_link(&cfg,prefill,policy,64,4,0)?;
                 let geometry=prepared.geometry();
@@ -672,7 +672,8 @@ mod runtime_geometry_tests {
     fn coordinator_intake_is_the_mxfp4_worker_owner_io() -> Result<()> {
         let cfg=ErgoConfig::from_hf(&crate::plan::testing::ergo_config())?;
         let prefill=PrefillPlan {unit_rows:2752,waves:3,span_rows:8256};
-        let (endpoint,rings)=spark_endpoint(&cfg,prefill,ErgoPartialPolicy::default(),64)?;
+        let (endpoint,rings)=spark_endpoint(&cfg,prefill,
+            ErgoPartialPolicy::from_formats(Default::default(),crate::families::ergo::NativeSparkFormat::Mxfp4),64)?;
         let working=crate::placement::SparkWorkingSet {rtx_layers:(1..14).collect(),spark_layers:(14..64).collect(),
             spark_ranks:4,prefill_lanes:1};
         let io=working.rank_endpoints_io(0,cuteafd_core::ExpertGeometry::ERGO,&[endpoint],rings)?;
