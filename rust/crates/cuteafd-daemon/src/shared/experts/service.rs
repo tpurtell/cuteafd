@@ -729,7 +729,7 @@ mod tests {
                     worker.bf16_ingress = input.bf16(false);
                     set_model(&mut worker, capacity, input.bf16(false), 2);
                     worker.model_admission.as_mut().unwrap().endpoints =
-                        cuteafd_loader::families::mimo_v2::admission::spark_endpoints(capacity as usize, input)
+                        cuteafd_loader::families::mimo_v2::admission::spark_endpoints(capacity as usize, input, Default::default())
                             .unwrap().to_vec();
                     let rings = worker_ring_geometry(&worker).unwrap();
                     let sample = selected_spark_io(&worker, geometry, rings).unwrap();

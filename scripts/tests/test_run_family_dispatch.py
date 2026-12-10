@@ -2198,6 +2198,22 @@ def test_mimo_worker_selection_is_default_on_both_ends(tmp_path):
     assert "worker bootstrap ready" in result.stderr
 
 
+@pytest.mark.parametrize("keys,expected_flag", [("", None), ("DECODE_ROWS=auto\n", None), ("DECODE_ROWS=64\n", "--decode-rows 64")])
+def test_mimo_decode_rows_are_forwarded_from_global_key(tmp_path, keys, expected_flag):
+    """serve-mimo resolves DECODE_ROWS through the shared contract (#438): explicit values reach it."""
+    config = {"model_type": "mimo_v2_flash", "num_hidden_layers": 2, "moe_layer_freq": [0, 1]}
+    result = _family_launch_result(tmp_path, config, "test/mimo",
+        "SPARK_COUNT=1\nEXPERT_BACKEND=spark\nSPECULATOR=off\nVISION=off\nAUDIO=off\n" + keys)
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    coordinator = next(line for line in lines if "serve-mimo --snapshot" in line)
+    if expected_flag is None:
+        assert "--decode-rows" not in coordinator, coordinator
+    else:
+        assert expected_flag in coordinator and coordinator.count("--decode-rows") == 1, coordinator
+    assert not any("--decode-rows" in line for line in lines if "cuteafd expertd-native" in line)
+
+
 @pytest.mark.parametrize("setting", ["int8", "fp8:bf16", "i4:i8", "i4mr", "i8:i4mr"])
 def test_qwen_invalid_kv_cache_fails_before_launch(tmp_path, setting):
     result = _family_launch_result(tmp_path, SPLIT_CONFIGS["qwen4"], "test/qwen", f"GQA_KV_CACHE={setting}\n")

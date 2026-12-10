@@ -224,7 +224,9 @@ fn spark_io(report: &mut PlanReport, model: &dyn super::super::FamilyModel, opti
             let geometry = spark_geometry(model).ok_or(crate::placement::PlacementError::Inventory("Spark experts need routed geometry"))?;
             let capacity = u32::try_from(options.spark_capacity_rows)
                 .map_err(|_| crate::placement::PlacementError::Overflow("Spark capacity"))?;
-            let endpoints = crate::families::mimo_v2::admission::spark_endpoints(capacity as usize, options.mimo_expert_input)
+            let decode = MimoDecodeCapacity::for_rows(options.decode_rows as usize)
+                .map_err(|_| crate::placement::PlacementError::Inventory("MiMo decode capacity"))?;
+            let endpoints = crate::families::mimo_v2::admission::spark_endpoints(capacity as usize, options.mimo_expert_input, decode)
                 .map_err(|_| crate::placement::PlacementError::Inventory("MiMo Spark endpoint geometry"))?;
             charge_spark_io(device, working, geometry, capacity, options.mimo_expert_input.bf16(false),
                 spark_ring_geometry(1), SPARK_WAVE_BYTES * options.spark_capacity_rows / 4096)?;
@@ -340,14 +342,16 @@ pub(super) fn profile(checkpoint: &super::super::Checkpoint, options: &LayoutOpt
     let mark = cache.ranks.iter().map(|r| r.retained_mark_bytes).sum::<u64>() + draft_mark;
     let marks = options.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(
         concurrency, options.prefix_entries("mimo_v2"), mark, options.mimo_prefix_mark_bytes, options.host_cache_bytes != Some(0)));
-    let graphs = decode_graph::graph_layout(&cfg, ranks, spark_ranks > 0, options.decode_graphs)?;
+    let decode = MimoDecodeCapacity::for_rows(options.decode_rows as usize)?;
+    let graphs = decode_graph::graph_layout_for(&cfg, ranks, spark_ranks > 0, options.decode_graphs, decode)?;
     let mut runtime = Vec::new();
     for rank in 0..ranks {
         let mut additional = Vec::new();
         let mut resident_weights = crate::placement::ResidentWeights::default();
         let mut weight_arenas = Vec::new();
-        additional.extend(transport_reservations(&cfg, ranks, rank, rows as usize, lanes, spark_ranks, options.resolved_spark_reply_format(false))?);
-        if rank == 0 { additional.extend(sampling_reservations(cfg.vocab_size)?); }
+        additional.extend(transport_reservations(&cfg, ranks, rank, rows as usize, lanes, spark_ranks,
+            options.resolved_spark_reply_format(false), decode)?);
+        if rank == 0 { additional.extend(sampling_reservations(cfg.vocab_size, decode)?); }
         if rank == 0 || options.tp2_dflash {
             if let Some(draft) = &draft {
                 let sequences = options.mimo_draft_sequences().max(concurrency);
@@ -379,7 +383,7 @@ pub(super) fn profile(checkpoint: &super::super::Checkpoint, options: &LayoutOpt
         let workspaces = workspace_options(&cfg, ranks, rank, rows as usize, context as usize,
             lanes, spark_ranks > 0, options.mimo_expert_input, MimoKvFormats { full: options.mimo_full_kv, sliding: options.mimo_swa_kv }, mtp,
             MimoPrefillOutput::LastRow,
-            fp8_output, |name| {
+            fp8_output, decode, |name| {
                 let Some(manifest) = manifest else { return Ok(0); };
                 let program = manifest["programs"].as_array().context("PROGRAMS.json lacks programs")?
                     .iter().find(|p| p["name"].as_str() == Some(name))
@@ -450,6 +454,7 @@ fn offline_host(checkpoint: &super::super::Checkpoint, options: &LayoutOptions, 
         expert_input: options.mimo_expert_input,
         output: MimoPrefillOutput::LastRow,
         serving: true, scoring_rows: 64,
+        decode: MimoDecodeCapacity::for_rows(options.decode_rows as usize)?,
         diagnostic_rows: rows.min(256) as usize, prefix_bytes, media_bytes: 0,
         // Serve adds the media quota to the base headroom (`with_media_headroom`).
         headroom: crate::placement::reserve::host(host.0, crate::placement::reserve::DEFAULT_HOST_FLOOR).checked_add(media_cache).context("MiMo media headroom overflow")?,
@@ -771,12 +776,14 @@ mod tests {
                         let slots = cuteafd_core::prefix::mark_slots_with_host(4, opts.prefix_entries("mimo_v2"), mark_bytes, opts.mimo_prefix_mark_bytes, opts.host_cache_bytes != Some(0));
                         let graph = decode_graph::graph_layout(&cfg, ranks, true, graphs).unwrap();
                         let runtime = (0..ranks).map(|rank| {
-                            let mut additional = transport_reservations(&cfg, ranks, rank, 4096, lanes, 4, cuteafd_core::SparkReplyFormat::Bf16).unwrap();
-                            if rank == 0 { additional.extend(sampling_reservations(cfg.vocab_size).unwrap()); }
+                            let mut additional = transport_reservations(&cfg, ranks, rank, 4096, lanes, 4,
+                                cuteafd_core::SparkReplyFormat::Bf16, MimoDecodeCapacity::M64).unwrap();
+                            if rank == 0 { additional.extend(sampling_reservations(cfg.vocab_size, MimoDecodeCapacity::M64).unwrap()); }
                             additional.extend(graph.reservations(rank).unwrap());
                             MimoRankRuntime { weight_arenas: vec![], resident_weights: Default::default(), device: rank as u32, loading_additional: vec![], additional,
                                 workspaces: workspace_options(&cfg, ranks, rank, 4096, 32768, lanes, true,
-                                    opts.mimo_expert_input, kv, 0, MimoPrefillOutput::LastRow, false, |_| Ok(0)).unwrap() }
+                                    opts.mimo_expert_input, kv, 0, MimoPrefillOutput::LastRow, false,
+                                    MimoDecodeCapacity::M64, |_| Ok(0)).unwrap() }
                         }).collect();
                         let admitted = mimo_capacity_profiles(&checkpoint, &cfg, MimoResidentOptions {
                             layers: cfg.layers, coordinator_ranks: ranks, checkpoint_tp: if pro { 8 } else { 4 },

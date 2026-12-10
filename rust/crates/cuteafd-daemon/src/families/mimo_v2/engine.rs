@@ -27,7 +27,7 @@
 //! ([`MimoEngine::decode_layers`]), with exact-row or live-masked bucket keys.
 mod tp2;
 mod live;
-pub(crate) use live::{decide, effective_mode, missing_live, required_programs, LiveFacts, LiveLayer};
+pub(crate) use live::{decide, effective_mode, missing_live, required_programs, wide_live_ineligible, LiveFacts, LiveLayer};
 use super::weights::{MimoLayer, MimoWeights};
 use super::head::BorrowedHead;
 use cuteafd_loader::families::mimo_v2::workspace::MimoPrefillKvShadowPlan;
@@ -77,12 +77,14 @@ pub(crate) const PAGE_ROWS: usize = 64;
 pub(crate) const RING_ROWS: usize = 256;
 
 pub(super) use cuteafd_loader::families::mimo_v2::bms::prefill_span_rows;
-/// Rows of the decode-route programs (`_m64`).
+/// Rows of the default decode-route programs (`_m64`); a launch's own capacity is
+/// [`MimoEngine::decode_rows`] ([`MimoDecodeCapacity`]).
 pub(crate) const DECODE_ROWS: usize = cuteafd_loader::families::mimo_v2::decode_graph::MIMO_DECODE_ROWS;
+pub(crate) use cuteafd_loader::families::mimo_v2::decode_graph::MimoDecodeCapacity;
 /// Expert scratch and transport must fit every decode/verify row shape even
 /// when prompts are deliberately processed through a narrower workspace.
-pub(super) fn expert_capacity(prefill_rows: usize) -> usize {
-    prefill_rows.max(DECODE_ROWS)
+pub(super) fn expert_capacity(prefill_rows: usize, decode: MimoDecodeCapacity) -> usize {
+    prefill_rows.max(decode.rows())
 }
 /// Programs of one layer's attention: the qkv producer, attention, o_proj.
 const ATTENTION_PARTS: usize = 3;
@@ -148,9 +150,11 @@ pub(super) fn attention_workspace_geometry(rank: usize, ranks: usize, decode: bo
 /// Most rows a decode program reads the E4M3 qkv / o / dense FFN copies for (sparkinfer
 /// `FP8_DECODE_ROWS`: one thin 16-row GEMV tile and a multi-tile GEMV over the same
 /// `(warps, groups)` above it, so a row's K reduction never moves with the batch width).
-/// It is the decode programs' whole row capacity (`DECODE_ROWS`), so every verify step stays
-/// on the canonical FP8 route.
-pub(crate) const FP8_DECODE_ROWS: i32 = 64;
+/// It is the decode programs' whole row capacity (64 for `_m64`, 128 for `_m128`), fixed at
+/// boot, so every verify step stays on the canonical FP8 route.
+pub(crate) const fn fp8_decode_rows(decode: MimoDecodeCapacity) -> i32 {
+    decode.rows() as i32
+}
 
 /// Most rows of one sequence an MTP drafting pass takes (older true rows
 /// catch up in passes of their own first).
@@ -898,6 +902,9 @@ pub(crate) struct MimoEngine<'a> {
     pub output_fp8_decode: bool,
     /// KV record format of every layer (and the MTP rings).
     kv_cache: MimoKvFormats,
+    /// Boot decode/verify capacity: every decode-shaped workspace, program (`_m64`/`_m128`),
+    /// FP8 row tiling and graph ladder follows it, never a step's live row count.
+    pub(super) decode: MimoDecodeCapacity,
     /// Decode and verify steps replay one captured graph per layer segment
     /// between the Spark exchanges ([`Self::decode_layers`]); false: eager launches.
     pub decode_graphs: bool,
@@ -975,11 +982,11 @@ fn bytes_of<T: Copy>(values: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), std::mem::size_of_val(values)) }
 }
 
-/// `[rows]`, plus the decode programs' `fp8_rows` (`FP8_DECODE_ROWS` when the layer has the FP8 copy, else 0).
-fn fp8_scalars(rows: Scalar, decode: bool, fp8: bool) -> Vec<Scalar> {
+/// `[rows]`, plus the decode programs' `fp8_rows` ([`fp8_decode_rows`] when the layer has the FP8 copy, else 0).
+fn fp8_scalars(rows: Scalar, decode: bool, fp8: bool, capacity: MimoDecodeCapacity) -> Vec<Scalar> {
     let mut scalars = vec![rows];
     if decode {
-        scalars.push(Scalar::I32(if fp8 { FP8_DECODE_ROWS } else { 0 }));
+        scalars.push(Scalar::I32(if fp8 { fp8_decode_rows(capacity) } else { 0 }));
     }
     scalars
 }
@@ -1016,7 +1023,7 @@ impl<'a> MimoEngine<'a> {
     pub fn new(library: &'a NativeLibrary, programs: &'a Programs<'a>, cfg: MimoV2Config,
         weights: MimoWeights<'a>, stream_owner: Rc<crate::shared::memory::device::Stream<'a>>, max_context: usize, prefill_rows: usize, prefill_span: usize, pages: usize,
         rings: usize, embedding: TokenEmbedding<'a>, kv_cache: MimoKvFormats,
-        prefill_output: MimoPrefillOutput) -> Result<Self> {
+        prefill_output: MimoPrefillOutput, decode: MimoDecodeCapacity) -> Result<Self> {
         ensure!(kv_cache.sliding.allowed_in_sliding(), "MiMo SWA may not contain i4");
         let stream = stream_owner.raw;
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("kv");
@@ -1029,9 +1036,9 @@ impl<'a> MimoEngine<'a> {
         let device = library.cuda_get_device()?;
         let quantize_grid = Fp8QuantizeGrid::new(library.sm_count()?, None)?;
         ensure!(embedding.hidden() == cfg.hidden, "embedding rows of {} for hidden {}", embedding.hidden(), cfg.hidden);
-        ensure!(cfg.rope_dim == 64 && cfg.head_dim == 192 && cfg.v_head_dim == 128 && cfg.window <= RING_ROWS - DECODE_ROWS,
-            "the mimo programs are built for 192/128 heads, 64 RoPE dims and a window of at most {}",
-            RING_ROWS - DECODE_ROWS);
+        ensure!(cfg.rope_dim == 64 && cfg.head_dim == 192 && cfg.v_head_dim == 128 && cfg.window <= RING_ROWS - decode.rows(),
+            "the mimo programs are built for 192/128 heads, 64 RoPE dims and a window of at most {} \
+             ({}-row SWA rings less the {}-row decode capacity)", RING_ROWS - decode.rows(), RING_ROWS, decode.rows());
         let zeroed = |bytes: usize| -> Result<Rc<Allocation<'a>>> {
             let _memory_scope = cuteafd_ffi::memory_ledger::scope("kv");
             let allocation = Rc::new(Allocation::new(Device { library, id: device }, bytes.max(256), Tag::kv("mimo/kv-records"))?);
@@ -1049,7 +1056,7 @@ impl<'a> MimoEngine<'a> {
         let bms = cuteafd_loader::families::mimo_v2::bms::MimoBmsRank::new(&share, kv_cache, weights.layers.len())
             .map(|rank| -> Result<_> {
                 let attention: Vec<_> = weights.layers.iter().map(|layer| layer.attention).collect();
-                let mut bms = super::bms::MimoBms::plan(rank, &attention, rings, prefill_rows, prefill_span_rows, DECODE_ROWS)?;
+                let mut bms = super::bms::MimoBms::plan(rank, &attention, rings, prefill_rows, prefill_span_rows, decode.rows())?;
                 bms.allocate(Device { library, id: device }, &stream_owner, full_pools(&weights.layers, &kv))?;
                 Ok(bms)
             }).transpose()?;
@@ -1063,7 +1070,7 @@ impl<'a> MimoEngine<'a> {
             profile: RefCell::new([0.0; 2]),
             drafter: None, mtp: None, l2: None, embedding,
             mtp_staging: RefCell::new((HostAllocation::new(library, 1 << 20, Tag::staging("mimo/mtp-staging"))?, 0)), prefill_w8a8: true,
-            output_fp8_decode: true, kv_cache, bms,
+            output_fp8_decode: true, kv_cache, decode, bms,
             decode_graphs: false, bucket_mode: crate::shared::decode_graph::DecodeGraphBuckets::Off, bucketed: false, live_ptr: Cell::new(std::ptr::null()), graphs: RefCell::new(crate::shared::decode_graph::GraphBank::new()),
             graph_layout: None, graphs_warming: Cell::new(false), graphs_warmed: Cell::new(false),
             graphs_first_touch: Cell::new(false), graph_cycles: RefCell::new(None) })
@@ -1178,15 +1185,16 @@ impl<'a> MimoEngine<'a> {
         ensure!(self.split_family.is_some() && layers.len() == self.weights.layers.len()
             && layers.iter().all(|l| l.split), "attach_peer needs the head-split shares of every loaded layer");
         let library = self.library;
-        let rows = self.prefill_rows.max(DECODE_ROWS);
+        let rows = self.prefill_rows.max(self.decode_rows());
         let exchange = {
             let _owner = cuteafd_ffi::memory_ledger::owner("mimo/transport/peer");
             let exchange = PeerExchange::new_abortable_sized(library, [RankDevice { device: self.device, stream: self.stream },
-            RankDevice { device, stream }], &cuteafd_loader::families::mimo_v2::admission::peer_slot_bytes(rows, prefill_lanes, self.cfg.hidden)?, decode_peer_bytes(self.cfg.hidden)?)?;
+            RankDevice { device, stream }], &cuteafd_loader::families::mimo_v2::admission::peer_slot_bytes(rows, prefill_lanes, self.cfg.hidden, self.decode)?,
+            decode_peer_bytes(self.cfg.hidden, self.decode)?)?;
             let ledger = cuteafd_ffi::memory_ledger::snapshot();
             for (rank, gpu) in [self.device, device].into_iter().enumerate() {
                 let planned = cuteafd_loader::families::mimo_v2::admission::transport_reservations(
-                    &self.cfg, 2, rank, rows, prefill_lanes, 0, cuteafd_core::SparkReplyFormat::resolve(cuteafd_core::spark_reply::requested().prefill, false))?.iter().map(|r| r.bytes).sum::<u64>();
+                    &self.cfg, 2, rank, rows, prefill_lanes, 0, cuteafd_core::SparkReplyFormat::resolve(cuteafd_core::spark_reply::requested().prefill, false), self.decode)?.iter().map(|r| r.bytes).sum::<u64>();
                 let actual = ledger.by_owner(cuteafd_ffi::memory_ledger::Space::Device, gpu)
                     .get("mimo/transport/peer").copied().unwrap_or(0) as u64;
                 let diagnostics = if cuteafd_loader::serving_capacity::peer_wait_diagnostics() {
@@ -1478,7 +1486,7 @@ impl<'a> MimoEngine<'a> {
         let lead = rank == 0;
         let with_head = lead && head;
         let scratch = super::admission::workspace_native_scratch(&self.cfg, self.programs,
-            if self.split_family.is_some() { 2 } else { 1 }, rank, decode, self.kv_cache, self.weights.output_fp8)?;
+            if self.split_family.is_some() { 2 } else { 1 }, rank, decode, self.decode, self.kv_cache, self.weights.output_fp8)?;
         let spark = lead && matches!(self.experts, Some(Experts::Spark { .. }));
         let attention = attention_workspace_geometry(rank, self.ranks(), decode,
             self.weights.layers.iter().all(|layer| layer.split));
@@ -1722,6 +1730,10 @@ impl<'a> MimoEngine<'a> {
 
     /// A continuous span reuses unit slots without draining at a wave boundary.
     pub fn prefill_capacity(&self) -> usize { self.prefill_span_rows }
+
+    /// The boot decode/verify row capacity (64 or 128, [`MimoDecodeCapacity`]): the scheduler's
+    /// per-step row budget and every decode-shaped extent.
+    pub fn decode_rows(&self) -> usize { self.decode.rows() }
 
     fn prefill_waves(&self) -> usize { self.prefill_unit_waves }
 
@@ -1974,7 +1986,7 @@ impl<'a> MimoEngine<'a> {
         let media = media.filter(|request| !self.bucketed || !request.spans().is_empty());
         ensure!(media.is_none() || sequences.len() == 1, "media verification requires one sequence");
         let rows: usize = sequences.iter().map(|(_, n)| n).sum();
-        ensure!(rows > 0 && rows <= DECODE_ROWS && tokens.len() == rows, "decode step of {rows} rows");
+        ensure!(rows > 0 && rows <= self.decode_rows() && tokens.len() == rows, "decode step of {rows} rows");
         // With graphs one stride for every step (they bake it in): the pages of a full context.
         let floor = if self.decode_graphs { self.decode_stride() } else { 1 };
         let stride = sequences.iter().map(|(p, _)| p.pages.len()).max().unwrap_or(1).max(floor);
@@ -2023,7 +2035,7 @@ impl<'a> MimoEngine<'a> {
         forced: Option<&dyn Fn(usize) -> Option<Vec<u8>>>, media: Option<&cuteafd_engine::media::RequestMedia>,
         prepared: Option<&PreparedScope<'_, '_>>) -> Result<Option<DeviceLogits>> {
         let (h, t) = (self.cfg.hidden, tables.positions.len());
-        let (cell, capacity) = if tables.decode { (&self.decode_workspace, DECODE_ROWS) } else { (&self.workspace, self.prefill_rows) };
+        let (cell, capacity) = if tables.decode { (&self.decode_workspace, self.decode_rows()) } else { (&self.workspace, self.prefill_rows) };
         if cell.borrow().is_none() {
             *cell.borrow_mut() = Some(self.workspace(0, capacity, tables.decode)?);
         }
@@ -2087,7 +2099,7 @@ impl<'a> MimoEngine<'a> {
         self.embedding.embed(tokens, w.ids.buffer, 1, w.h.buffer, self.stream)?;
         self.inject_media(w, tables, media)?;
         let rows = Scalar::I32(t as i32);
-        let cap = if tables.decode { "m64" } else { "m4096" };
+        let cap = if tables.decode { self.decode.program_cap() } else { "m4096" };
         let layers = &self.weights.layers;
         let bytes = t * h * 2;
         // Rank 1 needs nothing from the host once queued (every input is a push from
@@ -2190,6 +2202,7 @@ impl<'a> MimoEngine<'a> {
 
     fn record_head(&self, w: &Workspace<'_>, rows: usize, offset: usize,
         scoring: crate::shared::probe::ScoringRows<'_>) -> Result<()> {
+        // Prefill scoring keeps the bounded 64-row scoring owner at every decode capacity.
         for span in crate::shared::probe::head_spans(rows, w.logits_rows.min(DECODE_ROWS))? {
             self.launch_head(w, span.end, span.len(), false)?;
             scoring.record(self.library, offset + span.start, &self.device_logits(w, span.len(), false))?;
@@ -2428,7 +2441,7 @@ impl<'a> MimoEngine<'a> {
             }
             return Ok(());
         };
-        self.attention_on(0, w, self.kv[index].buffer.ptr, layer, rows, "m64", tables, None)?;
+        self.attention_on(0, w, self.kv[index].buffer.ptr, layer, rows, self.decode.program_cap(), tables, None)?;
         if w1.is_some() {
             let attended = slot(index, false, tables.decode);
             self.push(0, attended, w.delta.buffer.ptr, bytes)?;
@@ -2438,7 +2451,7 @@ impl<'a> MimoEngine<'a> {
             self.norm(w, layer.ptr("post_norm")?, 1, rows)?;
         }
         if layer.dense {
-            self.dense_ffn(0, w, layer, rows, "m64", true)?;
+            self.dense_ffn(0, w, layer, rows, self.decode.program_cap(), true)?;
             // Rank 1 takes this partial in its next segment (it has none after the last layer).
             if w1.is_some() && index + 1 < layers.len() {
                 self.push(0, slot(index, true, tables.decode), w.delta.buffer.ptr, bytes)?;
@@ -2484,13 +2497,13 @@ impl<'a> MimoEngine<'a> {
                     self.norm_full(1, w1, share.ptr("input_norm")?, deltas, rows, first, self.recv(1, ffn))?;
                 }
             }
-            self.attention_on(1, w1, peer.kv[index].buffer.ptr, share, rows, "m64", tables, None)?;
+            self.attention_on(1, w1, peer.kv[index].buffer.ptr, share, rows, self.decode.program_cap(), tables, None)?;
             let attended = slot(index, false, tables.decode);
             self.push(1, attended, w1.delta.buffer.ptr, bytes)?;
             self.wait(1, attended)?;
             self.norm_on(1, w1, share.ptr("post_norm")?, 2, rows, self.recv(1, attended))?;
             if share.dense {
-                self.dense_ffn(1, w1, share, rows, "m64", true)?;
+                self.dense_ffn(1, w1, share, rows, self.decode.program_cap(), true)?;
                 self.push(1, slot(index, true, tables.decode), w1.delta.buffer.ptr, bytes)?;
             } else if self.tp2_layer(index) {
                 self.moe_front_on_accounted(1, index, w1, share, t, tables.decode, true, false)?;
@@ -2753,7 +2766,7 @@ impl<'a> MimoEngine<'a> {
         use crate::shared::decode_graph::device::Cycle;
         self.graphs.borrow_mut().cache_cycle(Cycle::Other);
         if let Some(peer) = &self.peer { peer.graphs.borrow_mut().cache_cycle(Cycle::Other); }
-        let max_rows = max_rows.clamp(1, DECODE_ROWS);
+        let max_rows = max_rows.clamp(1, self.decode_rows());
         let mut rows = layout.rows.iter().copied().filter(|&rows| rows <= max_rows)
             .map(|rows| self.graph_rows(rows)).collect::<Vec<_>>();
         if self.bucketed {
@@ -2766,11 +2779,11 @@ impl<'a> MimoEngine<'a> {
             return Ok(0);
         }
         if self.decode_workspace.borrow().is_none() {
-            *self.decode_workspace.borrow_mut() = Some(self.workspace(0, DECODE_ROWS, true)?);
+            *self.decode_workspace.borrow_mut() = Some(self.workspace(0, self.decode_rows(), true)?);
         }
         if let Some(peer) = &self.peer {
             if peer.decode_workspace.borrow().is_none() {
-                *peer.decode_workspace.borrow_mut() = Some(self.workspace(1, DECODE_ROWS, true)?);
+                *peer.decode_workspace.borrow_mut() = Some(self.workspace(1, self.decode_rows(), true)?);
             }
         }
         let workspace = self.decode_workspace.borrow();
@@ -3023,7 +3036,7 @@ impl<'a> MimoEngine<'a> {
         use super::mtp::Token;
         let mtp = self.mtp.as_ref().context("no MTP drafter")?;
         let stages = stages.min(mtp.stages.len());
-        ensure!(seqs.len() <= DECODE_ROWS, "MTP drafts of {} sequences", seqs.len());
+        ensure!(seqs.len() <= self.decode_rows(), "MTP drafts of {} sequences", seqs.len());
         // The previous step is done with the staging.
         // SAFETY: the engine owns this stream.
         unsafe { self.library.cuda_stream_synchronize(self.stream)? };
@@ -3040,8 +3053,8 @@ impl<'a> MimoEngine<'a> {
                     // Catch-up stops before row len - 1: the drafting pass needs that row (its
                     // argmax is the draft), so stage 0 must not consume it here.
                     let true_end = seq.len.saturating_sub(k.max(1));
-                    if seq.len - ext > MTP_STEP_ROWS && ext < true_end && rows < DECODE_ROWS {
-                        let n = (true_end - ext).min(DECODE_ROWS - rows);
+                    if seq.len - ext > MTP_STEP_ROWS && ext < true_end && rows < self.decode_rows() {
+                        let n = (true_end - ext).min(self.decode_rows() - rows);
                         groups.push((seq.ring, ext, (ext..ext + n).map(|j| Token::Known(seq.tokens[j + k + 1]))
                             .collect::<Vec<_>>()));
                         rows += n;
@@ -3067,10 +3080,10 @@ impl<'a> MimoEngine<'a> {
                     let ext = mtp.ext.borrow()[seq.ring][k];
                     ensure!(seq.tokens.len() > seq.len, "MTP sequence needs its next token");
                     let n = seq.len - ext;
-                    if rows + n > DECODE_ROWS && !groups.is_empty() {
+                    if rows + n > self.decode_rows() && !groups.is_empty() {
                         break;
                     }
-                    ensure!(n <= DECODE_ROWS, "MTP stage {k}: {n} pending rows");
+                    ensure!(n <= self.decode_rows(), "MTP stage {k}: {n} pending rows");
                     let tokens: Vec<Token> = (ext..seq.len).map(|j| {
                         let at = j + k + 1;
                         if at <= seq.len { Token::Known(seq.tokens[at]) }
@@ -3091,9 +3104,9 @@ impl<'a> MimoEngine<'a> {
         if stages == 0 {
             return Ok(vec![Vec::new(); seqs.len()]);
         }
-        let bytes = self.download(mtp.ids.buffer, (1 + stages) * DECODE_ROWS * 4)?;
+        let bytes = self.download(mtp.ids.buffer, (1 + stages) * self.decode_rows() * 4)?;
         let word = |at: usize| u32::from_le_bytes(bytes[at * 4..at * 4 + 4].try_into().unwrap());
-        Ok((0..seqs.len()).map(|i| (0..stages).map(|k| word((1 + k) * DECODE_ROWS + i)).collect()).collect())
+        Ok((0..seqs.len()).map(|i| (0..stages).map(|k| word((1 + k) * self.decode_rows() + i)).collect()).collect())
     }
 
     /// Queues `bytes` into `dst` through the MTP staging (waits for the
@@ -3152,17 +3165,17 @@ impl<'a> MimoEngine<'a> {
                         index.push(r as u32);
                     }
                     Token::Draft { stage, member } => {
-                        ensure!(stage < k && member < DECODE_ROWS, "MTP stage {k} reads draft {stage} of {member}");
+                        ensure!(stage < k && member < self.decode_rows(), "MTP stage {k} reads draft {stage} of {member}");
                         known.push(0);
-                        index.push(((1 + stage) * DECODE_ROWS + member) as u32);
+                        index.push(((1 + stage) * self.decode_rows() + member) as u32);
                     }
                 }
             }
         }
         let t = tables.positions.len();
-        ensure!(t > 0 && t <= DECODE_ROWS, "MTP pass of {t} rows");
+        ensure!(t > 0 && t <= self.decode_rows(), "MTP pass of {t} rows");
         if self.decode_workspace.borrow().is_none() {
-            *self.decode_workspace.borrow_mut() = Some(self.workspace(0, DECODE_ROWS, true)?);
+            *self.decode_workspace.borrow_mut() = Some(self.workspace(0, self.decode_rows(), true)?);
         }
         let workspace = self.decode_workspace.borrow();
         let w = workspace.as_ref().context("workspace")?;
@@ -3179,7 +3192,7 @@ impl<'a> MimoEngine<'a> {
         self.stage_async(mtp.index.buffer, bytes_of(&index))?;
         let row = h * 2;
         // SAFETY: the ids (known tokens, earlier stages' drafts) and the indices are
-        // ordered on this stream before the gather; `embed` holds DECODE_ROWS rows.
+        // ordered on this stream before the gather; `embed` holds `decode_rows()` rows.
         unsafe { self.embedding.embed_device_ids(mtp.ids.buffer, Some((mtp.index.buffer.ptr.cast_const(), &index)),
             t, 1, None, mtp.embed.buffer, self.stream)? };
         if seqs.iter().any(|s| s.media.is_some()) {
@@ -3220,9 +3233,9 @@ impl<'a> MimoEngine<'a> {
         }
         let layer = &stage.layer;
         self.norm(w, layer.ptr("input_norm")?, 0, rows)?;
-        self.attention(w, stage.ring.buffer.ptr, layer, rows, "m64", &tables)?;
+        self.attention(w, stage.ring.buffer.ptr, layer, rows, self.decode.program_cap(), &tables)?;
         self.norm(w, layer.ptr("post_norm")?, 1, rows)?;
-        self.dense_ffn(0, w, layer, rows, "m64", true)?;
+        self.dense_ffn(0, w, layer, rows, self.decode.program_cap(), true)?;
         self.norm(w, stage.final_norm.buffer.ptr, 1, rows)?;
         let Some(members) = members else { return Ok(()) };
         ensure!(members.len() == groups.len(), "a member per drafting group");
@@ -3238,7 +3251,7 @@ impl<'a> MimoEngine<'a> {
             let mut end = 0;
             for ((_, _, tokens), &member) in groups.iter().zip(members) {
                 end += tokens.len();
-                self.library.copy_d2d_async(region(mtp.ids.buffer, ((1 + k) * DECODE_ROWS + member) * 4, 4),
+                self.library.copy_d2d_async(region(mtp.ids.buffer, ((1 + k) * self.decode_rows() + member) * 4, 4),
                     region(w.select.buffer, (end - 1) * 4, 4), 4, self.stream)?;
             }
         }
@@ -3378,7 +3391,7 @@ impl<'a> MimoEngine<'a> {
                 scale("w_o", decode, layer)?, ("out", w.delta.buffer.ptr), ("scratch", w.scratch.buffer.ptr)];
             // Prefill retains BF16 activations. A8 output activations are a
             // separate arithmetic/quality gate, independent of QKV/FFN flags.
-            let scalars = [rows, Scalar::I32(if decode && self.output_fp8_decode { FP8_DECODE_ROWS } else { 0 })];
+            let scalars = [rows, Scalar::I32(if decode && self.output_fp8_decode { fp8_decode_rows(self.decode) } else { 0 })];
             return self.run_on(rank, split, &format!("mimo_o_w8_{cap}"), &pointers, &scalars);
         }
         let mut pointers = vec![("attn", w.attn.buffer.ptr), ("w_o", layer.ptr("w_o")?)];
@@ -3386,7 +3399,7 @@ impl<'a> MimoEngine<'a> {
             pointers.extend([("w_o_fp8", layer.ptr_or("w_o_fp8", "w_o")?), ("w_o_scale", layer.ptr_or("w_o_scale", "w_o")?)]);
         }
         pointers.push(("out", w.delta.buffer.ptr));
-        self.run_on(rank, split, &format!("mimo_o_{cap}"), &pointers, &fp8_scalars(rows, decode, layer.has("w_o_fp8")))
+        self.run_on(rank, split, &format!("mimo_o_{cap}"), &pointers, &fp8_scalars(rows, decode, layer.has("w_o_fp8"), self.decode))
     }
 
     /// The dense SwiGLU MLP (layer 0, MTP layers) over its FP8-only weights into `delta`.
@@ -3400,10 +3413,10 @@ impl<'a> MimoEngine<'a> {
     }
 
     /// `[rows, fp8_rows]` of the programs over FP8-only weights: decode rows up
-    /// to `FP8_DECODE_ROWS` on the FP8 GEMVs (W8A16 GEMMs above); prefill 1
+    /// to [`fp8_decode_rows`] on the FP8 GEMVs (W8A16 GEMMs above); prefill 1
     /// (W8A8) or 0 (W8A16, `prefill_w8a8` off).
     fn w8_scalars(&self, rows: Scalar, decode: bool) -> [Scalar; 2] {
-        [rows, Scalar::I32(if decode { FP8_DECODE_ROWS } else { i32::from(self.prefill_w8a8) })]
+        [rows, Scalar::I32(if decode { fp8_decode_rows(self.decode) } else { i32::from(self.prefill_w8a8) })]
     }
 
     /// Per MoE layer, the weights a decode step reads after its routed
@@ -3678,7 +3691,7 @@ mod terminal_fault_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{attention_workspace_geometry, expert_capacity, prefill_span_rows, scale_operand, MimoAttentionWorkspace, MimoPlacement, DECODE_ROWS, PAGE_ROWS};
+    use super::{attention_workspace_geometry, expert_capacity, prefill_span_rows, scale_operand, MimoAttentionWorkspace, MimoDecodeCapacity, MimoPlacement, DECODE_ROWS, PAGE_ROWS};
 
     #[test]
     fn scoring_heads_cover_serving_units_before_the_slot_is_reused() -> anyhow::Result<()> {
@@ -3817,7 +3830,7 @@ mod tests {
             head: super::super::head::MimoHead::Bf16(DeviceAllocation::new(&library, 256, crate::shared::memory::TEST)?),
             output_fp8: false };
         let mut engine = MimoEngine::new(&library, &programs, cfg, weights, Rc::new(stream),
-            64, 64, 16384, 1, 1, embedding, MimoKvFormats::default(), MimoPrefillOutput::AllRows)?;
+            64, 64, 16384, 1, 1, embedding, MimoKvFormats::default(), MimoPrefillOutput::AllRows, MimoDecodeCapacity::M64)?;
         engine.decode_graphs = true;
         engine.configure_graph_cache(&layout.reserves, &layout.bootstraps, &layout.policies)?;
         let caches = serde_json::to_value(crate::shared::decode_graph::device::snapshots())?;
@@ -4434,22 +4447,26 @@ mod tests {
             activation: cuteafd_ffi::fp8_moe::Fp8MoeActivation::SiluBf16Product,
             projection: cuteafd_ffi::fp8_moe::Fp8MoeProjection::Bf16,
             capacities: vec![16, 64, 4096], scale_convention: cuteafd_ffi::fp8_moe::Fp8MoeScaleConvention::Multiplier, weights: Fp8MoeWeights::Fp8 };
-        for prefill in [1, 16, 32, 63, 64, 128, 4096] {
-            // Local load/scratch, SparkLink negotiation/intake, and warmup
-            // all consume this common extent; the native program must fit it.
-            let capacity = expert_capacity(prefill);
-            let program = info.capacity_for(capacity).unwrap();
-            let partial_plane = capacity * info.hidden * 2;
-            for decode_rows in 1..=DECODE_ROWS {
-                assert!(decode_rows <= capacity && decode_rows <= program);
-                assert!(decode_rows * info.hidden * 2 <= partial_plane);
+        for decode in [MimoDecodeCapacity::M64, MimoDecodeCapacity::M128] {
+            for prefill in [1, 16, 32, 63, 64, 65, 96, 128, 4096] {
+                // Local load/scratch, SparkLink negotiation/intake, and warmup
+                // all consume this common extent; the native program must fit it.
+                let capacity = expert_capacity(prefill, decode);
+                let program = info.capacity_for(capacity).unwrap();
+                let partial_plane = capacity * info.hidden * 2;
+                for decode_rows in 1..=decode.rows() {
+                    assert!(decode_rows <= capacity && decode_rows <= program);
+                    assert!(decode_rows * info.hidden * 2 <= partial_plane);
+                }
+                assert!(prefill <= capacity);
+                if prefill >= decode.rows() { assert_eq!(capacity, prefill); }
             }
-            assert!(prefill <= capacity);
-            if prefill >= DECODE_ROWS { assert_eq!(capacity, prefill); }
+            assert_eq!(expert_capacity(4096, decode), 4096);
         }
-        assert_eq!(expert_capacity(4096), 4096);
+        // Narrow units still size the expert extent for every wide verify row.
+        assert_eq!(expert_capacity(64, MimoDecodeCapacity::M128), 128);
         let narrow_only = Fp8MoeInfo { capacities: vec![16], ..info };
-        assert_eq!(narrow_only.capacity_for(expert_capacity(1)), None);
+        assert_eq!(narrow_only.capacity_for(expert_capacity(1, MimoDecodeCapacity::M64)), None);
     }
 
     #[test]
@@ -4519,22 +4536,25 @@ mod decode_extent_tests {
 
     #[test]
     fn declared_decode_extent_matches_native_decode_planes() -> Result<()> {
-        use cuteafd_loader::families::mimo_v2::{admission::peer_slot_bytes, decode_graph::MIMO_DECODE_ROWS};
-        for hidden in [4096, 7168] {
-            let actual = MIMO_DECODE_ROWS * hidden * 2;
-            assert_eq!(decode_peer_bytes(hidden)?, actual);
-            assert_eq!(peer_slot_bytes(2048, 3, hidden)?[..4], [actual; 4]);
-            for topk in [6, 8] {
-                let routes = crate::shared::experts::rtx::pair::PackedRoutes::new(MIMO_DECODE_ROWS, topk);
-                assert_eq!((MIMO_DECODE_ROWS * topk * 4).next_multiple_of(16) * 2, routes.bytes);
+        use cuteafd_loader::families::mimo_v2::admission::peer_slot_bytes;
+        // Both boot capacities: the m64 shipping planes and the m128 (#438) wide ones.
+        for decode in [MimoDecodeCapacity::M64, MimoDecodeCapacity::M128] {
+            for hidden in [4096, 7168] {
+                let actual = decode.rows() * hidden * 2;
+                assert_eq!(decode_peer_bytes(hidden, decode)?, actual);
+                assert_eq!(peer_slot_bytes(2048, 3, hidden, decode)?[..4], [actual; 4]);
+                for topk in [6, 8] {
+                    let routes = crate::shared::experts::rtx::pair::PackedRoutes::new(decode.rows(), topk);
+                    assert_eq!((decode.rows() * topk * 4).next_multiple_of(16) * 2, routes.bytes);
+                }
             }
         }
         Ok(())
     }
 }
 
-fn decode_peer_bytes(hidden: usize) -> Result<usize> {
-    Ok(cuteafd_loader::families::mimo_v2::admission::peer_slot_bytes(1, 1, hidden)?[0])
+fn decode_peer_bytes(hidden: usize, decode: MimoDecodeCapacity) -> Result<usize> {
+    Ok(cuteafd_loader::families::mimo_v2::admission::peer_slot_bytes(1, 1, hidden, decode)?[0])
 }
 
 #[cfg(test)]

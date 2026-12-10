@@ -2,6 +2,7 @@
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::serving_capacity::MemoryReservation;
 use super::{MimoV2Config, MimoKvFormats, MimoPrefillOutput};
+pub use super::decode_graph::MimoDecodeCapacity;
 
 /// One shared selector for planner and live admission; no family/topology depth.
 pub fn prefill_shape(spark_ranks: usize, rows: Option<u64>) -> Result<crate::serving_capacity::PrefillShape> {
@@ -12,9 +13,9 @@ pub fn prefill_shape(spark_ranks: usize, rows: Option<u64>) -> Result<crate::ser
     Ok(selected.units())
 }
 
-pub fn workspace_shapes(rows: usize, lead: bool, _spark: bool, _waves: usize, _output: MimoPrefillOutput, _mtp: usize)
-    -> Vec<(&'static str, bool, usize, bool)> {
-    vec![("prefill", false, rows, lead), ("decode", true, 64, lead)]
+pub fn workspace_shapes(rows: usize, lead: bool, _spark: bool, _waves: usize, _output: MimoPrefillOutput, _mtp: usize,
+    decode: MimoDecodeCapacity) -> Vec<(&'static str, bool, usize, bool)> {
+    vec![("prefill", false, rows, lead), ("decode", true, decode.rows(), lead)]
 }
 
 pub fn tensor_bytes(label: &str, dimensions: &[usize]) -> Result<u64> {
@@ -298,6 +299,7 @@ pub fn workspace_scratch(
     ranks: usize,
     rank: usize,
     decode: bool,
+    capacity: MimoDecodeCapacity,
     kv: MimoKvFormats,
     fp8_output: bool,
     mut query: impl FnMut(&str) -> Result<u64>,
@@ -316,7 +318,7 @@ pub fn workspace_scratch(
         (_, false) => &[split_family],
     };
     let (cap, mode) = if decode {
-        ("m64", "decode")
+        (capacity.program_cap(), "decode")
     } else {
         ("m4096", "prefill")
     };
@@ -341,13 +343,38 @@ pub fn workspace_scratch(
     Ok(scratch)
 }
 
+/// Every decode-route program a launch over `families` (the geometry's own, plus the
+/// head-split share's on TP2) runs at the boot capacity `decode`: both qkv producers, both
+/// attention kinds at the selected record tags, the dense FFN, and each selected o_proj
+/// sibling (`bf16_output` / `fp8_output`). `m64` names the shipping programs, `m128` the
+/// wide exports (#438). The engine launches exactly these for decode and verify steps.
+pub fn decode_programs(families: &[&str], kv: MimoKvFormats, decode: MimoDecodeCapacity,
+    bf16_output: bool, fp8_output: bool) -> Vec<String> {
+    let cap = decode.program_cap();
+    let full = kv.record_layout(super::MimoAttention::Full).program_tag();
+    let swa = kv.record_layout(super::MimoAttention::Sliding).program_tag();
+    let mut names = Vec::new();
+    for family in families {
+        names.extend([
+            format!("{family}_full_qkv_projection_{cap}"),
+            format!("{family}_swa_qkv_projection_{cap}"),
+            format!("{family}_full_attention{full}_decode_{cap}"),
+            format!("{family}_swa_attention{swa}_decode_{cap}"),
+            format!("{family}_ffn_{cap}"),
+        ]);
+        if bf16_output { names.push(format!("{family}_o_{cap}")); }
+        if fp8_output { names.push(format!("{family}_o_w8_{cap}")); }
+    }
+    names
+}
+
 /// Peer exchange slots follow the same lanes as the selected expert backend.
 pub fn peer_slots(waves: usize) -> usize { 4 + 4 * waves }
 
-pub fn peer_slot_bytes(rows: usize, waves: usize, hidden: usize) -> Result<Vec<usize>> {
+pub fn peer_slot_bytes(rows: usize, waves: usize, hidden: usize, capacity: MimoDecodeCapacity) -> Result<Vec<usize>> {
     let bytes = |rows| usize::try_from(allocation_bytes("MiMo peer slot", &[rows, hidden, 2])?)
         .context("MiMo peer slot exceeds process size");
-    let decode = bytes(super::decode_graph::MIMO_DECODE_ROWS)?;
+    let decode = bytes(capacity.rows())?;
     let prefill = bytes(rows)?;
     Ok(std::iter::repeat_n(decode, 4).chain(std::iter::repeat_n(prefill, 4 * waves)).collect())
 }
@@ -371,43 +398,46 @@ pub fn attention_workspace_geometry(rank: usize, ranks: usize, decode: bool,
 
 pub fn workspace_options(cfg: &MimoV2Config, ranks: usize, rank: usize, rows: usize,
     context: usize, lanes: usize, spark: bool, expert_input: super::MimoExpertInput, kv: MimoKvFormats, mtp: usize,
-    output: MimoPrefillOutput, fp8_output: bool,
+    output: MimoPrefillOutput, fp8_output: bool, capacity: MimoDecodeCapacity,
     mut query: impl FnMut(&str) -> Result<u64>) -> Result<Vec<(String, super::MimoWorkspaceOptions)>> {
-    workspace_shapes(rows, rank == 0, spark, lanes, output, mtp).into_iter()
+    workspace_shapes(rows, rank == 0, spark, lanes, output, mtp, capacity).into_iter()
         .map(|(name, decode, rows, with_head)| Ok((name.into(), super::MimoWorkspaceOptions {
             rows: rows as u64, waves: if decode { 1 } else { lanes as u64 }, decode, lead: rank == 0, with_head, spark: spark && rank == 0, expert_input,
             max_context: context as u64, pool_pages: 0, kv_cache: kv,
             attention: attention_workspace_geometry(rank, ranks, decode, true), prefill_output: output,
-            native_scratch_bytes: workspace_scratch(cfg, ranks, rank, decode, kv, fp8_output, &mut query)?,
+            native_scratch_bytes: workspace_scratch(cfg, ranks, rank, decode, capacity, kv, fp8_output, &mut query)?,
             head_workspace_bytes: 4 << 20,
         }))).collect()
 }
 
-/// Immutable endpoints: decode is one sequential m64 wave; prefill keeps the
-/// selected unit capacity and the shared transport's full ring depth.
-pub fn spark_endpoints(rows: usize, input: super::MimoExpertInput) -> Result<[cuteafd_core::SparkEndpoint; 2]> {
+/// Immutable endpoints: decode is one sequential wave of the boot decode capacity;
+/// prefill keeps the selected unit capacity and the shared transport's full ring depth.
+pub fn spark_endpoints(rows: usize, input: super::MimoExpertInput, capacity: MimoDecodeCapacity)
+    -> Result<[cuteafd_core::SparkEndpoint; 2]> {
     use cuteafd_core::{SparkEndpoint, SparkIngress};
-    let decode = u32::try_from(super::decode_graph::MIMO_DECODE_ROWS)?;
+    let decode = u32::try_from(capacity.rows())?;
     let decode_ingress = if input.bf16(true) { SparkIngress::Bf16 } else { SparkIngress::Fp8K32 };
     let prefill_ingress = if input.bf16(false) { SparkIngress::Bf16 } else { SparkIngress::Fp8K32 };
     Ok([SparkEndpoint { capacity: decode, ingress: decode_ingress, ring_depth: Some(1), partial_reply_bytes: None },
         SparkEndpoint { capacity: u32::try_from(rows.max(decode as usize))?, ingress: prefill_ingress, ring_depth: None, partial_reply_bytes: None }])
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn transport_reservations(cfg: &MimoV2Config, ranks: usize, rank: usize,
-    rows: usize, lanes: usize, spark_ranks: usize, format: cuteafd_core::SparkReplyFormat) -> Result<Vec<MemoryReservation>> {
+    rows: usize, lanes: usize, spark_ranks: usize, format: cuteafd_core::SparkReplyFormat,
+    capacity: MimoDecodeCapacity) -> Result<Vec<MemoryReservation>> {
     let mut costs = Vec::new();
     if ranks == 2 {
         costs.push(MemoryReservation { name: "transport.peer_receive_slots".into(),
-            bytes: peer_slot_bytes(rows, lanes, cfg.hidden)?.into_iter().try_fold(0u64, |sum, bytes|
+            bytes: peer_slot_bytes(rows, lanes, cfg.hidden, capacity)?.into_iter().try_fold(0u64, |sum, bytes|
                 sum.checked_add(bytes as u64).context("MiMo peer receive slots overflow"))? });
         costs.push(MemoryReservation { name: "transport.peer_control".into(), bytes: ((peer_slots(lanes) + 1) * 16).max(256) as u64 + 256 });
     }
     if rank == 0 && spark_ranks > 0 {
         use cuteafd_core::serving_capacity::spark_intake_allocation_bytes;
         use crate::serving_capacity::{prefill_return_bytes_with_format, spark_intake_bytes};
-        let decode_rows = super::decode_graph::MIMO_DECODE_ROWS as u64;
-        let prefill_rows = rows.max(super::decode_graph::MIMO_DECODE_ROWS) as u64;
+        let decode_rows = capacity.rows() as u64;
+        let prefill_rows = rows.max(capacity.rows()) as u64;
         costs.push(MemoryReservation { name: "transport.spark_intake_planes".into(),
             bytes: prefill_return_bytes_with_format(lanes as u64, prefill_rows,
                 spark_ranks as u64, cfg.hidden as u64, format)?
@@ -530,14 +560,15 @@ pub fn draft_scratch_bytes(shape: DraftScratch, sm_count: usize) -> Result<usize
 pub fn future_host_workspaces(cfg: &MimoV2Config, rows: usize, waves: usize, ranks: usize,
     pool_tokens: u64, context: usize, spark_ranks: usize, expert_input: super::MimoExpertInput,
     kv: MimoKvFormats, output: MimoPrefillOutput, serving: bool,
-    diagnostic_rows: usize, diagnostic_layers: usize, rings: usize, prefill_span_rows: usize) -> Result<Vec<(String, u64)>> {
+    diagnostic_rows: usize, diagnostic_layers: usize, rings: usize, prefill_span_rows: usize,
+    capacity: MimoDecodeCapacity) -> Result<Vec<(String, u64)>> {
     super::bms::prefill_span_rows(prefill_span_rows, rows)?;
     let seal_banks = kv.full.bms_layout().map(|_| super::bms::MimoSealBanks::new(rings, prefill_span_rows)).transpose()?;
     let mut demands = vec![("mimo/mtp-staging".into(), 1 << 20)];
     let mut sync = 64u64 << 20; // embedding loader's pinned chunk / synchronous copy upper bound
     for rank in 0..ranks {
         for (name, mut options) in workspace_options(cfg, ranks, rank, rows, context, waves,
-            spark_ranks > 0, expert_input, kv, 0, output, false, |_| Ok(0))? {
+            spark_ranks > 0, expert_input, kv, 0, output, false, capacity, |_| Ok(0))? {
             options.pool_pages = pool_tokens.div_ceil(64);
             let layout = super::MimoWorkspaceLayout::new(cfg, options)?;
             let label = format!("mimo/owner-{rank}/{name}");
@@ -557,8 +588,9 @@ pub fn future_host_workspaces(cfg: &MimoV2Config, rows: usize, waves: usize, ran
             &[diagnostic_rows.max(1), cfg.topk, 8, ranks, diagnostic_layers])?));
     }
     if serving {
-        let mask = allocation_bytes("MiMo sampling mask", &[64, cfg.vocab_size.div_ceil(32), 4])?;
-        demands.push(("mimo/sampling".into(), mask.checked_add(64 * (64 + 5 * 4 + 12))
+        let rows = capacity.rows();
+        let mask = allocation_bytes("MiMo sampling mask", &[rows, cfg.vocab_size.div_ceil(32), 4])?;
+        demands.push(("mimo/sampling".into(), mask.checked_add(rows as u64 * (64 + 5 * 4 + 12))
             .context("MiMo sampling host overflow")?));
     }
     if spark_ranks > 0 {
@@ -566,7 +598,7 @@ pub fn future_host_workspaces(cfg: &MimoV2Config, rows: usize, waves: usize, ran
         let geometry = ExpertGeometry { hidden: u32::try_from(cfg.hidden)?, experts: u32::try_from(cfg.experts)?,
             topk: u32::try_from(cfg.topk)?, intermediate: u32::try_from(cfg.moe_intermediate)?, layers: u32::try_from(cfg.layers)?,
             activation: cuteafd_core::ExpertActivation::SiluUnclamped };
-        let endpoints = spark_endpoints(rows, expert_input)?;
+        let endpoints = spark_endpoints(rows, expert_input, capacity)?;
         let mut ring = 0usize;
         let mut prefix = 0usize;
         for endpoint in endpoints {
@@ -601,14 +633,64 @@ pub fn future_host_workspaces(cfg: &MimoV2Config, rows: usize, waves: usize, ran
 pub fn sampling_wave_bytes(capacity: usize, vocab: usize) -> usize {
     capacity * (64 + 64 + 2 * vocab.div_ceil(32) * 4 + 2048 * 4 + 256 * 12 + 8 * 4)
 }
-pub fn sampling_reservations(vocab: usize) -> Result<Vec<MemoryReservation>> {
-    Ok(vec![MemoryReservation { name: "sampling.selector_output".into(), bytes: 64 * 12 },
-        MemoryReservation { name: "sampling.target_wave".into(), bytes: sampling_wave_bytes(64, vocab) as u64 }])
+pub fn sampling_reservations(vocab: usize, capacity: MimoDecodeCapacity) -> Result<Vec<MemoryReservation>> {
+    let rows = capacity.rows();
+    Ok(vec![MemoryReservation { name: "sampling.selector_output".into(), bytes: rows as u64 * 12 },
+        MemoryReservation { name: "sampling.target_wave".into(), bytes: sampling_wave_bytes(rows, vocab) as u64 }])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #438: every per-row decode owner follows the boot capacity a resolved `DECODE_ROWS`
+    /// selects (64 -> `_m64`; 65, 96 and 128 -> `_m128`): the decode workspace, its native
+    /// scratch query names, the peer and Spark decode slots, the intake plane and the sampler.
+    /// Prefill shapes never change.
+    #[test]
+    fn decode_owners_follow_the_boot_capacity() {
+        let cfg = MimoV2Config::from_hf(&crate::plan::testing::mimo_pro_config()).unwrap();
+        let kv = MimoKvFormats::default();
+        let hidden = cfg.hidden;
+        let mut shipping = None;
+        for (requested, rows, cap) in [(64usize, 64usize, "m64"), (65, 128, "m128"), (96, 128, "m128"), (128, 128, "m128")] {
+            let capacity = MimoDecodeCapacity::for_rows(requested).unwrap();
+            assert_eq!((capacity.rows(), capacity.program_cap()), (rows, cap), "{requested}");
+            for ranks in [1, 2] {
+                for rank in 0..ranks {
+                    let mut queried = Vec::new();
+                    let workspaces = workspace_options(&cfg, ranks, rank, 4096, 32768, 2, rank == 0,
+                        super::super::MimoExpertInput::Fp8, kv, 0, MimoPrefillOutput::LastRow, true, capacity,
+                        |name| { queried.push(name.to_string()); Ok(1 << 20) }).unwrap();
+                    let decode = workspaces.iter().find(|(name, _)| name == "decode").unwrap().1;
+                    let prefill = workspaces.iter().find(|(name, _)| name == "prefill").unwrap().1;
+                    assert_eq!((decode.rows, decode.waves, decode.decode), (rows as u64, 1, true));
+                    assert_eq!((prefill.rows, prefill.decode), (4096, false));
+                    let decode_names = queried.iter().filter(|name| name.contains("_decode_") || name.ends_with(&format!("_{cap}")))
+                        .collect::<Vec<_>>();
+                    assert!(!decode_names.is_empty());
+                    assert!(decode_names.iter().all(|name| name.ends_with(&format!("_{cap}"))), "{requested}: {decode_names:?}");
+                    for stem in ["ffn", "o_w8", "full_qkv_projection", "swa_qkv_projection"] {
+                        assert!(queried.iter().any(|name| name.ends_with(&format!("_{stem}_{cap}"))), "{stem}_{cap}");
+                    }
+                }
+            }
+            assert_eq!(peer_slot_bytes(4096, 2, hidden, capacity).unwrap()[..4], [rows * hidden * 2; 4]);
+            let [decode, prefill] = spark_endpoints(4096, super::super::MimoExpertInput::Fp8, capacity).unwrap();
+            assert_eq!((decode.capacity, prefill.capacity), (rows as u32, 4096));
+            let narrow = spark_endpoints(64, super::super::MimoExpertInput::Fp8, capacity).unwrap();
+            assert_eq!(narrow[1].capacity, rows as u32, "prefill endpoints cover every verify row");
+            let sampling = sampling_reservations(cfg.vocab_size, capacity).unwrap();
+            assert_eq!(sampling[0].bytes, rows as u64 * 12);
+            assert_eq!(sampling[1].bytes, sampling_wave_bytes(rows, cfg.vocab_size) as u64);
+            let transport = transport_reservations(&cfg, 2, 0, 4096, 2, 6, cuteafd_core::SparkReplyFormat::Bf16, capacity).unwrap();
+            let total = transport.iter().map(|r| r.bytes).sum::<u64>();
+            match shipping {
+                None => shipping = Some(total),
+                Some(m64) => assert!(total > m64, "the m128 decode slots and plane grow transport"),
+            }
+        }
+    }
 
     #[test]
     fn mimo_mark_arena_split_matches_combined_dmabuf_for_unaligned_and_tiny_geometries() {

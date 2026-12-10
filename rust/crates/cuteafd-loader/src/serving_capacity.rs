@@ -312,6 +312,8 @@ pub enum CacheGeometryError {
     Overflow(&'static str),
     #[error("GLM decode rows must be between 1 and 64, got {0}")]
     InvalidGlmDecodeRows(usize),
+    #[error("MiMo DECODE_ROWS must be between 1 and 128 (the widest mimo*_m128 decode programs; no m256 export), got {0}")]
+    InvalidMimoDecodeRows(usize),
     #[error("resident tensor {name}: {what}")]
     ResidentTensor { name: String, what: String },
     #[error("{family} cache geometry unsupported: {what}")]

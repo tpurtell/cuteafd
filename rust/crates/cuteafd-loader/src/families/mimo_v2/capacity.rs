@@ -112,7 +112,10 @@ fn bms_owners(cfg: &MimoV2Config, layers: usize, ranks: usize, options: &MimoCap
     let share = cfg.head_split(ranks).map_err(|_| CacheGeometryError::Unsupported {
         family: "mimo_v2", what: "KV heads cannot be partitioned over selected ranks" })?;
     let Some(bms) = super::bms::MimoBmsRank::new(&share, options.kv_cache, layers) else { return Ok(Vec::new()) };
-    let decode_rows = super::decode_graph::MIMO_DECODE_ROWS;
+    // The decode workspace carries the boot decode capacity (`MimoDecodeCapacity::rows`).
+    let decode_rows = runtime.workspaces.iter().filter(|(_, workspace)| workspace.decode)
+        .map(|(_, workspace)| workspace.rows).max().unwrap_or(super::decode_graph::MIMO_DECODE_ROWS as u64);
+    let decode_rows = usize::try_from(decode_rows).map_err(|_| CacheGeometryError::Overflow("MiMo BMS decode rows"))?;
     let launch_rows = runtime.workspaces.iter().map(|(_, workspace)| workspace.rows).max().unwrap_or(0);
     let launch_rows = usize::try_from(launch_rows).map_err(|_| CacheGeometryError::Overflow("MiMo BMS launch rows"))?
         .max(decode_rows);
@@ -771,7 +774,7 @@ mod tests {
                             &cfg, ranks, rank, rows as usize, options.max_context_tokens as usize,
                             waves as usize, true, super::super::MimoExpertInput::Fp8,
                             options.kv_cache, 0, MimoPrefillOutput::LastRow, false,
-                            |_| Ok(16 << 20)).unwrap();
+                            super::super::decode_graph::MimoDecodeCapacity::M64, |_| Ok(16 << 20)).unwrap();
                     }
                     let mut resident = weights(ranks);
                     resident.checkpoint_tp = if pro { 8 } else { 1 };
