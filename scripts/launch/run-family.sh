@@ -2270,7 +2270,7 @@ case "$speculator" in
         draft_revision=dd6ea892381880c614a3b6167efb37ebd6dc781f
       fi
       draft_snapshot="$(snapshot_of "$drafter" "$draft_revision")" ||
-        { [[ -z "$default_drafter" ]] || echo "download it (hf download $drafter) or set SPECULATOR=off" >&2; exit 1; }
+        { [[ -z "$default_drafter" ]] || echo "download it (hf download $drafter${draft_revision:+ --revision $draft_revision}) or set SPECULATOR=off" >&2; exit 1; }
       draft_args=(--draft "$draft_snapshot")
       if [[ "$family" == muse_spark || "$family" == kimi_k3 ]]; then
         [[ "$family" != kimi_k3 ]] || muse_draft_kv="$kimi_draft_kv"
