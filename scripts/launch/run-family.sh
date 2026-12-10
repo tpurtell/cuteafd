@@ -2045,14 +2045,14 @@ if [[ "$family" == ernie55_flash && "$coordinator_gpu_count" == auto && "$explic
   if ((ranks == 0)); then coordinator_gpu_count=2; else coordinator_gpu_count=1; fi
 fi
 release_resolve_coordinator_gpus "$explicit_coordinator_gpus" "$coordinator_gpu_count"
-# With the coordinator cards resolved: Qwen4 MoE's qualified layout (one RTX coordinator, no Spark experts) defaults to its fastest
-# drafter by delivered tokens, the external DFlash2 (#551). It takes no BMS KV pages; 2 RTX
-# serves it beside the head on the first card when SPECULATOR=dflash2 is set, and otherwise
-# keeps the planner's automatic choice, as do the other layouts.
-if [[ "$family" == qwen4_moe && "$speculator" == auto && ${#RELEASE_COORDINATOR_GPU_INDICES[@]} == 1 &&
+# With the coordinator cards resolved: Qwen4 MoE's qualified layouts (one or two RTX coordinators, no Spark
+# experts) default to their fastest drafter by delivered tokens, the external DFlash2 (#551; on 2 RTX it
+# drafts beside the head on the first card). It takes no BMS KV pages, so BMS and Spark-expert layouts
+# keep the planner's automatic choice.
+if [[ "$family" == qwen4_moe && "$speculator" == auto && ${#RELEASE_COORDINATOR_GPU_INDICES[@]} -le 2 &&
       "$ranks" == 0 && "$kv_cache" != *i4m* ]]; then
   speculator=dflash2
-  echo "note: Qwen4 MoE on 1 RTX with no Spark experts drafts with DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2); SPECULATOR=mtp or off overrides it" >&2
+  echo "note: Qwen4 MoE on ${#RELEASE_COORDINATOR_GPU_INDICES[@]} RTX with no Spark experts drafts with DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2); SPECULATOR=mtp or off overrides it" >&2
 fi
 [[ "$family:$speculator" != qwen4_moe:dflash2 || "$kv_cache" != *i4m* ]] ||
   release_die "SPECULATOR=dflash2 needs Qwen4 MoE without BMS GQA_KV_CACHE; use SPECULATOR=mtp or off"
@@ -2263,6 +2263,7 @@ if [[ "$family" == qwen4_moe ]]; then
   case "$qwen4_warm_prefix" in
     on)
       [[ "$speculator" == dflash2 ]] || release_die "QWEN4_MOE_PREFIX_DRAFT=on requires SPECULATOR=dflash2"
+      [[ ${#RELEASE_COORDINATOR_GPU_INDICES[@]} == 1 ]] || release_die "QWEN4_MOE_PREFIX_DRAFT=on requires one RTX coordinator"
       family_args+=(--qwen4-moe-prefix-draft)
       ;;
     off) ;;

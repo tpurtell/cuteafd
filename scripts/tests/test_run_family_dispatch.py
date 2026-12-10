@@ -3273,15 +3273,19 @@ QWEN_MOE_DFLASH2 = "models--RadixArk--Qwen4-35B-A3B-Dflash2/snapshots/162f0a55c9
     # Explicit choices override the default.
     (QWEN_MOE_1RTX_LOCAL, (0,), "SPECULATOR=mtp\n", 1, "mtp"),
     (QWEN_MOE_1RTX_LOCAL, (0,), "SPECULATOR=off\n", 1, "off"),
-    # BMS KV pages, a second coordinator and Spark experts keep the planner's automatic choice.
+    # Two RTX with no Spark experts default to it too, beside the head on the first card.
+    (QWEN_MOE_2RTX_LOCAL, (0, 1), "", 1, "dflash2"),
+    (QWEN_MOE_2RTX_LOCAL, (0, 1), "SPECULATOR=auto\n", 0, "dflash2"),
+    (QWEN_MOE_2RTX_LOCAL, (0, 1), "SPECULATOR=mtp\n", 1, "mtp"),
+    # BMS KV pages and Spark experts keep the planner's automatic choice.
     (QWEN_MOE_1RTX_LOCAL, (0,), "GQA_KV_CACHE=i4m\n", 0, "off"),
-    (QWEN_MOE_2RTX_LOCAL, (0, 1), "", 1, "off"),
+    (QWEN_MOE_2RTX_LOCAL, (0, 1), "GQA_KV_CACHE=i4m\n", 1, "off"),
     (QWEN_MOE_1RTX_SPARKS, (0,), "", 1, "off"),
 ])
 def test_qwen_moe_default_speculator_by_layout(tmp_path, layout, gpus, configured, mtp_layers, expected):
-    """Qwen4 MoE on its qualified 1 RTX / no-Spark layout defaults to the pinned external DFlash2
-    drafter (#551); SPECULATOR=mtp or off overrides it, and other layouts keep the planner's auto
-    (native MTP only on the qualified layout with one MTP layer, otherwise off)."""
+    """Qwen4 MoE on its qualified 1 or 2 RTX / no-Spark layouts defaults to the pinned external
+    DFlash2 drafter (#551); SPECULATOR=mtp or off overrides it, and other layouts keep the
+    planner's auto (native MTP only on 1 RTX with no Spark experts and one MTP layer, otherwise off)."""
     config = _qwen4_moe_config()
     config["text_config"]["mtp_num_hidden_layers"] = mtp_layers
     keys = layout + "VISION=off\n" + configured
@@ -3415,13 +3419,19 @@ def test_qwen_moe_warm_prefix_follows_the_resolved_default_speculator(tmp_path):
         assert "--qwen4-moe-prefix-draft" not in plain.stderr
     # Where the default is not DFlash2 there is no drafter ring to restore: refused before launch.
     refusals = (("mtp", one_rtx + "SPECULATOR=mtp\n", {}),
-                ("bms", one_rtx + "GQA_KV_CACHE=i4m\n", {}),
-                ("dual", QWEN_MOE_2RTX_LOCAL + "VISION=off\n", {"physical_gpus": (0, 1)}))
+                ("bms", one_rtx + "GQA_KV_CACHE=i4m\n", {}))
     for name, keys, kwargs in refusals:
         refused = _family_launch_result(tmp_path / name, _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
                                         keys + "QWEN4_MOE_PREFIX_DRAFT=on\n", root_launcher=True, **kwargs)
         assert refused.returncode != 0, name
         assert "QWEN4_MOE_PREFIX_DRAFT=on requires SPECULATOR=dflash2" in refused.stderr, refused.stderr
+    # 2 RTX drafts with DFlash2 by default, but the exact warm ring is one-RTX only.
+    for name, configured in (("dual", ""), ("dual-explicit", "SPECULATOR=dflash2\n")):
+        refused = _family_launch_result(tmp_path / name, _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
+                                        QWEN_MOE_2RTX_LOCAL + "VISION=off\n" + configured + "QWEN4_MOE_PREFIX_DRAFT=on\n",
+                                        root_launcher=True, physical_gpus=(0, 1))
+        assert refused.returncode != 0, name
+        assert "QWEN4_MOE_PREFIX_DRAFT=on requires one RTX coordinator" in refused.stderr, refused.stderr
 
 
 @pytest.mark.parametrize("bucket_mode", ["auto", None, "off"])
