@@ -2771,6 +2771,7 @@ def test_r2_lease_command_preserves_every_non_dry_run_parser_option(tmp_path: Pa
         "g8_speculator": ["--g8-speculator", "off"],
         "g8_prompts": ["--g8-prompts", "5"],
         "mini_g8_role_receipt": ["--mini-g8-role-receipt", str(tmp_path / "ordinary-role.json")],
+        "mini_g9_role_receipt": ["--mini-g9-role-receipt", str(tmp_path / "g9-ordinary-role.json")],
         "speculator": ["--speculator", "off"],
         "host_cache_bytes": ["--host-cache-bytes", "6GiB"],
         "g9_prefix_chars": ["--g9-prefix-chars", "16384"],
@@ -3931,7 +3932,12 @@ def test_every_stage_stats_check_reads_settled_stats():
     source = SCRIPT.read_text(encoding="utf-8")
     raw = [line.strip() for line in source.splitlines() if "client.get_stats()" in line]
     assert raw == ['raw_ready = client.get_stats()', 'hc_now = client.get_stats().get("host_cache")']
-    assert source.count("client.get_settled_stats()") == 6
+    # Mini G9 adds fresh READY, cold-reference after-request, and host after-seed
+    # settled reads; the existing before/after and post-eviction reads remain.
+    assert source.count("client.get_settled_stats()") == 9
+    assert "raw_ready = client.get_settled_stats()" in source
+    assert "after_seed = client.get_settled_stats()" in source
+    assert "after = client.get_settled_stats()" in source
 
 
 def test_template_aware_boundaries_move_short_classes_above_the_template_floor():
