@@ -3943,12 +3943,28 @@ def test_every_stage_stats_check_reads_settled_stats():
         "stats_after = client.get_settled_stats()",
         "stats_after = client.get_settled_stats()",
     ]
-    assert [line.strip() for line in source.splitlines() if "= _wait_mini_g9_evidence(" in line] == [
-        'raw_ready = _wait_mini_g9_evidence(plan, arm, client, mini_role, "ready", after_request=False)',
-        'after = _wait_mini_g9_evidence(plan, arm, client, mini_role, "after", after_request=True)',
-        'after_seed = _wait_mini_g9_evidence(plan, arm, client, mini_role, "after-seed", after_request=True)',
+    # Check complete calls (including multiline exact request-count arguments),
+    # not just matching first source lines. The private pinned cut adds one
+    # quiet recheck, and candidate repeat/filler/restore each settle separately.
+    import ast
+    tree = ast.parse(source)
+    def calls(name):
+        return [ast.unparse(node) for node in sorted(
+            (n for n in ast.walk(tree) if isinstance(n, ast.Call)
+             and isinstance(n.func, ast.Name) and n.func.id == name),
+            key=lambda n: n.lineno)]
+    assert calls("_wait_mini_g9_evidence") == [
+        "_wait_mini_g9_evidence(plan, arm, client, role, 'after-pinned-cut' if n > 0 else 'before-pinned-cut', after_request=n > 0, expected_requests=n)",
+        "_wait_mini_g9_evidence(plan, arm, client, mini_role, 'ready', after_request=False)",
+        "_wait_mini_g9_evidence(plan, arm, client, mini_role, 'after', after_request=True, expected_requests=1)",
+        "_wait_mini_g9_evidence(plan, arm, client, mini_role, 'after-seed', after_request=True, expected_requests=1)",
+        "_wait_mini_g9_evidence(plan, arm, client, mini_role, 'after-repeat', after_request=True, expected_requests=2)",
+        "_wait_mini_g9_evidence(plan, arm, client, mini_role, f'after-filler-{len(filler_records) - 1}', after_request=True, expected_requests=2 + len(filler_records))",
+        "_wait_mini_g9_evidence(plan, arm, client, mini_role, 'after', after_request=True, expected_requests=3 + len(filler_records))",
     ]
-    assert source.count("wait_mini_g9_snapshot(client.get_stats, record, after_request=after_request)") == 1
+    assert calls("wait_mini_g9_snapshot") == [
+        "wait_mini_g9_snapshot(client.get_stats, record, after_request=after_request, expected_requests=expected_requests)",
+    ]
 
 
 def test_template_aware_boundaries_move_short_classes_above_the_template_floor():
@@ -5025,8 +5041,23 @@ def mini_g9_typed_ready(fixture, arm):
     quota = 0 if arm.role == "chunk1_ref" else 4 << 30
     row["provenance"].update(sequences=4, pool_tokens=8192, context_tokens=4096, host_cache_bytes=quota)
     stats["kv_geometry"].update(capacity_tokens=8192, pages=128)
-    stats["prefix_cache"].update(pages=128, pages_free=128)
+    # The historical G8 READY excerpt has no prefix_cache; the actual G8
+    # arm disabled it. Instantiate an explicit *protocol mock*, not an
+    # amended historical receipt or new measured G9 fixture. Wire keys and
+    # types follow cuteafd-engine/src/prefix/cache.rs PrefixStats (including
+    # serde rename host_promotions -> promotions); Mini's positional SWA
+    # mark is defined by families/inkling2_mini/cache.rs.
+    stats["prefix_cache"] = {
+        "hits": 0, "hit_tokens": 0, "device_hits": 0, "host_hits": 0,
+        "promotions": 0, "mark_promotions": 0, "restore_failures": 0,
+        "approximate_replay_hits": 0, "approximate_lineage_hits": 0,
+        "dead_marks": 0, "quarantined": 0, "captures_aborted": 0,
+        "pages": 128, "pages_free": 128, "pages_retained": 0,
+        "entries_prompt": 0, "entries_turn": 0, "marks_in_use": 0,
+        "marks_on_host": 0, "marks_lost": 0, "mark_family": True, "host": None,
+    }
     if quota:
+        # cuteafd-hostcache/src/metrics.rs Snapshot typed counter projection.
         stats["host_cache"] = dict.fromkeys(
             ("device_evictions", "stores_completed", "store_bytes", "restores", "host_hits", "restore_bytes",
              "stores_failed", "store_drain_timeouts", "restore_failures", "restore_timeouts",
