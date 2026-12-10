@@ -30,6 +30,30 @@ hf_home="${HF_HOME:-$HOME/.cache/huggingface}"
 source "$repo_root/scripts/lib/release-common.sh"
 source "$repo_root/scripts/lib/peerswarm-ephemeral.sh"
 peerswarm_ephemeral_prepare || exit 2
+placement_export="${CUTEAFD_PLACEMENT_EXPORT:-0}"
+if [[ "$placement_export" == 1 ]]; then
+  if [[ "$role" != cpu || -z "${PEERSWARM_JOB_GEN:-}" ||
+        ! "${PEERSWARM_RESOURCE_TICKET:-}" =~ ^[1-9][0-9]*$ ||
+        ",${PEERSWARM_LOCKS_HELD:-}," != *,build,* ||
+        ",${PEERSWARM_LOCKS_HELD:-}," != *,export-mem,* ]]; then
+    echo 'placement export requires a managed CPU job with build,export-mem lease' >&2
+    exit 2
+  fi
+  placement_name="cuteafd-placement-${PEERSWARM_JOB_ID}-${PEERSWARM_JOB_GEN}"
+  if [[ -n "${CUTEAFD_DEV_CONTAINER_NAME:-}" && "$CUTEAFD_DEV_CONTAINER_NAME" != "$placement_name" ]]; then
+    echo 'placement export requires its unique job-generation container name' >&2
+    exit 2
+  fi
+  CUTEAFD_DEV_CONTAINER_NAME="$placement_name"
+  placement_requested="$(peerswarm_ephemeral_memory_cap "$repo_root" "${CUTEAFD_DEV_MEMORY:-}")" || exit 2
+  placement_plan="$(python3 "$repo_root/scripts/build/export-placement-inputs.py" --placement-admission-plan \
+    --placement-cap "$placement_requested" --placement-policy-workers "${CUTEAFD_PLACEMENT_POLICY_WORKERS:-1}")" || exit 2
+  IFS='|' read -r placement_cap placement_workers placement_receipt <<< "$placement_plan"
+  [[ "$placement_cap" =~ ^[1-9][0-9]*$ && "$placement_workers" =~ ^[12]$ && -n "$placement_receipt" ]] || exit 2
+elif [[ "$placement_export" != 0 ]]; then
+  echo 'CUTEAFD_PLACEMENT_EXPORT must be 0 or 1' >&2
+  exit 2
+fi
 release_ensure_dev_image "$image"
 python3 "$repo_root/scripts/build/verify-sparkinfer-source.py" \
   --source "$repo_root/third_party/sparkinfer" --lock "$repo_root/third_party/sparkinfer.lock.json"
@@ -154,7 +178,11 @@ if [[ -n "${CUTEAFD_DEV_BASELINE_SOURCE:-}" ]]; then
 fi
 # Memory cap for the whole container (e.g. 16g), so a test on a shared Spark's
 # unified memory cannot crowd out the host's services; swap is capped equally.
-if [[ -n "${PEERSWARM_JOB_GEN:-}" ]]; then
+if [[ "$placement_export" == 1 ]]; then
+  docker_args+=(--memory "$placement_cap" --memory-swap "$placement_cap"
+    -e "PEERSWARM_PLACEMENT_ADMISSION=$placement_receipt"
+    -e CUDA_VISIBLE_DEVICES= -e NVIDIA_VISIBLE_DEVICES=void)
+elif [[ -n "${PEERSWARM_JOB_GEN:-}" ]]; then
   dev_memory_cap="$(peerswarm_ephemeral_memory_cap "$repo_root" "${CUTEAFD_DEV_MEMORY:-}")" || exit 2
   docker_args+=(--memory "$dev_memory_cap" --memory-swap "$dev_memory_cap")
 elif [[ -n "${CUTEAFD_DEV_MEMORY:-}" ]]; then
@@ -172,6 +200,10 @@ cache_build_root="${dev_target_dir:-$cache_root/builds/dev-cache-fallback}"
 cache_plan="$(cuteafd_build_cache_docker_args "$cache_build_root" "$container_home" "$(python3 "$repo_root/scripts/build/dev-toolchain.py")")" || exit 2
 mapfile -t compiler_cache_args <<<"$cache_plan"
 docker_args+=("${compiler_cache_args[@]}")
+if [[ "$placement_export" == 1 ]]; then
+  # This value must follow generic cache-plan env arguments.
+  docker_args+=(-e "CUTEAFD_EXPORT_JOBS=$placement_workers")
+fi
 # With caches off the plan binds a per-run cold-<pid> tree, used by this --rm
 # container only. Take it from the plan, and only when it is exactly
 # <build root>/cache/cold-<digits>: it is deleted once docker has exited.

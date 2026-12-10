@@ -1849,7 +1849,8 @@ def _placement_publications(source):
 
 PLACEMENT_VARIABLES = {'all': 'CUTEAFD_DEPLOYMENT_TEST_PROGRAMS', 'v4': 'CUTEAFD_V4_PLACEMENT_INPUTS'}
 EXPORT_COMMANDS = {
-    'all': ('scripts/build/cuteafd-dev.sh cpu -- python3 scripts/build/export-placement-inputs.py '
+    'all': ('peerswarm job run --name placement-inputs --peer "$PEERSWARM_PEER" --locks build,export-mem -- '
+            'env CUTEAFD_PLACEMENT_EXPORT=1 scripts/build/cuteafd-dev.sh cpu -- python3 scripts/build/export-placement-inputs.py '
             '--output <store>/placement-inputs/<sha> --staging <store>/placement-inputs/staging-<sha> --previous <current>'),
     'v4': ('scripts/build/cuteafd-dev.sh cpu -- python3 scripts/build/compare-sm-exports.py '
            '--v4-placement-inputs <store>/v4-placement-inputs/<sha> --output-dir <store>/v4-placement-inputs/staging-<sha>'),
