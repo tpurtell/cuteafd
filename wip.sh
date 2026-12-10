@@ -441,9 +441,9 @@ wip_build_resource_acquire() {
   done
   # For an explicit fabric seed the resource is "sparks", not its hostname.
   # For a pool grant require exactly the winning resource and its host identity.
-  selected="$(python3 - "$wip_build_resource_dir/granted" "$requested" "$lock" "$pool" "${CUTEAFD_WIP_SEED_FALLBACK:-rhea,moa}" <<'PYGRANT'
+  selected="$(python3 - "$wip_build_resource_dir/granted" "$requested" "$lock" "$pool" "${release_lan_seed_hosts[*]}" "${CUTEAFD_WIP_SEED_FALLBACK:-rhea,moa}" <<'PYGRANT'
 import json, sys
-path, requested, lock, pool, fallback = sys.argv[1:]
+path, requested, lock, pool, lan_seeds, fallback = sys.argv[1:]
 grant = json.load(open(path))
 resources = grant.get("resources")
 host = grant.get("host")
@@ -451,12 +451,13 @@ ticket = grant.get("ticket_seq")
 if not isinstance(ticket, int) or isinstance(ticket, bool) or ticket <= 0:
     raise SystemExit("invalid Spark grant ticket")
 if pool == "1":
-    allowed = {"kakapo", "cassowary", *fallback.split(",")}
+    allowed = {*lan_seeds.split(), *fallback.split(",")}
     if not isinstance(resources, list) or len(resources) != 1 or resources[0] not in allowed or host != resources[0]:
         raise SystemExit("invalid Spark pool grant")
     print(resources[0])
 else:
-    if resources != [lock] or (lock != "sparks" and host != requested):
+    expected_hosts = (None, "sparks") if lock == "sparks" else (requested,)
+    if resources != [lock] or host not in expected_hosts:
         raise SystemExit("invalid explicit Spark grant")
     print(requested)
 PYGRANT
@@ -487,14 +488,23 @@ wip_require_lan_seed_lease() {
 wip_resolve_from_slot_seed() {
   local record="$state_dir/slots/$from_slot/seed-host" recorded="" host resolved="" initial="$seed_host" initial_addr="${WIP_SEED_ADDR:-}"
   local explicit="$seed_explicit" path="/wip/slots/$from_slot/spark-expert"
-  [[ ! -f "$record" ]] || recorded="$(<"$record")"
-  [[ -z "$recorded" || "$recorded" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] ||
-    release_die "invalid source seed host in $record: $recorded"
+  if [[ -f "$record" ]]; then
+    recorded="$(<"$record")"
+    [[ "$recorded" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] ||
+      release_die "invalid source seed host in $record: $recorded"
+    release_validate_host_value "recorded WIP source seed" "$recorded"
+  fi
   if ((explicit)) && [[ -n "$recorded" && "$recorded" != "$initial" ]]; then
     release_die "--seed $initial conflicts with --from-slot $from_slot: recorded source is on $recorded"
   fi
-  local -a candidates=("$recorded" "${release_lan_seed_hosts[@]}" "$initial" rhea moa "${wip_hosts[@]}")
-  ((explicit == 0)) || candidates=("$initial")
+  local -a candidates=("${release_lan_seed_hosts[@]}" "$initial" rhea moa "${wip_hosts[@]}")
+  # A recorded source is authoritative; another host can contain a stale
+  # same-name slot or a serving replica, neither of which is its substitute.
+  if [[ -n "$recorded" ]]; then
+    candidates=("$recorded")
+  elif ((explicit)); then
+    candidates=("$initial")
+  fi
   local -A seen=()
   for host in "${candidates[@]}"; do
     [[ -n "$host" && -z "${seen[$host]:-}" ]] || continue
@@ -508,7 +518,12 @@ wip_resolve_from_slot_seed() {
       if [[ "$host" == "$recorded" ]] || ((explicit)); then
         wait_seconds="${CUTEAFD_WIP_EXPORT_WAIT_S:-14400}"
       fi
-      wip_build_resource_acquire "$wait_seconds" || continue
+      if ! wip_build_resource_acquire "$wait_seconds"; then
+        if [[ "$host" == "$recorded" ]] || ((explicit)); then
+          release_die "$host: required source WIP seed lease unavailable"
+        fi
+        continue
+      fi
     fi
     # Probe the bind mount without starting its (possibly stopped) container.
     wip_require_lan_seed_lease "$host"
@@ -540,7 +555,8 @@ wip_prepare_seed_access() {
     local probe=1 original_explicit="$seed_explicit" recorded=""
     if [[ -f "$state_dir/slots/$slot/seed-host" ]]; then
       recorded="$(<"$state_dir/slots/$slot/seed-host")"
-      [[ -n "$recorded" ]] || release_die "empty recorded WIP seed"
+      [[ "$recorded" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] ||
+        release_die "invalid recorded WIP seed: $recorded"
       release_validate_host_value "recorded WIP seed" "$recorded"
       if ((seed_explicit)) && [[ "$seed_host" != "$recorded" ]]; then
         release_die "--seed $seed_host conflicts with recorded slot seed $recorded"
@@ -1233,7 +1249,7 @@ if docker container inspect "$container" >/dev/null 2>&1; then
     # for a stopped old GPU-bound seed container before docker start.
     [[ "$(docker inspect -f '{{index .Config.Labels "io.cuteafd.wip-cpu-seed"}}' "$container")" == 1 &&
        "$(docker inspect -f '{{len .HostConfig.DeviceRequests}}' "$container")" == 0 ]] ||
-      { echo "$container is not a verified CPU-only seed container; rerun ./wip.sh --role expert --refresh-containers (or --role both)" >&2; exit 2; }
+      { echo "$container is not a verified CPU-only seed container; rerun ./wip.sh --seed $(hostname -s) --role expert --refresh-containers (or --role both)" >&2; exit 2; }
   fi
   [[ "$(docker inspect -f '{{.Config.User}}' "$container")" == "$(id -u):$(id -g)" ]] ||
     { echo "$container is a legacy root WIP container; run.sh --wip still works, but rebuilding requires --recreate with a fresh writable WIP_ROOT" >&2; exit 2; }
@@ -2201,7 +2217,7 @@ wip_write_distribute_job() (
 wip_distribute_lan_child() (
   local running
   wip_lan_stop_seed=0
-  trap '((wip_lan_stop_seed == 0)) || ssh -o BatchMode=yes "$seed_host" "docker stop -t 10 \"$spark_container\" >/dev/null"' EXIT
+  trap '((wip_lan_stop_seed == 0)) || timeout --kill-after=2 30 ssh -o BatchMode=yes -o ConnectTimeout=10 "$seed_host" "docker stop -t 10 \"$spark_container\" >/dev/null"' EXIT
   trap 'exit 143' TERM
   trap 'exit 130' INT
   trap 'exit 129' HUP
@@ -2222,6 +2238,9 @@ wip_distribute_lan_seed() (
   locks="$(wip_distribute_locks)"
   job="$(mktemp -t cuteafd-wip-distribute.XXXXXX)"
   trap 'rm -f "$job"' EXIT
+  trap 'exit 143' TERM
+  trap 'exit 130' INT
+  trap 'exit 129' HUP
   wip_write_distribute_job "$job" wip_distribute_lan_child
   local -a args=(--root "$(peerswarm_repo_root)" resource exec --locks "$locks"
     --wait "${CUTEAFD_WIP_DISTRIBUTE_WAIT_S:-14400}" --max-run "$(wip_distribute_bound "${wip_seed_slot_bytes:-}")" --owner wip-distribute)

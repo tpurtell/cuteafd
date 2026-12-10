@@ -35,7 +35,7 @@ if "hold" in args:
     record("request "+lock)
     if lock in os.environ.get("DENIED","").split(","): sys.exit(75)
     time.sleep(.04)
-    host=None if lock=="sparks" else lock
+    host=lock
     grant={"ticket_seq":42,"resources":[lock],"host":host}
     if os.environ.get("BAD_GRANT")=="1": grant["host"]="foreign"
     ready=pathlib.Path(args[args.index("--ready-file")+1])
@@ -168,6 +168,63 @@ wip_build_resource_release
     assert trace[3] == "release cassowary"
 
 
+@pytest.mark.parametrize("other_source", ["kakapo", "ostrich"])
+def test_denied_recorded_clone_never_probes_other_host(fixture, other_source):
+    root = Path(fixture[0]["STATE"]) / "slots/source"
+    root.mkdir(parents=True)
+    (root / "seed-host").write_text("cassowary\n")
+    result, trace = run(fixture, "wip_prepare_seed_access",
+                        FROM_SLOT="source", SOURCE_HOST=other_source, DENIED="cassowary")
+    assert result.returncode != 0
+    assert "required source WIP seed lease unavailable" in result.stderr
+    assert trace == ["request cassowary"]
+
+
+def test_explicit_clone_conflict_with_record_fails_before_any_contact(fixture):
+    root = Path(fixture[0]["STATE"]) / "slots/source"
+    root.mkdir(parents=True)
+    (root / "seed-host").write_text("cassowary\n")
+    result, trace = run(fixture, "wip_prepare_seed_access",
+                        FROM_SLOT="source", REQUESTED="kakapo", EXPLICIT="1")
+    assert result.returncode != 0
+    assert "conflicts with --from-slot" in result.stderr
+    assert not trace
+
+
+def test_recorded_source_missing_after_grant_never_uses_replica(fixture):
+    root = Path(fixture[0]["STATE"]) / "slots/source"
+    root.mkdir(parents=True)
+    (root / "seed-host").write_text("cassowary\n")
+    result, trace = run(fixture, "wip_prepare_seed_access",
+                        FROM_SLOT="source", SOURCE_HOST="ostrich")
+    assert result.returncode != 0
+    assert trace[:2] == ["request cassowary", "grant cassowary"]
+    assert trace[2].startswith("ssh cassowary ")
+    assert trace[3:] == ["release cassowary"]
+
+
+def test_denied_explicit_clone_without_record_never_probes_other_host(fixture):
+    result, trace = run(fixture, "wip_prepare_seed_access",
+                        FROM_SLOT="source", SOURCE_HOST="ostrich", REQUESTED="cassowary",
+                        EXPLICIT="1", DENIED="cassowary")
+    assert result.returncode != 0
+    assert "required source WIP seed lease unavailable" in result.stderr
+    assert trace == ["request cassowary"]
+
+
+@pytest.mark.parametrize("record", ["", "cassowary extra", "../cassowary", "-bad"])
+@pytest.mark.parametrize("clone", [True, False])
+def test_invalid_record_rejected_before_any_lease_or_remote_contact(fixture, record, clone):
+    slot = "source" if clone else "target"
+    root = Path(fixture[0]["STATE"]) / "slots" / slot
+    root.mkdir(parents=True)
+    (root / "seed-host").write_text(record + "\n")
+    args = {"FROM_SLOT": "source"} if clone else {"ROLE": "coordinator", "SPARK_LEG": "0"}
+    result, trace = run(fixture, "wip_prepare_seed_access", **args)
+    assert result.returncode != 0
+    assert not trace
+
+
 def test_legacy_clone_probes_only_granted_candidates(fixture):
     result, trace = run(fixture, r'''
 wip_prepare_seed_access
@@ -224,6 +281,9 @@ def test_first_seed_host_access_precedes_all_remote_preparation():
     assert flow.index("wip_build_resource_release") < flow.index("wip_distribute_sealed_expert")
     distribution = WIP[WIP.index("wip_distribute_lan_seed() ("):WIP.index("wip_distribute_sealed_expert() (")]
     assert "ssh " not in distribution and "resource exec --locks" in distribution
+    assert all(signal in distribution for signal in ("TERM", "INT", "HUP"))
+    child = WIP[WIP.index("wip_distribute_lan_child() ("):WIP.index("wip_distribute_lan_seed() (")]
+    assert "timeout --kill-after=2 30 ssh -o BatchMode=yes -o ConnectTimeout=10" in child
 
 
 def test_cpu_seed_container_uses_no_cdi_and_refuses_unverified_legacy():
@@ -243,6 +303,7 @@ cpu_only="$1"
             assert "nvidia.com/gpu=all" in result.stdout
     check = WIP[WIP.index("if docker container inspect \"$container\" >/dev/null 2>&1; then", WIP.index("cpu_only=\"${15:?")):]
     assert check.index("io.cuteafd.wip-cpu-seed") < check.index('|| docker start "$container"')
+    assert "--seed $(hostname -s) --role expert --refresh-containers" in check
 
 
 @pytest.mark.parametrize("denied,failing", [(True, False), (False, True), (False, False)])
@@ -259,6 +320,7 @@ wip_distribute_sealed_expert
                         FAIL_TRANSFER="1" if failing else "0")
     assert (result.returncode == 0) == (not denied and not failing), result.stderr
     assert trace[0] == "request-exec cassowary,rhea,sparks"
+    assert not list(fixture[2].glob("cuteafd-wip-distribute.*"))
     if denied:
         assert len(trace) == 1
     else:
