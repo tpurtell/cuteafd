@@ -133,6 +133,7 @@ pub(super) struct Step5Backend<'e, 'a> {
     inputs: &'e Inputs<'a>,
     profile: RefCell<[f64; 2]>,
     rows: usize,
+    decode_budget: usize,
     context: usize,
     sequences: usize,
     library: &'a NativeLibrary,
@@ -187,8 +188,19 @@ impl<'e, 'a> Step5Backend<'e, 'a> {
             _ => anyhow::bail!("CUTEAFD_DIAG_STEP5_FAIL_VERIFY_ONCE must be unset or 1"),
         };
         Ok(Self { state: BackendState::new(fail_verify_once), execution, ranks, embedding, inputs,
-            profile: RefCell::new([0.0; 2]), rows, context, sequences, library, mtp: None,
+            profile: RefCell::new([0.0; 2]), rows,
+            decode_budget: super::live_rows::decode_rows(rows), context, sequences, library, mtp: None,
             prefill: (rows, 1), depth: None, packed_row_cap: None, admitted_host: None, vision: None, bms: None })
+    }
+
+    /// Scheduling budget only: the resident m64 owners stay at the compiled
+    /// envelope. The public planner must have validated this budget before
+    /// backend initialization; no M128 serving is enabled here.
+    pub(super) fn with_decode_budget(mut self, budget: usize) -> Result<Self> {
+        ensure!(budget >= self.sequences && budget <= self.decode_budget,
+            "Step-5 verify-row budget outside admitted scheduler span");
+        self.decode_budget = budget;
+        Ok(self)
     }
 
     /// The BMS seal of BMS CSA pages; every rank's cache must hold its BMS storage. BMS pages
@@ -537,7 +549,7 @@ impl<'e, 'a> Backend<'a> for Step5Backend<'e, 'a> {
             slots: self.sequences,
             // A call is the slots' units.
             prefill_rows: self.depth.as_ref().map_or(self.rows, |depth| depth.call_rows().min(self.rows)),
-            decode_rows: self.rows.min(64),
+            decode_rows: self.decode_budget,
              }
     }
     fn message_starts(&self) -> &[&str] { &["<|im_start|>"] }

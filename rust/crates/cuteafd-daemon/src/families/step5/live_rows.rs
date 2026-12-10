@@ -44,7 +44,7 @@ pub(super) const TAIL_CAPTURE_POLICY: BucketedTailCapturePolicy =
 
 /// Widest Step-5 decode/verify step (`backend` scores `rows.min(64)`); wider
 /// steps keep exact-row keys.
-pub(super) const DECODE_ROWS: usize = 64;
+pub(super) const DECODE_ROWS: usize = cuteafd_loader::plan::families::step5::decode::DecodeCapacity::M64.rows();
 
 /// Device bytes of the per-rank step header plane (16-byte `DecodeStepHeader`,
 /// floored to the staging region granularity).
@@ -59,7 +59,9 @@ pub(super) fn effective_mode(requested: DecodeGraphBuckets, qualified: bool) -> 
 }
 
 /// The decode width a lane admitted to `rows` buckets within.
-pub(super) fn decode_rows(rows: usize) -> usize { rows.min(DECODE_ROWS) }
+pub(super) fn decode_rows(rows: usize) -> usize {
+    cuteafd_loader::plan::families::step5::decode::DecodeCapacity::M64.owner_rows(rows)
+}
 
 /// The rungs a lane admitted to `max_rows` captures: the shared rungs below
 /// `max_rows`, then `max_rows` itself, where `zero_waste_row_bucket` clamps.
@@ -143,6 +145,12 @@ pub(super) fn missing_abi(library: &cuteafd_ffi::NativeLibrary) -> Vec<String> {
 /// falls back to exact-row graphs instead of failing.
 pub(super) fn resolve(requested: DecodeGraphBuckets, qualified: bool, use_graphs: bool, max_rows: usize,
     requirements: impl FnOnce() -> LiveDecodeRequirements, thresholds: &[ProjectionThreshold]) -> Result<bool> {
+    let capacity = cuteafd_loader::plan::families::step5::decode::DecodeCapacity::for_rows(max_rows)?;
+    if !capacity.qualified_buckets() {
+        ensure!(requested != DecodeGraphBuckets::On,
+            "Step-5 wide decode graph buckets are unqualified; use exact-row graphs");
+        return Ok(false);
+    }
     let mode = effective_mode(requested, qualified);
     if mode != requested {
         tracing::info!(family = FAMILY, ?requested, "decode graph buckets: auto keeps exact-row graphs until Step-5 qualifies");
@@ -261,6 +269,19 @@ mod tests {
     use super::*;
 
     fn ready() -> LiveDecodeRequirements { LiveDecodeRequirements::checked(Vec::new(), Vec::new()) }
+
+    #[test]
+    fn step5_cpu_decode_wide_buckets_fail_closed() -> Result<()> {
+        for rows in [65, 96, 128] {
+            for mode in [DecodeGraphBuckets::Auto, DecodeGraphBuckets::Off] {
+                assert!(!resolve(mode, QUALIFIED, true, rows, || panic!("wide must not probe live programs"), &[])?);
+            }
+            assert!(resolve(DecodeGraphBuckets::On, QUALIFIED, true, rows,
+                || panic!("wide must not probe live programs"), &[]).is_err());
+            assert_eq!(graph_rows(None, rows), rows);
+        }
+        Ok(())
+    }
 
     #[test]
     fn graph_rows_round_up_inside_the_decode_width_only() {

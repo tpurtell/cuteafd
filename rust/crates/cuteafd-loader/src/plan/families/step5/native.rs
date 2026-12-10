@@ -65,6 +65,52 @@ pub struct NativeSelection {
     pub resolved: crate::placement::planner::native_attention::NativePrograms,
 }
 
+/// Private m128 phase selection. Weight requirements are shared with the
+/// prefill selection; only executable identity changes (and never with the
+/// active row count). Not reachable from public serve/planner until wide
+/// workspace, transport and parity qualification is complete.
+#[derive(Debug, Clone)]
+pub struct WideNativeSelection {
+    pub prefill: NativeSelection,
+    pub decode: crate::placement::planner::native_attention::NativePrograms,
+}
+
+impl WideNativeSelection {
+    pub const DECODE_ROWS: usize = super::decode::DecodeCapacity::M128.rows();
+
+    /// No drafter or bucketed graph inheritance at this stage. The decode
+    /// envelope includes the full vocabulary head: the ordinary prefill/scoring
+    /// head still uses its independent m64 tile.
+    pub fn resolve(contract: &CoordinatorContract, cfg: &Config, ranks: usize,
+        prefill_rows: usize, manifest: &crate::placement::inventory::ProgramsManifest) -> Result<Self> {
+        let prefill = NativeSelection::resolve(contract, cfg, ranks, 0, prefill_rows, Some(manifest))?;
+        ensure!(prefill.requirements.iter().any(|request| request.layout.fp8),
+            "Step-5 private wide projection inventory requires an FP8 target");
+        let requests = prefill.requirements.iter().map(|request|
+            crate::placement::planner::native_attention::NativeProgram {
+                layout: &request.layout, output: request.output
+            }).collect::<Vec<_>>();
+        let decode = crate::placement::planner::native_attention::NativePrograms::resolve_decode(
+            &requests, Self::DECODE_ROWS, Some(manifest))?;
+        ensure!(decode.fp8_scratch_bytes <= FP8_HEAD_SCRATCH_BYTES as u64,
+            "Step-5 wide native scratch owner differs from canonical scratch");
+        Ok(Self { prefill, decode })
+    }
+
+    pub fn augment_programs(&self, programs: &mut crate::placement::inventory::ProgramSet) {
+        self.prefill.augment_programs(programs);
+        programs.names.extend(self.decode.programs.iter().cloned());
+        programs.names.sort();
+        programs.names.dedup();
+    }
+
+    /// Validate a single shared rank weight layout for both phases. No
+    /// materialization or per-phase duplicate arena is implied.
+    pub fn validate_layout(&self, layout: &RankWeightLayout) -> Result<()> {
+        self.prefill.validate_layout(layout, self.prefill.rows)
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("Step-5 native owner {operand} differs from preweight selection: {detail}")]
 pub struct NativeOwnerMismatch {
@@ -386,12 +432,19 @@ pub fn rank_attention_bytes(cfg: &Config, ownership: &ExecutionOwnership, rank: 
 
 /// Bounded decode/verify head scratch, reused by streamed prefill scoring.
 pub fn head_rows(rows: usize) -> usize {
-    rows.min(64)
+    super::decode::DecodeCapacity::M64.owner_rows(rows)
 }
 
 pub fn head_planes(rows: usize) -> Result<[usize; 4]> {
+    head_planes_for_capacity(rows, super::decode::DecodeCapacity::M64)
+}
+
+/// Head rows are rounded only by the boot envelope, never the scheduler's
+/// requested count. Wide decode retains its entire canonical logits plane.
+pub fn head_planes_for_capacity(rows: usize, capacity: super::decode::DecodeCapacity) -> Result<[usize; 4]> {
     validate_span_rows(rows)?;
-    Ok([rows * H * 2, rows * H * 2, rows.min(64) * 128896 * 4, 4 << 20])
+    let owner = capacity.workspace_rows(rows);
+    Ok([owner * H * 2, owner * H * 2, capacity.owner_rows(rows) * 128896 * 4, 4 << 20])
 }
 
 /// Global RoPE positions, rebased KV positions, request ids, a bounded page
@@ -673,6 +726,16 @@ pub fn plane_bytes(planes: &[usize]) -> Result<u64> {
 
 /// One layer kind's attention region plus the shared FFN region.
 pub fn layer_workspace(unit: usize, span: usize, full: bool, heads: usize) -> Result<u64> {
+    layer_workspace_for_capacity(unit, span, full, heads, super::decode::DecodeCapacity::M64)
+}
+
+/// Local body owner prep; separate from transport, cache, and graph reserve.
+/// A narrow prefill unit cannot under-size a future M128 decode owner.
+pub fn layer_workspace_for_capacity(unit: usize, span: usize, full: bool, heads: usize,
+    capacity: super::decode::DecodeCapacity) -> Result<u64> {
+    ensure!(unit > 0 && unit <= span, "Step-5 local workspace unit/span geometry");
+    let unit = capacity.workspace_rows(unit);
+    let span = capacity.workspace_rows(span);
     attention_bytes(unit, full, heads)?.checked_add(ffn_region_bytes(unit, span)?)
         .context("Step-5 layer scratch overflow")
 }
