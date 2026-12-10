@@ -1891,6 +1891,12 @@ fn partial_reply_payload_is_two_aligned_regions_with_stride_zero() -> Result<()>
     let bf16_only = PartialReplyPlan { wide: PartialWire::Fp8, regions: vec![0; 2] };
     assert_eq!(bf16_only.payload(8, 4096)?.3, 2 * 8 * 8192);
     assert_eq!(PartialReplyPlan { wide: PartialWire::Fp8, regions: vec![1] }.payload(8, 4096)?.2, 8 * 4224);
+    // Row-scaled NVFP4: the NVFP4 record plus a 16-byte row scale; region 2 is FP8.
+    let row_scaled = PartialReplyPlan { wide: PartialWire::Nvfp4Row, regions: vec![1, 1, 2] };
+    assert_eq!(row_scaled.layout(8, 8192)?.bytes, [0, 2 * 8 * 4624, 8 * 8448]);
+    assert_eq!(PartialWire::from_u16(PartialWire::Nvfp4Row as u16)?, PartialWire::Nvfp4Row);
+    assert_eq!(Some(PartialWire::Nvfp4Row.record_bytes(8192)), cuteafd_core::nvfp4_row::record_bytes(8192));
+    assert!(PartialWire::from_u16(4).is_err());
     // A partial response has stride 0 and is never read per row.
     let mut response = ExpertProtocolV2Response::new_with_output_stride(42, 7, 13, 3, 4096, ExpertV2Dtype::Bf16,
         8192, ExpertProtocolV2Status::Ok, vec![0; 3 * 8192])?;

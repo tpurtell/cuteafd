@@ -175,6 +175,8 @@ const EXL3_ROUTE_POINTERS: &[&str] = &["source", "slots", "output"];
 const EXL3_PARTIAL_POINTERS: &[&str] = &["fc2", "svh", "ids", "expert_map", "row_map", "out"];
 
 /// Partial reply wire format emitted by an expert rank (`PartialWriter(8192, format)`).
+/// `Nvfp4` is the row-scaled record (`cuteafd_core::nvfp4_row`, SparkInfer `nvfp4r`):
+/// Ergo normalizes each expert after the reply, where plain NVFP4 crushes small rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PartialFormat {
     Bf16,
@@ -193,10 +195,19 @@ impl PartialFormat {
         }
     }
 
+    /// The record name in a program's manifest geometry.
+    pub const fn record(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::Nvfp4 => "nvfp4r",
+            Self::Fp8 => "fp8",
+        }
+    }
+
     pub const fn row_bytes(self) -> usize {
         match self {
             Self::Bf16 => HIDDEN * 2,
-            Self::Nvfp4 => HIDDEN / 2 + HIDDEN / 16,
+            Self::Nvfp4 => HIDDEN / 2 + HIDDEN / 16 + cuteafd_core::nvfp4_row::ROW_SCALE_BYTES,
             Self::Fp8 => HIDDEN + HIDDEN / 32,
         }
     }
@@ -601,8 +612,17 @@ pub struct Mxfp4Partials<'a> {
 }
 
 impl<'a> Mxfp4Partials<'a> {
+    /// The tiled MXFP4 epilogue stores each tile as it finishes, before the row maximum
+    /// that the row-scaled NVFP4 record needs is known. MXFP4 experts reply in BF16 or FP8.
+    pub fn require_writable(output: PartialFormat) -> Result<()> {
+        ensure!(output != PartialFormat::Nvfp4,
+            "Ergo MXFP4 experts have no NVFP4 partial reply; use SPARK_PREFILL_REPLY_FORMAT=fp8 or bf16");
+        Ok(())
+    }
+
     pub fn load(programs: &'a Programs<'a>, slice_width: usize, input: Mxfp4InputFormat,
         output: PartialFormat, max_rows: usize) -> Result<Self> {
+        Self::require_writable(output)?;
         let scratch_at_capacity = mxfp4_partials_scratch_bytes(slice_width, max_rows)?;
         let name = format!("ergo_mxfp4_{}_w{slice_width}_partials_{}", input.label(), output.label());
         let program = programs.program(&name, MXFP4_PARTIALS_POINTERS)?;
@@ -612,6 +632,7 @@ impl<'a> Mxfp4Partials<'a> {
 
     pub fn validate_manifest(spec: &ProgramSpec, slice_width: usize, input: Mxfp4InputFormat,
         output: PartialFormat, max_rows: usize) -> Result<()> {
+        Self::require_writable(output)?;
         let scratch_bytes = mxfp4_partials_scratch_bytes(slice_width, max_rows)?;
         let name = format!("ergo_mxfp4_{}_w{slice_width}_partials_{}", input.label(), output.label());
         check_program_abi(spec, &name, MXFP4_PARTIALS_POINTERS, b"ii")?;
@@ -633,7 +654,7 @@ impl<'a> Mxfp4Partials<'a> {
             ("activations", "a4"),
             ("activation", "relu2"),
             ("input_format", input.label()),
-            ("partial_format", output.label()),
+            ("partial_format", output.record()),
         ] {
             ensure!(g[key].as_str() == Some(expected), "{name}: geometry {key} differs");
         }
@@ -742,7 +763,7 @@ impl<'a> TpCombine<'a> {
         ensure!(
             g["width"].as_u64() == Some(HIDDEN as u64)
                 && g["topk"].as_u64() == Some(TOPK as u64)
-                && g["format"].as_str() == Some(format.label()),
+                && g["format"].as_str() == Some(format.record()),
             "{name}: geometry differs"
         );
         ensure_f64_approx(g["eps"].as_f64(), NORM_EPS, "eps", &name)?;
@@ -1879,7 +1900,7 @@ pub struct Exl3PartialBatch {
     pub out: Buffer,
 }
 
-/// Bound `ergo_exl3_partial_{bf16,nvfp4,fp8}` program converting F32 rank outputs
+/// Bound `ergo_exl3_partial_{bf16,nvfp4,fp8}` program (`nvfp4` writes the row-scaled record) converting F32 rank outputs
 /// (`[rows, topk, 8192]`) into unweighted packed/BF16 partial replies (`[region_rows, topk, record]`).
 pub struct Exl3Partial<'a> {
     program: Program<'a>,
@@ -1908,7 +1929,7 @@ impl<'a> Exl3Partial<'a> {
         ensure!(
             g["width"].as_u64() == Some(HIDDEN as u64)
                 && g["topk"].as_u64() == Some(TOPK as u64)
-                && g["format"].as_str() == Some(format.label())
+                && g["format"].as_str() == Some(format.record())
                 && g["rotated"].as_bool() == Some(false)
                 && g["row_bytes"].as_u64() == Some(format.row_bytes() as u64)
                 && spec.scratch.is_empty(),
@@ -1965,12 +1986,13 @@ impl<'a> Exl3Partial<'a> {
     }
 }
 
-fn parse_partial_format(label: &str) -> Result<PartialFormat> {
-    match label {
+/// The partial format of a manifest geometry's record name (`PartialFormat::record`).
+fn parse_partial_format(record: &str) -> Result<PartialFormat> {
+    match record {
         "bf16" => Ok(PartialFormat::Bf16),
-        "nvfp4" => Ok(PartialFormat::Nvfp4),
+        "nvfp4r" => Ok(PartialFormat::Nvfp4),
         "fp8" => Ok(PartialFormat::Fp8),
-        other => anyhow::bail!("unsupported Ergo partial format {other}"),
+        other => anyhow::bail!("unsupported Ergo partial record {other}"),
     }
 }
 
@@ -2374,7 +2396,7 @@ mod tests {
         let cap = 2048usize;
         let scratch = mxfp4_partials_scratch_bytes(width, cap).unwrap();
         let spec = ProgramSpec {
-            name: format!("ergo_mxfp4_fp8_w{width}_partials_nvfp4"),
+            name: format!("ergo_mxfp4_fp8_w{width}_partials_fp8"),
             pointers: MXFP4_PARTIALS_POINTERS.iter().map(|s| s.to_string()).collect(),
             scalar_kinds: b"ii".to_vec(),
             scratch: [("scratch".into(), scratch as u64)].into(),
@@ -2390,12 +2412,16 @@ mod tests {
                 "activations": "a4",
                 "activation": "relu2",
                 "input_format": "fp8",
-                "partial_format": "nvfp4",
-                "row_bytes": 4608,
+                "partial_format": "fp8",
+                "row_bytes": 8448,
             }),
         };
-        Mxfp4Partials::validate_manifest(&spec, width, Mxfp4InputFormat::Fp8, PartialFormat::Nvfp4, cap).unwrap();
-        assert!(Mxfp4Partials::validate_manifest(&spec, 704, Mxfp4InputFormat::Fp8, PartialFormat::Nvfp4, cap).is_err());
+        Mxfp4Partials::validate_manifest(&spec, width, Mxfp4InputFormat::Fp8, PartialFormat::Fp8, cap).unwrap();
+        assert!(Mxfp4Partials::validate_manifest(&spec, 704, Mxfp4InputFormat::Fp8, PartialFormat::Fp8, cap).is_err());
+        // The tiled epilogue cannot write the row-scaled NVFP4 record.
+        let refused = Mxfp4Partials::validate_manifest(&spec, width, Mxfp4InputFormat::Fp8, PartialFormat::Nvfp4, cap);
+        assert!(refused.unwrap_err().to_string().contains("no NVFP4 partial reply"));
+        assert_eq!((PartialFormat::Nvfp4.row_bytes(), PartialFormat::Nvfp4.record()), (4624, "nvfp4r"));
 
         // down_scale has width/32 = 21 columns (odd), so its row stride is 1-byte aligned.
         let mut cursor = 1usize << 20;
@@ -2563,7 +2589,7 @@ mod tests {
                 geometry: serde_json::json!({
                     "width": HIDDEN,
                     "topk": TOPK,
-                    "format": fmt.label(),
+                    "format": fmt.record(),
                     "eps": NORM_EPS,
                 }),
             };
@@ -2578,7 +2604,7 @@ mod tests {
                 geometry: serde_json::json!({
                     "width": HIDDEN,
                     "topk": TOPK,
-                    "format": fmt.label(),
+                    "format": fmt.record(),
                     "rotated": false,
                     "row_bytes": fmt.row_bytes(),
                 }),
@@ -2747,7 +2773,7 @@ mod tests {
             ],
             "scratch_bytes_at_capacity": {},
             "capacity_rows": 4096,
-            "geometry": { "width": HIDDEN, "topk": TOPK, "format": "nvfp4", "eps": NORM_EPS },
+            "geometry": { "width": HIDDEN, "topk": TOPK, "format": "nvfp4r", "eps": NORM_EPS },
         });
         let spec = spec_from_entry(&entry);
         validate_entry(&spec, &entry).unwrap();
