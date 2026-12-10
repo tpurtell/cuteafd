@@ -320,8 +320,11 @@ def test_placement_worker_admission_refuses_all_compile_entrypoints_before_stagi
     monkeypatch.setattr(publisher, 'placement_memory_available', lambda: 0)
     monkeypatch.setattr(publisher.compare, 'load_file', lambda *args: publisher)
     dest, stage = tmp_path / 'output', tmp_path / 'staging'
+    monkeypatch.delenv('PEERSWARM_PLACEMENT_ADMISSION', raising=False)
+    with pytest.raises(ValueError, match='admitted CPU'):
+        publisher.publish(dest, stage, 30, 8)
+    assert not dest.exists() and not stage.exists()
     for action in (
-        lambda: publisher.publish(dest, stage, 30, 8),
         lambda: publisher.stage_target_candidate(stage, 30, 8),
         lambda: publisher.compare.v4_placement_inputs(dest, stage, 30, 8),
     ):
@@ -330,7 +333,7 @@ def test_placement_worker_admission_refuses_all_compile_entrypoints_before_stagi
         assert not dest.exists() and not stage.exists()
 
 
-@pytest.mark.parametrize('mode,expected_workers', [('all', 3), ('v4', 3), ('target', 2)])
+@pytest.mark.parametrize('mode,expected_workers', [('all', 2), ('v4', 3), ('target', 2)])
 def test_placement_compile_entrypoint_uses_admitted_pool(tmp_path, monkeypatch, mode, expected_workers):
     from types import SimpleNamespace
 
@@ -347,6 +350,14 @@ def test_placement_compile_entrypoint_uses_admitted_pool(tmp_path, monkeypatch, 
                         publisher if name == 'v4_publication_records' else SimpleNamespace(check_path=lambda p: None))
     if mode == 'all':
         monkeypatch.setattr(publisher, 'export_jobs', lambda: [('programs', 'exporter', ['--geometry', 'test'])])
+        monkeypatch.setenv('CUDA_VISIBLE_DEVICES', '')
+        G = 1024**3
+        receipt = publisher.placement_host_plan(128*G, 128*G, 2, 16)
+        monkeypatch.setenv('PEERSWARM_PLACEMENT_ADMISSION', json.dumps(receipt))
+        monkeypatch.setattr(publisher, 'placement_container_limits', lambda: 68*G)
+        publisher.sys.path.insert(0, str(ROOT / 'python/tools/lib'))
+        import allocatable_memory
+        monkeypatch.setattr(allocatable_memory, 'host_allocatable_memory', lambda: 64*G)
 
     class PoolObserved(Exception):
         pass
@@ -376,6 +387,7 @@ def test_placement_metadata_only_commands_need_no_memory_admission(tmp_path, mon
     def no_compilation():
         pytest.fail('metadata-only invocation unexpectedly measured compiler memory')
     monkeypatch.setattr(publisher, 'placement_memory_available', no_compilation)
+    monkeypatch.setattr(publisher, 'admitted_placement_workers', lambda _: no_compilation())
     jobs = tmp_path / 'placement-jobs.json'
     monkeypatch.setattr(publisher, 'JOBS', jobs)
     monkeypatch.setattr(publisher, 'derived_jobs', lambda: {'all': []})
