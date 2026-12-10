@@ -17,7 +17,7 @@ import sys
 import time
 
 from fidelity_windows import canonical
-from . import sources, text
+from . import sources, text, init_telemetry
 
 FIXTURE_SHA = "f277fa3aed3fbef28a0aa626105f4c2854065428ea0a1ff1aa61002bb9fa05d5"
 PROMPT_SHA = "154a5180860eaa54ebc3ac792a1e090ad6ea3fcb8e60a03b8669b92ea66f0bd7"
@@ -168,7 +168,12 @@ class Artifact:
         try:
             yield
         except BaseException as e:
-            self.emit("error", phase, sid, error_type=type(e).__name__, elapsed_ns=time.monotonic_ns()-start, **fields)
+            try:
+                self.emit("error", phase, sid, error_type=type(e).__name__, elapsed_ns=time.monotonic_ns()-start, **fields)
+            except BaseException:
+                # Never replace the actual model/initialization failure with a
+                # secondary diagnostic receipt error.
+                pass
             raise
         else:
             self.emit("end", phase, sid, elapsed_ns=time.monotonic_ns()-start, **fields)
@@ -190,6 +195,67 @@ class Artifact:
         self.rows[key] = info
         self.write("rows.jsonl", canonical(info)+b"\n", append=True)
         return row
+
+
+def loaded_cuda():
+    """Return only an already imported torch module's CUDA interface."""
+    torch = sys.modules.get("torch")
+    return getattr(torch, "cuda", None) if torch is not None else None
+
+
+class InitObservation:
+    """Passive, mandatory init telemetry for this diagnostic only.
+
+    Use the reviewed init probe's state-gated getters, never its explicit
+    context/rotary runner. All frames go through the existing artifact cap.
+    """
+    def __init__(self, artifact, *, host=init_telemetry.host_snapshot, cuda=loaded_cuda,
+                 owner=None):
+        self.artifact = artifact
+        self.host, self.cuda, self.owner = host, cuda, owner
+        self.last = None
+        self.complete = False
+        self.owner_attempted = False
+
+    def emit(self, point, **fields):
+        self.artifact.emit("record", "init_telemetry", self.artifact.next_id,
+                           init_point=point, **fields)
+        self.artifact.next_id += 1
+
+    def __call__(self, point):
+        # Read host and only an established-context CUDA snapshot. No import,
+        # init, discovery getters before context, sync, or allocation here.
+        h = self.host()
+        c = init_telemetry.cuda_snapshot(self.cuda())
+        self.emit(point, host=h, cuda=c, requested_device="cuda")
+        self.last = point
+        if point == "before_rotary" and self.owner is not None:
+            if self.owner_attempted:
+                raise ValueError("duplicate init owner observation")
+            self.owner_attempted = True
+            # The external query has its own possible driver side effects;
+            # skip it if context is not already established. Never force init.
+            if c["context_initialized"] is True:
+                self.emit("external_compute_apps", observation=init_telemetry.observed(self.owner))
+            else:
+                self.emit("external_compute_apps", observation={"value":None,
+                          "error":None,"reason":"context not established; skipped"})
+        if point == "greedy_init_end":
+            self.complete = True
+
+    def failure(self, error):
+        if self.complete:
+            return  # This is init telemetry, not a new per-forward observer.
+        # First record the actual failure before attempting optional getters.
+        try:
+            self.emit("init_error", after_point=self.last, error=init_telemetry.error_fields(error))
+        except BaseException:
+            pass
+        try:
+            self.emit("init_error_observation", host=self.host(),
+                      cuda=init_telemetry.cuda_snapshot(self.cuda()))
+        except BaseException:
+            pass
 
 
 @contextmanager
@@ -432,6 +498,8 @@ def main(argv=None):
     for name in ("snapshot", "lfs-lock", "runtime-lock", "prompts", "out"):
         p.add_argument("--"+name, type=Path, required=True)
     p.add_argument("--wall-seconds", type=int, required=True)
+    p.add_argument("--compute-apps",action="store_true",
+                   help="explicit opt-in one external owner snapshot after existing context establishment")
     a = p.parse_args(argv)
     if not 0 < a.wall_seconds <= 1740 or os.environ.get("HF_HUB_OFFLINE") != "1" or os.environ.get("TRANSFORMERS_OFFLINE") != "1":
         p.error("requires reviewed offline bounded diagnostic")
@@ -446,28 +514,42 @@ def main(argv=None):
     if os.environ.get("CUTEAFD_REFERENCE_IMAGE_SHA256") != plan["image_sha256"]:
         raise ValueError("prior image binding differs")
     artifact = Artifact(a.out)
+    telemetry = InitObservation(artifact, owner=init_telemetry.compute_apps if a.compute_apps else None)
     status = "incomplete"
     spec = inventory(16)
     try:
+        telemetry("native_tokenizer_begin")
         with artifact.span("native_tokenizer"):
             sources.verify_metadata(a.snapshot)
             render = ChatRenderer(load_tokenizer(a.snapshot, chat=True))
             prompt = bind_prompt(render.prompt(case["body"]), plan)
+        telemetry("native_tokenizer_end")
+        telemetry("family_init_begin")
         with artifact.span("family_init"):
             family = Family(a.snapshot, device="cuda", lfs_lock=a.lfs_lock, lfs_sha=hashes["lfs-lock.json"],
-                            runtime_lock=a.runtime_lock, runtime_sha=hashes["runtime-lock.json"], trace=artifact)
+                            runtime_lock=a.runtime_lock, runtime_sha=hashes["runtime-lock.json"], trace=artifact,
+                            init_observer=telemetry)
             if (family.config.ngram_size-1)*family.config.heads_per_ngram != 16:
                 raise ValueError("pinned PLE head inventory differs")
+        telemetry("family_init_end")
+        telemetry("greedy_init_begin")
         with artifact.span("greedy_init"):
             driver = text.CachedGreedy(family)
+        telemetry("greedy_init_end")
         artifact.write("binding.json", canonical({"schema":SCHEMA, "diagnostic_only":True, "fixture_sha256":FIXTURE_SHA,
                        "localization_source_sha256":sources.sha256(__file__),
+                       "init_telemetry_sha256":sources.sha256(init_telemetry.__file__),
+                       "init_telemetry_required":True,
                        "runtime":text.runtime_binding(family,"cuda"), "prefix_sha256":digest(prompt),
                        "point_inventory":{k:vars(v) for k,v in spec.items()}})+b"\n")
         status = run_fixed(driver,prompt,artifact,spec,deadline)
     except BaseException as error:
         status = "strict_parity_failure" if str(error) == "cached/replay F32 generated-token parity failed" else "incomplete"
-        artifact.emit("error","terminal",artifact.next_id,error_type=type(error).__name__)
+        telemetry.failure(error)
+        try:
+            artifact.emit("error","terminal",artifact.next_id,error_type=type(error).__name__)
+        except BaseException:
+            pass
         raise
     finally:
         # Missing observations are explicit and can never qualify the pilot;

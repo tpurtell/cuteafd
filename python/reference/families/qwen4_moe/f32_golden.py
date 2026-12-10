@@ -24,22 +24,33 @@ class Family:
     name = "qwen4_moe"
     compare_official_head = True
 
-    def __init__(self, snapshot, *, device, lfs_lock, lfs_sha, runtime_lock, runtime_sha, trace=None):
+    def __init__(self, snapshot, *, device, lfs_lock, lfs_sha, runtime_lock, runtime_sha, trace=None,
+                 init_observer=None):
         self.snapshot = Path(snapshot)
         self.device = device
         self.trace = trace if trace is not None else PhaseTrace()
+        # Optional diagnostic observer only. No observation or state change in
+        # existing scoring/generation callers; never ask it to create context.
+        def mark(point):
+            if init_observer is not None:
+                init_observer(point)
         with self.trace.span("payload_verify"):
             actual = sources.verify_snapshot(self.snapshot, lfs_lock, lfs_sha, trace=self.trace)
+        mark("payload_verified")
         with self.trace.span("runtime_verify"):
             self.source = {**actual, **sources.verify_vendor(runtime_lock, runtime_sha)}
+        mark("runtime_verified")
         ledger = json.loads(Path(__file__).with_name("f32-cast-ledger.json").read_bytes())
         if (ledger["modeling_sha256"] != self.source["modeling_qwen4_moe_sha256"]
                 or not ledger["casts"] or any(row["output"] == "review required" for row in ledger["casts"])):
             raise ValueError("vendor F32 cast ledger differs")
         import torch
+        mark("before_f32_configure")
         self.configure()
+        mark("after_f32_configure")
         from transformers.models.qwen4_moe import modeling_qwen4_moe as reference
         from transformers.models.qwen4_moe.configuration_qwen4_moe import Qwen4MoeTextConfig
+        mark("vendor_imported")
         self.reference = reference
         self.config = Qwen4MoeTextConfig(**json.loads((self.snapshot / "config.json").read_bytes())["text_config"])
         self.config._attn_implementation = "eager"
@@ -54,8 +65,10 @@ class Family:
         self.trace.checkpoint = self.checkpoint
         self.outer = None
         self.qualified_source, self.gates = None, None
+        mark("before_rotary")
         with torch.device(device):
             self.rotary = reference.Qwen4MoeTextRotaryEmbedding(self.config)
+        mark("after_rotary")
         with self.trace.span("layer_plan_all"):
             self.check_all()
 
