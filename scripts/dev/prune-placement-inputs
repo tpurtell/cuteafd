@@ -36,8 +36,6 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import fcntl
-import importlib.machinery
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -49,19 +47,12 @@ import time
 STORES = ('placement-inputs', 'v4-placement-inputs')
 LINK_DIRECTORIES = ('', 'by-key')
 REPOSITORY = 'tpurtell/cuteafd'
-HERE = Path(__file__).resolve().parent
+_REPO = Path(__file__).resolve().parents[2]
+_SCRIPTS_LIB = str(_REPO / 'scripts/lib')
+if _SCRIPTS_LIB not in sys.path:
+    sys.path.insert(0, _SCRIPTS_LIB)
 
-
-def _cache_gc():
-    loader = importlib.machinery.SourceFileLoader('cuteafd_cache_gc', str(HERE / 'cache-gc'))
-    spec = importlib.util.spec_from_loader('cuteafd_cache_gc', loader)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules.setdefault('cuteafd_cache_gc', module)
-    loader.exec_module(module)
-    return module
-
-
-GC = _cache_gc()
+import cache_gc_host_agent as GC  # noqa: E402
 
 
 @dataclass
@@ -280,10 +271,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--delete', action='store_true', help='delete the listed publications (default: dry run)')
     parser.add_argument('--keep-newest', type=int, default=10, help='newest publications kept per store (default 10)')
-    _repo = Path(__file__).resolve().parents[2]
-    sys.path.insert(0, str(_repo / 'scripts/lib'))
     import cuteafd_paths
-    parser.add_argument('--root', type=Path, default=cuteafd_paths.cache_root(_repo))
+    parser.add_argument('--root', type=Path, default=cuteafd_paths.cache_root(_REPO))
     parser.add_argument('--verbose', action='store_true', help='also list kept publications and why')
     args = parser.parse_args(argv)
     if args.keep_newest < 0:

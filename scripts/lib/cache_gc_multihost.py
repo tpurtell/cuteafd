@@ -88,6 +88,7 @@ query($owner: String!, $name: String!, $after: String) {
         number headRefOid
         commits(last: 250) { totalCount nodes { commit { oid } } }
         timelineItems(itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT], last: 100) {
+          totalCount
           nodes { ... on HeadRefForcePushedEvent { beforeCommit { oid } afterCommit { oid } } }
         }
       }
@@ -119,6 +120,7 @@ class ClusterInventory:
     sparks: list[str]
     resource_hosts: dict[str, list[str]]
     host_shared_lock: dict[str, str]
+    host_exclusive_build_lock: dict[str, str] = field(default_factory=dict)
     resource_capacities: dict[str, int] = field(default_factory=dict)
     pressure_checked_resources: set[str] = field(default_factory=set)
     serving_exclusive_resources: set[str] = field(default_factory=set)
@@ -140,6 +142,7 @@ class LeaseGrant:
     acquired: bool
     lock: str
     ticket_seq: int | None = None
+    exclusive: bool = False
     status: str = 'ok'  # 'ok' | 'skipped' | 'error'
     skip_reason: str = ''
     detail: str = ''
@@ -285,8 +288,22 @@ def load_cluster_inventory(config_path: Path) -> ClusterInventory:
         if rname == 'sparks' or (mapped_hosts and set(mapped_hosts).issubset(spark_set)):
             serving_exclusive_resources.add(rname)
 
-    # Derive canonical non-exclusive shared PeerSwarm resource lock per host (I7).
+    # Derive canonical non-exclusive shared PeerSwarm resource lock per host (I7)
+    # and canonical exclusive build lock(s) per host for Phase 3 build-caches/all --apply (I-B).
+    raw_order = [str(r) for r in (resources_cfg.get('order') or [])]
+    order_index = {r: idx for idx, r in enumerate(raw_order)}
+
+    def _canonical_lock_order(names: list[str]) -> list[str]:
+        unique: list[str] = []
+        seen_names: set[str] = set()
+        for n in names:
+            if n not in seen_names:
+                seen_names.add(n)
+                unique.append(n)
+        return sorted(unique, key=lambda r: (order_index.get(r, len(order_index)), r))
+
     host_shared_lock: dict[str, str] = {}
+    host_exclusive_build_lock: dict[str, str] = {}
     for hname in host_order:
         if hname == coordinator_host:
             if 'build' in defs:
@@ -295,17 +312,29 @@ def load_cluster_inventory(config_path: Path) -> ClusterInventory:
                 host_shared_lock[hname] = 'cpu-gate'
             elif local_resources:
                 host_shared_lock[hname] = local_resources[0]
+            coord_build_locks = _canonical_lock_order([
+                r for r in local_resources
+                if r in BUILD_CACHE_BLOCKING_RESOURCES or r.endswith('-build')
+            ])
+            if coord_build_locks:
+                host_exclusive_build_lock[hname] = ','.join(coord_build_locks)
+            elif hname in host_shared_lock:
+                host_exclusive_build_lock[hname] = host_shared_lock[hname]
             continue
         mapped = ssh_host_resources.get(hname, [])
-        build_res = [r for r in mapped if r.endswith('-build')]
+        build_res = _canonical_lock_order([r for r in mapped if r.endswith('-build')])
         if build_res:
             host_shared_lock[hname] = build_res[0]
+            host_exclusive_build_lock[hname] = ','.join(build_res)
         elif hname in mapped:
             host_shared_lock[hname] = hname
+            host_exclusive_build_lock[hname] = hname
         elif hname in sparks and 'sparks' in defs:
             host_shared_lock[hname] = 'sparks'
+            host_exclusive_build_lock[hname] = 'sparks'
         elif mapped:
             host_shared_lock[hname] = mapped[0]
+            host_exclusive_build_lock[hname] = mapped[0]
 
     return ClusterInventory(
         repo_root=repo_root,
@@ -317,6 +346,7 @@ def load_cluster_inventory(config_path: Path) -> ClusterInventory:
         sparks=sparks,
         resource_hosts=resource_hosts,
         host_shared_lock=host_shared_lock,
+        host_exclusive_build_lock=host_exclusive_build_lock,
         resource_capacities=resource_capacities,
         pressure_checked_resources=pressure_checked_resources,
         serving_exclusive_resources=serving_exclusive_resources,
@@ -823,9 +853,10 @@ def acquire_peerswarm_host_lease(
     actor: str,
     max_run_secs: int,
     wait_secs: int = 0,
+    exclusive: bool = False,
     peerswarm_bin: str | None = None,
 ):
-    """Hold a non-exclusive shared PeerSwarm host lease for this host session (I7).
+    """Hold a PeerSwarm host lease for this host session (I7 shared; I-B --exclusive for Phase 3).
 
     Uses --wait 0 for standard locks (fail fast when busy/queued) and a short wait
     (PRESSURE_CHECK_WAIT_SECS = 8) for pressure_check=true locks like maxq-build.
@@ -834,6 +865,7 @@ def acquire_peerswarm_host_lease(
         yield LeaseGrant(
             acquired=False,
             lock='',
+            exclusive=exclusive,
             status='error',
             skip_reason='no_host_lock_configured',
             detail=f'no PeerSwarm resource lock configured for host {spec.name!r}',
@@ -845,6 +877,7 @@ def acquire_peerswarm_host_lease(
         yield LeaseGrant(
             acquired=False,
             lock=lock_name,
+            exclusive=exclusive,
             status='error',
             skip_reason='peerswarm_binary_missing',
             detail='peerswarm executable not found; refusing to run without host lease',
@@ -859,12 +892,15 @@ def acquire_peerswarm_host_lease(
         'resource', 'hold',
         '--root', str(inventory.repo_root),
         '--locks', lock_name,
+        *(['--exclusive'] if exclusive else []),
         '--wait', str(wait_val),
         '--max-run', str(max(60, int(max_run_secs))),
         '--owner', actor,
         '--task', f'cache-gc-{mode}',
         '--ready-file', str(ready_file),
     ]
+    busy_skip_reason = 'build_lock_busy' if exclusive else 'host_lease_unavailable'
+    lease_kind_label = 'exclusive build lock' if exclusive else 'shared host lease'
     proc = None
     try:
         try:
@@ -879,6 +915,7 @@ def acquire_peerswarm_host_lease(
             yield LeaseGrant(
                 acquired=False,
                 lock=lock_name,
+                exclusive=exclusive,
                 status='error',
                 skip_reason='lease_spawn_failed',
                 detail=f'failed spawning peerswarm resource hold: {error}',
@@ -904,6 +941,7 @@ def acquire_peerswarm_host_lease(
                 acquired=True,
                 lock=lock_name,
                 ticket_seq=int(seq) if seq is not None else None,
+                exclusive=exclusive,
                 status='ok',
             )
             return
@@ -917,12 +955,17 @@ def acquire_peerswarm_host_lease(
             except subprocess.TimeoutExpired:
                 proc.kill()
                 _, err_text = proc.communicate()
+            excl_flag = ' --exclusive' if exclusive else ''
             yield LeaseGrant(
                 acquired=False,
                 lock=lock_name,
+                exclusive=exclusive,
                 status='skipped',
-                skip_reason='host_lease_unavailable',
-                detail=f'peerswarm resource hold --locks {lock_name} --wait {wait_val} timed out: {(err_text or "").strip()}',
+                skip_reason=busy_skip_reason,
+                detail=(
+                    f'peerswarm resource hold --locks {lock_name}{excl_flag} --wait {wait_val} '
+                    f'timed out: {(err_text or "").strip()}'
+                ),
             )
             return
 
@@ -932,15 +975,17 @@ def acquire_peerswarm_host_lease(
             yield LeaseGrant(
                 acquired=False,
                 lock=lock_name,
+                exclusive=exclusive,
                 status='skipped',
-                skip_reason='host_lease_unavailable',
-                detail=f'shared host lease {lock_name!r} unavailable (--wait {wait_val}, exit {rc}): {err_text}',
+                skip_reason=busy_skip_reason,
+                detail=f'{lease_kind_label} {lock_name!r} unavailable (--wait {wait_val}, exit {rc}): {err_text}',
             )
             return
         if rc == 77:
             yield LeaseGrant(
                 acquired=False,
                 lock=lock_name,
+                exclusive=exclusive,
                 status='error',
                 skip_reason='nested_lock_refused',
                 detail=f'nested lock refused for {lock_name!r}: {err_text}',
@@ -949,6 +994,7 @@ def acquire_peerswarm_host_lease(
         yield LeaseGrant(
             acquired=False,
             lock=lock_name,
+            exclusive=exclusive,
             status='error',
             skip_reason='lease_acquisition_failed',
             detail=f'peerswarm resource hold --locks {lock_name} exited {rc}: {err_text}',
@@ -1101,7 +1147,10 @@ def query_open_pr_commits(repository: str = REPOSITORY) -> dict[str, int] | None
             if history['totalCount'] > len(history['nodes']):
                 return None
             oids = [pr['headRefOid'], *(item['commit']['oid'] for item in history['nodes'])]
-            for event in pr['timelineItems']['nodes']:
+            timeline = pr['timelineItems']
+            if timeline['totalCount'] > len(timeline['nodes']):
+                return None
+            for event in timeline['nodes']:
                 for side in ('beforeCommit', 'afterCommit'):
                     if event.get(side):
                         oids.append(event[side]['oid'])
@@ -2071,6 +2120,7 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
                             'referenced_by_current_placement_pmul', 'locked_', 'locked by active cpu-gate',
                             'in_use_by_process', 'live_driver_process', 'hard_protected',
                             'invalid_current_symlink', 'crosses_filesystem_mount', 'unreadable_user_procs',
+                            'noatime_mount_cannot_verify_usage', 'mount_options_unreadable',
                         ))
                         for r in rs
                     ):
@@ -2155,6 +2205,11 @@ def run_multihost_gc(
     if cleanup_class not in host_agent.CLEANUP_CLASSES:
         raise ConfigError(
             f'invalid --class {cleanup_class!r}: expected one of {", ".join(host_agent.CLEANUP_CLASSES)}'
+        )
+    if apply and cleanup_class in ('build-caches', 'all') and plan_in is None:
+        raise ConfigError(
+            f'--apply with --class {cleanup_class!r} requires --plan-in FILE '
+            '(generate and review a plan first with --plan --plan-out FILE)'
         )
     validated_session = validate_session_id(session_id)
 
@@ -2254,15 +2309,29 @@ def run_multihost_gc(
         )
     )
 
-    def _acquire_lease(spec: HostSpec, *, mode: str, max_run_secs: int):
-        lock_name = inventory.host_shared_lock.get(spec.name, '')
-        wait_secs = PRESSURE_CHECK_WAIT_SECS if lock_name in inventory.pressure_checked_resources else 0
+    def _acquire_lease(spec: HostSpec, *, mode: str, max_run_secs: int, exclusive: bool = False):
+        if exclusive:
+            lock_name = inventory.host_exclusive_build_lock.get(
+                spec.name, inventory.host_shared_lock.get(spec.name, ''),
+            )
+        else:
+            lock_name = inventory.host_shared_lock.get(spec.name, '')
+        lock_parts = [lk for lk in lock_name.split(',') if lk]
+        wait_secs = (
+            PRESSURE_CHECK_WAIT_SECS
+            if any(lk in inventory.pressure_checked_resources for lk in lock_parts)
+            else 0
+        )
         if lease_manager is not None:
-            return lease_manager(spec, lock_name, mode=mode, actor=actor_name, max_run_secs=max_run_secs)
+            return lease_manager(
+                spec, lock_name,
+                mode=mode, actor=actor_name, max_run_secs=max_run_secs, exclusive=exclusive,
+            )
         return acquire_peerswarm_host_lease(
             inventory, spec, lock_name,
             mode=mode, actor=actor_name, max_run_secs=max_run_secs,
             wait_secs=wait_secs,
+            exclusive=exclusive,
             peerswarm_bin=peerswarm_bin,
         )
 
@@ -2486,8 +2555,12 @@ def run_multihost_gc(
                     completed_hosts.append(spec.name)
                     continue
 
-                # Acquire shared PeerSwarm host lease (--wait 0) for the entire apply session on this host (I7).
-                with _acquire_lease(spec, mode='apply', max_run_secs=apply_timeout) as grant:
+                # Acquire PeerSwarm host lease for the entire apply session on this host:
+                # shared build slot for scraps (I7), exclusive host build lock(s) for build-caches/all (I-B).
+                apply_exclusive = cleanup_class in ('build-caches', 'all')
+                with _acquire_lease(
+                    spec, mode='apply', max_run_secs=apply_timeout, exclusive=apply_exclusive,
+                ) as grant:
                     if not grant.acquired:
                         res = _lease_unavailable_host_report(spec, grant)
                         host_results.append(res)
@@ -2530,17 +2603,22 @@ def run_multihost_gc(
                         expected_cache_root=expected_cr,
                     )
                     if not json_output:
+                        excl_note = ', exclusive=True' if grant.exclusive else ''
                         host_agent.log(
                             f'[apply] host={spec.name} starting '
                             f'(approved_containers={len(approved_cids)}, approved_paths={len(approved_paths)}, '
-                            f'lock={grant.lock}, timeout={apply_timeout}s)'
+                            f'lock={grant.lock}{excl_note}, timeout={apply_timeout}s)'
                         )
                     if spec.is_local:
                         apply_res = exec_local(apply_payload, apply_timeout)
                     else:
                         apply_res = exec_remote(spec.name, apply_payload, apply_timeout)
                     apply_res['active_peerswarm_jobs'] = fresh_liveness.active_jobs_by_host.get(spec.name, [])
-                    apply_res['host_lease'] = {'lock': grant.lock, 'ticket_seq': grant.ticket_seq}
+                    apply_res['host_lease'] = {
+                        'lock': grant.lock,
+                        'ticket_seq': grant.ticket_seq,
+                        'exclusive': grant.exclusive,
+                    }
                     host_results.append(apply_res)
                     # B1: Immediately flush + fsync this host's audit rows BEFORE moving to the next host!
                     _append_host_audit_fsync(

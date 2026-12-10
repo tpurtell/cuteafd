@@ -369,7 +369,7 @@ def _known_unreadable_process(argv, comm):
 
 def assert_unused(paths):
     """Reuse the repository's process/container scanner, failing closed on gaps."""
-    script = Path(__file__).resolve().parents[2] / 'scripts/dev/cache-gc'
+    script = Path(__file__).resolve().parents[2] / 'scripts/lib/cache_gc_host_agent.py'
     loader = importlib.machinery.SourceFileLoader('_inkling2_cache_gc', str(script))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     gc = importlib.util.module_from_spec(spec)

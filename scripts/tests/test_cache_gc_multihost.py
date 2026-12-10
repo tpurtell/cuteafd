@@ -15,6 +15,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 
@@ -38,6 +39,9 @@ SAMPLE_PEERSWARM_TOML = textwrap.dedent("""\
     state_dir = "peerswarm.state"
     coordinator_host = "raptor"
 
+    [resources]
+    order = ["sparks", "gpu0", "gpu1", "rhea", "moa", "kakapo", "cassowary", "maxq", "maxq-build", "build", "export-mem", "cpu-gate"]
+
     [resources.definitions.sparks]
     capacity = 1
 
@@ -49,6 +53,9 @@ SAMPLE_PEERSWARM_TOML = textwrap.dedent("""\
 
     [resources.definitions.export-mem]
     capacity = 1
+
+    [resources.definitions.cpu-gate]
+    capacity = 3
 
     [resources.definitions.kakapo]
     capacity = 3
@@ -233,6 +240,8 @@ def _make_fake_peerswarm(
             return default
 
         lock = opt('--locks')
+        locks = [x for x in lock.split(',') if x]
+        req_excl = '--exclusive' in args
         ready = opt('--ready-file')
         owner = opt('--owner', 'test')
         task = opt('--task', 'cache-gc')
@@ -240,38 +249,40 @@ def _make_fake_peerswarm(
         if override is not None:
             sys.stderr.write(f'simulated peerswarm exit {{override}} for {{lock}}\\n')
             sys.exit(override)
-        if lock in set({busy_json}):
+        busy_set = set({busy_json})
+        if lock in busy_set or any(lk in busy_set for lk in locks):
             sys.stderr.write(f'lock {{lock}} busy (EXIT_WAIT_TIMEOUT=75)\\n')
             sys.exit(75)
 
         db_path = Path({str(db_path)!r})
         conn = sqlite3.connect(str(db_path), timeout=5.0)
         try:
-            # Fail wait if any held/queued exclusive ticket already covers this lock,
-            # or if a capacity-1 lock (sparks) is already held.
+            # Fail wait if any held/queued exclusive ticket already covers any requested lock,
+            # if requesting --exclusive while any slot is held/queued, or if sparks (cap 1) is held.
             rows = conn.execute(
                 "SELECT seq, resources_json, exclusive, state FROM resource_tickets WHERE state IN ('held','queued')"
             ).fetchall()
-            held_count = 0
+            sparks_held = 0
+            lock_set = set(locks)
             for seq, rjson, excl, st in rows:
                 try:
                     res_list = json.loads(rjson)
                 except ValueError:
                     continue
-                if lock in res_list:
-                    if excl:
-                        sys.stderr.write(f'exclusive ticket #{{seq}} ({{st}}) blocks {{lock}}\\n')
+                if lock_set & set(res_list):
+                    if excl or req_excl:
+                        sys.stderr.write(f'ticket #{{seq}} ({{st}}, excl={{excl}}) blocks {{lock}} (req_excl={{req_excl}})\\n')
                         sys.exit(75)
-                    if st == 'held':
-                        held_count += 1
-            if lock == 'sparks' and held_count >= 1:
+                    if st == 'held' and 'sparks' in lock_set and 'sparks' in res_list:
+                        sparks_held += 1
+            if 'sparks' in lock_set and sparks_held >= 1:
                 sys.stderr.write(f'sparks capacity 1 already held\\n')
                 sys.exit(75)
 
             cur = conn.execute(
                 "INSERT INTO resource_tickets (resources_json, exclusive, state, pid, owner, task, command) "
-                "VALUES (?, 0, 'held', ?, ?, ?, 'peerswarm resource hold')",
-                (json.dumps([lock]), os.getpid(), owner, task),
+                "VALUES (?, ?, 'held', ?, ?, ?, 'peerswarm resource hold')",
+                (json.dumps(locks), 1 if req_excl else 0, os.getpid(), owner, task),
             )
             seq = cur.lastrowid
             conn.commit()
@@ -287,7 +298,7 @@ def _make_fake_peerswarm(
         if ready:
             p = Path(ready)
             tmp = p.with_suffix('.tmp')
-            tmp.write_text(json.dumps({{'ticket_seq': seq, 'resources': [lock]}}), encoding='utf-8')
+            tmp.write_text(json.dumps({{'ticket_seq': seq, 'resources': locks}}), encoding='utf-8')
             os.replace(tmp, p)
 
         while not stop['flag']:
@@ -448,10 +459,8 @@ def _container_obj(
     }
 
 
-@pytest.fixture
-def cluster(tmp_path, monkeypatch):
-    """Build an isolated multi-host cluster fixture with stateful fake peerswarm CLI."""
-    repo = tmp_path / 'repo'
+def _build_cluster_at(base_dir: Path, monkeypatch) -> dict:
+    repo = base_dir / 'repo'
     repo.mkdir()
     cfg = repo / 'peerswarm.toml'
     cfg.write_text(SAMPLE_PEERSWARM_TOML, encoding='utf-8')
@@ -462,12 +471,12 @@ def cluster(tmp_path, monkeypatch):
     conn = _init_peerswarm_db(db_path)
     conn.close()
 
-    fake_ps = _make_fake_peerswarm(tmp_path / 'ps_bin', db_path)
+    fake_ps = _make_fake_peerswarm(base_dir / 'ps_bin', db_path)
     monkeypatch.setenv('PEERSWARM_BIN', str(fake_ps))
 
     remote_caches = {}
     for host in ('maxq', 'kakapo', 'cassowary', 'ostrich', 'dodo'):
-        rc = tmp_path / f'remote_{host}' / 'caches'
+        rc = base_dir / f'remote_{host}' / 'caches'
         rc.mkdir(parents=True)
         remote_caches[host] = rc
 
@@ -478,8 +487,28 @@ def cluster(tmp_path, monkeypatch):
         'raptor_cache': raptor_cache,
         'remote_caches': remote_caches,
         'peerswarm_bin': fake_ps,
-        'tmp': tmp_path,
+        'tmp': base_dir,
     }
+
+
+@pytest.fixture
+def cluster(tmp_path, monkeypatch):
+    """Build an isolated multi-host cluster fixture with stateful fake peerswarm CLI."""
+    return _build_cluster_at(tmp_path, monkeypatch)
+
+
+@pytest.fixture
+def relatime_cluster(tmp_path, monkeypatch):
+    """Isolated cluster fixture guaranteed to sit on a non-noatime mount (uses /dev/shm when /tmp is noatime)."""
+    if not agent._check_build_cache_mount_atime(tmp_path):
+        yield _build_cluster_at(tmp_path, monkeypatch)
+        return
+    shm = Path('/dev/shm')
+    if shm.is_dir() and not agent._check_build_cache_mount_atime(shm):
+        with tempfile.TemporaryDirectory(dir=str(shm), prefix='cuteafd-gc-relatime-') as td:
+            yield _build_cluster_at(Path(td), monkeypatch)
+            return
+    pytest.skip('no non-noatime writable test filesystem available (/tmp and /dev/shm are both noatime)')
 
 
 def test_host_inventory_and_group_expansion(cluster):
@@ -493,7 +522,7 @@ def test_host_inventory_and_group_expansion(cluster):
     assert [h.name for h in mh.resolve_hosts(inv, 'sparks')] == ['ostrich', 'dodo', 'emu', 'kiwi', 'rhea', 'moa']
     assert [h.name for h in mh.resolve_hosts(inv, 'local')] == ['raptor']
     assert [h.name for h in mh.resolve_hosts(inv, 'raptor,build-seeds,kakapo')] == ['raptor', 'kakapo', 'cassowary']
-    # Verify host->shared-lock mapping (I7)
+    # Verify host->shared-lock mapping (I7) and host->exclusive-build-lock mapping (I-B)
     assert inv.host_shared_lock['raptor'] == 'build'
     assert inv.host_shared_lock['maxq'] == 'maxq-build'
     assert inv.host_shared_lock['kakapo'] == 'kakapo'
@@ -501,6 +530,13 @@ def test_host_inventory_and_group_expansion(cluster):
     assert inv.host_shared_lock['rhea'] == 'rhea'
     assert inv.host_shared_lock['moa'] == 'moa'
     assert inv.host_shared_lock['ostrich'] == 'sparks'
+    assert inv.host_exclusive_build_lock['raptor'] == 'build,export-mem,cpu-gate'
+    assert inv.host_exclusive_build_lock['maxq'] == 'maxq-build'
+    assert inv.host_exclusive_build_lock['kakapo'] == 'kakapo'
+    assert inv.host_exclusive_build_lock['cassowary'] == 'cassowary'
+    assert inv.host_exclusive_build_lock['rhea'] == 'rhea'
+    assert inv.host_exclusive_build_lock['moa'] == 'moa'
+    assert inv.host_exclusive_build_lock['ostrich'] == 'sparks'
 
     with pytest.raises(mh.ConfigError, match='unknown host'):
         mh.resolve_hosts(inv, 'nonexistent-host')
@@ -2595,7 +2631,7 @@ def test_wip_sh_build_lock_and_instance_lock_protect_3h_builds(cluster):
         holder.wait(timeout=5)
 
 
-def test_cleanup_classes_scraps_vs_build_caches_vs_all_kache_and_ordering(cluster):
+def test_cleanup_classes_scraps_vs_build_caches_vs_all_kache_and_ordering(relatime_cluster):
     """Decision #205 + #17886 + Catch #6:
     - Default --class scraps NEVER touches kache/sccache/jit/export-cache AND emits applicable_classes;
     - --class build-caches reports no_kache_store cleanly on hosts without kache, blocks on active
@@ -2603,6 +2639,7 @@ def test_cleanup_classes_scraps_vs_build_caches_vs_all_kache_and_ordering(cluste
     - --class all executes scraps BEFORE build-caches so unlinked targets free kache hardlinks before
       `kache gc --max-age 24h --json` runs, never deletes kache/ dir directly, keeps empty dir caches,
       and fails closed when `kache gc` omits disk_bytes_reclaimed."""
+    cluster = relatime_cluster
     root = cluster['raptor_cache']
     kakapo_cache = cluster['remote_caches']['kakapo']
     arch = agent._host_arch()
@@ -2738,11 +2775,20 @@ def test_cleanup_classes_scraps_vs_build_caches_vs_all_kache_and_ordering(cluste
     conn.commit()
     conn.close()
 
-    # 4. --class all (--apply): MUST run scraps BEFORE build-caches so scrap_target is deleted BEFORE kache gc!
+    # 4. --class all (--apply --plan-in): MUST run scraps BEFORE build-caches so scrap_target is deleted BEFORE kache gc!
+    all_plan = cluster['tmp'] / 'all_plan.json'
+    ec_ap, rep_ap = mh.run_multihost_gc(
+        cache_root=root, config_path=cluster['config'], hosts_spec='local',
+        cleanup_class='all', apply=False, plan_out=all_plan,
+        now_utc=FIXED_NOW, pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+        systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+    )
+    assert ec_ap == 0, rep_ap
     kache_log.unlink(missing_ok=True)
     ec_all, rep_all = mh.run_multihost_gc(
         cache_root=root, config_path=cluster['config'], hosts_spec='local',
         cleanup_class='all', apply=True, actor='agy', session_id='mc-all-order-1',
+        plan_in=all_plan,
         now_utc=FIXED_NOW, pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
         systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
     )
@@ -2769,10 +2815,18 @@ def test_cleanup_classes_scraps_vs_build_caches_vs_all_kache_and_ordering(cluste
     assert fs_idx < kache_idx, intent_phases
 
     # 5. kache gc omitting disk_bytes_reclaimed fails closed (status='partial_error', exit=1)!
+    kache_plan = cluster['tmp'] / 'kache_badjson_plan.json'
+    ec_kp, _rep_kp = mh.run_multihost_gc(
+        cache_root=root, config_path=cluster['config'], hosts_spec='local',
+        cleanup_class='build-caches', apply=False, plan_out=kache_plan, now_utc=FIXED_NOW,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+        systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+    )
+    assert ec_kp == 0
     kache_mode_file.write_text('bad_json', encoding='utf-8')
     ec_badk, rep_badk = mh.run_multihost_gc(
         cache_root=root, config_path=cluster['config'], hosts_spec='local',
-        cleanup_class='build-caches', apply=True, actor='agy', now_utc=FIXED_NOW,
+        cleanup_class='build-caches', apply=True, actor='agy', plan_in=kache_plan, now_utc=FIXED_NOW,
         pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
         systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
     )
@@ -2798,12 +2852,13 @@ def test_cleanup_classes_scraps_vs_build_caches_vs_all_kache_and_ordering(cluste
         assert json.loads(proc.stdout)['cleanup_class'] == 'build-caches'
 
 
-def test_no_kache_reason_keys_local_apply_timeout_and_exclusive_hosts_api(cluster):
+def test_no_kache_reason_keys_local_apply_timeout_and_exclusive_hosts_api(relatime_cluster):
     """Locked #585 alignment (A7-A11):
     - --no-kache skips kache while still cleaning dir build caches + rejects --plan-in mismatch;
     - Every kept[] row carries structured reason_keys matching ^[a-z][a-z0-9_]{0,63}$ (incl. kache reasons);
     - Local raptor subprocess enforces --apply-timeout -> apply_timeout_deletions_unknown, exit 2;
     - Optional `peerswarm resource exclusive-hosts --json` merges in_use hosts & falls back cleanly."""
+    cluster = relatime_cluster
     root = cluster['raptor_cache']
     arch = agent._host_arch()
     _make_file(root / f'kache/{arch}/blob', content=b'k' * 4096)
@@ -2857,8 +2912,22 @@ def test_no_kache_reason_keys_local_apply_timeout_and_exclusive_hosts_api(cluste
             systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
         )
 
-    # Apply with --no-kache via CLI empties sccache while leaving kache completely untouched!
+    # Apply with --no-kache via CLI (with fresh --plan-in generated by CLI) empties sccache while leaving kache untouched!
     env = {**os.environ, 'PATH': f'{fake_dk.parent}:{os.environ["PATH"]}', 'PEERSWARM_BIN': str(cluster['peerswarm_bin'])}
+    cli_nk_plan = cluster['tmp'] / 'cli_no_kache_plan.json'
+    proc_plan = subprocess.run(
+        [
+            sys.executable, str(SCRIPT),
+            '--root', str(root),
+            '--peerswarm-config', str(cluster['config']),
+            '--peerswarm-db', str(cluster['db']),
+            '--hosts', 'local', '--no-placement-prune',
+            '--class', 'build-caches', '--no-kache',
+            '--plan', '--plan-out', str(cli_nk_plan), '--json',
+        ],
+        capture_output=True, text=True, env=env, timeout=60,
+    )
+    assert proc_plan.returncode == 0, proc_plan.stderr
     proc = subprocess.run(
         [
             sys.executable, str(SCRIPT),
@@ -2867,7 +2936,7 @@ def test_no_kache_reason_keys_local_apply_timeout_and_exclusive_hosts_api(cluste
             '--peerswarm-db', str(cluster['db']),
             '--hosts', 'local', '--no-placement-prune',
             '--class', 'build-caches', '--no-kache',
-            '--apply', '--actor', 'agy', '--json',
+            '--apply', '--plan-in', str(cli_nk_plan), '--actor', 'agy', '--json',
         ],
         capture_output=True, text=True, env=env, timeout=60,
     )
@@ -2957,3 +3026,576 @@ def test_no_kache_reason_keys_local_apply_timeout_and_exclusive_hosts_api(cluste
     assert 'kakapo' in liv.exclusive_hosts
     assert liv.exclusive_hosts['kakapo'][0].seq == 9901
     assert 'cassowary' not in liv.exclusive_hosts
+
+
+def test_build_cache_atime_readonly_hit_container_mount_and_live_process(relatime_cluster):
+    """Review #1808 I-A:
+    (a) Read-only-used build cache (old mtime, recent atime) is KEPT in plan AND Phase-3 recheck;
+        O_NOATIME traversal does not self-bump st_atime on a genuinely idle cache;
+    (c) A container mounting a build cache keeps it (in plan AND Phase-3 recheck);
+    (d) A live process with an open fd or cwd inside a build cache keeps it (in plan AND Phase-3 recheck)."""
+    cluster = relatime_cluster
+    root = cluster['raptor_cache']
+
+    # 1. export-cache: old mtime, recent atime (read-only hit -> MUST be KEPT).
+    exp_file = _make_file(root / 'export-cache/sub/kernel.cubin', age=OLD_TS)
+    _backdate_tree(root / 'export-cache', age=OLD_TS)
+    os.utime(exp_file, (FRESH_TS, OLD_TS), follow_symlinks=False)
+
+    # 2. jit: genuinely idle (old mtime AND old atime -> reclaimable).
+    jit_file = _make_file(root / 'jit/old/k.cubin', age=OLD_TS)
+    _backdate_tree(root / 'jit', age=OLD_TS)
+
+    # 3. sccache: idle timestamps, but bind-mounted by a container -> MUST be KEPT.
+    sc_file = _make_file(root / 'sccache/a/obj.o', age=OLD_TS)
+    _backdate_tree(root / 'sccache', age=OLD_TS)
+
+    # 4. cargo-home: idle timestamps, held open by a real live subprocess fd -> MUST be KEPT.
+    ch_file = _make_file(root / 'cargo-home/registry/index.bin', age=OLD_TS)
+    _backdate_tree(root / 'cargo-home', age=OLD_TS)
+
+    # 5. cargo-home-x86_64: idle timestamps, real live subprocess cwd inside it -> MUST be KEPT.
+    chx_dir = root / 'cargo-home-x86_64/sub'
+    chx_file = _make_file(chx_dir / 'crate.rlib', age=OLD_TS)
+    _backdate_tree(root / 'cargo-home-x86_64', age=OLD_TS)
+
+    dk_state = cluster['tmp'] / 'dk_ia_state.json'
+    containers = [
+        _container_obj(
+            'a' * 64,
+            'cuteafd-builder-active',
+            running=True,
+            extra_mounts=[(root / 'sccache', '/sccache')],
+        ),
+    ]
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_ia', dk_state, containers)
+
+    # Spawn two real live subprocesses: one holding an open fd in cargo-home, one with cwd in cargo-home-x86_64.
+    ready_fd = cluster['tmp'] / 'fd_holder.ready'
+    ready_cwd = cluster['tmp'] / 'cwd_holder.ready'
+    fd_holder = subprocess.Popen(
+        [
+            sys.executable, '-c',
+            (
+                'import pathlib, sys, time; '
+                'f = open(sys.argv[1], "rb"); '
+                'pathlib.Path(sys.argv[2]).write_text("ready"); '
+                'time.sleep(60)'
+            ),
+            str(ch_file), str(ready_fd),
+        ],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    cwd_holder = subprocess.Popen(
+        [
+            sys.executable, '-c',
+            (
+                'import os, pathlib, sys, time; '
+                'os.chdir(sys.argv[1]); '
+                'pathlib.Path(sys.argv[2]).write_text("ready"); '
+                'time.sleep(60)'
+            ),
+            str(chx_dir), str(ready_cwd),
+        ],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not (ready_fd.exists() and ready_cwd.exists()):
+            time.sleep(0.02)
+        assert ready_fd.exists() and ready_cwd.exists()
+        # Reset timestamps after subprocess open/chdir so protection comes strictly from /proc fd & cwd!
+        _backdate_tree(root / 'cargo-home', age=OLD_TS)
+        _backdate_tree(root / 'cargo-home-x86_64', age=OLD_TS)
+
+        plan_file = cluster['tmp'] / 'ia_plan.json'
+        ec_p, rep_p = mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'], hosts_spec='local',
+            cleanup_class='build-caches', no_kache=True, apply=False,
+            now_utc=FIXED_NOW, plan_out=plan_file,
+            pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+            systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+        )
+        assert ec_p == 0, rep_p
+        h0 = rep_p['hosts'][0]
+        assert [c['rel'] for c in h0['candidates']] == ['jit']
+        # O_NOATIME traversal during --plan MUST NOT bump jit's directory st_atime!
+        assert abs(os.lstat(root / 'jit').st_atime - OLD_TS) < 2.0
+
+        kept_by_rel = {k['rel']: k for k in h0['kept']}
+        assert 'within_grace_window' in kept_by_rel['export-cache']['reason_keys']
+        assert 'mounted_by_container' in kept_by_rel['sccache']['reason_keys']
+        assert 'in_use_by_process' in kept_by_rel['cargo-home']['reason_keys']
+        assert 'in_use_by_process' in kept_by_rel['cargo-home-x86_64']['reason_keys']
+
+        # Phase-3 --apply --plan-in cleans ONLY jit and leaves export-cache/sccache/cargo-home* untouched!
+        ec_a, rep_a = mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'], hosts_spec='local',
+            cleanup_class='build-caches', no_kache=True, apply=True, actor='agy',
+            plan_in=plan_file, now_utc=FIXED_NOW + dt.timedelta(minutes=1),
+            pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+            systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+        )
+        assert ec_a == 0, rep_a
+        assert (root / 'jit').is_dir() and list((root / 'jit').iterdir()) == []
+        assert exp_file.is_file()
+        assert sc_file.is_file()
+        assert ch_file.is_file()
+        assert chx_file.is_file()
+
+        # Phase-3 recheck catches a read-only hit (old mtime, fresh atime) arriving AFTER --plan!
+        jit_file2 = _make_file(root / 'jit/recheck/k2.cubin', age=OLD_TS)
+        _backdate_tree(root / 'jit', age=OLD_TS)
+        plan2 = cluster['tmp'] / 'ia_plan2.json'
+        ec_p2, rep_p2 = mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'], hosts_spec='local',
+            cleanup_class='build-caches', no_kache=True, apply=False,
+            now_utc=FIXED_NOW, plan_out=plan2,
+            pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+            systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+        )
+        assert ec_p2 == 0 and [c['rel'] for c in rep_p2['hosts'][0]['candidates']] == ['jit']
+        # Simulate read-only cache hit between --plan and --apply:
+        os.utime(jit_file2, (FRESH_TS, OLD_TS), follow_symlinks=False)
+        ec_a2, rep_a2 = mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'], hosts_spec='local',
+            cleanup_class='build-caches', no_kache=True, apply=True, actor='agy',
+            plan_in=plan2, now_utc=FIXED_NOW + dt.timedelta(minutes=1),
+            pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+            systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+        )
+        assert ec_a2 == 0, rep_a2
+        assert jit_file2.is_file()
+        jit_kept = [k for k in rep_a2['hosts'][0]['kept'] if k['rel'] == 'jit']
+        assert jit_kept and any(
+            rk in ('within_grace_window', 'rechecked_used_again')
+            for rk in jit_kept[0]['reason_keys']
+        )
+    finally:
+        for p in (fd_holder, cwd_holder):
+            p.terminate()
+            p.wait(timeout=5)
+
+
+def test_build_cache_noatime_mount_and_unreadable_mountinfo_fail_closed(cluster, monkeypatch):
+    """Review #1808 I-A (b):
+    - noatime in /proc/self/mountinfo (field 6 OR field 10 super-opts, incl. Btrfs subvol st_dev mismatch)
+      keeps directory build caches fail-closed with reason_key `noatime_mount_cannot_verify_usage`;
+    - Missing /proc/self/mountinfo falls back to /proc/mounts (both noatime and relatime);
+    - Both unreadable fails closed with `mount_options_unreadable`;
+    - Phase-3 apply recheck catches a remount to noatime with `rechecked_noatime_mount_cannot_verify_usage`."""
+    root = cluster['raptor_cache']
+    real_root = agent.real(root)
+    sc_file = _make_file(root / 'sccache/a/obj.o', age=OLD_TS)
+    exp_file = _make_file(root / 'export-cache/e.bin', age=OLD_TS)
+    _backdate_tree(root / 'sccache', age=OLD_TS)
+    _backdate_tree(root / 'export-cache', age=OLD_TS)
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_noatime', cluster['tmp'] / 'dk_noatime.json', [])
+
+    def _run_agent(mode: str, *, approved_paths=None, approved_inodes=None) -> dict:
+        return agent.run_host_agent({
+            'host': 'raptor',
+            'role': 'coordinator',
+            'mode': mode,
+            'cleanup_class': 'build-caches',
+            'no_kache': True,
+            'actor': 'agy',
+            'now_utc': FIXED_NOW.strftime('%Y-%m-%dT%H:%M:%SZ'),
+            'older_than_hours': 24.0,
+            'cache_root': str(root),
+            'require_docker': True,
+            'docker_bin': str(fake_dk),
+            'approved_paths': approved_paths,
+            'approved_inodes': approved_inodes or {},
+        })
+
+    fake_mi = cluster['tmp'] / 'fake_mountinfo'
+    fake_mounts = cluster['tmp'] / 'fake_mounts'
+    monkeypatch.setattr(agent, '_PROC_MOUNTINFO_PATH', str(fake_mi))
+    monkeypatch.setattr(agent, '_PROC_MOUNTS_PATH', str(fake_mounts))
+
+    # 1. noatime in mountinfo field 6 with Btrfs-style mismatched dev (0:50 vs actual st_dev)
+    #    and longer mount point overriding a relatime '/' mount!
+    fake_mi.write_text(
+        f'45 1 0:35 / / rw,relatime shared:1 - ext4 /dev/root rw\n'
+        f'268 45 0:50 /dev {real_root} rw,noatime shared:232 - btrfs /dev/nvme0n1p1 rw,nodatasum\n',
+        encoding='utf-8',
+    )
+    res_noatime = _run_agent('plan')
+    assert res_noatime['status'] == 'ok'
+    assert res_noatime['candidates'] == []
+    kept_map = {k['rel']: k for k in res_noatime['kept'] if k['kind'] == 'build_cache'}
+    assert set(kept_map.keys()) == {'sccache', 'export-cache'}
+    for k in kept_map.values():
+        assert 'noatime_mount_cannot_verify_usage' in k['reason_keys']
+        assert all(agent.REASON_KEY_RE.fullmatch(rk) for rk in k['reason_keys'])
+
+    # 2. noatime in mountinfo field 10 super-options also fails closed!
+    fake_mi.write_text(
+        f'268 45 0:50 / {real_root} rw,relatime shared:232 - ext4 /dev/sda1 rw,noatime\n',
+        encoding='utf-8',
+    )
+    res_super = _run_agent('plan')
+    assert res_super['candidates'] == []
+    assert all(
+        'noatime_mount_cannot_verify_usage' in k['reason_keys']
+        for k in res_super['kept'] if k['kind'] == 'build_cache'
+    )
+
+    # 3. Missing mountinfo -> fallback to /proc/mounts with noatime -> kept fail-closed!
+    fake_mi.unlink()
+    fake_mounts.write_text(
+        f'/dev/root / ext4 rw,relatime 0 0\n'
+        f'/dev/nvme0n1p1 {real_root} btrfs rw,noatime,ssd 0 0\n',
+        encoding='utf-8',
+    )
+    res_fb_noatime = _run_agent('plan')
+    assert res_fb_noatime['candidates'] == []
+    assert all(
+        'noatime_mount_cannot_verify_usage' in k['reason_keys']
+        for k in res_fb_noatime['kept'] if k['kind'] == 'build_cache'
+    )
+
+    # 4. Missing mountinfo -> fallback to /proc/mounts with relatime -> idle caches ARE reclaimable!
+    fake_mounts.write_text(
+        f'/dev/nvme0n1p1 {real_root} btrfs rw,relatime,ssd 0 0\n',
+        encoding='utf-8',
+    )
+    res_fb_ok = _run_agent('plan')
+    assert {c['rel'] for c in res_fb_ok['candidates']} == {'sccache', 'export-cache'}
+
+    # 5. Both mountinfo AND /proc/mounts missing/unreadable -> fail closed!
+    fake_mounts.unlink()
+    res_unreadable = _run_agent('plan')
+    assert res_unreadable['candidates'] == []
+    assert all(
+        'mount_options_unreadable' in k['reason_keys']
+        for k in res_unreadable['kept'] if k['kind'] == 'build_cache'
+    )
+
+    # 6. Phase-3 apply recheck catches a remount to noatime right before clearing!
+    st_sc = os.lstat(root / 'sccache')
+    fake_mi.write_text(
+        f'268 45 0:50 / {real_root} rw,relatime shared:232 - ext4 /dev/sda1 rw\n',
+        encoding='utf-8',
+    )
+    orig_check = agent._check_build_cache_mount_atime
+    calls = {'n': 0}
+
+    def flip_to_noatime_on_recheck(path, *, st_dev=None, mountinfo_path=None, mounts_path=None):
+        calls['n'] += 1
+        if calls['n'] >= 3:
+            fake_mi.write_text(
+                f'268 45 0:50 / {real_root} rw,noatime shared:232 - ext4 /dev/sda1 rw\n',
+                encoding='utf-8',
+            )
+        return orig_check(path, st_dev=st_dev, mountinfo_path=mountinfo_path, mounts_path=mounts_path)
+
+    monkeypatch.setattr(agent, '_check_build_cache_mount_atime', flip_to_noatime_on_recheck)
+    res_remount = _run_agent(
+        'apply',
+        approved_paths=[str(real_root / 'sccache')],
+        approved_inodes={str(real_root / 'sccache'): [st_sc.st_dev, st_sc.st_ino]},
+    )
+    assert res_remount['status'] == 'ok'
+    assert res_remount['removed'] == []
+    assert sc_file.is_file()
+    assert exp_file.is_file()
+    sc_kept = [k for k in res_remount['kept'] if k['rel'] == 'sccache']
+    assert sc_kept and 'rechecked_noatime_mount_cannot_verify_usage' in sc_kept[0]['reason_keys']
+
+
+def test_phase3_requires_plan_in_and_exclusive_build_locks(relatime_cluster, monkeypatch):
+    """Review #1808 I-B:
+    (a) --apply --class build-caches and --apply --class all WITHOUT --plan-in fail closed (API + CLI);
+    (b) Phase 3 (--apply build-caches|all) takes --exclusive on host build lock(s)
+        (raptor: build,export-mem,cpu-gate or build,cpu-gate; maxq: maxq-build --wait 8;
+        kakapo/cassowary/sparks: --wait 0) and skips cleanly on rc==75 with zero SSH;
+    (c) --apply --class scraps still works WITHOUT --plan-in and WITHOUT --exclusive."""
+    cluster = relatime_cluster
+    root = cluster['raptor_cache']
+    maxq_cache = cluster['remote_caches']['maxq']
+    kakapo_cache = cluster['remote_caches']['kakapo']
+    cass_cache = cluster['remote_caches']['cassowary']
+    ostrich_cache = cluster['remote_caches']['ostrich']
+
+    for croot in (root, maxq_cache, kakapo_cache, cass_cache, ostrich_cache):
+        _make_file(croot / 'jit/old.cubin', age=OLD_TS)
+        _backdate_tree(croot / 'jit', age=OLD_TS)
+    _make_file(root / 'builds/old-scrap/f', age=OLD_TS)
+    _backdate_tree(root / 'builds/old-scrap', age=OLD_TS)
+
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_ib', cluster['tmp'] / 'dk_ib.json', [])
+    remote_map = {
+        'maxq': maxq_cache,
+        'kakapo': kakapo_cache,
+        'cassowary': cass_cache,
+        'ostrich': ostrich_cache,
+    }
+    remote_calls: list[tuple[str, str]] = []
+
+    def run_remote(host: str, payload: dict, timeout: int) -> dict:
+        remote_calls.append((host, payload['mode']))
+        return agent.run_host_agent({**payload, 'cache_root': str(remote_map[host]), 'docker_bin': str(fake_dk)})
+
+    # (a) Refuse --apply --class build-caches and --class all without --plan-in (Python API + CLI)!
+    for cls in ('build-caches', 'all'):
+        with pytest.raises(mh.ConfigError, match='--plan-in'):
+            mh.run_multihost_gc(
+                cache_root=root, config_path=cluster['config'], hosts_spec='local',
+                cleanup_class=cls, no_kache=True, apply=True, actor='agy',
+                now_utc=FIXED_NOW, pr_commits_loader=lambda: {},
+                driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+                docker_bin=str(fake_dk),
+            )
+        proc_fail = subprocess.run(
+            [
+                sys.executable, str(SCRIPT),
+                '--root', str(root),
+                '--peerswarm-config', str(cluster['config']),
+                '--peerswarm-db', str(cluster['db']),
+                '--hosts', 'local', '--no-placement-prune',
+                '--class', cls, '--apply', '--actor', 'agy',
+            ],
+            capture_output=True, text=True, timeout=30,
+        )
+        assert proc_fail.returncode == 2
+        assert '--plan-in' in proc_fail.stderr
+
+    # Verify config with only build + cpu-gate (no export-mem) yields canonical `build,cpu-gate`!
+    cfg_no_exp = cluster['tmp'] / 'peerswarm_no_exp.toml'
+    cfg_no_exp.write_text(
+        SAMPLE_PEERSWARM_TOML
+        .replace('"build", "export-mem", "cpu-gate"', '"build", "cpu-gate"')
+        .replace('[resources.definitions.export-mem]\ncapacity = 1\n\n', ''),
+        encoding='utf-8',
+    )
+    assert mh.load_cluster_inventory(cfg_no_exp).host_exclusive_build_lock['raptor'] == 'build,cpu-gate'
+
+    # (b) Log all peerswarm resource hold argvs across --plan (shared) and --apply --class build-caches (--exclusive)!
+    argv_log = cluster['tmp'] / 'ps_ib_argvs.jsonl'
+    logged_ps = _make_fake_peerswarm(cluster['tmp'] / 'ps_ib', cluster['db'], argv_log=argv_log)
+    monkeypatch.setenv('PEERSWARM_BIN', str(logged_ps))
+
+    bc_plan = cluster['tmp'] / 'ib_bc_plan.json'
+    ec_p, rep_p = mh.run_multihost_gc(
+        cache_root=root, config_path=cluster['config'],
+        hosts_spec='raptor,maxq,kakapo,cassowary,ostrich',
+        cleanup_class='build-caches', no_kache=True, apply=False,
+        now_utc=FIXED_NOW, plan_out=bc_plan,
+        remote_runner=run_remote, pr_commits_loader=lambda: {},
+        driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+        docker_bin=str(fake_dk),
+    )
+    assert ec_p == 0, rep_p
+    plan_argvs = [
+        a for a in (json.loads(l) for l in argv_log.read_text().splitlines())
+        if a[:2] == ['resource', 'hold']
+    ]
+    assert plan_argvs and all('--exclusive' not in a for a in plan_argvs)
+
+    # Apply with --plan-in MUST request --exclusive with canonical locks & --wait!
+    argv_log.unlink()
+    remote_calls.clear()
+    ec_a, rep_a = mh.run_multihost_gc(
+        cache_root=root, config_path=cluster['config'],
+        hosts_spec='raptor,maxq,kakapo,cassowary,ostrich',
+        cleanup_class='build-caches', no_kache=True, apply=True, actor='agy',
+        plan_in=bc_plan, now_utc=FIXED_NOW + dt.timedelta(minutes=2),
+        remote_runner=run_remote, pr_commits_loader=lambda: {},
+        driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+        docker_bin=str(fake_dk),
+    )
+    assert ec_a == 0, rep_a
+    apply_argvs = [
+        a for a in (json.loads(l) for l in argv_log.read_text().splitlines())
+        if a[:2] == ['resource', 'hold']
+    ]
+    by_lock = {a[a.index('--locks') + 1]: a for a in apply_argvs}
+    assert set(by_lock.keys()) == {'build,export-mem,cpu-gate', 'maxq-build', 'kakapo', 'cassowary', 'sparks'}
+    for lock_key, expected_wait in (
+        ('build,export-mem,cpu-gate', '0'),
+        ('maxq-build', '8'),
+        ('kakapo', '0'),
+        ('cassowary', '0'),
+        ('sparks', '0'),
+    ):
+        av = by_lock[lock_key]
+        assert '--exclusive' in av, av
+        assert av[av.index('--wait') + 1] == expected_wait, av
+    for h in rep_a['hosts']:
+        assert h['status'] == 'ok'
+        assert h['host_lease']['exclusive'] is True
+
+    # (b2) When an exclusive build lock is busy (rc == 75: e.g., concurrent shared cpu-gate ticket on raptor
+    #      AND busy_locks on kakapo), those hosts MUST skip cleanly with zero SSH and skip_reason='build_lock_busy'!
+    for croot in (root, kakapo_cache):
+        _make_file(croot / 'jit/protected_by_busy.cubin', age=OLD_TS)
+        _backdate_tree(croot / 'jit', age=OLD_TS)
+    bc_plan2 = cluster['tmp'] / 'ib_bc_plan2.json'
+    ec_p2, _ = mh.run_multihost_gc(
+        cache_root=root, config_path=cluster['config'], hosts_spec='raptor,kakapo',
+        cleanup_class='build-caches', no_kache=True, apply=False,
+        now_utc=FIXED_NOW, plan_out=bc_plan2,
+        remote_runner=run_remote, pr_commits_loader=lambda: {},
+        driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+        docker_bin=str(fake_dk),
+    )
+    assert ec_p2 == 0
+    # Hold a shared cpu-gate slot in SQLite (blocks raptor's --exclusive build,export-mem,cpu-gate)
+    # and mark kakapo busy -> BOTH return rc == 75!
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute(
+        "INSERT INTO resource_tickets (resources_json, exclusive, state, owner, task, command) "
+        "VALUES ('[\"cpu-gate\"]', 0, 'held', 'claude', 'gate-run', 'cpu-gate')"
+    )
+    conn.commit()
+    conn.close()
+    busy_ps = _make_fake_peerswarm(cluster['tmp'] / 'ps_ib_busy', cluster['db'], busy_locks={'kakapo'})
+    monkeypatch.setenv('PEERSWARM_BIN', str(busy_ps))
+    remote_calls.clear()
+    ec_busy, rep_busy = mh.run_multihost_gc(
+        cache_root=root, config_path=cluster['config'], hosts_spec='raptor,kakapo',
+        cleanup_class='build-caches', no_kache=True, apply=True, actor='agy',
+        plan_in=bc_plan2, now_utc=FIXED_NOW + dt.timedelta(minutes=2),
+        remote_runner=run_remote, pr_commits_loader=lambda: {},
+        driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+        docker_bin=str(fake_dk),
+    )
+    assert ec_busy == 0, rep_busy
+    assert remote_calls == []  # zero SSH!
+    assert rep_busy['totals']['hosts_skipped'] == 2
+    for h in rep_busy['hosts']:
+        assert h['status'] == 'skipped'
+        assert h['skip_reason'] == 'build_lock_busy'
+        assert h['ssh_invoked'] is False
+    assert (root / 'jit/protected_by_busy.cubin').is_file()
+    assert (kakapo_cache / 'jit/protected_by_busy.cubin').is_file()
+
+    # Clear the cpu-gate ticket, then verify (c): --apply --class scraps STILL works WITHOUT --plan-in
+    # AND WITHOUT --exclusive (shared non-exclusive build slot)!
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute("DELETE FROM resource_tickets")
+    conn.commit()
+    conn.close()
+    argv_log_scraps = cluster['tmp'] / 'ps_scraps_argvs.jsonl'
+    scraps_ps = _make_fake_peerswarm(cluster['tmp'] / 'ps_scraps', cluster['db'], argv_log=argv_log_scraps)
+    monkeypatch.setenv('PEERSWARM_BIN', str(scraps_ps))
+    ec_sc, rep_sc = mh.run_multihost_gc(
+        cache_root=root, config_path=cluster['config'], hosts_spec='local',
+        cleanup_class='scraps', apply=True, actor='agy',
+        now_utc=FIXED_NOW, pr_commits_loader=lambda: {},
+        driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+        docker_bin=str(fake_dk),
+    )
+    assert ec_sc == 0, rep_sc
+    assert not (root / 'builds/old-scrap').exists()
+    scraps_argvs = [
+        a for a in (json.loads(l) for l in argv_log_scraps.read_text().splitlines())
+        if a[:2] == ['resource', 'hold']
+    ]
+    assert scraps_argvs and all('--exclusive' not in a for a in scraps_argvs)
+    assert all(a[a.index('--locks') + 1] == 'build' for a in scraps_argvs)
+    assert rep_sc['hosts'][0]['host_lease']['exclusive'] is False
+
+
+def test_cli_hygiene_check_pins_dry_run_graphql_timeline_and_no_wrapper_shims(cluster, monkeypatch):
+    """Review #1808 I-C + OCR #1806 hygiene:
+    - scripts/dev/cache-gc exports no legacy compatibility alias block;
+    - --check-pins combined with --hosts/--all-build-hosts/--plan/--class/--plan-in fails closed;
+    - --dry-run combined with --hosts/--all-build-hosts fails closed pointing to --plan;
+    - query_open_pr_commits fails closed (None) when timelineItems.totalCount > len(nodes)."""
+    import importlib.machinery
+    import importlib.util
+
+    # 1. I-C: scripts/dev/cache-gc no longer defines the compatibility alias/re-export block!
+    loader = importlib.machinery.SourceFileLoader('cache_gc_cli_only', str(SCRIPT))
+    spec = importlib.util.spec_from_loader('cache_gc_cli_only', loader)
+    wrapper_mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(wrapper_mod)
+    for removed_alias in ('PROTECTED_BUILDS', 'collect', 'gather', '_remove_opened_entry', 'load_pin_manifest', 'scan'):
+        assert not hasattr(wrapper_mod, removed_alias), f'unexpected leftover alias {removed_alias}'
+    assert hasattr(wrapper_mod, 'main')
+
+    root = cluster['raptor_cache']
+    dummy_plan = cluster['tmp'] / 'dummy_plan.json'
+    dummy_plan.write_text('{}', encoding='utf-8')
+
+    def run_cli(*extra: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), '--root', str(root), *extra],
+            capture_output=True, text=True, timeout=30,
+        )
+
+    # 2. --check-pins combined with multi-host flags fails closed!
+    for bad_combo in (
+        ('--check-pins', '--hosts', 'local'),
+        ('--check-pins', '--all-build-hosts'),
+        ('--check-pins', '--plan'),
+        ('--check-pins', '--class', 'scraps'),
+        ('--check-pins', '--apply', '--plan-in', str(dummy_plan)),
+    ):
+        res = run_cli(*bad_combo)
+        assert res.returncode == 2, (bad_combo, res.stdout, res.stderr)
+        assert '--check-pins' in res.stderr
+
+    # 3. --dry-run combined with --hosts / --all-build-hosts fails closed telling user to use --plan!
+    for bad_dry in (
+        ('--dry-run', '--hosts', 'local'),
+        ('--dry-run', '--all-build-hosts'),
+    ):
+        res = run_cli(*bad_dry)
+        assert res.returncode == 2, (bad_dry, res.stdout, res.stderr)
+        assert '--plan' in res.stderr
+
+    # 4. GraphQL timelineItems totalCount truncation check fails closed (None)!
+    assert 'totalCount' in mh.OPEN_PR_COMMITS_QUERY.split('timelineItems', 1)[1]
+
+    def fake_gh_truncated(*_args, **_kwargs):
+        payload = {
+            'data': {
+                'repository': {
+                    'pullRequests': {
+                        'pageInfo': {'hasNextPage': False, 'endCursor': None},
+                        'nodes': [{
+                            'number': 123,
+                            'headRefOid': 'a' * 40,
+                            'commits': {'totalCount': 1, 'nodes': [{'commit': {'oid': 'a' * 40}}]},
+                            'timelineItems': {
+                                'totalCount': 150,
+                                'nodes': [{'beforeCommit': {'oid': 'b' * 40}, 'afterCommit': {'oid': 'a' * 40}}],
+                            },
+                        }],
+                    },
+                },
+            },
+        }
+        return subprocess.CompletedProcess(['gh'], 0, stdout=json.dumps(payload), stderr='')
+
+    monkeypatch.setattr(subprocess, 'run', fake_gh_truncated)
+    assert mh.query_open_pr_commits() is None
+
+    def fake_gh_complete(*_args, **_kwargs):
+        payload = {
+            'data': {
+                'repository': {
+                    'pullRequests': {
+                        'pageInfo': {'hasNextPage': False, 'endCursor': None},
+                        'nodes': [{
+                            'number': 123,
+                            'headRefOid': 'a' * 40,
+                            'commits': {'totalCount': 1, 'nodes': [{'commit': {'oid': 'a' * 40}}]},
+                            'timelineItems': {
+                                'totalCount': 1,
+                                'nodes': [{'beforeCommit': {'oid': 'b' * 40}, 'afterCommit': {'oid': 'a' * 40}}],
+                            },
+                        }],
+                    },
+                },
+            },
+        }
+        return subprocess.CompletedProcess(['gh'], 0, stdout=json.dumps(payload), stderr='')
+
+    monkeypatch.setattr(subprocess, 'run', fake_gh_complete)
+    res_pr = mh.query_open_pr_commits()
+    assert res_pr == {'a' * 40: 123, 'b' * 40: 123}

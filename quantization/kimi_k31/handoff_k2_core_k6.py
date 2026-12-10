@@ -205,7 +205,7 @@ def verify_managed(files, revision, *, allow_offgrid=False):
 
 def unused(paths):
     """Use the repository's process scanner; refuse to delete a mount source."""
-    loader = importlib.machinery.SourceFileLoader("kimi_k31_cache_gc", str(REPO / "scripts/dev/cache-gc"))
+    loader = importlib.machinery.SourceFileLoader("kimi_k31_cache_gc", str(REPO / "scripts/lib/cache_gc_host_agent.py"))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     gc = importlib.util.module_from_spec(spec)
     sys.modules[loader.name] = gc

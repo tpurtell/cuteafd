@@ -41,131 +41,6 @@ if _SCRIPTS_LIB not in sys.path:
 import cache_gc_host_agent as _agent  # noqa: E402
 import cuteafd_paths  # noqa: E402
 
-# Re-export canonical single-source-of-truth symbols for callers (prune-placement-inputs,
-# quantization handoff scripts, and unit tests).
-PROTECTED_BUILDS = _agent.PROTECTED_BUILDS
-CPU_GATE_TASK_LOCK = _agent.CPU_GATE_TASK_LOCK
-CPU_GATE_SCRATCH = _agent.CPU_GATE_SCRATCH
-CPU_GATE_PRIMARY_TARGETS = _agent.CPU_GATE_PRIMARY_TARGETS
-CPU_GATE_SCRATCH_KNOWN = _agent.CPU_GATE_SCRATCH_KNOWN
-DEFAULT_DAYS = _agent.DEFAULT_DAYS
-LAYOUT_CHILDREN = _agent.LAYOUT_CHILDREN
-PINS_FILE = _agent.PINS_FILE
-PIN_TOP_DIRS = _agent.PIN_TOP_DIRS
-PIN_REQUIRED_KEYS = _agent.PIN_REQUIRED_KEYS
-PIN_DATE_RE = _agent.PIN_DATE_RE
-PIN_GLOB_CHARS = _agent.PIN_GLOB_CHARS
-PIN_MAX_FILE_BYTES = _agent.PIN_MAX_FILE_BYTES
-PIN_MAX_TTL_DAYS = _agent.PIN_MAX_TTL_DAYS
-PIN_WARN_DAYS = _agent.PIN_WARN_DAYS
-PIN_GRACE_DAYS = _agent.PIN_GRACE_DAYS
-
-_O_PATH = _agent._O_PATH
-_ROOT_OPEN_FLAGS = _agent._ROOT_OPEN_FLAGS
-_DIR_OPEN_FLAGS = _agent._DIR_OPEN_FLAGS
-_PATH_DIR_OPEN_FLAGS = _agent._PATH_DIR_OPEN_FLAGS
-_LOCK_OPEN_FLAGS = _agent._LOCK_OPEN_FLAGS
-_LOCK_OPEN_RDONLY_FLAGS = _agent._LOCK_OPEN_RDONLY_FLAGS
-_LOCK_CREATE_FLAGS = _agent._LOCK_CREATE_FLAGS
-
-PinError = _agent.PinError
-LivenessError = _agent.LivenessError
-_ReusedDuringDelete = _agent._ReusedDuringDelete
-EvidencePin = _agent.EvidencePin
-PinManifest = _agent.PinManifest
-Candidate = _agent.Candidate
-Environment = _agent.Environment
-
-log = _agent.log
-utc_now = _agent.utc_now
-utc_stamp = _agent.utc_stamp
-real = _agent.real
-related = _agent.related
-inside = _agent.inside
-pin_matches = _agent.pin_matches
-pin_protection_reason = _agent.pin_protection_reason
-load_pin_manifest = _agent.load_pin_manifest
-load_pins = _agent.load_pins
-report_pins = _agent.report_pins
-append_gc_log = _agent.append_gc_log
-format_aborted_summary = _agent.format_aborted_summary
-abort_run = _agent.abort_run
-scan = _agent.scan
-scan_fd = _agent.scan_fd
-_same_inode = _agent._same_inode
-_lstat_mode = _agent._lstat_mode
-_is_real_dir = _agent._is_real_dir
-_containment_error = _agent._containment_error
-_is_cpu_gate_scratch = _agent._is_cpu_gate_scratch
-_is_cpu_gate_target = _agent._is_cpu_gate_target
-_is_cpu_gate_side_lock = _agent._is_cpu_gate_side_lock
-_is_run_scratch_lock = _agent._is_run_scratch_lock
-candidates = _agent.candidates
-layouts = _agent.layouts
-_open_existing_lock_at = _agent._open_existing_lock_at
-_probe_flock_at = _agent._probe_flock_at
-_probe_tmp_run_locks_at = _agent._probe_tmp_run_locks_at
-_probe_cpu_gate_locks = _agent._probe_cpu_gate_locks
-protection = _agent.protection
-plan = _agent.plan
-docker_available = _agent.docker_available
-docker_mounts = _agent.docker_mounts
-path_tokens = _agent.path_tokens
-process_paths = _agent.process_paths
-held_lock_inodes = _agent.held_lock_inodes
-_open_dir_nofollow = _agent._open_dir_nofollow
-_open_dir_for_remove = _agent._open_dir_for_remove
-_open_rel_dir_fd = _agent._open_rel_dir_fd
-_relative_candidate_parts = _agent._relative_candidate_parts
-_clear_dir_fd = _agent._clear_dir_fd
-_remove_entry_at = _agent._remove_entry_at
-remove = _agent.remove
-_DEFAULT_REMOVE = remove
-_verify_root_identity = _agent._verify_root_identity
-_acquire_flock_at = _agent._acquire_flock_at
-_acquire_tmp_run_locks_at = _agent._acquire_tmp_run_locks_at
-_open_candidate_fd = _agent._open_candidate_fd
-_prune_empty_fd = _agent._prune_empty_fd
-prune_empty = _agent.prune_empty
-free_bytes = _agent.free_bytes
-gib = _agent.gib
-builder_prune = _agent.builder_prune
-check_pins = _agent.check_pins
-
-
-def _remove_opened_entry(parent_fd: int, name: str, target_fd: int | None, target_stat, *, allow_symlink: bool = False):
-    return _agent._remove_opened_entry(
-        parent_fd, name, target_fd, target_stat,
-        allow_symlink=allow_symlink,
-        clear_dir_fn=_clear_dir_fd,
-    )
-
-
-def gather(root, *, now_utc=None, today=None):
-    return _agent.gather(
-        root,
-        now_utc=now_utc,
-        today=today,
-        docker_mounts_fn=docker_mounts,
-        process_paths_fn=process_paths,
-        held_lock_inodes_fn=held_lock_inodes,
-    )
-
-
-def collect(root, args, *, now_utc=None):
-    return _agent.collect(
-        root,
-        args,
-        now_utc=now_utc,
-        gather_fn=gather,
-        remove_fn=remove,
-        default_remove_fn=_DEFAULT_REMOVE,
-        open_candidate_fn=_open_candidate_fd,
-        remove_opened_fn=_remove_opened_entry,
-        clear_dir_fn=_clear_dir_fd,
-        builder_prune_fn=builder_prune,
-    )
-
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -268,15 +143,26 @@ def main(argv=None):
 
     root = args.root.expanduser().resolve()
     if args.check_pins:
-        if args.apply:
-            parser.error('--check-pins cannot be combined with --apply')
-        return check_pins(root)
+        if args.apply or multihost_mode:
+            parser.error(
+                '--check-pins applies only to local single-host pin validation and cannot be combined '
+                'with --hosts, --all-build-hosts, --plan, --apply, --class, or --plan-in'
+            )
+        return _agent.check_pins(root)
 
     if multihost_mode:
+        if args.dry_run:
+            parser.error('--dry-run applies only to single-host mode; use --plan for read-only multi-host preview')
         if args.no_docker_prune:
             parser.error(
                 '--no-docker-prune applies only to single-host mode '
                 '(multi-host mode never runs docker builder prune)'
+            )
+        effective_class = args.cleanup_class or 'scraps'
+        if args.apply and effective_class in ('build-caches', 'all') and args.plan_in is None:
+            parser.error(
+                f'--apply with --class {effective_class} requires --plan-in FILE '
+                '(generate and review a plan first with --plan --plan-out FILE)'
             )
         if args.older_than_hours is not None:
             older_hours = args.older_than_hours
@@ -285,7 +171,7 @@ def main(argv=None):
         elif args.days is not None:
             older_hours = args.days * 24.0
         else:
-            older_hours = DEFAULT_DAYS * 24.0
+            older_hours = _agent.DEFAULT_DAYS * 24.0
         if older_hours <= 0:
             parser.error('idle age threshold must be positive')
 
@@ -306,7 +192,7 @@ def main(argv=None):
                 keep_newest_placements=args.keep_newest,
                 apply=args.apply,
                 actor=args.actor,
-                cleanup_class=args.cleanup_class or 'scraps',
+                cleanup_class=effective_class,
                 no_kache=args.no_kache,
                 session_id=args.session_id,
                 no_placement_prune=args.no_placement_prune,
@@ -321,27 +207,27 @@ def main(argv=None):
                 apply_timeout=args.apply_timeout,
             )
             return exit_code
-        except (mh.ConfigError, mh.LivenessError, PinError, OSError) as error:
-            log(f'fail-closed abort: {error}')
+        except (mh.ConfigError, mh.LivenessError, _agent.PinError, OSError) as error:
+            _agent.log(f'fail-closed abort: {error}')
             return 2
         except KeyboardInterrupt as error:
-            log(f'aborted by signal/interrupt: {error}')
+            _agent.log(f'aborted by signal/interrupt: {error}')
             return 130
 
     if args.days is None:
-        args.days = DEFAULT_DAYS
+        args.days = _agent.DEFAULT_DAYS
     if args.days <= 0:
         parser.error('--days must be positive')
     if not root.is_dir():
-        log(f'{root} does not exist; nothing to do')
+        _agent.log(f'{root} does not exist; nothing to do')
         return 0
     with open(root / 'cache-gc.lock', 'a') as guard:
         try:
             fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            log('another cache-gc is running')
+            _agent.log('another cache-gc is running')
             return 0
-        code = collect(root, args)
+        code = _agent.collect(root, args)
     if args.no_placement_prune or code == 2:
         return code
     prune = Path(__file__).resolve().parent / 'prune-placement-inputs'

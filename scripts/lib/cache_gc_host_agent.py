@@ -176,12 +176,16 @@ _HEX_TOKEN_RE = re.compile(r'(?<![0-9a-f])[0-9a-f]{8,40}(?![0-9a-f])')
 
 _O_PATH = getattr(os, 'O_PATH', 0)
 _O_CLOEXEC = getattr(os, 'O_CLOEXEC', 0)
+_O_NOATIME = getattr(os, 'O_NOATIME', 0)
 _ROOT_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | _O_CLOEXEC
 _DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | _O_CLOEXEC
 _PATH_DIR_OPEN_FLAGS = (_O_PATH or os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW | _O_CLOEXEC
 _LOCK_OPEN_FLAGS = os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW | _O_CLOEXEC
 _LOCK_OPEN_RDONLY_FLAGS = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | _O_CLOEXEC
 _LOCK_CREATE_FLAGS = os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW | _O_CLOEXEC
+_PROC_MOUNTINFO_PATH = '/proc/self/mountinfo'
+_PROC_MOUNTS_PATH = '/proc/mounts'
+_MOUNT_OCTAL_RE = re.compile(r'\\([0-7]{3})')
 
 _DRIVER_FLAGS = frozenset({'--wip', '--slot', '--wip-instance', '--instance', '--container', '--task'})
 _DRIVER_ENV_STRICT = frozenset({
@@ -1964,8 +1968,153 @@ def _active_ref_reasons(
     return reasons
 
 
-def scan(candidate: Candidate, cutoff: float, stop_early: bool = True) -> None:
-    """Fill newest mtime, allocated bytes and inodes; refuse to cross st_dev mount boundaries (N1)."""
+def _unescape_mount_path(raw: str) -> str:
+    return _MOUNT_OCTAL_RE.sub(lambda m: chr(int(m.group(1), 8)), raw)
+
+
+def _normalize_mount_point(raw: str) -> str:
+    cleaned = _unescape_mount_path(raw)
+    if cleaned != '/':
+        cleaned = cleaned.rstrip('/') or '/'
+    return cleaned
+
+
+def _parse_mountinfo_text(text: str) -> list[tuple[tuple[int, int] | None, str, frozenset[str]]]:
+    """Parse /proc/self/mountinfo into (dev_major_minor, mount_point, options) rows."""
+    entries: list[tuple[tuple[int, int] | None, str, frozenset[str]]] = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split(' ')
+        if len(parts) < 10:
+            continue
+        try:
+            dash_idx = parts.index('-', 6)
+        except ValueError:
+            continue
+        if dash_idx + 3 >= len(parts):
+            continue
+        dev_pair: tuple[int, int] | None = None
+        if ':' in parts[2]:
+            maj_s, min_s = parts[2].split(':', 1)
+            if maj_s.isdigit() and min_s.isdigit():
+                dev_pair = (int(maj_s), int(min_s))
+        mount_point = _normalize_mount_point(parts[4])
+        mount_opts = frozenset(opt for opt in parts[5].split(',') if opt)
+        super_opts = frozenset(opt for opt in parts[dash_idx + 3].split(',') if opt)
+        entries.append((dev_pair, mount_point, mount_opts | super_opts))
+    return entries
+
+
+def _parse_proc_mounts_text(text: str) -> list[tuple[tuple[int, int] | None, str, frozenset[str]]]:
+    """Parse /proc/mounts into (None, mount_point, options) rows."""
+    entries: list[tuple[tuple[int, int] | None, str, frozenset[str]]] = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        mount_point = _normalize_mount_point(parts[1])
+        opts = frozenset(opt for opt in parts[3].split(',') if opt)
+        entries.append((None, mount_point, opts))
+    return entries
+
+
+def _resolve_mount_options(
+    path: Path,
+    st_dev: int | None = None,
+    *,
+    mountinfo_path: str | Path | None = None,
+    mounts_path: str | Path | None = None,
+) -> tuple[str | None, frozenset[str] | None, str]:
+    """Resolve active mount point and options for path via /proc/self/mountinfo (fallback /proc/mounts).
+
+    Matches by longest matching mount point with (major, minor) tie-breaking on identical overmounts
+    so Btrfs subvolumes (whose stat() st_dev differs from mountinfo's superblock dev) still resolve accurately.
+    Fails closed (returns None options) if both mount tables are unreadable or yield no match.
+    """
+    mi_path = Path(_PROC_MOUNTINFO_PATH if mountinfo_path is None else mountinfo_path)
+    m_path = Path(_PROC_MOUNTS_PATH if mounts_path is None else mounts_path)
+    entries: list[tuple[tuple[int, int] | None, str, frozenset[str]]] = []
+    errors: list[str] = []
+
+    try:
+        entries = _parse_mountinfo_text(mi_path.read_text(encoding='utf-8', errors='replace'))
+    except OSError as error:
+        errors.append(f'{mi_path}: {error}')
+    if not entries:
+        try:
+            entries = _parse_proc_mounts_text(m_path.read_text(encoding='utf-8', errors='replace'))
+        except OSError as error:
+            errors.append(f'{m_path}: {error}')
+    if not entries:
+        detail = '; '.join(errors) if errors else f'no mount entries parsed from {mi_path} or {m_path}'
+        return None, None, detail
+
+    rp = str(real(path))
+    if rp != '/':
+        rp = rp.rstrip('/') or '/'
+    dev_pair = (os.major(st_dev), os.minor(st_dev)) if st_dev is not None else None
+
+    best_len = -1
+    best_matches: list[tuple[tuple[int, int] | None, str, frozenset[str]]] = []
+    for entry_dev, mp, opts in entries:
+        if mp == '/' or rp == mp or rp.startswith(mp + '/'):
+            mp_len = len(mp)
+            if mp_len > best_len:
+                best_len = mp_len
+                best_matches = [(entry_dev, mp, opts)]
+            elif mp_len == best_len:
+                best_matches.append((entry_dev, mp, opts))
+    if not best_matches:
+        return None, None, f'no matching mount point found for {rp}'
+
+    chosen = best_matches[-1]
+    if dev_pair is not None:
+        dev_matches = [m for m in best_matches if m[0] == dev_pair]
+        if dev_matches:
+            chosen = dev_matches[-1]
+    return chosen[1], chosen[2], ''
+
+
+def _check_build_cache_mount_atime(
+    path: Path,
+    *,
+    st_dev: int | None = None,
+    mountinfo_path: str | Path | None = None,
+    mounts_path: str | Path | None = None,
+) -> str:
+    """Fail closed for directory build caches on noatime mounts or when mount options are unreadable (I-A)."""
+    if st_dev is None:
+        try:
+            st_dev = os.lstat(path).st_dev
+        except OSError as error:
+            return f'unreadable: {path} ({error})'
+    mp, opts, err = _resolve_mount_options(
+        path, st_dev, mountinfo_path=mountinfo_path, mounts_path=mounts_path,
+    )
+    if opts is None:
+        return f'mount_options_unreadable: {err}'
+    if 'noatime' in opts:
+        return f'noatime_mount_cannot_verify_usage: {mp} ({",".join(sorted(opts))})'
+    return ''
+
+
+def _open_path_dir_nofollow(path: Path, *, noatime: bool = False) -> int:
+    """Open an existing directory path without following its final symlink, optionally with O_NOATIME."""
+    flags = _DIR_OPEN_FLAGS | (_O_NOATIME if (noatime and _O_NOATIME) else 0)
+    try:
+        return os.open(path, flags)
+    except OSError as error:
+        if noatime and _O_NOATIME and error.errno == errno.EPERM:
+            return os.open(path, _DIR_OPEN_FLAGS)
+        raise
+
+
+def scan(candidate: Candidate, cutoff: float, stop_early: bool = True, *, use_atime: bool = False) -> None:
+    """Fill newest timestamp (mtime, or max(atime, mtime) when use_atime=True), allocated bytes and inodes;
+    refuse to cross st_dev mount boundaries (N1, I-A)."""
     me = os.getuid()
     root_str = str(candidate.path)
     try:
@@ -1975,8 +2124,27 @@ def scan(candidate: Candidate, cutoff: float, stop_early: bool = True) -> None:
     except OSError as error:
         candidate.reason = f'unreadable: {error.filename or root_str}'
         return
+    if use_atime and stat.S_ISDIR(root_info.st_mode):
+        try:
+            dir_fd = _open_path_dir_nofollow(candidate.path, noatime=True)
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            candidate.reason = f'unreadable: {error.filename or root_str}'
+            return
+        try:
+            dir_stat = os.fstat(dir_fd)
+            scan_fd(
+                candidate, cutoff,
+                target_fd=dir_fd, target_stat=dir_stat,
+                stop_early=stop_early, use_atime=True,
+            )
+        finally:
+            os.close(dir_fd)
+        return
     root_dev = root_info.st_dev
-    candidate.newest = max(candidate.newest, root_info.st_mtime)
+    root_ts = max(root_info.st_atime, root_info.st_mtime) if use_atime else root_info.st_mtime
+    candidate.newest = max(candidate.newest, root_ts)
     candidate.inodes.add(root_info.st_ino)
     seen = {(root_info.st_dev, root_info.st_ino)}
     candidate.allocated += root_info.st_blocks * 512
@@ -2004,8 +2172,9 @@ def scan(candidate: Candidate, cutoff: float, stop_early: bool = True) -> None:
                     if info.st_dev != root_dev:
                         candidate.reason = f'crosses_filesystem_mount: {entry.path} (dev {info.st_dev} != {root_dev})'
                         return
-                    if info.st_mtime > candidate.newest:
-                        candidate.newest = info.st_mtime
+                    entry_ts = max(info.st_atime, info.st_mtime) if use_atime else info.st_mtime
+                    if entry_ts > candidate.newest:
+                        candidate.newest = entry_ts
                     candidate.inodes.add(info.st_ino)
                     key = (info.st_dev, info.st_ino)
                     if key not in seen:
@@ -2025,9 +2194,15 @@ def scan(candidate: Candidate, cutoff: float, stop_early: bool = True) -> None:
             return
 
 
-def _scan_tree(path: Path, cutoff: float, *, stop_early: bool = True) -> tuple[float, int, set[int], str]:
+def _scan_tree(
+    path: Path,
+    cutoff: float,
+    *,
+    stop_early: bool = True,
+    use_atime: bool = False,
+) -> tuple[float, int, set[int], str]:
     cand = Candidate(path, 'tree')
-    scan(cand, cutoff, stop_early=stop_early)
+    scan(cand, cutoff, stop_early=stop_early, use_atime=use_atime)
     return cand.newest, cand.allocated, cand.inodes, cand.reason
 
 
@@ -2040,8 +2215,9 @@ def scan_fd(
     stop_early: bool = True,
     ignore_inodes=(),
     adjusted_mtimes=None,
+    use_atime: bool = False,
 ) -> None:
-    """Descriptor-bound equivalent of scan(), refusing to cross st_dev mount boundaries (N1)."""
+    """Descriptor-bound equivalent of scan(), refusing to cross st_dev mount boundaries (N1, I-A)."""
     me = os.getuid()
     root_dev = target_stat.st_dev
     seen = set()
@@ -2056,7 +2232,8 @@ def scan_fd(
                 expected_ns, prior_mtime = adjusted[key]
                 if info.st_mtime_ns == expected_ns:
                     mtime = prior_mtime
-            candidate.newest = max(candidate.newest, mtime)
+            ts = max(info.st_atime, mtime) if use_atime else mtime
+            candidate.newest = max(candidate.newest, ts)
         candidate.inodes.add(info.st_ino)
         if key not in seen:
             seen.add(key)
@@ -2093,7 +2270,7 @@ def scan_fd(
                     candidate.reason = f'directory owned by uid {info.st_uid} and not writable: {cur_path / name}'
                     return
                 try:
-                    child_fd = _open_dir_nofollow(cur_fd, name, context='traversal')
+                    child_fd = _open_dir_nofollow(cur_fd, name, context='traversal', noatime=use_atime)
                 except PermissionError as error:
                     candidate.reason = str(error)
                     return
@@ -2421,10 +2598,23 @@ def _probe_wip_build_locks(
     return ''
 
 
-def _open_dir_nofollow(parent_fd: int, name: str, *, context: str, flags: int = _DIR_OPEN_FLAGS) -> int:
+def _open_dir_nofollow(
+    parent_fd: int,
+    name: str,
+    *,
+    context: str,
+    flags: int = _DIR_OPEN_FLAGS,
+    noatime: bool = False,
+) -> int:
+    open_flags = flags | (_O_NOATIME if (noatime and _O_NOATIME) else 0)
     try:
-        return os.open(name, flags, dir_fd=parent_fd)
+        return os.open(name, open_flags, dir_fd=parent_fd)
     except OSError as error:
+        if noatime and _O_NOATIME and error.errno == errno.EPERM:
+            try:
+                return os.open(name, flags, dir_fd=parent_fd)
+            except OSError as retry_err:
+                error = retry_err
         if error.errno in (errno.ELOOP, errno.ENOTDIR):
             is_link = error.errno == errno.ELOOP
             if not is_link:
@@ -2517,6 +2707,9 @@ def _clear_dir_fd(dir_fd: int, me: int, *, expected_dev: int | None = None) -> N
             os.unlink(name, dir_fd=dir_fd)
 
 
+_DEFAULT_CLEAR_DIR_FD = _clear_dir_fd
+
+
 def _remove_opened_entry(
     parent_fd: int,
     name: str,
@@ -2524,14 +2717,13 @@ def _remove_opened_entry(
     target_stat: os.stat_result,
     *,
     allow_symlink: bool = False,
-    clear_dir_fn=None,
 ) -> None:
     """Delete an already-opened/verified entry, confirming inode identity before final unlink/rmdir."""
     if target_fd is not None:
-        if clear_dir_fn is not None:
-            clear_dir_fn(target_fd, os.getuid())
-        else:
+        if _clear_dir_fd is _DEFAULT_CLEAR_DIR_FD:
             _clear_dir_fd(target_fd, os.getuid(), expected_dev=target_stat.st_dev)
+        else:
+            _clear_dir_fd(target_fd, os.getuid())
         cur_entry = os.lstat(name, dir_fd=parent_fd)
         if not stat.S_ISDIR(cur_entry.st_mode) or not _same_inode(cur_entry, target_stat):
             raise PermissionError(f'entry replaced during removal: {name!r}')
@@ -2600,6 +2792,9 @@ def remove(path, *, root=None, root_fd=None, allow_multihost_roots: bool = False
         _remove_entry_at(parent_fd, path.name, allow_symlink=True)
     finally:
         os.close(parent_fd)
+
+
+_DEFAULT_REMOVE = remove
 
 
 def _verify_root_identity(root: Path, root_fd: int, root_stat: os.stat_result) -> None:
@@ -3209,48 +3404,24 @@ def builder_prune(days: float, dry_run: bool, *, docker_bin: str = 'docker') -> 
     return 'builder ' + (total[-1].split(':', 1)[-1].strip() if total else 'nothing') + ' reclaimed'
 
 
-def gather(
-    root,
-    *,
-    now_utc=None,
-    today=None,
-    docker_mounts_fn=None,
-    process_paths_fn=None,
-    held_lock_inodes_fn=None,
-):
+def gather(root, *, now_utc=None, today=None):
     manifest = load_pin_manifest(root, now_utc=now_utc, today=today)
-    mounts = (docker_mounts_fn or docker_mounts)()
+    mounts = docker_mounts()
     if mounts is None:
         return None, 0, manifest
-    busy, partial = (process_paths_fn or process_paths)(root)
-    inodes = (held_lock_inodes_fn or held_lock_inodes)()
+    busy, partial = process_paths(root)
+    inodes = held_lock_inodes()
     return Environment(mounts=mounts, busy=busy, held_inodes=inodes, pins=manifest.active), partial, manifest
 
 
-def collect(
-    root,
-    args,
-    *,
-    now_utc=None,
-    gather_fn=None,
-    remove_fn=None,
-    default_remove_fn=None,
-    open_candidate_fn=None,
-    remove_opened_fn=None,
-    clear_dir_fn=None,
-    builder_prune_fn=None,
-) -> int:
+def collect(root, args, *, now_utc=None) -> int:
     """Single-host GC execution backed by the shared safety/locking/removal engine (I9)."""
     root = Path(root)
     start_dt = utc_now(now_utc)
     now = start_dt.timestamp()
     cutoff = now - args.days * 86400
     real.cache_clear()
-    _gather = gather_fn or gather
-    _open_cand = open_candidate_fn or _open_candidate_fd
-    _remove_opened = remove_opened_fn or _remove_opened_entry
-    _builder_prune = builder_prune_fn or builder_prune
-    use_custom_remove = (remove_fn is not None and default_remove_fn is not None and remove_fn is not default_remove_fn)
+    use_custom_remove = remove is not _DEFAULT_REMOVE
 
     try:
         root_fd = os.open(Path(os.path.realpath(root)), _ROOT_OPEN_FLAGS)
@@ -3260,7 +3431,7 @@ def collect(
     try:
         try:
             _verify_root_identity(root, root_fd, root_stat)
-            env, partial, manifest = _gather(root, now_utc=start_dt)
+            env, partial, manifest = gather(root, now_utc=start_dt)
             _verify_root_identity(root, root_fd, root_stat)
         except (PinError, OSError) as error:
             reason = f'invalid evidence pin manifest ({root / PINS_FILE}): {error}'
@@ -3287,7 +3458,7 @@ def collect(
             try:
                 _verify_root_identity(root, root_fd, root_stat)
                 if time.time() - gathered > 60:
-                    env, _, manifest = _gather(root, now_utc=reread_dt)
+                    env, _, manifest = gather(root, now_utc=reread_dt)
                     gathered = time.time()
                 else:
                     manifest = load_pin_manifest(root, now_utc=reread_dt)
@@ -3314,7 +3485,7 @@ def collect(
                 continue
             try:
                 (parent_fd, child_name, target_fd, target_stat, ancestor_inodes,
-                 lock_fds, created_inodes, adjusted_mtimes, lock_reason) = _open_cand(
+                 lock_fds, created_inodes, adjusted_mtimes, lock_reason) = _open_candidate_fd(
                     root_fd, root, candidate.path, kind=candidate.kind,
                 )
             except OSError as error:
@@ -3352,14 +3523,9 @@ def collect(
                     kept.append(Candidate(candidate.path, candidate.kind, reason='entry replaced before deletion'))
                     continue
                 if use_custom_remove:
-                    remove_fn(candidate.path)
-                elif remove_opened_fn is not None:
-                    _remove_opened(parent_fd, child_name, target_fd, target_stat, allow_symlink=False)
+                    remove(candidate.path)
                 else:
-                    _remove_opened_entry(
-                        parent_fd, child_name, target_fd, target_stat,
-                        allow_symlink=False, clear_dir_fn=clear_dir_fn,
-                    )
+                    _remove_opened_entry(parent_fd, child_name, target_fd, target_stat, allow_symlink=False)
                 deleted += 1
                 deleted_allocated += candidate.allocated
                 emptied_inodes.update(ancestor_inodes)
@@ -3406,7 +3572,7 @@ def collect(
                     os.close(wip_fd)
     finally:
         os.close(root_fd)
-    docker = 'docker prune skipped' if args.no_docker_prune else _builder_prune(args.days, args.dry_run)
+    docker = 'docker prune skipped' if args.no_docker_prune else builder_prune(args.days, args.dry_run)
     freed = free_bytes(root) - before
     allocated = sum(c.allocated for c in chosen)
     end_dt = start_dt if now_utc is not None else utc_now()
@@ -4477,28 +4643,49 @@ def _plan_host_build_caches(
             active_refs, full_path=str(bc_dir), rel_path=bc_name,
             ignore_pids=ignore_busy_pids,
         ))
+        atime_err = _check_build_cache_mount_atime(bc_dir)
+        if atime_err:
+            bc_reasons.append(atime_err)
 
         newest = 0.0
         allocated = 0
         if not bc_reasons:
             try:
-                has_children = bool(os.listdir(bc_dir))
+                bc_fd = _open_path_dir_nofollow(bc_dir, noatime=True)
             except OSError as error:
                 bc_reasons.append(f'unreadable: {bc_dir} ({error})')
-                has_children = False
-            if not bc_reasons and not has_children:
-                bc_reasons.append('already_empty')
-        if not bc_reasons:
-            newest, allocated, inodes, scan_err = _scan_tree(bc_dir, cutoff, stop_early=True)
-            if scan_err:
-                bc_reasons.append(scan_err)
-            elif newest >= cutoff:
-                bc_reasons.append('within_grace_window')
-            if inodes & held_inodes:
-                bc_reasons.append('holds_locked_file')
+            else:
+                try:
+                    bc_stat = os.fstat(bc_fd)
+                    try:
+                        has_children = bool(os.listdir(bc_fd))
+                    except OSError as error:
+                        bc_reasons.append(f'unreadable: {bc_dir} ({error})')
+                        has_children = False
+                    if not bc_reasons and not has_children:
+                        bc_reasons.append('already_empty')
+                    if not bc_reasons:
+                        cand_bc = Candidate(bc_dir, 'build_cache')
+                        scan_fd(
+                            cand_bc, cutoff,
+                            target_fd=bc_fd, target_stat=bc_stat,
+                            stop_early=True, use_atime=True,
+                        )
+                        newest, allocated, inodes, scan_err = (
+                            cand_bc.newest, cand_bc.allocated, cand_bc.inodes, cand_bc.reason,
+                        )
+                        if scan_err:
+                            bc_reasons.append(scan_err)
+                        elif newest >= cutoff:
+                            bc_reasons.append('within_grace_window')
+                        if inodes & held_inodes:
+                            bc_reasons.append('holds_locked_file')
+                finally:
+                    os.close(bc_fd)
         else:
             try:
-                newest = os.lstat(bc_dir).st_mtime
+                st_bc = os.lstat(bc_dir)
+                newest = max(st_bc.st_atime, st_bc.st_mtime)
             except OSError:
                 pass
 
@@ -5736,7 +5923,7 @@ def run_host_agent(payload: dict) -> dict:
                         errors.append(f'refusing unexpected build_cache name: {bc_name!r}')
                         continue
                     try:
-                        bc_fd = _open_dir_nofollow(bc_root_fd, bc_name, context='build_cache')
+                        bc_fd = _open_dir_nofollow(bc_root_fd, bc_name, context='build_cache', noatime=True)
                     except OSError as error:
                         errors.append(f'{bc_target}: {error}')
                         continue
@@ -5746,8 +5933,16 @@ def run_host_agent(payload: dict) -> dict:
                         if expected_ino is not None and (bc_stat.st_dev, bc_stat.st_ino) != expected_ino:
                             kept_out.append({**bc_item, 'reasons': ['rechecked:inode_changed_since_plan']})
                             continue
+                        atime_err = _check_build_cache_mount_atime(bc_target, st_dev=bc_stat.st_dev)
+                        if atime_err:
+                            kept_out.append({**bc_item, 'reasons': [f'rechecked:{atime_err}']})
+                            continue
                         fresh_bc = Candidate(bc_target, 'build_cache')
-                        scan_fd(fresh_bc, cutoff, target_fd=bc_fd, target_stat=bc_stat, stop_early=True)
+                        scan_fd(
+                            fresh_bc, cutoff,
+                            target_fd=bc_fd, target_stat=bc_stat,
+                            stop_early=True, use_atime=True,
+                        )
                         if fresh_bc.reason:
                             kept_out.append({**bc_item, 'reasons': [f'rechecked:{fresh_bc.reason}']})
                             continue

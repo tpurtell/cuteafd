@@ -1324,7 +1324,7 @@ def test_launch_staging_never_prunes_sibling_layouts(tmp_path):
 
 def test_cache_gc_handles_content_addressed_wip_run_layouts(tmp_path):
     """Findings #6 & #7: scripts/dev/cache-gc discovers, protects mounted, and cleans unmounted serve-<inst>@<hex>."""
-    gc = _load_module("cache_gc_569", CACHE_GC)
+    gc = _load_module("cache_gc_host_agent_569", ROOT / "scripts/lib/cache_gc_host_agent.py")
     cache = tmp_path / "cache"
     mounted_dir = cache / "wip-run/inst/slot/serve-x@0123456789abcdef"
     idle_dir = cache / "wip-run/inst/slot/serve-x@fedcba9876543210"
