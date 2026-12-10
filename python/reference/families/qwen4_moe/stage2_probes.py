@@ -256,7 +256,7 @@ def seal_bundle(root,panel):
             if item.is_symlink() or not item.resolve().is_relative_to(directory.resolve()):
                 raise ValueError("unsafe evidence path")
             files.append({"path":str(item.relative_to(directory)),"bytes":item.stat().st_size,"sha256":sources.sha256(item)})
-    write_json(path,{"schema":"cuteafd.qwen4_moe.stage2-evidence/1","set_sha256":panel["set_sha256"],"files":files})
+    write_json(path,{"schema":"cuteafd.qwen4_moe.stage2-evidence/2","set_sha256":panel["set_sha256"],"files":files})
     qualification.stage2_evidence(root,panel)
     print("Locally validated evidence manifest; independently review before full scorer:",sources.sha256(path))
 

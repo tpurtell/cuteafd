@@ -214,12 +214,13 @@ def build_set(*, family: str, model: str, checkpoint: str, version: str, arm: di
     if family == "qwen4_moe":
         from families.qwen4_moe import sources as qmoe
         from families.qwen4_moe.legacy import validate_scored_legacy
+        from families.qwen4_moe.generation_identity import valid_arm
         binding = getattr(probe, "identity", {})
         if (checkpoint != qmoe.CHECKPOINT or model != checkpoint or recipe != "v2"
                 or binding.get("checkpoint") != checkpoint or binding.get("text_source") != "hf"
-                or binding.get("dtype") != "float32" or not binding.get("greedy_pilot_sha256")
+                or not valid_arm(binding)
                 or topup_b < 0 or topup_b % 2):
-            raise ValueError("Qwen4 MoE requires original-root F32 own-text and reviewed even topup plan")
+            raise ValueError("Qwen4 MoE requires original-root native generation identity and reviewed even topup plan")
         validate_scored_legacy(legacy_reference or {}, binding)
     if recipe == "v2" and (getattr(probe, "identity", {}).get("text_source") not in ("api", "hf", "engine") or recordings):
         raise ValueError("recipe v2 is defined for own-text api/hf generation without recordings")
@@ -1069,11 +1070,12 @@ def main(argv=None):
     p.add_argument("--api-wire-order", choices=("request", "sorted"), default="request",
                    help="JSON key order sent to the provider; 'sorted' only to reuse a verified pre-2026-10-31 cache")
     p.add_argument("--snapshot", type=pathlib.Path, help="local HF checkpoint for generation")
-    for name in ("lfs-lock", "runtime-lock", "pilot"):
+    for name in ("lfs-lock", "runtime-lock", "generation-identity"):
         p.add_argument("--qwen4-moe-" + name, type=pathlib.Path)
-    for name in ("lfs-sha", "runtime-sha", "pilot-sha", "legacy-sha"):
+    for name in ("lfs-sha", "runtime-sha", "generation-identity-sha", "legacy-sha"):
         p.add_argument("--qwen4-moe-" + name)
     p.add_argument("--qwen4-moe-device", choices=("cuda", "cpu"))
+    p.add_argument("--qwen4-moe-generation-dtype", choices=("bfloat16","float32"))
     auth = p.add_mutually_exclusive_group()
     auth.add_argument("--bench-token")
     auth.add_argument("--bench-token-file", type=pathlib.Path,
@@ -1088,8 +1090,8 @@ def main(argv=None):
     p.add_argument("--out", type=pathlib.Path)
     a = p.parse_args(argv)
     qwen4_moe_args = (a.qwen4_moe_lfs_lock, a.qwen4_moe_lfs_sha, a.qwen4_moe_runtime_lock,
-                      a.qwen4_moe_runtime_sha, a.qwen4_moe_pilot, a.qwen4_moe_pilot_sha,
-                      a.qwen4_moe_legacy_sha, a.qwen4_moe_device)
+                      a.qwen4_moe_runtime_sha, a.qwen4_moe_generation_identity, a.qwen4_moe_generation_identity_sha,
+                      a.qwen4_moe_legacy_sha, a.qwen4_moe_device, a.qwen4_moe_generation_dtype)
     if a.family == "qwen4_moe":
         from families.qwen4_moe import sources as qmoe
         from families.qwen4_moe.legacy import validate_scored_legacy
@@ -1097,7 +1099,7 @@ def main(argv=None):
                 or not a.snapshot or not a.legacy_reference or not all(qwen4_moe_args)
                 or a.qwen4_moe_device != "cuda" or a.pinned_text or a.retokenize_text
                 or a.recording or a.media_fixtures or a.topup_b < 0 or a.topup_b % 2):
-            p.error("Qwen4 MoE requires original BF16 HF F32 own-text v2, reviewed locks/pilot/legacy, CUDA venue and even B topups")
+            p.error("Qwen4 MoE requires original BF16-root HF own-text v2, explicit generation dtype, reviewed locks/identity/legacy, CUDA venue and even B topups")
         pin = qmoe.verify_metadata(a.snapshot)
         validate_scored_legacy(qmoe.sealed_json(a.legacy_reference, a.qwen4_moe_legacy_sha), pin)
     elif any(qwen4_moe_args):
@@ -1201,11 +1203,12 @@ def main(argv=None):
                 probe = EngineClient(renderer, a.response_cache, checkpoint=a.checkpoint, family=a.family,
                                      base=a.engine_base, token=a.bench_token, identity=identity, timeout=a.timeout)
             elif a.family == "qwen4_moe":
-                from families.qwen4_moe.text import Qwen4MoeHFClient
-                probe = Qwen4MoeHFClient(renderer, a.response_cache, snapshot=snapshot, identity=identity,
+                from families.qwen4_moe.generation_identity import IdentityClient
+                probe = IdentityClient(renderer, a.response_cache, snapshot=snapshot, identity=identity,
                     device=a.qwen4_moe_device, lfs_lock=a.qwen4_moe_lfs_lock, lfs_sha=a.qwen4_moe_lfs_sha,
                     runtime_lock=a.qwen4_moe_runtime_lock, runtime_sha=a.qwen4_moe_runtime_sha,
-                    pilot=a.qwen4_moe_pilot, pilot_sha=a.qwen4_moe_pilot_sha, topup_b=a.topup_b)
+                    pilot=a.qwen4_moe_generation_identity, pilot_sha=a.qwen4_moe_generation_identity_sha,
+                    topup_b=a.topup_b, precision=a.qwen4_moe_generation_dtype)
             else:
                 if a.family not in ("qwen3_5", "lfm3") or config.get("model_type") != a.family:
                     p.error("HF backend requires an official dense Qwen3.5 or LFM3 reference")

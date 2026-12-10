@@ -897,6 +897,21 @@ const QWEN4_MOE_ROOT_REVISION: &str = "c06f0c19d9411aba77f8d5948f69ae825c7161cb"
 
 /// Dormant original BF16/F32 reference contract. No publication pin is
 /// registered until a real, independently reviewed immutable package exists.
+fn qwen4_moe_generation_identity_sources(source: &Value, gates: &Value) -> bool {
+    gates["generation_identity_sha256"] == source["generation_identity_sha256"]
+        && gates["generation_prompts_sha256"] == source["generation_prompts_sha256"]
+        && gates["generation_identity_schema"] == "cuteafd.qwen4_moe.generation-identity/1"
+        && source["generation_identity_schema"] == gates["generation_identity_schema"]
+        && source["generation_dtype"] == gates["generation_dtype"]
+        && source["generation_route"] == gates["generation_route"]
+        && source.get("greedy_pilot_sha256").is_none()
+        && match gates["generation_dtype"].as_str() {
+            Some("bfloat16") => gates["generation_route"] == "vendor-eager-native-bf16-resident-text-lazy-ple",
+            Some("float32") => gates["generation_route"] == "vendor-eager-ordered-f32-lazy-text",
+            _ => false,
+        }
+}
+
 fn qwen4_moe_reference_sources(provenance: &Value, manifest: &Value, qualification: &Value) -> bool {
     let source = &provenance["source_pin"];
     let identity = &provenance["snapshot_identity"];
@@ -948,7 +963,7 @@ fn qwen4_moe_reference_sources(provenance: &Value, manifest: &Value, qualificati
         && source["modeling_qwen4_moe_sha256"] == "c9631783e2a1ed9719a325a7a681f19b4e53b3763eaf943bc18d40e5ee0ed164"
         && source["configuration_qwen4_moe_sha256"] == "5d714f2a1eed524da9b0d74daf425641733fb5028efb2868760b60660fd7334a"
         && ["lfs_lock_sha256","runtime_lock_sha256","payload_inventory_sha256","payload_receipt_sha256",
-            "greedy_pilot_sha256","sparse_receipt_sha256","cast_trace_sha256","evidence_manifest_sha256","legacy_reference_sha256",
+            "generation_identity_sha256","generation_prompts_sha256","generation_adapter_sha256","native_text_adapter_sha256","sparse_receipt_sha256","cast_trace_sha256","evidence_manifest_sha256","legacy_reference_sha256",
             "qualification_source_sha256","masking_utils_sha256","reference_adapter_sha256","layer_major_sha256",
             "golden_sha256","sources_sha256","shape_invariant_sha256","cast_ledger_sha256"]
             .iter().all(|key| sha256(&source[*key]))
@@ -962,7 +977,7 @@ fn qwen4_moe_reference_sources(provenance: &Value, manifest: &Value, qualificati
         && provenance["runtime"]["compute_capability"] == provenance["platform"]["capability"]
         && gates["probe_compute_capability"] == provenance["runtime"]["compute_capability"]
         && gates["payload_verified"] == true && gates["payload_shards"] == 33
-        && gates["greedy_pilot_sha256"] == source["greedy_pilot_sha256"]
+        && qwen4_moe_generation_identity_sources(source, gates)
         && gates["cast_trace"]["layers"] == 40 && gates["cast_trace"]["all_floating_dtype"] == "float32"
         && gates["cast_trace"]["observations"].as_u64().is_some_and(|n| n > 0)
         && *arithmetic == json!({"dtype":"float32","matmul_precision":"highest","torch_matmul_tf32":false,
@@ -1149,6 +1164,26 @@ fn qualification_label(qualification: &Value, manifest: &Value) -> Result<&'stat
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn qwen4_moe_generation_identity_metadata_disallows_mix() {
+        // Shape-only protocol test, not a passing reference/publication.
+        let mut binding = serde_json::json!({
+            "generation_identity_schema":"cuteafd.qwen4_moe.generation-identity/1",
+            "generation_identity_sha256":"a".repeat(64),
+            "generation_prompts_sha256":"b".repeat(64),
+            "generation_dtype":"bfloat16",
+            "generation_route":"vendor-eager-native-bf16-resident-text-lazy-ple"
+        });
+        let gates = binding.clone();
+        assert!(super::qwen4_moe_generation_identity_sources(&binding,&gates));
+        binding["generation_dtype"] = serde_json::json!("float32");
+        assert!(!super::qwen4_moe_generation_identity_sources(&binding,&gates));
+        let mut binding = gates.clone();
+        binding["greedy_pilot_sha256"] = serde_json::json!("c".repeat(64));
+        assert!(!super::qwen4_moe_generation_identity_sources(&binding,&gates));
+        assert!(!super::qwen4_moe_generation_identity_sources(&serde_json::Value::Null,&gates));
+    }
+
     #[test]
     fn qwen4_moe_refuses_missing_or_paired_qualification() {
         // Schema rejection only, no fabricated passing oracle or publication.

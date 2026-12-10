@@ -27,7 +27,8 @@ DETERMINISM = {"cublas_workspace_config": ":4096:8", "matmul_precision": "highes
                "torch_matmul_tf32": False, "cudnn_tf32": False, "deterministic_algorithms": True,
                "cudnn_deterministic": True, "cudnn_benchmark": False}
 FILES = {"lfs_lock_sha256": "lfs-lock.json", "runtime_lock_sha256": "runtime-lock.json",
-         "payload_receipt_sha256": "payload-verification.json", "greedy_pilot_sha256": "greedy-pilot.json",
+         "payload_receipt_sha256": "payload-verification.json",
+         "generation_identity_sha256": "generation-identity.json", "generation_prompts_sha256": "identity-prompts.json",
          "sparse_receipt_sha256": "sparse-qsa.json", "cast_trace_sha256": "cast-trace.json",
          "legacy_reference_sha256": "legacy-reference.json"}
 
@@ -46,19 +47,19 @@ def turn_evidence(prompt, generated, generation):
 
 def validate_own_text(panel, *, pilot_sha=None):
     """Each claimed gen role is an actual unmodified native turn ID extent."""
+    from .generation_identity import valid_arm
     validate_set(panel)
     arm = panel.get("generation_arm", {})
     if (panel["family"] != "qwen4_moe" or panel["checkpoint"] != sources.CHECKPOINT
             or panel.get("reference_snapshot") != IDENTITY
             or any(arm.get(k) != v for k, v in IDENTITY.items())
-            or arm.get("text_source") != "hf" or arm.get("dtype") != "float32"
+            or not valid_arm(arm)
             or arm.get("do_sample") is not False or arm.get("speculation") is not False
             or arm.get("prefix_cache") is not False
             or arm.get("template_kwargs") != {"preserve_thinking": True}
             or panel.get("recipe", {}).get("version", {}).get("id") != "own-text-v2"
-            or not sources.digest_is_sha256(arm.get("greedy_pilot_sha256"))
-            or (pilot_sha is not None and arm["greedy_pilot_sha256"] != pilot_sha)):
-        raise ValueError("Qwen4 MoE requires original-root native F32 own-text v2")
+            or (pilot_sha is not None and arm["generation_identity_sha256"] != pilot_sha)):
+        raise ValueError("Qwen4 MoE requires original-root native generation identity v2")
     blocks = standard_layout(panel["windows"])
     if (blocks.get("A"), blocks.get("C"), blocks.get("D"), blocks.get("E")) != (26,10,6,10):
         raise ValueError("Qwen4 MoE Standard-v2 block counts differ")
@@ -84,7 +85,10 @@ def validate_own_text(panel, *, pilot_sha=None):
         turns = p.get("turns", [])
         if (p.get("engine") != "hf" or not isinstance(turns, list) or not 1 <= len(turns) <= 8
                 or p.get("scored_end_turn") != len(turns) or p.get("scored_generated") != roles[start:].count("gen")
-                or p.get("generation", {}).get("source_pin") != arm.get("source_pin")):
+                or p.get("generation", {}).get("source_pin") != arm.get("source_pin")
+                or any(p.get("generation", {}).get(k) != arm.get(k) for k in
+                       ("dtype", "generation_identity_schema", "generation_identity_sha256",
+                        "generation_route", "in_request_cache"))):
             raise ValueError("native own-text turn provenance differs")
         covered = set()
         for t in turns:
@@ -287,7 +291,7 @@ def stage2_evidence(root, panel, inventory=None, *, reviewed_bundle_sha=None):
     if reviewed_bundle_sha is not None and reviewed_bundle_sha != bundle_sha:
         raise ValueError("reviewed Stage2 evidence manifest differs")
     bundle = json.loads(bundle_path.read_bytes())
-    if bundle.get("schema") != "cuteafd.qwen4_moe.stage2-evidence/1" or bundle.get("set_sha256") != panel["set_sha256"]:
+    if bundle.get("schema") != "cuteafd.qwen4_moe.stage2-evidence/2" or bundle.get("set_sha256") != panel["set_sha256"]:
         raise ValueError("Stage2 evidence manifest binding differs")
     entries = bundle.get("files", [])
     named = {row.get("path"): row for row in entries}
@@ -316,28 +320,38 @@ def stage2_evidence(root, panel, inventory=None, *, reviewed_bundle_sha=None):
     if not legacy or legacy["tokens"] != anchor["tokens"] or legacy.get("provenance",{}).get("sha256") != digests["legacy_reference_sha256"]:
         raise ValueError("actual sealed original-root legacy anchor differs from panel")
     gen_arm = panel["generation_arm"]
-    counts = validate_own_text(panel, pilot_sha=digests["greedy_pilot_sha256"])
-    from .text import validate_pilot
-    pilot = docs["greedy_pilot_sha256"]
+    counts = validate_own_text(panel, pilot_sha=digests["generation_identity_sha256"])
+    from .generation_identity import validate_identity, validate_prompt_manifest, SCHEMA
+    pilot = docs["generation_identity_sha256"]
     binding = pilot.get("binding", {})
     if (any(binding.get(k) != v for k,v in base.items()) or binding != gen_arm.get("source_pin")
-            or binding.get("device") != "cuda" or binding.get("dtype") != "float32"
+            or binding.get("device") != "cuda" or binding.get("dtype") != gen_arm.get("dtype")
             or binding.get("tokenizer_sha256") != TOKENIZER_SHA
-            or binding.get("generation_adapter_sha256") != sources.sha256(Path(__file__).with_name("text.py"))
+            or binding.get("generation_adapter_sha256") != sources.sha256(Path(__file__).with_name("generation_identity.py"))
+            or binding.get("native_text_adapter_sha256") != sources.sha256(Path(__file__).with_name("text.py"))
+            or binding.get("torch") != docs["runtime_lock_sha256"]["runtime_versions"]["torch"]
+            or binding.get("cuda") != docs["runtime_lock_sha256"]["runtime_versions"]["cuda"]
             or binding.get("harness_sha256") != base["golden_sha256"]
             or pilot.get("planned_topup_b") != standard_layout(panel["windows"])["B"]-12):
-        raise ValueError("greedy pilot/source identity differs")
-    validate_pilot(pilot,binding)
+        raise ValueError("generation identity/source differs")
+    validate_identity(pilot,binding)
+    validate_prompt_manifest(pilot,docs["generation_prompts_sha256"],digests["generation_prompts_sha256"])
     sparse = validate_sparse(docs["sparse_receipt_sha256"],panel,base,directory=directory,inventory=inventory,root=root)
     cast = validate_cast(docs["cast_trace_sha256"],base,panel)
     capability=docs["sparse_receipt_sha256"]["compute_capability"]
     if docs["cast_trace_sha256"]["compute_capability"] != capability:
         raise ValueError("sparse/cast probe runtime differs")
     expected = {**base, **digests, "evidence_manifest_sha256":bundle_sha,
-                "qualification_source_sha256": sources.sha256(__file__)}
+                "qualification_source_sha256": sources.sha256(__file__),
+                "generation_identity_schema":SCHEMA, "generation_dtype":binding["dtype"],
+                "generation_route":binding["route"],
+                "generation_adapter_sha256":binding["generation_adapter_sha256"],
+                "native_text_adapter_sha256":binding["native_text_adapter_sha256"]}
     gates = {"arithmetic": {"dtype":"float32", **DETERMINISM}, "payload_verified":True, "payload_shards":33,
              "sparse_qsa":sparse, "cast_trace":cast, "probe_compute_capability":capability,
-             "greedy_pilot_sha256":digests["greedy_pilot_sha256"],
+             "generation_identity_sha256":digests["generation_identity_sha256"],
+             "generation_identity_schema":SCHEMA, "generation_dtype":binding["dtype"],
+             "generation_route":binding["route"], "generation_prompts_sha256":digests["generation_prompts_sha256"],
              "generated_per_half":counts}
     return expected, gates, docs["runtime_lock_sha256"]
 
