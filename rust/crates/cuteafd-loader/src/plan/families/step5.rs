@@ -11,6 +11,7 @@ pub const DEFAULT_KV: cuteafd_core::GqaPlaneKvLayout = cuteafd_core::GqaPlaneKvL
 pub mod admission;
 pub mod exl3;
 pub mod native;
+pub mod decode;
 pub mod coordinator;
 pub mod ownership;
 #[cfg(test)]

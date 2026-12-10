@@ -128,6 +128,10 @@ pub(crate) struct ServeArgs {
     listen: String,
     #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u8).range(1..=64))]
     max_sequences: u8,
+    /// Per-lane verify rows, including anchors and drafts; independent of
+    /// the compiled owner envelope. Public Step-5 remains capped at 64.
+    #[arg(long, default_value = "auto")]
+    decode_rows: cuteafd_loader::plan::decode_rows::DecodeRowsSetting,
     #[arg(long)]
     model_id: Option<String>,
     #[command(flatten)]
@@ -172,10 +176,26 @@ impl ServeArgs {
         Ok(Step5KvFormats::resolve(default.into(), Some(self.kv_cache), sliding)?)
     }
 
+    fn decode_shape(&self) -> Result<cuteafd_loader::plan::families::step5::decode::DecodeShape> {
+        use cuteafd_loader::plan::{decode_rows::DecodeRowsRequest, families::step5::decode::DecodeShape};
+        Ok(DecodeShape::resolve_public(DecodeRowsRequest {
+            requested: self.decode_rows.as_option(),
+            concurrency: u64::from(self.max_sequences),
+            decode_lanes: 1,
+            rtx_gpus: if self.split_device.is_some() { 2 } else { 1 },
+            draft_length: self.draft_length.draft_length.map(u32::try_from).transpose()?,
+        })?)
+    }
+
     fn validate(&self) -> Result<()> {
         self.kv_formats()?;
         cuteafd_core::concurrency::validate("step5", u64::from(self.max_sequences))?;
         let shape = self.shape()?;
+        let decode = self.decode_shape()?;
+        // Keep the historical auto span clamp, but never silently clamp an
+        // explicit, planner-resolved scheduling budget.
+        ensure!(self.decode_rows.as_option().is_none() || decode.rows() as u64 <= shape.span_rows,
+            "Step-5 explicit verify-row budget exceeds admitted input span");
         ensure!(self.device >= 0 && self.split_device.is_none_or(|d| d >= 0 && d != self.device),
             "Step-5 needs one GPU or two distinct actual GPUs");
         // Transport check only: the checkpoint's own format and the shared
@@ -608,7 +628,11 @@ fn with_backend<T>(args: &ServeArgs,
     let mut execution = Execution::bind_native(&checkpoint, ownership, native, caches_ref, stages_ref, inputs.rows,
         transport, 92, 1)?;
     execution.configure_graphs(args.decode_graphs, args.decode_graph_buckets, graph_layout)?;
+    let decode = args.decode_shape()?;
+    let decode_budget = decode.rows().min(inputs.rows);
+    cuteafd_bench::context::set_resolved("decode-rows", &decode_budget.to_string());
     let backend = Step5Backend::new(&execution, caches.iter().collect(), &embedding, &target_input)?
+        .with_decode_budget(decode_budget)?
         .with_served_context(usize::try_from(admission.solved.served_context())?)?
         .with_admitted_host(admission.host_cache_bytes, admission.host_geometry)
         .with_prefill_depth(crate::shared::prefill_depth::PrefillDepth::new(usize::from(args.prefill_waves),
@@ -929,6 +953,31 @@ mod tests {
             assert_eq!(args.prefix.prefix_cache_entries, 20.max((5 * usize::from(c)).div_ceil(4)));
             assert_eq!(cuteafd_core::concurrency::state_slots(u64::from(c)), u64::from(c));
             assert_eq!(cuteafd_core::concurrency::queue_depth(u64::from(c)), u64::from(c));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn step5_cpu_decode_daemon_matches_public_planner() -> Result<()> {
+        use cuteafd_loader::plan::{decode_rows::{DecodeRowsRequest, DecodeRowsSetting}, families::step5::decode::DecodeCapacity};
+        for gpus in [1, 2] {
+            for value in [None, Some(16), Some(64), Some(0), Some(65), Some(96), Some(128), Some(129)] {
+                let mut args = args();
+                args.max_sequences = 16;
+                args.split_device = (gpus == 2).then_some(1);
+                args.decode_rows = DecodeRowsSetting(value);
+                let shared = cuteafd_loader::plan::resolve_decode_rows("step5", DecodeRowsRequest {
+                    requested: value, concurrency: 16, decode_lanes: 1, rtx_gpus: gpus, draft_length: None,
+                });
+                match shared {
+                    Ok(rows) => {
+                        let actual = args.decode_shape()?;
+                        assert_eq!(actual.rows(), rows as usize);
+                        assert_eq!(actual.capacity(), DecodeCapacity::M64);
+                    }
+                    Err(_) => assert!(args.decode_shape().is_err(), "{value:?}"),
+                }
+            }
         }
         Ok(())
     }
