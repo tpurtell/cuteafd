@@ -130,12 +130,12 @@ mod fp8_swa_feature_tests {
                 argv.push("--qualify-fp8-swa");
                 let parsed = Cli::command().try_get_matches_from(argv);
                 if cmd == &serve || !cfg!(feature = "dev-inkling-fp8-swa-qual") {
-                    assert!(parsed.is_err());
+                    assert!(parsed.is_err(), "unexpected private flag acceptance on {cmd}");
                 } else {
                     let cli = Cli::from_arg_matches(&parsed.unwrap()).unwrap();
                     match cli.command {
-                        crate::cli::Commands::Inkling2Golden(a) => assert!(a.qualify_fp8_swa),
-                        crate::cli::Commands::Inkling2MiniGolden(a) => assert!(a.qualify_fp8_swa),
+                        crate::cli::Commands::Inkling2Golden(a) => assert!(a.qualifies_fp8_swa()),
+                        crate::cli::Commands::Inkling2MiniGolden(a) => assert!(a.qualifies_fp8_swa()),
                         _ => panic!("expected feature-enabled golden only"),
                     }
                 }

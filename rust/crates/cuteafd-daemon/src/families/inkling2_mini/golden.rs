@@ -31,7 +31,8 @@ pub(crate) struct GoldenArgs {
     /// Local sliding-window target record (`SWA_KV_CACHE`, default `i8`).
     #[arg(long = "swa-kv-cache", default_value = "i8", value_parser = |value: &str| crate::families::inkling2::parse_swa_kv("inkling2_mini", value))]
     pub swa_format: cuteafd_core::GqaRowServingLayout,
-    /// Private candidate only: exact FP8 SWA readers must be present before allocation.
+    /// Private feature-enabled golden only: exact FP8 SWA readers required before allocation.
+    #[cfg(feature = "dev-inkling-fp8-swa-qual")]
     #[arg(long, hide = true)]
     pub(crate) qualify_fp8_swa: bool,
     /// JSON array of token ids.
@@ -85,6 +86,15 @@ pub(crate) struct GoldenArgs {
     pub prefix: PrefixArgs,
 }
 
+impl GoldenArgs {
+    pub(crate) fn qualifies_fp8_swa(&self) -> bool {
+        #[cfg(feature = "dev-inkling-fp8-swa-qual")]
+        { self.qualify_fp8_swa }
+        #[cfg(not(feature = "dev-inkling-fp8-swa-qual"))]
+        { false }
+    }
+}
+
 pub(crate) async fn run_golden(mut args: GoldenArgs) -> Result<()> {
     if let Some(layout) = args.kv_format.bms_layout() {
         return Err(cuteafd_core::BmsEngineNotWired {
@@ -92,8 +102,9 @@ pub(crate) async fn run_golden(mut args: GoldenArgs) -> Result<()> {
             gap: "standalone direct golden does not use the scheduler-owned BMS transaction",
         }.into());
     }
+    let qualify = args.qualifies_fp8_swa();
     super::super::inkling2::qualify_fp8_swa_candidate("inkling2_mini", true, 1, args.decode_rows as usize,
-        args.kv_format, &mut args.swa_format, &args.manifest, args.qualify_fp8_swa)?;
+        args.kv_format, &mut args.swa_format, &args.manifest, qualify)?;
     tokio::task::spawn_blocking(move || run(args)).await?
 }
 
@@ -211,7 +222,7 @@ fn run(mut args: GoldenArgs) -> Result<()> {
             context_tokens: tokens.len().max(4096) as u64,
             pool_tokens: args.pool_tokens,
             kv_format: args.kv_format, swa_format: args.swa_format,
-            qualify_fp8_swa: args.qualify_fp8_swa,
+            qualify_fp8_swa: args.qualifies_fp8_swa(),
             drafter: (args.dspark && args.draft.is_none()).then_some(args.draft_kv_cache),
             dflash: args.draft.as_deref().map(|p| (p, args.draft_kv_cache)),
             prefix: &args.prefix,

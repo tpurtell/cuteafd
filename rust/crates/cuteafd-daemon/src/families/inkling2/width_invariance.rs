@@ -482,7 +482,7 @@ pub(crate) fn run(args:&mut GoldenArgs)->Result<()>{
     let (mut execution,inputs,admitted,_,_media)=super::startup::whole(&library,&programs,&view,&checkpoint,&cfg,super::startup::Options{
         device:args.device,split_device:args.split_device,peers:&args.peers,manifest:&args.manifest,native_lib:&args.native_lib,
         prefill:PrefillShape{rows:args.prefill_rows as u64,waves:args.prefill_waves},decode_rows:args.decode_rows,sequences:args.max_sequences as u64,
-        context_tokens:0,pool_tokens:args.pool_tokens,kv_format:args.kv_format,swa_format:args.swa_format,qualify_fp8_swa:args.qualify_fp8_swa,drafter:Some(args.draft_kv_cache),
+        context_tokens:0,pool_tokens:args.pool_tokens,kv_format:args.kv_format,swa_format:args.swa_format,qualify_fp8_swa:args.qualifies_fp8_swa(),drafter:Some(args.draft_kv_cache),
         onboard:args.rtx_expert_layers.resolve(cfg.layers),prefix:&args.prefix,
         resident_weights:crate::shared::memory::budget::resident_weight_limit(),expert_usage:false,vision:&vision,decode_graphs:true})?;
     let kv_records = golden_kv_records(&execution);

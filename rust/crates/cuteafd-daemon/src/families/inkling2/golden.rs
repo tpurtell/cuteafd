@@ -20,8 +20,8 @@ pub(crate) struct GoldenArgs {
     #[arg(long = "swa-kv-cache", default_value = "i8", value_parser = |value: &str| crate::families::inkling2::parse_swa_kv("inkling2", value))]
     pub swa_format: cuteafd_core::GqaRowServingLayout,
     /// Private feature-enabled golden only: exact FP8 SWA readers required before allocation.
-    #[cfg_attr(feature = "dev-inkling-fp8-swa-qual", arg(long, hide = true))]
-    #[cfg_attr(not(feature = "dev-inkling-fp8-swa-qual"), arg(skip))]
+    #[cfg(feature = "dev-inkling-fp8-swa-qual")]
+    #[arg(long, hide = true)]
     pub(crate) qualify_fp8_swa: bool,
     /// JSON array of token ids; no tokenizer or prompt preprocessing in golden.
     #[arg(long)] pub tokens: PathBuf,
@@ -57,12 +57,22 @@ pub(crate) struct GoldenArgs {
     #[command(flatten)] pub prefix: crate::shared::prefix::PrefixArgs,
 }
 
+impl GoldenArgs {
+    pub(crate) fn qualifies_fp8_swa(&self) -> bool {
+        #[cfg(feature = "dev-inkling-fp8-swa-qual")]
+        { self.qualify_fp8_swa }
+        #[cfg(not(feature = "dev-inkling-fp8-swa-qual"))]
+        { false }
+    }
+}
+
 pub(crate) async fn run_golden(mut args: GoldenArgs) -> Result<()> {
     // Small's cold runner binds m64/TP1; width oracle binds the admitted rank/cap.
     let (parts, cap) = if args.width_invariance.is_empty() { (1, 64) }
         else { (1 + usize::from(args.split_device.is_some()), args.decode_rows as usize) };
+    let qualify = args.qualifies_fp8_swa();
     super::qualify_fp8_swa_candidate("inkling2", false, parts, cap,
-        args.kv_format, &mut args.swa_format, &args.manifest, args.qualify_fp8_swa)?;
+        args.kv_format, &mut args.swa_format, &args.manifest, qualify)?;
     tokio::task::spawn_blocking(move || run(args)).await?
 }
 
@@ -195,7 +205,7 @@ fn run(mut args: GoldenArgs) -> Result<()> {
     let library = unsafe { cuteafd_ffi::NativeLibrary::load_for_experts(&args.native_lib, geometry) }?;
     let device = Device { library: &library, id: args.device };
     let programs = device.run(|| Ok(library.programs()?.with_manifest(&args.manifest)?))?;
-    if args.qualify_fp8_swa {
+    if args.qualifies_fp8_swa() {
         let manifest = serde_json::from_slice(&std::fs::read(&args.manifest)?)?;
         cuteafd_loader::families::inkling2::require_fp8_swa_linked_programs(&manifest, &programs, false, 1, 64)?;
     }
