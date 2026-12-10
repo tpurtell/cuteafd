@@ -247,8 +247,31 @@ def import_staged(stage_receipt, receipt_path, *, nest='nest'):
     return receipt
 
 
-def verify(stage_receipt, import_receipt, hub, planner, programs, v4, receipt_path,
+# Verification receipts that authorize cleanup: every imported file's size and sha256 proven, with the
+# loader's readiness plan ('...-and-readiness-verified') or without it (the loader is not required).
+HASHES_VERIFIED = 'imported-hashes-verified'
+READINESS_VERIFIED = 'imported-hashes-and-readiness-verified'
+VERIFIED = (HASHES_VERIFIED, READINESS_VERIFIED)
+
+
+def verified_loader(verified):
+    """The loader state of a verification receipt that authorizes cleanup: 'passed' or 'not run'."""
+    status = verified.get('status')
+    loader = verified.get('loader', 'passed' if status == READINESS_VERIFIED else None)
+    if (status, loader) not in ((READINESS_VERIFIED, 'passed'), (HASHES_VERIFIED, 'not run')):
+        raise ValueError('verified imported snapshot required before cleanup')
+    return loader
+
+
+def verify(stage_receipt, import_receipt, hub, planner=None, programs=None, v4=None, receipt_path=None,
            coordinator_weight_budget_gib=None):
+    """Every imported snapshot file against the staged size and sha256, then, when a planner is given,
+    the loader's readiness plan on every view. The loader is optional: without a planner the receipt
+    says 'imported-hashes-verified' with loader 'not run'. A planner that was run must pass."""
+    if receipt_path is None:
+        raise ValueError('a verification receipt path is required')
+    if planner is not None and (programs is None or v4 is None):
+        raise ValueError('the readiness plan needs --programs and --v4 with --planner')
     staged, imported = load(stage_receipt), load(import_receipt)
     if imported.get('status') != 'offline-no-copy-imported' or imported['stage_sha256'] != sha256_file(stage_receipt):
         raise ValueError('matching completed no-copy import required')
@@ -263,6 +286,8 @@ def verify(stage_receipt, import_receipt, hub, planner, programs, v4, receipt_pa
         if path.stat().st_size != row['bytes'] or sha256_file(path) != row['sha256']:
             raise ValueError('imported snapshot differs: ' + name)
     views = ['original', 'k8-compact', 'k6-compact'] if (snapshot / 'cuteafd-mc.json').exists() else [None]
+    if planner is None:
+        views = []
     env = dict(os.environ, HF_HOME=str(hub.parent), CUTEAFD_DEPLOYMENT_TEST_PROGRAMS=str(programs),
                CUTEAFD_V4_PLACEMENT_INPUTS=str(v4))
     plans = {}
@@ -284,7 +309,9 @@ def verify(stage_receipt, import_receipt, hub, planner, programs, v4, receipt_pa
         if (not parsed['fits'] or parsed['config_error'] or parsed['missing_shards']
                 or parsed['numerics_deviations'] or parsed.get('hints')):
             raise ValueError('imported checkpoint not ready')
-    receipt = dict(schema='cuteafd-postpublish-verify-v1', status='imported-hashes-and-readiness-verified',
+    receipt = dict(schema='cuteafd-postpublish-verify-v1',
+        status=HASHES_VERIFIED if planner is None else READINESS_VERIFIED,
+        loader='not run' if planner is None else 'passed',
         stage_sha256=sha256_file(stage_receipt), import_sha256=sha256_file(import_receipt),
         repo_id=staged['repo_id'], commit=staged['commit'], snapshot=str(snapshot),
         verified_files=len(actual), plans=plans, copied_bytes=0, fetched_bytes=0)
@@ -509,7 +536,7 @@ def scratch_package_cleanup(root, scratch, verify_receipt, receipt_path, protect
     if receipt_path.exists() or receipt_path.is_symlink() or receipt_path.resolve() != receipt_path:
         raise ValueError('scratch cleanup requires a new canonical receipt outside the package')
     verified, staged, imported, pkt, audited = (records[n] for n in ('verification', 'stage', 'import', 'packet', 'audit'))
-    if (verified.get('schema') != 'cuteafd-postpublish-verify-v1' or verified.get('status') != 'imported-hashes-and-readiness-verified'
+    if (verified.get('schema') != 'cuteafd-postpublish-verify-v1' or verified.get('status') not in VERIFIED
             or staged.get('schema') != 'cuteafd-postpublish-stage-v1' or staged.get('status') != 'hardlinks-staged'
             or imported.get('schema') != 'cuteafd-postpublish-import-v1' or imported.get('status') != 'offline-no-copy-imported'
             or pkt.get('schema') != 'cuteafd-mcq-postpublish-packet-v1'
@@ -523,6 +550,7 @@ def scratch_package_cleanup(root, scratch, verify_receipt, receipt_path, protect
             or staged.get('audit_sha256') != proofs['audit']['sha256']
             or staged.get('package') != str(root)):
         raise ValueError('scratch cleanup requires exact matching verified MCQ stage/import/package receipts')
+    verified_loader(verified)
     terminal, progress = imported['result']['job'], imported['result']['import']
     if (terminal.get('finished') is not True or terminal.get('error') or terminal.get('cancelled')
             or progress.get('errors') or progress.get('cancelled') or progress.get('copied_bytes') != 0):
@@ -595,7 +623,7 @@ def scratch_package_cleanup(root, scratch, verify_receipt, receipt_path, protect
     before = shutil.disk_usage(root).free
     intent = dict(schema='cuteafd-postpublish-cleanup-v1', status='cleanup-preflight-verified' if dry_run else 'cleanup-started',
         scope='verified-mcq-package-only', roots=[str(root)], snapshot=str(snapshot), proofs=proofs,
-        verification_sha256=proofs['verification']['sha256'], dependency_check_sha256=proofs['dependency']['sha256'],
+        loader=verified_loader(verified), verification_sha256=proofs['verification']['sha256'], dependency_check_sha256=proofs['dependency']['sha256'],
         protected=list(map(str, protected)), verified_package_files=len(files),
         processes_with_inaccessible_proc_entries=inaccessible,
         process_check_note='Visible /proc checks only; caller must fence all producers and protect dependencies.',
@@ -628,8 +656,7 @@ def cleanup(verify_receipt, roots, receipt_path, protected, dependency_receipt, 
     SparkNest. A dry-run receipt is not an authorization for a later unlink.
     """
     verified = load(verify_receipt)
-    if verified['status'] != 'imported-hashes-and-readiness-verified':
-        raise ValueError('verified imported snapshot required before cleanup')
+    loader = verified_loader(verified)
     state = Path.home() / 'Developer/cuteafd/peerswarm.state'
     build_root = (state / 'caches/builds').resolve()
     scratch = state / 'work/scratch'
@@ -677,7 +704,7 @@ def cleanup(verify_receipt, roots, receipt_path, protected, dependency_receipt, 
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(path, dest)
     intent = dict(schema='cuteafd-postpublish-cleanup-v1', status='cleanup-preflight-verified' if dry_run else 'cleanup-started',
-        verification_sha256=sha256_file(verify_receipt), dependency_check_sha256=sha256_file(dependency_receipt),
+        loader=loader, verification_sha256=sha256_file(verify_receipt), dependency_check_sha256=sha256_file(dependency_receipt),
         roots=list(map(str, roots)),
         protected=list(map(str, protected)), retained=None if dry_run else str(evidence), logical_unlinked_bytes=logical,
         retained_hardlink_payload_bytes=sum(r['bytes'] for r in inodes.values() if r['nlink'] > r['removed_links']),
@@ -716,8 +743,11 @@ def main():
     i.add_argument('--receipt', type=Path, required=True)
     i.add_argument('--nest', default='nest', help='Installed nest executable (absolute path for service environments)')
     v = commands.add_parser('verify')
-    for key in ('stage-receipt', 'import-receipt', 'hub', 'planner', 'programs', 'v4', 'receipt'):
+    for key in ('stage-receipt', 'import-receipt', 'hub', 'receipt'):
         v.add_argument('--' + key, type=Path, required=True)
+    for key in ('planner', 'programs', 'v4'):
+        v.add_argument('--' + key, type=Path,
+                       help='Optional loader readiness plan (all three together); without them only the hashes are verified')
     v.add_argument('--coordinator-weight-budget-gib', type=float,
                    help='Explicit weights-only cap used by the qualified readiness plan')
     d = commands.add_parser('check-dependencies')

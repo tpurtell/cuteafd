@@ -126,8 +126,15 @@ def test_import_hardcodes_offline_no_copy_and_checks_zero_bytes(staged_inputs, m
     assert '--copy' not in calls[0] and '--spread' not in calls[0]
 
 
-def test_cleanup_never_accepts_unverified_receipt(tmp_path):
-    receipt = dump(tmp_path / 'verify.json', dict(status='verification-running'))
+@pytest.mark.parametrize('receipt', [
+    dict(status='verification-running'),
+    dict(status='verification-running', loader='not run'),
+    dict(status='imported-hashes-verified', loader='failed'),         # a loader that ran must have passed
+    dict(status='imported-hashes-verified'),                          # hashes only, without the loader state
+    dict(status='imported-hashes-and-readiness-verified', loader='not run'),
+], ids=['running', 'running-no-loader', 'loader-failed', 'no-loader-state', 'readiness-without-loader'])
+def test_cleanup_never_accepts_unverified_receipt(tmp_path, receipt):
+    receipt = dump(tmp_path / 'verify.json', receipt)
     with pytest.raises(ValueError, match='verified imported'):
         post.cleanup(receipt, [tmp_path], tmp_path / 'clean.json', [], tmp_path / 'dependencies.json')
 
@@ -463,3 +470,86 @@ def test_scratch_cleanup_refuses_truncated_job_inventory(monkeypatch):
                         lambda *args, **kwargs: SimpleNamespace(stdout=json.dumps([{}] * 100)))
     with pytest.raises(ValueError, match='complete active job inventory'):
         post.current_jobs()
+
+
+def _hash_only_chain(staged_inputs):
+    """stage + import receipts for a verify without the loader."""
+    staged = post.stage(**staged_inputs)
+    root = staged_inputs['receipt_path'].parent
+    imported = dump(root / 'import.json', dict(status='offline-no-copy-imported',
+        stage_sha256=post.sha256_file(staged_inputs['receipt_path'])))
+    return staged, imported, root
+
+
+def test_verify_without_a_planner_proves_hashes_and_records_the_loader_state(staged_inputs, monkeypatch):
+    staged, imported, root = _hash_only_chain(staged_inputs)
+    monkeypatch.setattr(post.subprocess, 'run', lambda *a, **k: pytest.fail('no planner may be run'))
+    receipt = post.verify(staged_inputs['receipt_path'], imported, Path(staged['repo']).parent,
+                          receipt_path=root / 'verify.json')
+    assert receipt['status'] == 'imported-hashes-verified' and receipt['loader'] == 'not run'
+    assert receipt['verified_files'] == len(staged['files']) and receipt['plans'] == {}
+    assert receipt['copied_bytes'] == 0 and receipt['fetched_bytes'] == 0
+    assert post.load(root / 'verify.json') == receipt and post.verified_loader(receipt) == 'not run'
+
+
+@pytest.mark.parametrize('damage', ['bytes', 'extra', 'missing', 'stale-import'])
+def test_verify_without_a_planner_stays_strict_on_identity_and_hashes(staged_inputs, damage):
+    staged, imported, root = _hash_only_chain(staged_inputs)
+    snapshot = Path(staged['repo']) / 'snapshots' / staged['commit']
+    target = snapshot / 'weight.safetensors'
+    if damage == 'bytes':
+        content = target.read_bytes()
+        blob = target.resolve()
+        target.unlink()
+        target.write_bytes(bytes(len(content)))            # same size, different bytes
+        assert blob.exists()
+    elif damage == 'extra':
+        (snapshot / 'extra.json').write_text('{}')
+    elif damage == 'missing':
+        target.unlink()
+    else:
+        dump(imported, dict(status='offline-no-copy-imported', stage_sha256='0' * 64))
+    with pytest.raises(ValueError, match='imported snapshot|no-copy import required'):
+        post.verify(staged_inputs['receipt_path'], imported, Path(staged['repo']).parent,
+                    receipt_path=root / 'verify.json')
+    assert not (root / 'verify.json').exists()
+
+
+def test_verify_with_a_planner_that_fails_is_refused(staged_inputs, monkeypatch):
+    staged, imported, root = _hash_only_chain(staged_inputs)
+    monkeypatch.setattr(post.subprocess, 'run',
+                        lambda *a, **k: SimpleNamespace(returncode=1, stderr='not servable by this build', stdout=''))
+    with pytest.raises(ValueError, match='readiness failed'):
+        post.verify(staged_inputs['receipt_path'], imported, Path(staged['repo']).parent,
+                    Path('/planner'), Path('/PROGRAMS.json'), Path('/v4'), root / 'verify.json')
+    assert post.load(root / 'verify.json')['status'] == 'verification-running'     # never a cleanup authorization
+    with pytest.raises(ValueError, match='needs --programs and --v4'):
+        post.verify(staged_inputs['receipt_path'], imported, Path(staged['repo']).parent,
+                    Path('/planner'), receipt_path=root / 'verify2.json')
+
+
+def test_scratch_cleanup_accepts_a_hash_verified_package_and_records_the_loader(scratch_package, tmp_path, monkeypatch):
+    p = scratch_package
+    assert post.load(p.inputs['verify_receipt'])['loader'] == 'passed'
+    # the same chain verified without the loader
+    monkeypatch.setattr(post.subprocess, 'run', lambda *a, **k: pytest.fail('no planner may be run'))
+    hashes = tmp_path / 'verify-hashes.json'
+    receipt = post.verify(p.inputs['stage_receipt'], p.inputs['import_receipt'], post.SPARKNEST_HUB,
+                          receipt_path=hashes)
+    assert receipt['status'] == 'imported-hashes-verified'
+    inputs = dict(p.inputs, verify_receipt=hashes)
+    dry = post.cleanup(**inputs, dry_run=True)
+    assert dry['status'] == 'cleanup-preflight-verified' and dry['loader'] == 'not run' and p.source.exists()
+    result = post.cleanup(**dict(inputs, receipt_path=tmp_path / 'applied.json'), apply=True)
+    assert result['status'] == 'owned-intermediates-removed' and result['loader'] == 'not run'
+    assert not p.root.exists() and p.target.read_bytes() == b'checkpoint bytes'
+
+
+def test_scratch_cleanup_refuses_a_hash_receipt_with_a_failed_loader(scratch_package, tmp_path):
+    p = scratch_package
+    receipt = post.load(p.inputs['verify_receipt'])
+    receipt.update(status='imported-hashes-verified', loader='failed')
+    forged = dump(tmp_path / 'verify-failed.json', receipt)
+    with pytest.raises(ValueError, match='verified imported snapshot required'):
+        post.cleanup(**dict(p.inputs, verify_receipt=forged), dry_run=True)
+    assert p.source.exists()
