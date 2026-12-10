@@ -35,7 +35,7 @@ impl Reply {
     fn region(self) -> (PartialWire, u8) {
         match self.0 {
             SparkReplyFormat::Bf16 => (PartialWire::Nvfp4, 0),
-            SparkReplyFormat::Nvfp4 => (PartialWire::Nvfp4, 1),
+            SparkReplyFormat::Nvfp4 => (PartialWire::Nvfp4Row, 1),
             SparkReplyFormat::Fp8 => (PartialWire::Fp8, 1),
         }
     }
@@ -229,7 +229,7 @@ mod tests {
                         reply.validate_wire(&wire, rows)?;
                         assert_eq!(
                             wire.payload(TOPK, HIDDEN)?.3,
-                            rows * TOPK * expected.row_bytes(HIDDEN).unwrap()
+                            rows * TOPK * cuteafd_loader::families::ergo::replies::PartialFormat::from(expected).row_bytes(HIDDEN)
                         );
                         wire.regions[0] = 2;
                         assert!(reply.validate_wire(&wire, rows).is_err());

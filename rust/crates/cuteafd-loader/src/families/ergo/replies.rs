@@ -2,7 +2,9 @@
 //!
 //! Every prefill step selects the prefill phase wire format and every
 //! decode/verify step selects the decode phase wire format; both default to
-//! `Bf16`. Format choice never depends on per-request segment
+//! `Bf16`. Ergo normalizes each expert after the reply, so its NVFP4 reply is
+//! the row-scaled record (`cuteafd_core::nvfp4_row`), never plain NVFP4.
+//! Format choice never depends on per-request segment
 //! length, batch composition, or batch row count, preserving strict
 //! decode/speculative invariance and exact prefix-cache restores.
 
@@ -14,11 +16,12 @@ pub enum PartialFormat {
 }
 
 impl PartialFormat {
-    /// Bytes of one `width`-element partial record (`8192` -> BF16 `16384`, FP8 `8448`, NVFP4 `4608`).
+    /// Bytes of one `width`-element partial record (`8192` -> BF16 `16384`, FP8 `8448`,
+    /// row-scaled NVFP4 `4624`).
     pub const fn row_bytes(self, width: usize) -> usize {
         match self {
             Self::Bf16 => width * 2,
-            Self::Nvfp4 => width / 2 + width / 16,
+            Self::Nvfp4 => width / 2 + width / 16 + cuteafd_core::nvfp4_row::ROW_SCALE_BYTES,
             Self::Fp8 => width + width / 32,
         }
     }
@@ -60,12 +63,7 @@ impl Default for ErgoPartialPolicy {
 impl ErgoPartialPolicy {
     pub fn from_formats(formats: cuteafd_core::spark_reply::SparkReplyFormats) -> Self {
         Self {
-            // BF16 unless SPARK_PREFILL_REPLY_FORMAT asks otherwise. The NVFP4 reply
-            // quantizes raw expert outputs before the per-expert RMS norm, with one E4M3
-            // scale per 16 values, no per-row scale and a 2^-9 scale floor
-            // (sparkinfer ergo_mxfp4.py). Small rows (late-layer outputs peak at 0.06-0.2)
-            // lose most of their values, and the norm then amplifies the loss. Follow-up:
-            // per-row scaling or normalizing before quantizing, then re-measure NVFP4.
+            // BF16 unless SPARK_PREFILL_REPLY_FORMAT asks otherwise.
             prefill: formats.prefill(false).into(),
             decode: formats.decode().into(),
         }
@@ -120,9 +118,7 @@ mod tests {
     use super::*;
     use cuteafd_core::{spark_reply::SparkReplyFormats, SparkReplyFormat};
 
-    /// Unset reply formats are BF16 in both phases: the NVFP4 prefill reply's 2^-9
-    /// scale floor before the per-expert RMS norm wrecks small expert outputs (#240).
-    /// NVFP4 stays an explicit request.
+    /// Unset reply formats are BF16 in both phases; NVFP4 (row-scaled) is an explicit request.
     #[test]
     fn unset_prefill_replies_stay_bf16_and_nvfp4_is_opt_in() {
         let unset = ErgoPartialPolicy::from_formats(SparkReplyFormats::default());
@@ -142,7 +138,8 @@ mod tests {
         assert_eq!(default.decode, PartialFormat::Bf16);
         assert_eq!(PartialFormat::Bf16.row_bytes(8192), 16384);
         assert_eq!(PartialFormat::Fp8.row_bytes(8192), 8448);
-        assert_eq!(PartialFormat::Nvfp4.row_bytes(8192), 4608);
+        assert_eq!(PartialFormat::Nvfp4.row_bytes(8192), 4624);
+        assert_eq!(cuteafd_core::nvfp4_row::record_bytes(8192), Some(4624));
 
         for prefill in [SparkReplyFormat::Bf16, SparkReplyFormat::Fp8, SparkReplyFormat::Nvfp4] {
             for decode in [SparkReplyFormat::Bf16, SparkReplyFormat::Fp8, SparkReplyFormat::Nvfp4] {
