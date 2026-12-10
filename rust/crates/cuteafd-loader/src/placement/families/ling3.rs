@@ -170,12 +170,15 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
             }
         }
         if gpus == 2 {
-            // One TP2 reduce of F32 hidden rows per KDA/FFN stage, double-buffered.
+            // The pair exchange's receive slots: an attention and an FFN slot of F32 hidden rows
+            // per lane (each prefill wave slot and the decode step), `workspace::peer_slots`.
             let receive = usize::try_from(rows.max(s.decode_rows) * cfg.hidden as u64 * 4)
                 .map_err(|_| Refusal::Overflow("ling3 peer exchange"))?;
-            let peer = crate::serving_capacity::PeerStorageLayout::new(2, receive, s.peer_diagnostics)
+            let slots = usize::try_from(workspace::peer_slots(s.prefill.waves))
+                .map_err(|_| Refusal::Overflow("ling3 peer exchange"))?;
+            let peer = crate::serving_capacity::PeerStorageLayout::new(slots, receive, s.peer_diagnostics)
                 .map_err(refusal)?;
-            for (name, bytes) in [("peer.recv", peer.receive_bytes * 2), ("peer.control", peer.control_bytes),
+            for (name, bytes) in [("peer.recv", peer.receive_bytes * slots), ("peer.control", peer.control_bytes),
                 ("peer.progress", peer.progress_bytes)] {
                 owners.push((at(name), bytes as u64, Category::Transport, "TP2 peer exchange"));
             }

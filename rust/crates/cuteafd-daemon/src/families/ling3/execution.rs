@@ -39,9 +39,8 @@
 //! the embedding and the Spark link, the last rank the head. Each prefill wave
 //! slot and the decode step have their own lane of receive slots.
 //!
-//! Refused with a typed error: BMS MLA records (the BMS page writers), a launch
-//! on two coordinator GPUs until its placement charges the lanes' receive
-//! slots, and on a pair RTX-onboarded routed experts (`PlanError::PairOnboarding`).
+//! Refused with a typed error: BMS MLA records (the BMS page writers) and, on
+//! a pair, RTX-onboarded routed experts ([`PlanError::PairOnboarding`]).
 use super::{
     experts::{RoutedExperts, Wave},
     graphs::{self, JoinedGraphs},
@@ -89,9 +88,6 @@ const PAGE: usize = PAGE_ROWS as usize;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ExecutionError {
-    #[error("Ling on two coordinator GPUs needs the TP2 peer exchange (KDA head-split and dense/shared FFN \
-        split reduces through peer_split), which stage 3 of the engine wires")]
-    PeerExchange,
     #[error("Ling MLA_KV_CACHE {0} (BMS) needs the BMS page writers (latent staging, open-write, seal) wired \
         into the MLA step, which the BMS stage of the engine adds")]
     BmsWriters(MlaKvLayout),
@@ -102,7 +98,6 @@ pub(crate) enum ExecutionError {
 
 /// Refuse, before any owner is built, a launch this execution does not run yet.
 pub(crate) fn check_launch(resolved: &Resolved) -> Result<(), ExecutionError> {
-    if resolved.ranks() != 1 { return Err(ExecutionError::PeerExchange); }
     if resolved.record.is_bms() { return Err(ExecutionError::BmsWriters(resolved.record)); }
     Ok(())
 }
@@ -979,8 +974,6 @@ mod tests {
 
     #[test]
     fn refusals_name_what_is_missing() {
-        let tp2 = ExecutionError::PeerExchange.to_string();
-        assert!(tp2.contains("peer_split") && tp2.contains("stage 3"));
         let bms = ExecutionError::BmsWriters(MlaKvLayout::I4m).to_string();
         assert!(bms.contains("BMS page writers"));
         assert!(ExecutionError::NoReplay.to_string().contains("L10a"));
