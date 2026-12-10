@@ -61,8 +61,8 @@ vocabulary head program), 1,048,576-token maximum context:
 
 ## Speculation
 
-`SPECULATOR=dspark` (opt-in; the default stays `off` until hardware
-qualification) drafts with the external `Amazon-FMR/Ergo-dspark` block
+Ergo drafts by default (`SPECULATOR=dspark`; `SPECULATOR=off` serves
+without it) with the external `Amazon-FMR/Ergo-dspark` block
 drafter (pinned revision `dd6ea892381880c614a3b6167efb37ebd6dc781f`): five
 layers, eight-token blocks with a confidence head, reading the target's
 joined residual after layers 1, 16, 31, 46 and 61. The whole drafter runs on
@@ -73,7 +73,17 @@ checkpoint's 32,768-token window; the exact prefix cache captures and restores
 those pages with each target snapshot. `DRAFT_KV_CACHE` picks the page format
 (`fp8` default, `bf16`, `i8`) and `SPECULATOR_FP8=on` selects FP8 drafter body
 projections (`auto`/`off`: checkpoint BF16). Launches refuse a layout whose
-drafter owners do not fit rather than serve without it.
+drafter owners do not fit rather than serve without it, and a missing drafter
+checkpoint fails the launch with its download command.
+
+Measured on the min cards (1 RTX PRO 6000 + 6 Sparks, `CONCURRENCY=64`, 2026-12-10, outputs
+byte-identical with drafts on and off, strict lossless at 64 and 128 rows):
+MXFP4 22.8 -> 41.6 tok/s at C1 (1.82x), 63.0 -> 79.5 at C4, 111.9 -> 118.2
+at C16; EXL3-K4-MC `k8-compact` 16.1 -> 21.0 at C1 (1.30x), 31.8 -> 38.0
+at C4, 67.7 -> 72.5 at C16. The drafter's weights and pages take about 40% of
+the min cards' KV pool (MXFP4 1.08M -> 0.65M tokens). On the max card the
+drafter's 6.5 GB on GPU1 leaves room for fewer onboarded expert layers (8 -> 3),
+so C1 gains 1.17x and 8K prefill loses about 6%.
 
 ## Layouts and cards
 

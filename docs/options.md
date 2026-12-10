@@ -836,9 +836,9 @@ replies raise 8K prefill from 505 to 605 tok/s (1.20x; `nvfp4` reaches 797) and
 pass the extra-optimization gate against BF16 replies (Standard-v2 prefill
 ΔKL −0.0007, KL upper95 0.0024, top-1 loss +0.0012).
 
-`SPECULATOR=off|dspark` defaults to `off` (`auto` resolves to `off` until
-hardware qualification). `SPECULATOR=dspark` drafts with the external
-`Amazon-FMR/Ergo-dspark` block drafter (pinned revision
+`SPECULATOR=off|dspark` defaults to `dspark` (unset and `auto` resolve to
+`dspark` on every layout; `off` serves without a drafter). `dspark` drafts with
+the external `Amazon-FMR/Ergo-dspark` block drafter (pinned revision
 `dd6ea892381880c614a3b6167efb37ebd6dc781f`; `SPECULATOR_MODEL_ID` and
 `SPECULATOR_MODEL_REVISION` override it), eight tokens per block from the
 target's layers 1, 16, 31, 46 and 61. The whole drafter lives on the RTX that
@@ -848,7 +848,8 @@ with each snapshot. `DRAFT_KV_CACHE=fp8|bf16|i8` defaults to `fp8` (ignored
 with `SPECULATOR=off`). `SPECULATOR_FP8=auto|off` keeps the checkpoint BF16
 drafter body; `on` uses FP8 body projection weights (fc, Markov head and norms
 stay BF16). A layout whose drafter owners do not fit is refused, never served
-without the drafter.
+without the drafter, and a missing drafter checkpoint fails the launch with its
+download command.
 
 ### MiniMax Serving
 
@@ -1337,7 +1338,7 @@ The old `-HQA` checkpoints were withdrawn from Hugging Face. Historical results 
 
 | Key | Default | Values | Notes |
 | --- | --- | --- | --- |
-| `SPECULATOR` | family default | `auto` (Qwen4/Kimi), `off`, `dflash2`, `dspark`, `mtp`, `dfly2` | An eligible Kimi/GLM Flash automatic external drafter must be installed, including its config; a missing checkpoint fails with a `nest hf download` command rather than silently serving without speculation. Explicit `off` and unsupported automatic targets remain off. For Qwen4 MoE (`qwen4_moe`), the planner's `auto` resolves to native MTP (depth 3; `SPECULATOR_DEPTH` overrides) only on the qualified layout, 1 RTX with no Spark experts, and only for a checkpoint with exactly one MTP layer; 2× RTX and Spark-expert layouts resolve to `off` until they pass strict lossless qualification. Explicit `SPECULATOR=mtp` still plans wherever the planner admits it (#551). A Kimi K3 (non-K3.1) target defaults to `dflash2` with `lightseekorg/kimi-k3-dflash2` pinned at `e77935fb4804e17eb55085bffd045eae1d779769` (the revision the K3 cards run; `SPECULATOR_MODEL_ID` / `SPECULATOR_MODEL_REVISION` override it); K3.1 targets default to `dspark`. K3.1 pairing reads verifier model/architecture declarations and target hidden/vocabulary/tap/mask dimensions from checkpoint metadata, including MC source identity; no checkpoint revision or core-view allowlist is used. Pairing mismatches name the field and refuse launch. Qwen4 MoE (`qwen4_moe`) on its qualified layouts (1× or 2× RTX, `SPARK_COUNT=0`, no BMS `GQA_KV_CACHE`) defaults to `SPECULATOR=dflash2`: the launcher selects the external `RadixArk/Qwen4-35B-A3B-Dflash2` drafter, pinned at `162f0a55c9d0649a91eaf7d4514df15f6c5c95c8` (`SPECULATOR_MODEL_ID` / `SPECULATOR_MODEL_REVISION` override it), which drafts seven tokens a block; `SPECULATOR=mtp` or `off` overrides the default, and a missing drafter checkpoint fails the launch with its download command rather than serving without speculation. On 1× RTX PRO 6000 with three interleaved rounds (2026-12-10, `DECODE_GRAPHS=on`, `fp8` KV, not a quiet-window qualification) it delivered a median 390.8 tok/s at C1 and 1392 tok/s at C8, against 241.4 and 1054 for native MTP and 149.4 and 758.9 with speculation off, ahead of MTP in every round. On 2× RTX the drafter stays with the embedding and head on the first card, and layers on the second card write their taps into its rows over peer access, ordered by the step's exit hop; on two RTX PRO 6000 (whole-layer split, three interleaved rounds, 2026-12-10, `DECODE_GRAPHS=on`, `fp8` KV, no power-cap or thermal slowdown, identical output text in every arm) it delivered a median 513.2 tok/s at C1 and 1860 tok/s at C8, against 220.6 and 1232 for native MTP and 147.2 and 873.5 with speculation off, ahead of MTP in every round. `SPECULATOR=dflash2` is refused with BMS `GQA_KV_CACHE`; BMS and Spark-expert layouts keep the planner's own `auto`. Ergo accepts `off` (default; `auto` resolves to `off` until hardware qualification) and opt-in `dspark` (`Amazon-FMR/Ergo-dspark`). |
+| `SPECULATOR` | family default | `auto` (Qwen4/Kimi), `off`, `dflash2`, `dspark`, `mtp`, `dfly2` | An eligible Kimi/GLM Flash automatic external drafter must be installed, including its config; a missing checkpoint fails with a `nest hf download` command rather than silently serving without speculation. Explicit `off` and unsupported automatic targets remain off. For Qwen4 MoE (`qwen4_moe`), the planner's `auto` resolves to native MTP (depth 3; `SPECULATOR_DEPTH` overrides) only on the qualified layout, 1 RTX with no Spark experts, and only for a checkpoint with exactly one MTP layer; 2× RTX and Spark-expert layouts resolve to `off` until they pass strict lossless qualification. Explicit `SPECULATOR=mtp` still plans wherever the planner admits it (#551). A Kimi K3 (non-K3.1) target defaults to `dflash2` with `lightseekorg/kimi-k3-dflash2` pinned at `e77935fb4804e17eb55085bffd045eae1d779769` (the revision the K3 cards run; `SPECULATOR_MODEL_ID` / `SPECULATOR_MODEL_REVISION` override it); K3.1 targets default to `dspark`. K3.1 pairing reads verifier model/architecture declarations and target hidden/vocabulary/tap/mask dimensions from checkpoint metadata, including MC source identity; no checkpoint revision or core-view allowlist is used. Pairing mismatches name the field and refuse launch. Qwen4 MoE (`qwen4_moe`) on its qualified layouts (1× or 2× RTX, `SPARK_COUNT=0`, no BMS `GQA_KV_CACHE`) defaults to `SPECULATOR=dflash2`: the launcher selects the external `RadixArk/Qwen4-35B-A3B-Dflash2` drafter, pinned at `162f0a55c9d0649a91eaf7d4514df15f6c5c95c8` (`SPECULATOR_MODEL_ID` / `SPECULATOR_MODEL_REVISION` override it), which drafts seven tokens a block; `SPECULATOR=mtp` or `off` overrides the default, and a missing drafter checkpoint fails the launch with its download command rather than serving without speculation. On 1× RTX PRO 6000 with three interleaved rounds (2026-12-10, `DECODE_GRAPHS=on`, `fp8` KV, not a quiet-window qualification) it delivered a median 390.8 tok/s at C1 and 1392 tok/s at C8, against 241.4 and 1054 for native MTP and 149.4 and 758.9 with speculation off, ahead of MTP in every round. On 2× RTX the drafter stays with the embedding and head on the first card, and layers on the second card write their taps into its rows over peer access, ordered by the step's exit hop; on two RTX PRO 6000 (whole-layer split, three interleaved rounds, 2026-12-10, `DECODE_GRAPHS=on`, `fp8` KV, no power-cap or thermal slowdown, identical output text in every arm) it delivered a median 513.2 tok/s at C1 and 1860 tok/s at C8, against 220.6 and 1232 for native MTP and 147.2 and 873.5 with speculation off, ahead of MTP in every round. `SPECULATOR=dflash2` is refused with BMS `GQA_KV_CACHE`; BMS and Spark-expert layouts keep the planner's own `auto`. Ergo defaults to `dspark` (`Amazon-FMR/Ergo-dspark`, pinned at `dd6ea892381880c614a3b6167efb37ebd6dc781f`; `SPECULATOR_MODEL_ID` / `SPECULATOR_MODEL_REVISION` override it) on every layout, and `off` serves without it; a missing drafter checkpoint fails the launch with its download command. |
 | `SPECULATOR_MODEL_ID` | family default | HF repo id | External drafter checkpoint. |
 | `SPECULATOR_MODEL_REVISION` | empty | 40–64 lowercase hex | Drafter revision. |
 | `SPECULATOR_DEPTH` | 3 for local Qwen/Step-5, else 1 | positive int | Native MTP draft depth. |
@@ -1703,9 +1704,9 @@ Speculator (`SPECULATOR`):
 
 | Value | V4.1 | V4 | GLM 5.3 / ML4 | GLM Flash | MiMo | Qwen4 | Qwen dense | Kimi K3 | Step-5 | Muse | Inkling | Inkling Mini | Hy4-flash | Hy4 | MiniMax | ERNIE | Ergo | LFM3 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `off` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ (default unless hidden is 5120) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ (default) | ✓ (default) |
+| `off` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ (default unless hidden is 5120) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ (default) |
 | `dflash2` | ✗ | ✗ | ✓ (GLM 5.3 only; default) | ✓ (default) | ✓ (launcher default with a bundled drafter) | ✗ | ✗ | ✓ (K3 non-K3.1 targets: default, `lightseekorg/kimi-k3-dflash2`) | ✗ | ✓ (default) | ✗ | ✓ (default) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
-| `dspark` | ✓ (default) | ✓ (default) | ✓ (Mistral Large 4 only; default) | ✓ | ✗ | ✗ | ✓ (default when hidden is 5120) | ✓ (K3.1 only; default) | ✗ | ✗ | ✓ (default) | ✓ | ✗ | ✗ | ✓ (default) | ✓ (default) | ✗ | ✗ |
+| `dspark` | ✓ (default) | ✓ (default) | ✓ (Mistral Large 4 only; default) | ✓ | ✗ | ✗ | ✓ (default when hidden is 5120) | ✓ (K3.1 only; default) | ✗ | ✗ | ✓ (default) | ✓ | ✗ | ✗ | ✓ (default) | ✓ (default) | ✓ (default) | ✗ |
 | `mtp` | ✗ | ✗ | ✗ | ✗ | ✓ | ✓ (default) | ✓ | ✗ | ✓ (default) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `dfly2` | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ (default) | ✓ (default) | ✗ | ✗ | ✗ | ✗ |
 
@@ -1715,8 +1716,8 @@ For an external MiMo drafter, set `SPECULATOR=dflash2` and `SPECULATOR_MODEL_ID`
 With no speculator chosen, direct `cuteafd plan` also defaults MiMo to DFlash2 with
 `--drafter-snapshot`, or `SPECULATOR_MODEL_ID` or `DRAFT_MODEL_ID` in its config. If an external
 default drafter is missing, the launch is refused instead: GLM 5.3, GLM Flash,
-dense Qwen with hidden size 5120, Kimi K3.1, Muse and Inkling Mini. Families
-with no supported drafter (Ergo, LFM3 and dense Qwen 9B) stay `off`:
+dense Qwen with hidden size 5120, Kimi K3.1, Muse, Inkling Mini and Ergo. Families
+with no supported drafter (LFM3 and dense Qwen 9B) stay `off`:
 `cuteafd bench` records `spec_lossless` as `skipped` (`no speculator`) and
 `spec_lossless_set` as `unsupported` (`no speculator: nothing to check`), and
 cards report `speculator none`.
