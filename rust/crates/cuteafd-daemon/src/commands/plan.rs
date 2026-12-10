@@ -2109,8 +2109,7 @@ fn kimi_qualification<'a>(args: &'a PlanArgs, _cfg: &'a std::collections::BTreeM
 fn mimo_drafter_available(args: &PlanArgs, snapshot: &std::path::Path,
     cfg: &std::collections::BTreeMap<String, String>) -> bool {
     args.drafter_snapshot.is_some() || snapshot.join("dflash").is_dir()
-        || ["SPECULATOR_MODEL_ID", "DRAFT_MODEL_ID"].iter()
-            .any(|key| cfg.get(*key).is_some_and(|value| !value.is_empty()))
+        || cfg.get("SPECULATOR_MODEL_ID").is_some_and(|value| !value.is_empty())
 }
 
 /// Layouts where Qwen4 MoE native MTP passed strict lossless qualification (#333 Gate A):
@@ -2188,8 +2187,7 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
     }
     if args.speculator == "auto" {
         args.speculator = cfg.get("SPECULATOR").cloned().unwrap_or_else(|| {
-            if cfg.get("DRAFT_MODEL_ID").is_some_and(|v| !v.is_empty()) { "dflash2".into() }
-            else if let Some(mode) = cfg.get("DSPARK") { if mode == "on" { "dspark" } else { "off" }.into() }
+            if let Some(mode) = cfg.get("DSPARK") { if mode == "on" { "dspark" } else { "off" }.into() }
             else if family == "qwen4" { "auto".into() }
             else { default.into() }
         });
@@ -2294,8 +2292,7 @@ fn file_args(mut args: PlanArgs, snapshot: &std::path::Path) -> Result<PlanArgs>
         args.role.as_deref().is_none_or(|r| matches!(r, "coordinator" | "rtx0" | "rtx1" | "drafter"))
     };
     if needs_drafter && args.drafter_snapshot.is_none() && matches!(args.speculator.as_str(), "dflash2" | "dspark") {
-        let model = cfg.get("SPECULATOR_MODEL_ID").or_else(|| cfg.get("DRAFT_MODEL_ID"))
-            .filter(|v| !v.is_empty()).map(String::as_str).or(match (family, args.speculator.as_str()) {
+        let model = cfg.get("SPECULATOR_MODEL_ID").filter(|v| !v.is_empty()).map(String::as_str).or(match (family, args.speculator.as_str()) {
                 ("qwen3_5", "dspark") => Some("RadixArk/Qwen3.8-27B-DSpark"),
                 ("kimi_k3", "dspark") => Some(cuteafd_core::launch_settings::KIMI_K31_DSPARK),
                 ("kimi_k3", "dflash2") if args.kimi_k3_target => Some(cuteafd_core::launch_settings::KIMI_K3_DFLASH2),
@@ -2308,8 +2305,7 @@ fn file_args(mut args: PlanArgs, snapshot: &std::path::Path) -> Result<PlanArgs>
             });
         if let Some(model) = model {
             let hf_home = args.hf_home.clone().unwrap_or_else(default_hf_home);
-            let revision = cfg.get("SPECULATOR_MODEL_REVISION").or_else(|| cfg.get("DRAFT_MODEL_REVISION"))
-                .filter(|v| !v.is_empty()).map(String::as_str).or_else(|| {
+            let revision = cfg.get("SPECULATOR_MODEL_REVISION").filter(|v| !v.is_empty()).map(String::as_str).or_else(|| {
                     if family == "kimi_k3" && model == cuteafd_core::launch_settings::KIMI_K31_DSPARK {
                         return Some(cuteafd_core::launch_settings::KIMI_K31_DSPARK_REVISION);
                     }
@@ -5916,6 +5912,25 @@ mod tests {
     }
 
     #[test]
+    fn drafter_checkpoint_keys_never_select_the_speculator() {
+        // run-family picks the speculator from SPECULATOR alone (#595): neither the drafter
+        // checkpoint key nor the removed DRAFT_MODEL_ID spelling turns Qwen4 MoE auto into DFlash2.
+        let target = tempfile::tempdir().unwrap();
+        let mut config: serde_json::Value = serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
+            "/../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"))).unwrap();
+        config["text_config"]["mtp_num_hidden_layers"] = 1.into();
+        std::fs::write(target.path().join("config.json"), config.to_string()).unwrap();
+        for key in ["SPECULATOR_MODEL_ID", "DRAFT_MODEL_ID"] {
+            let mut request = args(target.path(), 0, false);
+            request.rtx = 1;
+            request.speculator = "auto".into();
+            let cfg = std::collections::BTreeMap::from([(key.into(), "test/drafter".into())]);
+            resolve_speculator(&mut request, target.path(), "qwen4_moe", &cfg).unwrap();
+            assert_eq!(request.speculator, "mtp", "{key}");
+        }
+    }
+
+    #[test]
     fn qwen4_moe_auto_mtp_default_is_scoped_to_qualified_layouts() {
         let target = tempfile::tempdir().unwrap();
         std::fs::write(target.path().join("config.json"),
@@ -6539,6 +6554,8 @@ mod tests {
         let request = args(dir.path(), 4, false);
         let configured = [("SPECULATOR_MODEL_ID".into(), "community/pairable-drafter".into())].into_iter().collect();
         assert!(mimo_drafter_available(&request, dir.path(), &configured));
+        let removed = [("DRAFT_MODEL_ID".into(), "community/pairable-drafter".into())].into_iter().collect();
+        assert!(!mimo_drafter_available(&request, dir.path(), &removed));
     }
 
     #[test]

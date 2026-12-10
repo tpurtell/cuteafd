@@ -1987,6 +1987,72 @@ def capture_mimo_real_planner_launch(snapshot: Path, example: Path, binary: Path
         assert any(item["category"] == "drafter" and item["bytes"] > 0 for item in lead["items"]), lead
 
 
+def capture_speculator_override_parity(checkpoint: Path, binary: Path, temporary: Path) -> None:
+    """One SPECULATOR_MODEL_ID/REVISION config, one drafter snapshot (#595).
+
+    serve's --draft, the real planner on the config run-family hands it, and a direct
+    `cuteafd plan --config` on the operator's file must all resolve the pinned revision.
+    The drafter's refs/main names another snapshot, so a resolver that dropped the
+    revision, or read any other key, lands on a different directory. CHECKPOINT carries
+    a bundled dflash/ drafter, so legacy DRAFT_MODEL_* keys must leave that one in use.
+    """
+    drafter, pinned, main = "test/pinned-drafter", "c" * 40, "d" * 40
+
+    def stage(case: Path) -> Path:
+        root = case / "hf" / "hub" / f"models--{drafter.replace('/', '--')}"
+        for revision in (pinned, main):
+            (root / "snapshots" / revision).mkdir(parents=True)
+            (root / "snapshots" / revision / "config.json").write_text("{}")
+        (root / "refs").mkdir()
+        (root / "refs" / "main").write_text(main)
+        return (root / "snapshots" / pinned).resolve()
+
+    def launch(case: Path, keys: str) -> subprocess.CompletedProcess[str]:
+        return _family_launch_result(case, json.loads((checkpoint / "config.json").read_text()),
+                                     "test/mimo-drafter-pair", keys, checkpoint_source=checkpoint)
+
+    def planned_drafters(case: Path, snapshot: Path, *args: str) -> list[Path]:
+        run = subprocess.run([str(binary), "plan", str(snapshot), "--files", "--json", *args],
+                             env={**os.environ, "HF_HOME": str(case / "hf")},
+                             capture_output=True, text=True, timeout=300)
+        assert run.returncode == 0, run.stderr
+        return [Path(extra["snapshot"]).resolve()
+                for extra in json.loads(run.stdout).get("additional_snapshots", [])
+                if extra["role"] == "drafter"]
+
+    keys = (f"SPECULATOR=dflash2\nSPECULATOR_MODEL_ID={drafter}\n"
+            f"SPECULATOR_MODEL_REVISION={pinned}\nVISION=off\nAUDIO=off\n")
+    case = temporary / "speculator"
+    expected = stage(case)
+    result = launch(case, keys)
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    serve = next(shlex.split(line) for line in lines if "serve-mimo --snapshot" in line)
+    plan = next(shlex.split(line) for line in lines if "cuteafd plan " in line and "--deployment" in line)
+    assert "--drafter-snapshot" not in plan, "the MiMo planner resolves its drafter from the config"
+    assert Path(serve[serve.index("--draft") + 1]).resolve() == expected, serve
+    snapshot = Path(serve[serve.index("--snapshot") + 1])
+    forwarded = next(Path(mount.removesuffix(":/run/cuteafd-plan.config:ro")) for mount in plan
+                     if mount.endswith(":/run/cuteafd-plan.config:ro"))
+    assert planned_drafters(case, snapshot, "--config", str(forwarded),
+                            "--speculator", plan[plan.index("--speculator") + 1],
+                            "--vision", "off", "--audio", "off") == [expected], forwarded.read_text()
+    operator = case / "operator.config"
+    operator.write_text(keys)
+    assert planned_drafters(case, snapshot, "--config", str(operator)) == [expected]
+
+    legacy_keys = (f"SPECULATOR=dflash2\nDRAFT_MODEL_ID={drafter}\n"
+                   f"DRAFT_MODEL_REVISION={pinned}\nVISION=off\nAUDIO=off\n")
+    legacy = temporary / "legacy"
+    stage(legacy)
+    refused = launch(legacy, legacy_keys)
+    assert refused.returncode == 2, refused.stderr
+    assert "unknown configuration key: DRAFT_MODEL_ID" in refused.stderr, refused.stderr
+    operator = legacy / "operator.config"
+    operator.write_text(legacy_keys)
+    assert planned_drafters(legacy, snapshot, "--config", str(operator)) == []
+
+
 def capture_native_exlr8_capability_deployment(deployment_path: Path) -> None:
     """Inspect actual launcher validation for declared native coordinator worlds."""
     deployment = json.loads(deployment_path.read_text())
