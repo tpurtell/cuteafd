@@ -1,0 +1,2322 @@
+//! Step 0B wire-ingest micro-benchmark for RFC #574 (§4.1B): `ergo-reply-replay`.
+//!
+//! Streams Ergo's exact 8K prefill `i8` per-route partial-reply traffic (63 routed
+//! layers × 3 waves = 189 waves across 6 Spark ranks -> 1 RTX coordinator) over
+//! CuteAFD's real persistent RoCE RC QP transport (`SparkExperts` +
+//! `serve_protocol_v2_verbs_host_with_executor`) with **zero Spark GPU compute**.
+//!
+//! Exact Ergo 8K prefill wire math (`ExpertGeometry::ERGO`: H=8192, K=8, E=256,
+//! 63 routed layers 1..=63, `unit_rows = 2752`, `waves = [2752, 2752, 2688]`):
+//! - One `(row, route)` `i8` record: `8192 + 8192/32 + 8192/64 = 8,576` B.
+//! - One token row per rank (`K = 8`): `8 * 8,576 = 68,608` B.
+//! - Full 2752-row wave reply per rank: `188,809,216` B payload (`188,809,312` B wire,
+//!   `188,809,344` B debug-bound ring slot capacity).
+//! - 189 waves × 6 ranks reply ingest (6 Sparks -> 1 RTX):
+//!   `212,449,886,208` B payload / `212,449,995,072` B wire (`212.450 GB`).
+//! - 189 waves × 6 ranks request egress (1 RTX -> 6 Sparks, FP8 K32 + routes + headers):
+//!   `26,581,117,248` B wire (`26.581 GB`).
+//! - Total coordinator NIC engine wire bytes (TX + RX):
+//!   `239,031,112,320` B (`239.031 GB`, `29.18 MB/token`) — matching live `sp574-s1`
+//!   measurements (`coordinator mlx5_0/1 = 239031112320`, per-rank `= 39838518720`).
+//!
+//! Hard stop / re-plan rule (RFC #574 §4.1B): fail-closed STOP if sustained
+//! 6-Spark -> 1-RTX reply ingest is `<= 26.0 GB/s` (reporting both pure RX reply
+//! ingest GB/s and bidirectional TX+RX total wire GB/s alongside wall seconds).
+
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use bytes::Bytes;
+use cuteafd_core::expert_geometry::PARTIAL_RESPONSE_HEADER_BYTES;
+use cuteafd_core::memory_layout::{MemoryKind, Tag};
+use cuteafd_core::ExpertGeometry;
+use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
+use cuteafd_loader::families::ergo::replies::PartialFormat;
+use cuteafd_transport::expert::{BackboneRequest, SparkExperts, SparkWorld, V41Tp4Tcp, WaveReceipt};
+use cuteafd_transport::traffic::{self, HostLoad, PortSample};
+use cuteafd_transport::{
+    fabric, gpu_landing_probe, load_verbs_host_native_library,
+    serve_protocol_v2_tcp_listener_with_executor, serve_protocol_v2_verbs_host_with_executor,
+    set_verbs_host_native_library_path, DeviceLanding, ExpertProtocolV2Request,
+    ExpertProtocolV2Response, ExpertProtocolV2RouteEntry, ExpertProtocolV2RowDescriptor,
+    ExpertV2Dtype, ExpertV2SourceKind, GpuLandingProbe, LandingSlice, PartialReplyPlan,
+    PartialWire, ProtocolV2ExecutorResponseRef, ProtocolV2ExpertExecutor,
+    ProtocolV2RequestDevicePayload, SparkSessionShape, TcpTransportConfig,
+    VerbsHostProtocolV2ResponsePayload, EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES,
+    EXPERT_PROTOCOL_V2_REQUEST_HEADER_LEN, EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN,
+    EXPERT_PROTOCOL_V2_ROUTE_ENTRY_LEN, EXPERT_PROTOCOL_V2_ROW_DESCRIPTOR_LEN,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, VecDeque};
+use std::env;
+use std::ffi::c_void;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const ERGO_ROUTED_LAYERS: usize = 63;
+const ERGO_DEFAULT_TOKENS: usize = 8192;
+const ERGO_DEFAULT_UNIT_ROWS: u32 = 2752;
+const ERGO_DEFAULT_WAVES_IN_FLIGHT: usize = 3;
+const ERGO_DEFAULT_RING_DEPTH: usize = 4;
+const ERGO_DEFAULT_WORLD: usize = 6;
+const ERGO_DEFAULT_WARMUP_WAVES: usize = 6;
+const DEFAULT_STOP_THRESHOLD_GB_S: f64 = 26.0;
+const PLACEMENT_VERSION: u64 = 17;
+const LANDING_ALIGNMENT: usize = cuteafd_core::serving_capacity::SPARK_INTAKE_EXPORT_ALIGNMENT as usize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum WireFormat {
+    I8,
+    Fp8,
+    Nvfp4,
+    Bf16,
+}
+
+impl WireFormat {
+    fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "i8" => Ok(Self::I8),
+            "fp8" => Ok(Self::Fp8),
+            "nvfp4" | "nvfp4r" => Ok(Self::Nvfp4),
+            "bf16" => Ok(Self::Bf16),
+            other => bail!("unsupported Ergo partial format `{other}`; expected i8|fp8|nvfp4|bf16"),
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::I8 => "i8",
+            Self::Fp8 => "fp8",
+            Self::Nvfp4 => "nvfp4",
+            Self::Bf16 => "bf16",
+        }
+    }
+
+    const fn partial_format(self) -> PartialFormat {
+        match self {
+            Self::I8 => PartialFormat::I8,
+            Self::Fp8 => PartialFormat::Fp8,
+            Self::Nvfp4 => PartialFormat::Nvfp4,
+            Self::Bf16 => PartialFormat::Bf16,
+        }
+    }
+
+    #[cfg(test)]
+    const fn core_format(self) -> cuteafd_core::SparkReplyFormat {
+        match self {
+            Self::I8 => cuteafd_core::SparkReplyFormat::I8,
+            Self::Fp8 => cuteafd_core::SparkReplyFormat::Fp8,
+            Self::Nvfp4 => cuteafd_core::SparkReplyFormat::Nvfp4,
+            Self::Bf16 => cuteafd_core::SparkReplyFormat::Bf16,
+        }
+    }
+
+    /// Matches `families/ergo/operators.rs::Reply::region` verbatim.
+    const fn region(self) -> (PartialWire, u8) {
+        match self {
+            Self::Bf16 => (PartialWire::Nvfp4, 0),
+            Self::Nvfp4 => (PartialWire::Nvfp4Row, 1),
+            Self::Fp8 => (PartialWire::Fp8, 1),
+            Self::I8 => (PartialWire::I8, 1),
+        }
+    }
+
+    fn plan(self, rows: usize) -> Result<PartialReplyPlan> {
+        ensure!(rows > 0 && rows <= 4096, "Ergo rows {rows} outside 1..=4096");
+        let (wide, region) = self.region();
+        Ok(PartialReplyPlan {
+            wide,
+            regions: vec![region; rows],
+        })
+    }
+
+    const fn record_bytes(self, hidden: usize) -> usize {
+        self.partial_format().row_bytes(hidden)
+    }
+
+    const fn token_rank_bytes(self, hidden: usize, topk: usize) -> usize {
+        topk * self.record_bytes(hidden)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum TransportKind {
+    Roce,
+    Tcp,
+}
+
+impl TransportKind {
+    fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "roce" | "verbs" => Ok(Self::Roce),
+            "tcp" => Ok(Self::Tcp),
+            other => bail!("unsupported transport `{other}`; expected roce|tcp"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum IntakeMode {
+    /// Pinned registered receive slots on the coordinator host (zero GPU copy).
+    Host,
+    /// GPUDirect dma-buf GPU landing directly into device memory (Ergo shipping default on raptor).
+    Gpu,
+    /// Pinned registered receive slots followed by async H2D copy onto `--device`.
+    PinnedH2d,
+}
+
+impl IntakeMode {
+    fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "host" | "pinned" => Ok(Self::Host),
+            "gpu" => Ok(Self::Gpu),
+            "pinned-h2d" | "pinned_h2d" => Ok(Self::PinnedH2d),
+            other => bail!("unsupported intake mode `{other}`; expected host|gpu|pinned-h2d"),
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Host => "host",
+            Self::Gpu => "gpu",
+            Self::PinnedH2d => "pinned-h2d",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum ServerMode {
+    /// Zero-copy RDMA SEND directly from the registered send ring slot (`device_buffers_match == true`).
+    ZeroCopy,
+    /// Copies deterministic non-zero marker bytes from a pre-allocated host slab (for pattern check / TCP).
+    HostCopy,
+}
+
+impl ServerMode {
+    fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "zero-copy" | "zero_copy" => Ok(Self::ZeroCopy),
+            "host-copy" | "host_copy" => Ok(Self::HostCopy),
+            other => bail!("unsupported server mode `{other}`; expected zero-copy|host-copy"),
+        }
+    }
+}
+
+/// Complete static byte accounting for an Ergo wire-replay pass.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct WorkloadPlan {
+    geometry: &'static str,
+    hidden: u32,
+    topk: u32,
+    experts: u32,
+    world: usize,
+    layers: usize,
+    tokens_per_layer: usize,
+    unit_rows: u32,
+    uniform_unit_rows: bool,
+    waves_per_layer: Vec<u32>,
+    total_waves: usize,
+    total_rows_dispatched: u64,
+    format: WireFormat,
+    record_bytes: usize,
+    token_reply_bytes_per_rank: usize,
+    max_wave_reply_payload_bytes_per_rank: usize,
+    max_wave_reply_wire_bytes_per_rank: usize,
+    max_wave_reply_ring_capacity_bytes: usize,
+    max_wave_request_wire_bytes_per_rank: usize,
+    max_frame_bytes: usize,
+    waves_in_flight: usize,
+    ring_depth: usize,
+    pass_reply_payload_bytes_per_rank: u64,
+    pass_reply_wire_bytes_per_rank: u64,
+    pass_request_wire_bytes_per_rank: u64,
+    pass_total_wire_bytes_per_rank: u64,
+    pass_reply_payload_bytes_total: u64,
+    pass_reply_wire_bytes_total: u64,
+    pass_request_wire_bytes_total: u64,
+    pass_total_wire_bytes_total: u64,
+    pass_reply_gb: f64,
+    pass_request_gb: f64,
+    pass_total_wire_gb: f64,
+    bytes_per_token_total_wire: f64,
+}
+
+fn wave_rows_for_layer(tokens: usize, unit_rows: u32, uniform_unit_rows: bool) -> Result<Vec<u32>> {
+    ensure!(tokens > 0, "tokens must be positive");
+    ensure!(unit_rows > 0 && unit_rows <= 4096, "unit_rows {unit_rows} outside 1..=4096");
+    let unit = unit_rows as usize;
+    let count = tokens.div_ceil(unit);
+    if uniform_unit_rows {
+        return Ok(vec![unit_rows; count]);
+    }
+    let mut out = Vec::with_capacity(count);
+    let mut remaining = tokens;
+    while remaining > 0 {
+        let take = remaining.min(unit);
+        out.push(u32::try_from(take)?);
+        remaining -= take;
+    }
+    Ok(out)
+}
+
+fn ergo_request_wire_bytes(rows: usize) -> Result<usize> {
+    let geometry = ExpertGeometry::ERGO;
+    let hidden_row_bytes = ExpertV2Dtype::Fp8E4m3Ue8m0K32.row_bytes(geometry.hidden as usize)?;
+    let prefix = cuteafd_core::expert_geometry::expert_request_payload_offset(
+        EXPERT_PROTOCOL_V2_REQUEST_HEADER_LEN,
+        rows.checked_mul(EXPERT_PROTOCOL_V2_ROW_DESCRIPTOR_LEN)
+            .context("request descriptor bytes overflow")?,
+        rows.checked_mul(geometry.topk as usize)
+            .and_then(|n| n.checked_mul(EXPERT_PROTOCOL_V2_ROUTE_ENTRY_LEN))
+            .context("request route bytes overflow")?,
+    )
+    .context("request payload offset overflow")?;
+    let payload = rows
+        .checked_mul(hidden_row_bytes)
+        .context("request hidden payload bytes overflow")?;
+    prefix.checked_add(payload).context("request wire bytes overflow")
+}
+
+impl WorkloadPlan {
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        world: usize,
+        layers: usize,
+        tokens: usize,
+        unit_rows: u32,
+        uniform_unit_rows: bool,
+        format: WireFormat,
+        waves_in_flight: usize,
+        ring_depth: usize,
+    ) -> Result<Self> {
+        ensure!((1..=cuteafd_core::MAX_SPARK_WORLD).contains(&world), "world {world} outside 1..=8");
+        ensure!((1..=63).contains(&layers), "Ergo routed layers {layers} outside 1..=63");
+        ensure!((1..=4).contains(&waves_in_flight), "waves_in_flight {waves_in_flight} outside 1..=4");
+        ensure!(
+            (1..=8).contains(&ring_depth) && ring_depth >= waves_in_flight,
+            "ring_depth {ring_depth} must be in {waves_in_flight}..=8"
+        );
+        let geometry = ExpertGeometry::ERGO;
+        let waves_per_layer = wave_rows_for_layer(tokens, unit_rows, uniform_unit_rows)?;
+        let total_waves = layers
+            .checked_mul(waves_per_layer.len())
+            .context("total waves overflow")?;
+        let tokens_per_layer: usize = waves_per_layer.iter().map(|&r| r as usize).sum();
+        let total_rows_dispatched = (layers as u64)
+            .checked_mul(tokens_per_layer as u64)
+            .context("total rows overflow")?;
+        let record_bytes = format.record_bytes(geometry.hidden as usize);
+        let token_reply_bytes_per_rank =
+            format.token_rank_bytes(geometry.hidden as usize, geometry.topk as usize);
+        let max_rows = waves_per_layer.iter().copied().max().unwrap_or(unit_rows) as usize;
+        let max_wave_reply_payload_bytes_per_rank = max_rows
+            .checked_mul(token_reply_bytes_per_rank)
+            .context("max wave reply payload overflow")?;
+        let max_wave_reply_wire_bytes_per_rank = max_wave_reply_payload_bytes_per_rank
+            .checked_add(EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN)
+            .context("max wave reply wire overflow")?;
+        let max_wave_reply_ring_capacity_bytes = max_wave_reply_payload_bytes_per_rank
+            .checked_add(PARTIAL_RESPONSE_HEADER_BYTES)
+            .context("max wave reply ring capacity overflow")?;
+        let max_wave_request_wire_bytes_per_rank = ergo_request_wire_bytes(max_rows)?;
+        let max_frame_bytes = max_wave_reply_ring_capacity_bytes
+            .max(max_wave_request_wire_bytes_per_rank);
+
+        let mut layer_reply_payload_per_rank = 0u64;
+        let mut layer_reply_wire_per_rank = 0u64;
+        let mut layer_request_wire_per_rank = 0u64;
+        for &rows in &waves_per_layer {
+            let rows_usize = rows as usize;
+            let reply_payload = (rows_usize * token_reply_bytes_per_rank) as u64;
+            let reply_wire = reply_payload + EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN as u64;
+            let req_wire = ergo_request_wire_bytes(rows_usize)? as u64;
+            layer_reply_payload_per_rank += reply_payload;
+            layer_reply_wire_per_rank += reply_wire;
+            layer_request_wire_per_rank += req_wire;
+        }
+        let pass_reply_payload_bytes_per_rank = layer_reply_payload_per_rank * layers as u64;
+        let pass_reply_wire_bytes_per_rank = layer_reply_wire_per_rank * layers as u64;
+        let pass_request_wire_bytes_per_rank = layer_request_wire_per_rank * layers as u64;
+        let pass_total_wire_bytes_per_rank =
+            pass_reply_wire_bytes_per_rank + pass_request_wire_bytes_per_rank;
+
+        let world_u64 = world as u64;
+        let pass_reply_payload_bytes_total = pass_reply_payload_bytes_per_rank * world_u64;
+        let pass_reply_wire_bytes_total = pass_reply_wire_bytes_per_rank * world_u64;
+        let pass_request_wire_bytes_total = pass_request_wire_bytes_per_rank * world_u64;
+        let pass_total_wire_bytes_total = pass_total_wire_bytes_per_rank * world_u64;
+
+        Ok(Self {
+            geometry: "ergo",
+            hidden: geometry.hidden,
+            topk: geometry.topk,
+            experts: geometry.experts,
+            world,
+            layers,
+            tokens_per_layer,
+            unit_rows,
+            uniform_unit_rows,
+            waves_per_layer,
+            total_waves,
+            total_rows_dispatched,
+            format,
+            record_bytes,
+            token_reply_bytes_per_rank,
+            max_wave_reply_payload_bytes_per_rank,
+            max_wave_reply_wire_bytes_per_rank,
+            max_wave_reply_ring_capacity_bytes,
+            max_wave_request_wire_bytes_per_rank,
+            max_frame_bytes,
+            waves_in_flight,
+            ring_depth,
+            pass_reply_payload_bytes_per_rank,
+            pass_reply_wire_bytes_per_rank,
+            pass_request_wire_bytes_per_rank,
+            pass_total_wire_bytes_per_rank,
+            pass_reply_payload_bytes_total,
+            pass_reply_wire_bytes_total,
+            pass_request_wire_bytes_total,
+            pass_total_wire_bytes_total,
+            pass_reply_gb: pass_reply_wire_bytes_total as f64 / 1e9,
+            pass_request_gb: pass_request_wire_bytes_total as f64 / 1e9,
+            pass_total_wire_gb: pass_total_wire_bytes_total as f64 / 1e9,
+            bytes_per_token_total_wire: pass_total_wire_bytes_total as f64 / tokens_per_layer as f64,
+        })
+    }
+
+    fn session_shape(&self) -> Result<SparkSessionShape> {
+        let geometry = ExpertGeometry::ERGO;
+        let mut shape = SparkSessionShape::for_geometry(
+            self.unit_rows,
+            geometry,
+            ExpertV2Dtype::Fp8E4m3Ue8m0K32,
+        )?;
+        shape.flags |= EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES;
+        shape.request_wire_bytes = self.max_wave_request_wire_bytes_per_rank;
+        shape.response_wire_bytes = self.max_wave_reply_ring_capacity_bytes;
+        Ok(shape)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum VerdictKind {
+    PassProceedPhase1a,
+    StopReplanWireCodecs,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct GateVerdict {
+    verdict: VerdictKind,
+    threshold_gb_s: f64,
+    reply_ingest_gb_s: f64,
+    reply_payload_gb_s: f64,
+    request_egress_gb_s: f64,
+    total_wire_gb_s: f64,
+    wall_seconds: f64,
+    implied_wire_ceiling_tok_s: f64,
+    reply_ingest_clears_gate: bool,
+    total_wire_clears_gate: bool,
+    margin_gb_s: f64,
+    reason: String,
+}
+
+/// Evaluates the RFC #574 §4.1B stop/re-plan gate fail-closed.
+///
+/// Primary gate: sustained 6-Spark -> 1-RTX reply ingest (`reply_wire_bytes / 1e9 / wall_s`)
+/// MUST strictly exceed `threshold_gb_s` (default `26.0 GB/s`). Exact equality fails closed.
+/// Bidirectional `total_wire_gb_s` (`239.031 GB / wall_s`) is also reported alongside it so
+/// borderline cases (`reply_ingest <= 26.0` while `total_wire > 26.0`) are explicitly visible.
+fn evaluate_gate(
+    reply_payload_bytes: u64,
+    reply_wire_bytes: u64,
+    request_wire_bytes: u64,
+    tokens_per_layer: usize,
+    wall_seconds: f64,
+    threshold_gb_s: f64,
+) -> Result<GateVerdict> {
+    ensure!(
+        wall_seconds.is_finite() && wall_seconds > 0.0,
+        "wall_seconds must be positive and finite, got {wall_seconds}"
+    );
+    ensure!(
+        threshold_gb_s.is_finite() && threshold_gb_s > 0.0,
+        "threshold_gb_s must be positive and finite, got {threshold_gb_s}"
+    );
+    ensure!(reply_wire_bytes > 0, "reply_wire_bytes must be positive");
+    let total_wire_bytes = reply_wire_bytes
+        .checked_add(request_wire_bytes)
+        .context("total wire bytes overflow")?;
+    let reply_ingest_gb_s = reply_wire_bytes as f64 / 1e9 / wall_seconds;
+    let reply_payload_gb_s = reply_payload_bytes as f64 / 1e9 / wall_seconds;
+    let request_egress_gb_s = request_wire_bytes as f64 / 1e9 / wall_seconds;
+    let total_wire_gb_s = total_wire_bytes as f64 / 1e9 / wall_seconds;
+    let implied_wire_ceiling_tok_s = tokens_per_layer as f64 / wall_seconds;
+    let reply_ingest_clears_gate = reply_ingest_gb_s > threshold_gb_s;
+    let total_wire_clears_gate = total_wire_gb_s > threshold_gb_s;
+    let margin_gb_s = reply_ingest_gb_s - threshold_gb_s;
+
+    let (verdict, reason) = if reply_ingest_clears_gate {
+        (
+            VerdictKind::PassProceedPhase1a,
+            format!(
+                "PASS: sustained 6-Spark->1-RTX reply ingest {reply_ingest_gb_s:.2} GB/s > {threshold_gb_s:.2} GB/s \
+                 (total TX+RX wire {total_wire_gb_s:.2} GB/s, wall {wall_seconds:.3} s, wire ceiling {implied_wire_ceiling_tok_s:.0} tok/s); \
+                 Phase 1a may proceed"
+            ),
+        )
+    } else if total_wire_clears_gate {
+        (
+            VerdictKind::StopReplanWireCodecs,
+            format!(
+                "STOP (fail-closed borderline): pure 6-Spark->1-RTX reply ingest {reply_ingest_gb_s:.2} GB/s <= {threshold_gb_s:.2} GB/s \
+                 (even though bidirectional TX+RX wire is {total_wire_gb_s:.2} GB/s, wall {wall_seconds:.3} s); \
+                 re-plan wire codecs or evaluate intake mode before Phase 1a"
+            ),
+        )
+    } else {
+        (
+            VerdictKind::StopReplanWireCodecs,
+            format!(
+                "STOP: sustained 6-Spark->1-RTX reply ingest {reply_ingest_gb_s:.2} GB/s <= {threshold_gb_s:.2} GB/s \
+                 (total TX+RX wire {total_wire_gb_s:.2} GB/s <= {threshold_gb_s:.2} GB/s, wall {wall_seconds:.3} s); \
+                 STOP Phase 1a before AOT export and re-plan directly to wire codecs (i6/EP)"
+            ),
+        )
+    };
+
+    Ok(GateVerdict {
+        verdict,
+        threshold_gb_s,
+        reply_ingest_gb_s,
+        reply_payload_gb_s,
+        request_egress_gb_s,
+        total_wire_gb_s,
+        wall_seconds,
+        implied_wire_ceiling_tok_s,
+        reply_ingest_clears_gate,
+        total_wire_clears_gate,
+        margin_gb_s,
+        reason,
+    })
+}
+
+fn deterministic_pattern_byte(executor_id: u64, request_id: u64, layer_id: u32) -> u8 {
+    let mixed = executor_id
+        .wrapping_mul(31)
+        .wrapping_add(request_id.wrapping_mul(17))
+        .wrapping_add(u64::from(layer_id).wrapping_mul(7));
+    ((mixed % 251) as u8).saturating_add(1)
+}
+
+fn build_ergo_request(
+    request_id: u64,
+    layer_id: u32,
+    rows: u32,
+    format: WireFormat,
+    hidden_payload: Bytes,
+) -> Result<ExpertProtocolV2Request> {
+    let geometry = ExpertGeometry::ERGO;
+    let rows_usize = rows as usize;
+    let topk = geometry.topk as usize;
+    let experts = geometry.experts;
+    let descriptors = (0..rows)
+        .map(|row| ExpertProtocolV2RowDescriptor {
+            row_id: u64::from(row),
+            source_kind: ExpertV2SourceKind::Prefill,
+            source_request_id: 1,
+            token_position: u64::from(row),
+            route_offset: row * geometry.topk,
+            route_count: geometry.topk,
+        })
+        .collect();
+    let mut routes = Vec::with_capacity(rows_usize * topk);
+    for row in 0..rows {
+        for slot in 0..geometry.topk {
+            routes.push(ExpertProtocolV2RouteEntry {
+                row_index: row,
+                expert_id: (row * geometry.topk + slot) % experts,
+                gate_weight: 0.125,
+            });
+        }
+    }
+    ExpertProtocolV2Request::new_bytes(
+        request_id,
+        PLACEMENT_VERSION,
+        layer_id,
+        geometry.hidden,
+        ExpertV2Dtype::Fp8E4m3Ue8m0K32,
+        descriptors,
+        routes,
+        hidden_payload,
+    )?
+    .with_partial_replies(format.plan(rows_usize)?)
+}
+
+/// Zero-compute Spark responder for `ergo-reply-replay`.
+///
+/// Validates every Ergo partial request via `BackboneRequest::parse` and
+/// `PartialReplyPlan::validate`, then replies with the exact `rows * 8 * record_bytes`
+/// slab:
+/// - In `ServerMode::ZeroCopy` over persistent RoCE verbs (`device_payload.response_slot`
+///   present and no debug checksum), emits `ProtocolV2ExecutorResponseRef::Device`
+///   pointing directly at `response_slot + 96`. `LocalVerbsExpertConnection` observes
+///   `device_buffers_match == true`, writes only the 96-byte response header, and posts
+///   one zero-copy RDMA SEND with zero CPU memcpy and zero GPU compute.
+/// - In `ServerMode::HostCopy` (or TCP loopback where `response_slot` is absent), emits
+///   a pre-allocated synthetic slab (filled with deterministic non-zero pattern bytes
+///   when `pattern_fill` is enabled).
+struct ErgoReplayExecutor {
+    executor_id: u64,
+    max_rows: u32,
+    expected_format: WireFormat,
+    mode: ServerMode,
+    pattern_fill: bool,
+    host_slab: Vec<u8>,
+}
+
+impl ErgoReplayExecutor {
+    fn new(
+        rank: usize,
+        world: usize,
+        max_rows: u32,
+        expected_format: WireFormat,
+        mode: ServerMode,
+        pattern_fill: bool,
+    ) -> Result<Self> {
+        let executor_id = SparkWorld::canonical(world)?.topology().executor_id(rank)?;
+        let geometry = ExpertGeometry::ERGO;
+        let max_bytes = if mode == ServerMode::HostCopy || pattern_fill {
+            (max_rows as usize)
+                .checked_mul(expected_format.token_rank_bytes(geometry.hidden as usize, geometry.topk as usize))
+                .context("server host slab size overflow")?
+        } else {
+            0
+        };
+        let fill = deterministic_pattern_byte(executor_id, 1, 1);
+        Ok(Self {
+            executor_id,
+            max_rows,
+            expected_format,
+            mode,
+            pattern_fill,
+            host_slab: vec![fill; max_bytes],
+        })
+    }
+
+    fn validate_ergo_partial(&self, native: &BackboneRequest<'_>) -> Result<usize> {
+        let rows = native.rows() as usize;
+        let plan = native
+            .partial_plan()?
+            .context("ergo-reply-replay requires EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES")?;
+        plan.validate(rows)?;
+        let (expected_wide, expected_region) = self.expected_format.region();
+        ensure!(
+            (expected_region == 0 || plan.wide == expected_wide)
+                && plan.regions.iter().all(|&r| r == expected_region),
+            "received partial plan ({:?}) does not match configured Ergo format {}",
+            plan.wide,
+            self.expected_format.label()
+        );
+        let expected_bytes = rows
+            * self.expected_format.token_rank_bytes(
+                ExpertGeometry::ERGO.hidden as usize,
+                ExpertGeometry::ERGO.topk as usize,
+            );
+        let plane_bytes = native.plane_bytes()?;
+        ensure!(
+            plane_bytes == expected_bytes,
+            "partial plane bytes {plane_bytes} != expected {expected_bytes} for rows={rows}"
+        );
+        Ok(plane_bytes)
+    }
+}
+
+impl ProtocolV2ExpertExecutor for ErgoReplayExecutor {
+    fn name(&self) -> &'static str {
+        "ergo-reply-replay"
+    }
+
+    fn execute(&self, request: &cuteafd_transport::ExpertProtocolV2RequestView<'_>) -> Result<ExpertProtocolV2Response> {
+        let native = BackboneRequest::parse(request.frame_bytes(), self.max_rows)?;
+        let payload_bytes = self.validate_ergo_partial(&native)?;
+        if self.pattern_fill {
+            let marker = deterministic_pattern_byte(
+                self.executor_id,
+                request.header.request_id,
+                request.header.layer_id,
+            );
+            let bytes = vec![marker; payload_bytes];
+            return native.response(self.executor_id, &bytes)?.to_owned();
+        }
+        ensure!(
+            self.host_slab.len() >= payload_bytes,
+            "host slab ({}) smaller than payload ({payload_bytes})",
+            self.host_slab.len()
+        );
+        native
+            .response(self.executor_id, &self.host_slab[..payload_bytes])?
+            .to_owned()
+    }
+
+    fn execute_with_identity(
+        &self,
+        request: &cuteafd_transport::ExpertProtocolV2RequestView<'_>,
+    ) -> Result<ExpertProtocolV2Response> {
+        // Preserve the canonical SparkTopology executor_id rather than hashing `self.name()`.
+        self.execute(request)
+    }
+
+    fn execute_streaming_with_identity(
+        &self,
+        request: &cuteafd_transport::ExpertProtocolV2RequestView<'_>,
+        emit: &mut dyn FnMut(cuteafd_transport::ExpertProtocolV2ResponseRef<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let native = BackboneRequest::parse(request.frame_bytes(), self.max_rows)?;
+        let payload_bytes = self.validate_ergo_partial(&native)?;
+        if self.pattern_fill {
+            let marker = deterministic_pattern_byte(
+                self.executor_id,
+                request.header.request_id,
+                request.header.layer_id,
+            );
+            let bytes = vec![marker; payload_bytes];
+            emit(native.response(self.executor_id, &bytes)?)
+        } else {
+            ensure!(
+                self.host_slab.len() >= payload_bytes,
+                "host slab ({}) smaller than payload ({payload_bytes})",
+                self.host_slab.len()
+            );
+            emit(native.response(self.executor_id, &self.host_slab[..payload_bytes])?)
+        }
+    }
+
+    fn execute_streaming_device_payload_with_identity(
+        &self,
+        request: &cuteafd_transport::ExpertProtocolV2RequestView<'_>,
+        device_payload: ProtocolV2RequestDevicePayload,
+        emit: &mut dyn FnMut(ProtocolV2ExecutorResponseRef<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let native = BackboneRequest::parse(request.frame_bytes(), self.max_rows)?;
+        let payload_bytes = self.validate_ergo_partial(&native)?;
+        if self.mode == ServerMode::ZeroCopy
+            && !self.pattern_fill
+            && native.permits_device_response()
+        {
+            if let Some(slot) = device_payload.response_slot {
+                let end = EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN
+                    .checked_add(payload_bytes)
+                    .context("direct response slot end overflow")?;
+                ensure!(
+                    end <= slot.bytes && !slot.ptr.is_null(),
+                    "mapped send ring slot ({} B) cannot hold {end}-byte reply",
+                    slot.bytes
+                );
+                // SAFETY: `end <= slot.bytes` is checked above; `slot` is the active
+                // mapped send-ring slot owned exclusively by this request until post.
+                let direct_payload = CuteafdDeviceBuffer {
+                    ptr: unsafe {
+                        slot.ptr
+                            .cast::<u8>()
+                            .add(EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN)
+                            .cast()
+                    },
+                    bytes: payload_bytes,
+                    device_id: slot.device_id,
+                    flags: slot.flags,
+                };
+                return emit(ProtocolV2ExecutorResponseRef::Device(
+                    native.response_device(self.executor_id, direct_payload)?,
+                ));
+            }
+        }
+        if self.pattern_fill {
+            let marker = deterministic_pattern_byte(
+                self.executor_id,
+                request.header.request_id,
+                request.header.layer_id,
+            );
+            let bytes = vec![marker; payload_bytes];
+            return emit(ProtocolV2ExecutorResponseRef::Host(
+                native.response(self.executor_id, &bytes)?,
+            ));
+        }
+        ensure!(
+            self.host_slab.len() >= payload_bytes,
+            "host slab ({}) smaller than payload ({payload_bytes})",
+            self.host_slab.len()
+        );
+        emit(ProtocolV2ExecutorResponseRef::Host(
+            native.response(self.executor_id, &self.host_slab[..payload_bytes])?,
+        ))
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PortCounterDelta {
+    device: String,
+    port: u32,
+    link_gbps: Option<f64>,
+    mtu: Option<u32>,
+    rx_bytes: Option<u64>,
+    tx_bytes: Option<u64>,
+    rx_gb_s: Option<f64>,
+    tx_gb_s: Option<f64>,
+    total_gb_s: Option<f64>,
+    hw_error_deltas: BTreeMap<String, u64>,
+    counter_reset_detected: bool,
+}
+
+fn compute_port_deltas(
+    before: &[PortSample],
+    after: &[PortSample],
+    wall_seconds: f64,
+) -> Vec<PortCounterDelta> {
+    let before_map: BTreeMap<(&str, u32), &PortSample> = before
+        .iter()
+        .map(|p| ((p.device.as_str(), p.port), p))
+        .collect();
+    let mut out = Vec::new();
+    for after_port in after {
+        let Some(before_port) = before_map.get(&(after_port.device.as_str(), after_port.port))
+        else {
+            continue;
+        };
+        let mut reset = after_port.counter_epoch != before_port.counter_epoch;
+        let diff = |key: &str, reset: &mut bool| -> Option<u64> {
+            let a = *after_port.counters.get(key)?;
+            let b = *before_port.counters.get(key)?;
+            if a < b {
+                *reset = true;
+                None
+            } else {
+                Some(a - b)
+            }
+        };
+        let rx_bytes = diff("port_rcv_data", &mut reset);
+        let tx_bytes = diff("port_xmit_data", &mut reset);
+        let mut hw_error_deltas = BTreeMap::new();
+        for key in [
+            "hw_counters/out_of_sequence",
+            "hw_counters/packet_seq_err",
+            "hw_counters/rnr_nak_retry_err",
+            "hw_counters/implied_nak_seq_err",
+            "hw_counters/req_remote_access_errors",
+            "hw_counters/local_ack_timeout_err",
+            "port_xmit_discards",
+            "port_rcv_errors",
+        ] {
+            if let Some(d) = diff(key, &mut reset) {
+                if d > 0 {
+                    hw_error_deltas.insert(key.to_owned(), d);
+                }
+            }
+        }
+        let valid_wall = wall_seconds.is_finite() && wall_seconds > 0.0;
+        let rx_gb_s = rx_bytes.filter(|_| valid_wall).map(|b| b as f64 / 1e9 / wall_seconds);
+        let tx_gb_s = tx_bytes.filter(|_| valid_wall).map(|b| b as f64 / 1e9 / wall_seconds);
+        let total_gb_s = rx_bytes
+            .zip(tx_bytes)
+            .filter(|_| valid_wall)
+            .map(|(r, t)| (r + t) as f64 / 1e9 / wall_seconds);
+        out.push(PortCounterDelta {
+            device: after_port.device.clone(),
+            port: after_port.port,
+            link_gbps: after_port.link_gbps,
+            mtu: after_port.mtu,
+            rx_bytes,
+            tx_bytes,
+            rx_gb_s,
+            tx_gb_s,
+            total_gb_s,
+            hw_error_deltas,
+            counter_reset_detected: reset,
+        });
+    }
+    out
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct HostLoadWindow {
+    before: HostLoad,
+    after: HostLoad,
+    cpu_some_stall_ms: Option<f64>,
+    pgscan_kswapd_delta: Option<u64>,
+    pgscan_direct_delta: Option<u64>,
+}
+
+impl HostLoadWindow {
+    fn from_samples(before: HostLoad, after: HostLoad) -> Self {
+        let cpu_some_stall_ms = after
+            .cpu_some_total_us
+            .zip(before.cpu_some_total_us)
+            .and_then(|(a, b)| a.checked_sub(b))
+            .map(|us| us as f64 / 1e3);
+        let pgscan_kswapd_delta = after
+            .pgscan_kswapd
+            .zip(before.pgscan_kswapd)
+            .and_then(|(a, b)| a.checked_sub(b));
+        let pgscan_direct_delta = after
+            .pgscan_direct
+            .zip(before.pgscan_direct)
+            .and_then(|(a, b)| a.checked_sub(b));
+        Self {
+            before,
+            after,
+            cpu_some_stall_ms,
+            pgscan_kswapd_delta,
+            pgscan_direct_delta,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct RankMetrics {
+    rank: usize,
+    peer: String,
+    executor_id: u64,
+    reply_payload_bytes: u64,
+    reply_wire_bytes: u64,
+    request_wire_bytes: u64,
+    total_wire_bytes: u64,
+    reply_ingest_gb_s: f64,
+    total_wire_gb_s: f64,
+    gpu_landed_waves: usize,
+    wave_arrival_p50_ms: Option<f64>,
+    wave_arrival_p95_ms: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PassReport {
+    repeat: usize,
+    wall_seconds: f64,
+    waves_completed: usize,
+    reply_payload_bytes: u64,
+    reply_wire_bytes: u64,
+    request_wire_bytes: u64,
+    total_wire_bytes: u64,
+    reply_ingest_gb_s: f64,
+    request_egress_gb_s: f64,
+    total_wire_gb_s: f64,
+    implied_wire_ceiling_tok_s: f64,
+    wave_ms_mean: f64,
+    wave_ms_p50: f64,
+    wave_ms_p95: f64,
+    wave_ms_p99: f64,
+    per_rank: Vec<RankMetrics>,
+    nic_deltas: Vec<PortCounterDelta>,
+    host_load: HostLoadWindow,
+    verdict: GateVerdict,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ReplayReport {
+    tool: &'static str,
+    transport: TransportKind,
+    intake: IntakeMode,
+    cuda_device: Option<i32>,
+    registered_egress: bool,
+    verify_pattern: bool,
+    warmup_waves: usize,
+    plan: WorkloadPlan,
+    gpu_landing_probe: Option<GpuLandingProbe>,
+    passes: Vec<PassReport>,
+    summary_wall_seconds_median: f64,
+    summary_verdict: GateVerdict,
+}
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted.len() - 1) as f64 * p.clamp(0.0, 1.0)).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+struct DeviceAllocGuard {
+    library: Arc<NativeLibrary>,
+    buffers: Vec<CuteafdDeviceBuffer>,
+    stream: Option<*mut c_void>,
+}
+
+impl Drop for DeviceAllocGuard {
+    fn drop(&mut self) {
+        if let Some(stream) = self.stream.take() {
+            // SAFETY: stream was created by `library.cuda_stream_create` and all work drained.
+            unsafe {
+                let _ = self.library.cuda_stream_synchronize(stream);
+                let _ = self.library.cuda_stream_destroy(stream);
+            }
+        }
+        for buf in &mut self.buffers {
+            let _ = self.library.free_device_buffer(buf);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ClientConfig {
+    peers: Vec<SocketAddr>,
+    transport: TransportKind,
+    intake: IntakeMode,
+    device: i32,
+    native_lib: Option<PathBuf>,
+    layers: usize,
+    tokens: usize,
+    unit_rows: u32,
+    uniform_unit_rows: bool,
+    waves_in_flight: usize,
+    ring_depth: usize,
+    warmup_waves: usize,
+    repeats: usize,
+    format: WireFormat,
+    threshold_gb_s: f64,
+    timeout_secs: u64,
+    registered_egress: bool,
+    verify_pattern: bool,
+    json_out: Option<PathBuf>,
+    fail_on_stop: bool,
+}
+
+impl Default for ClientConfig {
+    fn default() -> Self {
+        Self {
+            peers: Vec::new(),
+            transport: TransportKind::Roce,
+            intake: IntakeMode::Host,
+            device: 0,
+            native_lib: None,
+            layers: ERGO_ROUTED_LAYERS,
+            tokens: ERGO_DEFAULT_TOKENS,
+            unit_rows: ERGO_DEFAULT_UNIT_ROWS,
+            uniform_unit_rows: false,
+            waves_in_flight: ERGO_DEFAULT_WAVES_IN_FLIGHT,
+            ring_depth: ERGO_DEFAULT_RING_DEPTH,
+            warmup_waves: ERGO_DEFAULT_WARMUP_WAVES,
+            repeats: 1,
+            format: WireFormat::I8,
+            threshold_gb_s: DEFAULT_STOP_THRESHOLD_GB_S,
+            timeout_secs: 60,
+            registered_egress: true,
+            verify_pattern: false,
+            json_out: None,
+            fail_on_stop: false,
+        }
+    }
+}
+
+fn ensure_ergo_geometry() -> Result<()> {
+    cuteafd_core::set_expert_geometry(ExpertGeometry::ERGO)
+        .map_err(|old| anyhow!("process expert geometry already set to {old:?}, expected ERGO"))
+}
+
+fn run_roce_client(cfg: &ClientConfig, plan: &WorkloadPlan) -> Result<ReplayReport> {
+    ensure_ergo_geometry()?;
+    if let Some(lib) = &cfg.native_lib {
+        set_verbs_host_native_library_path(lib.clone())?;
+    }
+    if env::var_os("CUTEAFD_VERBS_HOST_RING_DEPTH").is_none() {
+        // Set ring depth to match production Ergo (`waves + 1 = 4`) before any QP threads start.
+        env::set_var("CUTEAFD_VERBS_HOST_RING_DEPTH", plan.ring_depth.to_string());
+    }
+
+    let library = load_verbs_host_native_library()?;
+    library
+        .cuda_set_device(cfg.device)
+        .with_context(|| format!("selecting CUDA device {}", cfg.device))?;
+
+    let world = SparkWorld::canonical(plan.world)?;
+    let executors = world.topology().executor_ids();
+    let transport_cfg = TcpTransportConfig {
+        timing: cuteafd_transport::protocol_v2_timing_from_env(),
+        timeout: Duration::from_secs(cfg.timeout_secs),
+        max_frame_bytes: plan.max_frame_bytes,
+    };
+
+    // Device allocations MUST outlive `SparkExperts` (dma-buf MRs deregister when `tp` drops).
+    let mut device_guard = DeviceAllocGuard {
+        library: Arc::clone(&library),
+        buffers: Vec::new(),
+        stream: None,
+    };
+    let aligned_slot_bytes = plan
+        .max_wave_reply_payload_bytes_per_rank
+        .next_multiple_of(LANDING_ALIGNMENT);
+
+    let mut tp = SparkExperts::new_world(world, &cfg.peers, plan.unit_rows, transport_cfg, 0)?;
+    tp.set_max_waves(plan.waves_in_flight)?;
+
+    let mut landing_probe: Option<GpuLandingProbe> = None;
+    if cfg.intake != IntakeMode::Host {
+        if let Ok(rdma) = tp.rdma_route() {
+            if let Ok(probe) = gpu_landing_probe(&library, &rdma, 64 << 20, 4) {
+                landing_probe = Some(probe);
+            }
+        }
+    }
+
+    match cfg.intake {
+        IntakeMode::Host => {}
+        IntakeMode::Gpu => {
+            ensure!(
+                !cfg.verify_pattern,
+                "--verify-pattern is not supported with --intake gpu (landed device planes stay on GPU)"
+            );
+            let total_per_rank = aligned_slot_bytes
+                .checked_mul(plan.waves_in_flight)
+                .context("GPU landing per-rank bytes overflow")?;
+            let alloc_bytes = total_per_rank
+                .checked_add(LANDING_ALIGNMENT)
+                .context("GPU landing allocation bytes overflow")?;
+            let mut planes = Vec::with_capacity(plan.world);
+            for _ in 0..plan.world {
+                let raw = library.alloc_device_buffer(
+                    alloc_bytes,
+                    Tag::new(MemoryKind::Transport, "ergo-reply-replay/gpu-landing"),
+                )?;
+                let addr = raw.ptr as usize;
+                let offset = (LANDING_ALIGNMENT - (addr % LANDING_ALIGNMENT)) % LANDING_ALIGNMENT;
+                // SAFETY: `alloc_bytes == total_per_rank + LANDING_ALIGNMENT`, so `offset + total_per_rank <= raw.bytes`.
+                let view = CuteafdDeviceBuffer {
+                    ptr: unsafe { raw.ptr.cast::<u8>().add(offset).cast() },
+                    bytes: total_per_rank,
+                    device_id: raw.device_id,
+                    flags: raw.flags,
+                };
+                planes.push(DeviceLanding::placed(view)?);
+                device_guard.buffers.push(raw);
+            }
+            // SAFETY: `device_guard` is declared before `tp`, so `tp` drops and deregisters
+            // dma-buf MRs strictly before `device_guard` frees device buffers.
+            unsafe { tp.set_gpu_landing(Some(planes))? };
+        }
+        IntakeMode::PinnedH2d => {
+            device_guard.stream = Some(library.cuda_stream_create()?);
+            for _ in 0..plan.world {
+                let buf = library.alloc_device_buffer(
+                    aligned_slot_bytes,
+                    Tag::new(MemoryKind::Transport, "ergo-reply-replay/pinned-h2d"),
+                )?;
+                device_guard.buffers.push(buf);
+            }
+        }
+    }
+
+    let hidden_row_bytes =
+        ExpertV2Dtype::Fp8E4m3Ue8m0K32.row_bytes(ExpertGeometry::ERGO.hidden as usize)?;
+    let max_hidden_bytes = (plan.unit_rows as usize) * hidden_row_bytes;
+
+    let egress_arenas = if cfg.registered_egress {
+        tp.enable_egress(max_hidden_bytes)?;
+        let arenas = tp.egress_arenas()?;
+        ensure!(
+            arenas.len() == plan.waves_in_flight,
+            "egress arenas ({}) != waves_in_flight ({})",
+            arenas.len(),
+            plan.waves_in_flight
+        );
+        for (slot, arena) in arenas.iter().enumerate() {
+            let host = arena.host();
+            ensure!(!host.ptr.is_null() && host.bytes >= max_hidden_bytes);
+            // SAFETY: exclusive ownership prior to bootstrap; no requests exist yet.
+            let slice =
+                unsafe { std::slice::from_raw_parts_mut(host.ptr.cast::<u8>(), max_hidden_bytes) };
+            slice.fill(((slot * 37 + 19) % 251 + 1) as u8);
+        }
+        Some(arenas)
+    } else {
+        None
+    };
+
+    let shape = plan.session_shape()?;
+    tp.bootstrap(&shape)
+        .context("bootstrapping persistent Ergo RoCE sessions across all ranks")?;
+    if cfg.intake == IntakeMode::Gpu {
+        let landed = tp.gpu_landing_ranks();
+        ensure!(
+            landed.iter().all(|&ok| ok),
+            "expected GPU landing on all {} ranks, got {:?}",
+            plan.world,
+            landed
+        );
+    }
+
+    let fallback_hidden = Bytes::from(vec![0x3cu8; max_hidden_bytes]);
+    let mut seq = 1u64;
+
+    // Pre-build reusable per-(wave_rows, slot) request templates so the timed loop
+    // pays zero heap allocation overhead for descriptors/routes.
+    let mut run_wave_schedule = |wave_specs: &[(u32, u32)],
+                                 timed: bool,
+                                 repeat: usize|
+     -> Result<Option<PassReport>> {
+        let nic_before = if timed {
+            traffic::read_ports(Path::new("/sys/class/infiniband"))
+        } else {
+            Vec::new()
+        };
+        let host_before = if timed {
+            traffic::read_host_load(Path::new("/"))
+        } else {
+            HostLoad::default()
+        };
+
+        let mut rank_reply_payload = vec![0u64; plan.world];
+        let mut rank_reply_wire = vec![0u64; plan.world];
+        let mut rank_req_wire = vec![0u64; plan.world];
+        let mut rank_gpu_landed = vec![0usize; plan.world];
+        let mut rank_arrivals_ms: Vec<Vec<f64>> = (0..plan.world)
+            .map(|_| Vec::with_capacity(if timed { wave_specs.len() } else { 0 }))
+            .collect();
+        let mut wave_latencies_ms = Vec::with_capacity(if timed { wave_specs.len() } else { 0 });
+
+        struct InFlightWave {
+            wave: cuteafd_transport::expert::SparkExpertWave,
+            receipt: WaveReceipt,
+            dispatched_at: Instant,
+            request_id: u64,
+            layer_id: u32,
+            expected_payload_bytes: usize,
+            request_wire_bytes: usize,
+            retained: Vec<VerbsHostProtocolV2ResponsePayload>,
+        }
+
+        let mut inflight: VecDeque<InFlightWave> = VecDeque::with_capacity(plan.waves_in_flight);
+        let mut next_idx = 0usize;
+        let started = Instant::now();
+
+        let drain_one = |tp: &mut SparkExperts,
+                         item: &mut InFlightWave,
+                         device_guard: &DeviceAllocGuard,
+                         rank_reply_payload: &mut [u64],
+                         rank_reply_wire: &mut [u64],
+                         rank_gpu_landed: &mut [usize],
+                         rank_arrivals_ms: &mut [Vec<f64>]|
+         -> Result<()> {
+            loop {
+                let done = tp.poll_wave(&mut item.wave, &mut item.receipt, |rank, start, payload| {
+                    ensure!(start == 0, "Ergo partial reply must start at row 0, got {start}");
+                    let payload_len = {
+                        let bytes = payload.as_ref();
+                        ensure!(
+                            bytes.len() == item.expected_payload_bytes,
+                            "rank {rank} reply payload {} != expected {}",
+                            bytes.len(),
+                            item.expected_payload_bytes
+                        );
+                        if cfg.verify_pattern {
+                            let expected = deterministic_pattern_byte(
+                                executors[rank],
+                                item.request_id,
+                                item.layer_id,
+                            );
+                            ensure!(
+                                bytes.first() == Some(&expected)
+                                    && bytes.last() == Some(&expected)
+                                    && bytes[bytes.len() / 2] == expected,
+                                "rank {rank} request {} pattern mismatch",
+                                item.request_id
+                            );
+                        }
+                        bytes.len()
+                    };
+                    if cfg.intake == IntakeMode::PinnedH2d {
+                        let host_buf = payload
+                            .pinned_host_buffer()
+                            .context("pinned-h2d requires CUDA-pinned receive slot")?;
+                        let stream = device_guard.stream.context("missing copy stream")?;
+                        // SAFETY: `device_guard.buffers[rank]` has `aligned_slot_bytes >= payload_len`,
+                        // and `payload` is retained in `item.retained` until `cuda_stream_synchronize` below.
+                        unsafe {
+                            device_guard.library.copy_host_buffer_h2d_async(
+                                device_guard.buffers[rank],
+                                host_buf,
+                                payload_len,
+                                stream,
+                            )?;
+                        }
+                        item.retained.push(payload);
+                    }
+                    if timed {
+                        rank_arrivals_ms[rank].push(item.dispatched_at.elapsed().as_secs_f64() * 1e3);
+                    }
+                    rank_reply_payload[rank] += payload_len as u64;
+                    rank_reply_wire[rank] +=
+                        (payload_len + EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN) as u64;
+                    Ok(())
+                })?;
+                if done {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+            if cfg.intake == IntakeMode::PinnedH2d {
+                let stream = device_guard.stream.context("missing copy stream")?;
+                // SAFETY: all async H2D copies for this wave were queued on `stream`;
+                // synchronize before dropping `item.retained` to return pinned receive slots.
+                unsafe { device_guard.library.cuda_stream_synchronize(stream)? };
+                item.retained.clear();
+            }
+            if cfg.intake == IntakeMode::Gpu {
+                let expected_mask = (1u8 << plan.world).wrapping_sub(1);
+                ensure!(
+                    item.receipt.landed == expected_mask,
+                    "GPU-landed mask {:#x} != expected {:#x}",
+                    item.receipt.landed,
+                    expected_mask
+                );
+                for rank in 0..plan.world {
+                    rank_gpu_landed[rank] += 1;
+                    rank_reply_payload[rank] += item.expected_payload_bytes as u64;
+                    rank_reply_wire[rank] +=
+                        (item.expected_payload_bytes + EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN) as u64;
+                }
+            }
+            Ok(())
+        };
+
+        while next_idx < wave_specs.len() || !inflight.is_empty() {
+            while next_idx < wave_specs.len() && inflight.len() < plan.waves_in_flight {
+                let (layer_id, rows) = wave_specs[next_idx];
+                let slot = next_idx % plan.waves_in_flight;
+                let hidden_len = (rows as usize) * hidden_row_bytes;
+                let hidden = match &egress_arenas {
+                    Some(arenas) => arenas[slot].payload(0, hidden_len)?,
+                    None => fallback_hidden.slice(0..hidden_len),
+                };
+                let request_id = seq;
+                seq += 1;
+                let req = build_ergo_request(request_id, layer_id, rows, plan.format, hidden)?;
+                let req_wire = req.wire_stats().wire_bytes;
+                let expected_payload = (rows as usize) * plan.token_reply_bytes_per_rank;
+                let dispatched_at = Instant::now();
+                let wave = if cfg.intake == IntakeMode::Gpu {
+                    let slices = vec![
+                        LandingSlice {
+                            offset: slot * aligned_slot_bytes,
+                            bytes: expected_payload,
+                        };
+                        plan.world
+                    ];
+                    tp.dispatch_wave_at(&req, Some(&slices))?
+                } else {
+                    tp.dispatch_wave(&req)?
+                };
+                for r in &mut rank_req_wire {
+                    *r += req_wire as u64;
+                }
+                inflight.push_back(InFlightWave {
+                    wave,
+                    receipt: WaveReceipt::default(),
+                    dispatched_at,
+                    request_id,
+                    layer_id,
+                    expected_payload_bytes: expected_payload,
+                    request_wire_bytes: req_wire,
+                    retained: Vec::new(),
+                });
+                next_idx += 1;
+            }
+            if let Some(mut oldest) = inflight.pop_front() {
+                drain_one(
+                    &mut tp,
+                    &mut oldest,
+                    &device_guard,
+                    &mut rank_reply_payload,
+                    &mut rank_reply_wire,
+                    &mut rank_gpu_landed,
+                    &mut rank_arrivals_ms,
+                )?;
+                let _ = oldest.request_wire_bytes;
+                if timed {
+                    wave_latencies_ms.push(oldest.dispatched_at.elapsed().as_secs_f64() * 1e3);
+                }
+            }
+        }
+
+        let wall_seconds = started.elapsed().as_secs_f64();
+        if !timed {
+            return Ok(None);
+        }
+
+        let nic_after = traffic::read_ports(Path::new("/sys/class/infiniband"));
+        let host_after = traffic::read_host_load(Path::new("/"));
+        let nic_deltas = compute_port_deltas(&nic_before, &nic_after, wall_seconds);
+        let host_load = HostLoadWindow::from_samples(host_before, host_after);
+
+        let reply_payload_bytes: u64 = rank_reply_payload.iter().sum();
+        let reply_wire_bytes: u64 = rank_reply_wire.iter().sum();
+        let request_wire_bytes: u64 = rank_req_wire.iter().sum();
+        let total_wire_bytes = reply_wire_bytes + request_wire_bytes;
+        ensure!(
+            reply_payload_bytes == plan.pass_reply_payload_bytes_total
+                && reply_wire_bytes == plan.pass_reply_wire_bytes_total
+                && request_wire_bytes == plan.pass_request_wire_bytes_total,
+            "transferred byte count mismatch: got (reply_payload={reply_payload_bytes}, reply_wire={reply_wire_bytes}, req_wire={request_wire_bytes}) vs plan ({}, {}, {})",
+            plan.pass_reply_payload_bytes_total,
+            plan.pass_reply_wire_bytes_total,
+            plan.pass_request_wire_bytes_total
+        );
+
+        let verdict = evaluate_gate(
+            reply_payload_bytes,
+            reply_wire_bytes,
+            request_wire_bytes,
+            plan.tokens_per_layer,
+            wall_seconds,
+            cfg.threshold_gb_s,
+        )?;
+        let mut sorted_waves = wave_latencies_ms.clone();
+        sorted_waves.sort_by(f64::total_cmp);
+        let wave_ms_mean =
+            wave_latencies_ms.iter().sum::<f64>() / wave_latencies_ms.len().max(1) as f64;
+        let mut per_rank = Vec::with_capacity(plan.world);
+        for rank in 0..plan.world {
+            let mut r_sorted = rank_arrivals_ms[rank].clone();
+            r_sorted.sort_by(f64::total_cmp);
+            let r_total = rank_reply_wire[rank] + rank_req_wire[rank];
+            per_rank.push(RankMetrics {
+                rank,
+                peer: cfg.peers[rank].to_string(),
+                executor_id: executors[rank],
+                reply_payload_bytes: rank_reply_payload[rank],
+                reply_wire_bytes: rank_reply_wire[rank],
+                request_wire_bytes: rank_req_wire[rank],
+                total_wire_bytes: r_total,
+                reply_ingest_gb_s: rank_reply_wire[rank] as f64 / 1e9 / wall_seconds,
+                total_wire_gb_s: r_total as f64 / 1e9 / wall_seconds,
+                gpu_landed_waves: rank_gpu_landed[rank],
+                wave_arrival_p50_ms: (!r_sorted.is_empty()).then(|| percentile(&r_sorted, 0.50)),
+                wave_arrival_p95_ms: (!r_sorted.is_empty()).then(|| percentile(&r_sorted, 0.95)),
+            });
+        }
+
+        Ok(Some(PassReport {
+            repeat,
+            wall_seconds,
+            waves_completed: wave_specs.len(),
+            reply_payload_bytes,
+            reply_wire_bytes,
+            request_wire_bytes,
+            total_wire_bytes,
+            reply_ingest_gb_s: verdict.reply_ingest_gb_s,
+            request_egress_gb_s: verdict.request_egress_gb_s,
+            total_wire_gb_s: verdict.total_wire_gb_s,
+            implied_wire_ceiling_tok_s: verdict.implied_wire_ceiling_tok_s,
+            wave_ms_mean,
+            wave_ms_p50: percentile(&sorted_waves, 0.50),
+            wave_ms_p95: percentile(&sorted_waves, 0.95),
+            wave_ms_p99: percentile(&sorted_waves, 0.99),
+            per_rank,
+            nic_deltas,
+            host_load,
+            verdict,
+        }))
+    };
+
+    // Untimed warmup pass (excluded from measurement per AGENTS.md).
+    if cfg.warmup_waves > 0 {
+        let warmup_specs: Vec<(u32, u32)> = (0..cfg.warmup_waves)
+            .map(|i| {
+                let layer = (i % plan.layers) as u32 + 1;
+                let rows = plan.waves_per_layer[i % plan.waves_per_layer.len()];
+                (layer, rows)
+            })
+            .collect();
+        run_wave_schedule(&warmup_specs, false, 0)?;
+    }
+
+    let mut pass_specs = Vec::with_capacity(plan.total_waves);
+    for layer in 1..=plan.layers {
+        for &rows in &plan.waves_per_layer {
+            pass_specs.push((layer as u32, rows));
+        }
+    }
+
+    let mut passes = Vec::with_capacity(cfg.repeats);
+    for repeat in 1..=cfg.repeats {
+        let pass = run_wave_schedule(&pass_specs, true, repeat)?
+            .context("timed pass produced no report")?;
+        passes.push(pass);
+    }
+
+    // Drop `SparkExperts` explicitly before `device_guard` frees GPU memory.
+    drop(tp);
+    drop(device_guard);
+
+    summarize_report(
+        TransportKind::Roce,
+        cfg,
+        plan.clone(),
+        landing_probe,
+        passes,
+    )
+}
+
+async fn run_tcp_client(cfg: &ClientConfig, plan: &WorkloadPlan) -> Result<ReplayReport> {
+    ensure_ergo_geometry()?;
+    ensure!(
+        cfg.intake == IntakeMode::Host,
+        "TCP loopback transport supports only --intake host"
+    );
+    let world = SparkWorld::canonical(plan.world)?;
+    let executors = world.topology().executor_ids();
+    let transport_cfg = TcpTransportConfig {
+        timing: false,
+        timeout: Duration::from_secs(cfg.timeout_secs),
+        max_frame_bytes: plan.max_frame_bytes.max(1 << 20),
+    };
+    let mut tp = V41Tp4Tcp::new_world(world, &cfg.peers, plan.unit_rows, transport_cfg)?;
+    let hidden_row_bytes =
+        ExpertV2Dtype::Fp8E4m3Ue8m0K32.row_bytes(ExpertGeometry::ERGO.hidden as usize)?;
+    let max_hidden_bytes = (plan.unit_rows as usize) * hidden_row_bytes;
+    let hidden_buf = Bytes::from(vec![0x3cu8; max_hidden_bytes]);
+    let mut seq = 1u64;
+
+    if cfg.warmup_waves > 0 {
+        for i in 0..cfg.warmup_waves {
+            let layer = (i % plan.layers) as u32 + 1;
+            let rows = plan.waves_per_layer[i % plan.waves_per_layer.len()];
+            let req = build_ergo_request(
+                seq,
+                layer,
+                rows,
+                plan.format,
+                hidden_buf.slice(0..(rows as usize) * hidden_row_bytes),
+            )?;
+            seq += 1;
+            tp.execute(&req, |_rank, _start, _bytes| Ok(())).await?;
+        }
+    }
+
+    let mut pass_specs = Vec::with_capacity(plan.total_waves);
+    for layer in 1..=plan.layers {
+        for &rows in &plan.waves_per_layer {
+            pass_specs.push((layer as u32, rows));
+        }
+    }
+
+    let mut passes = Vec::with_capacity(cfg.repeats);
+    for repeat in 1..=cfg.repeats {
+        let host_before = traffic::read_host_load(Path::new("/"));
+        let mut rank_reply_payload = vec![0u64; plan.world];
+        let mut rank_reply_wire = vec![0u64; plan.world];
+        let mut rank_req_wire = vec![0u64; plan.world];
+        let mut rank_arrivals_ms: Vec<Vec<f64>> = (0..plan.world)
+            .map(|_| Vec::with_capacity(pass_specs.len()))
+            .collect();
+        let mut wave_latencies_ms = Vec::with_capacity(pass_specs.len());
+        let started = Instant::now();
+
+        for &(layer_id, rows) in &pass_specs {
+            let request_id = seq;
+            seq += 1;
+            let req = build_ergo_request(
+                request_id,
+                layer_id,
+                rows,
+                plan.format,
+                hidden_buf.slice(0..(rows as usize) * hidden_row_bytes),
+            )?;
+            let req_wire = req.wire_stats().wire_bytes as u64;
+            let expected_payload = (rows as usize) * plan.token_reply_bytes_per_rank;
+            for r in &mut rank_req_wire {
+                *r += req_wire;
+            }
+            let wave_started = Instant::now();
+            tp.execute(&req, |rank, start, bytes| {
+                ensure!(start == 0, "Ergo partial reply must start at row 0, got {start}");
+                ensure!(
+                    bytes.len() == expected_payload,
+                    "rank {rank} payload {} != expected {expected_payload}",
+                    bytes.len()
+                );
+                if cfg.verify_pattern {
+                    let expected = deterministic_pattern_byte(executors[rank], request_id, layer_id);
+                    ensure!(
+                        bytes.first() == Some(&expected)
+                            && bytes.last() == Some(&expected)
+                            && bytes[bytes.len() / 2] == expected,
+                        "rank {rank} request {request_id} pattern mismatch"
+                    );
+                }
+                rank_arrivals_ms[rank].push(wave_started.elapsed().as_secs_f64() * 1e3);
+                rank_reply_payload[rank] += bytes.len() as u64;
+                rank_reply_wire[rank] +=
+                    (bytes.len() + EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN) as u64;
+                Ok(())
+            })
+            .await?;
+            wave_latencies_ms.push(wave_started.elapsed().as_secs_f64() * 1e3);
+        }
+
+        let wall_seconds = started.elapsed().as_secs_f64();
+        let host_after = traffic::read_host_load(Path::new("/"));
+        let host_load = HostLoadWindow::from_samples(host_before, host_after);
+        let reply_payload_bytes: u64 = rank_reply_payload.iter().sum();
+        let reply_wire_bytes: u64 = rank_reply_wire.iter().sum();
+        let request_wire_bytes: u64 = rank_req_wire.iter().sum();
+        let total_wire_bytes = reply_wire_bytes + request_wire_bytes;
+        let verdict = evaluate_gate(
+            reply_payload_bytes,
+            reply_wire_bytes,
+            request_wire_bytes,
+            plan.tokens_per_layer,
+            wall_seconds,
+            cfg.threshold_gb_s,
+        )?;
+        let mut sorted_waves = wave_latencies_ms.clone();
+        sorted_waves.sort_by(f64::total_cmp);
+        let wave_ms_mean =
+            wave_latencies_ms.iter().sum::<f64>() / wave_latencies_ms.len().max(1) as f64;
+        let mut per_rank = Vec::with_capacity(plan.world);
+        for rank in 0..plan.world {
+            let mut r_sorted = rank_arrivals_ms[rank].clone();
+            r_sorted.sort_by(f64::total_cmp);
+            let r_total = rank_reply_wire[rank] + rank_req_wire[rank];
+            per_rank.push(RankMetrics {
+                rank,
+                peer: cfg.peers[rank].to_string(),
+                executor_id: executors[rank],
+                reply_payload_bytes: rank_reply_payload[rank],
+                reply_wire_bytes: rank_reply_wire[rank],
+                request_wire_bytes: rank_req_wire[rank],
+                total_wire_bytes: r_total,
+                reply_ingest_gb_s: rank_reply_wire[rank] as f64 / 1e9 / wall_seconds,
+                total_wire_gb_s: r_total as f64 / 1e9 / wall_seconds,
+                gpu_landed_waves: 0,
+                wave_arrival_p50_ms: (!r_sorted.is_empty()).then(|| percentile(&r_sorted, 0.50)),
+                wave_arrival_p95_ms: (!r_sorted.is_empty()).then(|| percentile(&r_sorted, 0.95)),
+            });
+        }
+        passes.push(PassReport {
+            repeat,
+            wall_seconds,
+            waves_completed: pass_specs.len(),
+            reply_payload_bytes,
+            reply_wire_bytes,
+            request_wire_bytes,
+            total_wire_bytes,
+            reply_ingest_gb_s: verdict.reply_ingest_gb_s,
+            request_egress_gb_s: verdict.request_egress_gb_s,
+            total_wire_gb_s: verdict.total_wire_gb_s,
+            implied_wire_ceiling_tok_s: verdict.implied_wire_ceiling_tok_s,
+            wave_ms_mean,
+            wave_ms_p50: percentile(&sorted_waves, 0.50),
+            wave_ms_p95: percentile(&sorted_waves, 0.95),
+            wave_ms_p99: percentile(&sorted_waves, 0.99),
+            per_rank,
+            nic_deltas: Vec::new(),
+            host_load,
+            verdict,
+        });
+    }
+
+    summarize_report(TransportKind::Tcp, cfg, plan.clone(), None, passes)
+}
+
+fn summarize_report(
+    transport: TransportKind,
+    cfg: &ClientConfig,
+    plan: WorkloadPlan,
+    gpu_landing_probe: Option<GpuLandingProbe>,
+    passes: Vec<PassReport>,
+) -> Result<ReplayReport> {
+    ensure!(!passes.is_empty(), "at least one timed pass is required");
+    let mut walls: Vec<f64> = passes.iter().map(|p| p.wall_seconds).collect();
+    walls.sort_by(f64::total_cmp);
+    let mid = walls.len() / 2;
+    let median_wall = if walls.len() % 2 == 1 {
+        walls[mid]
+    } else {
+        0.5 * (walls[mid - 1] + walls[mid])
+    };
+    let summary_verdict = evaluate_gate(
+        plan.pass_reply_payload_bytes_total,
+        plan.pass_reply_wire_bytes_total,
+        plan.pass_request_wire_bytes_total,
+        plan.tokens_per_layer,
+        median_wall,
+        cfg.threshold_gb_s,
+    )?;
+    Ok(ReplayReport {
+        tool: "ergo-reply-replay",
+        transport,
+        intake: cfg.intake,
+        cuda_device: (transport == TransportKind::Roce).then_some(cfg.device),
+        registered_egress: cfg.registered_egress && transport == TransportKind::Roce,
+        verify_pattern: cfg.verify_pattern,
+        warmup_waves: cfg.warmup_waves,
+        plan,
+        gpu_landing_probe,
+        passes,
+        summary_wall_seconds_median: median_wall,
+        summary_verdict,
+    })
+}
+
+async fn run_inproc_tcp_loopback(mut cfg: ClientConfig) -> Result<ReplayReport> {
+    ensure_ergo_geometry()?;
+    cfg.transport = TransportKind::Tcp;
+    cfg.intake = IntakeMode::Host;
+    cfg.registered_egress = false;
+    let world = if cfg.peers.is_empty() {
+        ERGO_DEFAULT_WORLD
+    } else {
+        cfg.peers.len()
+    };
+    let plan = WorkloadPlan::build(
+        world,
+        cfg.layers,
+        cfg.tokens,
+        cfg.unit_rows,
+        cfg.uniform_unit_rows,
+        cfg.format,
+        cfg.waves_in_flight,
+        cfg.ring_depth,
+    )?;
+    // TCP server's fixed frame limit is 64 MiB; enforce upfront so callers get a clear message.
+    ensure!(
+        plan.max_frame_bytes <= 64 * 1024 * 1024,
+        "loopback TCP frame {} B exceeds 64 MiB TCP test ceiling; pass smaller --unit-rows (e.g. 16..64) for CPU loopback",
+        plan.max_frame_bytes
+    );
+
+    let mut peers = Vec::with_capacity(world);
+    let mut handles = Vec::with_capacity(world);
+    for rank in 0..world {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        peers.push(listener.local_addr()?);
+        let executor: Arc<dyn ProtocolV2ExpertExecutor> = Arc::new(ErgoReplayExecutor::new(
+            rank,
+            world,
+            plan.unit_rows,
+            plan.format,
+            ServerMode::HostCopy,
+            cfg.verify_pattern,
+        )?);
+        handles.push(tokio::spawn(async move {
+            let _ = serve_protocol_v2_tcp_listener_with_executor(listener, executor).await;
+        }));
+    }
+    cfg.peers = peers;
+    let report = run_tcp_client(&cfg, &plan).await;
+    for handle in handles {
+        handle.abort();
+    }
+    report
+}
+
+fn print_report_banner(report: &ReplayReport) {
+    let v = &report.summary_verdict;
+    eprintln!(
+        "=== ergo-reply-replay ({:?}, intake={}, format={}, world={}, waves={}, repeats={}) ===",
+        report.transport,
+        report.intake.label(),
+        report.plan.format.label(),
+        report.plan.world,
+        report.plan.total_waves,
+        report.passes.len()
+    );
+    eprintln!(
+        "  bytes/pass: reply={:.3} GB ({} B) + request={:.3} GB ({} B) = total_wire={:.3} GB ({} B)",
+        report.plan.pass_reply_gb,
+        report.plan.pass_reply_wire_bytes_total,
+        report.plan.pass_request_gb,
+        report.plan.pass_request_wire_bytes_total,
+        report.plan.pass_total_wire_gb,
+        report.plan.pass_total_wire_bytes_total
+    );
+    eprintln!(
+        "  median: wall={:.3}s  reply_ingest={:.2} GB/s  total_wire={:.2} GB/s  wire_ceiling={:.0} tok/s",
+        v.wall_seconds, v.reply_ingest_gb_s, v.total_wire_gb_s, v.implied_wire_ceiling_tok_s
+    );
+    if let Some(last) = report.passes.last() {
+        for r in &last.per_rank {
+            eprintln!(
+                "  rank {} ({}): reply_ingest={:.2} GB/s  total_wire={:.2} GB/s  landed_waves={}",
+                r.rank, r.peer, r.reply_ingest_gb_s, r.total_wire_gb_s, r.gpu_landed_waves
+            );
+        }
+    }
+    eprintln!("  VERDICT: {:?} — {}", v.verdict, v.reason);
+}
+
+fn parse_flag_value(args: &[String], idx: &mut usize, flag: &str) -> Result<String> {
+    *idx += 1;
+    args.get(*idx)
+        .cloned()
+        .with_context(|| format!("missing value for {flag}"))
+}
+
+fn parse_client_args(args: &[String], loopback_defaults: bool) -> Result<ClientConfig> {
+    let mut cfg = ClientConfig::default();
+    if loopback_defaults {
+        cfg.transport = TransportKind::Tcp;
+        cfg.intake = IntakeMode::Host;
+        cfg.layers = 3;
+        cfg.tokens = 48;
+        cfg.unit_rows = 16;
+        cfg.warmup_waves = 2;
+        cfg.registered_egress = false;
+        cfg.verify_pattern = true;
+    }
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--peers" => {
+                let raw = parse_flag_value(args, &mut i, "--peers")?;
+                cfg.peers = raw
+                    .split(',')
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| {
+                        s.trim()
+                            .parse::<SocketAddr>()
+                            .with_context(|| format!("invalid peer SocketAddr `{s}`"))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+            }
+            "--transport" => {
+                cfg.transport = TransportKind::parse(&parse_flag_value(args, &mut i, "--transport")?)?;
+            }
+            "--intake" => {
+                cfg.intake = IntakeMode::parse(&parse_flag_value(args, &mut i, "--intake")?)?;
+            }
+            "--device" => {
+                cfg.device = parse_flag_value(args, &mut i, "--device")?.parse()?;
+            }
+            "--native-lib" => {
+                cfg.native_lib = Some(PathBuf::from(parse_flag_value(args, &mut i, "--native-lib")?));
+            }
+            "--layers" => {
+                cfg.layers = parse_flag_value(args, &mut i, "--layers")?.parse()?;
+            }
+            "--tokens" => {
+                cfg.tokens = parse_flag_value(args, &mut i, "--tokens")?.parse()?;
+            }
+            "--unit-rows" => {
+                cfg.unit_rows = parse_flag_value(args, &mut i, "--unit-rows")?.parse()?;
+            }
+            "--uniform-unit-rows" => cfg.uniform_unit_rows = true,
+            "--waves-in-flight" => {
+                cfg.waves_in_flight = parse_flag_value(args, &mut i, "--waves-in-flight")?.parse()?;
+            }
+            "--ring-depth" => {
+                cfg.ring_depth = parse_flag_value(args, &mut i, "--ring-depth")?.parse()?;
+            }
+            "--warmup-waves" => {
+                cfg.warmup_waves = parse_flag_value(args, &mut i, "--warmup-waves")?.parse()?;
+            }
+            "--repeats" => {
+                cfg.repeats = parse_flag_value(args, &mut i, "--repeats")?.parse()?;
+            }
+            "--format" => {
+                cfg.format = WireFormat::parse(&parse_flag_value(args, &mut i, "--format")?)?;
+            }
+            "--threshold-gb-s" => {
+                cfg.threshold_gb_s = parse_flag_value(args, &mut i, "--threshold-gb-s")?.parse()?;
+            }
+            "--timeout-secs" => {
+                cfg.timeout_secs = parse_flag_value(args, &mut i, "--timeout-secs")?.parse()?;
+            }
+            "--no-egress" => cfg.registered_egress = false,
+            "--verify-pattern" => cfg.verify_pattern = true,
+            "--json-out" => {
+                cfg.json_out = Some(PathBuf::from(parse_flag_value(args, &mut i, "--json-out")?));
+            }
+            "--fail-on-stop" => cfg.fail_on_stop = true,
+            other => bail!("unknown flag `{other}`"),
+        }
+        i += 1;
+    }
+    ensure!(cfg.repeats > 0, "--repeats must be >= 1");
+    Ok(cfg)
+}
+
+fn usage() -> &'static str {
+    "Usage:\n  \
+     ergo-reply-replay dry-run [--world 6] [--layers 63] [--tokens 8192] [--unit-rows 2752] [--uniform-unit-rows] [--format i8]\n  \
+     ergo-reply-replay server --rank <0..world-1> --bind <ip:port> [--world 6] [--transport roce|tcp] [--format i8] [--max-rows 2752] [--server-mode zero-copy|host-copy] [--verify-pattern] [--native-lib PATH]\n  \
+     ergo-reply-replay client --peers <ip:port,...> [--transport roce|tcp] [--intake host|gpu|pinned-h2d] [--device 0] [--layers 63] [--tokens 8192] [--unit-rows 2752] [--uniform-unit-rows] [--waves-in-flight 3] [--ring-depth 4] [--warmup-waves 6] [--repeats 1] [--format i8] [--threshold-gb-s 26.0] [--no-egress] [--verify-pattern] [--native-lib PATH] [--json-out PATH] [--fail-on-stop]\n  \
+     ergo-reply-replay loopback-test [--layers 3] [--tokens 48] [--unit-rows 16] [--format i8] [--json-out PATH]"
+}
+
+fn run_server_cli(args: &[String]) -> Result<()> {
+    ensure_ergo_geometry()?;
+    let mut rank: Option<usize> = None;
+    let mut world = ERGO_DEFAULT_WORLD;
+    let mut bind: Option<String> = None;
+    let mut transport = TransportKind::Roce;
+    let mut format = WireFormat::I8;
+    let mut max_rows = ERGO_DEFAULT_UNIT_ROWS;
+    let mut server_mode = ServerMode::ZeroCopy;
+    let mut verify_pattern = false;
+    let mut native_lib: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--rank" => rank = Some(parse_flag_value(args, &mut i, "--rank")?.parse()?),
+            "--world" => world = parse_flag_value(args, &mut i, "--world")?.parse()?,
+            "--bind" => bind = Some(parse_flag_value(args, &mut i, "--bind")?),
+            "--transport" => {
+                transport = TransportKind::parse(&parse_flag_value(args, &mut i, "--transport")?)?
+            }
+            "--format" => format = WireFormat::parse(&parse_flag_value(args, &mut i, "--format")?)?,
+            "--max-rows" => max_rows = parse_flag_value(args, &mut i, "--max-rows")?.parse()?,
+            "--server-mode" => {
+                server_mode =
+                    ServerMode::parse(&parse_flag_value(args, &mut i, "--server-mode")?)?
+            }
+            "--verify-pattern" => verify_pattern = true,
+            "--native-lib" => {
+                native_lib = Some(PathBuf::from(parse_flag_value(args, &mut i, "--native-lib")?))
+            }
+            other => bail!("unknown server flag `{other}`"),
+        }
+        i += 1;
+    }
+
+    let rank = rank.context("server requires --rank <0..world-1>")?;
+    let bind = bind.context("server requires --bind <ip:port>")?;
+    if let Some(lib) = native_lib {
+        set_verbs_host_native_library_path(lib)?;
+    }
+    let executor_id = SparkWorld::canonical(world)?.topology().executor_id(rank)?;
+    let executor: Arc<dyn ProtocolV2ExpertExecutor> = Arc::new(ErgoReplayExecutor::new(
+        rank,
+        world,
+        max_rows,
+        format,
+        server_mode,
+        verify_pattern,
+    )?);
+    eprintln!(
+        "ERGO_REPLY_REPLAY_SERVER_STARTING {}",
+        serde_json::json!({
+            "rank": rank,
+            "world": world,
+            "executor_id": executor_id,
+            "bind": bind,
+            "transport": transport,
+            "format": format,
+            "max_rows": max_rows,
+            "server_mode": server_mode,
+            "verify_pattern": verify_pattern,
+        })
+    );
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        match transport {
+            TransportKind::Roce => serve_protocol_v2_verbs_host_with_executor(&bind, executor).await,
+            TransportKind::Tcp => {
+                let listener = tokio::net::TcpListener::bind(&bind).await?;
+                serve_protocol_v2_tcp_listener_with_executor(listener, executor).await
+            }
+        }
+    })
+}
+
+fn run_dry_run_cli(args: &[String]) -> Result<()> {
+    let mut world = ERGO_DEFAULT_WORLD;
+    let mut layers = ERGO_ROUTED_LAYERS;
+    let mut tokens = ERGO_DEFAULT_TOKENS;
+    let mut unit_rows = ERGO_DEFAULT_UNIT_ROWS;
+    let mut uniform_unit_rows = false;
+    let mut format = WireFormat::I8;
+    let mut waves_in_flight = ERGO_DEFAULT_WAVES_IN_FLIGHT;
+    let mut ring_depth = ERGO_DEFAULT_RING_DEPTH;
+    let mut threshold_gb_s = DEFAULT_STOP_THRESHOLD_GB_S;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--world" => world = parse_flag_value(args, &mut i, "--world")?.parse()?,
+            "--layers" => layers = parse_flag_value(args, &mut i, "--layers")?.parse()?,
+            "--tokens" => tokens = parse_flag_value(args, &mut i, "--tokens")?.parse()?,
+            "--unit-rows" => unit_rows = parse_flag_value(args, &mut i, "--unit-rows")?.parse()?,
+            "--uniform-unit-rows" => uniform_unit_rows = true,
+            "--format" => format = WireFormat::parse(&parse_flag_value(args, &mut i, "--format")?)?,
+            "--waves-in-flight" => {
+                waves_in_flight = parse_flag_value(args, &mut i, "--waves-in-flight")?.parse()?
+            }
+            "--ring-depth" => ring_depth = parse_flag_value(args, &mut i, "--ring-depth")?.parse()?,
+            "--threshold-gb-s" => {
+                threshold_gb_s = parse_flag_value(args, &mut i, "--threshold-gb-s")?.parse()?
+            }
+            other => bail!("unknown dry-run flag `{other}`"),
+        }
+        i += 1;
+    }
+
+    let plan = WorkloadPlan::build(
+        world,
+        layers,
+        tokens,
+        unit_rows,
+        uniform_unit_rows,
+        format,
+        waves_in_flight,
+        ring_depth,
+    )?;
+    let fabric_report = fabric::discover().ok();
+    let max_wall_for_reply_gate_s = plan.pass_reply_gb / threshold_gb_s;
+    let max_wall_for_total_wire_gate_s = plan.pass_total_wire_gb / threshold_gb_s;
+    let out = serde_json::json!({
+        "mode": "dry-run",
+        "plan": plan,
+        "gate": {
+            "threshold_gb_s": threshold_gb_s,
+            "max_wall_seconds_reply_ingest_gate": max_wall_for_reply_gate_s,
+            "max_wall_seconds_total_wire_gate": max_wall_for_total_wire_gate_s,
+        },
+        "local_fabric": fabric_report,
+    });
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
+fn emit_report(report: &ReplayReport, json_out: Option<&Path>, fail_on_stop: bool) -> Result<()> {
+    print_report_banner(report);
+    let json = serde_json::to_string_pretty(report)?;
+    if let Some(path) = json_out {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::write(path, format!("{json}\n"))?;
+    }
+    println!("{json}");
+    if fail_on_stop && report.summary_verdict.verdict == VerdictKind::StopReplanWireCodecs {
+        std::process::exit(3);
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("dry-run") => run_dry_run_cli(&args[2..]),
+        Some("server") => run_server_cli(&args[2..]),
+        Some("client") => {
+            let cfg = parse_client_args(&args[2..], false)?;
+            ensure!(!cfg.peers.is_empty(), "client requires --peers <ip:port,...>");
+            let plan = WorkloadPlan::build(
+                cfg.peers.len(),
+                cfg.layers,
+                cfg.tokens,
+                cfg.unit_rows,
+                cfg.uniform_unit_rows,
+                cfg.format,
+                cfg.waves_in_flight,
+                cfg.ring_depth,
+            )?;
+            let report = match cfg.transport {
+                TransportKind::Roce => run_roce_client(&cfg, &plan)?,
+                TransportKind::Tcp => {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?;
+                    rt.block_on(run_tcp_client(&cfg, &plan))?
+                }
+            };
+            emit_report(&report, cfg.json_out.as_deref(), cfg.fail_on_stop)
+        }
+        Some("loopback-test") => {
+            let cfg = parse_client_args(&args[2..], true)?;
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let report = rt.block_on(run_inproc_tcp_loopback(cfg.clone()))?;
+            emit_report(&report, cfg.json_out.as_deref(), cfg.fail_on_stop)
+        }
+        Some("-h" | "--help" | "help") => {
+            println!("{}", usage());
+            Ok(())
+        }
+        _ => bail!("{}", usage()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Verifies exact Ergo 8K prefill `i8` slab and wire math against live
+    /// `PartialFormat::I8`, `ExpertProtocolV2Request::wire_stats()`, and the
+    /// measured `sp574-s1-12101501` coordinator (`239,031,112,320` B) and per-rank
+    /// (`39,838,518,720` B) counters.
+    #[test]
+    fn ergo_8k_i8_workload_matches_live_sp574_wire_bytes_to_the_byte() -> Result<()> {
+        let plan = WorkloadPlan::build(
+            6,
+            63,
+            8192,
+            2752,
+            false,
+            WireFormat::I8,
+            3,
+            4,
+        )?;
+        assert_eq!(plan.waves_per_layer, vec![2752, 2752, 2688]);
+        assert_eq!(plan.total_waves, 189);
+        assert_eq!(plan.tokens_per_layer, 8192);
+        assert_eq!(plan.record_bytes, 8576);
+        assert_eq!(Some(plan.record_bytes), cuteafd_core::i8_row::record_bytes(8192));
+        assert_eq!(plan.token_reply_bytes_per_rank, 68_608);
+
+        // Exact single-wave slab sizes matching `sp574-s1` coordinator connect logs.
+        assert_eq!(plan.max_wave_reply_payload_bytes_per_rank, 188_809_216);
+        assert_eq!(plan.max_wave_reply_wire_bytes_per_rank, 188_809_312);
+        assert_eq!(plan.max_wave_reply_ring_capacity_bytes, 188_809_344);
+        assert_eq!(plan.max_wave_request_wire_bytes_per_rank, 23_623_264);
+
+        // Exact 189-wave x 6-rank totals matching `sp574-s1/summary.md`:
+        //   coordinator mlx5_0/1 Engine = 239,031,112,320 B (239.031 GB)
+        //   per-Spark rocep1s0f0/1 Engine = 39,838,518,720 B (39.839 GB)
+        assert_eq!(plan.pass_reply_payload_bytes_total, 212_449_886_208);
+        assert_eq!(plan.pass_reply_wire_bytes_total, 212_449_995_072);
+        assert_eq!(plan.pass_request_wire_bytes_total, 26_581_117_248);
+        assert_eq!(plan.pass_total_wire_bytes_total, 239_031_112_320);
+        assert_eq!(plan.pass_total_wire_bytes_per_rank, 39_838_518_720);
+        assert!((plan.pass_total_wire_gb - 239.031_112_32).abs() < 1e-6);
+        assert!((plan.bytes_per_token_total_wire / 1e6 - 29.1786).abs() < 1e-3);
+
+        // Cross-check constructed ExpertProtocolV2Request wire size against our formula.
+        let hidden = Bytes::from(vec![0u8; 2752 * 8448]);
+        let req = build_ergo_request(1, 1, 2752, WireFormat::I8, hidden)?;
+        assert_eq!(req.wire_stats().wire_bytes, 23_623_264);
+        assert_eq!(
+            req.partial_payload_bytes(8, 8192)?,
+            Some(188_809_216)
+        );
+
+        // Cross-check uniform 189 x 2752-row schedule (`63 * 3 * 2752 * 8 * 8576 * 6`).
+        let uniform = WorkloadPlan::build(6, 63, 8192, 2752, true, WireFormat::I8, 3, 4)?;
+        assert_eq!(uniform.waves_per_layer, vec![2752, 2752, 2752]);
+        assert_eq!(uniform.total_waves, 189);
+        assert_eq!(uniform.pass_reply_payload_bytes_total, 214_109_650_944);
+        assert_eq!(uniform.pass_reply_wire_bytes_total, 214_109_759_808);
+        assert_eq!(uniform.pass_request_wire_bytes_total, 26_788_781_376);
+        assert_eq!(uniform.pass_total_wire_bytes_total, 240_898_541_184);
+
+        // Verify all Ergo partial wire formats stay consistent with loader `PartialFormat`.
+        for (fmt, expected_rec) in [
+            (WireFormat::I8, 8576usize),
+            (WireFormat::Fp8, 8448),
+            (WireFormat::Nvfp4, 4624),
+            (WireFormat::Bf16, 16384),
+        ] {
+            assert_eq!(fmt.record_bytes(8192), expected_rec);
+            assert_eq!(PartialFormat::from(fmt.core_format()).row_bytes(8192), expected_rec);
+        }
+        Ok(())
+    }
+
+    /// Verifies fail-closed `> 26.0 GB/s` stop/re-plan verdict boundaries.
+    #[test]
+    fn stop_replan_gate_enforces_strict_26_gb_s_boundary_fail_closed() -> Result<()> {
+        let plan = WorkloadPlan::build(6, 63, 8192, 2752, false, WireFormat::I8, 3, 4)?;
+
+        // Clear PASS: 5.0s -> ~42.49 GB/s reply ingest, ~47.81 GB/s total wire.
+        let pass = evaluate_gate(
+            plan.pass_reply_payload_bytes_total,
+            plan.pass_reply_wire_bytes_total,
+            plan.pass_request_wire_bytes_total,
+            plan.tokens_per_layer,
+            5.0,
+            26.0,
+        )?;
+        assert_eq!(pass.verdict, VerdictKind::PassProceedPhase1a);
+        assert!(pass.reply_ingest_clears_gate && pass.total_wire_clears_gate);
+        assert!(pass.reply_ingest_gb_s > 42.0);
+        assert!(pass.total_wire_gb_s > 47.0);
+
+        // Exact boundary (reply_ingest == 26.0 GB/s) MUST fail closed (STOP).
+        let exact_wall = plan.pass_reply_wire_bytes_total as f64 / 1e9 / 26.0;
+        let boundary = evaluate_gate(
+            plan.pass_reply_payload_bytes_total,
+            plan.pass_reply_wire_bytes_total,
+            plan.pass_request_wire_bytes_total,
+            plan.tokens_per_layer,
+            exact_wall,
+            26.0,
+        )?;
+        assert_eq!(boundary.verdict, VerdictKind::StopReplanWireCodecs);
+        assert!(!boundary.reply_ingest_clears_gate);
+        assert!(boundary.total_wire_clears_gate);
+
+        // Borderline case (8.5s: reply_ingest = 24.99 GB/s <= 26, total_wire = 28.12 GB/s > 26):
+        // fails closed on reply ingest while clearly noting total_wire > 26.
+        let borderline = evaluate_gate(
+            plan.pass_reply_payload_bytes_total,
+            plan.pass_reply_wire_bytes_total,
+            plan.pass_request_wire_bytes_total,
+            plan.tokens_per_layer,
+            8.5,
+            26.0,
+        )?;
+        assert_eq!(borderline.verdict, VerdictKind::StopReplanWireCodecs);
+        assert!(!borderline.reply_ingest_clears_gate);
+        assert!(borderline.total_wire_clears_gate);
+        assert!(borderline.reason.contains("borderline"));
+
+        // Clear STOP (11.24s, matching raptor cross-RC dma-buf GPU landing at ~18.9 GB/s).
+        let stop = evaluate_gate(
+            plan.pass_reply_payload_bytes_total,
+            plan.pass_reply_wire_bytes_total,
+            plan.pass_request_wire_bytes_total,
+            plan.tokens_per_layer,
+            11.24,
+            26.0,
+        )?;
+        assert_eq!(stop.verdict, VerdictKind::StopReplanWireCodecs);
+        assert!(!stop.reply_ingest_clears_gate && !stop.total_wire_clears_gate);
+        assert!(stop.reply_ingest_gb_s < 19.5);
+
+        // Invalid wall_seconds / threshold rejected fail-closed.
+        assert!(evaluate_gate(1, 1, 1, 1, 0.0, 26.0).is_err());
+        assert!(evaluate_gate(1, 1, 1, 1, f64::NAN, 26.0).is_err());
+        assert!(evaluate_gate(1, 1, 1, 1, 1.0, 0.0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn nic_counter_delta_detects_resets_and_hw_errors() {
+        let mut before = PortSample {
+            device: "mlx5_0".into(),
+            port: 1,
+            link_gbps: Some(400.0),
+            mtu: Some(4200),
+            counter_epoch: 1,
+            ..Default::default()
+        };
+        before.counters.insert("port_rcv_data".into(), 100_000_000_000);
+        before.counters.insert("port_xmit_data".into(), 10_000_000_000);
+        before.counters.insert("hw_counters/out_of_sequence".into(), 2);
+
+        let mut after = before.clone();
+        after.counters.insert("port_rcv_data".into(), 312_450_000_000);
+        after.counters.insert("port_xmit_data".into(), 36_581_000_000);
+        after.counters.insert("hw_counters/out_of_sequence".into(), 5);
+
+        let deltas = compute_port_deltas(&[before.clone()], &[after], 5.0);
+        assert_eq!(deltas.len(), 1);
+        assert!(!deltas[0].counter_reset_detected);
+        assert_eq!(deltas[0].rx_bytes, Some(212_450_000_000));
+        assert_eq!(deltas[0].tx_bytes, Some(26_581_000_000));
+        assert!((deltas[0].rx_gb_s.unwrap() - 42.49).abs() < 1e-3);
+        assert_eq!(deltas[0].hw_error_deltas.get("hw_counters/out_of_sequence"), Some(&3));
+
+        // Counter wrap/reset marks reset_detected and returns None instead of underflowing.
+        let mut wrapped = before.clone();
+        wrapped.counters.insert("port_rcv_data".into(), 50);
+        let deltas = compute_port_deltas(&[before], &[wrapped], 5.0);
+        assert!(deltas[0].counter_reset_detected);
+        assert_eq!(deltas[0].rx_bytes, None);
+    }
+
+    /// End-to-end 6-rank loopback test exercising real `ExpertProtocolV2Request`
+    /// partial-`i8` frames, real `BackboneRequest::parse`, canonical TP6 executor IDs
+    /// (`27..=32`), deterministic pattern verification, per-rank GB/s, and gate verdict.
+    #[test]
+    fn six_rank_ergo_i8_partial_loopback_end_to_end() -> Result<()> {
+        let cfg = ClientConfig {
+            transport: TransportKind::Tcp,
+            intake: IntakeMode::Host,
+            layers: 2,
+            tokens: 20,
+            unit_rows: 8,
+            uniform_unit_rows: false,
+            waves_in_flight: 3,
+            ring_depth: 4,
+            warmup_waves: 2,
+            repeats: 2,
+            format: WireFormat::I8,
+            threshold_gb_s: 26.0,
+            timeout_secs: 30,
+            registered_egress: false,
+            verify_pattern: true,
+            ..Default::default()
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let report = rt.block_on(run_inproc_tcp_loopback(cfg))?;
+        assert_eq!(report.plan.world, 6);
+        assert_eq!(report.plan.waves_per_layer, vec![8, 8, 4]);
+        assert_eq!(report.plan.total_waves, 6);
+        assert_eq!(report.passes.len(), 2);
+        for pass in &report.passes {
+            assert_eq!(pass.waves_completed, 6);
+            assert_eq!(pass.reply_payload_bytes, report.plan.pass_reply_payload_bytes_total);
+            assert_eq!(pass.reply_wire_bytes, report.plan.pass_reply_wire_bytes_total);
+            assert_eq!(pass.request_wire_bytes, report.plan.pass_request_wire_bytes_total);
+            assert_eq!(pass.per_rank.len(), 6);
+            let ids: Vec<u64> = pass.per_rank.iter().map(|r| r.executor_id).collect();
+            assert_eq!(ids, vec![27, 28, 29, 30, 31, 32]);
+            for r in &pass.per_rank {
+                assert_eq!(r.reply_payload_bytes, 2 * 20 * 8 * 8576);
+                assert!(r.reply_ingest_gb_s > 0.0);
+                assert!(r.wave_arrival_p50_ms.is_some());
+            }
+        }
+        assert!(report.summary_wall_seconds_median > 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn session_shape_and_server_validation_match_ergo_contract_and_fail_closed() -> Result<()> {
+        ensure_ergo_geometry()?;
+        let plan = WorkloadPlan::build(6, 63, 8192, 2752, false, WireFormat::I8, 3, 4)?;
+        let shape = plan.session_shape()?;
+        assert_eq!(shape.row_count, 2752);
+        assert_eq!(shape.hidden_dim, 8192);
+        assert_eq!(shape.route_count, 2752 * 8);
+        assert_eq!(shape.flags, EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES);
+        assert_eq!(shape.request_wire_bytes, 23_623_264);
+        assert_eq!(shape.response_wire_bytes, 188_809_344);
+
+        let exec = ErgoReplayExecutor::new(0, 6, 16, WireFormat::I8, ServerMode::HostCopy, true)?;
+        assert_eq!(exec.executor_id, 27);
+        let hidden = Bytes::from(vec![0x11u8; 4 * 8448]);
+        let good = build_ergo_request(1, 1, 4, WireFormat::I8, hidden.clone())?.encode()?;
+        let good_native = BackboneRequest::parse(&good, 16)?;
+        assert_eq!(exec.validate_ergo_partial(&good_native)?, 4 * 8 * 8576);
+
+        // Wrong partial wire format (fp8 instead of i8) MUST be rejected fail-closed.
+        let wrong = build_ergo_request(2, 1, 4, WireFormat::Fp8, hidden)?.encode()?;
+        let wrong_native = BackboneRequest::parse(&wrong, 16)?;
+        assert!(exec.validate_ergo_partial(&wrong_native).is_err());
+
+        // CLI parser verifies required flags and defaults cleanly.
+        let parsed = parse_client_args(
+            &[
+                "--peers".into(),
+                "10.55.0.1:19891,10.55.0.2:19892".into(),
+                "--intake".into(),
+                "gpu".into(),
+                "--device".into(),
+                "1".into(),
+                "--uniform-unit-rows".into(),
+                "--fail-on-stop".into(),
+            ],
+            false,
+        )?;
+        assert_eq!(parsed.peers.len(), 2);
+        assert_eq!(parsed.intake, IntakeMode::Gpu);
+        assert_eq!(parsed.device, 1);
+        assert!(parsed.uniform_unit_rows);
+        assert!(parsed.fail_on_stop);
+        assert!(parse_client_args(&["--unknown-flag".into()], false).is_err());
+        Ok(())
+    }
+}

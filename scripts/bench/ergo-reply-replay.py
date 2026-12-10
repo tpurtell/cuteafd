@@ -1,0 +1,713 @@
+#!/usr/bin/env python3
+"""Fleet runner for RFC #574 Step 0B (`ergo-reply-replay`): 6-Spark -> 1-RTX RoCE wire-ingest benchmark.
+
+Coordinates 6 zero-GPU-compute Spark responders (`ergo-reply-replay server`) over SSH
+(`ostrich,dodo,emu,kiwi,rhea,moa` on `10.55.0.1..6`) and the coordinator client
+(`ergo-reply-replay client`) on `raptor`, streaming Ergo's exact 8K prefill `i8`
+partial-reply traffic (63 routed layers x 3 waves [2752, 2752, 2688] = 189 waves:
+212.450 GB reply RX + 26.581 GB request TX = 239.031 GB total engine wire) and
+evaluating the RFC #574 §4.1B `> 26.0 GB/s` stop/re-plan gate.
+
+Hardware leases are NEVER auto-acquired by this script; wrap live runs inside:
+    peerswarm resource exec --locks sparks,gpu0,rhea,moa --max-run 600 -- \\
+        python3 scripts/bench/ergo-reply-replay.py \\
+            --coordinator-bin <x86_64-ergo-reply-replay> \\
+            --coordinator-native-lib <x86_64-libcuteafd_native.so> \\
+            --spark-bin <arm64-ergo-reply-replay> \\
+            --spark-native-lib <arm64-libcuteafd_native.so> \\
+            --output-dir <managed-output-dir>
+
+Use `--dry-run` to inspect the exact lease, SSH, and coordinator commands without side effects,
+or `--mock-loopback` to run a CPU-only 6-rank loopback self-test with zero hardware locks.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict, dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shlex
+import subprocess
+import sys
+import time
+from typing import Sequence
+
+DEFAULT_SPARK_HOSTS: tuple[str, ...] = ("ostrich", "dodo", "emu", "kiwi", "rhea", "moa")
+SPARK_FABRIC_IPS: dict[str, str] = {
+    "ostrich": "10.55.0.1",
+    "dodo": "10.55.0.2",
+    "emu": "10.55.0.3",
+    "kiwi": "10.55.0.4",
+    "rhea": "10.55.0.5",
+    "moa": "10.55.0.6",
+}
+HOST_LOCK_MAP: dict[str, str] = {
+    "ostrich": "sparks",
+    "dodo": "sparks",
+    "emu": "sparks",
+    "kiwi": "sparks",
+    "rhea": "rhea",
+    "moa": "moa",
+}
+CANONICAL_LOCK_ORDER: tuple[str, ...] = (
+    "sparks",
+    "gpu0",
+    "gpu1",
+    "rhea",
+    "moa",
+    "kakapo",
+    "cassowary",
+)
+VALID_INTAKES: tuple[str, ...] = ("host", "gpu", "pinned-h2d")
+VALID_FORMATS: tuple[str, ...] = ("i8", "fp8", "nvfp4", "bf16")
+
+
+@dataclass(frozen=True)
+class SparkTarget:
+    rank: int
+    host: str
+    fabric_ip: str
+    port: int
+    container_name: str
+    pidfile: str
+
+    @property
+    def endpoint(self) -> str:
+        return f"{self.fabric_ip}:{self.port}"
+
+
+@dataclass(frozen=True)
+class FleetPlan:
+    mode: str
+    session_id: str
+    required_locks: list[str]
+    lease_command: list[str]
+    cuda_device: int
+    intakes: list[str]
+    wire_format: str
+    layers: int
+    tokens: int
+    unit_rows: int
+    uniform_unit_rows: bool
+    waves_in_flight: int
+    ring_depth: int
+    warmup_waves: int
+    repeats: int
+    threshold_gb_s: float
+    targets: list[SparkTarget]
+    spark_commands: dict[str, list[str]]
+    spark_cleanup_commands: dict[str, list[str]]
+    coordinator_commands: dict[str, list[str]]
+    output_dir: str
+
+
+def required_hardware_locks(hosts: Sequence[str], cuda_device: int) -> list[str]:
+    """Returns required PeerSwarm hardware locks in canonical lock acquisition order."""
+    locks: set[str] = set()
+    for host in hosts:
+        if host not in HOST_LOCK_MAP:
+            raise ValueError(
+                f"unknown Spark host `{host}`; expected one of {', '.join(DEFAULT_SPARK_HOSTS)}"
+            )
+        locks.add(HOST_LOCK_MAP[host])
+    if cuda_device == 0:
+        locks.add("gpu0")
+    elif cuda_device == 1:
+        locks.add("gpu1")
+    else:
+        raise ValueError(f"--device must be 0 (gpu0) or 1 (gpu1), got {cuda_device}")
+    return [lock for lock in CANONICAL_LOCK_ORDER if lock in locks]
+
+
+def check_enclosing_lease(required_locks: Sequence[str], env: dict[str, str] | None = None) -> None:
+    """Verifies PEERSWARM_LOCKS_HELD (or CUTEAFD_HW_LOCKS_HELD) covers every required lock."""
+    environ = os.environ if env is None else env
+    raw = environ.get("PEERSWARM_LOCKS_HELD") or environ.get("CUTEAFD_HW_LOCKS_HELD") or ""
+    held = {tok.strip() for tok in raw.split(",") if tok.strip()}
+    missing = [lock for lock in required_locks if lock not in held]
+    if missing:
+        locks_csv = ",".join(required_locks)
+        raise RuntimeError(
+            f"missing required PeerSwarm hardware locks {missing} in PEERSWARM_LOCKS_HELD "
+            f"(held={sorted(held)}). Wrap live execution inside:\n"
+            f"  peerswarm resource exec --locks {locks_csv} --max-run 600 -- ..."
+        )
+
+
+def parse_intakes(raw: str) -> list[str]:
+    items = [tok.strip().lower() for tok in raw.split(",") if tok.strip()]
+    if not items:
+        raise ValueError("--intakes must select at least one intake mode (host, gpu, pinned-h2d)")
+    deduped: list[str] = []
+    for item in items:
+        if item not in VALID_INTAKES:
+            raise ValueError(f"invalid intake `{item}`; expected subset of {', '.join(VALID_INTAKES)}")
+        if item not in deduped:
+            deduped.append(item)
+    return deduped
+
+
+def resolve_targets(
+    hosts_csv: str,
+    peer_ips_csv: str | None,
+    base_port: int,
+    session_id: str,
+) -> list[SparkTarget]:
+    hosts = [h.strip() for h in hosts_csv.split(",") if h.strip()]
+    if not hosts:
+        raise ValueError("at least one Spark host is required")
+    if len(set(hosts)) != len(hosts):
+        raise ValueError(f"duplicate Spark host in --hosts: {hosts}")
+    explicit_ips = (
+        [ip.strip() for ip in peer_ips_csv.split(",") if ip.strip()] if peer_ips_csv else None
+    )
+    if explicit_ips is not None and len(explicit_ips) != len(hosts):
+        raise ValueError(
+            f"--peer-ips count ({len(explicit_ips)}) must match --hosts count ({len(hosts)})"
+        )
+    safe_sess = re.sub(r"[^a-zA-Z0-9_.-]+", "-", session_id)
+    targets: list[SparkTarget] = []
+    for rank, host in enumerate(hosts):
+        ip = explicit_ips[rank] if explicit_ips is not None else SPARK_FABRIC_IPS.get(host)
+        if not ip:
+            raise ValueError(f"no default fabric IP for `{host}`; pass --peer-ips")
+        port = base_port + rank
+        if not (1 <= port <= 65535):
+            raise ValueError(f"computed port {port} out of valid TCP range")
+        cname = f"cuteafd-ergo-replay-{safe_sess}-r{rank}"
+        targets.append(
+            SparkTarget(
+                rank=rank,
+                host=host,
+                fabric_ip=ip,
+                port=port,
+                container_name=cname,
+                pidfile=f"/tmp/{cname}.pid",
+            )
+        )
+    return targets
+
+
+def build_session_cleanup_script(session_id: str, pidfile: str) -> str:
+    """Signals ONLY processes belonging to this run's session PID + env marker."""
+    q_sess = shlex.quote(session_id)
+    q_pidfile = shlex.quote(pidfile)
+    return (
+        f"SESS={q_sess}; PIDFILE={q_pidfile}; "
+        'if [ -f "$PIDFILE" ]; then '
+        '  PID=$(cat "$PIDFILE" 2>/dev/null || true); '
+        '  case "$PID" in ""|*[!0-9]*) PID="" ;; esac; '
+        '  if [ -n "$PID" ] && [ -r "/proc/$PID/environ" ] && '
+        '     tr "\\0" "\\n" < "/proc/$PID/environ" 2>/dev/null | '
+        '     grep -Fqx -- "CUTEAFD_ERGO_REPLAY_SESSION=$SESS"; then '
+        '    kill -TERM "$PID" 2>/dev/null || true; '
+        "  fi; "
+        '  rm -f "$PIDFILE"; '
+        "fi"
+    )
+
+
+def build_spark_ssh_command(
+    target: SparkTarget,
+    world: int,
+    session_id: str,
+    spark_bin: str,
+    spark_native_lib: str,
+    wire_format: str,
+    max_rows: int,
+    watchdog_seconds: int,
+    spark_image: str | None = None,
+) -> tuple[list[str], list[str]]:
+    server_argv = [
+        spark_bin if not spark_image else "/opt/cuteafd/bin/ergo-reply-replay",
+        "server",
+        "--rank",
+        str(target.rank),
+        "--world",
+        str(world),
+        "--bind",
+        target.endpoint,
+        "--transport",
+        "roce",
+        "--format",
+        wire_format,
+        "--max-rows",
+        str(max_rows),
+        "--server-mode",
+        "zero-copy",
+        "--native-lib",
+        spark_native_lib if not spark_image else "/opt/cuteafd/lib/libcuteafd_native.so",
+    ]
+    ssh_base = [
+        "ssh",
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        "ForwardAgent=no",
+        "-o",
+        "ForwardX11=no",
+        "-o",
+        "ClearAllForwardings=yes",
+        "-o",
+        "ConnectTimeout=8",
+        target.host,
+    ]
+    if spark_image:
+        docker_argv = [
+            "timeout",
+            "--signal=TERM",
+            "--kill-after=5s",
+            str(watchdog_seconds),
+            "docker",
+            "run",
+            "--rm",
+            "--name",
+            target.container_name,
+            "--gpus",
+            "all",
+            "--network",
+            "host",
+            "--ipc",
+            "host",
+            "--ulimit",
+            "memlock=-1:-1",
+            "--cap-add",
+            "IPC_LOCK",
+            "--device=/dev/infiniband",
+            "-v",
+            f"{spark_bin}:/opt/cuteafd/bin/ergo-reply-replay:ro",
+            "-v",
+            f"{spark_native_lib}:/opt/cuteafd/lib/libcuteafd_native.so:ro",
+            "-e",
+            "CUTEAFD_NATIVE_LIB=/opt/cuteafd/lib/libcuteafd_native.so",
+            "-e",
+            f"CUTEAFD_ERGO_REPLAY_SESSION={session_id}",
+            spark_image,
+            *server_argv,
+        ]
+        launch = [*ssh_base, f"exec {shlex.join(docker_argv)} </dev/null"]
+        cleanup = [
+            *ssh_base,
+            f"docker rm -f {shlex.quote(target.container_name)} >/dev/null 2>&1 || true",
+        ]
+        return launch, cleanup
+
+    remote_script = (
+        f"export CUTEAFD_ERGO_REPLAY_SESSION={shlex.quote(session_id)}; "
+        f"export CUTEAFD_NATIVE_LIB={shlex.quote(spark_native_lib)}; "
+        "ulimit -l unlimited || exit 1; "
+        f"PIDFILE={shlex.quote(target.pidfile)}; "
+        'CHILD_PID=""; '
+        'trap \'if [ -n "$CHILD_PID" ]; then kill -TERM "$CHILD_PID" 2>/dev/null || true; fi; rm -f "$PIDFILE"\' INT TERM HUP; '
+        'trap \'rm -f "$PIDFILE"\' EXIT; '
+        f"timeout --signal=TERM --kill-after=5s {int(watchdog_seconds)} "
+        f"{shlex.join(server_argv)} </dev/null & "
+        "CHILD_PID=$!; "
+        'printf "%s\\n" "$CHILD_PID" > "$PIDFILE"; '
+        'wait "$CHILD_PID"'
+    )
+    launch = [*ssh_base, remote_script]
+    cleanup = [*ssh_base, build_session_cleanup_script(session_id=session_id, pidfile=target.pidfile)]
+    return launch, cleanup
+
+
+def build_coordinator_command(
+    args: argparse.Namespace,
+    coordinator_bin: str,
+    coordinator_native_lib: str,
+    targets: Sequence[SparkTarget],
+    intake: str,
+    json_out: Path,
+) -> list[str]:
+    cmd = [
+        coordinator_bin,
+        "client",
+        "--peers",
+        ",".join(t.endpoint for t in targets),
+        "--transport",
+        "roce",
+        "--intake",
+        intake,
+        "--device",
+        str(args.device),
+        "--native-lib",
+        coordinator_native_lib,
+        "--layers",
+        str(args.layers),
+        "--tokens",
+        str(args.tokens),
+        "--unit-rows",
+        str(args.unit_rows),
+        "--waves-in-flight",
+        str(args.waves_in_flight),
+        "--ring-depth",
+        str(args.ring_depth),
+        "--warmup-waves",
+        str(args.warmup_waves),
+        "--repeats",
+        str(args.repeats),
+        "--format",
+        args.format,
+        "--threshold-gb-s",
+        str(args.threshold_gb_s),
+        "--timeout-secs",
+        str(args.timeout_secs),
+        "--json-out",
+        str(json_out),
+    ]
+    if args.uniform_unit_rows:
+        cmd.append("--uniform-unit-rows")
+    if args.no_egress:
+        cmd.append("--no-egress")
+    return cmd
+
+
+def build_fleet_plan(args: argparse.Namespace, session_id: str) -> FleetPlan:
+    if args.format not in VALID_FORMATS:
+        raise ValueError(f"invalid --format `{args.format}`; expected one of {', '.join(VALID_FORMATS)}")
+    intakes = parse_intakes(args.intakes)
+    out_dir = Path(args.output_dir)
+
+    if args.mock_loopback:
+        coord_bin = args.coordinator_bin or "ergo-reply-replay"
+        cmd = [
+            coord_bin,
+            "loopback-test",
+            "--layers",
+            str(args.mock_layers),
+            "--tokens",
+            str(args.mock_tokens),
+            "--unit-rows",
+            str(args.mock_unit_rows),
+            "--format",
+            args.format,
+            "--json-out",
+            str(out_dir / "replay-loopback.json"),
+        ]
+        return FleetPlan(
+            mode="mock-loopback",
+            session_id=session_id,
+            required_locks=[],
+            lease_command=[],
+            cuda_device=args.device,
+            intakes=["host"],
+            wire_format=args.format,
+            layers=args.mock_layers,
+            tokens=args.mock_tokens,
+            unit_rows=args.mock_unit_rows,
+            uniform_unit_rows=False,
+            waves_in_flight=args.waves_in_flight,
+            ring_depth=args.ring_depth,
+            warmup_waves=2,
+            repeats=1,
+            threshold_gb_s=args.threshold_gb_s,
+            targets=[],
+            spark_commands={},
+            spark_cleanup_commands={},
+            coordinator_commands={"host": cmd},
+            output_dir=str(out_dir),
+        )
+
+    c_bin = args.coordinator_bin
+    c_lib = args.coordinator_native_lib or os.environ.get("CUTEAFD_NATIVE_LIB", "")
+    s_bin = args.spark_bin
+    s_lib = args.spark_native_lib
+    if not (c_bin and c_lib and s_bin and s_lib):
+        raise ValueError(
+            "live/dry-run RoCE mode requires --coordinator-bin, --coordinator-native-lib, "
+            "--spark-bin, and --spark-native-lib"
+        )
+
+    targets = resolve_targets(args.hosts, args.peer_ips, args.base_port, session_id)
+    locks = required_hardware_locks([t.host for t in targets], args.device)
+    spark_cmds: dict[str, list[str]] = {}
+    spark_cleanups: dict[str, list[str]] = {}
+    for target in targets:
+        launch, cleanup = build_spark_ssh_command(
+            target=target,
+            world=len(targets),
+            session_id=session_id,
+            spark_bin=s_bin,
+            spark_native_lib=s_lib,
+            wire_format=args.format,
+            max_rows=args.unit_rows,
+            watchdog_seconds=args.max_run_seconds,
+            spark_image=args.spark_image,
+        )
+        spark_cmds[target.host] = launch
+        spark_cleanups[target.host] = cleanup
+
+    coord_cmds = {
+        intake: build_coordinator_command(
+            args,
+            c_bin,
+            c_lib,
+            targets,
+            intake,
+            out_dir / f"replay-{intake}.json",
+        )
+        for intake in intakes
+    }
+
+    lease_cmd = [
+        "peerswarm",
+        "resource",
+        "exec",
+        "--locks",
+        ",".join(locks),
+        "--max-run",
+        str(args.max_run_seconds),
+        "--",
+        "python3",
+        "scripts/bench/ergo-reply-replay.py",
+        "--hosts",
+        args.hosts,
+        "--device",
+        str(args.device),
+        "--intakes",
+        ",".join(intakes),
+        "--coordinator-bin",
+        c_bin,
+        "--coordinator-native-lib",
+        c_lib,
+        "--spark-bin",
+        s_bin,
+        "--spark-native-lib",
+        s_lib,
+        "--output-dir",
+        str(out_dir),
+    ]
+    if args.spark_image:
+        lease_cmd += ["--spark-image", args.spark_image]
+    if args.uniform_unit_rows:
+        lease_cmd.append("--uniform-unit-rows")
+
+    return FleetPlan(
+        mode="roce",
+        session_id=session_id,
+        required_locks=locks,
+        lease_command=lease_cmd,
+        cuda_device=args.device,
+        intakes=intakes,
+        wire_format=args.format,
+        layers=args.layers,
+        tokens=args.tokens,
+        unit_rows=args.unit_rows,
+        uniform_unit_rows=args.uniform_unit_rows,
+        waves_in_flight=args.waves_in_flight,
+        ring_depth=args.ring_depth,
+        warmup_waves=args.warmup_waves,
+        repeats=args.repeats,
+        threshold_gb_s=args.threshold_gb_s,
+        targets=targets,
+        spark_commands=spark_cmds,
+        spark_cleanup_commands=spark_cleanups,
+        coordinator_commands=coord_cmds,
+        output_dir=str(out_dir),
+    )
+
+
+def wait_for_spark_listener(
+    target: SparkTarget,
+    proc: subprocess.Popen[bytes] | None = None,
+    log_path: Path | None = None,
+    timeout_secs: float = 30.0,
+) -> None:
+    deadline = time.monotonic() + timeout_secs
+    probe = [
+        "ssh",
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        "ClearAllForwardings=yes",
+        "-o",
+        "ConnectTimeout=5",
+        target.host,
+        f"ss -ltnH src {shlex.quote(target.fabric_ip)} sport = :{int(target.port)} | grep -q .",
+    ]
+    while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            tail = ""
+            if log_path is not None and log_path.is_file():
+                lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                tail = "\n" + "\n".join(lines[-20:])
+            raise RuntimeError(
+                f"Spark responder on {target.host} ({target.endpoint}) exited early with rc={proc.returncode}{tail}"
+            )
+        rc = subprocess.run(probe, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        if rc.returncode == 0:
+            return
+        time.sleep(0.25)
+    raise RuntimeError(f"Spark responder on {target.host} ({target.endpoint}) did not listen within {timeout_secs}s")
+
+
+def write_sha256sums(out_dir: Path, files: Sequence[Path]) -> None:
+    lines = []
+    for path in sorted(files, key=lambda p: p.name):
+        if path.is_file():
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            lines.append(f"{digest}  {path.name}")
+    (out_dir / "SHA256SUMS").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def render_markdown_report(plan: FleetPlan, intake_reports: dict[str, dict]) -> str:
+    lines = [
+        "# RFC #574 Step 0B — `ergo-reply-replay` Wire-Ingest Report",
+        "",
+        f"- **Session**: `{plan.session_id}`",
+        f"- **Mode**: `{plan.mode}` (`format={plan.wire_format}`, `layers={plan.layers}`, `tokens={plan.tokens}`, `unit_rows={plan.unit_rows}`, `waves_in_flight={plan.waves_in_flight}`, `ring_depth={plan.ring_depth}`)",
+        f"- **Stop / Re-Plan Bar**: `reply_ingest_gb_s > {plan.threshold_gb_s:.1f} GB/s` (RFC #574 §4.1B)",
+        "",
+        "| Intake | Median Wall (s) | Reply Ingest (GB/s) | Total TX+RX Wire (GB/s) | Wire Ceiling (tok/s) | Verdict |",
+        "|---|---:|---:|---:|---:|---|",
+    ]
+    for intake, rep in intake_reports.items():
+        v = rep["summary_verdict"]
+        lines.append(
+            f"| `{intake}` | {v['wall_seconds']:.3f} | **{v['reply_ingest_gb_s']:.2f}** | "
+            f"{v['total_wire_gb_s']:.2f} | {v['implied_wire_ceiling_tok_s']:.0f} | `{v['verdict']}` |"
+        )
+    lines.append("")
+    for intake, rep in intake_reports.items():
+        v = rep["summary_verdict"]
+        lines.append(f"- **`{intake}`**: {v['reason']}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        description="RFC #574 Step 0B 6-Spark -> 1-RTX RoCE wire-ingest fleet runner (ergo-reply-replay)."
+    )
+    ap.add_argument("--hosts", default=",".join(DEFAULT_SPARK_HOSTS))
+    ap.add_argument("--peer-ips", default=None, help="Optional explicit comma-separated fabric IPs matching --hosts")
+    ap.add_argument("--base-port", type=int, default=19891)
+    ap.add_argument("--device", type=int, default=0, help="Coordinator CUDA device (0=gpu0, 1=gpu1)")
+    ap.add_argument("--intakes", default="host,gpu,pinned-h2d", help="Comma-separated intake modes: host,gpu,pinned-h2d")
+    ap.add_argument("--format", default="i8", choices=VALID_FORMATS)
+    ap.add_argument("--layers", type=int, default=63)
+    ap.add_argument("--tokens", type=int, default=8192)
+    ap.add_argument("--unit-rows", type=int, default=2752)
+    ap.add_argument("--uniform-unit-rows", action="store_true")
+    ap.add_argument("--waves-in-flight", type=int, default=3)
+    ap.add_argument("--ring-depth", type=int, default=4)
+    ap.add_argument("--warmup-waves", type=int, default=6)
+    ap.add_argument("--repeats", type=int, default=1)
+    ap.add_argument("--threshold-gb-s", type=float, default=26.0)
+    ap.add_argument("--timeout-secs", type=int, default=60)
+    ap.add_argument("--max-run-seconds", type=int, default=600)
+    ap.add_argument("--no-egress", action="store_true")
+    ap.add_argument("--coordinator-bin", default=None)
+    ap.add_argument("--coordinator-native-lib", default=None)
+    ap.add_argument("--spark-bin", default=None)
+    ap.add_argument("--spark-native-lib", default=None)
+    ap.add_argument("--spark-image", default=None, help="Optional Docker image on Sparks (else runs --spark-bin directly)")
+    ap.add_argument("--output-dir", required=True)
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--mock-loopback", action="store_true")
+    ap.add_argument("--mock-layers", type=int, default=3)
+    ap.add_argument("--mock-tokens", type=int, default=48)
+    ap.add_argument("--mock-unit-rows", type=int, default=16)
+    return ap
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    session_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(4)}"
+    plan = build_fleet_plan(args, session_id)
+
+    if args.dry_run:
+        print(json.dumps(asdict(plan), indent=2))
+        return 0
+
+    out_dir = Path(plan.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    plan_path = out_dir / "fleet-plan.json"
+    plan_path.write_text(json.dumps(asdict(plan), indent=2) + "\n", encoding="utf-8")
+
+    if args.mock_loopback:
+        cmd = plan.coordinator_commands["host"]
+        proc = subprocess.run(cmd, check=True)
+        assert proc.returncode == 0
+        rep = json.loads((out_dir / "replay-loopback.json").read_text(encoding="utf-8"))
+        summary = {"plan": asdict(plan), "intakes": {"host": rep}}
+        results_path = out_dir / "results.json"
+        report_path = out_dir / "REPORT.md"
+        results_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        report_path.write_text(render_markdown_report(plan, {"host": rep}), encoding="utf-8")
+        write_sha256sums(out_dir, [plan_path, results_path, report_path, out_dir / "replay-loopback.json"])
+        return 0
+
+    check_enclosing_lease(plan.required_locks)
+
+    spark_procs: dict[str, subprocess.Popen[bytes]] = {}
+    spark_logs: list[Path] = []
+    intake_reports: dict[str, dict] = {}
+    produced_files: list[Path] = [plan_path]
+    try:
+        spark_log_map: dict[str, Path] = {}
+        for target in plan.targets:
+            log_path = out_dir / f"spark-rank{target.rank}-{target.host}.log"
+            spark_logs.append(log_path)
+            spark_log_map[target.host] = log_path
+            produced_files.append(log_path)
+            log_fp = log_path.open("wb")
+            spark_procs[target.host] = subprocess.Popen(
+                plan.spark_commands[target.host],
+                stdin=subprocess.DEVNULL,
+                stdout=log_fp,
+                stderr=subprocess.STDOUT,
+            )
+            log_fp.close()
+
+        for target in plan.targets:
+            wait_for_spark_listener(
+                target,
+                proc=spark_procs[target.host],
+                log_path=spark_log_map[target.host],
+            )
+
+        for intake in plan.intakes:
+            cmd = plan.coordinator_commands[intake]
+            json_path = out_dir / f"replay-{intake}.json"
+            coord_log = out_dir / f"coordinator-{intake}.log"
+            produced_files.extend([json_path, coord_log])
+            with coord_log.open("wb") as log_fp:
+                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=log_fp, check=True)
+            intake_reports[intake] = json.loads(json_path.read_text(encoding="utf-8"))
+    finally:
+        for host, cleanup_cmd in plan.spark_cleanup_commands.items():
+            subprocess.run(cleanup_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        for proc in spark_procs.values():
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+
+    results_path = out_dir / "results.json"
+    report_path = out_dir / "REPORT.md"
+    results_path.write_text(
+        json.dumps({"plan": asdict(plan), "intakes": intake_reports}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    report_path.write_text(render_markdown_report(plan, intake_reports), encoding="utf-8")
+    produced_files.extend([results_path, report_path])
+    write_sha256sums(out_dir, produced_files)
+    print(report_path.read_text(encoding="utf-8"))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
