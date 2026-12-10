@@ -2972,6 +2972,15 @@ ERGO_FIXTURE_CONFIG = {
 
 
 ERGO_GATE_CARDS = json.loads((ROOT / "scripts/bench/kits/gate/matrix-ergo.json").read_text())["entries"]
+ERGO_DSPARK_REVISION = "dd6ea892381880c614a3b6167efb37ebd6dc781f"
+ERGO_DSPARK_CONFIG = {"architectures": ["DSparkDraftModel"], "projector_type": "dspark"}
+
+
+def _ergo_launch(tmp_path: Path, keys: str, *, drafter: bool = True, **kwargs) -> subprocess.CompletedProcess[str]:
+    """Ergo drafts by default (#530): stage the pinned Amazon-FMR/Ergo-dspark beside the target."""
+    if drafter:
+        _snapshot(tmp_path / "hf", "Amazon-FMR/Ergo-dspark", ERGO_DSPARK_CONFIG, ERGO_DSPARK_REVISION)
+    return _family_launch_result(tmp_path, ERGO_FIXTURE_CONFIG, "test/ergo", keys, **kwargs)
 
 
 @pytest.mark.parametrize("graphs,buckets,expect_err", [
@@ -2985,7 +2994,7 @@ def test_ergo_decode_graph_buckets_wired_forwards_explicit_values(tmp_path, grap
     keys = f"RTX_GPUS=2\nSPARK_COUNT=6\nDECODE_GRAPHS={graphs}\n"
     if buckets is not None:
         keys += f"DECODE_GRAPH_BUCKETS={buckets}\n"
-    result = _family_launch_result(tmp_path, ERGO_FIXTURE_CONFIG, "test/ergo", keys)
+    result = _ergo_launch(tmp_path, keys)
     if expect_err is not None:
         assert result.returncode == 2, result.stderr
         assert expect_err in result.stderr, result.stderr
@@ -3019,7 +3028,7 @@ def test_spark_reply_formats_reach_the_coordinator_and_every_spark_worker(tmp_pa
         if value is not None:
             keys += f"SPARK_{name}_REPLY_FORMAT={value}\n"
             expected.append(f"CUTEAFD_SPARK_{name}_REPLY_FORMAT={value}")
-    result = _family_launch_result(tmp_path, ERGO_FIXTURE_CONFIG, "test/ergo", keys)
+    result = _ergo_launch(tmp_path, keys)
     assert result.returncode == 0, result.stderr
     lines = result.stderr.splitlines()
     workers = [line for line in lines if "cuteafd expertd-native" in line]
@@ -3032,7 +3041,7 @@ def test_spark_reply_formats_reach_the_coordinator_and_every_spark_worker(tmp_pa
 @pytest.mark.parametrize("transform", [None, "off"])
 def test_spark_reply_transform_reaches_the_coordinator_and_every_spark_worker(tmp_path, transform):
     keys = "RTX_GPUS=1\nSPARK_COUNT=6\n" + (f"SPARK_REPLY_TRANSFORM={transform}\n" if transform else "")
-    result = _family_launch_result(tmp_path, ERGO_FIXTURE_CONFIG, "test/ergo", keys)
+    result = _ergo_launch(tmp_path, keys)
     assert result.returncode == 0, result.stderr
     lines = result.stderr.splitlines()
     workers = [line for line in lines if "cuteafd expertd-native" in line]
@@ -3045,8 +3054,7 @@ def test_spark_reply_transform_reaches_the_coordinator_and_every_spark_worker(tm
 
 @pytest.mark.parametrize("transform", ["mean", "svd", "on"])
 def test_spark_reply_transform_refuses_everything_but_off_before_launch(tmp_path, transform):
-    result = _family_launch_result(
-        tmp_path, ERGO_FIXTURE_CONFIG, "test/ergo", f"RTX_GPUS=1\nSPARK_COUNT=6\nSPARK_REPLY_TRANSFORM={transform}\n")
+    result = _ergo_launch(tmp_path, f"RTX_GPUS=1\nSPARK_COUNT=6\nSPARK_REPLY_TRANSFORM={transform}\n")
     assert result.returncode == 2, result.stderr
     message = "must be off, mean or svd" if transform == "on" else "reply-transform kernels are not bound"
     assert message in result.stderr, result.stderr
@@ -3056,18 +3064,12 @@ def test_spark_reply_transform_refuses_everything_but_off_before_launch(tmp_path
 @pytest.mark.parametrize("rtx", [1, 2])
 def test_ergo_decode_rows_128_forwards_and_refuses_above_128(tmp_path, rtx):
     if rtx == 1:
-        auto = _family_launch_result(
-            tmp_path / "auto", ERGO_FIXTURE_CONFIG, "test/ergo",
-            f"RTX_GPUS={rtx}\nSPARK_COUNT=6\nCONCURRENCY=16\n",
-        )
+        auto = _ergo_launch(tmp_path / "auto", f"RTX_GPUS={rtx}\nSPARK_COUNT=6\nCONCURRENCY=16\n")
         assert auto.returncode == 0, auto.stderr
         auto_serve = next(line for line in auto.stderr.splitlines() if "serve-ergo --snapshot" in line)
         assert "--decode-rows" not in auto_serve
 
-    wide = _family_launch_result(
-        tmp_path / "wide", ERGO_FIXTURE_CONFIG, "test/ergo",
-        f"RTX_GPUS={rtx}\nSPARK_COUNT=6\nCONCURRENCY=16\nDECODE_ROWS=128\n",
-    )
+    wide = _ergo_launch(tmp_path / "wide", f"RTX_GPUS={rtx}\nSPARK_COUNT=6\nCONCURRENCY=16\nDECODE_ROWS=128\n")
     assert wide.returncode == 0, wide.stderr
     wide_serve = next(line for line in wide.stderr.splitlines() if "serve-ergo --snapshot" in line)
     wide_plan = next(line for line in wide.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
@@ -3075,22 +3077,16 @@ def test_ergo_decode_rows_128_forwards_and_refuses_above_128(tmp_path, rtx):
     assert _kv_flag(wide_plan, "--decode-rows") == "128"
 
     if rtx == 2:
-        too_wide = _family_launch_result(
-            tmp_path / "too_wide", ERGO_FIXTURE_CONFIG, "test/ergo",
-            f"RTX_GPUS={rtx}\nSPARK_COUNT=6\nCONCURRENCY=32\nDECODE_ROWS=256\n",
-        )
+        too_wide = _ergo_launch(tmp_path / "too_wide", f"RTX_GPUS={rtx}\nSPARK_COUNT=6\nCONCURRENCY=32\nDECODE_ROWS=256\n")
         assert too_wide.returncode != 0
         assert "ergo_*_m256" in too_wide.stderr
         assert "serve-ergo --snapshot" not in too_wide.stderr
 
 
-ERGO_DSPARK_REVISION = "dd6ea892381880c614a3b6167efb37ebd6dc781f"
-
-
 @pytest.mark.parametrize("keys,serve_flags,refusal", [
-    # auto stays off until #530's hardware qualification: no drafter is resolved or sent.
-    ("", {}, None),
-    ("SPECULATOR=auto\n", {}, None),
+    # TJ #210: unset and auto draft with the pinned dSpark (FP8 pages by default).
+    ("", {"--draft-kv-cache": "fp8"}, None),
+    ("SPECULATOR=auto\n", {"--draft-kv-cache": "fp8"}, None),
     ("SPECULATOR=off\nDRAFT_KV_CACHE=bf16\n", {}, None),
     ("SPECULATOR=dspark\n", {"--draft-kv-cache": "fp8"}, None),
     ("SPECULATOR=dspark\nDRAFT_KV_CACHE=i8\nSPECULATOR_FP8=on\n",
@@ -3102,14 +3098,11 @@ ERGO_DSPARK_REVISION = "dd6ea892381880c614a3b6167efb37ebd6dc781f"
     ("SPECULATOR=dflash2\n", {}, "SPECULATOR=dflash2 does not apply to ergo"),
 ])
 @pytest.mark.parametrize("rtx", [1, 2])
-def test_ergo_dspark_drafts_on_request_with_the_pinned_drafter(tmp_path, rtx, keys, serve_flags, refusal):
-    """#530: ergo:dspark resolves Amazon-FMR/Ergo-dspark at its pinned revision, sends it to
-    serve-ergo (--draft) and the plan (--drafter-snapshot), and forwards DRAFT_KV_CACHE and
-    SPECULATOR_FP8 only while drafting; DRAFT_KV_CACHE is validated either way."""
-    _snapshot(tmp_path / "hf", "Amazon-FMR/Ergo-dspark",
-              {"architectures": ["DSparkDraftModel"], "projector_type": "dspark"}, ERGO_DSPARK_REVISION)
-    result = _family_launch_result(tmp_path, ERGO_FIXTURE_CONFIG, "test/ergo",
-                                   f"RTX_GPUS={rtx}\nSPARK_COUNT=6\n{keys}")
+def test_ergo_dspark_drafts_by_default_with_the_pinned_drafter(tmp_path, rtx, keys, serve_flags, refusal):
+    """#530: ergo:dspark (the default) resolves Amazon-FMR/Ergo-dspark at its pinned revision,
+    sends it to serve-ergo (--draft) and the plan (--drafter-snapshot), and forwards
+    DRAFT_KV_CACHE and SPECULATOR_FP8 only while drafting; DRAFT_KV_CACHE is validated either way."""
+    result = _ergo_launch(tmp_path, f"RTX_GPUS={rtx}\nSPARK_COUNT=6\n{keys}")
     if refusal is not None:
         assert result.returncode != 0, result.stderr
         assert refusal in result.stderr, result.stderr
@@ -3132,6 +3125,20 @@ def test_ergo_dspark_drafts_on_request_with_the_pinned_drafter(tmp_path, rtx, ke
             assert flag not in serve, serve
     if "DRAFT_KV_CACHE" in keys and not drafting:
         assert "DRAFT_KV_CACHE=bf16 is ignored with SPECULATOR=off" in result.stderr
+
+
+@pytest.mark.parametrize("keys", ["", "SPECULATOR=auto\n", "SPECULATOR=dspark\n"])
+def test_ergo_missing_default_drafter_refuses_before_launch(tmp_path, keys):
+    """#530: the default drafter is required; a missing checkpoint names its download, never
+    serving without speculation. SPECULATOR=off still launches without it."""
+    result = _ergo_launch(tmp_path, f"RTX_GPUS=1\nSPARK_COUNT=6\n{keys}", drafter=False)
+    assert result.returncode != 0, result.stderr
+    assert "hf download Amazon-FMR/Ergo-dspark" in result.stderr, result.stderr
+    assert "serve-ergo --snapshot" not in result.stderr
+    off = _ergo_launch(tmp_path / "off", "RTX_GPUS=1\nSPARK_COUNT=6\nSPECULATOR=off\n", drafter=False)
+    assert off.returncode == 0, off.stderr
+    serve = next(line for line in off.stderr.splitlines() if "serve-ergo --snapshot" in line)
+    assert _kv_flag(serve, "--draft") is None
 
 
 def _qwen4_moe_config() -> dict:

@@ -1753,9 +1753,13 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
             layout.ergo_draft_kv = args.kv.ergo_draft;
             layout.ergo_draft_fp8 = args.draft_fp8.unwrap_or(false);
             if args.speculator != "off" {
-                anyhow::ensure!(args.speculator == "dspark" && args.drafter_snapshot.is_some(),
-                    "Ergo speculation requires --speculator dspark --drafter-snapshot SNAPSHOT");
-                layout.ergo_drafter_snapshot = args.drafter_snapshot.clone();
+                anyhow::ensure!(args.speculator == "dspark", "Ergo speculation requires --speculator dspark");
+                let drafter = match args.drafter_snapshot.clone() {
+                    Some(path) => path,
+                    None => file_args(args.clone(), &snapshot)?.drafter_snapshot
+                        .context("Ergo dSpark planning requires its checkpoint (--drafter-snapshot)")?,
+                };
+                layout.ergo_drafter_snapshot = Some(drafter);
             }
         }
         if family == "kimi_k3" && args.speculator != "off" {
@@ -2140,7 +2144,7 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
         }
     }
     let default = match family {
-        "minimax_m3" | "inkling2" => "dspark",
+        "minimax_m3" | "inkling2" | "ergo" => "dspark",
         "inkling2_mini" => "dflash2",
         "hy4_flash" if (args.include_speculator || (args.speculator == "auto"
             && cfg.get("SPECULATOR").is_none_or(|value| value == "auto")))
@@ -2304,6 +2308,7 @@ fn file_args(mut args: PlanArgs, snapshot: &std::path::Path) -> Result<PlanArgs>
                 ("inkling2_mini", "dflash2") => Some(cuteafd_loader::families::inkling2_mini::dflash::MODEL),
                 ("glm5_flash", "dflash2") => Some("incoai/GLM-5.3-Flash-DFlash2"),
                 ("glm5_flash", "dspark") => Some("RedHatAI/GLM-5.3-Flash-speculator.dspark-preview"),
+                ("ergo", "dspark") => Some(cuteafd_loader::families::ergo::DSPARK_MODEL),
                 _ => None,
             });
         if let Some(model) = model {
@@ -2321,6 +2326,9 @@ fn file_args(mut args: PlanArgs, snapshot: &std::path::Path) -> Result<PlanArgs>
                     }
                     if family == "muse_spark" && model == "nvidia/Muse-Spark-Open-816B-A42B-DFlash2" {
                         return Some("22e2669e4c60689f9bff0749a34d9d8e59ce7cd6");
+                    }
+                    if family == "ergo" && model == cuteafd_loader::families::ergo::DSPARK_MODEL {
+                        return Some(cuteafd_loader::families::ergo::DSPARK_REVISION);
                     }
                     (family == "qwen3_5" && args.speculator == "dspark"
                         && model == "RadixArk/Qwen3.8-27B-DSpark")
@@ -2732,13 +2740,13 @@ mod tests {
         assert_eq!((default.prefill_lanes, default.prefill_waves, default.prefill_span_rows), (0, 1, None));
     }
 
-    /// #530: Ergo drafts only on request (SPECULATOR=dspark); auto and off stay off, and
-    /// other drafter kinds are refused before admission.
+    /// #530 (TJ #210): Ergo drafts with its dSpark by default; auto resolves to dspark, off
+    /// stays off, and other drafter kinds are refused before admission.
     #[test]
-    fn ergo_speculator_is_opt_in_dspark_only() {
+    fn ergo_speculator_defaults_to_dspark_only() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = std::collections::BTreeMap::new();
-        for (selected, expected) in [("dspark", Ok("dspark")), ("auto", Ok("off")), ("off", Ok("off")),
+        for (selected, expected) in [("dspark", Ok("dspark")), ("auto", Ok("dspark")), ("off", Ok("off")),
             ("dflash2", Err("SPECULATOR=dflash2 does not apply to ergo")), ("mtp", Err("SPECULATOR=mtp does not apply to ergo"))] {
             let mut request = args(dir.path(), 1, false);
             request.speculator = selected.into();

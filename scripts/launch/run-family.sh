@@ -1970,9 +1970,9 @@ if [[ "$family" == ernie55_flash && ( -z "$speculator" || "$speculator" == auto 
     speculator=dspark
   fi
 fi
-# Ergo drafts only on request (SPECULATOR=dspark) until hardware qualification (#530);
-# the default flip is the one value on the next line: off -> dspark.
-if [[ "$family" == ergo && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=off; fi
+# Ergo drafts with the external Amazon-FMR/Ergo-dspark block drafter by default (#530);
+# SPECULATOR=off serves without it.
+if [[ "$family" == ergo && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dspark; fi
 if [[ "$family" == inkling2_mini && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dflash2; fi
 if [[ "$family" == lfm3 && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=off; fi
 # Qwen resolves auto in the planner: dense Qwen4 after expert admission, Qwen4 MoE to
