@@ -541,7 +541,7 @@ mod tests {
     }
 
     #[test]
-    fn open_union_accepts_56_and_84_entry_bms_kits_and_rejects_partial_bms() -> Result<()> {
+    fn open_union_accepts_59_and_88_entry_bms_kits_and_rejects_partial_bms() -> Result<()> {
         use cuteafd_core::{BmsPageLayout, GqaBmsKvLayout, KV_BMS_BLOCK_ROWS, KV_BMS_PAGE_VERSION, KV_BMS_SEAL_ROWS};
         let lock: Value = serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -754,23 +754,23 @@ mod tests {
             CorePrograms::open_union(dir.path(), &manifest, &manifest_sha, &kit)
         };
 
-        // 1. 56-entry v2 exact+BMS kit opens cleanly.
-        let mut records_56 = base_records.clone();
-        records_56.extend(bms_records.clone());
-        let core_56 = open_synthetic(&records_56, false)?;
-        assert!(!core_56.live);
-        assert_eq!(core_56.programs.len(), 56);
+        // 1. 59-entry v2 exact+BMS kit opens cleanly.
+        let mut records_59 = base_records.clone();
+        records_59.extend(bms_records.clone());
+        let core_59 = open_synthetic(&records_59, false)?;
+        assert!(!core_59.live);
+        assert_eq!(core_59.programs.len(), 59);
         for name in EXPECTED_BMS_CORE_NAMES {
-            assert!(core_56.contains(name), "56-entry missing {name}");
+            assert!(core_59.contains(name), "59-entry missing {name}");
         }
 
-        // 2. 84-entry v3 live+BMS kit opens cleanly (28 non-BMS live twins, zero BMS live twins).
-        let mut records_84 = records_56.clone();
+        // 2. 88-entry v3 live+BMS kit opens cleanly (29 non-BMS live twins, zero BMS live twins).
+        let mut records_88 = records_59.clone();
         let mut live_set = BTreeSet::new();
         for layout in GqaRowServingLayout::ALL.iter().copied().filter(|l| l.bms_layout().is_none()) {
             for rows in [64, 128] { live_set.extend(live_names(layout, rows)); }
         }
-        assert_eq!(live_set.len(), 28);
+        assert_eq!(live_set.len(), 29);
         for live_name in live_set {
             let base_name = live_name.strip_suffix("_live").unwrap();
             let mut rec = base_records[base_name].clone();
@@ -782,24 +782,24 @@ mod tests {
                 .push(json!({"name": "live_rows_ptr", "dtype": "int32", "shape": "[1]", "role": "in"}));
             rec["entry"] = json!(format!("_mlir_cuteafd_{live_name}__entry"));
             rec["object_sha256"] = json!(format!("{:x}", Sha256::digest(format!("obj:{live_name}"))));
-            records_84.insert(live_name, rec);
+            records_88.insert(live_name, rec);
         }
-        assert_eq!(records_84.len(), 84);
-        let core_84 = open_synthetic(&records_84, true)?;
-        assert!(core_84.live);
-        assert_eq!(core_84.programs.len(), 84);
+        assert_eq!(records_88.len(), 88);
+        let core_88 = open_synthetic(&records_88, true)?;
+        assert!(core_88.live);
+        assert_eq!(core_88.programs.len(), 88);
         for name in EXPECTED_BMS_CORE_NAMES {
-            assert!(core_84.contains(name), "84-entry missing {name}");
-            assert!(!core_84.contains(&format!("{name}_live")), "BMS must never have live twins");
+            assert!(core_88.contains(name), "88-entry missing {name}");
+            assert!(!core_88.contains(&format!("{name}_live")), "BMS must never have live twins");
         }
 
-        // 3. Partial BMS sets (e.g. 55 or 83 entries) fail closed.
-        let mut partial_55 = records_56.clone();
-        partial_55.remove("qwen4moe_bms_seal_kv_i4m").unwrap();
-        assert!(open_synthetic(&partial_55, false).is_err());
-        let mut partial_83 = records_84.clone();
-        partial_83.remove("qwen4moe_bms_seal_from_kv_i8_i4m").unwrap();
-        assert!(open_synthetic(&partial_83, true).is_err());
+        // 3. Partial BMS sets (e.g. 58 or 87 entries) fail closed.
+        let mut partial_58 = records_59.clone();
+        partial_58.remove("qwen4moe_bms_seal_kv_i4m").unwrap();
+        assert!(open_synthetic(&partial_58, false).is_err());
+        let mut partial_87 = records_88.clone();
+        partial_87.remove("qwen4moe_bms_seal_from_kv_i8_i4m").unwrap();
+        assert!(open_synthetic(&partial_87, true).is_err());
         Ok(())
     }
 }

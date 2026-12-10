@@ -161,7 +161,7 @@ mod tests {
                 .map(String::as_str).collect::<BTreeSet<_>>();
             let required_names = required(layout);
             assert_eq!(selected_names, required_names.iter().map(String::as_str).collect());
-            assert_eq!(selected_names.len(), 30);
+            assert_eq!(selected_names.len(), 33);
             packed_inventory(cfg.architecture, selected_names.iter().copied())?;
             assert!(!selected(cfg.architecture, "qwen4_shared", layout));
             assert!(!selected(Qwen4Architecture::FlashNext, "qwen4moe_shared", layout));
@@ -294,7 +294,7 @@ mod tests {
     }
 
     #[test]
-    fn qwen4_moe_bms_inventory_refuses_missing_exports_and_binds_complete_56_program_kit() -> Result<()> {
+    fn qwen4_moe_bms_inventory_refuses_missing_exports_and_binds_complete_59_program_kit() -> Result<()> {
         use cuteafd_core::{BmsPageLayout, KV_BMS_BLOCK_ROWS, KV_BMS_PAGE_VERSION, KV_BMS_SEAL_ROWS};
         let cfg = config()?;
         let base = exported()?;
@@ -360,13 +360,13 @@ mod tests {
                 ("qwen4_moe", "GQA_KV_CACHE", layout.label())
             );
             assert_eq!(missing_all.missing, super::super::super::bms::programs(cfg.architecture, layout).join(", "));
-            // Complete 56-program inventory validates every BMS writer, reader, and sealer cleanly.
+            // Complete 59-program inventory validates every BMS writer, reader, and sealer cleanly.
             bind(&cfg, layout, &with_bms)?;
             let selected_names = with_bms.keys().filter(|name| selected(cfg.architecture, name, layout))
                 .map(String::as_str).collect::<BTreeSet<_>>();
             let required_names = required(layout);
             assert_eq!(selected_names, required_names.iter().map(String::as_str).collect());
-            assert_eq!(selected_names.len(), 31);
+            assert_eq!(selected_names.len(), 34);
             packed_inventory(cfg.architecture, selected_names.iter().copied())?;
             // Removing any single BMS program refuses with BmsKernelsNotExported.
             for bms_name in super::super::super::bms::programs(cfg.architecture, layout) {
@@ -483,7 +483,7 @@ mod tests {
             .collect();
         let required_names = required(GqaRowServingLayout::I4mr);
         assert_eq!(selected_names, required_names.iter().map(String::as_str).collect());
-        assert_eq!(selected_names.len(), 31);
+        assert_eq!(selected_names.len(), 34);
         assert!(selected_names.contains("qwen4moe_bms_seal_kv_i4m"));
         assert!(selected_names.contains("qwen4moe_bms_seal_from_kv_i4m"));
         assert!(!selected_names.iter().any(|n| n.contains("bms_seal") && n.contains("i4mr")));
