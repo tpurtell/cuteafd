@@ -99,6 +99,10 @@ class FleetPlan:
     warmup_waves: int
     repeats: int
     threshold_gb_s: float
+    timeout_secs: int
+    max_run_seconds: int
+    no_egress: bool
+    allow_stop_exit_0: bool
     targets: list[SparkTarget]
     spark_commands: dict[str, list[str]]
     spark_cleanup_commands: dict[str, list[str]]
@@ -161,15 +165,24 @@ def resolve_targets(
     hosts = [h.strip() for h in hosts_csv.split(",") if h.strip()]
     if not hosts:
         raise ValueError("at least one Spark host is required")
+    for host in hosts:
+        if host.startswith("-") or host not in HOST_LOCK_MAP:
+            raise ValueError(
+                f"unsupported Spark host `{host}`; expected one of {', '.join(DEFAULT_SPARK_HOSTS)}"
+            )
     if len(set(hosts)) != len(hosts):
         raise ValueError(f"duplicate Spark host in --hosts: {hosts}")
     explicit_ips = (
         [ip.strip() for ip in peer_ips_csv.split(",") if ip.strip()] if peer_ips_csv else None
     )
-    if explicit_ips is not None and len(explicit_ips) != len(hosts):
-        raise ValueError(
-            f"--peer-ips count ({len(explicit_ips)}) must match --hosts count ({len(hosts)})"
-        )
+    if explicit_ips is not None:
+        if len(explicit_ips) != len(hosts):
+            raise ValueError(
+                f"--peer-ips count ({len(explicit_ips)}) must match --hosts count ({len(hosts)})"
+            )
+        for ip in explicit_ips:
+            if ip.startswith("-"):
+                raise ValueError(f"invalid peer IP `{ip}`")
     safe_sess = re.sub(r"[^a-zA-Z0-9_.-]+", "-", session_id)
     targets: list[SparkTarget] = []
     for rank, host in enumerate(hosts):
@@ -367,6 +380,10 @@ def build_coordinator_command(
         cmd.append("--uniform-unit-rows")
     if args.no_egress:
         cmd.append("--no-egress")
+    # Do NOT pass `--fail-on-stop` to individual intake subprocesses during a sweep:
+    # e.g. `gpu` may measure <= 26 GB/s while `host` clears > 26 GB/s. `main()` runs
+    # all requested intake modes, evaluates `evaluate_overall_verdict()`, writes all
+    # reports/artifacts, and exits with code 3 when NO intake clears the gate.
     return cmd
 
 
@@ -409,6 +426,10 @@ def build_fleet_plan(args: argparse.Namespace, session_id: str) -> FleetPlan:
             warmup_waves=2,
             repeats=1,
             threshold_gb_s=args.threshold_gb_s,
+            timeout_secs=args.timeout_secs,
+            max_run_seconds=args.max_run_seconds,
+            no_egress=args.no_egress,
+            allow_stop_exit_0=args.allow_stop_exit_0,
             targets=[],
             spark_commands={},
             spark_cleanup_commands={},
@@ -470,10 +491,34 @@ def build_fleet_plan(args: argparse.Namespace, session_id: str) -> FleetPlan:
         "scripts/bench/ergo-reply-replay.py",
         "--hosts",
         args.hosts,
+        "--base-port",
+        str(args.base_port),
         "--device",
         str(args.device),
         "--intakes",
         ",".join(intakes),
+        "--format",
+        args.format,
+        "--layers",
+        str(args.layers),
+        "--tokens",
+        str(args.tokens),
+        "--unit-rows",
+        str(args.unit_rows),
+        "--waves-in-flight",
+        str(args.waves_in_flight),
+        "--ring-depth",
+        str(args.ring_depth),
+        "--warmup-waves",
+        str(args.warmup_waves),
+        "--repeats",
+        str(args.repeats),
+        "--threshold-gb-s",
+        str(args.threshold_gb_s),
+        "--timeout-secs",
+        str(args.timeout_secs),
+        "--max-run-seconds",
+        str(args.max_run_seconds),
         "--coordinator-bin",
         c_bin,
         "--coordinator-native-lib",
@@ -485,10 +530,16 @@ def build_fleet_plan(args: argparse.Namespace, session_id: str) -> FleetPlan:
         "--output-dir",
         str(out_dir),
     ]
+    if args.peer_ips:
+        lease_cmd += ["--peer-ips", args.peer_ips]
     if args.spark_image:
         lease_cmd += ["--spark-image", args.spark_image]
     if args.uniform_unit_rows:
         lease_cmd.append("--uniform-unit-rows")
+    if args.no_egress:
+        lease_cmd.append("--no-egress")
+    if args.allow_stop_exit_0:
+        lease_cmd.append("--allow-stop-exit-0")
 
     return FleetPlan(
         mode="roce",
@@ -507,6 +558,10 @@ def build_fleet_plan(args: argparse.Namespace, session_id: str) -> FleetPlan:
         warmup_waves=args.warmup_waves,
         repeats=args.repeats,
         threshold_gb_s=args.threshold_gb_s,
+        timeout_secs=args.timeout_secs,
+        max_run_seconds=args.max_run_seconds,
+        no_egress=args.no_egress,
+        allow_stop_exit_0=args.allow_stop_exit_0,
         targets=targets,
         spark_commands=spark_cmds,
         spark_cleanup_commands=spark_cleanups,
@@ -545,9 +600,18 @@ def wait_for_spark_listener(
             raise RuntimeError(
                 f"Spark responder on {target.host} ({target.endpoint}) exited early with rc={proc.returncode}{tail}"
             )
-        rc = subprocess.run(probe, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-        if rc.returncode == 0:
-            return
+        try:
+            rc = subprocess.run(
+                probe,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=15,
+            )
+            if rc.returncode == 0:
+                return
+        except subprocess.TimeoutExpired:
+            pass
         time.sleep(0.25)
     raise RuntimeError(f"Spark responder on {target.host} ({target.endpoint}) did not listen within {timeout_secs}s")
 
@@ -561,27 +625,119 @@ def write_sha256sums(out_dir: Path, files: Sequence[Path]) -> None:
     (out_dir / "SHA256SUMS").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def render_markdown_report(plan: FleetPlan, intake_reports: dict[str, dict]) -> str:
+def evaluate_overall_verdict(plan: FleetPlan, intake_reports: dict[str, dict]) -> dict:
+    """Computes overall sweep verdict across all executed intake modes (fail-closed)."""
+    if not intake_reports:
+        return {
+            "verdict": "STOP_REPLAN_WIRE_CODECS",
+            "threshold_gb_s": plan.threshold_gb_s,
+            "best_intake": None,
+            "best_reply_ingest_gb_s": 0.0,
+            "best_total_wire_gb_s": 0.0,
+            "passing_intakes": [],
+            "failing_intakes": [],
+            "reason": "STOP: no intake modes produced a replay report",
+        }
+
+    passing_intakes = [
+        intake
+        for intake, rep in intake_reports.items()
+        if rep.get("gate_eligible", True)
+        and rep["summary_verdict"]["verdict"] == "PASS_PROCEED_PHASE_1A"
+        and rep["summary_verdict"]["reply_ingest_gb_s"] > plan.threshold_gb_s
+    ]
+    failing_intakes = [intake for intake in intake_reports if intake not in passing_intakes]
+
+    if passing_intakes:
+        best_intake = max(
+            passing_intakes,
+            key=lambda k: intake_reports[k]["summary_verdict"]["reply_ingest_gb_s"],
+        )
+        best_v = intake_reports[best_intake]["summary_verdict"]
+        return {
+            "verdict": "PASS_PROCEED_PHASE_1A",
+            "threshold_gb_s": plan.threshold_gb_s,
+            "best_intake": best_intake,
+            "best_reply_ingest_gb_s": best_v["reply_ingest_gb_s"],
+            "best_total_wire_gb_s": best_v["total_wire_gb_s"],
+            "passing_intakes": passing_intakes,
+            "failing_intakes": failing_intakes,
+            "reason": (
+                f"PASS: best intake `{best_intake}` sustained "
+                f"{best_v['reply_ingest_gb_s']:.2f} GB/s > {plan.threshold_gb_s:.2f} GB/s "
+                f"({len(passing_intakes)}/{len(intake_reports)} intake modes cleared gate)"
+            ),
+        }
+
+    best_intake = max(
+        intake_reports,
+        key=lambda k: intake_reports[k]["summary_verdict"]["reply_ingest_gb_s"],
+    )
+    best_v = intake_reports[best_intake]["summary_verdict"]
+    best_eligible = intake_reports[best_intake].get("gate_eligible", True)
+    ineligible_suffix = " (diagnostic-only / gate_eligible=false)" if not best_eligible else ""
+    return {
+        "verdict": "STOP_REPLAN_WIRE_CODECS",
+        "threshold_gb_s": plan.threshold_gb_s,
+        "best_intake": best_intake,
+        "best_reply_ingest_gb_s": best_v["reply_ingest_gb_s"],
+        "best_total_wire_gb_s": best_v["total_wire_gb_s"],
+        "passing_intakes": [],
+        "failing_intakes": failing_intakes,
+        "reason": (
+            f"STOP: no gate-eligible intake mode cleared > {plan.threshold_gb_s:.2f} GB/s "
+            f"(best `{best_intake}` achieved {best_v['reply_ingest_gb_s']:.2f} GB/s{ineligible_suffix})"
+        ),
+    }
+
+
+def render_markdown_report(
+    plan: FleetPlan,
+    intake_reports: dict[str, dict],
+    overall_verdict: dict | None = None,
+) -> str:
+    overall = (
+        overall_verdict
+        if overall_verdict is not None
+        else evaluate_overall_verdict(plan, intake_reports)
+    )
     lines = [
         "# RFC #574 Step 0B — `ergo-reply-replay` Wire-Ingest Report",
         "",
         f"- **Session**: `{plan.session_id}`",
         f"- **Mode**: `{plan.mode}` (`format={plan.wire_format}`, `layers={plan.layers}`, `tokens={plan.tokens}`, `unit_rows={plan.unit_rows}`, `waves_in_flight={plan.waves_in_flight}`, `ring_depth={plan.ring_depth}`)",
         f"- **Stop / Re-Plan Bar**: `reply_ingest_gb_s > {plan.threshold_gb_s:.1f} GB/s` (RFC #574 §4.1B)",
+        f"- **Overall Verdict**: `{overall['verdict']}` — {overall['reason']}",
         "",
-        "| Intake | Median Wall (s) | Reply Ingest (GB/s) | Total TX+RX Wire (GB/s) | Wire Ceiling (tok/s) | Verdict |",
-        "|---|---:|---:|---:|---:|---|",
+        "| Intake | Median Wall (s) | Reply Ingest (GB/s) | Total TX+RX Wire (GB/s) | Wire Ceiling (tok/s) | Byte Accounting | Verdict |",
+        "|---|---:|---:|---:|---:|---|---|",
     ]
     for intake, rep in intake_reports.items():
         v = rep["summary_verdict"]
+        accounting = rep.get("byte_accounting", "unknown")
+        verdict_label = v["verdict"]
+        if not rep.get("gate_eligible", True):
+            verdict_label = f"{verdict_label} (diagnostic-only)"
         lines.append(
             f"| `{intake}` | {v['wall_seconds']:.3f} | **{v['reply_ingest_gb_s']:.2f}** | "
-            f"{v['total_wire_gb_s']:.2f} | {v['implied_wire_ceiling_tok_s']:.0f} | `{v['verdict']}` |"
+            f"{v['total_wire_gb_s']:.2f} | {v['implied_wire_ceiling_tok_s']:.0f} | "
+            f"`{accounting}` | `{verdict_label}` |"
         )
     lines.append("")
     for intake, rep in intake_reports.items():
         v = rep["summary_verdict"]
-        lines.append(f"- **`{intake}`**: {v['reason']}")
+        extra_notes: list[str] = []
+        if rep.get("byte_accounting") == "plan_derived_landed_mask":
+            note = rep.get(
+                "byte_accounting_note",
+                "plan-derived gated by landed_mask (ibv_wc.byte_len not surfaced by WaveReceipt)",
+            )
+            extra_notes.append(f"byte_accounting=`plan_derived_landed_mask`: {note}")
+        if not rep.get("gate_eligible", True):
+            reason = rep.get("gate_ineligible_reason", "diagnostic-only run")
+            extra_notes.append(f"gate_eligible=false: {reason}")
+        suffix = f" ({'; '.join(extra_notes)})" if extra_notes else ""
+        lines.append(f"- **`{intake}`**: {v['reason']}{suffix}")
     lines.append("")
     return "\n".join(lines)
 
@@ -608,6 +764,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--timeout-secs", type=int, default=60)
     ap.add_argument("--max-run-seconds", type=int, default=600)
     ap.add_argument("--no-egress", action="store_true")
+    ap.add_argument(
+        "--allow-stop-exit-0",
+        action="store_true",
+        help="Return exit code 0 instead of 3 when overall sweep verdict is STOP_REPLAN_WIRE_CODECS",
+    )
     ap.add_argument("--coordinator-bin", default=None)
     ap.add_argument("--coordinator-native-lib", default=None)
     ap.add_argument("--spark-bin", default=None)
@@ -638,28 +799,29 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.mock_loopback:
         cmd = plan.coordinator_commands["host"]
-        proc = subprocess.run(cmd, check=True)
-        assert proc.returncode == 0
+        subprocess.run(cmd, check=True)
         rep = json.loads((out_dir / "replay-loopback.json").read_text(encoding="utf-8"))
-        summary = {"plan": asdict(plan), "intakes": {"host": rep}}
+        intake_reports = {"host": rep}
+        overall = evaluate_overall_verdict(plan, intake_reports)
+        summary = {"plan": asdict(plan), "overall_verdict": overall, "intakes": intake_reports}
         results_path = out_dir / "results.json"
         report_path = out_dir / "REPORT.md"
         results_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-        report_path.write_text(render_markdown_report(plan, {"host": rep}), encoding="utf-8")
+        report_path.write_text(
+            render_markdown_report(plan, intake_reports, overall), encoding="utf-8"
+        )
         write_sha256sums(out_dir, [plan_path, results_path, report_path, out_dir / "replay-loopback.json"])
         return 0
 
     check_enclosing_lease(plan.required_locks)
 
     spark_procs: dict[str, subprocess.Popen[bytes]] = {}
-    spark_logs: list[Path] = []
     intake_reports: dict[str, dict] = {}
     produced_files: list[Path] = [plan_path]
     try:
         spark_log_map: dict[str, Path] = {}
         for target in plan.targets:
             log_path = out_dir / f"spark-rank{target.rank}-{target.host}.log"
-            spark_logs.append(log_path)
             spark_log_map[target.host] = log_path
             produced_files.append(log_path)
             log_fp = log_path.open("wb")
@@ -688,7 +850,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             intake_reports[intake] = json.loads(json_path.read_text(encoding="utf-8"))
     finally:
         for host, cleanup_cmd in plan.spark_cleanup_commands.items():
-            subprocess.run(cleanup_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            try:
+                subprocess.run(
+                    cleanup_cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                    timeout=30,
+                )
+            except subprocess.TimeoutExpired:
+                print(
+                    f"warning: remote cleanup timed out after 30s on {host}",
+                    file=sys.stderr,
+                )
         for proc in spark_procs.values():
             try:
                 proc.wait(timeout=10)
@@ -696,16 +870,25 @@ def main(argv: Sequence[str] | None = None) -> int:
                 proc.kill()
                 proc.wait(timeout=5)
 
+    overall = evaluate_overall_verdict(plan, intake_reports)
     results_path = out_dir / "results.json"
     report_path = out_dir / "REPORT.md"
     results_path.write_text(
-        json.dumps({"plan": asdict(plan), "intakes": intake_reports}, indent=2) + "\n",
+        json.dumps(
+            {"plan": asdict(plan), "overall_verdict": overall, "intakes": intake_reports},
+            indent=2,
+        )
+        + "\n",
         encoding="utf-8",
     )
-    report_path.write_text(render_markdown_report(plan, intake_reports), encoding="utf-8")
+    report_path.write_text(
+        render_markdown_report(plan, intake_reports, overall), encoding="utf-8"
+    )
     produced_files.extend([results_path, report_path])
     write_sha256sums(out_dir, produced_files)
     print(report_path.read_text(encoding="utf-8"))
+    if overall["verdict"] == "STOP_REPLAN_WIRE_CODECS" and not args.allow_stop_exit_0:
+        return 3
     return 0
 
 
