@@ -65,6 +65,7 @@ DEFAULT_PLAN_TIMEOUT = 420
 DEFAULT_APPLY_TIMEOUT = 1800
 DEFAULT_PLAN_MAX_AGE_MINUTES = 60.0
 LEASE_READY_TIMEOUT_SECS = 25.0
+LEASE_MAX_RUN_MARGIN_SECS = 300
 PRESSURE_CHECK_WAIT_SECS = 8
 BUILD_CACHE_BLOCKING_RESOURCES = frozenset({
     'build', 'maxq-build', 'cpu-gate', 'export-mem',
@@ -2422,7 +2423,9 @@ def run_multihost_gc(
         def _run_plan_group(group: list[tuple[int, HostSpec]]) -> list[tuple[int, dict]]:
             results: list[tuple[int, dict]] = []
             for idx, spec in group:
-                with _acquire_lease(spec, mode='plan', max_run_secs=plan_timeout) as grant:
+                with _acquire_lease(
+                    spec, mode='plan', max_run_secs=plan_timeout + LEASE_MAX_RUN_MARGIN_SECS,
+                ) as grant:
                     if not grant.acquired:
                         results.append((idx, _lease_unavailable_host_report(spec, grant)))
                         continue
@@ -2557,9 +2560,13 @@ def run_multihost_gc(
 
                 # Acquire PeerSwarm host lease for the entire apply session on this host:
                 # shared build slot for scraps (I7), exclusive host build lock(s) for build-caches/all (I-B).
+                # Add LEASE_MAX_RUN_MARGIN_SECS headroom so the lease outlives post-grant checks & remote timeout (N-R4-2).
                 apply_exclusive = cleanup_class in ('build-caches', 'all')
                 with _acquire_lease(
-                    spec, mode='apply', max_run_secs=apply_timeout, exclusive=apply_exclusive,
+                    spec,
+                    mode='apply',
+                    max_run_secs=apply_timeout + LEASE_MAX_RUN_MARGIN_SECS,
+                    exclusive=apply_exclusive,
                 ) as grant:
                     if not grant.acquired:
                         res = _lease_unavailable_host_report(spec, grant)

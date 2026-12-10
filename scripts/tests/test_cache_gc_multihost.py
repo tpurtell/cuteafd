@@ -30,7 +30,7 @@ import cache_gc_multihost as mh
 
 FIXED_NOW = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.timezone.utc)
 NOW_TS = FIXED_NOW.timestamp()
-OLD_TS = NOW_TS - 48 * 3600  # 48h old (> 24h default grace)
+OLD_TS = NOW_TS - 72 * 3600  # 72h old (> 24h default grace + 24h relatime lag)
 FRESH_TS = NOW_TS - 1800     # 30m old (< 24h default grace)
 
 SAMPLE_PEERSWARM_TOML = textwrap.dedent("""\
@@ -3279,7 +3279,7 @@ def test_build_cache_noatime_mount_and_unreadable_mountinfo_fail_closed(cluster,
         f'268 45 0:50 / {real_root} rw,relatime shared:232 - ext4 /dev/sda1 rw\n',
         encoding='utf-8',
     )
-    orig_check = agent._check_build_cache_mount_atime
+    orig_check = agent._inspect_build_cache_mount_atime
     calls = {'n': 0}
 
     def flip_to_noatime_on_recheck(path, *, st_dev=None, mountinfo_path=None, mounts_path=None):
@@ -3291,7 +3291,7 @@ def test_build_cache_noatime_mount_and_unreadable_mountinfo_fail_closed(cluster,
             )
         return orig_check(path, st_dev=st_dev, mountinfo_path=mountinfo_path, mounts_path=mounts_path)
 
-    monkeypatch.setattr(agent, '_check_build_cache_mount_atime', flip_to_noatime_on_recheck)
+    monkeypatch.setattr(agent, '_inspect_build_cache_mount_atime', flip_to_noatime_on_recheck)
     res_remount = _run_agent(
         'apply',
         approved_paths=[str(real_root / 'sccache')],
@@ -3303,6 +3303,143 @@ def test_build_cache_noatime_mount_and_unreadable_mountinfo_fail_closed(cluster,
     assert exp_file.is_file()
     sc_kept = [k for k in res_remount['kept'] if k['rel'] == 'sccache']
     assert sc_kept and 'rechecked_noatime_mount_cannot_verify_usage' in sc_kept[0]['reason_keys']
+
+
+def test_build_cache_relatime_24h_lag_boundary_vs_strictatime(cluster, monkeypatch):
+    """Review #1812 I-R4-1:
+    Linux relatime (and lazytime / unspecified default options) can lag st_atime by up to 24h (86400s).
+    Directory build caches must treat a file as used when st_mtime >= cutoff OR st_atime >= cutoff - 86400,
+    unless the mount is explicitly strictatime (without relatime/lazytime):
+    (a) relatime mount, older_than_hours=24, mtime=72h, atime=25h (>= cutoff - 86400) -> KEPT (plan & Phase-3 recheck);
+    (b) relatime mount, older_than_hours=24, mtime=72h, atime=49h (< cutoff - 86400) -> RECLAIMABLE & cleared;
+    (c) strictatime mount, older_than_hours=24, mtime=72h, atime=25h -> RECLAIMABLE & cleared;
+    (d) unspecified/default & lazytime mounts apply the same 24h lag guard;
+    (e) relatime with shorter cutoff (older_than_hours=3): atime=25h (>= now - 27h) KEPT, atime=28h RECLAIMABLE."""
+    root = cluster['raptor_cache']
+    real_root = agent.real(root)
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_relatime', cluster['tmp'] / 'dk_relatime.json', [])
+
+    fake_mi = cluster['tmp'] / 'fake_mountinfo_relatime'
+    fake_mounts = cluster['tmp'] / 'fake_mounts_relatime'
+    monkeypatch.setattr(agent, '_PROC_MOUNTINFO_PATH', str(fake_mi))
+    monkeypatch.setattr(agent, '_PROC_MOUNTS_PATH', str(fake_mounts))
+
+    ts_72h = NOW_TS - 72 * 3600
+    ts_49h = NOW_TS - 49 * 3600
+    ts_28h = NOW_TS - 28 * 3600
+    ts_25h = NOW_TS - 25 * 3600
+
+    sc_file = _make_file(root / 'sccache/sub/obj.o', age=ts_72h)
+    _backdate_tree(root / 'sccache', age=ts_72h)
+
+    def _set_mount_opts(opts: str) -> None:
+        fake_mi.write_text(
+            f'268 45 0:50 / {real_root} {opts} shared:232 - ext4 /dev/sda1 rw\n',
+            encoding='utf-8',
+        )
+
+    def _run(mode: str, *, older_than_hours: float = 24.0, approved_paths=None, approved_inodes=None) -> dict:
+        return agent.run_host_agent({
+            'host': 'raptor',
+            'role': 'coordinator',
+            'mode': mode,
+            'cleanup_class': 'build-caches',
+            'no_kache': True,
+            'actor': 'agy',
+            'now_utc': FIXED_NOW.strftime('%Y-%m-%dT%H:%M:%SZ'),
+            'older_than_hours': older_than_hours,
+            'cache_root': str(root),
+            'require_docker': True,
+            'docker_bin': str(fake_dk),
+            'approved_paths': approved_paths,
+            'approved_inodes': approved_inodes or {},
+        })
+
+    # (a) relatime mount, older_than_hours=24, mtime=72h, atime=25h -> KEPT!
+    _set_mount_opts('rw,relatime')
+    os.utime(sc_file, (ts_25h, ts_72h), follow_symlinks=False)
+    res_rel_25h = _run('plan', older_than_hours=24.0)
+    assert res_rel_25h['status'] == 'ok'
+    assert res_rel_25h['candidates'] == []
+    kept_sc = [k for k in res_rel_25h['kept'] if k['rel'] == 'sccache']
+    assert kept_sc and 'within_grace_window' in kept_sc[0]['reason_keys']
+
+    # (d) Unspecified/default mount options (no strictatime, no noatime) & lazytime -> also KEPT at atime=25h!
+    for conservative_opts in ('rw,nosuid,nodev', 'rw,lazytime', 'rw,strictatime,lazytime'):
+        _set_mount_opts(conservative_opts)
+        res_cons = _run('plan', older_than_hours=24.0)
+        assert res_cons['candidates'] == [], conservative_opts
+        kept_cons = [k for k in res_cons['kept'] if k['rel'] == 'sccache']
+        assert kept_cons and 'within_grace_window' in kept_cons[0]['reason_keys'], conservative_opts
+
+    # (e) relatime with older_than_hours=3: atime=25h (>= now - 27h) KEPT; atime=28h (< now - 27h) RECLAIMABLE!
+    _set_mount_opts('rw,relatime')
+    os.utime(sc_file, (ts_25h, ts_72h), follow_symlinks=False)
+    res_3h_keep = _run('plan', older_than_hours=3.0)
+    assert res_3h_keep['candidates'] == []
+    os.utime(sc_file, (ts_28h, ts_72h), follow_symlinks=False)
+    res_3h_reclaim = _run('plan', older_than_hours=3.0)
+    assert [c['rel'] for c in res_3h_reclaim['candidates']] == ['sccache']
+
+    # (a2) Phase-3 apply recheck under relatime: starts at atime=49h (reclaimable in plan),
+    #      then atime updates to 25h right before Phase-3 recheck -> KEPT with rechecked_used_again!
+    os.utime(sc_file, (ts_49h, ts_72h), follow_symlinks=False)
+    st_sc = os.lstat(root / 'sccache')
+    orig_inspect = agent._inspect_build_cache_mount_atime
+    recheck_calls = {'n': 0}
+
+    def bump_atime_to_25h_before_recheck(path, *, st_dev=None, mountinfo_path=None, mounts_path=None):
+        recheck_calls['n'] += 1
+        if recheck_calls['n'] == 2:
+            os.utime(sc_file, (ts_25h, ts_72h), follow_symlinks=False)
+        return orig_inspect(path, st_dev=st_dev, mountinfo_path=mountinfo_path, mounts_path=mounts_path)
+
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(agent, '_inspect_build_cache_mount_atime', bump_atime_to_25h_before_recheck)
+        res_recheck = _run(
+            'apply',
+            older_than_hours=24.0,
+            approved_paths=[str(real_root / 'sccache')],
+            approved_inodes={str(real_root / 'sccache'): [st_sc.st_dev, st_sc.st_ino]},
+        )
+    assert recheck_calls['n'] == 2
+    assert res_recheck['status'] == 'ok'
+    assert res_recheck['removed'] == []
+    assert sc_file.is_file()
+    kept_rc = [k for k in res_recheck['kept'] if k['rel'] == 'sccache']
+    assert kept_rc and 'rechecked_used_again' in kept_rc[0]['reason_keys']
+
+    # (b) relatime mount, older_than_hours=24, mtime=72h, atime=49h (< cutoff - 86400) -> RECLAIMABLE & cleared!
+    os.utime(sc_file, (ts_49h, ts_72h), follow_symlinks=False)
+    res_rel_49h = _run('plan', older_than_hours=24.0)
+    assert [c['rel'] for c in res_rel_49h['candidates']] == ['sccache']
+    res_rel_apply = _run(
+        'apply',
+        older_than_hours=24.0,
+        approved_paths=[str(real_root / 'sccache')],
+        approved_inodes={str(real_root / 'sccache'): [st_sc.st_dev, st_sc.st_ino]},
+    )
+    assert res_rel_apply['status'] == 'ok'
+    assert [r['rel'] for r in res_rel_apply['removed']] == ['sccache']
+    assert (root / 'sccache').is_dir() and list((root / 'sccache').iterdir()) == []
+
+    # (c) strictatime mount, older_than_hours=24, mtime=72h, atime=25h -> RECLAIMABLE & cleared!
+    sc_file2 = _make_file(root / 'sccache/sub/obj2.o', age=ts_72h)
+    _backdate_tree(root / 'sccache', age=ts_72h)
+    os.utime(sc_file2, (ts_25h, ts_72h), follow_symlinks=False)
+    _set_mount_opts('rw,strictatime')
+    res_strict_25h = _run('plan', older_than_hours=24.0)
+    assert [c['rel'] for c in res_strict_25h['candidates']] == ['sccache']
+    st_sc2 = os.lstat(root / 'sccache')
+    res_strict_apply = _run(
+        'apply',
+        older_than_hours=24.0,
+        approved_paths=[str(real_root / 'sccache')],
+        approved_inodes={str(real_root / 'sccache'): [st_sc2.st_dev, st_sc2.st_ino]},
+    )
+    assert res_strict_apply['status'] == 'ok'
+    assert [r['rel'] for r in res_strict_apply['removed']] == ['sccache']
+    assert (root / 'sccache').is_dir() and list((root / 'sccache').iterdir()) == []
 
 
 def test_phase3_requires_plan_in_and_exclusive_build_locks(relatime_cluster, monkeypatch):
@@ -3393,8 +3530,10 @@ def test_phase3_requires_plan_in_and_exclusive_build_locks(relatime_cluster, mon
         if a[:2] == ['resource', 'hold']
     ]
     assert plan_argvs and all('--exclusive' not in a for a in plan_argvs)
+    expected_plan_max_run = str(mh.DEFAULT_PLAN_TIMEOUT + mh.LEASE_MAX_RUN_MARGIN_SECS)
+    assert all(a[a.index('--max-run') + 1] == expected_plan_max_run for a in plan_argvs), plan_argvs
 
-    # Apply with --plan-in MUST request --exclusive with canonical locks & --wait!
+    # Apply with --plan-in MUST request --exclusive with canonical locks, --wait & --max-run headroom (N-R4-2)!
     argv_log.unlink()
     remote_calls.clear()
     ec_a, rep_a = mh.run_multihost_gc(
@@ -3413,6 +3552,7 @@ def test_phase3_requires_plan_in_and_exclusive_build_locks(relatime_cluster, mon
     ]
     by_lock = {a[a.index('--locks') + 1]: a for a in apply_argvs}
     assert set(by_lock.keys()) == {'build,export-mem,cpu-gate', 'maxq-build', 'kakapo', 'cassowary', 'sparks'}
+    expected_apply_max_run = str(mh.DEFAULT_APPLY_TIMEOUT + mh.LEASE_MAX_RUN_MARGIN_SECS)
     for lock_key, expected_wait in (
         ('build,export-mem,cpu-gate', '0'),
         ('maxq-build', '8'),
@@ -3423,6 +3563,7 @@ def test_phase3_requires_plan_in_and_exclusive_build_locks(relatime_cluster, mon
         av = by_lock[lock_key]
         assert '--exclusive' in av, av
         assert av[av.index('--wait') + 1] == expected_wait, av
+        assert av[av.index('--max-run') + 1] == expected_apply_max_run, av
     for h in rep_a['hosts']:
         assert h['status'] == 'ok'
         assert h['host_lease']['exclusive'] is True

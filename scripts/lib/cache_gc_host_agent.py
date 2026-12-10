@@ -186,6 +186,7 @@ _LOCK_CREATE_FLAGS = os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NONBLOCK | os.O_N
 _PROC_MOUNTINFO_PATH = '/proc/self/mountinfo'
 _PROC_MOUNTS_PATH = '/proc/mounts'
 _MOUNT_OCTAL_RE = re.compile(r'\\([0-7]{3})')
+RELATIME_ATIME_LAG_SECS = 86400.0
 
 _DRIVER_FLAGS = frozenset({'--wip', '--slot', '--wip-instance', '--instance', '--container', '--task'})
 _DRIVER_ENV_STRICT = frozenset({
@@ -342,6 +343,8 @@ class Candidate:
     allocated: int = 0
     inodes: set = field(default_factory=set)
     reason: str = ''
+    newest_mtime: float = 0.0
+    newest_atime: float = 0.0
 
 
 @dataclass
@@ -2078,6 +2081,38 @@ def _resolve_mount_options(
     return chosen[1], chosen[2], ''
 
 
+def _inspect_build_cache_mount_atime(
+    path: Path,
+    *,
+    st_dev: int | None = None,
+    mountinfo_path: str | Path | None = None,
+    mounts_path: str | Path | None = None,
+) -> tuple[str, float]:
+    """Check mount atime semantics for a directory build cache (I-A, I-R4-1).
+
+    Returns ``(error_reason, atime_lag_secs)``:
+    - ``noatime`` or unreadable mount options -> fail-closed non-empty error reason.
+    - Explicit ``strictatime`` (without ``relatime`` or ``lazytime``) -> ``('', 0.0)``.
+    - ``relatime``, ``lazytime``, or unspecified/default Linux mount options ->
+      ``('', RELATIME_ATIME_LAG_SECS)`` so atime comparison guards against up to 24h relatime lag.
+    """
+    if st_dev is None:
+        try:
+            st_dev = os.lstat(path).st_dev
+        except OSError as error:
+            return f'unreadable: {path} ({error})', RELATIME_ATIME_LAG_SECS
+    mp, opts, err = _resolve_mount_options(
+        path, st_dev, mountinfo_path=mountinfo_path, mounts_path=mounts_path,
+    )
+    if opts is None:
+        return f'mount_options_unreadable: {err}', RELATIME_ATIME_LAG_SECS
+    if 'noatime' in opts:
+        return f'noatime_mount_cannot_verify_usage: {mp} ({",".join(sorted(opts))})', RELATIME_ATIME_LAG_SECS
+    if 'strictatime' in opts and 'relatime' not in opts and 'lazytime' not in opts:
+        return '', 0.0
+    return '', RELATIME_ATIME_LAG_SECS
+
+
 def _check_build_cache_mount_atime(
     path: Path,
     *,
@@ -2086,19 +2121,25 @@ def _check_build_cache_mount_atime(
     mounts_path: str | Path | None = None,
 ) -> str:
     """Fail closed for directory build caches on noatime mounts or when mount options are unreadable (I-A)."""
-    if st_dev is None:
-        try:
-            st_dev = os.lstat(path).st_dev
-        except OSError as error:
-            return f'unreadable: {path} ({error})'
-    mp, opts, err = _resolve_mount_options(
-        path, st_dev, mountinfo_path=mountinfo_path, mounts_path=mounts_path,
+    err, _lag = _inspect_build_cache_mount_atime(
+        path, st_dev=st_dev, mountinfo_path=mountinfo_path, mounts_path=mounts_path,
     )
-    if opts is None:
-        return f'mount_options_unreadable: {err}'
-    if 'noatime' in opts:
-        return f'noatime_mount_cannot_verify_usage: {mp} ({",".join(sorted(opts))})'
-    return ''
+    return err
+
+
+def _is_candidate_recent(
+    candidate: Candidate,
+    cutoff: float,
+    *,
+    use_atime: bool = False,
+    atime_lag_secs: float = 0.0,
+) -> bool:
+    """True when mtime >= cutoff, or (with use_atime) atime >= cutoff - atime_lag_secs."""
+    if candidate.newest_mtime >= cutoff:
+        return True
+    if use_atime and candidate.newest_atime >= (cutoff - atime_lag_secs):
+        return True
+    return False
 
 
 def _open_path_dir_nofollow(path: Path, *, noatime: bool = False) -> int:
@@ -2112,9 +2153,16 @@ def _open_path_dir_nofollow(path: Path, *, noatime: bool = False) -> int:
         raise
 
 
-def scan(candidate: Candidate, cutoff: float, stop_early: bool = True, *, use_atime: bool = False) -> None:
+def scan(
+    candidate: Candidate,
+    cutoff: float,
+    stop_early: bool = True,
+    *,
+    use_atime: bool = False,
+    atime_lag_secs: float = 0.0,
+) -> None:
     """Fill newest timestamp (mtime, or max(atime, mtime) when use_atime=True), allocated bytes and inodes;
-    refuse to cross st_dev mount boundaries (N1, I-A)."""
+    refuse to cross st_dev mount boundaries (N1, I-A, I-R4-1)."""
     me = os.getuid()
     root_str = str(candidate.path)
     try:
@@ -2138,17 +2186,24 @@ def scan(candidate: Candidate, cutoff: float, stop_early: bool = True, *, use_at
                 candidate, cutoff,
                 target_fd=dir_fd, target_stat=dir_stat,
                 stop_early=stop_early, use_atime=True,
+                atime_lag_secs=atime_lag_secs,
             )
         finally:
             os.close(dir_fd)
         return
     root_dev = root_info.st_dev
+    if root_info.st_mtime > candidate.newest_mtime:
+        candidate.newest_mtime = root_info.st_mtime
+    if use_atime and root_info.st_atime > candidate.newest_atime:
+        candidate.newest_atime = root_info.st_atime
     root_ts = max(root_info.st_atime, root_info.st_mtime) if use_atime else root_info.st_mtime
     candidate.newest = max(candidate.newest, root_ts)
     candidate.inodes.add(root_info.st_ino)
     seen = {(root_info.st_dev, root_info.st_ino)}
     candidate.allocated += root_info.st_blocks * 512
-    if stop_early and candidate.newest >= cutoff:
+    if stop_early and _is_candidate_recent(
+        candidate, cutoff, use_atime=use_atime, atime_lag_secs=atime_lag_secs,
+    ):
         return
     if not stat.S_ISDIR(root_info.st_mode):
         return
@@ -2172,6 +2227,10 @@ def scan(candidate: Candidate, cutoff: float, stop_early: bool = True, *, use_at
                     if info.st_dev != root_dev:
                         candidate.reason = f'crosses_filesystem_mount: {entry.path} (dev {info.st_dev} != {root_dev})'
                         return
+                    if info.st_mtime > candidate.newest_mtime:
+                        candidate.newest_mtime = info.st_mtime
+                    if use_atime and info.st_atime > candidate.newest_atime:
+                        candidate.newest_atime = info.st_atime
                     entry_ts = max(info.st_atime, info.st_mtime) if use_atime else info.st_mtime
                     if entry_ts > candidate.newest:
                         candidate.newest = entry_ts
@@ -2180,7 +2239,9 @@ def scan(candidate: Candidate, cutoff: float, stop_early: bool = True, *, use_at
                     if key not in seen:
                         seen.add(key)
                         candidate.allocated += info.st_blocks * 512
-                    if stop_early and candidate.newest >= cutoff:
+                    if stop_early and _is_candidate_recent(
+                        candidate, cutoff, use_atime=use_atime, atime_lag_secs=atime_lag_secs,
+                    ):
                         return
                     if stat.S_ISDIR(info.st_mode):
                         if info.st_uid != me and not os.access(entry.path, os.W_OK | os.X_OK):
@@ -2200,9 +2261,10 @@ def _scan_tree(
     *,
     stop_early: bool = True,
     use_atime: bool = False,
+    atime_lag_secs: float = 0.0,
 ) -> tuple[float, int, set[int], str]:
     cand = Candidate(path, 'tree')
-    scan(cand, cutoff, stop_early=stop_early, use_atime=use_atime)
+    scan(cand, cutoff, stop_early=stop_early, use_atime=use_atime, atime_lag_secs=atime_lag_secs)
     return cand.newest, cand.allocated, cand.inodes, cand.reason
 
 
@@ -2216,8 +2278,9 @@ def scan_fd(
     ignore_inodes=(),
     adjusted_mtimes=None,
     use_atime: bool = False,
+    atime_lag_secs: float = 0.0,
 ) -> None:
-    """Descriptor-bound equivalent of scan(), refusing to cross st_dev mount boundaries (N1, I-A)."""
+    """Descriptor-bound equivalent of scan(), refusing to cross st_dev mount boundaries (N1, I-A, I-R4-1)."""
     me = os.getuid()
     root_dev = target_stat.st_dev
     seen = set()
@@ -2232,13 +2295,19 @@ def scan_fd(
                 expected_ns, prior_mtime = adjusted[key]
                 if info.st_mtime_ns == expected_ns:
                     mtime = prior_mtime
+            if mtime > candidate.newest_mtime:
+                candidate.newest_mtime = mtime
+            if use_atime and info.st_atime > candidate.newest_atime:
+                candidate.newest_atime = info.st_atime
             ts = max(info.st_atime, mtime) if use_atime else mtime
             candidate.newest = max(candidate.newest, ts)
         candidate.inodes.add(info.st_ino)
         if key not in seen:
             seen.add(key)
             candidate.allocated += info.st_blocks * 512
-        return stop_early and candidate.newest >= cutoff
+        return stop_early and _is_candidate_recent(
+            candidate, cutoff, use_atime=use_atime, atime_lag_secs=atime_lag_secs,
+        )
 
     if record(target_stat) or target_fd is None:
         return
@@ -2285,7 +2354,11 @@ def scan_fd(
                     walk(child_fd, cur_path / name)
                 finally:
                     os.close(child_fd)
-                if candidate.reason or (stop_early and candidate.newest >= cutoff):
+                if candidate.reason or (
+                    stop_early and _is_candidate_recent(
+                        candidate, cutoff, use_atime=use_atime, atime_lag_secs=atime_lag_secs,
+                    )
+                ):
                     return
 
     walk(target_fd, candidate.path)
@@ -4643,7 +4716,7 @@ def _plan_host_build_caches(
             active_refs, full_path=str(bc_dir), rel_path=bc_name,
             ignore_pids=ignore_busy_pids,
         ))
-        atime_err = _check_build_cache_mount_atime(bc_dir)
+        atime_err, atime_lag_secs = _inspect_build_cache_mount_atime(bc_dir)
         if atime_err:
             bc_reasons.append(atime_err)
 
@@ -4670,13 +4743,16 @@ def _plan_host_build_caches(
                             cand_bc, cutoff,
                             target_fd=bc_fd, target_stat=bc_stat,
                             stop_early=True, use_atime=True,
+                            atime_lag_secs=atime_lag_secs,
                         )
                         newest, allocated, inodes, scan_err = (
                             cand_bc.newest, cand_bc.allocated, cand_bc.inodes, cand_bc.reason,
                         )
                         if scan_err:
                             bc_reasons.append(scan_err)
-                        elif newest >= cutoff:
+                        elif _is_candidate_recent(
+                            cand_bc, cutoff, use_atime=True, atime_lag_secs=atime_lag_secs,
+                        ):
                             bc_reasons.append('within_grace_window')
                         if inodes & held_inodes:
                             bc_reasons.append('holds_locked_file')
@@ -5933,7 +6009,9 @@ def run_host_agent(payload: dict) -> dict:
                         if expected_ino is not None and (bc_stat.st_dev, bc_stat.st_ino) != expected_ino:
                             kept_out.append({**bc_item, 'reasons': ['rechecked:inode_changed_since_plan']})
                             continue
-                        atime_err = _check_build_cache_mount_atime(bc_target, st_dev=bc_stat.st_dev)
+                        atime_err, atime_lag_secs = _inspect_build_cache_mount_atime(
+                            bc_target, st_dev=bc_stat.st_dev,
+                        )
                         if atime_err:
                             kept_out.append({**bc_item, 'reasons': [f'rechecked:{atime_err}']})
                             continue
@@ -5942,11 +6020,14 @@ def run_host_agent(payload: dict) -> dict:
                             fresh_bc, cutoff,
                             target_fd=bc_fd, target_stat=bc_stat,
                             stop_early=True, use_atime=True,
+                            atime_lag_secs=atime_lag_secs,
                         )
                         if fresh_bc.reason:
                             kept_out.append({**bc_item, 'reasons': [f'rechecked:{fresh_bc.reason}']})
                             continue
-                        if fresh_bc.newest >= cutoff:
+                        if _is_candidate_recent(
+                            fresh_bc, cutoff, use_atime=True, atime_lag_secs=atime_lag_secs,
+                        ):
                             kept_out.append({**bc_item, 'reasons': ['rechecked:used_again']})
                             continue
                         if fresh_bc.inodes & held_lock_inodes():
