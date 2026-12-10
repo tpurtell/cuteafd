@@ -42,6 +42,7 @@ struct Worker {
     closed: Arc<Mutex<Vec<bool>>>,
     token_ids: Arc<Mutex<Vec<Vec<u32>>>>,
     constraints: Arc<Mutex<Vec<Option<crate::openai::NativeConstraint>>>>,
+    stop_token_ids: Arc<Mutex<Vec<Vec<u32>>>>,
 }
 
 fn serve(profile: ModelProfile, snapshot: Option<std::path::PathBuf>, replies: Vec<&'static str>, hold: bool)
@@ -67,6 +68,7 @@ fn serve_with_gateway(mut profile: ModelProfile, snapshot: Option<std::path::Pat
         while let Some(job) = rx.recv().await {
             seen.prompts.lock().unwrap().push(job.prompt.clone());
             seen.constraints.lock().unwrap().push(job.constraint.clone());
+            seen.stop_token_ids.lock().unwrap().push(job.stop_token_ids.clone());
             if let Some(tokenizer) = &tokenizer {
                 seen.token_ids.lock().unwrap().push(job.encode_prompt(tokenizer).unwrap());
             }
@@ -1914,6 +1916,77 @@ async fn ling_chat_responses_messages_share_tool_and_structured_output_paths() {
         assert_eq!(prompts.len(), 3);
         for prompt in prompts.iter() {
             assert!(prompt.ends_with("<role>ASSISTANT</role>\n<think></think>"), "{prompt}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn ling_chat_responses_share_reasoning_and_effective_tool_stops() {
+    use crate::openai::chat::ling3::tests::encoding;
+    let encoding = Arc::new(encoding());
+    let tokens = encoding.tokens();
+    let profile = ModelProfile::new("ling-test", ModelEncoding::Ling3(encoding.clone()));
+    let schema = strict_schema();
+    for stream in [false, true] {
+        for thinking in [false, true] {
+            for choice in [None, Some("none"), Some("auto")] {
+                let reply = if thinking { "Plan.</think>Answer.<|role_end|>ignored" }
+                    else { "Answer.<|endoftext|>ignored" };
+                let (app, worker) = serve(profile.clone(), None, vec![reply; 2], false);
+                let mut chat = json!({"model":"ling-test","messages":[{"role":"user","content":"Report Taipei."}],
+                    "stream":stream,"thinking":{"type":if thinking {"enabled"} else {"disabled"}}});
+                let mut responses = json!({"model":"ling-test","input":"Report Taipei.","stream":stream,"store":false,
+                    "reasoning":{"effort":if thinking {"high"} else {"none"},"summary":"auto"}});
+                if let Some(choice) = choice {
+                    chat["tools"] = json!([{"type":"function","function":{"name":"weather","parameters":schema}}]);
+                    chat["tool_choice"] = json!(choice);
+                    responses["tools"] = json!([{"type":"function","name":"weather","parameters":schema}]);
+                    responses["tool_choice"] = json!(choice);
+                }
+                for (path, body) in [("/v1/chat/completions", chat), ("/v1/responses", responses)] {
+                    let (status, text) = post(&app, path, body).await;
+                    assert_eq!(status, StatusCode::OK, "{path} {choice:?} thinking={thinking}: {text}");
+                    if path == "/v1/chat/completions" {
+                        if stream {
+                            let events = sse_events(&text);
+                            let collect = |field: &str| events.iter()
+                                .filter_map(|e| e["choices"][0]["delta"][field].as_str()).collect::<String>();
+                            assert_eq!(collect("reasoning_content"), if thinking {"Plan."} else {""});
+                            assert_eq!(collect("content"), "Answer.");
+                            assert!(events.iter().any(|e| e["choices"][0]["finish_reason"] == "stop"), "{text}");
+                        } else {
+                            let value: Value = serde_json::from_str(&text).unwrap();
+                            let msg = &value["choices"][0]["message"];
+                            assert_eq!(msg["reasoning_content"].as_str().unwrap_or(""), if thinking {"Plan."} else {""});
+                            assert_eq!(msg["content"], "Answer.");
+                            assert_eq!(value["choices"][0]["finish_reason"], "stop");
+                        }
+                    } else {
+                        let value: Value = if stream {
+                            sse_events(&text).into_iter().find(|e| e["type"] == "response.completed").unwrap()["response"].clone()
+                        } else { serde_json::from_str(&text).unwrap() };
+                        let items = value["output"].as_array().unwrap();
+                        let reasoning = items.iter().find(|item| item["type"] == "reasoning");
+                        if thinking { assert_eq!(reasoning.unwrap()["summary"][0]["text"], "Plan."); }
+                        else { assert!(reasoning.is_none()); }
+                        let message = items.iter().find(|item| item["type"] == "message").unwrap();
+                        assert_eq!(message["content"][0]["text"], "Answer.");
+                        assert_eq!(value["status"], "completed");
+                    }
+                }
+                let mut expected = tokens.eos.clone();
+                expected.extend(&tokens.turn_markers);
+                if choice != Some("auto") { expected.extend(tokens.tool_call); }
+                expected.sort_unstable();
+                expected.dedup();
+                assert_eq!(*worker.stop_token_ids.lock().unwrap(), vec![expected.clone(), expected]);
+                let prompts = worker.prompts.lock().unwrap();
+                for prompt in prompts.iter() {
+                    assert_eq!(prompt.contains("<tools>"), choice == Some("auto"));
+                    assert_eq!(prompt.ends_with("<role>ASSISTANT</role>\n<think>"), thinking);
+                    assert_eq!(prompt.ends_with("<role>ASSISTANT</role>\n<think></think>"), !thinking);
+                }
+            }
         }
     }
 }
