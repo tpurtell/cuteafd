@@ -15,8 +15,12 @@
 //!   all-zero row stores `0.0`, zero codes and zero scales, and decodes to `0.0`.
 //! - **Group scale** `sigma`, one byte per 32 values: E5M3 with a 5-bit exponent of bias
 //!   15 and a 3-bit mantissa; field 0 is subnormal (`m / 8 * 2^-14`), and there is no
-//!   Inf or NaN. `sigma = round_up_e5m3(amax_g / (31 * s_row))`, raised to the smallest
-//!   subnormal `2^-17` when below it. `amax_g / s_row < 2` keeps it far below the top.
+//!   Inf or NaN. `sigma = round_up_e5m3((amax_g / s_row) / 31)`, raised to the smallest
+//!   subnormal `2^-17` when below it. Dividing by the power of two `s_row` first is exact
+//!   and gives the same F32 result as `amax_g / (31 * s_row)` wherever `31 * s_row` is
+//!   finite, and stays finite where it is not (`s_row = 2^126`: rows at or above `2^126`).
+//!   `amax_g / s_row < 4` (below 2 unless the exponent clamp at 253 applies) keeps `sigma`
+//!   far below the top.
 //! - **Codes** `c = clamp(rne(v / (sigma * s_row)), -31, 31)`; `-32` is never written.
 //! - **Packing**: codes `c0..c3` form the little-endian 24-bit word
 //!   `c0 | c1 << 6 | c2 << 12 | c3 << 18`; a group of 32 codes takes 24 bytes, and
@@ -84,9 +88,11 @@ pub fn row_scale(amax: f32) -> f32 {
     f32::from_bits((exponent.clamp(1, 253) as u32) << 23)
 }
 
-/// The group scale byte for a group maximum under a row scale (`s_row > 0`).
+/// The group scale byte for a group maximum under a row scale (`s_row > 0`, a power of
+/// two). `amax / s_row` is exact, so normalizing first rounds once, like
+/// `amax / (31 * s_row)`, and never forms the non-finite `31 * 2^126`.
 pub fn group_scale(amax: f32, s_row: f32) -> u8 {
-    let code = round_up_e5m3(amax / (31.0 * s_row));
+    let code = round_up_e5m3((amax / s_row) / CODE_MAX as f32);
     if e5m3(code) < SCALE_FLOOR { 1 } else { code }
 }
 
@@ -287,5 +293,55 @@ mod tests {
         // Power-of-two scaling is exact, so the relative error does not move.
         assert!(relative.windows(2).all(|w| w[0] == w[1]), "{relative:?}");
         assert!(relative[0] < 0.02, "{relative:?}");
+    }
+
+    #[test]
+    fn group_scale_is_finite_up_to_f32_max_and_unchanged_below() {
+        // At the top row scale 2^126, 31 * s_row is not finite; normalizing first keeps the
+        // scale finite for every finite group maximum.
+        let top = row_scale(f32::MAX);
+        assert_eq!(top, 2f32.powi(126));
+        assert!((31.0 * top).is_infinite());
+        for amax in [f32::MAX, 2f32.powi(127), 1.5 * 2f32.powi(126), 2f32.powi(126), 1.0] {
+            let code = group_scale(amax, top);
+            assert!(code > 1 || amax < 2f32.powi(110), "{amax}: code {code}");
+            assert!(e5m3(code) * 31.0 >= amax / top, "{amax}: the group fits its codes");
+        }
+        // Wherever 31 * s_row is finite, the result equals the old amax / (31 * s_row).
+        let mut state = 5u64;
+        for exponent in -126..=125 {
+            let s_row = 2f32.powi(exponent);
+            for _ in 0..64 {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let amax = f32::from_bits(((state >> 41) as u32) | 0x3F80_0000) * s_row / (1 << (state & 15)) as f32;
+                assert_eq!(group_scale(amax, s_row),
+                    { let c = round_up_e5m3(amax / (31.0 * s_row)); if e5m3(c) < SCALE_FLOOR { 1 } else { c } },
+                    "amax {amax} s_row {s_row}");
+            }
+        }
+        // Rows reaching F32's top round-trip finitely, within half a step.
+        let width = 1024;
+        let mut row = rows(23, width);
+        let peak = row.iter().fold(0f32, |m, v| m.max(v.abs()));
+        for target in [f32::MAX, 2f32.powi(127), 1.5 * 2f32.powi(126)] {
+            for v in row.iter_mut() {
+                *v = (*v / peak * (target / 2.0)) * 2.0;
+            }
+            let mut record = vec![0u8; record_bytes(width).unwrap()];
+            let mut back = vec![0f32; width];
+            encode(&row, 0.0, &mut record);
+            decode(&record, &mut back);
+            let s_row = row_scale(row.iter().fold(0f32, |m, v| m.max(v.abs())));
+            assert_eq!(s_row, top);
+            for (group, (values, decoded)) in row.chunks(GROUP).zip(back.chunks(GROUP)).enumerate() {
+                let step = e5m3(record[width * 6 / 8 + group]) * s_row;
+                assert!(step.is_finite() && step > 0.0, "group {group}");
+                for (v, d) in values.iter().zip(decoded) {
+                    assert!(d.is_finite(), "group {group}: {v} -> {d}");
+                    assert!((v - d).abs() <= step / 2.0 * (1.0 + 2f32.powi(-20)), "group {group}: {v} -> {d}, step {step}");
+                }
+            }
+            row = rows(23, width);
+        }
     }
 }

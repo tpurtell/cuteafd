@@ -601,11 +601,9 @@ impl ExpertProtocolV2Request {
             (None, false) => {}
             _ => bail!("ExpertProtocolV2 partial reply flag and plan disagree"),
         }
-        if let (Some(plan), true) = (&self.partial, self.partial_reference()) {
-            let used = |region: u8| plan.regions.contains(&region);
-            anyhow::ensure!((!used(1) || plan.wide.reference_format().is_some())
-                && (!used(2) || plan.wide.other().reference_format().is_some()),
-                "ExpertProtocolV2 partial reference on a plain NVFP4 region");
+        if let Some(plan) = &self.partial {
+            super::partial_region_records(plan.wide, plan.used_regions(), self.header.hidden_dim as usize,
+                self.partial_reference())?;
         }
         let stream_plan = self.stream_plan_enabled();
         let stream_data = self.stream_data_enabled();

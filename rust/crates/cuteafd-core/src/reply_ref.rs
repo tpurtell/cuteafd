@@ -8,13 +8,15 @@
 //! 3. the record encodes `rho` with its scales computed on `rho`, and carries `g` as an
 //!    exact F32 in its trailer.
 //!
-//! The coordinator adds `g * q` back per rank. Two locked orders, one per kind of format,
-//! with `s` the F32 column accumulator and ranks in index order:
+//! The coordinator adds `g * q` back per rank. Every record is first dequantized to F32
+//! (`decode_r[i]`, its codes times its scales); all accumulation is F32 arithmetic on those
+//! dequantized values, never on codes. Two locked orders, one per format, with `s` the F32
+//! column accumulator and ranks in index order:
 //!
-//! - float decode (`fp8`, `nvfp4r`, `i6`): per rank `s = s + decode_r[i]`, then
+//! - interleaved (`fp8`, `nvfp4r`, `i6`): per rank `s = s + decode_r[i]`, then
 //!   `s = fma(g_r, q_r[i], s)`;
-//! - integer decode (`i8`): the ranks are summed first (`s = s + decode_r[i]`), then per
-//!   rank `s = fma(g_r, q_r[i], s)`.
+//! - ranks first (`i8`): the dequantized ranks are summed first (`s = s + decode_r[i]`
+//!   for every rank), then per rank `s = fma(g_r, q_r[i], s)`.
 //!
 //! Against the exact value `sum_r (decode_r[i] + g_r q_r[i])` both satisfy
 //! `|s - exact| <= gamma_{2R} * sum_r (|decode_r[i]| + |g_r q_r[i]|)`, `gamma_n = n u / (1 - n u)`,
@@ -78,8 +80,9 @@ impl ReferenceFormat {
         matches!(self, Self::Fp8 | Self::I8)
     }
 
-    /// Whether the receiver sums the ranks in the integer domain before the add-back.
-    pub const fn integer(self) -> bool {
+    /// Whether the receiver sums every rank's dequantized F32 values before any add-back
+    /// (`i8`, the "ranks first" order), rather than adding each rank's `g * q` after it.
+    pub const fn sums_ranks_first(self) -> bool {
         matches!(self, Self::I8)
     }
 
@@ -155,6 +158,7 @@ pub fn gain(y: &[f32], q: &[u16]) -> f32 {
 
 /// `rho_i = fma(-g, q_i, y_i)`.
 pub fn residual(y: &[f32], q: &[u16], gain: f32) -> Vec<f32> {
+    assert_eq!(y.len(), q.len(), "partial and direction widths differ");
     y.iter().zip(q).map(|(&y, &q)| (-gain).mul_add(bf16(q), y)).collect()
 }
 
@@ -191,11 +195,13 @@ pub fn read_gain(format: ReferenceFormat, record: &[u8], width: usize) -> f32 {
 }
 
 /// The coordinator's F32 rank sum of one (row, route) before the BF16 pack, in the
-/// format's locked order. `directions` is `Some(q_r per rank)` for referenced records.
+/// format's locked order: each record is dequantized to F32, then accumulated in F32.
+/// `directions` is `Some(q_r per rank)` for referenced records, each `sum.len()` wide.
 pub fn combine(format: ReferenceFormat, records: &[&[u8]], directions: Option<&[&[u16]]>, sum: &mut [f32]) {
     let width = sum.len();
     if let Some(q) = directions {
         assert_eq!(q.len(), records.len(), "one direction per rank");
+        assert!(q.iter().all(|q| q.len() == width), "every direction is as wide as the sum");
     }
     sum.fill(0.0);
     let mut decoded = vec![0f32; width];
@@ -207,11 +213,11 @@ pub fn combine(format: ReferenceFormat, records: &[&[u8]], directions: Option<&[
         for (s, &d) in sum.iter_mut().zip(&decoded) {
             *s = *s + d;
         }
-        if let (Some(q), false) = (directions, format.integer()) {
+        if let (Some(q), false) = (directions, format.sums_ranks_first()) {
             add_back(sum, gains[rank], q[rank]);
         }
     }
-    if let (Some(q), true) = (directions, format.integer()) {
+    if let (Some(q), true) = (directions, format.sums_ranks_first()) {
         for (rank, q) in q.iter().enumerate() {
             add_back(sum, gains[rank], q);
         }
@@ -219,6 +225,7 @@ pub fn combine(format: ReferenceFormat, records: &[&[u8]], directions: Option<&[
 }
 
 fn add_back(sum: &mut [f32], gain: f32, q: &[u16]) {
+    assert_eq!(sum.len(), q.len(), "sum and direction widths differ");
     for (s, &q) in sum.iter_mut().zip(q) {
         *s = gain.mul_add(bf16(q), *s);
     }
@@ -451,7 +458,7 @@ mod tests {
     }
 
     #[test]
-    fn integer_records_add_back_after_the_rank_sum_and_float_records_inside_it() {
+    fn ranks_first_records_add_back_after_the_rank_sum_and_interleaved_records_inside_it() {
         // Two ranks whose decoded values cancel exactly expose the order: the integer
         // order sums the decodes first (exact zero), then adds both gains.
         let mut rng = Lcg(41);
@@ -472,7 +479,7 @@ mod tests {
             format.decode(&b, &mut second);
             for i in 0..WIDTH {
                 let q = bf16(q[i]);
-                let expected = if format.integer() {
+                let expected = if format.sums_ranks_first() {
                     gb.mul_add(q, ga.mul_add(q, (0.0 + first[i]) + second[i]))
                 } else {
                     gb.mul_add(q, ga.mul_add(q, 0.0 + first[i]) + second[i])
@@ -526,5 +533,22 @@ mod tests {
                 assert!((v - d).abs() <= v.abs() / 16.0 + amax * 2f32.powi(-10) / 224.0, "{v} -> {d}");
             }
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "every direction is as wide as the sum")]
+    fn combine_refuses_a_direction_narrower_than_the_sum() {
+        let width = 1024;
+        let format = ReferenceFormat::I6;
+        let record = vec![0u8; format.record_bytes(width, true).unwrap()];
+        let short = vec![0u16; width - 256];
+        let mut sum = vec![0f32; width];
+        combine(format, &[&record], Some(&[&short]), &mut sum);
+    }
+
+    #[test]
+    #[should_panic(expected = "partial and direction widths differ")]
+    fn residual_refuses_mismatched_widths() {
+        residual(&[0.0; 512], &[0; 256], 1.0);
     }
 }

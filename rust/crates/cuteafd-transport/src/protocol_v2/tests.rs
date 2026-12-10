@@ -1978,6 +1978,59 @@ fn partial_reference_needs_partial_replies_and_sizes_each_trailer() -> Result<()
 }
 
 #[test]
+fn owned_request_and_view_share_one_partial_capability_and_geometry_check() -> Result<()> {
+    use PartialWire::{Fp8, I6, I8, Nvfp4, Nvfp4Row};
+    // Patch the wide format, the reference flag and hidden_dim of encoded requests: the
+    // owned decode, the zero-copy view and `partial_region_records` must agree on each.
+    // 2080 and 4064 are multiples of 32 but not of 1024; every patched width is at most the
+    // encoded 4096, so the hidden row stride stays large enough.
+    let mut cases = 0;
+    for regions in [vec![1, 2, 0, 1], vec![0; 4], vec![2, 2, 0, 0], vec![1; 4], vec![0, 1, 0, 0]] {
+        let mut bytes = Vec::new();
+        request(4, ExpertV2SourceKind::Prefill)?
+            .with_partial_replies(PartialReplyPlan { wide: Fp8, regions: regions.clone() })?
+            .encode_into(&mut bytes)?;
+        let plan_used = PartialReplyPlan { wide: Fp8, regions: regions.clone() }.used_regions();
+        for wide in [Nvfp4, Fp8, Nvfp4Row, I8, I6] {
+            for reference in [false, true] {
+                for hidden in [4096u32, 2080, 4064, 1024] {
+                    let mut patched = bytes.clone();
+                    patched[46..48].copy_from_slice(&(wide as u16).to_le_bytes());
+                    let flags = u32::from_le_bytes(patched[84..88].try_into().unwrap());
+                    let flags = if reference { flags | EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REFERENCE }
+                        else { flags & !EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REFERENCE };
+                    patched[84..88].copy_from_slice(&flags.to_le_bytes());
+                    patched[40..44].copy_from_slice(&hidden.to_le_bytes());
+                    let expected = partial_region_records(wide, plan_used, hidden as usize, reference).is_ok();
+                    let owned = ExpertProtocolV2Request::decode(&patched);
+                    let view = ExpertProtocolV2RequestView::parse(&patched);
+                    assert_eq!((owned.is_ok(), view.is_ok()), (expected, expected),
+                        "{wide:?} regions {regions:?} reference {reference} hidden {hidden}: owned {:?} view {:?}",
+                        owned.err(), view.err());
+                    cases += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 5 * 5 * 2 * 4);
+    // The check itself: a used region refuses a width its codec does not write, an unused
+    // one never does, and plain NVFP4 refuses the reference only where it is used.
+    for wide in [Nvfp4Row, I8, I6] {
+        assert!(partial_region_records(wide, [false, true, false], 2080, false).is_err(), "{wide:?}");
+        assert!(partial_region_records(wide, [true, false, true], 2080, false).is_ok(), "{wide:?}");
+        assert_eq!(partial_region_records(wide, [false, true, false], 8192, false)?[1], wide.record_bytes(8192));
+    }
+    assert!(partial_region_records(Fp8, [false, false, true], 8192, true).is_err());
+    assert!(partial_region_records(Fp8, [false, true, false], 8192, true).is_ok());
+    assert!(partial_region_records(Fp8, [false, true, false], 2080, false).is_ok());
+    assert!(partial_region_records(Fp8, [false, true, false], 2080, true).is_err(), "referenced FP8 is 1024-wide");
+    assert!(partial_region_records(Nvfp4, [true, false, false], 4064, true).is_ok(), "all-BF16 accepts the flag");
+    assert!(PartialReplyPlan { wide: I8, regions: vec![1] }.layout(8, 2080).is_err());
+    assert!(PartialReplyPlan { wide: I8, regions: vec![0] }.layout(8, 2080).is_ok());
+    Ok(())
+}
+
+#[test]
 fn all_three_partial_regions_have_disjoint_aligned_extents() -> Result<()> {
     for wide in [PartialWire::Fp8, PartialWire::Nvfp4] {
         let plan = PartialReplyPlan { wide, regions: vec![2, 0, 1, 2, 0, 1] };

@@ -149,6 +149,11 @@ impl<'a> ExpertProtocolV2RequestView<'a> {
         self.header.flags & super::EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES != 0
     }
 
+    /// Referenced partial replies (`EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REFERENCE`).
+    pub fn partial_reference(&self) -> bool {
+        self.header.flags & super::EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REFERENCE != 0
+    }
+
     /// Row `index`'s partial-reply region (0 BF16, 1 wide, 2 other compressed; 0 without the flag).
     pub fn row_region(&self, index: usize) -> Result<u16> {
         let offset = index.checked_mul(super::EXPERT_PROTOCOL_V2_ROW_DESCRIPTOR_LEN)
@@ -361,11 +366,14 @@ impl<'a> ExpertProtocolV2RequestView<'a> {
         };
         let partial = self.partial_replies();
         let wide = read_u16(self.frame_bytes, 46, "partial_wide")?;
-        if partial {
-            super::PartialWire::from_u16(wide)?;
+        let wide = if partial {
+            Some(super::PartialWire::from_u16(wide)?)
         } else if wide != 0 {
             bail!("ExpertProtocolV2 request without partial replies carries partial region data");
-        }
+        } else {
+            None
+        };
+        let mut used = [false; 3];
         for row_index in 0..descriptor_rows {
             let row = self.row(row_index)?;
             let region = self.row_region(row_index)?;
@@ -373,6 +381,7 @@ impl<'a> ExpertProtocolV2RequestView<'a> {
                 if region > 2 {
                     bail!("ExpertProtocolV2 partial region {region} is outside 0..=2");
                 }
+                used[region as usize] = true;
             } else if region != 0 {
                 bail!("ExpertProtocolV2 request without partial replies carries partial region data");
             }
@@ -388,6 +397,9 @@ impl<'a> ExpertProtocolV2RequestView<'a> {
                     self.header.route_count
                 );
             }
+        }
+        if let Some(wide) = wide {
+            super::partial_region_records(wide, used, self.header.hidden_dim as usize, self.partial_reference())?;
         }
         for route_index in 0..route_entries {
             let route = self.route(route_index)?;

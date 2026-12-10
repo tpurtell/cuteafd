@@ -471,11 +471,40 @@ impl PartialWire {
     /// Record bytes under `EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REFERENCE`: FP8 and `i8` append a
     /// 16-byte gain trailer; row-scaled NVFP4 and `i6` keep the gain in their own trailer.
     pub fn reference_record_bytes(self, width: usize) -> Result<usize> {
-        let format = self.reference_format()
-            .with_context(|| format!("ExpertProtocolV2 {self:?} partial records never carry a reference"))?;
-        let appended = if format.appends_trailer() { cuteafd_core::reply_ref::TRAILER_BYTES } else { 0 };
-        Ok(self.record_bytes(width) + appended)
+        self.checked_record_bytes(width, true)
     }
+
+    /// Bytes of one record at `width`, with or without the reference, from the codec's own
+    /// geometry (`cuteafd_core`): row-scaled NVFP4, `i8` and `i6` take positive multiples of
+    /// 1024, plain NVFP4 and FP8 multiples of 32, and a referenced record also needs a
+    /// format that carries a reference (`reply_ref::ReferenceFormat::record_bytes`).
+    pub fn checked_record_bytes(self, width: usize, reference: bool) -> Result<usize> {
+        use cuteafd_core::{i6_row, i8_row, nvfp4_row};
+        let bytes = if reference {
+            self.reference_format()
+                .with_context(|| format!("ExpertProtocolV2 {self:?} partial records never carry a reference"))?
+                .record_bytes(width, true)
+        } else {
+            match self {
+                Self::Nvfp4 | Self::Fp8 => (width > 0 && width % 32 == 0).then(|| self.record_bytes(width)),
+                Self::Nvfp4Row => nvfp4_row::record_bytes(width),
+                Self::I8 => i8_row::record_bytes(width),
+                Self::I6 => i6_row::record_bytes(width),
+            }
+        };
+        bytes.with_context(|| format!("ExpertProtocolV2 {self:?} partial records are not written at width {width}"))
+    }
+}
+
+/// Record bytes of the three partial regions (BF16, wide, `wide.other()`) at `width`: the one
+/// capability and geometry check of a partial reply, shared by `ExpertProtocolV2Request::validate`,
+/// the zero-copy `ExpertProtocolV2RequestView` and `PartialReplyPlan::layout_with`. Only a used
+/// compressed region is checked (an unused one sizes 0), so an all-BF16 plan accepts any wide
+/// format and the reference flag; BF16 records never carry a reference.
+pub fn partial_region_records(wide: PartialWire, used: [bool; 3], width: usize, reference: bool) -> Result<[usize; 3]> {
+    let compressed = |wire: PartialWire, used: bool| if used { wire.checked_record_bytes(width, reference) } else { Ok(0) };
+    Ok([width.checked_mul(2).context("partial BF16 record overflow")?,
+        compressed(wide, used[1])?, compressed(wide.other(), used[2])?])
 }
 
 /// Region of every request row (0: BF16, 1: wide, 2: the other compressed format), computed by the coordinator
@@ -517,6 +546,11 @@ pub(crate) fn response_payload_bytes(header: &ExpertProtocolV2ResponseHeader) ->
 pub const EXPERT_PROTOCOL_V2_PARTIAL_REGION_ALIGN: usize = 256;
 
 impl PartialReplyPlan {
+    /// Which of the three regions any row uses.
+    pub fn used_regions(&self) -> [bool; 3] {
+        std::array::from_fn(|region| self.regions.contains(&(region as u8)))
+    }
+
     pub fn validate(&self, rows: usize) -> Result<()> {
         if self.regions.len() != rows {
             bail!("ExpertProtocolV2 partial plan has {} region bits for {rows} rows", self.regions.len());
@@ -535,16 +569,12 @@ impl PartialReplyPlan {
 
     /// `layout` for a request with or without `EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REFERENCE`:
     /// referenced compressed records include their gain; BF16 records never carry one, and a
-    /// non-empty plain NVFP4 region refuses the flag.
+    /// non-empty plain NVFP4 region refuses the flag, and a used region refuses a width its
+    /// codec does not write (`partial_region_records`).
     pub fn layout_with(&self, topk: usize, width: usize, reference: bool) -> Result<PartialReplyLayout> {
         self.validate(self.regions.len())?;
         anyhow::ensure!(topk > 0 && width > 0 && width % 32 == 0, "invalid partial reply geometry");
-        let compressed = |wire: PartialWire, region: u8| -> Result<usize> {
-            if reference && self.regions.contains(&region) { wire.reference_record_bytes(width) }
-            else { Ok(wire.record_bytes(width)) }
-        };
-        let records = [width.checked_mul(2).context("partial BF16 record overflow")?,
-            compressed(self.wide, 1)?, compressed(self.wide.other(), 2)?];
+        let records = partial_region_records(self.wide, self.used_regions(), width, reference)?;
         let mut offsets = [0; 3];
         let mut bytes = [0; 3];
         let mut total = 0usize;
