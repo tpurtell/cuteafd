@@ -20,7 +20,7 @@ pub(super) fn required(layout: cuteafd_core::GqaRowServingLayout) -> Vec<String>
     use FixedProgram::*;
     let arch = Qwen4Architecture::Moe;
     let mut names: Vec<_> = [HcPre, HcPostPre, HcPost, Head, Feedback, Shared, Add, Scores,
-        IndexExpand, PleFp8, GdnCommit, GdnCommit128, PleCommit, PleCommit128].into_iter()
+        AddPostNorm, HcNormed, RouterPartials, IndexExpand, PleFp8, GdnCommit, GdnCommit128, PleCommit, PleCommit128].into_iter()
         .map(|program| program.name(arch).to_owned()).collect();
     let prefix = prefix(arch);
     let record = layout.program_suffix();
@@ -65,6 +65,11 @@ pub(super) fn validate_abi(op: &str, spec: &ProgramSpec) -> Result<()> {
         // Fixed split-K router: FP32 partials in the step scratch (#552 stage 2).
         ("router_scores", None) => ("x w logits scratch", b"i", 4096),
         ("add", None) => ("a b out", b"i", 4096),
+        // #552 stage 3 (c1): the MoE output's add, post and norm, then the site's rest from `normed`.
+        ("add_post_norm", None) => ("a b residual inject norm out residual_out normed", b"i", 4096),
+        ("hc_normed", None) => ("normed inject w_di w_up y scratch", b"i", 4096),
+        // Decode router: the split-K parts alone, folded by the fused native select.
+        ("router_partials", None) => ("x w scratch", b"i", 4096),
         ("ple_fp8", None) => ("streams ids table scale w_kv norm_key norm_query norm_conv conv_w conv_state slots seq_first replay scratch", b"ii", 4096),
         ("ple_commit", None | Some(128)) => ("conv_state replay tables", b"i", cap.unwrap_or(64)),
         ("gdn_commit", None | Some(128)) => ("state conv_state replay tables", b"iii", cap.unwrap_or(64)),
@@ -166,7 +171,7 @@ mod tests {
             union.extend(selected_names);
         }
         assert_eq!(union, specs.keys().map(String::as_str).collect());
-        assert_eq!(union.len(), 46);
+        assert_eq!(union.len(), 49);
         Ok(())
     }
 

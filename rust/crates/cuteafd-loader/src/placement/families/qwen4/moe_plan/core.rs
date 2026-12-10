@@ -12,12 +12,12 @@ use std::{
 };
 
 pub(crate) const CORE_RECEIPT_SCHEMA_V2: &str = "qwen4moe.union-core-receipt.v2";
-pub(crate) const EXPECTED_CORE_PROGRAMS: usize = 46;
+pub(crate) const EXPECTED_CORE_PROGRAMS: usize = 49;
 pub(crate) const EXPECTED_BMS_CORE_PROGRAMS: usize = 10;
 pub(crate) const EXPECTED_RHT128_CORE_PROGRAMS: usize = 3;
 pub(crate) const EXPECTED_BMS_RHT128_CORE_PROGRAMS: usize =
     EXPECTED_CORE_PROGRAMS + EXPECTED_BMS_CORE_PROGRAMS + EXPECTED_RHT128_CORE_PROGRAMS;
-pub(crate) const LIVE_CORE_PROGRAMS: usize = 74;
+pub(crate) const LIVE_CORE_PROGRAMS: usize = 78;
 pub(crate) const LIVE_BMS_CORE_PROGRAMS: usize = LIVE_CORE_PROGRAMS + EXPECTED_BMS_CORE_PROGRAMS;
 pub(crate) const LIVE_BMS_RHT128_CORE_PROGRAMS: usize =
     LIVE_BMS_CORE_PROGRAMS + EXPECTED_RHT128_CORE_PROGRAMS;
@@ -43,6 +43,7 @@ pub(crate) const EXPECTED_BMS_CORE_NAMES: [&str; EXPECTED_BMS_CORE_PROGRAMS] = [
 
 pub(crate) const EXPECTED_CORE_NAMES: [&str; EXPECTED_CORE_PROGRAMS] = [
     "qwen4moe_add",
+    "qwen4moe_add_post_norm",
     "qwen4moe_attn_o_m128",
     "qwen4moe_attn_o_m4096",
     "qwen4moe_attn_o_m64",
@@ -59,6 +60,7 @@ pub(crate) const EXPECTED_CORE_NAMES: [&str; EXPECTED_CORE_PROGRAMS] = [
     "qwen4moe_gdn_m128",
     "qwen4moe_gdn_m4096",
     "qwen4moe_gdn_m64",
+    "qwen4moe_hc_normed",
     "qwen4moe_hc_post",
     "qwen4moe_hc_post_pre",
     "qwen4moe_hc_pre",
@@ -71,6 +73,7 @@ pub(crate) const EXPECTED_CORE_NAMES: [&str; EXPECTED_CORE_PROGRAMS] = [
     "qwen4moe_ple_commit",
     "qwen4moe_ple_commit_m128",
     "qwen4moe_ple_fp8",
+    "qwen4moe_router_partials",
     "qwen4moe_router_scores",
     "qwen4moe_shared",
     "qwen4moe_sparse_gqa_kv_fp8_m128",
@@ -94,7 +97,7 @@ const LIVE_CORE_SCHEMA: &str = "qwen4moe.union-core-receipt.v3";
 
 fn live_names(layout: GqaRowServingLayout, capacity: usize) -> BTreeSet<String> {
     let suffix = layout.program_suffix();
-    ["hc_pre".to_owned(), "hc_post_pre".into(), "hc_post".into(), "ple_fp8".into(), "index_expand".into(),
+    ["hc_pre".to_owned(), "hc_post_pre".into(), "hc_post".into(), "hc_normed".into(), "ple_fp8".into(), "index_expand".into(),
         format!("attn_post{suffix}"), format!("sparse_gqa{suffix}_m{capacity}"),
         format!("gdn_m{capacity}"), format!("attn_projection_m{capacity}"),
         format!("index_topk_m{capacity}"), format!("attn_o_m{capacity}")]
@@ -155,7 +158,7 @@ impl CorePrograms {
     /// Verified coordinator core objects loaded for one rank. Routed objects are independently bound.
     pub fn selected_names(&self, shape: &super::Shape) -> Result<BTreeSet<&str>> {
         ensure!(!shape.live_core || shape.graphs && self.live,
-            "Qwen4 MoE live decode requires decode graphs and a sealed 74-entry (or 84/87-entry BMS) v3 coordinator core");
+            "Qwen4 MoE live decode requires decode graphs and a sealed 78-entry (or 88/91-entry BMS) v3 coordinator core");
         let live = if shape.live_core {
             let capacity = crate::families::qwen4::decode_capacity(shape.decode_rows);
             let names = live_names(shape.kv_format, capacity);
@@ -407,6 +410,10 @@ impl CorePrograms {
             "router_scores".into(),
             "add".into(),
         ];
+        if !prefill {
+            // Decode's router parts and the c1 site rest (#552 stage 3).
+            names.extend(["router_partials".into(), "hc_normed".into()]);
+        }
         if head {
             names.push("head".into());
         }

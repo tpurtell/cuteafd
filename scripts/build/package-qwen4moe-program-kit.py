@@ -53,6 +53,7 @@ EXPECTED_ROUTED_PROGRAMS = len(WIDENED_GEOMETRIES)
 
 EXPECTED_CORE_NAMES: tuple[str, ...] = (
     "qwen4moe_add",
+    "qwen4moe_add_post_norm",
     "qwen4moe_attn_o_m128",
     "qwen4moe_attn_o_m4096",
     "qwen4moe_attn_o_m64",
@@ -69,6 +70,7 @@ EXPECTED_CORE_NAMES: tuple[str, ...] = (
     "qwen4moe_gdn_m128",
     "qwen4moe_gdn_m4096",
     "qwen4moe_gdn_m64",
+    "qwen4moe_hc_normed",
     "qwen4moe_hc_post",
     "qwen4moe_hc_post_pre",
     "qwen4moe_hc_pre",
@@ -81,6 +83,7 @@ EXPECTED_CORE_NAMES: tuple[str, ...] = (
     "qwen4moe_ple_commit",
     "qwen4moe_ple_commit_m128",
     "qwen4moe_ple_fp8",
+    "qwen4moe_router_partials",
     "qwen4moe_router_scores",
     "qwen4moe_shared",
     "qwen4moe_sparse_gqa_kv_fp8_m128",
@@ -124,7 +127,7 @@ BMS_RHT128_CORE_SET = BMS_CORE_SET | EXPECTED_RHT128_CORE_SET
 LIVE_KV_SUFFIXES = ("", "_kv_fp8", "_kv_i8", "_kv_i8_i4", "_kv_i4")
 LIVE_CORE_BASES = frozenset(
     f"qwen4moe_{op}" for op in (
-        "hc_pre", "hc_post_pre", "hc_post", "ple_fp8", "index_expand",
+        "hc_pre", "hc_post_pre", "hc_post", "hc_normed", "ple_fp8", "index_expand",
         *(f"attn_post{suffix}" for suffix in LIVE_KV_SUFFIXES),
         *(f"{op}_m{cap}" for cap in (64, 128) for op in ("gdn", "attn_projection", "index_topk", "attn_o")),
         *(f"sparse_gqa{suffix}_m{cap}" for cap in (64, 128) for suffix in LIVE_KV_SUFFIXES),
@@ -393,7 +396,7 @@ def validate_core_program(program: dict) -> dict:
 
 
 def bind_live_core(core_by_name: dict[str, dict], entries: list[dict]) -> None:
-    """Verify the 28 non-BMS decode twins against their exact programs and bind all 74 or 84 objects."""
+    """Verify the 29 non-BMS decode twins against their exact programs and bind all 78 or 88 objects."""
     records = {entry["name"]: entry for entry in entries if entry["name"] in core_by_name}
     for name, core in core_by_name.items():
         record = records[name]

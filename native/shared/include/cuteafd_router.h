@@ -55,6 +55,11 @@ int32_t cuteafd_router_select_live(float* logits,const float* bias,const int32_t
 // `route_scale`. experts <= 512, topk <= 16.
 int32_t cuteafd_router_select_softmax(const float* logits,uint32_t* ids,float* routing,int32_t rows,
     int32_t experts,int32_t topk,float route_scale,int32_t round_bf16,void* stream);
+// Qwen4 MoE decode: FoldScores of [splits = 4, part_rows, experts] FP32 split-K router partials
+// (summed in increasing order, rounded once to BF16) fused into cuteafd_router_select_softmax
+// (round_bf16 = 1); bit-identical to the two launches.
+int32_t cuteafd_router_fold_select_softmax(const float* partials,int32_t splits,int32_t part_rows,
+    uint32_t* ids,float* routing,int32_t rows,int32_t experts,int32_t topk,float route_scale,void* stream);
 int32_t cuteafd_router_select_softmax_live(const float* logits,uint32_t* ids,float* routing,int32_t rows,
     int32_t experts,int32_t topk,float route_scale,int32_t round_bf16,const uint32_t* live_rows_ptr,void* stream);
 // Group-limited sigmoid/sqrtsoftplus bias routing (DeepSeek-V3 noaux_tc / Ling):

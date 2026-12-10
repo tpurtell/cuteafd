@@ -65,6 +65,9 @@ fn record_arena_bytes(pages: usize, pool_pages: usize, kv_page_bytes: usize) -> 
 }
 
 /// Rows of the decode-shaped programs (`_m64`).
+/// Parts of the Qwen4 MoE split-K router that `router_partials` writes and the fused
+/// decode select folds; `programs.rs` pins it to the program geometry (#552 stage 3).
+pub(crate) const ROUTER_SPLITS: usize = 4;
 pub(crate) const DECODE_ROWS: usize = cuteafd_loader::families::qwen4::VERIFY_ROWS;
 use cuteafd_loader::serving_capacity::qwen_graphs::{QwenGraphShapeKey, QWEN_MIN_PAGE_STRIDE};
 /// FP8 decode projection and head span capacity (matches fork `FP8_DECODE_ROWS`).
@@ -1197,6 +1200,9 @@ impl Allocator {
 struct Workspace<'a> {
     ple_program: Option<&'static str>,
     rows: usize,
+    /// Decode/verify (fixed `decode_rows` extent) rather than prefill: the
+    /// phase picks per-step kernels, never the live row count.
+    decode: bool,
     slot_rows: usize,
     row_offset: Cell<usize>,
     position: Cell<usize>,
@@ -1239,6 +1245,9 @@ struct Workspace<'a> {
     logit_offset: Cell<usize>,
     /// Terminal target rows retained until the span's canonical MTP hand-off.
     terminal_streams: Option<Dev<'a>>,
+    /// Qwen4 MoE decode: the next attention site's normed streams, written by
+    /// `add_post_norm` with the MoE output and read by `hc_normed` (#552 stage 3).
+    normed: Option<Dev<'a>>,
     terminal_valid: Cell<bool>,
     router_logits: Dev<'a>,
     route_ids: Dev<'a>,
@@ -1317,7 +1326,11 @@ fn workspace_scratch_programs(
     let namespace = prefix(arch);
     let mut names: Vec<_> = [FixedProgram::HcPre, FixedProgram::HcPostPre, FixedProgram::Head,
         FixedProgram::Shared, FixedProgram::Feedback].into_iter().map(|program| program.name(arch).to_owned()).collect();
-    if arch == Qwen4Architecture::Moe { names.push(FixedProgram::Scores.name(arch).to_owned()); }
+    if arch == Qwen4Architecture::Moe {
+        names.push(FixedProgram::Scores.name(arch).to_owned());
+        // Decode's router parts and c1 site rest share these scratch extents (#552 stage 3).
+        if decode { names.extend([FixedProgram::RouterPartials, FixedProgram::HcNormed].map(|p| p.name(arch).to_owned())); }
+    }
     ensure!(!mtp_only || ple.is_none(), "MTP-only prefill workspace must omit PLE gather storage");
     let ple_program = match (arch, ple) {
         (Qwen4Architecture::FlashNext, Some(ple)) => Some(cuteafd_loader::families::qwen4::flash_ple_program(ple.fp8, decode)),
@@ -1426,7 +1439,7 @@ impl<'a> WorkspaceFactory<'a, '_> {
         let head_workspace = self.alloc(VOCABULARY_HEAD_WORKSPACE)?;
         let (topk, heads, hd) = (self.cfg.topk, self.cfg.heads, self.cfg.head_dim);
         Ok(Workspace {
-            ple_program, rows: t, slot_rows: span, row_offset: Cell::new(0), position: Cell::new(0), units: Cell::new(false),
+            ple_program, rows: t, decode, slot_rows: span, row_offset: Cell::new(0), position: Cell::new(0), units: Cell::new(false),
             streams: [self.alloc(span * HC * h * 2)?, self.alloc(span * HC * h * 2)?],
             inject: self.alloc(span * HC * 2)?,
             x: self.alloc(span * h * 2)?,
@@ -1478,6 +1491,8 @@ impl<'a> WorkspaceFactory<'a, '_> {
             logits: self.alloc(logit_rows * self.cfg.vocab_size * 4)?,
             logit_rows, logit_offset: Cell::new(0),
             terminal_streams: (terminal_rows > 0).then(|| self.alloc(terminal_rows * HC * h * 2)).transpose()?,
+            normed: (decode && self.cfg.architecture == Qwen4Architecture::Moe)
+                .then(|| self.alloc(t * HC * h * 2)).transpose()?,
             terminal_valid: Cell::new(false),
             router_logits: self.alloc(t * self.cfg.experts * 4)?,
             route_ids: self.alloc(t * topk * 4)?,
@@ -4706,6 +4721,10 @@ impl<'a> Qwen4Engine<'a> {
             }
             // Fixed-row segments of resident whole-expert layers capture their MoE block too.
             let moe_inside = index < layers.len() && !key.live && self.moe_capturable(index);
+            // MoE output straight into the next attention site's norm (#552 stage 3 c1).
+            let fused_in = index > 0 && index < layers.len() && self.post_norm_fused(w, index - 1, layers.len());
+            let fused_out = index < layers.len() && self.post_norm_fused(w, index, layers.len());
+            let next_start = start ^ usize::from(index == 0);
             let segment = || -> Result<()> {
                 let rows = if index == layers.len() && (!head || key.live) { rows } else { Scalar::I32(key.rows as i32) };
                 let mut c = start;
@@ -4729,6 +4748,8 @@ impl<'a> Qwen4Engine<'a> {
                 } else if self.cfg.ple_layers.contains(&index) {
                     self.post(w, &mut c, rows)?;
                     self.enter(w, &mut c, None, layer, index, rows, spec)?;
+                } else if fused_in {
+                    self.enter_normed(w, &mut c, layer, index, rows)?;
                 } else {
                     self.enter(w, &mut c, Some(()), layer, index, rows, spec)?;
                 }
@@ -4739,7 +4760,11 @@ impl<'a> Qwen4Engine<'a> {
                 self.post_pre(w, c, layer, "mlp", rows)?;
                 if moe_inside {
                     self.moe_front(w, index, layer, t, rows)?;
-                    self.moe_experts(w, index, t, rows, true)?;
+                    if fused_out {
+                        self.moe_experts_post_norm(w, index, t, rows, next_start, &layers[index + 1])?;
+                    } else {
+                        self.moe_experts(w, index, t, rows, true)?;
+                    }
                 }
                 // Otherwise the routed experts run between segments (and outside capture).
                 Ok(())
@@ -4749,7 +4774,11 @@ impl<'a> Qwen4Engine<'a> {
             if index < layers.len() {
                 if !moe_inside {
                     self.moe_front(w, index, &layers[index], t, rows)?;
-                    self.moe_experts(w, index, t, rows, true)?;
+                    if fused_out {
+                        self.moe_experts_post_norm(w, index, t, rows, next_start, &layers[index + 1])?;
+                    } else {
+                        self.moe_experts(w, index, t, rows, true)?;
+                    }
                 }
                 crate::shared::console::layer_mark(index);
             }
@@ -4912,6 +4941,56 @@ impl<'a> Qwen4Engine<'a> {
             ("w_up", up), ("y", w.live(&w.x, self.cfg.hidden * 2)), ("inject", w.live(&w.inject, HC * 2)), ("scratch", w.scratch.buffer.ptr)],
             &[rows])?;
         self.tap_entry(w, index, count as usize)
+    }
+
+    /// `enter` of a layer whose previous MoE output already ran `add_post_norm`
+    /// ([`Self::post_norm_fused`]): the site's down/gate/up/mix from `normed`.
+    fn enter_normed(&self, w: &Workspace<'_>, cur: &mut usize, layer: &Qwen4Layer<'_>, index: usize, rows: Scalar)
+        -> Result<()> {
+        let [_, di, up] = Self::site(layer, "attn")?;
+        let Scalar::I32(count) = rows else { anyhow::bail!("Qwen layer entry rows are not I32") };
+        let normed = w.normed.as_ref().context("Qwen decode workspace has no normed streams")?;
+        self.run(FixedProgram::HcNormed.name(self.cfg.architecture), &[("normed", w.live(normed, HC * self.cfg.hidden * 2)),
+            ("inject", w.live(&w.inject, HC * 2)), ("w_di", di), ("w_up", up), ("y", w.live(&w.x, self.cfg.hidden * 2)),
+            ("scratch", w.scratch.buffer.ptr)], &[rows])?;
+        *cur ^= 1;
+        self.tap_entry(w, index, count as usize)
+    }
+
+    /// #552 stage 3 (c1): layer `index`'s MoE output is added (routed + shared), posted into
+    /// the streams and normed for layer `index + 1`'s attention site in one launch, and that
+    /// site then runs `hc_normed`. Static per topology and phase (decode workspaces with a
+    /// normed plane), never per row count; the MoE side and the next entry both ask this.
+    fn post_norm_fused(&self, w: &Workspace<'_>, index: usize, layers: usize) -> bool {
+        w.normed.is_some() && index + 1 < layers && index + 1 < self.cfg.layers
+            && !self.cfg.ple_layers.contains(&(index + 1))
+            && matches!(self.experts.as_ref(), Some(Experts::Hybrid(experts)) if experts.local_layer(index)
+                && matches!(experts.local.as_ref(), Some(LocalRouted::Whole(whole)) if whole.routed_bf16()))
+    }
+
+    /// [`Self::moe_experts`] of a [`Self::post_norm_fused`] layer: the routed experts without the
+    /// backend's shared add, then `add_post_norm` into layer `next`'s attention site (streams
+    /// `cur` into `cur ^ 1`, `normed`). `delta` is written too, exactly as the add would.
+    fn moe_experts_post_norm(&self, w: &Workspace<'_>, index: usize, t: usize, rows: Scalar, cur: usize,
+        next: &Qwen4Layer<'_>) -> Result<()> {
+        let h = self.cfg.hidden;
+        let Some(Experts::Hybrid(experts)) = self.experts.as_ref() else { anyhow::bail!("Qwen fused post-norm needs resident experts") };
+        let local = experts.local.as_ref().context("Qwen resident layer has no owner")?;
+        let LocalRouted::Whole(whole) = local else { anyhow::bail!("Qwen fused post-norm needs whole experts") };
+        let normed = w.normed.as_ref().context("Qwen decode workspace has no normed streams")?;
+        self.exchange_window(index, true, true)?;
+        let input = if local.wire() { crate::shared::experts::rtx::ExpertInput::Fp8K32(w.wire.buffer.ptr) }
+            else { crate::shared::experts::rtx::ExpertInput::Bf16(w.live(&w.x, h * 2)) };
+        let routes = crate::shared::experts::rtx::Routes { ids: w.route_ids.buffer.ptr, weights: w.route_weights.buffer.ptr };
+        // SAFETY: owner-local operands persist; add_post_norm consumes the routed rows in stream
+        // order before another layer can reuse the backend output.
+        let routed = unsafe { whole.enqueue_routed(index, t, input, routes, self.execution_stream(),
+            &mut || crate::shared::decode_graph::fatal_drain(self.shutdown_submission(), "Qwen whole abort"))? };
+        let [norm, _, _] = Self::site(next, "attn")?;
+        self.run(FixedProgram::AddPostNorm.name(self.cfg.architecture), &[("a", routed.ptr), ("b", w.live(&w.shared, h * 2)),
+            ("residual", w.live(&w.streams[cur], HC * h * 2)), ("inject", w.live(&w.inject, HC * 2)), ("norm", norm),
+            ("out", w.live(&w.delta, h * 2)), ("residual_out", w.live(&w.streams[cur ^ 1], HC * h * 2)),
+            ("normed", w.live(normed, HC * h * 2))], &[rows])
     }
 
     /// The drafter's tap of layer `index - 1`: the hidden state layer `index` reads, its
@@ -5167,13 +5246,29 @@ impl<'a> Qwen4Engine<'a> {
             "layer {index} needs routed experts: pass --local-experts, Spark --peers or --shared-only"))?;
         let scores = [("x", w.live(&w.x, self.cfg.hidden * 2)), ("w", layer.ptr("gate")?),
             ("logits", w.router_logits.buffer.ptr), ("scratch", w.scratch.buffer.ptr)];
-        // Qwen4 MoE's split-K router folds FP32 partials from the step scratch; Flash Next's takes none.
-        let scores = if self.cfg.architecture == Qwen4Architecture::Moe { &scores[..] } else { &scores[..3] };
-        self.run(FixedProgram::Scores.name(self.cfg.architecture), scores, &[rows])?;
-        // SAFETY: logits and route outputs are live buffers of `t` rows.
-        unsafe {
-            self.library.router_select_softmax(w.router_logits.buffer.ptr, w.route_ids.buffer.ptr,
-                w.route_weights.buffer.ptr, t, self.cfg.experts, self.cfg.topk, 1.0, true, self.execution_stream())?;
+        // Decode/verify workspaces (64- or 128-row extents): the split-K router parts alone, then
+        // the block select folds them (FoldScores) in the same launch. Prefill keeps router_scores
+        // and the plain block select. Chosen by phase, never by rows.
+        if self.cfg.architecture == Qwen4Architecture::Moe && w.decode {
+            self.run(FixedProgram::RouterPartials.name(self.cfg.architecture),
+                &[scores[0], scores[1], scores[3]], &[rows])?;
+            let Scalar::I32(part_rows) = rows else { anyhow::bail!("Qwen router rows are not I32") };
+            // SAFETY: the parts ([ROUTER_SPLITS, part_rows, experts] FP32 at scratch + 0) and the
+            // route outputs are live buffers on this stream.
+            unsafe {
+                self.library.router_fold_select_softmax(w.scratch.buffer.ptr, ROUTER_SPLITS,
+                    usize::try_from(part_rows)?, w.route_ids.buffer.ptr, w.route_weights.buffer.ptr, t,
+                    self.cfg.experts, self.cfg.topk, 1.0, self.execution_stream())?;
+            }
+        } else {
+            // Qwen4 MoE's split-K router folds FP32 partials from the step scratch; Flash Next's takes none.
+            let scores = if self.cfg.architecture == Qwen4Architecture::Moe { &scores[..] } else { &scores[..3] };
+            self.run(FixedProgram::Scores.name(self.cfg.architecture), scores, &[rows])?;
+            // SAFETY: logits and route outputs are live buffers of `t` rows.
+            unsafe {
+                self.library.router_select_softmax(w.router_logits.buffer.ptr, w.route_ids.buffer.ptr,
+                    w.route_weights.buffer.ptr, t, self.cfg.experts, self.cfg.topk, 1.0, true, self.execution_stream())?;
+            }
         }
         if !self.spark_layer(index) { self.shared(w, layer, rows)?; }
         let wire = match experts {
@@ -7163,6 +7258,41 @@ mod verify_invariance_tests {
         assert!(decode_graphed.contains("let moe_inside = index < layers.len() && !key.live && self.moe_capturable(index);"));
         assert_eq!(decode_graphed.matches("self.moe_experts(w, index, t, rows, true)?;").count(), 2);
         assert!(decode_graphed.contains("if moe_inside {") && decode_graphed.contains("if !moe_inside {"));
+        // The router select kernel follows the workspace phase, not the batch row count.
+        let front = body.split_once("    fn moe_front(").unwrap().1
+            .split_once("    fn shared(").unwrap().0;
+        assert!(front.contains("if self.cfg.architecture == Qwen4Architecture::Moe && w.decode {"));
+        assert_eq!(front.matches("router_fold_select_softmax(").count(), 1);
+        assert_eq!(front.matches("router_select_softmax(").count(), 1);
+        assert!(front.find("FixedProgram::RouterPartials").unwrap() < front.find("router_fold_select_softmax(").unwrap());
+        for rows_branch in ["t <=", "t <", "t >", "rows <", "rows >", "DECODE_ROWS", "decode_rows"] {
+            assert!(!front.contains(rows_branch), "moe_front must not branch on row count: {rows_branch}");
+        }
+        assert!(body.contains("ple_program, rows: t, decode, slot_rows: span,"));
+        // c1: a layer's MoE output is posted and normed into the next site by topology and phase alone.
+        assert!(decode_graphed.contains("let fused_in = index > 0 && index < layers.len() && self.post_norm_fused(w, index - 1, layers.len());"));
+        assert!(decode_graphed.contains("let fused_out = index < layers.len() && self.post_norm_fused(w, index, layers.len());"));
+        assert!(decode_graphed.contains("let next_start = start ^ usize::from(index == 0);"));
+        assert_eq!(decode_graphed.matches("self.moe_experts_post_norm(w, index, t, rows, next_start, &layers[index + 1])?;").count(), 2);
+        assert!(decode_graphed.contains("} else if fused_in {\n                    self.enter_normed(w, &mut c, layer, index, rows)?;"));
+        let fused = body.split_once("    fn post_norm_fused(").unwrap().1
+            .split_once("    fn moe_experts_post_norm(").unwrap().0;
+        for rows_branch in ["rows", " t ", "t <", "DECODE_ROWS", "decode_rows"] {
+            assert!(!fused.contains(rows_branch), "post_norm_fused must not depend on row count: {rows_branch}");
+        }
+        // Review #1720: the fork programs allow in-place streams and `normed` at scratch + 0; the
+        // engine uses neither. add_post_norm writes the other stream plane and the placement-owned
+        // normed plane, and hc_normed reads that plane, never the step scratch.
+        let post_norm = body.split_once("    fn moe_experts_post_norm(").unwrap().1
+            .split_once("    /// The drafter's tap of layer").unwrap().0;
+        assert!(post_norm.contains("(\"residual\", w.live(&w.streams[cur], HC * h * 2))"));
+        assert!(post_norm.contains("(\"residual_out\", w.live(&w.streams[cur ^ 1], HC * h * 2))"));
+        assert!(post_norm.contains("(\"normed\", w.live(normed, HC * h * 2))"));
+        let entry = body.split_once("    fn enter_normed(").unwrap().1
+            .split_once("    fn post_norm_fused(").unwrap().0;
+        assert!(entry.contains("let normed = w.normed.as_ref()"));
+        assert!(entry.contains("(\"normed\", w.live(normed, HC * self.cfg.hidden * 2))"));
+        assert!(!post_norm.contains("scratch") && !entry.contains("(\"normed\", w.scratch"));
         let capturable = body.split_once("    fn moe_capturable(").unwrap().1
             .split_once("    /// A decode step as captured segments").unwrap().0;
         assert!(capturable.contains("emulated_exchange_us() == 0") && capturable.contains("LocalRouted::Whole(_)"));

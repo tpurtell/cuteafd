@@ -916,6 +916,10 @@ fn workspace_requests(cfg: &crate::families::qwen4::Qwen4Config, t: u64, slot_ro
         a(t * heads * hd * 2), a(t * heads * hd * 2), a(t * cfg.index_heads as u64 * 128 * 2), a(t * heads * hd * 2),
         a(t * blocks * 4), a(t * 2112 * 4), a(t * 4)];
     if !decode { activation.push(a(t * 4)); }
+    if decode && cfg.architecture == crate::families::qwen4::config::Qwen4Architecture::Moe {
+        // The next attention site's normed streams, `add_post_norm` to `hc_normed` (#552 stage 3).
+        activation.push(a(t * 4 * h * 2));
+    }
     if let Some(ring) = slot.ple_ring {
         activation.extend([a(t * ple_rows * 8), ring]);
     }

@@ -383,6 +383,28 @@ impl<'a> Whole<'a> {
         }
     }
 
+    /// Whether the backend leaves BF16 routed sums that [`Self::enqueue`] adds to the
+    /// shared output with one `bf16(routed + shared)` launch, so a caller may fuse that add.
+    pub(crate) fn routed_bf16(&self) -> bool { matches!(self.add, WholeCombine::Bf16(_)) }
+
+    /// [`Self::enqueue`] without the shared add: the backend's BF16 routed sums of
+    /// `rows` rows, which the caller adds as `bf16(routed + shared)` (#552 stage 3).
+    /// # Safety
+    /// As [`Self::enqueue`]; the returned rows stay valid on `stream` until the next
+    /// enqueue on this owner, and the caller consumes them before then.
+    pub(crate) unsafe fn enqueue_routed(&self, layer: usize, rows: usize, input: ExpertInput,
+        routes: Routes, stream: *mut c_void, abort: &mut dyn FnMut()) -> Result<CuteafdDeviceBuffer> {
+        ensure!(rows > 0 && rows <= self.max_rows && self.layers.binary_search(&layer).is_ok(),
+            "whole routed submission outside admitted extent");
+        ensure!(self.routed_bf16(), "whole routed sums are not BF16; use enqueue");
+        let bytes = rows.checked_mul(self.hidden).and_then(|count| count.checked_mul(2))
+            .context("whole routed output extent")?;
+        let mut backend = self.backend.try_borrow_mut()?;
+        // SAFETY: forwarded caller obligations; the caller's add consumes the output in stream order.
+        unsafe { backend.enqueue(layer, rows, input, routes, stream, abort)?; }
+        Ok(CuteafdDeviceBuffer { ptr: backend.output(), bytes, device_id: self.device, flags: 0 })
+    }
+
     /// # Safety
     /// Input, routes, shared and output are live on this device's serialized stream.
     /// Shared/output are disjoint from backend storage and retained through completion.
@@ -1518,6 +1540,22 @@ mod tests {
         let routes = Box::new(Backend(PartialDtype::F32, super::super::PartialLayout::Routes { topk: 8 }));
         assert!(Whole::bind(0, routes, 6144, 64, Ok).is_err());
         Ok(())
+    }
+
+    /// #552 stage 3 added `Whole::routed_bf16` / `Whole::enqueue_routed` for Qwen4 only: the new
+    /// entry issues the backend enqueue alone (no combine), GLM's whole lane never calls it, and
+    /// Qwen4 calls it once.
+    #[test]
+    fn whole_lane_routed_only_entry_has_no_combine_and_is_qwen4_only() {
+        let source = include_str!("pair.rs");
+        let body = |start: &str| source.split(start).nth(1).unwrap().split("\n    }\n").next().unwrap().to_string();
+        let routed = body("    pub(crate) unsafe fn enqueue_routed(&self,");
+        assert_eq!(routed.matches("backend.enqueue(").count(), 1);
+        assert!(!routed.contains("self.add") && !routed.contains(".launch(") && !routed.contains(".partial("));
+        let glm = include_str!("../../../families/glm5/engine/tp2.rs");
+        assert!(glm.contains("whole.enqueue(") && !glm.contains("enqueue_routed") && !glm.contains("routed_bf16"));
+        let qwen = include_str!("../../../families/qwen4/engine.rs");
+        assert_eq!(qwen.matches("whole.enqueue_routed(").count(), 1);
     }
 
     /// GLM's legacy pair keeps its exact behavior: rank 0 publishes routes only
