@@ -324,7 +324,7 @@ impl<'a> Weights<'a> {
                     },
                     config.capacity,
                     remaining,
-                    config.exl3_schedule,
+                    config.exl3_exports(weights.first().context("EXL3 worker has no resident weights")?.layout.codebook),
                     epilogue,
                     modules.take_exl3()?,
                     Exl3Worker::input_format(config.model_admission.as_ref())?,
@@ -940,15 +940,15 @@ pub(super) fn load_exl3<'a>(
         })?
     } else {
         let exl3_directory = config.exl3_directory(catalog)?;
-        Exl3Worker::validate_exports(&exl3_directory, config.capacity, config.rank,
-            config.exl3_schedule)?;
+        let exports = config.exl3_exports(catalog.exl3().context("EXL3 worker needs its catalog")?.codebook());
+        Exl3Worker::validate_exports(&exl3_directory, config.capacity, config.rank, exports)?;
         config.validate_exl3_residency(catalog, &exl3_directory)?;
 
         let epilogue = Exl3Epilogue::for_catalog(catalog);
         let input_format = Exl3Worker::input_format(config.model_admission.as_ref())?;
         let segments = Exl3Worker::segments_directory_for_input(&exl3_directory, epilogue, input_format);
         spark_execution_workspace(config, |capacity, _, staging_rows, extent| {
-            let device = Exl3Worker::plan_for_input(&exl3_directory, capacity, config.exl3_schedule, epilogue, input_format)
+            let device = Exl3Worker::plan_for_input(&exl3_directory, capacity, exports, epilogue, input_format)
                 .context("EXL3 checkpoint requires matching native AOT artifacts; set --exl3-aot-dir for a custom export")?;
             let staging = (staging_rows as usize).checked_mul(cuteafd_core::expert_geometry().topk as usize * 8)
                 .context("EXL3 route staging overflow")?;
@@ -983,6 +983,7 @@ pub(super) fn load_exl3<'a>(
     tracing::info!(rank=config.rank, world=config.world, layer_ids=?config.resident_layers(catalog.routed_experts().layers)?,
         layer_count=plans.len(), resident_bytes=resident, workspace_bytes=workspace,
         device_budget_bytes=config.device_budget, schedule=config.exl3_schedule.name(),
+        fitq_prefill=%config.fitq_prefill,
         "EXL3 Spark residency plan");
     let staging = plans.iter().map(|p| p.device_staging_bytes).max().unwrap_or(0);
     let pinned = plans.iter().map(|p| p.pinned_host_bytes).max().unwrap_or(0);

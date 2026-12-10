@@ -58,14 +58,56 @@ impl Exl3Schedule {
     /// Packaged exports must match their variant's exact schedule identity.
     /// Standalone explicit directories retain the scheduled/default label check.
     pub(crate) fn check_export(self, root: &Path, capacity: u32) -> Result<()> {
+        Exl3Exports::from(self).check_export(root, capacity)
+    }
+}
+
+/// Which sibling of each capacity a Spark EXL3 worker runs: the decode schedule
+/// (`--exl3-schedule`, decode capacities 1 and 80) and the FITQ routed prefill
+/// activations (`--fitq-prefill`, capacities above 128 rows). The two never
+/// name the same capacity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Exl3Exports {
+    pub schedule: Exl3Schedule,
+    pub prefill: Exl3Prefill,
+}
+
+impl From<Exl3Schedule> for Exl3Exports {
+    fn from(schedule: Exl3Schedule) -> Self { Self { schedule, prefill: Exl3Prefill::A16 } }
+}
+
+impl Exl3Exports {
+    /// The export directory a capacity runs.
+    pub(crate) fn directory(self, root: &Path, capacity: u32) -> PathBuf {
+        if self.prefill.a8(capacity) { self.prefill.directory(root, capacity) }
+        else { self.schedule.directory(root, capacity) }
+    }
+
+    pub(crate) fn validate(self, row_policy: Exl3RowPolicy) -> Result<()> { self.schedule.validate(row_policy) }
+
+    /// The package's variant label of a capacity's export.
+    fn label(self, capacity: u32) -> Option<&'static str> {
+        if self.prefill.a8(capacity) { Some("a8") }
+        else { self.schedule.scheduled(capacity).then_some(self.schedule.name()) }
+    }
+
+    /// Packaged exports must match their variant's exact schedule identity and
+    /// carry the selected activations. Standalone explicit directories retain
+    /// the scheduled/default label check.
+    pub(crate) fn check_export(self, root: &Path, capacity: u32) -> Result<()> {
         #[derive(Deserialize)]
         struct Record {
             #[serde(default)]
             decode_schedule: Option<String>,
         }
         let directory = self.directory(root, capacity);
-        let meta: Record = serde_json::from_slice(&std::fs::read(directory.join("v41_exl3.json"))
-            .with_context(|| format!("EXL3 {} schedule export {}", self.name(), directory.display()))?)?;
+        let bytes = std::fs::read(directory.join("v41_exl3.json")).with_context(|| format!(
+            "EXL3 {} schedule export {}{}", self.schedule.name(), directory.display(),
+            if self.prefill.a8(capacity) { " (FITQ_PREFILL=int8 needs the FITQ WS A8 sibling; FITQ_PREFILL=exact keeps A16)" } else { "" }))?;
+        let meta: Record = serde_json::from_slice(&bytes)?;
+        self.prefill.check_export(capacity, &serde_json::from_slice(&bytes)?)
+            .with_context(|| directory.display().to_string())?;
+        let scheduled = self.schedule.scheduled(capacity);
         let package_root = root.parent().context("EXL3 layout directory has no package parent")?;
         let package_path = package_root.join("manifest.json");
         if package_path.try_exists()? {
@@ -88,21 +130,21 @@ impl Exl3Schedule {
             let mut variants = package.variants.iter().filter(|v| v.directory == relative);
             let variant = variants.next().with_context(|| format!("EXL3 package lacks variant {relative}"))?;
             ensure!(variants.next().is_none(), "duplicate EXL3 package variant {relative}");
-            let expected = self.scheduled(capacity).then_some(self.name());
-            ensure!(variant.schedule.as_deref() == expected
+            ensure!(variant.schedule.as_deref() == self.label(capacity)
                 && variant.decode_schedule == meta.decode_schedule
-                && (expected.is_none() || meta.decode_schedule.is_some()),
+                && (!scheduled || meta.decode_schedule.is_some()),
                 "EXL3 export {} differs from its packaged decode schedule", directory.display());
         } else {
-            ensure!(meta.decode_schedule.is_some() == self.scheduled(capacity),
+            ensure!(meta.decode_schedule.is_some() == scheduled,
                 "EXL3 export {} does not carry the {} decode schedule", directory.display(),
-                if self.scheduled(capacity) { self.name() } else { "default" });
+                if scheduled { self.schedule.name() } else { "default" });
         }
         Ok(())
     }
 }
 
-/// Routed FITQ prefill activations of the RTX EXL3 exports (`FITQ_PREFILL`, #491).
+/// Routed FITQ prefill activations of the EXL3 exports (`FITQ_PREFILL`, #491, #587):
+/// the RTX TP2 ranks, the 1-RTX whole layer and the Spark workers share the rule.
 /// `A8` runs the `m<capacity>-a8` FITQ WS A8 fused direct-reduce siblings of the
 /// prefill capacities (above [`Self::DECODE_ROWS`]); decode and verify steps never
 /// exceed those rows, so they always run the A16 exports.
@@ -115,7 +157,7 @@ pub(crate) enum Exl3Prefill {
 
 impl Exl3Prefill {
     /// The widest decode or verify step (`--decode-rows 128`), the last A16 capacity.
-    pub(crate) const DECODE_ROWS: u32 = 128;
+    pub(crate) const DECODE_ROWS: u32 = cuteafd_loader::plan::fitq_prefill::ROUTED_DECODE_ROWS;
 
     /// `int8` selects A8 for FITQ checkpoints; other codebooks have no A8 export.
     pub(crate) fn for_checkpoint(policy: cuteafd_loader::plan::fitq_prefill::Policy,
@@ -123,7 +165,7 @@ impl Exl3Prefill {
         if policy.routed() && codebook == cuteafd_loader::Exl3Codebook::Fitq { Self::A8 } else { Self::A16 }
     }
 
-    fn a8(self, capacity: u32) -> bool { self == Self::A8 && capacity > Self::DECODE_ROWS }
+    pub(crate) fn a8(self, capacity: u32) -> bool { self == Self::A8 && capacity > Self::DECODE_ROWS }
 
     /// The export directory a capacity runs.
     pub(crate) fn directory(self, root: &Path, capacity: u32) -> PathBuf {
@@ -369,8 +411,9 @@ impl Manifest {
             (Some("a8"), Some(contract)) => {
                 ensure!(self.codebook()? == cuteafd_loader::Exl3Codebook::Fitq && !self.direct
                     && !self.row_addresses && !self.wire_input()? && self.bits.len() == 2
-                    && self.bits.iter().all(|bits| matches!(bits, 4 | 6)) && self.output_dtype == "fp32",
-                    "FITQ WS A8 export must be a packed-route BF16-input FITQ T4/T6 program with FP32 sums");
+                    && self.bits.iter().all(|bits| matches!(bits, 4 | 6))
+                    && matches!(self.output_dtype.as_str(), "fp32" | "bf16"),
+                    "FITQ WS A8 export must be a packed-route BF16-input FITQ T4/T6 program with FP32 or BF16 sums");
                 contract.validate(self.intermediate, self.buffers.get("workspace")
                     .filter(|buffer| buffer.allocation == "workspace")
                     .map(|buffer| (buffer.bytes, buffer.zero_on_create, buffer.dtype.as_str())))?;
@@ -1269,6 +1312,13 @@ impl<'a> Exl3Execution<'a> {
 
     pub(crate) fn group_rows(&self) -> usize { self.group_rows }
 
+    /// A FITQ WS A8 fused direct-reduce execution: it reduces every route into the
+    /// token output itself, so only the weighted-sum launch serves it (there are no
+    /// rotated FC2 rows for a partial or compressed-reply epilogue).
+    pub(crate) fn fitq_ws_a8(&self) -> bool {
+        self.layers.first().is_some_and(|layer| layer.core_output_slot.is_some())
+    }
+
     pub(crate) fn capacity(&self) -> usize {
         self.capacity
     }
@@ -1558,14 +1608,14 @@ mod tests {
                 std::fs::write(directory.join("v41_exl3.json"), serde_json::to_vec(&metadata)?)?;
             }
             super::super::worker::Exl3Worker::validate_planned_residency(
-                &worker, 16, Exl3Schedule::Default, &layout, geometry)?;
+                &worker, 16, Exl3Exports::default(), &layout, geometry)?;
             for capacity in &capacities {
                 let path = worker.join(format!("m{capacity}/v41_exl3.json"));
                 let mut changed = metadata.clone();
                 changed["hidden"] = serde_json::json!(128);
                 std::fs::write(&path, serde_json::to_vec(&changed)?)?;
                 assert!(super::super::worker::Exl3Worker::validate_planned_residency(
-                    &worker, 16, Exl3Schedule::Default, &layout, geometry).is_err(), "m{capacity}");
+                    &worker, 16, Exl3Exports::default(), &layout, geometry).is_err(), "m{capacity}");
                 std::fs::write(&path, serde_json::to_vec(&metadata)?)?;
             }
             for (field, value) in [("intermediate", serde_json::json!(256)),
@@ -1661,7 +1711,7 @@ mod tests {
         };
 
         let worker_err = super::super::worker::Exl3Worker::validate_planned_residency(
-            &mul1_spark_dir, 80, Exl3Schedule::Default, &mul1_residency, geometry,
+            &mul1_spark_dir, 80, Exl3Exports::default(), &mul1_residency, geometry,
         ).unwrap_err();
         let worker_msg = format!("{worker_err:#}");
         assert!(worker_msg.contains("EXL3 MUL1 routed-expert programs are not exported"), "{worker_msg}");
@@ -1670,7 +1720,7 @@ mod tests {
         assert!(worker_msg.contains("--codebook mul1"), "{worker_msg}");
 
         let plan_err = super::super::worker::Exl3Worker::plan(
-            &mul1_spark_dir, 80, Exl3Schedule::Default, Exl3Epilogue::Sum,
+            &mul1_spark_dir, 80, Exl3Exports::default(), Exl3Epilogue::Sum,
         ).unwrap_err();
         let plan_msg = format!("{plan_err:#}");
         assert!(plan_msg.contains("EXL3 MUL1 routed-expert programs are not exported"), "{plan_msg}");

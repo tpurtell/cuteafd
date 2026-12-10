@@ -1,7 +1,7 @@
 //! Spark request adapter: preserve the compact BF16 wire response and write
 //! directly into registered send storage when the transport permits it.
 use super::{
-    execution::{Exl3Epilogue, Exl3Execution, Exl3InputFormat, Exl3Modules, Exl3ReductionPlan, Exl3RowPolicy, Exl3Schedule, Exl3Workspace},
+    execution::{Exl3Epilogue, Exl3Execution, Exl3Exports, Exl3InputFormat, Exl3Modules, Exl3ReductionPlan, Exl3RowPolicy, Exl3Workspace},
     Exl3Weights,
 };
 use crate::shared::experts::execution::HostExpertExchange;
@@ -231,22 +231,22 @@ impl<'a> Exl3Worker<'a> {
 
     /// Validate every capacity before allocating or reading resident weights,
     /// including that each export carries the requested decode schedule.
-    pub(crate) fn validate_exports(directory: &Path, capacity: u32, rank: usize, schedule: Exl3Schedule)
+    pub(crate) fn validate_exports(directory: &Path, capacity: u32, rank: usize, exports: Exl3Exports)
         -> Result<()> {
         ensure!(rank < 8, "EXL3 worker rank must be 0..7");
-        schedule.validate(Exl3RowPolicy::active())?;
+        exports.validate(Exl3RowPolicy::active())?;
         for c in Self::capacities(capacity)? {
-            schedule.check_export(directory, c)?;
-            Exl3Execution::validate_artifact(&schedule.directory(directory, c))?;
+            exports.check_export(directory, c)?;
+            Exl3Execution::validate_artifact(&exports.directory(directory, c))?;
         }
         Ok(())
     }
 
     pub(crate) fn validate_planned_residency(directory: &Path, capacity: u32,
-        schedule: Exl3Schedule, layout: &cuteafd_loader::V41Exl3Residency,
+        exports: Exl3Exports, layout: &cuteafd_loader::V41Exl3Residency,
         geometry: cuteafd_core::ExpertGeometry) -> Result<()> {
         for c in Self::capacities(capacity)? {
-            Exl3Execution::validate_planned_residency(&schedule.directory(directory, c), layout, geometry)?;
+            Exl3Execution::validate_planned_residency(&exports.directory(directory, c), layout, geometry)?;
         }
         Ok(())
     }
@@ -279,15 +279,15 @@ impl<'a> Exl3Worker<'a> {
         cuteafd_core::expert_geometry().topk as usize
     }
 
-    pub(crate) fn plan(directory: &Path, capacity: u32, schedule: Exl3Schedule,
+    pub(crate) fn plan(directory: &Path, capacity: u32, exports: Exl3Exports,
         epilogue: Exl3Epilogue) -> Result<usize> {
-        Self::plan_for_input(directory, capacity, schedule, epilogue, Exl3InputFormat::Fp8K32)
+        Self::plan_for_input(directory, capacity, exports, epilogue, Exl3InputFormat::Fp8K32)
     }
 
-    pub(crate) fn plan_for_input(directory: &Path, capacity: u32, schedule: Exl3Schedule,
+    pub(crate) fn plan_for_input(directory: &Path, capacity: u32, exports: Exl3Exports,
         epilogue: Exl3Epilogue, format: Exl3InputFormat) -> Result<usize> {
         let directories: Vec<_> = Self::capacities(capacity)?.into_iter()
-            .map(|c| schedule.directory(directory, c)).collect();
+            .map(|c| exports.directory(directory, c)).collect();
         Exl3ReductionPlan::new(&directories)?;
         Exl3Workspace::plan(&directories, format, epilogue)?
             .checked_add(capacity as usize * (Self::wire_row_bytes(format) + Self::topk() * 8))
@@ -334,22 +334,22 @@ impl<'a> Exl3Worker<'a> {
         directory: &Path,
         capacity: u32,
         available_bytes: usize,
-        schedule: Exl3Schedule,
+        exports: Exl3Exports,
         epilogue: Exl3Epilogue,
     ) -> Result<Self> {
-        Self::with_modules(library, weights, directory, capacity, available_bytes, schedule, epilogue, None, Exl3InputFormat::Fp8K32)
+        Self::with_modules(library, weights, directory, capacity, available_bytes, exports, epilogue, None, Exl3InputFormat::Fp8K32)
     }
 
     pub(crate) fn with_modules(
         library: &'a NativeLibrary, weights: Rc<Vec<Exl3Weights<'a>>>, directory: &Path,
-        capacity: u32, available_bytes: usize, schedule: Exl3Schedule, epilogue: Exl3Epilogue,
+        capacity: u32, available_bytes: usize, exports: Exl3Exports, epilogue: Exl3Epilogue,
         modules: Option<Vec<Exl3Modules<'a>>>,
         input_format: Exl3InputFormat,
     ) -> Result<Self> {
         let first = weights.first().context("EXL3 worker has no layers")?;
         let layer_ids = Self::resident_layers(weights.iter().map(|weight| &weight.layout))?;
         let rank = first.layout.rank;
-        let budget = Self::plan_for_input(directory, capacity, schedule, epilogue, input_format)?;
+        let budget = Self::plan_for_input(directory, capacity, exports, epilogue, input_format)?;
         ensure!(
             budget <= available_bytes,
             "EXL3 worker workspace exceeds device budget"
@@ -357,7 +357,7 @@ impl<'a> Exl3Worker<'a> {
         let mut executions = Vec::new();
         let row_policy = Exl3RowPolicy::active();
         let capacities = Self::capacities(capacity)?;
-        let directories: Vec<_> = capacities.iter().map(|&c| schedule.directory(directory, c)).collect();
+        let directories: Vec<_> = capacities.iter().map(|&c| exports.directory(directory, c)).collect();
         let reduction_plan = Exl3ReductionPlan::new(&directories)?;
         let arena = Exl3Workspace::new(library, &directories, epilogue)?;
         let mut modules = modules.map(Vec::into_iter);
@@ -368,7 +368,7 @@ impl<'a> Exl3Worker<'a> {
             let module = match modules.as_mut() {
                 Some(modules) => modules.next().context("missing warmed EXL3 capacity")?,
                 // SAFETY: validated trusted packages on the current owner device.
-                None => unsafe { Exl3Modules::load(library, &schedule.directory(directory, c), input_format)? },
+                None => unsafe { Exl3Modules::load(library, &exports.directory(directory, c), input_format)? },
             };
             // SAFETY: this worker serializes all executions sharing the arena.
             let execution = unsafe {
@@ -780,6 +780,10 @@ impl<'a> Exl3Worker<'a> {
         let partial = request.partial_plan()?;
         let compressed = partial.is_none() && matches!(request.output_dtype(),
             ExpertV2Dtype::Fp8E4m3Ue8m0K32 | ExpertV2Dtype::Nvfp4E2m1Fp8E4m3);
+        // The fused direct-reduce writes the token sum itself: it leaves no rotated FC2 rows
+        // for a per-expert partial or a fused compressed reply.
+        ensure!(!execution.fitq_ws_a8() || (partial.is_none() && !compressed),
+            "FITQ routed int8 prefill replies BF16 sums only; set FITQ_PREFILL=exact for partial or compressed Spark replies");
         ensure!(request.output_dtype() != ExpertV2Dtype::F32 || destination.is_some(),
             "native FP32 reply requires a mapped output");
         ensure!(!compressed || destination.is_some(), "compressed replies require a mapped response slot");

@@ -1974,6 +1974,12 @@ fn admitted_expert_layers(cfg: &GlmNextConfig, assignments: &[cuteafd_loader::pl
     Ok(selected)
 }
 
+/// FITQ routed prefill activations of the whole-layer (1-RTX and onboarded) EXL3 package:
+/// the same `FITQ_PREFILL` rule as the TP2 ranks and the Spark workers (#587).
+fn whole_prefill(args: &EngineArgs, catalog: &cuteafd_loader::OfficialV41Catalog) -> crate::shared::experts::exl3::execution::Exl3Prefill {
+    catalog.exl3().map_or(crate::shared::experts::exl3::execution::Exl3Prefill::A16, |exl3| crate::shared::experts::exl3::execution::Exl3Prefill::for_checkpoint(args.fitq_prefill, exl3.codebook()))
+}
+
 fn admitted_whole_layers(cfg: &GlmNextConfig, assignments: &[cuteafd_loader::placement::LayerAssignment],
     gpus: usize, skip: bool) -> Result<Vec<Vec<usize>>> {
     ensure!((1..=2).contains(&gpus), "GLM Flash coordinator rank count");
@@ -2342,7 +2348,8 @@ impl Opened {
                     tp2_workspace = [crate::shared::experts::rtx::exl3::Exl3Tp2::workspace_bytes_for(&package,
                         self.cfg.hidden, args.expert_rows(), crate::shared::experts::exl3::execution::Exl3Prefill::for_checkpoint(args.fitq_prefill, exl3.codebook()))? as u64; 2];
                 }
-            } else { expert_workspace = admission::expert_workspace(catalog, Some(&args.manifest), args.expert_rows() as u64, 1)?; }
+            } else { expert_workspace = admission::expert_workspace_for(catalog, Some(&args.manifest), args.expert_rows() as u64, 1,
+                args.fitq_prefill)?; }
         }
         let sms = inventory.gpus[0].sms as usize;
         let draft_sms: Vec<_> = inventory.gpus.iter().map(|gpu| gpu.sms as u64).collect();
@@ -2889,7 +2896,7 @@ impl Opened {
                 let peak = usize::try_from(placement.expert_ranges.get(rank).context("whole expert arena")?.peak_bytes)?;
                 let selections = if catalog.exl3().is_some() {
                     let (selections, _) = crate::families::deepseek_v4::local::LocalExperts::exl3_selections(
-                        &args.native_lib, catalog, 0, selected, args.expert_rows(), peak)?
+                        &args.native_lib, catalog, 0, selected, args.expert_rows(), peak, whole_prefill(args, catalog))?
                         .context("GLM Flash whole EXL3 package")?;
                     ensure!(selections.len() == selected.len(), "GLM Flash admitted whole EXL3 inventory does not fit");
                     selections
@@ -3266,6 +3273,15 @@ impl Opened {
                 if let engine::Experts::LocalExl3(local) = &experts { local.ensure(local_layers[0], stream)?; }
                 engine.install_local(local_layers, experts)?;
             }
+            // The Spark workers run FITQ prefill units above 128 rows on the FITQ WS A8 fused
+            // direct-reduce (#587), which replies BF16 token sums: it has no rotated FC2 rows for
+            // the fused compressed reply. Refuse the combination here, before any unit is sent.
+            if spark && self.experts.as_ref().is_some_and(|catalog| whole_prefill(args, catalog)
+                == crate::shared::experts::exl3::execution::Exl3Prefill::A8) {
+                ensure!(cuteafd_core::spark_reply::requested().prefill(false) == cuteafd_core::SparkReplyFormat::Bf16,
+                    "SPARK_PREFILL_REPLY_FORMAT compresses Spark prefill replies, which FITQ routed int8 prefill \
+                     cannot produce; set FITQ_PREFILL=exact or leave the prefill reply format unset (BF16)");
+            }
             if spark || args.skip_experts {
                 let mut expert_args = args.clone();
                 expert_args.local_experts = false;
@@ -3486,7 +3502,7 @@ impl Opened {
             let resident = match pushed {
                 Some(pushed) => {
                     let (selections, _) = crate::families::deepseek_v4::local::LocalExperts::exl3_selections(
-                        &args.native_lib, catalog, 0, selected, args.expert_rows(), budget)?
+                        &args.native_lib, catalog, 0, selected, args.expert_rows(), budget, whole_prefill(args, catalog))?
                         .context("GLM Flash whole EXL3 package")?;
                     ensure!(selections.len() == selected.len(), "committed EXL3 inventory exceeds admission");
                     let weights = pushed.exl3()?;
@@ -3495,7 +3511,8 @@ impl Opened {
                             && weight.layout.world == 1 && weight.layout.rank == 0),
                         "committed GLM Flash whole EXL3 payload differs from solved inventory");
                     let local = crate::families::deepseek_v4::local::LocalExperts::from_exl3_weights(
-                        &self.library, &args.native_lib, catalog, &selections, weights, args.expert_rows())?
+                        &self.library, &args.native_lib, catalog, &selections, weights, args.expert_rows(),
+                        whole_prefill(args, catalog))?
                         .context("committed GLM Flash EXL3 backend is empty")?;
                     Some((selected.to_vec(), local))
                 }
@@ -3506,7 +3523,7 @@ impl Opened {
                 library: &self.library, native_lib: args.native_lib.clone(), catalog,
                 resident: std::cell::RefCell::new(resident), window: selected.len(),
                 layers: selected.to_vec(), max_rows: args.expert_rows(),
-                budget, loads: std::cell::RefCell::new(loads),
+                budget, prefill: whole_prefill(args, catalog), loads: std::cell::RefCell::new(loads),
             })));
         }
         let Some(peers) = args.peers.as_deref() else { return Ok(None) };

@@ -83,6 +83,7 @@ fn compare(exl3: bool) -> Result<()> {
             capacity,
             16_000_000_000,
             inputs[0].1.raw,
+            crate::shared::experts::exl3::execution::Exl3Prefill::A16,
         )?
         .context("TP1 reference not built")
     })?;

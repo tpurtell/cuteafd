@@ -646,7 +646,21 @@ pub use crate::placement::rtx_onboard::expert_costs;
 /// closed, never become zero scratch.
 pub fn expert_workspace(catalog: &crate::OfficialV41Catalog, manifest: Option<&std::path::Path>, rows: u64,
     tp: usize) -> anyhow::Result<u64> {
-    crate::placement::rtx_onboard::expert_workspace(catalog, manifest, rows, tp, "glmf")
+    expert_workspace_for(catalog, manifest, rows, tp, crate::plan::fitq_prefill::Policy::Exact)
+}
+
+/// [`expert_workspace`] under a launch's `FITQ_PREFILL`: a FITQ checkpoint with `int8`
+/// sizes the `m<capacity>-a8` routed prefill exports its lanes bind (whole layer and TP2).
+pub fn expert_workspace_for(catalog: &crate::OfficialV41Catalog, manifest: Option<&std::path::Path>, rows: u64,
+    tp: usize, fitq_prefill: crate::plan::fitq_prefill::Policy) -> anyhow::Result<u64> {
+    if catalog.exl3().is_none() {
+        return crate::placement::rtx_onboard::expert_workspace(catalog, manifest, rows, tp, "glmf");
+    }
+    anyhow::ensure!([1, 2].contains(&tp), "RTX experts need TP1 or TP2");
+    anyhow::ensure!((1..=4096).contains(&rows), "RTX expert capacity must be 1..=4096 rows");
+    crate::placement::rtx_onboard::exl3_workspace(catalog, manifest, rows, tp, fitq_prefill)?.into_iter()
+        .try_fold(0u64, |sum, (_, bytes)| sum.checked_add(bytes))
+        .ok_or_else(|| anyhow::anyhow!("RTX workspace sum overflow"))
 }
 
 /// Family-specific canonical selection and solved-home validation over the shared set.
