@@ -79,7 +79,7 @@ class GenerationIdentityContract(unittest.TestCase):
         manifest = (directory.parent / "SHA256SUMS").read_bytes()
         self.assertEqual(hashlib.sha256(manifest).hexdigest(),
                          "8b3c3f088dd01b1530c6696a8a2668da62d92a2026101b0b69de4aaaa9c6656b")
-        entries = {line.split()[-1]: line.split()[0] for line in manifest.decode().splitlines()}
+        entries = {str(Path(line.split()[-1])): line.split()[0] for line in manifest.decode().splitlines()}
         def load(name):
             raw = (directory / name).read_bytes()
             self.assertEqual(hashlib.sha256(raw).hexdigest(), entries["diagnostic/" + name])
