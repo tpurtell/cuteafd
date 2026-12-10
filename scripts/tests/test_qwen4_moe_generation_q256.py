@@ -168,13 +168,19 @@ class ActualVendorQ256(unittest.TestCase):
                             load("s6-cached-recurrent_returned.bin")])
         cls.index_data=load("s6-cached-logits.bin")
 
-    def run_actual_component(self, qlen,klen,heads,kvheads,dim,budget):
+    def run_actual_component(self, qlen,klen,heads,kvheads,dim,budget, native_strided=False):
         torch,vendor=self.torch,self.vendor
         qn=qlen*heads*dim;kn=klen*kvheads*dim
         self.assertLessEqual(qn+2*kn,self.data.numel())
-        q=self.data[:qn].reshape(1,heads,qlen,dim).to(torch.bfloat16)
-        k=self.data[qn:qn+kn].reshape(1,kvheads,klen,dim).to(torch.bfloat16)
-        v=self.data[qn+kn:qn+2*kn].reshape_as(k).to(torch.bfloat16)
+        def operand(data, h, n):
+            if native_strided:
+                return data.reshape(1,n,h,dim).transpose(1,2).to(torch.bfloat16)
+            return data.reshape(1,h,n,dim).to(torch.bfloat16)
+        q=operand(self.data[:qn],heads,qlen)
+        k=operand(self.data[qn:qn+kn],kvheads,klen)
+        v=operand(self.data[qn+kn:qn+2*kn],kvheads,klen)
+        if native_strided:
+            self.assertFalse(q.is_contiguous())
         # Actual native selector and mask builder, with genuine saved values
         # as component score operands (not a real attention trajectory).
         groups=(klen+3)//4
@@ -222,7 +228,7 @@ class ActualVendorQ256(unittest.TestCase):
         self.run_actual_component(257,257,16,2,256,2048)
 
     def test_real_saved_operand_native_sparse_non_square_mask(self):
-        self.run_actual_component(257,513,8,1,32,32)
+        self.run_actual_component(257,513,16,2,32,32,native_strided=True)
 
     def test_actual_vendor_interface_dispatch_scope_restore(self):
         # No model construction/forward; actual vendor get_interface used
