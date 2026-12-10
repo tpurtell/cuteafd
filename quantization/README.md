@@ -5,7 +5,7 @@ New quants are made by **MCQ** (`quantization/mcq/`): one streaming pipeline for
 - Writing a brief: [`docs/quantization/brief-template.md`](../docs/quantization/brief-template.md).
 - A new family: [`docs/quantization/adding-a-family.md`](../docs/quantization/adding-a-family.md). A new codebook: [`docs/quantization/adding-a-codebook.md`](../docs/quantization/adding-a-codebook.md).
 - Package format: [`docs/mc-checkpoints.md`](../docs/mc-checkpoints.md).
-- The legacy per-family pipelines and the V4.1 K3.25 tools that made the earlier published quants were deleted in #451. Each published quant's producing commit, fork pin, panel and receipts are in [`docs/quant-reproduction-pins.md`](../docs/quant-reproduction-pins.md); reproduce one from its pinned commit. What remains of them (`ergo/`, `hy4_flash/storage.py`, `kimi_k3/` storage) serves only `reply_ref.py --family ergo` until the MCQ Ergo adapter replaces it (#588).
+- The legacy per-family pipelines and the V4.1 K3.25 tools that made the earlier published quants were deleted in #451. Each published quant's producing commit, fork pin, panel and receipts are in [`docs/quant-reproduction-pins.md`](../docs/quant-reproduction-pins.md); reproduce one from its pinned commit. Ergo's reply-reference source pass now runs on the MCQ adapter `mcq/adapters/ergo.py` (#588), which encodes nothing.
 
 ## The recipe
 

@@ -256,13 +256,38 @@ def test_family_store_links_one_sidecar_per_source(tmp_path, snapshot):
         reply_ref.store_entry(store, SOURCE)
 
 
-def test_ergo_source_pass_and_its_legacy_remainder_still_import():
-    """``--family ergo`` runs the legacy Ergo source pass until item #588 replaces it with an MCQ adapter."""
-    import importlib
-    assert reply_ref.family_adapter("ergo").__module__ == "ergo.source_pass"
-    for name in ("ergo.dataflow", "ergo.forward", "ergo.prepare_corpus", "ergo.recipe", "ergo.routing",
-                 "hy4_flash.storage", "kimi_k3.core_k6.storage", "kimi_k3.uniform_k2.storage"):
-        importlib.import_module(name)
-    from ergo import recipe
-    # trellis I16 [8, 16, 64] + suh F16 [128] + svh F16 [256] + the mul1 marker I32 [].
-    assert recipe.TensorRole("core", (256, 128)).packed_bytes(4) == 16384 + 256 + 512 + 4
+def test_ergo_runs_on_the_mcq_adapter_and_the_legacy_pipeline_is_gone():
+    """``--family ergo`` loads ``mcq/adapters/ergo.py`` (#588); the legacy Ergo closure is deleted."""
+    import importlib.util
+    from mcq.adapters import ergo
+    assert reply_ref.family_adapter("ergo") is ergo.Adapter
+    for name in ("ergo", "hy4_flash", "kimi_k3", "inkling2"):
+        assert importlib.util.find_spec(name) is None, name
+    assert ergo.Adapter.heldout_length_witness.source_revision == ergo.SOURCE_REVISION
+
+
+def test_ergo_candidate_routes_against_brute_force():
+    """Rank 9-16 by the corrected score, each substituted for the weakest native slot (BF16 gain)."""
+    from types import SimpleNamespace
+    from mcq.adapters import ergo
+    generator = torch.Generator().manual_seed(5)
+    experts, top_k, tokens = 32, 8, 6
+    gate = SimpleNamespace(e_score_correction_bias=torch.randn(experts, generator=generator) * 0.1, top_k=top_k,
+                           routed_scaling_factor=2.5)
+    logits = torch.randn(tokens, experts, generator=generator)
+    ranking = logits.sigmoid() + gate.e_score_correction_bias
+    ids = ranking.topk(top_k, dim=1).indices[:, torch.randperm(top_k, generator=generator)]   # unsorted slots
+    kept = logits.clone()
+    near, gamma = ergo.candidates(gate, logits, ids, torch.bfloat16)
+    assert torch.equal(logits, kept) and near.dtype == torch.int32 and gamma.dtype == torch.float32
+    scores = logits.sigmoid()
+    for t in range(tokens):
+        native = ids[t].tolist()
+        order = sorted((e for e in range(experts) if e not in native), key=lambda e: -float(ranking[t, e]))
+        assert near[t].tolist() == order[:top_k]
+        weakest = min(native, key=lambda e: float(ranking[t, e]))
+        for rank, expert in enumerate(order[:top_k]):
+            total = sum(float(scores[t, e]) for e in native if e != weakest) + float(scores[t, expert])
+            expected = torch.tensor(float(scores[t, expert]) / total * gate.routed_scaling_factor)
+            assert float(gamma[t, rank]) == pytest.approx(float(expected.bfloat16()), rel=1e-2)
+
