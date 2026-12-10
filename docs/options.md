@@ -630,14 +630,15 @@ short-context `DsaPre` (`<= 2,048` tokens); long-context `DsaPreScored`
 (`> 2,048` tokens) captures lazily on first use while SWA, `DsaSparkPost`,
 local/TP2, `Tail`, and DFly2 sections stay prewarmed at every context length.
 SWA sections pad `swa_cu_seqlens` and `swa_seqlens` to `min(rows, CONCURRENCY)`,
-so every graph key depends only on exact width (no longer on sequence count). Every layout still charges the
-full-card (C1..C16, DFly2 on) working set measured before removing sequence
-count from SWA keys: initial donor pressure and the charged hard cap are
-1,314/1,550 MiB on 1 RTX, 1,472/1,704 and 1,460/1,692 MiB by rank on 2 RTX,
-1,266/1,474 MiB on 1 RTX with Sparks, and 1,704/1,760 and 1,608/1,660 MiB on
-2 RTX with Sparks (measured W1 1,420/1,340 MiB, growth 28/26 MiB; the earlier
-C1-only reserves of 192, 204/202 and 190 MiB evicted as many graphs as they
-captured from C5 up).
+so every graph key depends only on exact width (no longer on sequence count). Every layout charges its
+full-card (C1..C16, DFly2 on) working set, which is the startup prewarm arena:
+initial donor pressure and the charged hard cap are 942/946 MiB on 1 RTX
+(measured W1 784 MiB), 1,172/1,176 and 1,138/1,142 MiB by rank on 2 RTX (W1
+976/948 MiB), 918/922 MiB on 1 RTX with Sparks (W1 764 MiB with onboarding,
+658 MiB without), and 1,704/1,760 and 1,608/1,660 MiB on 2 RTX with Sparks
+(W1 1,420/1,340 MiB, growth 28/26 MiB, measured before the sequence count left
+the SWA keys). The 1 RTX and 2 RTX rows measured 0 captures, 0 evictions and 0
+eager runs over two C1..C16 passes.
 `GPU_GRAPH_RESERVE` overrides the hard cap; extra/cap overrides are not
 supported for working-set layouts. Donors are used only under pressure by default. `PREFILL_PACKING=exact` refuses at startup: Hy4
 attests no coordinator packed-route cap yet. Exact prefix restores preserve SWA ring banks, DSA
