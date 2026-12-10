@@ -1076,6 +1076,7 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
     } else {
         cfg.get("ATTENTION_PLACEMENT").filter(|v| !v.is_empty()).cloned().unwrap_or_else(|| args.attention_placement.clone())
     };
+    cuteafd_core::spark_reply::requested().require_family(family).map_err(anyhow::Error::msg)?;
     let kv = &mut args.kv;
     (|| -> Result<()> {
         match family {

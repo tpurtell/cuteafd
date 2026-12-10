@@ -2143,6 +2143,7 @@ fn native_post_selects_reply_wire_and_preserves_bf16_slot_geometry() -> Result<(
                     Bf16 => (0, 0),
                     Fp8 => (1, EXPERT_PROTOCOL_V2_FLAG_RESPONSE_FP8_E4M3_UE8M0_K32),
                     Nvfp4 => (2, EXPERT_PROTOCOL_V2_FLAG_RESPONSE_NVFP4_E2M1_FP8_E4M3),
+                    cuteafd_core::SparkReplyFormat::I8 => unreachable!("not a combined reply format"),
                 };
                 assert_eq!(posted.header.flags, flags, "{family} {selected} {sources:?}");
                 assert_eq!(backend.words.load(Counter::ReplyFormat(slot)), mode);

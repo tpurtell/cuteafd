@@ -435,19 +435,22 @@ pub enum PartialWire {
     /// Row-scaled NVFP4 (`cuteafd_core::nvfp4_row`): the NVFP4 record plus a 16-byte
     /// row scale (record `E/2 + E/16 + 16` bytes), for partials normalized after the reply.
     Nvfp4Row = 3,
+    /// K1 v1 per-64 `i8` groups (`cuteafd_core::i8_row`; record `E + E/32 + E/64` bytes).
+    I8 = 4,
 }
 
 impl PartialWire {
     pub fn from_u16(value: u16) -> Result<Self> {
-        match value { 1 => Ok(Self::Nvfp4), 2 => Ok(Self::Fp8), 3 => Ok(Self::Nvfp4Row),
-            other => bail!("ExpertProtocolV2 partial wide format {other} is not nvfp4 (1), fp8 (2) or row-scaled nvfp4 (3)") }
+        match value { 1 => Ok(Self::Nvfp4), 2 => Ok(Self::Fp8), 3 => Ok(Self::Nvfp4Row), 4 => Ok(Self::I8),
+            other => bail!("ExpertProtocolV2 partial wide format {other} is not nvfp4 (1), fp8 (2), row-scaled nvfp4 (3) or i8 (4)") }
     }
     pub fn other(self) -> Self {
-        match self { Self::Nvfp4 | Self::Nvfp4Row => Self::Fp8, Self::Fp8 => Self::Nvfp4 }
+        match self { Self::Nvfp4 | Self::Nvfp4Row | Self::I8 => Self::Fp8, Self::Fp8 => Self::Nvfp4 }
     }
     pub fn record_bytes(self, width: usize) -> usize {
         match self { Self::Nvfp4 => width / 2 + width / 16, Self::Fp8 => width + width / 32,
-            Self::Nvfp4Row => width / 2 + width / 16 + cuteafd_core::nvfp4_row::ROW_SCALE_BYTES }
+            Self::Nvfp4Row => width / 2 + width / 16 + cuteafd_core::nvfp4_row::ROW_SCALE_BYTES,
+            Self::I8 => width + width / 32 + width / 64 }
     }
 }
 

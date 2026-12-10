@@ -13,7 +13,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 AOT = ROOT / "python" / "tools" / "aot"
-FORMATS = ("bf16", "fp8", "nvfp4")
+FORMATS = ("bf16", "fp8", "nvfp4", "i8")
 
 
 @pytest.fixture()

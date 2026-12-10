@@ -37,6 +37,7 @@ impl Reply {
             SparkReplyFormat::Bf16 => (PartialWire::Nvfp4, 0),
             SparkReplyFormat::Nvfp4 => (PartialWire::Nvfp4Row, 1),
             SparkReplyFormat::Fp8 => (PartialWire::Fp8, 1),
+            SparkReplyFormat::I8 => (PartialWire::I8, 1),
         }
     }
 
@@ -214,6 +215,7 @@ mod tests {
         let formats = [
             SparkReplyFormat::Bf16,
             SparkReplyFormat::Nvfp4,
+            SparkReplyFormat::I8,
             SparkReplyFormat::Fp8,
         ];
         for prefill in formats {

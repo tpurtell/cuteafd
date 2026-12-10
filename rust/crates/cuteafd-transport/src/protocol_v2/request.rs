@@ -39,6 +39,7 @@ impl ExpertProtocolV2Request {
             cuteafd_core::SparkReplyFormat::Bf16 => 0,
             cuteafd_core::SparkReplyFormat::Fp8 => super::EXPERT_PROTOCOL_V2_FLAG_RESPONSE_FP8_E4M3_UE8M0_K32,
             cuteafd_core::SparkReplyFormat::Nvfp4 => EXPERT_PROTOCOL_V2_FLAG_RESPONSE_NVFP4_E2M1_FP8_E4M3,
+            cuteafd_core::SparkReplyFormat::I8 => anyhow::bail!("a combined Spark reply has no i8 format"),
         };
         self.validate()?;
         Ok(decision)

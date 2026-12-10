@@ -182,16 +182,19 @@ pub enum PartialFormat {
     Bf16,
     Nvfp4,
     Fp8,
+    /// K1 v1 per-64 `i8` groups (`cuteafd_core::i8_row`).
+    I8,
 }
 
 impl PartialFormat {
-    pub const ALL: [Self; 3] = [Self::Bf16, Self::Nvfp4, Self::Fp8];
+    pub const ALL: [Self; 4] = [Self::Bf16, Self::Nvfp4, Self::Fp8, Self::I8];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Bf16 => "bf16",
             Self::Nvfp4 => "nvfp4",
             Self::Fp8 => "fp8",
+            Self::I8 => "i8",
         }
     }
 
@@ -201,6 +204,7 @@ impl PartialFormat {
             Self::Bf16 => "bf16",
             Self::Nvfp4 => "nvfp4r",
             Self::Fp8 => "fp8",
+            Self::I8 => "i8",
         }
     }
 
@@ -209,6 +213,7 @@ impl PartialFormat {
             Self::Bf16 => HIDDEN * 2,
             Self::Nvfp4 => HIDDEN / 2 + HIDDEN / 16 + cuteafd_core::nvfp4_row::ROW_SCALE_BYTES,
             Self::Fp8 => HIDDEN + HIDDEN / 32,
+            Self::I8 => HIDDEN + HIDDEN / 32 + HIDDEN / 64,
         }
     }
 
@@ -217,6 +222,7 @@ impl PartialFormat {
             SparkReplyFormat::Bf16 => Ok(Self::Bf16),
             SparkReplyFormat::Nvfp4 => Ok(Self::Nvfp4),
             SparkReplyFormat::Fp8 => Ok(Self::Fp8),
+            SparkReplyFormat::I8 => Ok(Self::I8),
         }
     }
 }
@@ -613,10 +619,11 @@ pub struct Mxfp4Partials<'a> {
 
 impl<'a> Mxfp4Partials<'a> {
     /// The tiled MXFP4 epilogue stores each tile as it finishes, before the row maximum
-    /// that the row-scaled NVFP4 record needs is known. MXFP4 experts reply in BF16 or FP8.
+    /// that the row-scaled NVFP4 record needs is known, and holds no whole group of 64 for
+    /// the `i8` record. MXFP4 experts reply in BF16 or FP8.
     pub fn require_writable(output: PartialFormat) -> Result<()> {
-        ensure!(output != PartialFormat::Nvfp4,
-            "Ergo MXFP4 experts have no NVFP4 partial reply; use SPARK_PREFILL_REPLY_FORMAT=fp8 or bf16");
+        ensure!(!matches!(output, PartialFormat::Nvfp4 | PartialFormat::I8),
+            "Ergo MXFP4 experts have no {} partial reply; use SPARK_PREFILL_REPLY_FORMAT=fp8 or bf16", output.label());
         Ok(())
     }
 
@@ -1992,6 +1999,7 @@ fn parse_partial_format(record: &str) -> Result<PartialFormat> {
         "bf16" => Ok(PartialFormat::Bf16),
         "nvfp4r" => Ok(PartialFormat::Nvfp4),
         "fp8" => Ok(PartialFormat::Fp8),
+        "i8" => Ok(PartialFormat::I8),
         other => anyhow::bail!("unsupported Ergo partial record {other}"),
     }
 }
@@ -2420,7 +2428,10 @@ mod tests {
         assert!(Mxfp4Partials::validate_manifest(&spec, 704, Mxfp4InputFormat::Fp8, PartialFormat::Fp8, cap).is_err());
         // The tiled epilogue cannot write the row-scaled NVFP4 record.
         let refused = Mxfp4Partials::validate_manifest(&spec, width, Mxfp4InputFormat::Fp8, PartialFormat::Nvfp4, cap);
-        assert!(refused.unwrap_err().to_string().contains("no NVFP4 partial reply"));
+        assert!(refused.unwrap_err().to_string().contains("no nvfp4 partial reply"));
+        let refused = Mxfp4Partials::validate_manifest(&spec, width, Mxfp4InputFormat::Fp8, PartialFormat::I8, cap);
+        assert!(refused.unwrap_err().to_string().contains("no i8 partial reply"));
+        assert_eq!((PartialFormat::I8.row_bytes(), PartialFormat::I8.record()), (8576, "i8"));
         assert_eq!((PartialFormat::Nvfp4.row_bytes(), PartialFormat::Nvfp4.record()), (4624, "nvfp4r"));
 
         // down_scale has width/32 = 21 columns (odd), so its row stride is 1-byte aligned.

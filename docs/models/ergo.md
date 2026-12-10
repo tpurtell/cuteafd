@@ -35,8 +35,10 @@ vocabulary head program), 1,048,576-token maximum context:
   a power-of-two scale per 32) or `nvfp4` (4,624 bytes). Ergo's `nvfp4` is the
   row-scaled record (`cuteafd_core::nvfp4_row`): NVFP4 blocks plus one
   power-of-two scale per record, because plain NVFP4 loses rows whose values
-  fall under its E4M3 scale floor. EXL3 experts write all three; MXFP4 experts
-  write `bf16` and `fp8`.
+  fall under its E4M3 scale floor. `i8` (8,576 bytes) is the integer KV record
+  applied to a reply: unsigned 8-bit codes with one FP16 scale and one zero
+  point per 64 values (`cuteafd_core::i8_row`); no other family has it. EXL3
+  experts write all four; MXFP4 experts write `bf16` and `fp8`.
 - No media towers (`VISION=off`, `AUDIO=off`).
 
 ## Speculation
