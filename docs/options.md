@@ -1727,7 +1727,7 @@ Launcher defaults that use the checkpoint's own drafter become `off` when it has
 V4, MiMo, Qwen4, Hy4 and Hy4-flash (DFly2 needs `dfly_num_hidden_layers` set to 5).
 For an external MiMo drafter, set `SPECULATOR=dflash2` and `SPECULATOR_MODEL_ID`.
 With no speculator chosen, direct `cuteafd plan` also defaults MiMo to DFlash2 with
-`--drafter-snapshot`, or `SPECULATOR_MODEL_ID` or `DRAFT_MODEL_ID` in its config. If an external
+`--drafter-snapshot` or `SPECULATOR_MODEL_ID` in its config. If an external
 default drafter is missing, the launch is refused instead: GLM 5.3, GLM Flash,
 dense Qwen with hidden size 5120, Kimi K3.1, Muse, Inkling Mini and Ergo. Families
 with no supported drafter (LFM3 and dense Qwen 9B) stay `off`:
