@@ -346,10 +346,7 @@ def finalize(root, layers, *, source, dataset, tokens, commit):
 
 # Families.
 def family_adapter(name):
-    """Ergo's source-pass adapter, or any MCQ family adapter by its recipe name."""
-    if name == "ergo":
-        from ergo.source_pass import Adapter
-        return Adapter
+    """The MCQ family adapter by its recipe name (``mcq/adapters/<name>.py``)."""
     from mcq import adapters
     return adapters.load(name)
 
