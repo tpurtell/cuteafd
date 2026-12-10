@@ -757,7 +757,7 @@ def test_verify_metadata_normalizes_only_pin_and_route_checksum(tmp_path):
         publisher.verify_job_metadata(old, new, lock, "exl3")
 
 
-@pytest.mark.parametrize("case", ["sm170", "leak", "pass"])
+@pytest.mark.parametrize("case", ["sm170", "leak", "pass", "source_mutation", "file_mutation", "fsync_failure"])
 def test_publisher_writes_report_before_sealing(tmp_path, monkeypatch, case):
     spec = importlib.util.spec_from_file_location("mismatch_publisher", ROOT / "scripts/build/export-placement-inputs.py")
     publisher = importlib.util.module_from_spec(spec)
@@ -801,6 +801,30 @@ def test_publisher_writes_report_before_sealing(tmp_path, monkeypatch, case):
         with pytest.raises(ValueError, match="UNEXPECTED KERNEL CHANGES"):
             publisher.publish(destination, tmp_path / "staging", 1, 1, previous, expect)
         assert (destination / "CHANGES.json").is_file()
+    elif case in ("source_mutation", "file_mutation"):
+        initial = publisher.source_hashes()
+        calls = 0
+        def changes(kind="all"):
+            nonlocal calls
+            calls += 1
+            if calls == 3:
+                if case == "source_mutation":
+                    return {**initial, "engine_sources_sha256": {"changed.py": "different"}}
+                (destination / "share/PROGRAMS.json").write_text("tampered")
+            return initial
+        monkeypatch.setattr(publisher, "source_hashes", changes)
+        with pytest.raises(ValueError, match="sources changed before publication" if case == "source_mutation"
+                           else "file changed before publication"):
+            publisher.publish(destination, tmp_path / "staging", 1, 1)
+        assert calls == 3
+    elif case == "fsync_failure":
+        def fail(fd):
+            assert (destination / ".INPUTS.json.tmp").is_file()
+            assert not (destination / "INPUTS.json").exists()
+            raise OSError("fixture write failure")
+        monkeypatch.setattr(publisher.os, "fsync", fail)
+        with pytest.raises(OSError, match="fixture write failure"):
+            publisher.publish(destination, tmp_path / "staging", 1, 1)
     else:
         publisher.publish(destination, tmp_path / "staging", 1, 1)
         marker = json.loads((destination / "INPUTS.json").read_text())
@@ -1018,6 +1042,36 @@ def test_program_merge_matches_serial_bytes_and_checksums(tmp_path, order, layou
         missing = tmp_path / "missing"
         missing.mkdir()
         publisher.merge_program_shards(catalog, parts[:1], missing)
+    # The release / --verify-skips consumer compares raw record attribution
+    # after existing metadata normalization, not just IR/artifact identities.
+    publisher.verify_job_metadata(serial, merged, {}, "programs")
+    merged_records = merged / "program-records.json"
+    raw = merged_records.read_bytes()
+    drift = json.loads(raw)
+    drift["a_sm170.o"]["source_reads_sha256"]["extra.py"] = "attribution-only"
+    merged_records.write_text(json.dumps(drift))
+    with pytest.raises(ValueError, match="program-records.json"):
+        publisher.verify_job_metadata(serial, merged, {}, "programs")
+    merged_records.write_bytes(raw)
+    mismatch = tmp_path / "wrong-labels"
+    mismatch.mkdir()
+    with pytest.raises(ValueError, match="requested labels"):
+        publisher.merge_program_shards(catalog, parts, mismatch, list(reversed(requested)))
+    header = parts[0] / "dsv4_programs.h"
+    original = header.read_text()
+    include = next(line for line in original.splitlines() if line.startswith("#include"))
+    header.write_text(original + include + "\n")
+    duplicate = tmp_path / "duplicate-include"
+    duplicate.mkdir()
+    with pytest.raises(ValueError, match="duplicate shard include"):
+        publisher.merge_program_shards(catalog, parts, duplicate, requested)
+    first = original.split("#define CUTEAFD_DSV4_PROGRAMS ", 1)[1].split("}, ")[0] + "}"
+    header.write_text(original.rstrip() + ", " + first + "\n")
+    duplicate = tmp_path / "duplicate-header"
+    duplicate.mkdir()
+    with pytest.raises(ValueError, match="duplicate shard header entry"):
+        publisher.merge_program_shards(catalog, parts, duplicate, requested)
+    header.write_text(original)
     bad_context = parts[1] / "comparison-context.json"
     corrupt = json.loads(bad_context.read_text())
     corrupt["source_reads_sha256"]["x"] = "conflicting"
