@@ -1,0 +1,145 @@
+{
+  "capture_steps": [
+    5,
+    6
+  ],
+  "checkpoint_revision": "Qwen/Qwen4-35B-A3B@c06f0c19d9411aba77f8d5948f69ae825c7161cb",
+  "fixed_supplied_suffix": [
+    760,
+    1156,
+    16561,
+    264,
+    4437,
+    3296
+  ],
+  "image_sha256": "f1ea6930cc4fb29c63399d804f0a63ed3cc1db536b7870066189102a6acdd9d3",
+  "prior_job": 9853,
+  "prior_observations": [
+    {
+      "expected_prefix_sha256": "82ab21a905ec353eac3dc1602159be3c3e1630addf607288eec5219bdb6a418c",
+      "prefix_tokens": 789,
+      "prior_kl": 0.0,
+      "prior_observed_equal_argmax": 760,
+      "prior_passed": true,
+      "prior_relative_logit_l2": 0.0,
+      "step": 0,
+      "supplied_suffix": []
+    },
+    {
+      "expected_prefix_sha256": "a79d0250b2aa2bc9cd9fb7c853486e80eb0cb451b7719ebd795b134163ad0ca8",
+      "prefix_tokens": 790,
+      "prior_kl": 9.794637032256096e-12,
+      "prior_observed_equal_argmax": 1156,
+      "prior_passed": true,
+      "prior_relative_logit_l2": 3.5832727614149905e-06,
+      "step": 1,
+      "supplied_suffix": [
+        760
+      ]
+    },
+    {
+      "expected_prefix_sha256": "1af3e0f8cadcf882f25503da600942439b72f25cda2cd9bbddde40962ff9df45",
+      "prefix_tokens": 791,
+      "prior_kl": 3.638049103494206e-12,
+      "prior_observed_equal_argmax": 16561,
+      "prior_passed": true,
+      "prior_relative_logit_l2": 2.395808108385876e-06,
+      "step": 2,
+      "supplied_suffix": [
+        760,
+        1156
+      ]
+    },
+    {
+      "expected_prefix_sha256": "12e74db9ab4f928139cc5a961e41272053c2efa945927e5321bae953d5074429",
+      "prefix_tokens": 792,
+      "prior_kl": 5.277218856370101e-12,
+      "prior_observed_equal_argmax": 264,
+      "prior_passed": true,
+      "prior_relative_logit_l2": 1.5796411304788857e-06,
+      "step": 3,
+      "supplied_suffix": [
+        760,
+        1156,
+        16561
+      ]
+    },
+    {
+      "expected_prefix_sha256": "88d2d7198b41125ce989dcaff67a1f1ae6971931edba2e068aa06d224f3b00fa",
+      "prefix_tokens": 793,
+      "prior_kl": 2.918894298335738e-12,
+      "prior_observed_equal_argmax": 4437,
+      "prior_passed": true,
+      "prior_relative_logit_l2": 1.4497902798070145e-06,
+      "step": 4,
+      "supplied_suffix": [
+        760,
+        1156,
+        16561,
+        264
+      ]
+    },
+    {
+      "expected_prefix_sha256": "bbaaea6d2cf9ce88454930f56c54a862a66c87959a23666af05ab6fa3e5a9d10",
+      "prefix_tokens": 794,
+      "prior_kl": 5.331763938765661e-12,
+      "prior_observed_equal_argmax": 3296,
+      "prior_passed": true,
+      "prior_relative_logit_l2": 1.047992060528165e-06,
+      "step": 5,
+      "supplied_suffix": [
+        760,
+        1156,
+        16561,
+        264,
+        4437
+      ]
+    },
+    {
+      "expected_prefix_sha256": "f22b0c8695197ca9252a3bd795a983c4c6c72adca1af4d91d35275650b40c27b",
+      "prefix_tokens": 795,
+      "prior_kl": 1.1102462993940417e-06,
+      "prior_observed_equal_argmax": 883,
+      "prior_passed": false,
+      "prior_relative_logit_l2": 0.0018777550357291248,
+      "step": 6,
+      "supplied_suffix": [
+        760,
+        1156,
+        16561,
+        264,
+        4437,
+        3296
+      ]
+    }
+  ],
+  "prior_qualification": "RED",
+  "prompt": {
+    "binding_required": "native offline renderer canonical token digest, prefix digest at every step; no reencoding suffix",
+    "case": "E/e00",
+    "native_prompt_sha256": "82ab21a905ec353eac3dc1602159be3c3e1630addf607288eec5219bdb6a418c",
+    "native_tokens": 789,
+    "prompt_ids_materialized": false,
+    "relative_path": "../qwen559-e32-17252/prompts.json"
+  },
+  "rejected_candidate_not_input": 883,
+  "schema": "cuteafd.qwen559.fixed-prefix-localization-plan/1",
+  "scope": "diagnostic only, not reference rows; not execution authorization",
+  "sealed_inputs": {
+    "lfs-lock.json": "50244a27bbac855e7a335b5c2d088cfdd3de0f67359df74c83127b93cc02cc02",
+    "prompts.json": "154a5180860eaa54ebc3ac792a1e090ad6ea3fcb8e60a03b8669b92ea66f0bd7",
+    "runtime-lock.json": "ebc020b6919e7df2ceb32bd099f37bbf707a9a06b5badad4be1a239797f5af24",
+    "source-sha256.txt": "8fe289b2b5bdcfbb8deffd875380092baad6b54476c87f4c81eba78f9da2e896",
+    "terminal-9853/SHA256SUMS": "243afb2757e327668cf9543ca96b502f7896fdd5ee998b0edb779fb4a585e18e",
+    "terminal-9853/pilot.json.phases.jsonl": "20d04a6ee42d26f097229a1340f7c4b2c6d277dae76b6f722ab2cbbdcf9c650f",
+    "terminal-9853/summary.json": "25153aeaf799dc4316f9aea81ab7bd5415851880558ea633056a8b938cad257b"
+  },
+  "source_commit": "fa2badeac2e1d8c85c398a9da5a8249b0e48a254",
+  "stop_after_step": 6,
+  "strict_thresholds": {
+    "exact_argmax": true,
+    "finite": true,
+    "kl_max": 1e-06,
+    "relative_logit_l2_max": 0.0001
+  }
+}
