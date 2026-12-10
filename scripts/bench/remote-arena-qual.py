@@ -3708,9 +3708,10 @@ def extract_cache_exact_summary(report: Mapping[str, Any]) -> dict[str, Any]:
     For documented bounded-replay families (`APPROXIMATE_PREFIX_REPLAY_FAMILIES`, currently
     `deepseek_v41`), `cuteafd-bench/src/baseline.rs` downgrades `CheckStatus::Pass` to
     `CheckStatus::Info` strictly when all whole-prompt and whole-turn restores passed
-    byte-identically (`exact(2)`) and ONLY `continuation_covered` is False (`short fresh
-    continuation path not covered`). Accept that exact `"info"` shape only when every
-    whole-restore metric and summary invariant is positively proven.
+    byte-identically (`exact(2)`), ONLY `continuation_covered` is False (`short fresh
+    continuation path not covered`), and `continuation_vs_cold` argmax/KL parity is present
+    and valid. Accept that exact `"info"` shape only when every whole-restore metric,
+    summary invariant, and `continuation_vs_cold` parity check is positively proven.
     """
     srv = report.get("server") if isinstance(report, Mapping) else None
     family = str(srv.get("family") or "").strip().lower() if isinstance(srv, Mapping) else ""
@@ -3828,7 +3829,7 @@ def extract_cache_exact_summary(report: Mapping[str, Any]) -> dict[str, Any]:
             )
             cvc_ok = cvc_kl is not None and cvc_kl >= 0.0 and top1_ok and argmax_ok
         else:
-            cvc_ok = True
+            cvc_ok = False
 
         whole_restores_exact = bool(metrics_exact and summary_exact)
         passed = bool(is_approx_family and whole_restores_exact and continuation_uncovered and cvc_ok)
@@ -3838,6 +3839,8 @@ def extract_cache_exact_summary(report: Mapping[str, Any]) -> dict[str, Any]:
             reason = "info_status_disallowed_for_exact_family"
         elif not continuation_uncovered:
             reason = "continuation_covered_not_false_under_info_status"
+        elif not isinstance(cvc, Mapping):
+            reason = "continuation_vs_cold_missing"
         elif not cvc_ok:
             reason = "continuation_vs_cold_argmax_or_kl_invalid"
         else:
@@ -4552,13 +4555,15 @@ def evaluate_g4_interference(
     burst_metrics: Mapping[str, Any],
     *,
     baseline_burst_metrics: Mapping[str, Any] | None = None,
+    burst_prompt_parity: Mapping[str, Any] | None = None,
     max_decode_read_us_per_rank: float = G4_MAX_DECODE_READ_US_PER_RANK,
     max_spark_cpu_delta_pct: float = G4_MAX_SPARK_CPU_DELTA_PCT,
     max_moe_tpot_p99_regression_pct: float = G4_MAX_MOE_TPOT_P99_REGRESSION_PCT,
 ) -> dict[str, Any]:
     """Enforces G4 interference budgets at matched burst load (`spark` vs `local`):
     decode READ <= 50 us/rank, Spark CPU delta (burst - quiet) < 2%, matched-load MoE TPOT p99
-    regression <= 5% (`spark_burst` vs `local_burst`), `other_bytes == 0`, and clean thermal windows.
+    regression <= 5% (`spark_burst` vs `local_burst`), matched burst prompt/output parity
+    (like-for-like greedy outputs), `other_bytes == 0`, and clean thermal windows.
     """
     violations: list[str] = []
 
@@ -4664,6 +4669,62 @@ def evaluate_g4_interference(
                     f"exceeds budget <= {max_moe_tpot_p99_regression_pct:.3f}%"
                 )
 
+    # Enforce matched-burst prompt & greedy output parity (fail closed when not like-for-like).
+    effective_parity: Mapping[str, Any] | None = None
+    if burst_prompt_parity is not None:
+        effective_parity = burst_prompt_parity
+    elif isinstance(baseline_burst_metrics, Mapping) and (
+        baseline_burst_metrics.get("decode_outputs") is not None
+        or burst_metrics.get("decode_outputs") is not None
+    ):
+        effective_parity = compare_greedy_outputs(
+            baseline_burst_metrics.get("decode_outputs") or [],
+            burst_metrics.get("decode_outputs") or [],
+        )
+
+    burst_prompt_parity_ok: bool | None = None
+    if effective_parity is not None:
+        if not isinstance(effective_parity, Mapping):
+            matched_load_ok = False
+            burst_prompt_parity_ok = False
+            violations.append(f"invalid G4 burst_prompt_parity payload: {effective_parity!r}")
+        else:
+            prompts_matched = effective_parity.get("prompts_matched")
+            text_exact = effective_parity.get("text_exact")
+            prompts_checked = effective_parity.get("prompts_checked")
+            if prompts_matched is not True:
+                matched_load_ok = False
+                burst_prompt_parity_ok = False
+                reason = effective_parity.get("confound_reason") or "prompts_matched_false"
+                pm = effective_parity.get("prompt_mismatches") or []
+                violations.append(
+                    f"G4 burst prompt parity failed (prompts_matched={prompts_matched!r}, "
+                    f"reason={reason}, prompt_mismatches={len(pm) if isinstance(pm, list) else pm!r})"
+                )
+            elif text_exact is not True:
+                matched_load_ok = False
+                burst_prompt_parity_ok = False
+                reason = effective_parity.get("confound_reason") or "generated_text_mismatch_not_like_for_like"
+                om = effective_parity.get("output_mismatches") or []
+                violations.append(
+                    f"G4 burst greedy output texts diverged between local and spark arms "
+                    f"(not like-for-like: text_exact={text_exact!r}, reason={reason}, "
+                    f"output_mismatches={len(om) if isinstance(om, list) else om!r})"
+                )
+            elif prompts_checked is not None and not (_is_nonneg_int(prompts_checked) and int(prompts_checked) > 0):
+                matched_load_ok = False
+                burst_prompt_parity_ok = False
+                violations.append(
+                    f"G4 burst prompt parity recorded invalid prompts_checked={prompts_checked!r}"
+                )
+            elif effective_parity.get("confounded") is True:
+                matched_load_ok = False
+                burst_prompt_parity_ok = False
+                reason = effective_parity.get("confound_reason") or "parity_confounded"
+                violations.append(f"G4 burst prompt parity confounded ({reason})")
+            else:
+                burst_prompt_parity_ok = True
+
     window_records: list[tuple[str, Mapping[str, Any]]] = [("quiet", quiet_metrics), ("burst", burst_metrics)]
     if isinstance(baseline_burst_metrics, Mapping):
         window_records.append(("baseline_burst", baseline_burst_metrics))
@@ -4698,6 +4759,8 @@ def evaluate_g4_interference(
         "verdict": verdict,
         "comparison_mode": "matched_burst_spark_vs_local",
         "matched_load_verified": matched_load_ok,
+        "burst_prompt_parity_ok": burst_prompt_parity_ok,
+        "burst_prompt_parity": dict(effective_parity) if isinstance(effective_parity, Mapping) else None,
         "decode_read_latency_us_per_rank": read_us,
         "read_latency_budget_ok": read_budget_ok,
         "spark_cpu_delta_pct": spark_cpu_deltas,
@@ -4864,6 +4927,7 @@ def parse_g5a_coordinator_logs(log_text: str) -> dict[str, Any]:
         "terminal_health_recorded": terminal_health_recorded,
         "log_drain_ms": round(drain_ms, 3) if drain_ms is not None else None,
         "log_fault_span_ms": log_fault_span_ms,
+        "informational_fault_span_ms": log_fault_span_ms,
         "fault_log_lines_count": fault_log_lines,
     }
 
@@ -4887,12 +4951,25 @@ def evaluate_g5a_mid_burst_kill(
 
     drain_ms = _as_finite_float(receipt.get("drain_ms"))
     drain_ms_source = str(receipt.get("drain_ms_source") or ("unknown" if drain_ms is not None else "missing"))
-    if drain_ms is None:
-        wall_note = ""
+    informational_fault_span_ms = _as_finite_float(
+        receipt.get("informational_fault_span_ms")
+        if receipt.get("informational_fault_span_ms") is not None
+        else receipt.get("log_fault_span_ms")
+    )
+    if drain_ms_source == "coordinator_log_fault_span":
+        violations.append(
+            "disallowed heuristic drain_ms_source='coordinator_log_fault_span' "
+            "(broad fault-line timestamp spans are informational only and cannot satisfy gated #408 drain_ms)"
+        )
+    elif drain_ms is None:
+        diag_notes: list[str] = []
+        if informational_fault_span_ms is not None:
+            diag_notes.append(f"informational_fault_span_ms={informational_fault_span_ms:.3f} ms")
         kw = _as_finite_float(receipt.get("kill_command_wall_ms"))
         if kw is not None:
-            wall_note = f" (kill_command_wall_ms={kw:.3f} ms)"
-        violations.append(f"missing #408 server-side drain_ms measurement{wall_note}")
+            diag_notes.append(f"kill_command_wall_ms={kw:.3f} ms")
+        note_str = f" ({', '.join(diag_notes)})" if diag_notes else ""
+        violations.append(f"missing #408 server-side drain_ms measurement{note_str}")
     elif drain_ms < 0.0 or drain_ms > max_drain_ms:
         violations.append(
             f"#408 drain {drain_ms:.3f} ms (source={drain_ms_source}) exceeds budget <= {max_drain_ms:.3f} ms"
@@ -4932,6 +5009,7 @@ def evaluate_g5a_mid_burst_kill(
         "verdict": "PASS" if not violations else "FAIL",
         "drain_ms": drain_ms,
         "drain_ms_source": drain_ms_source,
+        "informational_fault_span_ms": informational_fault_span_ms,
         "kill_command_wall_ms": _as_finite_float(receipt.get("kill_command_wall_ms")),
         "post_kill_inflight_drain_ms": _as_finite_float(receipt.get("post_kill_inflight_drain_ms")),
         "teardown_wall_ms": _as_finite_float(receipt.get("teardown_wall_ms")),
@@ -7546,6 +7624,8 @@ def run_g4_interference_stage(
                                     "prompt_sha256": dp["prompt_sha256"],
                                     "content": rep.get("content", ""),
                                     "reasoning_content": rep.get("reasoning_content", ""),
+                                    "finish_reason": rep.get("finish_reason"),
+                                    "completion_tokens": rep.get("completion_tokens"),
                                 }
                             )
                         for fut in burst_futs:
@@ -7565,6 +7645,8 @@ def run_g4_interference_stage(
                                 "prompt_sha256": dp["prompt_sha256"],
                                 "content": rep.get("content", ""),
                                 "reasoning_content": rep.get("reasoning_content", ""),
+                                "finish_reason": rep.get("finish_reason"),
+                                "completion_tokens": rep.get("completion_tokens"),
                             }
                         )
 
@@ -7652,6 +7734,7 @@ def run_g4_interference_stage(
         quiet_metrics,
         burst_metrics,
         baseline_burst_metrics=baseline_burst_metrics,
+        burst_prompt_parity=burst_prompt_parity,
         max_decode_read_us_per_rank=float(budgets["max_decode_read_us_per_rank"]),
         max_spark_cpu_delta_pct=float(budgets["max_spark_cpu_delta_pct"]),
         max_moe_tpot_p99_regression_pct=float(budgets["max_moe_tpot_p99_regression_pct"]),
@@ -8350,13 +8433,11 @@ def run_g5_fault_stage(
             post_kill_inflight_drain_ms = round(max(0.0, (t_burst_done - t_kill_done) * 1000.0), 3)
             burst_wall_ms = round(max(0.0, (t_burst_done - t_burst_start) * 1000.0), 3)
 
-            # Strictly separate server-side #408 drain timing from outer SSH/kill/teardown wall-clock.
+            # Strictly separate server-side #408 drain timing from outer SSH/kill/teardown wall-clock
+            # and broad heuristic fault-line timestamp spans (`log_fault_span_ms` is informational only).
             if parsed_a["log_drain_ms"] is not None:
                 measured_drain_ms: float | None = parsed_a["log_drain_ms"]
                 drain_ms_source = "coordinator_log_metric"
-            elif parsed_a["log_fault_span_ms"] is not None:
-                measured_drain_ms = parsed_a["log_fault_span_ms"]
-                drain_ms_source = "coordinator_log_fault_span"
             else:
                 measured_drain_ms = None
                 drain_ms_source = "missing"
@@ -8395,6 +8476,7 @@ def run_g5_fault_stage(
                 "drain_ms_source": drain_ms_source,
                 "log_drain_ms": parsed_a["log_drain_ms"],
                 "log_fault_span_ms": parsed_a["log_fault_span_ms"],
+                "informational_fault_span_ms": parsed_a["log_fault_span_ms"],
                 "kill_command_wall_ms": kill_command_wall_ms,
                 "post_kill_inflight_drain_ms": post_kill_inflight_drain_ms,
                 "burst_wall_ms": burst_wall_ms,
@@ -9451,6 +9533,7 @@ def render_report_md(manifest: Mapping[str, Any], results: Mapping[str, Any]) ->
                     f"(spark=`{_fmt(ev.get('candidate_moe_tpot_p99_ms'), ' ms')}`, "
                     f"local=`{_fmt(ev.get('baseline_moe_tpot_p99_ms'), ' ms')}`, "
                     f"budget `<= {(ev.get('budgets') or {}).get('max_moe_tpot_p99_regression_pct')}%`)",
+                    f"- **Burst Prompt/Output Parity:** `{ev.get('burst_prompt_parity_ok')}`",
                     f"- **Thermal Confounded:** `{ev.get('thermal_confounded')}`",
                 ]
             )
@@ -9467,6 +9550,7 @@ def render_report_md(manifest: Mapping[str, Any], results: Mapping[str, Any]) ->
                 lines.append(
                     f"- **G5(a) Mid-Burst Spark Kill:** `{ev_a['verdict']}` "
                     f"(drain=`{_fmt(ev_a.get('drain_ms'), ' ms')}` [{ev_a.get('drain_ms_source') or 'unknown'}], "
+                    f"info_fault_span=`{_fmt(ev_a.get('informational_fault_span_ms'), ' ms')}`, "
                     f"kill_wall=`{_fmt(ev_a.get('kill_command_wall_ms'), ' ms')}`, "
                     f"teardown_wall=`{_fmt(ev_a.get('teardown_wall_ms'), ' ms')}`, "
                     f"logs_captured=`{ev_a.get('coordinator_logs_captured')}`, "

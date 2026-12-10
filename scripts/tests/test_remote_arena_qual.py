@@ -6745,12 +6745,26 @@ def test_fix1_g2_cache_exact_v41_swa_info_and_exact_family_fail_closed():
             ),
         ),
         ("cvc_argmax_mismatch", _make_v41_cache_check(cvc_top1=0, cvc_warm_argmax=455, cvc_cold_argmax=999)),
+        (
+            "cvc_missing_key",
+            (lambda c: (c["metrics"].pop("continuation_vs_cold"), c)[1])(_make_v41_cache_check()),
+        ),
+        (
+            "cvc_none",
+            (lambda c: (c["metrics"].__setitem__("continuation_vs_cold", None), c)[1])(_make_v41_cache_check()),
+        ),
+        (
+            "cvc_empty_dict",
+            (lambda c: (c["metrics"].__setitem__("continuation_vs_cold", {}), c)[1])(_make_v41_cache_check()),
+        ),
     ]
     for label, chk in bad_v41_cases:
         bad_rep = _report_with_cache("deepseek_v41", chk)
         res = mod.extract_cache_exact_summary(bad_rep)
         assert res["present"] is True, label
         assert res["pass"] is False, f"{label} must fail closed: {res}"
+        if label in ("cvc_missing_key", "cvc_none"):
+            assert res["reason"] == "continuation_vs_cold_missing", f"{label}: {res}"
         if chk["status"] in ("skipped", "unsupported", "fail", "info"):
             assert res["status"] == chk["status"], f"{label} must report truthful status"
         ev_bad = mod.evaluate_g2_fidelity_comparison(v41_local, bad_rep, max_kl_delta=0.0)
@@ -6896,11 +6910,75 @@ def test_fix2_g4_matched_load_spark_vs_local_and_fail_closed(tmp_path: Path):
     assert dirty_base["verdict"] == "FAIL"
     assert any("baseline_burst: memory audit failed" in v for v in dirty_base["violations"])
 
+    # Matched burst_prompt_parity passes cleanly; prompt mismatch or greedy output divergence FAILS closed!
+    base_dec_out = [
+        {"id": "p0", "prompt_sha256": "h1", "content": "exact-answer", "reasoning_content": ""},
+        {"id": "p1", "prompt_sha256": "h2", "content": "second-answer", "reasoning_content": ""},
+    ]
+    parity_exact = mod.compare_greedy_outputs(base_dec_out, [dict(r) for r in base_dec_out])
+    ev_parity_ok = mod.evaluate_g4_interference(
+        spark_quiet,
+        spark_burst,
+        baseline_burst_metrics=local_burst,
+        burst_prompt_parity=parity_exact,
+    )
+    assert ev_parity_ok["verdict"] == "PASS"
+    assert ev_parity_ok["burst_prompt_parity_ok"] is True
+
+    parity_prompt_mismatch = mod.compare_greedy_outputs(
+        base_dec_out,
+        [{**base_dec_out[0], "prompt_sha256": "different-hash"}, dict(base_dec_out[1])],
+    )
+    assert parity_prompt_mismatch["prompts_matched"] is False
+    ev_pm = mod.evaluate_g4_interference(
+        spark_quiet,
+        spark_burst,
+        baseline_burst_metrics=local_burst,
+        burst_prompt_parity=parity_prompt_mismatch,
+    )
+    assert ev_pm["verdict"] == "FAIL"
+    assert ev_pm["matched_load_verified"] is False
+    assert ev_pm["burst_prompt_parity_ok"] is False
+    assert any("burst prompt parity failed" in v for v in ev_pm["violations"])
+
+    parity_output_diverge = mod.compare_greedy_outputs(
+        base_dec_out,
+        [{**base_dec_out[0], "content": "diverged-spark-answer"}, dict(base_dec_out[1])],
+    )
+    assert parity_output_diverge["prompts_matched"] is True
+    assert parity_output_diverge["text_exact"] is False
+    ev_od = mod.evaluate_g4_interference(
+        spark_quiet,
+        spark_burst,
+        baseline_burst_metrics=local_burst,
+        burst_prompt_parity=parity_output_diverge,
+    )
+    assert ev_od["verdict"] == "FAIL"
+    assert ev_od["matched_load_verified"] is False
+    assert ev_od["burst_prompt_parity_ok"] is False
+    assert any("greedy output texts diverged" in v for v in ev_od["violations"])
+
+    # Even without explicit burst_prompt_parity arg, diverging decode_outputs on burst arms fails closed.
+    ev_od_implicit = mod.evaluate_g4_interference(
+        spark_quiet,
+        {**spark_burst, "decode_outputs": [{**base_dec_out[0], "content": "diverged"}, dict(base_dec_out[1])]},
+        baseline_burst_metrics={**local_burst, "decode_outputs": base_dec_out},
+    )
+    assert ev_od_implicit["verdict"] == "FAIL"
+    assert ev_od_implicit["burst_prompt_parity_ok"] is False
+    assert any("greedy output texts diverged" in v for v in ev_od_implicit["violations"])
+
     # Stage-level run_g4_interference_stage: launches BOTH local baseline & spark arms at matched burst load.
     fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
     cfg = _write_topology_config(tmp_path, name="v41-g4-stage.config", rtx_gpus=1, spark_count=4)
 
-    def _run_g4_stage(*, spark_burst_decode_s: float, base_throttle_s: float = 0.0, tag: str = "ok") -> dict[str, Any]:
+    def _run_g4_stage(
+        *,
+        spark_burst_decode_s: float,
+        base_throttle_s: float = 0.0,
+        spark_burst_reply: str = "matched-reply",
+        tag: str = "ok",
+    ) -> dict[str, Any]:
         args = mod.build_parser().parse_args(
             [
                 "--config",
@@ -7010,8 +7088,9 @@ def test_fix2_g4_matched_load_spark_vs_local_and_fail_closed(tmp_path: Path):
                 else:
                     per_tok_s = spark_burst_decode_s
                 ct = 11
+                reply_text = spark_burst_reply if (is_burst and state["mode"] == "spark") else "matched-reply"
                 return {
-                    "content": "matched-reply",
+                    "content": reply_text,
                     "reasoning_content": "",
                     "ttft_s": 0.02,
                     "decode_s": per_tok_s * (ct - 1),
@@ -7029,7 +7108,16 @@ def test_fix2_g4_matched_load_spark_vs_local_and_fail_closed(tmp_path: Path):
     assert st_ok["verdict"] == "PASS"
     assert st_ok["baseline_burst"]["load_profile"] == st_ok["burst"]["load_profile"]
     assert st_ok["baseline_burst"]["prompt_sha256s"] == st_ok["burst"]["prompt_sha256s"]
+    assert st_ok["evaluation"]["burst_prompt_parity_ok"] is True
     assert st_ok["evaluation"]["moe_tpot_p99_regression_pct"] == round(100.0 * (23.4 - 23.0) / 23.0, 4)
+
+    # Diverging greedy burst outputs between local and spark arms FAILS closed even with fast TPOT!
+    st_diverge = _run_g4_stage(spark_burst_decode_s=0.0231, spark_burst_reply="diverged-spark-reply", tag="diverge")
+    assert st_diverge["verdict"] == "FAIL"
+    assert st_diverge["burst_prompt_parity"]["prompts_matched"] is True
+    assert st_diverge["burst_prompt_parity"]["text_exact"] is False
+    assert st_diverge["evaluation"]["burst_prompt_parity_ok"] is False
+    assert any("greedy output texts diverged" in v for v in st_diverge["evaluation"]["violations"])
 
     # Genuine spark regression (+10.87%) vs matched local burst fails.
     st_fail = _run_g4_stage(spark_burst_decode_s=0.0255, tag="fail")
@@ -7104,6 +7192,46 @@ def test_fix3_g5a_log_capture_before_teardown_health_503_body_and_internal_drain
     assert parsed_noisy["terminal_health_recorded"] is True
     assert parsed_noisy["log_drain_ms"] == 38.2  # ignores unrelated DEBUG drain_us=999000!
     assert parsed_noisy["log_fault_span_ms"] == 60.0  # ignores startup INFO line 3 minutes earlier!
+    assert parsed_noisy["informational_fault_span_ms"] == 60.0
+
+    # Unit-level evaluate_g5a_mid_burst_kill: explicit coordinator_log_metric passes/fails cleanly against max_drain_ms;
+    # informational_fault_span_ms alone (drain_ms=None) or heuristic drain_ms_source fails closed!
+    base_eval_receipt = {
+        "kill_executed": True,
+        "coordinator_logs_captured": True,
+        "drain_ms": 45.0,
+        "drain_ms_source": "coordinator_log_metric",
+        "log_fault_span_ms": 60.0,
+        "informational_fault_span_ms": 60.0,
+        "hung_requests": 0,
+        "failed_requests": [],
+        "local_failover_observed": True,
+        "terminal_health_recorded": True,
+        "inflight_exact_ok": True,
+    }
+    ev_explicit_ok = mod.evaluate_g5a_mid_burst_kill(base_eval_receipt, max_drain_ms=500.0)
+    assert ev_explicit_ok["verdict"] == "PASS"
+    assert ev_explicit_ok["drain_ms"] == 45.0
+    assert ev_explicit_ok["drain_ms_source"] == "coordinator_log_metric"
+    assert ev_explicit_ok["informational_fault_span_ms"] == 60.0
+
+    ev_explicit_slow = mod.evaluate_g5a_mid_burst_kill({**base_eval_receipt, "drain_ms": 500.5}, max_drain_ms=500.0)
+    assert ev_explicit_slow["verdict"] == "FAIL"
+    assert any("exceeds budget <= 500.000 ms" in v for v in ev_explicit_slow["violations"])
+
+    ev_info_only = mod.evaluate_g5a_mid_burst_kill(
+        {**base_eval_receipt, "drain_ms": None, "drain_ms_source": "missing"}, max_drain_ms=500.0
+    )
+    assert ev_info_only["verdict"] == "FAIL"
+    assert ev_info_only["drain_ms"] is None
+    assert ev_info_only["informational_fault_span_ms"] == 60.0
+    assert any("missing #408 server-side drain_ms" in v for v in ev_info_only["violations"])
+
+    ev_heuristic_src = mod.evaluate_g5a_mid_burst_kill(
+        {**base_eval_receipt, "drain_ms_source": "coordinator_log_fault_span"}, max_drain_ms=500.0
+    )
+    assert ev_heuristic_src["verdict"] == "FAIL"
+    assert any("disallowed heuristic drain_ms_source" in v for v in ev_heuristic_src["violations"])
 
     # Worst-case max() drain across multiple fault lines: slow second layer (620 ms) MUST NOT be hidden by fast first layer!
     multi_layer_slow = (
@@ -7166,7 +7294,7 @@ def test_fix3_g5a_log_capture_before_teardown_health_503_body_and_internal_drain
             return self._health
 
     # Subcase A: configured container fails rc=1, fallback discovers `cuteafd-coordinator-wip-<instance>` BEFORE teardown,
-    # `/health` 503 JSON provides terminal health proof, and server-side fault span (45 ms) passes even if kill_command takes >500ms!
+    # `/health` 503 JSON provides terminal health proof, and explicit server-side #408 drain_ms (45 ms) passes even if kill_command takes >500ms!
     plan_a = _make_plan("discover-before-teardown")
     events_a: list[str] = []
     wip_container = f"cuteafd-coordinator-wip-{plan_a.topology.instance}"
@@ -7190,7 +7318,7 @@ def test_fix3_g5a_log_capture_before_teardown_health_503_body_and_internal_drain
                         "2026-12-10T10:51:20.100000Z WARN token-table decode look-ahead read failed; "
                         "rows load on demand error=RemoteArena peer reset\n"
                         "2026-12-10T10:51:20.145000Z WARN Spark RemoteArena Engram read failed mid-burst; "
-                        "failing over explicitly to local MappedTable\n"
+                        "failing over explicitly to local MappedTable drain_ms=45.0\n"
                     ),
                     "",
                 )
@@ -7208,7 +7336,9 @@ def test_fix3_g5a_log_capture_before_teardown_health_503_body_and_internal_drain
     assert sub_a["receipt"]["coordinator_container"] == wip_container
     assert sub_a["receipt"]["coordinator_logs_captured"] is True
     assert sub_a["receipt"]["drain_ms"] == 45.0
-    assert sub_a["receipt"]["drain_ms_source"] == "coordinator_log_fault_span"
+    assert sub_a["receipt"]["drain_ms_source"] == "coordinator_log_metric"
+    assert sub_a["receipt"]["log_fault_span_ms"] == 45.0
+    assert sub_a["receipt"]["informational_fault_span_ms"] == 45.0
     assert sub_a["receipt"]["terminal_health_recorded"] is True
     assert sub_a["receipt"]["terminal_health_source"] == "health_503_reason"
     assert isinstance(sub_a["receipt"]["kill_command_wall_ms"], float)
@@ -7280,8 +7410,43 @@ def test_fix3_g5a_log_capture_before_teardown_health_503_body_and_internal_drain
     assert sub_nd["receipt"]["drain_ms_source"] == "missing"
     assert any("missing #408 server-side drain_ms" in v for v in sub_nd["evaluation"]["violations"])
 
-    # Subcase D (negative): slow server-side fault span (610 ms > 500 ms budget) STILL FAILS CLOSED!
-    plan_slow = _make_plan("slow-drain-span")
+    # Subcase C2 (negative): broad fault-line timestamps (45 ms apart) WITHOUT an explicit server-side #408 drain_ms
+    # metric record `log_fault_span_ms` / `informational_fault_span_ms` strictly as informational and leave gated
+    # `drain_ms = None` (failing closed rather than falsely passing on broad heuristic fault spans!).
+    plan_span_only = _make_plan("fault-span-only-no-metric")
+
+    def _subproc_span_only(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        if cmd_list[:2] == ["docker", "logs"]:
+            return subprocess.CompletedProcess(
+                cmd_list,
+                0,
+                (
+                    "2026-12-10T10:51:20.100000Z WARN token-table decode look-ahead read failed; "
+                    "rows load on demand error=RemoteArena peer reset\n"
+                    "2026-12-10T10:51:20.145000Z WARN Spark RemoteArena Engram read failed mid-burst; "
+                    "failing over explicitly to local MappedTable\n"
+                ),
+                "",
+            )
+        return subprocess.CompletedProcess(cmd_list, 0, "ok\n", "")
+
+    tracker_so = mod.TeardownTracker(run_subprocess=_subproc_span_only)
+    res_so = mod.run_g5_fault_stage(
+        plan_span_only, _OkG5aClient((503, health_body)), tracker_so, run_subprocess=_subproc_span_only
+    )
+    sub_so = res_so["subtests"]["g5a_mid_burst_kill"]
+    assert res_so["verdict"] == "FAIL"
+    assert sub_so["evaluation"]["verdict"] == "FAIL"
+    assert sub_so["receipt"]["drain_ms"] is None
+    assert sub_so["receipt"]["drain_ms_source"] == "missing"
+    assert sub_so["receipt"]["log_fault_span_ms"] == 45.0
+    assert sub_so["receipt"]["informational_fault_span_ms"] == 45.0
+    assert sub_so["evaluation"]["informational_fault_span_ms"] == 45.0
+    assert any("missing #408 server-side drain_ms" in v for v in sub_so["evaluation"]["violations"])
+
+    # Subcase D (negative): slow explicit server-side #408 drain_ms (610 ms > 500 ms budget) STILL FAILS CLOSED!
+    plan_slow = _make_plan("slow-drain-metric")
 
     def _subproc_slow(cmd, **kwargs):
         cmd_list = [str(x) for x in cmd]
@@ -7293,7 +7458,7 @@ def test_fix3_g5a_log_capture_before_teardown_health_503_body_and_internal_drain
                     "2026-12-10T10:51:20.100000Z WARN token-table decode look-ahead read failed; "
                     "rows load on demand error=RemoteArena peer reset\n"
                     "2026-12-10T10:51:20.710000Z WARN Spark RemoteArena Engram read failed mid-burst; "
-                    "failing over explicitly to local MappedTable\n"
+                    "failing over explicitly to local MappedTable drain_ms=610.0\n"
                 ),
                 "",
             )
@@ -7304,6 +7469,8 @@ def test_fix3_g5a_log_capture_before_teardown_health_503_body_and_internal_drain
     sub_slow = res_slow["subtests"]["g5a_mid_burst_kill"]
     assert res_slow["verdict"] == "FAIL"
     assert sub_slow["receipt"]["drain_ms"] == 610.0
+    assert sub_slow["receipt"]["drain_ms_source"] == "coordinator_log_metric"
+    assert sub_slow["receipt"]["informational_fault_span_ms"] == 610.0
     assert any("exceeds budget <= 500.000 ms" in v for v in sub_slow["evaluation"]["violations"])
 
 
