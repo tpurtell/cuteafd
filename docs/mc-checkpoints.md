@@ -102,8 +102,10 @@ Readers ignore unknown fields in the manifest, source and variants, logging thei
 names at debug level. Writers and publication validators accept only defined
 fields. Metadata that changes how weights are read must be named in the optional
 top-level `required_features` array of strings (omitted means empty); an engine
-refuses a checkpoint requiring a feature it does not support. No features are
-currently defined. Breaking changes to known fields require a schema bump.
+refuses a checkpoint requiring a feature it does not support. Defined features
+(`cuteafd-loader` `plan/checkpoint/`): `exl3-codebook-fitq` (MC-FITQ packages:
+FITQ markers hold each module's width and every module stores a `fitq_srow` row
+scale) and `exlr8-pmul1x-f16-k1p5` (EXLR8 pmul routed-expert codec). Breaking changes to known fields require a schema bump.
 
 The optional top-level `exl3_codebook` object records the uniform EXL3
 codebook used by a direct MC package. Its fields are `name` and `multiplier`.
