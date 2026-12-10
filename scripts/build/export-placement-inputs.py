@@ -427,7 +427,9 @@ class WorkerRuns:
 
     def cancel(self, error=None):
         with self.lock:
-            if not self.cancelled.is_set() and error is not None and not isinstance(error, CancelledError):
+            if self.cancelled.is_set():
+                return
+            if error is not None and not isinstance(error, CancelledError):
                 self.failure = error
             self.cancelled.set()
             for process in self.active:
@@ -464,6 +466,8 @@ class WorkerRuns:
                 except subprocess.TimeoutExpired:
                     if self.signal_requested or self.cancelled.is_set():
                         self.cancel()
+                        status = process.wait()
+                        break
             if status:
                 raise subprocess.CalledProcessError(status, command)
             self.check()
@@ -497,13 +501,16 @@ def run_worker(payload, staging, timeout, env, log, runs):
 
 
 def catalog_groups(catalog):
+    if not isinstance(catalog, dict) or not isinstance(catalog.get("programs"), list):
+        raise ValueError("malformed program catalog")
     programs = catalog["programs"]
     if not programs:
         raise ValueError("empty program catalog")
     def valid_name(value):
         return isinstance(value, str) and bool(value) and Path(value).name == value and value not in (".", "..")
     for program in programs:
-        if not valid_name(program.get("name")) or not isinstance(program.get("labels"), list) or not program["labels"]:
+        if (not isinstance(program, dict) or not valid_name(program.get("name"))
+                or not isinstance(program.get("labels"), list) or not program["labels"]):
             raise ValueError("malformed program catalog group")
         if not all(valid_name(label) for label in program["labels"]):
             raise ValueError("malformed program catalog label")
@@ -650,6 +657,8 @@ def compile_program_shards(job, staging, previous, lock, timeout, backend_cache,
     for future in as_completed(pending):
         directories[pending[future]] = future.result()
     summary = merge_program_shards(catalog, directories, output, shards)
+    # Existing FIFO scheduling: all package submissions precede SM170 here.
+    # Measure its queue wait separately before considering Step B.
     sm170 = pool.submit(runs.call, check_job_sm170, job, staging, previous, timeout, env,
                         verify_all=verify_skips, runs=runs).result()
     summary["execution_stats"] = {"stage0_skipped": False, "verified_skip": False,
@@ -1292,7 +1301,7 @@ def main():
     if args.placement_admission_plan:
         try:
             receipt = placement_host_admission(args.placement_cap, args.placement_policy_workers)
-        except ValueError as error:
+        except (OSError, ValueError) as error:
             parser.error(str(error))
         print(f"{receipt['cap_bytes']}|{receipt['workers']}|{json.dumps(receipt)}")
         return
