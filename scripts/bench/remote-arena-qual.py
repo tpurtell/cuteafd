@@ -170,6 +170,8 @@ G5A_WAVE_INTERVAL_S = 0.45
 G5A_MAX_STAGGERED_WAVES = 12
 G5A_STAGGERED_WAVE_PROMPTS = 2
 G5A_MAX_CONCURRENT_INFLIGHT = 12
+G5A_HEALTH_PROBE_MIN_INTERVAL_S = 0.05
+G5A_HEALTH_PROBE_MAX_ATTEMPTS = 4
 G5_DEFAULT_OCCUPY_GIB = 80.0
 G5_DEFAULT_OCCUPY_SAFETY_FLOOR_GIB = 16.0
 G5_MIN_OCCUPY_SAFETY_FLOOR_GIB = 8.0
@@ -8506,16 +8508,17 @@ def run_g5_fault_stage(
         arm = _arm_from_dict(g5a_cfg["arm"])
         ref_prompts = build_g2_prompts(arm.nonce_seed, max(2, plan.g2_prompt_count))
         burst_prompt_tokens = max(64, int(G5A_BURST_PROMPT_TOKENS))
-        ref_max_tokens = min(32, int(plan.max_tokens))
         burst_max_tokens = max(G5A_BURST_MIN_MAX_TOKENS, int(plan.max_tokens))
+        ref_max_tokens = burst_max_tokens
         kill_lead_s = max(0.0, float(G5A_KILL_LEAD_S))
         wave_interval_s = max(0.005, float(G5A_WAVE_INTERVAL_S))
         max_staggered_waves = max(0, int(G5A_MAX_STAGGERED_WAVES))
 
-        # Wave 0 carries the exact pre-kill reference prompt (`ref_prompts[0]`, short `ref_max_tokens`)
-        # plus cold-nonce multi-kilotoken Engram prompts (`ref_prompts[1:]` replaced with 8K cold prompts
-        # at `burst_max_tokens`) so `engram-lookahead` streams hundreds of thousands of fresh Engram RDMA
-        # READ rows across every Spark rank right through the remote SSH kill window.
+        # Wave 0 carries the exact pre-kill reference prompt (`ref_prompts[0]`, full `burst_max_tokens`
+        # so it stays in flight across the kill window) plus cold-nonce multi-kilotoken Engram prompts
+        # (`ref_prompts[1:]` replaced with 8K cold prompts at `burst_max_tokens`) so `engram-lookahead`
+        # streams hundreds of thousands of fresh Engram RDMA READ rows across every Spark rank right
+        # through the remote SSH kill window.
         cold_wave0 = build_g3_prefill_prompts(
             f"{arm.nonce_seed}-g5a-w0",
             target_tokens=burst_prompt_tokens,
@@ -8565,10 +8568,15 @@ def run_g5_fault_stage(
             t_burst_done = t_burst_start
             inflight_at_kill_start = 0
             inflight_at_kill_done = 0
+            ref_inflight_at_kill_start = False
             waves_submitted = 1
 
             state_lock = threading.Lock()
-            health_probe_lock = threading.Lock()
+            health_probe_cond = threading.Condition()
+            health_probe_in_flight = False
+            health_probe_attempts = 0
+            last_health_probe_ts = float("-inf")
+            last_health_probe_result = False
             wave0_entered = 0
             wave0_finished = 0
             wave0_all_entered = threading.Event()
@@ -8598,6 +8606,7 @@ def run_g5_fault_stage(
                   (cached in `kill_effect_event` once observed). Errors arriving while `/health` is still
                   healthy (`200 OK`) return False and fail closed as `failed_requests`.
                 """
+                nonlocal health_probe_in_flight, health_probe_attempts, last_health_probe_ts, last_health_probe_result
                 if not kill_issued_event.is_set():
                     return False
                 if err_ts < float(kill_result["t_start"]):
@@ -8611,7 +8620,14 @@ def run_g5_fault_stage(
                         return False
                     if err_ts >= float(kill_result["t_done"]):
                         return True
-                with health_probe_lock:
+                probe_timeout = min(0.5, max(float(plan.request_timeout_s) * 0.25, 0.1))
+                with health_probe_cond:
+                    while health_probe_in_flight:
+                        health_probe_cond.wait(timeout=probe_timeout)
+                        if kill_effect_event.is_set():
+                            return True
+                        if not health_probe_in_flight:
+                            return bool(last_health_probe_result)
                     if kill_effect_event.is_set():
                         return True
                     if kill_done_event.is_set():
@@ -8619,15 +8635,29 @@ def run_g5_fault_stage(
                             return False
                         if err_ts >= float(kill_result["t_done"]):
                             return True
-                    probe_timeout = min(2.0, max(float(plan.request_timeout_s) * 0.5, 0.2))
-                    try:
-                        h_code, h_detail = client.check_health(timeout=probe_timeout)
-                    except Exception:  # noqa: BLE001
+                    now = time.monotonic()
+                    if (
+                        health_probe_attempts >= G5A_HEALTH_PROBE_MAX_ATTEMPTS
+                        or (now - last_health_probe_ts) < G5A_HEALTH_PROBE_MIN_INTERVAL_S
+                    ):
                         return False
-                    if parse_g5a_health_response(h_code, h_detail)["terminal_health_recorded"]:
-                        kill_effect_event.set()
-                        return True
-                return False
+                    health_probe_in_flight = True
+                    health_probe_attempts += 1
+                is_terminal = False
+                try:
+                    h_code, h_detail = client.check_health(timeout=probe_timeout)
+                    is_terminal = bool(parse_g5a_health_response(h_code, h_detail)["terminal_health_recorded"])
+                except Exception:  # noqa: BLE001
+                    is_terminal = False
+                finally:
+                    with health_probe_cond:
+                        health_probe_in_flight = False
+                        last_health_probe_ts = time.monotonic()
+                        last_health_probe_result = is_terminal
+                        if is_terminal:
+                            kill_effect_event.set()
+                        health_probe_cond.notify_all()
+                return is_terminal
 
             def _exec_g5a_request(spec: Mapping[str, Any]) -> tuple[str, Any, bool]:
                 nonlocal wave0_entered, wave0_finished
@@ -8678,6 +8708,7 @@ def run_g5_fault_stage(
                     wave0_all_done.wait(timeout=effective_lead_s)
 
                 inflight_at_kill_start = sum(1 for fut, _ in submitted if not fut.done())
+                ref_inflight_at_kill_start = bool(submitted and not submitted[0][0].done())
 
                 def _run_kill() -> None:
                     kill_result["t_start"] = time.monotonic()
@@ -8876,6 +8907,7 @@ def run_g5_fault_stage(
                 "waves_submitted": waves_submitted,
                 "inflight_at_kill_start": inflight_at_kill_start,
                 "inflight_at_kill_done": inflight_at_kill_done,
+                "ref_inflight_at_kill_start": ref_inflight_at_kill_start,
                 "hung_requests": hung_requests,
                 "failed_requests": failed_requests,
                 "terminal_aborted_requests": terminal_aborted_requests,

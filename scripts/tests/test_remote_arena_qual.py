@@ -7981,6 +7981,7 @@ def test_g5a_sustained_burst_overlaps_kill_window_and_classifies_terminal_aborts
     assert ok_run["result"]["verdict"] == "PASS"
     assert sub_ok["evaluation"]["verdict"] == "PASS"
     assert sub_ok["receipt"]["inflight_at_kill_start"] == 4
+    assert sub_ok["receipt"]["ref_inflight_at_kill_start"] is True
     assert sub_ok["receipt"]["waves_submitted"] >= 2
     assert sub_ok["receipt"]["burst_max_tokens"] == mod.G5A_BURST_MIN_MAX_TOKENS
     assert sub_ok["receipt"]["completed_requests"] == 1
@@ -8194,6 +8195,7 @@ def test_ocr1855_g5a_fail_closed_zero_completions_and_pre_kill_ssh_latency(
     class _SshLatencyPrekillClient:
         def __init__(self) -> None:
             self._calls = 0
+            self._prekill_errors_emitted = 0
             self._prekill_health_probes = 0
             self._lock = threading.Lock()
 
@@ -8212,6 +8214,10 @@ def test_ocr1855_g5a_fail_closed_zero_completions_and_pre_kill_ssh_latency(
             if n in (2, 3):
                 # Wait until `ssh docker kill` is actively running, while remote Spark is STILL ALIVE (/health == 200).
                 ssh_in_flight.wait(timeout=2.0)
+                with self._lock:
+                    self._prekill_errors_emitted += 1
+                    if self._prekill_errors_emitted >= 2 and self._prekill_health_probes >= 1:
+                        prekill_probes_done.set()
                 if n == 2:
                     raise mod.SseStreamError(
                         {
@@ -8242,7 +8248,7 @@ def test_ocr1855_g5a_fail_closed_zero_completions_and_pre_kill_ssh_latency(
                 return 503, health_503_body
             with self._lock:
                 self._prekill_health_probes += 1
-                if self._prekill_health_probes >= 2:
+                if self._prekill_errors_emitted >= 2 and self._prekill_health_probes >= 1:
                     prekill_probes_done.set()
             return 200, json.dumps({"status": "ok"})
 
@@ -8250,8 +8256,10 @@ def test_ocr1855_g5a_fail_closed_zero_completions_and_pre_kill_ssh_latency(
         cmd_list = [str(x) for x in cmd]
         if cmd_list[0] == "ssh" and "docker kill" in cmd_list[-1]:
             ssh_in_flight.set()
-            # Keep SSH in flight until BOTH pre-kill errors have probed `/health` and observed 200 OK.
+            # Keep SSH in flight until BOTH pre-kill errors have been raised and `/health` observed 200 OK
+            # (with enough gap past `G5A_HEALTH_PROBE_MIN_INTERVAL_S` before post-kill 503s arrive).
             assert prekill_probes_done.wait(timeout=2.0)
+            time.sleep(mod.G5A_HEALTH_PROBE_MIN_INTERVAL_S + 0.02)
             killed_ssh.set()
             time.sleep(0.02)
             return subprocess.CompletedProcess(cmd_list, 0, "killed\n", "")
@@ -8268,6 +8276,7 @@ def test_ocr1855_g5a_fail_closed_zero_completions_and_pre_kill_ssh_latency(
     sub_ssh = res_ssh["subtests"]["g5a_mid_burst_kill"]
     assert res_ssh["verdict"] == "FAIL"
     assert sub_ssh["receipt"]["completed_requests"] == 1
+    assert sub_ssh["receipt"]["ref_inflight_at_kill_start"] is True
     assert len(sub_ssh["receipt"]["failed_requests"]) == 2
     assert any("spurious pre-kill error" in f for f in sub_ssh["receipt"]["failed_requests"])
     assert any("HTTPError" in f for f in sub_ssh["receipt"]["failed_requests"])
