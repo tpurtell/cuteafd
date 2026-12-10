@@ -224,12 +224,59 @@ impl Tables {
         })
     }
 
+    /// Each table's workspace plane and its little-endian bytes.
+    fn encoded(&self) -> [(&'static str, Vec<u8>); 7] {
+        let i32s = |v: &[i32]| le_bytes(v, i32::to_le_bytes);
+        let i64s = |v: &[i64]| le_bytes(v, i64::to_le_bytes);
+        [("kda.slots", i32s(&self.kda_slots)), ("kda.first", i32s(&self.kda_first)), ("mla.slots", i64s(&self.mla_slots)),
+            ("positions", i64s(&self.positions)), ("page_table", i32s(&self.page_table)), ("seqlens", i32s(&self.seqlens)),
+            ("cu_seqlens", i32s(&self.cu_seqlens))]
+    }
+
     fn rows(&self) -> usize { self.kda_slots.len() }
     fn batch(&self) -> usize { self.seqlens.len() }
 }
 
-fn bytes<T: Copy>(values: &[T], encode: impl Fn(T) -> Vec<u8>) -> Vec<u8> {
-    values.iter().flat_map(|&v| encode(v)).collect()
+/// Little-endian bytes of `values`, encoded into one buffer.
+fn le_bytes<T: Copy, const N: usize>(values: &[T], encode: impl Fn(T) -> [u8; N]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(values.len() * N);
+    for &value in values { out.extend_from_slice(&encode(value)); }
+    out
+}
+
+/// The terminal lifecycle of the execution's teardown. `Drained` only after a completed
+/// drain: a failed or interrupted teardown stays failed, so a later `shutdown` or the owner's
+/// `Drop` reports it and takes the fatal fail-safe path instead of releasing storage a
+/// blocked stream may still use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Terminal {
+    Live,
+    Retiring,
+    Drained,
+    Failed(String),
+}
+
+impl Terminal {
+    /// Begin retirement. `Some` carries the outcome of an earlier teardown.
+    fn retire(&mut self) -> Option<Result<()>> {
+        match self {
+            Self::Live => {
+                *self = Self::Retiring;
+                None
+            }
+            Self::Drained => Some(Ok(())),
+            Self::Retiring => Some(Err(anyhow::anyhow!("Ling terminal teardown did not complete"))),
+            Self::Failed(error) => Some(Err(anyhow::anyhow!("Ling terminal teardown failed: {error}"))),
+        }
+    }
+
+    fn finish(&mut self, result: Result<()>) -> Result<()> {
+        *self = match &result {
+            Ok(()) => Self::Drained,
+            Err(error) => Self::Failed(format!("{error:#}")),
+        };
+        result
+    }
 }
 
 /// One coordinator rank's read-only device side: weights, kernels, owners, workspaces.
@@ -292,7 +339,7 @@ pub(crate) struct LingExecution<'a> {
     verified: Option<usize>,
     /// A decode/verify graph cycle is open until `complete`.
     graph_active: bool,
-    retired: bool,
+    terminal: Terminal,
 }
 
 fn ffn_route(cfg: &Ling3Config, experts: &RoutedExperts<'_>, layer: usize) -> Ffn {
@@ -354,7 +401,7 @@ impl<'a> LingExecution<'a> {
                 for unit in &units { unit.require_scratch(&name, needed)?; }
             }
             let kda_scratch = workspace::kda_scratch(device, rank, &step, decode_rows, decode.kda.layout.scratch)?;
-            let inv_freq = bytes(&resolved.rope.inv_freq(cfg)?, |v: f32| v.to_le_bytes().to_vec());
+            let inv_freq = le_bytes(&resolved.rope.inv_freq(cfg)?, f32::to_le_bytes);
             device.run(|| {
                 for ws in std::iter::once(&decode_ws).chain(&units) { library.copy_h2d(ws.plane("inv_freq")?, &inv_freq)?; }
                 Ok(())
@@ -393,7 +440,7 @@ impl<'a> LingExecution<'a> {
         let core = Core { cfg: cfg.clone(), resolved: resolved.clone(), library, ranks, peer, plan, head,
             _head_workspace: head_workspace, logits };
         Ok(Self { graphs, core, experts, unit_rows: vec![None; waves], verified: None, graph_active: false,
-            retired: false })
+            terminal: Terminal::Live })
     }
 
     fn unit(&self, unit: &Unit) -> Result<UnitRows> {
@@ -463,6 +510,31 @@ impl<'a> LingExecution<'a> {
         Ok(())
     }
 
+    /// Terminal teardown: release the peer and Spark wait words first, so a lane stream
+    /// blocked on a wait whose producer never arrives (a partial submission) completes; then
+    /// drain every lane stream and clear graph storage before any captured owner is released.
+    fn terminal_teardown(&mut self) -> Result<()> {
+        if let Some(graphs) = &mut self.graphs { graphs.abandon(); }
+        self.graph_active = false;
+        if let Some(peer) = &self.core.peer { peer.publish_abort()?; }
+        let device = self.core.ranks[0].stream.device;
+        if let Some(spark) = self.experts.spark.as_mut() { device.run(|| spark.link().terminal_quiesce())?; }
+        self.drain()?;
+        if let Some(spark) = self.experts.spark.as_mut() {
+            let link = spark.link();
+            device.run(|| {
+                link.terminal_drain_copies()?;
+                link.terminal_release()
+            })?;
+        }
+        if let Some(graphs) = &mut self.graphs {
+            // SAFETY: every lane stream and the Spark consumers drained above.
+            unsafe { graphs.clear_drained()?; }
+        }
+        if let Some(peer) = &self.core.peer { peer.finish_terminal(true); }
+        Ok(())
+    }
+
     fn drain(&self) -> Result<()> { self.core.ranks.iter().try_for_each(|rank| rank.stream.drain()) }
 }
 
@@ -493,8 +565,8 @@ impl<'a> Core<'a> {
     /// stream and zero fresh sequences' KDA slots.
     fn upload(&self, scope: Scope, tables: &Tables) -> Result<()> {
         let lib = self.library;
-        let i32s = |v: &[i32]| bytes(v, |x: i32| x.to_le_bytes().to_vec());
-        let i64s = |v: &[i64]| bytes(v, |x: i64| x.to_le_bytes().to_vec());
+        // Encoded once and shared by every rank's upload.
+        let encoded = tables.encoded();
         let header = scope.bucketed.then(|| DecodeStepHeader::new(scope.live, scope.rows, scope.speculative)).transpose()?;
         for (index, rank) in self.ranks.iter().enumerate() {
             let ws = self.workspace(index, scope)?;
@@ -505,13 +577,7 @@ impl<'a> Core<'a> {
                 unsafe { lib.copy_h2d_ordered(dst, data, s) }
             };
             rank.stream.device.run(|| {
-                put("kda.slots", &i32s(&tables.kda_slots))?;
-                put("kda.first", &i32s(&tables.kda_first))?;
-                put("mla.slots", &i64s(&tables.mla_slots))?;
-                put("positions", &i64s(&tables.positions))?;
-                put("page_table", &i32s(&tables.page_table))?;
-                put("seqlens", &i32s(&tables.seqlens))?;
-                put("cu_seqlens", &i32s(&tables.cu_seqlens))?;
+                for (plane, data) in &encoded { put(plane, data)?; }
                 if let Some(header) = &header { put("step_header", header.as_bytes())?; }
                 for &slot in &tables.fresh {
                     for layer in self.cfg.kda_layers() {
@@ -651,36 +717,16 @@ impl<'a> Execution<'a> for LingExecution<'a> {
     fn library(&self) -> &'a NativeLibrary { self.core.library }
 
     fn require_live(&self) -> Result<()> {
-        ensure!(!self.retired, "Ling engine retired");
+        ensure!(self.terminal == Terminal::Live, "Ling engine retired");
         if let Some(peer) = &self.core.peer { peer.require_live()?; }
         if self.experts.spark.is_some() { crate::shared::spark_waves::healthy()?; }
         Ok(())
     }
 
-    /// Terminal teardown: release peer and Spark wait words, drain every lane stream, then
-    /// clear graph storage before any captured operand owner is released.
     fn shutdown(&mut self) -> Result<()> {
-        if self.retired { return Ok(()); }
-        self.retired = true;
-        if let Some(graphs) = &mut self.graphs { graphs.abandon(); }
-        self.graph_active = false;
-        if let Some(peer) = &self.core.peer { peer.publish_abort()?; }
-        let device = self.core.ranks[0].stream.device;
-        if let Some(spark) = self.experts.spark.as_mut() { device.run(|| spark.link().terminal_quiesce())?; }
-        self.drain()?;
-        if let Some(spark) = self.experts.spark.as_mut() {
-            let link = spark.link();
-            device.run(|| {
-                link.terminal_drain_copies()?;
-                link.terminal_release()
-            })?;
-        }
-        if let Some(graphs) = &mut self.graphs {
-            // SAFETY: every lane stream and the Spark consumers drained above.
-            unsafe { graphs.clear_drained()?; }
-        }
-        if let Some(peer) = &self.core.peer { peer.finish_terminal(true); }
-        Ok(())
+        if let Some(done) = self.terminal.retire() { return done; }
+        let result = self.terminal_teardown();
+        self.terminal.finish(result)
     }
 
     fn selector_ready(&mut self, selector: &mut TokenSelector<'a>) -> Result<()> {
@@ -800,7 +846,7 @@ impl<'a> Execution<'a> for LingExecution<'a> {
         let kept: Vec<&Kept> = kept.iter().filter(|k| k.kept.is_some()).collect();
         ensure!(kept.iter().all(|k| k.first_row + k.rows <= rows), "Ling accept outside its verify rows");
         if kept.is_empty() { return Ok(()); }
-        let data = bytes(&commit_tables(&kept)?, |x: i32| x.to_le_bytes().to_vec());
+        let data = le_bytes(&commit_tables(&kept)?, i32::to_le_bytes);
         let lib = self.core.library;
         for rank in &self.core.ranks {
             let commit = rank.commit.as_ref().ok_or(ExecutionError::NoReplay)?;
@@ -857,13 +903,11 @@ fn commit_tables(kept: &[&Kept]) -> Result<Vec<i32>> {
     Ok(tables)
 }
 
+/// Drop is the terminal teardown: a failed, interrupted or earlier failed teardown aborts
+/// before any owner a blocked stream may still use is released.
 impl Drop for LingExecution<'_> {
     fn drop(&mut self) {
-        for rank in &self.core.ranks { rank.stream.drain_or_abort("Ling execution owners"); }
-        if let Some(graphs) = &mut self.graphs {
-            // SAFETY: every lane stream drained above; `graphs` drops before `core`.
-            decode_graph::fatal_drain(unsafe { graphs.clear_drained() }, "Ling decode graphs");
-        }
+        decode_graph::fatal_drain(self.shutdown(), "Ling execution owner drop");
     }
 }
 
@@ -962,6 +1006,63 @@ mod tests {
         }
         assert!(sections.iter().any(|chunk| holds(chunk, Local::Mla)));
         assert!(sections.iter().any(|chunk| !holds(chunk, Local::Kda)));
+    }
+
+    /// The uploaded bytes: each table little-endian at its element width, in plane order.
+    #[test]
+    fn tables_encode_little_endian_per_plane() -> Result<()> {
+        let (a, b) = ([7u32, 9, 11], [3u32]);
+        let t = Tables::decode(&[(2, 126, &a, 2), (5, 0, &b, 1)], 2048, 4096)?;
+        let encoded = t.encoded();
+        assert_eq!(encoded.iter().map(|(plane, _)| *plane).collect::<Vec<_>>(),
+            ["kda.slots", "kda.first", "mla.slots", "positions", "page_table", "seqlens", "cu_seqlens"]);
+        assert_eq!(encoded[0].1, [2, 0, 0, 0, 2, 0, 0, 0, 5, 0, 0, 0]);
+        assert_eq!(encoded[1].1, [0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0]);
+        // Record slots 9 * 64 + 62 = 638 = 0x027e, 639 and 3 * 64 = 192, as I64.
+        assert_eq!(encoded[2].1, [0x7e, 2, 0, 0, 0, 0, 0, 0, 0x7f, 2, 0, 0, 0, 0, 0, 0, 192, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(encoded[3].1.len(), 3 * 3 * 8);
+        assert_eq!(encoded[3].1[..8], 126i64.to_le_bytes());
+        assert_eq!((encoded[4].1.len(), &encoded[4].1[..12]), (3 * 64 * 4, &[7, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0][..]));
+        assert_eq!(encoded[5].1, [127, 0, 0, 0, 128, 0, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(encoded[6].1, [0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0]);
+        // Every cell is its element's own `to_le_bytes`, negatives (masked rows) included.
+        let padded = t.padded(4)?;
+        let cells: Vec<u8> = padded.mla_slots.iter().flat_map(|slot| slot.to_le_bytes()).collect();
+        assert_eq!(padded.encoded()[2].1, cells);
+        assert_eq!(padded.encoded()[2].1[24..], [0xff; 8]);
+        assert_eq!(le_bytes(&[1.5f32, -2.0], f32::to_le_bytes), [0, 0, 0xc0, 0x3f, 0, 0, 0, 0xc0]);
+        Ok(())
+    }
+
+    /// A partial submission can leave a lane stream on a peer or Spark wait: every exit,
+    /// Drop included, is the terminal teardown, which releases the wait words before any
+    /// drain, and a teardown that failed or unwound never turns into a plain drain.
+    #[test]
+    fn drop_after_a_partial_submission_releases_waits_before_draining() {
+        let mut terminal = Terminal::Live;
+        assert!(terminal.retire().is_none(), "the first shutdown runs the teardown");
+        assert!(terminal.finish(Err(anyhow::anyhow!("peer abort publication failed"))).is_err());
+        for _ in 0..2 {
+            let again = terminal.retire().expect("the teardown already ran");
+            assert!(again.unwrap_err().to_string().contains("peer abort publication failed"));
+        }
+        let mut interrupted = Terminal::Live;
+        assert!(interrupted.retire().is_none());
+        assert!(interrupted.retire().unwrap().is_err(), "an unwound teardown is not drained");
+        let mut clean = Terminal::Live;
+        assert!(clean.retire().is_none() && clean.finish(Ok(())).is_ok());
+        assert!(clean.retire().unwrap().is_ok());
+        let source = include_str!("execution.rs").split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        // Drop has no drain of its own.
+        let drop = source.split("impl Drop for LingExecution").nth(1).unwrap();
+        assert!(drop.contains("fatal_drain(self.shutdown(), \"Ling execution owner drop\")") && !drop.contains(".drain"));
+        assert!(!source.contains("drain_or_abort"));
+        let teardown = source.split("fn terminal_teardown(&mut self)").nth(1).unwrap().split("\n    fn ").next().unwrap();
+        let at = |needle: &str| teardown.find(needle).unwrap_or_else(|| panic!("teardown lacks {needle}"));
+        assert!(at("publish_abort()") < at("self.drain()") && at("terminal_quiesce()") < at("self.drain()"));
+        assert!(at("self.drain()") < at("clear_drained()") && at("clear_drained()") < at("finish_terminal(true)"));
+        let shutdown = source.split("    fn shutdown(&mut self)").nth(1).unwrap().split("\n    fn ").next().unwrap();
+        assert!(shutdown.contains("self.terminal.retire()") && shutdown.contains("self.terminal.finish(result)"));
     }
 
     #[test]
