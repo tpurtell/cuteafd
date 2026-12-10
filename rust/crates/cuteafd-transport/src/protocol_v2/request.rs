@@ -257,6 +257,25 @@ impl ExpertProtocolV2Request {
         Ok(self)
     }
 
+    /// Referenced partial replies (`EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REFERENCE`): every
+    /// compressed record carries its gain. Set after `with_partial_replies`.
+    pub fn with_partial_reference(mut self) -> Result<Self> {
+        self.header.flags |= super::EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REFERENCE;
+        self.validate()?;
+        Ok(self)
+    }
+
+    pub fn partial_reference(&self) -> bool {
+        self.header.flags & super::EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REFERENCE != 0
+    }
+
+    /// The partial reply payload this request asks for, trailers included under the
+    /// reference flag; `None` without partial replies.
+    pub fn partial_payload_bytes(&self, topk: usize, width: usize) -> Result<Option<usize>> {
+        self.partial.as_ref().map(|plan| Ok(plan.layout_with(topk, width, self.partial_reference())?.total))
+            .transpose()
+    }
+
     pub fn with_debug_checksum(mut self) -> Self {
         self.header.flags |= EXPERT_PROTOCOL_V2_FLAG_DEBUG_CHECKSUM;
         self
@@ -581,6 +600,12 @@ impl ExpertProtocolV2Request {
             (Some(plan), true) => plan.validate(self.rows.len())?,
             (None, false) => {}
             _ => bail!("ExpertProtocolV2 partial reply flag and plan disagree"),
+        }
+        if let (Some(plan), true) = (&self.partial, self.partial_reference()) {
+            let used = |region: u8| plan.regions.contains(&region);
+            anyhow::ensure!((!used(1) || plan.wide.reference_format().is_some())
+                && (!used(2) || plan.wide.other().reference_format().is_some()),
+                "ExpertProtocolV2 partial reference on a plain NVFP4 region");
         }
         let stream_plan = self.stream_plan_enabled();
         let stream_data = self.stream_data_enabled();

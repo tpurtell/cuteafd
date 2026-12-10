@@ -25,8 +25,10 @@ pub mod coordinator_programs;
 pub mod expert_geometry;
 pub mod expert_usage;
 pub mod spark_executions;
+pub mod i6_row;
 pub mod i8_row;
 pub mod nvfp4_row;
+pub mod reply_ref;
 pub mod spark_reply;
 pub use spark_reply::SparkReplyFormat;
 pub use spark_executions::{covering_export, DecodeExecution, ExecutionAdmissionError, ExecutionOwner,

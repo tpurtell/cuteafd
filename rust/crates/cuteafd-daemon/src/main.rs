@@ -716,6 +716,9 @@ async fn run() -> Result<()> {
     };
     let (command, matches, initial_budget, initial_vision, initial_audio, initial_image_cap, initial_fetch, initial_wait, initial_reply, initial_weight_budget, initial_graph_floor, initial_graph_policy) =
         parse(Cli::command().get_matches());
+    let reply_transform = |matches: &clap::ArgMatches| matches
+        .try_get_one::<cuteafd_core::spark_reply::SparkReplyTransform>("spark_reply_transform").ok().flatten().copied();
+    let initial_transform = reply_transform(&matches);
     let mut selected_view = None;
     // `serve` and `golden` pick the family and stand for its own command.
     let (mut command, matches, family_budget, family_vision, family_audio, family_image_cap, family_fetch, wait_policy, family_reply, family_weight_budget, family_graph_floor, family_graph_policy) = match command {
@@ -758,6 +761,12 @@ async fn run() -> Result<()> {
     anyhow::ensure!(!reply.selects_i8() || matches!(command, Commands::ServeErgo(_) | Commands::ErgoGolden(_)
         | Commands::Expertd(_) | Commands::Plan(_)), cuteafd_core::spark_reply::I8_FAMILIES);
     cuteafd_core::spark_reply::set_requested(reply).map_err(anyhow::Error::msg)?;
+    // The planner refuses with its checkpoint's family; every other command here.
+    let transform = reply_transform(&matches).or(initial_transform).unwrap_or_default();
+    if !matches!(command, Commands::Plan(_)) {
+        transform.admit(None, reply)?;
+    }
+    cuteafd_core::spark_reply::set_requested_transform(transform).map_err(anyhow::Error::msg)?;
     // Read by the coordinator and every Spark worker from the same keys.
     cuteafd_transport::wait_policy::set_wait_policy(wait_policy)?;
     if let Some((_, options)) = matches.subcommand() {

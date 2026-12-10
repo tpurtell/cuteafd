@@ -189,6 +189,10 @@ pub(crate) struct Cli {
     /// Spark decode and speculative verify replies (BF16 when omitted).
     #[arg(long, global = true, env = "CUTEAFD_SPARK_DECODE_REPLY_FORMAT")]
     pub(crate) spark_decode_reply_format: Option<cuteafd_core::SparkReplyFormat>,
+    /// Reference transform on compressed Spark partial replies (off, mean, svd; default off).
+    /// Everything but off is refused until the referenced reply kernels are bound.
+    #[arg(long, global = true, env = "CUTEAFD_SPARK_REPLY_TRANSFORM")]
+    pub(crate) spark_reply_transform: Option<cuteafd_core::spark_reply::SparkReplyTransform>,
     #[arg(long, global = true, env = "VISION")]
     pub(crate) vision: Option<cuteafd_loader::plan::MediaMode>,
     #[arg(long, global = true, env = "AUDIO")]
@@ -1162,6 +1166,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn reply_transform_is_a_global_selection_defaulting_to_none() {
+        use clap::Parser;
+        use cuteafd_core::spark_reply::SparkReplyTransform;
+        let omitted = super::Cli::try_parse_from(["cuteafd", "plan", "/model"]).unwrap();
+        assert_eq!(omitted.spark_reply_transform, None);
+        for (text, value) in [("off", SparkReplyTransform::Off), ("mean", SparkReplyTransform::Mean),
+            ("svd", SparkReplyTransform::Svd)] {
+            for argv in [vec!["cuteafd", "--spark-reply-transform", text, "plan", "/model"],
+                vec!["cuteafd", "plan", "/model", "--spark-reply-transform", text]] {
+                assert_eq!(super::Cli::try_parse_from(argv).unwrap().spark_reply_transform, Some(value));
+            }
+        }
+        assert!(super::Cli::try_parse_from(["cuteafd", "--spark-reply-transform", "on", "plan", "/model"]).is_err());
     }
 
     #[test]

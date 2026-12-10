@@ -179,6 +179,11 @@ fn decode_wide(record: &[u8], wide: PartialWire) -> Vec<f32> {
             cuteafd_core::i8_row::decode(record, &mut row);
             row
         }
+        PartialWire::I6 => {
+            let mut row = vec![0.0; WIDTH];
+            cuteafd_core::i6_row::decode(record, &mut row);
+            row
+        }
     }
 }
 

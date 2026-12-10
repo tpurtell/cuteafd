@@ -605,6 +605,7 @@ const PRECISION_SETTINGS: &[&str] = &["CUTEAFD_V41_FP8_HEAD", "fp8-head", "kda-f
     "CUTEAFD_SPARK_PREFILL_REPLY_FORMAT", "CUTEAFD_SPARK_DECODE_REPLY_FORMAT",
     "spark-prefill-reply-format", "spark-decode-reply-format",
     "spark-prefill-reply-format-explicit", "spark-decode-reply-format-explicit",
+    "CUTEAFD_SPARK_REPLY_TRANSFORM", "spark-reply-transform",
     "core-view", "core-view-fingerprint", "core-fp8-recipe", "CUTEAFD_CORE_VIEW"];
 
 /// Quant selection: settings a cross-checkpoint pair may also change, beside the precision
