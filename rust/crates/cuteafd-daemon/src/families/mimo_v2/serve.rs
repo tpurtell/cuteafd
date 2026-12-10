@@ -1377,7 +1377,7 @@ async fn decode_round(lease: LaneLease<'_>, engine: &MimoEngine<'_>, prefix_draf
 /// Serving statistics for `/v1/stats`.
 #[allow(clippy::too_many_arguments)]
 fn publish(stats: &Mutex<serde_json::Value>, requests: u64, generated: u64, active: usize, prefilling: usize,
-    cache: &PrefixCache<HostCopyEngine<'_>>, media: &MediaAdmission<super::media::Prompt, super::media::Encoder>,
+    cache: &PrefixCache<impl cuteafd_hostcache::copy::CopyEngine>, media: &MediaAdmission<super::media::Prompt, super::media::Encoder>,
     preparer: Option<&cuteafd_api::openai::media::MediaPreparer>, reserve: &Reserve, stalled: usize) {
     if requests > 0 {
         static FIRST: std::sync::Once = std::sync::Once::new();
@@ -1389,6 +1389,7 @@ fn publish(stats: &Mutex<serde_json::Value>, requests: u64, generated: u64, acti
         *stats = serde_json::json!({ "draft_policy": history::snapshot(),"requests": requests, "generated_tokens": generated, "active": active,
             "prefilling": prefilling, "prefix_cache": prefix_stats, "kv_reserve": reserve.snapshot(stalled),
             "media": media.stats(prefix_stats.media_key_collisions, preparer.map_or(0, |p| p.memo_hits()))});
+        crate::shared::host_cache_stats::add_host_cache(&mut stats, &prefix_stats, cache.host_config());
     }
 }
 
@@ -1534,6 +1535,49 @@ mod port_tests {
         assert_eq!(plan.points, [(1, 4096), (2, 8192)]);
         split_timed_chunk(&mut plan, 1, 256, 3840);
         assert_eq!(plan.chunks, [256, 4096, 8192]);
+    }
+
+    #[test]
+    fn publish_emits_top_level_host_cache_and_config() {
+        use cuteafd_core::prefix::{OpenPageRows, ReuseRule};
+        use cuteafd_engine::prefix::{FamilyLayout, MarkStore, PageOwners};
+        use cuteafd_hostcache::{config::Config as HostConfig, copy::{CopyModel, StubCopyEngine}};
+
+        let layout = FamilyLayout {
+            open_page: OpenPageRows::NoBmsPages,
+            page_rows: 64,
+            pages: 4,
+            page_bytes: 256,
+            mark_bytes: 64,
+            draft_bytes: 0,
+            draft_page_bytes: 0,
+            rule: ReuseRule::EXACT,
+            mark_store: MarkStore::Arena,
+            page_owners: PageOwners::Uniform,
+        };
+        let prefix_cfg = PrefixConfig { entries: 4, mark_slots: 2, keep_logits: true, min_tokens: 64 };
+        let reserve = Reserve::new(crate::shared::kv_reserve::ReserveArgs::default().config(4096).unwrap(), 64);
+        let media = MediaAdmission::new(EmbeddingCache::new(0), crate::families::mimo_v2::media::Encoder::Off, 16);
+
+        let no_host: PrefixCache<StubCopyEngine> = PrefixCache::new(layout, prefix_cfg, None).unwrap();
+        let stats = Mutex::new(serde_json::Value::Null);
+        publish(&stats, 0, 0, 0, 0, &no_host, &media, None, &reserve, 0);
+        let disabled = stats.lock().unwrap().clone();
+        assert!(disabled["prefix_cache"].is_object(), "{disabled}");
+        assert!(disabled["host_cache"].is_null() && disabled["host_cache_config"].is_null(), "{disabled}");
+
+        let host_cfg = HostConfig { bytes: 1 << 20, chunk_bytes: 1 << 20, ..HostConfig::default() };
+        let expected_host_cfg = HostConfig { min_tokens: 64, ..host_cfg.clone() };
+        let stub = StubCopyEngine::new(CopyModel::default(), 4096, host_cfg.bytes as usize);
+        let with_host = PrefixCache::new(layout, prefix_cfg, Some((host_cfg, stub))).unwrap();
+        publish(&stats, 0, 0, 0, 0, &with_host, &media, None, &reserve, 0);
+        let enabled = stats.lock().unwrap().clone();
+        assert!(enabled["prefix_cache"].is_object(), "{enabled}");
+        assert_eq!(enabled["host_cache"]["quota_bytes"], expected_host_cfg.bytes, "{enabled}");
+        for key in ["stores_completed", "store_bytes", "device_evictions", "host_hits", "restores", "restore_bytes"] {
+            assert_eq!(enabled["host_cache"][key], 0, "missing/unexpected {key}: {enabled}");
+        }
+        assert_eq!(enabled["host_cache_config"], serde_json::to_value(&expected_host_cfg).unwrap(), "{enabled}");
     }
 }
 
