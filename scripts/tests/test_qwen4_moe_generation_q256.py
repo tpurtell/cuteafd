@@ -98,6 +98,25 @@ class Q256Contract(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"route differs"):
             gi.validate_identity(trial,trial["binding"])
 
+    @unittest.skipUnless(os.environ.get("QWEN4_MOE_10028_PARTIAL"),"actual Q256 RED receipt optional")
+    def test_actual_failed_q256_scope_binding_not_promoted(self):
+        path=Path(os.environ["QWEN4_MOE_10028_PARTIAL"])
+        manifest=(path.parent/"SHA256SUMS").read_bytes()
+        self.assertEqual(hashlib.sha256(manifest).hexdigest(),
+                         "b004b64366e2d09cef1bd5279c96118de056d69b746f541a1d235b84c50b3823")
+        entries={str(Path(l.split()[-1])):l.split()[0] for l in manifest.decode().splitlines()}
+        self.assertEqual(sources.sha256(path),entries[path.name])
+        old=json.loads(path.read_bytes())
+        self.assertFalse(old["passed"])
+        self.assertEqual(old["schema"],q256.SCHEMA)
+        self.assertEqual(old["failure"],"Q256 scope lacks native indexed attention layers")
+        self.assertNotEqual(old["binding"]["attention_q256_sha256"],sources.sha256(q256.__file__))
+        with self.assertRaises(ValueError):
+            gi.validate_identity(old,old["binding"])
+        trial={**old,"passed":True}
+        with self.assertRaisesRegex(ValueError,"route differs"):
+            gi.validate_identity(trial,trial["binding"])
+
     def test_cli_route_requires_bf16_before_snapshot(self):
         spec=importlib.util.spec_from_file_location("q256_cli",ROOT/"scripts/bench/fidelity-set.py")
         cli=importlib.util.module_from_spec(spec);spec.loader.exec_module(cli)
@@ -230,36 +249,115 @@ class ActualVendorQ256(unittest.TestCase):
     def test_real_saved_operand_native_sparse_non_square_mask(self):
         self.run_actual_component(257,513,16,2,32,32,native_strided=True)
 
+    def native_meta_topology(self):
+        # Exact checkpoint metadata and actual pinned vendor constructor;
+        # all parameters are storage-free meta, no Family/model or forward.
+        from transformers.models.qwen4_moe import configuration_qwen4_moe as config_module
+        self.assertEqual(sources.sha256(config_module.__file__),
+                         "5d714f2a1eed524da9b0d74daf425641733fb5028efb2868760b60660fd7334a")
+        raw = Path(os.environ["QWEN4_MOE_TEST_SNAPSHOT"]) / "config.json"
+        self.assertEqual(sources.sha256(raw),
+                         "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba")
+        text_config = json.loads(raw.read_bytes())["text_config"]
+        indexed = list(range(3,40,4))
+        self.assertEqual([i for i,k in enumerate(text_config["layer_types"]) if k=="full_attention"],indexed)
+        config = config_module.Qwen4MoeTextConfig(**text_config)
+        config._attn_implementation = "eager"
+        config.output_attentions = False
+        self.assertEqual(config.layer_types,
+                         ["indexed_attention" if i in indexed else "linear_attention" for i in range(40)])
+        with self.torch.device("meta"):
+            layers = [self.vendor.Qwen4MoeTextDecoderLayer(config,i) for i in range(40)]
+        self.assertEqual([layer.layer_type for layer in layers],config.layer_types)
+        self.assertTrue(all(p.is_meta for layer in layers for p in layer.parameters()))
+        self.assertTrue(all(b.is_meta for layer in layers for b in layer.buffers()))
+        self.assertEqual([layer.self_attn.indexer.layer_idx for layer in layers if
+                          layer.layer_type == "indexed_attention"],indexed)
+        return SimpleNamespace(config=config,layers=layers),indexed
+
+    def scoped_modules(self, tx):
+        for layer in tx.layers:
+            yield layer
+            if layer.layer_type == "linear_attention":
+                yield layer.linear_attn
+            else:
+                yield layer.self_attn
+                yield layer.self_attn.indexer
+
     def test_actual_vendor_interface_dispatch_scope_restore(self):
-        # No model construction/forward; actual vendor get_interface used
-        # with protocol-only fake layer objects and test double for tile call.
         vendor=self.vendor
-        class Module:
-            def forward(self):return "unchanged"
-        g=Module();g.layer_type="linear_attention";g.linear_attn=Module()
-        a=Module();a.layer_type="full_attention";a.self_attn=Module();a.self_attn.indexer=Module()
-        tx=SimpleNamespace(config=SimpleNamespace(_attn_implementation="eager",output_attentions=False),
-                           layers=[g,a])
+        tx,indexed=self.native_meta_topology()
+        modules=list(self.scoped_modules(tx))
+        self.assertEqual(len(modules),90)
+        saved=[m.forward for m in modules]
         original=vendor.eager_attention_forward
         q=SimpleNamespace(shape=(1,16,4096,256))
-        mod=SimpleNamespace(layer_idx=1)
+        # Protocol-only tile-call double: actual dispatcher and native
+        # layer/indexer instances, no forward of any model parameter.
         with patch.object(q256,"tiled_eager",return_value=("protocol-only",None)) as tile:
             with q256.long_prefill(vendor,tx,PhaseTrace(),None):
-                self.assertEqual(g.forward(),"unchanged")
+                self.assertTrue(all("forward" in m.__dict__ for m in modules))
                 fn=vendor.ALL_ATTENTION_FUNCTIONS.get_interface("eager",vendor.eager_attention_forward)
-                self.assertEqual(fn(mod,q,None,None,None,1),("protocol-only",None))
-                tile.assert_called_once()
+                for i in indexed:
+                    self.assertEqual(fn(tx.layers[i].self_attn,q,None,None,None,1),("protocol-only",None))
+                self.assertEqual([call.args[1].layer_idx for call in tile.call_args_list],indexed)
             self.assertIs(vendor.eager_attention_forward,original)
-            self.assertNotIn("forward",g.__dict__)
-            self.assertNotIn("forward",a.self_attn.indexer.__dict__)
-            with self.assertRaisesRegex(ValueError,"coverage incomplete"):
-                with q256.long_prefill(vendor,tx,PhaseTrace(),None):
-                    pass
-            self.assertIs(vendor.eager_attention_forward,original)
+            self.assertTrue(all("forward" not in m.__dict__ for m in modules))
+            self.assertEqual([m.forward for m in modules],saved)
+            for case in ("missing","reordered","duplicate","impostor","short"):
+                with self.subTest(case=case):
+                    with self.assertRaisesRegex(ValueError,"coverage incomplete|extent or layer order"):
+                        with q256.long_prefill(vendor,tx,PhaseTrace(),None):
+                            fn=vendor.eager_attention_forward
+                            if case=="reordered":
+                                fn(tx.layers[indexed[1]].self_attn,q,None,None,None,1)
+                            elif case=="duplicate":
+                                for _ in range(2):
+                                    fn(tx.layers[indexed[0]].self_attn,q,None,None,None,1)
+                            elif case=="impostor":
+                                fn(SimpleNamespace(layer_idx=indexed[0]),q,None,None,None,1)
+                            elif case=="short":
+                                fn(tx.layers[indexed[0]].self_attn,SimpleNamespace(shape=(1,16,1,256)),
+                                   None,None,None,1)
+                    self.assertIs(vendor.eager_attention_forward,original)
+                    self.assertEqual([m.forward for m in modules],saved)
             with self.assertRaisesRegex(RuntimeError,"native first failure"):
                 with q256.long_prefill(vendor,tx,PhaseTrace(),None):
                     raise RuntimeError("native first failure")
             self.assertIs(vendor.eager_attention_forward,original)
+            self.assertTrue(all("forward" not in m.__dict__ for m in modules))
+            self.assertEqual([m.forward for m in modules],saved)
+
+    def test_actual_native_topology_rejections_before_patch(self):
+        tx,indexed=self.native_meta_topology()
+        vendor=self.vendor
+        original=vendor.eager_attention_forward
+        modules=list(self.scoped_modules(tx))
+        saved=[m.forward for m in modules]
+        def reject(pattern):
+            with self.assertRaisesRegex(ValueError,pattern):
+                with q256.long_prefill(vendor,tx,PhaseTrace(),None):
+                    self.fail("invalid topology entered scoped dispatcher")
+            self.assertIs(vendor.eager_attention_forward,original)
+            self.assertEqual([m.forward for m in modules],saved)
+        with patch.object(tx.config,"layer_types",["full_attention"]*40):
+            reject("normalized native text topology")
+        with patch.object(tx,"layers",tx.layers[:-1]):
+            reject("normalized native text topology")
+        with patch.object(tx.layers[indexed[0]],"layer_type","full_attention"):
+            reject("layer topology differs")
+        wrong=list(tx.layers)
+        wrong[0],wrong[1]=wrong[1],wrong[0]
+        with patch.object(tx,"layers",wrong):
+            reject("linear layer order differs")
+        wrong=list(tx.layers)
+        wrong[indexed[1]]=wrong[indexed[0]]
+        with patch.object(tx,"layers",wrong):
+            reject("indexed layer order or indexer differs")
+        with patch.object(tx.layers[indexed[0]].self_attn,"indexer",None):
+            reject("indexed layer order or indexer differs")
+        with patch.object(tx.layers[indexed[0]].self_attn.indexer,"layer_idx",indexed[1]):
+            reject("indexed layer order or indexer differs")
 
 
 if __name__=="__main__":

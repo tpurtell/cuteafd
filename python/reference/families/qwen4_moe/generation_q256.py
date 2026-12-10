@@ -124,7 +124,34 @@ def long_prefill(reference, text, trace, cuda):
     if (getattr(original, "_qwen559_q256", False)
             or reference.ALL_ATTENTION_FUNCTIONS.get_interface("eager", original) is not original):
         raise ValueError("Q256 requires the pinned native eager interface")
-    expected_layers = [i for i, layer in enumerate(text.layers) if layer.layer_type == "full_attention"]
+    # The vendor normalizes the checkpoint's raw "full_attention" label
+    # to "indexed_attention" before constructing decoder layers. Bind the
+    # actual native layer instances and ordered component indices to that
+    # normalized config before installing any temporary replacement.
+    topology = tuple(text.config.layer_types)
+    if (len(topology) != text.config.num_hidden_layers
+            or len(text.layers) != len(topology)
+            or any(kind not in ("linear_attention", "indexed_attention") for kind in topology)):
+        raise ValueError("Q256 requires normalized native text topology")
+    expected_layers = []
+    for index, (layer, kind) in enumerate(zip(text.layers, topology)):
+        if (not isinstance(layer, reference.Qwen4MoeTextDecoderLayer)
+                or layer.layer_type != kind):
+            raise ValueError("Q256 native layer topology differs from config")
+        if kind == "linear_attention":
+            component = getattr(layer, "linear_attn", None)
+            if (not isinstance(component, reference.Qwen4MoeTextGatedDeltaNet)
+                    or component.layer_idx != index):
+                raise ValueError("Q256 native linear layer order differs")
+        else:
+            component = getattr(layer, "self_attn", None)
+            indexer = getattr(component, "indexer", None)
+            if (not isinstance(component, reference.Qwen4MoeTextAttention)
+                    or component.layer_idx != index
+                    or not isinstance(indexer, reference.Qwen4MoeTextQSAIndexer)
+                    or indexer.layer_idx != index):
+                raise ValueError("Q256 native indexed layer order or indexer differs")
+            expected_layers.append(index)
     if not expected_layers:
         raise ValueError("Q256 scope lacks native indexed attention layers")
     observed_layers = []
@@ -141,7 +168,7 @@ def long_prefill(reference, text, trace, cuda):
 
     def interface(module, query, key, value, attention_mask, scaling, dropout=0.0, **kwargs):
         if (query.shape[-2] < MIN_TILED_Q or len(observed_layers) >= len(expected_layers)
-                or module.layer_idx != expected_layers[len(observed_layers)]):
+                or module is not text.layers[expected_layers[len(observed_layers)]].self_attn):
             raise ValueError("unexpected native attention extent or layer order in Q256 scope")
         result = tiled_eager(original, module, query, key, value, attention_mask, scaling,
                              dropout=dropout, trace=trace, cuda=cuda, **kwargs)
@@ -156,7 +183,7 @@ def long_prefill(reference, text, trace, cuda):
             wrap(layer, "q256_layer", index)
             if layer.layer_type == "linear_attention":
                 wrap(layer.linear_attn, "q256_native_gdn", index)
-            elif layer.layer_type == "full_attention":
+            elif layer.layer_type == "indexed_attention":
                 wrap(layer.self_attn, "q256_native_full_attention", index)
                 wrap(layer.self_attn.indexer, "q256_native_qsa", index)
             else:
