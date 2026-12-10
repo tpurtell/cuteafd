@@ -5025,9 +5025,14 @@ def mini_g9_typed_ready(fixture, arm):
     quota = 0 if arm.role == "chunk1_ref" else 4 << 30
     row["provenance"].update(sequences=4, pool_tokens=8192, context_tokens=4096, host_cache_bytes=quota)
     stats["kv_geometry"].update(capacity_tokens=8192, pages=128)
+    stats["prefix_cache"].update(pages=128, pages_free=128)
     if quota:
         stats["host_cache"] = dict.fromkeys(
-            ("device_evictions", "stores_completed", "store_bytes", "restores", "host_hits", "restore_bytes"), 0)
+            ("device_evictions", "stores_completed", "store_bytes", "restores", "host_hits", "restore_bytes",
+             "stores_failed", "store_drain_timeouts", "restore_failures", "restore_timeouts",
+             "store_latency_sum_ns", "restore_latency_sum_ns"), 0)
+        stats["host_cache"]["quota_bytes"] = quota
+        stats["prefix_cache"]["host"] = deepcopy(stats["host_cache"])
         stats["host_cache_config"] = {"bytes": quota, "chunk_bytes": 256 << 20}
     return stats
 
@@ -5217,7 +5222,8 @@ def test_mini_g9_named_memory_and_first_request_invariants(tmp_path):
         mod._validate_mini_g9_after(bad, ready)
 
 
-@pytest.mark.parametrize("failure", [None, "model", "memory", "ready-owners"])
+@pytest.mark.parametrize("failure", [None, "model", "memory", "ready-owners", "device-miss",
+    "host-mark-only", "host-counter-absent", "count-mismatch", "no-eviction", "cold-mismatch", "pinned-growth"])
 def test_mini_g9_mock_only_two_arm_wiring_and_sealing(tmp_path, monkeypatch, failure):
     """Pure mocked client/launch; no socket/server, model, or reference data."""
     from copy import deepcopy
@@ -5243,13 +5249,21 @@ def test_mini_g9_mock_only_two_arm_wiring_and_sealing(tmp_path, monkeypatch, fai
             stats = mini_g9_typed_after(fixture, arm, n) if n else mini_g9_typed_ready(fixture, arm)
             if arm.role == "candidate":
                 hc = stats["host_cache"]
-                if state["fillers"] >= 2:
+                if state["fillers"] >= 2 and failure != "no-eviction":
                     hc.update(device_evictions=1, stores_completed=1, store_bytes=128)
+                pc = stats["prefix_cache"]
+                if n > 0:
+                    pc.update(pages_free=127, pages_retained=1, entries_prompt=1, marks_in_use=1)
+                if n >= 2 and failure != "device-miss":
+                    pc.update(hits=1, hit_tokens=64, device_hits=1)
                 if state["restored"]:
                     hc.update(restores=1, host_hits=1, restore_bytes=128)
-                stats["prefix_cache"] = {"pages":128, "pages_free":127, "pages_retained":1,
-                                         "mark_family":True, "entries_prompt":1, "entries_turn":0,
-                                         "marks_in_use":1, "marks_on_host":0}
+                    pc.update(hits=2, hit_tokens=128, host_hits=1,
+                              promotions=0 if failure == "host-mark-only" else 1,
+                              mark_promotions=1 if failure == "host-mark-only" else 0)
+                    if failure == "host-counter-absent":
+                        hc.pop("restore_failures")
+                pc["host"] = deepcopy(hc)
             return stats
         def get_stats(self, timeout=30.0):
             stats = self.snapshot()
@@ -5272,20 +5286,37 @@ def test_mini_g9_mock_only_two_arm_wiring_and_sealing(tmp_path, monkeypatch, fai
             if failure == "memory":
                 stats["memory_reconciliation"]["ready"]["devices"][0]["owners"]["other_bytes"] = 1
             return stats
-        def chat_completion_greedy(self, *, model, messages, max_tokens):
-            assert state["poll"] >= 3 and model == plan.topology.model_id
+        def get_mini_g9_pinned_inventory(self, timeout=10.0):
+            import time
+            return {"inventory": {"stage": "coordinator", "sampled_unix_s": time.time(),
+                "pinned": {"tracked": 128 + int(failure == "pinned-growth" and state["requests"] > 0)}}}
+        def count_greedy_prompt_tokens(self, *, model, messages, max_tokens):
+            assert model == plan.topology.model_id
+            filler = messages[0]["content"].startswith("[g9-bms-filler-")
+            count = (4000, 4000, 2240)[state["fillers"]] if filler and failure == "no-eviction" else 256
+            seen.append(("count", state["arm"].arm_id, filler, count))
+            return {"input_tokens": count, "exact_token_count": True}
+        def chat_completion_greedy(self, *, model, messages, max_tokens, raw_cache_usage):
+            assert raw_cache_usage and state["poll"] >= 3 and model == plan.topology.model_id
             if state["requests"] > 0:
                 assert state["after_poll"] == 1  # waited through first_request null
             state["requests"] += 1
             txt = messages[0]["content"]
             filler = txt.startswith("[g9-bms-filler-")
+            count = (4000, 4000, 2240)[state["fillers"]] if filler and failure == "no-eviction" else 256
             if filler:
                 state["fillers"] += 1
+                if failure == "count-mismatch":
+                    count += 1
             elif state["fillers"]:
                 state["restored"] = True
             seen.append(("prompt", state["arm"].arm_id, filler))
-            return {"content":"mock-only constant", "finish_reason":"stop", "completion_tokens":1,
-                    "prompt_tokens":256, "prompt_cache_hit_tokens":64 if not filler and state["requests"]>1 else 0}
+            hit = 64 if not filler and state["requests"] > 1 and failure != "device-miss" else 0
+            usage = {"prompt_tokens": count, "completion_tokens": 1, "prompt_cache_hit_tokens": hit}
+            content = ("mock-only different" if failure == "cold-mismatch" and state["arm"].role == "candidate"
+                       else "mock-only constant")
+            return {"content": content, "reasoning_content": "", "finish_reason":"stop", **usage,
+                    "raw_usage": usage}
     if failure == "ready-owners":
         audit = mod.audit_bms_memory_ledger
         def rejected(*args, **kwargs):
@@ -5300,8 +5331,24 @@ def test_mini_g9_mock_only_two_arm_wiring_and_sealing(tmp_path, monkeypatch, fai
     sums = (out/"SHA256SUMS").read_text()
     if failure:
         assert result["overall_verdict"] == "FAIL"
-        assert not any(x[0]=="prompt" for x in seen)
-        assert len([x for x in seen if x[0]=="stop"]) == 1
+        prompts = [x for x in seen if x[0] == "prompt"]
+        if failure in {"model", "memory", "ready-owners"}:
+            assert not prompts
+            assert len([x for x in seen if x[0]=="stop"]) == 1
+        elif failure == "device-miss":
+            assert len(prompts) == 3 and not any(x[2] for x in prompts)
+        elif failure == "count-mismatch":
+            assert len(prompts) == 4 and sum(x[2] for x in prompts) == 1
+        elif failure == "no-eviction":
+            assert len(prompts) == 6 and sum(x[2] for x in prompts) == 3
+            assert sum(x[3] for x in seen if x[0] == "count" and x[2]) == 10240
+            assert not state["restored"]
+        elif failure == "cold-mismatch":
+            assert len(prompts) == 2 and not state["restored"]
+        elif failure in {"host-mark-only", "host-counter-absent"}:
+            assert len(prompts) == 6 and state["restored"]
+        elif failure == "pinned-growth":
+            assert prompts
         assert f"mini-g9-evidence-{plan.g9_arms[0].arm_id}-ready.json" in sums
         return
     assert result["overall_verdict"] == "PASS"
@@ -5339,9 +5386,10 @@ def test_mini_g9_mock_timeout_seals_last_publication_before_cleanup(tmp_path, mo
         return 0.0
     monkeypatch.setattr(mod, "_launch_arm", launch)
     real_wait = mod.wait_mini_g9_snapshot
-    def bounded(fetch, record, *, after_request):
+    def bounded(fetch, record, *, after_request, expected_requests=None):
         now = [0.]
-        return real_wait(fetch, record, after_request=after_request, timeout_s=.2, poll_s=.05,
+        return real_wait(fetch, record, after_request=after_request, expected_requests=expected_requests,
+                         timeout_s=.2, poll_s=.05,
                          clock=lambda: now[0], sleep=lambda dt: now.__setitem__(0, now[0]+dt))
     monkeypatch.setattr(mod, "wait_mini_g9_snapshot", bounded)
 
@@ -5358,10 +5406,18 @@ def test_mini_g9_mock_timeout_seals_last_publication_before_cleanup(tmp_path, mo
             return plan.topology.model_id
         def get_memory_snapshot(self):
             return mini_g9_typed_ready(fixture, arm)
+        def get_mini_g9_pinned_inventory(self, timeout=10.0):
+            import time
+            return {"inventory": {"stage": "coordinator", "sampled_unix_s": time.time(),
+                                  "pinned": {"tracked": 128}}}
+        def count_greedy_prompt_tokens(self, **kw):
+            return {"input_tokens": 256, "exact_token_count": True}
         def chat_completion_greedy(self, **kw):
             assert phase == "after" and state["requests"] == 0
             state["requests"] += 1
-            return {"content": "mock-only", "finish_reason": "stop", "completion_tokens": 1}
+            usage = {"prompt_tokens": 256, "completion_tokens": 1, "prompt_cache_hit_tokens": 0}
+            return {"content": "mock-only", "reasoning_content": "", "finish_reason": "stop",
+                    **usage, "raw_usage": usage}
     def stop(cmd, **kw):
         state["stops"] += 1
         return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -5376,3 +5432,106 @@ def test_mini_g9_mock_timeout_seals_last_publication_before_cleanup(tmp_path, mo
         assert raw["stats"] is None
     else:
         assert raw["requests"] == 1 and raw["memory_reconciliation"]["first_request"] is None
+
+
+def test_mini_g9_count_and_completion_use_identical_chat_body(monkeypatch):
+    """Protocol unit test with an injected transport; no model or tokenizer fixture."""
+    mod = load_module(launch_report=None)
+    seen = []
+
+    class Response:
+        headers = {"Content-Type": "application/json"}
+        def __init__(self, value):
+            self.value = value
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return None
+        def read(self):
+            return json.dumps(self.value).encode()
+
+    def urlopen(req, **kwargs):
+        seen.append((req.full_url, req.data, req.headers))
+        if req.full_url.endswith("/v1/bench/count_tokens"):
+            return Response({"input_tokens": 321, "exact_token_count": True})
+        return Response({"choices": [{"message": {"content": "mock-only"},
+            "finish_reason": "stop"}], "usage": {
+                "prompt_tokens": 321, "completion_tokens": 1, "prompt_cache_hit_tokens": 0}})
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", urlopen)
+    client = mod.ServeHttpClient("http://unused.invalid", api_key="mock-token")
+    args = {"model": "mock-only", "messages": [{"role": "user", "content": "test"}], "max_tokens": 24}
+    raw = client.count_greedy_prompt_tokens(**args)
+    reply = client.chat_completion_greedy(**args, raw_cache_usage=True)
+    assert mod._mini_g9_exact_count(raw) == 321
+    assert mod._mini_g9_reply(reply, expected_prompt=321, hit=False) == 0
+    assert seen[0][1:] == seen[1][1:]
+
+
+@pytest.mark.parametrize("bad", [None, {}, {"input_tokens": True, "exact_token_count": True},
+    {"input_tokens": 123, "exact_token_count": False}, {"input_tokens": "123", "exact_token_count": True},
+    {"input_tokens": 0, "exact_token_count": True}])
+def test_mini_g9_exact_count_rejects_untyped_or_estimated(bad):
+    mod = load_module(launch_report=None)
+    with pytest.raises(ValueError, match="exact serving-tokenizer"):
+        mod._mini_g9_exact_count(bad)
+
+
+def test_mini_g9_filler_preflight_recounts_and_stops_without_admission(tmp_path):
+    mod = load_module(launch_report=None)
+    plan, _ = mini_g9_contract(tmp_path, mod)
+    arm = plan.g9_arms[1]
+    calls = []
+
+    class Client:
+        def count_greedy_prompt_tokens(self, **kw):
+            calls.append(kw)
+            return {"input_tokens": len(kw["messages"][0]["content"]) // 4,
+                    "exact_token_count": True}
+
+    filler, count = mod._mini_g9_filler_preflight(plan, arm, Client(), plan.topology.model_id,
+                                                 "mock-seed", 0, 700)
+    assert 0 < count <= 700
+    assert len(calls) == 3  # 8192,4096,2048 characters re-counted, not estimated
+    assert calls[-1]["messages"] == filler["messages"]
+    calls.clear()
+    with pytest.raises(RuntimeError, match="no exact-count filler fits"):
+        mod._mini_g9_filler_preflight(plan, arm, Client(), plan.topology.model_id, "mock-seed", 1, 1)
+    assert len(calls) == 6  # 8192 down to 256; never issues a completion
+
+
+@pytest.mark.parametrize("raw_hit", [None, True, "64", -1, 257])
+def test_mini_g9_reply_rejects_bad_raw_hit_even_if_normalized(raw_hit):
+    mod = load_module(launch_report=None)
+    reply = {"content": "mock-only", "reasoning_content": "", "finish_reason": "length",
+             "prompt_tokens": 256, "completion_tokens": 1, "prompt_cache_hit_tokens": 64,
+             "raw_usage": {"prompt_tokens": 256, "completion_tokens": 1}}
+    if raw_hit is not None:
+        reply["raw_usage"]["prompt_cache_hit_tokens"] = raw_hit
+    with pytest.raises(ValueError, match="Mini G9"):
+        mod._mini_g9_reply(reply, expected_prompt=256, hit=True)
+
+
+def test_mini_g9_pinned_inventory_requires_two_fresh_distinct_publications():
+    mod = load_module(launch_report=None)
+    now = [0.0]
+    records = []
+
+    def sample(t, tracked=128):
+        return {"inventory": {"stage": "coordinator", "sampled_unix_s": t, "pinned": {"tracked": tracked}}}
+
+    replies = iter([sample(99), sample(100), sample(100), sample(101)])
+    value = mod.wait_mini_g9_pinned_inventory(lambda timeout: next(replies), records.append,
+        not_before=100, timeout_s=5, clock=lambda: now[0], wall=lambda: 102,
+        sleep=lambda dt: now.__setitem__(0, now[0] + dt))
+    assert value == 128 and len(records) == 4
+    now[0] = 0
+    with pytest.raises(mod.UnsettledStatsError, match="did not refresh"):
+        mod.wait_mini_g9_pinned_inventory(lambda timeout: sample(100), records.append,
+            not_before=100, timeout_s=1, clock=lambda: now[0], wall=lambda: 102,
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt))
+    now[0] = 0
+    with pytest.raises(ValueError, match="invalid typed pinned"):
+        mod.wait_mini_g9_pinned_inventory(lambda timeout: sample(101, True), records.append,
+            not_before=100, timeout_s=1, clock=lambda: now[0], wall=lambda: 102,
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt))
