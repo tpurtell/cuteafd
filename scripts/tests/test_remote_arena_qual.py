@@ -2771,6 +2771,7 @@ def test_g2_g6_cli_parsing_and_dry_run_plan_matrix(tmp_path: Path, capsys):
                 assert g4i["baseline_arm"]["role"] == "baseline"
                 assert g4i["baseline_arm"]["engram_placement"] == "local"
                 assert g4i["baseline_arm"]["nonce_seed"] == g4i["arm"]["nonce_seed"]
+                assert g4i["baseline_arm"]["launch_env"] == g4i["arm"]["launch_env"]
                 assert "ENGRAM_PLACEMENT=local" in g4i["baseline_arm"]["launch_command"]
                 assert g4i["budgets"]["max_decode_read_us_per_rank"] == 50.0
                 assert g4i["budgets"]["max_spark_cpu_delta_pct"] == 2.0
@@ -3025,10 +3026,15 @@ def test_g4_interference_thresholds_and_proc_stat_parsing():
         "memory": clean_mem,
         "thermal": _make_clean_thermal(),
     }
+    matched_decode_outputs = [
+        {"id": "p0", "prompt_sha256": "h0", "content": "exact-answer-0", "reasoning_content": ""},
+        {"id": "p1", "prompt_sha256": "h1", "content": "exact-answer-1", "reasoning_content": ""},
+    ]
     local_burst = {
         "load_profile": burst_lp,
         "concurrency": 3,
         "moe_tpot_p99_ms": 20.0,
+        "decode_outputs": matched_decode_outputs,
         "memory": clean_mem,
         "thermal": _make_clean_thermal(),
     }
@@ -3038,6 +3044,7 @@ def test_g4_interference_thresholds_and_proc_stat_parsing():
         "decode_read_latency_us_per_rank": 50.0,  # exact <= 50 us/rank boundary passes
         "spark_cpu_pct": {"spark-0": 2.9, "spark-1": 2.5, "spark-2": 2.8, "spark-3": 2.99},  # max delta 1.99% < 2.0%
         "moe_tpot_p99_ms": 21.0,  # exact +5.0% boundary vs matched local_burst (20.0 ms) passes
+        "decode_outputs": [dict(r) for r in matched_decode_outputs],
         "memory": clean_mem,
         "thermal": _make_clean_thermal(),
     }
@@ -3045,10 +3052,22 @@ def test_g4_interference_thresholds_and_proc_stat_parsing():
     assert res_ok["ok"] is True
     assert res_ok["verdict"] == "PASS"
     assert res_ok["matched_load_verified"] is True
+    assert res_ok["burst_prompt_parity_ok"] is True
     assert res_ok["max_observed_spark_cpu_delta_pct"] == 1.99
     assert res_ok["moe_tpot_p99_regression_pct"] == 5.0
     assert res_ok["baseline_moe_tpot_p99_ms"] == 20.0
     assert res_ok["candidate_moe_tpot_p99_ms"] == 21.0
+
+    # Fail closed: missing burst_prompt_parity AND decode_outputs MUST fail closed!
+    res_no_parity = mod.evaluate_g4_interference(
+        quiet,
+        {k: v for k, v in burst_ok.items() if k != "decode_outputs"},
+        baseline_burst_metrics={k: v for k, v in local_burst.items() if k != "decode_outputs"},
+    )
+    assert res_no_parity["verdict"] == "FAIL"
+    assert res_no_parity["matched_load_verified"] is False
+    assert res_no_parity["burst_prompt_parity_ok"] is False
+    assert "missing G4 burst prompt/output parity evidence (fail closed)" in res_no_parity["violations"]
 
     # Fail closed: omitting baseline_burst_metrics MUST NOT fall back to quiet-vs-burst comparison!
     res_no_base = mod.evaluate_g4_interference(quiet, burst_ok)
@@ -6813,12 +6832,17 @@ def test_fix2_g4_matched_load_spark_vs_local_and_fail_closed(tmp_path: Path):
         "memory": clean_mem,
         "thermal": _make_clean_thermal(),
     }
+    base_dec_out = [
+        {"id": "p0", "prompt_sha256": "h1", "content": "exact-answer", "reasoning_content": ""},
+        {"id": "p1", "prompt_sha256": "h2", "content": "second-answer", "reasoning_content": ""},
+    ]
     local_burst = {
         "load_profile": burst_lp,
         "concurrency": 3,
         "prompt_sha256s": hashes_dec,
         "prefill_prompt_sha256s": hashes_pre,
         "moe_tpot_p99_ms": 23.0,
+        "decode_outputs": base_dec_out,
         "memory": clean_mem,
         "thermal": _make_clean_thermal(),
     }
@@ -6830,6 +6854,7 @@ def test_fix2_g4_matched_load_spark_vs_local_and_fail_closed(tmp_path: Path):
         "decode_read_latency_us_per_rank": 3.013,
         "spark_cpu_pct": {"spark-0": 5.75, "spark-1": 5.8, "spark-2": 5.75, "spark-3": 5.76},
         "moe_tpot_p99_ms": 23.5,  # +2.17% vs matched local_burst (+108% vs quiet!) -> PASS!
+        "decode_outputs": [dict(r) for r in base_dec_out],
         "memory": clean_mem,
         "thermal": _make_clean_thermal(),
     }
@@ -6837,7 +6862,19 @@ def test_fix2_g4_matched_load_spark_vs_local_and_fail_closed(tmp_path: Path):
     ok = mod.evaluate_g4_interference(spark_quiet, spark_burst, baseline_burst_metrics=local_burst)
     assert ok["verdict"] == "PASS"
     assert ok["matched_load_verified"] is True
+    assert ok["burst_prompt_parity_ok"] is True
     assert ok["moe_tpot_p99_regression_pct"] == round(100.0 * (23.5 - 23.0) / 23.0, 4)
+
+    # Negative: missing burst_prompt_parity AND absent decode_outputs MUST fail closed (never fail open!).
+    missing_parity = mod.evaluate_g4_interference(
+        spark_quiet,
+        {k: v for k, v in spark_burst.items() if k != "decode_outputs"},
+        baseline_burst_metrics={k: v for k, v in local_burst.items() if k != "decode_outputs"},
+    )
+    assert missing_parity["verdict"] == "FAIL"
+    assert missing_parity["matched_load_verified"] is False
+    assert missing_parity["burst_prompt_parity_ok"] is False
+    assert "missing G4 burst prompt/output parity evidence (fail closed)" in missing_parity["violations"]
 
     # Negative: unmatched load_profile (quiet baseline vs burst candidate) fails closed.
     unmatched_lp = mod.evaluate_g4_interference(
@@ -6911,15 +6948,11 @@ def test_fix2_g4_matched_load_spark_vs_local_and_fail_closed(tmp_path: Path):
     assert any("baseline_burst: memory audit failed" in v for v in dirty_base["violations"])
 
     # Matched burst_prompt_parity passes cleanly; prompt mismatch or greedy output divergence FAILS closed!
-    base_dec_out = [
-        {"id": "p0", "prompt_sha256": "h1", "content": "exact-answer", "reasoning_content": ""},
-        {"id": "p1", "prompt_sha256": "h2", "content": "second-answer", "reasoning_content": ""},
-    ]
     parity_exact = mod.compare_greedy_outputs(base_dec_out, [dict(r) for r in base_dec_out])
     ev_parity_ok = mod.evaluate_g4_interference(
         spark_quiet,
-        spark_burst,
-        baseline_burst_metrics=local_burst,
+        {k: v for k, v in spark_burst.items() if k != "decode_outputs"},
+        baseline_burst_metrics={k: v for k, v in local_burst.items() if k != "decode_outputs"},
         burst_prompt_parity=parity_exact,
     )
     assert ev_parity_ok["verdict"] == "PASS"
@@ -7128,6 +7161,63 @@ def test_fix2_g4_matched_load_spark_vs_local_and_fail_closed(tmp_path: Path):
     st_conf = _run_g4_stage(spark_burst_decode_s=0.0234, base_throttle_s=3.5, tag="conf")
     assert st_conf["verdict"] == "CONFOUNDED"
     assert st_conf["evaluation"]["thermal_confounded"] is True
+
+
+def test_g4_baseline_and_candidate_share_identical_feature_env_differing_only_in_placement(tmp_path: Path):
+    """Review #1813 [IMPORTANT] #2: G4 local baseline and candidate share identical feature/non-placement env, differing ONLY in ENGRAM_PLACEMENT."""
+    mod = load_module()
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+    cfg = _write_topology_config(tmp_path, name="v41-g4-env-parity.config", rtx_gpus=1, spark_count=4)
+    rdma_hf_mirror = tmp_path / "hf-rdma-mirror"
+
+    for fill_mode in ("sparknest", "rdma"):
+        for candidate_auto in (False, True):
+            argv = [
+                "--config",
+                str(cfg),
+                "--wip",
+                "agy-570-g4-env",
+                "--stages",
+                "g4-interference",
+                "--engram-fill",
+                fill_mode,
+                "--wip-cargo-features",
+                "dev-engram-auto-candidate",
+                "--rdma-hf-home",
+                str(rdma_hf_mirror),
+                "--nonce-seed",
+                f"seed-g4-env-{fill_mode}-{candidate_auto}",
+                "--output-dir",
+                str(tmp_path / f"g4-env-{fill_mode}-{candidate_auto}"),
+            ]
+            if candidate_auto:
+                argv.append("--candidate-auto")
+            args = mod.build_parser().parse_args(argv)
+            plan = mod.build_qual_plan(args, session_id=f"sess-g4-env-{fill_mode}", env={}, repo_root=fake_repo)
+            g4_plan = plan.g4_interference_plan
+            base_arm = g4_plan["baseline_arm"]
+            cand_arm = g4_plan["arm"]
+
+            # Launch envs must be byte-for-byte identical (including cargo features, nonce seed, and RDMA overrides).
+            assert base_arm["launch_env"] == cand_arm["launch_env"]
+            assert base_arm["launch_env"]["CUTEAFD_WIP_CARGO_FEATURES"] == "dev-engram-auto-candidate"
+            assert base_arm["launch_env"]["CUTEAFD_BENCH_NONCE_SEED"] == cand_arm["launch_env"]["CUTEAFD_BENCH_NONCE_SEED"]
+            if fill_mode == "rdma":
+                assert base_arm["launch_env"]["CUTEAFD_SPARKNEST_RUN_DIR"] == "/nonexistent/remote-arena-rdma-fill"
+                assert base_arm["launch_env"]["HF_HOME"] == str(rdma_hf_mirror)
+            else:
+                assert "CUTEAFD_SPARKNEST_RUN_DIR" not in base_arm["launch_env"]
+                assert "HF_HOME" not in base_arm["launch_env"]
+
+            # Launch commands must differ at EXACTLY ONE token: ENGRAM_PLACEMENT=local vs spark/auto.
+            expected_cand_placement = "auto" if candidate_auto else "spark"
+            assert len(base_arm["launch_command"]) == len(cand_arm["launch_command"])
+            diffs = [
+                (b, c)
+                for b, c in zip(base_arm["launch_command"], cand_arm["launch_command"])
+                if b != c
+            ]
+            assert diffs == [("ENGRAM_PLACEMENT=local", f"ENGRAM_PLACEMENT={expected_cand_placement}")]
 
 
 def test_fix3_g5a_log_capture_before_teardown_health_503_body_and_internal_drain_timing(tmp_path: Path):
@@ -7387,6 +7477,41 @@ def test_fix3_g5a_log_capture_before_teardown_health_503_body_and_internal_drain
     )
     assert res_ambig["verdict"] == "FAIL"
     assert res_ambig["subtests"]["g5a_mid_burst_kill"]["receipt"]["coordinator_logs_captured"] is False
+
+    # Subcase B3 (negative, Review #1813 [IMPORTANT] #1): when instance is empty and ONLY ONE
+    # `cuteafd-coordinator-<other>` container exists on a shared host, refuse to guess it and FAIL CLOSED!
+    plan_sole_other = _make_plan("sole-other-container-empty-instance", instance=None)
+    sole_other_logs_targets: list[str] = []
+
+    def _subproc_sole_other(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        if cmd_list[:2] == ["docker", "logs"]:
+            sole_other_logs_targets.append(cmd_list[2])
+            return subprocess.CompletedProcess(cmd_list, 1, "", f"No such container: {cmd_list[2]}\n")
+        if cmd_list[:2] == ["docker", "ps"]:
+            # Sole running coordinator belongs to another peer/instance — MUST NOT be guessed!
+            return subprocess.CompletedProcess(cmd_list, 0, "cuteafd-coordinator-other-peer\n", "")
+        return subprocess.CompletedProcess(cmd_list, 0, "ok\n", "")
+
+    direct_cap = mod._capture_g5a_coordinator_logs(
+        plan_sole_other.g5_fault_plan["g5a_mid_burst_kill"],
+        instance="",
+        output_dir=tmp_path / "g5a-sole-other-direct",
+        run_subprocess=_subproc_sole_other,
+    )
+    assert direct_cap["captured"] is False
+    assert "cuteafd-coordinator-other-peer" not in sole_other_logs_targets
+
+    sole_other_logs_targets.clear()
+    tracker_sole_other = mod.TeardownTracker(run_subprocess=_subproc_sole_other)
+    res_sole_other = mod.run_g5_fault_stage(
+        plan_sole_other, _OkG5aClient((503, health_body)), tracker_sole_other, run_subprocess=_subproc_sole_other
+    )
+    sub_sole_other = res_sole_other["subtests"]["g5a_mid_burst_kill"]
+    assert res_sole_other["verdict"] == "FAIL"
+    assert sub_sole_other["receipt"]["coordinator_logs_captured"] is False
+    assert "cuteafd-coordinator-other-peer" not in sole_other_logs_targets
+    assert any("coordinator logs capture failed or empty" in v for v in sub_sole_other["evaluation"]["violations"])
 
     # Subcase C (negative): single fault log line with NO drain_ms metric -> drain_ms is None (NEVER fabricates 0 ms or SSH wall time) -> FAILS CLOSED!
     plan_nodrain = _make_plan("no-drain-metric")

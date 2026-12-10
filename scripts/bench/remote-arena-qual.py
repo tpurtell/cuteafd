@@ -2333,13 +2333,18 @@ def build_qual_plan(
         primary_fill = engram_fill_modes[0]
         g4_seed = f"{nonce_seed}-g4-interference"
         pair_seeds["g4-interference"] = [g4_seed]
+        g4_extra = {**rdma_env, **candidate_feature_env, "CUTEAFD_BENCH_NONCE_SEED": g4_seed}
+        if primary_fill == "rdma":
+            g4_extra["CUTEAFD_SPARKNEST_RUN_DIR"] = "/nonexistent/remote-arena-rdma-fill"
+            if args.rdma_hf_home:
+                g4_extra["HF_HOME"] = str(Path(args.rdma_hf_home).expanduser())
         g4_base_cmd, g4_base_stop, g4_base_env, g4_base_fb = _make_launch_and_stop(
             repo_root=repo_root,
             config_path=str(config_path),
             wip_slot=args.wip,
             topology=topology,
             set_pairs=[("ENGRAM_PLACEMENT", "local"), ("ENGRAM_WARM", "off")],
-            extra_env={**rdma_env, "CUTEAFD_BENCH_NONCE_SEED": g4_seed},
+            extra_env=dict(g4_extra),
             ready_timeout_s=args.ready_timeout_s,
             explicit_instance_or_hosts=explicit_override,
         )
@@ -2361,18 +2366,13 @@ def build_qual_plan(
             expected_spark_owners=[],
             fallback_cleanup_commands=g4_base_fb,
         )
-        g4_extra = {**rdma_env, **candidate_feature_env, "CUTEAFD_BENCH_NONCE_SEED": g4_seed}
-        if primary_fill == "rdma":
-            g4_extra["CUTEAFD_SPARKNEST_RUN_DIR"] = "/nonexistent/remote-arena-rdma-fill"
-            if args.rdma_hf_home:
-                g4_extra["HF_HOME"] = str(Path(args.rdma_hf_home).expanduser())
         g4_cmd, g4_stop, g4_env_full, g4_fb = _make_launch_and_stop(
             repo_root=repo_root,
             config_path=str(config_path),
             wip_slot=args.wip,
             topology=topology,
             set_pairs=[("ENGRAM_PLACEMENT", candidate_engram_mode), ("ENGRAM_WARM", "off")],
-            extra_env=g4_extra,
+            extra_env=dict(g4_extra),
             ready_timeout_s=args.ready_timeout_s,
             explicit_instance_or_hosts=explicit_override,
         )
@@ -4682,48 +4682,51 @@ def evaluate_g4_interference(
             burst_metrics.get("decode_outputs") or [],
         )
 
-    burst_prompt_parity_ok: bool | None = None
-    if effective_parity is not None:
-        if not isinstance(effective_parity, Mapping):
+    burst_prompt_parity_ok: bool = False
+    if effective_parity is None:
+        matched_load_ok = False
+        burst_prompt_parity_ok = False
+        violations.append("missing G4 burst prompt/output parity evidence (fail closed)")
+    elif not isinstance(effective_parity, Mapping):
+        matched_load_ok = False
+        burst_prompt_parity_ok = False
+        violations.append(f"invalid G4 burst_prompt_parity payload: {effective_parity!r}")
+    else:
+        prompts_matched = effective_parity.get("prompts_matched")
+        text_exact = effective_parity.get("text_exact")
+        prompts_checked = effective_parity.get("prompts_checked")
+        if prompts_matched is not True:
             matched_load_ok = False
             burst_prompt_parity_ok = False
-            violations.append(f"invalid G4 burst_prompt_parity payload: {effective_parity!r}")
+            reason = effective_parity.get("confound_reason") or "prompts_matched_false"
+            pm = effective_parity.get("prompt_mismatches") or []
+            violations.append(
+                f"G4 burst prompt parity failed (prompts_matched={prompts_matched!r}, "
+                f"reason={reason}, prompt_mismatches={len(pm) if isinstance(pm, list) else pm!r})"
+            )
+        elif text_exact is not True:
+            matched_load_ok = False
+            burst_prompt_parity_ok = False
+            reason = effective_parity.get("confound_reason") or "generated_text_mismatch_not_like_for_like"
+            om = effective_parity.get("output_mismatches") or []
+            violations.append(
+                f"G4 burst greedy output texts diverged between local and spark arms "
+                f"(not like-for-like: text_exact={text_exact!r}, reason={reason}, "
+                f"output_mismatches={len(om) if isinstance(om, list) else om!r})"
+            )
+        elif prompts_checked is not None and not (_is_nonneg_int(prompts_checked) and int(prompts_checked) > 0):
+            matched_load_ok = False
+            burst_prompt_parity_ok = False
+            violations.append(
+                f"G4 burst prompt parity recorded invalid prompts_checked={prompts_checked!r}"
+            )
+        elif effective_parity.get("confounded") is True:
+            matched_load_ok = False
+            burst_prompt_parity_ok = False
+            reason = effective_parity.get("confound_reason") or "parity_confounded"
+            violations.append(f"G4 burst prompt parity confounded ({reason})")
         else:
-            prompts_matched = effective_parity.get("prompts_matched")
-            text_exact = effective_parity.get("text_exact")
-            prompts_checked = effective_parity.get("prompts_checked")
-            if prompts_matched is not True:
-                matched_load_ok = False
-                burst_prompt_parity_ok = False
-                reason = effective_parity.get("confound_reason") or "prompts_matched_false"
-                pm = effective_parity.get("prompt_mismatches") or []
-                violations.append(
-                    f"G4 burst prompt parity failed (prompts_matched={prompts_matched!r}, "
-                    f"reason={reason}, prompt_mismatches={len(pm) if isinstance(pm, list) else pm!r})"
-                )
-            elif text_exact is not True:
-                matched_load_ok = False
-                burst_prompt_parity_ok = False
-                reason = effective_parity.get("confound_reason") or "generated_text_mismatch_not_like_for_like"
-                om = effective_parity.get("output_mismatches") or []
-                violations.append(
-                    f"G4 burst greedy output texts diverged between local and spark arms "
-                    f"(not like-for-like: text_exact={text_exact!r}, reason={reason}, "
-                    f"output_mismatches={len(om) if isinstance(om, list) else om!r})"
-                )
-            elif prompts_checked is not None and not (_is_nonneg_int(prompts_checked) and int(prompts_checked) > 0):
-                matched_load_ok = False
-                burst_prompt_parity_ok = False
-                violations.append(
-                    f"G4 burst prompt parity recorded invalid prompts_checked={prompts_checked!r}"
-                )
-            elif effective_parity.get("confounded") is True:
-                matched_load_ok = False
-                burst_prompt_parity_ok = False
-                reason = effective_parity.get("confound_reason") or "parity_confounded"
-                violations.append(f"G4 burst prompt parity confounded ({reason})")
-            else:
-                burst_prompt_parity_ok = True
+            burst_prompt_parity_ok = True
 
     window_records: list[tuple[str, Mapping[str, Any]]] = [("quiet", quiet_metrics), ("burst", burst_metrics)]
     if isinstance(baseline_burst_metrics, Mapping):
@@ -8285,10 +8288,11 @@ def _capture_g5a_coordinator_logs(
                         candidate = name
                         break
             else:
+                # Without an explicit instance, only match the exact un-instanced
+                # `cuteafd-coordinator` container; never guess a sole `cuteafd-coordinator-*`
+                # container on a shared host (would attribute another instance's logs).
                 if "cuteafd-coordinator" in found_names:
                     candidate = "cuteafd-coordinator"
-                elif len(found_names) == 1:
-                    candidate = found_names[0]
             if candidate and (candidate != coord_container or rc != 0):
                 alt_rc, alt_text, alt_err = _run_docker_logs(["docker", "logs", candidate])
                 if alt_rc == 0 and (_ANSI_ESCAPE_RE.sub("", alt_text).strip() or rc != 0):
