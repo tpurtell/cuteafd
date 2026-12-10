@@ -897,14 +897,27 @@ const QWEN4_MOE_ROOT_REVISION: &str = "c06f0c19d9411aba77f8d5948f69ae825c7161cb"
 
 /// Dormant original BF16/F32 reference contract. No publication pin is
 /// registered until a real, independently reviewed immutable package exists.
+fn qwen4_moe_has_legacy_pilot(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => fields.contains_key("greedy_pilot_sha256")
+            || fields.values().any(qwen4_moe_has_legacy_pilot),
+        Value::Array(rows) => rows.iter().any(qwen4_moe_has_legacy_pilot),
+        _ => false,
+    }
+}
+
 fn qwen4_moe_generation_identity_sources(source: &Value, gates: &Value) -> bool {
-    gates["generation_identity_sha256"] == source["generation_identity_sha256"]
-        && gates["generation_prompts_sha256"] == source["generation_prompts_sha256"]
+    let sha256 = |v: &Value| v.as_str().is_some_and(|s| s.len() == 64
+        && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    ["generation_identity_sha256", "generation_prompts_sha256"].iter().all(|key| {
+        sha256(&source[*key]) && sha256(&gates[*key]) && source[*key] == gates[*key]
+    })
         && gates["generation_identity_schema"] == "cuteafd.qwen4_moe.generation-identity/1"
         && source["generation_identity_schema"] == gates["generation_identity_schema"]
         && source["generation_dtype"] == gates["generation_dtype"]
         && source["generation_route"] == gates["generation_route"]
-        && source.get("greedy_pilot_sha256").is_none()
+        && !qwen4_moe_has_legacy_pilot(source)
+        && !qwen4_moe_has_legacy_pilot(gates)
         && match gates["generation_dtype"].as_str() {
             Some("bfloat16") => gates["generation_route"] == "vendor-eager-native-bf16-resident-text-lazy-ple",
             Some("float32") => gates["generation_route"] == "vendor-eager-ordered-f32-lazy-text",
@@ -940,7 +953,10 @@ fn qwen4_moe_reference_sources(provenance: &Value, manifest: &Value, qualificati
     });
     let official = &provenance["official_forward"];
     let arithmetic = &gates["arithmetic"];
-    manifest["family"] == "qwen4_moe" && manifest["checkpoint"] == QWEN4_MOE_ROOT
+    !qwen4_moe_has_legacy_pilot(provenance)
+        && !qwen4_moe_has_legacy_pilot(qualification)
+        && !qwen4_moe_has_legacy_pilot(manifest)
+        && manifest["family"] == "qwen4_moe" && manifest["checkpoint"] == QWEN4_MOE_ROOT
         && manifest["text_checkpoint"] == QWEN4_MOE_ROOT
         && manifest["root_checkpoint"]["id"] == QWEN4_MOE_ROOT
         && manifest["root_checkpoint"]["revision"] == QWEN4_MOE_ROOT_REVISION
@@ -1182,6 +1198,25 @@ mod tests {
         binding["greedy_pilot_sha256"] = serde_json::json!("c".repeat(64));
         assert!(!super::qwen4_moe_generation_identity_sources(&binding,&gates));
         assert!(!super::qwen4_moe_generation_identity_sources(&serde_json::Value::Null,&gates));
+        let mut mixed_gates = gates.clone();
+        mixed_gates["greedy_pilot_sha256"] = serde_json::Value::Null;
+        assert!(!super::qwen4_moe_generation_identity_sources(&gates,&mixed_gates));
+        let mut nested_gates = gates.clone();
+        nested_gates["extra"] = serde_json::json!([{"greedy_pilot_sha256":null}]);
+        assert!(!super::qwen4_moe_generation_identity_sources(&gates,&nested_gates));
+        for field in ["generation_identity_sha256", "generation_prompts_sha256"] {
+            for invalid in [serde_json::Value::Null, serde_json::json!("a".repeat(63)),
+                serde_json::json!("A".repeat(64)), serde_json::json!("z".repeat(64)),
+                serde_json::json!(64)] {
+                let mut bad = gates.clone();
+                bad[field] = invalid;
+                // Identical invalid values must not qualify either arm.
+                assert!(!super::qwen4_moe_generation_identity_sources(&bad,&bad));
+            }
+            let mut different = gates.clone();
+            different[field] = serde_json::json!("c".repeat(64));
+            assert!(!super::qwen4_moe_generation_identity_sources(&gates,&different));
+        }
     }
 
     #[test]

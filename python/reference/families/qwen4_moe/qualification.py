@@ -47,13 +47,13 @@ def turn_evidence(prompt, generated, generation):
 
 def validate_own_text(panel, *, pilot_sha=None):
     """Each claimed gen role is an actual unmodified native turn ID extent."""
-    from .generation_identity import valid_arm
+    from .generation_identity import valid_arm, has_legacy_pilot
     validate_set(panel)
     arm = panel.get("generation_arm", {})
     if (panel["family"] != "qwen4_moe" or panel["checkpoint"] != sources.CHECKPOINT
             or panel.get("reference_snapshot") != IDENTITY
             or any(arm.get(k) != v for k, v in IDENTITY.items())
-            or not valid_arm(arm)
+            or not valid_arm(arm) or has_legacy_pilot(panel)
             or arm.get("do_sample") is not False or arm.get("speculation") is not False
             or arm.get("prefix_cache") is not False
             or arm.get("template_kwargs") != {"preserve_thinking": True}
@@ -286,12 +286,14 @@ def validate_cast(receipt, base, panel):
 
 def stage2_evidence(root, panel, inventory=None, *, reviewed_bundle_sha=None):
     """Assemble future scorer metadata from actual raw Stage2 evidence only."""
+    from .generation_identity import has_legacy_pilot
     directory = root / "golden/evidence"
     bundle_path, bundle_sha = evidence_file(directory, "evidence-manifest.json", inventory, root=root)
     if reviewed_bundle_sha is not None and reviewed_bundle_sha != bundle_sha:
         raise ValueError("reviewed Stage2 evidence manifest differs")
     bundle = json.loads(bundle_path.read_bytes())
-    if bundle.get("schema") != "cuteafd.qwen4_moe.stage2-evidence/2" or bundle.get("set_sha256") != panel["set_sha256"]:
+    if (bundle.get("schema") != "cuteafd.qwen4_moe.stage2-evidence/2"
+            or has_legacy_pilot(bundle) or bundle.get("set_sha256") != panel["set_sha256"]):
         raise ValueError("Stage2 evidence manifest binding differs")
     entries = bundle.get("files", [])
     named = {row.get("path"): row for row in entries}
@@ -299,8 +301,8 @@ def stage2_evidence(root, panel, inventory=None, *, reviewed_bundle_sha=None):
             str(p.relative_to(directory)) for p in directory.rglob("*") if p.is_file() and p != bundle_path}:
         raise ValueError("Stage2 evidence inventory differs")
     for name, row in named.items():
-        if not isinstance(name, str):
-            raise ValueError("invalid Stage2 file identity")
+        if not isinstance(name, str) or Path(name).name == "greedy-pilot.json":
+            raise ValueError("invalid or mixed legacy Stage2 file identity")
         path, sha = evidence_file(directory,name,inventory,root=root)
         if row.get("sha256") != sha or row.get("bytes") != path.stat().st_size:
             raise ValueError("Stage2 evidence file differs")
@@ -358,8 +360,11 @@ def stage2_evidence(root, panel, inventory=None, *, reviewed_bundle_sha=None):
 
 def expected_source_identity(root, meta, panel, inventory=None):
     """Strict local package provider, not a claim of an existing publication."""
+    from .generation_identity import has_legacy_pilot
     if meta.get("diagnostic_only") is not False:
         raise ValueError("diagnostic Qwen4 MoE artifact cannot be packaged")
+    if has_legacy_pilot(meta):
+        raise ValueError("mixed legacy Qwen4 MoE qualification metadata")
     expected, gates, runtime_lock = stage2_evidence(root, panel, inventory)
     if meta.get("source_pin") != expected:
         raise ValueError("Qwen4 MoE source pin differs from audited source/evidence")

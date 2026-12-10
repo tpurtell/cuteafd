@@ -12,7 +12,7 @@ import math
 import time
 from pathlib import Path
 
-from fidelity_windows import MAX_TOKENS, canonical
+from fidelity_windows import MAX_TOKENS, canonical, cuda_allocatable_memory_info
 from . import model, sources, text
 
 SCHEMA = "cuteafd.qwen4_moe.generation-identity/1"
@@ -46,6 +46,22 @@ def binding_for(family, precision):
             "compute_capability": list(torch.cuda.get_device_capability())}
 
 
+def has_legacy_pilot(value):
+    """Reject legacy proof fields anywhere in new identity metadata."""
+    if isinstance(value, dict):
+        return "greedy_pilot_sha256" in value or any(has_legacy_pilot(v) for v in value.values())
+    if isinstance(value, list):
+        return any(has_legacy_pilot(v) for v in value)
+    return False
+
+
+def deterministic_request(body):
+    return (isinstance(body, dict)
+            and type(body.get("temperature")) in (int, float) and body["temperature"] == 0
+            and type(body.get("seed")) is int and body["seed"] == 0
+            and body.get("stream") is False)
+
+
 def valid_arm(arm):
     if not isinstance(arm, dict):
         return False
@@ -58,7 +74,7 @@ def valid_arm(arm):
             and arm.get("text_source") == "hf"
             and arm.get("generation_identity_schema") == SCHEMA
             and sources.digest_is_sha256(arm.get("generation_identity_sha256"))
-            and "greedy_pilot_sha256" not in arm
+            and not has_legacy_pilot(arm)
             and binding.get("dtype") == precision.value
             and binding.get("route") == precision.route
             and binding.get("use_cache") is True
@@ -88,6 +104,7 @@ def validate_identity(receipt, binding):
     if (not isinstance(receipt, dict) or receipt.get("schema") != SCHEMA
             or receipt.get("passed") is not True or receipt.get("binding") != binding
             or not isinstance(binding, dict)
+            or has_legacy_pilot(receipt)
             or not sources.digest_is_sha256(receipt.get("prompts_sha256"))):
         raise ValueError("missing matching measured generation identity")
     try:
@@ -161,6 +178,7 @@ def validate_identity(receipt, binding):
 
 def validate_prompt_manifest(receipt, manifest, sha):
     if (receipt.get("prompts_sha256") != sha or not isinstance(manifest, dict)
+            or has_legacy_pilot(manifest)
             or manifest.get("schema") != PROMPTS_SCHEMA
             or not isinstance(manifest.get("cases"), list)
             or len(manifest["cases"]) != len(receipt["cases"])):
@@ -170,10 +188,9 @@ def validate_prompt_manifest(receipt, manifest, sha):
             raise ValueError("invalid identity manifest case")
         body = case["body"]
         if (row["request_sha256"] != digest(body) or row["block"] != case.get("block")
-                or row["requested_limit"] != case.get("limit")
+                or type(case.get("limit")) is not int or row["requested_limit"] != case.get("limit")
                 or row["tool_turn"] != bool(body.get("tools"))
-                or body.get("temperature") != 0 or body.get("seed") != 0
-                or body.get("stream") is not False):
+                or not deterministic_request(body)):
             raise ValueError("generation identity case request differs")
 
 
@@ -216,6 +233,24 @@ def bf16_ple(checkpoint, prefix, rows, dim, device):
     return Table()
 
 
+def admit_resident_text(cuda, extent, **host_paths):
+    """Charge exact stored residency against shared UMA/discrete headroom.
+
+    No workspace claim or arbitrary reserve: actual forward allocations can
+    still fail the identity pilot. Shared helper avoids double-counting cache.
+    """
+    if type(extent) is not int or extent <= 0:
+        raise ValueError("invalid BF16 resident text extent")
+    cuda.synchronize()
+    free, total, measure = cuda_allocatable_memory_info(cuda, **host_paths)
+    if (type(free) is not int or type(total) is not int or not 0 <= free <= total
+            or total <= 0 or measure not in {"MemAvailable", "cudaMemGetInfo"}):
+        raise ValueError("invalid allocatable CUDA memory measurement")
+    if extent > free:
+        raise ValueError(f"BF16 resident text requires {extent} bytes; allocatable {free} of {total} ({measure})")
+    return free, total, measure
+
+
 class BF16Greedy:
     """Text-only native vendor BF16 without F32 geometry patches or MTP."""
 
@@ -239,10 +274,10 @@ class BF16Greedy:
                 if model.PLE not in name or not name.endswith(".weight"):
                     _, spec = family.checkpoint.descriptor(name)
                     extent += spec["data_offsets"][1]-spec["data_offsets"][0]
-        free, total = torch.cuda.mem_get_info()
-        if extent > free:
-            raise ValueError(f"BF16 resident text requires {extent} bytes; free {free} of {total}")
-        with family.trace.span("bf16_resident_load", resident_bytes=extent):
+        free, total, measure = admit_resident_text(torch.cuda, extent)
+        with family.trace.span("bf16_resident_load", resident_bytes=extent,
+                               allocatable_bytes=free, device_total_bytes=total,
+                               admission_measure=measure):
             def fill(module, local, stored_name):
                 stored = family.checkpoint.get(stored_name, family.device)
                 family._fill(module, local, stored)
@@ -356,8 +391,14 @@ class IdentityClient(text.Qwen4MoeHFClient):
                 "generation_identity_sha256": pilot_sha, "generation_route": precision.route,
                 "in_request_cache": True, "source_pin": binding})
 
+    def __call__(self, body):
+        # Validate before consulting the inherited response cache, too.
+        if not deterministic_request(body):
+            raise ValueError("requires deterministic fixed v2 greedy request")
+        return super().__call__(body)
+
     def generate(self, body):
-        if body.get("temperature") != 0 or body.get("seed") != 0 or body.get("stream") is not False:
+        if not deterministic_request(body):
             raise ValueError("requires deterministic fixed v2 greedy request")
         if self.used_tokens + body["max_tokens"] > self.budget:
             raise ValueError("reviewed greedy token budget exhausted")
@@ -394,7 +435,8 @@ def main(argv=None):
             or a.forecast_tokens < (53+a.planned_topup_b)*1024):
         p.error("fresh identity receipt and reviewed wall/token budget required")
     cases = sources.sealed_json(a.prompts, a.prompts_sha)
-    if cases.get("schema") != PROMPTS_SCHEMA or not isinstance(cases.get("cases"), list) or not cases["cases"]:
+    if (cases.get("schema") != PROMPTS_SCHEMA or has_legacy_pilot(cases)
+            or not isinstance(cases.get("cases"), list) or not cases["cases"]):
         p.error("requires distinct sealed identity-prompt manifest")
     precision = Precision(a.precision)
     a.out.parent.mkdir(parents=True, exist_ok=True)
@@ -407,8 +449,7 @@ def main(argv=None):
     prepared = []
     for case in cases["cases"]:
         body, limit = case["body"], case["limit"]
-        if (case.get("block") not in {"A", "B", "D", "E"} or body.get("temperature") != 0
-                or body.get("seed") != 0 or body.get("stream") is not False
+        if (case.get("block") not in {"A", "B", "D", "E"} or not deterministic_request(body)
                 or type(limit) is not int or not 1 <= limit <= 1024):
             raise ValueError("invalid identity prompt request")
         prompt = renderer.prompt(body)
@@ -448,6 +489,9 @@ def main(argv=None):
                       "tool_turn": bool(body.get("tools")), "arms": []}
             measured.append(record)
             for index in range(2):
+                # Prior arm's cache has fallen out of scope. Return only
+                # unused allocator blocks, never live weights or state.
+                torch.cuda.empty_cache()
                 torch.cuda.reset_peak_memory_stats()
                 with trace.span("identity_arm", block=case["block"], cold_arm=index, prompt_tokens=len(prompt)):
                     ids, hashes, prefill, seconds = generate(driver, prompt, limit, deadline=deadline,
@@ -472,6 +516,8 @@ def main(argv=None):
         raise
     with a.out.open("xb") as f:
         f.write(canonical(receipt)+b"\n")
+        f.flush()
+        os.fsync(f.fileno())
     print(f"generation identity receipt sha256 {sources.sha256(a.out)}")
 
 
