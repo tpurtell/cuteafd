@@ -1,0 +1,48 @@
+# Adding a family to MCQ
+
+A family is one file: `quantization/mcq/adapters/<family>.py`, copied from [`adapters/_template.py`](../../quantization/mcq/adapters/_template.py). The adapter is the only family-specific code in MCQ. It never touches files, Hessians, codebooks or recovery. `adapters/glm5_flash.py` is the worked example (MC package, KDA and MLA attention, mHC streams, a bundled MTP drafter); `adapters/ling3.py` is the plain-package example (FP8 source, grouped router); `quantization/tests/mcq_synthetic.py` is the smallest runnable one.
+
+The adapter lands on `dev` as its own reviewed change (numerics review tier) before the quant run that uses it. The brief for the run then starts from [`brief-template.md`](brief-template.md).
+
+## What the adapter answers
+
+| Question | Methods |
+|---|---|
+| What the checkpoint holds | `units`, `complete`, `tokens`, `modules`, `role`, `audit`, `working_set`, `read_plan` |
+| How one unit is computed, in causal order | `build`, `stages`, `expert_groups`, `routes`, `expert_math`, `finish` |
+| How the vendor computes it | `probes`, `preflight_units`, `reference`, `load_experts`, `exact` |
+| What the package metadata needs | `view_config`, `expert_patterns` |
+| What decides the numbers | `pins`, `numeric_files`, `chat` |
+
+Each method's contract is its docstring in `_template.py`. The calibration types (`Capture`, `ExpertSpec`, `ExpertMath`, `UnitContext`) are in `calibrate.py`.
+
+## Rules every adapter keeps
+
+1. **Geometry from the source.** Read `config.json` and the safetensors headers. No side files and no hard-coded tensor lists, so a small snapshot with the real config shape runs the same code in the CPU suite.
+2. **One role per tensor:** `core` (quantized at each core width, native in `original`), `expert` (routed, stored once at the expert width) or `native` (kept byte for byte). `audit` fails on a tensor without a role and compares each layer's native leaves with the vendor module's own state. A name pattern alone is not a check.
+3. **Vendor arithmetic.** Use the pinned fork's or the pinned vendor implementation's own block math. Do not re-derive attention or activation math in the adapter. List every source file whose arithmetic runs in `numeric_files`, and the third-party pins in `pins()`; both go into the numeric identity.
+4. **Causal captures.** `stages` yields one `Capture` per shared input. Code after a `yield` already sees the serialized reconstruction of the modules just encoded. Keep the row tensors, their order and their dtype stable: they are the numeric contract.
+5. **Sealing order is the file order.** `modules(unit)` lists core modules in capture order, then experts ascending with their parts in `ExpertSpec.stages` order. The writer plans offsets from it and refuses any other order.
+6. **Leases are borrowed.** A lease's tensors are views of a buffer that is refilled after release. Copy what you keep.
+7. **Scratch is layer-local.** Per-unit intermediates go to `context.scratch(name)` and are deleted when their last reader is done. Only the routed layer's input bank stays in memory across captures.
+8. **Routing.** `routes` yields the native top-k and, from `calibrate.candidate_routes` with the family's own ranking score (bias and correction terms as the reference applies them), the next k candidates. A group-limited router uses `grouped.grouped_candidate_routes` and names its contract. Dense FFNs and shared experts are core modules and take no recovery.
+
+## Checklist before the first pilot
+
+- [ ] Every tensor has a role, and the audit's byte totals match the download.
+- [ ] MLA: `q_a_proj`, `q_b_proj`, `kv_a_proj_with_mqa` and `o_proj` are core; only the absorbed `kv_b_proj` is native. An indexer's own `wq_b` is a different tensor and stays native with the indexer.
+- [ ] Top-k, the routing function (softmax or sigmoid, biases, scaling) and the ranking score are taken from the reference, not from another family.
+- [ ] Thinking mode and template date are in `chat`, as values the checkpoint's template accepts.
+- [ ] Drafter units (MTP and similar) are in `units()` after the head; their native envelope is listed; `original` keeps them byte for byte.
+- [ ] `probes` returns real held-out tails that reach every code path. A sparse attention selection needs a probe at least as long as its cutoff (GLM Flash needs 2,052 tokens and the windowed corpus caps records at 2,048, so its `probes` joins consecutive held-out windows of one long-context record).
+- [ ] `preflight_units` reaches every block kind, the head and any drafter unit.
+- [ ] `exact(unit)` is True wherever the calibration path can equal the vendor forward bit for bit; the routed sum is the usual exception and is held to `reference_bar`.
+- [ ] `working_set` names every device and disk owner at the peak, from geometry. The activation edge is two boundaries: tokens × streams × width × dtype bytes each.
+- [ ] A tiny snapshot builder and a CPU test (`quantization/tests/mcq_<family>_tiny.py`, `test_mcq_<family>.py`): audit, preflight, a full run, kill and resume with identical bytes, and `verify`.
+
+## Order of work on real weights
+
+1. `corpus`, then `audit`. Fix roles until the audit passes and its totals are right.
+2. `preflight`. A mismatch here is a wiring error in `stages`, `routes`, `expert_math` or `finish`; it is found before a day of encodes.
+3. A pilot (`run --layers N`, `verify --layers N`) on a GB10 host or maxq, reported on the item with the determinism checks a new adapter owes: 1 worker against the profile's worker count, and a kill in the routed layer's expert phase followed by a resume, both byte-identical (`run --witness` records the raw Hessian, route and boundary digests to compare).
+4. The engine side, if the family is new to the engine, is separate work: the loader and planner must accept the package (`verify --planner` runs `cuteafd plan --require-ready` on every view). Publishing does not wait for it (TJ ask #204).
