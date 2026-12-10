@@ -1080,6 +1080,14 @@ support draft/MTP comparisons or `--save-logits`.
 | `WIP_INSTANCE`, `WIP_ROOT` | unset | instance / absolute path | `--wip` slot staging. |
 | `WIP_BUILD_SEED` | `kakapo` | seed | Site build seed; every launch path accepts it. |
 
+LAN-only WIP build seeds (kakapo, cassowary) are contacted only after their
+PeerSwarm seed lease is granted; automatic placement uses the grant's actual
+winner, not a speculative host probe. An unreachable winner fails without
+unleased fallback. Their persistent build containers are CPU-only (no GPU
+device request); old GPU-bound seed containers require an explicit expert-leg
+--refresh-containers before reuse. Serving Spark containers are unchanged.
+
+
 A local `scripts/build/build-dev-images.sh` rebuild immediately moves the shared
 coordinator and Spark default image tags, even before its branch merges. Existing
 containers retain their old images; rebuild them with `./wip.sh --refresh-containers`
