@@ -170,8 +170,6 @@ G5A_WAVE_INTERVAL_S = 0.45
 G5A_MAX_STAGGERED_WAVES = 12
 G5A_STAGGERED_WAVE_PROMPTS = 2
 G5A_MAX_CONCURRENT_INFLIGHT = 12
-G5A_HEALTH_PROBE_MIN_INTERVAL_S = 0.05
-G5A_HEALTH_PROBE_MAX_ATTEMPTS = 4
 G5_DEFAULT_OCCUPY_GIB = 80.0
 G5_DEFAULT_OCCUPY_SAFETY_FLOOR_GIB = 16.0
 G5_MIN_OCCUPY_SAFETY_FLOOR_GIB = 8.0
@@ -8574,8 +8572,6 @@ def run_g5_fault_stage(
             state_lock = threading.Lock()
             health_probe_cond = threading.Condition()
             health_probe_in_flight = False
-            health_probe_attempts = 0
-            last_health_probe_ts = float("-inf")
             last_health_probe_result = False
             wave0_entered = 0
             wave0_finished = 0
@@ -8606,7 +8602,7 @@ def run_g5_fault_stage(
                   (cached in `kill_effect_event` once observed). Errors arriving while `/health` is still
                   healthy (`200 OK`) return False and fail closed as `failed_requests`.
                 """
-                nonlocal health_probe_in_flight, health_probe_attempts, last_health_probe_ts, last_health_probe_result
+                nonlocal health_probe_in_flight, last_health_probe_result
                 if not kill_issued_event.is_set():
                     return False
                 if err_ts < float(kill_result["t_start"]):
@@ -8635,14 +8631,7 @@ def run_g5_fault_stage(
                             return False
                         if err_ts >= float(kill_result["t_done"]):
                             return True
-                    now = time.monotonic()
-                    if (
-                        health_probe_attempts >= G5A_HEALTH_PROBE_MAX_ATTEMPTS
-                        or (now - last_health_probe_ts) < G5A_HEALTH_PROBE_MIN_INTERVAL_S
-                    ):
-                        return False
                     health_probe_in_flight = True
-                    health_probe_attempts += 1
                 is_terminal = False
                 try:
                     h_code, h_detail = client.check_health(timeout=probe_timeout)
@@ -8652,7 +8641,6 @@ def run_g5_fault_stage(
                 finally:
                     with health_probe_cond:
                         health_probe_in_flight = False
-                        last_health_probe_ts = time.monotonic()
                         last_health_probe_result = is_terminal
                         if is_terminal:
                             kill_effect_event.set()
