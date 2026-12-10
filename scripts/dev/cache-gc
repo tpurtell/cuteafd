@@ -3,6 +3,10 @@
 
   scripts/dev/cache-gc [--days 1] [--dry-run] [--root DIR] [--no-docker-prune]
   scripts/dev/cache-gc --check-pins [--root DIR]
+  scripts/dev/cache-gc --hosts <csv|all|build-hosts|build-seeds|sparks|local> [--plan|--apply]
+                       [--actor PEER] [--older-than-hours H | --older-than-days D]
+                       [--keep-newest N] [--json] [--plan-out FILE] [--verbose]
+  scripts/dev/cache-gc --all-build-hosts [--plan|--apply] [--actor PEER] [--json]
 
 Candidates, each judged by the newest mtime of anything inside it (the entry
 itself, every file and directory, symlinks not followed):
@@ -1805,7 +1809,11 @@ def check_pins(root, *, now_utc=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--days', type=float, default=DEFAULT_DAYS, help='minimum idle age (default 1 = 24h)')
+    parser.add_argument('--days', type=float, default=None, help='minimum idle age in days (default 1 = 24h)')
+    parser.add_argument('--older-than-hours', type=float, default=None,
+                        help='minimum idle age in hours for multi-host --plan/--apply (default 24)')
+    parser.add_argument('--older-than-days', type=float, default=None,
+                        help='minimum idle age in days for multi-host --plan/--apply (default 1)')
     parser.add_argument('--dry-run', action='store_true', help='print what would be deleted and its allocated size')
     parser.add_argument('--check-pins', action='store_true',
                         help='validate ROOT/evidence-pins.json read-only, print pin status, and exit without deleting')
@@ -1815,12 +1823,115 @@ def main(argv=None):
     parser.add_argument('--root', type=Path, default=cuteafd_paths.cache_root(_repo))
     parser.add_argument('--no-docker-prune', action='store_true', help='skip docker builder prune')
     parser.add_argument('--no-placement-prune', action='store_true', help='skip prune-placement-inputs')
+    parser.add_argument('--hosts', type=str, default=None,
+                        help='multi-host cleanup targets: csv of hostnames or aliases (all, build-hosts, build-seeds, sparks, local); defaults to read-only --plan')
+    parser.add_argument('--all-build-hosts', action='store_true',
+                        help='target all configured build hosts (shorthand for --hosts all; defaults to read-only --plan)')
+    parser.add_argument('--plan', action='store_true',
+                        help='read-only multi-host preview (default when --hosts/--all-build-hosts is set)')
+    parser.add_argument('--apply', action='store_true',
+                        help='execute planned removals in multi-host mode (must be explicitly passed)')
+    parser.add_argument('--actor', type=str, default=None,
+                        help='actor attribution recorded in audit rows on --apply (e.g. agy, claude, codex, operator)')
+    parser.add_argument('--keep-newest', type=int, default=10,
+                        help='newest valid placement publications kept per store in multi-host mode (default 10)')
+    parser.add_argument('--json', dest='json_output', action='store_true',
+                        help='emit structured JSON report in multi-host mode')
+    parser.add_argument('--plan-out', type=Path, default=None,
+                        help='write structured JSON plan/report atomically to FILE')
+    parser.add_argument('--verbose', action='store_true',
+                        help='show every kept/protected candidate and its reasons in multi-host human output')
+    parser.add_argument('--peerswarm-config', type=Path, default=None,
+                        help='path to peerswarm.toml (default: auto-detected swarm root)')
+    parser.add_argument('--peerswarm-db', type=Path, default=None,
+                        help='path to PeerSwarm SQLite database (default: <state_dir>/work/peerswarm.db)')
+    parser.add_argument('--ssh-connect-timeout', type=int, default=8,
+                        help='SSH ConnectTimeout in seconds for remote build hosts (default 8)')
+    parser.add_argument('--remote-timeout', type=int, default=420,
+                        help='per-host remote plan timeout in seconds (default 420)')
     args = parser.parse_args(argv)
-    if args.days <= 0:
-        parser.error('--days must be positive')
+
+    age_flags = sum(v is not None for v in (args.days, args.older_than_hours, args.older_than_days))
+    if age_flags > 1:
+        parser.error('specify at most one of --days, --older-than-hours, --older-than-days')
+    if args.hosts is not None and args.all_build_hosts:
+        parser.error('--hosts and --all-build-hosts are mutually exclusive')
+    if args.apply and (args.plan or args.dry_run):
+        parser.error('--apply cannot be combined with --plan or --dry-run')
+    if args.keep_newest < 0:
+        parser.error('--keep-newest must be non-negative')
+    if args.ssh_connect_timeout <= 0:
+        parser.error('--ssh-connect-timeout must be positive')
+    if args.remote_timeout <= 0:
+        parser.error('--remote-timeout must be positive')
+
+    multihost_mode = any((
+        args.hosts is not None,
+        args.all_build_hosts,
+        args.plan,
+        args.apply,
+        args.json_output,
+        args.plan_out is not None,
+        args.actor is not None,
+        args.older_than_hours is not None,
+        args.older_than_days is not None,
+        args.peerswarm_config is not None,
+        args.peerswarm_db is not None,
+    ))
+
     root = args.root.expanduser().resolve()
     if args.check_pins:
+        if args.apply:
+            parser.error('--check-pins cannot be combined with --apply')
         return check_pins(root)
+
+    if multihost_mode:
+        if args.older_than_hours is not None:
+            older_hours = args.older_than_hours
+        elif args.older_than_days is not None:
+            older_hours = args.older_than_days * 24.0
+        elif args.days is not None:
+            older_hours = args.days * 24.0
+        else:
+            older_hours = DEFAULT_DAYS * 24.0
+        if older_hours <= 0:
+            parser.error('idle age threshold must be positive')
+
+        hosts_spec = 'all' if args.all_build_hosts else (args.hosts if args.hosts is not None else 'local')
+        swarm_root = cuteafd_paths.swarm_root(_repo) or _repo
+        config_path = (args.peerswarm_config.expanduser().resolve()
+                       if args.peerswarm_config is not None
+                       else (swarm_root / 'peerswarm.toml'))
+        db_path = args.peerswarm_db.expanduser().resolve() if args.peerswarm_db is not None else None
+
+        import cache_gc_host_agent as host_agent
+        import cache_gc_multihost as mh
+        try:
+            exit_code, _report = mh.run_multihost_gc(
+                cache_root=root,
+                config_path=config_path,
+                hosts_spec=hosts_spec,
+                older_than_hours=older_hours,
+                keep_newest_placements=args.keep_newest,
+                apply=args.apply,
+                actor=args.actor,
+                no_placement_prune=args.no_placement_prune,
+                peerswarm_db=db_path,
+                plan_out=args.plan_out.expanduser().resolve() if args.plan_out is not None else None,
+                json_output=args.json_output,
+                verbose=args.verbose,
+                ssh_connect_timeout=args.ssh_connect_timeout,
+                plan_timeout=args.remote_timeout,
+            )
+            return exit_code
+        except (mh.ConfigError, mh.LivenessError, host_agent.PinError) as error:
+            log(f'fail-closed abort: {error}')
+            return 2
+
+    if args.days is None:
+        args.days = DEFAULT_DAYS
+    if args.days <= 0:
+        parser.error('--days must be positive')
     if not root.is_dir():
         log(f'{root} does not exist; nothing to do')
         return 0
