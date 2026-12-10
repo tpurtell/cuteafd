@@ -3934,10 +3934,18 @@ def test_every_stage_stats_check_reads_settled_stats():
     assert raw == ['raw_ready = client.get_stats()', 'hc_now = client.get_stats().get("host_cache")']
     # Mini G9 adds fresh READY, cold-reference after-request, and host after-seed
     # settled reads; the existing before/after and post-eviction reads remain.
-    assert source.count("client.get_settled_stats()") == 9
-    assert "raw_ready = client.get_settled_stats()" in source
-    assert "after_seed = client.get_settled_stats()" in source
-    assert "after = client.get_settled_stats()" in source
+    settled = [line.strip() for line in source.splitlines() if "client.get_settled_stats()" in line]
+    assert settled == [
+        "spec_stats_before = client.get_settled_stats()",
+        "spec_stats_after = client.get_settled_stats()",
+        "raw_ready = client.get_settled_stats()",
+        "after = client.get_settled_stats()",
+        "stats_before = raw_ready if raw_ready is not None else client.get_settled_stats()",
+        "after_seed = client.get_settled_stats()",
+        "stats_post_evict = client.get_settled_stats()",
+        "stats_after = client.get_settled_stats()",
+        "stats_after = client.get_settled_stats()",
+    ]
 
 
 def test_template_aware_boundaries_move_short_classes_above_the_template_floor():
