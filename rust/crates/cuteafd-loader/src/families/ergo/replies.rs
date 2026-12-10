@@ -2,9 +2,11 @@
 //!
 //! Every prefill step selects the prefill phase wire format and every
 //! decode/verify step selects the decode phase wire format. Omitted, prefill is
-//! `I8` on EXL3 experts (Standard-v2 fidelity within the extra-optimization gate
-//! of BF16, 1.20x 8K prefill) and `Bf16` on MXFP4 experts, which have no `i8`
-//! writer; decode is `Bf16`. Ergo normalizes each expert after the reply, so its
+//! `I8` on both expert formats; decode is `Bf16`. EXL3 `i8` passes the
+//! extra-optimization gate against BF16 replies. MXFP4 `i8` fails it (prefill
+//! ΔKL +0.0041, KL upper95 0.0084) and is the default anyway by operator
+//! decision #214 for its 1.50x 8K prefill; `bf16` opts out. Ergo normalizes
+//! each expert after the reply, so its
 //! NVFP4 reply is the row-scaled record (`cuteafd_core::nvfp4_row`), never plain
 //! NVFP4.
 //! Format choice never depends on per-request segment
@@ -67,8 +69,7 @@ impl ErgoPartialPolicy {
     /// worker and the coordinator resolve it from the same expert format.
     pub const fn default_prefill(experts: super::NativeSparkFormat) -> PartialFormat {
         match experts {
-            super::NativeSparkFormat::Exl3 => PartialFormat::I8,
-            super::NativeSparkFormat::Mxfp4 => PartialFormat::Bf16,
+            super::NativeSparkFormat::Exl3 | super::NativeSparkFormat::Mxfp4 => PartialFormat::I8,
         }
     }
 
@@ -132,15 +133,19 @@ mod tests {
     use crate::families::ergo::NativeSparkFormat;
     use cuteafd_core::{spark_reply::SparkReplyFormats, SparkReplyFormat};
 
-    /// Omitted, EXL3 prefill replies are `i8` and MXFP4 prefill replies BF16; decode is
-    /// BF16 on both. An explicit selection always wins.
+    /// Omitted, EXL3 and MXFP4 prefill replies are `i8`; decode is BF16 on both. An
+    /// explicit selection always wins.
     #[test]
     fn omitted_prefill_follows_the_experts_and_explicit_formats_override() {
         let unset = SparkReplyFormats::default();
         let exl3 = ErgoPartialPolicy::from_formats(unset, NativeSparkFormat::Exl3);
         assert_eq!((exl3.prefill, exl3.decode), (PartialFormat::I8, PartialFormat::Bf16));
         let mxfp4 = ErgoPartialPolicy::from_formats(unset, NativeSparkFormat::Mxfp4);
-        assert_eq!((mxfp4.prefill, mxfp4.decode), (PartialFormat::Bf16, PartialFormat::Bf16));
+        assert_eq!((mxfp4.prefill, mxfp4.decode), (PartialFormat::I8, PartialFormat::Bf16));
+        // Decision #214's opt-out: an explicit bf16 restores BF16 MXFP4 prefill replies.
+        let opt_out = ErgoPartialPolicy::from_formats(
+            SparkReplyFormats { prefill: Some(SparkReplyFormat::Bf16), decode: None }, NativeSparkFormat::Mxfp4);
+        assert_eq!((opt_out.prefill, opt_out.decode), (PartialFormat::Bf16, PartialFormat::Bf16));
         for experts in [NativeSparkFormat::Exl3, NativeSparkFormat::Mxfp4] {
             for prefill in [SparkReplyFormat::Bf16, SparkReplyFormat::Fp8, SparkReplyFormat::Nvfp4, SparkReplyFormat::I8] {
                 let explicit = ErgoPartialPolicy::from_formats(

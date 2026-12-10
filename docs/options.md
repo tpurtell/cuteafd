@@ -316,7 +316,7 @@ default-off performance lever adds its row here in the same PR (AGENTS.md).
 | `FP8_PREFILL` (KDA groups) | GLM Flash | Add `kda-in` / `kda-o` to the default `mla,ffn`; needs FP8 KDA weights (`CORE_VIEW=fp8-compact` or `GLM5_FLASH_KDA_FP8`) | Adds W8A8 KDA prefill passes over already-FP8 KDA weights. Unmeasured. The opposite direction, `FP8_PREFILL=off` (W8A16 everywhere), costs prefill: 2× RTX PRO 6000 / 0 Sparks, DFlash2, one launch per arm, power-cap 4–7 s, no thermal slowdown (2026-11-13, #1914): K3.25-Core-FP8 8K prefill 8238→7847 tok/s (−4.8%; −2.9% in a second session), quick KL 0.0360→0.0348, top-1 95.57%→95.41%; K4-MC `fp8-compact` (all groups explicitly selected) 7957→6857 (−13.8%, host page reclaim during the run), KL 0.0226→0.0215, top-1 96.62%→96.20%. | FP8 activation quantization at prefill; never converts weights. |
 | `SPARK_PREFILL_REPLY_FORMAT` | V4.1, V4, GLM 5.3 / ML4, GLM Flash, MiMo, Qwen4, Kimi K3, Step-5, Muse, Hy4-flash, Hy4 | `SPARK_PREFILL_REPLY_FORMAT=fp8` or `nvfp4` (unset = BF16; release builds only) | Spark expert partials return compressed instead of BF16: fewer exchange bytes per prefill wave. Unmeasured. | Reply values at FP8/NVFP4 precision instead of BF16. |
 | `SPARK_DECODE_REPLY_FORMAT` | V4.1, V4, GLM 5.3 / ML4, GLM Flash, MiMo, Qwen4, Kimi K3, Step-5, Muse, Hy4-flash, Hy4 | `SPARK_DECODE_REPLY_FORMAT=fp8` or `nvfp4` (unset = BF16; release builds only) | Spark expert partials return compressed instead of BF16: fewer exchange bytes per decode wave. Unmeasured. | Reply values at FP8/NVFP4 precision instead of BF16. |
-| `SPARK_DECODE_REPLY_FORMAT`, `SPARK_PREFILL_REPLY_FORMAT` | Ergo | `SPARK_DECODE_REPLY_FORMAT=i8`, `fp8` or `nvfp4` (unset = BF16); prefill `fp8` or `nvfp4` (unset = `i8` on EXL3 experts) | Fewer reply bytes per Spark wave: `i8` 8,576, `fp8` 8,448, `nvfp4` (row-scaled) 4,624 against BF16's 16,384 per record. `ergo-mc-k8-compact-min`, 8K prefill (2026-12-10): BF16 505, `i8` 605, `nvfp4` 797 tok/s. Decode speed unmeasured. | Standard-v2 against BF16 replies: decode `i8` ΔKL −0.0003, KL upper95 0.0027, top-1 loss +0.0018 (passes the extra-optimization gate); decode `fp8` KL upper95 0.0058 (fails); `nvfp4` ΔKL +0.020 to +0.026 in both phases (fails). MXFP4 experts refuse `nvfp4`; their `i8` prefill replies fail the gate (`ergo-mxfp4-min`, 2026-12-11: prefill ΔKL +0.0041, KL upper95 0.0084; 8K prefill 545 to 816 tok/s, 1.50x), so MXFP4 prefill stays BF16 unless set. |
+| `SPARK_DECODE_REPLY_FORMAT`, `SPARK_PREFILL_REPLY_FORMAT` | Ergo | `SPARK_DECODE_REPLY_FORMAT=i8`, `fp8` or `nvfp4` (unset = BF16); prefill `bf16`, `fp8` or `nvfp4` (unset = `i8` on EXL3 and MXFP4 experts) | Fewer reply bytes per Spark wave: `i8` 8,576, `fp8` 8,448, `nvfp4` (row-scaled) 4,624 against BF16's 16,384 per record. `ergo-mc-k8-compact-min`, 8K prefill (2026-12-10): BF16 505, `i8` 605, `nvfp4` 797 tok/s. Decode speed unmeasured. | Standard-v2 against BF16 replies: decode `i8` ΔKL −0.0003, KL upper95 0.0027, top-1 loss +0.0018 (passes the extra-optimization gate); decode `fp8` KL upper95 0.0058 (fails); `nvfp4` ΔKL +0.020 to +0.026 in both phases (fails). MXFP4 experts refuse `nvfp4`. MXFP4 `i8` prefill replies **fail** the gate (`ergo-mxfp4-min`, 2026-12-11: prefill ΔKL +0.0041, KL upper95 0.0084; 8K prefill 545 to 816 tok/s, 1.50x) and are the MXFP4 default anyway by TJ's decision #214; `SPARK_PREFILL_REPLY_FORMAT=bf16` opts out. |
 | `ENGRAM_WARM` | V4.1 | `ENGRAM_WARM=on` (unset = off) | After readiness, reads both Engram tables into page cache on a background thread so per-token table reads hit RAM on stores with slow random reads. Unmeasured. | Host page cache equal to the table bytes (about 203 GB for the official checkpoint), reclaimable; skipped when free memory is below the tables plus 16 GiB. |
 
 Qwen 3.8 Flash Next accepts `--decode-graph-buckets on` directly on the daemon for
@@ -841,8 +841,8 @@ until an Ergo W1 trace census exists. Serving listens on
 and no bundled media towers (`VISION=off`, `AUDIO=off`).
 
 Spark experts return one record per routed expert, which the coordinator
-normalizes. `SPARK_PREFILL_REPLY_FORMAT` defaults to `i8` on EXL3 experts and
-`bf16` on MXFP4 experts; `SPARK_DECODE_REPLY_FORMAT` defaults to `bf16`. Either
+normalizes. `SPARK_PREFILL_REPLY_FORMAT` defaults to `i8` on EXL3 and MXFP4
+experts; `SPARK_DECODE_REPLY_FORMAT` defaults to `bf16`. Either
 accepts `bf16`, `fp8`, `nvfp4` (the row-scaled record) or `i8`, and an explicit
 value always wins; MXFP4 experts refuse `nvfp4`. On
 `ergo-mc-k8-compact-min` (1 RTX PRO 6000 + 6 Sparks, 2026-12-10), `i8` prefill
@@ -850,8 +850,10 @@ replies raise 8K prefill from 505 to 605 tok/s (1.20x; `nvfp4` reaches 797) and
 pass the extra-optimization gate against BF16 replies (Standard-v2 prefill
 ΔKL −0.0007, KL upper95 0.0024, top-1 loss +0.0012). On `ergo-mxfp4-min`
 (2026-12-11) MXFP4 `i8` prefill replies raise 8K prefill from 545 to 816 tok/s
-(1.50x) but fail that gate (prefill ΔKL +0.0041, KL upper95 0.0084; decode KL
-upper95 0.0066), so MXFP4 prefill replies stay `bf16` unless set.
+(1.50x) but **fail** that gate (prefill ΔKL +0.0041, KL upper95 0.0084; decode
+KL upper95 0.0066). They are the MXFP4 default anyway, by TJ's decision #214,
+which accepts that fidelity cost for the speed; `SPARK_PREFILL_REPLY_FORMAT=bf16`
+opts out and restores BF16 fidelity.
 
 `SPECULATOR=off|dspark` defaults to `dspark` (unset and `auto` resolve to
 `dspark` on every layout; `off` serves without a drafter). `dspark` drafts with
@@ -1195,7 +1197,7 @@ these are not `KEY=VALUE` launch-config keys.
 | `ENGRAM_PLACEMENT` | `auto` | `auto`, `local`, `spark` | V4.1 only: Engram table placement (`auto` uses `spark` only when local preload leaves Engram bytes un-preloaded and every Spark commits, else `local`; `spark` refuses `ENGRAM_WARM=on` and nonzero `MAPPED_SCALE_PRELOAD_GIB`). |
 | `CUDA_MODULE_LOADING` | CUDA default (`LAZY`) | `LAZY`, `EAGER` | V4.1 and GLM Flash; `EAGER` costs startup time and memory, avoids first-shape hangs. |
 | `SPARK_INTAKE` | `auto` | `auto`, `gpu`, `pinned`, `host` | How routed partials reach the coordinator GPU. |
-| `SPARK_PREFILL_REPLY_FORMAT` | unset (BF16; Ergo EXL3 experts `i8`) | `bf16`, `fp8`, `nvfp4`; Ergo also `i8` | Spark prefill replies; FP8/NVFP4 exported only in release builds (Ergo exports every format). `i8` is refused outside Ergo. |
+| `SPARK_PREFILL_REPLY_FORMAT` | unset (BF16; Ergo `i8`, EXL3 and MXFP4 experts) | `bf16`, `fp8`, `nvfp4`; Ergo also `i8` | Spark prefill replies; FP8/NVFP4 exported only in release builds (Ergo exports every format). `i8` is refused outside Ergo. |
 | `SPARK_DECODE_REPLY_FORMAT` | unset (BF16) | `bf16`, `fp8`, `nvfp4`; Ergo also `i8` | Same for decode replies. |
 | `SPARK_REPLY_TRANSFORM` | `off` | `off` (`mean`, `svd` refused until the referenced reply kernels are bound) | Reference transform on compressed Spark partial replies: each record is sent against its rank's unit direction with an exact F32 gain, and the coordinator adds the gain back (`cuteafd_core::reply_ref`). With it, `fp8` and `i8` records grow by a 16-byte gain trailer (8,448 to 8,464 and 8,576 to 8,592 bytes at width 8192); row-scaled `nvfp4` (4,624) and the `i6` wire record (6,416 bytes, row-scaled signed 6-bit codes with an E5M3 scale per 32; not yet a selectable reply format) keep their size. BF16 replies never carry it. |
 | `MIMO_WEIGHT_POLICY` | `auto` | `auto`, `checkpoint` | MiMo weight precision policy. |
