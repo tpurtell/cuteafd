@@ -7720,15 +7720,30 @@ def test_g5a_parses_exact_fail_and_drain_tracing_output_end_to_end(tmp_path: Pat
     assert sub["receipt"]["local_failover_observed"] is True
 
 
-def test_g5a_sustained_burst_overlaps_kill_window_and_classifies_terminal_aborts_strictly(tmp_path: Path):
+def test_g5a_sustained_burst_overlaps_kill_window_and_classifies_terminal_aborts_strictly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     """Item #570 G5(a): Sustained Wave 0 + staggered cold-nonce Engram waves stay in flight across the
     Spark kill window, verify partial SSE prefixes strictly against the pre-kill oracle, accept ONLY
-    structured CuteAFD terminal rejections post-kill, and fail closed on divergence or unexpected errors."""
-    import io
+    structured CuteAFD terminal rejections after confirmed kill effect, and fail closed on divergence
+    or unexpected errors."""
+    import inspect
 
     mod = load_module()
     fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
     cfg = _write_topology_config(tmp_path, name="v41-g5a-sustained.config", rtx_gpus=1, spark_count=4)
+
+    # Finding 4 (OCR #1855): run_g5_fault_stage has zero dead g5a_* timing kwargs.
+    g5_params = set(inspect.signature(mod.run_g5_fault_stage).parameters)
+    assert not (
+        g5_params
+        & {"g5a_kill_lead_s", "g5a_wave_interval_s", "g5a_max_staggered_waves", "g5a_burst_prompt_tokens"}
+    )
+
+    monkeypatch.setattr(mod, "G5A_KILL_LEAD_S", 0.02)
+    monkeypatch.setattr(mod, "G5A_WAVE_INTERVAL_S", 0.04)
+    monkeypatch.setattr(mod, "G5A_MAX_STAGGERED_WAVES", 6)
+    monkeypatch.setattr(mod, "G5A_BURST_PROMPT_TOKENS", 256)
 
     # 1. ServeHttpClient.chat_completion_greedy preserves partial content/reasoning on SSE stream errors.
     class _PartialSseErrorHandler(http.server.BaseHTTPRequestHandler):
@@ -7765,10 +7780,10 @@ def test_g5a_sustained_burst_overlaps_kill_window_and_classifies_terminal_aborts
         assert exc_info.value.partial_reasoning == "step 1; step 2"
         assert exc_info.value.partial_content == "ans="
         assert isinstance(exc_info.value, RuntimeError)
-        bucket, _ = mod._classify_g5a_request_exception(exc_info.value, kill_started=True)
+        bucket, _ = mod._classify_g5a_request_exception(exc_info.value, kill_effect_confirmed=True)
         assert bucket == "terminal_aborted"
         # Pre-kill terminal SSE error MUST still fail closed!
-        bucket_pre, _ = mod._classify_g5a_request_exception(exc_info.value, kill_started=False)
+        bucket_pre, _ = mod._classify_g5a_request_exception(exc_info.value, kill_effect_confirmed=False)
         assert bucket_pre == "failed"
     finally:
         srv.shutdown()
@@ -7782,8 +7797,8 @@ def test_g5a_sustained_burst_overlaps_kill_window_and_classifies_terminal_aborts
         {},
         io.BytesIO(json.dumps({"status": "unavailable", "reason": "RemoteArena terminal failure: peer lost"}).encode()),
     )
-    assert mod._classify_g5a_request_exception(http503_terminal, kill_started=True)[0] == "terminal_aborted"
-    assert mod._classify_g5a_request_exception(http503_terminal, kill_started=False)[0] == "failed"
+    assert mod._classify_g5a_request_exception(http503_terminal, kill_effect_confirmed=True)[0] == "terminal_aborted"
+    assert mod._classify_g5a_request_exception(http503_terminal, kill_effect_confirmed=False)[0] == "failed"
 
     for bad_exc in (
         mod.SseStreamError({"message": "CUDA out of memory", "type": "native_v41_error"}),
@@ -7804,8 +7819,8 @@ def test_g5a_sustained_burst_overlaps_kill_window_and_classifies_terminal_aborts
         ),
         ConnectionResetError("connection reset by peer"),
     ):
-        assert mod._classify_g5a_request_exception(bad_exc, kill_started=True)[0] == "failed"
-    assert mod._classify_g5a_request_exception(socket.timeout("timed out"), kill_started=True)[0] == "hung"
+        assert mod._classify_g5a_request_exception(bad_exc, kill_effect_confirmed=True)[0] == "failed"
+    assert mod._classify_g5a_request_exception(socket.timeout("timed out"), kill_effect_confirmed=True)[0] == "hung"
 
     # 3. Stage-level sustained mid-burst overlap across a slow remote kill window.
     def _make_plan(tag: str) -> Any:
@@ -7850,15 +7865,21 @@ def test_g5a_sustained_burst_overlaps_kill_window_and_classifies_terminal_aborts
         *,
         partial_reasoning: str,
         partial_content: str,
+        ref_completes: bool = False,
+        cold_completes: bool = True,
     ) -> dict[str, Any]:
         plan = _make_plan(tag)
         killed_ev = threading.Event()
         seen_prompts: list[tuple[int, int]] = []
         seen_lock = threading.Lock()
+        ref_prompt_text = mod.build_g2_prompts(plan.g5_fault_plan["g5a_mid_burst_kill"]["arm"]["nonce_seed"], 4)[0][
+            "prompt"
+        ]
 
         class _SustainedClient:
             def __init__(self) -> None:
                 self._calls = 0
+                self._cold_completed = False
 
             def wait_ready(self, timeout_s: float = 10.0) -> None:
                 return None
@@ -7882,7 +7903,15 @@ def test_g5a_sustained_burst_overlaps_kill_window_and_classifies_terminal_aborts
                     }
                 # Wait until the remote Spark kill lands mid-burst (or bounded fallback).
                 killed_ev.wait(timeout=2.0)
-                if call_no == 2:
+                if text == ref_prompt_text:
+                    if ref_completes:
+                        return {
+                            "content": "final answer 42",
+                            "reasoning_content": "step 1; step 2",
+                            "ttft_s": 0.01,
+                            "decode_s": 0.02,
+                            "completion_tokens": 16,
+                        }
                     # Wave 0 reference prompt receives clean terminal SSE abort after streaming prefix.
                     raise mod.SseStreamError(
                         {
@@ -7893,6 +7922,17 @@ def test_g5a_sustained_burst_overlaps_kill_window_and_classifies_terminal_aborts
                         partial_content=partial_content,
                         partial_reasoning=partial_reasoning,
                     )
+                if cold_completes:
+                    with seen_lock:
+                        if not self._cold_completed:
+                            self._cold_completed = True
+                            return {
+                                "content": "cold failover completed",
+                                "reasoning_content": "",
+                                "ttft_s": 0.02,
+                                "decode_s": 0.03,
+                                "completion_tokens": 24,
+                            }
                 if call_no % 2 == 0:
                     raise urllib.error.HTTPError(
                         "http://127.0.0.1/v1/chat/completions",
@@ -7909,7 +7949,9 @@ def test_g5a_sustained_burst_overlaps_kill_window_and_classifies_terminal_aborts
                 )
 
             def check_health(self, *, timeout: float = 5.0) -> tuple[int | None, str]:
-                return 503, health_503_body
+                if killed_ev.is_set():
+                    return 503, health_503_body
+                return 200, json.dumps({"status": "ok"})
 
         def _slow_kill_subproc(cmd, **kwargs):
             cmd_list = [str(x) for x in cmd]
@@ -7929,14 +7971,11 @@ def test_g5a_sustained_burst_overlaps_kill_window_and_classifies_terminal_aborts
             _SustainedClient(),
             tracker,
             run_subprocess=_slow_kill_subproc,
-            g5a_kill_lead_s=0.02,
-            g5a_wave_interval_s=0.04,
-            g5a_max_staggered_waves=6,
-            g5a_burst_prompt_tokens=256,
         )
         return {"result": res, "seen_prompts": seen_prompts}
 
-    # Subcase A: exact partial prefix on reference prompt + staggered waves overlapping kill -> PASS.
+    # Subcase A1: 1 Wave 0 request completes cleanly + exact partial prefix on reference prompt +
+    # staggered post-kill terminal aborts -> PASS.
     ok_run = _run_overlap_scenario("ok-prefix", partial_reasoning="step 1; step 2", partial_content="final ")
     sub_ok = ok_run["result"]["subtests"]["g5a_mid_burst_kill"]
     assert ok_run["result"]["verdict"] == "PASS"
@@ -7944,15 +7983,31 @@ def test_g5a_sustained_burst_overlaps_kill_window_and_classifies_terminal_aborts
     assert sub_ok["receipt"]["inflight_at_kill_start"] == 4
     assert sub_ok["receipt"]["waves_submitted"] >= 2
     assert sub_ok["receipt"]["burst_max_tokens"] == mod.G5A_BURST_MIN_MAX_TOKENS
+    assert sub_ok["receipt"]["completed_requests"] == 1
     assert sub_ok["receipt"]["hung_requests"] == 0
     assert sub_ok["receipt"]["failed_requests"] == []
-    assert len(sub_ok["receipt"]["terminal_aborted_requests"]) >= 4
+    assert len(sub_ok["receipt"]["terminal_aborted_requests"]) >= 3
     assert sub_ok["receipt"]["inflight_exact_ok"] is True
     assert sub_ok["receipt"]["inflight_exact_mode"] == "partial_prefix_exact"
     assert sub_ok["receipt"]["drain_ms"] == 14.25
     assert sub_ok["receipt"]["drain_ms_source"] == "coordinator_log_metric"
     # Cold-nonce multi-block Engram prompts (much longer than short ~75-tok prompt) were sent in burst.
     assert any(plen >= 1000 and mt == mod.G5A_BURST_MIN_MAX_TOKENS for plen, mt in ok_run["seen_prompts"][1:])
+
+    # Subcase A2: reference prompt completes cleanly (`full_exact`) while cold/staggered waves abort post-kill -> PASS.
+    full_run = _run_overlap_scenario(
+        "ok-ref-full",
+        partial_reasoning="",
+        partial_content="",
+        ref_completes=True,
+        cold_completes=False,
+    )
+    sub_full = full_run["result"]["subtests"]["g5a_mid_burst_kill"]
+    assert full_run["result"]["verdict"] == "PASS"
+    assert sub_full["receipt"]["completed_requests"] == 1
+    assert sub_full["receipt"]["inflight_exact_ok"] is True
+    assert sub_full["receipt"]["inflight_exact_mode"] == "full_exact"
+    assert len(sub_full["receipt"]["terminal_aborted_requests"]) >= 3
 
     # Subcase B (negative): 1-char divergence in partial streamed output MUST fail closed!
     bad_run = _run_overlap_scenario("bad-prefix", partial_reasoning="step 1; step 2", partial_content="final X")
@@ -7966,6 +8021,322 @@ def test_g5a_sustained_burst_overlaps_kill_window_and_classifies_terminal_aborts
     sub_trunc = trunc_run["result"]["subtests"]["g5a_mid_burst_kill"]
     assert trunc_run["result"]["verdict"] == "FAIL"
     assert sub_trunc["receipt"]["inflight_exact_ok"] is False
+
+
+def test_ocr1855_g5a_fail_closed_zero_completions_and_pre_kill_ssh_latency(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """OCR #1855 Findings 1-3:
+    - F1: Pre-kill errors arriving during SSH kill latency (while `/health` is still 200 OK) MUST be
+      classified into `failed_requests` (NEVER `terminal_aborted`) and FAIL CLOSED even if the kill
+      later succeeds and post-kill `/health` turns 503; post-kill errors without `terminal_health_recorded`
+      also downgrade to `failed_requests` and fail closed.
+    - F2: Single unified classification path buckets pre-kill vs post-kill errors in the same burst via
+      per-request `kill_effect_at_outcome` with zero branching skew.
+    - F3: `completed_requests == 0` with all `terminal_aborted_requests` MUST FAIL CLOSED both in
+      `evaluate_g5a_mid_burst_kill` and end-to-end in `run_g5_fault_stage`.
+    """
+    mod = load_module()
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+    cfg = _write_topology_config(tmp_path, name="v41-ocr1855.config", rtx_gpus=1, spark_count=4)
+
+    monkeypatch.setattr(mod, "G5A_KILL_LEAD_S", 0.02)
+    monkeypatch.setattr(mod, "G5A_WAVE_INTERVAL_S", 0.04)
+    monkeypatch.setattr(mod, "G5A_MAX_STAGGERED_WAVES", 4)
+    monkeypatch.setattr(mod, "G5A_BURST_PROMPT_TOKENS", 256)
+
+    # 1. Unit-level F3: completed_requests == 0 with non-empty terminal_aborted_requests MUST FAIL CLOSED.
+    zero_completed_receipt = {
+        "kill_executed": True,
+        "coordinator_logs_captured": True,
+        "drain_ms": 14.25,
+        "drain_ms_source": "coordinator_log_metric",
+        "hung_requests": 0,
+        "failed_requests": [],
+        "terminal_aborted_requests": [
+            "g5a_w0_cold_0: HTTP 503 terminal: RemoteArena terminal failure: peer rank 3 disconnected",
+        ],
+        "completed_requests": 0,
+        "local_failover_observed": True,
+        "terminal_health_recorded": True,
+        "inflight_exact_ok": True,
+    }
+    ev_zero = mod.evaluate_g5a_mid_burst_kill(zero_completed_receipt, max_drain_ms=500.0)
+    assert ev_zero["verdict"] == "FAIL"
+    assert any(
+        "no mid-burst requests completed; terminal aborts alone do not satisfy G5(a)" in v
+        for v in ev_zero["violations"]
+    )
+
+    # 2. Unit-level F1 cross-check: terminal_aborted_requests without terminal_health_recorded MUST FAIL CLOSED.
+    ev_no_term_health = mod.evaluate_g5a_mid_burst_kill(
+        {
+            **zero_completed_receipt,
+            "completed_requests": 1,
+            "terminal_health_recorded": False,
+        },
+        max_drain_ms=500.0,
+    )
+    assert ev_no_term_health["verdict"] == "FAIL"
+    assert any(
+        "terminal_aborted_requests recorded without confirmed process-terminal coordinator health" in v
+        for v in ev_no_term_health["violations"]
+    )
+
+    def _make_plan(tag: str) -> Any:
+        args = mod.build_parser().parse_args(
+            [
+                "--config",
+                str(cfg),
+                "--wip",
+                "agy-570-ocr1855",
+                "--stages",
+                "g5-fault",
+                "--g5-subtests",
+                "kill",
+                "--g2-prompts",
+                "4",
+                "--max-tokens",
+                "64",
+                "--instance",
+                f"inst-ocr1855-{tag}",
+                "--nonce-seed",
+                f"seed-ocr1855-{tag}",
+                "--output-dir",
+                str(tmp_path / f"ocr1855-{tag}"),
+            ]
+        )
+        return mod.build_qual_plan(args, session_id=f"sess-ocr1855-{tag}", env={}, repo_root=fake_repo)
+
+    health_503_body = json.dumps(
+        {"status": "unavailable", "reason": "RemoteArena terminal failure: peer rank 3 disconnected"}
+    )
+    ok_logs = (
+        "2026-12-10T22:10:00.100000Z  WARN cuteafd_loader::formats::mapped_table::lookahead: "
+        "token-table look-ahead stopped for a request; its rows load on demand "
+        "error=RemoteArena work completion error on qp_num=12 wr_id=0x4 status=12 vendor_err=0x81\n"
+        "2026-12-10T22:10:00.114250Z ERROR cuteafd_transport::remote_arena::engine: "
+        "RemoteArena terminal failure drain complete drain_ms=14.250 quiescent=true "
+        "failed_drain_qps=0 unflushed_markers=0 reason=peer rank 3 died mid-burst\n"
+    )
+
+    # 3. Stage-level F3: every mid-burst request terminates cleanly post-kill (0 completed) -> MUST FAIL CLOSED!
+    plan_zero = _make_plan("all-aborted-zero-completed")
+    killed_zero = threading.Event()
+
+    class _AllAbortedClient:
+        def __init__(self) -> None:
+            self._calls = 0
+            self._lock = threading.Lock()
+
+        def wait_ready(self, timeout_s: float = 10.0) -> None:
+            return None
+
+        def get_model_id(self) -> str:
+            return "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+
+        def chat_completion_greedy(self, *, model: str, messages: Any, max_tokens: int) -> dict[str, Any]:
+            with self._lock:
+                self._calls += 1
+                n = self._calls
+            if n == 1:
+                return {"content": "baseline", "reasoning_content": "", "ttft_s": 0.01, "decode_s": 0.01, "completion_tokens": 8}
+            killed_zero.wait(timeout=2.0)
+            raise urllib.error.HTTPError(
+                "http://127.0.0.1/v1/chat/completions",
+                503,
+                "Service Unavailable",
+                {},
+                io.BytesIO(health_503_body.encode("utf-8")),
+            )
+
+        def check_health(self, *, timeout: float = 5.0) -> tuple[int | None, str]:
+            if killed_zero.is_set():
+                return 503, health_503_body
+            return 200, json.dumps({"status": "ok"})
+
+    def _subproc_zero(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        if cmd_list[0] == "ssh" and "docker kill" in cmd_list[-1]:
+            time.sleep(0.08)
+            killed_zero.set()
+            time.sleep(0.02)
+            return subprocess.CompletedProcess(cmd_list, 0, "killed\n", "")
+        if cmd_list[:2] == ["docker", "logs"]:
+            return subprocess.CompletedProcess(cmd_list, 0, ok_logs, "")
+        return subprocess.CompletedProcess(cmd_list, 0, "ok\n", "")
+
+    res_zero = mod.run_g5_fault_stage(
+        plan_zero,
+        _AllAbortedClient(),
+        mod.TeardownTracker(run_subprocess=_subproc_zero),
+        run_subprocess=_subproc_zero,
+    )
+    sub_zero = res_zero["subtests"]["g5a_mid_burst_kill"]
+    assert res_zero["verdict"] == "FAIL"
+    assert sub_zero["receipt"]["completed_requests"] == 0
+    assert len(sub_zero["receipt"]["terminal_aborted_requests"]) >= 4
+    assert sub_zero["receipt"]["failed_requests"] == []
+    assert any(
+        "no mid-burst requests completed; terminal aborts alone do not satisfy G5(a)" in v
+        for v in sub_zero["evaluation"]["violations"]
+    )
+
+    # 4. Stage-level F1 + F2: terminal-looking errors arriving DURING SSH latency (after kill command
+    #    starts, BEFORE remote `docker kill` lands while `/health` is still 200 OK) MUST be bucketed
+    #    into `failed_requests` and FAIL CLOSED, while later post-kill errors in the same burst bucket
+    #    into `terminal_aborted_requests`.
+    plan_ssh = _make_plan("ssh-latency-prekill-error")
+    ssh_in_flight = threading.Event()
+    prekill_probes_done = threading.Event()
+    killed_ssh = threading.Event()
+
+    class _SshLatencyPrekillClient:
+        def __init__(self) -> None:
+            self._calls = 0
+            self._prekill_health_probes = 0
+            self._lock = threading.Lock()
+
+        def wait_ready(self, timeout_s: float = 10.0) -> None:
+            return None
+
+        def get_model_id(self) -> str:
+            return "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+
+        def chat_completion_greedy(self, *, model: str, messages: Any, max_tokens: int) -> dict[str, Any]:
+            with self._lock:
+                self._calls += 1
+                n = self._calls
+            if n == 1:
+                return {"content": "baseline", "reasoning_content": "", "ttft_s": 0.01, "decode_s": 0.01, "completion_tokens": 8}
+            if n in (2, 3):
+                # Wait until `ssh docker kill` is actively running, while remote Spark is STILL ALIVE (/health == 200).
+                ssh_in_flight.wait(timeout=2.0)
+                if n == 2:
+                    raise mod.SseStreamError(
+                        {
+                            "message": "serve loop stopped: RemoteArena terminal failure: spurious pre-kill error",
+                            "type": "native_v41_error",
+                        }
+                    )
+                raise urllib.error.HTTPError(
+                    "http://127.0.0.1/v1/chat/completions",
+                    503,
+                    "Service Unavailable",
+                    {},
+                    io.BytesIO(health_503_body.encode("utf-8")),
+                )
+            killed_ssh.wait(timeout=2.0)
+            if n == 4:
+                return {"content": "survived-post-kill", "reasoning_content": "", "ttft_s": 0.01, "decode_s": 0.01, "completion_tokens": 8}
+            raise urllib.error.HTTPError(
+                "http://127.0.0.1/v1/chat/completions",
+                503,
+                "Service Unavailable",
+                {},
+                io.BytesIO(health_503_body.encode("utf-8")),
+            )
+
+        def check_health(self, *, timeout: float = 5.0) -> tuple[int | None, str]:
+            if killed_ssh.is_set():
+                return 503, health_503_body
+            with self._lock:
+                self._prekill_health_probes += 1
+                if self._prekill_health_probes >= 2:
+                    prekill_probes_done.set()
+            return 200, json.dumps({"status": "ok"})
+
+    def _subproc_ssh(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        if cmd_list[0] == "ssh" and "docker kill" in cmd_list[-1]:
+            ssh_in_flight.set()
+            # Keep SSH in flight until BOTH pre-kill errors have probed `/health` and observed 200 OK.
+            assert prekill_probes_done.wait(timeout=2.0)
+            killed_ssh.set()
+            time.sleep(0.02)
+            return subprocess.CompletedProcess(cmd_list, 0, "killed\n", "")
+        if cmd_list[:2] == ["docker", "logs"]:
+            return subprocess.CompletedProcess(cmd_list, 0, ok_logs, "")
+        return subprocess.CompletedProcess(cmd_list, 0, "ok\n", "")
+
+    res_ssh = mod.run_g5_fault_stage(
+        plan_ssh,
+        _SshLatencyPrekillClient(),
+        mod.TeardownTracker(run_subprocess=_subproc_ssh),
+        run_subprocess=_subproc_ssh,
+    )
+    sub_ssh = res_ssh["subtests"]["g5a_mid_burst_kill"]
+    assert res_ssh["verdict"] == "FAIL"
+    assert sub_ssh["receipt"]["completed_requests"] == 1
+    assert len(sub_ssh["receipt"]["failed_requests"]) == 2
+    assert any("spurious pre-kill error" in f for f in sub_ssh["receipt"]["failed_requests"])
+    assert any("HTTPError" in f for f in sub_ssh["receipt"]["failed_requests"])
+    assert len(sub_ssh["receipt"]["terminal_aborted_requests"]) >= 1
+    assert any("expected zero failed requests" in v for v in sub_ssh["evaluation"]["violations"])
+
+    # 5. Stage-level F1 cross-check: post-kill 503 terminal error WITHOUT coordinator terminal health
+    #    (neither logs nor post-kill `/health` confirms terminal failure) MUST downgrade to `failed_requests`.
+    plan_noth = _make_plan("postkill-no-terminal-health")
+    kill_finished = threading.Event()
+    no_term_logs = (
+        "2026-12-10T22:10:00.100000Z WARN Spark RemoteArena Engram read failed mid-burst; "
+        "failing over explicitly to local MappedTable drain_ms=14.250\n"
+    )
+
+    class _NoTerminalHealthClient:
+        def __init__(self) -> None:
+            self._calls = 0
+            self._lock = threading.Lock()
+
+        def wait_ready(self, timeout_s: float = 10.0) -> None:
+            return None
+
+        def get_model_id(self) -> str:
+            return "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+
+        def chat_completion_greedy(self, *, model: str, messages: Any, max_tokens: int) -> dict[str, Any]:
+            with self._lock:
+                self._calls += 1
+                n = self._calls
+            if n == 1:
+                return {"content": "baseline", "reasoning_content": "", "ttft_s": 0.01, "decode_s": 0.01, "completion_tokens": 8}
+            kill_finished.wait(timeout=2.0)
+            if n == 2:
+                return {"content": "baseline", "reasoning_content": "", "ttft_s": 0.01, "decode_s": 0.01, "completion_tokens": 8}
+            raise urllib.error.HTTPError(
+                "http://127.0.0.1/v1/chat/completions",
+                503,
+                "Service Unavailable",
+                {},
+                io.BytesIO(health_503_body.encode("utf-8")),
+            )
+
+        def check_health(self, *, timeout: float = 5.0) -> tuple[int | None, str]:
+            return 200, json.dumps({"status": "ok"})
+
+    def _subproc_noth(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        if cmd_list[0] == "ssh" and "docker kill" in cmd_list[-1]:
+            time.sleep(0.02)
+            kill_finished.set()
+            return subprocess.CompletedProcess(cmd_list, 0, "killed\n", "")
+        if cmd_list[:2] == ["docker", "logs"]:
+            return subprocess.CompletedProcess(cmd_list, 0, no_term_logs, "")
+        return subprocess.CompletedProcess(cmd_list, 0, "ok\n", "")
+
+    res_noth = mod.run_g5_fault_stage(
+        plan_noth,
+        _NoTerminalHealthClient(),
+        mod.TeardownTracker(run_subprocess=_subproc_noth),
+        run_subprocess=_subproc_noth,
+    )
+    sub_noth = res_noth["subtests"]["g5a_mid_burst_kill"]
+    assert res_noth["verdict"] == "FAIL"
+    assert sub_noth["receipt"]["terminal_health_recorded"] is False
+    assert sub_noth["receipt"]["terminal_aborted_requests"] == []
+    assert len(sub_noth["receipt"]["failed_requests"]) >= 3
+    assert any("expected zero failed requests" in v for v in sub_noth["evaluation"]["violations"])
+    assert any("process-terminal health::record_failure" in v for v in sub_noth["evaluation"]["violations"])
 
 
 def test_g3_decode_launch_overrides_and_full_shape_draft_warmup_isolation(tmp_path: Path):
