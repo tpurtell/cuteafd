@@ -2999,7 +2999,17 @@ def test_ergo_decode_graph_buckets_wired_forwards_explicit_values(tmp_path, grap
         assert _kv_flag(serve, "--decode-graph-buckets") == buckets
 
 
-@pytest.mark.parametrize("prefill,decode", [(None, None), ("fp8", None), ("nvfp4", "fp8"), (None, "nvfp4")])
+def test_i8_spark_replies_are_ergo_only(tmp_path):
+    config = {"model_type": "mimo_v2_flash", "num_hidden_layers": 2, "moe_layer_freq": [0, 1]}
+    for key in ("SPARK_PREFILL_REPLY_FORMAT", "SPARK_DECODE_REPLY_FORMAT"):
+        result = _family_launch_result(
+            tmp_path / key, config, "test/mimo",
+            f"SPARK_COUNT=1\nEXPERT_BACKEND=spark\nSPECULATOR=off\nVISION=off\nAUDIO=off\n{key}=i8\n")
+        assert result.returncode == 2 and "i8 is an Ergo reply format" in result.stderr, result.stderr
+        assert "docker run" not in result.stderr
+
+
+@pytest.mark.parametrize("prefill,decode", [(None, None), ("fp8", None), ("nvfp4", "fp8"), (None, "nvfp4"), ("i8", None)])
 def test_spark_reply_formats_reach_the_coordinator_and_every_spark_worker(tmp_path, prefill, decode):
     # An Ergo worker binds its partial kernels at start from this selection; a worker left on
     # the BF16 default refuses the coordinator's first compressed reply plan.

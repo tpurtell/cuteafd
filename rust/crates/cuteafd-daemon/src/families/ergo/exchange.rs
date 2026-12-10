@@ -413,11 +413,13 @@ mod tests {
         for prefill in [
             SparkReplyFormat::Bf16,
             SparkReplyFormat::Nvfp4,
+            SparkReplyFormat::I8,
             SparkReplyFormat::Fp8,
         ] {
             for decode in [
                 SparkReplyFormat::Bf16,
                 SparkReplyFormat::Nvfp4,
+                SparkReplyFormat::I8,
                 SparkReplyFormat::Fp8,
             ] {
                 let policy = ErgoPartialPolicy::from_formats(SparkReplyFormats {

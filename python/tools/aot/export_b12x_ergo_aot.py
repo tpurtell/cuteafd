@@ -6,11 +6,11 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import _pinned_sparkinfer
 
-FORMATS = ("bf16", "nvfp4", "fp8")
+FORMATS = ("bf16", "nvfp4", "fp8", "i8")
 # Ergo normalizes each expert after the reply, so its NVFP4 reply is SparkInfer's row-scaled
-# record. The tiled MXFP4 epilogue cannot write it (no row maximum): MXFP4 experts reply in
-# BF16 or FP8.
-RECORDS = {"bf16": "bf16", "nvfp4": "nvfp4r", "fp8": "fp8"}
+# record. The tiled MXFP4 epilogue cannot write it (no row maximum) or the i8 record (no
+# whole group of 64): MXFP4 experts reply in BF16 or FP8.
+RECORDS = {"bf16": "bf16", "nvfp4": "nvfp4r", "fp8": "fp8", "i8": "i8"}
 MXFP4_FORMATS = ("bf16", "fp8")
 FAMILIES = ("ergo_attention", "ergo_exl3", "ergo_mxfp4", "ergo_tp")
 HEAD_MAX_ROWS = 128

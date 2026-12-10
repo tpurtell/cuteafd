@@ -11,9 +11,9 @@ import pytest
 
 
 AOT = Path(__file__).resolve().parents[2] / "python/tools/aot"
-FORMATS = {"bf16", "fp8", "nvfp4"}
+FORMATS = {"bf16", "fp8", "nvfp4", "i8"}
 # Ergo's NVFP4 reply is the row-scaled record; the MXFP4 epilogue cannot write it.
-RECORDS = {"bf16": "bf16", "fp8": "fp8", "nvfp4": "nvfp4r"}
+RECORDS = {"bf16": "bf16", "fp8": "fp8", "nvfp4": "nvfp4r", "i8": "i8"}
 MXFP4_FORMATS = {"bf16", "fp8"}
 
 
@@ -83,7 +83,7 @@ def test_attention_and_exl3_worklists(monkeypatch):
                 assert attn[f"norm_{mode}"] == ("compile_ergo_norm_aot", dict(op=mode))
             assert attn["residual_gate"] == ("compile_ergo_residual_gate_aot", {})
             exl3 = {label: fn() for label, _, _, fn in programs("ergo_exl3", sm, cap)}
-            assert len(exl3) == (13 if sm == 120 else 11)
+            assert len(exl3) == (14 if sm == 120 else 12)
             if sm == 120:
                 for width in (2048,4096):
                     assert exl3[f"grouped_{width}"] == ("compile_ergo_exl3_grouped_aot",dict(width=width,max_rows=cap))

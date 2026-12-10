@@ -5,7 +5,7 @@ section launches (``cuteafd-daemon`` ``families/ergo/live_rows.rs``), already in
 the worklist from ``export_b12x_ergo_aot``:
 
 - ``ergo_attention_{qkv_post,gqa,swa_commit,norm,residual_gate,expert_input_quant}``;
-- ``ergo_tp_combine_{bf16,fp8,nvfp4}`` (the local TP2 combine);
+- ``ergo_tp_combine_{bf16,fp8,nvfp4,i8}`` (the local TP2 combine);
 - ``ergo_mxfp4_bf16_w{W}_partials_{bf16,fp8}`` (RTX-onboarded MXFP4 experts);
 - ``ergo_exl3_grouped_{W}`` (RTX-onboarded EXL3 experts);
 - ``draft_bf16_k{K}_n{N}{_f32}_static``: the static BF16 core projections,

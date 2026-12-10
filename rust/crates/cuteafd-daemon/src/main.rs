@@ -750,10 +750,14 @@ async fn run() -> Result<()> {
     }
     select_command_attention(&mut command, selected_view)?;
     resolve_command_attention_precision(&mut command)?;
-    cuteafd_core::spark_reply::set_requested(cuteafd_core::spark_reply::SparkReplyFormats {
+    let reply = cuteafd_core::spark_reply::SparkReplyFormats {
         prefill: family_reply.prefill.or(initial_reply.prefill),
         decode: family_reply.decode.or(initial_reply.decode),
-    }).map_err(anyhow::Error::msg)?;
+    };
+    // A Spark worker follows its coordinator, and the planner checks its checkpoint's family.
+    anyhow::ensure!(!reply.selects_i8() || matches!(command, Commands::ServeErgo(_) | Commands::ErgoGolden(_)
+        | Commands::Expertd(_) | Commands::Plan(_)), cuteafd_core::spark_reply::I8_FAMILIES);
+    cuteafd_core::spark_reply::set_requested(reply).map_err(anyhow::Error::msg)?;
     // Read by the coordinator and every Spark worker from the same keys.
     cuteafd_transport::wait_policy::set_wait_policy(wait_policy)?;
     if let Some((_, options)) = matches.subcommand() {
