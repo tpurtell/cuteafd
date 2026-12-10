@@ -34,6 +34,7 @@ fn reply(prefill: bool) -> Reply {
     Reply::spark(
         cuteafd_loader::families::ergo::replies::ErgoPartialPolicy::from_formats(
             cuteafd_core::spark_reply::requested(),
+            cuteafd_loader::families::ergo::NativeSparkFormat::Mxfp4,
         ),
         prefill,
     )

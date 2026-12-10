@@ -1335,7 +1335,10 @@ fn check_ergo_prefill_4096_rows(
     let (endpoint, rings) = crate::placement::families::ergo::spark_endpoint(
         &cfg,
         prefill,
-        crate::families::ergo::replies::ErgoPartialPolicy::from_formats(SparkReplyFormats::default()),
+        crate::families::ergo::replies::ErgoPartialPolicy::from_formats(
+            SparkReplyFormats::default(),
+            crate::families::ergo::NativeSparkFormat::Mxfp4,
+        ),
         64,
     )
     .unwrap();

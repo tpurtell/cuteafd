@@ -1,9 +1,12 @@
 //! Explicit phase-static Ergo Spark partial-reply policy and wire bounds.
 //!
 //! Every prefill step selects the prefill phase wire format and every
-//! decode/verify step selects the decode phase wire format; both default to
-//! `Bf16`. Ergo normalizes each expert after the reply, so its NVFP4 reply is
-//! the row-scaled record (`cuteafd_core::nvfp4_row`), never plain NVFP4.
+//! decode/verify step selects the decode phase wire format. Omitted, prefill is
+//! `I8` on EXL3 experts (Standard-v2 fidelity within the extra-optimization gate
+//! of BF16, 1.20x 8K prefill) and `Bf16` on MXFP4 experts, which have no `i8`
+//! writer; decode is `Bf16`. Ergo normalizes each expert after the reply, so its
+//! NVFP4 reply is the row-scaled record (`cuteafd_core::nvfp4_row`), never plain
+//! NVFP4.
 //! Format choice never depends on per-request segment
 //! length, batch composition, or batch row count, preserving strict
 //! decode/speculative invariance and exact prefix-cache restores.
@@ -59,17 +62,22 @@ pub struct ErgoPartialPolicy {
     pub decode: PartialFormat,
 }
 
-impl Default for ErgoPartialPolicy {
-    fn default() -> Self {
-        Self::from_formats(cuteafd_core::spark_reply::SparkReplyFormats::default())
-    }
-}
-
 impl ErgoPartialPolicy {
-    pub fn from_formats(formats: cuteafd_core::spark_reply::SparkReplyFormats) -> Self {
+    /// The prefill format when `SPARK_PREFILL_REPLY_FORMAT` is omitted. The Spark
+    /// worker and the coordinator resolve it from the same expert format.
+    pub const fn default_prefill(experts: super::NativeSparkFormat) -> PartialFormat {
+        match experts {
+            super::NativeSparkFormat::Exl3 => PartialFormat::I8,
+            super::NativeSparkFormat::Mxfp4 => PartialFormat::Bf16,
+        }
+    }
+
+    pub fn from_formats(
+        formats: cuteafd_core::spark_reply::SparkReplyFormats,
+        experts: super::NativeSparkFormat,
+    ) -> Self {
         Self {
-            // BF16 unless SPARK_PREFILL_REPLY_FORMAT asks otherwise.
-            prefill: formats.prefill(false).into(),
+            prefill: formats.prefill.map_or(Self::default_prefill(experts), Into::into),
             decode: formats.decode().into(),
         }
     }
@@ -121,26 +129,32 @@ impl ErgoPartialPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::families::ergo::NativeSparkFormat;
     use cuteafd_core::{spark_reply::SparkReplyFormats, SparkReplyFormat};
 
-    /// Unset reply formats are BF16 in both phases; NVFP4 (row-scaled) is an explicit request.
+    /// Omitted, EXL3 prefill replies are `i8` and MXFP4 prefill replies BF16; decode is
+    /// BF16 on both. An explicit selection always wins.
     #[test]
-    fn unset_prefill_replies_stay_bf16_and_nvfp4_is_opt_in() {
-        let unset = ErgoPartialPolicy::from_formats(SparkReplyFormats::default());
-        assert_eq!((unset.prefill, unset.decode), (PartialFormat::Bf16, PartialFormat::Bf16));
-        assert_eq!(ErgoPartialPolicy::default(), unset);
-        let nvfp4 = ErgoPartialPolicy::from_formats(SparkReplyFormats {
-            prefill: Some(SparkReplyFormat::Nvfp4),
-            decode: None,
-        });
-        assert_eq!((nvfp4.prefill, nvfp4.decode), (PartialFormat::Nvfp4, PartialFormat::Bf16));
+    fn omitted_prefill_follows_the_experts_and_explicit_formats_override() {
+        let unset = SparkReplyFormats::default();
+        let exl3 = ErgoPartialPolicy::from_formats(unset, NativeSparkFormat::Exl3);
+        assert_eq!((exl3.prefill, exl3.decode), (PartialFormat::I8, PartialFormat::Bf16));
+        let mxfp4 = ErgoPartialPolicy::from_formats(unset, NativeSparkFormat::Mxfp4);
+        assert_eq!((mxfp4.prefill, mxfp4.decode), (PartialFormat::Bf16, PartialFormat::Bf16));
+        for experts in [NativeSparkFormat::Exl3, NativeSparkFormat::Mxfp4] {
+            for prefill in [SparkReplyFormat::Bf16, SparkReplyFormat::Fp8, SparkReplyFormat::Nvfp4, SparkReplyFormat::I8] {
+                let explicit = ErgoPartialPolicy::from_formats(
+                    SparkReplyFormats { prefill: Some(prefill), decode: None }, experts);
+                assert_eq!((explicit.prefill, explicit.decode), (PartialFormat::from(prefill), PartialFormat::Bf16));
+            }
+            let decode = ErgoPartialPolicy::from_formats(
+                SparkReplyFormats { prefill: None, decode: Some(SparkReplyFormat::I8) }, experts);
+            assert_eq!((decode.prefill, decode.decode), (ErgoPartialPolicy::default_prefill(experts), PartialFormat::I8));
+        }
     }
 
     #[test]
     fn phase_static_policy_ignores_segment_lengths_and_covers_all_pairs() {
-        let default = ErgoPartialPolicy::default();
-        assert_eq!(default.prefill, PartialFormat::Bf16);
-        assert_eq!(default.decode, PartialFormat::Bf16);
         assert_eq!(PartialFormat::Bf16.row_bytes(8192), 16384);
         assert_eq!(PartialFormat::Fp8.row_bytes(8192), 8448);
         assert_eq!(PartialFormat::Nvfp4.row_bytes(8192), 4624);
@@ -153,7 +167,7 @@ mod tests {
                 let policy = ErgoPartialPolicy::from_formats(SparkReplyFormats {
                     prefill: Some(prefill),
                     decode: Some(decode),
-                });
+                }, NativeSparkFormat::Exl3);
                 assert_eq!(policy.phase_format(true), PartialFormat::from(prefill));
                 assert_eq!(policy.phase_format(false), PartialFormat::from(decode));
                 let bound = policy.max_rank_bytes(2752, 1024, 8, 8192);

@@ -223,7 +223,7 @@ mod tests {
                 let policy = ErgoPartialPolicy::from_formats(SparkReplyFormats {
                     prefill: Some(prefill),
                     decode: Some(decode),
-                });
+                }, cuteafd_loader::families::ergo::NativeSparkFormat::Exl3);
                 for (phase, expected) in [(true, prefill), (false, decode)] {
                     let reply = Reply::spark(policy, phase);
                     for rows in [1, 64, 65, 2752, 4096] {

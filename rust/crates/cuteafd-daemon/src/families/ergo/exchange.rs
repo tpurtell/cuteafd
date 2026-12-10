@@ -425,7 +425,7 @@ mod tests {
                 let policy = ErgoPartialPolicy::from_formats(SparkReplyFormats {
                     prefill: Some(prefill),
                     decode: Some(decode),
-                });
+                }, cuteafd_loader::families::ergo::NativeSparkFormat::Exl3);
                 for (kind, selected) in [
                     (ExpertV2SourceKind::Prefill, prefill),
                     (ExpertV2SourceKind::Decode, decode),

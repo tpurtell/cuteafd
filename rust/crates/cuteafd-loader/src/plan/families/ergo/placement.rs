@@ -563,7 +563,7 @@ pub(super) fn layout(
         spark_ranks: active_sparks,
         prefill_lanes: LANES,
     };
-    let partial_policy = ErgoPartialPolicy::from_formats(opts.spark_reply_formats);
+    let partial_policy = ErgoPartialPolicy::from_formats(opts.spark_reply_formats, native);
     let mut widest = 0u64;
     for rank in 0..active_sparks {
         let resident = admitted.spark_budget.resident[rank][onboarded..]
