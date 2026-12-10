@@ -1654,7 +1654,12 @@ assert os.environ["CUDA_VISIBLE_DEVICES"] == ""
             *(f'#include "{name}.h"' for name in labels),
             "#define CUTEAFD_DSV4_PROGRAMS " + ", ".join('{"' + name + '", entry}' for name in labels),
         ]))
+        for name in labels:
+            (output / (name + ".o")).write_bytes(name.encode())
+            (output / (name + ".h")).write_text(name)
     monkeypatch.setattr(publisher.subprocess, "run", cpu_worker)
+    monkeypatch.setattr(publisher.WorkerRuns, "run", lambda self, command, *, env, log, timeout:
+                        cpu_worker(command, env=env, stdout=log, check=True, timeout=timeout))
     return calls
 
 
@@ -1670,16 +1675,16 @@ def test_placement_worker_setup_resolves_real_worktree_submodule(tmp_path, monke
     publisher = compare_sm.load_file("placement_alias", tree.alias / "scripts/build/export-placement-inputs.py")
     assert publisher.ROOT == publisher.compare.ROOT == tree.real
     calls = placement_probe(publisher, tree.real, tree.source, lock_path, monkeypatch)
-    # Record which executor launches each child: catalog and SM170 must consume
-    # a pool slot too, even while package/shard workers are pending.
+    # Catalog is inline before packages are submitted; shards and SM170 use the
+    # admitted executor. W1 never creates a pool.
     import threading
     worker_threads = []
-    probe_run = publisher.subprocess.run
-    def track_run(command, **kwargs):
+    probe_run = publisher.WorkerRuns.run
+    def track_run(self, command, **kwargs):
         if "--worker-request" in command:
             worker_threads.append(threading.current_thread().name)
-        return probe_run(command, **kwargs)
-    monkeypatch.setattr(publisher.subprocess, "run", track_run)
+        return probe_run(self, command, **kwargs)
+    monkeypatch.setattr(publisher.WorkerRuns, "run", track_run)
     job = ("programs", "export_b12x_dsv4_aot.py", [])
     serial = publisher.compile_job(job, tmp_path / "serial", None, tree.lock, 10)
     assert serial["sparkinfer_revision"] == tree.lock["revision"]
@@ -1694,9 +1699,9 @@ def test_placement_worker_setup_resolves_real_worktree_submodule(tmp_path, monke
     assert calls[2]["catalog_only"]
     assert {tuple(p["selected_objects"]) for p in calls[3:5]} == {("a",), ("b",)}
     assert calls[5]["sms"] == 170
-    assert worker_threads[:2] == [threading.current_thread().name] * 2
-    assert len(worker_threads[2:]) == 4
-    assert all(thread.startswith("admitted-placement") for thread in worker_threads[2:])
+    assert worker_threads[:3] == [threading.current_thread().name] * 3
+    assert len(worker_threads[3:]) == 3
+    assert all(thread.startswith("admitted-placement") for thread in worker_threads[3:])
     for path in (tmp_path / "serial", tmp_path / "sharded"):
         records = json.loads((path / "programs/program-records.json").read_text())
         assert set(records) == {"a.o", "b.o"}
