@@ -65,6 +65,8 @@ CANONICAL_LOCK_ORDER: tuple[str, ...] = (
 )
 VALID_INTAKES: tuple[str, ...] = ("host", "gpu", "pinned-h2d")
 VALID_FORMATS: tuple[str, ...] = ("i8", "fp8", "nvfp4", "bf16")
+VERDICT_PASS = "PASS_PROCEED_PHASE1A"
+VERDICT_STOP = "STOP_REPLAN_WIRE_CODECS"
 
 
 @dataclass(frozen=True)
@@ -381,9 +383,10 @@ def build_coordinator_command(
     if args.no_egress:
         cmd.append("--no-egress")
     # Do NOT pass `--fail-on-stop` to individual intake subprocesses during a sweep:
-    # e.g. `gpu` may measure <= 26 GB/s while `host` clears > 26 GB/s. `main()` runs
-    # all requested intake modes, evaluates `evaluate_overall_verdict()`, writes all
-    # reports/artifacts, and exits with code 3 when NO intake clears the gate.
+    # e.g. `gpu` may measure <= 26 GB/s (or fail CUDA init) while `host` clears > 26 GB/s.
+    # `main()` isolates per-intake subprocess failures, runs all requested intake modes,
+    # evaluates `evaluate_overall_verdict()`, writes all reports/artifacts, and exits with
+    # code 3 when NO gate-eligible intake clears the gate.
     return cmd
 
 
@@ -406,6 +409,8 @@ def build_fleet_plan(args: argparse.Namespace, session_id: str) -> FleetPlan:
             str(args.mock_unit_rows),
             "--format",
             args.format,
+            "--threshold-gb-s",
+            str(args.threshold_gb_s),
             "--json-out",
             str(out_dir / "replay-loopback.json"),
         ]
@@ -570,6 +575,75 @@ def build_fleet_plan(args: argparse.Namespace, session_id: str) -> FleetPlan:
     )
 
 
+def _tail_text(text: str, max_lines: int = 20) -> str:
+    lines = text.splitlines()
+    if not lines:
+        return ""
+    return "\n".join(lines[-max_lines:])
+
+
+def _read_stderr_tail(
+    log_path: Path | None,
+    fallback_stderr: str | bytes | None = None,
+    max_lines: int = 20,
+) -> str:
+    if log_path is not None and log_path.is_file():
+        text = log_path.read_text(encoding="utf-8", errors="replace").strip()
+        if text:
+            return _tail_text(text, max_lines=max_lines)
+    if fallback_stderr:
+        if isinstance(fallback_stderr, bytes):
+            decoded = fallback_stderr.decode("utf-8", errors="replace").strip()
+        else:
+            decoded = fallback_stderr.strip()
+        if decoded:
+            return _tail_text(decoded, max_lines=max_lines)
+    return ""
+
+
+def make_failed_intake_report(
+    intake: str,
+    returncode: int | None,
+    stderr_tail: str,
+    error: str,
+    threshold_gb_s: float,
+) -> dict:
+    reason = f"ERROR: intake `{intake}` failed ({error})"
+    return {
+        "status": "failed",
+        "intake": intake,
+        "gate_eligible": False,
+        "gate_ineligible_reason": reason,
+        "byte_accounting": "failed",
+        "error": error,
+        "returncode": returncode,
+        "stderr_tail": stderr_tail,
+        "summary_verdict": {
+            "verdict": VERDICT_STOP,
+            "threshold_gb_s": threshold_gb_s,
+            "wall_seconds": 0.0,
+            "reply_ingest_gb_s": 0.0,
+            "reply_payload_gb_s": 0.0,
+            "request_egress_gb_s": 0.0,
+            "total_wire_gb_s": 0.0,
+            "implied_wire_ceiling_tok_s": 0.0,
+            "reply_ingest_clears_gate": False,
+            "total_wire_clears_gate": False,
+            "margin_gb_s": -threshold_gb_s,
+            "reason": reason,
+        },
+    }
+
+
+def _report_summary_verdict(rep: dict) -> dict | None:
+    sv = rep.get("summary_verdict")
+    return sv if isinstance(sv, dict) else None
+
+
+def _is_failed_intake(rep: dict) -> bool:
+    return rep.get("status") == "failed" or _report_summary_verdict(rep) is None
+
+
 def wait_for_spark_listener(
     target: SparkTarget,
     proc: subprocess.Popen[bytes] | None = None,
@@ -591,6 +665,8 @@ def wait_for_spark_listener(
         target.host,
         f"ss -ltnH src {shlex.quote(target.fabric_ip)} sport = :{int(target.port)} | grep -q .",
     ]
+    last_probe_error: str | None = None
+    timeout_count = 0
     while time.monotonic() < deadline:
         if proc is not None and proc.poll() is not None:
             tail = ""
@@ -604,16 +680,32 @@ def wait_for_spark_listener(
             rc = subprocess.run(
                 probe,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
                 check=False,
                 timeout=15,
             )
             if rc.returncode == 0:
                 return
-        except subprocess.TimeoutExpired:
-            pass
+            stderr_msg = (rc.stderr or "").strip()
+            if stderr_msg:
+                last_probe_error = f"probe rc={rc.returncode}: {stderr_msg.splitlines()[-1]}"
+            else:
+                last_probe_error = f"probe rc={rc.returncode} (port not listening yet)"
+        except subprocess.TimeoutExpired as exc:
+            timeout_count += 1
+            last_probe_error = (
+                f"SSH listener probe timed out after {exc.timeout}s ({timeout_count} timeout(s))"
+            )
+            print(
+                f"warning: {last_probe_error} waiting for {target.host} ({target.endpoint})",
+                file=sys.stderr,
+            )
         time.sleep(0.25)
-    raise RuntimeError(f"Spark responder on {target.host} ({target.endpoint}) did not listen within {timeout_secs}s")
+    detail = f"; last probe error: {last_probe_error}" if last_probe_error else ""
+    raise RuntimeError(
+        f"Spark responder on {target.host} ({target.endpoint}) did not listen within {timeout_secs}s{detail}"
+    )
 
 
 def write_sha256sums(out_dir: Path, files: Sequence[Path]) -> None:
@@ -629,64 +721,110 @@ def evaluate_overall_verdict(plan: FleetPlan, intake_reports: dict[str, dict]) -
     """Computes overall sweep verdict across all executed intake modes (fail-closed)."""
     if not intake_reports:
         return {
-            "verdict": "STOP_REPLAN_WIRE_CODECS",
+            "verdict": VERDICT_STOP,
             "threshold_gb_s": plan.threshold_gb_s,
             "best_intake": None,
             "best_reply_ingest_gb_s": 0.0,
             "best_total_wire_gb_s": 0.0,
             "passing_intakes": [],
             "failing_intakes": [],
+            "errored_intakes": [],
             "reason": "STOP: no intake modes produced a replay report",
         }
 
-    passing_intakes = [
-        intake
-        for intake, rep in intake_reports.items()
-        if rep.get("gate_eligible", True)
-        and rep["summary_verdict"]["verdict"] == "PASS_PROCEED_PHASE_1A"
-        and rep["summary_verdict"]["reply_ingest_gb_s"] > plan.threshold_gb_s
+    errored_intakes = [
+        intake for intake, rep in intake_reports.items() if _is_failed_intake(rep)
     ]
+    passing_intakes: list[str] = []
+    for intake, rep in intake_reports.items():
+        if _is_failed_intake(rep):
+            continue
+        sv = _report_summary_verdict(rep)
+        assert sv is not None
+        # Fail closed when `gate_eligible` is missing or non-True.
+        if (
+            rep.get("gate_eligible") is True
+            and sv.get("verdict") == VERDICT_PASS
+            and float(sv.get("reply_ingest_gb_s", 0.0)) > plan.threshold_gb_s
+        ):
+            passing_intakes.append(intake)
     failing_intakes = [intake for intake in intake_reports if intake not in passing_intakes]
 
     if passing_intakes:
         best_intake = max(
             passing_intakes,
-            key=lambda k: intake_reports[k]["summary_verdict"]["reply_ingest_gb_s"],
+            key=lambda k: float(intake_reports[k]["summary_verdict"]["reply_ingest_gb_s"]),
         )
         best_v = intake_reports[best_intake]["summary_verdict"]
+        errored_note = (
+            f"; {len(errored_intakes)} intake(s) errored: {', '.join(errored_intakes)}"
+            if errored_intakes
+            else ""
+        )
         return {
-            "verdict": "PASS_PROCEED_PHASE_1A",
+            "verdict": VERDICT_PASS,
             "threshold_gb_s": plan.threshold_gb_s,
             "best_intake": best_intake,
             "best_reply_ingest_gb_s": best_v["reply_ingest_gb_s"],
             "best_total_wire_gb_s": best_v["total_wire_gb_s"],
             "passing_intakes": passing_intakes,
             "failing_intakes": failing_intakes,
+            "errored_intakes": errored_intakes,
             "reason": (
                 f"PASS: best intake `{best_intake}` sustained "
                 f"{best_v['reply_ingest_gb_s']:.2f} GB/s > {plan.threshold_gb_s:.2f} GB/s "
-                f"({len(passing_intakes)}/{len(intake_reports)} intake modes cleared gate)"
+                f"({len(passing_intakes)}/{len(intake_reports)} intake modes cleared gate{errored_note})"
+            ),
+        }
+
+    completed_intakes = [
+        intake for intake, rep in intake_reports.items() if not _is_failed_intake(rep)
+    ]
+    if not completed_intakes:
+        return {
+            "verdict": VERDICT_STOP,
+            "threshold_gb_s": plan.threshold_gb_s,
+            "best_intake": None,
+            "best_reply_ingest_gb_s": 0.0,
+            "best_total_wire_gb_s": 0.0,
+            "passing_intakes": [],
+            "failing_intakes": failing_intakes,
+            "errored_intakes": errored_intakes,
+            "reason": (
+                f"STOP: all {len(errored_intakes)} intake mode(s) failed "
+                f"({', '.join(errored_intakes)})"
             ),
         }
 
     best_intake = max(
-        intake_reports,
-        key=lambda k: intake_reports[k]["summary_verdict"]["reply_ingest_gb_s"],
+        completed_intakes,
+        key=lambda k: float(intake_reports[k]["summary_verdict"]["reply_ingest_gb_s"]),
     )
-    best_v = intake_reports[best_intake]["summary_verdict"]
-    best_eligible = intake_reports[best_intake].get("gate_eligible", True)
-    ineligible_suffix = " (diagnostic-only / gate_eligible=false)" if not best_eligible else ""
+    best_rep = intake_reports[best_intake]
+    best_v = best_rep["summary_verdict"]
+    best_eligible = best_rep.get("gate_eligible") is True
+    if not best_eligible:
+        if "gate_eligible" not in best_rep:
+            ineligible_suffix = " (missing gate_eligible — fail-closed)"
+        else:
+            ineligible_suffix = " (diagnostic-only / gate_eligible=false)"
+    else:
+        ineligible_suffix = ""
+    errored_note = (
+        f"; errored intakes: {', '.join(errored_intakes)}" if errored_intakes else ""
+    )
     return {
-        "verdict": "STOP_REPLAN_WIRE_CODECS",
+        "verdict": VERDICT_STOP,
         "threshold_gb_s": plan.threshold_gb_s,
         "best_intake": best_intake,
         "best_reply_ingest_gb_s": best_v["reply_ingest_gb_s"],
         "best_total_wire_gb_s": best_v["total_wire_gb_s"],
         "passing_intakes": [],
         "failing_intakes": failing_intakes,
+        "errored_intakes": errored_intakes,
         "reason": (
             f"STOP: no gate-eligible intake mode cleared > {plan.threshold_gb_s:.2f} GB/s "
-            f"(best `{best_intake}` achieved {best_v['reply_ingest_gb_s']:.2f} GB/s{ineligible_suffix})"
+            f"(best `{best_intake}` achieved {best_v['reply_ingest_gb_s']:.2f} GB/s{ineligible_suffix}{errored_note})"
         ),
     }
 
@@ -695,6 +833,7 @@ def render_markdown_report(
     plan: FleetPlan,
     intake_reports: dict[str, dict],
     overall_verdict: dict | None = None,
+    cleanup_failures: Sequence[dict] | None = None,
 ) -> str:
     overall = (
         overall_verdict
@@ -713,11 +852,21 @@ def render_markdown_report(
         "|---|---:|---:|---:|---:|---|---|",
     ]
     for intake, rep in intake_reports.items():
+        if _is_failed_intake(rep):
+            rc = rep.get("returncode")
+            rc_label = f"rc={rc}" if rc is not None else "error"
+            lines.append(
+                f"| `{intake}` | — | **FAILED** | — | — | `failed` | `FAILED ({rc_label})` |"
+            )
+            continue
         v = rep["summary_verdict"]
         accounting = rep.get("byte_accounting", "unknown")
         verdict_label = v["verdict"]
-        if not rep.get("gate_eligible", True):
-            verdict_label = f"{verdict_label} (diagnostic-only)"
+        if rep.get("gate_eligible") is not True:
+            if "gate_eligible" not in rep:
+                verdict_label = f"{verdict_label} (missing gate_eligible)"
+            else:
+                verdict_label = f"{verdict_label} (diagnostic-only)"
         lines.append(
             f"| `{intake}` | {v['wall_seconds']:.3f} | **{v['reply_ingest_gb_s']:.2f}** | "
             f"{v['total_wire_gb_s']:.2f} | {v['implied_wire_ceiling_tok_s']:.0f} | "
@@ -725,6 +874,16 @@ def render_markdown_report(
         )
     lines.append("")
     for intake, rep in intake_reports.items():
+        if _is_failed_intake(rep):
+            err = rep.get("error", "unknown failure")
+            stderr_tail = (rep.get("stderr_tail") or "").strip()
+            lines.append(f"- **`{intake}`**: FAILED ({err})")
+            if stderr_tail:
+                lines.append("  ```text")
+                for tail_line in stderr_tail.splitlines():
+                    lines.append(f"  {tail_line}")
+                lines.append("  ```")
+            continue
         v = rep["summary_verdict"]
         extra_notes: list[str] = []
         if rep.get("byte_accounting") == "plan_derived_landed_mask":
@@ -733,11 +892,29 @@ def render_markdown_report(
                 "plan-derived gated by landed_mask (ibv_wc.byte_len not surfaced by WaveReceipt)",
             )
             extra_notes.append(f"byte_accounting=`plan_derived_landed_mask`: {note}")
-        if not rep.get("gate_eligible", True):
-            reason = rep.get("gate_ineligible_reason", "diagnostic-only run")
+        if rep.get("gate_eligible") is not True:
+            if "gate_eligible" not in rep:
+                reason = "missing gate_eligible field (fail-closed)"
+            else:
+                reason = rep.get("gate_ineligible_reason", "diagnostic-only run")
             extra_notes.append(f"gate_eligible=false: {reason}")
         suffix = f" ({'; '.join(extra_notes)})" if extra_notes else ""
         lines.append(f"- **`{intake}`**: {v['reason']}{suffix}")
+    if cleanup_failures:
+        lines.append("")
+        lines.append("## Remote Cleanup Warnings")
+        lines.append("")
+        for failure in cleanup_failures:
+            host = failure.get("host", "unknown")
+            kind = failure.get("kind", "error")
+            error = failure.get("error", "remote cleanup failed")
+            lines.append(f"- **`{host}`** (`{kind}`): {error}")
+            stderr_tail = (failure.get("stderr_tail") or "").strip()
+            if stderr_tail:
+                lines.append("  ```text")
+                for tail_line in stderr_tail.splitlines():
+                    lines.append(f"  {tail_line}")
+                lines.append("  ```")
     lines.append("")
     return "\n".join(lines)
 
@@ -799,24 +976,61 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.mock_loopback:
         cmd = plan.coordinator_commands["host"]
-        subprocess.run(cmd, check=True)
-        rep = json.loads((out_dir / "replay-loopback.json").read_text(encoding="utf-8"))
-        intake_reports = {"host": rep}
+        json_path = out_dir / "replay-loopback.json"
+        coord_log = out_dir / "coordinator-loopback.log"
+        json_path.unlink(missing_ok=True)
+        intake_reports: dict[str, dict] = {}
+        try:
+            with coord_log.open("wb") as log_fp:
+                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=log_fp, check=True)
+            intake_reports["host"] = json.loads(json_path.read_text(encoding="utf-8"))
+        except subprocess.CalledProcessError as exc:
+            stderr_tail = _read_stderr_tail(coord_log, exc.stderr)
+            intake_reports["host"] = make_failed_intake_report(
+                intake="host",
+                returncode=exc.returncode,
+                stderr_tail=stderr_tail,
+                error=f"exit code {exc.returncode}",
+                threshold_gb_s=plan.threshold_gb_s,
+            )
+            print(
+                f"warning: mock-loopback failed with rc={exc.returncode}",
+                file=sys.stderr,
+            )
+        except (OSError, json.JSONDecodeError) as exc:
+            stderr_tail = _read_stderr_tail(coord_log)
+            intake_reports["host"] = make_failed_intake_report(
+                intake="host",
+                returncode=None,
+                stderr_tail=stderr_tail,
+                error=str(exc),
+                threshold_gb_s=plan.threshold_gb_s,
+            )
+            print(f"warning: mock-loopback report error: {exc}", file=sys.stderr)
         overall = evaluate_overall_verdict(plan, intake_reports)
-        summary = {"plan": asdict(plan), "overall_verdict": overall, "intakes": intake_reports}
+        summary = {
+            "plan": asdict(plan),
+            "overall_verdict": overall,
+            "intakes": intake_reports,
+            "cleanup_failures": [],
+        }
         results_path = out_dir / "results.json"
         report_path = out_dir / "REPORT.md"
         results_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         report_path.write_text(
-            render_markdown_report(plan, intake_reports, overall), encoding="utf-8"
+            render_markdown_report(plan, intake_reports, overall, cleanup_failures=[]),
+            encoding="utf-8",
         )
-        write_sha256sums(out_dir, [plan_path, results_path, report_path, out_dir / "replay-loopback.json"])
+        write_sha256sums(out_dir, [plan_path, results_path, report_path, json_path, coord_log])
+        if overall["verdict"] == VERDICT_STOP and not args.allow_stop_exit_0:
+            return 3
         return 0
 
     check_enclosing_lease(plan.required_locks)
 
     spark_procs: dict[str, subprocess.Popen[bytes]] = {}
-    intake_reports: dict[str, dict] = {}
+    intake_reports = {}
+    cleanup_failures: list[dict[str, object]] = []
     produced_files: list[Path] = [plan_path]
     try:
         spark_log_map: dict[str, Path] = {}
@@ -844,50 +1058,125 @@ def main(argv: Sequence[str] | None = None) -> int:
             cmd = plan.coordinator_commands[intake]
             json_path = out_dir / f"replay-{intake}.json"
             coord_log = out_dir / f"coordinator-{intake}.log"
+            json_path.unlink(missing_ok=True)
             produced_files.extend([json_path, coord_log])
-            with coord_log.open("wb") as log_fp:
-                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=log_fp, check=True)
-            intake_reports[intake] = json.loads(json_path.read_text(encoding="utf-8"))
+            try:
+                with coord_log.open("wb") as log_fp:
+                    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=log_fp, check=True)
+                intake_reports[intake] = json.loads(json_path.read_text(encoding="utf-8"))
+            except subprocess.CalledProcessError as exc:
+                stderr_tail = _read_stderr_tail(coord_log, exc.stderr)
+                intake_reports[intake] = make_failed_intake_report(
+                    intake=intake,
+                    returncode=exc.returncode,
+                    stderr_tail=stderr_tail,
+                    error=f"exit code {exc.returncode}",
+                    threshold_gb_s=plan.threshold_gb_s,
+                )
+                print(
+                    f"warning: intake `{intake}` failed with rc={exc.returncode}; continuing remaining intakes",
+                    file=sys.stderr,
+                )
+            except (OSError, json.JSONDecodeError) as exc:
+                stderr_tail = _read_stderr_tail(coord_log)
+                intake_reports[intake] = make_failed_intake_report(
+                    intake=intake,
+                    returncode=None,
+                    stderr_tail=stderr_tail,
+                    error=str(exc),
+                    threshold_gb_s=plan.threshold_gb_s,
+                )
+                print(
+                    f"warning: intake `{intake}` failed to produce a valid report ({exc}); continuing remaining intakes",
+                    file=sys.stderr,
+                )
     finally:
         for host, cleanup_cmd in plan.spark_cleanup_commands.items():
             try:
-                subprocess.run(
+                res = subprocess.run(
                     cleanup_cmd,
                     stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
                     check=False,
                     timeout=30,
                 )
+                if res.returncode != 0:
+                    stderr_tail = _tail_text(res.stderr or "", max_lines=10)
+                    failure: dict[str, object] = {
+                        "host": host,
+                        "kind": "nonzero_exit",
+                        "returncode": res.returncode,
+                        "error": f"remote cleanup exited with rc={res.returncode} on {host}",
+                        "stderr_tail": stderr_tail,
+                    }
+                    cleanup_failures.append(failure)
+                    print(f"warning: {failure['error']}", file=sys.stderr)
             except subprocess.TimeoutExpired:
-                print(
-                    f"warning: remote cleanup timed out after 30s on {host}",
-                    file=sys.stderr,
-                )
-        for proc in spark_procs.values():
+                failure = {
+                    "host": host,
+                    "kind": "timeout",
+                    "returncode": None,
+                    "error": f"remote cleanup timed out after 30s on {host}",
+                    "stderr_tail": "",
+                }
+                cleanup_failures.append(failure)
+                print(f"warning: {failure['error']}", file=sys.stderr)
+            except OSError as exc:
+                failure = {
+                    "host": host,
+                    "kind": "os_error",
+                    "returncode": None,
+                    "error": f"remote cleanup failed on {host}: {exc}",
+                    "stderr_tail": "",
+                }
+                cleanup_failures.append(failure)
+                print(f"warning: {failure['error']}", file=sys.stderr)
+        for host, proc in spark_procs.items():
             try:
                 proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=5)
+                failure = {
+                    "host": host,
+                    "kind": "local_ssh_kill",
+                    "returncode": proc.returncode,
+                    "error": f"local SSH launcher for {host} did not exit within 10s after cleanup and was killed",
+                    "stderr_tail": "",
+                }
+                cleanup_failures.append(failure)
+                print(f"warning: {failure['error']}", file=sys.stderr)
 
     overall = evaluate_overall_verdict(plan, intake_reports)
     results_path = out_dir / "results.json"
     report_path = out_dir / "REPORT.md"
     results_path.write_text(
         json.dumps(
-            {"plan": asdict(plan), "overall_verdict": overall, "intakes": intake_reports},
+            {
+                "plan": asdict(plan),
+                "overall_verdict": overall,
+                "intakes": intake_reports,
+                "cleanup_failures": cleanup_failures,
+            },
             indent=2,
         )
         + "\n",
         encoding="utf-8",
     )
     report_path.write_text(
-        render_markdown_report(plan, intake_reports, overall), encoding="utf-8"
+        render_markdown_report(
+            plan,
+            intake_reports,
+            overall,
+            cleanup_failures=cleanup_failures,
+        ),
+        encoding="utf-8",
     )
     produced_files.extend([results_path, report_path])
     write_sha256sums(out_dir, produced_files)
     print(report_path.read_text(encoding="utf-8"))
-    if overall["verdict"] == "STOP_REPLAN_WIRE_CODECS" and not args.allow_stop_exit_0:
+    if overall["verdict"] == VERDICT_STOP and not args.allow_stop_exit_0:
         return 3
     return 0
 

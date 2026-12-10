@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -15,6 +16,24 @@ from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT_PATH = REPO_ROOT / "scripts/bench/ergo-reply-replay.py"
+RUST_SRC_PATH = REPO_ROOT / "rust/crates/cuteafd-transport/src/bin/ergo-reply-replay.rs"
+
+
+def _find_rust_replay_binary() -> Path | None:
+    candidates: list[Path] = []
+    explicit = os.environ.get("ERGO_REPLY_REPLAY_BIN")
+    if explicit:
+        candidates.append(Path(explicit))
+    cargo_target = os.environ.get("CARGO_TARGET_DIR")
+    if cargo_target:
+        for profile in ("debug", "release"):
+            candidates.append(Path(cargo_target) / profile / "ergo-reply-replay")
+    for profile in ("debug", "release"):
+        candidates.append(REPO_ROOT / "rust/target" / profile / "ergo-reply-replay")
+    for path in candidates:
+        if path.is_file() and os.access(path, os.X_OK):
+            return path
+    return None
 
 spec = importlib.util.spec_from_file_location("ergo_reply_replay_runner", SCRIPT_PATH)
 assert spec and spec.loader
@@ -117,7 +136,7 @@ class ErgoReplyReplayRunnerTests(unittest.TestCase):
                         "reply_ingest_gb_s": 41.66,
                         "total_wire_gb_s": 46.87,
                         "implied_wire_ceiling_tok_s": 1606.0,
-                        "verdict": "PASS_PROCEED_PHASE_1A",
+                        "verdict": runner.VERDICT_PASS,
                         "reason": "PASS: 41.66 GB/s > 26.00 GB/s",
                     },
                 },
@@ -130,13 +149,13 @@ class ErgoReplyReplayRunnerTests(unittest.TestCase):
                         "reply_ingest_gb_s": 18.97,
                         "total_wire_gb_s": 21.34,
                         "implied_wire_ceiling_tok_s": 731.0,
-                        "verdict": "STOP_REPLAN_WIRE_CODECS",
+                        "verdict": runner.VERDICT_STOP,
                         "reason": "STOP: 18.97 GB/s <= 26.00 GB/s",
                     },
                 },
             },
         )
-        self.assertIn("PASS_PROCEED_PHASE_1A", md)
+        self.assertIn("PASS_PROCEED_PHASE1A", md)
         self.assertIn("STOP_REPLAN_WIRE_CODECS", md)
         self.assertIn("observed_payload_len", md)
         self.assertIn("plan_derived_landed_mask", md)
@@ -264,9 +283,10 @@ class ErgoReplyReplayRunnerTests(unittest.TestCase):
     def _run_mocked_sweep(
         self,
         tmp: str,
-        intake_payloads: dict[str, dict],
+        intake_payloads: dict[str, dict | Exception],
         extra_args: list[str] | None = None,
         timeout_cleanup_host: str | None = None,
+        nonzero_cleanup_hosts: dict[str, tuple[int, str]] | None = None,
     ) -> tuple[int, list[str], list[tuple[list[str], int | None]], str]:
         executed_intakes: list[str] = []
         cleanup_calls: list[tuple[list[str], int | None]] = []
@@ -300,11 +320,23 @@ class ErgoReplyReplayRunnerTests(unittest.TestCase):
                 cleanup_calls.append((cmd, timeout))
                 if timeout_cleanup_host and timeout_cleanup_host in cmd:
                     raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout or 30)
-                return subprocess.CompletedProcess(cmd, 0)
+                if nonzero_cleanup_hosts:
+                    for host, (rc, err_text) in nonzero_cleanup_hosts.items():
+                        if host in cmd:
+                            return subprocess.CompletedProcess(cmd, rc, stdout="", stderr=err_text)
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
             intake = cmd[cmd.index("--intake") + 1]
             json_out = Path(cmd[cmd.index("--json-out") + 1])
             executed_intakes.append(intake)
-            json_out.write_text(json.dumps(intake_payloads[intake]), encoding="utf-8")
+            payload = intake_payloads[intake]
+            if isinstance(payload, Exception):
+                stderr_fp = kwargs.get("stderr")
+                if hasattr(stderr_fp, "write") and getattr(payload, "stderr", None):
+                    raw = payload.stderr
+                    stderr_fp.write(raw if isinstance(raw, bytes) else str(raw).encode("utf-8"))
+                    stderr_fp.flush()
+                raise payload
+            json_out.write_text(json.dumps(payload), encoding="utf-8")
             return subprocess.CompletedProcess(cmd, 0)
 
         argv = [
@@ -343,11 +375,10 @@ class ErgoReplyReplayRunnerTests(unittest.TestCase):
         gb_s: float,
         verdict: str,
         byte_accounting: str = "observed_payload_len",
-        gate_eligible: bool = True,
+        gate_eligible: bool | None = True,
     ) -> dict:
-        return {
+        rep: dict = {
             "byte_accounting": byte_accounting,
-            "gate_eligible": gate_eligible,
             "summary_verdict": {
                 "wall_seconds": 212.45 / gb_s,
                 "reply_ingest_gb_s": gb_s,
@@ -357,15 +388,172 @@ class ErgoReplyReplayRunnerTests(unittest.TestCase):
                 "reason": f"{verdict}: {gb_s:.2f} GB/s",
             },
         }
+        if gate_eligible is not None:
+            rep["gate_eligible"] = gate_eligible
+        return rep
+
+    def test_verdict_constants_and_legacy_typo_rejected(self) -> None:
+        self.assertEqual(runner.VERDICT_PASS, "PASS_PROCEED_PHASE1A")
+        self.assertEqual(runner.VERDICT_STOP, "STOP_REPLAN_WIRE_CODECS")
+        rust_src = RUST_SRC_PATH.read_text(encoding="utf-8")
+        self.assertIn('#[serde(rename_all = "SCREAMING_SNAKE_CASE")]', rust_src)
+        self.assertIn("PassProceedPhase1a,", rust_src)
+        self.assertIn("StopReplanWireCodecs,", rust_src)
+
+        args = runner.build_parser().parse_args(["--mock-loopback", "--output-dir", "/tmp/unused"])
+        plan = runner.build_fleet_plan(args, "verdict-check")
+        # Regression: legacy typo `PASS_PROCEED_PHASE_1A` (extra underscore) must NOT pass.
+        typo_overall = runner.evaluate_overall_verdict(
+            plan,
+            {"host": self._make_intake_report(47.02, "PASS_PROCEED_PHASE_1A")},
+        )
+        self.assertEqual(typo_overall["verdict"], runner.VERDICT_STOP)
+        # Exact Rust serialized string `PASS_PROCEED_PHASE1A` passes.
+        exact_overall = runner.evaluate_overall_verdict(
+            plan,
+            {"host": self._make_intake_report(47.02, "PASS_PROCEED_PHASE1A")},
+        )
+        self.assertEqual(exact_overall["verdict"], runner.VERDICT_PASS)
+        self.assertEqual(exact_overall["best_intake"], "host")
+
+    def test_rust_binary_loopback_and_dry_run_verdict_parity(self) -> None:
+        bin_path = _find_rust_replay_binary()
+        if bin_path is None:
+            self.skipTest(
+                "ergo-reply-replay Rust binary not built; set ERGO_REPLY_REPLAY_BIN or CARGO_TARGET_DIR"
+            )
+
+        # 1) `dry-run` gate verdict constants match Python runner constants verbatim.
+        dry_proc = subprocess.run(
+            [str(bin_path), "dry-run"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        dry_json = json.loads(dry_proc.stdout)
+        self.assertEqual(dry_json["gate"]["verdicts"]["pass"], runner.VERDICT_PASS)
+        self.assertEqual(dry_json["gate"]["verdicts"]["stop"], runner.VERDICT_STOP)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            # 2) Real Rust `loopback-test` PASS string matches `runner.VERDICT_PASS`.
+            pass_json = tmp_path / "loopback-pass.json"
+            subprocess.run(
+                [
+                    str(bin_path),
+                    "loopback-test",
+                    "--layers",
+                    "1",
+                    "--tokens",
+                    "8",
+                    "--unit-rows",
+                    "8",
+                    "--warmup-waves",
+                    "0",
+                    "--threshold-gb-s",
+                    "0.000001",
+                    "--json-out",
+                    str(pass_json),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=True,
+            )
+            pass_rep = json.loads(pass_json.read_text(encoding="utf-8"))
+            self.assertEqual(pass_rep["summary_verdict"]["verdict"], runner.VERDICT_PASS)
+            self.assertFalse(pass_rep["gate_eligible"])
+
+            # Feeding the actual Rust JSON (with gate_eligible=True) into Python's evaluator MUST pass.
+            eligible_rep = dict(pass_rep)
+            eligible_rep["gate_eligible"] = True
+            args = runner.build_parser().parse_args(
+                ["--mock-loopback", "--threshold-gb-s", "0.000001", "--output-dir", tmp]
+            )
+            plan = runner.build_fleet_plan(args, "parity-pass")
+            overall = runner.evaluate_overall_verdict(plan, {"host": eligible_rep})
+            self.assertEqual(overall["verdict"], runner.VERDICT_PASS)
+            self.assertEqual(overall["passing_intakes"], ["host"])
+
+            # 3) Real Rust `loopback-test` STOP string matches `runner.VERDICT_STOP`.
+            stop_json = tmp_path / "loopback-stop.json"
+            subprocess.run(
+                [
+                    str(bin_path),
+                    "loopback-test",
+                    "--layers",
+                    "1",
+                    "--tokens",
+                    "8",
+                    "--unit-rows",
+                    "8",
+                    "--warmup-waves",
+                    "0",
+                    "--threshold-gb-s",
+                    "1000000",
+                    "--json-out",
+                    str(stop_json),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=True,
+            )
+            stop_rep = json.loads(stop_json.read_text(encoding="utf-8"))
+            self.assertEqual(stop_rep["summary_verdict"]["verdict"], runner.VERDICT_STOP)
+
+            # 4) End-to-end `--mock-loopback` invokes real Rust binary and mirrors STOP -> exit 3.
+            mock_dir = tmp_path / "mock-run"
+            rc = runner.main(
+                [
+                    "--mock-loopback",
+                    "--coordinator-bin",
+                    str(bin_path),
+                    "--mock-layers",
+                    "1",
+                    "--mock-tokens",
+                    "8",
+                    "--mock-unit-rows",
+                    "8",
+                    "--threshold-gb-s",
+                    "0.000001",
+                    "--output-dir",
+                    str(mock_dir),
+                ]
+            )
+            # `loopback-test` is diagnostic-only (`verify_pattern=true` => `gate_eligible=false`) -> exit 3.
+            self.assertEqual(rc, 3)
+            loopback_rep = json.loads((mock_dir / "replay-loopback.json").read_text(encoding="utf-8"))
+            self.assertEqual(loopback_rep["summary_verdict"]["verdict"], runner.VERDICT_PASS)
+            self.assertTrue((mock_dir / "SHA256SUMS").is_file())
+
+            mock_dir_allow = tmp_path / "mock-run-allow"
+            rc_allow = runner.main(
+                [
+                    "--mock-loopback",
+                    "--coordinator-bin",
+                    str(bin_path),
+                    "--mock-layers",
+                    "1",
+                    "--mock-tokens",
+                    "8",
+                    "--mock-unit-rows",
+                    "8",
+                    "--threshold-gb-s",
+                    "0.000001",
+                    "--allow-stop-exit-0",
+                    "--output-dir",
+                    str(mock_dir_allow),
+                ]
+            )
+            self.assertEqual(rc_allow, 0)
 
     def test_multi_intake_sweep_runs_all_modes_and_passes_when_best_clears_gate(self) -> None:
         # `gpu` runs FIRST and fails <= 26 GB/s, but sweep MUST NOT abort before `host` runs.
         payloads = {
             "gpu": self._make_intake_report(
-                18.97, "STOP_REPLAN_WIRE_CODECS", byte_accounting="plan_derived_landed_mask"
+                18.97, runner.VERDICT_STOP, byte_accounting="plan_derived_landed_mask"
             ),
-            "host": self._make_intake_report(41.66, "PASS_PROCEED_PHASE_1A"),
-            "pinned-h2d": self._make_intake_report(32.10, "PASS_PROCEED_PHASE_1A"),
+            "host": self._make_intake_report(41.66, runner.VERDICT_PASS),
+            "pinned-h2d": self._make_intake_report(32.10, runner.VERDICT_PASS),
         }
         with tempfile.TemporaryDirectory() as tmp:
             rc, executed, cleanup_calls, _stderr = self._run_mocked_sweep(tmp, payloads)
@@ -375,10 +563,12 @@ class ErgoReplyReplayRunnerTests(unittest.TestCase):
             for _cmd, timeout in cleanup_calls:
                 self.assertEqual(timeout, 30)
             results = json.loads((Path(tmp) / "results.json").read_text(encoding="utf-8"))
-            self.assertEqual(results["overall_verdict"]["verdict"], "PASS_PROCEED_PHASE_1A")
+            self.assertEqual(results["overall_verdict"]["verdict"], runner.VERDICT_PASS)
             self.assertEqual(results["overall_verdict"]["best_intake"], "host")
             self.assertEqual(results["overall_verdict"]["passing_intakes"], ["host", "pinned-h2d"])
             self.assertEqual(results["overall_verdict"]["failing_intakes"], ["gpu"])
+            self.assertEqual(results["overall_verdict"]["errored_intakes"], [])
+            self.assertEqual(results["cleanup_failures"], [])
             report_md = (Path(tmp) / "REPORT.md").read_text(encoding="utf-8")
             self.assertIn("plan_derived_landed_mask", report_md)
             self.assertTrue((Path(tmp) / "SHA256SUMS").is_file())
@@ -386,16 +576,16 @@ class ErgoReplyReplayRunnerTests(unittest.TestCase):
     def test_multi_intake_sweep_exits_3_on_overall_stop_and_honors_allow_stop_flag(self) -> None:
         payloads = {
             "gpu": self._make_intake_report(
-                18.97, "STOP_REPLAN_WIRE_CODECS", byte_accounting="plan_derived_landed_mask"
+                18.97, runner.VERDICT_STOP, byte_accounting="plan_derived_landed_mask"
             ),
-            "host": self._make_intake_report(24.50, "STOP_REPLAN_WIRE_CODECS"),
+            "host": self._make_intake_report(24.50, runner.VERDICT_STOP),
         }
         with tempfile.TemporaryDirectory() as tmp:
             rc, executed, _cleanups, _stderr = self._run_mocked_sweep(tmp, payloads)
             self.assertEqual(rc, 3)
             self.assertEqual(executed, ["gpu", "host"])
             results = json.loads((Path(tmp) / "results.json").read_text(encoding="utf-8"))
-            self.assertEqual(results["overall_verdict"]["verdict"], "STOP_REPLAN_WIRE_CODECS")
+            self.assertEqual(results["overall_verdict"]["verdict"], runner.VERDICT_STOP)
             self.assertEqual(results["overall_verdict"]["best_intake"], "host")
             self.assertTrue((Path(tmp) / "REPORT.md").is_file())
 
@@ -406,27 +596,175 @@ class ErgoReplyReplayRunnerTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(executed, ["gpu", "host"])
             results = json.loads((Path(tmp) / "results.json").read_text(encoding="utf-8"))
-            self.assertEqual(results["overall_verdict"]["verdict"], "STOP_REPLAN_WIRE_CODECS")
+            self.assertEqual(results["overall_verdict"]["verdict"], runner.VERDICT_STOP)
 
         # Diagnostic-only (gate_eligible=False) intake must NOT pass the overall gate.
         diag_payloads = {
-            "host": self._make_intake_report(45.0, "PASS_PROCEED_PHASE_1A", gate_eligible=False),
+            "host": self._make_intake_report(45.0, runner.VERDICT_PASS, gate_eligible=False),
         }
         with tempfile.TemporaryDirectory() as tmp:
             rc, _executed, _cleanups, _stderr = self._run_mocked_sweep(tmp, diag_payloads)
             self.assertEqual(rc, 3)
 
-    def test_remote_cleanup_timeout_warns_and_continues_remaining_hosts(self) -> None:
-        payloads = {"host": self._make_intake_report(40.0, "PASS_PROCEED_PHASE_1A")}
+    def test_missing_gate_eligible_fails_closed(self) -> None:
+        # Review #1833 [I3]: report omitting `gate_eligible` MUST default to False (fail-closed).
+        missing_flag_payloads = {
+            "host": self._make_intake_report(47.02, runner.VERDICT_PASS, gate_eligible=None),
+        }
+        self.assertNotIn("gate_eligible", missing_flag_payloads["host"])
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, executed, _cleanups, _stderr = self._run_mocked_sweep(tmp, missing_flag_payloads)
+            self.assertEqual(rc, 3)
+            self.assertEqual(executed, ["host"])
+            results = json.loads((Path(tmp) / "results.json").read_text(encoding="utf-8"))
+            self.assertEqual(results["overall_verdict"]["verdict"], runner.VERDICT_STOP)
+            self.assertEqual(results["overall_verdict"]["passing_intakes"], [])
+            self.assertIn("missing gate_eligible", results["overall_verdict"]["reason"])
+            report_md = (Path(tmp) / "REPORT.md").read_text(encoding="utf-8")
+            self.assertIn("missing gate_eligible", report_md)
+
+    def test_per_intake_called_process_error_isolated_and_artifacts_preserved(self) -> None:
+        # Review #1833 [I2]: hard failure in one intake must not abort remaining intakes or skip artifacts.
+        gpu_err = subprocess.CalledProcessError(
+            returncode=1,
+            cmd=["ergo-reply-replay", "client", "--intake", "gpu"],
+            stderr="Error: selecting CUDA device 0\nCaused by: CUDA_ERROR_NO_DEVICE\n",
+        )
+        # Case A: `gpu` crashes, `host` and `pinned-h2d` pass -> artifacts written, overall PASS, exit 0.
+        payloads_partial = {
+            "gpu": gpu_err,
+            "host": self._make_intake_report(47.02, runner.VERDICT_PASS),
+            "pinned-h2d": self._make_intake_report(46.87, runner.VERDICT_PASS),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, executed, _cleanups, stderr = self._run_mocked_sweep(tmp, payloads_partial)
+            self.assertEqual(rc, 0)
+            self.assertEqual(executed, ["gpu", "host", "pinned-h2d"])
+            self.assertIn("warning: intake `gpu` failed with rc=1", stderr)
+            results = json.loads((Path(tmp) / "results.json").read_text(encoding="utf-8"))
+            self.assertEqual(results["overall_verdict"]["verdict"], runner.VERDICT_PASS)
+            self.assertEqual(results["overall_verdict"]["best_intake"], "host")
+            self.assertEqual(results["overall_verdict"]["passing_intakes"], ["host", "pinned-h2d"])
+            self.assertEqual(results["overall_verdict"]["failing_intakes"], ["gpu"])
+            self.assertEqual(results["overall_verdict"]["errored_intakes"], ["gpu"])
+            self.assertEqual(results["intakes"]["gpu"]["status"], "failed")
+            self.assertEqual(results["intakes"]["gpu"]["returncode"], 1)
+            self.assertIn("CUDA_ERROR_NO_DEVICE", results["intakes"]["gpu"]["stderr_tail"])
+            report_md = (Path(tmp) / "REPORT.md").read_text(encoding="utf-8")
+            self.assertIn("FAILED (rc=1)", report_md)
+            self.assertIn("CUDA_ERROR_NO_DEVICE", report_md)
+            self.assertIn("47.02", report_md)
+            self.assertTrue((Path(tmp) / "SHA256SUMS").is_file())
+
+        # Case B: `gpu` crashes and `host` misses gate -> fail closed exit 3, both preserved.
+        payloads_fail_plus_stop = {
+            "gpu": gpu_err,
+            "host": self._make_intake_report(24.0, runner.VERDICT_STOP),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, executed, _cleanups, _stderr = self._run_mocked_sweep(tmp, payloads_fail_plus_stop)
+            self.assertEqual(rc, 3)
+            self.assertEqual(executed, ["gpu", "host"])
+            results = json.loads((Path(tmp) / "results.json").read_text(encoding="utf-8"))
+            self.assertEqual(results["overall_verdict"]["verdict"], runner.VERDICT_STOP)
+            self.assertEqual(results["overall_verdict"]["best_intake"], "host")
+            self.assertEqual(results["overall_verdict"]["errored_intakes"], ["gpu"])
+            self.assertTrue((Path(tmp) / "REPORT.md").is_file())
+            self.assertTrue((Path(tmp) / "SHA256SUMS").is_file())
+
+        # Case C: ALL intakes crash -> fail closed exit 3, artifacts still written, best_intake is None.
+        host_err = subprocess.CalledProcessError(
+            returncode=2,
+            cmd=["ergo-reply-replay", "client", "--intake", "host"],
+            stderr="Error: RDMA bootstrap timeout\n",
+        )
+        payloads_all_fail = {"gpu": gpu_err, "host": host_err}
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, executed, _cleanups, _stderr = self._run_mocked_sweep(tmp, payloads_all_fail)
+            self.assertEqual(rc, 3)
+            self.assertEqual(executed, ["gpu", "host"])
+            results = json.loads((Path(tmp) / "results.json").read_text(encoding="utf-8"))
+            self.assertEqual(results["overall_verdict"]["verdict"], runner.VERDICT_STOP)
+            self.assertIsNone(results["overall_verdict"]["best_intake"])
+            self.assertEqual(results["overall_verdict"]["errored_intakes"], ["gpu", "host"])
+            self.assertTrue((Path(tmp) / "REPORT.md").is_file())
+            self.assertTrue((Path(tmp) / "SHA256SUMS").is_file())
+
+    def test_mock_loopback_mirrors_stop_exit_contract(self) -> None:
+        # Review #1833 [N1]: `--mock-loopback` mirrors STOP -> exit 3 unless `--allow-stop-exit-0`.
+        def run_mock(payload: dict, extra_args: list[str] | None = None) -> int:
+            def fake_run(cmd, *_args, **_kwargs):
+                json_out = Path(cmd[cmd.index("--json-out") + 1])
+                json_out.write_text(json.dumps(payload), encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                argv = ["--mock-loopback", "--output-dir", tmp, *(extra_args or [])]
+                with mock.patch.object(runner.subprocess, "run", side_effect=fake_run):
+                    return runner.main(argv)
+
+        stop_rep = self._make_intake_report(20.0, runner.VERDICT_STOP)
+        self.assertEqual(run_mock(stop_rep), 3)
+        self.assertEqual(run_mock(stop_rep, ["--allow-stop-exit-0"]), 0)
+
+        pass_rep = self._make_intake_report(45.0, runner.VERDICT_PASS, gate_eligible=True)
+        self.assertEqual(run_mock(pass_rep), 0)
+
+    def test_wait_for_spark_listener_retains_and_logs_probe_timeout(self) -> None:
+        # Review #1833 [N2]: probe timeouts are logged to stderr and retained in RuntimeError.
+        target = runner.SparkTarget(
+            rank=0,
+            host="ostrich",
+            fabric_ip="10.55.0.1",
+            port=19891,
+            container_name="test-c",
+            pidfile="/tmp/test-c.pid",
+        )
+        times = iter([0.0, 0.1, 1.0, 5.0])
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.object(runner.time, "monotonic", side_effect=lambda: next(times, 99.0)),
+            mock.patch.object(runner.time, "sleep", return_value=None),
+            mock.patch.object(
+                runner.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired(cmd=["ssh", "ostrich"], timeout=15),
+            ),
+            mock.patch.object(sys, "stderr", stderr_buf),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                runner.wait_for_spark_listener(target, timeout_secs=2.0)
+        self.assertIn("SSH listener probe timed out after 15s", str(ctx.exception))
+        self.assertIn("warning: SSH listener probe timed out after 15s", stderr_buf.getvalue())
+
+    def test_remote_cleanup_failures_recorded_in_results_and_report(self) -> None:
+        # Review #1833 [N3]: remote cleanup timeouts & non-zero exits are recorded in artifacts.
+        payloads = {"host": self._make_intake_report(40.0, runner.VERDICT_PASS)}
         with tempfile.TemporaryDirectory() as tmp:
             rc, _executed, cleanup_calls, stderr = self._run_mocked_sweep(
-                tmp, payloads, timeout_cleanup_host="ostrich"
+                tmp,
+                payloads,
+                timeout_cleanup_host="ostrich",
+                nonzero_cleanup_hosts={"dodo": (255, "ssh: connect to host dodo: Connection refused\n")},
             )
             self.assertEqual(rc, 0)
             self.assertEqual(len(cleanup_calls), 2)
             for _cmd, timeout in cleanup_calls:
                 self.assertEqual(timeout, 30)
             self.assertIn("warning: remote cleanup timed out after 30s on ostrich", stderr)
+            self.assertIn("warning: remote cleanup exited with rc=255 on dodo", stderr)
+            results = json.loads((Path(tmp) / "results.json").read_text(encoding="utf-8"))
+            failures_by_host = {f["host"]: f for f in results["cleanup_failures"]}
+            self.assertEqual(set(failures_by_host.keys()), {"ostrich", "dodo"})
+            self.assertEqual(failures_by_host["ostrich"]["kind"], "timeout")
+            self.assertEqual(failures_by_host["dodo"]["kind"], "nonzero_exit")
+            self.assertEqual(failures_by_host["dodo"]["returncode"], 255)
+            self.assertIn("Connection refused", failures_by_host["dodo"]["stderr_tail"])
+            report_md = (Path(tmp) / "REPORT.md").read_text(encoding="utf-8")
+            self.assertIn("## Remote Cleanup Warnings", report_md)
+            self.assertIn("ostrich", report_md)
+            self.assertIn("dodo", report_md)
+            self.assertIn("Connection refused", report_md)
 
 
 if __name__ == "__main__":

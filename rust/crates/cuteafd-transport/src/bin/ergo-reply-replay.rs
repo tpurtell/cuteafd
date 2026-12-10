@@ -439,7 +439,7 @@ impl ByteAccounting {
                 "reply bytes accumulated directly from observed payload slice lengths in receive callbacks"
             }
             Self::PlanDerivedLandedMask => {
-                "GPU landing WaveReceipt exposes only landed_mask (wire header output_payload_bytes/wire_bytes validated by verbs push_landed on IBV_WC_SUCCESS, but ibv_wc.byte_len is not surfaced); reply bytes are plan-derived gated by landed_mask and corroborated by nic_deltas"
+                "GPU landing WaveReceipt exposes only landed_mask (wire header output_payload_bytes/wire_bytes validated by verbs push_landed on IBV_WC_SUCCESS, but ibv_wc.byte_len is not surfaced); reply bytes are plan-derived gated by landed_mask and require clean hardware nic_deltas rx_bytes corroboration for gate_eligible=true"
             }
         }
     }
@@ -700,6 +700,70 @@ impl RequestTemplateTable {
     }
 }
 
+const MAX_POOLED_PATTERN_SLABS: usize = 4;
+
+/// Lock-outside-I/O pool of reusable synthetic slabs for `--verify-pattern`.
+///
+/// The mutex is held ONLY for `Vec::pop()` on checkout and `Vec::push()` on drop —
+/// never during slab `.fill()`, `native.response(...)`, or streaming `emit(...)`
+/// callbacks. Sequential requests reuse the pre-allocated slab with zero heap
+/// allocations, while concurrent requests/connections check out independent slabs
+/// without serializing or risking mutex poisoning across I/O.
+struct PatternSlabPool {
+    slab_bytes: usize,
+    slabs: Mutex<Vec<Vec<u8>>>,
+}
+
+impl PatternSlabPool {
+    fn new(slab_bytes: usize, preallocate: bool) -> Self {
+        let initial = if preallocate {
+            vec![vec![0u8; slab_bytes]]
+        } else {
+            Vec::new()
+        };
+        Self {
+            slab_bytes,
+            slabs: Mutex::new(initial),
+        }
+    }
+
+    fn checkout(&self) -> PatternSlabGuard<'_> {
+        let slab = {
+            let mut pool = self.slabs.lock().unwrap_or_else(|e| e.into_inner());
+            pool.pop()
+        }
+        .unwrap_or_else(|| vec![0u8; self.slab_bytes]);
+        PatternSlabGuard {
+            pool: self,
+            slab: Some(slab),
+        }
+    }
+}
+
+struct PatternSlabGuard<'a> {
+    pool: &'a PatternSlabPool,
+    slab: Option<Vec<u8>>,
+}
+
+impl PatternSlabGuard<'_> {
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.slab
+            .as_deref_mut()
+            .expect("pattern slab guard holds slab")
+    }
+}
+
+impl Drop for PatternSlabGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(slab) = self.slab.take() {
+            let mut pool = self.pool.slabs.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.len() < MAX_POOLED_PATTERN_SLABS {
+                pool.push(slab);
+            }
+        }
+    }
+}
+
 /// Zero-compute Spark responder for `ergo-reply-replay`.
 ///
 /// Validates every Ergo partial request via `BackboneRequest::parse` and
@@ -711,8 +775,9 @@ impl RequestTemplateTable {
 ///   `device_buffers_match == true`, writes only the 96-byte response header, and posts
 ///   one zero-copy RDMA SEND with zero CPU memcpy and zero GPU compute.
 /// - In `ServerMode::HostCopy` (or TCP loopback where `response_slot` is absent), emits
-///   a pre-allocated synthetic slab (or fills a pre-allocated `pattern_slab` in-place
-///   when `pattern_fill` is enabled, performing zero per-request heap allocations).
+///   a pre-allocated synthetic slab (or checks out a reusable slab from `pattern_pool`
+///   outside any lock when `pattern_fill` is enabled, performing zero per-request heap
+///   allocations on sequential calls and never holding a mutex across `emit`).
 struct ErgoReplayExecutor {
     executor_id: u64,
     max_rows: u32,
@@ -720,7 +785,7 @@ struct ErgoReplayExecutor {
     mode: ServerMode,
     pattern_fill: bool,
     host_slab: Vec<u8>,
-    pattern_slab: Mutex<Vec<u8>>,
+    pattern_pool: PatternSlabPool,
 }
 
 impl ErgoReplayExecutor {
@@ -741,13 +806,13 @@ impl ErgoReplayExecutor {
                     .token_rank_bytes(geometry.hidden as usize, geometry.topk as usize),
             )
             .context("server slab size overflow")?;
-        let (host_slab, pattern_slab) = if pattern_fill {
-            (Vec::new(), Mutex::new(vec![0u8; max_bytes]))
+        let (host_slab, pattern_pool) = if pattern_fill {
+            (Vec::new(), PatternSlabPool::new(max_bytes, true))
         } else if mode == ServerMode::HostCopy || transport == TransportKind::Tcp {
             let fill = deterministic_pattern_byte(executor_id, 1, 1);
-            (vec![fill; max_bytes], Mutex::new(Vec::new()))
+            (vec![fill; max_bytes], PatternSlabPool::new(0, false))
         } else {
-            (Vec::new(), Mutex::new(Vec::new()))
+            (Vec::new(), PatternSlabPool::new(0, false))
         };
         Ok(Self {
             executor_id,
@@ -756,7 +821,7 @@ impl ErgoReplayExecutor {
             mode,
             pattern_fill,
             host_slab,
-            pattern_slab,
+            pattern_pool,
         })
     }
 
@@ -803,10 +868,8 @@ impl ProtocolV2ExpertExecutor for ErgoReplayExecutor {
                 request.header.request_id,
                 request.header.layer_id,
             );
-            let mut slab = self
-                .pattern_slab
-                .lock()
-                .map_err(|_| anyhow!("pattern slab lock poisoned"))?;
+            let mut guard = self.pattern_pool.checkout();
+            let slab = guard.as_mut_slice();
             ensure!(
                 slab.len() >= payload_bytes,
                 "pattern slab ({}) smaller than payload ({payload_bytes})",
@@ -848,10 +911,8 @@ impl ProtocolV2ExpertExecutor for ErgoReplayExecutor {
                 request.header.request_id,
                 request.header.layer_id,
             );
-            let mut slab = self
-                .pattern_slab
-                .lock()
-                .map_err(|_| anyhow!("pattern slab lock poisoned"))?;
+            let mut guard = self.pattern_pool.checkout();
+            let slab = guard.as_mut_slice();
             ensure!(
                 slab.len() >= payload_bytes,
                 "pattern slab ({}) smaller than payload ({payload_bytes})",
@@ -914,10 +975,8 @@ impl ProtocolV2ExpertExecutor for ErgoReplayExecutor {
                 request.header.request_id,
                 request.header.layer_id,
             );
-            let mut slab = self
-                .pattern_slab
-                .lock()
-                .map_err(|_| anyhow!("pattern slab lock poisoned"))?;
+            let mut guard = self.pattern_pool.checkout();
+            let slab = guard.as_mut_slice();
             ensure!(
                 slab.len() >= payload_bytes,
                 "pattern slab ({}) smaller than payload ({payload_bytes})",
@@ -1960,6 +2019,81 @@ fn summarize_observed_gate(
     ))
 }
 
+/// Verifies that every timed GPU-intake pass (`ByteAccounting::PlanDerivedLandedMask`)
+/// is corroborated by clean hardware NIC `port_rcv_data` deltas (`rx_bytes >=
+/// plan.pass_reply_wire_bytes_total`, `counter_reset_detected == false`, and empty
+/// `hw_error_deltas`). Fails closed (`Err(reason)`) when hardware counters are absent,
+/// reset, errored, or short so GPU intake cannot claim `gate_eligible = true` on a
+/// plan-derived tautology.
+fn verify_gpu_nic_corroboration(
+    plan: &WorkloadPlan,
+    gpu_landing_probe: Option<&GpuLandingProbe>,
+    passes: &[PassReport],
+) -> std::result::Result<(), String> {
+    let preferred_device = gpu_landing_probe.map(|p| p.rdma_device.as_str());
+    for pass in passes {
+        if pass.nic_deltas.is_empty() {
+            return Err(format!(
+                "GPU intake (plan_derived_landed_mask) requires hardware NIC counter corroboration: pass {} recorded no nic_deltas",
+                pass.repeat
+            ));
+        }
+        let matched: Vec<&PortCounterDelta> = match preferred_device {
+            Some(dev) => {
+                let exact: Vec<&PortCounterDelta> =
+                    pass.nic_deltas.iter().filter(|d| d.device == dev).collect();
+                if exact.is_empty() {
+                    pass.nic_deltas.iter().collect()
+                } else {
+                    exact
+                }
+            }
+            None => pass.nic_deltas.iter().collect(),
+        };
+        let mut total_rx_bytes = 0u64;
+        let mut any_rx_present = false;
+        for delta in &matched {
+            if delta.counter_reset_detected {
+                return Err(format!(
+                    "GPU intake (plan_derived_landed_mask) NIC corroboration failed on pass {}: counter_reset_detected=true on {}:{}",
+                    pass.repeat, delta.device, delta.port
+                ));
+            }
+            if !delta.hw_error_deltas.is_empty() {
+                let errs: Vec<String> = delta
+                    .hw_error_deltas
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect();
+                return Err(format!(
+                    "GPU intake (plan_derived_landed_mask) NIC corroboration failed on pass {}: non-empty hw_error_deltas on {}:{} ({})",
+                    pass.repeat,
+                    delta.device,
+                    delta.port,
+                    errs.join(", ")
+                ));
+            }
+            if let Some(rx) = delta.rx_bytes {
+                any_rx_present = true;
+                total_rx_bytes = total_rx_bytes.saturating_add(rx);
+            }
+        }
+        if !any_rx_present {
+            return Err(format!(
+                "GPU intake (plan_derived_landed_mask) NIC corroboration failed on pass {}: rx_bytes missing from hardware nic_deltas",
+                pass.repeat
+            ));
+        }
+        if total_rx_bytes < plan.pass_reply_wire_bytes_total {
+            return Err(format!(
+                "GPU intake (plan_derived_landed_mask) NIC corroboration failed on pass {}: hardware rx_bytes ({total_rx_bytes}) < planned pass_reply_wire_bytes_total ({})",
+                pass.repeat, plan.pass_reply_wire_bytes_total
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn summarize_report(
     transport: TransportKind,
     cfg: &ClientConfig,
@@ -1998,10 +2132,20 @@ fn summarize_report(
         summary_verdict,
     ) = summarize_observed_gate(&passes, plan.tokens_per_layer, cfg.threshold_gb_s)?;
     let byte_accounting = ByteAccounting::for_intake(cfg.intake);
-    let gate_eligible = !cfg.verify_pattern;
-    let gate_ineligible_reason = cfg.verify_pattern.then(|| {
-        "--verify-pattern is diagnostic-only: server pattern fill and client byte scanning run inside the timed window".to_owned()
-    });
+    let mut ineligible_reasons: Vec<String> = Vec::new();
+    if cfg.verify_pattern {
+        ineligible_reasons.push(
+            "--verify-pattern is diagnostic-only: server pattern fill and client byte scanning run inside the timed window".to_owned(),
+        );
+    }
+    if byte_accounting == ByteAccounting::PlanDerivedLandedMask {
+        if let Err(reason) = verify_gpu_nic_corroboration(&plan, gpu_landing_probe.as_ref(), &passes)
+        {
+            ineligible_reasons.push(reason);
+        }
+    }
+    let gate_eligible = ineligible_reasons.is_empty();
+    let gate_ineligible_reason = (!ineligible_reasons.is_empty()).then(|| ineligible_reasons.join("; "));
     Ok(ReplayReport {
         tool: "ergo-reply-replay",
         transport,
@@ -2399,6 +2543,10 @@ fn run_dry_run_cli(args: &[String]) -> Result<()> {
             "threshold_gb_s": threshold_gb_s,
             "max_wall_seconds_reply_ingest_gate": max_wall_for_reply_gate_s,
             "max_wall_seconds_total_wire_gate": max_wall_for_total_wire_gate_s,
+            "verdicts": {
+                "pass": VerdictKind::PassProceedPhase1a,
+                "stop": VerdictKind::StopReplanWireCodecs,
+            },
         },
         "local_fabric": fabric_report,
     });
@@ -2960,7 +3108,9 @@ mod tests {
                 .is_err()
         );
 
-        // Valid full pass succeeds and tags GPU intake honestly as `plan_derived_landed_mask`.
+        // Valid full pass tags GPU intake honestly as `plan_derived_landed_mask`, and
+        // fails closed (`gate_eligible=false`) when hardware `nic_deltas` are absent,
+        // short, reset, or errored (Review #1833 [I4]).
         let full = make_pass(
             1,
             5.0,
@@ -2968,15 +3118,167 @@ mod tests {
             plan.pass_reply_wire_bytes_total,
             plan.pass_request_wire_bytes_total,
         )?;
-        let gpu_report =
+        let gpu_no_nic =
             summarize_report(TransportKind::Roce, &cfg_gpu, plan.clone(), None, vec![full.clone()])?;
-        assert_eq!(gpu_report.byte_accounting, ByteAccounting::PlanDerivedLandedMask);
+        assert_eq!(gpu_no_nic.byte_accounting, ByteAccounting::PlanDerivedLandedMask);
         assert_eq!(
-            serde_json::to_value(gpu_report.byte_accounting)?,
+            serde_json::to_value(gpu_no_nic.byte_accounting)?,
             serde_json::json!("plan_derived_landed_mask")
         );
-        assert!(gpu_report.gate_eligible);
-        assert_eq!(gpu_report.summary_verdict.verdict, VerdictKind::PassProceedPhase1a);
+        assert!(
+            !gpu_no_nic.gate_eligible,
+            "GPU intake without hardware nic_deltas must fail closed with gate_eligible=false"
+        );
+        assert!(
+            gpu_no_nic
+                .gate_ineligible_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("no nic_deltas"),
+            "unexpected reason: {:?}",
+            gpu_no_nic.gate_ineligible_reason
+        );
+        assert_eq!(gpu_no_nic.summary_verdict.verdict, VerdictKind::PassProceedPhase1a);
+
+        // Clean hardware NIC corroboration (`rx_bytes >= plan.pass_reply_wire_bytes_total`,
+        // `counter_reset_detected == false`, empty `hw_error_deltas`) grants `gate_eligible=true`.
+        let make_nic_delta = |device: &str, rx: Option<u64>, reset: bool, errs: BTreeMap<String, u64>| {
+            PortCounterDelta {
+                device: device.to_owned(),
+                port: 1,
+                link_gbps: Some(400.0),
+                mtu: Some(9000),
+                rx_bytes: rx,
+                tx_bytes: Some(plan.pass_request_wire_bytes_total + 4096),
+                rx_gb_s: rx.map(|b| b as f64 / 1e9 / 5.0),
+                tx_gb_s: Some((plan.pass_request_wire_bytes_total + 4096) as f64 / 1e9 / 5.0),
+                total_gb_s: rx.map(|b| (b + plan.pass_request_wire_bytes_total + 4096) as f64 / 1e9 / 5.0),
+                hw_error_deltas: errs,
+                counter_reset_detected: reset,
+            }
+        };
+        let mut full_clean_nic = full.clone();
+        full_clean_nic.nic_deltas = vec![make_nic_delta(
+            "mlx5_0",
+            Some(plan.pass_reply_wire_bytes_total + 3_000_000_000),
+            false,
+            BTreeMap::new(),
+        )];
+        let gpu_clean = summarize_report(
+            TransportKind::Roce,
+            &cfg_gpu,
+            plan.clone(),
+            None,
+            vec![full_clean_nic.clone()],
+        )?;
+        assert!(gpu_clean.gate_eligible);
+        assert!(gpu_clean.gate_ineligible_reason.is_none());
+
+        // Short `rx_bytes` -> fail closed (`gate_eligible=false`).
+        let mut full_short_nic = full.clone();
+        full_short_nic.nic_deltas = vec![make_nic_delta(
+            "mlx5_0",
+            Some(plan.pass_reply_wire_bytes_total - 1),
+            false,
+            BTreeMap::new(),
+        )];
+        let gpu_short = summarize_report(
+            TransportKind::Roce,
+            &cfg_gpu,
+            plan.clone(),
+            None,
+            vec![full_short_nic.clone()],
+        )?;
+        assert!(!gpu_short.gate_eligible);
+        assert!(gpu_short
+            .gate_ineligible_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("hardware rx_bytes"));
+
+        // Counter reset -> fail closed (`gate_eligible=false`).
+        let mut full_reset_nic = full.clone();
+        full_reset_nic.nic_deltas = vec![make_nic_delta(
+            "mlx5_0",
+            Some(plan.pass_reply_wire_bytes_total + 1024),
+            true,
+            BTreeMap::new(),
+        )];
+        let gpu_reset = summarize_report(
+            TransportKind::Roce,
+            &cfg_gpu,
+            plan.clone(),
+            None,
+            vec![full_reset_nic],
+        )?;
+        assert!(!gpu_reset.gate_eligible);
+        assert!(gpu_reset
+            .gate_ineligible_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("counter_reset_detected"));
+
+        // Non-empty `hw_error_deltas` -> fail closed (`gate_eligible=false`).
+        let mut errs = BTreeMap::new();
+        errs.insert("hw_counters/out_of_sequence".to_owned(), 2);
+        let mut full_err_nic = full.clone();
+        full_err_nic.nic_deltas = vec![make_nic_delta(
+            "mlx5_0",
+            Some(plan.pass_reply_wire_bytes_total + 1024),
+            false,
+            errs,
+        )];
+        let gpu_err = summarize_report(
+            TransportKind::Roce,
+            &cfg_gpu,
+            plan.clone(),
+            None,
+            vec![full_err_nic],
+        )?;
+        assert!(!gpu_err.gate_eligible);
+        assert!(gpu_err
+            .gate_ineligible_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("hw_error_deltas"));
+
+        // When `gpu_landing_probe` names `mlx5_0`, an unrelated `mlx5_1` with high traffic
+        // MUST NOT mask a short `mlx5_0`.
+        let probe_mlx5_0 = GpuLandingProbe {
+            rdma_device: "mlx5_0".to_owned(),
+            cuda_device: 0,
+            dma_buf: true,
+            gpudirect_rdma: true,
+            writes_ordering: 100,
+            can_flush_remote_writes: false,
+            flush_writes_options: 1,
+            same_root_complex: false,
+            rdma_root_bus: "pci0000:00".to_owned(),
+            gpu_root_bus: "pci0000:10".to_owned(),
+            registered: true,
+            gpu_gbps: 20.0,
+            host_gbps: 50.0,
+            status: "ok".to_owned(),
+            error: None,
+        };
+        let mut mixed_nics = full.clone();
+        mixed_nics.nic_deltas = vec![
+            make_nic_delta("mlx5_0", Some(1024), false, BTreeMap::new()),
+            make_nic_delta(
+                "mlx5_1",
+                Some(plan.pass_reply_wire_bytes_total * 2),
+                false,
+                BTreeMap::new(),
+            ),
+        ];
+        let gpu_mixed = summarize_report(
+            TransportKind::Roce,
+            &cfg_gpu,
+            plan.clone(),
+            Some(probe_mlx5_0),
+            vec![mixed_nics],
+        )?;
+        assert!(!gpu_mixed.gate_eligible);
 
         let cfg_host = ClientConfig {
             intake: IntakeMode::Host,
@@ -2988,6 +3290,37 @@ mod tests {
         assert_eq!(
             serde_json::to_value(host_report.byte_accounting)?,
             serde_json::json!("observed_payload_len")
+        );
+        assert!(host_report.gate_eligible);
+        Ok(())
+    }
+
+    /// Locks Rust `VerdictKind` serialized strings against `scripts/bench/ergo-reply-replay.py`
+    /// so Rust and Python verdict strings can never drift.
+    #[test]
+    fn verdict_serialization_matches_python_runner_constants() -> Result<()> {
+        let pass_str = serde_json::to_value(VerdictKind::PassProceedPhase1a)?
+            .as_str()
+            .context("PassProceedPhase1a must serialize as JSON string")?
+            .to_owned();
+        let stop_str = serde_json::to_value(VerdictKind::StopReplanWireCodecs)?
+            .as_str()
+            .context("StopReplanWireCodecs must serialize as JSON string")?
+            .to_owned();
+        assert_eq!(pass_str, "PASS_PROCEED_PHASE1A");
+        assert_eq!(stop_str, "STOP_REPLAN_WIRE_CODECS");
+
+        let py_runner = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../scripts/bench/ergo-reply-replay.py");
+        let py_src = std::fs::read_to_string(&py_runner)
+            .with_context(|| format!("reading {}", py_runner.display()))?;
+        assert!(
+            py_src.contains(&format!("VERDICT_PASS = \"{pass_str}\"")),
+            "scripts/bench/ergo-reply-replay.py VERDICT_PASS must match Rust serialized `{pass_str}`"
+        );
+        assert!(
+            py_src.contains(&format!("VERDICT_STOP = \"{stop_str}\"")),
+            "scripts/bench/ergo-reply-replay.py VERDICT_STOP must match Rust serialized `{stop_str}`"
         );
         Ok(())
     }
@@ -3098,7 +3431,8 @@ mod tests {
             Ok::<(), anyhow::Error>(())
         })?;
 
-        // [I6] Pre-allocated pattern_slab keeps exact buffer address across multiple requests.
+        // [I6 & Review #1833 I1] Pre-allocated pattern_pool keeps exact buffer address across
+        // sequential requests AND does NOT hold any mutex across `native.response` or `emit`.
         let pat_exec = ErgoReplayExecutor::new(
             0,
             6,
@@ -3108,8 +3442,12 @@ mod tests {
             ServerMode::HostCopy,
             true,
         )?;
-        let initial_ptr = pat_exec.pattern_slab.lock().unwrap().as_ptr();
-        assert_eq!(pat_exec.pattern_slab.lock().unwrap().len(), 8 * 8 * 8576);
+        let initial_ptr = {
+            let pool = pat_exec.pattern_pool.slabs.lock().unwrap();
+            assert_eq!(pool.len(), 1);
+            assert_eq!(pool[0].len(), 8 * 8 * 8576);
+            pool[0].as_ptr()
+        };
         let hidden = Bytes::from(vec![0x22u8; 4 * 8448]);
         for (req_id, layer_id) in [(1u64, 1u32), (2, 3), (3, 7)] {
             let encoded = build_ergo_request(req_id, layer_id, 4, WireFormat::I8, hidden.clone())?
@@ -3118,6 +3456,11 @@ mod tests {
             let expected_marker = deterministic_pattern_byte(pat_exec.executor_id, req_id, layer_id);
             let mut observed_ptr = std::ptr::null();
             pat_exec.execute_streaming_with_identity(&view, &mut |resp| {
+                // Mutex MUST be free while `emit` runs (try_lock succeeds immediately).
+                assert!(
+                    pat_exec.pattern_pool.slabs.try_lock().is_ok(),
+                    "pattern_pool mutex must not be held during emit callback"
+                );
                 let bytes = resp.partial_output_payload;
                 observed_ptr = bytes.as_ptr();
                 assert_eq!(bytes.len(), 4 * 8 * 8576);
@@ -3127,9 +3470,38 @@ mod tests {
             })?;
             assert_eq!(
                 observed_ptr, initial_ptr,
-                "pattern_fill must emit from the pre-allocated pattern_slab without heap allocation"
+                "pattern_fill must reuse the pre-allocated slab without heap allocation on sequential calls"
             );
         }
+
+        // Re-entrant / overlapping execution inside `emit` MUST NOT deadlock or overwrite the
+        // outer request's emitted slice.
+        let outer_encoded =
+            build_ergo_request(10, 1, 4, WireFormat::I8, hidden.clone())?.encode()?;
+        let inner_encoded = build_ergo_request(11, 2, 4, WireFormat::I8, hidden)?.encode()?;
+        let outer_view = cuteafd_transport::ExpertProtocolV2RequestView::parse(&outer_encoded)?;
+        let inner_view = cuteafd_transport::ExpertProtocolV2RequestView::parse(&inner_encoded)?;
+        let outer_marker = deterministic_pattern_byte(pat_exec.executor_id, 10, 1);
+        let inner_marker = deterministic_pattern_byte(pat_exec.executor_id, 11, 2);
+        assert_ne!(outer_marker, inner_marker);
+        let mut inner_ran = false;
+        pat_exec.execute_streaming_with_identity(&outer_view, &mut |outer_resp| {
+            let outer_bytes = outer_resp.partial_output_payload;
+            assert_eq!(outer_bytes[0], outer_marker);
+            pat_exec.execute_streaming_with_identity(&inner_view, &mut |inner_resp| {
+                let inner_bytes = inner_resp.partial_output_payload;
+                assert_ne!(inner_bytes.as_ptr(), outer_bytes.as_ptr());
+                assert_eq!(inner_bytes[0], inner_marker);
+                assert_eq!(inner_bytes[inner_bytes.len() - 1], inner_marker);
+                inner_ran = true;
+                Ok(())
+            })?;
+            // Outer slice MUST remain untouched after concurrent inner request completes.
+            assert_eq!(outer_bytes[0], outer_marker);
+            assert_eq!(outer_bytes[outer_bytes.len() - 1], outer_marker);
+            Ok(())
+        })?;
+        assert!(inner_ran);
         Ok(())
     }
 }
