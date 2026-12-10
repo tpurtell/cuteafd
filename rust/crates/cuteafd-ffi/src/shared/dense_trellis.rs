@@ -152,13 +152,20 @@ pub const TRELLIS_LIVE_MAX_ROWS: usize = 64;
 /// existing 64-row non-fused live trellis core twin (`TRELLIS_LIVE_MAX_ROWS * 2`).
 pub const TRELLIS_LIVE_STRIPED_MAX_ROWS: usize = TRELLIS_LIVE_MAX_ROWS * 2;
 
-/// Public admission gate for wide (`65..=128`) non-fused `dense_trellis` buckets on
-/// `DECODE_GRAPH_BUCKETS=on` (and qualified wide `auto`) paths via Option A2-a two-stripe
-/// `64 + 64` execution over existing exact-64-row `*_live` twins (`#554`).
+/// Public FFI admission gate for wide (`65..=128`) non-fused `dense_trellis` buckets on
+/// explicit opt-in `DECODE_GRAPH_BUCKETS=on` paths via Option A2-a two-stripe `64 + 64`
+/// execution over existing exact-64-row `*_live` twins (`#554`).
 ///
-/// Phase 2 enables public wide admission after permanent Rust FFI GPU selftests cleared
+/// Phase 2 enables the FFI two-stripe path after permanent Rust FFI GPU selftests cleared
 /// 100% bitwise parity on both SM120 (`maxq`) and SM121 (`cassowary`). Narrow legacy twins
 /// (`core_twin_max_rows < 64`) remain fail-closed above their compiled capacity.
+///
+/// This flag does **not** promote wide (`65..=128`) `DECODE_GRAPH_BUCKETS=auto` for any
+/// family: family startup resolvers (`glm5::engine::GlmEngine::qualified_for`,
+/// `kimi_k3::startup::qualified_for`) keep `auto` gated at `decode_rows <= 64`, and any
+/// future wide `auto` promotion must be restricted strictly to each individually measured
+/// `(family, core_view/codebook, topology)` configuration (e.g., GLM-5.3 `k6-compact` TP1
+/// receipts never qualify Kimi/grouped, FITQ, Mistral Large 4, or TP2).
 pub const TRELLIS_LIVE_WIDE_ADMITTED: bool = true;
 
 /// Maximum bucket rows an unfused live core twin compiled at `core_twin_max_rows` can serve.
