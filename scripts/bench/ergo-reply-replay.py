@@ -644,6 +644,27 @@ def _is_failed_intake(rep: dict) -> bool:
     return rep.get("status") == "failed" or _report_summary_verdict(rep) is None
 
 
+def _record_cleanup_failure(
+    cleanup_failures: list[dict[str, object]],
+    *,
+    host: str,
+    kind: str,
+    returncode: int | None,
+    error: str,
+    stderr_tail: str = "",
+) -> None:
+    cleanup_failures.append(
+        {
+            "host": host,
+            "kind": kind,
+            "returncode": returncode,
+            "error": error,
+            "stderr_tail": stderr_tail,
+        }
+    )
+    print(f"warning: {error}", file=sys.stderr)
+
+
 def wait_for_spark_listener(
     target: SparkTarget,
     proc: subprocess.Popen[bytes] | None = None,
@@ -849,8 +870,9 @@ def render_markdown_report(
         f"- **Stop / Re-Plan Bar**: `reply_ingest_gb_s > {plan.threshold_gb_s:.1f} GB/s` (RFC #574 §4.1B)",
         f"- **Overall Verdict**: `{overall['verdict']}` — {overall['reason']}",
     ]
-    if startup_error:
-        first_line = startup_error.splitlines()[0]
+    if startup_error is not None:
+        non_empty_lines = [line.strip() for line in startup_error.splitlines() if line.strip()]
+        first_line = non_empty_lines[0] if non_empty_lines else "(no message)"
         lines.append(f"- **Startup Error**: {first_line}")
     lines.extend(
         [
@@ -883,7 +905,7 @@ def render_markdown_report(
     lines.append("")
     for intake, rep in intake_reports.items():
         if _is_failed_intake(rep):
-            err = rep.get("error", "unknown failure")
+            err = rep.get("error") or "unknown failure"
             stderr_tail = (rep.get("stderr_tail") or "").strip()
             lines.append(f"- **`{intake}`**: FAILED ({err})")
             if stderr_tail:
@@ -1012,14 +1034,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         except (OSError, ValueError, RuntimeError) as exc:
             stderr_tail = _read_stderr_tail(coord_log)
+            err_msg = str(exc) or type(exc).__name__
             intake_reports["host"] = make_failed_intake_report(
                 intake="host",
                 returncode=None,
                 stderr_tail=stderr_tail,
-                error=str(exc),
+                error=err_msg,
                 threshold_gb_s=plan.threshold_gb_s,
             )
-            print(f"warning: mock-loopback report error: {exc}", file=sys.stderr)
+            print(f"warning: mock-loopback report error: {err_msg}", file=sys.stderr)
         overall = evaluate_overall_verdict(plan, intake_reports)
         summary = {
             "plan": asdict(plan),
@@ -1072,7 +1095,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             failed_target = None
         except (RuntimeError, OSError) as exc:
-            startup_error = str(exc)
+            startup_error = str(exc) or type(exc).__name__
             failed_host = failed_target.host if failed_target is not None else None
             failed_log = spark_log_map.get(failed_host) if failed_host is not None else None
             failed_proc = spark_procs.get(failed_host) if failed_host is not None else None
@@ -1119,15 +1142,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
                 except (OSError, ValueError, RuntimeError) as exc:
                     stderr_tail = _read_stderr_tail(coord_log)
+                    err_msg = str(exc) or type(exc).__name__
                     intake_reports[intake] = make_failed_intake_report(
                         intake=intake,
                         returncode=None,
                         stderr_tail=stderr_tail,
-                        error=str(exc),
+                        error=err_msg,
                         threshold_gb_s=plan.threshold_gb_s,
                     )
                     print(
-                        f"warning: intake `{intake}` failed to produce a valid report ({exc}); continuing remaining intakes",
+                        f"warning: intake `{intake}` failed to produce a valid report ({err_msg}); continuing remaining intakes",
                         file=sys.stderr,
                     )
     finally:
@@ -1142,36 +1166,30 @@ def main(argv: Sequence[str] | None = None) -> int:
                     timeout=30,
                 )
                 if res.returncode != 0:
-                    stderr_tail = _tail_text(res.stderr or "", max_lines=10)
-                    failure: dict[str, object] = {
-                        "host": host,
-                        "kind": "nonzero_exit",
-                        "returncode": res.returncode,
-                        "error": f"remote cleanup exited with rc={res.returncode} on {host}",
-                        "stderr_tail": stderr_tail,
-                    }
-                    cleanup_failures.append(failure)
-                    print(f"warning: {failure['error']}", file=sys.stderr)
+                    _record_cleanup_failure(
+                        cleanup_failures,
+                        host=host,
+                        kind="nonzero_exit",
+                        returncode=res.returncode,
+                        error=f"remote cleanup exited with rc={res.returncode} on {host}",
+                        stderr_tail=_tail_text(res.stderr or "", max_lines=10),
+                    )
             except subprocess.TimeoutExpired:
-                failure = {
-                    "host": host,
-                    "kind": "timeout",
-                    "returncode": None,
-                    "error": f"remote cleanup timed out after 30s on {host}",
-                    "stderr_tail": "",
-                }
-                cleanup_failures.append(failure)
-                print(f"warning: {failure['error']}", file=sys.stderr)
+                _record_cleanup_failure(
+                    cleanup_failures,
+                    host=host,
+                    kind="timeout",
+                    returncode=None,
+                    error=f"remote cleanup timed out after 30s on {host}",
+                )
             except OSError as exc:
-                failure = {
-                    "host": host,
-                    "kind": "os_error",
-                    "returncode": None,
-                    "error": f"remote cleanup failed on {host}: {exc}",
-                    "stderr_tail": "",
-                }
-                cleanup_failures.append(failure)
-                print(f"warning: {failure['error']}", file=sys.stderr)
+                _record_cleanup_failure(
+                    cleanup_failures,
+                    host=host,
+                    kind="os_error",
+                    returncode=None,
+                    error=f"remote cleanup failed on {host}: {exc}",
+                )
         for host, proc in spark_procs.items():
             try:
                 proc.wait(timeout=10)
@@ -1179,41 +1197,35 @@ def main(argv: Sequence[str] | None = None) -> int:
                 try:
                     proc.kill()
                 except OSError as exc:
-                    failure = {
-                        "host": host,
-                        "kind": "local_ssh_kill_error",
-                        "returncode": proc.returncode,
-                        "error": f"local SSH launcher for {host} did not exit within 10s after cleanup and kill failed: {exc}",
-                        "stderr_tail": "",
-                    }
-                    cleanup_failures.append(failure)
-                    print(f"warning: {failure['error']}", file=sys.stderr)
+                    _record_cleanup_failure(
+                        cleanup_failures,
+                        host=host,
+                        kind="local_ssh_kill_error",
+                        returncode=proc.returncode,
+                        error=f"local SSH launcher for {host} did not exit within 10s after cleanup and kill failed: {exc}",
+                    )
                     continue
                 try:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
-                    failure = {
-                        "host": host,
-                        "kind": "local_ssh_kill_timeout",
-                        "returncode": proc.returncode,
-                        "error": (
+                    _record_cleanup_failure(
+                        cleanup_failures,
+                        host=host,
+                        kind="local_ssh_kill_timeout",
+                        returncode=proc.returncode,
+                        error=(
                             f"local SSH launcher for {host} did not exit within 10s after cleanup "
                             f"and is still alive 5s after kill"
                         ),
-                        "stderr_tail": "",
-                    }
-                    cleanup_failures.append(failure)
-                    print(f"warning: {failure['error']}", file=sys.stderr)
+                    )
                     continue
-                failure = {
-                    "host": host,
-                    "kind": "local_ssh_kill",
-                    "returncode": proc.returncode,
-                    "error": f"local SSH launcher for {host} did not exit within 10s after cleanup and was killed",
-                    "stderr_tail": "",
-                }
-                cleanup_failures.append(failure)
-                print(f"warning: {failure['error']}", file=sys.stderr)
+                _record_cleanup_failure(
+                    cleanup_failures,
+                    host=host,
+                    kind="local_ssh_kill",
+                    returncode=proc.returncode,
+                    error=f"local SSH launcher for {host} did not exit within 10s after cleanup and was killed",
+                )
 
     overall = evaluate_overall_verdict(plan, intake_reports)
     results_path = out_dir / "results.json"

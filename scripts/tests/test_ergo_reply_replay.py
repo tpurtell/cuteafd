@@ -1070,6 +1070,106 @@ class ErgoReplyReplayRunnerTests(unittest.TestCase):
                 ):
                     self.assertIn(f"  {fname}", sums_text)
 
+    def test_empty_startup_error_rendered_in_report_and_fallback_to_exception_type(self) -> None:
+        # Review #1852 [N1]: `startup_error is not None` renders even when empty/whitespace,
+        # and empty exception messages fall back to exception type name in `main()`.
+        args = runner.build_parser().parse_args(["--mock-loopback", "--output-dir", "/tmp/unused"])
+        plan = runner.build_fleet_plan(args, "empty-err-sess")
+
+        md_none = runner.render_markdown_report(plan, {}, startup_error=None)
+        self.assertNotIn("Startup Error", md_none)
+
+        for empty_msg in ("", "   \n\t\n"):
+            md_empty = runner.render_markdown_report(plan, {}, startup_error=empty_msg)
+            self.assertIn("- **Startup Error**: (no message)", md_empty)
+
+        md_leading_nl = runner.render_markdown_report(
+            plan, {}, startup_error="\nfirst real line\nsecond line"
+        )
+        self.assertIn("- **Startup Error**: first real line", md_leading_nl)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            class FakeProc:
+                def __init__(self) -> None:
+                    self.returncode: int | None = None
+
+                def poll(self):
+                    return self.returncode
+
+                def wait(self, timeout=None):
+                    self.returncode = 0
+                    return 0
+
+                def kill(self):
+                    self.returncode = -9
+
+            argv = [
+                "--hosts",
+                "ostrich",
+                "--intakes",
+                "host",
+                "--coordinator-bin",
+                "/opt/test/x86/ergo-reply-replay",
+                "--coordinator-native-lib",
+                "/opt/test/x86/libcuteafd_native.so",
+                "--spark-bin",
+                "/opt/test/arm64/ergo-reply-replay",
+                "--spark-native-lib",
+                "/opt/test/arm64/libcuteafd_native.so",
+                "--output-dir",
+                tmp,
+            ]
+            stderr_buf = io.StringIO()
+            stdout_buf = io.StringIO()
+            with (
+                mock.patch.dict(runner.os.environ, {"PEERSWARM_LOCKS_HELD": "sparks,gpu0"}),
+                mock.patch.object(runner.subprocess, "Popen", side_effect=lambda *_a, **_k: FakeProc()),
+                mock.patch.object(runner, "wait_for_spark_listener", side_effect=RuntimeError()),
+                mock.patch.object(
+                    runner.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(["ssh"], 0, stdout="", stderr=""),
+                ),
+                mock.patch.object(sys, "stderr", stderr_buf),
+                mock.patch.object(sys, "stdout", stdout_buf),
+            ):
+                rc = runner.main(argv)
+
+            self.assertEqual(rc, 3)
+            results = json.loads((Path(tmp) / "results.json").read_text(encoding="utf-8"))
+            self.assertEqual(results["status"], "failed")
+            self.assertFalse(results["gate_eligible"])
+            self.assertEqual(results["error"], "RuntimeError")
+            self.assertEqual(results["intakes"]["host"]["error"], "RuntimeError")
+            report_md = (Path(tmp) / "REPORT.md").read_text(encoding="utf-8")
+            self.assertIn("- **Startup Error**: RuntimeError", report_md)
+
+    def test_record_cleanup_failure_helper_schema_and_kill_os_error(self) -> None:
+        # Review #1852 [N2]: `_record_cleanup_failure` records consistent schema and stderr warning.
+        failures: list[dict[str, object]] = []
+        stderr_buf = io.StringIO()
+        with mock.patch.object(sys, "stderr", stderr_buf):
+            runner._record_cleanup_failure(
+                failures,
+                host="ostrich",
+                kind="local_ssh_kill_error",
+                returncode=None,
+                error="kill failed: EPERM",
+            )
+        self.assertEqual(
+            failures,
+            [
+                {
+                    "host": "ostrich",
+                    "kind": "local_ssh_kill_error",
+                    "returncode": None,
+                    "error": "kill failed: EPERM",
+                    "stderr_tail": "",
+                }
+            ],
+        )
+        self.assertIn("warning: kill failed: EPERM", stderr_buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

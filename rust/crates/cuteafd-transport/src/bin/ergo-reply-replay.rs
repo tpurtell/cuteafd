@@ -2030,17 +2030,23 @@ fn summarize_observed_gate(
 /// is corroborated by clean hardware NIC `port_rcv_data` deltas (`rx_bytes >=
 /// plan.pass_reply_wire_bytes_total`, `counter_reset_detected == false`, and empty
 /// `hw_error_deltas`). Fails closed (`Err(reason)`) when hardware counters are absent,
-/// when a probed `rdma_device` is absent from `nic_deltas`, or when counters are reset,
-/// errored, or short so GPU intake cannot claim `gate_eligible = true` on a
+/// when a probed `rdma_device` is empty or absent from `nic_deltas`, or when counters are
+/// reset, errored, or short so GPU intake cannot claim `gate_eligible = true` on a
 /// plan-derived tautology or unrelated NIC traffic.
 fn verify_gpu_nic_corroboration(
     plan: &WorkloadPlan,
     gpu_landing_probe: Option<&GpuLandingProbe>,
     passes: &[PassReport],
 ) -> std::result::Result<(), String> {
-    let preferred_device = gpu_landing_probe
-        .map(|p| p.rdma_device.trim())
-        .filter(|dev| !dev.is_empty());
+    let preferred_device = match gpu_landing_probe.map(|p| p.rdma_device.trim()) {
+        Some(dev) if dev.is_empty() => {
+            return Err(
+                "GPU intake (plan_derived_landed_mask) NIC corroboration failed: probe rdma_device is empty"
+                    .to_owned(),
+            );
+        }
+        other => other,
+    };
     for pass in passes {
         if pass.nic_deltas.is_empty() {
             return Err(format!(
@@ -3416,6 +3422,123 @@ mod tests {
             reason.contains("probe device mlx5_0 absent from hardware nic_deltas"),
             "unexpected gate_ineligible_reason: {reason:?}"
         );
+        Ok(())
+    }
+
+    /// Review #1852 [I1]: when `gpu_landing_probe` is `Some(probe)` with an empty or
+    /// whitespace-only `rdma_device`, GPU intake MUST fail closed (`gate_eligible = false`)
+    /// instead of falling back to the `None` arm and summing unrelated NICs.
+    #[test]
+    fn gpu_intake_empty_probe_rdma_device_fails_closed() -> Result<()> {
+        let plan = WorkloadPlan::build(6, 63, 8192, 2752, false, WireFormat::I8, 3, 4)?;
+        let wall_seconds = 5.0;
+        let reply_payload = plan.pass_reply_payload_bytes_total;
+        let reply_wire = plan.pass_reply_wire_bytes_total;
+        let req_wire = plan.pass_request_wire_bytes_total;
+        let per_rank: Vec<RankMetrics> = (0..plan.world)
+            .map(|rank| RankMetrics {
+                rank,
+                peer: format!("10.55.0.{}:1989{}", rank + 1, rank + 1),
+                executor_id: 27 + rank as u64,
+                reply_payload_bytes: reply_payload / plan.world as u64,
+                reply_wire_bytes: reply_wire / plan.world as u64,
+                request_wire_bytes: req_wire / plan.world as u64,
+                total_wire_bytes: (reply_wire + req_wire) / plan.world as u64,
+                reply_ingest_gb_s: (reply_wire / plan.world as u64) as f64 / 1e9 / wall_seconds,
+                total_wire_gb_s: ((reply_wire + req_wire) / plan.world as u64) as f64
+                    / 1e9
+                    / wall_seconds,
+                gpu_landed_waves: 0,
+                wave_arrival_p50_ms: None,
+                wave_arrival_p95_ms: None,
+            })
+            .collect();
+        let verdict = evaluate_gate(
+            reply_payload,
+            reply_wire,
+            req_wire,
+            plan.tokens_per_layer,
+            wall_seconds,
+            26.0,
+        )?;
+        let pass = PassReport {
+            repeat: 1,
+            wall_seconds,
+            waves_completed: plan.total_waves,
+            reply_payload_bytes: reply_payload,
+            reply_wire_bytes: reply_wire,
+            request_wire_bytes: req_wire,
+            total_wire_bytes: reply_wire + req_wire,
+            reply_ingest_gb_s: verdict.reply_ingest_gb_s,
+            request_egress_gb_s: verdict.request_egress_gb_s,
+            total_wire_gb_s: verdict.total_wire_gb_s,
+            implied_wire_ceiling_tok_s: verdict.implied_wire_ceiling_tok_s,
+            wave_ms_mean: 1.0,
+            wave_ms_p50: 1.0,
+            wave_ms_p95: 1.1,
+            wave_ms_p99: 1.2,
+            per_rank,
+            nic_deltas: vec![PortCounterDelta {
+                device: "mlx5_0".to_owned(),
+                port: 1,
+                link_gbps: Some(400.0),
+                mtu: Some(9000),
+                rx_bytes: Some(reply_wire * 2),
+                tx_bytes: Some(req_wire + 4096),
+                rx_gb_s: Some((reply_wire * 2) as f64 / 1e9 / wall_seconds),
+                tx_gb_s: Some((req_wire + 4096) as f64 / 1e9 / wall_seconds),
+                total_gb_s: Some((reply_wire * 2 + req_wire + 4096) as f64 / 1e9 / wall_seconds),
+                hw_error_deltas: BTreeMap::new(),
+                counter_reset_detected: false,
+            }],
+            host_load: HostLoadWindow::from_samples(HostLoad::default(), HostLoad::default()),
+            verdict,
+        };
+        let cfg_gpu = ClientConfig {
+            intake: IntakeMode::Gpu,
+            ..Default::default()
+        };
+
+        for bad_dev in ["", "   \t\n "] {
+            let probe = GpuLandingProbe {
+                rdma_device: bad_dev.to_owned(),
+                cuda_device: 0,
+                dma_buf: true,
+                gpudirect_rdma: true,
+                writes_ordering: 100,
+                can_flush_remote_writes: false,
+                flush_writes_options: 1,
+                same_root_complex: false,
+                rdma_root_bus: "pci0000:00".to_owned(),
+                gpu_root_bus: "pci0000:10".to_owned(),
+                registered: true,
+                gpu_gbps: 20.0,
+                host_gbps: 50.0,
+                status: "ok".to_owned(),
+                error: None,
+            };
+            let report = summarize_report(
+                TransportKind::Roce,
+                &cfg_gpu,
+                plan.clone(),
+                Some(probe),
+                vec![pass.clone()],
+            )?;
+            assert!(
+                !report.gate_eligible,
+                "empty/whitespace probe rdma_device {bad_dev:?} must fail closed"
+            );
+            let reason = report.gate_ineligible_reason.as_deref().unwrap_or("");
+            assert!(
+                reason.contains("probe rdma_device is empty"),
+                "unexpected gate_ineligible_reason for {bad_dev:?}: {reason:?}"
+            );
+        }
+
+        // Only when `gpu_landing_probe` is `None` may corroboration sum `nic_deltas`.
+        let no_probe_report =
+            summarize_report(TransportKind::Roce, &cfg_gpu, plan, None, vec![pass])?;
+        assert!(no_probe_report.gate_eligible);
         Ok(())
     }
 
