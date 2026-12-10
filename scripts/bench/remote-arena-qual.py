@@ -5001,7 +5001,7 @@ def _read_http_error_body(exc: urllib.error.HTTPError) -> str:
 def _classify_g5a_request_exception(
     exc: BaseException,
     *,
-    kill_started: bool,
+    kill_effect_confirmed: bool,
 ) -> tuple[str, str]:
     """Classifies a G5(a) request exception strictly into `hung`, `terminal_aborted`, or `failed`.
 
@@ -5009,12 +5009,13 @@ def _classify_g5a_request_exception(
     `fail_and_drain` marks process health terminal, in-flight/post-kill requests terminate
     promptly via CuteAFD's structured HTTP 503 unavailable JSON or terminal SSE error frame
     instead of hanging. Bare 503s, HTTP 500s, socket resets, non-terminal SSE errors, and ANY
-    pre-kill error remain classified as unexpected `failed` and fail closed.
+    error occurring before the Spark kill has demonstrably taken effect remain classified as
+    unexpected `failed` and fail closed.
     """
     if _is_timeout_exception(exc):
         return "hung", f"{type(exc).__name__}: {exc}"
 
-    if kill_started:
+    if kill_effect_confirmed:
         if isinstance(exc, urllib.error.HTTPError) and exc.code == 503:
             body = _read_http_error_body(exc)
             parsed = parse_g5a_health_response(503, body)
@@ -5096,13 +5097,11 @@ def evaluate_g5a_mid_burst_kill(
         violations.append(f"invalid terminal_aborted_requests payload: {terminal_aborted!r}")
 
     completed = receipt.get("completed_requests")
-    if (
-        _is_nonneg_int(completed)
-        and int(completed) == 0
-        and isinstance(terminal_aborted, list)
-        and len(terminal_aborted) == 0
-    ):
-        violations.append("no mid-burst requests completed or terminated cleanly")
+    if completed is not None:
+        if not _is_nonneg_int(completed):
+            violations.append(f"invalid completed_requests payload: {completed!r}")
+        elif int(completed) == 0:
+            violations.append("no mid-burst requests completed; terminal aborts alone do not satisfy G5(a)")
 
     if not receipt.get("local_failover_observed"):
         violations.append("local MappedTable failover not observed in coordinator telemetry/logs")
@@ -5114,6 +5113,11 @@ def evaluate_g5a_mid_burst_kill(
     terminal_ok = bool(receipt.get("terminal_health_recorded"))
     if not terminal_ok:
         violations.append("process-terminal health::record_failure not observed in coordinator logs or /health 503 reason")
+
+    if isinstance(terminal_aborted, list) and len(terminal_aborted) > 0 and not terminal_ok:
+        violations.append(
+            "terminal_aborted_requests recorded without confirmed process-terminal coordinator health"
+        )
 
     health_status = receipt.get("health_post_kill_status")
     health_unhealthy = (
@@ -8491,10 +8495,6 @@ def run_g5_fault_stage(
     occupier_ready_timeout_s: float | None = None,
     launch_timeout_override_s: float | None = None,
     require_post_probe_barrier: bool | None = None,
-    g5a_kill_lead_s: float | None = None,
-    g5a_wave_interval_s: float | None = None,
-    g5a_max_staggered_waves: int | None = None,
-    g5a_burst_prompt_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Executes G5 (`g5-fault`): (a) mid-burst Spark kill and (b) real Spark memory refusal under `auto`."""
     popen_fn = subprocess.Popen if popen_factory is None else popen_factory
@@ -8505,32 +8505,17 @@ def run_g5_fault_stage(
     if isinstance(g5a_cfg, Mapping):
         arm = _arm_from_dict(g5a_cfg["arm"])
         ref_prompts = build_g2_prompts(arm.nonce_seed, max(2, plan.g2_prompt_count))
-        burst_prompt_tokens = (
-            max(64, int(g5a_burst_prompt_tokens))
-            if g5a_burst_prompt_tokens is not None
-            else G5A_BURST_PROMPT_TOKENS
-        )
+        burst_prompt_tokens = max(64, int(G5A_BURST_PROMPT_TOKENS))
+        ref_max_tokens = min(32, int(plan.max_tokens))
         burst_max_tokens = max(G5A_BURST_MIN_MAX_TOKENS, int(plan.max_tokens))
-        kill_lead_s = (
-            max(0.0, float(g5a_kill_lead_s))
-            if g5a_kill_lead_s is not None
-            else G5A_KILL_LEAD_S
-        )
-        wave_interval_s = (
-            max(0.005, float(g5a_wave_interval_s))
-            if g5a_wave_interval_s is not None
-            else G5A_WAVE_INTERVAL_S
-        )
-        max_staggered_waves = (
-            max(0, int(g5a_max_staggered_waves))
-            if g5a_max_staggered_waves is not None
-            else G5A_MAX_STAGGERED_WAVES
-        )
+        kill_lead_s = max(0.0, float(G5A_KILL_LEAD_S))
+        wave_interval_s = max(0.005, float(G5A_WAVE_INTERVAL_S))
+        max_staggered_waves = max(0, int(G5A_MAX_STAGGERED_WAVES))
 
-        # Wave 0 carries the exact pre-kill reference prompt (`ref_prompts[0]`) plus cold-nonce
-        # multi-kilotoken Engram prompts (`ref_prompts[1:]` replaced with 8K cold prompts) so
-        # `engram-lookahead` streams hundreds of thousands of fresh Engram RDMA READ rows across
-        # every Spark rank right through the remote SSH kill window.
+        # Wave 0 carries the exact pre-kill reference prompt (`ref_prompts[0]`, short `ref_max_tokens`)
+        # plus cold-nonce multi-kilotoken Engram prompts (`ref_prompts[1:]` replaced with 8K cold prompts
+        # at `burst_max_tokens`) so `engram-lookahead` streams hundreds of thousands of fresh Engram RDMA
+        # READ rows across every Spark rank right through the remote SSH kill window.
         cold_wave0 = build_g3_prefill_prompts(
             f"{arm.nonce_seed}-g5a-w0",
             target_tokens=burst_prompt_tokens,
@@ -8541,7 +8526,7 @@ def run_g5_fault_stage(
                 "id": ref_prompts[0]["id"],
                 "prompt": ref_prompts[0]["prompt"],
                 "prompt_sha256": ref_prompts[0]["prompt_sha256"],
-                "max_tokens": burst_max_tokens,
+                "max_tokens": ref_max_tokens,
                 "is_reference": True,
                 "wave": 0,
             }
@@ -8566,7 +8551,7 @@ def run_g5_fault_stage(
             baseline_reply = client.chat_completion_greedy(
                 model=served_model,
                 messages=[{"role": "user", "content": ref_prompts[0]["prompt"]}],
-                max_tokens=burst_max_tokens,
+                max_tokens=ref_max_tokens,
             )
             kill_executed = False
             hung_requests = 0
@@ -8583,13 +8568,66 @@ def run_g5_fault_stage(
             waves_submitted = 1
 
             state_lock = threading.Lock()
+            health_probe_lock = threading.Lock()
             wave0_entered = 0
             wave0_finished = 0
             wave0_all_entered = threading.Event()
             wave0_all_done = threading.Event()
-            kill_started_event = threading.Event()
+            kill_issued_event = threading.Event()
             kill_done_event = threading.Event()
+            kill_effect_event = threading.Event()
             terminal_seen_event = threading.Event()
+            kill_result: dict[str, Any] = {
+                "executed": False,
+                "t_start": t_burst_start,
+                "t_done": t_burst_start,
+                "error": None,
+            }
+
+            def _confirm_kill_effect_for_error(exc: BaseException, err_ts: float) -> bool:
+                """Returns True ONLY if the remote Spark kill has demonstrably taken effect at `err_ts`.
+
+                - Before `kill_command` is invoked (`not kill_issued_event.is_set()` or `err_ts < t_start`):
+                  ALWAYS False (pre-kill errors fail closed).
+                - Non-terminal or timeout exceptions: ALWAYS False (bucketed as `hung` or `failed`).
+                - After `kill_command` exits cleanly (`kill_done_event.is_set()` and `err_ts >= t_done`):
+                  True iff `kill_result["executed"]` (and still cross-checked against post-kill
+                  coordinator logs / `/health` before final bucketing).
+                - While `kill_command` is still in flight (multi-second SSH latency window): ONLY True if
+                  a live `/health` probe confirms CuteAFD has already entered process-terminal 503 state
+                  (cached in `kill_effect_event` once observed). Errors arriving while `/health` is still
+                  healthy (`200 OK`) return False and fail closed as `failed_requests`.
+                """
+                if not kill_issued_event.is_set():
+                    return False
+                if err_ts < float(kill_result["t_start"]):
+                    return False
+                if _classify_g5a_request_exception(exc, kill_effect_confirmed=True)[0] != "terminal_aborted":
+                    return False
+                if kill_effect_event.is_set():
+                    return True
+                if kill_done_event.is_set():
+                    if not kill_result["executed"]:
+                        return False
+                    if err_ts >= float(kill_result["t_done"]):
+                        return True
+                with health_probe_lock:
+                    if kill_effect_event.is_set():
+                        return True
+                    if kill_done_event.is_set():
+                        if not kill_result["executed"]:
+                            return False
+                        if err_ts >= float(kill_result["t_done"]):
+                            return True
+                    probe_timeout = min(2.0, max(float(plan.request_timeout_s) * 0.5, 0.2))
+                    try:
+                        h_code, h_detail = client.check_health(timeout=probe_timeout)
+                    except Exception:  # noqa: BLE001
+                        return False
+                    if parse_g5a_health_response(h_code, h_detail)["terminal_health_recorded"]:
+                        kill_effect_event.set()
+                        return True
+                return False
 
             def _exec_g5a_request(spec: Mapping[str, Any]) -> tuple[str, Any, bool]:
                 nonlocal wave0_entered, wave0_finished
@@ -8605,13 +8643,17 @@ def run_g5_fault_stage(
                         messages=[{"role": "user", "content": spec["prompt"]}],
                         max_tokens=int(spec["max_tokens"]),
                     )
-                    return "ok", reply, kill_started_event.is_set()
+                    return (
+                        "ok",
+                        reply,
+                        bool(kill_effect_event.is_set() or (kill_done_event.is_set() and kill_result["executed"])),
+                    )
                 except Exception as exc:  # noqa: BLE001
-                    killed_at_err = kill_started_event.is_set()
-                    bucket, _detail = _classify_g5a_request_exception(exc, kill_started=killed_at_err)
-                    if bucket == "terminal_aborted":
+                    err_ts = time.monotonic()
+                    kill_effect_at_err = _confirm_kill_effect_for_error(exc, err_ts)
+                    if kill_effect_at_err:
                         terminal_seen_event.set()
-                    return "exc", exc, killed_at_err
+                    return "exc", exc, kill_effect_at_err
                 finally:
                     if is_w0:
                         with state_lock:
@@ -8622,6 +8664,7 @@ def run_g5_fault_stage(
             max_workers = max(len(wave0_specs), G5A_MAX_CONCURRENT_INFLIGHT)
             pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
             submitted: list[tuple[concurrent.futures.Future[tuple[str, Any, bool]], dict[str, Any]]] = []
+            collected_outcomes: list[tuple[dict[str, Any], str, Any, bool]] = []
             try:
                 for spec in wave0_specs:
                     submitted.append((pool.submit(_exec_g5a_request, spec), spec))
@@ -8635,15 +8678,10 @@ def run_g5_fault_stage(
                     wave0_all_done.wait(timeout=effective_lead_s)
 
                 inflight_at_kill_start = sum(1 for fut, _ in submitted if not fut.done())
-                kill_result: dict[str, Any] = {
-                    "executed": False,
-                    "t_start": time.monotonic(),
-                    "t_done": time.monotonic(),
-                    "error": None,
-                }
 
                 def _run_kill() -> None:
                     kill_result["t_start"] = time.monotonic()
+                    kill_issued_event.set()
                     try:
                         proc = run_subprocess(
                             g5a_cfg["kill_command"],
@@ -8660,9 +8698,9 @@ def run_g5_fault_stage(
                         kill_result["t_done"] = time.monotonic()
                         kill_done_event.set()
 
-                kill_started_event.set()
                 kill_thread = threading.Thread(target=_run_kill, daemon=True)
                 kill_thread.start()
+                kill_issued_event.wait(timeout=1.0)
 
                 # Keep fresh cold-nonce Engram look-ahead waves arriving while `kill_command` is in
                 # flight so RemoteArena RDMA READs stay active across multi-second SSH kill latency.
@@ -8717,44 +8755,11 @@ def run_g5_fault_stage(
                         continue
                     remaining = max(0.0, deadline - time.monotonic())
                     try:
-                        outcome, payload, killed_at_outcome = fut.result(timeout=remaining)
+                        outcome, payload, kill_effect_at_outcome = fut.result(timeout=remaining)
                     except (concurrent.futures.TimeoutError, TimeoutError, socket.timeout):
                         hung_requests += 1
                         continue
-                    except Exception as exc:  # noqa: BLE001
-                        bucket, detail = _classify_g5a_request_exception(
-                            exc, kill_started=kill_started_event.is_set()
-                        )
-                        if bucket == "hung":
-                            hung_requests += 1
-                        elif bucket == "terminal_aborted":
-                            terminal_aborted_requests.append(f"{spec['id']}: {detail}")
-                        else:
-                            failed_requests.append(f"{spec['id']}: {detail}")
-                        continue
-
-                    if outcome == "ok":
-                        completed_replies.append(
-                            {
-                                "id": spec["id"],
-                                "prompt_sha256": spec["prompt_sha256"],
-                                **payload,
-                            }
-                        )
-                    else:
-                        exc = payload
-                        bucket, detail = _classify_g5a_request_exception(
-                            exc, kill_started=killed_at_outcome
-                        )
-                        if bucket == "hung":
-                            hung_requests += 1
-                        elif bucket == "terminal_aborted":
-                            terminal_aborted_requests.append(f"{spec['id']}: {detail}")
-                            if spec.get("is_reference") and isinstance(exc, SseStreamError):
-                                if exc.partial_content or exc.partial_reasoning:
-                                    ref_partial_abort = (exc.partial_content, exc.partial_reasoning)
-                        else:
-                            failed_requests.append(f"{spec['id']}: {detail}")
+                    collected_outcomes.append((spec, outcome, payload, kill_effect_at_outcome))
             finally:
                 pool.shutdown(wait=False, cancel_futures=True)
 
@@ -8785,6 +8790,7 @@ def run_g5_fault_stage(
 
             log_terminal = bool(parsed_a["terminal_health_recorded"])
             health_terminal = bool(parsed_health["terminal_health_recorded"])
+            terminal_health_recorded = bool(log_terminal or health_terminal)
             if log_terminal and health_terminal:
                 terminal_source = "both"
             elif log_terminal:
@@ -8793,6 +8799,36 @@ def run_g5_fault_stage(
                 terminal_source = "health_503_reason"
             else:
                 terminal_source = "none"
+
+            # Finalize request classification in one unified path after post-kill coordinator health
+            # and logs are known: a structured terminal error counts as `terminal_aborted` ONLY when
+            # BOTH the per-request outcome occurred after confirmed kill effect AND post-kill telemetry
+            # confirms `kill_executed` + process-terminal coordinator health.
+            kill_effect_verified_post = bool(kill_executed and terminal_health_recorded)
+            for spec, outcome, payload, kill_effect_at_outcome in collected_outcomes:
+                if outcome == "ok":
+                    completed_replies.append(
+                        {
+                            "id": spec["id"],
+                            "prompt_sha256": spec["prompt_sha256"],
+                            **payload,
+                        }
+                    )
+                else:
+                    exc = payload
+                    bucket, detail = _classify_g5a_request_exception(
+                        exc,
+                        kill_effect_confirmed=bool(kill_effect_at_outcome and kill_effect_verified_post),
+                    )
+                    if bucket == "hung":
+                        hung_requests += 1
+                    elif bucket == "terminal_aborted":
+                        terminal_aborted_requests.append(f"{spec['id']}: {detail}")
+                        if spec.get("is_reference") and isinstance(exc, SseStreamError):
+                            if exc.partial_content or exc.partial_reasoning:
+                                ref_partial_abort = (exc.partial_content, exc.partial_reasoning)
+                    else:
+                        failed_requests.append(f"{spec['id']}: {detail}")
 
             inflight_exact_ok: bool | None = None
             inflight_exact_mode = "none_emitted"
@@ -8846,7 +8882,7 @@ def run_g5_fault_stage(
                 "completed_requests": len(completed_replies),
                 "total_requests": len(submitted),
                 "local_failover_observed": parsed_a["local_failover_observed"],
-                "terminal_health_recorded": bool(log_terminal or health_terminal),
+                "terminal_health_recorded": terminal_health_recorded,
                 "terminal_health_source": terminal_source,
                 "health_post_kill_status": health_code,
                 "health_post_kill_unhealthy": parsed_health["health_post_kill_unhealthy"],
