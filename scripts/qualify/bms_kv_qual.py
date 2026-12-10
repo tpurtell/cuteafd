@@ -371,6 +371,7 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         default_g8_speculator="dspark",
         reuse_rule="exact",
         golden_family="inkling2_mini",
+        supports_exact_prefill_packing=False,
     ),
     "mimo_v2": FamilyKvSpec(
         family="mimo_v2",
@@ -5306,7 +5307,7 @@ def _parse_mini_plan(text: str, topology: ClusterTopology, arm: ArmSpec, *,
         raise ValueError(f"Mini {scope} launch report has no plan JSON")
     payload, _ = json.JSONDecoder().raw_decode(text[match.start():])
     if not isinstance(payload, dict):
-        raise ValueError("invalid Mini G8 plan object")
+        raise ValueError(f"invalid Mini {scope} plan object")
     report = payload.get("report")
     if not isinstance(report, dict):
         raise ValueError(f"Mini {scope} plan lacks report")
@@ -5350,7 +5351,7 @@ def parse_mini_g8_plan(text: str, topology: ClusterTopology, arm: ArmSpec) -> di
 
 def _parse_mini_ready(stats: Mapping[str, Any], role: MiniG8Role, arm: ArmSpec, *,
                       sequences: int, host_budget: int, scope: str) -> dict[str, Any]:
-    """Only the server's solved READY witness can admit C64, never a plan's request."""
+    """Only the server's solved READY witness admits the bound sequence count."""
     rec = stats.get("memory_reconciliation")
     ready = rec.get("ready") if isinstance(rec, Mapping) else None
     rows = ready.get("devices") if isinstance(ready, Mapping) else None
@@ -5767,7 +5768,7 @@ def read_mini_g9_role(plan: BmsQualPlan) -> MiniG8Role:
             or plan.max_tokens != 64 or plan.memory_leak_tolerance_bytes != 0):
         raise ValueError("Mini G9 requires exact current TP1 GPU0 i4m cold/host pair")
     expected = {"CONCURRENCY": "4", "DECODE_ROWS": "64", "PREFILL_ROWS": "64",
-                "PREFILL_WAVES": "1", "PREFILL_PACKING": "exact",
+                "PREFILL_WAVES": "1", "PREFILL_PACKING": "unrestricted",
                 "MAX_CONTEXT_TOKENS": str(MINI_G9_CONTEXT), "SWA_KV_CACHE": "i8",
                 "DRAFT_KV_CACHE": "fp8", "VISION": "off", "AUDIO": "off",
                 "DECODE_GRAPHS": "off", "GRAPH_PREWARM": "off", "EXPERT_BACKEND": "local"}
@@ -5831,7 +5832,7 @@ def parse_mini_g9_ready(stats: Mapping[str, Any], role: MiniG8Role, arm: ArmSpec
         raise ValueError("Mini G9 READY differs from fixed pool/context or is not fresh/idle")
     cfg, host = stats.get("host_cache_config"), stats.get("host_cache")
     if host_budget:
-        if (not isinstance(cfg, Mapping) or not isinstance(host, Mapping)
+        if (not isinstance(cfg, Mapping) or not isinstance(host, Mapping) or not host
                 or not _is_nonneg_int(cfg.get("bytes")) or cfg["bytes"] != host_budget
                 or not _mini_g8_positive_int(cfg.get("chunk_bytes"))):
             raise ValueError("Mini G9 READY lacks the actual configured host tier")
@@ -5857,7 +5858,7 @@ def _validate_mini_g9_memory_row(row: Mapping[str, Any]) -> None:
             or owners["other_bytes"] != 0):
         raise ValueError("Mini G9 measured reconciliation unavailable or drifted")
     actual_allocs = _collect_device_allocations(row)
-    for name in (KV_BMS_STAGING_OWNER, "kv bms launch rows", "kv bms seal list"):
+    for name in (KV_BMS_STAGING_OWNER, KV_BMS_LAUNCH_ROWS_OWNER, KV_BMS_SEAL_LIST_OWNER):
         sizes = [size for scope, size in actual_allocs if scope == name]
         if len(sizes) != 1 or sizes[0] <= 0:
             raise ValueError(f"Mini G9 missing or duplicate BMS owner {name}")
@@ -5888,7 +5889,8 @@ def _validate_mini_g9_memory_row(row: Mapping[str, Any]) -> None:
 
 def _validate_mini_g9_after(stats: Mapping[str, Any], ready: Mapping[str, Any]) -> None:
     rec = stats.get("memory_reconciliation")
-    if not isinstance(rec, Mapping) or rec.get("schema_version") != 1:
+    if (not isinstance(rec, Mapping) or type(rec.get("schema_version")) is not int
+            or rec["schema_version"] != 1):
         raise ValueError("Mini G9 missing measured reconciliation")
     initial = ready["memory_reconciliation"]["ready"]["devices"][0]["provenance"]
     for stage in ("ready", "first_request"):
@@ -5904,6 +5906,72 @@ def _validate_mini_g9_after(stats: Mapping[str, Any], ready: Mapping[str, Any]) 
 def _mini_g9_evidence(plan: BmsQualPlan, arm: ArmSpec, kind: str, value: Any) -> None:
     path = Path(plan.output_dir) / f"{MINI_G9_EVIDENCE_PREFIX}{arm.arm_id}-{kind}.json"
     _atomic_write_text(path, json.dumps(value, indent=2, sort_keys=True) + "\n")
+
+
+def wait_mini_g9_snapshot(
+    fetch: Callable[[float], Any],
+    record: Callable[[Any], None],
+    *,
+    after_request: bool,
+    timeout_s: float = STATS_SETTLE_TIMEOUT_S,
+    poll_s: float = STATS_SETTLE_POLL_S,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Wait only for Mini G9 publication races, retaining the last raw reply.
+
+    /health precedes the first scheduler publication; the stats route can overlay
+    diagnostics onto its initially null value. After a request retires, the
+    scheduler publishes idle counters before capturing first_request outside
+    its stats lock. Neither transient qualifies an arm. A malformed published
+    sample is rejected, not retried into a pass. Other stages are unchanged.
+    """
+    deadline = clock() + timeout_s
+    while True:
+        remaining = deadline - clock()
+        if remaining <= 0:
+            break
+        raw = fetch(remaining)
+        record(raw)
+        if clock() > deadline:
+            break
+        counters = ("active", "prefilling", "requests", "generated_tokens")
+        # All absent is the initial unpublished scheduler, including the
+        # diagnostics-only object returned by the API. Partial/malformed
+        # counters are never treated as an unpublished sample.
+        unpublished = not after_request and (
+            raw is None or (isinstance(raw, Mapping) and not any(k in raw for k in counters))
+        )
+        if not unpublished:
+            if not isinstance(raw, Mapping) or any(not _is_nonneg_int(raw.get(k)) for k in counters):
+                raise UnsettledStatsError("Mini G9 malformed scheduler counters")
+            rec = raw.get("memory_reconciliation")
+            if (not isinstance(rec, Mapping) or type(rec.get("schema_version")) is not int
+                    or rec["schema_version"] != 1 or "first_request" not in rec):
+                raise UnsettledStatsError("Mini G9 malformed reconciliation publication")
+            if not after_request and (raw["requests"] != 0 or raw["generated_tokens"] != 0
+                                      or rec["first_request"] is not None):
+                raise UnsettledStatsError("Mini G9 READY is not fresh")
+            if raw["active"] == 0 and raw["prefilling"] == 0:
+                if not after_request or (raw["requests"] >= 1 and rec["first_request"] is not None):
+                    return dict(raw)
+        elif isinstance(raw, Mapping):
+            rec = raw.get("memory_reconciliation")
+            if isinstance(rec, Mapping) and rec.get("first_request") is not None:
+                raise UnsettledStatsError("Mini G9 unpublished READY has stale first_request")
+        if clock() + poll_s >= deadline:
+            break
+        sleep(poll_s)
+    phase = "first_request" if after_request else "READY"
+    raise UnsettledStatsError(f"Mini G9 {phase} publication not settled within {timeout_s:g}s")
+
+
+def _wait_mini_g9_evidence(plan: BmsQualPlan, arm: ArmSpec, client: ServeHttpClient,
+                           role: MiniG8Role, kind: str, *, after_request: bool) -> dict[str, Any]:
+    def record(raw: Any) -> None:
+        value = raw if after_request else {"expected_role": asdict(role), "stats": raw}
+        _mini_g9_evidence(plan, arm, kind, value)
+    return wait_mini_g9_snapshot(client.get_stats, record, after_request=after_request)
 
 
 def run_g9_prefix_host_stage(
@@ -5948,8 +6016,7 @@ def run_g9_prefix_host_stage(
                 )
                 raw_ready = None
                 if mini_role is not None:
-                    raw_ready = client.get_settled_stats()
-                    _mini_g9_evidence(plan, arm, "ready", {"expected_role": asdict(mini_role), "stats": raw_ready})
+                    raw_ready = _wait_mini_g9_evidence(plan, arm, client, mini_role, "ready", after_request=False)
                     identity = _verify_mini_container(plan, mini_role, run_subprocess, "G9")
                     _mini_g9_evidence(plan, arm, "container", identity)
                     live = parse_mini_g9_ready(raw_ready, mini_role, arm, fitted)
@@ -5984,8 +6051,7 @@ def run_g9_prefix_host_stage(
                         **ref_reply,
                     }
                     if mini_role is not None:
-                        after = client.get_settled_stats()
-                        _mini_g9_evidence(plan, arm, "after", after)
+                        after = _wait_mini_g9_evidence(plan, arm, client, mini_role, "after", after_request=True)
                         _validate_mini_g9_after(after, raw_ready)
                     mem_after = audit_bms_memory_ledger(
                         client.get_memory_snapshot(),
@@ -6020,8 +6086,7 @@ def run_g9_prefix_host_stage(
                     **seed_reply,
                 }
                 if mini_role is not None:
-                    after_seed = client.get_settled_stats()
-                    _mini_g9_evidence(plan, arm, "after-seed", after_seed)
+                    after_seed = _wait_mini_g9_evidence(plan, arm, client, mini_role, "after-seed", after_request=True)
                     _validate_mini_g9_after(after_seed, raw_ready)
                 # Step B: Immediate repeat (device prefix hit exactness).
                 device_repeat_reply = client.chat_completion_greedy(

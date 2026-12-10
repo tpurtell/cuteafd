@@ -340,7 +340,7 @@ def test_family_registry_matches_repo_family_keys_sh():
     assert mod.resolve_family_spec("ernie55_flash").kv_key == "MLA_KV_CACHE"
     assert mod.resolve_family_spec("ernie55_flash").default_baseline == "i8"
     # Their serve paths call `prefill_packing.require_unrestricted`: an exact-packing arm never starts.
-    for unrestricted in ("ernie55_flash", "hy4", "hy4_flash"):
+    for unrestricted in ("ernie55_flash", "hy4", "hy4_flash", "inkling2_mini"):
         assert not mod.resolve_family_spec(unrestricted).supports_exact_prefill_packing, unrestricted
     assert mod.resolve_family_spec("kimi_k31").kv_key == "MLA_KV_CACHE"
 
@@ -3932,20 +3932,23 @@ def test_every_stage_stats_check_reads_settled_stats():
     source = SCRIPT.read_text(encoding="utf-8")
     raw = [line.strip() for line in source.splitlines() if "client.get_stats()" in line]
     assert raw == ['raw_ready = client.get_stats()', 'hc_now = client.get_stats().get("host_cache")']
-    # Mini G9 adds fresh READY, cold-reference after-request, and host after-seed
-    # settled reads; the existing before/after and post-eviction reads remain.
+    # Mini G9 has a separate bounded publication-aware poll for fresh READY
+    # and first_request; the original settled reads remain exactly routed.
     settled = [line.strip() for line in source.splitlines() if "client.get_settled_stats()" in line]
     assert settled == [
         "spec_stats_before = client.get_settled_stats()",
         "spec_stats_after = client.get_settled_stats()",
-        "raw_ready = client.get_settled_stats()",
-        "after = client.get_settled_stats()",
         "stats_before = raw_ready if raw_ready is not None else client.get_settled_stats()",
-        "after_seed = client.get_settled_stats()",
         "stats_post_evict = client.get_settled_stats()",
         "stats_after = client.get_settled_stats()",
         "stats_after = client.get_settled_stats()",
     ]
+    assert [line.strip() for line in source.splitlines() if "= _wait_mini_g9_evidence(" in line] == [
+        'raw_ready = _wait_mini_g9_evidence(plan, arm, client, mini_role, "ready", after_request=False)',
+        'after = _wait_mini_g9_evidence(plan, arm, client, mini_role, "after", after_request=True)',
+        'after_seed = _wait_mini_g9_evidence(plan, arm, client, mini_role, "after-seed", after_request=True)',
+    ]
+    assert source.count("wait_mini_g9_snapshot(client.get_stats, record, after_request=after_request)") == 1
 
 
 def test_template_aware_boundaries_move_short_classes_above_the_template_floor():
@@ -4934,7 +4937,7 @@ def mini_g9_contract(tmp_path, mod):
     identity = fixture["expected_role"]
     config = tmp_path / "mini-g9.config"
     config.write_text((ROOT / "examples/configs/inkling2-mini-bms-qual.config").read_text()
-                      + "\nCONCURRENCY=4\nPREFILL_PACKING=exact\nGRAPH_PREWARM=off\n"
+                      + "\nCONCURRENCY=4\nPREFILL_PACKING=unrestricted\nGRAPH_PREWARM=off\n"
                         "MAX_CONTEXT_TOKENS=4096\nPOOL_TOKENS=8192\n"
                       + f"WIP_INSTANCE={identity['wip_instance']}\nINSTANCE=test-mini-g9\n")
     receipt = tmp_path / "role.json"
@@ -4982,6 +4985,9 @@ def test_mini_g9_role_and_arm_scope_fail_closed(tmp_path):
     mod = load_module(launch_report=None)
     plan, _ = mini_g9_contract(tmp_path, mod)
     mod.read_mini_g9_role(plan)
+    assert "PREFILL_PACKING=unrestricted" in plan.g9_arms[0].launch_command
+    assert "PREFILL_PACKING=exact" not in plan.g9_arms[1].launch_command
+    assert mod.parse_config_file(Path(plan.effective_config_path))["PREFILL_PACKING"] == "unrestricted"
     assert "--mini-g9-role-receipt" in plan.lease_command
     assert plan.lease_command[plan.lease_command.index("--mini-g9-role-receipt") + 1] == plan.mini_g9_role_receipt
     for bad in (
@@ -5020,7 +5026,8 @@ def mini_g9_typed_ready(fixture, arm):
     row["provenance"].update(sequences=4, pool_tokens=8192, context_tokens=4096, host_cache_bytes=quota)
     stats["kv_geometry"].update(capacity_tokens=8192, pages=128)
     if quota:
-        stats["host_cache"] = {}
+        stats["host_cache"] = dict.fromkeys(
+            ("device_evictions", "stores_completed", "store_bytes", "restores", "host_hits", "restore_bytes"), 0)
         stats["host_cache_config"] = {"bytes": quota, "chunk_bytes": 256 << 20}
     return stats
 
@@ -5072,7 +5079,7 @@ def test_mini_g9_before_prompt_failure_seals_and_tears_down(tmp_path, monkeypatc
         return 0.0
     monkeypatch.setattr(mod, "_launch_arm", launch)
     class Client:
-        def get_settled_stats(self):
+        def get_stats(self, timeout=30.0):
             # Authentic old READY is not the bounded new G9 arm; must stop before prompt.
             return fixture["ready"]
         def chat_completion_greedy(self, **kw):
@@ -5085,3 +5092,287 @@ def test_mini_g9_before_prompt_failure_seals_and_tears_down(tmp_path, monkeypatc
     assert seen == [plan.g9_arms[0].arm_id, "stop"]
     evidence = Path(plan.output_dir) / f"mini-g9-evidence-{plan.g9_arms[0].arm_id}-ready.json"
     assert evidence.exists() and evidence.name in (Path(plan.output_dir) / "SHA256SUMS").read_text()
+
+
+def mini_g9_typed_after(fixture, arm, requests=1):
+    """Mock-only first_request publication, not a measured G9 row."""
+    from copy import deepcopy
+
+    stats = mini_g9_typed_ready(fixture, arm)
+    stats.update(requests=requests, generated_tokens=requests)
+    stats["memory_reconciliation"]["first_request"] = deepcopy(stats["memory_reconciliation"]["ready"])
+    stats["memory_reconciliation"]["first_request"]["stage"] = "first_request"
+    return stats
+
+
+def test_mini_g9_publication_poll_waits_for_initial_and_first_request(tmp_path):
+    from copy import deepcopy
+
+    mod = load_module(launch_report=None)
+    plan, fixture = mini_g9_contract(tmp_path, mod)
+    arm = plan.g9_arms[1]
+    ready = mini_g9_typed_ready(fixture, arm)
+    after = mini_g9_typed_after(fixture, arm)
+    race = deepcopy(after)
+    race["memory_reconciliation"]["first_request"] = None
+    busy = deepcopy(after)
+    busy["active"] = 1
+    for snapshots, post in (
+        ([None, {"memory_reconciliation": ready["memory_reconciliation"]}, ready], False),
+        ([ready, race, busy, after], True),
+    ):
+        time_s = [0.]
+        recorded = []
+        pending = iter(snapshots)
+        result = mod.wait_mini_g9_snapshot(
+            lambda timeout: next(pending), recorded.append, after_request=post,
+            timeout_s=1., poll_s=.1, clock=lambda: time_s[0],
+            sleep=lambda dt: time_s.__setitem__(0, time_s[0]+dt))
+        assert recorded == snapshots and result == snapshots[-1]
+
+
+@pytest.mark.parametrize("after_request", [False, True])
+def test_mini_g9_poll_timeout_and_malformed_retain_last_raw(tmp_path, after_request):
+    from copy import deepcopy
+
+    mod = load_module(launch_report=None)
+    plan, fixture = mini_g9_contract(tmp_path, mod)
+    arm = plan.g9_arms[0]
+    waiting = mini_g9_typed_after(fixture, arm) if after_request else {}
+    if after_request:
+        waiting["memory_reconciliation"]["first_request"] = None
+    time_s = [0.]
+    recorded = []
+    with pytest.raises(mod.UnsettledStatsError, match="publication not settled"):
+        mod.wait_mini_g9_snapshot(
+            lambda timeout: waiting, recorded.append, after_request=after_request,
+            timeout_s=.3, poll_s=.1, clock=lambda: time_s[0],
+            sleep=lambda dt: time_s.__setitem__(0, time_s[0]+dt))
+    assert recorded and recorded[-1] == waiting and time_s[0] < .3
+    malformed = deepcopy(mini_g9_typed_ready(fixture, arm))
+    malformed["active"] = True
+    recorded.clear()
+    with pytest.raises(mod.UnsettledStatsError, match="malformed scheduler"):
+        mod.wait_mini_g9_snapshot(lambda timeout: malformed, recorded.append,
+                                   after_request=after_request)
+    assert recorded == [malformed]
+
+
+def test_mini_g9_named_memory_and_first_request_invariants(tmp_path):
+    from copy import deepcopy
+
+    mod = load_module(launch_report=None)
+    plan, fixture = mini_g9_contract(tmp_path, mod)
+    arm = plan.g9_arms[1]
+    role = mod.read_mini_g9_role(plan)
+    ready = mini_g9_typed_ready(fixture, arm)
+    fitted = mod.parse_mini_g9_plan(mini_g9_typed_plan(fixture, arm), plan.topology, arm)
+    assert mod.parse_mini_g9_ready(ready, role, arm, fitted)["concurrency"] == 4
+    empty_host = deepcopy(ready)
+    empty_host["host_cache"] = {}
+    with pytest.raises(ValueError, match="host tier"):
+        mod.parse_mini_g9_ready(empty_host, role, arm, fitted)
+
+    row = ready["memory_reconciliation"]["ready"]["devices"][0]
+    mod._validate_mini_g9_memory_row(row)
+    def add_rht(r):
+        r["allocations"].append({"owner": mod.RHT128_SIGN_TABLES_OWNER, "bytes": 1})
+    def missing_seal(r):
+        r["allocations"] = [a for a in r["allocations"] if a["owner"] != mod.KV_BMS_SEAL_LIST_OWNER]
+    def duplicate_launch(r):
+        r["allocations"].append(next(a for a in r["allocations"] if a["owner"] == mod.KV_BMS_LAUNCH_ROWS_OWNER))
+    def drift(r):
+        for key in ("raw_used_bytes", "measured_bytes", "delta_vs_admitted", "delta_vs_measured"):
+            r[key] += 64 << 20
+    for change, reason in (
+        (lambda r: r["owners"].update(other_bytes=1), "reconciliation unavailable"),
+        (add_rht, "RHT128"),
+        (missing_seal, "BMS owner"),
+        (duplicate_launch, "BMS owner"),
+        (lambda r: r["owners"]["reserve"].append(r["owners"]["reserve"][0]), "duplicate named reserve"),
+        (lambda r: r.update(graph_reserve_bytes=1), "arithmetic"),
+        (lambda r: r.update(graph_arena_bytes=1), "arithmetic"),
+        (lambda r: r.update(graph_reserve_slack=1), "arithmetic"),
+        (lambda r: r.update(raw_used_bytes=r["raw_used_bytes"]+1), "arithmetic"),
+        (drift, "arithmetic"),
+    ):
+        bad = deepcopy(row)
+        change(bad)
+        with pytest.raises(ValueError, match=reason):
+            mod._validate_mini_g9_memory_row(bad)
+
+    after = mini_g9_typed_after(fixture, arm)
+    mod._validate_mini_g9_after(after, ready)
+    bad = deepcopy(after)
+    bad["memory_reconciliation"]["schema_version"] = True
+    with pytest.raises(ValueError, match="missing measured"):
+        mod._validate_mini_g9_after(bad, ready)
+    bad = deepcopy(after)
+    bad["memory_reconciliation"]["first_request"]["devices"][0]["provenance"]["source_commit"] = "0"*40
+    with pytest.raises(ValueError, match="first_request provenance"):
+        mod._validate_mini_g9_after(bad, ready)
+    bad = deepcopy(after)
+    drift(bad["memory_reconciliation"]["first_request"]["devices"][0])
+    with pytest.raises(ValueError, match="arithmetic"):
+        mod._validate_mini_g9_after(bad, ready)
+
+
+@pytest.mark.parametrize("failure", [None, "model", "memory", "ready-owners"])
+def test_mini_g9_mock_only_two_arm_wiring_and_sealing(tmp_path, monkeypatch, failure):
+    """Pure mocked client/launch; no socket/server, model, or reference data."""
+    from copy import deepcopy
+
+    mod = load_module(launch_report=None)
+    plan, fixture = mini_g9_contract(tmp_path, mod)
+    state = {"arm": None, "requests": 0, "poll": 0, "after_poll": 0,
+             "fillers": 0, "restored": False}
+    seen = []
+    monkeypatch.setattr(mod, "_read_launch_report_text", lambda arm, **kw: mini_g9_typed_plan(fixture, arm))
+    monkeypatch.setattr(mod, "_verify_mini_container", lambda *args: {"mock-only": True})
+    monkeypatch.setattr(mod, "query_gpu_inventory", lambda **kw: [])
+    def launch(arm, tracker, client, **kw):
+        state.update(arm=arm, requests=0, poll=0, after_poll=0, fillers=0, restored=False)
+        seen.append(("launch", arm.arm_id))
+        tracker.register_stop("mock-stop", arm.stop_command)
+        return 0.0
+    monkeypatch.setattr(mod, "_launch_arm", launch)
+
+    class Client:
+        def snapshot(self):
+            arm, n = state["arm"], state["requests"]
+            stats = mini_g9_typed_after(fixture, arm, n) if n else mini_g9_typed_ready(fixture, arm)
+            if arm.role == "candidate":
+                hc = stats["host_cache"]
+                if state["fillers"] >= 2:
+                    hc.update(device_evictions=1, stores_completed=1, store_bytes=128)
+                if state["restored"]:
+                    hc.update(restores=1, host_hits=1, restore_bytes=128)
+                stats["prefix_cache"] = {"pages":128, "pages_free":127, "pages_retained":1,
+                                         "mark_family":True, "entries_prompt":1, "entries_turn":0,
+                                         "marks_in_use":1, "marks_on_host":0}
+            return stats
+        def get_stats(self, timeout=30.0):
+            stats = self.snapshot()
+            if state["requests"] == 0:
+                state["poll"] += 1
+                if state["poll"] == 1:
+                    return None
+                if state["poll"] == 2:
+                    return {"memory_reconciliation": stats["memory_reconciliation"]}
+            elif state["requests"] == 1 and state["after_poll"] == 0:
+                state["after_poll"] += 1
+                stats["memory_reconciliation"]["first_request"] = None
+            return stats
+        def get_settled_stats(self):
+            return self.snapshot()
+        def get_model_id(self):
+            return "wrong" if failure == "model" else plan.topology.model_id
+        def get_memory_snapshot(self):
+            stats = self.snapshot()
+            if failure == "memory":
+                stats["memory_reconciliation"]["ready"]["devices"][0]["owners"]["other_bytes"] = 1
+            return stats
+        def chat_completion_greedy(self, *, model, messages, max_tokens):
+            assert state["poll"] >= 3 and model == plan.topology.model_id
+            if state["requests"] > 0:
+                assert state["after_poll"] == 1  # waited through first_request null
+            state["requests"] += 1
+            txt = messages[0]["content"]
+            filler = txt.startswith("[g9-bms-filler-")
+            if filler:
+                state["fillers"] += 1
+            elif state["fillers"]:
+                state["restored"] = True
+            seen.append(("prompt", state["arm"].arm_id, filler))
+            return {"content":"mock-only constant", "finish_reason":"stop", "completion_tokens":1,
+                    "prompt_tokens":256, "prompt_cache_hit_tokens":64 if not filler and state["requests"]>1 else 0}
+    if failure == "ready-owners":
+        audit = mod.audit_bms_memory_ledger
+        def rejected(*args, **kwargs):
+            r = audit(*args, **kwargs)
+            return {**r, "ok": False}
+        monkeypatch.setattr(mod, "audit_bms_memory_ledger", rejected)
+    def stop(cmd, **kw):
+        seen.append(("stop", state["arm"].arm_id))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+    result = mod.run_qualification(plan, http_client=Client(), run_subprocess=stop)
+    out = Path(plan.output_dir)
+    sums = (out/"SHA256SUMS").read_text()
+    if failure:
+        assert result["overall_verdict"] == "FAIL"
+        assert not any(x[0]=="prompt" for x in seen)
+        assert len([x for x in seen if x[0]=="stop"]) == 1
+        assert f"mini-g9-evidence-{plan.g9_arms[0].arm_id}-ready.json" in sums
+        return
+    assert result["overall_verdict"] == "PASS"
+    stage = result["stages"]["g9-prefix-host"]
+    assert stage["verdict"] == "PASS" and stage["teardown_ok"]
+    a, b = plan.g9_arms
+    assert [x for x in seen if x[0]=="launch"] == [("launch", a.arm_id), ("launch", b.arm_id)]
+    assert len([x for x in seen if x[0]=="stop"]) == 2
+    assert len([x for x in seen if x[0]=="prompt"]) == 6  # cold+seed+repeat+2 fillers+restore
+    host = stage["arms"][b.arm_id]
+    assert host["eviction"]["admitted_pool_tokens"] == 8192
+    assert host["eviction"]["target_tokens"] == 10240
+    assert host["eviction"]["fillers"] == 2 and host["host_tier"]["exercised"]
+    assert host["host_cache"]["post_evict_restores"] == 1
+    for arm, kinds in ((a, ("plan","ready","container","ready-owners","after")),
+                       (b, ("plan","ready","container","ready-owners","after-seed","post-evict","after"))):
+        for kind in kinds:
+            name = f"mini-g9-evidence-{arm.arm_id}-{kind}.json"
+            assert (out/name).is_file() and name in sums
+
+
+@pytest.mark.parametrize("phase", ["ready", "after"])
+def test_mini_g9_mock_timeout_seals_last_publication_before_cleanup(tmp_path, monkeypatch, phase):
+    """A publication timeout is a sealed red; no actual serving or reference."""
+    mod = load_module(launch_report=None)
+    plan, fixture = mini_g9_contract(tmp_path, mod)
+    state = {"requests": 0, "stops": 0}
+    arm = plan.g9_arms[0]
+    monkeypatch.setattr(mod, "_read_launch_report_text", lambda a, **kw: mini_g9_typed_plan(fixture, a))
+    monkeypatch.setattr(mod, "_verify_mini_container", lambda *args: {"mock-only": True})
+    monkeypatch.setattr(mod, "query_gpu_inventory", lambda **kw: [])
+    def launch(a, tracker, client, **kw):
+        assert a == arm
+        tracker.register_stop("mock-stop", a.stop_command)
+        return 0.0
+    monkeypatch.setattr(mod, "_launch_arm", launch)
+    real_wait = mod.wait_mini_g9_snapshot
+    def bounded(fetch, record, *, after_request):
+        now = [0.]
+        return real_wait(fetch, record, after_request=after_request, timeout_s=.2, poll_s=.05,
+                         clock=lambda: now[0], sleep=lambda dt: now.__setitem__(0, now[0]+dt))
+    monkeypatch.setattr(mod, "wait_mini_g9_snapshot", bounded)
+
+    class Client:
+        def get_stats(self, timeout=30.0):
+            if phase == "ready":
+                return None
+            if state["requests"]:
+                r = mini_g9_typed_after(fixture, arm)
+                r["memory_reconciliation"]["first_request"] = None
+                return r
+            return mini_g9_typed_ready(fixture, arm)
+        def get_model_id(self):
+            return plan.topology.model_id
+        def get_memory_snapshot(self):
+            return mini_g9_typed_ready(fixture, arm)
+        def chat_completion_greedy(self, **kw):
+            assert phase == "after" and state["requests"] == 0
+            state["requests"] += 1
+            return {"content": "mock-only", "finish_reason": "stop", "completion_tokens": 1}
+    def stop(cmd, **kw):
+        state["stops"] += 1
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+    r = mod.run_qualification(plan, http_client=Client(), run_subprocess=stop)
+    assert r["overall_verdict"] == "FAIL" and state["stops"] == 1
+    assert state["requests"] == (1 if phase == "after" else 0)
+    out = Path(plan.output_dir)
+    file = f"mini-g9-evidence-{arm.arm_id}-{phase}.json"
+    raw = json.loads((out/file).read_text())
+    assert file in (out/"SHA256SUMS").read_text()
+    if phase == "ready":
+        assert raw["stats"] is None
+    else:
+        assert raw["requests"] == 1 and raw["memory_reconciliation"]["first_request"] is None
