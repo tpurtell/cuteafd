@@ -834,6 +834,7 @@ def render_markdown_report(
     intake_reports: dict[str, dict],
     overall_verdict: dict | None = None,
     cleanup_failures: Sequence[dict] | None = None,
+    startup_error: str | None = None,
 ) -> str:
     overall = (
         overall_verdict
@@ -847,10 +848,17 @@ def render_markdown_report(
         f"- **Mode**: `{plan.mode}` (`format={plan.wire_format}`, `layers={plan.layers}`, `tokens={plan.tokens}`, `unit_rows={plan.unit_rows}`, `waves_in_flight={plan.waves_in_flight}`, `ring_depth={plan.ring_depth}`)",
         f"- **Stop / Re-Plan Bar**: `reply_ingest_gb_s > {plan.threshold_gb_s:.1f} GB/s` (RFC #574 §4.1B)",
         f"- **Overall Verdict**: `{overall['verdict']}` — {overall['reason']}",
-        "",
-        "| Intake | Median Wall (s) | Reply Ingest (GB/s) | Total TX+RX Wire (GB/s) | Wire Ceiling (tok/s) | Byte Accounting | Verdict |",
-        "|---|---:|---:|---:|---:|---|---|",
     ]
+    if startup_error:
+        first_line = startup_error.splitlines()[0]
+        lines.append(f"- **Startup Error**: {first_line}")
+    lines.extend(
+        [
+            "",
+            "| Intake | Median Wall (s) | Reply Ingest (GB/s) | Total TX+RX Wire (GB/s) | Wire Ceiling (tok/s) | Byte Accounting | Verdict |",
+            "|---|---:|---:|---:|---:|---|---|",
+        ]
+    )
     for intake, rep in intake_reports.items():
         if _is_failed_intake(rep):
             rc = rep.get("returncode")
@@ -983,7 +991,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             with coord_log.open("wb") as log_fp:
                 subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=log_fp, check=True)
-            intake_reports["host"] = json.loads(json_path.read_text(encoding="utf-8"))
+            parsed = json.loads(json_path.read_text(encoding="utf-8"))
+            if not isinstance(parsed, dict):
+                raise ValueError(
+                    f"expected JSON object in {json_path.name}, got {type(parsed).__name__}"
+                )
+            intake_reports["host"] = parsed
         except subprocess.CalledProcessError as exc:
             stderr_tail = _read_stderr_tail(coord_log, exc.stderr)
             intake_reports["host"] = make_failed_intake_report(
@@ -997,7 +1010,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"warning: mock-loopback failed with rc={exc.returncode}",
                 file=sys.stderr,
             )
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError, RuntimeError) as exc:
             stderr_tail = _read_stderr_tail(coord_log)
             intake_reports["host"] = make_failed_intake_report(
                 intake="host",
@@ -1032,64 +1045,91 @@ def main(argv: Sequence[str] | None = None) -> int:
     intake_reports = {}
     cleanup_failures: list[dict[str, object]] = []
     produced_files: list[Path] = [plan_path]
+    startup_error: str | None = None
     try:
         spark_log_map: dict[str, Path] = {}
-        for target in plan.targets:
-            log_path = out_dir / f"spark-rank{target.rank}-{target.host}.log"
-            spark_log_map[target.host] = log_path
-            produced_files.append(log_path)
-            log_fp = log_path.open("wb")
-            spark_procs[target.host] = subprocess.Popen(
-                plan.spark_commands[target.host],
-                stdin=subprocess.DEVNULL,
-                stdout=log_fp,
-                stderr=subprocess.STDOUT,
-            )
-            log_fp.close()
+        failed_target: SparkTarget | None = None
+        try:
+            for target in plan.targets:
+                failed_target = target
+                log_path = out_dir / f"spark-rank{target.rank}-{target.host}.log"
+                spark_log_map[target.host] = log_path
+                produced_files.append(log_path)
+                with log_path.open("wb") as log_fp:
+                    spark_procs[target.host] = subprocess.Popen(
+                        plan.spark_commands[target.host],
+                        stdin=subprocess.DEVNULL,
+                        stdout=log_fp,
+                        stderr=subprocess.STDOUT,
+                    )
 
-        for target in plan.targets:
-            wait_for_spark_listener(
-                target,
-                proc=spark_procs[target.host],
-                log_path=spark_log_map[target.host],
-            )
-
-        for intake in plan.intakes:
-            cmd = plan.coordinator_commands[intake]
-            json_path = out_dir / f"replay-{intake}.json"
-            coord_log = out_dir / f"coordinator-{intake}.log"
-            json_path.unlink(missing_ok=True)
-            produced_files.extend([json_path, coord_log])
-            try:
-                with coord_log.open("wb") as log_fp:
-                    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=log_fp, check=True)
-                intake_reports[intake] = json.loads(json_path.read_text(encoding="utf-8"))
-            except subprocess.CalledProcessError as exc:
-                stderr_tail = _read_stderr_tail(coord_log, exc.stderr)
+            for target in plan.targets:
+                failed_target = target
+                wait_for_spark_listener(
+                    target,
+                    proc=spark_procs[target.host],
+                    log_path=spark_log_map[target.host],
+                )
+            failed_target = None
+        except (RuntimeError, OSError) as exc:
+            startup_error = str(exc)
+            failed_host = failed_target.host if failed_target is not None else None
+            failed_log = spark_log_map.get(failed_host) if failed_host is not None else None
+            failed_proc = spark_procs.get(failed_host) if failed_host is not None else None
+            failed_rc = failed_proc.poll() if failed_proc is not None else None
+            stderr_tail = _read_stderr_tail(failed_log)
+            print(f"warning: Spark fleet startup failed: {startup_error}", file=sys.stderr)
+            for intake in plan.intakes:
                 intake_reports[intake] = make_failed_intake_report(
                     intake=intake,
-                    returncode=exc.returncode,
+                    returncode=failed_rc,
                     stderr_tail=stderr_tail,
-                    error=f"exit code {exc.returncode}",
+                    error=startup_error,
                     threshold_gb_s=plan.threshold_gb_s,
                 )
-                print(
-                    f"warning: intake `{intake}` failed with rc={exc.returncode}; continuing remaining intakes",
-                    file=sys.stderr,
-                )
-            except (OSError, json.JSONDecodeError) as exc:
-                stderr_tail = _read_stderr_tail(coord_log)
-                intake_reports[intake] = make_failed_intake_report(
-                    intake=intake,
-                    returncode=None,
-                    stderr_tail=stderr_tail,
-                    error=str(exc),
-                    threshold_gb_s=plan.threshold_gb_s,
-                )
-                print(
-                    f"warning: intake `{intake}` failed to produce a valid report ({exc}); continuing remaining intakes",
-                    file=sys.stderr,
-                )
+
+        if startup_error is None:
+            for intake in plan.intakes:
+                cmd = plan.coordinator_commands[intake]
+                json_path = out_dir / f"replay-{intake}.json"
+                coord_log = out_dir / f"coordinator-{intake}.log"
+                json_path.unlink(missing_ok=True)
+                produced_files.extend([json_path, coord_log])
+                try:
+                    with coord_log.open("wb") as log_fp:
+                        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=log_fp, check=True)
+                    parsed = json.loads(json_path.read_text(encoding="utf-8"))
+                    if not isinstance(parsed, dict):
+                        raise ValueError(
+                            f"expected JSON object in {json_path.name}, got {type(parsed).__name__}"
+                        )
+                    intake_reports[intake] = parsed
+                except subprocess.CalledProcessError as exc:
+                    stderr_tail = _read_stderr_tail(coord_log, exc.stderr)
+                    intake_reports[intake] = make_failed_intake_report(
+                        intake=intake,
+                        returncode=exc.returncode,
+                        stderr_tail=stderr_tail,
+                        error=f"exit code {exc.returncode}",
+                        threshold_gb_s=plan.threshold_gb_s,
+                    )
+                    print(
+                        f"warning: intake `{intake}` failed with rc={exc.returncode}; continuing remaining intakes",
+                        file=sys.stderr,
+                    )
+                except (OSError, ValueError, RuntimeError) as exc:
+                    stderr_tail = _read_stderr_tail(coord_log)
+                    intake_reports[intake] = make_failed_intake_report(
+                        intake=intake,
+                        returncode=None,
+                        stderr_tail=stderr_tail,
+                        error=str(exc),
+                        threshold_gb_s=plan.threshold_gb_s,
+                    )
+                    print(
+                        f"warning: intake `{intake}` failed to produce a valid report ({exc}); continuing remaining intakes",
+                        file=sys.stderr,
+                    )
     finally:
         for host, cleanup_cmd in plan.spark_cleanup_commands.items():
             try:
@@ -1136,8 +1176,35 @@ def main(argv: Sequence[str] | None = None) -> int:
             try:
                 proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
+                try:
+                    proc.kill()
+                except OSError as exc:
+                    failure = {
+                        "host": host,
+                        "kind": "local_ssh_kill_error",
+                        "returncode": proc.returncode,
+                        "error": f"local SSH launcher for {host} did not exit within 10s after cleanup and kill failed: {exc}",
+                        "stderr_tail": "",
+                    }
+                    cleanup_failures.append(failure)
+                    print(f"warning: {failure['error']}", file=sys.stderr)
+                    continue
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    failure = {
+                        "host": host,
+                        "kind": "local_ssh_kill_timeout",
+                        "returncode": proc.returncode,
+                        "error": (
+                            f"local SSH launcher for {host} did not exit within 10s after cleanup "
+                            f"and is still alive 5s after kill"
+                        ),
+                        "stderr_tail": "",
+                    }
+                    cleanup_failures.append(failure)
+                    print(f"warning: {failure['error']}", file=sys.stderr)
+                    continue
                 failure = {
                     "host": host,
                     "kind": "local_ssh_kill",
@@ -1151,32 +1218,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     overall = evaluate_overall_verdict(plan, intake_reports)
     results_path = out_dir / "results.json"
     report_path = out_dir / "REPORT.md"
-    results_path.write_text(
-        json.dumps(
-            {
-                "plan": asdict(plan),
-                "overall_verdict": overall,
-                "intakes": intake_reports,
-                "cleanup_failures": cleanup_failures,
-            },
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
-    )
+    summary: dict[str, object] = {
+        "plan": asdict(plan),
+        "overall_verdict": overall,
+        "intakes": intake_reports,
+        "cleanup_failures": cleanup_failures,
+    }
+    if startup_error is not None:
+        summary["status"] = "failed"
+        summary["gate_eligible"] = False
+        summary["error"] = startup_error
+    results_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     report_path.write_text(
         render_markdown_report(
             plan,
             intake_reports,
             overall,
             cleanup_failures=cleanup_failures,
+            startup_error=startup_error,
         ),
         encoding="utf-8",
     )
     produced_files.extend([results_path, report_path])
     write_sha256sums(out_dir, produced_files)
     print(report_path.read_text(encoding="utf-8"))
-    if overall["verdict"] == VERDICT_STOP and not args.allow_stop_exit_0:
+    if startup_error is not None or (
+        overall["verdict"] == VERDICT_STOP and not args.allow_stop_exit_0
+    ):
         return 3
     return 0
 
