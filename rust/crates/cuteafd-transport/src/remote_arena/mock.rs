@@ -1818,16 +1818,23 @@ VmFlags: rd wr mr mw me ac sd hg\n",
     fn fail_and_drain_emits_structured_drain_ms_telemetry_and_preserves_408_ordering() {
         struct CaptureWriter {
             buf: Arc<Mutex<Vec<u8>>>,
+            scanned: Arc<Mutex<usize>>,
             trace: Option<Arc<Mutex<Vec<String>>>>,
         }
         impl std::io::Write for CaptureWriter {
             fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.buf.lock().unwrap().extend_from_slice(bytes);
+                let mut buf = self.buf.lock().unwrap();
+                buf.extend_from_slice(bytes);
                 if let Some(trace) = &self.trace {
-                    if let Ok(text) = std::str::from_utf8(bytes) {
-                        if text.contains("RemoteArena terminal failure drain complete") {
-                            trace.lock().unwrap().push("drain_log_emitted".into());
+                    let mut scanned = self.scanned.lock().unwrap();
+                    while let Some(rel_nl) = buf[*scanned..].iter().position(|&b| b == b'\n') {
+                        let line_end = *scanned + rel_nl;
+                        if let Ok(line) = std::str::from_utf8(&buf[*scanned..line_end]) {
+                            if line.contains("RemoteArena terminal failure drain complete") {
+                                trace.lock().unwrap().push("drain_log_emitted".into());
+                            }
                         }
+                        *scanned = line_end + 1;
                     }
                 }
                 Ok(bytes.len())
@@ -1924,12 +1931,15 @@ VmFlags: rd wr mr mw me ac sd hg\n",
                 .unwrap();
 
             let captured = Arc::new(Mutex::new(Vec::new()));
+            let scanned = Arc::new(Mutex::new(0usize));
             let buf_for_writer = Arc::clone(&captured);
+            let scanned_for_writer = Arc::clone(&scanned);
             let trace_for_writer = Arc::clone(&trace);
             let subscriber = tracing_subscriber::fmt()
                 .with_ansi(false)
                 .with_writer(move || CaptureWriter {
                     buf: Arc::clone(&buf_for_writer),
+                    scanned: Arc::clone(&scanned_for_writer),
                     trace: Some(Arc::clone(&trace_for_writer)),
                 })
                 .finish();
@@ -2005,11 +2015,14 @@ VmFlags: rd wr mr mw me ac sd hg\n",
             .unwrap();
 
             let captured = Arc::new(Mutex::new(Vec::new()));
+            let scanned = Arc::new(Mutex::new(0usize));
             let buf_for_writer = Arc::clone(&captured);
+            let scanned_for_writer = Arc::clone(&scanned);
             let subscriber = tracing_subscriber::fmt()
                 .with_ansi(true)
                 .with_writer(move || CaptureWriter {
                     buf: Arc::clone(&buf_for_writer),
+                    scanned: Arc::clone(&scanned_for_writer),
                     trace: None,
                 })
                 .finish();
@@ -2062,11 +2075,14 @@ VmFlags: rd wr mr mw me ac sd hg\n",
             .unwrap();
 
             let captured = Arc::new(Mutex::new(Vec::new()));
+            let scanned = Arc::new(Mutex::new(0usize));
             let buf_for_writer = Arc::clone(&captured);
+            let scanned_for_writer = Arc::clone(&scanned);
             let subscriber = tracing_subscriber::fmt()
                 .with_ansi(false)
                 .with_writer(move || CaptureWriter {
                     buf: Arc::clone(&buf_for_writer),
+                    scanned: Arc::clone(&scanned_for_writer),
                     trace: None,
                 })
                 .finish();
