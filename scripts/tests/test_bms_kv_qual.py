@@ -1241,7 +1241,7 @@ def test_end_to_end_mocked_four_stage_run_with_sealed_artifacts_and_zero_api_key
                 with state.lock:
                     state.active_is_bms = "GQA_KV_CACHE=i4m" in joined
                     state.active_kv_format = "i4m" if state.active_is_bms else "i8"
-                    state.active_speculator = "auto" if "SPECULATOR=auto" in joined else "off"
+                    state.active_speculator = "dflash2" if "SPECULATOR=dflash2" in joined else "off"
                 return subprocess.CompletedProcess(cmd_list, 0, "started\n", "")
             if cmd_list[0].endswith("stop.sh"):
                 return subprocess.CompletedProcess(cmd_list, 0, "stopped\n", "")
@@ -1653,9 +1653,9 @@ def test_g8_spec_vs_decode_divergence_fails_g8_verdict(tmp_path: Path):
                         )
                 with state.lock:
                     state.active_is_bms = True
-                    state.active_speculator = "auto" if "SPECULATOR=auto" in joined else "off"
+                    state.active_speculator = "dflash2" if "SPECULATOR=dflash2" in joined else "off"
                     # Force divergence ONLY when the speculator arm runs.
-                    state.g11_diverge_text = "SPECULATOR=auto" in joined
+                    state.g11_diverge_text = "SPECULATOR=dflash2" in joined
                 return subprocess.CompletedProcess(cmd_list, 0, "started\n", "")
             return subprocess.CompletedProcess(cmd_list, 0, "", "")
 
@@ -2658,7 +2658,7 @@ def test_i8_g8_spec_decode_parity_empty_off_inactive_and_active(tmp_path: Path):
                         )
                 with state.lock:
                     state.active_is_bms = True
-                    state.active_speculator = "auto" if "SPECULATOR=auto" in joined else "off"
+                    state.active_speculator = "dflash2" if "SPECULATOR=dflash2" in joined else "off"
                 return subprocess.CompletedProcess(cmd_list, 0, "started\n", "")
             return subprocess.CompletedProcess(cmd_list, 0, "", "")
 
@@ -4812,3 +4812,101 @@ def test_mini_g8_mock_flow_requires_four_ready_receipts_and_exact_widths(tmp_pat
                     for width in ([1, 4, 16, 64] if a.role == "decode_ref" else [1])]
     assert len(list(Path(plan.output_dir).glob("mini-g8-evidence-*-ready.json"))) == 4
     assert all(r["matched"] for r in (c["placement"] for c in result["spec_checks"]))
+
+
+@pytest.mark.parametrize("family", ["minimax_m3", "mimo_v2", "glm5"])
+def test_g9_chunk1_ref_preserves_hostcache_prefill_waves(tmp_path: Path, family: str):
+    """#493: G9 chunk1-ref must NOT inject PREFILL_WAVES=1 on wave-capable families, so its
+    prefill unit_rows and workspace match the hostcache arm (avoiding chunk-boundary and
+    onboard_layers shifts on Spark families)."""
+    mod = load_module(launch_report=None)
+    assert mod.FAMILY_REGISTRY[family].supports_prefill_waves
+    cfg = write_sample_config(tmp_path, model_id=f"org/{family}-Test", spark_count=4, rtx_gpus=2)
+    args = mod.build_parser().parse_args([
+        "--family", family, "--config", str(cfg), "--wip", "agy-g9waves",
+        "--stages", "g9-prefix-host", "--nonce-seed", "g9-waves",
+        "--output-dir", str(tmp_path / "out"),
+    ])
+    plan = mod.build_bms_qual_plan(args, session_id="g9-waves", env={}, repo_root=ROOT)
+
+    def sets(arm):
+        cmd = arm.launch_command
+        return [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "--set"]
+
+    ref_arms = [a for a in plan.g9_arms if a.role == "chunk1_ref"]
+    hc_arms = [a for a in plan.g9_arms if a.role == "candidate"]
+    assert ref_arms and len(ref_arms) == len(hc_arms)
+    for ref_arm, hc_arm in zip(ref_arms, hc_arms):
+        ref_sets = sets(ref_arm)
+        hc_sets = sets(hc_arm)
+        assert not any(s.startswith("PREFILL_WAVES=") for s in ref_sets), (
+            f"{family} {ref_arm.arm_id} unexpectedly overrode PREFILL_WAVES: {ref_sets}"
+        )
+        assert not any(s.startswith("PREFILL_WAVES=") for s in hc_sets), (
+            f"{family} {hc_arm.arm_id} unexpectedly overrode PREFILL_WAVES: {hc_sets}"
+        )
+        assert {"SPECULATOR=off", "PREFIX_CACHE_ENTRIES=0", "HOST_CACHE_BYTES=0"} <= set(ref_sets)
+
+
+def test_every_family_default_g8_speculator_is_accepted_by_run_family_sh(tmp_path: Path):
+    """#493 / #10007: every FamilyKvSpec.default_g8_speculator must be accepted by
+    scripts/launch/run-family.sh (in particular, families that reject `SPECULATOR=auto`
+    such as mimo_v2, muse_spark, glm5, mistral_large4, and glm5_flash must declare their
+    concrete speculator rather than `auto`)."""
+    mod = load_module(launch_report=None)
+    run_family_sh = (ROOT / "scripts/launch/run-family.sh").read_text(encoding="utf-8")
+
+    # Parse accepted `$family:$speculator` pairs from run-family.sh's case guard, plus families
+    # that normalize `SPECULATOR=auto` before that guard (lines 1939-1967) or handle mistral_large4.
+    case_block = run_family_sh.split('case "$family:$speculator" in', 1)[1].split("esac", 1)[0]
+    accepted_pairs: set[str] = set()
+    for line in case_block.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or stripped.startswith("*)"):
+            continue
+        pattern = stripped.split(")", 1)[0]
+        for token in pattern.split("|"):
+            tok = token.strip()
+            if ":" in tok:
+                accepted_pairs.add(tok)
+
+    # Families whose `run-family.sh` accepts `SPECULATOR=auto` explicitly (either normalizing
+    # `auto` before the case guard or forwarding `kimi_requested_speculator` to `cuteafd plan`).
+    auto_normalizing_families = {
+        "minimax_m3", "inkling2", "inkling2_mini", "ernie55_flash", "ergo", "lfm3",
+        "qwen4", "qwen4_moe", "hy4", "hy4_flash", "kimi_k3",
+    }
+    for name, spec in sorted(mod.FAMILY_REGISTRY.items()):
+        val = spec.default_g8_speculator
+        assert val, f"{name}: default_g8_speculator must be non-empty"
+        if spec.checkpoint_family == "mistral_large4":
+            assert val in ("dspark", "off"), f"mistral_large4 rejects SPECULATOR={val}"
+            continue
+        if val == "off":
+            assert "*:off" in accepted_pairs
+            continue
+        if val == "auto":
+            assert spec.canonical_family in auto_normalizing_families, (
+                f"{name} (canonical {spec.canonical_family}) uses default_g8_speculator='auto', "
+                "which scripts/launch/run-family.sh rejects with exit 2"
+            )
+            continue
+        pair = f"{spec.canonical_family}:{val}"
+        assert pair in accepted_pairs, (
+            f"{name}: default_g8_speculator={val!r} ({pair}) is not accepted by run-family.sh"
+        )
+
+    # Specifically verify MiMo-V2.6 G8 spec arm passes SPECULATOR=dflash2 (not SPECULATOR=auto).
+    cfg = write_sample_config(tmp_path, model_id="org/MiMo-V2.6-Flash-Test", spark_count=4, rtx_gpus=2)
+    args = mod.build_parser().parse_args([
+        "--family", "mimo_v2", "--config", str(cfg), "--wip", "agy-mimo-g8",
+        "--stages", "g8-invariance", "--nonce-seed", "mimo-g8", "--output-dir", str(tmp_path / "out"),
+    ])
+    plan = mod.build_bms_qual_plan(args, session_id="mimo-g8", env={}, repo_root=ROOT)
+    spec_arms = [a for a in plan.g8_arms if a.role == "spec_cand"]
+    assert spec_arms and all(a.speculator == "dflash2" for a in spec_arms)
+    for arm in spec_arms:
+        joined = " ".join(arm.launch_command)
+        assert "SPECULATOR=dflash2" in joined and "SPECULATOR=auto" not in joined
+
+

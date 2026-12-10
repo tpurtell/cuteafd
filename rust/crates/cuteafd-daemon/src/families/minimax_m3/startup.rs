@@ -213,6 +213,7 @@ pub(crate) fn load<'a>(library: &'a Arc<cuteafd_ffi::NativeLibrary>, programs: &
         prefill: options.prefill, decode_rows: decode_cap, context_tokens: options.context_tokens, pool_tokens: options.pool_tokens,
         sequences: options.sequences, host, host_cache_bytes,
         prefix_entries: options.prefix.prefix_cache_entries as u64,
+        prefix_mark_budget: options.prefix.prefix_cache_mark_mib as u64 * (1 << 20),
         drafter: if options.draft { Some(cuteafd_loader::formats::block_dspark::NativeDsparkLayout::new_with_decode_rows(
             &checkpoint.snapshot.join("dspark"),options.sequences as usize,options.prefill.rows as usize,
             options.prefill.waves as usize,library.sm_count()? as usize,options.prefix.prefix_cache_entries,

@@ -330,7 +330,7 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         swa_key="SWA_KV_CACHE",
         swa_default="i8",
         draft_key="DRAFT_KV_CACHE",
-        default_g8_speculator="auto",
+        default_g8_speculator="dflash2",
         reuse_rule="exact",
         golden_family="muse",
     ),
@@ -388,7 +388,7 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         swa_key="SWA_KV_CACHE",
         swa_default="i8",
         draft_key="DRAFT_KV_CACHE",
-        default_g8_speculator="auto",
+        default_g8_speculator="dflash2",
         reuse_rule="exact",
         golden_family="mimo",
     ),
@@ -461,7 +461,7 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         supported_bms=("i4m", "i4m:i8"),
         rotated_refusal_formats=("i4mr",),
         draft_key="DRAFT_KV_CACHE",
-        default_g8_speculator="auto",
+        default_g8_speculator="dflash2",
         reuse_rule="paged(64)",
         golden_family="glm",
         decode_rows_refusal_patterns=(
@@ -483,7 +483,7 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         supported_bms=("i4m", "i4m:i8"),
         rotated_refusal_formats=("i4mr",),
         draft_key="DRAFT_KV_CACHE",
-        default_g8_speculator="auto",
+        default_g8_speculator="dspark",
         reuse_rule="paged(64)",
         golden_family="glm",
         decode_rows_refusal_patterns=(
@@ -505,7 +505,7 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         rotated_refusal_formats=("i4mr",),
         draft_key="DRAFT_KV_CACHE",
         nope=True,
-        default_g8_speculator="auto",
+        default_g8_speculator="dflash2",
         reuse_rule="exact",
         golden_family="glmf",
         decode_rows_refusal_patterns=(
@@ -2212,8 +2212,10 @@ def build_bms_qual_plan(
                     ("HOST_CACHE_BYTES", "0"),
                     ("PREFILL_PACKING", "exact" if spec.supports_exact_prefill_packing else "unrestricted"),
                 ]
-                if spec.supports_prefill_waves:
-                    ref_pairs.append(("PREFILL_WAVES", "1"))
+                # Keep the cache arm's PREFILL_WAVES (do not force PREFILL_WAVES=1): on Spark
+                # families, forcing PREFILL_WAVES=1 changes prefill unit_rows (4096 vs 2752) and
+                # shifts prefill workspace (~2.82 GiB), which can diverge prefill chunking or
+                # onboard_layers vs the hostcache arm (#493).
                 # The reference keeps the cache arm's pool and context caps: the pool size decides
                 # how many expert layers the plan onboards onto the RTX (#421 Hy4: 0 uncapped vs
                 # 11 at 262144), and that placement changes the expert numerics.

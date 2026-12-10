@@ -24,8 +24,9 @@ const DECLARATIONS: &[(&str, &str)] = &[
     ("families/inkling2_mini/cache.rs", "OpenPageRows::of(self.bank.layout.kv_format.bms_layout().is_some(), true)"),
     ("families/lfm3/prefix.rs", "OpenPageRows::of(first.layout.bms.is_some(), true)"),
     ("families/mimo_v2/prefix.rs", "OpenPageRows::of(self.engine.bms.is_some(), true)"),
-    // Only a drafter's exact marks carry the open pages.
-    ("families/minimax_m3/prefix.rs", "OpenPageRows::of(bms, draft.is_some())"),
+    // Drafter or standalone BMS marks carry every rank's open-page segment (`copy_open_pages`),
+    // whenever admission gave the cache mark slots (#493).
+    ("families/minimax_m3/prefix.rs", "OpenPageRows::of(bms, mark_slots > 0)"),
     ("families/muse_spark/prefix.rs", "OpenPageRows::of(self.bms, true)"),
     ("families/qwen3_5/prefix.rs", "OpenPageRows::of(target.kv_format.bms_layout().is_some(), true)"),
     ("families/qwen4/prefix.rs", "OpenPageRows::of(self.engine.kv_format.bms_layout().is_some(), true)"),

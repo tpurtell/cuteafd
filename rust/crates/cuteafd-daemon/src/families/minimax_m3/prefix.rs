@@ -10,10 +10,10 @@ use cuteafd_hostcache::copy::DeviceRange;
 use std::rc::Rc;
 use crate::shared::bms_kernels::copy_open_page;
 
-/// One exact mark: the drafter's window (`draft` bytes) then, under BMS, every rank's open-page
-/// segment in rank order; paged snapshots (`exact` false) carry no segment.
-fn mark_bytes(draft: usize, banks: &[Rc<PageBank<'_>>], exact: bool) -> Result<usize> {
-    if !exact { return Ok(draft); }
+/// One positional mark: the drafter's window (`draft` bytes, 0 without a drafter) then, under
+/// BMS with mark slots, every rank's open-page segment in rank order.
+fn mark_bytes(draft: usize, banks: &[Rc<PageBank<'_>>], carried: bool) -> Result<usize> {
+    if !carried { return Ok(draft); }
     banks.iter().filter_map(|bank| bank.bms.as_ref()).try_fold(draft, |bytes, bms| {
         // The host geometry's layout (HostCacheGeometry::with_bms_marks); the segments
         // follow the window unpadded, as mark_segments lists them.
@@ -33,6 +33,8 @@ struct Inner<'a> {
     layout: FamilyLayout,
     identity: cuteafd_core::PrefixIdentity,
     draft: Option<Rc<DraftPrefix<'a>>>,
+    /// Positional mark slots (drafter windows and/or standalone BMS open-page segments).
+    mark_slots: usize,
     /// BMS pages: the open page rewrites when it seals (RFC C6).
     bms: bool,
 }
@@ -129,11 +131,15 @@ impl<'a> MiniMaxPrefix<'a> {
             && std::ptr::eq(residual_scratch.device.library, library),
             "MiniMax host-tail scratch differs from rank zero");
         let bms = first.layout.kv_layout.bms().is_some();
+        let bms_marks = first.bms.as_ref().map_or(0, |owners| owners.plan.marks as usize);
         ensure!(banks.iter().all(|bank| bank.bms.is_some() == bms
-            && bank.bms.as_ref().is_none_or(|owners| (owners.plan.marks as usize) == draft.as_ref().map_or(0, |draft| draft.slots))),
-            "MiniMax BMS mark segments differ from the exact marks");
-        let layout = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(bms, draft.is_some()), page_rows: PAGE_ROWS, pages: first.layout.pool_pages as usize,
-            page_bytes, mark_bytes: mark_bytes(draft.as_ref().map_or(0, |draft| draft.marks.mark_bytes()), &banks, draft.is_some())?,
+            && bank.bms.as_ref().is_none_or(|owners| owners.plan.marks as usize == bms_marks)),
+            "MiniMax BMS mark segments differ across ranks");
+        ensure!(!bms || draft.as_ref().is_none_or(|draft| bms_marks == draft.slots),
+            "MiniMax BMS mark segments differ from the drafter marks");
+        let mark_slots = draft.as_ref().map_or(bms_marks, |draft| draft.slots);
+        let layout = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(bms, mark_slots > 0), page_rows: PAGE_ROWS, pages: first.layout.pool_pages as usize,
+            page_bytes, mark_bytes: mark_bytes(draft.as_ref().map_or(0, |draft| draft.marks.mark_bytes()), &banks, mark_slots > 0)?,
             draft_bytes: 0, rule: if draft.is_some() { ReuseRule::EXACT } else { ReuseRule::paged(PAGE_ROWS) },
             mark_store: MarkStore::Arena, page_owners: Default::default(), draft_page_bytes: 0 };
         let copies = PrefixCopies::new(library, banks.iter().map(|bank| bank.readers().iter()
@@ -150,7 +156,7 @@ impl<'a> MiniMaxPrefix<'a> {
             .with_draft(draft.as_ref().map(|draft| draft.drafter.draft_records()))
             .with_split(if heads { cuteafd_core::KvSplit::Heads { ranks: 2 } } else { cuteafd_core::KvSplit::layers(banks.len()) })
             .with_rht128_digest(rht128_digest);
-        Ok(Self(Rc::new(Inner { copies, banks, scratch: residual_scratch, layout, identity, draft, bms })))
+        Ok(Self(Rc::new(Inner { copies, banks, scratch: residual_scratch, layout, identity, draft, mark_slots, bms })))
     }
 
     /// Queue every BMS rank's open-page segment of `mark` (a capture or a restore of `slot`).
@@ -170,7 +176,7 @@ impl<'a> MiniMaxPrefix<'a> {
             .chain(self.0.draft.iter().map(|draft| draft.marks.backing())).collect()
     }
 
-    pub fn mark_slots(&self) -> usize { self.0.draft.as_ref().map_or(0,|draft| draft.slots) }
+    pub fn mark_slots(&self) -> usize { self.0.mark_slots }
     pub fn draft(&self) -> Option<&Rc<DraftPrefix<'a>>> { self.0.draft.as_ref() }
 
     pub fn upload_inventory(&self, inventory: &mut crate::shared::memory::receipts::Inventory<'_>) -> Result<()> {
@@ -254,8 +260,9 @@ impl PrefixFamily for MiniMaxPrefix<'_> {
     }
     fn capture_meta(&self, placement: &Placement, len: usize) -> Result<(), BoxError> {
         // Reject before the cache reserves mark/pages or evicts an older entry.
-        // BMS open-page rows live in the request's staging (RFC #402 C6); only an exact mark
-        // (with a drafter) carries them, so without one a snapshot ends on a sealed page.
+        // BMS open-page rows live in the request's staging (RFC #402 C6); positional marks
+        // (drafter or standalone BMS marks) carry them, so without mark slots a snapshot must
+        // end on a sealed page.
         if !self.0.layout.open_page.restores_at(len, true) {
             return Err("MiniMax BMS snapshots without a positional mark end on a sealed page".into());
         }
@@ -275,11 +282,20 @@ impl PrefixFamily for MiniMaxPrefix<'_> {
             let planes=draft.drafter.window_planes(placement.slot)?;
             // SAFETY: retained drafter owns the planes and both producer/copy streams.
             unsafe { draft.marks.capture(mark.0 as usize,&planes,0,len)?; }
+        }
+        if self.0.bms && self.0.mark_slots > 0 {
             self.copy_open_pages(mark, placement.slot, len, true)?;
         }
         Ok(())
     }
     fn restore(&self, mark: Option<MarkSlot>, placement: &mut Placement, len: usize) -> Result<(), BoxError> {
+        if mark.is_some() && self.0.mark_slots == 0 {
+            return Err("MiniMax paged snapshots have no positional mark".into());
+        }
+        if !self.0.layout.open_page.restores_at(len, mark.is_some()) {
+            return Err("MiniMax BMS restore inside an open page without its staged rows".into());
+        }
+        self.validate(placement, len)?;
         if let Some(draft) = &self.0.draft {
             match mark {
                 Some(mark) => {
@@ -287,7 +303,7 @@ impl PrefixFamily for MiniMaxPrefix<'_> {
                     // SAFETY: initialized mark and retained canonical planes survive the copies.
                     let (origin,end)=unsafe { draft.marks.restore(mark.0 as usize,&planes,len)? };
                     if origin != 0 { return Err("MiniMax draft snapshot has a cold reconstructed origin".into()); }
-                    self.copy_open_pages(mark, placement.slot, len, false)?;
+                    if self.0.bms { self.copy_open_pages(mark, placement.slot, len, false)?; }
                     draft.frontiers.borrow_mut()[placement.slot]=end;
                     draft.skipped_ends.borrow_mut()[placement.slot]=0;
                 }
@@ -298,11 +314,9 @@ impl PrefixFamily for MiniMaxPrefix<'_> {
                     draft.drafter.reset_context(placement.slot,0)?;
                 }
             }
-        } else if mark.is_some() { return Err("MiniMax paged snapshots have no positional mark".into()); }
-        if !self.0.layout.open_page.restores_at(len, mark.is_some()) {
-            return Err("MiniMax BMS restore inside an open page without its staged rows".into());
+        } else if let Some(mark) = mark {
+            if self.0.bms { self.copy_open_pages(mark, placement.slot, len, false)?; }
         }
-        self.validate(placement, len)?;
         let next = Placement { len, ..placement.clone() };
         self.install(&next)?;
         placement.len = len;
@@ -340,10 +354,12 @@ impl PrefixFamily for MiniMaxPrefix<'_> {
                 range(bank.page(layer, plane, page).expect("validated MiniMax page"))))).collect()
     }
     fn mark_segments(&self, mark: MarkSlot) -> Vec<DeviceRange> {
-        self.0.draft.as_ref().map(|draft| std::iter::once(range(draft.marks.mark(mark.0 as usize)
-            .expect("admitted MiniMax draft mark"))).chain(self.0.banks.iter().filter_map(|bank| bank.bms.as_ref())
-            .map(|bms| range(bms.mark(mark.0 as usize).expect("admitted MiniMax BMS mark segment")))).collect())
-            .unwrap_or_default()
+        if self.0.mark_slots == 0 { return Vec::new(); }
+        let draft = self.0.draft.as_ref().map(|draft| range(draft.marks.mark(mark.0 as usize)
+            .expect("admitted MiniMax draft mark")));
+        let bms = self.0.banks.iter().filter_map(|bank| bank.bms.as_ref())
+            .map(|bms| range(bms.mark(mark.0 as usize).expect("admitted MiniMax BMS mark segment")));
+        draft.into_iter().chain(bms).collect()
     }
     fn host_tail(&self) -> Vec<DeviceRange> {
         vec![range(view(self.0.scratch.buffer, 0, 1).expect("validated MiniMax scratch"))]
@@ -369,8 +385,8 @@ mod tests {
         }
         for len in [0, 64, 128, 4096] { assert!(OpenPageRows::of(true, false).restores_at(len, false), "{len}"); }
         let source = include_str!("prefix.rs").split("\n#[cfg(test)]\nmod tests").next().unwrap();
-        // The layout declares the drafter's exact marks as carrying the open page.
-        assert!(source.contains("open_page: cuteafd_core::prefix::OpenPageRows::of(bms, draft.is_some())"));
+        // The layout declares positional marks (drafter or standalone BMS marks) as carrying the open page.
+        assert!(source.contains("open_page: cuteafd_core::prefix::OpenPageRows::of(bms, mark_slots > 0)"));
         let meta = source.split_once("fn capture_meta(").unwrap().1.split_once("\n    }\n").unwrap().0;
         assert!(meta.contains("self.0.layout.open_page.restores_at(len, true)"));
         let restore = source.split_once("    fn restore(&self").unwrap().1.split_once("\n    }\n").unwrap().0;
@@ -826,6 +842,178 @@ mod tests {
         assert_ne!(id_single, id_heads);
         assert_ne!(id_single, id_layers);
         assert_ne!(id_heads, id_layers);
+        Ok(())
+    }
+
+    /// #493: without a drafter (`SPECULATOR=off`), BMS launches still allocate standalone BMS
+    /// open-page marks (`OpenPageRows::CarriedByMark`), so non-64-aligned Prompt/Turn snapshots
+    /// capture, restore on device, spill to HostCache, and promote back with exact open-page
+    /// staging (stale rows past `len % 64` zeroed); partial matches still resume at sealed 64-row
+    /// boundaries without a mark, and markless BMS banks (`marks == 0`) stay `NotCarried`.
+    #[test]
+    fn standalone_bms_marks_carry_open_pages_on_device_and_host_without_drafter() -> Result<()> {
+        use cuteafd_core::{prefix::OpenPageRows, GqaBmsKvLayout};
+        use cuteafd_ffi::minimax_m3::KvLayout;
+        use cuteafd_loader::families::minimax_m3::execution::MsaBms;
+
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        fixture.strict_device_free(&library, true)?;
+        fixture.configure_memory(&library, 0, 32 << 20)?;
+        fixture.configure_memory(&library, 1, 32 << 20)?;
+
+        let cfg = cfg();
+        let kv = KvLayout::Bms(GqaBmsKvLayout::I4m);
+        let capacity = RequestCapacity::new(4, 16)?;
+        let make_bms_family = |rank_marks: [u32; 2]| -> Result<MiniMaxPrefix<'_>> {
+            let mut banks = Vec::new();
+            for rank in 0..2usize {
+                let stream = Rc::new(Stream::new(Device { library: &library, id: rank as i32 })?);
+                let layout = MsaCache::with_layout(1, 12, 4, 256, kv)?;
+                let bms = MsaBms::new(&layout, 1, capacity.decode.rows, capacity.execution_rows(), rank_marks[rank])?;
+                banks.push(Rc::new(PageBank::with_bms(vec![stream], &cfg, capacity, layout,
+                    MsaRope::new(&cfg, 256)?, rank..rank + 1, bms)?));
+            }
+            let scratch = Rc::new(Allocation::new(banks[0].stream.device, 256, Tag::workspace("minimax/unit"))?);
+            MiniMaxPrefix::new(banks, scratch)
+        };
+
+        // Mismatched BMS mark counts across ranks are refused fail-closed.
+        assert!(make_bms_family([2, 0]).is_err());
+
+        // Markless BMS banks (`marks == 0`, e.g., PREFIX_CACHE_ENTRIES=0) stay NotCarried.
+        {
+            let markless = make_bms_family([0, 0])?;
+            assert_eq!(markless.layout().open_page, OpenPageRows::NotCarried);
+            assert_eq!((markless.mark_slots(), markless.layout().mark_bytes), (0, 0));
+            assert!(markless.mark_segments(MarkSlot(0)).is_empty());
+            let mut p = build(vec![0, 1], 0);
+            p.len = 65;
+            assert!(markless.capture_meta(&p, 65).is_err());
+            assert!(markless.capture_meta(&p, 64).is_ok());
+            assert!(markless.restore(Some(MarkSlot(0)), &mut p, 64).is_err());
+            assert!(markless.restore(None, &mut p, 65).is_err());
+            markless.restore(None, &mut p, 64).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            assert_eq!(p.len, 64);
+        }
+
+        // Standalone BMS marks (`marks == 2`, `draft == None`): CarriedByMark + exact host spill/promote.
+        let family = make_bms_family([2, 2])?;
+        assert_eq!(family.layout().open_page, OpenPageRows::CarriedByMark);
+        assert_eq!(family.mark_slots(), 2);
+        let segment = family.0.banks[0].bms.as_ref().unwrap().plan.segment()?;
+        let seg_bytes = segment.bytes();
+        assert_eq!(family.layout().mark_bytes, 2 * seg_bytes);
+        let segs = family.mark_segments(MarkSlot(0));
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs.iter().map(|s| s.bytes).sum::<usize>(), family.layout().mark_bytes);
+
+        let read_slot = |slot: usize| -> Result<Vec<Vec<u8>>> {
+            family.0.copies.drain()?;
+            family.0.banks.iter().map(|bank| {
+                let buf = bank.bms.as_ref().unwrap().slot(slot)?;
+                let mut bytes = vec![0u8; buf.bytes];
+                bank.stream.copy_d2h(&mut bytes, buf)?;
+                Ok(bytes)
+            }).collect()
+        };
+        let write_slot = |slot: usize, bytes: &[Vec<u8>]| -> Result<()> {
+            family.0.copies.drain()?;
+            for (bank, data) in family.0.banks.iter().zip(bytes) {
+                let buf = bank.bms.as_ref().unwrap().slot(slot)?;
+                bank.stream.device.run(|| bank.stream.device.library.copy_h2d(buf, data))?;
+            }
+            Ok(())
+        };
+
+        // Non-64-aligned prompt (`len = 65`: 1 live row in open page, 63 stale rows).
+        let prompt: Vec<u32> = (100..165).collect();
+        let row_bytes = segment.channels * 2;
+        let mut raw_staging = Vec::new();
+        let mut expected_staging = Vec::new();
+        for rank in 0..2usize {
+            let raw: Vec<u8> = (0..seg_bytes).map(|i| ((i * 19 + rank * 37 + 11) % 251 + 1) as u8).collect();
+            let mut clean = raw.clone();
+            for stale in segment.stale(prompt.len()) { clean[stale].fill(0); }
+            assert_eq!(&clean[..row_bytes], &raw[..row_bytes]);
+            assert!(clean[row_bytes..].iter().all(|&b| b == 0), "stale open-page rows must zero on capture");
+            raw_staging.push(raw);
+            expected_staging.push(clean);
+        }
+
+        // 1. Device-only cache (`host = None`): exact frontier hit stays device-resident and
+        //    partial match resumes at sealed boundary 64 without a mark.
+        {
+            let mut dev_cache = PrefixCache::<CudaCopyEngine<'_>>::new(family.layout(), PrefixConfig {
+                entries: 8, mark_slots: family.mark_slots(), keep_logits: true, min_tokens: 1 }, None)?;
+            let mut cold = dev_cache.admit(&family, &prompt, 128, false, |pages| build(pages, 0))?.placement;
+            for (i, &page) in cold.units.iter().enumerate() { write_page(&family, page, i + 71)?; }
+            write_slot(0, &raw_staging)?;
+            cold.len = prompt.len();
+            assert!(dev_cache.capture(&family, SnapshotKind::Prompt, &prompt, &cold,
+                After::from_logits(&[0.0, 1.0], true))?);
+            assert_eq!(dev_cache.stats().marks_in_use, 1);
+
+            write_slot(1, &[vec![0xee; seg_bytes], vec![0xee; seg_bytes]])?;
+            let dev_hit = dev_cache.admit(&family, &prompt, 128, false, |pages| build(pages, 1))?;
+            assert_eq!((dev_hit.resume, dev_hit.placement.len), (65, 65));
+            assert!(!dev_hit.source.as_ref().unwrap().host);
+            assert_eq!(read_slot(1)?, expected_staging);
+            dev_cache.release(&family, &dev_hit.placement.units)?;
+
+            let mut diverged = prompt.clone();
+            diverged[64] = 9999;
+            let partial = dev_cache.admit(&family, &diverged, 128, false, |pages| build(pages, 2))?;
+            assert_eq!((partial.resume, partial.placement.len), (64, 64));
+            dev_cache.release(&family, &partial.placement.units)?;
+            dev_cache.release(&family, &cold.units)?;
+            dev_cache.clear(&family)?;
+        }
+
+        // 2. Host-backed cache: spill non-64-aligned BMS snapshot + mark to HostCache, release
+        //    the staging mark slot, clear device pages, and promote back into poisoned slot 3.
+        let engine = CudaCopyEngine::registered_owned(&library, family.snapshot_owners())?;
+        let host = cuteafd_hostcache::config::Config { bytes: 8 << 20, chunk_bytes: 2 << 20,
+            min_tokens: 1, ..Default::default() };
+        let mut cache = PrefixCache::new(family.layout(), PrefixConfig {
+            entries: 8, mark_slots: family.mark_slots(), keep_logits: true, min_tokens: 1 }, Some((host, engine)))?;
+        let mut cold = cache.admit(&family, &prompt, 128, false, |pages| build(pages, 0))?.placement;
+        for (i, &page) in cold.units.iter().enumerate() { write_page(&family, page, i + 71)?; }
+        write_slot(0, &raw_staging)?;
+        let expected_pages = cold.units.iter().map(|&page| read_page(&family, page)).collect::<Result<Vec<_>>>()?;
+        cold.len = prompt.len();
+        assert!(cache.capture(&family, SnapshotKind::Prompt, &prompt, &cold,
+            After::from_logits(&[0.0, 1.0], true))?);
+
+        cache.host_engine_mut().unwrap().synchronize(CopyStream::Store)?;
+        cache.tick();
+        assert_eq!((cache.stats().marks_in_use, cache.stats().marks_on_host), (0, 1));
+        cache.release(&family, &cold.units)?;
+        cache.clear(&family)?;
+        write_slot(3, &[vec![0xdd; seg_bytes], vec![0xdd; seg_bytes]])?;
+        let host_hit = cache.admit(&family, &prompt, 128, false, |pages| build(pages, 3))?;
+        assert_eq!((host_hit.resume, host_hit.placement.len), (65, 65));
+        assert!(host_hit.source.as_ref().unwrap().host);
+        check_binding(&family, &host_hit.placement)?;
+        for (&page, bytes) in host_hit.placement.units.iter().zip(expected_pages) {
+            assert_eq!(read_page(&family, page)?, bytes);
+        }
+        assert_eq!(read_slot(3)?, expected_staging, "host-promoted BMS mark must restore exact open-page staging");
+
+        // Open-page restore without a mark stays refused before install.
+        let mut bare = build(vec![0, 1], 2);
+        assert!(family.restore(None, &mut bare, 65).is_err());
+        assert_eq!(bare.len, 0);
+
+        cache.release(&family, &host_hit.placement.units)?;
+        cache.clear(&family)?;
+        drop(cache);
+        drop(family);
+        assert_eq!(fixture.device_free_mismatch(&library)?, (0, -1, -1));
+        for id in [0, 1] {
+            assert_eq!(Device { library: &library, id }.run(|| library.cuda_physical_memory_info())?.0, 32 << 20);
+        }
         Ok(())
     }
 }

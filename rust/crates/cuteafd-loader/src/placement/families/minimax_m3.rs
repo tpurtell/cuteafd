@@ -387,6 +387,9 @@ pub struct MiniMaxInputs {
     pub graph_reserve: Vec<u64>,
     pub head: serving::BlasHead,
     pub host_prefix: serving::HostPrefixOwners,
+    /// BMS open-page prefix mark slots (`0` without BMS pages or prefix marks; when a drafter is
+    /// active, equals `drafter.native.marks`).
+    pub bms_marks: usize,
     pub device_sampling: bool,
     pub expert_usage: Option<cuteafd_core::expert_usage::Geometry>,
     pub resident_weight_limit: Option<ResidentWeights>,
@@ -513,6 +516,22 @@ fn with(mut components: Vec<Component>, activation: &Activation) -> Vec<Componen
 
 impl MiniMaxInputs {
     pub fn maximum_pages(&self) -> u64 { self.pool.maximum_tokens().div_ceil(PAGE_ROWS) }
+
+    /// BMS open-page prefix mark slots across every coordinator rank (`0` without BMS pages).
+    pub fn bms_marks(&self) -> Result<usize, Refusal> {
+        if self.kv_layout.bms().is_none() {
+            if self.bms_marks != 0 {
+                return Err(invalid("non-BMS layout cannot carry BMS mark slots"));
+            }
+            return Ok(0);
+        }
+        if let Some(draft) = &self.drafter {
+            if self.bms_marks != draft.native.marks {
+                return Err(invalid("MiniMax BMS mark slots differ from drafter marks"));
+            }
+        }
+        Ok(self.bms_marks)
+    }
 
     pub fn request_capacity(&self) -> Result<RequestCapacity, Refusal> {
         let cap = if self.decode_rows == 0 { 64 } else { self.decode_rows };
@@ -826,10 +845,10 @@ impl MiniMaxInputs {
                 Category::Kv, "MSA page tables", maximum));
         }
         // Design B BMS pages: this rank's open-page staging, seal list and launch rows
-        // (and its exact marks' open-page segments), each a named KV owner.
+        // (and its positional marks' open-page segments), each a named KV owner.
         let rank_layers = if self.heads() { cfg.layers }
             else { self.owners.iter().filter(|&&owner| usize::from(owner) == gpu).count() };
-        let marks = self.drafter.as_ref().map_or(0, |draft| draft.native.marks);
+        let marks = self.bms_marks()?;
         let bms = MsaBms::new(&cache, u32::try_from(rank_layers).map_err(|_| Refusal::Overflow("MiniMax layers"))?,
             decode_rows, capacity.execution_rows(), u32::try_from(marks).map_err(|_| Refusal::Overflow("MiniMax marks"))?)?;
         if let Some(bms) = bms {
