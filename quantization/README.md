@@ -18,7 +18,7 @@ codebook = "fitq"
 expert_bits = 4
 core_widths = [8, 6]
 panel_revision = "e3ac6ee6126f469e37ddf879a6cb2dccc10c6c99"
-output = "/home/tj/Developer/cuteafd/peerswarm.state/work/scratch/<run>/output"
+output = "/home/tj/Developer/cuteafd/peerswarm.state/work/scratch/<run>/full/output"
 
 [numerics]
 covariance = "fp32-products-k128-fp64-sum-fp32-storage-v1"
@@ -27,9 +27,37 @@ host_class = "rtx"   # maxq; "gb10" on kakapo and cassowary
 
 `core_widths = []` makes a plain package (routed experts in EXL3, the source's core byte for byte, no MC views).
 
+The pilot has its own recipe file, identical except `output = ".../<run>/pilot/output"`. `output` and `source` are locations and are not part of the numeric identity (`mcq/cli.py:71-74`).
+
 ## Commands
 
-Every command is `python -m quantization.mcq <command> --recipe RECIPE --root RUN_ROOT`, run from the checkout root inside the dev container, as a `peerswarm job run` (below). In order:
+Every command is `python -m quantization.mcq <command> --recipe RECIPE --root RUN_ROOT`, run from the checkout root inside the dev container, as a `peerswarm job run` (below).
+
+**The pilot and the full run use different run roots and different outputs.** A run's identity includes its unit list (`mcq/cli.py:263`) and the journal refuses a root that holds another identity or file plan (`mcq/journal.py:535`); a root holds exactly one preflight receipt (`mcq/preflight.py:89`) and one corpus (`panel_corpus.py:638-639` needs a fresh directory); a receipt made with `--layers N` admits that pilot only (`mcq/cli.py:142-146`). So the full run starts again from `corpus` in its own root:
+
+```bash
+M='python3 -m quantization.mcq'
+S=/home/tj/Developer/cuteafd/peerswarm.state/work/scratch/<run>
+PANEL=/mnt/sparknest/hf-home/hub/datasets--wrldsuksgo2mars--agentic-quant-panel-v3/snapshots/e3ac6ee6126f469e37ddf879a6cb2dccc10c6c99
+
+# Pilot: root $S/pilot, recipe output $S/pilot/output
+$M corpus    --recipe $S/pilot/recipe.toml --root $S/pilot --panel $PANEL
+$M audit     --recipe $S/pilot/recipe.toml --root $S/pilot --layers 4
+$M preflight --recipe $S/pilot/recipe.toml --root $S/pilot --layers 4
+$M run       --recipe $S/pilot/recipe.toml --root $S/pilot --layers 4 --witness
+$M verify    --recipe $S/pilot/recipe.toml --root $S/pilot --layers 4
+
+# Full run: root $S/full, recipe output $S/full/output. Its own corpus and an unscoped preflight.
+$M corpus    --recipe $S/full/recipe.toml --root $S/full --panel $PANEL
+$M audit     --recipe $S/full/recipe.toml --root $S/full
+$M preflight --recipe $S/full/recipe.toml --root $S/full
+$M run       --recipe $S/full/recipe.toml --root $S/full
+(cd $S/full/output && find . -type f -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum) > $S/full/output.sha256
+$M verify    --recipe $S/full/recipe.toml --root $S/full --baseline $S/full/output.sha256 \
+    [--planner <cuteafd binary> --plan-args '--layout --rtx 2 --spark-ranks 6 --workspace-manifest <PROGRAMS.json>']
+```
+
+`--layers 4` is GLM-5.3-Flash's value (layer 3 is its first routed layer). The pilot root and output stay until the pilot is reported and are removed under the run's cleanup authorization (Publishing, step 7). What each command does:
 
 | Command | What it does | Needs |
 |---|---|---|
@@ -39,8 +67,9 @@ Every command is `python -m quantization.mcq <command> --recipe RECIPE --root RU
 | `run --layers N` | Pilot: the embedding and the first N layers. Writes no package metadata | GPU |
 | `run` | The full causal pass; ends with the package metadata. Repeat the same command to resume | GPU |
 | `verify [--layers N]` | Held-out bars from the packed bytes; for a complete package also the format, source bytes and the golden decode | GPU |
-| `verify --planner CUTEAFD --plan-args '...' --baseline SHA256FILE` | Adds the real loader on every view (status `passed`) and records the package inventory that `publish` checks | GPU |
-| `publish OUTPUT --repo ORG/NAME --baseline SHA256FILE [--dry-run]` | Verified, resumable HTTP LFS upload with a receipt | network, no GPU |
+| `verify --baseline SHA256FILE` | A complete package verification (status `loader-pending`) with the package inventory that `publish` checks | GPU |
+| `verify --baseline SHA256FILE --planner CUTEAFD --plan-args '...'` | The same plus the real loader on every view (status `passed`). Required before serving, optional for publishing (see Publishing) | GPU |
+| `publish OUTPUT --repo ORG/NAME --baseline SHA256FILE --root RUN_ROOT [--dry-run]` | Verified, resumable HTTP LFS upload with a receipt | network, no GPU |
 | `postpublish-inputs` | The packet and the token-free Hub audit that `mc_postpublish.py stage` takes | network, no GPU |
 
 Other `run` options: `--workers N` (expert slot workers; the default is the host class's: 1 on `gb10`, 4 on `rtx`; it does not change the output), `--witness` (records raw Hessian, route and boundary digests per layer, for determinism comparisons), `--reply-ref-store DIR` (the family store of reply-reference sidecars). `verify --exhaustive` compares every native byte with the source.
@@ -70,6 +99,31 @@ A run refuses to start without a passed preflight bound to the same source, reci
 
 **Stalls.** The watchdog writes a `stall` event after 10 minutes without progress in the expert phase (20 in a core phase) and stops the run cleanly after 30. Diagnose from `events.jsonl`, then resume.
 
+## Source lock check
+
+MCQ puts the fork pin into the numeric identity by reading `third_party/gptqmodel.lock.json` (`mcq/fork.py:28-31`). It does not check the fork it imports, and `MCQ_GPTQMODEL_ROOT` redirects that import (`mcq/fork.py:13`). Every pilot and full-run job runs this first, from the checkout root, and stops on any failure; the output goes in the report.
+
+```bash
+set -euo pipefail
+test -z "${MCQ_GPTQMODEL_ROOT:-}"                                   # no override
+F=third_party/gptqmodel
+test -z "$(git -C $F status --porcelain --untracked-files=all)"     # clean fork
+REV=$(git -C $F rev-parse HEAD)
+test "$REV" = "$(git rev-parse HEAD:$F)"                            # fork HEAD = gitlink
+python3 - "$REV" <<'PY'                                             # = lock revision, origin and tree hash
+import json, runpy, sys
+from pathlib import Path
+lock = json.loads(Path("third_party/gptqmodel.lock.json").read_text())
+assert lock["revision"] == sys.argv[1], "lock revision differs from the fork HEAD"
+assert lock["repository"] == "https://github.com/tpurtell/GPTQModel.git", "unexpected fork origin"
+tree = runpy.run_path("scripts/build/verify-sparkinfer-source.py")["source_tree_sha256"]
+assert tree(Path("third_party/gptqmodel")) == lock["source_tree_sha256"], "fork tree differs from the lock"
+print("gptqmodel source lock ok", lock["revision"], lock["source_tree_sha256"])
+PY
+```
+
+Once per brief, on a host with network: the revision is on the pinned origin's main (`git ls-remote https://github.com/tpurtell/GPTQModel.git refs/heads/main` equals it, or `git -C third_party/gptqmodel merge-base --is-ancestor $REV origin/main` after a fetch). The adapter's own vendor pins are checked by the adapter (`pins()`).
+
 ## Environment
 
 - **Jobs.** `peerswarm job run --name <slug> --peer <peer> --item <N> --host kakapo --locks kakapo --exclusive --max-run <s> -- scripts/build/cuteafd-dev.sh expert -- <command>` on a GB10 host; `--host maxq --sync --locks maxq` with the `dev` role on maxq. Wait with `peerswarm job wait`. A job queued behind another GPU run needs a lock wait longer than the default 7,200 s.
@@ -81,11 +135,21 @@ A run refuses to start without a passed preflight bound to the same source, reci
 
 ## Publishing
 
-1. `sha256sum` every file of the finished package once, into a baseline file beside the run root (sorted relative names). These are the LFS object ids; nothing rereads the weights for hashing afterwards.
-2. `verify --planner ... --baseline FILE` until the status is `passed`.
-3. `publish OUTPUT --repo ORG/NAME --baseline FILE --root RUN_ROOT --dry-run`, then without `--dry-run`. It runs on the host from the gate venv (`peerswarm.state/caches/gate-venv/bin/python`, `huggingface-hub==1.33.0`), with `HF_HUB_OFFLINE` unset, Xet off, and the token at `~/.cache/huggingface/token`; details are in `mcq/publish.py`. Repeat the command to resume. Uploads are public.
-4. `postpublish-inputs --root RUN_ROOT`, then `mc_postpublish.py stage` (hard links only), `import` (`nest hf import --offline --no-copy`) and `verify` against the SparkNest hub.
-5. Place with a `nest plan`, then clean up: `mc_postpublish.py check-dependencies`, `cleanup --dry-run`, then `cleanup --apply`. Keep receipts, logs and `per-module-errors.csv`.
+Publishing needs a complete package verification (held-out bars, format and source-byte checks, golden decode, and the recorded inventory). The loader check (`verify --planner`) is optional for publishing and mandatory only before the package is served (TJ ask #204). That rule arrives with merges #332 (`mcq publish`) and #333 (`mc_postpublish`); until both land, `publish` still refuses any status but `passed` (`mcq/publish.py:129`) and `mc_postpublish.py verify` still requires planner readiness (`mc_postpublish.py:270-286`).
+
+1. Write the model card as `README.md` in the package (brief template §4) and check that the source `LICENSE` is there. Do this before the baseline: the verification binds the inventory, and `publish` refuses any added, missing or changed file.
+2. `sha256sum` every file of the finished package once, into a baseline file outside the package (sorted relative names, as in the command block above). These are the LFS object ids; nothing rereads the weights for hashing afterwards.
+3. `verify --baseline FILE`, with `--planner` when the engine can load the package.
+4. Publish from the host with the gate venv (`huggingface-hub==1.33.0`), `HF_HUB_OFFLINE` unset, Xet off, the token at `~/.cache/huggingface/token`; details are in `mcq/publish.py`. First with `--dry-run`, then without; repeat the command to resume. Uploads are public: never pass `--private`.
+
+   ```bash
+   peerswarm.state/caches/gate-venv/bin/python -m quantization.mcq publish $S/full/output \
+       --repo wrldsuksgo2mars/<Model>-EXL3-K4-MC --baseline $S/full/output.sha256 --root $S/full \
+       --upload-workers 16 --upload-batch-files 48 --dry-run
+   ```
+5. `postpublish-inputs --root RUN_ROOT`, then `mc_postpublish.py stage` (hard links only), `import` (`nest hf import --offline --no-copy`) and `verify` against the SparkNest hub.
+6. Place with a `nest plan`.
+7. Clean up only with authorization that covers these paths (the brief's, or the coordinator's for this run) and only with the complete proof: the stage, import and verify receipts, the packet and the audit, and a fresh `mc_postpublish.py check-dependencies` receipt for the roots. `cleanup --dry-run` first; `cleanup --apply` is the explicit authorization mode and refuses without those inputs (`mc_postpublish.py:727-736`). Nothing is deleted by hand, and nothing before the SparkNest verify has passed. Keep receipts, logs and `per-module-errors.csv`.
 
 ## Output file layout (every quant)
 

@@ -38,7 +38,7 @@ Rules:
 | Loader | `Exl3Codebook` and its marker (`rust/crates/cuteafd-loader/src/formats/exl3_storage.rs`), the companion tensors and storage derivation (`plan/format.rs`), and the required-feature check (`plan/checkpoint/mc.rs`) |
 | Engine | The decode for routed experts and for the dense core, on SM120 and SM121, with its oracle tests |
 
-A codebook the base decode does not cover changes how weights are read, so its packages declare `required_features: ["exl3-codebook-<name>"]` (`writer.py` `required_features`) and an engine without the feature refuses them. Publishing a package does not wait for the engine side (TJ ask #204); serving it does.
+A codebook the base decode does not cover changes how weights are read, so its packages declare `required_features: ["exl3-codebook-<name>"]` (`writer.py` `required_features`) and an engine without the feature refuses them. Serving needs the engine side and a passed loader check. Publishing needs the complete package verification and not the loader check (TJ ask #204), once merges #332 and #333 land; see the operator page's Publishing section.
 
 ## 3. The pilot
 
@@ -46,6 +46,6 @@ Run the standard pilot of [`brief-template.md`](brief-template.md) §3 on a fami
 
 - per-module training and held-out error at each width (`per-module-errors.csv`), medians and worst;
 - wall time per layer by stage, with encode time separated;
-- `verify --layers N`: held-out bars; and on the first complete package, the format checks, the golden decode and the loader on every view.
+- `verify --layers N`: held-out bars; and on the first complete package, the format checks and the golden decode, plus the loader on every view once the engine reads the codebook.
 
 One codebook's causal pass propagates that codebook's reconstruction, so a second codebook is always a second run. Codebooks are compared across runs that share everything else, and the quality comparison that counts is the engine's generated-row fidelity on the published packages.

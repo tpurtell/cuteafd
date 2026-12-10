@@ -30,6 +30,7 @@ Each method's contract is its docstring in `_template.py`. The calibration types
 ## Checklist before the first pilot
 
 - [ ] Every tensor has a role, and the audit's byte totals match the download.
+- [ ] `assets` lists the source `LICENSE` and the tokenizer and template files the package must carry.
 - [ ] MLA: `q_a_proj`, `q_b_proj`, `kv_a_proj_with_mqa` and `o_proj` are core; only the absorbed `kv_b_proj` is native. An indexer's own `wq_b` is a different tensor and stays native with the indexer.
 - [ ] Top-k, the routing function (softmax or sigmoid, biases, scaling) and the ranking score are taken from the reference, not from another family.
 - [ ] Thinking mode and template date are in `chat`, as values the checkpoint's template accepts.
@@ -45,4 +46,4 @@ Each method's contract is its docstring in `_template.py`. The calibration types
 1. `corpus`, then `audit`. Fix roles until the audit passes and its totals are right.
 2. `preflight`. A mismatch here is a wiring error in `stages`, `routes`, `expert_math` or `finish`; it is found before a day of encodes.
 3. A pilot (`run --layers N`, `verify --layers N`) on a GB10 host or maxq, reported on the item with the determinism checks a new adapter owes: 1 worker against the profile's worker count, and a kill in the routed layer's expert phase followed by a resume, both byte-identical (`run --witness` records the raw Hessian, route and boundary digests to compare).
-4. The engine side, if the family is new to the engine, is separate work: the loader and planner must accept the package (`verify --planner` runs `cuteafd plan --require-ready` on every view). Publishing does not wait for it (TJ ask #204).
+4. The engine side, if the family is new to the engine, is separate work: the loader and planner must accept the package (`verify --planner` runs `cuteafd plan --require-ready` on every view). That check is mandatory before serving. Publishing needs the complete package verification and not the loader check (TJ ask #204), once merges #332 and #333 land; see the operator page's Publishing section.
