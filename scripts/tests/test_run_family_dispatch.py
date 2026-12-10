@@ -3434,6 +3434,29 @@ def test_qwen_moe_warm_prefix_follows_the_resolved_default_speculator(tmp_path):
         assert "QWEN4_MOE_PREFIX_DRAFT=on requires one RTX coordinator" in refused.stderr, refused.stderr
 
 
+def test_qwen_moe_drafter_rules_follow_the_serving_coordinator_count(tmp_path):
+    """Two resolved cards with COORDINATOR_SPLIT=off serve from the first alone: the DFlash2
+    default and the one-RTX warm-prefix rule read that serving count, not the resolved cards."""
+    split_off = "COORDINATOR_GPUS=0,1\nCOORDINATOR_SPLIT=off\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nVISION=off\n"
+    for name, extra in (("default", ""), ("warm", "QWEN4_MOE_PREFIX_DRAFT=on\n")):
+        result = _family_launch_result(tmp_path / name, _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
+                                       split_off + extra, physical_gpus=(0, 1), root_launcher=True)
+        assert result.returncode == 0, result.stderr
+        assert "note: Qwen4 MoE on 1 RTX with no Spark experts drafts with DFlash2" in result.stderr
+        plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+        serve = next(line for line in result.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
+        assert _kv_flag(serve, "--split-device") is None, serve
+        assert _kv_flag(serve, "--draft").endswith(QWEN_MOE_DFLASH2)
+        assert _kv_flag(plan, "--drafter-snapshot").endswith(QWEN_MOE_DFLASH2)
+        for command in (plan, serve):
+            assert ("--qwen4-moe-prefix-draft" in command) == bool(extra), command
+    # The same two cards serving as two whole-layer owners refuse the warm ring.
+    dual = _family_launch_result(tmp_path / "dual", _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
+                                 "COORDINATOR_GPUS=0,1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nVISION=off\n"
+                                 "QWEN4_MOE_PREFIX_DRAFT=on\n", physical_gpus=(0, 1), root_launcher=True)
+    assert dual.returncode != 0 and "QWEN4_MOE_PREFIX_DRAFT=on requires one RTX coordinator" in dual.stderr
+
+
 @pytest.mark.parametrize("bucket_mode", ["auto", None, "off"])
 def test_qwen_moe_auto_encoder_fallback_keeps_exact_graph_owner(tmp_path, bucket_mode):
     config = _qwen4_moe_config()

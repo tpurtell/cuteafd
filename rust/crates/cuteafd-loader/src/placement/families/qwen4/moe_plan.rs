@@ -1165,6 +1165,9 @@ impl<'a> QwenMoe<'a> {
         ensure!(drafter.context_slots >= s.sequences as usize && drafter.sequences >= 1,
             "Qwen4 MoE DFlash2 context slots below the admitted sequences");
         if let Some((layout, marks)) = drafter.warm {
+            // The exact warm ring stays on the sole coordinator mark owner (as `target_mark_stride`
+            // and the daemon require); only the cold drafter takes the 2 RTX head owner.
+            ensure!(s.rtx == 1, "Qwen4 MoE warm DFlash2 requires one RTX coordinator");
             let target = prefix_geometry(&self.model.model.geometry, self.model.model.geometry.layers, false, s.kv_format)?;
             let combined = layout.host_geometry(target)?.mark_bytes;
             ensure!(marks.mark_bytes == combined && marks.slots == u64::from(s.retained_marks)
@@ -5761,6 +5764,20 @@ pub(crate) mod tests {
                 bad.owner_bytes += 1;
                 let invalid = MoeDrafter::new_with_warm_marks(cfg, &parsed, seq, seq, 188, kv, Some(bad))?;
                 assert!(recipe(&model, &s, sampled_budgets(&s), &expert, &core)?.with_drafter(invalid).is_err());
+
+                // 2 RTX admits the cold drafter on its head owner, never the warm ring, even
+                // with a witness consistent with that shape's own geometry and slots.
+                let mut dual = text(2, 0, Some(40), false, 4096, 1, GqaRowServingLayout::Fp8);
+                dual.pool_pin = Some(32_768);
+                dual.host_cache_bytes = s.host_cache_bytes;
+                dual.retained_marks = s.retained_marks;
+                let dual_seq = dual.sequences as usize;
+                let dual_warm = MoeDrafter::new_with_warm_marks(cfg, &parsed, dual_seq, dual_seq, 188, kv, Some(marks))?;
+                let refused = recipe(&model, &dual, sampled_budgets(&dual), &expert, &core)?.with_drafter(dual_warm).err()
+                    .expect("2 RTX warm DFlash2 must be refused");
+                assert!(format!("{refused:#}").contains("warm DFlash2 requires one RTX"), "{refused:#}");
+                let dual_cold = MoeDrafter::new(cfg, &parsed, dual_seq, dual_seq, 188, kv)?;
+                assert!(recipe(&model, &dual, sampled_budgets(&dual), &expert, &core)?.with_drafter(dual_cold).is_ok());
             }
         }
         Ok(())

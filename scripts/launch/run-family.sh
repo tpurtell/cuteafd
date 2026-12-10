@@ -2048,11 +2048,13 @@ release_resolve_coordinator_gpus "$explicit_coordinator_gpus" "$coordinator_gpu_
 # With the coordinator cards resolved: Qwen4 MoE's qualified layouts (one or two RTX coordinators, no Spark
 # experts) default to their fastest drafter by delivered tokens, the external DFlash2 (#551; on 2 RTX it
 # drafts beside the head on the first card). It takes no BMS KV pages, so BMS and Spark-expert layouts
-# keep the planner's automatic choice.
-if [[ "$family" == qwen4_moe && "$speculator" == auto && ${#RELEASE_COORDINATOR_GPU_INDICES[@]} -le 2 &&
-      "$ranks" == 0 && "$kv_cache" != *i4m* ]]; then
+# keep the planner's automatic choice. The count is the coordinators that serve: two resolved
+# cards serve as two whole-layer owners unless COORDINATOR_SPLIT=off keeps the first alone.
+qwen4_moe_coordinators=1
+[[ ${#RELEASE_COORDINATOR_GPU_INDICES[@]} -lt 2 || "$split" == off ]] || qwen4_moe_coordinators=2
+if [[ "$family" == qwen4_moe && "$speculator" == auto && "$ranks" == 0 && "$kv_cache" != *i4m* ]]; then
   speculator=dflash2
-  echo "note: Qwen4 MoE on ${#RELEASE_COORDINATOR_GPU_INDICES[@]} RTX with no Spark experts drafts with DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2); SPECULATOR=mtp or off overrides it" >&2
+  echo "note: Qwen4 MoE on $qwen4_moe_coordinators RTX with no Spark experts drafts with DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2); SPECULATOR=mtp or off overrides it" >&2
 fi
 [[ "$family:$speculator" != qwen4_moe:dflash2 || "$kv_cache" != *i4m* ]] ||
   release_die "SPECULATOR=dflash2 needs Qwen4 MoE without BMS GQA_KV_CACHE; use SPECULATOR=mtp or off"
@@ -2263,7 +2265,7 @@ if [[ "$family" == qwen4_moe ]]; then
   case "$qwen4_warm_prefix" in
     on)
       [[ "$speculator" == dflash2 ]] || release_die "QWEN4_MOE_PREFIX_DRAFT=on requires SPECULATOR=dflash2"
-      [[ ${#RELEASE_COORDINATOR_GPU_INDICES[@]} == 1 ]] || release_die "QWEN4_MOE_PREFIX_DRAFT=on requires one RTX coordinator"
+      [[ "$qwen4_moe_coordinators" == 1 ]] || release_die "QWEN4_MOE_PREFIX_DRAFT=on requires one RTX coordinator"
       family_args+=(--qwen4-moe-prefix-draft)
       ;;
     off) ;;
