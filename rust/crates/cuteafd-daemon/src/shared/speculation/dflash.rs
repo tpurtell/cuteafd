@@ -1720,13 +1720,29 @@ impl<'a> DflashDrafter<'a> {
     /// [`Self::tap_streams`] into tap rows `to..to + n`.
     pub fn tap_streams_at(&self, layer: usize, streams: *const c_void, hc: usize, first: usize, n: usize, to: usize)
         -> Result<()> {
+        // SAFETY: the drafter's own stream, on its device.
+        unsafe { self.tap_streams_on(layer, streams, hc, first, n, to, self.stream) }
+    }
+
+    /// [`Self::tap_streams_at`] queued on `stream`, which may belong to a layer owner on
+    /// another GPU than the drafter's (whole-layer splits): the kernel reads `streams`
+    /// there and writes the drafter's tap rows over peer access.
+    ///
+    /// # Safety
+    /// `stream`'s device is current and holds `streams`; when it is not the drafter's
+    /// device, peer access to the drafter's device is enabled, the write is ordered after
+    /// every earlier drafter read of these tap rows, and the drafter's stream joins
+    /// `stream` (a residual hop it lands) before it reads them.
+    pub(crate) unsafe fn tap_streams_on(&self, layer: usize, streams: *const c_void, hc: usize, first: usize, n: usize,
+        to: usize, stream: *mut c_void) -> Result<()> {
         let Some(index) = self.tap_index(layer) else { return Ok(()) };
         let (h, width) = (self.cfg.hidden, self.cfg.taps.len() * self.cfg.hidden);
         ensure!(to + n <= TAP_ROWS, "tap rows {to}..{} exceed {TAP_ROWS}", to + n);
-        // SAFETY: `streams` holds first + n rows of hc streams; the tap buffer TAP_ROWS rows.
+        // SAFETY: `streams` holds first + n rows of hc streams; the tap buffer TAP_ROWS rows;
+        // the caller orders a foreign `stream` against the drafter's.
         unsafe {
             self.library.glm_dflash_tap_mean(streams.cast::<u8>().add(first * hc * h * 2).cast(),
-                self.taps.buffer.ptr.cast::<u8>().add(to * width * 2).cast(), n, h, hc, width, index * h, self.stream)
+                self.taps.buffer.ptr.cast::<u8>().add(to * width * 2).cast(), n, h, hc, width, index * h, stream)
         }
     }
 

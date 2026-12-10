@@ -3621,8 +3621,9 @@ impl<'a> Qwen4Engine<'a> {
 
     /// Installs the external drafter once the target and its workspaces are resident.
     pub(super) fn install_dflash(&self, draft: super::dflash::Qwen4Dflash<'a>) -> Result<()> {
-        ensure!(self.weights.mtp.is_none() && self.gdn_banks.len() == 1 && self.bms.is_none(),
-            "Qwen4 DFlash2 needs one RTX coordinator without native MTP or BMS KV");
+        ensure!(self.weights.mtp.is_none() && self.bms.is_none()
+            && (self.gdn_banks.len() == 1 || self.gdn_banks.len() == 2 && self.hops.is_some()),
+            "Qwen4 DFlash2 needs one or two RTX coordinators without native MTP or BMS KV");
         ensure!(draft.tapped_layers().all(|layer| layer + 1 < self.weights.layers.len()
             && !self.cfg.ple_layers.contains(&(layer + 1))),
             "Qwen4 DFlash2 taps a layer whose successor is absent or adds its PLE in place");
@@ -4918,20 +4919,28 @@ impl<'a> Qwen4Engine<'a> {
     /// attention site's mix of the four streams (`x`, just written by the entry; measured the
     /// best tap source, #551). `rows` rows at the workspace's live offset, on the layer
     /// owner's stream; inside a captured decode segment the tap is part of its graph.
+    /// On 2 RTX the drafter lives with the head on owner zero: an owner-one tap writes its
+    /// rows into the drafter's tap buffer over peer access, after the step's cutover land
+    /// (so after every earlier drafter read on owner zero's stream) and before the exit
+    /// hop that owner zero lands ahead of any drafter read.
     fn tap_entry(&self, w: &Workspace<'_>, index: usize, rows: usize) -> Result<()> {
         let Some(draft) = self.dflash.get() else { return Ok(()) };
         if index == 0 || !draft.taps(index - 1) { return Ok(()); }
-        ensure!(self.active_owner.get() == 0 && self.execution_stream() == self.stream,
-            "Qwen DFlash2 taps need the drafter's rank-0 stream");
+        let owner = self.active_owner.get();
+        ensure!(if owner == 0 { self.execution_stream() == self.stream } else { self.hops.is_some() },
+            "Qwen DFlash2 taps need the drafter's rank-0 stream or an admitted exit hop");
+        let stream = self.execution_stream();
         let mixed = w.live(&w.x, self.cfg.hidden * 2).cast_const();
+        // SAFETY: the owner's device is current (`on_owner`); peer access is enabled both
+        // ways on 2 RTX, and the hop ordering above holds on every step path.
         match self.tap_spans.borrow().as_deref() {
             Some(spans) => spans.iter().try_for_each(|&(first, count, to)| {
                 ensure!(first + count <= rows, "Qwen DFlash2 tap span outside its {rows}-row entry");
-                draft.tap(index - 1, mixed, first, count, to)
+                unsafe { draft.tap(index - 1, mixed, first, count, to, stream) }
             }),
             None => {
                 let count = rows.min(crate::shared::speculation::dflash::TAP_ROWS);
-                draft.tap(index - 1, mixed, rows - count, count, 0)
+                unsafe { draft.tap(index - 1, mixed, rows - count, count, 0, stream) }
             }
         }
     }

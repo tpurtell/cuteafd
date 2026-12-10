@@ -120,9 +120,7 @@ pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
             "--qwen4-moe-prefix-draft requires the original Qwen4 MoE external DFlash2 exact-prefix route");
     }
     let block_drafts = if let Some(snapshot) = &args.engine.draft {
-        anyhow::ensure!(cfg.architecture == Qwen4Architecture::Moe && args.engine.mtp == 0
-            && args.engine.split_device.is_none() && args.engine.kv_format.bms_layout().is_none(),
-            "{family} --draft (DFlash2) needs Qwen4 MoE on one RTX coordinator, without --mtp or BMS KV");
+        super::check_draft_target(cfg.architecture, &args.engine)?;
         let parsed = cuteafd_loader::families::qwen4::draft_prefix::ParsedDrafter::read(snapshot)?;
         let config = parsed.config();
         super::dflash::check_config(config, cfg.hidden, cfg.vocab_size, cfg.layers)?;

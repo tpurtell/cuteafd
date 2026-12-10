@@ -1,10 +1,13 @@
 //! Qwen4 MoE's external DFlash2 drafter on the shared executor (`DflashDrafter`),
-//! beside the target on the one RTX coordinator and on its stream.
+//! beside the target's embedding and head on the first RTX coordinator and on its stream
+//! (whole-layer 2 RTX splits keep both there).
 //!
 //! - Taps: after each tapped layer the engine copies the next layer's mixed input
 //!   (its attention site's mix of the four HC streams) into the drafter's tap rows
 //!   (`Qwen4Engine::tap_entry`), inside the captured decode segment when graphed;
 //!   a prefill call keeps only its tail (`TAP_ROWS`, the drafter's sliding window).
+//!   A layer on the second RTX writes its tap rows over peer access from its own stream;
+//!   the step's exit hop orders them before the drafter reads them.
 //! - Context: a prefill chunk's tapped tail and a decode step's kept rows are
 //!   committed to the sequence's ring after the target has committed them.
 //! - Input rows and head: the drafter has neither. It gathers its block's rows
@@ -132,10 +135,16 @@ impl<'a> Qwen4Dflash<'a> {
     }
 
     /// Rows `[first, first + rows)` of `mixed` (`[*, hidden]` BF16: the next layer's mixed
-    /// input after tapped `layer`) into tap rows `to..`.
-    pub(super) fn tap(&self, layer: usize, mixed: *const c_void, first: usize, rows: usize, to: usize) -> Result<()> {
+    /// input after tapped `layer`) into tap rows `to..`, queued on the layer owner's `stream`.
+    ///
+    /// # Safety
+    /// As [`DflashDrafter::tap_streams_on`]: on 2 RTX the owner-one stream writes over peer
+    /// access after the step's cutover land, and the drafter reads only after its exit land.
+    pub(super) unsafe fn tap(&self, layer: usize, mixed: *const c_void, first: usize, rows: usize, to: usize,
+        stream: *mut c_void) -> Result<()> {
         if rows == 0 { return Ok(()); }
-        self.drafter.tap_streams_at(layer, mixed, 1, first, rows, to)
+        // SAFETY: forwarded from the caller.
+        unsafe { self.drafter.tap_streams_on(layer, mixed, 1, first, rows, to, stream) }
     }
 
     pub(super) fn warm_mark(&self) -> Option<WarmAdmission> { self.warm }

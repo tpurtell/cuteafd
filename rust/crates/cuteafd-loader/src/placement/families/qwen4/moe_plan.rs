@@ -1156,11 +1156,12 @@ impl<'a> QwenMoe<'a> {
         self
     }
 
-    /// Charge an external DFlash2 drafter beside the target on the one RTX coordinator.
+    /// Charge an external DFlash2 drafter beside the target's embedding and head on the
+    /// first RTX coordinator (one RTX, or the head owner of a whole-layer 2 RTX split).
     pub fn with_drafter(mut self, drafter: MoeDrafter) -> Result<Self> {
         let s = self.shape;
-        ensure!(s.rtx == 1 && !s.mtp && s.kv_format.bms_layout().is_none(),
-            "Qwen4 MoE DFlash2 needs one RTX coordinator without native MTP or BMS KV");
+        ensure!((1..=2).contains(&s.rtx) && !s.mtp && s.kv_format.bms_layout().is_none(),
+            "Qwen4 MoE DFlash2 needs one or two RTX coordinators without native MTP or BMS KV");
         ensure!(drafter.context_slots >= s.sequences as usize && drafter.sequences >= 1,
             "Qwen4 MoE DFlash2 context slots below the admitted sequences");
         if let Some((layout, marks)) = drafter.warm {
@@ -5791,9 +5792,7 @@ pub(crate) mod tests {
                 assert_eq!(owner_bytes(CUBLAS_HANDLE_OWNER), if (head.gemm() && target_live) || draft_live { vec![64 << 20] } else { vec![] });
             }
         }
-        // TP2 and native MTP are already unsupported external-DFlash routes.
-        let dual = text(2, 0, Some(40), false, 4096, 1, GqaRowServingLayout::Fp8);
-        assert!(recipe(&model, &dual, sampled_budgets(&dual), &expert, &core)?.with_drafter(drafter.clone()).is_err());
+        // Native MTP is an unsupported external-DFlash route; 2 RTX is covered below.
         let mtp = text(1, 0, Some(40), true, 4096, 1, GqaRowServingLayout::Fp8);
         assert!(recipe(&model, &mtp, sampled_budgets(&mtp), &expert, &core)?.with_drafter(drafter).is_err());
         Ok(())
@@ -5847,11 +5846,28 @@ pub(crate) mod tests {
             cuteafd_core::GqaPlaneKvLayout::Bf16)?;
         assert!(bf16.bytes() > drafter.bytes() && bf16.arena == drafter.arena);
 
-        // Native MTP, a second coordinator, and a drafter of another target are refused.
+        // Two RTX (#551): the same three owners, all on the head owner 0, none on owner 1.
+        let mut dual = text(2, 0, Some(40), false, 4096, 1, GqaRowServingLayout::Fp8);
+        dual.pool_pin = Some(32_768);
+        let dual_drafter = MoeDrafter::new(model.geometry(), &parsed, dual.sequences as usize,
+            dual.sequences as usize, 188, cuteafd_core::GqaPlaneKvLayout::Fp8)?;
+        let dual_plain = recipe(&model, &dual, sampled_budgets(&dual), &expert, &core)?.admit()?;
+        let dual_drafted = recipe(&model, &dual, sampled_budgets(&dual), &expert, &core)?
+            .with_drafter(dual_drafter.clone())?.admit()?;
+        assert_eq!(dual_drafted.pool_tokens, dual_plain.pool_tokens);
+        for (suffix, bytes) in [("weights", dual_drafter.arena.bytes() as u64),
+            ("state", dual_drafter.resident.iter().sum()), ("scratch", dual_drafter.scratch.iter().sum())] {
+            assert_eq!(owner(&dual_drafted, suffix), Some((bytes, Category::Drafter)), "{suffix}");
+        }
+        assert!(dual_drafted.facts.allocations.iter().filter(|a| a.id.contains(".dflash2."))
+            .all(|a| a.location == Location::coordinator(0)));
+        assert!(!dual_plain.facts.allocations.iter().any(|a| a.id.contains(".dflash2.")));
+
+        // Native MTP (one or two RTX) and a drafter of another target are refused.
         let mtp = text(1, 0, Some(40), true, 4096, 1, GqaRowServingLayout::Fp8);
         assert!(recipe(&model, &mtp, sampled_budgets(&mtp), &expert, &core)?.with_drafter(drafter.clone()).is_err());
-        let dual = text(2, 0, Some(40), false, 4096, 1, GqaRowServingLayout::Fp8);
-        assert!(recipe(&model, &dual, sampled_budgets(&dual), &expert, &core)?.with_drafter(drafter).is_err());
+        let dual_mtp = text(2, 0, Some(40), true, 4096, 1, GqaRowServingLayout::Fp8);
+        assert!(recipe(&model, &dual_mtp, sampled_budgets(&dual_mtp), &expert, &core)?.with_drafter(drafter.clone()).is_err());
         let mut other = config.clone();
         other["hidden_size"] = serde_json::json!(4096);
         assert!(MoeDrafter::new(model.geometry(), &ParsedDrafter::from_value(&other)?, sequences, sequences, 188,

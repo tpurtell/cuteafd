@@ -249,8 +249,8 @@ impl QwenEncoders {
     pub fn extend(&self, variables: &mut Vec<Variable>, components: &mut Vec<Component>, gpus: usize,
         head: crate::placement::planner::serving::BlasHead, external_dflash: bool, maximum_pages: u64) -> Result<(), Refusal> {
         use crate::placement::planner::{Phase, PhaseOrder, serving::{blas_components, BlasOwners}};
-        if external_dflash && (gpus != 1 || !head.bf16()) {
-            return Err(Refusal::InvalidFact("Qwen4 external DFlash2 needs one RTX BF16 vocabulary owner".into()));
+        if external_dflash && (!(1..=2).contains(&gpus) || !head.bf16()) {
+            return Err(Refusal::InvalidFact("Qwen4 external DFlash2 needs one or two RTX with a BF16 owner0 vocabulary".into()));
         }
         let mut blas = Vec::new();
         if head.bf16() {
@@ -432,7 +432,15 @@ mod tests {
             }
         }
         let encoders = QwenEncoders::default();
-        assert!(encoders.extend(&mut vec![], &mut vec![], 2, BlasHead::TensorLt, true, 16).is_err());
+        // Two RTX keep the drafter's vocabulary handle on owner 0 beside the head (#551):
+        // the same owners as one RTX, none on owner 1.
+        for head in [BlasHead::TensorLt, BlasHead::Gemm] {
+            let (mut one, mut two) = (Vec::new(), Vec::new());
+            encoders.extend(&mut vec![], &mut one, 1, head, true, 16)?;
+            encoders.extend(&mut vec![], &mut two, 2, head, true, 16)?;
+            assert_eq!(format!("{one:?}"), format!("{two:?}"), "{head:?}");
+        }
+        assert!(encoders.extend(&mut vec![], &mut vec![], 3, BlasHead::TensorLt, true, 16).is_err());
         assert!(encoders.extend(&mut vec![], &mut vec![], 1, BlasHead::Native, true, 16).is_err());
         Ok(())
     }

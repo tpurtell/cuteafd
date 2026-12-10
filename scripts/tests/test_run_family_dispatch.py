@@ -3328,11 +3328,44 @@ def test_qwen_moe_dflash2_is_an_explicit_pinned_drafter(tmp_path):
     assert _kv_flag(serve, "--draft").endswith(pinned)
     assert _kv_flag(serve, "--mtp") in (None, "0")
     assert "--qwen4-moe-prefix-draft" not in serve and "--qwen4-moe-prefix-draft" not in plan
-    # Explicit DFlash2 is refused where the drafter cannot run, before any launch.
-    refused = _family_launch_result(tmp_path / "dual", _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
-                                    QWEN_MOE_2RTX_LOCAL + "VISION=off\nSPECULATOR=dflash2\n",
-                                    physical_gpus=(0, 1), root_launcher=True)
-    assert refused.returncode != 0 and "SPECULATOR=dflash2 needs Qwen4 MoE on 1 RTX" in refused.stderr
+    assert _kv_flag(plan, "--draft-kv-cache") == "fp8" and _kv_flag(serve, "--draft-kv-cache") == "fp8"
+    # 2 RTX serves explicit DFlash2 beside the head on the first card (#551), with the same
+    # pinned drafter and ring record on plan and serve.
+    dual = _family_launch_result(tmp_path / "dual", _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
+                                 QWEN_MOE_2RTX_LOCAL + "VISION=off\nSPECULATOR=dflash2\nDRAFT_KV_CACHE=i8\n",
+                                 physical_gpus=(0, 1), root_launcher=True)
+    assert dual.returncode == 0, dual.stderr
+    plan = next(line for line in dual.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    serve = next(line for line in dual.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
+    assert _kv_flag(plan, "--drafter-snapshot").endswith(pinned) and _kv_flag(serve, "--draft").endswith(pinned)
+    assert _kv_flag(plan, "--draft-kv-cache") == "i8" and _kv_flag(serve, "--draft-kv-cache") == "i8"
+    assert _kv_flag(serve, "--mtp") in (None, "0")
+    # BMS KV pages stay refused, before any launch.
+    refused = _family_launch_result(tmp_path / "bms", _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
+                                    keys + "SPECULATOR=dflash2\nGQA_KV_CACHE=i4m\n", root_launcher=True)
+    assert refused.returncode != 0 and "SPECULATOR=dflash2 needs Qwen4 MoE without BMS" in refused.stderr
+
+
+@pytest.mark.parametrize("kv", ["fp8", "i8", "bf16"])
+def test_qwen_moe_cold_dflash2_forwards_draft_kv_cache_and_validates_it_off(tmp_path, kv):
+    """DRAFT_KV_CACHE names the external DFlash2 ring record on plan and serve; with
+    SPECULATOR=off or mtp it is validated but not forwarded (no ring is sized)."""
+    keys = "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nVISION=off\n"
+    result = _family_launch_result(tmp_path / "draft", _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
+                                   keys + f"SPECULATOR=dflash2\nDRAFT_KV_CACHE={kv}\n", root_launcher=True)
+    assert result.returncode == 0, result.stderr
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    serve = next(line for line in result.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
+    assert _kv_flag(plan, "--draft-kv-cache") == kv and _kv_flag(serve, "--draft-kv-cache") == kv
+    for speculator in ("off", "mtp"):
+        plain = _family_launch_result(tmp_path / speculator, _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
+                                      keys + f"SPECULATOR={speculator}\nDRAFT_KV_CACHE={kv}\n", root_launcher=True)
+        assert plain.returncode == 0, plain.stderr
+        serve = next(line for line in plain.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
+        assert _kv_flag(serve, "--draft-kv-cache") is None and _kv_flag(serve, "--draft") is None, serve
+    bad = _family_launch_result(tmp_path / "bad", _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
+                                keys + "SPECULATOR=off\nDRAFT_KV_CACHE=i4\n", root_launcher=True)
+    assert bad.returncode != 0 and "DRAFT_KV_CACHE" in bad.stderr
 
 
 @pytest.mark.parametrize("kv", ["fp8", "i8", "bf16"])

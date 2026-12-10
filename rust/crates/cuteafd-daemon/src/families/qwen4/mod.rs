@@ -169,7 +169,8 @@ pub(crate) struct EngineArgs {
     /// `qwen4_head_fp8` in 16-row spans. Default false: both share the BF16 head.
     #[arg(long, alias = "fp8-head", default_value_t = false, action = clap::ArgAction::Set)]
     pub mtp_fp8_head: bool,
-    /// External DFlash2 drafter snapshot (Qwen4 MoE on one RTX coordinator); instead of native MTP.
+    /// External DFlash2 drafter snapshot (Qwen4 MoE on one or two RTX coordinators, beside the
+    /// head on the first); instead of native MTP.
     #[arg(long)]
     pub draft: Option<PathBuf>,
     /// Already validated in serve preflight (golden resolves it once at engine entry).
@@ -306,11 +307,12 @@ pub(crate) struct GoldenArgs {
 }
 
 /// Every engine startup refuses an external drafter it would not load: `--draft` drafts for
-/// Qwen4 MoE on one RTX coordinator, instead of native MTP and without BMS KV pages.
+/// Qwen4 MoE on one or two RTX coordinators (beside the head on the first), instead of
+/// native MTP and without BMS KV pages.
 pub(super) fn check_draft_target(architecture: Qwen4Architecture, args: &EngineArgs) -> Result<()> {
     ensure!(args.draft.is_none() || architecture == Qwen4Architecture::Moe && args.mtp == 0
-        && args.split_device.is_none() && args.kv_format.bms_layout().is_none(),
-        "--draft (DFlash2) needs Qwen4 MoE on one RTX coordinator, without --mtp or BMS KV");
+        && args.kv_format.bms_layout().is_none(),
+        "--draft (DFlash2) needs Qwen4 MoE without --mtp or BMS KV");
     Ok(())
 }
 
@@ -702,9 +704,12 @@ mod weight_representation_tests {
         assert!(check_draft_target(FlashNext, &plain).is_ok() && check_draft_target(Moe, &plain).is_ok());
         let draft = args(&["--draft", "/drafter"]).unwrap();
         assert!(check_draft_target(Moe, &draft).is_ok());
+        // Two RTX owners keep the drafter beside the head on the first (#551).
+        let dual = args(&["--draft", "/drafter", "--split-device", "1"]).unwrap();
+        assert!(check_draft_target(Moe, &dual).is_ok());
         // Flash Next has no external drafter path: golden and probe commands refuse it too.
         assert!(check_draft_target(FlashNext, &draft).unwrap_err().to_string().contains("--draft"));
-        for extra in [&["--mtp", "3"][..], &["--split-device", "1"], &["--gqa-kv-cache", "i4m"]] {
+        for extra in [&["--mtp", "3"][..], &["--gqa-kv-cache", "i4m"]] {
             let refused = args(&[&["--draft", "/drafter"][..], extra].concat()).unwrap();
             assert!(check_draft_target(Moe, &refused).is_err(), "{extra:?}");
         }
