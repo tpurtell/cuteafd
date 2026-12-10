@@ -150,15 +150,17 @@ mod tests {
 
     #[test]
     fn route_exchange_matches_native_slot_alignment_and_rejects_overflow() {
-        for rows in [1, 3, 64, 4096] {
-            for lanes in [1, 2, 3] {
-                let payload = (rows * 8 * 4u64).div_ceil(16) * 32;
-                assert_eq!(route_exchange_bytes(rows, 8, lanes).unwrap(),
-                    lanes * 2 * payload.max(256) + 2 * 64 * 8 * 8 + ((lanes * 2 + 3) * 16).max(256) + 256);
+        for decode in [64u64, 128] {
+            for rows in [1, 3, 64, 4096] {
+                for lanes in [1, 2, 3] {
+                    let payload = (rows * 8 * 4u64).div_ceil(16) * 32;
+                    assert_eq!(route_exchange_bytes(rows, 8, lanes, decode).unwrap(),
+                        lanes * 2 * payload.max(256) + 2 * decode * 8 * 8 + ((lanes * 2 + 3) * 16).max(256) + 256);
+                }
             }
         }
         for (rows, topk, lanes) in [(u64::MAX, 8, 3), (64, u64::MAX, 3), (64, 8, u64::MAX)] {
-            assert!(route_exchange_bytes(rows, topk, lanes).is_err());
+            assert!(route_exchange_bytes(rows, topk, lanes, 64).is_err());
         }
         assert_eq!(cuteafd_core::memory_layout::Tag::transport("test/peer-split").kind.category(), Category::Transport);
     }
@@ -226,7 +228,8 @@ mod tests {
             spark: phase_profiles(spark), no_spark: phase_profiles(no_spark),
             post_kv_additional: vec![vec![]; ranks], draft_packing: vec![vec![]; ranks],
             host: admission::HostOwners { expert_input: Default::default(), output: crate::families::mimo_v2::MimoPrefillOutput::LastRow,
-                serving: true, scoring_rows: 64, diagnostic_rows: 256, prefix_bytes: 0, media_bytes: 0, headroom: 0 },
+                serving: true, scoring_rows: 64, decode: Default::default(), diagnostic_rows: 256, prefix_bytes: 0,
+                media_bytes: 0, headroom: 0 },
             spark_reply_formats: Default::default(),
             resident_weights: vec![ResidentWeights(11 << 30); ranks],
             operation: crate::placement::planner::Operation::Serving,

@@ -23,7 +23,8 @@ use cuteafd_core::serving_capacity::{
     CapacityProfile, MemoryReservation, ResolvedCapacity, ResolvedDeviceCapacity,
 };
 
-/// Decode rows a hop or route exchange carries at most.
+/// Decode rows a hop or route exchange carries at the default (`_m64`) capacity; a launch's
+/// own capacity is [`HostOwners::decode`].
 pub const DECODE_ROWS: u64 = 64;
 
 /// Measured post-module baseline for MiMo V2.6 Flash min on SM120, observer
@@ -124,6 +125,8 @@ pub struct HostOwners {
     pub output: MimoPrefillOutput,
     pub serving: bool,
     pub scoring_rows: usize,
+    /// Boot decode capacity: the decode workspace, sampling and Spark decode endpoint rows.
+    pub decode: crate::families::mimo_v2::decode_graph::MimoDecodeCapacity,
     pub diagnostic_rows: usize,
     pub prefix_bytes: u64,
     pub media_bytes: u64,
@@ -139,7 +142,7 @@ impl HostOwners {
             self.expert_input, recipe.kv, self.output, self.serving, self.diagnostic_rows,
             if recipe.gpus == 2 { count } else { 0 },
             usize::try_from(recipe.rings).map_err(|_| Refusal::Overflow("MiMo BMS slots"))?,
-            recipe.prefill_span_rows).map_err(invalid)?;
+            recipe.prefill_span_rows, self.decode).map_err(invalid)?;
         if recipe.embedding == EmbeddingHome::HostPinned {
             owners.push(("mimo/embedding".into(), (recipe.cfg.vocab_size as u64)
                 .checked_mul(recipe.cfg.hidden as u64).and_then(|n| n.checked_mul(2))
@@ -157,7 +160,7 @@ impl HostOwners {
         let maximum = recipe.maximum_pages;
         // Ordered host tables use max(256, pages * rows * 4). The sync buffer
         // uses max(64 MiB, largest table); these are their only slope changes.
-        let table_slope = 4 * recipe.lanes.max(DECODE_ROWS);
+        let table_slope = 4 * recipe.lanes.max(self.decode.rows() as u64);
         let mut starts = vec![1, 65, (64u64 << 20) / table_slope + 1];
         starts.retain(|&n| n <= maximum);
         starts.sort_unstable();
@@ -402,7 +405,8 @@ impl<'a> ProductionInput<'a> {
             (0..=executable).collect()
         };
         let route = if self.gpus == 2 && self.tp2_workspace.iter().any(|&bytes| bytes > 0) {
-            let bytes = route_exchange_bytes(self.prefill.rows.max(DECODE_ROWS), self.cfg.topk as u64, self.lanes)
+            let decode = self.host.decode.rows() as u64;
+            let bytes = route_exchange_bytes(self.prefill.rows.max(decode), self.cfg.topk as u64, self.lanes, decode)
                 .map_err(|error| invalid(error))?;
             [bytes; 2]
         } else { [0; 2] };
@@ -596,7 +600,7 @@ impl MimoRecipe<'_> {
         let spec = HopSpec {
             storage: HopStorage::ReceiveSlots,
             row_bytes: self.cfg.hidden as u64 * 2,
-            rows: self.rows.max(DECODE_ROWS),
+            rows: self.rows.max(self.host.decode.rows() as u64),
             lanes: self.lanes,
             entry_gpu: 0,
             head_gpu: 0,
@@ -1031,8 +1035,9 @@ pub fn resolved_capacity(admitted: &AdmittedMimo, concurrency: u32, rings: u32)
     })
 }
 
-/// Ready route exchange includes receive slots, control and abort words on each rank.
-pub fn route_exchange_bytes(rows: u64, topk: u64, lanes: u64) -> anyhow::Result<u64> {
+/// Ready route exchange includes receive slots, control and abort words on each rank;
+/// the two decode slots carry `decode_rows` (the boot decode capacity) rows each.
+pub fn route_exchange_bytes(rows: u64, topk: u64, lanes: u64, decode_rows: u64) -> anyhow::Result<u64> {
     let slot = |rows: u64| -> anyhow::Result<u64> {
         rows.checked_mul(topk).and_then(|n| n.checked_mul(4)).map(|n| n.div_ceil(16))
             .and_then(|n| n.checked_mul(32)).map(|n| n.max(256))
@@ -1042,7 +1047,7 @@ pub fn route_exchange_bytes(rows: u64, topk: u64, lanes: u64) -> anyhow::Result<
     let slots = prefill_slots.checked_add(2).ok_or_else(|| anyhow::anyhow!("MiMo route slots overflow"))?;
     let control = slots.checked_add(1).and_then(|words| words.checked_mul(16))
         .ok_or_else(|| anyhow::anyhow!("MiMo route control overflow"))?;
-    let decode = slot(64)?.checked_mul(2).ok_or_else(|| anyhow::anyhow!("MiMo decode routes overflow"))?;
+    let decode = slot(decode_rows)?.checked_mul(2).ok_or_else(|| anyhow::anyhow!("MiMo decode routes overflow"))?;
     prefill_slots.checked_mul(slot(rows)?).and_then(|bytes| bytes.checked_add(decode))
         .and_then(|bytes| bytes.checked_add(control.max(256))).and_then(|bytes| bytes.checked_add(256))
         .ok_or_else(|| anyhow::anyhow!("MiMo route exchange bytes overflow"))

@@ -42,29 +42,32 @@ pub(crate) struct LiveLayer {
 /// experts, layer cap) ineligible. So a startup `auto` that binds resolves `on`.
 pub(crate) struct LiveFacts {
     pub graphs: DecodeGraphState,
+    /// Boot decode capacity: the ladder's top rung and the decode-capacity route edge.
+    pub decode: MimoDecodeCapacity,
     pub ineligible: Vec<String>,
     pub required: std::collections::BTreeSet<String>,
     pub abi: LiveDecodeAbiRequirements,
 }
 
-/// The `*_live` program names `layers` launch inside bucketed segments:
-/// `family` for whole-rank programs, `split_family` for head-split layers, and
-/// the head-split norm when `head_split`.
+/// The `*_live` program names `layers` launch inside bucketed segments at the boot
+/// decode capacity `decode` (`_m64` / `_m128`): `family` for whole-rank programs,
+/// `split_family` for head-split layers, and the head-split norm when `head_split`.
 pub(crate) fn required_programs(family: &str, split_family: Option<&str>, kv: MimoKvFormats,
-    layers: &[LiveLayer], head_split: bool) -> std::collections::BTreeSet<String> {
+    layers: &[LiveLayer], head_split: bool, decode: MimoDecodeCapacity) -> std::collections::BTreeSet<String> {
     let name = |stem: &str, split: bool| format!("{}_{stem}_live", if split { split_family.unwrap_or(family) } else { family });
+    let cap = decode.program_cap();
     let mut required = std::collections::BTreeSet::new();
     for l in layers {
         let k = kind(l.attention);
         let tag = kv.record_layout(l.attention).program_tag();
-        for stem in [format!("{k}_qkv_projection_m64"), format!("{k}_qkv_post{tag}"),
-            format!("{k}_attention{tag}_decode_m64")] {
+        for stem in [format!("{k}_qkv_projection_{cap}"), format!("{k}_qkv_post{tag}"),
+            format!("{k}_attention{tag}_decode_{cap}")] {
             required.insert(name(&stem, l.split));
         }
-        if l.o_fp8 != Some(false) { required.insert(name("o_w8_m64", l.split)); }
-        if l.o_fp8 != Some(true) { required.insert(name("o_m64", l.split)); }
+        if l.o_fp8 != Some(false) { required.insert(name(&format!("o_w8_{cap}"), l.split)); }
+        if l.o_fp8 != Some(true) { required.insert(name(&format!("o_{cap}"), l.split)); }
         if l.dense {
-            required.insert(name("ffn_m64", l.split));
+            required.insert(name(&format!("ffn_{cap}"), l.split));
         } else {
             required.insert(name("router_scores", false));
             if l.expert_quant != Some(false) { required.insert(name("expert_input_quant", false)); }
@@ -98,27 +101,39 @@ pub(crate) fn missing_live(facts: &LiveFacts, programs: &Programs<'_>, library: 
 /// a qualified `auto` checks the same and falls back to exact-row instead of failing.
 pub(crate) fn decide(requested: DecodeGraphBuckets, facts: &LiveFacts,
     missing: impl FnOnce(&LiveFacts) -> Vec<String>) -> Result<bool> {
-    resolve(requested, facts.graphs, || if facts.ineligible.is_empty() {
+    resolve(requested, facts.graphs, facts.decode, || if facts.ineligible.is_empty() {
         LiveDecodeRequirements::checked(Vec::new(), missing(facts))
     } else {
         LiveDecodeRequirements::checked(facts.ineligible.clone(), Vec::new())
     })
 }
 
-/// The shared resolver over MiMo's ladder and route thresholds.
-pub(crate) fn resolve(requested: DecodeGraphBuckets, graphs: impl Into<DecodeGraphState>,
+/// The shared resolver over MiMo's ladder (up to the boot capacity) and route thresholds.
+pub(crate) fn resolve(requested: DecodeGraphBuckets, graphs: impl Into<DecodeGraphState>, decode: MimoDecodeCapacity,
     requirements: impl FnOnce() -> LiveDecodeRequirements) -> Result<bool> {
     resolve_decode_graph_buckets_with_preflight("mimo_v2", requested, graphs,
-        zero_waste_row_buckets(DECODE_ROWS), (effective_mode(requested) != requested).then_some(BucketReason::FamilyUnqualified), requirements, check_thresholds)
+        zero_waste_row_buckets(decode.rows()), (effective_mode(requested) != requested).then_some(BucketReason::FamilyUnqualified),
+        requirements, |buckets| check_thresholds(buckets, decode))
 }
 
-fn check_thresholds(buckets: &[usize]) -> Result<()> {
+/// Route edges a bucket may never straddle; the FP8 decode GEMV covers the whole boot
+/// capacity ([`super::fp8_decode_rows`]), so its edge is the ladder's top rung.
+fn check_thresholds(buckets: &[usize], decode: MimoDecodeCapacity) -> Result<()> {
     check_bucket_thresholds(buckets, &[
         ProjectionThreshold { name: "MiMo W8 GEMV", skinny_rows: 8 },
         ProjectionThreshold { name: "MiMo W8 decode", skinny_rows: 16 },
         ProjectionThreshold { name: "MiMo output/router", skinny_rows: 32 },
-        ProjectionThreshold { name: "MiMo decode capacity", skinny_rows: 64 },
+        ProjectionThreshold { name: "MiMo decode capacity", skinny_rows: decode.rows() },
     ])
+}
+
+/// Why a boot capacity cannot bucket: the wide `_m128` `*_live` twins are unqualified, so
+/// `DECODE_ROWS` above 64 keeps exact-row graphs (`auto` falls back, `on` fails closed),
+/// as the other wide-decode families do until their live parity receipt.
+pub(crate) fn wide_live_ineligible(decode: MimoDecodeCapacity) -> Option<String> {
+    (decode != MimoDecodeCapacity::M64).then(|| format!(
+        "MiMo DECODE_ROWS={} live decode buckets are unqualified (the {}_live twins have no bitwise receipt); \
+         wide decode stays exact-row", decode.rows(), decode.program_cap()))
 }
 
 impl StepTables {
@@ -205,14 +220,16 @@ impl MimoEngine<'_> {
                 bms.label()
             ));
         }
+        ineligible.extend(wide_live_ineligible(self.decode));
         let layers = self.weights.layers.iter().enumerate().map(|(index, l)| LiveLayer {
             attention: l.attention, dense: l.dense, split: l.split, o_fp8: Some(l.has("w_o_fp8")),
             expert_quant: Some(!self.tp2_layer(index) && !self.rtx_local_layer(index) && !self.expert_bf16_input(true)),
         }).collect::<Vec<_>>();
         LiveFacts {
             graphs: DecodeGraphState::effective(self.decode_graphs, policies.iter().copied()),
+            decode: self.decode,
             ineligible,
-            required: required_programs(self.family, self.split_family, self.kv_cache, &layers, self.peer.is_some()),
+            required: required_programs(self.family, self.split_family, self.kv_cache, &layers, self.peer.is_some(), self.decode),
             abi: LiveDecodeAbiRequirements {
                 router_select: self.weights.layers.iter().any(|l| !l.dense),
                 embed_gather_bf16: self.embedding.device_gather() && self.embedding.supports_live_gather(),
@@ -222,7 +239,7 @@ impl MimoEngine<'_> {
     }
 
     pub(super) fn graph_rows(&self, live: usize) -> usize {
-        if self.bucketed { zero_waste_row_bucket(live, DECODE_ROWS) } else { live }
+        if self.bucketed { zero_waste_row_bucket(live, self.decode_rows()) } else { live }
     }
 
     pub(super) fn put_step_ids(&self, w: &Workspace<'_>, tokens: &[u32], tables: &StepTables) -> Result<()> {
@@ -351,7 +368,7 @@ impl MimoEngine<'_> {
             };
             self.local_graph(rank, ws, key, || {
                 if tap.is_none() { self.norm_full(rank, ws, weight, deltas, rows, first, second)?; }
-                self.attention_on(rank, ws, kv, layer, rows, "m64", tables, None)?;
+                self.attention_on(rank, ws, kv, layer, rows, self.decode.program_cap(), tables, None)?;
                 if w1.is_none() { self.live_ffn(rank, index, ws, layer, bucket, false, bf16_input)?; }
                 Ok(())
             })?;
@@ -384,7 +401,7 @@ impl MimoEngine<'_> {
         let second = if split { self.recv(rank, slot(index, false, true)) } else { w.delta.buffer.ptr };
         self.norm_on(rank, w, l.ptr("post_norm")?, if split { 2 } else { 1 }, rows, second)?;
         if l.dense {
-            self.dense_ffn(rank, w, l, rows, "m64", true)
+            self.dense_ffn(rank, w, l, rows, self.decode.program_cap(), true)
         } else {
             let bf16 = self.tp2_layer(index) || self.rtx_local_layer(index) || bf16_input;
             self.moe_front_on_accounted(rank, index, w, l, bucket, true, bf16, false)
@@ -399,8 +416,8 @@ mod tests {
     fn facts(graphs: DecodeGraphState) -> LiveFacts {
         let layers = [MimoAttention::Full, MimoAttention::Sliding].map(|attention| LiveLayer {
             attention, dense: attention == MimoAttention::Full, split: false, o_fp8: None, expert_quant: None });
-        LiveFacts { graphs, ineligible: Vec::new(),
-            required: required_programs("mimop", None, MimoKvFormats::default(), &layers, false),
+        LiveFacts { graphs, decode: MimoDecodeCapacity::M64, ineligible: Vec::new(),
+            required: required_programs("mimop", None, MimoKvFormats::default(), &layers, false, MimoDecodeCapacity::M64),
             abi: LiveDecodeAbiRequirements { router_select: true, embed_gather_bf16: true, ..Default::default() } }
     }
 
@@ -453,12 +470,13 @@ mod tests {
         let layer = |attention, dense, o_fp8, expert_quant| LiveLayer { attention, dense, split: true, o_fp8, expert_quant };
         let kv = MimoKvFormats::default();
         let startup = required_programs("mimop", Some("mimop2"), kv,
-            &[layer(MimoAttention::Full, true, None, None), layer(MimoAttention::Sliding, false, None, None)], true);
+            &[layer(MimoAttention::Full, true, None, None), layer(MimoAttention::Sliding, false, None, None)], true,
+            MimoDecodeCapacity::M64);
         for o_fp8 in [false, true] {
             for expert_quant in [false, true] {
                 let placed = required_programs("mimop", Some("mimop2"), kv, &[
                     layer(MimoAttention::Full, true, Some(o_fp8), Some(expert_quant)),
-                    layer(MimoAttention::Sliding, false, Some(o_fp8), Some(expert_quant))], true);
+                    layer(MimoAttention::Sliding, false, Some(o_fp8), Some(expert_quant))], true, MimoDecodeCapacity::M64);
                 assert!(placed.is_subset(&startup), "{placed:?} not within {startup:?}");
             }
         }
@@ -565,7 +583,7 @@ mod tests {
             head: crate::families::mimo_v2::head::MimoHead::Bf16(DeviceAllocation::new(&library, 256, crate::shared::memory::TEST)?),
             output_fp8: false };
         let engine = MimoEngine::new(&library, &programs, cfg, weights, Rc::new(stream),
-            64, 64, 16384, 1, 1, embedding, MimoKvFormats::default(), MimoPrefillOutput::AllRows)?;
+            64, 64, 16384, 1, 1, embedding, MimoKvFormats::default(), MimoPrefillOutput::AllRows, MimoDecodeCapacity::M64)?;
         // Plain device storage on the engine's GPU; the stub reads the ready word from operand 0.
         fixture.configure_device_flags(&library, 0)?;
         let operand = DeviceAllocation::new(&library, 256, crate::shared::memory::TEST)?;
@@ -592,10 +610,10 @@ mod tests {
     #[test]
     fn every_bucket_preserves_routes_slots_and_verify_members() -> Result<()> {
         let ladder = zero_waste_row_buckets(DECODE_ROWS);
-        check_thresholds(ladder)?;
+        check_thresholds(ladder, MimoDecodeCapacity::M64)?;
         for edge in [8, 16, 32] {
             let crossed = ladder.iter().copied().filter(|&rung| rung != edge).collect::<Vec<_>>();
-            assert!(check_thresholds(&crossed).is_err());
+            assert!(check_thresholds(&crossed, MimoDecodeCapacity::M64).is_err());
         }
         for live in 1..=DECODE_ROWS {
             let mut tables = graph_prewarm_tables(live, 2);
@@ -623,12 +641,54 @@ mod tests {
         Ok(())
     }
 
+    /// #438: the 128-row capacity keys its ladder to 128 (rungs 96 and 128 past 64) with the
+    /// FP8 decode edge at 128, names the `_m128` twins, and stays exact-row until they are
+    /// qualified: `auto` falls back without probing, `on` fails closed naming the reason.
+    #[test]
+    fn wide_capacity_ladder_twins_and_exact_row_policy() -> Result<()> {
+        use cuteafd_loader::serving_capacity::decode_graph_buckets::effective_zero_waste_row_buckets;
+        let wide = MimoDecodeCapacity::M128;
+        let ladder = zero_waste_row_buckets(wide.rows());
+        check_thresholds(ladder, wide)?;
+        assert_eq!(ladder.last(), Some(&128));
+        assert!(ladder.contains(&64) && ladder.contains(&96));
+        assert_eq!(effective_zero_waste_row_buckets(128).last(), Some(&128));
+        for (live, bucket) in [(64, 64), (65, 96), (96, 96), (97, 128), (128, 128)] {
+            assert_eq!(zero_waste_row_bucket(live, wide.rows()), bucket, "{live}");
+        }
+        // The m64 ladder can never reach a 65-row step; the capacity edge is the top rung.
+        assert_eq!(zero_waste_row_buckets(DECODE_ROWS).last(), Some(&64));
+        for edge in [8, 16, 32] {
+            let crossed = ladder.iter().copied().filter(|&rung| rung != edge).collect::<Vec<_>>();
+            assert!(check_thresholds(&crossed, wide).is_err(), "{edge}");
+        }
+        let layers = [MimoAttention::Full, MimoAttention::Sliding].map(|attention| LiveLayer {
+            attention, dense: attention == MimoAttention::Full, split: false, o_fp8: None, expert_quant: None });
+        let required = required_programs("mimop", None, MimoKvFormats::default(), &layers, false, wide);
+        for name in ["mimop_full_qkv_projection_m128_live", "mimop_swa_attention_kvint8_decode_m128_live",
+            "mimop_o_w8_m128_live", "mimop_o_m128_live", "mimop_ffn_m128_live"] {
+            assert!(required.contains(name), "{name} in {required:?}");
+        }
+        assert!(!required.iter().any(|name| name.contains("_m64")), "{required:?}");
+        assert!(wide_live_ineligible(MimoDecodeCapacity::M64).is_none());
+        let reason = wide_live_ineligible(wide).unwrap();
+        assert!(reason.contains("DECODE_ROWS=128") && reason.contains("m128_live"), "{reason}");
+        let facts = LiveFacts { graphs: DecodeGraphState::Captured, decode: wide, ineligible: vec![reason],
+            required, abi: Default::default() };
+        let unprobed = |_: &LiveFacts| -> Vec<String> { panic!("wide decode must not probe live programs") };
+        assert!(!decide(DecodeGraphBuckets::Auto, &facts, unprobed)?);
+        let error = decide(DecodeGraphBuckets::On, &facts, |_| Vec::new()).unwrap_err().to_string();
+        assert!(error.contains("DECODE_ROWS=128"), "{error}");
+        Ok(())
+    }
+
     #[test]
     fn rotated_i8_i4mr_enforces_exact_only_bucket_policy_and_public_cli_gate() -> Result<()> {
         #[cfg(feature = "bms-rht128-candidate")]
         use cuteafd_core::{GqaBmsKvLayout, MimoServingKvLayout};
         let facts = LiveFacts {
             graphs: DecodeGraphState::Captured,
+            decode: MimoDecodeCapacity::M64,
             ineligible: vec![
                 "rotated BMS KV format i8:i4mr requires exact-row execution (live_rows=False)".to_string(),
             ],

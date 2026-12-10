@@ -375,10 +375,10 @@ mod tests {
         }
         let one = super::super::admission::future_host_workspaces(&cfg, 4096, 2, 1, 1 << 20,
             1 << 20, 6, MimoExpertInput::Fp8, MimoKvFormats::default(), MimoPrefillOutput::LastRow,
-            true, 256, 0, 20, 16384).unwrap();
+            true, 256, 0, 20, 16384, Default::default()).unwrap();
         let two = super::super::admission::future_host_workspaces(&cfg, 4096, 2, 2, 1 << 20,
             1 << 20, 6, MimoExpertInput::Fp8, MimoKvFormats::default(), MimoPrefillOutput::LastRow,
-            true, 256, 0, 20, 16384).unwrap();
+            true, 256, 0, 20, 16384, Default::default()).unwrap();
         for kind in ["prefill.ordered-tables", "decode.ordered-tables"] {
             let sum = |demands: &[(String, u64)]| demands.iter().filter(|(name, _)| name.ends_with(kind))
                 .map(|(_, bytes)| bytes).sum::<u64>();
@@ -388,7 +388,7 @@ mod tests {
         assert!(two.iter().any(|(name, bytes)| name == "mimo/transport/rdma-rings" && *bytes > 0));
         assert!(super::super::admission::future_host_workspaces(&cfg, usize::MAX, 4, 2, u64::MAX,
             1 << 20, 6, MimoExpertInput::Fp8, MimoKvFormats::default(), MimoPrefillOutput::LastRow,
-            true, 256, 0, 20, 16384).is_err());
+            true, 256, 0, 20, 16384, Default::default()).is_err());
     }
 
     #[test]
@@ -401,7 +401,7 @@ mod tests {
                         let demands = |kv| super::super::admission::future_host_workspaces(
                             &cfg, 4096, waves, ranks, 1 << 20, 1 << 20, 6,
                             MimoExpertInput::Fp8, kv, MimoPrefillOutput::LastRow,
-                            true, 256, 0, rings, span).unwrap();
+                            true, 256, 0, rings, span, Default::default()).unwrap();
                         let legacy = demands(MimoKvFormats::default());
                         assert!(!legacy.iter().any(|(name, _)| name.contains("/bms-seal-upload.")));
                         let bms = demands(MimoKvFormats {

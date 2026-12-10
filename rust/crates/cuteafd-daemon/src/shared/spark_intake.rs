@@ -2224,8 +2224,9 @@ mod tests {
             for ranks in [1, 2, 6] { for rows in [1, 64, 256] { for waves in [1, 3, 4] {
                 // Reload resets the fake DSO's bounded, lifetime-wide event registry.
                 let library = fixture.load()?;
-                let endpoints = admission::spark_endpoints(rows, MimoExpertInput::Fp8)?;
-                let reservation = admission::transport_reservations(&cfg, 1, 0, rows, waves, ranks, cuteafd_core::SparkReplyFormat::Bf16)?;
+                let endpoints = admission::spark_endpoints(rows, MimoExpertInput::Fp8, Default::default())?;
+                let reservation = admission::transport_reservations(&cfg, 1, 0, rows, waves, ranks,
+                    cuteafd_core::SparkReplyFormat::Bf16, Default::default())?;
                 let planned = reservation.iter().find(|item| item.name == "transport.spark_intake_planes").unwrap().bytes;
                 let owner = "test/mimo-endpoint-reservation";
                 let _owner = cuteafd_ffi::memory_ledger::owner(owner);

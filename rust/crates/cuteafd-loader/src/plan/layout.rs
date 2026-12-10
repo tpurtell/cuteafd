@@ -839,7 +839,7 @@ mod selected_spark_io_tests {
         let working = SparkWorkingSet { spark_layers: vec![3], spark_ranks: 6,
             prefill_lanes: 2, ..Default::default() };
         let endpoints = crate::families::mimo_v2::admission::spark_endpoints(4096,
-            crate::families::mimo_v2::MimoExpertInput::Fp8).unwrap();
+            crate::families::mimo_v2::MimoExpertInput::Fp8, Default::default()).unwrap();
         let io = working.rank_endpoints_io(0, ExpertGeometry::MIMO_V26_PRO, &endpoints,
             cuteafd_core::SparkRings { max_frame_bytes: 64 << 20, depth: 8,
                 slot_bytes: 8 << 20, alignment: 4096 }).unwrap();

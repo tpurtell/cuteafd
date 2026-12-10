@@ -37,7 +37,7 @@
 //! Every copy is enqueued on the engine stream, in order with the forward passes, and `drain`
 //! synchronizes it. Under a head split each GPU keeps its own KV heads: its pages and ring rows
 //! are copied on that GPU's stream into its own mark arena (the same slot on both GPUs).
-use super::engine::{MimoEngine, MimoPlacement, DECODE_ROWS, PAGE_ROWS, RING_ROWS};
+use super::engine::{MimoEngine, MimoPlacement, PAGE_ROWS, RING_ROWS};
 use super::mtp::HIDDEN_ROWS;
 use crate::shared::memory::device::{Allocation, Device};
 use crate::shared::memory::Tag;
@@ -75,10 +75,11 @@ impl RingState {
 }
 
 /// How far below the committed frontier a capture may land: what the SWA rings keep past a
-/// step's rows (`kept`: the widest kept window). Over BMS pages none: the open page's staging
-/// and its pool page change when it seals, so only the committed frontier's are its own.
-fn capture_reach(kept: usize, bms: bool) -> usize {
-    if bms { 0 } else { RING_ROWS.saturating_sub(DECODE_ROWS + kept) }
+/// step's `decode_rows` rows (the boot decode capacity; `kept`: the widest kept window). Over
+/// BMS pages none: the open page's staging and its pool page change when it seals, so only
+/// the committed frontier's are its own.
+fn capture_reach(kept: usize, bms: bool, decode_rows: usize) -> usize {
+    if bms { 0 } else { RING_ROWS.saturating_sub(decode_rows + kept) }
 }
 
 pub(crate) struct MimoPrefix<'e, 'a> {
@@ -175,7 +176,7 @@ impl<'e, 'a> MimoPrefix<'e, 'a> {
         let draft_offset = offsets[0];
         let draft_metadata = if let Some(drafter) = engine.drafter.as_ref().filter(|_| warm_draft) {
             // Leave room for speculative writes and the target mark's capture reach.
-            let rows = draft_mark_rows(window);
+            let rows = draft_mark_rows(window, engine.decode_rows());
             let row = drafter.kv_cache.plane_record_bytes(drafter.cfg.kv_heads, drafter.cfg.head_dim);
             for (rank, buffer) in drafter.context_rings() {
                 states.push(RingState { rank, buffer, row, ring_rows: super::dflash::RING,
@@ -339,8 +340,8 @@ impl<'e, 'a> MimoPrefix<'e, 'a> {
     }
 }
 
-fn draft_mark_rows(window: usize) -> usize {
-    super::dflash::RING - DECODE_ROWS - RING_ROWS.saturating_sub(DECODE_ROWS + window)
+fn draft_mark_rows(window: usize, decode_rows: usize) -> usize {
+    super::dflash::RING - decode_rows - RING_ROWS.saturating_sub(decode_rows + window)
 }
 
 /// The last `min(len, rows)` positions before `len` of ring `ring` as runs whose ring slots do
@@ -405,7 +406,7 @@ impl PrefixFamily for MimoPrefix<'_, '_> {
 
     fn capture_reach(&self) -> usize {
         let kept = self.states.iter().filter(|s| !s.draft).map(|s| s.rows).max().unwrap_or(0);
-        capture_reach(kept, self.engine.bms.is_some())
+        capture_reach(kept, self.engine.bms.is_some(), self.engine.decode_rows())
     }
 
     fn pages<'p>(&self, placement: &'p MimoPlacement) -> &'p [u32] {
@@ -517,33 +518,42 @@ impl PrefixFamily for MimoPrefix<'_, '_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{capture_reach, draft_mark_rows, runs, DECODE_ROWS, RING_ROWS};
+    use super::{capture_reach, draft_mark_rows, runs, RING_ROWS};
+    use super::super::engine::DECODE_ROWS;
 
     /// Over BMS pages a capture lands only at the committed frontier: a capture lagging across
     /// a page end (committed 65..124, capture at 60) would copy a sealed page as open and the
     /// next page's staged rows as its open-page segment. K1 records keep the ring's reach.
     #[test]
     fn bms_captures_never_lag_the_committed_frontier() {
-        for kept in [64, 128, RING_ROWS] {
-            assert_eq!(capture_reach(kept, true), 0);
-            assert_eq!(capture_reach(kept, false), RING_ROWS.saturating_sub(DECODE_ROWS + kept));
+        for decode in [DECODE_ROWS, 128] {
+            for kept in [64, 128, RING_ROWS] {
+                assert_eq!(capture_reach(kept, true, decode), 0);
+                assert_eq!(capture_reach(kept, false, decode), RING_ROWS.saturating_sub(decode + kept));
+            }
         }
-        assert!(capture_reach(64, false) > 0, "K1 captures may lag the frontier");
+        assert!(capture_reach(64, false, DECODE_ROWS) > 0, "K1 captures may lag the frontier");
+        // A 128-row capacity keeps the 128-row window and one full step: no lag remains (#438).
+        assert_eq!(capture_reach(128, false, 128), 0);
         let source = include_str!("prefix.rs").split("\n#[cfg(test)]\nmod tests").next().unwrap();
-        assert!(source.contains("capture_reach(kept, self.engine.bms.is_some())"));
+        assert!(source.contains("capture_reach(kept, self.engine.bms.is_some(), self.engine.decode_rows())"));
         assert!(source.contains("placement.len - len > self.capture_reach()"), "capture enforces the reach");
     }
 
     #[test]
     fn draft_marks_exclude_speculative_and_target_reach_overwrites() {
         let ring = super::super::dflash::RING;
-        for window in [64, 128, 192, 256] {
-            let rows = draft_mark_rows(window);
-            let reach = RING_ROWS.saturating_sub(DECODE_ROWS + window);
-            assert!(rows + DECODE_ROWS + reach <= ring);
-            assert_eq!(runs(2, ring, rows, 4096).iter().map(|r| r.2).sum::<usize>(), rows);
+        for decode in [DECODE_ROWS, 128] {
+            for window in [64, 128, 192, 256] {
+                let rows = draft_mark_rows(window, decode);
+                let reach = RING_ROWS.saturating_sub(decode + window);
+                assert!(rows + decode + reach <= ring);
+                assert_eq!(runs(2, ring, rows, 4096).iter().map(|r| r.2).sum::<usize>(), rows);
+            }
         }
-        assert_eq!(draft_mark_rows(128), 896);
+        // Every window the 128-row capacity admits (at most RING_ROWS - 128) keeps the m64 mark rows.
+        for window in [64, 128] { assert_eq!(draft_mark_rows(window, 128), draft_mark_rows(window, DECODE_ROWS)); }
+        assert_eq!(draft_mark_rows(128, DECODE_ROWS), 896);
         assert_eq!(runs(3, ring, 896, 64), vec![(3 * ring, 0, 64)]);
     }
 
