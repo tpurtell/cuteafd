@@ -182,6 +182,61 @@ G5B_WORKER_EXPERT_LOAD_MARKERS: tuple[str, ...] = (
 )
 G6_DEFAULT_CENSUS_TOLERANCE_MIB = 16.0  # <= 16 MiB census tolerance
 
+# Families whose prefix-cache partial/fresh-continuation restore uses documented bounded-replay
+# approximation (AGENTS.md: DeepSeek V4.1 Encoder SWA Bounded Replay §3.2.2) and whose `baseline.rs`
+# `cache_exact` check therefore legitimately reports `status="info"` when whole-prompt and whole-turn
+# restores pass byte-identically (`exact(2)`) and ONLY `continuation_covered` is False.
+# Exact families MUST continue to require `status="pass"`.
+APPROXIMATE_PREFIX_REPLAY_FAMILIES: frozenset[str] = frozenset({"deepseek_v41"})
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_G5A_EXPLICIT_FAULT_LINE_TOKENS: tuple[str, ...] = (
+    "failing over explicitly to local mappedtable",
+    "spark remotearena engram read failed",
+    "spark remotearena engram read unavailable",
+    "remotearena terminal failure",
+    "remotearena dma quiescence",
+    "remotearena work completion error",
+    "remotearena ib_drain_sq",
+    "fail_and_drain",
+    "drain_qp",
+    "ib_drain_sq",
+    "drain_elapsed",
+    "health::record_failure",
+    "process-terminal",
+    "native target worker stopped",
+    "expert receive failed",
+    "expert waves abandoned",
+    "spark exchange:",
+)
+_G5A_REMOTE_ARENA_FAULT_QUALIFIERS: tuple[str, ...] = (
+    "fail",
+    "error",
+    "terminal",
+    "drain",
+    "quiesc",
+    "timeout",
+    "disconnect",
+    "unavailable",
+    "broken",
+    "mid-burst",
+)
+_G5A_HEALTH_TERMINAL_REASONS: tuple[str, ...] = (
+    "remotearena terminal failure",
+    "health::record_failure",
+    "expert receive failed",
+    "expert waves abandoned",
+    "spark exchange",
+    "scheduler stopped",
+    "native tp roce",
+    "expert dispatch failed",
+    "expert response failed",
+    "expert session teardown failed",
+)
+_G5A_SUBSEC_ISO_TS_RE = re.compile(
+    r"(?P<ts>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3,9}(?:Z|[+-]\d{2}:\d{2}))"
+)
+
 LOCKED_RDMA_DEFAULTS: dict[str, Any] = {
     "max_inflight_write_bytes": "unbounded",
     "use_ro1_write_source": False,
@@ -2278,6 +2333,34 @@ def build_qual_plan(
         primary_fill = engram_fill_modes[0]
         g4_seed = f"{nonce_seed}-g4-interference"
         pair_seeds["g4-interference"] = [g4_seed]
+        g4_base_cmd, g4_base_stop, g4_base_env, g4_base_fb = _make_launch_and_stop(
+            repo_root=repo_root,
+            config_path=str(config_path),
+            wip_slot=args.wip,
+            topology=topology,
+            set_pairs=[("ENGRAM_PLACEMENT", "local"), ("ENGRAM_WARM", "off")],
+            extra_env={**rdma_env, "CUTEAFD_BENCH_NONCE_SEED": g4_seed},
+            ready_timeout_s=args.ready_timeout_s,
+            explicit_instance_or_hosts=explicit_override,
+        )
+        g4_base_arm = ArmSpec(
+            stage="g4-interference",
+            pair_index=0,
+            arm_id="g4-interference-local",
+            role="baseline",
+            label=f"G4 Interference local baseline ({topo_summary['label']})",
+            engram_placement="local",
+            engram_fill=None,
+            host_cache_placement=None,
+            host_cache_bytes=None,
+            nonce_seed=g4_seed,
+            config_path=str(config_path),
+            launch_command=g4_base_cmd,
+            stop_command=g4_base_stop,
+            launch_env=g4_base_env,
+            expected_spark_owners=[],
+            fallback_cleanup_commands=g4_base_fb,
+        )
         g4_extra = {**rdma_env, **candidate_feature_env, "CUTEAFD_BENCH_NONCE_SEED": g4_seed}
         if primary_fill == "rdma":
             g4_extra["CUTEAFD_SPARKNEST_RUN_DIR"] = "/nonexistent/remote-arena-rdma-fill"
@@ -2312,6 +2395,8 @@ def build_qual_plan(
             fallback_cleanup_commands=g4_fb,
         )
         g4_interference_plan = {
+            "comparison_mode": "matched_burst_spark_vs_local",
+            "baseline_arm": asdict(g4_base_arm),
             "arm": asdict(g4_arm),
             "budgets": {
                 "max_decode_read_us_per_rank": g4_max_read_us,
@@ -3617,25 +3702,168 @@ def extract_spec_lossless_summary(report: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def extract_cache_exact_summary(report: Mapping[str, Any]) -> dict[str, Any]:
-    """Extracts `cache_exact` verification status from a bench report."""
+    """Extracts `cache_exact` verification status from a bench report.
+
+    Preserves strict `status == "pass"` requirements for all exact prefix-cache families.
+    For documented bounded-replay families (`APPROXIMATE_PREFIX_REPLAY_FAMILIES`, currently
+    `deepseek_v41`), `cuteafd-bench/src/baseline.rs` downgrades `CheckStatus::Pass` to
+    `CheckStatus::Info` strictly when all whole-prompt and whole-turn restores passed
+    byte-identically (`exact(2)`) and ONLY `continuation_covered` is False (`short fresh
+    continuation path not covered`). Accept that exact `"info"` shape only when every
+    whole-restore metric and summary invariant is positively proven.
+    """
+    srv = report.get("server") if isinstance(report, Mapping) else None
+    family = str(srv.get("family") or "").strip().lower() if isinstance(srv, Mapping) else ""
+
+    ce: Mapping[str, Any] | None = None
     if isinstance(report, Mapping) and isinstance(report.get("cache_exact"), Mapping):
         ce = report["cache_exact"]
-        if isinstance(ce.get("pass"), bool):
-            return {"present": True, "pass": ce["pass"], "status": "pass" if ce["pass"] else "fail"}
-        status = str(ce.get("status") or "").lower()
-        if status in ("pass", "fail"):
-            return {"present": True, "pass": status == "pass", "status": status}
+    if ce is None and isinstance(report, Mapping):
+        baseline = report.get("baseline")
+        quality = baseline.get("quality") if isinstance(baseline, Mapping) else None
+        checks = quality.get("checks") if isinstance(quality, Mapping) else None
+        if isinstance(checks, list):
+            for chk in checks:
+                if isinstance(chk, Mapping) and chk.get("id") in ("cache_exact", "cache"):
+                    ce = chk
+                    break
+    if ce is None and isinstance(report, Mapping):
+        ce = _find_bench_panel_result(report, "cache_exact")
 
-    baseline = report.get("baseline") if isinstance(report, Mapping) else None
-    quality = baseline.get("quality") if isinstance(baseline, Mapping) else None
-    checks = quality.get("checks") if isinstance(quality, Mapping) else None
-    if isinstance(checks, list):
-        for chk in checks:
-            if isinstance(chk, Mapping) and chk.get("id") in ("cache_exact", "cache"):
-                status = str(chk.get("status") or "").lower()
-                if status in ("pass", "fail"):
-                    return {"present": True, "pass": status == "pass", "status": status}
-    return {"present": False, "pass": None, "status": "missing"}
+    if not isinstance(ce, Mapping):
+        return {"present": False, "pass": None, "status": "missing", "family": family or None}
+
+    if isinstance(ce.get("pass"), bool):
+        return {
+            "present": True,
+            "pass": ce["pass"],
+            "status": "pass" if ce["pass"] else "fail",
+            "family": family or None,
+        }
+
+    status = str(ce.get("status") or "").strip().lower()
+    summary = str(ce.get("summary") or "")
+    metrics = ce.get("metrics") if isinstance(ce.get("metrics"), Mapping) else {}
+    cvc = metrics.get("continuation_vs_cold")
+    cvc_kl = _as_finite_float(cvc.get("kl")) if isinstance(cvc, Mapping) else None
+
+    if status == "pass":
+        return {
+            "present": True,
+            "pass": True,
+            "status": "pass",
+            "family": family or None,
+            "continuation_vs_cold_kl": cvc_kl,
+        }
+    if status == "fail":
+        return {
+            "present": True,
+            "pass": False,
+            "status": "fail",
+            "family": family or None,
+            "continuation_vs_cold_kl": cvc_kl,
+            "summary": summary or None,
+        }
+    if status == "info":
+        is_approx_family = family in APPROXIMATE_PREFIX_REPLAY_FAMILIES
+        prompt_tokens = metrics.get("prompt_tokens")
+        prompt_restored = metrics.get("prompt_restored")
+        prompt_rows_compared = metrics.get("prompt_rows_compared")
+        turn_tokens = metrics.get("turn_tokens")
+        turn_restored = metrics.get("turn_restored")
+        turn_rows_compared = metrics.get("turn_rows_compared")
+        turn_prompt_rows_compared = metrics.get("turn_prompt_rows_compared")
+        continuation_covered = metrics.get("continuation_covered")
+
+        metrics_exact = (
+            _is_nonneg_int(prompt_tokens)
+            and int(prompt_tokens) > 0
+            and _is_nonneg_int(prompt_restored)
+            and int(prompt_restored) == int(prompt_tokens)
+            and _is_nonneg_int(prompt_rows_compared)
+            and int(prompt_rows_compared) >= 2
+            and _is_nonneg_int(turn_tokens)
+            and int(turn_tokens) > 0
+            and _is_nonneg_int(turn_restored)
+            and int(turn_restored) == int(turn_tokens)
+            and _is_nonneg_int(turn_rows_compared)
+            and int(turn_rows_compared) >= 2
+            and _is_nonneg_int(turn_prompt_rows_compared)
+            and int(turn_prompt_rows_compared) >= 2
+        )
+        continuation_uncovered = continuation_covered is False
+
+        m_prompt = re.search(r"prompt end:\s*(\d+)\s+restored,\s*(\d+)\s+rows byte-identical", summary)
+        m_turn = re.search(r"turn end:\s*(\d+)\s+restored,\s*(\d+)\s+rows byte-identical", summary)
+        summary_has_failure = any(
+            bad in summary
+            for bad in (
+                "DIFFER",
+                "no whole restore",
+                "did not reproduce",
+                "no decode rows recorded",
+                "turn's prompt:",
+            )
+        )
+        summary_exact = (
+            metrics_exact
+            and not summary_has_failure
+            and "short fresh continuation path not covered" in summary
+            and m_prompt is not None
+            and m_turn is not None
+            and int(m_prompt.group(1)) == int(prompt_tokens)
+            and int(m_prompt.group(2)) == int(prompt_rows_compared)
+            and int(m_turn.group(1)) == int(turn_tokens)
+            and int(m_turn.group(2)) == int(turn_rows_compared)
+        )
+        if isinstance(cvc, Mapping):
+            top1_raw = cvc.get("top1")
+            top1_ok = top1_raw is True or (_is_nonneg_int(top1_raw) and int(top1_raw) == 1)
+            warm_arg = cvc.get("warm_argmax")
+            cold_arg = cvc.get("cold_argmax")
+            argmax_ok = (
+                _is_nonneg_int(warm_arg)
+                and _is_nonneg_int(cold_arg)
+                and int(warm_arg) == int(cold_arg)
+            )
+            cvc_ok = cvc_kl is not None and cvc_kl >= 0.0 and top1_ok and argmax_ok
+        else:
+            cvc_ok = True
+
+        whole_restores_exact = bool(metrics_exact and summary_exact)
+        passed = bool(is_approx_family and whole_restores_exact and continuation_uncovered and cvc_ok)
+        if passed:
+            reason = "approximate_replay_exact_whole_restores_continuation_uncovered"
+        elif not is_approx_family:
+            reason = "info_status_disallowed_for_exact_family"
+        elif not continuation_uncovered:
+            reason = "continuation_covered_not_false_under_info_status"
+        elif not cvc_ok:
+            reason = "continuation_vs_cold_argmax_or_kl_invalid"
+        else:
+            reason = "incomplete_whole_restore_evidence_under_info_status"
+
+        return {
+            "present": True,
+            "pass": passed,
+            "status": "info",
+            "family": family or None,
+            "exact_whole_restores": whole_restores_exact,
+            "continuation_covered": continuation_covered if isinstance(continuation_covered, bool) else None,
+            "continuation_vs_cold_kl": cvc_kl,
+            "approximate_replay_family": is_approx_family,
+            "reason": reason,
+            "summary": summary or None,
+        }
+
+    return {
+        "present": True,
+        "pass": False,
+        "status": status or "unknown",
+        "family": family or None,
+        "continuation_vs_cold_kl": cvc_kl,
+        "summary": summary or None,
+    }
 
 
 def evaluate_g2_fidelity_comparison(
@@ -3653,6 +3881,7 @@ def evaluate_g2_fidelity_comparison(
     base_fid = extract_bench_fidelity_summary(baseline_report)
     cand_fid = extract_bench_fidelity_summary(candidate_report)
     cand_spec = extract_spec_lossless_summary(candidate_report)
+    base_cache = extract_cache_exact_summary(baseline_report)
     cand_cache = extract_cache_exact_summary(candidate_report)
 
     violations: list[str] = []
@@ -3693,7 +3922,22 @@ def evaluate_g2_fidelity_comparison(
             )
     if require_cache_exact:
         if cand_cache["pass"] is not True:
-            violations.append(f"cache_exact failed or missing (status={cand_cache['status']!r})")
+            reason_suffix = f", reason={cand_cache['reason']!r}" if cand_cache.get("reason") else ""
+            violations.append(f"cache_exact failed or missing (status={cand_cache['status']!r}{reason_suffix})")
+        else:
+            if base_cache.get("status") == "pass" and cand_cache.get("status") != "pass":
+                violations.append(
+                    f"cache_exact regressed from baseline status='pass' to candidate status={cand_cache['status']!r}"
+                )
+            base_cvc_kl = base_cache.get("continuation_vs_cold_kl")
+            cand_cvc_kl = cand_cache.get("continuation_vs_cold_kl")
+            if base_cvc_kl is not None and cand_cvc_kl is not None:
+                cvc_kl_delta = cand_cvc_kl - base_cvc_kl
+                if abs(cvc_kl_delta) > max_kl_delta + 1e-12:
+                    violations.append(
+                        f"cache_exact continuation_vs_cold KL delta vs local |{cvc_kl_delta:.8f}| "
+                        f"exceeds max_kl_delta={max_kl_delta:.8f}"
+                    )
 
     if greedy_comparison is not None and not greedy_comparison.get("text_exact"):
         violations.append(
@@ -3717,6 +3961,7 @@ def evaluate_g2_fidelity_comparison(
         "prefill_kl_delta": round(prefill_kl_delta, 10) if prefill_kl_delta is not None else None,
         "max_kl_delta": max_kl_delta,
         "spec_lossless_set": cand_spec,
+        "baseline_cache_exact": base_cache,
         "cache_exact": cand_cache,
         "violations": violations,
     }
@@ -4306,11 +4551,15 @@ def evaluate_g4_interference(
     quiet_metrics: Mapping[str, Any],
     burst_metrics: Mapping[str, Any],
     *,
+    baseline_burst_metrics: Mapping[str, Any] | None = None,
     max_decode_read_us_per_rank: float = G4_MAX_DECODE_READ_US_PER_RANK,
     max_spark_cpu_delta_pct: float = G4_MAX_SPARK_CPU_DELTA_PCT,
     max_moe_tpot_p99_regression_pct: float = G4_MAX_MOE_TPOT_P99_REGRESSION_PCT,
 ) -> dict[str, Any]:
-    """Enforces G4 interference budgets: decode READ <= 50 us/rank, Spark CPU delta < 2%, MoE TPOT p99 <= 5%, clean thermal."""
+    """Enforces G4 interference budgets at matched burst load (`spark` vs `local`):
+    decode READ <= 50 us/rank, Spark CPU delta (burst - quiet) < 2%, matched-load MoE TPOT p99
+    regression <= 5% (`spark_burst` vs `local_burst`), `other_bytes == 0`, and clean thermal windows.
+    """
     violations: list[str] = []
 
     read_us = _as_finite_float(burst_metrics.get("decode_read_latency_us_per_rank"))
@@ -4343,27 +4592,93 @@ def evaluate_g4_interference(
                         f"{host}: Spark CPU delta {delta:.3f}% violates budget < {max_spark_cpu_delta_pct:.3f}%"
                     )
 
-    quiet_p99 = _as_finite_float(quiet_metrics.get("moe_tpot_p99_ms"))
+    # Matched-load spark-burst vs local-burst MoE TPOT p99 comparison (NEVER quiet vs burst!).
+    matched_load_ok = True
+    baseline_p99: float | None = None
     burst_p99 = _as_finite_float(burst_metrics.get("moe_tpot_p99_ms"))
     tpot_regression_pct: float | None = None
-    if quiet_p99 is not None and burst_p99 is not None and quiet_p99 > 0.0:
-        tpot_regression_pct = round(100.0 * (burst_p99 - quiet_p99) / quiet_p99, 4)
-        if tpot_regression_pct > max_moe_tpot_p99_regression_pct:
-            violations.append(
-                f"MoE TPOT p99 regression {tpot_regression_pct:.3f}% exceeds budget <= {max_moe_tpot_p99_regression_pct:.3f}%"
-            )
 
-    # Check memory other_bytes == 0 if supplied.
-    for label, rec in (("quiet", quiet_metrics), ("burst", burst_metrics)):
+    if not isinstance(baseline_burst_metrics, Mapping):
+        matched_load_ok = False
+        violations.append(
+            "missing matched-load local baseline burst metrics (refusing unmatched quiet-vs-burst MoE TPOT p99 comparison)"
+        )
+    else:
+        base_lp = baseline_burst_metrics.get("load_profile")
+        cand_lp = burst_metrics.get("load_profile")
+        if base_lp is not None or cand_lp is not None:
+            if not isinstance(base_lp, Mapping) or not isinstance(cand_lp, Mapping) or dict(base_lp) != dict(cand_lp):
+                matched_load_ok = False
+                violations.append(
+                    f"unmatched G4 load_profile between local baseline ({base_lp!r}) and spark burst ({cand_lp!r})"
+                )
+            elif str(cand_lp.get("mode") or "").lower() == "quiet" or (
+                _is_nonneg_int(cand_lp.get("prefill_burst_count")) and int(cand_lp["prefill_burst_count"]) <= 0
+            ):
+                matched_load_ok = False
+                violations.append(
+                    f"invalid G4 burst load_profile (expected concurrent prefill burst, got {dict(cand_lp)!r})"
+                )
+
+        base_conc = baseline_burst_metrics.get("concurrency")
+        cand_conc = burst_metrics.get("concurrency")
+        if base_conc is not None or cand_conc is not None:
+            if not (
+                _is_nonneg_int(base_conc)
+                and _is_nonneg_int(cand_conc)
+                and int(base_conc) > 0
+                and int(base_conc) == int(cand_conc)
+            ):
+                matched_load_ok = False
+                violations.append(
+                    f"unmatched G4 concurrency between local baseline ({base_conc!r}) and spark burst ({cand_conc!r})"
+                )
+
+        for hash_key in ("prompt_sha256s", "prefill_prompt_sha256s"):
+            base_hashes = baseline_burst_metrics.get(hash_key)
+            cand_hashes = burst_metrics.get(hash_key)
+            if base_hashes is not None or cand_hashes is not None:
+                if (
+                    not isinstance(base_hashes, list)
+                    or not isinstance(cand_hashes, list)
+                    or not base_hashes
+                    or base_hashes != cand_hashes
+                ):
+                    matched_load_ok = False
+                    violations.append(
+                        f"unmatched G4 {hash_key} between local baseline and spark burst"
+                    )
+
+        baseline_p99 = _as_finite_float(baseline_burst_metrics.get("moe_tpot_p99_ms"))
+        if baseline_p99 is None or baseline_p99 <= 0.0 or burst_p99 is None or burst_p99 <= 0.0:
+            violations.append(
+                f"missing or non-positive matched-load MoE TPOT p99 telemetry "
+                f"(local_burst={baseline_p99!r}, spark_burst={burst_p99!r})"
+            )
+        else:
+            tpot_regression_pct = round(100.0 * (burst_p99 - baseline_p99) / baseline_p99, 4)
+            if tpot_regression_pct > max_moe_tpot_p99_regression_pct:
+                violations.append(
+                    f"MoE TPOT p99 regression {tpot_regression_pct:.3f}% "
+                    f"(spark={burst_p99:.4f} ms vs local={baseline_p99:.4f} ms) "
+                    f"exceeds budget <= {max_moe_tpot_p99_regression_pct:.3f}%"
+                )
+
+    window_records: list[tuple[str, Mapping[str, Any]]] = [("quiet", quiet_metrics), ("burst", burst_metrics)]
+    if isinstance(baseline_burst_metrics, Mapping):
+        window_records.append(("baseline_burst", baseline_burst_metrics))
+
+    # Check memory other_bytes == 0 across all measured windows.
+    for label, rec in window_records:
         mem = rec.get("memory")
         if isinstance(mem, Mapping) and (not mem.get("ok") or mem.get("other_bytes_total") != 0):
             violations.append(
                 f"{label}: memory audit failed (ok={mem.get('ok')!r}, other_bytes_total={mem.get('other_bytes_total')!r})"
             )
 
-    # Check thermal snapshots on both quiet and burst windows.
+    # Check thermal snapshots on quiet, burst, AND matched local baseline burst windows.
     thermal_confound_reasons: list[str] = []
-    for label, rec in (("quiet", quiet_metrics), ("burst", burst_metrics)):
+    for label, rec in window_records:
         th = rec.get("thermal")
         if not isinstance(th, Mapping):
             thermal_confound_reasons.append(f"{label}:thermal_snapshot_missing")
@@ -4381,6 +4696,8 @@ def evaluate_g4_interference(
     return {
         "ok": verdict == "PASS",
         "verdict": verdict,
+        "comparison_mode": "matched_burst_spark_vs_local",
+        "matched_load_verified": matched_load_ok,
         "decode_read_latency_us_per_rank": read_us,
         "read_latency_budget_ok": read_budget_ok,
         "spark_cpu_delta_pct": spark_cpu_deltas,
@@ -4389,6 +4706,8 @@ def evaluate_g4_interference(
             if any(v is not None for v in spark_cpu_deltas.values())
             else None
         ),
+        "baseline_moe_tpot_p99_ms": baseline_p99,
+        "candidate_moe_tpot_p99_ms": burst_p99,
         "moe_tpot_p99_regression_pct": tpot_regression_pct,
         "budgets": {
             "max_decode_read_us_per_rank": max_decode_read_us_per_rank,
@@ -4406,26 +4725,146 @@ def evaluate_g4_interference(
 # ---------------------------------------------------------------------------
 
 
+def _parse_iso_subsec_epoch_s(ts_text: str) -> float | None:
+    """Parses a sub-second ISO-8601 timestamp string into POSIX epoch seconds."""
+    cleaned = ts_text.strip()
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    m_frac = re.match(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})\.(\d+)([+-]\d{2}:\d{2})$", cleaned)
+    if not m_frac:
+        return None
+    frac_us = (m_frac.group(2) + "000000")[:6]
+    normalized = f"{m_frac.group(1)}.{frac_us}{m_frac.group(3)}"
+    try:
+        return datetime.datetime.fromisoformat(normalized).timestamp()
+    except ValueError:
+        return None
+
+
+def parse_g5a_health_response(health_status: int | None, health_detail: str) -> dict[str, Any]:
+    """Parses CuteAFD `/health` HTTP 503 JSON (`{"status":"unavailable","reason":"..."}`).
+
+    `cuteafd_transport::health::record_failure()` stores the process-terminal failure reason in
+    a `OnceLock<String>` surfaced directly by `/health` HTTP 503 JSON without necessarily emitting
+    a `tracing` log line. A bare HTTP 503 (or `None` connection error) without CuteAFD's structured
+    unavailable JSON + recognized terminal reason does NOT satisfy `terminal_health_recorded`.
+    """
+    unhealthy = isinstance(health_status, int) and not isinstance(health_status, bool) and health_status != 200
+    reason: str | None = None
+    remote_arena_terminal = False
+    terminal_recorded = False
+    if health_status == 503 and isinstance(health_detail, str) and health_detail.strip().startswith("{"):
+        try:
+            payload = json.loads(health_detail)
+        except json.JSONDecodeError:
+            payload = None
+        if isinstance(payload, Mapping) and str(payload.get("status") or "").strip().lower() == "unavailable":
+            raw_reason = payload.get("reason")
+            if isinstance(raw_reason, str) and raw_reason.strip():
+                reason = raw_reason.strip()
+                lowered = reason.lower()
+                remote_arena_terminal = "remotearena terminal failure" in lowered
+                terminal_recorded = any(tok in lowered for tok in _G5A_HEALTH_TERMINAL_REASONS)
+    return {
+        "health_post_kill_unhealthy": unhealthy,
+        "health_reason": reason,
+        "remote_arena_terminal": remote_arena_terminal,
+        "terminal_health_recorded": terminal_recorded,
+    }
+
+
 def parse_g5a_coordinator_logs(log_text: str) -> dict[str, Any]:
     """Parses real coordinator logs for G5(a) `#408` drain timing, local `MappedTable` failover, and terminal health."""
-    failover_observed = "failing over explicitly to local MappedTable" in log_text
-    terminal_health_recorded = (
-        "RemoteArena terminal failure" in log_text
-        or "health::record_failure" in log_text
-        or "process-terminal" in log_text.lower()
-    )
-    drain_ms: float | None = None
-    m_drain = re.search(r"drain(?:_elapsed)?_ms\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)", log_text)
-    if m_drain:
-        drain_ms = float(m_drain.group(1))
-    else:
-        m_us = re.search(r"drain(?:_elapsed)?_us\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)", log_text)
-        if m_us:
-            drain_ms = float(m_us.group(1)) / 1000.0
+    clean = _ANSI_ESCAPE_RE.sub("", log_text or "")
+    lines = clean.splitlines()
+
+    failover_observed = False
+    terminal_health_recorded = False
+    drain_ms_samples: list[float] = []
+    fault_timestamps: list[float] = []
+    fault_log_lines = 0
+
+    for line in lines:
+        lowered = line.lower()
+        is_direct_failover = "failing over explicitly to local mappedtable" in lowered
+        is_lookahead_failover = (
+            ("token-table decode look-ahead read failed; rows load on demand" in lowered
+             or "token-table look-ahead stopped for a request; its rows load on demand" in lowered)
+            and "remotearena" in lowered
+        )
+        if is_direct_failover or is_lookahead_failover:
+            failover_observed = True
+
+        is_terminal_line = (
+            "remotearena terminal failure" in lowered
+            or "health::record_failure" in lowered
+            or "process-terminal" in lowered
+            or "native target worker stopped" in lowered
+        )
+        if is_terminal_line:
+            terminal_health_recorded = True
+
+        # Strictly scope fault-context lines so normal startup INFO lines (e.g.
+        # "V4.1 Spark RemoteArena admission planned") or unrelated debug timing lines
+        # NEVER pollute fault timestamps or drain metrics.
+        is_explicit_fault = any(tok in lowered for tok in _G5A_EXPLICIT_FAULT_LINE_TOKENS)
+        is_qualified_ra_fault = (
+            ("remotearena" in lowered or "mappedtable" in lowered)
+            and any(q in lowered for q in _G5A_REMOTE_ARENA_FAULT_QUALIFIERS)
+        )
+        is_fault_context = is_direct_failover or is_lookahead_failover or is_terminal_line or is_explicit_fault or is_qualified_ra_fault
+        if is_fault_context:
+            fault_log_lines += 1
+            m_ts = _G5A_SUBSEC_ISO_TS_RE.search(line)
+            if m_ts:
+                ts_val = _parse_iso_subsec_epoch_s(m_ts.group("ts"))
+                if ts_val is not None:
+                    fault_timestamps.append(ts_val)
+
+            line_drain: float | None = None
+            m_drain = re.search(r"\bdrain(?:_elapsed)?_ms\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)\b", line)
+            if m_drain:
+                line_drain = float(m_drain.group(1))
+            else:
+                m_us = re.search(r"\bdrain(?:_elapsed)?_us\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)\b", line)
+                if m_us:
+                    line_drain = float(m_us.group(1)) / 1000.0
+                else:
+                    m_ns = re.search(r"\bdrain(?:_elapsed)?_ns\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)\b", line)
+                    if m_ns:
+                        line_drain = float(m_ns.group(1)) / 1_000_000.0
+                    else:
+                        m_dur = re.search(
+                            r"\bdrain(?:_elapsed|_duration)?\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)\s*(ms|us|µs|ns|s)\b",
+                            line,
+                        )
+                        if m_dur:
+                            val = float(m_dur.group(1))
+                            unit = m_dur.group(2)
+                            if unit == "ms":
+                                line_drain = val
+                            elif unit in ("us", "µs"):
+                                line_drain = val / 1000.0
+                            elif unit == "ns":
+                                line_drain = val / 1_000_000.0
+                            elif unit == "s":
+                                line_drain = val * 1000.0
+            if line_drain is not None:
+                drain_ms_samples.append(line_drain)
+
+    drain_ms = max(drain_ms_samples) if drain_ms_samples else None
+    log_fault_span_ms: float | None = None
+    if len(fault_timestamps) >= 2:
+        span_s = max(fault_timestamps) - min(fault_timestamps)
+        if span_s > 0.0:
+            log_fault_span_ms = round(span_s * 1000.0, 3)
+
     return {
         "local_failover_observed": failover_observed,
         "terminal_health_recorded": terminal_health_recorded,
         "log_drain_ms": round(drain_ms, 3) if drain_ms is not None else None,
+        "log_fault_span_ms": log_fault_span_ms,
+        "fault_log_lines_count": fault_log_lines,
     }
 
 
@@ -4439,11 +4878,25 @@ def evaluate_g5a_mid_burst_kill(
     if not receipt.get("kill_executed"):
         violations.append("target Spark worker kill did not execute cleanly")
 
+    logs_captured = receipt.get("coordinator_logs_captured")
+    if logs_captured is False:
+        violations.append(
+            f"coordinator logs capture failed or empty "
+            f"(rc={receipt.get('coordinator_logs_rc')!r}, container={receipt.get('coordinator_container')!r})"
+        )
+
     drain_ms = _as_finite_float(receipt.get("drain_ms"))
+    drain_ms_source = str(receipt.get("drain_ms_source") or ("unknown" if drain_ms is not None else "missing"))
     if drain_ms is None:
-        violations.append("missing #408 drain_ms measurement")
+        wall_note = ""
+        kw = _as_finite_float(receipt.get("kill_command_wall_ms"))
+        if kw is not None:
+            wall_note = f" (kill_command_wall_ms={kw:.3f} ms)"
+        violations.append(f"missing #408 server-side drain_ms measurement{wall_note}")
     elif drain_ms < 0.0 or drain_ms > max_drain_ms:
-        violations.append(f"#408 drain {drain_ms:.3f} ms exceeds budget <= {max_drain_ms:.3f} ms")
+        violations.append(
+            f"#408 drain {drain_ms:.3f} ms (source={drain_ms_source}) exceeds budget <= {max_drain_ms:.3f} ms"
+        )
 
     hung = receipt.get("hung_requests")
     if not _is_nonneg_int(hung) or int(hung) != 0:
@@ -4467,7 +4920,7 @@ def evaluate_g5a_mid_burst_kill(
 
     terminal_ok = bool(receipt.get("terminal_health_recorded"))
     if not terminal_ok:
-        violations.append("process-terminal health::record_failure not observed in coordinator logs")
+        violations.append("process-terminal health::record_failure not observed in coordinator logs or /health 503 reason")
 
     health_status = receipt.get("health_post_kill_status")
     health_unhealthy = (
@@ -4478,6 +4931,11 @@ def evaluate_g5a_mid_burst_kill(
         "ok": len(violations) == 0,
         "verdict": "PASS" if not violations else "FAIL",
         "drain_ms": drain_ms,
+        "drain_ms_source": drain_ms_source,
+        "kill_command_wall_ms": _as_finite_float(receipt.get("kill_command_wall_ms")),
+        "post_kill_inflight_drain_ms": _as_finite_float(receipt.get("post_kill_inflight_drain_ms")),
+        "teardown_wall_ms": _as_finite_float(receipt.get("teardown_wall_ms")),
+        "coordinator_logs_captured": logs_captured if isinstance(logs_captured, bool) else None,
         "max_drain_ms": max_drain_ms,
         "hung_requests": hung,
         "failed_requests": list(failed) if isinstance(failed, list) else failed,
@@ -5224,13 +5682,24 @@ class ServeHttpClient:
         return self.get_json("/v1/stats", timeout=30.0)
 
     def check_health(self, *, timeout: float = 5.0) -> tuple[int | None, str]:
-        """Single non-retrying `/health` probe returning `(http_status_or_none, detail)`."""
+        """Single non-retrying `/health` probe returning `(http_status_or_none, detail)`.
+
+        Preserves the HTTP error response body (e.g. CuteAFD's HTTP 503 JSON
+        `{"status":"unavailable","reason":"..."}`) rather than discarding it.
+        """
         req = urllib.request.Request(self.base_url + "/health", headers=self._headers())
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return int(resp.status), resp.read().decode("utf-8", errors="replace")[:300]
+                return int(resp.status), resp.read().decode("utf-8", errors="replace")[:500]
         except urllib.error.HTTPError as exc:
-            return int(exc.code), str(exc)
+            body = ""
+            try:
+                raw = exc.read()
+                if raw:
+                    body = raw.decode("utf-8", errors="replace").strip()[:500]
+            except Exception:
+                body = ""
+            return int(exc.code), (body or str(exc))
         except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
             return None, f"{type(exc).__name__}: {exc}"
 
@@ -6990,54 +7459,99 @@ def run_g4_interference_stage(
     *,
     run_subprocess: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> dict[str, Any]:
-    """Executes G4 (`g4-interference`): concurrent prefill burst + active decode telemetry & budget checks."""
+    """Executes G4 (`g4-interference`): matched-load concurrent prefill burst + active decode (`spark` vs `local`)."""
     g4_cfg = plan.g4_interference_plan
+    if not isinstance(g4_cfg.get("baseline_arm"), Mapping):
+        raise ValueError("g4_interference_plan requires `baseline_arm` for matched-load local vs spark TPOT p99 comparison")
+    baseline_arm = _arm_from_dict(g4_cfg["baseline_arm"])
     arm = _arm_from_dict(g4_cfg["arm"])
     budgets = g4_cfg["budgets"]
     cpu_probes = g4_cfg.get("spark_cpu_probe_commands") or {}
 
-    try:
-        ready_s = _launch_arm(
-            arm,
-            tracker,
-            client,
-            ready_timeout_s=plan.ready_timeout_s,
-            run_subprocess=run_subprocess,
-        )
-        served_model = client.get_model_id()
-        _ = client.chat_completion_greedy(
-            model=served_model,
-            messages=[{"role": "user", "content": f"[warmup:{arm.nonce_seed}] Reply with OK."}],
-            max_tokens=min(16, plan.max_tokens),
-        )
-        decode_prompts = build_g2_prompts(arm.nonce_seed, max(4, plan.g2_prompt_count))
-        prefill_prompts = build_g3_prefill_prompts(arm.nonce_seed, target_tokens=8192, count=2)
+    shared_seed = arm.nonce_seed
+    quiet_decode_prompts = build_g2_prompts(f"{shared_seed}-quiet", max(4, plan.g2_prompt_count))
+    burst_decode_prompts = build_g2_prompts(f"{shared_seed}-burst", max(4, plan.g2_prompt_count))
+    prefill_prompts = build_g3_prefill_prompts(shared_seed, target_tokens=8192, count=2)
 
-        def _measure_window(with_prefill_burst: bool) -> dict[str, Any]:
-            mem_snap = client.get_memory_snapshot()
-            mem_audit = audit_memory_ledger(
-                mem_snap,
-                expected_spark_ranks=plan.topology.spark_count if arm.expected_spark_owners else 0,
-                require_owners=arm.expected_spark_owners,
+    def _run_arm_windows(
+        target_arm: ArmSpec,
+        *,
+        probe_spark_cpu: bool,
+        collect_read_latency: bool,
+    ) -> tuple[float, dict[str, Any], dict[str, Any]]:
+        try:
+            ready_s = _launch_arm(
+                target_arm,
+                tracker,
+                client,
+                ready_timeout_s=plan.ready_timeout_s,
+                run_subprocess=run_subprocess,
             )
-            stats_before = client.get_stats()
-            cpu_before = _sample_spark_proc_stat(cpu_probes, run_subprocess=run_subprocess)
-            th_start, th_start_err = safe_get_thermal(client)
-            t0 = th_start.get("now_s") if isinstance(th_start, Mapping) else None
+            served_model = client.get_model_id()
+            _ = client.chat_completion_greedy(
+                model=served_model,
+                messages=[{"role": "user", "content": f"[warmup:{target_arm.nonce_seed}] Reply with OK."}],
+                max_tokens=min(16, plan.max_tokens),
+            )
 
-            tpot_ms_samples: list[float] = []
-            if with_prefill_burst:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=len(prefill_prompts) + 1) as pool:
-                    burst_futs = [
-                        pool.submit(
-                            client.chat_completion_greedy,
-                            model=served_model,
-                            messages=[{"role": "user", "content": pp["prompt"]}],
-                            max_tokens=4,
-                        )
-                        for pp in prefill_prompts
-                    ]
-                    for dp in decode_prompts:
+            def _measure_window(with_prefill_burst: bool) -> dict[str, Any]:
+                active_decode_prompts = burst_decode_prompts if with_prefill_burst else quiet_decode_prompts
+                load_profile = {
+                    "mode": "burst" if with_prefill_burst else "quiet",
+                    "decode_concurrency": 1,
+                    "decode_prompt_count": len(active_decode_prompts),
+                    "prefill_burst_count": len(prefill_prompts) if with_prefill_burst else 0,
+                    "prefill_target_tokens": 8192 if with_prefill_burst else 0,
+                    "max_tokens": plan.max_tokens,
+                }
+                mem_snap = client.get_memory_snapshot()
+                mem_audit = audit_memory_ledger(
+                    mem_snap,
+                    expected_spark_ranks=plan.topology.spark_count if target_arm.expected_spark_owners else 0,
+                    require_owners=target_arm.expected_spark_owners,
+                )
+                stats_before = client.get_stats() if collect_read_latency else {}
+                cpu_before = (
+                    _sample_spark_proc_stat(cpu_probes, run_subprocess=run_subprocess)
+                    if probe_spark_cpu
+                    else {}
+                )
+                th_start, th_start_err = safe_get_thermal(client)
+                t0 = th_start.get("now_s") if isinstance(th_start, Mapping) else None
+
+                tpot_ms_samples: list[float] = []
+                decode_outputs: list[dict[str, Any]] = []
+                if with_prefill_burst:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=len(prefill_prompts) + 1) as pool:
+                        burst_futs = [
+                            pool.submit(
+                                client.chat_completion_greedy,
+                                model=served_model,
+                                messages=[{"role": "user", "content": pp["prompt"]}],
+                                max_tokens=4,
+                            )
+                            for pp in prefill_prompts
+                        ]
+                        for dp in active_decode_prompts:
+                            rep = client.chat_completion_greedy(
+                                model=served_model,
+                                messages=[{"role": "user", "content": dp["prompt"]}],
+                                max_tokens=plan.max_tokens,
+                            )
+                            ct = max(int(rep.get("completion_tokens") or 1) - 1, 1)
+                            tpot_ms_samples.append(1000.0 * float(rep["decode_s"]) / ct)
+                            decode_outputs.append(
+                                {
+                                    "id": dp["id"],
+                                    "prompt_sha256": dp["prompt_sha256"],
+                                    "content": rep.get("content", ""),
+                                    "reasoning_content": rep.get("reasoning_content", ""),
+                                }
+                            )
+                        for fut in burst_futs:
+                            fut.result()
+                else:
+                    for dp in active_decode_prompts:
                         rep = client.chat_completion_greedy(
                             model=served_model,
                             messages=[{"role": "user", "content": dp["prompt"]}],
@@ -7045,66 +7559,99 @@ def run_g4_interference_stage(
                         )
                         ct = max(int(rep.get("completion_tokens") or 1) - 1, 1)
                         tpot_ms_samples.append(1000.0 * float(rep["decode_s"]) / ct)
-                    for fut in burst_futs:
-                        fut.result()
-            else:
-                for dp in decode_prompts:
-                    rep = client.chat_completion_greedy(
-                        model=served_model,
-                        messages=[{"role": "user", "content": dp["prompt"]}],
-                        max_tokens=plan.max_tokens,
+                        decode_outputs.append(
+                            {
+                                "id": dp["id"],
+                                "prompt_sha256": dp["prompt_sha256"],
+                                "content": rep.get("content", ""),
+                                "reasoning_content": rep.get("reasoning_content", ""),
+                            }
+                        )
+
+                cpu_after = (
+                    _sample_spark_proc_stat(cpu_probes, run_subprocess=run_subprocess)
+                    if probe_spark_cpu
+                    else {}
+                )
+                stats_after = client.get_stats() if collect_read_latency else {}
+                th_end, th_end_err = safe_get_thermal(
+                    client,
+                    from_s=float(t0) if isinstance(t0, (int, float)) and not isinstance(t0, bool) else None,
+                )
+                th_audit = evaluate_thermal_window(
+                    th_end,
+                    max_throttle_fraction=plan.max_throttle_fraction,
+                    strict_zero_power_cap=plan.strict_zero_power_cap,
+                    host_load=sample_host_load(),
+                    max_host_load_ratio=plan.max_host_load_ratio,
+                    fetch_error=th_end_err,
+                )
+                if th_start_err:
+                    th_audit["confounded"] = True
+                    th_audit["reasons"].append(f"thermal_start_error({th_start_err})")
+
+                spark_cpu_pct: dict[str, float | None] = {}
+                if probe_spark_cpu:
+                    for host in cpu_probes:
+                        b = cpu_before.get(host)
+                        a = cpu_after.get(host)
+                        spark_cpu_pct[host] = compute_cpu_utilization_pct(b, a) if (b and a) else None
+
+                read_lat = (
+                    extract_decode_engram_read_latency_us_per_rank(
+                        stats_before,
+                        stats_after,
+                        spark_ranks=max(1, plan.topology.spark_count),
                     )
-                    ct = max(int(rep.get("completion_tokens") or 1) - 1, 1)
-                    tpot_ms_samples.append(1000.0 * float(rep["decode_s"]) / ct)
+                    if collect_read_latency
+                    else {"us_per_rank": None, "source": "not_applicable_local", "samples": 0}
+                )
+                ordered_tpot = sorted(tpot_ms_samples)
+                p99_idx = min(len(ordered_tpot) - 1, max(0, math.ceil(0.99 * len(ordered_tpot)) - 1))
+                return {
+                    "arm_id": target_arm.arm_id,
+                    "engram_placement": target_arm.engram_placement,
+                    "load_profile": load_profile,
+                    "concurrency": load_profile["decode_concurrency"] + load_profile["prefill_burst_count"],
+                    "prompt_sha256s": [dp["prompt_sha256"] for dp in active_decode_prompts],
+                    "prefill_prompt_sha256s": [pp["prompt_sha256"] for pp in prefill_prompts] if with_prefill_burst else [],
+                    "decode_outputs": decode_outputs,
+                    "decode_read_latency_us_per_rank": read_lat["us_per_rank"],
+                    "decode_read_latency_detail": read_lat,
+                    "spark_cpu_pct": spark_cpu_pct,
+                    "moe_tpot_p99_ms": round(ordered_tpot[p99_idx], 4) if ordered_tpot else None,
+                    "moe_tpot_median_ms": round(statistics.median(ordered_tpot), 4) if ordered_tpot else None,
+                    "moe_tpot_samples_ms": [round(v, 4) for v in tpot_ms_samples],
+                    "memory": mem_audit,
+                    "thermal": th_audit,
+                }
 
-            cpu_after = _sample_spark_proc_stat(cpu_probes, run_subprocess=run_subprocess)
-            stats_after = client.get_stats()
-            th_end, th_end_err = safe_get_thermal(
-                client,
-                from_s=float(t0) if isinstance(t0, (int, float)) and not isinstance(t0, bool) else None,
-            )
-            th_audit = evaluate_thermal_window(
-                th_end,
-                max_throttle_fraction=plan.max_throttle_fraction,
-                strict_zero_power_cap=plan.strict_zero_power_cap,
-                host_load=sample_host_load(),
-                max_host_load_ratio=plan.max_host_load_ratio,
-                fetch_error=th_end_err,
-            )
-            if th_start_err:
-                th_audit["confounded"] = True
-                th_audit["reasons"].append(f"thermal_start_error({th_start_err})")
+            quiet_rec = _measure_window(with_prefill_burst=False)
+            burst_rec = _measure_window(with_prefill_burst=True)
+            return ready_s, quiet_rec, burst_rec
+        finally:
+            tracker.teardown_all()
 
-            spark_cpu_pct: dict[str, float | None] = {}
-            for host in cpu_probes:
-                b = cpu_before.get(host)
-                a = cpu_after.get(host)
-                spark_cpu_pct[host] = compute_cpu_utilization_pct(b, a) if (b and a) else None
+    baseline_ready_s, baseline_quiet_metrics, baseline_burst_metrics = _run_arm_windows(
+        baseline_arm,
+        probe_spark_cpu=False,
+        collect_read_latency=False,
+    )
+    ready_s, quiet_metrics, burst_metrics = _run_arm_windows(
+        arm,
+        probe_spark_cpu=True,
+        collect_read_latency=True,
+    )
 
-            read_lat = extract_decode_engram_read_latency_us_per_rank(
-                stats_before,
-                stats_after,
-                spark_ranks=max(1, plan.topology.spark_count),
-            )
-            ordered_tpot = sorted(tpot_ms_samples)
-            p99_idx = min(len(ordered_tpot) - 1, max(0, math.ceil(0.99 * len(ordered_tpot)) - 1))
-            return {
-                "decode_read_latency_us_per_rank": read_lat["us_per_rank"],
-                "decode_read_latency_detail": read_lat,
-                "spark_cpu_pct": spark_cpu_pct,
-                "moe_tpot_p99_ms": round(ordered_tpot[p99_idx], 4) if ordered_tpot else None,
-                "memory": mem_audit,
-                "thermal": th_audit,
-            }
-
-        quiet_metrics = _measure_window(with_prefill_burst=False)
-        burst_metrics = _measure_window(with_prefill_burst=True)
-    finally:
-        tracker.teardown_all()
+    burst_prompt_parity = compare_greedy_outputs(
+        baseline_burst_metrics.get("decode_outputs") or [],
+        burst_metrics.get("decode_outputs") or [],
+    )
 
     evaluation = evaluate_g4_interference(
         quiet_metrics,
         burst_metrics,
+        baseline_burst_metrics=baseline_burst_metrics,
         max_decode_read_us_per_rank=float(budgets["max_decode_read_us_per_rank"]),
         max_spark_cpu_delta_pct=float(budgets["max_spark_cpu_delta_pct"]),
         max_moe_tpot_p99_regression_pct=float(budgets["max_moe_tpot_p99_regression_pct"]),
@@ -7113,9 +7660,13 @@ def run_g4_interference_stage(
         "stage": "g4-interference",
         "verdict": evaluation["verdict"],
         "ready_s": ready_s,
+        "baseline_ready_s": baseline_ready_s,
         "topology": plan.topology_summary,
+        "baseline_quiet": baseline_quiet_metrics,
+        "baseline_burst": baseline_burst_metrics,
         "quiet": quiet_metrics,
         "burst": burst_metrics,
+        "burst_prompt_parity": burst_prompt_parity,
         "evaluation": evaluation,
     }
 
@@ -7598,6 +8149,99 @@ def _start_g5b_launch_proc(
     return _CompletedProcessStreamAdapter(proc)
 
 
+def _capture_g5a_coordinator_logs(
+    g5a_cfg: Mapping[str, Any],
+    *,
+    instance: str,
+    output_dir: Path,
+    run_subprocess: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> dict[str, Any]:
+    """Captures coordinator logs strictly BEFORE container stop/removal, resolving container name if needed."""
+    configured_cmd = [str(x) for x in g5a_cfg["coordinator_logs_command"]]
+    coord_container = str(g5a_cfg.get("coordinator_container") or (configured_cmd[-1] if configured_cmd else ""))
+
+    def _run_docker_logs(cmd: Sequence[str]) -> tuple[int, str, str]:
+        proc = run_subprocess(
+            list(cmd),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        stdout = proc.stdout or ""
+        stderr = proc.stderr or ""
+        combined = stdout + (("\n" + stderr) if stderr else "")
+        return int(proc.returncode), combined, stderr.strip()
+
+    rc, log_text, err_text = _run_docker_logs(configured_cmd)
+    resolved_container = coord_container
+
+    # If the configured container name failed or returned empty logs, query `docker ps -a`
+    # to resolve the actual coordinator container for THIS instance (never another instance!).
+    if rc != 0 or not _ANSI_ESCAPE_RE.sub("", log_text).strip():
+        ps_proc = run_subprocess(
+            ["docker", "ps", "-a", "--filter", "name=cuteafd-coordinator", "--format", "{{.Names}}"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if ps_proc.returncode == 0:
+            found_names = [ln.strip() for ln in (ps_proc.stdout or "").splitlines() if ln.strip()]
+            candidate: str | None = None
+            if instance:
+                allowed = [
+                    coord_container,
+                    f"cuteafd-coordinator-{instance}",
+                    f"cuteafd-coordinator-wip-{instance}",
+                ]
+                for name in allowed:
+                    if name and name in found_names:
+                        candidate = name
+                        break
+            else:
+                if "cuteafd-coordinator" in found_names:
+                    candidate = "cuteafd-coordinator"
+                elif len(found_names) == 1:
+                    candidate = found_names[0]
+            if candidate and (candidate != coord_container or rc != 0):
+                alt_rc, alt_text, alt_err = _run_docker_logs(["docker", "logs", candidate])
+                if alt_rc == 0 and (_ANSI_ESCAPE_RE.sub("", alt_text).strip() or rc != 0):
+                    rc, log_text, err_text = alt_rc, alt_text, alt_err
+                    resolved_container = candidate
+
+    clean_text = _ANSI_ESCAPE_RE.sub("", log_text)
+    captured = rc == 0 and bool(clean_text.strip())
+    log_path: str | None = None
+    try:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        dest = output_dir / "g5a-coordinator.log"
+        dest.write_text(log_text, encoding="utf-8", errors="replace")
+        log_path = str(dest)
+    except OSError:
+        log_path = None
+
+    error_detail: str | None = None
+    if rc != 0:
+        error_detail = err_text[-400:] if err_text else f"docker logs exited rc={rc}"
+    elif not clean_text.strip():
+        error_detail = "coordinator logs empty"
+
+    return {
+        "container": resolved_container,
+        "returncode": rc,
+        "log_text": log_text,
+        "clean_log_text": clean_text,
+        "bytes": len(log_text.encode("utf-8", errors="replace")),
+        "captured": captured,
+        "path": log_path,
+        "tail": clean_text.strip()[-2000:] if clean_text.strip() else "",
+        "error": error_detail,
+    }
+
+
 def run_g5_fault_stage(
     plan: QualPlan,
     client: ServeHttpClient,
@@ -7619,6 +8263,7 @@ def run_g5_fault_stage(
     if isinstance(g5a_cfg, Mapping):
         arm = _arm_from_dict(g5a_cfg["arm"])
         prompts = build_g2_prompts(arm.nonce_seed, max(2, plan.g2_prompt_count))
+        g5a_receipt: dict[str, Any] | None = None
         try:
             _launch_arm(arm, tracker, client, ready_timeout_s=plan.ready_timeout_s, run_subprocess=run_subprocess)
             served_model = client.get_model_id()
@@ -7632,7 +8277,10 @@ def run_g5_fault_stage(
             hung_requests = 0
             failed_requests: list[str] = []
             completed_replies: list[dict[str, Any]] = []
-            t_kill_start = time.monotonic()
+            t_burst_start = time.monotonic()
+            t_kill_start = t_burst_start
+            t_kill_done = t_burst_start
+            t_burst_done = t_burst_start
             pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(prompts))
             try:
                 futs = [
@@ -7644,6 +8292,7 @@ def run_g5_fault_stage(
                     )
                     for pr in prompts
                 ]
+                t_kill_start = time.monotonic()
                 kill_proc = run_subprocess(
                     g5a_cfg["kill_command"],
                     stdin=subprocess.DEVNULL,
@@ -7659,6 +8308,7 @@ def run_g5_fault_stage(
                     futs,
                     timeout=max(0.0, deadline - time.monotonic()),
                 )
+                t_burst_done = time.monotonic()
                 for idx, fut in enumerate(futs):
                     if fut in not_done_futs:
                         hung_requests += 1
@@ -7685,19 +8335,42 @@ def run_g5_fault_stage(
                 pool.shutdown(wait=False, cancel_futures=True)
 
             health_code, health_detail = client.check_health(timeout=5.0)
-            logs_proc = run_subprocess(
-                g5a_cfg["coordinator_logs_command"],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
+            parsed_health = parse_g5a_health_response(health_code, health_detail)
+
+            # Capture coordinator logs strictly BEFORE container stop/removal in finally!
+            captured_logs = _capture_g5a_coordinator_logs(
+                g5a_cfg,
+                instance=plan.topology.instance,
+                output_dir=Path(plan.output_dir),
+                run_subprocess=run_subprocess,
             )
-            log_text = (logs_proc.stdout or "") + "\n" + (logs_proc.stderr or "")
-            parsed_a = parse_g5a_coordinator_logs(log_text)
-            measured_drain_ms = parsed_a["log_drain_ms"]
-            if measured_drain_ms is None:
-                measured_drain_ms = round((t_kill_done - t_kill_start) * 1000.0, 3)
+            parsed_a = parse_g5a_coordinator_logs(captured_logs["log_text"])
+
+            kill_command_wall_ms = round(max(0.0, (t_kill_done - t_kill_start) * 1000.0), 3)
+            post_kill_inflight_drain_ms = round(max(0.0, (t_burst_done - t_kill_done) * 1000.0), 3)
+            burst_wall_ms = round(max(0.0, (t_burst_done - t_burst_start) * 1000.0), 3)
+
+            # Strictly separate server-side #408 drain timing from outer SSH/kill/teardown wall-clock.
+            if parsed_a["log_drain_ms"] is not None:
+                measured_drain_ms: float | None = parsed_a["log_drain_ms"]
+                drain_ms_source = "coordinator_log_metric"
+            elif parsed_a["log_fault_span_ms"] is not None:
+                measured_drain_ms = parsed_a["log_fault_span_ms"]
+                drain_ms_source = "coordinator_log_fault_span"
+            else:
+                measured_drain_ms = None
+                drain_ms_source = "missing"
+
+            log_terminal = bool(parsed_a["terminal_health_recorded"])
+            health_terminal = bool(parsed_health["terminal_health_recorded"])
+            if log_terminal and health_terminal:
+                terminal_source = "both"
+            elif log_terminal:
+                terminal_source = "coordinator_logs"
+            elif health_terminal:
+                terminal_source = "health_503_reason"
+            else:
+                terminal_source = "none"
 
             inflight_exact_ok: bool | None = None
             first_match = next((r for r in completed_replies if r["id"] == prompts[0]["id"]), None)
@@ -7710,29 +8383,48 @@ def run_g5_fault_stage(
 
             g5a_receipt = {
                 "target_spark_host": g5a_cfg["target_spark_host"],
+                "coordinator_container": captured_logs["container"],
+                "coordinator_logs_rc": captured_logs["returncode"],
+                "coordinator_logs_bytes": captured_logs["bytes"],
+                "coordinator_logs_captured": captured_logs["captured"],
+                "coordinator_logs_path": captured_logs["path"],
+                "coordinator_logs_tail": captured_logs["tail"],
+                "coordinator_logs_error": captured_logs["error"],
                 "kill_executed": kill_executed,
                 "drain_ms": measured_drain_ms,
+                "drain_ms_source": drain_ms_source,
+                "log_drain_ms": parsed_a["log_drain_ms"],
+                "log_fault_span_ms": parsed_a["log_fault_span_ms"],
+                "kill_command_wall_ms": kill_command_wall_ms,
+                "post_kill_inflight_drain_ms": post_kill_inflight_drain_ms,
+                "burst_wall_ms": burst_wall_ms,
                 "hung_requests": hung_requests,
                 "failed_requests": failed_requests,
                 "completed_requests": len(completed_replies),
                 "total_requests": len(prompts),
                 "local_failover_observed": parsed_a["local_failover_observed"],
-                "terminal_health_recorded": parsed_a["terminal_health_recorded"],
+                "terminal_health_recorded": bool(log_terminal or health_terminal),
+                "terminal_health_source": terminal_source,
                 "health_post_kill_status": health_code,
-                "health_post_kill_unhealthy": (
-                    isinstance(health_code, int) and not isinstance(health_code, bool) and health_code != 200
-                ),
+                "health_post_kill_unhealthy": parsed_health["health_post_kill_unhealthy"],
                 "health_post_kill_detail": health_detail,
+                "health_post_kill_reason": parsed_health["health_reason"],
                 "inflight_exact_ok": inflight_exact_ok,
             }
+        finally:
+            t_td_start = time.monotonic()
+            tracker.teardown_all()
+            teardown_wall_ms = round(max(0.0, (time.monotonic() - t_td_start) * 1000.0), 3)
+            if g5a_receipt is not None:
+                g5a_receipt["teardown_wall_ms"] = teardown_wall_ms
+
+        if g5a_receipt is not None:
             sub_results["g5a_mid_burst_kill"] = {
                 "receipt": g5a_receipt,
                 "evaluation": evaluate_g5a_mid_burst_kill(
                     g5a_receipt, max_drain_ms=float(g5a_cfg["max_drain_ms"])
                 ),
             }
-        finally:
-            tracker.teardown_all()
 
     g5b_cfg = g5_cfg.get("g5b_real_memory_refusal")
     if isinstance(g5b_cfg, Mapping):
@@ -8695,11 +9387,18 @@ def render_report_md(manifest: Mapping[str, Any], results: Mapping[str, Any]) ->
                 fe = comp["fidelity_evaluation"]
                 topo_lbl = (comp.get("topology") or {}).get("label", "n/a")
                 enc = (comp.get("topology") or {}).get("encoding", g2f.get("engram_encoding", "n/a"))
+                ce_info = fe.get("cache_exact") or {}
+                if ce_info.get("pass") and ce_info.get("status") == "info":
+                    ce_cell = "PASS (info: exact restores)"
+                elif ce_info.get("pass"):
+                    ce_cell = "PASS"
+                else:
+                    ce_cell = "FAIL"
                 lines.append(
                     f"| {comp['pair_index']} | `{topo_lbl}` | `{enc}` | `{comp['fill_mode']}` | "
                     f"{'PASS' if comp['greedy_exactness']['text_exact'] else 'FAIL'} | {_fmt(fe.get('kl_delta'))} | "
                     f"{'PASS' if (fe.get('spec_lossless_set') or {}).get('pass') else 'FAIL'} | "
-                    f"{'PASS' if (fe.get('cache_exact') or {}).get('pass') else 'FAIL'} | "
+                    f"{ce_cell} | "
                     f"{'PASS' if comp['memory_ok'] else 'FAIL'} | {'YES' if comp.get('thermal_confounded') else 'NO'} | `{comp['verdict']}` |"
                 )
                 if comp.get("confound_reasons"):
@@ -8748,8 +9447,10 @@ def render_report_md(manifest: Mapping[str, Any], results: Mapping[str, Any]) ->
                     f"(budget `<= {(ev.get('budgets') or {}).get('max_decode_read_us_per_rank')} us/rank`)",
                     f"- **Max Spark CPU Delta:** `{_fmt(ev.get('max_observed_spark_cpu_delta_pct'), '%')}` "
                     f"(budget `< {(ev.get('budgets') or {}).get('max_spark_cpu_delta_pct')}%`)",
-                    f"- **MoE TPOT p99 Regression:** `{_fmt(ev.get('moe_tpot_p99_regression_pct'), '%')}` "
-                    f"(budget `<= {(ev.get('budgets') or {}).get('max_moe_tpot_p99_regression_pct')}%`)",
+                    f"- **MoE TPOT p99 Regression (spark vs local matched burst):** `{_fmt(ev.get('moe_tpot_p99_regression_pct'), '%')}` "
+                    f"(spark=`{_fmt(ev.get('candidate_moe_tpot_p99_ms'), ' ms')}`, "
+                    f"local=`{_fmt(ev.get('baseline_moe_tpot_p99_ms'), ' ms')}`, "
+                    f"budget `<= {(ev.get('budgets') or {}).get('max_moe_tpot_p99_regression_pct')}%`)",
                     f"- **Thermal Confounded:** `{ev.get('thermal_confounded')}`",
                 ]
             )
@@ -8765,8 +9466,13 @@ def render_report_md(manifest: Mapping[str, Any], results: Mapping[str, Any]) ->
                 failed_cnt = len(failed_a) if isinstance(failed_a, list) else failed_a
                 lines.append(
                     f"- **G5(a) Mid-Burst Spark Kill:** `{ev_a['verdict']}` "
-                    f"(drain=`{_fmt(ev_a.get('drain_ms'), ' ms')}`, hung=`{ev_a.get('hung_requests')}`, "
-                    f"failed=`{failed_cnt}`, local_failover=`{ev_a.get('local_failover_observed')}`)"
+                    f"(drain=`{_fmt(ev_a.get('drain_ms'), ' ms')}` [{ev_a.get('drain_ms_source') or 'unknown'}], "
+                    f"kill_wall=`{_fmt(ev_a.get('kill_command_wall_ms'), ' ms')}`, "
+                    f"teardown_wall=`{_fmt(ev_a.get('teardown_wall_ms'), ' ms')}`, "
+                    f"logs_captured=`{ev_a.get('coordinator_logs_captured')}`, "
+                    f"hung=`{ev_a.get('hung_requests')}`, failed=`{failed_cnt}`, "
+                    f"local_failover=`{ev_a.get('local_failover_observed')}`, "
+                    f"terminal_health=`{ev_a.get('terminal_health_recorded')}`)"
                 )
             if "g5b_real_memory_refusal" in subs:
                 ev_b = subs["g5b_real_memory_refusal"]["evaluation"]
