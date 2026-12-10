@@ -672,6 +672,27 @@ mod verify_tests {
 
 /// Serving statistics for `/v1/stats`.
 #[allow(clippy::too_many_arguments)]
+/// While the scheduler is busy, `/v1/stats` is rebuilt when an admission, retirement or stall
+/// changes its request counts and otherwise at most every [`PUBLISH_INTERVAL`]: building it
+/// (one JSON value with the prefix, media, verify and host-cache stats) cost ~90 us of host
+/// time per Qwen decode step, on the critical path between steps (#552). Idle always publishes.
+const PUBLISH_INTERVAL: Duration = Duration::from_millis(200);
+
+#[derive(Default)]
+struct PublishGate {
+    last: Option<(Instant, [u64; 5])>,
+}
+
+impl PublishGate {
+    /// `counts`: requests, generated tokens, active, prefilling and stalled requests.
+    fn due(&mut self, idle: bool, counts: [u64; 5], now: Instant) -> bool {
+        let due = idle || self.last.is_none_or(|(at, seen)| seen != counts
+            || now.duration_since(at) >= PUBLISH_INTERVAL);
+        if due { self.last = Some((now, counts)); }
+        due
+    }
+}
+
 fn publish<E: Encoder, M: Clone + Default>(stats: &Mutex<serde_json::Value>, requests: u64, generated: u64, active: usize, prefilling: usize,
     cache: &PrefixCache<HostCopyEngine<'_>, M>, media: &MediaAdmission<Prompt, E>,
     preparer: Option<&cuteafd_api::openai::media::MediaPreparer>, verify: &VerifyStats, reserve: &Reserve, stalled: usize) {
@@ -706,6 +727,31 @@ fn initialize<T>(init: impl FnOnce() -> Result<T>, ready: impl FnOnce() -> Resul
 mod readiness_tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn publish_gate_refreshes_on_count_changes_interval_and_idle() {
+        let mut gate = PublishGate::default();
+        let t0 = Instant::now();
+        let counts = [3, 40, 1, 0, 0];
+        assert!(gate.due(false, counts, t0), "the first busy publish always runs");
+        assert!(!gate.due(false, counts, t0 + Duration::from_millis(5)), "an unchanged busy step skips it");
+        assert!(gate.due(false, [3, 40, 2, 0, 0], t0 + Duration::from_millis(6)), "an admission publishes");
+        assert!(!gate.due(false, [3, 40, 2, 0, 0], t0 + Duration::from_millis(7)));
+        assert!(gate.due(false, [4, 52, 1, 0, 0], t0 + Duration::from_millis(8)), "a retirement publishes");
+        assert!(!gate.due(false, [4, 52, 1, 0, 0], t0 + Duration::from_millis(8) + PUBLISH_INTERVAL / 2));
+        assert!(gate.due(false, [4, 52, 1, 0, 0], t0 + Duration::from_millis(8) + PUBLISH_INTERVAL),
+            "a long busy stretch still refreshes every interval");
+        assert!(gate.due(true, [4, 52, 1, 0, 0], t0 + Duration::from_millis(9) + PUBLISH_INTERVAL),
+            "an idle scheduler always publishes");
+    }
+
+    #[test]
+    fn every_publish_site_goes_through_the_gate() {
+        let source = include_str!("scheduler.rs").split_once("\npub(crate) fn schedule").unwrap().1
+            .split_once("\n#[cfg(test)]").unwrap().0;
+        assert_eq!(source.matches("publish(stats,").count(), 2);
+        assert_eq!(source.matches("if gate.due(").count(), 2);
+    }
 
     #[test]
     fn only_scoring_and_cold_replay_take_the_eager_path() {
@@ -1122,6 +1168,7 @@ pub(crate) fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pat
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let neural = matches!(drafts, Drafts::Neural { .. });
     let mut kv_waiter = cuteafd_engine::prefix::DeferredAdmission::<MediaReady<Prompt>>::default();
+    let mut gate = PublishGate::default();
     let offer = || turn.offer(|| engine.require_live());
     crate::shared::api::run_scheduler(|| {
     loop {
@@ -1147,8 +1194,11 @@ pub(crate) fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pat
                     }
                     MediaPoll::Pending | MediaPoll::Empty => {
                         cache.tick();
-                        publish(stats, requests, generated_total, active.len(), prefills.len(), &cache, media, preparer, &lane.stats,
-                            &reserve, stalled.len());
+                        if gate.due(!busy, [requests, generated_total, active.len() as u64, prefills.len() as u64,
+                            stalled.len() as u64], Instant::now()) {
+                            publish(stats, requests, generated_total, active.len(), prefills.len(), &cache, media, preparer, &lane.stats,
+                                &reserve, stalled.len());
+                        }
                         let job = if !busy && media.is_empty() {
                             match crate::shared::phase_stats::GLOBAL.time_idle_wait(|| turn.receive(&runtime, receive))? {
                                 Some(job) => job,
@@ -1618,8 +1668,12 @@ pub(crate) fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pat
             release(&family, &mut cache, &mut free_slots, &request.placement, geometry.family, || engine.cancel(&request.placement));
         }
         cache.tick();
-        publish(stats, requests, generated_total, active.len(), prefills.len(), &cache, media, preparer, &lane.stats,
-            &reserve, stalled.len());
+        let idle = active.is_empty() && prefills.is_empty() && stalled.is_empty();
+        if gate.due(idle, [requests, generated_total, active.len() as u64, prefills.len() as u64, stalled.len() as u64],
+            Instant::now()) {
+            publish(stats, requests, generated_total, active.len(), prefills.len(), &cache, media, preparer, &lane.stats,
+                &reserve, stalled.len());
+        }
         console::gauges(|| console::Gauges::prefix_cache(&cache, active.len() + stalled.len(), prefills.len(),
             receive.len() + kv_waiter.len()));
         let elapsed = cycle.elapsed();
