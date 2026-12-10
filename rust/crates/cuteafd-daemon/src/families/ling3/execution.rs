@@ -1,22 +1,54 @@
-//! The device [`Execution`] of one Ling coordinator (TP1): the scheduler
-//! adapter's hooks enqueue each layer's launches on the rank's lane stream.
+//! The device [`Execution`] of a Ling launch on one or two coordinator GPUs:
+//! the scheduler adapter's hooks enqueue the static step plan ([`super::plan`])
+//! on each rank's lane stream.
 //!
-//! Prefill units each own a wave-slot workspace (`ling3.r0.unit.{w}`) and run
-//! on the one lane stream in hook order, so unit `u + 1` attends layer `l`
-//! after unit `u` wrote layer `l`'s KDA state and MLA records while a Spark
-//! wave of unit `u` is still out; no hook waits on the host (a Spark landing
-//! is a device wait). Decode, verify and scoring run every layer at the
+//! Prefill units each own a wave-slot workspace (`ling3.r{g}.unit.{w}`) and run
+//! on the lane streams in hook order, so unit `u + 1` attends layer `l` after
+//! unit `u` wrote layer `l`'s KDA state and MLA records while a Spark wave of
+//! unit `u` is still out; no hook waits on the host (a Spark landing and a peer
+//! wait are device waits). Decode, verify and scoring run the whole plan at the
 //! resolved `DECODE_ROWS` capacity on the decode workspace. A speculative
 //! verify writes KDA replay records and leaves the recurrent state; `accept`
 //! commits each sequence's kept rows (`ling3*_kda_commit_m*`).
 //!
-//! Refused here with a typed error, for stage 3: two coordinator GPUs (the
-//! TP2 peer exchange) and BMS MLA records (the BMS page writers). Decode
-//! graphs are stage 3 too: this execution is eager and binds no `*_live` twin.
+//! # Decode graphs
+//!
+//! A decode or verify step runs [`Plan::step`]: every section (a run of one
+//! rank's local launches between host joins) replays through
+//! [`super::graphs`], keyed by plan position, launch rows, the speculative
+//! flag (sections holding a KDA core) and the page-table stride (sections
+//! holding an MLA). Nothing else is baked:
+//!
+//! * the step tables give every row its own MLA batch entry (its sequence's
+//!   pages, its own cache length), so the MLA launch scalars are the launch
+//!   rows and the stride, and a row's result is independent of which rows
+//!   share its step;
+//! * every operand is a plane of the decode workspace, a state owner, a
+//!   weight or (on a pair) the lane's receive slot, all fixed for the launch.
+//!
+//! Token ids, step tables and the step header are uploaded outside the
+//! sections; the head runs outside at the live rows. With bucketed graphs
+//! ([`super::live_rows`]) sections launch the `*_live` twins at the rung with
+//! the workspace's `step_header` as `live_rows_ptr`, the tables padded with
+//! masked rows; joins always move the live rows only.
+//!
+//! # Two coordinator GPUs
+//!
+//! Each rank holds its half of the KDA heads and FFN neurons and the MLA
+//! layers it owns whole; [`super::plan`] documents the exchange. Rank 0 holds
+//! the embedding and the Spark link, the last rank the head. Each prefill wave
+//! slot and the decode step have their own lane of receive slots.
+//!
+//! Refused with a typed error: BMS MLA records (the BMS page writers), a launch
+//! on two coordinator GPUs until its placement charges the lanes' receive
+//! slots, and on a pair RTX-onboarded routed experts (`PlanError::PairOnboarding`).
 use super::{
     experts::{RoutedExperts, Wave},
-    layers::{self, Ffn, KdaBatch, Kernels, Layer, MlaBatch, Norm, Steps},
+    graphs::{self, JoinedGraphs},
+    layers::{Ffn, KdaBatch, Kernels, Layer, MlaBatch, PeerView},
+    live_rows,
     options::Resolved,
+    plan::{self, Chunk, Join, Local, Op, Payload, Plan, Slot},
     programs,
     prefix::Placement,
     rope,
@@ -26,8 +58,10 @@ use super::{
     workspace::{self, Workspace},
 };
 use crate::shared::{
-    decode_graph::census::LaunchCoverage,
+    decode_graph::{self, census::LaunchCoverage, device::Cycle, DecodeGraphState, GraphGeometry,
+        LiveDecodeRequirements},
     memory::{device::{Allocation, Stream}, Tag},
+    peer_split::{PeerExchange, RankDevice},
     prefill_pipeline::{FfnRoute, Unit},
     target_head::{self, TargetHead},
     token_io::{DeviceLogits, TokenSelector},
@@ -37,13 +71,18 @@ use cuteafd_core::MlaKvLayout;
 use cuteafd_ffi::{
     programs::{Programs, VocabularyHead},
     projected_kda::{CommitBatch, ProjectedKdaCommit},
-    NativeLibrary,
+    CuteafdDeviceBuffer as Buffer, DecodeStepHeader, NativeLibrary,
 };
-use cuteafd_loader::families::ling3::{
-    cache::{KdaLayout, PAGE_ROWS},
-    workspace::{Phase, RankStep},
-    Ling3Attention, Ling3Config,
+use cuteafd_loader::{
+    families::ling3::{
+        cache::{KdaLayout, PAGE_ROWS},
+        workspace::{peer_slots, Phase, RankStep},
+        Ling3Attention, Ling3Config,
+    },
+    placement::graph_reserve,
+    serving_capacity::decode_graph_key::decode_page_stride,
 };
+use cuteafd_transport::ExpertV2SourceKind;
 use std::rc::Rc;
 
 const PAGE: usize = PAGE_ROWS as usize;
@@ -54,7 +93,7 @@ pub(crate) enum ExecutionError {
         split reduces through peer_split), which stage 3 of the engine wires")]
     PeerExchange,
     #[error("Ling MLA_KV_CACHE {0} (BMS) needs the BMS page writers (latent staging, open-write, seal) wired \
-        into the MLA step, which stage 3 of the engine adds")]
+        into the MLA step, which the BMS stage of the engine adds")]
     BmsWriters(MlaKvLayout),
     #[error("Ling speculative verify needs KDA replay records, which only an admitted drafter allocates \
         (native MTP, L10a)")]
@@ -76,7 +115,8 @@ pub(crate) struct Mount<'a> {
     pub mla: Rc<MlaBank<'a>>,
     /// The lane stream every hook enqueues on; one of the KDA bank's prefix readers.
     pub stream: Rc<Stream<'a>>,
-    pub experts: RoutedExperts<'a>,
+    /// The graph reserve the placement resolved for this rank, unchanged.
+    pub graph_reserve: graph_reserve::Resolved,
 }
 
 /// One prefill unit's rows, as `begin_prefill_unit` placed them.
@@ -92,8 +132,8 @@ pub(crate) struct Ticket {
     wave: Wave,
 }
 
-/// The host tables of one step: per row and per sequence.
-#[derive(Debug, Default, PartialEq, Eq)]
+/// The host tables of one step: per row and per MLA batch entry.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Tables {
     pub kda_slots: Vec<i32>,
     pub kda_first: Vec<i32>,
@@ -109,35 +149,84 @@ pub(crate) struct Tables {
 }
 
 impl Tables {
-    /// Tables of `sequences` (`(slot, frontier, pages, rows)`), rows packed in order.
+    /// A prefill unit's tables: `sequences` (`(slot, frontier, pages, rows)`), rows packed in
+    /// order, one MLA batch entry per sequence at its used page count.
     pub(crate) fn build(sequences: &[(usize, usize, &[u32], usize)]) -> Result<Self> {
         let mut t = Self::default();
         let mut tables = Vec::new();
-        let mut first = 0usize;
         t.cu_seqlens.push(0);
         for &(slot, start, pages, rows) in sequences {
-            ensure!(rows > 0, "Ling step sequence without rows");
-            let end = start.checked_add(rows).context("Ling frontier overflow")?;
-            let used = end.div_ceil(PAGE);
-            ensure!(used <= pages.len(), "Ling rows {start}..{end} past the sequence's {} pages", pages.len());
-            for position in start..end {
-                t.kda_slots.push(i32::try_from(slot)?);
-                t.kda_first.push(i32::try_from(first)?);
-                t.mla_slots.push(i64::from(pages[position / PAGE]) * PAGE as i64 + (position % PAGE) as i64);
-            }
-            t.positions.extend(rope::text_positions(start, rows)?);
-            t.seqlens.push(i32::try_from(end)?);
-            first += rows;
-            t.cu_seqlens.push(i32::try_from(first)?);
-            if start == 0 { t.fresh.push(slot); }
+            let used = t.sequence(slot, start, pages, rows)?;
+            t.seqlens.push(i32::try_from(start + rows)?);
+            t.cu_seqlens.push(i32::try_from(t.rows())?);
             tables.push(&pages[..used]);
             t.width = t.width.max(used);
         }
-        for pages in tables {
-            t.page_table.extend(pages.iter().map(|&page| page as i32));
-            t.page_table.extend(std::iter::repeat_n(0, t.width - pages.len()));
-        }
+        for pages in tables { t.page_row(pages)?; }
         Ok(t)
+    }
+
+    /// A decode/verify step's tables: every row is its own MLA batch entry (its sequence's
+    /// pages and its own cache length `position + 1`), at the power-of-two page stride of the
+    /// longest row. A row's operands therefore never depend on the rows sharing its step.
+    pub(crate) fn decode(sequences: &[(usize, usize, &[u32], usize)], pool_pages: usize, table_pages: usize)
+        -> Result<Self> {
+        let mut t = Self::default();
+        let mut entries = Vec::new();
+        t.cu_seqlens.push(0);
+        for &(slot, start, pages, rows) in sequences {
+            t.sequence(slot, start, pages, rows)?;
+            for position in start..start + rows {
+                let used = (position + 1).div_ceil(PAGE);
+                t.seqlens.push(i32::try_from(position + 1)?);
+                t.cu_seqlens.push(i32::try_from(t.seqlens.len())?);
+                entries.push(&pages[..used]);
+                t.width = t.width.max(used);
+            }
+        }
+        let longest = t.width;
+        t.width = decode_page_stride(longest, pool_pages, table_pages);
+        ensure!(t.width >= longest, "Ling step of {longest} pages exceeds its {}-page table", t.width);
+        for pages in entries { t.page_row(pages)?; }
+        Ok(t)
+    }
+
+    /// The per-row KDA, record and position tables of one sequence; returns its used pages.
+    fn sequence(&mut self, slot: usize, start: usize, pages: &[u32], rows: usize) -> Result<usize> {
+        ensure!(rows > 0, "Ling step sequence without rows");
+        let end = start.checked_add(rows).context("Ling frontier overflow")?;
+        let used = end.div_ceil(PAGE);
+        ensure!(used <= pages.len(), "Ling rows {start}..{end} past the sequence's {} pages", pages.len());
+        let first = self.rows();
+        for position in start..end {
+            self.kda_slots.push(i32::try_from(slot)?);
+            self.kda_first.push(i32::try_from(first)?);
+            self.mla_slots.push(i64::from(pages[position / PAGE]) * PAGE as i64 + (position % PAGE) as i64);
+        }
+        self.positions.extend(rope::text_positions(start, rows)?);
+        if start == 0 { self.fresh.push(slot); }
+        Ok(used)
+    }
+
+    fn page_row(&mut self, pages: &[u32]) -> Result<()> {
+        for &page in pages { self.page_table.push(i32::try_from(page)?); }
+        self.page_table.extend(std::iter::repeat_n(0, self.width - pages.len()));
+        Ok(())
+    }
+
+    /// A decode step's tables padded to `bucket` rows with masked rows: no KDA slot, no MLA
+    /// record, an empty cache, its own one-row sequence.
+    pub(crate) fn padded(&self, bucket: usize) -> Result<Self> {
+        let width = self.width;
+        decode_graph::padded_to(self, self.rows(), bucket, self.batch() == self.rows(), |_, _| (), |t, _, masked| {
+            t.kda_slots.push(masked.state_slot);
+            t.kda_first.push(masked.seq_first);
+            t.mla_slots.push(masked.kv_slot);
+            t.positions.extend([masked.position; 3]);
+            t.page_table.extend(std::iter::repeat_n(0, width));
+            t.seqlens.push(masked.cache_length);
+            t.cu_seqlens.push(t.seqlens.len() as i32);
+        })
     }
 
     fn rows(&self) -> usize { self.kda_slots.len() }
@@ -148,77 +237,168 @@ fn bytes<T: Copy>(values: &[T], encode: impl Fn(T) -> Vec<u8>) -> Vec<u8> {
     values.iter().flat_map(|&v| encode(v)).collect()
 }
 
-/// The read-only device side of the execution: weights, kernels, owners, workspaces, head.
-struct Core<'a> {
-    cfg: Ling3Config,
-    resolved: Resolved,
-    library: &'a NativeLibrary,
+/// One coordinator rank's read-only device side: weights, kernels, owners, workspaces.
+struct Rank<'a> {
     stream: Rc<Stream<'a>>,
     weights: RankWeights<'a>,
     decode: Kernels<'a>,
+    /// The `*_live` twins, bound when bucketed decode graphs resolved on.
+    live: Option<Kernels<'a>>,
     prefill: Kernels<'a>,
+    commit: Option<ProjectedKdaCommit<'a>>,
     kda: Rc<KdaBank<'a>>,
     mla: Rc<MlaBank<'a>>,
     decode_ws: Workspace<'a>,
     units: Vec<Workspace<'a>>,
     kda_scratch: Allocation<'a>,
+}
+
+/// What one run of plan entries executes over: a prefill unit or the decode step.
+#[derive(Debug, Clone, Copy)]
+struct Scope {
+    /// The prefill wave slot; `None`: the decode workspace.
+    unit: Option<usize>,
+    /// The lane of receive slots: the wave slot, or the decode lane after them.
+    lane: usize,
+    /// Launch rows inside sections: the live rows, or a bucketed step's rung.
+    rows: usize,
+    /// Rows the joins move.
+    live: usize,
+    /// Sequences of the step (the KDA core's host check; no launch scalar).
+    sequences: usize,
+    /// MLA batch entries: one per sequence in a unit, one per launch row in a decode step.
+    batch: usize,
+    width: usize,
+    speculative: bool,
+    /// Sections launch the `*_live` twins with the step header.
+    bucketed: bool,
+    kind: ExpertV2SourceKind,
+}
+
+struct Core<'a> {
+    cfg: Ling3Config,
+    resolved: Resolved,
+    library: &'a NativeLibrary,
+    ranks: Vec<Rank<'a>>,
+    peer: Option<PeerExchange<'a>>,
+    plan: Plan,
     head: VocabularyHead<'a>,
     _head_workspace: Allocation<'a>,
     logits: Allocation<'a>,
 }
 
 pub(crate) struct LingExecution<'a> {
+    /// Declared first: executables are destroyed before the operands they captured.
+    graphs: Option<JoinedGraphs<'a>>,
     core: Core<'a>,
     experts: RoutedExperts<'a>,
-    commit: Option<ProjectedKdaCommit<'a>>,
     unit_rows: Vec<Option<UnitRows>>,
     /// Rows of the last speculative verify awaiting `accept`.
     verified: Option<usize>,
+    /// A decode/verify graph cycle is open until `complete`.
+    graph_active: bool,
     retired: bool,
 }
 
+fn ffn_route(cfg: &Ling3Config, experts: &RoutedExperts<'_>, layer: usize) -> Ffn {
+    if layer < cfg.first_dense { Ffn::Dense }
+    else if experts.onboarded(layer) { Ffn::Local } else { Ffn::Spark }
+}
+
 impl<'a> LingExecution<'a> {
-    pub(crate) fn new(cfg: &Ling3Config, resolved: &Resolved, mount: Mount<'a>) -> Result<Self> {
+    pub(crate) fn new(cfg: &Ling3Config, resolved: &Resolved, mounts: Vec<Mount<'a>>, experts: RoutedExperts<'a>)
+        -> Result<Self> {
         check_launch(resolved)?;
-        let Mount { programs, weights, kda, mla, stream, experts } = mount;
-        let device = stream.device;
-        let library = device.library;
-        ensure!(kda.readers().iter().any(|reader| Rc::ptr_eq(reader, &stream)),
-            "Ling lane stream is not one of the KDA bank's prefix readers");
-        let names = programs::programs(resolved, cfg)?;
+        let count = mounts.len();
+        ensure!(count == resolved.ranks(), "Ling mounts {count} ranks of a {}-GPU launch", resolved.ranks());
+        let plan = Plan::build(cfg, count, |layer| ffn_route(cfg, &experts, layer))?;
         experts.validate(cfg.routed_layers())?;
+        let names = programs::programs(resolved, cfg)?;
+        let library = mounts[0].stream.device.library;
         let decode_rows = resolved.decode_rows;
-        let decode = Kernels::bind(programs, cfg, &names.decode, decode_rows, true)?;
-        let prefill = Kernels::bind(programs, cfg, &names.prefill, cuteafd_ffi::ling3::MAX_PREFILL_ROWS, false)?;
-        let drafter = kda.commit_operands().is_ok();
-        let commit = drafter.then(|| ProjectedKdaCommit::bind(programs, names.kda_commit.name())).transpose()?;
-        let step = RankStep { cfg, kda: KdaLayout::new(cfg, 1, resolved.kda_state)?, ranks: 1, mla: true,
-            context: resolved.context as u64, drafter };
-        let decode_ws = Workspace::allocate(device, 0, "decode", &step, Phase::Decode, decode_rows)?;
         let unit_rows = usize::try_from(resolved.prefill.unit_rows)?;
-        let units = (0..usize::try_from(resolved.prefill.waves)?).map(|wave|
-            Workspace::allocate(device, 0, &format!("unit.{wave}"), &step, Phase::Prefill, unit_rows))
-            .collect::<Result<Vec<_>>>()?;
-        for (name, needed) in decode.scratch_needs(cfg)? { decode_ws.require_scratch(&name, needed)?; }
-        for (name, needed) in prefill.scratch_needs(cfg)? {
-            for unit in &units { unit.require_scratch(&name, needed)?; }
-        }
-        let kda_scratch = workspace::kda_scratch(device, 0, &step, decode_rows, decode.kda.layout.scratch)?;
-        let inv_freq = bytes(&resolved.rope.inv_freq(cfg)?, |v: f32| v.to_le_bytes().to_vec());
-        device.run(|| {
-            for ws in std::iter::once(&decode_ws).chain(&units) { library.copy_h2d(ws.plane("inv_freq")?, &inv_freq)?; }
-            Ok(())
+        let waves = usize::try_from(resolved.prefill.waves)?;
+        let reserves: Vec<graph_reserve::Resolved> = mounts.iter().map(|mount| mount.graph_reserve).collect();
+        let state = DecodeGraphState::effective(resolved.decode_graphs, reserves.iter().copied());
+        let bucketed = live_rows::resolve(resolved.buckets, live_rows::QUALIFIED, state, decode_rows, || {
+            let Some(live) = &names.live else { return LiveDecodeRequirements::ineligible("no live program names") };
+            let mut missing: Vec<String> = mounts.iter().flat_map(|mount| live.all()
+                .filter(|program| !mount.programs.contains(program.name())).map(|program| program.name().to_owned()))
+                .collect();
+            missing.sort();
+            missing.dedup();
+            LiveDecodeRequirements::checked(Vec::new(), missing)
         })?;
+        let mut ranks = Vec::with_capacity(count);
+        for (rank, mount) in mounts.into_iter().enumerate() {
+            let Mount { programs, weights, kda, mla, stream, graph_reserve: _ } = mount;
+            let device = stream.device;
+            ensure!(kda.readers().iter().any(|reader| Rc::ptr_eq(reader, &stream)),
+                "Ling rank {rank} lane stream is not one of its KDA bank's prefix readers");
+            let owns_mla = mla.layout().owned_layers().next().is_some();
+            let bind = |names: &programs::Phase, capacity, decode, live|
+                Kernels::bind(programs, cfg, names, capacity, decode, live, count, owns_mla);
+            let decode = bind(&names.decode, decode_rows, true, false)?;
+            let live = match (&names.live, bucketed) {
+                (Some(live), true) => Some(bind(live, decode_rows, true, true)?),
+                _ => None,
+            };
+            let prefill = bind(&names.prefill, cuteafd_ffi::ling3::MAX_PREFILL_ROWS, false, false)?;
+            let drafter = kda.commit_operands().is_ok();
+            let commit = drafter.then(|| ProjectedKdaCommit::bind(programs, names.kda_commit.name())).transpose()?;
+            let step = RankStep { cfg, kda: KdaLayout::new(cfg, count, resolved.kda_state)?, ranks: count as u64,
+                mla: owns_mla, context: resolved.context as u64, drafter };
+            let decode_ws = Workspace::allocate(device, rank, "decode", &step, Phase::Decode, decode_rows)?;
+            let units = (0..waves).map(|wave|
+                Workspace::allocate(device, rank, &format!("unit.{wave}"), &step, Phase::Prefill, unit_rows))
+                .collect::<Result<Vec<_>>>()?;
+            for kernels in std::iter::once(&decode).chain(&live) {
+                for (name, needed) in kernels.scratch_needs(cfg)? { decode_ws.require_scratch(&name, needed)?; }
+            }
+            for (name, needed) in prefill.scratch_needs(cfg)? {
+                for unit in &units { unit.require_scratch(&name, needed)?; }
+            }
+            let kda_scratch = workspace::kda_scratch(device, rank, &step, decode_rows, decode.kda.layout.scratch)?;
+            let inv_freq = bytes(&resolved.rope.inv_freq(cfg)?, |v: f32| v.to_le_bytes().to_vec());
+            device.run(|| {
+                for ws in std::iter::once(&decode_ws).chain(&units) { library.copy_h2d(ws.plane("inv_freq")?, &inv_freq)?; }
+                Ok(())
+            })?;
+            ranks.push(Rank { stream, weights, decode, live, prefill, commit, kda, mla, decode_ws, units, kda_scratch });
+        }
+        ensure!(ranks.iter().all(|rank| rank.commit.is_some()) || ranks.iter().all(|rank| rank.commit.is_none()),
+            "Ling ranks disagree on the drafter's KDA replay owners");
+        let peer = match ranks.as_slice() {
+            [a, b] => {
+                let side = |rank: &Rank<'a>| RankDevice { device: rank.stream.device.id, stream: rank.stream.raw };
+                // One attention and one FFN receive slot per lane, each an F32 `[rows, hidden]`
+                // partial of the widest step; exactly the placement's `peer.recv` charge.
+                let slot = unit_rows.max(decode_rows) * cfg.hidden * 4;
+                let slots = usize::try_from(peer_slots(waves as u64))?;
+                Some(PeerExchange::new_abortable_sized(library, [side(a), side(b)], &vec![slot; slots],
+                    decode_rows * cfg.hidden * 4)?)
+            }
+            _ => None,
+        };
+        let devices: Vec<_> = ranks.iter().map(|rank| rank.stream.device).collect();
+        let streams: Vec<_> = ranks.iter().map(|rank| rank.stream.raw).collect();
+        let mut graphs = (state == DecodeGraphState::Captured)
+            .then(|| JoinedGraphs::new(&devices, &streams, reserves)).transpose()?;
+        if bucketed {
+            graphs.as_mut().context("Ling bucketed decode graphs without a graph cache")?
+                .use_live_ladder(live_rows::ladder(decode_rows))?;
+        }
+        let device = *devices.last().context("Ling launch without a rank")?;
         let head_workspace = Allocation::new(device, cuteafd_ffi::programs::VOCABULARY_HEAD_WORKSPACE,
             Tag::workspace("ling3.head.blas"))?;
         // SAFETY: the workspace outlives the head (both owned by `Core`, the head declared first).
         let head = device.run(|| unsafe { library.vocabulary_head_rows(head_workspace.buffer.ptr, cfg.hidden as u32,
             decode_rows as u32, cfg.vocab as u32, TargetHead::configured().native_mode()) })?;
         let logits = Allocation::new(device, decode_rows * cfg.vocab * 4, Tag::workspace("ling3.head.logits"))?;
-        let waves = units.len();
-        let core = Core { cfg: cfg.clone(), resolved: resolved.clone(), library, stream, weights, decode, prefill, kda,
-            mla, decode_ws, units, kda_scratch, head, _head_workspace: head_workspace, logits };
-        Ok(Self { core, experts, commit, unit_rows: vec![None; waves], verified: None, retired: false })
+        let core = Core { cfg: cfg.clone(), resolved: resolved.clone(), library, ranks, peer, plan, head,
+            _head_workspace: head_workspace, logits };
+        Ok(Self { graphs, core, experts, unit_rows: vec![None; waves], verified: None, graph_active: false,
+            retired: false })
     }
 
     fn unit(&self, unit: &Unit) -> Result<UnitRows> {
@@ -228,145 +408,245 @@ impl<'a> LingExecution<'a> {
         Ok(rows)
     }
 
-    /// The steps of `layer` over unit `unit`'s workspace.
-    fn unit_ops(&mut self, unit: &Unit, layer: usize) -> Result<Ops<'_, 'a>> {
+    fn unit_scope(&self, unit: &Unit) -> Result<Scope> {
         let rows = self.unit(unit)?;
-        let ws = self.core.units.get(unit.slot).context("Ling unit slot outside the admitted waves")?;
-        Ok(Ops { layer: self.core.layer(ws, rows.rows, 1, rows.pages, false, layer)?, experts: &mut self.experts })
-    }
-}
-
-impl<'a> Core<'a> {
-    fn ffn_route(&self, experts: &RoutedExperts<'_>, layer: usize) -> Ffn {
-        if layer < self.cfg.first_dense { Ffn::Dense }
-        else if experts.onboarded(layer) { Ffn::Local } else { Ffn::Spark }
+        ensure!(unit.slot < self.unit_rows.len(), "Ling unit slot outside the admitted waves");
+        Ok(Scope { unit: Some(unit.slot), lane: unit.slot, rows: rows.rows, live: rows.rows, sequences: 1,
+            batch: 1,
+            width: rows.pages, speculative: false, bucketed: false, kind: ExpertV2SourceKind::Prefill })
     }
 
-    /// Upload `tables` into `ws` on the lane stream and zero fresh sequences' KDA slots.
-    fn upload(&self, ws: &Workspace<'a>, tables: &Tables) -> Result<()> {
-        let s = self.stream.raw;
-        let lib = self.library;
-        let put = |plane: &'static str, data: Vec<u8>| -> Result<()> {
-            let dst = crate::shared::prefix::view(ws.plane(plane)?, 0, data.len())?;
-            // SAFETY: the plane is this workspace's, ordered on the lane stream behind its readers.
-            unsafe { lib.copy_h2d_ordered(dst, &data, s) }
-        };
-        let i32s = |v: &[i32]| bytes(v, |x: i32| x.to_le_bytes().to_vec());
-        let i64s = |v: &[i64]| bytes(v, |x: i64| x.to_le_bytes().to_vec());
-        self.stream.device.run(|| {
-            put("kda.slots", i32s(&tables.kda_slots))?;
-            put("kda.first", i32s(&tables.kda_first))?;
-            put("mla.slots", i64s(&tables.mla_slots))?;
-            put("positions", i64s(&tables.positions))?;
-            put("page_table", i32s(&tables.page_table))?;
-            put("seqlens", i32s(&tables.seqlens))?;
-            put("cu_seqlens", i32s(&tables.cu_seqlens))?;
-            for &slot in &tables.fresh {
-                for layer in self.cfg.kda_layers() {
-                    for view in self.kda.slot(layer, slot)? {
-                        // SAFETY: a fresh request's own slot, ordered on the lane stream.
-                        unsafe { lib.cuda_zero_bytes_async(view, view.bytes, s)? };
+    /// Run one prefill hook's entries eagerly, in the plan's host order.
+    fn hook(&mut self, scope: Scope, layer: usize, phase: plan::Phase, wave: &mut Option<Wave>) -> Result<()> {
+        let core = &self.core;
+        for chunk in core.plan.hook(layer, phase) {
+            for index in chunk.range.clone() {
+                let entry = core.plan.ranks[chunk.rank][index];
+                match entry.op {
+                    Op::Local(local) => core.local(chunk.rank, scope, entry.layer, local)?,
+                    Op::Join(join) => core.join(&mut self.experts, wave, chunk.rank, scope, entry.layer, join)?,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Run the whole decode/verify plan: sections through the graph cache, joins eagerly.
+    fn step(&mut self, scope: Scope) -> Result<()> {
+        let core = &self.core;
+        let mut wave = None;
+        for chunk in &core.plan.step {
+            let Chunk { rank, range, section } = chunk;
+            let entries = &core.plan.ranks[*rank][range.clone()];
+            if !section {
+                let Op::Join(join) = entries[0].op else { anyhow::bail!("Ling plan join chunk holds a launch") };
+                core.join(&mut self.experts, &mut wave, *rank, scope, entries[0].layer, join)?;
+                continue;
+            }
+            let mut section = |_: &mut ()| -> Result<()> {
+                entries.iter().try_for_each(|entry| match entry.op {
+                    Op::Local(local) => core.local(*rank, scope, entry.layer, local),
+                    Op::Join(_) => anyhow::bail!("Ling plan section holds a host join"),
+                })
+            };
+            match self.graphs.as_ref().filter(|_| self.graph_active) {
+                None => section(&mut ())?,
+                Some(graphs) => {
+                    let key = section_key(entries, range.start, scope);
+                    // SAFETY: a section holds only this rank's local launches (`plan`), whose
+                    // operands are planes of the decode workspace, state owners, weights and
+                    // the decode lane's receive slots, all owned by `Core` and fixed for the
+                    // launch; their shapes and scalars are functions of `key`. The step's
+                    // tables, tokens and header were uploaded outside, on this stream.
+                    unsafe {
+                        graphs.run(*rank, key, core.ranks[*rank].stream.raw, &mut (), |_| (), &mut section, |_, ()| ())?;
                     }
                 }
             }
-            Ok(())
-        })
+        }
+        ensure!(wave.is_none(), "Ling step ends with a Spark wave out");
+        Ok(())
     }
 
-    fn embed(&self, ws: &Workspace<'a>, tokens: &[u32]) -> Result<()> {
-        let embedding = self.weights.embedding.as_ref().context("Ling rank 0 holds the embedding")?;
+    fn drain(&self) -> Result<()> { self.core.ranks.iter().try_for_each(|rank| rank.stream.drain()) }
+}
+
+/// What a section's capture bakes: its plan position and launch rows, the speculative flag
+/// when it holds a KDA core and the page-table stride when it holds an MLA.
+fn section_key(entries: &[plan::Entry], op: usize, scope: Scope) -> graphs::Key {
+    let holds = |local: Local| entries.iter().any(|entry| entry.op == Op::Local(local));
+    graphs::Key { layer: entries[0].layer, op, rows: scope.rows, verify: scope.speculative && holds(Local::Kda),
+        geometry: GraphGeometry::paged(scope.width, scope.width, holds(Local::Mla)) }
+}
+
+/// The first `live` of `buffer`'s `rows` rows.
+fn live_rows_of(buffer: Buffer, rows: usize, live: usize) -> Result<Buffer> {
+    ensure!(live <= rows && buffer.bytes % rows == 0, "Ling live rows outside their plane");
+    crate::shared::prefix::view(buffer, 0, buffer.bytes / rows * live)
+}
+
+impl<'a> Core<'a> {
+    fn workspace(&self, rank: usize, scope: Scope) -> Result<&Workspace<'a>> {
+        let rank = &self.ranks[rank];
+        match scope.unit {
+            None => Ok(&rank.decode_ws),
+            Some(slot) => rank.units.get(slot).context("Ling unit slot outside the admitted waves"),
+        }
+    }
+
+    /// Upload `tables` (and a bucketed step's header) into every rank's workspace on its lane
+    /// stream and zero fresh sequences' KDA slots.
+    fn upload(&self, scope: Scope, tables: &Tables) -> Result<()> {
+        let lib = self.library;
+        let i32s = |v: &[i32]| bytes(v, |x: i32| x.to_le_bytes().to_vec());
+        let i64s = |v: &[i64]| bytes(v, |x: i64| x.to_le_bytes().to_vec());
+        let header = scope.bucketed.then(|| DecodeStepHeader::new(scope.live, scope.rows, scope.speculative)).transpose()?;
+        for (index, rank) in self.ranks.iter().enumerate() {
+            let ws = self.workspace(index, scope)?;
+            let s = rank.stream.raw;
+            let put = |plane: &'static str, data: &[u8]| -> Result<()> {
+                let dst = crate::shared::prefix::view(ws.plane(plane)?, 0, data.len())?;
+                // SAFETY: the plane is this workspace's, ordered on the lane stream behind its readers.
+                unsafe { lib.copy_h2d_ordered(dst, data, s) }
+            };
+            rank.stream.device.run(|| {
+                put("kda.slots", &i32s(&tables.kda_slots))?;
+                put("kda.first", &i32s(&tables.kda_first))?;
+                put("mla.slots", &i64s(&tables.mla_slots))?;
+                put("positions", &i64s(&tables.positions))?;
+                put("page_table", &i32s(&tables.page_table))?;
+                put("seqlens", &i32s(&tables.seqlens))?;
+                put("cu_seqlens", &i32s(&tables.cu_seqlens))?;
+                if let Some(header) = &header { put("step_header", header.as_bytes())?; }
+                for &slot in &tables.fresh {
+                    for layer in self.cfg.kda_layers() {
+                        for view in rank.kda.slot(layer, slot)? {
+                            // SAFETY: a fresh request's own slot, ordered on the lane stream.
+                            unsafe { lib.cuda_zero_bytes_async(view, view.bytes, s)? };
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Embed `tokens` on rank 0 (the embedding's holder) into its `hidden` plane.
+    fn embed(&self, scope: Scope, tokens: &[u32]) -> Result<()> {
+        let rank = &self.ranks[0];
+        let ws = self.workspace(0, scope)?;
+        let embedding = rank.weights.embedding.as_ref().context("Ling rank 0 holds the embedding")?;
         let ids = ws.rows("tokens", 0, tokens.len(), 1, 4)?;
         let out = ws.rows("hidden", 0, tokens.len(), self.cfg.hidden, 2)?;
-        self.stream.device.run(|| embedding.embed(tokens, ids, 1, out, self.stream.raw))
+        rank.stream.device.run(|| embedding.embed(tokens, ids, 1, out, rank.stream.raw))
     }
 
-    /// The layer step over `ws` at `rows` rows and `batch` sequences (`width` page columns).
-    fn layer<'s>(&'s self, ws: &'s Workspace<'a>, rows: usize, batch: usize, width: usize, speculative: bool,
-        layer: usize) -> Result<Layer<'s, 'a>> {
-        let decode = ws.phase == Phase::Decode;
-        let (kda, mla) = match self.cfg.attention.get(layer).context("Ling layer outside the model")? {
-            Ling3Attention::Kda => {
-                let state = self.kda.layer(layer)?;
+    /// `rank`'s layer step over `scope`'s workspace.
+    fn layer(&self, index: usize, scope: Scope, layer: usize) -> Result<Layer<'_, 'a>> {
+        let rank = &self.ranks[index];
+        let ws = self.workspace(index, scope)?;
+        let decode = scope.unit.is_none();
+        let (kda, mla) = match self.cfg.attention.get(layer) {
+            Some(Ling3Attention::Kda) => {
+                let state = rank.kda.layer(layer)?;
                 // Decode writes the bank's replay records when a drafter allocated them (the
                 // step workspace then charges none); prefill units always use their own plane.
                 let replay = match (decode, state.replay) {
                     (true, Some(replay)) => replay,
-                    (true, None) if speculative => return Err(ExecutionError::NoReplay.into()),
+                    (true, None) if scope.speculative => return Err(ExecutionError::NoReplay.into()),
                     _ => ws.plane("kda.replay")?,
                 };
-                let scratch = if decode { self.kda_scratch.buffer } else { ws.plane("scratch")? };
-                (Some(KdaBatch { state: state.state, conv: state.conv, replay, scratch, sequences: batch,
-                    state_slots: self.kda.layout().slots(), speculative }), None)
+                let scratch = if decode { rank.kda_scratch.buffer } else { ws.plane("scratch")? };
+                (Some(KdaBatch { state: state.state, conv: state.conv, replay, scratch, sequences: scope.sequences,
+                    state_slots: rank.kda.layout().slots(), speculative: scope.speculative }), None)
             }
-            Ling3Attention::Mla => (None, Some(MlaBatch { cache: self.mla.layer(layer)?,
-                cache_pages: self.mla.layout().pages(), batch, page_table_width: width,
-                rope_mscale: self.resolved.rope.mscale()? })),
+            Some(Ling3Attention::Mla) if rank.mla.layout().owns(layer) => (None, Some(MlaBatch {
+                cache: rank.mla.layer(layer)?, cache_pages: rank.mla.layout().pages(), batch: scope.batch,
+                page_table_width: scope.width, rope_mscale: self.resolved.rope.mscale()? })),
+            // The other rank's whole MLA layer, or the final norm past the last layer.
+            _ => (None, None),
         };
-        Ok(Layer { cfg: &self.cfg, k: if decode { &self.decode } else { &self.prefill }, w: &self.weights, ws,
-            library: self.library, stream: self.stream.raw, rows, kda, mla })
+        let (k, live) = match (decode, scope.bucketed) {
+            (true, true) => (rank.live.as_ref().context("Ling bucketed step without live kernels")?,
+                ws.plane("step_header")?.ptr.cast_const().cast()),
+            (true, false) => (&rank.decode, std::ptr::null()),
+            (false, _) => (&rank.prefill, std::ptr::null()),
+        };
+        let peer = self.peer.as_ref().map(|peer| -> Result<PeerView> {
+            Ok(PeerView { rank: index, attention: peer.recv_buffer(index, Slot::Attention.index(scope.lane))?,
+                ffn: peer.recv_buffer(index, Slot::Ffn.index(scope.lane))? })
+        }).transpose()?;
+        Ok(Layer { cfg: &self.cfg, k, w: &rank.weights, ws, library: self.library, stream: rank.stream.raw,
+            rows: scope.rows, live, kda, mla, peer })
     }
 
-    /// The final norm of `ws` rows `0..rows.end` and the vocabulary head of `rows`.
-    fn head(&self, ws: &Workspace<'a>, rows: std::ops::Range<usize>) -> Result<DeviceLogits> {
+    fn local(&self, rank: usize, scope: Scope, layer: usize, local: Local) -> Result<()> {
+        let step = self.layer(rank, scope, layer)?;
+        self.ranks[rank].stream.device.run(|| step.run(layer, local))
+    }
+
+    /// One host join of `rank` at `layer`; joins move the live rows only.
+    fn join(&self, experts: &mut RoutedExperts<'a>, wave: &mut Option<Wave>, rank: usize, scope: Scope, layer: usize,
+        join: Join) -> Result<()> {
+        let peer = || self.peer.as_ref().context("Ling peer join on one coordinator rank");
+        let l = self.layer(rank, scope, layer)?;
+        let live = |buffer: Result<Buffer>| live_rows_of(buffer?, scope.rows, scope.live);
+        let device = self.ranks[rank].stream.device;
+        match join {
+            Join::Push(slot, payload) => {
+                let h = self.cfg.hidden;
+                let source = match payload {
+                    Payload::Partial => l.ws.rows("partial", 0, scope.live, h, 4)?,
+                    Payload::Hidden => l.ws.rows("hidden", 0, scope.live, h, 2)?,
+                    Payload::Update => l.ws.rows("update", 0, scope.live, h, 2)?,
+                    Payload::Delta => l.ws.rows("delta", 0, scope.live, h, 2)?,
+                };
+                peer()?.push(rank, slot.index(scope.lane), source.ptr.cast_const(), source.bytes)
+            }
+            Join::Signal(slot) => peer()?.signal(rank, slot.index(scope.lane)),
+            Join::Wait(slot) => peer()?.wait(rank, slot.index(scope.lane)),
+            Join::SparkSend => {
+                ensure!(wave.is_none(), "Ling layer {layer} sends over a Spark wave still out");
+                // SAFETY: the normalized rows and routes were written on this stream, which the
+                // staging copies follow; the workspace outlives the wave.
+                *wave = Some(device.run(|| unsafe {
+                    let (ids, weights) = l.routes()?;
+                    experts.send(layer, scope.live, scope.kind, live(l.input())?, (live(Ok(ids))?, live(Ok(weights))?),
+                        l.stream)
+                })?);
+                Ok(())
+            }
+            Join::SparkLand => {
+                let wave = wave.take().context("Ling Spark landing without its wave")?;
+                ensure!(wave.layer == layer && wave.rows == scope.live, "Ling wave lands on another layer or step");
+                // SAFETY: the shared output and delta are this workspace's planes on the landing stream.
+                device.run(|| unsafe { experts.land(wave, live(l.shared_output())?, live(l.delta())?, l.stream) })
+            }
+            Join::LocalExperts => device.run(|| {
+                let (ids, weights) = l.routes()?;
+                let input = live(l.input())?;
+                // SAFETY: input, routes and the shared output were written on this stream; `x` is
+                // free as the F32 narrowing target once the owner read its rows (stream order).
+                unsafe { experts.local(l.library, &l.k.add, layer, scope.live, input, (live(Ok(ids))?, live(Ok(weights))?),
+                    live(l.shared_output())?, live(l.delta())?, input, l.cfg.hidden, l.stream) }
+            }),
+        }
+    }
+
+    /// The vocabulary head of the head rank's normalized rows `rows` of `scope`'s workspace.
+    fn head(&self, scope: Scope, rows: std::ops::Range<usize>) -> Result<DeviceLogits> {
         ensure!(!rows.is_empty() && rows.len() <= self.resolved.decode_rows,
             "Ling head of {} rows exceeds DECODE_ROWS", rows.len());
-        let norm = Layer { cfg: &self.cfg, k: if ws.phase == Phase::Decode { &self.decode } else { &self.prefill },
-            w: &self.weights, ws, library: self.library, stream: self.stream.raw, rows: rows.end, kda: None, mla: None };
-        let x = ws.rows("x", rows.start, rows.len(), self.cfg.hidden, 2)?;
-        let weight = self.weights.head()?;
-        self.stream.device.run(|| {
-            norm.norm(Norm::Final)?;
-            // SAFETY: normalized rows, the arena head and the logits owner outlive the lane stream.
-            unsafe { target_head::launch(TargetHead::configured(), &self.head, x.ptr, weight.ptr,
-                self.logits.buffer.ptr.cast(), rows.len(), self.stream.raw) }
-        })?;
+        let index = self.ranks.len() - 1;
+        let rank = &self.ranks[index];
+        let x = self.workspace(index, scope)?.rows("x", rows.start, rows.len(), self.cfg.hidden, 2)?;
+        let weight = rank.weights.head()?;
+        // SAFETY: normalized rows, the arena head and the logits owner outlive the lane stream.
+        rank.stream.device.run(|| unsafe { target_head::launch(TargetHead::configured(), &self.head, x.ptr, weight.ptr,
+            self.logits.buffer.ptr.cast(), rows.len(), rank.stream.raw) })?;
         Ok(DeviceLogits { ptr: self.logits.buffer.ptr, rows: rows.len(), vocab: self.cfg.vocab, stride: self.cfg.vocab,
-            stream: self.stream.raw, greedy: None })
-    }
-}
-
-/// [`Steps`] over one rank's device layer and its routed-expert owner.
-struct Ops<'s, 'a> {
-    layer: Layer<'s, 'a>,
-    experts: &'s mut RoutedExperts<'a>,
-}
-
-impl Steps for Ops<'_, '_> {
-    fn norm(&mut self, norm: Norm) -> Result<()> { self.layer.norm(norm) }
-    fn kda(&mut self, layer: usize) -> Result<()> { self.layer.kda(layer) }
-    fn mla(&mut self, layer: usize) -> Result<()> { self.layer.mla(layer) }
-    fn residual(&mut self, after_ffn: bool) -> Result<()> { self.layer.residual(after_ffn) }
-    fn dense(&mut self, layer: usize) -> Result<()> { self.layer.dense(layer) }
-    fn shared(&mut self, layer: usize) -> Result<()> { self.layer.shared(layer) }
-    fn router(&mut self, layer: usize) -> Result<()> { self.layer.router(layer) }
-    fn local_experts(&mut self, layer: usize) -> Result<()> {
-        let l = &self.layer;
-        let input = l.input()?;
-        // SAFETY: input, routes and the shared output were written on this stream; `x` is
-        // free as the F32 narrowing target once the owner read its rows (stream order).
-        unsafe { self.experts.local(l.library, &l.k.add, layer, l.rows, input, l.routes()?, l.shared_output()?,
-            l.delta()?, input, l.cfg.hidden, l.stream) }
-    }
-}
-
-impl Ops<'_, '_> {
-    /// Router, Spark send and shared expert: the wave is out when this returns.
-    fn send(&mut self, layer: usize, kind: cuteafd_transport::ExpertV2SourceKind) -> Result<Wave> {
-        self.layer.router(layer)?;
-        let l = &self.layer;
-        // SAFETY: the normalized rows and routes were written on this stream, which the
-        // staging copies follow; the workspace outlives the wave.
-        let wave = unsafe { self.experts.send(layer, l.rows, kind, l.input()?, l.routes()?, l.stream)? };
-        self.layer.shared(layer)?;
-        Ok(wave)
-    }
-
-    /// Device wait for the wave, `delta = shared + routed`, then the FFN residual.
-    fn land(&mut self, wave: Wave) -> Result<()> {
-        let (shared, delta, stream) = (self.layer.shared_output()?, self.layer.delta()?, self.layer.stream);
-        // SAFETY: the shared output and delta are this workspace's planes on the landing stream.
-        unsafe { self.experts.land(wave, shared, delta, stream)? };
-        self.layer.residual(true)
+            stream: rank.stream.raw, greedy: None })
     }
 }
 
@@ -377,88 +657,102 @@ impl<'a> Execution<'a> for LingExecution<'a> {
 
     fn require_live(&self) -> Result<()> {
         ensure!(!self.retired, "Ling engine retired");
+        if let Some(peer) = &self.core.peer { peer.require_live()?; }
         if self.experts.spark.is_some() { crate::shared::spark_waves::healthy()?; }
         Ok(())
     }
 
+    /// Terminal teardown: release peer and Spark wait words, drain every lane stream, then
+    /// clear graph storage before any captured operand owner is released.
     fn shutdown(&mut self) -> Result<()> {
         if self.retired { return Ok(()); }
         self.retired = true;
-        self.core.stream.drain()?;
+        if let Some(graphs) = &mut self.graphs { graphs.abandon(); }
+        self.graph_active = false;
+        if let Some(peer) = &self.core.peer { peer.publish_abort()?; }
+        let device = self.core.ranks[0].stream.device;
+        if let Some(spark) = self.experts.spark.as_mut() { device.run(|| spark.link().terminal_quiesce())?; }
+        self.drain()?;
         if let Some(spark) = self.experts.spark.as_mut() {
             let link = spark.link();
-            self.core.stream.device.run(|| {
-                link.terminal_quiesce()?;
+            device.run(|| {
                 link.terminal_drain_copies()?;
                 link.terminal_release()
             })?;
         }
+        if let Some(graphs) = &mut self.graphs {
+            // SAFETY: every lane stream and the Spark consumers drained above.
+            unsafe { graphs.clear_drained()?; }
+        }
+        if let Some(peer) = &self.core.peer { peer.finish_terminal(true); }
         Ok(())
     }
 
     fn selector_ready(&mut self, selector: &mut TokenSelector<'a>) -> Result<()> {
-        // Placement receipt reconciliation joins the serve startup (stage 3).
+        // Placement receipt reconciliation joins the serve startup.
         selector.reserve_sampler()
     }
 
     fn route(&self, layer: usize) -> FfnRoute {
-        match self.core.ffn_route(&self.experts, layer) {
+        match ffn_route(&self.core.cfg, &self.experts, layer) {
             Ffn::Dense | Ffn::Local => FfnRoute::Local,
             Ffn::Spark => FfnRoute::Spark,
         }
     }
 
+    // The scheduler packs live rows; a bucketed step pads to its rung inside `verify`.
     fn verify_bucket_rows(&self, rows: usize) -> usize { rows }
     fn verify_explore_bucket(&self, _: usize) -> Option<usize> { None }
-    fn coverage(&self) -> Option<Rc<LaunchCoverage>> { None }
+    fn coverage(&self) -> Option<Rc<LaunchCoverage>> { self.graphs.as_ref().map(JoinedGraphs::coverage) }
 
     fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32]) -> Result<()> {
-        let ws = self.core.units.get(unit.slot).context("Ling unit slot outside the admitted waves")?;
-        ensure!(tokens.len() == unit.rows.len() && !tokens.is_empty() && tokens.len() <= ws.rows,
-            "Ling unit of {} rows exceeds its {}-row workspace", tokens.len(), ws.rows);
+        let capacity = self.core.ranks[0].units.get(unit.slot).context("Ling unit slot outside the admitted waves")?.rows;
+        ensure!(tokens.len() == unit.rows.len() && !tokens.is_empty() && tokens.len() <= capacity,
+            "Ling unit of {} rows exceeds its {capacity}-row workspace", tokens.len());
         let start = p.len.checked_add(unit.rows.start).context("Ling unit frontier overflow")?;
         let tables = Tables::build(&[(p.slot, start, &p.pages, tokens.len())])?;
-        self.core.upload(ws, &tables)?;
-        self.core.embed(ws, tokens)?;
         self.unit_rows[unit.slot] = Some(UnitRows { rows: tokens.len(), pages: tables.width });
-        Ok(())
+        let scope = self.unit_scope(unit)?;
+        self.core.upload(scope, &tables)?;
+        self.core.embed(scope, tokens)?;
+        self.hook(scope, 0, plan::Phase::Entry, &mut None)
     }
 
     fn attention(&mut self, layer: usize, unit: &Unit) -> Result<()> {
-        let device = self.core.stream.device;
-        let mut ops = self.unit_ops(unit, layer)?;
-        let cfg = ops.layer.cfg;
-        device.run(|| layers::attention_block(&mut ops, cfg, layer))
+        let scope = self.unit_scope(unit)?;
+        self.hook(scope, layer, plan::Phase::Attention, &mut None)
     }
 
     fn local_ffn(&mut self, layer: usize, unit: &Unit) -> Result<()> {
-        let route = self.core.ffn_route(&self.experts, layer);
-        let device = self.core.stream.device;
-        let mut ops = self.unit_ops(unit, layer)?;
-        device.run(|| layers::ffn_block(&mut ops, layer, route))
+        let scope = self.unit_scope(unit)?;
+        self.hook(scope, layer, plan::Phase::Ffn, &mut None)
     }
 
     fn send_experts(&mut self, layer: usize, unit: &Unit) -> Result<Ticket> {
-        let device = self.core.stream.device;
-        let slot = unit.slot;
-        let mut ops = self.unit_ops(unit, layer)?;
-        let wave = device.run(|| ops.send(layer, cuteafd_transport::ExpertV2SourceKind::Prefill))?;
-        Ok(Ticket { slot, wave })
+        let scope = self.unit_scope(unit)?;
+        let mut wave = None;
+        self.hook(scope, layer, plan::Phase::Send, &mut wave)?;
+        Ok(Ticket { slot: unit.slot, wave: wave.context("Ling send hook of a layer without a Spark wave")? })
     }
 
     fn land_experts(&mut self, layer: usize, unit: &Unit, ticket: Ticket) -> Result<()> {
         ensure!(ticket.slot == unit.slot && ticket.wave.layer == layer, "Ling wave lands on another unit or layer");
-        let device = self.core.stream.device;
-        let mut ops = self.unit_ops(unit, layer)?;
-        device.run(|| ops.land(ticket.wave))
+        let scope = self.unit_scope(unit)?;
+        let mut wave = Some(ticket.wave);
+        self.hook(scope, layer, plan::Phase::Land, &mut wave)?;
+        ensure!(wave.is_none(), "Ling land hook left its Spark wave out");
+        Ok(())
     }
 
     fn end_unit(&mut self, unit: &Unit) -> Result<()> { self.unit(unit).map(|_| ()) }
 
     fn head(&mut self, unit: &Unit, rows: std::ops::Range<usize>) -> Result<DeviceLogits> {
-        let state = self.unit(unit)?;
-        ensure!(rows.end <= state.rows, "Ling head rows outside the unit");
-        self.core.head(&self.core.units[unit.slot], rows)
+        let scope = self.unit_scope(unit)?;
+        ensure!(rows.end <= scope.rows, "Ling head rows outside the unit");
+        // The final norm of rows `0..rows.end`, then the head of `rows`.
+        let norm = Scope { rows: rows.end, live: rows.end, ..scope };
+        self.core.local(self.core.ranks.len() - 1, norm, self.core.cfg.layers, Local::NormFinal)?;
+        self.core.head(scope, rows)
     }
 
     fn commit_unit(&mut self, unit: &Unit) -> Result<()> {
@@ -468,55 +762,68 @@ impl<'a> Execution<'a> for LingExecution<'a> {
     }
 
     fn verify(&mut self, sequences: &[(&mut Placement, &[u32])], step: Step) -> Result<DeviceLogits> {
-        ensure!(step.capacity == self.core.resolved.decode_rows && step.rows <= step.capacity,
-            "Ling verify capacity differs from DECODE_ROWS");
+        let decode_rows = self.core.resolved.decode_rows;
+        ensure!(step.capacity == decode_rows && step.rows <= step.capacity, "Ling verify capacity differs from DECODE_ROWS");
+        ensure!(!self.graph_active, "Ling verify before the previous step completed");
         let speculative = step.mode == VerifyMode::Verify;
-        ensure!(!speculative || self.commit.is_some(), ExecutionError::NoReplay);
+        ensure!(!speculative || self.core.ranks.iter().all(|rank| rank.commit.is_some()), ExecutionError::NoReplay);
         let rows: Vec<(usize, usize, &[u32], usize)> = sequences.iter()
             .map(|(p, tokens)| (p.slot, p.len, p.pages.as_slice(), tokens.len())).collect();
-        let tables = Tables::build(&rows)?;
+        let pool = self.core.ranks.iter().map(|rank| rank.mla.layout().pages()).min().unwrap_or(0);
+        let tables = Tables::decode(&rows, pool, self.core.resolved.context.div_ceil(PAGE))?;
         ensure!(tables.rows() == step.rows, "Ling verify rows differ from the step");
         let tokens: Vec<u32> = sequences.iter().flat_map(|(_, tokens)| tokens.iter().copied()).collect();
-        let core = &self.core;
-        core.upload(&core.decode_ws, &tables)?;
-        core.embed(&core.decode_ws, &tokens)?;
-        let kind = step.mode.source_kind();
-        for layer in 0..core.cfg.layers {
-            let route = core.ffn_route(&self.experts, layer);
-            let mut ops = Ops { layer: core.layer(&core.decode_ws, step.rows, tables.batch(), tables.width,
-                speculative, layer)?, experts: &mut self.experts };
-            core.stream.device.run(|| {
-                layers::attention_block(&mut ops, &core.cfg, layer)?;
-                if route != Ffn::Spark { return layers::ffn_block(&mut ops, layer, route); }
-                let wave = ops.send(layer, kind)?;
-                ops.land(wave)
-            })?;
+        let cycle = if speculative { Cycle::Verify } else { Cycle::Decode };
+        // Scoring keeps no graph: it runs eagerly at its exact rows.
+        let graphs = self.graphs.as_ref().filter(|graphs| graphs.attached() && step.mode != VerifyMode::Score);
+        let bucketed = graphs.is_some_and(JoinedGraphs::live);
+        let launch = graphs.map_or(step.rows, |graphs| graphs.bucket_rows(step.rows));
+        let captures = graphs.is_some();
+        let tables = if bucketed { tables.padded(launch)? } else { tables };
+        let scope = Scope { unit: None, lane: self.unit_rows.len(), rows: launch, live: step.rows, sequences: sequences.len(),
+            batch: tables.batch(),
+            width: tables.width, speculative, bucketed, kind: step.mode.source_kind() };
+        self.core.upload(scope, &tables)?;
+        self.core.embed(scope, &tokens)?;
+        if captures {
+            // SAFETY: the lane streams and banks are live and this execution's alone.
+            unsafe { self.graphs.as_mut().context("Ling graph owner absent")?.begin(cycle)?; }
+            self.graph_active = true;
         }
-        self.verified = speculative.then_some(step.rows);
-        core.head(&core.decode_ws, 0..step.rows)
+        let result = self.step(scope).and_then(|()| self.core.head(scope, 0..step.rows));
+        if result.is_err() && self.graph_active {
+            // Terminal: `shutdown` releases wait words, then drains.
+            if let Some(graphs) = &mut self.graphs { graphs.abandon(); }
+            self.graph_active = false;
+        }
+        self.verified = (speculative && result.is_ok()).then_some(step.rows);
+        result
     }
 
     fn accept(&mut self, kept: &[Kept]) -> Result<()> {
         let rows = self.verified.take().context("Ling accept without a speculative verify")?;
-        let commit = self.commit.as_ref().ok_or(ExecutionError::NoReplay)?;
         let kept: Vec<&Kept> = kept.iter().filter(|k| k.kept.is_some()).collect();
         ensure!(kept.iter().all(|k| k.first_row + k.rows <= rows), "Ling accept outside its verify rows");
         if kept.is_empty() { return Ok(()); }
         let data = bytes(&commit_tables(&kept)?, |x: i32| x.to_le_bytes().to_vec());
-        let core = &self.core;
-        let dst = crate::shared::prefix::view(core.decode_ws.plane("kda.tables")?, 0, data.len())?;
-        let [state, conv, replay] = core.kda.commit_operands()?;
-        let batch = CommitBatch { sequences: kept.len(), layers: core.cfg.kda_layers().len(),
-            slots: core.kda.layout().slots(), state, conv_state: conv, replay, tables: dst };
-        let (lib, s) = (core.library, core.stream.raw);
-        core.stream.device.run(|| {
-            // SAFETY: the tables follow the verify on this stream; the pools are the bank's.
-            unsafe {
-                lib.copy_h2d_ordered(dst, &data, s)?;
-                commit.launch(batch, s)?;
-            }
-            Ok(())
-        })
+        let lib = self.core.library;
+        for rank in &self.core.ranks {
+            let commit = rank.commit.as_ref().ok_or(ExecutionError::NoReplay)?;
+            let dst = crate::shared::prefix::view(rank.decode_ws.plane("kda.tables")?, 0, data.len())?;
+            let [state, conv, replay] = rank.kda.commit_operands()?;
+            let batch = CommitBatch { sequences: kept.len(), layers: self.core.cfg.kda_layers().len(),
+                slots: rank.kda.layout().slots(), state, conv_state: conv, replay, tables: dst };
+            let s = rank.stream.raw;
+            rank.stream.device.run(|| {
+                // SAFETY: the tables follow the verify on this stream; the pools are the bank's.
+                unsafe {
+                    lib.copy_h2d_ordered(dst, &data, s)?;
+                    commit.launch(batch, s)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     fn cancel(&mut self, _: &Placement) -> Result<()> {
@@ -527,6 +834,21 @@ impl<'a> Execution<'a> for LingExecution<'a> {
 
     fn complete(&mut self) -> Result<()> {
         ensure!(self.unit_rows.iter().all(Option::is_none), "Ling step completes with a unit still open");
+        if !self.graph_active { return Ok(()); }
+        let graphs = self.graphs.as_mut().context("Ling graph owner absent")?;
+        let first_touch = graphs.first_touch_pending();
+        // SAFETY: every rank submission of the round (accept or cancel included) is queued.
+        unsafe { graphs.complete()?; }
+        self.graph_active = false;
+        if first_touch || (decode_graph::census::enabled() && graphs.needs_boundary()) {
+            // A first touch settles lazy storage before the next step captures over it.
+            let started = std::time::Instant::now();
+            self.drain()?;
+            let graphs = self.graphs.as_mut().context("Ling graph owner absent")?;
+            graphs.record_drain(started.elapsed());
+            graphs.poll()?;
+            graphs.observed();
+        }
         Ok(())
     }
 }
@@ -540,9 +862,13 @@ fn commit_tables(kept: &[&Kept]) -> Result<Vec<i32>> {
     Ok(tables)
 }
 
-impl Drop for Core<'_> {
+impl Drop for LingExecution<'_> {
     fn drop(&mut self) {
-        self.stream.drain_or_abort("Ling execution owners");
+        for rank in &self.core.ranks { rank.stream.drain_or_abort("Ling execution owners"); }
+        if let Some(graphs) = &mut self.graphs {
+            // SAFETY: every lane stream drained above; `graphs` drops before `core`.
+            decode_graph::fatal_drain(unsafe { graphs.clear_drained() }, "Ling decode graphs");
+        }
     }
 }
 
@@ -551,9 +877,9 @@ mod tests {
     use super::*;
 
     /// Per-row KDA slots and first rows, physical MLA record slots, M-RoPE positions,
-    /// zero-padded page tables and cumulative query lengths of a two-sequence step.
+    /// zero-padded page tables and cumulative query lengths of a two-sequence unit.
     #[test]
-    fn step_tables_address_rows_records_and_pages() -> Result<()> {
+    fn unit_tables_address_rows_records_and_pages() -> Result<()> {
         let (a, b) = ([7u32, 9, 11], [3u32]);
         let t = Tables::build(&[(2, 126, &a, 3), (5, 0, &b, 1)])?;
         assert_eq!(t.kda_slots, [2, 2, 2, 5]);
@@ -569,6 +895,80 @@ mod tests {
         Ok(())
     }
 
+    /// A decode step gives every row its own MLA entry at the shared power-of-two stride, so
+    /// a row's operands are the same whichever rows share its step (strict spec == decode).
+    #[test]
+    fn decode_tables_are_per_row_and_independent_of_the_batch() -> Result<()> {
+        let (a, b) = ([7u32, 9, 11], [3u32]);
+        let both = Tables::decode(&[(2, 126, &a, 3), (5, 0, &b, 1)], 2048, 4096)?;
+        assert_eq!((both.rows(), both.batch(), both.width), (4, 4, 64));
+        assert_eq!(both.seqlens, [127, 128, 129, 1]);
+        assert_eq!(both.cu_seqlens, [0, 1, 2, 3, 4]);
+        assert_eq!(both.kda_first, [0, 0, 0, 3]);
+        let row = |t: &Tables, r: usize| (t.kda_slots[r], t.mla_slots[r], t.positions[3 * r..3 * r + 3].to_vec(),
+            t.page_table[r * t.width..(r + 1) * t.width].to_vec(), t.seqlens[r]);
+        // Row 126 sees pages [7, 9]; row 128 also page 11: the entry is the row's own prefix.
+        assert_eq!(row(&both, 0).3[..3], [7, 9, 0]);
+        assert_eq!(row(&both, 2).3[..3], [7, 9, 11]);
+        // The same rows decoded alone, or as a speculative suffix, have the same operands.
+        let alone = Tables::decode(&[(5, 0, &b, 1)], 2048, 4096)?;
+        assert_eq!(row(&alone, 0), row(&both, 3));
+        let last = Tables::decode(&[(2, 128, &a, 1)], 2048, 4096)?;
+        assert_eq!(row(&last, 0), row(&both, 2));
+        // The stride follows the longest row and the caps, never the row count.
+        let long: Vec<u32> = (0..70).collect();
+        assert_eq!(Tables::decode(&[(0, 64 * 64, &long, 1)], 2048, 4096)?.width, 128);
+        assert_eq!(Tables::decode(&[(0, 64 * 64, &long, 1), (5, 0, &b, 1)], 2048, 4096)?.width, 128);
+        assert!(Tables::decode(&[(0, 64 * 64, &long, 1)], 2048, 64).is_err(), "a row past the context table");
+        Ok(())
+    }
+
+    /// Bucket padding appends masked rows: no KDA slot, no MLA record, an empty cache.
+    #[test]
+    fn bucket_padding_appends_masked_rows() -> Result<()> {
+        let (a, b) = ([7u32, 9, 11], [3u32]);
+        let live = Tables::decode(&[(2, 126, &a, 3), (5, 0, &b, 1)], 2048, 4096)?;
+        assert_eq!(live.padded(4)?, live);
+        let padded = live.padded(8)?;
+        assert_eq!((padded.rows(), padded.batch(), padded.width), (8, 8, 64));
+        assert_eq!(padded.kda_slots[..4], live.kda_slots[..]);
+        assert_eq!(padded.kda_slots[4..], [-1; 4]);
+        assert_eq!(padded.kda_first[4..], [4, 5, 6, 7]);
+        assert_eq!(padded.mla_slots[4..], [-1; 4]);
+        assert_eq!(padded.seqlens[4..], [0; 4]);
+        assert_eq!(padded.cu_seqlens, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(padded.page_table.len(), 8 * 64);
+        assert_eq!(padded.positions.len(), 8 * 3);
+        assert_eq!(padded.fresh, live.fresh);
+        assert!(live.padded(2).is_err());
+        // A packed prefill unit is never padded.
+        assert!(Tables::build(&[(2, 126, &a, 3)])?.padded(8).is_err());
+        Ok(())
+    }
+
+    /// A section's key holds what its capture bakes and nothing about the batch.
+    #[test]
+    fn section_keys_depend_on_rows_stride_and_speculation_only() {
+        let cfg = super::super::options::tests::config();
+        let plan = Plan::build(&cfg, 1, |layer| if layer < cfg.first_dense { Ffn::Dense } else { Ffn::Spark }).unwrap();
+        let scope = |rows, batch, width, speculative| Scope { unit: None, lane: 0, rows, live: rows, sequences: batch, batch, width,
+            speculative, bucketed: false, kind: ExpertV2SourceKind::Decode };
+        let key = |chunk: &Chunk, scope| section_key(&plan.ranks[0][chunk.range.clone()], chunk.range.start, scope);
+        let sections: Vec<&Chunk> = plan.step.iter().filter(|chunk| chunk.section).collect();
+        let holds = |chunk: &Chunk, local| plan.ranks[0][chunk.range.clone()].iter().any(|e| e.op == Op::Local(local));
+        let mut seen = std::collections::HashSet::new();
+        for chunk in &sections {
+            let base = key(chunk, scope(8, 8, 64, false));
+            assert!(seen.insert(base), "section keys are unique");
+            assert_eq!(key(chunk, scope(8, 3, 64, false)), base, "the batch is not in the key");
+            assert_ne!(key(chunk, scope(16, 8, 64, false)), base);
+            assert_eq!(key(chunk, scope(8, 8, 128, false)) != base, holds(chunk, Local::Mla));
+            assert_eq!(key(chunk, scope(8, 8, 64, true)) != base, holds(chunk, Local::Kda));
+        }
+        assert!(sections.iter().any(|chunk| holds(chunk, Local::Mla)));
+        assert!(sections.iter().any(|chunk| !holds(chunk, Local::Kda)));
+    }
+
     #[test]
     fn commit_tables_are_slot_first_row_and_kept_columns() -> Result<()> {
         let kept = [Kept { slot: 2, first_row: 0, rows: 4, kept: Some(3) }, Kept { slot: 7, first_row: 4, rows: 2,
@@ -578,11 +978,11 @@ mod tests {
     }
 
     #[test]
-    fn refusals_name_what_stage_three_adds() {
+    fn refusals_name_what_is_missing() {
         let tp2 = ExecutionError::PeerExchange.to_string();
         assert!(tp2.contains("peer_split") && tp2.contains("stage 3"));
         let bms = ExecutionError::BmsWriters(MlaKvLayout::I4m).to_string();
-        assert!(bms.contains("BMS page writers") && bms.contains("stage 3"));
+        assert!(bms.contains("BMS page writers"));
         assert!(ExecutionError::NoReplay.to_string().contains("L10a"));
     }
 }

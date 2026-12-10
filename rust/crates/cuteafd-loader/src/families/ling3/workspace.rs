@@ -23,6 +23,14 @@ pub const KDA_CHUNK_ROWS: u64 = 64;
 pub const PREFILL_CAPACITY: u64 = 4096;
 /// Most split-K partials of a decode dense-MLA program (`ling3_attention_layout`).
 pub const MLA_DECODE_SPLITS: u64 = 16;
+/// TP2 receive slots of one lane on each rank of a pair: the attention exchange and the FFN
+/// exchange, each at most one F32 `[rows, hidden]` partial. Roles are static, so a captured
+/// decode section's receive pointers never change (engine `ling3::plan`).
+pub const PEER_SLOTS_PER_LANE: u64 = 2;
+/// Receive slots of a pair: one lane per prefill wave slot and one for the decode step.
+pub fn peer_slots(waves: u64) -> u64 { PEER_SLOTS_PER_LANE * (waves + 1) }
+/// The bucketed decode graphs' `DecodeStepHeader` (`live_rows_ptr` of every `*_live` launch).
+pub const STEP_HEADER_BYTES: u64 = 16;
 /// Fused MLA `qkv_a` row stride and the MLA latent record width.
 const QKV_A_STRIDE: u64 = 2176;
 const LATENT: u64 = 576;
@@ -117,6 +125,13 @@ impl RankStep<'_> {
         ];
         if phase == Phase::Decode {
             planes.push(plane("kda.tables", 3 * rows * 4));
+            planes.push(plane("step_header", STEP_HEADER_BYTES));
+        }
+        if self.ranks == 2 {
+            // A pair's split output projections emit this rank's F32 partial; the reduce adds
+            // both ranks' partials in rank order into `sum` and rounds once to BF16.
+            planes.push(plane("partial", rows * h * 4));
+            planes.push(plane("sum", rows * h * 4));
         }
         if phase == Phase::Prefill || !self.drafter {
             // The core's replay operand: `max(capacity, 64)` rows at decode, one 64-row chunk in prefill.
@@ -227,6 +242,17 @@ mod tests {
         assert_eq!(get("kda.replay"), KdaLayout::new(&cfg, 1, KdaState::F32).unwrap().replay_bytes(64).unwrap() / 63);
         assert_eq!(get("scratch"), 64 * 64 * 16 * 512 * 2 + 64 * 64 * 16 * 4);
         assert!(step(&cfg, 1, true, true).planes(Phase::Decode, 64).unwrap().iter().all(|p| p.name != "kda.replay"));
+        // Decode carries the bucketed graphs' step header; only a pair carries reduce planes.
+        assert_eq!(get("step_header"), 16);
+        assert!(planes.iter().all(|p| p.name != "partial" && p.name != "sum"));
+        let half = step(&cfg, 2, true, false);
+        for (phase, rows) in [(Phase::Decode, 128u64), (Phase::Prefill, 2752)] {
+            let pair = half.planes(phase, rows).unwrap();
+            for name in ["partial", "sum"] {
+                assert_eq!(pair.iter().find(|p| p.name == name).unwrap().bytes, rows * 4096 * 4, "{name}");
+            }
+        }
+        assert!(one.planes(Phase::Prefill, 2752).unwrap().iter().all(|p| p.name != "step_header"));
         // Prefill: the chunked KDA core is the widest program scratch; the FP8 quantizer
         // reads the dense FFN's K of 10240.
         let unit = one.planes(Phase::Prefill, 2752).unwrap();

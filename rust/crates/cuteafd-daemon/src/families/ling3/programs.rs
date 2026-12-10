@@ -113,7 +113,7 @@ pub(crate) struct LingPrograms {
 }
 
 impl Phase {
-    fn all(&self) -> impl Iterator<Item = &Program> {
+    pub(crate) fn all(&self) -> impl Iterator<Item = &Program> {
         [&self.norm, &self.kda_core, &self.kda_member, &self.kda_o, &self.kda_beta, &self.mla_qkv_a, &self.mla_q_b,
             &self.mla_rank_norm_pack, &self.mla_q_absorb, &self.mla_attention, &self.mla_gate_uv, &self.mla_o,
             &self.mla_gate, &self.router, &self.dense_ffn.gate_up, &self.dense_ffn.down, &self.shared_ffn.gate_up,

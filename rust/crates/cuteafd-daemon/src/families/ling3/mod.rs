@@ -9,14 +9,18 @@
 //! placement owners, target arena and step planes (`cuteafd_loader::families::ling3`).
 //! Stages: launch options, RoPE operands, program naming, the scheduler seam
 //! and KDA/MLA state and prefix owners; then the device execution (weights,
-//! workspaces, layers, routed experts, head). Serve registration, decode
-//! graphs and the TP2 peer exchange are the next stage: until serve binds
-//! the execution, its items have no non-test caller.
+//! workspaces, layers, routed experts, head); then the static step plan with
+//! its decode graph sections and the TP2 pair exchange (`plan`, `graphs`,
+//! `live_rows`). Serve registration is the next stage: until serve binds the
+//! execution, its items have no non-test caller.
 #![allow(dead_code)]
 pub(crate) mod execution;
 pub(crate) mod experts;
+pub(crate) mod graphs;
 pub(crate) mod layers;
+pub(crate) mod live_rows;
 pub(crate) mod options;
+pub(crate) mod plan;
 pub(crate) mod prefix;
 pub(crate) mod programs;
 pub(crate) mod rope;

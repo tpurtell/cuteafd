@@ -5,11 +5,18 @@
 //! norm feeds the head. The residual stays BF16 like the reference; adds never
 //! alias (`hidden + delta -> update`, then `update + delta -> hidden`).
 //!
-//! [`attention_block`] and [`ffn_block`] fix the order over [`Steps`]; the
-//! device implementation is [`Layer`] over [`Kernels`] bound by name through
-//! [`super::programs`]. Kernel choice depends only on the phase capacity
-//! (`DECODE_ROWS` or the 4096-row prefill programs), never on live rows.
-use super::{programs::Phase as Names, weights::{Fp8, FfnWeights, KdaWeights, MlaWeights, RankWeights,
+//! [`super::plan`] fixes the order as [`Local`] launches between host joins;
+//! [`Layer::run`] is their device implementation over [`Kernels`] bound by
+//! name through [`super::programs`]. Kernel choice depends only on the phase
+//! capacity (`DECODE_ROWS` or the 4096-row prefill programs), never on live
+//! rows. A bucketed decode section launches the `*_live` twins at its rung
+//! with the step header as `live_rows_ptr` ([`Layer::live`]).
+//!
+//! On a pair every split output projection (KDA `o_proj`, dense and shared
+//! `down_proj`) emits this rank's F32 partial; [`Local::ReduceDelta`] and
+//! [`Local::ReduceShared`] add both ranks' partials in rank order in F32 and
+//! round once to BF16, so both ranks hold the same bits.
+use super::{plan::Local, programs::Phase as Names, weights::{Fp8, FfnWeights, KdaWeights, MlaWeights, RankWeights,
     RouterWeights}, workspace::Workspace};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{
@@ -21,7 +28,7 @@ use cuteafd_ffi::{
     projected_kda::{self, ProjectedKda},
     CuteafdDeviceBuffer as Buffer, NativeLibrary,
 };
-use cuteafd_loader::families::ling3::{Ling3Attention, Ling3Config};
+use cuteafd_loader::families::ling3::Ling3Config;
 use std::{collections::BTreeMap, ffi::c_void};
 
 /// MLA heads (whole-owned layers) and the fused `qkv_a` row stride.
@@ -29,6 +36,7 @@ const MLA_HEADS: usize = 64;
 const QKV_A_STRIDE: usize = cuteafd_ffi::ling3::QKV_A_STRIDE;
 const NORM: &[&str] = &["x", "weight", "bias", "cos", "sin", "positions", "out"];
 const PROJECTION: &[&str] = &["x", "w", "out"];
+const LIVE: &str = "live_rows_ptr";
 
 /// Which RMSNorm of a layer (or the final norm).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,48 +55,6 @@ pub(crate) enum Ffn {
     Local,
     /// Routed experts on the Spark ranks plus the shared expert.
     Spark,
-}
-
-/// The primitive steps of one layer; `delta` is the sub-step output plane.
-pub(crate) trait Steps {
-    fn norm(&mut self, norm: Norm) -> Result<()>;
-    fn kda(&mut self, layer: usize) -> Result<()>;
-    fn mla(&mut self, layer: usize) -> Result<()>;
-    /// `update = hidden + delta` after attention; `hidden = update + delta` after the FFN.
-    fn residual(&mut self, after_ffn: bool) -> Result<()>;
-    /// Dense FFN, or the shared expert into the stage's shared plane.
-    fn dense(&mut self, layer: usize) -> Result<()>;
-    fn shared(&mut self, layer: usize) -> Result<()>;
-    fn router(&mut self, layer: usize) -> Result<()>;
-    /// RTX-onboarded experts: `delta = routed + shared`.
-    fn local_experts(&mut self, layer: usize) -> Result<()>;
-}
-
-/// Input norm, token mixer, residual, post norm: the `attention` hook.
-pub(crate) fn attention_block(s: &mut impl Steps, cfg: &Ling3Config, layer: usize) -> Result<()> {
-    s.norm(Norm::Input(layer))?;
-    match cfg.attention.get(layer).with_context(|| format!("Ling layer {layer} outside the model"))? {
-        Ling3Attention::Kda => s.kda(layer)?,
-        Ling3Attention::Mla => s.mla(layer)?,
-    }
-    s.residual(false)?;
-    s.norm(Norm::Post(layer))
-}
-
-/// A coordinator-local FFN (dense or RTX-onboarded) and its residual: the `local_ffn` hook.
-/// Spark layers split it: [`Steps::router`] and [`Steps::shared`] around the send, the
-/// reduce (`delta = shared + routed`) and [`Steps::residual`] at the landing.
-pub(crate) fn ffn_block(s: &mut impl Steps, layer: usize, ffn: Ffn) -> Result<()> {
-    match ffn {
-        Ffn::Dense => s.dense(layer)?,
-        Ffn::Local => {
-            s.router(layer)?;
-            s.shared(layer)?;
-            s.local_experts(layer)?;
-        }
-        Ffn::Spark => anyhow::bail!("Ling Spark layer {layer} runs through send/land, not the local FFN"),
-    }
-    s.residual(true)
 }
 
 /// Row byte widths of the KDA stage: q, k, v, f, g, the core output (`[rows, d]`) and beta.
@@ -123,44 +89,81 @@ pub(crate) const SHARED: usize = 3;
 pub(crate) const IDS: usize = 5;
 pub(crate) const WEIGHTS: usize = 6;
 
-/// Every program one phase of one rank launches, bound once by name.
-pub(crate) struct Kernels<'a> {
-    pub capacity: usize,
-    pub decode: bool,
-    norm: Program<'a>,
-    projections: Fp8Projections<'a>,
-    pub kda: ProjectedKda<'a>,
-    beta: Program<'a>,
+/// The MLA programs of a rank that owns MLA layers.
+pub(crate) struct MlaKernels<'a> {
     qkv_a: LingQkvAFp8<'a>,
     pack: LingMlaRankNormPack<'a>,
     absorb: LingMlaQAbsorbFp8<'a>,
     pub attention: LingDenseMla<'a>,
     gate: Program<'a>,
     gate_uv: LingMlaGateUvFp8<'a>,
+}
+
+/// Every program one phase of one rank launches, bound once by name.
+pub(crate) struct Kernels<'a> {
+    pub capacity: usize,
+    pub decode: bool,
+    /// `*_live` twins: launches take the rung as `rows` and a trailing `live_rows_ptr`.
+    pub live: bool,
+    /// Coordinator ranks (1 or 2): KDA heads and FFN neurons divide by it.
+    pub ranks: usize,
+    norm: Program<'a>,
+    projections: Fp8Projections<'a>,
+    /// A pair's F32-output `o_proj` / `down_proj` partial projections.
+    partials: Option<Fp8Projections<'a>>,
+    pub kda: ProjectedKda<'a>,
+    beta: Program<'a>,
+    pub mla: Option<MlaKernels<'a>>,
     router: Program<'a>,
     /// The distinct dense FFN / shared expert SwiGLU programs and, per decoder layer, its index.
     activations: Vec<Program<'a>>,
     activation_of: Vec<usize>,
     pub add: cuteafd_ffi::Bf16Add<'a>,
+    /// A pair's rank-ordered F32 reduce and its one BF16 rounding.
+    reduce: Option<(cuteafd_ffi::F32Add<'a>, cuteafd_ffi::F32Bf16Narrow<'a>)>,
+}
+
+/// The BF16-output and (on a pair) F32-partial FP8 projection shapes `(K, N)` of one rank.
+pub(crate) fn projection_shapes(cfg: &Ling3Config, ranks: usize, mla: bool) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
+    let (h, d) = (cfg.hidden, cfg.kda_width() / ranks);
+    let mut whole = vec![(h, d), (h, cfg.shared_intermediate / ranks)];
+    let mut outputs = vec![(d, h), (cfg.shared_intermediate / ranks, h)];
+    if cfg.first_dense > 0 {
+        whole.push((h, cfg.dense_intermediate / ranks));
+        outputs.push((cfg.dense_intermediate / ranks, h));
+    }
+    if mla {
+        whole.extend([(cfg.q_lora_rank, MLA_HEADS * cfg.q_head_dim()), (MLA_HEADS * cfg.v_head_dim, h)]);
+    }
+    if ranks == 1 {
+        whole.append(&mut outputs);
+    }
+    (whole, outputs)
 }
 
 impl<'a> Kernels<'a> {
-    /// Bind `names` (one phase of [`super::programs::programs`]) for a single coordinator rank.
-    pub(crate) fn bind(programs: &'a Programs<'a>, cfg: &Ling3Config, names: &Names, capacity: usize, decode: bool)
-        -> Result<Self> {
-        let (h, d) = (cfg.hidden, cfg.kda_width());
-        let mut shapes = vec![(h, d), (d, h), (cfg.q_lora_rank, MLA_HEADS * cfg.q_head_dim()),
-            (MLA_HEADS * cfg.v_head_dim, h), (h, cfg.shared_intermediate), (cfg.shared_intermediate, h)];
-        if cfg.first_dense > 0 {
-            shapes.extend([(h, cfg.dense_intermediate), (cfg.dense_intermediate, h)]);
-        }
-        let projections = if decode {
-            Fp8Projections::load_decode_base_only(programs, &shapes, capacity, ProjectionOutput::Bf16)?
-        } else {
-            Fp8Projections::load_base_only(programs, &shapes, capacity, ProjectionOutput::Bf16)?
+    /// Bind `names` (one phase of [`super::programs::programs`]) for one rank of `ranks`;
+    /// `mla`: the rank owns MLA layers; `live`: `names` are the `*_live` twins.
+    pub(crate) fn bind(programs: &'a Programs<'a>, cfg: &Ling3Config, names: &Names, capacity: usize, decode: bool,
+        live: bool, ranks: usize, mla: bool) -> Result<Self> {
+        ensure!(matches!(ranks, 1 | 2) && (!live || decode), "Ling binds one or two ranks; live twins are decode only");
+        let (whole, outputs) = projection_shapes(cfg, ranks, mla);
+        let load = |shapes: &[(usize, usize)], output| -> Result<Fp8Projections<'a>> {
+            let mut projections = if decode { Fp8Projections::load_decode_base_only(programs, shapes, capacity, output)? }
+                else { Fp8Projections::load_base_only(programs, shapes, capacity, output)? };
+            if live {
+                let missing = projections.bind_live(programs);
+                ensure!(missing.is_empty(), "Ling bucketed decode lacks live FP8 projections: {}", missing.join(", "));
+            }
+            Ok(projections)
         };
-        let qkv_a = if decode { LingQkvAFp8::load_decode(programs, capacity)? } else { LingQkvAFp8::load_prefill(programs)? };
-        ensure!(qkv_a_name(capacity) == names.mla_qkv_a.name(), "Ling qkv_a binding differs from its program name");
+        let projections = load(&whole, ProjectionOutput::Bf16)?;
+        let partials = (ranks == 2).then(|| load(&outputs, ProjectionOutput::F32)).transpose()?;
+        let pointers = |base: &[&'static str]| -> Vec<&'static str> {
+            let mut pointers = base.to_vec();
+            if live { pointers.push(LIVE); }
+            pointers
+        };
         let mut bound: BTreeMap<String, usize> = BTreeMap::new();
         let mut distinct = Vec::new();
         let mut activations = Vec::new();
@@ -172,53 +175,66 @@ impl<'a> Kernels<'a> {
             activations.push(index);
         }
         let distinct = distinct.iter().map(|name| {
-            let pointers: &[&str] = if name.contains("_post_silu_split_") { &["gate", "up", "out"] }
+            let base: &[&'static str] = if name.contains("_post_silu_split_") { &["gate", "up", "out"] }
                 else { &["gate", "up", "hidden"] };
-            programs.program(name, pointers)
+            programs.program(name, &pointers(base))
         }).collect::<Result<Vec<_>, _>>()?;
+        let mla = mla.then(|| -> Result<MlaKernels<'a>> {
+            let qkv_a = if decode { LingQkvAFp8::load_decode(programs, capacity)? } else { LingQkvAFp8::load_prefill(programs)? };
+            ensure!(LingQkvAFp8::program_name(capacity, live) == names.mla_qkv_a.name(),
+                "Ling qkv_a binding differs from its program name");
+            ensure!(!live || qkv_a.has_live(), "Ling bucketed decode lacks {}", names.mla_qkv_a.name());
+            Ok(MlaKernels {
+                qkv_a,
+                pack: LingMlaRankNormPack::bind(programs, names.mla_rank_norm_pack.name())?,
+                absorb: LingMlaQAbsorbFp8::bind(programs, names.mla_q_absorb.name())?,
+                attention: LingDenseMla::bind(programs, names.mla_attention.name())?,
+                gate: programs.program(names.mla_gate.name(), &pointers(PROJECTION))?,
+                gate_uv: LingMlaGateUvFp8::bind(programs, names.mla_gate_uv.name())?,
+            })
+        }).transpose()?;
+        let library = programs.library();
         Ok(Self {
             capacity,
             decode,
-            norm: programs.program(names.norm.name(), NORM)?,
+            live,
+            ranks,
+            norm: programs.program(names.norm.name(), &pointers(NORM))?,
             projections,
+            partials,
             kda: ProjectedKda::bind(programs, names.kda_core.name())?,
-            beta: programs.program(names.kda_beta.name(), PROJECTION)?,
-            qkv_a,
-            pack: LingMlaRankNormPack::bind(programs, names.mla_rank_norm_pack.name())?,
-            absorb: LingMlaQAbsorbFp8::bind(programs, names.mla_q_absorb.name())?,
-            attention: LingDenseMla::bind(programs, names.mla_attention.name())?,
-            gate: programs.program(names.mla_gate.name(), PROJECTION)?,
-            gate_uv: LingMlaGateUvFp8::bind(programs, names.mla_gate_uv.name())?,
-            router: programs.program(names.router.name(), PROJECTION)?,
+            beta: programs.program(names.kda_beta.name(), &pointers(PROJECTION))?,
+            mla,
+            router: programs.program(names.router.name(), &pointers(PROJECTION))?,
             activations: distinct,
             activation_of: activations,
-            add: programs.library().bf16_add()?,
+            add: library.bf16_add()?,
+            reduce: if ranks == 2 { Some((library.f32_add()?, library.f32_bf16_narrow()?)) } else { None },
         })
     }
 
     /// The widest manifest scratch the phase workspace's shared plane serves.
     pub(crate) fn scratch_needs(&self, cfg: &Ling3Config) -> Result<Vec<(String, usize)>> {
         let mut needs = Vec::new();
-        let (h, d) = (cfg.hidden, cfg.kda_width());
-        for (k, n) in [(h, d), (d, h), (cfg.q_lora_rank, MLA_HEADS * cfg.q_head_dim()), (h, cfg.shared_intermediate),
-            (cfg.shared_intermediate, h)] {
+        let (whole, outputs) = projection_shapes(cfg, self.ranks, self.mla.is_some());
+        for &(k, n) in &whole {
             needs.push((format!("native FP8 n{n} k{k}"), self.projections.scratch_bytes(k, n)?));
         }
-        if cfg.first_dense > 0 {
-            for (k, n) in [(h, cfg.dense_intermediate), (cfg.dense_intermediate, h)] {
-                needs.push((format!("native FP8 n{n} k{k}"), self.projections.scratch_bytes(k, n)?));
+        if let Some(partials) = &self.partials {
+            for &(k, n) in &outputs {
+                needs.push((format!("native FP8 n{n} k{k} f32"), partials.scratch_bytes(k, n)?));
             }
         }
-        needs.push(("qkv_a".into(), self.qkv_a.scratch_bytes()?));
-        needs.push(("dense MLA".into(), self.attention.layout.scratch));
+        if let Some(mla) = &self.mla {
+            needs.push(("qkv_a".into(), mla.qkv_a.scratch_bytes()?));
+            needs.push(("dense MLA".into(), mla.attention.layout.scratch));
+        }
         if !self.decode {
             needs.push(("chunked KDA core".into(), self.kda.layout.scratch));
         }
         Ok(needs)
     }
 }
-
-fn qkv_a_name(capacity: usize) -> String { LingQkvAFp8::program_name(capacity, false) }
 
 /// KDA recurrent operands of one layer and the step's sequence tables.
 #[derive(Debug, Clone, Copy)]
@@ -244,6 +260,14 @@ pub(crate) struct MlaBatch {
     pub rope_mscale: f32,
 }
 
+/// What a rank of a pair reads from its peer in this lane: its two receive slots (`plan::Slot`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PeerView {
+    pub rank: usize,
+    pub attention: Buffer,
+    pub ffn: Buffer,
+}
+
 /// One layer step on one rank: kernels, weights, the workspace and its stream.
 pub(crate) struct Layer<'s, 'a> {
     pub cfg: &'s Ling3Config,
@@ -252,10 +276,13 @@ pub(crate) struct Layer<'s, 'a> {
     pub ws: &'s Workspace<'a>,
     pub library: &'a NativeLibrary,
     pub stream: *mut c_void,
-    /// Rows of the step (or unit).
+    /// Launch rows: the step's (or unit's) rows, or a bucketed section's rung.
     pub rows: usize,
+    /// The step header a bucketed section launches with (`k.live`); null: exact rows.
+    pub live: *const u32,
     pub kda: Option<KdaBatch>,
     pub mla: Option<MlaBatch>,
+    pub peer: Option<PeerView>,
 }
 
 impl<'a> Layer<'_, 'a> {
@@ -271,30 +298,67 @@ impl<'a> Layer<'_, 'a> {
         crate::shared::prefix::view(buffer, 0, self.rows * width * element)
     }
 
-    /// `out [rows, n] = x [rows, k] @ w^T` through the native FP8 projection.
-    fn project(&self, x: Buffer, w: Fp8, out: Buffer, k: usize, n: usize) -> Result<()> {
-        let (x, out) = (self.rows_of(x, k, 2)?, self.rows_of(out, n, 2)?);
+    fn row_count(&self) -> Result<[Scalar; 1]> { Ok([Scalar::I32(i32::try_from(self.rows)?)]) }
+
+    /// A row program (`rows` scalar), with the trailing `live_rows_ptr` in a bucketed section.
+    fn launch(&self, program: &Program<'a>, pointers: &[*mut c_void]) -> Result<()> {
+        ensure!(self.live.is_null() != self.k.live, "Ling live launch and bound programs differ");
+        let rows = self.row_count()?;
+        // SAFETY (callers): every operand is a live owner of this rank's device that outlives
+        // the stream's queued work and any replay; the manifest fixes the operand shapes.
+        unsafe {
+            if self.live.is_null() { program.launch(pointers, &rows, self.stream)?; }
+            else {
+                let mut pointers = pointers.to_vec();
+                pointers.push(self.live.cast_mut().cast());
+                program.launch(&pointers, &rows, self.stream)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `out [rows, n] = x [rows, k] @ w^T` through the native FP8 projection of `set`.
+    fn project_with(&self, set: &Fp8Projections<'a>, x: Buffer, w: Fp8, out: Buffer, k: usize, n: usize) -> Result<()> {
         // SAFETY: the arena weights and the step workspace outlive the stream's queued work;
         // input and output are disjoint planes of this rank's device.
-        unsafe { self.k.projections.launch(x.ptr, w.values.ptr, w.scales.ptr, out, self.scratch()?, self.rows, k, n,
+        unsafe { set.launch_live(x.ptr, w.values.ptr, w.scales.ptr, out, self.scratch()?, self.rows, k, n, self.live,
             self.stream)? };
         Ok(())
     }
 
+    fn project(&self, x: Buffer, w: Fp8, out: Buffer, k: usize, n: usize) -> Result<()> {
+        let (x, out) = (self.rows_of(x, k, 2)?, self.rows_of(out, n, 2)?);
+        self.project_with(&self.k.projections, x, w, out, k, n)
+    }
+
+    /// A split output projection: BF16 into `out` on one GPU, this rank's F32 partial on a pair.
+    fn project_output(&self, x: Buffer, w: Fp8, out: Buffer, k: usize) -> Result<()> {
+        let h = self.cfg.hidden;
+        match &self.k.partials {
+            None => self.project(x, w, out, k, h),
+            Some(partials) => self.project_with(partials, self.rows_of(x, k, 2)?, w, self.plane("partial", h, 4)?, k, h),
+        }
+    }
+
     /// A BF16 projection program (`[x, w, out]`).
     fn bf16_projection(&self, program: &Program<'a>, x: Buffer, w: Buffer, out: Buffer) -> Result<()> {
-        // SAFETY: as `project`; the program's manifest fixes the operand shapes.
-        unsafe { program.launch(&[x.ptr, w.ptr, out.ptr], &[Scalar::I32(i32::try_from(self.rows)?)], self.stream)? };
-        Ok(())
+        self.launch(program, &[x.ptr, w.ptr, out.ptr])
     }
 
     fn add(&self, a: Buffer, b: Buffer, out: Buffer) -> Result<()> {
+        let h = self.cfg.hidden;
         // SAFETY: three disjoint `[rows, hidden]` planes ordered on this stream.
-        unsafe { self.k.add.launch(a, b, out, self.rows * self.cfg.hidden, self.stream) }
+        unsafe {
+            if self.live.is_null() { self.k.add.launch(a, b, out, self.rows * h, self.stream) }
+            else { self.k.add.launch_live(a, b, out, self.rows, h, self.live, self.stream) }
+        }
     }
 
+    /// The dense FFN or shared expert of `layer` at this rank's `width` neurons into `out`
+    /// (this rank's F32 partial on a pair).
     fn ffn(&self, layer: usize, w: FfnWeights, width: usize, out: Buffer) -> Result<()> {
-        let s = self.ws.stage(self.rows, &ffn_stage(self.cfg, 1))?;
+        let width = width / self.k.ranks;
+        let s = self.ws.stage(self.rows, &ffn_stage(self.cfg, self.k.ranks))?;
         let h = self.cfg.hidden;
         let x = self.hidden("x")?;
         self.project(x, w.gate, s[0], h, width)?;
@@ -302,30 +366,90 @@ impl<'a> Layer<'_, 'a> {
         let activation = self.k.activation_of.get(layer).and_then(|&index| self.k.activations.get(index))
             .context("Ling FFN activation program")?;
         let [gate, up, act] = [s[0], s[1], s[2]].map(|b| self.rows_of(b, width, 2));
-        // SAFETY: gate/up/act are disjoint stage sub-planes of `rows x width` BF16.
-        unsafe { activation.launch(&[gate?.ptr, up?.ptr, act?.ptr], &[Scalar::I32(i32::try_from(self.rows)?)],
-            self.stream)? };
-        self.project(s[2], w.down, out, width, h)
+        // gate/up/act are disjoint stage sub-planes of `rows x width` BF16.
+        self.launch(activation, &[gate?.ptr, up?.ptr, act?.ptr])?;
+        self.project_output(s[2], w.down, out, width)
     }
 
     /// The routed selection of this step's rows: `ids [rows, topk]` U32 and F32 weights.
     pub(crate) fn routes(&self) -> Result<(Buffer, Buffer)> {
-        let s = self.ws.stage(self.rows, &ffn_stage(self.cfg, 1))?;
+        let s = self.ws.stage(self.rows, &ffn_stage(self.cfg, self.k.ranks))?;
         Ok((self.rows_of(s[IDS], self.cfg.topk, 4)?, self.rows_of(s[WEIGHTS], self.cfg.topk, 4)?))
     }
 
     /// The shared expert's output rows (BF16 `[rows, hidden]`).
     pub(crate) fn shared_output(&self) -> Result<Buffer> {
-        let s = self.ws.stage(self.rows, &ffn_stage(self.cfg, 1))?;
+        let s = self.ws.stage(self.rows, &ffn_stage(self.cfg, self.k.ranks))?;
         self.rows_of(s[SHARED], self.cfg.hidden, 2)
     }
 
     pub(crate) fn input(&self) -> Result<Buffer> { self.hidden("x") }
     pub(crate) fn delta(&self) -> Result<Buffer> { self.hidden("delta") }
+
+    fn peer(&self) -> Result<PeerView> { self.peer.context("Ling pair launch without its peer view") }
+
+    /// `out = bf16(f32(rank 0 partial) + f32(rank 1 partial))`: this rank's `partial` plane and
+    /// the peer's in `recv`, added in rank order into `sum`, rounded once.
+    fn reduce(&self, recv: Buffer, out: Buffer) -> Result<()> {
+        let peer = self.peer()?;
+        let (add, narrow) = self.k.reduce.as_ref().context("Ling reduce on one coordinator rank")?;
+        let h = self.cfg.hidden;
+        let count = self.rows * h;
+        let (own, sum) = (self.plane("partial", h, 4)?, self.plane("sum", h, 4)?);
+        let theirs = crate::shared::prefix::view(recv, 0, count * 4)?;
+        let (a, b) = if peer.rank == 0 { (own, theirs) } else { (theirs, own) };
+        // SAFETY: the peer's partial landed before this stream's matching wait; `partial`,
+        // the receive slot, `sum` and `out` are disjoint owners of this rank's device.
+        unsafe {
+            if self.live.is_null() {
+                add.launch(a, b, sum, count, self.stream)?;
+                narrow.launch(sum.ptr.cast_const(), out.ptr, count, self.stream)
+            } else {
+                add.launch_live(a, b, sum, self.rows, h, self.live, self.stream)?;
+                narrow.launch_live(sum.ptr.cast_const(), out.ptr, self.rows, h, self.live, self.stream)
+            }
+        }
+    }
+
+    /// Copy the peer's landed BF16 rows in `recv` into this rank's `plane`.
+    fn adopt(&self, recv: Buffer, plane: &'static str) -> Result<()> {
+        let dst = self.hidden(plane)?;
+        let src = crate::shared::prefix::view(recv, 0, dst.bytes)?;
+        // SAFETY: the rows landed before this stream's matching wait; the receive slot and the
+        // plane are disjoint owners of this rank's device, ordered on its stream.
+        unsafe { self.library.copy_d2d_async(dst, src, dst.bytes, self.stream) }
+    }
 }
 
-/// The device steps of [`Steps`] (the routed experts' owner adds `local_experts`).
+/// The device launches of [`Local`] (the routed experts' owners are host joins).
 impl Layer<'_, '_> {
+    pub(crate) fn run(&self, layer: usize, local: Local) -> Result<()> {
+        match local {
+            Local::AdoptHidden => self.adopt(self.peer()?.ffn, "hidden"),
+            Local::NormIn => self.norm(Norm::Input(layer)),
+            Local::Kda => self.kda(layer),
+            Local::Mla => self.mla(layer),
+            Local::ReduceDelta(slot) => {
+                let peer = self.peer()?;
+                self.reduce(match slot { super::plan::Slot::Attention => peer.attention, super::plan::Slot::Ffn => peer.ffn },
+                    self.delta()?)
+            }
+            Local::AdoptUpdate => self.adopt(self.peer()?.attention, "update"),
+            Local::ResidualAttn => self.residual(false),
+            Local::NormPost => self.norm(Norm::Post(layer)),
+            Local::Dense => self.dense(layer),
+            Local::Shared => self.shared(layer),
+            Local::ReduceShared => self.reduce(self.peer()?.ffn, self.shared_output()?),
+            Local::Router => self.router(layer),
+            Local::ResidualFfn => self.residual(true),
+            Local::ResidualFfnPeer => {
+                let delta = crate::shared::prefix::view(self.peer()?.ffn, 0, self.rows * self.cfg.hidden * 2)?;
+                self.add(self.hidden("update")?, delta, self.hidden("hidden")?)
+            }
+            Local::NormFinal => self.norm(Norm::Final),
+        }
+    }
+
     pub(crate) fn norm(&self, norm: Norm) -> Result<()> {
         let (input, weight) = match norm {
             Norm::Input(layer) => (self.hidden("hidden")?, self.w.input_norm(layer)?),
@@ -333,17 +457,17 @@ impl Layer<'_, '_> {
             Norm::Final => (self.hidden("hidden")?, self.w.final_norm()?),
         };
         let out = self.hidden("x")?;
-        // SAFETY: disjoint `[rows, hidden]` planes; the ignored operands take the weight pointer.
-        unsafe { self.k.norm.launch(&[input.ptr, weight.ptr, weight.ptr, weight.ptr, weight.ptr, weight.ptr, out.ptr],
-            &[Scalar::I32(i32::try_from(self.rows)?)], self.stream)? };
-        Ok(())
+        // Disjoint `[rows, hidden]` planes; the ignored operands take the weight pointer.
+        self.launch(&self.k.norm, &[input.ptr, weight.ptr, weight.ptr, weight.ptr, weight.ptr, weight.ptr, out.ptr])
     }
 
+    /// The KDA mixer over this rank's heads: `delta`, or this rank's F32 `partial` on a pair.
     pub(crate) fn kda(&self, layer: usize) -> Result<()> {
         let KdaWeights { members, o, beta, conv, a_log, dt_bias, norm } = self.w.kda(self.cfg, layer)?;
         let batch = self.kda.context("Ling KDA step lacks its state tables")?;
-        let (h, d) = (self.cfg.hidden, self.cfg.kda_width());
-        let s = self.ws.stage(self.rows, &kda_stage(self.cfg, 1))?;
+        let ranks = self.k.ranks;
+        let (h, d, heads) = (self.cfg.hidden, self.cfg.kda_width() / ranks, self.cfg.heads / ranks);
+        let s = self.ws.stage(self.rows, &kda_stage(self.cfg, ranks))?;
         let x = self.hidden("x")?;
         for (member, out) in members.into_iter().zip(&s[..5]) {
             self.project(x, member, *out, h, d)?;
@@ -352,19 +476,23 @@ impl Layer<'_, '_> {
         let view = |b: Buffer, width: usize| self.rows_of(b, width, 2);
         let core = projected_kda::Batch { rows: self.rows, sequences: batch.sequences, state_slots: batch.state_slots,
             speculative: batch.speculative, q: view(s[0], d)?, k: view(s[1], d)?, v: view(s[2], d)?,
-            decay: view(s[3], d)?, gate: view(s[4], d)?, beta: view(s[6], self.cfg.heads)?, conv_state: batch.conv,
+            decay: view(s[3], d)?, gate: view(s[4], d)?, beta: view(s[6], heads)?, conv_state: batch.conv,
             state: batch.state, slots: self.plane("kda.slots", 1, 4)?, first: self.plane("kda.first", 1, 4)?,
             output: view(s[5], d)?, replay: batch.replay, scratch: batch.scratch };
         let weights = projected_kda::Weights { convolution: conv, a_log, dt_bias, norm };
         // SAFETY: the step's slot/first tables address admitted, disjoint state slots of this
-        // rank's bank; every operand outlives the stream's queued work.
-        unsafe { self.k.kda.launch(weights, core, self.stream)? };
-        self.project(s[5], o, self.hidden("delta")?, d, h)
+        // rank's bank (a masked row addresses none); every operand outlives the queued work.
+        unsafe {
+            if self.live.is_null() { self.k.kda.launch(weights, core, self.stream)?; }
+            else { self.k.kda.launch_live(weights, core, self.live, self.stream)?; }
+        }
+        self.project_output(s[5], o, self.hidden("delta")?, d)
     }
 
     pub(crate) fn mla(&self, layer: usize) -> Result<()> {
         let MlaWeights { qkv_a, q_norm, kv_norm, q_b, uk, uv, gate, dense } = self.w.mla(self.cfg, layer)?;
         let batch = self.mla.context("Ling MLA step lacks its page tables")?;
+        let k = self.k.mla.as_ref().context("Ling MLA layer on a rank that owns none")?;
         let cfg = self.cfg;
         let rows = self.rows;
         let s = self.ws.stage(rows, &mla_stage(cfg))?;
@@ -373,35 +501,49 @@ impl Layer<'_, '_> {
         let x = self.hidden("x")?;
         let scratch = self.scratch()?;
         let (positions, inv_freq) = (self.plane("positions", 3, 8)?, self.ws.plane("inv_freq")?);
+        let (live, stream) = (self.live, self.stream);
+        let qkv = QkvAFp8Batch { rows, x, w_qkv_a: qkv_a.values, s_qkv_a: qkv_a.scales, qkv_a: v(0)?,
+            scratch: crate::shared::prefix::view(scratch, 0, k.qkv_a.scratch_bytes()?)? };
+        let pack = RankNormPackBatch { rows, cache_pages: batch.cache_pages, qkv_a: v(0)?, q_norm, kv_norm,
+            slots: self.plane("mla.slots", 1, 8)?, positions, inv_freq, q_resid: v(1)?, kv_cache: batch.cache,
+            rope_mscale: batch.rope_mscale };
         // SAFETY (every launch below): weights, page backing and workspace planes are live
         // owners of this rank's device and outlive the stream; outputs are disjoint planes.
         unsafe {
-            self.k.qkv_a.launch(QkvAFp8Batch { rows, x, w_qkv_a: qkv_a.values, s_qkv_a: qkv_a.scales, qkv_a: v(0)?,
-                scratch: crate::shared::prefix::view(scratch, 0, self.k.qkv_a.scratch_bytes()?)? }, self.stream)?;
-            self.k.pack.launch(RankNormPackBatch { rows, cache_pages: batch.cache_pages, qkv_a: v(0)?, q_norm, kv_norm,
-                slots: self.plane("mla.slots", 1, 8)?, positions, inv_freq, q_resid: v(1)?, kv_cache: batch.cache,
-                rope_mscale: batch.rope_mscale },
-                self.stream)?;
+            if live.is_null() {
+                k.qkv_a.launch(qkv, stream)?;
+                k.pack.launch(pack, stream)?;
+            } else {
+                k.qkv_a.launch_live(qkv, live, stream)?;
+                k.pack.launch_live(pack, live, stream)?;
+            }
         }
         self.project(s[1], q_b, s[2], cfg.q_lora_rank, MLA_HEADS * cfg.q_head_dim())?;
-        let attention = self.k.attention.layout;
+        let absorb = QAbsorbFp8Batch { rows, q_raw: v(2)?, w_uk: uk.values, s_uk: uk.scales, positions, inv_freq,
+            query: v(3)?, rope_mscale: batch.rope_mscale };
+        let attention = DenseMlaBatch { rows, batch: batch.batch, cache_pages: batch.cache_pages,
+            page_table_width: batch.page_table_width,
+            // Every split of the program: the reduction depends on the program, never the batch.
+            active_splits: k.attention.layout.num_splits, query: v(3)?, kv_cache: batch.cache,
+            page_table: crate::shared::prefix::view(self.ws.plane("page_table")?, 0,
+                batch.batch * batch.page_table_width * 4)?,
+            cache_seqlens: crate::shared::prefix::view(self.ws.plane("seqlens")?, 0, batch.batch * 4)?,
+            cu_seqlens_q: crate::shared::prefix::view(self.ws.plane("cu_seqlens")?, 0, (batch.batch + 1) * 4)?,
+            attn: v(4)?, lse: v(5)?, scratch };
         unsafe {
-            self.k.absorb.launch(QAbsorbFp8Batch { rows, q_raw: v(2)?, w_uk: uk.values, s_uk: uk.scales, positions,
-                inv_freq, query: v(3)?, rope_mscale: batch.rope_mscale }, self.stream)?;
-            self.k.attention.launch(DenseMlaBatch { rows, batch: batch.batch, cache_pages: batch.cache_pages,
-                page_table_width: batch.page_table_width,
-                // Every split of the program: the reduction depends on the program, never the batch.
-                active_splits: attention.num_splits, query: v(3)?, kv_cache: batch.cache,
-                page_table: crate::shared::prefix::view(self.ws.plane("page_table")?, 0,
-                    batch.batch * batch.page_table_width * 4)?,
-                cache_seqlens: crate::shared::prefix::view(self.ws.plane("seqlens")?, 0, batch.batch * 4)?,
-                cu_seqlens_q: crate::shared::prefix::view(self.ws.plane("cu_seqlens")?, 0, (batch.batch + 1) * 4)?,
-                attn: v(4)?, lse: v(5)?, scratch }, self.stream)?;
+            if live.is_null() {
+                k.absorb.launch(absorb, stream)?;
+                k.attention.launch(attention, stream)?;
+            } else {
+                k.absorb.launch_live(absorb, live, stream)?;
+                k.attention.launch_live(attention, live, stream)?;
+            }
         }
-        self.bf16_projection(&self.k.gate, x, gate, s[6])?;
+        self.bf16_projection(&k.gate, x, gate, s[6])?;
+        let gate_uv = GateUvFp8Batch { rows, attn: v(4)?, w_uv: uv.values, s_uv: uv.scales, g_logits: v(6)?, out: v(7)? };
         unsafe {
-            self.k.gate_uv.launch(GateUvFp8Batch { rows, attn: v(4)?, w_uv: uv.values, s_uv: uv.scales,
-                g_logits: v(6)?, out: v(7)? }, self.stream)?;
+            if live.is_null() { k.gate_uv.launch(gate_uv, stream)?; }
+            else { k.gate_uv.launch_live(gate_uv, live, stream)?; }
         }
         self.project(s[7], dense, self.hidden("delta")?, MLA_HEADS * cfg.v_head_dim, cfg.hidden)
     }
@@ -411,11 +553,13 @@ impl Layer<'_, '_> {
         self.add(self.hidden(from)?, self.hidden("delta")?, self.hidden(to)?)
     }
 
+    /// The dense FFN: `delta`, or this rank's F32 `partial` on a pair.
     pub(crate) fn dense(&self, layer: usize) -> Result<()> {
         ensure!(layer < self.cfg.first_dense, "Ling layer {layer} is MoE");
         self.ffn(layer, self.w.ffn(self.cfg, layer)?, self.cfg.dense_intermediate, self.hidden("delta")?)
     }
 
+    /// The shared expert: the stage's shared plane, or this rank's F32 `partial` on a pair.
     pub(crate) fn shared(&self, layer: usize) -> Result<()> {
         ensure!(self.cfg.is_moe(layer), "Ling layer {layer} has no shared expert");
         let out = self.shared_output()?;
@@ -425,14 +569,15 @@ impl Layer<'_, '_> {
     pub(crate) fn router(&self, layer: usize) -> Result<()> {
         let RouterWeights { weight, bias } = self.w.router(layer)?;
         let cfg = self.cfg;
-        let s = self.ws.stage(self.rows, &ffn_stage(cfg, 1))?;
+        let s = self.ws.stage(self.rows, &ffn_stage(cfg, self.k.ranks))?;
         let logits = self.rows_of(s[4], cfg.experts, 4)?;
         self.bf16_projection(&self.k.router, self.hidden("x")?, weight, logits)?;
         let (ids, weights) = self.routes()?;
         // SAFETY: F32 logits (rewritten in place), the F32 bias and the U32/F32 route planes are
-        // disjoint, 4-byte aligned owners of this device, live until the stream drains.
-        unsafe { self.library.router_select_grouped(logits.ptr, bias.ptr, ids.ptr, weights.ptr, self.rows, cfg.experts,
-            cfg.topk, cfg.n_group, cfg.topk_group, cfg.routed_scaling as f32, true, self.stream)? };
+        // disjoint, 4-byte aligned owners of this device, live until the stream drains. The
+        // live form masks rows past the live count before reading their logits.
+        unsafe { self.library.router_select_grouped_live(logits.ptr, bias.ptr, ids.ptr, weights.ptr, self.rows,
+            cfg.experts, cfg.topk, cfg.n_group, cfg.topk_group, cfg.routed_scaling as f32, true, self.live, self.stream)? };
         Ok(())
     }
 }
@@ -441,43 +586,6 @@ impl Layer<'_, '_> {
 mod tests {
     use super::*;
 
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    enum Call { Norm(Norm), Kda(usize), Mla(usize), Residual(bool), Dense(usize), Shared(usize), Router(usize),
-        Local(usize) }
-
-    #[derive(Default)]
-    struct Recorder(Vec<Call>);
-
-    impl Steps for Recorder {
-        fn norm(&mut self, norm: Norm) -> Result<()> { self.0.push(Call::Norm(norm)); Ok(()) }
-        fn kda(&mut self, layer: usize) -> Result<()> { self.0.push(Call::Kda(layer)); Ok(()) }
-        fn mla(&mut self, layer: usize) -> Result<()> { self.0.push(Call::Mla(layer)); Ok(()) }
-        fn residual(&mut self, after_ffn: bool) -> Result<()> { self.0.push(Call::Residual(after_ffn)); Ok(()) }
-        fn dense(&mut self, layer: usize) -> Result<()> { self.0.push(Call::Dense(layer)); Ok(()) }
-        fn shared(&mut self, layer: usize) -> Result<()> { self.0.push(Call::Shared(layer)); Ok(()) }
-        fn router(&mut self, layer: usize) -> Result<()> { self.0.push(Call::Router(layer)); Ok(()) }
-        fn local_experts(&mut self, layer: usize) -> Result<()> { self.0.push(Call::Local(layer)); Ok(()) }
-    }
-
-    /// The reference block order: input norm, mixer by layer kind, residual, post norm,
-    /// then the FFN by route and the second residual.
-    #[test]
-    fn blocks_follow_the_reference_pre_norm_order() -> Result<()> {
-        let cfg = super::super::options::tests::config();
-        let mut r = Recorder::default();
-        attention_block(&mut r, &cfg, 3)?;
-        ffn_block(&mut r, 3, Ffn::Dense)?;
-        attention_block(&mut r, &cfg, 7)?;
-        ffn_block(&mut r, 7, Ffn::Local)?;
-        assert_eq!(r.0, [Call::Norm(Norm::Input(3)), Call::Kda(3), Call::Residual(false), Call::Norm(Norm::Post(3)),
-            Call::Dense(3), Call::Residual(true),
-            Call::Norm(Norm::Input(7)), Call::Mla(7), Call::Residual(false), Call::Norm(Norm::Post(7)),
-            Call::Router(7), Call::Shared(7), Call::Local(7), Call::Residual(true)]);
-        assert!(ffn_block(&mut r, 9, Ffn::Spark).is_err());
-        assert!(attention_block(&mut Recorder::default(), &cfg, 72).is_err());
-        Ok(())
-    }
-
     #[test]
     fn stage_widths_match_the_kernel_operands() {
         let cfg = super::super::options::tests::config();
@@ -485,5 +593,21 @@ mod tests {
         assert_eq!(mla_stage(&cfg), [4352, 3072, 64 * 192 * 2, 64 * 576 * 2, 64 * 512 * 2, 256, 128, 64 * 128 * 2]);
         assert_eq!(ffn_stage(&cfg, 1), [20480, 20480, 20480, 8192, 2048, 32, 32]);
         assert_eq!(ffn_width(&cfg, 2), 5120);
+        assert_eq!(kda_stage(&cfg, 2), [8192, 8192, 8192, 8192, 8192, 8192, 64]);
+    }
+
+    /// One GPU projects every output in BF16; a pair keeps the split outputs (KDA `o_proj`,
+    /// dense and shared `down_proj`) as F32 partials and the whole-owned MLA output in BF16.
+    #[test]
+    fn a_pair_binds_split_outputs_as_f32_partials() {
+        let cfg = super::super::options::tests::config();
+        let (whole, outputs) = projection_shapes(&cfg, 1, true);
+        assert!(outputs.iter().all(|shape| whole.contains(shape)));
+        assert!(whole.contains(&(4096, 8192)) && whole.contains(&(8192, 4096)) && whole.contains(&(1536, 12288)));
+        let (whole, outputs) = projection_shapes(&cfg, 2, true);
+        assert_eq!(outputs, [(4096, 4096), (640, 4096), (5120, 4096)]);
+        assert_eq!(whole, [(4096, 4096), (4096, 640), (4096, 5120), (1536, 12288), (8192, 4096)]);
+        // A rank that owns no MLA layer binds no MLA projection.
+        assert!(!projection_shapes(&cfg, 2, false).0.contains(&(1536, 12288)));
     }
 }
