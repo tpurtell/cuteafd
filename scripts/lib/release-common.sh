@@ -784,7 +784,7 @@ PYSTATE
 # mount arguments, for the coordinator and every Spark worker) in the caller's
 # shell, so a bad value stops the launch. Arguments: PROFILE PROFILE_DIR HOST
 # [PROFILE_SPARK].
-release_profile_switches='census ernie-startup-attribution transport-timing expert-timing expert-routes draft-timing nsys ncu'
+release_profile_switches='census ernie-startup-attribution ergo-tap-audit transport-timing expert-timing expert-routes draft-timing nsys ncu'
 # nsys sessions are per container; the window is opened and closed with
 # `docker exec <coordinator> nsys start|stop --session=$RELEASE_NSYS_SESSION`.
 RELEASE_NSYS_SESSION=cuteafd-profile
@@ -815,6 +815,8 @@ release_profile_docker_args() {
       census) RELEASE_PROFILE_ARGS+=(-e CUTEAFD_GRAPH_CENSUS=1 -e 'RUST_LOG=info,cuteafd::graph_capture=debug'
         -e CUTEAFD_STARTUP_MEMORY_PROBE=1) ;;
       ernie-startup-attribution) RELEASE_PROFILE_ARGS+=(-e CUTEAFD_ERNIE_STARTUP_ATTRIBUTION=1) ;;
+      ergo-tap-audit) [[ -n "$dir" ]] || release_die "PROFILE=ergo-tap-audit needs PROFILE_DIR (the tap audit report goes there)"
+        RELEASE_PROFILE_ARGS+=(-e CUTEAFD_ERGO_TAP_AUDIT=1) ;;
       transport-timing) RELEASE_PROFILE_ARGS+=(-e CUTEAFD_PROTOCOL_V2_TCP_TIMING=1) ;;
       expert-timing) RELEASE_PROFILE_ARGS+=(-e CUTEAFD_EXPERT_TIMING=1) ;;
       expert-routes) [[ -n "$dir" ]] || release_die "PROFILE=expert-routes needs PROFILE_DIR (the route log goes there)"

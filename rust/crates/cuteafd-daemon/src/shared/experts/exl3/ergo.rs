@@ -554,6 +554,7 @@ impl<'a> ErgoRank<'a> {
         output: Buffer,
         format: PartialFormat,
         stream: *mut c_void,
+        mut audit: Option<&mut super::ergo_tap_audit::WaveAuditContext<'_>>,
     ) -> Result<()> {
         let rows = groups.rows();
         ensure!(
@@ -674,6 +675,28 @@ impl<'a> ErgoRank<'a> {
                     },
                     stream,
                 )?;
+                if let Some(ctx) = audit.as_deref_mut() {
+                    let row_metas = groups.slots[group.clone()]
+                        .iter()
+                        .map(|&slot| ctx.row_metas[(slot as usize) / TOPK])
+                        .collect();
+                    ctx.audit.capture_expert(
+                        self.library,
+                        ctx.layer,
+                        expert,
+                        p.width,
+                        n,
+                        row_metas,
+                        p.up_svh,
+                        p.down_suh,
+                        p.down_svh,
+                        s(6), // up_accum (F32)
+                        s(7), // activation (BF16)
+                        s(1), // down_rotated (FP16)
+                        s(8), // down_accum (F32)
+                        stream,
+                    )?;
+                }
             }
         }
         // Restored F32 rank output: Exl3Partial's rotated=false program writes
@@ -712,6 +735,7 @@ pub(crate) struct SparkWorker<'w, 'a> {
     extent: cuteafd_core::OwnerExtent,
     reply: crate::families::ergo::operators::Reply,
     format: PartialFormat,
+    tap_audit: Option<super::ergo_tap_audit::ErgoTapAudit>,
 }
 
 impl<'w, 'a> SparkWorker<'w, 'a> {
@@ -763,6 +787,11 @@ impl<'w, 'a> SparkWorker<'w, 'a> {
             library,
             raw: library.cuda_stream_create()?,
         };
+        let tap_audit = super::ergo_tap_audit::ErgoTapAudit::from_env(
+            weights[0].layout.rank,
+            world,
+            extent.owner,
+        )?;
         Ok(Self {
             stream,
             rank,
@@ -773,6 +802,7 @@ impl<'w, 'a> SparkWorker<'w, 'a> {
             extent,
             reply,
             format,
+            tap_audit,
         })
     }
 
@@ -855,6 +885,10 @@ impl<'w, 'a> SparkWorker<'w, 'a> {
         let response = request.response_device(executor_id, output)?;
         let groups = RouteGroups::from_request(request)?;
         let index = self.pending.next_slot()?;
+        let mut wave_audit = match self.tap_audit.as_mut() {
+            Some(audit) => super::ergo_tap_audit::WaveAuditContext::from_request(audit, request)?,
+            None => None,
+        };
         // SAFETY: the shared service retains input, response slot and pinned
         // staging through the pending-unit event. Every scratch consumer is
         // ordered on the same owner stream.
@@ -870,6 +904,7 @@ impl<'w, 'a> SparkWorker<'w, 'a> {
                         output,
                         self.format,
                         self.stream.raw,
+                        wave_audit.as_mut(),
                     )
                 })
                 .and_then(|()| {

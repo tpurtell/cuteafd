@@ -410,6 +410,10 @@ done
 #   ernie-startup-attribution  CUTEAFD_ERNIE_STARTUP_ATTRIBUTION=1 (ERNIE-only
 #                     phase-scoped native memory diagnostic, independently
 #                     opt-in; even census alone leaves it off).
+#   ergo-tap-audit    CUTEAFD_ERGO_TAP_AUDIT=1 (needs PROFILE_DIR): Ergo EXL3 Spark
+#                     worker Step 0A paired 5-tap pre-narrow vs stored headroom audit
+#                     reading the four existing shipping scratch buffers (zero new
+#                     AOT kernels), writing PROFILE_DIR/ergo-tap-audit-HOST-rankR-OWNER.json.
 #   transport-timing  CUTEAFD_PROTOCOL_V2_TCP_TIMING=1 (expert exchange timing)
 #   expert-timing     CUTEAFD_EXPERT_TIMING=1 (Spark worker expert compute timing)
 #   expert-routes     CUTEAFD_EXPERT_ROUTES=1 (needs PROFILE_DIR): the coordinator logs every

@@ -211,6 +211,14 @@ impl<'a> BackboneRequest<'a> {
     pub fn layer(&self) -> u32 {
         self.view.header.layer_id
     }
+    /// True when the request is a synthetic precompile/warmup wave.
+    pub fn is_precompile_warmup(&self) -> bool {
+        self.view.header.flags & crate::EXPERT_PROTOCOL_V2_FLAG_PRECOMPILE_WARMUP != 0
+    }
+    /// Exact row descriptor (source_kind, token_position, source_request_id) for row `index`.
+    pub fn row_descriptor(&self, index: usize) -> Result<crate::ExpertProtocolV2RowDescriptor> {
+        self.view.row(index)
+    }
     /// Require the representation advertised by the bound native kernel before
     /// copying bytes into its input allocation. Wire parsing alone cannot do this.
     pub fn require_input_dtype(&self, native_dtype: u32) -> Result<()> {
