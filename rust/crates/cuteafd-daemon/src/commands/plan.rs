@@ -5821,6 +5821,33 @@ mod tests {
         assert!(disabled.drafter_snapshot.is_none());
     }
 
+    /// #530 (TJ #210): with no speculator chosen, Ergo plans the pinned Amazon-FMR/Ergo-dspark
+    /// revision the cards ran, never the cache's main ref; `--no-speculator` opts out.
+    #[test]
+    fn ergo_default_resolves_the_pinned_dspark_revision_not_main() {
+        let target = tempfile::tempdir().unwrap();
+        cuteafd_loader::plan::testing::write_ergo_mxfp4_snapshot(target.path());
+        let home = tempfile::tempdir().unwrap();
+        let (model, revision) = (cuteafd_loader::families::ergo::DSPARK_MODEL, cuteafd_loader::families::ergo::DSPARK_REVISION);
+        let cache = cuteafd_loader::model_cache_dir(home.path(), model);
+        for rev in [revision, "unqualified-main"] {
+            let draft = cache.join("snapshots").join(rev);
+            std::fs::create_dir_all(&draft).unwrap();
+            std::fs::write(draft.join("config.json"), "{}").unwrap();
+        }
+        std::fs::create_dir_all(cache.join("refs")).unwrap();
+        std::fs::write(cache.join("refs/main"), "unqualified-main").unwrap();
+        let mut input = args(target.path(), 6, false);
+        input.hf_home = Some(home.path().into());
+        let resolved = file_args(input.clone(), target.path()).unwrap();
+        assert_eq!(resolved.speculator, "dspark");
+        assert_eq!(resolved.drafter_snapshot, Some(cache.join("snapshots").join(revision)));
+        input.no_speculator = true;
+        let disabled = file_args(input, target.path()).unwrap();
+        assert_eq!(disabled.speculator, "off");
+        assert!(disabled.drafter_snapshot.is_none());
+    }
+
     #[test]
     #[ignore = "requires the exact hardware pair configs and downloaded snapshots"]
     fn muse_exact_pair_configs_use_the_real_snapshot_resolver() {
@@ -7286,11 +7313,15 @@ mod tests {
         let manifest = cuteafd_loader::plan::testing::write_ergo_installed_inventory(snapshot.path());
         let model = snapshot.path().display().to_string();
         let manifest_str = manifest.display().to_string();
+        // An empty HF home: the default drafter is never found on the test host.
+        let hf_home = tempfile::tempdir().unwrap();
+        let hf_home_str = hf_home.path().display().to_string();
         let run_cli = |extra: &[&str]| {
             let mut argv = vec![
                 "cuteafd", "plan", model.as_str(), "--layout",
                 "--rtx", "2", "--spark-ranks", "6",
                 "--workspace-manifest", manifest_str.as_str(),
+                "--hf-home", hf_home_str.as_str(),
             ];
             argv.extend_from_slice(extra);
             let matches = crate::cli::Cli::command().try_get_matches_from(argv).unwrap();
@@ -7301,18 +7332,20 @@ mod tests {
             args.test_host_memory = Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram);
             run_plan(args)
         };
-        run_cli(&["--gqa-kv-cache", "bf16", "--swa-kv-cache", "i8"]).unwrap();
-        run_cli(&["--gqa-kv-cache", "i8", "--swa-kv-cache", "fp8"]).unwrap();
+        run_cli(&["--speculator", "off", "--gqa-kv-cache", "bf16", "--swa-kv-cache", "i8"]).unwrap();
+        run_cli(&["--speculator", "off", "--gqa-kv-cache", "i8", "--swa-kv-cache", "fp8"]).unwrap();
         // The dSpark ring key applies (fp8 default, bf16, i8); without a drafter it charges nothing.
-        run_cli(&["--draft-kv-cache", "bf16"]).unwrap();
-        run_cli(&["--draft-kv-cache", "i8"]).unwrap();
+        run_cli(&["--speculator", "off", "--draft-kv-cache", "bf16"]).unwrap();
+        run_cli(&["--speculator", "off", "--draft-kv-cache", "i8"]).unwrap();
         for bad in [
-            &["--gqa-kv-cache", "i4"][..],
-            &["--gqa-kv-cache", "i8:i4"][..],
-            &["--swa-kv-cache", "i4"][..],
-            &["--mla-kv-cache", "fp8"][..],
-            &["--draft-kv-cache", "i4"][..],
-            // Speculation needs the drafter checkpoint the launcher resolves.
+            &["--speculator", "off", "--gqa-kv-cache", "i4"][..],
+            &["--speculator", "off", "--gqa-kv-cache", "i8:i4"][..],
+            &["--speculator", "off", "--swa-kv-cache", "i4"][..],
+            &["--speculator", "off", "--mla-kv-cache", "fp8"][..],
+            &["--speculator", "off", "--draft-kv-cache", "i4"][..],
+            // The default (dspark) and an explicit dspark need the pinned drafter checkpoint
+            // (#530): a missing one refuses the plan rather than planning without it.
+            &[][..],
             &["--speculator", "dspark"][..],
         ] {
             assert!(run_cli(bad).is_err(), "Ergo CLI plan should refuse {bad:?}");
