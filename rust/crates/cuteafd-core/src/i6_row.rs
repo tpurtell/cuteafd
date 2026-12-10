@@ -18,7 +18,7 @@
 //!   Inf or NaN. `sigma = round_up_e5m3((amax_g / s_row) / 31)`, raised to the smallest
 //!   subnormal `2^-17` when below it. Dividing by the power of two `s_row` first is exact
 //!   and gives the same F32 result as `amax_g / (31 * s_row)` wherever `31 * s_row` is
-//!   finite, and stays finite where it is not (`s_row = 2^126`: rows at or above `2^126`).
+//!   finite (`s_row <= 2^123`), and stays finite where it is not (rows at or above `2^124`).
 //!   `amax_g / s_row < 4` (below 2 unless the exponent clamp at 253 applies) keeps `sigma`
 //!   far below the top.
 //! - **Codes** `c = clamp(rne(v / (sigma * s_row)), -31, 31)`; `-32` is never written.
@@ -90,7 +90,7 @@ pub fn row_scale(amax: f32) -> f32 {
 
 /// The group scale byte for a group maximum under a row scale (`s_row > 0`, a power of
 /// two). `amax / s_row` is exact, so normalizing first rounds once, like
-/// `amax / (31 * s_row)`, and never forms the non-finite `31 * 2^126`.
+/// `amax / (31 * s_row)`, and never forms `31 * s_row`, which is not finite from `2^124`.
 pub fn group_scale(amax: f32, s_row: f32) -> u8 {
     let code = round_up_e5m3((amax / s_row) / CODE_MAX as f32);
     if e5m3(code) < SCALE_FLOOR { 1 } else { code }
@@ -297,19 +297,22 @@ mod tests {
 
     #[test]
     fn group_scale_is_finite_up_to_f32_max_and_unchanged_below() {
-        // At the top row scale 2^126, 31 * s_row is not finite; normalizing first keeps the
+        // From row scale 2^124 up, 31 * s_row is not finite; normalizing first keeps the
         // scale finite for every finite group maximum.
         let top = row_scale(f32::MAX);
         assert_eq!(top, 2f32.powi(126));
-        assert!((31.0 * top).is_infinite());
-        for amax in [f32::MAX, 2f32.powi(127), 1.5 * 2f32.powi(126), 2f32.powi(126), 1.0] {
-            let code = group_scale(amax, top);
-            assert!(code > 1 || amax < 2f32.powi(110), "{amax}: code {code}");
-            assert!(e5m3(code) * 31.0 >= amax / top, "{amax}: the group fits its codes");
+        assert!((31.0 * 2f32.powi(123)).is_finite() && (31.0 * 2f32.powi(124)).is_infinite());
+        for s_row in [2f32.powi(124), 2f32.powi(125), top] {
+            for amax in [f32::MAX, 2f32.powi(127), 1.5 * 2f32.powi(126), 2f32.powi(126), 2f32.powi(124), 1.0] {
+                if amax / s_row >= 4.0 { continue; }
+                let code = group_scale(amax, s_row);
+                assert!(code > 1 || amax < 2f32.powi(110), "{amax} / {s_row}: code {code}");
+                assert!(e5m3(code) * 31.0 >= amax / s_row, "{amax} / {s_row}: the group fits its codes");
+            }
         }
         // Wherever 31 * s_row is finite, the result equals the old amax / (31 * s_row).
         let mut state = 5u64;
-        for exponent in -126..=125 {
+        for exponent in -126..=123 {
             let s_row = 2f32.powi(exponent);
             for _ in 0..64 {
                 state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -323,7 +326,7 @@ mod tests {
         let width = 1024;
         let mut row = rows(23, width);
         let peak = row.iter().fold(0f32, |m, v| m.max(v.abs()));
-        for target in [f32::MAX, 2f32.powi(127), 1.5 * 2f32.powi(126)] {
+        for target in [f32::MAX, 2f32.powi(127), 1.5 * 2f32.powi(126), 1.5 * 2f32.powi(124), 1.75 * 2f32.powi(125)] {
             for v in row.iter_mut() {
                 *v = (*v / peak * (target / 2.0)) * 2.0;
             }
@@ -332,7 +335,7 @@ mod tests {
             encode(&row, 0.0, &mut record);
             decode(&record, &mut back);
             let s_row = row_scale(row.iter().fold(0f32, |m, v| m.max(v.abs())));
-            assert_eq!(s_row, top);
+            assert!(s_row >= 2f32.powi(124), "{target}: s_row {s_row}");
             for (group, (values, decoded)) in row.chunks(GROUP).zip(back.chunks(GROUP)).enumerate() {
                 let step = e5m3(record[width * 6 / 8 + group]) * s_row;
                 assert!(step.is_finite() && step > 0.0, "group {group}");
