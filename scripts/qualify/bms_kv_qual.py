@@ -4513,6 +4513,17 @@ class ServeHttpClient:
             return self.get_json("/console/memory", timeout=30.0, cookie=cookie)
         return stats
 
+    def preflight_mini_g9_console_secret(self) -> None:
+        """Check the configured local secret before launching; no HTTP or secret output."""
+        try:
+            if self.console_secret_file:
+                path = Path(self.console_secret_file).expanduser()
+                if path.is_file() and path.read_text(encoding="utf-8").strip():
+                    return
+        except (OSError, UnicodeError, ValueError):
+            pass
+        raise RuntimeError("Mini G9 requires a readable nonempty configured console secret") from None
+
     def get_mini_g9_pinned_inventory(self, timeout: float = 10.0) -> Any:
         """Read the existing console inventory, never a fabricated zero from /v1/stats."""
         cookie = self._unlock_console_cookie()
@@ -6231,6 +6242,7 @@ def run_g9_prefix_host_stage(
         mini_role = read_mini_g9_role(plan) if plan.family == "inkling2_mini" else None
         mini_fits = {}
         if mini_role is not None:
+            client.preflight_mini_g9_console_secret()
             for arm in plan.g9_arms:
                 text = _read_launch_report_text(arm, run_subprocess=run_subprocess)
                 _mini_g9_evidence(plan, arm, "plan", {"stdout": text})
@@ -6372,13 +6384,13 @@ def run_g9_prefix_host_stage(
                 }
                 if mini_role is not None:
                     _mini_g9_evidence(plan, arm, "device-repeat-reply", device_repeat_record)
-                    hit = _mini_g9_reply(device_repeat_record, expected_prompt=target_count, hit=True)
+                    device_hit = _mini_g9_reply(device_repeat_record, expected_prompt=target_count, hit=True)
                     if not compare_greedy_outputs([seed_record], [device_repeat_record])["text_exact"]:
                         raise ValueError("Mini G9 immediate device repeat differs from seed")
                     after_repeat = _wait_mini_g9_evidence(plan, arm, client, mini_role, "after-repeat",
                                                          after_request=True, expected_requests=2)
                     _validate_mini_g9_after(after_repeat, raw_ready)
-                    _mini_g9_transition(after_seed, after_repeat, host=True, hit_tokens=hit, source="device")
+                    _mini_g9_transition(after_seed, after_repeat, host=True, hit_tokens=device_hit, source="device")
                     latest = after_repeat
                 # Step C: Send distinct cold fillers until the device evicts into the host tier
                 # (the target is the least recently used entry, so it spills first, and stopping
@@ -6471,11 +6483,13 @@ def run_g9_prefix_host_stage(
 
                 if mini_role is not None:
                     _mini_g9_evidence(plan, arm, "restore-reply", restore_record)
-                    hit = _mini_g9_reply(restore_record, expected_prompt=target_count, hit=True)
+                    restore_hit = _mini_g9_reply(restore_record, expected_prompt=target_count, hit=True)
                     stats_after = _wait_mini_g9_evidence(plan, arm, client, mini_role, "after", after_request=True,
                                                         expected_requests=3 + len(filler_records))
                     _validate_mini_g9_after(stats_after, raw_ready)
-                    _mini_g9_transition(stats_post_evict, stats_after, host=True, hit_tokens=hit, source="host")
+                    _mini_g9_transition(stats_post_evict, stats_after, host=True, hit_tokens=restore_hit, source="host")
+                    if restore_hit != device_hit:
+                        raise ValueError("Mini G9 host restore did not reuse the full device-repeat hit")
                     if not compare_greedy_outputs([seed_record], [restore_record])["text_exact"]:
                         raise ValueError("Mini G9 host restore differs from seed/cold reference")
                 else:
