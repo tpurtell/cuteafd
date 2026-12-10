@@ -1,20 +1,33 @@
 """Multi-host fail-closed orchestration for scripts/dev/cache-gc (Item #584).
 
-Coordinates read-only ``--plan`` (default) and explicit ``--apply`` cleanup across
-every CuteAFD build host (``raptor``, ``maxq``, LAN build seeds ``kakapo`` /
-``cassowary``, and serving Sparks ``ostrich`` .. ``moa``) with:
+Coordinates read-only ``--plan`` (default) and explicit ``--apply`` (optionally
+constrained to a reviewed ``--plan-in FILE``) across every CuteAFD build host
+(``raptor``, ``maxq``, LAN build seeds ``kakapo`` / ``cassowary``, and serving
+Sparks ``ostrich`` .. ``moa``) with:
 
 - PeerSwarm SQLite read-only liveness cross-checks (``jobs``, ``resource_tickets``,
-  and active items/merges/reviews/subagents);
-- Zero-SSH fail-closed skip of any host holding an ``--exclusive`` lease (#580);
-- Coordinator + per-host ``evidence-pins.json`` enforcement (malformed fails closed);
-- Per-host ``placement-inputs/current`` and ``v4-placement-inputs/current`` symlink
-  resolution, plus active SparkInfer / ``pmul_aot_inputs`` protection;
-- Structured JSON + human-readable summaries and JSONL audit rows on ``--apply``.
+  and active ``items``/``merges``/``reviews``/``subagents`` — failing closed on
+  missing columns, malformed JSON, or busy/unreadable DBs);
+- Zero-SSH fail-closed skip of any host covered by a held OR queued
+  ``--exclusive`` ticket (#580), including conservative fail-closed on unmapped
+  exclusive tickets;
+- Per-host shared PeerSwarm lease acquisition (``peerswarm resource hold --wait 0``)
+  for the duration of each host session, released immediately on completion;
+- Live coordinator driver-process scanning (``wip-cards.py``, ``build-process.py``,
+  ``wip.sh``, ``run.sh``) and active ``systemd --user`` ``peerswarm-cuteafd-*``
+  units shipped globally to all hosts;
+- Coordinator + per-host ``evidence-pins.json`` enforcement and per-host
+  ``placement-inputs/current`` / ``v4-placement-inputs/current`` + ``INPUTS.json``
+  fail-closed validation;
+- Per-delete host-side fsynced intent+result audit rows + immediate per-host
+  fsynced coordinator audit persistence, abort/signal safety, and configurable
+  ``--apply-timeout`` (timeout during ``--apply`` marks ``apply_timeout_deletions_unknown``,
+  exit code 2).
 """
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import datetime as dt
 import getpass
@@ -23,21 +36,40 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
+import signal
 import sqlite3
+import stat
 import subprocess
 import sys
+import tempfile
+import threading
+import time
 import tomllib
 
 import cache_gc_host_agent as host_agent
 
+LivenessError = host_agent.LivenessError
+
 HOST_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]*$')
 ACTOR_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
+SESSION_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$')
+SYSTEMD_UNIT_SLUG_RE = re.compile(
+    r'^peerswarm-cuteafd-(.+?)(?:-\d{8}-\d{6}-r\d+-[0-9a-f]+)?\.(?:service|timer)$'
+)
 REPOSITORY = 'tpurtell/cuteafd'
 DEFAULT_OLDER_THAN_HOURS = 24.0
 DEFAULT_KEEP_NEWEST_PLACEMENTS = 10
 DEFAULT_SSH_CONNECT_TIMEOUT = 8
 DEFAULT_PLAN_TIMEOUT = 420
-DEFAULT_APPLY_TIMEOUT = 600
+DEFAULT_APPLY_TIMEOUT = 1800
+DEFAULT_PLAN_MAX_AGE_MINUTES = 60.0
+LEASE_READY_TIMEOUT_SECS = 25.0
+PRESSURE_CHECK_WAIT_SECS = 8
+BUILD_CACHE_BLOCKING_RESOURCES = frozenset({
+    'build', 'maxq-build', 'cpu-gate', 'export-mem',
+    'kakapo', 'cassowary', 'rhea', 'moa', 'sparks',
+})
 
 _REMOTE_BOOTSTRAP = (
     "import json,sys;"
@@ -66,11 +98,7 @@ query($owner: String!, $name: String!, $after: String) {
 
 
 class ConfigError(ValueError):
-    """Raised when peerswarm.toml or host selection cannot be validated."""
-
-
-class LivenessError(RuntimeError):
-    """Raised when PeerSwarm SQLite liveness state cannot be safely read (fail closed)."""
+    """Raised when peerswarm.toml, --plan-in, or host selection cannot be validated."""
 
 
 @dataclass(frozen=True)
@@ -78,7 +106,6 @@ class HostSpec:
     name: str
     role: str
     is_local: bool
-    watch_paths: tuple[str, ...] = ()
 
 
 @dataclass
@@ -91,15 +118,31 @@ class ClusterInventory:
     lan_seeds: list[str]
     sparks: list[str]
     resource_hosts: dict[str, list[str]]
+    host_shared_lock: dict[str, str]
+    resource_capacities: dict[str, int] = field(default_factory=dict)
+    pressure_checked_resources: set[str] = field(default_factory=set)
+    serving_exclusive_resources: set[str] = field(default_factory=set)
 
 
 @dataclass(frozen=True)
 class ExclusiveLease:
     seq: int
+    state: str  # 'held' or 'queued'
     resources: tuple[str, ...]
     owner: str
     task: str
     command: str
+    lease_kind: str = 'exclusive'  # 'exclusive' (exclusive=1) or 'serving_lock' (capacity=1 sparks/rhea/moa)
+
+
+@dataclass(frozen=True)
+class LeaseGrant:
+    acquired: bool
+    lock: str
+    ticket_seq: int | None = None
+    status: str = 'ok'  # 'ok' | 'skipped' | 'error'
+    skip_reason: str = ''
+    detail: str = ''
 
 
 @dataclass
@@ -109,8 +152,20 @@ class PeerswarmLiveness:
     active_refs_by_host: dict[str, list[dict]] = field(default_factory=dict)
     global_active_refs: list[dict] = field(default_factory=list)
     active_jobs_by_host: dict[str, list[dict]] = field(default_factory=dict)
+    active_tickets_by_host: dict[str, list[dict]] = field(default_factory=dict)
     active_tickets_count: int = 0
     active_jobs_count: int = 0
+
+
+def validate_session_id(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    cleaned = raw.strip()
+    if not cleaned or not SESSION_ID_RE.fullmatch(cleaned):
+        raise ConfigError(
+            f'invalid --session {raw!r}: must match [A-Za-z0-9][A-Za-z0-9._:-]{{0,127}}'
+        )
+    return cleaned
 
 
 def _validate_hostname(name: str) -> str:
@@ -140,7 +195,7 @@ def validate_actor(raw: str | None) -> tuple[str, str]:
 
 
 def load_cluster_inventory(config_path: Path) -> ClusterInventory:
-    """Load cluster hosts, groups, and resource->host mapping from peerswarm.toml."""
+    """Load cluster hosts, groups, resource->host and host->shared-lock maps from peerswarm.toml."""
     if not config_path.is_file():
         raise ConfigError(f'peerswarm config not found: {config_path}')
     try:
@@ -166,13 +221,11 @@ def load_cluster_inventory(config_path: Path) -> ClusterInventory:
             continue
         hname = _validate_hostname(str(entry['host']))
         role = str(entry.get('role', 'remote'))
-        watch = tuple(str(p) for p in (entry.get('watch_paths') or []))
         if hname not in hosts:
             hosts[hname] = HostSpec(
                 name=hname,
                 role=role,
                 is_local=(hname == coordinator_host),
-                watch_paths=watch,
             )
             host_order.append(hname)
         if role.startswith('spark-rank-') and hname not in sparks:
@@ -193,19 +246,66 @@ def load_cluster_inventory(config_path: Path) -> ClusterInventory:
             lan_seeds.append(m)
 
     resource_hosts: dict[str, list[str]] = {}
+    resource_capacities: dict[str, int] = {}
+    pressure_checked_resources: set[str] = set()
     defs = resources_cfg.get('definitions') or {}
+    ssh_host_resources: dict[str, list[str]] = {}
+    local_resources: list[str] = []
     for res_name, cfg in defs.items():
         if not isinstance(cfg, dict):
             continue
+        rname = str(res_name)
+        try:
+            resource_capacities[rname] = int(cfg.get('capacity', 1))
+        except (TypeError, ValueError):
+            resource_capacities[rname] = 1
+        if cfg.get('pressure_check'):
+            pressure_checked_resources.add(rname)
         ssh_host = cfg.get('ssh_host')
         if ssh_host:
-            resource_hosts[str(res_name)] = [_validate_hostname(str(ssh_host))]
-        elif str(res_name) == 'sparks':
+            sh = _validate_hostname(str(ssh_host))
+            resource_hosts[rname] = [sh]
+            ssh_host_resources.setdefault(sh, []).append(rname)
+        elif rname == 'sparks':
             resource_hosts['sparks'] = list(sparks)
         else:
-            resource_hosts[str(res_name)] = [coordinator_host]
+            resource_hosts[rname] = [coordinator_host]
+            local_resources.append(rname)
     for hname in host_order:
         resource_hosts.setdefault(hname, [hname])
+
+    # Serving capacity=1 locks (sparks, rhea, moa) are acquired with exclusive=0 in production;
+    # treat them as zero-SSH host guards just like exclusive=1 tickets.
+    spark_set = set(sparks)
+    serving_exclusive_resources: set[str] = set()
+    for rname, cap in resource_capacities.items():
+        if cap != 1:
+            continue
+        mapped_hosts = resource_hosts.get(rname, [])
+        if rname == 'sparks' or (mapped_hosts and set(mapped_hosts).issubset(spark_set)):
+            serving_exclusive_resources.add(rname)
+
+    # Derive canonical non-exclusive shared PeerSwarm resource lock per host (I7).
+    host_shared_lock: dict[str, str] = {}
+    for hname in host_order:
+        if hname == coordinator_host:
+            if 'build' in defs:
+                host_shared_lock[hname] = 'build'
+            elif 'cpu-gate' in defs:
+                host_shared_lock[hname] = 'cpu-gate'
+            elif local_resources:
+                host_shared_lock[hname] = local_resources[0]
+            continue
+        mapped = ssh_host_resources.get(hname, [])
+        build_res = [r for r in mapped if r.endswith('-build')]
+        if build_res:
+            host_shared_lock[hname] = build_res[0]
+        elif hname in mapped:
+            host_shared_lock[hname] = hname
+        elif hname in sparks and 'sparks' in defs:
+            host_shared_lock[hname] = 'sparks'
+        elif mapped:
+            host_shared_lock[hname] = mapped[0]
 
     return ClusterInventory(
         repo_root=repo_root,
@@ -216,6 +316,10 @@ def load_cluster_inventory(config_path: Path) -> ClusterInventory:
         lan_seeds=lan_seeds,
         sparks=sparks,
         resource_hosts=resource_hosts,
+        host_shared_lock=host_shared_lock,
+        resource_capacities=resource_capacities,
+        pressure_checked_resources=pressure_checked_resources,
+        serving_exclusive_resources=serving_exclusive_resources,
     )
 
 
@@ -262,26 +366,45 @@ def resolve_hosts(inventory: ClusterInventory, spec: str) -> list[HostSpec]:
     return selected
 
 
-# ------------------------- PeerSwarm SQLite Liveness -------------------------
+# ------------------------- PeerSwarm SQLite Liveness (Fail Closed) -------------------------
 
 
 def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
-    rows = conn.execute(f'PRAGMA table_info({table})').fetchall()
+    try:
+        rows = conn.execute(f'PRAGMA table_info({table})').fetchall()
+    except sqlite3.Error as error:
+        raise LivenessError(f'failed inspecting columns of table {table!r}: {error}') from error
     return {str(r[1]) for r in rows}
 
 
 def _existing_tables(conn: sqlite3.Connection) -> set[str]:
-    rows = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    try:
+        rows = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    except sqlite3.Error as error:
+        raise LivenessError(f'failed listing PeerSwarm SQLite tables: {error}') from error
     return {str(r[0]) for r in rows}
 
 
-def load_peerswarm_liveness(db_path: Path, inventory: ClusterInventory) -> PeerswarmLiveness:
+def load_peerswarm_liveness(
+    db_path: Path,
+    inventory: ClusterInventory,
+    *,
+    sqlite_timeout: float = 5.0,
+    ignore_job_ids: set[int] | None = None,
+    ignore_ticket_seqs: set[int] | None = None,
+) -> PeerswarmLiveness:
     """Open PeerSwarm SQLite strictly read-only and extract active jobs, leases, and exclusive hosts."""
     if not db_path.is_file():
         raise LivenessError(f'PeerSwarm database not found: {db_path}')
+    excluded_job_ids: set[int] = set(ignore_job_ids or ())
+    own_job_env = (os.environ.get('PEERSWARM_JOB_ID') or '').strip()
+    if own_job_env.isdigit():
+        excluded_job_ids.add(int(own_job_env))
+    excluded_ticket_seqs: set[int] = set(ignore_ticket_seqs or ())
+
     uri = f'file:{db_path.resolve()}?mode=ro'
     try:
-        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        conn = sqlite3.connect(uri, uri=True, timeout=sqlite_timeout)
     except sqlite3.Error as error:
         raise LivenessError(f'cannot open PeerSwarm database read-only ({db_path}): {error}') from error
 
@@ -293,7 +416,18 @@ def load_peerswarm_liveness(db_path: Path, inventory: ClusterInventory) -> Peers
                 raise LivenessError(f'PeerSwarm database missing required table {required!r}: {db_path}')
 
         job_cols = _table_columns(conn, 'jobs')
+        required_job_cols = {'id', 'name', 'host', 'workdir', 'locks_json', 'command', 'status'}
+        missing_job_cols = sorted(required_job_cols - job_cols)
+        if missing_job_cols:
+            raise LivenessError(f'PeerSwarm jobs table missing required columns {missing_job_cols}: {db_path}')
+
         ticket_cols = _table_columns(conn, 'resource_tickets')
+        required_ticket_cols = {'seq', 'resources_json', 'exclusive', 'state', 'owner', 'command'}
+        missing_ticket_cols = sorted(required_ticket_cols - ticket_cols)
+        if missing_ticket_cols:
+            raise LivenessError(
+                f'PeerSwarm resource_tickets table missing required columns {missing_ticket_cols}: {db_path}'
+            )
 
         def normalize_host(raw: str | None) -> str:
             h = (raw or '').strip()
@@ -320,7 +454,7 @@ def load_peerswarm_liveness(db_path: Path, inventory: ClusterInventory) -> Peers
             for h in hosts:
                 liveness.active_refs_by_host.setdefault(h, []).append(ref)
 
-        # 1. Active jobs (running / staging / dispatching) + job lookup map for fenced tickets.
+        # 1. Active jobs (running / staging / dispatching / queued) + lookup map for fenced tickets.
         job_select = ['id', 'name', 'host', 'workdir', 'locks_json', 'command', 'status']
         if 'peer_id' in job_cols:
             job_select.append('peer_id')
@@ -342,7 +476,9 @@ def load_peerswarm_liveness(db_path: Path, inventory: ClusterInventory) -> Peers
                 'id': jid, 'name': jname, 'host': jhost, 'workdir': jworkdir,
                 'command': jcmd, 'status': jstatus, 'peer_id': jpeer,
             }
-            if jstatus not in ('running', 'staging', 'dispatching'):
+            if jstatus not in ('running', 'staging', 'dispatching', 'queued'):
+                continue
+            if jid in excluded_job_ids:
                 continue
             liveness.active_jobs_count += 1
             try:
@@ -365,11 +501,9 @@ def load_peerswarm_liveness(db_path: Path, inventory: ClusterInventory) -> Peers
                 'text': jcmd,
             }
             add_ref(hosts, ref)
-            # Also propagate active job command/name tokens cluster-wide so a local wip.sh
-            # job referencing a remote WIP instance protects that instance on Seeds/Sparks too!
             liveness.global_active_refs.append(ref)
 
-        # 2. Active resource tickets (held / queued).
+        # 2. Active resource tickets (held AND queued).
         t_cols = ['seq', 'resources_json', 'exclusive', 'state', 'owner', 'command']
         opt_t_cols = ['task', 'branch', 'job_id', 'fenced_job_id']
         present_opt = [c for c in opt_t_cols if c in ticket_cols]
@@ -384,6 +518,8 @@ def load_peerswarm_liveness(db_path: Path, inventory: ClusterInventory) -> Peers
         for row in t_rows:
             rec = dict(zip(query_cols, row))
             seq = int(rec['seq'])
+            if seq in excluded_ticket_seqs:
+                continue
             raw_res = str(rec['resources_json'] or '[]')
             try:
                 res_list = json.loads(raw_res)
@@ -397,20 +533,59 @@ def load_peerswarm_liveness(db_path: Path, inventory: ClusterInventory) -> Peers
             command = str(rec['command'] or '')
             task = str(rec.get('task') or '')
             branch = str(rec.get('branch') or '')
+            is_own_job_ticket = any(
+                rec.get(k) is not None and int(rec[k]) in excluded_job_ids
+                for k in ('job_id', 'fenced_job_id')
+            )
+            if is_own_job_ticket and not exclusive:
+                continue
             liveness.active_tickets_count += 1
             hosts = map_resources_to_hosts(res_list)
 
-            # Fail-closed #580/#584 protection: ANY held --exclusive ticket skips its host(s) with 0 SSH!
-            if state == 'held' and exclusive:
+            ticket_summary = {
+                'seq': seq,
+                'state': state,
+                'resources': list(res_list),
+                'exclusive': exclusive,
+                'owner': owner,
+                'task': task,
+            }
+            for h in (hosts if hosts else list(inventory.host_order)):
+                liveness.active_tickets_by_host.setdefault(h, []).append(ticket_summary)
+
+            # I7 + N5 + Catch #3:
+            # 1) ANY held OR queued --exclusive ticket skips its host(s) with 0 SSH!
+            #    Unmapped exclusive tickets conservatively fail closed across ALL hosts.
+            # 2) ANY held OR queued capacity=1 serving lock (sparks, rhea, moa) skips its
+            #    host(s) with 0 SSH even when exclusive=0!
+            if state in ('held', 'queued') and exclusive:
                 lease = ExclusiveLease(
                     seq=seq,
+                    state=state,
                     resources=tuple(res_list),
                     owner=owner,
                     task=task,
                     command=command[:160],
+                    lease_kind='exclusive',
                 )
-                for h in hosts:
+                target_excl_hosts = hosts if hosts else list(inventory.host_order)
+                for h in target_excl_hosts:
                     liveness.exclusive_hosts.setdefault(h, []).append(lease)
+            elif state in ('held', 'queued'):
+                serving_res = [r for r in res_list if r in inventory.serving_exclusive_resources]
+                if serving_res:
+                    serving_hosts = map_resources_to_hosts(serving_res)
+                    lease = ExclusiveLease(
+                        seq=seq,
+                        state=state,
+                        resources=tuple(serving_res),
+                        owner=owner,
+                        task=task,
+                        command=command[:160],
+                        lease_kind='serving_lock',
+                    )
+                    for h in serving_hosts:
+                        liveness.exclusive_hosts.setdefault(h, []).append(lease)
 
             paths: list[str] = []
             tokens: list[str] = [t for t in (task, branch) if t]
@@ -434,62 +609,368 @@ def load_peerswarm_liveness(db_path: Path, inventory: ClusterInventory) -> Peers
             add_ref(hosts, ref)
             liveness.global_active_refs.append(ref)
 
-        # 3. Optional PeerSwarm PM tables (items, merges, reviews, subagents) for extra protection.
+        # 3. PeerSwarm PM tables (items, merges, reviews, subagents) — FAIL CLOSED on missing columns/errors (I5).
         if 'items' in tables:
             icols = _table_columns(conn, 'items')
-            if {'id', 'status'}.issubset(icols):
-                wp_expr = 'worktree_path' if 'worktree_path' in icols else 'NULL'
-                br_expr = 'branch' if 'branch' in icols else 'NULL'
-                for iid, wp, br in conn.execute(
-                    f"SELECT id, {wp_expr}, {br_expr} FROM items WHERE status NOT IN ('done', 'cancelled')"
-                ).fetchall():
-                    paths = [str(wp)] if wp else []
-                    tokens = [str(br)] if br else []
-                    if paths or tokens:
-                        liveness.global_active_refs.append({
-                            'label': f'active_item:#{iid}', 'paths': paths, 'tokens': tokens, 'text': '',
-                        })
+            req_i = {'id', 'status', 'worktree_path', 'branch'}
+            if not req_i.issubset(icols):
+                raise LivenessError(
+                    f'PeerSwarm items table missing required columns {sorted(req_i - icols)}: {db_path}'
+                )
+            try:
+                i_rows = conn.execute(
+                    "SELECT id, worktree_path, branch FROM items WHERE status NOT IN ('done', 'cancelled')"
+                ).fetchall()
+            except sqlite3.Error as error:
+                raise LivenessError(f'failed querying items table: {error}') from error
+            for iid, wp, br in i_rows:
+                paths = [str(wp)] if wp else []
+                tokens = [str(br)] if br else []
+                if paths or tokens:
+                    liveness.global_active_refs.append({
+                        'label': f'active_item:#{iid}', 'paths': paths, 'tokens': tokens, 'text': '',
+                    })
+
         if 'merges' in tables:
             mcols = _table_columns(conn, 'merges')
-            if {'id', 'status', 'branch'}.issubset(mcols):
-                for mid, br in conn.execute(
+            req_m = {'id', 'status', 'branch'}
+            if not req_m.issubset(mcols):
+                raise LivenessError(
+                    f'PeerSwarm merges table missing required columns {sorted(req_m - mcols)}: {db_path}'
+                )
+            try:
+                m_rows = conn.execute(
                     "SELECT id, branch FROM merges WHERE status IN ('pending', 'testing', 'approved')"
-                ).fetchall():
-                    if br:
-                        liveness.global_active_refs.append({
-                            'label': f'active_merge:#{mid}', 'paths': [], 'tokens': [str(br)], 'text': '',
-                        })
+                ).fetchall()
+            except sqlite3.Error as error:
+                raise LivenessError(f'failed querying merges table: {error}') from error
+            for mid, br in m_rows:
+                if br:
+                    liveness.global_active_refs.append({
+                        'label': f'active_merge:#{mid}', 'paths': [], 'tokens': [str(br)], 'text': '',
+                    })
+
         if 'reviews' in tables:
             rcols = _table_columns(conn, 'reviews')
-            if {'id', 'status'}.issubset(rcols):
-                ap_expr = 'artifact_path' if 'artifact_path' in rcols else 'NULL'
-                br_expr = 'branch' if 'branch' in rcols else 'NULL'
-                for rid, ap, br in conn.execute(
-                    f"SELECT id, {ap_expr}, {br_expr} FROM reviews WHERE status IN ('pending', 'in_progress', 'changes_requested')"
-                ).fetchall():
-                    paths = [str(ap)] if ap else []
-                    tokens = [str(br)] if br else []
-                    if paths or tokens:
-                        liveness.global_active_refs.append({
-                            'label': f'active_review:#{rid}', 'paths': paths, 'tokens': tokens, 'text': '',
-                        })
+            req_r = {'id', 'status', 'artifact_path', 'branch'}
+            if not req_r.issubset(rcols):
+                raise LivenessError(
+                    f'PeerSwarm reviews table missing required columns {sorted(req_r - rcols)}: {db_path}'
+                )
+            try:
+                r_rows = conn.execute(
+                    "SELECT id, artifact_path, branch FROM reviews "
+                    "WHERE status IN ('pending', 'in_progress', 'changes_requested')"
+                ).fetchall()
+            except sqlite3.Error as error:
+                raise LivenessError(f'failed querying reviews table: {error}') from error
+            for rid, ap, br in r_rows:
+                paths = [str(ap)] if ap else []
+                tokens = [str(br)] if br else []
+                if paths or tokens:
+                    liveness.global_active_refs.append({
+                        'label': f'active_review:#{rid}', 'paths': paths, 'tokens': tokens, 'text': '',
+                    })
+
         if 'subagents' in tables:
             scols = _table_columns(conn, 'subagents')
-            if {'id', 'status', 'worktree_path'}.issubset(scols):
-                for sid, wp in conn.execute(
+            req_s = {'id', 'status', 'worktree_path'}
+            if not req_s.issubset(scols):
+                raise LivenessError(
+                    f'PeerSwarm subagents table missing required columns {sorted(req_s - scols)}: {db_path}'
+                )
+            try:
+                s_rows = conn.execute(
                     "SELECT id, worktree_path FROM subagents WHERE status = 'running'"
-                ).fetchall():
-                    if wp:
-                        liveness.global_active_refs.append({
-                            'label': f'active_subagent:#{sid}', 'paths': [str(wp)], 'tokens': [], 'text': '',
-                        })
+                ).fetchall()
+            except sqlite3.Error as error:
+                raise LivenessError(f'failed querying subagents table: {error}') from error
+            for sid, wp in s_rows:
+                if wp:
+                    liveness.global_active_refs.append({
+                        'label': f'active_subagent:#{sid}', 'paths': [str(wp)], 'tokens': [], 'text': '',
+                    })
     finally:
         conn.close()
 
     return liveness
 
 
-# ------------------------- Coordinator Shared Context -------------------------
+# ------------------------- Systemd User Units & Host Lease Acquisition -------------------------
+
+
+def collect_systemd_user_unit_refs(systemctl_bin: str = 'systemctl') -> list[dict]:
+    """Inspect active/activating/reloading/deactivating peerswarm-cuteafd-* user units (N5)."""
+    if not shutil.which(systemctl_bin):
+        return []
+    try:
+        probe = subprocess.run(
+            [systemctl_bin, '--user', 'is-system-running'],
+            capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    state_text = probe.stdout.strip()
+    if state_text not in ('running', 'degraded'):
+        return []
+
+    try:
+        listed = subprocess.run(
+            [
+                systemctl_bin, '--user', 'list-units',
+                '--type=service,timer',
+                '--state=active,activating,reloading,deactivating',
+                '--no-legend', '--no-pager', '--plain',
+                'peerswarm-cuteafd-*',
+            ],
+            capture_output=True, text=True, timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise LivenessError(f'systemctl --user list-units failed: {error}') from error
+    if listed.returncode != 0:
+        raise LivenessError(f'systemctl --user list-units exited {listed.returncode}: {listed.stderr.strip()}')
+
+    own_unit = (os.environ.get('PEERSWARM_JOB_UNIT') or '').strip()
+    own_unit_names = set()
+    if own_unit:
+        own_unit_names.add(own_unit)
+        if not own_unit.endswith(('.service', '.timer')):
+            own_unit_names.add(f'{own_unit}.service')
+
+    units: list[str] = []
+    for line in listed.stdout.splitlines():
+        parts = line.split(None, 4)
+        if len(parts) < 4:
+            continue
+        unit_name, _load, _active, sub = parts[0], parts[1], parts[2], parts[3]
+        if sub in ('dead', 'exited', 'failed'):
+            continue
+        if unit_name in own_unit_names:
+            continue
+        units.append(unit_name)
+    if not units:
+        return []
+
+    details: dict[str, dict[str, str]] = {}
+    try:
+        shown = subprocess.run(
+            [
+                systemctl_bin, '--user', 'show',
+                '--property=Id,WorkingDirectory,ExecStart,Description',
+                '--', *units,
+            ],
+            capture_output=True, text=True, timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise LivenessError(f'systemctl --user show failed: {error}') from error
+    if shown.returncode != 0:
+        raise LivenessError(f'systemctl --user show exited {shown.returncode}: {shown.stderr.strip()}')
+
+    cur_block: dict[str, str] = {}
+    for line in shown.stdout.splitlines() + ['']:
+        if not line.strip():
+            uid = cur_block.get('Id', '').strip()
+            if uid:
+                details[uid] = cur_block
+            cur_block = {}
+            continue
+        if '=' in line:
+            k, v = line.split('=', 1)
+            cur_block[k] = v
+
+    refs: list[dict] = []
+    for unit_name in units:
+        blk = details.get(unit_name, {})
+        tokens = [unit_name]
+        m = SYSTEMD_UNIT_SLUG_RE.match(unit_name)
+        if m and m.group(1):
+            tokens.append(m.group(1))
+        desc = blk.get('Description', '').strip()
+        if ':' in desc:
+            tail = desc.rsplit(':', 1)[-1].strip()
+            if tail:
+                tokens.append(tail)
+        workdir = blk.get('WorkingDirectory', '').strip()
+        exec_start = blk.get('ExecStart', '').strip()
+        refs.append({
+            'label': f'systemd_unit:{unit_name}',
+            'paths': [workdir] if workdir else [],
+            'tokens': sorted(set(t for t in tokens if t)),
+            'text': ' '.join(t for t in (desc, exec_start) if t),
+        })
+    return refs
+
+
+def _resolve_peerswarm_bin(repo_root: Path, explicit_bin: str | None = None) -> str | None:
+    if explicit_bin:
+        return explicit_bin if shutil.which(explicit_bin) or Path(explicit_bin).is_file() else None
+    env_bin = (os.environ.get('PEERSWARM_BIN') or '').strip()
+    if env_bin:
+        return env_bin if (shutil.which(env_bin) or Path(env_bin).is_file()) else None
+    candidate = repo_root / 'peerswarm/target/release/peerswarm'
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
+    return shutil.which('peerswarm')
+
+
+@contextmanager
+def acquire_peerswarm_host_lease(
+    inventory: ClusterInventory,
+    spec: HostSpec,
+    lock_name: str,
+    *,
+    mode: str,
+    actor: str,
+    max_run_secs: int,
+    wait_secs: int = 0,
+    peerswarm_bin: str | None = None,
+):
+    """Hold a non-exclusive shared PeerSwarm host lease for this host session (I7).
+
+    Uses --wait 0 for standard locks (fail fast when busy/queued) and a short wait
+    (PRESSURE_CHECK_WAIT_SECS = 8) for pressure_check=true locks like maxq-build.
+    """
+    if not lock_name:
+        yield LeaseGrant(
+            acquired=False,
+            lock='',
+            status='error',
+            skip_reason='no_host_lock_configured',
+            detail=f'no PeerSwarm resource lock configured for host {spec.name!r}',
+        )
+        return
+
+    exe = _resolve_peerswarm_bin(inventory.repo_root, peerswarm_bin)
+    if not exe:
+        yield LeaseGrant(
+            acquired=False,
+            lock=lock_name,
+            status='error',
+            skip_reason='peerswarm_binary_missing',
+            detail='peerswarm executable not found; refusing to run without host lease',
+        )
+        return
+
+    tmp_dir = tempfile.TemporaryDirectory(prefix=f'cache-gc-lease-{spec.name}-')
+    ready_file = Path(tmp_dir.name) / 'grant.json'
+    wait_val = max(0, int(wait_secs))
+    cmd = [
+        exe,
+        'resource', 'hold',
+        '--root', str(inventory.repo_root),
+        '--locks', lock_name,
+        '--wait', str(wait_val),
+        '--max-run', str(max(60, int(max_run_secs))),
+        '--owner', actor,
+        '--task', f'cache-gc-{mode}',
+        '--ready-file', str(ready_file),
+    ]
+    proc = None
+    try:
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        except OSError as error:
+            yield LeaseGrant(
+                acquired=False,
+                lock=lock_name,
+                status='error',
+                skip_reason='lease_spawn_failed',
+                detail=f'failed spawning peerswarm resource hold: {error}',
+            )
+            return
+
+        deadline = time.monotonic() + max(LEASE_READY_TIMEOUT_SECS, float(wait_val) + 15.0)
+        granted_info = None
+        while time.monotonic() < deadline:
+            if ready_file.is_file():
+                try:
+                    granted_info = json.loads(ready_file.read_text(encoding='utf-8'))
+                except (OSError, ValueError):
+                    granted_info = {}
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.025)
+
+        if granted_info is not None:
+            seq = granted_info.get('ticket_seq') if isinstance(granted_info, dict) else None
+            yield LeaseGrant(
+                acquired=True,
+                lock=lock_name,
+                ticket_seq=int(seq) if seq is not None else None,
+                status='ok',
+            )
+            return
+
+        # Lease was NOT granted within ready timeout or exited immediately.
+        rc = proc.poll()
+        if rc is None:
+            proc.terminate()
+            try:
+                _, err_text = proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                _, err_text = proc.communicate()
+            yield LeaseGrant(
+                acquired=False,
+                lock=lock_name,
+                status='skipped',
+                skip_reason='host_lease_unavailable',
+                detail=f'peerswarm resource hold --locks {lock_name} --wait {wait_val} timed out: {(err_text or "").strip()}',
+            )
+            return
+
+        err_text = (proc.stderr.read() if proc.stderr else '').strip()
+        if rc in (75, 124):
+            # peerswarm/src/resource.rs exits 75 (EXIT_WAIT_TIMEOUT) when wait expires; accept 124 too.
+            yield LeaseGrant(
+                acquired=False,
+                lock=lock_name,
+                status='skipped',
+                skip_reason='host_lease_unavailable',
+                detail=f'shared host lease {lock_name!r} unavailable (--wait {wait_val}, exit {rc}): {err_text}',
+            )
+            return
+        if rc == 77:
+            yield LeaseGrant(
+                acquired=False,
+                lock=lock_name,
+                status='error',
+                skip_reason='nested_lock_refused',
+                detail=f'nested lock refused for {lock_name!r}: {err_text}',
+            )
+            return
+        yield LeaseGrant(
+            acquired=False,
+            lock=lock_name,
+            status='error',
+            skip_reason='lease_acquisition_failed',
+            detail=f'peerswarm resource hold --locks {lock_name} exited {rc}: {err_text}',
+        )
+    finally:
+        if proc is not None:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+            if proc.stderr is not None:
+                try:
+                    proc.stderr.close()
+                except OSError:
+                    pass
+        tmp_dir.cleanup()
+
+
+# ------------------------- Coordinator Shared Context (Fail Closed) -------------------------
 
 
 def _read_repo_sparkinfer_revision(repo_root: Path) -> str | None:
@@ -514,39 +995,58 @@ def _load_wip_slots_state(
     active_refs: list[dict],
     coordinator_pins: list[dict],
 ) -> tuple[dict[str, list[str]], set[str], set[str]]:
-    """Inspect ROOT/wip-slots to map wip_instance -> slot names and find recent/active instances."""
+    """Inspect ROOT/wip-slots (fail closed on unreadable dir or malformed JSON: I5)."""
     slots_map: dict[str, list[str]] = {}
     recent_instances: set[str] = set()
     active_instances: set[str] = set()
     slots_dir = cache_root / 'wip-slots'
-    if not slots_dir.is_dir() or slots_dir.is_symlink():
+    try:
+        st_slots = os.lstat(slots_dir)
+    except FileNotFoundError:
         return slots_map, recent_instances, active_instances
+    except OSError as error:
+        raise LivenessError(f'cannot stat wip-slots directory ({slots_dir}): {error}') from error
+    if not stat.S_ISDIR(st_slots.st_mode):
+        raise LivenessError(f'wip-slots is not a real directory (symlink or non-dir): {slots_dir}')
 
     json_files: list[Path] = []
     try:
-        for entry in sorted(slots_dir.iterdir()):
-            if entry.is_symlink():
-                continue
-            if entry.is_file() and entry.suffix == '.json':
-                json_files.append(entry)
-            elif entry.is_dir():
+        entries = sorted(slots_dir.iterdir())
+    except OSError as error:
+        raise LivenessError(f'cannot read wip-slots directory ({slots_dir}): {error}') from error
+
+    for entry in entries:
+        try:
+            est = os.lstat(entry)
+        except OSError as error:
+            raise LivenessError(f'cannot stat wip-slots entry ({entry}): {error}') from error
+        if stat.S_ISLNK(est.st_mode):
+            raise LivenessError(f'refusing symlink inside wip-slots ({entry})')
+        if stat.S_ISREG(est.st_mode) and entry.suffix == '.json':
+            json_files.append(entry)
+        elif stat.S_ISDIR(est.st_mode):
+            try:
+                sub_entries = sorted(entry.iterdir())
+            except OSError as error:
+                raise LivenessError(f'cannot read wip-slots subdirectory ({entry}): {error}') from error
+            for sub in sub_entries:
                 try:
-                    for sub in sorted(entry.iterdir()):
-                        if not sub.is_symlink() and sub.is_file() and sub.suffix == '.json':
-                            json_files.append(sub)
-                except OSError:
-                    continue
-    except OSError:
-        return slots_map, recent_instances, active_instances
+                    sst = os.lstat(sub)
+                except OSError as error:
+                    raise LivenessError(f'cannot stat wip-slots file ({sub}): {error}') from error
+                if stat.S_ISLNK(sst.st_mode):
+                    raise LivenessError(f'refusing symlink inside wip-slots ({sub})')
+                if stat.S_ISREG(sst.st_mode) and sub.suffix == '.json':
+                    json_files.append(sub)
 
     for path in json_files:
         try:
             st = path.lstat()
             data = json.loads(path.read_text(encoding='utf-8'))
-        except (OSError, ValueError):
-            continue
+        except (OSError, UnicodeDecodeError, ValueError) as error:
+            raise LivenessError(f'unreadable or malformed wip-slots file ({path}): {error}') from error
         if not isinstance(data, dict):
-            continue
+            raise LivenessError(f'wip-slots file root must be a JSON object ({path})')
         inst = str(data.get('wip_instance') or '').strip()
         slot = str(data.get('slot') or '').strip()
         if not inst:
@@ -558,11 +1058,12 @@ def _load_wip_slots_state(
         if st.st_mtime >= cutoff:
             recent_instances.add(inst)
 
-    # Mark any instance whose name or registered slot is referenced by active PeerSwarm refs or pins.
     pin_rels = {str(p.get('rel', '')) for p in coordinator_pins}
     for inst, s_list in slots_map.items():
         if any(
-            rel in (f'builds/wip-{inst}', f'wip-run/{inst}') or rel.startswith(f'builds/wip-{inst}/') or rel.startswith(f'wip-run/{inst}/')
+            rel in (f'builds/wip-{inst}', f'wip-run/{inst}')
+            or rel.startswith(f'builds/wip-{inst}/')
+            or rel.startswith(f'wip-run/{inst}/')
             for rel in pin_rels
         ):
             active_instances.add(inst)
@@ -598,7 +1099,7 @@ def query_open_pr_commits(repository: str = REPOSITORY) -> dict[str, int] | None
             number = int(pr['number'])
             history = pr['commits']
             if history['totalCount'] > len(history['nodes']):
-                return None  # truncated history -> fail closed
+                return None
             oids = [pr['headRefOid'], *(item['commit']['oid'] for item in history['nodes'])]
             for event in pr['timelineItems']['nodes']:
                 for side in ('beforeCommit', 'afterCommit'):
@@ -612,6 +1113,7 @@ def query_open_pr_commits(repository: str = REPOSITORY) -> dict[str, int] | None
 
 
 def _collect_coordinator_placement_metadata(cache_root: Path) -> tuple[set[str], dict[str, str]]:
+    """Read coordinator current/INPUTS.json revisions & pmul sha256s (fail closed: I5)."""
     revs: set[str] = set()
     shas: dict[str, str] = {}
     builds_dir = cache_root / 'builds'
@@ -619,18 +1121,395 @@ def _collect_coordinator_placement_metadata(cache_root: Path) -> tuple[set[str],
         return revs, shas
     for store_name in host_agent.PLACEMENT_STORES:
         store_dir = builds_dir / store_name
+        if not store_dir.exists() and not store_dir.is_symlink():
+            continue
         cur = store_dir / 'current'
         if cur.is_symlink():
             resolved = Path(os.path.realpath(cur))
-            if resolved.is_dir() and resolved.parent == Path(os.path.realpath(store_dir)):
-                s_revs, s_shas = host_agent._read_current_inputs_metadata(Path(os.path.realpath(store_dir)), resolved)
-                revs.update(s_revs)
-                for k, v in s_shas.items():
-                    shas.setdefault(k, v)
+            real_store = Path(os.path.realpath(store_dir))
+            if resolved.parent != real_store or not resolved.is_dir():
+                raise LivenessError(f'invalid coordinator {store_name}/current symlink -> {resolved}')
+            s_revs, s_shas = host_agent._read_current_inputs_metadata(real_store, resolved)
+            revs.update(s_revs)
+            for k, v in s_shas.items():
+                shas.setdefault(k, v)
+        elif cur.exists():
+            raise LivenessError(f'coordinator {store_name}/current is not a symlink: {cur}')
     return revs, shas
 
 
-# ------------------------- Remote SSH Execution -------------------------
+# ------------------------- Reviewed Plan (--plan-in) Validation (I8) -------------------------
+
+
+_EXCLUSIVE_HOSTS_SUPPORT_CACHE: dict[tuple[str, int], bool] = {}
+
+
+def query_peerswarm_exclusive_hosts(
+    inventory: ClusterInventory,
+    *,
+    ignore_ticket_seqs: set[int] | None = None,
+    ignore_job_ids: set[int] | None = None,
+    peerswarm_bin: str | None = None,
+) -> dict | None:
+    """Optional #585 integration: query `peerswarm resource exclusive-hosts --json` when supported.
+
+    Returns parsed JSON dict containing ``hosts`` on success, or ``None`` when the installed
+    ``peerswarm`` binary does not yet implement ``exclusive-hosts`` (falling back to direct SQLite).
+    """
+    exe = _resolve_peerswarm_bin(inventory.repo_root, peerswarm_bin)
+    if not exe:
+        return None
+    try:
+        mtime_ns = os.stat(exe).st_mtime_ns
+    except OSError:
+        mtime_ns = 0
+    cache_key = (exe, mtime_ns)
+    if _EXCLUSIVE_HOSTS_SUPPORT_CACHE.get(cache_key) is False:
+        return None
+
+    cmd = [exe, 'resource', 'exclusive-hosts', '--root', str(inventory.repo_root), '--json']
+    for seq in sorted(ignore_ticket_seqs or ()):
+        cmd.extend(['--ignore-ticket', str(int(seq))])
+    for jid in sorted(ignore_job_ids or ()):
+        cmd.extend(['--ignore-job', str(int(jid))])
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        err_low = (res.stderr or '').lower()
+        if any(tok in err_low for tok in ('unrecognized subcommand', 'unknown subcommand', 'unsupported', 'invalid subcommand')):
+            _EXCLUSIVE_HOSTS_SUPPORT_CACHE[cache_key] = False
+        return None
+    try:
+        data = json.loads(res.stdout)
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get('hosts'), dict):
+        return None
+    _EXCLUSIVE_HOSTS_SUPPORT_CACHE[cache_key] = True
+    return data
+
+
+def _merge_exclusive_hosts_api(liveness: PeerswarmLiveness, api_data: dict) -> None:
+    """Merge `peerswarm resource exclusive-hosts --json` in_use verdicts into PeerswarmLiveness."""
+    hosts_map = api_data.get('hosts')
+    if not isinstance(hosts_map, dict):
+        return
+    for hname, info in hosts_map.items():
+        if not isinstance(info, dict) or not info.get('in_use'):
+            continue
+        raw_seq = info.get('ticket_seq')
+        seq = int(raw_seq) if isinstance(raw_seq, int) else 0
+        reason = str(info.get('reason') or 'exclusive_lease_held')
+        state = 'queued' if 'queued' in reason else 'held'
+        lease_kind = 'serving_lock' if 'serving' in reason else 'exclusive'
+        raw_res = info.get('blocking_resources') or []
+        res_tuple = tuple(str(r) for r in raw_res if isinstance(r, str))
+        holder = str(info.get('holder') or '')
+        existing = liveness.exclusive_hosts.get(hname, [])
+        if seq and any(e.seq == seq for e in existing):
+            continue
+        existing.append(ExclusiveLease(
+            seq=seq,
+            state=state,
+            resources=res_tuple,
+            owner=holder,
+            task=reason,
+            command='',
+            lease_kind=lease_kind,
+        ))
+        liveness.exclusive_hosts[hname] = existing
+
+
+def load_and_validate_plan_in(
+    plan_path: Path,
+    *,
+    target_hosts: list[HostSpec],
+    cache_root: Path,
+    now_dt: dt.datetime,
+    max_age_minutes: float = DEFAULT_PLAN_MAX_AGE_MINUTES,
+    cleanup_class: str = 'scraps',
+    no_kache: bool = False,
+) -> dict[str, dict]:
+    """Load & strictly validate a reviewed --plan JSON artifact for --apply --plan-in FILE (I8)."""
+    if max_age_minutes <= 0:
+        raise ConfigError('--plan-max-age-minutes must be positive')
+    if not plan_path.is_file():
+        raise ConfigError(f'--plan-in file not found: {plan_path}')
+    try:
+        data = json.loads(plan_path.read_text(encoding='utf-8'))
+    except (OSError, UnicodeDecodeError, ValueError) as error:
+        raise ConfigError(f'cannot read/parse --plan-in ({plan_path}): {error}') from error
+    if not isinstance(data, dict):
+        raise ConfigError(f'--plan-in root must be a JSON object: {plan_path}')
+    if data.get('schema') != 1:
+        raise ConfigError(f'--plan-in unsupported schema {data.get("schema")!r} (expected 1): {plan_path}')
+    if data.get('mode') != 'plan':
+        raise ConfigError(f'--plan-in mode must be "plan" (got {data.get("mode")!r}): {plan_path}')
+    plan_class = str(data.get('cleanup_class') or data.get('class') or 'scraps')
+    if plan_class != cleanup_class:
+        raise ConfigError(
+            f'--plan-in cleanup class mismatch: plan was generated for --class {plan_class!r} '
+            f'but --apply requested --class {cleanup_class!r} ({plan_path})'
+        )
+    if bool(data.get('no_kache', False)) != bool(no_kache):
+        raise ConfigError(
+            f'--plan-in --no-kache mismatch: plan had no_kache={bool(data.get("no_kache", False))} '
+            f'but --apply requested no_kache={bool(no_kache)} ({plan_path})'
+        )
+
+    raw_ts = data.get('generated_at_utc')
+    if not isinstance(raw_ts, str) or not raw_ts.strip():
+        raise ConfigError(f'--plan-in missing generated_at_utc: {plan_path}')
+    try:
+        plan_dt = host_agent._parse_utc(raw_ts)
+    except ValueError as error:
+        raise ConfigError(f'--plan-in invalid generated_at_utc {raw_ts!r}: {error}') from error
+    age_secs = (now_dt - plan_dt).total_seconds()
+    if age_secs > max_age_minutes * 60.0:
+        raise ConfigError(
+            f'reviewed plan is stale (age {age_secs / 60.0:.1f}m > --plan-max-age-minutes {max_age_minutes:g}m): '
+            f'{plan_path}; re-run --plan first'
+        )
+    if age_secs < -300.0:
+        raise ConfigError(f'reviewed plan timestamp {raw_ts!r} is >5m in the future relative to UTC now: {plan_path}')
+
+    raw_hosts = data.get('hosts')
+    if not isinstance(raw_hosts, list):
+        raise ConfigError(f'--plan-in missing "hosts" array: {plan_path}')
+    plan_hosts_map: dict[str, dict] = {}
+    for entry in raw_hosts:
+        if isinstance(entry, dict) and isinstance(entry.get('host'), str):
+            plan_hosts_map[entry['host']] = entry
+
+    reviewed: dict[str, dict] = {}
+    for spec in target_hosts:
+        if spec.name not in plan_hosts_map:
+            raise ConfigError(
+                f'requested host {spec.name!r} is missing from reviewed plan {plan_path} '
+                f'(plan hosts: {sorted(plan_hosts_map.keys())})'
+            )
+        ph = plan_hosts_map[spec.name]
+        p_cache_root = ph.get('cache_root')
+        if spec.is_local and p_cache_root and cache_root.exists():
+            if host_agent.real(Path(p_cache_root)) != host_agent.real(cache_root):
+                raise ConfigError(
+                    f'reviewed plan local cache_root ({p_cache_root}) does not match --root ({cache_root})'
+                )
+        cands = ph.get('candidates') or []
+        approved_cids: list[str] = []
+        approved_paths: list[str] = []
+        approved_inodes: dict[str, list[int]] = {}
+        for c in cands:
+            if not isinstance(c, dict):
+                continue
+            if c.get('kind') == 'wip_container':
+                cid = c.get('id')
+                if isinstance(cid, str) and cid:
+                    approved_cids.append(cid)
+            else:
+                tgt = c.get('target')
+                if isinstance(tgt, str) and tgt:
+                    approved_paths.append(tgt)
+                    ino = c.get('inode')
+                    if isinstance(ino, dict) and 'dev' in ino and 'ino' in ino:
+                        approved_inodes[tgt] = [int(ino['dev']), int(ino['ino'])]
+        reviewed[spec.name] = {
+            'status': str(ph.get('status', 'error')),
+            'cache_root': p_cache_root,
+            'approved_cids': approved_cids,
+            'approved_paths': approved_paths,
+            'approved_inodes': approved_inodes,
+            'plan_entry': ph,
+        }
+    return reviewed
+
+
+# ------------------------- Local Subprocess & Remote SSH Execution -------------------------
+
+
+def run_local_host_agent_subprocess(
+    payload: dict,
+    *,
+    timeout_secs: int = DEFAULT_PLAN_TIMEOUT,
+    python_bin: str = sys.executable,
+    stream_stderr: bool = False,
+) -> dict:
+    """Run cache_gc_host_agent.py locally in a subprocess so --apply-timeout/--remote-timeout are enforced."""
+    host = str(payload.get('host', 'local'))
+    role = str(payload.get('role', 'coordinator'))
+    mode = str(payload.get('mode', 'plan'))
+    raw_in = json.dumps(payload)
+    cmd = [python_bin, str(Path(host_agent.__file__).resolve())]
+
+    stdout_chunks: list[str] = []
+    stderr_chunks: list[str] = []
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+    except OSError as error:
+        return {
+            'host': host,
+            'role': role,
+            'status': 'error',
+            'exit_code': 2,
+            'error': f'local host agent spawn failed: {error}',
+            'candidates': [],
+            'kept': [],
+            'removed': [],
+            'errors': [str(error)],
+            'totals': _empty_host_totals(),
+        }
+
+    def _feed_stdin():
+        assert proc.stdin is not None
+        try:
+            proc.stdin.write(raw_in)
+            proc.stdin.flush()
+        except OSError:
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+    def _drain_stdout():
+        assert proc.stdout is not None
+        try:
+            stdout_chunks.append(proc.stdout.read())
+        except OSError:
+            pass
+        finally:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+
+    def _drain_stderr():
+        assert proc.stderr is not None
+        try:
+            for line in proc.stderr:
+                stderr_chunks.append(line)
+                if stream_stderr:
+                    sys.stderr.write(line)
+                    sys.stderr.flush()
+        except OSError:
+            pass
+        finally:
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
+
+    t_in = threading.Thread(target=_feed_stdin, daemon=True)
+    t_out = threading.Thread(target=_drain_stdout, daemon=True)
+    t_err = threading.Thread(target=_drain_stderr, daemon=True)
+    t_in.start()
+    t_out.start()
+    t_err.start()
+
+    try:
+        proc.wait(timeout=timeout_secs)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        t_in.join(timeout=2)
+        t_out.join(timeout=2)
+        t_err.join(timeout=2)
+        if mode == 'apply':
+            return {
+                'host': host,
+                'role': role,
+                'status': 'apply_timeout_deletions_unknown',
+                'deletions_unknown': True,
+                'exit_code': 2,
+                'error': (
+                    f'local apply timed out after {timeout_secs}s; agent may have '
+                    f'partially completed deletions — inspect '
+                    f'{payload.get("cache_root") or "<cache_root>"}/{host_agent.AUDIT_LOG_FILE} '
+                    f'for durable per-delete records'
+                ),
+                'candidates': [],
+                'kept': [],
+                'removed': [],
+                'errors': [f'local apply timeout ({timeout_secs}s): deletions unknown'],
+                'totals': _empty_host_totals(),
+            }
+        return {
+            'host': host,
+            'role': role,
+            'status': 'error',
+            'exit_code': 2,
+            'error': f'local plan timed out after {timeout_secs}s',
+            'candidates': [],
+            'kept': [],
+            'removed': [],
+            'errors': [f'local plan timeout ({timeout_secs}s)'],
+            'totals': _empty_host_totals(),
+        }
+
+    t_in.join(timeout=5)
+    t_out.join(timeout=5)
+    t_err.join(timeout=5)
+    stdout_text = ''.join(stdout_chunks)
+    stderr_text = ''.join(stderr_chunks)
+    if proc.returncode != 0:
+        detail = stderr_text.strip() or stdout_text.strip() or f'local agent exited {proc.returncode}'
+        return {
+            'host': host,
+            'role': role,
+            'status': 'error',
+            'exit_code': 2,
+            'error': f'local agent failed (exit {proc.returncode}): {detail}',
+            'candidates': [],
+            'kept': [],
+            'removed': [],
+            'errors': [detail],
+            'totals': _empty_host_totals(),
+        }
+    try:
+        parsed = json.loads(stdout_text or '')
+    except ValueError as error:
+        return {
+            'host': host,
+            'role': role,
+            'status': 'error',
+            'exit_code': 2,
+            'error': f'local agent returned invalid JSON: {error}',
+            'candidates': [],
+            'kept': [],
+            'removed': [],
+            'errors': [str(error)],
+            'totals': _empty_host_totals(),
+        }
+    if not isinstance(parsed, dict):
+        return {
+            'host': host,
+            'role': role,
+            'status': 'error',
+            'exit_code': 2,
+            'error': 'local agent JSON is not an object',
+            'candidates': [],
+            'kept': [],
+            'removed': [],
+            'errors': ['invalid JSON root'],
+            'totals': _empty_host_totals(),
+        }
+    return parsed
 
 
 def run_remote_host_agent(
@@ -640,9 +1519,11 @@ def run_remote_host_agent(
     timeout_secs: int = DEFAULT_PLAN_TIMEOUT,
     connect_timeout_secs: int = DEFAULT_SSH_CONNECT_TIMEOUT,
     ssh_bin: str = 'ssh',
+    stream_stderr: bool = False,
 ) -> dict:
     """Execute cache_gc_host_agent.py on remote host over BatchMode SSH with JSON stdin/stdout."""
     _validate_hostname(host)
+    mode = str(payload.get('mode', 'plan'))
     script_text = Path(host_agent.__file__).read_text(encoding='utf-8')
     envelope = json.dumps({'script': script_text, 'payload': payload})
     remote_cmd = shlex.join(['python3', '-c', _REMOTE_BOOTSTRAP])
@@ -657,27 +1538,18 @@ def run_remote_host_agent(
         host,
         remote_cmd,
     ]
+
+    stdout_chunks: list[str] = []
+    stderr_chunks: list[str] = []
     try:
-        res = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
-            input=envelope,
-            capture_output=True,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout_secs,
+            start_new_session=True,
         )
-    except subprocess.TimeoutExpired:
-        return {
-            'host': host,
-            'role': str(payload.get('role', 'remote')),
-            'status': 'unreachable',
-            'exit_code': 1,
-            'error': f'ssh timed out after {timeout_secs}s (fail closed; host not assumed idle)',
-            'candidates': [],
-            'kept': [],
-            'removed': [],
-            'errors': [f'ssh timeout ({timeout_secs}s)'],
-            'totals': _empty_host_totals(),
-        }
     except OSError as error:
         return {
             'host': host,
@@ -692,8 +1564,120 @@ def run_remote_host_agent(
             'totals': _empty_host_totals(),
         }
 
-    if res.returncode == 255:
-        detail = res.stderr.strip() or f'ssh exited 255'
+    def _feed_stdin():
+        assert proc.stdin is not None
+        try:
+            proc.stdin.write(envelope)
+            proc.stdin.flush()
+        except OSError:
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+    def _drain_stdout():
+        assert proc.stdout is not None
+        try:
+            stdout_chunks.append(proc.stdout.read())
+        except OSError:
+            pass
+        finally:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+
+    def _drain_stderr():
+        assert proc.stderr is not None
+        try:
+            for line in proc.stderr:
+                stderr_chunks.append(line)
+                if stream_stderr:
+                    sys.stderr.write(line)
+                    sys.stderr.flush()
+        except OSError:
+            pass
+        finally:
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
+
+    stdin_thread = threading.Thread(target=_feed_stdin, daemon=True)
+    stdout_thread = threading.Thread(target=_drain_stdout, daemon=True)
+    stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    stdin_thread.start()
+    stdout_thread.start()
+    stderr_thread.start()
+
+    try:
+        proc.wait(timeout=timeout_secs)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        stdin_thread.join(timeout=2)
+        stdout_thread.join(timeout=2)
+        stderr_thread.join(timeout=2)
+        if mode == 'apply':
+            # B1: Timed-out --apply MUST NOT be labeled unreachable/removed=[]; exit code 2!
+            return {
+                'host': host,
+                'role': str(payload.get('role', 'remote')),
+                'status': 'apply_timeout_deletions_unknown',
+                'deletions_unknown': True,
+                'exit_code': 2,
+                'error': (
+                    f'ssh apply timed out after {timeout_secs}s; remote agent may have '
+                    f'completed or still be executing deletions — inspect '
+                    f'{host}:<cache_root>/{host_agent.AUDIT_LOG_FILE} for durable per-delete records'
+                ),
+                'candidates': [],
+                'kept': [],
+                'removed': [],
+                'errors': [f'apply timeout ({timeout_secs}s): deletions unknown'],
+                'totals': _empty_host_totals(),
+            }
+        return {
+            'host': host,
+            'role': str(payload.get('role', 'remote')),
+            'status': 'unreachable',
+            'exit_code': 1,
+            'error': f'ssh timed out after {timeout_secs}s (fail closed; host not assumed idle)',
+            'candidates': [],
+            'kept': [],
+            'removed': [],
+            'errors': [f'ssh timeout ({timeout_secs}s)'],
+            'totals': _empty_host_totals(),
+        }
+
+    stdin_thread.join(timeout=5)
+    stdout_thread.join(timeout=5)
+    stderr_thread.join(timeout=5)
+    stdout_text = ''.join(stdout_chunks)
+    stderr_text = ''.join(stderr_chunks)
+    if proc.returncode == 255:
+        detail = stderr_text.strip() or 'ssh exited 255'
+        if mode == 'apply':
+            return {
+                'host': host,
+                'role': str(payload.get('role', 'remote')),
+                'status': 'apply_timeout_deletions_unknown' if 'timed out' in detail.lower() else 'unreachable',
+                'exit_code': 2 if 'timed out' in detail.lower() else 1,
+                'error': f'host unreachable via ssh during apply: {detail}',
+                'candidates': [],
+                'kept': [],
+                'removed': [],
+                'errors': [detail],
+                'totals': _empty_host_totals(),
+            }
         return {
             'host': host,
             'role': str(payload.get('role', 'remote')),
@@ -707,14 +1691,14 @@ def run_remote_host_agent(
             'totals': _empty_host_totals(),
         }
 
-    if res.returncode != 0:
-        detail = res.stderr.strip() or res.stdout.strip() or f'remote exited {res.returncode}'
+    if proc.returncode != 0:
+        detail = stderr_text.strip() or (stdout_text or '').strip() or f'remote exited {proc.returncode}'
         return {
             'host': host,
             'role': str(payload.get('role', 'remote')),
             'status': 'error',
             'exit_code': 2,
-            'error': f'remote agent failed (exit {res.returncode}): {detail}',
+            'error': f'remote agent failed (exit {proc.returncode}): {detail}',
             'candidates': [],
             'kept': [],
             'removed': [],
@@ -723,7 +1707,7 @@ def run_remote_host_agent(
         }
 
     try:
-        parsed = json.loads(res.stdout)
+        parsed = json.loads(stdout_text or '')
     except ValueError as error:
         return {
             'host': host,
@@ -757,19 +1741,27 @@ def _empty_host_totals() -> dict:
     return {
         'reclaimable_containers': 0,
         'reclaimable_paths': 0,
+        'reclaimable_build_caches': 0,
         'reclaimable_bytes': 0,
         'kept_containers': 0,
         'kept_paths': 0,
         'removed_containers': 0,
         'removed_paths': 0,
+        'removed_build_caches': 0,
         'reclaimed_bytes_allocated': 0,
         'reclaimed_bytes_df': 0,
     }
 
 
 def _skipped_exclusive_host_report(spec: HostSpec, leases: list[ExclusiveLease]) -> dict:
+    has_held = any(l.state == 'held' for l in leases)
+    has_exclusive = any(l.lease_kind == 'exclusive' for l in leases)
+    if has_exclusive:
+        skip_reason = 'exclusive_lease_held' if has_held else 'exclusive_lease_queued'
+    else:
+        skip_reason = 'serving_lease_held' if has_held else 'serving_lease_queued'
     lease_summaries = [
-        f'ticket #{l.seq} (owner={l.owner or "?"}, resources={",".join(l.resources)}'
+        f'ticket #{l.seq} ({l.state}, kind={l.lease_kind}, owner={l.owner or "?"}, resources={",".join(l.resources)}'
         + (f', task={l.task}' if l.task else '') + ')'
         for l in leases
     ]
@@ -777,11 +1769,14 @@ def _skipped_exclusive_host_report(spec: HostSpec, leases: list[ExclusiveLease])
         'host': spec.name,
         'role': spec.role,
         'status': 'skipped',
-        'skip_reason': 'exclusive_lease_held',
+        'skip_reason': skip_reason,
         'exit_code': 0,
         'ssh_invoked': False,
         'exclusive_leases': [
-            {'seq': l.seq, 'resources': list(l.resources), 'owner': l.owner, 'task': l.task, 'command': l.command}
+            {
+                'seq': l.seq, 'state': l.state, 'kind': l.lease_kind, 'resources': list(l.resources),
+                'owner': l.owner, 'task': l.task, 'command': l.command,
+            }
             for l in leases
         ],
         'error': None,
@@ -794,69 +1789,173 @@ def _skipped_exclusive_host_report(spec: HostSpec, leases: list[ExclusiveLease])
     }
 
 
-# ------------------------- Audit Logging & Formatting -------------------------
+def _lease_unavailable_host_report(spec: HostSpec, grant: LeaseGrant) -> dict:
+    if grant.status == 'error':
+        return {
+            'host': spec.name,
+            'role': spec.role,
+            'status': 'error',
+            'skip_reason': grant.skip_reason or 'lease_error',
+            'exit_code': 2,
+            'ssh_invoked': False,
+            'error': grant.detail,
+            'candidates': [],
+            'kept': [],
+            'removed': [],
+            'errors': [grant.detail],
+            'totals': _empty_host_totals(),
+        }
+    return {
+        'host': spec.name,
+        'role': spec.role,
+        'status': 'skipped',
+        'skip_reason': grant.skip_reason or 'host_lease_unavailable',
+        'exit_code': 0,
+        'ssh_invoked': False,
+        'error': None,
+        'detail': grant.detail,
+        'candidates': [],
+        'kept': [],
+        'removed': [],
+        'errors': [],
+        'totals': _empty_host_totals(),
+    }
 
 
-def _write_atomic(path: Path, data: str):
+# ------------------------- Durable Per-Host Audit & Formatting (B1) -------------------------
+
+
+def _write_atomic(path: Path, data: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f'.{path.name}.{os.getpid()}.tmp'
-    tmp.write_text(data, encoding='utf-8')
+    with open(tmp, 'w', encoding='utf-8') as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
     os.replace(tmp, path)
 
 
-def _append_audit_rows(cache_root: Path, report: dict):
-    """Append structured JSONL audit rows to ROOT/cache-gc-audit.jsonl and summary to ROOT/cache-gc.log."""
+def _append_host_audit_fsync(
+    cache_root: Path,
+    host_res: dict,
+    *,
+    ts: str,
+    run_id: str,
+    actor: str,
+    actor_source: str,
+    is_local: bool,
+    session_id: str | None = None,
+    cleanup_class: str = 'scraps',
+) -> None:
+    """Immediately append + fsync one host's apply audit rows on the coordinator (B1)."""
+    if not cache_root.is_dir():
+        return
+    audit_file = cache_root / host_agent.AUDIT_LOG_FILE
+    session_fields = {'session': session_id, 'session_id': session_id} if session_id is not None else {}
+    rows: list[dict] = []
+    # Remote hosts wrote intent+result on their own disk; mirror their host_audit_rows onto coordinator too.
+    if not is_local:
+        for hrow in (host_res.get('host_audit_rows') or ()):
+            if isinstance(hrow, dict):
+                rows.append({**session_fields, **hrow} if session_fields else hrow)
+    for item in (host_res.get('removed') or ()):
+        rows.append({
+            'timestamp_utc': ts,
+            'run_id': run_id,
+            **session_fields,
+            'event': 'gc.remove',
+            'actor': actor,
+            'actor_source': actor_source,
+            'cleanup_class': item.get('cleanup_class', cleanup_class),
+            'host': host_res['host'],
+            'kind': item.get('kind', ''),
+            'target': item.get('target', ''),
+            'bytes': int(item.get('bytes', 0)),
+            'reason': item.get('reason', ''),
+            'result': item.get('result', 'removed'),
+        })
+    summary_row = {
+        'timestamp_utc': host_agent.utc_stamp(),
+        'run_id': run_id,
+        **session_fields,
+        'event': (
+            'gc.host_apply_timeout'
+            if host_res.get('status') == 'apply_timeout_deletions_unknown'
+            else 'gc.host_summary'
+        ),
+        'actor': actor,
+        'actor_source': actor_source,
+        'cleanup_class': cleanup_class,
+        'host': host_res['host'],
+        'status': host_res.get('status', ''),
+        'skip_reason': host_res.get('skip_reason'),
+        'deletions_unknown': bool(host_res.get('deletions_unknown', False)),
+        'totals': host_res.get('totals', {}),
+        'errors': host_res.get('errors', []),
+    }
+    rows.append(summary_row)
+    try:
+        host_agent.append_jsonl_fsync(audit_file, rows)
+    except OSError as error:
+        print(f'cache-gc: could not append audit log {audit_file}: {error}', file=sys.stderr, flush=True)
+
+
+def _append_abort_audit_fsync(
+    cache_root: Path,
+    *,
+    run_id: str,
+    actor: str,
+    actor_source: str,
+    reason: str,
+    completed_hosts: list[str],
+    pending_hosts: list[str],
+    session_id: str | None = None,
+) -> None:
+    if not cache_root.is_dir():
+        return
+    ts = host_agent.utc_stamp()
+    session_fields = {'session': session_id, 'session_id': session_id} if session_id is not None else {}
+    row = {
+        'timestamp_utc': ts,
+        'run_id': run_id,
+        **session_fields,
+        'event': 'gc.apply_aborted',
+        'actor': actor,
+        'actor_source': actor_source,
+        'reason': reason,
+        'completed_hosts': completed_hosts,
+        'pending_hosts': pending_hosts,
+    }
+    try:
+        host_agent.append_jsonl_fsync(cache_root / host_agent.AUDIT_LOG_FILE, [row])
+    except OSError as error:
+        print(f'cache-gc: could not append abort audit row: {error}', file=sys.stderr, flush=True)
+    host_agent.append_gc_log(
+        cache_root,
+        f"{ts} multihost-apply ABORTED actor={actor} completed={','.join(completed_hosts) or 'none'} "
+        f"pending={','.join(pending_hosts) or 'none'} reason={reason}",
+        do_fsync=True,
+    )
+
+
+def _append_apply_summary_log(cache_root: Path, report: dict) -> None:
     if not cache_root.is_dir():
         return
     ts = report['generated_at_utc']
     actor = report['actor']
-    audit_file = cache_root / 'cache-gc-audit.jsonl'
-    rows: list[dict] = []
-    for h in report['hosts']:
-        for item in h.get('removed', ()):
-            rows.append({
-                'timestamp_utc': ts,
-                'event': 'gc.remove',
-                'actor': actor,
-                'actor_source': report.get('actor_source', ''),
-                'host': h['host'],
-                'kind': item.get('kind', ''),
-                'target': item.get('target', ''),
-                'bytes': int(item.get('bytes', 0)),
-                'reason': item.get('reason', ''),
-                'result': item.get('result', 'removed'),
-            })
-        rows.append({
-            'timestamp_utc': ts,
-            'event': 'gc.host_summary',
-            'actor': actor,
-            'actor_source': report.get('actor_source', ''),
-            'host': h['host'],
-            'status': h.get('status', ''),
-            'skip_reason': h.get('skip_reason'),
-            'totals': h.get('totals', {}),
-            'errors': h.get('errors', []),
-        })
-    try:
-        with open(audit_file, 'a', encoding='utf-8') as stream:
-            for row in rows:
-                stream.write(json.dumps(row, sort_keys=True) + '\n')
-    except OSError as error:
-        print(f'cache-gc: could not append audit log {audit_file}: {error}', file=sys.stderr, flush=True)
-
     totals = report['totals']
+    sess = f" session={report['session']}" if report.get('session') else ''
     summary = (
-        f"{ts} multihost-apply actor={actor} hosts={','.join(report['hosts_requested'])} "
+        f"{ts} multihost-apply actor={actor}{sess} class={report.get('cleanup_class', 'scraps')} "
+        f"hosts={','.join(report['hosts_requested'])} "
         f"removed_containers={totals['removed_containers']} removed_paths={totals['removed_paths']} "
+        f"removed_build_caches={totals.get('removed_build_caches', 0)} "
         f"reclaimed_alloc={_gib(totals['reclaimed_bytes_allocated'])} reclaimed_df={_gib(totals['reclaimed_bytes_df'])} "
         f"ok={totals['hosts_ok']} skipped={totals['hosts_skipped']} "
+        f"lock_busy={totals.get('hosts_lock_busy', 0)} "
         f"unreachable={totals['hosts_unreachable']} errors={totals['hosts_error']}"
     )
-    try:
-        with open(cache_root / 'cache-gc.log', 'a', encoding='utf-8') as stream:
-            stream.write(summary + '\n')
-    except OSError as error:
-        print(f'cache-gc: could not append {cache_root / "cache-gc.log"}: {error}', file=sys.stderr, flush=True)
+    host_agent.append_gc_log(cache_root, summary, do_fsync=True)
 
 
 def _gib(value: int | float) -> str:
@@ -868,10 +1967,14 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
     lines: list[str] = []
     mode_label = 'PLAN (read-only; pass --apply to remove)' if report['mode'] == 'plan' else 'APPLY'
     lines.append(f"=== CuteAFD Multi-Host cache-gc [{mode_label}] ===")
+    sess_label = f" | session={report['session']}" if report.get('session') else ''
     lines.append(
-        f"UTC: {report['generated_at_utc']} | actor={report['actor']} | "
+        f"UTC: {report['generated_at_utc']} | actor={report['actor']}{sess_label} | "
+        f"class={report.get('cleanup_class', 'scraps')} | "
         f"older_than={report['older_than_hours']:g}h | keep_newest_placements={report['keep_newest_placements']}"
     )
+    if report.get('plan_in'):
+        lines.append(f"Reviewed plan (--plan-in): {report['plan_in']}")
     lines.append(
         f"Hosts ({len(report['hosts_requested'])}): {', '.join(report['hosts_requested'])} | "
         f"PeerSwarm DB: {report['peerswarm_db']} "
@@ -890,11 +1993,15 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
         if h.get('status') == 'skipped':
             lines.append(f"  SKIPPED ({h.get('skip_reason')}): {h.get('detail') or h.get('error') or ''}")
             continue
-        if h.get('status') in ('unreachable', 'error'):
+        if h.get('status') == 'lock_busy':
+            lines.append(f"  LOCK_BUSY ({h.get('skip_reason')}): {h.get('error') or h.get('detail') or ''}")
+            continue
+        if h.get('status') in ('unreachable', 'error', 'apply_timeout_deletions_unknown'):
             lines.append(f"  ERROR: {h.get('error')}")
             continue
         if h.get('cache_root'):
-            lines.append(f"  cache_root: {h['cache_root']}")
+            app_classes = ', '.join(h.get('applicable_classes') or ['scraps'])
+            lines.append(f"  cache_root: {h['cache_root']} | applicable_classes: [{app_classes}]")
         active_jobs = h.get('active_peerswarm_jobs') or []
         if active_jobs:
             jstr = ', '.join(f"#{j['id']}({j['name']},{j['status']})" for j in active_jobs[:6])
@@ -950,8 +2057,6 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
                         f"    [KEPT] {k['kind']:21} {k.get('rel') or k['target']}: {'; '.join(k.get('reasons', ()))}"
                     )
             else:
-                # Always show notable protected items (pins, current, active refs, non-idle containers, locks)
-                # and summarize purely grace-window items.
                 reason_counts: dict[str, int] = {}
                 notable: list[dict] = []
                 for k in kept_items:
@@ -963,8 +2068,9 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
                         r.startswith((
                             'evidence_pin', 'current_symlink_target', 'active_container_processes',
                             'active_gpu_process', 'referenced_by_', 'active_sparkinfer_revision',
-                            'referenced_by_current_placement_pmul', 'locked_', 'in_use_by_process',
-                            'hard_protected', 'invalid_current_symlink',
+                            'referenced_by_current_placement_pmul', 'locked_', 'locked by active cpu-gate',
+                            'in_use_by_process', 'live_driver_process', 'hard_protected',
+                            'invalid_current_symlink', 'crosses_filesystem_mount', 'unreadable_user_procs',
                         ))
                         for r in rs
                     ):
@@ -984,15 +2090,19 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
     if report['mode'] == 'plan':
         lines.append(
             f"hosts_ok={gt['hosts_ok']} hosts_skipped={gt['hosts_skipped']} "
+            f"hosts_lock_busy={gt.get('hosts_lock_busy', 0)} "
             f"hosts_unreachable={gt['hosts_unreachable']} hosts_error={gt['hosts_error']} | "
             f"reclaimable_containers={gt['reclaimable_containers']} reclaimable_paths={gt['reclaimable_paths']} "
+            f"reclaimable_build_caches={gt.get('reclaimable_build_caches', 0)} "
             f"reclaimable_allocated={_gib(gt['reclaimable_bytes'])}"
         )
     else:
         lines.append(
             f"hosts_ok={gt['hosts_ok']} hosts_skipped={gt['hosts_skipped']} "
+            f"hosts_lock_busy={gt.get('hosts_lock_busy', 0)} "
             f"hosts_unreachable={gt['hosts_unreachable']} hosts_error={gt['hosts_error']} | "
             f"removed_containers={gt['removed_containers']} removed_paths={gt['removed_paths']} "
+            f"removed_build_caches={gt.get('removed_build_caches', 0)} "
             f"reclaimed_allocated={_gib(gt['reclaimed_bytes_allocated'])} reclaimed_df={_gib(gt['reclaimed_bytes_df'])}"
         )
     return '\n'.join(lines) + '\n'
@@ -1010,9 +2120,14 @@ def run_multihost_gc(
     keep_newest_placements: int = DEFAULT_KEEP_NEWEST_PLACEMENTS,
     apply: bool = False,
     actor: str | None = None,
+    cleanup_class: str = 'scraps',
+    no_kache: bool = False,
+    session_id: str | None = None,
     no_placement_prune: bool = False,
     peerswarm_db: Path | None = None,
     now_utc: dt.datetime | None = None,
+    plan_in: Path | None = None,
+    plan_max_age_minutes: float = DEFAULT_PLAN_MAX_AGE_MINUTES,
     plan_out: Path | None = None,
     json_output: bool = False,
     verbose: bool = False,
@@ -1022,30 +2137,75 @@ def run_multihost_gc(
     remote_runner=None,
     local_runner=None,
     pr_commits_loader=None,
+    lease_manager=None,
+    driver_refs_loader=None,
+    systemd_refs_loader=None,
     docker_bin: str = 'docker',
     nvidia_smi_bin: str = 'nvidia-smi',
-    remote_cache_roots: dict[str, str] | None = None,
+    peerswarm_bin: str | None = None,
+    kache_bin: str | None = None,
 ) -> tuple[int, dict]:
     """Run read-only --plan (default) or explicit --apply across selected CuteAFD build hosts."""
     if older_than_hours <= 0:
         raise ConfigError('--older-than-hours must be positive')
     if keep_newest_placements < 0:
         raise ConfigError('--keep-newest must be non-negative')
+    if plan_in is not None and not apply:
+        raise ConfigError('--plan-in requires --apply')
+    if cleanup_class not in host_agent.CLEANUP_CLASSES:
+        raise ConfigError(
+            f'invalid --class {cleanup_class!r}: expected one of {", ".join(host_agent.CLEANUP_CLASSES)}'
+        )
+    validated_session = validate_session_id(session_id)
 
     actor_name, actor_source = validate_actor(actor)
     now_dt = (now_utc or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
     now_iso = now_dt.strftime('%Y-%m-%dT%H:%M:%SZ')
+    run_id = f'gc-{now_dt.strftime("%Y%m%dT%H%M%SZ")}-{os.getpid()}'
     cutoff = now_dt.timestamp() - older_than_hours * 3600.0
 
     inventory = load_cluster_inventory(config_path)
     target_hosts = resolve_hosts(inventory, hosts_spec)
     db_path = peerswarm_db if peerswarm_db is not None else (inventory.state_dir / 'work' / 'peerswarm.db')
 
+    # I8: Validate reviewed --plan-in BEFORE touching PeerSwarm/hosts!
+    reviewed_plan_by_host: dict[str, dict] | None = None
+    if plan_in is not None:
+        reviewed_plan_by_host = load_and_validate_plan_in(
+            plan_in,
+            target_hosts=target_hosts,
+            cache_root=cache_root,
+            now_dt=now_dt,
+            max_age_minutes=plan_max_age_minutes,
+            cleanup_class=cleanup_class,
+            no_kache=no_kache,
+        )
+
+    # I4 + N5: Helper to load PeerSwarm DB + optional exclusive-hosts API + live drivers + systemd user units.
+    _load_drivers = driver_refs_loader or host_agent.scan_live_driver_refs
+    _load_systemd = systemd_refs_loader or collect_systemd_user_unit_refs
+    own_job_env = (os.environ.get('PEERSWARM_JOB_ID') or '').strip()
+    own_job_ids = {int(own_job_env)} if own_job_env.isdigit() else set()
+
+    def load_full_liveness(ignore_ticket_seqs: set[int] | None = None) -> PeerswarmLiveness:
+        liv = load_peerswarm_liveness(db_path, inventory, ignore_ticket_seqs=ignore_ticket_seqs)
+        api_excl = query_peerswarm_exclusive_hosts(
+            inventory,
+            ignore_ticket_seqs=ignore_ticket_seqs,
+            ignore_job_ids=own_job_ids,
+            peerswarm_bin=peerswarm_bin,
+        )
+        if api_excl is not None:
+            _merge_exclusive_hosts_api(liv, api_excl)
+        liv.global_active_refs.extend(_load_drivers())
+        liv.global_active_refs.extend(_load_systemd())
+        return liv
+
     # Fail closed on unreadable/corrupt PeerSwarm SQLite BEFORE touching any host!
-    liveness = load_peerswarm_liveness(db_path, inventory)
+    liveness = load_full_liveness()
 
     # Validate coordinator evidence-pins.json BEFORE touching any host!
-    host_agent._real.cache_clear()
+    host_agent.real.cache_clear()
     coordinator_pin_entries = host_agent.load_host_pins(cache_root, now_dt, [])
     coordinator_pins_payload = [
         {
@@ -1077,118 +2237,349 @@ def run_multihost_gc(
         loader = pr_commits_loader or query_open_pr_commits
         open_pr_commits = loader()
 
-    exec_local = local_runner or host_agent.run_host_agent
+    if local_runner is not None:
+        exec_local = lambda p, _timeout: local_runner(p)
+    else:
+        exec_local = lambda p, timeout: run_local_host_agent_subprocess(
+            p,
+            timeout_secs=timeout,
+            stream_stderr=(p.get('mode') == 'apply' and not json_output),
+        )
     exec_remote = remote_runner or (
         lambda h, p, timeout: run_remote_host_agent(
-            h, p, timeout_secs=timeout, connect_timeout_secs=ssh_connect_timeout,
+            h, p,
+            timeout_secs=timeout,
+            connect_timeout_secs=ssh_connect_timeout,
+            stream_stderr=(p.get('mode') == 'apply' and not json_output),
         )
     )
-    remote_roots = remote_cache_roots or {}
 
-    def build_host_payload(spec: HostSpec, mode: str, cur_liveness: PeerswarmLiveness,
-                           *, approved_cids=None, approved_paths=None) -> dict:
+    def _acquire_lease(spec: HostSpec, *, mode: str, max_run_secs: int):
+        lock_name = inventory.host_shared_lock.get(spec.name, '')
+        wait_secs = PRESSURE_CHECK_WAIT_SECS if lock_name in inventory.pressure_checked_resources else 0
+        if lease_manager is not None:
+            return lease_manager(spec, lock_name, mode=mode, actor=actor_name, max_run_secs=max_run_secs)
+        return acquire_peerswarm_host_lease(
+            inventory, spec, lock_name,
+            mode=mode, actor=actor_name, max_run_secs=max_run_secs,
+            wait_secs=wait_secs,
+            peerswarm_bin=peerswarm_bin,
+        )
+
+    def _build_cache_host_block_reasons(spec: HostSpec, cur_liveness: PeerswarmLiveness) -> list[str]:
+        reasons: list[str] = []
+        for job in cur_liveness.active_jobs_by_host.get(spec.name, ()):
+            reasons.append(f"active_host_job:#{job['id']}({job['name']},{job['status']})")
+        for ticket in cur_liveness.active_tickets_by_host.get(spec.name, ()):
+            res_list = ticket.get('resources') or []
+            blocking = [
+                r for r in res_list
+                if (r in BUILD_CACHE_BLOCKING_RESOURCES or r.endswith('-build'))
+                and spec.name in inventory.resource_hosts.get(r, [])
+            ]
+            if blocking:
+                reasons.append(
+                    f"active_build_lock:#{ticket['seq']}({ticket['state']},res={','.join(blocking)})"
+                )
+        return reasons
+
+    def build_host_payload(
+        spec: HostSpec,
+        mode: str,
+        cur_liveness: PeerswarmLiveness,
+        *,
+        approved_cids=None,
+        approved_paths=None,
+        approved_inodes=None,
+        expected_cache_root=None,
+    ) -> dict:
         refs = list(cur_liveness.global_active_refs) + list(cur_liveness.active_refs_by_host.get(spec.name, ()))
-        host_cache_root = str(cache_root) if spec.is_local else remote_roots.get(spec.name)
+        host_cache_root = str(cache_root) if spec.is_local else None
+        bc_blocks = (
+            _build_cache_host_block_reasons(spec, cur_liveness)
+            if cleanup_class in ('build-caches', 'all')
+            else []
+        )
         return {
             'host': spec.name,
             'role': spec.role,
             'mode': mode,
+            'cleanup_class': cleanup_class,
+            'no_kache': no_kache,
+            'actor': actor_name,
+            'actor_source': actor_source,
+            'run_id': run_id,
+            'session': validated_session,
+            'session_id': validated_session,
             'now_utc': now_iso,
             'older_than_hours': older_than_hours,
             'keep_newest_placements': keep_newest_placements,
             'no_placement_prune': no_placement_prune,
             'cache_root': host_cache_root,
+            'work_gc_lock_path': str(inventory.state_dir / 'work' / 'gc.lock') if spec.is_local else None,
+            'expected_cache_root': expected_cache_root,
             'coordinator_pins': coordinator_pins_payload,
             'recent_wip_instances': sorted(recent_wip_instances),
             'active_wip_instances': sorted(active_wip_instances),
             'wip_slots_map': wip_slots_map,
             'active_refs': refs,
+            'build_cache_host_block_reasons': bc_blocks,
             'active_sparkinfer_revs': sorted(active_sparkinfer_revs),
             'current_pmul_shas': current_pmul_shas,
             'open_pr_commits': open_pr_commits,
             'approved_container_ids': approved_cids,
             'approved_paths': approved_paths,
+            'approved_inodes': approved_inodes or {},
+            'require_docker': True,
             'docker_bin': docker_bin,
             'nvidia_smi_bin': nvidia_smi_bin,
+            'kache_bin': kache_bin,
         }
 
-    # Phase 1: Plan across all non-exclusive hosts (concurrently across independent hosts, preserving order).
+    # -------------------- PLAN PHASE (skipped when --apply --plan-in supplies reviewed targets) --------------------
     planned_by_idx: dict[int, dict] = {}
-    to_plan: list[tuple[int, HostSpec, dict]] = []
-    for idx, spec in enumerate(target_hosts):
-        # Strict #580/#584 fail-closed guard: DO NOT even SSH or inspect an exclusively leased host!
-        excl = liveness.exclusive_hosts.get(spec.name)
-        if excl:
-            planned_by_idx[idx] = _skipped_exclusive_host_report(spec, excl)
-            continue
-        to_plan.append((idx, spec, build_host_payload(spec, 'plan', liveness)))
+    if reviewed_plan_by_host is None:
+        # Group non-exclusive hosts by shared PeerSwarm lock so hosts sharing one lock (e.g. sparks)
+        # run sequentially without self-contention while distinct locks run concurrently (I7).
+        groups_by_lock: dict[str, list[tuple[int, HostSpec]]] = {}
+        for idx, spec in enumerate(target_hosts):
+            excl = liveness.exclusive_hosts.get(spec.name)
+            if excl:
+                planned_by_idx[idx] = _skipped_exclusive_host_report(spec, excl)
+                continue
+            lock_key = inventory.host_shared_lock.get(spec.name, f'__unmapped_{spec.name}')
+            groups_by_lock.setdefault(lock_key, []).append((idx, spec))
 
-    def _run_plan_one(item: tuple[int, HostSpec, dict]) -> tuple[int, dict]:
-        idx, spec, payload = item
-        if spec.is_local:
-            res = exec_local(payload)
+        def _run_plan_group(group: list[tuple[int, HostSpec]]) -> list[tuple[int, dict]]:
+            results: list[tuple[int, dict]] = []
+            for idx, spec in group:
+                with _acquire_lease(spec, mode='plan', max_run_secs=plan_timeout) as grant:
+                    if not grant.acquired:
+                        results.append((idx, _lease_unavailable_host_report(spec, grant)))
+                        continue
+                    # Re-check PeerSwarm DB right AFTER acquiring shared lease (closes cross-resource race!).
+                    own_seq = {grant.ticket_seq} if grant.ticket_seq is not None else None
+                    post_liv = load_full_liveness(ignore_ticket_seqs=own_seq)
+                    post_excl = post_liv.exclusive_hosts.get(spec.name)
+                    if post_excl:
+                        results.append((idx, _skipped_exclusive_host_report(spec, post_excl)))
+                        continue
+                    payload = build_host_payload(spec, 'plan', post_liv)
+                    if spec.is_local:
+                        res = exec_local(payload, plan_timeout)
+                    else:
+                        res = exec_remote(spec.name, payload, plan_timeout)
+                    res['active_peerswarm_jobs'] = post_liv.active_jobs_by_host.get(spec.name, [])
+                    res['host_lease'] = {'lock': grant.lock, 'ticket_seq': grant.ticket_seq}
+                    results.append((idx, res))
+            return results
+
+        if len(groups_by_lock) <= 1:
+            for grp in groups_by_lock.values():
+                for idx, res in _run_plan_group(grp):
+                    planned_by_idx[idx] = res
         else:
-            res = exec_remote(spec.name, payload, plan_timeout)
-        res['active_peerswarm_jobs'] = liveness.active_jobs_by_host.get(spec.name, [])
-        return idx, res
+            with ThreadPoolExecutor(max_workers=min(len(groups_by_lock), 6)) as pool:
+                for grp_results in pool.map(_run_plan_group, list(groups_by_lock.values())):
+                    for idx, res in grp_results:
+                        planned_by_idx[idx] = res
 
-    if len(to_plan) <= 1:
-        for item in to_plan:
-            idx, res = _run_plan_one(item)
-            planned_by_idx[idx] = res
-    else:
-        with ThreadPoolExecutor(max_workers=min(len(to_plan), 6)) as pool:
-            for idx, res in pool.map(_run_plan_one, to_plan):
-                planned_by_idx[idx] = res
-
+    # -------------------- APPLY PHASE (SEQUENTIAL PER HOST, IMMEDIATE FSYNCED AUDIT, SIGNAL SAFE) --------------------
     host_results: list[dict] = []
-    for idx, spec in enumerate(target_hosts):
-        plan_res = planned_by_idx[idx]
-        if not apply or plan_res.get('status') != 'ok':
-            host_results.append(plan_res)
-            continue
+    if not apply:
+        for idx in range(len(target_hosts)):
+            host_results.append(planned_by_idx[idx])
+    else:
+        completed_hosts: list[str] = []
+        prev_sigterm = None
+        installed_sigterm = False
+        if threading.current_thread() is threading.main_thread():
+            def _handle_sigterm(_signum, _frame):
+                raise KeyboardInterrupt('received SIGTERM during --apply')
+            prev_sigterm = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGTERM, _handle_sigterm)
+            installed_sigterm = True
+        try:
+            for idx, spec in enumerate(target_hosts):
+                if reviewed_plan_by_host is not None:
+                    rev = reviewed_plan_by_host[spec.name]
+                    if rev['status'] != 'ok':
+                        res = {
+                            'host': spec.name,
+                            'role': spec.role,
+                            'status': 'skipped',
+                            'skip_reason': f'reviewed_plan_host_not_ok:{rev["status"]}',
+                            'exit_code': 0,
+                            'ssh_invoked': False,
+                            'detail': f'host status in reviewed plan was {rev["status"]!r}; skipping apply',
+                            'candidates': [], 'kept': [], 'removed': [], 'errors': [],
+                            'totals': _empty_host_totals(),
+                        }
+                        host_results.append(res)
+                        _append_host_audit_fsync(
+                            cache_root, res, ts=now_iso, run_id=run_id,
+                            actor=actor_name, actor_source=actor_source, is_local=spec.is_local,
+                            session_id=validated_session, cleanup_class=cleanup_class,
+                        )
+                        completed_hosts.append(spec.name)
+                        continue
+                    approved_cids = rev['approved_cids']
+                    approved_paths = rev['approved_paths']
+                    approved_inodes = rev['approved_inodes']
+                    expected_cr = rev['cache_root']
+                    if not approved_cids and not approved_paths:
+                        res = {
+                            **rev['plan_entry'],
+                            'removed': [],
+                            'candidates': [],
+                        }
+                        host_results.append(res)
+                        _append_host_audit_fsync(
+                            cache_root, res, ts=now_iso, run_id=run_id,
+                            actor=actor_name, actor_source=actor_source, is_local=spec.is_local,
+                            session_id=validated_session, cleanup_class=cleanup_class,
+                        )
+                        completed_hosts.append(spec.name)
+                        continue
+                else:
+                    plan_res = planned_by_idx[idx]
+                    if plan_res.get('status') != 'ok':
+                        host_results.append(plan_res)
+                        _append_host_audit_fsync(
+                            cache_root, plan_res, ts=now_iso, run_id=run_id,
+                            actor=actor_name, actor_source=actor_source, is_local=spec.is_local,
+                            session_id=validated_session, cleanup_class=cleanup_class,
+                        )
+                        completed_hosts.append(spec.name)
+                        continue
+                    plan_cands = plan_res.get('candidates') or []
+                    if not plan_cands:
+                        res = {**plan_res, 'removed': []}
+                        host_results.append(res)
+                        _append_host_audit_fsync(
+                            cache_root, res, ts=now_iso, run_id=run_id,
+                            actor=actor_name, actor_source=actor_source, is_local=spec.is_local,
+                            session_id=validated_session, cleanup_class=cleanup_class,
+                        )
+                        completed_hosts.append(spec.name)
+                        continue
+                    approved_cids = [c['id'] for c in plan_cands if c.get('kind') == 'wip_container' and c.get('id')]
+                    approved_paths = [c['target'] for c in plan_cands if c.get('kind') != 'wip_container' and c.get('target')]
+                    approved_inodes = {
+                        c['target']: [int(c['inode']['dev']), int(c['inode']['ino'])]
+                        for c in plan_cands
+                        if c.get('kind') != 'wip_container' and c.get('target') and isinstance(c.get('inode'), dict)
+                    }
+                    expected_cr = plan_res.get('cache_root')
 
-        # In --apply mode: only remove what --plan selected, and RE-CHECK PeerSwarm SQLite
-        # (including exclusive leases!) immediately before applying to this host!
-        plan_cands = plan_res.get('candidates') or []
-        if not plan_cands:
-            host_results.append({
-                **plan_res,
-                'removed': [],
-            })
-            continue
+                # Re-check PeerSwarm DB BEFORE acquiring shared host lease!
+                pre_liveness = load_full_liveness()
+                pre_excl = pre_liveness.exclusive_hosts.get(spec.name)
+                if pre_excl:
+                    res = _skipped_exclusive_host_report(spec, pre_excl)
+                    host_results.append(res)
+                    _append_host_audit_fsync(
+                        cache_root, res, ts=now_iso, run_id=run_id,
+                        actor=actor_name, actor_source=actor_source, is_local=spec.is_local,
+                        session_id=validated_session, cleanup_class=cleanup_class,
+                    )
+                    completed_hosts.append(spec.name)
+                    continue
 
-        fresh_liveness = load_peerswarm_liveness(db_path, inventory)
-        fresh_excl = fresh_liveness.exclusive_hosts.get(spec.name)
-        if fresh_excl:
-            host_results.append(_skipped_exclusive_host_report(spec, fresh_excl))
-            continue
+                # Acquire shared PeerSwarm host lease (--wait 0) for the entire apply session on this host (I7).
+                with _acquire_lease(spec, mode='apply', max_run_secs=apply_timeout) as grant:
+                    if not grant.acquired:
+                        res = _lease_unavailable_host_report(spec, grant)
+                        host_results.append(res)
+                        _append_host_audit_fsync(
+                            cache_root, res, ts=now_iso, run_id=run_id,
+                            actor=actor_name, actor_source=actor_source, is_local=spec.is_local,
+                            session_id=validated_session, cleanup_class=cleanup_class,
+                        )
+                        completed_hosts.append(spec.name)
+                        continue
 
-        approved_cids = [c['id'] for c in plan_cands if c.get('kind') == 'wip_container' and c.get('id')]
-        approved_paths = [c['target'] for c in plan_cands if c.get('kind') != 'wip_container' and c.get('target')]
-        apply_payload = build_host_payload(
-            spec, 'apply', fresh_liveness,
-            approved_cids=approved_cids,
-            approved_paths=approved_paths,
-        )
-        if spec.is_local:
-            apply_res = exec_local(apply_payload)
-        else:
-            apply_res = exec_remote(spec.name, apply_payload, apply_timeout)
-        apply_res['active_peerswarm_jobs'] = fresh_liveness.active_jobs_by_host.get(spec.name, [])
-        host_results.append(apply_res)
+                    # Re-check PeerSwarm DB & wip-slots AFTER acquiring lease (closes cross-resource race!).
+                    own_seq = {grant.ticket_seq} if grant.ticket_seq is not None else None
+                    fresh_liveness = load_full_liveness(ignore_ticket_seqs=own_seq)
+                    fresh_excl = fresh_liveness.exclusive_hosts.get(spec.name)
+                    if fresh_excl:
+                        res = _skipped_exclusive_host_report(spec, fresh_excl)
+                        host_results.append(res)
+                        _append_host_audit_fsync(
+                            cache_root, res, ts=now_iso, run_id=run_id,
+                            actor=actor_name, actor_source=actor_source, is_local=spec.is_local,
+                            session_id=validated_session, cleanup_class=cleanup_class,
+                        )
+                        completed_hosts.append(spec.name)
+                        continue
+
+                    # Refresh wip-slots with live drivers right before apply on this host.
+                    fresh_all_refs = list(fresh_liveness.global_active_refs)
+                    for h_refs in fresh_liveness.active_refs_by_host.values():
+                        fresh_all_refs.extend(h_refs)
+                    wip_slots_map, recent_wip_instances, active_wip_instances = _load_wip_slots_state(
+                        cache_root, cutoff, fresh_all_refs, coordinator_pins_payload,
+                    )
+
+                    apply_payload = build_host_payload(
+                        spec, 'apply', fresh_liveness,
+                        approved_cids=approved_cids,
+                        approved_paths=approved_paths,
+                        approved_inodes=approved_inodes,
+                        expected_cache_root=expected_cr,
+                    )
+                    if not json_output:
+                        host_agent.log(
+                            f'[apply] host={spec.name} starting '
+                            f'(approved_containers={len(approved_cids)}, approved_paths={len(approved_paths)}, '
+                            f'lock={grant.lock}, timeout={apply_timeout}s)'
+                        )
+                    if spec.is_local:
+                        apply_res = exec_local(apply_payload, apply_timeout)
+                    else:
+                        apply_res = exec_remote(spec.name, apply_payload, apply_timeout)
+                    apply_res['active_peerswarm_jobs'] = fresh_liveness.active_jobs_by_host.get(spec.name, [])
+                    apply_res['host_lease'] = {'lock': grant.lock, 'ticket_seq': grant.ticket_seq}
+                    host_results.append(apply_res)
+                    # B1: Immediately flush + fsync this host's audit rows BEFORE moving to the next host!
+                    _append_host_audit_fsync(
+                        cache_root, apply_res, ts=now_iso, run_id=run_id,
+                        actor=actor_name, actor_source=actor_source, is_local=spec.is_local,
+                        session_id=validated_session, cleanup_class=cleanup_class,
+                    )
+                    completed_hosts.append(spec.name)
+        except (KeyboardInterrupt, LivenessError, host_agent.PinError, OSError) as exc:
+            pending_hosts = [s.name for s in target_hosts if s.name not in completed_hosts]
+            _append_abort_audit_fsync(
+                cache_root,
+                run_id=run_id,
+                actor=actor_name,
+                actor_source=actor_source,
+                reason=f'{type(exc).__name__}: {exc}',
+                completed_hosts=completed_hosts,
+                pending_hosts=pending_hosts,
+                session_id=validated_session,
+            )
+            raise
+        finally:
+            if installed_sigterm and prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
 
     # Aggregate cluster totals & fail-closed exit code.
     totals = {
         'hosts_ok': 0,
         'hosts_skipped': 0,
+        'hosts_lock_busy': 0,
         'hosts_unreachable': 0,
         'hosts_error': 0,
         'reclaimable_containers': 0,
         'reclaimable_paths': 0,
+        'reclaimable_build_caches': 0,
         'reclaimable_bytes': 0,
         'removed_containers': 0,
         'removed_paths': 0,
+        'removed_build_caches': 0,
         'reclaimed_bytes_allocated': 0,
         'reclaimed_bytes_df': 0,
     }
@@ -1200,12 +2591,17 @@ def run_multihost_gc(
             totals['hosts_ok'] += 1
         elif st == 'skipped':
             totals['hosts_skipped'] += 1
+        elif st == 'lock_busy':
+            totals['hosts_lock_busy'] += 1
         elif st == 'unreachable':
             totals['hosts_unreachable'] += 1
             worst_exit = max(worst_exit, 1)
         elif st == 'partial_error':
             totals['hosts_error'] += 1
             worst_exit = max(worst_exit, 1)
+        elif st == 'apply_timeout_deletions_unknown':
+            totals['hosts_error'] += 1
+            worst_exit = max(worst_exit, 2)
         else:
             totals['hosts_error'] += 1
             worst_exit = max(worst_exit, 2 if ec >= 2 else 1)
@@ -1217,20 +2613,29 @@ def run_multihost_gc(
         ht = h.get('totals') or {}
         totals['reclaimable_containers'] += int(ht.get('reclaimable_containers', 0))
         totals['reclaimable_paths'] += int(ht.get('reclaimable_paths', 0))
+        totals['reclaimable_build_caches'] += int(ht.get('reclaimable_build_caches', 0))
         totals['reclaimable_bytes'] += int(ht.get('reclaimable_bytes', 0))
         totals['removed_containers'] += int(ht.get('removed_containers', 0))
         totals['removed_paths'] += int(ht.get('removed_paths', 0))
+        totals['removed_build_caches'] += int(ht.get('removed_build_caches', 0))
         totals['reclaimed_bytes_allocated'] += int(ht.get('reclaimed_bytes_allocated', 0))
         totals['reclaimed_bytes_df'] += int(ht.get('reclaimed_bytes_df', 0))
 
     report = {
         'schema': 1,
         'mode': 'apply' if apply else 'plan',
+        'cleanup_class': cleanup_class,
+        'class': cleanup_class,
+        'no_kache': no_kache,
+        'run_id': run_id,
+        'session': validated_session,
+        'session_id': validated_session,
         'generated_at_utc': now_iso,
         'actor': actor_name,
         'actor_source': actor_source,
         'older_than_hours': older_than_hours,
         'keep_newest_placements': keep_newest_placements,
+        'plan_in': str(plan_in) if plan_in is not None else None,
         'hosts_requested': [s.name for s in target_hosts],
         'peerswarm_db': str(db_path.resolve()),
         'coordinator_pins_active': len(coordinator_pins_payload),
@@ -1248,7 +2653,7 @@ def run_multihost_gc(
         _write_atomic(plan_out, json.dumps(report, indent=2) + '\n')
 
     if apply:
-        _append_audit_rows(cache_root, report)
+        _append_apply_summary_log(cache_root, report)
 
     if json_output:
         print(json.dumps(report, indent=2))

@@ -1,26 +1,48 @@
 #!/usr/bin/env python3
-"""Self-contained per-host GC probe/apply agent for scripts/dev/cache-gc.
+"""Self-contained per-host GC engine and single source of truth for scripts/dev/cache-gc.
 
-Runs either directly in-process on the coordinator host (raptor) or remotely over
+Runs either directly in-process (both single-host ``scripts/dev/cache-gc`` and
+multi-host coordinator host ``raptor``) or remotely over
 ``ssh -T -o BatchMode=yes ... -- <host> python3 -c ...`` using only the Python
 standard library so remote hosts need no synchronized CuteAFD checkout.
 
+Single-source-of-truth guarantees:
+- Pin loading/validation (``load_pin_manifest`` / ``load_host_pins``), containment,
+  ``O_DIRECTORY | O_NOFOLLOW`` descriptor-bound scanning & removal (with ``st_dev``
+  mount-boundary enforcement), ``cpu-gate`` ``flock`` acquisition
+  (``create_if_missing=True`` + parent mtime compensation), empty ``wip-run``
+  pruning, ``/proc`` liveness + live driver process extraction, ``/proc/locks``,
+  and Docker inspection all live here and are shared verbatim by single-host and
+  multi-host modes.
+
 Fail-closed guarantees:
 - Read-only in ``mode == "plan"``: zero Docker mutations, zero filesystem writes.
+- Expected-docker hosts fail closed when the ``docker`` CLI is absent or errors.
 - Never removes live serving containers (non-WIP ``cuteafd-coordinator-*`` /
   ``cuteafd-spark-expert-*``) or any WIP container with non-idle ``docker top``
-  processes or active GPU compute PIDs.
+  processes, active GPU compute PIDs, or active host/coordinator driver processes
+  (``wip-cards.py``, ``build-process.py``, ``wip.sh``, ``run.sh``).
 - Never removes ``placement-inputs/current`` or ``v4-placement-inputs/current``
   symlink targets (resolved via ``realpath`` on this host), ``by-key/*`` targets,
   ``rollout-backups/``, ``kache/``, shared stores, or active ``evidence-pins.json``
-  entries (both coordinator pins and host-local pins).
+  entries (both coordinator pins and host-local pins). Unreadable/malformed
+  ``current/INPUTS.json`` fails closed (``LivenessError``).
 - ``pmul399-*`` is NOT blanket-excluded: it is protected through standard active
   ``evidence-pins.json`` entries, active PeerSwarm jobs/leases, current/in-flight
   SparkInfer revision or ``pmul_aot_inputs`` sha256 references, and the grace
   window, so expired unreferenced packets can be reclaimed cleanly.
-- In ``mode == "apply"``, removes verified-idle WIP containers first, then
-  re-queries Docker mounts and re-validates pins, flocks, mtime, and inodes
-  via ``O_DIRECTORY | O_NOFOLLOW`` descriptors before every filesystem removal.
+- In ``mode == "apply"``:
+  - Appends and ``os.fsync()``s a ``gc.delete_intent`` JSONL row to
+    ``<cache_root>/cache-gc-audit.jsonl`` BEFORE every container stop/rm and
+    every path deletion (failing closed if intent durability fails), and
+    immediately appends + ``os.fsync()``s a ``gc.delete_result`` row after.
+  - Phase 1 uses one full inspect + ``/proc`` pass per batch and cheap targeted
+    per-container re-verification (``docker inspect <64hex>`` + ``docker top`` +
+    targeted ``/proc`` check) before ``docker stop`` / ``docker rm -v``.
+  - Phase 2 re-queries live Docker mounts, performs a candidate-scoped ``/proc``
+    check, re-validates pins, placement symlinks, ``cpu-gate`` flocks
+    (``create_if_missing=True`` + parent mtime compensation), mtime, ``st_dev``,
+    and reviewed-plan inodes right before every descriptor-bound removal.
 """
 from __future__ import annotations
 
@@ -33,6 +55,7 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import platform
 import re
 import shutil
 import stat
@@ -40,15 +63,23 @@ import subprocess
 import sys
 import time
 
+DEFAULT_DAYS = 1.0
 REMOTE_CACHE_REL = 'Developer/cuteafd/peerswarm.state/caches'
+AUDIT_LOG_FILE = 'cache-gc-audit.jsonl'
 
 WIP_CONTAINER_RE = re.compile(
     r'^cuteafd-(coordinator|spark-expert)-wip(?:-([A-Za-z0-9][A-Za-z0-9._-]*))?$'
+)
+WIP_CONTAINER_SEARCH_RE = re.compile(
+    r'(?<![A-Za-z0-9._-])(cuteafd-(?:coordinator|spark-expert)-wip(?:-([A-Za-z0-9][A-Za-z0-9._-]*))?)(?![A-Za-z0-9._-])'
 )
 SERVING_CONTAINER_RE = re.compile(r'^cuteafd-(coordinator|spark-expert)-')
 WIP_HELPER_RE = re.compile(r'^kache-helper-[A-Za-z0-9][A-Za-z0-9._-]*$')
 SLEEP_INF_RE = re.compile(r'^(?:/(?:usr/)?bin/)?sleep\s+(?:infinity|inf)$')
 INIT_SHIM_COMMS = frozenset({'docker-init', 'tini', 'dumb-init'})
+HEX64_RE = re.compile(r'^[0-9a-fA-F]{64}$')
+
+PROTECTED_BUILDS = frozenset({'compiler-cache', 'codex-runs'})
 
 SHARED_CACHE_STORES = frozenset({
     'kache',
@@ -104,9 +135,13 @@ HARD_PROTECTED_NAMES = frozenset({'rollout-backups', 'kache'})
 PLACEMENT_STORES = ('placement-inputs', 'v4-placement-inputs')
 PLACEMENT_LINK_DIRS = ('', 'by-key')
 TARGET_CONTAINERS = ('targets', 'cargo-targets', 'cargo-target')
+MULTIHOST_ALLOWED_TOP_DIRS = frozenset({'builds', 'wip-run', 'targets', 'cargo-targets', 'cargo-target', 'tmp'})
+CLEANUP_CLASSES = ('scraps', 'build-caches', 'all')
+BUILD_CACHE_DIR_NAMES = ('sccache', 'jit', 'cargo-home', 'cargo-home-x86_64', 'export-cache')
 LAYOUT_CHILDREN = ('bin', 'lib', 'share')
 
 CPU_GATE_TASK_LOCK = '.cpu-gate.lock'
+WIP_BUILD_LOCK = '.build.lock'
 CPU_GATE_SCRATCH = ('tmp', 'target-cpu-gate', 'target-cpu-gate-*')
 CPU_GATE_PRIMARY_TARGETS = frozenset((
     'target-cpu-gate-kache',
@@ -136,6 +171,8 @@ PIN_GRACE_DAYS = 7
 
 RECORDED_JSON_MAX_BYTES = 64 << 20
 RECORDED_JSON_MAX_DEPTH = 4
+PMUL_MANIFEST_NAMES = frozenset({'manifest.json', 'PROGRAMS.json'})
+_HEX_TOKEN_RE = re.compile(r'(?<![0-9a-f])[0-9a-f]{8,40}(?![0-9a-f])')
 
 _O_PATH = getattr(os, 'O_PATH', 0)
 _O_CLOEXEC = getattr(os, 'O_CLOEXEC', 0)
@@ -146,13 +183,139 @@ _LOCK_OPEN_FLAGS = os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW | _O_CLOEXEC
 _LOCK_OPEN_RDONLY_FLAGS = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | _O_CLOEXEC
 _LOCK_CREATE_FLAGS = os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW | _O_CLOEXEC
 
+_DRIVER_FLAGS = frozenset({'--wip', '--slot', '--wip-instance', '--instance', '--container', '--task'})
+_DRIVER_ENV_STRICT = frozenset({
+    'WIP_INSTANCE', 'WIP_SLOT', 'WIP_ROOT',
+    'CUTEAFD_WIP_INSTANCE', 'CUTEAFD_WIP_SLOT', 'CUTEAFD_WIP_ROOT',
+})
+_DRIVER_HINTS = (
+    'wip-cards', 'build-process', 'wip.sh', 'run.sh', 'golden-run',
+    'cuteafd', 'peerswarm', 'docker', 'release-common',
+)
+_WIP_PATH_SEGMENT_RE = re.compile(
+    r'/(?:builds/wip-([A-Za-z0-9][A-Za-z0-9._-]*)|wip-run/([A-Za-z0-9][A-Za-z0-9._-]*)|kache-helper-([A-Za-z0-9][A-Za-z0-9._-]*))(?:/|$)'
+)
+_SSHD_SESSION_RE = re.compile(
+    rb'sshd(?:-session)?:\s+[^@\s]+(?:@(?:notty|pts/[0-9]+)|\s+\[(?:priv|net|accepted)\])'
+)
+_DOCKER_CGROUP_RE = re.compile(r'/(?:docker-[0-9a-f]{64}\.scope|docker/[0-9a-f]{64})')
+REASON_KEY_RE = re.compile(r'^[a-z][a-z0-9_]{0,63}$')
+_NON_KEY_CHAR_RE = re.compile(r'[^a-z0-9_]+')
+
+
+def _reason_to_key(reason: str) -> str:
+    """Normalize any human-readable kept reason string to snake_case ASCII matching ^[a-z][a-z0-9_]{0,63}$."""
+    raw = str(reason or '').strip()
+    if not raw:
+        return 'unknown_reason'
+    low = raw.lower()
+    if low.startswith('rechecked:'):
+        inner = _reason_to_key(raw[len('rechecked:'):])
+        key = f'rechecked_{inner}'[:64].rstrip('_')
+        return key if REASON_KEY_RE.fullmatch(key) else 'rechecked_protected'
+    if low.startswith('locked by active cpu-gate'):
+        return 'locked_by_active_cpu_gate'
+    if low.startswith('locked by active wip build'):
+        return 'locked_by_active_wip_build'
+    if low.startswith('reused by active '):
+        return 'reused_during_delete'
+    if low.startswith('directory owned by uid '):
+        return 'directory_not_writable'
+    if low.startswith('refusing symlink'):
+        return 'refusing_symlink'
+    if low.startswith('cannot open lock file') or low.startswith('cannot create lock file') or low.startswith('cannot probe lock file') or low.startswith('cannot lock file'):
+        return 'lock_file_error'
+    if low.startswith('unreadable lock file'):
+        return 'unreadable_lock_file'
+    if low.startswith('non-regular lock file'):
+        return 'non_regular_lock_file'
+    if low.startswith('path escapes') or low.startswith('path resolves outside') or low.startswith('path is outside'):
+        return 'path_containment_refused'
+    # Take the structured token before ':' or '(' (or whitespace if a plain identifier).
+    head = raw.split(':', 1)[0].split('(', 1)[0].strip().lower()
+    key = _NON_KEY_CHAR_RE.sub('_', head).strip('_')
+    if not key:
+        key = 'unknown_reason'
+    if not key[0].isalpha():
+        key = f'r_{key}'
+    key = key[:64].rstrip('_')
+    return key if REASON_KEY_RE.fullmatch(key) else 'unknown_reason'
+
+
+def _reason_keys(reasons: list[str] | tuple[str, ...]) -> list[str]:
+    keys: list[str] = []
+    seen: set[str] = set()
+    for r in reasons:
+        k = _reason_to_key(r)
+        if k not in seen:
+            seen.add(k)
+            keys.append(k)
+    return keys
+
+
+def _attach_reason_keys(kept_items: list[dict]) -> list[dict]:
+    out: list[dict] = []
+    for item in kept_items:
+        if isinstance(item, dict):
+            reasons = list(item.get('reasons') or [])
+            out.append({**item, 'reason_keys': _reason_keys(reasons)})
+        else:
+            out.append(item)
+    return out
+
 
 class PinError(ValueError):
-    """Raised when evidence-pins.json exists but cannot be safely validated."""
+    """Raised when ROOT/evidence-pins.json exists but cannot be safely validated."""
+
+
+class LivenessError(RuntimeError):
+    """Raised when liveness/placement metadata cannot be safely read (fail closed)."""
 
 
 class _ReusedDuringDelete(Exception):
     """Raised when a concurrent cpu-gate re-entered a task dir right before final rmdir."""
+
+
+@dataclass(frozen=True)
+class EvidencePin:
+    written_path: Path
+    path: Path
+    protected_paths: tuple
+    rel: str
+    owner: str
+    expires: dt.date
+    reason: str
+    status: str  # 'active' | 'expiring_soon' | 'grace' | 'expired'
+    protection_ends_utc: str
+    protected_through_utc: str
+    exists: bool
+
+    @property
+    def protecting(self) -> bool:
+        return self.status in ('active', 'expiring_soon', 'grace')
+
+
+@dataclass(frozen=True)
+class PinManifest:
+    path: Path
+    found: bool
+    pins: tuple
+    now_utc: dt.datetime
+
+    @property
+    def active(self) -> list:
+        """All pins currently protecting evidence (active, expiring_soon, and grace)."""
+        return [pin for pin in self.pins if pin.protecting]
+
+    @property
+    def expired(self) -> list:
+        """Pins whose protection (including grace window) has ended."""
+        return [pin for pin in self.pins if not pin.protecting]
+
+    @property
+    def missing_targets(self) -> list:
+        """Protecting pins whose target path does not currently exist on disk."""
+        return [pin for pin in self.pins if pin.protecting and not pin.exists]
 
 
 @dataclass(frozen=True)
@@ -165,6 +328,25 @@ class PinEntry:
     protection_ends_utc: str
     reason: str
     source: str  # 'host' or 'coordinator'
+
+
+@dataclass
+class Candidate:
+    path: Path
+    kind: str
+    newest: float = 0.0
+    allocated: int = 0
+    inodes: set = field(default_factory=set)
+    reason: str = ''
+
+
+@dataclass
+class Environment:
+    """What protects a path: mount sources, process-referenced paths, held lock inodes, active pins."""
+    mounts: list = field(default_factory=list)
+    busy: list = field(default_factory=list)
+    held_inodes: set = field(default_factory=set)
+    pins: list = field(default_factory=list)
 
 
 @dataclass
@@ -197,37 +379,28 @@ class FsCandidate:
     newest: float = 0.0
     allocated: int = 0
     inodes: set[int] = field(default_factory=set)
+    inode_id: tuple[int, int] | None = None
     reasons: list[str] = field(default_factory=list)
     meta: dict = field(default_factory=dict)
 
 
-@functools.lru_cache(maxsize=65536)
-def _real(path: Path | str) -> Path:
-    return Path(os.path.realpath(path))
+# ------------------------- Core Time, Path, Logging & Audit Helpers -------------------------
 
 
-def _inside(path: Path, root: Path) -> bool:
-    return path == root or path.is_relative_to(root)
+def log(message: str) -> None:
+    print(f'cache-gc: {message}', file=sys.stderr, flush=True)
 
 
-def _related(a: Path, b: Path) -> bool:
-    return a == b or a.is_relative_to(b) or b.is_relative_to(a)
+def utc_now(now_utc=None) -> dt.datetime:
+    if now_utc is None:
+        return dt.datetime.now(dt.timezone.utc)
+    if now_utc.tzinfo is None:
+        raise ValueError('now_utc must be timezone-aware')
+    return now_utc.astimezone(dt.timezone.utc)
 
 
-def _same_inode(a: os.stat_result, b: os.stat_result) -> bool:
-    return a.st_dev == b.st_dev and a.st_ino == b.st_ino
-
-
-def _lstat_mode(path: Path) -> int | None:
-    try:
-        return os.lstat(path).st_mode
-    except OSError:
-        return None
-
-
-def _is_real_dir(path: Path) -> bool:
-    mode = _lstat_mode(path)
-    return mode is not None and stat.S_ISDIR(mode)
+def utc_stamp(now_utc=None) -> str:
+    return utc_now(now_utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
 def _parse_utc(raw: str | None) -> dt.datetime:
@@ -248,7 +421,6 @@ def _parse_docker_ts(raw: str | None) -> float:
     text = raw.strip()
     if not text or text.startswith('0001-01-01'):
         return 0.0
-    # Python < 3.11 or strict isoformat rejects >6 fractional digits.
     text = re.sub(r'\.(\d{6})\d+', r'.\1', text)
     if text.endswith('Z'):
         text = text[:-1] + '+00:00'
@@ -261,6 +433,147 @@ def _parse_docker_ts(raw: str | None) -> float:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=dt.timezone.utc)
     return parsed.timestamp()
+
+
+@functools.lru_cache(maxsize=65536)
+def real(path) -> Path:
+    return Path(os.path.realpath(path))
+
+
+_real = real
+
+
+def related(a: Path, b: Path) -> bool:
+    """True when a and b are the same path or one contains the other."""
+    return a == b or a.is_relative_to(b) or b.is_relative_to(a)
+
+
+_related = related
+
+
+def inside(path: Path, root: Path) -> bool:
+    return path == root or path.is_relative_to(root)
+
+
+_inside = inside
+
+
+def _same_inode(a: os.stat_result, b: os.stat_result) -> bool:
+    return a.st_dev == b.st_dev and a.st_ino == b.st_ino
+
+
+def _lstat_mode(path: Path) -> int | None:
+    try:
+        return os.lstat(path).st_mode
+    except OSError:
+        return None
+
+
+def _is_real_dir(path: Path) -> bool:
+    mode = _lstat_mode(path)
+    return mode is not None and stat.S_ISDIR(mode)
+
+
+def free_bytes(path: Path) -> int:
+    info = os.statvfs(path)
+    return int(info.f_bavail * info.f_frsize)
+
+
+def _free_bytes_safe(path: Path) -> int:
+    try:
+        return free_bytes(path)
+    except OSError:
+        return 0
+
+
+def gib(value: int | float) -> str:
+    return f'{value / (1 << 30):.1f} GiB'
+
+
+def _fsync_dir(dir_path: Path) -> None:
+    """Fsync a directory descriptor (best-effort only if filesystem rejects dir fsync)."""
+    fd = os.open(dir_path, _ROOT_OPEN_FLAGS)
+    try:
+        os.fsync(fd)
+    except OSError as error:
+        if error.errno not in (errno.EINVAL, errno.EROFS, errno.EBADF):
+            raise
+    finally:
+        os.close(fd)
+
+
+def append_jsonl_fsync(audit_path: Path, rows: list[dict], *, fsync_parent_on_create: bool = True) -> None:
+    """Append JSONL row(s) with O_APPEND | O_CREAT | O_NOFOLLOW and fsync before returning."""
+    if not rows:
+        return
+    existed = True
+    try:
+        st_pre = os.lstat(audit_path)
+        if stat.S_ISLNK(st_pre.st_mode) or not stat.S_ISREG(st_pre.st_mode):
+            raise OSError(errno.EINVAL, f'audit log is not a regular file: {audit_path}')
+    except FileNotFoundError:
+        existed = False
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | _O_CLOEXEC
+    fd = os.open(audit_path, flags, 0o644)
+    try:
+        st_fd = os.fstat(fd)
+        if not stat.S_ISREG(st_fd.st_mode):
+            raise OSError(errno.EINVAL, f'audit log fd is not a regular file: {audit_path}')
+        payload = ''.join(json.dumps(row, sort_keys=True) + '\n' for row in rows).encode('utf-8')
+        view = memoryview(payload)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError(errno.EIO, f'short write to {audit_path}')
+            written += n
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    if not existed and fsync_parent_on_create:
+        _fsync_dir(audit_path.parent)
+
+
+def append_gc_log(root: Path, line: str, *, do_fsync: bool = False) -> None:
+    """Append one summary or ABORTED line to ROOT/cache-gc.log."""
+    log_path = root / 'cache-gc.log'
+    try:
+        with open(log_path, 'a', encoding='utf-8') as stream:
+            stream.write(line + '\n')
+            stream.flush()
+            if do_fsync:
+                os.fsync(stream.fileno())
+    except OSError as error:
+        log(f'could not append to {log_path}: {error}')
+
+
+def format_aborted_summary(reason: str, *, exit_code: int = 2, deleted: int = 0, total: int = 0,
+                           deleted_allocated: int = 0, freed: int = 0, kept: int = 0, errors: int = 0,
+                           now_utc=None, prefix: str = '') -> str:
+    label = f'{prefix} ' if prefix else ''
+    return (f'{utc_stamp(now_utc)} {label}ABORTED exit={exit_code} '
+            f'deleted={deleted}/{total} deleted_allocated={deleted_allocated} B ({gib(deleted_allocated)}) '
+            f'freed={gib(freed)} (df) kept={kept} errors={errors} reason={reason}')
+
+
+def abort_run(root: Path, reason: str, *, log_fn=log, log_suffix: str = 'deleting nothing',
+              dry_run: bool = False, before: int | None = None, deleted: int = 0, total: int = 0,
+              deleted_allocated: int = 0, kept: int = 0, errors: int = 0, kept_lines=(), now_utc=None,
+              prefix: str = '', exit_code: int = 2) -> int:
+    """Shared early-abort handler across cache-gc and prune-placement-inputs."""
+    log_fn(f'{reason}; {log_suffix}')
+    for line in kept_lines:
+        print(line)
+    if not dry_run:
+        freed = (free_bytes(root) - before) if before is not None else 0
+        aborted = format_aborted_summary(
+            reason, exit_code=exit_code, deleted=deleted, total=total,
+            deleted_allocated=deleted_allocated, freed=freed, kept=kept, errors=errors,
+            now_utc=now_utc, prefix=prefix,
+        )
+        print(aborted)
+        append_gc_log(root, aborted, do_fsync=True)
+    return exit_code
 
 
 def _mentions_token(text: str, token: str) -> bool:
@@ -306,7 +619,7 @@ def _has_hard_protected_component(rel_parts: tuple[str, ...]) -> bool:
         return True
     if not rel_parts:
         return True
-    if rel_parts[0] == 'kache' or rel_parts[0] == 'kache-helper':
+    if rel_parts[0] in ('kache', 'kache-helper'):
         return True
     if rel_parts[0] == 'builds' and len(rel_parts) == 2 and rel_parts[1] in PROTECTED_BUILD_STORES:
         return True
@@ -315,7 +628,25 @@ def _has_hard_protected_component(rel_parts: tuple[str, ...]) -> bool:
     return False
 
 
-# ------------------------- Evidence Pin Loading -------------------------
+# ------------------------- Single Shared Evidence Pin Loader -------------------------
+
+
+def pin_matches(path: Path, pin: EvidencePin) -> bool:
+    """True when candidate path (lexical or resolved) matches any protected path of pin."""
+    lexical = real(path.parent) / path.name
+    target = real(path)
+    return any(related(target, protected) or related(lexical, protected)
+               for protected in pin.protected_paths)
+
+
+def pin_protection_reason(path: Path, pins) -> str:
+    """Human-readable pin protection reason for path, or '' when unprotected."""
+    for pin in pins:
+        if pin_matches(path, pin):
+            state = 'grace' if pin.status == 'grace' else 'active'
+            return (f'pinned by {pin.owner} until {pin.expires.isoformat()} '
+                    f'({state}, protected until {pin.protection_ends_utc}): {pin.reason}')
+    return ''
 
 
 def _reject_duplicate_json_keys(pairs):
@@ -362,25 +693,25 @@ def _validate_pin_path_syntax(raw_path, index: int) -> tuple[PurePosixPath, str]
     return posix, '/'.join(posix.parts)
 
 
-def _resolve_pin_paths(root: Path, posix: PurePosixPath, raw_path: str, index: int) -> tuple[Path, ...]:
+def _resolve_pin_path(root: Path, posix: PurePosixPath, raw_path: str, index: int):
     top = posix.parts[0]
     try:
-        real_root = _real(root)
-        real_top = _real(real_root / top)
+        real_root = real(root)
+        real_top = real(real_root / top)
     except OSError as error:
         raise PinError(f'pins[{index}].path cannot resolve cache root: {error}') from error
-    if not _inside(real_top, real_root) or real_top == real_root:
+    if not inside(real_top, real_root) or real_top == real_root:
         raise PinError(f'pins[{index}].path base directory {top}/ escapes cache root')
     written = real_top.joinpath(*posix.parts[1:])
-    protected: list[Path] = [written]
+    protected = [written]
     cur = real_top
     for offset, part in enumerate(posix.parts[1:], start=1):
         cur = cur / part
         try:
-            resolved_cur = _real(cur)
+            resolved_cur = real(cur)
         except OSError as error:
             raise PinError(f'pins[{index}].path cannot resolve {raw_path!r}: {error}') from error
-        if not _inside(resolved_cur, real_top) or resolved_cur == real_top:
+        if not inside(resolved_cur, real_top) or resolved_cur == real_top:
             raise PinError(f'pins[{index}].path escapes {top}/ via symlink: {raw_path!r}')
         try:
             is_link = cur.is_symlink()
@@ -392,30 +723,38 @@ def _resolve_pin_paths(root: Path, posix: PurePosixPath, raw_path: str, index: i
             if via_target not in protected:
                 protected.append(via_target)
     try:
-        resolved = _real(cur)
+        resolved = real(cur)
     except OSError as error:
         raise PinError(f'pins[{index}].path cannot resolve {raw_path!r}: {error}') from error
-    if not _inside(resolved, real_top) or resolved == real_top:
+    if not inside(resolved, real_top) or resolved == real_top:
         raise PinError(f'pins[{index}].path resolves outside {top}/: {raw_path!r}')
     if resolved not in protected:
         protected.append(resolved)
-    return tuple(protected)
+    try:
+        os.stat(written)
+        exists = True
+    except (FileNotFoundError, NotADirectoryError):
+        exists = False
+    except OSError as error:
+        raise PinError(f'pins[{index}].path cannot stat {raw_path!r}: {error}') from error
+    return written, resolved, tuple(protected), exists
 
 
-def _read_host_pin_bytes(root: Path) -> bytes | None:
+def _read_pin_manifest_bytes(root: Path):
+    """Single shared non-blocking manifest reader used by cache-gc, --check-pins, multi-host, and prune-placement-inputs."""
     pins_path = root / PINS_FILE
     try:
         os.lstat(pins_path)
     except FileNotFoundError:
-        return None
+        return pins_path, None
     except OSError as error:
         raise PinError(f'cannot stat {PINS_FILE}: {error}') from error
     try:
-        real_root = _real(root)
-        resolved_manifest = _real(pins_path)
+        real_root = real(root)
+        resolved_manifest = real(pins_path)
     except OSError as error:
         raise PinError(f'cannot resolve {PINS_FILE}: {error}') from error
-    if not _inside(resolved_manifest, real_root) or resolved_manifest == real_root:
+    if not inside(resolved_manifest, real_root) or resolved_manifest == real_root:
         raise PinError(f'{PINS_FILE} symlink escapes cache root')
     flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | _O_CLOEXEC
     try:
@@ -438,75 +777,194 @@ def _read_host_pin_bytes(root: Path) -> bytes | None:
         os.close(fd)
     if len(raw_bytes) > PIN_MAX_FILE_BYTES:
         raise PinError(f'{PINS_FILE} exceeds maximum size of {PIN_MAX_FILE_BYTES} bytes')
-    return raw_bytes
+    return pins_path, raw_bytes
+
+
+def load_pin_manifest(root, *, now_utc=None, today=None) -> PinManifest:
+    """Load and strictly validate ROOT/evidence-pins.json; return PinManifest."""
+    root = Path(root)
+    if today is not None:
+        today_utc = today
+        now_dt = (utc_now(now_utc) if now_utc is not None
+                  else dt.datetime(today.year, today.month, today.day, tzinfo=dt.timezone.utc))
+        if now_dt.date() != today_utc:
+            now_dt = dt.datetime(today.year, today.month, today.day, tzinfo=dt.timezone.utc)
+    else:
+        now_dt = utc_now(now_utc)
+        today_utc = now_dt.date()
+    pins_path, raw_bytes = _read_pin_manifest_bytes(root)
+    if raw_bytes is None:
+        return PinManifest(path=pins_path, found=False, pins=(), now_utc=now_dt)
+    try:
+        text = raw_bytes.decode('utf-8')
+        data = json.loads(text, object_pairs_hook=_reject_duplicate_json_keys)
+    except PinError:
+        raise
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError) as error:
+        raise PinError(f'cannot read/parse {PINS_FILE}: {error}') from error
+    if not isinstance(data, dict):
+        raise PinError(f'{PINS_FILE} root must be a JSON object')
+    unknown_top = set(data.keys()) - {'schema', 'pins'}
+    if unknown_top or 'schema' not in data or 'pins' not in data:
+        raise PinError(f'{PINS_FILE} must contain exactly keys "schema" and "pins"')
+    if type(data['schema']) is not int or data['schema'] != 1:
+        raise PinError(f'{PINS_FILE} unsupported schema: {data["schema"]!r} (expected 1)')
+    entries = data['pins']
+    if not isinstance(entries, list):
+        raise PinError(f'{PINS_FILE} "pins" must be a JSON array')
+    max_expires = today_utc + dt.timedelta(days=PIN_MAX_TTL_DAYS)
+    try:
+        real_root = real(root)
+    except OSError as error:
+        raise PinError(f'cannot resolve cache root: {error}') from error
+    pins = []
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            raise PinError(f'pins[{index}] must be a JSON object')
+        keys = set(entry.keys())
+        if keys != PIN_REQUIRED_KEYS:
+            missing = sorted(PIN_REQUIRED_KEYS - keys)
+            extra = sorted(keys - PIN_REQUIRED_KEYS)
+            raise PinError(f'pins[{index}] keys mismatch (missing={missing}, extra={extra})')
+        raw_expires = entry['expires']
+        if not isinstance(raw_expires, str):
+            raise PinError(f'pins[{index}].expires must be YYYY-MM-DD: {raw_expires!r}')
+        try:
+            raw_expires.encode('utf-8')
+        except UnicodeEncodeError as error:
+            raise PinError(f'pins[{index}].expires contains invalid UTF-8 surrogate characters') from error
+        if not PIN_DATE_RE.fullmatch(raw_expires):
+            raise PinError(f'pins[{index}].expires must be YYYY-MM-DD: {raw_expires!r}')
+        try:
+            expires = dt.date.fromisoformat(raw_expires)
+        except ValueError as error:
+            raise PinError(f'pins[{index}].expires is not a valid calendar date: {raw_expires!r}') from error
+        if expires > max_expires:
+            raise PinError(
+                f'pins[{index}].expires exceeds maximum TTL of {PIN_MAX_TTL_DAYS} days '
+                f'from UTC today ({today_utc.isoformat()}): {raw_expires!r} '
+                f'(max {max_expires.isoformat()}; renew with a new entry and reason when needed)'
+            )
+        grace_last_day = expires + dt.timedelta(days=PIN_GRACE_DAYS)
+        protection_end_day = grace_last_day + dt.timedelta(days=1)
+        protection_ends_utc = f'{protection_end_day.isoformat()}T00:00:00Z'
+        protected_through_utc = f'{grace_last_day.isoformat()}T23:59:59Z'
+        days_until_expiry = (expires - today_utc).days
+        if days_until_expiry > PIN_WARN_DAYS - 1:
+            status = 'active'
+        elif days_until_expiry >= 0:
+            status = 'expiring_soon'
+        elif today_utc <= grace_last_day:
+            status = 'grace'
+        else:
+            status = 'expired'
+        owner = _validate_pin_text(entry['owner'], 'owner', index)
+        reason = _validate_pin_text(entry['reason'], 'reason', index)
+        posix, rel = _validate_pin_path_syntax(entry['path'], index)
+        if status == 'expired':
+            written = real_root.joinpath(*posix.parts)
+            resolved = written
+            protected_paths = ()
+            exists = False
+        else:
+            written, resolved, protected_paths, exists = _resolve_pin_path(root, posix, entry['path'], index)
+        pins.append(EvidencePin(
+            written_path=written,
+            path=resolved,
+            protected_paths=protected_paths,
+            rel=rel,
+            owner=owner,
+            expires=expires,
+            reason=reason,
+            status=status,
+            protection_ends_utc=protection_ends_utc,
+            protected_through_utc=protected_through_utc,
+            exists=exists,
+        ))
+    return PinManifest(path=pins_path, found=True, pins=tuple(pins), now_utc=now_dt)
+
+
+def load_pins(root, today=None, *, now_utc=None):
+    """Compatibility wrapper returning (protecting_pins, expired_pins)."""
+    manifest = load_pin_manifest(root, now_utc=now_utc, today=today)
+    return manifest.active, manifest.expired
+
+
+def report_pins(manifest: PinManifest, emit=log):
+    """Log manifest status, every pin's resolved target & UTC end time, and warnings."""
+    if not manifest.found:
+        emit(f'evidence pin manifest: {manifest.path} (not found; no pins active)')
+        return
+    today_utc = manifest.now_utc.date()
+    n_active = sum(1 for p in manifest.pins if p.status == 'active')
+    n_warn = sum(1 for p in manifest.pins if p.status == 'expiring_soon')
+    n_grace = sum(1 for p in manifest.pins if p.status == 'grace')
+    n_expired = len(manifest.expired)
+    n_missing = len(manifest.missing_targets)
+    emit(f'evidence pin manifest: {manifest.path} (found; utc_now={utc_stamp(manifest.now_utc)}, '
+         f'active={n_active}, expiring_soon={n_warn}, grace={n_grace}, expired={n_expired}, '
+         f'missing_targets={n_missing})')
+    for pin in manifest.pins:
+        exists_text = 'exists' if pin.exists else 'MISSING'
+        if pin.status == 'active':
+            emit(f'evidence pin [active]: {pin.rel} (resolved={pin.path}, owner={pin.owner}, '
+                 f'expires={pin.expires.isoformat()}, protection_ends_utc={pin.protection_ends_utc}, '
+                 f'through={pin.protected_through_utc}, target={exists_text}: {pin.reason})')
+        elif pin.status == 'expiring_soon':
+            days_left = (pin.expires - today_utc).days
+            emit(f'WARNING: evidence pin [expiring_soon, {days_left}d until expiry]: {pin.rel} '
+                 f'(resolved={pin.path}, owner={pin.owner}, expires={pin.expires.isoformat()}, '
+                 f'protection_ends_utc={pin.protection_ends_utc}, through={pin.protected_through_utc}, '
+                 f'target={exists_text}: {pin.reason})')
+        elif pin.status == 'grace':
+            grace_day = (today_utc - pin.expires).days
+            emit(f'WARNING: evidence pin [grace, day {grace_day}/{PIN_GRACE_DAYS}]: {pin.rel} '
+                 f'(resolved={pin.path}, owner={pin.owner}, expires={pin.expires.isoformat()}, '
+                 f'protection_ends_utc={pin.protection_ends_utc}, through={pin.protected_through_utc}, '
+                 f'target={exists_text}: {pin.reason})')
+        else:
+            emit(f'expired evidence pin (not protecting): {pin.rel} (owner={pin.owner}, '
+                 f'expired={pin.expires.isoformat()}, protection_ended_utc={pin.protection_ends_utc}; '
+                 f'please remove expired entry from {PINS_FILE}: {pin.reason})')
+        if pin.protecting and not pin.exists:
+            emit(f'WARNING: evidence pin target does not exist on disk: {pin.rel} '
+                 f'(resolved={pin.path}, owner={pin.owner}, expires={pin.expires.isoformat()}, '
+                 f'protection_ends_utc={pin.protection_ends_utc})')
+
+
+def check_pins(root: Path, *, now_utc=None) -> int:
+    """Validate ROOT/evidence-pins.json read-only and print every pin's status."""
+    root = Path(root)
+    if not root.is_dir():
+        print(f'evidence pin manifest: {root / PINS_FILE} (cache root does not exist; no pins active)')
+        return 0
+    real.cache_clear()
+    try:
+        manifest = load_pin_manifest(root, now_utc=now_utc)
+    except (PinError, OSError) as error:
+        log(f'invalid evidence pin manifest ({root / PINS_FILE}): {error}')
+        return 2
+    report_pins(manifest, emit=print)
+    return 0
 
 
 def load_host_pins(root: Path, now_dt: dt.datetime, coordinator_pins: list[dict]) -> list[PinEntry]:
-    """Load and merge host-local evidence-pins.json with coordinator active pins."""
-    today_utc = now_dt.date()
+    """Load host-local evidence-pins.json via load_pin_manifest() and merge coordinator active pins."""
     merged: list[PinEntry] = []
-
     if root.is_dir():
-        raw_bytes = _read_host_pin_bytes(root)
-        if raw_bytes is not None:
-            try:
-                data = json.loads(raw_bytes.decode('utf-8'), object_pairs_hook=_reject_duplicate_json_keys)
-            except PinError:
-                raise
-            except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError) as error:
-                raise PinError(f'cannot parse {PINS_FILE}: {error}') from error
-            if not isinstance(data, dict):
-                raise PinError(f'{PINS_FILE} root must be a JSON object')
-            if set(data.keys()) != {'schema', 'pins'}:
-                raise PinError(f'{PINS_FILE} must contain exactly keys "schema" and "pins"')
-            if type(data['schema']) is not int or data['schema'] != 1:
-                raise PinError(f'{PINS_FILE} unsupported schema: {data["schema"]!r}')
-            entries = data['pins']
-            if not isinstance(entries, list):
-                raise PinError(f'{PINS_FILE} "pins" must be a JSON array')
-            max_expires = today_utc + dt.timedelta(days=PIN_MAX_TTL_DAYS)
-            for index, entry in enumerate(entries):
-                if not isinstance(entry, dict) or set(entry.keys()) != PIN_REQUIRED_KEYS:
-                    raise PinError(f'pins[{index}] keys mismatch')
-                raw_expires = entry['expires']
-                if not isinstance(raw_expires, str) or not PIN_DATE_RE.fullmatch(raw_expires):
-                    raise PinError(f'pins[{index}].expires must be YYYY-MM-DD: {raw_expires!r}')
-                try:
-                    expires = dt.date.fromisoformat(raw_expires)
-                except ValueError as error:
-                    raise PinError(f'pins[{index}].expires invalid date: {raw_expires!r}') from error
-                if expires > max_expires:
-                    raise PinError(f'pins[{index}].expires exceeds max TTL {PIN_MAX_TTL_DAYS}d: {raw_expires!r}')
-                grace_last = expires + dt.timedelta(days=PIN_GRACE_DAYS)
-                end_day = grace_last + dt.timedelta(days=1)
-                protection_ends_utc = f'{end_day.isoformat()}T00:00:00Z'
-                days_until = (expires - today_utc).days
-                if days_until > PIN_WARN_DAYS - 1:
-                    status = 'active'
-                elif days_until >= 0:
-                    status = 'expiring_soon'
-                elif today_utc <= grace_last:
-                    status = 'grace'
-                else:
-                    status = 'expired'
-                owner = _validate_pin_text(entry['owner'], 'owner', index)
-                reason = _validate_pin_text(entry['reason'], 'reason', index)
-                posix, rel = _validate_pin_path_syntax(entry['path'], index)
-                if status == 'expired':
-                    continue
-                protected = _resolve_pin_paths(root, posix, entry['path'], index)
-                merged.append(PinEntry(
-                    rel=rel,
-                    protected_paths=protected,
-                    owner=owner,
-                    expires=raw_expires,
-                    status=status,
-                    protection_ends_utc=protection_ends_utc,
-                    reason=reason,
-                    source='host',
-                ))
+        manifest = load_pin_manifest(root, now_utc=now_dt)
+        for pin in manifest.active:
+            merged.append(PinEntry(
+                rel=pin.rel,
+                protected_paths=tuple(pin.protected_paths),
+                owner=pin.owner,
+                expires=pin.expires.isoformat(),
+                status=pin.status,
+                protection_ends_utc=pin.protection_ends_utc,
+                reason=pin.reason,
+                source='host',
+            ))
 
-    # Propagate active coordinator pins to this host's cache root.
     seen_rels = {p.rel for p in merged}
     for idx, cp in enumerate(coordinator_pins):
         rel = cp.get('rel', '')
@@ -514,12 +972,12 @@ def load_host_pins(root: Path, now_dt: dt.datetime, coordinator_pins: list[dict]
             continue
         posix, norm_rel = _validate_pin_path_syntax(rel, idx)
         if root.is_dir():
-            protected = _resolve_pin_paths(root, posix, rel, idx)
+            _w, _r, protected, _e = _resolve_pin_path(root, posix, rel, idx)
         else:
             protected = (root.joinpath(*posix.parts),)
         merged.append(PinEntry(
             rel=norm_rel,
-            protected_paths=protected,
+            protected_paths=tuple(protected),
             owner=str(cp.get('owner', 'coordinator')),
             expires=str(cp.get('expires', '')),
             status=str(cp.get('status', 'active')),
@@ -528,15 +986,14 @@ def load_host_pins(root: Path, now_dt: dt.datetime, coordinator_pins: list[dict]
             source='coordinator',
         ))
         seen_rels.add(norm_rel)
-
     return merged
 
 
 def _pin_reason_for_path(path: Path, pins: list[PinEntry]) -> str:
-    lexical = _real(path.parent) / path.name if path.parent.exists() else path
-    target = _real(path) if path.exists() else path
+    lexical = real(path.parent) / path.name if path.parent.exists() else path
+    target = real(path) if path.exists() else path
     for pin in pins:
-        if any(_related(target, prot) or _related(lexical, prot) for prot in pin.protected_paths):
+        if any(related(target, prot) or related(lexical, prot) for prot in pin.protected_paths):
             state = 'grace' if pin.status == 'grace' else 'active'
             return (
                 f'evidence_pin ({pin.source}): pinned by {pin.owner} until {pin.expires} '
@@ -557,89 +1014,598 @@ def _pin_reason_for_rel(rel: str, pins: list[PinEntry]) -> str:
     return ''
 
 
-# ------------------------- Process, Lock, GPU, Docker Probes -------------------------
+# ------------------------- Process, Driver, Lock, GPU & Docker Probes -------------------------
 
 
-def _path_tokens(text: str):
+def path_tokens(text: str):
+    """Absolute paths in NUL/whitespace-separated text, including VAR=/a:/b lists and --opt=/a."""
     for token in text.replace('\0', ' ').split():
         for piece in token.replace('=', ':').split(':'):
             if piece.startswith('/'):
                 yield piece
 
 
-def _process_paths(root: Path, *, ignore_self_pid: bool = True) -> tuple[dict[Path, set[int]], int]:
-    """Map resolved paths under root -> set of PIDs referencing each path, plus partial count."""
-    if not root.exists():
-        return {}, 0
-    real_root = _real(root)
+def _read_proc_state_and_ppid(proc: Path) -> tuple[str, int | None]:
+    try:
+        raw = (proc / 'stat').read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return '', None
+    rparen = raw.rfind(')')
+    if rparen < 0:
+        return '', None
+    rest = raw[rparen + 2:].split()
+    state = rest[0] if rest else ''
+    ppid = int(rest[1]) if len(rest) >= 2 and rest[1].isdigit() else None
+    return state, ppid
+
+
+def _known_non_dumpable_infra_proc(
+    proc: Path,
+    comm: str,
+    argv: list[bytes],
+    proc_root: Path,
+    comm_cache: dict[int, str],
+) -> bool:
+    """Allowlist ONLY known non-dumpable user infrastructure daemons that never touch build caches."""
+    nonempty = [a for a in argv if a]
+    if comm == 'ssh-agent' and nonempty:
+        if nonempty[:2] in ([b'/usr/bin/ssh-agent', b'-D'], [b'ssh-agent', b'-D']):
+            return True
+        if (len(nonempty) >= 5 and nonempty[:4] == [b'ssh-agent', b'tmux', b'new', b'-s']
+                and re.fullmatch(rb'[A-Za-z0-9_.-]+', nonempty[4]) is not None):
+            return True
+        if len(nonempty) == 1 and nonempty[0].endswith(b'ssh-agent'):
+            return True
+    if nonempty:
+        if nonempty[:2] in ([b'/usr/lib/systemd/systemd', b'--user'], [b'/lib/systemd/systemd', b'--user']):
+            return True
+        if nonempty[0] == b'(sd-pam)':
+            return True
+        if comm in ('sshd-session', 'sshd') and _SSHD_SESSION_RE.fullmatch(nonempty[0].strip()) is not None:
+            return True
+        if comm == 'dbus-daemon' and b'--session' in nonempty:
+            return True
+        if comm in ('ping', 'ping6') and nonempty[0] in (
+            b'ping', b'/usr/bin/ping', b'/bin/ping', b'ping6', b'/usr/bin/ping6', b'/bin/ping6',
+        ):
+            return True
+        if comm == 'sparknestd' and any(b'sparknest' in a for a in nonempty):
+            return True
+        if any(b'libexec/sparknest/sparknest-hf-fetch' in a for a in nonempty):
+            return True
+        if (b'/Cellar/hf/' in nonempty[0]
+                and any(b'multiprocessing.resource_tracker' in a for a in nonempty)):
+            return True
+    # Children of sparknestd (e.g. sparknest-hf-fetch & multiprocessing resource_tracker) share its cgroup
+    # and inherit non-dumpable bit even after reparenting.
+    # Processes inside Docker container cgroups (docker-<64hex>.scope) often run non-dumpable after
+    # `docker exec` privilege drop; their host visibility is strictly bounded by container bind mounts
+    # and active processes which are already fail-closed governed by `docker inspect` + `docker top`.
+    try:
+        cg_text = (proc / 'cgroup').read_text(encoding='utf-8', errors='replace')
+        if 'sparknestd' in cg_text or _DOCKER_CGROUP_RE.search(cg_text) is not None:
+            return True
+    except OSError:
+        pass
+    cur_proc = proc
+    for _ in range(6):
+        _st, ppid = _read_proc_state_and_ppid(cur_proc)
+        if not ppid or ppid <= 1:
+            break
+        pcomm = comm_cache.get(ppid)
+        if pcomm is None:
+            try:
+                pcomm = (proc_root / str(ppid) / 'comm').read_text(encoding='utf-8', errors='replace').strip()
+            except OSError:
+                pcomm = ''
+            comm_cache[ppid] = pcomm
+        if pcomm == 'sparknestd':
+            return True
+        cur_proc = proc_root / str(ppid)
+    return False
+
+
+def _confirm_unknown_unreadable_proc(
+    proc: Path,
+    comm: str,
+    raw_cmd: bytes,
+    proc_root: Path,
+    comm_cache: dict[int, str],
+) -> tuple[bool, bool]:
+    """Return (is_partial, is_unknown_unreadable) while filtering transient do_exit()/execve() EACCES races."""
+    pstate, _ = _read_proc_state_and_ppid(proc)
+    if pstate in ('', 'Z', 'X', 'x'):
+        return False, False
+    argv_b = raw_cmd.split(b'\0') if raw_cmd else []
+    if _known_non_dumpable_infra_proc(proc, comm, argv_b, proc_root, comm_cache):
+        return True, False
+    # Linux do_exit() tears down mm/files before setting EXIT_ZOMBIE, causing transient EACCES on
+    # short-lived build processes (kache/rustc/cc1/sh). Re-probe once after 10ms before failing closed.
+    time.sleep(0.01)
+    pstate2, _ = _read_proc_state_and_ppid(proc)
+    if pstate2 in ('', 'Z', 'X', 'x'):
+        return False, False
+    try:
+        os.readlink(proc / 'cwd')
+        (proc / 'environ').read_bytes()
+        return False, False
+    except FileNotFoundError:
+        return False, False
+    except PermissionError:
+        pass
+    except OSError:
+        return False, False
+    return True, True
+
+
+def _scan_processes_detailed(
+    root: Path,
+    *,
+    ignore_self_pid: bool = True,
+    ignore_own_cmdline: bool = False,
+    proc_root: Path = Path('/proc'),
+) -> tuple[dict[Path, set[int]], int, list[dict]]:
+    """Scan /proc for paths under root -> {resolved_path: {pids}}, total_partial, unknown_partial_list."""
+    if not root.exists() or not proc_root.is_dir():
+        return {}, 0, []
+    real_root = real(root)
+    root_str = str(real_root)
+    root_prefix = '/' if root_str == '/' else (root_str + '/')
     found: dict[Path, set[int]] = {}
-    partial = 0
+    partial_total = 0
+    unknown_partial: list[dict] = []
     my_pid = os.getpid()
+    my_uid = os.getuid()
+    comm_cache: dict[int, str] = {}
 
-    def keep(text: str, pid: int):
-        text = text.removesuffix(' (deleted)')
-        if text.startswith('/'):
-            p = Path(os.path.normpath(text))
-            if _inside(p, real_root) or _inside(_real(p), real_root):
-                found.setdefault(_real(p), set()).add(pid)
+    def keep_kernel_path(text: str, pid: int):
+        # /proc/<pid>/{cwd,root,exe,fd/*,maps} are already kernel-resolved real paths on Linux.
+        cleaned = text.removesuffix(' (deleted)')
+        if cleaned == root_str or cleaned.startswith(root_prefix):
+            found.setdefault(Path(os.path.normpath(cleaned)), set()).add(pid)
 
-    proc_dir = Path('/proc')
-    if not proc_dir.is_dir():
-        return {}, 0
-    for proc in proc_dir.iterdir():
+    def keep_text_path(text: str, pid: int):
+        cleaned = text.removesuffix(' (deleted)')
+        if cleaned.startswith('/'):
+            p = Path(os.path.normpath(cleaned))
+            if inside(p, real_root) or inside(real(p), real_root):
+                found.setdefault(real(p), set()).add(pid)
+
+    for proc in proc_root.iterdir():
         if not proc.name.isdigit():
             continue
         pid = int(proc.name)
         if ignore_self_pid and pid == my_pid:
             continue
+        raw_cmdline = b''
+        if not (ignore_own_cmdline and pid == my_pid):
+            try:
+                raw_cmdline = (proc / 'cmdline').read_bytes()
+                for token in path_tokens(raw_cmdline.decode(errors='replace')):
+                    keep_text_path(token, pid)
+            except OSError:
+                continue  # exited
         try:
-            for token in _path_tokens((proc / 'cmdline').read_bytes().decode(errors='replace')):
-                keep(token, pid)
+            proc_uid = proc.stat().st_uid
         except OSError:
             continue
-        readable = True
+        if proc_uid != my_uid:
+            # Other users' cwd/fd/maps/environ are unreadable without root; cmdline was already scanned.
+            continue
+        perm_denied = False
+        vanished = False
         for link in ('cwd', 'root', 'exe'):
             try:
-                keep(os.readlink(proc / link), pid)
+                keep_kernel_path(os.readlink(proc / link), pid)
+            except FileNotFoundError:
+                vanished = True
+                break
+            except PermissionError:
+                perm_denied = True
             except OSError:
-                readable = False
+                pass
+        if vanished:
+            continue
         try:
             with os.scandir(proc / 'fd') as fds:
                 for fd_entry in fds:
                     try:
-                        keep(os.readlink(fd_entry.path), pid)
+                        keep_kernel_path(os.readlink(fd_entry.path), pid)
                     except OSError:
                         pass
+        except FileNotFoundError:
+            continue
+        except PermissionError:
+            perm_denied = True
         except OSError:
-            readable = False
-        for name, parser in (
-            ('maps', lambda t: (l.split(None, 5)[5] for l in t.splitlines() if len(l.split(None, 5)) == 6)),
-            ('environ', _path_tokens),
-        ):
+            pass
+        try:
+            raw_maps = (proc / 'maps').read_bytes()
+            if root_str == '/' or os.fsencode(root_str) in raw_maps:
+                for line in raw_maps.decode(errors='replace').splitlines():
+                    parts = line.split(None, 5)
+                    if len(parts) == 6:
+                        keep_kernel_path(parts[5], pid)
+        except FileNotFoundError:
+            continue
+        except PermissionError:
+            perm_denied = True
+        except OSError:
+            pass
+        try:
+            raw_env = (proc / 'environ').read_bytes()
+            for token in path_tokens(raw_env.decode(errors='replace')):
+                keep_text_path(token, pid)
+        except FileNotFoundError:
+            continue
+        except PermissionError:
+            perm_denied = True
+        except OSError:
+            pass
+        if perm_denied:
             try:
-                for token in parser((proc / name).read_bytes().decode(errors='replace')):
-                    keep(token, pid)
+                comm = (proc / 'comm').read_text(encoding='utf-8', errors='replace').strip()
             except OSError:
-                readable = False
-        if not readable:
-            try:
-                if proc.stat().st_uid == os.getuid():
-                    partial += 1
-            except OSError:
-                pass
+                comm = ''
+            is_partial, is_unknown = _confirm_unknown_unreadable_proc(proc, comm, raw_cmdline, proc_root, comm_cache)
+            if is_partial:
+                partial_total += 1
+            if is_unknown:
+                argv = raw_cmdline.split(b'\0') if raw_cmdline else []
+                preview = ' '.join(a.decode('utf-8', errors='replace') for a in argv if a)[:120]
+                unknown_partial.append({'pid': pid, 'comm': comm, 'cmdline': preview})
+    return found, partial_total, unknown_partial
+
+
+def process_paths(root: Path, *, ignore_own_cmdline: bool = False) -> tuple[list[Path], int]:
+    """Single-host compatibility API: return (sorted_busy_paths, partial_own_proc_count)."""
+    found, partial, _unknown = _scan_processes_detailed(
+        Path(root), ignore_self_pid=False, ignore_own_cmdline=ignore_own_cmdline,
+    )
+    return sorted(found.keys()), partial
+
+
+def _process_paths(root: Path, *, ignore_self_pid: bool = True) -> tuple[dict[Path, set[int]], int]:
+    """Host-agent helper returning ({resolved_path: {pids}}, total_partial_count)."""
+    found, partial, _unknown = _scan_processes_detailed(root, ignore_self_pid=ignore_self_pid)
     return found, partial
 
 
+_DEFAULT_PROCESS_PATHS = _process_paths
+
+
+def _is_idle_top_process(comm: str, args: str) -> bool:
+    """True only for sleep infinity/inf or init shims hosting cuteafd-entrypoint/sleep infinity/inf."""
+    c = comm.strip()
+    a = args.strip()
+    if c == 'sleep' and SLEEP_INF_RE.fullmatch(a):
+        return True
+    if c in INIT_SHIM_COMMS:
+        if re.fullmatch(
+            r'(?:/[^\s]*/)?(?:docker-init|tini|dumb-init)'
+            r'(?:\s+--\s+(?:/usr/local/bin/cuteafd-entrypoint\s+)?(?:/(?:usr/)?bin/)?sleep\s+(?:infinity|inf))?',
+            a,
+        ):
+            return True
+    return False
+
+
+def _extract_driver_refs_from_argv_env(
+    pid: int,
+    comm: str,
+    argv: list[str],
+    env_items: list[str],
+) -> dict | None:
+    """Extract live WIP instance/slot/container tokens & paths from a non-idle process."""
+    if not argv and not env_items:
+        return None
+    joined = ' '.join(a for a in argv if a).strip()
+    if _is_idle_top_process(comm, joined):
+        return None
+    # Skip our own cache-gc invocations so a concurrent read-only --plan never self-protects.
+    if any(
+        a.endswith('/cache-gc') or a == 'cache-gc' or 'cache_gc_host_agent.py' in a or 'cache_gc_multihost.py' in a
+        for a in argv[:6]
+    ):
+        return None
+
+    low_cmd = joined.lower()
+    is_cuteafd_driver = any(h in low_cmd for h in _DRIVER_HINTS)
+
+    tokens: set[str] = set()
+    paths: set[str] = set()
+
+    def add_tok(val: str) -> None:
+        cleaned = val.strip().strip('"\'')
+        if cleaned and cleaned not in ('tmp', 'default', 'all', 'local', 'none', 'null'):
+            tokens.add(cleaned)
+
+    def scan_text_for_wip(text: str) -> None:
+        for m in WIP_CONTAINER_SEARCH_RE.finditer(text):
+            add_tok(m.group(1))
+            if m.group(2):
+                add_tok(m.group(2))
+                add_tok(f'wip-{m.group(2)}')
+        for m in _WIP_PATH_SEGMENT_RE.finditer(text):
+            inst = m.group(1) or m.group(2) or m.group(3)
+            if inst:
+                add_tok(inst)
+                add_tok(f'wip-{inst}')
+
+    scan_text_for_wip(joined)
+
+    # Parse argv flags (--wip, --slot, --wip-instance, --instance, --container, --task) and KEY=VAL args.
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in _DRIVER_FLAGS and i + 1 < len(argv):
+            val = argv[i + 1].strip()
+            if val and not val.startswith('-'):
+                if is_cuteafd_driver or arg in ('--wip', '--slot', '--wip-instance'):
+                    add_tok(val)
+            i += 2
+            continue
+        if '=' in arg:
+            k, v = arg.split('=', 1)
+            if k in _DRIVER_FLAGS:
+                if is_cuteafd_driver or k in ('--wip', '--slot', '--wip-instance'):
+                    add_tok(v)
+            elif k in _DRIVER_ENV_STRICT:
+                if k.endswith('_ROOT') and v.startswith('/'):
+                    paths.add(v)
+                    scan_text_for_wip(v)
+                else:
+                    add_tok(v)
+            elif k == 'INSTANCE' and is_cuteafd_driver:
+                add_tok(v)
+        i += 1
+
+    # Inspect environ for strict WIP_* vars (always) and INSTANCE= (on CuteAFD drivers).
+    has_strict_wip_env = False
+    instance_val = ''
+    for item in env_items:
+        if '=' not in item:
+            continue
+        k, v = item.split('=', 1)
+        if not v:
+            continue
+        if k in _DRIVER_ENV_STRICT:
+            has_strict_wip_env = True
+            if k.endswith('_ROOT') and v.startswith('/'):
+                paths.add(v)
+                scan_text_for_wip(v)
+            else:
+                add_tok(v)
+                if k in ('WIP_INSTANCE', 'CUTEAFD_WIP_INSTANCE'):
+                    add_tok(f'wip-{v}')
+        elif k == 'INSTANCE':
+            instance_val = v
+        elif 'cuteafd-' in v and '-wip' in v:
+            scan_text_for_wip(v)
+
+    if instance_val and (is_cuteafd_driver or has_strict_wip_env):
+        add_tok(instance_val)
+
+    if not tokens and not paths:
+        return None
+    return {
+        'pid': pid,
+        'label': f'live_driver_pid:{pid}({comm or "proc"})',
+        'paths': sorted(paths),
+        'tokens': sorted(tokens),
+        'text': joined[:512] if is_cuteafd_driver else '',
+    }
+
+
+def scan_live_driver_refs(
+    *,
+    proc_root: Path = Path('/proc'),
+    ignore_pids: set[int] | None = None,
+) -> list[dict]:
+    """Scan /proc cmdline+environ for live wip-cards/build-process/wip.sh/run.sh WIP references (I4)."""
+    if not proc_root.is_dir():
+        return []
+    ignored = set(ignore_pids or ())
+    ignored.add(os.getpid())
+    refs: list[dict] = []
+    for proc in proc_root.iterdir():
+        if not proc.name.isdigit():
+            continue
+        pid = int(proc.name)
+        if pid in ignored:
+            continue
+        try:
+            raw_cmd = (proc / 'cmdline').read_bytes()
+        except OSError:
+            continue
+        argv = [part.decode('utf-8', errors='replace') for part in raw_cmd.split(b'\0') if part]
+        try:
+            comm = (proc / 'comm').read_text(encoding='utf-8', errors='replace').strip()
+        except OSError:
+            comm = argv[0].rsplit('/', 1)[-1] if argv else ''
+        env_items: list[str] = []
+        try:
+            raw_env = (proc / 'environ').read_bytes()
+            if (b'WIP_' in raw_env or b'INSTANCE=' in raw_env or b'cuteafd-' in raw_env):
+                env_items = [e.decode('utf-8', errors='replace') for e in raw_env.split(b'\0') if e]
+        except OSError:
+            pass
+        ref = _extract_driver_refs_from_argv_env(pid, comm, argv, env_items)
+        if ref is not None:
+            refs.append(ref)
+    return refs
+
+
+def _proc_check_target(
+    target: Path | None,
+    *,
+    cache_root: Path,
+    tokens: tuple[str, ...] = (),
+    ignore_pids: set[int] | None = None,
+    proc_root: Path = Path('/proc'),
+) -> tuple[str, list[dict]]:
+    """Fast candidate-scoped /proc check (cwd, root, exe, fd, maps, cmdline, environ + driver refs).
+
+    Returns (busy_reason_or_empty, unknown_unreadable_same_uid_procs).
+    """
+    if not proc_root.is_dir():
+        return '', []
+    real_target = real(target) if target is not None else None
+    real_root = real(cache_root) if cache_root.exists() else cache_root
+    target_str = str(real_target) if real_target is not None else ''
+    raw_target_str = str(target) if target is not None else ''
+    root_str = str(real_root)
+    target_bytes = os.fsencode(target_str) if target_str else b''
+    raw_target_bytes = os.fsencode(raw_target_str) if (raw_target_str and raw_target_str != target_str) else b''
+    clean_tokens = tuple(t for t in tokens if t)
+    token_bytes = tuple(t.encode('utf-8', errors='ignore') for t in clean_tokens if t)
+
+    ignored = set(ignore_pids or ())
+    ignored.add(os.getpid())
+    my_uid = os.getuid()
+    comm_cache: dict[int, str] = {}
+    unknown_partial: list[dict] = []
+
+    def path_hits_target(text: str) -> Path | None:
+        if real_target is None:
+            return None
+        cleaned = text.removesuffix(' (deleted)')
+        if not cleaned.startswith('/'):
+            return None
+        # Fast prefix pre-filter before os.path.realpath() syscall.
+        if (cleaned == target_str or cleaned.startswith(target_str + '/')
+                or (raw_target_str and (cleaned == raw_target_str or cleaned.startswith(raw_target_str + '/')))
+                or cleaned == root_str or cleaned.startswith(root_str + '/')):
+            p = Path(os.path.normpath(cleaned))
+            if inside(p, real_target) or inside(real(p), real_target):
+                return real(p)
+        return None
+
+    for proc in proc_root.iterdir():
+        if not proc.name.isdigit():
+            continue
+        pid = int(proc.name)
+        if pid in ignored:
+            continue
+        try:
+            raw_cmd = (proc / 'cmdline').read_bytes()
+        except OSError:
+            continue
+        try:
+            comm = (proc / 'comm').read_text(encoding='utf-8', errors='replace').strip()
+        except OSError:
+            comm = ''
+
+        # Fast cmdline check (path + live driver tokens) across ALL users.
+        if (target_bytes and target_bytes in raw_cmd) or (raw_target_bytes and raw_target_bytes in raw_cmd):
+            cmd_text = raw_cmd.decode('utf-8', errors='replace')
+            for tok in path_tokens(cmd_text):
+                hit = path_hits_target(tok)
+                if hit is not None:
+                    return f'in_use_by_process:pid={pid}({comm}) cmdline:{hit}', unknown_partial
+        if token_bytes and any(tb in raw_cmd for tb in token_bytes):
+            argv = [part.decode('utf-8', errors='replace') for part in raw_cmd.split(b'\0') if part]
+            ref = _extract_driver_refs_from_argv_env(pid, comm, argv, [])
+            if ref is not None:
+                if _active_ref_reasons([ref], full_path=target_str, tokens=clean_tokens):
+                    return f'live_driver_process:pid={pid}({comm})', unknown_partial
+
+        try:
+            if proc.stat().st_uid != my_uid:
+                continue
+        except OSError:
+            continue
+
+        perm_denied = False
+        vanished = False
+        if real_target is not None:
+            for link in ('cwd', 'root', 'exe'):
+                try:
+                    hit = path_hits_target(os.readlink(proc / link))
+                    if hit is not None:
+                        return f'in_use_by_process:pid={pid}({comm}) {link}:{hit}', unknown_partial
+                except FileNotFoundError:
+                    vanished = True
+                    break
+                except PermissionError:
+                    perm_denied = True
+                except OSError:
+                    pass
+            if vanished:
+                continue
+            try:
+                with os.scandir(proc / 'fd') as fds:
+                    for fd_entry in fds:
+                        try:
+                            hit = path_hits_target(os.readlink(fd_entry.path))
+                            if hit is not None:
+                                return f'in_use_by_process:pid={pid}({comm}) fd:{hit}', unknown_partial
+                        except OSError:
+                            pass
+            except FileNotFoundError:
+                continue
+            except PermissionError:
+                perm_denied = True
+            except OSError:
+                pass
+            try:
+                raw_maps = (proc / 'maps').read_bytes()
+                if (target_bytes and target_bytes in raw_maps) or (raw_target_bytes and raw_target_bytes in raw_maps):
+                    for line in raw_maps.decode('utf-8', errors='replace').splitlines():
+                        parts = line.split(None, 5)
+                        if len(parts) == 6:
+                            hit = path_hits_target(parts[5])
+                            if hit is not None:
+                                return f'in_use_by_process:pid={pid}({comm}) maps:{hit}', unknown_partial
+            except FileNotFoundError:
+                continue
+            except PermissionError:
+                perm_denied = True
+            except OSError:
+                pass
+
+        # Environ check (path + live driver WIP env vars).
+        try:
+            raw_env = (proc / 'environ').read_bytes()
+            if (target_bytes and target_bytes in raw_env) or (raw_target_bytes and raw_target_bytes in raw_env):
+                for tok in path_tokens(raw_env.decode('utf-8', errors='replace')):
+                    hit = path_hits_target(tok)
+                    if hit is not None:
+                        return f'in_use_by_process:pid={pid}({comm}) environ:{hit}', unknown_partial
+            if token_bytes and any(tb in raw_env for tb in token_bytes):
+                argv = [part.decode('utf-8', errors='replace') for part in raw_cmd.split(b'\0') if part]
+                env_items = [e.decode('utf-8', errors='replace') for e in raw_env.split(b'\0') if e]
+                ref = _extract_driver_refs_from_argv_env(pid, comm, argv, env_items)
+                if ref is not None:
+                    if _active_ref_reasons([ref], full_path=target_str, tokens=clean_tokens):
+                        return f'live_driver_process:pid={pid}({comm})', unknown_partial
+        except FileNotFoundError:
+            continue
+        except PermissionError:
+            perm_denied = True
+        except OSError:
+            pass
+
+        if perm_denied:
+            _is_partial, is_unknown = _confirm_unknown_unreadable_proc(proc, comm, raw_cmd, proc_root, comm_cache)
+            if is_unknown:
+                argv_b = raw_cmd.split(b'\0') if raw_cmd else []
+                preview = ' '.join(a.decode('utf-8', errors='replace') for a in argv_b if a)[:120]
+                unknown_partial.append({'pid': pid, 'comm': comm, 'cmdline': preview})
+
+    return '', unknown_partial
+
+
 def _find_busy_path(target: Path, busy_map: dict[Path, set[int]], *, ignore_pids: set[int] | None = None) -> Path | None:
-    """Return first busy path inside target referenced by any PID not in ignore_pids."""
     ignored = ignore_pids or set()
     for bpath, pids in busy_map.items():
-        if _inside(bpath, target) and (pids - ignored):
+        if inside(bpath, target) and (pids - ignored):
             return bpath
     return None
 
 
-def _held_lock_inodes() -> set[int]:
+def held_lock_inodes() -> set[int]:
+    """Inode numbers of every file with a held flock/POSIX/OFD lock (device ignored: conservative)."""
     inodes: set[int] = set()
     try:
         text = Path('/proc/locks').read_text(encoding='utf-8', errors='replace')
@@ -654,6 +1620,9 @@ def _held_lock_inodes() -> set[int]:
                     pass
                 break
     return inodes
+
+
+_held_lock_inodes = held_lock_inodes
 
 
 def _gpu_compute_pids(nvidia_smi_bin: str = 'nvidia-smi') -> set[int]:
@@ -676,9 +1645,100 @@ def _gpu_compute_pids(nvidia_smi_bin: str = 'nvidia-smi') -> set[int]:
     return pids
 
 
-def _inspect_containers(docker_bin: str = 'docker') -> tuple[bool, list[ContainerInfo] | None, str]:
-    """Return (docker_present, containers_or_None, error_msg). Fails closed if docker errors."""
-    if not shutil.which(docker_bin):
+def docker_available(docker_bin: str = 'docker') -> bool:
+    return shutil.which(docker_bin) is not None
+
+
+def docker_mounts(docker_bin: str = 'docker'):
+    """Single-host compatibility API: mount sources of every container (None on docker failure)."""
+    if not docker_available(docker_bin):
+        return []
+    listed = subprocess.run([docker_bin, 'ps', '-a', '-q', '--no-trunc'], capture_output=True, text=True, timeout=60)
+    if listed.returncode:
+        return None
+    ids = listed.stdout.split()
+    if not ids:
+        return []
+    inspected = subprocess.run([docker_bin, 'inspect', '--format',
+                                '{{range .Mounts}}{{.Source}}{{"\\n"}}{{end}}', *ids],
+                               capture_output=True, text=True, timeout=60)
+    if inspected.returncode:
+        return None
+    return sorted({real(line) for line in inspected.stdout.splitlines() if line.startswith('/')})
+
+
+def _parse_container_inspect_item(item: dict) -> ContainerInfo:
+    cid = str(item.get('Id', '')).strip()
+    name = str(item.get('Name', '')).lstrip('/')
+    state = item.get('State') or {}
+    config = item.get('Config') or {}
+    running = bool(state.get('Running', False))
+    paused = bool(state.get('Paused', False))
+    restarting = bool(state.get('Restarting', False))
+    status_str = str(state.get('Status', 'running' if running else 'exited'))
+    created_ts = _parse_docker_ts(item.get('Created'))
+    started_ts = _parse_docker_ts(state.get('StartedAt'))
+    finished_ts = _parse_docker_ts(state.get('FinishedAt'))
+    raw_cmd = config.get('Cmd')
+    cmd = [str(x) for x in raw_cmd] if isinstance(raw_cmd, list) else []
+    raw_ep = config.get('Entrypoint')
+    entrypoint = [str(x) for x in raw_ep] if isinstance(raw_ep, list) else []
+    env_map: dict[str, str] = {}
+    for entry in (config.get('Env') or []):
+        if isinstance(entry, str) and '=' in entry:
+            k, v = entry.split('=', 1)
+            env_map[k] = v
+    mounts: list[tuple[Path, str]] = []
+    wip_mount: Path | None = None
+    for m in (item.get('Mounts') or []):
+        if not isinstance(m, dict):
+            continue
+        src = str(m.get('Source', ''))
+        dst = str(m.get('Destination', ''))
+        if src.startswith('/'):
+            real_src = real(src)
+            mounts.append((real_src, dst))
+            if dst == '/wip':
+                wip_mount = real_src
+
+    wip_match = WIP_CONTAINER_RE.match(name)
+    is_wip = wip_match is not None
+    wip_role = wip_match.group(1) if wip_match else ''
+    wip_instance = ''
+    if wip_match:
+        wip_instance = wip_match.group(2) or env_map.get('WIP_INSTANCE', '')
+    is_serving = (not is_wip) and (SERVING_CONTAINER_RE.match(name) is not None)
+    return ContainerInfo(
+        container_id=cid,
+        name=name,
+        status=status_str,
+        running=running,
+        paused=paused,
+        restarting=restarting,
+        created_ts=created_ts,
+        started_ts=started_ts,
+        finished_ts=finished_ts,
+        cmd=cmd,
+        entrypoint=entrypoint,
+        env=env_map,
+        mounts=mounts,
+        wip_mount=wip_mount,
+        is_wip=is_wip,
+        wip_role=wip_role,
+        wip_instance=wip_instance,
+        is_serving=is_serving,
+    )
+
+
+def _inspect_containers(
+    docker_bin: str = 'docker',
+    *,
+    require_docker: bool = True,
+) -> tuple[bool, list[ContainerInfo] | None, str]:
+    """Return (docker_present, containers_or_None, error_msg). Fails closed on expected-docker hosts (I6)."""
+    if not docker_available(docker_bin):
+        if require_docker:
+            return False, None, f'docker CLI not found ({docker_bin!r}); expected-docker host failing closed'
         return False, [], ''
     try:
         listed = subprocess.run(
@@ -712,91 +1772,115 @@ def _inspect_containers(docker_bin: str = 'docker') -> tuple[bool, list[Containe
     for item in raw_list:
         if not isinstance(item, dict):
             return True, None, 'docker inspect item is not a JSON object'
-        cid = str(item.get('Id', '')).strip()
-        name = str(item.get('Name', '')).lstrip('/')
-        state = item.get('State') or {}
-        config = item.get('Config') or {}
-        running = bool(state.get('Running', False))
-        paused = bool(state.get('Paused', False))
-        restarting = bool(state.get('Restarting', False))
-        status_str = str(state.get('Status', 'running' if running else 'exited'))
-        created_ts = _parse_docker_ts(item.get('Created'))
-        started_ts = _parse_docker_ts(state.get('StartedAt'))
-        finished_ts = _parse_docker_ts(state.get('FinishedAt'))
-        raw_cmd = config.get('Cmd')
-        cmd = [str(x) for x in raw_cmd] if isinstance(raw_cmd, list) else []
-        raw_ep = config.get('Entrypoint')
-        entrypoint = [str(x) for x in raw_ep] if isinstance(raw_ep, list) else []
-        env_map: dict[str, str] = {}
-        for entry in (config.get('Env') or []):
-            if isinstance(entry, str) and '=' in entry:
-                k, v = entry.split('=', 1)
-                env_map[k] = v
-        mounts: list[tuple[Path, str]] = []
-        wip_mount: Path | None = None
-        for m in (item.get('Mounts') or []):
-            if not isinstance(m, dict):
-                continue
-            src = str(m.get('Source', ''))
-            dst = str(m.get('Destination', ''))
-            if src.startswith('/'):
-                real_src = _real(src)
-                mounts.append((real_src, dst))
-                if dst == '/wip':
-                    wip_mount = real_src
-
-        wip_match = WIP_CONTAINER_RE.match(name)
-        is_wip = wip_match is not None
-        wip_role = wip_match.group(1) if wip_match else ''
-        wip_instance = ''
-        if wip_match:
-            wip_instance = wip_match.group(2) or env_map.get('WIP_INSTANCE', '')
-        is_serving = (not is_wip) and (SERVING_CONTAINER_RE.match(name) is not None)
-        containers.append(ContainerInfo(
-            container_id=cid,
-            name=name,
-            status=status_str,
-            running=running,
-            paused=paused,
-            restarting=restarting,
-            created_ts=created_ts,
-            started_ts=started_ts,
-            finished_ts=finished_ts,
-            cmd=cmd,
-            entrypoint=entrypoint,
-            env=env_map,
-            mounts=mounts,
-            wip_mount=wip_mount,
-            is_wip=is_wip,
-            wip_role=wip_role,
-            wip_instance=wip_instance,
-            is_serving=is_serving,
-        ))
+        containers.append(_parse_container_inspect_item(item))
     return True, containers, ''
 
 
-def _is_idle_top_process(comm: str, args: str) -> bool:
-    """True only for sleep infinity/inf or init shims hosting cuteafd-entrypoint/sleep infinity/inf."""
-    c = comm.strip()
-    a = args.strip()
-    if c == 'sleep' and SLEEP_INF_RE.fullmatch(a):
-        return True
-    if c in INIT_SHIM_COMMS:
-        # Allow bare init shim, or init shim invoking (optional cuteafd-entrypoint) sleep infinity/inf.
-        if re.fullmatch(
-            r'(?:/[^\s]*/)?(?:docker-init|tini|dumb-init)'
-            r'(?:\s+--\s+(?:/usr/local/bin/cuteafd-entrypoint\s+)?(?:/(?:usr/)?bin/)?sleep\s+(?:infinity|inf))?',
-            a,
-        ):
-            return True
-    return False
+def _inspect_single_container(
+    container_id: str,
+    docker_bin: str = 'docker',
+) -> tuple[ContainerInfo | None, str]:
+    """Cheap targeted re-inspect of one exact container ID (I1).
+
+    Returns (ContainerInfo, '') if found, (None, 'gone') if removed, or (None, error) on failure.
+    """
+    if not container_id:
+        return None, 'empty_container_id'
+    try:
+        res = subprocess.run(
+            [docker_bin, 'inspect', container_id],
+            capture_output=True, text=True, timeout=20,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        return None, f'docker inspect {container_id[:12]} failed: {error}'
+    if res.returncode != 0:
+        err = res.stderr.strip()
+        if 'no such object' in err.lower() or 'no such container' in err.lower():
+            return None, 'gone'
+        return None, f'docker inspect {container_id[:12]} exited {res.returncode}: {err}'
+    try:
+        raw_list = json.loads(res.stdout)
+    except ValueError as error:
+        return None, f'docker inspect {container_id[:12]} invalid JSON: {error}'
+    if not isinstance(raw_list, list):
+        return None, f'docker inspect {container_id[:12]} returned non-array'
+    if not raw_list:
+        return None, 'gone'
+    item = raw_list[0]
+    if not isinstance(item, dict):
+        return None, f'docker inspect {container_id[:12]} item is not an object'
+    info = _parse_container_inspect_item(item)
+    if info.container_id != container_id:
+        return None, f'docker inspect returned mismatched id {info.container_id!r} != {container_id!r}'
+    return info, ''
+
+
+def _query_live_docker_mounts(
+    docker_bin: str = 'docker',
+    *,
+    require_docker: bool = True,
+) -> tuple[list[tuple[Path, str]] | None, str]:
+    """Lightweight live Docker mount query for Phase 2 per-path re-check (I2)."""
+    if not docker_available(docker_bin):
+        if require_docker:
+            return None, f'docker CLI not found ({docker_bin!r})'
+        return [], ''
+    try:
+        listed = subprocess.run(
+            [docker_bin, 'ps', '-a', '-q', '--no-trunc'],
+            capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        return None, f'docker ps failed: {error}'
+    if listed.returncode != 0:
+        return None, f'docker ps exited {listed.returncode}: {listed.stderr.strip()}'
+    ids = listed.stdout.split()
+    if not ids:
+        return [], ''
+    try:
+        inspected = subprocess.run(
+            [docker_bin, 'inspect', '--format',
+             '{{range .Mounts}}{{.Source}}{{"\\t"}}{{$.Name}}{{"\\n"}}{{end}}', *ids],
+            capture_output=True, text=True, timeout=45,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        return None, f'docker inspect mounts failed: {error}'
+    if inspected.returncode != 0:
+        return None, f'docker inspect mounts exited {inspected.returncode}: {inspected.stderr.strip()}'
+    stdout = inspected.stdout.strip()
+    if not stdout:
+        return [], ''
+    mounts: list[tuple[Path, str]] = []
+    if stdout.startswith('['):
+        # JSON fallback (e.g. stateful mock docker ignoring --format).
+        try:
+            raw_list = json.loads(stdout)
+            if not isinstance(raw_list, list):
+                return None, 'docker inspect mounts returned non-array JSON'
+            for item in raw_list:
+                if not isinstance(item, dict):
+                    continue
+                cname = str(item.get('Name', '')).lstrip('/')
+                for m in (item.get('Mounts') or []):
+                    if isinstance(m, dict):
+                        src = str(m.get('Source', ''))
+                        if src.startswith('/'):
+                            mounts.append((real(src), cname))
+        except ValueError as error:
+            return None, f'docker inspect mounts invalid JSON: {error}'
+    else:
+        for line in stdout.splitlines():
+            if not line.startswith('/'):
+                continue
+            parts = line.split('\t', 1)
+            src = parts[0]
+            cname = parts[1].lstrip('/') if len(parts) > 1 else 'container'
+            mounts.append((real(src), cname))
+    return mounts, ''
 
 
 def _check_docker_top(container_id: str, gpu_pids: set[int], docker_bin: str = 'docker') -> tuple[bool, str, set[int]]:
-    """Verify running container has ONLY idle sleep-infinity/init processes and 0 GPU compute PIDs.
-
-    Returns (is_idle, reason_if_not_idle, observed_pids). Fails closed on any error or empty output.
-    """
+    """Verify running container has ONLY idle sleep-infinity/init processes and 0 GPU compute PIDs."""
     try:
         res = subprocess.run(
             [docker_bin, 'top', container_id, '-eo', 'pid,ppid,comm,args'],
@@ -832,7 +1916,7 @@ def _check_docker_top(container_id: str, gpu_pids: set[int], docker_bin: str = '
     return True, '', seen_pids
 
 
-# ------------------------- Active Refs & Tree Scanning -------------------------
+# ------------------------- Active Refs & Tree Scanning (st_dev Safe) -------------------------
 
 
 def _active_ref_reasons(
@@ -841,16 +1925,21 @@ def _active_ref_reasons(
     full_path: str = '',
     rel_path: str = '',
     tokens: tuple[str, ...] = (),
+    ignore_pids: set[int] | None = None,
 ) -> list[str]:
     reasons: list[str] = []
+    ignored = ignore_pids or set()
     for ref in active_refs:
+        ref_pid = ref.get('pid')
+        if ref_pid is not None and ref_pid in ignored:
+            continue
         label = ref.get('label', 'active_peerswarm_ref')
         hit = False
         if full_path:
+            p_cand = Path(full_path)
             for ref_path in ref.get('paths', ()):
                 if not ref_path:
                     continue
-                p_cand = Path(full_path)
                 p_ref = Path(ref_path)
                 if p_ref == p_cand or p_ref.is_relative_to(p_cand):
                     hit = True
@@ -875,30 +1964,29 @@ def _active_ref_reasons(
     return reasons
 
 
-def _scan_tree(path: Path, cutoff: float, *, stop_early: bool = True) -> tuple[float, int, set[int], str]:
-    """Return (newest_mtime, allocated_bytes, inodes, error_reason) without following symlinks."""
+def scan(candidate: Candidate, cutoff: float, stop_early: bool = True) -> None:
+    """Fill newest mtime, allocated bytes and inodes; refuse to cross st_dev mount boundaries (N1)."""
     me = os.getuid()
-    newest = 0.0
-    allocated = 0
-    inodes: set[int] = set()
-    seen: set[tuple[int, int]] = set()
-    root_str = str(path)
+    root_str = str(candidate.path)
     try:
         root_info = os.lstat(root_str)
     except FileNotFoundError:
-        return newest, allocated, inodes, ''
+        return
     except OSError as error:
-        return newest, allocated, inodes, f'unreadable: {root_str} ({error})'
-    newest = root_info.st_mtime
-    inodes.add(root_info.st_ino)
-    seen.add((root_info.st_dev, root_info.st_ino))
-    allocated += root_info.st_blocks * 512
-    if stop_early and newest >= cutoff:
-        return newest, allocated, inodes, ''
+        candidate.reason = f'unreadable: {error.filename or root_str}'
+        return
+    root_dev = root_info.st_dev
+    candidate.newest = max(candidate.newest, root_info.st_mtime)
+    candidate.inodes.add(root_info.st_ino)
+    seen = {(root_info.st_dev, root_info.st_ino)}
+    candidate.allocated += root_info.st_blocks * 512
+    if stop_early and candidate.newest >= cutoff:
+        return
     if not stat.S_ISDIR(root_info.st_mode):
-        return newest, allocated, inodes, ''
+        return
     if root_info.st_uid != me and not os.access(root_str, os.W_OK | os.X_OK):
-        return newest, allocated, inodes, f'foreign_unwritable: uid={root_info.st_uid} {root_str}'
+        candidate.reason = f'directory owned by uid {root_info.st_uid} and not writable: {root_str}'
+        return
 
     stack = [root_str]
     while stack:
@@ -911,27 +1999,122 @@ def _scan_tree(path: Path, cutoff: float, *, stop_early: bool = True) -> tuple[f
                     except FileNotFoundError:
                         continue
                     except OSError as error:
-                        return newest, allocated, inodes, f'unreadable: {entry.path} ({error})'
-                    mtime = info.st_mtime
-                    if mtime > newest:
-                        newest = mtime
-                    ino = info.st_ino
-                    inodes.add(ino)
-                    key = (info.st_dev, ino)
+                        candidate.reason = f'unreadable: {entry.path} ({error})'
+                        return
+                    if info.st_dev != root_dev:
+                        candidate.reason = f'crosses_filesystem_mount: {entry.path} (dev {info.st_dev} != {root_dev})'
+                        return
+                    if info.st_mtime > candidate.newest:
+                        candidate.newest = info.st_mtime
+                    candidate.inodes.add(info.st_ino)
+                    key = (info.st_dev, info.st_ino)
                     if key not in seen:
                         seen.add(key)
-                        allocated += info.st_blocks * 512
-                    if stop_early and newest >= cutoff:
-                        return newest, allocated, inodes, ''
+                        candidate.allocated += info.st_blocks * 512
+                    if stop_early and candidate.newest >= cutoff:
+                        return
                     if stat.S_ISDIR(info.st_mode):
                         if info.st_uid != me and not os.access(entry.path, os.W_OK | os.X_OK):
-                            return newest, allocated, inodes, f'foreign_unwritable: uid={info.st_uid} {entry.path}'
+                            candidate.reason = f'directory owned by uid {info.st_uid} and not writable: {entry.path}'
+                            return
                         stack.append(entry.path)
         except FileNotFoundError:
             continue
         except OSError as error:
-            return newest, allocated, inodes, f'unreadable: {error.filename or cur}'
-    return newest, allocated, inodes, ''
+            candidate.reason = f'unreadable: {error.filename or cur}'
+            return
+
+
+def _scan_tree(path: Path, cutoff: float, *, stop_early: bool = True) -> tuple[float, int, set[int], str]:
+    cand = Candidate(path, 'tree')
+    scan(cand, cutoff, stop_early=stop_early)
+    return cand.newest, cand.allocated, cand.inodes, cand.reason
+
+
+def scan_fd(
+    candidate: Candidate,
+    cutoff: float,
+    *,
+    target_fd: int | None,
+    target_stat: os.stat_result,
+    stop_early: bool = True,
+    ignore_inodes=(),
+    adjusted_mtimes=None,
+) -> None:
+    """Descriptor-bound equivalent of scan(), refusing to cross st_dev mount boundaries (N1)."""
+    me = os.getuid()
+    root_dev = target_stat.st_dev
+    seen = set()
+    ignored = set(ignore_inodes)
+    adjusted = adjusted_mtimes or {}
+
+    def record(info: os.stat_result) -> bool:
+        key = (info.st_dev, info.st_ino)
+        if key not in ignored:
+            mtime = info.st_mtime
+            if key in adjusted:
+                expected_ns, prior_mtime = adjusted[key]
+                if info.st_mtime_ns == expected_ns:
+                    mtime = prior_mtime
+            candidate.newest = max(candidate.newest, mtime)
+        candidate.inodes.add(info.st_ino)
+        if key not in seen:
+            seen.add(key)
+            candidate.allocated += info.st_blocks * 512
+        return stop_early and candidate.newest >= cutoff
+
+    if record(target_stat) or target_fd is None:
+        return
+    if target_stat.st_uid != me and not os.access('.', os.W_OK | os.X_OK, dir_fd=target_fd):
+        candidate.reason = f'directory owned by uid {target_stat.st_uid} and not writable: {candidate.path}'
+        return
+
+    def walk(cur_fd: int, cur_path: Path):
+        try:
+            names = os.listdir(cur_fd)
+        except OSError as error:
+            candidate.reason = f'unreadable: {error.filename or cur_path}'
+            return
+        for name in names:
+            try:
+                info = os.lstat(name, dir_fd=cur_fd)
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                candidate.reason = f'unreadable: {cur_path / name} ({error})'
+                return
+            if info.st_dev != root_dev:
+                candidate.reason = f'crosses_filesystem_mount: {cur_path / name} (dev {info.st_dev} != {root_dev})'
+                return
+            if record(info):
+                return
+            if stat.S_ISDIR(info.st_mode):
+                if info.st_uid != me and not os.access(name, os.W_OK | os.X_OK, dir_fd=cur_fd):
+                    candidate.reason = f'directory owned by uid {info.st_uid} and not writable: {cur_path / name}'
+                    return
+                try:
+                    child_fd = _open_dir_nofollow(cur_fd, name, context='traversal')
+                except PermissionError as error:
+                    candidate.reason = str(error)
+                    return
+                except OSError:
+                    candidate.reason = f'unreadable: {cur_path / name}'
+                    return
+                try:
+                    child_stat = os.fstat(child_fd)
+                    if child_stat.st_dev != root_dev:
+                        candidate.reason = f'crosses_filesystem_mount: {cur_path / name} (dev {child_stat.st_dev} != {root_dev})'
+                        return
+                    walk(child_fd, cur_path / name)
+                finally:
+                    os.close(child_fd)
+                if candidate.reason or (stop_early and candidate.newest >= cutoff):
+                    return
+
+    walk(target_fd, candidate.path)
+
+
+# ------------------------- Containment, Locks & Descriptor-Bound Removal -------------------------
 
 
 def _is_cpu_gate_scratch(name: str) -> bool:
@@ -957,7 +2140,88 @@ def _is_run_scratch_lock(name: str) -> bool:
     return name.startswith('.run-') and name.endswith('.lock')
 
 
+def _is_cpu_gate_kind(kind: str) -> bool:
+    return kind in ('cpu-gate', 'cpu_gate')
+
+
+def _relative_candidate_parts(path: Path, root: Path, *, allow_multihost_roots: bool = False) -> tuple[str, ...]:
+    """Validate lexical candidate path under cache root and return relative parts."""
+    path = Path(path)
+    root = Path(root)
+    real_root = Path(os.path.realpath(root))
+    rel = None
+    for base in (root, real_root):
+        try:
+            rel = path.relative_to(base)
+            break
+        except ValueError:
+            continue
+    if rel is None:
+        raise PermissionError(f'path escapes cache root: {path}')
+    parts = rel.parts
+    if not parts or any(part in ('', '.', '..') for part in parts):
+        raise PermissionError(f'invalid candidate path under cache root: {path}')
+    if allow_multihost_roots:
+        if _has_hard_protected_component(parts):
+            raise PermissionError(f'hard_protected: {rel.as_posix()}')
+        top = parts[0]
+        if WIP_HELPER_RE.fullmatch(top):
+            if len(parts) != 1:
+                raise PermissionError(f'invalid helper candidate path: {path}')
+            return parts
+        if top not in MULTIHOST_ALLOWED_TOP_DIRS or len(parts) < 2:
+            raise PermissionError(f'path is outside allowed cache directories: {path}')
+        return parts
+    if len(parts) < 2:
+        raise PermissionError(f'invalid candidate path under cache root: {path}')
+    if parts[0] not in PIN_TOP_DIRS:
+        raise PermissionError(f'path is outside builds/ and wip-run/: {path}')
+    if parts[0] == 'builds' and parts[1] in PROTECTED_BUILDS:
+        raise PermissionError(f'protected builds entry: {path}')
+    return parts
+
+
+def _containment_error(path: Path, root: Path, *, allow_multihost_roots: bool = False) -> str:
+    """Return '' when path is a non-symlink entry strictly inside allowed cache root subtrees."""
+    try:
+        real_root = Path(os.path.realpath(root))
+    except OSError as error:
+        return f'cannot resolve cache root: {error}'
+    try:
+        parts = _relative_candidate_parts(path, root, allow_multihost_roots=allow_multihost_roots)
+    except PermissionError as error:
+        return str(error)
+    cur = real_root
+    for index, part in enumerate(parts):
+        cur = cur / part
+        try:
+            info = os.lstat(cur)
+        except FileNotFoundError:
+            return f'path disappeared: {cur}'
+        except OSError as error:
+            return f'cannot lstat {cur}: {error}'
+        is_leaf = index == len(parts) - 1
+        if stat.S_ISLNK(info.st_mode):
+            return f'refusing symlink {"target" if is_leaf else "traversal"} at {cur}'
+        if not is_leaf and not stat.S_ISDIR(info.st_mode):
+            return f'non-directory ancestor {cur}'
+    expected = real_root.joinpath(*parts)
+    try:
+        resolved = Path(os.path.realpath(path))
+    except OSError as error:
+        return f'cannot resolve {path}: {error}'
+    if allow_multihost_roots:
+        if resolved != expected or not inside(resolved, real_root) or resolved == real_root:
+            return f'path resolves outside cache root: {path} -> {resolved}'
+    else:
+        real_top = real_root / parts[0]
+        if resolved != expected or not inside(resolved, real_top) or resolved == real_top:
+            return f'path resolves outside {parts[0]}/: {path} -> {resolved}'
+    return ''
+
+
 def _open_existing_lock_at(parent_fd: int, lock_name: str) -> int:
+    """Open an existing lock file for LOCK_EX (O_RDWR for Linux NFS), falling back to O_RDONLY on EACCES/EROFS."""
     try:
         return os.open(lock_name, _LOCK_OPEN_FLAGS, dir_fd=parent_fd)
     except OSError as error:
@@ -966,7 +2230,8 @@ def _open_existing_lock_at(parent_fd: int, lock_name: str) -> int:
         raise
 
 
-def _probe_flock_at(parent_fd: int, lock_name: str, held_inodes: set[int], *, label: str = '') -> str:
+def _probe_flock_at(parent_fd: int, lock_name: str, held_inodes, *, label: str = '') -> str:
+    """Non-creating probe: return a protection reason if lock_name in parent_fd is held or unsafe, else ''."""
     shown = label or lock_name
     try:
         fd = _open_existing_lock_at(parent_fd, lock_name)
@@ -983,11 +2248,11 @@ def _probe_flock_at(parent_fd: int, lock_name: str, held_inodes: set[int], *, la
         if not stat.S_ISREG(info.st_mode):
             return f'non-regular lock file: {shown}'
         if info.st_ino in held_inodes:
-            return f'locked_by_cpu_gate ({shown})'
+            return f'locked by active cpu-gate ({shown})'
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return f'locked_by_cpu_gate ({shown})'
+            return f'locked by active cpu-gate ({shown})'
         except OSError as error:
             return f'cannot probe lock file: {shown} ({error})'
         return ''
@@ -995,7 +2260,7 @@ def _probe_flock_at(parent_fd: int, lock_name: str, held_inodes: set[int], *, la
         os.close(fd)
 
 
-def _probe_tmp_run_locks_at(tmp_fd: int, held_inodes: set[int], *, prefix: str = 'tmp/') -> str:
+def _probe_tmp_run_locks_at(tmp_fd: int, held_inodes, *, prefix: str = 'tmp/') -> str:
     try:
         names = sorted(os.listdir(tmp_fd))
     except OSError:
@@ -1009,8 +2274,9 @@ def _probe_tmp_run_locks_at(tmp_fd: int, held_inodes: set[int], *, prefix: str =
     return ''
 
 
-def _probe_cpu_gate_locks(path: Path, kind: str, held_inodes: set[int]) -> str:
-    if kind == 'cpu_gate':
+def _probe_cpu_gate_locks_path(path: Path, kind: str, held_inodes) -> str:
+    """Read-only probe of cpu-gate flock files protecting a nested cpu-gate scratch or whole build task."""
+    if _is_cpu_gate_kind(kind):
         child_name = path.name
         try:
             parent_fd = os.open(path.parent, _PATH_DIR_OPEN_FLAGS)
@@ -1034,6 +2300,7 @@ def _probe_cpu_gate_locks(path: Path, kind: str, held_inodes: set[int]) -> str:
         finally:
             os.close(parent_fd)
         return ''
+
     if kind == 'build':
         try:
             task_fd = os.open(path, _DIR_OPEN_FLAGS)
@@ -1077,49 +2344,80 @@ def _probe_cpu_gate_locks(path: Path, kind: str, held_inodes: set[int]) -> str:
     return ''
 
 
-# ------------------------- Containment & Descriptor-Bound Removal -------------------------
+def _probe_cpu_gate_locks(candidate: Candidate, env: Environment) -> str:
+    return _probe_cpu_gate_locks_path(candidate.path, candidate.kind, env.held_inodes)
 
 
-def _containment_error(path: Path, root: Path) -> str:
+def _is_wip_instance_lock_file(name: str) -> bool:
+    return name.startswith('.cuteafd-') and name.endswith('.lock')
+
+
+def _wip_instance_lock_names(builds_dir: Path, wip_instance: str) -> list[str]:
+    """Return existing builds/.cuteafd-*-wip-<inst>.lock names (wip.sh:531) matching wip_instance."""
+    if not _is_real_dir(builds_dir):
+        return []
+    suffix = f'-wip-{wip_instance}.lock' if wip_instance else '-wip.lock'
+    found: list[str] = []
     try:
-        real_root = _real(root)
-    except OSError as error:
-        return f'cannot resolve cache root: {error}'
-    rel = None
-    for base in (root, real_root):
+        names = sorted(os.listdir(builds_dir))
+    except OSError:
+        return []
+    for name in names:
+        if name.startswith('.cuteafd-') and name.endswith(suffix):
+            found.append(name)
+    return found
+
+
+def _probe_wip_build_locks(
+    builds_dir: Path | None,
+    wip_root: Path | None,
+    wip_instance: str,
+    held_inodes: set[int],
+    cutoff: float,
+) -> str:
+    """Read-only probe of wip.sh:531-534 flock files (.build.lock and builds/.cuteafd-*-wip-*.lock)."""
+    if wip_root is not None and _is_real_dir(wip_root):
         try:
-            rel = path.relative_to(base)
-            break
-        except ValueError:
-            continue
-    if rel is None:
-        return f'path escapes cache root: {path}'
-    parts = rel.parts
-    if not parts or any(part in ('', '.', '..') for part in parts):
-        return f'invalid candidate path under cache root: {path}'
-    if _has_hard_protected_component(parts):
-        return f'hard_protected: {rel.as_posix()}'
-    cur = real_root
-    for idx, part in enumerate(parts):
-        cur = cur / part
-        try:
-            info = os.lstat(cur)
-        except FileNotFoundError:
-            return f'path disappeared: {cur}'
-        except OSError as error:
-            return f'cannot lstat {cur}: {error}'
-        is_leaf = idx == len(parts) - 1
-        if stat.S_ISLNK(info.st_mode):
-            return f'refusing symlink {"target" if is_leaf else "traversal"} at {cur}'
-        if not is_leaf and not stat.S_ISDIR(info.st_mode):
-            return f'non-directory ancestor {cur}'
-    expected = real_root.joinpath(*parts)
-    try:
-        resolved = _real(path)
-    except OSError as error:
-        return f'cannot resolve {path}: {error}'
-    if resolved != expected or not _inside(resolved, real_root) or resolved == real_root:
-        return f'path resolves outside cache root: {path} -> {resolved}'
+            wip_fd = os.open(wip_root, _PATH_DIR_OPEN_FLAGS)
+        except OSError:
+            wip_fd = None
+        if wip_fd is not None:
+            try:
+                reason = _probe_flock_at(
+                    wip_fd, WIP_BUILD_LOCK, held_inodes, label=f'{wip_root.name}/{WIP_BUILD_LOCK}',
+                )
+                if reason:
+                    return reason.replace('locked by active cpu-gate', 'locked by active wip build')
+                try:
+                    lst = os.lstat(WIP_BUILD_LOCK, dir_fd=wip_fd)
+                    if stat.S_ISREG(lst.st_mode) and lst.st_mtime >= cutoff:
+                        return f'wip_build_lock_within_grace_window ({wip_root.name}/{WIP_BUILD_LOCK})'
+                except OSError:
+                    pass
+            finally:
+                os.close(wip_fd)
+
+    if builds_dir is not None and _is_real_dir(builds_dir) and wip_instance:
+        lock_names = _wip_instance_lock_names(builds_dir, wip_instance)
+        if lock_names:
+            try:
+                b_fd = os.open(builds_dir, _PATH_DIR_OPEN_FLAGS)
+            except OSError:
+                b_fd = None
+            if b_fd is not None:
+                try:
+                    for lname in lock_names:
+                        reason = _probe_flock_at(b_fd, lname, held_inodes, label=f'builds/{lname}')
+                        if reason:
+                            return reason.replace('locked by active cpu-gate', 'locked by active wip build')
+                        try:
+                            lst = os.lstat(lname, dir_fd=b_fd)
+                            if stat.S_ISREG(lst.st_mode) and lst.st_mtime >= cutoff:
+                                return f'wip_instance_lock_within_grace_window (builds/{lname})'
+                        except OSError:
+                            pass
+                finally:
+                    os.close(b_fd)
     return ''
 
 
@@ -1163,37 +2461,52 @@ def _open_dir_for_remove(parent_fd: int, name: str, me: int, *, context: str) ->
             os.close(path_fd)
 
 
-def _open_rel_dir_fd(base_fd: int, parts: tuple[str, ...], *, enum_leaf: bool = False) -> int:
+def _open_rel_dir_fd(base_fd: int, parts, *, enum_leaf: bool = False, collect_inodes: bool = False):
     cur_fd = os.dup(base_fd)
+    inodes = []
     try:
         last = len(parts) - 1
-        for idx, part in enumerate(parts):
+        for index, part in enumerate(parts):
             if part in ('', '.', '..') or '/' in part:
                 raise PermissionError(f'invalid path component: {part!r}')
-            flags = _DIR_OPEN_FLAGS if (enum_leaf and idx == last) else _PATH_DIR_OPEN_FLAGS
+            flags = _DIR_OPEN_FLAGS if (enum_leaf and index == last) else _PATH_DIR_OPEN_FLAGS
             next_fd = _open_dir_nofollow(cur_fd, part, context='traversal', flags=flags)
             os.close(cur_fd)
             cur_fd = next_fd
-        return cur_fd
+            if collect_inodes and index >= 1:
+                info = os.fstat(cur_fd)
+                inodes.append((info.st_dev, info.st_ino))
+        return (cur_fd, inodes) if collect_inodes else cur_fd
     except BaseException:
         os.close(cur_fd)
         raise
 
 
-def _clear_dir_fd(dir_fd: int, me: int):
+def _clear_dir_fd(dir_fd: int, me: int, *, expected_dev: int | None = None) -> None:
+    """Recursively empty dir_fd using only descriptor-relative O_NOFOLLOW ops without crossing st_dev (N1)."""
     info = os.fstat(dir_fd)
+    dev = info.st_dev if expected_dev is None else expected_dev
+    if info.st_dev != dev:
+        raise PermissionError(f'refusing to cross filesystem mount during removal (dev {info.st_dev} != {dev})')
     if info.st_uid == me and (stat.S_IMODE(info.st_mode) & stat.S_IRWXU) != stat.S_IRWXU:
         os.fchmod(dir_fd, stat.S_IMODE(info.st_mode) | stat.S_IRWXU)
     names = os.listdir(dir_fd)
-    if CPU_GATE_TASK_LOCK in names:
-        names = [n for n in names if n != CPU_GATE_TASK_LOCK] + [CPU_GATE_TASK_LOCK]
+    deferred_locks = [n for n in (CPU_GATE_TASK_LOCK, WIP_BUILD_LOCK) if n in names]
+    if deferred_locks:
+        names = [name for name in names if name not in deferred_locks] + deferred_locks
     for name in names:
         child_info = os.lstat(name, dir_fd=dir_fd)
+        if child_info.st_dev != dev:
+            raise PermissionError(f'refusing to cross filesystem mount at {name!r} (dev {child_info.st_dev} != {dev})')
         if stat.S_ISDIR(child_info.st_mode):
             child_fd = _open_dir_for_remove(dir_fd, name, me, context='traversal')
             try:
                 child_stat = os.fstat(child_fd)
-                _clear_dir_fd(child_fd, me)
+                if child_stat.st_dev != dev:
+                    raise PermissionError(
+                        f'refusing to cross filesystem mount at {name!r} (dev {child_stat.st_dev} != {dev})'
+                    )
+                _clear_dir_fd(child_fd, me, expected_dev=dev)
                 cur_child = os.lstat(name, dir_fd=dir_fd)
                 if not stat.S_ISDIR(cur_child.st_mode) or not _same_inode(cur_child, child_stat):
                     raise PermissionError(f'directory replaced during removal: {name!r}')
@@ -1204,110 +2517,909 @@ def _clear_dir_fd(dir_fd: int, me: int):
             os.unlink(name, dir_fd=dir_fd)
 
 
-def _remove_under_root_fd(root_fd: int, root: Path, path: Path):
-    """Remove candidate strictly via O_NOFOLLOW descriptors anchored at root_fd."""
-    err = _containment_error(path, root)
-    if err:
-        raise PermissionError(err)
-    real_root = _real(root)
-    rel = path.relative_to(real_root) if path.is_relative_to(real_root) else path.relative_to(root)
-    parts = rel.parts
-    parent_fd = _open_rel_dir_fd(root_fd, parts[:-1], enum_leaf=False)
-    try:
-        name = parts[-1]
-        info = os.lstat(name, dir_fd=parent_fd)
-        if stat.S_ISLNK(info.st_mode):
-            raise PermissionError(f'refusing symlink target: {name!r}')
-        if not stat.S_ISDIR(info.st_mode):
-            cur = os.lstat(name, dir_fd=parent_fd)
-            if not _same_inode(cur, info):
-                raise PermissionError(f'entry replaced before unlink: {name!r}')
-            os.unlink(name, dir_fd=parent_fd)
-            return
-        target_fd = _open_dir_for_remove(parent_fd, name, os.getuid(), context='target')
+def _remove_opened_entry(
+    parent_fd: int,
+    name: str,
+    target_fd: int | None,
+    target_stat: os.stat_result,
+    *,
+    allow_symlink: bool = False,
+    clear_dir_fn=None,
+) -> None:
+    """Delete an already-opened/verified entry, confirming inode identity before final unlink/rmdir."""
+    if target_fd is not None:
+        if clear_dir_fn is not None:
+            clear_dir_fn(target_fd, os.getuid())
+        else:
+            _clear_dir_fd(target_fd, os.getuid(), expected_dev=target_stat.st_dev)
+        cur_entry = os.lstat(name, dir_fd=parent_fd)
+        if not stat.S_ISDIR(cur_entry.st_mode) or not _same_inode(cur_entry, target_stat):
+            raise PermissionError(f'entry replaced during removal: {name!r}')
         try:
-            target_stat = os.fstat(target_fd)
-            _clear_dir_fd(target_fd, os.getuid())
-            cur = os.lstat(name, dir_fd=parent_fd)
-            if not stat.S_ISDIR(cur.st_mode) or not _same_inode(cur, target_stat):
-                raise PermissionError(f'entry replaced during removal: {name!r}')
-            try:
-                os.rmdir(name, dir_fd=parent_fd)
-            except OSError as error:
-                if error.errno in (errno.ENOTEMPTY, errno.EEXIST):
+            os.rmdir(name, dir_fd=parent_fd)
+        except OSError as error:
+            if error.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                for lock_marker in (CPU_GATE_TASK_LOCK, WIP_BUILD_LOCK):
                     try:
-                        os.lstat(CPU_GATE_TASK_LOCK, dir_fd=target_fd)
+                        os.lstat(lock_marker, dir_fd=target_fd)
                     except OSError:
-                        pass
-                    else:
-                        raise _ReusedDuringDelete('reused by active cpu-gate during deletion') from error
-                raise
+                        continue
+                    raise _ReusedDuringDelete(f'reused by active build/cpu-gate ({lock_marker}) during deletion') from error
+            raise
+        return
+    cur_entry = os.lstat(name, dir_fd=parent_fd)
+    if stat.S_ISLNK(cur_entry.st_mode) and not allow_symlink:
+        raise PermissionError(f'refusing symlink target: {name!r}')
+    if stat.S_ISDIR(cur_entry.st_mode) or not _same_inode(cur_entry, target_stat):
+        raise PermissionError(f'entry replaced before unlink: {name!r}')
+    os.unlink(name, dir_fd=parent_fd)
+
+
+def _remove_entry_at(parent_fd: int, name: str, *, allow_symlink: bool) -> None:
+    if name in ('', '.', '..') or '/' in name:
+        raise PermissionError(f'invalid entry name: {name!r}')
+    info = os.lstat(name, dir_fd=parent_fd)
+    if stat.S_ISLNK(info.st_mode):
+        if not allow_symlink:
+            raise PermissionError(f'refusing symlink target: {name!r}')
+        _remove_opened_entry(parent_fd, name, None, info, allow_symlink=True)
+        return
+    if not stat.S_ISDIR(info.st_mode):
+        _remove_opened_entry(parent_fd, name, None, info, allow_symlink=allow_symlink)
+        return
+    target_fd = _open_dir_for_remove(parent_fd, name, os.getuid(), context='target')
+    try:
+        target_stat = os.fstat(target_fd)
+        _remove_opened_entry(parent_fd, name, target_fd, target_stat, allow_symlink=allow_symlink)
+    finally:
+        os.close(target_fd)
+
+
+def remove(path, *, root=None, root_fd=None, allow_multihost_roots: bool = False) -> None:
+    """Delete path using descriptor-relative O_NOFOLLOW operations; own read-only dirs get u+rwx."""
+    path = Path(path)
+    if root is not None:
+        parts = _relative_candidate_parts(path, root, allow_multihost_roots=allow_multihost_roots)
+        owns_root_fd = root_fd is None
+        if owns_root_fd:
+            root_fd = os.open(Path(os.path.realpath(root)), _ROOT_OPEN_FLAGS)
+        try:
+            parent_fd = _open_rel_dir_fd(root_fd, parts[:-1], enum_leaf=False)
+            try:
+                _remove_entry_at(parent_fd, parts[-1], allow_symlink=False)
+            finally:
+                os.close(parent_fd)
         finally:
-            os.close(target_fd)
+            if owns_root_fd:
+                os.close(root_fd)
+        return
+    if root_fd is not None:
+        raise ValueError('root_fd requires root')
+    parent_fd = os.open(path.parent, _ROOT_OPEN_FLAGS)
+    try:
+        _remove_entry_at(parent_fd, path.name, allow_symlink=True)
     finally:
         os.close(parent_fd)
 
 
-def _prune_empty_wip_run(
+def _verify_root_identity(root: Path, root_fd: int, root_stat: os.stat_result) -> None:
+    """Fail closed if root pathname no longer refers to the pinned root_fd inode or manifest."""
+    try:
+        cur_root = os.stat(root)
+    except OSError as error:
+        raise PinError(f'cache root is no longer accessible ({root}): {error}') from error
+    if not _same_inode(cur_root, root_stat):
+        raise PinError(f'cache root was replaced or moved during run: {root}')
+    try:
+        fd_pin = os.lstat(PINS_FILE, dir_fd=root_fd)
+    except FileNotFoundError:
+        fd_pin = None
+    except OSError as error:
+        raise PinError(f'cannot lstat {PINS_FILE} in cache root: {error}') from error
+    try:
+        path_pin = os.lstat(root / PINS_FILE)
+    except FileNotFoundError:
+        path_pin = None
+    except OSError as error:
+        raise PinError(f'cannot lstat {root / PINS_FILE}: {error}') from error
+    if (fd_pin is None) != (path_pin is None) or (fd_pin is not None and not _same_inode(fd_pin, path_pin)):
+        raise PinError(f'cache root manifest identity diverged from pinned root: {root}')
+
+
+def _acquire_flock_at(parent_fd: int, lock_name: str, *, create_if_missing: bool = False, label: str = ''):
+    """Acquire non-blocking LOCK_EX on lock_name in parent_fd (I3: supports create_if_missing=True).
+
+    Returns (fd, created_inode, reason).
+    """
+    shown = label or lock_name
+    created = False
+    try:
+        fd = _open_existing_lock_at(parent_fd, lock_name)
+    except FileNotFoundError:
+        if not create_if_missing:
+            return None, None, ''
+        try:
+            fd = os.open(lock_name, _LOCK_CREATE_FLAGS, 0o600, dir_fd=parent_fd)
+            created = True
+        except FileExistsError:
+            try:
+                fd = _open_existing_lock_at(parent_fd, lock_name)
+            except OSError as error:
+                if error.errno == errno.ELOOP:
+                    return None, None, f'refusing symlink lock file: {shown}'
+                if error.errno == errno.EISDIR:
+                    return None, None, f'non-regular lock file: {shown}'
+                return None, None, f'cannot open lock file: {shown} ({error})'
+        except OSError as error:
+            if error.errno == errno.ELOOP:
+                return None, None, f'refusing symlink lock file: {shown}'
+            if error.errno == errno.EISDIR:
+                return None, None, f'non-regular lock file: {shown}'
+            return None, None, f'cannot create lock file: {shown} ({error})'
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            return None, None, f'refusing symlink lock file: {shown}'
+        if error.errno == errno.EISDIR:
+            return None, None, f'non-regular lock file: {shown}'
+        return None, None, f'cannot open lock file: {shown} ({error})'
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            os.close(fd)
+            return None, None, f'non-regular lock file: {shown}'
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return None, None, f'locked by active cpu-gate ({shown})'
+        except OSError as error:
+            os.close(fd)
+            return None, None, f'cannot lock file: {shown} ({error})'
+        return fd, ((info.st_dev, info.st_ino) if created else None), ''
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _acquire_tmp_run_locks_at(tmp_fd: int, lock_fds: list, *, prefix: str = 'tmp/') -> str:
+    try:
+        names = sorted(os.listdir(tmp_fd))
+    except OSError:
+        return ''
+    for name in names:
+        if not _is_run_scratch_lock(name):
+            continue
+        fd, _, reason = _acquire_flock_at(tmp_fd, name, create_if_missing=False, label=f'{prefix}{name}')
+        if reason:
+            return reason
+        if fd is not None:
+            lock_fds.append(fd)
+    return ''
+
+
+def _open_candidate_fd(
     root_fd: int,
     root: Path,
-    cutoff: float,
-    pins: list[PinEntry],
-    emptied_parents: set[Path] | None = None,
-) -> int:
-    real_root = _real(root)
-    wip_run = real_root / 'wip-run'
-    emptied = emptied_parents or set()
-    if not _is_real_dir(wip_run):
-        return 0
+    path: Path,
+    *,
+    kind: str = '',
+    allow_multihost_roots: bool = False,
+):
+    """Open candidate descriptors anchored at root_fd and acquire cpu-gate flocks before scanning (I3).
+
+    Returns (parent_fd, child_name, target_fd, target_stat, ancestor_inodes,
+             lock_fds, created_inodes, adjusted_mtimes, lock_reason).
+    """
+    parts = _relative_candidate_parts(path, root, allow_multihost_roots=allow_multihost_roots)
+    parent_fd, ancestor_inodes = _open_rel_dir_fd(
+        root_fd, parts[:-1], enum_leaf=False, collect_inodes=True,
+    )
+    if parts[0] != 'wip-run':
+        ancestor_inodes = []
+    child_name = parts[-1]
+    target_fd = None
+    lock_fds = []
+    created_inodes = set()
+    adjusted_mtimes = {}
+
+    def close_all():
+        if target_fd is not None:
+            os.close(target_fd)
+        for fd in lock_fds:
+            os.close(fd)
+        os.close(parent_fd)
+
     try:
-        base_fd = _open_rel_dir_fd(root_fd, ('wip-run',), enum_leaf=True)
+        info = os.lstat(child_name, dir_fd=parent_fd)
+        if stat.S_ISLNK(info.st_mode):
+            raise PermissionError(f'refusing symlink target: {child_name!r}')
+
+        if _is_cpu_gate_kind(kind) and _is_cpu_gate_target(child_name):
+            fd, _, lock_reason = _acquire_flock_at(
+                parent_fd,
+                f'.{child_name}.lock',
+                create_if_missing=(child_name in CPU_GATE_PRIMARY_TARGETS),
+            )
+            if lock_reason:
+                close_all()
+                return None, child_name, None, None, ancestor_inodes, [], set(), {}, lock_reason
+            if fd is not None:
+                lock_fds.append(fd)
+            info = os.lstat(child_name, dir_fd=parent_fd)
+            if stat.S_ISLNK(info.st_mode):
+                raise PermissionError(f'refusing symlink target: {child_name!r}')
+            if stat.S_ISDIR(info.st_mode):
+                target_fd = _open_dir_nofollow(parent_fd, child_name, context='target')
+                target_stat = os.fstat(target_fd)
+            else:
+                target_stat = info
+            return (parent_fd, child_name, target_fd, target_stat, ancestor_inodes,
+                    lock_fds, created_inodes, adjusted_mtimes, '')
+
+        if _is_cpu_gate_kind(kind) and child_name == 'tmp':
+            fd, _, lock_reason = _acquire_flock_at(parent_fd, '.tmp.lock', create_if_missing=True)
+            if lock_reason:
+                close_all()
+                return None, child_name, None, None, ancestor_inodes, [], set(), {}, lock_reason
+            if fd is not None:
+                lock_fds.append(fd)
+            info = os.lstat(child_name, dir_fd=parent_fd)
+            if stat.S_ISLNK(info.st_mode):
+                raise PermissionError(f'refusing symlink target: {child_name!r}')
+            if stat.S_ISDIR(info.st_mode):
+                target_fd = _open_dir_nofollow(parent_fd, child_name, context='target')
+                lock_reason = _acquire_tmp_run_locks_at(target_fd, lock_fds)
+                if lock_reason:
+                    close_all()
+                    return None, child_name, None, None, ancestor_inodes, [], set(), {}, lock_reason
+                target_stat = os.fstat(target_fd)
+            else:
+                target_stat = info
+            return (parent_fd, child_name, target_fd, target_stat, ancestor_inodes,
+                    lock_fds, created_inodes, adjusted_mtimes, '')
+
+        if stat.S_ISDIR(info.st_mode):
+            target_fd = _open_dir_nofollow(parent_fd, child_name, context='target')
+            if kind == 'wip_root':
+                # Hardening (#584 R2): acquire wip.sh:531-534 .build.lock and sibling .cuteafd-*-wip-<inst>.lock!
+                pre_wip_stat = os.fstat(target_fd)
+                wip_lock_fd, wip_created, lock_reason = _acquire_flock_at(
+                    target_fd, WIP_BUILD_LOCK, create_if_missing=True, label=f'{child_name}/{WIP_BUILD_LOCK}',
+                )
+                if lock_reason:
+                    close_all()
+                    return None, child_name, None, None, ancestor_inodes, [], set(), {}, lock_reason.replace(
+                        'locked by active cpu-gate', 'locked by active wip build'
+                    )
+                if wip_lock_fd is not None:
+                    lock_fds.append(wip_lock_fd)
+                if wip_created is not None:
+                    created_inodes.add(wip_created)
+                    post_wip_stat = os.fstat(target_fd)
+                    adjusted_mtimes[(pre_wip_stat.st_dev, pre_wip_stat.st_ino)] = (
+                        post_wip_stat.st_mtime_ns, pre_wip_stat.st_mtime,
+                    )
+                wip_inst = _wip_instance_from_build_name(child_name)
+                if wip_inst:
+                    suffix = f'-wip-{wip_inst}.lock'
+                    try:
+                        parent_names = sorted(os.listdir(parent_fd))
+                    except OSError:
+                        parent_names = []
+                    for pname in parent_names:
+                        if not (pname.startswith('.cuteafd-') and pname.endswith(suffix)):
+                            continue
+                        inst_fd, _, lock_reason = _acquire_flock_at(
+                            parent_fd, pname, create_if_missing=False, label=f'builds/{pname}',
+                        )
+                        if lock_reason:
+                            close_all()
+                            return None, child_name, None, None, ancestor_inodes, [], set(), {}, lock_reason.replace(
+                                'locked by active cpu-gate', 'locked by active wip build'
+                            )
+                        if inst_fd is not None:
+                            lock_fds.append(inst_fd)
+            if kind == 'build':
+                pre_task_stat = os.fstat(target_fd)
+                task_lock_fd, task_created, lock_reason = _acquire_flock_at(
+                    target_fd, CPU_GATE_TASK_LOCK, create_if_missing=True,
+                )
+                if lock_reason:
+                    close_all()
+                    return None, child_name, None, None, ancestor_inodes, [], set(), {}, lock_reason
+                if task_lock_fd is not None:
+                    lock_fds.append(task_lock_fd)
+                if task_created is not None:
+                    created_inodes.add(task_created)
+                    post_task_stat = os.fstat(target_fd)
+                    adjusted_mtimes[(pre_task_stat.st_dev, pre_task_stat.st_ino)] = (
+                        post_task_stat.st_mtime_ns, pre_task_stat.st_mtime,
+                    )
+                for side in ('head', 'base'):
+                    try:
+                        side_fd = os.open(side, _DIR_OPEN_FLAGS, dir_fd=target_fd)
+                    except OSError:
+                        continue
+                    try:
+                        pre_side_stat = os.fstat(side_fd)
+                        any_created_in_side = False
+                        try:
+                            entries = sorted(os.listdir(side_fd))
+                        except OSError:
+                            entries = []
+                        locked_names = set()
+                        for entry in entries:
+                            if not _is_cpu_gate_side_lock(entry):
+                                continue
+                            fd, _, lock_reason = _acquire_flock_at(
+                                side_fd, entry, create_if_missing=False, label=f'{side}/{entry}',
+                            )
+                            if lock_reason:
+                                close_all()
+                                return None, child_name, None, None, ancestor_inodes, [], set(), {}, lock_reason
+                            if fd is not None:
+                                lock_fds.append(fd)
+                                locked_names.add(entry)
+                        for entry in entries:
+                            if entry != 'tmp' and entry not in CPU_GATE_PRIMARY_TARGETS:
+                                continue
+                            lock_name = f'.{entry}.lock'
+                            if lock_name in locked_names:
+                                continue
+                            try:
+                                entry_info = os.lstat(entry, dir_fd=side_fd)
+                            except OSError:
+                                continue
+                            if not stat.S_ISDIR(entry_info.st_mode):
+                                continue
+                            fd, created_inode, lock_reason = _acquire_flock_at(
+                                side_fd, lock_name, create_if_missing=True, label=f'{side}/{lock_name}',
+                            )
+                            if lock_reason:
+                                close_all()
+                                return None, child_name, None, None, ancestor_inodes, [], set(), {}, lock_reason
+                            if fd is not None:
+                                lock_fds.append(fd)
+                                locked_names.add(lock_name)
+                            if created_inode is not None:
+                                created_inodes.add(created_inode)
+                                any_created_in_side = True
+                        if any_created_in_side:
+                            post_side_stat = os.fstat(side_fd)
+                            adjusted_mtimes[(pre_side_stat.st_dev, pre_side_stat.st_ino)] = (
+                                post_side_stat.st_mtime_ns, pre_side_stat.st_mtime,
+                            )
+                        try:
+                            tmp_fd = os.open('tmp', _DIR_OPEN_FLAGS, dir_fd=side_fd)
+                        except OSError:
+                            tmp_fd = None
+                        if tmp_fd is not None:
+                            try:
+                                lock_reason = _acquire_tmp_run_locks_at(tmp_fd, lock_fds, prefix=f'{side}/tmp/')
+                            finally:
+                                os.close(tmp_fd)
+                            if lock_reason:
+                                close_all()
+                                return None, child_name, None, None, ancestor_inodes, [], set(), {}, lock_reason
+                    finally:
+                        os.close(side_fd)
+            target_stat = os.fstat(target_fd)
+        else:
+            target_stat = info
+        return (parent_fd, child_name, target_fd, target_stat, ancestor_inodes,
+                lock_fds, created_inodes, adjusted_mtimes, '')
+    except BaseException:
+        close_all()
+        raise
+
+
+def _prune_empty_fd(
+    dir_fd: int,
+    logical_path: Path,
+    canonical_path: Path,
+    cutoff: float,
+    emptied_inodes: set,
+    emptied_paths: set,
+    pins,
+    *,
+    expected_dev: int | None = None,
+) -> int:
+    removed = 0
+    try:
+        parent_stat = os.fstat(dir_fd)
+        dev = parent_stat.st_dev if expected_dev is None else expected_dev
+        names = sorted(os.listdir(dir_fd))
     except OSError:
         return 0
-
-    def walk(dir_fd: int, cur_path: Path) -> int:
-        removed = 0
+    for name in names:
         try:
-            names = sorted(os.listdir(dir_fd))
+            info = os.lstat(name, dir_fd=dir_fd)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(info.st_mode) or info.st_dev != dev:
+            continue
+        child_logical = logical_path / name
+        child_canonical = canonical_path / name
+        try:
+            child_fd = os.open(name, _DIR_OPEN_FLAGS, dir_fd=dir_fd)
+        except OSError:
+            continue
+        try:
+            pre_stat = os.fstat(child_fd)
+            if pre_stat.st_dev != dev:
+                continue
+            removed_below = _prune_empty_fd(
+                child_fd, child_logical, child_canonical, cutoff, emptied_inodes, emptied_paths, pins,
+                expected_dev=dev,
+            )
+            removed += removed_below
+            if pins and any(
+                related(child_canonical, protected) or related(child_logical, protected)
+                for pin in pins
+                for protected in pin.protected_paths
+            ):
+                continue
+            if os.listdir(child_fd):
+                continue
+            cur_stat = os.fstat(child_fd)
+            child_inode = (cur_stat.st_dev, cur_stat.st_ino)
+            was_emptied = (
+                child_inode in emptied_inodes
+                or (removed_below > 0 and pre_stat.st_mtime < cutoff)
+                or (emptied_paths and (child_logical in emptied_paths or child_canonical in emptied_paths))
+            )
+            if not (cur_stat.st_mtime < cutoff or was_emptied):
+                continue
+            cur_entry = os.lstat(name, dir_fd=dir_fd)
+            if not stat.S_ISDIR(cur_entry.st_mode) or not _same_inode(cur_entry, cur_stat):
+                continue
+            os.rmdir(name, dir_fd=dir_fd)
+            removed += 1
+        except OSError:
+            continue
+        finally:
+            os.close(child_fd)
+    return removed
+
+
+def prune_empty(
+    directory,
+    cutoff: float,
+    emptied=(),
+    pins=(),
+    *,
+    root=None,
+    root_fd=None,
+    dir_fd=None,
+    emptied_inodes=(),
+) -> int:
+    """Remove empty directories under wip-run exclusively via O_NOFOLLOW descriptors."""
+    directory = Path(directory)
+    inode_set = set(emptied_inodes)
+    path_set = set()
+    for item in emptied:
+        if isinstance(item, tuple) and len(item) == 2:
+            inode_set.add(item)
+        else:
+            path_set.add(item)
+    if dir_fd is not None:
+        canonical_base = None
+        if root is not None:
+            root = Path(root)
+            real_root = Path(os.path.realpath(root))
+            for base in (root, real_root):
+                try:
+                    canonical_base = real_root.joinpath(*directory.relative_to(base).parts)
+                    break
+                except ValueError:
+                    continue
+        if canonical_base is None:
+            canonical_base = Path(os.path.realpath(directory.parent)) / directory.name
+        return _prune_empty_fd(dir_fd, directory, canonical_base, cutoff, inode_set, path_set, pins)
+    if root is not None:
+        root = Path(root)
+        real_root = Path(os.path.realpath(root))
+        rel = None
+        for base in (root, real_root):
+            try:
+                rel = directory.relative_to(base)
+                break
+            except ValueError:
+                continue
+        if rel is None or not rel.parts or any(part in ('', '.', '..') for part in rel.parts):
+            return 0
+        canonical_base = real_root.joinpath(*rel.parts)
+        owns_root_fd = root_fd is None
+        if owns_root_fd:
+            try:
+                root_fd = os.open(real_root, _ROOT_OPEN_FLAGS)
+            except OSError:
+                return 0
+        try:
+            try:
+                base_fd = _open_rel_dir_fd(root_fd, rel.parts, enum_leaf=True)
+            except OSError:
+                return 0
+            try:
+                return _prune_empty_fd(base_fd, directory, canonical_base, cutoff, inode_set, path_set, pins)
+            finally:
+                os.close(base_fd)
+        finally:
+            if owns_root_fd:
+                os.close(root_fd)
+    if root_fd is not None:
+        raise ValueError('root_fd requires root')
+    if directory.name in ('', '.', '..'):
+        return 0
+    canonical_base = Path(os.path.realpath(directory.parent)) / directory.name
+    try:
+        parent_fd = os.open(directory.parent, _ROOT_OPEN_FLAGS)
+    except OSError:
+        return 0
+    try:
+        try:
+            base_fd = os.open(directory.name, _DIR_OPEN_FLAGS, dir_fd=parent_fd)
         except OSError:
             return 0
-        for name in names:
-            try:
-                info = os.lstat(name, dir_fd=dir_fd)
-            except OSError:
+        try:
+            return _prune_empty_fd(base_fd, directory, canonical_base, cutoff, inode_set, path_set, pins)
+        finally:
+            os.close(base_fd)
+    finally:
+        os.close(parent_fd)
+
+
+# ------------------------- Single-Host Selection & Collection (Unified I9) -------------------------
+
+
+def layouts(directory: Path, depth: int = 0):
+    """Staged WIP layouts and *.tmp staging directories, at most four levels down."""
+    if not _is_real_dir(directory):
+        return
+    try:
+        entries = sorted(directory.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        mode = _lstat_mode(entry)
+        if mode is None:
+            continue
+        if stat.S_ISLNK(mode):
+            log(f'skipping symlink entry: {entry}')
+            continue
+        if not stat.S_ISDIR(mode):
+            continue
+        if entry.name.endswith('.tmp') or any(_is_real_dir(entry / child) for child in LAYOUT_CHILDREN):
+            yield entry
+        elif depth < 3:
+            yield from layouts(entry, depth + 1)
+
+
+def candidates(root) -> list[Candidate]:
+    root = Path(root)
+    real_root = Path(os.path.realpath(root))
+    builds = root / 'builds'
+    found: list[Candidate] = []
+    builds_mode = _lstat_mode(builds)
+    if builds_mode is not None and stat.S_ISLNK(builds_mode):
+        log(f'skipping symlink directory: {builds}')
+    elif (builds_mode is not None and stat.S_ISDIR(builds_mode)
+          and Path(os.path.realpath(builds)) == real_root / 'builds'):
+        for entry in sorted(builds.iterdir()):
+            if entry.name in PROTECTED_BUILDS:
                 continue
-            if not stat.S_ISDIR(info.st_mode):
+            entry_mode = _lstat_mode(entry)
+            if entry_mode is None:
                 continue
-            child_path = cur_path / name
-            try:
-                child_fd = os.open(name, _DIR_OPEN_FLAGS, dir_fd=dir_fd)
-            except OSError:
+            if stat.S_ISLNK(entry_mode):
+                log(f'skipping symlink entry: {entry}')
                 continue
-            try:
-                removed_below = walk(child_fd, child_path)
-                removed += removed_below
-                if _pin_reason_for_path(child_path, pins):
-                    continue
-                if os.listdir(child_fd):
-                    continue
-                cur_stat = os.fstat(child_fd)
-                if cur_stat.st_mtime >= cutoff and child_path not in emptied and removed_below == 0:
-                    continue
-                cur_entry = os.lstat(name, dir_fd=dir_fd)
-                if not stat.S_ISDIR(cur_entry.st_mode) or not _same_inode(cur_entry, cur_stat):
-                    continue
-                os.rmdir(name, dir_fd=dir_fd)
-                removed += 1
-            except OSError:
+            if _containment_error(entry, root):
                 continue
-            finally:
-                os.close(child_fd)
-        return removed
+            found.append(Candidate(entry, 'build'))
+            if not stat.S_ISDIR(entry_mode):
+                continue
+            for side in ('head', 'base'):
+                side_dir = entry / side
+                side_mode = _lstat_mode(side_dir)
+                if side_mode is None:
+                    continue
+                if stat.S_ISLNK(side_mode):
+                    log(f'skipping symlink directory: {side_dir}')
+                    continue
+                if not stat.S_ISDIR(side_mode):
+                    continue
+                try:
+                    side_entries = [p for p in sorted(side_dir.iterdir()) if _is_cpu_gate_scratch(p.name)]
+                except OSError:
+                    side_entries = [side_dir / name for name in CPU_GATE_SCRATCH_KNOWN]
+                for path in side_entries:
+                    path_mode = _lstat_mode(path)
+                    if path_mode is None:
+                        continue
+                    if stat.S_ISLNK(path_mode):
+                        log(f'skipping symlink directory: {path}')
+                        continue
+                    if stat.S_ISDIR(path_mode) and not _containment_error(path, root):
+                        found.append(Candidate(path, 'cpu-gate'))
+    wip_run = root / 'wip-run'
+    wip_mode = _lstat_mode(wip_run)
+    if wip_mode is not None and stat.S_ISLNK(wip_mode):
+        log(f'skipping symlink directory: {wip_run}')
+    elif (wip_mode is not None and stat.S_ISDIR(wip_mode)
+          and Path(os.path.realpath(wip_run)) == real_root / 'wip-run'):
+        for path in layouts(wip_run):
+            if not _containment_error(path, root):
+                found.append(Candidate(path, 'wip-run'))
+    return found
+
+
+def protection(candidate: Candidate, env: Environment, *, skip_cpu_gate_locks: bool = False, ignore_held_inodes=()) -> str:
+    """Why this candidate must stay, or '' when nothing protects it."""
+    pin_reason = pin_protection_reason(candidate.path, env.pins)
+    if pin_reason:
+        return pin_reason
+    target = real(candidate.path)
+    for source in env.mounts:
+        if related(target, source):
+            return f'mounted by a Docker container: {source}'
+    for path in env.busy:
+        if inside(path, target):
+            return f'in use by a process: {path}'
+    held = (candidate.inodes & env.held_inodes) - set(ignore_held_inodes)
+    if held:
+        return f'holds a locked file (inode {min(held)})'
+    if not skip_cpu_gate_locks:
+        lock_reason = _probe_cpu_gate_locks(candidate, env)
+        if lock_reason:
+            return lock_reason
+    return ''
+
+
+def plan(root, days: float, now: float, env: Environment):
+    """Decide every single-host candidate: (to delete, kept with a reason)."""
+    cutoff = now - days * 86400
+    chosen, kept = [], []
+    for candidate in candidates(root):
+        if any(inside(candidate.path, c.path) for c in chosen):
+            continue
+        containment = _containment_error(candidate.path, root)
+        if containment:
+            candidate.reason = containment
+            kept.append(candidate)
+            continue
+        scan(candidate, cutoff)
+        if not candidate.reason and candidate.newest >= cutoff:
+            continue
+        candidate.reason = candidate.reason or protection(candidate, env)
+        (kept if candidate.reason else chosen).append(candidate)
+    return chosen, kept
+
+
+def builder_prune(days: float, dry_run: bool, *, docker_bin: str = 'docker') -> str:
+    if not docker_available(docker_bin):
+        return 'docker absent'
+    command = [docker_bin, 'builder', 'prune', '--filter', f'until={int(days * 24)}h', '-f']
+    if dry_run:
+        return 'would run: ' + ' '.join(command)
+    result = subprocess.run(command, capture_output=True, text=True, timeout=1800)
+    if result.returncode:
+        return f'builder prune failed (exit {result.returncode})'
+    total = [line for line in result.stdout.splitlines() if line.lower().startswith('total')]
+    return 'builder ' + (total[-1].split(':', 1)[-1].strip() if total else 'nothing') + ' reclaimed'
+
+
+def gather(
+    root,
+    *,
+    now_utc=None,
+    today=None,
+    docker_mounts_fn=None,
+    process_paths_fn=None,
+    held_lock_inodes_fn=None,
+):
+    manifest = load_pin_manifest(root, now_utc=now_utc, today=today)
+    mounts = (docker_mounts_fn or docker_mounts)()
+    if mounts is None:
+        return None, 0, manifest
+    busy, partial = (process_paths_fn or process_paths)(root)
+    inodes = (held_lock_inodes_fn or held_lock_inodes)()
+    return Environment(mounts=mounts, busy=busy, held_inodes=inodes, pins=manifest.active), partial, manifest
+
+
+def collect(
+    root,
+    args,
+    *,
+    now_utc=None,
+    gather_fn=None,
+    remove_fn=None,
+    default_remove_fn=None,
+    open_candidate_fn=None,
+    remove_opened_fn=None,
+    clear_dir_fn=None,
+    builder_prune_fn=None,
+) -> int:
+    """Single-host GC execution backed by the shared safety/locking/removal engine (I9)."""
+    root = Path(root)
+    start_dt = utc_now(now_utc)
+    now = start_dt.timestamp()
+    cutoff = now - args.days * 86400
+    real.cache_clear()
+    _gather = gather_fn or gather
+    _open_cand = open_candidate_fn or _open_candidate_fd
+    _remove_opened = remove_opened_fn or _remove_opened_entry
+    _builder_prune = builder_prune_fn or builder_prune
+    use_custom_remove = (remove_fn is not None and default_remove_fn is not None and remove_fn is not default_remove_fn)
 
     try:
-        return walk(base_fd, wip_run)
+        root_fd = os.open(Path(os.path.realpath(root)), _ROOT_OPEN_FLAGS)
+        root_stat = os.fstat(root_fd)
+    except OSError as error:
+        return abort_run(root, f'cannot open cache root ({root}): {error}', dry_run=args.dry_run, now_utc=start_dt)
+    try:
+        try:
+            _verify_root_identity(root, root_fd, root_stat)
+            env, partial, manifest = _gather(root, now_utc=start_dt)
+            _verify_root_identity(root, root_fd, root_stat)
+        except (PinError, OSError) as error:
+            reason = f'invalid evidence pin manifest ({root / PINS_FILE}): {error}'
+            return abort_run(root, reason, dry_run=args.dry_run, now_utc=start_dt)
+        gathered = time.time()
+        if env is None:
+            reason = 'docker is installed but its containers could not be listed'
+            return abort_run(root, reason, dry_run=args.dry_run, now_utc=start_dt)
+        if partial:
+            log(f'{partial} of our processes could only be partly read; their cwd/open files are not checked')
+        report_pins(manifest, emit=log)
+        active_pins = env.pins
+        chosen, kept = plan(root, args.days, now, env)
+        before = free_bytes(root)
+        deleted, deleted_allocated, errors, emptied_inodes = 0, 0, [], set()
+        for candidate in chosen:
+            age = (now - candidate.newest) / 86400
+            line = f'{candidate.kind:8} {gib(candidate.allocated):>10}  idle {age:5.1f} d  {candidate.path}'
+            if args.dry_run:
+                print('would delete ' + line)
+                continue
+            real.cache_clear()
+            reread_dt = start_dt if now_utc is not None else utc_now()
+            try:
+                _verify_root_identity(root, root_fd, root_stat)
+                if time.time() - gathered > 60:
+                    env, _, manifest = _gather(root, now_utc=reread_dt)
+                    gathered = time.time()
+                else:
+                    manifest = load_pin_manifest(root, now_utc=reread_dt)
+                    if env is not None:
+                        env.pins = manifest.active
+                _verify_root_identity(root, root_fd, root_stat)
+                active_pins = manifest.active
+            except (PinError, OSError) as error:
+                reason = f'invalid evidence pin manifest ({root / PINS_FILE}): {error}'
+                kept_lines = [f'kept     {c.kind:8} {c.path}: {c.reason}' for c in kept]
+                return abort_run(
+                    root, reason, log_suffix='aborting remaining deletions',
+                    dry_run=args.dry_run, before=before, deleted=deleted, total=len(chosen),
+                    deleted_allocated=deleted_allocated, kept=len(kept), errors=len(errors),
+                    kept_lines=kept_lines, now_utc=reread_dt,
+                )
+            containment = _containment_error(candidate.path, root)
+            if containment:
+                kept.append(Candidate(candidate.path, candidate.kind, reason=containment))
+                continue
+            pin_reason = pin_protection_reason(candidate.path, active_pins)
+            if pin_reason:
+                kept.append(Candidate(candidate.path, candidate.kind, reason=pin_reason))
+                continue
+            try:
+                (parent_fd, child_name, target_fd, target_stat, ancestor_inodes,
+                 lock_fds, created_inodes, adjusted_mtimes, lock_reason) = _open_cand(
+                    root_fd, root, candidate.path, kind=candidate.kind,
+                )
+            except OSError as error:
+                errors.append(f'{candidate.path}: {error}')
+                log(f'could not delete {candidate.path}: {error}')
+                continue
+            if lock_reason:
+                kept.append(Candidate(candidate.path, candidate.kind, reason=lock_reason))
+                continue
+            try:
+                fresh = Candidate(candidate.path, candidate.kind)
+                scan_fd(fresh, cutoff, target_fd=target_fd, target_stat=target_stat,
+                        ignore_inodes=created_inodes, adjusted_mtimes=adjusted_mtimes)
+                own_lock_inodes = {os.fstat(fd).st_ino for fd in lock_fds}
+                reason = 'docker query failed' if env is None else fresh.reason or (
+                    'used again' if fresh.newest >= cutoff else protection(
+                        fresh, env, skip_cpu_gate_locks=True, ignore_held_inodes=own_lock_inodes,
+                    ))
+                if reason:
+                    kept.append(Candidate(candidate.path, candidate.kind, reason=reason))
+                    continue
+                try:
+                    _verify_root_identity(root, root_fd, root_stat)
+                except (PinError, OSError) as error:
+                    reason = f'invalid evidence pin manifest ({root / PINS_FILE}): {error}'
+                    kept_lines = [f'kept     {c.kind:8} {c.path}: {c.reason}' for c in kept]
+                    return abort_run(
+                        root, reason, log_suffix='aborting remaining deletions',
+                        dry_run=args.dry_run, before=before, deleted=deleted, total=len(chosen),
+                        deleted_allocated=deleted_allocated, kept=len(kept), errors=len(errors),
+                        kept_lines=kept_lines, now_utc=reread_dt,
+                    )
+                cur_entry = os.lstat(child_name, dir_fd=parent_fd)
+                if not _same_inode(cur_entry, target_stat):
+                    kept.append(Candidate(candidate.path, candidate.kind, reason='entry replaced before deletion'))
+                    continue
+                if use_custom_remove:
+                    remove_fn(candidate.path)
+                elif remove_opened_fn is not None:
+                    _remove_opened(parent_fd, child_name, target_fd, target_stat, allow_symlink=False)
+                else:
+                    _remove_opened_entry(
+                        parent_fd, child_name, target_fd, target_stat,
+                        allow_symlink=False, clear_dir_fn=clear_dir_fn,
+                    )
+                deleted += 1
+                deleted_allocated += candidate.allocated
+                emptied_inodes.update(ancestor_inodes)
+                print('deleted ' + line)
+            except _ReusedDuringDelete as reused:
+                kept.append(Candidate(candidate.path, candidate.kind, reason=str(reused)))
+            except OSError as error:
+                errors.append(f'{candidate.path}: {error}')
+                log(f'could not delete {candidate.path}: {error}')
+            finally:
+                if target_fd is not None:
+                    os.close(target_fd)
+                for fd in lock_fds:
+                    os.close(fd)
+                os.close(parent_fd)
+        for candidate in kept:
+            print(f'kept     {candidate.kind:8} {candidate.path}: {candidate.reason}')
+        if not args.dry_run:
+            wip_fd = None
+            try:
+                wip_fd = _open_rel_dir_fd(root_fd, ('wip-run',), enum_leaf=True)
+            except OSError:
+                wip_fd = None
+            if wip_fd is not None:
+                try:
+                    real.cache_clear()
+                    reread_dt = start_dt if now_utc is not None else utc_now()
+                    try:
+                        _verify_root_identity(root, root_fd, root_stat)
+                        manifest = load_pin_manifest(root, now_utc=reread_dt)
+                        _verify_root_identity(root, root_fd, root_stat)
+                        active_pins = manifest.active
+                    except (PinError, OSError) as error:
+                        reason = f'invalid evidence pin manifest ({root / PINS_FILE}): {error}'
+                        return abort_run(
+                            root, reason, log_suffix='aborting empty-directory cleanup',
+                            dry_run=args.dry_run, before=before, deleted=deleted, total=len(chosen),
+                            deleted_allocated=deleted_allocated, kept=len(kept), errors=len(errors), now_utc=reread_dt,
+                        )
+                    prune_empty(root / 'wip-run', cutoff, pins=active_pins,
+                                root=root, root_fd=root_fd, dir_fd=wip_fd,
+                                emptied_inodes=emptied_inodes)
+                finally:
+                    os.close(wip_fd)
     finally:
-        os.close(base_fd)
+        os.close(root_fd)
+    docker = 'docker prune skipped' if args.no_docker_prune else _builder_prune(args.days, args.dry_run)
+    freed = free_bytes(root) - before
+    allocated = sum(c.allocated for c in chosen)
+    end_dt = start_dt if now_utc is not None else utc_now()
+    pins_summary = (f'pins active={len(manifest.active)} expired={len(manifest.expired)} '
+                    f'missing={len(manifest.missing_targets)}')
+    summary = (f'{utc_stamp(end_dt)} days={args.days:g} '
+               + (f'would delete {len(chosen)} ({gib(allocated)} allocated, shared extents not freed)'
+                  if args.dry_run else f'deleted {deleted}/{len(chosen)} freed {gib(freed)} (df)')
+               + f' kept {len(kept)} errors {len(errors)}; {docker}; {pins_summary}')
+    print(summary)
+    if not args.dry_run:
+        append_gc_log(root, summary, do_fsync=True)
+    return 1 if errors else 0
 
 
 # ------------------------- Placement & PMUL Inspection -------------------------
@@ -1328,21 +3440,28 @@ def _read_engine_commit(pub_dir: Path) -> str | None:
 
 
 def _read_current_inputs_metadata(store_dir: Path, current_target: Path) -> tuple[set[str], dict[str, str]]:
-    """Extract sparkinfer_revision and pmul_aot_inputs sha256s from current/INPUTS.json."""
+    """Extract sparkinfer_revision and pmul_aot_inputs sha256s from current/INPUTS.json (fail closed: I5)."""
     revs: set[str] = set()
     shas: dict[str, str] = {}
     inputs_file = current_target / 'INPUTS.json'
     try:
+        st = os.lstat(inputs_file)
+        if not stat.S_ISREG(st.st_mode):
+            raise LivenessError(f'current placement INPUTS.json is not a regular file: {inputs_file}')
         raw = inputs_file.read_bytes()
         data = json.loads(raw.decode('utf-8'))
-    except (OSError, UnicodeDecodeError, ValueError):
-        return revs, shas
+    except LivenessError:
+        raise
+    except (OSError, UnicodeDecodeError, ValueError) as error:
+        raise LivenessError(f'unreadable or malformed current INPUTS.json ({inputs_file}): {error}') from error
     if not isinstance(data, dict):
-        return revs, shas
+        raise LivenessError(f'current INPUTS.json root must be a JSON object: {inputs_file}')
     rev = data.get('sparkinfer_revision')
     if isinstance(rev, str) and len(rev) >= 8 and all(c in '0123456789abcdefABCDEF' for c in rev):
         revs.add(rev.lower())
     pmul = data.get('pmul_aot_inputs')
+    if pmul is not None and not isinstance(pmul, dict):
+        raise LivenessError(f'current INPUTS.json pmul_aot_inputs must be an object: {inputs_file}')
     if isinstance(pmul, dict):
         label = f'{store_dir.name}/{current_target.name} (current)'
         for key, sha in pmul.items():
@@ -1358,18 +3477,23 @@ def _sealed_slot_commits(builds_dir: Path) -> dict[str, str]:
     for meta in sorted(builds_dir.glob('*/slots/*/*/META.json')):
         identity = meta.parent / 'workspace/BUILD_IDENTITY.json'
         try:
-            commit = json.loads(identity.read_text(encoding='utf-8')).get('commit')
-        except (OSError, ValueError, AttributeError):
+            st = os.lstat(identity)
+        except FileNotFoundError:
             continue
+        except OSError as error:
+            raise LivenessError(f'cannot stat sealed slot identity {identity}: {error}') from error
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        try:
+            data = json.loads(identity.read_text(encoding='utf-8'))
+            if not isinstance(data, dict):
+                raise ValueError('not a JSON object')
+            commit = data.get('commit')
+        except (OSError, UnicodeDecodeError, ValueError) as error:
+            raise LivenessError(f'unreadable or malformed sealed slot identity {identity}: {error}') from error
         if isinstance(commit, str) and len(commit) == 40:
             commits.setdefault(commit, str(meta.parent.relative_to(builds_dir)))
     return commits
-
-
-_HEX_TOKEN_RE = re.compile(r'(?<![0-9a-f])[0-9a-f]{8,40}(?![0-9a-f])')
-
-
-PMUL_MANIFEST_NAMES = frozenset({'manifest.json', 'PROGRAMS.json'})
 
 
 def _match_pmul_or_sparkinfer(
@@ -1379,14 +3503,16 @@ def _match_pmul_or_sparkinfer(
 ) -> str:
     """Protect build dirs matching current/in-flight SparkInfer revision or current pmul_aot_inputs sha256."""
     name_lower = entry.name.lower()
-    # Match any 8..40-char hex token in the directory name that is a prefix of an active SparkInfer rev.
     for tok in _HEX_TOKEN_RE.findall(name_lower):
         for rev in active_sparkinfer_revs:
             if rev.startswith(tok):
                 return f'active_sparkinfer_revision ({tok})'
     if not current_pmul_shas or not _is_real_dir(entry):
         return ''
-    # Check targeted PMUL/program manifest paths (fast O(1) stat + hash; avoids hashing huge Cargo/CMake JSON).
+    try:
+        root_dev = os.lstat(entry).st_dev
+    except OSError:
+        return ''
     targeted = (
         entry / 'roles/sm120/manifest.json',
         entry / 'roles/sm121/manifest.json',
@@ -1398,7 +3524,7 @@ def _match_pmul_or_sparkinfer(
     for candidate_file in targeted:
         try:
             st = os.lstat(candidate_file)
-            if not stat.S_ISREG(st.st_mode) or st.st_size > RECORDED_JSON_MAX_BYTES:
+            if st.st_dev != root_dev or not stat.S_ISREG(st.st_mode) or st.st_size > RECORDED_JSON_MAX_BYTES:
                 continue
             checked.add(candidate_file)
             digest = hashlib.sha256(candidate_file.read_bytes()).hexdigest()
@@ -1406,7 +3532,6 @@ def _match_pmul_or_sparkinfer(
                 return f'referenced_by_current_placement_pmul ({current_pmul_shas[digest]}: {candidate_file.relative_to(entry)})'
         except OSError:
             continue
-    # Shallow scan only for manifest.json / PROGRAMS.json under roles/ or top levels (skipping huge target/build dirs).
     stack: list[tuple[Path, int]] = [(entry, 0)]
     while stack:
         cur, depth = stack.pop()
@@ -1416,16 +3541,18 @@ def _match_pmul_or_sparkinfer(
                     try:
                         if de.is_symlink():
                             continue
-                        if de.is_dir(follow_symlinks=False):
+                        st = de.stat(follow_symlinks=False)
+                        if st.st_dev != root_dev:
+                            continue
+                        if stat.S_ISDIR(st.st_mode):
                             if de.name in ('target', 'build', 'node_modules', '.git', 'deps', 'incremental') or de.name.startswith('target-'):
                                 continue
                             if depth + 1 < RECORDED_JSON_MAX_DEPTH:
                                 stack.append((Path(de.path), depth + 1))
-                        elif de.is_file(follow_symlinks=False) and de.name in PMUL_MANIFEST_NAMES:
+                        elif stat.S_ISREG(st.st_mode) and de.name in PMUL_MANIFEST_NAMES:
                             p = Path(de.path)
                             if p in checked:
                                 continue
-                            st = de.stat(follow_symlinks=False)
                             if st.st_size <= RECORDED_JSON_MAX_BYTES:
                                 digest = hashlib.sha256(p.read_bytes()).hexdigest()
                                 if digest in current_pmul_shas:
@@ -1437,31 +3564,6 @@ def _match_pmul_or_sparkinfer(
     return ''
 
 
-def _wip_run_layouts(directory: Path, depth: int = 0):
-    if not _is_real_dir(directory):
-        return
-    try:
-        entries = sorted(directory.iterdir())
-    except OSError:
-        return
-    for entry in entries:
-        mode = _lstat_mode(entry)
-        if mode is None or stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
-            continue
-        if entry.name.endswith('.tmp') or any(_is_real_dir(entry / child) for child in LAYOUT_CHILDREN):
-            yield entry
-        elif depth < 3:
-            yield from _wip_run_layouts(entry, depth + 1)
-
-
-def _free_bytes(path: Path) -> int:
-    try:
-        info = os.statvfs(path)
-        return int(info.f_bavail * info.f_frsize)
-    except OSError:
-        return 0
-
-
 def _wip_instance_from_build_name(name: str) -> str:
     if name.startswith('wip-'):
         return name[len('wip-'):]
@@ -1470,149 +3572,13 @@ def _wip_instance_from_build_name(name: str) -> str:
     return ''
 
 
-def _acquire_flock_at(parent_fd: int, lock_name: str, *, label: str = '') -> tuple[int | None, str]:
-    """Acquire non-blocking LOCK_EX on an existing lock file in parent_fd; fail closed on lock errors."""
-    shown = label or lock_name
-    try:
-        fd = _open_existing_lock_at(parent_fd, lock_name)
-    except FileNotFoundError:
-        return None, ''
-    except OSError as error:
-        if error.errno == errno.ELOOP:
-            return None, f'refusing symlink lock file: {shown}'
-        if error.errno == errno.EISDIR:
-            return None, f'non-regular lock file: {shown}'
-        return None, f'cannot open lock file: {shown} ({error})'
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            os.close(fd)
-            return None, f'non-regular lock file: {shown}'
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            os.close(fd)
-            return None, f'locked_by_cpu_gate ({shown})'
-        except OSError as error:
-            os.close(fd)
-            return None, f'cannot lock file: {shown} ({error})'
-        return fd, ''
-    except BaseException:
-        os.close(fd)
-        raise
-
-
-def _acquire_cpu_gate_locks(path: Path, kind: str) -> tuple[list[int], str]:
-    """Hold LOCK_EX on existing cpu-gate lock files for path across re-scan and deletion."""
-    fds: list[int] = []
-
-    def fail(reason: str) -> tuple[list[int], str]:
-        for fd in fds:
-            os.close(fd)
-        return [], reason
-
-    if kind == 'cpu_gate':
-        child_name = path.name
-        try:
-            parent_fd = os.open(path.parent, _PATH_DIR_OPEN_FLAGS)
-        except OSError:
-            return [], ''
-        try:
-            if _is_cpu_gate_target(child_name):
-                fd, reason = _acquire_flock_at(parent_fd, f'.{child_name}.lock')
-                if reason:
-                    return fail(reason)
-                if fd is not None:
-                    fds.append(fd)
-            elif child_name == 'tmp':
-                fd, reason = _acquire_flock_at(parent_fd, '.tmp.lock')
-                if reason:
-                    return fail(reason)
-                if fd is not None:
-                    fds.append(fd)
-                try:
-                    tmp_fd = os.open('tmp', _DIR_OPEN_FLAGS, dir_fd=parent_fd)
-                except OSError:
-                    tmp_fd = None
-                if tmp_fd is not None:
-                    try:
-                        for name in sorted(os.listdir(tmp_fd)):
-                            if not _is_run_scratch_lock(name):
-                                continue
-                            rfd, reason = _acquire_flock_at(tmp_fd, name, label=f'tmp/{name}')
-                            if reason:
-                                return fail(reason)
-                            if rfd is not None:
-                                fds.append(rfd)
-                    except OSError:
-                        pass
-                    finally:
-                        os.close(tmp_fd)
-        finally:
-            os.close(parent_fd)
-        return fds, ''
-
-    if kind == 'build':
-        try:
-            task_fd = os.open(path, _DIR_OPEN_FLAGS)
-        except OSError:
-            return [], ''
-        try:
-            fd, reason = _acquire_flock_at(task_fd, CPU_GATE_TASK_LOCK)
-            if reason:
-                return fail(reason)
-            if fd is not None:
-                fds.append(fd)
-            for side in ('head', 'base'):
-                try:
-                    side_fd = os.open(side, _DIR_OPEN_FLAGS, dir_fd=task_fd)
-                except OSError:
-                    continue
-                try:
-                    try:
-                        names = sorted(os.listdir(side_fd))
-                    except OSError:
-                        names = []
-                    for name in names:
-                        if not _is_cpu_gate_side_lock(name):
-                            continue
-                        sfd, reason = _acquire_flock_at(side_fd, name, label=f'{side}/{name}')
-                        if reason:
-                            return fail(reason)
-                        if sfd is not None:
-                            fds.append(sfd)
-                    try:
-                        tmp_fd = os.open('tmp', _DIR_OPEN_FLAGS, dir_fd=side_fd)
-                    except OSError:
-                        tmp_fd = None
-                    if tmp_fd is not None:
-                        try:
-                            for name in sorted(os.listdir(tmp_fd)):
-                                if not _is_run_scratch_lock(name):
-                                    continue
-                                rfd, reason = _acquire_flock_at(tmp_fd, name, label=f'{side}/tmp/{name}')
-                                if reason:
-                                    return fail(reason)
-                                if rfd is not None:
-                                    fds.append(rfd)
-                        except OSError:
-                            pass
-                        finally:
-                            os.close(tmp_fd)
-                finally:
-                    os.close(side_fd)
-        finally:
-            os.close(task_fd)
-    return fds, ''
-
-
 def _placement_symlink_recheck(entry: Path) -> str:
     """Re-verify entry is not a current/by-key symlink target in its placement store."""
     store_dir = entry.parent
-    real_store = _real(store_dir)
+    real_store = real(store_dir)
     current_link = store_dir / 'current'
     if current_link.is_symlink():
-        resolved = _real(current_link)
+        resolved = real(current_link)
         if resolved.parent != real_store or not resolved.is_dir():
             return 'invalid_current_symlink_fail_closed'
         if resolved.name == entry.name:
@@ -1625,7 +3591,7 @@ def _placement_symlink_recheck(entry: Path) -> str:
             continue
         try:
             for le in ldir.iterdir():
-                if le.is_symlink() and _real(le) == _real(entry):
+                if le.is_symlink() and real(le) == real(entry):
                     return f'symlink_target:{le.relative_to(store_dir)}'
         except OSError:
             continue
@@ -1647,6 +3613,7 @@ def _evaluate_wip_container(
     cache_root: Path,
     docker_bin: str,
     scan_cache: dict[Path, tuple[float, int, set[int], str]] | None = None,
+    unknown_partial_procs: list[dict] | None = None,
 ) -> tuple[list[str], set[int]]:
     """Return (protection_reasons, verified_idle_pids) for a WIP container (empty reasons => reclaimable)."""
     reasons: list[str] = []
@@ -1665,14 +3632,16 @@ def _evaluate_wip_container(
         else:
             idle_pids = top_pids
 
+    if unknown_partial_procs:
+        sample = ', '.join(f'{p["pid"]}:{p["comm"]}' for p in unknown_partial_procs[:4])
+        reasons.append(f'unreadable_user_procs_fail_closed:{sample}')
+
     activity_ts = max(c.created_ts, c.started_ts, c.finished_ts)
     if activity_ts <= 0:
         reasons.append('unparseable_container_timestamp')
     elif activity_ts >= cutoff:
         reasons.append('within_grace_window')
 
-    # Inspect /wip bind mount if present on disk (ignoring ONLY this container's own verified-idle PIDs,
-    # whose /proc/<pid>/environ holds WIP_ROOT=...; any external host PID still protects it!).
     if c.wip_mount is not None and c.wip_mount.exists():
         bpath = _find_busy_path(c.wip_mount, busy_paths, ignore_pids=idle_pids)
         if bpath is not None:
@@ -1691,9 +3660,8 @@ def _evaluate_wip_container(
             if inodes & held_inodes:
                 reasons.append('wip_mount_holds_locked_file')
 
-    # Check evidence pins against container mounts and WIP instance relative paths.
     for m_src, _dst in c.mounts:
-        if cache_root.exists() and _inside(m_src, _real(cache_root)):
+        if cache_root.exists() and inside(m_src, real(cache_root)):
             pin_r = _pin_reason_for_path(m_src, pins)
             if pin_r:
                 reasons.append(pin_r)
@@ -1709,6 +3677,11 @@ def _evaluate_wip_container(
     if c.wip_instance and c.wip_instance in active_wip_instances:
         reasons.append(f'active_wip_slot:{c.wip_instance}')
 
+    builds_dir = (real(cache_root) / 'builds') if cache_root.exists() else None
+    wip_lock_r = _probe_wip_build_locks(builds_dir, c.wip_mount, c.wip_instance, held_inodes, cutoff)
+    if wip_lock_r:
+        reasons.append(wip_lock_r)
+
     slot_tokens = tuple(wip_slots_map.get(c.wip_instance, ())) if c.wip_instance else ()
     check_tokens = tuple(t for t in (c.name, c.wip_instance, f'wip-{c.wip_instance}' if c.wip_instance else '', *slot_tokens) if t)
     reasons.extend(_active_ref_reasons(
@@ -1716,6 +3689,7 @@ def _evaluate_wip_container(
         full_path=str(c.wip_mount) if c.wip_mount else '',
         rel_path=f'builds/wip-{c.wip_instance}' if c.wip_instance else '',
         tokens=check_tokens,
+        ignore_pids=idle_pids,
     ))
     return reasons, idle_pids
 
@@ -1726,13 +3700,12 @@ def _mount_protection_reason(
     *,
     store_only_parent: Path | None = None,
 ) -> str:
-    """Return protection reason if target is mounted by any surviving Docker container."""
     for src, cname in surviving_mounts:
         if store_only_parent is not None:
-            if src == store_only_parent or _inside(src, target):
+            if src == store_only_parent or inside(src, target):
                 return f'mounted_by_container:{cname} ({src})'
         else:
-            if _related(target, src):
+            if related(target, src):
                 return f'mounted_by_container:{cname} ({src})'
     return ''
 
@@ -1758,6 +3731,7 @@ def _plan_host_filesystem(
     active_sparkinfer_revs: set[str],
     current_pmul_shas: dict[str, str],
     scan_cache: dict[Path, tuple[float, int, set[int], str]] | None = None,
+    unknown_partial_procs: list[dict] | None = None,
 ) -> tuple[list[FsCandidate], list[FsCandidate], dict[str, dict], list[str]]:
     """Scan cache_root and classify every filesystem candidate into (reclaimable, kept, placement_current, warnings)."""
     reclaimable: list[FsCandidate] = []
@@ -1772,14 +3746,26 @@ def _plan_host_filesystem(
         warnings.append(f'cache_root_invalid:{cache_root}')
         return reclaimable, kept, placement_current, warnings
 
-    real_root = _real(cache_root)
+    real_root = real(cache_root)
     builds_dir = real_root / 'builds'
     host_sparkinfer_revs = set(active_sparkinfer_revs)
     host_pmul_shas = dict(current_pmul_shas)
     sealed_commits = _sealed_slot_commits(builds_dir) if _is_real_dir(builds_dir) else {}
 
-    # 1. Placement stores (placement-inputs and v4-placement-inputs) — inspect first so current/INPUTS.json
-    #    contributes its sparkinfer_revision and pmul_aot_inputs sha256s to builds/* protection too!
+    partial_block_reason = ''
+    if unknown_partial_procs:
+        sample = ', '.join(f'{p["pid"]}:{p["comm"]}' for p in unknown_partial_procs[:4])
+        partial_block_reason = f'unreadable_user_procs_fail_closed:{sample}'
+        warnings.append(partial_block_reason)
+
+    def _entry_inode(entry: Path) -> tuple[int, int] | None:
+        try:
+            st = os.lstat(entry)
+            return (st.st_dev, st.st_ino)
+        except OSError:
+            return None
+
+    # 1. Placement stores (placement-inputs and v4-placement-inputs).
     if _is_real_dir(builds_dir):
         for store_name in PLACEMENT_STORES:
             store_dir = builds_dir / store_name
@@ -1788,12 +3774,12 @@ def _plan_host_filesystem(
             if store_dir.is_symlink() or not store_dir.is_dir():
                 warnings.append(f'skipping_non_dir_placement_store:{store_dir}')
                 continue
-            real_store = _real(store_dir)
+            real_store = real(store_dir)
             current_link = store_dir / 'current'
             current_target_name: str | None = None
             store_invalid_current = False
             if current_link.is_symlink():
-                resolved_cur = _real(current_link)
+                resolved_cur = real(current_link)
                 if resolved_cur.parent != real_store or not resolved_cur.is_dir():
                     store_invalid_current = True
                     warnings.append(f'invalid_current_symlink:{store_name}->{resolved_cur}')
@@ -1810,6 +3796,7 @@ def _plan_host_filesystem(
                         'resolved': str(resolved_cur),
                         'valid': True,
                     }
+                    # I5: fail closed (LivenessError) if current/INPUTS.json is unreadable/malformed!
                     revs, shas = _read_current_inputs_metadata(real_store, resolved_cur)
                     host_sparkinfer_revs.update(revs)
                     for k, v in shas.items():
@@ -1819,7 +3806,6 @@ def _plan_host_filesystem(
                 warnings.append(f'non_symlink_current:{current_link}')
                 placement_current[store_name] = {'symlink': str(current_link), 'valid': False}
 
-            # Collect all store and by-key symlink targets inside real_store.
             link_targets: dict[str, str] = {}
             for sub in PLACEMENT_LINK_DIRS:
                 ldir = store_dir / sub if sub else store_dir
@@ -1832,11 +3818,10 @@ def _plan_host_filesystem(
                 for le in lentries:
                     if not le.is_symlink():
                         continue
-                    tgt = _real(le)
+                    tgt = real(le)
                     if tgt.parent == real_store:
                         link_targets.setdefault(tgt.name, str(le.relative_to(store_dir)))
 
-            # Enumerate store children.
             try:
                 store_entries = sorted(store_dir.iterdir())
             except OSError as error:
@@ -1861,20 +3846,23 @@ def _plan_host_filesystem(
                     st_in = os.lstat(inputs_path)
                     valid_pubs.append((entry, max(st_dir.st_mtime, st_in.st_mtime), _read_engine_commit(entry)))
                 elif entry.name.startswith('cand-'):
-                    # Abandoned/partial candidate dir without INPUTS.json.
                     staging_entries.append(entry)
 
-            # Evaluate staging / partial placement dirs.
             for entry in staging_entries:
                 rel = entry.relative_to(real_root).as_posix()
-                cand = FsCandidate(path=entry, rel=rel, kind='placement_staging', meta={'store': store_name})
+                cand = FsCandidate(
+                    path=entry, rel=rel, kind='placement_staging',
+                    inode_id=_entry_inode(entry), meta={'store': store_name},
+                )
+                if partial_block_reason:
+                    cand.reasons.append(partial_block_reason)
                 if store_invalid_current:
                     cand.reasons.append('invalid_current_symlink_fail_closed')
                 if entry.name == current_target_name:
                     cand.reasons.append('current_symlink_target')
                 elif entry.name in link_targets:
                     cand.reasons.append(f'symlink_target:{link_targets[entry.name]}')
-                cont_err = _containment_error(entry, real_root)
+                cont_err = _containment_error(entry, real_root, allow_multihost_roots=True)
                 if cont_err:
                     cand.reasons.append(cont_err)
                 pin_r = _pin_reason_for_path(entry, pins)
@@ -1888,6 +3876,7 @@ def _plan_host_filesystem(
                     cand.reasons.append(f'in_use_by_process:{bpath}')
                 cand.reasons.extend(_active_ref_reasons(
                     active_refs, full_path=str(entry), rel_path=rel, tokens=(entry.name,),
+                    ignore_pids=ignore_busy_pids,
                 ))
                 if not cand.reasons:
                     newest, alloc, inodes, scan_err = _scan_tree(entry, cutoff, stop_early=True)
@@ -1905,14 +3894,16 @@ def _plan_host_filesystem(
                         pass
                 (kept if cand.reasons else reclaimable).append(cand)
 
-            # Evaluate valid placement publications (newest first).
             valid_pubs.sort(key=lambda item: item[1], reverse=True)
             for idx, (entry, pub_mtime, commit) in enumerate(valid_pubs):
                 rel = entry.relative_to(real_root).as_posix()
                 cand = FsCandidate(
                     path=entry, rel=rel, kind='placement_publication',
+                    inode_id=_entry_inode(entry),
                     meta={'store': store_name, 'engine_commit': commit},
                 )
+                if partial_block_reason:
+                    cand.reasons.append(partial_block_reason)
                 if no_placement_prune:
                     cand.reasons.append('placement_prune_disabled')
                 if store_invalid_current:
@@ -1932,10 +3923,9 @@ def _plan_host_filesystem(
                     cand.reasons.append(f'open_pr_commit:#{open_pr_commits[commit]}')
                 if commit and commit in sealed_commits:
                     cand.reasons.append(f'sealed_wip_slot:{sealed_commits[commit]}')
-                cont_err = _containment_error(entry, real_root)
+                cont_err = _containment_error(entry, real_root, allow_multihost_roots=True)
                 if cont_err:
                     cand.reasons.append(cont_err)
-                # Only walk the publication tree when not already protected by cheap metadata checks.
                 if not cand.reasons:
                     newest, alloc, inodes, scan_err = _scan_tree(entry, cutoff, stop_early=True)
                     cand.newest, cand.allocated, cand.inodes = max(newest, pub_mtime), alloc, inodes
@@ -1958,10 +3948,11 @@ def _plan_host_filesystem(
                     full_path=str(entry),
                     rel_path=rel,
                     tokens=tuple(t for t in (entry.name, commit or '') if t),
+                    ignore_pids=ignore_busy_pids,
                 ))
                 (kept if cand.reasons else reclaimable).append(cand)
 
-    # 2. Helper to evaluate a generic candidate under cache_root.
+    # 2. Evaluate generic filesystem candidates under cache_root.
     def eval_fs_candidate(
         entry: Path,
         kind: str,
@@ -1973,12 +3964,13 @@ def _plan_host_filesystem(
         meta: dict = {}
         if wip_instance:
             meta['wip_instance'] = wip_instance
-        cand = FsCandidate(path=entry, rel=rel, kind=kind, meta=meta)
-        cont_err = _containment_error(entry, real_root)
+        cand = FsCandidate(path=entry, rel=rel, kind=kind, inode_id=_entry_inode(entry), meta=meta)
+        cont_err = _containment_error(entry, real_root, allow_multihost_roots=True)
         if cont_err:
             cand.reasons.append(cont_err)
             return cand
-        # Cheap metadata / mount / process / pin / active-ref checks first to avoid walking huge protected trees!
+        if partial_block_reason:
+            cand.reasons.append(partial_block_reason)
         pin_r = _pin_reason_for_path(entry, pins)
         if pin_r:
             cand.reasons.append(pin_r)
@@ -1996,18 +3988,25 @@ def _plan_host_filesystem(
         if bpath is not None:
             cand.reasons.append(f'in_use_by_process:{bpath}')
         if kind in ('build', 'cpu_gate'):
-            flock_r = _probe_cpu_gate_locks(entry, kind, held_inodes)
+            flock_r = _probe_cpu_gate_locks_path(entry, kind, held_inodes)
             if flock_r:
                 cand.reasons.append(flock_r)
+        if kind in ('wip_root', 'wip_run', 'wip_helper'):
+            wip_root_for_lock = entry if kind == 'wip_root' else (
+                (builds_dir / f'wip-{wip_instance}') if wip_instance else None
+            )
+            wip_lock_r = _probe_wip_build_locks(builds_dir, wip_root_for_lock, wip_instance, held_inodes, cutoff)
+            if wip_lock_r:
+                cand.reasons.append(wip_lock_r)
         slot_tokens = tuple(wip_slots_map.get(wip_instance, ())) if wip_instance else ()
         if kind == 'cpu_gate':
-            # Avoid matching generic leaf names like 'tmp' against unrelated job commands; match path/rel or task slug.
             task_slug = entry.parent.parent.name if entry.parent.parent != builds_dir else ''
             toks = tuple(t for t in (task_slug,) if t and t != 'tmp')
         else:
             toks = tuple(t for t in (entry.name, wip_instance, *slot_tokens) if t and t != 'tmp')
         cand.reasons.extend(_active_ref_reasons(
             active_refs, full_path=str(entry), rel_path=rel, tokens=toks,
+            ignore_pids=ignore_busy_pids,
         ))
         if check_pmul and not cand.reasons:
             pmul_r = _match_pmul_or_sparkinfer(entry, host_sparkinfer_revs, host_pmul_shas)
@@ -2019,7 +4018,6 @@ def _plan_host_filesystem(
             except OSError:
                 pass
             return cand
-        # Full tree walk (with early stop on first fresh file!) only for otherwise-unprotected candidates.
         if scan_cache is not None and entry in scan_cache:
             newest, alloc, inodes, scan_err = scan_cache[entry]
         else:
@@ -2060,6 +4058,8 @@ def _plan_host_filesystem(
                 continue
             if entry.name in PROTECTED_BUILD_STORES:
                 continue
+            if _is_wip_instance_lock_file(entry.name):
+                continue
             if entry.name.startswith('wip-'):
                 inst = _wip_instance_from_build_name(entry.name)
                 cand = eval_fs_candidate(entry, 'wip_root', wip_instance=inst)
@@ -2070,7 +4070,6 @@ def _plan_host_filesystem(
                 reclaimable.append(cand)
                 continue
             kept.append(cand)
-            # If the whole task dir is kept, check nested cpu-gate scratch inside head/ and base/.
             if stat.S_ISDIR(mode):
                 for side in ('head', 'base'):
                     side_dir = entry / side
@@ -2091,7 +4090,7 @@ def _plan_host_filesystem(
     # 4. Scan wip-run/** staged layouts.
     wip_run = real_root / 'wip-run'
     if _is_real_dir(wip_run):
-        for layout in _wip_run_layouts(wip_run):
+        for layout in layouts(wip_run):
             rel_parts = layout.relative_to(wip_run).parts
             inst = rel_parts[0] if len(rel_parts) >= 2 else ''
             cand = eval_fs_candidate(layout, 'wip_run', wip_instance=inst)
@@ -2148,9 +4147,395 @@ def _plan_host_filesystem(
 # ------------------------- Top-Level Host Agent Entrypoint -------------------------
 
 
+# ------------------------- Build-Caches Scope (--class build-caches | all) -------------------------
+
+
+def _host_arch() -> str:
+    m = platform.machine().lower()
+    if m in ('amd64', 'x86_64'):
+        return 'x86_64'
+    if m in ('arm64', 'aarch64'):
+        return 'aarch64'
+    return m or 'x86_64'
+
+
+def _discover_present_build_caches(cache_root: Path) -> list[str]:
+    """Return sorted relative build-cache paths actually present on this host."""
+    if not cache_root.exists() or cache_root.is_symlink() or not cache_root.is_dir():
+        return []
+    real_root = real(cache_root)
+    present: list[str] = []
+    arch = _host_arch()
+    kache_top = real_root / 'kache'
+    if _is_real_dir(kache_top):
+        kache_arch = kache_top / arch
+        if _is_real_dir(kache_arch):
+            present.append(f'kache/{arch}')
+    for name in BUILD_CACHE_DIR_NAMES:
+        if _is_real_dir(real_root / name):
+            present.append(name)
+    return sorted(present)
+
+
+def _kache_next_hints(val: dict) -> list[str]:
+    hints: list[str] = []
+    for item in (val.get('next') or []):
+        if not isinstance(item, dict):
+            continue
+        argv = [str(x) for x in (item.get('argv') or []) if isinstance(x, str) and x]
+        if not argv:
+            continue
+        why = str(item.get('why') or '').strip()
+        if why:
+            hints.append(f'kache suggests next: {" ".join(argv)} ({why})')
+        else:
+            hints.append(f'kache suggests next: {" ".join(argv)}')
+    return hints
+
+
+def _format_kache_max_age(older_hours: float) -> str:
+    if older_hours >= 1.0 and abs(older_hours - round(older_hours)) < 1e-6:
+        return f'{int(round(older_hours))}h'
+    mins = max(1, int(round(older_hours * 60.0)))
+    return f'{mins}m'
+
+
+def _resolve_kache_bin(real_root: Path, arch: str, explicit_kache_bin: str | None = None) -> str | None:
+    if explicit_kache_bin:
+        p = Path(explicit_kache_bin)
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+        return shutil.which(explicit_kache_bin)
+    bundled = real_root / 'tools' / arch / 'kache'
+    if bundled.is_file() and os.access(bundled, os.X_OK):
+        return str(bundled)
+    return shutil.which('kache')
+
+
+def _kache_daemon_pids(proc_root: Path = Path('/proc')) -> set[int]:
+    """Return PIDs of background `kache daemon run` processes (safe to run alongside `kache gc`)."""
+    pids: set[int] = set()
+    if not proc_root.is_dir():
+        return pids
+    for proc in proc_root.iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            raw = (proc / 'cmdline').read_bytes()
+        except OSError:
+            continue
+        if b'kache' not in raw or b'daemon' not in raw:
+            continue
+        argv = [p.decode('utf-8', errors='replace') for p in raw.split(b'\0') if p]
+        if len(argv) >= 3 and os.path.basename(argv[0]) == 'kache' and argv[1] == 'daemon' and argv[2] == 'run':
+            pids.add(int(proc.name))
+    return pids
+
+
+def _plan_host_build_caches(
+    cache_root: Path,
+    *,
+    now_dt: dt.datetime,
+    now: float,
+    cutoff: float,
+    older_hours: float,
+    pins: list[PinEntry],
+    surviving_mounts: list[tuple[Path, str]],
+    busy_paths: dict[Path, set[int]],
+    ignore_busy_pids: set[int] | None,
+    held_inodes: set[int],
+    active_refs: list[dict],
+    build_cache_block_reasons: list[str],
+    unknown_partial_procs: list[dict],
+    explicit_kache_bin: str | None = None,
+    scraps_pending_delete: bool = False,
+    no_kache: bool = False,
+) -> tuple[list[dict], list[dict], list[str], str]:
+    """Plan --class build-caches (kache via CLI + sccache/jit/cargo-home/export-cache)."""
+    reclaimable: list[dict] = []
+    kept: list[dict] = []
+    warnings: list[str] = []
+    if not cache_root.exists() or cache_root.is_symlink() or not cache_root.is_dir():
+        return reclaimable, kept, warnings, ('skipped_no_kache' if no_kache else 'no_kache_store')
+
+    real_root = real(cache_root)
+    arch = _host_arch()
+    partial_reason = ''
+    if unknown_partial_procs:
+        sample = ', '.join(f'{p["pid"]}:{p["comm"]}' for p in unknown_partial_procs[:4])
+        partial_reason = f'unreadable_user_procs_fail_closed:{sample}'
+
+    def _entry_inode_dict(p: Path) -> dict | None:
+        try:
+            st = os.lstat(p)
+            return {'dev': st.st_dev, 'ino': st.st_ino}
+        except OSError:
+            return None
+
+    # 1. kache/<arch> (strictly via host's kache binary matching peerswarm/src/gc.rs:1026-1080).
+    kache_dir = real_root / 'kache' / arch
+    kache_rel = f'kache/{arch}'
+    kache_status = 'no_kache_store'
+    if no_kache:
+        kache_status = 'skipped_no_kache'
+        if _is_real_dir(real_root / 'kache') and _is_real_dir(kache_dir):
+            kept.append({
+                'kind': 'kache',
+                'cleanup_class': 'build-caches',
+                'target': str(kache_dir),
+                'rel': kache_rel,
+                'bytes': 0,
+                'age_hours': round(older_hours, 2),
+                'reasons': ['skipped_no_kache'],
+                'meta': {
+                    'arch': arch,
+                    'kache_bin': None,
+                    'unused_entries_bytes': 0,
+                    'disk_private_bytes': None,
+                    'cloned_into_targets_bytes': None,
+                    'notes': ['skipped because --no-kache was set'],
+                },
+            })
+    elif not (_is_real_dir(real_root / 'kache') and _is_real_dir(kache_dir)):
+        kept.append({
+            'kind': 'kache',
+            'cleanup_class': 'build-caches',
+            'target': str(kache_dir),
+            'rel': kache_rel,
+            'bytes': 0,
+            'age_hours': round(older_hours, 2),
+            'reasons': ['no_kache_store'],
+            'meta': {
+                'arch': arch,
+                'kache_bin': _resolve_kache_bin(real_root, arch, explicit_kache_bin),
+                'unused_entries_bytes': 0,
+                'disk_private_bytes': 0,
+                'cloned_into_targets_bytes': 0,
+                'notes': ['no kache store present on this host'],
+            },
+        })
+    else:
+        kache_status = 'present'
+        k_reasons: list[str] = list(build_cache_block_reasons)
+        if partial_reason:
+            k_reasons.append(partial_reason)
+        pin_r = _pin_reason_for_path(kache_dir, pins)
+        if pin_r:
+            k_reasons.append(pin_r)
+        mnt_r = _mount_protection_reason(kache_dir, surviving_mounts)
+        if mnt_r:
+            k_reasons.append(mnt_r)
+        kache_ignore_pids = set(ignore_busy_pids or ()) | _kache_daemon_pids()
+        bpath = _find_busy_path(kache_dir, busy_paths, ignore_pids=kache_ignore_pids)
+        if bpath is not None:
+            k_reasons.append(f'in_use_by_process:{bpath}')
+        k_reasons.extend(_active_ref_reasons(
+            active_refs, full_path=str(kache_dir), rel_path=kache_rel,
+            ignore_pids=kache_ignore_pids,
+        ))
+
+        kache_bin = _resolve_kache_bin(real_root, arch, explicit_kache_bin)
+        est_bytes = 0
+        unused_bytes = 0
+        private_bytes: int | None = None
+        cloned_bytes: int | None = None
+        post_scraps_recheck = False
+        notes: list[str] = []
+
+        if not kache_bin:
+            k_reasons.append('kache_binary_missing: kache executable not found (fail closed)')
+        else:
+            env = {**os.environ, 'KACHE_CACHE_DIR': str(kache_dir)}
+
+            def _run_kache_json(args: list[str]) -> tuple[dict | None, str, str]:
+                try:
+                    res = subprocess.run(
+                        [kache_bin, *args],
+                        capture_output=True, text=True, env=env, timeout=30,
+                    )
+                except subprocess.TimeoutExpired:
+                    return None, 'timeout', 'timed out after 30s'
+                except (OSError, subprocess.SubprocessError) as error:
+                    return None, 'spawn_error', str(error)
+                if res.returncode != 0:
+                    return None, 'nonzero_exit', f'exit {res.returncode}: {res.stderr.strip()[:160]}'
+                try:
+                    obj = json.loads(res.stdout)
+                except ValueError as error:
+                    return None, 'malformed_json', str(error)
+                if not isinstance(obj, dict):
+                    return None, 'malformed_json', 'JSON root is not an object'
+                return obj, '', ''
+
+            listed, list_err_code, list_err_detail = _run_kache_json(['list', '--json', '--no-pager'])
+            entries = listed.get('entries') if isinstance(listed, dict) else None
+            if list_err_code:
+                k_reasons.append(f'kache_list_{list_err_code}: {list_err_detail}')
+            elif not isinstance(entries, list):
+                k_reasons.append('kache_list_malformed_json: missing entries array')
+            else:
+                cutoff_naive = (now_dt - dt.timedelta(hours=older_hours)).replace(tzinfo=None)
+                for e in entries:
+                    if not isinstance(e, dict):
+                        continue
+                    raw_last = e.get('last_accessed')
+                    if not isinstance(raw_last, str):
+                        continue
+                    try:
+                        last_dt = dt.datetime.strptime(raw_last.strip()[:19], '%Y-%m-%d %H:%M:%S')
+                    except ValueError:
+                        continue
+                    if last_dt < cutoff_naive:
+                        sz = e.get('size')
+                        if isinstance(sz, int) and sz > 0:
+                            unused_bytes += sz
+                if unused_bytes == 0:
+                    k_reasons.append('no_kache_entries_older_than_cutoff')
+                else:
+                    stats, _st_code, _st_detail = _run_kache_json(['stats', '--json'])
+                    disk = stats.get('disk') if isinstance(stats, dict) else None
+                    raw_priv = disk.get('disk_private_bytes') if isinstance(disk, dict) else None
+                    if isinstance(raw_priv, int) and raw_priv >= 0:
+                        private_bytes = raw_priv
+                        raw_cloned = disk.get('cloned_into_targets_bytes')
+                        cloned_bytes = int(raw_cloned) if isinstance(raw_cloned, int) else 0
+                        est_bytes = min(unused_bytes, private_bytes)
+                        next_hints = _kache_next_hints(stats)
+                        notes.append(
+                            f'at most {gib(est_bytes)}: entries unused for {older_hours:g}h hold {gib(unused_bytes)}, '
+                            f'kache private disk bytes={gib(private_bytes)}, cloned_into_targets={gib(cloned_bytes)}'
+                        )
+                        if private_bytes == 0:
+                            if scraps_pending_delete and not k_reasons:
+                                # Under --class all, scraps execute BEFORE build-caches so unlinking stale
+                                # build targets may drop hardlinks and expose private kache bytes in Phase 3.
+                                post_scraps_recheck = True
+                                notes.append(
+                                    'scraps run before build-caches; will re-stat kache after target removal'
+                                )
+                            else:
+                                hint_sfx = f'; {"; ".join(next_hints)}' if next_hints else ''
+                                k_reasons.append(
+                                    f'kache_cloned_into_targets: all of its store is cloned into build targets{hint_sfx}'
+                                )
+                        notes.extend(next_hints)
+                    else:
+                        est_bytes = unused_bytes
+                        notes.append(
+                            f'`{kache_bin} stats --json` gave no private disk size; estimate is unused entries total'
+                        )
+
+        item = {
+            'kind': 'kache',
+            'cleanup_class': 'build-caches',
+            'target': str(kache_dir),
+            'rel': kache_rel,
+            'bytes': est_bytes,
+            'age_hours': round(older_hours, 2),
+            'meta': {
+                'arch': arch,
+                'kache_bin': kache_bin,
+                'unused_entries_bytes': unused_bytes,
+                'disk_private_bytes': private_bytes,
+                'cloned_into_targets_bytes': cloned_bytes,
+                'post_scraps_recheck': post_scraps_recheck,
+                'notes': notes,
+            },
+        }
+        ino = _entry_inode_dict(kache_dir)
+        if ino is not None:
+            item['inode'] = ino
+        if k_reasons:
+            item['reasons'] = k_reasons
+            kept.append(item)
+        else:
+            item['reason'] = (
+                'kache_unused_entries_after_scraps_unlink'
+                if post_scraps_recheck
+                else 'kache_unused_entries_older_than_cutoff'
+            )
+            reclaimable.append(item)
+
+    # 2. Directory build caches: sccache, jit, cargo-home, cargo-home-x86_64, export-cache.
+    for bc_name in BUILD_CACHE_DIR_NAMES:
+        bc_dir = real_root / bc_name
+        if not _is_real_dir(bc_dir):
+            continue
+        bc_reasons: list[str] = list(build_cache_block_reasons)
+        if partial_reason:
+            bc_reasons.append(partial_reason)
+        pin_r = _pin_reason_for_path(bc_dir, pins)
+        if pin_r:
+            bc_reasons.append(pin_r)
+        mnt_r = _mount_protection_reason(bc_dir, surviving_mounts)
+        if mnt_r:
+            bc_reasons.append(mnt_r)
+        bpath = _find_busy_path(bc_dir, busy_paths, ignore_pids=ignore_busy_pids)
+        if bpath is not None:
+            bc_reasons.append(f'in_use_by_process:{bpath}')
+        bc_reasons.extend(_active_ref_reasons(
+            active_refs, full_path=str(bc_dir), rel_path=bc_name,
+            ignore_pids=ignore_busy_pids,
+        ))
+
+        newest = 0.0
+        allocated = 0
+        if not bc_reasons:
+            try:
+                has_children = bool(os.listdir(bc_dir))
+            except OSError as error:
+                bc_reasons.append(f'unreadable: {bc_dir} ({error})')
+                has_children = False
+            if not bc_reasons and not has_children:
+                bc_reasons.append('already_empty')
+        if not bc_reasons:
+            newest, allocated, inodes, scan_err = _scan_tree(bc_dir, cutoff, stop_early=True)
+            if scan_err:
+                bc_reasons.append(scan_err)
+            elif newest >= cutoff:
+                bc_reasons.append('within_grace_window')
+            if inodes & held_inodes:
+                bc_reasons.append('holds_locked_file')
+        else:
+            try:
+                newest = os.lstat(bc_dir).st_mtime
+            except OSError:
+                pass
+
+        item = {
+            'kind': 'build_cache',
+            'cleanup_class': 'build-caches',
+            'target': str(bc_dir),
+            'rel': bc_name,
+            'bytes': allocated,
+            'age_hours': round(max(0.0, (now - newest) / 3600.0), 2) if newest > 0 else 0.0,
+            'meta': {'cache_name': bc_name},
+        }
+        ino = _entry_inode_dict(bc_dir)
+        if ino is not None:
+            item['inode'] = ino
+        if bc_reasons:
+            item['reasons'] = bc_reasons
+            kept.append(item)
+        else:
+            item['reason'] = 'idle_build_cache_unreferenced'
+            reclaimable.append(item)
+
+    return reclaimable, kept, warnings, kache_status
+
+
+def _candidate_driver_tokens(cand: FsCandidate, builds_dir: Path, wip_slots_map: dict[str, list[str]]) -> tuple[str, ...]:
+    wip_inst = str(cand.meta.get('wip_instance') or '')
+    slot_tokens = tuple(wip_slots_map.get(wip_inst, ())) if wip_inst else ()
+    if cand.kind == 'cpu_gate':
+        task_slug = cand.path.parent.parent.name if cand.path.parent.parent != builds_dir else ''
+        return tuple(t for t in (task_slug,) if t and t != 'tmp')
+    return tuple(t for t in (cand.path.name, wip_inst, f'wip-{wip_inst}' if wip_inst else '', *slot_tokens) if t and t != 'tmp')
+
+
 def run_host_agent(payload: dict) -> dict:
     """Execute read-only plan or fail-closed apply on the current host."""
-    _real.cache_clear()
+    real.cache_clear()
     host = str(payload.get('host', 'local'))
     role = str(payload.get('role', 'unknown'))
     mode = str(payload.get('mode', 'plan'))
@@ -2171,12 +4556,50 @@ def run_host_agent(payload: dict) -> dict:
     no_placement_prune = bool(payload.get('no_placement_prune', False))
     docker_bin = str(payload.get('docker_bin', 'docker'))
     nvidia_smi_bin = str(payload.get('nvidia_smi_bin', 'nvidia-smi'))
+    require_docker = bool(payload.get('require_docker', True))
+    actor = str(payload.get('actor') or 'unknown')
+    actor_source = str(payload.get('actor_source') or '')
+    run_id = str(payload.get('run_id') or f'gc-{int(now)}-{os.getpid()}')
+    session_id = payload.get('session')
+    if session_id is None:
+        session_id = payload.get('session_id')
+    if session_id is not None:
+        session_id = str(session_id)
+    work_gc_lock_path = payload.get('work_gc_lock_path')
+    if work_gc_lock_path is not None:
+        work_gc_lock_path = str(work_gc_lock_path)
+    cleanup_class = str(payload.get('cleanup_class') or payload.get('class') or 'scraps')
+    if cleanup_class not in CLEANUP_CLASSES:
+        return {
+            'host': host,
+            'role': role,
+            'status': 'error',
+            'exit_code': 2,
+            'error': f'invalid cleanup_class: {cleanup_class!r} (expected scraps, build-caches, or all)',
+        }
+    include_scraps = cleanup_class in ('scraps', 'all')
+    include_build_caches = cleanup_class in ('build-caches', 'all')
+    no_kache = bool(payload.get('no_kache', False))
+    build_cache_block_reasons = list(payload.get('build_cache_host_block_reasons') or [])
+    explicit_kache_bin = payload.get('kache_bin')
 
     raw_cache_root = payload.get('cache_root')
     if raw_cache_root:
         cache_root = Path(raw_cache_root).expanduser()
     else:
         cache_root = Path.home() / REMOTE_CACHE_REL
+
+    expected_cache_root = payload.get('expected_cache_root')
+    if expected_cache_root and cache_root.exists():
+        if real(cache_root) != real(Path(expected_cache_root).expanduser()):
+            return {
+                'host': host,
+                'role': role,
+                'status': 'error',
+                'exit_code': 2,
+                'cache_root': str(cache_root),
+                'error': f'cache_root_mismatch_with_plan: {real(cache_root)} != {expected_cache_root}',
+            }
 
     coordinator_pins = list(payload.get('coordinator_pins') or [])
     recent_wip_instances = set(payload.get('recent_wip_instances') or [])
@@ -2188,8 +4611,15 @@ def run_host_agent(payload: dict) -> dict:
     open_pr_commits = payload.get('open_pr_commits')  # dict[str, int] or None
     approved_container_ids = payload.get('approved_container_ids')  # list[str] or None
     approved_paths = payload.get('approved_paths')  # list[str] or None
+    raw_approved_inodes = payload.get('approved_inodes') or {}
+    approved_inodes: dict[str, tuple[int, int]] = {}
+    for k, v in raw_approved_inodes.items():
+        if isinstance(v, (list, tuple)) and len(v) == 2:
+            approved_inodes[str(k)] = (int(v[0]), int(v[1]))
 
     # 1. Load & strictly validate host evidence-pins.json + coordinator pins.
+    present_build_caches = _discover_present_build_caches(cache_root)
+    applicable_classes = ['scraps', 'build-caches'] if present_build_caches else ['scraps']
     try:
         pins = load_host_pins(cache_root, now_dt, coordinator_pins)
     except (PinError, OSError) as error:
@@ -2199,11 +4629,15 @@ def run_host_agent(payload: dict) -> dict:
             'status': 'error',
             'exit_code': 2,
             'cache_root': str(cache_root),
+            'applicable_classes': applicable_classes,
+            'present_build_caches': present_build_caches,
             'error': f'invalid evidence pin manifest: {error}',
         }
 
-    # 2. Inspect Docker containers (fail closed if docker CLI exists and fails).
-    docker_present, containers, docker_err = _inspect_containers(docker_bin=docker_bin)
+    # 2. Inspect Docker containers ONCE per batch (I1, I6: fail closed when docker missing/broken).
+    docker_present, containers, docker_err = _inspect_containers(
+        docker_bin=docker_bin, require_docker=require_docker,
+    )
     if containers is None:
         return {
             'host': host,
@@ -2211,14 +4645,38 @@ def run_host_agent(payload: dict) -> dict:
             'status': 'error',
             'exit_code': 2,
             'cache_root': str(cache_root),
+            'applicable_classes': applicable_classes,
+            'present_build_caches': present_build_caches,
             'error': f'docker_unavailable: {docker_err}',
         }
 
-    # 3. Scan /proc, /proc/locks, and GPU compute PIDs.
-    busy_paths, partial_procs = _process_paths(cache_root)
-    held_inodes = _held_lock_inodes()
+    # 3. Scan /proc (paths + unknown partial procs + local live drivers), /proc/locks, and GPU PIDs ONCE (I1, I4, N2).
+    if _process_paths is _DEFAULT_PROCESS_PATHS:
+        busy_paths, partial_procs, unknown_partial_procs = _scan_processes_detailed(cache_root, ignore_self_pid=True)
+    else:
+        busy_paths, partial_procs = _process_paths(cache_root, ignore_self_pid=True)
+        unknown_partial_procs = []
+    local_driver_refs = scan_live_driver_refs()
+    combined_active_refs = active_refs + local_driver_refs
+    held_inodes = held_lock_inodes()
     has_running_wip = any(c.is_wip and c.running for c in containers)
     gpu_pids = _gpu_compute_pids(nvidia_smi_bin=nvidia_smi_bin) if has_running_wip else set()
+
+    # N2: In apply mode, fail closed immediately if unknown same-uid processes cannot be inspected.
+    if mode == 'apply' and unknown_partial_procs:
+        sample = ', '.join(f'{p["pid"]}:{p["comm"]}' for p in unknown_partial_procs[:6])
+        return {
+            'host': host,
+            'role': role,
+            'status': 'error',
+            'exit_code': 2,
+            'cache_root': str(cache_root),
+            'applicable_classes': applicable_classes,
+            'present_build_caches': present_build_caches,
+            'partial_procs': partial_procs,
+            'unreadable_user_procs': unknown_partial_procs,
+            'error': f'unreadable_user_processes_fail_closed: {sample}',
+        }
 
     # 4. Classify Docker containers.
     protected_serving: list[dict] = []
@@ -2230,7 +4688,7 @@ def run_host_agent(payload: dict) -> dict:
     scan_cache: dict[Path, tuple[float, int, set[int], str]] = {}
 
     for c in containers:
-        if not c.is_wip:
+        if not c.is_wip or not include_scraps:
             for src, _dst in c.mounts:
                 surviving_mounts.append((src, c.name))
             if c.is_serving:
@@ -2253,10 +4711,11 @@ def run_host_agent(payload: dict) -> dict:
             recent_wip_instances=recent_wip_instances,
             active_wip_instances=active_wip_instances,
             wip_slots_map=wip_slots_map,
-            active_refs=active_refs,
+            active_refs=combined_active_refs,
             cache_root=cache_root,
             docker_bin=docker_bin,
             scan_cache=scan_cache if mode == 'plan' else None,
+            unknown_partial_procs=unknown_partial_procs,
         )
         activity_ts = max(c.created_ts, c.started_ts, c.finished_ts)
         age_hours = round(max(0.0, (now - activity_ts) / 3600.0), 2) if activity_ts > 0 else 0.0
@@ -2287,42 +4746,92 @@ def run_host_agent(payload: dict) -> dict:
 
     # -------------------- PLAN MODE (STRICTLY READ-ONLY) --------------------
     if mode == 'plan':
-        fs_reclaimable, fs_kept, placement_current, warnings = _plan_host_filesystem(
-            cache_root,
-            now=now,
-            cutoff=cutoff,
-            keep_newest_placements=keep_newest,
-            no_placement_prune=no_placement_prune,
-            open_pr_commits=open_pr_commits,
-            pins=pins,
-            surviving_mounts=surviving_mounts,
-            reclaimable_wip_mounts=reclaimable_wip_mounts,
-            busy_paths=busy_paths,
-            ignore_busy_pids=reclaimable_idle_pids,
-            held_inodes=held_inodes,
-            recent_wip_instances=recent_wip_instances,
-            active_wip_instances=active_wip_instances,
-            wip_slots_map=wip_slots_map,
-            active_refs=active_refs,
-            active_sparkinfer_revs=active_sparkinfer_revs,
-            current_pmul_shas=current_pmul_shas,
-            scan_cache=scan_cache,
-        )
+        fs_reclaimable: list[FsCandidate] = []
+        fs_kept: list[FsCandidate] = []
+        placement_current: dict[str, dict] = {}
+        warnings: list[str] = []
+        if include_scraps:
+            try:
+                fs_reclaimable, fs_kept, placement_current, warnings = _plan_host_filesystem(
+                    cache_root,
+                    now=now,
+                    cutoff=cutoff,
+                    keep_newest_placements=keep_newest,
+                    no_placement_prune=no_placement_prune,
+                    open_pr_commits=open_pr_commits,
+                    pins=pins,
+                    surviving_mounts=surviving_mounts,
+                    reclaimable_wip_mounts=reclaimable_wip_mounts,
+                    busy_paths=busy_paths,
+                    ignore_busy_pids=reclaimable_idle_pids,
+                    held_inodes=held_inodes,
+                    recent_wip_instances=recent_wip_instances,
+                    active_wip_instances=active_wip_instances,
+                    wip_slots_map=wip_slots_map,
+                    active_refs=combined_active_refs,
+                    active_sparkinfer_revs=active_sparkinfer_revs,
+                    current_pmul_shas=current_pmul_shas,
+                    scan_cache=scan_cache,
+                    unknown_partial_procs=unknown_partial_procs,
+                )
+            except LivenessError as error:
+                return {
+                    'host': host,
+                    'role': role,
+                    'status': 'error',
+                    'exit_code': 2,
+                    'cache_root': str(cache_root),
+                    'applicable_classes': applicable_classes,
+                    'present_build_caches': present_build_caches,
+                    'error': f'liveness_metadata_error: {error}',
+                }
+
+        bc_reclaimable: list[dict] = []
+        bc_kept: list[dict] = []
+        kache_status = 'present' if any(c.startswith('kache/') for c in present_build_caches) else 'no_kache_store'
+        if include_build_caches:
+            bc_reclaimable, bc_kept, bc_warnings, kache_status = _plan_host_build_caches(
+                cache_root,
+                now_dt=now_dt,
+                now=now,
+                cutoff=cutoff,
+                older_hours=older_hours,
+                pins=pins,
+                surviving_mounts=surviving_mounts,
+                busy_paths=busy_paths,
+                ignore_busy_pids=reclaimable_idle_pids,
+                held_inodes=held_inodes,
+                active_refs=combined_active_refs,
+                build_cache_block_reasons=build_cache_block_reasons,
+                unknown_partial_procs=unknown_partial_procs,
+                explicit_kache_bin=explicit_kache_bin,
+                scraps_pending_delete=bool(fs_reclaimable),
+                no_kache=no_kache,
+            )
+            warnings.extend(bc_warnings)
+
         candidates_out = list(reclaimable_containers)
         for c in fs_reclaimable:
-            candidates_out.append({
+            item = {
                 'kind': c.kind,
+                'cleanup_class': 'scraps',
                 'target': str(c.path),
                 'rel': c.rel,
                 'bytes': c.allocated,
                 'age_hours': round(max(0.0, (now - c.newest) / 3600.0), 2) if c.newest > 0 else 0.0,
                 'reason': 'idle_unreferenced',
                 'meta': c.meta,
-            })
+            }
+            if c.inode_id is not None:
+                item['inode'] = {'dev': c.inode_id[0], 'ino': c.inode_id[1]}
+            candidates_out.append(item)
+        candidates_out.extend(bc_reclaimable)
+
         kept_out = list(kept_containers)
         for c in fs_kept:
             kept_out.append({
                 'kind': c.kind,
+                'cleanup_class': 'scraps',
                 'target': str(c.path),
                 'rel': c.rel,
                 'bytes': c.allocated,
@@ -2330,37 +4839,83 @@ def run_host_agent(payload: dict) -> dict:
                 'reasons': c.reasons,
                 'meta': c.meta,
             })
-        reclaimable_bytes = sum(c.allocated for c in fs_reclaimable)
+        kept_out.extend(bc_kept)
+
+        reclaimable_bytes = (
+            sum(c.allocated for c in fs_reclaimable)
+            + sum(int(b.get('bytes', 0)) for b in bc_reclaimable)
+        )
         return {
             'host': host,
             'role': role,
             'status': 'ok',
             'exit_code': 0,
-            'cache_root': str(cache_root),
+            'cleanup_class': cleanup_class,
+            'applicable_classes': applicable_classes,
+            'present_build_caches': present_build_caches,
+            'kache_status': kache_status,
+            'cache_root': str(real(cache_root)) if cache_root.exists() else str(cache_root),
             'docker_present': docker_present,
             'partial_procs': partial_procs,
+            'unreadable_user_procs': unknown_partial_procs,
             'placement_current_targets': placement_current,
             'protected_serving_containers': protected_serving,
             'warnings': warnings,
             'candidates': candidates_out,
-            'kept': kept_out,
+            'kept': _attach_reason_keys(kept_out),
             'removed': [],
             'errors': [],
             'totals': {
                 'reclaimable_containers': len(reclaimable_containers),
-                'reclaimable_paths': len(fs_reclaimable),
+                'reclaimable_paths': len(fs_reclaimable) + len(bc_reclaimable),
+                'reclaimable_build_caches': len(bc_reclaimable),
                 'reclaimable_bytes': reclaimable_bytes,
                 'kept_containers': len(kept_containers),
-                'kept_paths': len(fs_kept),
+                'kept_paths': len(fs_kept) + len(bc_kept),
                 'removed_containers': 0,
                 'removed_paths': 0,
+                'removed_build_caches': 0,
                 'reclaimed_bytes_allocated': 0,
                 'reclaimed_bytes_df': 0,
             },
         }
 
-    # -------------------- APPLY MODE (TWO-PHASE FAIL-CLOSED) --------------------
+    # -------------------- APPLY MODE (TWO-PHASE FAIL-CLOSED WITH FSYNCED AUDIT) --------------------
     lock_file = None
+    work_lock_file = None
+
+    def _lock_busy_report(skip_reason: str, detail: str) -> dict:
+        return {
+            'host': host,
+            'role': role,
+            'status': 'lock_busy',
+            'skip_reason': skip_reason,
+            'exit_code': 0,
+            'cleanup_class': cleanup_class,
+            'applicable_classes': applicable_classes,
+            'present_build_caches': present_build_caches,
+            'kache_status': 'present' if any(c.startswith('kache/') for c in present_build_caches) else 'no_kache_store',
+            'cache_root': str(cache_root),
+            'error': detail,
+            'candidates': [],
+            'kept': [],
+            'removed': [],
+            'errors': [],
+            'totals': {
+                'reclaimable_containers': 0,
+                'reclaimable_paths': 0,
+                'reclaimable_build_caches': 0,
+                'reclaimable_bytes': 0,
+                'kept_containers': 0,
+                'kept_paths': 0,
+                'removed_containers': 0,
+                'removed_paths': 0,
+                'removed_build_caches': 0,
+                'reclaimed_bytes_allocated': 0,
+                'reclaimed_bytes_df': 0,
+            },
+        }
+
     if cache_root.is_dir():
         try:
             lock_file = open(cache_root / 'cache-gc.lock', 'a', encoding='utf-8')
@@ -2368,15 +4923,7 @@ def run_host_agent(payload: dict) -> dict:
         except BlockingIOError:
             if lock_file is not None:
                 lock_file.close()
-            return {
-                'host': host,
-                'role': role,
-                'status': 'skipped',
-                'skip_reason': 'cache_gc_lock_held',
-                'exit_code': 0,
-                'cache_root': str(cache_root),
-                'error': 'another cache-gc is running on this host',
-            }
+            return _lock_busy_report('cache_gc_lock_held', 'another cache-gc is running on this host')
         except OSError as error:
             if lock_file is not None:
                 lock_file.close()
@@ -2385,68 +4932,216 @@ def run_host_agent(payload: dict) -> dict:
                 'role': role,
                 'status': 'error',
                 'exit_code': 2,
+                'cleanup_class': cleanup_class,
+                'applicable_classes': applicable_classes,
+                'present_build_caches': present_build_caches,
                 'cache_root': str(cache_root),
                 'error': f'cannot lock cache-gc.lock: {error}',
             }
 
+    # Catch #7: On local raptor, also acquire non-blocking work/gc.lock alongside caches/cache-gc.lock
+    # so cache-gc --apply never races with `peerswarm gc --apply` or `worktree remove`!
+    if work_gc_lock_path:
+        wlp = Path(work_gc_lock_path)
+        if wlp.parent.is_dir():
+            try:
+                work_lock_file = open(wlp, 'a', encoding='utf-8')
+                fcntl.flock(work_lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if work_lock_file is not None:
+                    work_lock_file.close()
+                if lock_file is not None:
+                    lock_file.close()
+                return _lock_busy_report(
+                    'peerswarm_gc_lock_held',
+                    f'another peerswarm gc --apply or worktree remove holds {wlp}',
+                )
+            except OSError as error:
+                if work_lock_file is not None:
+                    work_lock_file.close()
+                if lock_file is not None:
+                    lock_file.close()
+                return {
+                    'host': host,
+                    'role': role,
+                    'status': 'error',
+                    'exit_code': 2,
+                    'cleanup_class': cleanup_class,
+                    'applicable_classes': applicable_classes,
+                    'present_build_caches': present_build_caches,
+                    'cache_root': str(cache_root),
+                    'error': f'cannot lock {wlp}: {error}',
+                }
+
     removed: list[dict] = []
     errors: list[str] = []
     kept_out: list[dict] = list(kept_containers)
+    host_audit_rows: list[dict] = []
     removed_containers = 0
     removed_paths = 0
+    removed_build_caches = 0
     reclaimed_alloc = 0
-    free_before = _free_bytes(cache_root) if cache_root.is_dir() else 0
+    free_before = _free_bytes_safe(cache_root) if cache_root.is_dir() else 0
+
+    def _audit_path_ready() -> Path:
+        if not cache_root.exists():
+            cache_root.mkdir(parents=True, exist_ok=True)
+        return cache_root / AUDIT_LOG_FILE
+
+    def _write_host_audit(row: dict) -> None:
+        if session_id is not None:
+            row = {**row, 'session': session_id, 'session_id': session_id}
+        audit_file = _audit_path_ready()
+        append_jsonl_fsync(audit_file, [row])
+        host_audit_rows.append(row)
+
+    def _abort_result(err_msg: str) -> dict:
+        return {
+            'host': host,
+            'role': role,
+            'status': 'error',
+            'exit_code': 2,
+            'cleanup_class': cleanup_class,
+            'applicable_classes': applicable_classes,
+            'present_build_caches': present_build_caches,
+            'cache_root': str(cache_root),
+            'error': err_msg,
+            'removed': removed,
+            'kept': _attach_reason_keys(kept_out),
+            'errors': errors + [err_msg],
+            'host_audit_rows': host_audit_rows,
+            'totals': {
+                'reclaimable_containers': len(reclaimable_containers),
+                'reclaimable_paths': 0,
+                'reclaimable_build_caches': 0,
+                'reclaimable_bytes': 0,
+                'kept_containers': len(kept_containers),
+                'kept_paths': 0,
+                'removed_containers': removed_containers,
+                'removed_paths': removed_paths,
+                'removed_build_caches': removed_build_caches,
+                'reclaimed_bytes_allocated': reclaimed_alloc,
+                'reclaimed_bytes_df': max(0, _free_bytes_safe(cache_root) - free_before) if cache_root.is_dir() else 0,
+            },
+        }
 
     try:
-        # Phase 1: Remove verified-idle WIP containers (re-checking right before stop/rm).
+        # Phase 1: Remove verified-idle WIP containers using CHEAP targeted per-container re-verify (I1).
         approved_cids = set(approved_container_ids) if approved_container_ids is not None else None
-        for entry in reclaimable_containers:
+        for idx_c, entry in enumerate(reclaimable_containers, start=1):
             cid = entry['id']
             if approved_cids is not None and cid not in approved_cids:
                 kept_out.append({**entry, 'reasons': ['not_in_approved_plan']})
                 continue
-            # Re-verify pins and container state immediately before removal.
+            if not HEX64_RE.fullmatch(cid):
+                errors.append(f'refusing non-64-hex container id {cid!r} for {entry["target"]}')
+                continue
+            # Re-verify pins immediately before each container removal.
             try:
-                _real.cache_clear()
+                real.cache_clear()
                 pins = load_host_pins(cache_root, now_dt, coordinator_pins)
             except (PinError, OSError) as error:
-                return {
-                    'host': host, 'role': role, 'status': 'error', 'exit_code': 2,
-                    'cache_root': str(cache_root),
-                    'error': f'invalid evidence pin manifest mid-run: {error}',
-                    'removed': removed, 'kept': kept_out, 'errors': errors,
-                }
-            _, fresh_list, derr = _inspect_containers(docker_bin=docker_bin)
-            if fresh_list is None:
-                return {
-                    'host': host, 'role': role, 'status': 'error', 'exit_code': 2,
-                    'cache_root': str(cache_root),
-                    'error': f'docker_unavailable_mid_run: {derr}',
-                    'removed': removed, 'kept': kept_out, 'errors': errors,
-                }
-            fresh_match = next((x for x in fresh_list if x.container_id == cid), None)
-            if fresh_match is None:
-                continue  # already gone
-            fresh_busy, _ = _process_paths(cache_root)
-            fresh_locks = _held_lock_inodes()
-            fresh_gpu = _gpu_compute_pids(nvidia_smi_bin=nvidia_smi_bin) if fresh_match.running else set()
-            recheck, _recheck_pids = _evaluate_wip_container(
-                fresh_match,
-                cutoff=cutoff,
-                gpu_pids=fresh_gpu,
-                busy_paths=fresh_busy,
-                held_inodes=fresh_locks,
-                pins=pins,
-                recent_wip_instances=recent_wip_instances,
-                active_wip_instances=active_wip_instances,
-                wip_slots_map=wip_slots_map,
-                active_refs=active_refs,
-                cache_root=cache_root,
-                docker_bin=docker_bin,
-            )
-            if recheck:
-                kept_out.append({**entry, 'reasons': [f'rechecked:{r}' for r in recheck]})
+                return _abort_result(f'invalid evidence pin manifest mid-run: {error}')
+
+            # I1: Targeted single-container inspect (NOT full-host inspect of all containers!).
+            fresh_match, inspect_err = _inspect_single_container(cid, docker_bin=docker_bin)
+            if inspect_err == 'gone':
                 continue
+            if fresh_match is None:
+                return _abort_result(f'docker_unavailable_mid_run: {inspect_err}')
+
+            # Targeted docker top + GPU PIDs + candidate-scoped /proc check (I1 + I4).
+            recheck_reasons: list[str] = []
+            recheck_idle_pids: set[int] = set()
+            if fresh_match.paused or fresh_match.restarting:
+                recheck_reasons.append(f'container_state:{fresh_match.status}')
+            if fresh_match.running:
+                cmd_str = ' '.join(fresh_match.cmd).strip() if fresh_match.cmd else ' '.join(fresh_match.entrypoint).strip()
+                if not SLEEP_INF_RE.fullmatch(cmd_str):
+                    recheck_reasons.append(f'non_sleep_cmd:{cmd_str or "<empty>"}')
+                fresh_gpu = _gpu_compute_pids(nvidia_smi_bin=nvidia_smi_bin)
+                is_idle, top_reason, top_pids = _check_docker_top(cid, fresh_gpu, docker_bin=docker_bin)
+                if not is_idle:
+                    recheck_reasons.append(top_reason)
+                else:
+                    recheck_idle_pids = top_pids
+            activity_ts = max(fresh_match.created_ts, fresh_match.started_ts, fresh_match.finished_ts)
+            if activity_ts <= 0:
+                recheck_reasons.append('unparseable_container_timestamp')
+            elif activity_ts >= cutoff:
+                recheck_reasons.append('within_grace_window')
+
+            slot_tokens = tuple(wip_slots_map.get(fresh_match.wip_instance, ())) if fresh_match.wip_instance else ()
+            c_tokens = tuple(t for t in (
+                fresh_match.name, fresh_match.wip_instance,
+                f'wip-{fresh_match.wip_instance}' if fresh_match.wip_instance else '',
+                *slot_tokens,
+            ) if t)
+            proc_busy, proc_unknown = _proc_check_target(
+                fresh_match.wip_mount if (fresh_match.wip_mount and fresh_match.wip_mount.exists()) else None,
+                cache_root=cache_root,
+                tokens=c_tokens,
+                ignore_pids=recheck_idle_pids,
+            )
+            if proc_unknown:
+                sample = ', '.join(f'{p["pid"]}:{p["comm"]}' for p in proc_unknown[:4])
+                return _abort_result(f'unreadable_user_processes_mid_run: {sample}')
+            if proc_busy:
+                recheck_reasons.append(proc_busy)
+
+            if not recheck_reasons and fresh_match.wip_mount is not None and fresh_match.wip_mount.exists():
+                re_newest, _, re_inodes, re_err = _scan_tree(fresh_match.wip_mount, cutoff, stop_early=True)
+                if re_err:
+                    recheck_reasons.append(f'wip_mount_scan_failed:{re_err}')
+                elif re_newest >= cutoff:
+                    recheck_reasons.append('wip_mount_recently_modified')
+                if re_inodes & held_lock_inodes():
+                    recheck_reasons.append('wip_mount_holds_locked_file')
+
+            for m_src, _dst in fresh_match.mounts:
+                if cache_root.exists() and inside(m_src, real(cache_root)):
+                    pin_r = _pin_reason_for_path(m_src, pins)
+                    if pin_r:
+                        recheck_reasons.append(pin_r)
+                        break
+            if fresh_match.wip_instance:
+                for rel in (f'builds/wip-{fresh_match.wip_instance}', f'wip-run/{fresh_match.wip_instance}'):
+                    pin_r = _pin_reason_for_rel(rel, pins)
+                    if pin_r and pin_r not in recheck_reasons:
+                        recheck_reasons.append(pin_r)
+            re_builds_dir = (real(cache_root) / 'builds') if cache_root.exists() else None
+            wip_lock_r = _probe_wip_build_locks(
+                re_builds_dir, fresh_match.wip_mount, fresh_match.wip_instance, held_lock_inodes(), cutoff,
+            )
+            if wip_lock_r:
+                recheck_reasons.append(wip_lock_r)
+
+            if recheck_reasons:
+                kept_out.append({**entry, 'reasons': [f'rechecked:{r}' for r in recheck_reasons]})
+                continue
+
+            # B1: Write + fsync durable intent row BEFORE stopping/removing container!
+            intent_row = {
+                'timestamp_utc': utc_stamp(),
+                'run_id': run_id,
+                'event': 'gc.delete_intent',
+                'phase': 'container',
+                'actor': actor,
+                'actor_source': actor_source,
+                'host': host,
+                'kind': 'wip_container',
+                'container_id': cid,
+                'target': entry['target'],
+                'bytes': 0,
+                'reason': entry.get('reason', ''),
+            }
+            try:
+                _write_host_audit(intent_row)
+            except OSError as error:
+                return _abort_result(f'failed writing durable delete intent audit: {error}')
+
+            result_status = 'removed'
+            result_error = ''
             try:
                 if fresh_match.running:
                     stop_res = subprocess.run(
@@ -2454,65 +5149,107 @@ def run_host_agent(payload: dict) -> dict:
                         capture_output=True, text=True, timeout=30,
                     )
                     if stop_res.returncode != 0:
-                        errors.append(f'docker stop {entry["target"]} ({cid[:12]}) failed: {stop_res.stderr.strip()}')
-                        continue
-                rm_res = subprocess.run(
-                    [docker_bin, 'rm', cid],
-                    capture_output=True, text=True, timeout=30,
-                )
-                if rm_res.returncode != 0:
-                    errors.append(f'docker rm {entry["target"]} ({cid[:12]}) failed: {rm_res.stderr.strip()}')
-                    continue
+                        result_status = 'error'
+                        result_error = f'docker stop {entry["target"]} ({cid[:12]}) failed: {stop_res.stderr.strip()}'
+                if result_status == 'removed':
+                    # N4: pass -v to avoid leaking anonymous volumes!
+                    rm_res = subprocess.run(
+                        [docker_bin, 'rm', '-v', cid],
+                        capture_output=True, text=True, timeout=30,
+                    )
+                    if rm_res.returncode != 0:
+                        result_status = 'error'
+                        result_error = f'docker rm -v {entry["target"]} ({cid[:12]}) failed: {rm_res.stderr.strip()}'
+            except (OSError, subprocess.SubprocessError) as error:
+                result_status = 'error'
+                result_error = f'docker remove {entry["target"]} failed: {error}'
+
+            # B1: Write + fsync durable result row IMMEDIATELY after delete attempt!
+            result_row = {
+                'timestamp_utc': utc_stamp(),
+                'run_id': run_id,
+                'event': 'gc.delete_result',
+                'phase': 'container',
+                'actor': actor,
+                'actor_source': actor_source,
+                'host': host,
+                'kind': 'wip_container',
+                'container_id': cid,
+                'target': entry['target'],
+                'bytes': 0,
+                'reason': entry.get('reason', ''),
+                'result': result_status,
+            }
+            if result_error:
+                result_row['error'] = result_error
+            try:
+                _write_host_audit(result_row)
+            except OSError as error:
+                return _abort_result(f'failed writing durable delete result audit: {error}')
+
+            if result_status == 'removed':
                 removed_containers += 1
                 removed.append({**entry, 'result': 'removed'})
-            except (OSError, subprocess.SubprocessError) as error:
-                errors.append(f'docker remove {entry["target"]} failed: {error}')
+            else:
+                errors.append(result_error)
+            if idx_c % 10 == 0 or idx_c == len(reclaimable_containers):
+                log(f'[{host}] phase1 containers {idx_c}/{len(reclaimable_containers)} (removed={removed_containers}, errors={len(errors)})')
 
-        # Phase 2: Re-query live Docker mounts after Phase 1 before touching ANY directory!
-        _real.cache_clear()
-        _, post_containers, post_derr = _inspect_containers(docker_bin=docker_bin)
+        # Phase 2: Re-query live Docker mounts and /proc ONCE after Phase 1 before planning deletions.
+        real.cache_clear()
+        _, post_containers, post_derr = _inspect_containers(
+            docker_bin=docker_bin, require_docker=require_docker,
+        )
         if post_containers is None:
-            return {
-                'host': host, 'role': role, 'status': 'error', 'exit_code': 2,
-                'cache_root': str(cache_root),
-                'error': f'docker_unavailable_post_container_phase: {post_derr}',
-                'removed': removed, 'kept': kept_out, 'errors': errors,
-            }
+            return _abort_result(f'docker_unavailable_post_container_phase: {post_derr}')
         live_mounts: list[tuple[Path, str]] = [
             (src, c.name) for c in post_containers for src, _dst in c.mounts
         ]
-        busy_paths, partial_procs = _process_paths(cache_root)
-        held_inodes = _held_lock_inodes()
+        if _process_paths is _DEFAULT_PROCESS_PATHS:
+            busy_paths, partial_procs, unknown_partial_procs = _scan_processes_detailed(cache_root, ignore_self_pid=True)
+        else:
+            busy_paths, partial_procs = _process_paths(cache_root, ignore_self_pid=True)
+            unknown_partial_procs = []
+        if unknown_partial_procs:
+            sample = ', '.join(f'{p["pid"]}:{p["comm"]}' for p in unknown_partial_procs[:6])
+            return _abort_result(f'unreadable_user_processes_before_fs_phase: {sample}')
+        local_driver_refs = scan_live_driver_refs()
+        combined_active_refs = active_refs + local_driver_refs
+        held_inodes = held_lock_inodes()
         try:
             pins = load_host_pins(cache_root, now_dt, coordinator_pins)
         except (PinError, OSError) as error:
-            return {
-                'host': host, 'role': role, 'status': 'error', 'exit_code': 2,
-                'cache_root': str(cache_root),
-                'error': f'invalid evidence pin manifest before fs phase: {error}',
-                'removed': removed, 'kept': kept_out, 'errors': errors,
-            }
+            return _abort_result(f'invalid evidence pin manifest before fs phase: {error}')
 
-        fs_reclaimable, fs_kept, placement_current, warnings = _plan_host_filesystem(
-            cache_root,
-            now=now,
-            cutoff=cutoff,
-            keep_newest_placements=keep_newest,
-            no_placement_prune=no_placement_prune,
-            open_pr_commits=open_pr_commits,
-            pins=pins,
-            surviving_mounts=live_mounts,
-            reclaimable_wip_mounts={},
-            busy_paths=busy_paths,
-            held_inodes=held_inodes,
-            recent_wip_instances=recent_wip_instances,
-            active_wip_instances=active_wip_instances,
-            wip_slots_map=wip_slots_map,
-            active_refs=active_refs,
-            active_sparkinfer_revs=active_sparkinfer_revs,
-            current_pmul_shas=current_pmul_shas,
-            scan_cache=scan_cache,
-        )
+        fs_reclaimable: list[FsCandidate] = []
+        fs_kept: list[FsCandidate] = []
+        placement_current: dict[str, dict] = {}
+        warnings: list[str] = []
+        if include_scraps:
+            try:
+                fs_reclaimable, fs_kept, placement_current, warnings = _plan_host_filesystem(
+                    cache_root,
+                    now=now,
+                    cutoff=cutoff,
+                    keep_newest_placements=keep_newest,
+                    no_placement_prune=no_placement_prune,
+                    open_pr_commits=open_pr_commits,
+                    pins=pins,
+                    surviving_mounts=live_mounts,
+                    reclaimable_wip_mounts={},
+                    busy_paths=busy_paths,
+                    held_inodes=held_inodes,
+                    recent_wip_instances=recent_wip_instances,
+                    active_wip_instances=active_wip_instances,
+                    wip_slots_map=wip_slots_map,
+                    active_refs=combined_active_refs,
+                    active_sparkinfer_revs=active_sparkinfer_revs,
+                    current_pmul_shas=current_pmul_shas,
+                    scan_cache=scan_cache,
+                )
+            except LivenessError as error:
+                return _abort_result(f'liveness_metadata_error before fs phase: {error}')
+
         for c in fs_kept:
             kept_out.append({
                 'kind': c.kind, 'target': str(c.path), 'rel': c.rel,
@@ -2520,33 +5257,32 @@ def run_host_agent(payload: dict) -> dict:
             })
 
         approved_path_set = set(approved_paths) if approved_paths is not None else None
-        emptied_wip_parents: set[Path] = set()
+        emptied_wip_inodes: set[tuple[int, int]] = set()
         if cache_root.is_dir() and fs_reclaimable:
-            real_root = _real(cache_root)
-            wip_run_root = real_root / 'wip-run'
-            root_fd = os.open(real_root, _ROOT_OPEN_FLAGS)
-            root_stat = os.fstat(root_fd)
+            real_root = real(cache_root)
+            builds_dir = real_root / 'builds'
             try:
-                for cand in fs_reclaimable:
+                root_fd = os.open(real_root, _ROOT_OPEN_FLAGS)
+                root_stat = os.fstat(root_fd)
+            except OSError as error:
+                return _abort_result(f'cannot open cache root for removal ({real_root}): {error}')
+            try:
+                for idx_p, cand in enumerate(fs_reclaimable, start=1):
                     if approved_path_set is not None and str(cand.path) not in approved_path_set:
                         kept_out.append({
                             'kind': cand.kind, 'target': str(cand.path), 'rel': cand.rel,
                             'bytes': cand.allocated, 'reasons': ['not_in_approved_plan'], 'meta': cand.meta,
                         })
                         continue
-                    # Fail closed if cache_root moved or evidence-pins.json changed/corrupted mid-run.
-                    _real.cache_clear()
+                    # Re-verify cache_root identity & pins immediately before each path deletion.
+                    real.cache_clear()
                     try:
-                        if not _same_inode(os.stat(cache_root), root_stat):
-                            raise PinError(f'cache root moved during run: {cache_root}')
+                        _verify_root_identity(cache_root, root_fd, root_stat)
                         pins = load_host_pins(cache_root, now_dt, coordinator_pins)
+                        _verify_root_identity(cache_root, root_fd, root_stat)
                     except (PinError, OSError) as error:
-                        return {
-                            'host': host, 'role': role, 'status': 'error', 'exit_code': 2,
-                            'cache_root': str(cache_root),
-                            'error': f'invalid evidence pin manifest mid-run: {error}',
-                            'removed': removed, 'kept': kept_out, 'errors': errors,
-                        }
+                        return _abort_result(f'invalid evidence pin manifest mid-run: {error}')
+
                     pin_r = _pin_reason_for_path(cand.path, pins)
                     if pin_r:
                         kept_out.append({
@@ -2562,97 +5298,597 @@ def run_host_agent(payload: dict) -> dict:
                                 'bytes': cand.allocated, 'reasons': [f'rechecked:{sym_r}'], 'meta': cand.meta,
                             })
                             continue
-                    lock_fds: list[int] = []
-                    if cand.kind in ('build', 'cpu_gate'):
-                        lock_fds, lock_err = _acquire_cpu_gate_locks(cand.path, cand.kind)
-                        if lock_err:
-                            kept_out.append({
-                                'kind': cand.kind, 'target': str(cand.path), 'rel': cand.rel,
-                                'bytes': cand.allocated, 'reasons': [f'rechecked:{lock_err}'], 'meta': cand.meta,
-                            })
-                            continue
+
+                    # I3: Open candidate descriptor-bound AND acquire base cpu-gate flocks
+                    # (create_if_missing=True + parent mtime compensation)!
                     try:
-                        own_lock_inodes = {os.fstat(fd).st_ino for fd in lock_fds}
-                        re_newest, _, re_inodes, re_err = _scan_tree(cand.path, cutoff, stop_early=True)
-                        if re_err:
+                        (parent_fd, child_name, target_fd, target_stat, ancestor_inodes,
+                         lock_fds, created_inodes, adjusted_mtimes, lock_reason) = _open_candidate_fd(
+                            root_fd, real_root, cand.path, kind=cand.kind, allow_multihost_roots=True,
+                        )
+                    except OSError as error:
+                        errors.append(f'{cand.path}: {error}')
+                        continue
+                    if lock_reason:
+                        kept_out.append({
+                            'kind': cand.kind, 'target': str(cand.path), 'rel': cand.rel,
+                            'bytes': cand.allocated, 'reasons': [f'rechecked:{lock_reason}'], 'meta': cand.meta,
+                        })
+                        continue
+
+                    try:
+                        # I8: Verify reviewed-plan inode matches exact opened descriptor inode!
+                        expected_ino = approved_inodes.get(str(cand.path))
+                        if expected_ino is not None and (target_stat.st_dev, target_stat.st_ino) != expected_ino:
                             kept_out.append({
                                 'kind': cand.kind, 'target': str(cand.path), 'rel': cand.rel,
-                                'bytes': cand.allocated, 'reasons': [f'rechecked:{re_err}'], 'meta': cand.meta,
+                                'bytes': cand.allocated, 'reasons': ['rechecked:inode_changed_since_plan'], 'meta': cand.meta,
                             })
                             continue
-                        if re_newest >= cutoff:
+
+                        # I2: Per-candidate Docker mount re-check right before deleting EACH path!
+                        fresh_mounts, mnt_err = _query_live_docker_mounts(
+                            docker_bin=docker_bin, require_docker=require_docker,
+                        )
+                        if fresh_mounts is None:
+                            return _abort_result(f'docker_unavailable_mid_fs_phase: {mnt_err}')
+                        store_parent = (
+                            real(cand.path.parent)
+                            if cand.kind in ('placement_staging', 'placement_publication')
+                            else None
+                        )
+                        mnt_r = _mount_protection_reason(cand.path, fresh_mounts, store_only_parent=store_parent)
+                        if mnt_r:
+                            kept_out.append({
+                                'kind': cand.kind, 'target': str(cand.path), 'rel': cand.rel,
+                                'bytes': cand.allocated, 'reasons': [f'rechecked:{mnt_r}'], 'meta': cand.meta,
+                            })
+                            continue
+
+                        # I2 + I4 + N2: Candidate-scoped /proc re-check right before deleting EACH path!
+                        cand_tokens = _candidate_driver_tokens(cand, builds_dir, wip_slots_map)
+                        proc_busy, proc_unknown = _proc_check_target(
+                            cand.path, cache_root=real_root, tokens=cand_tokens,
+                        )
+                        if proc_unknown:
+                            sample = ', '.join(f'{p["pid"]}:{p["comm"]}' for p in proc_unknown[:4])
+                            return _abort_result(f'unreadable_user_processes_mid_fs_phase: {sample}')
+                        if proc_busy:
+                            kept_out.append({
+                                'kind': cand.kind, 'target': str(cand.path), 'rel': cand.rel,
+                                'bytes': cand.allocated, 'reasons': [f'rechecked:{proc_busy}'], 'meta': cand.meta,
+                            })
+                            continue
+
+                        # I3 + N1: Descriptor-bound scan_fd with created lock inodes & parent mtime compensation!
+                        fresh_cand = Candidate(cand.path, cand.kind)
+                        scan_fd(
+                            fresh_cand, cutoff, target_fd=target_fd, target_stat=target_stat,
+                            stop_early=True, ignore_inodes=created_inodes, adjusted_mtimes=adjusted_mtimes,
+                        )
+                        own_lock_inodes = {os.fstat(fd).st_ino for fd in lock_fds}
+                        if fresh_cand.reason:
+                            kept_out.append({
+                                'kind': cand.kind, 'target': str(cand.path), 'rel': cand.rel,
+                                'bytes': cand.allocated, 'reasons': [f'rechecked:{fresh_cand.reason}'], 'meta': cand.meta,
+                            })
+                            continue
+                        if fresh_cand.newest >= cutoff:
                             kept_out.append({
                                 'kind': cand.kind, 'target': str(cand.path), 'rel': cand.rel,
                                 'bytes': cand.allocated, 'reasons': ['rechecked:used_again'], 'meta': cand.meta,
                             })
                             continue
-                        if (re_inodes & _held_lock_inodes()) - own_lock_inodes:
+                        if (fresh_cand.inodes & held_lock_inodes()) - own_lock_inodes:
                             kept_out.append({
                                 'kind': cand.kind, 'target': str(cand.path), 'rel': cand.rel,
                                 'bytes': cand.allocated, 'reasons': ['rechecked:holds_locked_file'], 'meta': cand.meta,
                             })
                             continue
-                        _remove_under_root_fd(root_fd, real_root, cand.path)
-                        removed_paths += 1
-                        reclaimed_alloc += cand.allocated
-                        if cand.kind == 'wip_run':
-                            parent = cand.path.parent
-                            while parent != wip_run_root and parent.is_relative_to(wip_run_root):
-                                emptied_wip_parents.add(parent)
-                                parent = parent.parent
-                        removed.append({
+                        if cand.kind == 'wip_root':
+                            wip_lock_recent = False
+                            for lfd in lock_fds:
+                                try:
+                                    lst = os.fstat(lfd)
+                                    if (lst.st_dev, lst.st_ino) not in created_inodes and lst.st_mtime >= cutoff:
+                                        wip_lock_recent = True
+                                        break
+                                except OSError:
+                                    continue
+                            if wip_lock_recent:
+                                kept_out.append({
+                                    'kind': cand.kind, 'target': str(cand.path), 'rel': cand.rel,
+                                    'bytes': cand.allocated, 'reasons': ['rechecked:wip_lock_within_grace_window'], 'meta': cand.meta,
+                                })
+                                continue
+
+                        cur_entry = os.lstat(child_name, dir_fd=parent_fd)
+                        if not _same_inode(cur_entry, target_stat):
+                            kept_out.append({
+                                'kind': cand.kind, 'target': str(cand.path), 'rel': cand.rel,
+                                'bytes': cand.allocated, 'reasons': ['rechecked:entry_replaced_before_deletion'], 'meta': cand.meta,
+                            })
+                            continue
+
+                        # B1: Write + fsync durable intent row BEFORE removing path!
+                        intent_row = {
+                            'timestamp_utc': utc_stamp(),
+                            'run_id': run_id,
+                            'event': 'gc.delete_intent',
+                            'phase': 'filesystem',
+                            'actor': actor,
+                            'actor_source': actor_source,
+                            'host': host,
+                            'kind': cand.kind,
+                            'target': str(cand.path),
+                            'rel': cand.rel,
+                            'bytes': cand.allocated,
+                            'inode': {'dev': target_stat.st_dev, 'ino': target_stat.st_ino},
+                            'reason': 'idle_unreferenced',
+                        }
+                        try:
+                            _write_host_audit(intent_row)
+                        except OSError as error:
+                            return _abort_result(f'failed writing durable delete intent audit: {error}')
+
+                        del_status = 'removed'
+                        del_error = ''
+                        try:
+                            _remove_opened_entry(parent_fd, child_name, target_fd, target_stat, allow_symlink=False)
+                        except _ReusedDuringDelete as reused:
+                            del_status = 'reused_skipped'
+                            del_error = str(reused)
+                        except OSError as error:
+                            del_status = 'error'
+                            del_error = f'{cand.path}: {error}'
+
+                        # B1: Write + fsync durable result row IMMEDIATELY after removal attempt!
+                        result_row = {
+                            'timestamp_utc': utc_stamp(),
+                            'run_id': run_id,
+                            'event': 'gc.delete_result',
+                            'phase': 'filesystem',
+                            'actor': actor,
+                            'actor_source': actor_source,
+                            'host': host,
                             'kind': cand.kind,
                             'target': str(cand.path),
                             'rel': cand.rel,
                             'bytes': cand.allocated,
                             'reason': 'idle_unreferenced',
-                            'meta': cand.meta,
-                            'result': 'removed',
-                        })
-                    except _ReusedDuringDelete as reused:
-                        kept_out.append({
-                            'kind': cand.kind, 'target': str(cand.path), 'rel': cand.rel,
-                            'bytes': cand.allocated, 'reasons': [str(reused)], 'meta': cand.meta,
-                        })
-                    except OSError as error:
-                        errors.append(f'{cand.path}: {error}')
+                            'result': del_status,
+                        }
+                        if del_error:
+                            result_row['error'] = del_error
+                        try:
+                            _write_host_audit(result_row)
+                        except OSError as error:
+                            return _abort_result(f'failed writing durable delete result audit: {error}')
+
+                        if del_status == 'removed':
+                            removed_paths += 1
+                            reclaimed_alloc += cand.allocated
+                            if cand.kind == 'wip_run':
+                                emptied_wip_inodes.update(ancestor_inodes)
+                            removed.append({
+                                'kind': cand.kind,
+                                'target': str(cand.path),
+                                'rel': cand.rel,
+                                'bytes': cand.allocated,
+                                'reason': 'idle_unreferenced',
+                                'meta': cand.meta,
+                                'result': 'removed',
+                            })
+                        elif del_status == 'reused_skipped':
+                            kept_out.append({
+                                'kind': cand.kind, 'target': str(cand.path), 'rel': cand.rel,
+                                'bytes': cand.allocated, 'reasons': [del_error], 'meta': cand.meta,
+                            })
+                        else:
+                            errors.append(del_error)
                     finally:
+                        if target_fd is not None:
+                            os.close(target_fd)
                         for fd in lock_fds:
                             os.close(fd)
-                _prune_empty_wip_run(root_fd, real_root, cutoff, pins, emptied_parents=emptied_wip_parents)
+                        os.close(parent_fd)
+                    if idx_p % 25 == 0 or idx_p == len(fs_reclaimable):
+                        log(f'[{host}] phase2 paths {idx_p}/{len(fs_reclaimable)} (removed={removed_paths}, errors={len(errors)})')
+
+                # Prune emptied wip-run parent directories using exact inode identity via shared prune_empty.
+                if emptied_wip_inodes:
+                    wip_fd = None
+                    try:
+                        wip_fd = _open_rel_dir_fd(root_fd, ('wip-run',), enum_leaf=True)
+                    except OSError:
+                        wip_fd = None
+                    if wip_fd is not None:
+                        try:
+                            real.cache_clear()
+                            try:
+                                _verify_root_identity(cache_root, root_fd, root_stat)
+                                pins = load_host_pins(cache_root, now_dt, coordinator_pins)
+                                _verify_root_identity(cache_root, root_fd, root_stat)
+                            except (PinError, OSError) as error:
+                                return _abort_result(f'invalid evidence pin manifest before wip-run prune: {error}')
+                            prune_empty(
+                                real_root / 'wip-run', cutoff, pins=pins,
+                                root=real_root, root_fd=root_fd, dir_fd=wip_fd,
+                                emptied_inodes=emptied_wip_inodes,
+                            )
+                        finally:
+                            os.close(wip_fd)
             finally:
                 os.close(root_fd)
 
-        free_after = _free_bytes(cache_root) if cache_root.is_dir() else 0
+        # Phase 3 (OPT-IN ONLY: --class build-caches | all): Evict kache via CLI and clear idle build caches.
+        # Under --class all, Phase 1 + Phase 2 (scraps) ALWAYS finish BEFORE Phase 3 so unlinked build
+        # targets drop hardlinks into kache before kache stats/gc runs.
+        bc_reclaimable: list[dict] = []
+        bc_kept: list[dict] = []
+        kache_status = 'present' if any(c.startswith('kache/') for c in present_build_caches) else 'no_kache_store'
+        if include_build_caches and cache_root.is_dir():
+            real.cache_clear()
+            fresh_mounts_bc, mnt_err_bc = _query_live_docker_mounts(
+                docker_bin=docker_bin, require_docker=require_docker,
+            )
+            if fresh_mounts_bc is None:
+                return _abort_result(f'docker_unavailable_before_build_caches_phase: {mnt_err_bc}')
+            if _process_paths is _DEFAULT_PROCESS_PATHS:
+                busy_paths_bc, _, unknown_bc = _scan_processes_detailed(cache_root, ignore_self_pid=True)
+            else:
+                busy_paths_bc, _ = _process_paths(cache_root, ignore_self_pid=True)
+                unknown_bc = []
+            if unknown_bc:
+                sample = ', '.join(f'{p["pid"]}:{p["comm"]}' for p in unknown_bc[:6])
+                return _abort_result(f'unreadable_user_processes_before_build_caches_phase: {sample}')
+            try:
+                pins = load_host_pins(cache_root, now_dt, coordinator_pins)
+            except (PinError, OSError) as error:
+                return _abort_result(f'invalid evidence pin manifest before build_caches phase: {error}')
+            bc_reclaimable, bc_kept, bc_warnings, kache_status = _plan_host_build_caches(
+                cache_root,
+                now_dt=now_dt,
+                now=now,
+                cutoff=cutoff,
+                older_hours=older_hours,
+                pins=pins,
+                surviving_mounts=fresh_mounts_bc,
+                busy_paths=busy_paths_bc,
+                ignore_busy_pids=None,
+                held_inodes=held_lock_inodes(),
+                active_refs=combined_active_refs,
+                build_cache_block_reasons=build_cache_block_reasons,
+                unknown_partial_procs=unknown_bc,
+                explicit_kache_bin=explicit_kache_bin,
+                scraps_pending_delete=False,
+                no_kache=no_kache,
+            )
+            warnings.extend(bc_warnings)
+            kept_out.extend(bc_kept)
+
+            real_root = real(cache_root)
+            try:
+                bc_root_fd = os.open(real_root, _ROOT_OPEN_FLAGS)
+                bc_root_stat = os.fstat(bc_root_fd)
+            except OSError as error:
+                return _abort_result(f'cannot open cache root for build_caches ({real_root}): {error}')
+            try:
+                for bc_item in bc_reclaimable:
+                    bc_target = Path(bc_item['target'])
+                    if approved_path_set is not None and str(bc_target) not in approved_path_set:
+                        kept_out.append({**bc_item, 'reasons': ['not_in_approved_plan']})
+                        continue
+                    real.cache_clear()
+                    try:
+                        _verify_root_identity(cache_root, bc_root_fd, bc_root_stat)
+                        pins = load_host_pins(cache_root, now_dt, coordinator_pins)
+                        _verify_root_identity(cache_root, bc_root_fd, bc_root_stat)
+                    except (PinError, OSError) as error:
+                        return _abort_result(f'invalid evidence pin manifest mid-build-caches: {error}')
+
+                    # Per-candidate Docker mount + /proc re-check right before evicting/clearing!
+                    cur_mounts, cm_err = _query_live_docker_mounts(
+                        docker_bin=docker_bin, require_docker=require_docker,
+                    )
+                    if cur_mounts is None:
+                        return _abort_result(f'docker_unavailable_mid_build_caches: {cm_err}')
+                    mnt_r = _mount_protection_reason(bc_target, cur_mounts)
+                    if mnt_r:
+                        kept_out.append({**bc_item, 'reasons': [f'rechecked:{mnt_r}']})
+                        continue
+                    bc_ignore_pids = _kache_daemon_pids() if bc_item['kind'] == 'kache' else None
+                    proc_busy, proc_unknown = _proc_check_target(
+                        bc_target, cache_root=real_root, ignore_pids=bc_ignore_pids,
+                    )
+                    if proc_unknown:
+                        sample = ', '.join(f'{p["pid"]}:{p["comm"]}' for p in proc_unknown[:4])
+                        return _abort_result(f'unreadable_user_processes_mid_build_caches: {sample}')
+                    if proc_busy:
+                        kept_out.append({**bc_item, 'reasons': [f'rechecked:{proc_busy}']})
+                        continue
+
+                    if bc_item['kind'] == 'kache':
+                        kache_bin = (bc_item.get('meta') or {}).get('kache_bin')
+                        if not kache_bin:
+                            errors.append(f'kache binary missing for {bc_target}')
+                            continue
+                        try:
+                            st_k = os.lstat(bc_target)
+                            if not stat.S_ISDIR(st_k.st_mode):
+                                kept_out.append({**bc_item, 'reasons': ['rechecked:not_a_real_directory']})
+                                continue
+                            expected_ino = approved_inodes.get(str(bc_target))
+                            if expected_ino is not None and (st_k.st_dev, st_k.st_ino) != expected_ino:
+                                kept_out.append({**bc_item, 'reasons': ['rechecked:inode_changed_since_plan']})
+                                continue
+                        except OSError as error:
+                            errors.append(f'{bc_target}: {error}')
+                            continue
+
+                        max_age_arg = _format_kache_max_age(older_hours)
+                        intent_row = {
+                            'timestamp_utc': utc_stamp(),
+                            'run_id': run_id,
+                            'event': 'gc.delete_intent',
+                            'phase': 'build_caches',
+                            'actor': actor,
+                            'actor_source': actor_source,
+                            'host': host,
+                            'kind': 'kache',
+                            'target': str(bc_target),
+                            'rel': bc_item['rel'],
+                            'bytes': int(bc_item.get('bytes', 0)),
+                            'max_age': max_age_arg,
+                            'reason': bc_item.get('reason', 'kache_unused_entries_older_than_cutoff'),
+                        }
+                        try:
+                            _write_host_audit(intent_row)
+                        except OSError as error:
+                            return _abort_result(f'failed writing durable kache intent audit: {error}')
+
+                        k_status = 'evicted'
+                        k_err = ''
+                        reclaimed_k = 0
+                        k_payload: dict = {}
+                        try:
+                            k_res = subprocess.run(
+                                [str(kache_bin), 'gc', '--max-age', max_age_arg, '--json'],
+                                capture_output=True, text=True,
+                                env={**os.environ, 'KACHE_CACHE_DIR': str(bc_target)},
+                                timeout=600,
+                            )
+                            if k_res.returncode != 0:
+                                k_status = 'error'
+                                k_err = f'kache_gc_nonzero_exit: exit {k_res.returncode}: {k_res.stderr.strip()}'
+                            else:
+                                raw_out = k_res.stdout.strip()
+                                parsed_k = json.loads(raw_out)
+                                if not isinstance(parsed_k, dict):
+                                    k_status = 'error'
+                                    k_err = f'kache_gc_malformed_json: non-object JSON: {raw_out[:200]}'
+                                elif parsed_k.get('success') is False:
+                                    k_status = 'error'
+                                    k_err = f'kache_gc_reported_failure: {raw_out[:200]}'
+                                elif not isinstance(parsed_k.get('disk_bytes_reclaimed'), int) or parsed_k['disk_bytes_reclaimed'] < 0:
+                                    k_status = 'error'
+                                    k_err = f'kache_gc_missing_reclaimed_bytes: missing disk_bytes_reclaimed: {raw_out[:200]}'
+                                else:
+                                    k_payload = parsed_k
+                                    reclaimed_k = int(parsed_k['disk_bytes_reclaimed'])
+                                    k_status = 'evicted' if reclaimed_k > 0 else 'skipped'
+                        except subprocess.TimeoutExpired:
+                            k_status = 'error'
+                            k_err = 'kache_gc_timeout: timed out after 600s'
+                        except ValueError as error:
+                            k_status = 'error'
+                            k_err = f'kache_gc_malformed_json: {error}'
+                        except (OSError, subprocess.SubprocessError) as error:
+                            k_status = 'error'
+                            k_err = f'kache_gc_spawn_error: {error}'
+
+                        result_row = {
+                            'timestamp_utc': utc_stamp(),
+                            'run_id': run_id,
+                            'event': 'gc.delete_result',
+                            'phase': 'build_caches',
+                            'actor': actor,
+                            'actor_source': actor_source,
+                            'host': host,
+                            'kind': 'kache',
+                            'target': str(bc_target),
+                            'rel': bc_item['rel'],
+                            'bytes': reclaimed_k,
+                            'reason': bc_item.get('reason', ''),
+                            'result': k_status,
+                        }
+                        if k_payload:
+                            result_row['kache'] = k_payload
+                        if k_err:
+                            result_row['error'] = k_err
+                        try:
+                            _write_host_audit(result_row)
+                        except OSError as error:
+                            return _abort_result(f'failed writing durable kache result audit: {error}')
+
+                        if k_status == 'error':
+                            errors.append(k_err)
+                        else:
+                            removed_build_caches += 1
+                            removed_paths += 1
+                            reclaimed_alloc += reclaimed_k
+                            removed.append({
+                                'kind': 'kache',
+                                'cleanup_class': 'build-caches',
+                                'target': str(bc_target),
+                                'rel': bc_item['rel'],
+                                'bytes': reclaimed_k,
+                                'reason': bc_item.get('reason', ''),
+                                'meta': {**(bc_item.get('meta') or {}), 'kache': k_payload},
+                                'result': k_status,
+                            })
+                        continue
+
+                    # Directory build cache (sccache, jit, cargo-home, cargo-home-x86_64, export-cache):
+                    # Descriptor-bound clear of directory contents while keeping the user-owned top dir intact.
+                    bc_name = bc_item['rel']
+                    if bc_name not in BUILD_CACHE_DIR_NAMES:
+                        errors.append(f'refusing unexpected build_cache name: {bc_name!r}')
+                        continue
+                    try:
+                        bc_fd = _open_dir_nofollow(bc_root_fd, bc_name, context='build_cache')
+                    except OSError as error:
+                        errors.append(f'{bc_target}: {error}')
+                        continue
+                    try:
+                        bc_stat = os.fstat(bc_fd)
+                        expected_ino = approved_inodes.get(str(bc_target))
+                        if expected_ino is not None and (bc_stat.st_dev, bc_stat.st_ino) != expected_ino:
+                            kept_out.append({**bc_item, 'reasons': ['rechecked:inode_changed_since_plan']})
+                            continue
+                        fresh_bc = Candidate(bc_target, 'build_cache')
+                        scan_fd(fresh_bc, cutoff, target_fd=bc_fd, target_stat=bc_stat, stop_early=True)
+                        if fresh_bc.reason:
+                            kept_out.append({**bc_item, 'reasons': [f'rechecked:{fresh_bc.reason}']})
+                            continue
+                        if fresh_bc.newest >= cutoff:
+                            kept_out.append({**bc_item, 'reasons': ['rechecked:used_again']})
+                            continue
+                        if fresh_bc.inodes & held_lock_inodes():
+                            kept_out.append({**bc_item, 'reasons': ['rechecked:holds_locked_file']})
+                            continue
+
+                        intent_row = {
+                            'timestamp_utc': utc_stamp(),
+                            'run_id': run_id,
+                            'event': 'gc.delete_intent',
+                            'phase': 'build_caches',
+                            'actor': actor,
+                            'actor_source': actor_source,
+                            'host': host,
+                            'kind': 'build_cache',
+                            'target': str(bc_target),
+                            'rel': bc_name,
+                            'bytes': int(bc_item.get('bytes', 0)),
+                            'inode': {'dev': bc_stat.st_dev, 'ino': bc_stat.st_ino},
+                            'reason': 'idle_build_cache_unreferenced',
+                        }
+                        try:
+                            _write_host_audit(intent_row)
+                        except OSError as error:
+                            return _abort_result(f'failed writing durable build_cache intent audit: {error}')
+
+                        bc_status = 'removed'
+                        bc_err = ''
+                        try:
+                            _clear_dir_fd(bc_fd, os.getuid(), expected_dev=bc_stat.st_dev)
+                        except OSError as error:
+                            bc_status = 'error'
+                            bc_err = f'{bc_target}: {error}'
+
+                        result_row = {
+                            'timestamp_utc': utc_stamp(),
+                            'run_id': run_id,
+                            'event': 'gc.delete_result',
+                            'phase': 'build_caches',
+                            'actor': actor,
+                            'actor_source': actor_source,
+                            'host': host,
+                            'kind': 'build_cache',
+                            'target': str(bc_target),
+                            'rel': bc_name,
+                            'bytes': int(bc_item.get('bytes', 0)) if bc_status == 'removed' else 0,
+                            'reason': 'idle_build_cache_unreferenced',
+                            'result': bc_status,
+                        }
+                        if bc_err:
+                            result_row['error'] = bc_err
+                        try:
+                            _write_host_audit(result_row)
+                        except OSError as error:
+                            return _abort_result(f'failed writing durable build_cache result audit: {error}')
+
+                        if bc_status == 'removed':
+                            removed_build_caches += 1
+                            removed_paths += 1
+                            reclaimed_alloc += int(bc_item.get('bytes', 0))
+                            removed.append({
+                                'kind': 'build_cache',
+                                'cleanup_class': 'build-caches',
+                                'target': str(bc_target),
+                                'rel': bc_name,
+                                'bytes': int(bc_item.get('bytes', 0)),
+                                'reason': 'idle_build_cache_unreferenced',
+                                'meta': bc_item.get('meta') or {},
+                                'result': 'removed',
+                            })
+                        else:
+                            errors.append(bc_err)
+                    finally:
+                        os.close(bc_fd)
+            finally:
+                os.close(bc_root_fd)
+
+        free_after = _free_bytes_safe(cache_root) if cache_root.is_dir() else 0
         freed_df = max(0, free_after - free_before)
         return {
             'host': host,
             'role': role,
             'status': 'ok' if not errors else 'partial_error',
             'exit_code': 1 if errors else 0,
-            'cache_root': str(cache_root),
+            'cleanup_class': cleanup_class,
+            'applicable_classes': applicable_classes,
+            'present_build_caches': present_build_caches,
+            'kache_status': kache_status,
+            'cache_root': str(real(cache_root)) if cache_root.exists() else str(cache_root),
             'docker_present': docker_present,
             'partial_procs': partial_procs,
+            'unreadable_user_procs': unknown_partial_procs,
             'placement_current_targets': placement_current,
             'protected_serving_containers': protected_serving,
             'warnings': warnings,
             'candidates': [],
-            'kept': kept_out,
+            'kept': _attach_reason_keys(kept_out),
             'removed': removed,
             'errors': errors,
+            'host_audit_rows': host_audit_rows,
             'totals': {
                 'reclaimable_containers': len(reclaimable_containers),
-                'reclaimable_paths': len(fs_reclaimable),
-                'reclaimable_bytes': sum(c.allocated for c in fs_reclaimable),
+                'reclaimable_paths': len(fs_reclaimable) + len(bc_reclaimable),
+                'reclaimable_build_caches': len(bc_reclaimable),
+                'reclaimable_bytes': (
+                    sum(c.allocated for c in fs_reclaimable)
+                    + sum(int(b.get('bytes', 0)) for b in bc_reclaimable)
+                ),
                 'kept_containers': len(kept_containers),
-                'kept_paths': len(fs_kept),
+                'kept_paths': len(fs_kept) + len(bc_kept),
                 'removed_containers': removed_containers,
                 'removed_paths': removed_paths,
+                'removed_build_caches': removed_build_caches,
                 'reclaimed_bytes_allocated': reclaimed_alloc,
                 'reclaimed_bytes_df': freed_df,
             },
         }
+    except KeyboardInterrupt:
+        try:
+            _write_host_audit({
+                'timestamp_utc': utc_stamp(),
+                'run_id': run_id,
+                'event': 'gc.host_apply_interrupted',
+                'actor': actor,
+                'actor_source': actor_source,
+                'host': host,
+                'removed_containers': removed_containers,
+                'removed_paths': removed_paths,
+            })
+        except OSError:
+            pass
+        raise
+    except OSError as error:
+        return _abort_result(f'unexpected OSError during apply: {error}')
     finally:
+        if work_lock_file is not None:
+            work_lock_file.close()
         if lock_file is not None:
             lock_file.close()
 

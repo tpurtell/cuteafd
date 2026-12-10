@@ -1,1810 +1,170 @@
 #!/usr/bin/env python3
-"""Delete idle build scratch under the cache root (peerswarm.state/caches; run daily).
+"""Delete idle build scratch under the cache root (single-host or multi-host).
 
-  scripts/dev/cache-gc [--days 1] [--dry-run] [--root DIR] [--no-docker-prune]
+Single-host legacy mode (default when no multi-host/plan/apply flags are given):
+  scripts/dev/cache-gc [--days 1] [--dry-run] [--root DIR] [--no-docker-prune] [--no-placement-prune]
   scripts/dev/cache-gc --check-pins [--root DIR]
+
+Multi-host / reviewed plan-apply mode (defaults to read-only --plan; deletes ONLY with --apply):
   scripts/dev/cache-gc --hosts <csv|all|build-hosts|build-seeds|sparks|local> [--plan|--apply]
+                       [--class <scraps|build-caches|all>] [--no-kache] [--session ID]
+                       [--plan-out FILE] [--plan-in FILE [--plan-max-age-minutes 60]]
                        [--actor PEER] [--older-than-hours H | --older-than-days D]
-                       [--keep-newest N] [--json] [--plan-out FILE] [--verbose]
-  scripts/dev/cache-gc --all-build-hosts [--plan|--apply] [--actor PEER] [--json]
+                       [--keep-newest N] [--apply-timeout SECS] [--json] [--verbose]
+  scripts/dev/cache-gc --all-build-hosts [--plan|--apply] [--class scraps|build-caches|all] [--no-kache] [--actor PEER] [--json]
 
-Candidates, each judged by the newest mtime of anything inside it (the entry
-itself, every file and directory, symlinks not followed):
+Recommended two-step reviewed cleanup:
+  1. scripts/dev/cache-gc --hosts raptor,maxq,kakapo,cassowary --plan --plan-out plan.json
+  2. Inspect plan.json / output, then:
+     scripts/dev/cache-gc --hosts raptor,maxq,kakapo,cassowary --apply --plan-in plan.json --actor <peer>
 
-- every entry of builds/ except the shared stores PROTECTED_BUILDS;
-- cpu-gate leftovers inside a still-active task: builds/*/{head,base}/
-  {tmp,target-cpu-gate,target-cpu-gate-*};
-- staged WIP run layouts in wip-run/ (a directory holding bin/, lib/ or
-  share/, or a *.tmp staging directory), then empty wip-run directories.
-
-Symlinks at builds/, wip-run/, builds/*, builds/*/{head,base}, cpu-gate scratch
-entries, or wip-run/ staging directories are never followed or selected as
-deletion targets (symlinks inside an eligible real directory are unlinked
-without following their targets when that real parent directory is removed).
-Removal and empty-directory pruning traverse exclusively via O_NOFOLLOW
-directory descriptors rooted at ROOT.
-
-A candidate idle for at least --days is deleted unless any of these holds:
-
-- it is, contains, or sits inside the source of a mount of any Docker
-  container, running or stopped (deleting a mounted directory makes Docker
-  recreate it root-owned on the next start, which breaks the service);
-- a process has its cwd, root, executable, an open file or a mapped file in
-  it, or names a path inside it on its command line or in its environment
-  (cmdline is readable for every user's processes; the rest only for ours);
-- a file inside it is held by a flock or POSIX lock (/proc/locks), or a
-  cpu-gate target/scratch/task candidate has an active coordination/sibling flock
-  (`.cpu-gate.lock`, `.<target-name>.lock`, `.tmp.lock`, or `tmp/.run-*.lock`);
-  cache-gc probes these flocks during planning/dry-run and holds non-blocking
-  `LOCK_EX` across re-scan and deletion without unlinking sibling `.lock` files
-  on nested deletes (and unlinks `.cpu-gate.lock` last on whole-task deletes);
-- it matches a protecting entry in ROOT/evidence-pins.json (explicit evidence
-  pin with owner, UTC YYYY-MM-DD expiry at most 90 days ahead, and reason;
-  malformed, unreadable, duplicate-key, or escaping manifests fail closed
-  with exit 2 without deleting anything);
-- part of it cannot be read, or a directory in it is neither ours nor
-  writable (a partial delete is worse than none).
-
-Evidence pin semantics (ROOT/evidence-pins.json):
-
-- Dates are evaluated strictly in UTC. Expiry must be at most 90 UTC days ahead
-  (renewals use a new entry with an explicit reason).
-- Daily warnings are emitted during the final 7 days up to and including the
-  expiry date (expires - 6 days .. expires UTC), and during a 7-day post-expiry
-  grace window (expires + 1 day .. expires + 7 days UTC). Protection remains in
-  force through (expires + 7 days) 23:59:59Z and ends at (expires + 8 days)
-  00:00:00Z, after which normal cleanup applies. Fully expired entries cannot
-  protect anything, so their paths are syntax-validated only (no symlink
-  resolution on disk) and should be removed from ROOT/evidence-pins.json.
-- A pin through a symlink inside builds/ or wip-run/ protects BOTH the written
-  path (keeping its containing directory alive) and the resolved target path.
-  Other symlinks *inside* a pinned folder that point elsewhere are NOT
-  automatically protected; pin those external targets explicitly too.
-- A pin protects candidates that are, contain, or sit inside the pinned path,
-  not sibling candidates: pinning builds/T/cpu-gate.json keeps builds/T as a
-  whole-task candidate, but does not protect sibling scratch such as
-  builds/T/head/tmp. Pin the whole evidence folder (e.g. builds/T) to protect
-  everything inside it from cache-gc.
-- Pins are enforced only by cache-gc and prune-placement-inputs. Other tools
-  (such as cpu-gate or WIP launchers) do not read pins and may overwrite or
-  remove reused directories; never reuse the name of a pinned folder.
-- The manifest is reread immediately before each deletion, narrowing races,
-  though a pin added between that check and rmtree() (or during rmtree()) can
-  still be missed. Edit manifests atomically via a temp file in ROOT, validate
-  with --check-pins, fsync, then os.replace; do not edit in place.
-- Use --check-pins to validate ROOT/evidence-pins.json read-only and print
-  every pin's status, resolved target, disk existence, and exact UTC
-  protection-end timestamp without touching locks, Docker, placement stores,
-  or any files.
-
-Holders of the <cache root>/*.lock hardware and build locks are covered
-by the process checks: the lock files carry no owner, but every process that
-holds one (and every child it runs) is scanned. Docker unreachable while the
-docker CLI exists aborts the run without deleting anything (and skips
-prune-placement-inputs even when no pin manifest exists).
-
-Never touched: the shared stores beside builds/ (bench, fidelity, console,
-instances, jit, kache, sccache, cargo-home, hwq, tools, lock files, ...) -
-only the directories listed above are scanned at all. Also prunes Docker's
-build cache older than --days. Freed space is measured with statvfs before
-and after (builds/ is a btrfs reflink/hardlink farm, so per-entry sizes
-overstate what a delete frees). Appends one summary line per run (including
-ABORTED exit-2 stops) to ROOT/cache-gc.log; --dry-run prints what would go
-and logs nothing.
-
-Then runs scripts/dev/prune-placement-inputs on the placement-input stores
-(with --delete unless --dry-run; --no-placement-prune skips it, and any exit-2
-abort above skips it too): those stores are rewritten daily, so the idle rule
-above never reaches their old publications. That script keeps every referenced
-or pinned publication and fails closed on bad manifests.
+All deletion-safety primitives (evidence pin loading/matching, containment,
+O_DIRECTORY | O_NOFOLLOW descriptor-bound scanning & removal with st_dev
+mount-boundary checks, cpu-gate flock acquisition with create_if_missing=True
+and parent mtime compensation, empty wip-run pruning, /proc + /proc/locks, and
+Docker inspection) live in ONE single source of truth:
+  scripts/lib/cache_gc_host_agent.py
 """
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass, field
-import datetime as dt
-import errno
 import fcntl
-import functools
-import json
-import os
-from pathlib import Path, PurePosixPath
-import re
-import shutil
-import stat
+from pathlib import Path
 import subprocess
 import sys
-import time
 
-PROTECTED_BUILDS = frozenset({'compiler-cache', 'codex-runs'})
-CPU_GATE_TASK_LOCK = '.cpu-gate.lock'
-CPU_GATE_SCRATCH = ('tmp', 'target-cpu-gate', 'target-cpu-gate-*')
-CPU_GATE_PRIMARY_TARGETS = frozenset((
-    'target-cpu-gate-kache',
-    'target-cpu-gate-plain',
-    'target-cpu-gate-release-kache',
-    'target-cpu-gate-release-plain',
-))
-CPU_GATE_SCRATCH_KNOWN = (
-    'tmp',
-    'target-cpu-gate',
-    'target-cpu-gate-release',
-    'target-cpu-gate-kache',
-    'target-cpu-gate-plain',
-    'target-cpu-gate-release-kache',
-    'target-cpu-gate-release-plain',
-)
-DEFAULT_DAYS = 1.0
-LAYOUT_CHILDREN = ('bin', 'lib', 'share')
-PINS_FILE = 'evidence-pins.json'
-PIN_TOP_DIRS = frozenset({'builds', 'wip-run'})
-PIN_REQUIRED_KEYS = frozenset({'path', 'owner', 'expires', 'reason'})
-PIN_DATE_RE = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', re.ASCII)
-PIN_GLOB_CHARS = frozenset('*?[]')
-PIN_MAX_FILE_BYTES = 1024 * 1024
-PIN_MAX_TTL_DAYS = 90
-PIN_WARN_DAYS = 7
-PIN_GRACE_DAYS = 7
-
-
-class PinError(ValueError):
-    """Raised when ROOT/evidence-pins.json exists but cannot be safely validated."""
-
-
-class _ReusedDuringDelete(Exception):
-    """Raised when a concurrent cpu-gate re-entered a task dir right before final rmdir."""
-
-
-@dataclass(frozen=True)
-class EvidencePin:
-    written_path: Path
-    path: Path
-    protected_paths: tuple
-    rel: str
-    owner: str
-    expires: dt.date
-    reason: str
-    status: str  # 'active' | 'expiring_soon' | 'grace' | 'expired'
-    protection_ends_utc: str
-    protected_through_utc: str
-    exists: bool
-
-    @property
-    def protecting(self) -> bool:
-        return self.status in ('active', 'expiring_soon', 'grace')
-
-
-@dataclass(frozen=True)
-class PinManifest:
-    path: Path
-    found: bool
-    pins: tuple
-    now_utc: dt.datetime
-
-    @property
-    def active(self) -> list:
-        """All pins currently protecting evidence (active, expiring_soon, and grace)."""
-        return [pin for pin in self.pins if pin.protecting]
-
-    @property
-    def expired(self) -> list:
-        """Pins whose protection (including grace window) has ended."""
-        return [pin for pin in self.pins if not pin.protecting]
-
-    @property
-    def missing_targets(self) -> list:
-        """Protecting pins whose target path does not currently exist on disk."""
-        return [pin for pin in self.pins if pin.protecting and not pin.exists]
-
-
-@dataclass
-class Candidate:
-    path: Path
-    kind: str
-    newest: float = 0.0
-    allocated: int = 0
-    inodes: set = field(default_factory=set)
-    reason: str = ''
-
-
-@dataclass
-class Environment:
-    """What protects a path: mount sources, process-referenced paths, held lock inodes, active pins."""
-    mounts: list = field(default_factory=list)
-    busy: list = field(default_factory=list)
-    held_inodes: set = field(default_factory=set)
-    pins: list = field(default_factory=list)
-
-
-def log(message):
-    print(f'cache-gc: {message}', file=sys.stderr, flush=True)
-
-
-def utc_now(now_utc=None) -> dt.datetime:
-    if now_utc is None:
-        return dt.datetime.now(dt.timezone.utc)
-    if now_utc.tzinfo is None:
-        raise ValueError('now_utc must be timezone-aware')
-    return now_utc.astimezone(dt.timezone.utc)
-
-
-def utc_stamp(now_utc=None) -> str:
-    return utc_now(now_utc).strftime('%Y-%m-%dT%H:%M:%SZ')
-
-
-@functools.lru_cache(maxsize=65536)
-def real(path):
-    return Path(os.path.realpath(path))
-
-
-def related(a, b):
-    """True when a and b are the same path or one contains the other."""
-    return a == b or a.is_relative_to(b) or b.is_relative_to(a)
-
-
-def inside(path, root):
-    return path == root or path.is_relative_to(root)
-
-
-def pin_matches(path: Path, pin: EvidencePin) -> bool:
-    """True when candidate path (lexical or resolved) matches any protected path of pin."""
-    lexical = real(path.parent) / path.name
-    target = real(path)
-    return any(related(target, protected) or related(lexical, protected)
-               for protected in pin.protected_paths)
-
-
-def pin_protection_reason(path: Path, pins) -> str:
-    """Human-readable pin protection reason for path, or '' when unprotected."""
-    for pin in pins:
-        if pin_matches(path, pin):
-            state = 'grace' if pin.status == 'grace' else 'active'
-            return (f'pinned by {pin.owner} until {pin.expires.isoformat()} '
-                    f'({state}, protected until {pin.protection_ends_utc}): {pin.reason}')
-    return ''
-
-
-def _reject_duplicate_json_keys(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise PinError(f'duplicate JSON key {key!r} in {PINS_FILE}')
-        result[key] = value
-    return result
-
-
-def _validate_pin_text(value, field_name, index):
-    if not isinstance(value, str):
-        raise PinError(f'pins[{index}].{field_name} must be a string')
-    try:
-        value.encode('utf-8')
-    except UnicodeEncodeError as error:
-        raise PinError(f'pins[{index}].{field_name} contains invalid UTF-8 surrogate characters') from error
-    cleaned = value.strip()
-    if not cleaned or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
-        raise PinError(f'pins[{index}].{field_name} must be a non-empty single-line string')
-    return cleaned
-
-
-def _validate_pin_path_syntax(raw_path, index):
-    if not isinstance(raw_path, str):
-        raise PinError(f'pins[{index}].path must be a string')
-    try:
-        raw_path.encode('utf-8')
-    except UnicodeEncodeError as error:
-        raise PinError(f'pins[{index}].path contains invalid UTF-8 surrogate characters') from error
-    if not raw_path or raw_path != raw_path.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path):
-        raise PinError(f'pins[{index}].path must be a clean relative path')
-    if raw_path.startswith('/') or '\\' in raw_path:
-        raise PinError(f'pins[{index}].path must be a relative POSIX path under builds/ or wip-run/: {raw_path!r}')
-    if any(ch in PIN_GLOB_CHARS for ch in raw_path):
-        raise PinError(f'pins[{index}].path must not contain wildcard characters: {raw_path!r}')
-    raw_parts = raw_path.split('/')
-    if any(part in ('', '.', '..') for part in raw_parts):
-        raise PinError(f'pins[{index}].path contains empty or traversal segments: {raw_path!r}')
-    posix = PurePosixPath(*raw_parts)
-    if len(posix.parts) < 2 or posix.parts[0] not in PIN_TOP_DIRS:
-        raise PinError(f'pins[{index}].path must target an entry inside builds/ or wip-run/: {raw_path!r}')
-    return posix, '/'.join(posix.parts)
-
-
-def _resolve_pin_path(root, posix, raw_path, index):
-    top = posix.parts[0]
-    try:
-        real_root = real(root)
-        real_top = real(real_root / top)
-    except OSError as error:
-        raise PinError(f'pins[{index}].path cannot resolve cache root: {error}') from error
-    if not inside(real_top, real_root) or real_top == real_root:
-        raise PinError(f'pins[{index}].path base directory {top}/ escapes cache root')
-    written = real_top.joinpath(*posix.parts[1:])
-    protected = [written]
-    # Reject symlinks anywhere along the path that escape real(root / top) or resolve back to top itself.
-    # Record both the written path and symlink targets along the chain so neither a link's parent
-    # directory nor its target can be deleted while the pin is active.
-    cur = real_top
-    for offset, part in enumerate(posix.parts[1:], start=1):
-        cur = cur / part
-        try:
-            resolved_cur = real(cur)
-        except OSError as error:
-            raise PinError(f'pins[{index}].path cannot resolve {raw_path!r}: {error}') from error
-        if not inside(resolved_cur, real_top) or resolved_cur == real_top:
-            raise PinError(f'pins[{index}].path escapes {top}/ via symlink: {raw_path!r}')
-        try:
-            is_link = cur.is_symlink()
-        except OSError as error:
-            raise PinError(f'pins[{index}].path cannot stat {raw_path!r}: {error}') from error
-        if is_link:
-            tail = posix.parts[offset + 1:]
-            via_target = resolved_cur.joinpath(*tail) if tail else resolved_cur
-            if via_target not in protected:
-                protected.append(via_target)
-    try:
-        resolved = real(cur)
-    except OSError as error:
-        raise PinError(f'pins[{index}].path cannot resolve {raw_path!r}: {error}') from error
-    if not inside(resolved, real_top) or resolved == real_top:
-        raise PinError(f'pins[{index}].path resolves outside {top}/: {raw_path!r}')
-    if resolved not in protected:
-        protected.append(resolved)
-    try:
-        os.stat(written)
-        exists = True
-    except (FileNotFoundError, NotADirectoryError):
-        exists = False
-    except OSError as error:
-        raise PinError(f'pins[{index}].path cannot stat {raw_path!r}: {error}') from error
-    return written, resolved, tuple(protected), exists
-
-
-def _read_pin_manifest_bytes(root):
-    """Single shared non-blocking manifest reader used by cache-gc, --check-pins, and prune-placement-inputs.
-
-    Missing manifest (FileNotFoundError on lstat) returns (pins_path, None).
-    Allows regular files and in-root symlinks to regular files, rejects escaping symlinks,
-    and opens the resolved target with O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC
-    before fstat() validation so a TOCTOU swap to a FIFO or escaping symlink never hangs.
-    """
-    pins_path = root / PINS_FILE
-    try:
-        os.lstat(pins_path)
-    except FileNotFoundError:
-        return pins_path, None
-    except OSError as error:
-        raise PinError(f'cannot stat {PINS_FILE}: {error}') from error
-    try:
-        real_root = real(root)
-        resolved_manifest = real(pins_path)
-    except OSError as error:
-        raise PinError(f'cannot resolve {PINS_FILE}: {error}') from error
-    if not inside(resolved_manifest, real_root) or resolved_manifest == real_root:
-        raise PinError(f'{PINS_FILE} symlink escapes cache root')
-    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
-    try:
-        fd = os.open(resolved_manifest, flags)
-    except OSError as error:
-        raise PinError(f'cannot open {PINS_FILE}: {error}') from error
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise PinError(f'{PINS_FILE} must be a regular file')
-        if info.st_size > PIN_MAX_FILE_BYTES:
-            raise PinError(f'{PINS_FILE} exceeds maximum size of {PIN_MAX_FILE_BYTES} bytes')
-        with os.fdopen(fd, 'rb', closefd=False) as stream:
-            raw_bytes = stream.read(PIN_MAX_FILE_BYTES + 1)
-    except PinError:
-        raise
-    except OSError as error:
-        raise PinError(f'cannot read {PINS_FILE}: {error}') from error
-    finally:
-        os.close(fd)
-    if len(raw_bytes) > PIN_MAX_FILE_BYTES:
-        raise PinError(f'{PINS_FILE} exceeds maximum size of {PIN_MAX_FILE_BYTES} bytes')
-    return pins_path, raw_bytes
-
-
-def load_pin_manifest(root, *, now_utc=None, today=None) -> PinManifest:
-    """Load and strictly validate ROOT/evidence-pins.json; return PinManifest.
-
-    Missing manifest (FileNotFoundError on lstat) returns found=False with no pins.
-    Any unreadable, non-regular, oversized, duplicate-key, escaping, >90d TTL, or
-    malformed manifest raises PinError so callers fail closed without deleting.
-    Fully expired pins (past the 7-day grace window) are syntax/schema/date-validated
-    without resolving symlinks on disk so a repointed stale entry cannot halt GC.
-    """
-    if today is not None:
-        today_utc = today
-        now_dt = (utc_now(now_utc) if now_utc is not None
-                  else dt.datetime(today.year, today.month, today.day, tzinfo=dt.timezone.utc))
-        if now_dt.date() != today_utc:
-            now_dt = dt.datetime(today.year, today.month, today.day, tzinfo=dt.timezone.utc)
-    else:
-        now_dt = utc_now(now_utc)
-        today_utc = now_dt.date()
-    pins_path, raw_bytes = _read_pin_manifest_bytes(root)
-    if raw_bytes is None:
-        return PinManifest(path=pins_path, found=False, pins=(), now_utc=now_dt)
-    try:
-        text = raw_bytes.decode('utf-8')
-        data = json.loads(text, object_pairs_hook=_reject_duplicate_json_keys)
-    except PinError:
-        raise
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError) as error:
-        raise PinError(f'cannot read/parse {PINS_FILE}: {error}') from error
-    if not isinstance(data, dict):
-        raise PinError(f'{PINS_FILE} root must be a JSON object')
-    unknown_top = set(data.keys()) - {'schema', 'pins'}
-    if unknown_top or 'schema' not in data or 'pins' not in data:
-        raise PinError(f'{PINS_FILE} must contain exactly keys "schema" and "pins"')
-    if type(data['schema']) is not int or data['schema'] != 1:
-        raise PinError(f'{PINS_FILE} unsupported schema: {data["schema"]!r} (expected 1)')
-    entries = data['pins']
-    if not isinstance(entries, list):
-        raise PinError(f'{PINS_FILE} "pins" must be a JSON array')
-    max_expires = today_utc + dt.timedelta(days=PIN_MAX_TTL_DAYS)
-    try:
-        real_root = real(root)
-    except OSError as error:
-        raise PinError(f'cannot resolve cache root: {error}') from error
-    pins = []
-    for index, entry in enumerate(entries):
-        if not isinstance(entry, dict):
-            raise PinError(f'pins[{index}] must be a JSON object')
-        keys = set(entry.keys())
-        if keys != PIN_REQUIRED_KEYS:
-            missing = sorted(PIN_REQUIRED_KEYS - keys)
-            extra = sorted(keys - PIN_REQUIRED_KEYS)
-            raise PinError(f'pins[{index}] keys mismatch (missing={missing}, extra={extra})')
-        # Validate expires and compute UTC status BEFORE resolving symlinks on disk.
-        raw_expires = entry['expires']
-        if not isinstance(raw_expires, str):
-            raise PinError(f'pins[{index}].expires must be YYYY-MM-DD: {raw_expires!r}')
-        try:
-            raw_expires.encode('utf-8')
-        except UnicodeEncodeError as error:
-            raise PinError(f'pins[{index}].expires contains invalid UTF-8 surrogate characters') from error
-        if not PIN_DATE_RE.fullmatch(raw_expires):
-            raise PinError(f'pins[{index}].expires must be YYYY-MM-DD: {raw_expires!r}')
-        try:
-            expires = dt.date.fromisoformat(raw_expires)
-        except ValueError as error:
-            raise PinError(f'pins[{index}].expires is not a valid calendar date: {raw_expires!r}') from error
-        if expires > max_expires:
-            raise PinError(
-                f'pins[{index}].expires exceeds maximum TTL of {PIN_MAX_TTL_DAYS} days '
-                f'from UTC today ({today_utc.isoformat()}): {raw_expires!r} '
-                f'(max {max_expires.isoformat()}; renew with a new entry and reason when needed)'
-            )
-        grace_last_day = expires + dt.timedelta(days=PIN_GRACE_DAYS)
-        protection_end_day = grace_last_day + dt.timedelta(days=1)
-        protection_ends_utc = f'{protection_end_day.isoformat()}T00:00:00Z'
-        protected_through_utc = f'{grace_last_day.isoformat()}T23:59:59Z'
-        days_until_expiry = (expires - today_utc).days
-        if days_until_expiry > PIN_WARN_DAYS - 1:
-            status = 'active'
-        elif days_until_expiry >= 0:
-            status = 'expiring_soon'
-        elif today_utc <= grace_last_day:
-            status = 'grace'
-        else:
-            status = 'expired'
-        owner = _validate_pin_text(entry['owner'], 'owner', index)
-        reason = _validate_pin_text(entry['reason'], 'reason', index)
-        posix, rel = _validate_pin_path_syntax(entry['path'], index)
-        if status == 'expired':
-            # Fully expired pins cannot protect anything; do not follow symlinks on disk.
-            written = real_root.joinpath(*posix.parts)
-            resolved = written
-            protected_paths = ()
-            exists = False
-        else:
-            written, resolved, protected_paths, exists = _resolve_pin_path(root, posix, entry['path'], index)
-        pins.append(EvidencePin(
-            written_path=written,
-            path=resolved,
-            protected_paths=protected_paths,
-            rel=rel,
-            owner=owner,
-            expires=expires,
-            reason=reason,
-            status=status,
-            protection_ends_utc=protection_ends_utc,
-            protected_through_utc=protected_through_utc,
-            exists=exists,
-        ))
-    return PinManifest(path=pins_path, found=True, pins=tuple(pins), now_utc=now_dt)
-
-
-def load_pins(root, today=None, *, now_utc=None):
-    """Compatibility wrapper returning (protecting_pins, expired_pins)."""
-    manifest = load_pin_manifest(root, now_utc=now_utc, today=today)
-    return manifest.active, manifest.expired
-
-
-def report_pins(manifest: PinManifest, emit=log):
-    """Log manifest status, every pin's resolved target & UTC end time, and warnings."""
-    if not manifest.found:
-        emit(f'evidence pin manifest: {manifest.path} (not found; no pins active)')
-        return
-    today_utc = manifest.now_utc.date()
-    n_active = sum(1 for p in manifest.pins if p.status == 'active')
-    n_warn = sum(1 for p in manifest.pins if p.status == 'expiring_soon')
-    n_grace = sum(1 for p in manifest.pins if p.status == 'grace')
-    n_expired = len(manifest.expired)
-    n_missing = len(manifest.missing_targets)
-    emit(f'evidence pin manifest: {manifest.path} (found; utc_now={utc_stamp(manifest.now_utc)}, '
-         f'active={n_active}, expiring_soon={n_warn}, grace={n_grace}, expired={n_expired}, '
-         f'missing_targets={n_missing})')
-    for pin in manifest.pins:
-        exists_text = 'exists' if pin.exists else 'MISSING'
-        if pin.status == 'active':
-            emit(f'evidence pin [active]: {pin.rel} (resolved={pin.path}, owner={pin.owner}, '
-                 f'expires={pin.expires.isoformat()}, protection_ends_utc={pin.protection_ends_utc}, '
-                 f'through={pin.protected_through_utc}, target={exists_text}: {pin.reason})')
-        elif pin.status == 'expiring_soon':
-            days_left = (pin.expires - today_utc).days
-            emit(f'WARNING: evidence pin [expiring_soon, {days_left}d until expiry]: {pin.rel} '
-                 f'(resolved={pin.path}, owner={pin.owner}, expires={pin.expires.isoformat()}, '
-                 f'protection_ends_utc={pin.protection_ends_utc}, through={pin.protected_through_utc}, '
-                 f'target={exists_text}: {pin.reason})')
-        elif pin.status == 'grace':
-            grace_day = (today_utc - pin.expires).days
-            emit(f'WARNING: evidence pin [grace, day {grace_day}/{PIN_GRACE_DAYS}]: {pin.rel} '
-                 f'(resolved={pin.path}, owner={pin.owner}, expires={pin.expires.isoformat()}, '
-                 f'protection_ends_utc={pin.protection_ends_utc}, through={pin.protected_through_utc}, '
-                 f'target={exists_text}: {pin.reason})')
-        else:
-            emit(f'expired evidence pin (not protecting): {pin.rel} (owner={pin.owner}, '
-                 f'expired={pin.expires.isoformat()}, protection_ended_utc={pin.protection_ends_utc}; '
-                 f'please remove expired entry from {PINS_FILE}: {pin.reason})')
-        if pin.protecting and not pin.exists:
-            emit(f'WARNING: evidence pin target does not exist on disk: {pin.rel} '
-                 f'(resolved={pin.path}, owner={pin.owner}, expires={pin.expires.isoformat()}, '
-                 f'protection_ends_utc={pin.protection_ends_utc})')
-
-
-def append_gc_log(root: Path, line: str):
-    """Append one summary or ABORTED line to ROOT/cache-gc.log."""
-    try:
-        with open(root / 'cache-gc.log', 'a', encoding='utf-8') as stream:
-            stream.write(line + '\n')
-    except OSError as error:
-        log(f'could not append to {root / "cache-gc.log"}: {error}')
-
-
-def format_aborted_summary(reason: str, *, exit_code: int = 2, deleted: int = 0, total: int = 0,
-                           deleted_allocated: int = 0, freed: int = 0, kept: int = 0, errors: int = 0,
-                           now_utc=None, prefix: str = '') -> str:
-    label = f'{prefix} ' if prefix else ''
-    return (f'{utc_stamp(now_utc)} {label}ABORTED exit={exit_code} '
-            f'deleted={deleted}/{total} deleted_allocated={deleted_allocated} B ({gib(deleted_allocated)}) '
-            f'freed={gib(freed)} (df) kept={kept} errors={errors} reason={reason}')
-
-
-def abort_run(root: Path, reason: str, *, log_fn=log, log_suffix: str = 'deleting nothing',
-              dry_run: bool = False, before: int | None = None, deleted: int = 0, total: int = 0,
-              deleted_allocated: int = 0, kept: int = 0, errors: int = 0, kept_lines=(), now_utc=None,
-              prefix: str = '', exit_code: int = 2) -> int:
-    """Shared early-abort handler across cache-gc and prune-placement-inputs."""
-    log_fn(f'{reason}; {log_suffix}')
-    for line in kept_lines:
-        print(line)
-    if not dry_run:
-        freed = (free_bytes(root) - before) if before is not None else 0
-        aborted = format_aborted_summary(
-            reason, exit_code=exit_code, deleted=deleted, total=total,
-            deleted_allocated=deleted_allocated, freed=freed, kept=kept, errors=errors,
-            now_utc=now_utc, prefix=prefix,
-        )
-        print(aborted)
-        append_gc_log(root, aborted)
-    return exit_code
-
-
-def scan(candidate, cutoff, stop_early=True):
-    """Fill newest mtime, allocated bytes and inodes; stop at the first fresh entry."""
-    me = os.getuid()
-    stack = [candidate.path]
-    seen = set()
-    while stack:
-        path = stack.pop()
-        try:
-            info = os.lstat(path)
-        except FileNotFoundError:
-            continue
-        candidate.newest = max(candidate.newest, info.st_mtime)
-        candidate.inodes.add(info.st_ino)
-        if (info.st_dev, info.st_ino) not in seen:
-            seen.add((info.st_dev, info.st_ino))
-            candidate.allocated += info.st_blocks * 512
-        if stop_early and candidate.newest >= cutoff:
-            return
-        if stat.S_ISDIR(info.st_mode):
-            if info.st_uid != me and not os.access(path, os.W_OK | os.X_OK):
-                candidate.reason = f'directory owned by uid {info.st_uid} and not writable: {path}'
-                return
-            try:
-                with os.scandir(path) as entries:
-                    stack.extend(Path(entry.path) for entry in entries)
-            except OSError as error:
-                candidate.reason = f'unreadable: {error.filename or path}'
-                return
-
-
-def _same_inode(a: os.stat_result, b: os.stat_result) -> bool:
-    return a.st_dev == b.st_dev and a.st_ino == b.st_ino
-
-
-def scan_fd(candidate, cutoff, *, target_fd: int | None, target_stat: os.stat_result, stop_early=True,
-            ignore_inodes=(), adjusted_mtimes=None):
-    """Descriptor-bound equivalent of scan() operating exclusively on an already-opened candidate."""
-    me = os.getuid()
-    seen = set()
-    ignored = set(ignore_inodes)
-    adjusted = adjusted_mtimes or {}
-
-    def record(info: os.stat_result) -> bool:
-        key = (info.st_dev, info.st_ino)
-        if key not in ignored:
-            mtime = info.st_mtime
-            if key in adjusted:
-                expected_ns, prior_mtime = adjusted[key]
-                if info.st_mtime_ns == expected_ns:
-                    mtime = prior_mtime
-            candidate.newest = max(candidate.newest, mtime)
-        candidate.inodes.add(info.st_ino)
-        if key not in seen:
-            seen.add(key)
-            candidate.allocated += info.st_blocks * 512
-        return stop_early and candidate.newest >= cutoff
-
-    if record(target_stat) or target_fd is None:
-        return
-    if target_stat.st_uid != me and not os.access('.', os.W_OK | os.X_OK, dir_fd=target_fd):
-        candidate.reason = f'directory owned by uid {target_stat.st_uid} and not writable: {candidate.path}'
-        return
-
-    def walk(cur_fd: int, cur_path: Path):
-        try:
-            names = os.listdir(cur_fd)
-        except OSError as error:
-            candidate.reason = f'unreadable: {error.filename or cur_path}'
-            return
-        for name in names:
-            try:
-                info = os.lstat(name, dir_fd=cur_fd)
-            except FileNotFoundError:
-                continue
-            except OSError as error:
-                candidate.reason = f'unreadable: {cur_path / name} ({error})'
-                return
-            if record(info):
-                return
-            if stat.S_ISDIR(info.st_mode):
-                if info.st_uid != me and not os.access(name, os.W_OK | os.X_OK, dir_fd=cur_fd):
-                    candidate.reason = f'directory owned by uid {info.st_uid} and not writable: {cur_path / name}'
-                    return
-                try:
-                    child_fd = _open_dir_nofollow(cur_fd, name, context='traversal')
-                except PermissionError as error:
-                    candidate.reason = str(error)
-                    return
-                except OSError:
-                    candidate.reason = f'unreadable: {cur_path / name}'
-                    return
-                try:
-                    walk(child_fd, cur_path / name)
-                finally:
-                    os.close(child_fd)
-                if candidate.reason or (stop_early and candidate.newest >= cutoff):
-                    return
-
-    walk(target_fd, candidate.path)
-
-
-def _lstat_mode(path: Path):
-    """Return st_mode from os.lstat(path), or None when missing or inaccessible."""
-    try:
-        return os.lstat(path).st_mode
-    except OSError:
-        return None
-
-
-def _is_real_dir(path: Path) -> bool:
-    """True only when path exists and is a real directory (not a symlink)."""
-    mode = _lstat_mode(path)
-    return mode is not None and stat.S_ISDIR(mode)
-
-
-def _containment_error(path: Path, root: Path) -> str:
-    """Return '' when path is a non-symlink entry strictly inside root/{builds,wip-run}
-    with no symlink component from root down to path; otherwise return a refusal reason."""
-    try:
-        real_root = Path(os.path.realpath(root))
-    except OSError as error:
-        return f'cannot resolve cache root: {error}'
-    path = Path(path)
-    rel = None
-    for base in (Path(root), real_root):
-        try:
-            rel = path.relative_to(base)
-            break
-        except ValueError:
-            continue
-    if rel is None:
-        return f'path escapes cache root: {path}'
-    parts = rel.parts
-    if len(parts) < 2 or any(part in ('', '.', '..') for part in parts):
-        return f'invalid candidate path under cache root: {path}'
-    top = parts[0]
-    if top not in PIN_TOP_DIRS:
-        return f'path is outside builds/ and wip-run/: {path}'
-    if top == 'builds' and parts[1] in PROTECTED_BUILDS:
-        return f'protected builds entry: {path}'
-    cur = real_root
-    for index, part in enumerate(parts):
-        cur = cur / part
-        try:
-            info = os.lstat(cur)
-        except FileNotFoundError:
-            return f'path disappeared: {cur}'
-        except OSError as error:
-            return f'cannot lstat {cur}: {error}'
-        is_leaf = index == len(parts) - 1
-        if stat.S_ISLNK(info.st_mode):
-            return f'refusing symlink {"target" if is_leaf else "traversal"} at {cur}'
-        if not is_leaf and not stat.S_ISDIR(info.st_mode):
-            return f'non-directory ancestor {cur}'
-    expected = real_root.joinpath(*parts)
-    real_top = real_root / top
-    try:
-        resolved = Path(os.path.realpath(path))
-    except OSError as error:
-        return f'cannot resolve {path}: {error}'
-    if resolved != expected or not inside(resolved, real_top) or resolved == real_top:
-        return f'path resolves outside {top}/: {path} -> {resolved}'
-    return ''
-
-
-def _is_cpu_gate_scratch(name: str) -> bool:
-    return any(
-        name.startswith(pattern[:-1]) if pattern.endswith('*') else name == pattern
-        for pattern in CPU_GATE_SCRATCH
-    )
-
-
-def _is_cpu_gate_target(name: str) -> bool:
-    return name == 'target-cpu-gate' or name.startswith('target-cpu-gate-')
-
-
-def _is_cpu_gate_side_lock(name: str) -> bool:
-    """True for sibling lock files in head/ or base/ guarding cpu-gate targets or tmp/."""
-    if name == '.tmp.lock':
-        return True
-    if not name.startswith('.') or not name.endswith('.lock'):
-        return False
-    return _is_cpu_gate_target(name[1:-len('.lock')])
-
-
-def _is_run_scratch_lock(name: str) -> bool:
-    return name.startswith('.run-') and name.endswith('.lock')
-
-
-def candidates(root):
-    root = Path(root)
-    real_root = Path(os.path.realpath(root))
-    builds = root / 'builds'
-    found = []
-    builds_mode = _lstat_mode(builds)
-    if builds_mode is not None and stat.S_ISLNK(builds_mode):
-        log(f'skipping symlink directory: {builds}')
-    elif (builds_mode is not None and stat.S_ISDIR(builds_mode)
-          and Path(os.path.realpath(builds)) == real_root / 'builds'):
-        for entry in sorted(builds.iterdir()):
-            if entry.name in PROTECTED_BUILDS:
-                continue
-            entry_mode = _lstat_mode(entry)
-            if entry_mode is None:
-                continue
-            if stat.S_ISLNK(entry_mode):
-                log(f'skipping symlink entry: {entry}')
-                continue
-            if _containment_error(entry, root):
-                continue
-            found.append(Candidate(entry, 'build'))
-            if not stat.S_ISDIR(entry_mode):
-                continue
-            for side in ('head', 'base'):
-                side_dir = entry / side
-                side_mode = _lstat_mode(side_dir)
-                if side_mode is None:
-                    continue
-                if stat.S_ISLNK(side_mode):
-                    log(f'skipping symlink directory: {side_dir}')
-                    continue
-                if not stat.S_ISDIR(side_mode):
-                    continue
-                try:
-                    side_entries = [p for p in sorted(side_dir.iterdir()) if _is_cpu_gate_scratch(p.name)]
-                except OSError:
-                    # Search-only (e.g. 0300) head/base dirs cannot be listed, but known names can still be lstat'd.
-                    side_entries = [side_dir / name for name in CPU_GATE_SCRATCH_KNOWN]
-                for path in side_entries:
-                    path_mode = _lstat_mode(path)
-                    if path_mode is None:
-                        continue
-                    if stat.S_ISLNK(path_mode):
-                        log(f'skipping symlink directory: {path}')
-                        continue
-                    if stat.S_ISDIR(path_mode) and not _containment_error(path, root):
-                        found.append(Candidate(path, 'cpu-gate'))
-    wip_run = root / 'wip-run'
-    wip_mode = _lstat_mode(wip_run)
-    if wip_mode is not None and stat.S_ISLNK(wip_mode):
-        log(f'skipping symlink directory: {wip_run}')
-    elif (wip_mode is not None and stat.S_ISDIR(wip_mode)
-          and Path(os.path.realpath(wip_run)) == real_root / 'wip-run'):
-        for path in layouts(wip_run):
-            if not _containment_error(path, root):
-                found.append(Candidate(path, 'wip-run'))
-    return found
-
-
-def layouts(directory, depth=0):
-    """Staged WIP layouts and *.tmp staging directories, at most four levels down."""
-    if not _is_real_dir(directory):
-        return
-    try:
-        entries = sorted(directory.iterdir())
-    except OSError:
-        return
-    for entry in entries:
-        mode = _lstat_mode(entry)
-        if mode is None:
-            continue
-        if stat.S_ISLNK(mode):
-            log(f'skipping symlink entry: {entry}')
-            continue
-        if not stat.S_ISDIR(mode):
-            continue
-        if entry.name.endswith('.tmp') or any(_is_real_dir(entry / child) for child in LAYOUT_CHILDREN):
-            yield entry
-        elif depth < 3:
-            yield from layouts(entry, depth + 1)
-
-
-def _probe_flock_at(parent_fd: int, lock_name: str, held_inodes, *, label: str = '') -> str:
-    """Non-creating probe: return a protection reason if lock_name in parent_fd is held or unsafe, else ''."""
-    shown = label or lock_name
-    try:
-        fd = _open_existing_lock_at(parent_fd, lock_name)
-    except FileNotFoundError:
-        return ''
-    except OSError as error:
-        if error.errno == errno.ELOOP:
-            return f'refusing symlink lock file: {shown}'
-        if error.errno == errno.EISDIR:
-            return f'non-regular lock file: {shown}'
-        return f'unreadable lock file: {shown} ({error})'
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            return f'non-regular lock file: {shown}'
-        if info.st_ino in held_inodes:
-            return f'locked by active cpu-gate ({shown})'
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return f'locked by active cpu-gate ({shown})'
-        except OSError as error:
-            return f'cannot probe lock file: {shown} ({error})'
-        return ''
-    finally:
-        os.close(fd)
-
-
-def _probe_tmp_run_locks_at(tmp_fd: int, held_inodes, *, prefix: str = 'tmp/') -> str:
-    try:
-        names = sorted(os.listdir(tmp_fd))
-    except OSError:
-        return ''
-    for name in names:
-        if not _is_run_scratch_lock(name):
-            continue
-        reason = _probe_flock_at(tmp_fd, name, held_inodes, label=f'{prefix}{name}')
-        if reason:
-            return reason
-    return ''
-
-
-def _probe_cpu_gate_locks(candidate, env) -> str:
-    """Check cpu-gate flock files protecting a nested cpu-gate candidate or whole build task (read-only)."""
-    if candidate.kind == 'cpu-gate':
-        child_name = candidate.path.name
-        try:
-            parent_fd = os.open(candidate.path.parent, _PATH_DIR_OPEN_FLAGS)
-        except OSError:
-            return ''
-        try:
-            if _is_cpu_gate_target(child_name):
-                return _probe_flock_at(parent_fd, f'.{child_name}.lock', env.held_inodes)
-            if child_name == 'tmp':
-                reason = _probe_flock_at(parent_fd, '.tmp.lock', env.held_inodes)
-                if reason:
-                    return reason
-                try:
-                    tmp_fd = os.open('tmp', _DIR_OPEN_FLAGS, dir_fd=parent_fd)
-                except OSError:
-                    return ''
-                try:
-                    return _probe_tmp_run_locks_at(tmp_fd, env.held_inodes)
-                finally:
-                    os.close(tmp_fd)
-        finally:
-            os.close(parent_fd)
-        return ''
-
-    if candidate.kind == 'build':
-        try:
-            task_fd = os.open(candidate.path, _DIR_OPEN_FLAGS)
-        except OSError:
-            return ''
-        try:
-            reason = _probe_flock_at(task_fd, CPU_GATE_TASK_LOCK, env.held_inodes)
-            if reason:
-                return reason
-            for side in ('head', 'base'):
-                try:
-                    side_fd = os.open(side, _DIR_OPEN_FLAGS, dir_fd=task_fd)
-                except OSError:
-                    continue
-                try:
-                    try:
-                        names = sorted(os.listdir(side_fd))
-                    except OSError:
-                        names = []
-                    for name in names:
-                        if not _is_cpu_gate_side_lock(name):
-                            continue
-                        reason = _probe_flock_at(side_fd, name, env.held_inodes, label=f'{side}/{name}')
-                        if reason:
-                            return reason
-                    try:
-                        tmp_fd = os.open('tmp', _DIR_OPEN_FLAGS, dir_fd=side_fd)
-                    except OSError:
-                        tmp_fd = None
-                    if tmp_fd is not None:
-                        try:
-                            reason = _probe_tmp_run_locks_at(tmp_fd, env.held_inodes, prefix=f'{side}/tmp/')
-                            if reason:
-                                return reason
-                        finally:
-                            os.close(tmp_fd)
-                finally:
-                    os.close(side_fd)
-        finally:
-            os.close(task_fd)
-    return ''
-
-
-def protection(candidate, env, *, skip_cpu_gate_locks=False, ignore_held_inodes=()):
-    """Why this candidate must stay, or '' when nothing protects it."""
-    pin_reason = pin_protection_reason(candidate.path, env.pins)
-    if pin_reason:
-        return pin_reason
-    target = real(candidate.path)
-    for source in env.mounts:
-        if related(target, source):
-            return f'mounted by a Docker container: {source}'
-    for path in env.busy:
-        if inside(path, target):
-            return f'in use by a process: {path}'
-    held = (candidate.inodes & env.held_inodes) - set(ignore_held_inodes)
-    if held:
-        return f'holds a locked file (inode {min(held)})'
-    if not skip_cpu_gate_locks:
-        lock_reason = _probe_cpu_gate_locks(candidate, env)
-        if lock_reason:
-            return lock_reason
-    return ''
-
-
-def plan(root, days, now, env):
-    """Decide every candidate: (to delete, kept with a reason)."""
-    cutoff = now - days * 86400
-    chosen, kept = [], []
-    for candidate in candidates(root):
-        if any(inside(candidate.path, c.path) for c in chosen):
-            continue  # already going with its build directory
-        containment = _containment_error(candidate.path, root)
-        if containment:
-            candidate.reason = containment
-            kept.append(candidate)
-            continue
-        scan(candidate, cutoff)
-        if not candidate.reason and candidate.newest >= cutoff:
-            continue  # recently used: not a candidate
-        candidate.reason = candidate.reason or protection(candidate, env)
-        (kept if candidate.reason else chosen).append(candidate)
-    return chosen, kept
-
-
-def docker_available():
-    return shutil.which('docker') is not None
-
-
-def docker_mounts():
-    """Mount sources of every container, stopped ones included: `docker start` would recreate a
-    deleted source root-owned (None: docker failed)."""
-    if not docker_available():
-        return []
-    listed = subprocess.run(['docker', 'ps', '-a', '-q', '--no-trunc'], capture_output=True, text=True, timeout=60)
-    if listed.returncode:
-        return None
-    ids = listed.stdout.split()
-    if not ids:
-        return []
-    inspected = subprocess.run(['docker', 'inspect', '--format',
-                                '{{range .Mounts}}{{.Source}}{{"\\n"}}{{end}}', *ids],
-                               capture_output=True, text=True, timeout=60)
-    if inspected.returncode:
-        return None
-    return sorted({real(line) for line in inspected.stdout.splitlines() if line.startswith('/')})
-
-
-def path_tokens(text):
-    """Absolute paths in NUL/whitespace-separated text, including VAR=/a:/b lists and --opt=/a."""
-    for token in text.replace('\0', ' ').split():
-        for piece in token.replace('=', ':').split(':'):
-            if piece.startswith('/'):
-                yield piece
-
-
-def process_paths(root, *, ignore_own_cmdline=False):
-    """Paths under root that any process uses, and how many of our own processes could only be
-    partly read. Other users' processes expose only their cmdline; their cwd and open files under
-    our home are not visible without root, but our cache is only written by us and our containers."""
-    root = real(root)
-    found, partial = set(), 0
-
-    def keep(text):
-        text = text.removesuffix(' (deleted)')
-        if text.startswith('/'):
-            path = Path(os.path.normpath(text))
-            if inside(path, root) or inside(real(path), root):
-                found.add(real(path))
-
-    for proc in Path('/proc').iterdir():
-        if not proc.name.isdigit():
-            continue
-        if not (ignore_own_cmdline and int(proc.name) == os.getpid()):
-            try:
-                for token in path_tokens((proc / 'cmdline').read_bytes().decode(errors='replace')):
-                    keep(token)
-            except OSError:
-                continue  # exited
-        readable = True
-        for link in ('cwd', 'root', 'exe'):
-            try:
-                keep(os.readlink(proc / link))
-            except OSError:
-                readable = False
-        try:
-            for fd in os.scandir(proc / 'fd'):
-                try:
-                    keep(os.readlink(fd.path))
-                except OSError:
-                    pass
-        except OSError:
-            readable = False
-        for name, parse in (('maps', lambda t: (l.split(None, 5)[5] for l in t.splitlines() if len(l.split(None, 5)) == 6)),
-                            ('environ', path_tokens)):
-            try:
-                for token in parse((proc / name).read_bytes().decode(errors='replace')):
-                    keep(token)
-            except OSError:
-                readable = False
-        if not readable:
-            try:
-                partial += proc.stat().st_uid == os.getuid()
-            except OSError:
-                pass
-    return sorted(found), partial
-
-
-def held_lock_inodes():
-    """Inode numbers of every file with a held flock/POSIX/OFD lock (device ignored: conservative)."""
-    inodes = set()
-    try:
-        text = Path('/proc/locks').read_text()
-    except OSError:
-        return inodes
-    for line in text.splitlines():
-        fields = line.split()
-        for value in fields:
-            if value.count(':') == 2:
-                try:
-                    inodes.add(int(value.rsplit(':', 1)[1]))
-                except ValueError:
-                    pass
-                break
-    return inodes
-
-
-_O_PATH = getattr(os, 'O_PATH', 0)
-_ROOT_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_CLOEXEC', 0)
-_DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
-_PATH_DIR_OPEN_FLAGS = (_O_PATH or os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
-_LOCK_OPEN_FLAGS = os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
-_LOCK_OPEN_RDONLY_FLAGS = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
-_LOCK_CREATE_FLAGS = os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
-
-
-def _open_existing_lock_at(parent_fd: int, lock_name: str) -> int:
-    """Open an existing lock file for LOCK_EX (O_RDWR for Linux NFS), falling back to O_RDONLY on EACCES/EROFS."""
-    try:
-        return os.open(lock_name, _LOCK_OPEN_FLAGS, dir_fd=parent_fd)
-    except OSError as error:
-        if error.errno in (errno.EACCES, errno.EROFS):
-            return os.open(lock_name, _LOCK_OPEN_RDONLY_FLAGS, dir_fd=parent_fd)
-        raise
-
-
-def _open_dir_nofollow(parent_fd: int, name: str, *, context: str, flags: int = _DIR_OPEN_FLAGS) -> int:
-    """Open child directory `name` in `parent_fd` with O_DIRECTORY | O_NOFOLLOW."""
-    try:
-        return os.open(name, flags, dir_fd=parent_fd)
-    except OSError as error:
-        if error.errno in (errno.ELOOP, errno.ENOTDIR):
-            is_link = error.errno == errno.ELOOP
-            if not is_link:
-                try:
-                    is_link = stat.S_ISLNK(os.lstat(name, dir_fd=parent_fd).st_mode)
-                except OSError:
-                    is_link = False
-            if is_link:
-                raise PermissionError(f'refusing symlink {context} at {name!r}') from error
-        raise
-
-
-def _open_dir_for_remove(parent_fd: int, name: str, me: int, *, context: str) -> int:
-    """Open child directory `name` in `parent_fd` with O_RDONLY | O_DIRECTORY | O_NOFOLLOW.
-
-    If EACCES occurs on an owned unreadable directory (e.g. mode 0000/0300), pins it with
-    O_PATH | O_NOFOLLOW, verifies ownership via fstat(), repairs permissions via
-    /proc/self/fd/<pfd> (descriptor-bound, no symlink following), and reopens O_RDONLY on
-    that exact descriptor.
-    """
-    try:
-        return _open_dir_nofollow(parent_fd, name, context=context)
-    except PermissionError as open_err:
-        if open_err.errno != errno.EACCES or not _O_PATH:
-            raise
-        path_fd = _open_dir_nofollow(parent_fd, name, context=context, flags=_PATH_DIR_OPEN_FLAGS)
-        try:
-            info = os.fstat(path_fd)
-            if info.st_uid != me:
-                raise open_err
-            os.chmod(f'/proc/self/fd/{path_fd}', stat.S_IMODE(info.st_mode) | stat.S_IRWXU)
-            rd_fd = os.open(f'/proc/self/fd/{path_fd}', _ROOT_OPEN_FLAGS)
-            try:
-                if not _same_inode(os.fstat(rd_fd), info):
-                    raise PermissionError(f'directory identity changed during permission repair: {name!r}')
-            except BaseException:
-                os.close(rd_fd)
-                raise
-            return rd_fd
-        finally:
-            os.close(path_fd)
-
-
-def _open_rel_dir_fd(base_fd: int, parts, *, enum_leaf: bool = False, collect_inodes: bool = False):
-    """Walk directory components from base_fd using O_DIRECTORY | O_NOFOLLOW; caller closes fd.
-
-    Uses search-only O_PATH descriptors for non-enumerated components so mode-0300 ancestors
-    work without read permission; uses O_RDONLY on the final component when enum_leaf=True.
-    """
-    cur_fd = os.dup(base_fd)
-    inodes = []
-    try:
-        last = len(parts) - 1
-        for index, part in enumerate(parts):
-            if part in ('', '.', '..') or '/' in part:
-                raise PermissionError(f'invalid path component: {part!r}')
-            flags = _DIR_OPEN_FLAGS if (enum_leaf and index == last) else _PATH_DIR_OPEN_FLAGS
-            next_fd = _open_dir_nofollow(cur_fd, part, context='traversal', flags=flags)
-            os.close(cur_fd)
-            cur_fd = next_fd
-            if collect_inodes and index >= 1:
-                info = os.fstat(cur_fd)
-                inodes.append((info.st_dev, info.st_ino))
-        return (cur_fd, inodes) if collect_inodes else cur_fd
-    except BaseException:
-        os.close(cur_fd)
-        raise
-
-
-def _relative_candidate_parts(path: Path, root: Path):
-    """Validate lexical candidate path under root/{builds,wip-run} and return relative parts."""
-    path = Path(path)
-    root = Path(root)
-    real_root = Path(os.path.realpath(root))
-    rel = None
-    for base in (root, real_root):
-        try:
-            rel = path.relative_to(base)
-            break
-        except ValueError:
-            continue
-    if rel is None:
-        raise PermissionError(f'path escapes cache root: {path}')
-    parts = rel.parts
-    if len(parts) < 2 or any(part in ('', '.', '..') for part in parts):
-        raise PermissionError(f'invalid candidate path under cache root: {path}')
-    if parts[0] not in PIN_TOP_DIRS:
-        raise PermissionError(f'path is outside builds/ and wip-run/: {path}')
-    if parts[0] == 'builds' and parts[1] in PROTECTED_BUILDS:
-        raise PermissionError(f'protected builds entry: {path}')
-    return parts
-
-
-def _clear_dir_fd(dir_fd: int, me: int):
-    """Recursively empty dir_fd using only descriptor-relative O_NOFOLLOW operations."""
-    info = os.fstat(dir_fd)
-    if info.st_uid == me and stat.S_IMODE(info.st_mode) & stat.S_IRWXU != stat.S_IRWXU:
-        os.fchmod(dir_fd, stat.S_IMODE(info.st_mode) | stat.S_IRWXU)
-    names = os.listdir(dir_fd)
-    # Keep the task-level coordination lock linked until every other child is gone so
-    # concurrent cpu-gate invocations open and block on the locked inode rather than
-    # creating a new .cpu-gate.lock inside a half-deleted directory.
-    if CPU_GATE_TASK_LOCK in names:
-        names = [name for name in names if name != CPU_GATE_TASK_LOCK] + [CPU_GATE_TASK_LOCK]
-    for name in names:
-        child_info = os.lstat(name, dir_fd=dir_fd)
-        if stat.S_ISDIR(child_info.st_mode):
-            child_fd = _open_dir_for_remove(dir_fd, name, me, context='traversal')
-            try:
-                child_stat = os.fstat(child_fd)
-                _clear_dir_fd(child_fd, me)
-                cur_child = os.lstat(name, dir_fd=dir_fd)
-                if not stat.S_ISDIR(cur_child.st_mode) or not _same_inode(cur_child, child_stat):
-                    raise PermissionError(f'directory replaced during removal: {name!r}')
-                os.rmdir(name, dir_fd=dir_fd)
-            finally:
-                os.close(child_fd)
-        else:
-            os.unlink(name, dir_fd=dir_fd)
-
-
-def _remove_opened_entry(parent_fd: int, name: str, target_fd: int | None, target_stat: os.stat_result,
-                         *, allow_symlink: bool = False):
-    """Delete an already-opened/verified entry, confirming inode identity before final unlink/rmdir."""
-    if target_fd is not None:
-        _clear_dir_fd(target_fd, os.getuid())
-        cur_entry = os.lstat(name, dir_fd=parent_fd)
-        if not stat.S_ISDIR(cur_entry.st_mode) or not _same_inode(cur_entry, target_stat):
-            raise PermissionError(f'entry replaced during removal: {name!r}')
-        try:
-            os.rmdir(name, dir_fd=parent_fd)
-        except OSError as error:
-            if error.errno in (errno.ENOTEMPTY, errno.EEXIST):
-                try:
-                    os.lstat(CPU_GATE_TASK_LOCK, dir_fd=target_fd)
-                except OSError:
-                    pass
-                else:
-                    raise _ReusedDuringDelete('reused by active cpu-gate during deletion') from error
-            raise
-        return
-    cur_entry = os.lstat(name, dir_fd=parent_fd)
-    if stat.S_ISLNK(cur_entry.st_mode) and not allow_symlink:
-        raise PermissionError(f'refusing symlink target: {name!r}')
-    if stat.S_ISDIR(cur_entry.st_mode) or not _same_inode(cur_entry, target_stat):
-        raise PermissionError(f'entry replaced before unlink: {name!r}')
-    os.unlink(name, dir_fd=parent_fd)
-
-
-def _remove_entry_at(parent_fd: int, name: str, *, allow_symlink: bool):
-    """Delete entry `name` inside already-verified `parent_fd` without following symlinks."""
-    if name in ('', '.', '..') or '/' in name:
-        raise PermissionError(f'invalid entry name: {name!r}')
-    info = os.lstat(name, dir_fd=parent_fd)
-    if stat.S_ISLNK(info.st_mode):
-        if not allow_symlink:
-            raise PermissionError(f'refusing symlink target: {name!r}')
-        _remove_opened_entry(parent_fd, name, None, info, allow_symlink=True)
-        return
-    if not stat.S_ISDIR(info.st_mode):
-        _remove_opened_entry(parent_fd, name, None, info, allow_symlink=allow_symlink)
-        return
-    target_fd = _open_dir_for_remove(parent_fd, name, os.getuid(), context='target')
-    try:
-        target_stat = os.fstat(target_fd)
-        _remove_opened_entry(parent_fd, name, target_fd, target_stat, allow_symlink=allow_symlink)
-    finally:
-        os.close(target_fd)
-
-
-def remove(path, *, root=None, root_fd=None):
-    """Delete path using descriptor-relative O_NOFOLLOW operations; own read-only dirs get u+rwx.
-
-    When root (or root_fd with root) is provided, walks every component from the trusted root
-    directory descriptor with O_DIRECTORY | O_NOFOLLOW so a symlink swap at any ancestor or the
-    target itself is refused atomically without touching external targets.
-    """
-    path = Path(path)
-    if root is not None:
-        parts = _relative_candidate_parts(path, root)
-        owns_root_fd = root_fd is None
-        if owns_root_fd:
-            root_fd = os.open(Path(os.path.realpath(root)), _ROOT_OPEN_FLAGS)
-        try:
-            parent_fd = _open_rel_dir_fd(root_fd, parts[:-1], enum_leaf=False)
-            try:
-                _remove_entry_at(parent_fd, parts[-1], allow_symlink=False)
-            finally:
-                os.close(parent_fd)
-        finally:
-            if owns_root_fd:
-                os.close(root_fd)
-        return
-    if root_fd is not None:
-        raise ValueError('root_fd requires root')
-    parent_fd = os.open(path.parent, _ROOT_OPEN_FLAGS)
-    try:
-        _remove_entry_at(parent_fd, path.name, allow_symlink=True)
-    finally:
-        os.close(parent_fd)
-
-
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_SCRIPTS_LIB = str(_REPO_ROOT / 'scripts/lib')
+if _SCRIPTS_LIB not in sys.path:
+    sys.path.insert(0, _SCRIPTS_LIB)
+
+import cache_gc_host_agent as _agent  # noqa: E402
+import cuteafd_paths  # noqa: E402
+
+# Re-export canonical single-source-of-truth symbols for callers (prune-placement-inputs,
+# quantization handoff scripts, and unit tests).
+PROTECTED_BUILDS = _agent.PROTECTED_BUILDS
+CPU_GATE_TASK_LOCK = _agent.CPU_GATE_TASK_LOCK
+CPU_GATE_SCRATCH = _agent.CPU_GATE_SCRATCH
+CPU_GATE_PRIMARY_TARGETS = _agent.CPU_GATE_PRIMARY_TARGETS
+CPU_GATE_SCRATCH_KNOWN = _agent.CPU_GATE_SCRATCH_KNOWN
+DEFAULT_DAYS = _agent.DEFAULT_DAYS
+LAYOUT_CHILDREN = _agent.LAYOUT_CHILDREN
+PINS_FILE = _agent.PINS_FILE
+PIN_TOP_DIRS = _agent.PIN_TOP_DIRS
+PIN_REQUIRED_KEYS = _agent.PIN_REQUIRED_KEYS
+PIN_DATE_RE = _agent.PIN_DATE_RE
+PIN_GLOB_CHARS = _agent.PIN_GLOB_CHARS
+PIN_MAX_FILE_BYTES = _agent.PIN_MAX_FILE_BYTES
+PIN_MAX_TTL_DAYS = _agent.PIN_MAX_TTL_DAYS
+PIN_WARN_DAYS = _agent.PIN_WARN_DAYS
+PIN_GRACE_DAYS = _agent.PIN_GRACE_DAYS
+
+_O_PATH = _agent._O_PATH
+_ROOT_OPEN_FLAGS = _agent._ROOT_OPEN_FLAGS
+_DIR_OPEN_FLAGS = _agent._DIR_OPEN_FLAGS
+_PATH_DIR_OPEN_FLAGS = _agent._PATH_DIR_OPEN_FLAGS
+_LOCK_OPEN_FLAGS = _agent._LOCK_OPEN_FLAGS
+_LOCK_OPEN_RDONLY_FLAGS = _agent._LOCK_OPEN_RDONLY_FLAGS
+_LOCK_CREATE_FLAGS = _agent._LOCK_CREATE_FLAGS
+
+PinError = _agent.PinError
+LivenessError = _agent.LivenessError
+_ReusedDuringDelete = _agent._ReusedDuringDelete
+EvidencePin = _agent.EvidencePin
+PinManifest = _agent.PinManifest
+Candidate = _agent.Candidate
+Environment = _agent.Environment
+
+log = _agent.log
+utc_now = _agent.utc_now
+utc_stamp = _agent.utc_stamp
+real = _agent.real
+related = _agent.related
+inside = _agent.inside
+pin_matches = _agent.pin_matches
+pin_protection_reason = _agent.pin_protection_reason
+load_pin_manifest = _agent.load_pin_manifest
+load_pins = _agent.load_pins
+report_pins = _agent.report_pins
+append_gc_log = _agent.append_gc_log
+format_aborted_summary = _agent.format_aborted_summary
+abort_run = _agent.abort_run
+scan = _agent.scan
+scan_fd = _agent.scan_fd
+_same_inode = _agent._same_inode
+_lstat_mode = _agent._lstat_mode
+_is_real_dir = _agent._is_real_dir
+_containment_error = _agent._containment_error
+_is_cpu_gate_scratch = _agent._is_cpu_gate_scratch
+_is_cpu_gate_target = _agent._is_cpu_gate_target
+_is_cpu_gate_side_lock = _agent._is_cpu_gate_side_lock
+_is_run_scratch_lock = _agent._is_run_scratch_lock
+candidates = _agent.candidates
+layouts = _agent.layouts
+_open_existing_lock_at = _agent._open_existing_lock_at
+_probe_flock_at = _agent._probe_flock_at
+_probe_tmp_run_locks_at = _agent._probe_tmp_run_locks_at
+_probe_cpu_gate_locks = _agent._probe_cpu_gate_locks
+protection = _agent.protection
+plan = _agent.plan
+docker_available = _agent.docker_available
+docker_mounts = _agent.docker_mounts
+path_tokens = _agent.path_tokens
+process_paths = _agent.process_paths
+held_lock_inodes = _agent.held_lock_inodes
+_open_dir_nofollow = _agent._open_dir_nofollow
+_open_dir_for_remove = _agent._open_dir_for_remove
+_open_rel_dir_fd = _agent._open_rel_dir_fd
+_relative_candidate_parts = _agent._relative_candidate_parts
+_clear_dir_fd = _agent._clear_dir_fd
+_remove_entry_at = _agent._remove_entry_at
+remove = _agent.remove
 _DEFAULT_REMOVE = remove
+_verify_root_identity = _agent._verify_root_identity
+_acquire_flock_at = _agent._acquire_flock_at
+_acquire_tmp_run_locks_at = _agent._acquire_tmp_run_locks_at
+_open_candidate_fd = _agent._open_candidate_fd
+_prune_empty_fd = _agent._prune_empty_fd
+prune_empty = _agent.prune_empty
+free_bytes = _agent.free_bytes
+gib = _agent.gib
+builder_prune = _agent.builder_prune
+check_pins = _agent.check_pins
 
 
-def _verify_root_identity(root: Path, root_fd: int, root_stat: os.stat_result):
-    """Fail closed if root pathname no longer refers to the pinned root_fd inode or manifest."""
-    try:
-        cur_root = os.stat(root)
-    except OSError as error:
-        raise PinError(f'cache root is no longer accessible ({root}): {error}') from error
-    if not _same_inode(cur_root, root_stat):
-        raise PinError(f'cache root was replaced or moved during run: {root}')
-    try:
-        fd_pin = os.lstat(PINS_FILE, dir_fd=root_fd)
-    except FileNotFoundError:
-        fd_pin = None
-    except OSError as error:
-        raise PinError(f'cannot lstat {PINS_FILE} in cache root: {error}') from error
-    try:
-        path_pin = os.lstat(root / PINS_FILE)
-    except FileNotFoundError:
-        path_pin = None
-    except OSError as error:
-        raise PinError(f'cannot lstat {root / PINS_FILE}: {error}') from error
-    if (fd_pin is None) != (path_pin is None) or (fd_pin is not None and not _same_inode(fd_pin, path_pin)):
-        raise PinError(f'cache root manifest identity diverged from pinned root: {root}')
-
-
-def _acquire_flock_at(parent_fd: int, lock_name: str, *, create_if_missing: bool = False, label: str = ''):
-    """Acquire non-blocking LOCK_EX on lock_name in parent_fd.
-
-    Returns (fd, created_inode, reason).
-    - fd is an open int holding LOCK_EX, or None when lock_name does not exist (with create_if_missing=False)
-      or when reason is non-empty (locked or unsafe -> caller must skip deletion).
-    - created_inode is (st_dev, st_ino) when this call created lock_name via O_CREAT|O_EXCL, else None.
-    """
-    shown = label or lock_name
-    created = False
-    try:
-        fd = _open_existing_lock_at(parent_fd, lock_name)
-    except FileNotFoundError:
-        if not create_if_missing:
-            return None, None, ''
-        try:
-            fd = os.open(lock_name, _LOCK_CREATE_FLAGS, 0o600, dir_fd=parent_fd)
-            created = True
-        except FileExistsError:
-            try:
-                fd = _open_existing_lock_at(parent_fd, lock_name)
-            except OSError as error:
-                if error.errno == errno.ELOOP:
-                    return None, None, f'refusing symlink lock file: {shown}'
-                if error.errno == errno.EISDIR:
-                    return None, None, f'non-regular lock file: {shown}'
-                return None, None, f'cannot open lock file: {shown} ({error})'
-        except OSError as error:
-            if error.errno == errno.ELOOP:
-                return None, None, f'refusing symlink lock file: {shown}'
-            if error.errno == errno.EISDIR:
-                return None, None, f'non-regular lock file: {shown}'
-            return None, None, f'cannot create lock file: {shown} ({error})'
-    except OSError as error:
-        if error.errno == errno.ELOOP:
-            return None, None, f'refusing symlink lock file: {shown}'
-        if error.errno == errno.EISDIR:
-            return None, None, f'non-regular lock file: {shown}'
-        return None, None, f'cannot open lock file: {shown} ({error})'
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            os.close(fd)
-            return None, None, f'non-regular lock file: {shown}'
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            os.close(fd)
-            return None, None, f'locked by active cpu-gate ({shown})'
-        except OSError as error:
-            os.close(fd)
-            return None, None, f'cannot lock file: {shown} ({error})'
-        return fd, ((info.st_dev, info.st_ino) if created else None), ''
-    except BaseException:
-        os.close(fd)
-        raise
-
-
-def _acquire_tmp_run_locks_at(tmp_fd: int, lock_fds: list, *, prefix: str = 'tmp/') -> str:
-    """Acquire non-blocking LOCK_EX on every .run-*.lock inside tmp_fd."""
-    try:
-        names = sorted(os.listdir(tmp_fd))
-    except OSError:
-        return ''
-    for name in names:
-        if not _is_run_scratch_lock(name):
-            continue
-        fd, _, reason = _acquire_flock_at(tmp_fd, name, create_if_missing=False, label=f'{prefix}{name}')
-        if reason:
-            return reason
-        if fd is not None:
-            lock_fds.append(fd)
-    return ''
-
-
-def _open_candidate_fd(root_fd: int, root: Path, path: Path, *, kind: str = ''):
-    """Open candidate descriptors anchored at root_fd and acquire cpu-gate flocks before scanning.
-
-    Returns (parent_fd, child_name, target_fd, target_stat, ancestor_inodes,
-             lock_fds, created_inodes, adjusted_mtimes, lock_reason).
-    When lock_reason is non-empty, all fds are already closed (parent_fd=target_fd=None, lock_fds=[]).
-    """
-    parts = _relative_candidate_parts(path, root)
-    parent_fd, ancestor_inodes = _open_rel_dir_fd(
-        root_fd, parts[:-1], enum_leaf=False, collect_inodes=True,
+def _remove_opened_entry(parent_fd: int, name: str, target_fd: int | None, target_stat, *, allow_symlink: bool = False):
+    return _agent._remove_opened_entry(
+        parent_fd, name, target_fd, target_stat,
+        allow_symlink=allow_symlink,
+        clear_dir_fn=_clear_dir_fd,
     )
-    if parts[0] != 'wip-run':
-        ancestor_inodes = []
-    child_name = parts[-1]
-    target_fd = None
-    lock_fds = []
-    created_inodes = set()
-    adjusted_mtimes = {}
-
-    def close_all():
-        if target_fd is not None:
-            os.close(target_fd)
-        for fd in lock_fds:
-            os.close(fd)
-        os.close(parent_fd)
-
-    try:
-        info = os.lstat(child_name, dir_fd=parent_fd)
-        if stat.S_ISLNK(info.st_mode):
-            raise PermissionError(f'refusing symlink target: {child_name!r}')
-
-        if kind == 'cpu-gate' and _is_cpu_gate_target(child_name):
-            fd, _, lock_reason = _acquire_flock_at(
-                parent_fd,
-                f'.{child_name}.lock',
-                create_if_missing=(child_name in CPU_GATE_PRIMARY_TARGETS),
-            )
-            if lock_reason:
-                close_all()
-                return None, child_name, None, None, ancestor_inodes, [], set(), {}, lock_reason
-            if fd is not None:
-                lock_fds.append(fd)
-            info = os.lstat(child_name, dir_fd=parent_fd)
-            if stat.S_ISLNK(info.st_mode):
-                raise PermissionError(f'refusing symlink target: {child_name!r}')
-            if stat.S_ISDIR(info.st_mode):
-                target_fd = _open_dir_nofollow(parent_fd, child_name, context='target')
-                target_stat = os.fstat(target_fd)
-            else:
-                target_stat = info
-            return (parent_fd, child_name, target_fd, target_stat, ancestor_inodes,
-                    lock_fds, created_inodes, adjusted_mtimes, '')
-
-        if kind == 'cpu-gate' and child_name == 'tmp':
-            fd, _, lock_reason = _acquire_flock_at(parent_fd, '.tmp.lock', create_if_missing=True)
-            if lock_reason:
-                close_all()
-                return None, child_name, None, None, ancestor_inodes, [], set(), {}, lock_reason
-            if fd is not None:
-                lock_fds.append(fd)
-            info = os.lstat(child_name, dir_fd=parent_fd)
-            if stat.S_ISLNK(info.st_mode):
-                raise PermissionError(f'refusing symlink target: {child_name!r}')
-            if stat.S_ISDIR(info.st_mode):
-                target_fd = _open_dir_nofollow(parent_fd, child_name, context='target')
-                lock_reason = _acquire_tmp_run_locks_at(target_fd, lock_fds)
-                if lock_reason:
-                    close_all()
-                    return None, child_name, None, None, ancestor_inodes, [], set(), {}, lock_reason
-                target_stat = os.fstat(target_fd)
-            else:
-                target_stat = info
-            return (parent_fd, child_name, target_fd, target_stat, ancestor_inodes,
-                    lock_fds, created_inodes, adjusted_mtimes, '')
-
-        if stat.S_ISDIR(info.st_mode):
-            target_fd = _open_dir_nofollow(parent_fd, child_name, context='target')
-            if kind == 'build':
-                pre_task_stat = os.fstat(target_fd)
-                task_lock_fd, task_created, lock_reason = _acquire_flock_at(
-                    target_fd, CPU_GATE_TASK_LOCK, create_if_missing=True,
-                )
-                if lock_reason:
-                    close_all()
-                    return None, child_name, None, None, ancestor_inodes, [], set(), {}, lock_reason
-                if task_lock_fd is not None:
-                    lock_fds.append(task_lock_fd)
-                if task_created is not None:
-                    created_inodes.add(task_created)
-                    post_task_stat = os.fstat(target_fd)
-                    adjusted_mtimes[(pre_task_stat.st_dev, pre_task_stat.st_ino)] = (
-                        post_task_stat.st_mtime_ns, pre_task_stat.st_mtime,
-                    )
-                for side in ('head', 'base'):
-                    try:
-                        side_fd = os.open(side, _DIR_OPEN_FLAGS, dir_fd=target_fd)
-                    except OSError:
-                        continue
-                    try:
-                        pre_side_stat = os.fstat(side_fd)
-                        any_created_in_side = False
-                        try:
-                            entries = sorted(os.listdir(side_fd))
-                        except OSError:
-                            entries = []
-                        locked_names = set()
-                        for entry in entries:
-                            if not _is_cpu_gate_side_lock(entry):
-                                continue
-                            fd, _, lock_reason = _acquire_flock_at(
-                                side_fd, entry, create_if_missing=False, label=f'{side}/{entry}',
-                            )
-                            if lock_reason:
-                                close_all()
-                                return None, child_name, None, None, ancestor_inodes, [], set(), {}, lock_reason
-                            if fd is not None:
-                                lock_fds.append(fd)
-                                locked_names.add(entry)
-                        for entry in entries:
-                            if entry != 'tmp' and entry not in CPU_GATE_PRIMARY_TARGETS:
-                                continue
-                            lock_name = f'.{entry}.lock'
-                            if lock_name in locked_names:
-                                continue
-                            try:
-                                entry_info = os.lstat(entry, dir_fd=side_fd)
-                            except OSError:
-                                continue
-                            if not stat.S_ISDIR(entry_info.st_mode):
-                                continue
-                            fd, created_inode, lock_reason = _acquire_flock_at(
-                                side_fd, lock_name, create_if_missing=True, label=f'{side}/{lock_name}',
-                            )
-                            if lock_reason:
-                                close_all()
-                                return None, child_name, None, None, ancestor_inodes, [], set(), {}, lock_reason
-                            if fd is not None:
-                                lock_fds.append(fd)
-                                locked_names.add(lock_name)
-                            if created_inode is not None:
-                                created_inodes.add(created_inode)
-                                any_created_in_side = True
-                        if any_created_in_side:
-                            post_side_stat = os.fstat(side_fd)
-                            adjusted_mtimes[(pre_side_stat.st_dev, pre_side_stat.st_ino)] = (
-                                post_side_stat.st_mtime_ns, pre_side_stat.st_mtime,
-                            )
-                        try:
-                            tmp_fd = os.open('tmp', _DIR_OPEN_FLAGS, dir_fd=side_fd)
-                        except OSError:
-                            tmp_fd = None
-                        if tmp_fd is not None:
-                            try:
-                                lock_reason = _acquire_tmp_run_locks_at(tmp_fd, lock_fds, prefix=f'{side}/tmp/')
-                            finally:
-                                os.close(tmp_fd)
-                            if lock_reason:
-                                close_all()
-                                return None, child_name, None, None, ancestor_inodes, [], set(), {}, lock_reason
-                    finally:
-                        os.close(side_fd)
-            target_stat = os.fstat(target_fd)
-        else:
-            target_stat = info
-        return (parent_fd, child_name, target_fd, target_stat, ancestor_inodes,
-                lock_fds, created_inodes, adjusted_mtimes, '')
-    except BaseException:
-        close_all()
-        raise
 
 
-def _prune_empty_fd(dir_fd: int, logical_path: Path, canonical_path: Path, cutoff,
-                    emptied_inodes, emptied_paths, pins) -> int:
-    removed = 0
-    try:
-        names = sorted(os.listdir(dir_fd))
-    except OSError:
-        return 0
-    for name in names:
-        try:
-            info = os.lstat(name, dir_fd=dir_fd)
-        except OSError:
-            continue
-        if not stat.S_ISDIR(info.st_mode):
-            continue
-        child_logical = logical_path / name
-        child_canonical = canonical_path / name
-        try:
-            child_fd = os.open(name, _DIR_OPEN_FLAGS, dir_fd=dir_fd)
-        except OSError:
-            continue  # symlink (ELOOP/ENOTDIR), vanished, or unreadable
-        try:
-            pre_stat = os.fstat(child_fd)
-            removed_below = _prune_empty_fd(
-                child_fd, child_logical, child_canonical, cutoff, emptied_inodes, emptied_paths, pins,
-            )
-            removed += removed_below
-            if pins and any(
-                related(child_canonical, protected) or related(child_logical, protected)
-                for pin in pins
-                for protected in pin.protected_paths
-            ):
-                continue
-            if os.listdir(child_fd):
-                continue
-            cur_stat = os.fstat(child_fd)
-            child_inode = (cur_stat.st_dev, cur_stat.st_ino)
-            was_emptied = (
-                child_inode in emptied_inodes
-                or (removed_below > 0 and pre_stat.st_mtime < cutoff)
-                or (emptied_paths and (child_logical in emptied_paths or child_canonical in emptied_paths))
-            )
-            if not (cur_stat.st_mtime < cutoff or was_emptied):
-                continue
-            # Keep child_fd open so its inode cannot be recycled while checking and removing name.
-            cur_entry = os.lstat(name, dir_fd=dir_fd)
-            if not stat.S_ISDIR(cur_entry.st_mode) or not _same_inode(cur_entry, cur_stat):
-                continue
-            os.rmdir(name, dir_fd=dir_fd)
-            removed += 1
-        except OSError:
-            continue
-        finally:
-            os.close(child_fd)
-    return removed
+def gather(root, *, now_utc=None, today=None):
+    return _agent.gather(
+        root,
+        now_utc=now_utc,
+        today=today,
+        docker_mounts_fn=docker_mounts,
+        process_paths_fn=process_paths,
+        held_lock_inodes_fn=held_lock_inodes,
+    )
 
 
-def prune_empty(directory, cutoff, emptied=(), pins=(), *, root=None, root_fd=None, dir_fd=None,
-                emptied_inodes=()):
-    """Remove empty directories under wip-run, never wip-run itself: idle ones anywhere, and the
-    parents of what this run deleted (their mtime just changed). A fresh empty directory elsewhere
-    may be a launcher's staging parent between its mkdir and its first file.
-
-    Traverses and removes exclusively via O_NOFOLLOW directory descriptors; never follows symlinks.
-    """
-    directory = Path(directory)
-    inode_set = set(emptied_inodes)
-    path_set = set()
-    for item in emptied:
-        if isinstance(item, tuple) and len(item) == 2:
-            inode_set.add(item)
-        else:
-            path_set.add(item)
-    if dir_fd is not None:
-        canonical_base = None
-        if root is not None:
-            root = Path(root)
-            real_root = Path(os.path.realpath(root))
-            for base in (root, real_root):
-                try:
-                    canonical_base = real_root.joinpath(*directory.relative_to(base).parts)
-                    break
-                except ValueError:
-                    continue
-        if canonical_base is None:
-            canonical_base = Path(os.path.realpath(directory.parent)) / directory.name
-        return _prune_empty_fd(dir_fd, directory, canonical_base, cutoff, inode_set, path_set, pins)
-    if root is not None:
-        root = Path(root)
-        real_root = Path(os.path.realpath(root))
-        rel = None
-        for base in (root, real_root):
-            try:
-                rel = directory.relative_to(base)
-                break
-            except ValueError:
-                continue
-        if rel is None or not rel.parts or any(part in ('', '.', '..') for part in rel.parts):
-            return 0
-        canonical_base = real_root.joinpath(*rel.parts)
-        owns_root_fd = root_fd is None
-        if owns_root_fd:
-            try:
-                root_fd = os.open(real_root, _ROOT_OPEN_FLAGS)
-            except OSError:
-                return 0
-        try:
-            try:
-                base_fd = _open_rel_dir_fd(root_fd, rel.parts, enum_leaf=True)
-            except OSError:
-                return 0
-            try:
-                return _prune_empty_fd(base_fd, directory, canonical_base, cutoff, inode_set, path_set, pins)
-            finally:
-                os.close(base_fd)
-        finally:
-            if owns_root_fd:
-                os.close(root_fd)
-    if root_fd is not None:
-        raise ValueError('root_fd requires root')
-    if directory.name in ('', '.', '..'):
-        return 0
-    canonical_base = Path(os.path.realpath(directory.parent)) / directory.name
-    try:
-        parent_fd = os.open(directory.parent, _ROOT_OPEN_FLAGS)
-    except OSError:
-        return 0
-    try:
-        try:
-            base_fd = os.open(directory.name, _DIR_OPEN_FLAGS, dir_fd=parent_fd)
-        except OSError:
-            return 0
-        try:
-            return _prune_empty_fd(base_fd, directory, canonical_base, cutoff, inode_set, path_set, pins)
-        finally:
-            os.close(base_fd)
-    finally:
-        os.close(parent_fd)
-
-
-def free_bytes(path):
-    info = os.statvfs(path)
-    return info.f_bavail * info.f_frsize
-
-
-def gib(value):
-    return f'{value / (1 << 30):.1f} GiB'
-
-
-def builder_prune(days, dry_run):
-    if not docker_available():
-        return 'docker absent'
-    command = ['docker', 'builder', 'prune', '--filter', f'until={int(days * 24)}h', '-f']
-    if dry_run:
-        return 'would run: ' + ' '.join(command)
-    result = subprocess.run(command, capture_output=True, text=True, timeout=1800)
-    if result.returncode:
-        return f'builder prune failed (exit {result.returncode})'
-    total = [line for line in result.stdout.splitlines() if line.lower().startswith('total')]
-    return 'builder ' + (total[-1].split(':', 1)[-1].strip() if total else 'nothing') + ' reclaimed'
-
-
-def check_pins(root, *, now_utc=None):
-    """Validate ROOT/evidence-pins.json read-only and print every pin's status."""
-    if not root.is_dir():
-        print(f'evidence pin manifest: {root / PINS_FILE} (cache root does not exist; no pins active)')
-        return 0
-    real.cache_clear()
-    try:
-        manifest = load_pin_manifest(root, now_utc=now_utc)
-    except (PinError, OSError) as error:
-        log(f'invalid evidence pin manifest ({root / PINS_FILE}): {error}')
-        return 2
-    report_pins(manifest, emit=print)
-    return 0
+def collect(root, args, *, now_utc=None):
+    return _agent.collect(
+        root,
+        args,
+        now_utc=now_utc,
+        gather_fn=gather,
+        remove_fn=remove,
+        default_remove_fn=_DEFAULT_REMOVE,
+        open_candidate_fn=_open_candidate_fd,
+        remove_opened_fn=_remove_opened_entry,
+        clear_dir_fn=_clear_dir_fd,
+        builder_prune_fn=builder_prune,
+    )
 
 
 def main(argv=None):
@@ -1814,29 +174,43 @@ def main(argv=None):
                         help='minimum idle age in hours for multi-host --plan/--apply (default 24)')
     parser.add_argument('--older-than-days', type=float, default=None,
                         help='minimum idle age in days for multi-host --plan/--apply (default 1)')
-    parser.add_argument('--dry-run', action='store_true', help='print what would be deleted and its allocated size')
+    parser.add_argument('--dry-run', action='store_true',
+                        help='single-host mode: print what would be deleted and its allocated size')
     parser.add_argument('--check-pins', action='store_true',
                         help='validate ROOT/evidence-pins.json read-only, print pin status, and exit without deleting')
-    _repo = Path(__file__).resolve().parents[2]
-    sys.path.insert(0, str(_repo / 'scripts/lib'))
-    import cuteafd_paths
-    parser.add_argument('--root', type=Path, default=cuteafd_paths.cache_root(_repo))
-    parser.add_argument('--no-docker-prune', action='store_true', help='skip docker builder prune')
-    parser.add_argument('--no-placement-prune', action='store_true', help='skip prune-placement-inputs')
+    parser.add_argument('--root', type=Path, default=cuteafd_paths.cache_root(_REPO_ROOT))
+    parser.add_argument('--no-docker-prune', action='store_true',
+                        help='single-host mode only: skip docker builder prune (rejected in multi-host mode)')
+    parser.add_argument('--no-placement-prune', action='store_true', help='skip placement-input publication pruning')
     parser.add_argument('--hosts', type=str, default=None,
-                        help='multi-host cleanup targets: csv of hostnames or aliases (all, build-hosts, build-seeds, sparks, local); defaults to read-only --plan')
+                        help='multi-host cleanup targets: csv of hostnames or aliases '
+                             '(all, build-hosts, build-seeds, sparks, local); defaults to read-only --plan')
     parser.add_argument('--all-build-hosts', action='store_true',
                         help='target all configured build hosts (shorthand for --hosts all; defaults to read-only --plan)')
     parser.add_argument('--plan', action='store_true',
                         help='read-only multi-host preview (default when --hosts/--all-build-hosts is set)')
     parser.add_argument('--apply', action='store_true',
                         help='execute planned removals in multi-host mode (must be explicitly passed)')
+    parser.add_argument('--class', '--kinds', dest='cleanup_class',
+                        choices=('scraps', 'build-caches', 'all'), default=None,
+                        help='cleanup scope in multi-host mode: scraps (default; never touches kache/build caches), '
+                             'build-caches (opt-in kache eviction + idle sccache/jit/cargo-home/export-cache), '
+                             'or all (runs scraps BEFORE build-caches so unlinked targets free kache hardlinks)')
+    parser.add_argument('--no-kache', action='store_true',
+                        help='when --class build-caches|all is set, skip kache eviction on this invocation '
+                             '(used by Mission Control on raptor where native peerswarm gc --kinds kache runs last)')
+    parser.add_argument('--session', '--session-id', dest='session_id', type=str, default=None,
+                        help='opaque session identifier persisted in report header and every fsynced JSONL audit row')
+    parser.add_argument('--plan-in', type=Path, default=None,
+                        help='reviewed JSON plan from --plan --plan-out FILE; --apply intersects strictly with its IDs/paths/inodes')
+    parser.add_argument('--plan-max-age-minutes', type=float, default=60.0,
+                        help='maximum allowed age of --plan-in before rejection as stale (default 60)')
     parser.add_argument('--actor', type=str, default=None,
                         help='actor attribution recorded in audit rows on --apply (e.g. agy, claude, codex, operator)')
     parser.add_argument('--keep-newest', type=int, default=10,
                         help='newest valid placement publications kept per store in multi-host mode (default 10)')
     parser.add_argument('--json', dest='json_output', action='store_true',
-                        help='emit structured JSON report in multi-host mode')
+                        help='emit structured JSON report (requires --plan, --apply, --hosts, or --all-build-hosts)')
     parser.add_argument('--plan-out', type=Path, default=None,
                         help='write structured JSON plan/report atomically to FILE')
     parser.add_argument('--verbose', action='store_true',
@@ -1849,6 +223,8 @@ def main(argv=None):
                         help='SSH ConnectTimeout in seconds for remote build hosts (default 8)')
     parser.add_argument('--remote-timeout', type=int, default=420,
                         help='per-host remote plan timeout in seconds (default 420)')
+    parser.add_argument('--apply-timeout', type=int, default=1800,
+                        help='per-host remote apply timeout in seconds (default 1800)')
     args = parser.parse_args(argv)
 
     age_flags = sum(v is not None for v in (args.days, args.older_than_hours, args.older_than_days))
@@ -1858,19 +234,28 @@ def main(argv=None):
         parser.error('--hosts and --all-build-hosts are mutually exclusive')
     if args.apply and (args.plan or args.dry_run):
         parser.error('--apply cannot be combined with --plan or --dry-run')
+    if args.plan_in is not None and not args.apply:
+        parser.error('--plan-in requires --apply')
     if args.keep_newest < 0:
         parser.error('--keep-newest must be non-negative')
+    if args.plan_max_age_minutes <= 0:
+        parser.error('--plan-max-age-minutes must be positive')
     if args.ssh_connect_timeout <= 0:
         parser.error('--ssh-connect-timeout must be positive')
     if args.remote_timeout <= 0:
         parser.error('--remote-timeout must be positive')
+    if args.apply_timeout <= 0:
+        parser.error('--apply-timeout must be positive')
 
     multihost_mode = any((
         args.hosts is not None,
         args.all_build_hosts,
         args.plan,
         args.apply,
-        args.json_output,
+        args.cleanup_class is not None,
+        args.no_kache,
+        args.session_id is not None,
+        args.plan_in is not None,
         args.plan_out is not None,
         args.actor is not None,
         args.older_than_hours is not None,
@@ -1878,6 +263,8 @@ def main(argv=None):
         args.peerswarm_config is not None,
         args.peerswarm_db is not None,
     ))
+    if args.json_output and not multihost_mode:
+        parser.error('--json requires --plan, --apply, --hosts, or --all-build-hosts')
 
     root = args.root.expanduser().resolve()
     if args.check_pins:
@@ -1886,6 +273,11 @@ def main(argv=None):
         return check_pins(root)
 
     if multihost_mode:
+        if args.no_docker_prune:
+            parser.error(
+                '--no-docker-prune applies only to single-host mode '
+                '(multi-host mode never runs docker builder prune)'
+            )
         if args.older_than_hours is not None:
             older_hours = args.older_than_hours
         elif args.older_than_days is not None:
@@ -1898,13 +290,12 @@ def main(argv=None):
             parser.error('idle age threshold must be positive')
 
         hosts_spec = 'all' if args.all_build_hosts else (args.hosts if args.hosts is not None else 'local')
-        swarm_root = cuteafd_paths.swarm_root(_repo) or _repo
+        swarm_root = cuteafd_paths.swarm_root(_REPO_ROOT) or _REPO_ROOT
         config_path = (args.peerswarm_config.expanduser().resolve()
                        if args.peerswarm_config is not None
                        else (swarm_root / 'peerswarm.toml'))
         db_path = args.peerswarm_db.expanduser().resolve() if args.peerswarm_db is not None else None
 
-        import cache_gc_host_agent as host_agent
         import cache_gc_multihost as mh
         try:
             exit_code, _report = mh.run_multihost_gc(
@@ -1915,18 +306,27 @@ def main(argv=None):
                 keep_newest_placements=args.keep_newest,
                 apply=args.apply,
                 actor=args.actor,
+                cleanup_class=args.cleanup_class or 'scraps',
+                no_kache=args.no_kache,
+                session_id=args.session_id,
                 no_placement_prune=args.no_placement_prune,
                 peerswarm_db=db_path,
+                plan_in=args.plan_in.expanduser().resolve() if args.plan_in is not None else None,
+                plan_max_age_minutes=args.plan_max_age_minutes,
                 plan_out=args.plan_out.expanduser().resolve() if args.plan_out is not None else None,
                 json_output=args.json_output,
                 verbose=args.verbose,
                 ssh_connect_timeout=args.ssh_connect_timeout,
                 plan_timeout=args.remote_timeout,
+                apply_timeout=args.apply_timeout,
             )
             return exit_code
-        except (mh.ConfigError, mh.LivenessError, host_agent.PinError) as error:
+        except (mh.ConfigError, mh.LivenessError, PinError, OSError) as error:
             log(f'fail-closed abort: {error}')
             return 2
+        except KeyboardInterrupt as error:
+            log(f'aborted by signal/interrupt: {error}')
+            return 130
 
     if args.days is None:
         args.days = DEFAULT_DAYS
@@ -1948,188 +348,6 @@ def main(argv=None):
     command = [sys.executable, str(prune), '--root', str(root), *([] if args.dry_run else ['--delete'])]
     pruned = subprocess.run(command, timeout=3600)
     return code or pruned.returncode
-
-
-def gather(root, *, now_utc=None, today=None):
-    manifest = load_pin_manifest(root, now_utc=now_utc, today=today)
-    mounts = docker_mounts()
-    if mounts is None:
-        return None, 0, manifest
-    busy, partial = process_paths(root)
-    return Environment(mounts=mounts, busy=busy, held_inodes=held_lock_inodes(), pins=manifest.active), partial, manifest
-
-
-def collect(root, args, *, now_utc=None):
-    root = Path(root)
-    start_dt = utc_now(now_utc)
-    now = start_dt.timestamp()
-    cutoff = now - args.days * 86400
-    real.cache_clear()
-    try:
-        root_fd = os.open(Path(os.path.realpath(root)), _ROOT_OPEN_FLAGS)
-        root_stat = os.fstat(root_fd)
-    except OSError as error:
-        return abort_run(root, f'cannot open cache root ({root}): {error}', dry_run=args.dry_run, now_utc=start_dt)
-    try:
-        try:
-            _verify_root_identity(root, root_fd, root_stat)
-            env, partial, manifest = gather(root, now_utc=start_dt)
-            _verify_root_identity(root, root_fd, root_stat)
-        except (PinError, OSError) as error:
-            reason = f'invalid evidence pin manifest ({root / PINS_FILE}): {error}'
-            return abort_run(root, reason, dry_run=args.dry_run, now_utc=start_dt)
-        gathered = time.time()
-        if env is None:
-            reason = 'docker is installed but its containers could not be listed'
-            return abort_run(root, reason, dry_run=args.dry_run, now_utc=start_dt)
-        if partial:
-            log(f'{partial} of our processes could only be partly read; their cwd/open files are not checked')
-        report_pins(manifest, emit=log)
-        active_pins = env.pins
-        chosen, kept = plan(root, args.days, now, env)
-        before = free_bytes(root)
-        deleted, deleted_allocated, errors, emptied_inodes = 0, 0, [], set()
-        for candidate in chosen:
-            age = (now - candidate.newest) / 86400
-            line = f'{candidate.kind:8} {gib(candidate.allocated):>10}  idle {age:5.1f} d  {candidate.path}'
-            if args.dry_run:
-                print('would delete ' + line)
-                continue
-            # Reread the pin manifest immediately before each deletion (cheap and fail-closed);
-            # refresh Docker/proc scans every 60s. Verify root pathname still points to root_fd.
-            real.cache_clear()
-            reread_dt = start_dt if now_utc is not None else utc_now()
-            try:
-                _verify_root_identity(root, root_fd, root_stat)
-                if time.time() - gathered > 60:
-                    env, _, manifest = gather(root, now_utc=reread_dt)
-                    gathered = time.time()
-                else:
-                    manifest = load_pin_manifest(root, now_utc=reread_dt)
-                    if env is not None:
-                        env.pins = manifest.active
-                _verify_root_identity(root, root_fd, root_stat)
-                active_pins = manifest.active
-            except (PinError, OSError) as error:
-                reason = f'invalid evidence pin manifest ({root / PINS_FILE}): {error}'
-                kept_lines = [f'kept     {c.kind:8} {c.path}: {c.reason}' for c in kept]
-                return abort_run(
-                    root, reason, log_suffix='aborting remaining deletions',
-                    dry_run=args.dry_run, before=before, deleted=deleted, total=len(chosen),
-                    deleted_allocated=deleted_allocated, kept=len(kept), errors=len(errors),
-                    kept_lines=kept_lines, now_utc=reread_dt,
-                )
-            containment = _containment_error(candidate.path, root)
-            if containment:
-                kept.append(Candidate(candidate.path, candidate.kind, reason=containment))
-                continue
-            pin_reason = pin_protection_reason(candidate.path, active_pins)
-            if pin_reason:
-                kept.append(Candidate(candidate.path, candidate.kind, reason=pin_reason))
-                continue
-            try:
-                (parent_fd, child_name, target_fd, target_stat, ancestor_inodes,
-                 lock_fds, created_inodes, adjusted_mtimes, lock_reason) = _open_candidate_fd(
-                    root_fd, root, candidate.path, kind=candidate.kind,
-                )
-            except OSError as error:
-                errors.append(f'{candidate.path}: {error}')
-                log(f'could not delete {candidate.path}: {error}')
-                continue
-            if lock_reason:
-                kept.append(Candidate(candidate.path, candidate.kind, reason=lock_reason))
-                continue
-            try:
-                fresh = Candidate(candidate.path, candidate.kind)
-                scan_fd(fresh, cutoff, target_fd=target_fd, target_stat=target_stat,
-                        ignore_inodes=created_inodes, adjusted_mtimes=adjusted_mtimes)
-                own_lock_inodes = {os.fstat(fd).st_ino for fd in lock_fds}
-                reason = 'docker query failed' if env is None else fresh.reason or (
-                    'used again' if fresh.newest >= cutoff else protection(
-                        fresh, env, skip_cpu_gate_locks=True, ignore_held_inodes=own_lock_inodes,
-                    ))
-                if reason:
-                    kept.append(Candidate(candidate.path, candidate.kind, reason=reason))
-                    continue
-                try:
-                    _verify_root_identity(root, root_fd, root_stat)
-                except (PinError, OSError) as error:
-                    reason = f'invalid evidence pin manifest ({root / PINS_FILE}): {error}'
-                    kept_lines = [f'kept     {c.kind:8} {c.path}: {c.reason}' for c in kept]
-                    return abort_run(
-                        root, reason, log_suffix='aborting remaining deletions',
-                        dry_run=args.dry_run, before=before, deleted=deleted, total=len(chosen),
-                        deleted_allocated=deleted_allocated, kept=len(kept), errors=len(errors),
-                        kept_lines=kept_lines, now_utc=reread_dt,
-                    )
-                cur_entry = os.lstat(child_name, dir_fd=parent_fd)
-                if not _same_inode(cur_entry, target_stat):
-                    kept.append(Candidate(candidate.path, candidate.kind, reason='entry replaced before deletion'))
-                    continue
-                if remove is _DEFAULT_REMOVE:
-                    _remove_opened_entry(parent_fd, child_name, target_fd, target_stat, allow_symlink=False)
-                else:
-                    remove(candidate.path)
-                deleted += 1
-                deleted_allocated += candidate.allocated
-                emptied_inodes.update(ancestor_inodes)
-                print('deleted ' + line)
-            except _ReusedDuringDelete as reused:
-                kept.append(Candidate(candidate.path, candidate.kind, reason=str(reused)))
-            except OSError as error:
-                errors.append(f'{candidate.path}: {error}')
-                log(f'could not delete {candidate.path}: {error}')
-            finally:
-                if target_fd is not None:
-                    os.close(target_fd)
-                for fd in lock_fds:
-                    os.close(fd)
-                os.close(parent_fd)
-        for candidate in kept:
-            print(f'kept     {candidate.kind:8} {candidate.path}: {candidate.reason}')
-        if not args.dry_run:
-            wip_fd = None
-            try:
-                wip_fd = _open_rel_dir_fd(root_fd, ('wip-run',), enum_leaf=True)
-            except OSError:
-                wip_fd = None
-            if wip_fd is not None:
-                try:
-                    real.cache_clear()
-                    reread_dt = start_dt if now_utc is not None else utc_now()
-                    try:
-                        _verify_root_identity(root, root_fd, root_stat)
-                        manifest = load_pin_manifest(root, now_utc=reread_dt)
-                        _verify_root_identity(root, root_fd, root_stat)
-                        active_pins = manifest.active
-                    except (PinError, OSError) as error:
-                        reason = f'invalid evidence pin manifest ({root / PINS_FILE}): {error}'
-                        return abort_run(
-                            root, reason, log_suffix='aborting empty-directory cleanup',
-                            dry_run=args.dry_run, before=before, deleted=deleted, total=len(chosen),
-                            deleted_allocated=deleted_allocated, kept=len(kept), errors=len(errors), now_utc=reread_dt,
-                        )
-                    prune_empty(root / 'wip-run', cutoff, pins=active_pins,
-                                root=root, root_fd=root_fd, dir_fd=wip_fd,
-                                emptied_inodes=emptied_inodes)
-                finally:
-                    os.close(wip_fd)
-    finally:
-        os.close(root_fd)
-    docker = 'docker prune skipped' if args.no_docker_prune else builder_prune(args.days, args.dry_run)
-    freed = free_bytes(root) - before
-    allocated = sum(c.allocated for c in chosen)
-    end_dt = start_dt if now_utc is not None else utc_now()
-    pins_summary = (f'pins active={len(manifest.active)} expired={len(manifest.expired)} '
-                    f'missing={len(manifest.missing_targets)}')
-    summary = (f'{utc_stamp(end_dt)} days={args.days:g} '
-               + (f'would delete {len(chosen)} ({gib(allocated)} allocated, shared extents not freed)'
-                  if args.dry_run else f'deleted {deleted}/{len(chosen)} freed {gib(freed)} (df)')
-               + f' kept {len(kept)} errors {len(errors)}; {docker}; {pins_summary}')
-    print(summary)
-    if not args.dry_run:
-        append_gc_log(root, summary)
-    return 1 if errors else 0
 
 
 if __name__ == '__main__':
