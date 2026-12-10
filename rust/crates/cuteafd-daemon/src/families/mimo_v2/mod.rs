@@ -311,6 +311,12 @@ impl EngineArgs {
     /// family descriptor's cap and boot demand), then rounded up to the compiled `_m64` /
     /// `_m128` program capacity. Above 128 it is a typed refusal.
     pub(crate) fn decode_capacity(&self) -> Result<engine::MimoDecodeCapacity> {
+        Ok(engine::MimoDecodeCapacity::for_rows(self.decode_budget()?)?)
+    }
+
+    /// The logical `DECODE_ROWS` budget the shared planner resolves: the rows one decode or
+    /// verify step schedules. [`Self::decode_capacity`] rounds it up for dispatch and buffers.
+    pub(crate) fn decode_budget(&self) -> Result<usize> {
         let rows = cuteafd_loader::plan::resolve_decode_rows("mimo_v2",
             cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
                 requested: self.decode_rows.as_option(),
@@ -319,7 +325,7 @@ impl EngineArgs {
                 rtx_gpus: 1 + usize::from(self.split_device.is_some()),
                 draft_length: None,
             })?;
-        Ok(engine::MimoDecodeCapacity::for_rows(usize::try_from(rows)?)?)
+        Ok(usize::try_from(rows)?)
     }
 
     fn expert_usage_enabled(&self) -> Result<bool> {
@@ -420,6 +426,41 @@ mod draft_storage_tests {
             }
         }
         assert!(Command::try_parse_from(["mimo", "--snapshot", "/s", "--native-lib", "/n.so", "--decode-rows", "0"]).is_err());
+    }
+
+    /// Review #1861 I5: a resolved budget below 64 is kept as the scheduler's row budget on the
+    /// `_m64` capacity (published as `decode-rows`), never widened to the capacity; the placed
+    /// engine records it, and every serve-loop scheduling site plans within it while only the
+    /// sampler's buffers and the startup graph ladder span the capacity.
+    #[test]
+    fn decode_rows_below_64_keep_their_budget_on_the_m64_capacity() {
+        use engine::MimoDecodeCapacity;
+        for (rows, sequences) in [(1usize, 1usize), (16, 16), (32, 16), (64, 16)] {
+            let mut resolved = args(&["--decode-rows", &rows.to_string()]);
+            let (result, facts) = cuteafd_bench::context::capture_resolved(||
+                serve::resolve_serving_capacity(&mut resolved, sequences, false));
+            result.unwrap();
+            assert_eq!(resolved.decode_budget().unwrap(), rows);
+            assert_eq!(resolved.decode_capacity().unwrap(), MimoDecodeCapacity::M64);
+            assert!(facts.0.iter().any(|(name, value)| name == "decode-rows" && *value == rows.to_string()),
+                "{rows}: {facts:?}");
+        }
+        // A budget below the lane's members refuses rather than silently widening.
+        let mut narrow = args(&["--decode-rows", "8"]);
+        assert!(serve::resolve_serving_capacity(&mut narrow, 16, false).is_err());
+        // Startup records the budget on the engine; the serve loop schedules within it.
+        assert!(include_str!("mod.rs").contains(concat!("engine.set_decode_budget(", "args.decode_budget()?)?;")));
+        let serve = include_str!("serve.rs");
+        for site in ["let room = engine.decode_budget().saturating_sub(active.len());",
+            "policy.plan(&requests, engine.decode_budget())", "policy.shape(&mut shaped, engine.decode_budget())",
+            "prefills.round_packed_excluding(limits.rows, engine.decode_budget(),",
+            "engine.prefill_capacity(), engine.decode_budget())",
+            "TokenSelector::new(engine.library, select, engine.cfg.vocab_size, engine.decode_rows())",
+            "engine.capture_decode_graphs(engine.decode_rows())"] {
+            assert!(serve.contains(site), "{site}");
+        }
+        // Only the sampler's buffers and the startup graph ladder (and its log line) use the capacity.
+        assert_eq!(serve.matches("engine.decode_rows()").count(), 3);
     }
 
     #[test]
@@ -1527,6 +1568,7 @@ impl Opened {
         let mut engine = engine::MimoEngine::new(&self.library, &programs, self.cfg.clone(), model, std::rc::Rc::clone(&stream_owner),
             args.max_context, args.prefill_rows, args.prefill_span_rows, pages, args.rings, embedding, args.kv_formats(), prefill_output,
             args.decode_capacity()?)?;
+        engine.set_decode_budget(args.decode_budget()?)?;
         engine.max_pool_tokens_no_onboard = preflight.placement.max_pool_tokens_no_onboard;
         engine.prefill_unit_waves = args.prefill_waves;
         // Once an engine exists, setup and body failures share the same terminal
@@ -1652,10 +1694,11 @@ impl Opened {
                 let draft_split = engine.drafter.as_ref().map(|draft| draft.is_split());
                 if let Some(mut layout) = drafter_report(draft_split, engine.mtp.is_some(), &physical, &preflight.solved)? {
                     if layout.kind == Kind::Mtp {
-                        use cuteafd_loader::serving_capacity::{mimo_cache_geometry, MIMO_RING_ROWS};
+                        use cuteafd_loader::serving_capacity::{mimo_cache_geometry_for, MIMO_RING_ROWS};
                         use cuteafd_loader::placement::planner::independent_backing_slack;
-                        let target = mimo_cache_geometry(&self.cfg, layers, physical.len(), args.kv_formats(), 0)?.ranks[0];
-                        let full = mimo_cache_geometry(&self.cfg, layers, physical.len(), args.kv_formats(), args.mtp)?.ranks[0];
+                        let decode = args.decode_capacity()?;
+                        let target = mimo_cache_geometry_for(&self.cfg, layers, physical.len(), args.kv_formats(), 0, decode)?.ranks[0];
+                        let full = mimo_cache_geometry_for(&self.cfg, layers, physical.len(), args.kv_formats(), args.mtp, decode)?.ranks[0];
                         let stage = args.rings as u64 * MIMO_RING_ROWS
                             * self.cfg.record_bytes(cuteafd_loader::families::mimo_v2::MimoAttention::Sliding, args.kv_formats()) as u64;
                         let history = args.rings as u64 * MIMO_RING_ROWS * self.cfg.hidden as u64 * 2;

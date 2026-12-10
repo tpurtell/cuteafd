@@ -17,7 +17,7 @@ use crate::placement::{
     ExpertRange, FfnMode, HopSpec, HopStorage, LayerAssignment, LayerMode, Placement,
     PlacementError, PoolLimits, ResidentWeights, SparkWorkingSet, TerminalHome, Tp2Range,
 };
-use crate::serving_capacity::{mimo_cache_geometry, CacheGeometryError};
+use crate::serving_capacity::{mimo_cache_geometry_for, CacheGeometryError};
 use cuteafd_core::memory_layout::Category;
 use cuteafd_core::serving_capacity::{
     CapacityProfile, MemoryReservation, ResolvedCapacity, ResolvedDeviceCapacity,
@@ -382,8 +382,8 @@ impl<'a> ProductionInput<'a> {
             return Err(invalid("invalid expert usage geometry"));
         }
         let page_rows = self.spark.steady.pool_unit_rows;
-        let cache = mimo_cache_geometry(self.cfg, self.layers, self.gpus, self.kv, self.mtp_stages)
-            .map_err(|error| invalid(error))?;
+        let cache = mimo_cache_geometry_for(self.cfg, self.layers, self.gpus, self.kv,
+            self.mtp_stages, self.host.decode).map_err(|error| invalid(error))?;
         if cache.logical_unit_rows != page_rows {
             return Err(invalid("pool quantum differs from the cache geometry"));
         }
@@ -544,8 +544,8 @@ impl MimoRecipe<'_> {
     /// Per-page steady bytes on `rank`, split into KV records and page tables.
     fn pool_pages(&self, profile: &CapacityProfile, rank: usize) -> Result<(u64, u64), Refusal> {
         let costs = profile.devices.get(rank).ok_or_else(|| invalid("profile rank"))?;
-        let cache = mimo_cache_geometry(self.cfg, self.layers, self.gpus,
-            self.kv, self.mtp_stages).map_err(|error| invalid(error))?;
+        let cache = mimo_cache_geometry_for(self.cfg, self.layers, self.gpus,
+            self.kv, self.mtp_stages, self.host.decode).map_err(|error| invalid(error))?;
         let records = cache.ranks[rank].persistent_unit_bytes
             .checked_add(cache.ranks[rank].pool_metadata_unit_bytes)
             .ok_or(Refusal::Overflow("MiMo pool records"))?;
@@ -600,7 +600,8 @@ impl MimoRecipe<'_> {
         let spec = HopSpec {
             storage: HopStorage::ReceiveSlots,
             row_bytes: self.cfg.hidden as u64 * 2,
-            rows: self.rows.max(self.host.decode.rows() as u64),
+            rows: self.host.decode.prefill_extent(usize::try_from(self.rows)
+                .map_err(|_| Refusal::Overflow("MiMo hop rows"))?) as u64,
             lanes: self.lanes,
             entry_gpu: 0,
             head_gpu: 0,

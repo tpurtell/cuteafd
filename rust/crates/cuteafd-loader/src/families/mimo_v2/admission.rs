@@ -375,7 +375,7 @@ pub fn peer_slot_bytes(rows: usize, waves: usize, hidden: usize, capacity: MimoD
     let bytes = |rows| usize::try_from(allocation_bytes("MiMo peer slot", &[rows, hidden, 2])?)
         .context("MiMo peer slot exceeds process size");
     let decode = bytes(capacity.rows())?;
-    let prefill = bytes(rows)?;
+    let prefill = bytes(capacity.prefill_extent(rows))?;
     Ok(std::iter::repeat_n(decode, 4).chain(std::iter::repeat_n(prefill, 4 * waves)).collect())
 }
 
@@ -419,7 +419,7 @@ pub fn spark_endpoints(rows: usize, input: super::MimoExpertInput, capacity: Mim
     let decode_ingress = if input.bf16(true) { SparkIngress::Bf16 } else { SparkIngress::Fp8K32 };
     let prefill_ingress = if input.bf16(false) { SparkIngress::Bf16 } else { SparkIngress::Fp8K32 };
     Ok([SparkEndpoint { capacity: decode, ingress: decode_ingress, ring_depth: Some(1), partial_reply_bytes: None },
-        SparkEndpoint { capacity: u32::try_from(rows.max(decode as usize))?, ingress: prefill_ingress, ring_depth: None, partial_reply_bytes: None }])
+        SparkEndpoint { capacity: u32::try_from(capacity.prefill_extent(rows))?, ingress: prefill_ingress, ring_depth: None, partial_reply_bytes: None }])
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -437,19 +437,22 @@ pub fn transport_reservations(cfg: &MimoV2Config, ranks: usize, rank: usize,
         use cuteafd_core::serving_capacity::spark_intake_allocation_bytes;
         use crate::serving_capacity::{prefill_return_bytes_with_format, spark_intake_bytes};
         let decode_rows = capacity.rows() as u64;
-        let prefill_rows = rows.max(capacity.rows()) as u64;
+        let prefill_rows = capacity.prefill_extent(rows) as u64;
         costs.push(MemoryReservation { name: "transport.spark_intake_planes".into(),
             bytes: prefill_return_bytes_with_format(lanes as u64, prefill_rows,
                 spark_ranks as u64, cfg.hidden as u64, format)?
                 .checked_add(spark_intake_bytes(1, spark_ranks as u64, decode_rows, cfg.hidden as u64))
                 .context("MiMo intake planes overflow")? });
         // One whole-rank plane allocation per rank and plane, each rounding an
-        // SM120 backing on its own. The decode planes stay under 1 MiB and share
-        // driver blocks, so only the prefill planes carry attributable slack.
+        // SM120 backing on its own. Planes at or under the shared-request size share
+        // driver blocks and carry no attributable slack: the `_m64` decode planes stay
+        // there, but a wide (`_m128`) BF16 decode plane of a 6144-wide model does not.
         let planes = spark_intake_allocation_bytes(
             lanes as u64 * prefill_rows * cfg.hidden as u64 * 2)?;
+        let decode_planes = spark_intake_allocation_bytes(decode_rows * cfg.hidden as u64 * 2)?;
         let tail = crate::placement::planner::independent_backing_slack(
-            std::iter::repeat_n(planes, spark_ranks)).context("MiMo intake backing granularity")?;
+            std::iter::repeat_n(planes, spark_ranks).chain(std::iter::repeat_n(decode_planes, spark_ranks)))
+            .context("MiMo intake backing granularity")?;
         costs.push(MemoryReservation { name: "transport.spark_intake_planes.tail".into(), bytes: tail });
     }
     Ok(costs)
@@ -680,6 +683,12 @@ mod tests {
             assert_eq!((decode.capacity, prefill.capacity), (rows as u32, 4096));
             let narrow = spark_endpoints(64, super::super::MimoExpertInput::Fp8, capacity).unwrap();
             assert_eq!(narrow[1].capacity, rows as u32, "prefill endpoints cover every verify row");
+            // Narrow prefill (64-row units) under either capacity: the peer prefill slots, the
+            // Spark prefill endpoint and the expert scratch share the runtime's one extent.
+            assert_eq!(capacity.prefill_extent(64), rows as usize);
+            assert_eq!(capacity.prefill_extent(4096), 4096);
+            assert_eq!(peer_slot_bytes(64, 2, hidden, capacity).unwrap()[4..], [rows * hidden * 2; 8]);
+            assert_eq!(narrow[1].capacity as usize, capacity.prefill_extent(64));
             let sampling = sampling_reservations(cfg.vocab_size, capacity).unwrap();
             assert_eq!(sampling[0].bytes, rows as u64 * 12);
             assert_eq!(sampling[1].bytes, sampling_wave_bytes(rows, cfg.vocab_size) as u64);
@@ -688,6 +697,22 @@ mod tests {
             match shipping {
                 None => shipping = Some(total),
                 Some(m64) => assert!(total > m64, "the m128 decode slots and plane grow transport"),
+            }
+            // The decode intake planes' own backing slack is in the tail: none at `_m64`
+            // (planes under 1 MiB share driver blocks), one rounding per Spark rank at `_m128`.
+            use crate::placement::planner::independent_backing_slack;
+            use cuteafd_core::serving_capacity::spark_intake_allocation_bytes;
+            let tail = transport.iter().find(|r| r.name == "transport.spark_intake_planes.tail").unwrap().bytes;
+            let prefill = spark_intake_allocation_bytes(2 * 4096 * hidden as u64 * 2).unwrap();
+            let decode = spark_intake_allocation_bytes(rows as u64 * hidden as u64 * 2).unwrap();
+            let prefill_only = independent_backing_slack(std::iter::repeat_n(prefill, 6)).unwrap();
+            let decode_only = independent_backing_slack(std::iter::repeat_n(decode, 6)).unwrap();
+            assert_eq!(tail, independent_backing_slack(std::iter::repeat_n(prefill, 6)
+                .chain(std::iter::repeat_n(decode, 6))).unwrap());
+            if rows == 64 {
+                assert!(decode <= 1 << 20 && decode_only == 0 && tail == prefill_only, "{requested}");
+            } else {
+                assert!(decode > 1 << 20 && decode_only > 0 && tail > prefill_only, "{requested}: decode {decode}");
             }
         }
     }

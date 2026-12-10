@@ -53,6 +53,13 @@ impl MimoDecodeCapacity {
             Self::M128 => "m128",
         }
     }
+
+    /// Rows of every owner shared by prefill and decode steps (the routed-expert scratch,
+    /// the prefill peer slots and Spark intake): the prefill unit, at least the capacity.
+    /// Runtime, placement and admission all size them from this one extent.
+    pub const fn prefill_extent(self, prefill_rows: usize) -> usize {
+        if prefill_rows > self.rows() { prefill_rows } else { self.rows() }
+    }
 }
 /// Only full-row heads are captured; retained subset logits use an eager tail.
 pub const MIMO_DECODE_TAIL_HEAD_VARIANTS: [bool; 1] = [true];
@@ -298,11 +305,11 @@ mod tests {
                     sorted.sort_unstable();
                     sorted.dedup();
                     assert_eq!(sorted.len(), wide.rows.len());
-                    for rows in [64, 65, 96, 128] {
-                        let entries = crate::serving_capacity::mimo_graphs::mimo_prewarm_layout_for(
-                            cfg, ranks, sparks, MimoDecodeCapacity::M128).entries;
-                        assert!(entries.iter().any(|entry| entry.rows == rows), "{rows}");
-                    }
+                    // The unfiltered startup set is every shape 1..=128, none pinned.
+                    let entries = crate::serving_capacity::mimo_graphs::mimo_prewarm_layout_for(
+                        cfg, ranks, sparks, MimoDecodeCapacity::M128).entries;
+                    assert_eq!(entries.iter().map(|entry| entry.rows).collect::<Vec<_>>(), (1..=128).collect::<Vec<_>>());
+                    assert!(entries.iter().all(|entry| !entry.pin));
                     assert_eq!(wide.segments_per_rank, shipping.segments_per_rank);
                     assert_eq!(wide.reserves.len(), ranks);
                     assert!(!graph_layout_for(cfg, ranks, sparks, false, MimoDecodeCapacity::M128).unwrap().enabled);

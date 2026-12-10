@@ -130,8 +130,8 @@ pub(super) fn resolve_serving_capacity(engine_args: &mut super::EngineArgs, max_
     if let Some(slots) = engine_args.draft_context_slots {
         cuteafd_bench::context::set_resolved("draft-context-slots", &slots.to_string());
     }
-    // The boot decode capacity, resolved once the rings (the boot concurrency) are known.
-    cuteafd_bench::context::set_resolved("decode-rows", &engine_args.decode_capacity()?.rows().to_string());
+    // The logical decode budget, resolved once the rings (the boot concurrency) are known.
+    cuteafd_bench::context::set_resolved("decode-rows", &engine_args.decode_budget()?.to_string());
     Ok(())
 }
 
@@ -287,6 +287,7 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
         // Best-effort prewarm of the selected checkpoint/layout row shapes.
         // Serving misses capture within the same reserve or run eagerly.
         let started = std::time::Instant::now();
+        // The startup graph ladder spans the boot capacity, whatever the budget.
         let graphs = engine.capture_decode_graphs(engine.decode_rows())?;
         if graphs > 0 {
             tracing::info!(graphs, rows = engine.decode_rows(), elapsed_ms = started.elapsed().as_millis() as u64,
@@ -672,7 +673,7 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
             let Some(constraint) = crate::shared::api::admission_result(&ready.job().job.events,
                 ready.job().job.constraint.as_ref().map(|spec| grammars.matcher(spec)).transpose()) else { continue; };
             if let Some(probe) = &ready.job().job.probe {
-                if let Err(error) = probe.spec.validate_cold_steps(ready.job().tokens.len(), engine.prefill_capacity(), engine.decode_rows()) {
+                if let Err(error) = probe.spec.validate_cold_steps(ready.job().tokens.len(), engine.prefill_capacity(), engine.decode_budget()) {
                     probe.fail(format!("cold replay: {error:#}"));
                     reject(&ready, format!("cold replay: {error:#}"));
                     continue;
@@ -685,7 +686,7 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
                 break;
             }
             let cold = ready.cold() || probe::cold(&ready.job().job.probe);
-            let lease = match reserve.lease(ready.job().tokens.len(), ready.job().job.max_tokens, engine.decode_rows(),
+            let lease = match reserve.lease(ready.job().tokens.len(), ready.job().job.max_tokens, engine.decode_budget(),
                 Reserve::limit(cache, family, engine.max_context)) {
                 Ok(lease) => lease,
                 Err(error) => { reject(&ready, format!("{error}")); continue; }
@@ -759,7 +760,7 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
                 let mut placement = admitted.placement;
                 let scored = probe::score(engine.library, &job.probe, &tokens, from,
                     engine.prefill_capacity(),
-                    engine.decode_rows(), probe::verify_rows(&job.probe), true, engine.bms_pages(), &mut placement,
+                    engine.decode_budget(), probe::verify_rows(&job.probe), true, engine.bms_pages(), &mut placement,
                     |placement, chunk, rows, position| {
                         offer()?;
                         if rows > 1 {
@@ -834,7 +835,7 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
             }
             // One chunk of each waiting prompt (whole prompts with --decode-share 0).
             let limits = engine.packed_limits();
-            let finished = prefills.round_packed_excluding(limits.rows, engine.decode_rows(), turn.prefill_excluded(),
+            let finished = prefills.round_packed_excluding(limits.rows, engine.decode_budget(), turn.prefill_excluded(),
                 |p| packed_chunk(p).map(|(_, rows)| rows),
                 |group, next| {
                     let chunks = group.iter().chain([next]).filter_map(packed_chunk).collect::<Vec<_>>();
@@ -1114,7 +1115,7 @@ async fn decode_round(lease: LaneLease<'_>, engine: &MimoEngine<'_>, prefix_draf
     let (draft0, emit0) = (lane.draft_s, lane.emit_s);
     let engine_before = tally.live().then(|| *engine.profile.borrow());
     // Rows each sequence may add after its next token.
-    let room = engine.decode_rows().saturating_sub(active.len());
+    let room = engine.decode_budget().saturating_sub(active.len());
     let limits: Vec<usize> = active.iter().map(|a| if probe::no_speculation(&a.job.probe) { 0 } else { room.min(a.job.max_tokens - a.generated - 1)
         .min(a.capacity - a.placement.len - 1).min(reserved_drafts(a.placement.len, a.placement.pages.len(), PAGE_ROWS))
         .min(DraftLength::page_clamp(engine.bms_pages(), a.placement.len)) }).collect();
@@ -1131,7 +1132,7 @@ async fn decode_round(lease: LaneLease<'_>, engine: &MimoEngine<'_>, prefix_draf
     }).collect();
     let requests: Vec<_> = active.iter().zip(&limits).zip(&ready)
         .map(|((a, &limit), &ready)| (a.ticket.id(), if ready { limit } else { 0 })).collect();
-    let draft_rooms = shared.as_mut().map_or_else(|| vec![0; active.len()], |policy| policy.plan(&requests, engine.decode_rows()));
+    let draft_rooms = shared.as_mut().map_or_else(|| vec![0; active.len()], |policy| policy.plan(&requests, engine.decode_budget()));
     let run_draft = draft_rooms.iter().any(|&room| room > 0);
     // DFlash drafts after every next token (sequences with a ring slot),
     // then the adaptive plan's counts.
@@ -1215,7 +1216,7 @@ async fn decode_round(lease: LaneLease<'_>, engine: &MimoEngine<'_>, prefix_draf
         Some(policy) => {
             let mut shaped: Vec<_> = active.iter().zip(proposals.iter_mut()).zip(&drafted).map(|((a, tokens), d)| Proposal {
                 id: a.ticket.id(), tokens, head: d.as_ref().map(|d| d.confidence.as_slice()), history: &a.history, greedy: a.job.sampling.is_greedy() }).collect();
-            policy.shape(&mut shaped, engine.decode_rows())
+            policy.shape(&mut shaped, engine.decode_budget())
         }
         None => vec![0; active.len()],
     };
@@ -1822,7 +1823,7 @@ mod bms_clamp_tests {
         // The decode round applies it after the shape and seals after the accept loop.
         let source = include_str!("serve.rs");
         let round = source.split_once("\nasync fn decode_round").unwrap().1.split_once("\n}\n").unwrap().0;
-        let shape = round.find("policy.shape(&mut shaped, engine.decode_rows())").unwrap();
+        let shape = round.find("policy.shape(&mut shaped, engine.decode_budget())").unwrap();
         let clamp = round.find("clamp_to_page(engine.bms_pages()").unwrap();
         let accept = round.find("request.placement.len = start + j + 1;").unwrap();
         let seal = round.find("engine.seal_committed(&commits)?").unwrap();
