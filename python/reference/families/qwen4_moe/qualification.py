@@ -323,7 +323,7 @@ def stage2_evidence(root, panel, inventory=None, *, reviewed_bundle_sha=None):
         raise ValueError("actual sealed original-root legacy anchor differs from panel")
     gen_arm = panel["generation_arm"]
     counts = validate_own_text(panel, pilot_sha=digests["generation_identity_sha256"])
-    from .generation_identity import validate_identity, validate_prompt_manifest, SCHEMA
+    from .generation_identity import validate_identity, validate_prompt_manifest, q256_source_metadata
     pilot = docs["generation_identity_sha256"]
     binding = pilot.get("binding", {})
     if (any(binding.get(k) != v for k,v in base.items()) or binding != gen_arm.get("source_pin")
@@ -337,6 +337,8 @@ def stage2_evidence(root, panel, inventory=None, *, reviewed_bundle_sha=None):
             or pilot.get("planned_topup_b") != standard_layout(panel["windows"])["B"]-12):
         raise ValueError("generation identity/source differs")
     validate_identity(pilot,binding)
+    schema = pilot["schema"]
+    geometry = q256_source_metadata(binding, schema)
     validate_prompt_manifest(pilot,docs["generation_prompts_sha256"],digests["generation_prompts_sha256"])
     sparse = validate_sparse(docs["sparse_receipt_sha256"],panel,base,directory=directory,inventory=inventory,root=root)
     cast = validate_cast(docs["cast_trace_sha256"],base,panel)
@@ -345,16 +347,16 @@ def stage2_evidence(root, panel, inventory=None, *, reviewed_bundle_sha=None):
         raise ValueError("sparse/cast probe runtime differs")
     expected = {**base, **digests, "evidence_manifest_sha256":bundle_sha,
                 "qualification_source_sha256": sources.sha256(__file__),
-                "generation_identity_schema":SCHEMA, "generation_dtype":binding["dtype"],
+                "generation_identity_schema":schema, "generation_dtype":binding["dtype"],
                 "generation_route":binding["route"],
                 "generation_adapter_sha256":binding["generation_adapter_sha256"],
-                "native_text_adapter_sha256":binding["native_text_adapter_sha256"]}
+                "native_text_adapter_sha256":binding["native_text_adapter_sha256"], **geometry}
     gates = {"arithmetic": {"dtype":"float32", **DETERMINISM}, "payload_verified":True, "payload_shards":33,
              "sparse_qsa":sparse, "cast_trace":cast, "probe_compute_capability":capability,
              "generation_identity_sha256":digests["generation_identity_sha256"],
-             "generation_identity_schema":SCHEMA, "generation_dtype":binding["dtype"],
+             "generation_identity_schema":schema, "generation_dtype":binding["dtype"],
              "generation_route":binding["route"], "generation_prompts_sha256":digests["generation_prompts_sha256"],
-             "generated_per_half":counts}
+             "generated_per_half":counts, **geometry}
     return expected, gates, docs["runtime_lock_sha256"]
 
 

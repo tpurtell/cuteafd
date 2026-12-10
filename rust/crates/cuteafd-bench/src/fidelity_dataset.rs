@@ -909,18 +909,30 @@ fn qwen4_moe_has_legacy_pilot(value: &Value) -> bool {
 fn qwen4_moe_generation_identity_sources(source: &Value, gates: &Value) -> bool {
     let sha256 = |v: &Value| v.as_str().is_some_and(|s| s.len() == 64
         && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    let q256_fields = ["attention_q256_sha256", "attention_qtile", "attention_qtile_min_context"];
     ["generation_identity_sha256", "generation_prompts_sha256"].iter().all(|key| {
         sha256(&source[*key]) && sha256(&gates[*key]) && source[*key] == gates[*key]
     })
-        && gates["generation_identity_schema"] == "cuteafd.qwen4_moe.generation-identity/1"
         && source["generation_identity_schema"] == gates["generation_identity_schema"]
         && source["generation_dtype"] == gates["generation_dtype"]
         && source["generation_route"] == gates["generation_route"]
         && !qwen4_moe_has_legacy_pilot(source)
         && !qwen4_moe_has_legacy_pilot(gates)
-        && match gates["generation_dtype"].as_str() {
-            Some("bfloat16") => gates["generation_route"] == "vendor-eager-native-bf16-resident-text-lazy-ple",
-            Some("float32") => gates["generation_route"] == "vendor-eager-ordered-f32-lazy-text",
+        && match gates["generation_identity_schema"].as_str() {
+            Some("cuteafd.qwen4_moe.generation-identity/1") =>
+                q256_fields.iter().all(|k| source.get(*k).is_none() && gates.get(*k).is_none())
+                && match gates["generation_dtype"].as_str() {
+                    Some("bfloat16") => gates["generation_route"] == "vendor-eager-native-bf16-resident-text-lazy-ple",
+                    Some("float32") => gates["generation_route"] == "vendor-eager-ordered-f32-lazy-text",
+                    _ => false,
+                },
+            Some("cuteafd.qwen4_moe.generation-identity/2") =>
+                gates["generation_dtype"] == "bfloat16"
+                && gates["generation_route"] == "vendor-eager-native-bf16-resident-text-lazy-ple-q256-v1"
+                && q256_fields.iter().all(|k| source[*k] == gates[*k])
+                && sha256(&gates["attention_q256_sha256"])
+                && gates["attention_qtile"].as_u64() == Some(256)
+                && gates["attention_qtile_min_context"].as_u64() == Some(4096),
             _ => false,
         }
 }
@@ -1180,6 +1192,38 @@ fn qualification_label(qualification: &Value, manifest: &Value) -> Result<&'stat
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn qwen4_moe_generation_q256_version_geometry_is_explicit() {
+        let q256 = serde_json::json!({
+            "generation_identity_schema":"cuteafd.qwen4_moe.generation-identity/2",
+            "generation_identity_sha256":"a".repeat(64),
+            "generation_prompts_sha256":"b".repeat(64),
+            "generation_dtype":"bfloat16",
+            "generation_route":"vendor-eager-native-bf16-resident-text-lazy-ple-q256-v1",
+            "attention_q256_sha256":"c".repeat(64), "attention_qtile":256,
+            "attention_qtile_min_context":4096
+        });
+        assert!(super::qwen4_moe_generation_identity_sources(&q256,&q256));
+        for (field, value) in [
+            ("generation_identity_schema",serde_json::json!("cuteafd.qwen4_moe.generation-identity/1")),
+            ("generation_route",serde_json::json!("vendor-eager-native-bf16-resident-text-lazy-ple")),
+            ("generation_dtype",serde_json::json!("float32")),
+            ("attention_qtile",serde_json::json!(128)),
+            ("attention_qtile_min_context",serde_json::json!(2048)),
+            ("attention_q256_sha256",serde_json::json!("G".repeat(64))),
+            ("attention_qtile",serde_json::json!(true)),
+        ] {
+            let mut bad = q256.clone();
+            bad[field] = value;
+            assert!(!super::qwen4_moe_generation_identity_sources(&bad,&bad));
+            assert!(!super::qwen4_moe_generation_identity_sources(&q256,&bad));
+        }
+        let mut old = q256.clone();
+        old["generation_identity_schema"] = serde_json::json!("cuteafd.qwen4_moe.generation-identity/1");
+        old["generation_route"] = serde_json::json!("vendor-eager-native-bf16-resident-text-lazy-ple");
+        assert!(!super::qwen4_moe_generation_identity_sources(&old,&old));
+    }
+
     #[test]
     fn qwen4_moe_generation_identity_metadata_disallows_mix() {
         // Shape-only protocol test, not a passing reference/publication.

@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 from fidelity_windows import MAX_TOKENS, canonical, cuda_allocatable_memory_info
-from . import model, sources, text
+from . import generation_q256 as q256, model, sources, text
 
 SCHEMA = "cuteafd.qwen4_moe.generation-identity/1"
 PROMPTS_SCHEMA = "cuteafd.qwen4_moe.generation-identity-prompts/1"
@@ -30,20 +30,66 @@ class Precision(str, Enum):
                 if self is Precision.BF16 else "vendor-eager-ordered-f32-lazy-text")
 
 
+class AttentionRoute(str, Enum):
+    EAGER = "eager"
+    Q256 = "q256"
+
+
+Q256_BINDING_FIELDS = ("attention_q256_sha256", "attention_qtile", "attention_qtile_min_context")
+
+
+def identity_contract(precision, attention_route=AttentionRoute.EAGER):
+    precision, attention_route = Precision(precision), AttentionRoute(attention_route)
+    if attention_route is AttentionRoute.Q256:
+        if precision is not Precision.BF16:
+            raise ValueError("Q256 requires native BF16 generation")
+        return q256.SCHEMA, q256.ROUTE
+    return SCHEMA, precision.route
+
+
+def contract_binding(binding, schema, precision):
+    """Exact mutually exclusive route versions, not receipt relabeling."""
+    if schema == SCHEMA:
+        if binding.get("route") != precision.route or any(k in binding for k in Q256_BINDING_FIELDS):
+            raise ValueError("generation identity route differs")
+        return AttentionRoute.EAGER
+    if (schema != q256.SCHEMA or precision is not Precision.BF16 or binding.get("route") != q256.ROUTE
+            or type(binding.get("attention_qtile")) is not int or binding["attention_qtile"] != q256.QTILE
+            or type(binding.get("attention_qtile_min_context")) is not int
+            or binding["attention_qtile_min_context"] != q256.MIN_TILED_Q
+            or binding.get("attention_q256_sha256") != sources.sha256(q256.__file__)):
+        raise ValueError("generation identity route differs")
+    return AttentionRoute.Q256
+
+
+def q256_source_metadata(binding, schema):
+    """Publish explicit geometry/source pin only for the distinct Q256 route."""
+    if schema == SCHEMA:
+        return {}
+    if contract_binding(binding, schema, Precision(binding["dtype"])) != AttentionRoute.Q256:
+        raise ValueError("Q256 generation identity binding differs")
+    return {key: binding[key] for key in Q256_BINDING_FIELDS}
+
+
 def digest(value):
     return hashlib.sha256(canonical(value)).hexdigest()
 
 
-def binding_for(family, precision):
+def binding_for(family, precision, attention_route=AttentionRoute.EAGER):
     import torch
     precision = Precision(precision)
-    return {**text.runtime_binding(family, family.device), "dtype": precision.value,
+    schema, route = identity_contract(precision, attention_route)
+    binding = {**text.runtime_binding(family, family.device), "dtype": precision.value,
             "generation_adapter_sha256": sources.sha256(__file__),
             "native_text_adapter_sha256": sources.sha256(text.__file__),
-            "route": precision.route, "use_cache": True, "prefix_cache": False,
+            "route": route, "use_cache": True, "prefix_cache": False,
             "do_sample": False, "speculation": False,
             "gpu": torch.cuda.get_device_name(),
             "compute_capability": list(torch.cuda.get_device_capability())}
+    if schema == q256.SCHEMA:
+        binding.update(attention_q256_sha256=sources.sha256(q256.__file__),
+                       attention_qtile=q256.QTILE, attention_qtile_min_context=q256.MIN_TILED_Q)
+    return binding
 
 
 def has_legacy_pilot(value):
@@ -63,25 +109,27 @@ def deterministic_request(body):
 
 
 def valid_arm(arm):
-    if not isinstance(arm, dict):
+    if not isinstance(arm, dict) or not isinstance(arm.get("source_pin"), dict):
         return False
+    binding = arm["source_pin"]
     try:
         precision = Precision(arm.get("dtype"))
+        schema = arm.get("generation_identity_schema")
+        attention_route = contract_binding(binding, schema, precision)
+        expected_schema, route = identity_contract(precision, attention_route)
     except ValueError:
         return False
-    binding = arm.get("source_pin", {})
-    return (isinstance(binding, dict)
-            and arm.get("text_source") == "hf"
-            and arm.get("generation_identity_schema") == SCHEMA
+    return (arm.get("text_source") == "hf"
+            and schema == expected_schema
             and sources.digest_is_sha256(arm.get("generation_identity_sha256"))
             and not has_legacy_pilot(arm)
             and binding.get("dtype") == precision.value
-            and binding.get("route") == precision.route
+            and binding.get("route") == route
             and binding.get("use_cache") is True
             and binding.get("prefix_cache") is False
             and binding.get("do_sample") is False
             and binding.get("speculation") is False
-            and arm.get("generation_route") == precision.route
+            and arm.get("generation_route") == route
             and arm.get("in_request_cache") is True
             and arm.get("do_sample") is False)
 
@@ -99,9 +147,10 @@ def validate_identity(receipt, binding):
     """Validate two independent cold-cache same-route measurements, not replay.
 
     Raw logit row digests cover native dtype bytes, not F32 rounded summaries.
-    No old schema/receipt can meet this contract, and vice versa.
+    The legacy cross-route gate remains separate; native eager /1 and
+    Q256 /2 are mutually exclusive typed contracts.
     """
-    if (not isinstance(receipt, dict) or receipt.get("schema") != SCHEMA
+    if (not isinstance(receipt, dict) or receipt.get("schema") not in (SCHEMA, q256.SCHEMA)
             or receipt.get("passed") is not True or receipt.get("binding") != binding
             or not isinstance(binding, dict)
             or has_legacy_pilot(receipt)
@@ -111,11 +160,12 @@ def validate_identity(receipt, binding):
         precision = Precision(binding.get("dtype"))
     except ValueError as error:
         raise ValueError("unsupported generation dtype") from error
+    contract_binding(binding, receipt["schema"], precision)
     capability = binding.get("compute_capability")
     if (not isinstance(capability, list) or len(capability) != 2
             or any(type(x) is not int or x < 0 for x in capability)
             or not isinstance(binding.get("gpu"), str) or not binding["gpu"]
-            or binding.get("route") != precision.route or binding.get("device") != "cuda"
+            or binding.get("device") != "cuda"
             or binding.get("use_cache") is not True or binding.get("prefix_cache") is not False
             or binding.get("do_sample") is not False or binding.get("speculation") is not False):
         raise ValueError("generation identity route differs")
@@ -254,9 +304,10 @@ def admit_resident_text(cuda, extent, **host_paths):
 class BF16Greedy:
     """Text-only native vendor BF16 without F32 geometry patches or MTP."""
 
-    def __init__(self, family):
+    def __init__(self, family, attention_route=AttentionRoute.EAGER):
         import torch
         self.family = family
+        self.attention_route = AttentionRoute(attention_route)
         # The Family constructor verified all payloads and exact text inventory.
         # We intentionally retain native vendor rotary F32 buffers, not promote
         # BF16 parameter tensors. Meta modules allocate no real checkpoint data.
@@ -308,7 +359,11 @@ class BF16Greedy:
             raise ValueError("invalid native generation IDs")
         with torch.inference_mode():
             value = torch.tensor([ids], dtype=torch.long, device=self.family.device)
-            output = self.text(input_ids=value, cache=cache, use_cache=True)
+            if self.attention_route is AttentionRoute.Q256 and q256.use_q256(len(ids), cache):
+                with q256.long_prefill(self.family.reference, self.text, self.family.trace, torch.cuda):
+                    output = self.text(input_ids=value, cache=cache, use_cache=True, output_attentions=False)
+            else:
+                output = self.text(input_ids=value, cache=cache, use_cache=True)
             if output.last_hidden_state.dtype != torch.bfloat16 or output.cache is None:
                 raise ValueError("vendor BF16 hidden/cache contract differs")
             row = F.linear(output.last_hidden_state[:, -1], self.head)[0]
@@ -317,8 +372,10 @@ class BF16Greedy:
         return row, output.cache
 
 
-def driver_for(family, precision):
-    return BF16Greedy(family) if Precision(precision) is Precision.BF16 else text.CachedGreedy(family)
+def driver_for(family, precision, attention_route=AttentionRoute.EAGER):
+    identity_contract(precision, attention_route)
+    return (BF16Greedy(family, attention_route=attention_route)
+            if Precision(precision) is Precision.BF16 else text.CachedGreedy(family))
 
 
 def generate(driver, prompt, limit, *, deadline, capture_hashes=False, expected=None):
@@ -367,28 +424,31 @@ def generate(driver, prompt, limit, *, deadline, capture_hashes=False, expected=
 
 class IdentityClient(text.Qwen4MoeHFClient):
     def __init__(self, renderer, cache, *, snapshot, identity, device, lfs_lock, lfs_sha,
-                 runtime_lock, runtime_sha, pilot, pilot_sha, topup_b, precision):
+                 runtime_lock, runtime_sha, pilot, pilot_sha, topup_b, precision,
+                 attention_route=AttentionRoute.EAGER):
         from .f32_golden import Family
-        precision = Precision(precision)
+        precision, attention_route = Precision(precision), AttentionRoute(attention_route)
+        schema, route = identity_contract(precision, attention_route)
         receipt = sources.sealed_json(pilot, pilot_sha)
         # Fail before payload/model initialization on wrong schema, dtype or red.
         validate_identity(receipt, receipt.get("binding") if isinstance(receipt, dict) else None)
-        if device != "cuda" or receipt["binding"]["dtype"] != precision.value:
+        if (device != "cuda" or receipt["binding"]["dtype"] != precision.value
+                or receipt["schema"] != schema or receipt["binding"].get("route") != route):
             raise ValueError("approved CUDA own-text precision required")
         self.family_model = Family(snapshot, device=device, lfs_lock=lfs_lock, lfs_sha=lfs_sha,
                                    runtime_lock=runtime_lock, runtime_sha=runtime_sha)
-        binding = binding_for(self.family_model, precision)
+        binding = binding_for(self.family_model, precision, attention_route)
         validate_identity(receipt, binding)
         if receipt["planned_topup_b"] != topup_b:
             raise ValueError("reviewed identity topup plan differs")
-        self.precision = precision
+        self.precision, self.attention_route = precision, attention_route
         self.budget, self.used_tokens = receipt["forecast_tokens"], 0
         self.deadline = time.monotonic() + MAX_RECIPE_SECONDS
         self.parse, self.driver = text.native_parser(renderer.tokenizer), None
         text.TextGenerator.__init__(self, renderer, cache, checkpoint=sources.CHECKPOINT, family="qwen4_moe",
             identity={**identity, "text_source": "hf", "dtype": precision.value,
-                "do_sample": False, "generation_identity_schema": SCHEMA,
-                "generation_identity_sha256": pilot_sha, "generation_route": precision.route,
+                "do_sample": False, "generation_identity_schema": schema,
+                "generation_identity_sha256": pilot_sha, "generation_route": route,
                 "in_request_cache": True, "source_pin": binding})
 
     def __call__(self, body):
@@ -403,7 +463,7 @@ class IdentityClient(text.Qwen4MoeHFClient):
         if self.used_tokens + body["max_tokens"] > self.budget:
             raise ValueError("reviewed greedy token budget exhausted")
         if self.driver is None:
-            self.driver = driver_for(self.family_model, self.precision)
+            self.driver = driver_for(self.family_model, self.precision, self.attention_route)
         prompt = self.renderer.prompt(body)
         ids, _, _, _ = generate(self.driver, prompt, body["max_tokens"], deadline=self.deadline)
         return {"generated": ids, "prompt_sha256": digest(prompt)}
@@ -424,6 +484,7 @@ def main(argv=None):
     for name in ("lfs-sha", "runtime-sha", "prompts-sha"):
         p.add_argument("--"+name, required=True)
     p.add_argument("--precision", choices=[x.value for x in Precision], required=True)
+    p.add_argument("--attention-route", choices=[x.value for x in AttentionRoute], default="eager")
     p.add_argument("--device", choices=["cuda"], required=True)
     p.add_argument("--wall-seconds", type=int, required=True)
     p.add_argument("--forecast-tokens", type=int, required=True)
@@ -438,7 +499,8 @@ def main(argv=None):
     if (cases.get("schema") != PROMPTS_SCHEMA or has_legacy_pilot(cases)
             or not isinstance(cases.get("cases"), list) or not cases["cases"]):
         p.error("requires distinct sealed identity-prompt manifest")
-    precision = Precision(a.precision)
+    precision, attention_route = Precision(a.precision), AttentionRoute(a.attention_route)
+    schema, _ = identity_contract(precision, attention_route)
     a.out.parent.mkdir(parents=True, exist_ok=True)
     trace = PhaseTrace(a.out.with_suffix(a.out.suffix+".phases.jsonl"))
     started = time.monotonic()
@@ -464,12 +526,12 @@ def main(argv=None):
         raise ValueError("identity prompt manifest lacks required distinct strata")
     family = Family(a.snapshot, device=a.device, lfs_lock=a.lfs_lock, lfs_sha=a.lfs_sha,
                     runtime_lock=a.runtime_lock, runtime_sha=a.runtime_sha, trace=trace)
-    binding = binding_for(family, precision)
-    driver = driver_for(family, precision)
+    binding = binding_for(family, precision, attention_route)
+    driver = driver_for(family, precision, attention_route)
     import torch
     import os
     measured = []
-    receipt = {"schema": SCHEMA, "binding": binding, "prompts_sha256": a.prompts_sha,
+    receipt = {"schema": schema, "binding": binding, "prompts_sha256": a.prompts_sha,
                "cases": measured, "forecast_tokens": a.forecast_tokens,
                "planned_topup_b": a.planned_topup_b, "passed": False}
 

@@ -1076,6 +1076,8 @@ def main(argv=None):
         p.add_argument("--qwen4-moe-" + name)
     p.add_argument("--qwen4-moe-device", choices=("cuda", "cpu"))
     p.add_argument("--qwen4-moe-generation-dtype", choices=("bfloat16","float32"))
+    p.add_argument("--qwen4-moe-attention-route", choices=("eager","q256"),
+                   help="explicit reviewed Q256 BF16 long-prefill route or original eager")
     auth = p.add_mutually_exclusive_group()
     auth.add_argument("--bench-token")
     auth.add_argument("--bench-token-file", type=pathlib.Path,
@@ -1095,14 +1097,19 @@ def main(argv=None):
     if a.family == "qwen4_moe":
         from families.qwen4_moe import sources as qmoe
         from families.qwen4_moe.legacy import validate_scored_legacy
+        from families.qwen4_moe.generation_identity import identity_contract
         if (a.backend != "hf" or a.recipe != "v2" or a.model != qmoe.CHECKPOINT or a.checkpoint != qmoe.CHECKPOINT
                 or not a.snapshot or not a.legacy_reference or not all(qwen4_moe_args)
                 or a.qwen4_moe_device != "cuda" or a.pinned_text or a.retokenize_text
                 or a.recording or a.media_fixtures or a.topup_b < 0 or a.topup_b % 2):
             p.error("Qwen4 MoE requires original BF16-root HF own-text v2, explicit generation dtype, reviewed locks/identity/legacy, CUDA venue and even B topups")
+        try:
+            identity_contract(a.qwen4_moe_generation_dtype, a.qwen4_moe_attention_route or "eager")
+        except ValueError as error:
+            p.error(str(error))
         pin = qmoe.verify_metadata(a.snapshot)
         validate_scored_legacy(qmoe.sealed_json(a.legacy_reference, a.qwen4_moe_legacy_sha), pin)
-    elif any(qwen4_moe_args):
+    elif any(qwen4_moe_args) or a.qwen4_moe_attention_route is not None:
         p.error("Qwen4 MoE lock arguments require its exact family")
     a.bench_token = probe_token(a.bench_token, a.bench_token_file)
     if not a.version or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for c in a.version):
@@ -1208,7 +1215,8 @@ def main(argv=None):
                     device=a.qwen4_moe_device, lfs_lock=a.qwen4_moe_lfs_lock, lfs_sha=a.qwen4_moe_lfs_sha,
                     runtime_lock=a.qwen4_moe_runtime_lock, runtime_sha=a.qwen4_moe_runtime_sha,
                     pilot=a.qwen4_moe_generation_identity, pilot_sha=a.qwen4_moe_generation_identity_sha,
-                    topup_b=a.topup_b, precision=a.qwen4_moe_generation_dtype)
+                    topup_b=a.topup_b, precision=a.qwen4_moe_generation_dtype,
+                    attention_route=a.qwen4_moe_attention_route or "eager")
             else:
                 if a.family not in ("qwen3_5", "lfm3") or config.get("model_type") != a.family:
                     p.error("HF backend requires an official dense Qwen3.5 or LFM3 reference")
