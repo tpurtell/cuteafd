@@ -468,6 +468,9 @@ fn expert_costs(input: &super::super::PlanInput, cfg: &MimoV2Config,
     use crate::placement::families::mimo_v2::{expert_layer_bytes, exact_package, package_directory, package_manifest};
     use crate::formats::fp8_experts::Slicing;
     let catalog = input.expert_catalog()?;
+    // The routed-expert scratch serves prefill and decode steps: the runtime's shared extent.
+    let rows = crate::families::mimo_v2::decode_graph::MimoDecodeCapacity::for_rows(options.decode_rows as usize)?
+        .prefill_extent(rows as usize) as u64;
     let routed = cfg.dense.iter().filter(|&&dense| !dense).count();
     let onboard = options.resolve_onboard(routed).unwrap_or(Onboard::Auto);
     let tensors = catalog.fp8().context("MiMo needs native FP8/MXFP4/NVFP4 expert headers")?;
@@ -500,10 +503,10 @@ fn expert_costs(input: &super::super::PlanInput, cfg: &MimoV2Config,
                 && info["slice"].as_u64() == Some(tensors.rank_width(ranks, rank, slicing)? as u64)
                 && info["weights"].as_str().is_some_and(|weights| weights.starts_with(expected_weights)),
                 "MiMo expert manifest does not serve the checkpoint BF16-input geometry: {layout}");
-            let scratch = crate::placement::inventory::fp8moe_scratch_bytes(metadata, layout, rows.max(64))?
+            let scratch = crate::placement::inventory::fp8moe_scratch_bytes(metadata, layout, rows)?
                 .context("MiMo expert manifest lacks selected capacity")?;
             if ranks == 2 {
-                let output = rows.max(64).checked_mul(cfg.hidden as u64).and_then(|bytes| bytes.checked_mul(2))
+                let output = rows.checked_mul(cfg.hidden as u64).and_then(|bytes| bytes.checked_mul(2))
                     .context("MiMo TP2 output overflow")?;
                 tp2_workspace[rank] = scratch.checked_add(output).context("MiMo TP2 workspace overflow")?;
             } else { workspace = scratch; }

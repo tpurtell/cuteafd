@@ -2198,7 +2198,8 @@ def test_mimo_worker_selection_is_default_on_both_ends(tmp_path):
     assert "worker bootstrap ready" in result.stderr
 
 
-@pytest.mark.parametrize("keys,expected_flag", [("", None), ("DECODE_ROWS=auto\n", None), ("DECODE_ROWS=64\n", "--decode-rows 64")])
+@pytest.mark.parametrize("keys,expected_flag", [("", None), ("DECODE_ROWS=auto\n", None), ("DECODE_ROWS=64\n", "--decode-rows 64"),
+                                               ("CONCURRENCY=8\nDECODE_ROWS=32\n", "--decode-rows 32")])
 def test_mimo_decode_rows_are_forwarded_from_global_key(tmp_path, keys, expected_flag):
     """serve-mimo resolves DECODE_ROWS through the shared contract (#438): explicit values reach it."""
     config = {"model_type": "mimo_v2_flash", "num_hidden_layers": 2, "moe_layer_freq": [0, 1]}

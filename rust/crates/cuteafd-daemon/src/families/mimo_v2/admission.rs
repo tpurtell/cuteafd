@@ -286,7 +286,7 @@ fn preflight_shape(
         mimo_capacity_profiles, MimoCapacityOptions, MimoRankRuntime,
     };
     use cuteafd_loader::families::mimo_v2::resident::MimoResidentOptions;
-    use cuteafd_loader::serving_capacity::{checkpoint_context_limit, mimo_cache_geometry};
+    use cuteafd_loader::serving_capacity::{checkpoint_context_limit, mimo_cache_geometry_for};
 
     let cfg = &opened.cfg;
     let library = &opened.library;
@@ -304,15 +304,15 @@ fn preflight_shape(
     ensure!(!args.tp2_dflash || (ranks == 2 && args.draft.is_some()),
         "TP2 DFlash requires a drafter and two target GPUs");
     let concurrency = serving.map_or(1, |(_, c)| c);
-    let decode = args.decode_capacity()?;
+    let (decode, budget) = (args.decode_capacity()?, args.decode_budget()?);
     ensure!(
-        (1..=decode.rows()).contains(&concurrency) && concurrency <= args.rings,
-        "MiMo concurrency {concurrency} needs that many rings and at most {} decode rows", decode.rows()
+        (1..=budget).contains(&concurrency) && concurrency <= args.rings,
+        "MiMo concurrency {concurrency} needs that many rings and at most {budget} decode rows"
     );
     let context = checkpoint_context_limit(&opened.checkpoint.config)?
         .context("MiMo checkpoint has no max_position_embeddings; specify its context capability in config.json")?;
     let kv = args.kv_formats();
-    let cache = mimo_cache_geometry(cfg, layers, ranks, kv, args.mtp)?;
+    let cache = mimo_cache_geometry_for(cfg, layers, ranks, kv, args.mtp, decode)?;
     let draft_mark_bytes = args.draft.as_deref().filter(|_| prefix_draft).map(super::dflash::drafter_dir)
         .map(|dir| -> Result<u64> {
             let draft = super::dflash::DflashConfig::read(&dir)?;

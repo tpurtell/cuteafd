@@ -84,7 +84,7 @@ pub(crate) use cuteafd_loader::families::mimo_v2::decode_graph::MimoDecodeCapaci
 /// Expert scratch and transport must fit every decode/verify row shape even
 /// when prompts are deliberately processed through a narrower workspace.
 pub(super) fn expert_capacity(prefill_rows: usize, decode: MimoDecodeCapacity) -> usize {
-    prefill_rows.max(decode.rows())
+    decode.prefill_extent(prefill_rows)
 }
 /// Programs of one layer's attention: the qkv producer, attention, o_proj.
 const ATTENTION_PARTS: usize = 3;
@@ -905,6 +905,9 @@ pub(crate) struct MimoEngine<'a> {
     /// Boot decode/verify capacity: every decode-shaped workspace, program (`_m64`/`_m128`),
     /// FP8 row tiling and graph ladder follows it, never a step's live row count.
     pub(super) decode: MimoDecodeCapacity,
+    /// The resolved `DECODE_ROWS` budget (rows one decode or verify step schedules, at
+    /// most `decode.rows()`): scheduling follows it, dispatch and buffers follow `decode`.
+    decode_budget: usize,
     /// Decode and verify steps replay one captured graph per layer segment
     /// between the Spark exchanges ([`Self::decode_layers`]); false: eager launches.
     pub decode_graphs: bool,
@@ -1070,7 +1073,7 @@ impl<'a> MimoEngine<'a> {
             profile: RefCell::new([0.0; 2]),
             drafter: None, mtp: None, l2: None, embedding,
             mtp_staging: RefCell::new((HostAllocation::new(library, 1 << 20, Tag::staging("mimo/mtp-staging"))?, 0)), prefill_w8a8: true,
-            output_fp8_decode: true, kv_cache, decode, bms,
+            output_fp8_decode: true, kv_cache, decode, decode_budget: decode.rows(), bms,
             decode_graphs: false, bucket_mode: crate::shared::decode_graph::DecodeGraphBuckets::Off, bucketed: false, live_ptr: Cell::new(std::ptr::null()), graphs: RefCell::new(crate::shared::decode_graph::GraphBank::new()),
             graph_layout: None, graphs_warming: Cell::new(false), graphs_warmed: Cell::new(false),
             graphs_first_touch: Cell::new(false), graph_cycles: RefCell::new(None) })
@@ -1185,7 +1188,7 @@ impl<'a> MimoEngine<'a> {
         ensure!(self.split_family.is_some() && layers.len() == self.weights.layers.len()
             && layers.iter().all(|l| l.split), "attach_peer needs the head-split shares of every loaded layer");
         let library = self.library;
-        let rows = self.prefill_rows.max(self.decode_rows());
+        let rows = self.decode.prefill_extent(self.prefill_rows);
         let exchange = {
             let _owner = cuteafd_ffi::memory_ledger::owner("mimo/transport/peer");
             let exchange = PeerExchange::new_abortable_sized(library, [RankDevice { device: self.device, stream: self.stream },
@@ -1734,6 +1737,17 @@ impl<'a> MimoEngine<'a> {
     /// The boot decode/verify row capacity (64 or 128, [`MimoDecodeCapacity`]): the scheduler's
     /// per-step row budget and every decode-shaped extent.
     pub fn decode_rows(&self) -> usize { self.decode.rows() }
+
+    /// The logical per-step row budget the scheduler plans drafts and verify rows within.
+    pub fn decode_budget(&self) -> usize { self.decode_budget }
+
+    /// Records the resolved `DECODE_ROWS` budget; it never exceeds the boot capacity.
+    pub fn set_decode_budget(&mut self, rows: usize) -> Result<()> {
+        ensure!((1..=self.decode_rows()).contains(&rows),
+            "MiMo DECODE_ROWS={rows} exceeds the {}-row decode capacity ({})", self.decode_rows(), self.decode.program_cap());
+        self.decode_budget = rows;
+        Ok(())
+    }
 
     fn prefill_waves(&self) -> usize { self.prefill_unit_waves }
 
