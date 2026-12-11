@@ -118,7 +118,7 @@ impl Family for Qwen4Moe {
                 }
             )],
         };
-        Ok(Box::new(Model { cfg, spec, publication, codebook }))
+        Ok(Box::new(Model { cfg, spec, publication, codebook, core_view: checkpoint.core_view() }))
     }
 
     fn classify(&self, _spec: &ModelSpec, name: &str) -> Option<TensorRole> {
@@ -161,6 +161,20 @@ struct Model {
     publication: Publication,
     /// An MC checkpoint's EXL3 codebook (routed experts and compact core share it).
     codebook: Option<crate::formats::exl3_storage::Exl3Codebook>,
+    /// The selected core view: fixes the keep-list's storage (BF16 at `original`, K8/K6
+    /// trellis at `k8-compact`/`k6-compact`).
+    core_view: crate::plan::checkpoint::CoreView,
+}
+
+impl Model {
+    /// The trellis width the selected view stores the keep-list at (`None`: BF16).
+    fn compact_width(&self) -> Option<usize> {
+        match self.core_view {
+            crate::plan::checkpoint::CoreView::K8Compact => Some(8),
+            crate::plan::checkpoint::CoreView::K6Compact => Some(6),
+            _ => None,
+        }
+    }
 }
 
 impl FamilyModel for Model {
@@ -291,11 +305,21 @@ impl FamilyModel for Model {
                     "{stem}: a trellis core needs an MC EXL3 checkpoint (the official FP8 core is BF16)"))?;
                 require(COMPACT_CORE_WIDTHS.contains(&bits), || format!(
                     "{stem}: Qwen4 MoE compact cores store K6 or K8 trellis; found K{bits}"))?;
+                let width = self.compact_width().ok_or_else(|| format!("{stem}: CORE_VIEW={} stores the Qwen4 MoE \
+                    core keep-list in BF16, found K{bits} trellis", self.core_view.name()))?;
+                require(bits == width, || format!("{stem}: CORE_VIEW={} requires K{width} trellis, found K{bits}",
+                    self.core_view.name()))?;
                 require(codebook == declared, || format!("{stem}: trellis core codebook {}, the checkpoint \
                     declares {}", codebook.marker(), declared.marker()))?;
                 require(operand.logical == shape, || format!("{stem}: trellis core is {shape:?}, found {}",
                     describe(operand)))
             }
+            // A compact view stores the whole keep-list as trellis: a native operand there is
+            // not the view the engine would select.
+            _ if self.compact_width().is_some()
+                && crate::families::qwen4::core::compact_core_shape(&self.cfg, stem).is_some() => Err(format!(
+                "{stem}: CORE_VIEW={} stores this Qwen4 MoE keep-list projection as K{} trellis; found {}",
+                self.core_view.name(), self.compact_width().unwrap_or_default(), describe(operand))),
             // Unscaled E4M3 table shards with one BF16 scale, and the integer hash parameters.
             Component::MappedTable => require(
                 operand.is_plain(&[Encoding::E4m3, Encoding::Bf16]) || matches!(operand.encoding, Encoding::Int { .. }),
