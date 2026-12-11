@@ -467,3 +467,27 @@ fn mc_routed_owners_bind_128_decode_rows_on_a16() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// Spark placement by format: the K4 packages take Spark ranks at 1, 2 or 4 (#614,
+/// spark_tests), while the K2/K3 packages (MCG/MUL1 K2 and the FITQ SyAv t2/t3 package whose
+/// SM121 kernels exist, #630) are refused by name until their Spark layouts exist.
+#[test]
+fn mc_spark_placement_takes_k4_and_refuses_k2_k3_until_their_layouts_exist() -> anyhow::Result<()> {
+    for quant in &QUANTS {
+        let dir = snapshot(quant.codebook, quant.bits);
+        let input = PlanInput::open(dir.path())?;
+        for ranks in [1usize, 2, 4] {
+            let options = PlanOptions { placement: crate::plan::ExpertPlacement::Sparks { ranks }, ..Default::default() };
+            let report = input.plan(&options)?;
+            let refusal = report.hints.iter().find(|hint| hint.what.contains("no Spark layouts yet"));
+            if quant.bits == 4 {
+                assert!(refusal.is_none(), "{} K4 {ranks} Sparks: {:?}", quant.codebook, report.hints);
+                continue;
+            }
+            assert!(!report.placement_supported && refusal.is_some_and(|hint|
+                hint.what.starts_with(&format!("{} TP{ranks}:", quant.package)) && hint.what.contains("#630")),
+                "{} K{} {ranks} Sparks: {:?}", quant.codebook, quant.bits, report.hints);
+        }
+    }
+    Ok(())
+}

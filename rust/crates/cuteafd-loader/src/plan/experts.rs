@@ -127,6 +127,8 @@ pub enum SparkRecipeRefusal {
     UnevenFitq { package: String, world: usize },
     #[error("{package} TP{world} splits the intermediate unevenly, which needs compact EXL3 storage; Qwen4 MoE Spark layouts have none, so use a Spark count that divides the H128 units evenly (1, 2 or 4)")]
     UnevenWorld { package: String, world: usize },
+    #[error("{package} TP{world}: Qwen4 MoE K2/K3 EXL3 experts have no Spark layouts yet (#630); the packager builds their even-world SM121 exports, but every routed layer stays on the RTX coordinators (--spark-ranks 0). The K4 packages run on 1, 2 or 4 Sparks (#614)")]
+    Qwen4MoeK23Spark { package: String, world: usize },
 }
 
 /// Typed Spark recipe of a unit-major package (`qwen4moe:fp8`): each rank stores the
@@ -380,6 +382,11 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
     // this package, even at matching widths.
     if key == crate::placement::families::qwen4::moe_experts::PACKAGE {
         return Err(SparkRecipeRefusal::MissingPackage { package: key.into(), world });
+    }
+    // Qwen4 MoE MC K2/K3 packages (MCG/MUL1 K2, FITQ SyAv t2/t3) have Spark exports but no
+    // Spark layouts yet (#630); the K4 packages take the even worlds below (#614).
+    if family == "qwen4moe" && format.starts_with("exl3-k23") {
+        return Err(SparkRecipeRefusal::Qwen4MoeK23Spark { package: key.into(), world });
     }
     let native = matches!(family, "v41" | "dsv4f" | "dsv4p");
     // MC-FITQ routed experts ship one t4/t6 package per geometry: exl3-glmf-k46-fitq (GLM Flash)
@@ -1031,8 +1038,16 @@ mod tests {
             }
         }
         // The K4 experts ship on the two-tier K4/K5 package (MCG or MUL1) or the FITQ t4/t6 one.
-        for wrong in ["qwen4moe:exl3-k34", "qwen4moe:exl3-k4", "qwen4moe:exl3-k45-fitq", "qwen4moe:exl3-k23-fitq"] {
+        for wrong in ["qwen4moe:exl3-k34", "qwen4moe:exl3-k4", "qwen4moe:exl3-k45-fitq"] {
             assert!(matches!(spark_recipe(wrong, 512, 2), Err(SparkRecipeRefusal::UnknownPackage(_))), "{wrong}");
+        }
+        // The K2/K3 packages have no Spark layouts yet (#630): refused by name at every world.
+        for k23 in ["qwen4moe:exl3-k23", "qwen4moe:exl3-k23-mul1", "qwen4moe:exl3-k23-fitq"] {
+            assert!(spark_worlds(k23, 512).is_empty(), "{k23}");
+            for world in [1, 2, 4] {
+                assert!(matches!(spark_recipe(k23, 512, world), Err(SparkRecipeRefusal::Qwen4MoeK23Spark { .. })),
+                    "{k23} TP{world}");
+            }
         }
     }
 

@@ -158,6 +158,13 @@ FITQ WS A8 exports (#629). Core views (original, k8-compact, k6-compact) and RTX
 [FITQ-K3](../../examples/configs/qwen4-35b-a3b-fitq-k3-mc-min.config) /
 [max](../../examples/configs/qwen4-35b-a3b-fitq-k3-mc-max.config)).
 
+The K2/K3 experts run on the RTX cards only. The packager builds Spark (SM121)
+exports of the K2/K3 packages when asked for explicit profiles; FITQ SyAv t2/t3
+takes the same even worlds as FITQ t4/t6 (TP1, TP2, TP4), since FITQ has no
+compact storage. The planner and the WIP build scope refuse Spark ranks for the
+K2/K3 packages by name until their Spark layouts exist (#630); the K4 packages
+take them (#614).
+
 ## Changelog
 
 | Engine version | Date | Change | Published benchmarks |
