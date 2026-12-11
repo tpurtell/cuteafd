@@ -1565,15 +1565,17 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
             anyhow::bail!("unsupported --decode-rows={rows} for qwen3_5 (supported up to 64)");
         }
     }
-    if family == "minimax_m3" && args.kv.minimax.bms().is_some() {
-        if let Some(rows) = args.decode_rows.as_option().filter(|&rows| rows > 64) {
-            return Err(cuteafd_core::BmsError::DecodeRows(rows as usize).into());
-        }
+    if family == "minimax_m3" {
+        crate::families::minimax_m3::validate_bms_decode_rows(
+            args.kv.minimax,
+            args.decode_rows.as_option(),
+        )?;
     }
-    if family == "mimo_v2" && args.kv.mimo.full.bms_layout().is_some() {
-        if let Some(rows) = args.decode_rows.as_option().filter(|&rows| rows > 64) {
-            anyhow::bail!("unsupported --decode-rows={rows} for mimo_v2 (supported up to 64)");
-        }
+    if family == "mimo_v2" {
+        crate::families::mimo_v2::validate_bms_decode_rows(
+            args.kv.mimo.full,
+            args.decode_rows.as_option(),
+        )?;
     }
     if args.resolve_settings_only && matches!(family, "hy4_flash" | "hy4") {
         family_config = cuteafd_loader::plan::checkpoint::CheckpointView::select_config(
@@ -7934,13 +7936,29 @@ mod tests {
             run_settings_only(minimax_dir.path(), &["--speculator", "dspark"], cfg)
                 .unwrap_or_else(|e| panic!("minimax dspark {cfg:?}: {e:#}"));
         }
-        // MiniMax-M3 i4mr refuses DECODE_ROWS > 64, i8:i4mr, and DRAFT_KV_CACHE=i4m|i4mr.
-        let wide_minimax = run_settings_only(
+        // MiniMax-M3 i4mr refuses DECODE_ROWS > 64, i8:i4mr, and DRAFT_KV_CACHE=i4m|i4mr;
+        // non-BMS fp8 still allows DECODE_ROWS=128.
+        for rows in ["65", "128"] {
+            let wide_minimax = run_settings_only(
+                minimax_dir.path(),
+                &["--speculator", "off"],
+                &["GQA_KV_CACHE=i4mr", &format!("DECODE_ROWS={rows}")],
+            ).unwrap_err();
+            assert_eq!(
+                wide_minimax.downcast_ref::<cuteafd_core::BmsError>(),
+                Some(&cuteafd_core::BmsError::DecodeRows(rows.parse().unwrap())),
+                "{wide_minimax:#}",
+            );
+            assert!(
+                format!("{wide_minimax:#}").contains(&format!("BMS KV pages need DECODE_ROWS of at most 64 (got {rows})")),
+                "{wide_minimax:#}",
+            );
+        }
+        run_settings_only(
             minimax_dir.path(),
-            &["--speculator", "off"],
-            &["GQA_KV_CACHE=i4mr", "DECODE_ROWS=128"],
-        ).unwrap_err();
-        assert!(format!("{wide_minimax:#}").contains("BMS KV pages need DECODE_ROWS of at most 64 (got 128)"), "{wide_minimax:#}");
+            &["--speculator", "dspark"],
+            &["GQA_KV_CACHE=fp8", "DECODE_ROWS=128", "CONCURRENCY=16"],
+        ).unwrap();
         let bad_minimax_split = run_settings_only(
             minimax_dir.path(),
             &["--speculator", "off"],
@@ -7977,12 +7995,22 @@ mod tests {
                     && format!("{bad_mimo_i4mr:#}").contains("192-dim keys"),
                 "{label} i4mr must fail closed as Unsupported: {bad_mimo_i4mr:#}",
             );
-            let wide_mimo = run_settings_only(
-                dir.path(),
-                &["--speculator", "off"],
-                &["GQA_KV_CACHE=i8:i4mr", "DECODE_ROWS=128"],
-            ).unwrap_err();
-            assert!(format!("{wide_mimo:#}").contains("supported up to 64"), "{label} DECODE_ROWS=128: {wide_mimo:#}");
+            for rows in ["65", "128"] {
+                let wide_mimo = run_settings_only(
+                    dir.path(),
+                    &["--speculator", "off"],
+                    &["GQA_KV_CACHE=i8:i4mr", &format!("DECODE_ROWS={rows}")],
+                ).unwrap_err();
+                assert_eq!(
+                    wide_mimo.downcast_ref::<cuteafd_core::BmsError>(),
+                    Some(&cuteafd_core::BmsError::DecodeRows(rows.parse().unwrap())),
+                    "{label} DECODE_ROWS={rows}: {wide_mimo:#}",
+                );
+                assert!(
+                    format!("{wide_mimo:#}").contains(&format!("BMS KV pages need DECODE_ROWS of at most 64 (got {rows})")),
+                    "{label} DECODE_ROWS={rows}: {wide_mimo:#}",
+                );
+            }
             for key in ["SWA_KV_CACHE", "DRAFT_KV_CACHE"] {
                 for bad in ["i4m", "i4mr"] {
                     assert!(
