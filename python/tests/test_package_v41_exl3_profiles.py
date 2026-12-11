@@ -1766,6 +1766,9 @@ class PackageProfileTests(unittest.TestCase):
             # FITQ SyAv t2/t3 (#619): Qwen4 MoE only.
             package.check_codebook('qwen4moe', 'fitq', [2, 3], role)
         self.assertTrue(package.fitq_syav('fitq', [3, 2]))
+        self.assertEqual([package.fitq_syav_route_block('qwen4moe', c, 'coordinator') for c in (1, 128, 256, 1024, 4096)],
+                         [8, 8, 8, 64, 64])
+        self.assertEqual(package.fitq_syav_route_block('qwen4moe', 4096, 'spark'), 8)
         self.assertFalse(package.fitq_syav('fitq', [4, 6]) or package.fitq_syav('mcg', [2, 3]))
         for geometry, bits in (('qwen4moe', [4, 5]), ('qwen4moe', [2, 4]), ('qwen4moe', [3, 4]), ('glmf', [2, 3])):
             with self.subTest(geometry=geometry, bits=bits):
@@ -1820,6 +1823,12 @@ class PackageProfileTests(unittest.TestCase):
                                      for v in manifest['variants']))
                 self.assertFalse(any(c.kwargs.get(key) for c in calls
                                      for key in ('wire_input', 'compact_weights', 'row_addresses', 'activations')))
+                if codebook == 'fitq':
+                    # Measured cooperative SyAv route blocks: 8 rows through m256, 64 from m1024 up.
+                    self.assertEqual({c.args[3]: c.kwargs.get('route_block', 8) for c in calls},
+                                     {c: 64 if c >= 1024 else 8 for c in capacities})
+                    self.assertEqual({v['capacity']: v.get('route_block', 8) for v in manifest['variants']},
+                                     {c: 64 if c >= 1024 else 8 for c in capacities})
                 self.assertEqual(package.verify(out).get('codebook', 'mcg'), codebook)
 
     def test_fitq_syav_builds_check_the_pin_and_verify_refuses_warp_specialized_exports(self):
