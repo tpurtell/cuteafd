@@ -26,7 +26,7 @@ class PackageContract(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             with self.assertRaisesRegex(ValueError,"diagnostic"):
                 q.expected_source_identity(Path(d),{"diagnostic_only":True},panel)
-            with self.assertRaisesRegex(ValueError,"missing/unsafe"):
+            with self.assertRaisesRegex(ValueError,"exclusive native F32"):
                 q.expected_source_identity(Path(d),{"diagnostic_only":False},panel)
 
     def test_missing_sparse_cast_and_payload_refused(self):

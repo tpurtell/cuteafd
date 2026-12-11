@@ -65,7 +65,10 @@ def validate_layer(root, index, length, *, record=False):
     for i in range(length - FIRST):
         if not np.isfinite(arrays["attention"][i]).all():
             raise ValueError("nonfinite native attention output")
-        measured = cutoff(arrays["scores"][i], arrays["indices"][i], FIRST+i)
+        try:
+            measured = cutoff(arrays["scores"][i], arrays["indices"][i], FIRST+i)
+        except ValueError as exc:
+            raise ValueError(f"native sparse layer {index}, position {FIRST+i}: {exc}") from exc
         if record:
             arrays["cutoffs"][i] = measured
         elif not np.array_equal(arrays["cutoffs"][i], measured):

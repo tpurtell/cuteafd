@@ -1344,6 +1344,8 @@ def main(argv=None):
     out.parent.mkdir(parents=True, exist_ok=True)
     if hosted:
         probe.seal(a.qwen4_moe_hosted_evidence, manifest, a.snapshot)
+        with (a.qwen4_moe_hosted_evidence/"legacy-context.json").open("xb") as receipt:
+            receipt.write(canonical(legacy_input_doc) + b"\n")
     with out.open("xb") as output:
         output.write(canonical(manifest) + b"\n")
     count = len(manifest["windows"])

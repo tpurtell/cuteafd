@@ -1593,6 +1593,17 @@ fn qwen4_native_qualification(qualification: &Value, manifest: &Value) -> Result
         && proof["metric_spec"] == QWEN4_METRIC_SPEC
         && proof["limits"] == json!({"argmax_disagreements":0,"kl_max":1e-6,"relative_logit_l2_max":1e-4})
         && qwen4_native_same_length(&proof["same_length_replay"])
+        && proof["same_length_replay"]["set_sha256"] == manifest["set_sha256"]
+        && proof["same_length_replay"]["arithmetic_path_sha256"] == source["arithmetic_path_sha256"]
+        && proof["same_length_replay"]["source_pin_sha256"] == proof["longest_window_fit"]["source_pin_sha256"]
+        && qwen4_sha256(&proof["same_length_replay"]["router_l22_sha256"])
+        && proof["cross_length_agreement"]["archive_source"] == "2397092089010313f2837a68d13721fc440573af"
+        && proof["cross_length_agreement"]["archive_packet_sha256"] == "9dde522166dbb1bf48fbdf6c252ce4aa8664bf4850115b60e72fe1db004447a0"
+        && proof["cross_length_agreement"]["archive_runner_sha256"] == "01dc6cefc47a3602e95d31c9b3f1600c978e8e3f3eade26de9b6d8533308a1fe"
+        && proof["cross_length_agreement"]["metric_runtime"]["rounding"] == "nearest-even"
+        && qwen4_sha256(&proof["cross_length_agreement"]["metric_runtime"]["libm_sha256"])
+        && qwen4_sha256(&proof["cross_length_agreement"]["metric_runtime"]["numpy_core_sha256"])
+        && proof["cross_length_agreement"]["metric_runtime"]["metric_source_sha256"] == source["native_execution_sources"]["native_metrics.py"]
         && qwen4_native_cross_length(&proof["cross_length_agreement"]),
         "invalid native F32 proof, canary or archived cross-length evidence");
     let windows = proof["windows"].as_object().context("missing native window receipts")?;

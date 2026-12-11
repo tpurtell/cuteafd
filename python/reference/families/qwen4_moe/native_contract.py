@@ -203,6 +203,9 @@ def validate_proof(meta,panel,identity):
     fit=p["longest_window_fit"]
     validate_fit(fit,panel,source,p["windows"][fit["window_id"]]["logits_sha256"])
     replay=p["same_length_replay"]
+    if (any(replay.get(k) != v for k,v in canary_binding(panel, source).items())
+            or not sources.digest_is_sha256(replay.get("router_l22_sha256"))):
+        raise ValueError("production canary source/panel differs")
     hashes=replay["layer_hidden_sha256"]
     if (any(replay.get(k)!=v for k,v in {"schema":"cuteafd.qwen4_moe.native-same-length/1","passed":True,
             "finite":True,"rows":511,"input_length":512,"head_rows":512,"vocab":nm.VOCAB,"hidden_sha256":nm.SHORT_HIDDEN,
@@ -236,7 +239,12 @@ def validate_proof(meta,panel,identity):
     return nm.VOCAB
 
 
-def reopen_canary(golden):
+def canary_binding(panel, source):
+    return {"set_sha256":panel["set_sha256"], "arithmetic_path_sha256":source["arithmetic_path_sha256"],
+            "source_pin_sha256":digest(source)}
+
+
+def reopen_canary(golden,panel,source):
     canary=json.loads(nm.checked_file(golden, "native-canary/replay.json").read_bytes())
     hidden=nm.checked_file(golden,"native-canary/hidden.bin")
     if hidden.stat().st_size!=512*8192*4 or sources.sha256(hidden)!=nm.SHORT_HIDDEN:
@@ -246,6 +254,7 @@ def reopen_canary(golden):
         raise ValueError("native canary raw size differs")
     arr=np.memmap(raw,mode="r",dtype="<f4",shape=(511,nm.VOCAB))
     verified=nm.verify_canary(golden/"evidence/native-archive",canary["hidden_sha256"],canary["layer_hidden_sha256"],arr)
+    verified.update(canary_binding(panel,source))
     verified["router_l22_sha256"] = sources.sha256(nm.checked_file(golden, "native-canary/natural-routes-l22.json"))
     if canary!=verified:
         raise ValueError("raw native S512 replay differs")
@@ -262,7 +271,7 @@ def verify_raw(root,meta,panel,inventory=None):
         raise ValueError("raw native cross-length recomputation differs")
     def load(relative):
         return json.loads(nm.checked_file(golden,relative).read_bytes())
-    if reopen_canary(golden) != proof["same_length_replay"]:
+    if reopen_canary(golden,panel,meta["source_pin"]) != proof["same_length_replay"]:
         raise ValueError("native canary differs from qualification")
     for key,path in (("longest_window_fit","fit"),("cast_trace","cast"),("native_sparse_qsa","sparse")):
         if load("native-fit/"+path+".json")!=proof[key]:

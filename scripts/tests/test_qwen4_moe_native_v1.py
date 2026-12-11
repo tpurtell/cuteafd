@@ -98,6 +98,7 @@ class NativeV1(unittest.TestCase):
             self.nm.normalized_kl(math.nextafter(-1e-12,-math.inf))
         r=dict(finite=True,argmax_disagreements=0,kl=1e-6,relative_logit_l2=1e-4)
         self.assertTrue(self.nm.bounded(r))
+        self.assertFalse(self.nm.bounded({**r,"kl":-0.0}))
         for key in ("kl","relative_logit_l2"):
             self.assertFalse(self.nm.bounded({**r,key:math.nextafter(r[key],math.inf)}))
         self.assertFalse(self.nm.bounded({**r,"argmax_disagreements":1}))

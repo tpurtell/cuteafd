@@ -94,7 +94,7 @@ def stage_seal(root,panel):
     return sources.sha256(out)
 
 
-def save_canary(golden,archive,hidden,hashes,logits):
+def save_canary(golden,archive,hidden,hashes,logits,panel,source):
     folder=golden/"native-canary"
     folder.mkdir(exist_ok=True)
     for name,value in (("hidden.bin",hidden.detach().cpu().contiguous().numpy()),("logits.bin",logits)):
@@ -112,6 +112,7 @@ def save_canary(golden,archive,hidden,hashes,logits):
                    "layer_hidden_sha256":hashes, "logits_sha256":sources.sha256(folder/"logits.bin"),
                    "error":str(exc)})
         raise
+    proof.update(contract.canary_binding(panel,source))
     proof["router_l22_sha256"] = sources.sha256(nm.checked_file(folder, "natural-routes-l22.json"))
     write_json(folder/"replay.json",proof)
     return proof
@@ -197,7 +198,15 @@ def batch(family,panel,windows,golden,source,mode,trace=None):
         print(f"native {mode} block {index+1}/40 completed",flush=True)
     lm.wait_for_tensors(family,family.outer_tensors("final"),0)
     vocab,width=family.config.vocab_size,family.config.hidden_size
-    lm.admit_reference_memory(torch.cuda,6*vocab*width + 4*length*vocab + family.state_bytes(length))
+    scored = max(len(w["tokens"]) - w["score_from"] for w in windows)
+    # The F32 abs + two bool tiles can overlap the projection. The separate
+    # host copy overlaps the projection but starts after all finite scans.
+    head_owners = {"weight_load_bytes":6*vocab*width, "device_logits_bytes":4*length*vocab,
+                   "decoder_state_bytes":family.state_bytes(length), "finite_tile_bytes":6*min(32,length)*vocab,
+                   "scored_host_bytes":4*scored*vocab}
+    live_head = (head_owners["weight_load_bytes"] + head_owners["device_logits_bytes"]
+                 + head_owners["decoder_state_bytes"] + max(head_owners["finite_tile_bytes"], head_owners["scored_host_bytes"]))
+    lm.admit_reference_memory(torch.cuda,live_head)
     head_tick=time.monotonic()
     written_seconds = 0.0
     family.load_final()
@@ -209,7 +218,7 @@ def batch(family,panel,windows,golden,source,mode,trace=None):
             logits=native_head(family,hidden,w["score_from"])
             write_tick = time.monotonic()
             if mode=="canary":
-                canary=save_canary(golden,golden/"evidence/native-archive",hidden,state.latest["checks"],logits)
+                canary=save_canary(golden,golden/"evidence/native-archive",hidden,state.latest["checks"],logits,panel,source)
             else:
                 entry=write_scored_logits(golden,w,logits)
                 write_json(golden/entry["path"]/"meta.json",entry)
@@ -220,7 +229,7 @@ def batch(family,panel,windows,golden,source,mode,trace=None):
         family.release_final()
     return entries,canary,finish_sparse,{"head_seconds":time.monotonic()-head_tick, "write_seconds":written_seconds,
               "forward_layer_seconds":sum(row["seconds"] for row in state.latest["seconds_per_layer"]),
-              "peak_sampled_psi_avg10":pressure_peaks,
+              "peak_sampled_psi_avg10":pressure_peaks,"head_admission":head_owners,
               "peak_allocated_bytes":torch.cuda.max_memory_allocated(),"peak_reserved_bytes":torch.cuda.max_memory_reserved(),
               "peak_rss_bytes":resource.getrusage(resource.RUSAGE_SELF).ru_maxrss*1024,
               "min_mem_available_kib":min(min_available,available_kib())},state.latest["seconds_per_layer"]
@@ -297,7 +306,7 @@ def run_locked(args,family,panel,source,gates,started):
     # before a separately approved full-panel resume can use it.
     canary_dir = golden / "native-canary"
     if canary_dir.exists():
-        replay = contract.reopen_canary(golden)
+        replay = contract.reopen_canary(golden,panel,source)
     else:
         canary_dir.mkdir()
         _,replay,_,_,_=batch(family,panel,[anchor],golden,source,"canary")

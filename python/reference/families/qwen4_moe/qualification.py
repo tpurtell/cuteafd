@@ -13,7 +13,7 @@ import math
 from pathlib import Path
 
 from fidelity_split import standard_half, standard_layout
-from fidelity_windows import canonical, validate_set, validate_qualification
+from fidelity_windows import canonical, validate_set
 from . import sources
 
 PROVIDER = "families.qwen4_moe.qualification"
@@ -449,55 +449,22 @@ def expected_source_identity(root, meta, panel, inventory=None):
         raise ValueError("diagnostic Qwen4 MoE artifact cannot be packaged")
     if has_legacy_pilot(meta):
         raise ValueError("mixed legacy Qwen4 MoE qualification metadata")
-    if meta.get("geometry") == "qwen4-native-f32-v1" or "native_f32_qualification" in meta:
-        from . import native_contract
-        expected, gates, runtime = native_contract.inputs(root, panel, inventory=inventory)
-        if (meta.get("source_pin") != expected or meta.get("root_arithmetic") != native_contract.ROOT_ARITHMETIC
-                or meta.get("source_identity_provider") != PROVIDER or meta.get("gates") != gates
-                or meta.get("snapshot_identity") != IDENTITY or meta.get("arithmetic") != gates["arithmetic"]
-                or meta.get("attention") != "eager" or meta.get("mtp") is not False or meta.get("use_cache") is not False
-                or meta.get("platform", {}).get("capability") != [12,1] or not meta.get("platform",{}).get("gpu")):
-            raise ValueError("native Qwen4 scoring source, arithmetic or platform differs")
-        platform_path,_ = evidence_file(root/"golden","platform.json",inventory,root=root)
-        platform = json.loads(platform_path.read_bytes())
-        if (platform.get("schema") != "cuteafd.fidelity.platform/1" or platform.get("compute_capability") != [12,1]
-                or platform.get("image") != runtime["image"] or platform.get("image_sha256") != runtime["image_sha256"]
-                or platform.get("tokenizers_record_sha256") != runtime["package_records_sha256"]["tokenizers"]
-                or any(meta.get(k) != runtime["runtime_versions"][k] for k in ("torch","transformers","tokenizers"))):
-            raise ValueError("native Qwen4 runtime differs from original locked vendor")
-        native_contract.verify_raw(root,meta,panel,inventory)
-        return expected
-    expected, gates, runtime_lock = stage2_evidence(root, panel, inventory)
-    if meta.get("source_pin") != expected:
-        raise ValueError("Qwen4 MoE source pin differs from audited source/evidence")
-    if (meta.get("gates") != gates or meta.get("diagnostic_only") is not False
-            or meta.get("source_identity_provider") != PROVIDER or meta.get("root_arithmetic") != sources.ROOT_ARITHMETIC
-            or meta.get("snapshot_identity") != IDENTITY or meta.get("geometry","tiled") != "tiled"
-            or meta.get("arithmetic") != gates["arithmetic"] or meta.get("transformers") != sources.TRANSFORMERS_VERSION
-            or meta.get("mtp") is not False or meta.get("use_cache") is not False or meta.get("attention") != "eager"
-            or not meta.get("platform",{}).get("gpu")):
-        raise ValueError("diagnostic-only or incomplete Qwen4 MoE qualification")
-    # Existing raw prefix validator checks actual byte equality separately.
-    validate_qualification(meta.get("prefix_qualification"),panel,IDENTITY)
-    official = meta.get("official_forward",{})
-    forward, _ = evidence_file(root/"golden","official-forward.json",inventory,root=root)
-    if json.loads(forward.read_bytes()) != official:
-        raise ValueError("raw independent untiled forward receipt differs")
-    if (official.get("schema") != "cuteafd.layer-major.official-forward/1"
-            or official.get("passed") is not True or not .99 <= official.get("top1",0) <= 1.0
-            or not 0 <= official.get("kl",float("inf")) <= 1e-4
-            or not 0 <= official.get("relative_logit_l2",float("inf")) <= .01
-            or [r.get("layer") for r in official.get("layers",[])] != list(range(40))):
-        raise ValueError("missing full untiled official-forward gate")
-    runtime, _ = evidence_file(root/"golden","platform.json",inventory,root=root)
-    platform = json.loads(runtime.read_bytes())
-    if (platform.get("schema") != "cuteafd.fidelity.platform/1"
-            or platform.get("image") != runtime_lock["image"]
-            or platform.get("image_sha256") != runtime_lock["image_sha256"]
-            or platform.get("compute_capability") != meta["platform"].get("capability")
-            or platform.get("compute_capability") != gates["probe_compute_capability"]
-            or platform.get("tokenizers_record_sha256") != runtime_lock["package_records_sha256"]["tokenizers"]
-            or meta.get("torch") != runtime_lock["runtime_versions"]["torch"]
-            or meta.get("tokenizers") != runtime_lock["runtime_versions"]["tokenizers"]):
-        raise ValueError("actual GPU platform differs from reviewed runtime")
+    if meta.get("geometry") != "qwen4-native-f32-v1" or "native_f32_qualification" not in meta:
+        raise ValueError("Qwen4 package requires the exclusive native F32 qualification")
+    from . import native_contract
+    expected, gates, runtime = native_contract.inputs(root, panel, inventory=inventory)
+    if (meta.get("source_pin") != expected or meta.get("root_arithmetic") != native_contract.ROOT_ARITHMETIC
+            or meta.get("source_identity_provider") != PROVIDER or meta.get("gates") != gates
+            or meta.get("snapshot_identity") != IDENTITY or meta.get("arithmetic") != gates["arithmetic"]
+            or meta.get("attention") != "eager" or meta.get("mtp") is not False or meta.get("use_cache") is not False
+            or meta.get("platform", {}).get("capability") != [12,1] or not meta.get("platform",{}).get("gpu")):
+        raise ValueError("native Qwen4 scoring source, arithmetic or platform differs")
+    platform_path,_ = evidence_file(root/"golden","platform.json",inventory,root=root)
+    platform = json.loads(platform_path.read_bytes())
+    if (platform.get("schema") != "cuteafd.fidelity.platform/1" or platform.get("compute_capability") != [12,1]
+            or platform.get("image") != runtime["image"] or platform.get("image_sha256") != runtime["image_sha256"]
+            or platform.get("tokenizers_record_sha256") != runtime["package_records_sha256"]["tokenizers"]
+            or any(meta.get(k) != runtime["runtime_versions"][k] for k in ("torch","transformers","tokenizers"))):
+        raise ValueError("native Qwen4 runtime differs from original locked vendor")
+    native_contract.verify_raw(root,meta,panel,inventory)
     return expected

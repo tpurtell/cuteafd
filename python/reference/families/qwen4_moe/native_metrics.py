@@ -113,8 +113,10 @@ def metrics(reference, candidate):
 
 
 def bounded(result):
-    return (result["finite"] is True and result["argmax_disagreements"] == 0 and 0 <= result["kl"] <= LIMITS["kl_max"]
-            and 0 <= result["relative_logit_l2"] <= LIMITS["relative_logit_l2_max"])
+    return (result["finite"] is True and type(result["argmax_disagreements"]) is int
+            and result["argmax_disagreements"] == 0 and all(
+                math.isfinite(result[key]) and math.copysign(1., result[key]) > 0 and result[key] <= limit
+                for key, limit in (("kl", LIMITS["kl_max"]), ("relative_logit_l2", LIMITS["relative_logit_l2_max"]))))
 
 
 def metric_runtime():
