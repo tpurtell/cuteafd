@@ -86,7 +86,42 @@ def section_stem(family: str, suffix: str) -> str | None:
     return None
 
 
-def _twin_factory(name: str, factory):
+def compile_expert_input_quant_live():
+    """The ``*_live`` twin of ``export_b12x_muse_aot.compile_expert_input_quant_aot``: the
+    same FP8 K32 Spark wire quantizer with the trailing ``live_rows_ptr`` operand. Kept
+    here, not as a parameter of the exact compiler, so the exact export sources (and the
+    placement inputs keyed on them) stay unchanged."""
+    _bootstrap_pinned_sparkinfer()
+    _aot_path()
+    from b12x.integration.cuteafd._common import AotProgram, Operand, Scalar
+    from b12x.integration.cuteafd._live_rows import with_live_rows
+    from b12x._lib.quant.mxfp8_rows import compile_mxfp8_rows_quant_aot
+    import torch
+    from export_b12x_muse_aot import EXPERT_WIDTH as h
+
+    compiled = compile_mxfp8_rows_quant_aot(size_k=h, expected_m=80, amax_floor=1e-4, wire_rows=True,
+                                            live_rows=True)
+    operands = with_live_rows((
+        Operand("source_ptr", torch.bfloat16, f"[rows,{h}]"),
+        Operand("values_ptr", torch.uint32, f"[rows,{(h + h // 32) // 4}] (u8 [rows,{h + h // 32}])", "out"),
+        Operand("scale_rows_ptr", torch.uint8, "values_ptr + H", "out"),
+        Operand("scale_mma_ptr", torch.uint8, "unused", "in")), True)
+    return AotProgram(
+        name="muse_expert_input_quant_live", compiled=compiled, operands=operands,
+        scalars=(Scalar("m"), Scalar("grid_x")),
+        geometry={"hidden": h, "row_bytes": h + h // 32, "expected_m": 80, "amax_floor": 1e-4,
+                  "exact_row_cap": 2**31 - 1, "live_rows": True},
+        doc=compile_expert_input_quant_live.__doc__,
+    )
+
+
+# Exact compilers without a ``live_rows`` parameter, by section stem: their twin compiler.
+LIVE_COMPILERS = {"expert_input_quant": compile_expert_input_quant_live}
+
+
+def _twin_factory(name: str, factory, stem: str | None = None):
+    if stem in LIVE_COMPILERS:
+        return LIVE_COMPILERS[stem]
     if not isinstance(factory, partial):
         return partial(factory, live_rows=True)
     if "live_rows" in factory.keywords:
@@ -107,7 +142,7 @@ def muse_live_twins(work) -> list:
             continue
         existing.add(twin)
         out.append((family, twin[1], op, {**params, "live_rows": True},
-                    _twin_factory(f"{family}_{suffix}", factory)))
+                    _twin_factory(f"{family}_{suffix}", factory, section_stem(family, suffix))))
     return out
 
 

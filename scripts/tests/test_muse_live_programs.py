@@ -55,6 +55,32 @@ def test_twin_stems_are_the_runtime_section_stems(muse):
     assert live.POINTWISE | set(live.PER_HEADS) == _rust_section_stems()
 
 
+def test_expert_input_quant_twin_is_the_exact_wire_plus_the_live_pointer(muse, monkeypatch):
+    """The live wire quantizer mirrors the exact one: same compile arguments and operands plus
+    ``live_rows``, named for the twin, with ``live_rows`` in its geometry."""
+    live, exporter_module = muse
+    calls = []
+    common = types.ModuleType("b12x.integration.cuteafd._common")
+    common.AotProgram = lambda **kw: kw
+    common.Operand = lambda *args: args
+    common.Scalar = lambda name: name
+    live_rows = types.ModuleType("b12x.integration.cuteafd._live_rows")
+    live_rows.with_live_rows = lambda operands, on: (*operands, "live_rows_ptr") if on else operands
+    quant = types.ModuleType("b12x._lib.quant.mxfp8_rows")
+    quant.compile_mxfp8_rows_quant_aot = lambda **kw: calls.append(kw) or "compiled"
+    torch = types.ModuleType("torch")
+    torch.bfloat16, torch.uint32, torch.uint8 = "bf16", "u32", "u8"
+    for module in (common, live_rows, quant, torch):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(live, "_bootstrap_pinned_sparkinfer", lambda: None)
+    exact = exporter_module.compile_expert_input_quant_aot()
+    twin = live.compile_expert_input_quant_live()
+    assert calls == [{**calls[0]}, {**calls[0], "live_rows": True}] and "live_rows" not in calls[0]
+    assert twin["name"] == exact["name"] + "_live" and twin["scalars"] == exact["scalars"]
+    assert twin["operands"] == (*exact["operands"], "live_rows_ptr")
+    assert twin["geometry"] == {**exact["geometry"], "live_rows": True}
+
+
 @pytest.mark.parametrize("p3c_k3_kv", [False, True])
 def test_section_twins_follow_the_exact_programs(muse, p3c_k3_kv):
     live, exporter_module = muse
@@ -66,6 +92,10 @@ def test_section_twins_follow_the_exact_programs(muse, p3c_k3_kv):
     for family, suffix, op, params, factory in twins:
         exact_op, exact_params, exact_factory = exact[(family, suffix.removesuffix("_live"))]
         assert op == exact_op and params == {**exact_params, "live_rows": True}, suffix
+        if suffix == "expert_input_quant_live":
+            # The exact compiler takes no live_rows (the exact export sources stay unchanged).
+            assert factory is live.compile_expert_input_quant_live
+            continue
         assert isinstance(factory, partial) and factory.keywords.get("live_rows") is True, suffix
         if isinstance(exact_factory, partial):
             assert factory.func is exact_factory.func and factory.args == exact_factory.args
