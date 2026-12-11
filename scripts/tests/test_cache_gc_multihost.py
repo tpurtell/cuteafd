@@ -9138,3 +9138,64 @@ def test_pytest_is_an_interpreter_only_in_command_position(tmp_path):
         kit.write_text(f'#!/usr/bin/env bash\n{funcs}\n{call}\n', encoding='utf-8')
         t, _p, f = mh._extract_wip_tokens_and_paths_from_job(f'bash {kit}', str(wd), roots, tracked_files_cache={})
         assert f == [] and ('pyt606' in t) == scanned, (funcs, call, t, f)
+
+
+def test_subshell_bindings_and_scratch_vars_do_not_leak_out(tmp_path):
+    """Review #1932 (1): assignments and mktemp scratch markers inside `( ... )` end at its `)`;
+    the bindings saved at the open are the ones before the opening subcommand's assignments.
+    `X=$( ... )` still assigns X in the enclosing shell (unknown, or scratch for mktemp)."""
+    wd, roots = _kit606(tmp_path)
+    for name, body in (('a', 'docker exec cuteafd-coordinator-wip-sub606a true\n'), ('b', 'echo decoy\n')):
+        (wd / name).mkdir()
+        (wd / name / 'run.sh').write_text(body, encoding='utf-8')
+
+    def scan(body: str) -> tuple[list, list]:
+        kit = wd / 'kit.sh'
+        kit.write_text('#!/usr/bin/env bash\n' + body, encoding='utf-8')
+        t, _p, f = mh._extract_wip_tokens_and_paths_from_job(f'bash {kit}', str(wd), roots, tracked_files_cache={})
+        return t, f
+
+    t, f = scan(f'D={wd}/a\n( D={wd}/b; cd "$D" && ./run.sh )\n"$D/run.sh"\n')
+    assert f == [] and 'sub606a' in t, (t, f)
+    t, f = scan(f'D={wd}/a\n( D={wd}/b\n  true\n)\n"$D/run.sh"\n')
+    assert f == [] and 'sub606a' in t, (t, f)
+    # A scratch var made inside the subshell is not scratch afterwards.
+    _t, f = scan('( T=$(mktemp -d); true )\n"$T/gen.sh"\n')
+    assert [x['reason'] for x in f] == ['unresolved_relative'], f
+    # X=$( ... ) spanning subcommands assigns X out here: unknown, never the old value.
+    _t, f = scan(f'D={wd}/b\nD=$(cd "$Q" && pwd)\n"$D/run.sh"\n')
+    assert [x['reason'] for x in f] == ['unresolved_relative'], f
+    # ... or scratch, for mktemp.
+    _t, f = scan('T=$(mktemp -d "$X" || exit 1)\n"$T/gen.sh"\n')
+    assert f == [], f
+
+
+def test_a_script_run_twice_is_scanned_per_invocation_context(tmp_path):
+    """Review #1932 (2): `driver.sh A; driver.sh B` with "$1/worker.sh" scans both workers; the
+    same script is deduplicated only within one invocation context ($1..$9 bindings and cwd)."""
+    wd, roots = _kit606(tmp_path)
+    for name, body in (('A', 'echo decoy\n'), ('B', 'docker exec cuteafd-coordinator-wip-ctx606 true\n')):
+        (wd / name).mkdir()
+        (wd / name / 'worker.sh').write_text(body, encoding='utf-8')
+    (wd / 'driver.sh').write_text('#!/usr/bin/env bash\nbash "$1/worker.sh"\n', encoding='utf-8')
+    (wd / 'rel.sh').write_text('#!/usr/bin/env bash\n./worker.sh\n', encoding='utf-8')
+    for cmd in (
+        f'bash ./driver.sh {wd}/A; bash ./driver.sh {wd}/B',
+        f'cd {wd}/A && bash {wd}/rel.sh; cd {wd}/B && bash {wd}/rel.sh',
+    ):
+        t, _p, f = mh._extract_wip_tokens_and_paths_from_job(cmd, str(wd), roots, tracked_files_cache={})
+        assert f == [] and 'ctx606' in t, (cmd, t, f)
+
+
+def test_sourced_file_refs_resolve_from_the_callers_cwd_first(tmp_path):
+    """Review #1932 (3): a sourced file runs in the caller's cwd (the workdir when the caller has
+    not cd'd), so `./helper.sh` in it is the workdir's, not the one next to the library."""
+    wd, roots = _kit606(tmp_path)
+    lib = wd / 'lib'
+    lib.mkdir()
+    (lib / 'helper.sh').write_text('echo decoy\n', encoding='utf-8')
+    (lib / 'common.sh').write_text('./helper.sh\n', encoding='utf-8')
+    (wd / 'helper.sh').write_text('docker exec cuteafd-coordinator-wip-cwd606 true\n', encoding='utf-8')
+    (wd / 'kit.sh').write_text(f'#!/usr/bin/env bash\nsource {lib}/common.sh\n', encoding='utf-8')
+    t, _p, f = mh._extract_wip_tokens_and_paths_from_job(f'bash {wd}/kit.sh', str(wd), roots, tracked_files_cache={})
+    assert f == [] and 'cwd606' in t, (t, f)

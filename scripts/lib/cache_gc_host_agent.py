@@ -3652,10 +3652,11 @@ def _strip_group_parens(text: str) -> str:
     return t
 
 
-def _paren_scope_events(text: str) -> tuple[int, int, str | None]:
+def _paren_scope_events(text: str) -> tuple[int, int, str | None, list[str | None]]:
     """Unmatched ``(`` / ``$(`` opens and unmatched ``)`` closes in one shell subcommand (a subshell
-    or command substitution that spans subcommands or lines), plus the text after the innermost
-    unclosed ``$(`` (the command running inside it), if any."""
+    or command substitution that spans subcommands or lines), the text after the innermost
+    unclosed ``$(`` (the command running inside it), if any, and for each unclosed open (outermost
+    first) the variable it is assigned to in the enclosing shell (``X=$(``), else None."""
     stack: list[tuple[str, int, bool]] = []
     closes = 0
     in_sq = False
@@ -3698,7 +3699,14 @@ def _paren_scope_events(text: str) -> tuple[int, int, str | None]:
     tail = None
     if stack and stack[-1][0] == 'cs':
         tail = text[stack[-1][1]:]
-    return len(stack), closes, tail
+    targets: list[str | None] = []
+    for kind, start, _dq in stack:
+        am = _SUBST_ASSIGN_TARGET_RE.search(text, 0, start - 2) if kind == 'cs' else None
+        targets.append(am.group(1) if am is not None else None)
+    return len(stack), closes, tail, targets
+
+
+_SUBST_ASSIGN_TARGET_RE = re.compile(r'(?:^|[\s;(])([A-Za-z_][A-Za-z0-9_]*)\+?=["\']?$')
 
 
 def _shell_script_arg_index(argv: list[str]) -> int | None:
@@ -4028,9 +4036,12 @@ def _extract_wip_tokens_and_paths_from_job(
     if wd_path is not None:
         base_env['PWD'] = str(wd_path)
 
-    candidate_scripts: list[tuple[Path, int, dict[str, str]]] = []
-    seen_scripts: set[Path] = set()
-    seen_inodes: set[tuple[int, int]] = set()
+    # (script, hop, inherited vars, cwd it starts in, invocation context). A script is scanned once
+    # per invocation context (its bound $1..$9 and starting cwd), so `run.sh "$a"` and
+    # `run.sh "$b"` each follow their own "$1/worker.sh".
+    candidate_scripts: list[tuple[Path, int, dict[str, str], Path | None, tuple]] = []
+    seen_scripts: set[tuple[Path, tuple]] = set()
+    seen_inodes: set[tuple[tuple[int, int], tuple]] = set()
     def _resolve_allowed_dir(raw_dir: str, fallback_dir: Path | None, cur_vars: dict[str, str]) -> Path | None:
         d_tok = raw_dir.strip().strip('"\'')
         if not d_tok or d_tok.startswith('-'):
@@ -4157,6 +4168,8 @@ def _extract_wip_tokens_and_paths_from_job(
         p = Path(tok)
         real_p: Path | None = None
         ino_key: tuple[int, int] | None = None
+        start_cwd = cd_dir if isinstance(cd_dir, Path) else None
+        ctx = (tuple(sorted(positional.items())) if positional else (), start_cwd)
         if p.is_absolute():
             # [N3] Lexical allowed-roots check BEFORE any realpath/lstat/is_file!
             lex_p = Path(os.path.normpath(str(p)))
@@ -4174,7 +4187,7 @@ def _extract_wip_tokens_and_paths_from_job(
             if not _is_allowed_script_path(real_p, real_allowed_tuple, agent_brain_roots=agent_brain_roots):
                 fail(str(real_p), 'outside_allowed_roots', f'script outside allowed roots: {real_p}')
                 return True
-            if real_p in seen_scripts:
+            if (real_p, ctx) in seen_scripts:
                 return True
             try:
                 st = os.lstat(real_p)
@@ -4187,11 +4200,11 @@ def _extract_wip_tokens_and_paths_from_job(
                 return True
             # [I2] Resolve BEFORE skip: skip ONLY verified clean git-tracked repo drivers!
             if _is_tracked_repo_driver(real_p, real_allowed_tuple, tracked_cache):
-                seen_scripts.add(real_p)
+                seen_scripts.add((real_p, ctx))
                 return True
             ino_key = (st.st_dev, st.st_ino)
-            if ino_key in seen_inodes:
-                seen_scripts.add(real_p)
+            if (ino_key, ctx) in seen_inodes:
+                seen_scripts.add((real_p, ctx))
                 return True
         else:
             # [N8] After an unresolved `cd`, relative script refs MUST fail closed instead of
@@ -4230,7 +4243,7 @@ def _extract_wip_tokens_and_paths_from_job(
                 if not _is_allowed_script_path(real_cand, real_allowed_tuple, agent_brain_roots=agent_brain_roots):
                     outside_hit = real_cand
                     continue
-                if real_cand in seen_scripts:
+                if (real_cand, ctx) in seen_scripts:
                     return True
                 try:
                     st_cand = os.lstat(real_cand)
@@ -4241,7 +4254,7 @@ def _extract_wip_tokens_and_paths_from_job(
                     continue
                 # [I2] Resolve BEFORE skip: skip ONLY verified clean git-tracked repo drivers!
                 if _is_tracked_repo_driver(real_cand, real_allowed_tuple, tracked_cache):
-                    seen_scripts.add(real_cand)
+                    seen_scripts.add((real_cand, ctx))
                     return True
                 real_p = real_cand
                 ino_key = (st_cand.st_dev, st_cand.st_ino)
@@ -4267,8 +4280,8 @@ def _extract_wip_tokens_and_paths_from_job(
                         f'relative script {tok} not found under {[str(d) for d in search_dirs]}',
                     )
                 return True
-            if ino_key is not None and ino_key in seen_inodes:
-                seen_scripts.add(real_p)
+            if ino_key is not None and (ino_key, ctx) in seen_inodes:
+                seen_scripts.add((real_p, ctx))
                 return True
 
         if hop > max_hops:
@@ -4285,9 +4298,9 @@ def _extract_wip_tokens_and_paths_from_job(
                 f'job exceeds max script scan cap ({max_files} files): {real_p}',
             )
             return True
-        seen_scripts.add(real_p)
+        seen_scripts.add((real_p, ctx))
         if ino_key is not None:
-            seen_inodes.add(ino_key)
+            seen_inodes.add((ino_key, ctx))
         child_inherit = dict(base_env)
         if dir_vars:
             for k, v in dir_vars.items():
@@ -4295,7 +4308,7 @@ def _extract_wip_tokens_and_paths_from_job(
                     child_inherit[k] = v
         if positional:
             child_inherit.update(positional)
-        candidate_scripts.append((real_p, hop, child_inherit))
+        candidate_scripts.append((real_p, hop, child_inherit, start_cwd, ctx))
         return True
 
     def _process_subcommand_tokens(
@@ -4549,9 +4562,11 @@ def _extract_wip_tokens_and_paths_from_job(
                         clean_tok = clean_tok.split('=', 1)[1].strip().strip('"\'')
                 handled_argv_tokens.append(clean_tok)
         noexec_names = {stripped[i].strip().strip('"\'`,;:') for i in noexec_tokens}
+        handled_set = set(handled_argv_tokens)
         for m in _SCRIPT_REF_TOKEN_RE.finditer(raw_subcmd):
             ref_tok = m.group(1)
-            if ref_tok in noexec_names:
+            # Already queued from argv, with its own invocation context ($1..$9 bindings).
+            if ref_tok in noexec_names or ref_tok in handled_set:
                 continue
             if (
                 ref_tok.startswith('/')
@@ -4622,7 +4637,9 @@ def _extract_wip_tokens_and_paths_from_job(
         cur_cd_dir: Path | object | None = initial_cd_dir
         # Directory states saved by `(` subshells / `$(` substitutions (restored at the matching `)`)
         # and by pushd (restored by popd).
-        paren_stack: list[tuple[Path | object | None, str | None]] = []
+        # A `(` subshell / `$(` substitution: (cwd state, bindings, scratch vars, the variable it is
+        # assigned to in this shell) saved at the open and restored at the matching `)`.
+        paren_stack: list[tuple[tuple[Path | object | None, str | None], dict[str, str], set[str], str | None]] = []
         dir_stack: list[tuple[Path | object | None, str | None]] = []
         func_depth = 0
         func_pending = False
@@ -4718,17 +4735,6 @@ def _extract_wip_tokens_and_paths_from_job(
             subcmds_with_ops = _split_shell_subcommands_with_ops(pre_line)
             hd_idx = 0
             for s_idx, (subcmd, trailing_op) in enumerate(subcmds_with_ops):
-                if not subcmd.strip():
-                    continue
-                # Assignments take effect in command order: in `D=/a; "$D/run.sh"; D=/b` the
-                # invocation runs from /a, so later assignments must not be applied yet.
-                subcmd = _update_script_dir_vars_from_line(
-                    subcmd,
-                    cur_vars,
-                    ephemeral_vars,
-                    script_dir=base_dir,
-                )
-                subcmds_with_ops[s_idx] = (subcmd, trailing_op)
                 sub_stripped = subcmd.strip()
                 if not sub_stripped:
                     continue
@@ -4748,9 +4754,26 @@ def _extract_wip_tokens_and_paths_from_job(
                     sub_stripped = _CASE_PATTERN_PREFIX_RE.sub('', sub_stripped, count=1).strip()
                     if not sub_stripped:
                         continue
-                net_opens, net_closes, subst_tail = _paren_scope_events(sub_stripped)
-                for _ in range(net_opens):
-                    paren_stack.append(_save_state())
+                # A subshell opened here starts from the bindings before this subcommand's own
+                # assignments, and none of its assignments or scratch vars survive its `)`.
+                net_opens, net_closes, _tail, open_targets = _paren_scope_events(sub_stripped)
+                if net_opens:
+                    vars_at_open = dict(cur_vars)
+                    scratch_at_open = set(ephemeral_vars)
+                    for target in open_targets:
+                        paren_stack.append((_save_state(), vars_at_open, scratch_at_open, target))
+                # Assignments take effect in command order: in `D=/a; "$D/run.sh"; D=/b` the
+                # invocation runs from /a, so later assignments must not be applied yet.
+                sub_stripped = _update_script_dir_vars_from_line(
+                    sub_stripped,
+                    cur_vars,
+                    ephemeral_vars,
+                    script_dir=base_dir,
+                ).strip()
+                subcmds_with_ops[s_idx] = (sub_stripped, trailing_op)
+                if not sub_stripped:
+                    continue
+                subst_tail = _paren_scope_events(sub_stripped)[2]
                 _process_shell_subcommand(
                     sub_stripped,
                     subst_tail,
@@ -4771,7 +4794,20 @@ def _extract_wip_tokens_and_paths_from_job(
                 )
                 for _ in range(net_closes):
                     if paren_stack:
-                        _restore_state(paren_stack.pop())
+                        state, vars_at_open, scratch_at_open, target = paren_stack.pop()
+                        target_scratch = target is not None and target in ephemeral_vars
+                        cur_vars.clear()
+                        cur_vars.update(vars_at_open)
+                        ephemeral_vars.clear()
+                        ephemeral_vars.update(scratch_at_open)
+                        _restore_state(state)
+                        if target is not None:
+                            # X=$( ... ) assigns X in this shell: mktemp scratch, else unknown.
+                            if target_scratch:
+                                ephemeral_vars.add(target)
+                                cur_vars.pop(target, None)
+                            else:
+                                _forget_shell_var(cur_vars, target)
             if hidden_positional and func_depth == 0 and not func_pending:
                 cur_vars.update(hidden_positional)
                 hidden_positional = {}
@@ -4898,7 +4934,9 @@ def _extract_wip_tokens_and_paths_from_job(
             inherited_dir_vars=cur_vars,
             is_command=False,
             inline_depth=inline_depth + 1,
-            initial_cd_dir=_cd_sentinel(cd_dir) if not isinstance(cd_dir, Path) else cd_dir,
+            # It runs in the caller's shell and cwd (the workdir when the caller has not cd'd);
+            # base_dir (the file's own dir) is only for its self-relative expressions.
+            initial_cd_dir=cd_dir if isinstance(cd_dir, Path) else (_cd_sentinel(cd_dir) or wd_path),
             shared_vars=cur_vars,
         )
         if _SHELL_CD_WORD_RE.search(text):
@@ -5048,7 +5086,7 @@ def _extract_wip_tokens_and_paths_from_job(
 
     idx = 0
     while idx < len(candidate_scripts):
-        script_path, hop, inherited_vars = candidate_scripts[idx]
+        script_path, hop, inherited_vars, start_cwd, ctx = candidate_scripts[idx]
         idx += 1
         is_scratch_script = bool(agent_brain_roots) and _is_agent_scratch_script(script_path, agent_brain_roots)
         text, r_status, r_detail, r_ino = _read_bounded_regular_script(
@@ -5057,7 +5095,7 @@ def _extract_wip_tokens_and_paths_from_job(
             require_same_uid=is_scratch_script,
         )
         if r_ino is not None:
-            seen_inodes.add(r_ino)
+            seen_inodes.add((r_ino, ctx))
         if r_status != 'ok':
             record_failure(str(script_path), r_status, r_detail)
         if not text:
@@ -5068,7 +5106,7 @@ def _extract_wip_tokens_and_paths_from_job(
             _process_python_text(
                 text,
                 base_dir=script_path.parent,
-                cd_dir=None,
+                cd_dir=start_cwd,
                 child_hop=hop + 1,
                 dir_vars=inherited_vars,
                 ephemeral_vars=set(),
@@ -5082,6 +5120,7 @@ def _extract_wip_tokens_and_paths_from_job(
                 inherited_dir_vars=inherited_vars,
                 is_command=False,
                 inline_depth=0,
+                initial_cd_dir=start_cwd,
             )
 
     return tokens, paths, scan_failures
