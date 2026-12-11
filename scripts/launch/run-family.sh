@@ -1515,6 +1515,10 @@ case "$core_view" in
   *) release_die "CORE_VIEW must be original, k8-compact, k6-compact or fp8-compact" ;;
 esac
 detected_family="$(release_config_family "$config" "CORE_VIEW=$core_view")"
+# FAMILY names the build family for a checkpoint whose metadata is not local yet (wip.sh);
+# by launch the metadata is local, so the declared family must be the one it names.
+[[ -z "$(get FAMILY)" || "$(get FAMILY)" == "$detected_family" ]] ||
+  release_die "FAMILY=$(get FAMILY) does not match the checkpoint ($detected_family)"
 [[ -n "$family" ]] || family="$detected_family"
 core_view_args=(--core-view "$core_view")
 serve_core_view_args=()
