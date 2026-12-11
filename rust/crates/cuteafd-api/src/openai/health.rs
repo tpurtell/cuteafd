@@ -32,6 +32,9 @@ pub struct HealthWitness(pub Arc<dyn Fn() -> Option<String> + Send + Sync>);
 impl std::fmt::Debug for HealthWitness {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("HealthWitness") }
 }
+impl Default for HealthWitness {
+    fn default() -> Self { Self(Arc::new(|| None)) }
+}
 impl HealthWitness {
     pub fn reason(&self) -> Option<String> { (self.0)() }
 }

@@ -397,14 +397,16 @@ fn installed_glm_exl3_local_physical_equals_serving() -> Result<()> {
     let devices = [Device { library: &library, id: 0 }, Device { library: &library, id: 1 }];
     let streams = [Stream::new(devices[0])?, Stream::new(devices[1])?];
     let ranks = [0, 1].map(|rank| RankDevice { device: rank as i32, stream: streams[rank].raw });
-    let repo = "wrldsuksgo2mars/GLM-5.3-EXL3-K4-Core-K6";
+    // The retired standalone Core-K6 checkpoint is the MC checkpoint's k6-compact view.
+    let repo = "wrldsuksgo2mars/GLM-5.3-EXL3-K4-MC";
     let metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)
         .with_context(|| format!("required installed PROGRAMS.json missing: {}", manifest.display()))?)?;
     fixture.register_programs(&library, metadata["programs"].as_array().context("installed programs missing")?)?;
     let _ = library.programs()?.with_manifest_value(metadata)?;
-    let snapshot = installed_snapshot(repo, None)?;
-    let cfg = GlmDsaConfig::read(&snapshot)?;
-    let input = plan::PlanInput::open(&snapshot)?;
+    let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(&installed_snapshot(repo, None)?,
+        cuteafd_loader::plan::checkpoint::CoreView::K6Compact)?;
+    let cfg = GlmDsaConfig::from_hf(&view.config()?)?;
+    let input = plan::PlanInput::open_view(&view)?;
     let options = plan::PlanOptions { vision: plan::MediaMode::Off, audio: plan::MediaMode::Off,
         attention_placement: Some(cuteafd_loader::placement::AttentionPlacement::Context),
         layout: Some(plan::layout::LayoutOptions { host_memory: Some((128 << 30, 128 << 30)), rtx_bytes: vec![cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES; 2],

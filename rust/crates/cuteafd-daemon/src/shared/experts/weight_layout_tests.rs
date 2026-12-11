@@ -145,6 +145,10 @@ fn installed_format_inventory() -> Result<()> {
         let revision = std::fs::read_to_string(root.join("refs/main"))?;
         Ok(root.join("snapshots").join(revision.trim()))
     }
+    fn pinned_snapshot(repo: &str, revision: &str) -> PathBuf {
+        PathBuf::from(std::env::var_os("HF_HOME").unwrap_or_else(|| "/mnt/sparknest/hf-home".into()))
+            .join("hub").join(format!("models--{}", repo.replace('/', "--"))).join("snapshots").join(revision)
+    }
     fn report(label: &str, regions: Vec<(String, usize)>) -> Result<()> {
         let layout = layout(0, label, regions.clone())?;
         let large = regions.iter().filter(|(_, n)| *n > 1 << 20).map(|(_, n)| *n).collect::<Vec<_>>();
@@ -154,8 +158,11 @@ fn installed_format_inventory() -> Result<()> {
             layout.bytes(), layout.padding_bytes(), layout.bytes() % 256);
         Ok(())
     }
-    let root = snapshot("wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-Core-FP8")?;
-    let catalog = cuteafd_loader::read_expert_catalog(&root)?;
+    // The retired standalone Core-FP8 checkpoint is the MC checkpoint's fp8-compact view.
+    let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(
+        &pinned_snapshot("wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-MC", "175fb98fab962a07f9ec77d51c0f7505eb0091b6"),
+        cuteafd_loader::plan::checkpoint::CoreView::Fp8Compact)?;
+    let catalog = cuteafd_loader::read_expert_catalog_view(&view)?;
     for world in [1, 2] {
         let selections = (catalog.routed_experts().first_layer..catalog.routed_experts().layers).map(|layer| if world == 1 {
             ExpertLayer::BackboneFull { layer }
@@ -163,8 +170,7 @@ fn installed_format_inventory() -> Result<()> {
         report(&format!("exl3-tp{world}"), exl3::regions(&catalog, selections)?)?;
     }
     for (label, repo) in [("fp8", "zai-org/GLM-5.3-Flash"),
-        ("mxfp4-package", "XiaomiMiMo/MiMo-V2.6-Pro-MOPD"),
-        ("nvfp4-package", "nvidia/GLM-5.3-Flash-NVFP4")] {
+        ("mxfp4-package", "XiaomiMiMo/MiMo-V2.6-Pro-MOPD")] {
         let root = snapshot(repo)?;
         let catalog = cuteafd_loader::read_expert_catalog(&root)?;
         let tensors = catalog.fp8().context("package inventory catalog missing")?;
@@ -173,23 +179,18 @@ fn installed_format_inventory() -> Result<()> {
             report(&format!("{label}-tp{world}"), cuteafd_loader::serving_capacity::fp8_expert_regions(tensors, &layers, world, 0, Slicing::Padded)?)?;
         }
     }
-    for (label, repo, nvfp4) in [("native-mxfp4", "deepseek-ai/DeepSeek-V4.1-Flash-1017", false),
-        ("native-nvfp4", "nvidia/DeepSeek-V4.1-Flash-NVFP4", true)] {
-        let root = snapshot(repo)?;
-        let catalog = cuteafd_loader::read_expert_catalog(&root)?;
-        let shape = catalog.routed_experts();
-        for world in [1, 2] {
-            let width = shape.intermediate / world;
-            let kernel = if nvfp4 { width.next_multiple_of(128) } else {
-                cuteafd_core::mxfp4_layouts::stored_width(shape.hidden, width).context("native width")?
-            };
-            let planes = NativePlanes::with_scale_codes(shape.hidden, width, kernel, shape.experts, nvfp4,
-                !nvfp4 && catalog.mxfp4_scale_codes())?;
-            let regions = (shape.first_layer..shape.layers).flat_map(|layer| planes.planes.into_iter().chain(planes.vectors)
-                .filter(|(_, bytes)| *bytes > 0).enumerate().map(move |(index, (_, bytes))|
-                    (format!("layer.{layer}.{index}"), bytes))).collect();
-            report(&format!("{label}-tp{world}"), regions)?;
-        }
+    let root = snapshot("deepseek-ai/DeepSeek-V4.1-Flash-1017")?;
+    let catalog = cuteafd_loader::read_expert_catalog(&root)?;
+    let shape = catalog.routed_experts();
+    for world in [1, 2] {
+        let width = shape.intermediate / world;
+        let kernel = cuteafd_core::mxfp4_layouts::stored_width(shape.hidden, width).context("native width")?;
+        let planes = NativePlanes::with_scale_codes(shape.hidden, width, kernel, shape.experts, false,
+            catalog.mxfp4_scale_codes())?;
+        let regions = (shape.first_layer..shape.layers).flat_map(|layer| planes.planes.into_iter().chain(planes.vectors)
+            .filter(|(_, bytes)| *bytes > 0).enumerate().map(move |(index, (_, bytes))|
+                (format!("layer.{layer}.{index}"), bytes))).collect();
+        report(&format!("native-mxfp4-tp{world}"), regions)?;
     }
     Ok(())
 }

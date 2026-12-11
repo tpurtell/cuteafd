@@ -2346,6 +2346,8 @@ def test_lease_command_preserves_every_non_dry_run_parser_option(tmp_path: Path)
         "g5_subtests": ["--g5-subtests", "memory-refusal"],
         "g5_target_spark": ["--g5-target-spark", "spark-a"],
         "g5_max_drain_ms": ["--g5-max-drain-ms", "400.0"],
+        "g5_max_inflight_drain_ms": ["--g5-max-inflight-drain-ms", "8000.0"],
+        "g5a_fault_mode": ["--g5a-fault-mode", "dedicated_engram_failover"],
         "g5_occupy_gib": ["--g5-occupy-gib", "72.0"],
         "g5_occupy_safety_floor_gib": ["--g5-occupy-safety-floor-gib", "20.0"],
         "g5_occupy_ttl_s": ["--g5-occupy-ttl-s", "420"],
@@ -3117,6 +3119,7 @@ def test_g5a_mid_burst_kill_evaluation():
     assert parsed["log_drain_ms"] == 142.5
 
     good = {
+        "fault_mode": mod.G5A_MODE_DEDICATED_ENGRAM,
         "kill_executed": True,
         "drain_ms": parsed["log_drain_ms"],
         "hung_requests": 0,
@@ -3752,6 +3755,7 @@ def test_r3_f1_g5a_tracks_non_timeout_failures_and_bounded_hangs(tmp_path: Path)
 
     # Unit-level: evaluate_g5a_mid_burst_kill fails closed on failed_requests or hung_requests.
     base_good = {
+        "fault_mode": mod.G5A_MODE_DEDICATED_ENGRAM,
         "kill_executed": True,
         "drain_ms": 80.0,
         "hung_requests": 0,
@@ -3896,6 +3900,7 @@ def test_r3_f2_g5a_terminal_health_rejects_none_and_requires_explicit_signal(tmp
 
     # Unit-level: terminal_health_recorded=False MUST FAIL even if health_post_kill_unhealthy=True or status=None/503.
     base = {
+        "fault_mode": mod.G5A_MODE_DEDICATED_ENGRAM,
         "kill_executed": True,
         "drain_ms": 60.0,
         "hung_requests": 0,
@@ -7287,6 +7292,7 @@ def test_fix3_g5a_log_capture_before_teardown_health_503_body_and_internal_drain
     # Unit-level evaluate_g5a_mid_burst_kill: explicit coordinator_log_metric passes/fails cleanly against max_drain_ms;
     # informational_fault_span_ms alone (drain_ms=None) or heuristic drain_ms_source fails closed!
     base_eval_receipt = {
+        "fault_mode": mod.G5A_MODE_DEDICATED_ENGRAM,
         "kill_executed": True,
         "coordinator_logs_captured": True,
         "drain_ms": 45.0,
@@ -8048,6 +8054,7 @@ def test_ocr1855_g5a_fail_closed_zero_completions_and_pre_kill_ssh_latency(
 
     # 1. Unit-level F3: completed_requests == 0 with non-empty terminal_aborted_requests MUST FAIL CLOSED.
     zero_completed_receipt = {
+        "fault_mode": mod.G5A_MODE_DEDICATED_ENGRAM,
         "kill_executed": True,
         "coordinator_logs_captured": True,
         "drain_ms": 14.25,
@@ -8084,7 +8091,7 @@ def test_ocr1855_g5a_fail_closed_zero_completions_and_pre_kill_ssh_latency(
         for v in ev_no_term_health["violations"]
     )
 
-    def _make_plan(tag: str) -> Any:
+    def _make_plan(tag: str, *, fault_mode: str = "dedicated_engram_failover") -> Any:
         args = mod.build_parser().parse_args(
             [
                 "--config",
@@ -8095,6 +8102,8 @@ def test_ocr1855_g5a_fail_closed_zero_completions_and_pre_kill_ssh_latency(
                 "g5-fault",
                 "--g5-subtests",
                 "kill",
+                "--g5a-fault-mode",
+                fault_mode,
                 "--g2-prompts",
                 "4",
                 "--max-tokens",
@@ -8575,6 +8584,441 @@ def test_g3_decode_launch_overrides_and_full_shape_draft_warmup_isolation(tmp_pa
     finally:
         mod._run_concurrent_decode_batch = orig_batch_fn
         mod.time.monotonic = orig_monotonic
+
+
+def test_g3_prefill_warmup_matches_timed_max_tokens_and_avoids_captures(tmp_path: Path):
+    """Bug A (#10993): `_run_prefill_cell` must warm dedicated cold prompts at `max_tokens=min(16, plan.max_tokens)`
+    across adjacent 512-token width buckets before `gc_before`, leaving timed prompts cold and capturing zero
+    steady-state CUDA graphs on both arms (while still failing closed if any timed capture occurs)."""
+    mod = load_module()
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+    cfg = _write_topology_config(tmp_path, name="v41-g3-prefill-warm.config", rtx_gpus=1, spark_count=4)
+
+    for g3_mode, extra_flags, cell_name, target_tokens in (
+        ("ab-8k", ["--g3-8k-pairs", "3"], "prefill_8k", 8192),
+        ("ab-32k", ["--g3-32k-pairs", "3"], "prefill_32k", 32768),
+    ):
+        args = mod.build_parser().parse_args(
+            [
+                "--config",
+                str(cfg),
+                "--wip",
+                "agy-570-g3warm",
+                "--stages",
+                "g3-perf",
+                "--g3-perf-mode",
+                g3_mode,
+                *extra_flags,
+                "--g2-prompts",
+                "2",
+                "--max-tokens",
+                "64",
+                "--nonce-seed",
+                f"seed-g3warm-{g3_mode}",
+                "--output-dir",
+                str(tmp_path / f"g3warm-{g3_mode}"),
+            ]
+        )
+        plan = mod.build_qual_plan(args, session_id=f"sess-g3warm-{g3_mode}", env={}, repo_root=fake_repo)
+
+        class _PrefillGraphCaptureSimClient:
+            def __init__(self, *, inject_timed_capture: bool = False) -> None:
+                self.inject_timed_capture = inject_timed_capture
+                self.calls: list[dict[str, Any]] = []
+                self.warmed_buckets: set[tuple[int, int]] = set()
+                self.seen_prompt_hashes: set[str] = set()
+                self.timed_cache_hits = 0
+                self.graph_captures = 0
+                self.in_timed_window = False
+                self._stats_calls = 0
+
+            def wait_ready(self, timeout_s: float = 10.0) -> None:
+                self.warmed_buckets = set()
+                self.seen_prompt_hashes = set()
+                self.graph_captures = 0
+                self.in_timed_window = False
+                self._stats_calls = 0
+
+            def get_model_id(self) -> str:
+                return "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+
+            def chat_completion_greedy(self, *, model: str, messages: Any, max_tokens: int) -> dict[str, Any]:
+                prompt = str(messages[0]["content"])
+                phash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:16]
+                if self.in_timed_window and phash in self.seen_prompt_hashes:
+                    self.timed_cache_hits += 1
+                self.seen_prompt_hashes.add(phash)
+                # Simulate V4.1 index_selection 512-token width bucket capture when decode runs (`max_tokens > 1`).
+                approx_tokens = int(len(prompt) * 0.94 / 4)
+                bucket = ((approx_tokens + 511) // 512) * 512
+                self.calls.append(
+                    {
+                        "in_timed": self.in_timed_window,
+                        "max_tokens": int(max_tokens),
+                        "prompt_sha256": phash,
+                        "approx_tokens": approx_tokens,
+                        "bucket": bucket,
+                    }
+                )
+                if max_tokens > 1:
+                    if (bucket, 1) not in self.warmed_buckets:
+                        self.warmed_buckets.add((bucket, 1))
+                        self.graph_captures += 40
+                    if self.in_timed_window and self.inject_timed_capture:
+                        self.graph_captures += 1
+                return {
+                    "content": f"det-{phash}",
+                    "reasoning_content": "",
+                    "ttft_s": 0.5,
+                    "decode_s": 0.05,
+                    "total_s": 0.55,
+                    "prompt_tokens": approx_tokens,
+                    "completion_tokens": min(int(max_tokens), 16),
+                }
+
+            def get_stats(self) -> dict[str, Any]:
+                self._stats_calls += 1
+                self.in_timed_window = (self._stats_calls % 2) == 1
+                return {"graph_captures": self.graph_captures}
+
+            def get_thermal(self, *, from_s: float | None = None, to_s: float | None = None) -> dict[str, Any]:
+                return {
+                    "now_s": 50.0,
+                    "available": True,
+                    "window": {
+                        "from_s": 40.0,
+                        "to_s": 50.0,
+                        "seconds": 10.0,
+                        "governor_name": "gpu-powerd",
+                        "gpus": [
+                            {
+                                "index": 0,
+                                "uuid": "GPU-G3WARM",
+                                "pci_bus_id": "0000:11:00.0",
+                                "samples": 10,
+                                "covered_s": 10.0,
+                                "interval": {
+                                    "covered_s": 10.0,
+                                    "reason_covered_s": 10.0,
+                                    "throttle_s": {
+                                        "sw_power_cap": 0.0,
+                                        "sw_thermal": 0.0,
+                                        "hw_thermal": 0.0,
+                                        "hw_power_brake": 0.0,
+                                        "any": 0.0,
+                                    },
+                                },
+                                "temperature_c": {"max": 58.0},
+                            }
+                        ],
+                    },
+                }
+
+        def _ok_subproc(cmd, **kwargs):
+            return subprocess.CompletedProcess([str(x) for x in cmd], 0, "ok\n", "")
+
+        client_ok = _PrefillGraphCaptureSimClient(inject_timed_capture=False)
+        res_ok = mod.run_g3_perf_stage(
+            plan, client_ok, mod.TeardownTracker(run_subprocess=_ok_subproc), run_subprocess=_ok_subproc
+        )
+        assert res_ok["verdict"] == "PASS", res_ok
+        cell_ok = res_ok["cells"][cell_name]
+        assert cell_ok["statistics"]["verdict"] == "PASS"
+        assert all(p["baseline_graph_captures_delta"] == 0 for p in cell_ok["pairs"])
+        assert all(p["candidate_graph_captures_delta"] == 0 for p in cell_ok["pairs"])
+        assert client_ok.timed_cache_hits == 0, "warmup must not turn timed cold-prefill prompts into prefix-cache hits"
+
+        warmup_calls = [c for c in client_ok.calls if not c["in_timed"]]
+        timed_calls = [c for c in client_ok.calls if c["in_timed"]]
+        assert warmup_calls and timed_calls
+        assert all(c["max_tokens"] == 16 for c in warmup_calls), f"warmup must use max_tokens=16: {warmup_calls}"
+        assert all(c["max_tokens"] == 16 for c in timed_calls)
+        # Adjacent 512-token width buckets (including the exact target bucket) were warmed before timing.
+        assert len({c["bucket"] for c in warmup_calls[:3]}) >= 2 or target_tokens < 2048
+
+        # Negative check: nonzero timed capture still strictly FAILS CLOSED.
+        client_bad = _PrefillGraphCaptureSimClient(inject_timed_capture=True)
+        res_bad = mod.run_g3_perf_stage(
+            plan, client_bad, mod.TeardownTracker(run_subprocess=_ok_subproc), run_subprocess=_ok_subproc
+        )
+        assert res_bad["verdict"] == "FAIL"
+        assert res_bad["cells"][cell_name]["statistics"]["reason"] == "nonzero_steady_state_graph_captures"
+
+
+def test_g5a_coupled_moe_spark_vs_dedicated_engram_modes_and_strict_gates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Bug B (#11206): G5(a) cleanly distinguishes coupled MoE+Engram Spark kills (`coupled_moe_terminal_drain`)
+    from dedicated Engram-only Spark faults (`dedicated_engram_failover`), enforcing strict drain_ms,
+    zero hangs, zero HTTP 500s, terminal health + /health 503, exact partial/full prefix, and bounded
+    post-kill in-flight drain in BOTH modes."""
+    mod = load_module()
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+    cfg_coupled = _write_topology_config(tmp_path, name="v41-c1-coupled.config", rtx_gpus=1, spark_count=4)
+    cfg_dedicated = tmp_path / "v41-dedicated-engram.config"
+    cfg_dedicated.write_text(
+        cfg_coupled.read_text(encoding="utf-8") + "RTX_EXPERT_LAYERS=40\n",
+        encoding="utf-8",
+    )
+
+    # 1. Plan-level mode resolution (`auto` vs explicit override).
+    def _build_g5a_plan(cfg_path: Path, tag: str, extra: Sequence[str] = ()) -> Any:
+        args = mod.build_parser().parse_args(
+            [
+                "--config",
+                str(cfg_path),
+                "--wip",
+                "agy-570-modes",
+                "--stages",
+                "g5-fault",
+                "--g5-subtests",
+                "kill",
+                "--g2-prompts",
+                "4",
+                "--max-tokens",
+                "64",
+                "--instance",
+                f"inst-modes-{tag}",
+                "--nonce-seed",
+                f"seed-modes-{tag}",
+                "--output-dir",
+                str(tmp_path / f"modes-{tag}"),
+                *extra,
+            ]
+        )
+        return mod.build_qual_plan(args, session_id=f"sess-modes-{tag}", env={}, repo_root=fake_repo)
+
+    plan_coupled = _build_g5a_plan(cfg_coupled, "coupled-auto")
+    assert plan_coupled.g5_fault_plan["g5a_mid_burst_kill"]["fault_mode"] == mod.G5A_MODE_COUPLED_MOE_SPARK
+
+    plan_ded_auto = _build_g5a_plan(cfg_dedicated, "ded-auto")
+    assert plan_ded_auto.g5_fault_plan["g5a_mid_burst_kill"]["fault_mode"] == mod.G5A_MODE_DEDICATED_ENGRAM
+
+    plan_ded_explicit = _build_g5a_plan(
+        cfg_coupled, "ded-explicit", extra=("--g5a-fault-mode", mod.G5A_MODE_DEDICATED_ENGRAM)
+    )
+    assert plan_ded_explicit.g5_fault_plan["g5a_mid_burst_kill"]["fault_mode"] == mod.G5A_MODE_DEDICATED_ENGRAM
+
+    # 2. Unit-level evaluation: coupled MoE+Engram terminal-drain mode.
+    coupled_good = {
+        "fault_mode": mod.G5A_MODE_COUPLED_MOE_SPARK,
+        "kill_executed": True,
+        "coordinator_logs_captured": True,
+        "drain_ms": 18.4,
+        "drain_ms_source": "coordinator_log_metric",
+        "post_kill_inflight_drain_ms": 2045.629,
+        "hung_requests": 0,
+        "failed_requests": [],
+        "terminal_aborted_requests": [
+            "code_cache_0: SSE terminal: serve loop stopped: Spark rank 3 disconnected",
+            "g5a_w1_cold_0: HTTP 503 terminal: scheduler stopped: opening Spark rank 3 session",
+        ],
+        "completed_requests": 0,
+        "local_failover_observed": False,
+        "inflight_exact_ok": True,
+        "terminal_health_recorded": True,
+        "health_post_kill_status": 503,
+    }
+    ev_coupled = mod.evaluate_g5a_mid_burst_kill(coupled_good, max_drain_ms=500.0)
+    assert ev_coupled["verdict"] == "PASS", ev_coupled
+    assert ev_coupled["fault_mode"] == mod.G5A_MODE_COUPLED_MOE_SPARK
+
+    # Coupled mode MUST reject HTTP 500s, hangs, missing/slow drain_ms, bad /health status,
+    # missing/false inflight_exact_ok, missing/slow post_kill_inflight_drain_ms, missing terminal health!
+    coupled_negatives = [
+        ("http500", {**coupled_good, "failed_requests": ["g5a_w1_cold_0: HTTPError: HTTP Error 500"]}, "expected zero failed requests"),
+        ("hung", {**coupled_good, "hung_requests": 1}, "expected zero hung requests"),
+        ("missing_drain", {**coupled_good, "drain_ms": None, "drain_ms_source": "missing"}, "missing #408 server-side drain_ms"),
+        ("slow_drain", {**coupled_good, "drain_ms": 501.0}, "exceeds budget"),
+        ("health_200", {**coupled_good, "health_post_kill_status": 200}, "requires post-kill /health HTTP 503"),
+        ("health_none", {**coupled_good, "health_post_kill_status": None}, "requires post-kill /health HTTP 503"),
+        ("exact_false", {**coupled_good, "inflight_exact_ok": False}, "diverged from exact local oracle"),
+        ("exact_none", {**coupled_good, "inflight_exact_ok": None}, "requires inflight_exact_ok=True"),
+        ("inflight_drain_missing", {**coupled_good, "post_kill_inflight_drain_ms": None}, "missing post_kill_inflight_drain_ms"),
+        ("inflight_drain_slow", {**coupled_good, "post_kill_inflight_drain_ms": 20000.0}, "post-kill in-flight drain"),
+        ("no_term_health", {**coupled_good, "terminal_health_recorded": False}, "health::record_failure not observed"),
+        ("zero_total", {**coupled_good, "completed_requests": 0, "terminal_aborted_requests": []}, "zero completed or cleanly terminal-aborted"),
+    ]
+    for label, rec, needle in coupled_negatives:
+        ev = mod.evaluate_g5a_mid_burst_kill(rec, max_drain_ms=500.0)
+        assert ev["verdict"] == "FAIL", f"coupled negative {label} should FAIL"
+        assert any(needle in v for v in ev["violations"]), f"{label}: {ev['violations']}"
+
+    # 3. Unit-level evaluation: dedicated Engram failover mode still strictly requires completions + local failover
+    #    AND rejects HTTP 500s, hangs, and missing drain_ms!
+    dedicated_good = {
+        "fault_mode": mod.G5A_MODE_DEDICATED_ENGRAM,
+        "kill_executed": True,
+        "coordinator_logs_captured": True,
+        "drain_ms": 14.25,
+        "drain_ms_source": "coordinator_log_metric",
+        "post_kill_inflight_drain_ms": 120.0,
+        "hung_requests": 0,
+        "failed_requests": [],
+        "terminal_aborted_requests": [],
+        "completed_requests": 4,
+        "local_failover_observed": True,
+        "inflight_exact_ok": True,
+        "terminal_health_recorded": True,
+        "health_post_kill_status": 503,
+    }
+    assert mod.evaluate_g5a_mid_burst_kill(dedicated_good, max_drain_ms=500.0)["verdict"] == "PASS"
+    for label, rec in (
+        ("zero_completed", {**dedicated_good, "completed_requests": 0}),
+        ("no_local_failover", {**dedicated_good, "local_failover_observed": False}),
+        ("http500", {**dedicated_good, "failed_requests": ["r0: HTTPError: HTTP Error 500"]}),
+        ("hung", {**dedicated_good, "hung_requests": 1}),
+        ("missing_drain", {**dedicated_good, "drain_ms": None, "drain_ms_source": "missing"}),
+    ):
+        assert mod.evaluate_g5a_mid_burst_kill(rec, max_drain_ms=500.0)["verdict"] == "FAIL", label
+
+    # Missing or unrecognized fault_mode MUST fail closed (never silently fall back).
+    for label, bad_mode_rec in (
+        ("missing_mode", {k: v for k, v in dedicated_good.items() if k != "fault_mode"}),
+        ("empty_mode", {**dedicated_good, "fault_mode": ""}),
+        ("invalid_mode", {**dedicated_good, "fault_mode": "unknown_mode"}),
+    ):
+        ev_bad = mod.evaluate_g5a_mid_burst_kill(bad_mode_rec, max_drain_ms=500.0)
+        assert ev_bad["verdict"] == "FAIL", label
+        assert any("missing or invalid G5(a) fault_mode" in v for v in ev_bad["violations"]), (label, ev_bad)
+
+    # 4. End-to-end `run_g5_fault_stage` in coupled MoE+Engram mode mirroring live Cell 1 hardware:
+    #    0 completed, local_failover=False, partial_prefix_exact on reference prompt, HTTP 503 on post-kill
+    #    staggered wave (ZERO HTTP 500s), RemoteArena `drain_ms=3.450` log -> PASS!
+    monkeypatch.setattr(mod, "G5A_KILL_LEAD_S", 0.02)
+    monkeypatch.setattr(mod, "G5A_WAVE_INTERVAL_S", 0.04)
+    monkeypatch.setattr(mod, "G5A_MAX_STAGGERED_WAVES", 3)
+    monkeypatch.setattr(mod, "G5A_BURST_PROMPT_TOKENS", 256)
+
+    plan_e2e = _build_g5a_plan(cfg_coupled, "coupled-e2e")
+    killed_ev = threading.Event()
+    ref_prompt_text = mod.build_g2_prompts(plan_e2e.g5_fault_plan["g5a_mid_burst_kill"]["arm"]["nonce_seed"], 4)[0][
+        "prompt"
+    ]
+    health_503_body = json.dumps(
+        {"status": "unavailable", "reason": "scheduler stopped: opening Spark rank 3 session: Connection refused"}
+    )
+    coupled_logs = (
+        "2026-12-11T19:42:50.288919Z ERROR cuteafd::shared::api: "
+        "reason=scheduler stopped: opening Spark rank 3 session: Connection refused (os error 111)\n"
+        "2026-12-11T19:42:50.292369Z ERROR cuteafd_transport::remote_arena::engine: "
+        "RemoteArena terminal failure drain complete drain_ms=3.450 quiescent=true "
+        "failed_drain_qps=0 unflushed_markers=0 reason=scheduler stopped: opening Spark rank 3 session\n"
+    )
+
+    class _CoupledCell1Client:
+        def __init__(self, *, inject_http_500: bool = False) -> None:
+            self._calls = 0
+            self._lock = threading.Lock()
+            self._inject_http_500 = inject_http_500
+
+        def wait_ready(self, timeout_s: float = 10.0) -> None:
+            return None
+
+        def get_model_id(self) -> str:
+            return "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+
+        def chat_completion_greedy(self, *, model: str, messages: Any, max_tokens: int) -> dict[str, Any]:
+            text = str(messages[0]["content"])
+            with self._lock:
+                self._calls += 1
+                call_no = self._calls
+            if call_no == 1:
+                return {
+                    "content": "exact coupled answer",
+                    "reasoning_content": "thought 1",
+                    "ttft_s": 0.01,
+                    "decode_s": 0.02,
+                    "completion_tokens": 12,
+                }
+            killed_ev.wait(timeout=2.0)
+            if text == ref_prompt_text:
+                raise mod.SseStreamError(
+                    {
+                        "message": "serve loop stopped: opening Spark rank 3 session: Connection refused",
+                        "type": "native_v41_error",
+                    },
+                    partial_content="exact ",
+                    partial_reasoning="thought 1",
+                )
+            if self._inject_http_500 and call_no >= 5:
+                raise urllib.error.HTTPError(
+                    "http://127.0.0.1/v1/chat/completions",
+                    500,
+                    "Internal Server Error",
+                    {},
+                    io.BytesIO(b'{"error":{"message":"native worker ended without completion"}}'),
+                )
+            raise urllib.error.HTTPError(
+                "http://127.0.0.1/v1/chat/completions",
+                503,
+                "Service Unavailable",
+                {},
+                io.BytesIO(health_503_body.encode("utf-8")),
+            )
+
+        def check_health(self, *, timeout: float = 5.0) -> tuple[int | None, str]:
+            if killed_ev.is_set():
+                return 503, health_503_body
+            return 200, json.dumps({"status": "ok"})
+
+    def _subproc_coupled(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        if cmd_list[0] == "ssh" and "docker kill" in cmd_list[-1]:
+            time.sleep(0.08)
+            killed_ev.set()
+            time.sleep(0.02)
+            return subprocess.CompletedProcess(cmd_list, 0, "killed\n", "")
+        if cmd_list[:2] == ["docker", "logs"]:
+            return subprocess.CompletedProcess(cmd_list, 0, coupled_logs, "")
+        return subprocess.CompletedProcess(cmd_list, 0, "ok\n", "")
+
+    res_pass = mod.run_g5_fault_stage(
+        plan_e2e,
+        _CoupledCell1Client(inject_http_500=False),
+        mod.TeardownTracker(run_subprocess=_subproc_coupled),
+        run_subprocess=_subproc_coupled,
+    )
+    sub_pass = res_pass["subtests"]["g5a_mid_burst_kill"]
+    assert res_pass["verdict"] == "PASS", sub_pass["evaluation"]
+    assert sub_pass["evaluation"]["fault_mode"] == mod.G5A_MODE_COUPLED_MOE_SPARK
+    assert sub_pass["receipt"]["completed_requests"] == 0
+    assert sub_pass["receipt"]["local_failover_observed"] is False
+    assert sub_pass["receipt"]["failed_requests"] == []
+    assert sub_pass["receipt"]["hung_requests"] == 0
+    assert sub_pass["receipt"]["drain_ms"] == 3.45
+    assert sub_pass["receipt"]["inflight_exact_ok"] is True
+    assert sub_pass["receipt"]["health_post_kill_status"] == 503
+    assert len(sub_pass["receipt"]["terminal_aborted_requests"]) >= 4
+
+    # Coupled E2E MUST still FAIL CLOSED if any request gets HTTP 500!
+    killed_ev.clear()
+    res_500 = mod.run_g5_fault_stage(
+        plan_e2e,
+        _CoupledCell1Client(inject_http_500=True),
+        mod.TeardownTracker(run_subprocess=_subproc_coupled),
+        run_subprocess=_subproc_coupled,
+    )
+    assert res_500["verdict"] == "FAIL"
+    assert len(res_500["subtests"]["g5a_mid_burst_kill"]["receipt"]["failed_requests"]) >= 1
+
+    # Stage-level fail-closed regression: omitting `fault_mode` from `g5a_mid_burst_kill` config
+    # MUST NOT invent a default mode in the receipt and MUST fail closed with a mode violation.
+    plan_missing_mode = _build_g5a_plan(cfg_coupled, "coupled-missing-mode")
+    plan_missing_mode.g5_fault_plan["g5a_mid_burst_kill"].pop("fault_mode", None)
+    killed_ev.clear()
+    res_missing = mod.run_g5_fault_stage(
+        plan_missing_mode,
+        _CoupledCell1Client(inject_http_500=False),
+        mod.TeardownTracker(run_subprocess=_subproc_coupled),
+        run_subprocess=_subproc_coupled,
+    )
+    sub_missing = res_missing["subtests"]["g5a_mid_burst_kill"]
+    assert res_missing["verdict"] == "FAIL", sub_missing["evaluation"]
+    assert sub_missing["receipt"]["fault_mode"] is None
+    assert any(
+        "missing or invalid G5(a) fault_mode" in v for v in sub_missing["evaluation"]["violations"]
+    ), sub_missing["evaluation"]
 
 
 def test_harness_has_no_private_hostnames_or_legacy_cache_paths():
