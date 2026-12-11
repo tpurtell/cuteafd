@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import copy
+from collections import Counter
 from contextlib import contextmanager
 import fcntl
 import datetime
@@ -35,6 +36,23 @@ CONTEXT_SCHEMA = "cuteafd.qwen4_moe.hosted-own-text/2"
 CONTEXT_EVIDENCE_SCHEMA = "cuteafd.qwen4_moe.hosted-evidence/3"
 CONTEXT_ROUTE = "openrouter-visible-text-native-local-render-with-public-fixture-context"
 CONTEXT_USAGE = "exact-visible-and-structured-public-fixture-context-only"
+NORMALIZED_POLICY_SCHEMA = "cuteafd.qwen4_moe.hosted-policy/4"
+NORMALIZED_SCHEMA = "cuteafd.qwen4_moe.hosted-own-text/3"
+NORMALIZED_EVIDENCE_SCHEMA = "cuteafd.qwen4_moe.hosted-evidence/4"
+NORMALIZED_ROUTE = "openrouter-visible-text-native-local-render-with-public-fixture-context-and-proved-trailing-whitespace-prefix"
+NORMALIZED_USAGE = "exact-visible-and-structured-public-fixture-context-with-proved-trailing-whitespace-prefix"
+NORMALIZED_EXTENT_MODE = "length-reasoning-prefix-proved-trailing-whitespace-normalization"
+TRIM_RULE = "proved-native-trailing-ascii-layout-prefix"
+TRIM_WHITELIST = (9, 10, 13, 32)
+TRIM_WHITELIST_SHA256 = "899f8d91f6f0d4cc94d434ea46b94aa3d8e46ab4fb6e459bfbbec16236472772"
+TRIM_BOUND = "raw-provider-request-cap-only-nonempty-retained"
+TRIM_FIELDS = ("hosted_trim_rule", "hosted_trim_whitelist_sha256", "hosted_trim_bound")
+
+
+def trim_policy_binding():
+    return {"kind": TRIM_RULE, "allowed_trailing_bytes": list(TRIM_WHITELIST),
+            "tail_bound": TRIM_BOUND}
+
 CONTEXT_FIELDS = ("hosted_fixture_inventory_sha256", "hosted_fixture_adapter_sha256",
                   "hosted_fixture_tool_policy", "hosted_context_turn_limit")
 FIXTURE_TOOL_POLICY = "read-file-list-dir-only-single-call"
@@ -70,7 +88,12 @@ def unique_json(data):
 
 
 def context_policy(policy):
-    return policy.get("schema") == CONTEXT_POLICY_SCHEMA
+    """Shared context contract: every /3 guard also applies to /4."""
+    return policy.get("schema") in (CONTEXT_POLICY_SCHEMA, NORMALIZED_POLICY_SCHEMA)
+
+
+def normalized_policy(policy):
+    return policy.get("schema") == NORMALIZED_POLICY_SCHEMA
 
 
 def fixture_inventory():
@@ -105,25 +128,39 @@ def fixture_identity():
 
 
 def context_arm(arm):
-    return arm.get("generation_identity_schema") == CONTEXT_SCHEMA
+    return arm.get("generation_identity_schema") in (CONTEXT_SCHEMA, NORMALIZED_SCHEMA)
+
+
+def normalized_arm(arm):
+    return arm.get("generation_identity_schema") == NORMALIZED_SCHEMA
 
 
 def _valid_context_arm(arm):
     if not context_arm(arm):
         return (arm.get("generation_identity_schema") == SCHEMA and arm.get("generation_route") == ROUTE
                 and arm.get("hosted_usage_matching") in (STRICT_USAGE, LENGTH_USAGE)
-                and not any(k in arm for k in CONTEXT_FIELDS))
+                and not any(k in arm for k in CONTEXT_FIELDS + TRIM_FIELDS))
     try:
         fixture = fixture_identity()
     except (OSError, ValueError):
         return False
-    return (arm.get("generation_route") == CONTEXT_ROUTE and arm.get("hosted_usage_matching") == CONTEXT_USAGE
-            and tuple(arm.get(k) for k in CONTEXT_FIELDS) ==
+    if normalized_arm(arm):
+        variant = (arm.get("generation_route") == NORMALIZED_ROUTE
+                   and arm.get("hosted_usage_matching") == NORMALIZED_USAGE
+                   and tuple(arm.get(k) for k in TRIM_FIELDS) ==
+                   (TRIM_RULE, TRIM_WHITELIST_SHA256, TRIM_BOUND))
+    else:
+        variant = (arm.get("generation_route") == CONTEXT_ROUTE
+                   and arm.get("hosted_usage_matching") == CONTEXT_USAGE
+                   and not any(k in arm for k in TRIM_FIELDS))
+    return (variant and tuple(arm.get(k) for k in CONTEXT_FIELDS) ==
                 (fixture["inventory_sha256"], fixture["adapter_sha256"], FIXTURE_TOOL_POLICY, 1)
             and type(arm.get("hosted_context_turn_limit")) is int)
 
 
 def evidence_schema(policy):
+    if normalized_policy(policy):
+        return NORMALIZED_EVIDENCE_SCHEMA
     return CONTEXT_EVIDENCE_SCHEMA if context_policy(policy) else EVIDENCE_SCHEMA
 
 
@@ -134,8 +171,10 @@ def validate_policy(policy):
             "max_call_microusd", "approval", "usage_matching"}
     if isinstance(policy, dict) and context_policy(policy):
         keys.add("fixture")
+        if normalized_policy(policy):
+            keys.add("normalization")
     if (not isinstance(policy, dict) or set(policy) != keys
-            or policy["schema"] not in (POLICY_SCHEMA, CONTEXT_POLICY_SCHEMA)
+            or policy["schema"] not in (POLICY_SCHEMA, CONTEXT_POLICY_SCHEMA, NORMALIZED_POLICY_SCHEMA)
             or policy["endpoint"] != ENDPOINT or policy["revision"] != "unknown"
             or policy["precision"] != "unknown"):
         raise ValueError("hosted policy must disclose unknown provider revision/precision")
@@ -146,9 +185,15 @@ def validate_policy(policy):
             r"[a-z0-9][a-z0-9_-]*", policy["provider_slug"]):
         raise ValueError("hosted model/provider slug differs")
     if context_policy(policy):
-        if (policy["usage_matching"] != CONTEXT_USAGE or policy["fixture"] != fixture_identity()
+        expected_usage = NORMALIZED_USAGE if normalized_policy(policy) else CONTEXT_USAGE
+        if (policy["usage_matching"] != expected_usage or policy["fixture"] != fixture_identity()
                 or type(policy["fixture"]["max_context_turns"]) is not int):
             raise ValueError("hosted context policy requires exact public fixture identity")
+        if normalized_policy(policy):
+            norm = policy["normalization"]
+            if (norm != trim_policy_binding() or
+                    any(type(x) is not int for x in norm["allowed_trailing_bytes"])):
+                raise ValueError("hosted normalized policy requires exact trailing ASCII layout binding")
     elif policy["usage_matching"] not in (STRICT_USAGE, LENGTH_USAGE):
         raise ValueError("hosted policy requires exact local usage counts")
     if policy["reasoning"] != {"effort": "high"}:
@@ -171,9 +216,12 @@ def policy_identity(policy):
             "hosted_precision": "unknown"}
     if context_policy(policy):
         f = policy["fixture"]
-        result.update(generation_identity_schema=CONTEXT_SCHEMA, generation_route=CONTEXT_ROUTE,
+        result.update(generation_identity_schema=(NORMALIZED_SCHEMA if normalized_policy(policy) else CONTEXT_SCHEMA),
+                      generation_route=(NORMALIZED_ROUTE if normalized_policy(policy) else CONTEXT_ROUTE),
                       **dict(zip(CONTEXT_FIELDS, (f["inventory_sha256"], f["adapter_sha256"],
                                                  f["tool_policy"], f["max_context_turns"]))))
+        if normalized_policy(policy):
+            result.update(zip(TRIM_FIELDS, (TRIM_RULE, TRIM_WHITELIST_SHA256, TRIM_BOUND)))
     return result
 
 
@@ -201,7 +249,7 @@ def valid_arm(arm):
             and all(isinstance(arm.get(k), str) and arm[k] for k in
                     ("hosted_model", "hosted_provider", "hosted_response_model"))
             and not has_legacy_pilot(arm)
-            and not any(k in arm for k in ("hosted_context_used_count", "hosted_visible_used_count",
+            and not any(k in arm for k in ("hosted_context_used_count", "hosted_visible_used_count", "hosted_trimmed_length_used_count",
                     "generation_identity_sha256", "source_pin", "dtype",
                     "device", "do_sample", "in_request_cache", *Q256_BINDING_FIELDS)))
 
@@ -429,6 +477,81 @@ def _length_reasoning_prefix(tokenizer, encoder, message, usage, request, full, 
                                            mode="length-reasoning-prefix-local-closure")
 
 
+def _normalized_reasoning_prefix(tokenizer, encoder, choice, message, usage, request, full, spans):
+    """Prove raw visible prefix and exact trailing layout-byte deletion.
+
+    Called exclusively for policy/4 when native trim would change reasoning;
+    failure never falls through to the ordinary full-count branch.
+    """
+    raw = message["reasoning_content"]
+    retained = raw.rstrip()
+    details = choice["message"].get("reasoning_details")
+    detail_ok = (details is None or details == [] or
+                 (isinstance(details, list) and len(details) == 1 and isinstance(details[0], dict)
+                  and set(details[0]) == {"type", "text", "format", "index"}
+                  and details[0]["type"] == "reasoning.text" and details[0]["text"] == raw
+                  and details[0]["format"] == "unknown" and type(details[0]["index"]) is int
+                  and details[0]["index"] == 0))
+    if (choice["finish_reason"] != "length" or not raw or not retained or retained == raw
+            or raw.lstrip() != raw or message["content"] or message["tool_calls"]
+            or choice["message"].get("refusal") or not detail_ok
+            or usage["completion_tokens"] != request["max_tokens"]
+            or usage["completion_tokens_details"]["reasoning_tokens"] != usage["completion_tokens"]):
+        raise ValueError("hosted normalized trailing reasoning-prefix geometry differs")
+    trailing = raw[len(retained):]
+    raw_b, retained_b, trailing_b = (s.encode("utf-8", errors="strict") for s in (raw, retained, trailing))
+    if (not trailing_b or raw_b != retained_b + trailing_b
+            or any(byte not in TRIM_WHITELIST for byte in trailing_b)):
+        raise ValueError("hosted normalized trailing bytes are outside ASCII layout whitelist")
+    visible_ids, retained_ids, trailing_ids = (
+        list(tokenizer.tokenize_segment(s, allow_special=False)) for s in (raw, retained, trailing))
+    if (len(visible_ids) != usage["completion_tokens"] or not retained_ids or not trailing_ids
+            or visible_ids != retained_ids + trailing_ids
+            or tokenizer.decode(visible_ids, skip_special_tokens=False) != raw
+            or tokenizer.decode(retained_ids, skip_special_tokens=False) != retained
+            or tokenizer.decode(trailing_ids, skip_special_tokens=False) != trailing):
+        raise ValueError("hosted normalized raw/retained/trailing token prefix proof differs")
+    if len(spans) != 4:
+        raise ValueError("hosted normalized native retained segment geometry differs")
+    data, tokens = spans[0]
+    if (data.tag != "asst/think" or data.allow_special or not data.trainable
+            or data.text != retained or tokens != retained_ids):
+        raise ValueError("hosted normalized native retained segment differs")
+    native = sys.modules[type(encoder).__module__]
+    closure = (("asst/think", native.THINK_C, True),
+               ("asst/role", native.IM_END, True),
+               ("asst/role", "\n", False))
+    suffix_spans = spans[1:]
+    for (segment, suffix_ids), (tag, text, trainable) in zip(suffix_spans, closure):
+        if (segment.tag != tag or segment.text != text or not segment.allow_special
+                or segment.trainable != trainable or not suffix_ids
+                or suffix_ids != list(tokenizer.tokenize_segment(text, allow_special=True))):
+            raise ValueError("hosted normalized pinned native closure differs")
+    suffix = [token for _, segment_ids in suffix_spans for token in segment_ids]
+    if full != retained_ids + suffix:
+        raise ValueError("hosted normalized native retained prefix/closure differs")
+    def piece(data, ids, byte_span, token_span):
+        return {"utf8_bytes": len(data), "bytes_sha256": sha(data),
+                "token_count": len(ids), "ids_sha256": digest(ids),
+                "byte_span": byte_span, "token_span": token_span}
+    extent = _completion_extent(full, retained_ids, suffix_spans, mode=NORMALIZED_EXTENT_MODE)
+    extent.update({
+        "provider_reported_completion_tokens": usage["completion_tokens"],
+        "provider_reported_reasoning_tokens": usage["completion_tokens_details"]["reasoning_tokens"],
+        "requested_max_tokens": request["max_tokens"],
+        "normalization": {
+            "kind": TRIM_RULE, "allowed_trailing_byte_classes_sha256": TRIM_WHITELIST_SHA256,
+            "tail_observed_byte_class_counts_sha256": digest(sorted(Counter(trailing_b).items())),
+            "tail_bound": TRIM_BOUND, "leading_removed_empty": True,
+            "raw": piece(raw_b, visible_ids, [0, len(raw_b)], [0, len(visible_ids)]),
+            "retained": piece(retained_b, retained_ids, [0, len(retained_b)], [0, len(retained_ids)]),
+            "trailing_removed": piece(trailing_b, trailing_ids, [len(retained_b), len(raw_b)],
+                                      [len(retained_ids), len(visible_ids)]),
+        },
+    })
+    return retained_ids, extent, retained
+
+
 def reconstruct(renderer, request, response, policy):
     """Exact local prefix check; label visible data, never template wrappers/tools."""
     validate_request(request, policy)
@@ -465,8 +588,14 @@ def reconstruct(renderer, request, response, policy):
     full = renderer.completion(request, message)
     reasoning_count = len(tokenizer.tokenize_segment(message["reasoning_content"].strip(), allow_special=False))
     usage = response["usage"]
+    # /4 alone permits a proved trailing reasoning trim. Dispatch it before
+    # the ordinary count path, even if removed IDs numerically cancel closure.
+    normalized = normalized_policy(policy)
+    if normalized and message["content"] != message["content"].strip():
+        raise ValueError("hosted normalized policy refuses content trimming")
+    normalize_reasoning = normalized and message["reasoning_content"] != message["reasoning_content"].strip()
     if (usage["prompt_tokens"] != len(prompt)
-            or usage["completion_tokens_details"]["reasoning_tokens"] != reasoning_count):
+            or (not normalize_reasoning and usage["completion_tokens_details"]["reasoning_tokens"] != reasoning_count)):
         raise ValueError("hosted provider/local token usage differs")
     messages = normalized_messages(request["messages"] + [message])
     parts = encoder.encode(messages, tools=request.get("tools"), add_generation_prompt=False,
@@ -495,7 +624,19 @@ def reconstruct(renderer, request, response, policy):
             or choice["message"].get("refusal") or choice["message"].get("reasoning_details")
             and not message["reasoning_content"]):
         raise ValueError("hosted context finish/tool envelope differs")
-    if is_context:
+    if normalize_reasoning:
+        if prompt_crosses_segment:
+            raise ValueError("hosted normalized prompt crosses native segment boundary")
+        generated, extent, retained = _normalized_reasoning_prefix(
+            tokenizer, encoder, choice, message, usage, request, full, spans)
+        if roles[len(prompt):len(prompt)+len(generated)] != ["gen"] * len(generated):
+            raise ValueError("hosted normalized retained visible roles differ")
+        if any(role != "ctx" for role in roles[len(prompt)+len(generated):]):
+            raise ValueError("hosted normalized synthesized closure is not context")
+        # Only the normalized retained message is available for local history;
+        # discarded raw whitespace remains in the immutable raw response.
+        message = {**message, "reasoning_content": retained}
+    elif is_context:
         if prompt_crosses_segment:
             raise ValueError("hosted context prompt crosses native segment boundary")
         _, continuation = context_continuation(renderer, request, message, policy, prompt + full)
@@ -510,7 +651,7 @@ def reconstruct(renderer, request, response, policy):
         extent = _completion_extent(full, full, [], mode=(
             "length-full-native-render-count-match" if choice["finish_reason"] == "length"
             else "full-native-completion"))
-    elif policy["usage_matching"] in (LENGTH_USAGE, CONTEXT_USAGE) and choice["finish_reason"] == "length":
+    elif policy["usage_matching"] in (LENGTH_USAGE, CONTEXT_USAGE, NORMALIZED_USAGE) and choice["finish_reason"] == "length":
         if prompt_crosses_segment:
             raise ValueError("hosted length prompt crosses native segment boundary")
         generated, extent = _length_reasoning_prefix(tokenizer, encoder, message, usage, request, full, spans)
@@ -964,7 +1105,7 @@ def turn_evidence(chat):
     probe, gen = chat["probe"], chat["generation_provenance"]
     keys = ("request_sha256", "raw_response_sha256", "prompt_ids_sha256",
             "generated_ids_sha256", "generated_roles_sha256", "reconstruction_extent")
-    if gen.get("generation_identity_schema") == CONTEXT_SCHEMA:
+    if context_arm(gen):
         keys += ("receipt_status",)
     return {key: gen[key] for key in keys}
 
@@ -1001,6 +1142,9 @@ def validate_receipts(directory, panel, policy, evidence):
         context_count = sum(index[k][5]["mode"] == "structured-tool-context-only" for k in evidence["used"])
         geometry.update(hosted_context_used_count=context_count,
                         hosted_visible_used_count=len(evidence["used"]) - context_count)
+        if normalized_policy(policy):
+            geometry["hosted_trimmed_length_used_count"] = sum(
+                index[k][5]["mode"] == NORMALIZED_EXTENT_MODE for k in evidence["used"])
     return geometry
 
 
@@ -1039,6 +1183,10 @@ def validate_window_receipts(panel, policy, index, used):
                     or t.get("generated_roles_sha256") != digest(mask)
                     or t.get("reconstruction_extent") != reconstruction_extent):
                 raise ValueError("hosted turn IDs/roles differ from replay")
+            if reconstruction_extent["mode"] == NORMALIZED_EXTENT_MODE:
+                if (not normalized_policy(policy) or i != len(turns)-1
+                        or any(r != "gen" for r in mask)):
+                    raise ValueError("hosted normalized receipt must be final visible turn")
             if context_policy(policy):
                 is_context = reconstruction_extent["mode"] == "structured-tool-context-only"
                 if (t.get("receipt_status") != ("context-only" if is_context else "usable")
@@ -1063,15 +1211,27 @@ def validate_window_receipts(panel, policy, index, used):
                     raise ValueError("hosted claimed generated role extent differs")
                 covered |= actual
         last = turns[-1]["request_sha256"]
-        _, _, _, record, raw, reconstruction_extent = index[last]
+        _, retained_ids, retained_mask, record, raw, reconstruction_extent = index[last]
         gen = p.get("generation", {})
+        expected_completion = raw["usage"]["completion_tokens"]
+        if normalized_policy(policy) and reconstruction_extent["mode"] == NORMALIZED_EXTENT_MODE:
+            norm = reconstruction_extent["normalization"]
+            if (reconstruction_extent["provider_reported_completion_tokens"] != expected_completion
+                    or reconstruction_extent["provider_reported_reasoning_tokens"] != raw["usage"]["completion_tokens_details"]["reasoning_tokens"]
+                    or reconstruction_extent["requested_max_tokens"] != expected_completion
+                    or norm["raw"]["token_count"] != expected_completion
+                    or norm["retained"]["token_count"] != len(retained_ids)
+                    or norm["retained"]["ids_sha256"] != digest(retained_ids)
+                    or len(retained_mask) != len(retained_ids) or any(r != "gen" for r in retained_mask)):
+                raise ValueError("hosted normalized final raw/retained count proof differs")
+            expected_completion = len(retained_ids)
         if (covered != claimed or (context_policy(policy) and gen.get("receipt_status") != "usable")
                 or gen.get("request_sha256") != last
                 or gen.get("raw_response_sha256") != record["response_sha256"]
                 or gen.get("provider") != raw["provider"] or gen.get("response_id") != raw["id"]
                 or gen.get("response_model") != raw["model"] or gen.get("usage") != raw["usage"]
                 or gen.get("local_prompt_tokens") != raw["usage"]["prompt_tokens"]
-                or gen.get("local_completion_tokens") != raw["usage"]["completion_tokens"]
+                or gen.get("local_completion_tokens") != expected_completion
                 or gen.get("reconstruction_extent") != reconstruction_extent
                 or gen.get("finish_reason") != raw["choices"][0]["finish_reason"]
                 or gen.get("date") != record["utc"]

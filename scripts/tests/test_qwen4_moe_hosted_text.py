@@ -631,9 +631,19 @@ def tool_context_policy(pol=None):
             "approval": "offline protocol/diagnostic only; no acquisition"}
 
 
+def normalized_context_policy(pol=None):
+    return {**tool_context_policy(pol), "schema":ht.NORMALIZED_POLICY_SCHEMA,
+            "usage_matching":ht.NORMALIZED_USAGE, "normalization":ht.trim_policy_binding()}
+
+
 class HostedContextProtocolTests(unittest.TestCase):
+    normalized = False
+
+    def context_policy(self, pol=None):
+        return normalized_context_policy(pol) if self.normalized else tool_context_policy(pol)
+
     def test_context_schema_fixture_and_read_only_tool_contract(self):
-        pol = tool_context_policy()
+        pol = self.context_policy()
         ht.validate_policy(pol)
         ident, files, _ = ht.fixture_inventory()
         self.assertEqual(pol["fixture"], ident)
@@ -642,8 +652,16 @@ class HostedContextProtocolTests(unittest.TestCase):
                "template_kwargs": {"preserve_thinking": True}}
         self.assertTrue(ht.valid_arm(arm))
         self.assertFalse(gi.valid_arm(arm))
-        self.assertEqual(q.stage2_schema({"generation_arm": arm}), "cuteafd.qwen4_moe.stage2-hosted-evidence/2")
-        self.assertEqual(ht.evidence_schema(pol), ht.CONTEXT_EVIDENCE_SCHEMA)
+        self.assertEqual(q.stage2_schema({"generation_arm": arm}),
+                         "cuteafd.qwen4_moe.stage2-hosted-evidence/3" if self.normalized else
+                         "cuteafd.qwen4_moe.stage2-hosted-evidence/2")
+        self.assertEqual(ht.evidence_schema(pol), ht.NORMALIZED_EVIDENCE_SCHEMA if self.normalized else ht.CONTEXT_EVIDENCE_SCHEMA)
+        if self.normalized:
+            self.assertEqual(arm["generation_identity_schema"],ht.NORMALIZED_SCHEMA)
+            self.assertFalse(ht.valid_arm({**arm,"generation_identity_schema":ht.CONTEXT_SCHEMA}))
+            self.assertEqual(arm["hosted_trim_whitelist_sha256"],ht.digest(list(ht.TRIM_WHITELIST)))
+        else:
+            self.assertFalse(ht.valid_arm({**arm,"generation_identity_schema":ht.NORMALIZED_SCHEMA}))
         self.assertFalse(ht.valid_arm({**arm, "generation_identity_schema": ht.SCHEMA}))
         self.assertFalse(ht.valid_arm({**arm, "hosted_context_turn_limit": True}))
         for key,value in (
@@ -715,7 +733,7 @@ class HostedContextProtocolTests(unittest.TestCase):
         root=Path(__file__).resolve().parents[2]
         spec=ht.importlib.util.spec_from_file_location("context_package_note",root/"scripts/bench/package-reference-only-fidelity.py")
         pack=ht.importlib.util.module_from_spec(spec);spec.loader.exec_module(pack)
-        text=pack.qwen_hosted_text_note(ht.policy_identity(tool_context_policy()))
+        text=pack.qwen_hosted_text_note(ht.policy_identity(self.context_policy()))
         self.assertIn("provider-reported completion count",text)
         self.assertIn("can differ from local envelope length",text)
         self.assertIn("no tool envelope contributes generated rows",text)
@@ -756,7 +774,7 @@ class HostedContextProtocolTests(unittest.TestCase):
             def encode(self,*args,**kwargs):return copy.deepcopy(self.tokenizer.parts)
         Tokenizer.__module__=Qwen4ChatEncoder.__module__=module_name
         native.Qwen4ChatEncoder=Qwen4ChatEncoder
-        pol=tool_context_policy()
+        pol=self.context_policy()
         spec=ht.importlib.util.spec_from_file_location("context_native_fixture",ht.fixture_inventory()[2])
         fixture_adapter=ht.importlib.util.module_from_spec(spec);spec.loader.exec_module(fixture_adapter)
         generic={**body(),"tools":[t for t in fixture_adapter.TOOLS if t["function"]["name"]=="list_dir"],
@@ -894,7 +912,7 @@ class HostedContextProtocolTests(unittest.TestCase):
         spec=ht.importlib.util.spec_from_file_location("context_builder_contract",root/"scripts/bench/fidelity-set.py")
         builder=ht.importlib.util.module_from_spec(spec);spec.loader.exec_module(builder)
         adapter=builder.load_agentic()
-        pol=tool_context_policy()
+        pol=self.context_policy()
         arm={**q.IDENTITY,**ht.policy_identity(pol),"text_source":"api","endpoint":ht.ENDPOINT,
              "model_id":pol["model_id"],"wire_order":"request","template_kwargs":{"preserve_thinking":True}}
         self.assertTrue(ht.valid_arm(arm))
@@ -1016,7 +1034,7 @@ class HostedContextProtocolTests(unittest.TestCase):
         self.assertEqual((len(probe.calls),len(probe.continuations)),(1,0))
 
     def test_context_ledger_binds_successor_and_stops(self):
-        pol = {**tool_context_policy(), "max_requests": 4, "max_total_completion_tokens": 4096,
+        pol = {**self.context_policy(), "max_requests": 4, "max_total_completion_tokens": 4096,
                "max_total_prompt_tokens": 80000, "max_total_microusd": 40}
         req = ht.resolved_request(body(), pol)
         following = ht.resolved_request({**body(), "messages": [{"role":"user", "content":"second"}]}, pol)
@@ -1051,7 +1069,7 @@ class HostedContextProtocolTests(unittest.TestCase):
                 ht.validate_ledger([rejected],pol,None,requested=True,next_request=following)
 
     def test_cost_and_ledger_replay_refusals(self):
-        pol={**tool_context_policy(),"max_total_microusd":10}
+        pol={**self.context_policy(),"max_total_microusd":10}
         raw=response()
         missing=copy.deepcopy(raw);missing["usage"].pop("cost")
         with self.assertRaisesRegex(ValueError,"^hosted response lacks accounted cost$"):
@@ -1085,7 +1103,7 @@ class HostedContextProtocolTests(unittest.TestCase):
                 ht.validate_ledger([row(forged,0,1)],pol,None)
 
     def test_context_opening_and_transport_cannot_bypass_receipt_sequence(self):
-        pol=tool_context_policy()
+        pol=self.context_policy()
         ren=type("Renderer",(),{"identity":{},"prompt":lambda self,b:[1]*20})()
         req=ht.resolved_request(body(),pol)
         forged={**body(),"messages":body()["messages"]+[{"role":"assistant","content":"unbound"},
@@ -1115,7 +1133,7 @@ class HostedContextProtocolTests(unittest.TestCase):
     def test_context_seal_requires_all_successful_receipts_and_exact_used_index(self):
         """Real receipt/ledger/window seal checks, with only tokenizer/render IO stubbed."""
         import checkpoint_tokenizer
-        pol={**tool_context_policy(),"max_requests":4,"max_total_completion_tokens":4096,
+        pol={**self.context_policy(),"max_requests":4,"max_total_completion_tokens":4096,
              "max_total_prompt_tokens":80000,"max_total_microusd":40}
         arm={**q.IDENTITY,**ht.policy_identity(pol),"text_source":"api","endpoint":ht.ENDPOINT,
              "model_id":pol["model_id"],"wire_order":"request","template_kwargs":{"preserve_thinking":True}}
@@ -1166,7 +1184,7 @@ class HostedContextProtocolTests(unittest.TestCase):
         panel={"set_sha256":"protocol-only","generation_arm":arm,"windows":[{
             "id":"abstract","block":"A","tokens":p1+g1,"roles":["ctx"]*6+["gen"],"score_from":2,
             "provenance":{"engine":"api","turns":turns,"scored_end_turn":2,"scored_generated":1,"generation":gen}}]}
-        evidence={"schema":ht.CONTEXT_EVIDENCE_SCHEMA,"policy_sha256":ht.digest(pol),
+        evidence={"schema":ht.evidence_schema(pol),"policy_sha256":ht.digest(pol),
                   "set_sha256":panel["set_sha256"],"records":rows,
                   "used":sorted(t["request_sha256"] for t in turns)}
         def reconstruct_stub(renderer,request,raw,policy):
@@ -1192,6 +1210,10 @@ class HostedContextProtocolTests(unittest.TestCase):
                 geometry=ht.validate_receipts(temp,panel,pol,evidence)
                 self.assertEqual((geometry["hosted_receipt_count"],geometry["hosted_used_count"],
                                   geometry["hosted_context_used_count"],geometry["hosted_visible_used_count"]),(2,2,1,1))
+                if self.normalized:
+                    self.assertEqual(geometry["hosted_trimmed_length_used_count"],0)
+                else:
+                    self.assertNotIn("hosted_trimmed_length_used_count",geometry)
                 # Extra usable index is deliberately not claimed by the window; removing
                 # the completeness guard alone would accept both this and a terminal reject.
                 for why,invalid in (
@@ -1209,7 +1231,7 @@ class HostedContextProtocolTests(unittest.TestCase):
 
     def test_context_window_cannot_create_generated_rows_or_reuse_receipts(self):
         # Abstract protocol extents; not a fidelity panel/reference.
-        pol = tool_context_policy()
+        pol = self.context_policy()
         p0,g0,m0 = [1,2],[3,4],["ctx","ctx"]
         p1,g1,m1 = [1,2,3,4,5],[6,7],["ctx","gen"]
         r0,r1 = ht.resolved_request(body(),pol), ht.resolved_request(
@@ -1334,7 +1356,7 @@ class HostedContextProtocolTests(unittest.TestCase):
         req, raw = ht.decode_record(receipt, old)
         with self.assertRaisesRegex(ValueError,"provider/local token usage differs"):
             ht.reconstruct(renderer,req,raw,old)
-        pol = tool_context_policy(old)
+        pol = self.context_policy(old)
         ht.validate_context_opening(req,pol)
         # Never rebind the paid receipt: direct isolated reconstruction
         # diagnostic only, with no ledger record/seal/new receipt.
@@ -1373,6 +1395,337 @@ class HostedContextProtocolTests(unittest.TestCase):
             bad=copy.deepcopy(raw); mutate(bad)
             with self.subTest(reason=why), self.assertRaisesRegex(ValueError,why):
                 ht.reconstruct(renderer,req,bad,pol)
+
+
+class HostedNormalizedContextProtocolTests(HostedContextProtocolTests):
+    """Every /3 shared context test also runs against exact /4 policy."""
+    normalized = True
+
+
+class HostedNormalizedTrimTests(unittest.TestCase):
+    """Always-run protocol geometry tests, never model/reference data."""
+
+    def test_normalized_schema_binding_and_cross_policy_records(self):
+        old=tool_context_policy()
+        pol=normalized_context_policy()
+        ht.validate_policy(pol)
+        self.assertEqual(ht.digest(list(ht.TRIM_WHITELIST)),ht.TRIM_WHITELIST_SHA256)
+        self.assertNotEqual(ht.digest(old),ht.digest(pol))
+        for norm in ({**ht.trim_policy_binding(),"allowed_trailing_bytes":[9.0,10,13,32]},
+                     {**ht.trim_policy_binding(),"allowed_trailing_bytes":[32,9,10,13]},
+                     {**ht.trim_policy_binding(),"allowed_trailing_bytes":[9,10,13,32,160]},
+                     {**ht.trim_policy_binding(),"tail_bound":"arbitrary"}, {},
+                     {**ht.trim_policy_binding(),"unknown":True}):
+            with self.subTest(norm=norm), self.assertRaisesRegex(ValueError,
+                    "^hosted normalized policy requires exact trailing ASCII layout binding$"):
+                ht.validate_policy({**pol,"normalization":norm})
+        for bad in ({**old,"normalization":ht.trim_policy_binding()},
+                    {k:v for k,v in pol.items() if k!="normalization"},
+                    {**pol,"usage_matching":ht.CONTEXT_USAGE}):
+            with self.assertRaises(ValueError):ht.validate_policy(bad)
+        arm={**q.IDENTITY,**ht.policy_identity(pol),"text_source":"api","endpoint":ht.ENDPOINT,
+             "model_id":pol["model_id"],"wire_order":"request","template_kwargs":{"preserve_thinking":True}}
+        self.assertTrue(ht.valid_arm(arm))
+        self.assertEqual(q.stage2_schema({"generation_arm":arm}),"cuteafd.qwen4_moe.stage2-hosted-evidence/3")
+        for key in (*ht.TRIM_FIELDS,"generation_route","hosted_usage_matching","generation_identity_schema"):
+            with self.subTest(key=key):
+                self.assertFalse(ht.valid_arm({**arm,key:"different"}))
+        self.assertFalse(ht.valid_arm({**arm,"hosted_trimmed_length_used_count":0}))
+        old_arm={**arm,**ht.policy_identity(old)}
+        self.assertFalse(ht.valid_arm(old_arm)) # mixed old arm and new fields
+        for left,right in ((old,pol),(pol,old),(policy(),pol),(pol,policy())):
+            req=ht.resolved_request(body(),left)
+            rec=record(req,response(),left)
+            with self.assertRaisesRegex(ValueError,"^hosted record binding differs$"):
+                ht.decode_record(rec,right)
+        root=Path(__file__).resolve().parents[2]
+        spec=ht.importlib.util.spec_from_file_location("normalized_package_note",root/"scripts/bench/package-reference-only-fidelity.py")
+        pack=ht.importlib.util.module_from_spec(spec);spec.loader.exec_module(pack)
+        note=pack.qwen_hosted_text_note(ht.policy_identity(pol))
+        self.assertIn("raw untrimmed visible reasoning/completion counts",note)
+        self.assertIn("Discarded trailing ASCII layout whitespace",note)
+        self.assertNotIn("raw untrimmed visible reasoning/completion counts",pack.qwen_hosted_text_note(ht.policy_identity(old)))
+
+    @unittest.skipUnless(os.getenv("QWEN4_MOE_TEST_HOSTED_TRIM_REJECTED_RECEIPT") and os.getenv("QWEN4_MOE_TEST_SNAPSHOT"),
+                         "actual private B02 diagnostic optional")
+    def test_actual_saved_trim_diagnostic_without_rebinding(self):
+        from checkpoint_tokenizer import load_tokenizer
+        snapshot = Path(os.environ["QWEN4_MOE_TEST_SNAPSHOT"])
+        sources.verify_metadata(snapshot)
+        renderer = ChatRenderer(load_tokenizer(snapshot, chat=True))
+        cache = Path(os.environ["QWEN4_MOE_TEST_HOSTED_TRIM_REJECTED_RECEIPT"])
+        old = ht.read_json(cache/"policy.json")
+        record = ht.read_json(cache/"c2f97938bfb6bea23b64187342404e141b3e48e0f4099cfb90626dd986520f03.response.json")
+        self.assertEqual(record["response_sha256"],"6cb9d38da8f11121e6ba193263ddfb12981efa0ec7ceb703c7456d323bed1fd5")
+        self.assertEqual(ht.digest(old),"f20ecc3d90eb8003b8e660111841b3e55bdfd97f5405a4dc033cad389a5e9f11")
+        req, raw = ht.decode_record(record, old)
+        with self.assertRaisesRegex(ValueError,"provider/local token usage"):
+            ht.reconstruct(renderer,req,raw,old)
+        pol = normalized_context_policy(old)
+        with self.assertRaisesRegex(ValueError,"record binding differs"):
+            ht.decode_record(record,pol)
+        # Diagnostic on original raw objects only; no receipt creation or
+        # reclassification, no attempt/cache or paid authority under /4.
+        p, ids, roles, msg, finish, proof = ht.reconstruct(renderer,req,raw,pol)
+        self.assertEqual((len(p),len(ids),finish),(12432,1022,"length"))
+        self.assertTrue(all(r=="gen" for r in roles))
+        self.assertEqual(proof["mode"],ht.NORMALIZED_EXTENT_MODE)
+        self.assertEqual(proof["provider_reported_completion_tokens"],1024)
+        self.assertEqual(proof["full_local_completion_tokens"],1025)
+        self.assertEqual(proof["synthesized_suffix_tokens"],3)
+        norm=proof["normalization"]
+        for key, count, nbytes, byte_sha, id_sha, bspan, tspan in [
+            ("raw",1024,4213,"2edbdc31052e9c956d31dec81c90843f874c5dd31894d83d9d6022fbba2ce903",
+             "31687ef7d9a784cbd0cb108bc9410a764f0928847274636a530a5faa51e46e30",[0,4213],[0,1024]),
+            ("retained",1022,4205,"5ff6b0c3ca340e7e5e7c52de9b77d28bc8b1957320eb28fa9a898085517eb930",
+             "7c420668f2251f343d3db082f3a1115ac472c369b26df257acc692cca4bfab3f",[0,4205],[0,1022]),
+            ("trailing_removed",2,8,"f5fb82ddf33e5d20e50a4ee41c076cda10aa8710d931dc4508ee58100b2d7a92",
+             "f33e914da53a14d43560b4cc4dbea341c7521715f7ec0927a749c3677f86a76e",[4205,4213],[1022,1024]),
+        ]:
+            self.assertEqual(norm[key],{"token_count":count,"utf8_bytes":nbytes,"bytes_sha256":byte_sha,
+                                        "ids_sha256":id_sha,"byte_span":bspan,"token_span":tspan})
+        self.assertEqual(norm["tail_observed_byte_class_counts_sha256"],"afa903016225bd9f49c43e9514e02cd31d92f7e8cc9c4f237a6c7502128234ea")
+        self.assertEqual(ht.digest(ids),norm["retained"]["ids_sha256"])
+        self.assertEqual(ht.sha(msg["reasoning_content"].encode()),norm["retained"]["bytes_sha256"])
+        for mutate in (
+            lambda r:r["choices"][0].update(finish_reason="stop"),
+            lambda r:r["usage"].update(completion_tokens=1022),
+            lambda r:r["usage"]["completion_tokens_details"].update(reasoning_tokens=1022),
+            lambda r:r["choices"][0]["message"]["reasoning_details"][0].update(index=True),
+        ):
+            bad=copy.deepcopy(raw); mutate(bad)
+            with self.assertRaises(ValueError):
+                ht.reconstruct(renderer,req,bad,pol)
+
+    def test_real_normalized_prefix_collision_whitelist_and_mode_exclusivity(self):
+        """Drive the real reconstruct path, including native segment and role proof."""
+        module_name="_normalized_trailing_protocol_stub"
+        native=ModuleType(module_name)
+        native.THINK_C="</think>";native.IM_END="<|im_end|>"
+        special={native.THINK_C:0x110001,native.IM_END:0x110002,"<tool>":0x110003}
+
+        class Tokenizer:
+            _fidelity_identity={"tokenizer_files":{"encoding_qwen4.py":"protocol-only",
+                                                   "tokenization_qwen4.py":"protocol-only"}}
+            def tokenize_segment(self,text,*,allow_special=False):
+                if not allow_special:
+                    return [ord(c) for c in text]
+                result=[]
+                while text:
+                    marker=next((m for m in special if text.startswith(m)),None)
+                    if marker:
+                        result.append(special[marker]);text=text[len(marker):]
+                    else:
+                        result.append(ord(text[0]));text=text[1:]
+                return result
+            def decode(self,ids,*,skip_special_tokens=False):
+                return "".join(chr(i) for i in ids)
+        class Qwen4ChatEncoder:
+            def __init__(self,tokenizer):self.tokenizer=tokenizer
+            def encode(self,*args,**kwargs):return copy.deepcopy(self.tokenizer.parts)
+        Tokenizer.__module__=Qwen4ChatEncoder.__module__=module_name
+        native.Qwen4ChatEncoder=Qwen4ChatEncoder
+        pol=normalized_context_policy()
+        req=ht.resolved_request(body(),pol)
+
+        def segment(text,tag,allow_special=False,trainable=False):
+            return SimpleNamespace(text=text,tag=tag,allow_special=allow_special,trainable=trainable)
+        def fixture(reason="x"*1021+" \n ",*,content="",finish="length",completion=1024,reported_reason=None):
+            tok=Tokenizer()
+            raw=response();msg=raw["choices"][0]["message"]
+            msg.update(reasoning=reason,content=content,tool_calls=[])
+            raw["choices"][0]["finish_reason"]=finish
+            tok.parts=[segment("p","prompt")]
+            if reason:
+                tok.parts += [segment(reason.strip(),"asst/think",trainable=True),
+                              segment(native.THINK_C,"asst/think",True,True)]
+            if content:
+                tok.parts.append(segment(content.strip(),"asst/content",trainable=True))
+            tok.parts.append(segment(native.IM_END,"asst/role",True,True))
+            # Protocol geometry models both observed length closure and the
+            # two counterfactual content-count collisions; no live output.
+            if finish=="length" or reason:
+                tok.parts.append(segment("\n","asst/role",True,False))
+            def flat():
+                return [i for s in tok.parts for i in tok.tokenize_segment(s.text,allow_special=s.allow_special)]
+            renderer=SimpleNamespace(tokenizer=tok,prompt=lambda _: [ord("p")],
+                                     completion=lambda *_:flat()[1:],template_options=lambda _: {},identity={})
+            raw["usage"].update(prompt_tokens=1,completion_tokens=completion,
+                         completion_tokens_details={"reasoning_tokens":len(reason) if reported_reason is None else reported_reason})
+            return renderer,raw
+        def reject(why,mutate=lambda *_:None,*,policy_arg=pol,request=req,**kwargs):
+            ren,raw=fixture(**kwargs);mutate(ren,raw)
+            with self.assertRaisesRegex(ValueError,"^"+why+"$"):
+                ht.reconstruct(ren,request,raw,policy_arg)
+
+        with patch.dict(sys.modules,{module_name:native}):
+            ren,raw=fixture()
+            self.assertEqual(len(ren.completion(req,{})),1024) # exactly tail3 + closure3 collision
+            p,g,m,msg,finish,extent=ht.reconstruct(ren,req,raw,pol)
+            self.assertEqual(finish,"length")
+            self.assertEqual(extent["mode"],ht.NORMALIZED_EXTENT_MODE)
+            self.assertEqual(extent["full_local_completion_tokens"],1024)
+            self.assertEqual(extent["retained_local_completion_tokens"],1021)
+            self.assertEqual(extent["synthesized_suffix_tokens"],3)
+            self.assertEqual(g,[ord("x")]*1021)
+            self.assertEqual(m,["gen"]*1021)
+            self.assertEqual(msg["reasoning_content"],"x"*1021)
+            norm=extent["normalization"]
+            self.assertEqual(norm["raw"]["token_count"],1024)
+            self.assertEqual(norm["retained"]["token_span"],[0,1021])
+            self.assertEqual(norm["trailing_removed"]["token_span"],[1021,1024])
+            self.assertEqual(norm["allowed_trailing_byte_classes_sha256"],ht.TRIM_WHITELIST_SHA256)
+            self.assertEqual(extent["provider_reported_completion_tokens"],1024)
+            # Visible duplicate details as actually observed are allowed only
+            # when exactly the same raw reasoning; no opaque hidden detail.
+            raw["choices"][0]["message"]["reasoning_details"]=[{"type":"reasoning.text",
+                "text":raw["choices"][0]["message"]["reasoning"],"format":"unknown","index":0}]
+            self.assertEqual(ht.reconstruct(ren,req,raw,pol)[5],extent)
+            for older in (policy(),{**policy(),"usage_matching":ht.LENGTH_USAGE},tool_context_policy()):
+                reject("hosted provider/local token usage differs",policy_arg=older)
+            # No trim => exact existing structural LENGTH mode, not /4 exception.
+            ren2,raw2=fixture(reason="x"*1024)
+            x=ht.reconstruct(ren2,req,raw2,pol)
+            self.assertEqual(x[5]["mode"],"length-reasoning-prefix-local-closure")
+            self.assertEqual(x[2],["gen"]*1024)
+            ren3,raw3=fixture(reason="x"*1021,reported_reason=1021)
+            self.assertEqual(ht.reconstruct(ren3,req,raw3,pol)[5]["mode"],"length-full-native-render-count-match")
+            # Exact long-tail may prove one genuine row, never inflate to raw1024.
+            long_ren,long_raw=fixture(reason="x"+" "*1023)
+            _,long_ids,long_mask,_,_,long_proof=ht.reconstruct(long_ren,req,long_raw,pol)
+            self.assertEqual((len(long_ids),long_mask.count("gen")),(1,1))
+            self.assertEqual(long_proof["normalization"]["trailing_removed"]["token_count"],1023)
+            # Collisions in content length/stop must not enter full-count path.
+            for content,finish in (("y"*1022+" \n","length"),("y"*1023+" ","stop")):
+                c_ren,_=fixture(reason="",content=content,finish=finish,reported_reason=0)
+                self.assertEqual(len(c_ren.completion(req,{})),1024)
+                reject("hosted normalized policy refuses content trimming",reason="",content=content,
+                       finish=finish,reported_reason=0)
+            geometry="hosted normalized trailing reasoning-prefix geometry differs"
+            proof_error="hosted normalized raw/retained/trailing token prefix proof differs"
+            reject(geometry,reason=" "+"x"*1023)
+            reject("hosted reasoning usage missing or hidden",reason=" "*1024)
+            reject(geometry,finish="stop")
+            reject(geometry,content="visible")
+            reject(geometry,completion=1023,reported_reason=1023)
+            reject(geometry,reported_reason=1023)
+            reject(proof_error,reason="x"*1020+" ",reported_reason=1024)
+            # Explicit Unicode/C0 classes all native strip recognizes but the
+            # independent ASCII whitelist must refuse, even when count matches.
+            for ch in ("\x1c","\x1d","\x1e","\x1f","\u0085","\u00a0","\u3000",
+                       "\u2028","\u2029","\v","\f","\u2003"):
+                with self.subTest(forbidden_class=ord(ch)):
+                    reject("hosted normalized trailing bytes are outside ASCII layout whitelist",
+                           reason="x"*1023+ch)
+            reject("hosted provider/local token usage differs",reason="x"*1022+"\u200b",reported_reason=1024)
+            reject("hosted provider/local token usage differs",lambda _,r:r["usage"].update(prompt_tokens=2))
+            reject("hosted context finish/tool envelope differs",lambda _,r:r["choices"][0]["message"].update(refusal="refused"))
+            for details in ([{"type":"reasoning.encrypted"}],[{"type":"reasoning.text","format":"unknown","index":0,"text":"different"}],
+                            [{"type":"reasoning.text","format":"unknown","index":True,"text":"x"*1021+" \n "}],
+                            [{"type":"reasoning.text","format":"unknown","index":0,"text":"x"*1021+" \n "},{"type":"reasoning.encrypted"}]):
+                reject(geometry,lambda _,r:r["choices"][0]["message"].update(reasoning_details=details))
+            # Tool envelope cannot use the trim exception, even with bona fide fixture offer.
+            spec=ht.importlib.util.spec_from_file_location("normalized_tool_fixture",ht.fixture_inventory()[2])
+            adapter=ht.importlib.util.module_from_spec(spec);spec.loader.exec_module(adapter)
+            tool_req=ht.resolved_request({**body(),"tools":adapter.TOOLS,"tool_choice":"auto"},pol)
+            def tool(_,r):
+                r["choices"][0]["finish_reason"]="tool_calls"
+                r["choices"][0]["message"]["tool_calls"]=[{"type":"function","id":"protocol-trim-tool",
+                    "function":{"name":"list_dir","arguments":'{"path":"."}'}}]
+            reject(geometry,tool,request=tool_req)
+            def merge(ren,r):
+                # Stub merged punctuation+LF token: count still matches the
+                # provider, but independently encoded pieces do NOT concatenate.
+                raw_text=r["choices"][0]["message"]["reasoning"]
+                old=ren.tokenizer.tokenize_segment
+                def tokenize(text,*,allow_special=False):
+                    if text==raw_text:
+                        return [ord("x")]*1023+[0x110004]
+                    return old(text,allow_special=allow_special)
+                ren.tokenizer.tokenize_segment=tokenize
+            reject(proof_error,merge,reason="x"*1023+".\n",reported_reason=1024)
+            reject(proof_error,lambda ren,_:setattr(ren.tokenizer,"decode",lambda *_a,**_k:"wrong"))
+            def crossed(ren,_):
+                ren.tokenizer.parts[1].text="p"+ren.tokenizer.parts[1].text
+                ren.tokenizer.parts.pop(0)
+            reject("hosted normalized prompt crosses native segment boundary",crossed)
+            reject("hosted normalized native retained segment differs",lambda ren,_:setattr(ren.tokenizer.parts[1],"tag","asst/content"))
+            reject("hosted normalized pinned native closure differs",lambda ren,_:setattr(ren.tokenizer.parts[2],"trainable",False))
+            reject("hosted normalized native retained segment geometry differs",lambda ren,_:ren.tokenizer.parts.append(segment("x","extra")))
+            for invalid,why in (("\ud83d","hosted visible text is not strictly UTF-8 encodable"),
+                                ("\ufffd","hosted visible text contains ambiguous replacement character"),
+                                (native.IM_END,"hosted visible text contains literal special markers")):
+                reject(why,lambda _,r:r["choices"][0]["message"].update(reasoning="x"*1023+invalid+" "))
+
+            # Real ledger, window and seal count propagation with the exact
+            # protocol renderer above; only tokenizer IO is mocked.
+            ren,raw=fixture()
+            p,g,m,msg,finish,extent=ht.reconstruct(ren,req,raw,pol)
+            a=ht.attempt_record(ht.ordered(req),pol,0)
+            rec=ht.response_record(a,ht.ordered(raw))
+            key=a["request_sha256"]
+            row={"attempt":a,"response":rec,"resolution":None,"status":"usable","accounted":[1,1024,1]}
+            replay_index,charged=ht.validate_ledger([row],pol,ren)
+            self.assertEqual(charged,[1,1024,1])
+            self.assertEqual(replay_index[key][0][1],g)
+            turn={"request_sha256":key,"raw_response_sha256":rec["response_sha256"],
+                  "prompt_ids_sha256":ht.digest(p),"generated_ids_sha256":ht.digest(g),
+                  "generated_roles_sha256":ht.digest(m),"prompt_tokens":len(p),"generated_tokens":len(g),
+                  "reconstruction_extent":extent,"receipt_status":"usable"}
+            gen={**ht.policy_identity(pol),**turn,"provider":raw["provider"],"response_id":raw["id"],
+                 "response_model":raw["model"],"usage":raw["usage"],"local_prompt_tokens":len(p),
+                 "local_completion_tokens":len(g),"finish_reason":finish,"date":rec["utc"]}
+            arm={**q.IDENTITY,**ht.policy_identity(pol),"text_source":"api","endpoint":ht.ENDPOINT,
+                 "model_id":pol["model_id"],"wire_order":"request","template_kwargs":{"preserve_thinking":True}}
+            panel={"set_sha256":"protocol-only","generation_arm":arm,"windows":[{
+                "id":"abstract","block":"A","tokens":p+g,"roles":["ctx"]*len(p)+m,"score_from":len(p),
+                "provenance":{"engine":"api","turns":[turn],"scored_end_turn":1,
+                              "scored_generated":len(g),"generation":gen}}]}
+            evidence={"schema":ht.NORMALIZED_EVIDENCE_SCHEMA,"policy_sha256":ht.digest(pol),
+                      "set_sha256":panel["set_sha256"],"records":[row],"used":[key]}
+            import checkpoint_tokenizer
+            with tempfile.TemporaryDirectory() as temp:
+                tok=Path(temp)/"hosted-tokenizer";tok.mkdir()
+                pins={**q.IDENTITY["tokenizer_files"],"config.json":q.IDENTITY["config_sha256"]}
+                for name in pins:(tok/name).touch()
+                original_sha=sources.sha256
+                def artifact_sha(path):
+                    path=Path(path);return pins[path.name] if path.parent==tok else original_sha(path)
+                with patch.object(sources,"sha256",side_effect=artifact_sha), \
+                        patch.object(checkpoint_tokenizer,"tokenizer_identity",return_value={"tokenizer_sha256":q.IDENTITY["tokenizer_sha256"]}), \
+                        patch.object(checkpoint_tokenizer,"load_tokenizer",return_value=object()), \
+                        patch.object(ht,"ChatRenderer",return_value=ren):
+                    geometry=ht.validate_receipts(temp,panel,pol,evidence)
+                    self.assertEqual(geometry["hosted_trimmed_length_used_count"],1)
+                    self.assertEqual(geometry["hosted_visible_used_count"],1)
+                    for field,value in (("local_completion_tokens",1024),("receipt_status","context-only")):
+                        bad=copy.deepcopy(panel);bad["windows"][0]["provenance"]["generation"][field]=value
+                        with self.assertRaisesRegex(ValueError,"^hosted final turn provenance differs$"):
+                            ht.validate_receipts(temp,bad,pol,evidence)
+                    for field,value in (("mode","length-full-native-render-count-match"),
+                                        ("normalization",{**extent["normalization"],"tail_bound":"wrong"}),
+                                        ("provider_reported_completion_tokens",1021)):
+                        bad=copy.deepcopy(panel)
+                        bad["windows"][0]["provenance"]["turns"][0]["reconstruction_extent"][field]=value
+                        with self.assertRaisesRegex(ValueError,"^hosted turn IDs/roles differ from replay$"):
+                            ht.validate_receipts(temp,bad,pol,evidence)
+                    with self.assertRaisesRegex(ValueError,"^hosted evidence identity differs$"):
+                        ht.validate_receipts(temp,panel,pol,{**evidence,"schema":ht.CONTEXT_EVIDENCE_SCHEMA})
+            # Final-only is explicit, not inferred from a later generic shape error.
+            idx={key:(p,g,m,rec,raw,extent)}
+            bad=copy.deepcopy(panel);bad["windows"][0]["provenance"]["turns"].append(copy.deepcopy(turn))
+            bad["windows"][0]["provenance"]["scored_end_turn"]=2
+            with self.assertRaisesRegex(ValueError,"^hosted normalized receipt must be final visible turn$"):
+                ht.validate_window_receipts(bad,pol,idx,[key])
+            # Tampering the replayed proof itself (with matching metadata) must
+            # still fail the final raw/retained count invariant.
+            bad_idx=copy.deepcopy(idx);bad=copy.deepcopy(panel)
+            bad_ex=bad_idx[key][5];bad_ex["normalization"]["raw"]["token_count"]=1021
+            bad["windows"][0]["provenance"]["turns"][0]["reconstruction_extent"]=bad_ex
+            bad["windows"][0]["provenance"]["generation"]["reconstruction_extent"]=bad_ex
+            with self.assertRaisesRegex(ValueError,"^hosted normalized final raw/retained count proof differs$"):
+                ht.validate_window_receipts(bad,pol,bad_idx,[key])
+
 
 
 if __name__=="__main__":

@@ -37,8 +37,8 @@ HOSTED_STAGE2_SCHEMA = "cuteafd.qwen4_moe.stage2-hosted-evidence/1"
 
 
 def hosted_panel(panel):
-    from .hosted_text import SCHEMA, CONTEXT_SCHEMA
-    return panel.get("generation_arm", {}).get("generation_identity_schema") in (SCHEMA, CONTEXT_SCHEMA)
+    from .hosted_text import SCHEMA, CONTEXT_SCHEMA, NORMALIZED_SCHEMA
+    return panel.get("generation_arm", {}).get("generation_identity_schema") in (SCHEMA, CONTEXT_SCHEMA, NORMALIZED_SCHEMA)
 
 
 def stage2_files(panel):
@@ -49,7 +49,9 @@ def stage2_files(panel):
 
 
 def stage2_schema(panel):
-    from .hosted_text import context_arm
+    from .hosted_text import context_arm, normalized_arm
+    if normalized_arm(panel.get("generation_arm", {})):
+        return "cuteafd.qwen4_moe.stage2-hosted-evidence/3"
     if context_arm(panel.get("generation_arm", {})):
         return "cuteafd.qwen4_moe.stage2-hosted-evidence/2"
     return HOSTED_STAGE2_SCHEMA if hosted_panel(panel) else "cuteafd.qwen4_moe.stage2-evidence/2"

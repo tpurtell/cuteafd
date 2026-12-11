@@ -1164,6 +1164,14 @@ fn qwen4_moe_has_legacy_pilot(value: &Value) -> bool {
 
 const QWEN4_HOSTED_SCHEMA: &str = "cuteafd.qwen4_moe.hosted-own-text/1";
 const QWEN4_HOSTED_CONTEXT_SCHEMA: &str = "cuteafd.qwen4_moe.hosted-own-text/2";
+const QWEN4_HOSTED_NORMALIZED_SCHEMA: &str = "cuteafd.qwen4_moe.hosted-own-text/3";
+const QWEN4_HOSTED_TRIM_FIELDS: &[&str] = &[
+    "hosted_trim_rule", "hosted_trim_whitelist_sha256", "hosted_trim_bound",
+];
+const QWEN4_HOSTED_TRIM_RECEIPTS: &[&str] = &["hosted_trimmed_length_used_count"];
+fn qwen4_hosted_context_schema(value: &Value) -> bool {
+    matches!(value.as_str(), Some(QWEN4_HOSTED_CONTEXT_SCHEMA | QWEN4_HOSTED_NORMALIZED_SCHEMA))
+}
 const QWEN4_HOSTED_CONTEXT_FIELDS: &[&str] = &[
     "hosted_fixture_inventory_sha256", "hosted_fixture_adapter_sha256",
     "hosted_fixture_tool_policy", "hosted_context_turn_limit",
@@ -1172,7 +1180,7 @@ const QWEN4_HOSTED_CONTEXT_RECEIPTS: &[&str] = &[
     "hosted_context_used_count", "hosted_visible_used_count",
 ];
 fn qwen4_hosted_schema(value: &Value) -> bool {
-    matches!(value.as_str(), Some(QWEN4_HOSTED_SCHEMA | QWEN4_HOSTED_CONTEXT_SCHEMA))
+    value.as_str() == Some(QWEN4_HOSTED_SCHEMA) || qwen4_hosted_context_schema(value)
 }
 
 const QWEN4_HOSTED_FIELDS: &[&str] = &[
@@ -1187,12 +1195,30 @@ const QWEN4_HOSTED_RECEIPTS: &[&str] = &[
 fn qwen4_hosted_generation_sources(source: &Value, gates: &Value) -> bool {
     let sha256 = |v: &Value| v.as_str().is_some_and(|s| s.len() == 64
         && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
-    let context = gates["generation_identity_schema"] == QWEN4_HOSTED_CONTEXT_SCHEMA;
+    let context = qwen4_hosted_context_schema(&gates["generation_identity_schema"]);
+    let normalized = gates["generation_identity_schema"] == QWEN4_HOSTED_NORMALIZED_SCHEMA;
+    let trim_fields = QWEN4_HOSTED_TRIM_FIELDS.iter().chain(QWEN4_HOSTED_TRIM_RECEIPTS.iter());
+    let trim_valid = if normalized {
+        trim_fields.clone().all(|k| source.get(*k).is_some() && source[*k] == gates[*k])
+            && gates["hosted_trim_rule"] == "proved-native-trailing-ascii-layout-prefix"
+            && gates["hosted_trim_whitelist_sha256"] == "899f8d91f6f0d4cc94d434ea46b94aa3d8e46ab4fb6e459bfbbec16236472772"
+            && gates["hosted_trim_bound"] == "raw-provider-request-cap-only-nonempty-retained"
+            && gates["hosted_trimmed_length_used_count"].as_u64()
+                .zip(gates["hosted_visible_used_count"].as_u64()).is_some_and(|(t,v)| t <= v)
+            && gates["hosted_used_count"] == gates["hosted_receipt_count"]
+    } else {
+        trim_fields.clone().all(|k| source.get(*k).is_none() && gates.get(*k).is_none())
+    };
     let context_fields = QWEN4_HOSTED_CONTEXT_FIELDS.iter().chain(QWEN4_HOSTED_CONTEXT_RECEIPTS.iter());
     let context_valid = if context {
         context_fields.clone().all(|k| source.get(*k).is_some() && source[*k] == gates[*k])
-            && gates["generation_route"] == "openrouter-visible-text-native-local-render-with-public-fixture-context"
-            && gates["hosted_usage_matching"] == "exact-visible-and-structured-public-fixture-context-only"
+            && (if normalized {
+                gates["generation_route"] == "openrouter-visible-text-native-local-render-with-public-fixture-context-and-proved-trailing-whitespace-prefix"
+                    && gates["hosted_usage_matching"] == "exact-visible-and-structured-public-fixture-context-with-proved-trailing-whitespace-prefix"
+            } else {
+                gates["generation_route"] == "openrouter-visible-text-native-local-render-with-public-fixture-context"
+                    && gates["hosted_usage_matching"] == "exact-visible-and-structured-public-fixture-context-only"
+            })
             && ["hosted_fixture_inventory_sha256", "hosted_fixture_adapter_sha256"].iter().all(|k| sha256(&gates[*k]))
             && gates["hosted_fixture_tool_policy"] == "read-file-list-dir-only-single-call"
             && gates["hosted_context_turn_limit"] == 1
@@ -1206,7 +1232,7 @@ fn qwen4_hosted_generation_sources(source: &Value, gates: &Value) -> bool {
                 Some("exact-local-prompt-completion-visible-reasoning"
                     | "exact-local-prompt-completion-visible-reasoning-or-structural-length-reasoning-prefix"))
     };
-    context_valid && QWEN4_HOSTED_FIELDS.iter().chain(QWEN4_HOSTED_RECEIPTS.iter())
+    trim_valid && context_valid && QWEN4_HOSTED_FIELDS.iter().chain(QWEN4_HOSTED_RECEIPTS.iter())
         .all(|k| source.get(*k).is_some() && source[*k] == gates[*k])
         && gates["hosted_reconstruction"] == "local-visible-text-only"
         && gates["hosted_precision"] == "unknown" && gates["hosted_revision"] == "unknown"
@@ -1238,18 +1264,25 @@ fn qwen4_generation_panel_matches(source: &Value, panel: &Value) -> bool {
             && arm["text_source"] == "api" && arm["endpoint"] == "https://openrouter.ai/api/v1/chat/completions"
             && arm["model_id"] == arm["hosted_model"] && arm["wire_order"] == "request"
             && QWEN4_HOSTED_FIELDS.iter().all(|k| source.get(*k).is_some() && source[*k] == arm[*k])
-            && (if source["generation_identity_schema"] == QWEN4_HOSTED_CONTEXT_SCHEMA {
+            && (if qwen4_hosted_context_schema(&source["generation_identity_schema"]) {
                 QWEN4_HOSTED_CONTEXT_FIELDS.iter().all(|k| source.get(*k).is_some() && source[*k] == arm[*k])
             } else {
                 QWEN4_HOSTED_CONTEXT_FIELDS.iter().all(|k| arm.get(*k).is_none())
             })
             && QWEN4_HOSTED_CONTEXT_RECEIPTS.iter().all(|k| arm.get(*k).is_none())
+            && (if source["generation_identity_schema"] == QWEN4_HOSTED_NORMALIZED_SCHEMA {
+                QWEN4_HOSTED_TRIM_FIELDS.iter().all(|k| source.get(*k).is_some() && source[*k] == arm[*k])
+            } else {
+                QWEN4_HOSTED_TRIM_FIELDS.iter().all(|k| arm.get(*k).is_none())
+            })
+            && QWEN4_HOSTED_TRIM_RECEIPTS.iter().all(|k| arm.get(*k).is_none())
             && ["generation_identity_sha256", "dtype", "device", "source_pin", "do_sample",
                 "in_request_cache", "attention_q256_sha256", "attention_qtile", "attention_qtile_min_context"]
                 .iter().all(|k| arm.get(*k).is_none())
     } else {
         !qwen4_hosted_schema(&arm["generation_identity_schema"])
             && !QWEN4_HOSTED_CONTEXT_FIELDS.iter().chain(QWEN4_HOSTED_CONTEXT_RECEIPTS.iter()).any(|k| arm.get(*k).is_some())
+            && !QWEN4_HOSTED_TRIM_FIELDS.iter().chain(QWEN4_HOSTED_TRIM_RECEIPTS.iter()).any(|k| arm.get(*k).is_some())
             && !QWEN4_HOSTED_FIELDS.iter().skip(2).any(|k| arm.get(*k).is_some())
             && !QWEN4_HOSTED_RECEIPTS.iter().any(|k| arm.get(*k).is_some())
             && arm["text_source"] != "api"
@@ -1262,6 +1295,7 @@ fn qwen4_moe_generation_identity_sources(source: &Value, gates: &Value) -> bool 
     }
     if QWEN4_HOSTED_FIELDS.iter().skip(2).chain(QWEN4_HOSTED_RECEIPTS.iter())
         .chain(QWEN4_HOSTED_CONTEXT_FIELDS.iter()).chain(QWEN4_HOSTED_CONTEXT_RECEIPTS.iter())
+        .chain(QWEN4_HOSTED_TRIM_FIELDS.iter()).chain(QWEN4_HOSTED_TRIM_RECEIPTS.iter())
         .any(|k| source.get(*k).is_some() || gates.get(*k).is_some()) {
         return false;
     }
@@ -1951,6 +1985,55 @@ mod tests {
             assert!(!super::qwen4_moe_generation_identity_sources(&bad,&bad));
             assert!(!super::qwen4_moe_generation_identity_sources(&context,&bad));
         }
+        let mut normalized = context.clone();
+        normalized["generation_identity_schema"] = json!(super::QWEN4_HOSTED_NORMALIZED_SCHEMA);
+        normalized["generation_route"] = json!("openrouter-visible-text-native-local-render-with-public-fixture-context-and-proved-trailing-whitespace-prefix");
+        normalized["hosted_usage_matching"] = json!("exact-visible-and-structured-public-fixture-context-with-proved-trailing-whitespace-prefix");
+        normalized["hosted_trim_rule"] = json!("proved-native-trailing-ascii-layout-prefix");
+        normalized["hosted_trim_whitelist_sha256"] = json!("899f8d91f6f0d4cc94d434ea46b94aa3d8e46ab4fb6e459bfbbec16236472772");
+        normalized["hosted_trim_bound"] = json!("raw-provider-request-cap-only-nonempty-retained");
+        normalized["hosted_trimmed_length_used_count"] = json!(1);
+        assert!(super::qwen4_moe_generation_identity_sources(&normalized,&normalized));
+        assert!(!super::qwen4_moe_generation_identity_sources(&context,&normalized));
+        assert!(!super::qwen4_moe_generation_identity_sources(&normalized,&context));
+        assert!(!super::qwen4_moe_generation_identity_sources(&normalized,&length));
+        assert!(!super::qwen4_moe_generation_identity_sources(&length,&normalized));
+        let mut normalized_panel = context_panel.clone();
+        for field in ["generation_identity_schema","generation_route","hosted_usage_matching"]
+            .iter().chain(super::QWEN4_HOSTED_TRIM_FIELDS.iter()) {
+            normalized_panel["generation_arm"][*field] = normalized[*field].clone();
+        }
+        normalized_panel["text_source_declaration"]["evidence"]["hosted_usage_matching"] = normalized["hosted_usage_matching"].clone();
+        assert!(super::qwen4_generation_panel_matches(&normalized,&normalized_panel));
+        assert!(!super::qwen4_generation_panel_matches(&normalized,&context_panel));
+        assert!(!super::qwen4_generation_panel_matches(&context,&normalized_panel));
+        for (field,value) in [
+            ("hosted_trim_rule",json!("unproved-trim")),
+            ("hosted_trim_whitelist_sha256",json!("f".repeat(64))),
+            ("hosted_trim_bound",json!("unbounded")),
+            ("hosted_trimmed_length_used_count",json!(53)),
+            ("hosted_trimmed_length_used_count",json!(1.5)),
+            ("hosted_trimmed_length_used_count",json!(-1)),
+            ("hosted_trimmed_length_used_count",json!(true)),
+            ("hosted_receipt_count",json!(54)),
+            ("hosted_usage_matching",context["hosted_usage_matching"].clone()),
+            ("generation_route",context["generation_route"].clone()),
+        ] {
+            let mut bad = normalized.clone();
+            bad[field] = value;
+            assert!(!super::qwen4_moe_generation_identity_sources(&bad,&bad), "{field}");
+            assert!(!super::qwen4_moe_generation_identity_sources(&normalized,&bad), "{field}");
+        }
+        for field in super::QWEN4_HOSTED_TRIM_FIELDS.iter().chain(super::QWEN4_HOSTED_TRIM_RECEIPTS.iter()) {
+            let mut bad = normalized.clone();
+            bad.as_object_mut().unwrap().remove(*field);
+            assert!(!super::qwen4_moe_generation_identity_sources(&bad,&bad), "{field}");
+            let mut old = context.clone();
+            old[*field] = normalized[*field].clone();
+            assert!(!super::qwen4_moe_generation_identity_sources(&old,&old), "{field}");
+        }
+        normalized_panel["generation_arm"]["hosted_trimmed_length_used_count"] = json!(1);
+        assert!(!super::qwen4_generation_panel_matches(&normalized,&normalized_panel));
         context_panel["generation_arm"]["hosted_fixture_inventory_sha256"] = json!("0".repeat(64));
         assert!(!super::qwen4_generation_panel_matches(&context,&context_panel));
         for (field, value) in [
