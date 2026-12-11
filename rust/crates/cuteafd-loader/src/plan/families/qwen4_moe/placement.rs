@@ -170,6 +170,13 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
         Err(error) => return refused(report, format!("Qwen4 MoE program kit refused: {error:#}"),
             "Install the role tables and receipts sealed together for this build."),
     };
+    // The recipe prices the BF16 original core: a compact view's trellis core owners,
+    // projection scratch and stage programs are not part of it yet.
+    let view = input.checkpoint().core_view();
+    if view != crate::plan::checkpoint::CoreView::Original {
+        return refused(report, format!("Qwen4 MoE CORE_VIEW={} layouts are not priced: the QwenMoe recipe prices \
+            the BF16 original core", view.name()), "Plan CORE_VIEW=original.");
+    }
     let model = match Model::open(&input.checkpoint().snapshot) {
         Ok(model) => model,
         Err(error) => return refused(report, format!("Qwen4 MoE checkpoint inventory refused: {error:#}"),

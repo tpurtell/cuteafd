@@ -1,6 +1,7 @@
-//! MC EXL3 quants of Qwen4-35B-A3B (MCG, MUL1, FITQ K4 experts; #610 milestone 1) over a
-//! synthetic checkpoint in the #607 contract: the loader, catalog, plan and the QwenMoe
-//! recipe's EXL3 routed owners at CORE_VIEW=original on 1 and 2 RTX.
+//! MC EXL3 quants of Qwen4-35B-A3B (MCG, MUL1, FITQ K4 experts; #610) over a synthetic
+//! checkpoint in the #607 contract: the loader, catalog, plan and the QwenMoe recipe's EXL3
+//! routed owners at CORE_VIEW=original on 1 and 2 RTX, and the K8/K6 compact trellis core
+//! views' header inventory and plan acceptance.
 use super::*;
 use crate::families::qwen4::moe_fp8::{InventoryError, Publication, Qwen4MoeMc};
 use crate::plan::checkpoint::{CheckpointView, CoreView};
@@ -70,12 +71,84 @@ fn mc_original_view_inventory_accepts_the_contract_and_refuses_breaks() -> anyho
         let at = broken.tensors.iter().position(|t| t.meta.name == shard).unwrap();
         broken.tensors[at].meta.dtype = cuteafd_core::DType::Bf16;
         assert!(matches!(Qwen4MoeMc::from_checkpoint(&broken), Err(InventoryError::Header { name, .. }) if name == shard));
-        // Compact core views carry trellis cores the BF16 coordinator programs cannot run (M2).
-        for compact in [CoreView::K8Compact, CoreView::K6Compact] {
-            let checkpoint = Checkpoint::open_view(&CheckpointView::select(dir.path(), compact)?)?;
-            let error = Qwen4MoeMc::from_checkpoint(&checkpoint).unwrap_err().to_string();
-            assert!(error.contains(compact.name()) && error.contains("CORE_VIEW=original"), "{error}");
+        // The original view stores the whole keep-list in BF16.
+        assert!(mc.core.is_empty() && mc.core_view == CoreView::Original);
+    }
+    Ok(())
+}
+
+/// K8/K6 compact views: the whole keep-list (lm_head, GDN qkv/z/out, attention q/k/v/index/o,
+/// shared gate/up/down on every layer; 261 projections) is one trellis module per projection
+/// at the view's width in the routed codebook, and everything else stays exactly as at the
+/// original view. Missing, wrong-width and wrong-codebook core modules are refused.
+#[test]
+fn mc_compact_views_inventory_the_trellis_keep_list_and_refuse_breaks() -> anyhow::Result<()> {
+    use crate::families::qwen4::core;
+    for (codebook, declared) in [("mcg", crate::Exl3Codebook::Mcg), ("mul1", crate::Exl3Codebook::Mul1),
+        ("fitq", crate::Exl3Codebook::Fitq)] {
+        let dir = snapshot(codebook);
+        let original = Qwen4MoeMc::from_checkpoint(&Checkpoint::open_view(&CheckpointView::select(dir.path(),
+            CoreView::Original)?)?)?;
+        assert_eq!(core::expected(&original.geometry).len(), 1 + 30 * 6 + 10 * 8);
+        let mut targets = Vec::new();
+        for (compact, bits) in [(CoreView::K8Compact, 8), (CoreView::K6Compact, 6)] {
+            let view = CheckpointView::select(dir.path(), compact)?;
+            let open = || Checkpoint::open_view(&view);
+            let mc = Qwen4MoeMc::from_checkpoint(&open()?)?;
+            assert_eq!((mc.core_view, mc.codebook), (compact, declared));
+            assert_eq!(mc.core.len(), 261, "{codebook} {compact}");
+            for (stem, projection) in &mc.core {
+                assert_eq!((projection.bits, projection.codebook), (bits, declared), "{stem}");
+                assert_eq!(Some(projection.shape), core::compact_core_shape(&mc.geometry, stem), "{stem}");
+                assert_eq!(projection.split, crate::formats::trellis_core::CoreSplit::Whole, "{stem}");
+            }
+            // Only the target core shrinks; experts, MTP, PLE and vision are the same bytes.
+            assert!(mc.source_bytes.target < original.source_bytes.target, "{codebook} {compact}");
+            assert_eq!((mc.source_bytes.target_experts, mc.source_bytes.mtp, mc.source_bytes.vision),
+                (original.source_bytes.target_experts, original.source_bytes.mtp, original.source_bytes.vision));
+            targets.push(mc.source_bytes.target);
+            // A missing keep-list module is refused by name.
+            let stem = "model.language_model.layers.3.self_attn.indexer.index_qk_proj";
+            let mut broken = open()?;
+            broken.tensors.retain(|t| !t.meta.name.starts_with(&format!("{stem}.")));
+            broken.weight_map.retain(|name, _| !name.starts_with(&format!("{stem}.")));
+            let error = Qwen4MoeMc::from_checkpoint(&broken).unwrap_err().to_string();
+            assert!(error.contains(stem), "{error}");
+            // A module at the other view's width is refused.
+            let trellis = "model.language_model.layers.0.linear_attn.in_proj_z.trellis";
+            let mut broken = open()?;
+            let at = broken.tensors.iter().position(|t| t.meta.name == trellis).unwrap();
+            let other = 14 - bits;
+            broken.tensors[at].meta.shape[2] = 16 * other;
+            broken.tensors[at].meta.byte_length = broken.tensors[at].meta.shape.iter().product::<usize>() as u64 * 2;
+            let error = Qwen4MoeMc::from_checkpoint(&broken).unwrap_err().to_string();
+            assert!(error.contains(&format!("requires K{bits}")), "{error}");
+            // The core shares the codebook the checkpoint declares for its experts.
+            let mut broken = open()?;
+            broken.config["quantization_config"]["codebook"] = if codebook == "mul1" { "mcg" } else { "mul1" }.into();
+            let error = Qwen4MoeMc::from_checkpoint(&broken).unwrap_err().to_string();
+            assert!(error.contains("trellis core codebook"), "{error}");
+            // Header acceptance: a keep-list module at K6/K8 in the declared codebook, nothing else.
+            let checkpoint = open()?;
+            let model = QWEN4_MOE.open(&checkpoint)?;
+            let members = checkpoint.tensors.iter().filter(|t| t.meta.name.starts_with("lm_head.")).cloned()
+                .collect::<Vec<_>>();
+            let mut operand = crate::plan::format::detect(crate::plan::format::group_by_stem(&members).values().next()
+                .unwrap()).unwrap();
+            let role = QWEN4_MOE.classify(model.spec(), "lm_head.weight").unwrap();
+            model.accepts(&role, "lm_head", &mut operand).map_err(anyhow::Error::msg)?;
+            let mut narrow = operand.clone();
+            narrow.encoding = crate::plan::format::Encoding::Exl3 { bits: 4 };
+            assert!(model.accepts(&role, "lm_head", &mut narrow).unwrap_err().contains("K6 or K8"));
+            let gate = "model.language_model.layers.0.linear_attn.in_proj_a";
+            let role = QWEN4_MOE.classify(model.spec(), &format!("{gate}.weight")).unwrap();
+            assert!(model.accepts(&role, gate, &mut operand.clone()).unwrap_err().contains("keep-list"));
+            // The QwenMoe recipe prices the BF16 original core only.
+            let error = crate::placement::families::qwen4::moe_plan::Model::from_checkpoint(open()?).err()
+                .expect("compact core is not priced").to_string();
+            assert!(error.contains("original core") && error.contains(compact.name()), "{error}");
         }
+        assert!(targets[1] < targets[0], "{codebook}: K6 is smaller than K8");
     }
     Ok(())
 }
@@ -102,7 +175,7 @@ fn mc_expert_catalog_selects_the_qwen4moe_package_per_codebook() -> anyhow::Resu
 }
 
 #[test]
-fn mc_plan_routes_experts_to_the_codebook_package_and_refuses_compact_views() -> anyhow::Result<()> {
+fn mc_plan_routes_experts_to_the_codebook_package_and_accepts_compact_views() -> anyhow::Result<()> {
     for codebook in CODEBOOKS {
         let dir = snapshot(codebook);
         let report = PlanInput::open(dir.path())?.plan(&PlanOptions::default())?;
@@ -116,14 +189,18 @@ fn mc_plan_routes_experts_to_the_codebook_package_and_refuses_compact_views() ->
         // The native MTP layer's EXL3 experts are not run (optional; DFlash2 speculates).
         let mtp = report.components.iter().find(|c| c.component == Component::SpeculatorExpert).unwrap();
         assert!(mtp.rejections.iter().any(|r| r.reason.contains("DFlash2")), "{:?}", mtp.rejections);
+        // Compact views: every keep-list trellis module is accepted; only the native MTP
+        // experts (optional, not run) are rejected, exactly as at the original view.
         for compact in [CoreView::K8Compact, CoreView::K6Compact] {
             let view = CheckpointView::select(dir.path(), compact)?;
             let report = PlanInput::open_view(&view)?.plan(&PlanOptions::default())?;
-            let refused = report.components.iter().flat_map(|c| c.rejections.iter())
-                .find(|r| r.reason.contains("milestone 2"));
-            assert!(refused.is_some_and(|r| r.reason.contains("CORE_VIEW=original")),
-                "{codebook} {compact}: {:?}", report.components.iter().map(|c| &c.rejections).collect::<Vec<_>>());
+            assert_eq!(report.experts.as_ref().map(|c| c.package.as_str()), Some(package(codebook)));
+            for component in &report.components {
+                assert!(component.component == Component::SpeculatorExpert || component.rejected == 0,
+                    "{codebook} {compact} {:?}: {:?}", component.component, component.rejections);
+            }
         }
+
     }
     Ok(())
 }
@@ -185,8 +262,41 @@ fn mc_layout_admits_exl3_owners_on_one_and_two_rtx() -> anyhow::Result<()> {
                 }
             }
         }
+        // Compact views are not priced by the recipe (it holds the BF16 original core).
+        let compact = PlanInput::open_view(&CheckpointView::select(dir.path(), CoreView::K8Compact)?)?
+            .plan(&options(1, &manifest, Default::default()))?;
+        assert!(!compact.native_serving_admitted && compact.hints.iter().any(|h| h.what.contains("CORE_VIEW=k8-compact")),
+            "{codebook}: {:?}", compact.hints.iter().map(|h| &h.what).collect::<Vec<_>>());
         // FITQ_PREFILL=int8 sizes FITQ's A8 prefill exports; other codebooks ignore it.
         assert_eq!(workspace[0] != workspace[1], codebook == "fitq", "{codebook}: {workspace:?}");
+    }
+    Ok(())
+}
+
+/// DECODE_ROWS=128 readiness of the MC routed path: the exl3-qwen4moe packages carry an
+/// m128 export, and the 128-row decode/verify bucket binds A16 even under
+/// FITQ_PREFILL=int8 (A8 siblings start above it), so a 128-row decode slot prices the
+/// same EXL3 owners in both FITQ policies; the 1 and 2 RTX owners bind at 128 rows.
+#[test]
+fn mc_routed_owners_bind_128_decode_rows_on_a16() -> anyhow::Result<()> {
+    use crate::placement::families::qwen4::moe_plan::{tests::build_union_program_kit, Exl3Experts};
+    use crate::plan::fitq_prefill::{Policy, ROUTED_DECODE_ROWS};
+    assert_eq!(ROUTED_DECODE_ROWS, 128);
+    for codebook in CODEBOOKS {
+        let dir = snapshot(codebook);
+        let catalog = crate::read_expert_catalog_view(&CheckpointView::select(dir.path(), CoreView::Original)?)?;
+        let kit = tempfile::tempdir()?;
+        let (manifest, _) = build_union_program_kit(kit.path(), false)?;
+        testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook);
+        for gpus in [1, 2] {
+            let read = |rows, policy| Exl3Experts::read(&catalog, Some(&manifest), 40, gpus, rows, policy);
+            let decode = read(128, Policy::Int8)?;
+            assert_eq!(decode.ranks, read(128, Policy::Exact)?.ranks, "{codebook} {gpus} RTX");
+            assert!(decode.ranks.iter().all(|rank| rank.workspace.iter().any(|(_, bytes)| *bytes > 0)));
+            // A FITQ prefill wider than the decode bucket binds the A8 siblings.
+            assert_eq!(read(2048, Policy::Int8)?.ranks != read(2048, Policy::Exact)?.ranks, codebook == "fitq",
+                "{codebook} {gpus} RTX");
+        }
     }
     Ok(())
 }
