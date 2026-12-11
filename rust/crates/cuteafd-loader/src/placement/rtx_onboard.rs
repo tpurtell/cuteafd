@@ -159,14 +159,16 @@ pub(crate) fn exl3_workspace(catalog: &crate::OfficialV41Catalog, manifest: Opti
     let shape = catalog.routed_experts();
     let geometry = shape.geometry()?;
     let root = exl3_rank_package(catalog, manifest, tp)?;
-    let bf16 = geometry == cuteafd_core::ExpertGeometry::ERNIE55_FLASH;
+    let ernie = geometry == cuteafd_core::ExpertGeometry::ERNIE55_FLASH;
     let capacities = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(usize::try_from(rows)?)?;
     let manifests = capacities.into_iter().map(|capacity| -> Result<serde_json::Value> {
         let value = routed_capacity_manifest(&root, exl3.codebook(), capacity, fitq_prefill)?;
         ensure!(value["hidden"].as_u64() == Some(shape.hidden as u64)
             && value["intermediate"].as_u64() == Some((shape.intermediate / tp) as u64)
             && value["experts"].as_u64() == Some(shape.experts as u64), "{} package geometry mismatch", root.display());
-        if bf16 {
+        ensure!(!geometry.exl3_bf16_input() || value.get("input_format").is_none_or(|v| v.as_str() == Some("bf16")),
+            "{}/m{capacity} must take BF16 token rows", root.display());
+        if ernie {
             ensure!(value["capacity"].as_u64() == Some(u64::from(capacity))
                 && value.get("input_format").is_none_or(|v| v.as_str() == Some("bf16"))
                 && value["top_k"].as_u64() == Some(shape.topk as u64)
@@ -178,7 +180,7 @@ pub(crate) fn exl3_workspace(catalog: &crate::OfficialV41Catalog, manifest: Opti
         Ok(value)
     }).collect::<Result<Vec<_>>>()?;
     let mut requests = crate::serving_capacity::Exl3WorkspaceLayout::from_manifests(
-        &manifests, !bf16, Exl3Epilogue::Sum)?.owners.into_iter().map(|owner| (owner.name, owner.bytes)).collect::<Vec<_>>();
+        &manifests, !geometry.exl3_bf16_input(), Exl3Epilogue::Sum)?.owners.into_iter().map(|owner| (owner.name, owner.bytes)).collect::<Vec<_>>();
     requests.push(("output".into(), crate::serving_capacity::exl3_rtx_output_bytes(rows, shape.hidden as u64)?));
     Ok(requests)
 }
