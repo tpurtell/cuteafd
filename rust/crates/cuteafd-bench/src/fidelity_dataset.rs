@@ -656,6 +656,10 @@ fn panel_documents(root: &Path, manifest: &Value) -> Result<(Value, Value)> {
     let qualification: Value = serde_json::from_slice(&checked(root, "qualification.json", manifest["qualification_sha256"].as_str().context("qualification hash")?)?)?;
     ensure!(panel["set_sha256"] == manifest["set_sha256"] && qualification["set_sha256"] == manifest["set_sha256"]
         && qualification["qualifies"] == true, "unqualified or mismatched dataset set");
+    if manifest["family"] == "qwen4_moe" {
+        ensure!(qwen4_generation_panel_matches(&qualification["reference_provenance"]["source_pin"],
+            &panel), "Qwen4 generation panel provenance differs");
+    }
     qualification_label(&qualification, manifest)?;
     if matches!(qualification["kind"].as_str(), Some("reference" | "reference_only")) {
         ensure!(panel["checkpoint"] == manifest["checkpoint"]
@@ -1110,6 +1114,203 @@ fn ergo_independent_qualification(qualification: &Value, manifest: &Value) -> Re
     Ok(())
 }
 
+pub(crate) const QWEN4_MOE_ROOT: &str = "Qwen/Qwen4-35B-A3B";
+const QWEN4_MOE_ROOT_REVISION: &str = "c06f0c19d9411aba77f8d5948f69ae825c7161cb";
+
+/// Dormant original BF16/F32 reference contract. No publication pin is
+/// registered until a real, independently reviewed immutable package exists.
+fn qwen4_moe_has_legacy_pilot(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => fields.contains_key("greedy_pilot_sha256")
+            || fields.values().any(qwen4_moe_has_legacy_pilot),
+        Value::Array(rows) => rows.iter().any(qwen4_moe_has_legacy_pilot),
+        _ => false,
+    }
+}
+
+const QWEN4_HOSTED_SCHEMA: &str = "cuteafd.qwen4_moe.hosted-own-text/1";
+const QWEN4_HOSTED_FIELDS: &[&str] = &[
+    "generation_identity_schema", "generation_route", "hosted_policy_sha256",
+    "hosted_adapter_sha256", "hosted_reconstruction", "hosted_usage_matching", "hosted_model",
+    "hosted_provider", "hosted_response_model", "hosted_revision", "hosted_precision",
+];
+const QWEN4_HOSTED_RECEIPTS: &[&str] = &[
+    "hosted_policy_file_sha256", "hosted_receipts_sha256", "hosted_receipt_count", "hosted_used_count",
+];
+
+fn qwen4_hosted_generation_sources(source: &Value, gates: &Value) -> bool {
+    let sha256 = |v: &Value| v.as_str().is_some_and(|s| s.len() == 64
+        && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    QWEN4_HOSTED_FIELDS.iter().chain(QWEN4_HOSTED_RECEIPTS.iter())
+        .all(|k| source.get(*k).is_some() && source[*k] == gates[*k])
+        && gates["generation_identity_schema"] == QWEN4_HOSTED_SCHEMA
+        && gates["generation_route"] == "openrouter-visible-text-native-local-render"
+        && gates["hosted_reconstruction"] == "local-visible-text-only"
+        && matches!(gates["hosted_usage_matching"].as_str(),
+            Some("exact-local-prompt-completion-visible-reasoning"
+                | "exact-local-prompt-completion-visible-reasoning-or-structural-length-reasoning-prefix"))
+        && gates["hosted_precision"] == "unknown" && gates["hosted_revision"] == "unknown"
+        && ["hosted_policy_sha256", "hosted_adapter_sha256", "hosted_policy_file_sha256", "hosted_receipts_sha256"]
+            .iter().all(|k| sha256(&gates[*k]))
+        && ["hosted_model", "hosted_provider", "hosted_response_model"].iter()
+            .all(|k| gates[*k].as_str().is_some_and(|v| !v.trim().is_empty()))
+        && gates["hosted_receipt_count"].as_u64().is_some_and(|n| n > 0
+            && gates["hosted_used_count"].as_u64().is_some_and(|u| u > 0 && u <= n))
+        && !qwen4_moe_has_legacy_pilot(source) && !qwen4_moe_has_legacy_pilot(gates)
+        && ["generation_identity_sha256", "generation_prompts_sha256", "generation_dtype",
+            "generation_adapter_sha256", "native_text_adapter_sha256", "attention_q256_sha256",
+            "attention_qtile", "attention_qtile_min_context"]
+            .iter().all(|k| source.get(*k).is_none() && gates.get(*k).is_none())
+}
+
+fn qwen4_generation_panel_matches(source: &Value, panel: &Value) -> bool {
+    let arm = &panel["generation_arm"];
+    if source["generation_identity_schema"] == QWEN4_HOSTED_SCHEMA {
+        panel["checkpoint"] == QWEN4_MOE_ROOT && arm["checkpoint"] == QWEN4_MOE_ROOT
+            && panel["text_source_declaration"] == json!({
+                "scored_checkpoint":QWEN4_MOE_ROOT, "text_checkpoint":QWEN4_MOE_ROOT,
+                "source_kind":"official_api","relationship":"hosted_same_model_unverified_revision_precision",
+                "evidence":{
+                    "hosted_policy_sha256":arm["hosted_policy_sha256"],
+                    "hosted_model":arm["hosted_model"],"hosted_provider":arm["hosted_provider"],
+                    "hosted_response_model":arm["hosted_response_model"],
+                    "hosted_usage_matching":arm["hosted_usage_matching"]}})
+            && arm["text_source"] == "api" && arm["endpoint"] == "https://openrouter.ai/api/v1/chat/completions"
+            && arm["model_id"] == arm["hosted_model"] && arm["wire_order"] == "request"
+            && QWEN4_HOSTED_FIELDS.iter().all(|k| source.get(*k).is_some() && source[*k] == arm[*k])
+            && ["generation_identity_sha256", "dtype", "device", "source_pin", "do_sample",
+                "in_request_cache", "attention_q256_sha256", "attention_qtile", "attention_qtile_min_context"]
+                .iter().all(|k| arm.get(*k).is_none())
+    } else {
+        arm["generation_identity_schema"] != QWEN4_HOSTED_SCHEMA
+            && !QWEN4_HOSTED_FIELDS.iter().skip(2).any(|k| arm.get(*k).is_some())
+            && !QWEN4_HOSTED_RECEIPTS.iter().any(|k| arm.get(*k).is_some())
+            && arm["text_source"] != "api"
+    }
+}
+
+fn qwen4_moe_generation_identity_sources(source: &Value, gates: &Value) -> bool {
+    if gates["generation_identity_schema"] == QWEN4_HOSTED_SCHEMA {
+        return qwen4_hosted_generation_sources(source, gates);
+    }
+    if QWEN4_HOSTED_FIELDS.iter().skip(2).chain(QWEN4_HOSTED_RECEIPTS.iter())
+        .any(|k| source.get(*k).is_some() || gates.get(*k).is_some()) {
+        return false;
+    }
+    let sha256 = |v: &Value| v.as_str().is_some_and(|s| s.len() == 64
+        && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    let q256_fields = ["attention_q256_sha256", "attention_qtile", "attention_qtile_min_context"];
+    ["generation_identity_sha256", "generation_prompts_sha256"].iter().all(|key| {
+        sha256(&source[*key]) && sha256(&gates[*key]) && source[*key] == gates[*key]
+    })
+        && source["generation_identity_schema"] == gates["generation_identity_schema"]
+        && source["generation_dtype"] == gates["generation_dtype"]
+        && source["generation_route"] == gates["generation_route"]
+        && !qwen4_moe_has_legacy_pilot(source)
+        && !qwen4_moe_has_legacy_pilot(gates)
+        && match gates["generation_identity_schema"].as_str() {
+            Some("cuteafd.qwen4_moe.generation-identity/1") =>
+                q256_fields.iter().all(|k| source.get(*k).is_none() && gates.get(*k).is_none())
+                && match gates["generation_dtype"].as_str() {
+                    Some("bfloat16") => gates["generation_route"] == "vendor-eager-native-bf16-resident-text-lazy-ple",
+                    Some("float32") => gates["generation_route"] == "vendor-eager-ordered-f32-lazy-text",
+                    _ => false,
+                },
+            Some("cuteafd.qwen4_moe.generation-identity/2") =>
+                gates["generation_dtype"] == "bfloat16"
+                && gates["generation_route"] == "vendor-eager-native-bf16-resident-text-lazy-ple-q256-v1"
+                && q256_fields.iter().all(|k| source[*k] == gates[*k])
+                && sha256(&gates["attention_q256_sha256"])
+                && gates["attention_qtile"].as_u64() == Some(256)
+                && gates["attention_qtile_min_context"].as_u64() == Some(4096),
+            _ => false,
+        }
+}
+
+fn qwen4_moe_reference_sources(provenance: &Value, manifest: &Value, qualification: &Value) -> bool {
+    let source = &provenance["source_pin"];
+    let identity = &provenance["snapshot_identity"];
+    let gates = &provenance["gates"];
+    let sha256 = |v: &Value| v.as_str().is_some_and(|s| s.len() == 64
+        && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    let bounded = |v: &Value, max: f64| v.as_f64().is_some_and(|x| x.is_finite() && x >= 0.0 && x <= max);
+    let sparse = gates["sparse_qsa"].as_array().is_some_and(|cases| {
+        cases.len() == 2 && cases.iter().zip([2560u64, 4096]).all(|(case, tokens)| {
+            case["tokens"] == tokens && sha256(&case["tokens_sha256"])
+                && case["window"].as_str().is_some_and(|w| !w.is_empty())
+                && case["layers"].as_array().is_some_and(|layers| {
+                    layers.len() == 10 && layers.iter().zip((3..40).step_by(4)).all(|(layer, i)| {
+                        layer["layer"] == i && layer["active_rows"] == tokens - 2051
+                            && layer["selected_ids_equal"] == true && layer["causal_mask_equal"] == true
+                            && bounded(&layer["score_relative_l2"], 1e-4)
+                            && bounded(&layer["attention_relative_l2"], 1e-4)
+                    })
+                })
+        })
+    });
+    let generated = &qualification["standard_generated_rows"];
+    let generated_valid = ["decode", "prefill"].iter().all(|half| {
+        let count = &generated[format!("{half}_generated_positions")];
+        count.as_u64().is_some_and(|n| n >= 10_000) && gates["generated_per_half"][*half] == *count
+    });
+    let official = &provenance["official_forward"];
+    let arithmetic = &gates["arithmetic"];
+    !qwen4_moe_has_legacy_pilot(provenance)
+        && !qwen4_moe_has_legacy_pilot(qualification)
+        && !qwen4_moe_has_legacy_pilot(manifest)
+        && manifest["family"] == "qwen4_moe" && manifest["checkpoint"] == QWEN4_MOE_ROOT
+        && manifest["text_checkpoint"] == QWEN4_MOE_ROOT
+        && manifest["root_checkpoint"]["id"] == QWEN4_MOE_ROOT
+        && manifest["root_checkpoint"]["revision"] == QWEN4_MOE_ROOT_REVISION
+        && manifest["vocab"] == 248320
+        && identity["checkpoint"] == QWEN4_MOE_ROOT
+        && identity["snapshot_revision"] == QWEN4_MOE_ROOT_REVISION
+        && identity["config_sha256"] == "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba"
+        && identity["tokenizer_sha256"] == "6f83268fdc3ada3a0d708a1a9547e803aa75ce1c35b1c4736a49f6078f2cf927"
+        && identity["tokenizer_kind"] == "checkpoint_python"
+        && identity["tokenizer_files"] == json!({
+            "encoding_qwen4.py":"65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+            "tokenization_qwen4.py":"ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+            "tokenizer_config.json":"905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15",
+            "tiktoken.model":"0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315"})
+        && source["checkpoint"] == QWEN4_MOE_ROOT && source["revision"] == QWEN4_MOE_ROOT_REVISION
+        && source["config_sha256"] == identity["config_sha256"]
+        && source["headers_sha256"] == "57f173b1d8b84152dc203e0c9b86f095f777a1777fec0c786e1138d1dcba8fbf"
+        && source["transformers"] == "5.26.0" && provenance["transformers"] == "5.26.0"
+        && source["transformers_revision"] == "29794f6f32e02c53c7ef47e0435fe51e5dd569cb"
+        && source["modeling_qwen4_moe_sha256"] == "c9631783e2a1ed9719a325a7a681f19b4e53b3763eaf943bc18d40e5ee0ed164"
+        && source["configuration_qwen4_moe_sha256"] == "5d714f2a1eed524da9b0d74daf425641733fb5028efb2868760b60660fd7334a"
+        && ["lfs_lock_sha256","runtime_lock_sha256","payload_inventory_sha256","payload_receipt_sha256",
+            "sparse_receipt_sha256","cast_trace_sha256","evidence_manifest_sha256","legacy_reference_sha256",
+            "qualification_source_sha256","masking_utils_sha256","reference_adapter_sha256","layer_major_sha256",
+            "golden_sha256","sources_sha256","shape_invariant_sha256","cast_ledger_sha256"]
+            .iter().all(|key| sha256(&source[*key]))
+        && provenance["source_identity_provider"] == "families.qwen4_moe.qualification"
+        && provenance["reference_precision"] == "BF16 checkpoint (F32 computation)"
+        && provenance["root_arithmetic"]["checkpoint_dtype"] == "bfloat16"
+        && provenance["root_arithmetic"]["compute_dtype"] == "float32"
+        && provenance["root_arithmetic"]["geometry"] == "tiled"
+        && provenance["runtime"]["schema"] == "cuteafd.fidelity.platform/1"
+        && sha256(&provenance["runtime"]["image_sha256"])
+        && provenance["runtime"]["compute_capability"] == provenance["platform"]["capability"]
+        && gates["probe_compute_capability"] == provenance["runtime"]["compute_capability"]
+        && gates["payload_verified"] == true && gates["payload_shards"] == 33
+        && qwen4_moe_generation_identity_sources(source, gates)
+        && (gates["generation_identity_schema"] == QWEN4_HOSTED_SCHEMA
+            || ["generation_adapter_sha256", "native_text_adapter_sha256"].iter().all(|k| sha256(&source[*k])))
+        && gates["cast_trace"]["layers"] == 40 && gates["cast_trace"]["all_floating_dtype"] == "float32"
+        && gates["cast_trace"]["observations"].as_u64().is_some_and(|n| n > 0)
+        && *arithmetic == json!({"dtype":"float32","matmul_precision":"highest","torch_matmul_tf32":false,
+            "cudnn_tf32":false,"deterministic_algorithms":true,"cudnn_deterministic":true,
+            "cudnn_benchmark":false,"cublas_workspace_config":":4096:8"})
+        && sparse && generated_valid
+        && official["schema"] == "cuteafd.layer-major.official-forward/1" && official["passed"] == true
+        && official["top1"].as_f64().is_some_and(|x| (0.99..=1.0).contains(&x))
+        && bounded(&official["kl"], 1e-4) && bounded(&official["relative_logit_l2"], 0.01)
+        && official["layers"].as_array().is_some_and(|layers| layers.len() == 40
+            && layers.iter().enumerate().all(|(i, l)| l["layer"] == i))
+}
+
 fn qualification_label(qualification: &Value, manifest: &Value) -> Result<&'static str> {
     ensure!(qualification["set_sha256"] == manifest["set_sha256"] && qualification["qualifies"] == true,
         "unqualified or mismatched dataset set");
@@ -1130,6 +1331,13 @@ fn qualification_label(qualification: &Value, manifest: &Value) -> Result<&'stat
             "invalid LFM3 official-full validation");
         lfm3_official_full_qualification(qualification, manifest)?;
         return Ok("reference");
+    }
+    if manifest["family"] == "qwen4_moe"
+        || [QWEN4_MOE_ROOT, "Qwen/Qwen4-35B-A3B-FP8"].iter().any(|m| manifest["checkpoint"] == *m
+            || manifest["root_checkpoint"]["id"] == *m) {
+        ensure!(manifest["family"] == "qwen4_moe" && manifest["checkpoint"] == QWEN4_MOE_ROOT
+            && manifest["root_checkpoint"]["id"] == QWEN4_MOE_ROOT && qualification["kind"] == "reference",
+            "Qwen4 MoE requires genuine original-root reference qualification");
     }
     if matches!(qualification["kind"].as_str(), Some("reference" | "reference_only")) {
         let proof = &qualification["prefix_qualification"];
@@ -1157,6 +1365,8 @@ fn qualification_label(qualification: &Value, manifest: &Value) -> Result<&'stat
                 && launch["official_launch_configuration"] == false && launch["num_stages"] == 1
                 && launch["block_regions"] == 16 && launch["kernel"] == "_sparse_attn_prefill_kernel"
                 && manifest["reference_execution"]["sparse_attention_launch"] == *launch
+        } else if manifest["family"] == "qwen4_moe" {
+            qwen4_moe_reference_sources(provenance, manifest, qualification)
         } else if manifest["family"] == "hy4_flash" {
             hy4_reference_sources(provenance, manifest)
         } else if manifest["family"] == "hy4" {
@@ -1276,6 +1486,162 @@ fn qualification_label(qualification: &Value, manifest: &Value) -> Result<&'stat
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn qwen4_hosted_generation_receipts_are_disjoint() {
+        // Metadata protocol shape only, not a reference or native-output proof.
+        let hosted = serde_json::json!({
+            "generation_identity_schema":super::QWEN4_HOSTED_SCHEMA,
+            "generation_route":"openrouter-visible-text-native-local-render",
+            "hosted_policy_sha256":"a".repeat(64), "hosted_adapter_sha256":"b".repeat(64),
+            "hosted_policy_file_sha256":"c".repeat(64), "hosted_receipts_sha256":"d".repeat(64),
+            "hosted_reconstruction":"local-visible-text-only", "hosted_model":"fixture/model",
+            "hosted_usage_matching":"exact-local-prompt-completion-visible-reasoning",
+            "hosted_provider":"Fixture", "hosted_response_model":"fixture/response",
+            "hosted_revision":"unknown", "hosted_precision":"unknown",
+            "hosted_receipt_count":53, "hosted_used_count":53
+        });
+        assert!(super::qwen4_moe_generation_identity_sources(&hosted,&hosted));
+        let mut arm = hosted.clone();
+        for field in super::QWEN4_HOSTED_RECEIPTS {
+            arm.as_object_mut().unwrap().remove(*field);
+        }
+        arm["text_source"] = serde_json::json!("api");
+        arm["endpoint"] = serde_json::json!("https://openrouter.ai/api/v1/chat/completions");
+        arm["model_id"] = serde_json::json!("fixture/model");
+        arm["wire_order"] = serde_json::json!("request");
+        arm["checkpoint"] = json!(QWEN4_MOE_ROOT);
+        let mut panel = json!({"checkpoint": QWEN4_MOE_ROOT, "generation_arm":arm,
+            "text_source_declaration":{"scored_checkpoint":QWEN4_MOE_ROOT,"text_checkpoint":QWEN4_MOE_ROOT,
+                "source_kind":"official_api","relationship":"hosted_same_model_unverified_revision_precision",
+                "evidence":{"hosted_policy_sha256":arm["hosted_policy_sha256"],
+                    "hosted_model":arm["hosted_model"],"hosted_provider":arm["hosted_provider"],
+                    "hosted_response_model":arm["hosted_response_model"],
+                    "hosted_usage_matching":arm["hosted_usage_matching"]}}});
+        assert!(super::qwen4_generation_panel_matches(&hosted,&panel));
+        let mut length = hosted.clone();
+        length["hosted_usage_matching"] = json!("exact-local-prompt-completion-visible-reasoning-or-structural-length-reasoning-prefix");
+        assert!(super::qwen4_moe_generation_identity_sources(&length,&length));
+        assert!(!super::qwen4_moe_generation_identity_sources(&hosted,&length));
+        assert!(!super::qwen4_generation_panel_matches(&length,&panel));
+        let mut length_panel = panel.clone();
+        length_panel["generation_arm"]["hosted_usage_matching"] = length["hosted_usage_matching"].clone();
+        length_panel["text_source_declaration"]["evidence"]["hosted_usage_matching"] = length["hosted_usage_matching"].clone();
+        assert!(super::qwen4_generation_panel_matches(&length,&length_panel));
+        assert!(!super::qwen4_generation_panel_matches(&hosted,&length_panel));
+        for (field, value) in [
+            ("hosted_receipts_sha256",serde_json::json!("z".repeat(64))),
+            ("hosted_precision",serde_json::json!("bfloat16")),
+            ("hosted_revision",serde_json::json!("fake revision")),
+            ("generation_identity_sha256",serde_json::json!("f".repeat(64))),
+            ("generation_dtype",serde_json::json!("float32")),
+            ("hosted_used_count",serde_json::json!(54)),
+            ("hosted_provider",serde_json::json!("")),
+            ("hosted_usage_matching",serde_json::json!("tolerate-three")),
+        ] {
+            let mut bad = hosted.clone();
+            bad[field] = value;
+            assert!(!super::qwen4_moe_generation_identity_sources(&bad,&bad));
+            assert!(!super::qwen4_moe_generation_identity_sources(&hosted,&bad));
+        }
+        panel["generation_arm"]["hosted_provider"] = json!("wrong");
+        assert!(!super::qwen4_generation_panel_matches(&hosted,&panel));
+        // load() must reject provenance mixing itself, before tensor parsing
+        // or any successful qualification. This is a negative schema fixture.
+        let dir = tempfile::tempdir().unwrap();
+        panel["set_sha256"] = json!("protocol-only");
+        let qualification = json!({"set_sha256":"protocol-only","qualifies":true,
+            "reference_provenance":{"source_pin":hosted}});
+        let panel_bytes = serde_json::to_vec(&panel).unwrap();
+        let qual_bytes = serde_json::to_vec(&qualification).unwrap();
+        std::fs::write(dir.path().join("windows.json"), &panel_bytes).unwrap();
+        std::fs::write(dir.path().join("qualification.json"), &qual_bytes).unwrap();
+        let manifest = json!({"schema":"cuteafd.fidelity.dataset/1","family":"qwen4_moe",
+            "top_k":1024,"kind":"reference-top1024-plus-tail","set_sha256":"protocol-only",
+            "windows_sha256":digest(&panel_bytes), "qualification_sha256":digest(&qual_bytes)});
+        assert!(load(dir.path(), &manifest).unwrap_err().to_string().contains("Qwen4 generation panel provenance differs"));
+    }
+
+    #[test]
+    fn qwen4_moe_generation_q256_version_geometry_is_explicit() {
+        let q256 = serde_json::json!({
+            "generation_identity_schema":"cuteafd.qwen4_moe.generation-identity/2",
+            "generation_identity_sha256":"a".repeat(64),
+            "generation_prompts_sha256":"b".repeat(64),
+            "generation_dtype":"bfloat16",
+            "generation_route":"vendor-eager-native-bf16-resident-text-lazy-ple-q256-v1",
+            "attention_q256_sha256":"c".repeat(64), "attention_qtile":256,
+            "attention_qtile_min_context":4096
+        });
+        assert!(super::qwen4_moe_generation_identity_sources(&q256,&q256));
+        for (field, value) in [
+            ("generation_identity_schema",serde_json::json!("cuteafd.qwen4_moe.generation-identity/1")),
+            ("generation_route",serde_json::json!("vendor-eager-native-bf16-resident-text-lazy-ple")),
+            ("generation_dtype",serde_json::json!("float32")),
+            ("attention_qtile",serde_json::json!(128)),
+            ("attention_qtile_min_context",serde_json::json!(2048)),
+            ("attention_q256_sha256",serde_json::json!("G".repeat(64))),
+            ("attention_qtile",serde_json::json!(true)),
+        ] {
+            let mut bad = q256.clone();
+            bad[field] = value;
+            assert!(!super::qwen4_moe_generation_identity_sources(&bad,&bad));
+            assert!(!super::qwen4_moe_generation_identity_sources(&q256,&bad));
+        }
+        let mut old = q256.clone();
+        old["generation_identity_schema"] = serde_json::json!("cuteafd.qwen4_moe.generation-identity/1");
+        old["generation_route"] = serde_json::json!("vendor-eager-native-bf16-resident-text-lazy-ple");
+        assert!(!super::qwen4_moe_generation_identity_sources(&old,&old));
+    }
+
+    #[test]
+    fn qwen4_moe_generation_identity_metadata_disallows_mix() {
+        // Shape-only protocol test, not a passing reference/publication.
+        let mut binding = serde_json::json!({
+            "generation_identity_schema":"cuteafd.qwen4_moe.generation-identity/1",
+            "generation_identity_sha256":"a".repeat(64),
+            "generation_prompts_sha256":"b".repeat(64),
+            "generation_dtype":"bfloat16",
+            "generation_route":"vendor-eager-native-bf16-resident-text-lazy-ple"
+        });
+        let gates = binding.clone();
+        assert!(super::qwen4_moe_generation_identity_sources(&binding,&gates));
+        binding["generation_dtype"] = serde_json::json!("float32");
+        assert!(!super::qwen4_moe_generation_identity_sources(&binding,&gates));
+        let mut binding = gates.clone();
+        binding["greedy_pilot_sha256"] = serde_json::json!("c".repeat(64));
+        assert!(!super::qwen4_moe_generation_identity_sources(&binding,&gates));
+        assert!(!super::qwen4_moe_generation_identity_sources(&serde_json::Value::Null,&gates));
+        let mut mixed_gates = gates.clone();
+        mixed_gates["greedy_pilot_sha256"] = serde_json::Value::Null;
+        assert!(!super::qwen4_moe_generation_identity_sources(&gates,&mixed_gates));
+        let mut nested_gates = gates.clone();
+        nested_gates["extra"] = serde_json::json!([{"greedy_pilot_sha256":null}]);
+        assert!(!super::qwen4_moe_generation_identity_sources(&gates,&nested_gates));
+        for field in ["generation_identity_sha256", "generation_prompts_sha256"] {
+            for invalid in [serde_json::Value::Null, serde_json::json!("a".repeat(63)),
+                serde_json::json!("A".repeat(64)), serde_json::json!("z".repeat(64)),
+                serde_json::json!(64)] {
+                let mut bad = gates.clone();
+                bad[field] = invalid;
+                // Identical invalid values must not qualify either arm.
+                assert!(!super::qwen4_moe_generation_identity_sources(&bad,&bad));
+            }
+            let mut different = gates.clone();
+            different[field] = serde_json::json!("c".repeat(64));
+            assert!(!super::qwen4_moe_generation_identity_sources(&gates,&different));
+        }
+    }
+
+    #[test]
+    fn qwen4_moe_refuses_missing_or_paired_qualification() {
+        // Schema rejection only, no fabricated passing oracle or publication.
+        let manifest = serde_json::json!({"family":"qwen4_moe","checkpoint":super::QWEN4_MOE_ROOT,
+            "root_checkpoint":{"id":super::QWEN4_MOE_ROOT}});
+        assert!(!super::qwen4_moe_reference_sources(&serde_json::Value::Null,&manifest,&serde_json::Value::Null));
+        let qualification = serde_json::json!({"qualifies":true,"kind":"paired"});
+        assert!(super::qualification_label(&qualification,&manifest).is_err());
+    }
+
     #[test]
     fn qwen4_rejects_index_matching_corrupt_manifest_in_both_loaders() {
         let cache = tempfile::tempdir().unwrap();

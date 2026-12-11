@@ -311,7 +311,13 @@ def inkling2_mini_root():
     return ROOT_ARITHMETIC
 
 
+def qwen4_moe_root():
+    from families.qwen4_moe.sources import ROOT_ARITHMETIC
+    return ROOT_ARITHMETIC
+
+
 ROOT_PRECISIONS = [
+    (qwen4_moe_root, 'BF16 checkpoint (F32 computation)'),
     (lambda: KIMI_F32_ROOT, KIMI_F32_PRECISION),
     (lambda: KIMI_K31_F32_ROOT, KIMI_F32_PRECISION),
     (lambda: V41_ROOT, V41_PRECISION),
@@ -326,6 +332,10 @@ ROOT_PRECISIONS = [
 
 
 def reference_precision(meta, panel):
+    if panel.get('family') == 'qwen4_moe':
+        if meta.get('root_arithmetic') != qwen4_moe_root():
+            raise ValueError('invalid Qwen4 MoE root arithmetic')
+        return 'BF16 checkpoint (F32 computation)'
     precision = panel.get('reference_snapshot', {}).get('precision')
     if isinstance(precision, str) and precision.strip():
         return precision
@@ -463,14 +473,35 @@ def official_forward_note(meta):
     return note
 
 
+def qwen_hosted_text_note(expected):
+    from families.qwen4_moe.hosted_text import LENGTH_USAGE
+    count_label = "retained completion" if expected["hosted_usage_matching"] == LENGTH_USAGE else "completion"
+    length_note = ('For a proved cap-truncated reasoning-only response, only the exact visible prefix is retained; '
+                   'the verified local historical-turn closure controls are excluded. '
+                   if expected["hosted_usage_matching"] == LENGTH_USAGE else '')
+    text = (f'Hosted model text: OpenRouter model `{expected["hosted_model"]}`, '
+            f'provider `{expected["hosted_provider"]}`, returned model `{expected["hosted_response_model"]}`. '
+            'High reasoning effort requested; actual hosted checkpoint revision and precision unknown. '
+            'Visible text reconstructed using the pinned local BF16-root native tokenizer; '
+            f'provider prompt, {count_label} and visible reasoning counts must match exactly (not proof of native IDs). '
+            + length_note + 'Reference arithmetic remains separate F32.\n')
+    validate_public_text(text, scored_text=True)
+    return text
+
+
 def package(source, out, config, tokenizer_path, license_path, identity=None, *, expected_source_pins=None,
             text_source_description=None, text_source_provenance=None):
     if out.exists() or not config or any(c not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.' for c in config) or config in ('.', '..'):
         raise ValueError('output must be fresh and config must be a safe component')
     read = lambda name: json.loads(contained(source, name).read_text())
     meta, panel = read('golden/meta.json'), read('golden/windows.json')
+    if panel.get('checkpoint') in ('Qwen/Qwen4-35B-A3B','Qwen/Qwen4-35B-A3B-FP8') and panel.get('family') != 'qwen4_moe':
+        raise ValueError('Qwen4 MoE root cannot use another family validator')
     validate_text_source(panel)
-    text_description = text_source_note(panel, text_source_description)
+    qwen_hosted = (panel.get("family") == "qwen4_moe" and
+                   panel.get("generation_arm", {}).get("generation_identity_schema") ==
+                   "cuteafd.qwen4_moe.hosted-own-text/1")
+    text_description = None if qwen_hosted else text_source_note(panel, text_source_description)
     validation, seal, full_seal = read('reference-validation.json'), read('golden-seal.json'), read('full.sha256.json')
     rows = read('full/rows.json')
     set_id = panel['set_sha256']
@@ -489,6 +520,27 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
         raise ValueError('unsealed or mismatched oracle evidence')
     inventory = {e['path']: e for e in seal['files']}
     runtime = sealed_runtime(source, inventory)
+    if panel['family'] == 'qwen4_moe':
+        from families.qwen4_moe import qualification as qmoe
+        from families.qwen4_moe import sources as qsrc
+        if identity is not None or text_source_provenance is not None or text_source_description is not None:
+            raise ValueError('Qwen4 MoE cannot substitute text or set identity')
+        expected = qmoe.expected_source_identity(source, meta, panel, inventory)
+        if expected_source_pins is not None and expected_source_pins != expected:
+            raise ValueError('Qwen4 MoE source provider differs')
+        expected_source_pins = expected
+        if qwen_hosted:
+            text_description = qwen_hosted_text_note(expected)
+        if digest(license_path) != qsrc.METADATA['LICENSE']:
+            raise ValueError('Qwen4 MoE original LICENSE differs')
+        # Also recompute the exact prefix proof here for callers using the
+        # package entry point directly rather than finalize.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('qwen4_moe_reference_validator',
+                                                     Path(__file__).with_name('validate-fidelity-dataset.py'))
+        validator = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(validator)
+        validator.verify_raw_prefix(source/'golden', panel, meta['snapshot_identity'], meta['prefix_qualification'])
     for name in ('golden/meta.json', 'golden/windows.json', 'full/rows.json'):
         if digest(source / name) != inventory[name]['sha256']:
             raise ValueError('sealed metadata differs')
@@ -619,7 +671,10 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
     manifest['reference_sha256'] = hashlib.sha256(canonical(manifest)).hexdigest()
     validate_public_metadata(manifest)
     (destination / 'manifest.json').write_bytes(canonical(manifest) + b'\n')
-    panel_description = ('Own-model text: fixed prompts, checkpoint chat template, and real fixture tool execution.\n'
+    panel_description = ('Hosted own-model visible text: fixed prompts, local checkpoint-native reconstruction, '
+                         'provider receipts, and real fixture tool execution; synthetic template/control and '
+                         'normalized tool syntax are context rows.\n' if qwen_hosted else
+                         'Own-model text: fixed prompts, checkpoint chat template, and real fixture tool execution.\n'
                          if own_text(panel) else
                          'Provisional foreign-text panel: chat windows use the target chat template; all 64 windows were retokenized with character-span roles.\n'
                          if panel.get('retokenized_text_source') else

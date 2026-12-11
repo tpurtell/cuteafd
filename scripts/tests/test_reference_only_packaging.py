@@ -207,7 +207,11 @@ def test_reference_cli_forwards_hosted_text_description(tmp_path, monkeypatch, t
         validator = SimpleNamespace(validate_reference_only=lambda *a, **k: dict(passed=True))
         publisher = SimpleNamespace(package=package, validate_source_pins=lambda *a: None)
         monkeypatch.setattr(tool, 'load_tool', lambda name: validator if name == 'validate-fidelity-dataset' else publisher)
-        monkeypatch.setattr(tool, 'expected_source_pins', lambda meta: dict(expected='pins'))
+        def expected_source_pins(meta, source_root):
+            assert meta == dict(source_pin={})
+            assert source_root == source
+            return dict(expected='pins')
+        monkeypatch.setattr(tool, 'expected_source_pins', expected_source_pins)
     else:
         monkeypatch.setattr(tool, 'package', package)
     monkeypatch.setattr(sys, 'argv', ['tool', '--source', str(source), '--out', str(tmp_path / 'out'),

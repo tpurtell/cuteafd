@@ -60,6 +60,11 @@ def validate_text_source(panel: dict) -> None:
     source = arm.get("checkpoint")
     if not scored or not source:
         raise ValueError("fidelity text source and scored checkpoint are required")
+    if panel.get("family") == "qwen4_moe" and arm.get("text_source") == "api":
+        from families.qwen4_moe.hosted_text import source_declaration
+        if source != scored or panel.get("text_source_declaration") != source_declaration(arm):
+            raise ValueError("hosted own-text requires its separate official API declaration")
+        return
     if source == scored:
         return
     declaration = panel.get("text_source_declaration", {})
