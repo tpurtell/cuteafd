@@ -474,17 +474,24 @@ def official_forward_note(meta):
 
 
 def qwen_hosted_text_note(expected):
-    from families.qwen4_moe.hosted_text import LENGTH_USAGE
-    count_label = "retained completion" if expected["hosted_usage_matching"] == LENGTH_USAGE else "completion"
+    from families.qwen4_moe.hosted_text import LENGTH_USAGE, CONTEXT_USAGE
+    context = expected["hosted_usage_matching"] == CONTEXT_USAGE
+    count_label = "retained completion" if expected["hosted_usage_matching"] in (LENGTH_USAGE, CONTEXT_USAGE) else "completion"
     length_note = ('For a proved cap-truncated reasoning-only response, only the exact visible prefix is retained; '
                    'the verified local historical-turn closure controls are excluded. '
-                   if expected["hosted_usage_matching"] == LENGTH_USAGE else '')
+                   if expected["hosted_usage_matching"] in (LENGTH_USAGE, CONTEXT_USAGE) else '')
+    context_note = ('Structured tool turns are separately accounted context-only receipts; local normalized envelopes '
+                    'are not attributed to provider tokens. Only exact deterministic read-only public fixture results '
+                    'can condition one following visible turn; no tool envelope contributes generated rows. '
+                    if context else '')
+    counts = (f"provider prompt, {count_label} (visible turns only) and visible reasoning counts"
+              if context else f"provider prompt, {count_label} and visible reasoning counts")
     text = (f'Hosted model text: OpenRouter model `{expected["hosted_model"]}`, '
             f'provider `{expected["hosted_provider"]}`, returned model `{expected["hosted_response_model"]}`. '
             'High reasoning effort requested; actual hosted checkpoint revision and precision unknown. '
             'Visible text reconstructed using the pinned local BF16-root native tokenizer; '
-            f'provider prompt, {count_label} and visible reasoning counts must match exactly (not proof of native IDs). '
-            + length_note + 'Reference arithmetic remains separate F32.\n')
+            f'{counts} must match exactly (not proof of native IDs). '
+            + length_note + context_note + 'Reference arithmetic remains separate F32.\n')
     validate_public_text(text, scored_text=True)
     return text
 
@@ -499,8 +506,8 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
         raise ValueError('Qwen4 MoE root cannot use another family validator')
     validate_text_source(panel)
     qwen_hosted = (panel.get("family") == "qwen4_moe" and
-                   panel.get("generation_arm", {}).get("generation_identity_schema") ==
-                   "cuteafd.qwen4_moe.hosted-own-text/1")
+                   panel.get("generation_arm", {}).get("generation_identity_schema") in
+                   ("cuteafd.qwen4_moe.hosted-own-text/1", "cuteafd.qwen4_moe.hosted-own-text/2"))
     text_description = None if qwen_hosted else text_source_note(panel, text_source_description)
     validation, seal, full_seal = read('reference-validation.json'), read('golden-seal.json'), read('full.sha256.json')
     rows = read('full/rows.json')
