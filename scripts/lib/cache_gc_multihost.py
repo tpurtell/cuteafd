@@ -54,6 +54,8 @@ LivenessError = host_agent.LivenessError
 HOST_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]*$')
 ACTOR_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
 SESSION_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$')
+RESOURCE_LOCK_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
+REQUIRED_LOCKS_ENV = 'CACHE_GC_REQUIRED_LOCKS'
 SYSTEMD_UNIT_SLUG_RE = re.compile(
     r'^peerswarm-cuteafd-(.+?)(?:-\d{8}-\d{6}-r\d+-[0-9a-f]+)?\.(?:service|timer)$'
 )
@@ -147,6 +149,7 @@ class LeaseGrant:
     status: str = 'ok'  # 'ok' | 'skipped' | 'error'
     skip_reason: str = ''
     detail: str = ''
+    granted_resources: tuple[str, ...] = ()
 
 
 @dataclass
@@ -170,6 +173,76 @@ def validate_session_id(raw: str | None) -> str | None:
             f'invalid --session {raw!r}: must match [A-Za-z0-9][A-Za-z0-9._:-]{{0,127}}'
         )
     return cleaned
+
+
+def parse_required_locks(raw: str | None) -> tuple[str, ...] | None:
+    """Parse and validate CACHE_GC_REQUIRED_LOCKS (comma-separated resource lock names; fail closed)."""
+    if raw is None:
+        return None
+    if not raw.strip():
+        raise ConfigError(
+            f'invalid {REQUIRED_LOCKS_ENV}: value must be a non-empty comma-separated list of resource lock names'
+        )
+    locks: list[str] = []
+    seen: set[str] = set()
+    for part in raw.split(','):
+        cleaned = part.strip()
+        if not cleaned:
+            raise ConfigError(
+                f'invalid {REQUIRED_LOCKS_ENV} {raw!r}: contains empty resource lock name'
+            )
+        if not RESOURCE_LOCK_RE.fullmatch(cleaned):
+            raise ConfigError(
+                f'invalid {REQUIRED_LOCKS_ENV} {raw!r}: malformed resource lock name {cleaned!r}'
+            )
+        if cleaned not in seen:
+            seen.add(cleaned)
+            locks.append(cleaned)
+    return tuple(locks)
+
+
+def _validate_required_exclusive_locks(
+    inventory: ClusterInventory,
+    spec: HostSpec,
+    required_locks: tuple[str, ...],
+) -> LeaseGrant | None:
+    """Verify CACHE_GC_REQUIRED_LOCKS is known in peerswarm.toml and covered by spec's exclusive build locks.
+
+    Returns ``None`` when satisfied, or an error ``LeaseGrant`` (fail-closed, zero lease/deletion) on mismatch.
+    """
+    computed_lock = inventory.host_exclusive_build_lock.get(
+        spec.name, inventory.host_shared_lock.get(spec.name, ''),
+    )
+    computed_parts = [lk for lk in computed_lock.split(',') if lk]
+    known_resources = set(inventory.resource_capacities.keys())
+    unknown = [lk for lk in required_locks if lk not in known_resources]
+    if unknown:
+        return LeaseGrant(
+            acquired=False,
+            lock=computed_lock,
+            exclusive=True,
+            status='error',
+            skip_reason='required_locks_unknown',
+            detail=(
+                f'{REQUIRED_LOCKS_ENV} requires unknown resource lock(s) not defined in peerswarm.toml: '
+                f'{",".join(unknown)}'
+            ),
+        )
+    computed_set = set(computed_parts)
+    uncovered = [lk for lk in required_locks if lk not in computed_set]
+    if uncovered:
+        return LeaseGrant(
+            acquired=False,
+            lock=computed_lock,
+            exclusive=True,
+            status='error',
+            skip_reason='required_locks_uncovered',
+            detail=(
+                f'{REQUIRED_LOCKS_ENV} requires lock(s) {",".join(uncovered)} not covered by host '
+                f'{spec.name!r} exclusive build lock set {computed_lock or "<none>"!r}'
+            ),
+        )
+    return None
 
 
 def _validate_hostname(name: str) -> str:
@@ -464,7 +537,7 @@ def _parse_peerswarm_remote_driver_targets(
 
     # 3. argv[0] basename must be "peerswarm" (or exact resolved path matching _resolve_peerswarm_bin).
     exe0 = argv[0]
-    if not exe0 or exe0.endswith('/') or (os.sep and exe0.endswith(os.sep)):
+    if not exe0 or exe0.endswith('/'):
         return None
     exe_ok = os.path.basename(exe0) == 'peerswarm'
     if not exe_ok and resolved_peerswarm_bin:
@@ -476,7 +549,7 @@ def _parse_peerswarm_remote_driver_targets(
                 exe_ok = True
             elif exe_path.is_absolute():
                 exe_ok = exe_path.resolve() == ps_resolved
-            elif '/' not in exe0 and os.sep not in exe0:
+            elif '/' not in exe0:
                 which_exe0 = shutil.which(exe0)
                 exe_ok = bool(which_exe0) and Path(which_exe0).resolve() == ps_resolved
         except OSError:
@@ -1167,25 +1240,86 @@ def acquire_peerswarm_host_lease(
 
         deadline = time.monotonic() + max(LEASE_READY_TIMEOUT_SECS, float(wait_val) + 15.0)
         granted_info = None
+        ready_read_error: str | None = None
         while time.monotonic() < deadline:
             if ready_file.is_file():
                 try:
                     granted_info = json.loads(ready_file.read_text(encoding='utf-8'))
-                except (OSError, ValueError):
-                    granted_info = {}
+                except (OSError, ValueError) as error:
+                    ready_read_error = str(error)
+                    granted_info = None
                 break
             if proc.poll() is not None:
                 break
             time.sleep(0.025)
 
+        def _fail_grant(skip_reason: str, detail: str) -> LeaseGrant:
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+            return LeaseGrant(
+                acquired=False,
+                lock=lock_name,
+                exclusive=exclusive,
+                status='error',
+                skip_reason=skip_reason,
+                detail=detail,
+            )
+
+        if ready_read_error is not None:
+            yield _fail_grant(
+                'lease_grant_malformed',
+                f'peerswarm resource hold ready-file unreadable/malformed: {ready_read_error}',
+            )
+            return
+
         if granted_info is not None:
-            seq = granted_info.get('ticket_seq') if isinstance(granted_info, dict) else None
+            if not isinstance(granted_info, dict):
+                yield _fail_grant(
+                    'lease_grant_malformed',
+                    f'peerswarm resource hold ready-file root must be a JSON object (got {type(granted_info).__name__})',
+                )
+                return
+            requested_locks = tuple(lk for lk in lock_name.split(',') if lk)
+            granted_res = requested_locks
+            raw_res = granted_info.get('resources')
+            if raw_res is not None:
+                if not isinstance(raw_res, list) or not all(isinstance(r, str) for r in raw_res):
+                    yield _fail_grant(
+                        'lease_grant_malformed',
+                        f'peerswarm resource hold ready-file contained invalid resources: {raw_res!r}',
+                    )
+                    return
+                granted_res = tuple(raw_res)
+                missing_granted = [lk for lk in requested_locks if lk not in granted_res]
+                if missing_granted:
+                    yield _fail_grant(
+                        'lease_grant_mismatch',
+                        (
+                            f'peerswarm resource hold granted {",".join(granted_res) or "<none>"} '
+                            f'which is missing requested lock(s): {",".join(missing_granted)}'
+                        ),
+                    )
+                    return
+            elif exclusive:
+                yield _fail_grant(
+                    'lease_grant_malformed',
+                    'peerswarm resource hold ready-file missing resources list for --exclusive lease',
+                )
+                return
+            if exclusive and 'exclusive' in granted_info and granted_info.get('exclusive') is not True:
+                yield _fail_grant(
+                    'lease_not_exclusive',
+                    f'peerswarm resource hold granted non-exclusive ticket for --exclusive request {lock_name!r}',
+                )
+                return
+            seq = granted_info.get('ticket_seq')
             yield LeaseGrant(
                 acquired=True,
                 lock=lock_name,
                 ticket_seq=int(seq) if seq is not None else None,
                 exclusive=exclusive,
                 status='ok',
+                granted_resources=granted_res,
             )
             return
 
@@ -2455,6 +2589,7 @@ def run_multihost_gc(
             '(generate and review a plan first with --plan --plan-out FILE)'
         )
     validated_session = validate_session_id(session_id)
+    required_locks = parse_required_locks(os.environ.get(REQUIRED_LOCKS_ENV))
 
     actor_name, actor_source = validate_actor(actor)
     now_dt = (now_utc or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
@@ -2791,7 +2926,26 @@ def run_multihost_gc(
                     }
                     expected_cr = plan_res.get('cache_root')
 
-                # Re-check PeerSwarm DB BEFORE acquiring shared host lease!
+                # Acquire PeerSwarm host lease for the entire apply session on this host:
+                # shared build slot for scraps (I7), exclusive host build lock(s) for build-caches/all (I-B).
+                # Belt-and-braces (#585 R4): when CACHE_GC_REQUIRED_LOCKS is set, verify every required lock
+                # is defined in peerswarm.toml and covered by this host's exclusive build lock set BEFORE
+                # acquiring any lease or removing anything.
+                apply_exclusive = cleanup_class in ('build-caches', 'all')
+                if apply_exclusive and required_locks is not None:
+                    req_err = _validate_required_exclusive_locks(inventory, spec, required_locks)
+                    if req_err is not None:
+                        res = _lease_unavailable_host_report(spec, req_err)
+                        host_results.append(res)
+                        _append_host_audit_fsync(
+                            cache_root, res, ts=now_iso, run_id=run_id,
+                            actor=actor_name, actor_source=actor_source, is_local=spec.is_local,
+                            session_id=validated_session, cleanup_class=cleanup_class,
+                        )
+                        completed_hosts.append(spec.name)
+                        continue
+
+                # Re-check PeerSwarm DB BEFORE acquiring host lease!
                 pre_liveness = load_full_liveness()
                 pre_excl = pre_liveness.exclusive_hosts.get(spec.name)
                 if pre_excl:
@@ -2805,10 +2959,7 @@ def run_multihost_gc(
                     completed_hosts.append(spec.name)
                     continue
 
-                # Acquire PeerSwarm host lease for the entire apply session on this host:
-                # shared build slot for scraps (I7), exclusive host build lock(s) for build-caches/all (I-B).
                 # Add LEASE_MAX_RUN_MARGIN_SECS headroom so the lease outlives post-grant checks & remote timeout (N-R4-2).
-                apply_exclusive = cleanup_class in ('build-caches', 'all')
                 with _acquire_lease(
                     spec,
                     mode='apply',
@@ -2825,6 +2976,37 @@ def run_multihost_gc(
                         )
                         completed_hosts.append(spec.name)
                         continue
+
+                    if apply_exclusive and required_locks is not None:
+                        held_locks = set(
+                            grant.granted_resources or tuple(lk for lk in grant.lock.split(',') if lk)
+                        )
+                        missing_held = [lk for lk in required_locks if lk not in held_locks]
+                        if not grant.exclusive or missing_held:
+                            detail = (
+                                f'acquired host lease {grant.lock!r} (exclusive={grant.exclusive}) does not satisfy '
+                                f'{REQUIRED_LOCKS_ENV}={",".join(required_locks)}'
+                                + (f' (missing: {",".join(missing_held)})' if missing_held else '')
+                            )
+                            res = _lease_unavailable_host_report(
+                                spec,
+                                LeaseGrant(
+                                    acquired=False,
+                                    lock=grant.lock,
+                                    exclusive=True,
+                                    status='error',
+                                    skip_reason='required_locks_not_held',
+                                    detail=detail,
+                                ),
+                            )
+                            host_results.append(res)
+                            _append_host_audit_fsync(
+                                cache_root, res, ts=now_iso, run_id=run_id,
+                                actor=actor_name, actor_source=actor_source, is_local=spec.is_local,
+                                session_id=validated_session, cleanup_class=cleanup_class,
+                            )
+                            completed_hosts.append(spec.name)
+                            continue
 
                     # Re-check PeerSwarm DB & wip-slots AFTER acquiring lease (closes cross-resource race!).
                     own_seq = {grant.ticket_seq} if grant.ticket_seq is not None else None
