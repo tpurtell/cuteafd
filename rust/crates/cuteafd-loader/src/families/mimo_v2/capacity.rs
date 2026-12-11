@@ -172,6 +172,12 @@ pub fn mimo_capacity_profiles(
     }
     // Loading and steady MTP owners (and the SWA ring check) follow the boot decode capacity.
     let decode = options.ranks.first().map(decode_capacity).transpose()?.unwrap_or_default();
+    // One boot capacity for every rank: the shared SWA ring check and rank-0 MTP sizing use it.
+    for runtime in &options.ranks {
+        if decode_capacity(runtime)? != decode {
+            return Err(CacheGeometryError::Unsupported { family: "mimo_v2", what: "rank decode capacities differ" });
+        }
+    }
     let cache = mimo_cache_geometry_for(
         cfg,
         resident_options.layers,
@@ -672,6 +678,30 @@ mod tests {
                 assert!(matches!(error, CacheGeometryError::Unsupported { what, .. } if what.contains("64 decode rows")),
                     "{layout:?}: {error}");
             }
+        }
+    }
+
+    /// Review #1863: ranks booted at different decode capacities (M64 beside M128) are refused
+    /// before the shared cache/MTP geometry is built, whichever rank is the wide one.
+    #[test]
+    fn mixed_rank_decode_capacities_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        write_snapshot(dir.path(), &mimo_flash_config(), &mimo_flash_tensors(), Some(1));
+        let checkpoint = Checkpoint::open(dir.path()).unwrap();
+        let cfg = MimoV2Config::from_hf(&checkpoint.config).unwrap();
+        for wide in [0, 1] {
+            let mut opts = options(2);
+            for (_, workspace) in &mut opts.ranks[wide].workspaces {
+                if workspace.decode { workspace.rows = 128; }
+            }
+            let error = mimo_capacity_profiles(&checkpoint, &cfg, weights(2), &opts).unwrap_err();
+            assert!(matches!(error, CacheGeometryError::Unsupported { what: "rank decode capacities differ", .. }),
+                "wide rank {wide}: {error}");
+            // Every rank at M128 is consistent and admitted.
+            for (_, workspace) in &mut opts.ranks[1 - wide].workspaces {
+                if workspace.decode { workspace.rows = 128; }
+            }
+            assert!(mimo_capacity_profiles(&checkpoint, &cfg, weights(2), &opts).is_ok());
         }
     }
 
