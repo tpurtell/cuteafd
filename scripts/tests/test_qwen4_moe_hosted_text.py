@@ -646,10 +646,21 @@ class HostedContextProtocolTests(unittest.TestCase):
         self.assertEqual(ht.evidence_schema(pol), ht.CONTEXT_EVIDENCE_SCHEMA)
         self.assertFalse(ht.valid_arm({**arm, "generation_identity_schema": ht.SCHEMA}))
         self.assertFalse(ht.valid_arm({**arm, "hosted_context_turn_limit": True}))
+        for key,value in (
+            ("hosted_fixture_inventory_sha256","a"*64),
+            ("hosted_fixture_adapter_sha256","b"*64),
+            ("hosted_fixture_tool_policy","different"),
+            ("hosted_context_turn_limit",2),
+            ("hosted_context_turn_limit",1.0)):
+            with self.subTest(arm_field=key,value=value):
+                self.assertFalse(ht.valid_arm({**arm,key:value}))
         for bad in ({**pol, "usage_matching": ht.LENGTH_USAGE}, {**pol, "schema": ht.POLICY_SCHEMA},
                     {**pol, "fixture": {**ident, "inventory_sha256": "a"*64}},
-                    {**pol, "fixture": {**ident, "max_context_turns": 2}}):
-            with self.assertRaises(ValueError): ht.validate_policy(bad)
+                    {**pol, "fixture": {**ident, "max_context_turns": 2}},
+                    {**pol, "fixture": {**ident, "max_context_turns": True}},
+                    {**pol, "fixture": {**ident, "max_context_turns": 1.0}}):
+            with self.assertRaisesRegex(ValueError,"^hosted (policy requires exact local usage counts|policy must disclose unknown provider revision/precision|context policy requires exact public fixture identity)$"):
+                ht.validate_policy(bad)
         import importlib.util
         spec = importlib.util.spec_from_file_location("fixture_contract", ht.fixture_inventory()[2])
         m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
@@ -698,6 +709,275 @@ class HostedContextProtocolTests(unittest.TestCase):
                         {**req, "messages": req["messages"]+[{"role":"tool", "tool_call_id":"contract-1", "content":"x"}]}):
             with self.assertRaises(ValueError): ht.fixture_result(invalid, good, pol)
 
+    def test_context_package_note_distinguishes_unattributed_provider_count(self):
+        root=Path(__file__).resolve().parents[2]
+        spec=ht.importlib.util.spec_from_file_location("context_package_note",root/"scripts/bench/package-reference-only-fidelity.py")
+        pack=ht.importlib.util.module_from_spec(spec);spec.loader.exec_module(pack)
+        text=pack.qwen_hosted_text_note(ht.policy_identity(tool_context_policy()))
+        self.assertIn("provider-reported completion count",text)
+        self.assertIn("can differ from local envelope length",text)
+        self.assertIn("no tool envelope contributes generated rows",text)
+        self.assertIn("Reference arithmetic remains separate F32",text)
+        self.assertNotIn("can differ from local envelope length",pack.qwen_hosted_text_note(ht.policy_identity(policy())))
+
+    def test_real_context_reconstruct_and_anchored_refusals(self):
+        """Exercise real application predicates with an abstract native API stub.
+
+        Ord/marker IDs only model protocol geometry; no numerical/model
+        reference or provider request is made. The fixture reader is real.
+        """
+        module_name="_hosted_context_protocol_stub"
+        native=ModuleType(module_name)
+        native.THINK_C="</think>"
+        native.IM_END="<|im_end|>"
+        special={native.THINK_C:0x110001,native.IM_END:0x110002,"<tool>":0x110003}
+
+        class Tokenizer:
+            _fidelity_identity={"tokenizer_files":{"encoding_qwen4.py":"protocol-only",
+                                                   "tokenization_qwen4.py":"protocol-only"}}
+            def tokenize_segment(self,text,*,allow_special=False):
+                if not allow_special:
+                    return [ord(c) for c in text]
+                result=[]
+                while text:
+                    marker=next((m for m in special if text.startswith(m)),None)
+                    if marker:
+                        result.append(special[marker]);text=text[len(marker):]
+                    else:
+                        result.append(ord(text[0]));text=text[1:]
+                return result
+            def decode(self,ids,*,skip_special_tokens=False):
+                return "".join(chr(i) for i in ids)
+
+        class Qwen4ChatEncoder:
+            def __init__(self,tokenizer):self.tokenizer=tokenizer
+            def encode(self,*args,**kwargs):return copy.deepcopy(self.tokenizer.parts)
+        Tokenizer.__module__=Qwen4ChatEncoder.__module__=module_name
+        native.Qwen4ChatEncoder=Qwen4ChatEncoder
+        pol=tool_context_policy()
+        spec=ht.importlib.util.spec_from_file_location("context_native_fixture",ht.fixture_inventory()[2])
+        fixture_adapter=ht.importlib.util.module_from_spec(spec);spec.loader.exec_module(fixture_adapter)
+        generic={**body(),"tools":[t for t in fixture_adapter.TOOLS if t["function"]["name"]=="list_dir"],
+                 "tool_choice":"auto"}
+        req=ht.resolved_request(generic,pol)
+        def segment(text,tag,allow_special=False,trainable=False):
+            return SimpleNamespace(text=text,tag=tag,allow_special=allow_special,trainable=trainable)
+
+        def fixture(kind="tool_calls"):
+            tok=Tokenizer()
+            prompt=segment("p","prompt")
+            raw=response()
+            msg=raw["choices"][0]["message"]
+            raw["choices"][0]["finish_reason"]=kind
+            if kind=="tool_calls":
+                msg.update(reasoning="think",content="visible",tool_calls=[
+                    {"type":"function","id":"protocol-call","index":0,"function":{
+                        "name":"list_dir","arguments":'{"path":"."}'}}])
+                tok.parts=[prompt,segment("think","asst/think",trainable=True),
+                           segment("visible","asst/content",trainable=True),
+                           segment("<tool>","tool/open",True),segment('{"path":"."}',"tool/body"),
+                           segment(native.IM_END,"asst/role",True)]
+            elif kind=="length":
+                msg.update(reasoning="x"*1024,content="",tool_calls=[])
+                tok.parts=[prompt,segment("x"*1024,"asst/think",trainable=True),
+                           segment(native.THINK_C,"asst/think",True,True),
+                           segment(native.IM_END,"asst/role",True,True),
+                           segment("\n","asst/role",True,False)]
+            else:
+                msg.update(reasoning="",content="visible",tool_calls=[])
+                tok.parts=[prompt,segment("visible","asst/content",trainable=True),
+                           segment(native.IM_END,"asst/role",True,True)]
+            def flat():
+                return [t for s in tok.parts for t in tok.tokenize_segment(s.text,allow_special=s.allow_special)]
+            def render(request):
+                return [ord("p")] if len(request["messages"])==len(req["messages"]) else flat()+[ord("n")]
+            renderer=SimpleNamespace(tokenizer=tok,prompt=render,completion=lambda *_:flat()[1:],
+                                     template_options=lambda _: {},identity={})
+            raw["usage"].update(prompt_tokens=1,
+                                completion_tokens=(1024 if kind=="length" else len(flat())-1-(kind=="tool_calls")),
+                                completion_tokens_details={"reasoning_tokens":len(msg["reasoning"])})
+            return renderer,raw
+
+        def reject(why,mutate=lambda *_:None,*,kind="tool_calls",policy_arg=pol):
+            ren,raw=fixture(kind)
+            mutate(ren,raw)
+            with self.assertRaisesRegex(ValueError,"^"+why+"$"):
+                ht.reconstruct(ren,req,raw,policy_arg)
+
+        with patch.dict(sys.modules,{module_name:native}):
+            ren,raw=fixture()
+            p,g,m,message,finish,extent=ht.reconstruct(ren,req,raw,pol)
+            self.assertEqual(finish,"tool_calls")
+            self.assertEqual(extent["mode"],"structured-tool-context-only")
+            self.assertEqual(extent["provider_reported_completion_tokens"],len(g)-1)
+            self.assertEqual(extent["local_context_tokens"],len(g))
+            self.assertEqual(m,["ctx"]*len(g))
+            self.assertTrue(set(map(ord,"thinkvisible")) <= set(g))
+            # The same abstract visible segments stay gen in ordinary visible
+            # stop; the context override, not the stub's encoder, relabels them.
+            visible_ren,visible_raw=fixture("stop")
+            self.assertIn("gen",ht.reconstruct(visible_ren,req,visible_raw,pol)[2])
+            reject("hosted provider/local token usage differs",
+                   policy_arg={**policy(),"usage_matching":ht.LENGTH_USAGE})
+            reject("hosted context finish/tool envelope differs",
+                   lambda _,r:r["choices"][0].update(finish_reason="stop"))
+            reject("hosted context finish/tool envelope differs",
+                   lambda _,r:r["choices"][0]["message"].update(refusal="refused"))
+            def hidden(ren,r):
+                r["choices"][0]["message"].update(reasoning="",reasoning_details=[{"type":"reasoning.encrypted"}])
+                r["usage"]["completion_tokens_details"]["reasoning_tokens"]=0
+                ren.tokenizer.parts.pop(1)
+            reject("hosted context finish/tool envelope differs",hidden)
+            def crossed(ren,_):
+                ren.tokenizer.parts[1].text="p"+ren.tokenizer.parts[1].text
+                ren.tokenizer.parts.pop(0)
+            reject("hosted context prompt crosses native segment boundary",crossed)
+            reject("hosted provider/local token usage differs",
+                   lambda _,r:r["usage"].update(prompt_tokens=2))
+            def controls(ren,_):
+                tokenize=ren.tokenizer.tokenize_segment
+                def guarded(text,*,allow_special=False):
+                    if allow_special and text=='{"path":"."}':
+                        return [0x110004]
+                    return tokenize(text,allow_special=allow_special)
+                ren.tokenizer.tokenize_segment=guarded
+            reject("hosted context fixture text contains ambiguous controls",controls)
+            def rewrite(ren,_):
+                previous=ren.prompt
+                ren.prompt=lambda b: previous(b) if len(b["messages"])==len(req["messages"]) else [ord("n")]
+            reject("hosted context continuation rewrites native history",rewrite)
+            def bound(ren,_):
+                previous=ren.prompt
+                ren.prompt=lambda b: (previous(b) if len(b["messages"])==len(req["messages"])
+                                     else previous(b)+[1]*ht.MAX_TOKENS)
+            reject("hosted context continuation exceeds bound",bound)
+            def no_gen(ren,_):
+                ren.tokenizer.parts[1].trainable=False
+            reject("hosted context policy requires actual visible generation on non-tool turns",no_gen,kind="stop")
+            length_ren,length_raw=fixture("length")
+            lp,lg,lm,_,_,le=ht.reconstruct(length_ren,req,length_raw,pol)
+            self.assertEqual((len(lp),len(lg)),(1,1024))
+            self.assertEqual(lm,["gen"]*1024)
+            self.assertEqual(le["mode"],"length-reasoning-prefix-local-closure")
+            self.assertEqual(le["synthesized_suffix_tokens"],3)
+            # Real client path, replay-only; no old or new receipts and no key.
+            with tempfile.TemporaryDirectory() as temp:
+                client=ht.HostedClient(ren,Path(temp)/"cache",identity={},policy=pol)
+                chat={"content":message["content"],"reasoning":message["reasoning_content"],
+                      "tool_calls":message["tool_calls"],"generation_provenance":{
+                          "receipt_status":"context-only","request_sha256":ht.sha(ht.ordered(req)),
+                          "reconstruction_extent":extent}}
+                following=client.fixture_continuation(generic,chat,p+g)
+                self.assertEqual(ht.sha(ht.ordered(ht.resolved_request(following,pol))),
+                                 extent["fixture_continuation"]["next_wire_sha256"])
+                bad=copy.deepcopy(chat)
+                bad["generation_provenance"]["reconstruction_extent"]["fixture_continuation"]["result_sha256"]="f"*64
+                with self.assertRaisesRegex(ValueError,"^hosted context continuation proof differs$"):
+                    client.fixture_continuation(generic,bad,p+g)
+                with self.assertRaisesRegex(ValueError,"^hosted context continuation opening wire differs$"):
+                    client.fixture_continuation({**generic,"messages":[{"role":"user","content":"Different opening."}]},
+                                                chat,p+g)
+                self.assertEqual(client.records(),[])
+
+    def test_fidelity_set_context_branch_stays_bounded_and_never_executes_generic_tools(self):
+        """Drive nested builder branch, stop before any synthetic reference set exists."""
+        from families.qwen4_moe import legacy
+        root=Path(__file__).resolve().parents[2]
+        spec=ht.importlib.util.spec_from_file_location("context_builder_contract",root/"scripts/bench/fidelity-set.py")
+        builder=ht.importlib.util.module_from_spec(spec);spec.loader.exec_module(builder)
+        adapter=builder.load_agentic()
+        pol=tool_context_policy()
+        arm={**q.IDENTITY,**ht.policy_identity(pol),"text_source":"api","endpoint":ht.ENDPOINT,
+             "model_id":pol["model_id"],"wire_order":"request","template_kwargs":{"preserve_thinking":True}}
+        self.assertTrue(ht.valid_arm(arm))
+
+        class EndContract(Exception):
+            pass
+
+        class CorpusTokenizer:
+            def encode(self,text,add_special_tokens=False):
+                return SimpleNamespace(ids=[ord(c) for c in text])
+
+        class Probe:
+            def __init__(self,mode):
+                self.identity=arm
+                self.mode=mode
+                self.calls=[]
+                self.continuations=[]
+                self.opening=[11]*1024
+                self.envelope=[22]*10
+            def prompt(self,b):
+                # Only protocol control-flow geometry, not real tokenizer IDs.
+                if "Fidelity fixture a01" in b["messages"][0]["content"]:
+                    if len(self.calls)!=2 or [m["role"] for m in b["messages"]]!=["system","user"]:
+                        raise AssertionError("next A window must be a fresh independent task")
+                    raise EndContract("stop after first window; never construct reference panel")
+                following=any(m["role"]=="tool" for m in b["messages"])
+                size=1800 if self.mode=="stratum" else 1044
+                ids=self.opening+self.envelope+[33]*(size-1034) if following else self.opening
+                if self.mode=="opening-cap":
+                    ids=[11]*builder.MAX_TOKENS
+                return {"probe":{"prompt_ids":ids}}
+            def __call__(self,b):
+                self.calls.append(b)
+                following=any(m["role"]=="tool" for m in b["messages"])
+                ids=self.prompt(b)["probe"]["prompt_ids"]
+                call={"type":"function","id":"protocol-builder-call","function":{"name":"list_dir","arguments":'{"path":"."}'}}
+                second_bad=following and self.mode=="second-tool"
+                if not following or second_bad:
+                    gen=self.envelope;roles=["ctx"]*len(gen);status="context-only";calls=[call]
+                else:
+                    gen=[44]*512
+                    roles=["ctx" if self.mode=="no-gen" else "gen"]*len(gen)
+                    status="usable";calls=[]
+                if following and self.mode=="rewrite":
+                    ids=[55]+ids[1:]
+                return {"probe":{"prompt_ids":ids,"generated":gen,"generated_roles":roles,"engine":"api"},
+                        "content":"","reasoning":"","tool_calls":calls,"server":{},
+                        "generation_provenance":{"receipt_status":status,"request_sha256":ht.digest(b),
+                            "raw_response_sha256":"a"*64,"prompt_ids_sha256":ht.digest(ids),
+                            "generated_ids_sha256":ht.digest(gen),"generated_roles_sha256":ht.digest(roles),
+                            "reconstruction_extent":{"mode":"structured-tool-context-only" if calls else "full-native-completion"}}}
+            def fixture_continuation(self,b,chat,tokens):
+                if tokens!=self.opening+self.envelope:
+                    raise AssertionError("context envelope must be exact current prefix")
+                self.continuations.append(b)
+                req=ht.resolved_request(b,pol)
+                message={"role":"assistant","content":chat["content"],"reasoning_content":chat["reasoning"],
+                         "tool_calls":chat["tool_calls"]}
+                assistant,result=ht.fixture_result(req,message,pol)
+                return {**b,"messages":b["messages"]+[assistant,result]}
+
+        def run(probe):
+            # Only the nested control flow is relevant: no fabricated anchor,
+            # scorer or panel validation. Stop before a second window.
+            with patch.object(builder,"load_agentic",return_value=adapter), \
+                    patch.object(adapter.Workspace,"execute",side_effect=AssertionError("generic tools forbidden")), \
+                    patch.object(legacy,"validate_scored_legacy"), \
+                    patch.object(builder,"legacy_window",return_value={"id":"legacy","roles":[],"block":"E"}):
+                return builder.build_set(family="qwen4_moe",model=sources.CHECKPOINT,checkpoint=sources.CHECKPOINT,
+                    version="protocol-only",arm=arm,tokenizer=CorpusTokenizer(),probe=probe,root=root,
+                    files=["scripts/bench/bench-agentic-session.py"],legacy_reference={"protocol_only":True},
+                    legacy_provenance={"sha256":"b"*64},recipe="v2")
+
+        probe=Probe("success")
+        with self.assertRaisesRegex(EndContract,"^stop after first window; never construct reference panel$"):
+            run(probe)
+        self.assertEqual((len(probe.calls),len(probe.continuations)),(2,1))
+        for mode,why,expected_calls in (
+            ("stratum","^a00: hosted context continuation outside scheduled stratum$",1),
+            ("rewrite","^a00: hosted context continuation not a visible exact successor$",2),
+            ("second-tool","^a00: hosted context continuation not a visible exact successor$",2),
+            ("no-gen","^a00: hosted context policy has no visible generation$",2)):
+            probe=Probe(mode)
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError,why):
+                run(probe)
+            self.assertEqual((len(probe.calls),len(probe.continuations)),(expected_calls,1))
+        probe=Probe("opening-cap")
+        with self.assertRaisesRegex(builder.ContextCap,"^a00: original history exceeds 16K cap$"):
+            run(probe)
+        self.assertEqual((len(probe.calls),len(probe.continuations)),(0,0))
+
     def test_context_ledger_binds_successor_and_stops(self):
         pol = {**tool_context_policy(), "max_requests": 4, "max_total_completion_tokens": 4096,
                "max_total_prompt_tokens": 80000, "max_total_microusd": 40}
@@ -732,6 +1012,40 @@ class HostedContextProtocolTests(unittest.TestCase):
             rejected = row(req,0,"rejected")
             with self.assertRaisesRegex(ValueError,"stopped"):
                 ht.validate_ledger([rejected],pol,None,requested=True,next_request=following)
+
+    def test_cost_and_ledger_replay_refusals(self):
+        pol={**tool_context_policy(),"max_total_microusd":10}
+        raw=response()
+        missing=copy.deepcopy(raw);missing["usage"].pop("cost")
+        with self.assertRaisesRegex(ValueError,"^hosted response lacks accounted cost$"):
+            ht.validate_response(missing,pol)
+        req=ht.resolved_request(body(),pol)
+        second=ht.resolved_request({**body(),"messages":[{"role":"user","content":"Second protocol case."}]},pol)
+        visible=([1],[2],["gen"],{},"stop",{"mode":"full-native-completion"})
+        def row(r,i,amount,status="usable"):
+            a=ht.attempt_record(ht.ordered(r),pol,i)
+            raw=response();raw["id"]=str(i);raw["usage"]["cost"]=amount/1_000_000
+            return {"attempt":a,"response":ht.response_record(a,ht.ordered(raw)),"resolution":None,
+                    "status":status,"accounted":[20,12,amount]}
+        with patch.object(ht,"reconstruct",side_effect=ValueError("rejected receipt")):
+            with self.assertRaisesRegex(ValueError,"^hosted actual per-call usage exceeded the reviewed ceiling$"):
+                ht.validate_ledger([row(req,0,11,"rejected")],pol,None)
+        with patch.object(ht,"reconstruct",return_value=visible):
+            self.assertEqual(ht.validate_ledger([row(req,0,6)],pol,None)[1],[20,12,6])
+            with self.assertRaisesRegex(ValueError,"^hosted policy budget exhausted$"):
+                ht.validate_ledger([row(req,0,6),row(second,1,6)],pol,None)
+            with self.assertRaisesRegex(ValueError,"^hosted policy budget exhausted$"):
+                ht.validate_ledger([row(req,0,6)],pol,None,requested=True,next_request=second)
+            # Unbound but structurally valid seeded pair with altered tool result.
+            spec=ht.importlib.util.spec_from_file_location("context_ledger_fixture",ht.fixture_inventory()[2])
+            adapter=ht.importlib.util.module_from_spec(spec);spec.loader.exec_module(adapter)
+            forged=ht.resolved_request({**body(),"tools":adapter.TOOLS,"tool_choice":"auto"},pol)
+            msg={"role":"assistant","content":"","reasoning_content":"","tool_calls":[
+                {"type":"function","id":"protocol-forged","function":{"name":"list_dir","arguments":'{"path":"."}'}}]}
+            assistant,result=ht.fixture_result(forged,msg,pol)
+            forged["messages"] += [assistant,{**result,"content":result["content"]+"unbound"}]
+            with self.assertRaisesRegex(ValueError,"^hosted context seeded fixture result differs$"):
+                ht.validate_ledger([row(forged,0,1)],pol,None)
 
     def test_context_opening_and_transport_cannot_bypass_receipt_sequence(self):
         pol=tool_context_policy()
@@ -800,6 +1114,49 @@ class HostedContextProtocolTests(unittest.TestCase):
             lambda p:p["windows"].append(copy.deepcopy(window))):
             bad=copy.deepcopy(panel); mutation(bad)
             with self.assertRaises(ValueError): ht.validate_window_receipts(bad,pol,idx,used)
+
+        # Keep the corrupt role claim and its digest internally consistent.
+        # Only the context-mask backstop should refuse, not a mismatched hash.
+        bad_idx=copy.deepcopy(idx)
+        k0=turns[0]["request_sha256"]
+        p0,g0,_,r0,raw0,ex0=bad_idx[k0]
+        bad_mask=["gen","ctx"]
+        bad_idx[k0]=(p0,g0,bad_mask,r0,raw0,ex0)
+        bad=copy.deepcopy(panel)
+        bad["windows"][0]["roles"][len(p0)]="gen"
+        prov=bad["windows"][0]["provenance"]
+        prov["scored_generated"]=2
+        prov["turns"][0]["generated_roles_sha256"]=ht.digest(bad_mask)
+        with self.assertRaisesRegex(ValueError,"^hosted context receipt must be exact conditioned prefix before visible turn$"):
+            ht.validate_window_receipts(bad,pol,bad_idx,used)
+        bad=copy.deepcopy(panel)
+        bad["windows"][0]["provenance"]["generation"]["receipt_status"]="context-only"
+        with self.assertRaisesRegex(ValueError,"^hosted final turn provenance differs$"):
+            ht.validate_window_receipts(bad,pol,idx,used)
+        lone=copy.deepcopy(window)
+        lone.update(tokens=p0+g0,roles=["ctx"]*4)
+        lone["provenance"].update(turns=[turns[0]],scored_end_turn=1,scored_generated=0)
+        with self.assertRaisesRegex(ValueError,"^hosted context receipt must be exact conditioned prefix before visible turn$"):
+            ht.validate_window_receipts({"windows":[lone]},pol,idx,used)
+        for field in ("next_wire_sha256","next_prompt_ids_sha256"):
+            bad=copy.deepcopy(panel);bad_idx=copy.deepcopy(idx)
+            ex=bad_idx[k0][5]
+            ex["fixture_continuation"][field]="f"*64
+            bad["windows"][0]["provenance"]["turns"][0]["reconstruction_extent"]=ex
+            with self.assertRaisesRegex(ValueError,"^hosted context receipt must be exact conditioned prefix before visible turn$"):
+                ht.validate_window_receipts(bad,pol,bad_idx,used)
+        k1=turns[1]["request_sha256"]
+        visible=copy.deepcopy(window)
+        visible["provenance"].update(turns=[turns[1]],scored_end_turn=1)
+        ht.validate_window_receipts({"windows":[visible]},pol,{k1:idx[k1]},[k1])
+        duplicate=copy.deepcopy(visible);duplicate["id"]="duplicate-visible"
+        with self.assertRaisesRegex(ValueError,"^hosted context window cannot reuse a receipt$"):
+            ht.validate_window_receipts({"windows":[visible,duplicate]},pol,{k1:idx[k1]},[k1])
+        with self.assertRaisesRegex(ValueError,"^hosted context receipt missing conditioned window$"):
+            ht.validate_window_receipts({"windows":[visible]},pol,idx,used)
+        extra_key="f"*64
+        with self.assertRaisesRegex(ValueError,"^hosted context receipt missing conditioned window$"):
+            ht.validate_window_receipts(panel,pol,{**idx,extra_key:idx[k1]},used+[extra_key])
 
     @unittest.skipUnless(os.getenv("QWEN4_MOE_TEST_HOSTED_TOOL_REJECTED_RECEIPT") and os.getenv("QWEN4_MOE_TEST_SNAPSHOT"),
                          "actual private A01 diagnostic optional")

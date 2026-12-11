@@ -647,6 +647,19 @@ def build_set(*, family: str, model: str, checkpoint: str, version: str, arm: di
             for kind in ("native user turn", "raw repository text (renderer rewrites the scored turn)")}
         manifest["recipe"].update(version=recipe_identity(recipe),
             prompt_roles="conditioning history and tool results ctx; this window's assistant turns gen")
+        if tool_context:
+            # Versioned hosted route changes conditioning only; record exactly
+            # what the builder does rather than imply cross-window histories.
+            manifest["recipe"]["hosted_context"] = {
+                "A_task_history": "fresh-independent-task-per-window",
+                "max_context_only_turns_per_window": 1,
+                "continuation": "exact-deterministic-read-only-public-fixture",
+                "failure": "stop-no-replacement",
+            }
+            manifest["recipe"]["prompt_roles"] = (
+                "opening, tool results and structured-tool receipt positions ctx; "
+                "only verified visible assistant data gen")
+
     if getattr(probe, "identity", {}).get("text_source") in ("api", "hf", "engine"):
         manifest["reference_snapshot"] = {
             key: arm[key] for key in ("checkpoint", "snapshot_revision", "config_sha256", "tokenizer_sha256")}
