@@ -170,6 +170,30 @@ fn mc_compact_views_inventory_the_trellis_keep_list_and_refuse_breaks() -> anyho
 }
 
 #[test]
+fn mc_views_plan_with_every_tensor_classified() -> anyhow::Result<()> {
+    // Every view's whole checkpoint goes through the planner's census: the compact views'
+    // trellis head (`lm_head.{trellis, suh, svh, <codebook>}`) once matched no rule and
+    // refused every k8/k6-compact launch, while the per-tensor contract tests passed.
+    for codebook in ["mcg", "mul1", "fitq"] {
+        let dir = snapshot(codebook);
+        for view in [CoreView::Original, CoreView::K8Compact, CoreView::K6Compact] {
+            let input = crate::plan::PlanInput::open_view(&CheckpointView::select(dir.path(), view)?)?;
+            let report = input.plan(&crate::plan::PlanOptions::default())?;
+            assert!(report.unclassified.is_empty(), "{codebook} {view:?}: {:?}", report.unclassified);
+            let head = report.components.iter().find(|c| c.component == Component::LmHead)
+                .unwrap_or_else(|| panic!("{codebook} {view:?}: no lm_head component"));
+            assert_eq!(head.rejected, 0, "{codebook} {view:?}: {:?}", head.rejections);
+            // Native MTP experts are refused with EXL3 routed experts (DFlash2 speculates).
+            let rejected = report.components.iter()
+                .filter(|c| c.rejected > 0 && c.component != Component::SpeculatorExpert)
+                .map(|c| (c.component, c.rejections.first())).collect::<Vec<_>>();
+            assert!(rejected.is_empty(), "{codebook} {view:?}: {rejected:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn mc_expert_catalog_selects_the_qwen4moe_package_per_codebook() -> anyhow::Result<()> {
     for (codebook, expected, tiers, name) in [
         ("mcg", crate::Exl3Codebook::Mcg, [4, 5], "exl3-qwen4moe-k45"),
