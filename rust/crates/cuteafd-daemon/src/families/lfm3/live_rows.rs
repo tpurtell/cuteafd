@@ -38,11 +38,6 @@ use std::cell::Cell;
 /// Family name the shared resolver logs and errors with.
 pub(crate) const FAMILY: &str = "lfm3";
 
-/// Whether LFM3 bucketed decode graphs have cleared bitwise, fidelity, graph
-/// VRAM and ABBA qualification. Until then the default `auto` keeps LFM3's
-/// padded ladder; only an explicit `on` captures live buckets.
-pub(crate) const QUALIFIED: bool = false;
-
 /// The head segment stays in its bucketed whole-step graph: both of its programs
 /// run their live twins. TP1 widens after the graph at the live count.
 pub(crate) const TAIL_CAPTURE_POLICY: BucketedTailCapturePolicy = BucketedTailCapturePolicy::LiveInsideGraph;
@@ -117,8 +112,8 @@ pub(crate) fn requirements(missing: Vec<String>, capacity: usize, decode_rows: u
 
 /// Resolves `--decode-graph-buckets` through the shared resolver. `on` fails
 /// closed on `--decode-graphs false`, a missing or malformed `*_live` twin, an
-/// ineligible launch shape and a straddled route; `auto` stays off until
-/// [`QUALIFIED`].
+/// ineligible launch shape and a straddled route. Serving selects its measured
+/// mode before calling this preflight. The golden keeps auto padded.
 pub(crate) fn resolve(requested: DecodeGraphBuckets, qualified: bool, graphs: impl Into<DecodeGraphState>, max_rows: usize,
     requirements: impl FnOnce() -> Result<LiveDecodeRequirements>) -> Result<bool> {
     let mode = effective_mode(requested, qualified);
@@ -146,7 +141,7 @@ pub(crate) fn resolve(requested: DecodeGraphBuckets, qualified: bool, graphs: im
 /// resolves: a zero reserve runs decode eagerly, so `on` fails closed.
 pub(crate) fn resolve_launch(requested: DecodeGraphBuckets, graphs: DecodeGraphState, programs: &cuteafd_ffi::programs::Programs<'_>,
     world: usize, formats: cuteafd_loader::families::lfm3::cache::KvFormats, capacity: usize, decode_rows: usize) -> Result<bool> {
-    resolve(requested, QUALIFIED, graphs, decode_rows,
+    resolve(requested, false, graphs, decode_rows,
         || Ok(requirements(super::programs::missing_live(programs, world, formats)?, capacity, decode_rows)))
 }
 
@@ -183,7 +178,6 @@ mod tests {
     #[test]
     fn auto_stays_on_the_padded_ladder_until_qualified_and_off_never_probes() {
         assert_eq!(DecodeGraphBuckets::default(), DecodeGraphBuckets::Auto);
-        assert!(!QUALIFIED);
         assert_eq!(effective_mode(DecodeGraphBuckets::Auto, false), DecodeGraphBuckets::Off);
         assert_eq!(effective_mode(DecodeGraphBuckets::Auto, true), DecodeGraphBuckets::Auto);
         assert_eq!(effective_mode(DecodeGraphBuckets::On, false), DecodeGraphBuckets::On);
@@ -191,12 +185,12 @@ mod tests {
         for mode in [DecodeGraphBuckets::Auto, DecodeGraphBuckets::Off] {
             let probed = Cell::new(false);
             let watch = || { probed.set(true); ready() };
-            let qualified = mode == DecodeGraphBuckets::Off || QUALIFIED;
+            let qualified = mode == DecodeGraphBuckets::Off;
             assert!(!resolve(mode, qualified, true, 64, watch).unwrap());
             assert!(!probed.get(), "{mode:?} never probes, binds or captures live buckets");
         }
         for max_rows in [1, 4, 24, 32, 64] {
-            assert!(resolve(DecodeGraphBuckets::On, QUALIFIED, true, max_rows, ready).unwrap(), "{max_rows}");
+            assert!(resolve(DecodeGraphBuckets::On, false, true, max_rows, ready).unwrap(), "{max_rows}");
             assert!(resolve(DecodeGraphBuckets::Auto, true, true, max_rows, ready).unwrap(), "{max_rows}");
         }
         // Padded and zero-waste steps key through one function.
@@ -212,27 +206,27 @@ mod tests {
 
     #[test]
     fn on_fails_closed_and_auto_falls_back() {
-        let error = resolve(DecodeGraphBuckets::On, QUALIFIED, false, 64, ready).unwrap_err().to_string();
+        let error = resolve(DecodeGraphBuckets::On, false, false, 64, ready).unwrap_err().to_string();
         assert!(error.contains("--decode-graphs true") && error.contains(FAMILY), "{error}");
         assert!(!resolve(DecodeGraphBuckets::Auto, true, false, 64, ready).unwrap());
         // `CUTEAFD_GPU_GRAPH_RESERVE=0` runs decode eagerly: `on` fails closed, `auto` stays padded.
         let zero = DecodeGraphState::effective(true, [cuteafd_loader::placement::graph_reserve::disabled(0)]);
-        let error = resolve(DecodeGraphBuckets::On, QUALIFIED, zero, 64, ready).unwrap_err().to_string();
+        let error = resolve(DecodeGraphBuckets::On, false, zero, 64, ready).unwrap_err().to_string();
         assert!(error.contains("GPU_GRAPH_RESERVE"), "{error}");
         assert!(!resolve(DecodeGraphBuckets::Auto, true, zero, 64, ready).unwrap());
         let missing = || Ok(requirements(vec!["lfm3_tp1_ffn_live".into(), "lfm3_linear_2048_128000_live".into()], 4096, 64));
-        let error = resolve(DecodeGraphBuckets::On, QUALIFIED, true, 64, missing).unwrap_err().to_string();
+        let error = resolve(DecodeGraphBuckets::On, false, true, 64, missing).unwrap_err().to_string();
         assert!(error.contains("lfm3_tp1_ffn_live") && error.contains("lfm3_linear_2048_128000_live"), "{error}");
         assert!(!resolve(DecodeGraphBuckets::Auto, true, true, 64, missing).unwrap());
         // A narrow prefill capacity splits decode rows across full-attention groups.
         let narrow = || Ok(requirements(Vec::new(), 512, 64));
-        let error = resolve(DecodeGraphBuckets::On, QUALIFIED, true, 64, narrow).unwrap_err().to_string();
+        let error = resolve(DecodeGraphBuckets::On, false, true, 64, narrow).unwrap_err().to_string();
         assert!(error.contains("full attention") && error.contains("32-row groups"), "{error}");
         assert!(!resolve(DecodeGraphBuckets::Auto, true, true, 64, narrow).unwrap());
-        assert!(resolve(DecodeGraphBuckets::On, QUALIFIED, true, 32, || Ok(requirements(Vec::new(), 512, 32))).unwrap());
+        assert!(resolve(DecodeGraphBuckets::On, false, true, 32, || Ok(requirements(Vec::new(), 512, 32))).unwrap());
         // A malformed twin is an error under `on`; `auto` keeps the padded ladder.
         let malformed = || anyhow::bail!("lfm3_tp1_ffn_live: geometry max_rows differs from lfm3_tp1_ffn");
-        let error = resolve(DecodeGraphBuckets::On, QUALIFIED, true, 64, malformed).unwrap_err().to_string();
+        let error = resolve(DecodeGraphBuckets::On, false, true, 64, malformed).unwrap_err().to_string();
         assert!(error.contains("geometry max_rows"), "{error}");
         assert!(!resolve(DecodeGraphBuckets::Auto, true, true, 64, malformed).unwrap());
         // A straddled projection retile.

@@ -252,7 +252,7 @@ fn capture_cycle(cycle: Cycle) -> bool {
 
 /// Opt-in peer diagnostics bake host issue ordinals and fault hooks fire on
 /// host pushes: both keep TP2 steps eager so neither goes stale in a replay.
-fn peer_host_hooks() -> bool {
+pub(super) fn peer_host_hooks() -> bool {
     cuteafd_loader::serving_capacity::peer_wait_diagnostics()
         || crate::shared::fault::drop_push_wait_timeout().is_some()
 }

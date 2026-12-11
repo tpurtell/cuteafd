@@ -7,6 +7,7 @@ use crate::{
         layout::{self, LayoutOptions},
         ExpertPlacement, PlanInput, PlanReport, SolvedPhaseLedger,
     },
+    serving_capacity::{lfm3_graphs, peer_wait_diagnostics},
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{
@@ -49,7 +50,7 @@ pub(super) fn layout(
         rows,
         head_rows: heads,
         scratch_bytes: scratch,
-        programs: selected,
+        programs: mut selected,
     } = programs::inventory(&manifest, ranks, opts.lfm3_kv)?;
     let slots = usize::try_from(opts.resolved_concurrency("lfm3"))?;
     ensure!(
@@ -80,6 +81,24 @@ pub(super) fn layout(
     } else {
         opts.context_tokens
     };
+    let peer_diagnostics = peer_wait_diagnostics();
+    let graph_selection = lfm3_graphs::select(
+        lfm3_graphs::Launch {
+            requested: opts.decode_graph_buckets,
+            decode_graphs: opts.decode_graphs,
+            ranks,
+            formats: opts.lfm3_kv,
+            context,
+            prefill_rows: unit_rows as u64,
+            decode_rows: opts.decode_rows as usize,
+            pool_tokens: opts.pool_tokens,
+            peer_diagnostics,
+        },
+        &input.checkpoint().snapshot,
+        &manifest,
+    )?;
+    let live = graph_selection.live();
+    selected.names.extend(graph_selection.live_programs);
     let geometry = model
         .config
         .cache_geometry(opts.lfm3_kv, ranks, unit_rows as u64)?;
@@ -142,9 +161,6 @@ pub(super) fn layout(
             source: "host/cgroup MemAvailable".into(),
         },
     });
-    let graphs = (0..ranks)
-        .map(|r| crate::serving_capacity::lfm3_graphs::policy(ranks, r, opts.decode_graphs))
-        .collect::<Result<Vec<_>, _>>()?;
     let plan = lfm3_placement::solve(
         input.checkpoint(),
         lfm3_placement::Settings {
@@ -154,17 +170,18 @@ pub(super) fn layout(
             rows: unit_rows,
             head_rows: heads.min(unit_rows),
             device_sampling: true,
-            peer_diagnostics: crate::serving_capacity::peer_wait_diagnostics(),
+            peer_diagnostics,
             mark_slots: usize::try_from(marks)?,
             pool: opts.pool_tokens,
             target: opts.target_pool_tokens,
             host_prefix,
-            graphs: &graphs,
+            graphs: &graph_selection.reserves,
             weight_limit: placement::ResidentWeights(opts.weight_budget_bytes),
         },
         budgets,
         scratch,
     )?;
+    ensure!(!live || plan.pool_tokens >= context, "LFM3 live decode requires a KV pool for the measured context");
     let mut devices = Vec::new();
     for (rank, (context_bytes, code)) in baseline.into_iter().enumerate() {
         let mut items = plan.items(p::Location::coordinator(rank as u8))?;

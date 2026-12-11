@@ -3214,6 +3214,7 @@ audio_encoder_hash=""
   if [[ "$family" == lfm3 ]]; then
     plan_draft_args+=(--gqa-kv-cache "$lfm3_kv" --swa-kv-cache "$lfm3_swa_kv"
       --prefix-cache-entries "$effective_prefix_entries")
+    [[ -z "$decode_graph_buckets" ]] || plan_draft_args+=(--decode-graph-buckets "$decode_graph_buckets")
     [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || plan_draft_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
