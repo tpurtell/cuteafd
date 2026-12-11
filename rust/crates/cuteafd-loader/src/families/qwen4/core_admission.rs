@@ -45,16 +45,24 @@ impl CoreStageLayout {
         ensure!((1..=4096).contains(&rows), "Qwen4 MoE compact stage rows {rows}");
         let bf16 = |width: usize| rows.checked_mul(width).and_then(|n| n.checked_mul(2))
             .context("Qwen4 MoE compact stage overflow");
-        let attention = cfg.heads * cfg.head_dim;
-        let kv = cfg.kv_heads * cfg.head_dim;
+        let width = |a: usize, b: usize| a.checked_mul(b).context("Qwen4 MoE compact stage width overflow");
+        let attention = width(cfg.heads, cfg.head_dim)?;
+        let kv = width(cfg.kv_heads, cfg.head_dim)?;
+        let index_qk = width(cfg.index_heads.checked_add(1).context("Qwen4 MoE index heads overflow")?,
+            cfg.index_head_dim)?;
         let shared = cfg.shared_intermediate;
+        // The GDN widths from their own fields, checked (the shared helpers multiply unchecked).
+        let gdn = cfg.gdn_geometry();
+        let gdn_value = width(gdn.value_heads, gdn.value_dim)?;
+        let gdn_conv = width(2, width(gdn.key_heads, gdn.key_dim)?)?.checked_add(gdn_value)
+            .context("Qwen4 MoE compact stage width overflow")?;
         Ok(Self { rows, extents: BTreeMap::from([
-            ("qkv", bf16(cfg.gdn_conv_width().max(2 * attention))?),
-            ("z", bf16(cfg.gdn_value_width())?),
+            ("qkv", bf16(gdn_conv.max(width(2, attention)?))?),
+            ("z", bf16(gdn_value)?),
             ("k", bf16(kv)?),
             ("v", bf16(kv)?),
-            ("index_qk", bf16((cfg.index_heads + 1) * cfg.index_head_dim)?),
-            ("values", bf16(cfg.gdn_value_width().max(attention))?),
+            ("index_qk", bf16(index_qk)?),
+            ("values", bf16(gdn_value.max(attention))?),
             ("gate", bf16(shared)?),
             ("up", bf16(shared)?),
             ("hidden", bf16(shared)?),
@@ -231,6 +239,15 @@ mod tests {
         assert_eq!((row("gate"), row("down"), row("logit")), (cfg.shared_intermediate, cfg.hidden, 1));
         assert_eq!(stage.bytes()?, stage.extents.values().sum::<usize>());
         assert!(CoreStageLayout::new(&cfg, 0).is_err() && CoreStageLayout::new(&cfg, 4097).is_err());
+        // Unbounded config dimensions are refused as an error, never a wrapped or panicking extent.
+        for oversized in [Qwen4Config { heads: usize::MAX, ..cfg.clone() },
+            Qwen4Config { kv_heads: usize::MAX / 2, ..cfg.clone() },
+            Qwen4Config { index_heads: usize::MAX, ..cfg.clone() },
+            Qwen4Config { shared_intermediate: usize::MAX / 2, ..cfg.clone() },
+            Qwen4Config { gdn_value_heads: usize::MAX, ..cfg.clone() },
+            Qwen4Config { gdn_key_heads: usize::MAX / 2, ..cfg.clone() }] {
+            assert!(CoreStageLayout::new(&oversized, 64).is_err());
+        }
         Ok(())
     }
 
