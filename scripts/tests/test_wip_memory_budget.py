@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tomllib
@@ -878,6 +879,133 @@ def test_wip_dry_run_prints_resolved_memory_flags_jobs_and_locks(tmp_path: Path)
     )
     assert res_bad_jobs.returncode == 2
     assert "CUTEAFD_EXPORT_JOBS must be a positive integer" in res_bad_jobs.stderr
+    assert not marker.exists()
+
+
+def test_wip_dry_run_resolves_peerswarm_item_id_from_worktree(tmp_path: Path):
+    """Item #617 Part B: real ./wip.sh --dry-run resolves PEERSWARM_ITEM_ID from worktrees.item_id
+    when run inside a peerswarm worktree with PEERSWARM_ITEM_ID unset, preserves an explicit
+    PEERSWARM_ITEM_ID, and stays a clean no-op when unmapped/NULL/outside a worktree."""
+    cfg = tmp_path / "dry-item.config"
+    _write_fake_wip_config(cfg)
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    marker = tmp_path / "external-tools.log"
+    _write_dry_run_stubs(stub_bin, marker)
+
+    ws_root = tmp_path / "ws-item617"
+    state_dir = ws_root / "peerswarm.state"
+    db_path = state_dir / "work" / "peerswarm.db"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    cache_root = state_dir / "caches"
+    cache_root.mkdir(parents=True, exist_ok=True)
+    (ws_root / "peerswarm.toml").write_text(
+        '[project]\nname = "cuteafd"\nstate_dir = "peerswarm.state"\n',
+        encoding="utf-8",
+    )
+
+    def _stage_checkout(dest: Path) -> Path:
+        dest.mkdir(parents=True, exist_ok=True)
+        for name in ("scripts", "python", "rust", "docker", "third_party", "peerswarm.toml"):
+            src = REPO / name
+            if src.exists():
+                (dest / name).symlink_to(src)
+        wip_copy = dest / "wip.sh"
+        wip_copy.write_bytes(WIP_SH.read_bytes())
+        wip_copy.chmod(0o755)
+        return wip_copy
+
+    wt_617 = state_dir / "peers" / "agy" / "tasks" / "cachegc-617"
+    wt_null = state_dir / "peers" / "agy" / "tasks" / "null-item"
+    outside_wt = tmp_path / "outside-repo"
+    wip_617 = _stage_checkout(wt_617)
+    wip_null = _stage_checkout(wt_null)
+    wip_outside = _stage_checkout(outside_wt)
+
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "CREATE TABLE worktrees ("
+        "path TEXT PRIMARY KEY, peer_id TEXT NOT NULL, task_slug TEXT NOT NULL, "
+        "branch TEXT NOT NULL, item_id INTEGER, created_at TEXT NOT NULL)"
+    )
+    conn.executemany(
+        "INSERT INTO worktrees (path, peer_id, task_slug, branch, item_id, created_at) "
+        "VALUES (?, 'agy', ?, 'work/agy/test', ?, '2026-12-11T00:00:00Z')",
+        [
+            (os.path.realpath(wt_617), "cachegc-617", 617),
+            (os.path.realpath(wt_null), "null-item", None),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    mem120, cgm120, cgr120 = _write_host_mem_fixtures(tmp_path / "m120-item", total_gib=183.8, avail_gib=120.0)
+    base_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in (
+            "PEERSWARM_ITEM_ID",
+            "PEERSWARM_ITEM",
+            "PEERSWARM_ROOT",
+            "CUTEAFD_WIP_COORDINATOR_MEMORY_LIMIT",
+            "CUTEAFD_EXPORT_JOBS",
+            "CUTEAFD_WIP_BUILD_SLOT",
+        )
+    }
+    base_env["PATH"] = f"{stub_bin}:{base_env['PATH']}"
+    base_env["CUTEAFD_CACHE_ROOT"] = str(cache_root)
+    base_env["TEST_WIP_MEMINFO"] = str(mem120)
+    base_env["TEST_WIP_CGROUP_MEMBERSHIP"] = str(cgm120)
+    base_env["TEST_WIP_CGROUP_ROOT"] = str(cgr120)
+
+    # 1. Inside worktree with PEERSWARM_ITEM_ID unset (and PEERSWARM_ROOT unset) -> resolves 617!
+    res_auto = subprocess.run(
+        ["bash", str(wip_617), "--slot", "item617-dry", "--role", "coordinator", "--config", str(cfg), "--dry-run"],
+        cwd=wt_617,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert res_auto.returncode == 0, res_auto.stderr
+    assert "  PeerSwarm item: 617\n" in res_auto.stdout, res_auto.stdout
+    assert not marker.exists(), f"--dry-run must not invoke external tools: {marker.read_text()}"
+
+    # 2. Explicit PEERSWARM_ITEM_ID already set -> preserved!
+    res_explicit = subprocess.run(
+        ["bash", str(wip_617), "--slot", "item617-dry", "--role", "coordinator", "--config", str(cfg), "--dry-run"],
+        cwd=wt_617,
+        env={**base_env, "PEERSWARM_ITEM_ID": "999"},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert res_explicit.returncode == 0, res_explicit.stderr
+    assert "  PeerSwarm item: 999\n" in res_explicit.stdout, res_explicit.stdout
+
+    # 3. Worktree with NULL item_id -> clean no-op (<unset>)!
+    res_null = subprocess.run(
+        ["bash", str(wip_null), "--slot", "item617-dry", "--role", "coordinator", "--config", str(cfg), "--dry-run"],
+        cwd=wt_null,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert res_null.returncode == 0, res_null.stderr
+    assert "  PeerSwarm item: <unset>\n" in res_null.stdout, res_null.stdout
+
+    # 4. Outside peerswarm worktree -> clean no-op (<unset>)!
+    res_outside = subprocess.run(
+        ["bash", str(wip_outside), "--slot", "item617-dry", "--role", "coordinator", "--config", str(cfg), "--dry-run"],
+        cwd=outside_wt,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert res_outside.returncode == 0, res_outside.stderr
+    assert "  PeerSwarm item: <unset>\n" in res_outside.stdout, res_outside.stdout
     assert not marker.exists()
 
 

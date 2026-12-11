@@ -11,6 +11,19 @@ source "$repo_root/scripts/lib/cdi-gpus.sh"
 source "$repo_root/scripts/build/compiler-cache.sh"
 source "$repo_root/scripts/build/build-caches.sh"
 cuteafd_build_cache_defaults
+wip_resolve_peerswarm_item_id() {
+  if [[ -n "${PEERSWARM_ITEM_ID:-}" || -n "${PEERSWARM_ITEM:-}" ]]; then
+    return 0
+  fi
+  local resolved=""
+  if declare -F peerswarm_worktree_item_id >/dev/null 2>&1; then
+    resolved="$(peerswarm_worktree_item_id "$repo_root" 2>/dev/null || true)"
+  fi
+  if [[ "$resolved" =~ ^[1-9][0-9]*$ ]]; then
+    export PEERSWARM_ITEM_ID="$resolved"
+  fi
+}
+wip_resolve_peerswarm_item_id
 wip_toolchain_hash="$(python3 "$repo_root/scripts/build/dev-toolchain.py")"
 audio_aot="${CUTEAFD_WIP_AUDIO_AOT:-OFF}"
 case "$audio_aot" in ON|OFF) ;; *) release_die "CUTEAFD_WIP_AUDIO_AOT must be ON or OFF, got: $audio_aot" ;; esac
@@ -326,6 +339,7 @@ if ((dry_run)); then
   echo "WIP dry-run passed; no container, image, SSH or build operation was performed."
   echo "  config: $RELEASE_CONFIG"
   echo "  slot: $slot (role $role)"
+  echo "  PeerSwarm item: ${PEERSWARM_ITEM_ID:-${PEERSWARM_ITEM:-<unset>}}"
   echo "  containers: $(release_wip_container coordinator), $(release_wip_container spark-expert)"
   echo "  WIP root: ${WIP_ROOT:-$(cuteafd_cache_root)/builds/wip${WIP_INSTANCE:+-$WIP_INSTANCE}}"
   echo "  coordinator memory limit: ${wip_coordinator_memory_limit_gib} GiB (--memory ${wip_coordinator_memory_limit_bytes} --memory-swap ${wip_coordinator_memory_limit_bytes}; ${wip_coordinator_memory_limit_source}, host total ${wip_host_total_gib} GiB)"
