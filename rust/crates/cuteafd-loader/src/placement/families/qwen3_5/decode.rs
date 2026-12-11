@@ -47,6 +47,14 @@ impl DecodeShape {
         })
     }
 
+    /// Validate the shipping M64 envelope without treating allocated slots as
+    /// live lane members. Wider shapes remain CPU-only candidates.
+    pub fn validate_public(self, concurrency: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(self.capacity == DecodeCapacity::M64 && (1..=self.rows).contains(&concurrency),
+            "dense Qwen live decode budget {} must cover {concurrency} lanes within M64", self.rows);
+        Ok(())
+    }
+
     pub const fn rows(self) -> usize { self.rows }
     pub const fn capacity(self) -> DecodeCapacity { self.capacity }
 
