@@ -4589,10 +4589,12 @@ def test_required_locks_malformed_unknown_uncovered_and_bad_grant_fail_closed(re
     assert (root / 'jit/protected_raptor.cubin').is_file()
 
     # 5. Also verify acquire_peerswarm_host_lease rejects a broken peerswarm binary whose ready-file
-    #    reports partial resources or exclusive=False (zero deletions!).
+    #    reports partial resources, exclusive=False, or malformed ticket_seq (zero deletions!).
     for idx, (grant_payload, expected_reason) in enumerate((
         ({'ticket_seq': 701, 'resources': ['build', 'cpu-gate'], 'exclusive': True}, 'lease_grant_mismatch'),
         ({'ticket_seq': 702, 'resources': ['build', 'export-mem', 'cpu-gate'], 'exclusive': False}, 'lease_not_exclusive'),
+        ({'ticket_seq': 'not-an-int', 'resources': ['build', 'export-mem', 'cpu-gate'], 'exclusive': True}, 'lease_grant_malformed'),
+        ({'ticket_seq': True, 'resources': ['build', 'export-mem', 'cpu-gate'], 'exclusive': True}, 'lease_grant_malformed'),
     )):
         bad_ps = cluster['tmp'] / f'bad_ps_{idx}'
         bad_ps.write_text(textwrap.dedent(f"""\
