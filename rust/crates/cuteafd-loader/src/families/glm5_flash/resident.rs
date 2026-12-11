@@ -467,13 +467,14 @@ mod tests {
         let home = std::env::var_os("HF_HOME").map(std::path::PathBuf::from)
             .unwrap_or_else(|| "/mnt/sparknest/hf-home".into());
         // The retired standalone Core-FP8 checkpoint is the MC checkpoint's fp8-compact view.
-        // Expected: (single-rank weights, TP2 rank-0 weights, TP2 rank-1 weights before the router replica).
+        // Expected: (single-rank, TP2 rank-0, TP2 rank-1 before the router replica, single-rank packed head).
+        // Measured: packing the head leaves the fp8-compact total unchanged.
         for (model, revision, view, expected) in [
             ("wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-MC", "175fb98fab962a07f9ec77d51c0f7505eb0091b6",
                 crate::plan::checkpoint::CoreView::Fp8Compact,
-                (8_838_194_176, 5_021_134_848, 4_287_444_480)),
+                (8_838_194_176, 5_021_134_848, 4_287_444_480, 8_838_194_176)),
             ("zai-org/GLM-5.3-Flash", "", crate::plan::checkpoint::CoreView::Original,
-                (14_034_716_416, 7_936_512_768, 6_568_588_800))] {
+                (14_034_716_416, 7_936_512_768, 6_568_588_800, 14_034_716_416 - 1_268_776_960 + 956_074_752))] {
             let resolved = crate::resolve_snapshot_at_revision(model, Some(&home),
                 Some(revision).filter(|r| !r.is_empty())).unwrap();
             let path = resolved.snapshot_path.unwrap_or_else(|| panic!("required checkpoint {model} missing"));
@@ -487,7 +488,7 @@ mod tests {
             let router = router_replica_bytes(&checkpoint, &cfg, cfg.layers).unwrap();
             assert_eq!(single[0].embedding, 1_268_776_960, "{model}");
             assert_eq!(single[0].weights, expected.0, "{model}");
-            assert_eq!(packed[0].weights, expected.0 - 1_268_776_960 + 956_074_752, "{model}");
+            assert_eq!(packed[0].weights, expected.3, "{model}");
             assert_eq!((split[0].weights, split[1].weights), (expected.1, expected.2 + router), "{model}");
             assert_eq!(split[1].embedding, 0);
         }
