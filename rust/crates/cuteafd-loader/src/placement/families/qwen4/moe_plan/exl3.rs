@@ -156,15 +156,24 @@ impl Exl3Experts {
 
     /// Fail closed unless `allocations` (a solved ledger) holds exactly this recipe's EXL3
     /// owners, once each, at their location, lifetime and bytes: no missing owner, no copy
-    /// on another rank or lifetime, and no draft arena or workspace without native MTP.
+    /// on another rank or lifetime, and no draft arena or workspace without native MTP. A
+    /// request tail (`{owner}.tail`) passes only beside its own admitted owner, at that
+    /// owner's location and lifetime, once.
     fn check_ledger(&self, allocations: &[Allocation]) -> Result<()> {
+        let expected = self.owners()?;
         let mut actual = BTreeMap::new();
-        for a in allocations.iter().filter(|a| a.view.is_none() && !a.id.ends_with(".tail")
+        let mut tails = std::collections::BTreeSet::new();
+        for a in allocations.iter().filter(|a| a.view.is_none()
             && (a.id.starts_with("experts.exl3.") || a.id.starts_with("qwen4moe:exl3."))) {
+            if let Some(owner) = a.id.strip_suffix(".tail") {
+                ensure!(expected.get(&(a.location, owner.to_owned())).is_some_and(|(lifetime, _)| *lifetime == a.lifetime)
+                    && tails.insert((a.location, owner.to_owned())),
+                    "Qwen4 MoE solved ledger carries EXL3 request tail {} at {:?} with no admitted owner", a.id, a.location);
+                continue;
+            }
             ensure!(actual.insert((a.location, a.id.clone()), (a.lifetime, a.bytes)).is_none(),
                 "Qwen4 MoE solved ledger carries EXL3 owner {} twice at {:?}", a.id, a.location);
         }
-        let expected = self.owners()?;
         ensure!(actual == expected, "Qwen4 MoE solved EXL3 owners differ from the admitted shape (native MTP {}): \
             unexpected {:?}, missing {:?}", self.mtp.is_some(),
             actual.iter().filter(|(k, v)| expected.get(*k) != Some(*v)).map(|(k, _)| k).collect::<Vec<_>>(),
@@ -255,6 +264,24 @@ mod tests {
             let mut doubled = full.clone();
             doubled.push(full.iter().find(|a| a.id.starts_with("qwen4moe:exl3.rtx0.mtp.")).unwrap().clone());
             assert!(with.check_ledger(&doubled).is_err());
+            // Request tails pass only beside their own owner (#615 review R2): a foreign
+            // tail, the MTP arena's tail without MTP, a misplaced, mis-lived or repeated tail.
+            let tail = |id: String, location, lifetime| Allocation::buffer(id, location, 2 << 20, lifetime,
+                Category::Experts, "tail");
+            let (rank0, draft) = (Location::coordinator(0), super::super::DRAFT);
+            let mtp_tail = format!("{}.tail", mtp.arena.id());
+            let with_extra = |base: &[Allocation], extra: Allocation| { let mut l = base.to_vec(); l.push(extra); l };
+            for (checker, ledger) in [
+                (&with, with_extra(&full, tail("experts.exl3.gpu.0.foreign.tail".into(), rank0, Lifetime::RESIDENT))),
+                (&with, with_extra(&full, tail("qwen4moe:exl3.rtx0.stray.tail".into(), rank0, Lifetime::RESIDENT))),
+                (&with, with_extra(&full, tail(mtp_tail.clone(), Location::coordinator(1), draft))),
+                (&with, with_extra(&full, tail(mtp_tail.clone(), rank0, draft))),
+                (&with, full.iter().cloned().map(|mut a| { if a.id == mtp_tail { a.lifetime = Lifetime::RESIDENT; } a })
+                    .collect()),
+                (&without, with_extra(&ledger(&without), tail(mtp_tail.clone(), rank0, draft))),
+            ] {
+                assert!(checker.check_ledger(&ledger).is_err(), "{gpus} RTX");
+            }
         }
         Ok(())
     }
