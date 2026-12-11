@@ -251,8 +251,31 @@ impl Opened {
         let candidate = admitted.candidate.as_ref().context("Qwen expert prefix was not admitted")?;
         let layers = candidate.layers.clone();
         admitted.validate_layers(&layers)?;
-        let decode_rows = args.resolved_decode_rows(args.slots as u64)?;
-        let rows = args.prefill_wave_rows().max(decode_rows);
+        // Qwen4 MoE MC quants (#610) run the same shared EXL3 executor as Flash Next, over
+        // the exl3-qwen4moe packages: BF16 token rows in (no FP8 wire), one static bind
+        // capacity per rank, and a FITQ checkpoint's int8 prefill exports by default.
+        let moe = self.cfg.architecture == super::Qwen4Architecture::Moe;
+        ensure!(!moe || catalog.exl3().is_some(), "Qwen4 MoE expert catalogs are MC EXL3 only");
+        let geometry = if moe { cuteafd_core::ExpertGeometry::QWEN4_MOE } else { cuteafd_core::ExpertGeometry::QWEN4 };
+        let (decode_rows, rows) = if moe {
+            let decode_rows = args.resolved_decode_rows_for(self.cfg.family_id(), args.slots as u64)?;
+            let prefill = args.resolved_prefill_for(self.cfg.architecture)?;
+            (decode_rows, moe_expert_bind_capacity(usize::try_from(prefill.unit_rows)?, decode_rows))
+        } else {
+            let decode_rows = args.resolved_decode_rows(args.slots as u64)?;
+            (decode_rows, args.prefill_wave_rows().max(decode_rows))
+        };
+        let prefill = match catalog.exl3() {
+            Some(exl3) if moe => crate::shared::experts::exl3::execution::Exl3Prefill::for_checkpoint(
+                args.fitq_prefill, exl3.codebook()),
+            _ => crate::shared::experts::exl3::execution::Exl3Prefill::A16,
+        };
+        let whole_package = |args: &EngineArgs, catalog: &OfficialV41Catalog| if moe {
+            cuteafd_loader::placement::rtx_onboard::exl3_rank_package(catalog, Some(&args.manifest), 1)
+        } else { whole_package(args, catalog) };
+        // Native MTP and Spark ranks are refused for MC EXL3 experts at admission (#610 follow-ups).
+        ensure!(!moe || (admitted.draft_budget == 0 && args.mtp == 0),
+            "Qwen4 MoE native MTP is not run with MC EXL3 routed experts");
         let gpus = devices.len();
         ensure!((1..=2).contains(&gpus) && streams.len() == gpus, "Qwen hybrid device/stream owners differ");
         let source = args.experts_snapshot.as_deref().unwrap_or(&args.snapshot);
@@ -279,11 +302,11 @@ impl Opened {
             let budget = backend_budget(candidate, 0)?;
             let backend: Box<dyn RtxExpertLayer + 'a> = if catalog.exl3().is_some() {
                 let weights = match pushed {
-                    Some(mut ranks) => Exl3Tp2::pushed_whole_weights(devices[0], catalog, &package,
-                        layers.clone(), rows, budget, RtxSelectionPolicy::CanonicalDecode,
+                    Some(mut ranks) => Exl3Tp2::pushed_whole_weights_with_prefill(devices[0], catalog, &package,
+                        layers.clone(), rows, budget, RtxSelectionPolicy::CanonicalDecode, prefill,
                         ranks.pop().context("Qwen whole pushed rank missing")?.exl3()?)?,
-                    None => Exl3Tp2::load_whole_weights(devices[0], catalog, &package, layers.clone(),
-                        rows, budget, RtxSelectionPolicy::CanonicalDecode)?,
+                    None => Exl3Tp2::load_whole_weights_with_prefill(devices[0], catalog, &package, layers.clone(),
+                        rows, budget, RtxSelectionPolicy::CanonicalDecode, prefill)?,
                 };
                 Box::new(match &serial {
                     // SAFETY: both family bindings enqueue only on owner zero's stream;
@@ -300,26 +323,33 @@ impl Opened {
                 })
             };
             use cuteafd_loader::plan::family::Family;
+            let combine = if moe { cuteafd_loader::plan::families::qwen4_moe::QWEN4_MOE.whole_expert_combine() }
+                else { cuteafd_loader::plan::families::qwen::QWEN4.whole_expert_combine() };
             Some(engine::LocalRouted::Whole(rtx::pair::Whole::with_combine(&self.library, devices[0].id, backend,
-                self.cfg.hidden, rows, cuteafd_loader::plan::families::qwen::QWEN4.whole_expert_combine())?))
+                self.cfg.hidden, rows, combine)?))
         } else {
             let pair_devices = [devices[0], devices[1]];
             let budgets = [backend_budget(candidate, 0)?, backend_budget(candidate, 1)?];
             let pair: [Box<dyn RtxExpertLayer + 'a>; 2] = if catalog.exl3().is_some() {
-                let packages = cuteafd_loader::placement::families::qwen4::dual_packages(catalog, &args.native_lib)?;
+                // Qwen4 MoE halves I512 evenly: both ranks bind the one rtx-tp2 package.
+                let packages = if moe {
+                    let package = cuteafd_loader::placement::rtx_onboard::exl3_rank_package(catalog,
+                        Some(&args.manifest), 2)?;
+                    [package.clone(), package]
+                } else { cuteafd_loader::placement::families::qwen4::dual_packages(catalog, &args.native_lib)? };
                 let owners = match pushed {
                     Some(ranks) => {
                         let mut ranks = ranks.into_iter();
                         let payloads = [ranks.next().context("Qwen TP2 rank zero missing")?.exl3()?,
                             ranks.next().context("Qwen TP2 rank one missing")?.exl3()?];
                         ensure!(ranks.next().is_none(), "Qwen extra TP2 rank");
-                        Exl3Tp2::pushed_pair_weights(pair_devices, catalog, cuteafd_core::ExpertGeometry::QWEN4,
+                        Exl3Tp2::pushed_pair_weights(pair_devices, catalog, geometry,
                             packages.each_ref().map(|path| path.as_path()), layers.clone(), rows, budgets,
-                            RtxSelectionPolicy::CanonicalDecode, crate::shared::experts::exl3::execution::Exl3Prefill::A16, payloads)?
+                            RtxSelectionPolicy::CanonicalDecode, prefill, payloads)?
                     }
-                    None => Exl3Tp2::load_pair_weights(pair_devices, catalog, cuteafd_core::ExpertGeometry::QWEN4,
+                    None => Exl3Tp2::load_pair_weights(pair_devices, catalog, geometry,
                         packages.each_ref().map(|path| path.as_path()), layers.clone(), rows, budgets,
-                        RtxSelectionPolicy::CanonicalDecode, crate::shared::experts::exl3::execution::Exl3Prefill::A16)?,
+                        RtxSelectionPolicy::CanonicalDecode, prefill)?,
                 };
                 [Box::new(owners[0].execution()?), Box::new(owners[1].execution()?)]
             } else {
@@ -341,7 +371,7 @@ impl Opened {
                 device: devices[rank].id, stream: streams[rank] });
             Some(engine::LocalRouted::Tp2(RefCell::new(rtx::owner_tp2::OwnerTp2::new(&self.library,
                 ranks, pair, self.cfg.hidden, self.cfg.topk, rows, decode_rows,
-                catalog.exl3().is_some(), "qwen4")?)))
+                catalog.exl3().is_some() && !geometry.exl3_bf16_input(), if moe { "qwen4moe" } else { "qwen4" })?)))
         };
         let mtp = if let Some(serial) = serial {
             let package = whole_package(args, catalog)?;
@@ -363,6 +393,7 @@ impl Opened {
         let remote = admitted.placement.layers.iter().enumerate().filter_map(|(layer, assignment)|
             (assignment.experts == cuteafd_loader::placement::ExpertHome::Spark).then_some(layer)).collect::<Vec<_>>();
         let mut transport = Vec::new();
+        ensure!(!moe || remote.is_empty(), "Qwen4 MoE MC EXL3 experts have no Spark layout yet");
         if !remote.is_empty() {
             let peers = parse_peers(args)?;
             let working = cuteafd_loader::placement::SparkWorkingSet { rtx_layers: layers.clone(), spark_layers: remote,
