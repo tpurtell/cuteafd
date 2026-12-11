@@ -208,3 +208,27 @@ def test_link_plan_binds_every_object_and_seals_distinct_envelope(tmp_path, fmt,
     assert not (directory / ling.RECEIPT_DIR).exists()
     with pytest.raises(FileExistsError):
         ling.seal_link_receipt(payload, root, args, plan)
+
+
+def test_ling_worker_uses_existing_cpu_lut_scope_and_recorder(monkeypatch, tmp_path):
+    from contextlib import contextmanager
+    calls = []
+    @contextmanager
+    def scope():
+        calls.append("enter")
+        try:
+            yield
+        finally:
+            calls.append("exit")
+    monkeypatch.setattr(compare_sm, "exl3_cpu_lut_scope", scope)
+    monkeypatch.setattr(compare_sm, "require_routed_mul1_pin", lambda root: calls.append(("pin", root)))
+    monkeypatch.setattr(compare_sm, "recorded_construction", lambda fn, *args: calls.append((fn, *args)))
+    for fmt in ling.FORMATS:
+        calls.clear()
+        identity = ling.LingDecodeIdentity(fmt, "spark", 1, 1280, "once0-v1")
+        compare_sm.export_ling_decode(ling, identity, tmp_path)
+        if fmt == ling.FORMATS[0]:
+            assert calls == [("pin", ROOT), "enter", (ling.export_exl3_decode, identity, tmp_path), "exit"]
+        else:
+            assert calls == [(ling.export_fp8_decode, identity, tmp_path)]
+    assert not list(tmp_path.iterdir())

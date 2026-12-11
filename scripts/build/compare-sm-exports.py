@@ -805,6 +805,17 @@ def require_routed_fitq_pin(checkout_root: Path) -> None:
         )
 
 
+def exl3_cpu_lut_scope():
+    import torch
+    from b12x.moe._shared import trellis_codebooks
+    from b12x.moe._shared.kernels.w4a16 import mixed_trellis
+    luts = [mixed_trellis]
+    if getattr(trellis_codebooks, "MUL1", None) == "mul1":
+        from b12x.moe._shared.kernels.w4a16 import mixed_trellis4
+        luts.append(mixed_trellis4)
+    return cpu_trellis_luts(tuple(luts), torch.device("cpu"))
+
+
 def export_exl3(extra, output):
     """Follow production coordinator profiles and tuning, but allocate no CUDA buffers."""
     if "--codebook" in extra:
@@ -814,14 +825,18 @@ def export_exl3(extra, output):
         elif requested_cb == "fitq":
             require_routed_fitq_pin(ROOT)
     import torch
-    from b12x.moe._shared import trellis_codebooks
-    from b12x.moe._shared.kernels.w4a16 import mixed_trellis
-    luts = [mixed_trellis]
-    if getattr(trellis_codebooks, "MUL1", None) == "mul1":
-        from b12x.moe._shared.kernels.w4a16 import mixed_trellis4
-        luts.append(mixed_trellis4)
-    with cpu_trellis_luts(tuple(luts), torch.device("cpu")):
+    with exl3_cpu_lut_scope():
         _export_exl3(extra, output, tuple(torch.cuda.get_device_capability()))
+
+
+def export_ling_decode(ling, identity, output):
+    """Apply the same runtime LUT CPU scope as the existing EXL3 capture."""
+    if identity.format == ling.FORMATS[0]:
+        require_routed_mul1_pin(ROOT)
+        with exl3_cpu_lut_scope():
+            recorded_construction(ling.export_exl3_decode, identity, output)
+    else:
+        recorded_construction(ling.export_fp8_decode, identity, output)
 
 
 def _export_exl3(extra, output, compute=None):
@@ -1070,8 +1085,7 @@ def worker(payload):
         if (_pinned_sparkinfer.REVISION != revision
                 or _pinned_sparkinfer.LOCK_DATA["source_tree_sha256"] != tree):
             raise ValueError("verified Ling worker pin/tree differs from capture")
-        export = ling.export_exl3_decode if identity.format == ling.FORMATS[0] else ling.export_fp8_decode
-        recorded_construction(export, identity, output / "raw")
+        export_ling_decode(ling, identity, output / "raw")
     elif payload["exporter"] == "package_fp8_moe_aot.py":
         export_routed(payload["args"], output, payload.get("selected_objects"))
     elif payload["exporter"] == "package_exl3_aot.py":
