@@ -722,6 +722,46 @@ class HostedContextProtocolTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"stopped"):
                 ht.validate_ledger([rejected],pol,None,requested=True,next_request=following)
 
+    def test_context_window_cannot_create_generated_rows_or_reuse_receipts(self):
+        # Abstract protocol extents; not a fidelity panel/reference.
+        pol = tool_context_policy()
+        p0,g0,m0 = [1,2],[3,4],["ctx","ctx"]
+        p1,g1,m1 = [1,2,3,4,5],[6,7],["ctx","gen"]
+        r0,r1 = ht.resolved_request(body(),pol), ht.resolved_request(
+            {**body(),"messages":[{"role":"user","content":"second"}]},pol)
+        recs=[]; raws=[]; turns=[]; idx={}
+        next_key=ht.sha(ht.ordered(r1))
+        extent0={"mode":"structured-tool-context-only","provider_reported_completion_tokens":1,
+                 "local_context_tokens":2,"fixture_continuation":{
+                   "next_wire_sha256":next_key,"next_prompt_ids_sha256":ht.digest(p1)}}
+        extent1=ht._completion_extent(g1,g1,[],mode="full-native-completion")
+        for n,(p,g,m,r,extent,status) in enumerate(((p0,g0,m0,r0,extent0,"context-only"),
+                                                    (p1,g1,m1,r1,extent1,"usable"))):
+            raw=response(); raw["id"]=str(n)
+            raw["usage"].update(prompt_tokens=len(p),completion_tokens=(1 if n==0 else len(g)))
+            rec=record(r,raw,pol); key=rec["request_sha256"]
+            t={"request_sha256":key,"raw_response_sha256":rec["response_sha256"],"prompt_ids_sha256":ht.digest(p),
+               "generated_ids_sha256":ht.digest(g),"generated_roles_sha256":ht.digest(m),
+               "prompt_tokens":len(p),"generated_tokens":len(g),"reconstruction_extent":extent,
+               "receipt_status":status}
+            turns.append(t); idx[key]=(p,g,m,rec,raw,extent); recs.append(rec); raws.append(raw)
+        gen={**ht.policy_identity(pol),**turns[-1],"provider":raws[1]["provider"],"response_id":raws[1]["id"],
+             "response_model":raws[1]["model"],"usage":raws[1]["usage"],
+             "local_prompt_tokens":len(p1),"local_completion_tokens":len(g1),"finish_reason":"stop","date":recs[1]["utc"]}
+        window={"id":"abstract","block":"A","tokens":p1+g1,"roles":["ctx"]*6+["gen"],"score_from":2,
+                "provenance":{"engine":"api","turns":turns,"scored_end_turn":2,"scored_generated":1,"generation":gen}}
+        used=sorted(idx)
+        panel={"windows":[window]}
+        ht.validate_window_receipts(panel,pol,idx,used)
+        for mutation in (
+            lambda p:p["windows"][0]["roles"].__setitem__(2,"gen"),
+            lambda p:p["windows"][0]["provenance"]["turns"][0].update(receipt_status="usable"),
+            lambda p:p["windows"][0]["provenance"]["turns"][1].update(prompt_ids_sha256="f"*64),
+            lambda p:p["windows"][0]["provenance"].update(turns=[turns[0]],scored_end_turn=1),
+            lambda p:p["windows"].append(copy.deepcopy(window))):
+            bad=copy.deepcopy(panel); mutation(bad)
+            with self.assertRaises(ValueError): ht.validate_window_receipts(bad,pol,idx,used)
+
     @unittest.skipUnless(os.getenv("QWEN4_MOE_TEST_HOSTED_TOOL_REJECTED_RECEIPT") and os.getenv("QWEN4_MOE_TEST_SNAPSHOT"),
                          "actual private A01 diagnostic optional")
     def test_actual_saved_tool_context_diagnostic(self):
@@ -750,8 +790,23 @@ class HostedContextProtocolTests(unittest.TestCase):
         self.assertEqual(proof["fixture_continuation"],expected)
         self.assertEqual(renderer.prompt(following)[:len(p)+len(ids)],p+ids)
         self.assertEqual(expected["next_wire_sha256"],ht.sha(ht.ordered(following)))
+        generic={k:copy.deepcopy(v) for k,v in req.items() if k not in ("provider","reasoning")}
+        generic["reasoning_effort"]="high"
+        self.assertEqual(ht.resolved_request(generic,pol),req)
+        # Diagnostic object only; no old attempt/response is copied into the
+        # candidate cache; no new receipt, acquisition or live authorization.
+        with tempfile.TemporaryDirectory() as temp:
+            client=ht.HostedClient(renderer,Path(temp)/"diagnostic",identity=sources.verify_metadata(snapshot),
+                                   policy=pol)
+            chat={"generation_provenance":{"receipt_status":"context-only","request_sha256":ht.sha(ht.ordered(req)),
+                                          "reconstruction_extent":proof},
+                  "content":msg["content"],"reasoning":msg["reasoning_content"],"tool_calls":msg["tool_calls"]}
+            built=client.fixture_continuation(generic,chat,p+ids)
+            self.assertEqual(ht.ordered(ht.resolved_request(built,pol)),ht.ordered(following))
+            self.assertEqual(client.records(),[])
         for mutate, why in (
             (lambda r:r["choices"][0].update(finish_reason="stop"),"finish/tool envelope"),
+            (lambda r:r["choices"][0]["message"].update(reasoning_details=[{"type":"reasoning.encrypted"}]),"finish/tool envelope"),
             (lambda r:r["usage"].update(prompt_tokens=2048),"provider/local token usage"),
             (lambda r:r["choices"][0]["message"]["tool_calls"][0]["function"].update(arguments='{"path":"../README.md"}'),"canonical and relative"),
             (lambda r:r["choices"][0]["message"]["tool_calls"][0]["function"].update(arguments='{"path":"README.md","path":"README.md"}'),"ambiguous hosted JSON key"),

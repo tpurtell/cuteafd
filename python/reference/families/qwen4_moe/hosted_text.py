@@ -972,11 +972,15 @@ def validate_window_receipts(panel, policy, index, used):
                 or p.get("scored_end_turn") != len(turns)
                 or p.get("scored_generated") != window["roles"][window["score_from"]:].count("gen")):
             raise ValueError("hosted window turn provenance differs")
+        if context_policy(policy) and len(turns) not in (1, 2):
+            raise ValueError("hosted context window may contain at most one continuation")
         covered = set()
         for i, t in enumerate(turns):
             key = t.get("request_sha256")
             if key not in index or key not in used:
                 raise ValueError("hosted window turn receipt absent")
+            if context_policy(policy) and key in referenced:
+                raise ValueError("hosted context window cannot reuse a receipt")
             referenced.add(key)
             prompt, generated, mask, record, raw, reconstruction_extent = index[key]
             if (t.get("prompt_tokens") != len(prompt) or t.get("generated_tokens") != len(generated)
@@ -987,7 +991,8 @@ def validate_window_receipts(panel, policy, index, used):
                 raise ValueError("hosted turn IDs/roles differ from replay")
             if context_policy(policy):
                 is_context = reconstruction_extent["mode"] == "structured-tool-context-only"
-                if t.get("receipt_status") != ("context-only" if is_context else "usable"):
+                if (t.get("receipt_status") != ("context-only" if is_context else "usable")
+                        or (len(turns) == 2 and i == 0 and not is_context)):
                     raise ValueError("hosted context receipt status differs")
                 if is_context:
                     if (key in context_referenced or i != 0 or len(turns) != 2 or any(r != "ctx" for r in mask)
