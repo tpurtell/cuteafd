@@ -1284,6 +1284,10 @@ class HostedContextProtocolTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"^hosted context receipt must be exact conditioned prefix before visible turn$"):
             ht.validate_window_receipts(bad,pol,bad_idx,used)
         bad=copy.deepcopy(panel)
+        bad["windows"][0]["provenance"]["generation"]["local_completion_tokens"]=len(g1)-1
+        with self.assertRaisesRegex(ValueError,"^hosted final turn provenance differs$"):
+            ht.validate_window_receipts(bad,pol,idx,used)
+        bad=copy.deepcopy(panel)
         bad["windows"][0]["provenance"]["generation"]["receipt_status"]="context-only"
         with self.assertRaisesRegex(ValueError,"^hosted final turn provenance differs$"):
             ht.validate_window_receipts(bad,pol,idx,used)
@@ -1427,6 +1431,7 @@ class HostedNormalizedTrimTests(unittest.TestCase):
              "model_id":pol["model_id"],"wire_order":"request","template_kwargs":{"preserve_thinking":True}}
         self.assertTrue(ht.valid_arm(arm))
         self.assertEqual(q.stage2_schema({"generation_arm":arm}),"cuteafd.qwen4_moe.stage2-hosted-evidence/3")
+        self.assertTrue(q.hosted_panel({"generation_arm":arm}))
         for key in (*ht.TRIM_FIELDS,"generation_route","hosted_usage_matching","generation_identity_schema"):
             with self.subTest(key=key):
                 self.assertFalse(ht.valid_arm({**arm,key:"different"}))
@@ -1441,6 +1446,9 @@ class HostedNormalizedTrimTests(unittest.TestCase):
         root=Path(__file__).resolve().parents[2]
         spec=ht.importlib.util.spec_from_file_location("normalized_package_note",root/"scripts/bench/package-reference-only-fidelity.py")
         pack=ht.importlib.util.module_from_spec(spec);spec.loader.exec_module(pack)
+        self.assertTrue(pack.qwen_hosted_panel({"family":"qwen4_moe","generation_arm":arm}))
+        self.assertFalse(pack.qwen_hosted_panel({"family":"qwen4_moe","generation_arm":{
+            **arm,"generation_identity_schema":"unrecognized"}}))
         note=pack.qwen_hosted_text_note(ht.policy_identity(pol))
         self.assertIn("raw untrimmed visible reasoning/completion counts",note)
         self.assertIn("Discarded trailing ASCII layout whitespace",note)
@@ -1491,7 +1499,7 @@ class HostedNormalizedTrimTests(unittest.TestCase):
             lambda r:r["choices"][0].update(finish_reason="stop"),
             lambda r:r["usage"].update(completion_tokens=1022),
             lambda r:r["usage"]["completion_tokens_details"].update(reasoning_tokens=1022),
-            lambda r:r["choices"][0]["message"]["reasoning_details"][0].update(index=True),
+            lambda r:r["choices"][0]["message"]["reasoning_details"][0].update(index=False),
         ):
             bad=copy.deepcopy(raw); mutate(bad)
             with self.assertRaises(ValueError):
@@ -1574,6 +1582,9 @@ class HostedNormalizedTrimTests(unittest.TestCase):
             self.assertEqual(norm["raw"]["token_count"],1024)
             self.assertEqual(norm["retained"]["token_span"],[0,1021])
             self.assertEqual(norm["trailing_removed"]["token_span"],[1021,1024])
+            self.assertEqual(norm["trailing_removed"]["byte_span"],[1021,1024])
+            self.assertEqual(norm["tail_observed_byte_class_counts_sha256"],ht.digest(sorted({10:1,32:2}.items())))
+            self.assertEqual(norm["raw"]["byte_span"],[0,1024])
             self.assertEqual(norm["allowed_trailing_byte_classes_sha256"],ht.TRIM_WHITELIST_SHA256)
             self.assertEqual(extent["provider_reported_completion_tokens"],1024)
             # Visible duplicate details as actually observed are allowed only
@@ -1641,7 +1652,7 @@ class HostedNormalizedTrimTests(unittest.TestCase):
             reject("hosted provider/local token usage differs",lambda _,r:r["usage"].update(prompt_tokens=2))
             reject("hosted context finish/tool envelope differs",lambda _,r:r["choices"][0]["message"].update(refusal="refused"))
             for details in ([{"type":"reasoning.encrypted"}],[{"type":"reasoning.text","format":"unknown","index":0,"text":"different"}],
-                            [{"type":"reasoning.text","format":"unknown","index":True,"text":"x"*1021+" \n "}],
+                            [{"type":"reasoning.text","format":"unknown","index":False,"text":"x"*1021+" \n "}],
                             [{"type":"reasoning.text","format":"unknown","index":0,"text":"x"*1021+" \n "},{"type":"reasoning.encrypted"}]):
                 reject(geometry,lambda _,r:r["choices"][0]["message"].update(reasoning_details=details))
             # Tool envelope cannot use the trim exception, even with bona fide fixture offer.
@@ -1695,6 +1706,7 @@ class HostedNormalizedTrimTests(unittest.TestCase):
             gen={**ht.policy_identity(pol),**turn,"provider":raw["provider"],"response_id":raw["id"],
                  "response_model":raw["model"],"usage":raw["usage"],"local_prompt_tokens":len(p),
                  "local_completion_tokens":len(g),"finish_reason":finish,"date":rec["utc"]}
+            self.assertEqual(ht.turn_evidence({"probe":{},"generation_provenance":gen})["receipt_status"],"usable")
             arm={**q.IDENTITY,**ht.policy_identity(pol),"text_source":"api","endpoint":ht.ENDPOINT,
                  "model_id":pol["model_id"],"wire_order":"request","template_kwargs":{"preserve_thinking":True}}
             panel={"set_sha256":"protocol-only","generation_arm":arm,"windows":[{
@@ -1739,6 +1751,33 @@ class HostedNormalizedTrimTests(unittest.TestCase):
                 ht.validate_window_receipts(bad,pol,idx,[key])
             # Tampering the replayed proof itself (with matching metadata) must
             # still fail the final raw/retained count invariant.
+            with self.assertRaisesRegex(ValueError,"^hosted normalized receipt must be final visible turn$"):
+                ht.validate_window_receipts(panel,tool_context_policy(),idx,[key])
+            def forged_mask(mask,why):
+                bad_idx=copy.deepcopy(idx);bad=copy.deepcopy(panel)
+                pp,gg,_,rr,raw_,ext=bad_idx[key]
+                bad_idx[key]=(pp,gg,mask,rr,raw_,ext)
+                w=bad["windows"][0]
+                w["roles"]=["ctx"]*len(pp)+mask+["ctx"]*(len(gg)-len(mask))
+                prov=w["provenance"];prov["scored_generated"]=mask.count("gen")
+                prov["turns"][0]["generated_roles_sha256"]=ht.digest(mask)
+                prov["generation"]["generated_roles_sha256"]=ht.digest(mask)
+                with self.assertRaisesRegex(ValueError,"^"+why+"$"):
+                    ht.validate_window_receipts(bad,pol,bad_idx,[key])
+            forged_mask(["ctx"]+m[1:],"hosted normalized receipt must be final visible turn")
+            forged_mask(m[:-1],"hosted normalized final raw/retained count proof differs")
+            for field,value in (("provider_reported_completion_tokens",1023),("requested_max_tokens",1023),
+                                ("retained_ids_sha256","f"*64)):
+                bad_idx=copy.deepcopy(idx);bad=copy.deepcopy(panel)
+                bad_ex=bad_idx[key][5]
+                if field=="retained_ids_sha256":
+                    bad_ex["normalization"]["retained"]["ids_sha256"]=value
+                else:
+                    bad_ex[field]=value
+                bad["windows"][0]["provenance"]["turns"][0]["reconstruction_extent"]=bad_ex
+                bad["windows"][0]["provenance"]["generation"]["reconstruction_extent"]=bad_ex
+                with self.assertRaisesRegex(ValueError,"^hosted normalized final raw/retained count proof differs$"):
+                    ht.validate_window_receipts(bad,pol,bad_idx,[key])
             bad_idx=copy.deepcopy(idx);bad=copy.deepcopy(panel)
             bad_ex=bad_idx[key][5];bad_ex["normalization"]["raw"]["token_count"]=1021
             bad["windows"][0]["provenance"]["turns"][0]["reconstruction_extent"]=bad_ex

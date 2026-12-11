@@ -644,6 +644,10 @@ def _normalized_reasoning_prefix(tokenizer, encoder, choice, message, usage, req
             or usage["completion_tokens"] != request["max_tokens"]
             or usage["completion_tokens_details"]["reasoning_tokens"] != usage["completion_tokens"]):
         raise ValueError("hosted normalized trailing reasoning-prefix geometry differs")
+    # Keep separate defenses even where the later native segment, byte
+    # concatenation and role-mask checks would also refuse malformed data.
+    # These prove empty leading span, exact raw pieces, native ownership and
+    # visible extent independently rather than accepting a numeric offset.
     trailing = raw[len(retained):]
     raw_b, retained_b, trailing_b = (s.encode("utf-8", errors="strict") for s in (raw, retained, trailing))
     if (not trailing_b or raw_b != retained_b + trailing_b

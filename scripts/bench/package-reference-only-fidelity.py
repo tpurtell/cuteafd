@@ -511,7 +511,8 @@ def qwen_hosted_text_note(expected):
                     'can condition one following visible turn; no tool envelope contributes generated rows. '
                     if context else '')
     if normalized:
-        counts = "provider prompt and raw untrimmed visible reasoning/completion counts (proved normalized length turns)"
+        counts = ("provider prompt and ordinary visible-turn completion/reasoning counts, or "
+                  "raw untrimmed visible reasoning/completion counts (proved normalized length turns)")
         normalization_note = (
             "In the separately proved reasoning-only length mode, exact ordinary raw visible token counts "
             "match reported reasoning and completion; only the byte-exact retained native prefix is scored. "
@@ -531,6 +532,13 @@ def qwen_hosted_text_note(expected):
     return text
 
 
+def qwen_hosted_panel(panel):
+    return (panel.get("family") == "qwen4_moe" and
+            panel.get("generation_arm", {}).get("generation_identity_schema") in
+            ("cuteafd.qwen4_moe.hosted-own-text/1", "cuteafd.qwen4_moe.hosted-own-text/2",
+             "cuteafd.qwen4_moe.hosted-own-text/3", "cuteafd.qwen4_moe.hosted-own-text/4"))
+
+
 def package(source, out, config, tokenizer_path, license_path, identity=None, *, expected_source_pins=None,
             text_source_description=None, text_source_provenance=None):
     if out.exists() or not config or any(c not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.' for c in config) or config in ('.', '..'):
@@ -543,10 +551,7 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
         if any(meta.get(k) != panel.get(k) for k in ('family', 'checkpoint', 'set_sha256')):
             raise ValueError('native F32 golden/set identity differs')
     validate_text_source(panel)
-    qwen_hosted = (panel.get("family") == "qwen4_moe" and
-                   panel.get("generation_arm", {}).get("generation_identity_schema") in
-                   ("cuteafd.qwen4_moe.hosted-own-text/1", "cuteafd.qwen4_moe.hosted-own-text/2",
-                    "cuteafd.qwen4_moe.hosted-own-text/3", "cuteafd.qwen4_moe.hosted-own-text/4"))
+    qwen_hosted = qwen_hosted_panel(panel)
     wire_free = qwen_hosted and panel["generation_arm"]["generation_identity_schema"] == "cuteafd.qwen4_moe.hosted-own-text/4"
     text_description = None if qwen_hosted else text_source_note(panel, text_source_description)
     validation, seal, full_seal = read('reference-validation.json'), read('golden-seal.json'), read('full.sha256.json')
