@@ -73,8 +73,8 @@ pub(crate) struct Args {
     /// Zero-waste `*d_live_rows` decode graph buckets (`auto`, `on`, `off`). `on`
     /// pads graphed decode steps to the shared ladder `[1, 4, 8, 16, 32, 48, 64]`
     /// (clamped at the decode width) and runs every program through its `*_live`
-    /// twin, failing closed on a missing twin, a split full-attention group or a
-    /// straddled route; `auto` and `off` keep the padded ladder until LFM3 qualifies.
+    /// twin. `auto` enables the measured native-context TP2 profile when the
+    /// programs and layout match. `off` keeps padded graphs.
     #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
     decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     #[arg(long, default_value = "bf16")]
@@ -374,7 +374,6 @@ pub(crate) async fn run(mut args: Args) -> Result<()> {
             let library = Arc::new(unsafe { NativeLibrary::load(&boot.native_lib)? });
             library.cuda_set_device(boot.device)?;
             let manifest = programs::manifest(&boot.manifest)?;
-            let programs = library.programs()?.with_manifest_value(manifest)?;
             let ceiling = crate::shared::context::checkpoint_context(
                 &boot.snapshot,
                 &boot.manifest,
@@ -385,6 +384,22 @@ pub(crate) async fn run(mut args: Args) -> Result<()> {
                 ceiling as u64,
                 boot.max_context.filter(|&n| n > 0).map(|n| n as u64),
             );
+            let selection = cuteafd_loader::serving_capacity::lfm3_graphs::select(
+                cuteafd_loader::serving_capacity::lfm3_graphs::Launch {
+                    requested: boot.decode_graph_buckets.into(),
+                    decode_graphs: boot.decode_graphs,
+                    ranks: devices.len(),
+                    formats,
+                    context: context.maximum,
+                    prefill_rows: prefill.unit_rows,
+                    decode_rows,
+                    pool_tokens: boot.pool_tokens,
+                    peer_diagnostics: super::graphs::peer_host_hooks(),
+                },
+                &checkpoint.snapshot,
+                &manifest,
+            )?;
+            let programs = library.programs()?.with_manifest_value(manifest)?;
             let metadata = programs.family_metadata("lfm3")?;
             let (compiled_rows, compiled_heads) = programs::capacities(metadata)?;
             ensure!(
@@ -413,19 +428,24 @@ pub(crate) async fn run(mut args: Args) -> Result<()> {
                     devices[1]
                 );
             }
-            // Resolved before the pre-weight measure, which then also loads the
-            // twins, and against the reserve the graphs attach with: a zero
-            // reserve (`Graphs::new` returns None) runs decode eagerly.
-            let graph_policy = super::graphs::reserve(devices.len(), boot.decode_graphs)?;
-            let live = super::live_rows::resolve_launch(
-                boot.decode_graph_buckets,
-                crate::shared::decode_graph::DecodeGraphState::effective(boot.decode_graphs, graph_policy.iter().copied()),
-                &programs,
-                devices.len(),
-                formats,
-                unit_rows,
-                decode_rows,
-            )?;
+            // Enforce native ABI and route thresholds before the pre-weight
+            // measurement loads the selected modules. The admitted reserve
+            // and module inventory must refer to the same graph mode.
+            let live = selection.live();
+            let graph_policy = selection.reserves;
+            if live {
+                super::live_rows::resolve_launch(
+                    crate::shared::decode_graph::DecodeGraphBuckets::On,
+                    crate::shared::decode_graph::DecodeGraphState::effective(
+                        boot.decode_graphs, graph_policy.iter().copied(),
+                    ),
+                    &programs,
+                    devices.len(),
+                    formats,
+                    unit_rows,
+                    decode_rows,
+                )?;
+            }
             let mut scratch = 0;
             let pre = RuntimeInventory::measure(
                 &library,
@@ -476,6 +496,10 @@ pub(crate) async fn run(mut args: Args) -> Result<()> {
                 host_memory()?,
                 scratch,
             )?;
+            ensure!(
+                !live || admitted.plan.pool_tokens >= context.maximum,
+                "LFM3 live decode requires a KV pool for the measured context"
+            );
             cuteafd_loader::placement::reserve::log_plan(&admitted.plan, "lfm3");
             publish_provenance(
                 &boot,

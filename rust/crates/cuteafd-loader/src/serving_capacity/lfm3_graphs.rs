@@ -1,15 +1,25 @@
-//! Measured decode-graph reserve policy for LiquidAI LFM3 (`lfm3`).
-//!
-//! The `WorkingSet`s come from the RTX SM120 graph census of LFM3-1.7B NVFP4
-//! (2026-12-06): per TP, the max of the 32K and native-context launches, each of
-//! which ran every C1-C16 window and the long multi-sequence waves with no
-//! capture after ready. Explicit `CUTEAFD_GPU_GRAPH_RESERVE` overrides them
-//! without code changes; `--decode-graphs=false` charges zero.
+//! LFM3 decode-graph selection and reserve, shared by the planner and startup.
+use super::decode_graph_buckets::{BucketReason, BucketsMode};
+use crate::families::lfm3::{cache::KvFormats, programs};
 use crate::placement::graph_reserve::{self, Error, GraphFamily, Resolved, WorkingSet};
+use crate::placement::inventory::ProgramEntry;
+use anyhow::{ensure, Context, Result};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, path::Path};
 
 const MIB: u64 = 1 << 20;
 
-/// Measured working set for `ranks` coordinator GPUs (`1` or `2`).
+// B15 shared role (#11186), and the native-context TP2 whole-step census,
+// strict graph/eager parity and matched speed pair (#11209/#11213/#11223).
+const SNAPSHOT: &str = "cfe4b5eabe33e828256f760f72c0af600ceff0ad";
+const CONFIG_SHA: &str = "5185e01ebcdc0133a8ae3ad96a0eb429a4db6dcc1e9d30a2c85a89d96acefb25";
+const PROGRAMS_SHA: &str = "d07ecf3b3bdb743133b52bfd2635e00e336c072abef5e20ab4a6b14a023c6330";
+const PREFILL_ROWS: u64 = 4096;
+const DECODE_ROWS: usize = 64;
+const CONTEXT: u64 = 262_144;
+
+/// Padded-graph working sets from the 32K and native-context RTX SM120 census.
 pub fn working_set(ranks: usize, rank: usize) -> Option<WorkingSet> {
     match (ranks, rank) {
         // TP1 censused monolithic `Target` + `Head` graphs across 4 row buckets `[1, 4, 16, 64]`;
@@ -45,9 +55,213 @@ pub fn policy(ranks: usize, rank: usize, decode_graphs: bool) -> Result<Resolved
     }
 }
 
+fn live_working_set(rank: usize) -> WorkingSet {
+    let growth = [6, 4][rank] * MIB;
+    WorkingSet { w1: 110 * MIB, step_growth: growth, capture_growth: growth }
+}
+
+pub struct Launch {
+    pub requested: BucketsMode,
+    pub decode_graphs: bool,
+    pub ranks: usize,
+    pub formats: KvFormats,
+    pub context: u64,
+    pub prefill_rows: u64,
+    pub decode_rows: usize,
+    pub pool_tokens: Option<u64>,
+    pub peer_diagnostics: bool,
+}
+
+pub struct Selection {
+    pub reserves: Vec<Resolved>,
+    pub live_programs: Vec<String>,
+}
+
+impl Selection {
+    pub fn live(&self) -> bool {
+        !self.live_programs.is_empty()
+    }
+}
+
+fn shape_reason(launch: &Launch) -> Option<BucketReason> {
+    if launch.requested == BucketsMode::Off {
+        Some(BucketReason::ExplicitOff)
+    } else if !launch.decode_graphs {
+        Some(BucketReason::GraphsDisabled)
+    } else if launch.ranks != 2
+        || launch.formats != KvFormats::default()
+        || launch.context != CONTEXT
+        || launch.prefill_rows != PREFILL_ROWS
+        || launch.decode_rows != DECODE_ROWS
+        || launch.pool_tokens.is_some_and(|tokens| tokens > 0 && tokens < CONTEXT)
+        || launch.peer_diagnostics
+    {
+        Some(BucketReason::UnsupportedShape)
+    } else {
+        None
+    }
+}
+
+fn measured_checkpoint(snapshot: &Path) -> Result<bool> {
+    if snapshot.file_name().and_then(|name| name.to_str()) != Some(SNAPSHOT) {
+        return Ok(false);
+    }
+    let config = std::fs::read(snapshot.join("config.json"))?;
+    Ok(format!("{:x}", Sha256::digest(config)) == CONFIG_SHA)
+}
+
+fn measured_programs(
+    manifest: &Value,
+    formats: KvFormats,
+) -> Result<(Option<BucketReason>, Vec<String>)> {
+    if manifest["capability"] != serde_json::json!([12, 0])
+        || programs::capacities(&manifest["families"]["lfm3"])? != (PREFILL_ROWS as usize, DECODE_ROWS)
+    {
+        return Ok((Some(BucketReason::UnsupportedShape), Vec::new()));
+    }
+    let names = programs::RankPrograms::<String>::names(2, formats, PREFILL_ROWS as usize)?;
+    let exact = names.fields();
+    let live: Vec<_> = exact.iter()
+        .filter(|name| name.as_str() != programs::ROPE_TABLES)
+        .map(|name| cuteafd_ffi::live_program_name(name))
+        .collect();
+    let mut entries = BTreeMap::new();
+    for entry in manifest["programs"].as_array().context("missing LFM3 program list")? {
+        let name = entry["name"].as_str().context("missing LFM3 program name")?;
+        ensure!(entries.insert(name, entry).is_none(), "duplicate {name}");
+    }
+    if live.iter().any(|name| !entries.contains_key(name.as_str())) {
+        return Ok((Some(BucketReason::MissingLiveExports), Vec::new()));
+    }
+    // The measured identity includes exactly the 15 bound ordinary programs
+    // and their 14 live twins. Independent programs can share the same role.
+    let mut selection: Vec<_> = exact.into_iter().chain(live.iter()).map(String::as_str).collect();
+    selection.sort_unstable();
+    let mut hash = Sha256::new();
+    for name in selection {
+        let Some(object) = entries.get(name).and_then(|entry| entry["object_sha256"].as_str()) else {
+            return Ok((Some(BucketReason::UnmeasuredSelection), Vec::new()));
+        };
+        hash.update(name.as_bytes());
+        hash.update(b"\0");
+        hash.update(object.as_bytes());
+        hash.update(b"\n");
+    }
+    if format!("{:x}", hash.finalize()) != PROGRAMS_SHA {
+        return Ok((Some(BucketReason::UnmeasuredSelection), Vec::new()));
+    }
+    for &name in exact.iter().filter(|name| name.as_str() != programs::ROPE_TABLES) {
+        let exact = ProgramEntry::from_manifest(entries[name.as_str()])?;
+        let twin = ProgramEntry::from_manifest(entries[cuteafd_ffi::live_program_name(name).as_str()])?;
+        cuteafd_ffi::validate_live_twin_with_scratch(
+            &exact.spec, &twin.spec, &[], programs::live_scratch_rule(name),
+        )?;
+    }
+    Ok((None, live))
+}
+
+pub fn select(launch: Launch, snapshot: &Path, manifest: &Value) -> Result<Selection> {
+    let (reason, mut live_programs) = match shape_reason(&launch) {
+        Some(reason) => (Some(reason), Vec::new()),
+        None if !measured_checkpoint(snapshot)? => (Some(BucketReason::CheckpointMismatch), Vec::new()),
+        None => measured_programs(manifest, launch.formats)?,
+    };
+    if reason.is_none() {
+        let reserves = (0..launch.ranks)
+            .map(|rank| graph_reserve::current_working_set(rank, live_working_set(rank)))
+            .collect::<Result<Vec<_>, _>>()?;
+        // An override still applies to the padded policy. Live mode needs the
+        // measured soft and hard boundaries on both ranks.
+        let expected = (0..launch.ranks)
+            .map(|rank| graph_reserve::resolve_working_set(None, None, None, rank, live_working_set(rank)))
+            .collect::<Result<Vec<_>, _>>()?;
+        if reserves.iter().zip(expected).all(|(got, want)| {
+            (got.base_bytes, got.bytes, got.growth_headroom)
+                == (want.base_bytes, want.bytes, want.growth_headroom)
+        }) {
+            return Ok(Selection { reserves, live_programs });
+        }
+        ensure!(launch.requested != BucketsMode::On, "LFM3 live decode requires the measured TP2 graph reserves");
+        live_programs.clear();
+    }
+    if let Some(reason) = reason {
+        ensure!(
+            launch.requested != BucketsMode::On,
+            "LFM3 live decode unavailable: {}",
+            reason.detail()
+        );
+    }
+    let reserves = (0..launch.ranks)
+        .map(|rank| policy(launch.ranks, rank, launch.decode_graphs))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Selection { reserves, live_programs })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn measured_launch(requested: BucketsMode) -> Launch {
+        Launch {
+            requested,
+            decode_graphs: true,
+            ranks: 2,
+            formats: KvFormats::default(),
+            context: CONTEXT,
+            prefill_rows: PREFILL_ROWS,
+            decode_rows: DECODE_ROWS,
+            pool_tokens: None,
+            peer_diagnostics: false,
+        }
+    }
+
+    #[test]
+    fn live_tp2_working_sets_keep_their_separate_capture_headroom() {
+        cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| {
+            for (rank, margin, hard) in [(0, 12, 218), (1, 8, 214)] {
+                let measured = live_working_set(rank);
+                assert_eq!(measured.w1, 110 * MIB);
+                assert_eq!(measured.step_growth, margin * MIB / 2);
+                assert_eq!(measured.capture_growth, margin * MIB / 2);
+                let resolved = graph_reserve::current_working_set(rank, measured).unwrap();
+                assert_eq!(resolved.base_bytes, 206 * MIB);
+                assert_eq!(resolved.growth_headroom, Some(margin * MIB));
+                assert_eq!(resolved.bytes, hard * MIB);
+            }
+        });
+    }
+
+    #[test]
+    fn unmeasured_launches_keep_padded_reserves_or_reject_explicit_live() {
+        cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| {
+            let snapshot = Path::new("unmeasured");
+            let manifest = Value::Null;
+            let one_rank = Launch { ranks: 1, ..measured_launch(BucketsMode::Auto) };
+            let padded = select(one_rank, snapshot, &manifest).unwrap();
+            assert!(!padded.live());
+            assert_eq!(padded.reserves[0].bytes, 122 * MIB);
+
+            for mut launch in [
+                Launch { ranks: 1, ..measured_launch(BucketsMode::Auto) },
+                Launch { decode_graphs: false, ..measured_launch(BucketsMode::Auto) },
+                Launch { context: 32_768, ..measured_launch(BucketsMode::Auto) },
+                Launch { prefill_rows: 512, ..measured_launch(BucketsMode::Auto) },
+                Launch { decode_rows: 32, ..measured_launch(BucketsMode::Auto) },
+                Launch { pool_tokens: Some(32_768), ..measured_launch(BucketsMode::Auto) },
+                Launch { peer_diagnostics: true, ..measured_launch(BucketsMode::Auto) },
+            ] {
+                assert!(shape_reason(&launch).is_some());
+                launch.requested = BucketsMode::On;
+                assert!(select(launch, snapshot, &manifest).is_err());
+            }
+            let wrong_checkpoint = measured_launch(BucketsMode::Auto);
+            assert!(shape_reason(&wrong_checkpoint).is_none());
+            let padded = select(wrong_checkpoint, snapshot, &manifest).unwrap();
+            assert!(!padded.live());
+            assert_eq!(padded.reserves.iter().map(|rank| rank.bytes).collect::<Vec<_>>(), [130 * MIB; 2]);
+            assert!(select(measured_launch(BucketsMode::On), snapshot, &manifest).is_err());
+        });
+    }
 
     #[test]
     fn measured_working_sets_resolve_soft_and_hard_caps_and_zero_when_off() {
