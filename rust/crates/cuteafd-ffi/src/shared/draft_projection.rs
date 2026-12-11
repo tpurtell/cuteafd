@@ -5,8 +5,10 @@ use crate::{CuteafdDeviceBuffer, programs::{Program, ProgramSpec, Programs, Scal
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectionOutput { Bf16, F32 }
 
-/// Static uses the same K16 MMA tile at all row counts; a distinct export
-/// may coexist with a legacy shared projection that retiled by live rows.
+/// Static is a family-owned `_static` export that stays on the ordered K16 MMA
+/// accumulation at every row count: its `tiles_by_rows` only retile that MMA
+/// (bitwise equal outputs), never a SIMT route. A distinct export may coexist
+/// with a legacy shared projection that retiled by live rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectionSchedule { RowTiled, Static }
 
@@ -371,8 +373,7 @@ fn validate_output(spec: &ProgramSpec, k: usize, n: usize, output: ProjectionOut
         || g["width"].as_u64() != Some(k as u64) || g["outputs"].as_u64() != Some(n as u64)
         || g["output_dtype"].as_str() != Some(output.torch_dtype())
         || g["reduction"].as_str() != Some("ordered_k16")
-        || !valid_tiles(&g["tiles_by_rows"])
-        || (schedule == ProjectionSchedule::Static && !g["tiles_by_rows"].as_array().is_some_and(Vec::is_empty)) {
+        || !valid_tiles(&g["tiles_by_rows"]) {
         return Err("expected canonical K16 projection ABI, valid row tiles and positive signed32 row capacity".into());
     }
     Ok(())
@@ -384,7 +385,7 @@ fn valid_tiles(value: &serde_json::Value) -> bool {
     tiles.iter().all(|entry| {
         let Some(entry) = entry.as_array() else { return false; };
         let Some(rows) = entry.first().and_then(serde_json::Value::as_u64) else { return false; };
-        let valid = (4..=6).contains(&entry.len()) && rows > previous
+        let valid = (4..=7).contains(&entry.len()) && rows > previous
             && entry.iter().all(|v| v.as_u64().is_some_and(|n| n > 0));
         previous = rows;
         valid
@@ -463,6 +464,26 @@ mod tests {
             ("scratch_bytes_at_capacity",serde_json::json!({"scratch":256}))] {
             let mut broken=manifest.clone(); broken["programs"][0][field]=value;
             assert!(validate_package_geometry(&broken,5120,7168,1).is_err(), "{field}");
+        }
+    }
+
+    #[test]
+    fn static_schedule_accepts_ordered_mma_row_tiles() {
+        let (out, sched) = (ProjectionOutput::F32, ProjectionSchedule::Static);
+        let mut s = spec();
+        s.name = sched.name(out, 8192, 256);
+        s.geometry = serde_json::json!({"width":8192,"outputs":256,"output_dtype":"torch.float32",
+            "reduction":"ordered_k16","tiles_by_rows":[[16,1,2,16,16,6,128],[64,2,2,32,32,8]]});
+        assert!(validate_output(&s, 8192, 256, out, sched).is_ok());
+        for tiles in [serde_json::json!([]), serde_json::json!([[16,1,4,16,64,8]])] {
+            s.geometry["tiles_by_rows"] = tiles;
+            assert!(validate_output(&s, 8192, 256, out, sched).is_ok());
+        }
+        for tiles in [serde_json::json!([[64,2,2,32,32,8],[16,1,2,16,16,6,128]]),
+                      serde_json::json!([[16,1,2,16,16,6,128,1]]), serde_json::json!([[16,1,2]]),
+                      serde_json::Value::Null] {
+            s.geometry["tiles_by_rows"] = tiles;
+            assert!(validate_output(&s, 8192, 256, out, sched).is_err());
         }
     }
 

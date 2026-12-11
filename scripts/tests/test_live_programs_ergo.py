@@ -154,19 +154,21 @@ def test_static_core_twin_is_the_static_schedule_with_a_trailing_live_word(ergo,
 
     module("cutlass", BFloat16="bf16", Float32="f32")
     module("torch", bfloat16="torch.bfloat16", float32="torch.float32")
-    module("b12x.gemm.bf16_gemv._skinny", TmaBf16Projection=Projection)
+    tiles = ((16, 1, 4, 16, 64, 8), (64, 2, 2, 32, 64, 6))
+    module("b12x.gemm.bf16_gemv._skinny", TmaBf16Projection=Projection,
+           ergo_static_tiles=lambda n, k: tiles if (n, k) == (8192, 4096) else ())
     module("b12x.integration.cuteafd._common",
            Operand=lambda *a: a, Scalar=lambda *a: a,
            compile_program=lambda launch, **kw: (launch, kw))
     module("b12x.integration.cuteafd._live_rows", with_live_rows=lambda ops, live: (*ops, "live_rows_ptr") if live else ops)
     module("b12x.integration.cuteafd.native_projection", _Bf16LaunchLive=LaunchLive)
     launch, kw = shared.compile_ergo_static_bf16_projection_live(4096, 8192, "f32")
-    assert calls["projection"] == (8192, 4096, "f32", ()), "the static schedule: no decode tiles"
+    assert calls["projection"] == (8192, 4096, "f32", tiles), "the static schedule: Ergo's MMA row tiles"
     assert isinstance(launch, LaunchLive)
     assert kw["operands"][-1] == "live_rows_ptr" and len(kw["operands"]) == 4
     assert kw["key"] == ("f32", ("tma", (8192, 4096)), "live_rows")
     assert kw["geometry"] == dict(width=4096, outputs=8192, output_dtype="torch.float32",
-                                  reduction="ordered_k16", tiles_by_rows=(), live_rows=True)
+                                  reduction="ordered_k16", tiles_by_rows=tiles, live_rows=True)
     assert kw["name"] == "draft_bf16_projection"
     with pytest.raises(ValueError):
         shared.compile_ergo_static_bf16_projection_live(4096, 8192, "fp8")
