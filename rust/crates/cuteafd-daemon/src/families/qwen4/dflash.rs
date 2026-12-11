@@ -93,7 +93,12 @@ impl<'a> Qwen4Dflash<'a> {
             ensure!(parsed.warm_identity(&cuteafd_loader::default_hf_home(), warm.layout(), warm.identity.target())? == warm.identity,
                 "Qwen4 warm DFlash2 checkpoint changed after admission");
         }
-        ensure!(matches!(engine.weights.head, Qwen4Head::Bf16(_)), "Qwen4 DFlash2 drafts through the BF16 target head");
+        match &engine.weights.head {
+            Qwen4Head::Bf16(_) => {}
+            // An MC compact view's trellis head, through its own admitted draft scratch.
+            Qwen4Head::Trellis(_) => { engine.compact_draft_head()?; }
+            Qwen4Head::Fp8 { .. } => anyhow::bail!("Qwen4 DFlash2 drafts through the BF16 or trellis target head"),
+        }
         let library = engine.library;
         let device = Device { library, id: library.cuda_get_device()? };
         let tag = || ArenaTag::drafter_weights("qwen4/dflash2");
@@ -311,7 +316,15 @@ pub(crate) fn score_rows(engine: &Qwen4Engine<'_>, appended: &[(usize, usize, us
 pub(crate) fn draft(engine: &Qwen4Engine<'_>, seqs: &mut [DraftSeq<'_>], timing: &mut DraftTiming)
     -> Result<Vec<Vec<u32>>> {
     let draft = drafter(engine)?;
-    let Qwen4Head::Bf16(head) = &engine.weights.head else { anyhow::bail!("Qwen4 DFlash2 needs the BF16 target head") };
+    // One head view per draft batch (a trellis head launches through its own draft scratch).
+    let head = || -> Result<TargetHead<'_>> {
+        match &engine.weights.head {
+            Qwen4Head::Bf16(head) => Ok(TargetHead::Bf16Buffer(&head.buffer)),
+            Qwen4Head::Trellis(_) => engine.compact_draft_head(),
+            Qwen4Head::Fp8 { .. } => anyhow::bail!("Qwen4 DFlash2 needs the BF16 or trellis target head"),
+        }
+    };
+    head()?;
     let started = std::time::Instant::now();
     let mut output = vec![Vec::new(); seqs.len()];
     for s in seqs.iter_mut() { s.seq.block.scores.clear(); }
@@ -328,7 +341,7 @@ pub(crate) fn draft(engine: &Qwen4Engine<'_>, seqs: &mut [DraftSeq<'_>], timing:
     }).collect::<Result<Vec<_>>>()?;
     for batch in selected.chunks(draft.drafter.max_batch_sequences()) {
         let rows = batch.iter().map(|(_, seq)| *seq).collect::<Vec<_>>();
-        let proposals = draft.drafter.draft_device(&rows, &engine.embedding, TargetHead::Bf16Buffer(&head.buffer))?;
+        let proposals = draft.drafter.draft_device(&rows, &engine.embedding, head()?)?;
         ensure!(proposals.len() == batch.len(), "Qwen4 DFlash2 output count differs from its batch");
         for ((index, _), proposal) in batch.iter().zip(proposals) {
             seqs[*index].seq.block.scores = proposal.confidence;

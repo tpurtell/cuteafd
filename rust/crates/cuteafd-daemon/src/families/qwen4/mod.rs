@@ -1340,7 +1340,7 @@ pub(crate) fn open(args: &EngineArgs) -> Result<Opened> {
                 "{}", cuteafd_core::BmsError::DecodeRows(usize::try_from(rows)?));
         }
     }
-    let checkpoint = Checkpoint::coordinator(&args.snapshot, args.local_experts, args.mtp > 0)?;
+    let mut checkpoint = Checkpoint::coordinator(&args.snapshot, args.local_experts, args.mtp > 0)?;
     cuteafd_bench::context::set_family(cfg.family_id());
     let (geometry, moe) = match cfg.architecture {
         Qwen4Architecture::FlashNext => {
@@ -1361,16 +1361,18 @@ pub(crate) fn open(args: &EngineArgs) -> Result<Opened> {
                     (cuteafd_core::ExpertGeometry::QWEN4_MOE, Some(std::sync::Arc::new(sources)))
                 }
                 // MC EXL3 quants (#610): the routed experts are an EXL3 catalog on the shared
-                // executor. The loader inventories the K8/K6 compact trellis cores, but the
-                // engine runs the fused BF16 core programs only: a trellis core needs the
-                // projection-free GDN/attention/shared-expert stage programs and their dispatch.
+                // executor. CORE_VIEW=k8-compact / k6-compact hold the trellis keep-list, run by
+                // the shared dense trellis programs between the compact-core stage programs.
                 cuteafd_loader::families::qwen4::moe_fp8::Publication::Exl3 => {
-                    ensure!(args.core_view == cuteafd_loader::plan::checkpoint::CoreView::Original,
-                        "CORE_VIEW={} is not executed for Qwen4 MoE MC quants yet: the engine runs the fused BF16 \
-                         core programs, and a trellis core needs projection-free stage programs; serve \
-                         CORE_VIEW=original", args.core_view.name());
+                    use cuteafd_loader::plan::checkpoint::CoreView;
+                    ensure!(matches!(args.core_view, CoreView::Original | CoreView::K8Compact | CoreView::K6Compact),
+                        "CORE_VIEW={} is not executed for Qwen4 MoE MC quants: serve original, k8-compact or \
+                         k6-compact", args.core_view.name());
                     ensure!(args.mtp == 0, "Qwen4 MoE native MTP is not run with MC EXL3 routed experts; set \
                         SPECULATOR=off or DFlash2");
+                    checkpoint = cuteafd_loader::plan::files::open_role_view(&view,
+                        cuteafd_loader::plan::files::ReadRole::Coordinator { local_experts: args.local_experts,
+                            speculator: false })?;
                     (cuteafd_core::ExpertGeometry::QWEN4_MOE, None)
                 }
             }
@@ -1683,7 +1685,7 @@ impl Opened {
         })?;
         let (expert_programs, core_programs) =
             kit.open_with_native_lib(plan.shape.sparks > 0, Some(&args.native_lib))?;
-        let model = moe_plan::Model::open(&args.snapshot)?;
+        let model = moe_plan::Model::open_view(&args.snapshot, args.core_view)?;
         let bucket_reason = if graph_census_trial_cap.is_none() {
             model.resolve_live_core(&mut plan.shape, args.decode_graph_buckets.into(),
                 args.prefill_packing == crate::shared::prefill_packing::PackingMode::Exact,
@@ -1693,7 +1695,7 @@ impl Opened {
             use crate::shared::decode_graph::BucketReason;
             if plan.shape.live_core { BucketReason::DiagnosticTrial } else { BucketReason::ExplicitOff }
         };
-        let selected_core = core_programs.selected_names(&plan.shape)?;
+        let selected_core = model.selected_core_names(&plan.shape, &core_programs)?;
 
         // 2. Resolve context, check floor, and measure pre-weight device residency.
         let requested_context = (args.max_context > 0).then_some(args.max_context as u64);
@@ -1740,6 +1742,14 @@ impl Opened {
             ensure!(warm.identity.target() == target, "warm DFlash2 target changed after preflight");
         }
         let draft_programs = draft_config.as_deref().map(MoeDrafter::program_names).unwrap_or_default();
+        // An MC compact view's trellis core (#610): its owners price from the dense trellis
+        // package in this manifest, and every rank loads its programs (counted as pending code).
+        let draft_rows = draft_config.as_deref().map(|config| -> Result<usize> {
+            Ok(config.config().block * usize::try_from(plan.shape.sequences)?)
+        }).transpose()?;
+        let compact = moe_plan::CompactCore::read(&model, &kit.manifest()?, args.fitq_prefill, draft_rows)?;
+        let compact_programs = compact.as_ref().map(|core| core.programs(&self.cfg, &plan.shape)).transpose()?
+            .unwrap_or_default();
         let attn_plan = attention_plan(args, plan.mtp)?;
         let mut programs = Vec::with_capacity(devices.len());
         for &device in &devices {
@@ -1888,6 +1898,8 @@ impl Opened {
                     &[cuteafd_loader::placement::families::qwen4::moe_plan::MoeDrafter::PROGRAM_FAMILY],
                     draft_programs.iter().map(String::as_str))
             } else { selected_programs };
+            let selected_programs = selected_programs.with_names(&["dense_trellis_k6"],
+                compact_programs.iter().map(String::as_str));
             let pending = crate::shared::inventory::pending_code(&self.library, device.id, rank,
                 devices.len() == 2, "qwen4moe", if self.moe.is_some() { "fp8" } else { "exl3" }, &selected_programs)?;
             pending_code.push(pending);
@@ -1927,6 +1939,10 @@ impl Opened {
             Some(catalog) => recipe.with_exl3_experts(moe_plan::Exl3Experts::read(catalog, Some(&args.manifest),
                 self.cfg.layers, devices.len(), plan.shape.prefill_rows.max(plan.shape.decode_rows),
                 args.fitq_prefill)?)?,
+            None => recipe,
+        };
+        let recipe = match compact {
+            Some(compact) => recipe.with_compact_core(compact)?,
             None => recipe,
         };
         let recipe = match &draft_config {
@@ -2057,6 +2073,7 @@ impl Opened {
             )?);
         }
         engine.configure_packing(args.prefill_packing)?;
+        engine.bind_compact_core(exec.compact.clone(), &compact_programs, args.fitq_prefill)?;
         engine.admitted_host = Some(exec.host);
         // Warm host geometry reads the actual existing ring planes. Install
         // the admitted drafter before that validation, while preserving the
@@ -2195,21 +2212,27 @@ impl Opened {
             tracing::info!(bytes = exec.embedding_bytes, devices = ?plan.devices, push_policy = ?push_policy,
                 "Qwen4 MoE qualification: pinned owner, portable aliases, committed landing and core arenas verified");
         }
-        let (projections, head) = model_weights.check_single_residency(false, false)?;
-        let expected = cuteafd_loader::families::qwen4::resident::resident_bytes(
-            &self.cfg,
-            self.cfg.layers,
-            plan.mtp,
-            cuteafd_loader::families::qwen4::resident::Qwen4Representation::default(),
-        );
-        ensure!(
-            projections == expected.projections && head == expected.head,
-            "Qwen4 MoE selectable weight residency disagrees with admission"
-        );
+        if exec.compact.is_some() {
+            // MC compact view: the trellis keep-list in place of every BF16 projection and head.
+            model_weights.check_compact_residency()?;
+        } else {
+            let (projections, head) = model_weights.check_single_residency(false, false)?;
+            let expected = cuteafd_loader::families::qwen4::resident::resident_bytes(
+                &self.cfg,
+                self.cfg.layers,
+                plan.mtp,
+                cuteafd_loader::families::qwen4::resident::Qwen4Representation::default(),
+            );
+            ensure!(
+                projections == expected.projections && head == expected.head,
+                "Qwen4 MoE selectable weight residency disagrees with admission"
+            );
+        }
         tracing::info!(
             layers = self.cfg.layers,
             elapsed_ms = started.elapsed().as_millis() as u64,
-            "Qwen4 MoE coordinator BF16 weights resident"
+            compact = exec.compact.is_some(),
+            "Qwen4 MoE coordinator weights resident"
         );
         let ple = match self.cfg.ple_layers.first().copied().filter(|&layer| layer < self.cfg.layers) {
             Some(layer) => Some(devices[owners[layer]].run(|| {

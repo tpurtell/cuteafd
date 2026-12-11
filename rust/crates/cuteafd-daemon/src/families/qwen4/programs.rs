@@ -90,13 +90,14 @@ pub(super) fn packed_inventory<'a>(arch: Qwen4Architecture, required: impl IntoI
         let role = match op {
             "hc_pre" | "hc_post_pre" | "hc_post" | "router_scores" | "shared" | "add" | "ple_fp8" => PackedRows,
             "add_post_norm" | "hc_normed" | "router_partials" if arch == Qwen4Architecture::Moe => PackedRows,
+            "attn_pack" | "attn_gate" | "shared_act" | "shared_gate" if arch == Qwen4Architecture::Moe => PackedRows,
             "ple_bf16" | "expert_input_quant" if arch == Qwen4Architecture::FlashNext => PackedRows,
             "head_fp8" | "ple_fp8_decode" | "ple_bf16_decode" if arch == Qwen4Architecture::FlashNext => SequenceLocal,
             "head" | "mtp_feedback" | "gdn_commit" | "gdn_commit_m128"
                 | "ple_commit" | "ple_commit_m128" | "index_expand" => SequenceLocal,
             _ if kv_record_operation(op).is_some() => SequenceLocal,
             _ if arch == Qwen4Architecture::Moe && op.rsplit_once("_m").is_some_and(|(stem, rows)|
-                matches!(stem, "gdn" | "attn_projection" | "index_topk" | "attn_o")
+                matches!(stem, "gdn" | "gdn_projected" | "attn_projection" | "index_topk" | "attn_o")
                     && matches!(rows, "64" | "128" | "4096")) => SequenceLocal,
             _ if arch == Qwen4Architecture::FlashNext && ["gdn_", "attn_projection_", "index_topk_", "attn_o_"]
                 .iter().any(|stem| op.starts_with(stem)) => SequenceLocal,
@@ -135,7 +136,7 @@ fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
         _ => 64,
     };
     let replay_rows = match stem {
-        "gdn" => rows.unwrap_or(64),
+        "gdn" | "gdn_projected" => rows.unwrap_or(64),
         "gdn_commit" => commit_rows,
         _ => 64,
     };
@@ -171,6 +172,14 @@ fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
         "gdn" => json!({"hidden":cfg.hidden,"key_heads":cfg.gdn_key_heads,"value_heads":cfg.gdn_value_heads,
             "head_dim":cfg.gdn_head_dim,"in_width":cfg.gdn_conv_width() + cfg.gdn_value_width() + 2 * cfg.gdn_value_heads,
             "eps":cfg.rms_norm_eps,"fp8_weights":weights}),
+        "gdn_projected" => json!({"hidden":cfg.hidden,"key_heads":cfg.gdn_key_heads,"value_heads":cfg.gdn_value_heads,
+            "head_dim":cfg.gdn_head_dim,"in_width":cfg.gdn_conv_width() + cfg.gdn_value_width() + 2 * cfg.gdn_value_heads,
+            "eps":cfg.rms_norm_eps,"projected_inputs":true}),
+        "attn_pack" => json!({"widths":[2 * cfg.heads * cfg.head_dim, cfg.kv_heads * cfg.head_dim,
+            cfg.kv_heads * cfg.head_dim, (cfg.index_heads + 1) * cfg.index_head_dim],"in_width":cfg.attn_in_width()}),
+        "attn_gate" => json!({"width":cfg.heads * cfg.head_dim}),
+        "shared_act" => json!({"hidden":cfg.hidden,"inter":cfg.shared_intermediate}),
+        "shared_gate" => json!({"hidden":cfg.hidden}),
         "attn_projection" => json!({"hidden":cfg.hidden,"in_width":cfg.attn_in_width(),"fp8_weights":weights}),
         "attn_post" => json!({"hidden":cfg.hidden,"heads":cfg.heads,"kv_heads":cfg.kv_heads,
             "head_dim":cfg.head_dim,"index_heads":cfg.index_heads,"rope_dim":cfg.rope_dim,
@@ -217,7 +226,7 @@ fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
             if weights == "only" || stem == "sparse_gqa" {
                 geometry[if stem == "sparse_gqa" { "route" } else { "mode" }] = json!(if is_decode { "decode" } else { "prefill" });
             }
-            if stem == "gdn" {
+            if matches!(stem, "gdn" | "gdn_projected") {
                 geometry["replay_rows"] = if is_decode { json!(rows) } else { Value::Null };
                 geometry["replay_bytes"] = if is_decode { json!(replay) } else { Value::Null };
             }
