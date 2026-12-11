@@ -649,11 +649,10 @@ mod tests {
             ("distributed target_pass", include_str!("distributed.rs"), "#[cfg(test)]\n#[path = \"distributed_tests.rs\"]"),
         ] {
             let source = source.split(split_at).next().unwrap();
-            let section = source.split("let drained = match self.drain_chain_checked()").nth(1)
-                .unwrap_or_else(|| panic!("{name}: verification drain must use drain_chain_checked()"));
-            let block = section.split("let result = result.and(drained)").next().unwrap();
-            assert!(block.contains("release_waits()"), "{name}: verification drain error must release waits first:\n{block}");
-            assert!(block.contains("self.drain_chain().and(Err(error))"), "{name}: verification drain error must finish unconditional drain:\n{block}");
+            let line = source.split("let drained = self.drain_checked_or_release(").nth(1)
+                .unwrap_or_else(|| panic!("{name}: verification drain must use drain_checked_or_release()"))
+                .split('\n').next().unwrap();
+            assert!(line.contains("release_waits()"), "{name}: verification drain error must release waits first:\n{line}");
         }
     }
 

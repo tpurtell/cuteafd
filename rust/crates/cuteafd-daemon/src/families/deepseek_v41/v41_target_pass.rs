@@ -195,6 +195,14 @@ impl<'a, R> Pass<'a, R> {
         chain.drain_bounded_while(Duration::from_secs(60), crate::shared::spark_waves::healthy)
     }
 
+    /// Drains a pass checking Spark health; on failure, releases this link's
+    /// queued Spark waits and finishes an unconditional drain so no live GPU
+    /// work outlives the pass, always preserving the original error (attaching
+    /// any second drain failure as context rather than replacing it).
+    pub(super) fn drain_checked_or_release(&self, release_waits: impl FnOnce()) -> Result<()> {
+        drain_or_release(|| self.drain_chain_checked(), release_waits, || self.drain_chain())
+    }
+
     /// Device order for the next pass only, within this pass's default.
     pub(crate) fn set_device_order(&mut self, on: bool) { self.device_order = on && self.device_default; }
     /// Whether the next pass may prefetch weights into L2 during its Spark
@@ -530,14 +538,9 @@ impl<'w, 'a> TargetPass<'w, 'a> {
         // unscoped, so the chained work must be complete before returning.
         // If a process-terminal Spark/RemoteArena failure was recorded (or the
         // drain timed out), release this link's waits first and finish an
-        // unconditional drain so no live GPU work outlives the pass.
-        let drained = match self.drain_chain_checked() {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                transport.release_waits();
-                self.drain_chain().and(Err(error))
-            }
-        };
+        // unconditional drain so no live GPU work outlives the pass, preserving
+        // the original error even if the fallback drain also fails.
+        let drained = self.drain_checked_or_release(|| transport.release_waits());
         // A failed Spark wire released its waits over garbage planes.
         let result = result.and(drained).and_then(|()| crate::shared::spark_waves::healthy());
         if result.is_ok() {
@@ -842,6 +845,29 @@ fn activation_trace_directory(positions: &[u64], name: impl FnOnce() -> String)
     Ok(Some(directory))
 }
 
+fn drain_or_release(
+    checked: impl FnOnce() -> Result<()>,
+    release_waits: impl FnOnce(),
+    unconditional: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    match checked() {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            release_waits();
+            if let Err(drain_err) = unconditional() {
+                tracing::error!(
+                    original_error = %format!("{error:#}"),
+                    drain_error = %format!("{drain_err:#}"),
+                    "unconditional pass drain also failed after releasing Spark waits"
+                );
+                Err(error.context(format!("unconditional drain also failed: {drain_err:#}")))
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::State;
@@ -992,6 +1018,50 @@ mod tests {
         state = State::Idle;
         assert!(state.ready(1).is_err());
         state.begin().unwrap();
+    }
+
+    #[test]
+    fn drain_or_release_preserves_original_error_when_unconditional_drain_also_fails() {
+        #[derive(Debug)]
+        struct RootFault(&'static str);
+        impl std::fmt::Display for RootFault {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.0) }
+        }
+        impl std::error::Error for RootFault {}
+
+        // 1. Healthy checked drain never invokes release_waits or fallback drain.
+        let events = std::cell::RefCell::new(Vec::new());
+        super::drain_or_release(
+            || { events.borrow_mut().push("checked"); Ok(()) },
+            || events.borrow_mut().push("release"),
+            || { events.borrow_mut().push("unconditional"); Ok(()) },
+        ).expect("healthy checked drain succeeds");
+        assert_eq!(*events.borrow(), vec!["checked"]);
+
+        // 2. Checked failure + succeeding unconditional drain releases waits first and returns original error.
+        let events = std::cell::RefCell::new(Vec::new());
+        let err = super::drain_or_release(
+            || { events.borrow_mut().push("checked"); Err(anyhow::Error::new(RootFault("Spark rank 3 TCP closed"))) },
+            || events.borrow_mut().push("release"),
+            || { events.borrow_mut().push("unconditional"); Ok(()) },
+        ).unwrap_err();
+        assert_eq!(*events.borrow(), vec!["checked", "release", "unconditional"]);
+        assert_eq!(err.downcast_ref::<RootFault>().map(|e| e.0), Some("Spark rank 3 TCP closed"));
+
+        // 3. Checked failure + failing unconditional drain still releases first and preserves BOTH errors.
+        let events = std::cell::RefCell::new(Vec::new());
+        let err = super::drain_or_release(
+            || { events.borrow_mut().push("checked"); Err(anyhow::Error::new(RootFault("Spark rank 3 TCP closed"))) },
+            || events.borrow_mut().push("release"),
+            || { events.borrow_mut().push("unconditional"); anyhow::bail!("device-ordered pass did not complete within 60s") },
+        ).unwrap_err();
+        assert_eq!(*events.borrow(), vec!["checked", "release", "unconditional"]);
+        let rendered = format!("{err:#}");
+        assert!(rendered.contains("Spark rank 3 TCP closed"), "original error must be preserved: {rendered}");
+        assert!(rendered.contains("unconditional drain also failed"), "fallback drain failure must be attached: {rendered}");
+        assert!(rendered.contains("60s"), "fallback drain detail must be preserved: {rendered}");
+        assert_eq!(err.downcast_ref::<RootFault>().map(|e| e.0), Some("Spark rank 3 TCP closed"),
+            "original typed error must remain downcastable");
     }
 }
 

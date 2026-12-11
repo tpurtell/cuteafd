@@ -927,11 +927,45 @@ mod tests {
             || Ok(()),
         )?;
 
-        // 4. Static contract: `drain_bounded_while` leaves `self.head` intact on early error
-        // so the caller's `Drop` / unwind path still runs unconditional `drain_bounded`.
-        let src = include_str!("chain.rs").split("#[cfg(test)]\nmod tests {").next().unwrap();
-        let body = src.split("pub fn drain_bounded_while(").nth(1).unwrap().split("fn poll_bounded_while(").next().unwrap();
-        assert!(body.find("result?;").unwrap() < body.rfind("self.drain()").unwrap());
+        // 4. Behavioral contract on a real StageChain via the CPU stream fixture:
+        // by default `cuda_stream_query` reports not-ready (modeling a stream blocked on a
+        // Spark wait); `drain_bounded_while` returns `Err` promptly when `check` fails AND
+        // leaves `head` pending (`Some(0)`), then once the stream unblocks (`immediate_copies`),
+        // the caller's unconditional `drain_bounded` completes and clears `head`.
+        let (_directory, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+        let library = fixture.load()?;
+        let device = Device { library: &library, id: 0 };
+        let producer = Stream::new(device)?;
+        let chain = StageChain::new(&library)?;
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        runtime.block_on(chain.handle().scope(async {
+            // SAFETY: stream and library live through the scope and drain below.
+            unsafe {
+                join(&library, producer.raw)?;
+                finish(&library, producer.raw)?;
+            }
+            Ok::<_, anyhow::Error>(())
+        }))?;
+        assert_eq!(chain.head.get(), Some(0), "recorded stage must leave head pending before drain");
+
+        let started = std::time::Instant::now();
+        let chain_polls = Cell::new(0usize);
+        let err = chain.drain_bounded_while(Duration::from_secs(60), || {
+            chain_polls.set(chain_polls.get() + 1);
+            if chain_polls.get() >= 2 {
+                anyhow::bail!("Spark worker rank 3 TCP control plane closed");
+            }
+            Ok(())
+        }).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(1), "early check error must not stall: {:?}", started.elapsed());
+        assert!(format!("{err:#}").contains("rank 3 TCP control plane closed"), "{err:#}");
+        assert_eq!(chain.head.get(), Some(0),
+            "failed checked drain must leave head pending so unconditional Drop/unwind drain still runs");
+
+        // Once the blocked wait releases (stream reports ready), unconditional drain clears head.
+        fixture.immediate_copies(&library)?;
+        chain.drain_bounded(Duration::from_secs(5))?;
+        assert_eq!(chain.head.get(), None, "unconditional drain must clear pending head");
         Ok(())
     }
 

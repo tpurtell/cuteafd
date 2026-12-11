@@ -485,13 +485,7 @@ impl<'w, 'a> DistributedTargetPass<'w, 'a> {
         let result = crate::shared::memory::chain::watchdog(unsafe { handle.scope(self.execute_unchained(
             requests, batch, transport, placement, selected, suffix, encoder, greedy)) }).await;
         let issued_us = timed.map(|t| t.elapsed().as_micros() as u64);
-        let drained = match self.drain_chain_checked() {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                transport.get_mut().release_waits();
-                self.drain_chain().and(Err(error))
-            }
-        };
+        let drained = self.drain_checked_or_release(|| transport.get_mut().release_waits());
         let drained_us = timed.map(|t| t.elapsed().as_micros() as u64);
         // A failed Spark wire released its waits over garbage planes.
         let result = result.and(drained).and_then(|()| crate::shared::spark_waves::healthy());

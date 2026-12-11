@@ -1066,19 +1066,36 @@ mod tests {
 
     #[test]
     fn error_and_cancel_paths_quiesce_without_freeing_cuda_sessions() -> Result<()> {
-        let peers = ["127.0.0.1:19441".parse()?, "127.0.0.1:19442".parse()?];
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let closed_peer = listener.local_addr()?;
+        drop(listener);
+        let peers = [closed_peer, "127.0.0.1:19442".parse()?];
         let config = TcpTransportConfig {
             timing: false,
-            timeout: std::time::Duration::from_secs(1),
+            timeout: std::time::Duration::from_millis(200),
             max_frame_bytes: 200_000,
         };
         let mut client = SparkExperts::new_world(SparkWorld::canonical(2)?, &peers, 2, config, 0)?;
+        let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        client.clients.push_quiesced_guard_for_test(dropped.clone());
         client.open_waves.push_back(1);
         client.open_waves.push_back(2);
         client.cancel_waves();
         assert_eq!(client.open_waves(), 0, "cancel_waves clears open waves");
+        assert_eq!(dropped.load(std::sync::atomic::Ordering::SeqCst), 0,
+            "cancel_waves must retain quiesced sessions until post-drain reset");
         client.quiesce_connections();
+        assert_eq!(dropped.load(std::sync::atomic::Ordering::SeqCst), 0,
+            "quiesce_connections must retain quiesced sessions until post-drain reset");
+        let request = super::super::tests::request(2);
+        let shape = crate::SparkSessionShape::from_request(&request)?;
+        assert!(client.bootstrap(&shape).is_err(), "closed loopback port fails bootstrap");
+        assert_eq!(dropped.load(std::sync::atomic::Ordering::SeqCst), 0,
+            "bootstrap must retain quiesced sessions until post-drain reset_drained");
         client.reset_drained()?;
+        assert_eq!(dropped.load(std::sync::atomic::Ordering::SeqCst), 1,
+            "reset_drained must release quiesced sessions once GPU streams drained");
+        assert_eq!(client.clients.quiesced_len_for_test(), 0);
 
         // Static contract (#10928): worker-thread error/cancel/drop paths must call
         // `quiesce_connections()` (QP destroy only, zero `cudaFreeHost`), leaving

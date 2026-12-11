@@ -2,6 +2,21 @@
 //! response assembler/recycling code runs locally; no QP worker is spawned.
 use super::*;
 
+enum QuiescedSession {
+    Native(#[allow(dead_code)] VerbsHostProtocolV2PersistentClientSession),
+    #[cfg(test)]
+    TestGuard(Arc<std::sync::atomic::AtomicUsize>),
+}
+
+#[cfg(test)]
+impl Drop for QuiescedSession {
+    fn drop(&mut self) {
+        if let Self::TestGuard(dropped) = self {
+            dropped.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
 pub(crate) struct LocalTp4Client {
     peers: Vec<SocketAddr>,
     config: TcpTransportConfig,
@@ -11,7 +26,7 @@ pub(crate) struct LocalTp4Client {
     /// down while GPU streams may still wait on `spark_waves` counters (`Landed`/`Arrived`).
     /// Kept alive without dropping (avoiding `cudaFreeHost` device synchronization
     /// deadlock) until GPU streams drain and `reset()` (`reset_drained()`) or `Drop` runs.
-    quiesced: Vec<VerbsHostProtocolV2PersistentClientSession>,
+    quiesced: Vec<QuiescedSession>,
     /// Bootstrap seals survive a QP reconnect and are never queried per request.
     expert_grouping: Vec<Option<crate::worker_selection::InstalledExpertGrouping>>,
     /// Retired control streams awaiting the worker's ring-release EOF, with
@@ -139,7 +154,7 @@ impl LocalTp4Client {
     /// [`Self::installed_grouping`] afterwards without a wave having to open a
     /// session first, and the waves that follow reuse these sessions.
     pub(crate) fn bootstrap(&mut self, shape: &crate::SparkSessionShape) -> Result<()> {
-        self.quiesced.clear();
+        // Keep quiesced sessions alive until GPU streams have drained (see reset()/reset_drained()).
         for rank in 0..self.peers.len() {
             if self.sessions[rank].is_none() {
                 self.drain_retired()?;
@@ -323,7 +338,7 @@ impl LocalTp4Client {
                         ));
                     }
                 }
-                self.quiesced.push(session);
+                self.quiesced.push(QuiescedSession::Native(session));
             }
         }
     }
@@ -391,7 +406,8 @@ impl LocalTp4Client {
                 self.retire_session(rank)?;
             }
             if self.sessions[rank].is_none() {
-                self.quiesced.clear();
+                // Do not release quiesced sessions here: GPU waits may still reference
+                // their pinned buffers/MRs. They are released only in reset()/reset_drained()/Drop.
                 self.drain_retired()?;
                 self.open_session(rank, &crate::SparkSessionShape::from_request(request)?, self.landing[rank], true)?;
             }
@@ -446,6 +462,14 @@ impl LocalTp4Client {
     pub(crate) fn terminal_ready_for_test(&self) -> bool {
         self.terminal_owned() && !self.terminal_failed && !self.terminal_quiesced
             && self.sessions.iter().all(Option::is_none)
+    }
+    #[cfg(test)]
+    pub(crate) fn push_quiesced_guard_for_test(&mut self, dropped: Arc<std::sync::atomic::AtomicUsize>) {
+        self.quiesced.push(QuiescedSession::TestGuard(dropped));
+    }
+    #[cfg(test)]
+    pub(crate) fn quiesced_len_for_test(&self) -> usize {
+        self.quiesced.len()
     }
     pub(crate) fn terminal_owned(&self) -> bool { self.terminal_owner.is_some() }
     pub(crate) fn terminal_retained(&self) -> bool {
@@ -742,8 +766,55 @@ mod tests {
         assert!(!dispatch.contains("self.reset()"), "dispatch error must not call self.reset():\n{dispatch}");
         let quiesce = source.split("pub(crate) fn quiesce(&mut self)").nth(1).unwrap().split("pub(crate) fn reset(&mut self)").next().unwrap();
         assert!(quiesce.contains("terminal_quiesce()"), "quiesce must stop QPs via ibv_destroy_qp");
-        assert!(quiesce.contains("self.quiesced.push(session)"), "quiesce must defer session drop until after GPU drain");
+        assert!(quiesce.contains("self.quiesced.push(QuiescedSession::Native(session))"), "quiesce must defer session drop until after GPU drain");
         assert!(!quiesce.contains("retire_session"), "quiesce must not drop sessions synchronously");
+        Ok(())
+    }
+
+    #[test]
+    fn bootstrap_and_post_retain_quiesced_sessions_until_reset_or_drop() -> Result<()> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let peer = listener.local_addr()?;
+        drop(listener);
+        let request = crate::expert::test_request(1);
+        let shape = crate::SparkSessionShape::from_request(&request)?;
+        let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut client = LocalTp4Client::new_ranks(
+            vec![peer],
+            TcpTransportConfig { timing: false, timeout: Duration::from_millis(200), max_frame_bytes: 1 << 20 },
+            0,
+        );
+        client.push_quiesced_guard_for_test(dropped.clone());
+        assert_eq!(client.quiesced_len_for_test(), 1);
+        assert!(
+            client.allocation_census().unclassified.iter().any(|u| u.reason.contains("quiesced")),
+            "allocation census must report unavailable while quiesced sessions are retained"
+        );
+
+        // Neither bootstrap() nor post() may drop quiesced sessions without a GPU-drain gate.
+        assert!(client.bootstrap(&shape).is_err(), "closed loopback port fails open_session");
+        assert_eq!(dropped.load(Ordering::SeqCst), 0, "bootstrap() must not drop quiesced sessions");
+        assert_eq!(client.quiesced_len_for_test(), 1);
+
+        assert!(client.post(&request, None).is_err(), "closed loopback port fails open_session");
+        assert_eq!(dropped.load(Ordering::SeqCst), 0, "post() must not drop quiesced sessions");
+        assert_eq!(client.quiesced_len_for_test(), 1);
+
+        // Repeated quiesce() must remain idempotent and keep deferred sessions alive.
+        client.quiesce();
+        assert_eq!(dropped.load(Ordering::SeqCst), 0, "repeated quiesce() must keep deferred sessions alive");
+        assert_eq!(client.quiesced_len_for_test(), 1);
+
+        // Post-drain reset() frees quiesced sessions safely.
+        client.reset();
+        assert_eq!(dropped.load(Ordering::SeqCst), 1, "reset() must release quiesced sessions once drained");
+        assert_eq!(client.quiesced_len_for_test(), 0);
+
+        // Drop also releases any remaining quiesced sessions cleanly.
+        let dropped_on_drop = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        client.push_quiesced_guard_for_test(dropped_on_drop.clone());
+        drop(client);
+        assert_eq!(dropped_on_drop.load(Ordering::SeqCst), 1, "Drop must release quiesced sessions");
         Ok(())
     }
 
