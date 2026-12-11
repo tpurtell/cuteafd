@@ -451,6 +451,11 @@ fn dataset_identity(qualification: &Value, manifest: &Value, repo: &str, commit:
         // against the source pin and its two independent canonical hashes.
         dataset["recipe_deviation"] = manifest["recipe_deviation"].clone();
     }
+    if manifest["family"] == "qwen4_moe" && manifest["root_checkpoint"]["revision"] == QWEN4_MOE_TARGET_ROOT_REVISION {
+        for key in ["scoring_source_revision", "target_root_revision", "root_equivalence_sha256"] {
+            dataset[key] = manifest[key].clone();
+        }
+    }
     Ok(dataset)
 }
 
@@ -1162,7 +1167,16 @@ fn ergo_independent_qualification(qualification: &Value, manifest: &Value) -> Re
 }
 
 pub(crate) const QWEN4_MOE_ROOT: &str = "Qwen/Qwen4-35B-A3B";
-const QWEN4_MOE_ROOT_REVISION: &str = "c06f0c19d9411aba77f8d5948f69ae825c7161cb";
+// Physical scoring provenance is immutable. The target root is equivalent
+// only under the separately reviewed non-MTP byte-equivalence certificate.
+const QWEN4_MOE_SCORING_SOURCE_REVISION: &str = "c06f0c19d9411aba77f8d5948f69ae825c7161cb";
+const QWEN4_MOE_TARGET_ROOT_REVISION: &str = "c93e56b88723044caa5fb44d752795e41f7a0cc8";
+// Fail closed until the actual, independently reviewed fresh proof is bound.
+// This is the canonical certificate hash, NOT an HF publication revision.
+const QWEN4_ROOT_EQUIVALENCE_SHA256: Option<&str> = None;
+const QWEN4_ROOT_EQUIVALENCE_FIELDS: &[&str] = &[
+    "scoring_source_revision", "target_root_revision", "root_equivalence_sha256", "root_equivalence",
+];
 
 /// Dormant original BF16/F32 reference contract. No publication pin is
 /// registered until a real, independently reviewed immutable package exists.
@@ -1452,7 +1466,83 @@ fn qwen4_moe_generation_identity_sources(source: &Value, gates: &Value) -> bool 
         }
 }
 
-fn qwen4_moe_reference_sources(provenance: &Value, manifest: &Value, qualification: &Value) -> bool {
+fn qwen4_equivalence_metadata_present(value: &Value) -> bool {
+    QWEN4_ROOT_EQUIVALENCE_FIELDS.iter().any(|key| value.get(*key).is_some())
+}
+
+fn qwen4_equivalence_claim(qualification: &Value, manifest: &Value) -> bool {
+    qwen4_equivalence_metadata_present(qualification) || qwen4_equivalence_metadata_present(manifest)
+        || qwen4_equivalence_metadata_present(&qualification["reference_provenance"])
+        || qwen4_equivalence_metadata_present(&qualification["reference_provenance"]["source_pin"])
+        || qwen4_equivalence_metadata_present(&qualification["reference_provenance"]["gates"])
+}
+
+fn qwen4_target_root_matches(qualification: &Value, manifest: &Value, expected: Option<&str>) -> bool {
+    let revision = &manifest["root_checkpoint"]["revision"];
+    // The original raw reference remains readable as historical metadata;
+    // new packaging is c93-only. A c06 target must not claim equivalence.
+    if revision == QWEN4_MOE_SCORING_SOURCE_REVISION {
+        return !qwen4_equivalence_claim(qualification,manifest);
+    }
+    let Some(expected) = expected else { return false; };
+    if revision != QWEN4_MOE_TARGET_ROOT_REVISION || manifest.get("root_equivalence").is_some()
+        || [qualification,manifest].iter().any(|v| v["scoring_source_revision"] != QWEN4_MOE_SCORING_SOURCE_REVISION
+            || v["target_root_revision"] != QWEN4_MOE_TARGET_ROOT_REVISION
+            || v["root_equivalence_sha256"] != expected)
+    {
+        return false;
+    }
+    let provenance = &qualification["reference_provenance"];
+    let identity = &provenance["snapshot_identity"];
+    let source = &provenance["source_pin"];
+    let proof = &qualification["native_f32_qualification"];
+    let cert = &qualification["root_equivalence"];
+    // Closed ASCII metadata only. The actual reviewed canonical digest is the
+    // trust anchor; a self-declared passing certificate is insufficient.
+    qwen4_exact_keys(cert, &[
+        "schema","checkpoint","scoring_source_revision","target_root_revision","scorer_source_commit",
+        "arithmetic_path_sha256","scoring_source_pin_sha256","scoring_lfs_lock_sha256",
+        "config_sha256","tokenizer_sha256","tokenizer_files","tensor_index_sha256",
+        "scoring_headers_sha256","target_headers_sha256","scoring_lfs_inventory_sha256",
+        "target_lfs_inventory_sha256","read_set_sha256","evidence_manifest_sha256","changed_mtp_names_sha256",
+        "counts","passed"
+    ])
+        && !qwen4_equivalence_metadata_present(provenance) && !qwen4_equivalence_metadata_present(source)
+        && !qwen4_equivalence_metadata_present(&provenance["gates"])
+        && cert["schema"] == "cuteafd.qwen4_moe.non-mtp-equivalence/1"
+        && cert["checkpoint"] == QWEN4_MOE_ROOT && manifest["root_checkpoint"]["id"] == QWEN4_MOE_ROOT
+        && cert["scoring_source_revision"] == QWEN4_MOE_SCORING_SOURCE_REVISION && source["revision"] == QWEN4_MOE_SCORING_SOURCE_REVISION
+        && identity["snapshot_revision"] == QWEN4_MOE_SCORING_SOURCE_REVISION
+        && cert["target_root_revision"] == QWEN4_MOE_TARGET_ROOT_REVISION
+        && cert["scorer_source_commit"] == "87e808c09d1a82525981555b92eba2595dc58d82"
+        && cert["scorer_source_commit"] == provenance["harness_commit"]
+        && cert["arithmetic_path_sha256"] == "81f0c8459819a3bd2a14817a7afdbd85697c197826725197235b17569f00e066"
+        && cert["arithmetic_path_sha256"] == source["arithmetic_path_sha256"]
+        && cert["scoring_source_pin_sha256"] == proof["longest_window_fit"]["source_pin_sha256"]
+        && cert["scoring_source_pin_sha256"] == proof["same_length_replay"]["source_pin_sha256"]
+        && cert["scoring_lfs_lock_sha256"] == "50244a27bbac855e7a335b5c2d088cfdd3de0f67359df74c83127b93cc02cc02"
+        && cert["scoring_lfs_lock_sha256"] == source["lfs_lock_sha256"]
+        && cert["config_sha256"] == source["config_sha256"] && cert["config_sha256"] == identity["config_sha256"]
+        && cert["tokenizer_sha256"] == identity["tokenizer_sha256"] && cert["tokenizer_files"] == identity["tokenizer_files"]
+        && cert["tensor_index_sha256"] == "0e83dee470bca51ebfd44394ac57cd7136e3ce497660af7c47c171348242e947"
+        && cert["scoring_headers_sha256"] == source["headers_sha256"]
+        && cert["target_headers_sha256"] == cert["scoring_headers_sha256"]
+        && cert["scoring_lfs_inventory_sha256"] == source["payload_inventory_sha256"]
+        && cert["target_lfs_inventory_sha256"] == "075acef89cee79f630e43fbce88f036a809d3a46eb81627c244e7dbc2cdb62ec"
+        && cert["read_set_sha256"] == "39f5fcf522ee9134948fd94e6d7ef7a967b0028adc7db248fd33342aea44ef0b"
+        && cert["changed_mtp_names_sha256"] == "20c1434311dfe591366e00420920a9ff59a5f99be2d2e897796f5a583b902b34"
+        && ["arithmetic_path_sha256","scoring_source_pin_sha256","scoring_lfs_lock_sha256","config_sha256",
+            "tokenizer_sha256","scoring_headers_sha256","target_headers_sha256","scoring_lfs_inventory_sha256",
+            "target_lfs_inventory_sha256","read_set_sha256","evidence_manifest_sha256","changed_mtp_names_sha256"]
+            .iter().all(|key| qwen4_sha256(&cert[*key]))
+        && cert["counts"] == json!({"total_tensors":1466,"non_mtp_tensors":1435,"checked_changed_shard_non_mtp":1207,
+            "identical_blob_non_mtp":228,"scorer_read_tensors":1102,"excluded_mtp_tensors":31,"changed_mtp_tensors":31})
+        && cert["passed"] == true
+        && qwen4_recipe_digest(cert).as_deref() == Some(expected)
+}
+
+fn qwen4_moe_reference_sources(provenance: &Value, manifest: &Value, qualification: &Value,
+                               expected_equivalence: Option<&str>) -> bool {
     let source = &provenance["source_pin"];
     let identity = &provenance["snapshot_identity"];
     let gates = &provenance["gates"];
@@ -1464,10 +1554,10 @@ fn qwen4_moe_reference_sources(provenance: &Value, manifest: &Value, qualificati
         && manifest["family"] == "qwen4_moe" && manifest["checkpoint"] == QWEN4_MOE_ROOT
         && manifest["text_checkpoint"] == QWEN4_MOE_ROOT
         && manifest["root_checkpoint"]["id"] == QWEN4_MOE_ROOT
-        && manifest["root_checkpoint"]["revision"] == QWEN4_MOE_ROOT_REVISION
+        && qwen4_target_root_matches(qualification,manifest,expected_equivalence)
         && manifest["vocab"] == 248320
         && identity["checkpoint"] == QWEN4_MOE_ROOT
-        && identity["snapshot_revision"] == QWEN4_MOE_ROOT_REVISION
+        && identity["snapshot_revision"] == QWEN4_MOE_SCORING_SOURCE_REVISION
         && identity["config_sha256"] == "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba"
         && identity["tokenizer_sha256"] == "6f83268fdc3ada3a0d708a1a9547e803aa75ce1c35b1c4736a49f6078f2cf927"
         && identity["tokenizer_kind"] == "checkpoint_python"
@@ -1476,7 +1566,7 @@ fn qwen4_moe_reference_sources(provenance: &Value, manifest: &Value, qualificati
             "tokenization_qwen4.py":"ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
             "tokenizer_config.json":"905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15",
             "tiktoken.model":"0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315"})
-        && source["checkpoint"] == QWEN4_MOE_ROOT && source["revision"] == QWEN4_MOE_ROOT_REVISION
+        && source["checkpoint"] == QWEN4_MOE_ROOT && source["revision"] == QWEN4_MOE_SCORING_SOURCE_REVISION
         && source["config_sha256"] == identity["config_sha256"]
         && source["headers_sha256"] == "57f173b1d8b84152dc203e0c9b86f095f777a1777fec0c786e1138d1dcba8fbf"
         && source["transformers"] == "5.26.0" && provenance["transformers"] == "5.26.0"
@@ -1713,7 +1803,7 @@ fn qwen4_native_fit(proof: &Value, windows: &serde_json::Map<String, Value>,
     Ok(())
 }
 
-fn qwen4_native_qualification(qualification: &Value, manifest: &Value) -> Result<()> {
+fn qwen4_native_qualification(qualification: &Value, manifest: &Value, expected_equivalence: Option<&str>) -> Result<()> {
     let provenance = &qualification["reference_provenance"];
     let validation = &qualification["reference_validation"];
     let source = &provenance["source_pin"];
@@ -1742,7 +1832,7 @@ fn qwen4_native_qualification(qualification: &Value, manifest: &Value) -> Result
         && provenance["tokenizers"].as_str().is_some_and(|s| !s.is_empty())
         && provenance["platform"]["gpu"].as_str().is_some_and(|s| !s.is_empty())
         && provenance["mtp"] == false && provenance["use_cache"] == false && provenance["attention"] == "eager"
-        && qwen4_moe_reference_sources(provenance, manifest, qualification),
+        && qwen4_moe_reference_sources(provenance, manifest, qualification, expected_equivalence),
         "incomplete Qwen4 native F32 source/validation provenance");
     ensure!(qwen4_exact_keys(proof, QWEN4_NATIVE_PROOF_KEYS)
         && proof["schema"] == QWEN4_NATIVE_SCHEMA && proof["family"] == "qwen4_moe"
@@ -1850,8 +1940,17 @@ fn qwen4_validate_panel(windows: &[Window], qualification: &Value) -> Result<()>
 }
 
 fn qualification_label(qualification: &Value, manifest: &Value) -> Result<&'static str> {
+    qualification_label_with_equivalence(qualification,manifest,QWEN4_ROOT_EQUIVALENCE_SHA256)
+}
+
+// The production caller always supplies the compiled reviewed digest (or None).
+// Tests can inject a protocol-only digest, never a publication trust anchor.
+fn qualification_label_with_equivalence(qualification: &Value, manifest: &Value,
+                                         expected_equivalence: Option<&str>) -> Result<&'static str> {
     ensure!(qualification["set_sha256"] == manifest["set_sha256"] && qualification["qualifies"] == true,
         "unqualified or mismatched dataset set");
+    ensure!(!qwen4_equivalence_claim(qualification,manifest) || manifest["family"] == "qwen4_moe",
+        "Qwen4 root equivalence cannot qualify another family");
     let source = &qualification["reference_provenance"]["source_pin"];
     let gates = &qualification["reference_provenance"]["gates"];
     let wire_free = qwen4_hosted_wire_free_schema(&source["generation_identity_schema"]);
@@ -1867,7 +1966,7 @@ fn qualification_label(qualification: &Value, manifest: &Value) -> Result<&'stat
     if qwen4_native_claim(qualification, manifest) {
         ensure!(wire_free || manifest.get("recipe_deviation").is_none(),
             "legacy Qwen4 qualification cannot carry a wire-free deviation");
-        qwen4_native_qualification(qualification, manifest)?;
+        qwen4_native_qualification(qualification, manifest, expected_equivalence)?;
         return Ok("reference");
     }
     if is_ergo_reference(manifest) {
@@ -2286,7 +2385,7 @@ mod tests {
         // Schema rejection only, no fabricated passing oracle or publication.
         let manifest = serde_json::json!({"family":"qwen4_moe","checkpoint":super::QWEN4_MOE_ROOT,
             "root_checkpoint":{"id":super::QWEN4_MOE_ROOT}});
-        assert!(!super::qwen4_moe_reference_sources(&serde_json::Value::Null,&manifest,&serde_json::Value::Null));
+        assert!(!super::qwen4_moe_reference_sources(&serde_json::Value::Null,&manifest,&serde_json::Value::Null,None));
         let qualification = serde_json::json!({"qualifies":true,"kind":"paired"});
         assert!(super::qualification_label(&qualification,&manifest).is_err());
     }
@@ -2315,7 +2414,7 @@ mod tests {
         let mut family = manifest.clone();
         family["family"] = json!("qwen4_moe");
         family["checkpoint"] = json!(QWEN4_MOE_ROOT);
-        family["root_checkpoint"] = json!({"id":QWEN4_MOE_ROOT,"revision":QWEN4_MOE_ROOT_REVISION});
+        family["root_checkpoint"] = json!({"id":QWEN4_MOE_ROOT,"revision":QWEN4_MOE_SCORING_SOURCE_REVISION});
         for kind in [json!("reference"), json!("reference_only"), json!("paired"), Value::Null] {
             let mut mixed = ordinary.clone();
             mixed["kind"] = kind;
@@ -2419,7 +2518,7 @@ mod tests {
         use super::*;
         let hash = |label: &str| digest(format!("metadata-fixture:{label}").as_bytes());
         let identity = json!({
-            "checkpoint":QWEN4_MOE_ROOT, "snapshot_revision":QWEN4_MOE_ROOT_REVISION,
+            "checkpoint":QWEN4_MOE_ROOT, "snapshot_revision":QWEN4_MOE_SCORING_SOURCE_REVISION,
             "config_sha256":"14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
             "tokenizer_sha256":"6f83268fdc3ada3a0d708a1a9547e803aa75ce1c35b1c4736a49f6078f2cf927",
             "tokenizer_kind":"checkpoint_python",
@@ -2446,7 +2545,7 @@ mod tests {
         });
         let mut source = hosted.clone();
         source.as_object_mut().unwrap().extend(json!({
-            "checkpoint":QWEN4_MOE_ROOT, "revision":QWEN4_MOE_ROOT_REVISION,
+            "checkpoint":QWEN4_MOE_ROOT, "revision":QWEN4_MOE_SCORING_SOURCE_REVISION,
             "config_sha256":identity["config_sha256"],
             "headers_sha256":"57f173b1d8b84152dc203e0c9b86f095f777a1777fec0c786e1138d1dcba8fbf",
             "transformers":"5.26.0", "transformers_revision":"29794f6f32e02c53c7ef47e0435fe51e5dd569cb",
@@ -2574,7 +2673,7 @@ mod tests {
         });
         let manifest = json!({
             "family":"qwen4_moe","checkpoint":QWEN4_MOE_ROOT,"text_checkpoint":QWEN4_MOE_ROOT,
-            "root_checkpoint":{"id":QWEN4_MOE_ROOT,"revision":QWEN4_MOE_ROOT_REVISION},
+            "root_checkpoint":{"id":QWEN4_MOE_ROOT,"revision":QWEN4_MOE_SCORING_SOURCE_REVISION},
             "set_sha256":set,"vocab":QWEN4_VOCAB,"files":files,
             "reference_execution":{"geometry":QWEN4_NATIVE_GEOMETRY,"tiling":false,"head":"full-length"}
         });
@@ -2762,6 +2861,162 @@ mod tests {
         assert!(qualification_label(&q,&unrelated).is_err());
     }
 
+    // In-memory protocol metadata only; explicitly *not* the equivalence
+    // evidence or a digest the real loader can trust. The fixture's digest
+    // is injected only into the test call, never the compiled trust anchor.
+    fn qwen4_equivalence_metadata_fixture() -> (Value, Value) {
+        let (mut q, m, _) = qwen4_wire_free_metadata_fixture();
+        let provenance = &mut q["reference_provenance"];
+        provenance["harness_commit"] = json!("87e808c09d1a82525981555b92eba2595dc58d82");
+        let source = &mut provenance["source_pin"];
+        source["arithmetic_path_sha256"] = json!("81f0c8459819a3bd2a14817a7afdbd85697c197826725197235b17569f00e066");
+        source["lfs_lock_sha256"] = json!("50244a27bbac855e7a335b5c2d088cfdd3de0f67359df74c83127b93cc02cc02");
+        let arithmetic = source["arithmetic_path_sha256"].clone();
+        let source_hash = digest(&serde_json::to_vec(source).unwrap());
+        let proof = &mut q["native_f32_qualification"];
+        proof["arithmetic_path_sha256"] = arithmetic.clone();
+        for key in ["same_length_replay","longest_window_fit"] {
+            proof[key]["source_pin_sha256"] = json!(source_hash);
+            proof[key]["arithmetic_path_sha256"] = arithmetic.clone();
+        }
+        let proof_hash = digest(&serde_json::to_vec(proof).unwrap());
+        q["reference_validation"]["native_f32_qualification_sha256"] = json!(proof_hash);
+        (q,m)
+    }
+
+    fn qwen4_protocol_certificate(q: &Value) -> Value {
+        use super::*;
+        let p = &q["reference_provenance"];
+        let s = &p["source_pin"];
+        let identity = &p["snapshot_identity"];
+        // These opaque fixture labels are not measured hashes.
+        let fixture_hash = |name: &str| digest(format!("protocol-only:{name}").as_bytes());
+        json!({
+            "schema":"cuteafd.qwen4_moe.non-mtp-equivalence/1","checkpoint":QWEN4_MOE_ROOT,
+            "scoring_source_revision":QWEN4_MOE_SCORING_SOURCE_REVISION,"target_root_revision":QWEN4_MOE_TARGET_ROOT_REVISION,
+            "scorer_source_commit":p["harness_commit"],"arithmetic_path_sha256":s["arithmetic_path_sha256"],
+            "scoring_source_pin_sha256":q["native_f32_qualification"]["longest_window_fit"]["source_pin_sha256"],
+            "scoring_lfs_lock_sha256":s["lfs_lock_sha256"],"config_sha256":identity["config_sha256"],
+            "tokenizer_sha256":identity["tokenizer_sha256"],"tokenizer_files":identity["tokenizer_files"],
+            "tensor_index_sha256":"0e83dee470bca51ebfd44394ac57cd7136e3ce497660af7c47c171348242e947",
+            "scoring_headers_sha256":s["headers_sha256"],"target_headers_sha256":s["headers_sha256"],
+            "scoring_lfs_inventory_sha256":s["payload_inventory_sha256"],
+            "target_lfs_inventory_sha256":"075acef89cee79f630e43fbce88f036a809d3a46eb81627c244e7dbc2cdb62ec",
+            "read_set_sha256":"39f5fcf522ee9134948fd94e6d7ef7a967b0028adc7db248fd33342aea44ef0b",
+            "evidence_manifest_sha256":fixture_hash("evidence-manifest"),
+            "changed_mtp_names_sha256":"20c1434311dfe591366e00420920a9ff59a5f99be2d2e897796f5a583b902b34",
+            "counts":{"total_tensors":1466,"non_mtp_tensors":1435,"checked_changed_shard_non_mtp":1207,
+                "identical_blob_non_mtp":228,"scorer_read_tensors":1102,"excluded_mtp_tensors":31,"changed_mtp_tensors":31},
+            "passed":true
+        })
+    }
+
+    fn qwen4_attach_protocol_certificate(q: &mut Value, m: &mut Value, cert: Value) -> String {
+        use super::*;
+        let hash = qwen4_recipe_digest(&cert).unwrap();
+        for v in [&mut *q,&mut *m] {
+            v["scoring_source_revision"] = json!(QWEN4_MOE_SCORING_SOURCE_REVISION);
+            v["target_root_revision"] = json!(QWEN4_MOE_TARGET_ROOT_REVISION);
+            v["root_equivalence_sha256"] = json!(hash);
+        }
+        q["root_equivalence"] = cert;
+        m["root_checkpoint"]["revision"] = json!(QWEN4_MOE_TARGET_ROOT_REVISION);
+        hash
+    }
+
+    #[test]
+    fn qwen4_c93_certified_target_preserves_c06_scoring_lineage() {
+        use super::*;
+        let (old, old_m) = qwen4_equivalence_metadata_fixture();
+        assert_eq!(qualification_label(&old,&old_m).unwrap(),"reference");
+        let old_source_bytes = serde_json::to_vec(&old["reference_provenance"]["source_pin"]).unwrap();
+        let old_proof_bytes = serde_json::to_vec(&old["native_f32_qualification"]).unwrap();
+        let cert = qwen4_protocol_certificate(&old);
+        let mut q=old.clone();
+        let mut m=old_m.clone();
+        let expected=qwen4_attach_protocol_certificate(&mut q,&mut m,cert.clone());
+        // The full old native proof and raw source-pin checks still run.
+        assert_eq!(qualification_label_with_equivalence(&q,&m,Some(&expected)).unwrap(),"reference");
+        assert!(qualification_label(&q,&m).is_err(),"protocol fixture is not the real pinned certificate");
+        qwen4_check_proof_bytes(&serde_json::to_vec(&q).unwrap(),&q).unwrap();
+        assert_eq!(serde_json::to_vec(&q["reference_provenance"]["source_pin"]).unwrap(),old_source_bytes);
+        assert_eq!(serde_json::to_vec(&q["native_f32_qualification"]).unwrap(),old_proof_bytes);
+        assert_eq!(q["reference_validation"],old["reference_validation"]);
+        assert_eq!(q["reference_provenance"]["snapshot_identity"]["snapshot_revision"],QWEN4_MOE_SCORING_SOURCE_REVISION);
+        assert_eq!(m["root_checkpoint"]["revision"],QWEN4_MOE_TARGET_ROOT_REVISION);
+
+        for key in ["root_equivalence","root_equivalence_sha256","scoring_source_revision","target_root_revision"] {
+            let mut changed=q.clone();
+            changed.as_object_mut().unwrap().remove(key);
+            assert!(qualification_label_with_equivalence(&changed,&m,Some(&expected)).is_err(),"{key}");
+        }
+        for key in ["root_equivalence_sha256","scoring_source_revision","target_root_revision"] {
+            let mut changed=m.clone();
+            changed.as_object_mut().unwrap().remove(key);
+            assert!(qualification_label_with_equivalence(&q,&changed,Some(&expected)).is_err(),"{key}");
+        }
+        assert!(qualification_label_with_equivalence(&q,&m,None).is_err());
+        assert!(qualification_label_with_equivalence(&q,&m,Some(&"0".repeat(64))).is_err());
+        let mut changed_m=m.clone();
+        changed_m["root_checkpoint"]["revision"]=json!(QWEN4_MOE_SCORING_SOURCE_REVISION);
+        assert!(qualification_label_with_equivalence(&q,&changed_m,Some(&expected)).is_err());
+        changed_m["root_checkpoint"]["revision"]=json!("a".repeat(40));
+        assert!(qualification_label_with_equivalence(&q,&changed_m,Some(&expected)).is_err());
+        let mut changed_m=m.clone();
+        changed_m["root_equivalence"]=cert.clone();
+        assert!(qualification_label_with_equivalence(&q,&changed_m,Some(&expected)).is_err());
+        let mut changed=q.clone();
+        changed["reference_provenance"]["source_pin"]["revision"]=json!(QWEN4_MOE_TARGET_ROOT_REVISION);
+        assert!(qualification_label_with_equivalence(&changed,&m,Some(&expected)).is_err(),"do not relabel physical source");
+        let mut changed=q.clone();
+        changed["reference_provenance"]["snapshot_identity"]["snapshot_revision"]=json!(QWEN4_MOE_TARGET_ROOT_REVISION);
+        assert!(qualification_label_with_equivalence(&changed,&m,Some(&expected)).is_err(),"do not relabel scoring snapshot");
+        let mut changed=q.clone();
+        changed["native_f32_qualification"]["snapshot_identity"]["snapshot_revision"]=json!(QWEN4_MOE_TARGET_ROOT_REVISION);
+        assert!(qualification_label_with_equivalence(&changed,&m,Some(&expected)).is_err(),"do not relabel native proof");
+        for path in ["source_pin","gates"] {
+            let mut changed=q.clone();
+            changed["reference_provenance"][path]["root_equivalence_sha256"]=json!(expected);
+            assert!(qualification_label_with_equivalence(&changed,&m,Some(&expected)).is_err(),"wrong certificate placement");
+        }
+        let mut changed=q.clone();
+        changed["reference_provenance"]["harness_commit"]=json!("b".repeat(40));
+        assert!(qualification_label_with_equivalence(&changed,&m,Some(&expected)).is_err(),"wrong scorer");
+        let mut mixed=old.clone();
+        mixed["root_equivalence"]=cert.clone();
+        assert!(qualification_label_with_equivalence(&mixed,&old_m,Some(&expected)).is_err(),"historical mixing");
+        let (mut ordinary, ordinary_m)=kimi_reference_qualification();
+        ordinary["root_equivalence_sha256"]=json!(expected);
+        assert!(qualification_label_with_equivalence(&ordinary,&ordinary_m,Some(&expected)).is_err(),"cross-family mixing");
+
+        // Recompute an injected digest on each semantically invalid metadata
+        // object so a mere hash mismatch cannot hide an untested field.
+        for (key,value) in [
+            ("schema",json!("unknown")),("checkpoint",json!("other/model")),
+            ("scoring_source_revision",json!(QWEN4_MOE_TARGET_ROOT_REVISION)),
+            ("target_root_revision",json!(QWEN4_MOE_SCORING_SOURCE_REVISION)),
+            ("scorer_source_commit",json!("f".repeat(40))),
+            ("scoring_source_pin_sha256",json!("a".repeat(64))),
+            ("arithmetic_path_sha256",json!("a".repeat(64))),
+            ("scoring_lfs_lock_sha256",json!("a".repeat(64))),
+            ("config_sha256",json!("a".repeat(64))),("tokenizer_sha256",json!("a".repeat(64))),
+            ("tokenizer_files",json!({})),("tensor_index_sha256",json!("a".repeat(64))),
+            ("target_headers_sha256",json!("a".repeat(64))),
+            ("scoring_headers_sha256",json!("a".repeat(64))),
+            ("scoring_lfs_inventory_sha256",json!("a".repeat(64))),
+            ("target_lfs_inventory_sha256",json!("a".repeat(64))),
+            ("read_set_sha256",json!("a".repeat(64))),
+            ("changed_mtp_names_sha256",json!("a".repeat(64))),
+            ("evidence_manifest_sha256",json!("invalid")),("counts",json!({})),("passed",json!(false)),
+            ("extra_field",Value::Null),
+        ] {
+            let mut bad=cert.clone(); bad[key]=value;
+            let mut changed=old.clone(); let mut changed_m=old_m.clone();
+            let resealed=qwen4_attach_protocol_certificate(&mut changed,&mut changed_m,bad);
+            assert!(qualification_label_with_equivalence(&changed,&changed_m,Some(&resealed)).is_err(),"{key}");
+        }
+    }
+
     #[test]
     fn qwen4_wire_free_recipe_canonical_case_shape_cannot_be_resealed() {
         use super::*;
@@ -2796,7 +3051,7 @@ mod tests {
     fn qwen4_native_full_metadata_dispatch_and_guards() {
         use super::*;
         let (qualification, manifest) = qwen4_native_metadata_fixture();
-        qwen4_native_qualification(&qualification,&manifest).unwrap();
+        qwen4_native_qualification(&qualification,&manifest,None).unwrap();
         assert_eq!(qualification_label(&qualification,&manifest).unwrap(),"reference");
         qwen4_check_proof_bytes(&serde_json::to_vec(&qualification).unwrap(),&qualification).unwrap();
         let invalid = |q: &Value, expected: &str| {
