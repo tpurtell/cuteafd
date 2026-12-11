@@ -168,6 +168,73 @@ pub fn within_cpu_limit<T>(limit: std::time::Duration, what: &str, work: impl Fn
     result
 }
 
+/// The Kindling GLM 5.3 EXLR8 snapshot whose weights are deleted before #605 moves its
+/// installed tests to exlr8-v4. Its metadata (config, tokenizer, JSON manifests) stays.
+pub const RETIRED_GLM_EXLR8: (&str, &str) =
+    ("kindlingai/glm-5.3-exlr8-k2-k3-k4", "a2b599e06c59f2ccb01aaa44e6f182ba21e39f80");
+
+/// Why an installed-checkpoint test skips `snapshot`, if it does: `snapshot` is the hub
+/// snapshot `models--*/snapshots/<revision>` of [`RETIRED_GLM_EXLR8`], its `config.json` is
+/// present, and none of its `*.safetensors` resolve to a file. Any other snapshot, one with
+/// even one weight file, one without metadata, or one that cannot be listed returns `None`,
+/// so its test runs (and fails on what is missing) as before.
+pub fn retired_glm_exlr8_weights(snapshot: &Path) -> Option<&'static str> {
+    let (model, revision) = RETIRED_GLM_EXLR8;
+    let pinned = Path::new(&format!("models--{}", model.replace('/', "--"))).join("snapshots").join(revision);
+    if !snapshot.ends_with(pinned) || !snapshot.join("config.json").is_file()
+        || has_safetensors(snapshot).unwrap_or(true) {
+        return None;
+    }
+    Some("kindlingai/glm-5.3-exlr8-k2-k3-k4@a2b599e0 weights retired; #605 migrates to exlr8-v4")
+}
+
+fn has_safetensors(dir: &Path) -> std::io::Result<bool> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        // Hub snapshot files are symlinks into blobs/: a deleted blob leaves a dangling link.
+        let weight = if path.is_dir() { has_safetensors(&path)? }
+            else { path.extension().is_some_and(|e| e == "safetensors") && path.is_file() };
+        if weight { return Ok(true); }
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+mod retired_weights {
+    use super::*;
+
+    #[test]
+    fn retired_glm_exlr8_skips_only_its_metadata_only_snapshot() {
+        let home = tempfile::tempdir().unwrap();
+        let (model, revision) = RETIRED_GLM_EXLR8;
+        let cache = crate::model_cache_dir(home.path(), model);
+        let snapshot = cache.join("snapshots").join(revision);
+        let skip = |path: &Path| retired_glm_exlr8_weights(path);
+        fs::create_dir_all(snapshot.join("dense")).unwrap();
+        // No metadata: not a retirement, the test keeps failing on the missing checkpoint.
+        assert_eq!(skip(&snapshot), None);
+        fs::write(snapshot.join("config.json"), "{}").unwrap();
+        fs::write(snapshot.join("tokenizer.json"), "{}").unwrap();
+        let reason = skip(&snapshot).unwrap();
+        assert!(reason.contains("a2b599e0 weights retired") && reason.contains("#605"), "{reason}");
+        // A dangling hub symlink is an absent weight.
+        let weight = snapshot.join("dense/exlr8-dense-000.safetensors");
+        std::os::unix::fs::symlink(cache.join("blobs/deleted"), &weight).unwrap();
+        assert!(skip(&snapshot).is_some());
+        fs::create_dir_all(cache.join("blobs")).unwrap();
+        fs::write(cache.join("blobs/deleted"), b"present").unwrap();
+        assert_eq!(skip(&snapshot), None, "present weights always run");
+        // Another revision or checkpoint never skips, metadata-only or not.
+        for other in [cache.join("snapshots/3c9e02aa2792225e4e370c9c287a57e55736fb01"),
+            crate::model_cache_dir(home.path(), "kindlingai/glm-5.3-flash-exlr8-k2-k3-k4")
+                .join("snapshots").join(revision)] {
+            fs::create_dir_all(&other).unwrap();
+            fs::write(other.join("config.json"), "{}").unwrap();
+            assert_eq!(skip(&other), None, "{}", other.display());
+        }
+    }
+}
+
 /// Shared full-plan CPU budget, including first-use metadata rather than only a warm report.
 pub struct BudgetedPlanInput {
     input: super::PlanInput,
