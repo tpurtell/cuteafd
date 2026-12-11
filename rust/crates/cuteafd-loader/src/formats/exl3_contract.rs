@@ -243,8 +243,8 @@ fn check_gptqmodel_manifest_with_role(
     // regexes, determine inventory. calibration and meta record how weights were
     // produced, not runtime transforms; retain them only as publication provenance.
     // out_scales describes whether the quantizer folded scales into svh.
-    // FITQ (`fitq`) names the code family; each module's width selects t4, t6
-    // or plain8 and its storage entry names that code.
+    // FITQ (`fitq`) names the code family; each module's width selects t2, t3
+    // (SyAv), t4, t6 (split) or plain8 and its storage entry names that code.
     ensure!(matches!(manifest["codebook"].as_str(), Some("mcg" | "mul1" | "fitq"))
         && matches!(manifest["out_scales"].as_str(), Some("never" | "auto"))
         && manifest["group_size"] == -1 && manifest["desc_act"] == false
@@ -253,11 +253,12 @@ fn check_gptqmodel_manifest_with_role(
         && manifest.get("calibration").is_none_or(Value::is_object),
         "unsupported EXL3 storage contract");
     // Base bits is the routed-expert width. MCG/MUL1 routed decoders cover K2..K5;
-    // FITQ routed experts are its t4/t6 codes (the plain8 code is core-only).
+    // FITQ routed experts are its SyAv t2/t3 and split t4/t6 codes (the plain8 code
+    // is core-only).
     let base = manifest["bits"].as_f64().filter(|v| v.fract() == 0.0);
     if manifest["codebook"] == "fitq" {
-        ensure!(base.is_some_and(|v| v == 4.0 || v == 6.0),
-            "EXL3 FITQ base bits must be 4 or 6 (the routed t4/t6 codes), not {}", manifest["bits"]);
+        ensure!(base.is_some_and(|v| [2.0, 3.0, 4.0, 6.0].contains(&v)),
+            "EXL3 FITQ base bits must be 2, 3, 4 or 6 (the routed t2/t3/t4/t6 codes), not {}", manifest["bits"]);
     } else {
         ensure!(base.is_some_and(|v| (2.0..=5.0).contains(&v)),
             "EXL3 base bits must be an integer in 2..5");
@@ -468,12 +469,13 @@ mod tests {
     }
 
     /// MCQ writes the routed-expert width as base bits (quantization/mcq/writer.py),
-    /// so a GLM Flash MC-FITQ K8 view of K6 (t6) routed experts declares bits=6.
+    /// so a GLM Flash MC-FITQ K8 view of K6 (t6) routed experts declares bits=6 and a
+    /// Qwen4 MoE FITQ-K3 quant (SyAv t3, #619) bits=3.
     #[test]
-    fn fitq_base_bits_are_the_routed_t4_t6_widths() {
+    fn fitq_base_bits_are_the_routed_t2_t3_t4_t6_widths() {
         let fitq = |bits| Exl3Module { codebook: Exl3Codebook::Fitq, bits,
             input_features: 128, output_features: 128, tensors: BTreeMap::new() };
-        for routed in [4, 6] {
+        for routed in [2, 3, 4, 6] {
             let storage = BTreeMap::from([
                 ("model.layers.0.self_attn.q_a_proj".into(), fitq(8)),
                 ("model.layers.1.mlp.shared_experts.down_proj".into(), fitq(8)),
@@ -499,11 +501,11 @@ mod tests {
         }
         let (mut compact, mut manifest) = publication();
         manifest["codebook"] = "fitq".into();
-        for bits in [3, 5, 8] {
+        for bits in [1, 5, 8] {
             compact["bits"] = bits.into();
             manifest["bits"] = bits.into();
             let error = check_gptqmodel_manifest(&compact, &manifest, &BTreeMap::new(), 2).unwrap_err();
-            assert!(error.to_string().contains("FITQ base bits must be 4 or 6"), "K{bits}: {error}");
+            assert!(error.to_string().contains("FITQ base bits must be 2, 3, 4 or 6"), "K{bits}: {error}");
         }
     }
 
