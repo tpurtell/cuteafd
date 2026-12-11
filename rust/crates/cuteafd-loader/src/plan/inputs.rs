@@ -133,7 +133,7 @@ impl PublishedPlacementInputs {
 pub fn validate_placement_inputs(manifest: &std::path::Path) -> anyhow::Result<PublishedPlacementInputs> {
     use anyhow::Context;
     use sha2::{Digest, Sha256};
-    let regenerate = "regenerate with scripts/build/cuteafd-dev.sh cpu -- python3 scripts/build/export-placement-inputs.py --output <NVMe>/placement-inputs/<sha> --staging <NVMe>/placement-inputs/staging-<sha>";
+    let regenerate = "regenerate with peerswarm job run --name placement-inputs --peer \"$PEERSWARM_PEER\" --locks build,export-mem -- env CUTEAFD_PLACEMENT_EXPORT=1 scripts/build/cuteafd-dev.sh cpu -- python3 scripts/build/export-placement-inputs.py --output <NVMe>/placement-inputs/<sha> --staging <NVMe>/placement-inputs/staging-<sha>";
     (|| -> anyhow::Result<PublishedPlacementInputs> {
         anyhow::ensure!(manifest.is_file(), "required PROGRAMS.json missing: {}", manifest.display());
         let share = manifest.parent().context("PROGRAMS.json parent")?;

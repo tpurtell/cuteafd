@@ -39,6 +39,19 @@ limit, not a host reservation or aggregate OOM guarantee. Existing jobs without
 a generation, nested SSH export legs and persistent WIP/serving are unchanged.
 Best-effort bounded owned-container cleanup does not assert lease release.
 
+Placement-input compilation (not metadata-only reattestation) requires a
+CPU dev wrapper with `CUTEAFD_PLACEMENT_EXPORT=1`, under a durable generated
+job holding the `build,export-mem` lease and qualified owned-container cleanup.
+`CUTEAFD_PLACEMENT_POLICY_WORKERS` defaults to 1; set 2 only for an explicitly
+approved two-worker publication. At grant the launcher reserves 32 GiB host
+headroom plus 4 GiB container overhead and budgets 32 GiB per compiler
+worker (measured 26–31 GB RSS); it refuses zero workers. It applies the
+resulting hard Docker memory/no-extra-swap cap, honoring any tighter explicit
+cap. Inside the container the publisher verifies the finite memory limit and
+cgroup headroom, and clamps `--workers` and the existing worker admission to
+the resulting 1–2 worker budget. No RAM reservation for unrelated workloads
+or guarantee of unchanged timing is implied.
+
 LFM3 AOT is included in complete release builds (`CUTEAFD_RELEASE_LFM3_AOT=ON`);
 scoped builds derive it only when they select LFM3, and WIP builds keep
 `CUTEAFD_WIP_LFM3_AOT` off unless selected ([LFM3](models/lfm3.md)).

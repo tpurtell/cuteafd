@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Publish CPU-compiled planner inputs for the live installed checkpoint inventory.
 
-Run through scripts/build/cuteafd-dev.sh cpu, with --output and --staging on
-NVMe. Publication never switches current, and refuses an output or staging
+Run through CUTEAFD_PLACEMENT_EXPORT=1 scripts/build/cuteafd-dev.sh cpu
+under an admitted build,export-mem durable job, with --output and --staging
+on NVMe. Publication never switches current, and refuses an output or staging
 path that is or resolves through a store's current link: validate the candidate
 with CUTEAFD_DEPLOYMENT_TEST_PROGRAMS=<output>/share/PROGRAMS.json, and let the
 coordinator's scripts/dev/land-pr merge and promote it on every host.
@@ -15,14 +16,16 @@ receipt only, never an installed planner publication.
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 import importlib.util
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
+import threading
 import sys
 import tempfile
 import time
@@ -232,15 +235,13 @@ def worker_command(payload, staging):
     return [sys.executable, str(ROOT / "scripts/build/export-cache.py"), "run", "--build-dir", str(staging), "--", *worker]
 
 
-# Placement workers keep much larger compiler/IR inventories resident than
-# the general independent AOT variant workers (observed ~30 GiB per process).
-PLACEMENT_WORKER_RAM_BYTES = 30 * 1024 ** 3
-
-
 def default_workers():
     sys.path.insert(0, str(ROOT / "python/tools/lib"))
     from _export_jobs import export_jobs as admitted_jobs, host_worker_cap
     return max(1, min(admitted_jobs(), host_worker_cap()))
+
+
+NON_FULL_PLACEMENT_WORKER_RAM_BYTES = 30 * 1024 ** 3
 
 
 def placement_memory_available():
@@ -250,7 +251,7 @@ def placement_memory_available():
 
 
 def admit_placement_workers(requested):
-    """Bound the actual placement worker pool, including an explicit --workers.
+    """Retain #320 admission for the V4 publisher and ERNIE target-only staging.
 
     Do not run this in child-worker or metadata-only modes: the parent owns the
     pool's memory budget, and reattestation never compiles anything.
@@ -261,7 +262,7 @@ def admit_placement_workers(requested):
         available = placement_memory_available()
     except (OSError, ValueError) as exc:
         raise ValueError(f"placement export requires valid MemAvailable/cgroup headroom: {exc}") from exc
-    memory_cap = available // PLACEMENT_WORKER_RAM_BYTES
+    memory_cap = available // NON_FULL_PLACEMENT_WORKER_RAM_BYTES
     if memory_cap < 1:
         raise ValueError(f"placement export requires at least 30 GiB available memory for one worker; "
                          f"only {available / 1024**3:.2f} GiB available")
@@ -280,23 +281,269 @@ def admit_placement_workers(requested):
     return workers
 
 
-def program_shards(catalog, workers):
+# Placement CuTe workers measured 26–31 GB RSS (#1798); the generic
+# 3072 MiB export slot heuristic is not sufficient for these publications.
+GIB = 1024**3
+PLACEMENT_WORKER_BYTES = 32 * GIB
+PLACEMENT_HOST_RESERVE = 32 * GIB
+PLACEMENT_OVERHEAD = 4 * GIB
+ADMISSION_ENV = "PEERSWARM_PLACEMENT_ADMISSION"
+
+
+def positive(value, name):
+    if type(value) is not int or value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+def placement_host_plan(host_available, requested_cap, policy_workers, admitted_workers):
+    """Pure host-grant arithmetic; the caller must apply the returned cap."""
+    positive(host_available, "host available bytes")
+    positive(requested_cap, "requested memory cap")
+    positive(admitted_workers, "admitted worker count")
+    if type(policy_workers) is not int or policy_workers not in (1, 2):
+        raise ValueError("placement policy workers must be 1 or 2")
+    host_budget = max(0, host_available - PLACEMENT_HOST_RESERVE - PLACEMENT_OVERHEAD)
+    workers = min(policy_workers, admitted_workers, host_budget // PLACEMENT_WORKER_BYTES,
+                  max(0, requested_cap - PLACEMENT_OVERHEAD) // PLACEMENT_WORKER_BYTES)
+    if workers < 1:
+        raise ValueError("not enough admitted RAM for one placement export worker")
+    cap = min(requested_cap, host_available - PLACEMENT_HOST_RESERVE,
+              PLACEMENT_OVERHEAD + workers * PLACEMENT_WORKER_BYTES)
+    return {"schema": 1, "host_available": host_available, "cap_bytes": cap,
+            "workers": workers, "policy_workers": policy_workers}
+
+
+def placement_host_admission(requested_cap, policy_workers):
+    sys.path.insert(0, str(ROOT / "python/tools/lib"))
+    from allocatable_memory import host_allocatable_memory
+    return placement_host_plan(host_allocatable_memory(), requested_cap, policy_workers, default_workers())
+
+
+def placement_container_limits(membership=Path("/proc/self/cgroup"), root=Path("/sys/fs/cgroup")):
+    """Read finite v2 memory limit and zero effective swap limit; refuse unknown."""
+    members = [line.split(":", 2)[2] for line in membership.read_text().splitlines()
+               if line.startswith("0::")]
+    if len(members) != 1 or not members[0].startswith("/"):
+        raise ValueError("placement export requires a verified finite cgroup v2 memory cap")
+    relative = Path(members[0].lstrip("/"))
+    # A namespaced mount may expose its cgroup root instead of the whole tree.
+    # Reject malformed paths; never escape the mount to infer a limit.
+    if ".." in relative.parts:
+        raise ValueError("invalid placement cgroup membership")
+    member = root / relative
+    limits, swaps = [], []
+    for path in (member, *member.parents):
+        if path != root and root not in path.parents:
+            break
+        for name, values in (("memory.max", limits), ("memory.swap.max", swaps)):
+            try:
+                raw = (path / name).read_text().strip()
+            except FileNotFoundError:
+                continue
+            if raw != "max":
+                if not re.fullmatch(r"[0-9]+", raw, re.ASCII):
+                    raise ValueError(f"invalid placement {name}")
+                values.append(int(raw))
+    if not limits or min(limits) <= 0 or not swaps or min(swaps) != 0:
+        raise ValueError("placement compiler requires a finite hard memory cap and no extra swap")
+    return min(limits)
+
+
+def placement_container_plan(receipt, actual_limit, headroom, requested, admitted_workers):
+    """Pure second-stage admission. The compiler process count can only shrink."""
+    if not isinstance(receipt, dict) or set(receipt) != {
+            "schema", "host_available", "cap_bytes", "workers", "policy_workers"} or receipt["schema"] != 1:
+        raise ValueError("invalid placement host-admission receipt")
+    # Recompute the grant envelope rather than trusting an arbitrary count.
+    planned = placement_host_plan(receipt["host_available"], receipt["cap_bytes"],
+                                  receipt["policy_workers"], receipt["workers"])
+    if planned != receipt:
+        raise ValueError("inconsistent placement host-admission receipt")
+    positive(actual_limit, "actual container memory limit")
+    positive(admitted_workers, "admitted worker count")
+    if actual_limit > receipt["cap_bytes"]:
+        raise ValueError("actual placement container memory cap exceeds host admission")
+    if type(headroom) is not int or headroom < 0:
+        raise ValueError("invalid placement cgroup headroom")
+    requested = receipt["workers"] if requested is None else positive(requested, "--workers")
+    container_workers = max(0, min(actual_limit - PLACEMENT_OVERHEAD, headroom)) // PLACEMENT_WORKER_BYTES
+    workers = min(requested, receipt["workers"], admitted_workers, container_workers)
+    if workers < 1:
+        raise ValueError("not enough container RAM for one admitted placement worker")
+    return workers
+
+
+def admitted_placement_workers(requested):
+    """Cold publications must come through the owned CPU compiler launcher."""
+    raw = os.environ.get("PEERSWARM_PLACEMENT_ADMISSION")
+    if not raw:
+        raise ValueError("placement export requires the admitted CPU dev wrapper (CUTEAFD_PLACEMENT_EXPORT=1)")
+    try:
+        receipt = json.loads(raw)
+    except (TypeError, ValueError) as error:
+        raise ValueError("invalid placement host-admission receipt") from error
+    if os.environ.get("CUDA_VISIBLE_DEVICES") != "":
+        raise ValueError("placement compiler must be CPU-only")
+    sys.path.insert(0, str(ROOT / "python/tools/lib"))
+    from allocatable_memory import host_allocatable_memory
+    actual_limit = placement_container_limits()
+    headroom = host_allocatable_memory()
+    workers = placement_container_plan(receipt, actual_limit, headroom, requested, default_workers())
+    # All worker children, including host-wide/per-build export_slot checks,
+    # retain the same or tighter admitted count. No changes to cache switches.
+    os.environ["CUTEAFD_EXPORT_JOBS"] = str(workers)
+    print(f"Placement admission: requested={requested}, effective={workers}, "
+          f"policy={receipt['policy_workers']}, cap={actual_limit}, headroom={headroom}", flush=True)
+    return workers
+
+
+class WorkerRuns:
+    """One publication's cancellation domain; supervise actual descendants."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.cancelled = threading.Event()
+        self.signal_requested = False
+        self.active = set()
+        self.failure = None
+        self.handlers = {}
+
+    def __enter__(self):
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
+                self.handlers[sig] = signal.signal(sig, self.on_signal)
+        return self
+
+    def on_signal(self, _signum, _frame):
+        # Signal handler is deliberately lock-free; the main/worker poll loop
+        # observes it and terminates all registered process supervisors.
+        self.signal_requested = True
+
+    def check(self):
+        if self.signal_requested:
+            self.cancel()
+        if self.cancelled.is_set():
+            raise CancelledError("placement workers cancelled")
+
+    def cancel(self, error=None):
+        with self.lock:
+            if self.cancelled.is_set():
+                return
+            if error is not None and not isinstance(error, CancelledError):
+                self.failure = error
+            self.cancelled.set()
+            for process in self.active:
+                if process.poll() is None:
+                    try:
+                        process.terminate()
+                    except ProcessLookupError:
+                        pass
+
+    def call(self, function, *args, **kwargs):
+        self.check()
+        try:
+            return function(*args, **kwargs)
+        except BaseException as error:
+            self.cancel(error)
+            raise
+
+    def run(self, command, *, env, log, timeout):
+        self.check()
+        wrapped = [sys.executable, str(ROOT / "scripts/build/build-process.py"),
+                   "--grace", "20", "--timeout", str(timeout), "--", *command]
+        # The supervisor owns its descendants even if export-cache.py exited
+        # first. Do not apply subprocess.run(timeout) to the cache launcher.
+        with self.lock:
+            if self.cancelled.is_set() or self.signal_requested:
+                raise CancelledError("placement workers cancelled before spawn")
+            process = subprocess.Popen(wrapped, env=env, stdout=log, stderr=subprocess.STDOUT)
+            self.active.add(process)
+        try:
+            while True:
+                try:
+                    status = process.wait(timeout=0.1)
+                    break
+                except subprocess.TimeoutExpired:
+                    if self.signal_requested or self.cancelled.is_set():
+                        self.cancel()
+                        status = process.wait()
+                        break
+            if status:
+                raise subprocess.CalledProcessError(status, command)
+            self.check()
+        except BaseException as error:
+            self.cancel(error)
+            # A successful return/release requires the owned supervisor to
+            # reap its descendants. It handles graceful/forced child teardown.
+            process.wait()
+            raise
+        finally:
+            with self.lock:
+                self.active.discard(process)
+
+    def __exit__(self, kind, _value, _tb):
+        if kind is not None or self.signal_requested:
+            self.cancel()
+        try:
+            # Normally workers have already waited before they leave run().
+            # Fail closed rather than releasing an unobserved live supervisor.
+            with self.lock:
+                remaining = list(self.active)
+            for process in remaining:
+                process.wait()
+        finally:
+            for sig, handler in self.handlers.items():
+                signal.signal(sig, handler)
+
+
+def run_worker(payload, staging, timeout, env, log, runs):
+    runs.run(worker_command(payload, staging), env=env, log=log, timeout=timeout)
+
+
+def catalog_groups(catalog):
+    if not isinstance(catalog, dict) or not isinstance(catalog.get("programs"), list):
+        raise ValueError("malformed program catalog")
     programs = catalog["programs"]
+    if not programs:
+        raise ValueError("empty program catalog")
+    def valid_name(value):
+        return isinstance(value, str) and bool(value) and Path(value).name == value and value not in (".", "..")
+    for program in programs:
+        if (not isinstance(program, dict) or not valid_name(program.get("name"))
+                or not isinstance(program.get("labels"), list) or not program["labels"]):
+            raise ValueError("malformed program catalog group")
+        if not all(valid_name(label) for label in program["labels"]):
+            raise ValueError("malformed program catalog label")
     names = [program["name"] for program in programs]
     labels = [label for program in programs for label in program["labels"]]
     if len(set(names)) != len(names) or len(set(labels)) != len(labels):
         raise ValueError("program catalog contains duplicate names or labels")
-    count = min(workers, len(programs))
-    return [[label for program in programs[len(programs) * index // count:len(programs) * (index + 1) // count]
-             for label in program["labels"]] for index in range(count)]
+    return programs, names, labels
 
 
-def merge_program_shards(catalog, directories, output):
+def program_shards(catalog, workers):
+    programs, _, _ = catalog_groups(catalog)
+    count = min(positive(workers, "shard worker count"), len(programs))
+    # Interleave entire catalog groups, not individual SM170/188 plan labels.
+    return [[label for program in programs[index::count] for label in program["labels"]]
+            for index in range(count)]
+
+
+def merge_program_shards(catalog, directories, output, expected_shards=None):
+    _, names, labels = catalog_groups(catalog)
     manifest = catalog["manifest"]
     programs, records, plans = {}, {}, {}
     headers, includes = {}, {}
     contexts = []
-    for directory in directories:
+    if expected_shards is not None and len(directories) != len(expected_shards):
+        raise ValueError("missing requested shard")
+    for index, directory in enumerate(directories):
+        if expected_shards is not None:
+            expected_artifacts = {label + suffix for label in expected_shards[index] for suffix in (".o", ".h")}
+            actual_artifacts = {path.name for path in directory.iterdir()
+                                if path.suffix in (".o", ".h") and path.name != "dsv4_programs.h"}
+            if actual_artifacts != expected_artifacts:
+                raise ValueError("shard artifacts differ from requested labels")
         part = json.loads((directory / "dsv4_programs.json").read_text())
         if {key: value for key, value in part.items() if key != "programs"} != {key: value for key, value in manifest.items() if key != "programs"}:
             raise ValueError("shard manifest differs from catalog")
@@ -307,27 +554,40 @@ def merge_program_shards(catalog, directories, output):
             programs[key] = program
         for name, target in (("program-records.json", records), ("comparison-plans.json", plans)):
             data = json.loads((directory / name).read_text())
+            if expected_shards is not None:
+                expected = {label + ".o" if name == "program-records.json" else label for label in expected_shards[index]}
+                if set(data) != expected:
+                    raise ValueError(f"shard differs from requested labels: {name}")
             if target.keys() & data.keys():
                 raise ValueError(f"duplicate shard metadata: {name}")
             target.update(data)
         lines = (directory / "dsv4_programs.h").read_text().splitlines()
         for line in lines:
             if line.startswith('#include "'):
-                includes[line.split('"')[1].removesuffix('.h')] = line
+                label = line.split('"')[1].removesuffix('.h')
+                if label in includes:
+                    raise ValueError("duplicate shard include")
+                includes[label] = line
             elif line.startswith("#define CUTEAFD_DSV4_PROGRAMS "):
                 for entry in line.removeprefix("#define CUTEAFD_DSV4_PROGRAMS ").split("}, "):
                     entry = entry if entry.endswith("}") else entry + "}"
-                    headers[entry.split('"')[1]] = entry
+                    key = entry.split('"')[1]
+                    if key in headers:
+                        raise ValueError("duplicate shard header entry")
+                    headers[key] = entry
         contexts.append(json.loads((directory / "comparison-context.json").read_text()))
         for path in directory.iterdir():
             if (path.suffix in (".o", ".h") or path.name.endswith(".rank-receipt.json")) and path.name != "dsv4_programs.h":
                 if (output / path.name).exists():
                     raise ValueError(f"duplicate shard artifact: {path.name}")
                 shutil.copy2(path, output / path.name)
-    names = [program["name"] for program in catalog["programs"]]
-    labels = [label for program in catalog["programs"] for label in program["labels"]]
     if set(programs) != set(names) or set(records) != {label + ".o" for label in labels} or set(plans) != set(labels):
         raise ValueError("shards do not cover catalog exactly")
+    if set(includes) != set(labels) or set(headers) != {program["name"] for program in programs.values()}:
+        raise ValueError("shard headers do not cover catalog exactly")
+    artifacts = {p.name for p in output.iterdir() if p.suffix in (".o", ".h")}
+    if artifacts != {label + suffix for label in labels for suffix in (".o", ".h")}:
+        raise ValueError("shard artifacts do not cover catalog exactly")
     manifest = {**manifest, "programs": [programs[name] for name in names]}
     (output / "dsv4_programs.json").write_text(json.dumps(manifest, indent=2) + "\n")
     (output / "dsv4_programs.h").write_text("\n".join([
@@ -341,7 +601,13 @@ def merge_program_shards(catalog, directories, output):
         if {key: value for key, value in part.items() if key not in ("seconds", "source_reads_sha256", "backend_reuse")} != {
                 key: value for key, value in context.items() if key not in ("seconds", "source_reads_sha256", "backend_reuse")}:
             raise ValueError("shard worker provenance differs")
-    context["source_reads_sha256"] = dict(sorted({name: value for part in contexts for name, value in part["source_reads_sha256"].items()}.items()))
+    reads = {}
+    for part in contexts:
+        for name, value in part["source_reads_sha256"].items():
+            if name in reads and reads[name] != value:
+                raise ValueError(f"conflicting shard source read: {name}")
+            reads[name] = value
+    context["source_reads_sha256"] = dict(sorted(reads.items()))
     context["seconds"] = sum(part["seconds"] for part in contexts)
     context["backend_reuse"] = {key: sum(part.get("backend_reuse", {}).get(key, 0) for part in contexts) for key in ("hits", "misses")}
     (output / "comparison-context.json").write_text(json.dumps(context, indent=2) + "\n")
@@ -350,12 +616,14 @@ def merge_program_shards(catalog, directories, output):
 
 def pinned_worker_env():
     """Keep serial, sharded and SM170 workers on the same resolved checkout."""
-    return dict(os.environ, CUDA_VISIBLE_DEVICES="", CUTEAFD_SOURCE_ROOT=str(ROOT),
-                CUTEAFD_SPARKINFER_SOURCE_DIR=str(ROOT / "third_party/sparkinfer"),
-                CUTEAFD_SPARKINFER_LOCK_FILE=str(ROOT / "third_party/sparkinfer.lock.json"))
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="", CUTEAFD_SOURCE_ROOT=str(ROOT),
+               CUTEAFD_SPARKINFER_SOURCE_DIR=str(ROOT / "third_party/sparkinfer"),
+               CUTEAFD_SPARKINFER_LOCK_FILE=str(ROOT / "third_party/sparkinfer.lock.json"))
+    env.pop(ADMISSION_ENV, None)  # parent-only scheduling receipt, never a compiler argument
+    return env
 
 
-def compile_program_shards(job, staging, previous, lock, timeout, backend_cache, verify_skips, pool, workers):
+def compile_program_shards(job, staging, previous, lock, timeout, backend_cache, verify_skips, pool, workers, runs, start_packages):
     name, exporter, extra = job
     output = staging / name
     output.mkdir(parents=True, exist_ok=True)
@@ -368,17 +636,10 @@ def compile_program_shards(job, staging, previous, lock, timeout, backend_cache,
         payload["backend_cache"] = str(backend_cache)
     env = pinned_worker_env()
     started = time.monotonic()
-    def compile_catalog():
-        catalog_started = time.monotonic()
-        with (catalog_dir / "export.log").open("w") as log:
-            subprocess.run(worker_command({**payload, "output": str(catalog_dir), "catalog_only": True}, staging),
-                           env=env, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=timeout)
-        return time.monotonic() - catalog_started
-
-    # The catalog worker retains compiler state too. Use the same pool as
-    # package and shard workers instead of running a (workers + 1)th process.
-    setup = pool.submit(compile_catalog).result()
+    with (catalog_dir / "export.log").open("w") as log:
+        run_worker({**payload, "output": str(catalog_dir), "catalog_only": True}, staging, timeout, env, log, runs)
     catalog = json.loads((catalog_dir / "program-catalog.json").read_text())
+    setup = time.monotonic() - started
     shards = program_shards(catalog, workers)
 
     def compile_shard(item):
@@ -386,14 +647,20 @@ def compile_program_shards(job, staging, previous, lock, timeout, backend_cache,
         directory = scratch / str(index)
         directory.mkdir()
         with (directory / "export.log").open("w") as log:
-            subprocess.run(worker_command({**payload, "output": str(directory), "selected_objects": labels}, staging),
-                           env=env, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=timeout)
+            run_worker({**payload, "output": str(directory), "selected_objects": labels}, staging, timeout, env, log, runs)
         return directory
 
-    directories = list(pool.map(compile_shard, enumerate(shards)))
-    summary = merge_program_shards(catalog, directories, output)
-    sm170 = pool.submit(check_job_sm170, job, staging, previous, timeout, env,
-                        verify_all=verify_skips).result()
+    pending = {pool.submit(runs.call, compile_shard, (index, labels)): index
+               for index, labels in enumerate(shards)}
+    start_packages()
+    directories = [None] * len(shards)
+    for future in as_completed(pending):
+        directories[pending[future]] = future.result()
+    summary = merge_program_shards(catalog, directories, output, shards)
+    # Existing FIFO scheduling: all package submissions precede SM170 here.
+    # Measure its queue wait separately before considering Step B.
+    sm170 = pool.submit(runs.call, check_job_sm170, job, staging, previous, timeout, env,
+                        verify_all=verify_skips, runs=runs).result()
     summary["execution_stats"] = {"stage0_skipped": False, "verified_skip": False,
                                   "catalog_seconds": setup, "shards": len(shards),
                                   "wall_seconds": time.monotonic() - started, **sm170}
@@ -490,7 +757,10 @@ def verify_job_metadata(previous, current, lock, name, prior_records=None):
         raise ValueError(f"--verify-skips changed IR or placement metadata in skipped job {name}: {changed}")
 
 
-def check_job_sm170(job, staging, previous, timeout, env, verify_all=False):
+def check_job_sm170(job, staging, previous, timeout, env, verify_all=False, runs=None):
+    if runs is None:
+        with WorkerRuns() as local:
+            return check_job_sm170(job, staging, previous, timeout, env, verify_all, local)
     name, exporter, extra = job
     directory = staging / name
     records_path = directory / "program-records.json"
@@ -520,8 +790,7 @@ def check_job_sm170(job, staging, previous, timeout, env, verify_all=False):
         # EXL3 exports multiple objects within one fork call: recompile its whole
         # touched job, but only compare and publish the requested changed records.
         with (output / "export.log").open("w") as log:
-            subprocess.run(worker_command(payload, staging), env=env, stdout=log,
-                           stderr=subprocess.STDOUT, check=True, timeout=timeout)
+            run_worker(payload, staging, timeout, env, log, runs)
         secondary = json.loads((output / "program-records.json").read_text())
         for path in selected:
             records[path]["sm170_object_sha256"] = secondary[path]["object_sha256"]
@@ -530,7 +799,11 @@ def check_job_sm170(job, staging, previous, timeout, env, verify_all=False):
 
 
 def compile_job(job, staging, previous, lock, timeout, backend_cache=None, verify_skips=False,
-                program_pool=None, workers=1, replay=True):
+                program_pool=None, workers=1, replay=True, runs=None, start_packages=lambda: None):
+    if runs is None:
+        with WorkerRuns() as local:
+            return compile_job(job, staging, previous, lock, timeout, backend_cache, verify_skips,
+                               program_pool, workers, replay, local, start_packages)
     name, exporter, extra = job
     output = staging / name
     output.mkdir(parents=True)
@@ -560,20 +833,19 @@ def compile_job(job, staging, previous, lock, timeout, backend_cache=None, verif
             return summary
     if program_pool is not None and workers > 1:
         summary = compile_program_shards(job, staging, previous, lock, timeout, backend_cache,
-                                         verify_skips, program_pool, workers)
+                                         verify_skips, program_pool, workers, runs, start_packages)
         if skipped:
             verify_job_metadata(prior_directory, output, lock, name, prior_records)
         return summary
     env = pinned_worker_env()
     print(f"Placement export {name}: {extra}", flush=True)
     with (output / "export.log").open("w") as log:
-        subprocess.run(worker_command(payload, staging), env=env, stdout=log,
-                       stderr=subprocess.STDOUT, check=True, timeout=timeout)
+        run_worker(payload, staging, timeout, env, log, runs)
     if skipped:
         verify_job_metadata(prior_directory, output, lock, name, prior_records)
     summary = json.loads((output / "comparison-context.json").read_text())
     reuse = summary.get("backend_reuse", {})
-    sm170 = check_job_sm170(job, staging, previous, timeout, env, verify_all=verify_skips)
+    sm170 = check_job_sm170(job, staging, previous, timeout, env, verify_all=verify_skips, runs=runs)
     summary["execution_stats"] = {"stage0_skipped": skipped, "verified_skip": skipped and verify_skips,
                                   "backend_hits": reuse.get("hits", 0), "backend_misses": reuse.get("misses", 0),
                                   **sm170}
@@ -630,7 +902,7 @@ def publish_pmul(staging, share, records):
 def publish(destination, staging, timeout, workers, previous=None, expect=None,
             backend_cache=None, verify_skips=False):
     refuse_current(destination, staging)
-    workers = admit_placement_workers(workers)
+    workers = admitted_placement_workers(workers)
     filesystem = compare.load_file("placement_filesystem", ROOT / "scripts/build/assert-build-filesystem.py")
     if backend_cache:
         filesystem.check_path(str(backend_cache))
@@ -648,24 +920,43 @@ def publish(destination, staging, timeout, workers, previous=None, expect=None,
     jobs = export_jobs()
     pmul_key = pmul_inputs()
 
-    def compile_one(job):
-        return compile_job(job, staging, previous, lock, timeout, backend_cache, verify_skips,
-                           replay=not (pmul_key and job[0] == "programs"))
+    with WorkerRuns() as runs:
+        def compile_one(job):
+            return compile_job(job, staging, previous, lock, timeout, backend_cache, verify_skips,
+                               replay=not (pmul_key and job[0] == "programs"), runs=runs)
 
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        if workers > 1 and jobs[0][0] == "programs" and "--geometry" in jobs[0][2]:
-            pending = [pool.submit(compile_one, job) for job in jobs[1:]]
-            programs = compile_job(jobs[0], staging, previous, lock, timeout, backend_cache,
-                                   verify_skips, program_pool=pool, workers=workers, replay=not pmul_key)
-            summaries = [programs, *[future.result() for future in pending]]
+        if workers == 1:
+            summaries = [runs.call(compile_one, job) for job in jobs]
         else:
-            summaries = list(pool.map(compile_one, jobs))
-    publish_compiled(destination, staging, jobs, summaries, sources, lock, engine,
-                     pmul_key, previous, expect, started)
+            pool = ThreadPoolExecutor(max_workers=workers)
+            try:
+                if jobs[0][0] == "programs" and "--geometry" in jobs[0][2]:
+                    pending = []
+                    def start_packages():
+                        if not pending:
+                            pending.extend(pool.submit(runs.call, compile_one, job) for job in jobs[1:])
+                    programs = compile_job(jobs[0], staging, previous, lock, timeout, backend_cache,
+                                           verify_skips, program_pool=pool, workers=workers, replay=not pmul_key,
+                                           runs=runs, start_packages=start_packages)
+                    start_packages()  # replay can skip catalog/shards
+                    summaries = [programs, *[future.result() for future in pending]]
+                else:
+                    pending = [pool.submit(runs.call, compile_one, job) for job in jobs]
+                    summaries = [future.result() for future in pending]
+            except BaseException as error:
+                runs.cancel(error)
+                if runs.failure is not None and runs.failure is not error:
+                    raise runs.failure from error
+                raise
+            finally:
+                pool.shutdown(wait=True, cancel_futures=True)
+        runs.check()
+        publish_compiled(destination, staging, jobs, summaries, sources, lock, engine,
+                         pmul_key, previous, expect, started, runs=runs)
 
 
 def publish_compiled(destination, staging, jobs, summaries, sources, lock, engine,
-                     pmul_key, report_previous, expect, started):
+                     pmul_key, report_previous, expect, started, runs=None):
     """Seal completed export jobs after checking their pinned source and CUDA provenance."""
     refuse_current(destination, staging)
     if sources != source_hashes("all") or lock != json.loads((ROOT / "third_party/sparkinfer.lock.json").read_text()):
@@ -724,7 +1015,6 @@ def publish_compiled(destination, staging, jobs, summaries, sources, lock, engin
     if pmul_key:
         provenance["pmul_aot_inputs"] = pmul_key
     provenance["program_records"] = records
-    (destination / "INPUTS.json").write_text(json.dumps(provenance, indent=2) + "\n")
     sm_report = kernel_records.change_report({}, records)
     if sm_report["sm170_mismatches"]:
         kernel_records.write_report(destination, sm_report)
@@ -742,6 +1032,24 @@ def publish_compiled(destination, staging, jobs, summaries, sources, lock, engin
         kernel_records.write_report(destination, report)
         if report["leaks"]:
             raise ValueError(f"UNEXPECTED KERNEL CHANGES outside --expect: {report['leaks']}")
+    # Publish the completion marker only after the SM170/expect checks and
+    # final snapshot verification. Diagnostics may remain on failure.
+    if sources != source_hashes("all") or lock != json.loads((ROOT / "third_party/sparkinfer.lock.json").read_text()) or pmul_key != pmul_inputs():
+        raise ValueError("placement export sources changed before publication")
+    if any(compare.sha((destination / name).read_bytes()) != digest for name, digest in files.items()):
+        raise ValueError("placement file changed before publication")
+    provenance["wall_seconds"] = round(time.monotonic() - started, 3)
+    marker = destination / ".INPUTS.json.tmp"
+    try:
+        with marker.open("x") as output:
+            output.write(json.dumps(provenance, indent=2) + "\n")
+            output.flush()
+            os.fsync(output.fileno())
+        if runs is not None:
+            runs.check()
+        os.replace(marker, destination / "INPUTS.json")
+    finally:
+        marker.unlink(missing_ok=True)
     print(f"Published placement inputs: {destination}; {provenance['wall_seconds']} s; "
           f"{sum(path.stat().st_size for path in destination.rglob('*') if path.is_file())} bytes; "
           f"INPUTS.json sha256 {compare.sha((destination / 'INPUTS.json').read_bytes())}", flush=True)
@@ -979,14 +1287,24 @@ def main():
                         help="stage only ERNIE target placement jobs using separate source/lock overrides; "
                              "requires --staging, never writes a publishable INPUTS.json")
     parser.add_argument("--timeout", type=int, default=7200)
-    parser.add_argument("--workers", type=int,
-                        help="CPU export worker upper limit (default: host-admitted export jobs; "
-                        "always capped by 30 GiB available memory per placement worker)")
+    parser.add_argument("--workers", type=int, default=None,
+                        help="CPU export worker upper limit (full publications use admitted 1–2 worker cap; "
+                        "V4 and ERNIE target-only retain 30 GiB per-worker admission)")
     parser.add_argument("--previous", type=Path, help="previous publication to compare; writes CHANGES.json and CHANGES.md")
     parser.add_argument("--expect", type=Path, help="JSON list of export job groups expected to change")
     parser.add_argument("--backend-cache", type=Path, help="content-addressed lowered-MLIR cache on NVMe")
     parser.add_argument("--verify-skips", action="store_true", help="run skipped frontends and reject changed IR")
+    parser.add_argument("--placement-admission-plan", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--placement-cap", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--placement-policy-workers", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.placement_admission_plan:
+        try:
+            receipt = placement_host_admission(args.placement_cap, args.placement_policy_workers)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        print(f"{receipt['cap_bytes']}|{receipt['workers']}|{json.dumps(receipt)}")
+        return
     if args.worker_request is not None:
         request = args.worker_request.read_bytes()
         if args.worker_request.stem != compare.sha(request):
