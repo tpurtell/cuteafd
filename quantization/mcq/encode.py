@@ -14,6 +14,7 @@ the packed bytes and the summed output do not depend on them.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import functools
 import math
 import queue
 import threading
@@ -249,51 +250,55 @@ def expert_targets(codecs):
     return tuple(codec if isinstance(codec, ExpertTarget) else ExpertTarget(codec.name, codec) for codec in codecs)
 
 
-@torch.inference_mode()
-def fit_group(bank, experts, weights, *, spec, math, codecs, contract, buffers, workspace, witness=False):
-    """Encode a group of experts from their selected observations, for every target.
+def _empty_fit(experts, targets):
+    return {expert: ({target.name: {} for target in targets}, {target.name: {} for target in targets}, {})
+            for expert in experts}
 
-    ``weights`` maps each expert to its source weights by part; ``codecs`` are codecs or
-    ``ExpertTarget``s (a codebook at a width other than ``spec.bits``). Each stage's Hessian is
-    captured once per expert, through the source weights of the stages before it. Every capture
-    comes first; then each target encodes the group stage by stage, one ``encode_many`` call per
-    stage, so same-shape projections reach the fork together. Returns, in expert order,
-    ``[(expert, (packed by target and part, metrics by target and part, Hessian witnesses))]``.
-    """
-    from .calibrate import hessian_witness, raw_hessian
-    targets = expert_targets(codecs)
-    fitted = {expert: ({target.name: {} for target in targets}, {target.name: {} for target in targets}, {})
-              for expert in experts}
-    if not targets:
-        return [(expert, fitted[expert]) for expert in experts]
+
+@torch.inference_mode()
+def capture_stage(bank, experts, weights, stage, parts, *, math, contract, buffers, workspace, stop=None):
+    """The raw Hessian of one stage of each expert, through the source weights of the stages before it.
+
+    Returns ``{expert: raw}`` (FP32 ``width**2`` each), or None once ``stop`` is set (checked between
+    experts)."""
+    from .calibrate import raw_hessian
     device = bank.inputs.device
     raws = {}
     for expert in experts:
+        if stop is not None and stop.is_set():
+            return None
+        if not set(parts) <= weights[expert].keys():
+            raise ValueError("expert source weights differ from the declared stages")
         rows, gamma, _, identity = bank.selection(expert)
-        for stage, parts in enumerate(spec.stages):
-            if not set(parts) <= weights[expert].keys():
-                raise ValueError("expert source weights differ from the declared stages")
-            accumulator = contract.accumulator(weights[expert][parts[0]].shape[1], device)
-            offset = 0
-            for chunk in bank.chunks(rows, buffers.gather, native_buffer=buffers.native):
-                count = len(chunk)
-                accumulator.add(math.capture(stage, chunk, weights[expert], gamma[offset:offset + count], workspace))
-                offset += count
-            raw = raw_hessian(accumulator, identity_rows=identity)
-            del accumulator
-            if raw["count"] < contract.min_expert_rows:
-                raise ValueError(f"routed expert Hessian needs at least {contract.min_expert_rows} effective rows")
-            if witness:
-                fitted[expert][2][math.name(expert, "+".join(parts))] = hessian_witness(raw)
-            raws[expert, stage] = raw
-            del raw
-    for stage, parts in enumerate(spec.stages):
-        jobs = [(expert, part) for expert in experts for part in parts]
+        accumulator = contract.accumulator(weights[expert][parts[0]].shape[1], device)
+        offset = 0
+        for chunk in bank.chunks(rows, buffers.gather, native_buffer=buffers.native):
+            count = len(chunk)
+            accumulator.add(math.capture(stage, chunk, weights[expert], gamma[offset:offset + count], workspace))
+            offset += count
+        raw = raw_hessian(accumulator, identity_rows=identity)
+        del accumulator
+        if raw["count"] < contract.min_expert_rows:
+            raise ValueError(f"routed expert Hessian needs at least {contract.min_expert_rows} effective rows")
+        raws[expert] = raw
+        del raw
+    return raws
+
+
+@torch.inference_mode()
+def encode_stage(experts, weights, raws, parts, fitted, *, spec, math, targets, device, stop=None):
+    """Encode one stage of a group for every target, one ``encode_many`` call per target, so same-shape
+    projections reach the fork together. Fills ``fitted`` and empties ``raws``. Returns False once
+    ``stop`` is set (checked between targets)."""
+    jobs = [(expert, part) for expert in experts for part in parts]
+    try:
         for target in targets:
+            if stop is not None and stop.is_set():
+                return False
             bits = spec.bits if target.bits is None else target.bits
             if not target.codec.supports(bits):
                 raise ValueError(f"codebook {target.codec.name} does not support K{bits}")
-            encoded = target.codec.encode_many([(weights[expert][part], raws[expert, stage]) for expert, part in jobs],
+            encoded = target.codec.encode_many([(weights[expert][part], raws[expert]) for expert, part in jobs],
                                                bits, device)
             if len(encoded) != len(jobs):
                 raise ValueError(f"codebook {target.codec.name} returned {len(encoded)} encodes for {len(jobs)}")
@@ -302,8 +307,43 @@ def fit_group(bank, experts, weights, *, spec, math, codecs, contract, buffers, 
                                           packed, record)
                 fitted[expert][0][target.name][part], fitted[expert][1][target.name][part] = packed, record
             del encoded
-        for expert in experts:
-            del raws[expert, stage]
+        return True
+    finally:
+        raws.clear()
+
+
+def _witness(math, raws, parts, fitted):
+    from .calibrate import hessian_witness
+    for expert, raw in raws.items():
+        fitted[expert][2][math.name(expert, "+".join(parts))] = hessian_witness(raw)
+
+
+@torch.inference_mode()
+def fit_group(bank, experts, weights, *, spec, math, codecs, contract, buffers, workspace, witness=False, stop=None):
+    """Encode a group of experts from their selected observations, for every target, stage by stage.
+
+    ``weights`` maps each expert to its source weights by part; ``codecs`` are codecs or
+    ``ExpertTarget``s (a codebook at a width other than ``spec.bits``). For each stage the group's
+    Hessians are captured (once per expert) and then encoded for every target (``encode_stage``)
+    and released, so at most one stage's Hessians are held: ``len(experts) * width**2 * 4`` bytes
+    for the widest stage input. Returns, in expert order,
+    ``[(expert, (packed by target and part, metrics by target and part, Hessian witnesses))]``,
+    or None once ``stop`` is set (checked between experts, stages and targets).
+    """
+    targets = expert_targets(codecs)
+    fitted = _empty_fit(experts, targets)
+    if not targets:
+        return [(expert, fitted[expert]) for expert in experts]
+    for stage, parts in enumerate(spec.stages):
+        raws = capture_stage(bank, experts, weights, stage, parts, math=math, contract=contract, buffers=buffers,
+                             workspace=workspace, stop=stop)
+        if raws is None:
+            return None
+        if witness:
+            _witness(math, raws, parts, fitted)
+        if not encode_stage(experts, weights, raws, parts, fitted, spec=spec, math=math, targets=targets,
+                            device=bank.inputs.device, stop=stop):
+            return None
     return [(expert, fitted[expert]) for expert in experts]
 
 
@@ -340,7 +380,29 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
         free_slots.put(slot)
     contexts = [None] * workers
 
+    targets = expert_targets(codecs)
+    pending = [None] * workers           # each slot's last queued encode: at most one in flight
+    encodes = []
+
+    def encode(index, native, raws, parts, fitted, final, ready):
+        """A slot's encode thread: one stage of a group; the group is done after its last stage."""
+        try:
+            run = functools.partial(encode_stage, groups[index], native, raws, parts, fitted, spec=spec, math=math,
+                                    targets=targets, device=device, stop=stop)
+            # On the device the encode runs on this thread's quant stream, after the capture's event.
+            finished = _on_stream(device, ready, run) if device.type == "cuda" else run()
+            if finished and final:
+                done.put((index, [(expert, fitted[expert], native.pop(expert)) for expert in groups[index]]))
+        except BaseException as error:
+            failure.append(error)
+            stop.set()
+            done.put(None)
+
     def fit(slot, index, lease):
+        """A slot's capture thread. Each captured stage goes to the slot's encode thread, so the next
+        stage, and once this group's last stage is queued the next group's first, is captured while
+        it encodes. Peak per slot: two stages' Hessians (``group_size * width**2 * 4`` bytes each, one
+        encoding, one capturing) and two groups' source weights."""
         from .calibrate import h2d_event
         try:
             if contexts[slot] is None:
@@ -353,12 +415,29 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
                                   for part, value in math.weights(lease.tensors, expert).items()}
             lease.release(after=h2d_event(device))
             lease = None
-            if stop.is_set():
+            fitted = _empty_fit(groups[index], targets)
+            if not targets:
+                done.put((index, [(expert, fitted[expert], native.pop(expert)) for expert in groups[index]]))
                 return
-            fitted = fit_group(bank, groups[index], native, spec=spec, math=math, codecs=codecs, contract=contract,
-                               buffers=buffers, workspace=workspace, witness=witness)
-            results = [(expert, fit, native.pop(expert)) for expert, fit in fitted]
-            done.put((index, results))
+            for stage, parts in enumerate(spec.stages):
+                raws = capture_stage(bank, groups[index], native, stage, parts, math=math, contract=contract,
+                                     buffers=buffers, workspace=workspace, stop=stop)
+                if raws is None:
+                    return
+                if witness:
+                    _witness(math, raws, parts, fitted)
+                ready = None
+                if device.type == "cuda":
+                    ready = torch.cuda.Event()
+                    ready.record(torch.cuda.current_stream(device))
+                if pending[slot] is not None:
+                    pending[slot][0].wait()
+                if stop.is_set():
+                    return
+                pending[slot] = run_on_slot(f"encode-{slot}", encode, index, native, raws, parts, fitted,
+                                            stage == len(spec.stages) - 1, ready)
+                encodes.append(pending[slot])
+                del raws
         except BaseException as error:
             if lease is not None:
                 # Copies queued before the failure may still read the leased buffer.
@@ -418,6 +497,8 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
         stop.set()
     finally:
         for handle in handles:
+            handle[0].wait()
+        for handle in list(encodes):
             handle[0].wait()
         if stop.is_set():
             done.put(None)

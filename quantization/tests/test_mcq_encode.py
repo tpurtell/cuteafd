@@ -307,10 +307,89 @@ def test_a_group_is_encoded_stage_by_stage_like_one_expert_at_a_time():
         assert witnesses == alone[2] and len(witnesses) == len(spec.stages)
 
 
+class Traced(synthetic.Math):
+    """Records every capture as (stage, expert); ``on_capture`` may act on it."""
+    def __init__(self, log, on_capture=None):
+        super().__init__(0)
+        self.log, self.on_capture, self.current = log, on_capture, None
+
+    def capture(self, stage, chunk, weights, gamma, workspace):
+        expert = next(e for e, w in self.owners.items() if w is weights)
+        if (stage, expert) != self.current:
+            self.current = (stage, expert)
+            self.log.append(("capture", stage, expert))
+            if self.on_capture is not None:
+                self.on_capture(stage, expert)
+        return super().capture(stage, chunk, weights, gamma, workspace)
+
+
+def traced_group(log, on_capture=None, stop=None, codecs=None):
+    bank, math, tensors, spec, _ = routed_layer()
+    math = Traced(log, on_capture)
+    contract = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10", min_expert_rows=64)
+    experts = list(range(synthetic.GROUP))
+    weights = {expert: math.weights(tensors, expert) for expert in experts}
+    math.owners = weights
+    buffers, workspace = encode.GatherBuffers.allocate(spec, "cpu"), math.workspace("cpu")
+    return encode.fit_group(bank, experts, weights, spec=spec, math=math, codecs=codecs or (synthetic.Codec(),),
+                            contract=contract, buffers=buffers, workspace=workspace, stop=stop), experts
+
+
+def test_a_stage_is_encoded_and_released_before_the_next_is_captured():
+    """At most one stage's Hessians are held: the group's stage-0 captures, its stage-0 encode, then stage 1."""
+    log = []
+
+    class Logged(synthetic.Codec):
+        def encode_many(self, items, bits, device):
+            log.append(("encode", tuple(items[0][0].shape)))
+            return super().encode_many(items, bits, device)
+    fitted, experts = traced_group(log, codecs=(Logged(),))
+    assert fitted is not None
+    up = (synthetic.INNER, synthetic.HIDDEN)
+    down = (synthetic.HIDDEN, synthetic.INNER)
+    assert log == ([("capture", 0, e) for e in experts] + [("encode", up)]
+                   + [("capture", 1, e) for e in experts] + [("encode", down)])
+
+
+def test_a_set_stop_ends_a_group_between_expert_captures():
+    log, stop = [], threading.Event()
+    fitted, experts = traced_group(log, on_capture=lambda stage, expert: expert == 1 and stop.set(), stop=stop)
+    assert fitted is None and log == [("capture", 0, 0), ("capture", 0, 1)]
+    stop.set()
+    log.clear()
+    assert traced_group(log, stop=stop)[0] is None and log == []
+
+
+def test_the_next_group_is_captured_while_the_last_stage_of_a_group_encodes(monkeypatch):
+    """One slot: group 1's first capture starts while group 0's last stage is still encoding."""
+    overlapped, group_one = [], threading.Event()
+
+    class Waiting(synthetic.Codec):
+        def encode_many(self, items, bits, device):
+            if items[0][0].shape[0] == synthetic.HIDDEN and not overlapped:     # group 0, down stage
+                overlapped.append(group_one.wait(timeout=30))
+            return super().encode_many(items, bits, device)
+    capture_stage = encode.capture_stage
+
+    def tracked(bank, experts, weights, stage, parts, **kw):
+        if experts[0] == synthetic.GROUP:
+            group_one.set()
+        return capture_stage(bank, experts, weights, stage, parts, **kw)
+    monkeypatch.setattr(encode, "capture_stage", tracked)
+    bank, math, tensors, spec, units = routed_layer()
+    order = []
+    encode.fit_groups(bank, spec, math, units, Leases(tensors), codecs=(Waiting(),),
+                      contract=calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10",
+                                                         min_expert_rows=64),
+                      workers=1, commit=lambda group, results: order.append(group), reducer=bank.reducer(),
+                      device="cpu")
+    assert overlapped == [True] and order == list(range(len(units)))
+
+
 def test_expert_pool_surfaces_worker_and_commit_errors_and_releases_leases():
     class Broken(synthetic.Codec):
         def encode(self, weight, raw, bits, device):
-            if raw["count"] and weight.shape[0] == synthetic.HIDDEN and threading.current_thread().name == "mcq-slot-1":
+            if raw["count"] and weight.shape[0] == synthetic.HIDDEN and threading.current_thread().name == "mcq-slot-encode-1":
                 raise RuntimeError("encoder failed")
             return super().encode(weight, raw, bits, device)
     with pytest.raises(RuntimeError, match="encoder failed"):
