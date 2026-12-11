@@ -3,7 +3,7 @@
 //! pre-weight samples.
 use crate::families::qwen4::Qwen4Config;
 use crate::families::qwen4::moe_fp8::Publication;
-use crate::placement::families::qwen4::moe_plan::{Exl3Experts, Model, MountMode, ProgramKit, QwenMoe, Shape, DECODE_ROWS};
+use crate::placement::families::qwen4::moe_plan::{CompactCore, Exl3Experts, Model, MountMode, ProgramKit, QwenMoe, Shape, DECODE_ROWS};
 use crate::placement::planner::{Baseline, Budget, Device, Domain, Location};
 use crate::placement::{AttentionPlacement, Onboard};
 use crate::plan::layout::qwen as qwen_layout;
@@ -170,17 +170,11 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
         Err(error) => return refused(report, format!("Qwen4 MoE program kit refused: {error:#}"),
             "Install the role tables and receipts sealed together for this build."),
     };
-    // The recipe prices the BF16 original core: a compact view's trellis core owners,
-    // projection scratch and stage programs are not part of it yet.
-    let view = input.checkpoint().core_view();
-    if view != crate::plan::checkpoint::CoreView::Original {
-        return refused(report, format!("Qwen4 MoE CORE_VIEW={} layouts are not priced: the QwenMoe recipe prices \
-            the BF16 original core", view.name()), "Plan CORE_VIEW=original.");
-    }
-    let model = match Model::open(&input.checkpoint().snapshot) {
+    let model = match Model::open_view(&input.checkpoint().snapshot, input.checkpoint().core_view()) {
         Ok(model) => model,
         Err(error) => return refused(report, format!("Qwen4 MoE checkpoint inventory refused: {error:#}"),
-            "Serve the complete official Qwen4-35B-A3B-FP8 publication or an MC EXL3 quant at CORE_VIEW=original."),
+            "Serve the complete official Qwen4-35B-A3B-FP8 publication, or an MC EXL3 quant at CORE_VIEW=original, \
+             k8-compact or k6-compact."),
     };
     let (total, available) = match crate::plan::layout::planner_host_memory(opts.host_memory,
         crate::plan::layout::HostMemorySample::Raw) {
@@ -308,6 +302,14 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
             Publication::Exl3 => recipe.with_exl3_experts(Exl3Experts::read(input.expert_catalog()?,
                 opts.workspace_manifest.as_deref(), cfg.layers, gpus, shape.prefill_rows.max(shape.decode_rows),
                 opts.fitq_prefill)?)?,
+        };
+        // Compact views: the trellis core's scratch, stage planes and head beside the step workspaces.
+        let draft_rows = drafter_config.as_ref().map(|config| -> anyhow::Result<usize> {
+            Ok(config.config().block * usize::try_from(shape.sequences)?)
+        }).transpose()?;
+        let recipe = match CompactCore::read(&model, &kit.manifest()?, opts.fitq_prefill, draft_rows)? {
+            Some(compact) => recipe.with_compact_core(compact)?,
+            None => recipe,
         };
         let recipe = match &drafter_config {
             Some(config) => {

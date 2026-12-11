@@ -3,10 +3,12 @@
 //! selected code and owners it actually holds; each coordinator's live pre-weight sample is
 //! charged exactly once (`sampled_baseline`). Real capability gaps are typed shared refusals.
 mod core;
+mod compact;
 mod exl3;
 mod expert;
 
 pub use self::core::CorePrograms;
+pub use self::compact::CompactCore;
 pub use self::exl3::{Exl3Experts, Exl3Rank};
 pub use self::expert::{ExpertPrograms, RoleIdentity};
 
@@ -244,6 +246,8 @@ pub struct MoeExecution {
     pub core_arenas: Vec<Allocation>,
     pub graph_reserves: Vec<graph_reserve::Resolved>,
     pub encoder: Option<EncoderPlacement>,
+    /// A compact view's admitted trellis core owners at the solved placement.
+    pub compact: Option<crate::families::qwen4::core_admission::CoreCharges>,
 }
 
 /// The sealed qualification inputs of one native qwen4moe build, installed together
@@ -269,6 +273,12 @@ impl ProgramKit {
         &self.root
     }
 
+    /// The sibling PROGRAMS.json this kit is bound to.
+    pub fn manifest(&self) -> Result<PathBuf> {
+        self.manifest.clone().or_else(|| self.root.parent().map(|dir| dir.join("PROGRAMS.json")))
+            .context("union ProgramKit has no sibling PROGRAMS.json path")
+    }
+
     /// Open both program sets. Spark role receipts are required only when a Spark serves experts.
     pub fn open(&self, spark: bool) -> Result<(ExpertPrograms, CorePrograms)> {
         self.open_with_native_lib(spark, None)
@@ -285,11 +295,7 @@ impl ProgramKit {
             .with_context(|| format!("read {}", kit_json_path.display()))?;
         let kit: serde_json::Value = serde_json::from_slice(&kit_bytes)
             .with_context(|| format!("parse {}", kit_json_path.display()))?;
-        let manifest_path = self
-            .manifest
-            .clone()
-            .or_else(|| self.root.parent().map(|dir| dir.join("PROGRAMS.json")))
-            .context("union ProgramKit has no sibling PROGRAMS.json path")?;
+        let manifest_path = self.manifest()?;
         let manifest_bytes = fs::read(&manifest_path)
             .with_context(|| format!("read sibling manifest {}", manifest_path.display()))?;
         let manifest_sha = format!("{:x}", Sha256::digest(&manifest_bytes));
@@ -334,22 +340,23 @@ pub struct Inventory {
     pub geometry: Qwen4Config,
     pub source_bytes: SourceBytes,
     pub publication: Publication,
+    /// A compact MC view's trellis keep-list by stem (empty at the original view).
+    core: BTreeMap<String, crate::formats::trellis_core::CoreProjection>,
     mapped: crate::formats::mapped_preload::MappedPlacement,
 }
 
 impl Inventory {
     fn fp8(model: Qwen4MoeFp8) -> Self {
         let mapped = model.mapped_placement();
-        Self { geometry: model.geometry, source_bytes: model.source_bytes, publication: Publication::Fp8, mapped }
+        Self { geometry: model.geometry, source_bytes: model.source_bytes, publication: Publication::Fp8, mapped,
+            core: BTreeMap::new() }
     }
 
-    /// The recipe prices the BF16 original core only: a compact view's trellis core arenas,
-    /// projection scratch and stage programs are not part of it yet.
-    fn mc(model: Qwen4MoeMc) -> Result<Self> {
-        ensure!(model.core.is_empty(), "the Qwen4 MoE recipe prices the BF16 original core; CORE_VIEW={} trellis \
-            core owners and stage programs are not priced yet", model.core_view.name());
+    /// A compact view's trellis core is priced in the core arenas and by [`CompactCore`].
+    fn mc(model: Qwen4MoeMc) -> Self {
         let mapped = model.mapped_placement();
-        Ok(Self { geometry: model.geometry, source_bytes: model.source_bytes, publication: Publication::Exl3, mapped })
+        Self { geometry: model.geometry, source_bytes: model.source_bytes, publication: Publication::Exl3, mapped,
+            core: model.core }
     }
 
     /// The unit-major FP8 sets one physical rank holds (official FP8 publication only).
@@ -603,10 +610,15 @@ fn apply_live_core_resolution(
 
 impl Model {
     /// The official FP8 publication with every physical header, or an MC EXL3 quant's
-    /// original core view (its indexed headers; compact views are refused).
+    /// original core view (its indexed headers).
     pub fn open(snapshot: &Path) -> Result<Self> {
-        let view = crate::plan::checkpoint::CheckpointView::select(snapshot,
-            crate::plan::checkpoint::CoreView::Original)?;
+        Self::open_view(snapshot, crate::plan::checkpoint::CoreView::Original)
+    }
+
+    /// [`Self::open`] at `view`: an MC EXL3 quant's compact views (`k8-compact`, `k6-compact`)
+    /// carry their trellis keep-list ([`Self::compact_core`]).
+    pub fn open_view(snapshot: &Path, view: crate::plan::checkpoint::CoreView) -> Result<Self> {
+        let view = crate::plan::checkpoint::CheckpointView::select(snapshot, view)?;
         let headers = match Qwen4MoeFp8::publication(&view.config()?)? {
             Publication::Fp8 => Checkpoint::open_complete_headers(snapshot)?,
             Publication::Exl3 => Checkpoint::open_view(&view)?,
@@ -617,7 +629,7 @@ impl Model {
     pub fn from_checkpoint(headers: Checkpoint) -> Result<Self> {
         let model = match Qwen4MoeFp8::publication(&headers.config)? {
             Publication::Fp8 => Inventory::fp8(Qwen4MoeFp8::from_checkpoint(&headers)?),
-            Publication::Exl3 => Inventory::mc(Qwen4MoeMc::from_checkpoint(&headers)?)?,
+            Publication::Exl3 => Inventory::mc(Qwen4MoeMc::from_checkpoint(&headers)?),
         };
         let max_context = headers.text_config()["max_position_embeddings"].as_u64().context("max context")?;
         Ok(Self { headers, model, max_context })
@@ -630,6 +642,16 @@ impl Model {
 
     pub fn geometry(&self) -> &Qwen4Config {
         &self.model.geometry
+    }
+
+    /// A compact MC view's trellis keep-list (`None` at the original view).
+    pub fn compact_core(&self) -> Option<&BTreeMap<String, crate::formats::trellis_core::CoreProjection>> {
+        (!self.model.core.is_empty()).then_some(&self.model.core)
+    }
+
+    /// The coordinator core programs this view launches ([`CorePrograms::selected_names`]).
+    pub fn selected_core_names<'c>(&self, shape: &Shape, core: &'c CorePrograms) -> Result<BTreeSet<&'c str>> {
+        core.selected_names(shape, self.compact_core().is_some())
     }
 
     /// Only this checkpoint, SM120 selected objects and capture geometry have a live census.
@@ -778,7 +800,7 @@ impl Model {
         rank: usize) -> Result<crate::placement::ProgramSet> {
         ensure!(rank < shape.rtx, "Qwen4 MoE rank {rank} outside {} RTX ranks", shape.rtx);
         let layers = self.geometry().layers;
-        let mut names = core.selected_names(shape)?;
+        let mut names = self.selected_core_names(shape, core)?;
         // The widest legal prefix: every target layer shares one routed geometry per rank.
         let prefix = match (shape.sparks, shape.onboard) {
             (0, _) | (_, None) => layers,
@@ -1141,6 +1163,8 @@ pub struct QwenMoe<'a> {
     drafter: Option<MoeDrafter>,
     /// An MC checkpoint's EXL3 routed owners, in place of the unit-major FP8 sets.
     exl3: Option<Exl3Experts>,
+    /// A compact MC view's trellis core owners beside the step workspaces.
+    compact: Option<CompactCore>,
 }
 
 impl<'a> QwenMoe<'a> {
@@ -1193,7 +1217,9 @@ impl<'a> QwenMoe<'a> {
         // A pinned gather does not yet have its own measured reserve.
         ensure!(s.embedding_home == EmbeddingHome::Device(0) || !s.graphs,
             "Qwen4 MoE host embedding has no qualified decode graph reserve");
-        core.selected_names(s)?;
+        model.selected_core_names(s, core)?;
+        ensure!(model.compact_core().is_none() || s.sparks == 0 && !s.mtp && !s.live_core,
+            "Qwen4 MoE compact core views run on 1 or 2 RTX without native MTP, with exact-row decode graphs");
         ensure!(
             (1..=2).contains(&s.rtx)
                 && s.sparks <= 8
@@ -1283,7 +1309,7 @@ impl<'a> QwenMoe<'a> {
                 GraphReserveSource::Census(|key, rank| Err(GraphCensusError::Uncalibrated { key, rank }))
             } else { GraphReserveSource::Default },
             context, pool, counts, profiles, prefill_shape: resolved_prefill, allow_rotated_i4mr, drafter: None,
-            exl3: None })
+            exl3: None, compact: None })
     }
 
     /// Price an MC checkpoint's routed experts as the shared EXL3 executor's owners (#610):
@@ -1301,6 +1327,13 @@ impl<'a> QwenMoe<'a> {
             "Qwen4 MoE EXL3 owners differ from the admitted shape ({} ranks, {} layers, {} rows)",
             experts.ranks.len(), experts.layers, experts.rows);
         self.exl3 = Some(experts);
+        Ok(self)
+    }
+
+    /// Price a compact MC view's trellis core owners ([`CompactCore`], #610).
+    pub fn with_compact_core(mut self, compact: CompactCore) -> Result<Self> {
+        ensure!(self.model.compact_core().is_some(), "compact core owners need a compact MC core view");
+        self.compact = Some(compact);
         Ok(self)
     }
 
@@ -1472,6 +1505,8 @@ impl<'a> QwenMoe<'a> {
     fn solve(&self) -> Result<ResolvedPlan> {
         ensure!((self.model.publication() == Publication::Exl3) == self.exl3.is_some(),
             "Qwen4 MoE MC EXL3 checkpoints admit their routed experts through with_exl3_experts");
+        ensure!(self.model.compact_core().is_some() == self.compact.is_some(),
+            "a Qwen4 MoE compact core view admits its trellis core owners through with_compact_core");
         ensure!(!self.shape.live_core || !self.has_active_vision_candidate(),
             "Qwen4 MoE live decode requires vision off");
         if matches!(self.graph_census, GraphReserveSource::GoldenCensusTrial { .. }) {
@@ -1718,6 +1753,9 @@ impl<'a> QwenMoe<'a> {
                 &mut c, s, &arena_plan, self.prefill_shape, owners, self.core, &act, self.allow_rotated_i4mr,
                 self.warm_mark_layout(),
             )?;
+            if let Some(compact) = &self.compact {
+                compact.extend(&mut c, cfg, s, owners, &act)?;
+            }
             if s.graphs {
                 let key = QwenGraphShapeKey::resolve(s.rtx, s.sparks > 0);
                 let dual_cut = (s.rtx == 2).then(|| owners.iter().filter(|&&o| o == 0).count());
@@ -2399,7 +2437,9 @@ impl<'a> QwenMoe<'a> {
         } else {
             Ok(graph_reserve::disabled(rank))
         }).collect::<Result<Vec<_>>>()?;
+        let compact = self.compact.as_ref().map(|compact| compact.admitted(solved, cfg, s, &owners)).transpose()?;
         Ok(MoeExecution {
+            compact,
             placement,
             owners,
             onboard_layers: local,
@@ -2680,6 +2720,7 @@ impl Model {
                     ple,
                     rank == 0,
                     s.mtp && rank == 0,
+                    self.compact_core().is_some(),
                     s.kv_format,
                     !decode,
                 )?;
@@ -2768,6 +2809,7 @@ impl Model {
                     false,
                     true,
                     true,
+                    false,
                     s.kv_format,
                     true,
                 )?;
@@ -3007,6 +3049,41 @@ pub(crate) mod fixture {
     /// Build a fresh union-role `ProgramKit` (v3 schema, non-historical SHAs!) beside `PROGRAMS.json`
     /// and a valid ELF64 `ET_DYN` `libcuteafd_native.so` on disk.
     pub(crate) fn build_union_program_kit(dir: &Path, attach_spark: bool) -> Result<(PathBuf, PathBuf)> {
+        build_union_program_kit_with(dir, attach_spark, None)
+    }
+
+    /// The MC compact-core stage programs (#610) in the fixture's row form, per the SparkInfer
+    /// ABI: the GDN layer over projected rows keeps the fused layer's scratch at each capacity.
+    fn compact_core_fixture(core: &[Value]) -> Vec<Value> {
+        let gdn = |cap: u64| core.iter().find(|row| row["name"] == format!("qwen4moe_gdn_m{cap}")).unwrap().clone();
+        let mut rows = Vec::new();
+        for cap in [64u64, 128, 4096] {
+            let fused = gdn(cap);
+            let mut pointers = vec!["x", "qkv", "z", "w_ba", "conv_w", "a_log", "dt_bias", "norm_w", "conv_state",
+                "state", "slots", "seq_first", "out"];
+            if cap <= 128 { pointers.push("replay"); }
+            pointers.push("scratch");
+            rows.push(json!({"name": format!("qwen4moe_gdn_projected_m{cap}"), "pointers": pointers,
+                "scalar_kinds": if cap <= 128 { "ii" } else { "i" }, "scratch": fused["scratch"],
+                "capacity_rows": cap, "geometry": {"hidden": 2048, "max_rows": cap, "projected_inputs": true}}));
+        }
+        for (name, pointers, scratch) in [
+            ("attn_pack", &["q", "k", "v", "index_qk", "proj"][..], json!({})),
+            ("attn_gate", &["attn", "gate", "out"][..], json!({})),
+            ("shared_act", &["x", "gate", "up", "w_gate", "hidden", "logit", "scratch"][..],
+                json!({"scratch": 4096 * 2 * 512 * 2})),
+            ("shared_gate", &["logit", "down", "out"][..], json!({})),
+        ] {
+            rows.push(json!({"name": format!("qwen4moe_{name}"), "pointers": pointers, "scalar_kinds": "i",
+                "scratch": scratch, "capacity_rows": 4096, "geometry": {"hidden": 2048}}));
+        }
+        rows
+    }
+
+    /// [`build_union_program_kit`], with the optional MC compact-core programs and the dense
+    /// trellis package `compact` (`families` and `programs` merged into PROGRAMS.json).
+    pub(crate) fn build_union_program_kit_with(dir: &Path, attach_spark: bool, compact: Option<&Value>)
+        -> Result<(PathBuf, PathBuf)> {
         let mut coord_lib = vec![0u8; 64];
         coord_lib[..6].copy_from_slice(b"\x7fELF\x02\x01");
         coord_lib[16..18].copy_from_slice(&3u16.to_le_bytes());
@@ -3083,9 +3160,14 @@ pub(crate) mod fixture {
             Ok((record, binding))
         };
 
-        let core_fixture: Vec<Value> = serde_json::from_str(include_str!(
+        let mut core_fixture: Vec<Value> = serde_json::from_str(include_str!(
             "../../../../../cuteafd-daemon/tests/fixtures/qwen4_moe_core_programs.json"
         ))?;
+        if compact.is_some() {
+            let extra = compact_core_fixture(&core_fixture);
+            core_fixture.extend(extra);
+        }
+        let core_count = core_fixture.len();
         let mut manifest_programs = Vec::new();
         let mut core_bindings = Vec::new();
         for row in &core_fixture {
@@ -3131,7 +3213,12 @@ pub(crate) mod fixture {
             coord_bindings.push(bind);
         }
         let manifest_path = dir.join("PROGRAMS.json");
-        let manifest_bytes = serde_json::to_vec_pretty(&json!({"schema": 1, "programs": manifest_programs}))?;
+        let mut manifest = json!({"schema": 1, "programs": manifest_programs});
+        if let Some(dense) = compact {
+            manifest["families"] = dense["families"].clone();
+            manifest["programs"].as_array_mut().unwrap().extend(dense["programs"].as_array().unwrap().iter().cloned());
+        }
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
         fs::write(&manifest_path, &manifest_bytes)?;
         let manifest_sha = format!("{:x}", Sha256::digest(&manifest_bytes));
 
@@ -3163,7 +3250,7 @@ pub(crate) mod fixture {
             "library_sha256": coord_lib_sha,
             "sparkinfer_revision": rev,
             "sparkinfer_source_tree_sha256": tree,
-            "expected_core_programs": crate::placement::families::qwen4::moe_plan::core::EXPECTED_CORE_PROGRAMS,
+            "expected_core_programs": core_count,
             "programs": core_bindings,
         }))?;
         fs::write(kit_dir.join("core/core-receipt.json"), &core_receipt_bytes)?;
@@ -3230,7 +3317,7 @@ pub(crate) mod fixture {
             "core": {
                 "receipt": "core/core-receipt.json",
                 "receipt_sha256": core_receipt_sha,
-                "program_count": crate::placement::families::qwen4::moe_plan::core::EXPECTED_CORE_PROGRAMS,
+                "program_count": core_count,
             }
         });
         fs::write(kit_dir.join("kit.json"), serde_json::to_vec_pretty(&kit_doc)?)?;
@@ -3241,7 +3328,8 @@ pub(crate) mod fixture {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    pub(crate) use super::fixture::{build_union_program_kit, synthetic_qwen4_moe_checkpoint};
+    pub(crate) use super::fixture::{build_union_program_kit, build_union_program_kit_with,
+        synthetic_qwen4_moe_checkpoint};
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     use cuteafd_core::{DType, PhysicalKvLayout as _};
     use serde_json::{json, Value};
@@ -3459,10 +3547,10 @@ pub(crate) mod tests {
         let (expert, core) = kit.open_with_native_lib(false, Some(&lib))?;
         assert_eq!(expert.coordinator_identity().sm, 120);
         assert!(expert.spark_identity().is_none());
-        assert_eq!(core.workspace(64, true, true, true, true, true, GqaRowServingLayout::Fp8, false)?.0, 234_881_024);
-        let prefill = core.workspace(4096, true, true, true, true, true, GqaRowServingLayout::Fp8, true)?;
-        assert_eq!(core.workspace(64, true, true, true, true, true, GqaRowServingLayout::Fp8, true)?, prefill);
-        assert_eq!(core.workspace(128, true, true, true, true, true, GqaRowServingLayout::Fp8, true)?, prefill);
+        assert_eq!(core.workspace(64, true, true, true, true, true, false, GqaRowServingLayout::Fp8, false)?.0, 234_881_024);
+        let prefill = core.workspace(4096, true, true, true, true, true, false, GqaRowServingLayout::Fp8, true)?;
+        assert_eq!(core.workspace(64, true, true, true, true, true, false, GqaRowServingLayout::Fp8, true)?, prefill);
+        assert_eq!(core.workspace(128, true, true, true, true, true, false, GqaRowServingLayout::Fp8, true)?, prefill);
         // Requesting Spark roles without an attached Spark receipt must fail closed.
         assert!(kit.open_with_native_lib(true, Some(&lib)).is_err());
 
@@ -4131,7 +4219,7 @@ pub(crate) mod tests {
                     }
                 }
                 s.graphs = false;
-                assert!(core.selected_names(&s).unwrap_err().to_string().contains("requires decode graphs"));
+                assert!(core.selected_names(&s, false).unwrap_err().to_string().contains("requires decode graphs"));
             }
         }
         Ok(())
@@ -4791,7 +4879,7 @@ pub(crate) mod tests {
                 assert!(seen.insert(alloc.id.clone()), "duplicate owner {}", alloc.id);
             }
             let find = |id: &str| solved.facts.allocations.iter().find(|a| a.id == id).map(|a| a.bytes);
-            let (general, index) = core.workspace(unit_rows, true, true, true, true, true, s.kv_format, true)?;
+            let (general, index) = core.workspace(unit_rows, true, true, true, true, true, false, s.kv_format, true)?;
             assert_eq!(find("qwen4moe.rtx0.prefill.activation-and-auxiliary-planes"),
                 Some(activation_and_auxiliary_planes(&cfg, unit_rows, waves, false, (unit_rows * waves) as u64, mapped,
                     general, index)));
@@ -4828,7 +4916,7 @@ pub(crate) mod tests {
             s.mount_mode = MountMode::DirectMount;
             let solved = recipe(&model, &s, sampled_budgets(&s), &expert, &core)?.admit()?;
             let find = |id: &str| solved.facts.allocations.iter().find(|a| a.id == id).map(|a| a.bytes);
-            let (general, index) = core.workspace(prefill_rows, true, true, true, true, true, s.kv_format, !decode)?;
+            let (general, index) = core.workspace(prefill_rows, true, true, true, true, true, false, s.kv_format, !decode)?;
             let waves = if decode { 1 } else { prefill_waves };
             let planes = |terminal| activation_and_auxiliary_planes(&cfg, prefill_rows, waves, decode, terminal, mapped,
                 general, index);
@@ -4891,7 +4979,7 @@ pub(crate) mod tests {
             assert_eq!(independent_backing_slack(requests[..2].iter().copied())?, 2 * 1_048_576);
             assert_eq!(tail.bytes()?, independent_backing_slack(requests.iter().copied())?);
             if rtx == 1 {
-                let (general, index) = core.workspace(2752, true, true, false, true, true, s.kv_format, true)?;
+                let (general, index) = core.workspace(2752, true, true, false, true, true, false, s.kv_format, true)?;
                 assert_eq!(*requests,
                     qwen_step_workspace_requests(&cfg, 2752, 1, false, 0, None, general, index).non_table_requests());
             }
@@ -6282,7 +6370,7 @@ pub(crate) mod tests {
         }
 
         // 2. Unused PLE gather workspace is omitted from MTP-only prefill workspace.
-        let (general, index) = core.workspace(4096, true, true, false, true, true, GqaRowServingLayout::Fp8, true)?;
+        let (general, index) = core.workspace(4096, true, true, false, true, true, false, GqaRowServingLayout::Fp8, true)?;
         let expected_no_ple = qwen_step_workspace_requests(&cfg, 4096, 1, false, 0, None, general, index).non_table_bytes();
         let with_ple = qwen_step_workspace_requests(&cfg, 4096, 1, false, 0, Some(128), general, index).non_table_bytes();
         assert_eq!(find(&solved_small, "qwen4moe.rtx0.mtp.prefill-step-workspace"), Some(expected_no_ple));

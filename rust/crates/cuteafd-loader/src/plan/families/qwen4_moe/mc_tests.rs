@@ -160,10 +160,9 @@ fn mc_compact_views_inventory_the_trellis_keep_list_and_refuse_breaks() -> anyho
             let gate = "model.language_model.layers.0.linear_attn.in_proj_a";
             let role = QWEN4_MOE.classify(model.spec(), &format!("{gate}.weight")).unwrap();
             assert!(model.accepts(&role, gate, &mut operand.clone()).unwrap_err().contains("keep-list"));
-            // The QwenMoe recipe prices the BF16 original core only.
-            let error = crate::placement::families::qwen4::moe_plan::Model::from_checkpoint(open()?).err()
-                .expect("compact core is not priced").to_string();
-            assert!(error.contains("original core") && error.contains(compact.name()), "{error}");
+            // The QwenMoe recipe holds the view's whole trellis keep-list.
+            let priced = crate::placement::families::qwen4::moe_plan::Model::from_checkpoint(open()?)?;
+            assert_eq!(priced.compact_core().map(|core| core.len()), Some(261), "{codebook} {compact}");
         }
         assert!(targets[1] < targets[0], "{codebook}: K6 is smaller than K8");
     }
@@ -279,13 +278,82 @@ fn mc_layout_admits_exl3_owners_on_one_and_two_rtx() -> anyhow::Result<()> {
                 }
             }
         }
-        // Compact views are not priced by the recipe (it holds the BF16 original core).
+        // A kit without the compact-core stage programs refuses the compact views by name.
         let compact = PlanInput::open_view(&CheckpointView::select(dir.path(), CoreView::K8Compact)?)?
             .plan(&options(1, &manifest, Default::default()))?;
-        assert!(!compact.native_serving_admitted && compact.hints.iter().any(|h| h.what.contains("CORE_VIEW=k8-compact")),
+        assert!(!compact.native_serving_admitted && compact.hints.iter().any(|h| h.what.contains("compact-core stage")),
             "{codebook}: {:?}", compact.hints.iter().map(|h| &h.what).collect::<Vec<_>>());
         // FITQ_PREFILL=int8 sizes FITQ's A8 prefill exports; other codebooks ignore it.
         assert_eq!(workspace[0] != workspace[1], codebook == "fitq", "{codebook}: {workspace:?}");
+    }
+    Ok(())
+}
+
+/// Compact views (#610) price the trellis keep-list in the core arenas and the compact core's
+/// own owners (each rank's decode/prefill projection scratch and stage planes, rank 0's head
+/// scratch) from the dense trellis package beside a kit carrying the stage programs, on 1 and
+/// 2 RTX for every codebook; FITQ_PREFILL=int8 needs the package's A8 programs.
+#[test]
+fn mc_compact_layouts_price_the_trellis_core_on_one_and_two_rtx() -> anyhow::Result<()> {
+    use crate::placement::families::qwen4::moe_plan::{tests::build_union_program_kit_with, Model};
+    use crate::plan::{layout::LayoutOptions, MediaMode};
+    use cuteafd_core::memory_layout::Category;
+    let options = |rtx: usize, manifest: &std::path::Path, fitq: crate::plan::fitq_prefill::Policy| {
+        let mut layout = LayoutOptions::default();
+        layout.rtx_bytes = vec![crate::placement::inventory::PRO_TOTAL_BYTES; rtx];
+        layout.head_split = rtx == 2;
+        layout.host_memory = Some(testing::SimulatedHost::raptor().host_ram);
+        layout.native_mtp_layers = 0;
+        layout.concurrency = 16;
+        layout.prefill_rows = 2048;
+        layout.decode_graphs = false;
+        layout.workspace_manifest = Some(manifest.to_path_buf());
+        layout.fitq_prefill = fitq;
+        PlanOptions { placement: crate::plan::ExpertPlacement::Local, vision: MediaMode::Off, audio: MediaMode::Off,
+            draft_ownership: Some(crate::plan::spec::DraftOwnership::None), layout: Some(layout), ..Default::default() }
+    };
+    for codebook in CODEBOOKS {
+        let dir = snapshot(codebook);
+        let mut arenas = Vec::new();
+        for view in [CoreView::Original, CoreView::K8Compact, CoreView::K6Compact] {
+            let input = PlanInput::open_view(&CheckpointView::select(dir.path(), view)?)?;
+            let model = Model::open_view(dir.path(), view)?;
+            let dense = model.compact_core().map(testing::qwen4_moe_compact_programs);
+            let kit = tempfile::tempdir()?;
+            let (manifest, _) = build_union_program_kit_with(kit.path(), false, dense.as_ref())?;
+            testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook);
+            if codebook == "fitq" && view != CoreView::Original {
+                let refused = input.plan(&options(1, &manifest, crate::plan::fitq_prefill::Policy::Int8))?;
+                assert!(!refused.native_serving_admitted && refused.hints.iter()
+                    .any(|h| h.what.contains("FITQ_PREFILL=int8")), "{view}: {:?}", refused.hints);
+            }
+            for rtx in [1usize, 2] {
+                let report = input.plan(&options(rtx, &manifest, crate::plan::fitq_prefill::Policy::Exact))?;
+                assert!(report.fits && report.native_serving_admitted, "{codebook} {view} {rtx} RTX: {:?}", report.hints);
+                let layout = report.memory_layout.as_ref().unwrap();
+                for device in &layout.devices {
+                    let bytes = device.items.iter().filter(|item| item.group == "compact core")
+                        .map(|item| item.bytes).sum::<u64>();
+                    assert_eq!(bytes > 0, view != CoreView::Original, "{codebook} {view} {rtx} RTX");
+                }
+                // One RTX: exactly the rank's named requests (and their request tails).
+                if let (1, Some(core)) = (rtx, model.compact_core()) {
+                    let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
+                    let charges = crate::families::qwen4::core_admission::CoreCharges::from_package(model.geometry(),
+                        core, &vec![0; 40], 1, 64, 2048, None, crate::plan::fitq_prefill::Policy::Exact, &manifest)?;
+                    let expected = charges.ranks[0].requests()?.iter().map(|(_, bytes)| bytes).sum::<u64>();
+                    let charged = layout.devices[0].items.iter().filter(|item| item.group == "compact core")
+                        .map(|item| item.bytes).sum::<u64>();
+                    assert!(charged >= expected && expected > 0, "{codebook} {view}: {charged} < {expected}");
+                }
+                if rtx == 1 {
+                    arenas.push(layout.devices[0].items.iter().filter(|item| item.group == "weight arena"
+                        && item.category != Category::Experts).map(|item| item.bytes).sum::<u64>());
+                }
+            }
+        }
+        // The trellis keep-list shrinks the core arena: original > K8 > K6.
+        assert!(arenas[0] > arenas[1] && arenas[1] > arenas[2], "{codebook}: {arenas:?}");
     }
     Ok(())
 }
