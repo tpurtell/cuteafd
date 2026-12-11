@@ -494,3 +494,37 @@ def test_exl3_m128_cooperative_decode_contract_across_sm120_and_sm121():
     for (geometry, profile, bits), expected in tool.SPARK_DECODE_CELLS.items():
         assert tool.spark_decode_cell(geometry, 'spark', profile, 128, list(bits)) == expected
         assert tool.spark_decode_cell(geometry, 'spark', profile, 256, list(bits)) is None
+
+
+def test_fitq_syav_prefill_probe_needs_ws_a16_and_fused_ws_a8_support(tmp_path, monkeypatch):
+    """#629: the SyAv prefill pin probe requires the WS A16 SyAv step, the fused WS A8 SyAv
+    loop, the SyAv INT8 decode and the fused WS A8 schedule; any one missing refuses."""
+    import sys
+
+    monkeypatch.syspath_prepend(str(REPO / "python" / "tools" / "lib"))
+    sys.modules.pop("_pinned_sparkinfer", None)
+    import _pinned_sparkinfer as pinned
+
+    kernels = Path("b12x/moe/_shared/kernels/w4a16")
+    markers = {
+        Path("b12x/gemm/trellis_linear/_fitq.py"): "def fitq_syav_windows_to_s8x4x2(",
+        kernels / "mixed_trellis_ws.py": "def _ws_kloop_step_syav(",
+        kernels / "fitq_ws_a8.py": "def _ws_kloop_syav_a8(",
+        kernels / "mixed_trellis.py": "class FitqWsA8ScratchContract",
+    }
+
+    def tree(name, skip=None):
+        root = tmp_path / name
+        for path, marker in markers.items():
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            (root / path).write_text("" if path == skip else f"{marker}\n", encoding="utf-8")
+        return root
+
+    complete = tree("complete")
+    assert pinned.supports_routed_fitq_syav_prefill(complete)
+    pinned.require_routed_fitq_syav_prefill(complete, "fixture")
+    for path in markers:
+        partial = tree(path.stem, skip=path)
+        assert not pinned.supports_routed_fitq_syav_prefill(partial), path
+        with pytest.raises(ValueError, match="warp-specialized and A8 prefill requires a newer SparkInfer pin"):
+            pinned.require_routed_fitq_syav_prefill(partial, "fixture")
