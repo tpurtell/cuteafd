@@ -144,10 +144,13 @@ class Extent:
 
 @dataclass(frozen=True)
 class ReadUnit:
-    """What one ``take`` loads into RAM: one layer's core, or one small group of experts."""
+    """What one ``take`` loads into RAM: one layer's core, one small group of experts, or (``native``)
+    a part of a native table too large for the core unit: written as it is and shown to the
+    adapter's ``gather``."""
     id: str
     extents: tuple[Extent, ...]
     layer: str = ""
+    native: bool = False
 
     @property
     def nbytes(self):
@@ -179,7 +182,8 @@ def split_unit(unit, max_bytes):
     parts.append(current)
     if len(parts) == 1:
         return [unit]
-    return [ReadUnit(f"{unit.id}/{index}", tuple(part), unit.layer) for index, part in enumerate(parts)]
+    return [ReadUnit(f"{unit.id}/{index}", tuple(part), unit.layer, unit.native)
+            for index, part in enumerate(parts)]
 
 
 def default_ram_window(plan):

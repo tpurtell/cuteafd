@@ -2,15 +2,17 @@
 
 - ``heldout``: on the preflight's representative units, each module's held-out
   NMSE from its packed bytes against the bars (K8 1e-4, K6 1e-3, K4 1e-2). The
-  held-out input of a unit is the boundary the preflight kept; inside the unit
-  the rows see the serialized reconstructions of the modules before them, as
-  calibration did. One routed expert per layer, the one with the most real
-  held-out rows, is measured on its own routed rows.
+  held-out input of a unit is the (source) boundary the preflight kept; inside
+  the unit the rows are the source module's, as calibration's were. One routed
+  expert per layer, the one with the most real held-out rows, is measured on its
+  own routed rows.
 - ``package``: the file layout rule, the ``cuteafd-mc-v1`` manifest with its
   shared-inventory digests, ``required_features`` against the codebook, every
   header and index against the plan, every module in every view (the bundled
   drafter native in ``original`` and packed in the compact views), codebook
-  markers, and the shared native and ``original`` core bytes against the source.
+  markers, and the shared native and ``original`` core bytes against the source (a
+  converted native tensor against its conversion of the source, an extra tensor
+  against the adapter's).
 - ``golden_decode``: sampled real tiles decoded by the codebook plugin against
   the engine's independent decode reference, bit for bit.
 - ``loader_views``: ``cuteafd plan --require-ready`` with the real loader on all
@@ -35,8 +37,9 @@ import torch
 
 from . import calibrate, encode, journal as journaling, plain
 from .fork import REPOSITORY, fork_module
-from .writer import (MANIFEST, VIEW_BITS, file_layout, package as mc_package, packed_specs, required_features,
-                     storage_entry)
+from .journal import tensor_bytes
+from .writer import (MANIFEST, VIEW_BITS, adapter_extras, adapter_stored, file_layout, package as mc_package,
+                     packed_specs, required_features, storage_entry)
 
 SAMPLE_BYTES = 1 << 20
 COMPARE_BYTES = 8 << 20
@@ -136,11 +139,15 @@ def heldout(adapter, plan, codec, output, root, *, device):
                 lambda name, unit=unit: journaling.RecordStore(scratch / "scratch" / unit / name, durable=False))
             groups = adapter.read_plan(unit)
             module = adapter.build(unit, _take(adapter.source, groups[0], scratch / "prefetch"), context)
+            for read in groups[1:]:
+                if read.native:
+                    adapter.gather(module, _take(adapter.source, read, scratch / "prefetch"), context)
+            groups = [groups[0], *(read for read in groups[1:] if not read.native)]
             for capture in adapter.stages(module, context):
                 inputs = torch.cat([value.reshape(-1, value.shape[-1]) for value in capture.rows()])
                 for name, weight in capture.modules.items():
-                    restored = [measure(plan.modules[name], bits, inputs, weight) for bits in plan.modules[name].bits]
-                    capture.install(name, restored[0])
+                    for bits in plan.modules[name].bits:
+                        measure(plan.modules[name], bits, inputs, weight)
             spec = adapter.expert_groups(unit)
             if spec is None:
                 continue
@@ -157,21 +164,47 @@ def heldout(adapter, plan, codec, output, root, *, device):
             tensors = _take(adapter.source, groups[1 + expert // spec.group_size], scratch / "prefetch")
             weights = {part: value.to(device) for part, value in math_.weights(tensors, expert).items()}
             buffers, workspace = encode.GatherBuffers.allocate(spec, device), math_.workspace(device)
-            restored = {}
             for stage, parts in enumerate(spec.stages):
                 offset, chunks = 0, []
                 for chunk in bank.chunks(selected, buffers.gather, native_buffer=buffers.native):
-                    chunks.append(math_.capture(stage, chunk, restored, gamma[offset:offset + len(chunk)],
+                    chunks.append(math_.capture(stage, chunk, weights, gamma[offset:offset + len(chunk)],
                                                 workspace).clone())
                     offset += len(chunk)
                 for part in parts:
-                    restored[part] = measure(plan.modules[math_.name(expert, part)], spec.bits,
-                                             torch.cat(chunks), weights[part])
+                    measure(plan.modules[math_.name(expert, part)], spec.bits, torch.cat(chunks), weights[part])
             del bank, module
     finally:
         package.close()
         shutil.rmtree(scratch, ignore_errors=True)
     return rows
+
+
+def _converted_bytes(adapter, package, entry, kept, exhaustive):
+    """A converted native tensor against its conversion of the source rows: every row, or the first
+    and last rows of about a megabyte each."""
+    extent = adapter.inventory[entry.name]
+    if (entry.dtype, tuple(entry.shape)) != (kept.dtype, tuple(kept.shape)) or not extent.shape \
+            or extent.shape[0] != entry.shape[0]:
+        raise ValueError(f"{entry.name} geometry differs from its planned conversion")
+    rows, stored_row = extent.shape[0], entry.nbytes // entry.shape[0]
+    step = max(1, COMPARE_BYTES // max(1, extent.nbytes // rows))
+    sample = max(1, SAMPLE_BYTES // max(1, extent.nbytes // rows))
+    spans = ([(start, min(rows, start + step)) for start in range(0, rows, step)] if exhaustive
+             else sorted({(0, min(rows, sample)), (max(0, rows - sample), rows)}))
+    fd, compared = adapter.source.open_file(extent.file), 0
+    try:
+        for start, stop in spans:
+            part = extent.rows(start, stop)
+            raw = _pread(fd, part.offset, part.nbytes)
+            source = torch.frombuffer(raw, dtype=TORCH_DTYPES[extent.dtype]).reshape(part.shape)
+            expected = bytes(tensor_bytes(kept.convert(source)))
+            if _pread(package.fd(entry.file), entry.offset + start * stored_row, (stop - start) * stored_row) \
+                    != expected:
+                raise ValueError(f"{entry.name} differs from its conversion of the source at row {start}")
+            compared += part.nbytes
+    finally:
+        os.close(fd)
+    return compared
 
 
 def _source_bytes(adapter, package, entry, exhaustive):
@@ -227,9 +260,17 @@ def package(adapter, plan, codebook, output, *, exhaustive=False):
                 if not set(names) <= weights.keys() or (module.expert and module.source in weights):
                     raise ValueError(f"{view} does not hold {module.name} as planned")
         _markers(plan, codebook, reader)
+        stored, extras = adapter_stored(adapter), {}
+        for unit in plan.units:
+            extras.update(adapter_extras(adapter)(unit))
         for (kind, name), entry in plan.entries.items():
-            if name in adapter.inventory and kind in ("shared", "original"):
-                compared += _source_bytes(adapter, reader, entry, exhaustive)
+            if name in extras:
+                if bytes(_pread(reader.fd(entry.file), entry.offset, entry.nbytes)) != bytes(tensor_bytes(extras[name])):
+                    raise ValueError(f"{name} differs from the adapter's extra tensor")
+            elif name in adapter.inventory and kind in ("shared", "original"):
+                kept = stored(name)
+                compared += (_source_bytes(adapter, reader, entry, exhaustive) if kept is None
+                             else _converted_bytes(adapter, reader, entry, kept, exhaustive))
     finally:
         reader.close()
     return dict(layout=layout, views=list(plan.views), modules=len(plan.modules), weight_files=len(plan.files),

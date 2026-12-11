@@ -1,8 +1,8 @@
 """Reference-forward preflight: the adapter's calibration path against the vendor forward.
 
 Before any quantization, the real causal pass runs over a few held-out prompt
-tails with a pass-through codec (every "reconstruction" is the native weight),
-on the adapter's representative units. Each unit's output boundary is compared
+tails with no outputs (the source forward alone: nothing is accumulated or
+encoded), on the adapter's representative units. Each unit's output boundary is compared
 with the vendor module's own forward of the same input: bit for bit where the
 adapter says the path is exact, within its bar where the routed sum is reduced
 in a different order. A wiring error in ``stages``, ``routes``, ``expert_math``
@@ -19,31 +19,6 @@ import shutil
 import torch
 
 from . import calibrate, journal as journaling, profiles
-
-
-class Passthrough:
-    """A codec that changes nothing: the pass propagates native weights."""
-    name = "native"
-
-    def supports(self, bits):
-        return True
-
-    def encode(self, weight, raw, bits, device):
-        return dict(weight=weight.detach().clone()), dict(hessian_weighted_relative_error=0.0)
-
-    def reconstruct(self, packed, shape, device):
-        return packed["weight"].to(device)
-
-
-class _Discard:
-    def original(self, unit, lease):
-        pass
-
-    def core(self, unit, name, packed, metrics):
-        pass
-
-    def experts(self, unit, group, packed, metrics):
-        pass
 
 
 def nmse(actual, expected):
@@ -103,9 +78,8 @@ def run(adapter_class, source, probes, root, *, device, host_class="gb10", bindi
 
     checks = []
     with source.open(plan, work / "prefetch") as prefetcher, source.open(plan, work / "reference") as native:
-        causal = calibrate.CausalPass(adapter, prefetcher, journal, _Discard(), codec=Passthrough(),
-                                      contract=contract, profile=profiles.profile(host_class), device=device,
-                                      workers=1)
+        causal = calibrate.CausalPass(adapter, prefetcher, journal, (), contract=contract,
+                                      profile=profiles.profile(host_class), device=device, workers=1)
         for unit in units:
             # The vendor forward of this unit's input boundary, before the pass replaces it.
             groups = adapter.read_plan(unit)
@@ -117,7 +91,10 @@ def run(adapter_class, source, probes, root, *, device, host_class="gb10", bindi
             lease.release()
             for group in groups[1:]:
                 lease = native.take(group.id)
-                adapter.load_experts(module, lease.tensors)
+                if group.native:
+                    adapter.gather(module, lease.tensors, context)
+                else:
+                    adapter.load_experts(module, lease.tensors)
                 lease.release()
             reference = adapter.reference(unit, module, context)
             if reference is not None:

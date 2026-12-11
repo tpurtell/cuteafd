@@ -16,8 +16,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mcq_synthetic as synthetic
 
 
-def outputs(root):
-    return {name: (root / "output" / name).read_bytes() for name in synthetic.FILES}
+def outputs(root, codecs=(synthetic.Codec(),)):
+    return {name: (root / "output" / name).read_bytes() for name in synthetic.files(codecs)}
 
 
 def evidence(root):
@@ -62,7 +62,7 @@ def test_original_view_is_the_source_bytes(reference, snapshot):
     for name in ["embed.weight", *[f"layers.{i}.{leaf}.weight" for i in range(synthetic.LAYERS) for leaf in ("proj", "gate")]]:
         extent = inventory[name]
         expected += raw[extent.offset:extent.offset + extent.nbytes]
-    assert outputs(reference)["original/core.bin"] == expected
+    assert outputs(reference)["synthetic/original/core.bin"] == expected
 
 
 @pytest.mark.parametrize("workers", [2, 3, 6])
@@ -82,23 +82,34 @@ def test_repeat_without_hessian_cache_and_with_a_tight_ram_window_is_identical(r
     assert evidence(tmp_path) == evidence(reference)
 
 
-@pytest.mark.parametrize("unit,groups,workers", [("layer-0", 1, 3), ("layer-2", 5, 2)])
-def test_kill_mid_layer_then_restart_is_byte_identical(reference, snapshot, tmp_path, unit, groups, workers):
+@pytest.fixture(scope="module")
+def triple(snapshot, tmp_path_factory):
+    root = tmp_path_factory.mktemp("triple")
+    synthetic.run(root, snapshot, workers=1, codecs=synthetic.TRIPLE)
+    return root
+
+
+@pytest.mark.parametrize("unit,groups,workers,three", [("layer-0", 1, 3, False), ("layer-2", 5, 2, False),
+                                                       ("layer-1", 3, 2, True)])
+def test_kill_mid_layer_then_restart_is_byte_identical(reference, triple, snapshot, tmp_path, unit, groups, workers,
+                                                       three):
     command = [sys.executable, str(Path(synthetic.__file__)), "--root", str(tmp_path), "--snapshot", str(snapshot),
-               "--workers", str(workers)]
+               "--workers", str(workers), *(["--triple"] if three else [])]
+    reference, codecs, name = ((triple, synthetic.TRIPLE, "alpha") if three
+                               else (reference, (synthetic.Codec(),), "synthetic"))
     killed = subprocess.run([*command, "--kill-unit", unit, "--kill-groups", str(groups)], capture_output=True)
     assert killed.returncode == 137, killed.stderr.decode()
     frontier = json.loads((tmp_path / "journal" / "frontier.json").read_text())
     sealed = synthetic.Adapter.units(None)[:synthetic.Adapter.units(None).index(unit)]
     assert frontier["units"] == sealed
     # The kill left the open layer's bytes past the committed lengths, and its scratch behind.
-    partial = tmp_path / "output" / f"experts/{unit}.bin"
-    assert partial.stat().st_size > frontier["files"][f"experts/{unit}.bin"] == 0
-    assert (tmp_path / "output/k8/core.bin").stat().st_size > frontier["files"]["k8/core.bin"]
+    partial = tmp_path / "output" / name / f"experts/{unit}.bin"
+    assert partial.stat().st_size > frontier["files"][f"{name}/experts/{unit}.bin"] == 0
+    assert (tmp_path / "output" / name / "k8/core.bin").stat().st_size > frontier["files"][f"{name}/k8/core.bin"]
     assert (tmp_path / "journal" / "scratch").exists()
     resumed = subprocess.run(command, capture_output=True)
     assert resumed.returncode == 0, resumed.stderr.decode()
-    assert outputs(tmp_path) == outputs(reference)
+    assert outputs(tmp_path, codecs) == outputs(reference, codecs)
     assert evidence(tmp_path) == evidence(reference)
     assert json.loads((tmp_path / "journal" / "frontier.json").read_text())["files"] == \
         json.loads((reference / "journal" / "frontier.json").read_text())["files"]
@@ -126,6 +137,7 @@ def test_a_different_numeric_identity_refuses_the_resume(reference, snapshot, tm
     import mcq.journal as journaling
     synthetic.run(tmp_path, snapshot)
     original = synthetic.identity
-    monkeypatch.setattr(synthetic, "identity", lambda source, contract: dict(original(source, contract), corpus="other"))
+    monkeypatch.setattr(synthetic, "identity",
+                        lambda source, contract, codecs: dict(original(source, contract, codecs), corpus="other"))
     with pytest.raises(journaling.IdentityMismatch):
         synthetic.run(tmp_path, snapshot)

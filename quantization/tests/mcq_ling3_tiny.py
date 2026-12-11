@@ -155,10 +155,11 @@ def prompts(counts=PROMPTS, seed=3):
     return [torch.randint(0, VOCAB, (count,), generator=g) for count in counts]
 
 
-def write_recipe(path, snapshot, output, *, codebook="mul1", minimum=64, core_widths="[]"):
+def write_recipe(path, snapshot, output, *, codebook="mul1", codebooks=None, minimum=64, core_widths="[]"):
+    codebooks = json.dumps(codebooks or [codebook])
     path.write_text(f"""adapter = "ling3"
 source = "{snapshot}"
-codebook = "{codebook}"
+codebooks = {codebooks}
 expert_bits = 4
 core_widths = {core_widths}
 panel_revision = "{PANEL}"

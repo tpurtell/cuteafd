@@ -9,12 +9,12 @@ New quants are made by **MCQ** (`quantization/mcq/`): one streaming pipeline for
 
 ## The recipe
 
-One TOML file names everything that decides the output; nothing else is configurable. The keys are listed in the brief template (§1). Example (the GLM-5.3-Flash MC-FITQ run):
+One TOML file names everything that decides the output; nothing else is configurable. The keys are listed in the brief template (§1). Calibration runs on the original model's activations (every capture, expert stage and boundary is the source forward; nothing encoded feeds back), so one pass writes one package per listed codebook into `output/<name>`, named by `mcq/naming.py` (`<Model>-<CODEBOOK>-K<bits>-MC`, which is also the Hub repository name). Example (the Qwen4-35B-A3B triple MC run):
 
 ```toml
-adapter = "glm5_flash"
-source = "/mnt/sparknest/hf-home/hub/models--zai-org--GLM-5.3-Flash-BF16/snapshots/a5b45eb41df6402735dedc900be14a42e8d5e538"
-codebook = "fitq"
+adapter = "qwen4_moe"
+source = "/mnt/sparknest/hf-home/hub/models--Qwen--Qwen4-35B-A3B/snapshots/c06f0c19d9411aba77f8d5948f69ae825c7161cb"
+codebooks = ["mcg", "mul1", "fitq"]
 expert_bits = 4
 core_widths = [8, 6]
 panel_revision = "e3ac6ee6126f469e37ddf879a6cb2dccc10c6c99"
@@ -25,7 +25,7 @@ covariance = "fp32-products-k128-fp64-sum-fp32-storage-v1"
 host_class = "rtx"   # maxq; "gb10" on kakapo and cassowary
 ```
 
-`core_widths = []` makes a plain package (routed experts in EXL3, the source's core byte for byte, no MC views).
+`core_widths = []` makes plain packages (routed experts in EXL3, the source's core byte for byte, no MC views).
 
 The pilot has its own recipe file, identical except `output = ".../<run>/pilot/output"`. `output` and `source` are locations and are not part of the numeric identity (`mcq/cli.py:71-74`).
 
@@ -52,8 +52,9 @@ $M corpus    --recipe $S/full/recipe.toml --root $S/full --panel $PANEL
 $M audit     --recipe $S/full/recipe.toml --root $S/full
 $M preflight --recipe $S/full/recipe.toml --root $S/full
 $M run       --recipe $S/full/recipe.toml --root $S/full
-(cd $S/full/output && find . -type f -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum) > $S/full/output.sha256
-$M verify    --recipe $S/full/recipe.toml --root $S/full --baseline $S/full/output.sha256 \
+(cd $S/full/output/NAME && find . -type f -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum) > $S/full/NAME.sha256
+# Per package: NAME from run.json (or the audit); one baseline each.
+$M verify    --recipe $S/full/recipe.toml --root $S/full --codebook mcg --baseline $S/full/NAME.sha256 \
     [--planner <cuteafd binary> --plan-args '--layout --rtx 2 --spark-ranks 6 --workspace-manifest <PROGRAMS.json>']
 ```
 
@@ -66,11 +67,11 @@ $M verify    --recipe $S/full/recipe.toml --root $S/full --baseline $S/full/outp
 | `preflight [--layers N]` | The calibration path against the vendor forward on held-out tails; writes `preflight.json` and the held-out boundaries. Never resumed: a run root holds one | GPU |
 | `run --layers N` | Pilot: the embedding and the first N layers. Writes no package metadata | GPU |
 | `run` | The full causal pass; ends with the package metadata. Repeat the same command to resume | GPU |
-| `verify [--layers N]` | Held-out bars from the packed bytes; for a complete package also the format, source bytes and the golden decode | GPU |
+| `verify [--layers N] [--codebook C]` | One package (`--codebook` when the recipe lists several): held-out bars from the packed bytes; for a complete package also the format, source bytes and the golden decode. Writes `packages/NAME/verification.json` | GPU |
 | `verify --baseline SHA256FILE` | A complete package verification (status `loader-pending`) with the package inventory that `publish` checks | GPU |
 | `verify --baseline SHA256FILE --planner CUTEAFD --plan-args '...'` | The same plus the real loader on every view (status `passed`). Required before serving, optional for publishing (see Publishing) | GPU |
-| `publish OUTPUT --repo ORG/NAME --baseline SHA256FILE --root RUN_ROOT [--dry-run]` | Verified, resumable HTTP LFS upload with a receipt | network, no GPU |
-| `postpublish-inputs` | The packet and the token-free Hub audit that `mc_postpublish.py stage` takes | network, no GPU |
+| `publish OUTPUT/NAME --repo ORG/NAME --baseline SHA256FILE --root RUN_ROOT/packages/NAME [--dry-run]` | Verified, resumable HTTP LFS upload with a receipt | network, no GPU |
+| `postpublish-inputs --root RUN_ROOT/packages/NAME` | The packet and the token-free Hub audit that `mc_postpublish.py stage` takes | network, no GPU |
 
 Other `run` options: `--workers N` (expert slot workers; the default is the host class's: 1 on `gb10`, 4 on `rtx`; it does not change the output), `--witness` (records raw Hessian, route and boundary digests per layer, for determinism comparisons), `--reply-ref-store DIR` (the family store of reply-reference sidecars). `verify --exhaustive` compares every native byte with the source.
 
@@ -90,8 +91,8 @@ A run refuses to start without a passed preflight bound to the same source, reci
 | `journal/events.jsonl`, `progress.json` | Timings, admission by named owner, prefetch waits; phase, unit and groups done |
 | `prefetch/` | The next layer's source bytes, staged on local disk |
 | `reply-ref/` | The reply-reference pre-stage of a complete MC run |
-| `run.json`, `verification.json` | The run result with its provenance; the verification report |
-| `publish/`, `publish-receipt.json`, `postpublish/` | Publication state, receipt and the post-publication inputs |
+| `run.json` | The run result with its provenance (tool commit, codebook, recipe, `activations = "original"`) per package |
+| `packages/NAME/` | One package's receipts: `verification.json`, `publish/`, `publish-receipt.json`, `postpublish/` (the `--root` of `publish` and `postpublish-inputs`) |
 
 **Disk.** Admission before layer 0 checks the output plus the edge, the largest scratch and the prefetch window against free space. For GLM-5.3-Flash the edge alone is 112 GiB (two 56 GiB BF16 boundaries) and the full run peaks near 390 GiB with the 177 GiB package on the same disk.
 
@@ -144,7 +145,7 @@ Publishing needs a complete package verification (held-out bars, format and sour
 
    ```bash
    peerswarm.state/caches/gate-venv/bin/python -m quantization.mcq publish $S/full/output \
-       --repo wrldsuksgo2mars/<Model>-EXL3-K4-MC --baseline $S/full/output.sha256 --root $S/full \
+       --repo wrldsuksgo2mars/NAME --baseline $S/full/NAME.sha256 --root $S/full/packages/NAME \
        --upload-workers 16 --upload-batch-files 48 --dry-run
    ```
 5. `postpublish-inputs --root RUN_ROOT`, then `mc_postpublish.py stage` (hard links only), `import` (`nest hf import --offline --no-copy`) and `verify` against the SparkNest hub.
