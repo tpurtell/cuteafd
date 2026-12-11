@@ -293,3 +293,15 @@ fn kv_cache_capacity_is_enforced() {
         }
     ));
 }
+
+#[test]
+fn kv_cache_resume_enforces_capacity() {
+    let mut allocator = KvCacheAllocator::new(KvCacheConfig::glm52_phase0(10));
+    let first = allocator.reserve("seq-a", 10).unwrap();
+    allocator.release(first).unwrap();
+    let _second = allocator.reserve("seq-b", 10).unwrap();
+
+    let err = allocator.resume(first).unwrap_err();
+    assert!(matches!(err, CuteafdError::KvCapacityExceeded { .. }));
+    assert!(allocator.resident_tokens() <= 10);
+}

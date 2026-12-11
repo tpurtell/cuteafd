@@ -115,6 +115,28 @@ impl KvCacheAllocator {
 
 
     pub fn resume(&mut self, id: u64) -> Result<(), CuteafdError> {
+        let (state, tokens) = {
+            let reservation = self
+                .reservations
+                .get(&id)
+                .ok_or(CuteafdError::UnknownKvReservation(id))?;
+            (reservation.state, reservation.tokens)
+        };
+        if state == KvReservationState::Released {
+            let resident_tokens = self.resident_tokens();
+            let requested_total = resident_tokens.checked_add(tokens).ok_or(
+                CuteafdError::KvCapacityExceeded {
+                    requested_tokens: tokens,
+                    available_tokens: self.config.max_tokens.saturating_sub(resident_tokens),
+                },
+            )?;
+            if requested_total > self.config.max_tokens {
+                return Err(CuteafdError::KvCapacityExceeded {
+                    requested_tokens: tokens,
+                    available_tokens: self.config.max_tokens.saturating_sub(resident_tokens),
+                });
+            }
+        }
         self.transition(id, KvReservationState::Active)
     }
 
