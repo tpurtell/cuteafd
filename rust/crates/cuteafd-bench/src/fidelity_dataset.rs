@@ -1303,6 +1303,11 @@ mod tests {
         assert!(super::qwen4_moe_generation_identity_sources(&length,&length));
         assert!(!super::qwen4_moe_generation_identity_sources(&hosted,&length));
         assert!(!super::qwen4_generation_panel_matches(&length,&panel));
+        let mut length_panel = panel.clone();
+        length_panel["generation_arm"]["hosted_usage_matching"] = length["hosted_usage_matching"].clone();
+        length_panel["text_source_declaration"]["evidence"]["hosted_usage_matching"] = length["hosted_usage_matching"].clone();
+        assert!(super::qwen4_generation_panel_matches(&length,&length_panel));
+        assert!(!super::qwen4_generation_panel_matches(&hosted,&length_panel));
         for (field, value) in [
             ("hosted_receipts_sha256",serde_json::json!("z".repeat(64))),
             ("hosted_precision",serde_json::json!("bfloat16")),

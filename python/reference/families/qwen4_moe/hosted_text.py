@@ -272,6 +272,10 @@ def reconstruct(renderer, request, response, policy):
     module = sys.modules[type(tokenizer).__module__]
     encoder = module.Qwen4ChatEncoder(tokenizer)
     for text in (message["reasoning_content"], message["content"]):
+        # Lossy provider detokenization at a partial UTF-8 boundary can
+        # fabricate a replacement-character token with the same token count.
+        if "\ufffd" in text:
+            raise ValueError("hosted visible text contains ambiguous replacement character")
         if (list(tokenizer.tokenize_segment(text, allow_special=True)) !=
                 list(tokenizer.tokenize_segment(text, allow_special=False))):
             raise ValueError("hosted visible text contains literal special markers")
@@ -306,7 +310,9 @@ def reconstruct(renderer, request, response, policy):
         raise ValueError("hosted native segment reconstruction differs")
     if usage["completion_tokens"] == len(full):
         generated = full
-        extent = _completion_extent(full, full, [], mode="full-native-completion")
+        extent = _completion_extent(full, full, [], mode=(
+            "length-full-native-render-count-match" if choice["finish_reason"] == "length"
+            else "full-native-completion"))
     elif policy["usage_matching"] == LENGTH_USAGE and choice["finish_reason"] == "length":
         if prompt_crosses_segment:
             raise ValueError("hosted length prompt crosses native segment boundary")
@@ -729,20 +735,20 @@ def validate_window_receipts(panel, policy, index, used):
             if key not in index or key not in used:
                 raise ValueError("hosted window turn receipt absent")
             referenced.add(key)
-            prompt, generated, mask, record, raw, extent = index[key]
+            prompt, generated, mask, record, raw, reconstruction_extent = index[key]
             if (t.get("prompt_tokens") != len(prompt) or t.get("generated_tokens") != len(generated)
                     or t.get("raw_response_sha256") != record["response_sha256"]
                     or t.get("prompt_ids_sha256") != digest(prompt) or t.get("generated_ids_sha256") != digest(generated)
                     or t.get("generated_roles_sha256") != digest(mask)
-                    or t.get("reconstruction_extent") != extent):
+                    or t.get("reconstruction_extent") != reconstruction_extent):
                 raise ValueError("hosted turn IDs/roles differ from replay")
-            extent = len(prompt) + len(generated)
-            retained = window["tokens"][:extent] == prompt + generated
+            prefix_end = len(prompt) + len(generated)
+            retained = window["tokens"][:prefix_end] == prompt + generated
             expected = {len(prompt)+j for j,r in enumerate(mask) if r=="gen"}
             # Earlier rewritten turns cannot establish any gen labels; unchanged
             # turns can lose all labels when an intermediate renderer rewrites history.
             if retained or i == len(turns)-1:
-                actual = set(range(len(prompt),extent)) & claimed
+                actual = set(range(len(prompt),prefix_end)) & claimed
                 if (not retained or actual & covered
                         or ((actual or i == len(turns)-1) and actual != expected)):
                     raise ValueError("hosted claimed generated role extent differs")

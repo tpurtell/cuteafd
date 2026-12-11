@@ -3,7 +3,7 @@ import base64
 import copy
 import json
 import io
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 import os
 from pathlib import Path
 import sys
@@ -294,6 +294,12 @@ class HostedProtocolTests(unittest.TestCase):
         description=pack.qwen_hosted_text_note(ht.policy_identity(policy()))
         for word in ("Fixture","unknown","Visible text","exactly","separate F32"):
             self.assertIn(word,description)
+        self.assertIn("provider prompt, completion and visible reasoning",description)
+        self.assertNotIn("closure controls are excluded",description)
+        length_description=pack.qwen_hosted_text_note(ht.policy_identity({**policy(),"usage_matching":ht.LENGTH_USAGE}))
+        self.assertIn("retained completion",length_description)
+        self.assertIn("exact visible prefix",length_description)
+        self.assertIn("closure controls are excluded",length_description)
         builder=module("hosted_set_test","scripts/bench/fidelity-set.py")
         args=["--family","qwen4_moe","--model",sources.CHECKPOINT,"--checkpoint",sources.CHECKPOINT,
               "--version","protocol-only","--tokenizer","missing","--arm-manifest","missing",
@@ -302,6 +308,147 @@ class HostedProtocolTests(unittest.TestCase):
         for extra in ([],["--api-base","https://elsewhere.invalid"],["--qwen4-moe-hosted-live"]):
             with self.assertRaises(SystemExit) as error: builder.main(args+extra)
             self.assertEqual(error.exception.code,2)
+
+    def test_length_prefix_protocol_stub_accept_and_refuse(self):
+        """Always-run native API contract, not a reference/model fixture."""
+        module_name="_hosted_structural_protocol_stub"
+        native=ModuleType(module_name)
+        native.THINK_C="</think>"
+        native.IM_END="<|im_end|>"
+        special={native.THINK_C:0x110001,native.IM_END:0x110002}
+
+        class Tokenizer:
+            _fidelity_identity={"tokenizer_files":{"encoding_qwen4.py":"protocol-only",
+                                                   "tokenization_qwen4.py":"protocol-only"}}
+            def tokenize_segment(self,text,*,allow_special=False):
+                if not allow_special:
+                    return [ord(c) for c in text]
+                result=[]
+                while text:
+                    marker=next((m for m in special if text.startswith(m)),None)
+                    if marker:
+                        result.append(special[marker]);text=text[len(marker):]
+                    else:
+                        result.append(ord(text[0]));text=text[1:]
+                return result
+            def decode(self,ids,*,skip_special_tokens=False):
+                return "".join(chr(i) for i in ids)
+
+        class Qwen4ChatEncoder:
+            def __init__(self,tokenizer):self.tokenizer=tokenizer
+            def encode(self,*args,**kwargs):return copy.deepcopy(self.tokenizer.parts)
+
+        Tokenizer.__module__=Qwen4ChatEncoder.__module__=module_name
+        native.Qwen4ChatEncoder=Qwen4ChatEncoder
+        pol={**policy(),"usage_matching":ht.LENGTH_USAGE}
+        req=ht.resolved_request(body(),pol)
+
+        def segment(text,tag,allow_special,trainable):
+            return SimpleNamespace(text=text,tag=tag,allow_special=allow_special,trainable=trainable)
+
+        def fixture(reason_len=1024,completion=1024):
+            tok=Tokenizer()
+            tok.parts=[segment("p","prompt",False,False),
+                       segment("x"*reason_len,"asst/think",False,True),
+                       segment(native.THINK_C,"asst/think",True,True),
+                       segment(native.IM_END,"asst/role",True,True),
+                       segment("\n","asst/role",True,False)]
+            def full():
+                return [i for s in tok.parts for i in tok.tokenize_segment(s.text,allow_special=s.allow_special)][1:]
+            renderer=SimpleNamespace(tokenizer=tok,prompt=lambda _: [ord("p")],
+                                     completion=lambda *_:full(),template_options=lambda _: {})
+            raw=response()
+            raw["choices"][0]["finish_reason"]="length"
+            raw["choices"][0]["message"].update(reasoning="x"*reason_len,content="")
+            raw["usage"].update(prompt_tokens=1,completion_tokens=completion,
+                                completion_tokens_details={"reasoning_tokens":reason_len})
+            return renderer,raw
+
+        def reject(pattern,mutate=lambda *_:None,*,reason_len=1024,completion=1024,policy_arg=pol):
+            renderer,raw=fixture(reason_len,completion)
+            mutate(renderer,raw)
+            with self.assertRaisesRegex(ValueError,"^"+pattern+"$"):
+                ht.reconstruct(renderer,req,raw,policy_arg)
+
+        with patch.dict(sys.modules,{module_name:native}):
+            renderer,raw=fixture()
+            prompt,generated,roles,message,finish,proof=ht.reconstruct(renderer,req,raw,pol)
+            self.assertEqual((len(prompt),len(generated),finish),(1,1024,"length"))
+            self.assertEqual(roles,["gen"]*1024)
+            self.assertEqual(proof["mode"],"length-reasoning-prefix-local-closure")
+            self.assertEqual(proof["synthesized_suffix_tokens"],3)
+            self.assertTrue(all(s["ownership"]=="local-synthesized-context"
+                                for s in proof["synthesized_suffix_segments"]))
+            # Original strict policy and non-length responses never get the
+            # structural exception. A length response with already exact full
+            # count keeps its previous full-count path, explicitly not "complete".
+            reject("hosted provider/local token usage differs",policy_arg=policy())
+            reject("hosted provider/local token usage differs",
+                   lambda _,r:r["choices"][0].update(finish_reason="stop"))
+            for p in (policy(),pol):
+                ren,res=fixture(1021,1024)
+                *_,actual=ht.reconstruct(ren,req,res,p)
+                self.assertEqual(actual["mode"],"length-full-native-render-count-match")
+                self.assertEqual(actual["synthesized_suffix_tokens"],0)
+
+            # Each counterexample reaches its named refusal, not an earlier
+            # generic invalid response. In particular, do not infer an offset.
+            reject("hosted length reasoning-prefix geometry differs",reason_len=1000,completion=1000)
+            reject("hosted length reasoning-prefix geometry differs",reason_len=1000,completion=1024)
+            reject("hosted length reasoning-prefix geometry differs",
+                   lambda _,r:r["choices"][0]["message"].update(content="extra"))
+            reject("hosted provider/local token usage differs",
+                   lambda _,r:r["usage"].update(prompt_tokens=2))
+            reject("hosted provider/local token usage differs",
+                   lambda _,r:r["usage"]["completion_tokens_details"].update(reasoning_tokens=1023))
+            reject("hosted visible text contains literal special markers",
+                   lambda _,r:r["choices"][0]["message"].update(content=native.IM_END))
+            for p in (policy(),pol):
+                for finish in ("stop","length"):
+                    for field in ("reasoning","content"):
+                        def replacement(_,r):
+                            r["choices"][0]["finish_reason"]=finish
+                            r["choices"][0]["message"][field]="\ufffd"
+                        with self.subTest(policy=p["usage_matching"],finish=finish,field=field):
+                            reject("hosted visible text contains ambiguous replacement character",replacement,policy_arg=p)
+
+            # Segment zero must itself be exact visible ordinary data.
+            for field,value in (("tag","asst/content"),("allow_special",True),
+                                ("trainable",False),("text","y"*1024)):
+                with self.subTest(data_field=field):
+                    reject("hosted length visible reasoning is not an exact token prefix",
+                           lambda ren,_:setattr(ren.tokenizer.parts[1],field,value))
+            reject("hosted length visible reasoning is not an exact token prefix",
+                   lambda ren,_:setattr(ren.tokenizer,"decode",lambda *_a,**_k:"replacement"))
+            def cross(ren,_):
+                ren.tokenizer.parts[1].text="p"+ren.tokenizer.parts[1].text
+                ren.tokenizer.parts.pop(0)
+            reject("hosted length prompt crosses native segment boundary",cross)
+            reject("hosted native segment reconstruction differs",
+                   lambda ren,_:setattr(ren,"completion",lambda *_:[1,2]))
+            for field,value in (("tag","asst/content"),("allow_special",False),
+                                ("trainable",False),("text","wrong closure")):
+                with self.subTest(closure_field=field):
+                    reject("hosted length closure controls differ from pinned native suffix",
+                           lambda ren,_:setattr(ren.tokenizer.parts[2],field,value))
+            reject("hosted length reasoning-prefix geometry differs",
+                   lambda ren,_:ren.tokenizer.parts.append(segment("x","asst/content",False,True)))
+
+            # Defensive role comparisons are provably satisfied by the helper's
+            # exact structure. Fault-inject its return to exercise both guards.
+            renderer,raw=fixture()
+            full=renderer.completion(req,{})
+            for invalid,why in ((full[:1025],"hosted length visible reasoning roles differ"),
+                                (full[:1023],"hosted length synthesized closure is not context")):
+                with patch.object(ht,"_length_reasoning_prefix",return_value=(invalid,proof)):
+                    with self.assertRaisesRegex(ValueError,"^"+why+"$"):
+                        ht.reconstruct(renderer,req,raw,pol)
+            encoder=Qwen4ChatEncoder(renderer.tokenizer)
+            _,message,_=ht.validate_response(raw,pol)
+            spans=[(s,renderer.tokenizer.tokenize_segment(s.text,allow_special=s.allow_special))
+                   for s in renderer.tokenizer.parts[1:]]
+            with self.assertRaisesRegex(ValueError,"^hosted length closure is not an exact native suffix$"):
+                ht._length_reasoning_prefix(renderer.tokenizer,encoder,message,raw["usage"],req,full+[0],spans)
 
     @unittest.skipUnless(os.environ.get("QWEN4_MOE_TEST_SNAPSHOT"),"actual pinned native tokenizer optional")
     def test_pinned_native_reconstruction_replay_and_role_refusal(self):

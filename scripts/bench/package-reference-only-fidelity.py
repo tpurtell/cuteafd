@@ -459,6 +459,7 @@ def official_forward_note(meta):
 
 def qwen_hosted_text_note(expected):
     from families.qwen4_moe.hosted_text import LENGTH_USAGE
+    count_label = "retained completion" if expected["hosted_usage_matching"] == LENGTH_USAGE else "completion"
     length_note = ('For a proved cap-truncated reasoning-only response, only the exact visible prefix is retained; '
                    'the verified local historical-turn closure controls are excluded. '
                    if expected["hosted_usage_matching"] == LENGTH_USAGE else '')
@@ -466,7 +467,7 @@ def qwen_hosted_text_note(expected):
             f'provider `{expected["hosted_provider"]}`, returned model `{expected["hosted_response_model"]}`. '
             'High reasoning effort requested; actual hosted checkpoint revision and precision unknown. '
             'Visible text reconstructed using the pinned local BF16-root native tokenizer; '
-            'provider prompt, retained completion and visible reasoning counts must match exactly (not proof of native IDs). '
+            f'provider prompt, {count_label} and visible reasoning counts must match exactly (not proof of native IDs). '
             + length_note + 'Reference arithmetic remains separate F32.\n')
     validate_public_text(text, scored_text=True)
     return text
