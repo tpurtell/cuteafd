@@ -141,6 +141,11 @@ impl<'a> NativeTp4Wave<'a> {
     pub fn begin_request(&mut self) {
         self.ready_rows = None;
     }
+    /// Releases this lane's queued Spark device waits (if it owns a Spark link)
+    /// so an interrupted/failed pass can drain without blocking on a dead Spark.
+    pub fn release_waits(&mut self) {
+        if let Some(link) = self.link.as_mut() { link.release_waits(); }
+    }
     /// After a cancelled or failed pass whose streams drained: stops the
     /// exchange, resets the connections and starts it again.
     pub fn reset_connections(&mut self) -> Result<()> {

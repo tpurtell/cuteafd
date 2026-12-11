@@ -773,8 +773,10 @@ pub(crate) fn drain_unit_chains(complete: bool, release_waits: impl FnOnce(),
 /// The worker's exit: a failure marks the process unhealthy (other lanes may
 /// still own queued work from the failed pass) and abandons the transport's
 /// waves; a cancel gives its outstanding waves up without a failure. Either
-/// way every queued wait is released (no stream waits on a wave that will
-/// never land) until the link closes the channel.
+/// way the transport quiesces QPs WITHOUT freeing CUDA-pinned endpoint memory
+/// (`cudaFreeHost` would block on streams still waiting for `Landed`/`Arrived`
+/// and deadlock before `release_until_closed` can store them), and then every
+/// queued wait is released until the link closes the channel.
 fn finish_worker<T: Transport>(native: &mut Native<T>, inbox: &mpsc::Receiver<Command>,
     result: Result<Stop>, highest: Option<u32>) -> Result<()> {
     match result {
@@ -839,9 +841,13 @@ pub(crate) trait Transport: Send + 'static {
     }
     /// The response deadline every wave is held to.
     fn timeout(&self) -> Duration;
-    /// Gives up every outstanding wave (after a failure).
+    /// Gives up every outstanding wave (after a failure). Must quiesce QPs
+    /// without calling any synchronizing CUDA API (e.g. `cudaFreeHost`), because
+    /// engine streams remain blocked on `Counter::Landed`/`Arrived` until
+    /// `release_until_closed` runs immediately after.
     fn abandon(&mut self);
     /// Gives up every outstanding wave for a deliberate reset: nothing failed.
+    /// Same non-CUDA-blocking quiesce contract as [`Self::abandon`].
     fn cancel(&mut self) { self.abandon() }
     /// Per rank: reply frames its receive ring lets consumers keep at once
     /// (0: frames are copies, which keep no receive).

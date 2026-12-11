@@ -232,10 +232,20 @@ impl SparkExperts {
     }
     /// Physical rank world bound before any connection.
     pub fn world(&self) -> SparkWorld { self.world }
-    /// Reset persistent QPs. Detached wave queue entries are retained; reusable
-    /// intake owners use `reset_drained` after dropping every detached ticket.
+    /// Reset persistent QPs and drop sessions (including CUDA-pinned host buffers).
+    /// Call only at rest after every GPU stream waiting on `spark_waves` counters
+    /// has drained; error/cancel paths while waits may still be active must call
+    /// [`Self::quiesce_connections`] instead to avoid `cudaFreeHost` deadlock.
     pub fn reset_connections(&mut self) {
         self.clients.reset();
+    }
+
+    /// Quiesce persistent QPs (`ibv_destroy_qp`) and signal peer EOF without
+    /// dropping sessions or freeing CUDA-pinned host buffers (`cudaFreeHost`).
+    /// Safe while GPU streams are still waiting on `Counter::Landed`/`Arrived`;
+    /// deferred sessions are freed once streams drain in [`Self::reset_drained`].
+    pub fn quiesce_connections(&mut self) {
+        self.clients.quiesce();
     }
 
     /// Checks that cancelled detached waves no longer have live receivers.
@@ -481,29 +491,31 @@ impl SparkExperts {
         if let Err(error) = result {
             crate::health::record_failure(format!("expert receive failed: {error:#}"));
             self.open_waves.clear();
-            self.reset_connections();
+            self.quiesce_connections();
         } else {
             self.open_waves.pop_front();
         }
     }
 
     /// Gives up every outstanding wave (their tickets were dropped unread):
-    /// records the failure and resets the QPs exactly as a failed receive
-    /// does. A terminal-owned transport keeps its owners for quiescence.
+    /// records the failure and quiesces the QPs without freeing CUDA-pinned
+    /// endpoint buffers (which would deadlock against `cuStreamWaitValue32`
+    /// before `spark_waves` releases the device waits).
     pub fn abandon_waves(&mut self, reason: &str) {
         if self.open_waves.is_empty() { return; }
         crate::health::record_failure(format!("expert waves abandoned: {reason}"));
         self.open_waves.clear();
-        self.reset_connections();
+        self.quiesce_connections();
     }
 
     /// Gives up every outstanding wave for a deliberate reset (a cancelled
-    /// request): the QPs reset as [`Self::abandon_waves`] does, but nothing
-    /// failed, so the process stays healthy. The link reconnects next.
+    /// request): quiesces the QPs without freeing CUDA-pinned endpoint buffers
+    /// and without marking the process unhealthy. Pinned buffers are freed
+    /// once GPU streams drain (`reset_drained`), and the link reconnects next.
     pub fn cancel_waves(&mut self) {
         if self.open_waves.is_empty() { return; }
         self.open_waves.clear();
-        self.reset_connections();
+        self.quiesce_connections();
     }
 
     /// The registered zero-copy request ring, one staging arena per admitted
@@ -613,7 +625,7 @@ impl SparkExpertPending<'_, '_> {
 impl Drop for SparkExpertPending<'_, '_> {
     fn drop(&mut self) {
         if !self.complete {
-            self.owner.reset_connections();
+            self.owner.quiesce_connections();
         }
     }
 }
@@ -1055,6 +1067,57 @@ mod tests {
             }
         }
         assert!(receiver.complete());
+        Ok(())
+    }
+
+    #[test]
+    fn error_and_cancel_paths_quiesce_without_freeing_cuda_sessions() -> Result<()> {
+        let listener1 = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let listener2 = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let peers = [listener1.local_addr()?, listener2.local_addr()?];
+        drop((listener1, listener2));
+        let config = TcpTransportConfig {
+            timing: false,
+            timeout: std::time::Duration::from_millis(200),
+            max_frame_bytes: 200_000,
+        };
+        let mut client = SparkExperts::new_world(SparkWorld::canonical(2)?, &peers, 2, config, 0)?;
+        let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        client.clients.push_quiesced_guard_for_test(dropped.clone());
+        client.open_waves.push_back(1);
+        client.open_waves.push_back(2);
+        client.cancel_waves();
+        assert_eq!(client.open_waves(), 0, "cancel_waves clears open waves");
+        assert_eq!(dropped.load(std::sync::atomic::Ordering::SeqCst), 0,
+            "cancel_waves must retain quiesced sessions until post-drain reset");
+        client.quiesce_connections();
+        assert_eq!(dropped.load(std::sync::atomic::Ordering::SeqCst), 0,
+            "quiesce_connections must retain quiesced sessions until post-drain reset");
+        let request = super::super::tests::request(2);
+        let shape = crate::SparkSessionShape::from_request(&request)?;
+        assert!(client.bootstrap(&shape).is_err(), "closed loopback port fails bootstrap");
+        assert_eq!(dropped.load(std::sync::atomic::Ordering::SeqCst), 0,
+            "bootstrap must retain quiesced sessions until post-drain reset_drained");
+        client.reset_drained()?;
+        assert_eq!(dropped.load(std::sync::atomic::Ordering::SeqCst), 1,
+            "reset_drained must release quiesced sessions once GPU streams drained");
+        assert_eq!(client.clients.quiesced_len_for_test(), 0);
+
+        // Static contract (#10928): worker-thread error/cancel/drop paths must call
+        // `quiesce_connections()` (QP destroy only, zero `cudaFreeHost`), leaving
+        // `clients.reset()` exclusively to post-drain `reset_connections`/`reset_drained`.
+        let source = include_str!("roce.rs").split("#[cfg(test)]\nmod tests {").next().unwrap();
+        for (name, start, end) in [
+            ("finish_receive", "fn finish_receive<T>(&mut self", "pub fn abandon_waves(&mut self"),
+            ("abandon_waves", "pub fn abandon_waves(&mut self", "pub fn cancel_waves(&mut self"),
+            ("cancel_waves", "pub fn cancel_waves(&mut self", "pub fn egress_arenas(&self)"),
+            ("SparkExpertPending::drop", "impl Drop for SparkExpertPending", ""),
+        ] {
+            let section = source.split(start).nth(1).unwrap_or_else(|| panic!("missing {name}"));
+            let body = if end.is_empty() { section } else { section.split(end).next().unwrap() };
+            assert!(body.contains("quiesce_connections()"), "{name} must quiesce without cudaFreeHost:\n{body}");
+            assert!(!body.contains("reset_connections()"), "{name} must not call reset_connections():\n{body}");
+        }
         Ok(())
     }
 }
