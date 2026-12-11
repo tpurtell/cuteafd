@@ -1024,6 +1024,59 @@ def mimo_live_manifest_ok(manifest, decode_rows=64):
             and all((p.get('family'), p.get('op'), p.get('params')) == expected[p.get('name')] for p in twins))
 
 
+# Mirror of python/tools/aot/live_programs/_hy4.py (_OPS, _RECORD_OPS, _twinned): the exact
+# Hy4 / Hy4-flash programs whose `*_live` twin the hy4 / hy4f live-rows namespaces export.
+HY4_LIVE_OPS = frozenset("""
+    ihc_pre ihc_post ihc_post_pre engram_head_norm engram_gate_add
+    indexer_query_rope indexer_pool_group indexer_score_groups indexer_topk_expand
+    indexer_scored_topk indexer_merge_expand_owned index_post index_topk_decode
+    scored_index_topk_decode dsa_candidate_merge lse_combine2 mla_gate_uv_dsa
+    post_silu_split_dense post_silu_split_shared rms_norm_3072 rms_norm_128 rms_norm_6144
+    route_weights router expert_input_quant q_a kv_a q_b_dsa q_b_swa linear_gate_dsa linear_gate_swa
+    o_proj_dsa o_proj_swa indexer_wq_b indexer_wk indexer_weights engram_key
+    engram_value latent_down latent_up dense_gate_up dense_down shared_gate_up shared_down
+""".split())
+HY4_LIVE_RECORD_OPS = ("mla_rank_norm_pack_", "mla_dsa_decode_", "mla_dsa_partial_", "mla_swa_decode_",
+                       "mla_q_absorb_", "mla_sink_gate_uv_")
+HY4_PROGRAM_FAMILIES = {'hy4': ('hy4', 'hy42'), 'hy4_flash': ('hy4f', 'hy4f2')}
+
+
+def hy4_live_twinned(suffix, params):
+    """Whether the exact Hy4 program `suffix` (family prefix removed) has a live twin: BMS
+    pages (`i4m` records) and the `*_m128` wide decode exports have none."""
+    if suffix.endswith('_live') or suffix.endswith('_m128') or suffix.startswith('mla_bms_'):
+        return False
+    if str((params or {}).get('kv_cache', '')).startswith('i4m'):
+        return False
+    return suffix in HY4_LIVE_OPS or suffix.startswith(HY4_LIVE_RECORD_OPS)
+
+
+def hy4_live_manifest_ok(manifest, family):
+    """Seal a Hy4 / Hy4-flash coordinator with either no `*_live` twins of the family's
+    TP1/TP2 programs or exactly the twins its live-rows namespace exports (#648).
+
+    A CUTEAFD_LIVE_ROW_FAMILIES=...,hy4,hy4f build adds one twin (params.live_rows) of every
+    exact program `hy4_live_twinned` names; any other build adds none. A twin without its
+    exact program, a duplicate or a twin of any other program refuses the seal. Do not
+    import CUDA or exporter code here.
+    """
+    programs = [p for p in manifest.get('programs', []) if p.get('family') in HY4_PROGRAM_FAMILIES[family]]
+    live = lambda p: bool((p.get('params') or {}).get('live_rows'))
+    # Per program family: a TP2 launch also ships the TP1 drafter programs, which take no twins.
+    for group in {p.get('family') for p in programs}:
+        members = [p for p in programs if p.get('family') == group]
+        twins = set()
+        for p in members:
+            name = str(p.get('name'))
+            suffix = name[len(group) + 1:] if name.startswith(f'{group}_') else None
+            if not live(p) and suffix and hy4_live_twinned(suffix, p.get('params')):
+                twins.add(f'{name}_live')
+        live_names = [p.get('name') for p in members if live(p)]
+        if len(live_names) != len(set(live_names)) or set(live_names) not in (set(), twins):
+            return False
+    return bool(programs)
+
+
 def lfm3_manifest_ok(manifest):
     """Seal only the fused SM120 LFM3 coordinator program inventory: the 50 base exact-row
     programs plus the 16 private BMS page programs (#413: writer, reader and both seals for
@@ -1203,6 +1256,9 @@ def check_programs(family, path, role='coordinator', *,
     if family == 'mimo_v2' and not mimo_live_manifest_ok(manifest):
         raise ValueError(f'cannot seal coordinator slot for {family}: {path} carries MiMo *_live twins other than '
                          'exactly the V2.6 Pro decode twins of the mimo live-rows namespace')
+    if family in HY4_PROGRAM_FAMILIES and not hy4_live_manifest_ok(manifest, family):
+        raise ValueError(f'cannot seal coordinator slot for {family}: {path} carries {family} *_live '
+                         f'twins other than exactly the hy4/hy4f live-rows namespace set')
     if family == 'lfm3' and not lfm3_manifest_ok(manifest):
         raise ValueError(f'cannot seal coordinator slot for {family}: {path} lacks the fused SM120 LFM3 programs')
     if family == 'ergo':

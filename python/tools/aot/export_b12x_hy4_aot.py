@@ -21,13 +21,18 @@ ROUTER_SKINNY_MAX_ROWS = 64
 WIDE_DECODE_ROWS = 128
 
 
-def compile_hy4_router_scores_aot(experts: int, hidden: int, *, max_skinny_rows: int = ROUTER_SKINNY_MAX_ROWS):
+def compile_hy4_router_scores_aot(experts: int, hidden: int, *, max_skinny_rows: int = ROUTER_SKINNY_MAX_ROWS,
+                                  live_rows: bool = False):
     """Export FP32 router scores: skinny GEMV (<=max_skinny_rows) + TMA projection (>max_skinny_rows).
 
     Uses ``RoutedBf16Projection`` with ``ROUTER_TILES_BY_ROWS[(experts, hidden)]`` when present
     (Hy4 ``(256, 6144)`` keeps tuned row-tiled skinny tiles) and generic skinny GEMV otherwise
     (Hy4-flash ``(512, 3072)``), while rows > ``max_skinny_rows`` stay on ``TmaBf16Projection``
     instead of ``_V41RouterScores`` so prefill-width router latency stays at TMA parity.
+
+    ``live_rows=True`` is the zero-waste twin (#648): the exact operands plus a trailing
+    ``live_rows_ptr`` that bounds the rows computed and stored; ``rows`` (the bucket) still
+    picks the route and tiles.
     """
     import cuda.bindings.driver as cuda
     import cutlass
@@ -36,6 +41,7 @@ def compile_hy4_router_scores_aot(experts: int, hidden: int, *, max_skinny_rows:
     from cutlass import Int32
     from b12x.gemm.bf16_gemv._skinny import ROUTER_TILES_BY_ROWS, RoutedBf16Projection
     from b12x.integration.cuteafd._common import Operand, Scalar, compile_program
+    from b12x.integration.cuteafd._live_rows import with_live_rows
 
     cap = int(max_skinny_rows)
     skinny_tiles = ROUTER_TILES_BY_ROWS.get((experts, hidden), ())
@@ -47,16 +53,29 @@ def compile_hy4_router_scores_aot(experts: int, hidden: int, *, max_skinny_rows:
         skinny_tiles_by_rows=skinny_tiles,
     )
 
-    def _call(self, x, w, logits, rows, stream):
-        self.proj(x, w, logits, rows, stream)
+    if live_rows:
+        def _call(self, x, w, logits, live_rows_ptr, rows, stream):
+            self.proj(x, w, logits, rows, stream, live_rows_ptr=live_rows_ptr)
 
-    _call.__annotations__ = {
-        "x": cute.Pointer,
-        "w": cute.Pointer,
-        "logits": cute.Pointer,
-        "rows": Int32,
-        "stream": cuda.CUstream,
-    }
+        _call.__annotations__ = {
+            "x": cute.Pointer,
+            "w": cute.Pointer,
+            "logits": cute.Pointer,
+            "live_rows_ptr": cute.Pointer,
+            "rows": Int32,
+            "stream": cuda.CUstream,
+        }
+    else:
+        def _call(self, x, w, logits, rows, stream):
+            self.proj(x, w, logits, rows, stream)
+
+        _call.__annotations__ = {
+            "x": cute.Pointer,
+            "w": cute.Pointer,
+            "logits": cute.Pointer,
+            "rows": Int32,
+            "stream": cuda.CUstream,
+        }
     _call.__name__ = "__call__"
 
     class _Hy4RouterScores:
@@ -69,18 +88,19 @@ def compile_hy4_router_scores_aot(experts: int, hidden: int, *, max_skinny_rows:
     return compile_program(
         launch,
         name="hy4_router_scores" if cap == ROUTER_SKINNY_MAX_ROWS else f"hy4_router_scores_m{cap}",
-        operands=(
+        operands=with_live_rows((
             Operand("x", torch.bfloat16, f"[rows,{hidden}]"),
             Operand("w", torch.bfloat16, f"[{experts},{hidden}]", note="mlp.gate.weight"),
             Operand("logits", torch.float32, f"[rows,{experts}]", "out"),
-        ),
+        ), live_rows),
         scalars=(Scalar("rows"),),
-        key=(experts, hidden, cap, proj.key()),
+        key=(experts, hidden, cap, proj.key()) + (("live_rows",) if live_rows else ()),
         geometry={
             "hidden": hidden,
             "experts": experts,
             "skinny_max_rows": cap,
             "exact_row_cap": proj.exact_row_cap,
+            **({"live_rows": True} if live_rows else {}),
         },
         doc=__doc__,
     )
@@ -299,7 +319,7 @@ def builders(tp: int, group: str, *, decode_rows: int = 64, max_rows: int = 4096
             "route_weights": lambda **options: p.compile_route_weights_aot(
                 experts=512, topk=16, epsilon=1e-20, factor=3.998, **options
             ),
-            "expert_input_quant": lambda: compile_dsv4_expert_input_quant_aot(SimpleNamespace(hidden=1536)),
+            "expert_input_quant": lambda **options: compile_dsv4_expert_input_quant_aot(SimpleNamespace(hidden=1536), **options),
             "post_silu_split_dense": lambda **options: p.compile_post_silu_split_aot(width=dense_inter, limit=1e30, **options),
             "post_silu_split_shared": lambda **options: p.compile_post_silu_split_aot(width=shared_inter, limit=1e30, **options),
         }
@@ -335,7 +355,7 @@ def builders(tp: int, group: str, *, decode_rows: int = 64, max_rows: int = 4096
             )
             for name, (width, outputs, dtype) in shapes.items()
         }
-        entries["router"] = lambda: compile_hy4_router_scores_aot(experts=512, hidden=3072)
+        entries["router"] = lambda **options: compile_hy4_router_scores_aot(experts=512, hidden=3072, **options)
         return entries
 
     if group == "draft":
@@ -640,7 +660,7 @@ def hy4_builders(tp: int, group: str, *, decode_rows: int = 64, max_rows: int = 
             "route_weights": lambda **options: p.compile_route_weights_aot(
                 experts=256, topk=8, epsilon=1e-20, factor=2.827, **options
             ),
-            "expert_input_quant": lambda: compile_dsv4_expert_input_quant_aot(SimpleNamespace(hidden=6144)),
+            "expert_input_quant": lambda **options: compile_dsv4_expert_input_quant_aot(SimpleNamespace(hidden=6144), **options),
             "post_silu_split_dense": lambda **options: p.compile_post_silu_split_aot(width=dense_inter, limit=1e30, **options),
             "post_silu_split_shared": lambda **options: p.compile_post_silu_split_aot(width=shared_inter, limit=1e30, **options),
         }
@@ -669,7 +689,7 @@ def hy4_builders(tp: int, group: str, *, decode_rows: int = 64, max_rows: int = 
             )
             for name, (width, outputs, dtype) in shapes.items()
         }
-        entries["router"] = lambda: compile_hy4_router_scores_aot(experts=256, hidden=6144)
+        entries["router"] = lambda **options: compile_hy4_router_scores_aot(experts=256, hidden=6144, **options)
         return entries
 
     if group == "draft":

@@ -59,6 +59,9 @@ impl NativeLibrary {
     }
 }
 impl F32Add<'_> {
+    /// Whether the library exports the zero-waste [`Self::launch_live`] entry point.
+    pub fn has_live(&self) -> bool { self.launch_live.is_some() }
+
     /// # Safety
     /// All operands are live on the current stream device and ordered after
     /// their producers. The caller retains storage through completion/replay.

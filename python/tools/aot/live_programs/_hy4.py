@@ -14,7 +14,7 @@ _OPS = frozenset("""
     indexer_scored_topk indexer_merge_expand_owned index_post index_topk_decode
     scored_index_topk_decode dsa_candidate_merge lse_combine2 mla_gate_uv_dsa
     post_silu_split_dense post_silu_split_shared rms_norm_3072 rms_norm_128 rms_norm_6144
-    route_weights q_a kv_a q_b_dsa q_b_swa linear_gate_dsa linear_gate_swa
+    route_weights router expert_input_quant q_a kv_a q_b_dsa q_b_swa linear_gate_dsa linear_gate_swa
     o_proj_dsa o_proj_swa indexer_wq_b indexer_wk indexer_weights engram_key
     engram_value latent_down latent_up dense_gate_up dense_down shared_gate_up shared_down
 """.split())
