@@ -702,6 +702,8 @@ class HostedContextProtocolTests(unittest.TestCase):
                            ("list_dir", '{"path":"no-such-directory"}')):
             with self.subTest(name=name, arguments=args), self.assertRaises(ValueError):
                 ht.fixture_result(req, msg(name, args), pol)
+        with self.assertRaisesRegex(ValueError,"^hosted context fixture path is not canonical and relative$"):
+            ht.fixture_result(req,msg("read_file",'{"path":"../README.md"}'),pol)
         for invalid in ({**good, "tool_calls": good["tool_calls"]*2},
                         msg("read_file", {"path": file}), msg("read_file", "[]")):
             with self.assertRaises(ValueError): ht.fixture_result(req, invalid, pol)
@@ -817,6 +819,9 @@ class HostedContextProtocolTests(unittest.TestCase):
             # stop; the context override, not the stub's encoder, relabels them.
             visible_ren,visible_raw=fixture("stop")
             self.assertIn("gen",ht.reconstruct(visible_ren,req,visible_raw,pol)[2])
+            private_req={**req,"messages":[{"role":"user","content":"Protocol-only private-path sentinel /home/example"}]}
+            with self.assertRaisesRegex(ValueError,"^hosted wire contains private-host path or hostname$"):
+                ht.reconstruct(visible_ren,private_req,visible_raw,pol)
             reject("hosted provider/local token usage differs",
                    policy_arg={**policy(),"usage_matching":ht.LENGTH_USAGE})
             reject("hosted context finish/tool envelope differs",
@@ -870,6 +875,9 @@ class HostedContextProtocolTests(unittest.TestCase):
                 following=client.fixture_continuation(generic,chat,p+g)
                 self.assertEqual(ht.sha(ht.ordered(ht.resolved_request(following,pol))),
                                  extent["fixture_continuation"]["next_wire_sha256"])
+                wrong_status=copy.deepcopy(chat);wrong_status["generation_provenance"]["receipt_status"]="usable"
+                with self.assertRaisesRegex(ValueError,"^hosted continuation requires a context-only receipt$"):
+                    client.fixture_continuation(generic,wrong_status,p+g)
                 bad=copy.deepcopy(chat)
                 bad["generation_provenance"]["reconstruction_extent"]["fixture_continuation"]["result_sha256"]="f"*64
                 with self.assertRaisesRegex(ValueError,"^hosted context continuation proof differs$"):
@@ -909,12 +917,16 @@ class HostedContextProtocolTests(unittest.TestCase):
             def prompt(self,b):
                 # Only protocol control-flow geometry, not real tokenizer IDs.
                 if "Fidelity fixture a01" in b["messages"][0]["content"]:
-                    if len(self.calls)!=2 or [m["role"] for m in b["messages"]]!=["system","user"]:
+                    if (len(self.calls)!=2 or [m["role"] for m in b["messages"]]!=["system","user"]
+                            or b["messages"][-1]["content"]!=adapter.TASKS[1]["prompt"]
+                            or b["messages"][-1]["content"]==self.calls[0]["messages"][-1]["content"]):
                         raise AssertionError("next A window must be a fresh independent task")
                     raise EndContract("stop after first window; never construct reference panel")
                 following=any(m["role"]=="tool" for m in b["messages"])
-                size=1800 if self.mode=="stratum" else 1044
+                size={"stratum":1800,"post-call-bucket":1536}.get(self.mode,1044)
                 ids=self.opening+self.envelope+[33]*(size-1034) if following else self.opening
+                if following and self.mode=="prefix-only":
+                    ids=[55]+ids[1:]
                 if self.mode=="opening-cap":
                     ids=[11]*builder.MAX_TOKENS
                 return {"probe":{"prompt_ids":ids}}
@@ -923,18 +935,24 @@ class HostedContextProtocolTests(unittest.TestCase):
                 following=any(m["role"]=="tool" for m in b["messages"])
                 ids=self.prompt(b)["probe"]["prompt_ids"]
                 call={"type":"function","id":"protocol-builder-call","function":{"name":"list_dir","arguments":'{"path":"."}'}}
-                second_bad=following and self.mode=="second-tool"
-                if not following or second_bad:
-                    gen=self.envelope;roles=["ctx"]*len(gen);status="context-only";calls=[call]
+                second_bad=following and self.mode=="second-status"
+                if (not following and self.mode!="json-offset") or second_bad:
+                    gen=self.envelope;roles=["ctx"]*len(gen);status="context-only"
+                    calls=[] if second_bad else [call]
                 else:
-                    gen=[44]*512
+                    # Deliberately over-cap abstract geometry to exercise the
+                    # builder's post-call failure backstop (upstream would refuse).
+                    gen=[44]*(1025 if self.mode=="post-call-bucket" else 512)
                     roles=["ctx" if self.mode=="no-gen" else "gen"]*len(gen)
-                    status="usable";calls=[]
-                if following and self.mode=="rewrite":
-                    ids=[55]+ids[1:]
+                    status="usable";calls=[call] if self.mode=="second-tool" else []
+                if not following and self.mode=="post-call-cap":
+                    gen=[44]*builder.MAX_TOKENS;roles=["ctx"]*len(gen)
+                if following and self.mode=="sample-only":
+                    ids=ids[:-1]+[55]
                 return {"probe":{"prompt_ids":ids,"generated":gen,"generated_roles":roles,"engine":"api"},
                         "content":"","reasoning":"","tool_calls":calls,"server":{},
                         "generation_provenance":{"receipt_status":status,"request_sha256":ht.digest(b),
+                            "usage":{"prompt_tokens":len(ids)+(self.mode=="json-offset")},
                             "raw_response_sha256":"a"*64,"prompt_ids_sha256":ht.digest(ids),
                             "generated_ids_sha256":ht.digest(gen),"generated_roles_sha256":ht.digest(roles),
                             "reconstruction_extent":{"mode":"structured-tool-context-only" if calls else "full-native-completion"}}}
@@ -966,7 +984,9 @@ class HostedContextProtocolTests(unittest.TestCase):
         self.assertEqual((len(probe.calls),len(probe.continuations)),(2,1))
         for mode,why,expected_calls in (
             ("stratum","^a00: hosted context continuation outside scheduled stratum$",1),
-            ("rewrite","^a00: hosted context continuation not a visible exact successor$",2),
+            ("sample-only","^a00: hosted context continuation not a visible exact successor$",2),
+            ("prefix-only","^a00: hosted context continuation not a visible exact successor$",2),
+            ("second-status","^a00: hosted context continuation not a visible exact successor$",2),
             ("second-tool","^a00: hosted context continuation not a visible exact successor$",2),
             ("no-gen","^a00: hosted context policy has no visible generation$",2)):
             probe=Probe(mode)
@@ -977,6 +997,23 @@ class HostedContextProtocolTests(unittest.TestCase):
         with self.assertRaisesRegex(builder.ContextCap,"^a00: original history exceeds 16K cap$"):
             run(probe)
         self.assertEqual((len(probe.calls),len(probe.continuations)),(0,0))
+        for mode,why,counts in (
+            ("post-call-cap","^a00: reconstructed assistant span exceeds 16K cap$",(1,0)),
+            ("post-call-bucket","^a00: history lands in 2-8K, expected 0-2K; supply a shorter recording/history$",(2,1))):
+            probe=Probe(mode)
+            with self.subTest(mode=mode),self.assertRaisesRegex(ValueError,why):
+                run(probe)
+            self.assertEqual((len(probe.calls),len(probe.continuations)),counts)
+        # Isolate the D0 JSON-mode control flow without constructing any of
+        # the preceding synthetic windows, or a panel. A counterfactual
+        # provider offset from the protocol stub must never cause an API re-ask.
+        def d_only_range(*args):
+            return range(0) if args in ((26,),(12,),(10,)) else range(*args)
+        probe=Probe("json-offset")
+        with patch.object(builder,"range",side_effect=d_only_range,create=True):
+            with self.assertRaisesRegex(ValueError,"^hosted context policy disallows replacement requests$"):
+                run(probe)
+        self.assertEqual((len(probe.calls),len(probe.continuations)),(1,0))
 
     def test_context_ledger_binds_successor_and_stops(self):
         pol = {**tool_context_policy(), "max_requests": 4, "max_total_completion_tokens": 4096,
@@ -1075,6 +1112,101 @@ class HostedContextProtocolTests(unittest.TestCase):
                     client.request(req)
                 self.assertEqual(transport.call_count,1)
 
+    def test_context_seal_requires_all_successful_receipts_and_exact_used_index(self):
+        """Real receipt/ledger/window seal checks, with only tokenizer/render IO stubbed."""
+        import checkpoint_tokenizer
+        pol={**tool_context_policy(),"max_requests":4,"max_total_completion_tokens":4096,
+             "max_total_prompt_tokens":80000,"max_total_microusd":40}
+        arm={**q.IDENTITY,**ht.policy_identity(pol),"text_source":"api","endpoint":ht.ENDPOINT,
+             "model_id":pol["model_id"],"wire_order":"request","template_kwargs":{"preserve_thinking":True}}
+        # Protocol-only ID extents, not model outputs or a reference dataset.
+        p0,g0,m0=[1,2],[3,4],["ctx","ctx"]
+        p1,g1,m1=[1,2,3,4,5],[6,7],["ctx","gen"]
+        spec=ht.importlib.util.spec_from_file_location("seal_fixture_adapter",ht.fixture_inventory()[2])
+        adapter=ht.importlib.util.module_from_spec(spec);spec.loader.exec_module(adapter)
+        r0=ht.resolved_request({**body(),"tools":adapter.TOOLS,"tool_choice":"auto"},pol)
+        msg={"role":"assistant","content":"","reasoning_content":"","tool_calls":[
+            {"type":"function","id":"protocol-seal-call","function":{"name":"list_dir","arguments":'{"path":"."}'}}]}
+        assistant,tool_result=ht.fixture_result(r0,msg,pol)
+        r1={**r0,"messages":r0["messages"]+[assistant,tool_result]}
+        r2=ht.resolved_request({**body(),"messages":[{"role":"user","content":"Independent protocol case."}]},pol)
+        r3=ht.resolved_request({**body(),"messages":[{"role":"user","content":"Rejected protocol case."}]},pol)
+        extent0={"mode":"structured-tool-context-only","provider_reported_completion_tokens":1,
+                 "local_context_tokens":2,"fixture_continuation":{
+                     "next_wire_sha256":ht.sha(ht.ordered(r1)),"next_prompt_ids_sha256":ht.digest(p1)}}
+        extent1=ht._completion_extent(g1,g1,[],mode="full-native-completion")
+        rows=[];turns=[];reconstructed={}
+        def row(req,n,p,g,mask,extent,status,message,finish,completion=None):
+            raw=response();raw["id"]=str(n);raw["choices"]=[{"finish_reason":finish,"message":message}]
+            raw["usage"].update(prompt_tokens=len(p),completion_tokens=completion or len(g),
+                                completion_tokens_details={"reasoning_tokens":0})
+            a=ht.attempt_record(ht.ordered(req),pol,n)
+            rec=ht.response_record(a,ht.ordered(raw))
+            key=a["request_sha256"]
+            reconstructed[key]=(p,g,mask,message,finish,extent)
+            t={"request_sha256":key,"raw_response_sha256":rec["response_sha256"],
+               "prompt_ids_sha256":ht.digest(p),"generated_ids_sha256":ht.digest(g),
+               "generated_roles_sha256":ht.digest(mask),"prompt_tokens":len(p),
+               "generated_tokens":len(g),"reconstruction_extent":extent,"receipt_status":status}
+            return {"attempt":a,"response":rec,"resolution":None,"status":status,
+                    "accounted":[len(p),completion or len(g),1]},t,raw
+        visible={"role":"assistant","content":"Protocol-only text.","reasoning_content":"","tool_calls":[]}
+        for args in ((r0,0,p0,g0,m0,extent0,"context-only",msg,"tool_calls",1),
+                     (r1,1,p1,g1,m1,extent1,"usable",visible,"stop")):
+            record_row,turn,last_raw=row(*args);rows.append(record_row);turns.append(turn)
+        extra,t_extra,_=row(r2,2,[8],[9],["gen"],ht._completion_extent([9],[9],[],mode="full-native-completion"),
+                            "usable",visible,"stop")
+        rejected,_,_=row(r3,2,[10],[11],["gen"],ht._completion_extent([11],[11],[],mode="full-native-completion"),
+                         "rejected",visible,"stop")
+        reject_key=rejected["attempt"]["request_sha256"]
+        gen={**ht.policy_identity(pol),**turns[-1],"provider":last_raw["provider"],
+             "response_id":last_raw["id"],"response_model":last_raw["model"],"usage":last_raw["usage"],
+             "local_prompt_tokens":len(p1),"local_completion_tokens":len(g1),
+             "finish_reason":"stop","date":rows[1]["response"]["utc"]}
+        panel={"set_sha256":"protocol-only","generation_arm":arm,"windows":[{
+            "id":"abstract","block":"A","tokens":p1+g1,"roles":["ctx"]*6+["gen"],"score_from":2,
+            "provenance":{"engine":"api","turns":turns,"scored_end_turn":2,"scored_generated":1,"generation":gen}}]}
+        evidence={"schema":ht.CONTEXT_EVIDENCE_SCHEMA,"policy_sha256":ht.digest(pol),
+                  "set_sha256":panel["set_sha256"],"records":rows,
+                  "used":sorted(t["request_sha256"] for t in turns)}
+        def reconstruct_stub(renderer,request,raw,policy):
+            key=ht.sha(ht.ordered(request))
+            if key==reject_key:
+                raise ValueError("protocol-only terminal rejected response")
+            return reconstructed[key]
+
+        with tempfile.TemporaryDirectory() as temp:
+            tok=Path(temp)/"hosted-tokenizer";tok.mkdir()
+            pins={**q.IDENTITY["tokenizer_files"],"config.json":q.IDENTITY["config_sha256"]}
+            for name in pins:
+                (tok/name).touch() # IO boundary placeholder, never loaded as tokenizer data.
+            original_sha=sources.sha256
+            def artifact_sha(path):
+                path=Path(path)
+                return pins[path.name] if path.parent==tok else original_sha(path)
+            with patch.object(sources,"sha256",side_effect=artifact_sha), \
+                    patch.object(checkpoint_tokenizer,"tokenizer_identity",return_value={"tokenizer_sha256":q.IDENTITY["tokenizer_sha256"]}), \
+                    patch.object(checkpoint_tokenizer,"load_tokenizer",return_value=object()), \
+                    patch.object(ht,"ChatRenderer",return_value=object()), \
+                    patch.object(ht,"reconstruct",side_effect=reconstruct_stub):
+                geometry=ht.validate_receipts(temp,panel,pol,evidence)
+                self.assertEqual((geometry["hosted_receipt_count"],geometry["hosted_used_count"],
+                                  geometry["hosted_context_used_count"],geometry["hosted_visible_used_count"]),(2,2,1,1))
+                # Extra usable index is deliberately not claimed by the window; removing
+                # the completeness guard alone would accept both this and a terminal reject.
+                for why,invalid in (
+                    ("discarded usable",{**evidence,"records":rows+[extra]}),
+                    ("terminal rejected",{**evidence,"records":rows+[rejected]}),
+                    ("orphan used",{**evidence,"used":sorted(evidence["used"]+["f"*64])})):
+                    with self.subTest(why=why),self.assertRaisesRegex(ValueError,
+                            "^hosted context panel requires all successful receipts, no discarded attempts$"):
+                        ht.validate_receipts(temp,panel,pol,invalid)
+                for key,value in (("schema",ht.EVIDENCE_SCHEMA),("policy_sha256","f"*64),
+                                  ("set_sha256","different"),("records",{}),
+                                  ("used",evidence["used"]*2),("used",list(reversed(evidence["used"])))):
+                    with self.subTest(field=key),self.assertRaisesRegex(ValueError,"^hosted evidence identity differs$"):
+                        ht.validate_receipts(temp,panel,pol,{**evidence,key:value})
+
     def test_context_window_cannot_create_generated_rows_or_reuse_receipts(self):
         # Abstract protocol extents; not a fidelity panel/reference.
         pol = tool_context_policy()
@@ -1157,6 +1289,36 @@ class HostedContextProtocolTests(unittest.TestCase):
         extra_key="f"*64
         with self.assertRaisesRegex(ValueError,"^hosted context receipt missing conditioned window$"):
             ht.validate_window_receipts(panel,pol,{**idx,extra_key:idx[k1]},used+[extra_key])
+        # Coherent earlier visible receipt whose gen marks were dropped by a
+        # hypothetical history rewrite. The two-turn context route specifically
+        # forbids this shape, even though masks/digests and final turn still fit.
+        bad_idx=copy.deepcopy(idx)
+        prior_extent=ht._completion_extent(g0,g0,[],mode="full-native-completion")
+        prior_mask=["gen","ctx"]
+        pp,pg,_,pr,pr_raw,_=bad_idx[k0]
+        bad_idx[k0]=(pp,pg,prior_mask,pr,pr_raw,prior_extent)
+        bad=copy.deepcopy(panel)
+        bad["windows"][0]["provenance"]["turns"][0].update(
+            receipt_status="usable",generated_roles_sha256=ht.digest(prior_mask),reconstruction_extent=prior_extent)
+        with self.assertRaisesRegex(ValueError,"^hosted context receipt status differs$"):
+            ht.validate_window_receipts(bad,pol,bad_idx,used)
+        # Three distinct usable receipts: without the one-continuation shape
+        # guard the earlier two nonretained/ctx-only histories could pass.
+        req_extra=ht.resolved_request({**body(),"messages":[{"role":"user","content":"Third protocol case."}]},pol)
+        raw_extra=response();raw_extra["id"]="third"
+        rec_extra=record(req_extra,raw_extra,pol)
+        k_extra=rec_extra["request_sha256"]
+        p_extra,g_extra,m_extra=[8],[9],["gen"]
+        ex_extra=ht._completion_extent(g_extra,g_extra,[],mode="full-native-completion")
+        bad_idx[k_extra]=(p_extra,g_extra,m_extra,rec_extra,raw_extra,ex_extra)
+        t_extra={"request_sha256":k_extra,"raw_response_sha256":rec_extra["response_sha256"],
+                 "prompt_ids_sha256":ht.digest(p_extra),"generated_ids_sha256":ht.digest(g_extra),
+                 "generated_roles_sha256":ht.digest(m_extra),"prompt_tokens":1,"generated_tokens":1,
+                 "reconstruction_extent":ex_extra,"receipt_status":"usable"}
+        bad["windows"][0]["provenance"]["turns"].insert(1,t_extra)
+        bad["windows"][0]["provenance"]["scored_end_turn"]=3
+        with self.assertRaisesRegex(ValueError,"^hosted context window may contain at most one continuation$"):
+            ht.validate_window_receipts(bad,pol,bad_idx,used+[k_extra])
 
     @unittest.skipUnless(os.getenv("QWEN4_MOE_TEST_HOSTED_TOOL_REJECTED_RECEIPT") and os.getenv("QWEN4_MOE_TEST_SNAPSHOT"),
                          "actual private A01 diagnostic optional")

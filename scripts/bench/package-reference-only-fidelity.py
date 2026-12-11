@@ -491,6 +491,8 @@ def qwen_hosted_text_note(expected):
     length_note = ('For a proved cap-truncated reasoning-only response, only the exact visible prefix is retained; '
                    'the verified local historical-turn closure controls are excluded. '
                    if expected["hosted_usage_matching"] in (LENGTH_USAGE, CONTEXT_USAGE) else '')
+    # Sealed context evidence verifies only on its exact source/adapter tree;
+    # stray untracked fixture files change the inventory and fail closed.
     context_note = ('Structured tool turns are separately accounted context-only receipts; the provider-reported completion count '
                     'can differ from local envelope length, and local normalized envelopes are not attributed to provider tokens. '
                     'Only exact deterministic read-only public fixture results '
