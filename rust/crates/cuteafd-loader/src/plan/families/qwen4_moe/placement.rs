@@ -244,7 +244,8 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
     let context_for_refusal = shape.context_pin.unwrap_or_else(|| model.max_context());
     let result = (|| -> anyhow::Result<_> {
         model.resolve_live_core(&mut shape, opts.decode_graph_buckets, opts.qwen_exact_packing,
-            report.vision == crate::plan::MediaMode::Off, &expert, &core)?;
+            report.vision == crate::plan::MediaMode::Off, opts.qwen4_moe_drafter_snapshot.is_some(),
+            &expert, &core)?;
         use crate::families::qwen4::draft_prefix::{ParsedDrafter, WarmAdmission, WarmMarkRule};
         use crate::placement::families::qwen4::moe_plan::MoeDrafter;
         // One validated descriptor serves program selection and owner geometry.
