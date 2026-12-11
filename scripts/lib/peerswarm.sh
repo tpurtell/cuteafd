@@ -129,11 +129,16 @@ def is_inside_peers_dir(start, state_dir):
     return start != peers_dir and start.is_relative_to(peers_dir)
 
 
-def owner_root_for_state_dir(resolved_state):
-    for anc in resolved_state.parents:
-        anc_pair = read_state_dirs(anc)
-        if anc_pair is not None and anc_pair[1] == resolved_state:
-            return anc.resolve()
+def owner_root_for_state_dir(logical_state, resolved_state):
+    seen = set()
+    for base in (logical_state, resolved_state):
+        for anc in base.parents:
+            if anc in seen:
+                continue
+            seen.add(anc)
+            anc_pair = read_state_dirs(anc)
+            if anc_pair is not None and anc_pair[1] == resolved_state:
+                return anc.resolve()
     return None
 
 
@@ -152,7 +157,7 @@ def find_enclosing_workspace(start):
         if (resolved_probe / "work" / "peerswarm.db").is_file() and (
             is_inside_peers_dir(start, probe) or is_inside_peers_dir(start, resolved_probe)
         ):
-            return owner_root_for_state_dir(resolved_probe), resolved_probe
+            return owner_root_for_state_dir(probe, resolved_probe), resolved_probe
 
         state_pair = read_state_dirs(probe)
         if state_pair is not None:
@@ -204,7 +209,7 @@ def find_workspace(workdir_path):
             # so resolution never depends on the caller's working directory.
             return None, None
         if ps_root is None:
-            ps_root = owner_root_for_state_dir(state_dir)
+            ps_root = owner_root_for_state_dir(state_path, state_dir)
         return ps_root, state_dir
     if ps_root is not None:
         state_pair = read_state_dirs(ps_root)
