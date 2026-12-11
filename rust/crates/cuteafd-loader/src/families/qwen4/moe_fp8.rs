@@ -1,5 +1,6 @@
-//! Header-only inventory of the official Qwen4-35B-A3B-FP8 publication.
-//! The native program registry and placement solver admit serving separately.
+//! Header-only inventories of the Qwen4-35B-A3B publications: the official FP8 release
+//! and the MC EXL3 quants (BF16 original core, K4 routed experts; #610). The native
+//! program registry and placement solver admit serving separately.
 use super::config::{Qwen4Architecture, Qwen4Attention, Qwen4Config};
 use super::NgramHasher;
 use crate::plan::checkpoint::{Checkpoint, ModuleNumerics};
@@ -41,6 +42,16 @@ pub struct SourceBytes {
     pub vision: u64,
 }
 
+/// The routed-expert storage a Qwen4-35B-A3B `config.json` declares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Publication {
+    /// The official release: per-expert E4M3 with FP32 128x128 scales (`qwen4moe:fp8`).
+    Fp8,
+    /// An MCQ MC checkpoint (`quant_method: exl3`): EXL3 routed experts beside a BF16
+    /// original core (`cuteafd-mc.json` selects the core view).
+    Exl3,
+}
+
 #[derive(Debug)]
 pub struct Qwen4MoeFp8 {
     pub geometry: Qwen4Config,
@@ -71,7 +82,7 @@ impl Qwen4MoeFp8 {
     /// admission, even when the other (non-PLE) headers have not been opened.
     pub(crate) fn mapped_ple_headers(checkpoint: &Checkpoint, cfg: &Qwen4Config)
         -> Result<crate::formats::mapped_preload::MappedPlacement, InventoryError> {
-        let mut headers = Headers { checkpoint, consumed: BTreeSet::new(), excluded: BTreeSet::new() };
+        let mut headers = Headers { checkpoint, consumed: BTreeSet::new(), excluded: None, routed: Publication::Fp8 };
         let (_, payload, _) = headers.ple_table(cfg)?;
         Ok(mapped_ple_placement(payload))
     }
@@ -80,9 +91,16 @@ impl Qwen4MoeFp8 {
         Self::from_checkpoint(&Checkpoint::open_complete_headers(snapshot)?)
     }
 
-    /// The publication's configuration alone: target, MTP, PLE, vision and storage
-    /// geometry, without reading any tensor header.
+    /// The configuration alone (target, MTP, PLE, vision geometry and a supported
+    /// [`Publication`]), without reading any tensor header.
     pub fn configuration(config: &serde_json::Value) -> Result<Qwen4Config, InventoryError> {
+        let cfg = Self::geometry(config)?;
+        Self::publication(config)?;
+        Ok(cfg)
+    }
+
+    /// Target, MTP, PLE and vision geometry shared by every Qwen4-35B-A3B publication.
+    pub fn geometry(config: &serde_json::Value) -> Result<Qwen4Config, InventoryError> {
         use InventoryError::Config;
         let cfg = Qwen4Config::from_moe_hf(config).map_err(|e| Config(e.to_string()))?;
         let text = config.get("text_config").filter(|value| value.is_object()).unwrap_or(config);
@@ -158,21 +176,42 @@ impl Qwen4MoeFp8 {
         {
             return Err(Config("bundled vision tower geometry".into()));
         }
-        if quant["quant_method"] != "fp8"
-            || quant["activation_scheme"] != "dynamic"
-            || quant["weight_block_size"] != serde_json::json!([128, 128])
-            || quant["act_per_tensor"] != false
-            || quant["weight_per_tensor"] != false
-            || quant["modules_to_convert"] != serde_json::json!(["ple.ple_embedding.ngram_embedding"])
-        {
-            return Err(Config("expected dynamic block FP8 [128,128] and per-tensor PLE embedding".into()));
-        }
         Ok(cfg)
+    }
+
+    /// The routed-expert storage `quantization_config` declares: the official dynamic block
+    /// FP8 release, or an MC EXL3 checkpoint (MCG, MUL1 or FITQ codebook).
+    pub fn publication(config: &serde_json::Value) -> Result<Publication, InventoryError> {
+        let quant = &config["quantization_config"];
+        match quant["quant_method"].as_str() {
+            Some("fp8") => {
+                if quant["activation_scheme"] != "dynamic"
+                    || quant["weight_block_size"] != serde_json::json!([128, 128])
+                    || quant["act_per_tensor"] != false
+                    || quant["weight_per_tensor"] != false
+                    || quant["modules_to_convert"] != serde_json::json!(["ple.ple_embedding.ngram_embedding"])
+                {
+                    return Err(InventoryError::Config(
+                        "expected dynamic block FP8 [128,128] and per-tensor PLE embedding".into()));
+                }
+                Ok(Publication::Fp8)
+            }
+            Some("exl3") => match quant.get("codebook").map(serde_json::Value::as_str) {
+                None | Some(Some("mcg" | "mul1" | "fitq")) => Ok(Publication::Exl3),
+                Some(other) => Err(InventoryError::Config(format!("unsupported MC EXL3 codebook {other:?}"))),
+            },
+            other => Err(InventoryError::Config(format!(
+                "quant_method {other:?}: expected the official dynamic block FP8 publication or an MC EXL3 \
+                 checkpoint (quant_method exl3)"))),
+        }
     }
 
     pub(crate) fn from_checkpoint(checkpoint: &Checkpoint) -> Result<Self, InventoryError> {
         use InventoryError::Config;
-        let cfg = Self::configuration(&checkpoint.config)?;
+        let cfg = Self::geometry(&checkpoint.config)?;
+        if Self::publication(&checkpoint.config)? != Publication::Fp8 {
+            return Err(Config("an MC EXL3 checkpoint is not the official FP8 publication (Qwen4MoeMc reads it)".into()));
+        }
         let quant = &checkpoint.config["quantization_config"];
         // Every recognized name is consumed once. This also rejects additional storage on
         // a projection (e.g. an alternate scale), including entries on missing shards.
@@ -184,32 +223,98 @@ impl Qwen4MoeFp8 {
             let module = module.as_str().ok_or_else(|| Config("non-string modules_to_not_convert entry".into()))?;
             excluded.insert(module);
         }
+        let mut headers = Headers { checkpoint, consumed: BTreeSet::new(), excluded: Some(excluded), routed: Publication::Fp8 };
+        let (bytes, ple_table_rows, ple_table_bytes) = headers.publication(&cfg)?;
+        const PUBLICATION_TENSORS: usize = 64_361;
+        if checkpoint.tensors.len() != PUBLICATION_TENSORS {
+            return Err(InventoryError::Count { expected: PUBLICATION_TENSORS, actual: checkpoint.tensors.len() });
+        }
+        if let Some(module) = headers.excluded.as_ref().and_then(|excluded| excluded.first()) {
+            return Err(Config(format!("modules_to_not_convert names an unexpected module {module}")));
+        }
+        Ok(Self { geometry: cfg, routed_numerics: ModuleNumerics::W8A8, source_bytes: bytes, ple_table_rows, ple_table_bytes })
+    }
+}
+
+/// Header-only inventory of one MC EXL3 core view of a Qwen4-35B-A3B MCQ quant (#610):
+/// the BF16 original core and every non-expert tensor exactly as the official publication
+/// stores them (the PLE table as 128 unscaled E4M3 shards with one BF16 scale, the only
+/// layout `qwen4moe_ple_fp8` reads), plus K4 EXL3 routed experts per expert and projection
+/// (`model.language_model.layers.{L}.mlp.experts.{E}.{gate,up,down}_proj.*`). The routed
+/// trellis storage itself is validated by the expert catalog; the native MTP layer's own
+/// routed experts are inventoried but not run (#610 follow-up).
+#[derive(Debug)]
+pub struct Qwen4MoeMc {
+    pub geometry: Qwen4Config,
+    pub source_bytes: SourceBytes,
+    pub ple_table_rows: usize,
+    /// Header-validated stored rows, excluding the layer-owned BF16 scale.
+    pub ple_table_bytes: u64,
+}
+
+impl Qwen4MoeMc {
+    pub fn mapped_placement(&self) -> crate::formats::mapped_preload::MappedPlacement {
+        mapped_ple_placement(self.ple_table_bytes)
+    }
+
+    /// The selected view's indexed headers. Compact views carry trellis core tensors the
+    /// BF16 coordinator programs cannot run: they are refused until compact Qwen4 MoE cores
+    /// execute (#610 milestone 2).
+    pub fn from_checkpoint(checkpoint: &Checkpoint) -> Result<Self, InventoryError> {
+        use InventoryError::Config;
+        let cfg = Qwen4MoeFp8::geometry(&checkpoint.config)?;
+        if Qwen4MoeFp8::publication(&checkpoint.config)? != Publication::Exl3 {
+            return Err(Config("expected an MC EXL3 checkpoint (quant_method exl3)".into()));
+        }
+        if let Some(view) = checkpoint.view.as_ref().filter(|view| view.mode() != crate::plan::checkpoint::CoreView::Original) {
+            return Err(Config(format!("CORE_VIEW={} is not executed for Qwen4 MoE yet; serve CORE_VIEW=original",
+                view.mode())));
+        }
+        let mut headers = Headers { checkpoint, consumed: BTreeSet::new(), excluded: None, routed: Publication::Exl3 };
+        let (bytes, ple_table_rows, ple_table_bytes) = headers.publication(&cfg)?;
+        Ok(Self { geometry: cfg, source_bytes: bytes, ple_table_rows, ple_table_bytes })
+    }
+}
+
+struct Headers<'a> {
+    checkpoint: &'a Checkpoint,
+    consumed: BTreeSet<&'a str>,
+    /// The FP8 release's `modules_to_not_convert`: every BF16 matrix must be listed once.
+    /// MC checkpoints carry no such list.
+    excluded: Option<BTreeSet<&'a str>>,
+    routed: Publication,
+}
+
+impl Headers<'_> {
+    /// Every tensor of the publication: core, MTP, PLE, vision and routed experts, each
+    /// consumed exactly once. Returns the source bytes, PLE table rows and table bytes.
+    fn publication(&mut self, cfg: &Qwen4Config) -> Result<(SourceBytes, usize, u64), InventoryError> {
+        let checkpoint = self.checkpoint;
         for tensor in &checkpoint.tensors {
             if !checkpoint.weight_map.is_empty() && checkpoint.weight_map.get(&tensor.meta.name) != Some(&tensor.shard)
             {
                 return Err(InventoryError::Unexpected(tensor.meta.name.clone()));
             }
         }
-        let mut headers = Headers { checkpoint, consumed: BTreeSet::new(), excluded };
         let mut bytes = SourceBytes::default();
         let h = cfg.hidden;
         let hc = cfg.hc_width();
         for name in ["lm_head.weight", "model.language_model.embed_tokens.weight"] {
-            bytes.target += headers.check(name, DType::Bf16, &[cfg.vocab_size, h])?;
+            bytes.target += self.check(name, DType::Bf16, &[cfg.vocab_size, h])?;
         }
         for (root, count, core, experts) in [
             ("model.language_model", cfg.layers, &mut bytes.target, &mut bytes.target_experts),
             ("mtp", cfg.mtp_layers, &mut bytes.mtp, &mut bytes.mtp_experts),
         ] {
-            *core += headers.mixer(&format!("{root}.hyper_connection_mixer"), &cfg, false)?;
+            *core += self.mixer(&format!("{root}.hyper_connection_mixer"), cfg, false)?;
             for layer in 0..count {
                 let stem = format!("{root}.layers.{layer}");
                 let full = root == "mtp" || cfg.attention[layer] == Qwen4Attention::Full;
-                *core += headers.layer(&stem, &cfg, full)?;
-                *experts += headers.experts(&stem, &cfg)?;
+                *core += self.layer(&stem, cfg, full)?;
+                *experts += self.experts(&stem, cfg, root == "mtp")?;
             }
         }
-        bytes.mtp += headers.bf16(
+        bytes.mtp += self.bf16(
             "mtp",
             &[
                 ("fc_embedding.weight", &[h, h]),
@@ -219,7 +324,7 @@ impl Qwen4MoeFp8 {
             ],
         )?;
         let ple = format!("model.language_model.layers.{}.ple", cfg.ple_layers[0]);
-        bytes.target += headers.bf16(
+        bytes.target += self.bf16(
             &ple,
             &[
                 ("conv1d.weight", &[hc, 1, cfg.ple_conv]),
@@ -236,35 +341,20 @@ impl Qwen4MoeFp8 {
             ("ngram_heads_offsets", cfg.ple_rows()),
             ("ngram_heads_vocab_sizes", cfg.ple_rows()),
         ] {
-            bytes.target += headers.check(&format!("{emb}.{name}"), DType::I64, &[size])?;
+            bytes.target += self.check(&format!("{emb}.{name}"), DType::I64, &[size])?;
         }
-        let (ple_table_rows, ple_table_bytes, ple_scale_bytes) = headers.ple_table(&cfg)?;
+        let (ple_table_rows, ple_table_bytes, ple_scale_bytes) = self.ple_table(cfg)?;
         bytes.ple_table_and_scale = ple_table_bytes + ple_scale_bytes;
-        bytes.vision = headers.vision(h)?;
+        bytes.vision = self.vision(h)?;
         let names = checkpoint.weight_map.keys().chain(checkpoint.tensors.iter().map(|t| &t.meta.name));
         for name in names {
-            if !headers.consumed.contains(name.as_str()) {
+            if !self.consumed.contains(name.as_str()) {
                 return Err(InventoryError::Unexpected(name.clone()));
             }
         }
-        const PUBLICATION_TENSORS: usize = 64_361;
-        if checkpoint.tensors.len() != PUBLICATION_TENSORS {
-            return Err(InventoryError::Count { expected: PUBLICATION_TENSORS, actual: checkpoint.tensors.len() });
-        }
-        if let Some(module) = headers.excluded.first() {
-            return Err(Config(format!("modules_to_not_convert names an unexpected module {module}")));
-        }
-        Ok(Self { geometry: cfg, routed_numerics: ModuleNumerics::W8A8, source_bytes: bytes, ple_table_rows, ple_table_bytes })
+        Ok((bytes, ple_table_rows, ple_table_bytes))
     }
-}
 
-struct Headers<'a> {
-    checkpoint: &'a Checkpoint,
-    consumed: BTreeSet<&'a str>,
-    excluded: BTreeSet<&'a str>,
-}
-
-impl Headers<'_> {
     /// Check the one logical PLE table, including padding and its exact scalar
     /// geometry. Reject extra/duplicate operands instead of introducing a
     /// second logical table in the generic shard/suffix census.
@@ -328,9 +418,9 @@ impl Headers<'_> {
         if t.byte_length != expected {
             return Err(InventoryError::Extent { name: name.into(), expected, actual: t.byte_length });
         }
-        if dtype == DType::Bf16 && shape.len() >= 2 {
+        if let Some(excluded) = self.excluded.as_mut().filter(|_| dtype == DType::Bf16 && shape.len() >= 2) {
             let module = name.strip_suffix(".weight").unwrap_or(name);
-            if !self.excluded.remove(module) {
+            if !excluded.remove(module) {
                 return Err(InventoryError::Config(format!(
                     "BF16 module {module} missing from modules_to_not_convert"
                 )));
@@ -417,7 +507,15 @@ impl Headers<'_> {
         Ok(bytes)
     }
 
-    fn experts(&mut self, root: &str, cfg: &Qwen4Config) -> Result<u64, InventoryError> {
+    fn experts(&mut self, root: &str, cfg: &Qwen4Config, mtp: bool) -> Result<u64, InventoryError> {
+        match self.routed {
+            Publication::Fp8 => self.fp8_experts(root, cfg),
+            Publication::Exl3 if mtp => Ok(self.consume_prefix(&format!("{root}.mlp.experts."))),
+            Publication::Exl3 => self.exl3_experts(root, cfg),
+        }
+    }
+
+    fn fp8_experts(&mut self, root: &str, cfg: &Qwen4Config) -> Result<u64, InventoryError> {
         // The validated publication dimensions (2048, 512) are exact multiples of the scale block.
         let (h, i) = (cfg.hidden, cfg.moe_intermediate);
         let mut bytes = 0;
@@ -429,6 +527,50 @@ impl Headers<'_> {
             }
         }
         Ok(bytes)
+    }
+
+    /// Every expert's gate/up/down projection is one EXL3 module (its `.trellis` plus the
+    /// codebook's companions, validated by the expert catalog); nothing else sits under the
+    /// layer's routed experts.
+    fn exl3_experts(&mut self, root: &str, cfg: &Qwen4Config) -> Result<u64, InventoryError> {
+        let mut bytes = 0;
+        for expert in 0..cfg.experts {
+            for proj in ["gate", "up", "down"] {
+                let stem = format!("{root}.mlp.experts.{expert}.{proj}_proj");
+                let trellis = format!("{stem}.trellis");
+                if self.checkpoint.header(&trellis).is_none() {
+                    return Err(InventoryError::Missing(trellis));
+                }
+                for suffix in crate::formats::exl3_storage::EXL3_SUFFIXES {
+                    if let Some(t) = self.checkpoint.header(&format!("{stem}.{suffix}")) {
+                        bytes += t.byte_length;
+                        self.consumed.insert(&t.name);
+                    }
+                }
+            }
+        }
+        let prefix = format!("{root}.mlp.experts.");
+        let checkpoint = self.checkpoint;
+        if let Some(name) = checkpoint.weight_map.keys().chain(checkpoint.tensors.iter().map(|t| &t.meta.name))
+            .find(|name| name.starts_with(&prefix) && !self.consumed.contains(name.as_str())) {
+            return Err(InventoryError::Unexpected(name.clone()));
+        }
+        Ok(bytes)
+    }
+
+    /// Consume every header under `prefix` (the MTP layer's routed experts, not run).
+    fn consume_prefix(&mut self, prefix: &str) -> u64 {
+        let checkpoint = self.checkpoint;
+        let mut bytes = 0;
+        for t in &checkpoint.tensors {
+            if t.meta.name.starts_with(prefix) && self.consumed.insert(&t.meta.name) {
+                bytes += t.meta.byte_length;
+            }
+        }
+        for name in checkpoint.weight_map.keys().filter(|name| name.starts_with(prefix)) {
+            self.consumed.insert(name);
+        }
+        bytes
     }
 
     fn vision(&mut self, h: usize) -> Result<u64, InventoryError> {
