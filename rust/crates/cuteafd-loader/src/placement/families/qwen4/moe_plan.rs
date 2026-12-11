@@ -543,6 +543,7 @@ fn apply_live_core_resolution(
             BucketReason::HostEmbedding => "Qwen4 MoE host embedding has no qualified live graph owner",
             BucketReason::BmsUnqualified => "Qwen BMS live decode is unqualified",
             BucketReason::PrefillPackingNotExact => "Qwen4 MoE B15 live decode requires exact prefill packing",
+            BucketReason::Ineligible => "Qwen4 MoE B15 live buckets require the measured target without an external drafter",
             BucketReason::UnsupportedShape => "Qwen4 MoE decode-graph working set is uncalibrated (T1): unsupported shape",
             BucketReason::UnmeasuredSelection => "Qwen4 MoE decode-graph working set is uncalibrated (T1): selected objects differ",
             BucketReason::CheckpointMismatch => "Qwen4 MoE decode-graph working set is uncalibrated (T1): checkpoint differs",
@@ -578,18 +579,19 @@ impl Model {
         mode: crate::serving_capacity::decode_graph_buckets::BucketsMode,
         exact_packing: bool,
         vision_off: bool,
+        has_external_drafter: bool,
         expert: &ExpertPrograms,
         core: &CorePrograms,
     ) -> Result<crate::serving_capacity::decode_graph_buckets::BucketReason> {
-        use crate::serving_capacity::decode_graph_buckets::{BucketReason, BucketsMode};
+        use crate::serving_capacity::decode_graph_buckets::BucketReason;
         use crate::serving_capacity::qwen_graphs::{qwen4_moe_b15_resolve_reserve, qwen4_moe_live_resolve_reserve};
         let b15 = self.b15_graph_shape(shape);
         apply_live_core_resolution(
             shape, mode, exact_packing, vision_off, core.live,
             |candidate| {
                 if b15 {
-                    if mode == BucketsMode::Auto { return Ok(BucketReason::FamilyUnqualified); }
                     if !exact_packing { return Ok(BucketReason::PrefillPackingNotExact); }
+                    if has_external_drafter { return Ok(BucketReason::Ineligible); }
                     self.b15_graph_selection(candidate, expert, core)
                 } else {
                     self.measured_live_reason(candidate, expert, core)
@@ -3570,19 +3572,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn qwen4_moe_b15_live_requires_explicit_measured_launch() -> Result<()> {
+    fn qwen4_moe_b15_live_requires_measured_launch() -> Result<()> {
         use crate::serving_capacity::decode_graph_buckets::{BucketReason, BucketsMode};
         let (_dir, expert, core, model) = fixture()?;
         let live_core = core.with_live_and_bms_exports();
         let mut shape = b15_shape();
         for (mode, packing, vision_off, reason) in [
             (BucketsMode::Off, true, true, BucketReason::ExplicitOff),
-            (BucketsMode::Auto, true, true, BucketReason::FamilyUnqualified),
+            (BucketsMode::Auto, true, true, BucketReason::UnmeasuredSelection),
             (BucketsMode::Auto, false, true, BucketReason::PrefillPackingNotExact),
             (BucketsMode::Auto, true, false, BucketReason::VisionNotOff),
         ] {
             shape.live_core = true;
-            assert_eq!(model.resolve_live_core(&mut shape, mode, packing, vision_off, &expert, &live_core)?, reason);
+            assert_eq!(model.resolve_live_core(&mut shape, mode, packing, vision_off, false, &expert, &live_core)?, reason);
             assert!(!shape.live_core);
         }
         for (kit, packing, vision_off, detail) in [
@@ -3591,7 +3593,7 @@ pub(crate) mod tests {
             (&live_core, true, false, "requires explicit vision off"),
             (&live_core, true, true, "selected objects differ"),
         ] {
-            let err = model.resolve_live_core(&mut shape, BucketsMode::On, packing, vision_off, &expert, kit)
+            let err = model.resolve_live_core(&mut shape, BucketsMode::On, packing, vision_off, false, &expert, kit)
                 .unwrap_err();
             assert!(err.to_string().contains(detail), "{err:#}");
             assert!(!shape.live_core);
@@ -3660,10 +3662,10 @@ pub(crate) mod tests {
 
         for (mode, reason, live, soft, headroom, hard) in [
             (BucketsMode::Off, BucketReason::ExplicitOff, false, 170, 16, 186),
-            (BucketsMode::Auto, BucketReason::FamilyUnqualified, false, 170, 16, 186),
+            (BucketsMode::Auto, BucketReason::Qualified, true, 114, 8, 122),
             (BucketsMode::On, BucketReason::Qualified, true, 114, 8, 122),
         ] {
-            assert_eq!(model.resolve_live_core(&mut shape, mode, true, true, &expert, &core)?, reason);
+            assert_eq!(model.resolve_live_core(&mut shape, mode, true, true, false, &expert, &core)?, reason);
             assert_eq!(shape.live_core, live);
             let budgets = sampled_budgets(&shape);
             let forecast = recipe(&model, &shape, forecast_budgets(&budgets), &expert, &core)?;
@@ -3679,9 +3681,30 @@ pub(crate) mod tests {
                 assert!(err.to_string().contains("without an external drafter"), "{err:#}");
             }
         }
-        assert!(model.resolve_live_core(&mut shape, BucketsMode::On, false, true, &expert, &core).is_err());
+        let err = model.resolve_live_core(&mut shape, BucketsMode::On, true, true, true, &expert, &core).unwrap_err();
+        assert!(err.to_string().contains("without an external drafter"), "{err:#}");
+        assert_eq!(
+            model.resolve_live_core(&mut shape, BucketsMode::Auto, true, true, true, &expert, &core)?,
+            BucketReason::Ineligible,
+        );
+        assert!(!shape.live_core);
+        let budgets = sampled_budgets(&shape);
+        let drafter = b15_test_drafter(&model, &shape)?;
+        let forecast = recipe(&model, &shape, forecast_budgets(&budgets), &expert, &core)?
+            .with_drafter(drafter.clone())?;
+        let runtime = recipe(&model, &shape, budgets, &expert, &core)?.with_drafter(drafter)?;
+        let reserves = runtime.execution(&runtime.admit()?)?.graph_reserves;
+        assert_eq!(forecast.execution(&forecast.forecast()?)?.graph_reserves, reserves);
+        assert_eq!(reserves[0].bytes, crate::serving_capacity::qwen_graphs::
+            qwen4_moe_resolve_reserve(QwenGraphShapeKey::Single0Spark, 0)?.bytes);
+        assert!(model.resolve_live_core(&mut shape, BucketsMode::On, false, true, false, &expert, &core).is_err());
         shape.pool_pin = Some(65_792);
-        assert!(model.resolve_live_core(&mut shape, BucketsMode::On, true, true, &expert, &core).is_err());
+        assert_eq!(
+            model.resolve_live_core(&mut shape, BucketsMode::Auto, true, true, false, &expert, &core)?,
+            BucketReason::UnsupportedShape,
+        );
+        assert!(!shape.live_core);
+        assert!(model.resolve_live_core(&mut shape, BucketsMode::On, true, true, false, &expert, &core).is_err());
         Ok(())
     }
 
@@ -3788,9 +3811,9 @@ pub(crate) mod tests {
         s.graphs = true;
         assert!(require_qualified_embedding(s.embedding_home).is_err());
         assert!(require_qualified_embedding(EmbeddingHome::Device(0)).is_ok());
-        model.resolve_live_core(&mut s, BucketsMode::Auto, true, true, &expert, &core)?;
+        model.resolve_live_core(&mut s, BucketsMode::Auto, true, true, false, &expert, &core)?;
         assert!(!s.live_core);
-        assert!(model.resolve_live_core(&mut s, BucketsMode::On, true, true, &expert, &core).is_err());
+        assert!(model.resolve_live_core(&mut s, BucketsMode::On, true, true, false, &expert, &core).is_err());
         s.live_core = true;
         assert!(recipe(&model, &s, sampled_budgets(&s), &expert, &core).is_err());
         s.live_core = false;
@@ -3830,7 +3853,7 @@ pub(crate) mod tests {
         let mut s = text(1, 0, Some(40), false, 128, 1, GqaRowServingLayout::Fp8);
         s.graphs = true;
         use crate::serving_capacity::decode_graph_buckets::BucketsMode;
-        model.resolve_live_core(&mut s, BucketsMode::Auto, true, true, &expert, &core)?;
+        model.resolve_live_core(&mut s, BucketsMode::Auto, true, true, false, &expert, &core)?;
         assert!(!s.live_core);
         let exact = model.selected_programs(&s, &expert, &core, 0)?;
         assert!(exact.names.iter().all(|name| !name.ends_with("_live")));
@@ -3852,10 +3875,10 @@ pub(crate) mod tests {
             (M::Auto, true, false, R::VisionNotOff),
             (M::Auto, true, true, R::MissingLiveExports),
         ] {
-            assert_eq!(model.resolve_live_core(&mut shape, mode, packing, vision, &expert, &core)?, expected);
+            assert_eq!(model.resolve_live_core(&mut shape, mode, packing, vision, false, &expert, &core)?, expected);
             assert!(!shape.live_core);
         }
-        assert!(model.resolve_live_core(&mut shape, M::On, true, true, &expert, &core).is_err());
+        assert!(model.resolve_live_core(&mut shape, M::On, true, true, false, &expert, &core).is_err());
         // Deterministic pure reserve inputs: no process-env mutation, no fabricated
         // physical census. Only a qualified predicate checks the live reserve.
         let decide = |reason, bytes| live_core_reason(&shape, M::Auto, true, true, true,
@@ -3871,11 +3894,11 @@ pub(crate) mod tests {
         // ALL is the default legacy layout set, not the opt-in BMS layouts.
         for layout in [GqaRowServingLayout::I4m, GqaRowServingLayout::I8I4m] {
             shape.kv_format = layout;
-            assert_eq!(model.resolve_live_core(&mut shape, M::Auto, true, true, &expert, &core)?, R::BmsUnqualified);
-            assert!(model.resolve_live_core(&mut shape, M::On, true, true, &expert, &core).is_err());
+            assert_eq!(model.resolve_live_core(&mut shape, M::Auto, true, true, false, &expert, &core)?, R::BmsUnqualified);
+            assert!(model.resolve_live_core(&mut shape, M::On, true, true, false, &expert, &core).is_err());
         }
         shape.graphs = false;
-        assert_eq!(model.resolve_live_core(&mut shape, M::Auto, true, true, &expert, &core)?, R::GraphsDisabled);
+        assert_eq!(model.resolve_live_core(&mut shape, M::Auto, true, true, false, &expert, &core)?, R::GraphsDisabled);
         Ok(())
     }
 
@@ -3961,14 +3984,14 @@ pub(crate) mod tests {
                     (BucketsMode::Auto, false, false), (BucketsMode::Off, true, false),
                 ] {
                     let mut shape = s.clone();
-                    model.resolve_live_core(&mut shape, mode, exact_packing, true, &expert, &core)?;
+                    model.resolve_live_core(&mut shape, mode, exact_packing, true, false, &expert, &core)?;
                     assert_eq!(shape.live_core, expected);
-                    model.resolve_live_core(&mut shape, BucketsMode::Auto, true, false, &expert, &core)?;
+                    model.resolve_live_core(&mut shape, BucketsMode::Auto, true, false, false, &expert, &core)?;
                     assert!(!shape.live_core, "an Auto encoder must not change the exact owner on Off fallback");
-                    assert!(model.resolve_live_core(&mut shape, BucketsMode::On, true, false, &expert, &core).is_err());
+                    assert!(model.resolve_live_core(&mut shape, BucketsMode::On, true, false, false, &expert, &core).is_err());
                 }
                 let mut requested_on = s.clone();
-                assert_eq!(model.resolve_live_core(&mut requested_on, BucketsMode::On, true, true, &expert, &core).is_ok(), measured);
+                assert_eq!(model.resolve_live_core(&mut requested_on, BucketsMode::On, true, true, false, &expert, &core).is_ok(), measured);
                 let budgets = sampled_budgets(&s);
                 let forecast = QwenMoe::new(&model, &s, forecast_budgets(&budgets), &expert, &core, code.clone(), BlasHead::TensorLt)?;
                 let recipe = QwenMoe::new(&model, &s, budgets, &expert, &core, code, BlasHead::TensorLt)?;
@@ -6273,9 +6296,9 @@ pub(crate) mod tests {
                 let mut resolved_shape = s.clone();
                 // DECODE_GRAPH_BUCKETS=auto keeps BMS exact-row even on an 88-program live kit;
                 // explicit DECODE_GRAPH_BUCKETS=on refuses BMS fail-closed.
-                model.resolve_live_core(&mut resolved_shape, BucketsMode::Auto, true, true, &expert, kit_core)?;
+                model.resolve_live_core(&mut resolved_shape, BucketsMode::Auto, true, true, false, &expert, kit_core)?;
                 assert!(!resolved_shape.live_core, "{label} {layout}: auto must keep BMS exact-row");
-                assert!(model.resolve_live_core(&mut resolved_shape, BucketsMode::On, true, true, &expert, kit_core).is_err());
+                assert!(model.resolve_live_core(&mut resolved_shape, BucketsMode::On, true, true, false, &expert, kit_core).is_err());
 
                 let solved = recipe(&model, &resolved_shape, sampled_budgets(&resolved_shape), &expert, kit_core)?.admit()?;
                 for owner in [
