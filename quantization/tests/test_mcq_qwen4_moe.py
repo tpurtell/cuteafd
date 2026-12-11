@@ -335,7 +335,8 @@ else:
                 for record, ids in zip(inputs, rows, strict=True):
                     hidden, ids = record["hidden"], ids.reshape(1, -1)
                     vendor = layer.block(hidden, ple_input_ids=ids, **adapter._inputs(layer, hidden))
-                    seen = adapter._record(layer, hidden, ids)
+                    with adapter._recorder(layer) as record:
+                        seen = record(hidden, ids)
                     assert seen["x"].shape == hidden.shape[:2] + (tiny.WIDTH,)
                     mlp = layer.block.mlp
                     flat = seen["normalized"].reshape(-1, tiny.WIDTH)
@@ -358,7 +359,8 @@ else:
         adapter = qwen4_moe.Adapter(sourcing.SnapshotSource(snapshot), rows, core_widths=())
         layer = _built(adapter, "layer-01", tmp_path / "layer")
         with torch.inference_mode():
-            seen = adapter._record(layer, with_core["layer-00"][0]["hidden"], rows[0].reshape(1, -1))
+            with adapter._recorder(layer) as record:
+                seen = record(with_core["layer-00"][0]["hidden"], rows[0].reshape(1, -1))
         assert seen.keys() == {"attention", "normalized"}
 
     def test_gathered_ple_rows_look_up_what_the_full_table_does(adapter, snapshot, tmp_path):
