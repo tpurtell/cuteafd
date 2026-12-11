@@ -6530,3 +6530,630 @@ def test_format_human_report_rechecked_non_verbose_not_spammed():
     verbose_out = mh.format_human_report(report, verbose=True)
     kept_lines = [line for line in verbose_out.splitlines() if '[KEPT]' in line]
     assert len(kept_lines) == 4, verbose_out
+
+
+def _write_proc_status(
+    pdir: Path,
+    *,
+    ruid: int,
+    euid: int,
+    suid: int | None = None,
+    fsuid: int | None = None,
+    cap_prm: str = '0000000000000000',
+    ppid: int = 1,
+) -> None:
+    s_uid = euid if suid is None else suid
+    fs_uid = euid if fsuid is None else fsuid
+    (pdir / 'status').write_text(
+        f'Name:\t{(pdir / "comm").read_text(encoding="utf-8").strip()}\n'
+        f'State:\tS (sleeping)\n'
+        f'PPid:\t{ppid}\n'
+        f'Uid:\t{ruid}\t{euid}\t{s_uid}\t{fs_uid}\n'
+        f'CapPrm:\t{cap_prm}\n',
+        encoding='utf-8',
+    )
+
+
+def _restore_fake_proc_perms(entries: list[Path]) -> None:
+    for pdir in entries:
+        for child, mode in ((pdir / 'environ', 0o600), (pdir / 'fd', 0o700)):
+            if child.exists():
+                try:
+                    os.chmod(child, mode)
+                except OSError:
+                    pass
+
+
+def test_nondumpable_sshd_handshake_settle_root_parent_and_spoof_fail_closed(tmp_path, monkeypatch):
+    """#585 regression: handle OpenSSH mid-handshake/teardown `sshd` (`setproctitle` race and
+    root-parented privsep workers) cleanly in both `_scan_processes_detailed` and `_proc_check_target`,
+    while keeping user-parented spoofed `comm='sshd'` strictly fail-closed."""
+    if os.geteuid() == 0:
+        pytest.skip('0o000 unreadable proc permissions require non-root euid')
+
+    cache_root = tmp_path / 'caches'
+    target_dir = cache_root / 'builds/wip-idle'
+    target_dir.mkdir(parents=True)
+    my_uid = os.getuid()
+    created: list[Path] = []
+    try:
+        # 1. Mid-handshake setproctitle race: stale cmdline on probe 1 -> `sshd: tj@notty` after 10ms settle.
+        for label, runner in (
+            ('scan', lambda pr: _REAL_SCAN_PROCESSES_DETAILED(cache_root, proc_root=pr)[2]),
+            ('target', lambda pr: _REAL_PROC_CHECK_TARGET(target_dir, cache_root=cache_root, proc_root=pr)[1]),
+        ):
+            proc_race = tmp_path / f'proc_sshd_race_{label}'
+            p_race = _make_fake_proc_entry(
+                proc_race, 40101,
+                comm='sshd', cmdline=b'sshd: /usr/sbin/sshd -D\x00',
+                ppid=1, unreadable=True,
+            )
+            _write_proc_status(p_race, ruid=my_uid, euid=my_uid, ppid=1)
+            created.append(p_race)
+            p_sftp = _make_fake_proc_entry(
+                proc_race, 40102,
+                comm='sshd', cmdline=b'sshd: tj@internal-sftp\x00',
+                ppid=1, unreadable=True,
+            )
+            created.append(p_sftp)
+            p_mux = _make_fake_proc_entry(
+                proc_race, 40103,
+                comm='sshd-session', cmdline=b'sshd-session: tj@notty,pts/1\x00',
+                ppid=1, unreadable=True,
+            )
+            created.append(p_mux)
+
+            sleeps: list[float] = []
+
+            def _settle_sshd(secs: float, target_proc: Path = p_race) -> None:
+                sleeps.append(secs)
+                (target_proc / 'cmdline').write_bytes(b'sshd: tj@notty\x00')
+
+            with monkeypatch.context() as mp:
+                mp.setattr(agent.time, 'sleep', _settle_sshd)
+                unknown = runner(proc_race)
+            assert unknown == [], f'{label}: unexpected unknown procs: {unknown}'
+            assert len(sleeps) == 1, f'{label}: expected single 10ms settle, got {sleeps}'
+
+        # 2. Root-parented OpenSSH privsep workers with bare `sshd: tj` (handshake/teardown) or
+        #    pre-`setproctitle` cmdline MUST be allowed without failing closed.
+        proc_root_parent = tmp_path / 'proc_sshd_root_parent'
+        p_parent = _make_fake_proc_entry(
+            proc_root_parent, 40200,
+            comm='sshd', cmdline=b'sshd: tj [priv]\x00',
+            ppid=1, unreadable=False,
+        )
+        p_teardown = _make_fake_proc_entry(
+            proc_root_parent, 40201,
+            comm='sshd', cmdline=b'sshd: tj\x00',
+            ppid=40200, unreadable=True,
+        )
+        p_pretitle = _make_fake_proc_entry(
+            proc_root_parent, 40202,
+            comm='sshd-session', cmdline=b'sshd: /usr/sbin/sshd -D [listener]\x00',
+            ppid=40200, unreadable=True,
+        )
+        _write_proc_status(p_teardown, ruid=my_uid, euid=my_uid, ppid=40200)
+        _write_proc_status(p_pretitle, ruid=my_uid, euid=my_uid, ppid=40200)
+        created.extend([p_teardown, p_pretitle])
+
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                agent, '_proc_owner_uid',
+                lambda p: 0 if p == p_parent else (p.stat().st_uid if p.exists() else None),
+            )
+            mp.setattr(agent.time, 'sleep', lambda _s: None)
+            _, _, scan_unknown = _REAL_SCAN_PROCESSES_DETAILED(cache_root, proc_root=proc_root_parent)
+            _, tgt_unknown = _REAL_PROC_CHECK_TARGET(
+                target_dir, cache_root=cache_root, proc_root=proc_root_parent,
+            )
+        assert scan_unknown == [], scan_unknown
+        assert tgt_unknown == [], tgt_unknown
+
+        # 3. Spoofed user-parented `comm='sshd'` with non-matching cmdline MUST STILL FAIL CLOSED!
+        proc_spoof = tmp_path / 'proc_sshd_spoof'
+        _make_fake_proc_entry(
+            proc_spoof, 40300,
+            comm='sshd', cmdline=b'/tmp/fake-parent-sshd\x00',
+            ppid=1, unreadable=False,
+        )
+        p_spoof_bin = _make_fake_proc_entry(
+            proc_spoof, 40301,
+            comm='sshd', cmdline=b'/tmp/evil-cargo-build\x00',
+            ppid=40300, unreadable=True,
+        )
+        p_spoof_bare = _make_fake_proc_entry(
+            proc_spoof, 40302,
+            comm='sshd', cmdline=b'sshd: tj\x00',
+            ppid=40300, unreadable=True,
+        )
+        _write_proc_status(p_spoof_bin, ruid=my_uid, euid=my_uid, ppid=40300)
+        _write_proc_status(p_spoof_bare, ruid=my_uid, euid=my_uid, ppid=40300)
+        created.extend([p_spoof_bin, p_spoof_bare])
+
+        with monkeypatch.context() as mp:
+            mp.setattr(agent.time, 'sleep', lambda _s: None)
+            _, _, scan_spoof = _REAL_SCAN_PROCESSES_DETAILED(cache_root, proc_root=proc_spoof)
+            _, tgt_spoof = _REAL_PROC_CHECK_TARGET(
+                target_dir, cache_root=cache_root, proc_root=proc_spoof,
+            )
+        assert sorted(p['pid'] for p in scan_spoof) == [40301, 40302], scan_spoof
+        assert sorted(p['pid'] for p in tgt_spoof) == [40301, 40302], tgt_spoof
+    finally:
+        _restore_fake_proc_perms(created)
+
+
+def test_nondumpable_setuid_euid_snapd_helpers_and_spoof_fail_closed(tmp_path, monkeypatch):
+    """#585 regression: setuid-root `euid=0`, Ubuntu file-capability/cgroup `snap-confine` &
+    `snap-update-ns`, and `snap`->`snap-confine` mid-execve settle cleanly; non-setuid spoofed
+    processes with `snap*` names MUST STILL FAIL CLOSED."""
+    if os.geteuid() == 0:
+        pytest.skip('0o000 unreadable proc permissions require non-root euid')
+
+    cache_root = tmp_path / 'caches'
+    target_dir = cache_root / 'builds/wip-idle'
+    target_dir.mkdir(parents=True)
+    my_uid = os.getuid()
+    created: list[Path] = []
+    try:
+        # 1. Setuid-root `euid=0` (`Uid: <my_uid> 0 0 0`) handled cleanly for snap-confine,
+        #    snap-update-ns, snap, and sudo/agent-sudo.
+        proc_setuid = tmp_path / 'proc_setuid'
+        for pid, comm, cmd in (
+            (50001, 'snap-confine', b'/usr/lib/snapd/snap-confine\x00snap.foo.bar\x00'),
+            (50002, 'snap-update-ns', b'/usr/lib/snapd/snap-update-ns\x00--from-snap-confine\x00foo\x00'),
+            (50003, 'snap', b'/usr/bin/snap\x00run\x00firmware-updater.firmware-notifier\x00'),
+            (50004, 'sudo', b'/usr/bin/sudo\x00-n\x00true\x00'),
+        ):
+            p = _make_fake_proc_entry(proc_setuid, pid, comm=comm, cmdline=cmd, unreadable=True)
+            _write_proc_status(p, ruid=my_uid, euid=0, suid=0, fsuid=0)
+            created.append(p)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(agent.time, 'sleep', lambda _s: None)
+            _, _, scan_u = _REAL_SCAN_PROCESSES_DETAILED(cache_root, proc_root=proc_setuid)
+            _, tgt_u = _REAL_PROC_CHECK_TARGET(target_dir, cache_root=cache_root, proc_root=proc_setuid)
+        assert scan_u == [], scan_u
+        assert tgt_u == [], tgt_u
+
+        # 2. Ubuntu 24.04/26.04 file-capability `snap-confine` (same euid, CapPrm != 0),
+        #    post-cap-drop `snap-confine` in `snap.*.service` cgroup, and child `snap-update-ns`.
+        proc_snap = tmp_path / 'proc_snapd_helpers'
+        snap_cg = '0::/user.slice/user-1000.slice/user@1000.service/app.slice/snap.firmware-updater.firmware-notifier.service\n'
+        p_sc_cap = _make_fake_proc_entry(
+            proc_snap, 50101,
+            comm='snap-confine',
+            cmdline=b'/snap/snapd/28332/usr/lib/snapd/snap-confine\x00--base\x00core24\x00snap.firmware-updater.firmware-notifier\x00/usr/lib/snapd/snap-exec\x00',
+            ppid=1, unreadable=True,
+        )
+        _write_proc_status(p_sc_cap, ruid=my_uid, euid=my_uid, cap_prm='00000000012800db')
+        p_sc_cg = _make_fake_proc_entry(
+            proc_snap, 50102,
+            comm='snap-confine',
+            cmdline=b'/usr/lib/snapd/snap-confine\x00--base\x00core24\x00snap.firmware-updater.firmware-notifier\x00/usr/lib/snapd/snap-exec\x00',
+            ppid=50101, unreadable=True,
+        )
+        (p_sc_cg / 'cgroup').write_text(snap_cg, encoding='utf-8')
+        _write_proc_status(p_sc_cg, ruid=my_uid, euid=my_uid, cap_prm='0000000000000000', ppid=50101)
+        p_suns = _make_fake_proc_entry(
+            proc_snap, 50103,
+            comm='snap-update-ns',
+            cmdline=b'snap-update-ns\x00--from-snap-confine\x00--user-mounts\x00firmware-updater\x00',
+            ppid=50101, unreadable=True,
+        )
+        _write_proc_status(p_suns, ruid=my_uid, euid=my_uid, cap_prm='0000000000000000', ppid=50101)
+        created.extend([p_sc_cap, p_sc_cg, p_suns])
+
+        with monkeypatch.context() as mp:
+            mp.setattr(agent.time, 'sleep', lambda _s: None)
+            _, _, scan_s = _REAL_SCAN_PROCESSES_DETAILED(cache_root, proc_root=proc_snap)
+            _, tgt_s = _REAL_PROC_CHECK_TARGET(target_dir, cache_root=cache_root, proc_root=proc_snap)
+        assert scan_s == [], scan_s
+        assert tgt_s == [], tgt_s
+
+        # 3. `snap` -> `snap-confine` mid-execve race (reproduces moa 357351:snap).
+        for label, runner in (
+            ('scan', lambda pr: _REAL_SCAN_PROCESSES_DETAILED(cache_root, proc_root=pr)[2]),
+            ('target', lambda pr: _REAL_PROC_CHECK_TARGET(target_dir, cache_root=cache_root, proc_root=pr)[1]),
+        ):
+            proc_exec = tmp_path / f'proc_snap_execve_{label}'
+            p_snap_exec = _make_fake_proc_entry(
+                proc_exec, 50201,
+                comm='snap',
+                cmdline=b'/usr/bin/snap\x00run\x00--timer=00:00-24:00/8\x00firmware-updater.firmware-notifier\x00',
+                ppid=1, unreadable=True,
+            )
+            _write_proc_status(p_snap_exec, ruid=my_uid, euid=my_uid, cap_prm='0000000000000000')
+            created.append(p_snap_exec)
+
+            def _complete_execve(_s: float, target_proc: Path = p_snap_exec) -> None:
+                (target_proc / 'comm').write_text('snap-confine\n', encoding='utf-8')
+                (target_proc / 'cmdline').write_bytes(
+                    b'/snap/snapd/current/usr/lib/snapd/snap-confine\x00--base\x00core24\x00'
+                    b'snap.firmware-updater.firmware-notifier\x00/usr/lib/snapd/snap-exec\x00'
+                )
+                _write_proc_status(target_proc, ruid=my_uid, euid=my_uid, cap_prm='00000000012800db')
+
+            with monkeypatch.context() as mp:
+                mp.setattr(agent.time, 'sleep', _complete_execve)
+                unknown = runner(proc_exec)
+            assert unknown == [], f'{label}: unexpected unknown procs after execve settle: {unknown}'
+
+        # 4. Non-setuid spoofed user processes with `snap*` names MUST STILL FAIL CLOSED!
+        proc_spoof = tmp_path / 'proc_snap_spoof'
+        p_bad_snap = _make_fake_proc_entry(
+            proc_spoof, 50301,
+            comm='snap', cmdline=b'/tmp/evil-snap-build\x00',
+            ppid=1, unreadable=True,
+        )
+        p_bad_sc_bin = _make_fake_proc_entry(
+            proc_spoof, 50302,
+            comm='snap-confine', cmdline=b'/tmp/evil-snap-confine\x00',
+            ppid=1, unreadable=True,
+        )
+        p_bad_sc_unpriv = _make_fake_proc_entry(
+            proc_spoof, 50303,
+            comm='snap-confine', cmdline=b'/usr/lib/snapd/snap-confine\x00snap.fake.app\x00',
+            ppid=1, unreadable=True,
+        )
+        p_bad_suns = _make_fake_proc_entry(
+            proc_spoof, 50304,
+            comm='snap-update-ns', cmdline=b'snap-update-ns\x00--from-snap-confine\x00fake\x00',
+            ppid=1, unreadable=True,
+        )
+        for p in (p_bad_snap, p_bad_sc_bin, p_bad_sc_unpriv, p_bad_suns):
+            _write_proc_status(p, ruid=my_uid, euid=my_uid, cap_prm='0000000000000000')
+            created.append(p)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(agent.time, 'sleep', lambda _s: None)
+            _, _, scan_bad = _REAL_SCAN_PROCESSES_DETAILED(cache_root, proc_root=proc_spoof)
+            _, tgt_bad = _REAL_PROC_CHECK_TARGET(target_dir, cache_root=cache_root, proc_root=proc_spoof)
+        assert sorted(p['pid'] for p in scan_bad) == [50301, 50302, 50303, 50304], scan_bad
+        assert sorted(p['pid'] for p in tgt_bad) == [50301, 50302, 50303, 50304], tgt_bad
+    finally:
+        _restore_fake_proc_perms(created)
+
+
+def test_nondumpable_unknown_build_procs_fail_closed_in_both_scan_and_target_check(tmp_path, monkeypatch):
+    """#585 regression: unknown unreadable same-euid build processes (`rustc`, `cargo`, `python3`)
+    and non-allowlisted mid-execve transitions MUST still fail closed in both `_scan_processes_detailed`
+    and `_proc_check_target`, reporting the refreshed comm/cmdline."""
+    if os.geteuid() == 0:
+        pytest.skip('0o000 unreadable proc permissions require non-root euid')
+
+    cache_root = tmp_path / 'caches'
+    target_dir = cache_root / 'builds/wip-idle'
+    target_dir.mkdir(parents=True)
+    my_uid = os.getuid()
+    created: list[Path] = []
+    try:
+        proc_build = tmp_path / 'proc_build_fail_closed'
+        for pid, comm, cmd in (
+            (60001, 'rustc', b'/home/tj/.rustup/toolchains/stable/bin/rustc\x00--crate-name\x00cuteafd\x00'),
+            (60002, 'cargo', b'cargo\x00build\x00--release\x00'),
+            (60003, 'python3', b'/usr/bin/python3\x00scripts/build/wip.sh\x00'),
+        ):
+            p = _make_fake_proc_entry(proc_build, pid, comm=comm, cmdline=cmd, unreadable=True)
+            _write_proc_status(p, ruid=my_uid, euid=my_uid, cap_prm='0000000000000000')
+            created.append(p)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(agent.time, 'sleep', lambda _s: None)
+            _, _, scan_u = _REAL_SCAN_PROCESSES_DETAILED(cache_root, proc_root=proc_build)
+            _, tgt_u = _REAL_PROC_CHECK_TARGET(target_dir, cache_root=cache_root, proc_root=proc_build)
+        assert sorted(p['pid'] for p in scan_u) == [60001, 60002, 60003], scan_u
+        assert sorted(p['pid'] for p in tgt_u) == [60001, 60002, 60003], tgt_u
+        assert {p['comm'] for p in scan_u} == {'rustc', 'cargo', 'python3'}
+        assert {p['comm'] for p in tgt_u} == {'rustc', 'cargo', 'python3'}
+
+        # Non-allowlisted comm/cmdline mutation during settle MUST stay bounded (<= 2 sleeps),
+        # STILL fail closed, and report the fresh comm + cmdline (not the stale pre-execve comm).
+        for label, runner in (
+            ('scan', lambda pr: _REAL_SCAN_PROCESSES_DETAILED(cache_root, proc_root=pr)[2]),
+            ('target', lambda pr: _REAL_PROC_CHECK_TARGET(target_dir, cache_root=cache_root, proc_root=pr)[1]),
+        ):
+            proc_mut = tmp_path / f'proc_mut_fail_closed_{label}'
+            p_mut = _make_fake_proc_entry(
+                proc_mut, 60101,
+                comm='sh', cmdline=b'/bin/sh\x00-c\x00cargo build\x00',
+                unreadable=True,
+            )
+            _write_proc_status(p_mut, ruid=my_uid, euid=my_uid, cap_prm='0000000000000000')
+            created.append(p_mut)
+            sleep_count = 0
+
+            def _mutate_to_cargo(_s: float, target_proc: Path = p_mut) -> None:
+                nonlocal sleep_count
+                sleep_count += 1
+                if sleep_count == 1:
+                    (target_proc / 'comm').write_text('cargo\n', encoding='utf-8')
+                    (target_proc / 'cmdline').write_bytes(b'cargo\x00build\x00--locked\x00')
+
+            with monkeypatch.context() as mp:
+                mp.setattr(agent.time, 'sleep', _mutate_to_cargo)
+                unknown = runner(proc_mut)
+            assert sleep_count == 2, f'{label}: expected bounded 2 settles on comm/cmdline change, got {sleep_count}'
+            assert len(unknown) == 1, unknown
+            assert unknown[0]['pid'] == 60101
+            assert unknown[0]['comm'] == 'cargo'
+            assert unknown[0]['cmdline'] == 'cargo build --locked'
+    finally:
+        _restore_fake_proc_perms(created)
+
+
+def _release_wip_tree_digest(tree: Path) -> str:
+    common = ROOT / 'scripts/lib/release-common.sh'
+    res = subprocess.run(
+        ['bash', '-c', 'set -euo pipefail; source "$1"; release_wip_tree_digest "$2"', 'test', str(common), str(tree)],
+        capture_output=True, text=True, check=True,
+    )
+    return res.stdout.strip()
+
+
+def test_multihost_prune_empty_preserves_kept_wip_layout_empty_dirs_and_audits_pruned_parents(cluster):
+    """#585/#18798 regression: after removing expired wip-run layouts on apply, prune_empty MUST
+    restrict itself strictly to emptied ancestor chains, NEVER enter or delete empty subdirs
+    (`share/V41_EXPERT_WORKSPACES`, `share/bin-variants`, `share/lib-variants`) inside kept
+    wip-run layouts (preserving release_wip_tree_digest), and emit structured audit rows for
+    every removed empty parent directory."""
+    raptor_cache = cluster['raptor_cache']
+    fresh_ts = FIXED_NOW.timestamp() - 600.0
+
+    # 1. Shared ancestor `wip-run/inst-shared/run-a/` holds both an expired removable layout
+    #    and a kept mounted layout whose empty share subdirs carry old (cp -a) mtimes.
+    expired_sibling = raptor_cache / 'wip-run/inst-shared/run-a/serve-expired'
+    _make_file(expired_sibling / 'bin/cuteafd')
+    _backdate_tree(expired_sibling)
+
+    kept_mounted = raptor_cache / 'wip-run/inst-shared/run-a/serve-kept'
+    _make_file(kept_mounted / 'bin/cuteafd')
+    (kept_mounted / 'share/V41_EXPERT_WORKSPACES').mkdir(parents=True)
+    (kept_mounted / 'share/bin-variants').mkdir(parents=True)
+    (kept_mounted / 'share/lib-variants').mkdir(parents=True)
+    _backdate_tree(kept_mounted)
+
+    # 2. Separate kept layout (recent binary mtime, old mtime on empty share subdirs).
+    kept_recent = raptor_cache / 'wip-run/inst-other/run-b/serve-recent'
+    _make_file(kept_recent / 'bin/cuteafd', age=fresh_ts)
+    (kept_recent / 'share/V41_EXPERT_WORKSPACES').mkdir(parents=True)
+    (kept_recent / 'share/bin-variants').mkdir(parents=True)
+    _backdate_tree(kept_recent / 'share')
+
+    # 3. Standalone expired layout whose ancestor chain (`inst-emptied/run-empty`) becomes empty.
+    expired_solo = raptor_cache / 'wip-run/inst-emptied/run-empty/serve-solo'
+    _make_file(expired_solo / 'bin/cuteafd')
+    _backdate_tree(raptor_cache / 'wip-run/inst-emptied')
+
+    # 4. Unrelated aged empty dir under wip-run (not emptied by this run -> untouched).
+    unrelated_empty = raptor_cache / 'wip-run/unrelated-empty/nested'
+    unrelated_empty.mkdir(parents=True)
+    _backdate_tree(raptor_cache / 'wip-run/unrelated-empty')
+
+    digest_mounted_before = _release_wip_tree_digest(kept_mounted)
+    digest_recent_before = _release_wip_tree_digest(kept_recent)
+
+    c_serving = _container_obj(
+        'e' * 64, 'cuteafd-coordinator-live-kept',
+        running=True, extra_mounts=[(kept_mounted, '/opt/cuteafd')],
+    )
+    dk_state = cluster['tmp'] / 'dk_wip_prune.json'
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_wip_prune_bin', dk_state, [c_serving])
+
+    ec, rep = mh.run_multihost_gc(
+        cache_root=raptor_cache,
+        config_path=cluster['config'],
+        hosts_spec='raptor',
+        apply=True,
+        actor='agy',
+        now_utc=FIXED_NOW,
+        pr_commits_loader=lambda: {},
+        driver_refs_loader=lambda: [],
+        systemd_refs_loader=lambda: [],
+        docker_bin=str(fake_dk),
+    )
+    assert ec == 0, rep
+    hrep = rep['hosts'][0]
+    assert hrep['status'] == 'ok', hrep
+
+    # Expired layouts are deleted; emptied solo ancestor chain is pruned; shared ancestor stays.
+    assert not expired_sibling.exists()
+    assert not expired_solo.exists()
+    assert not (raptor_cache / 'wip-run/inst-emptied/run-empty').exists()
+    assert not (raptor_cache / 'wip-run/inst-emptied').exists()
+    assert (raptor_cache / 'wip-run/inst-shared/run-a').is_dir()
+
+    # Kept layouts' internal empty directories & digests MUST survive untouched!
+    for empty_sub in (
+        kept_mounted / 'share/V41_EXPERT_WORKSPACES',
+        kept_mounted / 'share/bin-variants',
+        kept_mounted / 'share/lib-variants',
+        kept_recent / 'share/V41_EXPERT_WORKSPACES',
+        kept_recent / 'share/bin-variants',
+    ):
+        assert empty_sub.is_dir(), f'empty layout subdir unexpectedly pruned: {empty_sub}'
+    assert _release_wip_tree_digest(kept_mounted) == digest_mounted_before
+    assert _release_wip_tree_digest(kept_recent) == digest_recent_before
+    assert unrelated_empty.is_dir()
+
+    # Verify structured gc.delete_intent + gc.delete_result audit rows for every pruned empty parent!
+    audit_path = raptor_cache / agent.AUDIT_LOG_FILE
+    audit_rows = [json.loads(line) for line in audit_path.read_text(encoding='utf-8').splitlines() if line.strip()]
+    empty_parent_intents = [
+        r for r in audit_rows if r.get('kind') == 'wip_run_empty_parent' and r.get('event') == 'gc.delete_intent'
+    ]
+    empty_parent_results = [
+        r for r in audit_rows if r.get('kind') == 'wip_run_empty_parent' and r.get('event') == 'gc.delete_result'
+    ]
+    assert {r['rel'] for r in empty_parent_intents} == {
+        'wip-run/inst-emptied/run-empty', 'wip-run/inst-emptied',
+    }, empty_parent_intents
+    assert {r['rel'] for r in empty_parent_results} == {
+        'wip-run/inst-emptied/run-empty', 'wip-run/inst-emptied',
+    }, empty_parent_results
+    assert all(r['result'] == 'removed' for r in empty_parent_results)
+
+
+def test_active_job_wrapper_script_same_item_linkage_and_24h_wip_slot_floor(cluster):
+    """#585/#18803 regression:
+    1. A queued/running job calling a local `.sh` wrapper script mentioning `cuteafd-coordinator-wip-c591` /
+       `--slot c591` (and 1-hop sibling helper scripts) protects its WIP container and `builds/wip-c591`.
+    2. An active job on `item_id=591` protects WIP slots created by prior succeeded build jobs on `item_id=591`.
+    3. A `wip-slots` entry touched within 24h (e.g. 5h ago sitting in a long queue) stays protected even
+       under a 3-hour `--older-than-hours 3` Cleanup All run.
+    4. An old genuinely-dead unreferenced slot (>24h, closed item, no active job) STILL gets cleanly reclaimed."""
+    raptor_cache = cluster['raptor_cache']
+    kakapo_cache = cluster['remote_caches']['kakapo']
+    state_dir = raptor_cache.parent
+    now_ts = FIXED_NOW.timestamp()
+    age_5h = now_ts - 5.0 * 3600.0
+    age_48h = now_ts - 48.0 * 3600.0
+
+    # Prepare local wrapper scripts under peerswarm.state/work/data/ (just like real #591/#590 runs).
+    work_591 = state_dir / 'work/data/2026/12/11/ergo-i8-decode-591'
+    work_591.mkdir(parents=True, exist_ok=True)
+    hw_chain_sh = work_591 / 'hw-chain.sh'
+    hw_chain_sh.write_text(
+        '#!/usr/bin/env bash\n'
+        'docker exec cuteafd-coordinator-wip-c591 nvidia-smi -L\n'
+        'bash "$D/hw.sh" --slot c591\n',
+        encoding='utf-8',
+    )
+    hw_helper_sh = work_591 / 'hw.sh'
+    hw_helper_sh.write_text(
+        '#!/usr/bin/env bash\n'
+        'slot=claude-ergo591-sib\n',
+        encoding='utf-8',
+    )
+    build_slot_590 = state_dir / 'work/data/2026/12/11/ergo-mxfp4-i8-590/build-slot.sh'
+    build_slot_590.parent.mkdir(parents=True, exist_ok=True)
+    build_slot_590.write_text(
+        '#!/usr/bin/env bash\n'
+        'instance=c590 slot=claude-ergo590\n'
+        'python3 scripts/bench/wip-cards.py --arm "b=$instance:$slot"\n',
+        encoding='utf-8',
+    )
+    gate_chain_590 = build_slot_590.parent / 'gate-chain.sh'
+    gate_chain_590.write_text('#!/usr/bin/env bash\necho "no slot name directly here"\n', encoding='utf-8')
+    # Also plant a FIFO ending in .sh to prove _read_bounded_regular_script never hangs on non-regular files!
+    fifo_sh = work_591 / 'trap.sh'
+    os.mkfifo(fifo_sh)
+
+    # Populate PeerSwarm DB with `item_id` column just like production peerswarm.db.
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute('ALTER TABLE jobs ADD COLUMN item_id INTEGER')
+    # (a) Active queued hardware chain job invoking hw-chain.sh (which mentions cuteafd-coordinator-wip-c591) + fifo.
+    conn.execute(
+        "INSERT INTO jobs (name, unit_name, host, peer_id, item_id, workdir, locks_json, command, status) "
+        "VALUES ('ergo591-hw-min', 'u-591-hw.service', 'raptor', 'claude', 591, ?, '[]', ?, 'queued')",
+        (str(work_591), f'bash {hw_chain_sh} {fifo_sh} ergo-mc-k8-compact-min'),
+    )
+    # (b) Prior succeeded slot-build job for item_id=590 + active running follow-up job on item_id=590
+    #     whose own script does NOT mention c590!
+    conn.execute(
+        "INSERT INTO jobs (name, unit_name, host, peer_id, item_id, workdir, locks_json, command, status) "
+        "VALUES ('ergo590-slot', 'u-590-slot.service', 'raptor', 'claude', 590, ?, '[]', ?, 'succeeded')",
+        (str(build_slot_590.parent), f'bash {build_slot_590}'),
+    )
+    conn.execute(
+        "INSERT INTO jobs (name, unit_name, host, peer_id, item_id, workdir, locks_json, command, status) "
+        "VALUES ('ergo590-gate-chain', 'u-590-gate.service', 'raptor', 'claude', 590, ?, '[]', ?, 'running')",
+        (str(build_slot_590.parent), f'bash {gate_chain_590}'),
+    )
+    # (c) Closed/finished item 400 whose prior job built dead99 (>24h ago) — MUST NOT over-protect!
+    conn.execute(
+        "INSERT INTO jobs (name, unit_name, host, peer_id, item_id, workdir, locks_json, command, status) "
+        "VALUES ('dead400-slot', 'u-400-slot.service', 'raptor', 'claude', 400, '/tmp', '[]', "
+        "'python3 wip-cards.py --arm b=dead99:claude-dead99', 'succeeded')",
+    )
+    conn.commit()
+    conn.close()
+
+    # Coordinator wip-slots records:
+    # - c591: old mtime (48h) -> MUST still be protected via hw-chain.sh active ref!
+    # - c590: old mtime (48h) -> MUST still be protected via same-item_id=590 prior job linkage!
+    # - c590fresh: 5h old (< 24h) -> MUST be protected even under --older-than-hours 3!
+    # - dead99: 48h old (> 24h), no active job -> MUST STILL be reclaimed cleanly!
+    for inst, slot_name, slot_age in (
+        ('c591', 'claude-ergo591', age_48h),
+        ('c590', 'claude-ergo590', age_48h),
+        ('c590fresh', 'claude-fresh5h', age_5h),
+        ('dead99', 'claude-dead99', age_48h),
+    ):
+        _make_file(
+            raptor_cache / f'wip-slots/{inst}/{slot_name}.json',
+            age=slot_age,
+            content=json.dumps({'slot': slot_name, 'wip_instance': inst}).encode(),
+        )
+
+    # Create remote Spark WIP roots + idle sleep containers on kakapo (all backdated 48h, except c590fresh 5h).
+    roots: dict[str, Path] = {}
+    containers = []
+    top_map = {}
+    for idx, (inst, root_age, created_iso) in enumerate((
+        ('c591', age_48h, '2026-12-08T00:00:00Z'),
+        ('c590', age_48h, '2026-12-08T00:00:00Z'),
+        ('c590fresh', age_5h, '2026-12-10T07:00:00Z'),
+        ('dead99', age_48h, '2026-12-08T00:00:00Z'),
+    )):
+        wroot = kakapo_cache / f'builds/wip-{inst}'
+        _make_file(wroot / 'slots/s1/META.json', age=root_age)
+        _backdate_tree(wroot, age=root_age)
+        roots[inst] = wroot
+        cid = f'{idx + 1}' * 64
+        containers.append(_container_obj(
+            cid, f'cuteafd-spark-expert-wip-{inst}',
+            running=True, created=created_iso, started=created_iso,
+            wip_mount=wroot, wip_instance=inst,
+        ))
+        top_map[cid] = [0, 'PID PPID COMMAND COMMAND\n10 1 docker-init /sbin/docker-init -- sleep infinity\n11 10 sleep sleep infinity\n']
+
+    # Also test sibling-script token protection (`claude-ergo591-sib` inside hw.sh referenced by hw-chain.sh).
+    sib_wip_run = kakapo_cache / 'wip-run/claude-ergo591-sib/serve-x'
+    _make_file(sib_wip_run / 'bin/cuteafd', age=age_48h)
+    _backdate_tree(sib_wip_run, age=age_48h)
+
+    dk_state = cluster['tmp'] / 'dk_591_slots.json'
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_591_slots_bin', dk_state, containers, top_map=top_map)
+
+    def run_kakapo(host: str, payload: dict, timeout: int) -> dict:
+        return agent.run_host_agent({
+            **payload,
+            'cache_root': str(kakapo_cache),
+            'docker_bin': str(fake_dk),
+        })
+
+    # Run apply with --older-than-hours 3 --allow-busy (matching TJ's 3h Cleanup All!).
+    ec, rep = mh.run_multihost_gc(
+        cache_root=raptor_cache,
+        config_path=cluster['config'],
+        hosts_spec='kakapo',
+        older_than_hours=3.0,
+        allow_busy=True,
+        apply=True,
+        actor='operator-ui',
+        now_utc=FIXED_NOW,
+        remote_runner=run_kakapo,
+        pr_commits_loader=lambda: {},
+        driver_refs_loader=lambda: [],
+        systemd_refs_loader=lambda: [],
+    )
+    assert ec == 0, rep
+    kh = rep['hosts'][0]
+    assert kh['status'] == 'ok', kh
+
+    # 1, 2, 3: c591 (wrapper script), c590 (same item_id prior job), c590fresh (5h < 24h wip-slot floor),
+    #          and sib_wip_run (1-hop sibling hw.sh) MUST ALL SURVIVE intact!
+    assert (roots['c591'] / 'slots/s1/META.json').is_file()
+    assert (roots['c590'] / 'slots/s1/META.json').is_file()
+    assert (roots['c590fresh'] / 'slots/s1/META.json').is_file()
+    assert (sib_wip_run / 'bin/cuteafd').is_file()
+
+    # 4: dead99 (>24h, closed item, no active job) MUST STILL be cleanly reclaimed (container + build root)!
+    assert not roots['dead99'].exists()
+    removed_targets = {r['target'] for r in kh['removed']}
+    assert 'cuteafd-spark-expert-wip-dead99' in removed_targets, removed_targets
+    assert 'cuteafd-spark-expert-wip-c591' not in removed_targets
+    assert 'cuteafd-spark-expert-wip-c590' not in removed_targets
+    assert 'cuteafd-spark-expert-wip-c590fresh' not in removed_targets
+    assert json.loads(dk_state.read_text())['removed'] == ['4' * 64]
