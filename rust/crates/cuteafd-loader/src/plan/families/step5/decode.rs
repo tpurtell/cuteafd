@@ -74,6 +74,16 @@ impl DecodeShape {
         })
     }
 
+    /// Public startup and offline admission agree: no row-budget clamp and
+    /// no wide-capacity activation. A smaller budget never shrinks the input span.
+    pub fn validate_public_extent(self, sequences: usize, unit_rows: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(self.capacity == DecodeCapacity::M64 && sequences > 0
+            && sequences <= self.rows && self.rows <= unit_rows,
+            "Step-5 verify-row budget {} outside public capacity or lane extent ({sequences} sequences, {unit_rows} unit rows)",
+            self.rows);
+        Ok(())
+    }
+
     pub const fn rows(self) -> usize { self.rows }
     pub const fn capacity(self) -> DecodeCapacity { self.capacity }
 }

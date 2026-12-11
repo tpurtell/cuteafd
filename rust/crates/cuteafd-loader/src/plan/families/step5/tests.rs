@@ -162,7 +162,7 @@ fn assert_full_context_mtp_forecast(no_mtp: bool) -> anyhow::Result<()> {
     for kv_format in [cuteafd_core::GqaPlaneKvLayout::Bf16,
         cuteafd_core::GqaPlaneKvLayout::Fp8] {
         if no_mtp && kv_format != cuteafd_core::GqaPlaneKvLayout::Bf16 { continue; }
-        let mut inputs = RuntimeInputs { vision: None, spark_owners: Vec::new(), spark_bytes: crate::plan::testing::SimulatedHost::raptor().layout().spark_capacities(8), graph_layout: None, decode_graphs: false, bf16_target_head: crate::placement::planner::serving::BlasHead::TensorLt,
+        let mut inputs = RuntimeInputs { decode: super::decode::DecodeShape::for_rows(64)?, vision: None, spark_owners: Vec::new(), spark_bytes: crate::plan::testing::SimulatedHost::raptor().layout().spark_capacities(8), graph_layout: None, decode_graphs: false, bf16_target_head: crate::placement::planner::serving::BlasHead::TensorLt,
             host: Default::default(), resident_weight_limit: None, spark_reply_formats: Default::default(),
             full_format: kv_format.into(), kv_format: kv_format.into(),
             inventory: Inventory { gpus: vec![GpuBudget { capacity_bytes: capacity,

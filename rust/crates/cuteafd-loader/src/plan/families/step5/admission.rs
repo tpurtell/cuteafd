@@ -199,6 +199,8 @@ pub struct RuntimeInputs {
     pub inventory: Inventory,
     /// Span rows: every per-call plane's rows (`waves` units).
     pub rows: usize,
+    /// Exact admitted scheduler budget, independent of the prefill/compiled owner span.
+    pub decode: super::decode::DecodeShape,
     /// Prefill slots on the one Spark transport (PLAN "Prefill
     /// contract"): hop lanes, return slots and Spark owner units.
     pub waves: usize,
@@ -453,6 +455,7 @@ impl RuntimeInputs {
             "Step-5 Spark inventory exceeds eight ranks"
         );
         super::native::validate_span_rows(self.rows)?;
+        self.decode.validate_public_extent(self.sequences, self.unit_rows())?;
         ensure!(
             (1..=4096).contains(&self.unit_rows())
                 && (1..=4).contains(&self.waves)
@@ -696,6 +699,7 @@ mod tests {
                 peer_access: ranks == 2,
             },
             rows: 64,
+            decode: super::super::decode::DecodeShape::for_rows(64).unwrap(),
             sequences: 16,
             context: FLOOR, serving_context: crate::placement::planner::Context::pinned(FLOOR),
             requested_pool: Some(FLOOR), target_pool: None,
@@ -1432,6 +1436,52 @@ mod tests {
         assert_eq!(owner.bytes, 395_968_512);
         assert_eq!(owner.location, crate::placement::planner::Location::PINNED);
         assert_eq!(owner.lifetime, crate::placement::planner::Lifetime::RESIDENT);
+        Ok(())
+    }
+
+    #[test]
+    fn step5_cpu_decode_budget_only_changes_selector_owner_and_backing() -> Result<()> {
+        use crate::placement::planner::Facts;
+        use super::super::decode::{DecodeCapacity, DecodeShape};
+        const SELECTOR: &str = "Step-5 selector and device sampler";
+        let normalize = |mut facts: Facts| {
+            let owner = facts.allocations.iter().find(|o| o.group == SELECTOR).unwrap().id.clone();
+            facts.allocations.retain(|o| o.id != owner);
+            for g in &mut facts.allocation_granularity { g.backings.retain(|b| b.backing != owner); }
+            facts
+        };
+        for ranks in [1, 2] {
+            for (rows, unit, waves) in [(64, 64, 1), (2048, 2048, 1), (6144, 2048, 3)] {
+                let mut wide = inputs(ranks);
+                wide.rows = rows;
+                wide.unit = unit;
+                wide.waves = waves;
+                for (budget, sequences) in [(1, 1), (16, 16), (32, 32), (64, 64)] {
+                    wide.sequences = sequences;
+                    wide.marks.lanes = sequences;
+                    let base = run(&wide)?;
+                    let mut input = wide.clone();
+                    input.decode = DecodeShape::for_rows(budget)?;
+                    assert_eq!(input.decode.capacity(), DecodeCapacity::M64);
+                    let admitted = run(&input)?;
+                    assert_eq!(admitted.solved.pool_tokens, base.solved.pool_tokens);
+                    let facts = &admitted.solved.facts;
+                    let selector = facts.allocations.iter().find(|o| o.group == SELECTOR).unwrap();
+                    let mut requests = cuteafd_core::target_sampler_allocations(budget, config().vocab)
+                        .map_err(anyhow::Error::msg)?.into_iter().filter(|r| !r.pinned)
+                        .map(|r| r.bytes as u64).collect::<Vec<_>>();
+                    requests.push(12 * budget as u64);
+                    assert_eq!(selector.bytes, requests.iter().sum::<u64>());
+                    let backing = facts.allocation_granularity.iter().flat_map(|g| &g.backings)
+                        .find(|b| b.backing == selector.id).unwrap();
+                    assert_eq!(backing.requests, requests);
+                    assert_eq!(facts.deferred.iter().find(|o| o.id == "step5.host.logits").unwrap().bytes,
+                        64 * config().vocab as u64 * 4);
+                    assert_eq!(normalize(facts.clone()), normalize(base.solved.facts.clone()));
+                    if budget == 64 { assert_eq!(facts, &base.solved.facts); }
+                }
+            }
+        }
         Ok(())
     }
 
