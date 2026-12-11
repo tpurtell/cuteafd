@@ -1,0 +1,470 @@
+"""The Qwen4 MoE adapter on a small snapshot with the real config shape (CPU).
+
+The adapter runs the vendor Transformers 5.26.0, which the pinned fork that the rest of the MCQ
+suite imports does not carry. Collected with the suite, this file therefore re-runs itself in its
+own process with the overlay first on ``PYTHONPATH`` and the fork's ``third_party/transformers/src``
+removed. The overlay is the directory ``quantization/mcq/adapters/qwen4_moe_vendor.sh DIR`` installs
+(from ``qwen4_moe.requirements.txt``), named by ``MCQ_QWEN4_MOE_OVERLAY``; without it the suite skips.
+"""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+OVERLAY, INNER = "MCQ_QWEN4_MOE_OVERLAY", "MCQ_QWEN4_MOE_INNER"
+
+
+if os.environ.get(INNER) != "1":
+    def test_the_qwen4_moe_suite_runs_on_the_vendor_overlay(tmp_path):
+        overlay = os.environ.get(OVERLAY)
+        if not overlay or not (Path(overlay) / "transformers/models/qwen4_moe/modeling_qwen4_moe.py").is_file():
+            pytest.skip(f"the Transformers 5.26.0 overlay is not materialized: run "
+                        f"quantization/mcq/adapters/qwen4_moe_vendor.sh DIR and set {OVERLAY}=DIR")
+        path = [overlay, *(entry for entry in os.environ.get("PYTHONPATH", "").split(os.pathsep)
+                           if entry and not entry.rstrip("/").endswith("third_party/transformers/src"))]
+        result = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider", "-p", "no:randomly",
+             "-o", "addopts=", "--basetemp", str(tmp_path / "inner"), __file__],
+            # The checkpoint tokenizer is remote code: Transformers copies it into a writable module cache.
+            env=dict(os.environ, PYTHONPATH=os.pathsep.join(path), HF_MODULES_CACHE=str(tmp_path / "modules"),
+                     **{INNER: "1"}),
+            stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        assert result.returncode == 0, result.stdout[-12000:] + result.stderr[-4000:]
+
+else:
+    import hashlib
+    import shutil
+
+    import torch
+    import torch.nn.functional as F
+    from safetensors import safe_open
+    from safetensors.torch import load_file, save_file
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from mcq import calibrate, cli, encode, journal as journaling, preflight, profiles, source as sourcing, verify
+    from mcq.adapters import load, qwen4_moe
+    import mcq_qwen4_moe_tiny as tiny
+
+    PREFIX = "model.language_model."
+    REAL = Path("/mnt/sparknest/hf-home/hub/models--Qwen--Qwen4-35B-A3B/snapshots/"
+                "c06f0c19d9411aba77f8d5948f69ae825c7161cb")
+
+    @pytest.fixture(scope="module")
+    def snapshot(tmp_path_factory):
+        return tiny.write_snapshot(tiny.snapshot_path(tmp_path_factory.mktemp("qwen4-moe")))
+
+    @pytest.fixture(scope="module")
+    def adapter(snapshot):
+        return qwen4_moe.Adapter(sourcing.SnapshotSource(snapshot), tiny.prompts())
+
+    def probes():
+        return tiny.prompts(tiny.HELDOUT, seed=8)
+
+    def _copy(snapshot, other, tensors=None):
+        """A copy of the tiny snapshot (symlinked shards) with ``tensors`` replacing one shard's."""
+        shutil.copytree(snapshot.parents[2], other)
+        copied = other / snapshot.relative_to(snapshot.parents[2])
+        if tensors is not None:
+            shard = copied / "model-00001-of-00002.safetensors"
+            save_file(tensors(load_file(str(shard))), str(shard))
+        return copied
+
+    # 1. What the checkpoint holds.
+    def test_units_modules_and_the_core_keep_list_follow_the_engine_contract(adapter):
+        assert load("qwen4_moe") is qwen4_moe.Adapter
+        assert adapter.units() == ["embed", *[f"layer-{i:02d}" for i in range(tiny.LAYERS)], "head"]
+        gdn = [module.name.split("layers.0.")[1] for module in adapter.modules("layer-00")[:6]]
+        assert gdn == ["linear_attn.in_proj_qkv", "linear_attn.in_proj_z", "linear_attn.out_proj",
+                       "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj", "mlp.shared_expert.down_proj"]
+        attention = adapter.modules("layer-03")
+        assert [m.name.split("layers.3.")[1] for m in attention[:8]] == [
+            "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.indexer.index_qk_proj",
+            "self_attn.o_proj", "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj",
+            "mlp.shared_expert.down_proj"]
+        assert [m.bits for m in attention[:8]] == [(8, 6)] * 8 and len(attention) == 8 + 3 * tiny.EXPERTS
+        experts = attention[8:]
+        assert all(m.expert and m.bits == (4,) for m in experts)
+        assert [m.name.split("layers.3.")[1] for m in experts[:3]] == [
+            "mlp.experts.0.gate_proj", "mlp.experts.0.up_proj", "mlp.experts.0.down_proj"]
+        assert [(m.in_features, m.out_features) for m in experts[:3]] == [(128, 128)] * 3
+        assert [m.name for m in adapter.modules("head")] == ["lm_head"] and adapter.modules("embed") == []
+        # The exact keep-list: these and lm_head are core; the stacked experts are expert; all else native.
+        core = {name.removesuffix(".weight") for name in adapter.inventory if adapter.role(name) == "core"}
+        expected = {"lm_head"}
+        for index, kind in enumerate(adapter.kinds):
+            leaves = (("linear_attn.in_proj_qkv", "linear_attn.in_proj_z", "linear_attn.out_proj")
+                      if kind == "linear_attention" else
+                      ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.indexer.index_qk_proj",
+                       "self_attn.o_proj"))
+            expected |= {f"{PREFIX}layers.{index}.{leaf}" for leaf in
+                         (*leaves, "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj",
+                          "mlp.shared_expert.down_proj")}
+        assert core == expected
+        assert {name for name in adapter.inventory if adapter.role(name) == "expert"} == {
+            f"{PREFIX}layers.{i}.mlp.experts.{part}" for i in range(tiny.LAYERS) for part in ("gate_up_proj", "down_proj")}
+        for leaf in ("linear_attn.in_proj_b.weight", "linear_attn.in_proj_a.weight", "linear_attn.conv1d.weight",
+                     "linear_attn.A_log", "linear_attn.dt_bias", "linear_attn.norm.weight", "mlp.gate.weight",
+                     "mlp.shared_expert_gate.weight", "attn_hyper_connection.block_inject_weight.weight",
+                     "mlp_hyper_connection.input_mix_weight_down.weight", "ple.key_proj.weight",
+                     "ple.value_proj.weight", "ple.conv1d.weight", "ple.ple_embedding.layer_multipliers",
+                     "ple.ple_embedding.ngram_embedding.shard_3.weight"):
+            assert adapter.role(f"{PREFIX}layers.1.{leaf}") == "native", leaf
+        assert adapter.role(f"{PREFIX}layers.3.self_attn.indexer.q_layernorm.weight") == "native"
+        mtp = [name for name in adapter.inventory if name.startswith("mtp.")]
+        assert mtp and all(adapter.role(name) == "native" for name in mtp)
+        assert "mtp.layers.0.mlp.experts.gate_up_proj" in mtp and "mtp.fc_embedding.weight" in mtp
+        assert adapter.role(PREFIX + "embed_tokens.weight") == "native"
+        assert adapter.role(PREFIX + "hyper_connection_mixer.input_mix_weight_up.weight") == "native"
+        assert adapter.role("model.visual.blocks.0.attn.qkv.bias") == "native"
+        assert adapter.tokens("layer-03") == sum(tiny.PROMPTS)
+        assert adapter.preflight_units() == ["embed", "layer-00", "layer-01", "layer-02", "layer-03", "head"]
+
+    def test_audit_assigns_every_tensor_and_refuses_what_the_vendor_modules_do_not_hold(snapshot, tmp_path):
+        report = qwen4_moe.Adapter(sourcing.SnapshotSource(snapshot), tiny.prompts()).audit()
+        assert report["tensors"]["expert"] == 2 * tiny.LAYERS and report["tensors"]["core"] == 4 * 6 + 8 + 1
+        assert sum(report["tensors"].values()) == len(sourcing.SnapshotSource(snapshot).inventory())
+        assert report["ple"]["shards"] == tiny.SHARDS and report["ple"]["scale"]["value"] == tiny.SCALE
+        cases = {
+            "extra": (lambda t: {**t, PREFIX + "layers.2.linear_attn.surprise.weight": torch.ones(4, dtype=torch.bfloat16)},
+                      "extra=\\['model.language_model.layers.2"),
+            "mtp": (lambda t: {k: v for k, v in t.items() if not k.startswith("mtp.")} | (
+                {"mtp.fc_hidden.weight": torch.ones(4, 4, dtype=torch.bfloat16)}), "mtp\\."),
+            "vision": (lambda t: {k: (torch.cat([v, v]) if k.startswith("model.visual.") else v) for k, v in t.items()},
+                       "model\\.visual\\."),
+        }
+        for case, (edit, message) in cases.items():
+            # Every case must touch this shard: the edits name tensors in the first shard only.
+            other = _copy(snapshot, tmp_path / case, edit)
+            with pytest.raises(ValueError, match="source tensors differ from the vendor modules: .*" + message):
+                qwen4_moe.Adapter(sourcing.SnapshotSource(other), tiny.prompts()).audit()
+        with pytest.raises(ValueError, match="causal order"):
+            qwen4_moe.Adapter(sourcing.SnapshotSource(snapshot), tiny.prompts(), units=["layer-00"])
+
+    def test_read_plan_reads_the_ple_table_in_native_units_and_experts_as_stacked_row_slices(adapter, monkeypatch):
+        names = [extent.name for unit in adapter.units() for read in adapter.read_plan(unit) for extent in read.extents]
+        stacked = {name for name in adapter.inventory if adapter.role(name) == "expert"}
+        assert sorted(set(names) - {n for n in names if "[" in n}) == sorted(set(adapter.inventory) - stacked)
+        assert len(names) == len(set(names))
+        shards = [f"{PREFIX}layers.1.ple.ple_embedding.ngram_embedding.shard_{k}.weight" for k in range(tiny.SHARDS)]
+        plan = adapter.read_plan("layer-01")
+        assert [read.native for read in plan] == [False, True, False, False]
+        assert [extent.name for extent in plan[1].extents] == shards
+        assert not set(shards) & {extent.name for extent in plan[0].extents}
+        # Units stay inside the native window, in shard order.
+        monkeypatch.setattr(qwen4_moe, "NATIVE_UNIT_BYTES", 2 * adapter.inventory[shards[0]].nbytes)
+        plan = adapter.read_plan("layer-01")
+        assert [read.id for read in plan] == ["layer-01/core", "layer-01/ple-000", "layer-01/ple-001",
+                                              "layer-01/experts-000", "layer-01/experts-016"]
+        assert [extent.name for read in plan[1:3] for extent in read.extents] == shards
+        group = plan[4]
+        gate_up = adapter.inventory[f"{PREFIX}layers.1.mlp.experts.gate_up_proj"]
+        assert [extent.name.rsplit(".", 1)[1] for extent in group.extents] == ["gate_up_proj[16:32]", "down_proj[16:32]"]
+        assert group.extents[0] == gate_up.rows(16, 32, f"{PREFIX}layers.1.mlp.experts.gate_up_proj[16:32]")
+        assert adapter.read_plan("head")[0].extents and len(adapter.read_plan("head")) == 1
+        assert {extent.name for extent in adapter.read_plan("head")[0].extents} == {
+            name for name in adapter.inventory if name.startswith(("mtp.", PREFIX + "hyper_connection_mixer."))
+        } | {"lm_head.weight"}
+        spec = adapter.expert_groups("layer-03")
+        assert (spec.count, spec.top_k, spec.group_size, spec.stages, spec.input_dtype) == (
+            32, 8, 16, (("gate_proj", "up_proj"), ("down_proj",)), torch.bfloat16)
+        assert adapter.expert_groups("head") is None and adapter.expert_groups("embed") is None
+
+    def test_expert_weights_split_the_stacked_tensors_as_the_vendor_chunk_does(adapter, snapshot):
+        source = sourcing.SnapshotSource(snapshot)
+        group = adapter.read_plan("layer-02")[2]
+        with source.open([group], snapshot.parents[3] / "expert-scratch") as prefetcher, \
+                prefetcher.take(group.id) as lease:
+            weights = adapter.expert_math(qwen4_moe._Layer(2, None, None), None).weights(lease.tensors, 21)
+            weights = {part: value.clone() for part, value in weights.items()}
+        full = load_file(str(next(path for path in sorted(snapshot.glob("model-*.safetensors"))
+                                  if f"{PREFIX}layers.2.mlp.experts.gate_up_proj" in load_file(str(path)))))
+        gate_up = full[f"{PREFIX}layers.2.mlp.experts.gate_up_proj"][21]
+        gate, up = gate_up.chunk(2, dim=0)
+        assert torch.equal(weights["gate_proj"], gate) and torch.equal(weights["up_proj"], up)
+
+    # 2. The package's PLE table: the official FP8 release's format.
+    def test_ple_shards_are_stored_as_the_official_fp8_release_with_its_scale(adapter, snapshot, tmp_path):
+        shard = f"{PREFIX}layers.1.ple.ple_embedding.ngram_embedding.shard_2.weight"
+        kept = adapter.stored(shard)
+        assert (kept.dtype, kept.shape) == ("F8_E4M3", tuple(adapter.inventory[shard].shape))
+        assert adapter.stored(PREFIX + "layers.1.ple.key_proj.weight") is None
+        assert adapter.stored(f"{PREFIX}layers.0.linear_attn.in_proj_a.weight") is None
+        table = next(load_file(str(path))[shard] for path in sorted(snapshot.glob("model-*.safetensors"))
+                     if shard in load_file(str(path)))
+        scale = torch.tensor([tiny.SCALE], dtype=torch.bfloat16)
+        converted = kept.convert(table)
+        assert converted.dtype == torch.float8_e4m3fn
+        # The release's formula: the division in BF16, then the E4M3 cast; also element by element.
+        assert torch.equal(converted.view(torch.uint8), (table / scale).to(torch.float8_e4m3fn).view(torch.uint8))
+        quotient = (table.float() / scale.float()).to(torch.bfloat16)
+        assert torch.equal(converted.view(torch.uint8), quotient.to(torch.float8_e4m3fn).view(torch.uint8))
+        extras = adapter.extras("layer-01")
+        name = f"{PREFIX}layers.1.ple.ple_embedding.ngram_embedding.weight_scale"
+        assert list(extras) == [name] and torch.equal(extras[name], scale) and extras[name].dtype == torch.bfloat16
+        assert adapter.extras("layer-00") == {} and adapter.extras("head") == {}
+        assert adapter.pins()["ple_scale"] == dict(
+            repo="Qwen/Qwen4-35B-A3B-FP8", revision="7e689cc8aa1658cac9c3186dacd502852f312385",
+            file="model-00001-of-00001.safetensors", tensor=name, value=tiny.SCALE, bf16="a83b")
+        # Fail closed without the pinned FP8 sibling beside the source.
+        lonely = tmp_path / "lonely/hub"
+        shutil.copytree(snapshot.parents[1], lonely / snapshot.parents[1].name, symlinks=True)
+        other = qwen4_moe.Adapter(sourcing.SnapshotSource(lonely / snapshot.relative_to(snapshot.parents[2])), [])
+        with pytest.raises(ValueError, match="needs the pinned Qwen/Qwen4-35B-A3B-FP8@7e689cc"):
+            other.extras("layer-01")
+
+    def test_the_identity_pins_the_transformers_release_the_adapter_executes(adapter, monkeypatch, tmp_path):
+        from transformers.models.qwen4_moe import modeling_qwen4_moe
+        assert [Path(path).name for path in adapter.numeric_files] == [
+            "qwen4_moe.py", "configuration_qwen4_moe.py", "modeling_qwen4_moe.py", "masking_utils.py"]
+        lock = json.loads(qwen4_moe.LOCK.read_text())
+        pins = adapter.pins()
+        assert pins["transformers"] == dict(version="5.26.0", revision=lock["transformers_revision"],
+                                            files=dict(sorted(lock["transformers_files"].items())))
+        copy = tmp_path / "modeling_qwen4_moe.py"
+        copy.write_text(Path(modeling_qwen4_moe.__file__).read_text())
+        monkeypatch.setattr(modeling_qwen4_moe, "__file__", str(copy))
+        with pytest.raises(ValueError, match="not imported from the pinned Transformers source"):
+            adapter.pins()
+        monkeypatch.undo()
+        altered = dict(lock, transformers_files=dict(lock["transformers_files"], **{
+            "conversion_mapping.py": "0" * 64}))
+        monkeypatch.setitem(adapter.__dict__, "_lock", altered)
+        with pytest.raises(ValueError, match="conversion_mapping.py differs from the pinned Transformers"):
+            adapter.pins()
+
+    # 3. The calibration path against the vendor forward.
+    def _boundaries(snapshot, prompts, root):
+        """The source causal pass (no outputs): every unit's output boundary, by unit."""
+        source = sourcing.SnapshotSource(snapshot)
+        adapter = qwen4_moe.Adapter(source, prompts)
+        contract = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10", min_expert_rows=1)
+        journal = journaling.Journal(root / "journal", root / "output", dict(test="qwen4"), [])
+        boundaries = {}
+
+        def keep(unit):
+            if journal.edge_unit is not None:
+                boundaries[journal.edge_unit] = [record for _, record in journal.edge().records()]
+        plan = [read for unit in adapter.units() for read in adapter.read_plan(unit)]
+        with source.open(plan, root / "prefetch") as prefetcher:
+            calibrate.CausalPass(adapter, prefetcher, journal, (), contract=contract,
+                                 profile=profiles.profile("gb10"), device="cpu", workers=1,
+                                 hooks=dict(seal=keep)).run()
+        keep(None)
+        journal.close()
+        return boundaries
+
+    def _built(adapter, unit, scratch):
+        """``unit`` built from its core lease, its PLE rows gathered and its routed experts loaded."""
+        source, plan = adapter.source, adapter.read_plan(unit)
+        context = calibrate.UnitContext(unit, torch.device("cpu"), None, None)
+        with source.open(plan, scratch) as prefetcher:
+            with prefetcher.take(plan[0].id) as lease:
+                module = adapter.build(unit, lease.tensors, context)
+            for read in plan[1:]:
+                with prefetcher.take(read.id) as lease:
+                    if read.native:
+                        adapter.gather(module, lease.tensors, context)
+                    else:
+                        adapter.load_experts(module, lease.tensors)
+        return module
+
+    def test_built_units_are_the_vendor_model_transformers_loads_from_the_checkpoint(snapshot, tmp_path):
+        """Checkpoint names, the PLE shard order, the masks and the rotary inputs against the vendor's
+        own loader and model forward: on the vendor's inputs every unit is its output bit for bit."""
+        from transformers import Qwen4MoeForConditionalGeneration
+        rows = probes()
+        adapter = qwen4_moe.Adapter(sourcing.SnapshotSource(snapshot), rows)
+        units = {unit: _built(adapter, unit, tmp_path / unit) for unit in adapter.units()}
+        model = Qwen4MoeForConditionalGeneration.from_pretrained(
+            snapshot, local_files_only=True, dtype=torch.bfloat16, attn_implementation="eager",
+            experts_implementation="eager").eval()
+        language = model.model.language_model
+        for ids in rows:
+            ids, seen = ids.reshape(1, -1), {}
+            hooks = [layer.register_forward_hook(lambda module, args, output, i=i: seen.__setitem__(i, output))
+                     for i, layer in enumerate(language.layers)]
+            hooks.append(language.layers[0].register_forward_pre_hook(
+                lambda module, args: seen.__setitem__(-1, args[0])))
+            hooks.append(model.lm_head.register_forward_pre_hook(
+                lambda module, args: seen.__setitem__("head", args[0])))
+            with torch.inference_mode():
+                model(input_ids=ids)
+                for hook in hooks:
+                    hook.remove()
+                hc = adapter.config.hc_count
+                assert torch.equal(F.embedding(ids, units["embed"].embedding).repeat(1, 1, hc), seen[-1])
+                for index in range(tiny.LAYERS):
+                    layer, hidden = units[f"layer-{index:02d}"], seen[index - 1]
+                    ours = layer.block(hidden, ple_input_ids=ids, **adapter._inputs(layer, hidden))
+                    assert torch.equal(ours, seen[index]), index
+                assert torch.equal(units["head"].mixer(seen[tiny.LAYERS - 1]), seen["head"])
+
+    def test_the_layer_decomposition_is_the_vendor_forward_bit_for_bit_given_the_vendor_routed_sum(snapshot, tmp_path):
+        """Hooks record the core inputs, then the vendor layer with the attention output and routed sum
+        supplied: given the vendor's own routed experts output it is the vendor forward exactly."""
+        source = sourcing.SnapshotSource(snapshot)
+        rows = probes()
+        boundaries = _boundaries(snapshot, rows, tmp_path / "pass")
+        adapter = qwen4_moe.Adapter(source, rows)
+        for unit in ("layer-01", "layer-03"):
+            index = adapter._index(unit)
+            layer = _built(adapter, unit, tmp_path / unit)
+            inputs = boundaries[f"layer-{index - 1:02d}"]
+            with torch.inference_mode():
+                for record, ids in zip(inputs, rows, strict=True):
+                    hidden, ids = record["hidden"], ids.reshape(1, -1)
+                    vendor = layer.block(hidden, ple_input_ids=ids, **adapter._inputs(layer, hidden))
+                    seen = adapter._record(layer, hidden, ids)
+                    assert seen["x"].shape == hidden.shape[:2] + (tiny.WIDTH,)
+                    mlp = layer.block.mlp
+                    flat = seen["normalized"].reshape(-1, tiny.WIDTH)
+                    _, weights, chosen = mlp.gate(flat)
+                    routed = mlp.experts(flat, chosen, weights)
+                    ours = adapter._forward(layer, hidden, ids, {key: seen[key] for key in ("attention", "normalized")},
+                                            routed)
+                    assert torch.equal(ours, vendor), unit
+
+    def test_gathered_ple_rows_look_up_what_the_full_table_does(adapter, snapshot, tmp_path):
+        from transformers.models.qwen4_moe import modeling_qwen4_moe as vendor
+        source = sourcing.SnapshotSource(snapshot)
+        plan = adapter.read_plan("layer-01")
+        context = calibrate.UnitContext("layer-01", torch.device("cpu"), None, None)
+        with source.open(plan[:2], tmp_path / "ple") as prefetcher:
+            with prefetcher.take(plan[0].id) as lease:
+                layer = adapter.build("layer-01", lease.tensors, context)
+            with pytest.raises(ValueError, match="PLE table shards not gathered"):
+                layer.rows(torch.zeros(1, dtype=torch.int64))
+            with prefetcher.take(plan[1].id) as lease:
+                adapter.gather(layer, lease.tensors, context)
+                with pytest.raises(ValueError, match="not an ungathered shard"):
+                    adapter.gather(layer, lease.tensors, context)
+        assert 0 < len(layer.rows.ids) < sum(adapter.inventory[name].shape[0] for name in adapter._shards)
+        table = torch.cat([load_file(str(path))[name] for name in adapter._shards
+                           for path in sorted(snapshot.glob("model-*.safetensors")) if name in load_file(str(path))])
+        full = vendor.Qwen4MoeTextNGramEmbedding(adapter.config, adapter.config.ple_embed_dim, 1, 0)
+        full.load_state_dict({**{key: value for key, value in layer.block.ple.ple_embedding.state_dict().items()
+                                 if not key.startswith("ngram_embedding.")}, "ngram_embedding.weight": table}, assign=True)
+        with torch.inference_mode():
+            for ids in tiny.prompts():
+                ids = ids.reshape(1, -1)
+                assert torch.equal(layer.block.ple.ple_embedding(ids, None), full(ids, None))
+            with pytest.raises(ValueError, match="outside the gathered rows"):
+                layer.block.ple.ple_embedding(torch.tensor([[7, 9, 11, 13, 200, 3]]), None)
+
+    def test_reference_forward_preflight_passes_and_keeps_the_heldout_boundaries(snapshot, tmp_path):
+        source = sourcing.SnapshotSource(snapshot)
+        report = preflight.run(qwen4_moe.Adapter, source, probes(), tmp_path, device="cpu")
+        assert report["status"] == "passed"
+        assert report["units"] == ["embed", "layer-00", "layer-01", "layer-02", "layer-03", "head"]
+        checks = {row["unit"]: row for row in report["checks"]}
+        assert sorted(checks) == ["head", "layer-00", "layer-01", "layer-02", "layer-03"]
+        assert checks.pop("head")["records"] == 0          # the head writes an empty boundary
+        for row in checks.values():
+            assert not row["exact"] and 0 <= row["nmse"] <= qwen4_moe.REFERENCE_BAR and row["records"] == 3
+        print("preflight NMSE", {unit: row["nmse"] for unit, row in checks.items()})
+        # The 40-token probe is past the QSA budget of this config: a sparse selection was exercised.
+        assert probes()[0].numel() > 8 + 4
+        for unit in report["units"][1:]:
+            assert len(journaling.RecordStore.load(tmp_path / "heldout" / unit)) == 3
+
+    def test_preflight_fails_closed_when_the_adapter_path_leaves_the_vendor_forward(snapshot, tmp_path, monkeypatch):
+        source = sourcing.SnapshotSource(snapshot)
+        forward = qwen4_moe._Experts.forward
+        monkeypatch.setattr(qwen4_moe._Experts, "forward",
+                            lambda self, chunk, weights, workspace: forward(self, chunk, weights, workspace) * 1.5)
+        with pytest.raises(ValueError, match="layer-00 differs from the vendor forward"):
+            preflight.run(qwen4_moe.Adapter, source, probes(), tmp_path / "routed", device="cpu")
+
+    def test_probes_include_a_witness_past_the_qsa_budget(adapter):
+        records = [dict(id=f"r{i}", input_ids=list(range(i, i + 10))) for i in range(7)]
+        with pytest.raises(ValueError, match="12-token QSA witness"):
+            adapter.probes(records)
+        windows = [dict(id="lc/w00", input_ids=list(range(8))), dict(id="lc/w01", input_ids=list(range(8, 16)))]
+        rows = adapter.probes(records + windows)
+        assert len(rows) == qwen4_moe.PROBES + 1 and rows[-1].tolist() == list(range(4, 16))
+
+    # 4. A whole tiny run through the CLI: one MC package with the stand-in codebook.
+    def test_a_complete_tiny_run_writes_the_package(snapshot, tmp_path, monkeypatch):
+        root, output = tmp_path / "run", tmp_path / "output"
+        root.mkdir()
+        tiny.prepare(root, monkeypatch.setattr)
+        recipe = cli.Recipe.load(tiny.write_recipe(tmp_path / "recipe.toml", snapshot, output))
+        cli.preflight(recipe, root, device="cpu")
+        result = cli.run(recipe, root, device="cpu", workers=1, budgets=tiny.glm_tiny.BUDGETS)
+        assert result["status"] == "complete"
+        (name, package), = result["packages"].items()
+        package = Path(package["output"])
+        config = json.loads((package / "config.json").read_text())
+        assert config["architectures"] == ["Qwen4MoeForConditionalGeneration"]
+        assert config["quantization_config"]["quant_method"] == "exl3"
+        assert config["text_config"]["quantization_config"] == config["quantization_config"]
+        assert config["text_config"]["num_hidden_layers"] == tiny.LAYERS
+        weight_map = json.loads((package / "model.safetensors.index.json").read_text())["weight_map"]
+        source = sourcing.SnapshotSource(snapshot)
+        inventory = source.inventory()
+
+        def tensor(name):
+            with safe_open(str(package / weight_map[name]), "pt") as file:
+                return file.get_tensor(name)
+
+        def original(name):
+            with safe_open(str(snapshot / inventory[name].file), "pt") as file:
+                return file.get_tensor(name)
+        scale = f"{PREFIX}layers.1.ple.ple_embedding.ngram_embedding.weight_scale"
+        assert torch.equal(tensor(scale), torch.tensor([tiny.SCALE], dtype=torch.bfloat16))
+        for k in range(tiny.SHARDS):
+            shard = f"{PREFIX}layers.1.ple.ple_embedding.ngram_embedding.shard_{k}.weight"
+            stored = tensor(shard)
+            assert stored.dtype == torch.float8_e4m3fn
+            expected = (original(shard) / torch.tensor([tiny.SCALE], dtype=torch.bfloat16)).to(torch.float8_e4m3fn)
+            assert torch.equal(stored.view(torch.uint8), expected.view(torch.uint8))
+            assert weight_map[shard].startswith("tables-") and weight_map[scale].startswith("tables-")
+        mtp = [name for name in inventory if name.startswith("mtp.")]
+        for name in [*mtp, f"{PREFIX}layers.0.linear_attn.in_proj_a.weight", "model.visual.blocks.0.attn.qkv.weight"]:
+            assert torch.equal(tensor(name).view(torch.uint8), original(name).view(torch.uint8)), name
+        assert f"{PREFIX}layers.3.mlp.experts.7.down_proj.trellis" in weight_map
+        assert f"{PREFIX}layers.3.mlp.experts.gate_up_proj" not in weight_map
+        assert f"{PREFIX}layers.0.linear_attn.in_proj_qkv.weight" in weight_map       # original view: BF16 core
+        k8 = json.loads((package / "model.k8.safetensors.index.json").read_text())["weight_map"]
+        assert f"{PREFIX}layers.0.linear_attn.in_proj_qkv.trellis" in k8 and "lm_head.trellis" in k8
+        assert f"{PREFIX}layers.3.self_attn.indexer.index_qk_proj.trellis" in k8
+        assert f"{PREFIX}layers.0.linear_attn.in_proj_b.weight" in k8 and "mtp.fc_embedding.weight" in k8
+        for asset in qwen4_moe.ASSETS:
+            assert (package / asset).read_bytes() == (snapshot / asset).read_bytes()
+        # Held-out bars from the packed bytes on the preflight units, then the package checks: the
+        # format and every native byte (the PLE shards against their conversion, the scale against
+        # the adapter's). The golden decode is the codebook plugin's, not the adapter's.
+        codec = encode.ForkCodec("mul1")
+        subject = qwen4_moe.Adapter(source, [])
+        plan = cli._plan(recipe, subject, codec.codebook)
+        heldout = [torch.as_tensor(ids) for ids in subject.probes(tiny.records(root, recipe, "heldout")[0])]
+        probe = qwen4_moe.Adapter(source, heldout, units=subject.preflight_units())
+        rows = verify.heldout(probe, plan, codec, package, root, device="cpu")
+        core = {(m.name, bits) for unit in probe.units() for m in probe.modules(unit) if not m.expert
+                for bits in m.bits}
+        assert {(row["module"], row["bits"]) for row in rows} >= core
+        assert len(rows) == len(core) + 4 * 3                     # one expert in each routed layer
+        assert all(0 < row["heldout_nmse"] <= row["heldout_bar"] for row in rows)
+        checked = verify.package(subject, plan, codec.codebook, package, exhaustive=True)
+        assert checked["views"] == ["original", "k8-compact", "k6-compact"]
+
+    # 5. The corpus renderer: the checkpoint's own tokenizer, as the official example renders.
+    def test_the_native_tokenizer_renders_the_official_example_with_the_panel_kwargs():
+        if not (REAL / "tokenization_qwen4.py").is_file():
+            pytest.skip(f"the Qwen4-35B-A3B snapshot is not mounted: {REAL}")
+        pytest.importorskip("tiktoken", reason="the Qwen4 tokenizer needs tiktoken, which the dev image lacks")
+        pytest.importorskip("xgrammar", reason="Transformers' remote-code import check needs xgrammar (imported "
+                                               "lazily by tokenization_qwen4.py), which the dev image lacks")
+        lock = json.loads(qwen4_moe.LOCK.read_text())
+        tokenizer = qwen4_moe.Adapter.tokenizer(REAL)
+        example = "Write a Python function to merge two sorted linked lists. <think>"
+        ids = tokenizer.apply_chat_template([dict(role="user", content=example)], **qwen4_moe.CHAT)
+        assert ids == lock["pilot_input_ids"]
+        for name in qwen4_moe.TOKENIZER_ASSETS:
+            assert (REAL / name).is_file()
+        assert hashlib.sha256((REAL / "tokenizer_config.json").read_bytes()).hexdigest() == \
+            lock["snapshot_files"]["tokenizer_config.json"]

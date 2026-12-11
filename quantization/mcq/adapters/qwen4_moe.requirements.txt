@@ -1,0 +1,19 @@
+# The vendor Transformers the qwen4_moe adapter runs (Qwen4MoeForConditionalGeneration is not in the
+# pinned third_party/transformers fork): the release whose model files python/reference/families/
+# qwen4_moe/reference-lock.json pins, plus the newer hub stack it imports. Installed with --no-deps over
+# the dev image (whose torch, numpy, tokenizers and safetensors it reuses) by qwen4_moe_vendor.sh, and put
+# on PYTHONPATH in place of third_party/transformers/src. x86-64, CPython 3.12.
+transformers==5.26.0 --hash=sha256:2d004b7a9b721d2ce91cacdedc938215cdf5627a1cb4bf86a0e9c3d314a62dd1
+huggingface-hub==2.7.0 --hash=sha256:25ba03433b07d6283d9e2e44dec70dc81995018c2800d72653dcb2ec2a2f8ad6
+click==8.5.1 --hash=sha256:8bb5376d2006950386f8c6427613334a2acadc5f559cb80e638d00b4df957e37
+hf-xet==1.8.2 --hash=sha256:37ca99065226ae1795d51108603d3b7822e2f95b6e643aa10a10ab59d0704802
+httpx2==2.18.1 --hash=sha256:72412b3d2491b60287ed0d261b197e3b1b884212a2054925cc486a8f3d878372
+httpcore2==2.18.1 --hash=sha256:7efa2a2bb6ee1c499859276252e65083b7ac434f9781a96c9a6d7178b9eec252
+truststore==0.10.5 --hash=sha256:9aaaedaefaf06d8b206278cf8b5012bc897f485a874503501e12d776df78951c
+idna==3.22 --hash=sha256:31a31af1332d71003834bba75d6ace36b5c68932a27e803d745d3fb0e78988e4
+kernels==0.19.1 --hash=sha256:e17104ea57199cac5fa61623c2dbc0a643a902e3c0acdefc574c332a57e0266c
+tomlkit==0.15.3 --hash=sha256:a83ce6de3b648e68dd9b50aabadad749ba823eb58b1d026f3c0a283c4767a9c1
+# The checkpoint's own tokenizer (tokenization_qwen4.py imports tiktoken; Transformers' remote-code import
+# check also requires xgrammar, which python/pyproject.toml pins), for the corpus step.
+tiktoken==0.14.0 --hash=sha256:7896eea257fe497a2b7134474d909156c6744ce8da35bce88011a960e008aa0d
+xgrammar==0.2.6 --hash=sha256:bbf25df4433706ae207d3355e982c4d76470b9c4a7fa910d11b3e9146b31af74
