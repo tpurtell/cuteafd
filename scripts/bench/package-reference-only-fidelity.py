@@ -539,12 +539,129 @@ def qwen_hosted_panel(panel):
              "cuteafd.qwen4_moe.hosted-own-text/3", "cuteafd.qwen4_moe.hosted-own-text/4"))
 
 
+# Qwen4's physical native F32 proof is frozen at c06. Publication may name
+# c93 only through the separately reviewed, exact non-MTP equivalence cert.
+# Fail closed until the actual post-score certificate has been reviewed.
+QWEN_TARGET_ROOT_REVISION = "c93e56b88723044caa5fb44d752795e41f7a0cc8"
+QWEN_SCORER_COMMIT = "87e808c09d1a82525981555b92eba2595dc58d82"
+QWEN_ROOT_EQUIVALENCE_SHA256 = None
+QWEN_ROOT_EQUIVALENCE_SCHEMA = "cuteafd.qwen4_moe.non-mtp-equivalence/1"
+QWEN_ROOT_EQUIVALENCE_COUNTS = {
+    "total_tensors": 1466, "non_mtp_tensors": 1435,
+    "checked_changed_shard_non_mtp": 1207, "identical_blob_non_mtp": 228,
+    "scorer_read_tensors": 1102, "excluded_mtp_tensors": 31, "changed_mtp_tensors": 31,
+}
+QWEN_ROOT_EQUIVALENCE_FIELDS = {
+    "schema", "checkpoint", "scoring_source_revision", "target_root_revision",
+    "scorer_source_commit", "arithmetic_path_sha256", "scoring_source_pin_sha256",
+    "scoring_lfs_lock_sha256", "config_sha256", "tokenizer_sha256", "tokenizer_files",
+    "tensor_index_sha256", "scoring_headers_sha256", "target_headers_sha256",
+    "scoring_lfs_inventory_sha256", "target_lfs_inventory_sha256", "read_set_sha256",
+    "evidence_manifest_sha256", "changed_mtp_names_sha256", "counts", "passed",
+}
+
+
+def validate_qwen_root_equivalence(path, meta, panel, source_pin, *, approved_sha256):
+    """Validate compact cert only after reopening the immutable c06 raw proof.
+
+    The trust anchor is the exact reviewed canonical digest, never a caller's
+    self-attested passed/count assertion. The package entry point has no
+    digest override. The keyword here allows protocol-only unit testing.
+    """
+    from families.qwen4_moe import sources, qualification
+    from families.qwen4_moe.hosted_text import unique_json
+
+    if (panel.get("family") != "qwen4_moe" or meta.get("geometry") != NATIVE_QWEN4_GEOMETRY):
+        raise ValueError("root equivalence is exclusive to native Qwen4 F32 publication")
+    if not sources.digest_is_sha256(approved_sha256):
+        raise ValueError("reviewed Qwen4 root-equivalence certificate SHA is not bound")
+    if path is None or Path(path).is_symlink() or not Path(path).is_file():
+        raise ValueError("Qwen4 publication requires the reviewed root-equivalence certificate")
+    raw = Path(path).read_bytes()
+    cert = unique_json(raw)
+    if not isinstance(cert, dict) or set(cert) != QWEN_ROOT_EQUIVALENCE_FIELDS:
+        raise ValueError("Qwen4 root-equivalence certificate schema fields differ")
+    cert_bytes = canonical(cert)
+    cert_sha = hashlib.sha256(cert_bytes).hexdigest()
+    if raw not in (cert_bytes, cert_bytes + b"\n") or cert_sha != approved_sha256:
+        raise ValueError("Qwen4 root-equivalence certificate canonical SHA differs")
+    if (cert["passed"] is not True or cert["counts"] != QWEN_ROOT_EQUIVALENCE_COUNTS
+            or any(type(v) is not int for v in cert["counts"].values())
+            or not sources.digest_is_sha256(cert["evidence_manifest_sha256"])):
+        raise ValueError("Qwen4 root-equivalence certificate coverage differs")
+    source_sha = hashlib.sha256(canonical(source_pin)).hexdigest()
+    proof = meta.get(NATIVE_QWEN4_PROOF, {})
+    if (panel.get("checkpoint") != sources.CHECKPOINT or meta.get("checkpoint") != sources.CHECKPOINT
+            or panel.get("reference_snapshot") != qualification.IDENTITY
+            or meta.get("snapshot_identity") != qualification.IDENTITY
+            or meta.get("source_pin") != source_pin or source_pin.get("checkpoint") != sources.CHECKPOINT
+            or source_pin.get("revision") != sources.REVISION
+            or meta.get("harness_commit") != QWEN_SCORER_COMMIT
+            or meta.get("set_sha256") != panel.get("set_sha256")
+            or proof.get("set_sha256") != panel.get("set_sha256")
+            or proof.get("snapshot_identity") != qualification.IDENTITY
+            or proof.get("arithmetic_path_sha256") != source_pin.get("arithmetic_path_sha256")
+            or proof.get("longest_window_fit", {}).get("source_pin_sha256") != source_sha
+            or proof.get("same_length_replay", {}).get("source_pin_sha256") != source_sha):
+        raise ValueError("Qwen4 root-equivalence source must remain the actual sealed c06 proof")
+    # Old source facts are those independently reopened by the reference
+    # validator. The new target facts and read-set identities are frozen by
+    # the reviewed equivalence audit; no target payload/forward claim.
+    expected = {
+        "schema": QWEN_ROOT_EQUIVALENCE_SCHEMA,
+        "checkpoint": sources.CHECKPOINT,
+        "scoring_source_revision": sources.REVISION,
+        "target_root_revision": QWEN_TARGET_ROOT_REVISION,
+        "scorer_source_commit": QWEN_SCORER_COMMIT,
+        "arithmetic_path_sha256": source_pin.get("arithmetic_path_sha256"),
+        "scoring_source_pin_sha256": source_sha,
+        "scoring_lfs_lock_sha256": source_pin.get("lfs_lock_sha256"),
+        "config_sha256": qualification.IDENTITY["config_sha256"],
+        "tokenizer_sha256": qualification.IDENTITY["tokenizer_sha256"],
+        "tokenizer_files": qualification.IDENTITY["tokenizer_files"],
+        "tensor_index_sha256": sources.METADATA["model.safetensors.index.json"],
+        "scoring_headers_sha256": sources.HEADERS_SHA256,
+        "target_headers_sha256": sources.HEADERS_SHA256,
+        "scoring_lfs_inventory_sha256": source_pin.get("payload_inventory_sha256"),
+        "target_lfs_inventory_sha256": "075acef89cee79f630e43fbce88f036a809d3a46eb81627c244e7dbc2cdb62ec",
+        "read_set_sha256": "39f5fcf522ee9134948fd94e6d7ef7a967b0028adc7db248fd33342aea44ef0b",
+        "changed_mtp_names_sha256": "20c1434311dfe591366e00420920a9ff59a5f99be2d2e897796f5a583b902b34",
+    }
+    if (source_pin.get("arithmetic_path_sha256") != "81f0c8459819a3bd2a14817a7afdbd85697c197826725197235b17569f00e066"
+            or source_pin.get("lfs_lock_sha256") != "50244a27bbac855e7a335b5c2d088cfdd3de0f67359df74c83127b93cc02cc02"
+            or source_pin.get("payload_inventory_sha256") != "f4b5e3f40bdce92f030e8e897de18e309dac7514b97699bace201530d402433c"
+            or source_pin.get("headers_sha256") != sources.HEADERS_SHA256
+            or source_pin.get("config_sha256") != qualification.IDENTITY["config_sha256"]
+            or any(cert[k] != v for k, v in expected.items())):
+        raise ValueError("Qwen4 root-equivalence certificate source or target binding differs")
+    validate_public_metadata(cert)
+    return {
+        "scoring_source_revision": cert["scoring_source_revision"],
+        "target_root_revision": cert["target_root_revision"],
+        "root_equivalence_sha256": cert_sha,
+    }, cert
+
+
+def qwen_root_equivalence_note(lineage):
+    if lineage is None:
+        return ""
+    return (f'Physical F32 scoring used BF16 root `{lineage["scoring_source_revision"]}`; '
+            f'publication target `{lineage["target_root_revision"]}` is bound by the reviewed non-MTP '
+            f'root-equivalence certificate `{lineage["root_equivalence_sha256"]}` in qualification.json. '
+            'All 1,435 non-MTP tensors are equivalent; 31 MTP tensors are excluded from scoring and proof. '
+            'Config, tokenizer and tensor index are unchanged. No new target-root physical execution, '
+            'target payload verification or engine parity is claimed. All raw scoring provenance remains at the source root.\n')
+
+
 def package(source, out, config, tokenizer_path, license_path, identity=None, *, expected_source_pins=None,
-            text_source_description=None, text_source_provenance=None):
+            text_source_description=None, text_source_provenance=None, root_equivalence=None):
     if out.exists() or not config or any(c not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.' for c in config) or config in ('.', '..'):
         raise ValueError('output must be fresh and config must be a safe component')
     read = lambda name: json.loads(contained(source, name).read_text())
     meta, panel = read('golden/meta.json'), read('golden/windows.json')
+    if root_equivalence is not None and panel.get('family') != 'qwen4_moe':
+        raise ValueError('root equivalence is exclusive to native Qwen4 F32 publication')
+    root_lineage = root_certificate = None
     geometry_name = reference_geometry(meta, panel, require_native_qwen4=True)
     if geometry_name == NATIVE_QWEN4_GEOMETRY:
         validate_native_standard_panel(panel)
@@ -611,6 +728,12 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
             raise ValueError('native F32 validation vocabulary or proof binding differs')
         if canonical(meta["source_pin"]) != canonical(expected_source_pins):
             raise ValueError("native F32 package source differs from independently verified typed pins")
+        # The original raw validator has run above, on c06, without any
+        # lineage override. Bind certificate only after its actual source
+        # pins/proof were independently reopened, before writing output.
+        root_lineage, root_certificate = validate_qwen_root_equivalence(
+            root_equivalence, meta, panel, expected_source_pins,
+            approved_sha256=QWEN_ROOT_EQUIVALENCE_SHA256)
         cross = proof['cross_length_agreement']
         qualification_scope = "reference logits, storage, exact same-length replay and bounded cross-length agreement"
         geometry_note = ("Each Qwen4 window was scored independently at its true length in native F32. "
@@ -723,6 +846,8 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
                          reference_provenance=provenance, panel_caveat=caveat)
     if provider_provenance is not None:
         qualification['text_source_provenance'] = provider_provenance
+    if root_lineage is not None:
+        qualification.update(root_lineage, root_equivalence=root_certificate)
     validate_public_metadata(qualification)
     (destination / 'qualification.json').write_bytes(canonical(qualification) + b'\n')
     snapshot = meta['snapshot_identity']
@@ -736,6 +861,9 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
                     packaging_source_sha256=digest(Path(__file__)),
                     publication_status='REFERENCE',
                     text_checkpoint=panel['generation_arm']['checkpoint'], panel_caveat=caveat)
+    if root_lineage is not None:
+        manifest.update(root_lineage)
+        manifest['root_checkpoint']['revision'] = root_lineage['target_root_revision']
     if official_full or native_f32:
         manifest['reference_execution'] = dict(geometry=geometry_name, tiling=False, head='full-length')
     if launch_note:
@@ -787,6 +915,7 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
     )
     card = (f'# {config}\n\nNumerical fidelity reference dataset, not a training corpus or a general quality ranking.\n\n'
             f'Official {precision}: `{snapshot["checkpoint"]}` at `{snapshot["snapshot_revision"]}`.\n'
+            f'{qwen_root_equivalence_note(root_lineage)}'
             f'{text_description}'
             f'{panel_description}'
             f'The bench quick subset is {",".join(panel["quick_windows"])} ({512 * len(panel["quick_windows"]):,} rows).\n\n'
@@ -829,12 +958,15 @@ def main():
         parser.add_argument('--' + name, required=True, type=Path)
     parser.add_argument('--config', required=True)
     parser.add_argument('--identity-proof', type=Path, help='audited token-identity proof to a later manifest')
+    parser.add_argument('--root-equivalence', type=Path,
+                        help='exact reviewed Qwen4 non-MTP root-equivalence certificate (no digest override)')
     parser.add_argument('--text-source-description', help='public text provenance; required for API text: model, provider, effort, hosted precision and independent reference logits')
     parser.add_argument('--text-source-provenance', type=Path, help='optional JSON file recording captured text-source endpoint/provider metadata and any provider limitation')
     args = parser.parse_args()
     print(json.dumps(package(args.source, args.out, args.config, args.tokenizer, args.license,
                              args.identity_proof, text_source_description=args.text_source_description,
-                             text_source_provenance=args.text_source_provenance), indent=2))
+                             text_source_provenance=args.text_source_provenance,
+                             root_equivalence=args.root_equivalence), indent=2))
     print('Staged only; no upload or engine qualification performed.')
 
 
