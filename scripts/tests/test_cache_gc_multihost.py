@@ -476,6 +476,9 @@ def _build_cluster_at(base_dir: Path, monkeypatch) -> dict:
     repo.mkdir()
     cfg = repo / 'peerswarm.toml'
     cfg.write_text(SAMPLE_PEERSWARM_TOML, encoding='utf-8')
+    # Minimal repo entrypoint stubs so relative `./run.sh` / `wip.sh` commands in fixtures resolve cleanly.
+    for stub_name in ('run.sh', 'wip.sh', 'build.sh', 'stop.sh'):
+        (repo / stub_name).write_text('#!/usr/bin/env bash\n# test stub\n', encoding='utf-8')
     state_dir = repo / 'peerswarm.state'
     raptor_cache = state_dir / 'caches'
     raptor_cache.mkdir(parents=True)
@@ -758,7 +761,8 @@ def test_wip_containers_docker_top_gpu_serving_and_two_phase_apply(cluster):
     conn = sqlite3.connect(str(cluster['db']))
     conn.execute(
         "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, status) "
-        "VALUES ('build-job-ref', 'u1.service', 'kakapo', 'claude', '/tmp', '[\"kakapo\"]', 'WIP_INSTANCE=job-ref ./wip.sh', 'running')"
+        "VALUES ('build-job-ref', 'u1.service', 'kakapo', 'claude', ?, '[\"kakapo\"]', 'WIP_INSTANCE=job-ref ./wip.sh', 'running')",
+        (str(cluster['repo']),),
     )
     conn.commit()
     conn.close()
@@ -7534,10 +7538,11 @@ def test_active_job_script_truncation_unreadable_fifo_and_cap_fail_closed(cluste
     def run_kakapo(host: str, payload: dict, timeout: int) -> dict:
         return agent.run_host_agent({**payload, 'cache_root': str(kakapo_cache), 'docker_bin': str(fake_dk)})
 
-    # Sub-case A: Truncated (> 64 KiB) active script where slot token appears past 64 KiB.
-    big_sh = scripts_dir / 'big-70k.sh'
+    # Sub-case A: Truncated (> _JOB_SCRIPT_MAX_BYTES) active script where slot token appears past the cap.
+    big_sh = scripts_dir / 'big-over-cap.sh'
+    pad_lines = (mh._JOB_SCRIPT_MAX_BYTES // 6) + 200
     big_sh.write_text(
-        '#!/usr/bin/env bash\n' + ('# pad\n' * 12000) + 'docker exec cuteafd-coordinator-wip-victim true\n',
+        '#!/usr/bin/env bash\n' + ('# pad\n' * pad_lines) + 'docker exec cuteafd-coordinator-wip-victim true\n',
         encoding='utf-8',
     )
     assert big_sh.stat().st_size > mh._JOB_SCRIPT_MAX_BYTES
@@ -7617,11 +7622,11 @@ def test_active_job_script_truncation_unreadable_fifo_and_cap_fail_closed(cluste
     finally:
         os.chmod(unreadable_sh, 0o644)
 
-    # Sub-case C: Missing referenced script AND file-cap (> 8 files) active script -> both fail closed!
+    # Sub-case C: Missing referenced script AND file-cap (> _JOB_SCRIPT_MAX_FILES) active script -> both fail closed!
     cap_dir = scripts_dir / 'cap-chain'
     cap_dir.mkdir(parents=True, exist_ok=True)
     many_refs = []
-    for i in range(9):
+    for i in range(mh._JOB_SCRIPT_MAX_FILES + 1):
         h = cap_dir / f'h{i}.sh'
         h.write_text('#!/usr/bin/env bash\necho ok\n', encoding='utf-8')
         many_refs.append(f'bash {h}')
@@ -7729,3 +7734,531 @@ def test_wip_slots_record_item_id_metadata_and_unbounded_item_job_history(cluste
     kept_map = {k['target']: k['reasons'] for k in kh['kept']}
     assert any('active_wip_slot:n1inst' in r for r in kept_map[str(agent.real(r_n1))]), kept_map
     assert any('referenced_by_active_item_job:#100' in r for r in kept_map[str(agent.real(r_deep))]), kept_map
+
+
+def test_inline_c_dirname_chained_vars_env_and_container_paths_parsing(tmp_path, monkeypatch):
+    """Review #1907 I1 + N1 + N2 + container-path filtering:
+    1. `bash -c` / `sh -c` / `bash -lc` / `python3 -c` NEVER treat the inline body as a filename;
+       they extract WIP tokens directly from the inline body AND scan scripts referenced inside it.
+    2. `$(dirname "$0")`, `$(dirname "${BASH_SOURCE[0]}")`, `$(cd "$(dirname ...)" && pwd)`,
+       `$(dirname "$D")`, `${BASH_SOURCE%/*}`, `${0%/*}`, and `)` lookbehind work cleanly.
+    3. Bare chained dir vars (`T=$D`, `U=${T}` — N1), `$HOME/...`, `mktemp` ephemeral vars,
+       and workdir-resolvable inherited vars (N2) work cleanly.
+    4. Container-internal paths after `docker run`/`docker exec`/`bwrap` or under known container
+       mount prefixes (`/work/src/`, `/wip/`, `/workspace/`, `/opt/`, `/pmul-...`) are ignored
+       while still extracting WIP container tokens and scanning post-`&&` host scripts."""
+    state_dir = tmp_path / 'state'
+    work_dir = state_dir / 'work' / 'task'
+    sub_dir = work_dir / 'sub'
+    sub_dir.mkdir(parents=True)
+    base_roots = (Path(os.path.realpath(state_dir)),)
+
+    # 1. Inline bash -c, sh -c, bash -lc (#10579 shape), python3 -c
+    foo_sh = work_dir / 'foo.sh'
+    foo_sh.write_text('#!/usr/bin/env bash\ndocker exec cuteafd-coordinator-wip-in1 true\n', encoding='utf-8')
+    cap_sh = work_dir / 'capture.sh'
+    cap_sh.write_text('#!/usr/bin/env bash\nWIP_INSTANCE=cap579\n', encoding='utf-8')
+    py_sub = work_dir / 'py_helper.sh'
+    py_sub.write_text('#!/usr/bin/env bash\ndocker exec cuteafd-coordinator-wip-py1 true\n', encoding='utf-8')
+
+    t1, _p1, f1 = mh._extract_wip_tokens_and_paths_from_job(
+        f"bash -c 'bash {foo_sh} && echo wip-xyz'", str(work_dir), base_roots,
+    )
+    assert f1 == [], f1
+    assert {'in1', 'cuteafd-coordinator-wip-in1', 'xyz', 'wip-xyz'}.issubset(set(t1)), t1
+
+    t2, _p2, f2 = mh._extract_wip_tokens_and_paths_from_job(
+        'bash -c \'echo "ae3750cc  PACKET-SHA256SUMS" | sha256sum -c --strict - && exec bash ./capture.sh\'',
+        str(work_dir), base_roots,
+    )
+    assert f2 == [], f2
+    assert 'cap579' in t2, t2
+
+    t3, _p3, f3 = mh._extract_wip_tokens_and_paths_from_job(
+        f'python3 -c \'import subprocess; subprocess.run(["bash", "{py_sub}"]); print("wip-pytok")\'',
+        str(work_dir), base_roots,
+    )
+    assert f3 == [], f3
+    assert {'py1', 'pytok', 'wip-pytok'}.issubset(set(t3)), t3
+
+    # 2. Self-dir expressions + N1 bare chained dir vars + `)` lookbehind guard
+    (sub_dir / 'hw1.sh').write_text('#!/usr/bin/env bash\nWIP_INSTANCE=dn1\n', encoding='utf-8')
+    (sub_dir / 'hw2.sh').write_text('#!/usr/bin/env bash\nWIP_INSTANCE=dn2\n', encoding='utf-8')
+    (sub_dir / 'hw3.sh').write_text('#!/usr/bin/env bash\nWIP_INSTANCE=dn3\n', encoding='utf-8')
+    (sub_dir / 'hw4.sh').write_text('#!/usr/bin/env bash\nWIP_INSTANCE=dn4\n', encoding='utf-8')
+    (work_dir / 'parent_hw.sh').write_text('#!/usr/bin/env bash\nWIP_INSTANCE=dnparent\n', encoding='utf-8')
+    (sub_dir / 'chained.sh').write_text('#!/usr/bin/env bash\nWIP_INSTANCE=chainn1\n', encoding='utf-8')
+    driver_dn = sub_dir / 'driver_dn.sh'
+    driver_dn.write_text(
+        '#!/usr/bin/env bash\n'
+        'bash "$(dirname "$0")/hw1.sh"\n'
+        'bash "$(dirname "${BASH_SOURCE[0]}")/hw2.sh"\n'
+        'bash "${BASH_SOURCE%/*}/hw3.sh"\n'
+        'bash "$(dirname "$(readlink -f "$0")")/hw4.sh"\n'
+        'D=$(cd "$(dirname "$0")" && pwd)\n'
+        'P=$(dirname "$D")\n'
+        'T=$D\n'
+        'U="${T}"\n'
+        'bash "$P/parent_hw.sh"\n'
+        'bash "$U/chained.sh"\n'
+        'echo "ignore_unknown=$(some_func)/should_not_be_root_abs.sh"\n',
+        encoding='utf-8',
+    )
+    t4, _p4, f4 = mh._extract_wip_tokens_and_paths_from_job(
+        f'bash {driver_dn}', str(work_dir), base_roots,
+    )
+    assert f4 == [], f4
+    assert {'dn1', 'dn2', 'dn3', 'dn4', 'dnparent', 'chainn1'}.issubset(set(t4)), t4
+
+    # 3. N2: $HOME expansion, mktemp ephemeral vars, inherited var resolving under workdir vs missing
+    monkeypatch.setenv('HOME', str(state_dir))
+    (work_dir / 'home_target.sh').write_text('#!/usr/bin/env bash\nWIP_INSTANCE=hometok\n', encoding='utf-8')
+    (work_dir / 'sib_target.sh').write_text('#!/usr/bin/env bash\nWIP_INSTANCE=sibtok\n', encoding='utf-8')
+    env_driver = work_dir / 'env_driver.sh'
+    env_driver.write_text(
+        '#!/usr/bin/env bash\n'
+        'S=$HOME/work/task\n'
+        'G=$(mktemp -d "$S/tmp.XXXXXX")\n'
+        'cat <<EOF > "$G/ephemeral.sh"\n'
+        'echo ok\n'
+        'EOF\n'
+        'bash "$G/ephemeral.sh"\n'
+        'bash "$S/home_target.sh"\n'
+        'bash "$UNDEF_DIR/sib_target.sh"\n',
+        encoding='utf-8',
+    )
+    t5, _p5, f5 = mh._extract_wip_tokens_and_paths_from_job(
+        f'bash {env_driver}', str(work_dir), base_roots,
+    )
+    assert f5 == [], f5
+    assert {'hometok', 'sibtok'}.issubset(set(t5)), t5
+
+    # Truly unresolvable inherited env var still fails closed with unresolved_relative
+    env_bad = work_dir / 'env_bad.sh'
+    env_bad.write_text('#!/usr/bin/env bash\nbash "$UNKNOWN_ROOT/nonexistent_helper.sh"\n', encoding='utf-8')
+    _t5b, _p5b, f5b = mh._extract_wip_tokens_and_paths_from_job(
+        f'bash {env_bad}', str(work_dir), base_roots,
+    )
+    assert any(f['reason'] == 'unresolved_relative' for f in f5b), f5b
+
+    # 4. Container-internal paths (#10580/#10584 shape) + post-docker host script + docker exec WIP token
+    post_sh = work_dir / 'post_docker.sh'
+    post_sh.write_text('#!/usr/bin/env bash\nWIP_INSTANCE=afterdk\n', encoding='utf-8')
+    docker_cmd = (
+        "bash -lc '\n"
+        "set -euo pipefail\n"
+        'docker exec cuteafd-coordinator-wip-dk1 bash /wip/source/scripts/inner.sh\n'
+        'docker run --rm --gpus all -v "$PWD":/work/src:ro \\\n'
+        '  cuteafd-coordinator-dev:tc-abc \\\n'
+        '  pytest -v /work/src/tests/integration/test_a.py \\\n'
+        '    /workspace/cuteafd/scripts/in_container.py \\\n'
+        '    /opt/gate/preflight.sh /pmul-abc/run.sh /export-slots/check.sh && bash ./post_docker.sh\n'
+        "'"
+    )
+    t6, _p6, f6 = mh._extract_wip_tokens_and_paths_from_job(docker_cmd, str(work_dir), base_roots)
+    assert f6 == [], f6
+    assert {'dk1', 'cuteafd-coordinator-wip-dk1', 'afterdk'}.issubset(set(t6)), t6
+
+
+def test_resolve_before_driver_skip_scans_local_and_untracked_skips_clean_tracked(tmp_path):
+    """Review #1907 I2: resolve candidate paths BEFORE skipping drivers.
+    - Job-local `./run.sh` in `peerswarm.state/work/data/...` IS scanned (NEVER skipped!).
+    - Untracked `<worktree>/scripts/dev/my-hw-chain.sh` IS scanned (NEVER skipped!).
+    - Dirty modified tracked `<worktree>/run.sh` IS scanned!
+    - Clean unmodified git-tracked `<worktree>/wip.sh` IS skipped cleanly."""
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    subprocess.run(['git', 'init', '-b', 'main', str(repo)], check=True, capture_output=True)
+    subprocess.run(['git', '-C', str(repo), 'config', 'user.email', 'test@example.com'], check=True, capture_output=True)
+    subprocess.run(['git', '-C', str(repo), 'config', 'user.name', 'Test'], check=True, capture_output=True)
+
+    (repo / 'scripts/lib').mkdir(parents=True)
+    (repo / 'scripts/dev').mkdir(parents=True)
+    (repo / 'scripts/lib/release-common.sh').write_text('#!/usr/bin/env bash\n', encoding='utf-8')
+    # Clean tracked wip.sh intentionally references a nonexistent script & exceeds 1 MiB — skipping avoids noise.
+    (repo / 'wip.sh').write_text(
+        '#!/usr/bin/env bash\n' + ('# pad\n' * 200000) + 'bash /nonexistent/should_be_skipped.sh\n',
+        encoding='utf-8',
+    )
+    (repo / 'run.sh').write_text('#!/usr/bin/env bash\necho clean\n', encoding='utf-8')
+    subprocess.run(['git', '-C', str(repo), 'add', 'scripts/lib/release-common.sh', 'wip.sh', 'run.sh'], check=True, capture_output=True)
+    subprocess.run(['git', '-C', str(repo), 'commit', '-m', 'init'], check=True, capture_output=True)
+
+    state_dir = repo / 'peerswarm.state'
+    local_task = state_dir / 'work/data/2026/12/11/task-rs1'
+    local_task.mkdir(parents=True)
+    # 1. Relative ./run.sh inside peerswarm.state/work/data/... naming rs1 -> MUST be scanned!
+    (local_task / 'run.sh').write_text(
+        '#!/usr/bin/env bash\ndocker exec cuteafd-coordinator-wip-rs1 true\n', encoding='utf-8',
+    )
+    # 2. Untracked <worktree>/scripts/dev/my-hw-chain.sh naming rs2 -> MUST be scanned!
+    untracked_dev = repo / 'scripts/dev/my-hw-chain.sh'
+    untracked_dev.write_text(
+        '#!/usr/bin/env bash\ndocker exec cuteafd-coordinator-wip-rs2 true\n', encoding='utf-8',
+    )
+
+    base_roots = (Path(os.path.realpath(repo)), Path(os.path.realpath(state_dir)))
+    cache: dict[Path, frozenset[str] | None] = {}
+
+    # Case 1: relative ./run.sh in scratch task dir
+    t1, _p1, f1 = mh._extract_wip_tokens_and_paths_from_job(
+        'bash ./run.sh', str(local_task), base_roots, tracked_files_cache=cache,
+    )
+    assert f1 == [], f1
+    assert 'rs1' in t1 and 'cuteafd-coordinator-wip-rs1' in t1, t1
+
+    # Case 2: untracked scripts/dev/my-hw-chain.sh in repo checkout
+    t2, _p2, f2 = mh._extract_wip_tokens_and_paths_from_job(
+        f'bash {untracked_dev}', str(repo), base_roots, tracked_files_cache=cache,
+    )
+    assert f2 == [], f2
+    assert 'rs2' in t2 and 'cuteafd-coordinator-wip-rs2' in t2, t2
+
+    # Case 3: clean git-tracked wip.sh -> skipped cleanly with 0 failures!
+    t3, _p3, f3 = mh._extract_wip_tokens_and_paths_from_job(
+        './wip.sh --slot my-clean-slot', str(repo), base_roots, tracked_files_cache=cache,
+    )
+    assert f3 == [], f3
+    assert 'my-clean-slot' in t3, t3
+
+    # Case 4: locally modified (dirty) tracked run.sh -> NOT skipped, scanned for rs3!
+    (repo / 'run.sh').write_text(
+        '#!/usr/bin/env bash\ndocker exec cuteafd-coordinator-wip-rs3 true\n', encoding='utf-8',
+    )
+    t4, _p4, f4 = mh._extract_wip_tokens_and_paths_from_job(
+        'bash ./run.sh', str(repo), base_roots, tracked_files_cache={},
+    )
+    assert f4 == [], f4
+    assert 'rs3' in t4, t4
+
+
+def test_out_of_root_zero_stat_and_o_nofollow_symlink_swap(tmp_path, monkeypatch):
+    """Review #1907 N3:
+    1. Out-of-root paths (e.g. `/mnt/sparknest/...`) MUST fail `outside_allowed_roots` lexically
+       with ZERO `os.lstat`/`os.stat`/`os.path.realpath` calls (preventing FUSE mount stalls).
+    2. In-root symlink escaping to an out-of-root file reports `outside_allowed_roots` and NEVER reads it.
+    3. `_read_bounded_regular_script` opens with `O_NOFOLLOW` and refuses symlinks."""
+    state_dir = tmp_path / 'state'
+    work_dir = state_dir / 'work'
+    work_dir.mkdir(parents=True)
+    outside_dir = tmp_path / 'outside'
+    outside_dir.mkdir()
+    secret_sh = outside_dir / 'secret.sh'
+    secret_sh.write_text('#!/usr/bin/env bash\nWIP_INSTANCE=leaked_secret\n', encoding='utf-8')
+    escape_link = work_dir / 'escape.sh'
+    escape_link.symlink_to(secret_sh)
+
+    # Guard os.lstat, os.stat, and os.path.realpath against touching /mnt/sparknest!
+    real_lstat = os.lstat
+    real_stat = os.stat
+    real_realpath = os.path.realpath
+    mnt_touches: list[str] = []
+
+    def guarded_lstat(path, *args, **kwargs):
+        if str(path).startswith('/mnt/sparknest'):
+            mnt_touches.append(f'lstat:{path}')
+            raise AssertionError(f'must not lstat out-of-root FUSE path: {path}')
+        return real_lstat(path, *args, **kwargs)
+
+    def guarded_stat(path, *args, **kwargs):
+        if str(path).startswith('/mnt/sparknest'):
+            mnt_touches.append(f'stat:{path}')
+            raise AssertionError(f'must not stat out-of-root FUSE path: {path}')
+        return real_stat(path, *args, **kwargs)
+
+    def guarded_realpath(path, *args, **kwargs):
+        if str(path).startswith('/mnt/sparknest'):
+            mnt_touches.append(f'realpath:{path}')
+            raise AssertionError(f'must not realpath out-of-root FUSE path: {path}')
+        return real_realpath(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, 'lstat', guarded_lstat)
+    monkeypatch.setattr(os, 'stat', guarded_stat)
+    monkeypatch.setattr(os.path, 'realpath', guarded_realpath)
+
+    base_roots = (Path(real_realpath(state_dir)),)
+    fuse_driver = work_dir / 'fuse_ref.sh'
+    fuse_driver.write_text(
+        '#!/usr/bin/env bash\n'
+        'bash /mnt/sparknest/hf-home/slow_script.sh\n'
+        f'bash {escape_link}\n',
+        encoding='utf-8',
+    )
+    toks, _paths, fails = mh._extract_wip_tokens_and_paths_from_job(
+        f'bash {fuse_driver}', str(work_dir), base_roots,
+    )
+    assert mnt_touches == [], mnt_touches
+    assert 'leaked_secret' not in toks, toks
+    reasons_by_script = {f['script']: f['reason'] for f in fails}
+    assert reasons_by_script.get('/mnt/sparknest/hf-home/slow_script.sh') == 'outside_allowed_roots', fails
+    assert reasons_by_script.get(str(real_realpath(secret_sh))) == 'outside_allowed_roots', fails
+
+    # Direct O_NOFOLLOW verification on _read_bounded_regular_script (even for an in-root symlink!).
+    in_root_real = work_dir / 'real_target.sh'
+    in_root_real.write_text('#!/usr/bin/env bash\necho hi\n', encoding='utf-8')
+    in_root_link = work_dir / 'link_target.sh'
+    in_root_link.symlink_to(in_root_real)
+    text, status, _detail, _ino = mh._read_bounded_regular_script(in_root_link)
+    assert text == ''
+    assert status == 'unreadable'
+
+
+def test_scoped_wip_liveness_blocking_by_item_id_and_remote_host_scanning(cluster):
+    """Review #1907 B1:
+    1. Item-attributed scoping: a failing active job on item_id=591 blocks item_id=591 slots,
+       legacy untagged slots, and mixed (partially untagged) slots, while slots explicitly tagged
+       with a DIFFERENT idle item_id (400) remain cleanly reclaimable.
+    2. An item-less failing job still blocks untagged legacy slots while allowing idle item-400 slots.
+    3. Host scoping & remote-only script scanning: an active job on `cassowary` whose script does
+       NOT exist on `raptor` does NOT block `raptor` or `kakapo`; when `cassowary` itself runs,
+       `cassowary`'s host agent scans the script locally on `cassowary` (protecting slots it names
+       with 0 failures when readable, or failing closed strictly on `cassowary` scoped by item_id
+       when missing/unreadable there)."""
+    raptor_cache = cluster['raptor_cache']
+    kakapo_cache = cluster['remote_caches']['kakapo']
+    cass_cache = cluster['remote_caches']['cassowary']
+    state_dir = raptor_cache.parent
+    age_48h = FIXED_NOW.timestamp() - 48.0 * 3600.0
+
+    # --- Part A: Item-id scoped blocking on coordinator job #9201 (item_id=591) ---
+    fifo_dir = state_dir / 'work/data/2026/12/11/b1-fifo'
+    fifo_dir.mkdir(parents=True, exist_ok=True)
+    fifo_sh = fifo_dir / 'pipe.sh'
+    os.mkfifo(fifo_sh)
+
+    # Create wip-slots metadata on coordinator:
+    # - c591: item_id=591 (same as failing job) -> BLOCKED
+    # - legacy: no item_id -> BLOCKED
+    # - idle400: item_id=400 (different idle item) -> RECLAIMABLE!
+    # - mixed: one record item_id=400 + one legacy record (no item_id) -> CONSERVATIVELY BLOCKED
+    _make_file(
+        raptor_cache / 'wip-slots/c591/s591.json', age=age_48h,
+        content=json.dumps({'slot': 's591', 'wip_instance': 'c591', 'item_id': 591}).encode(),
+    )
+    _make_file(
+        raptor_cache / 'wip-slots/legacy/sleg.json', age=age_48h,
+        content=json.dumps({'slot': 'sleg', 'wip_instance': 'legacy'}).encode(),
+    )
+    _make_file(
+        raptor_cache / 'wip-slots/idle400/s400.json', age=age_48h,
+        content=json.dumps({'slot': 's400', 'wip_instance': 'idle400', 'item_id': 400}).encode(),
+    )
+    _make_file(
+        raptor_cache / 'wip-slots/mixed/smix1.json', age=age_48h,
+        content=json.dumps({'slot': 'smix1', 'wip_instance': 'mixed', 'item_id': 400}).encode(),
+    )
+    _make_file(
+        raptor_cache / 'wip-slots/mixed/smix2.json', age=age_48h,
+        content=json.dumps({'slot': 'smix2', 'wip_instance': 'mixed'}).encode(),
+    )
+
+    k_roots: dict[str, Path] = {}
+    for inst in ('c591', 'legacy', 'idle400', 'mixed'):
+        wr = kakapo_cache / f'builds/wip-{inst}'
+        _make_file(wr / 'slots/s1/META.json', age=age_48h)
+        _backdate_tree(wr, age=age_48h)
+        k_roots[inst] = wr
+
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute('ALTER TABLE jobs ADD COLUMN item_id INTEGER')
+    conn.execute(
+        "INSERT INTO jobs (id, name, unit_name, host, peer_id, item_id, workdir, locks_json, command, status) "
+        "VALUES (9201, 'fifo-591', 'u-9201.service', 'raptor', 'claude', 591, ?, '[]', ?, 'running')",
+        (str(fifo_dir), f'bash {fifo_sh}'),
+    )
+    conn.commit()
+    conn.close()
+
+    fake_dk_k = _make_fake_docker(cluster['tmp'] / 'dk_b1_k', cluster['tmp'] / 'dk_b1_k.json', [])
+
+    def run_kakapo(host: str, payload: dict, timeout: int) -> dict:
+        return agent.run_host_agent({**payload, 'cache_root': str(kakapo_cache), 'docker_bin': str(fake_dk_k)})
+
+    ec_a, rep_a = mh.run_multihost_gc(
+        cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='kakapo',
+        allow_busy=True, apply=False, now_utc=FIXED_NOW, remote_runner=run_kakapo,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_a == 0, rep_a
+    kh_a = rep_a['hosts'][0]
+    cands_a = {c['target'] for c in kh_a['candidates']}
+    assert str(agent.real(k_roots['idle400'])) in cands_a, kh_a
+    assert str(agent.real(k_roots['c591'])) not in cands_a
+    assert str(agent.real(k_roots['legacy'])) not in cands_a
+    assert str(agent.real(k_roots['mixed'])) not in cands_a
+
+    # Item-less failing job #9202 (item_id=NULL): still blocks legacy & mixed, while idle400 remains reclaimable!
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute('DELETE FROM jobs')
+    conn.execute(
+        "INSERT INTO jobs (id, name, unit_name, host, peer_id, item_id, workdir, locks_json, command, status) "
+        "VALUES (9202, 'fifo-itemless', 'u-9202.service', 'raptor', 'claude', NULL, ?, '[]', ?, 'running')",
+        (str(fifo_dir), f'bash {fifo_sh}'),
+    )
+    conn.commit()
+    conn.close()
+
+    ec_a2, rep_a2 = mh.run_multihost_gc(
+        cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='kakapo',
+        allow_busy=True, apply=False, now_utc=FIXED_NOW, remote_runner=run_kakapo,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_a2 == 0, rep_a2
+    cands_a2 = {c['target'] for c in rep_a2['hosts'][0]['candidates']}
+    assert str(agent.real(k_roots['idle400'])) in cands_a2
+    assert str(agent.real(k_roots['legacy'])) not in cands_a2
+    assert str(agent.real(k_roots['mixed'])) not in cands_a2
+
+    # --- Part B: Remote-only job on cassowary does NOT block kakapo/raptor & IS scanned on cassowary ---
+    cass_only_dir = cass_cache.parent / 'work/remote-588'
+    cass_only_dir.mkdir(parents=True, exist_ok=True)
+    cass_only_script = cass_only_dir / 'stage.sh'
+    # Script exists ONLY under cass_cache.parent (NOT under raptor's state_dir!).
+    cass_only_script.write_text(
+        '#!/usr/bin/env bash\ndocker exec cuteafd-spark-expert-wip-c588 true\n', encoding='utf-8',
+    )
+    assert not (state_dir / 'work/remote-588/stage.sh').exists()
+
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute('DELETE FROM jobs')
+    conn.execute(
+        "INSERT INTO jobs (id, name, unit_name, host, peer_id, item_id, workdir, locks_json, command, status) "
+        "VALUES (9301, 'mcq-588-remote', 'u-9301.service', 'cassowary', 'claude', 588, ?, '[\"cassowary\"]', ?, 'running')",
+        (str(cass_only_dir), f'bash {cass_only_script}'),
+    )
+    conn.commit()
+    conn.close()
+
+    # 1. Planning on kakapo: ZERO scan failures, ZERO blocks, even legacy untagged slot on kakapo IS reclaimable!
+    ec_b1, rep_b1 = mh.run_multihost_gc(
+        cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='kakapo',
+        allow_busy=True, apply=False, now_utc=FIXED_NOW, remote_runner=run_kakapo,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_b1 == 0, rep_b1
+    assert rep_b1['liveness']['script_scan_failures'] == []
+    assert rep_b1['liveness']['wip_slot_removal_blocked'] is False
+    cands_b1 = {c['target'] for c in rep_b1['hosts'][0]['candidates']}
+    assert str(agent.real(k_roots['legacy'])) in cands_b1
+    assert str(agent.real(k_roots['idle400'])) in cands_b1
+
+    # 2. Planning on cassowary (where stage.sh EXISTS): scans locally, protects c588, reclaims dead_cass!
+    c588_root = cass_cache / 'builds/wip-c588'
+    dead_cass_root = cass_cache / 'builds/wip-deadcass'
+    idle400_cass_root = cass_cache / 'builds/wip-idle400'
+    for r in (c588_root, dead_cass_root, idle400_cass_root):
+        _make_file(r / 'slots/s1/META.json', age=age_48h)
+        _backdate_tree(r, age=age_48h)
+    fake_dk_c = _make_fake_docker(cluster['tmp'] / 'dk_b1_c', cluster['tmp'] / 'dk_b1_c.json', [])
+
+    def run_cass(host: str, payload: dict, timeout: int) -> dict:
+        return agent.run_host_agent({**payload, 'cache_root': str(cass_cache), 'docker_bin': str(fake_dk_c)})
+
+    ec_b2, rep_b2 = mh.run_multihost_gc(
+        cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='cassowary',
+        allow_busy=True, apply=False, now_utc=FIXED_NOW, remote_runner=run_cass,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_b2 == 0, rep_b2
+    assert rep_b2['liveness']['script_scan_failures'] == []
+    ch_b2 = rep_b2['hosts'][0]
+    cands_b2 = {c['target'] for c in ch_b2['candidates']}
+    assert str(agent.real(c588_root)) not in cands_b2
+    assert str(agent.real(dead_cass_root)) in cands_b2
+    assert str(agent.real(idle400_cass_root)) in cands_b2
+    kept_b2 = {k['target']: k['reasons'] for k in ch_b2['kept']}
+    assert any('referenced_by_remote_active_job:#9301' in r for r in kept_b2[str(agent.real(c588_root))]), kept_b2
+
+    # 3. Now delete stage.sh on cassowary so it is genuinely missing there too ->
+    #    cassowary fails closed for untagged dead_cass (and c588), while idle400 STILL remains reclaimable,
+    #    and kakapo is STILL completely unaffected!
+    cass_only_script.unlink()
+    ec_b3, rep_b3 = mh.run_multihost_gc(
+        cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='kakapo,cassowary',
+        allow_busy=True, apply=False, now_utc=FIXED_NOW,
+        remote_runner=lambda h, p, t: run_kakapo(h, p, t) if h == 'kakapo' else run_cass(h, p, t),
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_b3 == 0, rep_b3
+    by_host_b3 = {h['host']: h for h in rep_b3['hosts']}
+    # kakapo stays completely unblocked!
+    k_cands_b3 = {c['target'] for c in by_host_b3['kakapo']['candidates']}
+    assert str(agent.real(k_roots['legacy'])) in k_cands_b3
+    # cassowary blocks untagged dead_cass & c588, allows idle400, and reports remote failure!
+    c_cands_b3 = {c['target'] for c in by_host_b3['cassowary']['candidates']}
+    assert str(agent.real(dead_cass_root)) not in c_cands_b3
+    assert str(agent.real(c588_root)) not in c_cands_b3
+    assert str(agent.real(idle400_cass_root)) in c_cands_b3
+    assert any(
+        sf['reason'] == 'missing' and sf.get('host') == 'cassowary' and sf.get('item_id') == 588
+        for sf in rep_b3['liveness']['script_scan_failures']
+    ), rep_b3['liveness']['script_scan_failures']
+
+
+def test_main_checkout_workdir_ignored_for_wip_slot_protection(cluster):
+    """Review #1907 N4: slots built from the main checkout (`workdir == inventory.repo_root`)
+    MUST NOT stay permanently protected whenever any unrelated job uses main checkout as its workdir;
+    dedicated task worktrees still protect their slots cleanly."""
+    raptor_cache = cluster['raptor_cache']
+    kakapo_cache = cluster['remote_caches']['kakapo']
+    state_dir = raptor_cache.parent
+    age_48h = FIXED_NOW.timestamp() - 48.0 * 3600.0
+    task_wt = state_dir / 'peers/claude/tasks/dedicated-wt'
+    task_wt.mkdir(parents=True, exist_ok=True)
+
+    # Slot A built from main checkout (idle item 400) -> must NOT be kept by main-checkout workdir match!
+    _make_file(
+        raptor_cache / 'wip-slots/mainold/s-mainold.json', age=age_48h,
+        content=json.dumps({
+            'slot': 's-mainold',
+            'wip_instance': 'mainold',
+            'item_id': 400,
+            'workdir': os.path.realpath(cluster['repo']),
+        }).encode(),
+    )
+    # Slot B built from dedicated task worktree -> MUST stay protected while an active job uses task_wt!
+    _make_file(
+        raptor_cache / 'wip-slots/taskwt/s-taskwt.json', age=age_48h,
+        content=json.dumps({
+            'slot': 's-taskwt',
+            'wip_instance': 'taskwt',
+            'item_id': 401,
+            'workdir': os.path.realpath(task_wt),
+        }).encode(),
+    )
+
+    mainold_root = kakapo_cache / 'builds/wip-mainold'
+    taskwt_root = kakapo_cache / 'builds/wip-taskwt'
+    for r in (mainold_root, taskwt_root):
+        _make_file(r / 'slots/s1/META.json', age=age_48h)
+        _backdate_tree(r, age=age_48h)
+
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute('ALTER TABLE jobs ADD COLUMN item_id INTEGER')
+    # Active job in main checkout (different item 999) + active job in dedicated task_wt (different item 998).
+    conn.execute(
+        "INSERT INTO jobs (id, name, unit_name, host, peer_id, item_id, workdir, locks_json, command, status) "
+        "VALUES (9401, 'main-job', 'u-9401.service', 'raptor', 'claude', 999, ?, '[]', 'echo hi', 'running')",
+        (str(cluster['repo']),),
+    )
+    conn.execute(
+        "INSERT INTO jobs (id, name, unit_name, host, peer_id, item_id, workdir, locks_json, command, status) "
+        "VALUES (9402, 'wt-job', 'u-9402.service', 'raptor', 'claude', 998, ?, '[]', 'echo hi', 'running')",
+        (str(task_wt),),
+    )
+    conn.commit()
+    conn.close()
+
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_n4', cluster['tmp'] / 'dk_n4.json', [])
+    ec, rep = mh.run_multihost_gc(
+        cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='kakapo',
+        allow_busy=True, apply=False, now_utc=FIXED_NOW,
+        remote_runner=lambda h, p, t: agent.run_host_agent({**p, 'cache_root': str(kakapo_cache), 'docker_bin': str(fake_dk)}),
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec == 0, rep
+    cands = {c['target'] for c in rep['hosts'][0]['candidates']}
+    assert str(agent.real(mainold_root)) in cands
+    assert str(agent.real(taskwt_root)) not in cands
+    kept = {k['target']: k['reasons'] for k in rep['hosts'][0]['kept']}
+    assert any('active_wip_slot:taskwt' in r for r in kept[str(agent.real(taskwt_root))]), kept
