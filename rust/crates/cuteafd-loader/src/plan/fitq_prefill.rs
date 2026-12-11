@@ -3,8 +3,9 @@
 //! FITQ weights decoded with no weight error) and the routed experts of every lane (the 2-RTX
 //! TP2 ranks, the 1-RTX whole layer and the Spark workers) on the #490 FITQ WS A8 fused
 //! direct-reduce exports; `exact` keeps A16 for all of them. Decode and verify always run
-//! exact. Other codebooks (MCG, MUL1), FITQ SyAv t2/t3 routed experts (#619) and
-//! non-trellis cores ignore the setting ([`Policy::routed_for`]).
+//! exact. The routed part covers both FITQ trellis families: split t4/t6 and SyAv t2/t3
+//! (#619, #629). Other codebooks (MCG, MUL1) and non-trellis cores ignore the setting
+//! ([`Policy::routed_for`]).
 use std::{fmt, str::FromStr};
 
 pub const ENV: &str = "CUTEAFD_FITQ_PREFILL";
@@ -41,12 +42,11 @@ impl Policy {
     /// `m<capacity>-a8` FITQ WS A8 exports, on the coordinator and on the Sparks alike.
     pub fn routed(self) -> bool { self == Self::Int8 }
     /// The routed prefill policy of a checkpoint whose experts are `codebook` at decoder
-    /// `tiers`: this policy for FITQ's split t4/t6 tiers, whose packages ship the WS A8
-    /// prefill siblings; exact (A16) for every other routed family. FITQ SyAv t2/t3
-    /// packages (#619) decode in the cooperative kernel only and carry no A8 sibling, so
-    /// their routed prefill runs A16 whatever FITQ_PREFILL says, like MCG and MUL1.
+    /// `tiers`: this policy for FITQ's split t4/t6 and SyAv t2/t3 tiers (#629), whose
+    /// packages ship the WS A8 prefill siblings; exact (A16) for every other routed family.
     pub fn routed_for(self, codebook: crate::Exl3Codebook, tiers: &[usize]) -> Self {
-        if codebook == crate::Exl3Codebook::Fitq && tiers == crate::formats::exl3_storage::FITQ_SPLIT_TIERS {
+        use crate::formats::exl3_storage::{FITQ_SPLIT_TIERS, FITQ_SYAV_TIERS};
+        if codebook == crate::Exl3Codebook::Fitq && (tiers == FITQ_SPLIT_TIERS || tiers == FITQ_SYAV_TIERS) {
             self
         } else {
             Self::Exact
@@ -84,7 +84,7 @@ pub fn manifest_a8(manifest: &serde_json::Value) -> anyhow::Result<bool> {
 /// the offline plan and engine startup, on the solved placement: a launch whose routed
 /// layers all end up on the RTX lanes is not refused. `experts` is the routed EXL3
 /// codebook and decoder tiers; the check uses the tier-resolved policy
-/// ([`Policy::routed_for`]), so FITQ SyAv t2/t3 experts (A16 prefill) are never refused.
+/// ([`Policy::routed_for`]).
 pub fn check_spark_replies(policy: Policy, experts: Option<(crate::Exl3Codebook, &[usize])>, spark_layers: bool,
     prefill_reply: cuteafd_core::SparkReplyFormat) -> anyhow::Result<()> {
     let a8 = experts.is_some_and(|(codebook, tiers)|
@@ -112,11 +112,12 @@ mod tests {
             assert_eq!(policy.routed_a8(codebook, capacity), directory.ends_with("-a8"));
         }
         assert!(Policy::default().routed() && !Policy::Exact.routed());
-        // Only FITQ's split t4/t6 packages carry A8 siblings: SyAv t2/t3 FITQ (#619), MCG
-        // and MUL1 resolve exact whatever the policy.
+        // FITQ's split t4/t6 and SyAv t2/t3 (#629) packages carry A8 siblings: MCG and MUL1
+        // resolve exact whatever the policy.
         for policy in [Policy::Int8, Policy::Exact] {
             assert_eq!(policy.routed_for(Fitq, &[4, 6]), policy);
-            for (codebook, tiers) in [(Fitq, &[2, 3][..]), (Mcg, &[4, 5]), (Mcg, &[2, 3]), (Mul1, &[4, 5])] {
+            assert_eq!(policy.routed_for(Fitq, &[2, 3]), policy);
+            for (codebook, tiers) in [(Mcg, &[4, 5][..]), (Mcg, &[2, 3]), (Mul1, &[4, 5]), (Mul1, &[2, 3])] {
                 let resolved = policy.routed_for(codebook, tiers);
                 assert_eq!(resolved, Policy::Exact, "{codebook:?} {tiers:?}");
                 assert!(!resolved.routed_a8(codebook, 4096));
@@ -149,19 +150,18 @@ mod tests {
     fn fitq_int8_refuses_compressed_spark_prefill_replies_only_with_spark_layers() {
         use crate::Exl3Codebook::{Fitq, Mcg, Mul1};
         use cuteafd_core::SparkReplyFormat::{Bf16, Fp8, Nvfp4};
-        let split = Some((Fitq, &[4, 6][..]));
-        for format in [Fp8, Nvfp4] {
-            let error = check_spark_replies(Policy::Int8, split, true, format).unwrap_err().to_string();
-            assert!(error.contains("SPARK_PREFILL_REPLY_FORMAT") && error.contains("FITQ_PREFILL=exact"), "{error}");
-            // The opt-out, a placement with no routed layer on a Spark, and other codebooks.
-            check_spark_replies(Policy::Exact, split, true, format).unwrap();
-            check_spark_replies(Policy::Int8, split, false, format).unwrap();
-            for experts in [Some((Mcg, &[4, 5][..])), Some((Mul1, &[4, 5][..])), None] {
-                check_spark_replies(Policy::Int8, experts, true, format).unwrap();
+        for fitq in [Some((Fitq, &[4, 6][..])), Some((Fitq, &[2, 3][..]))] {
+            for format in [Fp8, Nvfp4] {
+                let error = check_spark_replies(Policy::Int8, fitq, true, format).unwrap_err().to_string();
+                assert!(error.contains("SPARK_PREFILL_REPLY_FORMAT") && error.contains("FITQ_PREFILL=exact"), "{error}");
+                // The opt-out, a placement with no routed layer on a Spark, and other codebooks.
+                check_spark_replies(Policy::Exact, fitq, true, format).unwrap();
+                check_spark_replies(Policy::Int8, fitq, false, format).unwrap();
+                for experts in [Some((Mcg, &[4, 5][..])), Some((Mul1, &[4, 5][..])), None] {
+                    check_spark_replies(Policy::Int8, experts, true, format).unwrap();
+                }
             }
-            // FITQ SyAv t2/t3 (#619) prefills A16 whatever FITQ_PREFILL says: never refused.
-            check_spark_replies(Policy::Int8, Some((Fitq, &[2, 3][..])), true, format).unwrap();
+            check_spark_replies(Policy::Int8, fitq, true, Bf16).unwrap();
         }
-        check_spark_replies(Policy::Int8, split, true, Bf16).unwrap();
     }
 }

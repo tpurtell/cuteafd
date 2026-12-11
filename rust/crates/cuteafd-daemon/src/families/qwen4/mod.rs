@@ -37,9 +37,9 @@ pub(crate) struct EngineArgs {
     /// Select a complete dense-core view; compact widths require an MC checkpoint.
     #[arg(long, env = "CUTEAFD_CORE_VIEW", default_value = "original")]
     pub(crate) core_view: cuteafd_loader::plan::checkpoint::CoreView,
-    /// FITQ routed-expert prefill precision of a Qwen4 MoE MC quant: int8 binds a t4/t6
-    /// package's A8 prefill exports above the decode capacities (SyAv t2/t3 packages have
-    /// none and run A16); exact keeps A16 everywhere.
+    /// FITQ routed-expert prefill precision of a Qwen4 MoE MC quant: int8 binds the FITQ
+    /// package's (t4/t6 or SyAv t2/t3) A8 prefill exports above the decode capacities; exact
+    /// keeps A16 everywhere.
     #[arg(long, env = "CUTEAFD_FITQ_PREFILL", default_value = "int8")]
     pub(crate) fitq_prefill: cuteafd_loader::plan::fitq_prefill::Policy,
     /// Bounded rank-local decode/verify graph replay; off runs decode eagerly and charges no reserve.

@@ -123,9 +123,10 @@ FITQ point: `wrldsuksgo2mars/Qwen4-35B-A3B-MCG-K2-MC`, `-MUL1-K2-MC`,
 (MCG, MUL1) or FITQ SyAv t2/t3; the MTP layer's experts stay K4 and do not
 select the package. The routed packages are `exl3-qwen4moe-k23`,
 `exl3-qwen4moe-k23-mul1` and `exl3-qwen4moe-k23-fitq` (one package for FITQ
-K2 and K3). FITQ SyAv decodes in the cooperative kernel only, so its package
-has no `m<capacity>-a8` siblings and routed prefill runs A16 whatever
-`FITQ_PREFILL` says. Layouts as above
+K2 and K3). FITQ SyAv decodes in the cooperative kernel and prefills on the
+warp-specialized kernel, with the same `m<capacity>-a8` siblings as FITQ K4, so
+`FITQ_PREFILL=int8` (default) runs routed prefill units above 128 rows on the
+FITQ WS A8 exports (#629). Layouts as above
 ([MCG-K2](../../examples/configs/qwen4-35b-a3b-mcg-k2-mc-min.config) /
 [max](../../examples/configs/qwen4-35b-a3b-mcg-k2-mc-max.config),
 [MUL1-K2](../../examples/configs/qwen4-35b-a3b-mul1-k2-mc-min.config) /

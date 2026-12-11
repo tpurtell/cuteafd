@@ -160,6 +160,7 @@ class PackageProfileTests(unittest.TestCase):
         pinned.REVISION = 'fixture-revision'
         pinned.require_routed_fitq = Mock()
         pinned.require_routed_fitq_syav = Mock()
+        pinned.require_routed_fitq_syav_prefill = Mock()
         self.pinned = pinned
         pinned.supports_routed_fitq_ws_a8 = Mock(return_value=True)
         pinned.supports_routed_fitq_ws_a8_shared_rotation = Mock(return_value=True)
@@ -1849,9 +1850,6 @@ class PackageProfileTests(unittest.TestCase):
             # FITQ SyAv t2/t3 (#619): Qwen4 MoE only.
             package.check_codebook('qwen4moe', 'fitq', [2, 3], role)
         self.assertTrue(package.fitq_syav('fitq', [3, 2]))
-        self.assertEqual([package.fitq_syav_route_block('qwen4moe', c, 'coordinator') for c in (1, 128, 256, 1024, 4096)],
-                         [8, 8, 8, 64, 64])
-        self.assertEqual(package.fitq_syav_route_block('qwen4moe', 4096, 'spark'), 8)
         self.assertFalse(package.fitq_syav('fitq', [4, 6]) or package.fitq_syav('mcg', [2, 3]))
         for geometry, bits in (('qwen4moe', [4, 5]), ('qwen4moe', [2, 4]), ('qwen4moe', [3, 4]), ('glmf', [2, 3])):
             with self.subTest(geometry=geometry, bits=bits):
@@ -1888,9 +1886,9 @@ class PackageProfileTests(unittest.TestCase):
                 self.assertEqual(a8, expected)
                 self.assertEqual(package.verify(out).get('codebook', 'mcg'), codebook)
 
-    def test_qwen4moe_k23_coordinator_packages_and_fitq_syav_stay_cooperative(self):
-        # #619: MCG/MUL1 K2 take the ordinary WS prefill; FITQ SyAv t2/t3 exports the
-        # cooperative kernel at every capacity, so it has no WS and no A8 sibling.
+    def test_qwen4moe_k23_coordinator_packages_take_ws_prefill_and_fitq_syav_a8_siblings(self):
+        # #619/#629: MCG/MUL1 K2 and FITQ SyAv t2/t3 take the ordinary WS prefill (its route
+        # blocks) over cooperative decode (8 rows); FITQ SyAv adds the WS A8 siblings.
         capacities = (1, 16, 80, 128, 256, 1024, 2048, 2752, 4096)
         prefill = {256, 1024, 2048, 2752, 4096}
         for codebook in ('mcg', 'mul1', 'fitq'):
@@ -1901,36 +1899,30 @@ class PackageProfileTests(unittest.TestCase):
                 self.assertTrue(all(v['bits'] == [2, 3] for v in manifest['variants']))
                 self.assertEqual({v['directory'].split('/')[0] for v in manifest['variants']}, {'rtx-tp1', 'rtx-tp2'})
                 ws = {c.args[3] for c in calls if c.kwargs.get('warp_specialized')}
-                self.assertEqual(ws, set() if codebook == 'fitq' else prefill)
-                self.assertFalse(any(v.get('activations') == 'a8' or v['directory'].endswith('-a8')
-                                     for v in manifest['variants']))
+                self.assertEqual(ws, prefill)
+                self.assertEqual({v['capacity']: v.get('route_block', 8) for v in manifest['variants']},
+                                 {c: package.ws_route_block('qwen4moe', 'coordinator', 512, c) if c in prefill
+                                  else 8 for c in capacities})
+                a8 = {v['directory'] for v in manifest['variants'] if v.get('activations') == 'a8'}
+                self.assertEqual(a8, {f'{p}/m{c}-a8' for p in ('rtx-tp1', 'rtx-tp2') for c in prefill}
+                                 if codebook == 'fitq' else set())
                 self.assertFalse(any(c.kwargs.get(key) for c in calls
-                                     for key in ('wire_input', 'compact_weights', 'row_addresses', 'activations')))
-                if codebook == 'fitq':
-                    # Measured cooperative SyAv route blocks: 8 rows through m256, 64 from m1024 up.
-                    self.assertEqual({c.args[3]: c.kwargs.get('route_block', 8) for c in calls},
-                                     {c: 64 if c >= 1024 else 8 for c in capacities})
-                    self.assertEqual({v['capacity']: v.get('route_block', 8) for v in manifest['variants']},
-                                     {c: 64 if c >= 1024 else 8 for c in capacities})
+                                     for key in ('wire_input', 'compact_weights', 'row_addresses')))
+                for call in (c for c in calls if c.kwargs.get('activations') == 'a8'):
+                    twin = next(c for c in calls if c.args[1:4] == call.args[1:4] and 'activations' not in c.kwargs)
+                    self.assertEqual({k: v for k, v in call.kwargs.items() if k != 'activations'}, twin.kwargs)
                 self.assertEqual(package.verify(out).get('codebook', 'mcg'), codebook)
 
-    def test_fitq_syav_builds_check_the_pin_and_verify_refuses_warp_specialized_exports(self):
+    def test_fitq_syav_builds_check_the_pin(self):
+        # SyAv decode (#619) and its WS / WS A8 prefill (#629) each need the pinned kernels.
         with tempfile.TemporaryDirectory() as root:
-            out, manifest, _, _ = self.build_fixture(
-                Path(root), 'coordinator', (2, 3), geometry='qwen4moe', capacities=(1, 256), codebook='fitq')
+            self.build_fixture(Path(root), 'coordinator', (2, 3), geometry='qwen4moe', capacities=(1, 256), codebook='fitq')
             self.pinned.require_routed_fitq_syav.assert_called_once_with()
-            # Re-sign the record: a WS SyAv export is refused semantically, not by checksum.
-            directory = next(v['directory'] for v in manifest['variants'] if v['capacity'] == 256)
-            path = out / directory / 'v41_exl3.json'
-            path.write_text(json.dumps({**json.loads(path.read_text()), 'warp_specialized': True}))
-            manifest['files'][str(path.relative_to(out))] = {'bytes': path.stat().st_size,
-                                                             'sha256': package.digest(path)}
-            (out / 'manifest.json').write_text(json.dumps(manifest))
-            with self.assertRaisesRegex(ValueError, 'cooperative A16 only'):
-                package.verify(out)
+            self.pinned.require_routed_fitq_syav_prefill.assert_called_once_with()
         with tempfile.TemporaryDirectory() as root:
             self.build_fixture(Path(root), 'coordinator', (4, 6), geometry='qwen4moe', capacities=(1,), codebook='fitq')
             self.pinned.require_routed_fitq_syav.assert_not_called()
+            self.pinned.require_routed_fitq_syav_prefill.assert_not_called()
 
     def test_qwen4moe_spark_packages_cover_every_world_and_fitq_drops_the_uneven_one(self):
         # Compact Spark segments exist only for a family's measured Spark worlds (a7d12cc624);
