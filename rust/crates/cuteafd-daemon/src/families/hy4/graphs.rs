@@ -41,6 +41,10 @@ pub(crate) enum Section {
     FfnFinish,
     /// Rank-0 final layer post-FFN combine + iHC post + terminal `hc_head`.
     Tail,
+    /// Zero-waste bucketed decode only (#648): the onboarded RTX EXL3 experts (no live kernel),
+    /// their F32 -> BF16 narrow and usage tally at the batch's exact rows, split out of the
+    /// bucketed `DsaLocalPost` / `FfnFrontend` that routed them. Exact-row batches keep them fused.
+    LocalExperts,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -109,6 +113,17 @@ pub(crate) fn prewarm_target_row_limit(
 /// Reachable DFly2 draft member count limit `1..=limit` for startup prewarm.
 pub(crate) fn prewarm_draft_count_limit(max_sequences: usize, draft_batch_capacity: usize) -> usize {
     max_sequences.min(draft_batch_capacity)
+}
+
+/// The row keys the bucketed target sections capture at during startup prewarm of target
+/// widths `1..=limit` (#648): each width's rung once, by the first width reaching it (the bank
+/// skips the rest). Exact-row `LocalExperts` and `Tail` capture at every width; without
+/// buckets every width is its own key.
+pub(crate) fn prewarm_bucket_rungs(bucketed: Option<usize>, limit: usize) -> Vec<usize> {
+    let mut rungs: Vec<usize> =
+        (1..=limit).map(|rows| crate::families::hy4_common::live::graph_rows(bucketed, rows)).collect();
+    rungs.dedup();
+    rungs
 }
 
 /// Base short-context `table_width` bucket warmed at startup for TP1 Spark full-indexer
@@ -746,6 +761,42 @@ mod tests {
             bank.cache_tick();
             assert!(!bank.cache_needs_boundary());
         }
+    }
+
+    #[test]
+    fn bucketed_prewarm_captures_each_rung_once_and_exact_widths_otherwise() {
+        use crate::families::hy4_common::live::{graph_rows, ladder};
+        // C1 DFly2 depth 6: widths 1..=7 key the target sections at rungs 1, 4 and 8.
+        assert_eq!(prewarm_bucket_rungs(Some(64), 7), [1, 4, 8]);
+        assert_eq!(prewarm_bucket_rungs(Some(64), 64), ladder(64));
+        assert_eq!(prewarm_bucket_rungs(Some(40), 40), ladder(40));
+        assert_eq!(prewarm_bucket_rungs(None, 5), [1, 2, 3, 4, 5]);
+        assert!(prewarm_bucket_rungs(Some(64), 0).is_empty());
+        // Every width replays the rung its prewarm captured, never wider than the decode width.
+        for rows in 1..=64 {
+            let rung = graph_rows(Some(64), rows);
+            assert!(rows <= rung && rung <= 64 && prewarm_bucket_rungs(Some(64), rows).contains(&rung));
+        }
+    }
+
+    #[test]
+    fn bucketed_keys_match_within_a_rung_and_differ_across_rungs_table_and_prev_ffn() {
+        use crate::families::hy4_common::live::graph_rows;
+        let key = |rows, table, prev| {
+            Key::with_table(5, graph_rows(Some(64), rows), Section::DsaSpark, table, prev)
+        };
+        // One rung: rows 5..=8 replay the graph rows 5 captured.
+        for rows in 5..=8 {
+            assert_eq!(key(rows, 64, true), key(5, 64, true));
+        }
+        // Across rungs, page-table widths and the fused previous FFN they differ.
+        assert_ne!(key(4, 64, true), key(5, 64, true));
+        assert_ne!(key(9, 64, true), key(8, 64, true));
+        assert_ne!(key(5, 64, true), key(5, 128, true));
+        assert_ne!(key(5, 64, true), key(5, 64, false));
+        // Exact-row sections keep the live count.
+        assert_ne!(Key::new(5, 5, Section::LocalExperts), Key::new(5, 8, Section::LocalExperts));
+        assert_eq!(graph_rows(None, 5), 5);
     }
 
     #[test]

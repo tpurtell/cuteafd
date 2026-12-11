@@ -424,8 +424,13 @@ impl ContextStagingLayout {
     }
 }
 
-/// Metadata uploaded to each rank before it consumes a wave.
-pub const WAVE_METADATA: [&str; 7] = [
+/// Device bytes of the per-wave zero-waste decode step header plane (the 16-byte
+/// `DecodeStepHeader` padded to the staging granularity; #648).
+pub const STEP_HEADER_BYTES: usize = 256;
+
+/// Metadata uploaded to each rank before it consumes a wave. A bucketed decode wave
+/// uploads its `step_header` in the same batch; every other wave leaves it empty.
+pub const WAVE_METADATA: [&str; 8] = [
     "positions_i64",
     "positions_i32",
     "dsa_slots_i64",
@@ -433,10 +438,11 @@ pub const WAVE_METADATA: [&str; 7] = [
     "dsa_cu_seqlens",
     "idx_cache_lens",
     "idx_seq_page_tables",
+    "step_header",
 ];
 
 /// Additional wave metadata planes uploaded when `context_split == true` (gathered prefill).
-pub const WAVE_METADATA_CONTEXT: [&str; 9] = [
+pub const WAVE_METADATA_CONTEXT: [&str; 10] = [
     "positions_i64",
     "positions_i32",
     "dsa_slots_i64",
@@ -444,6 +450,7 @@ pub const WAVE_METADATA_CONTEXT: [&str; 9] = [
     "dsa_cu_seqlens",
     "idx_cache_lens",
     "idx_seq_page_tables",
+    "step_header",
     "ctx_gather_tables",
     "ctx_commit_tables",
 ];
@@ -547,6 +554,9 @@ impl WaveScratchLayout {
             // Per-wave IndexCache selection reused across the 3 shared layers following each full layer.
             ("idx_cand_slots".into(), (max_rows * cfg.indexer_topk * 4).max(256)),
             ("idx_cand_lens".into(), (max_rows * 4).max(256)),
+            // Zero-waste bucketed decode `DecodeStepHeader` (`*d_live_rows`), uploaded with the
+            // wave metadata before any bucketed section replays.
+            ("step_header".into(), STEP_HEADER_BYTES),
         ];
         if context_split {
             let gather_per_member = 2 * pages.div_ceil(2) * 4;
@@ -789,6 +799,8 @@ mod tests {
                     assert_eq!(wave.arena.id(), format!("hy4.wave.{rank}.{slot}"));
                     assert!(wave.arena.view("idx_cand_slots").is_some());
                     assert!(wave.arena.view("idx_cand_lens").is_some());
+                    let header = wave.arena.view("step_header").expect("step_header");
+                    assert_eq!((header.bytes(), header.offset() % 16), (STEP_HEADER_BYTES, 0));
                     let host = wave_metadata_layout_for_rank(rank, slot, &wave.arena)?;
                     assert_eq!(host.views().len(), WAVE_METADATA.len());
                     for name in WAVE_METADATA {

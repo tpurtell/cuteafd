@@ -6,8 +6,8 @@ pub(super) const SITES: &Table = &[(
     Scope::Local,
     "execution.rs: rank-local decode sections (DsaFullPre, DsaSharedPre, TP1 \
      Spark-routed DsaSpark with bucketed index_topk_decode, DsaLocalPost, DsaAttnOut, \
-     FfnFrontend, TP2 SparkRouter [fusing rank-1 shared_ffn], FfnFinish, Tail, and \
-     Draft*) captured on each rank's exclusive stream; TP2/local index_topk, \
+     FfnFrontend, TP2 SparkRouter [fusing rank-1 shared_ffn], FfnFinish, Tail, \
+     bucketed-decode exact-row LocalExperts, and Draft*) captured on each rank's exclusive stream; TP2/local index_topk, \
      ContextSplit scored_index_topk/dsa_candidate_merge and short partial/combine \
      hops, TP2 PeerExchange & ContextExchange push/wait, Spark waves send/land/reduce \
      and rank-0 shared_ffn RDMA-shadow overlap, and TP2 head_handoff stay outside capture",
