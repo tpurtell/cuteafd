@@ -1189,11 +1189,16 @@ def _validate_wire_free_capture_journal(manifest, policy, renderer, precommit, c
     created = datetime.datetime.fromisoformat(precommit["created_utc"])
     if created.tzinfo is None:
         raise ValueError("wire-free capture precommit timestamp differs")
-    for case,b64,wb64,row in zip(manifest["cases"],precommit["ordered_bodies_b64"],
-                                precommit["ordered_wires_b64"],records):
+    seen_responses = set()
+    for sequence,(case,b64,wb64,row) in enumerate(zip(manifest["cases"],precommit["ordered_bodies_b64"],
+                                      precommit["ordered_wires_b64"],records)):
         a,r = row["attempt"],row["response"]
-        if r is None or row["resolution"] is not None:
-            raise ValueError("wire-free capture requires every actual response")
+        if r is None or row["resolution"] is not None or a["sequence"]!=sequence:
+            raise ValueError("wire-free capture requires every ordered actual response")
+        rid,amounts = _wire_free_capture_metering(a,r,policy)
+        if rid in seen_responses or amounts!=row["accounted"]:
+            raise ValueError("wire-free capture journal response identity or metering differs")
+        seen_responses.add(rid)
         body_raw = base64.b64decode(b64,validate=True)
         wire_raw = base64.b64decode(wb64,validate=True)
         body = unique_json(body_raw)
@@ -1209,7 +1214,8 @@ def _validate_wire_free_capture_journal(manifest, policy, renderer, precommit, c
     expected = {"schema":"cuteafd.qwen4_moe.wire-free-capture-ledger/1","policy_sha256":digest(policy),
                 "deviation_manifest_sha256":digest(manifest),"complete":True,"rows":expected_rows,
                 "accounted":[sum(r["accounted"][i] for r in records) for i in range(3)],"halt":None}
-    if capture!=expected:
+    if (capture!=expected or any(actual>cap for actual,cap in zip(expected["accounted"],
+            (policy["max_total_prompt_tokens"],policy["max_total_completion_tokens"],policy["max_total_microusd"]))):
         raise ValueError("wire-free actual complete capture accounting journal differs")
 
 
@@ -1759,6 +1765,8 @@ def validate_window_receipts(panel, policy, index, used, *, renderer=None):
                     expected_tokens = expected_tokens+tail
                     if p.get("trailing_context") != kind:
                         raise ValueError("wire-free trailing native context provenance differs")
+                if not padding and p.get("trailing_context") is not None:
+                    raise ValueError("wire-free unexpected trailing context provenance")
                 if window["tokens"] != expected_tokens:
                     raise ValueError("wire-free exact native window/padding differs")
                 if p.get("hosted_visible_split") != wire_free_visible_split(raw,reconstruction_extent,mask):
