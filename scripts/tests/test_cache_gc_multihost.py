@@ -822,9 +822,12 @@ def test_wip_containers_docker_top_gpu_serving_and_two_phase_apply(cluster):
         'cuteafd-spark-expert-wip-idle-up': 'verified_idle_sleep_wip_container',
     }
     cand_paths = {c['rel'] for c in kh['candidates'] if c['kind'] != 'wip_container'}
-    assert cand_paths == {'builds/wip-old-exited', 'builds/wip-idle-up', 'kache-helper-old-exited'}
+    # Review #1902 I1: builds/wip-* roots whose container is planned for removal are deferred to the next run.
+    assert cand_paths == {'kache-helper-old-exited'}
 
     kept_by_target = {k['target']: k['reasons'] for k in kh['kept']}
+    assert any('container_removed_this_run_defer_root' in r for r in kept_by_target[str(agent.real(roots['old-exited']))])
+    assert any('container_removed_this_run_defer_root' in r for r in kept_by_target[str(agent.real(roots['idle-up']))])
     assert any('active_container_processes' in r for r in kept_by_target['cuteafd-spark-expert-wip-busy-top'])
     assert any('active_gpu_process' in r for r in kept_by_target['cuteafd-spark-expert-wip-gpu-busy'])
     assert any('wip_mount_recently_modified' in r for r in kept_by_target['cuteafd-spark-expert-wip-fresh-mount'])
@@ -837,7 +840,7 @@ def test_wip_containers_docker_top_gpu_serving_and_two_phase_apply(cluster):
     assert st_after_plan['removed'] == [] and st_after_plan['stopped'] == []
     assert roots['old-exited'].exists() and roots['idle-up'].exists()
 
-    ec2, _apply_rep = mh.run_multihost_gc(
+    ec2, apply_rep1 = mh.run_multihost_gc(
         cache_root=cluster['raptor_cache'],
         config_path=cluster['config'],
         hosts_spec='kakapo',
@@ -859,9 +862,30 @@ def test_wip_containers_docker_top_gpu_serving_and_two_phase_apply(cluster):
     single_inspects = [ids for ids in st_after['inspect_calls'] if len(ids) == 1]
     assert ['a' * 64] in single_inspects and ['b' * 64] in single_inspects
 
+    # Run 1 removes containers + unmounted helper while deferring builds/wip-* of removed containers!
+    assert roots['old-exited'].exists()
+    assert roots['idle-up'].exists()
+    assert not (kakapo_cache / 'kache-helper-old-exited').exists()
+    kept_run1 = {k['target']: k['reasons'] for k in apply_rep1['hosts'][0]['kept']}
+    assert any('container_removed_this_run_defer_root' in r for r in kept_run1[str(agent.real(roots['old-exited']))])
+    assert any('container_removed_this_run_defer_root' in r for r in kept_run1[str(agent.real(roots['idle-up']))])
+
+    # Run 2 (containers now gone): builds/wip-old-exited and builds/wip-idle-up are now reclaimed!
+    ec3, _apply_rep2 = mh.run_multihost_gc(
+        cache_root=cluster['raptor_cache'],
+        config_path=cluster['config'],
+        hosts_spec='kakapo',
+        apply=True,
+        actor='agy',
+        now_utc=FIXED_NOW,
+        remote_runner=run_kakapo,
+        pr_commits_loader=lambda: {},
+        driver_refs_loader=lambda: [],
+        systemd_refs_loader=lambda: [],
+    )
+    assert ec3 == 0
     assert not roots['old-exited'].exists()
     assert not roots['idle-up'].exists()
-    assert not (kakapo_cache / 'kache-helper-old-exited').exists()
     for survivor in ('busy-top', 'gpu-busy', 'fresh-mount', 'top-fail', 'recent-up', 'job-ref', 'slot-ref'):
         assert roots[survivor].exists(), survivor
     assert serving_mount.exists()
@@ -1357,11 +1381,13 @@ def test_spark_docker_init_entrypoint_sleep_and_own_env_pid_vs_external_pid(clus
     assert out['status'] == 'ok'
     cand_targets = {c['target'] for c in out['candidates']}
     assert 'cuteafd-spark-expert-wip-spark-init-idle' in cand_targets
-    assert str(agent.real(wip_idle)) in cand_targets
+    assert str(agent.real(wip_idle)) not in cand_targets
     assert 'cuteafd-spark-expert-wip-spark-init-ext' not in cand_targets
     assert str(agent.real(wip_ext)) not in cand_targets
     kept_map = {k['target']: k['reasons'] for k in out['kept']}
+    assert any('container_removed_this_run_defer_root' in r for r in kept_map[str(agent.real(wip_idle))])
     assert any('wip_mount_in_use_by_process' in r for r in kept_map['cuteafd-spark-expert-wip-spark-init-ext'])
+    assert any('mounted_by_container' in r for r in kept_map[str(agent.real(wip_ext))])
 
 
 # -------------------- R2 Review #1794 Fail-Closed Tests (I10) --------------------
@@ -2001,16 +2027,34 @@ def test_live_driver_processes_protect_remote_seed_containers(cluster):
             systemd_refs_loader=lambda: [],
         )
         assert ec == 0
-        # Live driver protected seed-driver-99 (via environ) AND slot-driver-77 (via --wip slot),
-        # while orphan-00 WAS reclaimed!
+        # Live driver protected seed-driver-99 (via environ) AND slot-driver-77 (via --wip slot);
+        # Run 1 removed orphan-00's container while deferring wip_orphan to the next run!
         assert wip_live.exists()
         assert wip_slot.exists()
-        assert not wip_orphan.exists()
+        assert wip_orphan.exists()
         dk_after = json.loads((cluster['tmp'] / 'dk_drv.json').read_text())
         assert dk_after['removed'] == ['c' * 64]
         kept = {k['target']: k['reasons'] for k in rep['hosts'][0]['kept']}
         assert any('live_driver_pid' in r for r in kept['cuteafd-spark-expert-wip-seed-driver-99'])
         assert any('live_driver_pid' in r or 'active_wip_slot' in r for r in kept['cuteafd-spark-expert-wip-slot-driver-77'])
+        assert any('container_removed_this_run_defer_root' in r for r in kept[str(agent.real(wip_orphan))])
+
+        # Run 2 (orphan-00 container already gone): wip_orphan is reclaimed while live-driver roots still survive!
+        ec2, _rep2 = mh.run_multihost_gc(
+            cache_root=cluster['raptor_cache'],
+            config_path=cluster['config'],
+            hosts_spec='kakapo',
+            apply=True,
+            actor='agy',
+            now_utc=FIXED_NOW,
+            remote_runner=lambda h, p, t: agent.run_host_agent({**p, 'cache_root': str(kakapo_cache), 'docker_bin': str(fake_dk)}),
+            pr_commits_loader=lambda: {},
+            systemd_refs_loader=lambda: [],
+        )
+        assert ec2 == 0
+        assert wip_live.exists()
+        assert wip_slot.exists()
+        assert not wip_orphan.exists()
     finally:
         driver_proc.terminate()
         driver_proc.wait(timeout=5)
@@ -2694,11 +2738,11 @@ def test_wip_sh_build_lock_and_instance_lock_protect_3h_builds(cluster):
             docker_bin=str(fake_dk),
         )
         assert ec == 0
-        # Locked & recent-lock WIP roots + containers survived; stale unlocked one was reclaimed!
+        # Locked & recent-lock WIP roots + containers survived; Run 1 removed stale-free container & deferred its root!
         assert dirs['locked-root'].exists()
         assert dirs['locked-inst'].exists()
         assert dirs['recent-lock'].exists()
-        assert not dirs['stale-free'].exists()
+        assert dirs['stale-free'].exists()
         # Sibling .cuteafd-*.lock files are never unlinked!
         assert (root / 'builds/.cuteafd-coordinator-wip-stale-free.lock').exists()
         dk_after = json.loads(dk_state.read_text())
@@ -2707,6 +2751,28 @@ def test_wip_sh_build_lock_and_instance_lock_protect_3h_builds(cluster):
         assert any('locked by active wip build' in r for r in kept_map['cuteafd-coordinator-wip-locked-root'])
         assert any('locked by active wip build' in r for r in kept_map['cuteafd-coordinator-wip-locked-inst'])
         assert any('wip_instance_lock_within_grace_window' in r for r in kept_map['cuteafd-coordinator-wip-recent-lock'])
+        assert any('container_removed_this_run_defer_root' in r for r in kept_map[str(agent.real(dirs['stale-free']))])
+
+        # Run 2 (stale-free container now gone): stale-free build root is reclaimed while locked ones survive!
+        ec2, _rep2 = mh.run_multihost_gc(
+            cache_root=root,
+            config_path=cluster['config'],
+            hosts_spec='local',
+            older_than_hours=3.0,
+            apply=True,
+            actor='agy',
+            now_utc=FIXED_NOW,
+            pr_commits_loader=lambda: {},
+            driver_refs_loader=lambda: [],
+            systemd_refs_loader=lambda: [],
+            docker_bin=str(fake_dk),
+        )
+        assert ec2 == 0
+        assert dirs['locked-root'].exists()
+        assert dirs['locked-inst'].exists()
+        assert dirs['recent-lock'].exists()
+        assert not dirs['stale-free'].exists()
+        assert (root / 'builds/.cuteafd-coordinator-wip-stale-free.lock').exists()
     finally:
         holder.terminate()
         holder.wait(timeout=5)
@@ -4270,7 +4336,7 @@ def test_hermetic_proc_isolation_ignores_unrelated_host_procs_and_keeps_fail_clo
         )
         assert ec_p == 0, rep_p
         assert {c['target'] for c in rep_p['hosts'][0]['candidates']} == {
-            'cuteafd-spark-expert-wip-hermetic-idle', str(agent.real(wip_idle)),
+            'cuteafd-spark-expert-wip-hermetic-idle',
         }
 
         ec_a, rep_a = mh.run_multihost_gc(
@@ -4286,8 +4352,23 @@ def test_hermetic_proc_isolation_ignores_unrelated_host_procs_and_keeps_fail_clo
             systemd_refs_loader=lambda: [],
         )
         assert ec_a == 0, rep_a
-        assert not wip_idle.exists()
+        assert wip_idle.exists()  # deferred in Run 1 after container removal
         assert json.loads(dk_state.read_text())['removed'] == ['a' * 64]
+
+        ec_a2, rep_a2 = mh.run_multihost_gc(
+            cache_root=cluster['raptor_cache'],
+            config_path=cluster['config'],
+            hosts_spec='kakapo',
+            apply=True,
+            actor='agy',
+            now_utc=FIXED_NOW,
+            remote_runner=run_kakapo,
+            pr_commits_loader=lambda: {},
+            driver_refs_loader=lambda: [],
+            systemd_refs_loader=lambda: [],
+        )
+        assert ec_a2 == 0, rep_a2
+        assert not wip_idle.exists()
 
         # 2. Prove zero weakening of real fail-closed safety: when an unreadable same-uid process IS placed
         #    inside cluster['fake_proc'] itself, apply MUST STILL fail closed with exit_code == 2!
@@ -5642,12 +5723,37 @@ def test_allow_busy_protects_held_wip_locks_and_running_wip_container(relatime_c
         assert not argv_log.exists()
         for survivor in ('locked-root', 'locked-inst', 'live-running', 'becomes-locked'):
             assert (dirs[survivor] / 'slots/s1/META.json').is_file(), survivor
-        assert not dirs['dead-unlocked'].exists()
+        # Run 1 removed dead-unlocked's container and deferred its build root!
+        assert dirs['dead-unlocked'].exists()
         assert (root / 'builds/.cuteafd-coordinator-wip-dead-unlocked.lock').exists()
         dk_after = json.loads(dk_state.read_text(encoding='utf-8'))
         assert dk_after['removed'] == ['5' * 64]
         kept_apply = {k['target']: k['reasons'] for k in rep_a['hosts'][0]['kept']}
         assert any('locked by active wip build' in r for r in kept_apply['cuteafd-coordinator-wip-becomes-locked'])
+        assert any('container_removed_this_run_defer_root' in r for r in kept_apply[str(agent.real(dirs['dead-unlocked']))])
+
+        # Run 2 (dead-unlocked container already gone): plan + apply reclaims dead-unlocked's root while keeping all 4 survivors!
+        plan_path2 = cluster['tmp'] / 'ab_wip_plan2.json'
+        ec_p2, _ = mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+            cleanup_class='scraps', allow_busy=True, apply=False,
+            plan_out=plan_path2, now_utc=FIXED_NOW + dt.timedelta(minutes=3),
+            pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+            systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+        )
+        assert ec_p2 == 0
+        ec_a2, rep_a2 = mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+            cleanup_class='scraps', allow_busy=True, apply=True, actor='operator-ui',
+            plan_in=plan_path2, now_utc=FIXED_NOW + dt.timedelta(minutes=4),
+            pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+            systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+        )
+        assert ec_a2 == 0, rep_a2
+        for survivor in ('locked-root', 'locked-inst', 'live-running', 'becomes-locked'):
+            assert (dirs[survivor] / 'slots/s1/META.json').is_file(), survivor
+        assert not dirs['dead-unlocked'].exists()
+        assert (root / 'builds/.cuteafd-coordinator-wip-dead-unlocked.lock').exists()
         assert any('active_container_processes' in r for r in kept_apply['cuteafd-coordinator-wip-live-running'])
     finally:
         for proc in (p_mid, p_pre):
@@ -6590,12 +6696,6 @@ def test_nondumpable_sshd_handshake_settle_root_parent_and_spoof_fail_closed(tmp
             )
             _write_proc_status(p_race, ruid=my_uid, euid=my_uid, ppid=1)
             created.append(p_race)
-            p_sftp = _make_fake_proc_entry(
-                proc_race, 40102,
-                comm='sshd', cmdline=b'sshd: tj@internal-sftp\x00',
-                ppid=1, unreadable=True,
-            )
-            created.append(p_sftp)
             p_mux = _make_fake_proc_entry(
                 proc_race, 40103,
                 comm='sshd-session', cmdline=b'sshd-session: tj@notty,pts/1\x00',
@@ -6649,6 +6749,38 @@ def test_nondumpable_sshd_handshake_settle_root_parent_and_spoof_fail_closed(tmp
             )
         assert scan_unknown == [], scan_unknown
         assert tgt_unknown == [], tgt_unknown
+
+        # 2b. Review #1902 N3: `@internal-sftp` MUST FAIL CLOSED (even with a root-owned `sshd` parent!)
+        #     because an internal-sftp sshd-session writes uploaded files directly!
+        proc_sftp = tmp_path / 'proc_sshd_internal_sftp'
+        p_sftp_parent = _make_fake_proc_entry(
+            proc_sftp, 40250,
+            comm='sshd', cmdline=b'sshd: tj [priv]\x00',
+            ppid=1, unreadable=False,
+        )
+        p_sftp_only = _make_fake_proc_entry(
+            proc_sftp, 40251,
+            comm='sshd', cmdline=b'sshd: tj@internal-sftp\x00',
+            ppid=40250, unreadable=True,
+        )
+        p_sftp_mux = _make_fake_proc_entry(
+            proc_sftp, 40252,
+            comm='sshd-session', cmdline=b'sshd-session: tj@notty,internal-sftp\x00',
+            ppid=40250, unreadable=True,
+        )
+        _write_proc_status(p_sftp_only, ruid=my_uid, euid=my_uid, ppid=40250)
+        _write_proc_status(p_sftp_mux, ruid=my_uid, euid=my_uid, ppid=40250)
+        created.extend([p_sftp_only, p_sftp_mux])
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                agent, '_proc_owner_uid',
+                lambda p: 0 if p == p_sftp_parent else (p.stat().st_uid if p.exists() else None),
+            )
+            mp.setattr(agent.time, 'sleep', lambda _s: None)
+            _, _, scan_sftp = _REAL_SCAN_PROCESSES_DETAILED(cache_root, proc_root=proc_sftp)
+            _, tgt_sftp = _REAL_PROC_CHECK_TARGET(target_dir, cache_root=cache_root, proc_root=proc_sftp)
+        assert sorted(p['pid'] for p in scan_sftp) == [40251, 40252], scan_sftp
+        assert sorted(p['pid'] for p in tgt_sftp) == [40251, 40252], tgt_sftp
 
         # 3. Spoofed user-parented `comm='sshd'` with non-matching cmdline MUST STILL FAIL CLOSED!
         proc_spoof = tmp_path / 'proc_sshd_spoof'
@@ -7013,10 +7145,11 @@ def test_active_job_wrapper_script_same_item_linkage_and_24h_wip_slot_floor(clus
     work_591 = state_dir / 'work/data/2026/12/11/ergo-i8-decode-591'
     work_591.mkdir(parents=True, exist_ok=True)
     hw_chain_sh = work_591 / 'hw-chain.sh'
+    # Review #1902 N5: name ONLY `cuteafd-coordinator-wip-c591` (no `--slot c591`) to isolate container-name matching!
     hw_chain_sh.write_text(
         '#!/usr/bin/env bash\n'
         'docker exec cuteafd-coordinator-wip-c591 nvidia-smi -L\n'
-        'bash "$D/hw.sh" --slot c591\n',
+        'bash "$D/hw.sh" ergo-mc-k8-compact-min\n',
         encoding='utf-8',
     )
     hw_helper_sh = work_591 / 'hw.sh'
@@ -7035,18 +7168,15 @@ def test_active_job_wrapper_script_same_item_linkage_and_24h_wip_slot_floor(clus
     )
     gate_chain_590 = build_slot_590.parent / 'gate-chain.sh'
     gate_chain_590.write_text('#!/usr/bin/env bash\necho "no slot name directly here"\n', encoding='utf-8')
-    # Also plant a FIFO ending in .sh to prove _read_bounded_regular_script never hangs on non-regular files!
-    fifo_sh = work_591 / 'trap.sh'
-    os.mkfifo(fifo_sh)
 
     # Populate PeerSwarm DB with `item_id` column just like production peerswarm.db.
     conn = sqlite3.connect(str(cluster['db']))
     conn.execute('ALTER TABLE jobs ADD COLUMN item_id INTEGER')
-    # (a) Active queued hardware chain job invoking hw-chain.sh (which mentions cuteafd-coordinator-wip-c591) + fifo.
+    # (a) Active queued hardware chain job invoking hw-chain.sh (which mentions ONLY cuteafd-coordinator-wip-c591).
     conn.execute(
         "INSERT INTO jobs (name, unit_name, host, peer_id, item_id, workdir, locks_json, command, status) "
         "VALUES ('ergo591-hw-min', 'u-591-hw.service', 'raptor', 'claude', 591, ?, '[]', ?, 'queued')",
-        (str(work_591), f'bash {hw_chain_sh} {fifo_sh} ergo-mc-k8-compact-min'),
+        (str(work_591), f'bash {hw_chain_sh} ergo-mc-k8-compact-min'),
     )
     # (b) Prior succeeded slot-build job for item_id=590 + active running follow-up job on item_id=590
     #     whose own script does NOT mention c590!
@@ -7149,11 +7279,453 @@ def test_active_job_wrapper_script_same_item_linkage_and_24h_wip_slot_floor(clus
     assert (roots['c590fresh'] / 'slots/s1/META.json').is_file()
     assert (sib_wip_run / 'bin/cuteafd').is_file()
 
-    # 4: dead99 (>24h, closed item, no active job) MUST STILL be cleanly reclaimed (container + build root)!
-    assert not roots['dead99'].exists()
+    # 4: dead99 (>24h, closed item, no active job): Run 1 removes container & defers builds/wip-dead99!
+    assert roots['dead99'].exists()
     removed_targets = {r['target'] for r in kh['removed']}
     assert 'cuteafd-spark-expert-wip-dead99' in removed_targets, removed_targets
     assert 'cuteafd-spark-expert-wip-c591' not in removed_targets
     assert 'cuteafd-spark-expert-wip-c590' not in removed_targets
     assert 'cuteafd-spark-expert-wip-c590fresh' not in removed_targets
     assert json.loads(dk_state.read_text())['removed'] == ['4' * 64]
+    kept_run1 = {k['target']: k['reasons'] for k in kh['kept']}
+    assert any('container_removed_this_run_defer_root' in r for r in kept_run1[str(agent.real(roots['dead99']))])
+
+    # Run 2 (dead99 container already gone): builds/wip-dead99 is cleanly reclaimed while protected slots survive!
+    ec2, rep2 = mh.run_multihost_gc(
+        cache_root=raptor_cache,
+        config_path=cluster['config'],
+        hosts_spec='kakapo',
+        older_than_hours=3.0,
+        allow_busy=True,
+        apply=True,
+        actor='operator-ui',
+        now_utc=FIXED_NOW,
+        remote_runner=run_kakapo,
+        pr_commits_loader=lambda: {},
+        driver_refs_loader=lambda: [],
+        systemd_refs_loader=lambda: [],
+    )
+    assert ec2 == 0, rep2
+    assert not roots['dead99'].exists()
+    assert (roots['c591'] / 'slots/s1/META.json').is_file()
+    assert (roots['c590'] / 'slots/s1/META.json').is_file()
+    assert (roots['c590fresh'] / 'slots/s1/META.json').is_file()
+    assert (sib_wip_run / 'bin/cuteafd').is_file()
+
+
+def test_wip_container_removal_defers_build_root_and_wip_run_to_next_run(cluster):
+    """Review #1902 I1: removing an idle WIP container in Phase 1 MUST defer deleting its
+    `builds/wip-<inst>` and `wip-run/<inst>` in Phase 2 of the SAME run (both in `--plan`
+    and in `--apply`), and only reclaim them on a subsequent run once the container is gone."""
+    raptor_cache = cluster['raptor_cache']
+    kakapo_cache = cluster['remote_caches']['kakapo']
+    age_48h = FIXED_NOW.timestamp() - 48.0 * 3600.0
+
+    # 1. Unprotected idle WIP container + its builds/wip-defer1 + wip-run/defer1/s1/serve-a.
+    defer_root = kakapo_cache / 'builds/wip-defer1'
+    _make_file(defer_root / 'slots/s1/META.json', age=age_48h, content=b'x' * 8192)
+    _backdate_tree(defer_root, age=age_48h)
+    defer_run = kakapo_cache / 'wip-run/defer1/s1/serve-a'
+    _make_file(defer_run / 'bin/cuteafd', age=age_48h, content=b'y' * 4096)
+    _backdate_tree(kakapo_cache / 'wip-run/defer1', age=age_48h)
+
+    # 2. Already-orphaned WIP root (no container) -> eligible immediately in Run 1!
+    orphan_root = kakapo_cache / 'builds/wip-already-orphan'
+    _make_file(orphan_root / 'slots/s1/META.json', age=age_48h, content=b'z' * 4096)
+    _backdate_tree(orphan_root, age=age_48h)
+
+    cid = 'd' * 64
+    c_defer = _container_obj(
+        cid, 'cuteafd-spark-expert-wip-defer1',
+        running=True, created='2026-12-08T00:00:00Z', started='2026-12-08T00:00:00Z',
+        wip_mount=defer_root, wip_instance='defer1',
+    )
+    top_map = {
+        cid: [0, 'PID PPID COMMAND COMMAND\n10 1 docker-init /sbin/docker-init -- sleep infinity\n11 10 sleep sleep infinity\n'],
+    }
+    dk_state = cluster['tmp'] / 'dk_defer_i1.json'
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_defer_i1_bin', dk_state, [c_defer], top_map=top_map)
+
+    def run_kakapo(host: str, payload: dict, timeout: int) -> dict:
+        return agent.run_host_agent({**payload, 'cache_root': str(kakapo_cache), 'docker_bin': str(fake_dk)})
+
+    # Plan Run 1: container + already-orphan are reclaimable; defer1 root & wip-run are DEFERRED and NOT counted in reclaimable_bytes!
+    ec_p1, rep_p1 = mh.run_multihost_gc(
+        cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='kakapo',
+        apply=False, now_utc=FIXED_NOW, remote_runner=run_kakapo,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_p1 == 0, rep_p1
+    kh_p1 = rep_p1['hosts'][0]
+    p1_cands = {c['target'] for c in kh_p1['candidates']}
+    assert 'cuteafd-spark-expert-wip-defer1' in p1_cands
+    assert str(agent.real(orphan_root)) in p1_cands
+    assert str(agent.real(defer_root)) not in p1_cands
+    assert str(agent.real(defer_run)) not in p1_cands
+    p1_kept = {k['target']: k for k in kh_p1['kept']}
+    assert 'container_removed_this_run_defer_root' in p1_kept[str(agent.real(defer_root))]['reason_keys']
+    assert 'container_removed_this_run_defer_root' in p1_kept[str(agent.real(defer_run))]['reason_keys']
+    # Reclaimable bytes equals ONLY orphan_root (not deferred defer_root/defer_run!).
+    orphan_bytes = next(c['bytes'] for c in kh_p1['candidates'] if c['target'] == str(agent.real(orphan_root)))
+    assert kh_p1['totals']['reclaimable_bytes'] == orphan_bytes
+
+    # Direct host-agent Apply Run 1 (WITHOUT approved_paths restriction!) MUST STILL defer defer_root & defer_run in Phase 2!
+    a1_res = run_kakapo('kakapo', {
+        'host': 'kakapo',
+        'role': 'lan-build-seed',
+        'mode': 'apply',
+        'actor': 'agy',
+        'now_utc': FIXED_NOW.strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'older_than_hours': 24.0,
+        'no_placement_prune': True,
+    }, 60)
+    assert a1_res['status'] == 'ok', a1_res
+    assert json.loads(dk_state.read_text())['removed'] == [cid]
+    assert not orphan_root.exists()
+    assert (defer_root / 'slots/s1/META.json').is_file()
+    assert (defer_run / 'bin/cuteafd').is_file()
+    a1_kept = {k['target']: k for k in a1_res['kept']}
+    assert 'container_removed_this_run_defer_root' in a1_kept[str(agent.real(defer_root))]['reason_keys']
+    assert 'container_removed_this_run_defer_root' in a1_kept[str(agent.real(defer_run))]['reason_keys']
+
+    # Run 2 (container is now already gone): plan lists both, apply cleanly removes both!
+    ec_p2, rep_p2 = mh.run_multihost_gc(
+        cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='kakapo',
+        apply=False, now_utc=FIXED_NOW, remote_runner=run_kakapo,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_p2 == 0, rep_p2
+    p2_cands = {c['target'] for c in rep_p2['hosts'][0]['candidates']}
+    assert str(agent.real(defer_root)) in p2_cands
+    assert str(agent.real(defer_run)) in p2_cands
+
+    ec_a2, rep_a2 = mh.run_multihost_gc(
+        cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='kakapo',
+        apply=True, actor='agy', now_utc=FIXED_NOW, remote_runner=run_kakapo,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_a2 == 0, rep_a2
+    assert not defer_root.exists()
+    assert not defer_run.exists()
+
+
+def test_wrapper_script_traversal_absolute_workdir_relative_and_3_levels_deep(cluster):
+    """Review #1902 I2: wrapper traversal MUST preserve absolute paths (never basename them into the
+    invoking wrapper's dir), resolve relative paths against BOTH the script's parent dir AND job workdir,
+    traverse up to 3 hops deep with cycle guards, and protect slots named only at level 3."""
+    raptor_cache = cluster['raptor_cache']
+    kakapo_cache = cluster['remote_caches']['kakapo']
+    state_dir = raptor_cache.parent
+    age_48h = FIXED_NOW.timestamp() - 48.0 * 3600.0
+
+    dir_a = state_dir / 'work/data/2026/12/11/chain-a'
+    dir_b = state_dir / 'work/data/2026/12/11/chain-b'
+    job_wd = state_dir / 'peers/claude/tasks/chain-wd'
+    for d in (dir_a, dir_b, job_wd / 'helpers/sub'):
+        d.mkdir(parents=True, exist_ok=True)
+
+    # Hop 0: /abs/chain-a/wrap.sh -> calls absolute path in a DIFFERENT directory (/abs/chain-b/chain2.sh)
+    wrap_sh = dir_a / 'wrap.sh'
+    chain2_sh = dir_b / 'chain2.sh'
+    level2_sh = job_wd / 'helpers/level2.sh'
+    level3_sh = job_wd / 'helpers/sub/level3.sh'
+
+    wrap_sh.write_text(f'#!/usr/bin/env bash\nbash {chain2_sh}\n', encoding='utf-8')
+    # Hop 1: chain2.sh -> calls relative path `helpers/level2.sh` which lives ONLY under job workdir (NOT dir_b!)
+    chain2_sh.write_text('#!/usr/bin/env bash\nbash helpers/level2.sh\n', encoding='utf-8')
+    # Hop 2: helpers/level2.sh -> calls relative path `sub/level3.sh` relative to level2.sh's own parent dir!
+    level2_sh.write_text('#!/usr/bin/env bash\nbash sub/level3.sh\n', encoding='utf-8')
+    # Hop 3: helpers/sub/level3.sh -> ONLY file mentioning zz9, plus cycle back-ref, bare ext list, and pytest test path!
+    level3_sh.write_text(
+        f'#!/usr/bin/env bash\n'
+        f'echo "extensions: .rs/.md/.py"\n'
+        f'pytest tests/integration/test_in_container_only.py || true\n'
+        f'docker exec cuteafd-coordinator-wip-zz9 nvidia-smi -L\n'
+        f'echo "cycle guard test" && true || bash {wrap_sh}\n',
+        encoding='utf-8',
+    )
+
+    # Direct helper check: extracts zz9 at hop 3 with zero scan failures despite cycle!
+    base_roots = (Path(os.path.realpath(cluster['repo'])), Path(os.path.realpath(state_dir)))
+    toks, _paths, failures = mh._extract_wip_tokens_and_paths_from_job(
+        f'bash {wrap_sh}', str(job_wd), base_roots,
+    )
+    assert failures == [], failures
+    assert 'zz9' in toks and 'cuteafd-coordinator-wip-zz9' in toks, toks
+
+    # End-to-end check: active job protects zz9 container + root while unrelated dead88 container is reclaimed!
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute(
+        "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, status) "
+        "VALUES ('chain-deep-zz9', 'u-zz9.service', 'raptor', 'claude', ?, '[]', ?, 'queued')",
+        (str(job_wd), f'bash {wrap_sh}'),
+    )
+    conn.commit()
+    conn.close()
+
+    zz9_root = kakapo_cache / 'builds/wip-zz9'
+    dead_root = kakapo_cache / 'builds/wip-dead88'
+    for r in (zz9_root, dead_root):
+        _make_file(r / 'slots/s1/META.json', age=age_48h)
+        _backdate_tree(r, age=age_48h)
+
+    c_zz9 = _container_obj(
+        'a' * 64, 'cuteafd-spark-expert-wip-zz9',
+        running=True, created='2026-12-08T00:00:00Z', started='2026-12-08T00:00:00Z',
+        wip_mount=zz9_root, wip_instance='zz9',
+    )
+    c_dead = _container_obj(
+        'b' * 64, 'cuteafd-spark-expert-wip-dead88',
+        running=True, created='2026-12-08T00:00:00Z', started='2026-12-08T00:00:00Z',
+        wip_mount=dead_root, wip_instance='dead88',
+    )
+    top_map = {
+        'a' * 64: [0, 'PID PPID COMMAND COMMAND\n10 1 sleep sleep infinity\n'],
+        'b' * 64: [0, 'PID PPID COMMAND COMMAND\n11 1 sleep sleep infinity\n'],
+    }
+    dk_state = cluster['tmp'] / 'dk_i2_deep.json'
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_i2_deep_bin', dk_state, [c_zz9, c_dead], top_map=top_map)
+
+    ec, rep = mh.run_multihost_gc(
+        cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='kakapo',
+        older_than_hours=3.0, allow_busy=True, apply=True, actor='agy', now_utc=FIXED_NOW,
+        remote_runner=lambda h, p, t: agent.run_host_agent({**p, 'cache_root': str(kakapo_cache), 'docker_bin': str(fake_dk)}),
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec == 0, rep
+    assert rep['liveness']['script_scan_failures'] == []
+    assert rep['liveness']['wip_slot_removal_blocked'] is False
+    assert json.loads(dk_state.read_text())['removed'] == ['b' * 64]
+    assert zz9_root.exists()
+
+
+def test_active_job_script_truncation_unreadable_fifo_and_cap_fail_closed(cluster):
+    """Review #1902 I3: truncated (> 64 KiB), unreadable, non-regular (FIFO), missing, or file-cap-exceeded
+    active-job scripts MUST NEVER fail open silently — they must be recorded in liveness/warnings, shown in
+    human report, and block WIP container, wip_root, and wip_run removal while non-WIP kinds still proceed."""
+    if os.geteuid() == 0:
+        pytest.skip('0o000 unreadable script permission check requires non-root euid')
+
+    raptor_cache = cluster['raptor_cache']
+    kakapo_cache = cluster['remote_caches']['kakapo']
+    state_dir = raptor_cache.parent
+    age_48h = FIXED_NOW.timestamp() - 48.0 * 3600.0
+    scripts_dir = state_dir / 'work/data/2026/12/11/i3-cases'
+    scripts_dir.mkdir(parents=True, exist_ok=True)
+
+    # Prepare WIP container + wip_root + wip_run + unrelated non-WIP build on kakapo.
+    wip_root = kakapo_cache / 'builds/wip-victim'
+    wip_run = kakapo_cache / 'wip-run/victim/s1/serve-x'
+    _make_file(wip_root / 'slots/s1/META.json', age=age_48h)
+    _backdate_tree(wip_root, age=age_48h)
+    _make_file(wip_run / 'bin/cuteafd', age=age_48h)
+    _backdate_tree(kakapo_cache / 'wip-run/victim', age=age_48h)
+
+    cid = 'c' * 64
+    c_victim = _container_obj(
+        cid, 'cuteafd-spark-expert-wip-victim',
+        running=True, created='2026-12-08T00:00:00Z', started='2026-12-08T00:00:00Z',
+        wip_mount=wip_root, wip_instance='victim',
+    )
+    top_map = {cid: [0, 'PID PPID COMMAND COMMAND\n10 1 sleep sleep infinity\n']}
+    dk_state = cluster['tmp'] / 'dk_i3.json'
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_i3_bin', dk_state, [c_victim], top_map=top_map)
+
+    def run_kakapo(host: str, payload: dict, timeout: int) -> dict:
+        return agent.run_host_agent({**payload, 'cache_root': str(kakapo_cache), 'docker_bin': str(fake_dk)})
+
+    # Sub-case A: Truncated (> 64 KiB) active script where slot token appears past 64 KiB.
+    big_sh = scripts_dir / 'big-70k.sh'
+    big_sh.write_text(
+        '#!/usr/bin/env bash\n' + ('# pad\n' * 12000) + 'docker exec cuteafd-coordinator-wip-victim true\n',
+        encoding='utf-8',
+    )
+    assert big_sh.stat().st_size > mh._JOB_SCRIPT_MAX_BYTES
+    nonwip_a = kakapo_cache / 'builds/old-nonwip-a'
+    _make_file(nonwip_a / 'blob', age=age_48h)
+    _backdate_tree(nonwip_a, age=age_48h)
+
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute(
+        "INSERT INTO jobs (id, name, unit_name, host, peer_id, workdir, locks_json, command, status) "
+        "VALUES (9101, 'big-wrap-job', 'u-9101.service', 'raptor', 'claude', ?, '[]', ?, 'running')",
+        (str(scripts_dir), f'bash {big_sh}'),
+    )
+    conn.commit()
+    conn.close()
+
+    ec_p, rep_p = mh.run_multihost_gc(
+        cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='kakapo',
+        allow_busy=True, apply=False, now_utc=FIXED_NOW, remote_runner=run_kakapo,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_p == 0, rep_p
+    assert rep_p['liveness']['wip_slot_removal_blocked'] is True
+    assert any(sf['reason'] == 'truncated' and sf['job_id'] == 9101 for sf in rep_p['liveness']['script_scan_failures'])
+    human_p = mh.format_human_report(rep_p)
+    assert 'active script scan incomplete' in human_p
+    assert 'wip_liveness_incomplete:#9101' in human_p
+
+    ec_a, rep_a = mh.run_multihost_gc(
+        cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='kakapo',
+        allow_busy=True, apply=True, actor='agy', now_utc=FIXED_NOW, remote_runner=run_kakapo,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_a == 0, rep_a
+    kh_a = rep_a['hosts'][0]
+    assert any('active_script_scan_incomplete' in w for w in kh_a['warnings']), kh_a['warnings']
+    assert json.loads(dk_state.read_text())['removed'] == []
+    assert wip_root.exists()
+    assert wip_run.exists()
+    assert not nonwip_a.exists()  # Non-WIP builds still proceed!
+    kept_a = {k['target']: k['reasons'] for k in kh_a['kept']}
+    assert any('wip_liveness_incomplete:#9101(truncated:' in r for r in kept_a['cuteafd-spark-expert-wip-victim'])
+    assert any('wip_liveness_incomplete:#9101(truncated:' in r for r in kept_a[str(agent.real(wip_root))])
+    assert any('wip_liveness_incomplete:#9101(truncated:' in r for r in kept_a[str(agent.real(wip_run))])
+
+    # Sub-case B: Unreadable (`chmod 000`) AND non-regular (FIFO) active scripts -> no hang, both reported & fail-closed!
+    unreadable_sh = scripts_dir / 'secret.sh'
+    unreadable_sh.write_text('#!/usr/bin/env bash\necho hidden\n', encoding='utf-8')
+    os.chmod(unreadable_sh, 0o000)
+    fifo_sh = scripts_dir / 'pipe.sh'
+    os.mkfifo(fifo_sh)
+    nonwip_b = kakapo_cache / 'builds/old-nonwip-b'
+    _make_file(nonwip_b / 'blob', age=age_48h)
+    _backdate_tree(nonwip_b, age=age_48h)
+    try:
+        conn = sqlite3.connect(str(cluster['db']))
+        conn.execute('DELETE FROM jobs')
+        conn.execute(
+            "INSERT INTO jobs (id, name, unit_name, host, peer_id, workdir, locks_json, command, status) "
+            "VALUES (9102, 'unreadable-fifo-job', 'u-9102.service', 'raptor', 'claude', ?, '[]', ?, 'queued')",
+            (str(scripts_dir), f'bash {unreadable_sh} {fifo_sh}'),
+        )
+        conn.commit()
+        conn.close()
+
+        ec_b, rep_b = mh.run_multihost_gc(
+            cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='kakapo',
+            allow_busy=True, apply=True, actor='agy', now_utc=FIXED_NOW, remote_runner=run_kakapo,
+            pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+        )
+        assert ec_b == 0, rep_b
+        reasons_seen = {sf['reason'] for sf in rep_b['liveness']['script_scan_failures']}
+        assert {'unreadable', 'non_regular'}.issubset(reasons_seen), rep_b['liveness']['script_scan_failures']
+        assert json.loads(dk_state.read_text())['removed'] == []
+        assert wip_root.exists() and wip_run.exists()
+        assert not nonwip_b.exists()
+    finally:
+        os.chmod(unreadable_sh, 0o644)
+
+    # Sub-case C: Missing referenced script AND file-cap (> 8 files) active script -> both fail closed!
+    cap_dir = scripts_dir / 'cap-chain'
+    cap_dir.mkdir(parents=True, exist_ok=True)
+    many_refs = []
+    for i in range(9):
+        h = cap_dir / f'h{i}.sh'
+        h.write_text('#!/usr/bin/env bash\necho ok\n', encoding='utf-8')
+        many_refs.append(f'bash {h}')
+    cap_entry = cap_dir / 'entry.sh'
+    cap_entry.write_text('#!/usr/bin/env bash\n' + '\n'.join(many_refs) + f'\nbash {cap_dir / "missing.sh"}\n', encoding='utf-8')
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute('DELETE FROM jobs')
+    conn.execute(
+        "INSERT INTO jobs (id, name, unit_name, host, peer_id, workdir, locks_json, command, status) "
+        "VALUES (9103, 'cap-missing-job', 'u-9103.service', 'raptor', 'claude', ?, '[]', ?, 'running')",
+        (str(cap_dir), f'bash {cap_entry}'),
+    )
+    conn.commit()
+    conn.close()
+
+    ec_c, rep_c = mh.run_multihost_gc(
+        cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='kakapo',
+        allow_busy=True, apply=False, now_utc=FIXED_NOW, remote_runner=run_kakapo,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_c == 0, rep_c
+    c_reasons = {sf['reason'] for sf in rep_c['liveness']['script_scan_failures']}
+    assert {'file_cap_exceeded', 'missing'}.issubset(c_reasons), rep_c['liveness']['script_scan_failures']
+    assert rep_c['hosts'][0]['candidates'] == []
+
+
+def test_wip_slots_record_item_id_metadata_and_unbounded_item_job_history(cluster):
+    """Review #1902 N1 + N2:
+    1. `release_record_wip_slot` writes `item_id`, `workdir`, and `branch` so `_load_wip_slots_state`
+       protects aged (>24h) slots directly via their recorded `item_id` when any active job shares it.
+    2. Same-item prior finished job linkage scans ALL finished jobs of active items (beyond 24 jobs)."""
+    raptor_cache = cluster['raptor_cache']
+    kakapo_cache = cluster['remote_caches']['kakapo']
+    age_48h = FIXED_NOW.timestamp() - 48.0 * 3600.0
+
+    # 1. Invoke real `release_record_wip_slot` from scripts/lib/release-common.sh in a git worktree!
+    wt = cluster['tmp'] / 'wt_n1'
+    wt.mkdir(parents=True)
+    subprocess.run(['git', 'init', '-b', 'work/agy/item-777-test', str(wt)], check=True, capture_output=True)
+    common = ROOT / 'scripts/lib/release-common.sh'
+    env = {
+        **os.environ,
+        'CUTEAFD_CACHE_ROOT': str(raptor_cache),
+        'WIP_INSTANCE': 'n1inst',
+        'PEERSWARM_ITEM_ID': '777',
+    }
+    subprocess.run(
+        ['bash', '-c', 'set -euo pipefail; source "$1"; repo_root="$2"; release_record_wip_slot "$3"',
+         'test', str(common), str(wt), 'slot-n1-777'],
+        check=True, env=env, capture_output=True, text=True,
+    )
+    rec_path = raptor_cache / 'wip-slots/n1inst/slot-n1-777.json'
+    rec = json.loads(rec_path.read_text(encoding='utf-8'))
+    assert rec['slot'] == 'slot-n1-777'
+    assert rec['wip_instance'] == 'n1inst'
+    assert rec['item_id'] == 777
+    assert rec['workdir'] == os.path.realpath(wt)
+    assert rec['branch'] == 'work/agy/item-777-test'
+    # Backdate > 24h so protection MUST come from item_id metadata, NOT the 24h mtime floor!
+    os.utime(rec_path, (age_48h, age_48h))
+    os.utime(raptor_cache / 'wip-slots/slot-n1-777.json', (age_48h, age_48h))
+
+    # 2. Item 888: build slot job #100 followed by 30 unrelated finished jobs (#101..#130) + active job #131
+    #    (old 24-job cap would drop #100!).
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute('ALTER TABLE jobs ADD COLUMN item_id INTEGER')
+    conn.execute(
+        "INSERT INTO jobs (id, name, unit_name, host, peer_id, item_id, workdir, locks_json, command, status) "
+        "VALUES (201, 'active-777', 'u-201.service', 'raptor', 'claude', 777, '/tmp', '[]', 'echo waiting', 'queued')"
+    )
+    conn.execute(
+        "INSERT INTO jobs (id, name, unit_name, host, peer_id, item_id, workdir, locks_json, command, status) "
+        "VALUES (100, 'slot-build-888', 'u-100.service', 'raptor', 'claude', 888, '/tmp', '[]', "
+        "'WIP_INSTANCE=deep888 ./wip.sh --slot claude-deep888', 'succeeded')"
+    )
+    for jid in range(101, 131):
+        conn.execute(
+            "INSERT INTO jobs (id, name, unit_name, host, peer_id, item_id, workdir, locks_json, command, status) "
+            "VALUES (?, ?, ?, 'raptor', 'claude', 888, '/tmp', '[]', 'echo rerun', 'succeeded')",
+            (jid, f'rerun-{jid}', f'u-{jid}.service'),
+        )
+    conn.execute(
+        "INSERT INTO jobs (id, name, unit_name, host, peer_id, item_id, workdir, locks_json, command, status) "
+        "VALUES (131, 'active-888', 'u-131.service', 'raptor', 'claude', 888, '/tmp', '[]', 'echo active', 'running')"
+    )
+    conn.commit()
+    conn.close()
+
+    r_n1 = kakapo_cache / 'builds/wip-n1inst'
+    r_deep = kakapo_cache / 'builds/wip-deep888'
+    for r in (r_n1, r_deep):
+        _make_file(r / 'slots/s1/META.json', age=age_48h)
+        _backdate_tree(r, age=age_48h)
+
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_n12', cluster['tmp'] / 'dk_n12.json', [])
+    ec, rep = mh.run_multihost_gc(
+        cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='kakapo',
+        older_than_hours=3.0, allow_busy=True, apply=False, now_utc=FIXED_NOW,
+        remote_runner=lambda h, p, t: agent.run_host_agent({**p, 'cache_root': str(kakapo_cache), 'docker_bin': str(fake_dk)}),
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec == 0, rep
+    kh = rep['hosts'][0]
+    assert kh['candidates'] == [], kh['candidates']
+    kept_map = {k['target']: k['reasons'] for k in kh['kept']}
+    assert any('active_wip_slot:n1inst' in r for r in kept_map[str(agent.real(r_n1))]), kept_map
+    assert any('referenced_by_active_item_job:#100' in r for r in kept_map[str(agent.real(r_deep))]), kept_map
