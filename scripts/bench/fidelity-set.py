@@ -267,8 +267,11 @@ def build_set(*, family: str, model: str, checkpoint: str, version: str, arm: di
     def generated_roles(chat, generated):
         # Only the separate validated hosted route may mark reconstructed
         # template/control/normalized tool syntax as context.
-        from families.qwen4_moe import hosted_text
-        if family == "qwen4_moe" and hosted_text.valid_arm(getattr(probe, "identity", {})):
+        hosted = False
+        if family == "qwen4_moe":
+            from families.qwen4_moe import hosted_text
+            hosted = hosted_text.valid_arm(getattr(probe, "identity", {}))
+        if hosted:
             roles = chat["probe"].get("generated_roles")
             if not isinstance(roles, list) or len(roles) != len(generated) or any(r not in ("ctx", "gen") for r in roles):
                 raise ValueError("hosted generation lacks exact local role mask")
@@ -585,6 +588,9 @@ def build_set(*, family: str, model: str, checkpoint: str, version: str, arm: di
                     "context_cap": MAX_TOKENS, "temperature": 0, "seed": 0, "reasoning_effort": "high",
                     "blocks": {"A": 26, "B": 12, "C": 10, "D": 6, "E": 10},
                     "prompt_roles": "conditioning history ctx; current assistant span gen"}, "windows": windows}
+    if family == "qwen4_moe" and arm.get("text_source") == "api":
+        manifest["text_source_declaration"] = hosted_text.source_declaration(arm)
+        manifest["precision_policy"] = "hosted revision/precision unknown; independent pinned local arithmetic"
     manifest["recipe"]["blocks"] = {block: sum(w["block"] == block for w in windows) for block in "ABCDE"}
     manifest["recipe"]["windows"] = len(windows)
     if topup_b:
@@ -605,7 +611,8 @@ def build_set(*, family: str, model: str, checkpoint: str, version: str, arm: di
         for key in ("tokenizer_kind", "tokenizer_files"):
             if key in arm:
                 manifest["reference_snapshot"][key] = arm[key]
-        manifest["precision_policy"] = "own text; generation backend recorded separately from reference arithmetic"
+        if not (family == "qwen4_moe" and arm.get("text_source") == "api"):
+            manifest["precision_policy"] = "own text; generation backend recorded separately from reference arithmetic"
     manifest["set_sha256"] = set_hash(manifest)
     validate_set(manifest)
     return manifest
@@ -1150,7 +1157,9 @@ def main(argv=None):
         validate_scored_legacy(qmoe.sealed_json(a.legacy_reference, a.qwen4_moe_legacy_sha), pin)
     elif any(qwen4_moe_args) or any(hosted_args) or a.qwen4_moe_hosted_live or a.qwen4_moe_attention_route is not None:
         p.error("Qwen4 MoE lock arguments require its exact family")
-    a.bench_token = probe_token(a.bench_token, a.bench_token_file)
+    if hosted and (a.bench_token or a.bench_token_file):
+        p.error("hosted generation cannot use engine bench credentials")
+    a.bench_token = probe_token(a.bench_token, a.bench_token_file) if not hosted else None
     if not a.version or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for c in a.version):
         p.error("version must be a safe directory name")
     if a.file_list:
@@ -1280,10 +1289,11 @@ def main(argv=None):
     if out.exists():
         p.error("set versions are immutable; choose a new --version/output")
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_bytes(canonical(manifest) + b"\n")
-    count = len(manifest["windows"])
     if hosted:
         probe.seal(a.qwen4_moe_hosted_evidence, manifest, a.snapshot)
+    with out.open("xb") as output:
+        output.write(canonical(manifest) + b"\n")
+    count = len(manifest["windows"])
     if a.family == "qwen4_moe":
         from fidelity_split import standard_half
         counts = {half: sum(w["roles"][w["score_from"]:].count("gen") for w in manifest["windows"]

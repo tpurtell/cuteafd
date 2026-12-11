@@ -457,6 +457,17 @@ def official_forward_note(meta):
     return f'Forward qualification: {comparison}.\n' if comparison else ''
 
 
+def qwen_hosted_text_note(expected):
+    text = (f'Hosted model text: OpenRouter model `{expected["hosted_model"]}`, '
+            f'provider `{expected["hosted_provider"]}`, returned model `{expected["hosted_response_model"]}`. '
+            'High reasoning effort requested; actual hosted checkpoint revision and precision unknown. '
+            'Visible text reconstructed using the pinned local BF16-root native tokenizer; '
+            'provider prompt, completion and visible reasoning counts must match exactly (not proof of native IDs). '
+            'Reference arithmetic remains separate F32.\n')
+    validate_public_text(text, scored_text=True)
+    return text
+
+
 def package(source, out, config, tokenizer_path, license_path, identity=None, *, expected_source_pins=None,
             text_source_description=None, text_source_provenance=None):
     if out.exists() or not config or any(c not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.' for c in config) or config in ('.', '..'):
@@ -498,12 +509,7 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
             raise ValueError('Qwen4 MoE source provider differs')
         expected_source_pins = expected
         if qwen_hosted:
-            text_description = (f'Hosted model text: OpenRouter model `{expected["hosted_model"]}`, '
-                                f'provider `{expected["hosted_provider"]}`, returned model `{expected["hosted_response_model"]}`. '
-                                'High reasoning effort requested; actual hosted checkpoint revision and precision unknown. '
-                                'Observable text reconstructed using the pinned local BF16-root native tokenizer; '
-                                'not provider-native generated token IDs. Reference arithmetic remains separate F32.\n')
-            validate_public_text(text_description, scored_text=True)
+            text_description = qwen_hosted_text_note(expected)
         if digest(license_path) != qsrc.METADATA['LICENSE']:
             raise ValueError('Qwen4 MoE original LICENSE differs')
         # Also recompute the exact prefix proof here for callers using the

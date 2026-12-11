@@ -74,6 +74,8 @@ def validate_panel_layout(panel):
 
 def validate_hosted_own_text(panel):
     from .hosted_text import valid_arm
+    from fidelity_windows import validate_text_source
+    validate_text_source(panel)
     from .generation_identity import has_legacy_pilot
     validate_set(panel)
     if (panel["family"] != "qwen4_moe" or panel["checkpoint"] != sources.CHECKPOINT
@@ -364,10 +366,21 @@ def stage2_evidence(root, panel, inventory=None, *, reviewed_bundle_sha=None):
         if row.get("sha256") != sha or row.get("bytes") != path.stat().st_size:
             raise ValueError("Stage2 evidence file differs")
 
+    if hosted_panel(panel):
+        if any(name.startswith(("generation-identity", "identity-prompts")) for name in named):
+            raise ValueError("mixed native/hosted generation evidence")
+    elif any(name.startswith("hosted-") for name in named):
+        raise ValueError("mixed hosted/native generation evidence")
+
     docs, digests = {}, {}
     for key, name in stage2_files(panel).items():
         path, sha = evidence_file(directory, name, inventory, root=root)
-        docs[key], digests[key] = json.loads(path.read_bytes()), sha
+        if key.startswith("hosted_"):
+            from .hosted_text import unique_json
+            docs[key] = unique_json(path.read_bytes())
+        else:
+            docs[key] = json.loads(path.read_bytes())
+        digests[key] = sha
     base = expected_base_source(docs["lfs_lock_sha256"], docs["runtime_lock_sha256"], digests)
     if docs["payload_receipt_sha256"] != {"schema":"cuteafd.qwen4_moe.payload-verification/1",
             "binding":base, "all_shards_verified":True, "shards":33, "bytes":113_646_722_552}:
@@ -381,8 +394,6 @@ def stage2_evidence(root, panel, inventory=None, *, reviewed_bundle_sha=None):
     gen_arm = panel["generation_arm"]
     if hosted_panel(panel):
         from . import hosted_text
-        if any(name.startswith(("generation-identity", "identity-prompts")) for name in named):
-            raise ValueError("mixed native/hosted generation evidence")
         counts = validate_hosted_own_text(panel)
         policy = docs["hosted_policy_file_sha256"]
         evidence = docs["hosted_receipts_sha256"]
@@ -390,8 +401,6 @@ def stage2_evidence(root, panel, inventory=None, *, reviewed_bundle_sha=None):
         generation = {"hosted_policy_file_sha256":digests["hosted_policy_file_sha256"],
                       "hosted_receipts_sha256":digests["hosted_receipts_sha256"], **geometry}
     else:
-        if any(name.startswith("hosted-") for name in named):
-            raise ValueError("mixed hosted/native generation evidence")
         counts = validate_own_text(panel, pilot_sha=digests["generation_identity_sha256"])
         from .generation_identity import validate_identity, validate_prompt_manifest, q256_source_metadata
         pilot = docs["generation_identity_sha256"]

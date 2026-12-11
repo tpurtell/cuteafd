@@ -504,11 +504,11 @@ pub fn load(root: &Path, manifest: &Value) -> Result<Reference> {
     let qualification: Value = serde_json::from_slice(&checked(root, "qualification.json", manifest["qualification_sha256"].as_str().context("qualification hash")?)?)?;
     ensure!(panel["set_sha256"] == manifest["set_sha256"] && qualification["set_sha256"] == manifest["set_sha256"]
         && qualification["qualifies"] == true, "unqualified or mismatched dataset set");
-    qualification_label(&qualification, manifest)?;
     if manifest["family"] == "qwen4_moe" {
         ensure!(qwen4_generation_panel_matches(&qualification["reference_provenance"]["source_pin"],
-            &panel["generation_arm"]), "Qwen4 generation panel provenance differs");
+            &panel), "Qwen4 generation panel provenance differs");
     }
+    qualification_label(&qualification, manifest)?;
     if matches!(qualification["kind"].as_str(), Some("reference" | "reference_only")) {
         ensure!(panel["checkpoint"] == manifest["checkpoint"]
             && manifest["checkpoint"] == manifest["root_checkpoint"]["id"],
@@ -942,9 +942,18 @@ fn qwen4_hosted_generation_sources(source: &Value, gates: &Value) -> bool {
             .iter().all(|k| source.get(*k).is_none() && gates.get(*k).is_none())
 }
 
-fn qwen4_generation_panel_matches(source: &Value, arm: &Value) -> bool {
+fn qwen4_generation_panel_matches(source: &Value, panel: &Value) -> bool {
+    let arm = &panel["generation_arm"];
     if source["generation_identity_schema"] == QWEN4_HOSTED_SCHEMA {
-        arm["text_source"] == "api" && arm["endpoint"] == "https://openrouter.ai/api/v1/chat/completions"
+        panel["checkpoint"] == QWEN4_MOE_ROOT && arm["checkpoint"] == QWEN4_MOE_ROOT
+            && panel["text_source_declaration"] == json!({
+                "scored_checkpoint":QWEN4_MOE_ROOT, "text_checkpoint":QWEN4_MOE_ROOT,
+                "source_kind":"official_api","relationship":"hosted_same_model_unverified_revision_precision",
+                "evidence":{
+                    "hosted_policy_sha256":arm["hosted_policy_sha256"],
+                    "hosted_model":arm["hosted_model"],"hosted_provider":arm["hosted_provider"],
+                    "hosted_response_model":arm["hosted_response_model"]}})
+            && arm["text_source"] == "api" && arm["endpoint"] == "https://openrouter.ai/api/v1/chat/completions"
             && arm["model_id"] == arm["hosted_model"] && arm["wire_order"] == "request"
             && QWEN4_HOSTED_FIELDS.iter().all(|k| source.get(*k).is_some() && source[*k] == arm[*k])
             && ["generation_identity_sha256", "dtype", "device", "source_pin", "do_sample",
@@ -1275,7 +1284,14 @@ mod tests {
         arm["endpoint"] = serde_json::json!("https://openrouter.ai/api/v1/chat/completions");
         arm["model_id"] = serde_json::json!("fixture/model");
         arm["wire_order"] = serde_json::json!("request");
-        assert!(super::qwen4_generation_panel_matches(&hosted,&arm));
+        arm["checkpoint"] = json!(QWEN4_MOE_ROOT);
+        let mut panel = json!({"checkpoint": QWEN4_MOE_ROOT, "generation_arm":arm,
+            "text_source_declaration":{"scored_checkpoint":QWEN4_MOE_ROOT,"text_checkpoint":QWEN4_MOE_ROOT,
+                "source_kind":"official_api","relationship":"hosted_same_model_unverified_revision_precision",
+                "evidence":{"hosted_policy_sha256":arm["hosted_policy_sha256"],
+                    "hosted_model":arm["hosted_model"],"hosted_provider":arm["hosted_provider"],
+                    "hosted_response_model":arm["hosted_response_model"]}}});
+        assert!(super::qwen4_generation_panel_matches(&hosted,&panel));
         for (field, value) in [
             ("hosted_receipts_sha256",serde_json::json!("z".repeat(64))),
             ("hosted_precision",serde_json::json!("bfloat16")),
@@ -1290,8 +1306,22 @@ mod tests {
             assert!(!super::qwen4_moe_generation_identity_sources(&bad,&bad));
             assert!(!super::qwen4_moe_generation_identity_sources(&hosted,&bad));
         }
-        arm["hosted_provider"] = serde_json::json!("wrong");
-        assert!(!super::qwen4_generation_panel_matches(&hosted,&arm));
+        panel["generation_arm"]["hosted_provider"] = json!("wrong");
+        assert!(!super::qwen4_generation_panel_matches(&hosted,&panel));
+        // load() must reject provenance mixing itself, before tensor parsing
+        // or any successful qualification. This is a negative schema fixture.
+        let dir = tempfile::tempdir().unwrap();
+        panel["set_sha256"] = json!("protocol-only");
+        let qualification = json!({"set_sha256":"protocol-only","qualifies":true,
+            "reference_provenance":{"source_pin":hosted}});
+        let panel_bytes = serde_json::to_vec(&panel).unwrap();
+        let qual_bytes = serde_json::to_vec(&qualification).unwrap();
+        std::fs::write(dir.path().join("windows.json"), &panel_bytes).unwrap();
+        std::fs::write(dir.path().join("qualification.json"), &qual_bytes).unwrap();
+        let manifest = json!({"schema":"cuteafd.fidelity.dataset/1","family":"qwen4_moe",
+            "top_k":1024,"kind":"reference-top1024-plus-tail","set_sha256":"protocol-only",
+            "windows_sha256":digest(&panel_bytes), "qualification_sha256":digest(&qual_bytes)});
+        assert!(load(dir.path(), &manifest).unwrap_err().to_string().contains("Qwen4 generation panel provenance differs"));
     }
 
     #[test]
