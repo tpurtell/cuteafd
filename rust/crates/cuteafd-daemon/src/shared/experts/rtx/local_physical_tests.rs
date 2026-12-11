@@ -45,13 +45,18 @@ fn glm_expert_census_resides_weights_before_kv_only() -> Result<()> {
     Ok(())
 }
 
-fn installed_snapshot(repo: &str) -> Result<PathBuf> {
+fn installed_snapshot(repo: &str, pinned_revision: Option<&str>) -> Result<PathBuf> {
     let home = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME").map(PathBuf::from)
         .expect("CUTEAFD_DEPLOYMENT_TEST_HF_HOME is required");
     let model = home.join("hub").join(format!("models--{}", repo.replace('/', "--")));
-    let revision = std::fs::read_to_string(model.join("refs/main"))
-        .with_context(|| format!("required installed checkpoint {repo} missing"))?;
-    Ok(model.join("snapshots").join(revision.trim()))
+    let revision = match pinned_revision {
+        Some(revision) => revision.to_owned(),
+        None => std::fs::read_to_string(model.join("refs/main"))
+            .with_context(|| format!("required installed checkpoint {repo} missing"))?,
+    };
+    let snapshot = model.join("snapshots").join(revision.trim());
+    ensure!(snapshot.is_dir(), "required installed checkpoint {repo}@{} missing", revision.trim());
+    Ok(snapshot)
 }
 
 fn ready<'a>(device: Device<'a>, sizes: Vec<usize>) -> Result<Rc<ReadyArena<'a>>> {
@@ -411,13 +416,13 @@ fn installed_local_physical_equals_serving(native: bool, manifest: PathBuf,
         .with_context(|| format!("required installed PROGRAMS.json missing: {}", manifest.display()))?)?;
     fixture.register_programs(&library, metadata["programs"].as_array().context("installed programs missing")?)?;
     let programs = library.programs()?.with_manifest_value(metadata)?;
-    let snapshot = installed_snapshot(repo)?;
+    let snapshot = installed_snapshot(repo, native.then_some("a2b599e06c59f2ccb01aaa44e6f182ba21e39f80"))?;
     let cfg = GlmDsaConfig::read(&snapshot)?;
     let input = plan::PlanInput::open(&snapshot)?;
     let options = plan::PlanOptions { vision: plan::MediaMode::Off, audio: plan::MediaMode::Off,
         attention_placement: Some(cuteafd_loader::placement::AttentionPlacement::Context),
         layout: Some(plan::layout::LayoutOptions { host_memory: Some((128 << 30, 128 << 30)), rtx_bytes: vec![cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES; 2],
-            workspace_manifest: Some(manifest.clone()), glm5_drafter_snapshot: Some(installed_snapshot("incoai/GLM-5.3-DFlash2")?),
+            workspace_manifest: Some(manifest.clone()), glm5_drafter_snapshot: Some(installed_snapshot("incoai/GLM-5.3-DFlash2", None)?),
             ..Default::default() }), ..Default::default() };
     // Preserve the planner's 30 s computation budget, not time descheduled by
     // concurrently running gates or waiting for checkpoint reads.

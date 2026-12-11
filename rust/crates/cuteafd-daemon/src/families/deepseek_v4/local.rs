@@ -10,7 +10,7 @@
 mod shared_tp2_tests;
 use crate::shared::experts::exl3::{
     aot_layout_directory_for,
-    execution::{Exl3Epilogue, Exl3Execution, Exl3InputFormat, Exl3ReductionPlan, Exl3RowPolicy, Exl3Workspace},
+    execution::{Exl3Epilogue, Exl3Execution, Exl3InputFormat, Exl3Prefill, Exl3ReductionPlan, Exl3RowPolicy, Exl3Workspace},
     Exl3Weights,
 };
 use crate::shared::experts::layer::{ExpertLayer, ExpertWeights};
@@ -215,7 +215,7 @@ impl<'a> LocalExperts<'a> {
         use crate::shared::experts::rtx::{dense::DenseArena, push::{CoordinatorExperts, CoordinatorPush, PushPolicy, WholeOwner}};
         let policy = PushPolicy::for_snapshot(snapshot)?;
         if policy == PushPolicy::Mount {
-            return Self::load(device.library, native_lib, catalog, draft_stages, backbone, max_rows, budget, stream);
+            return Self::load(device.library, native_lib, catalog, draft_stages, backbone, max_rows, budget, stream, Exl3Prefill::A16);
         }
         if backbone.is_empty() && draft_stages == 0 { return Ok(None); }
         let (selections, push) = policy.plan(|| {
@@ -235,7 +235,7 @@ impl<'a> LocalExperts<'a> {
         let mut pushed = policy.committed(pushed)?.context("local expert group not committed")?;
         ensure!(pushed.len() == 1, "local expert push rank count differs");
         device.run(|| if catalog.exl3().is_some() {
-            Self::from_exl3_weights(device.library, native_lib, catalog, &selections, pushed.remove(0).exl3()?, max_rows)
+            Self::from_exl3_weights(device.library, native_lib, catalog, &selections, pushed.remove(0).exl3()?, max_rows, Exl3Prefill::A16)
         } else {
             Self::from_native_weights(device.library, catalog, draft_stages, backbone, pushed.remove(0).native()?,
                 max_rows, budget, stream)
@@ -254,12 +254,13 @@ impl<'a> LocalExperts<'a> {
         max_rows: usize,
         budget: usize,
         stream: *mut c_void,
+        prefill: Exl3Prefill,
     ) -> Result<Option<Self>> {
         let shape = *catalog.routed_experts();
         validate_backbone(backbone, shape.first_layer, shape.layers)?;
         if backbone.is_empty() && draft_stages == 0 { return Ok(None); }
         if catalog.exl3().is_some() {
-            return Self::load_exl3(library, native_lib, catalog, draft_stages, backbone, max_rows, budget);
+            return Self::load_exl3(library, native_lib, catalog, draft_stages, backbone, max_rows, budget, prefill);
         }
         Self::native(library, catalog, draft_stages, backbone, max_rows, budget, stream, None)
     }
@@ -393,20 +394,42 @@ impl<'a> LocalExperts<'a> {
     }
 
     /// The coordinator EXL3 package's directories and capacities for `max_rows`,
-    /// or None when this image has no package for the checkpoint's tiers.
-    fn exl3_package(native_lib: &Path, catalog: &OfficialV41Catalog, max_rows: usize)
+    /// or None when this image has no package for the checkpoint's tiers. `prefill`
+    /// selects the FITQ WS A8 siblings of the prefill capacities (`FITQ_PREFILL=int8`).
+    fn exl3_package(native_lib: &Path, catalog: &OfficialV41Catalog, max_rows: usize, prefill: Exl3Prefill)
         -> Result<Option<(Vec<std::path::PathBuf>, Vec<u32>, Exl3RowPolicy)>> {
         let manifest = catalog.exl3().context("EXL3 local experts need an EXL3 checkpoint")?;
         let directory = aot_layout_directory_for(native_lib, manifest.decoder_tiers(), manifest.codebook(), "rtx-tp1");
         let row_policy = Exl3RowPolicy::active();
         let capacities = row_policy.capacities(max_rows)?;
-        let directories: Vec<_> = capacities.iter().map(|c| directory.join(format!("m{c}"))).collect();
-        if let Some(missing) = directories.iter().find(|d| !d.join("v41_exl3.json").is_file()) {
-            tracing::warn!(package = %missing.display(), "no coordinator EXL3 package for this geometry; \
-                build with CUTEAFD_*_EXPERT_FAMILIES=<family>:exl3-k<tiers> to keep layers local");
-            return Ok(None);
-        }
+        let Some(directories) = Self::exl3_exports(&directory, &capacities, prefill)? else { return Ok(None) };
         Ok(Some((directories, capacities, row_policy)))
+    }
+
+    /// The export directory of every capacity, or None when the package is absent. Every
+    /// selected export that is present is validated first and must carry its capacity's
+    /// activations, whatever else the installation holds or lacks: a mislabeled install is
+    /// rejected, never treated as absent and never run at another precision. Only then does
+    /// a missing export decide: a FITQ WS A8 sibling whose A16 twin is installed fails
+    /// closed; any other missing export means no package for this geometry.
+    fn exl3_exports(directory: &Path, capacities: &[u32], prefill: Exl3Prefill) -> Result<Option<Vec<std::path::PathBuf>>> {
+        let directories: Vec<_> = capacities.iter().map(|&c| prefill.directory(directory, c)).collect();
+        let mut missing = None;
+        for (export, &capacity) in directories.iter().zip(capacities) {
+            let path = export.join("v41_exl3.json");
+            if !path.is_file() { missing.get_or_insert((export, capacity)); continue; }
+            let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)
+                .with_context(|| path.display().to_string())?).with_context(|| path.display().to_string())?;
+            prefill.check_export(capacity, &meta).with_context(|| path.display().to_string())?;
+        }
+        let Some((export, _)) = missing else { return Ok(Some(directories)) };
+        if let Some((sibling, _)) = directories.iter().zip(capacities).find(|&(export, &capacity)| prefill.a8(capacity)
+            && !export.join("v41_exl3.json").is_file() && directory.join(format!("m{capacity}/v41_exl3.json")).is_file()) {
+            anyhow::bail!("FITQ_PREFILL=int8 needs the FITQ WS A8 export {}; FITQ_PREFILL=exact keeps A16 prefill", sibling.display());
+        }
+        tracing::warn!(package = %export.display(), "no coordinator EXL3 package for this geometry; \
+            build with CUTEAFD_*_EXPERT_FAMILIES=<family>:exl3-k<tiers> to keep layers local");
+        Ok(None)
     }
 
     /// The whole (world 1) EXL3 layers [`Self::load`] keeps resident within
@@ -415,10 +438,11 @@ impl<'a> LocalExperts<'a> {
     /// None when no coordinator package exists for this checkpoint.
     /// Also returns the budget left for weights after the shared workspace.
     pub fn exl3_selections(native_lib: &Path, catalog: &OfficialV41Catalog, draft_stages: usize,
-        backbone: &[usize], max_rows: usize, budget: usize) -> Result<Option<(Vec<ExpertLayer>, usize)>> {
+        backbone: &[usize], max_rows: usize, budget: usize, prefill: Exl3Prefill)
+        -> Result<Option<(Vec<ExpertLayer>, usize)>> {
         let shape = *catalog.routed_experts();
         validate_backbone(backbone, shape.first_layer, shape.layers)?;
-        let Some((directories, _, _)) = Self::exl3_package(native_lib, catalog, max_rows)? else { return Ok(None) };
+        let Some((directories, _, _)) = Self::exl3_package(native_lib, catalog, max_rows, prefill)? else { return Ok(None) };
         let workspace = Exl3Workspace::plan(&directories, Exl3InputFormat::Fp8K32, Exl3Epilogue::Sum)?
             .checked_add(max_rows * shape.hidden * 2).context("local EXL3 workspace overflow")?;
         ensure!(budget > workspace, "local EXL3 experts need {workspace} workspace bytes, budget is {budget}");
@@ -446,10 +470,11 @@ impl<'a> LocalExperts<'a> {
     /// or pushed), in [`Self::exl3_selections`] order: the draft stages, then
     /// the backbone layers.
     pub fn from_exl3_weights(library: &'a NativeLibrary, native_lib: &Path, catalog: &OfficialV41Catalog,
-        selections: &[ExpertLayer], weights: Vec<Exl3Weights<'a>>, max_rows: usize) -> Result<Option<Self>> {
+        selections: &[ExpertLayer], weights: Vec<Exl3Weights<'a>>, max_rows: usize, prefill: Exl3Prefill)
+        -> Result<Option<Self>> {
         ensure!(selections.len() == weights.len(), "local EXL3 weights differ from their selections");
         if weights.is_empty() { return Ok(None); }
-        let Some((directories, capacities, row_policy)) = Self::exl3_package(native_lib, catalog, max_rows)?
+        let Some((directories, capacities, row_policy)) = Self::exl3_package(native_lib, catalog, max_rows, prefill)?
             else { anyhow::bail!("local EXL3 weights without a coordinator package") };
         let shape = *catalog.routed_experts();
         let stages = selections.iter().filter(|s| matches!(s, ExpertLayer::Dspark { .. })).count();
@@ -491,10 +516,10 @@ impl<'a> LocalExperts<'a> {
     /// EXL3 residency: whole-intermediate (world 1) layers bound to the
     /// coordinator package's capacities, which share one scratch arena.
     fn load_exl3(library: &'a NativeLibrary, native_lib: &Path, catalog: &OfficialV41Catalog, draft_stages: usize,
-        backbone: &[usize], max_rows: usize, budget: usize) -> Result<Option<Self>> {
+        backbone: &[usize], max_rows: usize, budget: usize, prefill: Exl3Prefill) -> Result<Option<Self>> {
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("local-experts");
         let Some((selections, weights_budget)) = Self::exl3_selections(native_lib, catalog, draft_stages, backbone,
-            max_rows, budget)? else { return Ok(None) };
+            max_rows, budget, prefill)? else { return Ok(None) };
         let directory = catalog.exl3().map(|m| aot_layout_directory_for(native_lib, m.decoder_tiers(), m.codebook(), "rtx-tp1"));
         tracing::info!(budget, package = ?directory, layers = selections.len(), "loading coordinator EXL3 expert layers");
         if selections.is_empty() { return Ok(None); }
@@ -514,7 +539,7 @@ impl<'a> LocalExperts<'a> {
             tracing::debug!(?selection, resident = weight.budget.resident_bytes, remaining, "coordinator EXL3 layer resident");
             weights.push(weight);
         }
-        Self::from_exl3_weights(library, native_lib, catalog, &selections, weights, max_rows)
+        Self::from_exl3_weights(library, native_lib, catalog, &selections, weights, max_rows, prefill)
     }
 
     pub fn group_rows(&self, rows: usize) -> Result<usize> {
@@ -696,6 +721,62 @@ impl<'a> LocalExperts<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whole-layer FITQ export selection (#587, review #1866): activations are validated on
+    /// every present selected export, with or without the unused A16 prefill twins.
+    #[test]
+    fn whole_layer_exports_validate_activations_whatever_else_is_installed() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let capacities = [1u32, 128, 256, 4096];
+        let write = |name: &str, activations: Option<&str>| -> Result<()> {
+            let directory = root.path().join(name);
+            std::fs::create_dir_all(&directory)?;
+            let mut meta = serde_json::json!({"schema": "cuteafd.v41-exl3-aot.v1"});
+            if let Some(activations) = activations { meta["activations"] = activations.into(); }
+            Ok(std::fs::write(directory.join("v41_exl3.json"), serde_json::to_vec(&meta)?)?)
+        };
+        let select = |prefill| LocalExperts::exl3_exports(root.path(), &capacities, prefill);
+        // No package at all, for either precision.
+        assert!(select(Exl3Prefill::A16)?.is_none() && select(Exl3Prefill::A8)?.is_none());
+        // An A8-only installation: the selected exports without the unused A16 prefill twins.
+        for name in ["m1", "m128"] { write(name, None)?; }
+        for name in ["m256-a8", "m4096-a8"] { write(name, Some("a8"))?; }
+        let names = |directories: Vec<std::path::PathBuf>| directories.iter()
+            .map(|d| d.file_name().unwrap().to_str().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(names(select(Exl3Prefill::A8)?.unwrap()), ["m1", "m128", "m256-a8", "m4096-a8"]);
+        assert!(select(Exl3Prefill::A16)?.is_none());
+        // An A16 manifest under an A8 directory is refused even though the A16 twins are absent.
+        write("m256-a8", None)?;
+        let error = format!("{:#}", select(Exl3Prefill::A8).unwrap_err());
+        assert!(error.contains("m256-a8") && error.contains("activations"), "{error}");
+        write("m256-a8", Some("a8"))?;
+        // A mislabeled present export is rejected even when another selected export is missing
+        // (review #1872): the install is malformed, not absent, so no fallback is taken.
+        write("m256-a8", None)?;
+        std::fs::remove_dir_all(root.path().join("m4096-a8"))?;
+        let error = format!("{:#}", select(Exl3Prefill::A8).unwrap_err());
+        assert!(error.contains("m256-a8") && error.contains("activations"), "{error}");
+        std::fs::write(root.path().join("m256-a8/v41_exl3.json"), b"{not json")?;
+        assert!(format!("{:#}", select(Exl3Prefill::A8).unwrap_err()).contains("m256-a8"));
+        // With the present exports valid, the same ordinary gap means the package is absent.
+        write("m256-a8", Some("a8"))?;
+        assert!(select(Exl3Prefill::A8)?.is_none());
+        write("m4096-a8", Some("a8"))?;
+        // The complete package: both precisions select their own exports.
+        for name in ["m256", "m4096"] { write(name, None)?; }
+        assert_eq!(names(select(Exl3Prefill::A16)?.unwrap()), ["m1", "m128", "m256", "m4096"]);
+        assert_eq!(names(select(Exl3Prefill::A8)?.unwrap()), ["m1", "m128", "m256-a8", "m4096-a8"]);
+        // An A8 manifest under an A16 directory is refused on both selections that read it.
+        write("m128", Some("a8"))?;
+        assert!(select(Exl3Prefill::A16).is_err() && select(Exl3Prefill::A8).is_err());
+        write("m128", None)?;
+        // A missing A8 sibling beside its installed A16 twin fails closed and names the opt-out.
+        std::fs::remove_dir_all(root.path().join("m4096-a8"))?;
+        let error = format!("{:#}", select(Exl3Prefill::A8).unwrap_err());
+        assert!(error.contains("m4096-a8") && error.contains("FITQ_PREFILL=exact"), "{error}");
+        select(Exl3Prefill::A16)?.unwrap();
+        Ok(())
+    }
 
     #[test]
     fn native_push_inventory_keeps_draft_stages_before_exact_backbone() -> Result<()> {

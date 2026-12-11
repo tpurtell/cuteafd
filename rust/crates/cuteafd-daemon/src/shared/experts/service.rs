@@ -65,6 +65,7 @@ pub(crate) async fn run(args: crate::cli::NativeExpertDaemonArgs) -> Result<()> 
         library: args.native_lib,
         exl3_aot_dir: args.exl3_aot_dir,
         exl3_schedule: args.exl3_schedule,
+        fitq_prefill: args.fitq_prefill,
         fp8_package: args.fp8_package,
         snapshot: args.snapshot,
         exlr8_manifest: args.exlr8_manifest,
@@ -98,6 +99,9 @@ pub(crate) struct NativeExpertServiceConfig {
     /// Decode schedule of the EXL3 exports (`m<capacity>` or, for GB10,
     /// the GLM 5.3 Flash `m<capacity>-gb10` siblings; the same bits).
     pub exl3_schedule: crate::shared::experts::exl3::execution::Exl3Schedule,
+    /// FITQ routed prefill activations (`--fitq-prefill`): `int8` runs a FITQ checkpoint's
+    /// units above 128 rows on the `m<capacity>-a8` FITQ WS A8 exports.
+    pub fitq_prefill: cuteafd_loader::plan::fitq_prefill::Policy,
     /// FP8 package layout directory (default `<libdir>/fp8/fp8-<family>/tp<world>`).
     pub fp8_package: Option<PathBuf>,
     pub snapshot: PathBuf,
@@ -756,6 +760,7 @@ mod tests {
             library: PathBuf::from("/native.so"),
             exl3_aot_dir: None,
             exl3_schedule: Default::default(),
+            fitq_prefill: Default::default(),
             fp8_package: None,
             snapshot: PathBuf::from("/model"),
             exlr8_manifest: None,
@@ -2022,6 +2027,13 @@ impl NativeExpertServiceConfig {
         })
     }
 
+    /// The export sibling each capacity of a `codebook` checkpoint runs on this worker.
+    pub(crate) fn exl3_exports(&self, codebook: cuteafd_loader::Exl3Codebook)
+        -> crate::shared::experts::exl3::execution::Exl3Exports {
+        crate::shared::experts::exl3::execution::Exl3Exports { schedule: self.exl3_schedule,
+            prefill: crate::shared::experts::exl3::execution::Exl3Prefill::for_checkpoint(self.fitq_prefill, codebook) }
+    }
+
     fn exl3_directory(&self, catalog: &OfficialV41Catalog) -> Result<PathBuf> {
         let layer = *self.resident_layers(catalog.routed_experts().layers)?.first()
             .context("EXL3 package selection requires a resident layer")?;
@@ -2036,7 +2048,7 @@ impl NativeExpertServiceConfig {
             let plan = crate::shared::experts::exl3::planned_residency(catalog,
                 self.exl3_selection(layer)?)?;
             crate::shared::experts::exl3::worker::Exl3Worker::validate_planned_residency(
-                directory, self.capacity, self.exl3_schedule, &plan, geometry)?;
+                directory, self.capacity, self.exl3_exports(plan.codebook), &plan, geometry)?;
         }
         Ok(())
     }

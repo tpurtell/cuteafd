@@ -246,6 +246,11 @@ mod tests {
         let finalized = Contract { in_kernel_finalize: true,
             sum_input: SumInput { buffer: "fc2".into(), offset_bytes: 0 }, ..contract() };
         finalized.validate(1024, workspace).unwrap();
+        // The GLM Flash Spark tp2-width1024 m4096 export (SM121, #587): in-tile rotation,
+        // in-kernel finalize, BF16 reply; 8 MiB of accumulators and token/expert words.
+        let spark = Contract { workspace_words: 2_101_632, tok_exp_off: 8_390_144, ..finalized.clone() };
+        spark.validate(1024, Some((2_101_632 * 4, true, "torch.int32"))).unwrap();
+        assert!(spark.validate(512, Some((2_101_632 * 4, true, "torch.int32"))).is_err());
     }
 
     fn f16(value: f32) -> u16 {

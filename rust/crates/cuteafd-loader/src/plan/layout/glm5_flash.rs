@@ -184,7 +184,7 @@ fn layout_with_native(report: &mut PlanReport, model: &dyn super::super::FamilyM
         let scratch = if let Some((_, metadata)) = exlr8 {
             crate::plan::exlr8::native::flash_routed_workspace(metadata, &cfg,
                 manifest.context("native Flash requires PROGRAMS.json")?, ranks, max_rows)
-        } else { glmf::expert_workspace(&catalog, options.workspace_manifest.as_deref(), max_rows, tp) };
+        } else { glmf::expert_workspace_for(&catalog, options.workspace_manifest.as_deref(), max_rows, tp, options.fitq_prefill) };
         let needed = spark_ranks == 0 || (onboard != Onboard::Auto && onboard.layers(shape.layers - shape.first_layer) != Some(0));
         let available = match scratch { Ok(bytes) => Some(bytes), Err(error) if needed => return Err(error), Err(error) => {
             notes.push(format!("RTX expert onboarding unavailable: {error}")); None } };
@@ -475,6 +475,9 @@ fn layout_with_native(report: &mut PlanReport, model: &dyn super::super::FamilyM
         }
         notes.push(format!("selected Spark ranks {}, prefill lanes {}, layers {:?}",
             working.spark_ranks, working.prefill_lanes, working.spark_layers));
+        // The engine refuses this at startup; the plan must not report it as placeable.
+        crate::plan::fitq_prefill::check_spark_replies(options.fitq_prefill, catalog.exl3().map(|exl3| exl3.codebook()),
+            !working.spark_layers.is_empty(), options.resolved_spark_reply_format(false))?;
         Ok((placed, working))
     })();
     let mut selected = None;

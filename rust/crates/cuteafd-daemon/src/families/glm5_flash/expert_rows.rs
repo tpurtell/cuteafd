@@ -33,6 +33,8 @@ pub(super) fn check(args: &EngineArgs, opened: &Opened, max_rows: usize) -> Resu
         max_rows,
         free.saturating_sub(4 << 30),
         stream.raw,
+        // Decode-width rows only: every capacity here is an A16 export.
+        crate::shared::experts::exl3::execution::Exl3Prefill::A16,
     )?
     .context("no local expert package for this checkpoint")?;
     let (hidden, topk, count) = (shape.hidden, shape.topk, shape.experts);

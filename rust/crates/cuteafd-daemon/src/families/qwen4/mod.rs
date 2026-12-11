@@ -2215,7 +2215,8 @@ impl Opened {
         let started = Instant::now();
         let mtp = if catalog.exl3().is_some() {
             let experts = crate::families::deepseek_v4::local::LocalExperts::load(&self.library,
-                &args.native_lib, catalog, 1, &[], args.prefill_wave_rows(), budget, stream)?
+                &args.native_lib, catalog, 1, &[], args.prefill_wave_rows(), budget, stream,
+                crate::shared::experts::exl3::execution::Exl3Prefill::A16)?
                 .context("coordinator-local MTP needs exl3-qwen4-k45/rtx-tp1/m* packages")?;
             ensure!(experts.layers().is_empty() && experts.stages() == 1,
                 "local draft executor must keep exactly the MTP expert layer, no backbone layers");

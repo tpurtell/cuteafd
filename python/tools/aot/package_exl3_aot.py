@@ -189,9 +189,11 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
         a8 = meta.get('activations', 'a16') == 'a8'
         if variant.get('activations', 'a16') != meta.get('activations', 'a16'):
             raise ValueError(f'EXL3 variant activations mismatch: {directory}')
-        # FITQ WS A8 prefill (#490) is the `a8` sibling of a coordinator WS capacity.
+        # FITQ WS A8 prefill (#490) is the `a8` sibling of a coordinator or Spark WS
+        # capacity, at the layout's own reply precision (its A16 twin's output dtype).
         if a8 != (schedule == 'a8') or (a8 and (
-                manifest['role'] != 'coordinator' or meta.get('codebook') != 'fitq'
+                manifest['role'] not in FITQ_WS_A8_ROLES or meta.get('codebook') != 'fitq'
+                or meta['output_dtype'] != ('bf16' if manifest['role'] == 'spark' else 'fp32')
                 or not meta.get('warp_specialized') or meta['capacity'] <= 128
                 or meta.get('input_format', 'bf16') != 'bf16' or meta.get('decode_schedule') is not None
                 or not (meta.get('fitq_ws_a8') or {}).get('zero_initialized')
@@ -848,20 +850,21 @@ DECODE_SCHEDULES = {
 PURE_EVICT_FIRST = 'l2=2,pf1=0,pf2=0,pdl=1'
 
 
-# Coordinator layouts whose runtime binds the FITQ WS A8 prefill siblings
-# (cuteafd-daemon shared/experts/rtx/exl3.rs, `Exl3Prefill`): the 2-RTX TP2 lane.
-FITQ_WS_A8_PROFILES = ('rtx-tp2',)
+# Layouts whose runtime binds the FITQ WS A8 prefill siblings (cuteafd-daemon
+# `Exl3Prefill`): both coordinator layouts (the 2-RTX TP2 lane and the 1-RTX
+# whole layer, SM120, FP32 sums) and every Spark layout (SM121, BF16 replies).
+FITQ_WS_A8_ROLES = ('coordinator', 'spark')
 
 
 def fitq_ws_a8_export(role: str, profile: str, codebook: str, compact: bool, options: dict) -> bool:
     """Whether a capacity also gets the #490 FITQ WS A8 prefill sibling `m<c>-a8`.
 
-    Coordinator TP2 FITQ warp-specialized prefill capacities only: decode
-    capacities stay A16 exact, and the routed int8 path runs only when the
-    launcher's FITQ_PREFILL=int8 selects these siblings. Additive; the A16
+    FITQ warp-specialized prefill capacities of every coordinator and Spark
+    layout (#587): decode capacities stay A16 exact, and the routed int8 path
+    runs only when FITQ_PREFILL=int8 selects these siblings. Additive; the A16
     export of the same capacity is unchanged.
     """
-    if (role != 'coordinator' or profile not in FITQ_WS_A8_PROFILES or codebook != 'fitq' or compact
+    if (role not in FITQ_WS_A8_ROLES or codebook != 'fitq' or compact
             or not options.get('warp_specialized')):
         return False
     return _pinned_sparkinfer_module().supports_routed_fitq_ws_a8()
