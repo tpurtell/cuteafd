@@ -5767,6 +5767,7 @@ def test_allow_busy_cargo_home_package_cache_flock_protection(relatime_cluster, 
             late_lock_fds.append(lfd)
         return orig_inspect(bc_dir, st_dev=st_dev)
 
+    chx_lock_st_before = os.lstat(chx_lock)
     try:
         with monkeypatch.context() as mp:
             mp.setattr(agent, '_inspect_build_cache_mount_atime', lock_on_phase3_recheck)
@@ -5779,7 +5780,14 @@ def test_allow_busy_cargo_home_package_cache_flock_protection(relatime_cluster, 
             )
         assert ec_a2 == 0, rep_a2
         assert ch_crate.is_file() and ch_lock.is_file()
-        assert (root / 'cargo-home-x86_64').is_dir() and list((root / 'cargo-home-x86_64').iterdir()) == []
+        # cargo-home-x86_64 cleared its crate/registry while preserving .package-cache inode in place!
+        assert (root / 'cargo-home-x86_64').is_dir()
+        assert [p.name for p in (root / 'cargo-home-x86_64').iterdir()] == ['.package-cache']
+        chx_lock_st_after = os.lstat(chx_lock)
+        assert (chx_lock_st_after.st_dev, chx_lock_st_after.st_ino) == (
+            chx_lock_st_before.st_dev, chx_lock_st_before.st_ino,
+        )
+        assert not chx_crate.exists()
         assert [p.name for p in root.iterdir() if p.name.startswith('.gc-trash-')] == []
         kept_bc2 = {k['rel']: k for k in rep_a2['hosts'][0]['kept'] if k['kind'] == 'build_cache'}
         assert 'rechecked_cargo_package_cache_locked' in kept_bc2['cargo-home']['reason_keys'], kept_bc2['cargo-home']
@@ -5806,11 +5814,13 @@ def test_allow_busy_cargo_home_package_cache_flock_protection(relatime_cluster, 
 
 
 def test_build_cache_atomic_rename_aside_preserves_inode_and_leaves_no_trash(relatime_cluster, monkeypatch):
-    """Review #1884 I1b/c/d + I2d: Clearing sccache/jit/export-cache/cargo-home* atomically moves
-    children into a sibling .gc-trash-* dir (holding Cargo .package-cache flocks until all children
-    are moved aside), deletes the detached trash dir via O_NOFOLLOW, preserves every store root
-    directory inode intact, leaves zero .gc-trash-* leftovers, and handles ENOENT/EXDEV cleanly
-    with zero leaked fds."""
+    """Review #1884 I1b/c/d + Review #1885 I1/N4: Clearing sccache/jit/export-cache/cargo-home*
+    atomically moves clearable children into a sibling .gc-trash-* dir while preserving:
+    - every store root directory inode intact,
+    - Cargo .package-cache / .package-cache-mutate lock file inodes intact in place (never moved/unlinked),
+    - cargo-home/<arch>/ directory inodes intact in place (renaming aside only <arch>'s other children),
+    holding Cargo flocks across all renames and releasing them before unlinking detached trash dirs;
+    handles ENOENT cleanly and falls back cleanly to in-store .gc-trash-* on EXDEV with zero leftovers/leaked fds."""
     cluster = relatime_cluster
     root = cluster['raptor_cache']
     monkeypatch.delenv('CACHE_GC_REQUIRED_LOCKS', raising=False)
@@ -5827,8 +5837,12 @@ def test_build_cache_atomic_rename_aside_preserves_inode_and_leaves_no_trash(rel
     _make_file(root / 'jit/x86_64/triton/k1.cubin', age=OLD_TS)
     _make_file(root / 'export-cache/v1/blob.bin', age=OLD_TS)
     _make_file(root / 'cargo-home/x86_64/.package-cache', age=OLD_TS, content=b'')
+    _make_file(root / 'cargo-home/x86_64/.package-cache-mutate', age=OLD_TS, content=b'')
     _make_file(root / 'cargo-home/x86_64/registry/a.crate', age=OLD_TS)
+    _make_file(root / 'cargo-home/x86_64/git/g1.pack', age=OLD_TS)
+    _make_file(root / 'cargo-home/aarch64/registry/c.crate', age=OLD_TS)
     _make_file(root / 'cargo-home-x86_64/.package-cache', age=OLD_TS, content=b'')
+    _make_file(root / 'cargo-home-x86_64/.package-cache-mutate', age=OLD_TS, content=b'')
     _make_file(root / 'cargo-home-x86_64/registry/b.crate', age=OLD_TS)
     _make_file(root / 'cargo-home-x86_64/git/db.pack', age=OLD_TS)
 
@@ -5838,6 +5852,19 @@ def test_build_cache_atomic_rename_aside_preserves_inode_and_leaves_no_trash(rel
         _backdate_tree(root / name, age=OLD_TS)
         st = os.lstat(root / name)
         orig_inodes[name] = (st.st_dev, st.st_ino)
+
+    preserved_paths = {
+        'cargo-home/x86_64': root / 'cargo-home/x86_64',
+        'cargo-home/aarch64': root / 'cargo-home/aarch64',
+        'cargo-home/x86_64/.package-cache': root / 'cargo-home/x86_64/.package-cache',
+        'cargo-home/x86_64/.package-cache-mutate': root / 'cargo-home/x86_64/.package-cache-mutate',
+        'cargo-home-x86_64/.package-cache': root / 'cargo-home-x86_64/.package-cache',
+        'cargo-home-x86_64/.package-cache-mutate': root / 'cargo-home-x86_64/.package-cache-mutate',
+    }
+    preserved_inodes: dict[str, tuple[int, int]] = {}
+    for rel, path in preserved_paths.items():
+        st = os.lstat(path)
+        preserved_inodes[rel] = (st.st_dev, st.st_ino)
 
     fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_atom', cluster['tmp'] / 'dk_atom.json', [])
     bc_plan = cluster['tmp'] / 'atomic_bc_plan.json'
@@ -5852,18 +5879,19 @@ def test_build_cache_atomic_rename_aside_preserves_inode_and_leaves_no_trash(rel
     assert {c['rel'] for c in rep_p['hosts'][0]['candidates']} == set(stores)
 
     # Spy on os.rename and _clear_dir_fd to prove:
-    #  1) Cargo .package-cache flocks ARE held while sibling children are renamed out of cargo-home*,
-    #     and top-level .package-cache is moved LAST;
-    #  2) _clear_dir_fd runs ONLY on the detached .gc-trash-* inode (never the store root inode),
-    #     at a point when the store root is ALREADY empty and Cargo flocks have been released!
+    #  1) .package-cache* lock files AND cargo-home/<arch>/ dirs are NEVER renamed/moved;
+    #  2) Cargo .package-cache* flocks ARE held while <arch>/children and cargo-home-x86_64/children
+    #     are renamed aside;
+    #  3) _clear_dir_fd runs ONLY on detached .gc-trash-* inodes (never store roots or <arch>/ dirs),
+    #     after clearable children have been moved out AND Cargo flocks have been released!
     orig_rename = os.rename
     orig_clear = agent._clear_dir_fd
     rename_events: list[tuple[str, str]] = []
     last_renamed_store: list[str] = []
     cargo_lock_observed_held: set[str] = set()
     cleared_trash_inodes: list[tuple[int, int]] = []
-    stores_empty_before_unlink: set[str] = set()
-    cargo_lock_released_by_ino: dict[tuple[int, int], bool] = {}
+    stores_clean_before_unlink: set[str] = set()
+    cargo_lock_released_before_unlink: set[str] = set()
 
     def _is_flock_held(path: Path) -> bool:
         fd = os.open(path, os.O_RDWR)
@@ -5876,50 +5904,69 @@ def test_build_cache_atomic_rename_aside_preserves_inode_and_leaves_no_trash(rel
         finally:
             os.close(fd)
 
+    src_inode_labels = {
+        **{ino: name for name, ino in orig_inodes.items()},
+        preserved_inodes['cargo-home/x86_64']: 'cargo-home/x86_64',
+        preserved_inodes['cargo-home/aarch64']: 'cargo-home/aarch64',
+    }
+
     def spy_rename(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
         if src_dir_fd is not None:
             src_st = os.fstat(src_dir_fd)
             src_key = (src_st.st_dev, src_st.st_ino)
-            for sname, sino in orig_inodes.items():
-                if src_key == sino:
-                    rename_events.append((sname, str(src)))
-                    last_renamed_store[:] = [sname]
-                    if sname == 'cargo-home' and str(src) == 'x86_64':
-                        if _is_flock_held(root / 'cargo-home/x86_64/.package-cache'):
-                            cargo_lock_observed_held.add('cargo-home')
-                    elif sname == 'cargo-home-x86_64' and str(src) != '.package-cache':
-                        if _is_flock_held(root / 'cargo-home-x86_64/.package-cache'):
-                            cargo_lock_observed_held.add('cargo-home-x86_64')
-                    break
+            label = src_inode_labels.get(src_key)
+            if label is not None:
+                rename_events.append((label, str(src)))
+                store_root_name = label.split('/', 1)[0]
+                last_renamed_store[:] = [store_root_name]
+                if label == 'cargo-home/x86_64':
+                    if (
+                        _is_flock_held(root / 'cargo-home/x86_64/.package-cache')
+                        and _is_flock_held(root / 'cargo-home/x86_64/.package-cache-mutate')
+                    ):
+                        cargo_lock_observed_held.add('cargo-home')
+                elif label == 'cargo-home-x86_64':
+                    if (
+                        _is_flock_held(root / 'cargo-home-x86_64/.package-cache')
+                        and _is_flock_held(root / 'cargo-home-x86_64/.package-cache-mutate')
+                    ):
+                        cargo_lock_observed_held.add('cargo-home-x86_64')
         return orig_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
 
     def spy_clear(dir_fd: int, me: int, *, expected_dev: int | None = None) -> None:
         st = os.fstat(dir_fd)
         key = (st.st_dev, st.st_ino)
         assert key not in orig_inodes.values(), 'build_cache clear must unlink detached .gc-trash-*, not store root!'
+        assert key not in preserved_inodes.values(), 'build_cache clear must never unlink preserved <arch>/ dirs!'
         cleared_trash_inodes.append(key)
-        # Check ONLY the store currently being cleared (avoid touching atime on not-yet-cleared sibling stores!).
         if last_renamed_store:
             cur_store = last_renamed_store[0]
-            if list((root / cur_store).iterdir()) == []:
-                stores_empty_before_unlink.add(cur_store)
-        # If this trash dir holds a moved .package-cache, verify the flock was released before unlink!
-        for lock_rel in ('.package-cache', 'x86_64/.package-cache'):
-            try:
-                lfd = os.open(lock_rel, os.O_RDWR, dir_fd=dir_fd)
-            except OSError:
-                continue
-            try:
-                lst = os.fstat(lfd)
-                lkey = (lst.st_dev, lst.st_ino)
-                if lkey not in cargo_lock_released_by_ino:
-                    try:
-                        fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        cargo_lock_released_by_ino[lkey] = True
-                    except BlockingIOError:
-                        cargo_lock_released_by_ino[lkey] = False
-            finally:
-                os.close(lfd)
+            if cur_store == 'cargo-home':
+                if (
+                    sorted(p.name for p in (root / 'cargo-home/x86_64').iterdir())
+                    == ['.package-cache', '.package-cache-mutate']
+                    and list((root / 'cargo-home/aarch64').iterdir()) == []
+                ):
+                    stores_clean_before_unlink.add('cargo-home')
+                if (
+                    not _is_flock_held(root / 'cargo-home/x86_64/.package-cache')
+                    and not _is_flock_held(root / 'cargo-home/x86_64/.package-cache-mutate')
+                ):
+                    cargo_lock_released_before_unlink.add('cargo-home')
+            elif cur_store == 'cargo-home-x86_64':
+                if (
+                    sorted(p.name for p in (root / 'cargo-home-x86_64').iterdir())
+                    == ['.package-cache', '.package-cache-mutate']
+                ):
+                    stores_clean_before_unlink.add('cargo-home-x86_64')
+                if (
+                    not _is_flock_held(root / 'cargo-home-x86_64/.package-cache')
+                    and not _is_flock_held(root / 'cargo-home-x86_64/.package-cache-mutate')
+                ):
+                    cargo_lock_released_before_unlink.add('cargo-home-x86_64')
+            else:
+                if list((root / cur_store).iterdir()) == []:
+                    stores_clean_before_unlink.add(cur_store)
         return orig_clear(dir_fd, me, expected_dev=expected_dev)
 
     fds_before = len(os.listdir('/proc/self/fd'))
@@ -5939,22 +5986,59 @@ def test_build_cache_atomic_rename_aside_preserves_inode_and_leaves_no_trash(rel
     assert rep_a['totals']['removed_build_caches'] == len(stores)
     assert fds_after == fds_before, f'leaked open fds: {fds_before} -> {fds_after}'
 
-    # Every store root directory STILL exists with exact same inode and is completely empty!
+    # Every store root directory STILL exists with exact same inode.
     for name in stores:
         p = root / name
         assert p.is_dir() and not p.is_symlink()
         st = os.lstat(p)
         assert (st.st_dev, st.st_ino) == orig_inodes[name], f'{name} root inode changed!'
-        assert list(p.iterdir()) == [], f'{name} not empty!'
-    # Zero .gc-trash-* leftovers anywhere under cache_root!
-    assert [p.name for p in root.iterdir() if p.name.startswith('.gc-trash-')] == []
-    # Verified atomic rename-aside & flock invariants!
+    for name in ('sccache', 'jit', 'export-cache'):
+        assert list((root / name).iterdir()) == [], f'{name} not empty!'
+
+    # Cargo .package-cache* lock files AND <arch>/ dirs kept EXACT original inodes intact in place!
+    assert sorted(p.name for p in (root / 'cargo-home').iterdir()) == ['aarch64', 'x86_64']
+    assert sorted(p.name for p in (root / 'cargo-home/x86_64').iterdir()) == [
+        '.package-cache', '.package-cache-mutate',
+    ]
+    assert list((root / 'cargo-home/aarch64').iterdir()) == []
+    assert sorted(p.name for p in (root / 'cargo-home-x86_64').iterdir()) == [
+        '.package-cache', '.package-cache-mutate',
+    ]
+    for rel, path in preserved_paths.items():
+        st = os.lstat(path)
+        assert (st.st_dev, st.st_ino) == preserved_inodes[rel], f'{rel} inode changed!'
+
+    # Verified NEVER renaming .package-cache* or <arch>/ dirs in cargo-home*, and holding/releasing flocks properly!
+    cargo_renames = [(lbl, src) for lbl, src in rename_events if lbl.startswith('cargo-home')]
+    assert all(
+        src not in ('.package-cache', '.package-cache-mutate', 'x86_64', 'aarch64')
+        for _lbl, src in cargo_renames
+    ), cargo_renames
+    assert ('cargo-home/x86_64', 'registry') in rename_events
+    assert ('cargo-home/x86_64', 'git') in rename_events
+    assert ('cargo-home/aarch64', 'registry') in rename_events
+    assert ('cargo-home-x86_64', 'registry') in rename_events
+    assert ('cargo-home-x86_64', 'git') in rename_events
     assert len(cleared_trash_inodes) >= len(stores)
-    assert stores_empty_before_unlink == set(stores)
+    assert stores_clean_before_unlink == set(stores)
     assert cargo_lock_observed_held == {'cargo-home', 'cargo-home-x86_64'}
-    chx_renames = [child for sname, child in rename_events if sname == 'cargo-home-x86_64']
-    assert chx_renames[-1] == '.package-cache', f'.package-cache must be renamed last: {chx_renames}'
-    assert len(cargo_lock_released_by_ino) == 2 and all(cargo_lock_released_by_ino.values())
+    assert cargo_lock_released_before_unlink == {'cargo-home', 'cargo-home-x86_64'}
+    # Zero .gc-trash-* leftovers anywhere!
+    assert [p.name for p in root.iterdir() if p.name.startswith('.gc-trash-')] == []
+
+    # Subsequent --plan recognizes already-cleared cargo-home* (holding only preserved locks/arch dirs) as already_empty!
+    ec_replan, rep_replan = mh.run_multihost_gc(
+        cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+        cleanup_class='build-caches', no_kache=True, allow_busy=True, apply=False,
+        now_utc=FIXED_NOW + dt.timedelta(hours=48),
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+        systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+    )
+    assert ec_replan == 0, rep_replan
+    assert rep_replan['hosts'][0]['candidates'] == []
+    kept_after = {k['rel']: k['reason_keys'] for k in rep_replan['hosts'][0]['kept'] if k['kind'] == 'build_cache'}
+    for name in stores:
+        assert 'already_empty' in kept_after[name], (name, kept_after[name])
 
     # Verify concurrent ENOENT during rename succeeds cleanly without leaking fds or .gc-trash-*.
     _make_file(root / 'jit/vanishing.bin', age=OLD_TS)
@@ -5985,7 +6069,9 @@ def test_build_cache_atomic_rename_aside_preserves_inode_and_leaves_no_trash(rel
     assert (os.lstat(root / 'jit').st_dev, os.lstat(root / 'jit').st_ino) == (jit_ino.st_dev, jit_ino.st_ino)
     assert [p.name for p in root.iterdir() if p.name.startswith('.gc-trash-')] == []
 
-    # Verify EXDEV mid-rename cleans up partial .gc-trash-*, leaks ZERO fds, and reports error cleanly!
+    # Review #1885 N4: EXDEV moving into sibling cache_root/.gc-trash-* (e.g. same-device bind mount)
+    # MUST fall back cleanly to in-store .gc-trash-*, complete clearing with status='ok',
+    # preserve store root inode, leave ZERO .gc-trash-* dirs anywhere, and leak ZERO fds!
     _make_file(root / 'sccache/a_dir/x.o', age=OLD_TS)
     _make_file(root / 'sccache/b_dir/y.o', age=OLD_TS)
     _backdate_tree(root / 'sccache', age=OLD_TS)
@@ -5999,14 +6085,24 @@ def test_build_cache_atomic_rename_aside_preserves_inode_and_leaves_no_trash(rel
     )
     assert ec_ep == 0
 
-    def rename_exdev_on_b(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
-        if str(src) == 'b_dir' and src_dir_fd is not None:
-            raise OSError(errno.EXDEV, 'Invalid cross-device link')
+    exdev_triggered: list[str] = []
+    instore_dst_seen: list[str] = []
+
+    def rename_exdev_to_sibling_only(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+        if src_dir_fd is not None and dst_dir_fd is not None:
+            dst_path = Path(os.readlink(f'/proc/self/fd/{dst_dir_fd}'))
+            # Simulate same-device bind mount: renaming out of sccache into sibling root/.gc-trash-*
+            # fails with EXDEV, while renaming into in-store sccache/.gc-trash-* succeeds!
+            if dst_path.parent == root:
+                exdev_triggered.append(str(src))
+                raise OSError(errno.EXDEV, 'Invalid cross-device link')
+            if dst_path.parent == root / 'sccache':
+                instore_dst_seen.append(str(src))
         return orig_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
 
     fds_before_exdev = len(os.listdir('/proc/self/fd'))
     with monkeypatch.context() as mp:
-        mp.setattr(os, 'rename', rename_exdev_on_b)
+        mp.setattr(os, 'rename', rename_exdev_to_sibling_only)
         ec_ea, rep_ea = mh.run_multihost_gc(
             cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
             cleanup_class='build-caches', no_kache=True, allow_busy=True, apply=True,
@@ -6015,10 +6111,416 @@ def test_build_cache_atomic_rename_aside_preserves_inode_and_leaves_no_trash(rel
             systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
         )
     assert len(os.listdir('/proc/self/fd')) == fds_before_exdev
-    assert ec_ea == 1, rep_ea
-    assert rep_ea['hosts'][0]['status'] == 'partial_error'
-    assert any('cross-device' in e.lower() for e in rep_ea['hosts'][0]['errors']), rep_ea['hosts'][0]['errors']
+    assert ec_ea == 0, rep_ea
+    assert rep_ea['hosts'][0]['status'] == 'ok'
+    assert rep_ea['hosts'][0]['errors'] == []
+    assert exdev_triggered == ['a_dir']
+    assert sorted(instore_dst_seen) == ['a_dir', 'b_dir']
+    assert list((root / 'sccache').iterdir()) == []
     assert [p.name for p in root.iterdir() if p.name.startswith('.gc-trash-')] == []
     st_sc = os.lstat(root / 'sccache')
     assert (st_sc.st_dev, st_sc.st_ino) == orig_inodes['sccache']
-    assert (root / 'sccache/b_dir/y.o').is_file()
+
+    # Also verify EXDEV fallback inside cargo-home/x86_64/ preserves x86_64/ + .package-cache* inodes!
+    _make_file(root / 'cargo-home/x86_64/registry/d.crate', age=OLD_TS)
+    _backdate_tree(root / 'cargo-home', age=OLD_TS)
+    exdev_cargo_plan = cluster['tmp'] / 'exdev_cargo_plan.json'
+    ec_ecp, _ = mh.run_multihost_gc(
+        cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+        cleanup_class='build-caches', no_kache=True, allow_busy=True, apply=False,
+        plan_out=exdev_cargo_plan, now_utc=FIXED_NOW,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+        systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+    )
+    assert ec_ecp == 0
+
+    def rename_exdev_cargo_to_sibling_and_store(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+        if src_dir_fd is not None and dst_dir_fd is not None:
+            dst_path = Path(os.readlink(f'/proc/self/fd/{dst_dir_fd}'))
+            # Even cargo-home/.gc-trash-*/x86_64 hits EXDEV -> falls back to cargo-home/x86_64/.gc-trash-*!
+            if dst_path.parent != root / 'cargo-home/x86_64':
+                raise OSError(errno.EXDEV, 'Invalid cross-device link')
+        return orig_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    fds_before_cargo_exdev = len(os.listdir('/proc/self/fd'))
+    with monkeypatch.context() as mp:
+        mp.setattr(os, 'rename', rename_exdev_cargo_to_sibling_and_store)
+        ec_eca, rep_eca = mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+            cleanup_class='build-caches', no_kache=True, allow_busy=True, apply=True,
+            actor='operator-ui', plan_in=exdev_cargo_plan, now_utc=FIXED_NOW + dt.timedelta(minutes=5),
+            pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+            systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+        )
+    assert len(os.listdir('/proc/self/fd')) == fds_before_cargo_exdev
+    assert ec_eca == 0, rep_eca
+    assert rep_eca['hosts'][0]['status'] == 'ok'
+    assert sorted(p.name for p in (root / 'cargo-home/x86_64').iterdir()) == [
+        '.package-cache', '.package-cache-mutate',
+    ]
+    assert [p.name for p in (root / 'cargo-home').iterdir() if p.name.startswith('.gc-trash-')] == []
+    assert [p.name for p in root.iterdir() if p.name.startswith('.gc-trash-')] == []
+    for rel in ('cargo-home/x86_64', 'cargo-home/x86_64/.package-cache', 'cargo-home/x86_64/.package-cache-mutate'):
+        st = os.lstat(preserved_paths[rel])
+        assert (st.st_dev, st.st_ino) == preserved_inodes[rel], f'{rel} inode changed during EXDEV fallback!'
+
+
+def test_build_cache_pre_rename_mount_and_proc_recheck_aborts_cleanly(relatime_cluster, monkeypatch):
+    """Review #1885 I2: Repeating _query_live_docker_mounts + _proc_check_target right AFTER Cargo locks
+    and scan_fd (and immediately BEFORE the first os.rename) MUST catch a Docker container mount or
+    /proc open fd that appeared during the scan+lock window, aborting with ZERO renames, ZERO
+    deletions, ZERO trash dirs, released Cargo locks, and KEPT reason keys."""
+    cluster = relatime_cluster
+    root = cluster['raptor_cache']
+    monkeypatch.delenv('CACHE_GC_REQUIRED_LOCKS', raising=False)
+
+    ch_lock = _make_file(root / 'cargo-home/x86_64/.package-cache', age=OLD_TS, content=b'')
+    ch_crate = _make_file(root / 'cargo-home/x86_64/registry/serde-1.0.crate', age=OLD_TS, content=b'crate-data')
+    exp_blob = _make_file(root / 'export-cache/x86_64/prog.cubin', age=OLD_TS, content=b'cubin-data')
+    jit_blob = _make_file(root / 'jit/x86_64/k1.cubin', age=OLD_TS, content=b'jit-data')
+    for store in ('cargo-home', 'export-cache', 'jit'):
+        _backdate_tree(root / store, age=OLD_TS)
+
+    dk_state = cluster['tmp'] / 'dk_prerename.json'
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_prerename_bin', dk_state, [])
+
+    plan_path = cluster['tmp'] / 'prerename_plan.json'
+    ec_p, rep_p = mh.run_multihost_gc(
+        cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+        cleanup_class='build-caches', no_kache=True, allow_busy=True, apply=False,
+        plan_out=plan_path, now_utc=FIXED_NOW,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+        systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+    )
+    assert ec_p == 0, rep_p
+    assert {c['rel'] for c in rep_p['hosts'][0]['candidates']} == {'cargo-home', 'export-cache', 'jit'}
+
+    # Spawn a real subprocess holding an open fd on export-cache/x86_64/prog.cubin,
+    # NOT exposed in fake_proc yet so the initial :6161 check passes, and expose it
+    # ONLY when scan_fd finishes on export-cache!
+    ready_fd = cluster['tmp'] / 'prerename_fd.ready'
+    fd_script = (
+        "import pathlib, sys, time\n"
+        "f = open(sys.argv[1], 'rb')\n"
+        "pathlib.Path(sys.argv[2]).write_text('open')\n"
+        "time.sleep(60)\n"
+    )
+    p_fd = subprocess.Popen([sys.executable, '-c', fd_script, str(exp_blob), str(ready_fd)])
+    try:
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not ready_fd.exists():
+            assert p_fd.poll() is None
+            time.sleep(0.02)
+        assert ready_fd.exists()
+        _backdate_tree(root / 'export-cache', age=OLD_TS)
+
+        orig_scan_fd = agent.scan_fd
+        orig_rename = os.rename
+        injected_mount = False
+        injected_proc = False
+        rename_srcs: list[str] = []
+        # Distinguish Phase-3's per-candidate scan_fd (stop_early=True, use_atime=True) from
+        # Phase-3's initial _plan_host_build_caches scan_fd (which runs first for every store).
+        scan_counts: dict[str, int] = {}
+
+        def scan_fd_inject_after(candidate, cutoff, **kwargs):
+            nonlocal injected_mount, injected_proc
+            res = orig_scan_fd(candidate, cutoff, **kwargs)
+            if candidate.kind == 'build_cache':
+                name = candidate.path.name
+                scan_counts[name] = scan_counts.get(name, 0) + 1
+                # Call #1 is inside Phase 3's _plan_host_build_caches; call #2 is the per-candidate
+                # apply re-scan AFTER the initial :6161 check and Cargo lock acquisition!
+                if name == 'cargo-home' and scan_counts[name] == 2 and not injected_mount:
+                    injected_mount = True
+                    st = json.loads(dk_state.read_text(encoding='utf-8'))
+                    st['containers'].append(
+                        _container_obj(
+                            'a' * 64,
+                            'cuteafd-coordinator-wip-late-mount',
+                            running=True,
+                            extra_mounts=[(root / 'cargo-home/x86_64/registry', '/home/dev/cargo/registry')],
+                        )
+                    )
+                    dk_state.write_text(json.dumps(st), encoding='utf-8')
+                elif name == 'export-cache' and scan_counts[name] == 2 and not injected_proc:
+                    injected_proc = True
+                    cluster['expose_pid'](p_fd.pid)
+            return res
+
+        def spy_rename(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+            if src_dir_fd is not None:
+                rename_srcs.append(f'{os.readlink(f"/proc/self/fd/{src_dir_fd}")}/{src}')
+            return orig_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+        fds_before = len(os.listdir('/proc/self/fd'))
+        with monkeypatch.context() as mp:
+            mp.setattr(agent, 'scan_fd', scan_fd_inject_after)
+            mp.setattr(os, 'rename', spy_rename)
+            ec_a, rep_a = mh.run_multihost_gc(
+                cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+                cleanup_class='build-caches', no_kache=True, allow_busy=True, apply=True,
+                actor='operator-ui', plan_in=plan_path, now_utc=FIXED_NOW + dt.timedelta(minutes=2),
+                pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+                systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+            )
+        assert len(os.listdir('/proc/self/fd')) == fds_before
+        assert ec_a == 0, rep_a
+        assert injected_mount and injected_proc
+
+        # ZERO renames and ZERO deletions on cargo-home and export-cache!
+        assert not any('cargo-home' in s or 'export-cache' in s for s in rename_srcs), rename_srcs
+        assert ch_crate.read_bytes() == b'crate-data'
+        assert ch_lock.is_file()
+        assert exp_blob.read_bytes() == b'cubin-data'
+        # Cargo .package-cache flock was cleanly released on abort!
+        lfd = os.open(ch_lock, os.O_RDWR)
+        try:
+            fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(lfd)
+        # Unrelated idle jit WAS cleared normally, and zero .gc-trash-* dirs exist anywhere!
+        assert not jit_blob.exists() and list((root / 'jit').iterdir()) == []
+        assert [p.name for p in root.iterdir() if p.name.startswith('.gc-trash-')] == []
+
+        kept_by_rel = {k['rel']: k for k in rep_a['hosts'][0]['kept'] if k['kind'] == 'build_cache'}
+        assert 'rechecked_mounted_by_container' in kept_by_rel['cargo-home']['reason_keys'], kept_by_rel['cargo-home']
+        assert 'rechecked_in_use_by_process' in kept_by_rel['export-cache']['reason_keys'], kept_by_rel['export-cache']
+        assert [r['rel'] for r in rep_a['hosts'][0]['removed']] == ['jit']
+    finally:
+        p_fd.terminate()
+        p_fd.wait(timeout=5)
+
+
+def test_aged_gc_trash_sweep_default_and_allow_busy_and_guards(relatime_cluster, monkeypatch):
+    """Review #1885 I3: Aged crash-leftover .gc-trash-* dirs (sibling under cache_root, inside
+    build-cache stores, and inside cargo-home/<arch>/) are swept safely during --apply (both default
+    and --allow-busy), while fresh (<30m), symlink, container-mounted, open-fd, and different-uid
+    .gc-trash-* entries are NEVER deleted."""
+    cluster = relatime_cluster
+    root = cluster['raptor_cache']
+    monkeypatch.delenv('CACHE_GC_REQUIRED_LOCKS', raising=False)
+
+    now_ts = FIXED_NOW.timestamp()
+    aged_ts = now_ts - 3600.0  # 1 hour old (> 1800s default grace window)
+    fresh_ts = now_ts - 300.0  # 5 minutes old (< 1800s safety window)
+
+    # 1. Aged crash-leftover .gc-trash-* dirs (our uid, same st_dev, real dirs) -> MUST be swept!
+    aged_sibling = _make_file(root / '.gc-trash-cargo-home-111-aaaaaa/registry/stale.crate', age=aged_ts).parents[1]
+    _backdate_tree(aged_sibling, age=aged_ts)
+    aged_instore = _make_file(root / 'sccache/.gc-trash-sccache-222-bbbbbb/obj.o', age=aged_ts).parent
+    _backdate_tree(aged_instore, age=aged_ts)
+    _backdate_tree(root / 'sccache', age=aged_ts)
+    sccache_ino = os.lstat(root / 'sccache')
+    aged_inarch = _make_file(root / 'cargo-home/x86_64/.gc-trash-arch-333-cccccc/git/pack', age=aged_ts).parents[1]
+    _backdate_tree(aged_inarch, age=aged_ts)
+    _backdate_tree(root / 'cargo-home', age=aged_ts)
+    arch_ino = os.lstat(root / 'cargo-home/x86_64')
+
+    # 2. Protected .gc-trash-* entries -> MUST NOT be deleted!
+    # (a) Fresh dir (within 30m window) even though its child file is 72h old!
+    fresh_trash = _make_file(root / '.gc-trash-fresh-444-dddddd/old_payload.bin', age=OLD_TS).parent
+    os.utime(fresh_trash, (fresh_ts, fresh_ts))
+    # (b) Symlink pointing outside cache_root!
+    outside_dir = cluster['tmp'] / 'outside_trash_target'
+    outside_sentinel = _make_file(outside_dir / 'sentinel.txt', age=aged_ts, content=b'do-not-delete')
+    _backdate_tree(outside_dir, age=aged_ts)
+    sym_trash = root / '.gc-trash-symlink-555-eeeeee'
+    sym_trash.symlink_to(outside_dir)
+    # (c) Aged dir bind-mounted by a live Docker container!
+    mounted_trash = _make_file(root / '.gc-trash-mounted-666-ffffff/blob.bin', age=aged_ts).parent
+    _backdate_tree(mounted_trash, age=aged_ts)
+    # (d) Aged dir with an open fd in /proc!
+    openfd_trash_file = _make_file(root / '.gc-trash-openfd-777-000000/inuse.bin', age=aged_ts, content=b'open')
+    openfd_trash = openfd_trash_file.parent
+    _backdate_tree(openfd_trash, age=aged_ts)
+
+    c_mnt = _container_obj(
+        'b' * 64, 'cuteafd-coordinator-default-0', running=True,
+        extra_mounts=[(mounted_trash, '/mnt/trash')],
+    )
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_trash_sweep', cluster['tmp'] / 'dk_trash_sweep.json', [c_mnt])
+
+    ready_fd = cluster['tmp'] / 'trash_openfd.ready'
+    fd_script = (
+        "import pathlib, sys, time\n"
+        "f = open(sys.argv[1], 'rb')\n"
+        "pathlib.Path(sys.argv[2]).write_text('open')\n"
+        "time.sleep(60)\n"
+    )
+    p_fd = subprocess.Popen([sys.executable, '-c', fd_script, str(openfd_trash_file), str(ready_fd)])
+    try:
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not ready_fd.exists():
+            assert p_fd.poll() is None
+            time.sleep(0.02)
+        assert ready_fd.exists()
+        _backdate_tree(openfd_trash, age=aged_ts)
+        cluster['expose_pid'](p_fd.pid)
+
+        # (a) Default path (allow_busy=False): plan + apply sweeps ALL 3 aged leftovers and keeps all 4 protected!
+        plan_def = cluster['tmp'] / 'trash_default_plan.json'
+        ec_pd, rep_pd = mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+            cleanup_class='build-caches', no_kache=True, allow_busy=False, apply=False,
+            plan_out=plan_def, now_utc=FIXED_NOW,
+            pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+            systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+        )
+        assert ec_pd == 0, rep_pd
+        planned_trash = {c['rel'] for c in rep_pd['hosts'][0]['candidates'] if c['kind'] == 'gc_trash'}
+        assert planned_trash == {
+            '.gc-trash-cargo-home-111-aaaaaa',
+            'sccache/.gc-trash-sccache-222-bbbbbb',
+            'cargo-home/x86_64/.gc-trash-arch-333-cccccc',
+        }
+        kept_plan_trash = {k['rel']: k['reason_keys'] for k in rep_pd['hosts'][0]['kept'] if k['kind'] == 'gc_trash'}
+        assert 'within_gc_trash_grace_window' in kept_plan_trash['.gc-trash-fresh-444-dddddd']
+        assert 'refusing_symlink' in kept_plan_trash['.gc-trash-symlink-555-eeeeee']
+        assert 'mounted_by_container' in kept_plan_trash['.gc-trash-mounted-666-ffffff']
+        assert 'in_use_by_process' in kept_plan_trash['.gc-trash-openfd-777-000000']
+
+        fds_before = len(os.listdir('/proc/self/fd'))
+        ec_ad, rep_ad = mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+            cleanup_class='build-caches', no_kache=True, allow_busy=False, apply=True,
+            actor='agy', plan_in=plan_def, now_utc=FIXED_NOW + dt.timedelta(minutes=1),
+            pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+            systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+        )
+        assert len(os.listdir('/proc/self/fd')) == fds_before
+        assert ec_ad == 0, rep_ad
+        assert not aged_sibling.exists()
+        assert not aged_instore.exists()
+        assert not aged_inarch.exists()
+        assert (os.lstat(root / 'sccache').st_dev, os.lstat(root / 'sccache').st_ino) == (
+            sccache_ino.st_dev, sccache_ino.st_ino,
+        )
+        assert (os.lstat(root / 'cargo-home/x86_64').st_dev, os.lstat(root / 'cargo-home/x86_64').st_ino) == (
+            arch_ino.st_dev, arch_ino.st_ino,
+        )
+        # All 4 protected entries MUST survive completely intact!
+        assert (fresh_trash / 'old_payload.bin').is_file()
+        assert sym_trash.is_symlink() and outside_sentinel.read_bytes() == b'do-not-delete'
+        assert (mounted_trash / 'blob.bin').is_file()
+        assert openfd_trash_file.read_bytes() == b'open'
+        removed_trash = {r['rel'] for r in rep_ad['hosts'][0]['removed'] if r['kind'] == 'gc_trash'}
+        assert removed_trash == planned_trash
+
+        # (b) --allow-busy path (with held exclusive=1 PeerSwarm ticket): sweeps aged leftovers too!
+        conn = sqlite3.connect(str(cluster['db']))
+        conn.execute(
+            "INSERT INTO resource_tickets (resources_json, exclusive, state, owner, task, command) "
+            "VALUES ('[\"build\"]', 1, 'held', 'codex', 'exclusive-sweep', 'cargo build')"
+        )
+        conn.commit()
+        conn.close()
+
+        aged_ab_sib = _make_file(root / '.gc-trash-export-888-111111/a.bin', age=aged_ts).parent
+        _backdate_tree(aged_ab_sib, age=aged_ts)
+        aged_ab_jit = _make_file(root / 'jit/.gc-trash-jit-999-222222/k.cubin', age=aged_ts).parent
+        _backdate_tree(aged_ab_jit, age=aged_ts)
+        _backdate_tree(root / 'jit', age=aged_ts)
+
+        plan_ab = cluster['tmp'] / 'trash_ab_plan.json'
+        ec_pab, rep_pab = mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+            cleanup_class='build-caches', no_kache=True, allow_busy=True, apply=False,
+            plan_out=plan_ab, now_utc=FIXED_NOW,
+            pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+            systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+        )
+        assert ec_pab == 0, rep_pab
+        assert {c['rel'] for c in rep_pab['hosts'][0]['candidates'] if c['kind'] == 'gc_trash'} == {
+            '.gc-trash-export-888-111111',
+            'jit/.gc-trash-jit-999-222222',
+        }
+        ec_aab, rep_aab = mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+            cleanup_class='build-caches', no_kache=True, allow_busy=True, apply=True,
+            actor='operator-ui', plan_in=plan_ab, now_utc=FIXED_NOW + dt.timedelta(minutes=2),
+            pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+            systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+        )
+        assert ec_aab == 0, rep_aab
+        assert not aged_ab_sib.exists()
+        assert not aged_ab_jit.exists()
+        # Protected entries STILL intact!
+        assert (fresh_trash / 'old_payload.bin').is_file()
+        assert sym_trash.is_symlink() and outside_sentinel.read_bytes() == b'do-not-delete'
+        assert (mounted_trash / 'blob.bin').is_file()
+        assert openfd_trash_file.read_bytes() == b'open'
+
+        # (c) Wrong-UID guard: aged .gc-trash-* owned by another uid MUST NOT be deleted!
+        aged_other_uid = _make_file(root / '.gc-trash-otheruid-101-333333/keep.bin', age=aged_ts).parent
+        _backdate_tree(aged_other_uid, age=aged_ts)
+        with monkeypatch.context() as mp:
+            mp.setattr(os, 'geteuid', lambda: os.getuid() + 1)
+            res_uid = agent.run_host_agent({
+                'host': 'raptor',
+                'role': 'coordinator',
+                'mode': 'apply',
+                'cache_root': str(root),
+                'cleanup_class': 'scraps',
+                'now_utc': FIXED_NOW.strftime('%Y-%m-%dT%H:%M:%SZ'),
+                'docker_bin': str(fake_dk),
+                'actor': 'agy',
+            })
+        assert res_uid['status'] == 'ok', res_uid
+        assert (aged_other_uid / 'keep.bin').is_file()
+        kept_uid = {k['rel']: k['reason_keys'] for k in res_uid['kept'] if k['kind'] == 'gc_trash'}
+        assert 'different_owner_uid' in kept_uid['.gc-trash-otheruid-101-333333']
+    finally:
+        p_fd.terminate()
+        p_fd.wait(timeout=5)
+
+
+def test_format_human_report_rechecked_non_verbose_not_spammed():
+    """Review #1885 N5: Non-verbose format_human_report must NOT list every routine rechecked:* item
+    under [PROTECTED], while still surfacing genuinely protected rechecked:* items and listing all
+    kept items under --verbose."""
+    report = {
+        'mode': 'apply',
+        'generated_at_utc': '2026-12-10T12:00:00Z',
+        'actor': 'agy',
+        'cleanup_class': 'build-caches',
+        'allow_busy': True,
+        'older_than_hours': 24.0,
+        'keep_newest_placements': 10,
+        'hosts_requested': ['raptor'],
+        'peerswarm_db': '/tmp/peerswarm.db',
+        'liveness': {'active_jobs': 0, 'active_tickets': 0},
+        'coordinator_pins_active': 0,
+        'open_pr_commits_count': 0,
+        'hosts': [{
+            'host': 'raptor',
+            'role': 'coordinator',
+            'status': 'ok',
+            'cache_root': '/tmp/caches',
+            'applicable_classes': ['scraps', 'build-caches'],
+            'removed': [],
+            'errors': [],
+            'kept': [
+                {'kind': 'build_cache', 'rel': 'jit', 'target': '/tmp/caches/jit', 'reasons': ['rechecked:used_again']},
+                {'kind': 'build_cache', 'rel': 'sccache', 'target': '/tmp/caches/sccache', 'reasons': ['rechecked:within_grace_window']},
+                {'kind': 'build_cache', 'rel': 'cargo-home', 'target': '/tmp/caches/cargo-home', 'reasons': ['rechecked:cargo_package_cache_locked:cargo-home/x86_64/.package-cache']},
+                {'kind': 'build_cache', 'rel': 'export-cache', 'target': '/tmp/caches/export-cache', 'reasons': ['rechecked:in_use_by_process:pid=99(cargo)']},
+            ],
+            'totals': mh._empty_host_totals(),
+        }],
+        'totals': {
+            'hosts_ok': 1, 'hosts_skipped': 0, 'hosts_lock_busy': 0, 'hosts_unreachable': 0, 'hosts_error': 0,
+            'removed_containers': 0, 'removed_paths': 0, 'removed_build_caches': 0,
+            'reclaimed_bytes_allocated': 0, 'reclaimed_bytes_df': 0,
+        },
+    }
+    default_out = mh.format_human_report(report, verbose=False)
+    protected_lines = [line for line in default_out.splitlines() if '[PROTECTED]' in line]
+    assert not any('rechecked:used_again' in line for line in protected_lines), default_out
+    assert not any('rechecked:within_grace_window' in line for line in protected_lines), default_out
+    assert any('cargo-home' in line and 'cargo_package_cache_locked' in line for line in protected_lines), default_out
+    assert any('export-cache' in line and 'in_use_by_process' in line for line in protected_lines), default_out
+
+    verbose_out = mh.format_human_report(report, verbose=True)
+    kept_lines = [line for line in verbose_out.splitlines() if '[KEPT]' in line]
+    assert len(kept_lines) == 4, verbose_out
