@@ -17,3 +17,8 @@ tomlkit==0.15.3 --hash=sha256:a83ce6de3b648e68dd9b50aabadad749ba823eb58b1d026f3c
 # check also requires xgrammar, which python/pyproject.toml pins), for the corpus step.
 tiktoken==0.14.0 --hash=sha256:7896eea257fe497a2b7134474d909156c6744ce8da35bce88011a960e008aa0d
 xgrammar==0.2.6 --hash=sha256:bbf25df4433706ae207d3355e982c4d76470b9c4a7fa910d11b3e9146b31af74
+# The fast Gated DeltaNet path the vendor layer dispatches to on CUDA (transformers hub_kernels fallback
+# order: package, then the PyTorch reference): FLA's Triton kernels at the version python/uv.lock pins.
+# causal-conv1d has no wheel on PyPI; qwen4_moe_vendor.sh builds it from its hash-pinned sdist.
+fla-core==0.5.0 --hash=sha256:5c826ff32daf6b629658e3e4f6125d87cf8c32eea937e3be9ba85f51951d809a
+flash-linear-attention==0.5.0 --hash=sha256:92e64e989ed34355c1f838232597b2e39783ee0494ada3199b58e156aa1d8eb8

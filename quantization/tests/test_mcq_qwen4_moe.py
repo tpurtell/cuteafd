@@ -218,6 +218,21 @@ else:
         with pytest.raises(ValueError, match="needs the pinned Qwen/Qwen4-35B-A3B-FP8@7e689cc"):
             other.extras("layer-01")
 
+    def test_the_identity_records_which_gdn_kernels_the_vendor_layer_dispatches_to(adapter):
+        """FLA and causal-conv1d when installed (the overlay builds them), else the PyTorch reference;
+        either way the record names the function each vendor GDN call reaches, with the versions."""
+        record = qwen4_moe.gdn_kernels()
+        assert adapter.pins()["gdn_kernels"] == record
+        assert list(record["implementations"]) == list(qwen4_moe.GDN_FUNCTIONS)
+        assert list(record["versions"]) == list(qwen4_moe.GDN_DISTRIBUTIONS)
+        fla, conv = record["versions"]["flash-linear-attention"], record["versions"]["causal-conv1d"]
+        for name, implementation in record["implementations"].items():
+            package = fla if "delta_rule" in name else conv
+            vendor = implementation.startswith("transformers.models.qwen4_moe.modeling_qwen4_moe.")
+            assert vendor == (package is None), (name, implementation)
+            if package is not None:
+                assert implementation.split(".")[0] == ("fla" if "delta_rule" in name else "causal_conv1d")
+
     def test_the_identity_pins_the_transformers_release_the_adapter_executes(adapter, monkeypatch, tmp_path):
         from transformers.models.qwen4_moe import modeling_qwen4_moe
         assert [Path(path).name for path in adapter.numeric_files] == [
