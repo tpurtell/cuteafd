@@ -3163,9 +3163,10 @@ def context_split_wide_kv_variants(g, decode_rows: int, wide_rows: int, max_cont
 
 def dense_family_scopes(families, exlr8_family):
     requested = set((families if families is not None else "kimik3").split(","))
-    if not requested or requested - {"kimik3", "glm", "glmf", "step5", "muse", "ml4", "inkling2", "hy4f", "hy4", "ernie55f", "ergo"}:
-        raise ValueError("--dense-trellis-families takes kimik3, glm, glmf, step5, muse, ml4, inkling2, hy4f, hy4, ernie55f and/or ergo")
-    k6 = tuple(name for name in ("kimik3", "glm", "glmf", "step5", "muse", "ml4", "inkling2", "hy4f", "hy4", "ernie55f", "ergo") if name in requested)
+    order = ("kimik3", "glm", "glmf", "step5", "muse", "ml4", "inkling2", "hy4f", "hy4", "ernie55f", "ergo", "qwen4moe")
+    if not requested or requested - set(order):
+        raise ValueError(f"--dense-trellis-families takes {', '.join(order[:-1])} and/or {order[-1]}")
+    k6 = tuple(name for name in order if name in requested)
     native = tuple(name for name in k6 if name in ("glm", "glmf")) \
         if families is not None else tuple(filter(None, (exlr8_family or "").split(",")))
     return k6, native
