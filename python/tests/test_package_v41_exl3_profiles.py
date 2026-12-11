@@ -1814,11 +1814,37 @@ class PackageProfileTests(unittest.TestCase):
             self.assertFalse(any(c.kwargs.get(key) for c in calls
                                  for key in ('wire_input', 'compact_weights', 'row_addresses', 'decode_schedule')))
             self.assertEqual(package.verify(out)['codebook'], 'fitq')
+        # The default Spark selection (#614) takes the package range's even worlds only, for
+        # every codebook, so MCG/MUL1 builds carry no compact companion.
+        self.assertEqual([p for p, *_ in package.build_profiles('spark', 'qwen4moe')], list(even))
+        self.assertEqual(package.compact_profiles('qwen4moe', package.build_profiles('spark', 'qwen4moe')), [])
         for options in (dict(profiles=('tp3-width256',)), dict(profiles=even, compact=True)):
             with self.subTest(**options), tempfile.TemporaryDirectory() as root:
                 with self.assertRaisesRegex(ValueError, 'FITQ has no compact|no compact companions'):
                     self.build_fixture(Path(root), 'spark', (4, 6), geometry='qwen4moe', capacities=(1,),
                                        codebook='fitq', **options)
+
+    def test_qwen4moe_spark_fitq_a8_claims_tiles_dynamically_at_m4096(self):
+        # #614: the GB10 FITQ WS A8 sibling of the 4096-row unit takes #622's dynamic claims;
+        # its A16 export and every other capacity and role keep their options.
+        prefill = (256, 1024, 2048, 2752, 4096)
+        for role, profiles in (('spark', ('tp1-width512', 'tp2-width256', 'tp4-width128')), ('coordinator', ())):
+            with self.subTest(role=role), tempfile.TemporaryDirectory() as root:
+                _, manifest, calls, _ = self.build_fixture(
+                    Path(root), role, (4, 6), geometry='qwen4moe', capacities=(1, 80, *prefill),
+                    codebook='fitq', profiles=profiles)
+                a8 = {(c.args[1], c.args[3]): c.kwargs for c in calls if c.kwargs.get('activations') == 'a8'}
+                a16 = {(c.args[1], c.args[3]): c.kwargs for c in calls if c.kwargs.get('warp_specialized')
+                       and c.kwargs.get('activations') != 'a8'}
+                self.assertEqual({capacity for _, capacity in a8}, set(prefill))
+                for (width, capacity), options in a8.items():
+                    control = a16[(width, capacity)]
+                    expected = {**control, 'activations': 'a8'}
+                    if role == 'spark' and capacity == 4096:
+                        expected['ws_dynamic_tiles'] = True
+                    self.assertEqual(options, expected, (role, width, capacity))
+                if role == 'spark':
+                    self.assertFalse(any(options.get('ws_dynamic_tiles') for options in a16.values()))
 
 
 if __name__ == '__main__':

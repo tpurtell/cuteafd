@@ -873,6 +873,22 @@ def fitq_ws_a8_export(role: str, profile: str, codebook: str, compact: bool, opt
     return _pinned_sparkinfer_module().supports_routed_fitq_ws_a8()
 
 
+def fitq_ws_a8_options(geometry: str, role: str, capacity: int, options: dict) -> dict:
+    """Export options of the `m<c>-a8` sibling of an export with `options`.
+
+    Qwen4 MoE Spark (#614) claims tiles dynamically at m4096, as #622 found for
+    the GB10 FITQ WS A8 FC1: static claims re-stream an expert's weights per
+    route block once the unit outgrows L2 (GLM Flash TP2 width 1024, ncu m4096:
+    2.64 GB of LPDDR5X fills for 1.21 GB of weights, 30.5 ms; dynamic 1.49 GB,
+    9.6 ms; width 512 m4096 18.29 -> 6.96 ms with the shared rotation). Claim
+    order changes no accumulation, so the sibling stays bit-identical.
+    """
+    a8 = {**options, 'activations': 'a8'}
+    if (geometry, role, capacity) == ('qwen4moe', 'spark', 4096):
+        a8['ws_dynamic_tiles'] = True
+    return a8
+
+
 # Decode tile/occupancy of the Spark TP6 cells measured in the S4 selection
 # audit. GB10, one TP6 rank slice, real expert count and random top-k routes,
 # the shipping K4/empty-second-tier layout, two layers, three alternating
@@ -1366,7 +1382,7 @@ def build(args: argparse.Namespace) -> None:
                         geometry, args.role, profile, capacity)):
                     exports.append((schedule, {**options, **schedule_options}))
                 if fitq_ws_a8_export(args.role, profile, codebook, compact, default_options):
-                    exports.append(('a8', {**default_options, 'activations': 'a8'}))
+                    exports.append(('a8', fitq_ws_a8_options(geometry, args.role, capacity, default_options)))
                 for schedule, run_options in exports:
                     pending.append((width, experts, capacity, topk, dtype, run_options,
                                     destinations, schedule, requested))
