@@ -6,7 +6,7 @@ engine and scheduler.
 
 **Status: Planned; private v9 qualification only.** The checkpoint under
 qualification is `Qwen/Qwen4-35B-A3B-FP8`, revision
-`7e689cc8aa1658cac9c3186dacd502852f312385`. It has BF16 core weights
+`96ea0a8503cae69ab63ba4710bce595e50d2998e`. It has BF16 core weights
 and individual E4M3 FP8 routed expert projections with FP32 128×128 block
 scales; experts execute native W8A8. Only the original core view has
 qualification evidence; compact core views are not a serving commitment.

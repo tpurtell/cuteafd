@@ -1560,7 +1560,7 @@ def test_qwen4_moe_draft_configs_are_private_v9_and_unlisted_in_matrix() -> None
             assert token not in text, f"{name} contains private token {token}"
         values = keys(path)
         assert values["MODEL_ID"] == "Qwen/Qwen4-35B-A3B-FP8"
-        assert values["MODEL_REVISION"] == "7e689cc8aa1658cac9c3186dacd502852f312385"
+        assert values["MODEL_REVISION"] == "96ea0a8503cae69ab63ba4710bce595e50d2998e"
         assert values["CORE_VIEW"] == "original"
         assert values["GQA_KV_CACHE"] == "fp8"
         assert values["DECODE_GRAPHS"] == "off"

@@ -472,7 +472,7 @@ mod tests {
     #[test]
     fn official_text_geometry_is_distinct_from_flash_next() -> Result<()> {
         // The architecture, model_type and text_config keys are copied verbatim from the
-        // official config.json at 7e689cc8aa1658cac9c3186dacd502852f312385.
+        // official config.json at 96ea0a8503cae69ab63ba4710bce595e50d2998e.
         let config = serde_json::from_str(include_str!("../../../tests/fixtures/qwen4_moe_text_config.json"))?;
         assert!(Qwen4Config::from_hf(&config).is_err());
         let cfg = Qwen4Config::from_moe_hf(&config)?;
@@ -504,7 +504,7 @@ mod tests {
         use serde::Deserialize;
         use serde_json::Value;
 
-        // Exact checkpoint excerpts from 7e689cc8: the embedding, first core layer and
+        // Exact checkpoint excerpts from 96ea0a85: the embedding, first core layer and
         // first expert, plus the corresponding module exclusions. Only headers are used.
         #[derive(Deserialize)]
         struct Excerpt<'a> {
@@ -558,7 +558,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "set CUTEAFD_QWEN4_MOE_FP8_SNAPSHOT to official FP8 revision 7e689cc8"]
+    #[ignore = "set CUTEAFD_QWEN4_MOE_FP8_SNAPSHOT to official FP8 revision 96ea0a85"]
     fn official_headers_and_refusals() -> Result<()> {
         let snapshot = std::env::var_os("CUTEAFD_QWEN4_MOE_FP8_SNAPSHOT").context("set official FP8 snapshot")?;
         let mut checkpoint = Checkpoint::open_complete_headers(snapshot.as_ref())?;
