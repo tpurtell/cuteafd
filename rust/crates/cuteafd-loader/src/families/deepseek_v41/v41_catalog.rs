@@ -1508,11 +1508,13 @@ fn read_qwen4_expert_catalog(snapshot: &Path, config: &serde_json::Value,
         FP8 (Qwen/Qwen3.8-Flash-Next-FP8) or EXL3 (wrldsuksgo2mars/Qwen3.8-Flash-Next-EXL3-K4.25-*) release")
 }
 
-/// Qwen4-35B-A3B (qwen4_moe) MC quants' routed experts (#610): 40 layers of 256 per-expert
-/// EXL3 projections (`model.language_model.layers.{L}.mlp.experts.{E}.{gate,up,down}_proj`),
-/// uniform K4 MCG or MUL1 (`qwen4moe:exl3-k45[-mul1]`) or FITQ (`qwen4moe:exl3-k46-fitq`).
-/// The native MTP layer's experts are not a routed owner. The official FP8 release's
-/// experts are the unit-major `qwen4moe:fp8` sets (`moe_experts::mount::ExpertSources`).
+/// Qwen4-35B-A3B (qwen4_moe) MC quants' routed experts (#610, #619): 40 layers of 256
+/// per-expert EXL3 projections (`model.language_model.layers.{L}.mlp.experts.{E}.{gate,up,down}_proj`):
+/// uniform K4 MCG or MUL1 (`qwen4moe:exl3-k45[-mul1]`), K2 MCG or MUL1
+/// (`qwen4moe:exl3-k23[-mul1]`), FITQ t4 (`qwen4moe:exl3-k46-fitq`) or FITQ SyAv t2/t3
+/// (`qwen4moe:exl3-k23-fitq`). The native MTP layer's experts (K4 in every quant) are not a
+/// routed owner and do not select the decoder tiers. The official FP8 release's experts
+/// are the unit-major `qwen4moe:fp8` sets (`moe_experts::mount::ExpertSources`).
 fn read_qwen4_moe_expert_catalog(snapshot: &Path, config: &serde_json::Value,
     checkpoint: Option<&crate::plan::Checkpoint>) -> Result<OfficialV41Catalog> {
     let cfg = crate::families::qwen4::Qwen4Config::from_moe_hf(config)?;
@@ -1528,12 +1530,13 @@ fn read_qwen4_moe_expert_catalog(snapshot: &Path, config: &serde_json::Value,
         activation: cuteafd_core::ExpertActivation::SiluUnclamped,
     };
     match config["quantization_config"]["quant_method"].as_str() {
-        // The decoder tiers follow the stored widths: k45 for MCG/MUL1, k46 for FITQ.
+        // The decoder tiers follow the target layers' stored widths: k45 (K4) or k23 (K2) for
+        // MCG/MUL1, k46 (t4) or k23 (SyAv t2/t3) for FITQ.
         Some("exl3") => exl3_catalog_or_read(snapshot, shape, &[4, 5], checkpoint),
         Some("fp8") => anyhow::bail!("Qwen4 MoE FP8 routed experts are the unit-major qwen4moe:fp8 sets \
             (ExpertSources), not an expert catalog"),
         other => anyhow::bail!("Qwen4 MoE routed experts stored as {other:?} have no expert package: serve the \
-            official FP8 release or an MC EXL3 quant (wrldsuksgo2mars/Qwen4-35B-A3B-*-K4-MC)"),
+            official FP8 release or an MC EXL3 quant (wrldsuksgo2mars/Qwen4-35B-A3B-*-K<n>-MC)"),
     }
 }
 

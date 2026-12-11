@@ -58,10 +58,13 @@ impl Exl3Codebook {
         match self { Self::Fitq => bits as u32, _ => self.multiplier() }
     }
     /// The native trellis kernel codebook id of a `bits`-wide module. FITQ's
-    /// code follows from the width; an undefined width yields the bare marker,
-    /// which no exported program carries.
+    /// code follows from the width (t2/t3: the SyAv family; t4/t6: split;
+    /// plain8); an undefined width yields the bare marker, which no exported
+    /// program carries.
     pub fn native_name(self, bits: usize) -> &'static str {
         match (self, bits) {
+            (Self::Fitq, 2) => "fitq_t2",
+            (Self::Fitq, 3) => "fitq_t3",
             (Self::Fitq, 4) => "fitq_t4",
             (Self::Fitq, 6) => "fitq_t6",
             (Self::Fitq, 8) => "fitq_plain8",
@@ -125,6 +128,13 @@ impl Exl3Codebook {
         format!("missing {stem}/{layout} package")
     }
 }
+
+/// The routed-expert decoder tiers of FITQ's split trellis family (t4, t6): one package
+/// decodes both widths.
+pub const FITQ_SPLIT_TIERS: [usize; 2] = [4, 6];
+/// The routed-expert decoder tiers of FITQ's monolithic SyAv family (t2, t3; #619): one
+/// package decodes both widths. A checkpoint's routed widths all fall in one family.
+pub const FITQ_SYAV_TIERS: [usize; 2] = [2, 3];
 
 /// Tensor suffixes that belong to an EXL3 module (`bias` aside).
 pub const EXL3_SUFFIXES: [&str; 9] = ["trellis", "suh", "svh", "mcg", "mul1", "fitq", "fitq_srow", "su", "sv"];
@@ -359,8 +369,8 @@ pub fn exl3_module<'a>(
         return Err(malformed("trellis", format!("{} bytes for {k} x {n} at K{bits} (expected {expected})",
             trellis.byte_length)));
     }
-    if fitq && !matches!(bits, 4 | 6 | 8) {
-        return Err(unsupported("fitq", &format!("EXL3 FITQ codebook at K{bits} (FITQ defines t4, t6 and plain8)")));
+    if fitq && !matches!(bits, 2 | 3 | 4 | 6 | 8) {
+        return Err(unsupported("fitq", &format!("EXL3 FITQ codebook at K{bits} (FITQ defines t2, t3, t4, t6 and plain8)")));
     }
     let mut tensors = BTreeMap::new();
     tensors.insert("trellis".to_owned(), Exl3StoredTensor { dtype: DType::I16, shape: trellis.shape.clone() });
@@ -674,7 +684,8 @@ pub fn parse_storage_map(file: &str, storage: &Value) -> Result<Exl3StorageMap, 
 }
 
 /// A storage entry's `codebook` names the module's code: GPTQModel writes it
-/// for FITQ only (`fitq_t4`, `fitq_t6`, `fitq_plain8`, from the width), and a
+/// for FITQ only (`fitq_t2`, `fitq_t3`, `fitq_t4`, `fitq_t6`, `fitq_plain8`,
+/// from the width), and a
 /// FITQ entry must carry it.
 fn check_entry_code(module: &Exl3Module, declared: Option<&Value>) -> Result<(), String> {
     let code = module.codebook.native_name(module.bits);
@@ -1021,8 +1032,11 @@ mod tests {
 
     #[test]
     fn fitq_modules_carry_their_row_scale_and_fail_closed() {
-        for (bits, code) in [(4, "fitq_t4"), (6, "fitq_t6"), (8, "fitq_plain8")] {
-            let map = derive_storage_map(&fitq_projection("core.q_proj", 256, 512, bits)).unwrap();
+        // SyAv t2/t3 (#619): trellis widths 32 and 48 int16, marker value K, the same row scale.
+        for (bits, code) in [(2, "fitq_t2"), (3, "fitq_t3"), (4, "fitq_t4"), (6, "fitq_t6"), (8, "fitq_plain8")] {
+            let headers = fitq_projection("core.q_proj", 256, 512, bits);
+            assert_eq!(headers[0].shape, [512 / 16, 256 / 16, 16 * bits]);
+            let map = derive_storage_map(&headers).unwrap();
             let module = &map["core.q_proj"];
             assert_eq!((module.codebook, module.bits), (Exl3Codebook::Fitq, bits));
             assert_eq!(module.tensors.keys().map(String::as_str).collect::<Vec<_>>(),

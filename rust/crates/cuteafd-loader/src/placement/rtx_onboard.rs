@@ -150,12 +150,14 @@ pub(crate) fn exl3_workspace_exact(catalog: &crate::OfficialV41Catalog, manifest
 }
 
 /// Physical workspace and F32 routed output of the selected RTX package. `fitq_prefill`
-/// selects a FITQ checkpoint's `m<capacity>-a8` prefill siblings (`FITQ_PREFILL=int8`), as
-/// the engine binds them; every other codebook and `exact` size the A16 exports.
+/// selects a FITQ t4/t6 checkpoint's `m<capacity>-a8` prefill siblings (`FITQ_PREFILL=int8`),
+/// as the engine binds them; every other codebook, FITQ SyAv t2/t3 and `exact` size the A16
+/// exports ([`crate::plan::fitq_prefill::Policy::routed_for`]).
 pub(crate) fn exl3_workspace(catalog: &crate::OfficialV41Catalog, manifest: Option<&std::path::Path>, rows: u64,
     tp: usize, fitq_prefill: crate::plan::fitq_prefill::Policy) -> Result<Vec<(String, u64)>> {
     ensure!([1, 2].contains(&tp) && (1..=4096).contains(&rows), "RTX EXL3 workspace geometry");
     let exl3 = catalog.exl3().context("EXL3 onboarding needs EXL3 expert headers")?;
+    let fitq_prefill = fitq_prefill.routed_for(exl3.codebook(), exl3.decoder_tiers());
     let shape = catalog.routed_experts();
     let geometry = shape.geometry()?;
     let root = exl3_rank_package(catalog, manifest, tp)?;

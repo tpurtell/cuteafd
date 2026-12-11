@@ -3,7 +3,8 @@
 //! FITQ weights decoded with no weight error) and the routed experts of every lane (the 2-RTX
 //! TP2 ranks, the 1-RTX whole layer and the Spark workers) on the #490 FITQ WS A8 fused
 //! direct-reduce exports; `exact` keeps A16 for all of them. Decode and verify always run
-//! exact. Other codebooks (MCG, MUL1) and non-trellis cores ignore the setting.
+//! exact. Other codebooks (MCG, MUL1), FITQ SyAv t2/t3 routed experts (#619) and
+//! non-trellis cores ignore the setting ([`Policy::routed_for`]).
 use std::{fmt, str::FromStr};
 
 pub const ENV: &str = "CUTEAFD_FITQ_PREFILL";
@@ -39,6 +40,18 @@ impl Policy {
     /// Whether FITQ routed-expert prefill steps (above [`ROUTED_DECODE_ROWS`]) run the
     /// `m<capacity>-a8` FITQ WS A8 exports, on the coordinator and on the Sparks alike.
     pub fn routed(self) -> bool { self == Self::Int8 }
+    /// The routed prefill policy of a checkpoint whose experts are `codebook` at decoder
+    /// `tiers`: this policy for FITQ's split t4/t6 tiers, whose packages ship the WS A8
+    /// prefill siblings; exact (A16) for every other routed family. FITQ SyAv t2/t3
+    /// packages (#619) decode in the cooperative kernel only and carry no A8 sibling, so
+    /// their routed prefill runs A16 whatever FITQ_PREFILL says, like MCG and MUL1.
+    pub fn routed_for(self, codebook: crate::Exl3Codebook, tiers: &[usize]) -> Self {
+        if codebook == crate::Exl3Codebook::Fitq && tiers == crate::formats::exl3_storage::FITQ_SPLIT_TIERS {
+            self
+        } else {
+            Self::Exact
+        }
+    }
     /// Whether a routed EXL3 capacity of a `codebook` checkpoint runs its A8 sibling.
     pub fn routed_a8(self, codebook: crate::Exl3Codebook, capacity: u32) -> bool {
         self.routed() && codebook == crate::Exl3Codebook::Fitq && capacity > ROUTED_DECODE_ROWS
@@ -96,6 +109,16 @@ mod tests {
             assert_eq!(policy.routed_a8(codebook, capacity), directory.ends_with("-a8"));
         }
         assert!(Policy::default().routed() && !Policy::Exact.routed());
+        // Only FITQ's split t4/t6 packages carry A8 siblings: SyAv t2/t3 FITQ (#619), MCG
+        // and MUL1 resolve exact whatever the policy.
+        for policy in [Policy::Int8, Policy::Exact] {
+            assert_eq!(policy.routed_for(Fitq, &[4, 6]), policy);
+            for (codebook, tiers) in [(Fitq, &[2, 3][..]), (Mcg, &[4, 5]), (Mcg, &[2, 3]), (Mul1, &[4, 5])] {
+                let resolved = policy.routed_for(codebook, tiers);
+                assert_eq!(resolved, Policy::Exact, "{codebook:?} {tiers:?}");
+                assert!(!resolved.routed_a8(codebook, 4096));
+            }
+        }
         for value in ["int8", "exact"] {
             assert_eq!(value.parse::<Policy>().unwrap().to_string(), value);
         }
