@@ -961,9 +961,10 @@ mod tests {
                     ensure!(report.fits && report.executable(), "{model}/{ranks}/{setting}: {:?}", report.hints);
                     assert_eq!(report.decode_rows as usize, decode.rows());
                     assert_eq!(report.host_budget_bytes, 0);
-                    let host = report.host_ledger.as_ref().context("host ledger")?;
-                    assert_eq!(host.items.iter().find(|item| item.group == "scoring/full-logits").context("host scoring owner")?.bytes,
-                        scoring.scoring_host_bytes);
+                    // Dense contract admission owns the combined HOST/PINNED
+                    // budget in phase_ledger, not the legacy generic host_ledger.
+                    // The physical scoring extent is checked independently above.
+                    assert!(report.host_ledger.is_none());
                     let memory = report.memory_layout.as_ref().context("memory layout")?;
                     let ledger = report.phase_ledger.as_ref().context("phase ledger")?;
                     let facts = DenseFacts { cfg: &cfg, weights: &weights, target_arena: &arena, buffers: &buffers, slots,
@@ -984,6 +985,14 @@ mod tests {
                     assert_eq!(live.pool_tokens, memory.pool_tokens);
                     assert_eq!(live.served_context(), ledger.served_context_tokens);
                     assert_eq!(live.phases, ledger.phases);
+                    let host = ledger.budgets.iter().find(|budget| budget.id == "host").context("contract host budget")?;
+                    assert_eq!(host.locations, vec![Location::HOST, Location::PINNED]);
+                    let growth_host = ledger.phases.iter().find(|row| row.budget == "host" && row.phase == planner::Phase::Growth)
+                        .context("contract host Growth")?;
+                    let pinned_bytes: u64 = live.facts.allocations.iter().filter(|owner| owner.location == Location::PINNED
+                        && owner.view.is_none() && owner.lifetime.contains(planner::Phase::Growth, live.facts.phase_order))
+                        .map(|owner| owner.bytes).sum();
+                    assert!(growth_host.owned >= pinned_bytes);
                     for rank in 0..ranks {
                         let reported = &memory.devices[rank].items;
                         let admitted = live.items(Location::coordinator(rank as u8))?;
@@ -1430,6 +1439,7 @@ mod tests {
             .unwrap().serve;
         crate::commands::bench::assert_resolved_family_seam("qwen3_5", &["max-context-tokens", "pool-tokens"], || {
             parsed.prefix.resolve_entries(parsed.max_sequences as usize);
+            assert_eq!(parsed.decode_shape()?.rows(), 64);
             Ok(())
         }).unwrap();
         assert_eq!(parsed.kv_cache, cuteafd_core::GqaRowServingLayout::I8);
