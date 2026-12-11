@@ -174,8 +174,8 @@ fn mc_plan_routes_experts_to_the_quant_package_and_refuses_compact_views() -> an
 /// The offline `--layout` plan prices every routed layer as the shared EXL3 executor's owners
 /// (one packed arena and the installed package's workspace per rank) on 1 RTX (whole) and
 /// 2 RTX (TP2 halves), and fails closed without the quant's package. `FITQ_PREFILL=int8`
-/// sizes FITQ t4/t6's A8 prefill exports only: the SyAv t2/t3 package has none and its
-/// int8 plan prices exactly the A16 workspace (#619).
+/// sizes the FITQ A8 prefill exports (t4/t6, and SyAv t2/t3 since #629); MCG and MUL1 price
+/// the A16 workspace whatever it says.
 #[test]
 fn mc_layout_admits_exl3_owners_on_one_and_two_rtx() -> anyhow::Result<()> {
     use crate::placement::families::qwen4::moe_plan::tests::build_union_program_kit;
@@ -234,9 +234,9 @@ fn mc_layout_admits_exl3_owners_on_one_and_two_rtx() -> anyhow::Result<()> {
                 }
             }
         }
-        // FITQ_PREFILL=int8 sizes FITQ t4/t6's A8 prefill exports; SyAv and other codebooks ignore it.
+        // FITQ_PREFILL=int8 sizes the FITQ A8 prefill exports; other codebooks ignore it.
         if workspace.len() == 2 {
-            assert_eq!(workspace[0] != workspace[1], quant.tiers == [4, 6] && codebook == "fitq",
+            assert_eq!(workspace[0] != workspace[1], codebook == "fitq",
                 "{codebook} K{bits}: {workspace:?}");
         }
     }

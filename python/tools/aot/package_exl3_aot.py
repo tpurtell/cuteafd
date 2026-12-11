@@ -101,9 +101,6 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
             raise ValueError(f"EXL3 geometry {manifest['geometry']} requires codebook 'mul1'")
         if package_codebook == 'fitq':
             check_codebook(manifest['geometry'], 'fitq', meta['bits'], manifest['role'])
-            if fitq_syav('fitq', meta['bits']) and (meta.get('warp_specialized')
-                                                    or meta.get('activations', 'a16') != 'a16'):
-                raise ValueError(f'EXL3 FITQ SyAv exports are cooperative A16 only: {directory}')
         if meta.get('hidden') != GEOMETRIES[manifest['geometry']][0]:
             raise ValueError(f'EXL3 variant hidden size does not match the package geometry: {directory}')
         if manifest['geometry'] == 'ernie55f' and (
@@ -355,15 +352,15 @@ CODEBOOKS = ('mcg', 'mul1', 'fitq')
 # packages carry the worlds that split the intermediate into whole H128 blocks evenly.
 FITQ_GEOMETRIES = frozenset({'glmf', 'qwen4moe'})
 FITQ_BITS = [4, 6]
-# MC-FITQ SyAv routed experts (K2 t2 / K3 t3 tiers, #619): Qwen4 MoE only. The pinned
-# SparkInfer SyAv decode runs in the cooperative kernel alone, so these packages carry
-# no warp-specialized prefill and no FITQ WS A8 siblings (routed prefill runs A16).
+# MC-FITQ SyAv routed experts (K2 t2 / K3 t3 tiers, #619): Qwen4 MoE only. They take the
+# FITQ t4/t6 recipe: cooperative decode, warp-specialized prefill and its FITQ WS A8
+# siblings (#629).
 FITQ_SYAV_GEOMETRIES = frozenset({'qwen4moe'})
 FITQ_SYAV_BITS = [2, 3]
 
 
 def fitq_syav(codebook: str, bits) -> bool:
-    """Whether a package decodes FITQ's SyAv t2/t3 tiers (cooperative exports only)."""
+    """Whether a package decodes FITQ's SyAv t2/t3 tiers."""
     return codebook == 'fitq' and sorted(bits) == FITQ_SYAV_BITS
 
 
@@ -412,17 +409,6 @@ def route_block(geometry: str, capacity: int, role: str) -> int:
         if geometry == 'dsv4p' and capacity == 2048:
             return 64
     return 8
-
-
-def fitq_syav_route_block(geometry: str, capacity: int, role: str) -> int:
-    """Cooperative packed-route M block of a FITQ SyAv (t2/t3) export. Measured on SM120
-    (Qwen4 MoE coordinator, #619): 8-row blocks win at m256 (K2 239 vs 301 us, K3 286 vs
-    342 us) and 64-row blocks from m1024 up (m1024 K2 449 vs 647 us, K3 481 vs 778 us;
-    m4096 K2 1409 vs 2967 us, K3 1474 vs 3519 us). Decode capacities keep 8 rows."""
-    override = dict(item.split('=') for item in os.environ.get('CUTEAFD_EXL3_ROUTE_BLOCKS', '').split(',') if item)
-    if str(capacity) not in override and geometry == 'qwen4moe' and role == 'coordinator' and capacity >= 1024:
-        return 64
-    return route_block(geometry, capacity, role)
 
 
 def token_major_rotation(geometry: str, capacity: int, role: str) -> bool:
@@ -891,8 +877,8 @@ def fitq_ws_a8_export(role: str, profile: str, codebook: str, compact: bool, opt
     FITQ warp-specialized prefill capacities of every coordinator and Spark
     layout (#587): decode capacities stay A16 exact, and the routed int8 path
     runs only when FITQ_PREFILL=int8 selects these siblings. Additive; the A16
-    export of the same capacity is unchanged. FITQ SyAv t2/t3 packages export no
-    warp-specialized capacity, so they never get one.
+    export of the same capacity is unchanged. FITQ SyAv t2/t3 packages (#629) take
+    them like t4/t6.
     """
     if (role not in FITQ_WS_A8_ROLES or codebook != 'fitq' or compact
             or not options.get('warp_specialized')):
@@ -1326,9 +1312,9 @@ def build(args: argparse.Namespace) -> None:
         pinned_sparkinfer.require_routed_mul1()
     if codebook == 'fitq':
         pinned_sparkinfer.require_routed_fitq()
-    syav = fitq_syav(codebook, args.bits)
-    if syav:
+    if fitq_syav(codebook, args.bits):
         pinned_sparkinfer.require_routed_fitq_syav()
+        pinned_sparkinfer.require_routed_fitq_syav_prefill()
     # --loopback: Spark layouts compiled for SM120, for worker tests on raptor;
     # the manifest records compute 12.0, so no Spark takes it.
     expected_compute = (12, 1) if args.role == 'spark' and not getattr(args, 'loopback', False) else (12, 0)
@@ -1355,11 +1341,9 @@ def build(args: argparse.Namespace) -> None:
                 if tile is not None:
                     options['tile'] = tile
                 options['hidden'] = hidden
-                block = (fitq_syav_route_block(geometry, capacity, args.role) if syav
-                         else route_block(geometry, capacity, args.role))
-                # Coordinator Kimi retains its independently qualified K2/K3 recipe; FITQ
-                # SyAv prefill stays cooperative (no WS SyAv decode yet).
-                ws = compact_ws or (not compact and len(args.bits) == 2 and not syav
+                block = route_block(geometry, capacity, args.role)
+                # Coordinator Kimi retains its independently qualified K2/K3 recipe.
+                ws = compact_ws or (not compact and len(args.bits) == 2
                                     and warp_specialized(geometry, args.role, width, capacity)
                                     and (geometry != 'kimik3' or args.role != 'coordinator'
                                          or tuple(args.bits) == (2, 3)))

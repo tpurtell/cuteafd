@@ -201,9 +201,8 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         _pinned_sparkinfer.require_routed_mul1()
     # MC-FITQ routed experts: K4 (t4) and K6 (t6) tiers, or the SyAv K2 (t2) and
     # K3 (t3) tiers (#619), whose per-output fitq_srow tables bind to the tiers'
-    # global-scale slots, A16 over resident per-expert weights (no compact,
-    # wire-input or row-address form). SyAv decodes in the cooperative kernel
-    # only: no warp-specialized (and so no A8) export.
+    # global-scale slots, over resident per-expert weights (no compact, wire-input
+    # or row-address form). SyAv warp-specialized and A8 prefill need #629.
     if codebook == "fitq":
         _pinned_sparkinfer.require_routed_fitq()
         if sorted(bits) not in ([4, 6], [2, 3]) or compact_weights or wire_input or row_addresses:
@@ -212,7 +211,7 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         if sorted(bits) == [2, 3]:
             _pinned_sparkinfer.require_routed_fitq_syav()
             if warp_specialized:
-                raise ValueError("FITQ SyAv (K2/K3) routed experts export cooperative kernels only")
+                _pinned_sparkinfer.require_routed_fitq_syav_prefill()
     if row_addresses and (not warp_specialized or capacity != 8192
                           or output_dtype != 'bf16' or compact_weights or routing == 'direct'):
         raise ValueError('row addresses require noncompact warp-specialized packed capacity 8192 and BF16 output')

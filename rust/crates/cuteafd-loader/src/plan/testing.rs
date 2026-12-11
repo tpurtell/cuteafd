@@ -2862,12 +2862,12 @@ fn write_qwen4_moe_mc_snapshot_uncached(dir: &Path, codebook: &str, bits: usize)
 
 /// The installed `exl3-qwen4moe-k<tiers>[-mul1|-fitq]` RTX package beside `manifest`
 /// (PROGRAMS.json): `rtx-tp1` (I512) and `rtx-tp2` (I256) BF16-input FP32-sum exports at every
-/// capacity, plus FITQ t4/t6's `m<capacity>-a8` prefill siblings above the decode capacities
-/// (FITQ SyAv t2/t3 packages carry none, #619).
+/// capacity, plus the FITQ (t4/t6 and SyAv t2/t3, #629) `m<capacity>-a8` prefill siblings
+/// above the decode capacities.
 pub fn install_qwen4_moe_exl3_rtx_package(manifest: &Path, codebook: &str, bits: [usize; 2]) {
     let book = crate::Exl3Codebook::from_marker(codebook).expect("EXL3 codebook");
     let package = book.package_name("qwen4moe", &bits);
-    let a8 = book == crate::Exl3Codebook::Fitq && bits == crate::formats::exl3_storage::FITQ_SPLIT_TIERS;
+    let a8 = book == crate::Exl3Codebook::Fitq;
     for (tp, intermediate) in [(1u64, 512u64), (2, 256)] {
         let root = manifest.parent().unwrap().join(format!("exl3/{package}/rtx-tp{tp}"));
         for capacity in crate::placement::inventory::exl3_capacities(4096) {

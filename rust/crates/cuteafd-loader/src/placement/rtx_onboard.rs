@@ -150,8 +150,8 @@ pub(crate) fn exl3_workspace_exact(catalog: &crate::OfficialV41Catalog, manifest
 }
 
 /// Physical workspace and F32 routed output of the selected RTX package. `fitq_prefill`
-/// selects a FITQ t4/t6 checkpoint's `m<capacity>-a8` prefill siblings (`FITQ_PREFILL=int8`),
-/// as the engine binds them; every other codebook, FITQ SyAv t2/t3 and `exact` size the A16
+/// selects a FITQ checkpoint's `m<capacity>-a8` prefill siblings (`FITQ_PREFILL=int8`; t4/t6
+/// and SyAv t2/t3), as the engine binds them; every other codebook and `exact` size the A16
 /// exports ([`crate::plan::fitq_prefill::Policy::routed_for`]).
 pub(crate) fn exl3_workspace(catalog: &crate::OfficialV41Catalog, manifest: Option<&std::path::Path>, rows: u64,
     tp: usize, fitq_prefill: crate::plan::fitq_prefill::Policy) -> Result<Vec<(String, u64)>> {

@@ -3,8 +3,8 @@
 //! for Qwen 3.8 Flash Next, from the installed `exl3-qwen4moe-*` package beside
 //! PROGRAMS.json. Every coordinator rank owns one packed weight arena over its whole layers
 //! or TP2 halves and the package's workspace with its FP32 routed output, priced from the
-//! same manifests (`FITQ_PREFILL=int8` sizes a FITQ t4/t6 checkpoint's `m<capacity>-a8`
-//! prefill exports; FITQ SyAv t2/t3 has none and prefills A16) and headers the executor binds.
+//! same manifests (`FITQ_PREFILL=int8` sizes a FITQ checkpoint's `m<capacity>-a8` prefill
+//! exports, t4/t6 and SyAv t2/t3 alike) and headers the executor binds.
 use super::super::experts::ExpertCandidate;
 use crate::placement::planner::{Activation, Allocation, ByteCurve, Component, Contract, Lifetime, Location,
     ResolvedPlan};

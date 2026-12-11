@@ -176,9 +176,26 @@ def require_routed_fitq_ws_a8(source: Path = SOURCE, revision: str = REVISION) -
 
 def supports_routed_fitq_syav(source: Path = SOURCE) -> bool:
     """True when the verified SparkInfer tree decodes FITQ SyAv t2/t3 routed-expert tiles
-    (#619; cooperative kernel only)."""
+    (#619)."""
     fitq = source / "b12x" / "gemm" / "trellis_linear" / "_fitq.py"
     return fitq.is_file() and "def fitq_syav_windows_to_half2x4(" in fitq.read_text(encoding="utf-8")
+
+
+def supports_routed_fitq_syav_prefill(source: Path = SOURCE) -> bool:
+    """True when the verified SparkInfer tree also runs FITQ SyAv t2/t3 routed prefill on the
+    warp-specialized A16 and fused FITQ WS A8 kernels (#629)."""
+    fitq = source / "b12x" / "gemm" / "trellis_linear" / "_fitq.py"
+    ws = source / "b12x" / "moe" / "_shared" / "kernels" / "w4a16" / "mixed_trellis_ws.py"
+    return (fitq.is_file() and "def fitq_syav_windows_to_s8x4x2(" in fitq.read_text(encoding="utf-8")
+            and ws.is_file() and "def _ws_kloop_step_syav(" in ws.read_text(encoding="utf-8"))
+
+
+def require_routed_fitq_syav_prefill(source: Path = SOURCE, revision: str = REVISION) -> None:
+    if not supports_routed_fitq_syav_prefill(source):
+        raise ValueError(
+            "EXL3 routed-expert FITQ SyAv (t2/t3) warp-specialized and A8 prefill requires a newer "
+            f"SparkInfer pin (current revision {revision})"
+        )
 
 
 def require_routed_fitq_syav(source: Path = SOURCE, revision: str = REVISION) -> None:
