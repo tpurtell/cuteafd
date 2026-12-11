@@ -74,7 +74,10 @@ ASSETS = ("LICENSE", "README-tokenizer.md", "configuration.json", "encoding_qwen
           "tokenizer-compat/chat_template.jinja", "tokenizer-compat/merges.txt", "tokenizer-compat/tokenizer.json",
           "tokenizer-compat/tokenizer_config.json", "tokenizer-compat/vocab.json")
 TOKENIZER_ASSETS = ("config.json", "tokenizer_config.json", "tokenization_qwen4.py", "encoding_qwen4.py",
-                    "tiktoken.model")
+                    "tiktoken.model", "tokenizer-compat/tokenizer.json", "tokenizer-compat/tokenizer_config.json")
+# The raw-text exl3_standard rows are packed by ExLlamaV3's tokenizer, which reads a fast tokenizer.json:
+# the official compatibility tokenizer, which encodes the same ids as tiktoken (test_mcq_qwen4_moe).
+STANDARD_TOKENIZER = "tokenizer-compat"
 # The panel is rendered as the official README-tokenizer.md example and golden.py do: no tools,
 # thinking on at the family's high effort, earlier reasoning preserved.
 CHAT = dict(tokenize=True, add_generation_prompt=True, return_dict=False, padding=False, truncation=False,
@@ -264,6 +267,7 @@ class Adapter:
     assets = ASSETS
     chat = CHAT
     tokenizer_assets = TOKENIZER_ASSETS
+    standard_tokenizer = STANDARD_TOKENIZER
     original_core_dtype = ORIGINAL_CORE_DTYPE
     reference_bar = REFERENCE_BAR
 

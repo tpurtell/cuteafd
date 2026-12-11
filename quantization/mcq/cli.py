@@ -213,7 +213,8 @@ def corpus(recipe, root, panel):
     adapter, source = adapters.load(recipe.adapter), _source(recipe)
     # A family whose checkpoint has no fast tokenizer names its own loader and the files it reads.
     native = getattr(adapter, "tokenizer", None)
-    tokenizer = {} if native is None else dict(tokenizer=native(source.snapshot), assets=adapter.tokenizer_assets)
+    tokenizer = {} if native is None else dict(tokenizer=native(source.snapshot), assets=adapter.tokenizer_assets,
+                                               standard_tokenizer=getattr(adapter, "standard_tokenizer", None))
     manifest = panel_corpus.prepare_panel_corpus(
         source.snapshot, panel, Path(root) / "corpus", source_repo=source.repo, source_revision=source.revision,
         chat_kwargs=adapter.chat, panel_revision=recipe.panel_revision, full=True, long_context_mode="windowed",

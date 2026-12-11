@@ -52,6 +52,8 @@ else:
     PREFIX = "model.language_model."
     REAL = Path("/mnt/sparknest/hf-home/hub/models--Qwen--Qwen4-35B-A3B/snapshots/"
                 "c06f0c19d9411aba77f8d5948f69ae825c7161cb")
+    PANEL = Path("/mnt/sparknest/hf-home/hub/datasets--wrldsuksgo2mars--agentic-quant-panel-v3/snapshots/"
+                 "e3ac6ee6126f469e37ddf879a6cb2dccc10c6c99")
 
     @pytest.fixture(scope="module")
     def snapshot(tmp_path_factory):
@@ -468,3 +470,24 @@ else:
             assert (REAL / name).is_file()
         assert hashlib.sha256((REAL / "tokenizer_config.json").read_bytes()).hexdigest() == \
             lock["snapshot_files"]["tokenizer_config.json"]
+
+    def test_the_raw_text_rows_tokenizer_encodes_the_native_ids():
+        """tokenizer-compat/tokenizer.json packs the exl3_standard rows: it must give tiktoken's ids."""
+        if not (REAL / "tokenization_qwen4.py").is_file():
+            pytest.skip(f"the Qwen4-35B-A3B snapshot is not mounted: {REAL}")
+        pytest.importorskip("tiktoken", reason="the Qwen4 tokenizer needs tiktoken, which the dev image lacks")
+        pytest.importorskip("xgrammar", reason="Transformers' remote-code import check needs xgrammar")
+        from tokenizers import Tokenizer
+        native = qwen4_moe.Adapter.tokenizer(REAL)
+        compat = Tokenizer.from_file(str(REAL / qwen4_moe.STANDARD_TOKENIZER / "tokenizer.json"))
+        texts = ["The quick brown fox jumps over the lazy dog.\n\n  Indented   spaces\ttabs\r\n",
+                 "def merge(a, b):\n    return sorted(a + b)  # 12345 67890 3.14159\n",
+                 "Grüße, café, naïve, 東京, Привет мир, مرحبا, 🙂🚀, ∑∫√∞"]
+        segments = PANEL / "exl3_standard/segments.jsonl"
+        if segments.is_file():
+            with segments.open() as file:       # every raw-text segment the rows are packed from
+                texts += [json.loads(line)["text"] for line in file]
+        for text in texts:
+            assert compat.encode(text, add_special_tokens=False).ids == \
+                native.encode(text, add_special_tokens=False), text[:80]
+        assert compat.get_vocab_size() <= json.loads((REAL / "config.json").read_text())["text_config"]["vocab_size"]

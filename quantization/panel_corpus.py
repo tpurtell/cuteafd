@@ -692,6 +692,26 @@ def read_panel(
     )
 
 
+def _standard_tokenizer(source: Path, stage: Path, identity: Mapping[str, str], directory: str | None):
+    """The directory and tokenizer.json hash that pack the raw-text rows: the snapshot itself, or
+    its ``config.json`` beside the named directory's files, copied and checked against ``identity``."""
+    if directory is None:
+        return source, identity["tokenizer.json"]
+    key = f"{directory}/tokenizer.json"
+    if key not in identity or "config.json" not in identity:
+        raise ValueError(f"the raw-text tokenizer {key} and config.json must be pinned corpus assets")
+    target = stage / "standard-tokenizer"
+    target.mkdir()
+    for path in sorted((source / directory).iterdir()):
+        if path.is_file():
+            shutil.copyfile(path, target / path.name)
+    shutil.copyfile(source / "config.json", target / "config.json")
+    if (sha256_file(target / "tokenizer.json") != identity[key]
+            or sha256_file(target / "config.json") != identity["config.json"]):
+        raise ValueError("the raw-text tokenizer changed while preparing the corpus")
+    return target, identity[key]
+
+
 def pack_exl3_standard(corpus_root: Path, source_snapshot: Path, stage: Path, tokenizer_sha256: str):
     import torch
     from safetensors.torch import load_file
@@ -755,8 +775,13 @@ def prepare_panel_corpus(
     tokenizer: Any = None,
     long_context_mode: LongContextMode = "windowed",
     heldout_length_witness: HeldoutLengthWitness | None = None,
+    standard_tokenizer: str | None = None,
 ) -> dict[str, Any]:
     """Prepare and attest a 2- or 3-component calibration corpus on disk.
+
+    ``standard_tokenizer`` names a snapshot directory whose ``tokenizer.json`` packs the raw-text
+    exl3_standard rows, for a checkpoint whose own tokenizer is not a fast ``tokenizer.json`` (its
+    hash must be one of ``assets``); by default the snapshot's top-level ``tokenizer.json``.
 
     ``long_context_mode="windowed"`` (weight quants) stores 2,048-token windows;
     ``"full"`` (QMLA long-context evaluation) stores whole rendered records.
@@ -817,7 +842,10 @@ def prepare_panel_corpus(
                         token_stream_sha256=report["token_stream_sha256"],
                     )
             if split == "calibration" and "exl3_standard" in active:
-                std_rows, std_meta = pack_exl3_standard(corpus, source, stage, identity["tokenizer.json"])
+                std_source, std_hash = _standard_tokenizer(source, stage, identity, standard_tokenizer)
+                std_rows, std_meta = pack_exl3_standard(corpus, std_source, stage, std_hash)
+                if std_source != source:
+                    shutil.rmtree(std_source)
                 _append_to_split(ids, offsets, report, std_rows, [r["input_ids"] for r in std_rows])
                 manifest["components"]["exl3_standard"] = std_meta
             if "long_context" in active and split in LONG_CONTEXT_SPLITS:
