@@ -31,6 +31,24 @@ pub(crate) mod mtp;
 pub(crate) mod prefix;
 pub(crate) use verify::DenseMark;
 pub(crate) use qwen3_5::DrafterBytes;
+use qwen3_5::decode::DecodeShape;
+
+/// The same resolved serving geometry feeds admission and the scheduler.
+/// Native/diagnostic constructors use None and retain the M64 default.
+#[derive(Clone, Copy)]
+pub(crate) struct ServingConfig<'p> {
+    pub prefix: &'p crate::shared::prefix::PrefixArgs,
+    pub concurrency: usize,
+    pub device_sampling: bool,
+    pub context: Option<u64>,
+    pub decode: DecodeShape,
+}
+
+impl ServingConfig<'_> {
+    pub(super) fn selector_facts(self) -> ServingFacts {
+        ServingFacts { decode: self.decode, device_sampling: self.device_sampling }
+    }
+}
 
 pub(crate) struct DenseEngine<'a> {
     // Drain queued work before fields retaining buffers/weights begin dropping.
@@ -55,6 +73,7 @@ pub(crate) struct DenseEngine<'a> {
     logits: Allocation<'a>,
     head: VocabularyHead<'a>,
     head_rows: usize,
+    decode: DecodeShape,
     _head_workspace: Allocation<'a>,
     pub(crate) pool_tokens: usize,
     pub(crate) admitted_host_config: Option<cuteafd_hostcache::config::Config>,
@@ -172,7 +191,7 @@ impl<'a> DenseEngine<'a> {
     pub(crate) fn with_prefix(library: &'a NativeLibrary, programs: &'a Programs<'a>, checkpoint: &'a Checkpoint,
         cfg: Qwen35Config, requested_pool: Option<u64>, drafter: Option<DrafterBytes>, slots: usize,
         prefix: Option<crate::shared::prefix::MarkRule>, kv_format: cuteafd_core::GqaRowServingLayout,
-        serving: Option<(&crate::shared::prefix::PrefixArgs, usize, bool, Option<u64>)>, verify_check: bool,
+        serving: Option<ServingConfig<'_>>, verify_check: bool,
         decode_graphs: bool) -> Result<Self> {
         Self::with_owners(library, programs, checkpoint, cfg, requested_pool, drafter, slots, prefix,
             kv_format, serving, verify_check, decode_graphs, None)
@@ -182,7 +201,7 @@ impl<'a> DenseEngine<'a> {
     pub(crate) fn with_owners(library: &'a NativeLibrary, programs: &'a Programs<'a>, checkpoint: &'a Checkpoint,
         cfg: Qwen35Config, requested_pool: Option<u64>, drafter: Option<DrafterBytes>, slots: usize,
         prefix: Option<crate::shared::prefix::MarkRule>, kv_format: cuteafd_core::GqaRowServingLayout,
-        serving: Option<(&crate::shared::prefix::PrefixArgs, usize, bool, Option<u64>)>, verify_check: bool,
+        serving: Option<ServingConfig<'_>>, verify_check: bool,
         decode_graphs: bool, peer_programs: Option<(Device<'a>, &'a Programs<'a>)>) -> Result<Self> {
         let ranks = 1 + usize::from(peer_programs.is_some());
         let allow_public_i4mr = cuteafd_loader::placement::families::qwen3_5::is_public_rht128_i4mr(
@@ -203,7 +222,7 @@ impl<'a> DenseEngine<'a> {
     pub(crate) fn with_bms_candidate_owners(library: &'a NativeLibrary, programs: &'a Programs<'a>, checkpoint: &'a Checkpoint,
         cfg: Qwen35Config, requested_pool: Option<u64>, drafter: Option<DrafterBytes>, slots: usize,
         prefix: Option<crate::shared::prefix::MarkRule>, kv_format: cuteafd_core::GqaRowServingLayout,
-        serving: Option<(&crate::shared::prefix::PrefixArgs, usize, bool, Option<u64>)>, verify_check: bool,
+        serving: Option<ServingConfig<'_>>, verify_check: bool,
         decode_graphs: bool, peer_programs: Option<(Device<'a>, &'a Programs<'a>)>) -> Result<Self> {
         Self::with_owners_inner(
             library, programs, checkpoint, cfg, requested_pool, drafter, slots, prefix,
@@ -215,9 +234,16 @@ impl<'a> DenseEngine<'a> {
     fn with_owners_inner(library: &'a NativeLibrary, programs: &'a Programs<'a>, checkpoint: &'a Checkpoint,
         mut cfg: Qwen35Config, requested_pool: Option<u64>, drafter: Option<DrafterBytes>, slots: usize,
         prefix: Option<crate::shared::prefix::MarkRule>, kv_format: cuteafd_core::GqaRowServingLayout,
-        serving: Option<(&crate::shared::prefix::PrefixArgs, usize, bool, Option<u64>)>, verify_check: bool,
+        serving: Option<ServingConfig<'_>>, verify_check: bool,
         decode_graphs: bool, peer_programs: Option<(Device<'a>, &'a Programs<'a>)>,
         allow_rotated_i4mr: bool) -> Result<Self> {
+        let decode = match serving {
+            Some(serving) => {
+                serving.decode.validate_public(serving.concurrency)?;
+                serving.decode
+            }
+            None => DecodeShape::for_rows(HEAD_ROWS)?,
+        };
         let rotated_i4mr = allow_rotated_i4mr && kv_format == cuteafd_core::GqaRowServingLayout::I4mr;
         if kv_format.bms_layout().is_some_and(cuteafd_core::GqaBmsKvLayout::rotated) && !rotated_i4mr {
             cuteafd_core::require_p3d_row_serving("qwen3_5", kv_format, None)?;
@@ -282,7 +308,7 @@ impl<'a> DenseEngine<'a> {
         }
         let request = Request {
             context: cuteafd_loader::placement::planner::Context::resolve(cfg.max_context as u64,
-                serving.map_or(Some(cfg.max_context as u64), |(_, _, _, context)| context)),
+                serving.map_or(Some(cfg.max_context as u64), |serving| serving.context)),
             pool: requested_pool.filter(|&n| n > 0).map(Pin::Exact).unwrap_or(Pin::Auto),
             onboard: Pin::Auto,
             prefill: Pin::Exact(PrefillShape { rows: ROWS as u64, waves: 1 }),
@@ -291,13 +317,13 @@ impl<'a> DenseEngine<'a> {
             spark_reply_formats: cuteafd_core::spark_reply::requested(),
         };
         let geometry = qwen3_5::host_prefix_geometry_for_kv(&cfg, kv_format, mark_bytes as u64, drafter.as_ref());
-        let host_config = serving.map(|(prefix, concurrency, _, _)| prefix.resolve_host_config(
+        let host_config = serving.map(|serving| serving.prefix.resolve_host_config(
             cuteafd_engine::prefix::FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(kv_format.bms_layout().is_some(), true), page_rows: 64, pages: cfg.max_context.div_ceil(64),
                 page_bytes: geometry.page_bytes as usize, mark_bytes, draft_bytes: 0,
                 rule: cuteafd_engine::prefix::ReuseRule::EXACT,
                 mark_store: cuteafd_engine::prefix::MarkStore::Arena, page_owners: Default::default(),
                 draft_page_bytes: usize::try_from(geometry.draft_page_bytes)? },
-            cfg.max_context, concurrency)).transpose()?.flatten();
+            cfg.max_context, serving.concurrency)).transpose()?.flatten();
         let solve_started = std::time::Instant::now();
         let graph_variant = cuteafd_loader::serving_capacity::qwen35_graphs::variant(&cfg, format.fp8(), kv_format);
         let draft_kind = drafter.as_ref().map(|draft| if draft.gemm_head {
@@ -307,7 +333,7 @@ impl<'a> DenseEngine<'a> {
             graph_variant: graph_variant.clone(), graphs_enabled: decode_graphs, weights: &weight_bytes, target_arena: &target_arena, buffers: &buffers, slots,
             record_bytes: kv_format.record_bytes(cfg.kv_heads, cfg.head_dim) as u64, drafter,
             blas_head: crate::shared::target_head::TargetHead::configured().blas_head(true),
-            serving: serving.map(|(_, _, device_sampling, _)| ServingFacts { capacity: HEAD_ROWS as u32, device_sampling }),
+            serving: serving.map(ServingConfig::selector_facts),
             host_prefix: cuteafd_loader::placement::planner::serving::HostPrefixOwners {
                 quota_bytes: host_config.as_ref().map_or(0, |config| config.bytes),
                 chunk_bytes: host_config.as_ref().map_or(0, |config| config.chunk_bytes) }, verify_check };
@@ -455,7 +481,7 @@ impl<'a> DenseEngine<'a> {
             Some(crate::shared::decode_graph::device::EventCycles::new(device.library, &streams)?)
         } else { None };
         Ok(Self { stream, peer, graphs, graph_cycles: std::cell::RefCell::new(graph_cycles), cfg, kv_format, programs, admitted, embedding, weights, homes, bank, kv, bms, planes,
-            _planes: std::mem::take(&mut allocated), ids, logits, head, head_rows: buffers.head_rows, _head_workspace: head_workspace,
+            _planes: std::mem::take(&mut allocated), ids, logits, head, head_rows: buffers.head_rows, decode, _head_workspace: head_workspace,
             pool_tokens, admitted_host_config: host_config, position: 0, slots: vec![rows::Slot { position: 0, pages: Vec::new() }; slots],
             prefix_arena, prefix_marks, healthy: true, tap_layers: None, verification })
     }
@@ -479,7 +505,7 @@ impl<'a> DenseEngine<'a> {
     }
 
     pub(crate) fn slot_count(&self) -> usize { self.slots.len() }
-    pub(crate) fn decode_rows(&self) -> usize { HEAD_ROWS }
+    pub(crate) fn decode_rows(&self) -> usize { self.decode.rows() }
     pub(crate) fn head_rows(&self) -> usize { self.head_rows }
     pub(crate) fn device_logits(&self, rows: usize) -> DeviceLogits {
         DeviceLogits { ptr: self.logits.buffer.ptr, rows, vocab: self.cfg.vocab,
