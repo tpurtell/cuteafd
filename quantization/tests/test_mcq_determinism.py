@@ -72,6 +72,16 @@ def test_worker_count_does_not_change_any_byte(reference, snapshot, tmp_path, wo
     assert evidence(tmp_path) == evidence(reference)
 
 
+@pytest.mark.parametrize("codecs", [(synthetic.Codec(),), (synthetic.Codec(), synthetic.Codec("other", -0.3))])
+def test_hessian_fed_during_the_forward_is_the_scratch_round_trip(snapshot, tmp_path, codecs):
+    """``Capture.hessian`` (one add per record during the forward) against ``rows()`` read back from
+    scratch: the same raw Hessian bytes, packed bytes and evidence, one codebook or two."""
+    synthetic.run(tmp_path / "rows", snapshot, workers=1, cache=False, codecs=codecs)
+    synthetic.run(tmp_path / "taps", snapshot, workers=1, cache=False, codecs=codecs, taps=True)
+    assert outputs(tmp_path / "taps", codecs) == outputs(tmp_path / "rows", codecs)
+    assert evidence(tmp_path / "taps") == evidence(tmp_path / "rows")
+
+
 def test_repeat_without_hessian_cache_and_with_a_tight_ram_window_is_identical(reference, snapshot, tmp_path):
     import mcq.source as sourcing
     adapter = synthetic.Adapter(sourcing.SnapshotSource(snapshot))

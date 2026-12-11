@@ -116,9 +116,10 @@ class Math:
 class Adapter:
     name = "synthetic"
 
-    def __init__(self, source):
+    def __init__(self, source, taps=False):
         self.inventory = source.inventory()
         self.prompts = tokens()
+        self.taps = taps       # feed the core Hessian during the forward (``Capture.hessian``)
 
     def units(self):
         return ["embed", *[f"layer-{i}" for i in range(LAYERS)]]
@@ -150,15 +151,24 @@ class Adapter:
             return
         i = int(context.unit.split("-")[1])
         name = f"layers.{i}.proj"
-        yield calibrate.Capture(
-            modules={name: module["proj"]},
-            rows=lambda: (record["hidden"] for _, record in context.edge("hidden")))
+        hessian = context.hessian(HIDDEN) if self.taps and context.hessian is not None else None
+        if hessian is None:
+            yield calibrate.Capture(
+                modules={name: module["proj"]},
+                rows=lambda: (record["hidden"] for _, record in context.edge("hidden")))
         middle = context.scratch("middle")
-        for _, record in context.edge("hidden"):
-            x = record["hidden"]
-            middle.append(dict(hidden=x + torch.tanh(x.to(torch.bfloat16) @ module["proj"].T).float()))
+
+        def forward(x):
+            return dict(x=x, hidden=x + torch.tanh(x.to(torch.bfloat16) @ module["proj"].T).float())
+        records = (record["hidden"] for _, record in context.edge("hidden"))
+        for seen in calibrate.ordered_streams(forward, records, context.device):
+            if hessian is not None:
+                hessian.add(seen["x"])
+            middle.append(dict(hidden=seen["hidden"]))
         middle.complete()
         context.state["middle"] = middle
+        if hessian is not None:
+            yield calibrate.Capture(modules={name: module["proj"]}, hessian=hessian)
 
     def expert_groups(self, unit):
         if unit == "embed":
@@ -226,12 +236,13 @@ def identity(source, contract, codecs=(Codec(),)):
         contract=contract.identity())
 
 
-def run(root, snapshot, *, workers=1, kill=None, ram_bytes=None, cache=True, hooks=None, codecs=(Codec(),)):
+def run(root, snapshot, *, workers=1, kill=None, ram_bytes=None, cache=True, hooks=None, codecs=(Codec(),),
+        taps=False):
     """Run or resume the synthetic quant under ``root``, one output per codec in ``root/output/<name>``.
     ``kill=(unit, groups)`` dies mid-layer."""
     root = Path(root)
     source = sourcing.SnapshotSource(snapshot)
-    adapter = Adapter(source)
+    adapter = Adapter(source, taps=taps)
     contract = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10", min_expert_rows=64)
     journal = journaling.Journal(root / "journal", root / "output", identity(source, contract, codecs),
                                  files(codecs))

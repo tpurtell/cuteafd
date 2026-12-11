@@ -176,6 +176,95 @@ def test_two_streams_are_bit_exact_with_serial():
                            for k in serial[codec.name][name].packed[bits])
 
 
+def test_core_encodes_of_many_captures_match_each_capture_alone():
+    codecs = (synthetic.Codec(), synthetic.Codec("other", -0.3))
+    g = torch.Generator().manual_seed(7)
+    captures = [({f"c{index}.{name}": (torch.randn(rows, 32, generator=g) / 5).to(torch.bfloat16)
+                  for name in names}, raw_hessian(32), widths)
+                for index, (names, rows, widths) in enumerate([(("a", "b"), 24, (8, 6)), (("o",), 8, (8, 6)),
+                                                               (("d",), 40, (6,))])]
+    threads = set()
+    for codec in codecs:
+        original = codec.encode
+        codec.encode = lambda *a, original=original: (threads.add(threading.current_thread().name), original(*a))[1]
+    together = list(encode.CoreEncodes(captures, "cpu", codecs=codecs, parallel=True).results())
+    assert threads == {"mcq-slot-0", "mcq-slot-1"}
+    assert [list(modules) for modules, _ in together] == [list(modules) for modules, _, _ in captures]
+    for (modules, raw, widths), (_, encoded) in zip(captures, together):
+        alone = encode.encode_capture(modules, raw, "cpu", codecs=codecs, widths=widths, parallel=False)
+        for codec in codecs:
+            for name in modules:
+                assert sorted(encoded[codec.name][name].packed) == sorted(widths)
+                for bits in widths:
+                    assert all(torch.equal(alone[codec.name][name].packed[bits][k], encoded[codec.name][name].packed[bits][k])
+                               for k in alone[codec.name][name].packed[bits])
+                    assert alone[codec.name][name].metrics[bits] == encoded[codec.name][name].metrics[bits]
+
+
+def test_core_encodes_schedule_the_largest_first_and_raise_in_capture_order():
+    class Slow:
+        name = "slow"
+
+        def __init__(self):
+            self.order = []
+
+        def supports(self, bits):
+            return True
+
+        def encode(self, weight, raw, bits, device):
+            self.order.append((threading.current_thread().name, weight.shape[0], bits))
+            if weight.shape[0] in (16, 48):
+                raise ValueError(f"rows {weight.shape[0]}")
+            return {"w": weight.float()}, dict(hessian_weighted_relative_error=0.0)
+    codec = Slow()
+    captures = [({f"m{rows}": torch.zeros(rows, 32)}, raw_hessian(32), (8,)) for rows in (16, 64, 48, 40)]
+    core = encode.CoreEncodes(captures, "cpu", codecs=(codec,), parallel=True)
+    core.wait()
+    lanes = {}
+    for thread, rows, bits in codec.order:
+        lanes.setdefault(thread, []).append(rows)
+    # Largest first, each onto the less loaded lane: 64 | 48, then 40 joins 48 and 16 joins 64.
+    assert sorted(lanes.values()) == [[48, 40], [64, 16]]
+    with pytest.raises(ValueError, match="rows 16"):            # the first capture's failure, not the first to fail
+        list(core.results())
+
+
+def test_ordered_streams_keeps_item_order_and_runs_two_at_once():
+    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    items = [torch.full((64, 64), float(i), device=device) for i in range(9)]
+    running, peak, lock = set(), [0], threading.Lock()
+
+    def forward(x):
+        with lock:
+            running.add(threading.current_thread().name)
+            peak[0] = max(peak[0], len(running))
+        time.sleep(0.02)
+        out = x @ x + 1
+        with lock:
+            running.discard(threading.current_thread().name)
+        return dict(out=out)
+    results = list(calibrate.ordered_streams(forward, iter(items), device))
+    assert [float(result["out"][0, 0]) for result in results] == [64 * i * i + 1 for i in range(9)]
+    assert all(torch.equal(result["out"], x @ x + 1) for result, x in zip(results, items))
+    assert peak[0] == (2 if device != "cpu" else 1)
+
+
+def test_ordered_streams_surfaces_a_worker_error():
+    if not torch.cuda.is_available():
+        pytest.skip("the threaded path needs CUDA")
+
+    def forward(x):
+        if int(x[0]) == 3:
+            raise RuntimeError("record 3")
+        return x * 2
+    seen = []
+    with pytest.raises(RuntimeError, match="record 3"):
+        for value in calibrate.ordered_streams(forward, (torch.full((4,), float(i), device="cuda") for i in range(8)),
+                                               "cuda:0"):
+            seen.append(int(value[0]))
+    assert seen == [0, 2, 4]
+
+
 class Leases:
     """A prefetcher stand-in that records what was taken and released."""
     def __init__(self, tensors):
