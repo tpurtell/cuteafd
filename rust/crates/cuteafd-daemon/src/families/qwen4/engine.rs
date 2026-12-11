@@ -4713,7 +4713,7 @@ impl<'a> Qwen4Engine<'a> {
     /// capture-safe: Qwen4 MoE with the layer's experts resident whole on this
     /// device (no Spark exchange, no TP2 pair), BF16 expert input, and no emulated
     /// exchange window (its host wait cannot run inside a capture).
-    fn moe_capturable(&self, index: usize) -> bool {
+    pub(super) fn moe_capturable(&self, index: usize) -> bool {
         self.cfg.architecture == Qwen4Architecture::Moe
             && crate::shared::l2_prefetch::emulated_exchange_us() == 0
             && matches!(self.experts.as_ref(), Some(Experts::Hybrid(experts)) if index < self.cfg.layers
@@ -4743,22 +4743,22 @@ impl<'a> Qwen4Engine<'a> {
         let mut cur = 0usize;
         let mut tail_start = None;
         for index in 0..=layers.len() {
-            let key = GraphKey::new(index, t, layers.get(index).map(|layer| layer.attention), tables);
             let start = cur;
             if self.cfg.ple_layers.contains(&index) {
                 self.finish_ple(w)?;
             }
-            // Fixed-row segments of resident whole-expert layers capture their MoE block too.
-            let moe_inside = index < layers.len() && !key.live && self.moe_capturable(index);
-            let fused_out = index < layers.len() && self.post_norm_fused(w, index, layers.len());
-            let next_start = start ^ usize::from(index == 0);
-            let segment = || self.decode_segment(w, tables, t, rows, index, start, head, gather);
             if tail && index > 0 {
+                // Recorded by the tail replay's capture callback; eligibility put its MoE block inside.
                 tail_start.get_or_insert(start);
-            } else if index == layers.len() && (!head || key.live) { segment()?; } else { self.replay_layer(w, key, segment)?; }
-            cur ^= if index == 0 || index == layers.len() { 1 } else { 0 };
-            if index < layers.len() {
-                if !moe_inside {
+            } else {
+                let key = GraphKey::new(index, t, layers.get(index).map(|layer| layer.attention), tables);
+                // Fixed-row segments of resident whole-expert layers capture their MoE block too.
+                let moe_inside = index < layers.len() && !key.live && self.moe_capturable(index);
+                let fused_out = index < layers.len() && self.post_norm_fused(w, index, layers.len());
+                let next_start = start ^ usize::from(index == 0);
+                let segment = || self.decode_segment(w, tables, t, rows, index, start, head, gather);
+                if index == layers.len() && (!head || key.live) { segment()?; } else { self.replay_layer(w, key, segment)?; }
+                if index < layers.len() && !moe_inside {
                     self.moe_front(w, index, &layers[index], t, rows)?;
                     if fused_out {
                         self.moe_experts_post_norm(w, index, t, rows, next_start, &layers[index + 1])?;
@@ -4766,6 +4766,9 @@ impl<'a> Qwen4Engine<'a> {
                         self.moe_experts(w, index, t, rows, true)?;
                     }
                 }
+            }
+            cur ^= if index == 0 || index == layers.len() { 1 } else { 0 };
+            if index < layers.len() {
                 crate::shared::console::layer_mark(index);
             }
         }
@@ -7319,7 +7322,14 @@ mod verify_invariance_tests {
         // Resident whole-expert MoE blocks run inside fixed-row segments, exactly once per layer.
         assert!(decode_graphed.contains("let moe_inside = index < layers.len() && !key.live && self.moe_capturable(index);"));
         assert_eq!(decode_graphed.matches("self.moe_experts(w, index, t, rows, true)?;").count(), 2);
-        assert!(decode_graphed.contains("if moe_inside {") && decode_graphed.contains("if !moe_inside {"));
+        assert!(decode_graphed.contains("if moe_inside {") && decode_graphed.contains("if index < layers.len() && !moe_inside {"));
+        // #552 s5 review #1900: deferred tail segments build no key and run no MoE/fusion checks per
+        // step; the tail replay's capture callback owns them.
+        let tail_loop = decode_graphed.split_once("for index in 0..=layers.len() {").unwrap().1;
+        assert!(tail_loop.find("if tail && index > 0 {").unwrap() < tail_loop.find("let key = GraphKey::new(index").unwrap());
+        assert!(tail_loop.find("let key = GraphKey::new(index").unwrap() < tail_loop.find("self.moe_capturable(index)").unwrap());
+        let replay_tail = decode_graphed.split_once("if let Some(start) = tail_start {").unwrap().1;
+        assert!(replay_tail.contains("self.decode_segment(w, tables, t, rows, index, start, head, gather)"));
         // The router select kernel follows the workspace phase, not the batch row count.
         let front = body.split_once("    fn moe_front(").unwrap().1
             .split_once("    fn shared(").unwrap().0;
@@ -7355,7 +7365,7 @@ mod verify_invariance_tests {
         assert!(entry.contains("let normed = w.normed.as_ref()"));
         assert!(entry.contains("(\"normed\", w.live(normed, HC * self.cfg.hidden * 2))"));
         assert!(!post_norm.contains("scratch") && !entry.contains("(\"normed\", w.scratch"));
-        let capturable = body.split_once("    fn moe_capturable(").unwrap().1
+        let capturable = body.split_once("    pub(super) fn moe_capturable(").unwrap().1
             .split_once("    /// A decode step as captured segments").unwrap().0;
         assert!(capturable.contains("emulated_exchange_us() == 0") && capturable.contains("LocalRouted::Whole(_)"));
 
