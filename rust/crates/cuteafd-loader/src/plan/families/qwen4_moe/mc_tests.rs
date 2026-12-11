@@ -140,6 +140,23 @@ fn mc_compact_views_inventory_the_trellis_keep_list_and_refuse_breaks() -> anyho
             let mut narrow = operand.clone();
             narrow.encoding = crate::plan::format::Encoding::Exl3 { bits: 4 };
             assert!(model.accepts(&role, "lm_head", &mut narrow).unwrap_err().contains("K6 or K8"));
+            // Review #2008: the plan census holds the view's width. The other compact width,
+            // and a BF16 keep-list operand, are refused in this view.
+            let mut other = operand.clone();
+            other.encoding = crate::plan::format::Encoding::Exl3 { bits: 14 - bits };
+            let error = model.accepts(&role, "lm_head", &mut other).unwrap_err();
+            assert!(error.contains(&format!("requires K{bits}")), "{error}");
+            let mut native = operand.clone();
+            native.encoding = crate::plan::format::Encoding::Bf16;
+            native.container = "BF16".into();
+            native.companions.clear();
+            let error = model.accepts(&role, "lm_head", &mut native).unwrap_err();
+            assert!(error.contains(&format!("K{bits} trellis")), "{error}");
+            // The original view's model refuses trellis on the keep-list.
+            let original = QWEN4_MOE.open(&Checkpoint::open_view(&CheckpointView::select(dir.path(),
+                CoreView::Original)?)?)?;
+            let error = original.accepts(&role, "lm_head", &mut operand.clone()).unwrap_err();
+            assert!(error.contains("CORE_VIEW=original"), "{error}");
             let gate = "model.language_model.layers.0.linear_attn.in_proj_a";
             let role = QWEN4_MOE.classify(model.spec(), &format!("{gate}.weight")).unwrap();
             assert!(model.accepts(&role, gate, &mut operand.clone()).unwrap_err().contains("keep-list"));
