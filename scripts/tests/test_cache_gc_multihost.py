@@ -4674,3 +4674,725 @@ def test_zero_candidate_apply_plan_in_skips_exclusive_lease_with_and_without_req
         assert rep_a['hosts'][0]['removed'] == []
         assert not argv_log.exists(), f'unexpected lease taken for 0-candidate apply ({label}): {argv_log.read_text()}'
         assert (root / 'jit/fresh.cubin').is_file()
+
+
+def test_allow_busy_cleans_busy_hosts_without_leases_while_preserving_all_per_entry_guards(relatime_cluster, monkeypatch):
+    """Operator Decision #18543: --allow-busy bypasses host-level busy skips & peerswarm resource hold
+    leases across scraps and build-caches while preserving 100% of per-entry/per-store live guards."""
+    cluster = relatime_cluster
+    root = cluster['raptor_cache']
+    ostrich_cache = cluster['remote_caches']['ostrich']
+    cass_cache = cluster['remote_caches']['cassowary']
+    kakapo_cache = cluster['remote_caches']['kakapo']
+    monkeypatch.delenv('CACHE_GC_REQUIRED_LOCKS', raising=False)
+
+    # Seed all 4 busy conditions in PeerSwarm SQLite simultaneously:
+    # 1) ostrich: held capacity=1 serving lock (sparks)
+    # 2) cassowary: held --exclusive lock (cassowary)
+    # 3) raptor: held export-mem lock + active PeerSwarm job referencing builds/active-job-build
+    # 4) kakapo: queued --exclusive ticket (kakapo)
+    active_job_dir = root / 'builds/active-job-build'
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute(
+        "INSERT INTO resource_tickets (resources_json, exclusive, state, owner, task, command) "
+        "VALUES ('[\"sparks\"]', 0, 'held', 'agy', 'serve-glm', 'run.sh')"
+    )
+    conn.execute(
+        "INSERT INTO resource_tickets (resources_json, exclusive, state, owner, task, command) "
+        "VALUES ('[\"cassowary\"]', 1, 'held', 'claude', 'sm121-duel', 'bench.py')"
+    )
+    conn.execute(
+        "INSERT INTO resource_tickets (resources_json, exclusive, state, owner, task, command) "
+        "VALUES ('[\"export-mem\"]', 0, 'held', 'codex', 'b13-export', 'export.sh')"
+    )
+    conn.execute(
+        "INSERT INTO resource_tickets (resources_json, exclusive, state, owner, task, command) "
+        "VALUES ('[\"kakapo\"]', 1, 'queued', 'agy', 'queued-seed', 'build.sh')"
+    )
+    conn.execute(
+        "INSERT INTO jobs (id, name, unit_name, host, workdir, locks_json, command, status) "
+        "VALUES (777, 'active-job-build', 'peerswarm-cuteafd-active-job-build.service', 'local', ?, '[]', "
+        "'python3 run_bench.py', 'running')",
+        (str(active_job_dir),),
+    )
+    conn.commit()
+    conn.close()
+
+    # Raptor scraps: 1 idle candidate + 5 protected items (/proc, Docker mount, active job, systemd unit, recent < age)
+    r_idle = _make_file(root / 'builds/old-idle/a.bin', age=OLD_TS).parent
+    _backdate_tree(r_idle, age=OLD_TS)
+    r_proc_file = _make_file(root / 'builds/proc-busy/open.bin', age=OLD_TS)
+    r_proc_dir = r_proc_file.parent
+    r_mounted = _make_file(root / 'builds/docker-mounted/model.bin', age=OLD_TS).parent
+    _backdate_tree(r_mounted, age=OLD_TS)
+    _make_file(active_job_dir / 'weights.bin', age=OLD_TS)
+    _backdate_tree(active_job_dir, age=OLD_TS)
+    r_systemd = _make_file(root / 'builds/active-systemd-build/unit.bin', age=OLD_TS).parent
+    _backdate_tree(r_systemd, age=OLD_TS)
+    r_fresh = _make_file(root / 'builds/fresh-recent/tmp.bin', age=FRESH_TS).parent
+    _backdate_tree(r_fresh, age=FRESH_TS)
+    systemd_refs = [{
+        'label': 'systemd_unit:peerswarm-cuteafd-active-systemd-build.service',
+        'paths': [str(r_systemd)],
+        'tokens': ['active-systemd-build'],
+        'text': 'active-systemd-build',
+    }]
+
+    # Raptor build-caches: 1 idle store (jit) + 3 protected stores (recent sccache, mounted export-cache, /proc cargo-home)
+    _make_file(root / 'jit/old.cubin', age=OLD_TS)
+    _backdate_tree(root / 'jit', age=OLD_TS)
+    _make_file(root / 'sccache/fresh.o', age=FRESH_TS)
+    _backdate_tree(root / 'sccache', age=FRESH_TS)
+    _make_file(root / 'export-cache/mounted.bin', age=OLD_TS)
+    _backdate_tree(root / 'export-cache', age=OLD_TS)
+    r_cargo_file = _make_file(root / 'cargo-home/proc_open.lock', age=OLD_TS)
+
+    # Remote busy hosts (ostrich, cassowary, kakapo): each has idle & recent scraps + idle jit & recent sccache.
+    for hname, hcache in (('ostrich', ostrich_cache), ('cassowary', cass_cache), ('kakapo', kakapo_cache)):
+        _make_file(hcache / f'builds/old-idle-{hname}/blob', age=OLD_TS)
+        _backdate_tree(hcache / f'builds/old-idle-{hname}', age=OLD_TS)
+        _make_file(hcache / f'builds/fresh-{hname}/blob', age=FRESH_TS)
+        _backdate_tree(hcache / f'builds/fresh-{hname}', age=FRESH_TS)
+        _make_file(hcache / f'jit/old-{hname}.cubin', age=OLD_TS)
+        _backdate_tree(hcache / 'jit', age=OLD_TS)
+        _make_file(hcache / f'sccache/fresh-{hname}.o', age=FRESH_TS)
+        _backdate_tree(hcache / 'sccache', age=FRESH_TS)
+
+    serving_container = _container_obj(
+        'a' * 64,
+        'cuteafd-serve',
+        running=True,
+        cmd=['cuteafd', 'serve'],
+        extra_mounts=[
+            (r_mounted, '/mounted-build'),
+            (root / 'export-cache', '/export-cache'),
+        ],
+    )
+    fake_dk_raptor = _make_fake_docker(
+        cluster['tmp'] / 'dk_ab_raptor', cluster['tmp'] / 'dk_ab_raptor.json', [serving_container],
+    )
+    fake_dk_remote = _make_fake_docker(
+        cluster['tmp'] / 'dk_ab_remote', cluster['tmp'] / 'dk_ab_remote.json', [],
+    )
+    argv_log = cluster['tmp'] / 'ps_allow_busy_argvs.jsonl'
+    logged_ps = _make_fake_peerswarm(cluster['tmp'] / 'ps_ab', cluster['db'], argv_log=argv_log)
+    monkeypatch.setenv('PEERSWARM_BIN', str(logged_ps))
+
+    remote_calls: list[str] = []
+
+    def run_remote(host: str, payload: dict, _timeout: int) -> dict:
+        remote_calls.append(host)
+        return agent.run_host_agent({
+            **payload, 'cache_root': str(cluster['remote_caches'][host]), 'docker_bin': str(fake_dk_remote),
+        })
+
+    # Hold live /proc open fds on builds/proc-busy AND cargo-home/proc_open.lock.
+    ready_p1 = cluster['tmp'] / 'p1.ready'
+    ready_p2 = cluster['tmp'] / 'p2.ready'
+    holder_code = (
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        "f = open(sys.argv[1], 'rb')\n"
+        "Path(sys.argv[2]).write_text('ok')\n"
+        "time.sleep(60)\n"
+    )
+    p1 = subprocess.Popen([sys.executable, '-c', holder_code, str(r_proc_file), str(ready_p1)])
+    p2 = subprocess.Popen([sys.executable, '-c', holder_code, str(r_cargo_file), str(ready_p2)])
+    try:
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not (ready_p1.exists() and ready_p2.exists()):
+            time.sleep(0.02)
+        assert ready_p1.exists() and ready_p2.exists()
+        cluster['expose_pid'](p1.pid)
+        cluster['expose_pid'](p2.pid)
+        # Re-backdate after opening so protection comes strictly from live /proc open fds!
+        _backdate_tree(r_proc_dir, age=OLD_TS)
+        _backdate_tree(root / 'cargo-home', age=OLD_TS)
+
+        # 1. Default allow_busy=False STILL skips ostrich, cassowary, kakapo (zero SSH) & blocks raptor build-caches!
+        remote_calls.clear()
+        ec_def_s, rep_def_s = mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'],
+            hosts_spec='raptor,ostrich,cassowary,kakapo',
+            cleanup_class='scraps', apply=False, now_utc=FIXED_NOW,
+            remote_runner=run_remote, pr_commits_loader=lambda: {},
+            driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+            docker_bin=str(fake_dk_raptor),
+        )
+        assert ec_def_s == 0, rep_def_s
+        assert rep_def_s['allow_busy'] is False
+        by_def_s = {h['host']: h for h in rep_def_s['hosts']}
+        assert by_def_s['ostrich']['status'] == 'skipped'
+        assert by_def_s['ostrich']['skip_reason'] == 'serving_lease_held'
+        assert by_def_s['cassowary']['status'] == 'skipped'
+        assert by_def_s['cassowary']['skip_reason'] == 'exclusive_lease_held'
+        assert by_def_s['kakapo']['status'] == 'skipped'
+        assert by_def_s['kakapo']['skip_reason'] == 'exclusive_lease_queued'
+        assert remote_calls == []
+
+        ec_def_bc, rep_def_bc = mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'],
+            hosts_spec='raptor,ostrich,cassowary,kakapo',
+            cleanup_class='build-caches', no_kache=True, apply=False, now_utc=FIXED_NOW,
+            remote_runner=run_remote, pr_commits_loader=lambda: {},
+            driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+            docker_bin=str(fake_dk_raptor),
+        )
+        assert ec_def_bc == 0, rep_def_bc
+        assert rep_def_bc['allow_busy'] is False
+        by_def_bc = {h['host']: h for h in rep_def_bc['hosts']}
+        assert by_def_bc['raptor']['candidates'] == []
+        assert by_def_bc['ostrich']['status'] == 'skipped'
+        assert by_def_bc['cassowary']['status'] == 'skipped'
+        assert by_def_bc['kakapo']['status'] == 'skipped'
+        assert remote_calls == []
+
+        # 2. allow_busy=True for --class scraps (--plan + --apply --plan-in):
+        #    ZERO peerswarm resource hold calls; cleans idle scraps on ALL 4 hosts; keeps live/recent/mounted/job items!
+        if argv_log.exists():
+            argv_log.unlink()
+        remote_calls.clear()
+        scraps_plan = cluster['tmp'] / 'allow_busy_scraps_plan.json'
+        ec_sp, rep_sp = mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'],
+            hosts_spec='raptor,ostrich,cassowary,kakapo',
+            cleanup_class='scraps', allow_busy=True, apply=False,
+            plan_out=scraps_plan, now_utc=FIXED_NOW,
+            remote_runner=run_remote, pr_commits_loader=lambda: {},
+            driver_refs_loader=lambda: [], systemd_refs_loader=lambda: list(systemd_refs),
+            docker_bin=str(fake_dk_raptor),
+        )
+        assert ec_sp == 0, rep_sp
+        assert rep_sp['allow_busy'] is True
+        assert json.loads(scraps_plan.read_text(encoding='utf-8'))['allow_busy'] is True
+        assert set(remote_calls) == {'ostrich', 'cassowary', 'kakapo'}
+        assert not argv_log.exists(), f'peerswarm CLI must not be called under allow_busy=True: {argv_log.read_text()}'
+        for h in rep_sp['hosts']:
+            assert h['status'] == 'ok', h
+            assert h['host_lease'] == {'skipped_allow_busy': True}
+
+        ec_sa, rep_sa = mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'],
+            hosts_spec='raptor,ostrich,cassowary,kakapo',
+            cleanup_class='scraps', allow_busy=True, apply=True, actor='operator-ui',
+            plan_in=scraps_plan, now_utc=FIXED_NOW + dt.timedelta(minutes=1),
+            remote_runner=run_remote, pr_commits_loader=lambda: {},
+            driver_refs_loader=lambda: [], systemd_refs_loader=lambda: list(systemd_refs),
+            docker_bin=str(fake_dk_raptor),
+        )
+        assert ec_sa == 0, rep_sa
+        assert rep_sa['allow_busy'] is True
+        assert not argv_log.exists(), f'peerswarm CLI must not be called on allow_busy apply: {argv_log.read_text()}'
+        for h in rep_sa['hosts']:
+            assert h['status'] == 'ok', h
+            assert h['host_lease'] == {'skipped_allow_busy': True}
+        # Idle scraps removed on ALL 4 busy hosts!
+        assert not r_idle.exists()
+        assert not (ostrich_cache / 'builds/old-idle-ostrich').exists()
+        assert not (cass_cache / 'builds/old-idle-cassowary').exists()
+        assert not (kakapo_cache / 'builds/old-idle-kakapo').exists()
+        # All live/protected scraps KEPT!
+        assert r_proc_file.is_file()
+        assert (r_mounted / 'model.bin').is_file()
+        assert (active_job_dir / 'weights.bin').is_file()
+        assert (r_systemd / 'unit.bin').is_file()
+        assert (r_fresh / 'tmp.bin').is_file()
+        assert (ostrich_cache / 'builds/fresh-ostrich/blob').is_file()
+        assert (cass_cache / 'builds/fresh-cassowary/blob').is_file()
+        assert (kakapo_cache / 'builds/fresh-kakapo/blob').is_file()
+        # Audit trail reflects allow_busy=True.
+        audit_rows = [json.loads(line) for line in (root / 'cache-gc-audit.jsonl').read_text().splitlines()]
+        assert any(r.get('event') == 'gc.host_summary' and r.get('allow_busy') is True for r in audit_rows)
+        assert 'allow_busy=true' in (root / 'cache-gc.log').read_text(encoding='utf-8')
+
+        # 3. allow_busy=True for --class build-caches (--plan + --apply --plan-in):
+        #    ZERO peerswarm resource hold calls; cleans idle jit on ALL 4 hosts; keeps recent/mounted/proc stores!
+        bc_plan = cluster['tmp'] / 'allow_busy_bc_plan.json'
+        ec_bp, rep_bp = mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'],
+            hosts_spec='raptor,ostrich,cassowary,kakapo',
+            cleanup_class='build-caches', no_kache=True, allow_busy=True, apply=False,
+            plan_out=bc_plan, now_utc=FIXED_NOW,
+            remote_runner=run_remote, pr_commits_loader=lambda: {},
+            driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+            docker_bin=str(fake_dk_raptor),
+        )
+        assert ec_bp == 0, rep_bp
+        assert rep_bp['allow_busy'] is True
+        assert not argv_log.exists(), f'peerswarm CLI must not be called on allow_busy bc plan: {argv_log.read_text()}'
+        by_bp = {h['host']: h for h in rep_bp['hosts']}
+        for hname in ('raptor', 'ostrich', 'cassowary', 'kakapo'):
+            assert by_bp[hname]['status'] == 'ok', by_bp[hname]
+            assert by_bp[hname]['host_lease'] == {'skipped_allow_busy': True}
+            assert [c['rel'] for c in by_bp[hname]['candidates']] == ['jit']
+        r_bc_kept = {k['rel']: k['reasons'] for k in by_bp['raptor']['kept'] if k['kind'] == 'build_cache'}
+        assert 'within_grace_window' in r_bc_kept['sccache']
+        assert any('mounted_by_container' in r for r in r_bc_kept['export-cache'])
+        assert any('in_use_by_process' in r for r in r_bc_kept['cargo-home'])
+
+        ec_ba, rep_ba = mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'],
+            hosts_spec='raptor,ostrich,cassowary,kakapo',
+            cleanup_class='build-caches', no_kache=True, allow_busy=True, apply=True, actor='operator-ui',
+            plan_in=bc_plan, now_utc=FIXED_NOW + dt.timedelta(minutes=2),
+            remote_runner=run_remote, pr_commits_loader=lambda: {},
+            driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+            docker_bin=str(fake_dk_raptor),
+        )
+        assert ec_ba == 0, rep_ba
+        assert rep_ba['allow_busy'] is True
+        assert rep_ba['totals']['removed_build_caches'] == 4
+        assert not argv_log.exists(), f'peerswarm CLI must not be called on allow_busy bc apply: {argv_log.read_text()}'
+        for h in rep_ba['hosts']:
+            assert h['status'] == 'ok', h
+            assert h['host_lease'] == {'skipped_allow_busy': True}
+        # Idle jit stores emptied across ALL 4 busy hosts (keeping top dir intact).
+        for hcache in (root, ostrich_cache, cass_cache, kakapo_cache):
+            assert (hcache / 'jit').is_dir() and list((hcache / 'jit').iterdir()) == []
+        # Recent, mounted, and /proc-open build-cache stores STILL KEPT!
+        assert (root / 'sccache/fresh.o').is_file()
+        assert (root / 'export-cache/mounted.bin').is_file()
+        assert r_cargo_file.is_file()
+        assert (ostrich_cache / 'sccache/fresh-ostrich.o').is_file()
+        assert (cass_cache / 'sccache/fresh-cassowary.o').is_file()
+        assert (kakapo_cache / 'sccache/fresh-kakapo.o').is_file()
+
+        # 4. allow_busy=True for --class all with kache on busy host (raptor holding export-mem):
+        #    evicts kache via CLI and removes idle scrap with ZERO peerswarm resource hold calls!
+        arch = agent._host_arch()
+        _make_file(root / f'kache/{arch}/blob', age=OLD_TS)
+        all_scrap = _make_file(root / 'builds/old-all-scrap/x.bin', age=OLD_TS).parent
+        _backdate_tree(all_scrap, age=OLD_TS)
+        fake_kache = root / 'tools' / arch / 'kache'
+        fake_kache.parent.mkdir(parents=True, exist_ok=True)
+        fake_kache.write_text(textwrap.dedent(f"""\
+            #!{sys.executable}
+            import json, sys
+            args = sys.argv[1:]
+            if args[:1] == ['list']:
+                print(json.dumps({{'entries': [
+                    {{'key': 'old1', 'size': 250000000, 'last_accessed': '2026-12-08 00:00:00'}},
+                ]}}))
+                sys.exit(0)
+            if args[:1] == ['stats']:
+                print(json.dumps({{'disk': {{'disk_private_bytes': 250000000, 'cloned_into_targets_bytes': 0}}}}))
+                sys.exit(0)
+            if args[:1] == ['gc']:
+                print(json.dumps({{'success': True, 'disk_bytes_reclaimed': 250000000, 'entries_dropped': 1, 'skipped': 0}}))
+                sys.exit(0)
+            sys.exit(2)
+        """), encoding='utf-8')
+        fake_kache.chmod(0o755)
+        all_plan = cluster['tmp'] / 'allow_busy_all_plan.json'
+        ec_ap, rep_ap = mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+            cleanup_class='all', allow_busy=True, apply=False,
+            plan_out=all_plan, now_utc=FIXED_NOW,
+            pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+            systemd_refs_loader=lambda: list(systemd_refs), docker_bin=str(fake_dk_raptor),
+        )
+        assert ec_ap == 0, rep_ap
+        assert {c['kind'] for c in rep_ap['hosts'][0]['candidates']} == {'build', 'kache'}
+        ec_aa, rep_aa = mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+            cleanup_class='all', allow_busy=True, apply=True, actor='operator-ui',
+            plan_in=all_plan, now_utc=FIXED_NOW + dt.timedelta(minutes=3),
+            pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+            systemd_refs_loader=lambda: list(systemd_refs), docker_bin=str(fake_dk_raptor),
+        )
+        assert ec_aa == 0, rep_aa
+        assert not all_scrap.exists()
+        assert rep_aa['totals']['removed_build_caches'] == 1
+        assert rep_aa['totals']['reclaimed_bytes_allocated'] >= 250_000_000
+        assert not argv_log.exists(), f'peerswarm CLI must not be called on allow_busy all: {argv_log.read_text()}'
+
+        # 5. work/gc.lock concurrency lock is STILL preserved under allow_busy=True!
+        lock_target = _make_file(root / 'builds/old-lock-guarded/x.bin', age=OLD_TS).parent
+        _backdate_tree(lock_target, age=OLD_TS)
+        work_gc_lock = cluster['db'].parent / 'gc.lock'
+        ready_lk = cluster['tmp'] / 'gclock.ready'
+        lock_holder_code = (
+            "import fcntl, sys, time\n"
+            "from pathlib import Path\n"
+            "f = open(sys.argv[1], 'a')\n"
+            "fcntl.flock(f, fcntl.LOCK_EX)\n"
+            "Path(sys.argv[2]).write_text('locked')\n"
+            "time.sleep(60)\n"
+        )
+        p_lk = subprocess.Popen([sys.executable, '-c', lock_holder_code, str(work_gc_lock), str(ready_lk)])
+        try:
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline and not ready_lk.exists():
+                time.sleep(0.02)
+            assert ready_lk.exists()
+            ec_lk, rep_lk = mh.run_multihost_gc(
+                cache_root=root, config_path=cluster['config'],
+                hosts_spec='raptor', cleanup_class='scraps', allow_busy=True, apply=True,
+                actor='operator-ui', now_utc=FIXED_NOW,
+                pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+                systemd_refs_loader=lambda: [], docker_bin=str(fake_dk_raptor),
+            )
+            assert ec_lk == 0, rep_lk
+            assert rep_lk['hosts'][0]['status'] == 'lock_busy'
+            assert rep_lk['hosts'][0]['skip_reason'] == 'peerswarm_gc_lock_held'
+            assert (lock_target / 'x.bin').is_file()
+        finally:
+            p_lk.terminate()
+            p_lk.wait(timeout=5)
+    finally:
+        for proc in (p1, p2):
+            proc.terminate()
+            proc.wait(timeout=5)
+
+
+def test_allow_busy_conflicts_with_required_locks_fails_closed(relatime_cluster, monkeypatch):
+    """allow_busy=True + CACHE_GC_REQUIRED_LOCKS MUST fail closed immediately before touching any host
+    (status='error', skip_reason='allow_busy_conflicts_required_locks', exit 2, zero SSH, zero deletions)."""
+    cluster = relatime_cluster
+    root = cluster['raptor_cache']
+    maxq_cache = cluster['remote_caches']['maxq']
+    idle_raptor = _make_file(root / 'builds/old-conflict-raptor/a.bin', age=OLD_TS).parent
+    _backdate_tree(idle_raptor, age=OLD_TS)
+    _make_file(root / 'jit/old-conflict.cubin', age=OLD_TS)
+    _backdate_tree(root / 'jit', age=OLD_TS)
+    idle_maxq = _make_file(maxq_cache / 'builds/old-conflict-maxq/b.bin', age=OLD_TS).parent
+    _backdate_tree(idle_maxq, age=OLD_TS)
+
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_conf', cluster['tmp'] / 'dk_conf.json', [])
+    argv_log = cluster['tmp'] / 'ps_conf_argvs.jsonl'
+    logged_ps = _make_fake_peerswarm(cluster['tmp'] / 'ps_conf', cluster['db'], argv_log=argv_log)
+    monkeypatch.setenv('PEERSWARM_BIN', str(logged_ps))
+    monkeypatch.delenv('CACHE_GC_REQUIRED_LOCKS', raising=False)
+
+    # Generate a valid allow_busy=True build-caches plan first while CACHE_GC_REQUIRED_LOCKS is unset.
+    bc_plan = cluster['tmp'] / 'conf_bc_plan.json'
+    ec_p, _ = mh.run_multihost_gc(
+        cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+        cleanup_class='build-caches', no_kache=True, allow_busy=True, apply=False,
+        plan_out=bc_plan, now_utc=FIXED_NOW,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+        systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+    )
+    assert ec_p == 0
+
+    remote_calls: list[str] = []
+    local_calls: list[dict] = []
+
+    def fail_if_remote(host: str, payload: dict, _timeout: int) -> dict:
+        remote_calls.append(host)
+        raise AssertionError(f'remote runner must not be called on required_locks conflict ({host})')
+
+    def fail_if_local(payload: dict) -> dict:
+        local_calls.append(payload)
+        raise AssertionError('local runner must not be called on required_locks conflict')
+
+    monkeypatch.setenv('CACHE_GC_REQUIRED_LOCKS', 'build,export-mem,cpu-gate')
+
+    # Verify across --plan (scraps), --apply (scraps), and --apply --plan-in (build-caches).
+    cases = [
+        ('plan_scraps', 'raptor,maxq', 'scraps', False, None),
+        ('apply_scraps', 'raptor,maxq', 'scraps', True, None),
+        ('apply_bc', 'raptor', 'build-caches', True, bc_plan),
+    ]
+    for label, hosts_spec, cls, do_apply, p_in in cases:
+        if argv_log.exists():
+            argv_log.unlink()
+        out_file = cluster['tmp'] / f'conf_out_{label}.json'
+        ec, rep = mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'], hosts_spec=hosts_spec,
+            cleanup_class=cls, no_kache=(cls == 'build-caches'),
+            allow_busy=True, apply=do_apply, actor='operator-ui',
+            plan_in=p_in, plan_out=out_file,
+            now_utc=FIXED_NOW + dt.timedelta(minutes=1),
+            remote_runner=fail_if_remote, local_runner=fail_if_local,
+            pr_commits_loader=lambda: (_ for _ in ()).throw(AssertionError('pr loader should not run')),
+            driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+            docker_bin=str(fake_dk),
+        )
+        assert ec == 2, (label, rep)
+        assert rep['allow_busy'] is True
+        assert rep['totals']['hosts_error'] == len(hosts_spec.split(','))
+        for h in rep['hosts']:
+            assert h['status'] == 'error', (label, h)
+            assert h['skip_reason'] == 'allow_busy_conflicts_required_locks', (label, h)
+            assert h['exit_code'] == 2
+            assert h['ssh_invoked'] is False
+            assert h['removed'] == []
+            assert 'CACHE_GC_REQUIRED_LOCKS' in h['error']
+        written = json.loads(out_file.read_text(encoding='utf-8'))
+        assert written['allow_busy'] is True
+        assert written['hosts'][0]['skip_reason'] == 'allow_busy_conflicts_required_locks'
+        assert remote_calls == []
+        assert local_calls == []
+        assert not argv_log.exists()
+
+    # CLI verification too!
+    cli_out = cluster['tmp'] / 'conf_cli_out.json'
+    cli_env = {
+        **os.environ,
+        'PATH': f'{fake_dk.parent}:{os.environ["PATH"]}',
+        'PEERSWARM_BIN': str(logged_ps),
+        'CACHE_GC_REQUIRED_LOCKS': 'build,export-mem,cpu-gate',
+    }
+    proc = subprocess.run(
+        [
+            sys.executable, str(SCRIPT),
+            '--root', str(root),
+            '--peerswarm-config', str(cluster['config']),
+            '--peerswarm-db', str(cluster['db']),
+            '--hosts', 'raptor', '--no-placement-prune',
+            '--class', 'scraps', '--allow-busy', '--apply', '--actor', 'operator-ui',
+            '--plan-out', str(cli_out), '--json',
+        ],
+        capture_output=True, text=True, env=cli_env, timeout=30,
+    )
+    assert proc.returncode == 2, proc.stderr
+    cli_rep = json.loads(proc.stdout)
+    assert cli_rep['allow_busy'] is True
+    assert cli_rep['hosts'][0]['status'] == 'error'
+    assert cli_rep['hosts'][0]['skip_reason'] == 'allow_busy_conflicts_required_locks'
+    assert json.loads(cli_out.read_text(encoding='utf-8'))['hosts'][0]['skip_reason'] == 'allow_busy_conflicts_required_locks'
+    # Zero deletions across all cases!
+    assert (idle_raptor / 'a.bin').is_file()
+    assert (root / 'jit/old-conflict.cubin').is_file()
+    assert (idle_maxq / 'b.bin').is_file()
+
+
+def test_allow_busy_plan_in_binding_enforced(relatime_cluster, monkeypatch):
+    """--apply --plan-in MUST strictly bind allow_busy between plan and apply (fail closed, zero deletions)."""
+    cluster = relatime_cluster
+    root = cluster['raptor_cache']
+    monkeypatch.delenv('CACHE_GC_REQUIRED_LOCKS', raising=False)
+    idle_dir = _make_file(root / 'builds/old-bind-target/a.bin', age=OLD_TS).parent
+    _backdate_tree(idle_dir, age=OLD_TS)
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_bind', cluster['tmp'] / 'dk_bind.json', [])
+
+    plan_default = cluster['tmp'] / 'plan_default.json'
+    plan_busy = cluster['tmp'] / 'plan_busy.json'
+    ec_d, rep_d = mh.run_multihost_gc(
+        cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+        cleanup_class='scraps', allow_busy=False, apply=False,
+        plan_out=plan_default, now_utc=FIXED_NOW,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+        systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+    )
+    assert ec_d == 0 and rep_d['allow_busy'] is False
+    ec_b, rep_b = mh.run_multihost_gc(
+        cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+        cleanup_class='scraps', allow_busy=True, apply=False,
+        plan_out=plan_busy, now_utc=FIXED_NOW,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+        systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+    )
+    assert ec_b == 0 and rep_b['allow_busy'] is True
+
+    # 1. allow_busy=False plan applied with allow_busy=True -> ConfigError, zero deletions!
+    with pytest.raises(mh.ConfigError, match='--allow-busy mismatch'):
+        mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+            cleanup_class='scraps', allow_busy=True, apply=True, actor='operator-ui',
+            plan_in=plan_default, now_utc=FIXED_NOW + dt.timedelta(minutes=1),
+            pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+            systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+        )
+    assert (idle_dir / 'a.bin').is_file()
+
+    # 2. allow_busy=True plan applied with allow_busy=False -> ConfigError, zero deletions!
+    with pytest.raises(mh.ConfigError, match='--allow-busy mismatch'):
+        mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+            cleanup_class='scraps', allow_busy=False, apply=True, actor='operator-ui',
+            plan_in=plan_busy, now_utc=FIXED_NOW + dt.timedelta(minutes=1),
+            pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+            systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+        )
+    assert (idle_dir / 'a.bin').is_file()
+
+    # 3. Malformed non-boolean allow_busy in plan file fails closed!
+    bad_plan = cluster['tmp'] / 'plan_bad_allow_busy.json'
+    bad_doc = json.loads(plan_default.read_text(encoding='utf-8'))
+    bad_doc['allow_busy'] = 'false'
+    bad_plan.write_text(json.dumps(bad_doc), encoding='utf-8')
+    with pytest.raises(mh.ConfigError, match='invalid allow_busy'):
+        mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+            cleanup_class='scraps', allow_busy=False, apply=True, actor='operator-ui',
+            plan_in=bad_plan, now_utc=FIXED_NOW + dt.timedelta(minutes=1),
+            pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+            systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+        )
+    assert (idle_dir / 'a.bin').is_file()
+
+    # 4. Legacy plan without allow_busy key defaults to False: rejected by allow_busy=True, accepted by allow_busy=False.
+    legacy_plan = cluster['tmp'] / 'plan_legacy_no_key.json'
+    legacy_doc = json.loads(plan_default.read_text(encoding='utf-8'))
+    legacy_doc.pop('allow_busy', None)
+    legacy_plan.write_text(json.dumps(legacy_doc), encoding='utf-8')
+    with pytest.raises(mh.ConfigError, match='--allow-busy mismatch'):
+        mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+            cleanup_class='scraps', allow_busy=True, apply=True, actor='operator-ui',
+            plan_in=legacy_plan, now_utc=FIXED_NOW + dt.timedelta(minutes=1),
+            pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+            systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+        )
+    assert (idle_dir / 'a.bin').is_file()
+
+    # 5. CLI mismatch exits 2 with zero deletions!
+    cli_env = {
+        **os.environ,
+        'PATH': f'{fake_dk.parent}:{os.environ["PATH"]}',
+        'PEERSWARM_BIN': str(cluster['peerswarm_bin']),
+    }
+    cli_env.pop('CACHE_GC_REQUIRED_LOCKS', None)
+    proc_mm = subprocess.run(
+        [
+            sys.executable, str(SCRIPT),
+            '--root', str(root),
+            '--peerswarm-config', str(cluster['config']),
+            '--peerswarm-db', str(cluster['db']),
+            '--hosts', 'raptor', '--no-placement-prune',
+            '--apply', '--allow-busy', '--plan-in', str(plan_default), '--actor', 'operator-ui',
+        ],
+        capture_output=True, text=True, env=cli_env, timeout=30,
+    )
+    assert proc_mm.returncode == 2
+    assert '--allow-busy mismatch' in proc_mm.stderr
+    assert (idle_dir / 'a.bin').is_file()
+
+    # 6. Matching legacy plan under allow_busy=False succeeds cleanly.
+    ec_leg, rep_leg = mh.run_multihost_gc(
+        cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+        cleanup_class='scraps', allow_busy=False, apply=True, actor='operator-ui',
+        plan_in=legacy_plan, now_utc=FIXED_NOW + dt.timedelta(minutes=1),
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+        systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+    )
+    assert ec_leg == 0, rep_leg
+    assert rep_leg['allow_busy'] is False
+    assert not idle_dir.exists()
+
+
+def test_allow_busy_cli_help_parsing_and_remote_driver_attribution(relatime_cluster, monkeypatch):
+    """CLI --help documents --allow-busy, argparse passes it through cleanly, single-host flags
+    reject it, and PeerSwarm remote-driver attribution accepts --allow-busy on gc/disk jobs."""
+    cluster = relatime_cluster
+    root = cluster['raptor_cache']
+    monkeypatch.delenv('CACHE_GC_REQUIRED_LOCKS', raising=False)
+
+    # 1. --help documents --allow-busy and its preserved safety checks.
+    help_proc = subprocess.run(
+        [sys.executable, str(SCRIPT), '--help'],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert help_proc.returncode == 0
+    assert '--allow-busy' in help_proc.stdout
+    for needle in ('/proc', 'O_NOFOLLOW', 'gc.lock'):
+        assert needle in help_proc.stdout
+
+    # 2. Single-host-only flags (--dry-run, --check-pins) reject --allow-busy cleanly.
+    for bad_args in (['--allow-busy', '--dry-run'], ['--allow-busy', '--check-pins']):
+        bad_proc = subprocess.run(
+            [sys.executable, str(SCRIPT), '--root', str(root), *bad_args],
+            capture_output=True, text=True, timeout=30,
+        )
+        assert bad_proc.returncode != 0
+
+    # 3. End-to-end CLI --allow-busy --plan and --apply --plan-in on a host with a held exclusive=1 lock!
+    now_real = dt.datetime.now(dt.timezone.utc).timestamp()
+    d_old = _make_file(root / 'builds/cli-allow-busy-old/blob', age=now_real - 72 * 3600).parent
+    _backdate_tree(d_old, age=now_real - 72 * 3600)
+    d_fresh = _make_file(root / 'builds/cli-allow-busy-fresh/blob', age=now_real - 1800).parent
+    _backdate_tree(d_fresh, age=now_real - 1800)
+
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute(
+        "INSERT INTO resource_tickets (resources_json, exclusive, state, owner, task, command) "
+        "VALUES ('[\"build\"]', 1, 'held', 'codex', 'exclusive-build', 'cargo build')"
+    )
+    conn.commit()
+    conn.close()
+
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_cli_ab', cluster['tmp'] / 'dk_cli_ab.json', [])
+    argv_log = cluster['tmp'] / 'ps_cli_ab_argvs.jsonl'
+    logged_ps = _make_fake_peerswarm(cluster['tmp'] / 'ps_cli_ab', cluster['db'], argv_log=argv_log)
+    cli_env = {
+        **os.environ,
+        'PATH': f'{fake_dk.parent}:{os.environ["PATH"]}',
+        'PEERSWARM_BIN': str(logged_ps),
+    }
+    cli_env.pop('CACHE_GC_REQUIRED_LOCKS', None)
+
+    plan_path = cluster['tmp'] / 'cli_ab_plan.json'
+    p_plan = subprocess.run(
+        [
+            sys.executable, str(SCRIPT),
+            '--root', str(root),
+            '--peerswarm-config', str(cluster['config']),
+            '--peerswarm-db', str(cluster['db']),
+            '--hosts', 'local', '--no-placement-prune',
+            '--allow-busy', '--plan', '--plan-out', str(plan_path), '--json',
+        ],
+        capture_output=True, text=True, env=cli_env, timeout=60,
+    )
+    assert p_plan.returncode == 0, p_plan.stderr
+    plan_doc = json.loads(p_plan.stdout)
+    assert plan_doc['allow_busy'] is True
+    assert plan_doc['hosts'][0]['status'] == 'ok'
+    assert plan_doc['hosts'][0]['host_lease'] == {'skipped_allow_busy': True}
+    assert [c['rel'] for c in plan_doc['hosts'][0]['candidates']] == ['builds/cli-allow-busy-old']
+    assert not argv_log.exists()
+
+    p_apply = subprocess.run(
+        [
+            sys.executable, str(SCRIPT),
+            '--root', str(root),
+            '--peerswarm-config', str(cluster['config']),
+            '--peerswarm-db', str(cluster['db']),
+            '--hosts', 'local', '--no-placement-prune',
+            '--allow-busy', '--apply', '--plan-in', str(plan_path), '--actor', 'operator-ui', '--json',
+        ],
+        capture_output=True, text=True, env=cli_env, timeout=60,
+    )
+    assert p_apply.returncode == 0, p_apply.stderr
+    apply_doc = json.loads(p_apply.stdout)
+    assert apply_doc['allow_busy'] is True
+    assert apply_doc['hosts'][0]['status'] == 'ok'
+    assert apply_doc['hosts'][0]['host_lease'] == {'skipped_allow_busy': True}
+    assert not d_old.exists()
+    assert (d_fresh / 'blob').is_file()
+    assert not argv_log.exists()
+
+    # 4. Remote-driver attribution accepts --allow-busy on gc/disk jobs (and rejects duplicate --allow-busy).
+    inv = mh.load_cluster_inventory(cluster['config'])
+    repo_q = shlex.quote(str(cluster['repo']))
+    ps_q = shlex.quote(str(cluster['peerswarm_bin']))
+    assert mh._parse_peerswarm_remote_driver_targets(
+        jhost='raptor', jlocks=[], jname='host-gc-apply-maxq-ab000001',
+        jcmd=(
+            f'{ps_q} --root {repo_q} gc --apply --allow-busy --host maxq '
+            '--kinds scraps --older-than-hours 24 --request ab000001 --actor operator-ui'
+        ),
+        inventory=inv, resolved_peerswarm_bin=str(cluster['peerswarm_bin']),
+    ) == ('maxq',)
+    assert mh._parse_peerswarm_remote_driver_targets(
+        jhost='raptor', jlocks=[], jname='host-gc-plan-kakapo',
+        jcmd=(
+            f'{ps_q} --root {repo_q} gc --plan --allow-busy --host kakapo '
+            '--kinds scraps --older-than-hours 24 --actor operator-ui --out /tmp/k.json'
+        ),
+        inventory=inv, resolved_peerswarm_bin=str(cluster['peerswarm_bin']),
+    ) == ('kakapo',)
+    assert mh._parse_peerswarm_remote_driver_targets(
+        jhost='raptor', jlocks=[], jname='host-storage-maxq',
+        jcmd=f'{ps_q} --root {repo_q} disk --scan-out /tmp/mq.json --host maxq --allow-busy',
+        inventory=inv, resolved_peerswarm_bin=str(cluster['peerswarm_bin']),
+    ) == ('maxq',)
+    assert mh._parse_peerswarm_remote_driver_targets(
+        jhost='raptor', jlocks=[], jname='host-gc-apply-maxq-dupab',
+        jcmd=(
+            f'{ps_q} --root {repo_q} gc --apply --allow-busy --allow-busy --host maxq '
+            '--kinds scraps --older-than-hours 24 --request dupab001 --actor operator-ui'
+        ),
+        inventory=inv, resolved_peerswarm_bin=str(cluster['peerswarm_bin']),
+    ) is None

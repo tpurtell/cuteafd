@@ -7,11 +7,11 @@ Single-host legacy mode (default when no multi-host/plan/apply flags are given):
 
 Multi-host / reviewed plan-apply mode (defaults to read-only --plan; deletes ONLY with --apply):
   scripts/dev/cache-gc --hosts <csv|all|build-hosts|build-seeds|sparks|local> [--plan|--apply]
-                       [--class <scraps|build-caches|all>] [--no-kache] [--session ID]
+                       [--class <scraps|build-caches|all>] [--no-kache] [--allow-busy] [--session ID]
                        [--plan-out FILE] [--plan-in FILE [--plan-max-age-minutes 60]]
                        [--actor PEER] [--older-than-hours H | --older-than-days D]
                        [--keep-newest N] [--apply-timeout SECS] [--json] [--verbose]
-  scripts/dev/cache-gc --all-build-hosts [--plan|--apply] [--class scraps|build-caches|all] [--no-kache] [--actor PEER] [--json]
+  scripts/dev/cache-gc --all-build-hosts [--plan|--apply] [--class scraps|build-caches|all] [--no-kache] [--allow-busy] [--actor PEER] [--json]
 
 Recommended two-step reviewed cleanup:
   1. scripts/dev/cache-gc --hosts raptor,maxq,kakapo,cassowary --plan --plan-out plan.json
@@ -74,6 +74,12 @@ def main(argv=None):
     parser.add_argument('--no-kache', action='store_true',
                         help='when --class build-caches|all is set, skip kache eviction on this invocation '
                              '(used by Mission Control on raptor where native peerswarm gc --kinds kache runs last)')
+    parser.add_argument('--allow-busy', action='store_true',
+                        help='multi-host mode: bypass host-level busy skips (exclusive/serving leases, host-wide '
+                             'build-cache blocks) and peerswarm resource hold leases while preserving all '
+                             'per-entry and per-store live safety checks (/proc, container mounts, active '
+                             'PeerSwarm jobs/tickets, systemd units, open PR heads, age window, O_NOFOLLOW, '
+                             'plan-then-apply, and cache-gc.lock/gc.lock)')
     parser.add_argument('--session', '--session-id', dest='session_id', type=str, default=None,
                         help='opaque session identifier persisted in report header and every fsynced JSONL audit row')
     parser.add_argument('--plan-in', type=Path, default=None,
@@ -129,6 +135,7 @@ def main(argv=None):
         args.apply,
         args.cleanup_class is not None,
         args.no_kache,
+        args.allow_busy,
         args.session_id is not None,
         args.plan_in is not None,
         args.plan_out is not None,
@@ -194,6 +201,7 @@ def main(argv=None):
                 actor=args.actor,
                 cleanup_class=effective_class,
                 no_kache=args.no_kache,
+                allow_busy=args.allow_busy,
                 session_id=args.session_id,
                 no_placement_prune=args.no_placement_prune,
                 peerswarm_db=db_path,
