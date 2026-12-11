@@ -36,6 +36,8 @@ QUALIFICATION = {"lfm3-1.7b-nvfp4-min.config", "lfm3-1.7b-nvfp4-max.config",
                  "qwen4-35b-a3b-fp8-1rtx-6spark.config",
                  *(f"qwen4-35b-a3b-exl3-k4-mc{codebook}-{size}.config"
                    for codebook in ("", "-mul1", "-fitq") for size in ("min", "max")),
+                 *(f"qwen4-35b-a3b-{quant}-mc-{size}.config"
+                   for quant in ("mcg-k2", "mul1-k2", "fitq-k2", "fitq-k3") for size in ("min", "max")),
                  "inkling2-mxfp8-min.config", "inkling2-mxfp8-max.config",
                  "inkling2-nvfp4-min.config", "inkling2-exl3-min.config", "inkling2-exl3-max.config",
                  "inkling2-mini-1x-rtx.config", "inkling2-mini-bms-qual.config",
@@ -1619,6 +1621,27 @@ def test_qwen4_moe_mc_draft_configs_serve_the_original_core_locally(codebook, si
     if size == "max":
         expected["ATTENTION_PLACEMENT"] = "layers"
     # The default speculator (external DFlash2) like the FP8 drafts; native MTP has no EXL3 experts yet.
+    assert keys(path) == expected
+
+
+@pytest.mark.parametrize("codebook,bits,family", [("MCG", 2, "qwen4moe:exl3-k23"),
+    ("MUL1", 2, "qwen4moe:exl3-k23-mul1"), ("FITQ", 2, "qwen4moe:exl3-k23-fitq"), ("FITQ", 3, "qwen4moe:exl3-k23-fitq")])
+@pytest.mark.parametrize("size", ["min", "max"])
+def test_qwen4_moe_mc_k2_k3_draft_configs_match_the_k4_drafts(codebook, bits, family, size) -> None:
+    # #619: the K2/K3 MC quants (named Model-<CODEBOOK>-K<n>-MC) serve exactly like the
+    # #610 K4 drafts, from their own routed package; unpublished, so not in the matrix.
+    name = f"qwen4-35b-a3b-{codebook.lower()}-k{bits}-mc-{size}.config"
+    path = EXAMPLES / name
+    text = path.read_text()
+    assert name in QUALIFICATION
+    readme = (EXAMPLES / "README.md").read_text()
+    assert f"({name})" in readme.split("## Families under qualification", 1)[1]
+    assert f"../../examples/configs/{name}" in (ROOT / "docs/models/qwen4_moe.md").read_text()
+    for token in PRIVATE:
+        assert token not in text.lower(), (name, token)
+    assert f"CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES='{family}'" in text
+    expected = keys(EXAMPLES / f"qwen4-35b-a3b-exl3-k4-mc-{size}.config")
+    expected["MODEL_ID"] = f"wrldsuksgo2mars/Qwen4-35B-A3B-{codebook}-K{bits}-MC"
     assert keys(path) == expected
 
 
