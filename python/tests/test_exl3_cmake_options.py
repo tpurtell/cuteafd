@@ -354,6 +354,32 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0, counts)
                 self.assertIn('unevenly; FITQ routed experts have no compact storage', ' '.join(result.stderr.split()))
 
+    def test_qwen4moe_coordinator_configures_mcg_mul1_and_fitq_packages(self):
+        # Qwen4-35B-A3B MC (1 RTX whole layer, 2 RTX TP2): four H128 blocks split evenly.
+        entries = {'qwen4moe:exl3-k45': ('4 5', ''), 'qwen4moe:exl3-k45-mul1': ('4 5', '-mul1'),
+                   'qwen4moe:exl3-k46-fitq': ('4 6', '-fitq')}
+        with tempfile.TemporaryDirectory() as temporary:
+            root, build = Path(temporary), Path(temporary) / 'build'
+            (root / 'CMakeLists.txt').write_text(harness('120'))
+            result = self.cmake(root, build, ['-DCUTEAFD_EXPERT_FAMILIES=' + ';'.join(entries)])
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            rules = (build / 'build.ninja').read_text()
+            commands = [line for line in rules.splitlines() if 'package_exl3_aot.py build' in line]
+            self.assertEqual(len(commands), len(entries))
+            for entry, (bits, suffix) in entries.items():
+                tag = entry.split(':exl3-k')[1].split('-')[0]
+                command = next(line for line in commands if f'exl3_exports/qwen4moe-k{tag}{suffix} ' in line)
+                self.assertIn('--geometry qwen4moe', command)
+                self.assertIn(f'--bits {bits}', command)
+                self.assertIn('--require-layout rtx-tp1,rtx-tp2', command)
+                self.assertEqual('--codebook' in command, bool(suffix))
+                self.assertIn(f'exl3-qwen4moe-k{tag}{suffix}/manifest.json', rules)
+        for invalid in ('qwen4moe:exl3-k45-fitq', 'qwen4moe:exl3-k34-fitq'):
+            with self.subTest(invalid=invalid):
+                result, _ = self.configure(f'-DCUTEAFD_EXPERT_FAMILIES={invalid}')
+                self.assertNotEqual(result.returncode, 0, invalid)
+                self.assertIn('FITQ routed experts ship', ' '.join(result.stderr.split()))
+
 
 if __name__ == '__main__':
     unittest.main()
