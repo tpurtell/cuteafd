@@ -2428,13 +2428,22 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
     )
     if report.get('plan_in'):
         lines.append(f"Reviewed plan (--plan-in): {report['plan_in']}")
-    lines.append(
-        f"Hosts ({len(report['hosts_requested'])}): {', '.join(report['hosts_requested'])} | "
-        f"PeerSwarm DB: {report['peerswarm_db']} "
-        f"(active_jobs={report['liveness']['active_jobs']}, active_tickets={report['liveness']['active_tickets']})"
+    liveness_info = report.get('liveness') or {}
+    active_jobs_val = liveness_info.get('active_jobs')
+    active_tickets_val = liveness_info.get('active_tickets')
+    liveness_str = (
+        f"(active_jobs={active_jobs_val}, active_tickets={active_tickets_val})"
+        if active_jobs_val is not None or active_tickets_val is not None
+        else '(not inspected)'
     )
     lines.append(
-        f"Coordinator pins: active={report['coordinator_pins_active']} | "
+        f"Hosts ({len(report['hosts_requested'])}): {', '.join(report['hosts_requested'])} | "
+        f"PeerSwarm DB: {report['peerswarm_db']} {liveness_str}"
+    )
+    pins_active = report.get('coordinator_pins_active')
+    pins_str = str(pins_active) if pins_active is not None else 'not inspected'
+    lines.append(
+        f"Coordinator pins: active={pins_str} | "
         f"open_pr_check={'ok (' + str(report['open_pr_commits_count']) + ' commits)' if report['open_pr_commits_count'] is not None else 'UNAVAILABLE (placement publications fail-closed kept)'}"
     )
 
@@ -2522,9 +2531,11 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
                             'evidence_pin', 'current_symlink_target', 'active_container_processes',
                             'active_gpu_process', 'referenced_by_', 'active_sparkinfer_revision',
                             'referenced_by_current_placement_pmul', 'locked_', 'locked by active cpu-gate',
+                            'locked by active wip build', 'cargo_package_cache_locked',
                             'in_use_by_process', 'live_driver_process', 'hard_protected',
                             'invalid_current_symlink', 'crosses_filesystem_mount', 'unreadable_user_procs',
                             'noatime_mount_cannot_verify_usage', 'mount_options_unreadable',
+                            'rechecked:',
                         ))
                         for r in rs
                     ):
@@ -2633,9 +2644,9 @@ def run_multihost_gc(
     def _finalize_report(
         final_host_results: list[dict],
         *,
-        coordinator_pins_active: int,
+        coordinator_pins_active: int | None,
         open_pr_commits_count: int | None,
-        liveness_summary: dict,
+        liveness_summary: dict[str, int | list[str] | None],
     ) -> tuple[int, dict]:
         # Aggregate cluster totals & fail-closed exit code.
         totals = {
@@ -2754,9 +2765,9 @@ def run_multihost_gc(
                 )
         return _finalize_report(
             conflict_results,
-            coordinator_pins_active=0,
+            coordinator_pins_active=None,
             open_pr_commits_count=None,
-            liveness_summary={'active_jobs': 0, 'active_tickets': 0, 'exclusive_hosts': []},
+            liveness_summary={'active_jobs': None, 'active_tickets': None, 'exclusive_hosts': None},
         )
 
     # I8: Validate reviewed --plan-in BEFORE touching PeerSwarm/hosts!

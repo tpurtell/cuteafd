@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import datetime as dt
+import errno
 import fcntl
 import hashlib
 import json
@@ -5111,7 +5112,17 @@ def test_allow_busy_conflicts_with_required_locks_fails_closed(relatime_cluster,
         )
         assert ec == 2, (label, rep)
         assert rep['allow_busy'] is True
+        assert rep['coordinator_pins_active'] is None
+        assert rep['open_pr_commits_count'] is None
+        assert rep['liveness'] == {
+            'active_jobs': None,
+            'active_tickets': None,
+            'exclusive_hosts': None,
+        }
         assert rep['totals']['hosts_error'] == len(hosts_spec.split(','))
+        human = mh.format_human_report(rep)
+        assert '(not inspected)' in human
+        assert 'Coordinator pins: active=not inspected' in human
         for h in rep['hosts']:
             assert h['status'] == 'error', (label, h)
             assert h['skip_reason'] == 'allow_busy_conflicts_required_locks', (label, h)
@@ -5121,6 +5132,12 @@ def test_allow_busy_conflicts_with_required_locks_fails_closed(relatime_cluster,
             assert 'CACHE_GC_REQUIRED_LOCKS' in h['error']
         written = json.loads(out_file.read_text(encoding='utf-8'))
         assert written['allow_busy'] is True
+        assert written['coordinator_pins_active'] is None
+        assert written['liveness'] == {
+            'active_jobs': None,
+            'active_tickets': None,
+            'exclusive_hosts': None,
+        }
         assert written['hosts'][0]['skip_reason'] == 'allow_busy_conflicts_required_locks'
         assert remote_calls == []
         assert local_calls == []
@@ -5149,6 +5166,12 @@ def test_allow_busy_conflicts_with_required_locks_fails_closed(relatime_cluster,
     assert proc.returncode == 2, proc.stderr
     cli_rep = json.loads(proc.stdout)
     assert cli_rep['allow_busy'] is True
+    assert cli_rep['coordinator_pins_active'] is None
+    assert cli_rep['liveness'] == {
+        'active_jobs': None,
+        'active_tickets': None,
+        'exclusive_hosts': None,
+    }
     assert cli_rep['hosts'][0]['status'] == 'error'
     assert cli_rep['hosts'][0]['skip_reason'] == 'allow_busy_conflicts_required_locks'
     assert json.loads(cli_out.read_text(encoding='utf-8'))['hosts'][0]['skip_reason'] == 'allow_busy_conflicts_required_locks'
@@ -5396,3 +5419,606 @@ def test_allow_busy_cli_help_parsing_and_remote_driver_attribution(relatime_clus
         ),
         inventory=inv, resolved_peerswarm_bin=str(cluster['peerswarm_bin']),
     ) is None
+
+
+def test_allow_busy_between_plan_and_apply_protects_new_fd_and_new_job(relatime_cluster, monkeypatch):
+    """Review #1884 I2a: Under --allow-busy, entries that become live BETWEEN --plan and --apply --plan-in
+    (new open fd in /proc OR new running PeerSwarm job) MUST be KEPT, while truly dead entries are REMOVED."""
+    cluster = relatime_cluster
+    root = cluster['raptor_cache']
+    monkeypatch.delenv('CACHE_GC_REQUIRED_LOCKS', raising=False)
+
+    # Mark raptor busy with an exclusive=1 PeerSwarm ticket so --allow-busy genuinely bypasses the host lease.
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute(
+        "INSERT INTO resource_tickets (resources_json, exclusive, state, owner, task, command) "
+        "VALUES ('[\"build\"]', 1, 'held', 'codex', 'exclusive-build', 'cargo build')"
+    )
+    conn.commit()
+    conn.close()
+
+    dir_fd = _make_file(root / 'builds/old-idle-fd/artifact.bin', age=OLD_TS).parent
+    dir_job = _make_file(root / 'builds/old-idle-job/artifact.bin', age=OLD_TS).parent
+    dir_dead = _make_file(root / 'builds/old-idle-truly-dead/artifact.bin', age=OLD_TS).parent
+    for d in (dir_fd, dir_job, dir_dead):
+        _backdate_tree(d, age=OLD_TS)
+
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_btwn', cluster['tmp'] / 'dk_btwn.json', [])
+    argv_log = cluster['tmp'] / 'ps_btwn_argvs.jsonl'
+    logged_ps = _make_fake_peerswarm(cluster['tmp'] / 'ps_btwn', cluster['db'], argv_log=argv_log)
+    monkeypatch.setenv('PEERSWARM_BIN', str(logged_ps))
+
+    # 1. --plan --allow-busy finds ALL THREE idle directories eligible.
+    plan_path = cluster['tmp'] / 'between_plan.json'
+    ec_p, rep_p = mh.run_multihost_gc(
+        cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+        cleanup_class='scraps', allow_busy=True, apply=False,
+        plan_out=plan_path, now_utc=FIXED_NOW,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+        systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+    )
+    assert ec_p == 0, rep_p
+    assert rep_p['hosts'][0]['host_lease'] == {'skipped_allow_busy': True}
+    planned_rels = {c['rel'] for c in rep_p['hosts'][0]['candidates']}
+    assert planned_rels == {
+        'builds/old-idle-fd',
+        'builds/old-idle-job',
+        'builds/old-idle-truly-dead',
+    }
+    assert not argv_log.exists()
+
+    # 2. BETWEEN --plan and --apply --plan-in:
+    #    (a) open a real file descriptor inside builds/old-idle-fd (kept open across apply), AND
+    #    (b) insert a new running PeerSwarm job referencing builds/old-idle-job.
+    ready_fd = cluster['tmp'] / 'btwn_fd.ready'
+    fd_holder_code = (
+        "import pathlib, sys, time\n"
+        "f = open(sys.argv[1], 'rb')\n"
+        "pathlib.Path(sys.argv[2]).write_text('open')\n"
+        "time.sleep(60)\n"
+    )
+    p_fd = subprocess.Popen([
+        sys.executable, '-c', fd_holder_code, str(dir_fd / 'artifact.bin'), str(ready_fd),
+    ])
+    try:
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not ready_fd.exists():
+            assert p_fd.poll() is None
+            time.sleep(0.02)
+        assert ready_fd.exists()
+        _backdate_tree(dir_fd, age=OLD_TS)
+        cluster['expose_pid'](p_fd.pid)
+
+        conn = sqlite3.connect(str(cluster['db']))
+        conn.execute(
+            "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, status) "
+            "VALUES ('late-build-job', 'late.service', 'raptor', 'claude', ?, '[\"build\"]', 'cargo test', 'running')",
+            (str(dir_job),),
+        )
+        conn.commit()
+        conn.close()
+
+        # 3. --apply --plan-in --allow-busy MUST keep both newly-live entries and delete ONLY truly-dead!
+        ec_a, rep_a = mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+            cleanup_class='scraps', allow_busy=True, apply=True, actor='operator-ui',
+            plan_in=plan_path, now_utc=FIXED_NOW + dt.timedelta(minutes=2),
+            pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+            systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+        )
+        assert ec_a == 0, rep_a
+        assert rep_a['hosts'][0]['host_lease'] == {'skipped_allow_busy': True}
+        assert not argv_log.exists()
+
+        assert (dir_fd / 'artifact.bin').is_file()
+        assert (dir_job / 'artifact.bin').is_file()
+        assert not dir_dead.exists()
+
+        kept_by_rel = {k['rel']: k for k in rep_a['hosts'][0]['kept']}
+        assert any('in_use_by_process' in r for r in kept_by_rel['builds/old-idle-fd']['reasons'])
+        assert any('referenced_by_active_job' in r for r in kept_by_rel['builds/old-idle-job']['reasons'])
+        removed_rels = [r['rel'] for r in rep_a['hosts'][0]['removed']]
+        assert removed_rels == ['builds/old-idle-truly-dead']
+    finally:
+        p_fd.terminate()
+        p_fd.wait(timeout=5)
+
+
+def test_allow_busy_protects_held_wip_locks_and_running_wip_container(relatime_cluster, monkeypatch):
+    """Review #1884 I2b: Under --allow-busy, held WIP build/instance flocks (.build.lock and
+    builds/.cuteafd-*-wip-*.lock — including a lock acquired between plan and apply) AND running
+    WIP containers with active processes MUST be KEPT, while truly idle unlocked ones are removed."""
+    cluster = relatime_cluster
+    root = cluster['raptor_cache']
+    monkeypatch.delenv('CACHE_GC_REQUIRED_LOCKS', raising=False)
+
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute(
+        "INSERT INTO resource_tickets (resources_json, exclusive, state, owner, task, command) "
+        "VALUES ('[\"build\"]', 1, 'held', 'codex', 'exclusive-wip', 'wip.sh')"
+    )
+    conn.commit()
+    conn.close()
+
+    dirs: dict[str, Path] = {}
+    for inst in ('locked-root', 'locked-inst', 'live-running', 'becomes-locked', 'dead-unlocked'):
+        d = root / 'builds' / f'wip-{inst}'
+        _make_file(d / 'slots/s1/META.json', age=OLD_TS)
+        _backdate_tree(d, age=OLD_TS)
+        dirs[inst] = d
+
+    _make_file(dirs['locked-root'] / '.build.lock', age=OLD_TS, content=b'')
+    _make_file(root / 'builds/.cuteafd-coordinator-wip-locked-inst.lock', age=OLD_TS, content=b'')
+    _make_file(dirs['becomes-locked'] / '.build.lock', age=OLD_TS, content=b'')
+    _make_file(dirs['dead-unlocked'] / '.build.lock', age=OLD_TS, content=b'')
+    _make_file(root / 'builds/.cuteafd-coordinator-wip-dead-unlocked.lock', age=OLD_TS, content=b'')
+    for d in dirs.values():
+        os.utime(d, (OLD_TS, OLD_TS))
+
+    c_ts = (FIXED_NOW - dt.timedelta(hours=72)).strftime('%Y-%m-%dT%H:%M:%SZ')
+    containers = [
+        _container_obj('1' * 64, 'cuteafd-coordinator-wip-locked-root', running=False, created=c_ts, started=c_ts, finished=c_ts, wip_mount=dirs['locked-root'], wip_instance='locked-root'),
+        _container_obj('2' * 64, 'cuteafd-coordinator-wip-locked-inst', running=False, created=c_ts, started=c_ts, finished=c_ts, wip_mount=dirs['locked-inst'], wip_instance='locked-inst'),
+        _container_obj('3' * 64, 'cuteafd-coordinator-wip-live-running', running=True, created=c_ts, started=c_ts, wip_mount=dirs['live-running'], wip_instance='live-running'),
+        _container_obj('4' * 64, 'cuteafd-coordinator-wip-becomes-locked', running=False, created=c_ts, started=c_ts, finished=c_ts, wip_mount=dirs['becomes-locked'], wip_instance='becomes-locked'),
+        _container_obj('5' * 64, 'cuteafd-coordinator-wip-dead-unlocked', running=False, created=c_ts, started=c_ts, finished=c_ts, wip_mount=dirs['dead-unlocked'], wip_instance='dead-unlocked'),
+    ]
+    top_map = {
+        '3' * 64: [0, 'PID PPID COMMAND COMMAND\n20 1 sleep sleep infinity\n21 20 cargo cargo build --release\n'],
+    }
+    dk_state = cluster['tmp'] / 'dk_ab_wip.json'
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_ab_wip_bin', dk_state, containers, top_map=top_map)
+    argv_log = cluster['tmp'] / 'ps_ab_wip_argvs.jsonl'
+    logged_ps = _make_fake_peerswarm(cluster['tmp'] / 'ps_ab_wip', cluster['db'], argv_log=argv_log)
+    monkeypatch.setenv('PEERSWARM_BIN', str(logged_ps))
+
+    lock_script = (
+        'import fcntl, os, pathlib, sys, time\n'
+        'fds = []\n'
+        'for p in sys.argv[2:]:\n'
+        '    fd = os.open(p, os.O_RDWR)\n'
+        '    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n'
+        '    fds.append(fd)\n'
+        'pathlib.Path(sys.argv[1]).write_text("locked")\n'
+        'time.sleep(120)\n'
+    )
+    ready_pre = cluster['tmp'] / 'ab_wip_pre.ready'
+    p_pre = subprocess.Popen([
+        sys.executable, '-c', lock_script, str(ready_pre),
+        str(dirs['locked-root'] / '.build.lock'),
+        str(root / 'builds/.cuteafd-coordinator-wip-locked-inst.lock'),
+    ])
+    p_mid = None
+    try:
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not ready_pre.exists():
+            assert p_pre.poll() is None
+            time.sleep(0.02)
+        assert ready_pre.exists()
+
+        # 1. --plan --allow-busy keeps locked-root, locked-inst, and live-running; plans becomes-locked & dead-unlocked.
+        plan_path = cluster['tmp'] / 'ab_wip_plan.json'
+        ec_p, rep_p = mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+            cleanup_class='scraps', allow_busy=True, apply=False,
+            plan_out=plan_path, now_utc=FIXED_NOW,
+            pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+            systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+        )
+        assert ec_p == 0, rep_p
+        cand_targets = {c['target'] for c in rep_p['hosts'][0]['candidates']}
+        assert 'cuteafd-coordinator-wip-becomes-locked' in cand_targets
+        assert 'cuteafd-coordinator-wip-dead-unlocked' in cand_targets
+        assert 'cuteafd-coordinator-wip-locked-root' not in cand_targets
+        assert 'cuteafd-coordinator-wip-locked-inst' not in cand_targets
+        assert 'cuteafd-coordinator-wip-live-running' not in cand_targets
+        kept_plan = {k['target']: k['reasons'] for k in rep_p['hosts'][0]['kept']}
+        assert any('locked by active wip build' in r for r in kept_plan['cuteafd-coordinator-wip-locked-root'])
+        assert any('locked by active wip build' in r for r in kept_plan['cuteafd-coordinator-wip-locked-inst'])
+        assert any('active_container_processes' in r for r in kept_plan['cuteafd-coordinator-wip-live-running'])
+
+        # 2. BETWEEN plan and apply, acquire a real flock on wip-becomes-locked/.build.lock (NOT exposed in /proc).
+        ready_mid = cluster['tmp'] / 'ab_wip_mid.ready'
+        p_mid = subprocess.Popen([
+            sys.executable, '-c', lock_script, str(ready_mid),
+            str(dirs['becomes-locked'] / '.build.lock'),
+        ])
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not ready_mid.exists():
+            assert p_mid.poll() is None
+            time.sleep(0.02)
+        assert ready_mid.exists()
+
+        # 3. --apply --plan-in --allow-busy MUST keep ALL locked/running WIP containers & roots,
+        #    removing ONLY dead-unlocked!
+        ec_a, rep_a = mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+            cleanup_class='scraps', allow_busy=True, apply=True, actor='operator-ui',
+            plan_in=plan_path, now_utc=FIXED_NOW + dt.timedelta(minutes=2),
+            pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+            systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+        )
+        assert ec_a == 0, rep_a
+        assert not argv_log.exists()
+        for survivor in ('locked-root', 'locked-inst', 'live-running', 'becomes-locked'):
+            assert (dirs[survivor] / 'slots/s1/META.json').is_file(), survivor
+        assert not dirs['dead-unlocked'].exists()
+        assert (root / 'builds/.cuteafd-coordinator-wip-dead-unlocked.lock').exists()
+        dk_after = json.loads(dk_state.read_text(encoding='utf-8'))
+        assert dk_after['removed'] == ['5' * 64]
+        kept_apply = {k['target']: k['reasons'] for k in rep_a['hosts'][0]['kept']}
+        assert any('locked by active wip build' in r for r in kept_apply['cuteafd-coordinator-wip-becomes-locked'])
+        assert any('active_container_processes' in r for r in kept_apply['cuteafd-coordinator-wip-live-running'])
+    finally:
+        for proc in (p_mid, p_pre):
+            if proc is not None:
+                proc.terminate()
+                proc.wait(timeout=5)
+
+
+def test_allow_busy_cargo_home_package_cache_flock_protection(relatime_cluster, monkeypatch):
+    """Review #1884 I1a + I2c: Non-blocking Cargo .package-cache flock check protects both
+    cargo-home/<arch>/.package-cache and top-level cargo-home-x86_64/.package-cache with structured
+    reason key cargo_package_cache_locked (and rechecked_cargo_package_cache_locked on mid-apply race),
+    and refuses symlink lock files via O_NOFOLLOW."""
+    cluster = relatime_cluster
+    root = cluster['raptor_cache']
+    monkeypatch.delenv('CACHE_GC_REQUIRED_LOCKS', raising=False)
+
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute(
+        "INSERT INTO resource_tickets (resources_json, exclusive, state, owner, task, command) "
+        "VALUES ('[\"build\"]', 1, 'held', 'codex', 'exclusive-cargo', 'cargo build')"
+    )
+    conn.commit()
+    conn.close()
+
+    ch_lock = _make_file(root / 'cargo-home/x86_64/.package-cache', age=OLD_TS, content=b'')
+    ch_crate = _make_file(root / 'cargo-home/x86_64/registry/serde-1.0.crate', age=OLD_TS, content=b'crate-bytes')
+    _backdate_tree(root / 'cargo-home', age=OLD_TS)
+
+    chx_lock = _make_file(root / 'cargo-home-x86_64/.package-cache', age=OLD_TS, content=b'')
+    chx_crate = _make_file(root / 'cargo-home-x86_64/registry/tokio-1.0.crate', age=OLD_TS, content=b'crate-bytes-2')
+    _backdate_tree(root / 'cargo-home-x86_64', age=OLD_TS)
+
+    _make_file(root / 'jit/old-kernel.cubin', age=OLD_TS, content=b'cubin')
+    _backdate_tree(root / 'jit', age=OLD_TS)
+
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_cargo', cluster['tmp'] / 'dk_cargo.json', [])
+    argv_log = cluster['tmp'] / 'ps_cargo_argvs.jsonl'
+    logged_ps = _make_fake_peerswarm(cluster['tmp'] / 'ps_cargo', cluster['db'], argv_log=argv_log)
+    monkeypatch.setenv('PEERSWARM_BIN', str(logged_ps))
+
+    # 1. Plan while unlocked: all 3 stores (cargo-home, cargo-home-x86_64, jit) are reclaimable.
+    bc_plan = cluster['tmp'] / 'cargo_flock_plan.json'
+    ec_p, rep_p = mh.run_multihost_gc(
+        cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+        cleanup_class='build-caches', no_kache=True, allow_busy=True, apply=False,
+        plan_out=bc_plan, now_utc=FIXED_NOW,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+        systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+    )
+    assert ec_p == 0, rep_p
+    assert {c['rel'] for c in rep_p['hosts'][0]['candidates']} == {'cargo-home', 'cargo-home-x86_64', 'jit'}
+
+    # 2. BETWEEN plan and apply, hold LOCK_EX on BOTH cargo-home/x86_64/.package-cache AND
+    #    cargo-home-x86_64/.package-cache from another process (not exposed in /proc).
+    lock_script = (
+        'import fcntl, os, pathlib, sys, time\n'
+        'fds = []\n'
+        'for p in sys.argv[2:]:\n'
+        '    fd = os.open(p, os.O_RDWR)\n'
+        '    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n'
+        '    fds.append(fd)\n'
+        'pathlib.Path(sys.argv[1]).write_text("locked")\n'
+        'time.sleep(120)\n'
+    )
+    ready = cluster['tmp'] / 'cargo_lock.ready'
+    p_lk = subprocess.Popen([sys.executable, '-c', lock_script, str(ready), str(ch_lock), str(chx_lock)])
+    try:
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not ready.exists():
+            assert p_lk.poll() is None
+            time.sleep(0.02)
+        assert ready.exists()
+
+        ec_a, rep_a = mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+            cleanup_class='build-caches', no_kache=True, allow_busy=True, apply=True,
+            actor='operator-ui', plan_in=bc_plan, now_utc=FIXED_NOW + dt.timedelta(minutes=2),
+            pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+            systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+        )
+        assert ec_a == 0, rep_a
+        assert not argv_log.exists()
+        # Both locked cargo-home stores KEPT with cargo_package_cache_locked and zero files deleted!
+        assert ch_crate.is_file() and ch_lock.is_file()
+        assert chx_crate.is_file() and chx_lock.is_file()
+        # Unrelated idle jit store WAS cleared cleanly!
+        assert (root / 'jit').is_dir() and list((root / 'jit').iterdir()) == []
+        assert [p.name for p in root.iterdir() if p.name.startswith('.gc-trash-')] == []
+        kept_bc = {k['rel']: k for k in rep_a['hosts'][0]['kept'] if k['kind'] == 'build_cache'}
+        assert 'cargo_package_cache_locked' in kept_bc['cargo-home']['reason_keys'], kept_bc['cargo-home']
+        assert 'cargo_package_cache_locked' in kept_bc['cargo-home-x86_64']['reason_keys'], kept_bc['cargo-home-x86_64']
+    finally:
+        p_lk.terminate()
+        p_lk.wait(timeout=5)
+
+    # 3. Mid-Phase-3 race: lock acquired AFTER Phase 3's initial _plan_host_build_caches pass succeeds,
+    #    right before Phase 3's per-candidate _acquire_cargo_package_cache_locks(hold=True) call!
+    bc_plan2 = cluster['tmp'] / 'cargo_flock_plan2.json'
+    ec_p2, rep_p2 = mh.run_multihost_gc(
+        cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+        cleanup_class='build-caches', no_kache=True, allow_busy=True, apply=False,
+        plan_out=bc_plan2, now_utc=FIXED_NOW,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+        systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+    )
+    assert ec_p2 == 0, rep_p2
+    assert {c['rel'] for c in rep_p2['hosts'][0]['candidates']} == {'cargo-home', 'cargo-home-x86_64'}
+
+    late_lock_fds: list[int] = []
+    orig_inspect = agent._inspect_build_cache_mount_atime
+
+    def lock_on_phase3_recheck(bc_dir: Path, *, st_dev: int | None = None):
+        if st_dev is not None and bc_dir.name == 'cargo-home' and not late_lock_fds:
+            lfd = os.open(ch_lock, os.O_RDWR)
+            fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            late_lock_fds.append(lfd)
+        return orig_inspect(bc_dir, st_dev=st_dev)
+
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(agent, '_inspect_build_cache_mount_atime', lock_on_phase3_recheck)
+            ec_a2, rep_a2 = mh.run_multihost_gc(
+                cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+                cleanup_class='build-caches', no_kache=True, allow_busy=True, apply=True,
+                actor='operator-ui', plan_in=bc_plan2, now_utc=FIXED_NOW + dt.timedelta(minutes=3),
+                pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+                systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+            )
+        assert ec_a2 == 0, rep_a2
+        assert ch_crate.is_file() and ch_lock.is_file()
+        assert (root / 'cargo-home-x86_64').is_dir() and list((root / 'cargo-home-x86_64').iterdir()) == []
+        assert [p.name for p in root.iterdir() if p.name.startswith('.gc-trash-')] == []
+        kept_bc2 = {k['rel']: k for k in rep_a2['hosts'][0]['kept'] if k['kind'] == 'build_cache'}
+        assert 'rechecked_cargo_package_cache_locked' in kept_bc2['cargo-home']['reason_keys'], kept_bc2['cargo-home']
+    finally:
+        for lfd in late_lock_fds:
+            os.close(lfd)
+
+    # 4. Symlink .package-cache MUST be refused via O_NOFOLLOW (fail closed, zero deletions).
+    outside_target = cluster['tmp'] / 'outside_lock_target'
+    outside_target.write_text('keep-me', encoding='utf-8')
+    (root / 'cargo-home/.package-cache').symlink_to(outside_target)
+    _backdate_tree(root / 'cargo-home', age=OLD_TS)
+    ec_ps, rep_ps = mh.run_multihost_gc(
+        cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+        cleanup_class='build-caches', no_kache=True, allow_busy=True, apply=False,
+        now_utc=FIXED_NOW, pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+        systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+    )
+    assert ec_ps == 0, rep_ps
+    assert rep_ps['hosts'][0]['candidates'] == []
+    kept_sym = {k['rel']: k for k in rep_ps['hosts'][0]['kept'] if k['kind'] == 'build_cache'}
+    assert 'refusing_symlink' in kept_sym['cargo-home']['reason_keys'], kept_sym['cargo-home']
+    assert outside_target.read_text(encoding='utf-8') == 'keep-me'
+
+
+def test_build_cache_atomic_rename_aside_preserves_inode_and_leaves_no_trash(relatime_cluster, monkeypatch):
+    """Review #1884 I1b/c/d + I2d: Clearing sccache/jit/export-cache/cargo-home* atomically moves
+    children into a sibling .gc-trash-* dir (holding Cargo .package-cache flocks until all children
+    are moved aside), deletes the detached trash dir via O_NOFOLLOW, preserves every store root
+    directory inode intact, leaves zero .gc-trash-* leftovers, and handles ENOENT/EXDEV cleanly
+    with zero leaked fds."""
+    cluster = relatime_cluster
+    root = cluster['raptor_cache']
+    monkeypatch.delenv('CACHE_GC_REQUIRED_LOCKS', raising=False)
+
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute(
+        "INSERT INTO resource_tickets (resources_json, exclusive, state, owner, task, command) "
+        "VALUES ('[\"build\"]', 1, 'held', 'codex', 'exclusive-atomic', 'cargo build')"
+    )
+    conn.commit()
+    conn.close()
+
+    _make_file(root / 'sccache/a/obj1.o', age=OLD_TS)
+    _make_file(root / 'jit/x86_64/triton/k1.cubin', age=OLD_TS)
+    _make_file(root / 'export-cache/v1/blob.bin', age=OLD_TS)
+    _make_file(root / 'cargo-home/x86_64/.package-cache', age=OLD_TS, content=b'')
+    _make_file(root / 'cargo-home/x86_64/registry/a.crate', age=OLD_TS)
+    _make_file(root / 'cargo-home-x86_64/.package-cache', age=OLD_TS, content=b'')
+    _make_file(root / 'cargo-home-x86_64/registry/b.crate', age=OLD_TS)
+    _make_file(root / 'cargo-home-x86_64/git/db.pack', age=OLD_TS)
+
+    stores = ('sccache', 'jit', 'export-cache', 'cargo-home', 'cargo-home-x86_64')
+    orig_inodes: dict[str, tuple[int, int]] = {}
+    for name in stores:
+        _backdate_tree(root / name, age=OLD_TS)
+        st = os.lstat(root / name)
+        orig_inodes[name] = (st.st_dev, st.st_ino)
+
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_atom', cluster['tmp'] / 'dk_atom.json', [])
+    bc_plan = cluster['tmp'] / 'atomic_bc_plan.json'
+    ec_p, rep_p = mh.run_multihost_gc(
+        cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+        cleanup_class='build-caches', no_kache=True, allow_busy=True, apply=False,
+        plan_out=bc_plan, now_utc=FIXED_NOW,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+        systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+    )
+    assert ec_p == 0, rep_p
+    assert {c['rel'] for c in rep_p['hosts'][0]['candidates']} == set(stores)
+
+    # Spy on os.rename and _clear_dir_fd to prove:
+    #  1) Cargo .package-cache flocks ARE held while sibling children are renamed out of cargo-home*,
+    #     and top-level .package-cache is moved LAST;
+    #  2) _clear_dir_fd runs ONLY on the detached .gc-trash-* inode (never the store root inode),
+    #     at a point when the store root is ALREADY empty and Cargo flocks have been released!
+    orig_rename = os.rename
+    orig_clear = agent._clear_dir_fd
+    rename_events: list[tuple[str, str]] = []
+    last_renamed_store: list[str] = []
+    cargo_lock_observed_held: set[str] = set()
+    cleared_trash_inodes: list[tuple[int, int]] = []
+    stores_empty_before_unlink: set[str] = set()
+    cargo_lock_released_by_ino: dict[tuple[int, int], bool] = {}
+
+    def _is_flock_held(path: Path) -> bool:
+        fd = os.open(path, os.O_RDWR)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return False
+            except BlockingIOError:
+                return True
+        finally:
+            os.close(fd)
+
+    def spy_rename(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+        if src_dir_fd is not None:
+            src_st = os.fstat(src_dir_fd)
+            src_key = (src_st.st_dev, src_st.st_ino)
+            for sname, sino in orig_inodes.items():
+                if src_key == sino:
+                    rename_events.append((sname, str(src)))
+                    last_renamed_store[:] = [sname]
+                    if sname == 'cargo-home' and str(src) == 'x86_64':
+                        if _is_flock_held(root / 'cargo-home/x86_64/.package-cache'):
+                            cargo_lock_observed_held.add('cargo-home')
+                    elif sname == 'cargo-home-x86_64' and str(src) != '.package-cache':
+                        if _is_flock_held(root / 'cargo-home-x86_64/.package-cache'):
+                            cargo_lock_observed_held.add('cargo-home-x86_64')
+                    break
+        return orig_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    def spy_clear(dir_fd: int, me: int, *, expected_dev: int | None = None) -> None:
+        st = os.fstat(dir_fd)
+        key = (st.st_dev, st.st_ino)
+        assert key not in orig_inodes.values(), 'build_cache clear must unlink detached .gc-trash-*, not store root!'
+        cleared_trash_inodes.append(key)
+        # Check ONLY the store currently being cleared (avoid touching atime on not-yet-cleared sibling stores!).
+        if last_renamed_store:
+            cur_store = last_renamed_store[0]
+            if list((root / cur_store).iterdir()) == []:
+                stores_empty_before_unlink.add(cur_store)
+        # If this trash dir holds a moved .package-cache, verify the flock was released before unlink!
+        for lock_rel in ('.package-cache', 'x86_64/.package-cache'):
+            try:
+                lfd = os.open(lock_rel, os.O_RDWR, dir_fd=dir_fd)
+            except OSError:
+                continue
+            try:
+                lst = os.fstat(lfd)
+                lkey = (lst.st_dev, lst.st_ino)
+                if lkey not in cargo_lock_released_by_ino:
+                    try:
+                        fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        cargo_lock_released_by_ino[lkey] = True
+                    except BlockingIOError:
+                        cargo_lock_released_by_ino[lkey] = False
+            finally:
+                os.close(lfd)
+        return orig_clear(dir_fd, me, expected_dev=expected_dev)
+
+    fds_before = len(os.listdir('/proc/self/fd'))
+    with monkeypatch.context() as mp:
+        mp.setattr(os, 'rename', spy_rename)
+        mp.setattr(agent, '_clear_dir_fd', spy_clear)
+        mp.setattr(agent, '_DEFAULT_CLEAR_DIR_FD', spy_clear)
+        ec_a, rep_a = mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+            cleanup_class='build-caches', no_kache=True, allow_busy=True, apply=True,
+            actor='operator-ui', plan_in=bc_plan, now_utc=FIXED_NOW + dt.timedelta(minutes=2),
+            pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+            systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+        )
+    fds_after = len(os.listdir('/proc/self/fd'))
+    assert ec_a == 0, rep_a
+    assert rep_a['totals']['removed_build_caches'] == len(stores)
+    assert fds_after == fds_before, f'leaked open fds: {fds_before} -> {fds_after}'
+
+    # Every store root directory STILL exists with exact same inode and is completely empty!
+    for name in stores:
+        p = root / name
+        assert p.is_dir() and not p.is_symlink()
+        st = os.lstat(p)
+        assert (st.st_dev, st.st_ino) == orig_inodes[name], f'{name} root inode changed!'
+        assert list(p.iterdir()) == [], f'{name} not empty!'
+    # Zero .gc-trash-* leftovers anywhere under cache_root!
+    assert [p.name for p in root.iterdir() if p.name.startswith('.gc-trash-')] == []
+    # Verified atomic rename-aside & flock invariants!
+    assert len(cleared_trash_inodes) >= len(stores)
+    assert stores_empty_before_unlink == set(stores)
+    assert cargo_lock_observed_held == {'cargo-home', 'cargo-home-x86_64'}
+    chx_renames = [child for sname, child in rename_events if sname == 'cargo-home-x86_64']
+    assert chx_renames[-1] == '.package-cache', f'.package-cache must be renamed last: {chx_renames}'
+    assert len(cargo_lock_released_by_ino) == 2 and all(cargo_lock_released_by_ino.values())
+
+    # Verify concurrent ENOENT during rename succeeds cleanly without leaking fds or .gc-trash-*.
+    _make_file(root / 'jit/vanishing.bin', age=OLD_TS)
+    _make_file(root / 'jit/still_here.bin', age=OLD_TS)
+    _backdate_tree(root / 'jit', age=OLD_TS)
+    jit_ino = os.lstat(root / 'jit')
+
+    def rename_with_enoent(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+        if str(src) == 'vanishing.bin' and src_dir_fd is not None:
+            os.unlink(src, dir_fd=src_dir_fd)
+            raise FileNotFoundError(errno.ENOENT, 'No such file or directory', str(src))
+        return orig_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    fds_before_enoent = len(os.listdir('/proc/self/fd'))
+    r_fd = os.open(root, agent._ROOT_OPEN_FLAGS)
+    j_fd = agent._open_dir_nofollow(r_fd, 'jit', context='build_cache', noatime=True)
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(os, 'rename', rename_with_enoent)
+            agent._clear_build_cache_dir_atomic(
+                r_fd, os.fstat(r_fd), j_fd, os.fstat(j_fd), 'jit', os.getuid(),
+            )
+    finally:
+        os.close(j_fd)
+        os.close(r_fd)
+    assert len(os.listdir('/proc/self/fd')) == fds_before_enoent
+    assert list((root / 'jit').iterdir()) == []
+    assert (os.lstat(root / 'jit').st_dev, os.lstat(root / 'jit').st_ino) == (jit_ino.st_dev, jit_ino.st_ino)
+    assert [p.name for p in root.iterdir() if p.name.startswith('.gc-trash-')] == []
+
+    # Verify EXDEV mid-rename cleans up partial .gc-trash-*, leaks ZERO fds, and reports error cleanly!
+    _make_file(root / 'sccache/a_dir/x.o', age=OLD_TS)
+    _make_file(root / 'sccache/b_dir/y.o', age=OLD_TS)
+    _backdate_tree(root / 'sccache', age=OLD_TS)
+    exdev_plan = cluster['tmp'] / 'exdev_plan.json'
+    ec_ep, _ = mh.run_multihost_gc(
+        cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+        cleanup_class='build-caches', no_kache=True, allow_busy=True, apply=False,
+        plan_out=exdev_plan, now_utc=FIXED_NOW,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+        systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+    )
+    assert ec_ep == 0
+
+    def rename_exdev_on_b(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+        if str(src) == 'b_dir' and src_dir_fd is not None:
+            raise OSError(errno.EXDEV, 'Invalid cross-device link')
+        return orig_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    fds_before_exdev = len(os.listdir('/proc/self/fd'))
+    with monkeypatch.context() as mp:
+        mp.setattr(os, 'rename', rename_exdev_on_b)
+        ec_ea, rep_ea = mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+            cleanup_class='build-caches', no_kache=True, allow_busy=True, apply=True,
+            actor='operator-ui', plan_in=exdev_plan, now_utc=FIXED_NOW + dt.timedelta(minutes=4),
+            pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+            systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+        )
+    assert len(os.listdir('/proc/self/fd')) == fds_before_exdev
+    assert ec_ea == 1, rep_ea
+    assert rep_ea['hosts'][0]['status'] == 'partial_error'
+    assert any('cross-device' in e.lower() for e in rep_ea['hosts'][0]['errors']), rep_ea['hosts'][0]['errors']
+    assert [p.name for p in root.iterdir() if p.name.startswith('.gc-trash-')] == []
+    st_sc = os.lstat(root / 'sccache')
+    assert (st_sc.st_dev, st_sc.st_ino) == orig_inodes['sccache']
+    assert (root / 'sccache/b_dir/y.o').is_file()
