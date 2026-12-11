@@ -2,7 +2,8 @@
 //! contract and solve serving admits, over forecast budgets in place of the live
 //! pre-weight samples.
 use crate::families::qwen4::Qwen4Config;
-use crate::placement::families::qwen4::moe_plan::{Model, MountMode, ProgramKit, QwenMoe, Shape, DECODE_ROWS};
+use crate::families::qwen4::moe_fp8::Publication;
+use crate::placement::families::qwen4::moe_plan::{Exl3Experts, Model, MountMode, ProgramKit, QwenMoe, Shape, DECODE_ROWS};
 use crate::placement::planner::{Baseline, Budget, Device, Domain, Location};
 use crate::placement::{AttentionPlacement, Onboard};
 use crate::plan::layout::qwen as qwen_layout;
@@ -172,7 +173,7 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
     let model = match Model::open(&input.checkpoint().snapshot) {
         Ok(model) => model,
         Err(error) => return refused(report, format!("Qwen4 MoE checkpoint inventory refused: {error:#}"),
-            "Serve the complete official Qwen4-35B-A3B-FP8 publication."),
+            "Serve the complete official Qwen4-35B-A3B-FP8 publication or an MC EXL3 quant at CORE_VIEW=original."),
     };
     let (total, available) = match crate::plan::layout::planner_host_memory(opts.host_memory,
         crate::plan::layout::HostMemorySample::Raw) {
@@ -292,6 +293,14 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
         }).collect::<anyhow::Result<Vec<_>>>()?;
         let recipe = QwenMoe::new(&model, &shape, budgets, &expert, &core, code, opts.bf16_target_head)?
             .with_encoders(encoders.clone());
+        // MC quants: the routed experts are the shared EXL3 executor's owners from the
+        // exl3-qwen4moe package installed beside the selected PROGRAMS.json (#610).
+        let recipe = match model.publication() {
+            Publication::Fp8 => recipe,
+            Publication::Exl3 => recipe.with_exl3_experts(Exl3Experts::read(input.expert_catalog()?,
+                opts.workspace_manifest.as_deref(), cfg.layers, gpus, shape.prefill_rows.max(shape.decode_rows),
+                opts.fitq_prefill)?)?,
+        };
         let recipe = match &drafter_config {
             Some(config) => {
                 let sequences = usize::try_from(shape.sequences)?;

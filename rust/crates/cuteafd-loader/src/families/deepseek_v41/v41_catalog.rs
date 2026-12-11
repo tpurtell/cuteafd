@@ -1168,6 +1168,10 @@ fn read_expert_catalog_with_checkpoint(snapshot: &Path, config: &serde_json::Val
     if crate::families::ling3::Ling3Config::detect(config) {
         return read_ling3_expert_catalog(snapshot, checkpoint);
     }
+    // Before the V4.1 `text_config` fallback: Qwen4-35B-A3B nests its text config too.
+    if config.get("model_type").and_then(serde_json::Value::as_str) == Some("qwen4_moe") {
+        return read_qwen4_moe_expert_catalog(snapshot, config, checkpoint);
+    }
     if config.get("text_config").is_some() {
         return read_official_v41_catalog(snapshot);
     }
@@ -1497,6 +1501,35 @@ fn read_qwen4_expert_catalog(snapshot: &Path, config: &serde_json::Value,
     }
     anyhow::bail!("Qwen BF16 routed experts are fused [512, ...] tensors with no expert package: serve the \
         FP8 (Qwen/Qwen3.8-Flash-Next-FP8) or EXL3 (wrldsuksgo2mars/Qwen3.8-Flash-Next-EXL3-K4.25-*) release")
+}
+
+/// Qwen4-35B-A3B (qwen4_moe) MC quants' routed experts (#610): 40 layers of 256 per-expert
+/// EXL3 projections (`model.language_model.layers.{L}.mlp.experts.{E}.{gate,up,down}_proj`),
+/// uniform K4 MCG or MUL1 (`qwen4moe:exl3-k45[-mul1]`) or FITQ (`qwen4moe:exl3-k46-fitq`).
+/// The native MTP layer's experts are not a routed owner. The official FP8 release's
+/// experts are the unit-major `qwen4moe:fp8` sets (`moe_experts::mount::ExpertSources`).
+fn read_qwen4_moe_expert_catalog(snapshot: &Path, config: &serde_json::Value,
+    checkpoint: Option<&crate::plan::Checkpoint>) -> Result<OfficialV41Catalog> {
+    let cfg = crate::families::qwen4::Qwen4Config::from_moe_hf(config)?;
+    let shape = RoutedExpertShape {
+        layers: cfg.layers,
+        first_layer: 0,
+        experts: cfg.experts,
+        topk: cfg.topk,
+        hidden: cfg.hidden,
+        intermediate: cfg.moe_intermediate,
+        draft_stages: 0,
+        draft_experts: 0,
+        activation: cuteafd_core::ExpertActivation::SiluUnclamped,
+    };
+    match config["quantization_config"]["quant_method"].as_str() {
+        // The decoder tiers follow the stored widths: k45 for MCG/MUL1, k46 for FITQ.
+        Some("exl3") => exl3_catalog_or_read(snapshot, shape, &[4, 5], checkpoint),
+        Some("fp8") => anyhow::bail!("Qwen4 MoE FP8 routed experts are the unit-major qwen4moe:fp8 sets \
+            (ExpertSources), not an expert catalog"),
+        other => anyhow::bail!("Qwen4 MoE routed experts stored as {other:?} have no expert package: serve the \
+            official FP8 release or an MC EXL3 quant (wrldsuksgo2mars/Qwen4-35B-A3B-*-K4-MC)"),
+    }
 }
 
 /// Mistral Large 4 routed experts in consolidated naming

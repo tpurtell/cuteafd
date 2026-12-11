@@ -1248,11 +1248,17 @@ pub fn exl3_manifest(compact: &Value, projections: &[(String, usize, usize, usiz
     let storage: serde_json::Map<String, Value> = projections
         .iter()
         .map(|(name, bits, k, n)| {
-            (name.clone(), json!({"quant_format": "exl3", "bits_per_weight": bits, "stored_tensors": {
+            let mut entry = json!({"quant_format": "exl3", "bits_per_weight": bits, "stored_tensors": {
                 format!("{name}.trellis"): {"torch_dtype": "int16", "shape": [k / 16, n / 16, 16 * bits]},
                 format!("{name}.suh"): {"torch_dtype": "float16", "shape": [k]},
                 format!("{name}.svh"): {"torch_dtype": "float16", "shape": [n]},
-                format!("{name}.{marker}"): {"torch_dtype": "int32", "shape": []}}}))
+                format!("{name}.{marker}"): {"torch_dtype": "int32", "shape": []}}});
+            // FITQ entries name their width's code and store the per-output row scale.
+            if marker == "fitq" {
+                entry["codebook"] = json!(crate::Exl3Codebook::Fitq.native_name(*bits));
+                entry["stored_tensors"][format!("{name}.fitq_srow")] = json!({"torch_dtype": "float16", "shape": [n]});
+            }
+            (name.clone(), entry)
         })
         .collect();
     manifest["tensor_storage"] = Value::Object(storage);
@@ -2241,9 +2247,9 @@ pub fn write_mc_snapshot_with_mtp(dir: &Path, config: &Value, tensors: &[Tensor]
     for name in shared_names { h.update(format!("{name}\0{shard}\n")); }
     let shared_digest = format!("{:x}", h.finalize());
     let mut variants = Vec::new();
-    let mul1 = config.get("quantization_config")
+    let codebook = config.get("quantization_config")
         .and_then(|q| q.get("codebook"))
-        .and_then(Value::as_str) == Some("mul1");
+        .and_then(Value::as_str).unwrap_or("mcg");
     for (view, bits, suffix) in [("original", 16, ""), ("k6-compact", 6, ".k6"), ("k8-compact", 8, ".k8")] {
         let index_name = format!("model{suffix}.safetensors.index.json");
         let config_name = format!("config{suffix}.json");
@@ -2254,8 +2260,8 @@ pub fn write_mc_snapshot_with_mtp(dir: &Path, config: &Value, tensors: &[Tensor]
             let stem = name.strip_suffix(".weight").unwrap_or(name);
             let target_bits = if mtp.contains_key(name) { 4 } else { bits };
             let generated = if bits == 16 { vec![t(name, "BF16", shape)] }
-                else if mul1 { exl3_mul1(&format!("{stem}{suffix}"), shape[0].next_multiple_of(128), shape[1], target_bits) }
-                else { exl3(&format!("{stem}{suffix}"), shape[0].next_multiple_of(128), shape[1], target_bits) };
+                else { exl3_codebook(&format!("{stem}{suffix}"), shape[0].next_multiple_of(128), shape[1], target_bits,
+                    codebook) };
             for mut tensor in generated {
                 // Views select the canonical module names but use private shards
                 // for alternate payloads that share tensor names.
@@ -2692,6 +2698,193 @@ mod template_measurements {
             eprintln!("complete-header-fixture {name}: initial={generated:?} clone={cloned:?} open={open:?} plan={plan:?}");
             std::fs::write(first.path().join("config.json"), "changed").unwrap();
             assert!(serde_json::from_slice::<Value>(&std::fs::read(second.path().join("config.json")).unwrap()).is_ok());
+        }
+    }
+}
+
+/// The official Qwen4-35B-A3B `config.json` (7e689cc8) with an MC EXL3 declaration in place
+/// of its FP8 `quantization_config`, as MCQ writes the original view (`codebook`: mcg, mul1
+/// or fitq). The BF16 source and FP8 configs are identical apart from that section.
+pub fn qwen4_moe_mc_config(codebook: &str) -> Value {
+    let mut config: Value = serde_json::from_str(include_str!("../../tests/fixtures/qwen4_moe_text_config.json"))
+        .expect("qwen4_moe text config fixture");
+    let excerpt: Value = serde_json::from_str(include_str!("../../tests/fixtures/qwen4_moe_fp8_first_expert.json"))
+        .expect("qwen4_moe FP8 excerpt fixture");
+    config["vision_config"] = excerpt["vision_config"].clone();
+    let mut declaration = json!({"quant_method": "exl3", "format": "exl3", "checkpoint_format": "exl3", "bits": 4,
+        "codebook": codebook});
+    if let Some(multiplier) = match codebook { "mul1" => Some(0x83DC_D12Du64), _ => None } {
+        declaration["codebook_multiplier"] = json!(multiplier);
+    }
+    config["quantization_config"] = declaration;
+    config
+}
+
+/// One EXL3 projection `[n, k]` at `bits` in `codebook` (mcg, mul1 or fitq: FITQ's
+/// `.fitq` marker plus its `fitq_srow` F16 `[n]` row scale).
+pub fn exl3_codebook(name: &str, n: usize, k: usize, bits: usize, codebook: &str) -> Vec<Tensor> {
+    match codebook {
+        "mcg" => exl3(name, n, k, bits),
+        "mul1" => exl3_mul1(name, n, k, bits),
+        "fitq" => vec![
+            t(format!("{name}.trellis"), "I16", &[k / 16, n / 16, 16 * bits]),
+            t(format!("{name}.suh"), "F16", &[k]),
+            t(format!("{name}.svh"), "F16", &[n]),
+            t(format!("{name}.fitq_srow"), "F16", &[n]),
+            t(format!("{name}.fitq"), "I32", &[]),
+        ],
+        other => panic!("unknown EXL3 codebook {other}"),
+    }
+}
+
+/// A complete synthetic MC checkpoint of Qwen4-35B-A3B in the #607 contract (section 5):
+/// every tensor of the official publication at its exact header, with the routed experts
+/// (target and MTP) as per-expert uniform K4 EXL3 in `codebook`, the PLE table as 128
+/// unscaled E4M3 shards plus one BF16 scale, and three core views (BF16 original, K6/K8
+/// trellis over the keep-list). Headers only: payloads are sparse holes.
+pub fn write_qwen4_moe_mc_snapshot(dir: &Path, codebook: &'static str) {
+    header_templates::snapshot(dir, &format!("qwen4-moe-mc-{codebook}-v1"), |dir| {
+        write_qwen4_moe_mc_snapshot_uncached(dir, codebook)
+    });
+}
+
+fn write_qwen4_moe_mc_snapshot_uncached(dir: &Path, codebook: &str) {
+    use crate::families::qwen4::{Qwen4Attention, Qwen4Config};
+    let config = qwen4_moe_mc_config(codebook);
+    let cfg = Qwen4Config::from_moe_hf(&config).expect("qwen4_moe geometry");
+    let (h, i, hc, shared) = (cfg.hidden, cfg.moe_intermediate, cfg.hc_width(), cfg.shared_intermediate);
+    let mut tensors = vec![t("lm_head.weight", "BF16", &[cfg.vocab_size, h]),
+        t("model.language_model.embed_tokens.weight", "BF16", &[cfg.vocab_size, h])];
+    let mut core = std::collections::BTreeMap::new();
+    let mixer = |tensors: &mut Vec<Tensor>, root: &str, inject: bool| {
+        tensors.push(t(format!("{root}.hc_norm.weight"), "BF16", &[hc]));
+        tensors.push(t(format!("{root}.input_mix_weight_down.weight"), "BF16", &[cfg.hc_lowrank, hc]));
+        tensors.push(t(format!("{root}.input_mix_weight_up.weight"), "BF16", &[hc, cfg.hc_lowrank]));
+        if inject { tensors.push(t(format!("{root}.block_inject_weight.weight"), "BF16", &[cfg.hc_count, hc])); }
+    };
+    for (root, count) in [("model.language_model", cfg.layers), ("mtp", cfg.mtp_layers)] {
+        mixer(&mut tensors, &format!("{root}.hyper_connection_mixer"), false);
+        for layer in 0..count {
+            let stem = format!("{root}.layers.{layer}");
+            let mut dense = vec![(format!("{stem}.mlp.gate.weight"), vec![cfg.experts, h]),
+                (format!("{stem}.mlp.shared_expert.gate_proj.weight"), vec![shared, h]),
+                (format!("{stem}.mlp.shared_expert.up_proj.weight"), vec![shared, h]),
+                (format!("{stem}.mlp.shared_expert.down_proj.weight"), vec![h, shared]),
+                (format!("{stem}.mlp.shared_expert_gate.weight"), vec![1, h])];
+            for site in ["attn_hyper_connection", "mlp_hyper_connection"] { mixer(&mut tensors, &format!("{stem}.{site}"), true); }
+            if root == "mtp" || cfg.attention[layer] == Qwen4Attention::Full {
+                let (q, kv) = (cfg.heads * cfg.head_dim, cfg.kv_heads * cfg.head_dim);
+                let a = format!("{stem}.self_attn");
+                dense.extend([(format!("{a}.q_proj.weight"), vec![2 * q, h]), (format!("{a}.k_proj.weight"), vec![kv, h]),
+                    (format!("{a}.v_proj.weight"), vec![kv, h]), (format!("{a}.o_proj.weight"), vec![h, q]),
+                    (format!("{a}.q_norm.weight"), vec![cfg.head_dim]), (format!("{a}.k_norm.weight"), vec![cfg.head_dim]),
+                    (format!("{a}.indexer.index_qk_proj.weight"), vec![(cfg.index_heads + 1) * cfg.index_head_dim, h]),
+                    (format!("{a}.indexer.k_layernorm.weight"), vec![cfg.index_head_dim]),
+                    (format!("{a}.indexer.q_layernorm.weight"), vec![cfg.index_head_dim])]);
+            } else {
+                let a = format!("{stem}.linear_attn");
+                let (v, c, out) = (cfg.gdn_value_heads, cfg.gdn_conv_width(), cfg.gdn_value_width());
+                dense.extend([(format!("{a}.A_log"), vec![v]), (format!("{a}.dt_bias"), vec![v]),
+                    (format!("{a}.conv1d.weight"), vec![c, 1, cfg.conv_kernel]), (format!("{a}.in_proj_a.weight"), vec![v, h]),
+                    (format!("{a}.in_proj_b.weight"), vec![v, h]), (format!("{a}.in_proj_qkv.weight"), vec![c, h]),
+                    (format!("{a}.in_proj_z.weight"), vec![out, h]), (format!("{a}.norm.weight"), vec![cfg.gdn_head_dim]),
+                    (format!("{a}.out_proj.weight"), vec![h, out])]);
+            }
+            for (name, shape) in dense {
+                let stem = name.strip_suffix(".weight").unwrap_or(&name);
+                if root != "mtp" && crate::families::qwen4::core::compact_core_shape(&cfg, stem).is_some() {
+                    core.insert(name.clone(), shape.clone());
+                }
+                tensors.push(t(name, "BF16", &shape));
+            }
+            for expert in 0..cfg.experts {
+                for (proj, n, k) in [("gate", i, h), ("up", i, h), ("down", h, i)] {
+                    tensors.extend(exl3_codebook(&format!("{stem}.mlp.experts.{expert}.{proj}_proj"), n, k, 4, codebook));
+                }
+            }
+        }
+    }
+    core.insert("lm_head.weight".into(), vec![cfg.vocab_size, h]);
+    for (name, shape) in [("fc_embedding.weight", vec![h, h]), ("fc_hidden.weight", vec![h, h]),
+        ("pre_fc_norm_embedding.weight", vec![h]), ("pre_fc_norm_hidden.weight", vec![hc])] {
+        tensors.push(t(format!("mtp.{name}"), "BF16", &shape));
+    }
+    let ple = format!("model.language_model.layers.{}.ple", cfg.ple_layers[0]);
+    for (name, shape) in [("conv1d.weight", vec![hc, 1, cfg.ple_conv]), ("key_proj.weight", vec![hc, h]),
+        ("norm_key.weight", vec![hc]), ("norm_query.weight", vec![hc]), ("norm_conv.weight", vec![hc]),
+        ("value_proj.weight", vec![h, h])] {
+        tensors.push(t(format!("{ple}.{name}"), "BF16", &shape));
+    }
+    for (name, size) in [("layer_multipliers", cfg.ngram_size), ("ngram_heads_offsets", cfg.ple_rows()),
+        ("ngram_heads_vocab_sizes", cfg.ple_rows())] {
+        tensors.push(t(format!("{ple}.ple_embedding.{name}"), "I64", &[size]));
+    }
+    let rows = (crate::families::qwen4::NgramHasher::from_config(cfg.vocab_size, 10_000_000, cfg.ngram_size,
+        cfg.heads_per_ngram, 0, 1234, cfg.eos).rows() as usize).next_multiple_of(512);
+    for shard in 0..128 {
+        tensors.push(t(format!("{ple}.ple_embedding.ngram_embedding.shard_{shard}.weight"), "F8_E4M3",
+            &[rows / 128, cfg.ple_dim / cfg.ple_rows()]));
+    }
+    tensors.push(t(format!("{ple}.ple_embedding.ngram_embedding.weight_scale"), "BF16", &[1]));
+    for (name, shape) in [("patch_embed.proj.weight", vec![1152, 3, 2, 16, 16]), ("patch_embed.proj.bias", vec![1152]),
+        ("pos_embed.weight", vec![2304, 1152]), ("merger.norm.weight", vec![1152]), ("merger.norm.bias", vec![1152]),
+        ("merger.linear_fc1.weight", vec![4608, 4608]), ("merger.linear_fc1.bias", vec![4608]),
+        ("merger.linear_fc2.weight", vec![h, 4608]), ("merger.linear_fc2.bias", vec![h])] {
+        tensors.push(t(format!("model.visual.{name}"), "BF16", &shape));
+    }
+    for block in 0..27 {
+        let root = format!("model.visual.blocks.{block}");
+        for (proj, n, k) in [("attn.qkv", 3456, 1152), ("attn.proj", 1152, 1152), ("mlp.linear_fc1", 4304, 1152),
+            ("mlp.linear_fc2", 1152, 4304)] {
+            tensors.push(t(format!("{root}.{proj}.weight"), "BF16", &[n, k]));
+            tensors.push(t(format!("{root}.{proj}.bias"), "BF16", &[n]));
+        }
+        for norm in ["norm1", "norm2"] {
+            tensors.push(t(format!("{root}.{norm}.weight"), "BF16", &[1152]));
+            tensors.push(t(format!("{root}.{norm}.bias"), "BF16", &[1152]));
+        }
+    }
+    write_mc_snapshot(dir, &config, &tensors, &core);
+    // The manifest's codebook declaration (#607 contract 5.1): MCG/MUL1 name their multiplier,
+    // FITQ requires its feature and declares none.
+    let path = dir.join(super::checkpoint::mc::MC_MANIFEST);
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    match codebook {
+        "fitq" => manifest["required_features"] = json!([super::checkpoint::mc::FITQ_FEATURE]),
+        "mcg" => manifest["exl3_codebook"] = json!({"name": "mcg", "multiplier": 0xCBAC_1FEDu64}),
+        _ => manifest["exl3_codebook"] = json!({"name": "mul1", "multiplier": 0x83DC_D12Du64}),
+    }
+    fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+}
+
+/// The installed `exl3-qwen4moe-k45[-mul1]` / `-k46-fitq` RTX packages beside `manifest`
+/// (PROGRAMS.json): `rtx-tp1` (I512) and `rtx-tp2` (I256) BF16-input FP32-sum exports at every
+/// capacity, plus FITQ's `m<capacity>-a8` prefill siblings above the decode capacities.
+pub fn install_qwen4_moe_exl3_rtx_package(manifest: &Path, codebook: &str) {
+    let (package, bits) = match codebook {
+        "fitq" => ("exl3-qwen4moe-k46-fitq", [4, 6]),
+        "mul1" => ("exl3-qwen4moe-k45-mul1", [4, 5]),
+        _ => ("exl3-qwen4moe-k45", [4, 5]),
+    };
+    for (tp, intermediate) in [(1u64, 512u64), (2, 256)] {
+        let root = manifest.parent().unwrap().join(format!("exl3/{package}/rtx-tp{tp}"));
+        for capacity in crate::placement::inventory::exl3_capacities(4096) {
+            let mut exports = vec![(format!("m{capacity}"), None)];
+            if codebook == "fitq" && capacity > u64::from(super::fitq_prefill::ROUTED_DECODE_ROWS) {
+                exports.push((format!("m{capacity}-a8"), Some("a8")));
+            }
+            for (directory, activations) in exports {
+                let path = root.join(directory);
+                fs::create_dir_all(&path).unwrap();
+                let mut value = json!({"capacity": capacity, "hidden": 2048, "experts": 256,
+                    "intermediate": intermediate, "top_k": 8, "bits": bits, "output_dtype": "fp32",
+                    "trellis_lut": {"bytes": 32}, "buffers": {"scratch": {"allocation": "scratch", "dtype": "f32",
+                        "bytes": capacity * intermediate * if activations.is_some() { 3 } else { 2 },
+                        "zero_on_create": false}}});
+                if codebook != "mcg" { value["codebook"] = json!(codebook); }
+                if let Some(activations) = activations { value["activations"] = json!(activations); }
+                fs::write(path.join("v41_exl3.json"), serde_json::to_vec(&value).unwrap()).unwrap();
+            }
         }
     }
 }
