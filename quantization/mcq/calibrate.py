@@ -473,11 +473,15 @@ def ordered_streams(function, items, device, *, workers=FORWARD_WORKERS):
     pending = deque()
     with ThreadPoolExecutor(workers, thread_name_prefix="mcq-forward") as pool:
         try:
-            for item in items:
+            for index, item in enumerate(items):
                 ready = torch.cuda.Event()
                 ready.record(caller)
                 pending.append(pool.submit(run, item, ready))
                 del item
+                if index == 0:
+                    # The first record alone: PyTorch's lazy one-time loads (the CUDA linalg library) are
+                    # not thread-safe, so they happen before a second forward starts.
+                    pending[0].result()
                 if len(pending) > workers:
                     yield _collect(pending.popleft(), caller)
             while pending:

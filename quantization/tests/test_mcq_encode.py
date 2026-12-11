@@ -249,6 +249,22 @@ def test_ordered_streams_keeps_item_order_and_runs_two_at_once():
     assert peak[0] == (2 if device != "cpu" else 1)
 
 
+def test_ordered_streams_runs_the_first_record_alone():
+    """PyTorch loads libraries such as CUDA linalg lazily, and that is not thread-safe: the first forward
+    finishes before the second starts."""
+    if not torch.cuda.is_available():
+        pytest.skip("the threaded path needs CUDA")
+    events = []
+
+    def forward(x):
+        events.append(("start", int(x[0])))
+        time.sleep(0.02)
+        events.append(("end", int(x[0])))
+        return x
+    list(calibrate.ordered_streams(forward, (torch.full((4,), float(i), device="cuda") for i in range(4)), "cuda:0"))
+    assert events[:2] == [("start", 0), ("end", 0)]
+
+
 def test_ordered_streams_surfaces_a_worker_error():
     if not torch.cuda.is_available():
         pytest.skip("the threaded path needs CUDA")
