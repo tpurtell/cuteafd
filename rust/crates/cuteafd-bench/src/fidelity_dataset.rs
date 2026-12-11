@@ -913,7 +913,7 @@ fn qwen4_moe_has_legacy_pilot(value: &Value) -> bool {
 const QWEN4_HOSTED_SCHEMA: &str = "cuteafd.qwen4_moe.hosted-own-text/1";
 const QWEN4_HOSTED_FIELDS: &[&str] = &[
     "generation_identity_schema", "generation_route", "hosted_policy_sha256",
-    "hosted_adapter_sha256", "hosted_reconstruction", "hosted_model",
+    "hosted_adapter_sha256", "hosted_reconstruction", "hosted_usage_matching", "hosted_model",
     "hosted_provider", "hosted_response_model", "hosted_revision", "hosted_precision",
 ];
 const QWEN4_HOSTED_RECEIPTS: &[&str] = &[
@@ -928,6 +928,9 @@ fn qwen4_hosted_generation_sources(source: &Value, gates: &Value) -> bool {
         && gates["generation_identity_schema"] == QWEN4_HOSTED_SCHEMA
         && gates["generation_route"] == "openrouter-visible-text-native-local-render"
         && gates["hosted_reconstruction"] == "local-visible-text-only"
+        && matches!(gates["hosted_usage_matching"].as_str(),
+            Some("exact-local-prompt-completion-visible-reasoning"
+                | "exact-local-prompt-completion-visible-reasoning-or-structural-length-reasoning-prefix"))
         && gates["hosted_precision"] == "unknown" && gates["hosted_revision"] == "unknown"
         && ["hosted_policy_sha256", "hosted_adapter_sha256", "hosted_policy_file_sha256", "hosted_receipts_sha256"]
             .iter().all(|k| sha256(&gates[*k]))
@@ -952,7 +955,8 @@ fn qwen4_generation_panel_matches(source: &Value, panel: &Value) -> bool {
                 "evidence":{
                     "hosted_policy_sha256":arm["hosted_policy_sha256"],
                     "hosted_model":arm["hosted_model"],"hosted_provider":arm["hosted_provider"],
-                    "hosted_response_model":arm["hosted_response_model"]}})
+                    "hosted_response_model":arm["hosted_response_model"],
+                    "hosted_usage_matching":arm["hosted_usage_matching"]}})
             && arm["text_source"] == "api" && arm["endpoint"] == "https://openrouter.ai/api/v1/chat/completions"
             && arm["model_id"] == arm["hosted_model"] && arm["wire_order"] == "request"
             && QWEN4_HOSTED_FIELDS.iter().all(|k| source.get(*k).is_some() && source[*k] == arm[*k])
@@ -1271,6 +1275,7 @@ mod tests {
             "hosted_policy_sha256":"a".repeat(64), "hosted_adapter_sha256":"b".repeat(64),
             "hosted_policy_file_sha256":"c".repeat(64), "hosted_receipts_sha256":"d".repeat(64),
             "hosted_reconstruction":"local-visible-text-only", "hosted_model":"fixture/model",
+            "hosted_usage_matching":"exact-local-prompt-completion-visible-reasoning",
             "hosted_provider":"Fixture", "hosted_response_model":"fixture/response",
             "hosted_revision":"unknown", "hosted_precision":"unknown",
             "hosted_receipt_count":53, "hosted_used_count":53
@@ -1290,8 +1295,14 @@ mod tests {
                 "source_kind":"official_api","relationship":"hosted_same_model_unverified_revision_precision",
                 "evidence":{"hosted_policy_sha256":arm["hosted_policy_sha256"],
                     "hosted_model":arm["hosted_model"],"hosted_provider":arm["hosted_provider"],
-                    "hosted_response_model":arm["hosted_response_model"]}}});
+                    "hosted_response_model":arm["hosted_response_model"],
+                    "hosted_usage_matching":arm["hosted_usage_matching"]}}});
         assert!(super::qwen4_generation_panel_matches(&hosted,&panel));
+        let mut length = hosted.clone();
+        length["hosted_usage_matching"] = json!("exact-local-prompt-completion-visible-reasoning-or-structural-length-reasoning-prefix");
+        assert!(super::qwen4_moe_generation_identity_sources(&length,&length));
+        assert!(!super::qwen4_moe_generation_identity_sources(&hosted,&length));
+        assert!(!super::qwen4_generation_panel_matches(&length,&panel));
         for (field, value) in [
             ("hosted_receipts_sha256",serde_json::json!("z".repeat(64))),
             ("hosted_precision",serde_json::json!("bfloat16")),
@@ -1300,6 +1311,7 @@ mod tests {
             ("generation_dtype",serde_json::json!("float32")),
             ("hosted_used_count",serde_json::json!(54)),
             ("hosted_provider",serde_json::json!("")),
+            ("hosted_usage_matching",serde_json::json!("tolerate-three")),
         ] {
             let mut bad = hosted.clone();
             bad[field] = value;

@@ -52,9 +52,15 @@ class HostedProtocolTests(unittest.TestCase):
     def test_policy_and_source_disjoint(self):
         pol = policy()
         ht.validate_policy(pol)
+        length={**pol,"usage_matching":ht.LENGTH_USAGE}
+        ht.validate_policy(length)
+        self.assertNotEqual(ht.digest(length),ht.digest(pol))
+        with self.assertRaises(ValueError):
+            ht.validate_policy({**pol,"usage_matching":"tolerate-three"})
         arm = {**q.IDENTITY, **ht.policy_identity(pol), "endpoint":ht.ENDPOINT, "model_id":pol["model_id"],
                "text_source":"api", "wire_order":"request","template_kwargs":{"preserve_thinking":True}}
         self.assertTrue(ht.valid_arm(arm))
+        self.assertFalse(ht.valid_arm({**arm,"hosted_usage_matching":"tolerate-three"}))
         self.assertFalse(gi.valid_arm(arm))
         for key,value in (("revision","unverified"),("precision","bf16"),("max_requests",True),
                           ("endpoint","https://elsewhere.invalid"),("reasoning",{"effort":"low"})):
@@ -99,7 +105,8 @@ class HostedProtocolTests(unittest.TestCase):
     def test_usage_and_attempts_live_mock(self):
         pol=policy()
         renderer=type("Renderer",(),{"identity":{}, "prompt":lambda self,b:[1]*20})()
-        fixture=([1]*20,[2]*12,["gen"]*12,response()["choices"][0]["message"],"stop")
+        fixture=([1]*20,[2]*12,["gen"]*12,response()["choices"][0]["message"],"stop",
+                 ht._completion_extent([2]*12,[2]*12,[],mode="full-native-completion"))
         def reconstruct_contract(renderer, request, raw, policy):
             ht.validate_response(raw, policy)
             return fixture
@@ -220,11 +227,12 @@ class HostedProtocolTests(unittest.TestCase):
             raw=response();raw["id"]=str(i)
             raw["usage"].update(prompt_tokens=len(p),completion_tokens=len(g))
             rec=record(req,raw,pol);k=rec["request_sha256"]
-            turns.append({"request_sha256":k,"raw_response_sha256":rec["response_sha256"],
+            extent=ht._completion_extent(g,g,[],mode="full-native-completion")
+            turns.append({"reconstruction_extent":extent,"request_sha256":k,"raw_response_sha256":rec["response_sha256"],
                           "prompt_ids_sha256":ht.digest(p),"generated_ids_sha256":ht.digest(g),
                           "generated_roles_sha256":ht.digest(m),"prompt_tokens":len(p),"generated_tokens":len(g)})
-            index[k]=(p,g,m,rec,raw)
-        k=turns[-1]["request_sha256"];p,g,m,rec,raw=index[k]
+            index[k]=(p,g,m,rec,raw,extent)
+        k=turns[-1]["request_sha256"];p,g,m,rec,raw,extent=index[k]
         gen={**ht.policy_identity(pol),**turns[-1],"provider":raw["provider"],"response_id":raw["id"],
              "response_model":raw["model"],"usage":raw["usage"],"local_prompt_tokens":len(p),
              "local_completion_tokens":len(g),"finish_reason":"stop","date":rec["utc"]}
@@ -234,7 +242,7 @@ class HostedProtocolTests(unittest.TestCase):
                                          "scored_generated":2,"generation":gen}}]}
         ht.validate_window_receipts(panel,pol,index,set(index))
         # Rewritten earlier history cannot claim an earlier generated token.
-        p2=[1,2,9,4,5];index[k]=(p2,g,m,rec,raw)
+        p2=[1,2,9,4,5];index[k]=(p2,g,m,rec,raw,extent)
         rewritten=copy.deepcopy(panel)
         rewritten["windows"][0]["tokens"]=p2+g
         t=rewritten["windows"][0]["provenance"]
@@ -317,7 +325,9 @@ class HostedProtocolTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"literal special"):
                 ht.reconstruct(renderer,req,bad,pol)
         rec=record(req,raw,pol)
-        prompt,gen,roles,_,_=ht.reconstruct(renderer,req,raw,pol)
+        prompt,gen,roles,_,_,extent=ht.reconstruct(renderer,req,raw,pol)
+        self.assertEqual(extent["mode"],"full-native-completion")
+        self.assertEqual(extent["synthesized_suffix_tokens"],0)
         self.assertIn("gen",roles)
         self.assertIn("ctx",roles)
         visible=renderer.tokenizer.decode([g for g,r in zip(gen,roles) if r=="gen"])
@@ -356,6 +366,84 @@ class HostedProtocolTests(unittest.TestCase):
             bad["windows"][0]["provenance"]["turns"][0]["raw_response_sha256"]="0"*64
             with self.assertRaisesRegex(ValueError,"turn IDs/roles"):
                 ht.validate_receipts(d/"evidence",bad,pol,evidence)
+            bad=copy.deepcopy(panel)
+            bad["windows"][0]["provenance"]["turns"][0]["reconstruction_extent"]["synthesized_suffix_tokens"]=3
+            with self.assertRaisesRegex(ValueError,"turn IDs/roles"):
+                ht.validate_receipts(d/"evidence",bad,pol,evidence)
+
+    @unittest.skipUnless(os.environ.get("QWEN4_MOE_TEST_SNAPSHOT") and os.environ.get("QWEN4_MOE_TEST_HOSTED_REJECTED_RECEIPT"),
+                         "authentic private rejected receipt and pinned tokenizer optional")
+    def test_actual_saved_length_prefix_replay(self):
+        from checkpoint_tokenizer import load_tokenizer
+        from fidelity_generation import normalized_messages
+        snapshot=Path(os.environ["QWEN4_MOE_TEST_SNAPSHOT"])
+        cache=Path(os.environ["QWEN4_MOE_TEST_HOSTED_REJECTED_RECEIPT"])
+        sources.verify_metadata(snapshot)
+        renderer=ChatRenderer(load_tokenizer(snapshot,chat=True))
+        strict=ht.unique_json((cache/"policy.json").read_bytes())
+        actual=ht.unique_json(next(cache.glob("*.response.json")).read_bytes())
+        self.assertEqual(actual["response_sha256"],"49a8cf9256cacf0454853ad6d11ee73523e12528bc9444ca97885f747f05cc90")
+        req,wire=ht.decode_record(actual,strict,require_usable=False)
+        raw=ht.unique_json(wire)
+        # Preserve immutable RED under its original strict policy, never
+        # rebind the old paid record into a new cache/policy.
+        with self.assertRaisesRegex(ValueError,"provider/local token usage"):
+            ht.reconstruct(renderer,req,raw,strict)
+        candidate={**strict,"usage_matching":ht.LENGTH_USAGE,
+                   "approval":"CPU structural replay proposal only; no paid authority"}
+        with self.assertRaisesRegex(ValueError,"record binding"):
+            ht.decode_record(actual,candidate)
+        p,g,roles,message,finish,extent=ht.reconstruct(renderer,req,raw,candidate)
+        self.assertEqual(finish,"length")
+        self.assertEqual((len(p),len(g)),(1352,1024))
+        self.assertTrue(all(r=="gen" for r in roles))
+        self.assertTrue(renderer.tokenizer.decode(g,skip_special_tokens=False)==message["reasoning_content"])
+        self.assertEqual(extent["mode"],"length-reasoning-prefix-local-closure")
+        self.assertEqual(extent["full_local_completion_tokens"],1027)
+        self.assertEqual(extent["synthesized_suffix_tokens"],3)  # observed receipt, not rule
+        self.assertEqual([x["tag"] for x in extent["synthesized_suffix_segments"]],
+                         ["asst/think","asst/role","asst/role"])
+        self.assertTrue(all(x["allow_special"] and x["ownership"]=="local-synthesized-context"
+                            for x in extent["synthesized_suffix_segments"]))
+        for mutate in (
+            lambda x:x["choices"][0].update(finish_reason="stop"),
+            lambda x:x["usage"].update(prompt_tokens=1353),
+            lambda x:x["usage"].update(completion_tokens=1023),
+            lambda x:x["usage"]["completion_tokens_details"].update(reasoning_tokens=1023),
+            lambda x:x["choices"][0]["message"].update(reasoning="",reasoning_content=""),
+            lambda x:x["choices"][0]["message"].update(content="protocol-only extra data"),
+            lambda x:x["choices"][0]["message"].update(content="<|im_end|>"),
+            lambda x:x["choices"][0]["message"].update(reasoning=message["reasoning_content"]+" ",
+                                                       reasoning_content=message["reasoning_content"]+" "),
+        ):
+            bad=copy.deepcopy(raw); mutate(bad)
+            with self.assertRaises(ValueError):
+                ht.reconstruct(renderer,req,bad,candidate)
+        # Test structural attribution itself: no generic +/-N offset.
+        tok=renderer.tokenizer
+        module=sys.modules[type(tok).__module__]
+        encoder=module.Qwen4ChatEncoder(tok)
+        parts=encoder.encode(normalized_messages(req["messages"]+[message]),tools=req.get("tools"),
+                             add_generation_prompt=False,**renderer.template_options(req))
+        cursor=0; spans=[]
+        for seg in parts:
+            tokens=list(tok.tokenize_segment(seg.text,allow_special=seg.allow_special))
+            if cursor>=len(p) and tokens:spans.append((seg,tokens))
+            cursor+=len(tokens)
+        full=renderer.completion(req,message)
+        self.assertEqual(len(spans),4)
+        for mutate in (
+            lambda x:setattr(x[1][0],"tag","asst/content"),
+            lambda x:setattr(x[1][0],"allow_special",False),
+            lambda x:setattr(x[2][0],"trainable",False),
+            lambda x:setattr(x[3][0],"text"," "),
+            lambda x:x[1][1].append(1),
+            lambda x:x.append(x[-1]),
+        ):
+            bad=copy.deepcopy(spans); mutate(bad)
+            with self.assertRaises(ValueError):
+                ht._length_reasoning_prefix(tok,encoder,message,raw["usage"],req,full,bad)
+        self.assertEqual(ht.sha(wire),actual["response_sha256"])
 
 
 if __name__=="__main__":

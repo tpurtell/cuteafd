@@ -30,7 +30,9 @@ POLICY_SCHEMA = "cuteafd.qwen4_moe.hosted-policy/2"
 EVIDENCE_SCHEMA = "cuteafd.qwen4_moe.hosted-evidence/2"
 ROUTE = "openrouter-visible-text-native-local-render"
 ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
-GEN_FIELDS = ("hosted_policy_sha256", "hosted_adapter_sha256", "hosted_reconstruction", "hosted_model",
+STRICT_USAGE = "exact-local-prompt-completion-visible-reasoning"
+LENGTH_USAGE = "exact-local-prompt-completion-visible-reasoning-or-structural-length-reasoning-prefix"
+GEN_FIELDS = ("hosted_policy_sha256", "hosted_adapter_sha256", "hosted_reconstruction", "hosted_usage_matching", "hosted_model",
               "hosted_provider", "hosted_response_model", "hosted_revision", "hosted_precision")
 
 
@@ -73,7 +75,7 @@ def validate_policy(policy):
     if not re.fullmatch(r"[a-z0-9][a-z0-9_./:-]*", policy["model_id"]) or not re.fullmatch(
             r"[a-z0-9][a-z0-9_-]*", policy["provider_slug"]):
         raise ValueError("hosted model/provider slug differs")
-    if policy["usage_matching"] != "exact-local-prompt-completion-visible-reasoning":
+    if policy["usage_matching"] not in (STRICT_USAGE, LENGTH_USAGE):
         raise ValueError("hosted policy requires exact local usage counts")
     if policy["reasoning"] != {"effort": "high"}:
         raise ValueError("hosted policy must explicitly request high-effort reasoning")
@@ -89,6 +91,7 @@ def policy_identity(policy):
     return {"generation_identity_schema": SCHEMA, "generation_route": ROUTE,
             "hosted_policy_sha256": digest(policy), "hosted_adapter_sha256": sources.sha256(__file__),
             "hosted_reconstruction": "local-visible-text-only",
+            "hosted_usage_matching": policy["usage_matching"],
             "hosted_model": policy["model_id"], "hosted_provider": policy["provider"],
             "hosted_response_model": policy["response_model"], "hosted_revision": "unknown",
             "hosted_precision": "unknown"}
@@ -100,7 +103,7 @@ def source_declaration(arm):
     return {"scored_checkpoint": arm["checkpoint"], "text_checkpoint": arm["checkpoint"],
             "source_kind": "official_api", "relationship": "hosted_same_model_unverified_revision_precision",
             "evidence": {k: arm[k] for k in ("hosted_policy_sha256", "hosted_model", "hosted_provider",
-                                              "hosted_response_model")}}
+                                              "hosted_response_model", "hosted_usage_matching")}}
 
 
 def valid_arm(arm):
@@ -111,6 +114,7 @@ def valid_arm(arm):
             and all(arm.get(k) == v for k, v in IDENTITY.items())
             and arm.get("endpoint") == ENDPOINT and arm.get("model_id") == arm.get("hosted_model")
             and arm.get("hosted_reconstruction") == "local-visible-text-only"
+            and arm.get("hosted_usage_matching") in (STRICT_USAGE, LENGTH_USAGE)
             and arm.get("hosted_revision") == arm.get("hosted_precision") == "unknown"
             and arm.get("template_kwargs") == {"preserve_thinking": True}
             and arm.get("wire_order") == "request" and arm.get("hosted_adapter_sha256") == sources.sha256(__file__)
@@ -202,13 +206,61 @@ def validate_response(response, policy):
     return choice, message, amounts
 
 
-def reconstruct(renderer, request, response, policy):
-    """Exact local prefix check; label only visible data text, not template wrappers/tools.
+def _completion_extent(full, kept, suffix_spans, *, mode):
+    suffix = full[len(kept):]
+    return {"mode": mode, "full_local_completion_tokens": len(full),
+            "retained_local_completion_tokens": len(kept),
+            "synthesized_suffix_tokens": len(suffix),
+            "synthesized_suffix_ids_sha256": digest(suffix),
+            "synthesized_suffix_segments": [
+                {"tag": segment.tag, "allow_special": segment.allow_special,
+                 "trainable": segment.trainable, "ownership": "local-synthesized-context",
+                 "token_count": len(tokens),
+                 "ids_sha256": digest(tokens)}
+                for segment, tokens in suffix_spans]}
 
-    The pinned tokenizer emits each native segment independently. Use that exact
-    segment encoder, and verify output against ordinary ChatRenderer completion.
-    Canonical tool serialization, added think/stop tags and newline are ctx.
+
+def _length_reasoning_prefix(tokenizer, encoder, message, usage, request, full, spans):
+    """Prove the exact reasoning-only cap-truncated native prefix.
+
+    No count offset or arbitrary trim: the pinned encoder's final nonempty
+    segment stream must be one byte-exact returned reasoning data segment,
+    followed by precisely its known historical-turn closure controls. The
+    controls are local synthesis and are not part of retained generated IDs.
+    A length cut after content or within a tool is not this proved geometry.
     """
+    reasoning = message["reasoning_content"]
+    if (not reasoning or reasoning != reasoning.strip() or message["content"]
+            or message["tool_calls"] or len(spans) != 4
+            or usage["completion_tokens"] != request["max_tokens"]
+            or usage["completion_tokens_details"]["reasoning_tokens"] != usage["completion_tokens"]):
+        raise ValueError("hosted length reasoning-prefix geometry differs")
+    data, tokens = spans[0]
+    visible_ids = list(tokenizer.tokenize_segment(reasoning, allow_special=False))
+    if (data.tag != "asst/think" or data.allow_special or not data.trainable
+            or data.text != reasoning or tokens != visible_ids
+            or tokenizer.decode(visible_ids, skip_special_tokens=False) != reasoning
+            or len(visible_ids) != usage["completion_tokens"]):
+        raise ValueError("hosted length visible reasoning is not an exact token prefix")
+    native = sys.modules[type(encoder).__module__]
+    closure = (("asst/think", native.THINK_C, True),
+               ("asst/role", native.IM_END, True),
+               ("asst/role", "\n", False))
+    suffix_spans = spans[1:]
+    for (segment, suffix_ids), (tag, text, trainable) in zip(suffix_spans, closure):
+        if (segment.tag != tag or segment.text != text or not segment.allow_special
+                or segment.trainable != trainable or not suffix_ids
+                or suffix_ids != list(tokenizer.tokenize_segment(text, allow_special=True))):
+            raise ValueError("hosted length closure controls differ from pinned native suffix")
+    suffix = [token for _, segment_ids in suffix_spans for token in segment_ids]
+    if full != visible_ids + suffix:
+        raise ValueError("hosted length closure is not an exact native suffix")
+    return visible_ids, _completion_extent(full, visible_ids, suffix_spans,
+                                           mode="length-reasoning-prefix-local-closure")
+
+
+def reconstruct(renderer, request, response, policy):
+    """Exact local prefix check; label visible data, never template wrappers/tools."""
     validate_request(request, policy)
     choice, message, _ = validate_response(response, policy)
     offered = {tool.get("function", {}).get("name") for tool in request.get("tools", [])}
@@ -223,22 +275,27 @@ def reconstruct(renderer, request, response, policy):
         if (list(tokenizer.tokenize_segment(text, allow_special=True)) !=
                 list(tokenizer.tokenize_segment(text, allow_special=False))):
             raise ValueError("hosted visible text contains literal special markers")
-    # An exact count match is a necessary, not sufficient, check of provider
-    # template equivalence. No hidden reasoning, offsets, or local truncation.
     prompt = renderer.prompt(request)
     full = renderer.completion(request, message)
     reasoning_count = len(tokenizer.tokenize_segment(message["reasoning_content"].strip(), allow_special=False))
     usage = response["usage"]
-    if (usage["prompt_tokens"] != len(prompt) or usage["completion_tokens"] != len(full)
+    if (usage["prompt_tokens"] != len(prompt)
             or usage["completion_tokens_details"]["reasoning_tokens"] != reasoning_count):
         raise ValueError("hosted provider/local token usage differs")
     messages = normalized_messages(request["messages"] + [message])
     parts = encoder.encode(messages, tools=request.get("tools"), add_generation_prompt=False,
                            **renderer.template_options(request))
-    ids, roles = [], []
+    ids, roles, spans = [], [], []
+    prompt_crosses_segment = False
     for segment in parts:
         tokens = list(tokenizer.tokenize_segment(segment.text, allow_special=segment.allow_special))
+        start = len(ids)
         ids.extend(tokens)
+        if tokens:
+            if start >= len(prompt):
+                spans.append((segment, tokens))
+            elif len(ids) > len(prompt):
+                prompt_crosses_segment = True
         # Never infer what the provider emitted for syntax or a normalized tool body.
         visible = (message["reasoning_content"] if segment.tag == "asst/think" else
                    message["content"] if segment.tag == "asst/content" else "")
@@ -247,11 +304,23 @@ def reconstruct(renderer, request, response, policy):
         roles.extend(["gen" if gen else "ctx"] * len(tokens))
     if ids != prompt + full:
         raise ValueError("hosted native segment reconstruction differs")
-    generated = full
+    if usage["completion_tokens"] == len(full):
+        generated = full
+        extent = _completion_extent(full, full, [], mode="full-native-completion")
+    elif policy["usage_matching"] == LENGTH_USAGE and choice["finish_reason"] == "length":
+        if prompt_crosses_segment:
+            raise ValueError("hosted length prompt crosses native segment boundary")
+        generated, extent = _length_reasoning_prefix(tokenizer, encoder, message, usage, request, full, spans)
+        if roles[len(prompt):len(prompt)+len(generated)] != ["gen"] * len(generated):
+            raise ValueError("hosted length visible reasoning roles differ")
+        if any(role != "ctx" for role in roles[len(prompt)+len(generated):]):
+            raise ValueError("hosted length synthesized closure is not context")
+    else:
+        raise ValueError("hosted provider/local token usage differs")
     mask = roles[len(prompt):len(prompt)+len(generated)]
     if not generated or len(generated) > request["max_tokens"] or len(prompt)+len(generated) > MAX_TOKENS:
         raise ValueError("hosted reconstruction extent differs")
-    return prompt, generated, mask, message, choice["finish_reason"]
+    return prompt, generated, mask, message, choice["finish_reason"], extent
 
 
 def decode_record(record, policy, *, require_usable=True):
@@ -569,13 +638,14 @@ class HostedClient(APIClient):
         if key not in index:
             raise ValueError("hosted receipt rejected or abandoned; never use or retry")
         result, raw, record = index[key]
-        prompt, generated, mask, message, finish = result
+        prompt, generated, mask, message, finish, extent = result
         self.used.add(key)
         provenance = {**policy_identity(self.policy), "request_sha256": key,
                       "raw_response_sha256": record["response_sha256"], "response_id": raw["id"],
                       "provider": raw["provider"], "response_model": raw["model"], "usage": raw["usage"],
                       "local_prompt_tokens": len(prompt), "local_completion_tokens": len(generated),
                       "finish_reason": finish, "date": record["utc"],
+                      "reconstruction_extent": extent,
                       "prompt_ids_sha256": digest(prompt), "generated_ids_sha256": digest(generated),
                       "generated_roles_sha256": digest(mask)}
         result = self.result(request, generated, message, provenance)
@@ -607,7 +677,7 @@ class HostedClient(APIClient):
 def turn_evidence(chat):
     probe, gen = chat["probe"], chat["generation_provenance"]
     return {key: gen[key] for key in ("request_sha256", "raw_response_sha256", "prompt_ids_sha256",
-                                        "generated_ids_sha256", "generated_roles_sha256")}
+                                        "generated_ids_sha256", "generated_roles_sha256", "reconstruction_extent")}
 
 
 def validate_receipts(directory, panel, policy, evidence):
@@ -629,7 +699,7 @@ def validate_receipts(directory, panel, policy, evidence):
     renderer = ChatRenderer(load_tokenizer(tok, chat=True))
     records = evidence["records"]
     usable, _ = validate_ledger(records, policy, renderer)
-    index = {k: (result[0], result[1], result[2], record, raw)
+    index = {k: (result[0], result[1], result[2], record, raw, result[5])
              for k,(result,raw,record) in usable.items()}
     validate_window_receipts(panel, policy, index, evidence["used"])
     return {"hosted_receipt_count": len(records), "hosted_used_count": len(evidence["used"]),
@@ -659,11 +729,12 @@ def validate_window_receipts(panel, policy, index, used):
             if key not in index or key not in used:
                 raise ValueError("hosted window turn receipt absent")
             referenced.add(key)
-            prompt, generated, mask, record, raw = index[key]
+            prompt, generated, mask, record, raw, extent = index[key]
             if (t.get("prompt_tokens") != len(prompt) or t.get("generated_tokens") != len(generated)
                     or t.get("raw_response_sha256") != record["response_sha256"]
                     or t.get("prompt_ids_sha256") != digest(prompt) or t.get("generated_ids_sha256") != digest(generated)
-                    or t.get("generated_roles_sha256") != digest(mask)):
+                    or t.get("generated_roles_sha256") != digest(mask)
+                    or t.get("reconstruction_extent") != extent):
                 raise ValueError("hosted turn IDs/roles differ from replay")
             extent = len(prompt) + len(generated)
             retained = window["tokens"][:extent] == prompt + generated
@@ -677,7 +748,7 @@ def validate_window_receipts(panel, policy, index, used):
                     raise ValueError("hosted claimed generated role extent differs")
                 covered |= actual
         last = turns[-1]["request_sha256"]
-        _, _, _, record, raw = index[last]
+        _, _, _, record, raw, reconstruction_extent = index[last]
         gen = p.get("generation", {})
         if (covered != claimed or gen.get("request_sha256") != last
                 or gen.get("raw_response_sha256") != record["response_sha256"]
@@ -685,6 +756,7 @@ def validate_window_receipts(panel, policy, index, used):
                 or gen.get("response_model") != raw["model"] or gen.get("usage") != raw["usage"]
                 or gen.get("local_prompt_tokens") != raw["usage"]["prompt_tokens"]
                 or gen.get("local_completion_tokens") != raw["usage"]["completion_tokens"]
+                or gen.get("reconstruction_extent") != reconstruction_extent
                 or gen.get("finish_reason") != raw["choices"][0]["finish_reason"]
                 or gen.get("date") != record["utc"]
                 or any(gen.get(k) != turns[-1].get(k) for k in ("prompt_ids_sha256","generated_ids_sha256","generated_roles_sha256"))
