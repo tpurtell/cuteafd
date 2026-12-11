@@ -318,28 +318,61 @@ fn exact_pools_report_typed_refusals_instead_of_shrinking_the_context() {
 
 #[test]
 fn serving_selector_and_sampler_owners_keep_their_domains() {
+    use super::super::decode::DecodeShape;
     let (cfg, weights, buffers, arena) = fixture();
     for device_sampling in [false, true] {
+        let mut previous = None;
+        for rows in [64, 1, 16, 32] {
+            let mut input = facts(&cfg, &weights, &buffers, &arena);
+            let decode = DecodeShape::for_rows(rows).unwrap();
+            input.serving = Some(ServingFacts { decode, device_sampling });
+            let mut ask = request();
+            ask.pool = Pin::Exact(262144);
+            let plan = admit(ask, budgets(), input.clone()).unwrap();
+            let selector: Vec<_> = plan.facts.allocations.iter()
+                .filter(|owner| owner.id.starts_with("selector")).collect();
+            assert_eq!(selector.len(), if device_sampling { 24 } else { 2 });
+            assert_eq!(selector[0].id, "selector.output");
+            assert_eq!(selector[0].bytes, rows as u64 * 12);
+            assert_eq!(selector[0].location, Location::coordinator(0));
+            assert_eq!(selector[1].id, "selector.landing");
+            assert_eq!(selector[1].bytes, rows as u64 * 12);
+            assert_eq!(selector[1].location, Location::PINNED);
+            if device_sampling {
+                let expected = cuteafd_core::target_sampler_allocations(rows, cfg.vocab).unwrap();
+                for owner in expected {
+                    let id = format!("selector.sampler.{}", owner.id);
+                    let observed = selector.iter().find(|a| a.id == id).unwrap();
+                    assert_eq!(observed.bytes, owner.bytes as u64, "{id}");
+                    assert_eq!(observed.location, if owner.pinned { Location::PINNED } else { Location::coordinator(0) });
+                }
+            }
+            assert!(selector.iter().all(|owner| owner.lifetime == Lifetime { first: Phase::Warmup, last: Phase::Growth }));
+            let ready = plan.items(Location::coordinator(0)).unwrap();
+            assert!(ready.iter().any(|item| item.group == "token selector"));
+            let pinned: u64 = selector.iter().filter(|owner| owner.location == Location::PINNED)
+                .map(|owner| owner.bytes).sum();
+            let host = plan.phases.iter().filter(|row| row.budget == "host")
+                .map(|row| row.owned).max().unwrap();
+            assert!(host >= pinned);
+            for allocation in selector {
+                if allocation.location == Location::PINNED {
+                    let mapping = plan.facts.driver_page_tables.iter().find(|owner| owner.backing == allocation.id).unwrap();
+                    assert_eq!(mapping.mapped_bytes, allocation.bytes);
+                } else {
+                    let backing = plan.facts.allocation_granularity.iter().flat_map(|owner| &owner.backings)
+                        .find(|backing| backing.backing == allocation.id).unwrap();
+                    assert_eq!(backing.requests, vec![allocation.bytes]);
+                }
+            }
+            let other = plan.facts.allocations.iter().filter(|owner| !owner.id.starts_with("selector")).cloned().collect::<Vec<_>>();
+            if let Some(prior) = &previous { assert_eq!(&other, prior); }
+            else { previous = Some(other); }
+            assert_eq!(plan.pool_tokens, 262144);
+        }
         let mut input = facts(&cfg, &weights, &buffers, &arena);
-        input.serving = Some(ServingFacts { capacity: 64, device_sampling });
-        let plan = admit(request(), budgets(), input.clone()).unwrap();
-        let selector: Vec<_> = plan.facts.allocations.iter()
-            .filter(|owner| owner.id.starts_with("selector")).collect();
-        assert_eq!(selector.len(), if device_sampling { 24 } else { 2 });
-        assert_eq!(selector[0].id, "selector.output");
-        assert_eq!(selector[0].bytes, 64 * 12);
-        assert_eq!(selector[0].location, Location::coordinator(0));
-        assert_eq!(selector[1].id, "selector.landing");
-        assert_eq!(selector[1].location, Location::PINNED);
-        assert!(selector.iter().all(|owner| owner.lifetime == Lifetime { first: Phase::Warmup, last: Phase::Growth }));
-        let ready = plan.items(Location::coordinator(0)).unwrap();
-        assert!(ready.iter().any(|item| item.group == "token selector"));
-        // The pinned landing never charges the device budget.
-        let pinned: u64 = selector.iter().filter(|owner| owner.location == Location::PINNED)
-            .map(|owner| owner.bytes).sum();
-        let host = plan.phases.iter().filter(|row| row.budget == "host")
-            .map(|row| row.owned).max().unwrap();
-        assert!(host >= pinned);
+        input.serving = Some(ServingFacts { decode: DecodeShape::for_rows(128).unwrap(), device_sampling });
+        assert!(matches!(admit(request(), budgets(), input), Err(Refusal::InvalidFact(_))));
     }
 }
 
@@ -448,7 +481,7 @@ fn serving_and_scoring_share_bounded_head_rows_and_validate_geometry() {
 fn solved_allowances_are_the_only_estimates_in_the_ready_ledger() {
     let (cfg, weights, buffers, arena) = fixture();
     let mut input = facts(&cfg, &weights, &buffers, &arena);
-    input.serving = Some(ServingFacts { capacity: 64, device_sampling: true });
+    input.serving = Some(ServingFacts { decode: super::super::decode::DecodeShape::for_rows(64).unwrap(), device_sampling: true });
     let plan = admit(request(), budgets(), input).unwrap();
     let ready = plan.items(Location::coordinator(0)).unwrap();
     assert!(ready.iter().any(|item| item.basis == cuteafd_core::memory_layout::Basis::Estimated));

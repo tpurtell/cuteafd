@@ -408,6 +408,7 @@ pub(crate) fn build_plan(
     slots: usize,
     token_count: usize,
     request: &MoeGraphCensusRequest,
+    moe_capturable: impl Fn(usize) -> bool,
 ) -> Result<GraphCensusPlan> {
     ensure!(
         cfg.architecture == Qwen4Architecture::Moe,
@@ -458,8 +459,16 @@ pub(crate) fn build_plan(
         ensure!(ranks == 1 && request.sparks == 0, "live census requires a single all-local rank");
         total_segments_per_rank[0] -= 1; // The live head executes eagerly.
     }
+    // #552 stage 5: the engine's exact-row decode replays segment 0 and one tail executable when
+    // `tail_graph_layout` holds for its MoE capturability (`run` passes the engine's own). Only a
+    // single all-local exact-row rank ever reaches that path.
+    let tail = ranks == 1 && request.sparks == 0 && !request.live_core
+        && super::engine::tail_graph_layout(&cfg.ple_layers, cfg.layers, cfg.layers, &moe_capturable);
+    if tail {
+        total_segments_per_rank[0] = 2;
+    }
     let total_segments: u64 = total_segments_per_rank.iter().sum();
-    ensure!(total_segments == segments as u64, "Qwen4 MoE census segment count mismatch");
+    ensure!(total_segments == if tail { 2 } else { segments as u64 }, "Qwen4 MoE census segment count mismatch");
     let mut seen = vec![BTreeSet::new(); ranks];
     let mut cases = Vec::new();
 
@@ -496,10 +505,17 @@ pub(crate) fn build_plan(
 
         let mut new_captures_per_rank = vec![0u64; ranks];
         let bucket = request.live_core.then(|| decode_graph_bucket(rows, DECODE_ROWS)).transpose()?;
-        for segment in 0..segments {
-            let owner = owners.get(segment).copied().unwrap_or(0);
-            let key = super::engine::GraphKey::for_segment(segment, cfg.attention.get(segment).copied(),
-                rows, bucket, spec, expected_long, [page_stride, page_stride, pool_stride]);
+        let strides = [page_stride, page_stride, pool_stride];
+        let keys: Vec<(usize, super::engine::GraphKey)> = if tail {
+            vec![(0, super::engine::GraphKey::for_segment(0, cfg.attention.first().copied(), rows, None, spec,
+                    expected_long, strides)),
+                (0, super::engine::GraphKey::tail(1, rows, spec, expected_long, strides))]
+        } else {
+            (0..segments).map(|segment| (owners.get(segment).copied().unwrap_or(0),
+                super::engine::GraphKey::for_segment(segment, cfg.attention.get(segment).copied(),
+                    rows, bucket, spec, expected_long, strides))).collect()
+        };
+        for (owner, key) in keys {
             if seen[owner].insert(key) {
                 new_captures_per_rank[owner] += 1;
             }
@@ -992,6 +1008,33 @@ struct CensusRunMetrics {
     last_obs: Vec<CompletedCycleObservation>,
 }
 
+/// The engine-facing inputs of the census plan (#552 stage 5 review #1904). `run` plans through
+/// [`plan_for`] with the live engine; tests plan through the same function with a model of one.
+pub(crate) trait CensusPlanInputs {
+    fn plan_cfg(&self) -> &Qwen4Config;
+    fn plan_owners(&self) -> Vec<usize>;
+    /// `[pages, pool_pages, max_context, slots]`.
+    fn plan_geometry(&self) -> [usize; 4];
+    /// Whether layer `index`'s MoE block is captured inside its decode segment.
+    fn plan_moe_capturable(&self, index: usize) -> bool;
+}
+
+impl CensusPlanInputs for Qwen4Engine<'_> {
+    fn plan_cfg(&self) -> &Qwen4Config { &self.cfg }
+    fn plan_owners(&self) -> Vec<usize> { self.layer_owners() }
+    fn plan_geometry(&self) -> [usize; 4] { [self.pages, self.pool_pages, self.max_context, self.slots] }
+    fn plan_moe_capturable(&self, index: usize) -> bool { self.moe_capturable(index) }
+}
+
+/// The census plan of `engine`: its layout (tail executable or per-layer segments) follows the
+/// engine's own MoE capturability, as its exact-row decode does.
+pub(crate) fn plan_for(engine: &impl CensusPlanInputs, token_count: usize, request: &MoeGraphCensusRequest)
+    -> Result<GraphCensusPlan> {
+    let [pages, pool_pages, max_context, slots] = engine.plan_geometry();
+    build_plan(engine.plan_cfg(), &engine.plan_owners(), pages, pool_pages, max_context, slots, token_count,
+        request, |index| engine.plan_moe_capturable(index))
+}
+
 /// Execute the deterministic ordered graph-census golden diagnostic on a live
 /// 1- or 2-RTX (0-Spark or 1..=8-Spark) `Qwen4Engine` admitted through
 /// `QwenMoe::with_golden_graph_census_trial_cap`.
@@ -1032,16 +1075,7 @@ pub(crate) fn run(
         "Qwen4 MoE graph census requires 1- or 2-RTX FP8-KV no-MTP MoE engine with graphs enabled and matching 0-Spark/N-Spark expert routing"
     );
     let shape = QwenGraphShapeKey::resolve(ranks, has_sparks);
-    let plan = build_plan(
-        &engine.cfg,
-        &owners,
-        engine.pages,
-        engine.pool_pages,
-        engine.max_context,
-        engine.slots,
-        tokens.len(),
-        request,
-    )?;
+    let plan = plan_for(engine, tokens.len(), request)?;
 
     engine.prepare_serving_workspaces()?;
     let trial = request.live_core.then(|| LiveTrialTicket::new(
@@ -1700,7 +1734,7 @@ mod tests {
         let cap = QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX;
         let request = MoeGraphCensusRequest { rtx: 1, sparks: 0, jsonl_paths: vec![PathBuf::new()], trial_cap_bytes: cap, live_core: true,
             max_rows: 4, verify_rows: vec![], isolate_captures: true, jsonl_path: PathBuf::new() };
-        let plan = build_plan(&moe_cfg(), &vec![0; moe_cfg().layers], 512, 128, 8192, 8, 2881, &request)?;
+        let plan = build_plan(&moe_cfg(), &vec![0; moe_cfg().layers], 512, 128, 8192, 8, 2881, &request, |_| true)?;
         let keys = plan.total_expected_captures;
         assert_eq!(keys, 140);
         let trial = LiveTrialTicket::new(cap, keys, true)?;
@@ -1755,28 +1789,29 @@ mod tests {
             verify_rows: vec![],
             isolate_captures: true,
         };
-        let plan = build_plan(&cfg, &owners, 512, 128, 8192, 8, 2881, &req)?;
-        assert_eq!(plan.total_segments, 41);
-        assert_eq!(plan.total_segments_per_rank, vec![41]);
-        // 4 short W1 base (41 each = 164) + 4 long W1 base (10 each = 40)
-        // + 4 short ps128 (10 each = 40) + 4 long ps128/pl32 (10 each = 40) = 284 total unique execs!
+        let plan = build_plan(&cfg, &owners, 512, 128, 8192, 8, 2881, &req, |_| true)?;
+        // One all-local exact-row rank replays segment 0 and the tail executable (#552 stage 5).
+        assert_eq!(plan.total_segments, 2);
+        assert_eq!(plan.total_segments_per_rank, vec![2]);
+        // 4 short W1 base (2 each = 8) + 4 long W1 base (tail only = 4)
+        // + 4 short ps128 (tail only = 4) + 4 long ps128/pl32 (tail only = 4) = 20 unique execs.
         assert_eq!(plan.cases.len(), 16);
-        assert_eq!(plan.total_expected_captures, 284);
-        assert_eq!(plan.total_expected_captures_per_rank, vec![284]);
+        assert_eq!(plan.total_expected_captures, 20);
+        assert_eq!(plan.total_expected_captures_per_rank, vec![20]);
         let base_cases: Vec<_> = plan.cases.iter().filter(|c| c.group == GraphCensusPhaseGroup::W1Base).collect();
         assert_eq!(base_cases.len(), 8);
         assert_eq!(base_cases[0].rows(), 1);
         assert!(!base_cases[0].expected_long);
-        assert_eq!(base_cases[0].expected_new_captures, 41);
+        assert_eq!(base_cases[0].expected_new_captures, 2);
         assert_eq!(base_cases[0].expected_capture_pass_hits, 0);
-        assert_eq!(base_cases[0].expected_new_captures_per_rank, vec![41]);
+        assert_eq!(base_cases[0].expected_new_captures_per_rank, vec![2]);
         assert_eq!(base_cases[0].expected_capture_pass_hits_per_rank, vec![0]);
         assert_eq!(base_cases[4].rows(), 1);
         assert!(base_cases[4].expected_long);
         assert_eq!(base_cases[4].expected_page_stride, 64);
         assert_eq!(base_cases[4].expected_pool_stride, 16);
-        assert_eq!(base_cases[4].expected_new_captures, 10);
-        assert_eq!(base_cases[4].expected_capture_pass_hits, 31);
+        assert_eq!(base_cases[4].expected_new_captures, 1);
+        assert_eq!(base_cases[4].expected_capture_pass_hits, 1);
 
         let stride_cases: Vec<_> = plan.cases.iter().filter(|c| c.group == GraphCensusPhaseGroup::W1QsaStrides).collect();
         assert_eq!(stride_cases.len(), 8);
@@ -1784,12 +1819,12 @@ mod tests {
         assert_eq!(stride_cases[0].expected_pool_stride, 0);
         assert_eq!(stride_cases[4].expected_page_stride, 128);
         assert_eq!(stride_cases[4].expected_pool_stride, 32);
-        assert!(plan.cases.iter().all(|c| c.expected_new_captures + c.expected_capture_pass_hits == 41));
+        assert!(plan.cases.iter().all(|c| c.expected_new_captures + c.expected_capture_pass_hits == 2));
 
         // Context 4096 admits only base page_stride=64 without inflating pool.
-        let narrow = build_plan(&cfg, &owners, 512, 128, 4096, 8, 2881, &req)?;
+        let narrow = build_plan(&cfg, &owners, 512, 128, 4096, 8, 2881, &req, |_| true)?;
         assert_eq!(narrow.cases.len(), 8);
-        assert_eq!(narrow.total_expected_captures, 204);
+        assert_eq!(narrow.total_expected_captures, 12);
 
         // Optional extended rows (5..=8) + target verify rows [2, 4] fit inside 32K pool cleanly.
         let ext_req = MoeGraphCensusRequest {
@@ -1797,21 +1832,21 @@ mod tests {
             verify_rows: vec![2, 4],
             ..req.clone()
         };
-        let ext = build_plan(&cfg, &owners, 512, 128, 8192, 8, 2881, &ext_req)?;
+        let ext = build_plan(&cfg, &owners, 512, 128, 8192, 8, 2881, &ext_req, |_| true)?;
         assert_eq!(
             ext.cases.iter().filter(|c| c.group == GraphCensusPhaseGroup::ExtendedDecode).count(),
             8
         );
         let verify_cases: Vec<_> = ext.cases.iter().filter(|c| c.group == GraphCensusPhaseGroup::VerifyTargetOnly).collect();
         assert_eq!(verify_cases.len(), 4);
-        // Short verify widths 2 and 4 reuse the head (spec=false) from decode, so 40 new captures + 1 hit.
-        assert_eq!((verify_cases[0].expected_new_captures, verify_cases[0].expected_capture_pass_hits), (40, 1));
-        assert_eq!((verify_cases[2].expected_new_captures, verify_cases[2].expected_capture_pass_hits), (10, 31));
+        // Verify keys segment 0 and the tail by spec: a short width captures both, its long twin the tail.
+        assert_eq!((verify_cases[0].expected_new_captures, verify_cases[0].expected_capture_pass_hits), (2, 0));
+        assert_eq!((verify_cases[2].expected_new_captures, verify_cases[2].expected_capture_pass_hits), (1, 1));
 
         // Bucketed decode captures 40 layer segments. The eager head has no capture.
         // Distinct real counts 2, 3 and 4 exercise the same newly captured bucket.
         let live_req = MoeGraphCensusRequest { live_core: true, ..ext_req };
-        let live = build_plan(&cfg, &owners, 512, 128, 8192, 8, 2881, &live_req)?;
+        let live = build_plan(&cfg, &owners, 512, 128, 8192, 8, 2881, &live_req, |_| true)?;
         assert_eq!(live.total_segments, 40);
         assert_eq!(live.total_expected_captures, 240);
         assert_eq!(live.cases[1].expected_new_captures, 40);
@@ -1825,10 +1860,112 @@ mod tests {
 
         // Insufficient pool for requested max_rows=16 long cases (needs 16*9=144 > 128 units) fails closed!
         let over_pool = MoeGraphCensusRequest { max_rows: 16, ..req.clone() };
-        assert!(build_plan(&cfg, &owners, 512, 128, 8192, 16, 2881, &over_pool).is_err());
+        assert!(build_plan(&cfg, &owners, 512, 128, 8192, 16, 2881, &over_pool, |_| true).is_err());
 
         // Short fixture (< 2140 tokens) fails closed.
-        assert!(build_plan(&cfg, &owners, 512, 128, 8192, 8, 2000, &req).is_err());
+        assert!(build_plan(&cfg, &owners, 512, 128, 8192, 8, 2000, &req, |_| true).is_err());
+        Ok(())
+    }
+
+    /// #552 stage 5 review #1898: the census takes the engine's tail eligibility. A layout the
+    /// engine replays per layer (PLE after layer 1, or a MoE block outside capture) keeps one
+    /// executable per segment: `build_plan` derives the layout from the capturability it is given.
+    #[test]
+    fn census_mirrors_engine_tail_eligibility_for_ineligible_layouts() -> Result<()> {
+        use super::super::engine::tail_graph_layout;
+        let cfg = moe_cfg();
+        let owners = vec![0usize; cfg.layers];
+        assert!(tail_graph_layout(&cfg.ple_layers, cfg.layers, cfg.layers, |_| true));
+        // `ple_layer_ids: [3]` (zero-based 2), one uncapturable MoE layer, a partially resident model.
+        assert!(!tail_graph_layout(&[2], cfg.layers, cfg.layers, |_| true));
+        assert!(!tail_graph_layout(&cfg.ple_layers, cfg.layers, cfg.layers, |index| index != 17));
+        assert!(!tail_graph_layout(&cfg.ple_layers, cfg.layers - 1, cfg.layers, |_| true));
+        // Layer 0's MoE block may run between segment 0 and the tail.
+        assert!(tail_graph_layout(&cfg.ple_layers, cfg.layers, cfg.layers, |index| index != 0));
+
+        let req = MoeGraphCensusRequest {
+            rtx: 1,
+            sparks: 0,
+            live_core: false,
+            trial_cap_bytes: 4 << 30,
+            jsonl_path: PathBuf::from("/tmp/unused.jsonl"),
+            jsonl_paths: vec![PathBuf::from("/tmp/unused.jsonl")],
+            max_rows: 4,
+            verify_rows: vec![],
+            isolate_captures: true,
+        };
+        // The plan selects its layout from the MoE capturability `run` passes (the engine's own):
+        // all capturable -> the 2-executable tail; one uncapturable later MoE block or PLE after
+        // layer 1 -> per-layer accounting, 41 segments, 4 short x 41 + 4 long x 10 + 8 ps128 x 10 = 284 keys.
+        let tail = build_plan(&cfg, &owners, 512, 128, 8192, 8, 2881, &req, |_| true)?;
+        assert_eq!((tail.total_segments_per_rank.clone(), tail.total_expected_captures), (vec![2], 20));
+        let per_layer_checks = |plan: &GraphCensusPlan| {
+            assert_eq!(plan.total_segments_per_rank, vec![41]);
+            assert_eq!(plan.total_expected_captures, 284);
+            assert!(plan.cases.iter().all(|c| c.expected_new_captures + c.expected_capture_pass_hits == 41));
+        };
+        per_layer_checks(&build_plan(&cfg, &owners, 512, 128, 8192, 8, 2881, &req, |index| index != 17)?);
+        let late_ple = Qwen4Config { ple_layers: vec![2], ..cfg.clone() };
+        per_layer_checks(&build_plan(&late_ple, &owners, 512, 128, 8192, 8, 2881, &req, |_| true)?);
+        // Layer 0's MoE block runs between segment 0 and the tail: still the tail layout.
+        let zero = build_plan(&cfg, &owners, 512, 128, 8192, 8, 2881, &req, |index| index != 0)?;
+        assert_eq!(zero.total_segments_per_rank, vec![2]);
+        // Live core never takes the tail, whatever the capturability.
+        let live = MoeGraphCensusRequest { live_core: true, ..req };
+        assert_eq!(build_plan(&cfg, &owners, 512, 128, 8192, 8, 2881, &live, |_| true)?.total_segments_per_rank, vec![40]);
+        Ok(())
+    }
+
+    /// A model of the engine-facing census inputs: one all-local rank, `uncapturable` MoE layers.
+    struct ModelEngine { cfg: Qwen4Config, uncapturable: Vec<usize> }
+
+    impl CensusPlanInputs for ModelEngine {
+        fn plan_cfg(&self) -> &Qwen4Config { &self.cfg }
+        fn plan_owners(&self) -> Vec<usize> { vec![0; self.cfg.layers] }
+        fn plan_geometry(&self) -> [usize; 4] { [512, 128, 8192, 8] }
+        fn plan_moe_capturable(&self, index: usize) -> bool { !self.uncapturable.contains(&index) }
+    }
+
+    /// #552 stage 5 review #1904: the production planning path (`run` -> `plan_for`) follows the
+    /// engine's MoE capturability, and the engine's own inputs and decode eligibility feed it.
+    #[test]
+    fn production_census_planning_follows_engine_capturability() -> Result<()> {
+        let req = MoeGraphCensusRequest {
+            rtx: 1,
+            sparks: 0,
+            live_core: false,
+            trial_cap_bytes: 4 << 30,
+            jsonl_path: PathBuf::from("/tmp/unused.jsonl"),
+            jsonl_paths: vec![PathBuf::from("/tmp/unused.jsonl")],
+            max_rows: 4,
+            verify_rows: vec![],
+            isolate_captures: true,
+        };
+        let all = plan_for(&ModelEngine { cfg: moe_cfg(), uncapturable: vec![] }, 2881, &req)?;
+        assert_eq!((all.total_segments_per_rank.clone(), all.total_expected_captures), (vec![2], 20));
+        let l17 = plan_for(&ModelEngine { cfg: moe_cfg(), uncapturable: vec![17] }, 2881, &req)?;
+        assert_eq!((l17.total_segments_per_rank.clone(), l17.total_expected_captures), (vec![41], 284));
+        assert!(l17.cases.iter().all(|c| c.expected_new_captures + c.expected_capture_pass_hits == 41));
+        let late_ple = Qwen4Config { ple_layers: vec![2], ..moe_cfg() };
+        assert_eq!(plan_for(&ModelEngine { cfg: late_ple, uncapturable: vec![] }, 2881, &req)?
+            .total_segments_per_rank, vec![41]);
+
+        // The live wiring: run plans only through plan_for, the engine's inputs are its own
+        // moe_capturable, and its decode eligibility applies the same predicate.
+        let source = include_str!("graph_census.rs");
+        let run = source.split_once("\npub(crate) fn run(").unwrap().1.split_once("\n}\n").unwrap().0;
+        assert_eq!(run.matches("plan_for(engine, tokens.len(), request)").count(), 1);
+        assert!(!run.contains("build_plan("));
+        let inputs = source.split_once("impl CensusPlanInputs for Qwen4Engine<'_> {").unwrap().1
+            .split_once("\n}\n").unwrap().0;
+        assert!(inputs.contains("fn plan_moe_capturable(&self, index: usize) -> bool { self.moe_capturable(index) }"));
+        let plan_for_body = source.split_once("\npub(crate) fn plan_for(").unwrap().1.split_once("\n}\n").unwrap().0;
+        assert!(plan_for_body.contains("|index| engine.plan_moe_capturable(index))"));
+        let engine = include_str!("engine.rs");
+        let eligible = engine.split_once("    pub(super) fn tail_graph_eligible(&self) -> bool {").unwrap().1
+            .split_once("\n    }\n").unwrap().0;
+        assert!(eligible.contains("tail_graph_layout(&self.cfg.ple_layers, self.weights.layers.len(), self.cfg.layers,")
+            && eligible.contains("|index| self.moe_capturable(index))"));
         Ok(())
     }
 
@@ -1853,7 +1990,7 @@ mod tests {
         // 1. Symmetric 20/20 split: rank 0 owns layers 0..20 (5 full) + head = 21 segments;
         //    rank 1 owns layers 20..40 (5 full) = 20 segments.
         let sym_owners: Vec<usize> = (0..cfg.layers).map(|l| usize::from(l >= 20)).collect();
-        let plan = build_plan(&cfg, &sym_owners, 512, 128, 8192, 8, 2881, &req)?;
+        let plan = build_plan(&cfg, &sym_owners, 512, 128, 8192, 8, 2881, &req, |_| true)?;
         assert_eq!(plan.total_segments, 41);
         assert_eq!(plan.total_segments_per_rank, vec![21, 20]);
         assert_eq!(plan.cases.len(), 16);
@@ -1890,7 +2027,7 @@ mod tests {
             verify_rows: vec![2, 4],
             ..req.clone()
         };
-        let ext = build_plan(&cfg, &sym_owners, 512, 128, 8192, 8, 2881, &ext_req)?;
+        let ext = build_plan(&cfg, &sym_owners, 512, 128, 8192, 8, 2881, &ext_req, |_| true)?;
         assert_eq!(ext.total_expected_captures, 588);
         assert_eq!(ext.total_expected_captures_per_rank, vec![298, 290]);
         let verify_cases: Vec<_> = ext
@@ -1908,7 +2045,7 @@ mod tests {
         //    first Full layer is layer 3 on rank 1): rank 0 gets 0 new captures / 4 hits on long &
         //    stride cases while rank 1 gets all 10 full-layer captures.
         let asym_owners: Vec<usize> = (0..cfg.layers).map(|l| usize::from(l >= 3)).collect();
-        let asym = build_plan(&cfg, &asym_owners, 512, 128, 8192, 8, 2881, &req)?;
+        let asym = build_plan(&cfg, &asym_owners, 512, 128, 8192, 8, 2881, &req, |_| true)?;
         assert_eq!(asym.total_segments_per_rank, vec![4, 37]);
         assert_eq!(asym.total_expected_captures, 284);
         assert_eq!(asym.total_expected_captures_per_rank, vec![16, 268]);
@@ -1918,10 +2055,10 @@ mod tests {
         assert_eq!(asym_base[4].expected_capture_pass_hits_per_rank, vec![4, 27]);
 
         // 3. Mismatched or invalid owner vectors fail closed.
-        assert!(build_plan(&cfg, &vec![0; cfg.layers], 512, 128, 8192, 8, 2881, &req).is_err());
-        assert!(build_plan(&cfg, &[0, 1], 512, 128, 8192, 8, 2881, &req).is_err());
+        assert!(build_plan(&cfg, &vec![0; cfg.layers], 512, 128, 8192, 8, 2881, &req, |_| true).is_err());
+        assert!(build_plan(&cfg, &[0, 1], 512, 128, 8192, 8, 2881, &req, |_| true).is_err());
         let non_contiguous: Vec<usize> = (0..cfg.layers).map(|l| l % 2).collect();
-        assert!(build_plan(&cfg, &non_contiguous, 512, 128, 8192, 8, 2881, &req).is_err());
+        assert!(build_plan(&cfg, &non_contiguous, 512, 128, 8192, 8, 2881, &req, |_| true).is_err());
         Ok(())
     }
 

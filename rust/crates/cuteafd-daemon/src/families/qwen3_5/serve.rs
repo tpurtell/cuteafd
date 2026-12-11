@@ -1,5 +1,5 @@
 //! Dense target adapter for the shared Qwen request lifecycle.
-use super::engine::{DenseEngine, DenseMark, prefix::{DensePrefix, Placement}};
+use super::engine::{DenseEngine, DenseMark, ServingConfig, prefix::{DensePrefix, Placement}};
 use crate::shared::{prefix::{HostCopyEngine, PrefixArgs, Toggle},
     qwen::scheduler::{self, Backend}, speculation::target::{AcceptedPrefix, BlockVerifyTarget, VerifyRequest, VerifyRow},
     token_io::DeviceLogits};
@@ -235,6 +235,16 @@ pub(crate) fn packed_check<'a>(engine: &RefCell<DenseEngine<'a>>, library: &'a N
     Ok(())
 }
 
+/// Validate the total live anchor+draft rows before binding any request state.
+/// Streamed prefill and internal M64 diagnostics do not use this entry.
+fn validate_live_rows(row_counts: impl IntoIterator<Item = usize>, budget: usize) -> Result<()> {
+    let rows = row_counts.into_iter().try_fold(0usize, |total, rows| {
+        total.checked_add(rows).context("dense verify row count overflow")
+    })?;
+    ensure!((1..=budget).contains(&rows), "dense verify rows {rows} outside scheduler budget {budget}");
+    Ok(())
+}
+
 impl<'e, 'a> Backend<'a> for DenseBackend<'e, 'a> {
     type Placement = Placement;
     type Draft = DraftState;
@@ -257,7 +267,7 @@ impl<'e, 'a> Backend<'a> for DenseBackend<'e, 'a> {
             else { DensePrefix::with_draft(self.engine, self.drafter.clone())? };
         let layout = family.layout();
         let shape = self.geometry();
-        let args = &args.with_scoring(shape.decode_rows,
+        let args = &args.with_scoring(self.engine.borrow().head_rows(),
             shape.prefill_rows, shape.vocab_size)?;
         let host = self.engine.borrow().admitted_host_config.clone().map(|config|
             HostCopyEngine::registered_retained(self.library, family.snapshot_owners(),
@@ -379,6 +389,7 @@ impl<'e, 'a> Backend<'a> for DenseBackend<'e, 'a> {
         ensure!(self.pending.borrow().is_none(), "dense verify requires prior commit");
         let slots = sequences.iter().map(|(placement, _)| placement.slot).collect::<Vec<_>>();
         let mut engine = self.engine.borrow_mut();
+        validate_live_rows(sequences.iter().map(|(_, tokens)| tokens.len()), engine.decode_rows())?;
         let mut rows = Vec::new();
         for (placement, tokens) in sequences.iter() {
             ensure!(engine.slot_position(placement.slot)? == placement.len, "dense verify placement/state frontier differs");
@@ -626,6 +637,9 @@ pub(crate) struct ServeArgs {
     pub listen: String,
     #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=64))]
     pub max_sequences: u8,
+    /// Total anchor and draft rows in one live verify step; native M64 owners are unchanged.
+    #[arg(long, default_value = "auto")]
+    pub decode_rows: cuteafd_loader::plan::decode_rows::DecodeRowsSetting,
     #[arg(long)]
     pub model_id: Option<String>,
     #[command(flatten)]
@@ -641,6 +655,25 @@ pub(crate) struct ServeArgs {
 }
 
 impl ServeArgs {
+    fn decode_shape(&self) -> Result<cuteafd_loader::placement::families::qwen3_5::decode::DecodeShape> {
+        use cuteafd_loader::{placement::families::qwen3_5::decode::DecodeShape,
+            plan::decode_rows::DecodeRowsRequest};
+        let decode = DecodeShape::resolve_public(DecodeRowsRequest {
+            requested: self.decode_rows.as_option(), concurrency: u64::from(self.max_sequences),
+            decode_lanes: 1, rtx_gpus: 1 + usize::from(self.split_device.is_some()),
+            draft_length: self.draft_length.draft_length.map(u32::try_from).transpose()?,
+        })?;
+        decode.validate_public(usize::from(self.max_sequences))?;
+        cuteafd_bench::context::set_resolved("decode-rows", &decode.rows().to_string());
+        Ok(decode)
+    }
+
+    fn serving_config(&self, decode: cuteafd_loader::placement::families::qwen3_5::decode::DecodeShape) -> ServingConfig<'_> {
+        ServingConfig { prefix: &self.prefix, concurrency: usize::from(self.max_sequences), decode,
+            device_sampling: self.token_io.token_select == crate::shared::token_io::SelectPlacement::Device,
+            context: self.max_context }
+    }
+
     pub(crate) fn resolved_draft_kv_cache(&self) -> cuteafd_core::GqaPlaneKvLayout {
         self.draft_kv_cache.unwrap_or(if self.mtp > 0 {
             cuteafd_core::GqaPlaneKvLayout::Bf16
@@ -651,6 +684,7 @@ impl ServeArgs {
 }
 
 pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
+    let decode = args.decode_shape()?;
     let ranks = 1 + usize::from(args.split_device.is_some());
     if args.kv_cache.bms_layout().is_some_and(cuteafd_core::GqaBmsKvLayout::rotated) {
         let allowed = ranks == 1 && args.kv_cache == cuteafd_core::GqaRowServingLayout::I4mr && {
@@ -728,8 +762,7 @@ pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
                 header.config, engine_args.pool_tokens.filter(|&tokens| tokens > 0),
                 draft_config.or_else(|| mtp_admission.as_ref().map(|admission| admission.bytes.clone())), slots,
                 Some(engine_args.prefix.mark_rule(lanes)), engine_args.kv_cache,
-                Some((&engine_args.prefix, lanes,
-                    engine_args.token_io.token_select == crate::shared::token_io::SelectPlacement::Device, engine_args.max_context)), false,
+                Some(engine_args.serving_config(decode)), false,
                 engine_args.decode_graphs, peer_device.zip(peer_programs.as_ref()))?);
             engine.borrow_mut().warm_decode_graphs()?;
             let mut backend = DenseBackend::new(&engine, &library);
@@ -823,6 +856,200 @@ mod tests {
     struct Cli {
         #[command(flatten)]
         serve: ServeArgs,
+    }
+
+    #[test]
+    fn dense_scheduler_budget_contract() -> Result<()> {
+        use cuteafd_loader::{plan::decode_rows::DecodeRowsRequest,
+            placement::families::qwen3_5::decode::DecodeCapacity};
+        for ranks in [1, 2] {
+            for (setting, requested, concurrency) in [("auto", None, 16), ("1", Some(1), 1),
+                ("16", Some(16), 16), ("32", Some(32), 16), ("32", Some(32), 32),
+                ("64", Some(64), 16), ("64", Some(64), 64)] {
+                for draft in [None, Some(1), Some(7)] {
+                    let mut argv = vec!["serve", "--snapshot", "/model", "--native-lib", "/lib.so",
+                        "--decode-rows", setting, "--max-sequences"];
+                    let members = concurrency.to_string();
+                    argv.push(&members);
+                    if ranks == 2 { argv.extend(["--split-device", "1"]); }
+                    let length = draft.map(|d: u32| d.to_string());
+                    if let Some(length) = length.as_ref() { argv.extend(["--draft-length", length]); }
+                    let args = Cli::try_parse_from(argv)?.serve;
+                    let decode = args.decode_shape()?;
+                    let planned = cuteafd_loader::plan::resolve_decode_rows("qwen3_5", DecodeRowsRequest {
+                        requested, concurrency, decode_lanes: 1, rtx_gpus: ranks, draft_length: draft,
+                    })?;
+                    assert_eq!(decode.rows(), planned as usize);
+                    assert_eq!(decode.capacity(), DecodeCapacity::M64);
+                    assert_eq!(args.serving_config(decode).selector_facts().decode, decode);
+                    validate_live_rows([1, decode.rows() - 1], decode.rows())?;
+                    assert!(validate_live_rows([decode.rows(), 1], decode.rows()).is_err());
+                    assert!(validate_live_rows([0], decode.rows()).is_err());
+                }
+            }
+            for setting in ["0", "1", "15", "65", "128", "129", "abc"] {
+                let mut argv = vec!["serve", "--snapshot", "/model", "--native-lib", "/lib.so",
+                    "--decode-rows", setting, "--max-sequences", "16"];
+                if ranks == 2 { argv.extend(["--split-device", "1"]); }
+                match Cli::try_parse_from(argv) {
+                    Err(_) => {},
+                    Ok(cli) => assert!(cli.serve.decode_shape().is_err(), "{setting}"),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires genuine pinned dense checkpoint headers and exact stock PROGRAMS.json; CPU-only"]
+    fn dense_scheduler_budget_real_plan_and_daemon_recipe_agree() -> Result<()> {
+        use cuteafd_loader::{
+            families::qwen3_5::{Qwen35Checkpoint, weight_layout::{self, DenseFormat}},
+            plan::{self, checkpoint::Checkpoint, ExpertPlacement, MediaMode, PlanOptions, layout::LayoutOptions},
+            placement::{ResidentWeights, families::qwen3_5::{self, DenseFacts, NativeBuffers, NativeWeights},
+                planner::{self, Operation, Pin, PrefillShape, Request, Location, Device, Domain}},
+        };
+        let root = std::path::PathBuf::from(std::env::var("CUTEAFD_QWEN_DENSE_SNAPSHOT_ROOT")?);
+        let manifest_path = std::path::PathBuf::from(std::env::var("CUTEAFD_QWEN_DENSE_STOCK_MANIFEST")?);
+        let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
+        let entries = manifest["programs"].as_array().context("stock programs")?;
+        for (model, revision, prefix) in [
+            ("Qwen3.5-9B", "c202236235762e1c871ad0ccb60c8ee5ba337b9a", "qwen35"),
+            ("Qwen3.8-27B", "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0", "qwen38"),
+            ("Qwen3.8-27B-FP8", "017b9c7af6b5689d5dd426a76e0bc077eb5ca20a", "qwen38"),
+        ] {
+            let snapshot = root.join(format!("models--Qwen--{model}/snapshots/{revision}"));
+            let checkpoint = Checkpoint::open(&snapshot)?;
+            let cfg = Qwen35Checkpoint::open(&checkpoint)?.config;
+            let format = DenseFormat::detect(&checkpoint)?;
+            let kv = cuteafd_core::GqaRowServingLayout::Bf16;
+            let (scratch, norm) = qwen3_5::validate_program_inventory(&cfg, entries, prefix, kv, format.fp8())?;
+            let weights = NativeWeights::native(&checkpoint, &cfg, norm.clone())?;
+            let arena = weight_layout::target_arena(&checkpoint, &cfg, norm, format)?;
+            // Compare widths with the same live concurrency/slot count,
+            // fixed context/pool/quota and simulated physical inventory.
+            for ranks in [1, 2] {
+                let mut baseline: Option<planner::ResolvedPlan> = None;
+                for (setting, requested) in [("auto", None), ("64", Some(64)),
+                    ("1", Some(1)), ("16", Some(16)), ("32", Some(32))] {
+                    let mut argv = vec!["serve", "--snapshot", snapshot.to_str().unwrap(), "--native-lib", "/lib.so",
+                        "--gqa-kv-cache", "bf16", "--host-cache-bytes", "0", "--prefix-cache-entries", "0",
+                        "--max-sequences", "1", "--pool-tokens", "65536", "--max-context-tokens", "32768",
+                        "--decode-rows", setting];
+                    if ranks == 2 { argv.extend(["--split-device", "1"]); }
+                    let args = Cli::try_parse_from(argv)?.serve;
+                    let decode = args.decode_shape()?;
+                    let serving = args.serving_config(decode);
+                    let slots = cuteafd_core::concurrency::state_slots(u64::from(args.max_sequences)) as usize;
+                    let mark = NativeBuffers::new_for_kv(&cfg, scratch as usize, slots, 0, kv)?.mark_bytes;
+                    let marks = args.prefix.mark_rule(serving.concurrency).slots(mark);
+                    let buffers = NativeBuffers::new_for_kv(&cfg, scratch as usize, slots, marks, kv)?;
+                    assert_eq!(buffers.head_rows, qwen3_5::VERIFY_ROWS);
+                    let scoring = args.prefix.with_scoring(buffers.head_rows, prefill_unit_rows(false), cfg.vocab)?;
+                    assert_eq!(scoring.scoring_host_bytes, (64 * cfg.vocab * 4) as u64);
+                    let options = PlanOptions { decode_rows: requested, placement: ExpertPlacement::Local,
+                        vision: MediaMode::Off, audio: MediaMode::Off,
+                        layout: Some(LayoutOptions { rtx_bytes: vec![96 << 30; ranks],
+                            host_memory: Some(plan::testing::SimulatedHost::raptor().host_ram),
+                            concurrency: serving.concurrency as u64, state_slots: Some(slots as u64),
+                            mimo_prefix_entries: 0, prefix_slots: Some(marks as u64), host_cache_bytes: Some(0),
+                            context_tokens: 32768, pool_tokens: args.pool_tokens,
+                            dense_qwen_kv: kv, dense_qwen_mtp: false, native_mtp_layers: 0,
+                            workspace_manifest: Some(manifest_path.clone()), ..Default::default() }),
+                        ..Default::default() };
+                    let report = plan::plan(&snapshot, &options)?;
+                    ensure!(report.fits && report.executable(), "{model}/{ranks}/{setting}: {:?}", report.hints);
+                    assert_eq!(report.decode_rows as usize, decode.rows());
+                    assert_eq!(report.host_budget_bytes, 0);
+                    // Dense contract admission owns the combined HOST/PINNED
+                    // budget in phase_ledger, not the legacy generic host_ledger.
+                    // The physical scoring extent is checked independently above.
+                    assert!(report.host_ledger.is_none());
+                    let memory = report.memory_layout.as_ref().context("memory layout")?;
+                    let ledger = report.phase_ledger.as_ref().context("phase ledger")?;
+                    let facts = DenseFacts { cfg: &cfg, weights: &weights, target_arena: &arena, buffers: &buffers, slots,
+                        graph_variant: cuteafd_loader::serving_capacity::qwen35_graphs::variant(&cfg, format.fp8(), kv),
+                        graphs_enabled: args.decode_graphs, target_pool: None,
+                        record_bytes: kv.record_bytes(cfg.kv_heads, cfg.head_dim) as u64, drafter: None,
+                        blas_head: planner::serving::BlasHead::TensorLt, serving: Some(serving.selector_facts()),
+                        host_prefix: planner::serving::HostPrefixOwners { quota_bytes: 0, chunk_bytes: 0 }, verify_check: false };
+                    let request = Request { context: planner::Context::resolve(cfg.max_context as u64, serving.context),
+                        pool: Pin::Exact(65536), onboard: Pin::Auto,
+                        prefill: Pin::Exact(PrefillShape { rows: qwen3_5::PREFILL_ROWS as u64, waves: 1 }),
+                        operation: Operation::Serving, resident_weight_limit: Some(ResidentWeights(u64::MAX)),
+                        spark_reply_formats: Default::default() };
+                    // Simulated forecast budgets from the exact planner; this
+                    // compares the live owner's recipe, not sampled driver occupancy.
+                    let live = if ranks == 2 { qwen3_5::dual::admit_dual(request, ledger.budgets.clone(), facts)?.plan }
+                        else { qwen3_5::admit(request, ledger.budgets.clone(), facts)? };
+                    assert_eq!(live.pool_tokens, memory.pool_tokens);
+                    assert_eq!(live.served_context(), ledger.served_context_tokens);
+                    assert_eq!(live.phases, ledger.phases);
+                    let host = ledger.budgets.iter().find(|budget| budget.id == "host").context("contract host budget")?;
+                    assert_eq!(host.locations, vec![Location::HOST, Location::PINNED]);
+                    let growth_host = ledger.phases.iter().find(|row| row.budget == "host" && row.phase == planner::Phase::Growth)
+                        .context("contract host Growth")?;
+                    let pinned_bytes: u64 = live.facts.allocations.iter().filter(|owner| owner.location == Location::PINNED
+                        && owner.view.is_none() && owner.lifetime.contains(planner::Phase::Growth, live.facts.phase_order))
+                        .map(|owner| owner.bytes).sum();
+                    assert!(growth_host.owned >= pinned_bytes);
+                    for rank in 0..ranks {
+                        let reported = &memory.devices[rank].items;
+                        let admitted = live.items(Location::coordinator(rank as u8))?;
+                        assert_eq!(&admitted, reported, "{model}/{ranks}/{setting} rank{rank}");
+                    }
+                    let selector = |id: &str| id.starts_with("selector.") || id.starts_with("rtx0.selector.");
+                    let owners = live.facts.allocations.iter().filter(|owner| selector(&owner.id)).collect::<Vec<_>>();
+                    assert_eq!(owners.len(), 24);
+                    for suffix in ["selector.output", "selector.landing"] {
+                        let owner = owners.iter().find(|owner| owner.id.ends_with(suffix)).unwrap();
+                        assert_eq!(owner.bytes, decode.rows() as u64 * 12);
+                        assert_eq!(owner.location, if suffix == "selector.output" { Location::coordinator(0) } else { Location::PINNED });
+                    }
+                    for owner in cuteafd_core::target_sampler_allocations(decode.rows(), cfg.vocab).map_err(anyhow::Error::msg)? {
+                        let suffix = format!("selector.sampler.{}", owner.id);
+                        let actual = owners.iter().find(|a| a.id.ends_with(&suffix)).unwrap();
+                        assert_eq!(actual.bytes, owner.bytes as u64);
+                        assert_eq!(actual.location, if owner.pinned { Location::PINNED } else { Location::coordinator(0) });
+                    }
+                    assert!(!live.facts.allocations.iter().any(|owner| owner.id.starts_with("rtx1.selector.")));
+                    for owner in owners {
+                        if owner.location.domain == Domain::Pinned {
+                            let mappings = live.facts.driver_page_tables.iter()
+                                .filter(|mapping| mapping.backing == owner.id).collect::<Vec<_>>();
+                            assert!(!mappings.is_empty());
+                            assert!(mappings.iter().all(|mapping| mapping.mapped_bytes == owner.bytes));
+                        } else {
+                            assert_eq!(owner.location.device, Device::Coordinator(0));
+                            let backing = live.facts.allocation_granularity.iter().flat_map(|a| &a.backings)
+                                .find(|backing| backing.backing == owner.id).unwrap();
+                            assert_eq!(backing.requests, vec![owner.bytes]);
+                        }
+                    }
+                    if let Some(base) = baseline.as_ref() {
+                        if decode.rows() == 64 { assert_eq!(base.facts, live.facts); }
+                        // All nonselector owner extents are compared at the
+                        // same fixed pool and contiguous cut in this fixture.
+                        assert_eq!(base.decisions, live.decisions);
+                        let other = |plan: &planner::ResolvedPlan| {
+                            let mut owners = plan.facts.clone();
+                            owners.allocations.retain(|a| !selector(&a.id));
+                            owners.driver_page_tables.retain(|a| !selector(&a.backing));
+                            for tail in &mut owners.allocation_granularity {
+                                tail.backings.retain(|backing| !selector(&backing.backing));
+                            }
+                            owners.allocation_granularity.retain(|tail| !tail.backings.is_empty());
+                            owners
+                        };
+                        assert_eq!(other(base), other(&live), "{model}/{ranks}/{setting}");
+                    } else {
+                        baseline = Some(live);
+                    }
+                    println!("{model}/{ranks}/{setting}: exact plan/live owners, M64 head and D={} selector", decode.rows());
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -1212,6 +1439,7 @@ mod tests {
             .unwrap().serve;
         crate::commands::bench::assert_resolved_family_seam("qwen3_5", &["max-context-tokens", "pool-tokens"], || {
             parsed.prefix.resolve_entries(parsed.max_sequences as usize);
+            assert_eq!(parsed.decode_shape()?.rows(), 64);
             Ok(())
         }).unwrap();
         assert_eq!(parsed.kv_cache, cuteafd_core::GqaRowServingLayout::I8);

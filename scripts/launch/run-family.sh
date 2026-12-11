@@ -359,7 +359,7 @@ if [[ -n $idle_park ]]; then
   wait_env_args+=(-e "CUTEAFD_IDLE_PARK_SECONDS=$idle_park")
 fi
 shared_env_args+=("${wait_env_args[@]}")
-shared_worker_env_args=(-e "HF_HOME=$container_hf_home" -e "CUTEAFD_FP8_PREFILL=$fp8_prefill" -e "CUTEAFD_THERMAL=$(get THERMAL on)"
+shared_worker_env_args=(-e "HF_HOME=$container_hf_home" -e "CUTEAFD_FP8_PREFILL=$fp8_prefill" -e "CUTEAFD_FITQ_PREFILL=$fitq_prefill" -e "CUTEAFD_THERMAL=$(get THERMAL on)"
   "${wait_env_args[@]}")
 # A Spark worker binds its reply kernels from the same selection as the coordinator's plan.
 if [[ -n $spark_prefill_reply_format ]]; then
@@ -1513,7 +1513,7 @@ case "$core_view" in
   k6-compact) selected_config=config.k6.json ;;
   *) release_die "CORE_VIEW must be original, k8-compact, k6-compact or fp8-compact" ;;
 esac
-detected_family="$(release_config_family "$config" "$core_view")"
+detected_family="$(release_config_family "$config" "CORE_VIEW=$core_view")"
 [[ -n "$family" ]] || family="$detected_family"
 core_view_args=(--core-view "$core_view")
 serve_core_view_args=()
@@ -3485,7 +3485,7 @@ audio_encoder_hash=""
     release_die "deployment does not name a supported verify-row budget"
   if [[ ( -n "$decode_rows" && "$decode_rows" != auto ) || "$resolved_decode_rows" != 64 ]]; then
     case "$family" in
-      glm5_flash|glm5|mistral_large4|deepseek_v4|hy4_flash|hy4|minimax_m3|inkling2|inkling2_mini|kimi_k3|qwen4|qwen4_moe|muse_spark|mimo_v2|ernie55_flash|lfm3|ergo|step5) family_args+=(--decode-rows "$resolved_decode_rows") ;;
+      glm5_flash|glm5|mistral_large4|deepseek_v4|hy4_flash|hy4|minimax_m3|inkling2|inkling2_mini|kimi_k3|qwen4|qwen4_moe|muse_spark|mimo_v2|ernie55_flash|lfm3|ergo|step5|qwen3_5) family_args+=(--decode-rows "$resolved_decode_rows") ;;
     esac
   fi
   case "$(family_prefill_mode "$family")" in

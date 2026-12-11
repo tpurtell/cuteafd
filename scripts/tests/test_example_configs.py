@@ -1111,6 +1111,154 @@ def test_v41_starting_config_passes_the_native_config_validation(path: Path, tmp
     assert (count, gpus, pool, dspark) == (keys(path)["SPARK_COUNT"], keys(path)["RTX_GPUS"], "auto", "dspark")
 
 
+ERGO_MC_MIN = EXAMPLES / "ergo-exl3-k4-mc-min.config"
+ERGO_CHECKPOINT = {"model_type": "ergo", "num_hidden_layers": 4, "num_dense_blocks": 1}
+
+
+def _config_family(config: Path, hf: Path, *overrides: str) -> subprocess.CompletedProcess[str]:
+    env = {key: value for key, value in os.environ.items() if key != "CUTEAFD_NAMESPACE_ROOT"}
+    # An absent namespace: the family comes from HF_HOME alone, whatever this host mounts.
+    env.update(HF_HOME=str(hf), CUTEAFD_NAMESPACE_ROOT=str(hf / "no-namespace"))
+    return subprocess.run(
+        ["bash", "-euc", 'source scripts/lib/release-common.sh; release_config_family "$@"', "test",
+         str(config), *overrides], cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
+
+
+def _ergo_mc_hub(tmp_path: Path, revision: str, files: tuple[str, ...]) -> Path:
+    hf = tmp_path / "hf"
+    snapshot = hf / "hub" / f"models--{ERGO_MC.replace('/', '--')}" / "snapshots" / revision
+    snapshot.mkdir(parents=True)
+    for name in files:
+        (snapshot / name).write_text(json.dumps(ERGO_CHECKPOINT))
+    return hf
+
+
+def test_config_family_reads_the_pinned_snapshot_for_the_selected_core_view(tmp_path: Path) -> None:
+    pinned = keys(ERGO_MC_MIN)["MODEL_REVISION"]
+    hf = _ergo_mc_hub(tmp_path, pinned, ("config.json", "config.k8.json"))
+    for overrides in ((), ("CORE_VIEW=original",), ("CORE_VIEW=k8-compact",)):
+        result = _config_family(ERGO_MC_MIN, hf, *overrides)
+        assert (result.returncode, result.stdout, result.stderr) == (0, "ergo\n", ""), overrides
+    # A launch's --set MODEL_REVISION names the snapshot detection reads.
+    other = "d" * 40
+    _ergo_mc_hub(tmp_path, other, ("config.k8.json",))
+    shutil.rmtree(hf / "hub" / f"models--{ERGO_MC.replace('/', '--')}" / "snapshots" / pinned)
+    result = _config_family(ERGO_MC_MIN, hf, f"MODEL_REVISION={other}", "CONCURRENCY=4")
+    assert (result.returncode, result.stdout) == (0, "ergo\n"), result.stderr
+
+
+@pytest.mark.parametrize("last_line", ["# final comment", "CORE_VIEW=k8-compact"])
+def test_config_family_overrides_follow_a_last_line_without_a_newline(tmp_path: Path, last_line: str) -> None:
+    pinned, other = keys(ERGO_MC_MIN)["MODEL_REVISION"], "d" * 40
+    hf = _ergo_mc_hub(tmp_path, other, ("config.json", "config.k8.json"))
+    config = tmp_path / "unterminated.config"
+    config.write_text(f"MODEL_ID={ERGO_MC}\nMODEL_REVISION={pinned}\n{last_line}")
+    result = _config_family(config, hf, f"MODEL_REVISION={other}")
+    assert (result.returncode, result.stdout, result.stderr) == (0, "ergo\n", "")
+    # The file's own last line still counts: it is not joined to the separator.
+    (hf / "hub" / f"models--{ERGO_MC.replace('/', '--')}" / "snapshots" / other / "config.json").unlink()
+    result = _config_family(config, hf, f"MODEL_REVISION={other}")
+    if last_line.startswith("CORE_VIEW="):
+        assert (result.returncode, result.stdout) == (0, "ergo\n"), result.stderr
+    else:
+        assert result.returncode == 2 and "has no config.json for CORE_VIEW=original" in result.stderr
+
+
+def test_config_family_matches_the_loader_on_an_explicit_empty_revision(tmp_path: Path) -> None:
+    """release_load_config pins the default checkpoint only when MODEL_REVISION is omitted;
+    an explicit empty value resolves refs/main from the cache."""
+    hf = tmp_path / "hf"
+    root = hf / "hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1017"
+    cached = "c" * 40
+    (root / "snapshots" / cached).mkdir(parents=True)
+    (root / "snapshots" / cached / "config.json").write_text(json.dumps({"model_type": "deepseek_v41"}))
+    (root / "refs").mkdir()
+    (root / "refs" / "main").write_text(cached)
+    for text in ("MODEL_REVISION=\n", "MODEL_ID=deepseek-ai/DeepSeek-V4.1-Flash-1017\nMODEL_REVISION=\n"):
+        config = tmp_path / "empty-revision.config"
+        config.write_text(text)
+        result = _config_family(config, hf)
+        assert (result.returncode, result.stdout, result.stderr) == (0, "deepseek_v41\n", ""), text
+        result = _config_family(config, hf, "MODEL_REVISION=")
+        assert (result.returncode, result.stdout) == (0, "deepseek_v41\n"), result.stderr
+    # Omitted, the release pin applies and its snapshot is not cached here.
+    config.write_text("SPARK_COUNT=0\n")
+    result = _config_family(config, hf)
+    assert result.returncode == 2 and "@1bae0e1088993b9b82de08f59de5be5a34e42170 is not in the cache" in result.stderr
+    # An override of the empty value pins it again.
+    config.write_text("MODEL_REVISION=\n")
+    result = _config_family(config, hf, "MODEL_REVISION=1bae0e1088993b9b82de08f59de5be5a34e42170")
+    assert result.returncode == 2 and "model snapshot is missing" in result.stderr
+
+
+def test_config_family_refuses_a_missing_pinned_snapshot(tmp_path: Path) -> None:
+    """#604: a pinned snapshot gone from the cache named no family but DeepSeek V4.1, and the
+    launch then refused CORE_VIEW=k8-compact for deepseek_v41."""
+    pinned = keys(ERGO_MC_MIN)["MODEL_REVISION"]
+    other = "d3406adb" + "0" * 32
+    hf = _ergo_mc_hub(tmp_path, other, ("config.json", "config.k8.json"))
+    expected = hf / "hub" / f"models--{ERGO_MC.replace('/', '--')}" / "snapshots" / pinned
+    for overrides in ((), ("CORE_VIEW=k8-compact",)):
+        result = _config_family(ERGO_MC_MIN, hf, *overrides)
+        assert result.returncode == 2 and result.stdout == "", result.stderr
+        assert result.stderr == (
+            f"cuteafd release: model snapshot is missing: {ERGO_MC}@{pinned} is not in the cache "
+            f"(looked for {expected}); fetch it with: nest hf download {ERGO_MC} --revision {pinned}\n")
+        assert "deepseek_v41" not in result.stdout + result.stderr
+
+
+def test_config_family_refuses_a_snapshot_without_the_selected_view(tmp_path: Path) -> None:
+    pinned = keys(ERGO_MC_MIN)["MODEL_REVISION"]
+    hf = _ergo_mc_hub(tmp_path, pinned, ("config.json",))
+    result = _config_family(ERGO_MC_MIN, hf)
+    assert result.returncode == 2 and result.stdout == "", result.stderr
+    missing = hf / "hub" / f"models--{ERGO_MC.replace('/', '--')}" / "snapshots" / pinned / "config.k8.json"
+    assert f"{ERGO_MC}@{pinned} has no config.k8.json for CORE_VIEW=k8-compact (looked for {missing})" in result.stderr
+    assert f"nest hf download {ERGO_MC} --revision {pinned}" in result.stderr
+    assert "deepseek_v41" not in result.stdout + result.stderr
+    result = _config_family(ERGO_MC_MIN, hf, "CORE_VIEW=original")
+    assert (result.returncode, result.stdout) == (0, "ergo\n"), result.stderr
+
+
+def test_config_family_never_guesses_deepseek_v41(tmp_path: Path) -> None:
+    hf = tmp_path / "hf"
+    hf.mkdir()
+    # No config file.
+    result = _config_family(tmp_path / "absent.config", hf)
+    assert result.returncode == 2 and result.stdout == ""
+    assert result.stderr == f"cuteafd release: configuration file not found: {tmp_path / 'absent.config'}\n"
+    # No MODEL_ID: the release default checkpoint at its pinned revision, which must be present.
+    bare = tmp_path / "bare.config"
+    bare.write_text("SPARK_COUNT=0\n")
+    result = _config_family(bare, hf)
+    assert result.returncode == 2 and result.stdout == "", result.stderr
+    assert ("model snapshot is missing: deepseek-ai/DeepSeek-V4.1-Flash-1017@"
+            "1bae0e1088993b9b82de08f59de5be5a34e42170") in result.stderr
+    root = hf / "hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1017/snapshots/1bae0e1088993b9b82de08f59de5be5a34e42170"
+    root.mkdir(parents=True)
+    (root / "config.json").write_text(json.dumps({"model_type": "deepseek_v41"}))
+    result = _config_family(bare, hf)
+    assert (result.returncode, result.stdout) == (0, "deepseek_v41\n"), result.stderr
+    # No MODEL_REVISION and no local refs/main: offline, the revision cannot be resolved.
+    unpinned = tmp_path / "unpinned.config"
+    unpinned.write_text(f"MODEL_ID={ERGO_MC}\n")
+    result = subprocess.run(
+        ["bash", "-euc", 'source scripts/lib/release-common.sh; release_config_family "$1"', "test", str(unpinned)],
+        cwd=ROOT, env={**os.environ, "HF_HOME": str(hf), "CUTEAFD_NAMESPACE_ROOT": str(hf / "no-namespace"),
+                       "HF_HUB_OFFLINE": "1"}, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 2 and result.stdout == "", result.stderr
+    assert f"cannot determine the family of {ERGO_MC}: MODEL_REVISION is empty" in result.stderr
+    # An unrecognized checkpoint names its own problem instead of falling back.
+    pinned = keys(ERGO_MC_MIN)["MODEL_REVISION"]
+    snapshot = _ergo_mc_hub(tmp_path / "unknown", pinned, ())
+    config = snapshot / "hub" / f"models--{ERGO_MC.replace('/', '--')}" / "snapshots" / pinned / "config.k8.json"
+    config.write_text(json.dumps({"model_type": "not_a_family"}))
+    result = _config_family(ERGO_MC_MIN, snapshot)
+    assert result.returncode == 2 and result.stdout == "", result.stderr
+    assert "unsupported model_type 'not_a_family'" in result.stderr
+    assert f"cannot determine the family of {ERGO_MC}@{pinned} from {config}" in result.stderr
+
+
 def _representative_family_configs(paths: list[Path]) -> list[Path]:
     """One starting config per (model_type, speculator) so launch-subprocess checks stay fast."""
     seen: set[tuple[str, str]] = set()

@@ -66,6 +66,18 @@ DEFAULT_SSH_CONNECT_TIMEOUT = 8
 DEFAULT_PLAN_TIMEOUT = 420
 DEFAULT_APPLY_TIMEOUT = 1800
 DEFAULT_PLAN_MAX_AGE_MINUTES = 60.0
+WIP_SLOT_MIN_RECENT_SECS = 24.0 * 3600.0
+_JOB_SCRIPT_EXTENSIONS = host_agent._JOB_SCRIPT_EXTENSIONS
+_JOB_SCRIPT_MAX_BYTES = host_agent._JOB_SCRIPT_MAX_BYTES
+_JOB_SCRIPT_MAX_FILES = host_agent._JOB_SCRIPT_MAX_FILES
+_JOB_SCRIPT_MAX_HOPS = host_agent._JOB_SCRIPT_MAX_HOPS
+_WIP_TOKEN_NOISE = host_agent._WIP_TOKEN_NOISE
+_WIP_SCRIPT_ASSIGN_RE = host_agent._WIP_SCRIPT_ASSIGN_RE
+_WIP_SCRIPT_FLAG_RE = host_agent._WIP_SCRIPT_FLAG_RE
+_WIP_SCRIPT_ARM_RE = host_agent._WIP_SCRIPT_ARM_RE
+_SCRIPT_DIR_VAR_RE = host_agent._SCRIPT_DIR_VAR_RE
+_SCRIPT_VAR_PREFIX_RE = host_agent._SCRIPT_VAR_PREFIX_RE
+_SCRIPT_REF_TOKEN_RE = host_agent._SCRIPT_REF_TOKEN_RE
 LEASE_READY_TIMEOUT_SECS = 25.0
 LEASE_MAX_RUN_MARGIN_SECS = 300
 PRESSURE_CHECK_WAIT_SECS = 8
@@ -162,6 +174,10 @@ class PeerswarmLiveness:
     active_tickets_by_host: dict[str, list[dict]] = field(default_factory=dict)
     active_tickets_count: int = 0
     active_jobs_count: int = 0
+    active_item_ids: set[int] = field(default_factory=set)
+    active_job_workdirs: set[str] = field(default_factory=set)
+    script_scan_failures: list[dict] = field(default_factory=list)
+    remote_script_jobs_by_host: dict[str, list[dict]] = field(default_factory=dict)
 
 
 def validate_session_id(raw: str | None) -> str | None:
@@ -722,6 +738,72 @@ def _parse_peerswarm_remote_driver_targets(
     return tuple(targets)
 
 
+_extract_wip_refs_from_text = host_agent._extract_wip_refs_from_text
+_path_within_roots = host_agent._path_within_roots
+_extract_script_dir_vars = host_agent._extract_script_dir_vars
+_wip_liveness_block_entries = host_agent._wip_liveness_block_entries
+
+
+def _read_bounded_regular_script(
+    path: Path,
+    max_bytes: int | None = None,
+    *,
+    require_same_uid: bool = False,
+) -> tuple[str, str, str, tuple[int, int] | None]:
+    return host_agent._read_bounded_regular_script(
+        path,
+        max_bytes=_JOB_SCRIPT_MAX_BYTES if max_bytes is None else max_bytes,
+        require_same_uid=require_same_uid,
+    )
+
+
+def _wip_liveness_block_reasons(failures: list[dict]) -> list[str]:
+    """Build deterministic fail-closed WIP protection reasons from script scan failures."""
+    return [entry['reason'] for entry in host_agent._wip_liveness_block_entries(failures)]
+
+
+def _extract_wip_tokens_and_paths_from_job(
+    command: str,
+    workdir: str,
+    base_allowed_roots: tuple[Path, ...],
+    *,
+    allow_agent_scratch: bool = False,
+    tracked_files_cache: dict[Path, frozenset[str] | None] | None = None,
+) -> tuple[list[str], list[str], list[dict]]:
+    """Delegate to host_agent's single-source-of-truth bounded wrapper script scanner."""
+    return host_agent._extract_wip_tokens_and_paths_from_job(
+        command,
+        workdir,
+        base_allowed_roots,
+        allow_agent_scratch=allow_agent_scratch,
+        tracked_files_cache=tracked_files_cache,
+        max_bytes=_JOB_SCRIPT_MAX_BYTES,
+        max_files=_JOB_SCRIPT_MAX_FILES,
+        max_hops=_JOB_SCRIPT_MAX_HOPS,
+    )
+
+
+def _extract_remote_exec_host_and_inner(command: str, coordinator_host: str) -> tuple[str | None, str]:
+    """If ``command`` is a ``peerswarm ... job _remote-exec --host <H> ... -- <inner>`` wrapper,
+    return ``(normalized_remote_host, inner_command)`` when targeting a non-coordinator host."""
+    if '_remote-exec' not in command:
+        return None, command
+    m = re.search(r'\bjob\s+_remote-exec\b', command)
+    if m is None:
+        return None, command
+    tail = command[m.end():]
+    sep_match = re.search(r'(?:^|\s)--(?:\s+|$)', tail)
+    header = tail[:sep_match.start()] if sep_match is not None else tail
+    inner = tail[sep_match.end():].strip() if sep_match is not None else ''
+    host_match = re.search(r'(?:^|\s)--host(?:\s+|=)([A-Za-z0-9][A-Za-z0-9_.-]*)', header)
+    if host_match is None:
+        return None, command
+    norm_h = _normalize_peerswarm_host(host_match.group(1), coordinator_host)
+    if norm_h == coordinator_host:
+        return None, command
+    return norm_h, (inner or command)
+
+
 def load_peerswarm_liveness(
     db_path: Path,
     inventory: ClusterInventory,
@@ -791,33 +873,119 @@ def load_peerswarm_liveness(
             for h in hosts:
                 liveness.active_refs_by_host.setdefault(h, []).append(ref)
 
-        # 1. Active jobs (running / staging / dispatching / queued) + lookup map for fenced tickets.
+        seen_scan_failures: set[tuple] = set()
+        remote_script_jobs_by_key: dict[tuple[str, int | None, str], dict] = {}
+        tracked_files_cache: dict[Path, frozenset[str] | None] = {}
+
+        def record_liveness_scan_failures(
+            failures: list[dict],
+            *,
+            source: str,
+            job_id: int | None = None,
+            job_name: str = '',
+            item_id: int | None = None,
+            host: str | None = None,
+            scope_hosts: list[str] | None = None,
+            ticket_seq: int | None = None,
+        ) -> None:
+            norm_scope = sorted(set(scope_hosts)) if scope_hosts else None
+            scope_key = tuple(norm_scope) if norm_scope is not None else None
+            for item in failures:
+                script_val = str(item.get('script') or '')
+                reason_val = str(item.get('reason') or 'scan_failed')
+                dedup_key = (item_id, host, scope_key, script_val, reason_val)
+                if dedup_key in seen_scan_failures:
+                    continue
+                seen_scan_failures.add(dedup_key)
+                liveness.script_scan_failures.append({
+                    'source': source,
+                    'job_id': job_id,
+                    'job_name': job_name,
+                    'item_id': item_id,
+                    'host': host,
+                    'scope_hosts': norm_scope,
+                    'ticket_seq': ticket_seq,
+                    'script': script_val,
+                    'reason': reason_val,
+                    'detail': str(item.get('detail') or ''),
+                })
+
+        def enqueue_remote_script_job(
+            target_host: str,
+            *,
+            source: str,
+            job_id: int | None,
+            job_name: str,
+            item_id: int | None,
+            workdir: str,
+            command: str,
+            ticket_seq: int | None = None,
+            scope_hosts: list[str] | None = None,
+        ) -> None:
+            if not command:
+                return
+            norm_scope = sorted({target_host, *(h for h in (scope_hosts or ()) if h)})
+            rkey = (target_host, job_id, command)
+            existing = remote_script_jobs_by_key.get(rkey)
+            if existing is not None:
+                existing['scope_hosts'] = sorted(set(existing.get('scope_hosts') or ()) | set(norm_scope))
+                return
+            entry = {
+                'source': source,
+                'job_id': job_id,
+                'job_name': job_name,
+                'item_id': item_id,
+                'host': target_host,
+                'scope_hosts': norm_scope,
+                'workdir': workdir,
+                'command': command,
+                'ticket_seq': ticket_seq,
+            }
+            remote_script_jobs_by_key[rkey] = entry
+            liveness.remote_script_jobs_by_host.setdefault(target_host, []).append(entry)
+
+        # 1. Active jobs (running / staging / dispatching / queued) + lookup map for fenced tickets
+        #    and same-item_id prior slot build linkage.
+        base_script_roots: tuple[Path, ...] = tuple(dict.fromkeys(
+            Path(os.path.realpath(p)) for p in (inventory.repo_root, inventory.state_dir)
+        ))
         job_select = ['id', 'name', 'host', 'workdir', 'locks_json', 'command', 'status']
-        if 'peer_id' in job_cols:
+        has_peer_id = 'peer_id' in job_cols
+        has_item_id = 'item_id' in job_cols
+        if has_peer_id:
             job_select.append('peer_id')
+        if has_item_id:
+            job_select.append('item_id')
         all_jobs_by_id: dict[int, dict] = {}
         try:
             rows = conn.execute(f'SELECT {", ".join(job_select)} FROM jobs').fetchall()
         except sqlite3.Error as error:
             raise LivenessError(f'failed querying jobs table: {error}') from error
         for row in rows:
-            jid = int(row[0])
-            jname = str(row[1] or '')
-            jhost = normalize_host(row[2])
-            jworkdir = str(row[3] or '')
-            jlocks_raw = str(row[4] or '[]')
-            jcmd = str(row[5] or '')
-            jstatus = str(row[6] or '')
-            jpeer = str(row[7] or '') if len(row) > 7 else ''
+            rec_j = dict(zip(job_select, row))
+            jid = int(rec_j['id'])
+            jname = str(rec_j['name'] or '')
+            jhost = normalize_host(rec_j['host'])
+            jworkdir = str(rec_j['workdir'] or '')
+            jlocks_raw = str(rec_j['locks_json'] or '[]')
+            jcmd = str(rec_j['command'] or '')
+            jstatus = str(rec_j['status'] or '')
+            jpeer = str(rec_j.get('peer_id') or '') if has_peer_id else ''
+            raw_item = rec_j.get('item_id') if has_item_id else None
+            jitem_id = int(raw_item) if (raw_item is not None and str(raw_item).strip().isdigit()) else None
             all_jobs_by_id[jid] = {
                 'id': jid, 'name': jname, 'host': jhost, 'workdir': jworkdir,
-                'command': jcmd, 'status': jstatus, 'peer_id': jpeer,
+                'command': jcmd, 'status': jstatus, 'peer_id': jpeer, 'item_id': jitem_id,
             }
             if jstatus not in ('running', 'staging', 'dispatching', 'queued'):
                 continue
             if jid in excluded_job_ids:
                 continue
             liveness.active_jobs_count += 1
+            if jitem_id is not None:
+                liveness.active_item_ids.add(jitem_id)
+            if jworkdir:
+                liveness.active_job_workdirs.add(jworkdir)
             try:
                 jlocks = json.loads(jlocks_raw) if jlocks_raw else []
                 if not isinstance(jlocks, list):
@@ -845,14 +1013,91 @@ def load_peerswarm_liveness(
                     if h not in hosts:
                         hosts.append(h)
                 liveness.active_jobs_by_host.setdefault(jhost, []).append(job_entry)
+            is_remote_host_job = jhost != inventory.coordinator_host
+            script_tokens, script_paths, script_failures = _extract_wip_tokens_and_paths_from_job(
+                jcmd,
+                jworkdir,
+                base_script_roots,
+                allow_agent_scratch=True,
+                tracked_files_cache=tracked_files_cache,
+            )
+            if is_remote_host_job:
+                # [B1] Remote-only scripts live on `jhost`, NOT on the coordinator. Delegate scanning
+                # to `jhost`'s own host agent instead of falsely blocking unrelated hosts!
+                # [N1] Carry the full host list and keep coordinator-side failures for any extra locked hosts.
+                enqueue_remote_script_job(
+                    jhost,
+                    source=f'#{jid}',
+                    job_id=jid,
+                    job_name=jname,
+                    item_id=jitem_id,
+                    workdir=jworkdir,
+                    command=jcmd,
+                    scope_hosts=hosts,
+                )
+                extra_hosts = [h for h in hosts if h != jhost]
+                if extra_hosts and script_failures:
+                    record_liveness_scan_failures(
+                        script_failures,
+                        source=f'#{jid}',
+                        job_id=jid,
+                        job_name=jname,
+                        item_id=jitem_id,
+                        host=jhost,
+                        scope_hosts=extra_hosts,
+                    )
+            elif script_failures:
+                scope_hosts = sorted(set(remote_driver_targets)) if remote_driver_targets is not None else None
+                record_liveness_scan_failures(
+                    script_failures,
+                    source=f'#{jid}',
+                    job_id=jid,
+                    job_name=jname,
+                    item_id=jitem_id,
+                    host=jhost,
+                    scope_hosts=scope_hosts,
+                )
+            ref_paths = list(dict.fromkeys(([jworkdir] if jworkdir else []) + script_paths))
+            ref_tokens = list(dict.fromkeys(([jname] if jname else []) + script_tokens))
             ref = {
                 'label': f'active_job:#{jid}({jname})',
-                'paths': [jworkdir] if jworkdir else [],
-                'tokens': [t for t in (jname,) if t],
+                'paths': ref_paths,
+                'tokens': ref_tokens,
                 'text': jcmd,
             }
             add_ref(hosts, ref)
             liveness.global_active_refs.append(ref)
+
+        # 1b. Same-item_id slot linkage: protect WIP slots created by prior jobs belonging to any
+        #     item_id that currently has an active (running/staging/dispatching/queued) job.
+        if liveness.active_item_ids:
+            prior_by_item: dict[int, list[dict]] = {}
+            for pj in all_jobs_by_id.values():
+                p_item = pj.get('item_id')
+                if p_item is None or p_item not in liveness.active_item_ids:
+                    continue
+                if pj['status'] in ('running', 'staging', 'dispatching', 'queued', 'cancelled'):
+                    continue
+                prior_by_item.setdefault(p_item, []).append(pj)
+            for p_item, p_list in prior_by_item.items():
+                p_list.sort(key=lambda item: item['id'], reverse=True)
+                for pj in p_list:
+                    p_tokens, p_paths, _p_failures = _extract_wip_tokens_and_paths_from_job(
+                        pj['command'],
+                        pj['workdir'],
+                        base_script_roots,
+                        allow_agent_scratch=True,
+                        tracked_files_cache=tracked_files_cache,
+                    )
+                    if pj['workdir'] and pj['workdir'] not in p_paths:
+                        p_paths = [pj['workdir'], *p_paths]
+                    if p_tokens or p_paths:
+                        liveness.global_active_refs.append({
+                            'label': f"active_item_job:#{pj['id']}({pj['name']},item={p_item})",
+                            'paths': p_paths,
+                            'tokens': p_tokens,
+                            'text': '',
+                        })
 
         # 2. Active resource tickets (held AND queued).
         t_cols = ['seq', 'resources_json', 'exclusive', 'state', 'owner', 'command']
@@ -941,20 +1186,129 @@ def load_peerswarm_liveness(
             paths: list[str] = []
             tokens: list[str] = [t for t in (task, branch) if t]
             extra_text = [command]
+            linked_jobs: list[dict] = []
             for jkey in ('job_id', 'fenced_job_id'):
                 jid_val = rec.get(jkey)
                 if jid_val is not None and int(jid_val) in all_jobs_by_id:
                     linked = all_jobs_by_id[int(jid_val)]
-                    if linked['workdir']:
-                        paths.append(linked['workdir'])
-                    if linked['name']:
-                        tokens.append(linked['name'])
-                    if linked['command']:
-                        extra_text.append(linked['command'])
+                    if linked not in linked_jobs:
+                        linked_jobs.append(linked)
+            ticket_workdir = next((lj['workdir'] for lj in linked_jobs if lj.get('workdir')), '')
+            effective_ticket_workdir = ticket_workdir or str(inventory.repo_root)
+            ticket_item_id = next((lj['item_id'] for lj in linked_jobs if lj.get('item_id') is not None), None)
+            first_linked = linked_jobs[0] if linked_jobs else None
+            remote_exec_host, remote_exec_inner = _extract_remote_exec_host_and_inner(
+                command, inventory.coordinator_host,
+            )
+            linked_remote_host = next(
+                (lj['host'] for lj in linked_jobs if lj.get('host') and lj['host'] != inventory.coordinator_host),
+                None,
+            )
+            ticket_remote_host = linked_remote_host or remote_exec_host
+            t_script_tokens, t_script_paths, t_script_failures = _extract_wip_tokens_and_paths_from_job(
+                command,
+                effective_ticket_workdir,
+                base_script_roots,
+                allow_agent_scratch=True,
+                tracked_files_cache=tracked_files_cache,
+            )
+            if ticket_remote_host is not None:
+                # [B1] Remote job/ticket scripts are scanned on `ticket_remote_host`, not on coordinator.
+                ticket_scope_hosts = sorted({ticket_remote_host, *hosts})
+                if first_linked is None or first_linked['status'] in ('running', 'staging', 'dispatching', 'queued'):
+                    enqueue_remote_script_job(
+                        ticket_remote_host,
+                        source=f"#{first_linked['id']}" if first_linked else f'lease#{seq}',
+                        job_id=first_linked['id'] if first_linked else None,
+                        job_name=first_linked['name'] if first_linked else task,
+                        item_id=ticket_item_id,
+                        workdir=ticket_workdir,
+                        command=first_linked['command'] if first_linked else remote_exec_inner,
+                        ticket_seq=seq,
+                        scope_hosts=ticket_scope_hosts,
+                    )
+                    extra_ticket_hosts = [h for h in ticket_scope_hosts if h != ticket_remote_host]
+                    if extra_ticket_hosts and t_script_failures:
+                        record_liveness_scan_failures(
+                            t_script_failures,
+                            source=f"#{first_linked['id']}" if first_linked else f'lease#{seq}',
+                            job_id=first_linked['id'] if first_linked else None,
+                            job_name=first_linked['name'] if first_linked else task,
+                            item_id=ticket_item_id,
+                            host=ticket_remote_host,
+                            scope_hosts=extra_ticket_hosts,
+                            ticket_seq=seq,
+                        )
+            elif t_script_failures:
+                record_liveness_scan_failures(
+                    t_script_failures,
+                    source=f"#{first_linked['id']}" if first_linked else f'lease#{seq}',
+                    job_id=first_linked['id'] if first_linked else None,
+                    job_name=first_linked['name'] if first_linked else task,
+                    item_id=ticket_item_id,
+                    host=inventory.coordinator_host,
+                    scope_hosts=None,
+                    ticket_seq=seq,
+                )
+            tokens.extend(t for t in t_script_tokens if t not in tokens)
+            paths.extend(p for p in t_script_paths if p not in paths)
+            for linked in linked_jobs:
+                if linked['workdir']:
+                    paths.append(linked['workdir'])
+                if linked['name']:
+                    tokens.append(linked['name'])
+                if linked['command']:
+                    extra_text.append(linked['command'])
+                    l_toks, l_paths, l_failures = _extract_wip_tokens_and_paths_from_job(
+                        linked['command'],
+                        linked['workdir'],
+                        base_script_roots,
+                        allow_agent_scratch=True,
+                        tracked_files_cache=tracked_files_cache,
+                    )
+                    if linked['status'] in ('running', 'staging', 'dispatching', 'queued'):
+                        if linked['host'] != inventory.coordinator_host:
+                            linked_scope_hosts = sorted({linked['host'], *hosts})
+                            enqueue_remote_script_job(
+                                linked['host'],
+                                source=f"#{linked['id']}",
+                                job_id=linked['id'],
+                                job_name=linked['name'],
+                                item_id=linked.get('item_id'),
+                                workdir=linked['workdir'],
+                                command=linked['command'],
+                                ticket_seq=seq,
+                                scope_hosts=linked_scope_hosts,
+                            )
+                            extra_linked_hosts = [h for h in linked_scope_hosts if h != linked['host']]
+                            if extra_linked_hosts and l_failures:
+                                record_liveness_scan_failures(
+                                    l_failures,
+                                    source=f"#{linked['id']}",
+                                    job_id=linked['id'],
+                                    job_name=linked['name'],
+                                    item_id=linked.get('item_id'),
+                                    host=linked['host'],
+                                    scope_hosts=extra_linked_hosts,
+                                    ticket_seq=seq,
+                                )
+                        elif l_failures:
+                            record_liveness_scan_failures(
+                                l_failures,
+                                source=f"#{linked['id']}",
+                                job_id=linked['id'],
+                                job_name=linked['name'],
+                                item_id=linked.get('item_id'),
+                                host=linked['host'],
+                                scope_hosts=None,
+                                ticket_seq=seq,
+                            )
+                    tokens.extend(t for t in l_toks if t not in tokens)
+                    paths.extend(p for p in l_paths if p not in paths)
             ref = {
                 'label': f'active_lease:#{seq}({state},res={",".join(res_list)})',
-                'paths': paths,
-                'tokens': tokens,
+                'paths': list(dict.fromkeys(paths)),
+                'tokens': list(dict.fromkeys(tokens)),
                 'text': ' '.join(t for t in extra_text if t),
             }
             add_ref(hosts, ref)
@@ -1428,16 +1782,54 @@ def _load_wip_slots_state(
     cutoff: float,
     active_refs: list[dict],
     coordinator_pins: list[dict],
-) -> tuple[dict[str, list[str]], set[str], set[str]]:
-    """Inspect ROOT/wip-slots (fail closed on unreadable dir or malformed JSON: I5)."""
+    *,
+    now_ts: float | None = None,
+    active_item_ids: set[int] | frozenset[int] = frozenset(),
+    active_workdirs: set[str] | frozenset[str] = frozenset(),
+    ignore_workdirs: set[str] | frozenset[str] = frozenset(),
+) -> tuple[dict[str, list[str]], set[str], set[str], dict[str, list[int]]]:
+    """Inspect ROOT/wip-slots (fail closed on unreadable dir or malformed JSON: I5).
+
+    Protects any slot touched within at least 24 hours (even under shorter `--older-than-hours`
+    runs) or referenced by active refs / active job item_id / workdir / pins, while still allowing
+    multi-day unreferenced slots (>24h, closed items) to be reclaimed cleanly.
+
+    Returns ``(slots_map, recent_instances, active_instances, slot_item_ids)``, where
+    ``slot_item_ids[inst]`` lists all recorded ``item_id`` values ONLY when every ``wip-slots``
+    record for ``inst`` carries explicit ``item_id`` attribution (legacy/unattributed slots are
+    omitted so scoped fail-closed blocking keeps them protected conservatively).
+    """
     slots_map: dict[str, list[str]] = {}
     recent_instances: set[str] = set()
     active_instances: set[str] = set()
+    raw_slot_items: dict[str, set[int]] = {}
+    unattributed_instances: set[str] = set()
+    slot_recent_cutoff = min(cutoff, now_ts - WIP_SLOT_MIN_RECENT_SECS) if now_ts is not None else cutoff
+    norm_ignored_workdirs: set[str] = set()
+    for iw in ignore_workdirs:
+        if iw:
+            norm_ignored_workdirs.add(os.path.normpath(iw))
+            try:
+                norm_ignored_workdirs.add(os.path.realpath(iw))
+            except OSError:
+                pass
+    norm_active_workdirs: set[str] = set()
+    for w in active_workdirs:
+        if w:
+            w_cands = {os.path.normpath(w)}
+            try:
+                w_cands.add(os.path.realpath(w))
+            except OSError:
+                pass
+            # [N4] Ignore main-checkout workdir matches so slots built from main checkout rely on item_id/refs.
+            if w_cands & norm_ignored_workdirs:
+                continue
+            norm_active_workdirs.update(w_cands)
     slots_dir = cache_root / 'wip-slots'
     try:
         st_slots = os.lstat(slots_dir)
     except FileNotFoundError:
-        return slots_map, recent_instances, active_instances
+        return slots_map, recent_instances, active_instances, {}
     except OSError as error:
         raise LivenessError(f'cannot stat wip-slots directory ({slots_dir}): {error}') from error
     if not stat.S_ISDIR(st_slots.st_mode):
@@ -1489,8 +1881,33 @@ def _load_wip_slots_state(
             slots_map.setdefault(inst, [])
             if slot not in slots_map[inst]:
                 slots_map[inst].append(slot)
-        if st.st_mtime >= cutoff:
+        if st.st_mtime >= slot_recent_cutoff:
             recent_instances.add(inst)
+        slot_item = data.get('item_id')
+        if slot_item is not None and str(slot_item).strip().isdigit():
+            slot_item_int = int(str(slot_item).strip())
+            raw_slot_items.setdefault(inst, set()).add(slot_item_int)
+            if slot_item_int in active_item_ids:
+                active_instances.add(inst)
+        else:
+            unattributed_instances.add(inst)
+        for wd_key in ('workdir', 'worktree', 'worktree_path'):
+            wd_val = str(data.get(wd_key) or '').strip()
+            if wd_val:
+                wd_cands = {os.path.normpath(wd_val)}
+                try:
+                    wd_cands.add(os.path.realpath(wd_val))
+                except OSError:
+                    pass
+                if not (wd_cands & norm_ignored_workdirs) and (wd_cands & norm_active_workdirs):
+                    active_instances.add(inst)
+        branch_val = str(data.get('branch') or '').strip()
+        if (
+            branch_val
+            and branch_val.lower() not in _WIP_TOKEN_NOISE
+            and host_agent._active_ref_reasons(active_refs, tokens=(branch_val,))
+        ):
+            active_instances.add(inst)
 
     pin_rels = {str(p.get('rel', '')) for p in coordinator_pins}
     for inst, s_list in slots_map.items():
@@ -1506,7 +1923,12 @@ def _load_wip_slots_state(
         if host_agent._active_ref_reasons(active_refs, tokens=toks):
             active_instances.add(inst)
 
-    return slots_map, recent_instances, active_instances
+    slot_item_ids: dict[str, list[int]] = {
+        inst: sorted(iids)
+        for inst, iids in raw_slot_items.items()
+        if iids and inst not in unattributed_instances
+    }
+    return slots_map, recent_instances, active_instances, slot_item_ids
 
 
 def query_open_pr_commits(repository: str = REPOSITORY) -> dict[str, int] | None:
@@ -2446,6 +2868,32 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
         f"Coordinator pins: active={pins_str} | "
         f"open_pr_check={'ok (' + str(report['open_pr_commits_count']) + ' commits)' if report['open_pr_commits_count'] is not None else 'UNAVAILABLE (placement publications fail-closed kept)'}"
     )
+    scan_failures = liveness_info.get('script_scan_failures') or []
+    if scan_failures:
+        lines.append(
+            f"WARNING: active script scan incomplete ({len(scan_failures)} failure(s); "
+            f"scoped WIP containers, wip_root, and wip_run removal BLOCKED fail-closed):"
+        )
+        for sf in scan_failures[:12]:
+            scope_parts: list[str] = []
+            if sf.get('item_id') is not None:
+                scope_parts.append(f"item=#{sf['item_id']}+untagged")
+            else:
+                scope_parts.append('untagged')
+            if sf.get('scope_hosts'):
+                scope_parts.append(f"hosts={','.join(sf['scope_hosts'])}")
+            scope_tag = f" ({', '.join(scope_parts)})" if scope_parts else ''
+            lines.append(
+                f"  - {sf.get('source', '?')}{scope_tag} [{sf.get('reason', '?')}] "
+                f"{sf.get('script', '?')}: {sf.get('detail', '')}"
+            )
+        if len(scan_failures) > 12:
+            lines.append(f"  ... and {len(scan_failures) - 12} more script scan failures")
+    pending_remote = liveness_info.get('remote_script_scan_pending') or []
+    if pending_remote:
+        lines.append(
+            f"NOTE: remote script scan pending on unreachable/error host(s): {', '.join(pending_remote)}"
+        )
 
     for h in report['hosts']:
         t = h.get('totals') or _empty_host_totals()
@@ -2535,6 +2983,8 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
                             'in_use_by_process', 'live_driver_process', 'hard_protected',
                             'invalid_current_symlink', 'crosses_filesystem_mount', 'unreadable_user_procs',
                             'noatime_mount_cannot_verify_usage', 'mount_options_unreadable',
+                            'wip_liveness_incomplete', 'container_removed_this_run',
+                            'active_script_scan_incomplete',
                         ))
                         for r in rs
                     ):
@@ -2645,7 +3095,7 @@ def run_multihost_gc(
         *,
         coordinator_pins_active: int | None,
         open_pr_commits_count: int | None,
-        liveness_summary: dict[str, int | list[str] | None],
+        liveness_summary: dict[str, object],
     ) -> tuple[int, dict]:
         # Aggregate cluster totals & fail-closed exit code.
         totals = {
@@ -2811,6 +3261,48 @@ def run_multihost_gc(
 
     # Fail closed on unreadable/corrupt PeerSwarm SQLite BEFORE touching any host!
     liveness = load_full_liveness()
+    observed_scan_failures_lock = threading.Lock()
+    observed_scan_failures: list[dict] = []
+    observed_scan_failure_keys: set[tuple] = set()
+    observed_remote_jobs_by_host: dict[str, list[dict]] = {}
+    observed_remote_job_keys: set[tuple[str, str]] = set()
+
+    def _record_observed_scan_failure_list(failures: list[dict]) -> None:
+        if not failures:
+            return
+        with observed_scan_failures_lock:
+            for sf in failures:
+                scope_hosts = sf.get('scope_hosts')
+                scope_key = tuple(scope_hosts) if isinstance(scope_hosts, list) else None
+                key = (
+                    str(sf.get('source') or ''),
+                    sf.get('item_id'),
+                    scope_key,
+                    str(sf.get('script') or ''),
+                    str(sf.get('reason') or ''),
+                )
+                if key not in observed_scan_failure_keys:
+                    observed_scan_failure_keys.add(key)
+                    observed_scan_failures.append(dict(sf))
+
+    def _record_observed_scan_failures(liv: PeerswarmLiveness) -> None:
+        _record_observed_scan_failure_list(liv.script_scan_failures)
+        if liv.remote_script_jobs_by_host:
+            with observed_scan_failures_lock:
+                for rhost, rjobs in liv.remote_script_jobs_by_host.items():
+                    for rj in rjobs:
+                        src = str(rj.get('source') or 'remote_job')
+                        rk = (rhost, src)
+                        if rk not in observed_remote_job_keys:
+                            observed_remote_job_keys.add(rk)
+                            observed_remote_jobs_by_host.setdefault(rhost, []).append(dict(rj))
+
+    _record_observed_scan_failures(liveness)
+    if liveness.script_scan_failures:
+        host_agent.log(
+            f'active script scan incomplete ({len(liveness.script_scan_failures)} failure(s)); '
+            f'blocking scoped WIP container/wip_root/wip_run removal fail-closed'
+        )
 
     # Validate coordinator evidence-pins.json BEFORE touching any host!
     host_agent.real.cache_clear()
@@ -2830,9 +3322,18 @@ def run_multihost_gc(
     all_active_refs = list(liveness.global_active_refs)
     for h_refs in liveness.active_refs_by_host.values():
         all_active_refs.extend(h_refs)
-    wip_slots_map, recent_wip_instances, active_wip_instances = _load_wip_slots_state(
+    wip_slots_map, recent_wip_instances, active_wip_instances, wip_slot_item_ids = _load_wip_slots_state(
         cache_root, cutoff, all_active_refs, coordinator_pins_payload,
+        now_ts=now_dt.timestamp(),
+        active_item_ids=liveness.active_item_ids,
+        active_workdirs=liveness.active_job_workdirs,
+        ignore_workdirs={str(inventory.repo_root)},
     )
+    remote_script_allowed_roots = [
+        str(p) for p in dict.fromkeys(
+            Path(os.path.realpath(r)) for r in (inventory.repo_root, inventory.state_dir)
+        )
+    ]
 
     active_sparkinfer_revs, current_pmul_shas = _collect_coordinator_placement_metadata(cache_root)
     repo_si_rev = _read_repo_sparkinfer_revision(inventory.repo_root)
@@ -2916,12 +3417,29 @@ def run_multihost_gc(
         expected_cache_root=None,
     ) -> dict:
         refs = list(cur_liveness.global_active_refs) + list(cur_liveness.active_refs_by_host.get(spec.name, ()))
+        for inst in sorted(recent_wip_instances | active_wip_instances):
+            slot_names = tuple(wip_slots_map.get(inst, ()))
+            ref_toks = list(dict.fromkeys(t for t in (inst, f'wip-{inst}', *slot_names) if t))
+            if ref_toks:
+                refs.append({
+                    'label': f'wip_slot:{"active" if inst in active_wip_instances else "recent"}({inst})',
+                    'paths': [],
+                    'tokens': ref_toks,
+                    'text': '',
+                })
         host_cache_root = str(cache_root) if spec.is_local else None
+        _record_observed_scan_failures(cur_liveness)
         bc_blocks = (
             _build_cache_host_block_reasons(spec, cur_liveness)
             if cleanup_class in ('build-caches', 'all') and not allow_busy
             else []
         )
+        host_scan_failures = [
+            sf for sf in cur_liveness.script_scan_failures
+            if not sf.get('scope_hosts') or spec.name in sf['scope_hosts']
+        ]
+        wip_block_entries = _wip_liveness_block_entries(host_scan_failures)
+        wip_blocks = [b['reason'] for b in wip_block_entries]
         return {
             'host': spec.name,
             'role': spec.role,
@@ -2944,8 +3462,15 @@ def run_multihost_gc(
             'recent_wip_instances': sorted(recent_wip_instances),
             'active_wip_instances': sorted(active_wip_instances),
             'wip_slots_map': wip_slots_map,
+            'wip_slot_item_ids': wip_slot_item_ids,
+            'active_item_ids': sorted(cur_liveness.active_item_ids),
             'active_refs': refs,
             'build_cache_host_block_reasons': bc_blocks,
+            'wip_liveness_block_reasons': wip_blocks,
+            'wip_liveness_blocks': wip_block_entries,
+            'script_scan_failures': host_scan_failures,
+            'remote_script_jobs': list(cur_liveness.remote_script_jobs_by_host.get(spec.name, ())),
+            'remote_script_allowed_roots': remote_script_allowed_roots,
             'active_sparkinfer_revs': sorted(active_sparkinfer_revs),
             'current_pmul_shas': current_pmul_shas,
             'open_pr_commits': open_pr_commits,
@@ -2989,6 +3514,7 @@ def run_multihost_gc(
                         res = exec_local(payload, plan_timeout)
                     else:
                         res = exec_remote(spec.name, payload, plan_timeout)
+                    _record_observed_scan_failure_list(res.get('remote_script_scan_failures') or [])
                     res['active_peerswarm_jobs'] = post_liv.active_jobs_by_host.get(spec.name, [])
                     res['host_lease'] = {'skipped_allow_busy': True}
                     results.append((idx, res))
@@ -3011,6 +3537,7 @@ def run_multihost_gc(
                         res = exec_local(payload, plan_timeout)
                     else:
                         res = exec_remote(spec.name, payload, plan_timeout)
+                    _record_observed_scan_failure_list(res.get('remote_script_scan_failures') or [])
                     res['active_peerswarm_jobs'] = post_liv.active_jobs_by_host.get(spec.name, [])
                     res['host_lease'] = {'lock': grant.lock, 'ticket_seq': grant.ticket_seq}
                     results.append((idx, res))
@@ -3045,13 +3572,17 @@ def run_multihost_gc(
             lease_info: dict,
             lease_log_label: str,
         ) -> None:
-            nonlocal wip_slots_map, recent_wip_instances, active_wip_instances
+            nonlocal wip_slots_map, recent_wip_instances, active_wip_instances, wip_slot_item_ids
             # Refresh wip-slots with live drivers right before apply on this host.
             fresh_all_refs = list(fresh_liveness.global_active_refs)
             for h_refs in fresh_liveness.active_refs_by_host.values():
                 fresh_all_refs.extend(h_refs)
-            wip_slots_map, recent_wip_instances, active_wip_instances = _load_wip_slots_state(
+            wip_slots_map, recent_wip_instances, active_wip_instances, wip_slot_item_ids = _load_wip_slots_state(
                 cache_root, cutoff, fresh_all_refs, coordinator_pins_payload,
+                now_ts=now_dt.timestamp(),
+                active_item_ids=fresh_liveness.active_item_ids,
+                active_workdirs=fresh_liveness.active_job_workdirs,
+                ignore_workdirs={str(inventory.repo_root)},
             )
 
             apply_payload = build_host_payload(
@@ -3071,6 +3602,7 @@ def run_multihost_gc(
                 apply_res = exec_local(apply_payload, apply_timeout)
             else:
                 apply_res = exec_remote(spec.name, apply_payload, apply_timeout)
+            _record_observed_scan_failure_list(apply_res.get('remote_script_scan_failures') or [])
             apply_res['active_peerswarm_jobs'] = fresh_liveness.active_jobs_by_host.get(spec.name, [])
             apply_res['host_lease'] = lease_info
             host_results.append(apply_res)
@@ -3318,6 +3850,19 @@ def run_multihost_gc(
             if installed_sigterm and prev_sigterm is not None:
                 signal.signal(signal.SIGTERM, prev_sigterm)
 
+    remote_script_scan_pending: list[str] = []
+    seen_pending_remote: set[str] = set()
+    for h_res in host_results:
+        h_name = str(h_res.get('host') or '')
+        if h_res.get('status') not in ('unreachable', 'error', 'apply_timeout_deletions_unknown'):
+            continue
+        for rj in observed_remote_jobs_by_host.get(h_name, ()):
+            src = str(rj.get('source') or 'remote_job')
+            entry = f'{src}@{h_name}'
+            if entry not in seen_pending_remote:
+                seen_pending_remote.add(entry)
+                remote_script_scan_pending.append(entry)
+
     return _finalize_report(
         host_results,
         coordinator_pins_active=len(coordinator_pins_payload),
@@ -3326,5 +3871,8 @@ def run_multihost_gc(
             'active_jobs': liveness.active_jobs_count,
             'active_tickets': liveness.active_tickets_count,
             'exclusive_hosts': sorted(liveness.exclusive_hosts.keys()),
+            'script_scan_failures': observed_scan_failures,
+            'wip_slot_removal_blocked': bool(observed_scan_failures),
+            'remote_script_scan_pending': remote_script_scan_pending,
         },
     )

@@ -13,14 +13,15 @@ use cuteafd_core::memory_layout::Category;
 /// The shared qwen scheduler's token selector and its device sampler tables.
 #[derive(Debug, Clone, Copy)]
 pub struct ServingFacts {
-    pub capacity: u32,
+    pub decode: super::decode::DecodeShape,
     pub device_sampling: bool,
 }
 
 impl ServingFacts {
     fn allocations(self, vocab: usize) -> Result<Vec<Allocation>, Refusal> {
+        self.decode.validate_public(1).map_err(|error| Refusal::InvalidFact(error.to_string()))?;
         serving::SelectorOwners {
-            location: Location::coordinator(0), capacity: self.capacity as usize,
+            location: Location::coordinator(0), capacity: self.decode.rows(),
             vocab, device_sampling: self.device_sampling,
         }.allocations("selector", serving::ServingOwners::LIFETIME)
     }
