@@ -670,6 +670,17 @@ class HostedContextProtocolTests(unittest.TestCase):
         self.assertEqual(result["content"], m.Workspace(files).read_file(file, 1, 1))
         self.assertEqual(ht.fixture_result(req, msg("list_dir", '{"path":"."}'), pol)[1]["content"],
                          m.Workspace(files).list_dir("."))
+        seeded=copy.deepcopy(req)
+        seeded["messages"] += [assistant,result]
+        ht.validate_context_opening(seeded,pol)
+        tampered=copy.deepcopy(seeded)
+        tampered["messages"][-1]["content"] += "unverified"
+        with self.assertRaisesRegex(ValueError,"seeded fixture result differs"):
+            ht.validate_context_opening(tampered,pol)
+        tampered=copy.deepcopy(seeded)
+        tampered["messages"][-2]["content"]="unverified assistant text"
+        with self.assertRaisesRegex(ValueError,"unreceipted assistant/tool"):
+            ht.validate_context_opening(tampered,pol)
         for name, args in (("grep", '{"pattern":"x"}'), ("run_tests", '{}'), ("edit", '{}'),
                            ("write_file", '{}'), ("read_file", '{"path":"../README.md"}'),
                            ("read_file", '{"path":"/etc/passwd"}'), ("read_file", '{"path":"./README.md"}'),
@@ -805,6 +816,7 @@ class HostedContextProtocolTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"provider/local token usage differs"):
             ht.reconstruct(renderer,req,raw,old)
         pol = tool_context_policy(old)
+        ht.validate_context_opening(req,pol)
         # Never rebind the paid receipt: direct isolated reconstruction
         # diagnostic only, with no ledger record/seal/new receipt.
         with self.assertRaisesRegex(ValueError,"record binding differs"):

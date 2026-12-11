@@ -655,14 +655,40 @@ def classify_receipt(renderer, attempt, record, resolution, policy):
     return status, (result, raw), amounts
 
 
-def validate_context_opening(request):
-    """Fresh public fixture/user inputs only; a tool history needs its receipt."""
+def validate_context_opening(request, policy):
+    """Fresh user/fixture input, including one exact seeded public read-only pair.
+
+    The original held-out A01 recipe already has a deterministic fixture
+    read_file result in its opening context. This is not a hosted receipt and
+    cannot label gen rows. No arbitrary assistant text or fabricated tool
+    result is allowed by the context schema.
+    """
     messages = request["messages"]
-    if (not all(isinstance(m, dict) and set(m) == {"role", "content"}
-                and m["role"] in ("system", "user") and isinstance(m["content"], str)
-                for m in messages)
-            or not any(m["role"] == "user" for m in messages)):
+    def initial(m):
+        return (isinstance(m, dict) and set(m) == {"role", "content"}
+                and m["role"] in ("system", "user") and isinstance(m["content"], str))
+    split = next((i for i,m in enumerate(messages) if not initial(m)), len(messages))
+    if not any(m["role"] == "user" for m in messages[:split]):
         raise ValueError("hosted context opening cannot supply unreceipted assistant/tool history")
+    suffix = messages[split:]
+    if not suffix:
+        return
+    if (len(suffix) != 2 or not isinstance(suffix[0], dict)
+            or set(suffix[0]) != {"role", "content", "reasoning_content", "tool_calls"}
+            or suffix[0]["role"] != "assistant" or suffix[0]["content"] != ""
+            or suffix[0]["reasoning_content"] != "" or not isinstance(suffix[0]["tool_calls"], list)
+            or len(suffix[0]["tool_calls"]) != 1):
+        raise ValueError("hosted context opening cannot supply unreceipted assistant/tool history")
+    prefix = copy.deepcopy(request)
+    prefix["messages"] = messages[:split]
+    call = suffix[0]["tool_calls"][0]
+    if (not isinstance(call, dict) or call.get("type") != "function"
+            or not isinstance(call.get("id"), str) or not isinstance(call.get("function"), dict)
+            or not isinstance(call["function"].get("name"), str)):
+        raise ValueError("hosted context opening cannot supply unreceipted assistant/tool history")
+    assistant, result = fixture_result(prefix, suffix[0], policy)
+    if suffix != [assistant, result]:
+        raise ValueError("hosted context seeded fixture result differs")
 
 
 def validate_ledger(rows, policy, renderer, *, requested=False, allow_unresolved=False, next_request=None):
@@ -680,7 +706,7 @@ def validate_ledger(rows, policy, renderer, *, requested=False, allow_unresolved
             if stopped or (pending is not None and a["request_sha256"] != pending):
                 raise ValueError("hosted context ledger stopped or continuation wire differs")
             if pending is None:
-                validate_context_opening(attempt_body(a, policy))
+                validate_context_opening(attempt_body(a, policy), policy)
         seen.add(a["request_sha256"])
         status, usable, amounts = classify_receipt(renderer, a, row["response"], row["resolution"], policy)
         if (row["status"] != status or row["accounted"] != amounts
@@ -713,7 +739,7 @@ def validate_ledger(rows, policy, renderer, *, requested=False, allow_unresolved
         if stopped or next_request is None or (pending is not None and sha(ordered(next_request)) != pending):
             raise ValueError("hosted context ledger stopped or continuation wire differs")
         if pending is None:
-            validate_context_opening(next_request)
+            validate_context_opening(next_request, policy)
     extra = [policy["max_call_prompt_tokens"], 1024, policy["max_call_microusd"]] if requested else [0,0,0]
     limits = [policy["max_total_prompt_tokens"], policy["max_total_completion_tokens"], policy["max_total_microusd"]]
     if (len(rows)+int(requested) > policy["max_requests"]
