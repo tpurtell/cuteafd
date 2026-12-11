@@ -118,20 +118,31 @@ mod tests {
                 "isolated Step-5 reconciliation: {}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
             return Ok(());
         }
-        planner_equals_measured_daemon(false)
+        planner_equals_measured_daemon(false, None)
     }
 
     #[test]
     fn public_max_card_planner_equals_measured_daemon_before_allocation() -> Result<()> {
-        planner_equals_measured_daemon(false)
+        planner_equals_measured_daemon(false, None)
     }
 
     #[test]
     fn public_nvfp4_min_card_planner_equals_measured_daemon_before_allocation() -> Result<()> {
-        planner_equals_measured_daemon(true)
+        planner_equals_measured_daemon(true, None)
     }
 
-    fn planner_equals_measured_daemon(nvfp4: bool) -> Result<()> {
+    #[test]
+    fn step5_cpu_decode_budget_planner_equals_measured_daemon() -> Result<()> {
+        for nvfp4 in [false, true] {
+            for budget in [1, 16, 32, 64] {
+                planner_equals_measured_daemon(nvfp4, Some(budget))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn planner_equals_measured_daemon(nvfp4: bool, budget: Option<u32>) -> Result<()> {
+        let sequences = if budget == Some(1) { 1 } else { 16 };
         let ranks = if nvfp4 { 1 } else { 2 };
         let sparks = if nvfp4 { 4 } else { 6 };
         let package = if nvfp4 { "fp8-step5-nvfp4a4" } else { "fp8-step5" };
@@ -275,6 +286,7 @@ mod tests {
             &catalog, Some(&path), unit, ranks, waves, cuteafd_loader::placement::Onboard::Auto)?;
         let base_spark_owners = {
             let probe = RuntimeInputs {
+                decode: cuteafd_loader::plan::families::step5::decode::DecodeShape::for_rows(64)?,
                 vision: None, spark_owners: Vec::new(),
                 spark_bytes: cuteafd_loader::plan::testing::SimulatedHost::raptor().layout().spark_capacities(8),
                 graph_layout: None, decode_graphs: true, bf16_target_head: LayoutOptions::default().bf16_target_head,
@@ -307,12 +319,17 @@ mod tests {
             ((1_048_576, None, full_context_fits, None, 0), cuteafd_core::GqaPlaneKvLayout::Fp8),
         ];
         for ((context, pool, launchable, host, entries), kv_format) in cases {
+            if budget.is_some() && !(context == 262_144 && matches!(kv_format, cuteafd_core::GqaPlaneKvLayout::Fp8)) {
+                continue;
+            }
             if std::env::var_os("CUTEAFD_TEST_STEP5_RECONCILIATION").is_some()
                 && !(context == 262_144 && matches!(kv_format, cuteafd_core::GqaPlaneKvLayout::Fp8)) {
                 continue;
             }
             let opts = LayoutOptions { host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram),
                 step5_kv: kv_format.into(),
+                concurrency: sequences as u64,
+                decode_rows: budget.unwrap_or(64),
                 rtx_bytes: rtx_bytes.clone(),
                 pool_tokens: pool,
                 context_tokens: context,
@@ -324,11 +341,13 @@ mod tests {
             let report = plan_input.plan(
                 &PlanOptions {
                     placement: ExpertPlacement::Sparks { ranks: sparks },
+                    decode_rows: budget,
                     draft_ownership: Some(plan::spec::DraftOwnership::None),
                     layout: Some(opts.clone()),
                     ..Default::default()
                 },
             )?;
+            assert_eq!(report.decode_rows, budget.unwrap_or(64));
             let launchable = launchable
                 || (context > 262_144 && pool.is_none() && matches!(kv_format, cuteafd_core::GqaPlaneKvLayout::Fp8));
             let retention_pressure = host == Some(0) && entries > 0;
@@ -342,7 +361,7 @@ mod tests {
             assert_eq!(report.prefill_unit_rows, Some(daemon.unit_rows));
             assert_eq!(report.prefill_waves, Some(daemon.waves));
             assert_eq!(report.prefill_span_rows, Some(daemon.span_rows));
-            let mut inputs = RuntimeInputs { vision: None, spark_owners: base_spark_owners.clone(),
+            let mut inputs = RuntimeInputs { decode: cuteafd_loader::plan::families::step5::decode::DecodeShape::for_rows(opts.decode_rows as usize)?, vision: None, spark_owners: base_spark_owners.clone(),
                 spark_bytes: cuteafd_loader::plan::testing::SimulatedHost::raptor().layout().spark_capacities(8), graph_layout: None, decode_graphs: opts.decode_graphs,
                 bf16_target_head: opts.bf16_target_head,
                 host: admission::HostInputs::from_contract(&contract, ranks,
@@ -357,14 +376,14 @@ mod tests {
                 rows,
                 waves,
                 unit,
-                sequences: 16,
+                sequences,
                 context, serving_context: cuteafd_loader::placement::planner::Context::pinned(context),
                 requested_pool: pool, target_pool: None,
                 marks: prefix_marks(&<PrefixCli as clap::Parser>::parse_from([
                     "step5", "--host-cache-bytes", &host.map_or_else(|| "auto".into(), |n| n.to_string()),
                     "--prefix-cache-entries", &entries.to_string(),
                     "--prefix-cache-mark-mib", &(opts.mimo_prefix_mark_bytes >> 20).to_string(),
-                ]).prefix, 16),
+                ]).prefix, sequences),
                 peer_diagnostics: false,
                 pending_code: base_code.clone(),
                 // As serve-step5 builds them: pool-first RTX onboarding.
@@ -442,7 +461,8 @@ mod tests {
                 }
             }
             let mark_bytes = live.cache.ranks.iter().map(|r| r.mark_bytes).sum::<u64>();
-            let expected_slots = if entries == 0 { 0 } else if host != Some(0) { 2 } else {
+            let expected_slots = if budget.is_some() { inputs.marks.slots(mark_bytes as usize) }
+                else if entries == 0 { 0 } else if host != Some(0) { 2 } else {
                 cuteafd_core::prefix::mark_slots_for(16, entries, mark_bytes, opts.mimo_prefix_mark_bytes) as usize
             };
             assert_eq!(live.marks, expected_slots);
@@ -466,7 +486,7 @@ mod tests {
             assert_eq!(report.solver_placement.as_ref(), Some(&comparable));
             assert!(live.cache.context >= 262_144 && live.cache.context <= 1_048_576);
             for (rank, reservation) in live.reservations.iter().enumerate() {
-                assert_eq!(reservation.active as u64, live.cache.ranks[rank].bytes * 16);
+                assert_eq!(reservation.active as u64, live.cache.ranks[rank].bytes * sequences as u64);
                 assert_eq!(
                     reservation.marks as u64,
                     live.cache.ranks[rank].mark_bytes * live.marks as u64

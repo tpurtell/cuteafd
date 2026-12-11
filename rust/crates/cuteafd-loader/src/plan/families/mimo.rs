@@ -443,7 +443,7 @@ impl FamilyModel for MimoModel {
 
     fn cache_geometry(&self, options: crate::serving_capacity::CacheOptions)
         -> Result<Option<crate::serving_capacity::FamilyCacheGeometry>, crate::serving_capacity::CacheGeometryError> {
-        use crate::serving_capacity::{mimo_cache_geometry, CacheGeometryError};
+        use crate::serving_capacity::{mimo_cache_geometry_for, CacheGeometryError};
         let available = match &self.spec.speculator {
             Some(SpeculatorSpec::NativeMtp { layers }) => *layers,
             _ => 0,
@@ -451,8 +451,11 @@ impl FamilyModel for MimoModel {
         if options.native_mtp_layers > available {
             return Err(CacheGeometryError::Unsupported { family: "mimo_v2", what: "requested native MTP stages exceed checkpoint tensors" });
         }
-        mimo_cache_geometry(&self.cfg, self.cfg.layers, options.coordinator_ranks, options.mimo_kv,
-            options.native_mtp_layers).map(Some)
+        // The resolved DECODE_ROWS picks the boot capacity the MTP owners and SWA ring follow.
+        let decode = crate::families::mimo_v2::decode_graph::MimoDecodeCapacity::for_rows(
+            usize::try_from(options.decode_rows).map_err(|_| CacheGeometryError::Overflow("MiMo decode rows"))?)?;
+        mimo_cache_geometry_for(&self.cfg, self.cfg.layers, options.coordinator_ranks,
+            options.mimo_kv, options.native_mtp_layers, decode).map(Some)
     }
 
     fn accepts(&self, role: &TensorRole, stem: &str, operand: &mut QuantOperand) -> Result<(), String> {

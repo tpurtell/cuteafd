@@ -162,6 +162,30 @@ fn mimo_automatic_drafter_uses_contents_not_repository_identity() {
     }
 }
 
+/// #595: run-family and the planner read one drafter override, SPECULATOR_MODEL_ID/REVISION.
+#[test]
+fn speculator_model_override_resolves_one_drafter_snapshot_in_launcher_and_plan() {
+    use cuteafd_loader::plan::testing;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let checkpoint = tempfile::tempdir().unwrap();
+    testing::write_snapshot(checkpoint.path(), &testing::mimo_flash_config(), &testing::mimo_flash_tensors(), None);
+    std::fs::create_dir(checkpoint.path().join("dflash")).unwrap();
+    std::fs::write(checkpoint.path().join("dflash/config.json"), "{}").unwrap();
+    let temporary = tempfile::tempdir().unwrap();
+    let interpreter = std::env::var_os("CUTEAFD_TEST_PYTHON")
+        .expect("CUTEAFD_TEST_PYTHON must name the gate's venv Python for launcher checks");
+    let private = tempfile::tempdir().unwrap();
+    let output = launcher_command(interpreter, &private).args(["-I", "-c", r#"
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]) / 'scripts/tests'))
+from test_run_family_dispatch import capture_speculator_override_parity
+capture_speculator_override_parity(*map(Path, sys.argv[2:]))
+"#]).arg(&root).arg(checkpoint.path()).arg(env!("CARGO_BIN_EXE_cuteafd")).arg(temporary.path())
+        .output().unwrap();
+    assert!(output.status.success(), "drafter override parity: {}", String::from_utf8_lossy(&output.stderr));
+}
+
 #[test]
 fn settings_query_reports_final_explicit_speculator_overrides() {
     for family in ["glm5_next", "mimo_v2"] {

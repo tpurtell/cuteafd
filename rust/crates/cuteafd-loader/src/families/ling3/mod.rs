@@ -8,6 +8,7 @@
 pub mod cache;
 pub mod config;
 pub mod weights;
+pub mod vision;
 pub mod workspace;
 
 pub use config::{Ling3Attention, Ling3Config};

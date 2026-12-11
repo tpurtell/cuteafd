@@ -76,9 +76,10 @@ impl MimoKvFormats {
         (live || !name.ends_with("_live")) && self.program_enabled(name)
     }
 
-    /// Required P3-C KV program names for the selected formats and families.
+    /// Required P3-C KV program names for the selected formats and families at the
+    /// boot decode capacity (`_m64` or `_m128` decode attention).
     /// Empty for legacy formats so default/legacy launches never demand P3-C exports.
-    pub fn required_p3c_programs(self, families: &[&str]) -> Vec<String> {
+    pub fn required_p3c_programs(self, families: &[&str], decode: super::decode_graph::MimoDecodeCapacity) -> Vec<String> {
         let mut required = Vec::new();
         for &family in families {
             for (role, layout, staged) in [
@@ -89,7 +90,7 @@ impl MimoKvFormats {
                 let tag = layout.program_tag();
                 required.extend([
                     format!("{family}_{role}_qkv_post{tag}"),
-                    format!("{family}_{role}_attention{tag}_decode_m64"),
+                    format!("{family}_{role}_attention{tag}_decode_{}", decode.program_cap()),
                     format!("{family}_{role}_attention{tag}_prefill_m4096"),
                 ]);
             }
@@ -100,8 +101,9 @@ impl MimoKvFormats {
     /// Fail closed before loading weights if any required P3-C program for the
     /// selected format is absent from the published package; unrelated formats
     /// continue running cleanly.
-    pub fn validate_p3c_programs(self, families: &[&str], has_program: impl Fn(&str) -> bool) -> Result<()> {
-        for name in self.required_p3c_programs(families) {
+    pub fn validate_p3c_programs(self, families: &[&str], decode: super::decode_graph::MimoDecodeCapacity,
+        has_program: impl Fn(&str) -> bool) -> Result<()> {
+        for name in self.required_p3c_programs(families, decode) {
             ensure!(has_program(&name),
                 "MiMo selected KV format (full={}, swa={}) requires missing P3-C program {name}; \
                  export with --p3c-k3-kv or select a published KV format",
@@ -495,28 +497,29 @@ mod tests {
     #[test]
     fn missing_p3c_program_refuses_only_that_format_while_others_run() {
         use cuteafd_core::{GqaRowIntKvLayout, MimoServingKvLayout::Integer};
+        use crate::families::mimo_v2::decode_graph::MimoDecodeCapacity::M64;
         let legacy = MimoKvFormats::default();
         let full_i8_i4 = MimoKvFormats { full: Integer(GqaRowIntKvLayout::I8I4), sliding: MimoKvLayout::I8.into() };
         let full_fp8 = MimoKvFormats { full: MimoKvLayout::Fp8.into(), sliding: MimoKvLayout::I8.into() };
         // Package that has legacy + full_fp8 programs, but is missing `mimof_full_attention_kv_i8_i4_decode_m64`.
         let published: std::collections::BTreeSet<String> = full_fp8
-            .required_p3c_programs(&["mimof", "mimof2"])
+            .required_p3c_programs(&["mimof", "mimof2"], M64)
             .into_iter()
             .chain(
                 full_i8_i4
-                    .required_p3c_programs(&["mimof", "mimof2"])
+                    .required_p3c_programs(&["mimof", "mimof2"], M64)
                     .into_iter()
                     .filter(|name| name != "mimof_full_attention_kv_i8_i4_decode_m64"),
             )
             .collect();
         let has = |name: &str| published.contains(name);
         // Legacy requires zero P3-C programs and still passes.
-        assert!(legacy.required_p3c_programs(&["mimof", "mimof2"]).is_empty());
-        assert!(legacy.validate_p3c_programs(&["mimof", "mimof2"], |_| false).is_ok());
+        assert!(legacy.required_p3c_programs(&["mimof", "mimof2"], M64).is_empty());
+        assert!(legacy.validate_p3c_programs(&["mimof", "mimof2"], M64, |_| false).is_ok());
         // Other published P3-C format (`full_fp8`) still passes.
-        assert!(full_fp8.validate_p3c_programs(&["mimof", "mimof2"], has).is_ok());
+        assert!(full_fp8.validate_p3c_programs(&["mimof", "mimof2"], M64, has).is_ok());
         // Format whose program is missing fails closed naming the exact missing program.
-        let err = full_i8_i4.validate_p3c_programs(&["mimof", "mimof2"], has).unwrap_err();
+        let err = full_i8_i4.validate_p3c_programs(&["mimof", "mimof2"], M64, has).unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("mimof_full_attention_kv_i8_i4_decode_m64"), "{msg}");
     }

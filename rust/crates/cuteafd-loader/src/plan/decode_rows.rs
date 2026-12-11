@@ -310,6 +310,26 @@ mod tests {
         assert!(err.to_string().contains("inkling2_mini_*_m256"), "{err}");
     }
 
+    /// #438: MiMo's runtime is sized for `_m128` (`MimoDecodeCapacity`), but the public cap
+    /// stays 64 until the wide exports are hardware qualified: 64 resolves, 65/96/128 refuse
+    /// naming the missing `mimo*_m128` export, and 129 refuses as well.
+    #[test]
+    fn mimo_keeps_the_public_64_cap_while_the_runtime_admits_128() {
+        let mimo = &crate::plan::families::mimo::MIMO_V2;
+        for gpus in [1, 2] {
+            assert_eq!(resolve(mimo, req(None, 16, 1, gpus, None)).unwrap(), 64);
+            assert_eq!(resolve(mimo, req(Some(64), 16, 1, gpus, None)).unwrap(), 64);
+            for over in [65u32, 96, 128, 129] {
+                let err = resolve(mimo, req(Some(over), 128, 1, gpus, None)).unwrap_err();
+                assert!(matches!(err, PlanError::UnsupportedDecodeRows { value, capacity: 64, .. } if value == over), "{err}");
+                assert!(err.to_string().contains("mimo*_m128"), "{err}");
+            }
+        }
+        use crate::families::mimo_v2::decode_graph::MimoDecodeCapacity;
+        for rows in [65, 96, 128] { assert_eq!(MimoDecodeCapacity::for_rows(rows).unwrap(), MimoDecodeCapacity::M128); }
+        assert!(MimoDecodeCapacity::for_rows(129).is_err());
+    }
+
     #[test]
     fn ergo_supports_128_on_one_or_two_gpus_and_refuses_above_128() {
         let ergo = &crate::plan::families::ergo::ERGO;

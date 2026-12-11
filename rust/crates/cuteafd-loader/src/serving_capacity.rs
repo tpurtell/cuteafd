@@ -312,6 +312,8 @@ pub enum CacheGeometryError {
     Overflow(&'static str),
     #[error("GLM decode rows must be between 1 and 64, got {0}")]
     InvalidGlmDecodeRows(usize),
+    #[error("MiMo DECODE_ROWS must be between 1 and 128 (the widest mimo*_m128 decode programs; no m256 export), got {0}")]
+    InvalidMimoDecodeRows(usize),
     #[error("resident tensor {name}: {what}")]
     ResidentTensor { name: String, what: String },
     #[error("{family} cache geometry unsupported: {what}")]
@@ -1136,10 +1138,28 @@ pub fn mimo_cache_geometry(
     kv: MimoKvFormats,
     mtp_stages: usize,
 ) -> Result<FamilyCacheGeometry, CacheGeometryError> {
+    mimo_cache_geometry_for(cfg, layers, ranks, kv, mtp_stages, Default::default())
+}
+
+/// [`mimo_cache_geometry`] at a boot decode capacity (#438): the SWA window must leave the
+/// capacity's rows free in each 256-row ring (as `MimoEngine::new` checks), and the MTP
+/// drafter's per-row scratch, ids and index buffers are as wide as the capacity.
+pub fn mimo_cache_geometry_for(
+    cfg: &MimoV2Config,
+    layers: usize,
+    ranks: usize,
+    kv: MimoKvFormats,
+    mtp_stages: usize,
+    decode: crate::families::mimo_v2::decode_graph::MimoDecodeCapacity,
+) -> Result<FamilyCacheGeometry, CacheGeometryError> {
     selected("mimo_v2", cfg.layers, layers)?;
+    let decode_rows = decode.rows() as u64;
+    if cfg.window as u64 > MIMO_RING_ROWS - decode_rows {
+        return Err(CacheGeometryError::Unsupported { family: "mimo_v2",
+            what: "sliding window leaves fewer than DECODE_ROWS free rows in its 256-row ring" });
+    }
     if ![1, 2].contains(&ranks)
         || cfg.attention.len() != cfg.layers
-        || cfg.window > 256 - 64
         || cfg.head_dim != 192
         || cfg.v_head_dim != 128
         || cfg.rope_dim != 64
@@ -1214,13 +1234,14 @@ pub fn mimo_cache_geometry(
                 )?,
             ],
         )?;
-        // Four [64,H] BF16 buffers and one [64,2H], plus the ids/index allocations.
+        // Four [rows,H] BF16 buffers and one [rows,2H], plus the ids/index allocations,
+        // each at the decode capacity's rows (every allocation at least 256 bytes).
         costs[0].fixed_state_bytes = sum(
             "MiMo MTP scratch",
             &[
-                product("MiMo MTP hidden scratch", &[12, 64, cfg.hidden as u64])?,
-                product("MiMo MTP ids", &[mtp_stages as u64 + 1, 64, 4])?.max(256),
-                256,
+                product("MiMo MTP hidden scratch", &[12, decode_rows, cfg.hidden as u64])?,
+                product("MiMo MTP ids", &[mtp_stages as u64 + 1, decode_rows, 4])?.max(256),
+                product("MiMo MTP index", &[decode_rows, 4])?.max(256),
             ],
         )?;
     }
@@ -1739,6 +1760,39 @@ mod tests {
                 51200
             );
         }
+    }
+
+    /// #438: the MTP drafter's per-row scratch, ids and index follow the boot decode capacity
+    /// (as `MimoEngine` allocates them), and the SWA window must leave the capacity's rows free
+    /// in its 256-row ring before any weight loads.
+    #[test]
+    fn mimo_mtp_owners_and_window_follow_the_decode_capacity() {
+        use crate::families::mimo_v2::decode_graph::MimoDecodeCapacity::{M128, M64};
+        let cfg = full_mimo(mimo_flash_config(), 9, 39);
+        let kv = MimoKvFormats::legacy(MimoKvLayout::I8, MimoKvLayout::I8);
+        let h = cfg.hidden as u64;
+        for (decode, rows) in [(M64, 64u64), (M128, 128)] {
+            let plain = mimo_cache_geometry_for(&cfg, 48, 2, kv, 0, decode).unwrap();
+            let mtp = mimo_cache_geometry_for(&cfg, 48, 2, kv, 3, decode).unwrap();
+            assert_eq!(mtp.ranks[0].fixed_state_bytes - plain.ranks[0].fixed_state_bytes,
+                12 * rows * h + (4 * rows * 4).max(256) + (rows * 4).max(256), "{rows}");
+            // Only the drafter's fixed scratch widens; rings, marks and pages do not.
+            let narrow = mimo_cache_geometry_for(&cfg, 48, 2, kv, 3, M64).unwrap();
+            assert_eq!(mtp.ranks[0].active_state_per_sequence_bytes, narrow.ranks[0].active_state_per_sequence_bytes);
+            assert_eq!(mtp.ranks[0].retained_mark_bytes, narrow.ranks[0].retained_mark_bytes);
+            assert_eq!(mtp.ranks[1], narrow.ranks[1]);
+        }
+        assert_eq!(mimo_cache_geometry(&cfg, 48, 2, kv, 3).unwrap(), mimo_cache_geometry_for(&cfg, 48, 2, kv, 3, M64).unwrap());
+        // MiMo's programs fix a 128-row window, which leaves exactly 128 ring rows free: any
+        // wider window is refused at planning time under `_m128` for its ring, before the
+        // generic program-geometry check that `_m64` reports.
+        assert_eq!(cfg.window, 128);
+        let mut wide_window = cfg.clone();
+        wide_window.window = 129;
+        let narrow = mimo_cache_geometry_for(&wide_window, 48, 2, kv, 0, M64).unwrap_err();
+        assert!(!narrow.to_string().contains("DECODE_ROWS"), "{narrow}");
+        let error = mimo_cache_geometry_for(&wide_window, 48, 2, kv, 0, M128).unwrap_err();
+        assert!(error.to_string().contains("DECODE_ROWS free rows"), "{error}");
     }
 
     #[test]

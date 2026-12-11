@@ -650,39 +650,44 @@ fn mimo_split_links_charge_decode_and_each_prefill_return_slot() {
     let geometry = ExpertGeometry { hidden: cfg.hidden as u32, experts: cfg.experts as u32,
         topk: cfg.topk as u32, intermediate: cfg.moe_intermediate as u32, layers: cfg.layers as u32,
         activation: cuteafd_core::ExpertActivation::SiluUnclamped };
-    for rows in [64usize, 2048, 4096] {
-        for waves in [1usize, 2, 3] {
-            for input in [MimoExpertInput::Fp8, MimoExpertInput::Bf16, MimoExpertInput::Bf16Decode] {
-                let host = admission::future_host_workspaces(&cfg, rows, waves, 2, 0, 4096, 6,
-                    input, MimoKvFormats::default(), MimoPrefillOutput::LastRow, true, 0, 0, 20, 16384).unwrap();
-                let bytes = |name: &str| host.iter().find(|(n, _)| n == name).unwrap().1;
-                let ingress = match input { MimoExpertInput::Fp8 => SparkIngress::Fp8K32,
-                    MimoExpertInput::Bf16 => SparkIngress::Bf16,
-                    MimoExpertInput::Bf16Decode => SparkIngress::Fp8K32 };
-                let endpoint = SparkEndpoint { capacity: rows as u32, ingress, ring_depth: None, partial_reply_bytes: None };
-                let decode = SparkEndpoint { capacity: 64, ingress: if input.bf16(true) { SparkIngress::Bf16 }
-                    else { SparkIngress::Fp8K32 }, ring_depth: Some(1), partial_reply_bytes: None };
-                assert_eq!(admission::spark_endpoints(rows, input).unwrap(), [decode, endpoint]);
-                let (request, response) = endpoint.wire_bytes(geometry).unwrap();
-                let rings = SparkRings { max_frame_bytes: (64 << 20).max(request).max(response),
-                    depth: 8, slot_bytes: 8 << 20, alignment: 4096 };
-                assert_eq!(layout::spark_endpoints("mimo_v2", waves as u64), 2);
-                assert_eq!(bytes("mimo/transport/rdma-rings"), (endpoint.ring_bytes(geometry, rings).unwrap() + decode.ring_bytes(geometry, rings).unwrap()) as u64 * 6);
-                assert_eq!(bytes("mimo/transport/response-prefix"), (endpoint.response_prefix_bytes().unwrap() + decode.response_prefix_bytes().unwrap()) as u64 * 6);
-                let plane = rows as u64 * cfg.hidden as u64 * 2;
-                assert_eq!(bytes("mimo/spark-intake-upper-bound"), (plane * waves as u64 + 64 * cfg.hidden as u64 * 2) * 6);
-                assert_eq!(bytes("mimo/transport/egress"),
-                    (geometry.compact_wire_bytes(rows as u32, input.bf16(false)).unwrap().0 * waves
-                        + geometry.compact_wire_bytes(64, input.bf16(true)).unwrap().0) as u64);
-                for format in [cuteafd_core::SparkReplyFormat::Bf16, cuteafd_core::SparkReplyFormat::Fp8,
-                    cuteafd_core::SparkReplyFormat::Nvfp4] {
-                    let device = admission::transport_reservations(&cfg, 2, 0, rows, waves, 6, format).unwrap();
-                    let intake = device.iter().find(|item| item.name == "transport.spark_intake_planes").unwrap();
-                    assert_eq!(intake.bytes, 6 * (
-                        cuteafd_core::serving_capacity::spark_intake_allocation_bytes((waves * rows.max(64) * cfg.hidden * 2) as u64).unwrap()
-                        + cuteafd_core::serving_capacity::spark_intake_allocation_bytes((64 * cfg.hidden * 2) as u64).unwrap()));
-                    let peer = admission::transport_reservations(&cfg, 2, 1, rows, waves, 6, format).unwrap();
-                    assert!(!peer.iter().any(|item| item.name == "transport.spark_intake_planes"));
+    // The decode endpoint, intake plane and egress slot follow the boot decode capacity (#438).
+    for (capacity, decode_rows) in [(admission::MimoDecodeCapacity::M64, 64usize), (admission::MimoDecodeCapacity::M128, 128)] {
+        for rows in [64usize, 2048, 4096] {
+            for waves in [1usize, 2, 3] {
+                for input in [MimoExpertInput::Fp8, MimoExpertInput::Bf16, MimoExpertInput::Bf16Decode] {
+                    let host = admission::future_host_workspaces(&cfg, rows, waves, 2, 0, 4096, 6,
+                        input, MimoKvFormats::default(), MimoPrefillOutput::LastRow, true, 0, 0, 20, 16384, capacity).unwrap();
+                    let bytes = |name: &str| host.iter().find(|(n, _)| n == name).unwrap().1;
+                    let ingress = match input { MimoExpertInput::Fp8 => SparkIngress::Fp8K32,
+                        MimoExpertInput::Bf16 => SparkIngress::Bf16,
+                        MimoExpertInput::Bf16Decode => SparkIngress::Fp8K32 };
+                    // Prefill endpoints cover every verify row too (a 64-row unit under the m128 capacity).
+                    let prefill_rows = rows.max(decode_rows);
+                    let endpoint = SparkEndpoint { capacity: prefill_rows as u32, ingress, ring_depth: None, partial_reply_bytes: None };
+                    let decode = SparkEndpoint { capacity: decode_rows as u32, ingress: if input.bf16(true) { SparkIngress::Bf16 }
+                        else { SparkIngress::Fp8K32 }, ring_depth: Some(1), partial_reply_bytes: None };
+                    assert_eq!(admission::spark_endpoints(rows, input, capacity).unwrap(), [decode, endpoint]);
+                    let (request, response) = endpoint.wire_bytes(geometry).unwrap();
+                    let rings = SparkRings { max_frame_bytes: (64 << 20).max(request).max(response),
+                        depth: 8, slot_bytes: 8 << 20, alignment: 4096 };
+                    assert_eq!(layout::spark_endpoints("mimo_v2", waves as u64), 2);
+                    assert_eq!(bytes("mimo/transport/rdma-rings"), (endpoint.ring_bytes(geometry, rings).unwrap() + decode.ring_bytes(geometry, rings).unwrap()) as u64 * 6);
+                    assert_eq!(bytes("mimo/transport/response-prefix"), (endpoint.response_prefix_bytes().unwrap() + decode.response_prefix_bytes().unwrap()) as u64 * 6);
+                    let plane = prefill_rows as u64 * cfg.hidden as u64 * 2;
+                    assert_eq!(bytes("mimo/spark-intake-upper-bound"), (plane * waves as u64 + decode_rows as u64 * cfg.hidden as u64 * 2) * 6);
+                    assert_eq!(bytes("mimo/transport/egress"),
+                        (geometry.compact_wire_bytes(prefill_rows as u32, input.bf16(false)).unwrap().0 * waves
+                            + geometry.compact_wire_bytes(decode_rows as u32, input.bf16(true)).unwrap().0) as u64);
+                    for format in [cuteafd_core::SparkReplyFormat::Bf16, cuteafd_core::SparkReplyFormat::Fp8,
+                        cuteafd_core::SparkReplyFormat::Nvfp4] {
+                        let device = admission::transport_reservations(&cfg, 2, 0, rows, waves, 6, format, capacity).unwrap();
+                        let intake = device.iter().find(|item| item.name == "transport.spark_intake_planes").unwrap();
+                        assert_eq!(intake.bytes, 6 * (
+                            cuteafd_core::serving_capacity::spark_intake_allocation_bytes((waves * rows.max(decode_rows) * cfg.hidden * 2) as u64).unwrap()
+                            + cuteafd_core::serving_capacity::spark_intake_allocation_bytes((decode_rows * cfg.hidden * 2) as u64).unwrap()));
+                        let peer = admission::transport_reservations(&cfg, 2, 1, rows, waves, 6, format, capacity).unwrap();
+                        assert!(!peer.iter().any(|item| item.name == "transport.spark_intake_planes"));
+                    }
                 }
             }
         }

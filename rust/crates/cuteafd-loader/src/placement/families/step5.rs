@@ -490,7 +490,7 @@ impl<'a> Step5Recipe<'a> {
                 let requests = vec![rows * 4, rows * 4096 * 2, rows * 4096 * 4];
                 ensure!(checked_sum(requests.iter().copied())? == input_bytes(inputs.rows)?, "Step-5 input request inventory");
                 physical(&mut fixed, &mut backings, rank, Category::Workspace, "Step-5 input", requests)?;
-                let capacity = inputs.rows.min(64);
+                let capacity = inputs.decode.rows();
                 let mut requests = cuteafd_core::target_sampler_allocations(capacity, cfg.vocab)
                     .map_err(anyhow::Error::msg)?.into_iter().filter(|a| !a.pinned)
                     .map(|a| a.bytes as u64).collect::<Vec<_>>();

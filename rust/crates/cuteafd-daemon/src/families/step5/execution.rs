@@ -21,7 +21,9 @@ use cuteafd_core::memory_layout::ArenaTag;
 
 const H: usize = 4096;
 
-fn decode_peer_bytes(capacity: usize) -> usize { capacity.min(64) * H * 4 }
+fn decode_peer_bytes(capacity: usize) -> usize {
+    super::live_rows::decode_rows(capacity) * H * 4
+}
 
 /// Immutable headers are shared across every native plan and allocation in a launch.
 pub(super) struct NativePlan {

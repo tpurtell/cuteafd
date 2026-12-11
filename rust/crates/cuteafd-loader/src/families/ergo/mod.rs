@@ -17,6 +17,10 @@ pub use config::{residual_gate_factors, ErgoAttention, ErgoConfig};
 /// The checkpoint's compiled context length (`max_position_embeddings`).
 pub const COMPILED_CONTEXT: usize = 1 << 20;
 
+/// The default external dSpark drafter (#530) and the revision the Ergo cards run.
+pub const DSPARK_MODEL: &str = "Amazon-FMR/Ergo-dspark";
+pub const DSPARK_REVISION: &str = "dd6ea892381880c614a3b6167efb37ebd6dc781f";
+
 
 /// Remote execution worlds backed by the exact private native AOT registry.
 /// Provisional storage slicing is not evidence of an executable rank program.

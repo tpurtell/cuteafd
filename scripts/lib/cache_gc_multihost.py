@@ -54,6 +54,8 @@ LivenessError = host_agent.LivenessError
 HOST_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]*$')
 ACTOR_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
 SESSION_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$')
+RESOURCE_LOCK_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
+REQUIRED_LOCKS_ENV = 'CACHE_GC_REQUIRED_LOCKS'
 SYSTEMD_UNIT_SLUG_RE = re.compile(
     r'^peerswarm-cuteafd-(.+?)(?:-\d{8}-\d{6}-r\d+-[0-9a-f]+)?\.(?:service|timer)$'
 )
@@ -147,6 +149,7 @@ class LeaseGrant:
     status: str = 'ok'  # 'ok' | 'skipped' | 'error'
     skip_reason: str = ''
     detail: str = ''
+    granted_resources: tuple[str, ...] = ()
 
 
 @dataclass
@@ -170,6 +173,76 @@ def validate_session_id(raw: str | None) -> str | None:
             f'invalid --session {raw!r}: must match [A-Za-z0-9][A-Za-z0-9._:-]{{0,127}}'
         )
     return cleaned
+
+
+def parse_required_locks(raw: str | None) -> tuple[str, ...] | None:
+    """Parse and validate CACHE_GC_REQUIRED_LOCKS (comma-separated resource lock names; fail closed)."""
+    if raw is None:
+        return None
+    if not raw.strip():
+        raise ConfigError(
+            f'invalid {REQUIRED_LOCKS_ENV}: value must be a non-empty comma-separated list of resource lock names'
+        )
+    locks: list[str] = []
+    seen: set[str] = set()
+    for part in raw.split(','):
+        cleaned = part.strip()
+        if not cleaned:
+            raise ConfigError(
+                f'invalid {REQUIRED_LOCKS_ENV} {raw!r}: contains empty resource lock name'
+            )
+        if not RESOURCE_LOCK_RE.fullmatch(cleaned):
+            raise ConfigError(
+                f'invalid {REQUIRED_LOCKS_ENV} {raw!r}: malformed resource lock name {cleaned!r}'
+            )
+        if cleaned not in seen:
+            seen.add(cleaned)
+            locks.append(cleaned)
+    return tuple(locks)
+
+
+def _validate_required_exclusive_locks(
+    inventory: ClusterInventory,
+    spec: HostSpec,
+    required_locks: tuple[str, ...],
+) -> LeaseGrant | None:
+    """Verify CACHE_GC_REQUIRED_LOCKS is known in peerswarm.toml and covered by spec's exclusive build locks.
+
+    Returns ``None`` when satisfied, or an error ``LeaseGrant`` (fail-closed, zero lease/deletion) on mismatch.
+    """
+    computed_lock = inventory.host_exclusive_build_lock.get(
+        spec.name, inventory.host_shared_lock.get(spec.name, ''),
+    )
+    computed_parts = [lk for lk in computed_lock.split(',') if lk]
+    known_resources = set(inventory.resource_capacities.keys())
+    unknown = [lk for lk in required_locks if lk not in known_resources]
+    if unknown:
+        return LeaseGrant(
+            acquired=False,
+            lock=computed_lock,
+            exclusive=True,
+            status='error',
+            skip_reason='required_locks_unknown',
+            detail=(
+                f'{REQUIRED_LOCKS_ENV} requires unknown resource lock(s) not defined in peerswarm.toml: '
+                f'{",".join(unknown)}'
+            ),
+        )
+    computed_set = set(computed_parts)
+    uncovered = [lk for lk in required_locks if lk not in computed_set]
+    if uncovered:
+        return LeaseGrant(
+            acquired=False,
+            lock=computed_lock,
+            exclusive=True,
+            status='error',
+            skip_reason='required_locks_uncovered',
+            detail=(
+                f'{REQUIRED_LOCKS_ENV} requires lock(s) {",".join(uncovered)} not covered by host '
+                f'{spec.name!r} exclusive build lock set {computed_lock or "<none>"!r}'
+            ),
+        )
+    return None
 
 
 def _validate_hostname(name: str) -> str:
@@ -416,6 +489,234 @@ def _existing_tables(conn: sqlite3.Connection) -> set[str]:
     return {str(r[0]) for r in rows}
 
 
+_PEERSWARM_GC_VALUE_OPTS = frozenset({
+    '--root', '--host', '--kinds', '--older-than-hours',
+    '--actor', '--session', '--out', '--request',
+})
+_PEERSWARM_GC_BOOL_OPTS = frozenset({'--apply', '--plan', '--json'})
+_PEERSWARM_DISK_VALUE_OPTS = frozenset({'--root', '--scan-out', '--host'})
+_PEERSWARM_DISK_BOOL_OPTS = frozenset({'--json'})
+
+
+def _normalize_peerswarm_host(raw: str | None, coordinator_host: str) -> str:
+    h = (raw or '').strip()
+    if not h or h == 'local':
+        return coordinator_host
+    return h
+
+
+def _parse_peerswarm_remote_driver_targets(
+    *,
+    jhost: str,
+    jlocks: list,
+    jname: str,
+    jcmd: str,
+    inventory: ClusterInventory,
+    resolved_peerswarm_bin: str | None = None,
+) -> tuple[str, ...] | None:
+    """Return canonical remote target hosts for a PeerSwarm #585 remote driver job, else None (fail closed).
+
+    Per PeerSwarm #585 R2 (I4), every dashboard cleanup/preview/storage-scan driver runs on the
+    coordinator with empty ``locks_json`` and names its remote target host(s) via ``--host``.
+    Returns a non-empty tuple of canonical remote hosts ONLY when all 5 structural conditions hold;
+    otherwise returns ``None`` so the job stays attributed to ``inventory.coordinator_host``.
+    """
+    # 1. Must be a coordinator job holding no static locks on the job row itself.
+    if jhost != inventory.coordinator_host or jlocks:
+        return None
+
+    # 2. Command must parse cleanly as non-empty POSIX argv via shlex.split.
+    if not jcmd or not jcmd.strip():
+        return None
+    try:
+        argv = shlex.split(jcmd)
+    except ValueError:
+        return None
+    if not argv:
+        return None
+
+    # 3. argv[0] basename must be "peerswarm" (or exact resolved path matching _resolve_peerswarm_bin).
+    exe0 = argv[0]
+    if not exe0 or exe0.endswith('/'):
+        return None
+    exe_ok = os.path.basename(exe0) == 'peerswarm'
+    if not exe_ok and resolved_peerswarm_bin:
+        try:
+            ps_path = shutil.which(resolved_peerswarm_bin) or resolved_peerswarm_bin
+            ps_resolved = Path(ps_path).resolve()
+            exe_path = Path(exe0)
+            if exe0 == resolved_peerswarm_bin:
+                exe_ok = True
+            elif exe_path.is_absolute():
+                exe_ok = exe_path.resolve() == ps_resolved
+            elif '/' not in exe0:
+                which_exe0 = shutil.which(exe0)
+                exe_ok = bool(which_exe0) and Path(which_exe0).resolve() == ps_resolved
+        except OSError:
+            exe_ok = False
+    if not exe_ok:
+        return None
+
+    try:
+        repo_root_resolved = inventory.repo_root.resolve()
+    except OSError:
+        return None
+
+    def _validate_root(raw_root: str) -> bool:
+        if not raw_root or raw_root.startswith('-'):
+            return False
+        root_path = Path(raw_root)
+        if not root_path.is_absolute():
+            return False
+        try:
+            return root_path.resolve() == repo_root_resolved
+        except OSError:
+            return False
+
+    # Parse optional global options before the subcommand (`--root <p>` / `--root=<p>`, `--json`).
+    idx = 1
+    seen_root = False
+    while idx < len(argv):
+        tok = argv[idx]
+        if tok == '--root':
+            if seen_root or idx + 1 >= len(argv):
+                return None
+            if not _validate_root(argv[idx + 1]):
+                return None
+            seen_root = True
+            idx += 2
+        elif tok.startswith('--root='):
+            if seen_root:
+                return None
+            if not _validate_root(tok[len('--root='):]):
+                return None
+            seen_root = True
+            idx += 1
+        elif tok == '--json':
+            idx += 1
+        elif tok.startswith('-'):
+            return None
+        else:
+            break
+
+    if idx >= len(argv):
+        return None
+    subcmd = argv[idx]
+    idx += 1
+
+    # 4. Subcommand must be strictly `gc` (--apply or --plan + --host + matching job name)
+    #    or `disk` (--scan-out + --host + matching job name).
+    if subcmd not in ('gc', 'disk'):
+        return None
+
+    value_opts = _PEERSWARM_GC_VALUE_OPTS if subcmd == 'gc' else _PEERSWARM_DISK_VALUE_OPTS
+    bool_opts = _PEERSWARM_GC_BOOL_OPTS if subcmd == 'gc' else _PEERSWARM_DISK_BOOL_OPTS
+
+    raw_host: str | None = None
+    has_apply = False
+    has_plan = False
+    has_scan_out = False
+    has_request = False
+    has_out = False
+
+    while idx < len(argv):
+        tok = argv[idx]
+        if not tok.startswith('--') or tok == '--':
+            return None
+        if '=' in tok:
+            opt, val = tok.split('=', 1)
+            if opt not in value_opts:
+                return None
+            idx += 1
+        elif tok in bool_opts:
+            if tok == '--apply':
+                if has_apply:
+                    return None
+                has_apply = True
+            elif tok == '--plan':
+                if has_plan:
+                    return None
+                has_plan = True
+            idx += 1
+            continue
+        elif tok in value_opts:
+            if idx + 1 >= len(argv):
+                return None
+            opt = tok
+            val = argv[idx + 1]
+            idx += 2
+        else:
+            return None
+
+        if opt == '--root':
+            if seen_root or not _validate_root(val):
+                return None
+            seen_root = True
+        elif opt == '--host':
+            if raw_host is not None or not val or not val.strip() or val.startswith('-'):
+                return None
+            raw_host = val
+        elif opt == '--scan-out':
+            if has_scan_out or not val or not val.strip() or val.startswith('-'):
+                return None
+            has_scan_out = True
+        elif opt == '--request':
+            if has_request or not val or not val.strip() or val.startswith('-'):
+                return None
+            has_request = True
+        elif opt == '--out':
+            if has_out or not val or not val.strip() or val.startswith('-'):
+                return None
+            has_out = True
+        else:
+            if not val or val.startswith('-'):
+                return None
+
+    if raw_host is None:
+        return None
+
+    if subcmd == 'gc':
+        if has_apply == has_plan:
+            return None
+        if has_apply:
+            if has_out or not (jname.startswith('host-gc-apply-') and len(jname) > len('host-gc-apply-')):
+                return None
+        else:
+            if has_request or not (jname.startswith('host-gc-plan-') and len(jname) > len('host-gc-plan-')):
+                return None
+        raw_targets = raw_host.split(',')
+    else:
+        if not has_scan_out:
+            return None
+        if not (jname.startswith('host-storage-') and len(jname) > len('host-storage-')):
+            return None
+        if ',' in raw_host:
+            return None
+        raw_targets = [raw_host]
+
+    # 5. Every parsed target host (canonicalized via normalize_host) must be a known host in
+    #    inventory.hosts, non-duplicate, and MUST NOT include inventory.coordinator_host.
+    targets: list[str] = []
+    seen_targets: set[str] = set()
+    for part in raw_targets:
+        stripped = part.strip()
+        if not stripped:
+            return None
+        canon = _normalize_peerswarm_host(stripped, inventory.coordinator_host)
+        if canon not in inventory.hosts:
+            return None
+        if canon == inventory.coordinator_host:
+            return None
+        if canon in seen_targets:
+            return None
+        seen_targets.add(canon)
+        targets.append(canon)
+
+    if not targets:
+        return None
+    return tuple(targets)
+
+
 def load_peerswarm_liveness(
     db_path: Path,
     inventory: ClusterInventory,
@@ -423,6 +724,7 @@ def load_peerswarm_liveness(
     sqlite_timeout: float = 5.0,
     ignore_job_ids: set[int] | None = None,
     ignore_ticket_seqs: set[int] | None = None,
+    peerswarm_bin: str | None = None,
 ) -> PeerswarmLiveness:
     """Open PeerSwarm SQLite strictly read-only and extract active jobs, leases, and exclusive hosts."""
     if not db_path.is_file():
@@ -461,10 +763,9 @@ def load_peerswarm_liveness(
             )
 
         def normalize_host(raw: str | None) -> str:
-            h = (raw or '').strip()
-            if not h or h == 'local':
-                return inventory.coordinator_host
-            return h
+            return _normalize_peerswarm_host(raw, inventory.coordinator_host)
+
+        resolved_peerswarm_bin = _resolve_peerswarm_bin(inventory.repo_root, peerswarm_bin)
 
         def map_resources_to_hosts(res_list: list[str]) -> list[str]:
             mapped: list[str] = []
@@ -518,13 +819,27 @@ def load_peerswarm_liveness(
                     raise ValueError('locks_json is not a list')
             except ValueError as error:
                 raise LivenessError(f'malformed locks_json on active job #{jid}: {error}') from error
-            hosts = [jhost]
-            for h in map_resources_to_hosts([str(x) for x in jlocks]):
-                if h not in hosts:
-                    hosts.append(h)
-            liveness.active_jobs_by_host.setdefault(jhost, []).append({
+            remote_driver_targets = _parse_peerswarm_remote_driver_targets(
+                jhost=jhost,
+                jlocks=jlocks,
+                jname=jname,
+                jcmd=jcmd,
+                inventory=inventory,
+                resolved_peerswarm_bin=resolved_peerswarm_bin,
+            )
+            job_entry = {
                 'id': jid, 'name': jname, 'status': jstatus, 'peer_id': jpeer, 'workdir': jworkdir,
-            })
+            }
+            if remote_driver_targets is not None:
+                hosts = list(remote_driver_targets)
+                for target_host in remote_driver_targets:
+                    liveness.active_jobs_by_host.setdefault(target_host, []).append(dict(job_entry))
+            else:
+                hosts = [jhost]
+                for h in map_resources_to_hosts([str(x) for x in jlocks]):
+                    if h not in hosts:
+                        hosts.append(h)
+                liveness.active_jobs_by_host.setdefault(jhost, []).append(job_entry)
             ref = {
                 'label': f'active_job:#{jid}({jname})',
                 'paths': [jworkdir] if jworkdir else [],
@@ -925,25 +1240,92 @@ def acquire_peerswarm_host_lease(
 
         deadline = time.monotonic() + max(LEASE_READY_TIMEOUT_SECS, float(wait_val) + 15.0)
         granted_info = None
+        ready_read_error: str | None = None
         while time.monotonic() < deadline:
             if ready_file.is_file():
                 try:
                     granted_info = json.loads(ready_file.read_text(encoding='utf-8'))
-                except (OSError, ValueError):
-                    granted_info = {}
+                except (OSError, ValueError) as error:
+                    ready_read_error = str(error)
+                    granted_info = None
                 break
             if proc.poll() is not None:
                 break
             time.sleep(0.025)
 
+        def _fail_grant(skip_reason: str, detail: str) -> LeaseGrant:
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+            return LeaseGrant(
+                acquired=False,
+                lock=lock_name,
+                exclusive=exclusive,
+                status='error',
+                skip_reason=skip_reason,
+                detail=detail,
+            )
+
+        if ready_read_error is not None:
+            yield _fail_grant(
+                'lease_grant_malformed',
+                f'peerswarm resource hold ready-file unreadable/malformed: {ready_read_error}',
+            )
+            return
+
         if granted_info is not None:
-            seq = granted_info.get('ticket_seq') if isinstance(granted_info, dict) else None
+            if not isinstance(granted_info, dict):
+                yield _fail_grant(
+                    'lease_grant_malformed',
+                    f'peerswarm resource hold ready-file root must be a JSON object (got {type(granted_info).__name__})',
+                )
+                return
+            requested_locks = tuple(lk for lk in lock_name.split(',') if lk)
+            granted_res = requested_locks
+            raw_res = granted_info.get('resources')
+            if raw_res is not None:
+                if not isinstance(raw_res, list) or not all(isinstance(r, str) for r in raw_res):
+                    yield _fail_grant(
+                        'lease_grant_malformed',
+                        f'peerswarm resource hold ready-file contained invalid resources: {raw_res!r}',
+                    )
+                    return
+                granted_res = tuple(raw_res)
+                missing_granted = [lk for lk in requested_locks if lk not in granted_res]
+                if missing_granted:
+                    yield _fail_grant(
+                        'lease_grant_mismatch',
+                        (
+                            f'peerswarm resource hold granted {",".join(granted_res) or "<none>"} '
+                            f'which is missing requested lock(s): {",".join(missing_granted)}'
+                        ),
+                    )
+                    return
+            elif exclusive:
+                yield _fail_grant(
+                    'lease_grant_malformed',
+                    'peerswarm resource hold ready-file missing resources list for --exclusive lease',
+                )
+                return
+            if exclusive and 'exclusive' in granted_info and granted_info.get('exclusive') is not True:
+                yield _fail_grant(
+                    'lease_not_exclusive',
+                    f'peerswarm resource hold granted non-exclusive ticket for --exclusive request {lock_name!r}',
+                )
+                return
+            seq = granted_info.get('ticket_seq')
+            if seq is not None and (isinstance(seq, bool) or not isinstance(seq, int)):
+                yield _fail_grant(
+                    'lease_grant_malformed',
+                    f'peerswarm resource hold ready-file ticket_seq is malformed: {seq!r}',
+                )
+                return
             yield LeaseGrant(
                 acquired=True,
                 lock=lock_name,
-                ticket_seq=int(seq) if seq is not None else None,
+                ticket_seq=seq,
                 exclusive=exclusive,
                 status='ok',
+                granted_resources=granted_res,
             )
             return
 
@@ -2213,6 +2595,7 @@ def run_multihost_gc(
             '(generate and review a plan first with --plan --plan-out FILE)'
         )
     validated_session = validate_session_id(session_id)
+    required_locks = parse_required_locks(os.environ.get(REQUIRED_LOCKS_ENV))
 
     actor_name, actor_source = validate_actor(actor)
     now_dt = (now_utc or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
@@ -2244,7 +2627,12 @@ def run_multihost_gc(
     own_job_ids = {int(own_job_env)} if own_job_env.isdigit() else set()
 
     def load_full_liveness(ignore_ticket_seqs: set[int] | None = None) -> PeerswarmLiveness:
-        liv = load_peerswarm_liveness(db_path, inventory, ignore_ticket_seqs=ignore_ticket_seqs)
+        liv = load_peerswarm_liveness(
+            db_path,
+            inventory,
+            ignore_ticket_seqs=ignore_ticket_seqs,
+            peerswarm_bin=peerswarm_bin,
+        )
         api_excl = query_peerswarm_exclusive_hosts(
             inventory,
             ignore_ticket_seqs=ignore_ticket_seqs,
@@ -2544,7 +2932,26 @@ def run_multihost_gc(
                     }
                     expected_cr = plan_res.get('cache_root')
 
-                # Re-check PeerSwarm DB BEFORE acquiring shared host lease!
+                # Acquire PeerSwarm host lease for the entire apply session on this host:
+                # shared build slot for scraps (I7), exclusive host build lock(s) for build-caches/all (I-B).
+                # Belt-and-braces (#585 R4): when CACHE_GC_REQUIRED_LOCKS is set, verify every required lock
+                # is defined in peerswarm.toml and covered by this host's exclusive build lock set BEFORE
+                # acquiring any lease or removing anything.
+                apply_exclusive = cleanup_class in ('build-caches', 'all')
+                if apply_exclusive and required_locks is not None:
+                    req_err = _validate_required_exclusive_locks(inventory, spec, required_locks)
+                    if req_err is not None:
+                        res = _lease_unavailable_host_report(spec, req_err)
+                        host_results.append(res)
+                        _append_host_audit_fsync(
+                            cache_root, res, ts=now_iso, run_id=run_id,
+                            actor=actor_name, actor_source=actor_source, is_local=spec.is_local,
+                            session_id=validated_session, cleanup_class=cleanup_class,
+                        )
+                        completed_hosts.append(spec.name)
+                        continue
+
+                # Re-check PeerSwarm DB BEFORE acquiring host lease!
                 pre_liveness = load_full_liveness()
                 pre_excl = pre_liveness.exclusive_hosts.get(spec.name)
                 if pre_excl:
@@ -2558,10 +2965,7 @@ def run_multihost_gc(
                     completed_hosts.append(spec.name)
                     continue
 
-                # Acquire PeerSwarm host lease for the entire apply session on this host:
-                # shared build slot for scraps (I7), exclusive host build lock(s) for build-caches/all (I-B).
                 # Add LEASE_MAX_RUN_MARGIN_SECS headroom so the lease outlives post-grant checks & remote timeout (N-R4-2).
-                apply_exclusive = cleanup_class in ('build-caches', 'all')
                 with _acquire_lease(
                     spec,
                     mode='apply',
@@ -2578,6 +2982,37 @@ def run_multihost_gc(
                         )
                         completed_hosts.append(spec.name)
                         continue
+
+                    if apply_exclusive and required_locks is not None:
+                        held_locks = set(
+                            grant.granted_resources or tuple(lk for lk in grant.lock.split(',') if lk)
+                        )
+                        missing_held = [lk for lk in required_locks if lk not in held_locks]
+                        if not grant.exclusive or missing_held:
+                            detail = (
+                                f'acquired host lease {grant.lock!r} (exclusive={grant.exclusive}) does not satisfy '
+                                f'{REQUIRED_LOCKS_ENV}={",".join(required_locks)}'
+                                + (f' (missing: {",".join(missing_held)})' if missing_held else '')
+                            )
+                            res = _lease_unavailable_host_report(
+                                spec,
+                                LeaseGrant(
+                                    acquired=False,
+                                    lock=grant.lock,
+                                    exclusive=True,
+                                    status='error',
+                                    skip_reason='required_locks_not_held',
+                                    detail=detail,
+                                ),
+                            )
+                            host_results.append(res)
+                            _append_host_audit_fsync(
+                                cache_root, res, ts=now_iso, run_id=run_id,
+                                actor=actor_name, actor_source=actor_source, is_local=spec.is_local,
+                                session_id=validated_session, cleanup_class=cleanup_class,
+                            )
+                            completed_hosts.append(spec.name)
+                            continue
 
                     # Re-check PeerSwarm DB & wip-slots AFTER acquiring lease (closes cross-resource race!).
                     own_seq = {grant.ticket_seq} if grant.ticket_seq is not None else None

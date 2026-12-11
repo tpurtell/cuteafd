@@ -128,6 +128,9 @@ pub(crate) struct ServeArgs {
     listen: String,
     #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u8).range(1..=64))]
     max_sequences: u8,
+    /// Total anchor and draft rows in one live verify step; M64 owners stay compiled.
+    #[arg(long, default_value = "auto")]
+    decode_rows: cuteafd_loader::plan::decode_rows::DecodeRowsSetting,
     #[arg(long)]
     model_id: Option<String>,
     #[command(flatten)]
@@ -172,10 +175,28 @@ impl ServeArgs {
         Ok(Step5KvFormats::resolve(default.into(), Some(self.kv_cache), sliding)?)
     }
 
+    fn decode_shape(&self) -> Result<cuteafd_loader::plan::families::step5::decode::DecodeShape> {
+        use cuteafd_loader::plan::{decode_rows::DecodeRowsRequest, families::step5::decode::DecodeShape};
+        let decode = DecodeShape::resolve_public(DecodeRowsRequest {
+            requested: self.decode_rows.as_option(),
+            concurrency: u64::from(self.max_sequences),
+            decode_lanes: 1,
+            rtx_gpus: if self.split_device.is_some() { 2 } else { 1 },
+            draft_length: self.draft_length.draft_length.map(u32::try_from).transpose()?,
+        })?;
+        cuteafd_bench::context::set_resolved("decode-rows", &decode.rows().to_string());
+        Ok(decode)
+    }
+
     fn validate(&self) -> Result<()> {
+        self.validate_shape(self.shape()?, self.decode_shape()?)
+    }
+
+    fn validate_shape(&self, shape: cuteafd_loader::serving_capacity::prefill_waves::PrefillPlan,
+        decode: cuteafd_loader::plan::families::step5::decode::DecodeShape) -> Result<()> {
         self.kv_formats()?;
         cuteafd_core::concurrency::validate("step5", u64::from(self.max_sequences))?;
-        let shape = self.shape()?;
+        decode.validate_public_extent(usize::from(self.max_sequences), usize::try_from(shape.unit_rows)?)?;
         ensure!(self.device >= 0 && self.split_device.is_none_or(|d| d >= 0 && d != self.device),
             "Step-5 needs one GPU or two distinct actual GPUs");
         // Transport check only: the checkpoint's own format and the shared
@@ -310,7 +331,8 @@ fn with_backend<T>(args: &ServeArgs,
     resolved.prefill_rows = u32::try_from(shape.unit_rows)?;
     resolved.prefill_waves = u8::try_from(shape.waves)?;
     let args = &resolved;
-    args.validate()?;
+    let decode = args.decode_shape()?;
+    args.validate_shape(shape, decode)?;
     let startup = std::time::Instant::now();
     let view = args.attention.selected_view.clone().map(Ok)
         .unwrap_or_else(|| args.attention.select(&args.snapshot))?;
@@ -376,7 +398,7 @@ fn with_backend<T>(args: &ServeArgs,
     let reserve = cuteafd_loader::placement::reserve::gpu("step5");
     let graph_layout = cuteafd_loader::serving_capacity::step5_graphs::Step5GraphLayout::resolve(
         &catalog, &contract, ids.len(), args.peers.len());
-    let mut inputs = RuntimeInputs { vision: None, spark_owners: Vec::new(), spark_bytes: cuteafd_loader::serving_capacity::spark_memory::runtime_bytes(&args.peers.iter().map(ToString::to_string).collect::<Vec<_>>())?, graph_layout, decode_graphs: args.decode_graphs, bf16_target_head: crate::shared::target_head::TargetHead::configured().blas_head(true),
+    let mut inputs = RuntimeInputs { decode, vision: None, spark_owners: Vec::new(), spark_bytes: cuteafd_loader::serving_capacity::spark_memory::runtime_bytes(&args.peers.iter().map(ToString::to_string).collect::<Vec<_>>())?, graph_layout, decode_graphs: args.decode_graphs, bf16_target_head: crate::shared::target_head::TargetHead::configured().blas_head(true),
         host: Default::default(), resident_weight_limit: Some(crate::shared::memory::budget::resident_weight_limit()), spark_reply_formats: cuteafd_core::spark_reply::requested(), full_format: formats.full, kv_format: formats.sliding, inventory: Inventory { gpus: measured.baselines(&[]).into_iter()
         .map(|(capacity_bytes, baseline)| GpuBudget { capacity_bytes, baseline, reserve_bytes: reserve }).collect(),
         spark_ranks: args.peers.len(), peer_access: ids.len() == 2 }, rows: usize::try_from(shape.span_rows)?,
@@ -608,7 +630,7 @@ fn with_backend<T>(args: &ServeArgs,
     let mut execution = Execution::bind_native(&checkpoint, ownership, native, caches_ref, stages_ref, inputs.rows,
         transport, 92, 1)?;
     execution.configure_graphs(args.decode_graphs, args.decode_graph_buckets, graph_layout)?;
-    let backend = Step5Backend::new(&execution, caches.iter().collect(), &embedding, &target_input)?
+    let backend = Step5Backend::new(&execution, caches.iter().collect(), &embedding, &target_input, inputs.decode)?
         .with_served_context(usize::try_from(admission.solved.served_context())?)?
         .with_admitted_host(admission.host_cache_bytes, admission.host_geometry)
         .with_prefill_depth(crate::shared::prefill_depth::PrefillDepth::new(usize::from(args.prefill_waves),
@@ -934,6 +956,41 @@ mod tests {
     }
 
     #[test]
+    fn step5_cpu_decode_daemon_and_planner_capacity_contract() -> Result<()> {
+        use cuteafd_loader::plan::{decode_rows::DecodeRowsRequest,
+            families::step5::decode::{DecodeCapacity, DecodeShape}};
+        for gpus in [1, 2] {
+            for (requested, sequences) in [(None, 16u8), (Some(1), 1), (Some(16), 16),
+                (Some(32), 16), (Some(32), 32), (Some(64), 16), (Some(64), 64)] {
+                for (unit, waves) in [(64, 1), (2048, 3)] {
+                    let mut args = args();
+                    args.max_sequences = sequences;
+                    args.prefill_rows = unit;
+                    args.prefill_waves = waves;
+                    args.split_device = (gpus == 2).then_some(1);
+                    args.decode_rows = cuteafd_loader::plan::decode_rows::DecodeRowsSetting(requested);
+                    let planned = DecodeShape::resolve_public(DecodeRowsRequest {
+                        requested, concurrency: u64::from(sequences), decode_lanes: 1,
+                        rtx_gpus: gpus, draft_length: None,
+                    })?;
+                    args.validate()?;
+                    assert_eq!(args.decode_shape()?, planned);
+                    assert_eq!(planned.rows(), requested.unwrap_or(64) as usize);
+                    assert_eq!(planned.capacity(), DecodeCapacity::M64);
+                    assert_eq!(planned.capacity().owner_rows(args.shape()?.span_rows as usize), 64);
+                }
+            }
+            for rows in [0, 1, 15, 65, 96, 128, 129] {
+                let mut args = args();
+                args.split_device = (gpus == 2).then_some(1);
+                args.decode_rows = cuteafd_loader::plan::decode_rows::DecodeRowsSetting::explicit(rows);
+                assert!(args.validate().is_err(), "{rows}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn output_limits_use_shared_signed_reservation_options() -> Result<()> {
         let mut args = args();
         for maximum in [-1, 0, 32768, 131072] {
@@ -1049,7 +1106,7 @@ mod tests {
         let capacity = placement::inventory::PRO_TOTAL_BYTES;
         let arch = placement::inventory::ArchContext::coordinator(capacity, None);
         let selected = ProgramSet::from_names(&["step5", "step52"], programs.names());
-        let mut inputs = RuntimeInputs { vision: None, spark_owners: Vec::new(), spark_bytes: cuteafd_loader::plan::testing::SimulatedHost::raptor().layout().spark_capacities(8), graph_layout: None, decode_graphs: false, bf16_target_head: crate::shared::target_head::TargetHead::configured().blas_head(true),
+        let mut inputs = RuntimeInputs { decode: args.decode_shape()?, vision: None, spark_owners: Vec::new(), spark_bytes: cuteafd_loader::plan::testing::SimulatedHost::raptor().layout().spark_capacities(8), graph_layout: None, decode_graphs: false, bf16_target_head: crate::shared::target_head::TargetHead::configured().blas_head(true),
             host: Default::default(), resident_weight_limit: None, spark_reply_formats: Default::default(),
                 full_format: args.kv_formats()?.full, kv_format: args.kv_formats()?.sliding,
             inventory: Inventory { gpus: vec![GpuBudget { capacity_bytes: capacity,
@@ -1617,6 +1674,7 @@ mod tests {
                 &["max-context-tokens", "pool-tokens", "rtx-expert-layers"], || {
                     args.prefix.resolve_entries(args.max_sequences as usize);
                     let shape = args.shape()?;
+                    assert_eq!(args.decode_shape()?.rows(), 64);
                     args.prefill_rows = unit as u32;
                     let exports = [1, 16, 80, 256, 1024, 4096];
                     let model = spark_model(&exports, args.endpoint(SparkIngress::Native), waves, 2, TcpTransportConfig::default().max_frame_bytes)?;

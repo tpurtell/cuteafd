@@ -36,7 +36,7 @@ fn routed_costs(opened: &super::Opened, args: &super::EngineArgs, layers: usize,
     }
     let tensors = opened.catalog.as_ref().and_then(|catalog| catalog.fp8())
         .context("MiMo routed expert headers are required for shared placement")?;
-    let rows = args.prefill_rows.max(super::engine::DECODE_ROWS);
+    let rows = super::engine::expert_capacity(args.prefill_rows, args.decode_capacity()?);
     let mut directory = match &args.fp8_package {
         Some(path) => path.clone(),
         None => package_directory(args.native_lib.parent().context("MiMo native library parent")?,
@@ -154,7 +154,7 @@ mod draft_prefix_tests {
                         for mib in [0, 1024, 2048] {
                             let cli = Cli::parse_from(["serve", "--prefix-cache-mark-mib", &mib.to_string(),
                                 "--host-cache-bytes", "0"]);
-                            let slots = mark_slots(&cli.prefix, concurrency,
+                            let slots = mark_slots(&cli.prefix, concurrency, 64,
                                 aggregate_mark_bytes(target, draft, enabled).unwrap() as usize).unwrap() as u64;
                             let layout = plan(dir.path(), &PlanOptions {
                                 layout: Some(LayoutOptions { host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram),
@@ -286,7 +286,7 @@ fn preflight_shape(
         mimo_capacity_profiles, MimoCapacityOptions, MimoRankRuntime,
     };
     use cuteafd_loader::families::mimo_v2::resident::MimoResidentOptions;
-    use cuteafd_loader::serving_capacity::{checkpoint_context_limit, mimo_cache_geometry};
+    use cuteafd_loader::serving_capacity::{checkpoint_context_limit, mimo_cache_geometry_for};
 
     let cfg = &opened.cfg;
     let library = &opened.library;
@@ -304,14 +304,15 @@ fn preflight_shape(
     ensure!(!args.tp2_dflash || (ranks == 2 && args.draft.is_some()),
         "TP2 DFlash requires a drafter and two target GPUs");
     let concurrency = serving.map_or(1, |(_, c)| c);
+    let (decode, budget) = (args.decode_capacity()?, args.decode_budget()?);
     ensure!(
-        (1..=super::engine::DECODE_ROWS).contains(&concurrency) && concurrency <= args.rings,
-        "MiMo concurrency {concurrency} needs that many rings and at most 64 decode rows"
+        (1..=budget).contains(&concurrency) && concurrency <= args.rings,
+        "MiMo concurrency {concurrency} needs that many rings and at most {budget} decode rows"
     );
     let context = checkpoint_context_limit(&opened.checkpoint.config)?
         .context("MiMo checkpoint has no max_position_embeddings; specify its context capability in config.json")?;
     let kv = args.kv_formats();
-    let cache = mimo_cache_geometry(cfg, layers, ranks, kv, args.mtp)?;
+    let cache = mimo_cache_geometry_for(cfg, layers, ranks, kv, args.mtp, decode)?;
     let draft_mark_bytes = args.draft.as_deref().filter(|_| prefix_draft).map(super::dflash::drafter_dir)
         .map(|dir| -> Result<u64> {
             let draft = super::dflash::DflashConfig::read(&dir)?;
@@ -324,7 +325,7 @@ fn preflight_shape(
         .context("MiMo mark size overflow")?;
     let mark_bytes = aggregate_mark_bytes(target_mark_bytes, draft_mark_bytes, prefix_draft)?;
     let mark_slots = match serving {
-        Some((prefix, _)) => mark_slots(prefix, concurrency, usize::try_from(mark_bytes)?)? as u64,
+        Some((prefix, _)) => mark_slots(prefix, concurrency, decode.rows(), usize::try_from(mark_bytes)?)? as u64,
         None => 0,
     };
     // Registered snapshot owners restore every physical rank. The host tier
@@ -418,16 +419,18 @@ fn preflight_shape(
         let mut resident_weights = cuteafd_loader::placement::ResidentWeights::default();
         let mut weight_arenas = Vec::new();
         additional.extend(cuteafd_loader::families::mimo_v2::admission::transport_reservations(
-            cfg, ranks, rank, args.prefill_rows, transport_lanes, 0, cuteafd_core::spark_reply::requested().prefill(false))?);
+            cfg, ranks, rank, args.prefill_rows, transport_lanes, 0, cuteafd_core::spark_reply::requested().prefill(false),
+            args.decode_capacity()?)?);
         // Only modules and the already-attached peer are live before drafter
         // packing. Spark transport, samplers, marks, graphs and reusable target
         // workspaces are constructed later and do not consume this phase.
         post_kv_loading_additional.push(additional.clone());
         if rank == 0 {
             additional.extend(cuteafd_loader::families::mimo_v2::admission::transport_reservations(
-                cfg, 1, 0, args.prefill_rows, transport_lanes, spark_ranks, cuteafd_core::spark_reply::requested().prefill(false))?);
+                cfg, 1, 0, args.prefill_rows, transport_lanes, spark_ranks, cuteafd_core::spark_reply::requested().prefill(false),
+                args.decode_capacity()?)?);
             if serving.is_some() {
-                additional.extend(cuteafd_loader::families::mimo_v2::admission::sampling_reservations(cfg.vocab_size)?);
+                additional.extend(cuteafd_loader::families::mimo_v2::admission::sampling_reservations(cfg.vocab_size, args.decode_capacity()?)?);
             }
             if backend == ExpertBackend::Local && args.expert_window.is_some() {
                 let (reservations, weights) = local_expert_reservations(opened, args, layers)?;
@@ -497,7 +500,8 @@ fn preflight_shape(
         for (rank, costs) in selected_runtime.iter_mut().enumerate() {
             costs.additional.retain(|cost| !cost.name.starts_with("transport."));
             costs.additional.extend(cuteafd_loader::families::mimo_v2::admission::transport_reservations(
-                cfg, ranks, rank, args.prefill_rows, lanes, selected_spark_ranks, cuteafd_core::spark_reply::requested().prefill(false))?);
+                cfg, ranks, rank, args.prefill_rows, lanes, selected_spark_ranks, cuteafd_core::spark_reply::requested().prefill(false),
+                args.decode_capacity()?)?);
             costs.workspaces = workspace_options(cfg, args, programs, ranks, rank, lanes,
                 selected_spark_ranks > 0, VOCABULARY_HEAD_WORKSPACE as u64, prefill_output,
                 opened.weight_formats.any_fp8_output())?;
@@ -588,7 +592,7 @@ fn preflight_shape(
         spark: spark_profiles.clone(), no_spark: no_spark_profiles.clone(),
         post_kv_additional: post_kv_loading_additional, draft_packing,
         host: contract::HostOwners { expert_input: args.expert_input.into(), output: prefill_output,
-            serving: serving.is_some(), scoring_rows: 64,
+            serving: serving.is_some(), scoring_rows: 64, decode: args.decode_capacity()?,
             diagnostic_rows: if std::env::var("CUTEAFD_ROUTE_CHECK").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0) > 0 {
                 super::engine::prefill_span_rows(args.prefill_span_rows, args.prefill_rows)?.max(64) } else { args.prefill_rows.min(256) },
             prefix_bytes: host_bytes, media_bytes: 0,
@@ -741,10 +745,11 @@ fn reservation_report(
 pub(super) fn mark_slots(
     prefix: &crate::shared::prefix::PrefixArgs,
     concurrency: usize,
+    decode_rows: usize,
     mark_bytes: usize,
 ) -> Result<usize> {
-    ensure!(concurrency <= super::engine::DECODE_ROWS,
-        "MiMo mark concurrency exceeds decode capacity");
+    ensure!(concurrency <= decode_rows,
+        "MiMo mark concurrency {concurrency} exceeds the {decode_rows}-row decode capacity");
     (prefix.prefix_cache_mark_mib as u64).checked_mul(1 << 20)
         .context("prefix mark byte budget overflow")?;
     Ok(prefix.mark_rule(concurrency).slots(mark_bytes))
@@ -767,13 +772,14 @@ pub(super) fn graph_layout(cfg: &MimoV2Config, args: &super::EngineArgs, ranks: 
     let layers = args.layers.unwrap_or(cfg.layers).min(cfg.layers);
     let routed_layers = cfg.dense.iter().take(layers).filter(|&&dense| !dense).count();
     let backend = expert_backend(routed_layers, args.skip_experts, args.local_experts, args.peers.is_some());
-    Ok(cuteafd_loader::families::mimo_v2::decode_graph::graph_layout(
+    Ok(cuteafd_loader::families::mimo_v2::decode_graph::graph_layout_for(
         cfg,
         ranks,
         backend == ExpertBackend::Spark,
         args.decode_graphs
             && layers == cfg.layers
             && (routed_layers == 0 || backend != ExpertBackend::None),
+        args.decode_capacity()?,
     )?)
 }
 
@@ -811,7 +817,8 @@ fn workspace_options(
     let _ = head_workspace_bytes;
     cuteafd_loader::families::mimo_v2::admission::workspace_options(cfg, ranks, rank,
         args.prefill_rows, args.max_context, transport_lanes, spark, args.expert_input.into(), args.kv_formats(), args.mtp,
-        prefill_output, fp8_output, |name| Ok(programs.spec(name)?.scratch.get("scratch").copied().unwrap_or(0)))
+        prefill_output, fp8_output, args.decode_capacity()?,
+        |name| Ok(programs.spec(name)?.scratch.get("scratch").copied().unwrap_or(0)))
 }
 
 fn local_package_manifest(directory: &std::path::Path) -> Result<serde_json::Value> {
@@ -879,7 +886,7 @@ fn local_expert_reservations(
             name: "experts.local_scratch".into(),
             bytes: {
                 let manifest = local_package_manifest(&directory)?;
-                let capacity = super::engine::expert_capacity(args.prefill_rows);
+                let capacity = super::engine::expert_capacity(args.prefill_rows, args.decode_capacity()?);
                 let bytes = cuteafd_loader::placement::inventory::fp8moe_scratch_bytes(&manifest, "tp1", capacity as u64)?
                     .context("MiMo local package lacks tp1 scratch at selected capacity")?;
                 ensure!(bytes == metadata.scratch_for(capacity)?.max(256) as u64,
@@ -936,10 +943,11 @@ pub(super) fn workspace_native_scratch(
     ranks: usize,
     rank: usize,
     decode: bool,
+    capacity: super::engine::MimoDecodeCapacity,
     kv: MimoKvFormats,
     fp8_output: bool,
 ) -> Result<u64> {
-    workspace_scratch(cfg, ranks, rank, decode, kv, fp8_output, |name| {
+    workspace_scratch(cfg, ranks, rank, decode, capacity, kv, fp8_output, |name| {
         Ok(programs
             .spec(name)?
             .scratch
@@ -1008,6 +1016,7 @@ mod tests {
 
     use super::*;
     use cuteafd_loader::families::mimo_v2::admission::workspace_shapes;
+    use cuteafd_loader::families::mimo_v2::decode_graph::MimoDecodeCapacity::{self, M64, M128};
 
     #[test]
     fn kv_max_widens_extent_without_inflating_reservation_floor_or_displacing_onboarding() -> Result<()> {
@@ -1082,9 +1091,13 @@ mod tests {
     #[test]
     fn prefill_units_admit_one_scratch_and_one_head() {
         for waves in 1..=4 {
-            assert_eq!(workspace_shapes(4096, true, true, waves, MimoPrefillOutput::LastRow, 0),
+            assert_eq!(workspace_shapes(4096, true, true, waves, MimoPrefillOutput::LastRow, 0, M64),
                 [("prefill", false, 4096, true), ("decode", true, 64, true)]);
+            // The decode workspace follows the boot capacity, never the prefill unit (#438).
+            assert_eq!(workspace_shapes(4096, true, true, waves, MimoPrefillOutput::LastRow, 0, M128),
+                [("prefill", false, 4096, true), ("decode", true, 128, true)]);
         }
+        let _: MimoDecodeCapacity = M64;
     }
 
     #[test]
@@ -1157,12 +1170,12 @@ mod tests {
         }
         let cli = Cli::parse_from(["serve", "--prefix-cache-mark-mib", "0", "--host-cache-bytes", "0"]);
         // Device-only retention is disabled when no complete mark fits.
-        assert_eq!(mark_slots(&cli.prefix, 16, 37_500_000).unwrap(), 0);
+        assert_eq!(mark_slots(&cli.prefix, 16, 64, 37_500_000).unwrap(), 0);
         let hosted = Cli::parse_from(["serve", "--prefix-cache-mark-mib", "0", "--host-cache-bytes", "auto"]);
-        assert_eq!(mark_slots(&hosted.prefix, 16, 37_500_000).unwrap(), 2);
+        assert_eq!(mark_slots(&hosted.prefix, 16, 64, 37_500_000).unwrap(), 2);
         let disabled = Cli::parse_from(["serve", "--prefix-cache-entries", "0"]);
-        assert_eq!(mark_slots(&disabled.prefix, 16, 37_500_000).unwrap(), 0);
-        assert!(mark_slots(&cli.prefix, 65, 37_500_000).is_err());
+        assert_eq!(mark_slots(&disabled.prefix, 16, 64, 37_500_000).unwrap(), 0);
+        assert!(mark_slots(&cli.prefix, 65, 64, 37_500_000).is_err());
     }
 
     fn draft_fixture() -> (
@@ -1437,7 +1450,7 @@ mod tests {
     fn lead_reserves_unsplit_mtp_programs_and_peer_only_its_share() {
         let cfg = MimoV2Config::from_hf(&cuteafd_loader::plan::testing::mimo_pro_config()).unwrap();
         let mut lead = Vec::new();
-        let bytes = workspace_scratch(&cfg, 2, 0, true, MimoKvFormats::default(), false, |name| {
+        let bytes = workspace_scratch(&cfg, 2, 0, true, M64, MimoKvFormats::default(), false, |name| {
             lead.push(name.to_string());
             Ok(if name.starts_with("mimop_") {
                 4096
@@ -1451,7 +1464,7 @@ mod tests {
         assert!(lead.iter().any(|n| n.starts_with("mimop2_")));
         assert!(lead.iter().any(|n| n.starts_with("mimop_full_attention")));
         let mut peer = Vec::new();
-        let bytes = workspace_scratch(&cfg, 2, 1, false, MimoKvFormats::default(), false, |name| {
+        let bytes = workspace_scratch(&cfg, 2, 1, false, M64, MimoKvFormats::default(), false, |name| {
             peer.push(name.to_string());
             Ok(2048)
         })
@@ -1472,7 +1485,7 @@ mod tests {
             for (rank, decode) in [(0, true), (0, false), (1, true), (1, false)] {
                 let mut queried = Vec::new();
                 let kv = MimoKvFormats::legacy(MimoKvLayout::I8, sliding);
-                let bytes = workspace_scratch(&cfg, 2, rank, decode, kv, false, |name| {
+                let bytes = workspace_scratch(&cfg, 2, rank, decode, M64, kv, false, |name| {
                     queried.push(name.to_owned());
                     Ok(if name.contains("swa_attention") { 8192 } else { 4096 })
                 }).unwrap();
@@ -1492,7 +1505,7 @@ mod tests {
     fn missing_selected_native_program_fails_before_workspace_allocation() {
         let cfg =
             MimoV2Config::from_hf(&cuteafd_loader::plan::testing::mimo_flash_config()).unwrap();
-        let error = workspace_scratch(&cfg, 1, 0, true, MimoKvFormats::legacy(MimoKvLayout::Bf16, MimoKvLayout::Bf16), false, |name| {
+        let error = workspace_scratch(&cfg, 1, 0, true, M64, MimoKvFormats::legacy(MimoKvLayout::Bf16, MimoKvLayout::Bf16), false, |name| {
             if name == "mimo_full_attention_decode_m64" {
                 anyhow::bail!("missing {name}")
             } else {
@@ -1506,7 +1519,7 @@ mod tests {
     fn selected_fp8_output_reserves_each_rank_family_scratch_and_requires_export() {
         let cfg = MimoV2Config::from_hf(&cuteafd_loader::plan::testing::mimo_pro_config()).unwrap();
         let mut queried = Vec::new();
-        let bytes = workspace_scratch(&cfg, 2, 0, false, MimoKvFormats::default(), true, |name| {
+        let bytes = workspace_scratch(&cfg, 2, 0, false, M64, MimoKvFormats::default(), true, |name| {
             queried.push(name.to_owned());
             Ok(match name {
                 "mimop_o_w8_m4096" => 69_206_016,
@@ -1517,7 +1530,7 @@ mod tests {
         .unwrap();
         assert_eq!(bytes, 69_206_016);
         assert!(queried.iter().any(|name| name == "mimop2_o_w8_m4096"));
-        let peer = workspace_scratch(&cfg, 2, 1, false, MimoKvFormats::default(), true, |name| {
+        let peer = workspace_scratch(&cfg, 2, 1, false, M64, MimoKvFormats::default(), true, |name| {
             Ok(if name == "mimop2_o_w8_m4096" {
                 34_603_008
             } else {
@@ -1526,7 +1539,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(peer, 34_603_008);
-        let error = workspace_scratch(&cfg, 2, 1, true, MimoKvFormats::default(), true, |name| {
+        let error = workspace_scratch(&cfg, 2, 1, true, M64, MimoKvFormats::default(), true, |name| {
             if name == "mimop2_o_w8_m64" {
                 anyhow::bail!("missing {name}");
             }

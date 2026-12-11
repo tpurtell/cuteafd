@@ -1970,9 +1970,9 @@ if [[ "$family" == ernie55_flash && ( -z "$speculator" || "$speculator" == auto 
     speculator=dspark
   fi
 fi
-# Ergo drafts only on request (SPECULATOR=dspark) until hardware qualification (#530);
-# the default flip is the one value on the next line: off -> dspark.
-if [[ "$family" == ergo && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=off; fi
+# Ergo drafts with the external Amazon-FMR/Ergo-dspark block drafter by default (#530);
+# SPECULATOR=off serves without it.
+if [[ "$family" == ergo && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dspark; fi
 if [[ "$family" == inkling2_mini && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dflash2; fi
 if [[ "$family" == lfm3 && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=off; fi
 # Qwen resolves auto in the planner: dense Qwen4 after expert admission, Qwen4 MoE to
@@ -2270,7 +2270,7 @@ case "$speculator" in
         draft_revision=dd6ea892381880c614a3b6167efb37ebd6dc781f
       fi
       draft_snapshot="$(snapshot_of "$drafter" "$draft_revision")" ||
-        { [[ -z "$default_drafter" ]] || echo "download it (hf download $drafter) or set SPECULATOR=off" >&2; exit 1; }
+        { [[ -z "$default_drafter" ]] || echo "download it (hf download $drafter${draft_revision:+ --revision $draft_revision}) or set SPECULATOR=off" >&2; exit 1; }
       draft_args=(--draft "$draft_snapshot")
       if [[ "$family" == muse_spark || "$family" == kimi_k3 ]]; then
         [[ "$family" != kimi_k3 ]] || muse_draft_kv="$kimi_draft_kv"
@@ -3482,7 +3482,7 @@ audio_encoder_hash=""
     release_die "deployment does not name a supported verify-row budget"
   if [[ ( -n "$decode_rows" && "$decode_rows" != auto ) || "$resolved_decode_rows" != 64 ]]; then
     case "$family" in
-      glm5_flash|glm5|mistral_large4|deepseek_v4|hy4_flash|hy4|minimax_m3|inkling2|inkling2_mini|kimi_k3|qwen4|qwen4_moe|muse_spark|ernie55_flash|lfm3|ergo) family_args+=(--decode-rows "$resolved_decode_rows") ;;
+      glm5_flash|glm5|mistral_large4|deepseek_v4|hy4_flash|hy4|minimax_m3|inkling2|inkling2_mini|kimi_k3|qwen4|qwen4_moe|muse_spark|mimo_v2|ernie55_flash|lfm3|ergo|step5) family_args+=(--decode-rows "$resolved_decode_rows") ;;
     esac
   fi
   case "$(family_prefill_mode "$family")" in

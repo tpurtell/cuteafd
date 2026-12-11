@@ -1753,9 +1753,13 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
             layout.ergo_draft_kv = args.kv.ergo_draft;
             layout.ergo_draft_fp8 = args.draft_fp8.unwrap_or(false);
             if args.speculator != "off" {
-                anyhow::ensure!(args.speculator == "dspark" && args.drafter_snapshot.is_some(),
-                    "Ergo speculation requires --speculator dspark --drafter-snapshot SNAPSHOT");
-                layout.ergo_drafter_snapshot = args.drafter_snapshot.clone();
+                anyhow::ensure!(args.speculator == "dspark", "Ergo speculation requires --speculator dspark");
+                let drafter = match args.drafter_snapshot.clone() {
+                    Some(path) => path,
+                    None => file_args(args.clone(), &snapshot)?.drafter_snapshot
+                        .context("Ergo dSpark planning requires its checkpoint (--drafter-snapshot)")?,
+                };
+                layout.ergo_drafter_snapshot = Some(drafter);
             }
         }
         if family == "kimi_k3" && args.speculator != "off" {
@@ -2109,8 +2113,7 @@ fn kimi_qualification<'a>(args: &'a PlanArgs, _cfg: &'a std::collections::BTreeM
 fn mimo_drafter_available(args: &PlanArgs, snapshot: &std::path::Path,
     cfg: &std::collections::BTreeMap<String, String>) -> bool {
     args.drafter_snapshot.is_some() || snapshot.join("dflash").is_dir()
-        || ["SPECULATOR_MODEL_ID", "DRAFT_MODEL_ID"].iter()
-            .any(|key| cfg.get(*key).is_some_and(|value| !value.is_empty()))
+        || cfg.get("SPECULATOR_MODEL_ID").is_some_and(|value| !value.is_empty())
 }
 
 /// Layouts where Qwen4 MoE native MTP passed strict lossless qualification (#333 Gate A):
@@ -2140,7 +2143,7 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
         }
     }
     let default = match family {
-        "minimax_m3" | "inkling2" => "dspark",
+        "minimax_m3" | "inkling2" | "ergo" => "dspark",
         "inkling2_mini" => "dflash2",
         "hy4_flash" if (args.include_speculator || (args.speculator == "auto"
             && cfg.get("SPECULATOR").is_none_or(|value| value == "auto")))
@@ -2188,8 +2191,7 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
     }
     if args.speculator == "auto" {
         args.speculator = cfg.get("SPECULATOR").cloned().unwrap_or_else(|| {
-            if cfg.get("DRAFT_MODEL_ID").is_some_and(|v| !v.is_empty()) { "dflash2".into() }
-            else if let Some(mode) = cfg.get("DSPARK") { if mode == "on" { "dspark" } else { "off" }.into() }
+            if let Some(mode) = cfg.get("DSPARK") { if mode == "on" { "dspark" } else { "off" }.into() }
             else if family == "qwen4" { "auto".into() }
             else { default.into() }
         });
@@ -2294,8 +2296,7 @@ fn file_args(mut args: PlanArgs, snapshot: &std::path::Path) -> Result<PlanArgs>
         args.role.as_deref().is_none_or(|r| matches!(r, "coordinator" | "rtx0" | "rtx1" | "drafter"))
     };
     if needs_drafter && args.drafter_snapshot.is_none() && matches!(args.speculator.as_str(), "dflash2" | "dspark") {
-        let model = cfg.get("SPECULATOR_MODEL_ID").or_else(|| cfg.get("DRAFT_MODEL_ID"))
-            .filter(|v| !v.is_empty()).map(String::as_str).or(match (family, args.speculator.as_str()) {
+        let model = cfg.get("SPECULATOR_MODEL_ID").filter(|v| !v.is_empty()).map(String::as_str).or(match (family, args.speculator.as_str()) {
                 ("qwen3_5", "dspark") => Some("RadixArk/Qwen3.8-27B-DSpark"),
                 ("kimi_k3", "dspark") => Some(cuteafd_core::launch_settings::KIMI_K31_DSPARK),
                 ("kimi_k3", "dflash2") if args.kimi_k3_target => Some(cuteafd_core::launch_settings::KIMI_K3_DFLASH2),
@@ -2304,12 +2305,12 @@ fn file_args(mut args: PlanArgs, snapshot: &std::path::Path) -> Result<PlanArgs>
                 ("inkling2_mini", "dflash2") => Some(cuteafd_loader::families::inkling2_mini::dflash::MODEL),
                 ("glm5_flash", "dflash2") => Some("incoai/GLM-5.3-Flash-DFlash2"),
                 ("glm5_flash", "dspark") => Some("RedHatAI/GLM-5.3-Flash-speculator.dspark-preview"),
+                ("ergo", "dspark") => Some(cuteafd_loader::families::ergo::DSPARK_MODEL),
                 _ => None,
             });
         if let Some(model) = model {
             let hf_home = args.hf_home.clone().unwrap_or_else(default_hf_home);
-            let revision = cfg.get("SPECULATOR_MODEL_REVISION").or_else(|| cfg.get("DRAFT_MODEL_REVISION"))
-                .filter(|v| !v.is_empty()).map(String::as_str).or_else(|| {
+            let revision = cfg.get("SPECULATOR_MODEL_REVISION").filter(|v| !v.is_empty()).map(String::as_str).or_else(|| {
                     if family == "kimi_k3" && model == cuteafd_core::launch_settings::KIMI_K31_DSPARK {
                         return Some(cuteafd_core::launch_settings::KIMI_K31_DSPARK_REVISION);
                     }
@@ -2321,6 +2322,9 @@ fn file_args(mut args: PlanArgs, snapshot: &std::path::Path) -> Result<PlanArgs>
                     }
                     if family == "muse_spark" && model == "nvidia/Muse-Spark-Open-816B-A42B-DFlash2" {
                         return Some("22e2669e4c60689f9bff0749a34d9d8e59ce7cd6");
+                    }
+                    if family == "ergo" && model == cuteafd_loader::families::ergo::DSPARK_MODEL {
+                        return Some(cuteafd_loader::families::ergo::DSPARK_REVISION);
                     }
                     (family == "qwen3_5" && args.speculator == "dspark"
                         && model == "RadixArk/Qwen3.8-27B-DSpark")
@@ -2732,13 +2736,13 @@ mod tests {
         assert_eq!((default.prefill_lanes, default.prefill_waves, default.prefill_span_rows), (0, 1, None));
     }
 
-    /// #530: Ergo drafts only on request (SPECULATOR=dspark); auto and off stay off, and
-    /// other drafter kinds are refused before admission.
+    /// #530 (TJ #210): Ergo drafts with its dSpark by default; auto resolves to dspark, off
+    /// stays off, and other drafter kinds are refused before admission.
     #[test]
-    fn ergo_speculator_is_opt_in_dspark_only() {
+    fn ergo_speculator_defaults_to_dspark_only() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = std::collections::BTreeMap::new();
-        for (selected, expected) in [("dspark", Ok("dspark")), ("auto", Ok("off")), ("off", Ok("off")),
+        for (selected, expected) in [("dspark", Ok("dspark")), ("auto", Ok("dspark")), ("off", Ok("off")),
             ("dflash2", Err("SPECULATOR=dflash2 does not apply to ergo")), ("mtp", Err("SPECULATOR=mtp does not apply to ergo"))] {
             let mut request = args(dir.path(), 1, false);
             request.speculator = selected.into();
@@ -5813,6 +5817,33 @@ mod tests {
         assert!(disabled.drafter_snapshot.is_none());
     }
 
+    /// #530 (TJ #210): with no speculator chosen, Ergo plans the pinned Amazon-FMR/Ergo-dspark
+    /// revision the cards ran, never the cache's main ref; `--no-speculator` opts out.
+    #[test]
+    fn ergo_default_resolves_the_pinned_dspark_revision_not_main() {
+        let target = tempfile::tempdir().unwrap();
+        cuteafd_loader::plan::testing::write_ergo_mxfp4_snapshot(target.path());
+        let home = tempfile::tempdir().unwrap();
+        let (model, revision) = (cuteafd_loader::families::ergo::DSPARK_MODEL, cuteafd_loader::families::ergo::DSPARK_REVISION);
+        let cache = cuteafd_loader::model_cache_dir(home.path(), model);
+        for rev in [revision, "unqualified-main"] {
+            let draft = cache.join("snapshots").join(rev);
+            std::fs::create_dir_all(&draft).unwrap();
+            std::fs::write(draft.join("config.json"), "{}").unwrap();
+        }
+        std::fs::create_dir_all(cache.join("refs")).unwrap();
+        std::fs::write(cache.join("refs/main"), "unqualified-main").unwrap();
+        let mut input = args(target.path(), 6, false);
+        input.hf_home = Some(home.path().into());
+        let resolved = file_args(input.clone(), target.path()).unwrap();
+        assert_eq!(resolved.speculator, "dspark");
+        assert_eq!(resolved.drafter_snapshot, Some(cache.join("snapshots").join(revision)));
+        input.no_speculator = true;
+        let disabled = file_args(input, target.path()).unwrap();
+        assert_eq!(disabled.speculator, "off");
+        assert!(disabled.drafter_snapshot.is_none());
+    }
+
     #[test]
     #[ignore = "requires the exact hardware pair configs and downloaded snapshots"]
     fn muse_exact_pair_configs_use_the_real_snapshot_resolver() {
@@ -5912,6 +5943,25 @@ mod tests {
                 assert_eq!(request.speculator, expected, "mtp_layers={mtp_layers} selected={selected} config={configured:?}");
                 assert_eq!(request.native_mtp_layers, if expected == "mtp" { 3 } else { 0 });
             }
+        }
+    }
+
+    #[test]
+    fn drafter_checkpoint_keys_never_select_the_speculator() {
+        // run-family picks the speculator from SPECULATOR alone (#595): neither the drafter
+        // checkpoint key nor the removed DRAFT_MODEL_ID spelling turns Qwen4 MoE auto into DFlash2.
+        let target = tempfile::tempdir().unwrap();
+        let mut config: serde_json::Value = serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
+            "/../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"))).unwrap();
+        config["text_config"]["mtp_num_hidden_layers"] = 1.into();
+        std::fs::write(target.path().join("config.json"), config.to_string()).unwrap();
+        for key in ["SPECULATOR_MODEL_ID", "DRAFT_MODEL_ID"] {
+            let mut request = args(target.path(), 0, false);
+            request.rtx = 1;
+            request.speculator = "auto".into();
+            let cfg = std::collections::BTreeMap::from([(key.into(), "test/drafter".into())]);
+            resolve_speculator(&mut request, target.path(), "qwen4_moe", &cfg).unwrap();
+            assert_eq!(request.speculator, "mtp", "{key}");
         }
     }
 
@@ -6539,6 +6589,8 @@ mod tests {
         let request = args(dir.path(), 4, false);
         let configured = [("SPECULATOR_MODEL_ID".into(), "community/pairable-drafter".into())].into_iter().collect();
         assert!(mimo_drafter_available(&request, dir.path(), &configured));
+        let removed = [("DRAFT_MODEL_ID".into(), "community/pairable-drafter".into())].into_iter().collect();
+        assert!(!mimo_drafter_available(&request, dir.path(), &removed));
     }
 
     #[test]
@@ -7278,11 +7330,15 @@ mod tests {
         let manifest = cuteafd_loader::plan::testing::write_ergo_installed_inventory(snapshot.path());
         let model = snapshot.path().display().to_string();
         let manifest_str = manifest.display().to_string();
+        // An empty HF home: the default drafter is never found on the test host.
+        let hf_home = tempfile::tempdir().unwrap();
+        let hf_home_str = hf_home.path().display().to_string();
         let run_cli = |extra: &[&str]| {
             let mut argv = vec![
                 "cuteafd", "plan", model.as_str(), "--layout",
                 "--rtx", "2", "--spark-ranks", "6",
                 "--workspace-manifest", manifest_str.as_str(),
+                "--hf-home", hf_home_str.as_str(),
             ];
             argv.extend_from_slice(extra);
             let matches = crate::cli::Cli::command().try_get_matches_from(argv).unwrap();
@@ -7293,18 +7349,20 @@ mod tests {
             args.test_host_memory = Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram);
             run_plan(args)
         };
-        run_cli(&["--gqa-kv-cache", "bf16", "--swa-kv-cache", "i8"]).unwrap();
-        run_cli(&["--gqa-kv-cache", "i8", "--swa-kv-cache", "fp8"]).unwrap();
+        run_cli(&["--speculator", "off", "--gqa-kv-cache", "bf16", "--swa-kv-cache", "i8"]).unwrap();
+        run_cli(&["--speculator", "off", "--gqa-kv-cache", "i8", "--swa-kv-cache", "fp8"]).unwrap();
         // The dSpark ring key applies (fp8 default, bf16, i8); without a drafter it charges nothing.
-        run_cli(&["--draft-kv-cache", "bf16"]).unwrap();
-        run_cli(&["--draft-kv-cache", "i8"]).unwrap();
+        run_cli(&["--speculator", "off", "--draft-kv-cache", "bf16"]).unwrap();
+        run_cli(&["--speculator", "off", "--draft-kv-cache", "i8"]).unwrap();
         for bad in [
-            &["--gqa-kv-cache", "i4"][..],
-            &["--gqa-kv-cache", "i8:i4"][..],
-            &["--swa-kv-cache", "i4"][..],
-            &["--mla-kv-cache", "fp8"][..],
-            &["--draft-kv-cache", "i4"][..],
-            // Speculation needs the drafter checkpoint the launcher resolves.
+            &["--speculator", "off", "--gqa-kv-cache", "i4"][..],
+            &["--speculator", "off", "--gqa-kv-cache", "i8:i4"][..],
+            &["--speculator", "off", "--swa-kv-cache", "i4"][..],
+            &["--speculator", "off", "--mla-kv-cache", "fp8"][..],
+            &["--speculator", "off", "--draft-kv-cache", "i4"][..],
+            // The default (dspark) and an explicit dspark need the pinned drafter checkpoint
+            // (#530): a missing one refuses the plan rather than planning without it.
+            &[][..],
             &["--speculator", "dspark"][..],
         ] {
             assert!(run_cli(bad).is_err(), "Ergo CLI plan should refuse {bad:?}");
