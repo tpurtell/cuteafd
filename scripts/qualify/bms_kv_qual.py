@@ -383,9 +383,8 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         default_baseline="i8",
         allowed_baselines=("i8", "bf16", "fp8", "i8:i4", "i4"),
         default_bms="i4m",
-        supported_bms=("i4m", "i8:i4m"),
-        rotated_refusal_formats=("i4mr", "i8:i4mr"),
-        candidate_rotated_bms=("i8:i4mr",),
+        supported_bms=("i4m", "i8:i4m", "i8:i4mr"),
+        rotated_refusal_formats=("i4mr",),
         swa_key="SWA_KV_CACHE",
         swa_default="i8",
         draft_key="DRAFT_KV_CACHE",
@@ -403,9 +402,8 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         default_baseline="fp8",
         allowed_baselines=("fp8", "bf16", "i8", "i8:i4", "i4"),
         default_bms="i4m",
-        supported_bms=("i4m", "i8:i4m"),
-        rotated_refusal_formats=("i4mr", "i8:i4mr"),
-        candidate_rotated_bms=("i4mr",),
+        supported_bms=("i4m", "i8:i4m", "i4mr"),
+        rotated_refusal_formats=("i8:i4mr",),
         draft_key="DRAFT_KV_CACHE",
         default_g8_speculator="auto",
         reuse_rule="paged(64)",
@@ -7808,7 +7806,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Private qualification opt-in for candidate rotated BMS formats "
-            "(i4mr on Qwen4/LFM3/MiniMax-M3, V-only i8:i4mr on MiMo-V2; "
+            "(i4mr on Qwen4/LFM3 and 2x RTX dense Qwen; "
             "keeps unsupported rotated formats refused and requires rht128-sign-tables owner)"
         ),
     )

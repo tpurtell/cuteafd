@@ -600,9 +600,6 @@ fn preflight_shape(
         spark_reply_formats: cuteafd_core::spark_reply::requested(),
         resident_weights, operation, budgets,
     };
-    #[cfg(feature = "bms-rht128-candidate")]
-    let mut prepared = input.prepare_bms_candidate()?;
-    #[cfg(not(feature = "bms-rht128-candidate"))]
     let mut prepared = input.prepare()?;
     if pushes { prepared.use_push(); }
     let admitted = prepared.admit(request).with_context(|| format!(

@@ -116,12 +116,12 @@ impl KvLayout {
         }
     }
 
-    /// The build serves this record publicly. Unrotated BMS pages (`i4m`, `i8:i4m`) are gated
-    /// where the daemon reads its program manifest; rotated BMS (`i4mr`, `i8:i4mr`) fails closed
-    /// publicly until Wave 2 promotion (candidate builds unlock `i4mr` explicitly).
+    /// The build serves this record publicly. Unrotated BMS pages (`i4m`, `i8:i4m`) and Wave 2
+    /// rotated `i4mr` are gated where the daemon reads its program manifest; rotated `i8:i4mr`
+    /// stays refused fail-closed (`NeedsBmsRollout`).
     pub fn require_serving(self) -> anyhow::Result<()> {
         if let Some(bms) = self.bms() {
-            if !bms.rotated() { return Ok(()); }
+            if !bms.rotated() || bms == GqaBmsKvLayout::I4mr { return Ok(()); }
             return Err(cuteafd_core::KvFormatError::NeedsBmsRollout {
                 cache: "MiniMax GQA",
                 choice: bms.label().into(),
@@ -1234,13 +1234,14 @@ mod tests {
             let parsed = KvLayout::resolve(value.parse::<GqaKvFormat>().unwrap()).unwrap();
             assert_eq!(parsed, KvLayout::Bms(layout), "{value}");
             assert_eq!(KvLayout::resolve(parsed.format()), Ok(parsed));
-            if layout.rotated() {
+            if layout == I8I4mr {
                 let err = parsed.require_serving().unwrap_err();
                 assert!(matches!(err.downcast_ref::<cuteafd_core::KvFormatError>(),
                     Some(cuteafd_core::KvFormatError::NeedsBmsRollout { cache: "MiniMax GQA", choice }) if choice == value),
                     "{value}: {err}");
             } else {
-                assert!(parsed.require_serving().is_ok(), "the manifest gate, not the K3 switch, refuses unrotated BMS");
+                assert!(parsed.require_serving().is_ok(),
+                    "the manifest gate, not the K3 switch, refuses MiniMax i4m/i8:i4m/i4mr ({value})");
             }
             for heads in [4, 2] {
                 let [k, v] = BmsPageLayout::gqa_planes(layout, heads, 128, 64);

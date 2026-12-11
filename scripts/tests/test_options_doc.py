@@ -471,6 +471,18 @@ def test_optional_levers_are_default_off_and_documented():
                 assert "`GQA_KV_CACHE=i4mr`" in lever["enable"]
                 assert "default `i8` unchanged" in lever["enable"]
                 assert kv_caches("qwen3_5")[key] == ["i8", "bf16", "fp8", "i8:i4", "i4", "i4m", "i8:i4m", "i4mr"]
+            elif key == "GQA_KV_CACHE" and lever["families"] == ["MiniMax"]:
+                # MiniMax defaults to fp8; Wave 2 unlocks opt-in rotated i4mr (DECODE_ROWS <= 64).
+                assert default == "family default"
+                assert "`GQA_KV_CACHE=i4mr`" in lever["enable"]
+                assert "default `fp8` unchanged" in lever["enable"]
+                assert kv_caches("minimax_m3")[key] == ["fp8", "bf16", "i8", "i8:i4", "i4", "i4m", "i8:i4m", "i4mr"]
+            elif key == "GQA_KV_CACHE" and lever["families"] == ["MiMo"]:
+                # MiMo defaults to i8; Wave 2 unlocks opt-in V-only rotated i8:i4mr on full layers (Flash & Pro).
+                assert default == "family default"
+                assert "`GQA_KV_CACHE=i8:i4mr`" in lever["enable"]
+                assert "default `i8` unchanged" in lever["enable"]
+                assert kv_caches("mimo_v2")[key] == ["i8", "bf16", "fp8", "i8:i4", "i4", "i4m", "i8:i4m", "i8:i4mr"]
             elif key in ("MLA_KV_CACHE", "SWA_KV_CACHE") and lever["families"] == ["Hy4-flash"]:
                 # Hy4-flash defaults to i8/i8; opt-in integer MLA records pair with SWA i8.
                 assert default == "family default"
@@ -832,17 +844,46 @@ def test_muse_target_kv_precision_is_opt_in_and_draft_is_independent():
 
 
 def test_mimo_and_minimax_bms_pages_are_opt_in_with_defaults_unchanged():
-    """#416: MiMo and MiniMax accept the unrotated BMS pages as opt-in GQA values; the defaults
-    (MiMo `i8`, MiniMax `fp8`), the rotated values and every other key stay as they were."""
-    assert kv_caches("mimo_v2") == {"GQA_KV_CACHE": ["i8", "bf16", "fp8", "i8:i4", "i4", "i4m", "i8:i4m"],
-                                    "SWA_KV_CACHE": ["i8", "bf16", "fp8"], "DRAFT_KV_CACHE": ["i8", "bf16", "fp8"]}
-    assert kv_caches("minimax_m3") == {"GQA_KV_CACHE": ["fp8", "bf16", "i8", "i8:i4", "i4", "i4m", "i8:i4m"],
-                                       "DRAFT_KV_CACHE": ["bf16", "fp8"]}
-    for column in ("MiMo", "MiniMax"):
-        assert KV_CACHES["GQA_KV_CACHE"][column].endswith("`i4m`, `i8:i4m` (opt-in BMS pages)")
+    """#416 & #493 Wave 2: MiMo accepts unrotated BMS (`i4m`, `i8:i4m`) plus opt-in V-only rotated
+    `i8:i4mr` (refusing `i4mr`), and MiniMax accepts unrotated BMS (`i4m`, `i8:i4m`) plus opt-in
+    rotated `i4mr` (refusing `i8:i4mr`); defaults (MiMo `i8`, MiniMax `fp8`), `SWA_KV_CACHE`, and
+    `DRAFT_KV_CACHE` stay unchanged."""
+    assert kv_caches("mimo_v2") == {
+        "GQA_KV_CACHE": ["i8", "bf16", "fp8", "i8:i4", "i4", "i4m", "i8:i4m", "i8:i4mr"],
+        "SWA_KV_CACHE": ["i8", "bf16", "fp8"],
+        "DRAFT_KV_CACHE": ["i8", "bf16", "fp8"],
+    }
+    assert kv_caches("minimax_m3") == {
+        "GQA_KV_CACHE": ["fp8", "bf16", "i8", "i8:i4", "i4", "i4m", "i8:i4m", "i4mr"],
+        "DRAFT_KV_CACHE": ["bf16", "fp8"],
+    }
+    assert KV_CACHES["GQA_KV_CACHE"]["MiMo"].endswith("`i4m`, `i8:i4m` (opt-in BMS pages), `i8:i4mr` (opt-in V-only rotated BMS)")
+    assert KV_CACHES["GQA_KV_CACHE"]["MiniMax"].endswith("`i4m`, `i8:i4m` (opt-in BMS pages), `i4mr` (opt-in rotated BMS)")
+    # MiniMax accepts i4mr / i4mr:i4mr (canonicalizing to i4mr) and refuses i8:i4mr;
+    # MiMo accepts i8:i4mr and refuses full K+V i4mr; unverified lfm3 still refuses both.
+    for family, value, expected in (
+        ("minimax_m3", "i4mr", "i4mr"),
+        ("minimax_m3", "i4mr:i4mr", "i4mr"),
+        ("mimo_v2", "i8:i4mr", "i8:i4mr"),
+    ):
+        script = (f'family={family}; checkpoint_family={family}; declare -A cfg=([GQA_KV_CACHE]="$1"); '
+                  'get() { printf %s "${cfg[$1]:-${2:-}}"; }; release_kv_cache selected GQA_KV_CACHE; printf %s "$selected"')
+        res = subprocess.run(["bash", "-c", BASH_PRELUDE + script, "_", value], cwd=ROOT, capture_output=True, text=True)
+        assert res.returncode == 0 and res.stdout == expected, (family, value, res.stdout, res.stderr)
+    for family, refused_values in (
+        ("minimax_m3", ("i8:i4mr",)),
+        ("mimo_v2", ("i4mr", "i4mr:i4mr")),
+        ("lfm3", ("i4mr", "i8:i4mr")),
+    ):
+        for bad in refused_values:
+            script = (f'family={family}; checkpoint_family={family}; declare -A cfg=([GQA_KV_CACHE]="$1"); '
+                      'get() { printf %s "${cfg[$1]:-${2:-}}"; }; release_kv_cache selected GQA_KV_CACHE')
+            res = subprocess.run(["bash", "-c", BASH_PRELUDE + script, "_", bad], cwd=ROOT, capture_output=True, text=True)
+            assert res.returncode == 2, (family, bad, res.stdout, res.stderr)
     prose = " ".join(DOC.read_text().split())
-    assert "except MiMo, Muse, MiniMax, Inkling Mini and Step-5 (`GQA_KV_CACHE=i4m`, `i8:i4m`; see family constraints)" in prose
-    assert "The MiMo and MiniMax launchers accept `GQA_KV_CACHE=i4m` and `i8:i4m`" in prose
+    assert "except Muse, Inkling Mini and Step-5 (`GQA_KV_CACHE=i4m`, `i8:i4m`; see family constraints), MiMo (`GQA_KV_CACHE=i4m`, `i8:i4m`, plus V-only rotated `i8:i4mr`; `i4mr` stays refused for 192-dim keys), MiniMax (`GQA_KV_CACHE=i4m`, `i8:i4m`, plus rotated `i4mr`; `i8:i4mr` stays refused)" in prose
+    assert "The MiMo launcher accepts `GQA_KV_CACHE=i4m`, `i8:i4m`, and opt-in V-only rotated `i8:i4mr`" in prose
+    assert "and the MiniMax launcher accepts `GQA_KV_CACHE=i4m`, `i8:i4m`, and opt-in rotated `i4mr`" in prose
     assert "so `DECODE_GRAPH_BUCKETS=auto` keeps a BMS launch exact-row" in prose
 
 

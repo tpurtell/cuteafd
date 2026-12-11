@@ -258,25 +258,16 @@ mod tests {
             let [staging, rows] = crate::shared::bms_kernels::seal_names(bms_seal_prefix(heads), I4m.program_suffix());
             assert_eq!(bms_seal_exports(heads, I4m), [staging, rows]);
         }
-        // The checked-in MiniMax manifest exports no BMS program: unrotated values parse then fail
-        // closed at the manifest gate; rotated i4mr fails closed publicly (and parses only under
-        // --features bms-rht128-candidate); i8:i4mr stays refused everywhere.
+        // The checked-in MiniMax manifest exports no BMS program: unrotated i4m/i8:i4m and Wave 2
+        // rotated i4mr parse in default builds then fail closed at the manifest gate; i8:i4mr
+        // stays refused everywhere.
         let installed: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../cuteafd-ffi/tests/fixtures/minimax_msa_programs.json")).unwrap();
-        for layout in [I4m, I8I4m] {
+        for layout in [I4m, I8I4m, I4mr] {
             let kv = super::super::parse_target_kv(layout.label()).unwrap();
             assert_eq!(kv, KvLayout::Bms(layout));
             let error = require_manifest(kv, false, 64, &installed).unwrap_err();
             assert_eq!(error.missing, program_names(layout, false, 64).join(", "));
-        }
-        #[cfg(not(feature = "bms-rht128-candidate"))]
-        assert!(super::super::parse_target_kv("i4mr").is_err(), "i4mr stays fail-closed publicly");
-        #[cfg(feature = "bms-rht128-candidate")]
-        {
-            let kv = super::super::parse_target_kv("i4mr").unwrap();
-            assert_eq!(kv, KvLayout::Bms(I4mr));
-            let error = require_manifest(kv, false, 64, &installed).unwrap_err();
-            assert_eq!(error.missing, program_names(I4mr, false, 64).join(", "));
         }
         assert!(super::super::parse_target_kv("i8:i4mr").is_err(), "i8:i4mr stays refused everywhere");
         // Every existing record passes without looking at the manifest.

@@ -120,11 +120,7 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
     let solve_request = crate::placement::families::minimax_m3::request(inputs.context, opts.pool_tokens, onboard,
         shape, Operation::Serving,
         inputs.resident_weight_limit, opts.spark_reply_formats);
-    #[cfg(feature = "bms-rht128-candidate")]
-    let admitted = inputs.admit_bms_candidate(solve_request);
-    #[cfg(not(feature = "bms-rht128-candidate"))]
-    let admitted = inputs.admit(solve_request);
-    let admitted = match admitted {
+    let admitted = match inputs.admit(solve_request) {
         Ok(admitted) => admitted,
         Err(error) => {
             report.refuse_placement(format!("MiniMax joint admission refused: {error}"),

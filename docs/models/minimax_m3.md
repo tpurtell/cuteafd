@@ -10,7 +10,9 @@ Native MiniMax M3.1 Flash serves through the shared scheduler, continuous
 prefill executor, Spark exchange, exact prefix cache and device token selector.
 Qualified layouts are one RTX PRO 6000 with three Sparks or two RTX PRO 6000
 with six Sparks (the max card; four Sparks remains qualified), using the checkpoint's
-MXFP8 dense core, NVFP4 W4A4 routed experts and FP8 MSA KV/index storage.
+MXFP8 dense core, NVFP4 W4A4 routed experts and FP8 MSA KV/index storage (default
+`GQA_KV_CACHE=fp8`; opt-in `bf16`, `i8`, `i8:i4`, `i4`, BMS `i4m`/`i8:i4m`, and
+RHT-128 rotated BMS `i4mr` with `DECODE_ROWS <= 64`, while `i8:i4mr` stays refused).
 
 ## Launch
 
