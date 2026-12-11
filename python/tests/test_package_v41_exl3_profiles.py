@@ -1852,22 +1852,28 @@ class PackageProfileTests(unittest.TestCase):
                 self.assertEqual(layouts, {f'tp{w}-rank{r}' for w in range(1, 5) for r in range(w)}
                                  | {f'tp3-compact-rank{r}' for r in range(3)})
         even = ('tp1-width512', 'tp2-width256', 'tp4-width128')
-        with tempfile.TemporaryDirectory() as root:
-            out, manifest, calls, _ = self.build_fixture(
-                Path(root), 'spark', (4, 6), geometry='qwen4moe', capacities=(1, 80, 256, 2048),
-                codebook='fitq', profiles=even)
-            layouts = {v['directory'].split('/')[0] for v in manifest['variants']}
-            self.assertEqual(layouts, {f'tp{w}-rank{r}' for w in (1, 2, 4) for r in range(w)})
-            self.assertEqual({v['directory'] for v in manifest['variants'] if v.get('activations') == 'a8'},
-                             {f'{layout}/m{c}-a8' for layout in layouts for c in (256, 2048)})
-            self.assertFalse(any(c.kwargs.get(key) for c in calls
-                                 for key in ('wire_input', 'compact_weights', 'row_addresses', 'decode_schedule')))
-            self.assertEqual(package.verify(out)['codebook'], 'fitq')
-        for options in (dict(profiles=('tp3-width256',)), dict(profiles=even, compact=True)):
-            with self.subTest(**options), tempfile.TemporaryDirectory() as root:
-                with self.assertRaisesRegex(ValueError, 'FITQ has no compact|no compact companions'):
-                    self.build_fixture(Path(root), 'spark', (4, 6), geometry='qwen4moe', capacities=(1,),
-                                       codebook='fitq', **options)
+        # FITQ t4/t6 and the SyAv t2/t3 package (#630) take the same Spark recipe: even worlds,
+        # SM121, cooperative decode, WS prefill with its A8 siblings, no compact storage.
+        for bits in ((4, 6), (2, 3)):
+            with self.subTest(bits=bits), tempfile.TemporaryDirectory() as root:
+                out, manifest, calls, _ = self.build_fixture(
+                    Path(root), 'spark', bits, geometry='qwen4moe', capacities=(1, 80, 256, 2048),
+                    codebook='fitq', profiles=even)
+                self.assertEqual((manifest['role'], manifest['compute']), ('spark', [12, 1]))
+                self.assertTrue(all(v['bits'] == list(bits) for v in manifest['variants']))
+                layouts = {v['directory'].split('/')[0] for v in manifest['variants']}
+                self.assertEqual(layouts, {f'tp{w}-rank{r}' for w in (1, 2, 4) for r in range(w)})
+                self.assertEqual({c.args[3] for c in calls if c.kwargs.get('warp_specialized')}, {256, 2048})
+                self.assertEqual({v['directory'] for v in manifest['variants'] if v.get('activations') == 'a8'},
+                                 {f'{layout}/m{c}-a8' for layout in layouts for c in (256, 2048)})
+                self.assertFalse(any(c.kwargs.get(key) for c in calls
+                                     for key in ('wire_input', 'compact_weights', 'row_addresses', 'decode_schedule')))
+                self.assertEqual(package.verify(out)['codebook'], 'fitq')
+            for options in (dict(profiles=('tp3-width256',)), dict(profiles=even, compact=True)):
+                with self.subTest(bits=bits, **options), tempfile.TemporaryDirectory() as root:
+                    with self.assertRaisesRegex(ValueError, 'FITQ has no compact|no compact companions'):
+                        self.build_fixture(Path(root), 'spark', bits, geometry='qwen4moe', capacities=(1,),
+                                           codebook='fitq', **options)
 
 
 if __name__ == '__main__':

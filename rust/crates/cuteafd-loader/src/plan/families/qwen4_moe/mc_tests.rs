@@ -242,3 +242,22 @@ fn mc_layout_admits_exl3_owners_on_one_and_two_rtx() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// Spark placement of MC experts (every quant, including the FITQ SyAv t2/t3 package whose
+/// SM121 kernels exist, #630) is refused until Qwen4 MoE Spark EXL3 layouts exist (#610).
+#[test]
+fn mc_spark_placement_is_refused_until_qwen4moe_spark_layouts_exist() -> anyhow::Result<()> {
+    for quant in &QUANTS {
+        let dir = snapshot(quant.codebook, quant.bits);
+        let input = PlanInput::open(dir.path())?;
+        for ranks in [1usize, 2, 4] {
+            let options = PlanOptions { placement: crate::plan::ExpertPlacement::Sparks { ranks }, ..Default::default() };
+            let report = input.plan(&options)?;
+            let refusal = report.hints.iter().find(|hint| hint.what.contains("no Spark layouts yet"));
+            assert!(!report.placement_supported && refusal.is_some_and(|hint|
+                hint.what.starts_with(&format!("{} TP{ranks}:", quant.package)) && hint.what.contains("#610")),
+                "{} K{} {ranks} Sparks: {:?}", quant.codebook, quant.bits, report.hints);
+        }
+    }
+    Ok(())
+}

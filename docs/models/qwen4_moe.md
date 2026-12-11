@@ -126,6 +126,12 @@ FITQ WS A8 exports (#629). Layouts as above
 [FITQ-K3](../../examples/configs/qwen4-35b-a3b-fitq-k3-mc-min.config) /
 [max](../../examples/configs/qwen4-35b-a3b-fitq-k3-mc-max.config)).
 
+MC experts run on the RTX cards only. The packager builds Spark (SM121)
+exports of every MC package when asked for explicit profiles; FITQ t4/t6 and
+SyAv t2/t3 take only the worlds that split the four H128 blocks evenly (TP1,
+TP2, TP4), since FITQ has no compact storage. The planner refuses
+`--spark-ranks` for MC experts until the Qwen4 MoE Spark layouts exist (#610).
+
 ## Changelog
 
 | Engine version | Date | Change | Published benchmarks |

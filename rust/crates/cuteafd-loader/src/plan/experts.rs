@@ -125,6 +125,8 @@ pub enum SparkRecipeRefusal {
     Placement(cuteafd_core::tp_units::UnitMapError),
     #[error("{package} TP{world} splits the intermediate unevenly, which needs compact EXL3 storage; FITQ routed experts have no compact form, so use a Spark count that divides the H128 units evenly")]
     UnevenFitq { package: String, world: usize },
+    #[error("{package} TP{world}: Qwen4 MoE EXL3 experts have no Spark layouts yet (#610: Spark package ranges, placement and serving); the packager builds their even-world SM121 exports, but every routed layer stays on the RTX coordinators (--spark-ranks 0)")]
+    Qwen4MoeExl3Spark { package: String, world: usize },
 }
 
 /// Typed Spark recipe of a unit-major package (`qwen4moe:fp8`): each rank stores the
@@ -378,6 +380,11 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
     // this package, even at matching widths.
     if key == crate::placement::families::qwen4::moe_experts::PACKAGE {
         return Err(SparkRecipeRefusal::MissingPackage { package: key.into(), world });
+    }
+    // Qwen4 MoE MC packages (MCG/MUL1 K4 and K2, FITQ t4/t6 and SyAv t2/t3) have Spark
+    // exports but no Spark layouts yet (#610).
+    if family == "qwen4moe" && format.starts_with("exl3-") {
+        return Err(SparkRecipeRefusal::Qwen4MoeExl3Spark { package: key.into(), world });
     }
     let native = matches!(family, "v41" | "dsv4f" | "dsv4p");
     // MC-FITQ routed experts ship one GLM Flash package, exl3-glmf-k46-fitq (t4/t6 tiers).
