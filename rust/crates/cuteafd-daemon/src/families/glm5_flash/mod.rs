@@ -3276,12 +3276,9 @@ impl Opened {
             // The Spark workers run FITQ prefill units above 128 rows on the FITQ WS A8 fused
             // direct-reduce (#587), which replies BF16 token sums: it has no rotated FC2 rows for
             // the fused compressed reply. Refuse the combination here, before any unit is sent.
-            if spark && self.experts.as_ref().is_some_and(|catalog| whole_prefill(args, catalog)
-                == crate::shared::experts::exl3::execution::Exl3Prefill::A8) {
-                ensure!(cuteafd_core::spark_reply::requested().prefill(false) == cuteafd_core::SparkReplyFormat::Bf16,
-                    "SPARK_PREFILL_REPLY_FORMAT compresses Spark prefill replies, which FITQ routed int8 prefill \
-                     cannot produce; set FITQ_PREFILL=exact or leave the prefill reply format unset (BF16)");
-            }
+            cuteafd_loader::plan::fitq_prefill::check_spark_replies(args.fitq_prefill,
+                self.experts.as_ref().and_then(|catalog| catalog.exl3()).map(|exl3| exl3.codebook()), spark,
+                cuteafd_core::spark_reply::requested().prefill(false))?;
             if spark || args.skip_experts {
                 let mut expert_args = args.clone();
                 expert_args.local_experts = false;

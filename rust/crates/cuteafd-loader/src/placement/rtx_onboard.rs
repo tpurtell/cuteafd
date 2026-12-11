@@ -138,8 +138,8 @@ fn routed_capacity_manifest(root: &std::path::Path, codebook: crate::Exl3Codeboo
         "read {}{}", path.display(),
         if a8 { " (FITQ_PREFILL=int8 needs the FITQ WS A8 export; FITQ_PREFILL=exact keeps A16)" } else { "" }))?)?;
     codebook.check_aot_manifest(&value)?;
-    ensure!((value["activations"].as_str() == Some("a8")) == a8,
-        "{} activations differ from FITQ routed prefill {fitq_prefill}", path.display());
+    let recorded = crate::plan::fitq_prefill::manifest_a8(&value).with_context(|| path.display().to_string())?;
+    ensure!(recorded == a8, "{} activations differ from FITQ routed prefill {fitq_prefill}", path.display());
     Ok(value)
 }
 
@@ -215,6 +215,15 @@ mod tests {
         assert!(read(Exl3Codebook::Fitq, 4096, Policy::Int8).is_err());
         write("m4096", Some("fitq"), true)?;
         assert!(read(Exl3Codebook::Fitq, 4096, Policy::Exact).is_err());
+        // The A16 path accepts only the encodings the runtime binds (absent, null, "a16").
+        for (label, accepted) in [(serde_json::json!("a16"), true), (serde_json::Value::Null, true),
+            (serde_json::json!("A16"), false), (serde_json::json!("int8"), false), (serde_json::json!(16), false)] {
+            std::fs::write(root.path().join("m128/v41_exl3.json"), serde_json::to_vec(&serde_json::json!({
+                "marker": "m128", "codebook": "fitq", "activations": label}))?)?;
+            for policy in [Policy::Int8, Policy::Exact] {
+                assert_eq!(read(Exl3Codebook::Fitq, 128, policy).is_ok(), accepted, "{label} {policy}");
+            }
+        }
         // Other codebooks never read an A8 sibling.
         write("m256", None, false)?;
         assert_eq!(read(Exl3Codebook::Mcg, 256, Policy::Int8)?["marker"], "m256");

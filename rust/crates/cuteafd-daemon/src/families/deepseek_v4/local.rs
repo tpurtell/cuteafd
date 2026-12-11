@@ -402,23 +402,32 @@ impl<'a> LocalExperts<'a> {
         let directory = aot_layout_directory_for(native_lib, manifest.decoder_tiers(), manifest.codebook(), "rtx-tp1");
         let row_policy = Exl3RowPolicy::active();
         let capacities = row_policy.capacities(max_rows)?;
-        let directories: Vec<_> = capacities.iter().map(|&c| prefill.directory(&directory, c)).collect();
-        // A package without the A16 exports is absent; one that only lacks the FITQ WS A8
-        // siblings fails closed instead of silently running another precision.
-        if prefill == Exl3Prefill::A8 && capacities.iter().all(|c| directory.join(format!("m{c}/v41_exl3.json")).is_file()) {
-            for (directory, &capacity) in directories.iter().zip(&capacities) {
-                let path = directory.join("v41_exl3.json");
-                let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).with_context(|| format!(
-                    "FITQ_PREFILL=int8 needs the FITQ WS A8 export {}; FITQ_PREFILL=exact keeps A16 prefill", path.display()))?)?;
-                prefill.check_export(capacity, &meta).with_context(|| path.display().to_string())?;
-            }
-        }
-        if let Some(missing) = directories.iter().find(|d| !d.join("v41_exl3.json").is_file()) {
-            tracing::warn!(package = %missing.display(), "no coordinator EXL3 package for this geometry; \
+        let Some(directories) = Self::exl3_exports(&directory, &capacities, prefill)? else { return Ok(None) };
+        Ok(Some((directories, capacities, row_policy)))
+    }
+
+    /// The export directory of every capacity, or None when the package is absent. Every
+    /// selected export that is present must carry its capacity's activations, whatever else
+    /// the installation holds: a mislabeled export never runs another precision. A missing
+    /// FITQ WS A8 sibling whose A16 twin is installed fails closed; any other missing export
+    /// means no package for this geometry.
+    fn exl3_exports(directory: &Path, capacities: &[u32], prefill: Exl3Prefill) -> Result<Option<Vec<std::path::PathBuf>>> {
+        let directories: Vec<_> = capacities.iter().map(|&c| prefill.directory(directory, c)).collect();
+        for (export, &capacity) in directories.iter().zip(capacities) {
+            if export.join("v41_exl3.json").is_file() { continue; }
+            ensure!(!(prefill.a8(capacity) && directory.join(format!("m{capacity}/v41_exl3.json")).is_file()),
+                "FITQ_PREFILL=int8 needs the FITQ WS A8 export {}; FITQ_PREFILL=exact keeps A16 prefill", export.display());
+            tracing::warn!(package = %export.display(), "no coordinator EXL3 package for this geometry; \
                 build with CUTEAFD_*_EXPERT_FAMILIES=<family>:exl3-k<tiers> to keep layers local");
             return Ok(None);
         }
-        Ok(Some((directories, capacities, row_policy)))
+        for (export, &capacity) in directories.iter().zip(capacities) {
+            let path = export.join("v41_exl3.json");
+            let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)
+                .with_context(|| path.display().to_string())?).with_context(|| path.display().to_string())?;
+            prefill.check_export(capacity, &meta).with_context(|| path.display().to_string())?;
+        }
+        Ok(Some(directories))
     }
 
     /// The whole (world 1) EXL3 layers [`Self::load`] keeps resident within
@@ -710,6 +719,50 @@ impl<'a> LocalExperts<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whole-layer FITQ export selection (#587, review #1866): activations are validated on
+    /// every present selected export, with or without the unused A16 prefill twins.
+    #[test]
+    fn whole_layer_exports_validate_activations_whatever_else_is_installed() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let capacities = [1u32, 128, 256, 4096];
+        let write = |name: &str, activations: Option<&str>| -> Result<()> {
+            let directory = root.path().join(name);
+            std::fs::create_dir_all(&directory)?;
+            let mut meta = serde_json::json!({"schema": "cuteafd.v41-exl3-aot.v1"});
+            if let Some(activations) = activations { meta["activations"] = activations.into(); }
+            Ok(std::fs::write(directory.join("v41_exl3.json"), serde_json::to_vec(&meta)?)?)
+        };
+        let select = |prefill| LocalExperts::exl3_exports(root.path(), &capacities, prefill);
+        // No package at all, for either precision.
+        assert!(select(Exl3Prefill::A16)?.is_none() && select(Exl3Prefill::A8)?.is_none());
+        // An A8-only installation: the selected exports without the unused A16 prefill twins.
+        for name in ["m1", "m128"] { write(name, None)?; }
+        for name in ["m256-a8", "m4096-a8"] { write(name, Some("a8"))?; }
+        let names = |directories: Vec<std::path::PathBuf>| directories.iter()
+            .map(|d| d.file_name().unwrap().to_str().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(names(select(Exl3Prefill::A8)?.unwrap()), ["m1", "m128", "m256-a8", "m4096-a8"]);
+        assert!(select(Exl3Prefill::A16)?.is_none());
+        // An A16 manifest under an A8 directory is refused even though the A16 twins are absent.
+        write("m256-a8", None)?;
+        let error = format!("{:#}", select(Exl3Prefill::A8).unwrap_err());
+        assert!(error.contains("m256-a8") && error.contains("activations"), "{error}");
+        write("m256-a8", Some("a8"))?;
+        // The complete package: both precisions select their own exports.
+        for name in ["m256", "m4096"] { write(name, None)?; }
+        assert_eq!(names(select(Exl3Prefill::A16)?.unwrap()), ["m1", "m128", "m256", "m4096"]);
+        assert_eq!(names(select(Exl3Prefill::A8)?.unwrap()), ["m1", "m128", "m256-a8", "m4096-a8"]);
+        // An A8 manifest under an A16 directory is refused on both selections that read it.
+        write("m128", Some("a8"))?;
+        assert!(select(Exl3Prefill::A16).is_err() && select(Exl3Prefill::A8).is_err());
+        write("m128", None)?;
+        // A missing A8 sibling beside its installed A16 twin fails closed and names the opt-out.
+        std::fs::remove_dir_all(root.path().join("m4096-a8"))?;
+        let error = format!("{:#}", select(Exl3Prefill::A8).unwrap_err());
+        assert!(error.contains("m4096-a8") && error.contains("FITQ_PREFILL=exact"), "{error}");
+        select(Exl3Prefill::A16)?.unwrap();
+        Ok(())
+    }
 
     #[test]
     fn native_push_inventory_keeps_draft_stages_before_exact_backbone() -> Result<()> {

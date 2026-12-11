@@ -475,6 +475,9 @@ fn layout_with_native(report: &mut PlanReport, model: &dyn super::super::FamilyM
         }
         notes.push(format!("selected Spark ranks {}, prefill lanes {}, layers {:?}",
             working.spark_ranks, working.prefill_lanes, working.spark_layers));
+        // The engine refuses this at startup; the plan must not report it as placeable.
+        crate::plan::fitq_prefill::check_spark_replies(options.fitq_prefill, catalog.exl3().map(|exl3| exl3.codebook()),
+            !working.spark_layers.is_empty(), options.resolved_spark_reply_format(false))?;
         Ok((placed, working))
     })();
     let mut selected = None;
