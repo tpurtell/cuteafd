@@ -126,10 +126,15 @@ def read_state_dirs(ps_root):
 
 def is_inside_peers_dir(start, state_dir):
     peers_dir = state_dir / "peers"
-    try:
-        return start != peers_dir and start.is_relative_to(peers_dir)
-    except ValueError:
-        return False
+    return start != peers_dir and start.is_relative_to(peers_dir)
+
+
+def owner_root_for_state_dir(resolved_state):
+    for anc in resolved_state.parents:
+        anc_pair = read_state_dirs(anc)
+        if anc_pair is not None and anc_pair[1] == resolved_state:
+            return anc.resolve()
+    return None
 
 
 def find_enclosing_workspace(start):
@@ -147,13 +152,7 @@ def find_enclosing_workspace(start):
         if (resolved_probe / "work" / "peerswarm.db").is_file() and (
             is_inside_peers_dir(start, probe) or is_inside_peers_dir(start, resolved_probe)
         ):
-            ps_root = None
-            for anc in probe.parents:
-                anc_pair = read_state_dirs(anc)
-                if anc_pair is not None and anc_pair[1] == resolved_probe:
-                    ps_root = anc.resolve()
-                    break
-            return ps_root, resolved_probe
+            return owner_root_for_state_dir(resolved_probe), resolved_probe
 
         state_pair = read_state_dirs(probe)
         if state_pair is not None:
@@ -196,10 +195,16 @@ def find_workspace(workdir_path):
             ps_root = cand_root
     if explicit_state:
         state_path = pathlib.Path(explicit_state).expanduser()
-        if not state_path.is_absolute() and ps_root is not None:
+        if state_path.is_absolute():
+            state_dir = state_path.resolve()
+        elif ps_root is not None:
             state_dir = (ps_root / state_path).resolve()
         else:
-            state_dir = state_path.resolve()
+            # Reject relative PEERSWARM_STATE_DIR when no PEERSWARM_ROOT is set
+            # so resolution never depends on the caller's working directory.
+            return None, None
+        if ps_root is None:
+            ps_root = owner_root_for_state_dir(state_dir)
         return ps_root, state_dir
     if ps_root is not None:
         state_pair = read_state_dirs(ps_root)
@@ -218,7 +223,19 @@ try:
     if state_dir is None:
         sys.exit(0)
 
-    if ps_root is not None and (wd_keys & norm_abs_keys(str(ps_root))):
+    # Main-checkout fail-closed guard: never attribute the workspace root,
+    # state_dir itself, the state_dir's parent when no peerswarm.toml root is
+    # known, or an external main git checkout (outside `<state_dir>/peers/`
+    # where `.git` is a directory rather than a worktree `.git` file).
+    excluded_keys = set(norm_abs_keys(str(state_dir)))
+    if ps_root is not None:
+        excluded_keys.update(norm_abs_keys(str(ps_root)))
+    elif state_dir.parent != state_dir:
+        excluded_keys.update(norm_abs_keys(str(state_dir.parent)))
+    if wd_keys & excluded_keys:
+        sys.exit(0)
+    in_peers_dir = any(is_inside_peers_dir(pathlib.Path(k), state_dir) for k in wd_keys)
+    if not in_peers_dir and any((pathlib.Path(k) / ".git").is_dir() for k in wd_keys):
         sys.exit(0)
 
     db_path = state_dir / "work" / "peerswarm.db"
