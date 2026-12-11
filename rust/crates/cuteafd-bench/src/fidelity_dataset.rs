@@ -719,6 +719,7 @@ fn parse_panel_window(raw: &Value, qualification: &Value, manifest: &Value) -> R
         if window.id == "legacy" {
             ensure!(window.tokens.len() == 513 && window.score_from == 1
                 && window.roles.iter().all(|r| r == "ctx")
+                && raw["provenance"]["sha256"] == QWEN4_LEGACY_CONTEXT_SHA256
                 && raw["provenance"]["sha256"] == qualification["reference_provenance"]["source_pin"]["legacy_context_sha256"],
                 "native legacy context differs");
         }
@@ -1326,8 +1327,9 @@ fn qwen4_moe_reference_sources(provenance: &Value, manifest: &Value, qualificati
         && source["modeling_qwen4_moe_sha256"] == "c9631783e2a1ed9719a325a7a681f19b4e53b3763eaf943bc18d40e5ee0ed164"
         && source["configuration_qwen4_moe_sha256"] == "5d714f2a1eed524da9b0d74daf425641733fb5028efb2868760b60660fd7334a"
         && source["masking_utils_sha256"] == "3166bf68728cd98ef3325eb341bda7e62d1c5d48b99ef64b63b38f4a456c982d"
+        && source["legacy_context_sha256"] == QWEN4_LEGACY_CONTEXT_SHA256
         && ["lfs_lock_sha256","runtime_lock_sha256","payload_inventory_sha256","payload_receipt_sha256",
-            "arithmetic_path_sha256","evidence_manifest_sha256","legacy_context_sha256",
+            "arithmetic_path_sha256","evidence_manifest_sha256",
             "qualification_source_sha256","masking_utils_sha256","reference_adapter_sha256","layer_major_sha256",
             "golden_sha256","sources_sha256","shape_invariant_sha256","cast_ledger_sha256"]
             .iter().all(|key| sha256(&source[*key]))
@@ -1369,6 +1371,8 @@ const QWEN4_WINDOW_BYTES: u64 = 512 * QWEN4_VOCAB * 4;
 
 const QWEN4_ARCHIVE_SEAL: &str = "57890db6caff9168724e8bd0facea4f97f34646284cddd99244d716f9521c94b";
 const QWEN4_ARCHIVE_DESCRIPTOR: &str = "810edf5bf6fe8506776cb3602389fd92782e6b2acd9219382d8eb71103b29ff5";
+// Same manifest pin as python/reference/families/qwen4_moe/legacy.py.
+const QWEN4_LEGACY_CONTEXT_SHA256: &str = "f979d07664b81ce5b6c54b060d444ca2c46341998366702d4958a6420da8141b";
 const QWEN4_CANARY_TOKENS: &str = "2a343dd38f36f6b974ecf8a68b54d2ec3c2f92f12fc42c8642cce9fff7889541";
 const QWEN4_CANARY_HIDDEN: &str = "8162ab3de2ef2f28d30a47b2c1b9240201209139c08672bf87ae804f0ddc844a";
 const QWEN4_CANARY_LOGITS: &str = "74ef876c17f2741673d2947746a0034737bfc4c33557c72037af14da6a653a9a";
@@ -2095,20 +2099,32 @@ mod tests {
             mixed["geometry"] = json!("official-full");
             assert!(qualification_label(&mixed, &family).is_err());
         }
+        // With no Qwen4 checkpoint alias or geometry, the family alone must
+        // trigger the native gate. Start from valid generic tiled metadata so
+        // deleting that dispatch guard would actually admit this impostor.
+        let mut generic = ordinary.clone();
+        let mut impostor = manifest.clone();
+        impostor["family"] = json!("other");
+        generic["reference_provenance"]["source_pin"]["modeling_sha256"] = json!("b".repeat(64));
+        generic["reference_provenance"]["source_pin"]["source_tree_sha256"] = json!("c".repeat(64));
+        assert_eq!(qualification_label(&generic, &impostor).unwrap(), "reference");
+        impostor["family"] = json!("qwen4_moe");
+        assert!(qwen4_native_claim(&generic, &impostor));
+        assert!(qualification_label(&generic, &impostor).unwrap_err().to_string()
+            .contains("requires genuine original-root"));
         family["family"] = json!("other");
         assert!(qualification_label(&ordinary, &family).is_err(), "Qwen4 root with other family");
         family["root_checkpoint"]["id"] = json!("Qwen/Qwen4-35B-A3B-FP8");
         assert!(qualification_label(&ordinary, &family).is_err(), "FP8 alias is not the reference root");
     }
 
-    #[test]
-    fn qwen4_native_archived_pair_metadata_and_bounds() {
+    fn qwen4_native_archived_pair_metadata() -> Value {
         use super::*;
         // Metadata-only predicate for the archived #10616/#10619 pair; this
         // test does not generate logits, certify raw finiteness, or issue a
         // new passing qualification. Actual raw re-verification is Python's
         // responsibility before package construction.
-        let base = json!({
+        json!({
             "schema":"cuteafd.qwen4_moe.native-cross-length/1", "passed":true, "finite":true,
             "lengths":[576,640], "score_from":64, "rows":512, "extended_rows":576, "vocab":248320,
             "archive_seal_sha256":QWEN4_ARCHIVE_SEAL, "descriptor_sha256":QWEN4_ARCHIVE_DESCRIPTOR,
@@ -2121,7 +2137,13 @@ mod tests {
             "different_rows":512, "different_words":124409082, "argmax_disagreements":0,
             "metric_spec":QWEN4_METRIC_SPEC, "kl":4.270836110476037e-12,
             "relative_logit_l2":1.6988146740448638e-6, "raw_min_kl":-1e-12,
-        });
+        })
+    }
+
+    #[test]
+    fn qwen4_native_archived_pair_metadata_and_bounds() {
+        use super::*;
+        let base = qwen4_native_archived_pair_metadata();
         // Exercise the shape/limit predicate with the real archive identities
         // and explicit boundary values; raw_min_kl here is a boundary value,
         // not a claim about the new sequential replay's measured minimum.
@@ -2164,6 +2186,272 @@ mod tests {
         assert!(qwen4_check_proof_bytes(tampered.as_bytes(), &parsed).is_err());
         let tampered = doc.replace("test-metadata-only", "changed-metadata");
         assert!(qwen4_check_proof_bytes(tampered.as_bytes(), &parsed).is_err());
+    }
+
+    // Mock only the compact reader's metadata protocol in memory. Opaque
+    // fixture digests below are labels, never tensor bytes, numerical
+    // reference data, measurements, or a published qualification.
+    fn qwen4_native_metadata_fixture() -> (Value, Value) {
+        use super::*;
+        let hash = |label: &str| digest(format!("metadata-fixture:{label}").as_bytes());
+        let identity = json!({
+            "checkpoint":QWEN4_MOE_ROOT, "snapshot_revision":QWEN4_MOE_ROOT_REVISION,
+            "config_sha256":"14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+            "tokenizer_sha256":"6f83268fdc3ada3a0d708a1a9547e803aa75ce1c35b1c4736a49f6078f2cf927",
+            "tokenizer_kind":"checkpoint_python",
+            "tokenizer_files":{
+                "encoding_qwen4.py":"65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+                "tokenization_qwen4.py":"ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+                "tokenizer_config.json":"905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15",
+                "tiktoken.model":"0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315"}
+        });
+        let hosted = json!({
+            "generation_identity_schema":QWEN4_HOSTED_CONTEXT_SCHEMA,
+            "generation_route":"openrouter-visible-text-native-local-render-with-public-fixture-context",
+            "hosted_policy_sha256":hash("policy"), "hosted_adapter_sha256":hash("adapter"),
+            "hosted_policy_file_sha256":hash("policy-file"), "hosted_receipts_sha256":hash("receipts"),
+            "hosted_reconstruction":"local-visible-text-only", "hosted_model":"qwen/qwen4-35b-a3b",
+            "hosted_usage_matching":"exact-visible-and-structured-public-fixture-context-only",
+            "hosted_provider":"Alibaba", "hosted_response_model":"qwen/qwen4-35b-a3b",
+            "hosted_revision":"unknown", "hosted_precision":"unknown",
+            "hosted_receipt_count":53, "hosted_used_count":53,
+            "hosted_fixture_inventory_sha256":hash("fixture-inventory"),
+            "hosted_fixture_adapter_sha256":hash("fixture-adapter"),
+            "hosted_fixture_tool_policy":"read-file-list-dir-only-single-call", "hosted_context_turn_limit":1,
+            "hosted_context_used_count":10, "hosted_visible_used_count":43
+        });
+        let mut source = hosted.clone();
+        source.as_object_mut().unwrap().extend(json!({
+            "checkpoint":QWEN4_MOE_ROOT, "revision":QWEN4_MOE_ROOT_REVISION,
+            "config_sha256":identity["config_sha256"],
+            "headers_sha256":"57f173b1d8b84152dc203e0c9b86f095f777a1777fec0c786e1138d1dcba8fbf",
+            "transformers":"5.26.0", "transformers_revision":"29794f6f32e02c53c7ef47e0435fe51e5dd569cb",
+            "modeling_qwen4_moe_sha256":"c9631783e2a1ed9719a325a7a681f19b4e53b3763eaf943bc18d40e5ee0ed164",
+            "configuration_qwen4_moe_sha256":"5d714f2a1eed524da9b0d74daf425641733fb5028efb2868760b60660fd7334a",
+            "masking_utils_sha256":"3166bf68728cd98ef3325eb341bda7e62d1c5d48b99ef64b63b38f4a456c982d",
+            "legacy_context_sha256":QWEN4_LEGACY_CONTEXT_SHA256,
+            "native_execution_sources":{"native_metrics.py":hash("metrics")}
+        }).as_object().unwrap().clone());
+        for key in ["lfs_lock_sha256","runtime_lock_sha256","payload_inventory_sha256","payload_receipt_sha256",
+            "arithmetic_path_sha256","evidence_manifest_sha256","qualification_source_sha256",
+            "reference_adapter_sha256","layer_major_sha256","golden_sha256","sources_sha256",
+            "shape_invariant_sha256","cast_ledger_sha256"] {
+            source[key] = json!(hash(key));
+        }
+        let mut gates = hosted;
+        gates.as_object_mut().unwrap().extend(json!({
+            "probe_compute_capability":[12,1], "payload_verified":true, "payload_shards":33,
+            "arithmetic":{"dtype":"float32","matmul_precision":"highest","torch_matmul_tf32":false,
+                "cudnn_tf32":false,"deterministic_algorithms":true,"cudnn_deterministic":true,
+                "cudnn_benchmark":false,"cublas_workspace_config":":4096:8"}
+        }).as_object().unwrap().clone());
+        let provenance = json!({
+            "geometry":QWEN4_NATIVE_GEOMETRY, "source_pin":source, "snapshot_identity":identity, "gates":gates,
+            "source_identity_provider":"families.qwen4_moe.qualification",
+            "reference_precision":"BF16 checkpoint (F32 computation)", "transformers":"5.26.0",
+            "root_arithmetic":{"checkpoint_dtype":"bfloat16","compute_dtype":"float32",
+                "geometry":QWEN4_NATIVE_GEOMETRY,"expert_arithmetic":"native_f32_index_add","ple_arithmetic":"exact_bf16_to_f32"},
+            "runtime":{"schema":"cuteafd.fidelity.platform/1","compute_capability":[12,1],
+                "image":"metadata-fixture","dependency_install":"metadata-fixture",
+                "image_sha256":hash("image"),"tokenizers_dist_sha256":hash("dist"),
+                "tokenizers_native_sha256":hash("native"),"tokenizers_record_sha256":hash("record"),
+                "tokenizers_hash_kind":"sha256 of canonical RECORD-verified installed file inventory"},
+            "tokenizers":"metadata-fixture", "platform":{"gpu":"metadata-fixture","capability":[12,1]},
+            "mtp":false, "use_cache":false, "attention":"eager"
+        });
+        let set = hash("set");
+        let source_hash = digest(&serde_json::to_vec(&source).unwrap());
+        let mut cross = qwen4_native_archived_pair_metadata();
+        cross.as_object_mut().unwrap().extend(json!({
+            "archive_source":"2397092089010313f2837a68d13721fc440573af",
+            "archive_packet_sha256":"9dde522166dbb1bf48fbdf6c252ce4aa8664bf4850115b60e72fe1db004447a0",
+            "archive_runner_sha256":"01dc6cefc47a3602e95d31c9b3f1600c978e8e3f3eade26de9b6d8533308a1fe",
+            "metric_runtime":{"rounding":"nearest-even","libm_sha256":hash("libm"),
+                "numpy_core_sha256":hash("numpy"),"metric_source_sha256":source["native_execution_sources"]["native_metrics.py"]}
+        }).as_object().unwrap().clone());
+        let mut hidden: Vec<_> = (0..39).map(|i| hash(&format!("layer-{i}"))).collect();
+        hidden.push(QWEN4_CANARY_HIDDEN.to_owned());
+        let same = json!({
+            "schema":"cuteafd.qwen4_moe.native-same-length/1", "passed":true,"finite":true,
+            "input_length":512,"head_rows":512,"rows":511,"vocab":QWEN4_VOCAB,
+            "tokens_sha256":QWEN4_CANARY_TOKENS,"hidden_sha256":QWEN4_CANARY_HIDDEN,
+            "logits_sha256":QWEN4_CANARY_LOGITS,"layer_hidden_sha256":hidden,
+            "argmax_disagreements":0,"kl":0,"relative_logit_l2":0,
+            "set_sha256":set,"arithmetic_path_sha256":source["arithmetic_path_sha256"],
+            "source_pin_sha256":source_hash,"router_l22_sha256":hash("router")
+        });
+        // The two longest ids have the reverse lexical order of their actual
+        // ordinals: only the first frozen ordinal may be selected.
+        let mut windows = serde_json::Map::new();
+        let mut files = Vec::new();
+        for ordinal in 0..64 {
+            let (id, length) = match ordinal {
+                0 => ("legacy".to_owned(), 513u64),
+                1 => ("z-long".to_owned(), 4096),
+                2 => ("a-long".to_owned(), 4096),
+                _ => (format!("window-{ordinal}"), 576),
+            };
+            files.push(json!({"window":id}));
+            windows.insert(id.clone(), json!({
+                "id":id,"ordinal":ordinal,"input_length":length,"head_rows":length,"completed_layers":40,
+                "score_from":length-512,"tokens_sha256":hash(&format!("{id}-tokens")),
+                "roles_sha256":hash(&format!("{id}-roles")),"positions_sha256":hash(&format!("{id}-positions")),
+                "logits_sha256":hash(&format!("{id}-logits")),"dtype":"<f4","shape":[512,QWEN4_VOCAB],
+                "bytes":QWEN4_WINDOW_BYTES,"path":format!("{id}.bin")
+            }));
+        }
+        let w = &windows["z-long"];
+        let active = 4096-2051;
+        let sparse_layers: Vec<_> = (3..40).step_by(4).map(|layer| {
+            let descriptor = |name: &str, shape: &[u64], dtype: &str, width: u64| {
+                let path = format!("native-fit/layer{layer}/{name}.bin");
+                json!({"path":path,"shape":shape,"dtype":dtype,
+                    "bytes":shape.iter().product::<u64>()*width,"sha256":hash(&path)})
+            };
+            json!({"layer":layer,"active_rows":active,"first_position":2051,"optimal":true,"causal":true,
+                "finite":true,"boundary_tie_rows":0,"files":{
+                    "scores":descriptor("scores",&[active,1024],"<f4",4),
+                    "indices":descriptor("indices",&[active,2051],"<i4",4),
+                    "attention":descriptor("attention",&[active,16,256],"<f4",4),
+                    "cutoffs":descriptor("cutoffs",&[active,3],"<f8",8)}})
+        }).collect();
+        let cast_layers: Vec<_> = (0..40).map(|i| json!({"layer":i,"dtype":"float32","float_outputs":1})).collect();
+        let fit = json!({
+            "schema":"cuteafd.qwen4_moe.native-fit/1","passed":true,"window_id":"z-long","input_length":4096,
+            "tie_ids":["z-long","a-long"],"set_sha256":set,"arithmetic_path_sha256":source["arithmetic_path_sha256"],
+            "source_pin_sha256":source_hash,"tokens_sha256":w["tokens_sha256"],"logits_sha256":w["logits_sha256"],
+            "completed_layers":40,"seconds":4096,"seconds_per_input_token":1,"input_tokens_per_second":1,
+            "artifacts":{"window_meta":hash("window-meta"),"tokens":hash("tokens"),"cast":hash("cast"),
+                "sparse":hash("sparse"),"cast_observations":hash("cast-observations")},
+            "resources":{"peak_allocated_bytes":1,"peak_reserved_bytes":1,"peak_rss_bytes":1,
+                "min_mem_available_kib":1,"head_seconds":1,"logits_bytes":QWEN4_WINDOW_BYTES}
+        });
+        let proof = json!({
+            "schema":QWEN4_NATIVE_SCHEMA,"family":"qwen4_moe","checkpoint":QWEN4_MOE_ROOT,"set_sha256":set,
+            "snapshot_identity":identity,"arithmetic_path_sha256":source["arithmetic_path_sha256"],
+            "cast_ledger_sha256":source["cast_ledger_sha256"],"completed_layers":40,"passed":true,"metric_spec":QWEN4_METRIC_SPEC,
+            "limits":{"argmax_disagreements":0,"kl_max":1e-6,"relative_logit_l2_max":1e-4},
+            "same_length_replay":same,"cross_length_agreement":cross,"longest_window_fit":fit,
+            "native_sparse_qsa":{"schema":"cuteafd.qwen4_moe.native-sparse-qsa/1","passed":true,"window_id":"z-long",
+                "input_length":4096,"tokens_sha256":w["tokens_sha256"],"deterministic_algorithms":true,
+                "selector":"vendor-topk","layers":sparse_layers},
+            "cast_trace":{"schema":"cuteafd.qwen4_moe.native-cast/1","passed":true,"window_id":"z-long","input_length":4096,
+                "tokens_sha256":w["tokens_sha256"],"ledger_sha256":source["cast_ledger_sha256"],"layers":cast_layers},
+            "windows":windows
+        });
+        let qualification = json!({
+            "schema":"cuteafd.fidelity.qualification/1","kind":"reference","qualifies":true,"engine_parity":false,
+            "geometry":QWEN4_NATIVE_GEOMETRY,"set_sha256":set,"scored_tokens":32768,"nll":1,
+            "reference_provenance":provenance,"native_f32_qualification":proof,
+            "reference_validation":{"schema":"cuteafd.fidelity.reference-validation/1","passed":true,"engine_parity":false,
+                "set_sha256":set,"geometry":QWEN4_NATIVE_GEOMETRY,"scored_tokens":32768,"nll":1,
+                "native_f32_qualification_sha256":digest(&serde_json::to_vec(&proof).unwrap()),
+                "golden_seal_sha256":hash("golden-seal"),"full_seal_sha256":hash("full-seal")}
+        });
+        let manifest = json!({
+            "family":"qwen4_moe","checkpoint":QWEN4_MOE_ROOT,"text_checkpoint":QWEN4_MOE_ROOT,
+            "root_checkpoint":{"id":QWEN4_MOE_ROOT,"revision":QWEN4_MOE_ROOT_REVISION},
+            "set_sha256":set,"vocab":QWEN4_VOCAB,"files":files,
+            "reference_execution":{"geometry":QWEN4_NATIVE_GEOMETRY,"tiling":false,"head":"full-length"}
+        });
+        (qualification, manifest)
+    }
+
+    #[test]
+    fn qwen4_native_full_metadata_dispatch_and_guards() {
+        use super::*;
+        let (qualification, manifest) = qwen4_native_metadata_fixture();
+        qwen4_native_qualification(&qualification,&manifest).unwrap();
+        assert_eq!(qualification_label(&qualification,&manifest).unwrap(),"reference");
+        qwen4_check_proof_bytes(&serde_json::to_vec(&qualification).unwrap(),&qualification).unwrap();
+        let invalid = |q: &Value, expected: &str| {
+            let error = qualification_label(q,&manifest).unwrap_err().to_string();
+            assert!(error.contains(expected), "{error} not {expected}");
+        };
+        // Each mutation preserves unrelated metadata and reaches its intended
+        // guard instead of being rejected by an earlier missing source pin.
+        let proof_key = "native_f32_qualification";
+        for (pointer, value, expected) in [
+            ("/same_length_replay/tokens_sha256",json!("a".repeat(64)),"invalid native F32 proof"),
+            ("/same_length_replay/logits_sha256",json!("a".repeat(64)),"invalid native F32 proof"),
+            ("/same_length_replay/layer_hidden_sha256/39",json!("a".repeat(64)),"invalid native F32 proof"),
+            ("/same_length_replay/layer_hidden_sha256",json!(vec!["a".repeat(64);39]),"invalid native F32 proof"),
+            ("/same_length_replay/argmax_disagreements",json!(1),"invalid native F32 proof"),
+            ("/same_length_replay/kl",json!(1e-12),"invalid native F32 proof"),
+            ("/limits/kl_max",json!(1e-5),"invalid native F32 proof"),
+            ("/limits/relative_logit_l2_max",json!(1e-3),"invalid native F32 proof"),
+            ("/limits/argmax_disagreements",json!(1),"invalid native F32 proof"),
+            ("/cross_length_agreement/kl",json!(1.000001e-6),"invalid native F32 proof"),
+            ("/cross_length_agreement/relative_logit_l2",json!(1.000001e-4),"invalid native F32 proof"),
+            ("/completed_layers",json!(39),"invalid native F32 proof"),
+            ("/native_sparse_qsa/selector",json!("other"),"native sparse QSA selector differs"),
+            ("/native_sparse_qsa/layers/0/layer",json!(4),"native sparse QSA layer status differs"),
+            ("/cast_trace/layers/39/dtype",json!("bfloat16"),"incomplete native cast trace"),
+            ("/cast_trace/ledger_sha256",json!("a".repeat(64)),"incomplete native cast trace"),
+            ("/windows/legacy/ordinal",json!(1),"invalid native window receipt"),
+            ("/windows/legacy/shape",json!([511,QWEN4_VOCAB]),"invalid native window receipt"),
+            ("/windows/legacy/bytes",json!(QWEN4_WINDOW_BYTES-4),"invalid native window receipt"),
+            ("/windows/legacy/path",json!("a-long.bin"),"invalid native window receipt"),
+        ] {
+            let mut changed = qualification.clone();
+            *changed[proof_key].pointer_mut(pointer).unwrap() = value;
+            invalid(&changed, expected);
+        }
+        let mut changed = qualification.clone();
+        let same = &mut changed[proof_key]["same_length_replay"];
+        // Bind the changed hidden hash to the last layer too, specifically
+        // exercising the pinned final canary hash rather than just equality.
+        same["hidden_sha256"] = json!("f".repeat(64));
+        same["layer_hidden_sha256"][39] = same["hidden_sha256"].clone();
+        invalid(&changed,"invalid native F32 proof");
+        for (key, expected) in [
+            ("native_sparse_qsa","incomplete native sparse QSA layer coverage"),
+            ("cast_trace","incomplete native cast trace"),
+        ] {
+            let mut changed = qualification.clone();
+            changed[proof_key][key]["layers"].as_array_mut().unwrap().pop();
+            invalid(&changed,expected);
+        }
+        let mut changed = qualification.clone();
+        let p = &mut changed[proof_key];
+        let w = p["windows"]["a-long"].clone();
+        for receipt in ["longest_window_fit","native_sparse_qsa","cast_trace"] {
+            p[receipt]["window_id"] = json!("a-long");
+            p[receipt]["tokens_sha256"] = w["tokens_sha256"].clone();
+        }
+        p["longest_window_fit"]["logits_sha256"] = w["logits_sha256"].clone();
+        invalid(&changed,"native fit did not select first frozen longest window");
+        let mut changed = qualification.clone();
+        changed["reference_provenance"]["source_pin"]["legacy_context_sha256"] = json!("a".repeat(64));
+        invalid(&changed,"incomplete Qwen4 native F32 source/validation provenance");
+    }
+
+    #[test]
+    fn qwen4_native_legacy_context_requires_pinned_manifest_and_window_provenance() {
+        use super::*;
+        // An authentic checked-in all-context window reused only to exercise
+        // the parser; no Qwen4 reference token or tensor data is invented.
+        let panel: Value = serde_json::from_str(include_str!("../../../../set/deepseek_v41/v2_20261005/windows.json")).unwrap();
+        let mut raw = panel["windows"][0].clone();
+        assert_eq!(raw["id"],"legacy");
+        raw["tokens"].as_array_mut().unwrap().truncate(513);
+        raw["roles"].as_array_mut().unwrap().truncate(513);
+        raw["score_from"] = json!(1);
+        raw["provenance"]["sha256"] = json!(QWEN4_LEGACY_CONTEXT_SHA256);
+        let (mut qual, manifest) = qwen4_native_metadata_fixture();
+        let w = &mut qual["native_f32_qualification"]["windows"]["legacy"];
+        w["tokens_sha256"] = json!(digest(&serde_json::to_vec(&raw["tokens"]).unwrap()));
+        w["roles_sha256"] = json!(digest(&serde_json::to_vec(&raw["roles"]).unwrap()));
+        w["positions_sha256"] = json!(digest(&serde_json::to_vec(&(1..513).collect::<Vec<_>>()).unwrap()));
+        parse_panel_window(&raw,&qual,&manifest).unwrap();
+        let mut wrong = raw.clone();
+        wrong["provenance"]["sha256"] = json!("a".repeat(64));
+        assert!(parse_panel_window(&wrong,&qual,&manifest).unwrap_err().to_string().contains("legacy context differs"));
+        // Both the independent anchor and the link back to source_pin matter.
+        qual["reference_provenance"]["source_pin"]["legacy_context_sha256"] = wrong["provenance"]["sha256"].clone();
+        for candidate in [&raw,&wrong] {
+            assert!(parse_panel_window(candidate,&qual,&manifest).unwrap_err().to_string().contains("legacy context differs"));
+        }
     }
 
     #[test]
