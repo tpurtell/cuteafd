@@ -3209,6 +3209,13 @@ def kimi_pmul_k2_shared_programs():
 QWEN4MOE_ROUTED_CAPACITIES = (64, 128, 2048, 2752, 4096)
 
 
+# The MC compact-core seams `qwen4moe_core.program_inventory(include_compact=True)` adds.
+QWEN4MOE_COMPACT_CORE_NAMES = (
+    "qwen4moe_attn_gate", "qwen4moe_attn_pack", "qwen4moe_gdn_projected_m128", "qwen4moe_gdn_projected_m4096",
+    "qwen4moe_gdn_projected_m64", "qwen4moe_shared_act", "qwen4moe_shared_gate",
+)
+
+
 def qwen4moe_work(geometries, capability):
     """Existing native Qwen4 MoE factories, with distinct static compile labels.
 
@@ -3230,12 +3237,16 @@ def qwen4moe_work(geometries, capability):
         # On S1 RHT-capable pins (`RHT_BMS_KV_SUFFIXES` exposed), request `include_rht128=True`
         # and retain ONLY the PR 1 wired `i4mr` programs (+3; `i8:i4mr` stays unexported/fail-closed;
         # base `i4m` sealers are reused without duplicating sealer cubins).
+        # Pins whose inventory accepts `include_compact` also export the MC compact-core
+        # (K8/K6 trellis view) projection seams; every older pin's inventory is unchanged.
+        compact = ({"include_compact": True}
+                   if "include_compact" in inspect.signature(qwen4moe_core.program_inventory).parameters else {})
         has_rht128 = hasattr(qwen4moe_core, "RHT_BMS_KV_SUFFIXES")
         if has_rht128 or hasattr(qwen4moe_core, "BMS_KV_SUFFIXES") or hasattr(qwen4moe_core, "gqa_bms_seal"):
             if has_rht128:
-                inventory = qwen4moe_core.program_inventory(include_bms=True, include_rht128=True)
+                inventory = qwen4moe_core.program_inventory(include_bms=True, include_rht128=True, **compact)
             else:
-                inventory = qwen4moe_core.program_inventory(include_bms=True)
+                inventory = qwen4moe_core.program_inventory(include_bms=True, **compact)
             bms_suffixes = getattr(qwen4moe_core, "BMS_KV_SUFFIXES", {})
             expected_bms = [
                 f"qwen4moe_{stem}"
@@ -3279,7 +3290,11 @@ def qwen4moe_work(geometries, capability):
                     if not any(tag in name for tag in excluded_rht_tags)
                 }
         else:
-            inventory = qwen4moe_core.program_inventory()
+            inventory = qwen4moe_core.program_inventory(**compact)
+        if compact:
+            missing_compact = [name for name in QWEN4MOE_COMPACT_CORE_NAMES if name not in inventory]
+            if missing_compact:
+                raise ValueError(f"qwen4moe compact-core pin returned incomplete inventory: missing {missing_compact}")
         for name, (capacity, _) in inventory.items():
             suffix = name.removeprefix("qwen4moe_")
             items.append(("qwen4moe", suffix, suffix, {"max_rows": capacity},
