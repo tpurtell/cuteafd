@@ -782,10 +782,26 @@ def family_scopes(cards, config_reader):
         if family == 'ergo':
             # Ergo coordinator and Spark programs live in the union PROGRAMS.json
             # table (ergo_attention, ergo_mxfp4, ergo_exl3, ergo_tp, dense_trellis_k6
-            # on SM120; ergo_mxfp4, ergo_exl3 on SM121), with no external expert packages.
+            # on SM120; ergo_mxfp4, ergo_exl3 on SM121). When opt-in grouped Spark
+            # EXL3 mode (ERGO_SPARK_EXL3=grouped) is selected on an EXL3 TP6 config,
+            # the Spark role additionally builds exl3-ergo-k45-mul1 while the
+            # coordinator retains its local ergo_exl3_grouped operator.
             if not 0 <= count <= 8:
                 raise ValueError(f'invalid Spark TP {count}')
             env['CUTEAFD_WIP_ERGO_AOT'] = 'ON'
+            spark_exl3_mode = values.get('ERGO_SPARK_EXL3', 'rank')
+            if spark_exl3_mode not in ('', 'rank', 'grouped'):
+                raise ValueError(f'ERGO_SPARK_EXL3 must be rank or grouped, got {spark_exl3_mode!r}')
+            if spark_exl3_mode == 'grouped':
+                model = values.get('MODEL_ID', '')
+                is_exl3 = (model_id_format(model) == 'exl3'
+                           or config_quant_format(checkpoint_config(values, default_model='') or {}) == 'exl3')
+                if not is_exl3:
+                    raise ValueError('ERGO_SPARK_EXL3=grouped requires an EXL3 Ergo checkpoint')
+                if count != 6:
+                    raise ValueError(f'ERGO_SPARK_EXL3=grouped qualifies TP6 only, got Spark TP {count}')
+                spark_scopes.add('ergo:exl3-k45-mul1')
+                counts.add(f'ergo:exl3={count}')
         if family == 'qwen4_moe':
             # Qwen4-35B-A3B-FP8 coordinator (46 BF16 core templates + 32 widened SM120
             # routed W8A8 programs) and Spark (32 widened SM121 routed W8A8 programs)

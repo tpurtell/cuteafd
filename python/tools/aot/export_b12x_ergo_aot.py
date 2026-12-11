@@ -87,7 +87,8 @@ def _wire_quantizer():
 
 def _exl3(max_rows):
     from b12x.integration.cuteafd.ergo_exl3_rank import (
-        WIDTHS, compile_ergo_exl3_partial_aot, compile_ergo_exl3_rank_aot, compile_ergo_exl3_route_rows_aot,
+        WIDTHS, compile_ergo_exl3_partial_aot, compile_ergo_exl3_rank_aot,
+        compile_ergo_exl3_rot_partial_aot, compile_ergo_exl3_route_rows_aot,
     )
 
     entries = [(f"rank_{width}", "ergo_exl3_rank", {"max_rows": max_rows, "width": width},
@@ -98,6 +99,10 @@ def _exl3(max_rows):
     for fmt in FORMATS:
         entries.append((f"partial_{fmt}", "ergo_exl3_partial", {"max_rows": max_rows, "format": fmt},
                         partial(compile_ergo_exl3_partial_aot, format=RECORDS[fmt])))
+    for fmt in FORMATS:
+        entries.append((f"rot_partial_{fmt}", "ergo_exl3_rot_partial",
+                        {"max_rows": max_rows, "format": fmt, "fc2_dtype": "bf16"},
+                        partial(compile_ergo_exl3_rot_partial_aot, format=RECORDS[fmt], fc2_dtype="bf16")))
     return entries
 
 

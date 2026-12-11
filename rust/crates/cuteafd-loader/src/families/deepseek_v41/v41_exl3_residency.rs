@@ -47,6 +47,13 @@ pub struct V41Exl3Residency {
     /// the loader/push finalizer rearranges them before publishing readiness.
     #[serde(skip_serializing_if = "false_value")]
     pub ergo_unit_major: bool,
+    /// Phase 1a Ergo Spark grouped MUL1 K45 resident ABI: ordinary K16/N16
+    /// packed K4 payloads stored once under tier 0 with an empty K5 decoder
+    /// slot, 7-row compact `RankUnits::Rotated` descriptors (`2*E` stride),
+    /// two intermediate rotation slots (`up`/`down`), no `gate_suh` allocation,
+    /// and zero unit-major startup transform.
+    #[serde(skip_serializing_if = "false_value")]
+    pub ergo_spark_grouped: bool,
     pub intermediate_start: usize,
     pub experts: usize,
     pub intermediate: usize,
@@ -267,7 +274,18 @@ impl OfficialV41Catalog {
     /// intermediate split (every family; a per-expert output norm moves to the
     /// coordinator's combine).
     pub fn exl3_spark_residency(&self, layer: V41Exl3Layer, world: usize, rank: usize) -> Result<V41Exl3Residency> {
-        self.exl3().context("EXL3 residency requires a routed EXL3 checkpoint")?.balanced_residency(layer, world, rank)
+        self.exl3_spark_residency_with_mode(layer, world, rank, cuteafd_core::ergo_spark_exl3_mode())
+    }
+
+    pub fn exl3_spark_residency_with_mode(
+        &self,
+        layer: V41Exl3Layer,
+        world: usize,
+        rank: usize,
+        mode: cuteafd_core::ErgoSparkExl3Mode,
+    ) -> Result<V41Exl3Residency> {
+        self.exl3().context("EXL3 residency requires a routed EXL3 checkpoint")?
+            .balanced_residency_with_mode(layer, world, rank, mode)
     }
 }
 
@@ -285,6 +303,7 @@ struct ResidentBytesKey {
     tiers: Vec<usize>,
     compact_layer: Option<usize>,
     balanced: bool,
+    ergo_spark_mode: cuteafd_core::ErgoSparkExl3Mode,
     projections: Vec<(usize, usize, usize, usize)>,
 }
 
@@ -292,14 +311,35 @@ impl V41Exl3Manifest {
     /// Exact arena bytes without rebuilding load jobs for every admission shape.
     /// The key contains header geometry, not tensor names or a mutable manifest's address.
     pub fn resident_arena_bytes(&self, layer: V41Exl3Layer, world: usize, rank: usize, balanced: bool) -> Result<u64> {
-        let key = self.resident_bytes_key(layer, world, rank, balanced)?;
+        self.resident_arena_bytes_with_mode(layer, world, rank, balanced, cuteafd_core::ergo_spark_exl3_mode())
+    }
+
+    pub fn resident_arena_bytes_with_mode(
+        &self,
+        layer: V41Exl3Layer,
+        world: usize,
+        rank: usize,
+        balanced: bool,
+        mode: cuteafd_core::ErgoSparkExl3Mode,
+    ) -> Result<u64> {
+        let key = self.resident_bytes_key(layer, world, rank, balanced, mode)?;
         self.resident_bytes_for_key(layer, key)
     }
 
     /// Validate the mutable header signature once, then use the exact native
     /// residency builder for every distinct rank that is not already cached.
     pub(crate) fn resident_arena_bytes_all_ranks(&self, layer: V41Exl3Layer, world: usize, balanced: bool) -> Result<Vec<u64>> {
-        let signature = self.resident_bytes_key(layer, world, 0, balanced)?;
+        self.resident_arena_bytes_all_ranks_with_mode(layer, world, balanced, cuteafd_core::ergo_spark_exl3_mode())
+    }
+
+    pub(crate) fn resident_arena_bytes_all_ranks_with_mode(
+        &self,
+        layer: V41Exl3Layer,
+        world: usize,
+        balanced: bool,
+        mode: cuteafd_core::ErgoSparkExl3Mode,
+    ) -> Result<Vec<u64>> {
+        let signature = self.resident_bytes_key(layer, world, 0, balanced, mode)?;
         (0..world).map(|rank| {
             let mut key = signature.clone();
             key.rank = rank;
@@ -307,7 +347,14 @@ impl V41Exl3Manifest {
         }).collect()
     }
 
-    fn resident_bytes_key(&self, layer: V41Exl3Layer, world: usize, rank: usize, balanced: bool) -> Result<ResidentBytesKey> {
+    fn resident_bytes_key(
+        &self,
+        layer: V41Exl3Layer,
+        world: usize,
+        rank: usize,
+        balanced: bool,
+        mode: cuteafd_core::ErgoSparkExl3Mode,
+    ) -> Result<ResidentBytesKey> {
         ensure!((1..=8).contains(&world) && rank < world, "invalid EXL3 TP rank/world");
         let (draft, index, experts) = match layer {
             V41Exl3Layer::Backbone(index) => {
@@ -334,9 +381,15 @@ impl V41Exl3Manifest {
                     .context("missing EXL3 resident projection")?;
                 Ok((p.kind.slot(), p.bits, p.input_features, p.output_features))
             }).collect::<Result<Vec<_>>>()?;
+        let effective_mode = if balanced && self.experts.geometry()?.family() == Some("ergo") {
+            mode
+        } else {
+            cuteafd_core::ErgoSparkExl3Mode::Rank
+        };
         Ok(ResidentBytesKey { world, rank, codebook: self.codebook, hidden: self.experts.hidden,
             intermediate: self.experts.intermediate, experts, tiers: self.decoder_tiers.clone(),
-            compact_layer: (balanced && self.experts.intermediate / 128 % world != 0).then_some(index), balanced, projections })
+            compact_layer: (balanced && self.experts.intermediate / 128 % world != 0).then_some(index),
+            balanced, ergo_spark_mode: effective_mode, projections })
     }
 
     fn resident_bytes_for_key(&self, layer: V41Exl3Layer, key: ResidentBytesKey) -> Result<u64> {
@@ -344,7 +397,11 @@ impl V41Exl3Manifest {
             return Ok(*bytes);
         }
         let (world, rank) = (key.world, key.rank);
-        let plan = if key.balanced { self.balanced_residency(layer, world, rank)? } else { self.residency(layer, world, rank)? };
+        let plan = if key.balanced {
+            self.balanced_residency_with_mode(layer, world, rank, key.ergo_spark_mode)?
+        } else {
+            self.residency(layer, world, rank)?
+        };
         let bytes = plan.device_arena_layout()?.1 as u64;
         self.resident_bytes.0.lock().expect("EXL3 byte cache poisoned").insert(key, bytes);
         Ok(bytes)
@@ -352,9 +409,27 @@ impl V41Exl3Manifest {
     /// Plan whole-unit balanced owned-byte storage.
     /// Divisible geometry returns the legacy plan verbatim, including descriptors.
     pub fn balanced_residency(&self, layer: V41Exl3Layer, world: usize, rank: usize) -> Result<V41Exl3Residency> {
+        self.balanced_residency_with_mode(layer, world, rank, cuteafd_core::ergo_spark_exl3_mode())
+    }
+
+    /// Plan whole-unit balanced owned-byte storage using an explicit Ergo Spark
+    /// EXL3 backend selection (`Rank` legacy unit-major vs `Grouped` TP6 K45 MUL1).
+    pub fn balanced_residency_with_mode(
+        &self,
+        layer: V41Exl3Layer,
+        world: usize,
+        rank: usize,
+        mode: cuteafd_core::ErgoSparkExl3Mode,
+    ) -> Result<V41Exl3Residency> {
         use cuteafd_core::tp_units::RankUnits;
-        let mut plan = self.residency(layer, world, rank)?;
+        let is_ergo = self.experts.geometry()?.family() == Some("ergo");
+        if is_ergo {
+            mode.validate_ergo(true, world).map_err(anyhow::Error::msg)?;
+        }
+        let ergo_spark_grouped = is_ergo && mode == cuteafd_core::ErgoSparkExl3Mode::Grouped;
+        let mut plan = self.build_residency(layer, world, rank, ergo_spark_grouped)?;
         if self.experts.intermediate / 128 % world == 0 {
+            ensure!(!ergo_spark_grouped, "Ergo Spark grouped EXL3 requires compact TP6 storage");
             return Ok(plan);
         }
         ensure!(self.codebook != crate::Exl3Codebook::Fitq,
@@ -450,6 +525,16 @@ impl V41Exl3Manifest {
         world: usize,
         rank: usize,
     ) -> Result<V41Exl3Residency> {
+        self.build_residency(layer, world, rank, false)
+    }
+
+    fn build_residency(
+        &self,
+        layer: V41Exl3Layer,
+        world: usize,
+        rank: usize,
+        ergo_spark_grouped: bool,
+    ) -> Result<V41Exl3Residency> {
         let shape = self.experts;
         let (draft, index, experts) = match layer {
             V41Exl3Layer::Backbone(layer) => {
@@ -487,16 +572,29 @@ impl V41Exl3Manifest {
             projections.push(row);
         }
         // Generic mixed EXL3 artifacts retain an empty adjacent decoder tier,
-        // including duplicate rotation planes. Ergo's fixed-width rank
-        // artifact is a single-tier K4 MUL1 operator and must retain exactly
-        // its actual projection bank, not the legacy package's empty tier.
-        let ergo_unit_major = shape.geometry()?.family() == Some("ergo");
-        let tiers = if ergo_unit_major {
+        // including duplicate rotation planes. Ergo's legacy fixed-width rank
+        // and RTX local grouped artifacts use single-tier K4 MUL1 unit-major
+        // storage (`ergo_unit_major = true`); Ergo Spark grouped mode (`[B1]`)
+        // uses ordinary K16/N16 payloads with the two-decoder `[4, 5]` ABI
+        // (actual K4 payload stored once, zero K5 weights, no `gate_suh`).
+        let is_ergo = shape.geometry()?.family() == Some("ergo");
+        let ergo_unit_major = is_ergo && !ergo_spark_grouped;
+        let tiers = if is_ergo {
             ensure!(self.codebook == crate::Exl3Codebook::Mul1
                 && projections.iter().flatten().all(|projection| projection.bits == 4),
-                "Ergo rank residency requires all expert projections K4 MUL1");
-            vec![4]
-        } else { self.decoder_tiers.clone() };
+                "Ergo EXL3 residency requires all expert projections K4 MUL1");
+            if ergo_spark_grouped {
+                ensure!(self.decoder_tiers == [4, 5],
+                    "Ergo Spark grouped EXL3 requires [4, 5] two-decoder metadata tiers, got {:?}",
+                    self.decoder_tiers);
+                self.decoder_tiers.clone()
+            } else {
+                vec![4]
+            }
+        } else {
+            ensure!(!ergo_spark_grouped, "Ergo Spark grouped residency is valid for Ergo geometry only");
+            self.decoder_tiers.clone()
+        };
         let partition =
             projections[0][0].intermediate_partition(world, rank)?;
         let width = partition.end - partition.start;
@@ -643,6 +741,7 @@ impl V41Exl3Manifest {
             rank,
             codebook: self.codebook,
             ergo_unit_major,
+            ergo_spark_grouped,
             intermediate_start: partition.start,
             experts,
             intermediate: width,
@@ -1219,5 +1318,71 @@ pub(super) mod tests {
         assert!(manifest.residency(V41Exl3Layer::Backbone(0), 1, 0).is_err());
         assert!(manifest.resident_arena_bytes(V41Exl3Layer::Backbone(0), 1, 0, true).is_err());
         assert!(manifest.balanced_residency(V41Exl3Layer::Backbone(0), 1, 0).is_err());
+    }
+
+    #[test]
+    fn ergo_spark_grouped_tp6_residency_uses_ordinary_k16n16_and_two_tier_descriptors() -> anyhow::Result<()> {
+        use cuteafd_core::ErgoSparkExl3Mode;
+        let dir = tempfile::tempdir()?;
+        crate::plan::testing::write_ergo_mc_snapshot(dir.path());
+        let catalog = crate::read_expert_catalog(dir.path())?;
+        let exl3 = catalog.exl3().expect("Ergo EXL3 catalog");
+        let layer = V41Exl3Layer::Backbone(1);
+
+        // Grouped TP6 uses ordinary K16/N16 packed words + two-decoder K45 descriptor ABI.
+        for rank in 0..6 {
+            let grouped = exl3.balanced_residency_with_mode(layer, 6, rank, ErgoSparkExl3Mode::Grouped)?;
+            assert!(grouped.ergo_spark_grouped);
+            assert!(!grouped.ergo_unit_major);
+            assert_eq!(grouped.codebook, crate::Exl3Codebook::Mul1);
+            assert_eq!(grouped.tiers, vec![4, 5]);
+            assert_eq!(grouped.projection_counts, vec![[0, 256, 256], [0, 0, 0]]);
+            assert_eq!(grouped.intermediate, 768);
+            assert_eq!(grouped.aot_layout(), format!("tp6-compact-rank{rank}"));
+            assert_eq!(grouped.packing_scratch_bytes(), 0);
+            assert!(grouped.packing_jobs()?.is_empty());
+            assert!(grouped.buffers.iter().all(|b| b.name != "gate_suh"));
+            assert_eq!(grouped.loads.len(), 256 * 6);
+            // Tier 1 (K5) carries zero weight payload bytes; K4 stored once.
+            assert_eq!(grouped.buffers.iter().find(|b| b.name == "tier1_w13").unwrap().bytes, 0);
+            assert_eq!(grouped.buffers.iter().find(|b| b.name == "tier1_w2").unwrap().bytes, 0);
+            assert!(grouped.buffers.iter().find(|b| b.name == "tier0_w13").unwrap().bytes > 0);
+            assert!(grouped.buffers.iter().find(|b| b.name == "tier0_w2").unwrap().bytes > 0);
+            // 7-row descriptor map at 2*E stride and 2-slot intermediate rotations across both tier slots.
+            let desc = grouped.buffers.iter().find(|b| b.name == "descriptor_map").unwrap();
+            assert_eq!(desc.bytes, 7 * 256 * 2 * 4);
+            assert_eq!(desc.initial_words.len(), 7 * 256 * 2);
+            let rot = grouped.buffers.iter().find(|b| b.name == "intermediate_rotations").unwrap();
+            assert_eq!(rot.bytes, 2 * 256 * 2 * 768 * 2);
+            // Rotated mixed widths (640 and 768 across experts) preserved faithfully.
+            let unit_map = grouped.unit_map.as_ref().expect("TP6 compact unit map");
+            let widths: std::collections::BTreeSet<usize> = unit_map.width_classes().keys().copied().collect();
+            assert_eq!(widths, std::collections::BTreeSet::from([640, 768]));
+
+            // Default Rank mode stays unit-major and unchanged.
+            let legacy = exl3.balanced_residency_with_mode(layer, 6, rank, ErgoSparkExl3Mode::Rank)?;
+            assert!(legacy.ergo_unit_major);
+            assert!(!legacy.ergo_spark_grouped);
+            assert_eq!(legacy.tiers, vec![4]);
+            assert!(legacy.packing_scratch_bytes() > 0);
+        }
+
+        // RTX local residency stays unit-major regardless of mode.
+        let rtx = exl3.residency(layer, 1, 0)?;
+        assert!(rtx.ergo_unit_major);
+        assert!(!rtx.ergo_spark_grouped);
+
+        // Grouped mode refuses non-TP6 Spark worlds.
+        for bad_world in [1, 2, 4, 7, 8] {
+            assert!(exl3.balanced_residency_with_mode(layer, bad_world, 0, ErgoSparkExl3Mode::Grouped).is_err());
+        }
+
+        // Cached resident arena bytes distinguish Rank vs Grouped cleanly.
+        let rank_bytes = exl3.resident_arena_bytes_all_ranks_with_mode(layer, 6, true, ErgoSparkExl3Mode::Rank)?;
+        let grouped_bytes = exl3.resident_arena_bytes_all_ranks_with_mode(layer, 6, true, ErgoSparkExl3Mode::Grouped)?;
+        assert_eq!(rank_bytes.len(), 6);
+        assert_eq!(grouped_bytes.len(), 6);
+        assert_ne!(rank_bytes, grouped_bytes);
+        Ok(())
     }
 }

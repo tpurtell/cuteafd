@@ -95,6 +95,17 @@ impl Fp8Group {
     }
 }
 
+/// Whether this Ergo Spark worker selects the packaged K45 MUL1 grouped EXL3
+/// backend (`ERGO_SPARK_EXL3=grouped` at TP6) rather than legacy `ergo_exl3_rank`.
+pub(super) fn is_ergo_spark_grouped(catalog: &OfficialV41Catalog, world: usize) -> Result<bool> {
+    if catalog.routed_experts().geometry()?.family() != Some("ergo") {
+        return Ok(false);
+    }
+    let mode = cuteafd_core::ergo_spark_exl3_mode();
+    mode.validate_ergo(catalog.exl3().is_some(), world)?;
+    Ok(catalog.exl3().is_some() && mode == cuteafd_core::ErgoSparkExl3Mode::Grouped)
+}
+
 /// Whether `WarmModules::load` binds programs from the image's PROGRAMS.json for
 /// this catalog. The worker resolves the table from exactly this answer, so a
 /// backend that needs programs can never be handed `None`.
@@ -133,6 +144,20 @@ impl<'a> WarmModules<'a> {
             let formats = [policy.prefill, policy.decode].map(|f|
                 cuteafd_ffi::ergo::PartialFormat::from_reply_format(f.into()))
                 .into_iter().collect::<Result<Vec<_>>>()?;
+            if is_ergo_spark_grouped(catalog, config.world)? {
+                cuteafd_ffi::ergo::Exl3RotPartial::validate_exports(programs, &formats)?;
+                let directory = config.exl3_directory(catalog)?;
+                let exports = config.exl3_exports(catalog.exl3().context("EXL3 worker needs its catalog")?.codebook());
+                Exl3Worker::validate_exports(&directory, config.capacity, config.rank, exports)?;
+                config.validate_exl3_residency(catalog, &directory)?;
+                let modules = cuteafd_core::Exl3RowPolicy::active().capacities(config.capacity as usize)?
+                    .into_iter().map(|capacity| {
+                        // SAFETY: exports were validated above; no arenas or weights are allocated.
+                        unsafe { Exl3Modules::load(library,
+                            &exports.directory(&directory, capacity), Exl3Worker::input_format(config.model_admission.as_ref())?) }
+                    }).collect::<Result<Vec<_>>>()?;
+                return Ok(Self::Exl3(Some(modules)));
+            }
             crate::shared::experts::exl3::ergo::ErgoRank::validate_exports(programs, config.world,
                 config.capacity as usize, &formats)?;
             return Ok(Self::ErgoExl3(programs));

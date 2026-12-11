@@ -90,11 +90,19 @@ impl SparkLoadInventory {
         if plans.is_empty() { return Err(invalid("no selected EXL3 layer load plans")); }
         let mut pinned = 0u64;
         let mut read = 0u64;
+        let mut jobs_per_expert = 0usize;
         for plan in plans {
-            if plan.loads.len() != plan.experts.checked_mul(9).ok_or_else(|| invalid("EXL3 load count overflow"))? {
+            let projections: usize = if plan.buffers.iter().any(|buffer| buffer.name == "gate_suh") { 3 } else { 2 };
+            let per_expert = projections.checked_mul(plan.loads_per_projection())
+                .ok_or_else(|| invalid("EXL3 load count overflow"))?;
+            if jobs_per_expert != 0 && jobs_per_expert != per_expert {
+                return Err(invalid("EXL3 staging inventory mixes gated and ungated load plans"));
+            }
+            jobs_per_expert = per_expert;
+            if plan.loads.len() != plan.experts.checked_mul(per_expert).ok_or_else(|| invalid("EXL3 load count overflow"))? {
                 return Err(invalid("EXL3 staging inventory mismatch"));
             }
-            let staging = plan.loads.chunks(9).map(|jobs| add(jobs.iter().map(|j| j.bytes as u64)))
+            let staging = plan.loads.chunks(per_expert).map(|jobs| add(jobs.iter().map(|j| j.bytes as u64)))
                 .collect::<Result<Vec<_>>>()?.into_iter().max().unwrap_or(0);
             let init = plan.buffers.iter().map(|b| mul(&[b.initial_words.len() as u64, 4]))
                 .collect::<Result<Vec<_>>>()?.into_iter().max().unwrap_or(0);
@@ -102,7 +110,7 @@ impl SparkLoadInventory {
             read = read.max(mul(&[plan.scratch_bytes(catalog).map_err(|e| invalid(e.to_string()))? as u64, 64, 16, 2])?);
         }
         Ok(Self { device_staging_bytes: 0, pinned_staging_bytes: pinned, host_read_scratch_bytes: read,
-            source: "checkpoint EXL3 residency jobs; 9 jobs per expert, 16 reader lanes, 2 banks, 64 rows per pread; sequential layers".into() })
+            source: format!("checkpoint EXL3 residency jobs; {jobs_per_expert} jobs per expert, 16 reader lanes, 2 banks, 64 rows per pread; sequential layers") })
     }
 }
 
@@ -220,7 +228,16 @@ impl SparkExecutionInventory {
     pub fn exl3(manifests: &[Value], geometry: cuteafd_core::ExpertGeometry,
         physical_sms: u32, compiled: u32, live: u32,
         retained: &[u32], load: SparkLoadInventory) -> Result<Self> {
+        Self::exl3_with_units(manifests, geometry, physical_sms, compiled, live, retained, 1, load)
+    }
+
+    pub fn exl3_with_units(manifests: &[Value], geometry: cuteafd_core::ExpertGeometry,
+        physical_sms: u32, compiled: u32, live: u32,
+        retained: &[u32], buffered_units: u8, load: SparkLoadInventory) -> Result<Self> {
         capacities(compiled, live, retained)?;
+        if !(1..=cuteafd_core::MAX_BUFFERED_PREFILL_UNITS).contains(&buffered_units) {
+            return Err(invalid("EXL3 buffered_units outside 1..=MAX_BUFFERED_PREFILL_UNITS"));
+        }
         if geometry.hidden == 0 || geometry.hidden % 32 != 0 || geometry.experts == 0 || geometry.topk == 0
             || geometry.topk > geometry.experts || geometry.intermediate == 0 {
             return Err(invalid("EXL3 checkpoint geometry is empty or invalid"));
@@ -235,6 +252,8 @@ impl SparkExecutionInventory {
         }
         let fp8_k32 = !geometry.fp32_combined_reply();
         let output_dtype = if geometry.fp32_combined_reply() { "fp32" } else { "bf16" };
+        let epilogue = if geometry.partial_replies() { Exl3Epilogue::PartialReplies } else { Exl3Epilogue::Sum };
+        let is_ergo = geometry.family() == Some("ergo");
         let mut sources = Vec::new();
         let mut width = None;
         for (manifest, &rows) in manifests.iter().zip(retained) {
@@ -254,20 +273,52 @@ impl SparkExecutionInventory {
                     || manifest.get("input_format").is_some_and(|v| v != "bf16")) {
                 return Err(invalid("EXL3 package is not the ERNIE BF16/SiTU/K45 MUL1 decoder"));
             }
+            if is_ergo
+                && (manifest["activation"] != "relu2"
+                    || manifest["fc2_dtype"] != "bf16"
+                    || manifest["codebook"] != "mul1"
+                    || manifest["bits"] != serde_json::json!([4, 5])
+                    || manifest["direct"] != false
+                    || manifest.get("row_addresses").is_some_and(|v| v != false)
+                    || manifest.get("input_format").is_some_and(|v| v != "bf16")
+                    || manifest["descriptor_rows"] != 7
+                    || manifest["native_info_version"] != 3) {
+                return Err(invalid("EXL3 package is not the Ergo packed ReLU^2 BF16-FC2 K45 MUL1 decoder"));
+            }
             width = Some(intermediate);
             sources.push(provenance(manifest, vec![rows], physical_sms)?);
         }
-        let arena = crate::serving_capacity::exl3_workspace_bytes(manifests, fp8_k32, Exl3Epilogue::Sum)
-            .map_err(|e| invalid(e.to_string()))?;
+        let arena = if is_ergo || geometry.partial_replies() {
+            crate::serving_capacity::Exl3WorkspaceLayout::from_manifests(manifests, fp8_k32, epilogue)
+                .and_then(|layout| layout.bytes())
+                .map_err(|e| invalid(e.to_string()))?
+        } else {
+            crate::serving_capacity::exl3_workspace_bytes(manifests, fp8_k32, epilogue).map_err(|e| invalid(e.to_string()))?
+        };
+        let mut device = vec![
+            item(Category::Workspace, "exl3_retained_capacity_arenas", arena, Basis::Exact),
+            item(Category::Workspace, "expert_hidden", mul(&[live as u64,
+                if fp8_k32 { u64::from(geometry.hidden) + u64::from(geometry.hidden) / 32 } else { u64::from(geometry.hidden) * 2 }])?, Basis::Formula),
+            item(Category::Workspace, "expert_routes", mul(&[live as u64, u64::from(geometry.topk), 8])?, Basis::Formula),
+        ];
+        let mut pinned = vec![
+            item(Category::Workspace, "expert_route_staging",
+                mul(&[live as u64, u64::from(buffered_units), u64::from(geometry.topk), 8])?, Basis::Formula),
+        ];
+        if is_ergo {
+            let partial = crate::serving_capacity::ErgoPartialOwners::new(live, buffered_units)
+                .map_err(|e| invalid(e.to_string()))?;
+            device.push(item(Category::Workspace, "partial_row_maps", partial.row_maps_bytes, Basis::Exact));
+            device.push(item(Category::Workspace, "partial_nonfinite_flags", partial.nonfinite_flags_bytes, Basis::Exact));
+            device.push(item(Category::Workspace, "partial_nonfinite_zero", partial.nonfinite_zero_bytes, Basis::Exact));
+            pinned.push(item(Category::Workspace, "partial_row_map_staging",
+                partial.row_map_staging_total_bytes().map_err(|e| invalid(e.to_string()))?, Basis::Exact));
+            pinned.push(item(Category::Workspace, "partial_nonfinite_status",
+                partial.nonfinite_status_total_bytes().map_err(|e| invalid(e.to_string()))?, Basis::Exact));
+        }
         Ok(Self { compiled_capacity: compiled, live_capacity: live, retained_capacities: retained.into(),
             physical_sms, logical_intermediate: width.unwrap() as u32, stored_intermediate: width.unwrap() as u32,
-            manifests: sources, retained: SparkMemoryDomains {
-                device: vec![item(Category::Workspace, "exl3_retained_capacity_arenas", arena, Basis::Exact),
-                    item(Category::Workspace, "expert_hidden", mul(&[live as u64,
-                        if fp8_k32 { u64::from(geometry.hidden) + u64::from(geometry.hidden) / 32 } else { u64::from(geometry.hidden) * 2 }])?, Basis::Formula),
-                    item(Category::Workspace, "expert_routes", mul(&[live as u64, u64::from(geometry.topk), 8])?, Basis::Formula)],
-                pinned: vec![item(Category::Workspace, "expert_route_staging", mul(&[live as u64, u64::from(geometry.topk), 8])?, Basis::Formula)],
-                host: vec![] }, load })
+            manifests: sources, retained: SparkMemoryDomains { device, pinned, host: vec![] }, load })
     }
 }
 
@@ -576,6 +627,80 @@ mod tests {
                 wrong[0][key] = value;
                 assert!(make(&wrong).is_err(), "{key}");
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ergo_spark_grouped_load_and_execution_inventory_match_partial_contract() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        crate::plan::testing::write_ergo_mc_snapshot(dir.path());
+        let catalog = crate::read_expert_catalog(dir.path())?;
+        let exl3 = catalog.exl3().expect("Ergo EXL3 catalog");
+        let plan = exl3.balanced_residency_with_mode(
+            crate::V41Exl3Layer::Backbone(1), 6, 0, cuteafd_core::ErgoSparkExl3Mode::Grouped,
+        )?;
+        let load_inv = SparkLoadInventory::exl3(&catalog, std::slice::from_ref(&plan))?;
+        assert!(load_inv.source.contains("6 jobs per expert"), "{}", load_inv.source);
+        assert_eq!(load_inv.device_staging_bytes, 0);
+
+        let geometry = cuteafd_core::ExpertGeometry::ERGO;
+        let retained = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(64)?;
+        assert_eq!(retained, vec![1, 16, 80]);
+        let make_manifest = |cap: u32| {
+            let rot = u64::from(cap) * 8 * 8192 * 2;
+            json!({
+                "schema": "cuteafd.v41-exl3-aot.v1",
+                "output_dtype": "bf16",
+                "sparkinfer_revision": "test",
+                "hidden": 8192,
+                "intermediate": 768,
+                "experts": 256,
+                "capacity": cap,
+                "top_k": 8,
+                "bits": [4, 5],
+                "codebook": "mul1",
+                "activation": "relu2",
+                "fc2_dtype": "bf16",
+                "direct": false,
+                "sms": 48,
+                "blocks_per_sm": 2,
+                "descriptor_rows": 7,
+                "native_info_version": 3,
+                "trellis_lut": {"bytes": 16},
+                "buffers": {
+                    "rotation_gate": {"bytes": rot, "allocation": "rotation_gate", "dtype": "torch.float16", "zero_on_create": false},
+                    "fc2": {"bytes": rot, "allocation": "rotation_gate", "dtype": "torch.bfloat16", "zero_on_create": false},
+                    "output": {"bytes": u64::from(cap) * 8192 * 2, "allocation": "output", "dtype": "torch.bfloat16", "zero_on_create": false}
+                }
+            })
+        };
+        let manifests: Vec<_> = retained.iter().map(|&c| make_manifest(c)).collect();
+        let inv = SparkExecutionInventory::exl3_with_units(&manifests, geometry, 48, 80, 64, &retained, 2, load_inv.clone())?;
+        let partial = crate::serving_capacity::ErgoPartialOwners::new(64, 2)?;
+        // Named partial owners present, output omitted, fc2 not double-charged.
+        let dev = inv.retained().device();
+        let pin = inv.retained().pinned();
+        assert_eq!(dev.iter().find(|i| i.group == "partial_row_maps").unwrap().bytes, partial.row_maps_bytes);
+        assert_eq!(dev.iter().find(|i| i.group == "partial_nonfinite_flags").unwrap().bytes, partial.nonfinite_flags_bytes);
+        assert_eq!(dev.iter().find(|i| i.group == "partial_nonfinite_zero").unwrap().bytes, partial.nonfinite_zero_bytes);
+        assert_eq!(pin.iter().find(|i| i.group == "partial_row_map_staging").unwrap().bytes, partial.row_map_staging_total_bytes()?);
+        assert_eq!(pin.iter().find(|i| i.group == "partial_nonfinite_status").unwrap().bytes, partial.nonfinite_status_total_bytes()?);
+        let expected_arena = 80 * 8 * 8192 * 2 + 3 * 16 + (1 + 16 + 80) * 8192 * 2;
+        assert_eq!(dev.iter().find(|i| i.group == "exl3_retained_capacity_arenas").unwrap().bytes, expected_arena);
+
+        // Reject malformed Ergo manifests.
+        for (key, value) in [
+            ("fc2_dtype", json!("fp16")),
+            ("activation", json!("silu")),
+            ("codebook", json!("mcg")),
+            ("bits", json!([4])),
+            ("direct", json!(true)),
+            ("descriptor_rows", json!(3)),
+        ] {
+            let mut wrong = manifests.clone();
+            wrong[0][key] = value;
+            assert!(SparkExecutionInventory::exl3_with_units(&wrong, geometry, 48, 80, 64, &retained, 2, load_inv.clone()).is_err(), "{key}");
         }
         Ok(())
     }

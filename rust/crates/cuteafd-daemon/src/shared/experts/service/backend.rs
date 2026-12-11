@@ -930,7 +930,8 @@ pub(super) fn load_exl3<'a>(
     push: Option<&mut std::net::TcpStream>,
 ) -> Result<(Weights<'a>, usize)> {
     let ergo = catalog.routed_experts().geometry()?.family() == Some("ergo");
-    let workspace = if ergo {
+    let ergo_grouped = super::modules::is_ergo_spark_grouped(catalog, config.world)?;
+    let workspace = if ergo && !ergo_grouped {
         // The warmup already validated every required source-locked program.
         // Use the identical placement physical owner census, including the
         // entire F32 route plane.
@@ -956,7 +957,16 @@ pub(super) fn load_exl3<'a>(
             // tables (device) plus row-address descriptors per queued unit.
             let waves = Exl3Worker::wave_bytes(segments.as_deref(), extent)?;
             let descriptors = if waves > 0 { super::super::execution::waves::WaveStaging::pinned_bytes(extent) } else { 0 };
-            Ok((device, waves, staging + descriptors))
+            let (partial_device, partial_pinned) = if ergo_grouped {
+                let owners = cuteafd_loader::serving_capacity::ErgoPartialOwners::new(capacity, extent.buffered_units)?;
+                (
+                    usize::try_from(owners.device_bytes()?)?,
+                    usize::try_from(owners.pinned_bytes_per_unit()?)?,
+                )
+            } else {
+                (0, 0)
+            };
+            Ok((device, waves + partial_device, staging + descriptors + partial_pinned))
         })?
     };
     let workspace = usize::try_from(workspace.total().context("EXL3 owner workspace overflow")?)?;

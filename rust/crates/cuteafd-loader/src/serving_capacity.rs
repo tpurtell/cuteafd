@@ -73,7 +73,7 @@ pub use spark_intake::{prefill_return_bytes, prefill_return_bytes_with_format,
     prefill_return_requests_with_format, spark_intake_bytes, spark_intake_requests, PrefillShape};
 mod exl3_workspace;
 pub(crate) use exl3_workspace::exl3_workspace_bytes_from_refs;
-pub use exl3_workspace::{exl3_rtx_output_bytes, exl3_workspace_bytes, Exl3Epilogue, Exl3WorkspaceBinding, Exl3WorkspaceLayout, Exl3WorkspaceOwner};
+pub use exl3_workspace::{exl3_rtx_output_bytes, exl3_workspace_bytes, ErgoPartialOwners, Exl3Epilogue, Exl3WorkspaceBinding, Exl3WorkspaceLayout, Exl3WorkspaceOwner};
 pub mod glm_graphs;
 pub mod decode_graph_buckets;
 pub mod decode_graph_key;

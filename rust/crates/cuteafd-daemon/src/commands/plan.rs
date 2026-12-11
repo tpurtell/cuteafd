@@ -877,6 +877,10 @@ fn resolve_config(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, 
         // an explicit --ergo-expert-activations that differs is refused.
         cuteafd_ffi::ergo::set_expert_activations(value.parse().context("ERGO_EXPERT_ACTIVATIONS")?)?;
     }
+    if let Some(value) = get("ERGO_SPARK_EXL3") {
+        cuteafd_core::set_ergo_spark_exl3_mode(value.parse().map_err(anyhow::Error::msg).context("ERGO_SPARK_EXL3")?)
+            .map_err(anyhow::Error::msg)?;
+    }
     if args.exlr8_manifest.is_none() { args.exlr8_manifest = get("EXLR8_MANIFEST").cloned(); }
     if args.exlr8_prefill_activations.is_none() { args.exlr8_prefill_activations = get("EXLR8_PREFILL_ACTIVATIONS").map(|v| v.parse().context("EXLR8_PREFILL_ACTIVATIONS")).transpose()?; }
     if args.chat_template_from.is_none() { args.chat_template_from = get("CHAT_TEMPLATE_FROM").cloned(); }

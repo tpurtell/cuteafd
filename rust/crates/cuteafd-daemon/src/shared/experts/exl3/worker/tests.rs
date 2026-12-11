@@ -35,7 +35,7 @@ fn exl3_worker_rank_bounds_include_tp1() -> Result<()> {
 
 fn sparse_layout(layer: cuteafd_loader::V41Exl3Layer) -> cuteafd_loader::V41Exl3Residency {
     cuteafd_loader::V41Exl3Residency {
-        layer, world: 4, rank: 3, codebook: cuteafd_loader::Exl3Codebook::Mcg, ergo_unit_major:false,
+        layer, world: 4, rank: 3, codebook: cuteafd_loader::Exl3Codebook::Mcg, ergo_unit_major:false, ergo_spark_grouped:false,
         intermediate_start: 1536, experts: 256, intermediate: 512, tiers: vec![4],
         projection_counts: vec![[256; 3]], unit_map: None, buffers: vec![], loads: vec![],
     }
@@ -350,7 +350,11 @@ fn deferred_exl3_requests_publish_their_timing_at_completion() {
     assert!(early.contains("self.pending.record((request.request_id(), request.layer(), request.rows(), executor_id), self.stream.raw)?"));
     let complete = &source[source.find("pub(crate) fn complete(&mut self)").unwrap()..];
     let complete = &complete[..complete.find("\n    }\n").unwrap()];
-    assert!(complete.contains("self.pending.pop()?") && complete.contains("timing.publish("));
+    assert!(
+        complete.contains("self.pending.pop_with_slot()?")
+            && complete.contains("epilogue.check_completed_slot(slot, request_id, layer, rows)?")
+            && complete.contains("timing.publish(")
+    );
     assert!(source.contains("pub(crate) fn unit_ready(&self) -> Result<bool> { self.pending.ready() }"));
     let backend = include_str!("../../service/backend.rs");
     assert!(backend.contains("Self::Exl3(execution) => execution.complete(),"));

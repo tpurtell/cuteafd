@@ -551,10 +551,25 @@ impl ExpertGeometry {
     /// Whether this family's Spark workers publish an installed expert grouping in
     /// their session-ready handshake: the worker reports one exactly when this holds,
     /// and the coordinator's bootstrap requires one from every rank exactly when it
-    /// holds. Ergo's per-expert rank arithmetic runs one fixed native M16 route at
-    /// every row count, so it has no capacity-tier grouping to publish.
+    /// holds. Ergo's legacy per-expert rank arithmetic runs one fixed native M16 route
+    /// at every row count, so it publishes none unless the opt-in grouped EXL3 TP6
+    /// backend is selected ([`Self::publishes_installed_grouping_for`]).
     pub fn publishes_installed_grouping(&self) -> bool {
         self.family() != Some("ergo")
+    }
+
+    /// Whether a Spark worker serving `self` with `exl3` weights and `world`
+    /// ranks uses the typed grouped Ergo EXL3 backend (`exl3-ergo-k45-mul1` +
+    /// checked rotated BF16 partials) instead of legacy unit-major `ergo_exl3_rank_*`.
+    pub fn uses_ergo_spark_grouped_exl3(&self, exl3: bool, world: usize, mode: ErgoSparkExl3Mode) -> bool {
+        exl3 && self.family() == Some("ergo") && world == 6 && mode == ErgoSparkExl3Mode::Grouped
+    }
+
+    /// Backend-driven installed expert grouping expectation: true for all
+    /// non-Ergo families and for Ergo Spark Grouped EXL3; false for legacy
+    /// Ergo EXL3 rank mode and Ergo MXFP4.
+    pub fn publishes_installed_grouping_for(&self, exl3: bool, world: usize, mode: ErgoSparkExl3Mode) -> bool {
+        self.family() != Some("ergo") || self.uses_ergo_spark_grouped_exl3(exl3, world, mode)
     }
 
     /// Every family kernel shape and its native kernel family name.
@@ -681,6 +696,93 @@ impl Exl3RowPolicy {
 
 static GEOMETRY: OnceLock<ExpertGeometry> = OnceLock::new();
 
+/// Ergo Spark EXL3 backend selection (`ERGO_SPARK_EXL3`): `Rank` (default)
+/// keeps the unit-major single-tier K4 `ergo_exl3_rank_*` path; `Grouped`
+/// (opt-in, TP6 EXL3 K4 MUL1 only) selects the shared grouped MUL1 K45 package
+/// (`exl3-ergo-k45-mul1`) with checked rotated BF16 partial epilogues
+/// (`ergo_exl3_rot_partial_*`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErgoSparkExl3Mode {
+    #[default]
+    Rank,
+    Grouped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ErgoSparkExl3ModeError {
+    RequiresExl3,
+    UnsupportedWorld { world: usize },
+}
+
+impl std::fmt::Display for ErgoSparkExl3ModeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RequiresExl3 => write!(
+                f,
+                "ERGO_SPARK_EXL3=grouped requires an EXL3 Ergo checkpoint, not MXFP4"
+            ),
+            Self::UnsupportedWorld { world } => write!(
+                f,
+                "ERGO_SPARK_EXL3=grouped qualifies TP6 Spark worlds only, got TP{world}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ErgoSparkExl3ModeError {}
+
+impl ErgoSparkExl3Mode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Rank => "rank",
+            Self::Grouped => "grouped",
+        }
+    }
+
+    /// Validate that `self` is compatible with the Ergo checkpoint format and Spark world.
+    pub fn validate_ergo(self, exl3: bool, world: usize) -> Result<(), ErgoSparkExl3ModeError> {
+        if self == Self::Grouped {
+            if !exl3 {
+                return Err(ErgoSparkExl3ModeError::RequiresExl3);
+            }
+            if world != 6 {
+                return Err(ErgoSparkExl3ModeError::UnsupportedWorld { world });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl std::str::FromStr for ErgoSparkExl3Mode {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "rank" => Ok(Self::Rank),
+            "grouped" => Ok(Self::Grouped),
+            other => Err(format!("ERGO_SPARK_EXL3 must be rank or grouped, got {other:?}")),
+        }
+    }
+}
+
+static ERGO_SPARK_EXL3_MODE: OnceLock<ErgoSparkExl3Mode> = OnceLock::new();
+
+/// Fixes the process's Ergo Spark EXL3 backend mode; coordinator and every
+/// Spark worker read the same launch key. A second differing selection is refused.
+pub fn set_ergo_spark_exl3_mode(value: ErgoSparkExl3Mode) -> Result<(), String> {
+    let set = *ERGO_SPARK_EXL3_MODE.get_or_init(|| value);
+    if set != value {
+        return Err(format!("Ergo Spark EXL3 mode already fixed to {}", set.label()));
+    }
+    Ok(())
+}
+
+/// The process's Ergo Spark EXL3 backend mode (`Rank` unless selected).
+pub fn ergo_spark_exl3_mode() -> ErgoSparkExl3Mode {
+    ERGO_SPARK_EXL3_MODE.get().copied().unwrap_or_default()
+}
+
 /// Fixes the process geometry. Allowed once, before first use; setting the
 /// value it already has is a no-op.
 pub fn set_expert_geometry(geometry: ExpertGeometry) -> Result<(), ExpertGeometry> {
@@ -708,6 +810,34 @@ mod tests {
         for (geometry, family) in super::ExpertGeometry::FAMILIES {
             assert_eq!(geometry.publishes_installed_grouping(), family != "ergo", "{family}");
         }
+    }
+
+    #[test]
+    fn ergo_spark_exl3_mode_and_backend_driven_installed_grouping() {
+        use super::{ErgoSparkExl3Mode, ExpertGeometry};
+        assert_eq!(ErgoSparkExl3Mode::default(), ErgoSparkExl3Mode::Rank);
+        assert_eq!("rank".parse::<ErgoSparkExl3Mode>().unwrap(), ErgoSparkExl3Mode::Rank);
+        assert_eq!("grouped".parse::<ErgoSparkExl3Mode>().unwrap(), ErgoSparkExl3Mode::Grouped);
+        assert!("legacy".parse::<ErgoSparkExl3Mode>().is_err());
+
+        // Rank mode is always valid; Grouped requires EXL3 + TP6.
+        assert!(ErgoSparkExl3Mode::Rank.validate_ergo(false, 4).is_ok());
+        assert!(ErgoSparkExl3Mode::Rank.validate_ergo(true, 6).is_ok());
+        assert!(ErgoSparkExl3Mode::Grouped.validate_ergo(true, 6).is_ok());
+        assert!(ErgoSparkExl3Mode::Grouped.validate_ergo(false, 6).is_err());
+        for bad_world in [1, 2, 3, 4, 5, 7, 8] {
+            assert!(ErgoSparkExl3Mode::Grouped.validate_ergo(true, bad_world).is_err());
+        }
+
+        // Backend-driven grouping: Ergo Grouped EXL3 TP6 publishes grouping;
+        // legacy Ergo Rank and Ergo MXFP4 publish none; non-Ergo unchanged.
+        assert!(ExpertGeometry::ERGO.publishes_installed_grouping_for(true, 6, ErgoSparkExl3Mode::Grouped));
+        assert!(!ExpertGeometry::ERGO.publishes_installed_grouping_for(true, 6, ErgoSparkExl3Mode::Rank));
+        assert!(!ExpertGeometry::ERGO.publishes_installed_grouping_for(false, 6, ErgoSparkExl3Mode::Rank));
+        assert!(!ExpertGeometry::ERGO.publishes_installed_grouping_for(false, 4, ErgoSparkExl3Mode::Rank));
+        assert!(!ExpertGeometry::ERGO.publishes_installed_grouping_for(true, 4, ErgoSparkExl3Mode::Grouped));
+        assert!(ExpertGeometry::MUSE_SPARK.publishes_installed_grouping_for(true, 4, ErgoSparkExl3Mode::Rank));
+        assert!(ExpertGeometry::GLM5.publishes_installed_grouping_for(true, 6, ErgoSparkExl3Mode::Rank));
     }
 
     #[test]

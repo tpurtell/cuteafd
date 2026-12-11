@@ -517,7 +517,7 @@ mod tests {
     fn ergo_pre_export_policy_stays_explicit_and_shared_without_claiming_exported_registry() {
         use crate::formats::fp8_experts::Slicing;
         assert!(!has_exported_spark_package("ergo:mxfp4"));
-        assert!(!has_exported_spark_package("ergo:exl3-k45-mul1"));
+        assert!(has_exported_spark_package("ergo:exl3-k45-mul1"));
         assert!(has_exported_spark_package("muse:exl3-k45"));
         let muse = spark_recipe("muse:exl3-k45", 4096, 4).unwrap();
         assert!(muse.exported);
@@ -546,42 +546,53 @@ mod tests {
                 spark_recipe("ergo:exl3-k45-mul1", 4096, world),
                 Err(SparkRecipeRefusal::MissingPackage { .. })
             ));
+            assert!(matches!(
+                spark_serving_recipe("ergo:exl3-k45-mul1", 4096, world),
+                Err(SparkRecipeRefusal::MissingPackage { .. })
+            ));
         }
         let exported_widths = [512, 640, 768, 1024, 2048, 4096];
         for world in exl3_worlds {
             assert!(exl3_policy.exact_storage(world));
             let recipe = spark_recipe("ergo:exl3-k45-mul1", 4096, world).unwrap();
             assert_eq!(recipe.slicing, Slicing::Blocks(128));
-            assert!(!recipe.exported);
-            assert!(matches!(
-                spark_serving_recipe("ergo:exl3-k45-mul1", 4096, world),
-                Err(SparkRecipeRefusal::MissingPackage { .. })
-            ));
+            assert!(recipe.exported);
+            assert_eq!(
+                spark_serving_recipe("ergo:exl3-k45-mul1", 4096, world).unwrap(),
+                recipe
+            );
             assert!(recipe.widths.iter().all(|w| exported_widths.contains(w)));
             assert!(recipe.stored_widths.iter().all(|w| exported_widths.contains(w)));
         }
 
-        // Checkpoint/worker serving admission must also reject unexported Ergo packages.
-        for (is_exl3, world, pkg) in [
-            (false, 4, "ergo:mxfp4"),
-            (true, 6, "ergo:exl3-k45-mul1"),
-        ] {
+        // Checkpoint/worker serving admission still rejects unexported MXFP4
+        // while admitting the exported EXL3 K45 MUL1 package at TP6.
+        {
             let dir = tempfile::tempdir().unwrap();
-            if is_exl3 {
-                crate::plan::testing::write_ergo_mc_snapshot(dir.path());
-            } else {
-                crate::plan::testing::write_ergo_mxfp4_snapshot(dir.path());
-            }
+            crate::plan::testing::write_ergo_mxfp4_snapshot(dir.path());
             let headers = crate::plan::files::open_role(
                 dir.path(),
-                crate::plan::files::ReadRole::Spark { rank: 0, world },
+                crate::plan::files::ReadRole::Spark { rank: 0, world: 4 },
             )
             .unwrap();
             let err = format!(
                 "{:#}",
-                super::checkpoint_spark_recipe(&headers, world, &[1]).unwrap_err()
+                super::checkpoint_spark_recipe(&headers, 4, &[1]).unwrap_err()
             );
-            assert!(err.contains(pkg), "expected {pkg} refusal, got {err}");
+            assert!(err.contains("ergo:mxfp4"), "expected ergo:mxfp4 refusal, got {err}");
+        }
+        {
+            let dir = tempfile::tempdir().unwrap();
+            crate::plan::testing::write_ergo_mc_snapshot(dir.path());
+            let headers = crate::plan::files::open_role(
+                dir.path(),
+                crate::plan::files::ReadRole::Spark { rank: 0, world: 6 },
+            )
+            .unwrap();
+            let recipe = super::checkpoint_spark_recipe(&headers, 6, &[1]).unwrap();
+            assert!(recipe.exported);
+            assert_eq!(recipe.widths, vec![768; 6]);
+            assert_eq!(recipe.rule, cuteafd_core::tp_units::UnitRule::Rotated);
         }
     }
 

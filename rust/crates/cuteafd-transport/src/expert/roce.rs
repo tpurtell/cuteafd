@@ -208,6 +208,12 @@ impl SparkExperts {
     pub fn installed_grouping(&self) -> Result<Vec<crate::worker_selection::InstalledExpertGrouping>> {
         self.clients.installed_grouping()
     }
+    /// Set whether this transport's admitted Spark backend publishes an installed
+    /// expert grouping during bootstrap (must precede [`Self::bootstrap`]).
+    pub fn set_expect_installed_grouping(&mut self, expected: bool) -> Result<()> {
+        ensure!(self.open_waves.is_empty(), "cannot change installed-grouping expectation with a wave in flight");
+        self.clients.set_expect_installed_grouping(expected)
+    }
     /// Completes every rank's persistent bootstrap without dispatching a wave,
     /// so [`Self::installed_grouping`] answers before the first request and the
     /// rings every later request needs are already registered. Call it after

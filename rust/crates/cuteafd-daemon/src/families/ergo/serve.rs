@@ -294,12 +294,15 @@ pub(super) fn admit_spark(
     intake_home: u8,
 ) -> Result<placement::PreparedSparkLink> {
     let catalog = input.expert_catalog()?;
+    let is_exl3 = catalog.exl3().is_some();
+    let exl3_mode = cuteafd_core::ergo_spark_exl3_mode();
+    exl3_mode.validate_ergo(is_exl3, peers.len())?;
     let geometry = ExpertGeometry::ERGO;
     let prepared = fit::prepared_spark_link(cfg, prefill, policy, decode, peers.len(), intake_home)?;
     let spec = prepared.geometry();
     let endpoint = spec.endpoints.endpoint;
     let executions = fit::spark_executions_for_rows(
-        catalog.exl3().is_some(),
+        is_exl3,
         prefill.waves,
         prefill.unit_rows,
         u32::try_from(decode)?,
@@ -311,9 +314,37 @@ pub(super) fn admit_spark(
         1,
         executions.clone(),
     )?;
-    let workspace = executions
-        .workspace_bytes(|extent| fit::owner_bytes(catalog.exl3().is_some(), peers.len(), extent))?
-        .context("Ergo resolved Spark execution bytes")?;
+    let grouped_exl3 = is_exl3 && exl3_mode == cuteafd_core::ErgoSparkExl3Mode::Grouped;
+    let execution_owners = if grouped_exl3 {
+        let mut census_complete = true;
+        let mut owners = Vec::new();
+        for extent in executions.owners() {
+            match fit::grouped_exl3_census_owner_bytes(peers.len(), extent)? {
+                Some(bytes) => owners.push(cuteafd_core::expert_geometry::SparkOwnerWorkspace {
+                    scratch_bytes: bytes.scratch,
+                    io_bytes: bytes.io,
+                    pinned_staging_bytes: bytes.pinned_staging,
+                    buffered_units: extent.buffered_units,
+                }),
+                None => {
+                    census_complete = false;
+                    break;
+                }
+            }
+        }
+        if census_complete {
+            let workspace = cuteafd_core::expert_geometry::spark_owner_workspace_bytes(owners)
+                .context("Ergo grouped EXL3 Spark execution bytes overflow")?;
+            Some(vec![workspace; peers.len()])
+        } else {
+            None
+        }
+    } else {
+        let workspace = executions
+            .workspace_bytes(|extent| fit::owner_bytes(is_exl3, peers.len(), extent))?
+            .context("Ergo resolved Spark execution bytes")?;
+        Some(vec![workspace; peers.len()])
+    };
     let view = input
         .checkpoint()
         .view
@@ -323,7 +354,7 @@ pub(super) fn admit_spark(
         spark.spark_ranks == peers.len() && !spark.spark_layers.is_empty(),
         "Ergo solved remote world mismatch"
     );
-    SparkAdmission::plan_view(
+    let mut plan = SparkAdmission::plan_view(
         view,
         geometry,
         Some(catalog),
@@ -331,9 +362,11 @@ pub(super) fn admit_spark(
         peers.len(),
         admission,
         None,
-    )?
-    .with_execution_owners(vec![workspace; peers.len()])?
-    .select(peers)?;
+    )?;
+    if let Some(owners) = execution_owners {
+        plan = plan.with_execution_owners(owners)?;
+    }
+    plan.select(peers)?;
     Ok(prepared)
 }
 
@@ -348,8 +381,9 @@ fn open_spark<'a>(
     peers: &[SocketAddr],
     policy: ErgoPartialPolicy,
 ) -> Result<SparkLink<'a>> {
+    let is_exl3 = input.expert_catalog()?.exl3().is_some();
     let prepared = admit_spark(input, &fit.spark, cfg, prefill, decode, peers, policy, fit.intake_home)?;
-    device.run(|| link_spark(library, prepared, peers))
+    device.run(|| link_spark_for_backend(library, prepared, peers, is_exl3))
 }
 
 /// serve-ergo's post-admission half of `open_spark`: builds the Spark link on the
@@ -359,6 +393,15 @@ pub(super) fn link_spark<'a>(
     library: &'a Arc<NativeLibrary>,
     prepared: placement::PreparedSparkLink,
     peers: &[SocketAddr],
+) -> Result<SparkLink<'a>> {
+    link_spark_for_backend(library, prepared, peers, false)
+}
+
+pub(super) fn link_spark_for_backend<'a>(
+    library: &'a Arc<NativeLibrary>,
+    prepared: placement::PreparedSparkLink,
+    peers: &[SocketAddr],
+    is_exl3: bool,
 ) -> Result<SparkLink<'a>> {
     let geometry = ExpertGeometry::ERGO;
     let spec = prepared.geometry();
@@ -373,6 +416,11 @@ pub(super) fn link_spark<'a>(
         },
         prepared,
     )?;
+    link.set_expect_installed_grouping(geometry.publishes_installed_grouping_for(
+        is_exl3,
+        peers.len(),
+        cuteafd_core::ergo_spark_exl3_mode(),
+    ))?;
     link.enable_terminal_ownership(Arc::clone(library))?;
     let mut shape = SparkSessionShape::for_geometry(
         endpoint.capacity,

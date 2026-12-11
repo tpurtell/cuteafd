@@ -1908,9 +1908,8 @@ mod tests {
         cfg.snapshot = dir.path().to_path_buf();
         cfg.selected_layers = Some((1..64).collect());
         let layers = cfg.resident_layers(catalog.routed_experts().layers).unwrap();
-        // Generic standalone package remains unexported after E2.
-        let err = crate::shared::spark_topology::require_world(cfg.spark_world().unwrap(), &catalog, &layers).unwrap_err();
-        assert!(format!("{err:#}").contains("missing Spark package recipe"));
+        // Exported EXL3 K45 MUL1 package admits TP6 and refuses unsupported TP3/TP5.
+        crate::shared::spark_topology::require_world(cfg.spark_world().unwrap(), &catalog, &layers).unwrap();
         // Native source registry's TP6 is valid only at the header/topology
         // boundary; module loading still requires actual program exports.
         super::validate_topology(&cfg, &catalog).unwrap();
@@ -1918,6 +1917,7 @@ mod tests {
             let mut bad = config(unsupported, 0);
             bad.snapshot = dir.path().to_path_buf();
             bad.selected_layers = Some((1..64).collect());
+            assert!(crate::shared::spark_topology::require_world(bad.spark_world().unwrap(), &catalog, &layers).is_err());
             assert!(super::validate_topology(&bad, &catalog).is_err());
         }
     }
@@ -1948,12 +1948,11 @@ fn validate_topology(config: &NativeExpertServiceConfig, catalog: &OfficialV41Ca
     let world = config.spark_world()?;
     let layers = config.resident_layers(catalog.routed_experts().layers)?;
     if catalog.routed_experts().geometry()?.family() == Some("ergo") {
-        // Ergo uses the source-locked native registry, not the absent
-        // stand-alone generic Spark package. Keep E1 full header validation
-        // and require exact native worlds here; WarmModules binds all actual
-        // selected program/phase exports before allocating expert storage.
+        // Ergo uses the source-locked native registry for MXFP4 and legacy EXL3,
+        // and the packaged EXL3 K45 MUL1 grouped backend when ERGO_SPARK_EXL3=grouped.
         crate::shared::spark_topology::require_wire(world, catalog)?;
         let tp = world.topology().tp() as usize;
+        cuteafd_core::ergo_spark_exl3_mode().validate_ergo(catalog.exl3().is_some(), tp)?;
         let headers = cuteafd_loader::plan::files::open_role(catalog.snapshot(),
             cuteafd_loader::plan::files::ReadRole::Spark { rank: 0, world: tp })?;
         cuteafd_loader::plan::experts::checkpoint_ergo_native_recipe(&headers, tp, &layers)?;

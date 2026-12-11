@@ -60,7 +60,8 @@ def test_attention_and_exl3_worklists(monkeypatch):
         "integration.cuteafd.ergo_residual": ("compile_ergo_norm_aot", "compile_ergo_residual_gate_aot"),
         "integration.cuteafd.rope": ("compile_rope_tables_aot",),
         "integration.cuteafd.ergo_exl3_rank": ("compile_ergo_exl3_rank_aot", "compile_ergo_exl3_route_rows_aot",
-                                               "compile_ergo_exl3_partial_aot"),
+                                               "compile_ergo_exl3_partial_aot",
+                                               "compile_ergo_exl3_rot_partial_aot"),
         "integration.cuteafd.ergo_exl3_grouped": ("compile_ergo_exl3_grouped_aot",),
     }.items():
         mod = ModuleType("b12x." + module)
@@ -88,7 +89,7 @@ def test_attention_and_exl3_worklists(monkeypatch):
                 assert attn[f"norm_{mode}"] == ("compile_ergo_norm_aot", dict(op=mode))
             assert attn["residual_gate"] == ("compile_ergo_residual_gate_aot", {})
             exl3 = {label: fn() for label, _, _, fn in programs("ergo_exl3", sm, cap)}
-            assert len(exl3) == (14 if sm == 120 else 12)
+            assert len(exl3) == (18 if sm == 120 else 16)
             if sm == 120:
                 for width in (2048,4096):
                     assert exl3[f"grouped_{width}"] == ("compile_ergo_exl3_grouped_aot",dict(width=width,max_rows=cap))
@@ -98,6 +99,10 @@ def test_attention_and_exl3_worklists(monkeypatch):
                 assert exl3[role] == ("compile_ergo_exl3_route_rows_aot", dict(ingress=ingress, max_rows=cap))
             for fmt in FORMATS:
                 assert exl3[f"partial_{fmt}"] == ("compile_ergo_exl3_partial_aot", dict(format=RECORDS[fmt]))
+                assert exl3[f"rot_partial_{fmt}"] == (
+                    "compile_ergo_exl3_rot_partial_aot",
+                    dict(format=RECORDS[fmt], fc2_dtype="bf16"),
+                )
 
 
 def _attention_abi(p):

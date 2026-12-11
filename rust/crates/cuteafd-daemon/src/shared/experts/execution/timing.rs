@@ -141,6 +141,7 @@ impl<'a> PendingUnits<'a> {
     }
     pub(crate) fn is_empty(&self) -> bool { self.queued.is_empty() && !self.reserved.contains(&true) }
     pub(crate) fn len(&self) -> usize { self.queued.len() }
+    pub(crate) fn slots(&self) -> usize { self.reserved.len() }
     /// Marks the next prefill unit's arrival on `stream`, before its input
     /// copies (decode: nothing).
     /// # Safety
@@ -183,8 +184,10 @@ impl<'a> PendingUnits<'a> {
             Completion::UnitEvents(units) => self.library.cuda_event_query(units.events[*slot].1.raw),
         } }
     }
-    /// The oldest unit's identity and measured pace (decode: zero), once its fence completed.
-    pub(crate) fn pop(&mut self) -> Result<Option<((u64, u32, u32, u64), UnitPace)>> {
+    /// The oldest unit's FIFO slot, identity, and measured pace (decode: zero),
+    /// once its fence completed. Callers with per-slot completion state (such as
+    /// checked partial-epilogue readback) inspect the returned slot before publishing.
+    pub(crate) fn pop_with_slot(&mut self) -> Result<Option<(usize, (u64, u32, u32, u64), UnitPace)>> {
         anyhow::ensure!(self.ready()?, "expert unit completed before its fence");
         let Some((slot, identity)) = self.queued.pop_front() else { return Ok(None) };
         let pace = match &self.completion {
@@ -207,7 +210,11 @@ impl<'a> PendingUnits<'a> {
             }
         };
         self.free.push_back(slot);
-        Ok(Some((identity, pace)))
+        Ok(Some((slot, identity, pace)))
+    }
+    /// The oldest unit's identity and measured pace (decode: zero), once its fence completed.
+    pub(crate) fn pop(&mut self) -> Result<Option<((u64, u32, u32, u64), UnitPace)>> {
+        Ok(self.pop_with_slot()?.map(|(_, identity, pace)| (identity, pace)))
     }
 }
 
